@@ -54,6 +54,7 @@ CODEOWNERS @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/nixl-maintainers
 /src/plugins/hf3fs @benlwalker @aranadive @vvenkates27 @ofer @ai-dynamo/nixl-maintainers
 /src/plugins/cuda_gds @benlwalker @aranadive @vvenkates27 @ofer @ai-dynamo/nixl-maintainers
 /src/plugins/obj @benlwalker @aranadive @vvenkates27 @ofer @ai-dynamo/nixl-maintainers
+/src/plugins/spdk @benlwalker
 
 # Benchmarks
 /benchmark @aranadive @ovidiusm @brminich @ai-dynamo/nixl-maintainers
