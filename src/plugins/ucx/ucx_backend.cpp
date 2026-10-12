@@ -115,7 +115,11 @@ deviceApiEnabledFromParams(const nixl_b_params_t *custom_params) {
 
 std::unique_ptr<nixlUcxEngine>
 nixlUcxEngine::create(const nixlBackendInitParams &init_params,
-                      std::optional<ucs_memory_type_t> required_device_type) {
+                      std::optional<ucs_memory_type_t> required_device_type,
+                      nixl::ucx::DeviceValidator validate_device) {
+    if (validate_device && !required_device_type) {
+        nixl::throwRuntimeError("Device validation requires a device memory type");
+    }
     nixlUcxEngine *engine;
     const size_t num_threads =
         nixl::getBackendParamDefaulted(init_params.customParams, "num_threads", 0u);
@@ -147,6 +151,7 @@ nixlUcxEngine::create(const nixlBackendInitParams &init_params,
         engine = new nixlUcxEngine(
             init_params, 0, nixl_backend_capability_t::NONE, required_device_type);
     }
+    engine->validateDevice_ = std::move(validate_device);
     return std::unique_ptr<nixlUcxEngine>(engine);
 }
 
@@ -315,7 +320,7 @@ nixlUcxEngine::registerMem(const nixlBlobDesc &mem,
     out = nullptr;
     try {
         if (requiredDeviceType_) {
-            const auto status = nixl::ucx::validateMemoryDescriptor(mem, nixl_mem);
+            const auto status = nixl::ucx::validateMemoryDescriptor(mem, nixl_mem, validateDevice_);
             if (status != NIXL_SUCCESS) {
                 return status;
             }

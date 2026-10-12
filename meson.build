@@ -29,7 +29,7 @@ if enable_plugins_opt != '' and disable_plugins_opt != ''
     error('Cannot specify both enable_plugins and disable_plugins options')
 endif
 
-all_plugins = ['UCX', 'LIBFABRIC', 'POSIX', 'OBJ', 'REDIS', 'WQS', 'DAOS', 'GDS', 'GDS_MT', 'AIS', 'MOONCAKE', 'HF3FS', 'GUSLI', 'GPUNETIO', 'UCCL', 'AZURE_BLOB', 'INFINIA', 'TELEMETRY_DOCA', 'DOCA_MEMOS', 'NVCOMP']
+all_plugins = ['UCX', 'MUSA_UCX', 'LIBFABRIC', 'POSIX', 'OBJ', 'REDIS', 'WQS', 'DAOS', 'GDS', 'GDS_MT', 'AIS', 'MOONCAKE', 'HF3FS', 'GUSLI', 'GPUNETIO', 'UCCL', 'AZURE_BLOB', 'INFINIA', 'TELEMETRY_DOCA', 'DOCA_MEMOS', 'NVCOMP']
 
 enabled_plugins = {}
 
@@ -463,6 +463,8 @@ if ucx_dep.found()
   endif
 endif
 message('UCX error-handling failover:', have_ucx_err_handling_failover)
+
+subdir('src/plugins/musa/dependency')
 
 libfabric_path = get_option('libfabric_path')
 if libfabric_path != ''
