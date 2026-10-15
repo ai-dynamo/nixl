@@ -19,7 +19,7 @@ python3 .ci/scripts/wheel_inspect release-run \
 # A folder nixl-build-wheel published, against the latest earlier PyPI release
 ARTIFACTORY_USER=... ARTIFACTORY_TOKEN=... \
 python3 .ci/scripts/wheel_inspect release-run \
-    --candidate artifactory:https://artifactory.nvidia.com/artifactory/sw-nbu-swx-nixl-pypi-local/release/<ver>/<build> \
+    --candidate artifactory:https://il.artifactory.nvidia.com/artifactory/sw-nbu-swx-nixl-pypi-local/release/<ver>/<build> \
     --reference auto --out-dir /tmp/inspect --no-publish
 
 # Two directories already on disk
