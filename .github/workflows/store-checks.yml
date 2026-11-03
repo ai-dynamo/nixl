@@ -1,0 +1,91 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: NIXL Store Checks
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'runtime/store/**'
+      - 'src/bindings/rust/**'
+      - '.github/workflows/store-checks.yml'
+  pull_request:
+    paths:
+      - 'runtime/store/**'
+      - 'src/bindings/rust/**'
+      - '.github/workflows/store-checks.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: store-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  fmt:
+    name: Rustfmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: runtime/store
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      # Version and components come from runtime/store/rust-toolchain.toml.
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      # Not --all: that also formats the nixl-sys path dependency.
+      - name: Check formatting
+        run: cargo fmt -- --check
+
+  check-and-test:
+    name: Clippy, Build & Test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: runtime/store
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends clang libclang-dev
+
+      # Version and components come from runtime/store/rust-toolchain.toml.
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: "runtime/store -> target"
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings
+
+      - name: Build workspace
+        run: cargo build --workspace --all-targets --locked
+
+      # libnixl is not installed, so nixl-sys builds its stub API and the
+      # tests that need real NIXL skip themselves.
+      - name: Run unit tests
+        run: |
+          export NSCONNECTOR_TEST_PEER="$PWD/target/debug/nixl-store-nsconnector-test-peer"
+          cargo test --workspace --locked

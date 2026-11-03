@@ -16,6 +16,7 @@ runs on-demand (`workflow_dispatch`, a PR comment, or a cron schedule).
 | [Copyright Checks](#copyright-checks-copyright-checksyml) | GitHub Actions | `pull_request` | Yes |
 | [PR Size Check](#pr-size-check-pr-size-checkyml) | GitHub Actions | `pull_request` | Yes |
 | [Python Checks](#python-checks-python-checksyml) | GitHub Actions | `pull_request` | Yes |
+| [NIXL Store Checks](#nixl-store-checks-store-checksyml) | GitHub Actions | `pull_request` / `push` to `main`, path-filtered | Only when `runtime/store/**` or `src/bindings/rust/**` change |
 | [Run Pre-Commit Hooks](#run-pre-commit-hooks-pre-commityml) | GitHub Actions | `push`, `pull_request` | Yes |
 | [Claude Code Review](#claude-code-review-claude-reviewyml) | GitHub Actions | `pull_request` (opened/synchronize/reopened) | Yes |
 | [External Contributor](#external-contributor-external_contributoryaml) | GitHub Actions | `pull_request_target` (opened, fork only) | Yes (fork PRs only) |
@@ -72,6 +73,11 @@ All files below live in `.github/workflows/`.
 - **Trigger:** `pull_request`.
 - **What it does:** Runs `.ci/scripts/check_prints.sh` against `./src`, `./test`, `./benchmark`, `./examples/python` to flag stray `print()` calls.
 - **Automatic on every PR:** Yes.
+
+### NIXL Store Checks (`store-checks.yml`)
+- **Trigger:** `pull_request` and `push` to `main`, only when `runtime/store/**`, `src/bindings/rust/**` (the Store builds `nixl-sys` from it) or the workflow file itself change.
+- **What it does:** Runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo build` and `cargo test` over the whole NIXL Store Rust workspace under `runtime/store/`, on a GitHub-hosted `ubuntu-24.04` runner. The Rust version comes from `runtime/store/rust-toolchain.toml`. libnixl is not installed: `nixl-sys` builds its stub API and the tests that need real NIXL skip themselves.
+- **Automatic on every PR:** No. It is path-filtered and therefore not a required check; a PR that does not touch the store never produces this status.
 
 ### Run Pre-Commit Hooks (`pre-commit.yml`)
 - **Trigger:** `push`, `pull_request`.
