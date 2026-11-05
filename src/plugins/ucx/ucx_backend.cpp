@@ -42,15 +42,26 @@
 #include "device/proxy/proxy_config.h"
 
 namespace {
+/**
+ * @brief SGL offload from config, disabled when the error-handling mode is failover
+ */
 [[nodiscard]] bool
-sglEnabledFromConfig() {
-    const bool enabled = nixl::config::getValueDefaulted("NIXL_UCX_SGL_ENABLE", false);
+sglEnabledFromConfig([[maybe_unused]] ucp_err_handling_mode_t err_handling_mode) {
+    // TODO: Remove NIXL_PLUGIN_UCX_SGL_ENABLE once SGL has had enough field exposure.
+    const auto configured =
+        nixl::config::getValueOptional<bool>("NIXL_PLUGIN_UCX_SGL_ENABLE", "NIXL_UCX_SGL_ENABLE");
 #ifdef HAVE_UCX_SGL_API
+    const bool enabled = configured.value_or(true);
+    if (enabled && isFailoverErrHandlingMode(err_handling_mode)) {
+        NIXL_DEBUG << "UCX SGL offload is not supported with failover error handling,"
+                   << " disabling SGL offload";
+        return false;
+    }
     NIXL_DEBUG << "UCX SGL offload " << (enabled ? "enabled" : "disabled");
     return enabled;
 #else
-    if (enabled) {
-        NIXL_WARN << "NIXL_UCX_SGL_ENABLE is set but NIXL was built without UCX SGL support";
+    if (configured.value_or(false)) {
+        NIXL_WARN << "NIXL_PLUGIN_UCX_SGL_ENABLE is set but NIXL was built without UCX SGL support";
     }
     return false;
 #endif
@@ -60,7 +71,7 @@ sglEnabledFromConfig() {
 errHandlingModeFromParams(const nixl_b_params_t *custom_params) {
     const auto opt = nixl::getBackendParamOptional<std::string>(
         custom_params, std::string(nixl_ucx_err_handling_param_name));
-    return opt ? ucx_err_mode_from_string(*opt) : UCP_ERR_HANDLING_MODE_PEER;
+    return opt ? ucx_err_mode_from_string(*opt) : nixl_ucx_default_err_handling_mode;
 }
 } // namespace
 
@@ -107,11 +118,14 @@ nixlUcxEngine::createWithMemoryPolicy(const nixlBackendInitParams &init_params,
 nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
                              size_t num_dedicated_workers,
                              nixl::ucx::MemoryRegistrationPolicy policy)
-    : nixlBackendEngine(&init_params),
+    : nixlBackendEngine(&init_params,
+                        nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::LOCAL |
+                            nixl_backend_capability_t::NOTIF |
+                            nixl_backend_capability_t::TRACE_CONTEXT),
       memoryPolicy_(std::move(policy)),
       errHandlingMode_(errHandlingModeFromParams(init_params.customParams)),
       sharedWorkerIndex_(1),
-      sglEnabled_(sglEnabledFromConfig()),
+      sglEnabled_(sglEnabledFromConfig(errHandlingMode_)),
       traceSink_(init_params.traceSink) {
     if (memoryPolicy_.validate && !memoryPolicy_.isStrict()) {
         throw std::invalid_argument("A memory policy must name its required device memory type");
@@ -153,7 +167,8 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
                                           engine_config,
                                           localAgent,
                                           memoryPolicy_.device_memory_type,
-                                          vram_memtype_hint_policy);
+                                          vram_memtype_hint_policy,
+                                          errHandlingMode_);
 
     if (!memoryPolicy_.isStrict()) {
         uc->warnAboutHardwareSupportMismatch();
@@ -670,53 +685,29 @@ nixlUcxEngine::postXfer(const nixl_xfer_op_t &operation,
 
     // TODO: assert that handle is empty/completed, as we can't post request before completion
 
+    // TODO: build the notification lazily, after the data is posted (slightly faster).
+    // Revisit with the serdes optimization and UCX memory pool for notifications.
+    std::string notif;
+    if (opt_args && opt_args->hasNotif) {
+        notif = buildNotif(opt_args->notifMsg,
+                           opt_args->traceContext,
+                           int_handle->traceRequestId,
+                           int_handle->traceExecution);
+    }
+    int_handle->setNotif(std::move(notif));
+
     ret = sendXferRange(operation, local, remote, remote_agent, handle, 0, lcnt);
     if (ret != NIXL_SUCCESS) {
         return ret;
     }
 
     recordPhase(traceSink_, nixl_trace_phase_t::WIRE_SUBMITTED, *int_handle);
-
-    ret = int_handle->status();
-    if (opt_args && opt_args->hasNotif && (ret == NIXL_SUCCESS || ret == NIXL_IN_PROG)) {
-        int_handle->notif = buildNotif(opt_args->notifMsg,
-                                       opt_args->traceContext,
-                                       int_handle->traceRequestId,
-                                       int_handle->traceExecution);
-        if (ret == NIXL_SUCCESS) {
-            ret = int_handle->sendNotif();
-            if (ret != NIXL_SUCCESS) {
-                return ret;
-            }
-
-            recordPhase(traceSink_, nixl_trace_phase_t::NOTIF_SENT, *int_handle);
-            ret = int_handle->status();
-        }
-    }
-
-    return ret;
+    return int_handle->hasPendingRequests() ? NIXL_IN_PROG : int_handle->status();
 }
 
 nixl_status_t nixlUcxEngine::checkXfer (nixlBackendReqH* handle) const
 {
     const auto int_handle = static_cast<nixlUcxBackendReqH *>(handle);
-    const nixl_status_t handle_status = int_handle->status();
-
-    if ((handle_status == NIXL_IN_PROG) || int_handle->notif.empty()) {
-        return handle_status;
-    }
-
-    if (handle_status != NIXL_SUCCESS) [[unlikely]] {
-        int_handle->notif.clear();
-        return handle_status;
-    }
-
-    const nixl_status_t status = int_handle->sendNotif();
-    if (status != NIXL_SUCCESS) {
-        return status;
-    }
-
-    recordPhase(traceSink_, nixl_trace_phase_t::NOTIF_SENT, *int_handle);
     return int_handle->status();
 }
 
@@ -833,10 +824,9 @@ nixlUcxEngine::buildNotif(const std::string &msg,
 nixl_status_t
 nixlUcxEngine::notifSendPriv(const std::string &remote_agent,
                              const std::string &msg,
-                             const nixlUcxEp &ep,
-                             nixlUcxReq *req) const {
+                             const nixlUcxEp &ep) const {
     return ep.sendAm(
-        nixl::ucx::am_cb_op_t::NOTIF_STR, buildNotif(msg, nullptr), UCP_AM_SEND_FLAG_EAGER, req);
+        nixl::ucx::am_cb_op_t::NOTIF_STR, buildNotif(msg, nullptr), UCP_AM_SEND_FLAG_EAGER);
 }
 
 ucx_connection_ptr_t

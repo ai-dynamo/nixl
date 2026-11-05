@@ -134,7 +134,15 @@ class nixlMetaDesc : public nixlBasicDesc {
 struct nixlRemoteMetaDesc : public nixlMetaDesc {
     std::string remoteAgent;
 
-    using nixlMetaDesc::nixlMetaDesc;
+    nixlRemoteMetaDesc() = default;
+
+    nixlRemoteMetaDesc(uintptr_t addr,
+                       size_t len,
+                       uint64_t dev_id,
+                       nixlBackendMD *metadata,
+                       const std::string &remote_agent)
+        : nixlMetaDesc(addr, len, dev_id, metadata),
+          remoteAgent(remote_agent) {}
 
     explicit nixlRemoteMetaDesc(const std::string &remote_agent)
         : nixlMetaDesc(),
@@ -170,10 +178,13 @@ public:
         : nixlStrideDesc(addr, len, dev_id, stride, count),
           metadataP(metadata) {}
 
-    [[nodiscard]] nixlMetaDesc
-    getMetaDesc(size_t idx, size_t size) const noexcept {
-        return nixlMetaDesc(
-            addr + static_cast<uintptr_t>(idx - start_idx) * stride, len * size, devId, metadataP);
+    void
+    getMetaDesc(nixlMetaDesc &desc, size_t idx, size_t size) const noexcept {
+        // TODO: Use nixlMetaDesc once it's inlined (API breaking release)
+        desc.addr = addr + static_cast<uintptr_t>(idx - start_idx) * stride;
+        desc.len = len * size;
+        desc.devId = devId;
+        desc.metadataP = metadataP;
     }
 };
 
