@@ -481,7 +481,7 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
         req->remote_key = remote_keys[remote_ep_id];
         req->rail_id = rail_id;
         // Submit: either enqueue for PT, or post directly
-        nixl_status_t status;
+        nixl_status_t status = NIXL_SUCCESS;
         if (rails_[rail_id]->isProgressThreadEnabled()) {
             // PT-owns-endpoint: enqueue for progress thread to post
             deferTransferRequest(op_type,
