@@ -113,8 +113,8 @@ nixlLibfabricTopology::discoverTopology() {
         }
         return status;
     }
-    // For EFA / CXI devices, build PCIe to Libfabric device mapping and full topology
-    if (provider_name == "efa" || provider_name == "cxi") {
+    // For EFA / CXI / Verbs devices, build PCIe to Libfabric device mapping and full topology
+    if (provider_name == "efa" || provider_name == "cxi" || provider_name == "verbs") {
         // Discover hardware topology using hwloc
         status = discoverHwlocTopology();
         if (status != NIXL_SUCCESS) {
