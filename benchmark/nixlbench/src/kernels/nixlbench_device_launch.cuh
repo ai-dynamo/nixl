@@ -12,7 +12,6 @@
 
 struct nixlbenchDeviceCounters {
     uint64_t done;
-    uint64_t error;
 };
 
 /**
@@ -25,7 +24,7 @@ struct nixlbenchDeviceCounters {
  * @a numRegions is data region count: group @c g owns indices @c g*numRegions .. @c
  * (g+1)*numRegions-1. The host must append a counter buffer after all data descriptors, at index @a
  * counterIndex. The counter buffer contains one @ref nixlbenchDeviceCounters slot per channel.
- * Each slot contains a done counter and an error counter.
+ * Each slot contains a done counter. Errors are returned to the local host.
  *
  * Every group in the launched block transfers @a numIterations times.
  * The block as a whole performs @c numIterations * num_groups list transfers.
@@ -44,6 +43,7 @@ struct nixlbenchDeviceXferParams {
     size_t regionSize; ///< Bytes per region for this transfer pattern
     uint64_t numIterations; ///< Per-group number of complete region-list transfers
     unsigned channelNum; ///< Logical channels shared by groups using group_id % channelNum
+    uint32_t postsPerDoorbell; ///< PUTs per group per doorbell; 0 or 1 means every PUT
     uint64_t *postDurationNs; ///< Per-iteration, per-group PUT posting duration output
     uint64_t *xferDurationNs; ///< Per-iteration, per-group completion polling duration output
     bool read = false; ///< GET the regions instead of PUT
@@ -74,18 +74,22 @@ nixlbenchLoadDeviceKernels();
  * Requires NIXL UCX GPU Device API support. @a block_threads must be in [1, 1024];
  * values greater than 32 must be a multiple of 32.
  *
- * On failure, logs to stderr. Synchronizes the device so device printf output from the kernel is
- * flushed before returning.
+ * On failure, logs to stderr. Synchronizes the launch stream so device printf output from the
+ * kernel is flushed before returning.
  *
  * @param params        Transfer parameters (handles, counts, size).
  * @param block_threads CUDA block dimension in the x direction.
- * @return NIXL_SUCCESS if the kernel launches and synchronizes without CUDA runtime errors;
+ * @param device_status Caller-owned device output buffer with one entry per group. Every group
+ *                      leader writes its final NIXL status; no initialization is needed.
+ *                      The caller must read and check these statuses after a successful return.
+ * @return NIXL_SUCCESS if the kernel launches and synchronizes successfully;
  *         NIXL_ERR_INVALID_PARAM for invalid parameters;
- *         NIXL_ERR_BACKEND for CUDA launch or synchronization failures.
- *         PUT failures are reported separately through the remote error counter; with
- *         @a params.read, the first failing GET status is returned instead.
+ *         NIXL_ERR_BACKEND for CUDA runtime failures. With @a params.read, the first failing
+ *         GET status is returned if the launch and synchronization succeed.
  */
 nixl_status_t
-nixlbenchLaunchDevicePut(const nixlbenchDeviceXferParams &params, unsigned block_threads);
+nixlbenchLaunchDevicePut(const nixlbenchDeviceXferParams &params,
+                         unsigned block_threads,
+                         nixl_status_t *device_status);
 
 #endif // NIXL_BENCHMARK_NIXLBENCH_SRC_KERNELS_NIXLBENCH_DEVICE_LAUNCH_CUH
