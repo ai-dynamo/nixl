@@ -80,20 +80,11 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     const auto bias_0_buffer = layout::BufferLayout<false>(output_token_layout, 1, num_combined_tokens, bias_0);
     const auto bias_1_buffer = layout::BufferLayout<false>(output_token_layout, 1, num_combined_tokens, bias_1);
 
-    // Main combine waits for final completion at larger batches; small hybrid batches poll their rows below.
-    // NOTES: PDL is used, please do not use `__ldg`
-    cudaGridDependencySynchronize();
-    EP_PROFILE_STAMP(profile_workspace, CombineReduceReady);
-
-    int64_t* ready_atomic_buff = nullptr;
-    if (use_incremental_combine) {
-        const auto ctx = nixl::load_context(topo.transport);
-        ready_atomic_buff = layout::WorkspaceLayout(ctx.local_base).get_combine_ready_atomic_buff();
-    }
-
-    // Read from buffers and do reduction
-    for (int token_idx = global_warp_idx; token_idx < num_combined_tokens; token_idx += kNumWarps * kNumSMs) {
-        // Preprocess all indices
+    struct TokenIndices {
+        int stored_dst_rank_idx;
+        uint32_t reduce_valid_mask;
+    };
+    const auto preprocess_token = [&](const int token_idx) -> TokenIndices {
         // NOTES: the "destination rank" here is the rank owning the expert: its domain (hybrid) or its position (direct)
         int stored_dst_rank_idx = -1, owner = -1;
         EP_STATIC_ASSERT(kNumTopk <= 32, "Too many top-k selections");
@@ -122,9 +113,53 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
                 return {true, stored_dst_rank_idx};
             }
         }();
-        auto reduce_valid_mask = should_deduplicate ?
+        const auto reduce_valid_mask = should_deduplicate ?
             ptx::gather(ptx::deduplicate(deduplicate_key, lane_idx) and stored_dst_rank_idx >= 0) :
             ptx::gather(stored_dst_rank_idx >= 0);
+        return {stored_dst_rank_idx, reduce_valid_mask};
+    };
+
+    using combine_vec_t = int4;
+    constexpr int kHiddenVec = kNumHiddenBytes / sizeof(combine_vec_t);
+    constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, 4>();
+    constexpr int kChunkVec = kUnrollFactor * 32;
+    constexpr int kSmallChunkVec = 32, kNumMaxSmallBatchTokens = 16;
+    const bool use_chunking = is_direct and num_combined_tokens < 1024;
+    const bool is_small_batch = use_chunking and num_combined_tokens <= kNumMaxSmallBatchTokens;
+    const int chunk_vec = is_small_batch ? kSmallChunkVec : kChunkVec;
+    // Small direct batches assign disjoint hidden slices to warps; otherwise each warp owns a row.
+    const int num_items_per_token = use_chunking ? kHiddenVec / chunk_vec : 1;
+    const int num_work_items = num_combined_tokens * num_items_per_token;
+
+    // These indices are immutable inputs; receive payload and bias loads stay after the main-kernel wait.
+    int cached_token_idx = -1;
+    TokenIndices token_indices = {-1, 0u};
+    if (use_chunking and global_warp_idx < num_work_items) {
+        cached_token_idx = global_warp_idx / num_items_per_token;
+        token_indices = preprocess_token(cached_token_idx);
+    }
+
+    // Main combine waits for final completion at larger batches; small hybrid batches poll their rows below.
+    // NOTES: PDL is used, please do not use `__ldg`
+    cudaGridDependencySynchronize();
+    EP_PROFILE_STAMP(profile_workspace, CombineReduceReady);
+
+    int64_t* ready_atomic_buff = nullptr;
+    if (use_incremental_combine) {
+        const auto ctx = nixl::load_context(topo.transport);
+        ready_atomic_buff = layout::WorkspaceLayout(ctx.local_base).get_combine_ready_atomic_buff();
+    }
+
+    // Read from buffers and do reduction
+    for (int item_idx = global_warp_idx; item_idx < num_work_items; item_idx += kNumWarps * kNumSMs) {
+        const int token_idx = item_idx / num_items_per_token;
+        const int chunk_idx = item_idx % num_items_per_token;
+        if (token_idx != cached_token_idx) {
+            token_indices = preprocess_token(token_idx);
+            cached_token_idx = token_idx;
+        }
+        const int stored_dst_rank_idx = token_indices.stored_dst_rank_idx;
+        const auto reduce_valid_mask = token_indices.reduce_valid_mask;
 
         // One lane per remote producing domain waits for this token's cumulative channel watermark
         if (use_incremental_combine) {
@@ -154,9 +189,6 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
 
         // Iterate over per-hidden-chunk stage
         // Specialize the gather slot count for the runtime layout.
-        using combine_vec_t = int4;
-        constexpr int kHiddenVec = kHidden * sizeof(nv_bfloat16) / sizeof(combine_vec_t);
-        constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, 4>();
         const auto reduce_with = [&]<int kNumTokensInLayout>() {
             int topk_slot_idx[kNumTokensInLayout];
             compute_topk_slots(
@@ -165,21 +197,28 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
                     return use_rank_layout ? ptx::exchange(stored_dst_rank_idx, idx) : idx;
                 }
             );
-            combine_reduce<kHiddenVec, kUnrollFactor, kNumTokensInLayout>(
-                lane_idx, topk_slot_idx, static_cast<combine_vec_t*>(tma_buffer.get_base_ptr()),
-                /* Get source base */ [=](int slot_idx) {
-                    return static_cast<combine_vec_t*>(
-                        comm_buffer.get_rank_buffer(slot_idx).get_token_buffer(token_idx).get_base_ptr());
-                },
-                /* Wait buffer release */ [=]() {
-                    ptx::tma_store_wait();
-                    __syncwarp();
-                },
-                /* Bias 0 */ bias_0 == nullptr ?
-                    nullptr : static_cast<combine_vec_t*>(bias_0_buffer.get_token_buffer(token_idx).get_base_ptr()),
-                /* Bias 1 */ bias_1 == nullptr ?
-                    nullptr : static_cast<combine_vec_t*>(bias_1_buffer.get_token_buffer(token_idx).get_base_ptr())
-            );
+            const auto reduce_chunk = [&]<int kChunkHiddenVec, int kChunkUnroll, bool kBatchRowLoads = false>(int vec_offset) {
+                combine_reduce<kChunkHiddenVec, kChunkUnroll, kNumTokensInLayout, kBatchRowLoads>(
+                    lane_idx, topk_slot_idx, static_cast<combine_vec_t*>(tma_buffer.get_base_ptr()) + vec_offset,
+                    [=](int slot_idx) {
+                        return static_cast<combine_vec_t*>(
+                            comm_buffer.get_rank_buffer(slot_idx).get_token_buffer(token_idx).get_base_ptr()) + vec_offset;
+                    },
+                    [=]() {
+                        ptx::tma_store_wait();
+                        __syncwarp();
+                    },
+                    bias_0 == nullptr ? nullptr :
+                        static_cast<combine_vec_t*>(bias_0_buffer.get_token_buffer(token_idx).get_base_ptr()) + vec_offset,
+                    bias_1 == nullptr ? nullptr :
+                        static_cast<combine_vec_t*>(bias_1_buffer.get_token_buffer(token_idx).get_base_ptr()) + vec_offset);
+            };
+            if (not use_chunking)
+                reduce_chunk.template operator()<kHiddenVec, kUnrollFactor>(0);
+            else if (is_small_batch)
+                reduce_chunk.template operator()<kSmallChunkVec, 1, true>(chunk_idx * kSmallChunkVec);
+            else
+                reduce_chunk.template operator()<kChunkVec, kUnrollFactor>(chunk_idx * kChunkVec);
         };
         switch (num_tokens_in_layout) {
             case 1: reduce_with.template operator()<1>(); break;
@@ -192,8 +231,10 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
 
         // Issue TMA copy
         if (ptx::elect_one_sync()) {
-            ptx::tma_store_1d(output_buffer.get_token_buffer(token_idx).get_base_ptr(),
-                              tma_buffer.get_base_ptr(), kNumHiddenBytes);
+            const int byte_offset = chunk_idx * chunk_vec * sizeof(combine_vec_t);
+            const int num_bytes = use_chunking ? chunk_vec * sizeof(combine_vec_t) : kNumHiddenBytes;
+            ptx::tma_store_1d(math::advance_ptr<int8_t>(output_buffer.get_token_buffer(token_idx).get_base_ptr(), byte_offset),
+                              math::advance_ptr<int8_t>(tma_buffer.get_base_ptr(), byte_offset), num_bytes);
             ptx::tma_store_commit();
         }
         __syncwarp();
