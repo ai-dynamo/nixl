@@ -2716,7 +2716,8 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            1,
                            xferBenchConfig::num_threads,
                            1,
-                           prepop_stats);
+                           prepop_stats,
+                           &terminate);
         if (ret < 0) {
             std::cerr << "Failed to pre-populate for QUERY (block_size=" << block_size << ")"
                       << std::endl;
@@ -2783,7 +2784,8 @@ xferBenchNixlWorker::transfer(size_t block_size,
                                plan.descriptor_depth,
                            xferBenchConfig::num_threads,
                            plan.descriptor_depth,
-                           prepop_stats);
+                           prepop_stats,
+                           &terminate);
         if (ret < 0) {
             std::cerr << "DOCA_MEMOS: Failed to pre-populate keys for READ (block_size="
                       << block_size << ")" << std::endl;
@@ -2805,7 +2807,8 @@ xferBenchNixlWorker::transfer(size_t block_size,
                                plan.descriptor_depth,
                            xferBenchConfig::num_threads,
                            plan.descriptor_depth,
-                           verify_stats);
+                           verify_stats,
+                           &terminate);
         if (ret < 0) {
             std::cerr << "DOCA_MEMOS: Verification failed - retrieve operations failed after "
                          "pre-population (block_size="
