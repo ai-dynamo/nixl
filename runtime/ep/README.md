@@ -334,6 +334,11 @@ writers. These are samples from different warps, not additive phase durations:
 - Entry and barrier markers sample each participating warp. Dispatch count
   reduction/exchange markers sample block 0's notify warps; prefix markers
   sample its two prefix-sum warps.
+- In direct mode, `entry_barrier` samples passage through READY publication;
+  only block 0 publishes, and other blocks do not wait. The last
+  `dispatch.final_barrier` and `combine.main_end`
+  samples include the peer ARRIVED exchange; dispatch also includes the notify
+  tail. Earlier samples can precede ARRIVED.
 - `copy_ready` and `reduce_ready` follow the PDL dependency wait. Incremental
   combine can still wait for remote contributions inside the reduction body.
 - `*_submitted` markers mean the role issued its work; they do not wait for

@@ -123,13 +123,11 @@ adaptive_combine_impl(nv_bfloat16* x,
     // Transport handle. Each warp is a channel, spread over the fixed launch grid and the context's channel count (`comm::get_channel_idx`)
     const auto transport = nixl::NIXLTransport(ctx, comm::get_channel_idx<kNumLaunchSMs, kNumChannelsPerSM>(sm_idx, channel_in_sm_idx, ctx.num_channels));
 
-    // Global parallel barriers for scale-out subteam and scale-up subteam
-    // The hybrid entry synchronizes all blocks before the peer barrier; direct mode skips that initial synchronization.
+    // Direct writers acquire each destination's READY below; hybrid synchronizes the grid before its peer barrier.
     const bool is_direct = kDirectOnly or topo.mode == topology::kModeDirect;
     const bool use_incremental_combine = not kDirectOnly and combine_policy::use_incremental(topo, num_combined_tokens);
     if (is_direct) {
-        comm::gpu_barrier_rt<kNumThreads, kNumTimeoutCycles, comm::kCombineTag0, kNumMaxScaleupRanks, false, false, true>(
-            ctx, workspace_layout, topo, sm_idx, thread_idx, not kDirectOnly);
+        comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(transport, workspace_layout, topo, sm_idx, thread_idx);
     } else {
         // Reset both completion protocols before the entry barrier lets remote producers send.
         if (warp_idx >= kNumScaleupWarps and topo.is_scaleout_active(lane_idx)) {
@@ -186,6 +184,12 @@ adaptive_combine_impl(nv_bfloat16* x,
         const auto rotated_warp_idx = (warp_idx + scaleup_rank_idx) % kNumWarps;
         const auto global_warp_idx = rotated_warp_idx * kNumLaunchSMs + sm_idx;
 
+        comm::AcquiredReadyMask<kNumMaxScaleupRanks> acquired_ready;
+        const auto acquire_ready = [&](const int& pos) {
+            comm::peer_ready_acquire_rt<kNumTimeoutCycles, comm::kDirectCombineTag, kNumMaxScaleupRanks>(
+                acquired_ready, workspace_layout, topo, pos);
+        };
+
         // Do TMA writes into the remote buffers: static partition over the active warps
         const int num_tokens_per_warp = math::ceil_div(num_reduced_tokens, kNumLaunchSMs * kNumWarps);
         const int token_start_idx = num_tokens_per_warp * global_warp_idx;
@@ -211,6 +215,9 @@ adaptive_combine_impl(nv_bfloat16* x,
                     stored_topk_slot_idx = __ldg(src_metadata + i * kMetadataStride + (2 + lane_idx));
                 __syncwarp();
             }
+
+            // Every lane acquires before any arm can issue the row's remote TMA stores.
+            acquire_ready(position_of(src_rank_idx));
 
             // 3 cases:
             //  - no expand + no reduce, or expand + no reduce
@@ -271,9 +278,15 @@ adaptive_combine_impl(nv_bfloat16* x,
 
         EP_PROFILE_STAMP(ctx.local_base, CombineScaleupSubmitted);
 
-        // Final barrier to ensure data arrival (the hybrid roles use NVLink tails and scale-out completion counters)
-        comm::gpu_barrier_rt<kNumThreads, kNumTimeoutCycles, comm::kCombineTag1, kNumMaxScaleupRanks, true, true, false>(
-            ctx, workspace_layout, topo, sm_idx, thread_idx, not kDirectOnly);
+        // Every row store completes before the grid arrival; only the last block exchanges ARRIVED.
+        constexpr int kEndBarrierIndex = 1;
+        const bool is_last = comm::direct_grid_arrive<kNumThreads, kEndBarrierIndex>(
+            workspace_layout.get_direct_grid_counter_ptr(), kNumLaunchSMs);
+        if (is_last and warp_idx == 0) {
+            comm::peer_arrived_exchange_rt<kNumTimeoutCycles, comm::kDirectCombineTag, kNumMaxScaleupRanks>(
+                transport, workspace_layout, topo, lane_idx);
+            cudaTriggerProgrammaticLaunchCompletion();
+        }
         EP_PROFILE_STAMP(ctx.local_base, CombineMainEnd);
         return;
     }

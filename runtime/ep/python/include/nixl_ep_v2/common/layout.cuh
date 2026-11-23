@@ -47,7 +47,7 @@ struct WorkspaceLayout {
     static int64_t get_num_bytes() {
         return kNumNotifyReductionBytes + kNumScaleupCountBytes + kNumScaleupAtomicCounterBytes +
                kNumScaleoutRankCountBytes + kNumScaleoutExpertCountBytes + kNumChannelScaleupTailBytes +
-               kNumPeerBarrierBytes + 2 * kNumReadyAtomicBytes + sizeof(profile::Header);
+               kNumPeerBarrierBytes + 2 * kNumReadyAtomicBytes + sizeof(profile::Header) + sizeof(unsigned);
     }
 
     __forceinline__ __device__ __host__ int64_t* get_notify_reduction_workspace_ptr() const {
@@ -126,6 +126,11 @@ struct WorkspaceLayout {
 
     __forceinline__ __device__ __host__ profile::Header* get_profile_header() const {
         return math::advance_ptr<profile::Header>(get_combine_ready_atomic_buff(), kNumReadyAtomicBytes);
+    }
+
+    // Local last-block arrival counter for direct mode; zero at rest, initialized with the whole workspace.
+    __forceinline__ __device__ __host__ unsigned* get_direct_grid_counter_ptr() const {
+        return math::advance_ptr<unsigned>(get_profile_header(), sizeof(profile::Header));
     }
 
 };

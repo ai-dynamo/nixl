@@ -107,6 +107,7 @@ adaptive_dispatch_impl(
 
     // Named barrier indices
     constexpr int kNotifyBarrierIndex = 1;
+    constexpr int kEndBarrierIndex = 2;
 
     // The data warp's channel: SM-major for the hybrid roles (one scale-out and one forward warp per channel); the direct path numbers its own
     const int channel_in_sm_idx = (warp_idx - kNumNotifyWarps) % kNumChannelsPerSM;
@@ -116,9 +117,12 @@ adaptive_dispatch_impl(
     const auto transport = nixl::NIXLTransport(ctx, comm::get_channel_idx<kNumLaunchSMs, kNumChannelsPerSM, true>(
         sm_idx, channel_in_sm_idx, ctx.num_channels, warp_idx < kNumNotifyWarps));
 
-    // Global parallel barriers for scale-out subteam and scale-up subteam
-    comm::gpu_barrier_rt<kNumThreads, kNumTimeoutCycles, comm::kHybridDispatchTag0, kNumMaxScaleupRanks, false, false, true>(
-        ctx, workspace_layout, topo, sm_idx, thread_idx, kNumMaxScaleoutRanks > 1);
+    // Direct writers acquire each destination's READY below; hybrid retains its team entry barrier.
+    if (is_direct)
+        comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(transport, workspace_layout, topo, sm_idx, thread_idx);
+    else
+        comm::gpu_barrier_rt<kNumThreads, kNumTimeoutCycles, comm::kHybridDispatchTag0, kNumMaxScaleupRanks, false, false, true>(
+            ctx, workspace_layout, topo, sm_idx, thread_idx, kNumMaxScaleoutRanks > 1);
     EP_PROFILE_STAMP(ctx.local_base, DispatchEntryBarrier);
 
     // The golden layout during the whole process for both scale-out and forward warps
@@ -174,6 +178,31 @@ adaptive_dispatch_impl(
             ptx::cp_async_mbarrier_arrive(mbarrier_ptr);
             __syncwarp();
         }
+    };
+
+    comm::AcquiredReadyMask<kNumMaxScaleupRanks> acquired_ready;
+    const auto acquire_ready = [&](const int& pos) {
+        comm::peer_ready_acquire_rt<kNumTimeoutCycles, comm::kDirectDispatchTag, kNumMaxScaleupRanks>(
+            acquired_ready, workspace_layout, topo, pos);
+    };
+
+    // Every launched thread joins exactly once. SM 0's notify warps join after outgoing counts, then receive counts
+    // and form prefix sums while the last block's final data warp handles ARRIVED. The epilogue's dependency wait
+    // still waits for full kernel completion, including that deferred notify tail.
+    constexpr int kArrivedExchangeWarpIndex = kNumThreads / 32 - 1;
+    EP_STATIC_ASSERT(kArrivedExchangeWarpIndex >= kNumNotifyWarps, "ARRIVED requires a data warp");
+    bool end_sequence_done = false;
+    const auto end_sequence = [&]() {
+        const bool is_last = comm::direct_grid_arrive<kNumThreads, kEndBarrierIndex>(
+            workspace_layout.get_direct_grid_counter_ptr(), kNumLaunchSMs);
+        if (is_last and warp_idx == kArrivedExchangeWarpIndex) {
+            for (int pos = lane_idx; pos < num_scaleup_ranks; pos += 32)
+                workspace_layout.get_scaleup_atomic_sender_counter()[pos] = 0;
+            comm::peer_arrived_exchange_rt<kNumTimeoutCycles, comm::kDirectDispatchTag, kNumMaxScaleupRanks>(
+                transport, workspace_layout, topo, lane_idx);
+            cudaTriggerProgrammaticLaunchCompletion();
+        }
+        end_sequence_done = true;
     };
 
     // Different warp roles
@@ -269,6 +298,7 @@ adaptive_dispatch_impl(
                 for (int i = thread_idx; i < num_scaleup_ranks; i += kNumNotifyThreads) {
                     if (not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, i))
                         continue;
+                    acquire_ready(i);
                     const auto dst_rank_counter = workspace_layout.get_scaleup_rank_count_ptr<false>() + scaleup_rank_idx;
                     transport.put_value<int64_t>(dst_rank_counter, static_cast<int64_t>(rank_count[scaleout_rank_idx * num_scaleup_ranks + i]),
                                                  topology::scaleup_peer<kNumMaxScaleupRanks>(topo, i));
@@ -280,6 +310,7 @@ adaptive_dispatch_impl(
                     const auto dst_rank = i / num_experts_per_rank;
                     if (not topology::is_rank_active<kNumMaxScaleupRanks>(topo, dst_rank))
                         continue;
+                    acquire_ready(position_of(dst_rank));
                     const auto idx = num_experts_per_rank * rank_idx + (i % num_experts_per_rank);
                     transport.put_value<int64_t>(
                         workspace_layout.get_scaleup_expert_count_ptr<false>() + idx,
@@ -288,6 +319,9 @@ adaptive_dispatch_impl(
 
                 // This is necessary, as the waited results will rewrite the shared memory
                 ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+
+                // Outgoing counts precede this block's arrival; receiving and clearing incoming counts may overlap ARRIVED.
+                end_sequence();
 
                 // Wait for rank and expert count: `num_scaleup_ranks` rank slots (writer = position `i`), then the
                 // `num_experts` expert slots (writer = the rank index owning expert `i - num_scaleup_ranks`)
@@ -587,6 +621,7 @@ adaptive_dispatch_impl(
 
             // Issue TMA NVLink stores
             if (stored_dst_slot_idx >= 0) {
+                acquire_ready(position_of(stored_dst_rank_idx));
                 const auto dst_ptr = transport.get_p2p_ptr(recv_buffer.get_token_buffer(stored_dst_slot_idx).get_base_ptr(),
                                                                    topology::scaleup_peer<kNumMaxScaleupRanks>(topo, position_of(stored_dst_rank_idx)));
                 ptx::tma_store_1d(dst_ptr, tma_buffer.get_base_ptr(), tma_buffer.get_num_bytes<false>());
@@ -882,6 +917,13 @@ adaptive_dispatch_impl(
         }
         __syncwarp();
         EP_PROFILE_STAMP(ctx.local_base, DispatchForwardSubmitted);
+    }
+
+    if (is_direct) {
+        if (not end_sequence_done)
+            end_sequence();
+        EP_PROFILE_STAMP(ctx.local_base, DispatchFinalBarrier);
+        return;
     }
 
     // Scale-up barrier to ensure data arrival

@@ -162,6 +162,24 @@ __forceinline__ __device__ void named_barrier(int idx) {
     asm volatile("bar.sync %0, %1;" ::"r"(idx), "r"(kNumThreads));
 }
 
+// Unlike named_barrier, these barriers allow participating warps to arrive from different code locations.
+template <int kNumThreads>
+__forceinline__ __device__ void cta_barrier(int idx) {
+    asm volatile("barrier.cta.sync %0, %1;" :: "r"(idx), "r"(kNumThreads) : "memory");
+}
+
+template <int kNumThreads>
+__forceinline__ __device__ bool cta_barrier_or(int idx, bool pred) {
+    int result;
+    asm volatile("{\n\t"
+                 ".reg .pred p, q;\n\t"
+                 "setp.ne.b32 p, %2, 0;\n\t"
+                 "barrier.cta.red.or.pred q, %1, %3, p;\n\t"
+                 "selp.b32 %0, 1, 0, q;\n\t"
+                 "}" : "=r"(result) : "r"(idx), "r"(static_cast<int>(pred)), "r"(kNumThreads) : "memory");
+    return result != 0;
+}
+
 /// LD/ST instructions
 __forceinline__ __device__ int4 ldg_with_gez_pred(const int4* ptr, int value, TMACacheHint cache_hint = TMACacheHint::kEvictFirst) {
     int4 ret = make_int4(0, 0, 0, 0);
@@ -250,6 +268,16 @@ __forceinline__ __device__ void st_release_sys(void* ptr, dtype_t value) {
     } else {
         EP_STATIC_ASSERT(sizeof(dtype_t) == 4 or sizeof(dtype_t) == 8, "Invalid data type length");
     }
+}
+
+__forceinline__ __device__ unsigned atom_add_acq_rel_gpu(unsigned* ptr, unsigned value) {
+    unsigned old;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(ptr), "r"(value) : "memory");
+    return old;
+}
+
+__forceinline__ __device__ void st_relaxed_gpu(unsigned* ptr, unsigned value) {
+    asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" :: "l"(ptr), "r"(value) : "memory");
 }
 
 // Adjust registers
