@@ -37,13 +37,14 @@ buffer::buffer(int64_t num_buffer_bytes,
                int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                int world_rank,
                int num_nixl_channels, const std::string& agent_name_prefix,
-               int num_experts_per_rank, int num_launch_sms):
+               int num_experts_per_rank, int num_launch_sms, bool dynamic_take):
     num_buffer_bytes(num_buffer_bytes),
     explicitly_destroy(explicitly_destroy),
     comm_stream(get_global_comm_stream()),
     allow_multiple_reduction(allow_multiple_reduction),
     use_fp8_dispatch(use_fp8_dispatch),
     prefer_overlap_with_compute(prefer_overlap_with_compute),
+    dynamic_take(dynamic_take),
     max_num_scaleout_ranks(max_num_scaleout_ranks), max_num_scaleup_ranks(max_num_scaleup_ranks),
     num_experts_per_rank(num_experts_per_rank),
     num_launch_sms(num_launch_sms) {
@@ -701,6 +702,7 @@ buffer::dispatch(const torch::Tensor& x,
                     num_smem_bytes,
                     num_gpu_timeout_cycles,
                     do_cpu_sync,
+                    dynamic_take,
                     comm_stream);
 
     // Received token counters
@@ -988,6 +990,7 @@ buffer::combine(const torch::Tensor& x,
         num_channels_per_sm,
         jit::device_runtime->get_num_smem_bytes(),
         use_expanded_layout, allow_multiple_reduction,
+        dynamic_take,
         comm_stream);
 
     // Allocate output tensors
@@ -1033,7 +1036,7 @@ void register_apis(pybind11::module_& m) {
         .def("current_stream_wait", &EventHandle::current_stream_wait);
 
     pybind11::class_<buffer>(m, "ElasticBuffer")
-        .def(pybind11::init<int64_t, bool, bool, bool, int, int, bool, int, int, int, int, std::string, int, int>())
+        .def(pybind11::init<int64_t, bool, bool, bool, int, int, bool, int, int, int, int, std::string, int, int, bool>())
         .def("destroy", &buffer::destroy)
         .def("get_comm_stream", &buffer::get_comm_stream)
         .def("update_topology_masks", &buffer::update_topology_masks)

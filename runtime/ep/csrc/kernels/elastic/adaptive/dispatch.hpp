@@ -40,6 +40,7 @@ public:
         void* buffer; void* send_buffer;
         void* mapped_host_workspace;
         const topology::EPTopology* topology;
+        bool dynamic_take;
         int num_max_tokens_per_rank;
 
         jit::LaunchArgs launch_args;
@@ -79,6 +80,7 @@ static void __instantiate_kernel() {
             args.buffer, args.send_buffer,
             args.mapped_host_workspace,
             args.topology,
+            args.dynamic_take,
             args.num_max_tokens_per_rank));
     }
 };
@@ -142,6 +144,7 @@ static void launch_dispatch(void* x, void* sf,
                             int num_smem_bytes,
                             int64_t num_timeout_cycles,
                             bool do_cpu_sync,
+                            bool dynamic_take,
                             const at::cuda::CUDAStream& stream) {
     // Notify warps, then the scale-out and forward warps: each channel owns one warp of each kind
     const int num_threads = (kNumNotifyWarps + 2 * num_channels_per_sm) * 32;
@@ -166,6 +169,7 @@ static void launch_dispatch(void* x, void* sf,
         .buffer = buffer, .send_buffer = send_buffer,
         .mapped_host_workspace = mapped_host_workspace,
         .topology = topology,
+        .dynamic_take = dynamic_take,
         .num_max_tokens_per_rank = num_max_tokens_per_rank,
         // NOTES: make cluster dim 2 to overlap with clustered computation kernels
         .launch_args = jit::LaunchArgs(num_launch_sms, num_threads, num_smem_bytes, 2, true)};

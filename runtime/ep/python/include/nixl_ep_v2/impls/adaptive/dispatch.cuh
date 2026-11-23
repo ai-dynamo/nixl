@@ -50,6 +50,7 @@ adaptive_dispatch_impl(
     void* buffer, void* send_buffer,
     void* mapped_host_workspace,
     const topology::EPTopology* topology_ptr,
+    const bool dynamic_take,
     const int num_max_tokens_per_rank) {
     nixl::require_gpu_rdma<(kNumMaxScaleoutRanks > 1)>();
     EP_STATIC_ASSERT(kNumNotifyWarps % 4 == 0, "Invalid warpgroup size");
@@ -181,7 +182,7 @@ adaptive_dispatch_impl(
     };
 
     comm::AcquiredReadyMask<kNumMaxScaleupRanks> acquired_ready;
-    const auto acquire_ready = [&](const int& pos) {
+    const auto acquire_ready = [&](int pos) {
         comm::peer_ready_acquire_rt<kNumTimeoutCycles, comm::kDirectDispatchTag, kNumMaxScaleupRanks>(
             acquired_ready, workspace_layout, topo, pos);
     };
@@ -196,6 +197,9 @@ adaptive_dispatch_impl(
         const bool is_last = comm::direct_grid_arrive<kNumThreads, kEndBarrierIndex>(
             workspace_layout.get_direct_grid_counter_ptr(), kNumLaunchSMs);
         if (is_last and warp_idx == kArrivedExchangeWarpIndex) {
+            // Every data warp has finished claiming; reset before publishing ARRIVED.
+            if (lane_idx == 0)
+                *workspace_layout.get_take_counter_ptr(0) = 0u;
             for (int pos = lane_idx; pos < num_scaleup_ranks; pos += 32)
                 workspace_layout.get_scaleup_atomic_sender_counter()[pos] = 0;
             comm::peer_arrived_exchange_rt<kNumTimeoutCycles, comm::kDirectDispatchTag, kNumMaxScaleupRanks>(
@@ -572,8 +576,20 @@ adaptive_dispatch_impl(
         // `num_max_tokens_per_rank` that an extent above 1 adds stay unused in direct mode)
         const auto recv_buffer = scaleup_buffer.get_rank_buffer(scaleup_rank_idx);
 
+        // Keep the first wave static; faster warps claim subsequent tokens while their previous stores drain.
+        // Small batches and explicit opt-out retain the original partition without a scheduling atomic.
+        const bool take_tokens = dynamic_take and num_tokens > num_data_channels;
+        const auto next_token = [&](int token_idx) {
+            if (not take_tokens)
+                return token_idx + num_data_channels;
+            int next = 0;
+            if (lane_idx == 0)
+                next = num_data_channels + static_cast<int>(atomicAdd(workspace_layout.get_take_counter_ptr(0), 1u));
+            return __shfl_sync(0xffffffff, next, 0);
+        };
+
         // Iterate all tokens
-        for (int token_idx = channel_idx; token_idx < num_tokens; token_idx += num_data_channels) {
+        for (int token_idx = channel_idx; token_idx < num_tokens; token_idx = next_token(token_idx)) {
             // Wait TMA store arrivals
             ptx::tma_store_wait();
             __syncwarp();

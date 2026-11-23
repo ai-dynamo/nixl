@@ -44,10 +44,15 @@ struct WorkspaceLayout {
     // Separate completion words: dispatch clears its counters; combine keeps watermarks for the reduction epilogue
     static constexpr int64_t kNumReadyAtomicBytes = static_cast<int64_t>(adaptive::kNumMaxChannels) * topology::kNumMaxScaleoutRanksCap * sizeof(int64_t);
 
+    // Direct work counters share a separate line: [0] dispatch tokens, [1] combine row chunks.
+    // Pad the profile header and direct grid counter; preserve every existing control offset.
+    static constexpr int64_t kNumTakeCounterBytes = 128;
+    static constexpr int64_t kNumProfileTailBytes = math::constexpr_align<int64_t>(sizeof(profile::Header) + sizeof(unsigned), kNumTakeCounterBytes);
+
     static int64_t get_num_bytes() {
         return kNumNotifyReductionBytes + kNumScaleupCountBytes + kNumScaleupAtomicCounterBytes +
                kNumScaleoutRankCountBytes + kNumScaleoutExpertCountBytes + kNumChannelScaleupTailBytes +
-               kNumPeerBarrierBytes + 2 * kNumReadyAtomicBytes + sizeof(profile::Header) + sizeof(unsigned);
+               kNumPeerBarrierBytes + 2 * kNumReadyAtomicBytes + kNumProfileTailBytes + kNumTakeCounterBytes;
     }
 
     __forceinline__ __device__ __host__ int64_t* get_notify_reduction_workspace_ptr() const {
@@ -131,6 +136,10 @@ struct WorkspaceLayout {
     // Local last-block arrival counter for direct mode; zero at rest, initialized with the whole workspace.
     __forceinline__ __device__ __host__ unsigned* get_direct_grid_counter_ptr() const {
         return math::advance_ptr<unsigned>(get_profile_header(), sizeof(profile::Header));
+    }
+
+    __forceinline__ __device__ __host__ unsigned* get_take_counter_ptr(int idx) const {
+        return math::advance_ptr<unsigned>(get_profile_header(), kNumProfileTailBytes) + idx;
     }
 
 };

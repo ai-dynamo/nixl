@@ -283,6 +283,7 @@ class ElasticBuffer:
         num_gpu_timeout_secs: int = 100,
         explicitly_destroy: bool = False,
         num_launch_sms: int = 24,
+        dynamic_take: Optional[bool] = None,
     ):
         """
         Initialize this rank's buffer without accessing a Store or waiting for peers.
@@ -311,6 +312,9 @@ class ElasticBuffer:
             deterministic: whether to sort received tokens deterministically (eager execution only).
             allow_multiple_reduction: whether to allow multiple reductions in combine.
             prefer_overlap_with_compute: whether to prefer overlapping communication with compute.
+            dynamic_take: None (default) and True permit dynamic work assignment in direct mode; False disables it.
+                Small direct workloads retain static assignment; hybrid scheduling is unchanged.
+                This permission is fixed for the buffer lifetime; each graph replay uses the live topology.
             store: required Store used by default for `connect_ranks`; not accessed during construction.
             num_cpu_timeout_secs: timeout for CPU synchronization, in seconds.
             num_gpu_timeout_secs: timeout for GPU operations, in seconds.
@@ -318,6 +322,8 @@ class ElasticBuffer:
         """
         if store is None:
             raise ValueError("ElasticBuffer requires a Store at construction")
+        if dynamic_take is not None and type(dynamic_take) is not bool:
+            raise TypeError("dynamic_take must be None, True, or False")
         if (
             any(
                 type(value) is not int
@@ -380,6 +386,7 @@ class ElasticBuffer:
             uuid.uuid4().hex,
             num_experts_per_rank,
             num_launch_sms,
+            dynamic_take is not False,
         )
         # Complete local initialization before callers use the buffer on another stream.
         torch.cuda.synchronize()
