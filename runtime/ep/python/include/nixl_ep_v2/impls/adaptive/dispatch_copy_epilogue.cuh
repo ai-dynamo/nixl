@@ -38,7 +38,7 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
     EP_PROFILE_STAMP(workspace, DispatchCopyEntry);
 
     // Topology
-    const auto topo = topology::load(topology_ptr);
+    const auto topo = topology::load<false>(topology_ptr);
     const int num_scaleout_ranks = topo.num_scaleout_ranks, num_scaleup_ranks = topo.num_scaleup_ranks;
     const int scaleout_rank_idx = topo.scaleout_rank_idx, scaleup_rank_idx = topo.scaleup_rank_idx;
     constexpr int num_channels = kNumChannelsPerSM * kNumLaunchSMs;

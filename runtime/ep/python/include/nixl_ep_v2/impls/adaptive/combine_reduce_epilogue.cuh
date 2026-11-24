@@ -22,6 +22,7 @@ template <bool kUseExpandedLayout, bool kAllowMultipleReduction, bool kDirectOnl
           int kHidden,
           int kNumExpertsPerRank, int kNumTopk,
           int64_t kNumTimeoutCycles,
+          int kDirection = kFused,
           int kNumThreads = kNumWarps * 32,
           int kNumHiddenBytes = kHidden * sizeof(nv_bfloat16)>
 __global__ void __launch_bounds__(kNumThreads, 1)
@@ -34,7 +35,8 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
                              const topology::EPTopology* topology_ptr,
                              const int num_max_tokens_per_rank) {
     // Topology
-    const auto topo = topology::load(topology_ptr);
+    const bool isAfd = kDirection != kFused;
+    const auto topo = topology::load<isAfd>(topology_ptr);
 #if defined(EP_ADAPTIVE_PROFILE) && EP_ADAPTIVE_PROFILE
     const auto profile_workspace = nixl::load_context(topo.transport).local_base;
 #endif
@@ -42,13 +44,13 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     const int num_scaleout_ranks = topo.num_scaleout_ranks, num_scaleup_ranks = topo.num_scaleup_ranks;
     constexpr int num_channels = kNumChannelsPerSM * kNumLaunchSMs;
     const int num_experts_per_rank = kNumExpertsPerRank;
+    const bool is_direct = kDirectOnly or topo.mode == topology::kModeDirect;
     const int num_tokens_in_scaleup_layout = get_num_tokens_in_layout(kAllowMultipleReduction, num_scaleup_ranks, kNumTopk);
 
     // Which rows hold the data to reduce:
     //   hybrid: the scale-out receive rows, indexed by the scale-out rank (domain) owning the expert
     //   direct: the scale-up rows (the direct receive buffer), indexed by the position of the rank owning the expert
     //           (see the direct-mode note in `dispatch.cuh`)
-    const bool is_direct = kDirectOnly or topo.mode == topology::kModeDirect;
     const int num_reduce_ranks = is_direct ? num_scaleup_ranks : num_scaleout_ranks;
     const bool use_rank_layout = elastic::use_rank_layout(kAllowMultipleReduction, num_reduce_ranks, kNumTopk);
     const int num_tokens_in_layout = get_num_tokens_in_layout(kAllowMultipleReduction, num_reduce_ranks, kNumTopk);
@@ -90,12 +92,20 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
         if (lane_idx < kNumTopk) {
             const int dst_expert_idx = static_cast<int>(combined_topk_idx[token_idx * kNumTopk + lane_idx]);
             owner = dst_expert_idx >= 0 ? dst_expert_idx / num_experts_per_rank : -1;
-            const int owner_slot = topology::rank_slot(topo, owner);
-            const int owner_domain = owner_slot / kNumMaxScaleupRanks, owner_position = owner_slot % kNumMaxScaleupRanks;
-            // A selection of a masked rank's expert was dropped at dispatch: no row to reduce, weight zero
-            if (owner >= 0 and (owner_slot < 0 or not topo.is_active(owner_domain, owner_position)))
-                owner = -1;
-            stored_dst_rank_idx = owner >= 0 ? (is_direct ? owner_position : owner_domain) : -1;
+            if constexpr (kDirection == kRecv) {
+                const int extent = topology::ffn_extent_rank(topo, owner);
+                if (extent < 0)
+                    owner = -1;
+                else
+                    stored_dst_rank_idx = extent % num_scaleup_ranks;
+            } else {
+                const int owner_slot = topology::rank_slot(topo, owner);
+                const int owner_domain = owner_slot / kNumMaxScaleupRanks, owner_position = owner_slot % kNumMaxScaleupRanks;
+                // A selection of a masked rank's expert was dropped at dispatch: no row to reduce, weight zero
+                if (owner >= 0 and (owner_slot < 0 or not topo.is_active(owner_domain, owner_position)))
+                    owner = -1;
+                stored_dst_rank_idx = owner >= 0 ? (is_direct ? owner_position : owner_domain) : -1;
+            }
         }
         __syncwarp();
 

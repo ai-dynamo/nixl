@@ -27,6 +27,7 @@ public:
         int hidden;
         int num_topk;
         int64_t num_timeout_cycles;
+        Direction direction;
 
         // Parameters
         nv_bfloat16* x;
@@ -48,7 +49,7 @@ public:
 using namespace nixl::runtime::ep::elastic::adaptive;
 
 static void __instantiate_kernel() {
-    auto ptr = reinterpret_cast<void*>(&adaptive_combine_impl<%s, %s, %s, %d, %d, %d, %d, %d, %d, %d, %s>);
+    auto ptr = reinterpret_cast<void*>(&adaptive_combine_impl<%s, %s, %s, %d, %d, %d, %d, %d, %d, %d, %s, %d>);
 }
 )",
                            args.use_expanded_layout ? "true" : "false", args.allow_multiple_reduction ? "true" : "false",
@@ -60,7 +61,8 @@ static void __instantiate_kernel() {
                            args.num_topk,
                            args.num_timeout_cycles,
                            args.launch_args.num_threads / 32,
-                           args.cache_peer_bases ? "true" : "false");
+                           args.cache_peer_bases ? "true" : "false",
+                           static_cast<int>(args.direction));
     }
 
     static void launch_impl(jit::KernelHandle kernel, const jit::LaunchConfigHandle& config, Args args) {
@@ -91,7 +93,8 @@ static void launch_combine(void* x,
                            int num_channels_per_sm,
                            int num_smem_bytes,
                            bool use_expanded_layout, bool allow_multiple_reduction,
-                           const at::cuda::CUDAStream& stream) {
+                           const at::cuda::CUDAStream& stream,
+                           Direction direction = kFused) {
     // Direct-only combine fills shared memory independently; hybrid keeps dispatch's two warps per channel.
     const auto token_layout = get_combine_token_layout(hidden);
     const int num_warps = direct_only ? std::min<int>(num_smem_bytes / token_layout.get_num_bytes<true>(), 32) : 2 * num_channels_per_sm;
@@ -111,6 +114,7 @@ static void launch_combine(void* x,
         .hidden = hidden,
         .num_topk = num_topk,
         .num_timeout_cycles = num_timeout_cycles,
+        .direction = direction,
         .x = static_cast<nv_bfloat16*>(x),
         .src_metadata = src_metadata,
         .psum_num_recv_tokens_per_scaleup_rank = psum_num_recv_tokens_per_scaleup_rank,
@@ -137,6 +141,7 @@ public:
         int hidden;
         int num_experts_per_rank, num_topk;
         int64_t num_timeout_cycles;
+        Direction direction;
 
         // Parameters
         nv_bfloat16* combined_x;
@@ -159,7 +164,7 @@ public:
 using namespace nixl::runtime::ep::elastic::adaptive;
 
 static void __instantiate_kernel() {
-    auto ptr = reinterpret_cast<void*>(&combine_reduce_epilogue_impl<%s, %s, %s, %d, %d, %d, %d, %d, %d, %d, %d, %d>);
+    auto ptr = reinterpret_cast<void*>(&combine_reduce_epilogue_impl<%s, %s, %s, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d>);
 }
 )",                        args.use_expanded_layout ? "true" : "false", args.allow_multiple_reduction ? "true" : "false",
                            args.direct_only ? "true" : "false",
@@ -169,7 +174,8 @@ static void __instantiate_kernel() {
                            args.num_max_scaleup_ranks,
                            args.hidden,
                            args.num_experts_per_rank, args.num_topk,
-                           args.num_timeout_cycles);
+                           args.num_timeout_cycles,
+                           static_cast<int>(args.direction));
     }
 
     static void launch_impl(jit::KernelHandle kernel, const jit::LaunchConfigHandle& config, Args args) {
@@ -199,7 +205,8 @@ static void launch_combine_reduce_epilogue(void* combined_x,
                                            bool direct_only, int num_max_scaleup_ranks,
                                            int num_channels_per_sm,
                                            bool use_expanded_layout, bool allow_multiple_reduction,
-                                           const at::cuda::CUDAStream& stream) {
+                                           const at::cuda::CUDAStream& stream,
+                                           Direction direction = kFused) {
     // Maximize shared memory utilization
     // Too many warps may cause performance degrade, so we limit into 1024
     const auto token_layout = get_combine_token_layout(hidden);
@@ -219,6 +226,7 @@ static void launch_combine_reduce_epilogue(void* combined_x,
         .hidden = hidden,
         .num_experts_per_rank = num_experts_per_rank, .num_topk = num_topk,
         .num_timeout_cycles = num_timeout_cycles,
+        .direction = direction,
         .combined_x = static_cast<nv_bfloat16*>(combined_x),
         .combined_topk_idx = combined_topk_idx,
         .token_result_imm_completions = token_result_imm_completions,
