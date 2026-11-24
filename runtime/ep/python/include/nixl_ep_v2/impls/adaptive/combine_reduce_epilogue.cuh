@@ -45,7 +45,9 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     constexpr int num_channels = kNumChannelsPerSM * kNumLaunchSMs;
     const int num_experts_per_rank = kNumExpertsPerRank;
     const bool is_direct = kDirectOnly or topo.mode == topology::kModeDirect;
-    const int num_tokens_in_scaleup_layout = get_num_tokens_in_layout(kAllowMultipleReduction, num_scaleup_ranks, kNumTopk);
+    const int reply_ranks = is_direct and isAfd ? topo.num_ffn_ranks() : num_scaleup_ranks;
+    const int num_tokens_in_scaleup_layout =
+        get_num_tokens_in_layout(kAllowMultipleReduction, reply_ranks, kNumTopk);
 
     // Which rows hold the data to reduce:
     //   hybrid: the scale-out receive rows, indexed by the scale-out rank (domain) owning the expert
@@ -53,7 +55,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     //           (see the direct-mode note in `dispatch.cuh`)
     const bool use_incremental_combine = not isAfd and not kDirectOnly and
         combine_policy::use_incremental(topo, num_combined_tokens);
-    const int num_reduce_ranks = is_direct ? num_scaleup_ranks : num_scaleout_ranks;
+    const int num_reduce_ranks = is_direct ? reply_ranks : num_scaleout_ranks;
     const bool use_rank_layout = elastic::use_rank_layout(kAllowMultipleReduction, num_reduce_ranks, kNumTopk);
     const int num_tokens_in_layout = get_num_tokens_in_layout(kAllowMultipleReduction, num_reduce_ranks, kNumTopk);
 
@@ -99,7 +101,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
                 if (extent < 0)
                     owner = -1;
                 else
-                    stored_dst_rank_idx = extent % num_scaleup_ranks;
+                    stored_dst_rank_idx = owner;
             } else {
                 const int owner_slot = topology::rank_slot(topo, owner);
                 const int owner_domain = owner_slot / kNumMaxScaleupRanks, owner_position = owner_slot % kNumMaxScaleupRanks;

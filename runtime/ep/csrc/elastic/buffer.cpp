@@ -39,7 +39,7 @@ buffer::buffer(bool allow_multiple_reduction,
                int num_nixl_channels, const std::string& agent_name_prefix,
                int num_experts_per_rank, int num_launch_sms,
                int num_max_tokens_per_rank, int hidden, int num_topk,
-               int num_zero_copy_slots, BufferRole role):
+               int num_zero_copy_slots, BufferRole role, int max_attention_ranks, int max_ffn_ranks):
     zero_copy_num_max_tokens(num_max_tokens_per_rank),
     explicitly_destroy(explicitly_destroy),
     comm_stream(get_global_comm_stream()),
@@ -50,7 +50,7 @@ buffer::buffer(bool allow_multiple_reduction,
     num_experts_per_rank(num_experts_per_rank),
     num_launch_sms(num_launch_sms),
     configured_hidden(hidden), configured_topk(num_topk),
-    role(role) {
+    role(role), max_attention_ranks(max_attention_ranks), max_ffn_ranks(max_ffn_ranks) {
     EP_HOST_ASSERT(2 <= num_launch_sms and num_launch_sms <= topology::kNumMaxLaunchSMs and num_launch_sms % 2 == 0 and
                    "`num_launch_sms` must be even, between 2 and 64");
 
@@ -73,7 +73,7 @@ buffer::buffer(bool allow_multiple_reduction,
 
     buffer_sizes = calculate_buffer_sizes(max_num_scaleout_ranks, max_num_scaleup_ranks, num_max_tokens_per_rank,
                                           hidden, num_topk, use_fp8_dispatch, allow_multiple_reduction,
-                                          num_zero_copy_slots);
+                                          num_zero_copy_slots, role, max_attention_ranks, max_ffn_ranks);
     const auto num_bytes = get_num_bytes();
     EP_HOST_ASSERT(num_bytes > 0 and num_bytes % kNumAlignmentBytes == 0);
     EP_HOST_ASSERT(buffer_sizes.arena_bytes() > 0);
@@ -82,7 +82,8 @@ buffer::buffer(bool allow_multiple_reduction,
     // One symmetric region includes the output slots so peers can address them over NVLink.
     this->nixl_context = std::make_shared<nixl::NIXLEPContext>(
         agent_name_prefix + "_" + std::to_string(world_rank), world_rank, max_num_ranks,
-        max_num_scaleup_ranks, num_workspace_bytes + num_bytes, num_nixl_channels);
+        max_num_scaleup_ranks, num_workspace_bytes + num_bytes, num_nixl_channels,
+        role != BufferRole::Regular ? num_workspace_bytes : 0);
     workspace = this->nixl_context->region_base();
 
     // Topology descriptor (`EPTopology`); Python derives its mode from the active domains.
@@ -245,10 +246,22 @@ topology::EPTopology buffer::make_topology(int mode, uint32_t scaleout_mask, con
         return next;
     }
 
+    EP_HOST_ASSERT(attention_ranks.size() <= static_cast<size_t>(max_attention_ranks) and
+                   ffn_ranks.size() <= static_cast<size_t>(max_ffn_ranks) and
+                   "AFD roster exceeds the configured capacity for a role");
     next.peer_map = rank_mapping_tensor.data_ptr<int>();
     next.num_ffn_ranks_ = static_cast<int>(ffn_ranks.size());
+    next.role_index = -1;
     next.peer_mask = {};
     const bool attention = role == BufferRole::Attention;
+    const bool direct = mode == topology::kModeDirect;
+    if (direct) {
+        // Bootstrap and retirement before activation have no role roster.
+        const auto& local = attention ? attention_ranks : ffn_ranks;
+        const auto self = std::find(local.begin(), local.end(), nixl_context->world_rank);
+        if (self != local.end())
+            next.role_index = static_cast<int>(self - local.begin());
+    }
     const auto& peers = attention ? ffn_ranks : attention_ranks;
     for (size_t i = 0; i < peers.size(); ++ i) {
         const int slot = world_to_slot[peers[i]];
@@ -257,7 +270,11 @@ topology::EPTopology buffer::make_topology(int mode, uint32_t scaleout_mask, con
             continue;
         if (attention)
             routing[i] = domain * next.num_scaleup_ranks + pos;
-        next.peer_mask.words[pos / 64] |= uint64_t{1} << (pos % 64);
+        if (direct) {
+            next.peer_mask.words[pos / 64] |= uint64_t{1} << (pos % 64);
+            if (not attention)
+                routing[pos] = static_cast<int>(i);
+        }
     }
     return next;
 }
@@ -555,7 +572,8 @@ int64_t buffer::get_zero_copy_slot_bytes(int max_num_scaleout_ranks, int max_num
 buffer::BufferSizes buffer::calculate_buffer_sizes(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                                                     int num_max_tokens_per_rank, int hidden, int num_topk,
                                                     bool use_fp8_dispatch, bool allow_multiple_reduction,
-                                                    int num_zero_copy_slots) {
+                                                    int num_zero_copy_slots, BufferRole role,
+                                                    int max_attention_ranks, int max_ffn_ranks) {
     EP_HOST_ASSERT(num_max_tokens_per_rank > 0 and hidden > 0);
     EP_HOST_ASSERT(num_zero_copy_slots >= 0);
 
@@ -563,6 +581,16 @@ buffer::BufferSizes buffer::calculate_buffer_sizes(int max_num_scaleout_ranks, i
     EP_HOST_ASSERT(get_max_num_fp8_sf_packs(hidden) * sizeof(sf_pack_t) <= hidden);
 
     // Separate receive and send arenas, shared by dispatch and combine, aligned to 2 MB
+    if (role != BufferRole::Regular) {
+        const int elem_size = use_fp8_dispatch ? 1 : 2;
+        const int num_sf_packs = use_fp8_dispatch ? hidden / 128 : 0;
+        const auto [dispatch_recv, dispatch_send] = get_dispatch_buffer_size(
+            num_max_tokens_per_rank, hidden * elem_size, num_sf_packs, num_topk, 1, max_attention_ranks);
+        const auto [combine_recv, combine_send] = get_combine_buffer_size(
+            num_max_tokens_per_rank, hidden, num_topk, 1, max_ffn_ranks, allow_multiple_reduction);
+        const auto bytes = role == BufferRole::Attention ? combine_recv : dispatch_recv;
+        return {math::align(bytes, kNumAlignmentBytes), 0, 0, 0};
+    }
     const auto [num_recv_bytes, num_send_bytes] = get_buffer_arena_sizes(
         num_max_tokens_per_rank, hidden, num_topk, allow_multiple_reduction, use_fp8_dispatch, max_num_scaleout_ranks, max_num_scaleup_ranks);
     const auto slot_bytes = get_zero_copy_slot_bytes(max_num_scaleout_ranks, max_num_scaleup_ranks,
@@ -579,10 +607,11 @@ int64_t buffer::BufferSizes::zero_copy_bytes() const {
 
 int64_t buffer::calculate_buffer_size(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                                       int num_max_tokens_per_rank, int hidden, int num_topk,
-                                      bool use_fp8_dispatch, bool allow_multiple_reduction, int num_zero_copy_slots) {
+                                      bool use_fp8_dispatch, bool allow_multiple_reduction, int num_zero_copy_slots,
+                                      BufferRole role, int max_attention_ranks, int max_ffn_ranks) {
     return calculate_buffer_sizes(max_num_scaleout_ranks, max_num_scaleup_ranks, num_max_tokens_per_rank,
                                   hidden, num_topk, use_fp8_dispatch, allow_multiple_reduction,
-                                  num_zero_copy_slots).total_bytes();
+                                  num_zero_copy_slots, role, max_attention_ranks, max_ffn_ranks).total_bytes();
 }
 
 int64_t buffer::get_num_bytes() const {
@@ -1212,7 +1241,7 @@ void register_apis(pybind11::module_& m) {
         .value("FFN", BufferRole::FFN);
 
     pybind11::class_<buffer>(m, "ElasticBuffer")
-        .def(pybind11::init<bool, bool, bool, int, int, bool, int, int, int, int, std::string, int, int, int, int, int, int, BufferRole>())
+        .def(pybind11::init<bool, bool, bool, int, int, bool, int, int, int, int, std::string, int, int, int, int, int, int, BufferRole, int, int>())
         .def_property_readonly("num_bytes", &buffer::get_num_bytes)
         .def("destroy", &buffer::destroy)
         .def("get_comm_stream", &buffer::get_comm_stream)
