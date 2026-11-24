@@ -1003,8 +1003,11 @@ class ElasticBuffer:
         self, x, sf, topk_idx, topk_weights, bucket, alignment, do_expand, sync
     ):
         bucket = self.num_max_tokens_per_rank if bucket is None else bucket
-        if do_expand or alignment not in (None, 1):
-            raise ValueError("This AFD path requires compact dispatch with alignment 1")
+        alignment = 1 if alignment is None else alignment
+        if alignment <= 0 or (not do_expand and alignment != 1):
+            raise ValueError(
+                "AFD alignment must be positive and 1 for compact dispatch"
+            )
         if not 0 < bucket <= self.num_max_tokens_per_rank or len(x) > bucket:
             raise ValueError("AFD token bucket outside configured capacity")
         result = self.runtime.dispatch(
@@ -1014,21 +1017,21 @@ class ElasticBuffer:
             topk_weights,
             None,
             bucket,
-            1,
+            alignment,
             None,
             None,
             False,
             False,
             self.role == AFDRole.ATTENTION,
             sync,
-            False,
+            do_expand,
             False,
             False,
             False,
             0,
         )
         recv_x, recv_sf, ids, weights, handle, event = self._unpack_dispatch(
-            result, topk_idx, bucket, 1, False
+            result, topk_idx, bucket, alignment, do_expand
         )
         if recv_sf is not None and self._afd_dispatch_format == "nvfp4":
             recv_sf = recv_sf.view(torch.float8_e4m3fn)
@@ -1097,7 +1100,7 @@ class ElasticBuffer:
         num_max_tokens_per_rank=None,
         expert_alignment=None,
     ):
-        """Receive compact BF16 or FP8 tokens with local expert IDs and optional routing weights."""
+        """Receive compact or expert-major tokens and optional routing weights."""
         self._require_afd_role(AFDRole.FFN)
         return self._dispatch_afd(
             self._afd_empty_x,
@@ -1131,9 +1134,18 @@ class ElasticBuffer:
         )
         return output, EventOverlap(event)
 
-    def combine_send(self, x: torch.Tensor, handle: EPHandle) -> EventOverlap:
-        """Send BF16 replies in dispatch row order using the matching dispatch_recv handle."""
+    def combine_send(
+        self,
+        x: torch.Tensor,
+        handle: EPHandle,
+        topk_weights: Optional[torch.Tensor] = None,
+    ) -> EventOverlap:
+        """Send preweighted BF16 replies in the dispatch layout using the matching dispatch_recv handle."""
         self._require_afd_role(AFDRole.FFN)
+        if topk_weights is not None:
+            raise ValueError(
+                "Apply routing weights to BF16 replies before combine_send"
+            )
         _, event = self._combine_afd(x, handle, None)
         return event
 

@@ -10,6 +10,7 @@
 #include <exception>
 #include <functional>
 #include <initializer_list>
+#include <limits>
 #include <numeric>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/util/ScopeExit.h>
@@ -732,7 +733,8 @@ buffer::dispatch(const torch::Tensor& x,
         EP_HOST_ASSERT(nvfp4 or x.scalar_type() == c10::ScalarType::Float8_e4m3fn or
                        x.scalar_type() == torch::kBFloat16);
         EP_HOST_ASSERT(not sf or (sf->get_device() == x.get_device() and sf->is_contiguous()));
-        EP_HOST_ASSERT(not do_expand and expert_alignment == 1 and not allow_zero_copy);
+        EP_HOST_ASSERT(expert_alignment > 0 and (do_expand or expert_alignment == 1) and
+                       not allow_zero_copy);
         EP_HOST_ASSERT(direction != kRecv or num_tokens == 0);
     }
 
@@ -968,9 +970,12 @@ buffer::dispatch(const torch::Tensor& x,
         // Reserve every source token in each local slot it may select, plus fixed local alignment slack.
         num_recv_tokens =
             num_max_tokens_per_rank * (afd ? afd_topology_host.attention_mask.popc() : max_num_ranks);
-        num_expanded_tokens = num_recv_tokens * std::min(num_topk, num_local_experts);
-        num_expanded_tokens += (expert_alignment - 1) * num_local_experts;
-        num_expanded_tokens = math::align(num_expanded_tokens, expert_alignment);
+        const int64_t expanded =
+            math::align(int64_t{num_recv_tokens} * std::min(num_topk, num_local_experts) +
+                            int64_t{expert_alignment - 1} * num_local_experts,
+                        int64_t{expert_alignment});
+        EP_HOST_ASSERT(expanded <= std::numeric_limits<int>::max());
+        num_expanded_tokens = static_cast<int>(expanded);
     }
 
     // Allocate received tensors
