@@ -19,7 +19,7 @@ template <bool kDirectOnly, int kNumThreads, int kNumMaxScaleupRanks, int64_t kN
 __global__ void __launch_bounds__(kNumThreads, 1)
 barrier_impl(const topology::EPTopology* topology_ptr) {
     nixl::require_gpu_rdma<not kDirectOnly>();
-    const auto topo = topology::load(topology_ptr);
+    const auto topo = topology::load_common(topology_ptr);
     if (not topo.is_active())
         return;
 
