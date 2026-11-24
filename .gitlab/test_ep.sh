@@ -131,6 +131,16 @@ else
     echo "Skipping RDMA elastic tests on $(hostname): see the RDMA check above"
 fi
 
+# The AFD reference exercises asymmetric and interleaved assignments on these four GPUs.
+(
+    unset UCX_NET_DEVICES
+    export UCX_TLS=^rc_gda
+    PYTHONPATH="${NIXL_BUILD_DIR}/${EP_SRC_DIR}${PYTHONPATH:+:$PYTHONPATH}" \
+    timeout 300 "${VLLM_PYTHON}" "${EP_SRC_DIR}/tests/elastic/test_afd.py"
+    PYTHONPATH="${NIXL_BUILD_DIR}/${EP_SRC_DIR}${PYTHONPATH:+:$PYTHONPATH}" \
+    timeout 300 "${VLLM_PYTHON}" "${EP_SRC_DIR}/tests/elastic/test_afd_graph.py"
+)
+
 echo "==== nixl_ep elastic tests done ===="
 
 echo "==== Running free-after-disconnect test ===="
