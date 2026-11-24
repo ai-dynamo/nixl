@@ -61,7 +61,11 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
     const auto token_layout = layout::TokenLayout(kNumHiddenBytes, kNumSFPacks * sizeof(sf_pack_t), kNumTopk, true);
     const auto tma_buffer = layout::BufferLayout<true>(token_layout, kNumWarps, 1, smem)
         .get_rank_buffer(warp_idx).get_token_buffer(0);
-    const auto scaleup_buffer = layout::BufferLayout<false>(token_layout, num_scaleup_ranks, is_direct ? num_max_tokens_per_rank : num_scaleout_ranks * num_max_tokens_per_rank, buffer);
+    const auto scaleup_buffer = layout::BufferLayout<false>(
+        token_layout,
+        kAfd and is_direct ? topo.afd_peer_mask().popc() : num_scaleup_ranks,
+        is_direct ? num_max_tokens_per_rank : num_scaleout_ranks * num_max_tokens_per_rank,
+        buffer);
 
     // Init TMA
     ptx::arrival_phase phase = 0;
@@ -85,6 +89,7 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
     // Current rank indices should be maintained
     int current_rank_idx = -1, stored_psum_num_recv_tokens;
     int current_rank_start = 0, current_rank_end = 0;
+    int inbox_index = -1;
     #pragma unroll
     for (int i = global_warp_idx; i < num_recv_tokens; i += kNumWarps * kNumSMs) {
         // Calculate token index in the buffer
@@ -96,8 +101,12 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
                 stored_psum_num_recv_tokens = psum_num_recv_tokens_per_scaleup_rank[current_rank_idx + lane_idx];
             current_rank_start = current_rank_end;
             current_rank_end = ptx::exchange(stored_psum_num_recv_tokens, stored_lane_idx);
+            // Cache the inbox for this source, skipping empty positions and ranks this warp jumps over.
+            if (kAfd and is_direct and i < current_rank_end)
+                inbox_index = topo.afd_inbox_index(current_rank_idx);
         }
-        const auto buffer_token = scaleup_buffer.get_rank_buffer(current_rank_idx).get_token_buffer(i - current_rank_start);
+        const auto buffer_token = scaleup_buffer.get_rank_buffer(kAfd and is_direct ? inbox_index : current_rank_idx)
+            .get_token_buffer(i - current_rank_start);
 
         // Wait buffer releases
         ptx::tma_store_wait();
