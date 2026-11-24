@@ -20,6 +20,7 @@ template <bool kDoExpand, bool kDoZeroPadding, bool kDirectOnly,
           int kNumMaxScaleupRanks,
           int kNumHiddenBytes, int kNumSFPacks,
           int kNumExpertsPerRank, int kNumTopk, int kExpertAlignment,
+          bool kAfd = false,
           int kNumThreads = kNumWarps * 32>
 __global__ void __launch_bounds__(kNumThreads, 1)
 dispatch_copy_epilogue_impl(void* buffer, void* workspace,
@@ -38,7 +39,7 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
     EP_PROFILE_STAMP(workspace, DispatchCopyEntry);
 
     // Topology
-    const auto topo = topology::load<false>(topology_ptr);
+    const auto topo = topology::load<kAfd>(topology_ptr);
     const int num_scaleout_ranks = topo.num_scaleout_ranks, num_scaleup_ranks = topo.num_scaleup_ranks;
     const int scaleout_rank_idx = topo.scaleout_rank_idx, scaleup_rank_idx = topo.scaleup_rank_idx;
     constexpr int num_channels = kNumChannelsPerSM * kNumLaunchSMs;
