@@ -1009,6 +1009,7 @@ class ElasticBuffer:
         do_cpu_sync=False,
         do_handle_copy=False,
         cumulative_local_expert_recv_stats=None,
+        do_zero_padding=False,
         use_tma_aligned_col_major_sf=False,
         previous_event: Optional[EventHandle] = None,
         previous_event_before_epilogue: Optional[EventHandle] = None,
@@ -1016,8 +1017,6 @@ class ElasticBuffer:
         allocate_on_comm_stream: bool = False,
     ):
         bucket = self.num_max_tokens_per_rank if bucket is None else bucket
-        if do_expand:
-            raise ValueError("This AFD path requires compact dispatch")
         if alignment <= 0:
             raise ValueError("expert_alignment must be positive")
         if not 0 < bucket <= self.num_max_tokens_per_rank or len(x) > bucket:
@@ -1037,7 +1036,7 @@ class ElasticBuffer:
             do_handle_copy,
             do_cpu_sync,
             do_expand,
-            False,
+            do_zero_padding,
             use_tma_aligned_col_major_sf,
             False,
             0,
@@ -1078,7 +1077,7 @@ class ElasticBuffer:
             num_max_tokens_per_rank: common per-rank capacity for this dispatch (defaults to the constructor value).
             expert_alignment: align each expert's received token count to this value.
                 In compact mode only the per-expert counts and prefix sums are aligned.
-            do_expand: must be False for compact dispatch.
+            do_expand: whether to use one slot per expert per token.
             do_handle_copy: whether to clone `topk_idx` in the returned handle. Otherwise keep
                 the indices unchanged until combine completes.
             previous_event: the event to wait for before executing the kernel.
@@ -1144,6 +1143,7 @@ class ElasticBuffer:
         num_max_tokens_per_rank=None,
         expert_alignment: int = 1,
         cumulative_local_expert_recv_stats: Optional[torch.Tensor] = None,
+        do_zero_padding: bool = False,
         use_tma_aligned_col_major_sf: bool = False,
         previous_event: Optional[EventHandle] = None,
         previous_event_before_epilogue: Optional[EventHandle] = None,
@@ -1151,17 +1151,19 @@ class ElasticBuffer:
         allocate_on_comm_stream: bool = False,
     ):
         """
-        Receive compact tokens on an FFN rank.
+        Receive compact or expert-major tokens on an FFN rank.
 
         Arguments:
             with_weights: whether to receive routing weights.
             do_cpu_sync: whether to synchronize with the CPU to get exact received token counts.
-            do_expand: must be False for compact dispatch.
+            do_expand: whether to use one slot per expert per token.
             num_max_tokens_per_rank: common per-rank capacity for this dispatch (defaults to the constructor value).
             expert_alignment: align each expert's received token count to this value.
                 In compact mode only the per-expert counts and prefix sums are aligned.
             cumulative_local_expert_recv_stats: `[num_experts_per_rank]` with `torch.int`, cumulative
                 local expert receive counts before alignment.
+            do_zero_padding: whether to zero alignment gaps between experts in the expanded output.
+                Only valid when `do_expand` is True.
             use_tma_aligned_col_major_sf: whether to use TMA-aligned column-major layout for
                 received FP8 scale factors. Ignored without scales. NVFP4 requires row-major scales.
             previous_event: the event to wait for before executing the kernel.
@@ -1172,8 +1174,8 @@ class ElasticBuffer:
 
         Returns:
             recv_x: received rows in the configured format, paired with scales for scaled formats.
-            recv_topk_idx: `[num_recv_tokens, num_topk]` local expert indices.
-            recv_topk_weights: optional routing weights, one per compact row and top-k slot.
+            recv_topk_idx: `[num_recv_tokens, num_topk]` local expert indices, or `None` for expanded output.
+            recv_topk_weights: optional routing weights, one per expanded row or per compact row and top-k slot.
             handle: the communication handle for `combine_send`.
             event: the event after executing the kernel (valid only if `async_with_compute_stream` is set).
         """
@@ -1188,6 +1190,7 @@ class ElasticBuffer:
             do_expand,
             do_cpu_sync=do_cpu_sync,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
+            do_zero_padding=do_zero_padding,
             use_tma_aligned_col_major_sf=use_tma_aligned_col_major_sf,
             previous_event=previous_event,
             previous_event_before_epilogue=previous_event_before_epilogue,
@@ -1232,6 +1235,7 @@ class ElasticBuffer:
         self,
         x: torch.Tensor,
         handle: EPHandle,
+        topk_weights: Optional[torch.Tensor] = None,
         *,
         previous_event: Optional[EventHandle] = None,
         async_with_compute_stream: bool = False,
@@ -1241,9 +1245,10 @@ class ElasticBuffer:
         Send preweighted BF16 replies to the originating attention ranks.
 
         Arguments:
-            x: `[num_recv_tokens, hidden]` with `torch.bfloat16`, in the compact
+            x: `[num_recv_tokens, hidden]` with `torch.bfloat16`, in the compact or expanded
                 row layout returned by `dispatch_recv`.
             handle: the communication handle from `dispatch_recv`.
+            topk_weights: unsupported. Apply routing weights to `x` before calling `combine_send`.
             previous_event: the event to wait for before executing the kernel.
                 If set, `allocate_on_comm_stream` must also be `True`.
             async_with_compute_stream: the current stream will not wait for the communication kernels to finish if set.
@@ -1253,6 +1258,10 @@ class ElasticBuffer:
             event: the event after executing the kernel (valid only if `async_with_compute_stream` is set).
         """
         self._require_afd_role(AFDRole.FFN)
+        if topk_weights is not None:
+            raise ValueError(
+                "Apply routing weights to BF16 replies before combine_send"
+            )
         _, event = self._combine_afd(
             x,
             handle,
