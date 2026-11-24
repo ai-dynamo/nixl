@@ -16,23 +16,25 @@ EXPERTS_PER_FFN = 2
 TOP_K = 3
 
 
-def inputs(n):
+def inputs(n, fp8):
     token = torch.arange(n, dtype=torch.float32)[:, None]
     group = torch.arange(HIDDEN // 128)[None, :] % 3
     data = (1 + token + group).repeat_interleave(128, dim=1)
-    data = data.to(torch.bfloat16)
+    scale = (1 + token + group).float() if fp8 else None
+    data = data.to(torch.float8_e4m3fn if fp8 else torch.bfloat16)
     # Alternate the expert that receives the singleton selection on the second FFN.
     ids = torch.cat((token * 0, token * 0 + 1, 2 + token % 2), 1).to(ep.topk_idx_t)
     weights = (
         torch.tensor([0.25, 0.5, 0.125], dtype=torch.float32).expand(n, 3).contiguous()
     )
-    return data, ids, weights
+    return data, scale, ids, weights
 
 
-def run_case(buf, rank, bucket):
-    x, ids, weights = inputs(bucket)
+def run_case(buf, rank, fp8, bucket):
+    x, scale, ids, weights = inputs(bucket, fp8)
     base_x = x.clone()
     routes = ids.clone()
+    base_sf = scale.clone() if fp8 else None
     base_weights = weights.clone()
     source = rank == 1
     options = {
@@ -41,7 +43,8 @@ def run_case(buf, rank, bucket):
 
     def forward():
         if source:
-            handle, _ = buf.dispatch_send(x, ids, weights, **options)
+            payload = (x, scale) if fp8 else x
+            handle, _ = buf.dispatch_send(payload, ids, weights, **options)
             return buf.combine_recv(handle)[0]
         payload, local_ids, w, handle, _ = buf.dispatch_recv(
             with_weights=True, do_cpu_sync=False, **options
@@ -49,7 +52,12 @@ def run_case(buf, rank, bucket):
         assert handle.num_recv_tokens == bucket
         assert handle.recv_src_metadata.shape == (bucket, TOP_K + 2)
         assert w.shape == (bucket, TOP_K)
-        rows = payload.float()
+        if fp8:
+            data, sf = payload
+            assert sf.shape == (bucket, HIDDEN // 128)
+            rows = data.float() * sf.repeat_interleave(128, 1)
+        else:
+            rows = payload.float()
         assert rows.shape == (bucket, HIDDEN)
         index = torch.arange(len(rows))
         offset = 0 if rank == 0 else 2
@@ -68,6 +76,8 @@ def run_case(buf, rank, bucket):
     def check(actual):
         if source:
             values = x.float()
+            if fp8:
+                values *= scale.repeat_interleave(128, 1)
             expected = torch.zeros_like(values)
             for slot in range(3):
                 expert = ids[:, slot, None]
@@ -98,6 +108,8 @@ def run_case(buf, rank, bucket):
             ids[0].fill_(-1)
         x.copy_((base_x.float() + phase).to(x.dtype))
         weights.copy_(base_weights.roll(phase, 1))
+        if fp8:
+            scale.copy_(base_sf + phase)
         for mode, durations in samples.items():
             start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
             dist.barrier()
@@ -115,7 +127,7 @@ def run_case(buf, rank, bucket):
             durations.append(elapsed.item())
     if source:
         print(
-            f"AFD graph BF16 bucket={bucket} rank-max median us "
+            f"AFD graph fp8={fp8} bucket={bucket} rank-max median us "
             f"eager={statistics.median(samples['eager']):.2f} "
             f"replay={statistics.median(samples['graph']):.2f}",
             flush=True,
@@ -131,26 +143,28 @@ def run(rank):
         rank=rank,
         world_size=size,
     )
-    buf = ep.ElasticBuffer(
-        store=cohort.store,
-        world_rank=rank,
-        max_num_scaleout_ranks=1,
-        max_num_scaleup_ranks=size,
-        role=ep.AFDRole.ATTENTION if rank == 1 else ep.AFDRole.FFN,
-        num_max_tokens_per_rank=CAPACITY,
-        hidden=HIDDEN,
-        num_topk=TOP_K,
-        num_experts_per_rank=EXPERTS_PER_FFN,
-        explicitly_destroy=True,
-    )
-    buf.connect_ranks(list(cohort.peers))
-    cohort.barrier("connected")
-    buf.set_active_ranks(list(cohort.world_ranks))
-    cohort.barrier("roles configured")
-    for bucket in (1, CAPACITY):
-        run_case(buf, rank, bucket)
-    dist.barrier()
-    buf.destroy()
+    for fp8 in (False, True):
+        buf = ep.ElasticBuffer(
+            store=cohort.store,
+            world_rank=rank,
+            max_num_scaleout_ranks=1,
+            max_num_scaleup_ranks=size,
+            role=ep.AFDRole.ATTENTION if rank == 1 else ep.AFDRole.FFN,
+            use_fp8_dispatch=fp8,
+            num_max_tokens_per_rank=CAPACITY,
+            hidden=HIDDEN,
+            num_topk=TOP_K,
+            num_experts_per_rank=EXPERTS_PER_FFN,
+            explicitly_destroy=True,
+        )
+        buf.connect_ranks(list(cohort.peers))
+        cohort.barrier("connected")
+        buf.set_active_ranks(list(cohort.world_ranks))
+        cohort.barrier("roles configured")
+        for bucket in (1, CAPACITY):
+            run_case(buf, rank, fp8, bucket)
+        dist.barrier()
+        buf.destroy()
     dist.destroy_process_group()
 
 

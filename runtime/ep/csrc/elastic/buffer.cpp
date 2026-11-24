@@ -297,8 +297,7 @@ buffer::make_afd_topology(const topology::EPTopology &next,
     EP_HOST_ASSERT(role != BufferRole::Regular and not attention_ranks.empty() and
                    not ffn_ranks.empty());
     EP_HOST_ASSERT(max_num_scaleout_ranks == 1 and next.mode == topology::kModeDirect and
-                   num_zero_copy_slots == 0 and not use_fp8_dispatch and
-                   "AFD requires single-domain ordinary-copy BF16 buffers");
+                   num_zero_copy_slots == 0 and "AFD requires single-domain ordinary-copy buffers");
     EP_HOST_ASSERT(attention_ranks.size() + ffn_ranks.size() ==
                    static_cast<size_t>(next.num_active_scaleup_ranks()));
     topology::ScaleupMask assigned{};
@@ -729,8 +728,10 @@ buffer::dispatch(const torch::Tensor& x,
     }
 
     if (afd) {
-        EP_HOST_ASSERT(hidden == configured_hidden and num_topk == configured_topk and
+        EP_HOST_ASSERT(hidden == configured_hidden and num_topk == configured_topk);
+        EP_HOST_ASSERT(nvfp4 or x.scalar_type() == c10::ScalarType::Float8_e4m3fn or
                        x.scalar_type() == torch::kBFloat16);
+        EP_HOST_ASSERT(not sf or (sf->get_device() == x.get_device() and sf->is_contiguous()));
         EP_HOST_ASSERT(not do_expand and expert_alignment == 1 and not allow_zero_copy);
         EP_HOST_ASSERT(direction != kRecv or num_tokens == 0);
     }
