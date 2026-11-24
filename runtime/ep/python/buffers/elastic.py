@@ -847,6 +847,7 @@ class ElasticBuffer:
         previous_event_before_epilogue: Optional[EventHandle] = None,
         async_with_compute_stream: bool = False,
         allocate_on_comm_stream: bool = False,
+        out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, EventOverlap]:
         """
         Combine (reduce) tokens from different ranks back to their original ranks.
@@ -865,9 +866,13 @@ class ElasticBuffer:
                 finished if set.
             allocate_on_comm_stream: control whether all the allocated tensors' ownership to be on the
                 communication stream.
+            out: optional `[num_combined_tokens, hidden]` with `torch.bfloat16`, the
+                destination for the reduced tokens. Must be contiguous and 16-byte aligned on
+                the same device as `x`.
 
         Returns:
             combined_x: the reduced token tensor, with shape `[num_combined_tokens, hidden]` and type `torch.bfloat16`.
+                Uses the supplied `out` storage when provided.
             event: the event after executing the kernel (valid only if `async_with_compute_stream` is set).
         """
         check_torch_deterministic()
@@ -889,5 +894,6 @@ class ElasticBuffer:
             async_with_compute_stream,
             allocate_on_comm_stream,
             handle.do_expand,
+            out,
         )
         return combined_x, EventOverlap(event)
