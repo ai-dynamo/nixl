@@ -242,32 +242,45 @@ __device__ __forceinline__ bool direct_grid_arrive(unsigned* grid_counter, int n
 
 // The last block exchanges ARRIVED with every active peer, including those with no payload. When READY is
 // required, it acquires READY before signaling ARRIVED. All writers finish reading expectations before grid arrival.
-template <int64_t kNumTimeoutCycles, int kTag, int kNumMaxScaleupRanks, typename OnPeerReady = decltype(nullptr)>
+template <int64_t kNumTimeoutCycles, int kTag, int kNumMaxScaleupRanks, int kDirection = adaptive::kFused,
+          typename OnPeerReady = decltype(nullptr)>
 __device__ __forceinline__ void peer_arrived_exchange_rt(const nixl::NIXLTransport& transport,
                                                          const layout::WorkspaceLayout& workspace,
                                                          const topology::EPTopology& topo, int lane_idx, bool separate_buffer = false,
                                                          OnPeerReady on_peer_ready = nullptr) {
-    for (int pos = lane_idx; pos < topo.num_scaleup_ranks; pos += 32) {
-        if (pos == topo.scaleup_rank_idx or not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, pos))
-            continue;
-        const int world_rank = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, pos);
-        if (not skip_combine_ready(workspace, world_rank, separate_buffer))
-            peer_signal_wait_rt<kNumTimeoutCycles, kTag>(workspace, topo, pos, world_rank,
-                                                        *workspace.get_peer_barrier_expected_ptr(world_rank) + 1, false);
-        if constexpr (not std::is_same_v<OnPeerReady, decltype(nullptr)>)
-            on_peer_ready(world_rank);
-        transport.red_add_rel(workspace.get_peer_barrier_signal_ptr(transport.ctx.world_rank), int64_t{1}, world_rank);
+    constexpr bool isAfd = kDirection != adaptive::kFused;
+    const auto for_each_peer = [&](auto visit) {
+        for (int pos = lane_idx; pos < topo.num_scaleup_ranks; pos += 32) {
+            if ((not isAfd and pos == topo.scaleup_rank_idx) or not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, pos))
+                continue;
+            const int peer = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, pos);
+            const bool expect_ready = isAfd ? kDirection == adaptive::kSend
+                                            : not skip_combine_ready(workspace, peer, separate_buffer);
+            visit(pos, peer, *workspace.get_peer_barrier_expected_ptr(peer), expect_ready);
+        }
+    };
+
+    // Fused EP must publish ARRIVED to all peers before waiting for any ARRIVED.
+    if constexpr (kDirection != adaptive::kRecv) {
+        for_each_peer([&](int pos, int peer, int64_t& expected, bool expect_ready) {
+            const int64_t ready = expected + 1;
+            if (expect_ready)
+                peer_signal_wait_rt<kNumTimeoutCycles, kTag>(workspace, topo, pos, peer, ready, false);
+            if constexpr (not isAfd and not std::is_same_v<OnPeerReady, decltype(nullptr)>)
+                on_peer_ready(peer);
+            transport.red_add_rel(workspace.get_peer_barrier_signal_ptr(transport.ctx.world_rank), int64_t{1}, peer);
+            if constexpr (kDirection == adaptive::kSend)
+                expected = ready;
+        });
     }
-    for (int pos = lane_idx; pos < topo.num_scaleup_ranks; pos += 32) {
-        if (pos == topo.scaleup_rank_idx or not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, pos))
-            continue;
-        const int world_rank = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, pos);
-        const auto expected_ptr = workspace.get_peer_barrier_expected_ptr(world_rank);
-        const int64_t expected = *expected_ptr + (skip_combine_ready(workspace, world_rank, separate_buffer) ? 1 : 2);
-        peer_signal_wait_rt<kNumTimeoutCycles, kTag>(workspace, topo, pos, world_rank, expected, true);
-        if constexpr (kTag == kDirectDispatchTag)
-            *workspace.get_dispatch_arrived_epoch_ptr(world_rank) = expected + 1;
-        *expected_ptr = expected;
+    if constexpr (kDirection != adaptive::kSend) {
+        for_each_peer([&](int pos, int peer, int64_t& expected, bool expect_ready) {
+            const int64_t arrived = expected + (expect_ready ? 2 : 1);
+            peer_signal_wait_rt<kNumTimeoutCycles, kTag>(workspace, topo, pos, peer, arrived, true);
+            if constexpr (not isAfd and kTag == kDirectDispatchTag)
+                *workspace.get_dispatch_arrived_epoch_ptr(peer) = arrived + 1;
+            expected = arrived;
+        });
     }
     __syncwarp();
 }
