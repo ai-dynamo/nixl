@@ -735,7 +735,16 @@ def run_eager(
                 y[slots[valid].long()] = case.pre_combine_data(meta[chunk, 0])[valid]
         else:
             y = case.combine_input(meta[:, 0], recv_idx, num_recv)
-        combined, _ = launch(buffer, "combine", mode, x=y, handle=handle, bias=bias)
+        out = (
+            y.new_empty((topk_idx.shape[0], case.hidden), dtype=torch.bfloat16)
+            if case.args.with_out
+            else None
+        )
+        combined, _ = launch(
+            buffer, "combine", mode, x=y, handle=handle, bias=bias, out=out
+        )
+        if out is not None:
+            assert combined.data_ptr() == out.data_ptr()
         del y
         ref = case.combine_reference(phase, topk_idx, bias, expanded=expanded)
         assert torch.equal(
@@ -831,7 +840,7 @@ def run_perf(
         return buffer.dispatch(**pc.dispatch_args)
 
     def combine():
-        return buffer.combine(**pc.combine_args)
+        return buffer.combine(**pc.combine_args, out=pc.out)
 
     record = dict(tokens=pc.num_tokens, num_recv=pc.num_recv)
     fields = {}
@@ -969,12 +978,17 @@ class PairCase:
             generator=g,
         )
         self.combine_bytes_per_token = case.hidden * self.y.element_size()
+        self.out = (
+            self.y.new_empty((n, case.hidden), dtype=torch.bfloat16)
+            if args.with_out
+            else None
+        )
 
     def pair(self):
         _, _, _, handle, _ = self.case.buffer.dispatch(**self.dispatch_args)
         self.num_recv = handle.num_recv_tokens
         self.combine_args = dict(x=self.y[: self.num_recv], handle=handle)
-        self.case.buffer.combine(**self.combine_args)
+        self.case.buffer.combine(**self.combine_args, out=self.out)
 
 
 def capture(forward, barrier=dist.barrier, do_capture=True):
@@ -1024,6 +1038,14 @@ class GraphCase:
             self.CAPTURE_ROUTING_PHASE, me, full_phase
         )
         self.x = case.payload(case.payload_indices(me))
+        self.out = (
+            self.topk_idx.new_empty(
+                (self.topk_idx.shape[0], case.hidden),
+                dtype=torch.bfloat16,
+            )
+            if case.args.with_out
+            else None
+        )
         # Fixed local slots and a guard word: replay must neither resize statistics nor write past them.
         self.stats_storage = torch.full(
             (case.buffer.num_experts_per_rank + 1,),
@@ -1067,7 +1089,7 @@ class GraphCase:
         )
         # Without a CPU sync the count is only on the GPU: the combine input covers the worst-case-sized output
         y = case.combine_input(handle.recv_src_metadata[:, 0], recv_topk_idx)
-        combined_x, _ = case.buffer.combine(x=y, handle=handle)
+        combined_x, _ = case.buffer.combine(x=y, handle=handle, out=self.out)
         return combined_x, handle, recv_x, recv_topk_idx, recv_topk_weights
 
     def capture(self, accompany: bool = False):
@@ -1082,6 +1104,8 @@ class GraphCase:
                 self.recv_topk_idx,
                 self.recv_topk_weights,
             ) = outputs
+            if self.out is not None:
+                assert self.outputs.data_ptr() == self.out.data_ptr()
 
     def _replay_routing(self, src, phase, routing_phase_idx):
         if routing_phase_idx is None:
@@ -1159,6 +1183,7 @@ class GraphCase:
         del self.outputs, self.recv_x, self.graph, self.stats, self.stats_storage
         self.outputs = self.recv_x = self.graph = self.stats = self.stats_storage = None
         torch.cuda.synchronize()
+        self.out = None
         self.handle = None
 
 
@@ -1486,6 +1511,11 @@ def make_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="tokens per active rank in the timed phases (default: --num-tokens)",
+    )
+    parser.add_argument(
+        "--with-out",
+        action="store_true",
+        help="Write combine results directly into a caller-provided output tensor",
     )
     parser.add_argument(
         "--dtype",

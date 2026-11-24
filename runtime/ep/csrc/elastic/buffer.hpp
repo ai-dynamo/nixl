@@ -155,7 +155,8 @@ public:
             const std::optional<EventHandle>& previous_event_before_epilogue,
             bool async_with_compute_stream,
             bool allocate_on_comm_stream,
-            bool use_expanded_layout) const;
+            bool use_expanded_layout,
+            const std::optional<torch::Tensor>& out) const;
 
     // The 2 MB unit of the workspace, the GPU buffer and `calculate_buffer_size`
     static constexpr int64_t kNumAlignmentBytes = 2097152;
