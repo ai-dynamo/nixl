@@ -67,7 +67,10 @@ public:
     int64_t num_region_bytes = 0;
 
     NIXLEPContext(const std::string& agent_name, int world_rank, int num_world_ranks,
-                  int max_num_scaleup_ranks, int64_t num_region_bytes, int num_channels);
+                  int max_num_scaleup_ranks,
+                  int64_t num_region_bytes,
+                  int num_channels,
+                  int64_t min_peer_region_bytes = 0);
     ~NIXLEPContext() noexcept;
 
     // Attempt all releases, warning on failure (idempotent).
@@ -76,6 +79,11 @@ public:
     std::string get_local_agent_name() const;
     std::string get_local_metadata() const;
     NIXLPeerInfo get_local_peer_info() const;
+
+    uint64_t
+    get_peer_region_bytes(int rank) const {
+        return rank == world_rank ? num_region_bytes : peers.at(rank).num_region_bytes;
+    }
 
     // Register peers, wire required endpoints and stage new views; world ranks distinct, not ours, not connected; every peer calls this with us too.
     // Failed preparation restores host state and leaves the active views untouched; the caller coordinates cancellation across peers.
@@ -119,6 +127,8 @@ private:
     struct CudaDeleter {
         void operator()(void* ptr) const noexcept;
     };
+
+    const int64_t min_peer_region_bytes;
 
     // Logical peer registry: endpoints are needed only within our domain or at our position in another domain.
     std::vector<NIXLPeerInfo> peers;           // `[num_world_ranks]`, valid iff `connected`

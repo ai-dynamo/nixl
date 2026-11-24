@@ -299,6 +299,8 @@ class ElasticBuffer:
         num_launch_sms: int = 24,
         num_zero_copy_slots: int = 1,
         role: Optional[AFDRole] = None,
+        max_attention_ranks: Optional[int] = None,
+        max_ffn_ranks: Optional[int] = None,
         afd_dispatch_format: Optional[str] = None,
     ):
         """
@@ -369,6 +371,9 @@ class ElasticBuffer:
             if hidden <= 0 or hidden % 256:
                 raise ValueError("AFD requires hidden divisible by 256")
             num_zero_copy_slots = 0
+            max_attention_ranks, max_ffn_ranks = self._afd_role_bounds(
+                max_num_scaleup_ranks, max_attention_ranks, max_ffn_ranks
+            )
         if afd_dispatch_format is not None and self.role is None:
             raise ValueError("afd_dispatch_format requires an AFD role")
         self._afd_configured = False
@@ -463,6 +468,8 @@ class ElasticBuffer:
                 if self.role is not None
                 else _C.BufferRole.REGULAR
             ),
+            max_attention_ranks or 0,
+            max_ffn_ranks or 0,
         )
         self.num_bytes = self.runtime.num_bytes
         # Complete local initialization before callers use the buffer on another stream.
@@ -487,6 +494,17 @@ class ElasticBuffer:
             self.runtime = None  # Cannot use anymore
 
     @staticmethod
+    def _afd_role_bounds(max_num_scaleup_ranks, max_attention_ranks, max_ffn_ranks):
+        limit = max_num_scaleup_ranks - 1
+        attention = limit if max_attention_ranks is None else max_attention_ranks
+        ffn = limit if max_ffn_ranks is None else max_ffn_ranks
+        if not (1 <= attention <= limit and 1 <= ffn <= limit):
+            raise ValueError(
+                "AFD role bounds must leave space for each role in one NVLink domain"
+            )
+        return attention, ffn
+
+    @staticmethod
     def get_buffer_size_hint(
         max_num_scaleout_ranks: int,
         max_num_scaleup_ranks: int,
@@ -497,6 +515,9 @@ class ElasticBuffer:
         allow_multiple_reduction: bool = True,
         *,
         num_zero_copy_slots: int = 1,
+        role: Optional[AFDRole] = None,
+        max_attention_ranks: Optional[int] = None,
+        max_ffn_ranks: Optional[int] = None,
     ) -> int:
         """
         Query the communication buffer and output-slot size (excluding workspace) without constructing a buffer.
@@ -515,6 +536,14 @@ class ElasticBuffer:
             size: the total buffer size in bytes (2 MB-aligned, excluding workspace).
         """
         _validate_buffer_size_options(num_topk, num_zero_copy_slots)
+        native_role = _C.BufferRole.REGULAR
+        if role is not None:
+            if max_num_scaleout_ranks != 1:
+                raise ValueError("AFD sizing requires a single domain")
+            max_attention_ranks, max_ffn_ranks = ElasticBuffer._afd_role_bounds(
+                max_num_scaleup_ranks, max_attention_ranks, max_ffn_ranks
+            )
+            native_role = getattr(_C.BufferRole, AFDRole(role).name)
         return _C.calculate_elastic_buffer_size(
             max_num_scaleout_ranks,
             max_num_scaleup_ranks,
@@ -524,6 +553,9 @@ class ElasticBuffer:
             use_fp8_dispatch,
             allow_multiple_reduction,
             num_zero_copy_slots,
+            native_role,
+            max_attention_ranks,
+            max_ffn_ranks,
         )
 
     def read_profile(self) -> Dict[str, torch.Tensor]:

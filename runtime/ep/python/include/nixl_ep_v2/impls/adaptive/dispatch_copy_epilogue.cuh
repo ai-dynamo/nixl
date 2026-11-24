@@ -19,8 +19,11 @@ template <bool kDoExpand, bool kDoZeroPadding, bool kDirectOnly,
           int kNumSMs, int kNumLaunchSMs, int kNumChannelsPerSM, int kNumWarps,
           int kNumMaxScaleupRanks,
           int kNumHiddenBytes, int kNumSFPacks,
-          int kNumExpertsPerRank, int kNumTopk, int kExpertAlignment,
-          int kNumThreads = kNumWarps * 32>
+         int kNumExpertsPerRank,
+         int kNumTopk,
+         int kExpertAlignment,
+         bool kAfd = false,
+         int kNumThreads = kNumWarps * 32>
 __global__ void __launch_bounds__(kNumThreads, 1)
 dispatch_copy_epilogue_impl(void* buffer, void* workspace,
                             int* psum_num_recv_tokens_per_scaleup_rank,
@@ -34,7 +37,9 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
                             const int recv_sf_token_stride, const int recv_sf_hidden_stride,
                             const topology::EPTopology* topology_ptr,
                             const int num_max_tokens_per_rank,
-                            const int* zero_copy_enabled) {
+                            const int *zero_copy_enabled,
+                            int compact_capacity,
+                            int expanded_capacity) {
     EP_PROFILE_STAMP(workspace, DispatchCopyEntry);
 
     // Topology
@@ -60,7 +65,11 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
     const auto token_layout = layout::TokenLayout(kNumHiddenBytes, kNumSFPacks * sizeof(sf_pack_t), kNumTopk, true);
     const auto tma_buffer = layout::BufferLayout<true>(token_layout, kNumWarps, 1, smem)
         .get_rank_buffer(warp_idx).get_token_buffer(0);
-    const auto scaleup_buffer = layout::BufferLayout<false>(token_layout, num_scaleup_ranks, is_direct ? num_max_tokens_per_rank : num_scaleout_ranks * num_max_tokens_per_rank, buffer);
+    const auto scaleup_buffer = layout::BufferLayout<false>(
+        token_layout,
+        kAfd ? topo.afd->num_attention_ranks : num_scaleup_ranks,
+        is_direct ? num_max_tokens_per_rank : num_scaleout_ranks * num_max_tokens_per_rank,
+        buffer);
 
     // Init TMA
     ptx::arrival_phase phase = 0;
@@ -78,8 +87,22 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
     }
 
     // For no CPU sync case, the number of received tokens should be read from the GPU tensor
+    const bool check_bounds = kAfd and kDoExpand and num_recv_tokens < 0;
     if (num_recv_tokens < 0)
         num_recv_tokens = psum_num_recv_tokens_per_scaleup_rank[kNumMaxScaleupRanks];
+    if (check_bounds) {
+        const int expanded_end = psum_num_recv_tokens_per_expert[kNumExpertsPerRank];
+        if (num_recv_tokens < 0 or num_recv_tokens > compact_capacity or expanded_end < 0 or
+            expanded_end > expanded_capacity) {
+            printf("AFD receive exceeds bucket capacity: compact %d/%d, expanded %d/%d\n",
+                   num_recv_tokens,
+                   compact_capacity,
+                   expanded_end,
+                   expanded_capacity);
+            ptx::trap();
+            return;
+        }
+    }
 
     // Current rank indices should be maintained
     int current_rank_idx = -1, stored_psum_num_recv_tokens;
@@ -96,7 +119,9 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
             current_rank_start = current_rank_end;
             current_rank_end = ptx::exchange(stored_psum_num_recv_tokens, stored_lane_idx);
         }
-        const auto buffer_token = scaleup_buffer.get_rank_buffer(current_rank_idx).get_token_buffer(i - current_rank_start);
+        const int inbox_index = kAfd ? topo.afd->role_index[current_rank_idx] : current_rank_idx;
+        const auto buffer_token =
+            scaleup_buffer.get_rank_buffer(inbox_index).get_token_buffer(i - current_rank_start);
 
         // Wait buffer releases
         ptx::tma_store_wait();
@@ -134,6 +159,9 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
             dst_tensor_idx = i;
         } else if (kDoExpand and dst_expert_idx >= 0) {
             dst_tensor_idx = atomicAdd(psum_num_recv_tokens_per_expert + dst_expert_idx, 1);
+            if (check_bounds and (dst_tensor_idx < 0 or dst_tensor_idx >= expanded_capacity)) {
+                ptx::trap();
+            }
         }
         __syncwarp();
 
