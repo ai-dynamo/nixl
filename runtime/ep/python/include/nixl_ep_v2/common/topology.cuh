@@ -77,14 +77,22 @@ struct alignas(128) EPTopology {
     Mode mode;
     int num_scaleout_ranks, num_scaleup_ranks;
     int scaleout_rank_idx, scaleup_rank_idx;
-    int num_world_ranks;
-    const int* world_to_slot;
-    const int* slot_to_world;
     // Active domains (bit d) and active positions (bit k, `kNumScaleupMaskWords` words)
     uint32_t scaleout_mask;
     ScaleupMask scaleup_mask;
+    const int* slot_to_world;
     // The transport context (memory views, p2p pointers, channels): loaded from here, so a change of peers needs no re-capture
     const nixl::NIXLDeviceContext* transport;
+    // The first rank-map row is specific to the kernel's routing scheme.
+    union {
+        const int* world_to_slot;
+        const int* peer_map;  // AFD maps FFN ordinals to extent ranks
+    };
+    union {
+        int num_world_ranks;
+        int num_ffn_ranks_;
+    };
+    ScaleupMask peer_mask;  // Opposite-role positions for direct exchanges
 
     __device__ __host__ __forceinline__ bool is_scaleout_active(int idx) const {
         return idx >= 0 and idx < num_scaleout_ranks and ((scaleout_mask >> idx) & 1u);
@@ -110,6 +118,14 @@ struct alignas(128) EPTopology {
 
     __device__ __host__ __forceinline__ int num_active_scaleup_ranks() const {
         return scaleup_mask.popc();
+    }
+
+    __device__ __host__ __forceinline__ int num_ffn_ranks() const {
+        return num_ffn_ranks_;
+    }
+
+    __device__ __forceinline__ const ScaleupMask& afd_peer_mask() const {
+        return peer_mask;
     }
 
     // Whether this rank is active (in the committed world): the host refuses `dispatch` / `combine` for a rank outside
@@ -148,12 +164,26 @@ __device__ __host__ __forceinline__ int rank_slot(const EPTopology& topo, int wo
 #endif
 }
 
-// Public expert IDs use world ranks; internal counters and token metadata use the current extent.
-template <int kNumMaxScaleupRanks, int kNumExpertsPerRank>
+__device__ __forceinline__ int ffn_extent_rank(const EPTopology& topo, int owner) {
+    if (owner < 0 or owner >= topo.num_ffn_ranks_)
+        return -1;
+#ifdef __CUDA_ARCH__
+    return __ldg(topo.peer_map + owner);
+#else
+    return topo.peer_map[owner];
+#endif
+}
+
+// AFD numbers experts by FFN roster order. Other paths use world-rank order.
+template <int kNumMaxScaleupRanks, int kNumExpertsPerRank, bool kAfd = false>
 __device__ __forceinline__ int world_expert_to_extent(const EPTopology& topo, int expert_idx) {
     if (expert_idx < 0)
         return -1;
     const int owner = expert_idx / kNumExpertsPerRank;
+    if constexpr (kAfd) {
+        const int extent = ffn_extent_rank(topo, owner);
+        return extent < 0 ? -1 : extent * kNumExpertsPerRank + expert_idx % kNumExpertsPerRank;
+    }
     const int slot = rank_slot(topo, owner);
     if (slot < 0)
         return -1;
@@ -177,7 +207,7 @@ __device__ __host__ __forceinline__ int scaleout_peer(const EPTopology& topo, in
 
 // The kernels read the topology descriptor (`EPTopology`) once per block, field by field through the read-only
 // path into registers; a whole-struct copy is materialised in local memory and read back from the stack
-__device__ __forceinline__ EPTopology load(const EPTopology* ptr) {
+__device__ __forceinline__ EPTopology load_common(const EPTopology* ptr) {
 #if defined(__CUDA_ARCH__)
     EPTopology topo;
     topo.mode = static_cast<Mode>(__ldg(reinterpret_cast<const int*>(&ptr->mode)));
@@ -185,8 +215,6 @@ __device__ __forceinline__ EPTopology load(const EPTopology* ptr) {
     topo.num_scaleup_ranks = __ldg(&ptr->num_scaleup_ranks);
     topo.scaleout_rank_idx = __ldg(&ptr->scaleout_rank_idx);
     topo.scaleup_rank_idx = __ldg(&ptr->scaleup_rank_idx);
-    topo.num_world_ranks = __ldg(&ptr->num_world_ranks);
-    topo.world_to_slot = ptx::ldg_ptr(&ptr->world_to_slot);
     topo.slot_to_world = ptx::ldg_ptr(&ptr->slot_to_world);
     topo.scaleout_mask = __ldg(&ptr->scaleout_mask);
     #pragma unroll
@@ -199,9 +227,30 @@ __device__ __forceinline__ EPTopology load(const EPTopology* ptr) {
 #endif
 }
 
+// Barriers use only the common fields. Directional kernels know the active union member at compile time.
+template <bool kAfd>
+__device__ __forceinline__ EPTopology load(const EPTopology* ptr) {
+    auto topo = load_common(ptr);
+#ifdef __CUDA_ARCH__
+    if constexpr (kAfd) {
+        topo.peer_map = ptx::ldg_ptr(&ptr->peer_map);
+        topo.num_ffn_ranks_ = __ldg(&ptr->num_ffn_ranks_);
+        #pragma unroll
+        for (int i = 0; i < kNumScaleupMaskWords; ++ i)
+            topo.peer_mask.words[i] = __ldg(&ptr->peer_mask.words[i]);
+    } else {
+        topo.world_to_slot = ptx::ldg_ptr(&ptr->world_to_slot);
+        topo.num_world_ranks = __ldg(&ptr->num_world_ranks);
+    }
+#endif
+    return topo;
+}
+
 }  // namespace nixl::runtime::ep::elastic::topology
 
 namespace nixl::runtime::ep::elastic::adaptive {
+
+enum Direction { kFused, kSend, kRecv };
 
 // Compile-time channel maxima: the block shape and the channel slack of the buffers follow the fixed grid.
 constexpr int kNumMaxChannelsPerSM = 8;

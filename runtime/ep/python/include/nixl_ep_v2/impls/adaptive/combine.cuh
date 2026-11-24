@@ -25,6 +25,7 @@ template <bool kUseExpandedLayout, bool kAllowMultipleReduction, bool kDirectOnl
           int kNumTopk,
           int64_t kNumTimeoutCycles,
           int kNumWarps,
+          int kDirection = kFused,
           int kNumScaleupRanksPerLane = math::constexpr_ceil_div(kNumMaxScaleupRanks, 32),
           int kNumScaleupUpdateInterval = 3,
           int kNumScaleupWarps = kNumChannelsPerSM,
@@ -53,9 +54,13 @@ adaptive_combine_impl(nv_bfloat16* x,
     const auto sm_idx = static_cast<int>(blockIdx.x);
     const auto thread_idx = static_cast<int>(threadIdx.x);
     // Topology: uniform per block, read once
-    const auto topo = topology::load(topology_ptr);
+    const bool isAfd = kDirection != kFused;
+    auto topo = topology::load<isAfd>(topology_ptr);
 
     topo.check_launch();
+    const bool is_direct = kDirectOnly or topo.mode == topology::kModeDirect;
+    if (is_direct and isAfd)
+        topo.scaleup_mask = topo.afd_peer_mask();
 
     // The transport context comes from the topology descriptor (`EPTopology`)
     const auto ctx = nixl::load_context(topo.transport);
@@ -98,7 +103,6 @@ adaptive_combine_impl(nv_bfloat16* x,
         token_layout, kNumWarps, 1, smem).get_rank_buffer(warp_idx).get_token_buffer(0);
 
     // All the buffer layouts
-    const bool is_direct = kDirectOnly or topo.mode == topology::kModeDirect;
     auto scaleup_buffer = buffer.scaleup(token_layout, num_tokens_in_scaleup_layout,
                                         num_scaleout_ranks, num_max_tokens_per_rank, is_direct);
     auto scaleout_recv_buffer = layout::BufferLayout<false>(
@@ -122,13 +126,15 @@ adaptive_combine_impl(nv_bfloat16* x,
     // Transport handle. Each warp is a channel, spread over the fixed launch grid and the context's channel count (`comm::get_channel_idx`)
     const auto transport = nixl::NIXLTransport(ctx, comm::get_channel_idx<kNumLaunchSMs, kNumChannelsPerSM>(sm_idx, channel_in_sm_idx, ctx.num_channels));
 
-    const bool use_incremental_combine = not kDirectOnly and combine_policy::use_incremental(topo, num_combined_tokens);
-    const bool separate_buffer = scaleup_buffer.base == buffer.separate;
+    const bool use_incremental_combine = not isAfd and not kDirectOnly and combine_policy::use_incremental(topo, num_combined_tokens);
+    const bool separate_buffer = not isAfd and scaleup_buffer.base == buffer.separate;
     if (is_direct) {
-        comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(
-            transport, workspace_layout, topo, sm_idx, thread_idx, [&](int peer) {
-                return not comm::skip_combine_ready(workspace_layout, peer, separate_buffer);
-            });
+        if constexpr (kDirection != kSend) {
+            comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(
+                transport, workspace_layout, topo, sm_idx, thread_idx, [&](int peer) {
+                    return not comm::skip_combine_ready(workspace_layout, peer, separate_buffer);
+                });
+        }
     } else {
         // Reset both completion protocols before the entry barrier lets remote producers send.
         if (warp_idx >= kNumScaleupWarps and topo.is_scaleout_active(lane_idx)) {
@@ -317,7 +323,7 @@ adaptive_combine_impl(nv_bfloat16* x,
             // Every data warp has finished claiming; reset before publishing ARRIVED.
             if (lane_idx == 0)
                 *workspace_layout.get_take_counter_ptr(1) = 0u;
-            comm::peer_arrived_exchange_rt<kNumTimeoutCycles, comm::kDirectCombineTag, kNumMaxScaleupRanks>(
+            comm::peer_arrived_exchange_rt<kNumTimeoutCycles, comm::kDirectCombineTag, kNumMaxScaleupRanks, kDirection>(
                 transport, workspace_layout, topo, lane_idx, separate_buffer);
             cudaTriggerProgrammaticLaunchCompletion();
         }
