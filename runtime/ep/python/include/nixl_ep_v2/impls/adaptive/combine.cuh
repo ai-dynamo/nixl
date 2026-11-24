@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <nixl_ep_v2/common/comm.cuh>
+#include <nixl_ep_v2/impls/adaptive/afd.cuh>
 #include <nixl_ep_v2/common/layout.cuh>
 #include <nixl_ep_v2/common/math.cuh>
 #include <nixl_ep_v2/common/nixl_transport.cuh>
@@ -24,6 +24,7 @@ template <bool kUseExpandedLayout, bool kAllowMultipleReduction, bool kDirectOnl
           int kNumTopk,
           int64_t kNumTimeoutCycles,
           int kNumWarps,
+          int kDirection = kFused,
           int kNumScaleupRanksPerLane = math::constexpr_ceil_div(kNumMaxScaleupRanks, 32),
           int kNumScaleupUpdateInterval = 3,
           int kNumScaleupWarps = kNumChannelsPerSM,
@@ -51,9 +52,12 @@ adaptive_combine_impl(nv_bfloat16* x,
     const auto sm_idx = static_cast<int>(blockIdx.x);
     const auto thread_idx = static_cast<int>(threadIdx.x);
     // Topology: uniform per block, read once
-    const auto topo = topology::load(topology_ptr);
+    auto topo = topology::load(topology_ptr);
 
     topo.check_launch();
+    if constexpr (kDirection != kFused) {
+        topo.scaleup_mask = kDirection == kSend ? topo.afd->attention_mask : topo.afd->ffn_mask;
+    }
 
     // The transport context comes from the topology descriptor (`EPTopology`)
     const auto ctx = nixl::load_context(topo.transport);
@@ -119,12 +123,14 @@ adaptive_combine_impl(nv_bfloat16* x,
     const int nixl_channel_idx = is_direct ? 0 :
         comm::get_nixl_channel_idx(sm_idx, channel_in_sm_idx, kNumLaunchSMs, ctx.num_channels);
     const auto transport = nixl::NIXLTransport(ctx, nixl_channel_idx);
-    const bool separate_buffer = scaleup_buffer.base == buffer.separate;
+    const bool separate_buffer = kDirection == kFused and scaleup_buffer.base == buffer.separate;
     if (is_direct) {
-        comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(
-            transport, workspace_layout, topo, sm_idx, thread_idx, [&](int peer) {
-                return not comm::skip_combine_ready(workspace_layout, peer, separate_buffer);
-            });
+        if constexpr (kDirection != kSend) {
+            comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(
+                transport, workspace_layout, topo, sm_idx, thread_idx, [&](int peer) {
+                    return not comm::skip_combine_ready(workspace_layout, peer, separate_buffer);
+                });
+        }
     } else {
         comm::gpu_barrier_rt<kNumThreads, kNumTimeoutCycles, comm::kHybridCombineTag0, kNumMaxScaleupRanks, false, true, true>(
             ctx, workspace_layout, topo, sm_idx, thread_idx);
@@ -308,8 +314,20 @@ adaptive_combine_impl(nv_bfloat16* x,
             // Every data warp has finished claiming; reset before publishing ARRIVED.
             if (lane_idx == 0)
                 *workspace_layout.get_take_counter_ptr(1) = 0u;
-            comm::peer_arrived_exchange_rt<kNumTimeoutCycles, comm::kDirectCombineTag, kNumMaxScaleupRanks>(
-                transport, workspace_layout, topo, lane_idx, separate_buffer);
+            if constexpr (kDirection == kFused) {
+                comm::peer_arrived_exchange_rt<kNumTimeoutCycles,
+                                               comm::kDirectCombineTag,
+                                               kNumMaxScaleupRanks>(
+                    transport, workspace_layout, topo, lane_idx, separate_buffer);
+            }
+            if constexpr (kDirection != kFused) {
+                finish_afd_exchange<kDirection,
+                                    false,
+                                    kNumTimeoutCycles,
+                                    comm::kDirectCombineTag,
+                                    kNumMaxScaleupRanks>(
+                    transport, workspace_layout, topo, lane_idx);
+            }
             cudaTriggerProgrammaticLaunchCompletion();
         }
         EP_PROFILE_STAMP(ctx.local_base, CombineMainEnd);

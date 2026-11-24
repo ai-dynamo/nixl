@@ -9,6 +9,7 @@
 import functools
 import os
 import uuid
+from enum import Enum
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
@@ -30,6 +31,11 @@ from ..utils.nixl_topology import (
     masks_of,
     mode_of,
 )
+
+
+class AFDRole(str, Enum):
+    ATTENTION = "attention"
+    FFN = "ffn"
 
 
 class EPHandle:
@@ -293,6 +299,7 @@ class ElasticBuffer:
         num_launch_sms: int = 24,
         num_zero_copy_slots: int = 1,
         max_signals_per_channel: int = 4096,
+        role: Optional[AFDRole] = None,
     ):
         """
         Initialize this rank's buffer without accessing a Store or waiting for peers.
@@ -328,6 +335,8 @@ class ElasticBuffer:
                 per cycle. Multi-domain buffers accept 1–16,384 and request a receive queue twice that size.
                 NIXL_UCX_RC_GDA_RX_QUEUE_LEN or UCX_RC_GDA_RX_QUEUE_LEN can override the depth. Each cycle
                 may use at most half the resulting queue.
+            role: fixed role when using directional AFD on one NVLink domain.
+                Connect all AFD endpoints in one round, then activate them together.
             store: required Store used by default for `connect_ranks`; not accessed during construction.
             num_cpu_timeout_secs: timeout for CPU synchronization, in seconds.
             num_gpu_timeout_secs: timeout for GPU operations, in seconds.
@@ -355,7 +364,29 @@ class ElasticBuffer:
             or num_launch_sms % 2
         ):
             raise ValueError("num_launch_sms must be an even integer between 2 and 64")
+        self.role = AFDRole(role) if role is not None else None
+        if self.role is not None:
+            if max_num_scaleout_ranks != 1 or use_fp8_dispatch or deterministic:
+                raise ValueError(
+                    "AFD requires a single-domain ordinary-copy BF16 buffer"
+                )
+            if hidden <= 0 or hidden % 256:
+                raise ValueError("AFD requires hidden divisible by 256")
+            num_zero_copy_slots = 0
+        self._afd_configured = False
+        self._afd_roles: Dict[int, AFDRole] = {}
         _validate_buffer_size_options(num_topk, num_zero_copy_slots)
+        if self.role is not None:
+            self._afd_empty_x = torch.empty(
+                (0, hidden), dtype=torch.bfloat16, device="cuda"
+            )
+        if self.role == AFDRole.FFN:
+            self._afd_empty_ids = torch.empty(
+                (0, num_topk), dtype=_C.topk_idx_t, device="cuda"
+            )
+            self._afd_empty_weights = torch.empty(
+                (0, num_topk), dtype=torch.float32, device="cuda"
+            )
         self._num_launch_sms = num_launch_sms
         self.num_experts_per_rank = num_experts_per_rank
         self.world_rank = world_rank
@@ -392,6 +423,11 @@ class ElasticBuffer:
             hidden,
             num_topk,
             num_zero_copy_slots,
+            (
+                getattr(_C.BufferRole, self.role.name)
+                if self.role is not None
+                else _C.BufferRole.REGULAR
+            ),
         )
         self.num_bytes = self.runtime.num_bytes
         # Complete local initialization before callers use the buffer on another stream.
@@ -531,6 +567,10 @@ class ElasticBuffer:
         world_ranks = [rank for rank in world_ranks if rank not in connected]
         if not world_ranks:
             return
+        if self.role is not None and connected:
+            raise ValueError(
+                "AFD peers must connect together in one round with fixed membership"
+            )
         store = self.store if store is None else store
         peers = set(world_ranks)
         if len(peers) != len(world_ranks):
@@ -568,12 +608,25 @@ class ElasticBuffer:
                 known,
                 self.runtime.get_local_metadata(),
                 connection_id,
-            ),
+            )
+            + ((self.role.value,) if self.role is not None else ()),
             key_prefix=key_prefix,
             timeout_seconds=timeout_secs,
         ) as records:
+            roles = {}
+            if any(
+                (len(record) > 6) != (self.role is not None)
+                for record in records.values()
+            ):
+                raise ValueError("All peers must agree on whether the buffer uses AFD")
+            if self.role is not None:
+                roles = {rank: AFDRole(record[6]) for rank, record in records.items()}
+                roles[self.world_rank] = self.role
+                if set(roles.values()) != set(AFDRole):
+                    raise ValueError("AFD requires both attention and FFN endpoints")
             snapshots = [snapshot]
-            for _, _, peer_mapping, peer_records, _, _ in records.values():
+            for record in records.values():
+                peer_mapping, peer_records = record[2:4]
                 snapshots.append(peer_mapping)
                 for rank, evidence in peer_records.items():
                     if rank in known and known[rank] != evidence:
@@ -603,6 +656,7 @@ class ElasticBuffer:
             )
             self._prepared_mapping = mapping
             self._fabric_records = known
+            self._afd_roles = roles
 
     def disconnect_ranks(self, world_ranks: List[int]) -> None:
         """
@@ -641,6 +695,8 @@ class ElasticBuffer:
         *,
         active_ranks: Optional[Sequence[int]] = None,
         disconnect_ranks: Sequence[int] = (),
+        attention_ranks: Sequence[int] = (),
+        ffn_ranks: Sequence[int] = (),
     ) -> None:
         scaleout_mask, scaleup_mask = (
             self._masks_of(active_ranks)
@@ -653,7 +709,12 @@ class ElasticBuffer:
             for i in range(max(1, (scaleup_mask.bit_length() + 63) // 64))
         ]
         self.runtime.update_topology_masks(
-            _mode_code(mode_of(scaleout_mask)), scaleout_mask, words, disconnect_ranks
+            _mode_code(mode_of(scaleout_mask)),
+            scaleout_mask,
+            words,
+            disconnect_ranks,
+            attention_ranks,
+            ffn_ranks,
         )
 
     def set_active_ranks(self, active_ranks: Sequence[int]) -> None:
@@ -661,7 +722,23 @@ class ElasticBuffer:
 
         Call after draining the old world and completing a host rendezvous.
         """
-        self._update_topology(active_ranks=active_ranks)
+        if self.role is not None and sorted(active_ranks) != sorted(self._afd_roles):
+            raise ValueError("AFD membership is fixed to the connected role roster")
+        if self.role is not None:
+            attention = sorted(
+                rank
+                for rank, role in self._afd_roles.items()
+                if role == AFDRole.ATTENTION
+            )
+            ffn = sorted(
+                rank for rank, role in self._afd_roles.items() if role == AFDRole.FFN
+            )
+            self._update_topology(
+                active_ranks=active_ranks, attention_ranks=attention, ffn_ranks=ffn
+            )
+            self._afd_configured = True
+        else:
+            self._update_topology(active_ranks=active_ranks)
 
     def _get_topology_masks(self) -> Tuple[int, int]:
         """Committed `(scaleout_mask, scaleup_mask)`: bit d / bit k denotes an active domain / position."""
@@ -760,6 +837,8 @@ class ElasticBuffer:
         """
         if expert_alignment <= 0:
             raise ValueError("expert_alignment must be positive")
+        if self.role is not None:
+            raise ValueError("Use the directional AFD dispatch methods on this buffer")
         check_torch_deterministic()
         x, sf = x if isinstance(x, tuple) else (x, None)
 
@@ -778,22 +857,7 @@ class ElasticBuffer:
         if num_max_tokens_per_rank is None:
             num_max_tokens_per_rank = self.num_max_tokens_per_rank
 
-        (
-            recv_x,
-            recv_sf,
-            recv_topk_idx,
-            recv_topk_weights,
-            cloned_topk_idx,
-            num_recv_tokens,
-            num_recv_tokens_per_expert_list,
-            psum_num_recv_tokens_per_scaleup_rank,
-            psum_num_recv_tokens_per_expert,
-            num_unaligned_recv_tokens_per_expert,
-            recv_src_metadata,
-            token_metadata_at_forward,
-            channel_linked_list,
-            event,
-        ) = self.runtime.dispatch(
+        result = self.runtime.dispatch(
             x,
             sf,
             topk_idx,
@@ -814,19 +878,10 @@ class ElasticBuffer:
             zero_copy_slot,
         )
 
-        handle = EPHandle(
-            do_expand,
-            expert_alignment,
-            num_max_tokens_per_rank,
-            cloned_topk_idx if do_handle_copy else topk_idx,
-            num_recv_tokens,
-            num_recv_tokens_per_expert_list,
-            psum_num_recv_tokens_per_scaleup_rank,
-            psum_num_recv_tokens_per_expert,
-            num_unaligned_recv_tokens_per_expert,
-            recv_src_metadata,
-            token_metadata_at_forward,
-            channel_linked_list,
+        recv_x, recv_sf, recv_topk_idx, recv_topk_weights, handle, event = (
+            self._unpack_dispatch(
+                result, topk_idx, num_max_tokens_per_rank, expert_alignment, do_expand
+            )
         )
 
         event_overlap = EventOverlap(event)
@@ -851,6 +906,160 @@ class ElasticBuffer:
         recv_x = (recv_x, recv_sf) if recv_sf is not None else recv_x
 
         return recv_x, recv_topk_idx, recv_topk_weights, handle, event_overlap
+
+    @staticmethod
+    def _unpack_dispatch(
+        result, topk_idx, num_max_tokens_per_rank, expert_alignment, do_expand
+    ):
+        (
+            recv_x,
+            recv_sf,
+            recv_topk_idx,
+            recv_topk_weights,
+            cloned_topk_idx,
+            num_recv_tokens,
+            num_recv_tokens_per_expert_list,
+            psum_num_recv_tokens_per_scaleup_rank,
+            psum_num_recv_tokens_per_expert,
+            num_unaligned_recv_tokens_per_expert,
+            recv_src_metadata,
+            token_metadata_at_forward,
+            channel_linked_list,
+            event,
+        ) = result
+        handle = EPHandle(
+            do_expand,
+            expert_alignment,
+            num_max_tokens_per_rank,
+            cloned_topk_idx if cloned_topk_idx is not None else topk_idx,
+            num_recv_tokens,
+            num_recv_tokens_per_expert_list,
+            psum_num_recv_tokens_per_scaleup_rank,
+            psum_num_recv_tokens_per_expert,
+            num_unaligned_recv_tokens_per_expert,
+            recv_src_metadata,
+            token_metadata_at_forward,
+            channel_linked_list,
+        )
+
+        return recv_x, recv_sf, recv_topk_idx, recv_topk_weights, handle, event
+
+    def _require_afd_role(self, role: AFDRole) -> None:
+        if self.role != role or not self._afd_configured:
+            raise ValueError(f"Operation requires an initialized AFD {role.value} role")
+        check_torch_deterministic()
+
+    def _dispatch_afd(
+        self, x, topk_idx, topk_weights, bucket, alignment, do_expand, sync
+    ):
+        bucket = self.num_max_tokens_per_rank if bucket is None else bucket
+        if do_expand or alignment not in (None, 1):
+            raise ValueError("This AFD path requires compact dispatch with alignment 1")
+        if not 0 < bucket <= self.num_max_tokens_per_rank or len(x) > bucket:
+            raise ValueError("AFD token bucket outside configured capacity")
+        result = self.runtime.dispatch(
+            x,
+            None,
+            topk_idx,
+            topk_weights,
+            None,
+            bucket,
+            1,
+            None,
+            None,
+            False,
+            False,
+            self.role == AFDRole.ATTENTION,
+            sync,
+            False,
+            False,
+            False,
+            False,
+            0,
+        )
+        recv_x, _, ids, weights, handle, event = self._unpack_dispatch(
+            result, topk_idx, bucket, 1, False
+        )
+        return recv_x, ids, weights, handle, EventOverlap(event)
+
+    def dispatch_send(
+        self,
+        x,
+        topk_idx,
+        topk_weights=None,
+        *,
+        num_max_tokens_per_rank=None,
+        expert_alignment=None,
+        do_expand=False,
+    ):
+        """Send attention tokens using the same token bucket on every endpoint in this exchange."""
+        self._require_afd_role(AFDRole.ATTENTION)
+        if x.dtype != torch.bfloat16:
+            raise ValueError("AFD dispatch requires BF16 rows")
+        _, _, _, handle, event = self._dispatch_afd(
+            x,
+            topk_idx,
+            topk_weights,
+            num_max_tokens_per_rank,
+            expert_alignment,
+            do_expand,
+            False,
+        )
+        return handle, event
+
+    def dispatch_recv(
+        self,
+        *,
+        with_weights=False,
+        do_cpu_sync=True,
+        do_expand=False,
+        num_max_tokens_per_rank=None,
+        expert_alignment=None,
+    ):
+        """Receive compact BF16 tokens with local expert IDs and optional routing weights."""
+        self._require_afd_role(AFDRole.FFN)
+        return self._dispatch_afd(
+            self._afd_empty_x,
+            self._afd_empty_ids,
+            self._afd_empty_weights if with_weights else None,
+            num_max_tokens_per_rank,
+            expert_alignment,
+            do_expand,
+            do_cpu_sync,
+        )
+
+    def _combine_afd(self, x, handle, bias):
+        bias_0, bias_1 = self._unpack_bias(bias)
+        output, event = self.runtime.combine(
+            x,
+            bias_0,
+            bias_1,
+            handle.recv_src_metadata,
+            handle.topk_idx,
+            handle.psum_num_recv_tokens_per_scaleup_rank,
+            handle.token_metadata_at_forward,
+            handle.channel_linked_list,
+            handle._recv_count_is_exact or self.role == AFDRole.ATTENTION,
+            handle.num_max_tokens_per_rank,
+            None,
+            None,
+            False,
+            False,
+            handle.do_expand,
+        )
+        return output, EventOverlap(event)
+
+    def combine_send(self, x: torch.Tensor, handle: EPHandle) -> EventOverlap:
+        """Send BF16 replies in dispatch row order using the matching dispatch_recv handle."""
+        self._require_afd_role(AFDRole.FFN)
+        _, event = self._combine_afd(x, handle, None)
+        return event
+
+    def combine_recv(self, handle: EPHandle, *, bias=None):
+        """Collect BF16 replies in the original token order using the matching dispatch_send handle."""
+        self._require_afd_role(AFDRole.ATTENTION)
+        output, event = self._combine_afd(self._afd_empty_x, handle, bias)
+        return output, None, event
 
     @staticmethod
     def _unpack_bias(
@@ -898,6 +1107,8 @@ class ElasticBuffer:
             combined_x: the reduced token tensor, with shape `[num_combined_tokens, hidden]` and type `torch.bfloat16`.
             event: the event after executing the kernel (valid only if `async_with_compute_stream` is set).
         """
+        if self.role is not None:
+            raise ValueError("Use the directional AFD combine methods on this buffer")
         check_torch_deterministic()
 
         bias_0, bias_1 = ElasticBuffer._unpack_bias(bias)
