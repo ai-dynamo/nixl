@@ -29,7 +29,7 @@ def enumerate_afd_modes():
             yield case
 
 
-def check_afd_modes(buf, rank, workers, hidden, experts):
+def check_afd_modes(buf, rank, workers, hidden, experts, fp8):
     device = torch.device("cuda", torch.cuda.current_device())
     producer = torch.cuda.Stream()
     source = rank not in workers
@@ -38,8 +38,9 @@ def check_afd_modes(buf, rank, workers, hidden, experts):
     ids = torch.tensor([[0, 1, last]], device=device, dtype=ep.topk_idx_t)
     original_ids = ids.clone()
     x = torch.full((1, hidden), rank + 1, dtype=torch.bfloat16, device=device)
+    sf = torch.full((1, hidden // 128), 2.0, device=device)
     weights = torch.tensor([[0.25, 0.5, 1.0]], device=device)
-    wire = torch.empty_like(x)
+    wire = torch.empty_like(x, dtype=torch.float8_e4m3fn if fp8 else torch.bfloat16)
     biases = (torch.empty_like(x), torch.full_like(x, -1))
     stats = torch.zeros(experts, device=device, dtype=torch.int32)
     expected_stats = torch.zeros_like(stats)
@@ -59,6 +60,7 @@ def check_afd_modes(buf, rank, workers, hidden, experts):
             asynchronous=True,
             allocate=True,
         )
+        column_major = fp8 and (mode.asynchronous != mode.before_epilogue)
         alignment = 4 if mode.previous else 1
         options = dict(expert_alignment=alignment)
         bias = (None, biases[0], biases)[mode.biases]
@@ -89,8 +91,9 @@ def check_afd_modes(buf, rank, workers, hidden, experts):
             if source:
                 if not mode.previous:
                     wire.copy_(x)
+                payload = (wire, sf) if fp8 else wire
                 handle, event = buf.dispatch_send(
-                    wire,
+                    payload,
                     ids,
                     weights if weighted else None,
                     do_handle_copy=mode.copy,
@@ -113,12 +116,17 @@ def check_afd_modes(buf, rank, workers, hidden, experts):
                 with_weights=weighted,
                 do_cpu_sync=sync,
                 cumulative_local_expert_recv_stats=stats,
+                use_tma_aligned_col_major_sf=column_major,
                 **options,
                 **streams(True),
             )
             wait(event)
             assert (w is not None) == weighted
-            values = payload.float()
+            rows, scales = payload if fp8 else (payload, None)
+            values = rows.float()
+            if fp8:
+                assert scales.stride(0) == (1 if column_major else hidden // 128)
+                values *= scales.repeat_interleave(128, 1)
             valid = local_ids >= 0
             factors = torch.where(valid, w, 0) if weighted else valid
             reply = values * factors.sum(1, keepdim=True)
@@ -127,7 +135,7 @@ def check_afd_modes(buf, rank, workers, hidden, experts):
 
         def check(output):
             if source:
-                expected = x * (1.75 if weighted else 3)
+                expected = x * (2 if fp8 else 1) * (1.75 if weighted else 3)
                 if mode.biases:
                     expected += x
                 if mode.biases == 2:
@@ -161,4 +169,4 @@ def check_afd_modes(buf, rank, workers, hidden, experts):
         try:
             run_mode(mode)
         except AssertionError as exc:
-            raise AssertionError(f"{rank=} {mode=}") from exc
+            raise AssertionError(f"{rank=} {fp8=} {mode=}") from exc
