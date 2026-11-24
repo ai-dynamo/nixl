@@ -267,11 +267,9 @@ nixlbenchLaunchDevicePut(const nixlbenchDeviceXferParams &params, unsigned block
     }
 
     if (block_threads <= kWarpSize) {
-        nixlbenchPutKernel<nixl_gpu_level_t::THREAD>
-            <<<1, block_threads, 0, nullptr>>>(params);
+        nixlbenchPutKernel<nixl_gpu_level_t::THREAD><<<1, block_threads, 0, nullptr>>>(params);
     } else {
-        nixlbenchPutKernel<nixl_gpu_level_t::WARP>
-            <<<1, block_threads, 0, nullptr>>>(params);
+        nixlbenchPutKernel<nixl_gpu_level_t::WARP><<<1, block_threads, 0, nullptr>>>(params);
     }
 
     cudaError_t cuda_err = cudaGetLastError();
