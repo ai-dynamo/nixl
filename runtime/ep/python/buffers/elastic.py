@@ -299,6 +299,7 @@ class ElasticBuffer:
         num_launch_sms: int = 24,
         num_zero_copy_slots: int = 1,
         role: Optional[AFDRole] = None,
+        afd_dispatch_format: Optional[str] = None,
     ):
         """
         Initialize this rank's buffer without accessing a Store or waiting for peers.
@@ -333,6 +334,8 @@ class ElasticBuffer:
                 Must match across peers. Slots are reserved only when capacity exceeds 1024 tokens per rank.
             role: fixed role when using directional AFD.
                 Connect all AFD endpoints in one round, then activate them together.
+            afd_dispatch_format: shared AFD wire format, one of bf16, fp8, fp8_ue8m0,
+                fp8_unscaled, or nvfp4. Defaults to fp8 with use_fp8_dispatch, otherwise bf16.
             store: required Store used by default for `connect_ranks`; not accessed during construction.
             num_cpu_timeout_secs: timeout for CPU synchronization, in seconds.
             num_gpu_timeout_secs: timeout for GPU operations, in seconds.
@@ -364,18 +367,56 @@ class ElasticBuffer:
         self.role = AFDRole(role) if role is not None else None
         self._afd_configured = False
         self._afd_roles: Dict[int, AFDRole] = {}
+        if afd_dispatch_format is not None and self.role is None:
+            raise ValueError("afd_dispatch_format requires an AFD role")
         if self.role is not None:
             num_zero_copy_slots = 0
             if max_num_scaleout_ranks != 1:
                 raise ValueError("AFD requires a single-domain ordinary-copy buffer")
             if hidden <= 0 or hidden % 256:
                 raise ValueError("AFD requires hidden divisible by 256")
-            if use_fp8_dispatch:
-                raise ValueError("AFD dispatch requires BF16")
+            if afd_dispatch_format is None:
+                afd_dispatch_format = "fp8" if use_fp8_dispatch else "bf16"
+            formats = {
+                "bf16": (torch.bfloat16, hidden, None, 0),
+                "fp8": (torch.float8_e4m3fn, hidden, torch.float32, hidden // 128),
+                "fp8_ue8m0": (
+                    torch.float8_e4m3fn,
+                    hidden,
+                    torch.int32,
+                    (hidden + 511) // 512,
+                ),
+                "fp8_unscaled": (torch.float8_e4m3fn, hidden, None, 0),
+                "nvfp4": (torch.uint8, hidden // 2, torch.int32, hidden // 64),
+            }
+            if afd_dispatch_format not in formats or (
+                use_fp8_dispatch and afd_dispatch_format == "bf16"
+            ):
+                raise ValueError(
+                    "Unsupported AFD dispatch format for the reserved capacity"
+                )
+            self._afd_dispatch_format = afd_dispatch_format
+            (
+                self._afd_dtype,
+                self._afd_cols,
+                self._afd_scale_dtype,
+                self._afd_scale_cols,
+            ) = formats[afd_dispatch_format]
             self._afd_empty_x = torch.empty(
-                (0, hidden), dtype=torch.bfloat16, device="cuda"
+                (0, self._afd_cols if self.role == AFDRole.FFN else hidden),
+                dtype=self._afd_dtype if self.role == AFDRole.FFN else torch.bfloat16,
+                device="cuda",
             )
         if self.role == AFDRole.FFN:
+            self._afd_empty_sf = (
+                torch.empty(
+                    (0, self._afd_scale_cols),
+                    dtype=self._afd_scale_dtype,
+                    device="cuda",
+                )
+                if self._afd_scale_dtype is not None
+                else None
+            )
             self._afd_empty_ids = torch.empty(
                 (0, num_topk), dtype=_C.topk_idx_t, device="cuda"
             )
@@ -968,6 +1009,7 @@ class ElasticBuffer:
         do_cpu_sync=False,
         do_handle_copy=False,
         cumulative_local_expert_recv_stats=None,
+        use_tma_aligned_col_major_sf=False,
         previous_event: Optional[EventHandle] = None,
         previous_event_before_epilogue: Optional[EventHandle] = None,
         async_with_compute_stream: bool = False,
@@ -996,7 +1038,7 @@ class ElasticBuffer:
             do_cpu_sync,
             do_expand,
             False,
-            False,
+            use_tma_aligned_col_major_sf,
             False,
             0,
         )
@@ -1007,7 +1049,7 @@ class ElasticBuffer:
             alignment,
             do_expand,
             async_with_compute_stream,
-            False,
+            self._afd_dispatch_format == "nvfp4",
         )
 
     def dispatch_send(
@@ -1028,7 +1070,8 @@ class ElasticBuffer:
         Send attention tokens to the selected FFN experts.
 
         Arguments:
-            x: `[num_tokens, hidden]` BF16 activations.
+            x: `[num_tokens, hidden]` activations or a pair of activations and scales in the
+                configured AFD format. NVFP4 codes have shape `[num_tokens, hidden // 2]`.
             topk_idx: `[num_tokens, num_topk]` with `nixl.runtime.ep.topk_idx_t`. Expert IDs
                 follow ascending FFN world-rank order. Use `-1` for no selection.
             topk_weights: optional `[num_tokens, num_topk]` routing weights with `torch.float`.
@@ -1048,15 +1091,38 @@ class ElasticBuffer:
             event: the event after executing the kernel (valid only if `async_with_compute_stream` is set).
         """
         self._require_afd_role(AFDRole.ATTENTION)
-        if (
-            x.dtype != torch.bfloat16
-            or x.ndim != 2
-            or x.shape[1] != self._afd_empty_x.shape[1]
+        x, sf = x if isinstance(x, tuple) else (x, None)
+        if x.dtype != self._afd_dtype or x.ndim != 2 or x.shape[1] != self._afd_cols:
+            raise ValueError(
+                "AFD activations must match the configured dispatch format"
+            )
+        if self._afd_scale_dtype is not None and sf is None:
+            raise ValueError(
+                "This AFD dispatch format requires a pair of activations and scales"
+            )
+        if sf is not None and self._afd_dispatch_format == "nvfp4":
+            if (
+                sf.dtype not in (torch.float8_e4m3fn, torch.uint8)
+                or not sf.is_contiguous()
+                or sf.shape != (len(x), self._afd_scale_cols * 4)
+                or sf.storage_offset() % 4
+            ):
+                raise ValueError(
+                    "NVFP4 scales require aligned contiguous e4m3 or uint8 blocks of 16 channels"
+                )
+            sf = sf.view(torch.int32)
+        if sf is not None and (
+            sf.dtype != self._afd_scale_dtype
+            or sf.shape != (len(x), self._afd_scale_cols)
+            or sf.device != x.device
+            or not sf.is_contiguous()
         ):
-            raise ValueError("AFD dispatch requires BF16 rows")
+            raise ValueError(
+                "AFD scales must match the configured dispatch format and device"
+            )
         _, _, _, handle, event = self._dispatch_afd(
             x,
-            None,
+            sf,
             topk_idx,
             topk_weights,
             num_max_tokens_per_rank,
@@ -1078,6 +1144,7 @@ class ElasticBuffer:
         num_max_tokens_per_rank=None,
         expert_alignment: int = 1,
         cumulative_local_expert_recv_stats: Optional[torch.Tensor] = None,
+        use_tma_aligned_col_major_sf: bool = False,
         previous_event: Optional[EventHandle] = None,
         previous_event_before_epilogue: Optional[EventHandle] = None,
         async_with_compute_stream: bool = False,
@@ -1095,6 +1162,8 @@ class ElasticBuffer:
                 In compact mode only the per-expert counts and prefix sums are aligned.
             cumulative_local_expert_recv_stats: `[num_experts_per_rank]` with `torch.int`, cumulative
                 local expert receive counts before alignment.
+            use_tma_aligned_col_major_sf: whether to use TMA-aligned column-major layout for
+                received FP8 scale factors. Ignored without scales. NVFP4 requires row-major scales.
             previous_event: the event to wait for before executing the kernel.
                 If set, `allocate_on_comm_stream` must also be `True`.
             previous_event_before_epilogue: the event to wait for before executing the copy epilogue.
@@ -1102,7 +1171,7 @@ class ElasticBuffer:
             allocate_on_comm_stream: allocate tensors on the communication stream.
 
         Returns:
-            recv_x: received BF16 rows.
+            recv_x: received rows in the configured format, paired with scales for scaled formats.
             recv_topk_idx: `[num_recv_tokens, num_topk]` local expert indices.
             recv_topk_weights: optional routing weights, one per compact row and top-k slot.
             handle: the communication handle for `combine_send`.
@@ -1111,7 +1180,7 @@ class ElasticBuffer:
         self._require_afd_role(AFDRole.FFN)
         return self._dispatch_afd(
             self._afd_empty_x,
-            None,
+            self._afd_empty_sf,
             self._afd_empty_ids,
             self._afd_empty_weights if with_weights else None,
             num_max_tokens_per_rank,
@@ -1119,6 +1188,7 @@ class ElasticBuffer:
             do_expand,
             do_cpu_sync=do_cpu_sync,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
+            use_tma_aligned_col_major_sf=use_tma_aligned_col_major_sf,
             previous_event=previous_event,
             previous_event_before_epilogue=previous_event_before_epilogue,
             async_with_compute_stream=async_with_compute_stream,
