@@ -37,7 +37,7 @@ public:
            int num_nixl_channels, const std::string& agent_name_prefix,
            int num_experts_per_rank, int num_launch_sms,
            int num_max_tokens_per_rank, int hidden, int num_topk,
-           int num_zero_copy_slots, BufferRole role);
+           int num_zero_copy_slots, BufferRole role, int max_attention_ranks, int max_ffn_ranks);
 
     ~buffer() noexcept;
 
@@ -128,7 +128,8 @@ public:
                                          int num_max_tokens_per_rank, int hidden,
                                          int num_topk,
                                          bool use_fp8_dispatch,
-                                         bool allow_multiple_reduction, int num_zero_copy_slots);
+                                         bool allow_multiple_reduction, int num_zero_copy_slots,
+                                         BufferRole role, int max_attention_ranks, int max_ffn_ranks);
 
     int64_t get_num_bytes() const;
 
@@ -193,9 +194,8 @@ private:
     static BufferSizes calculate_buffer_sizes(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                                                int num_max_tokens_per_rank, int hidden, int num_topk,
                                                bool use_fp8_dispatch, bool allow_multiple_reduction,
-                                               int num_zero_copy_slots);
-
-    topology::EPTopology make_topology(int mode, uint32_t scaleout_mask, const topology::ScaleupMask& scaleup_mask) const;
+                                               int num_zero_copy_slots, BufferRole role,
+                                               int max_attention_ranks, int max_ffn_ranks);
 
     topology::EPTopology make_topology(int mode, uint32_t scaleout_mask, const topology::ScaleupMask& scaleup_mask,
                                        const std::vector<int>& attention_ranks = {},
@@ -249,6 +249,7 @@ private:
     const int num_launch_sms;
     const int configured_hidden, configured_topk;
     const BufferRole role;
+    const int max_attention_ranks, max_ffn_ranks;
     // Adaptive kernels: device-side topology descriptor (+ host mirror)
     torch::Tensor topology_tensor, rank_mapping_tensor, completion_usage_tensor;
     std::vector<int> prepared_rank_maps, committed_rank_maps;  // EP or AFD routing followed by slot-to-world

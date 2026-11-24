@@ -93,12 +93,13 @@ struct alignas(128) EPTopology {
     // The first rank-map row is specific to the kernel's routing scheme.
     union {
         const int* world_to_slot;
-        const int* peer_map;  // AFD maps FFN ordinals to extent ranks
+        const int* peer_map;  // Attention maps FFN ordinals to extent ranks. Direct FFNs map source positions to inboxes.
     };
     union {
         int num_world_ranks;
         int num_ffn_ranks_;
     };
+    int role_index;
     ScaleupMask peer_mask;  // Opposite-role positions for direct exchanges
 
     __device__ __host__ __forceinline__ bool is_scaleout_active(int idx) const {
@@ -131,8 +132,20 @@ struct alignas(128) EPTopology {
         return num_ffn_ranks_;
     }
 
+    __device__ __forceinline__ int afd_role_index() const {
+        return role_index;
+    }
+
     __device__ __forceinline__ const ScaleupMask& afd_peer_mask() const {
         return peer_mask;
+    }
+
+    __device__ __forceinline__ int afd_inbox_index(int source_position) const {
+#ifdef __CUDA_ARCH__
+        return __ldg(peer_map + source_position);
+#else
+        return peer_map[source_position];
+#endif
     }
 
     // Whether this rank is active (in the committed world): the host refuses `dispatch` / `combine` for a rank outside
@@ -243,6 +256,7 @@ __device__ __forceinline__ EPTopology load(const EPTopology* ptr) {
     if constexpr (kAfd) {
         topo.peer_map = ptx::ldg_ptr(&ptr->peer_map);
         topo.num_ffn_ranks_ = __ldg(&ptr->num_ffn_ranks_);
+        topo.role_index = __ldg(&ptr->role_index);
         #pragma unroll
         for (int i = 0; i < kNumScaleupMaskWords; ++ i)
             topo.peer_mask.words[i] = __ldg(&ptr->peer_mask.words[i]);

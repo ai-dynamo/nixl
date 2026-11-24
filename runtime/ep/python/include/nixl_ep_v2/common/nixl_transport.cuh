@@ -100,12 +100,12 @@ struct NIXLTransport {
         return static_cast<size_t>(static_cast<const uint8_t*>(local_ptr) - static_cast<const uint8_t*>(ctx.local_base));
     }
 
-    // The peer's address of the same word, or nullptr when the peer is not reachable with loads/stores (our own table
-    // entry holds `local_base`, so for ourselves this is `local_ptr`)
+    // Translate a local address to its peer mapping, then apply a peer-relative byte offset.
+    // The destination row can lie beyond the local arena when the two registrations differ in size.
     template <typename dtype_t = void>
-    __device__ __forceinline__ dtype_t* get_p2p_ptr(dtype_t* local_ptr, int world_rank) const {
+    __device__ __forceinline__ dtype_t* get_p2p_ptr(dtype_t* local_ptr, int world_rank, size_t byte_offset = 0) const {
         const auto base = static_cast<uint8_t*>(ptx::ldg_ptr(ctx.p2p_ptrs + world_rank));
-        return base == nullptr ? nullptr : reinterpret_cast<dtype_t*>(base + get_offset(local_ptr));
+        return base == nullptr ? nullptr : reinterpret_cast<dtype_t*>(base + get_offset(local_ptr) + byte_offset);
     }
 
     // RDMA write of `num_bytes` from our region to the same offset in the peer's region. `ring_doorbell == false`
