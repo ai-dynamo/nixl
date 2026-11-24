@@ -219,13 +219,45 @@ class nixlMemSection {
                    nixl_remote_meta_dlist_t &resp) const;
 };
 
+// The results of a backend's registerMem() for the elements of a descriptor list, obtained
+// ahead of the section that will hold them. take() gives them out in order, so that
+// nixlLocalSection::addDescList() can go through the list as if it registered each element
+// itself. Whatever was registered and not given out is deregistered on destruction.
+class nixlStagedReg {
+public:
+    explicit nixlStagedReg(nixlBackendEngine &backend) noexcept : backend_(backend) {}
+
+    ~nixlStagedReg();
+
+    nixlStagedReg(const nixlStagedReg &) = delete;
+    nixlStagedReg &
+    operator=(const nixlStagedReg &) = delete;
+
+    // Registers mem_elms with the backend one at a time and stops at the first failure.
+    // To be called once.
+    [[nodiscard]] nixl_status_t
+    registerAll(const nixl_reg_dlist_t &mem_elms);
+
+    // What registerMem() returned for the next element. It belongs to the caller from here on.
+    [[nodiscard]] nixlBackendMD *
+    take() noexcept;
+
+private:
+    nixlBackendEngine &backend_;
+    std::vector<nixlBackendMD *> metadata_;
+    size_t next_ = 0;
+};
 
 class nixlLocalSection : public nixlMemSection {
     public:
+        // Registers mem_elms with the backend and adds them to the section. With a non-null
+        // `staged`, on which registerAll(mem_elms) succeeded, the result of each registration
+        // is taken from it instead.
         nixl_status_t
         addDescList(const nixl_reg_dlist_t &mem_elms,
                     nixlBackendEngine *backend,
-                    nixlSecDescList &remote_self);
+                    nixlSecDescList &remote_self,
+                    nixlStagedReg *staged = nullptr);
 
         // Each nixlBasicDesc should be same as original registration region
         nixl_status_t remDescList (const nixl_reg_dlist_t &mem_elms,

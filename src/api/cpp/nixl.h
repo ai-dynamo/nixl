@@ -121,6 +121,10 @@ class nixlAgent {
         /**
          * @brief  Register a memory/storage with NIXL. If a list of backends hints is provided
          *         (via extra_params), the registration is limited to the specified backends.
+         *         In NIXL_THREAD_SYNC_RW, a call made on another thread before this one returns
+         *         can find the list registered with only some of the backends that end up
+         *         holding it. Metadata meant to carry the registration is therefore taken
+         *         after this call returns.
          *
          * @param  descs         Descriptor list of the buffers to be registered
          * @param  extra_params  Optional additional parameters used in registering memory

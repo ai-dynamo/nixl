@@ -46,6 +46,11 @@ class nixlAgentData final : public nixlMetadataContext {
         // what decides the effective sync mode.
         nixlMDManager md_;
         nixlLock        lock;
+        // Under NIXL_THREAD_SYNC_RW registerMem() gives up `lock` while a backend registers
+        // memory, so this is what keeps registerMem() and deregisterMem() calls from
+        // overlapping. Taken before `lock`. It locks nothing in the other modes, where
+        // `lock` covers the whole of both calls.
+        nixlLock regLock_;
         std::atomic<bool> efaWarningChecked = false;
 
         // some handle that can be used to instantiate an object from the lib

@@ -73,6 +73,7 @@ parameters:
 - `NOTIF`: notifications.
 - `TRACE_CONTEXT`: carrying a request's trace context to the peer.
 - `XFER_CANCEL`: canceling an in-flight transfer with `cancel_xfer_handle()`.
+- `CONCURRENT_REG`: registering memory without holding up transfers, in an agent created with `NIXL_THREAD_SYNC_RW`.
 
 ```python
 agent.create_backend("POSIX")

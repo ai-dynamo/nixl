@@ -92,6 +92,12 @@ enum class nixl_backend_capability_t : uint64_t {
     NOTIF = 1ULL << 2, ///< Transfer notifications, getNotifs() and genNotif()
     TRACE_CONTEXT = 1ULL << 3, ///< Carries the trace context to the peer, in-tree plugins only
     XFER_CANCEL = 1ULL << 4, ///< Implements cancelXfer()
+    /// registerMem() may run while any other method runs on another thread, except
+    /// registerMem() and deregisterMem() themselves. An agent in NIXL_THREAD_SYNC_RW then
+    /// calls registerMem() without holding its lock, so transfers do not wait for it. It
+    /// registers a whole descriptor list before it calls loadLocalMD() or getPublicData()
+    /// for any element of it, see Memory Management in docs/BackendGuide.md.
+    CONCURRENT_REG = 1ULL << 5,
 };
 
 /**
@@ -147,6 +153,8 @@ backendCapabilityStr(const nixl_backend_capability_t cap) noexcept {
         return "TRACE_CONTEXT";
     case nixl_backend_capability_t::XFER_CANCEL:
         return "XFER_CANCEL";
+    case nixl_backend_capability_t::CONCURRENT_REG:
+        return "CONCURRENT_REG";
     }
     return "UNKNOWN";
 }
