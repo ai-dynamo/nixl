@@ -71,9 +71,12 @@ adaptive_combine_impl(nv_bfloat16* x,
 
     // Layout decisions
     const bool use_scaleout_rank_layout = use_rank_layout(kAllowMultipleReduction, num_scaleout_ranks, kNumTopk);
-    const bool use_scaleup_rank_layout = use_rank_layout(kAllowMultipleReduction, num_scaleup_ranks, kNumTopk);
+    const int reply_ranks = kDirection == kFused ? num_scaleup_ranks : topo.afd->num_ffn_ranks;
+    const bool use_scaleup_rank_layout =
+        use_rank_layout(kAllowMultipleReduction, reply_ranks, kNumTopk);
     const int num_tokens_in_scaleout_layout = get_num_tokens_in_layout(kAllowMultipleReduction, num_scaleout_ranks, kNumTopk);
-    const int num_tokens_in_scaleup_layout = get_num_tokens_in_layout(kAllowMultipleReduction, num_scaleup_ranks, kNumTopk);
+    const int num_tokens_in_scaleup_layout =
+        get_num_tokens_in_layout(kAllowMultipleReduction, reply_ranks, kNumTopk);
 
     const auto warp_idx = ptx::get_warp_idx();
     const auto lane_idx = ptx::get_lane_idx();
@@ -219,11 +222,15 @@ adaptive_combine_impl(nv_bfloat16* x,
             const int src_peer = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, position_of(src_rank_idx));   // the source rank's NVLink peer, by its position
             const int src_topk_idx = __ldg(src_metadata + i * kMetadataStride + 1) % kNumTopk;
 
-            // Destination row in the source rank's receive rows, addressed over NVLink
-            auto master_token_buffer = scaleup_buffer
-                .get_rank_buffer(use_scaleup_rank_layout ? scaleup_rank_idx : src_topk_idx)
-                .get_token_buffer(src_token_idx);
-            master_token_buffer.set_base_ptr(transport.get_p2p_ptr(master_token_buffer.get_base_ptr(), src_peer));
+            // Destination row in the source rank's receive rows, addressed over NVLink.
+            auto peer_buffer = scaleup_buffer;
+            peer_buffer.base = transport.get_p2p_ptr(peer_buffer.base, src_peer);
+            EP_DEVICE_ASSERT(peer_buffer.base != nullptr);
+            const int reply_index =
+                kDirection == kSend ? topo.afd->role_index[scaleup_rank_idx] : scaleup_rank_idx;
+            auto master_token_buffer =
+                peer_buffer.get_rank_buffer(use_scaleup_rank_layout ? reply_index : src_topk_idx)
+                    .get_token_buffer(src_token_idx);
 
             // Read source indices for expand mode
             int stored_topk_slot_idx = -1;
@@ -276,13 +283,14 @@ adaptive_combine_impl(nv_bfloat16* x,
                     const auto slot_idx = ptx::exchange(stored_topk_slot_idx, k);
                     if (slot_idx >= 0) {
                         const auto src_token_ptr = math::advance_ptr<int4>(x, slot_idx * static_cast<int64_t>(kNumHiddenBytes));
-                        const auto token_buffer = scaleup_buffer.get_rank_buffer(k).get_token_buffer(src_token_idx);
+                        const auto token_buffer =
+                            peer_buffer.get_rank_buffer(k).get_token_buffer(src_token_idx);
                         if (ptx::elect_one_sync()) {
                             ptx::tma_store_wait();
                             ptx::tma_load_1d(tma_buffer.get_base_ptr(), src_token_ptr, mbarrier_ptr, kNumHiddenBytes);
                             ptx::mbarrier_arrive_and_set_tx(mbarrier_ptr, kNumHiddenBytes);
                             ptx::mbarrier_wait_and_flip_phase(mbarrier_ptr, phase);
-                            ptx::tma_store_1d(transport.get_p2p_ptr(token_buffer.get_base_ptr(), src_peer),
+                            ptx::tma_store_1d(token_buffer.get_base_ptr(),
                                               tma_buffer.get_base_ptr(), kNumHiddenBytes);
                             ptx::tma_store_commit();
                         }

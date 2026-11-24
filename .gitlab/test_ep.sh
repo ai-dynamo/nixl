@@ -140,6 +140,8 @@ fi
     PYTHONPATH="${NIXL_BUILD_DIR}/${EP_SRC_DIR}${PYTHONPATH:+:$PYTHONPATH}" \
     timeout 300 "${VLLM_PYTHON}" "${EP_SRC_DIR}/tests/elastic/test_afd_fp8.py"
     PYTHONPATH="${NIXL_BUILD_DIR}/${EP_SRC_DIR}${PYTHONPATH:+:$PYTHONPATH}" \
+    timeout 300 "${VLLM_PYTHON}" "${EP_SRC_DIR}/tests/elastic/test_afd_sizing.py"
+    PYTHONPATH="${NIXL_BUILD_DIR}/${EP_SRC_DIR}${PYTHONPATH:+:$PYTHONPATH}" \
     timeout 300 "${VLLM_PYTHON}" "${EP_SRC_DIR}/tests/elastic/test_afd_graph.py"
 )
 

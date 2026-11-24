@@ -43,14 +43,16 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     const int num_scaleout_ranks = topo.num_scaleout_ranks, num_scaleup_ranks = topo.num_scaleup_ranks;
     constexpr int num_channels = kNumChannelsPerSM * kNumLaunchSMs;
     const int num_experts_per_rank = kNumExpertsPerRank;
-    const int num_tokens_in_scaleup_layout = get_num_tokens_in_layout(kAllowMultipleReduction, num_scaleup_ranks, kNumTopk);
+    const int reply_ranks = kDirection == kFused ? num_scaleup_ranks : topo.afd->num_ffn_ranks;
+    const int num_tokens_in_scaleup_layout =
+        get_num_tokens_in_layout(kAllowMultipleReduction, reply_ranks, kNumTopk);
 
     // Which rows hold the data to reduce:
     //   hybrid: the scale-out receive rows, indexed by the scale-out rank (domain) owning the expert
     //   direct: the scale-up rows (the direct receive buffer), indexed by the position of the rank owning the expert
     //           (see the direct-mode note in `dispatch.cuh`)
     const bool is_direct = kDirectOnly or topo.mode == topology::kModeDirect;
-    const int num_reduce_ranks = is_direct ? num_scaleup_ranks : num_scaleout_ranks;
+    const int num_reduce_ranks = is_direct ? reply_ranks : num_scaleout_ranks;
     const bool use_rank_layout = elastic::use_rank_layout(kAllowMultipleReduction, num_reduce_ranks, kNumTopk);
     const int num_tokens_in_layout = get_num_tokens_in_layout(kAllowMultipleReduction, num_reduce_ranks, kNumTopk);
 
@@ -94,8 +96,13 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
                 topology::world_expert_to_extent<kNumMaxScaleupRanks, kNumExpertsPerRank, kDirection == kRecv>(topo, static_cast<int>(expert));
             owner = extent_expert >= 0 ? extent_expert / num_experts_per_rank : -1;
             if (owner >= 0) {
-                stored_dst_rank_idx =
-                    is_direct ? owner % num_scaleup_ranks : owner / num_scaleup_ranks;
+                if constexpr (kDirection == kRecv) {
+                    // AFD expert IDs index the dense FFN roster used for reply rows.
+                    stored_dst_rank_idx = expert / num_experts_per_rank;
+                } else {
+                    stored_dst_rank_idx =
+                        is_direct ? owner % num_scaleup_ranks : owner / num_scaleup_ranks;
+                }
             }
         }
         __syncwarp();

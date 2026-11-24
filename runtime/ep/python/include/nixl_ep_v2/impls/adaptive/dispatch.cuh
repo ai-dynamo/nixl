@@ -749,8 +749,9 @@ adaptive_dispatch_impl(
         constexpr int num_data_channels = kNumDataWarps * kNumLaunchSMs;
         const int channel_idx = data_warp_idx * kNumLaunchSMs + sm_idx;
 
-        // Each destination reserves one region per source position.
-        const auto recv_buffer = scaleup_buffer.get_rank_buffer(scaleup_rank_idx);
+        // AFD inboxes reserve rows only for Attention sources.
+        const int source_index = kDirection == kSend ? topo.afd->role_index[scaleup_rank_idx] : scaleup_rank_idx;
+        const int64_t source_offset = source_index * scaleup_buffer.get_num_bytes_per_rank();
 
         // Keep the first wave static; faster warps claim subsequent tokens while their previous stores drain.
         // Small batches issue no scheduling atomics.
@@ -901,8 +902,11 @@ adaptive_dispatch_impl(
                 }
             } else if (stored_dst_slot_idx >= 0) {
                 acquire_ready(position_of(stored_dst_rank_idx));
-                const auto dst_ptr = transport.get_p2p_ptr(recv_buffer.get_token_buffer(stored_dst_slot_idx).get_base_ptr(),
-                                                                   topology::scaleup_peer<kNumMaxScaleupRanks>(topo, position_of(stored_dst_rank_idx)));
+                const int peer = topology::scaleup_peer<kNumMaxScaleupRanks>(
+                    topo, position_of(stored_dst_rank_idx));
+                const auto dst_ptr = transport.get_p2p_ptr(
+                    scaleup_buffer.base, peer, source_offset + stored_dst_slot_idx * scaleup_buffer.get_num_bytes_per_token());
+                EP_DEVICE_ASSERT(dst_ptr != nullptr);
                 ptx::tma_store_1d(dst_ptr, tma_buffer.get_base_ptr(), tma_buffer.get_num_bytes<false>());
             }
             ptx::tma_store_commit();

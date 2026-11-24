@@ -37,7 +37,7 @@ public:
            int num_nixl_channels, int max_signals_per_channel, const std::string& agent_name_prefix,
            int num_experts_per_rank, int num_launch_sms,
            int num_max_tokens_per_rank, int hidden, int num_topk,
-           int num_zero_copy_slots, BufferRole role);
+           int num_zero_copy_slots, BufferRole role, int max_attention_ranks, int max_ffn_ranks);
 
     ~buffer() noexcept;
 
@@ -110,25 +110,29 @@ public:
     // A declared one-domain maximum also reserves a compact buffer for small combine calls.
     static std::tuple<int64_t, int64_t> get_buffer_arena_sizes(int num_max_tokens_per_rank, int hidden, int num_topk,
                                                                bool allow_multiple_reduction, bool use_fp8_dispatch,
-                                                               int num_scaleout_ranks, int num_scaleup_ranks);
+                                                               int num_scaleout_ranks, int num_scaleup_ranks,
+                                                               BufferRole role, int max_attention_ranks, int max_ffn_ranks);
 
     int64_t get_send_buffer_offset(int num_max_tokens_per_rank, int hidden, int num_topk) const;
 
     static int64_t get_direct_combine_bytes(int num_max_tokens_per_rank, int hidden, int num_topk,
                                             int max_num_scaleout_ranks, int max_num_scaleup_ranks,
-                                            bool allow_multiple_reduction);
+                                            bool allow_multiple_reduction, BufferRole role);
     void* get_small_combine_buffer(int num_max_tokens_per_rank, int hidden, int num_topk) const;
 
     static int64_t get_zero_copy_slot_bytes(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                                            int num_max_tokens_per_rank, int hidden, int num_topk,
-                                           bool use_fp8_dispatch);
+                                           bool use_fp8_dispatch, BufferRole role);
 
     // Includes the output slots; the committed extent's communication sub-layouts are prefixes of the maximum ones.
     static int64_t calculate_buffer_size(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                                          int num_max_tokens_per_rank, int hidden,
                                          int num_topk,
                                          bool use_fp8_dispatch,
-                                         bool allow_multiple_reduction, int num_zero_copy_slots);
+                                         bool allow_multiple_reduction, int num_zero_copy_slots,
+                                         BufferRole role = BufferRole::Regular,
+                                         std::optional<int> max_attention_ranks = std::nullopt,
+                                         std::optional<int> max_ffn_ranks = std::nullopt);
 
     int64_t get_num_bytes() const;
 
@@ -194,7 +198,9 @@ private:
     static BufferSizes calculate_buffer_sizes(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                                                int num_max_tokens_per_rank, int hidden, int num_topk,
                                                bool use_fp8_dispatch, bool allow_multiple_reduction,
-                                               int num_zero_copy_slots);
+                                               int num_zero_copy_slots, BufferRole role = BufferRole::Regular,
+                                               std::optional<int> max_attention_ranks = std::nullopt,
+                                               std::optional<int> max_ffn_ranks = std::nullopt);
 
     topology::EPTopology make_topology(int mode, uint32_t scaleout_mask, const topology::ScaleupMask& scaleup_mask) const;
 
@@ -251,6 +257,7 @@ private:
     const int num_launch_sms;
     const int configured_hidden, configured_topk;
     const BufferRole role;
+    const int max_attention_ranks, max_ffn_ranks;
     torch::Tensor afd_topology_tensor;
     topology::AFDTopology afd_topology_host{};
     // Adaptive kernels: device-side topology descriptor (+ host mirror)
