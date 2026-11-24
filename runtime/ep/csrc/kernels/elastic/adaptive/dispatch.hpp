@@ -199,7 +199,7 @@ class DispatchCopyEpilogueRuntime final : public jit::LaunchRuntime<DispatchCopy
 public:
     struct Args {
         // Templated arguments
-        bool do_expand, do_zero_padding, direct_only;
+        bool do_expand, do_zero_padding, direct_only, afd;
         int num_launch_sms, num_channels_per_sm;
         int num_warps;
         int num_max_scaleup_ranks;
@@ -231,7 +231,7 @@ public:
 using namespace nixl::runtime::ep::elastic::adaptive;
 
 static void __instantiate_kernel() {
-    auto ptr = reinterpret_cast<void*>(&dispatch_copy_epilogue_impl<%s, %s, %s, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d>);
+    auto ptr = reinterpret_cast<void*>(&dispatch_copy_epilogue_impl<%s, %s, %s, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %s>);
 }
 )",
                            args.do_expand ? "true" : "false", args.do_zero_padding ? "true" : "false",
@@ -239,7 +239,8 @@ static void __instantiate_kernel() {
                            args.launch_args.grid_dim.first, args.num_launch_sms, args.num_channels_per_sm, args.num_warps,
                            args.num_max_scaleup_ranks,
                            args.num_hidden_bytes, args.num_sf_packs,
-                           args.num_experts_per_rank, args.num_topk, args.expert_alignment);
+                           args.num_experts_per_rank, args.num_topk, args.expert_alignment,
+                           args.afd ? "true" : "false");
     }
 
     static void launch_impl(jit::KernelHandle kernel, const jit::LaunchConfigHandle& config, Args args) {
@@ -276,7 +277,8 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
                                           int num_channels_per_sm,
                                           bool do_expand, bool do_zero_padding,
                                           int* zero_copy_enabled,
-                                          const at::cuda::CUDAStream& stream) {
+                                          const at::cuda::CUDAStream& stream,
+                                          bool afd) {
     // Maximize shared memory utilization
     const auto token_layout = get_dispatch_token_layout(num_hidden_bytes, num_sf_packs, num_topk);
     const auto num_warps = std::min(num_smem_bytes / token_layout.get_num_bytes<true>(), 32);
@@ -285,6 +287,7 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
     // Generate, build and launch
     const DispatchCopyEpilogueRuntime::Args args = {
         .do_expand = do_expand, .do_zero_padding = do_zero_padding, .direct_only = direct_only,
+        .afd = afd,
         .num_launch_sms = num_launch_sms, .num_channels_per_sm = num_channels_per_sm, .num_warps = num_warps,
         .num_max_scaleup_ranks = num_max_scaleup_ranks,
         .num_hidden_bytes = num_hidden_bytes, .num_sf_packs = num_sf_packs,

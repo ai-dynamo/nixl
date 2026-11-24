@@ -10,6 +10,7 @@
 #include <exception>
 #include <functional>
 #include <initializer_list>
+#include <limits>
 #include <numeric>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/util/ScopeExit.h>
@@ -928,9 +929,13 @@ buffer::dispatch(const torch::Tensor& x,
             ? topo.num_active_scaleout_ranks() * topo.num_active_scaleup_ranks() - topo.num_ffn_ranks()
             : max_num_ranks;
         num_recv_tokens = num_max_tokens_per_rank * sources;
-        num_expanded_tokens = num_recv_tokens * std::min(num_topk, num_local_experts);
-        num_expanded_tokens += (expert_alignment - 1) * num_local_experts;
-        num_expanded_tokens = math::align(num_expanded_tokens, expert_alignment);
+        const int64_t expanded =
+            math::align(int64_t{num_recv_tokens} * std::min(num_topk, num_local_experts) +
+                            int64_t{expert_alignment - 1} * num_local_experts,
+                        int64_t{expert_alignment});
+        EP_HOST_ASSERT(expanded <= std::numeric_limits<int>::max() and
+                       "Expanded dispatch receive capacity exceeds INT_MAX");
+        num_expanded_tokens = static_cast<int>(expanded);
     }
 
     // Allocate received tensors
@@ -1009,7 +1014,7 @@ buffer::dispatch(const torch::Tensor& x,
                                   num_channels_per_sm,
                                   do_expand, do_zero_padding,
                                   zero_copy.enabled,
-                                  comm_stream);
+                                  comm_stream, afd);
 
     // Stream control
     const auto event = stream_control_epilogue(

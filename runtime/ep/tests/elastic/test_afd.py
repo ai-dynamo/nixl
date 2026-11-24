@@ -245,7 +245,7 @@ def run(rank, layout, weighted):
                     with TestCase().assertRaisesRegex(ValueError, "bucket"):
                         buf.dispatch_send(x, ids, num_max_tokens_per_rank=BUCKET + 1)
                     with TestCase().assertRaises(ValueError):
-                        buf.dispatch_send(x, ids, do_expand=True)
+                        buf.dispatch_send(x, ids, do_expand=True, expert_alignment=0)
                     with TestCase().assertRaises(ValueError):
                         buf.dispatch_send(x.float(), ids)
                 handle, _ = buf.dispatch_send(
@@ -282,7 +282,7 @@ def run(rank, layout, weighted):
                     with TestCase().assertRaisesRegex(ValueError, "bucket"):
                         buf.dispatch_recv(num_max_tokens_per_rank=BUCKET + 1)
                     with TestCase().assertRaises(ValueError):
-                        buf.dispatch_recv(do_expand=True)
+                        buf.dispatch_recv(do_expand=True, expert_alignment=0)
                 buf.deterministic = r in (3, 6)
                 overlap = buf.deterministic and bounded
                 received, ids, weights, handle, event = buf.dispatch_recv(

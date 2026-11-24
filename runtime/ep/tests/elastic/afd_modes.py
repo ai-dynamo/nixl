@@ -13,6 +13,7 @@ from nixl.runtime import ep  # type: ignore[attr-defined]
 
 
 class AFDMode(NamedTuple):
+    expand: bool
     copy: bool
     biases: int
     previous: bool
@@ -23,7 +24,7 @@ class AFDMode(NamedTuple):
 
 def enumerate_afd_modes():
     flags = (False, True)
-    for mode in product(flags, range(3), flags, flags, flags, flags):
+    for mode in product(flags, flags, range(3), flags, flags, flags, flags):
         case = AFDMode(*mode)
         if not case.previous or case.allocate:
             yield case
@@ -53,6 +54,7 @@ def check_afd_modes(buf, rank, workers, hidden, experts, fp8):
     def run_mode(mode):
         # Rotate receive options across the stream, handle and bias combinations.
         weighted = mode.copy != mode.previous or mode == AFDMode(
+            expand=False,
             copy=True,
             biases=0,
             previous=True,
@@ -61,8 +63,9 @@ def check_afd_modes(buf, rank, workers, hidden, experts, fp8):
             allocate=True,
         )
         column_major = fp8 and (mode.asynchronous != mode.before_epilogue)
-        alignment = 4 if mode.previous else 1
-        options = dict(expert_alignment=alignment)
+        padding = mode.expand and (mode.allocate != mode.copy)
+        alignment = 4 if padding or mode.previous else 1
+        options = dict(do_expand=mode.expand, expert_alignment=alignment)
         bias = (None, biases[0], biases)[mode.biases]
 
         def streams(receive=False):
@@ -116,6 +119,7 @@ def check_afd_modes(buf, rank, workers, hidden, experts, fp8):
                 with_weights=weighted,
                 do_cpu_sync=sync,
                 cumulative_local_expert_recv_stats=stats,
+                do_zero_padding=padding,
                 use_tma_aligned_col_major_sf=column_major,
                 **options,
                 **streams(True),
@@ -127,11 +131,14 @@ def check_afd_modes(buf, rank, workers, hidden, experts, fp8):
             if fp8:
                 assert scales.stride(0) == (1 if column_major else hidden // 128)
                 values *= scales.repeat_interleave(128, 1)
-            valid = local_ids >= 0
-            factors = torch.where(valid, w, 0) if weighted else valid
-            reply = values * factors.sum(1, keepdim=True)
+            if mode.expand:
+                reply = values * w[:, None] if weighted else values
+            else:
+                valid = local_ids >= 0
+                factors = torch.where(valid, w, 0) if weighted else valid
+                reply = values * factors.sum(1, keepdim=True)
             wait(buf.combine_send(reply.bfloat16(), handle, **streams()))
-            return handle
+            return rows, scales, w, handle
 
         def check(output):
             if source:
@@ -142,10 +149,16 @@ def check_afd_modes(buf, rank, workers, hidden, experts, fp8):
                     expected -= 1
                 torch.testing.assert_close(output, expected, rtol=0, atol=0)
                 return
-            handle = output
+            rows, scales, w, handle = output
             assert torch.equal(handle.num_unaligned_recv_tokens_per_expert, counts)
             expected_stats.add_(counts)
             assert torch.equal(stats, expected_stats)
+            if padding:
+                for end in handle.psum_num_recv_tokens_per_expert.tolist():
+                    stop = (end + alignment - 1) // alignment * alignment
+                    for tensor in (rows, scales, w):
+                        if tensor is not None:
+                            assert tensor[end:stop].float().count_nonzero().item() == 0
 
         # Host counts and the variable-length deterministic sort stay outside capture.
         buf.deterministic = True
