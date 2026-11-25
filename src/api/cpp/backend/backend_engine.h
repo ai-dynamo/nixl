@@ -37,6 +37,7 @@ enum class nixl_backend_capability_t : uint64_t {
     NOTIF = 1ULL << 2, // Transfer notifications, getNotifs() and genNotif()
     TRACE_CONTEXT = 1ULL << 3, // Carries the trace context to the peer, in-tree plugins only
     XFER_CANCEL = 1ULL << 4, // Implements cancelXfer()
+    COMPLETION = 1ULL << 5, // Calls nixl_opt_b_args_t::callback when a posted request completes
 };
 
 [[nodiscard]] constexpr nixl_backend_capability_t
