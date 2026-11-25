@@ -1956,6 +1956,135 @@ namespace agent {
         EXPECT_EQ(remote_agent_->makeConnection(local_agent_name_out), NIXL_SUCCESS);
     }
 
+    // ---- Local transfer tests (empty remote_agent) ----
+
+    TEST_F(singleAgentSessionFixture, LocalXferReqCreateSucceeds) {
+        selfXferSetup setup;
+        agent_helper_->setupSelfXfer(setup);
+
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(agent_helper_->createLocalXferReq(setup, req), NIXL_SUCCESS);
+        ASSERT_NE(req, nullptr);
+        EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
+    }
+
+    TEST_F(singleAgentSessionFixture, LocalXferReqFullLifecycle) {
+        selfXferSetup setup;
+        agent_helper_->setupSelfXfer(setup);
+
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(agent_helper_->createLocalXferReq(setup, req), NIXL_SUCCESS);
+        EXPECT_EQ(agent_->postXferReq(req), NIXL_SUCCESS);
+        EXPECT_EQ(agent_->getXferStatus(req), NIXL_SUCCESS);
+        EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
+    }
+
+    TEST_F(singleAgentSessionFixture, LocalXferReqRepost) {
+        selfXferSetup setup;
+        agent_helper_->setupSelfXfer(setup);
+
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(agent_helper_->createLocalXferReq(setup, req), NIXL_SUCCESS);
+        EXPECT_EQ(agent_->postXferReq(req), NIXL_SUCCESS);
+        EXPECT_EQ(agent_->getXferStatus(req), NIXL_SUCCESS);
+
+        // Repost the same request
+        EXPECT_EQ(agent_->postXferReq(req), NIXL_SUCCESS);
+        EXPECT_EQ(agent_->getXferStatus(req), NIXL_SUCCESS);
+        EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
+    }
+
+    TEST_F(singleAgentSessionFixture, LocalXferReqQueryBackend) {
+        selfXferSetup setup;
+        agent_helper_->setupSelfXfer(setup);
+
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(agent_helper_->createLocalXferReq(setup, req), NIXL_SUCCESS);
+
+        nixlBackendH *backend_out;
+        EXPECT_EQ(agent_->queryXferBackend(req, backend_out), NIXL_SUCCESS);
+        EXPECT_EQ(backend_out, setup.backend);
+
+        EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
+    }
+
+    TEST_F(singleAgentSessionFixture, LocalXferMakeXferReqFullLifecycle) {
+        localXferSetup setup;
+        agent_helper_->setupLocalXfer(setup);
+
+        // Prep local side (initiator)
+        nixlDlistH *local_side = nullptr;
+        ASSERT_EQ(agent_->prepXferDlist(setup.srcXferDlist, local_side, &setup.extraParams),
+                  NIXL_SUCCESS);
+
+        // Prep target side using own name (loopback: uses self-target section
+        // which only contains supportsLocal() backends)
+        nixlDlistH *remote_side = nullptr;
+        ASSERT_EQ(
+            agent_->prepXferDlist(
+                agent_helper_->getName(), setup.dstXferDlist, remote_side, &setup.extraParams),
+            NIXL_SUCCESS);
+
+        const std::vector<int> indices{0};
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(
+            agent_->makeXferReq(
+                NIXL_WRITE, *local_side, indices, *remote_side, indices, req, &setup.extraParams),
+            NIXL_SUCCESS);
+
+        EXPECT_EQ(agent_->postXferReq(req), NIXL_SUCCESS);
+        EXPECT_EQ(agent_->getXferStatus(req), NIXL_SUCCESS);
+        EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
+        EXPECT_EQ(agent_->releasedDlistH(local_side), NIXL_SUCCESS);
+        EXPECT_EQ(agent_->releasedDlistH(remote_side), NIXL_SUCCESS);
+    }
+
+    // Regression test: prep_xfer_dlist with the agent's own name on BOTH sides
+    // should work as a loopback transfer (equivalent to using NIXL_INIT_AGENT
+    // for local + own name for remote).
+    TEST_F(singleAgentSessionFixture, LocalXferPreppedLoopbackBothSidesOwnName) {
+        localXferSetup setup;
+        agent_helper_->setupLocalXfer(setup);
+
+        // Prep both sides using own name (simulates Python "" → self.name mapping)
+        nixlDlistH *local_side = nullptr;
+        ASSERT_EQ(
+            agent_->prepXferDlist(
+                agent_helper_->getName(), setup.srcXferDlist, local_side, &setup.extraParams),
+            NIXL_SUCCESS);
+
+        nixlDlistH *remote_side = nullptr;
+        ASSERT_EQ(
+            agent_->prepXferDlist(
+                agent_helper_->getName(), setup.dstXferDlist, remote_side, &setup.extraParams),
+            NIXL_SUCCESS);
+
+        const std::vector<int> indices{0};
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(
+            agent_->makeXferReq(
+                NIXL_WRITE, *local_side, indices, *remote_side, indices, req, &setup.extraParams),
+            NIXL_SUCCESS);
+
+        EXPECT_EQ(agent_->postXferReq(req), NIXL_SUCCESS);
+        EXPECT_EQ(agent_->getXferStatus(req), NIXL_SUCCESS);
+        EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
+        EXPECT_EQ(agent_->releasedDlistH(local_side), NIXL_SUCCESS);
+        EXPECT_EQ(agent_->releasedDlistH(remote_side), NIXL_SUCCESS);
+    }
+
+    TEST_F(singleAgentSessionFixture, LocalXferDistinctRegionsFullLifecycle) {
+        localXferSetup setup;
+        agent_helper_->setupLocalXfer(setup);
+
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(agent_helper_->createDistinctLocalXferReq(setup, req), NIXL_SUCCESS);
+        ASSERT_NE(req, nullptr);
+        EXPECT_EQ(agent_->postXferReq(req), NIXL_SUCCESS);
+        EXPECT_EQ(agent_->getXferStatus(req), NIXL_SUCCESS);
+        EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
+    }
+
     TEST(agentMakeXferReq, MergeIndices) {
         constexpr size_t block = 64;
         constexpr size_t blocks = 20000;
@@ -2036,98 +2165,6 @@ namespace agent {
         EXPECT_EQ(agent->releasedDlistH(local_side), NIXL_SUCCESS);
         EXPECT_EQ(agent->releasedDlistH(remote_side), NIXL_SUCCESS);
         EXPECT_EQ(agent->deregisterMem(reg_dlist, &extra_params), NIXL_SUCCESS);
-    }
-
-    // ---- Local transfer tests (empty remote_agent) ----
-
-    TEST_F(singleAgentSessionFixture, LocalXferReqCreateSucceeds) {
-        selfXferSetup setup;
-        agent_helper_->setupSelfXfer(setup);
-
-        nixlXferReqH *req = nullptr;
-        ASSERT_EQ(agent_helper_->createLocalXferReq(setup, req), NIXL_SUCCESS);
-        ASSERT_NE(req, nullptr);
-        EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
-    }
-
-    TEST_F(singleAgentSessionFixture, LocalXferReqFullLifecycle) {
-        selfXferSetup setup;
-        agent_helper_->setupSelfXfer(setup);
-
-        nixlXferReqH *req = nullptr;
-        ASSERT_EQ(agent_helper_->createLocalXferReq(setup, req), NIXL_SUCCESS);
-        EXPECT_EQ(agent_->postXferReq(req), NIXL_SUCCESS);
-        EXPECT_EQ(agent_->getXferStatus(req), NIXL_SUCCESS);
-        EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
-    }
-
-    TEST_F(singleAgentSessionFixture, LocalXferReqRepost) {
-        selfXferSetup setup;
-        agent_helper_->setupSelfXfer(setup);
-
-        nixlXferReqH *req = nullptr;
-        ASSERT_EQ(agent_helper_->createLocalXferReq(setup, req), NIXL_SUCCESS);
-        EXPECT_EQ(agent_->postXferReq(req), NIXL_SUCCESS);
-        EXPECT_EQ(agent_->getXferStatus(req), NIXL_SUCCESS);
-
-        // Repost the same request
-        EXPECT_EQ(agent_->postXferReq(req), NIXL_SUCCESS);
-        EXPECT_EQ(agent_->getXferStatus(req), NIXL_SUCCESS);
-        EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
-    }
-
-    TEST_F(singleAgentSessionFixture, LocalXferReqQueryBackend) {
-        selfXferSetup setup;
-        agent_helper_->setupSelfXfer(setup);
-
-        nixlXferReqH *req = nullptr;
-        ASSERT_EQ(agent_helper_->createLocalXferReq(setup, req), NIXL_SUCCESS);
-
-        nixlBackendH *backend_out;
-        EXPECT_EQ(agent_->queryXferBackend(req, backend_out), NIXL_SUCCESS);
-        EXPECT_EQ(backend_out, setup.backend);
-
-        EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
-    }
-
-    TEST_F(singleAgentSessionFixture, LocalXferMakeXferReqFullLifecycle) {
-        selfXferSetup setup;
-        agent_helper_->setupSelfXfer(setup);
-
-        // Prep local side (initiator)
-        nixlDlistH *local_side = nullptr;
-        ASSERT_EQ(agent_->prepXferDlist(setup.xferDlist, local_side, &setup.extraParams),
-                  NIXL_SUCCESS);
-
-        // Prep remote side as local too (empty agent name = local transfer)
-        nixlDlistH *remote_side = nullptr;
-        ASSERT_EQ(agent_->prepXferDlist(setup.xferDlist, remote_side, &setup.extraParams),
-                  NIXL_SUCCESS);
-
-        const std::vector<int> indices{0};
-        nixlXferReqH *req = nullptr;
-        ASSERT_EQ(
-            agent_->makeXferReq(
-                NIXL_WRITE, *local_side, indices, *remote_side, indices, req, &setup.extraParams),
-            NIXL_SUCCESS);
-
-        EXPECT_EQ(agent_->postXferReq(req), NIXL_SUCCESS);
-        EXPECT_EQ(agent_->getXferStatus(req), NIXL_SUCCESS);
-        EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
-        EXPECT_EQ(agent_->releasedDlistH(local_side), NIXL_SUCCESS);
-        EXPECT_EQ(agent_->releasedDlistH(remote_side), NIXL_SUCCESS);
-    }
-
-    TEST_F(singleAgentSessionFixture, LocalXferDistinctRegionsFullLifecycle) {
-        localXferSetup setup;
-        agent_helper_->setupLocalXfer(setup);
-
-        nixlXferReqH *req = nullptr;
-        ASSERT_EQ(agent_helper_->createDistinctLocalXferReq(setup, req), NIXL_SUCCESS);
-        ASSERT_NE(req, nullptr);
-        EXPECT_EQ(agent_->postXferReq(req), NIXL_SUCCESS);
-        EXPECT_EQ(agent_->getXferStatus(req), NIXL_SUCCESS);
-        EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
     }
 
 } // namespace agent
