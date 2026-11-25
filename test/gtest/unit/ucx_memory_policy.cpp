@@ -51,6 +51,6 @@ TEST(UcxMemoryPolicy, ProviderExceptionsReachRegistrationBoundary) {
         "musa", [](const nixlBlobDesc &, nixl_mem_t) -> nixl_status_t {
             throw std::runtime_error("provider failure");
         }};
-    EXPECT_THROW(policy.validateBeforeMap(nixlBlobDesc(0x1000, 64, 0), VRAM_SEG),
+    EXPECT_THROW(static_cast<void>(policy.validateBeforeMap(nixlBlobDesc(0x1000, 64, 0), VRAM_SEG)),
                  std::runtime_error);
 }

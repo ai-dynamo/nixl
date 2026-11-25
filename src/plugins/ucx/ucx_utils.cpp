@@ -33,6 +33,7 @@
 
 #include <nixl_types.h>
 
+#include "common/configuration.h"
 #include "common/hw_info.h"
 #include "common/nixl_log.h"
 #include "config.h"
@@ -584,9 +585,9 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
                                size_t num_device_channels,
                                const std::string &engine_config,
                                const std::string &name,
-                               std::string_view device_memory_type,
                                nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy,
-                               ucp_err_handling_mode_t err_handling_mode)
+                               ucp_err_handling_mode_t err_handling_mode,
+                               std::string_view device_memory_type)
     : mtType_(makeMtType(prog_thread, sync_mode)),
       ucpVersion_(makeUcpVersion()),
       name_(name),
@@ -639,9 +640,7 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
 
     // NIXL only needs AMs to be visible after previous PUTs which RC already
     // provides without the need of strict order key.
-    if (device_memory_type.empty()) {
-        config.modify("RC_FENCE", "none");
-    }
+    config.modify("RC_FENCE", "none");
 
     if (device_memory_type.empty() && ucpVersion_ >= UCP_VERSION(1, 21)) {
         config.modify("RC_GDA_NUM_CHANNELS", std::to_string(num_device_channels));

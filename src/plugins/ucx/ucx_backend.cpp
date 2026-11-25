@@ -163,9 +163,9 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
                                           num_device_channels,
                                           engine_config,
                                           localAgent,
-                                          memoryPolicy_.device_memory_type,
                                           vram_memtype_hint_policy,
-                                          errHandlingMode_);
+                                          errHandlingMode_,
+                                          memoryPolicy_.device_memory_type);
 
     if (!memoryPolicy_.isStrict()) {
         uc->warnAboutHardwareSupportMismatch();

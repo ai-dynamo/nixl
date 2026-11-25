@@ -201,9 +201,9 @@ public:
         size_t num_device_channels,
         const std::string &engine_conf = "",
         const std::string &name = "",
-        std::string_view device_memory_type = {},
         nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy = nixl_ucx_vram_memtype_hint_t::AUTO,
-        ucp_err_handling_mode_t err_handling_mode = nixl_ucx_default_err_handling_mode);
+        ucp_err_handling_mode_t err_handling_mode = UCP_ERR_HANDLING_MODE_PEER,
+        std::string_view device_memory_type = {});
     nixlUcxContext(nixlUcxContext &&) = delete;
     nixlUcxContext(const nixlUcxContext &) = delete;
 
