@@ -244,6 +244,12 @@ __forceinline__ __device__ dtype_t ld_acquire_sys(const dtype_t* ptr) {
     }
 }
 
+// Each 64-bit word is published independently.
+__forceinline__ __device__ void st_relaxed_sys(void* ptr, const longlong2& value) {
+    asm volatile("st.relaxed.sys.global.v2.u64 [%0], {%1, %2};"
+                 :: "l"(ptr), "l"(value.x), "l"(value.y) : "memory");
+}
+
 template <typename dtype_t>
 __forceinline__ __device__ void st_relaxed_sys(void* ptr, dtype_t value) {
     if constexpr (sizeof(dtype_t) == 4) {
