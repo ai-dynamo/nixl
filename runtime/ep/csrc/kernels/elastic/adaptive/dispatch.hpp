@@ -54,7 +54,7 @@ public:
 using namespace nixl::runtime::ep::elastic::adaptive;
 
 static void __instantiate_kernel() {
-    auto ptr = reinterpret_cast<void*>(&adaptive_dispatch_impl<%s, %s, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d>);
+    auto ptr = reinterpret_cast<void*>(&adaptive_dispatch_impl<%s, %s, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %s>);
 }
 )",
             args.do_cpu_sync ? "true" : "false",
@@ -64,7 +64,7 @@ static void __instantiate_kernel() {
             args.num_max_scaleout_ranks, args.num_max_scaleup_ranks,
             args.num_hidden_bytes, args.num_sf_packs,
             args.num_experts_per_rank, args.num_topk, args.expert_alignment,
-            args.num_timeout_cycles);
+            args.num_timeout_cycles, args.num_tokens <= args.num_notify_warps ? "true" : "false");
     }
 
     static void launch_impl(jit::KernelHandle kernel, const jit::LaunchConfigHandle& config, Args args) {

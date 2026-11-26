@@ -25,7 +25,7 @@ template <bool kDoCPUSync, bool kZeroCopy,
           int kNumMaxScaleoutRanks, int kNumMaxScaleupRanks,
           int kNumHiddenBytes, int kNumSFPacks,
           int kNumExpertsPerRank, int kNumTopk, int kExpertAlignment,
-          int64_t kNumTimeoutCycles,
+          int64_t kNumTimeoutCycles, bool kEnableBlockLocalCounts = false,
           int kNumScaleupRanksPerLane = math::constexpr_ceil_div(kNumMaxScaleupRanks, 32),
           int kNumScaleoutWarps = kNumChannelsPerSM,
           int kNumForwardWarps = kNumChannelsPerSM,
@@ -235,7 +235,7 @@ adaptive_dispatch_impl(
         end_sequence_done = true;
     };
 
-    const auto count_tokens = [&](const int& num_count_warps) {
+    const auto count_tokens = [&](int num_count_warps) {
         auto rank_count = reinterpret_cast<int*>(smem);
         auto expert_count = rank_count + num_ranks;
         for (int i = sm_idx * num_count_warps + warp_idx; i < num_tokens; i += num_count_warps * kNumLaunchSMs) {
@@ -275,17 +275,22 @@ adaptive_dispatch_impl(
 
         EP_PROFILE_STAMP(ctx.local_base, DispatchCountLocal);
 
-        // Do full-grid reduction
-        for (int i = thread_idx; i < num_ranks + num_experts; i += kNumNotifyThreads) {
-            const int64_t counter = (1ll << 32ll) | rank_expert_count[i];
-            ptx::red_add(workspace_layout.get_notify_reduction_workspace_ptr() + i, counter);
+        // The launcher selects this specialization only when block 0 counts every local token.
+        const bool counts_are_local = kEnableBlockLocalCounts and is_direct;
+        if (not counts_are_local) {
+            for (int i = thread_idx; i < num_ranks + num_experts; i += kNumNotifyThreads) {
+                const int64_t counter = (1ll << 32ll) | rank_expert_count[i];
+                ptx::red_add(workspace_layout.get_notify_reduction_workspace_ptr() + i, counter);
+            }
         }
 
         // Do the remaining work by SM 0
         if (sm_idx == 0) {
-            // Reduce all SM's count
-            // Wait for every launched block to arrive
             for (int i = thread_idx; i < num_ranks + num_experts; i += kNumNotifyThreads) {
+                if (counts_are_local) {
+                    rank_expert_count[i] = math::encode_decode_positive<int>(rank_expert_count[i]);
+                    continue;
+                }
                 comm::timeout_while<kNumTimeoutCycles>([=](bool is_last_check) {
                     const auto status = ptx::ld_volatile<int64_t>(workspace_layout.get_notify_reduction_workspace_ptr() + i);
                     if ((status >> 32) == kNumLaunchSMs) {
