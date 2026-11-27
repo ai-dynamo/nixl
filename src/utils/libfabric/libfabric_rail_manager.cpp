@@ -24,7 +24,6 @@
 #include <sstream>
 #include <algorithm>
 #include <cctype>
-#include <mutex>
 #include <numaif.h>
 
 #include <numa.h>
@@ -272,22 +271,7 @@ nixlLibfabricRailManager::init(const nixl_b_params_t &custom_params) {
     // configuration or environment variable (see NIXL_LIBFABRIC_MR_DEDUP_MAX_ENTRIES_DEFAULT)
     // NOTE: corresponding env var is NIXL_LIBFABRIC_MR_DEDUP_MAX_ENTRIES
     size_t mr_dedup_max_entries = NIXL_LIBFABRIC_MR_DEDUP_MAX_ENTRIES_DEFAULT;
-    const nixl_status_t dedup_res = LibfabricUtils::getCustomIntParam(
-        custom_params, "mr_dedup_max_entries", mr_dedup_max_entries);
-    if (dedup_res == NIXL_ERR_NOT_FOUND) {
-        // Deprecated spelling from before the rename: backend init param "mr_cache_max_entries"
-        // or NIXL_LIBFABRIC_MR_CACHE_MAX_ENTRIES. Still honoured, with a one-time warning.
-        const nixl_status_t legacy_res = LibfabricUtils::getCustomIntParam(
-            custom_params, "mr_cache_max_entries", mr_dedup_max_entries);
-        if (legacy_res != NIXL_ERR_NOT_FOUND) {
-            static std::once_flag mr_cache_alias_warned;
-            std::call_once(mr_cache_alias_warned, [] {
-                NIXL_WARN << "mr_cache_max_entries / NIXL_LIBFABRIC_MR_CACHE_MAX_ENTRIES is "
-                             "deprecated; use mr_dedup_max_entries / "
-                             "NIXL_LIBFABRIC_MR_DEDUP_MAX_ENTRIES";
-            });
-        }
-    }
+    LibfabricUtils::getCustomIntParam(custom_params, "mr_dedup_max_entries", mr_dedup_max_entries);
     if (mr_dedup_max_entries == 0) {
         NIXL_WARN << "Invalid mr_dedup_max_entries configuration value 0, using default: "
                   << NIXL_LIBFABRIC_MR_DEDUP_MAX_ENTRIES_DEFAULT;
