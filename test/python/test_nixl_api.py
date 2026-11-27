@@ -30,6 +30,7 @@ import nixl._utils as utils
 from nixl._api import (
     nixl_agent,
     nixl_agent_config,
+    nixl_completion_monitor,
     nixl_thread_sync_t,
     nixl_xfer_handle,
 )
@@ -982,3 +983,24 @@ def test_cancel_xfer_handle_returns_nothing(backend_name):
         agent.release_xfer_handle(handle)
         with pytest.raises(bindings.nixlInvalidParamError):
             agent.cancel_xfer_handle(handle)
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("prepped", [False, True])
+@pytest.mark.parametrize("wait", ["wait_any", "wait_all"])
+def test_completion_monitor_wait(backend_name, prepped, wait):
+    """A wait returns the posted handle once, also when it is posted again."""
+    if backend_name != "UCX":
+        pytest.skip("completion monitors are supported by UCX only")
+    with _xfer_handle(backend_name, prepped) as (agent, handle):
+        monitor = nixl_completion_monitor(agent)
+        assert monitor.fd() >= 0
+        assert getattr(monitor, wait)(timeout_ms=0) == []
+        for _ in range(2):
+            agent.transfer(handle, monitor=monitor)
+            assert monitor.size() == 1
+            completions = getattr(monitor, wait)(timeout_ms=5000)
+            assert len(completions) == 1
+            assert completions[0][0] is handle
+            assert completions[0][1] == "DONE"
+            assert monitor.size() == 0
