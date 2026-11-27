@@ -739,7 +739,7 @@ nixlLibfabricRail::cleanup() {
         for (auto &entry : mr_cache_) {
             NIXL_WARN << "MRRC: tracked MR never deregistered, closing it at cleanup on rail "
                       << rail_id << " buffer=" << (void *)entry.first
-                      << " ref_count=" << entry.second.ref_count.load(std::memory_order_acquire);
+                      << " ref_count=" << entry.second.ref_count;
             const int ret = fi_close(&entry.second.mr->fid);
             if (ret) {
                 NIXL_WARN << "MRRC: fi_close failed at cleanup on rail " << rail_id << ": "
@@ -1797,12 +1797,12 @@ nixlLibfabricRail::registerMemory(void *buffer,
             // Validate that cached entry matches requested parameters
             if (entry.length == length && entry.mem_type == mem_type && entry.gpu_id == device_id) {
                 // Cache hit - increment reference count and return cached MR
-                entry.ref_count.fetch_add(1, std::memory_order_relaxed);
+                ++entry.ref_count;
                 *mr_out = entry.mr;
                 *key_out = entry.key;
 
                 NIXL_DEBUG << "MRRC cache hit: rail=" << rail_id << " buffer=" << buffer
-                           << " ref_count=" << entry.ref_count.load() << " key=" << entry.key;
+                           << " ref_count=" << entry.ref_count << " key=" << entry.key;
                 return NIXL_SUCCESS;
             }
             // Parameters differ from the tracked registration: register this request on
@@ -2049,7 +2049,7 @@ nixlLibfabricRail::registerMemory(void *buffer,
                 NIXL_ERROR << "MRRC: fi_close failed on redundant MR for buf=" << buffer
                            << " rail=" << rail_id << ": " << fi_strerror(-close_ret);
             }
-            cache_it->second.ref_count.fetch_add(1, std::memory_order_relaxed);
+            ++cache_it->second.ref_count;
             *mr_out = cache_it->second.mr;
             *key_out = cache_it->second.key;
             NIXL_DEBUG << "MRRC late-hit (concurrent race): rail=" << rail_id
@@ -2088,7 +2088,7 @@ nixlLibfabricRail::deregisterMemory(struct fid_mr *mr) const {
             auto it = mr_cache_.find(rev_it->second);
             if (it != mr_cache_.end() && it->second.mr == mr) {
                 found_in_cache = true;
-                uint32_t prev_count = it->second.ref_count.fetch_sub(1, std::memory_order_acq_rel);
+                const uint32_t prev_count = it->second.ref_count--;
                 if (prev_count == 1) {
                     // Last reference - actually deregister and remove from cache
                     NIXL_DEBUG << "MRRC cache evict: rail=" << rail_id

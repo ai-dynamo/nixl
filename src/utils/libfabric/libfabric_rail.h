@@ -53,7 +53,7 @@ class nixlLibfabricConnection;
 struct MRCacheEntry {
     struct fid_mr *mr; ///< Libfabric memory registration handle
     uint64_t key; ///< Remote access key
-    std::atomic<uint32_t> ref_count; ///< Reference count for safe deregistration
+    uint32_t ref_count; ///< Reference count for safe deregistration; guarded by mr_cache_mutex_
     size_t length; ///< Buffer length for validation
     nixl_mem_t mem_type; ///< Memory type (DRAM_SEG or VRAM_SEG)
     int gpu_id; ///< GPU ID for VRAM validation (-1 for DRAM)
