@@ -299,7 +299,7 @@ testSameAddressDifferentLength(nixlLibfabricRailManager &mgr) {
 
 // Deterministic stand-in for two threads registering one address with different lengths:
 // the outer registration's fi_mr_regattr() first runs the competing registration on the same
-// rail, so it lands between the outer registration's cache check and its insert.
+// rail, so it lands between the outer registration's dedup lookup and its insert.
 static const nixlLibfabricRail *race_rail = nullptr;
 static void *race_buf = nullptr;
 static size_t race_len = 0;
@@ -330,7 +330,7 @@ testConcurrentDifferentLengthRegistration(nixlLibfabricRailManager &mgr) {
     NIXL_INFO << "  testConcurrentDifferentLengthRegistration";
 
     // static: an address no other case registers, so a registration left behind by a failed
-    // case cannot turn the outer registration into a cache hit
+    // case cannot turn the outer registration into a dedup hit
     static char buf[4096] = {};
     const nixlLibfabricRail &rail = mgr.getRail(0);
     race_rail = &rail;
@@ -414,7 +414,7 @@ testTrackingBound(nixlLibfabricRailManager &mgr) {
     NIXL_INFO << "  testTrackingBound";
     static char buf_a[4096] = {}, buf_b[4096] = {}; // addresses no other case registers
     nixlLibfabricRail &rail = mgr.getRail(1);
-    rail.setMRCacheMaxEntries(1);
+    rail.setMRDedupMaxEntries(1);
     struct fid_mr *mr[3] = {};
     uint64_t key = 0;
     closed_mrs.clear();
@@ -431,7 +431,7 @@ testTrackingBound(nixlLibfabricRailManager &mgr) {
         ok &= rail.deregisterMemory(m) == NIXL_SUCCESS;
     }
     fi_mr_self_ops_stub.close = fi_mr_close_stub;
-    rail.setMRCacheMaxEntries(NIXL_LIBFABRIC_MR_CACHE_MAX_ENTRIES_DEFAULT);
+    rail.setMRDedupMaxEntries(NIXL_LIBFABRIC_MR_DEDUP_MAX_ENTRIES_DEFAULT);
     const bool each_closed_once = closed_mrs.size() == 3 && !double_close;
     for (struct fid *fid : closed_mrs) {
         fi_mr_close_stub(fid);
@@ -441,6 +441,45 @@ testTrackingBound(nixlLibfabricRailManager &mgr) {
     TEST_ASSERT(ok, "registrations and deregistrations at and past the bound succeeded");
     TEST_ASSERT(own_mrs, "the two registrations past the bound each got their own MR");
     TEST_ASSERT(each_closed_once, "each of the three MRs closed exactly once");
+    return 0;
+}
+
+// The bound is set through init(). The deprecated "mr_cache_max_entries" name still sets it, and
+// "mr_dedup_max_entries" wins when both are given. With a bound of one, the second buffer is
+// untracked, so two registrations of it do not share an MR.
+static bool
+secondBufferSharesMR(const nixl_b_params_t &params, bool &init_ok) {
+    static char buf_a[4096] = {}, buf_b[4096] = {}; // addresses no other case registers
+    nixlLibfabricRailManager mgr(0);
+    init_ok = mgr.init(params) == NIXL_SUCCESS;
+    nixlLibfabricRail &rail = mgr.getRail(0);
+    struct fid_mr *mr[3] = {};
+    uint64_t key = 0;
+    rail.registerMemory(buf_a, 4096, DRAM_SEG, 0, FI_HMEM_SYSTEM, &mr[0], &key);
+    rail.registerMemory(buf_b, 4096, DRAM_SEG, 0, FI_HMEM_SYSTEM, &mr[1], &key);
+    rail.registerMemory(buf_b, 4096, DRAM_SEG, 0, FI_HMEM_SYSTEM, &mr[2], &key);
+    const bool shared = mr[1] != nullptr && mr[1] == mr[2];
+    for (struct fid_mr *m : mr) {
+        rail.deregisterMemory(m);
+    }
+    return shared;
+}
+
+static int
+testLegacyMaxEntriesAlias() {
+    NIXL_INFO << "  testLegacyMaxEntriesAlias";
+    bool ok_default = false, ok_new = false, ok_old = false, ok_both = false;
+    const bool shared_default = secondBufferSharesMR({}, ok_default);
+    const bool shared_new = secondBufferSharesMR({{"mr_dedup_max_entries", "1"}}, ok_new);
+    const bool shared_old = secondBufferSharesMR({{"mr_cache_max_entries", "1"}}, ok_old);
+    const bool shared_both = secondBufferSharesMR(
+        {{"mr_dedup_max_entries", "1024"}, {"mr_cache_max_entries", "1"}}, ok_both);
+
+    TEST_ASSERT(ok_default && ok_new && ok_old && ok_both, "init succeeded in every case");
+    TEST_ASSERT(shared_default, "default bound: the second buffer is tracked and shared");
+    TEST_ASSERT(!shared_new, "mr_dedup_max_entries=1 leaves the second buffer untracked");
+    TEST_ASSERT(!shared_old, "deprecated mr_cache_max_entries=1 still sets the bound");
+    TEST_ASSERT(shared_both, "mr_dedup_max_entries wins over mr_cache_max_entries");
     return 0;
 }
 
@@ -535,8 +574,9 @@ main() {
     const int same_race_res = testConcurrentSameParameterRegistration(mgr);
     const int bound_res = testTrackingBound(mgr);
     const int cleanup_res = testCleanupClosesTrackedMR();
+    const int alias_res = testLegacyMaxEntriesAlias();
     if (diff_len_res != 0 || race_res != 0 || same_race_res != 0 || bound_res != 0 ||
-        cleanup_res != 0) {
+        cleanup_res != 0 || alias_res != 0) {
         return 1;
     }
     if ((res = testDeregisterFailureKeepsRailActive(mgr)) != 0) return res;
