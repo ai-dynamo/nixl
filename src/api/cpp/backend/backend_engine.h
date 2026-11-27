@@ -62,6 +62,8 @@ backendCapabilityStr(const nixl_backend_capability_t cap) noexcept {
         return "TRACE_CONTEXT";
     case nixl_backend_capability_t::XFER_CANCEL:
         return "XFER_CANCEL";
+    case nixl_backend_capability_t::COMPLETION:
+        return "COMPLETION";
     }
     return "UNKNOWN";
 }
