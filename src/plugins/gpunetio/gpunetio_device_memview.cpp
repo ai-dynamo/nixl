@@ -225,8 +225,9 @@ nixlDocaEngine::prepareNativeView(const nixl_meta_dlist_t *local,
                     return NIXL_ERR_BACKEND;
                 }
                 if (need_mcst) {
-                    NIXL_INFO << "Native GET channel " << c
-                              << " reports need_mcst=true; standard GET requires READ+DUMP completion";
+                    NIXL_INFO
+                        << "Native GET channel " << c
+                        << " reports need_mcst=true; standard GET requires READ+DUMP completion";
                 }
             }
         }
