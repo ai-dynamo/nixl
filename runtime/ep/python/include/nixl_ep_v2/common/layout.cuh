@@ -25,8 +25,9 @@ struct WorkspaceLayout {
     __forceinline__ __device__ __host__
     explicit WorkspaceLayout(void* workspace): workspace(workspace) {}
 
-    // Notify reduction workspace: rank and expert counts
-    static constexpr int64_t kNumNotifyReductionBytes = (topology::kNumMaxRanksCap + kNumMaxExperts) * sizeof(int64_t);
+    // Notify reduction counts ranks, experts and dispatch completions per (domain, logical channel).
+    static constexpr int64_t kNumNotifyReductionBytes = (topology::kNumMaxRanksCap + kNumMaxExperts +
+        topology::kNumMaxScaleoutRanksCap * adaptive::kNumMaxChannels) * sizeof(int64_t);
     // Scale-up rank and expert send/recv counts: `kNumMaxRanksCap` rank words then `kNumMaxExperts` expert words, each way
     static constexpr int kNumScaleupCountWords = topology::kNumMaxRanksCap + kNumMaxExperts;
     static constexpr int64_t kNumScaleupCountBytes = 2 * static_cast<int64_t>(kNumScaleupCountWords) * sizeof(int64_t);
@@ -34,20 +35,18 @@ struct WorkspaceLayout {
     static constexpr int64_t kNumHostBytes = kNumNotifyReductionBytes + kNumScaleupCountBytes;
     // Scale-up atomic sender counters: one word per rank
     static constexpr int64_t kNumScaleupAtomicCounterBytes = topology::kNumMaxRanksCap * sizeof(int);
-    // Scale-out rank send/recv counts: a row of maximum positions per domain, each way
-    static constexpr int64_t kNumScaleoutRankCountBytes = 2 * topology::kNumMaxRanksCap * sizeof(int);
-    // Scale-out expert send/recv counts: a row of `kNumMaxExperts` per domain, each way
-    static constexpr int64_t kNumScaleoutExpertCountBytes = 2 * static_cast<int64_t>(topology::kNumMaxScaleoutRanksCap) * kNumMaxExperts * sizeof(int);
+    // Each domain exchanges one row of expert counts, rank counts and logical-channel counts.
+    static constexpr int kNumScaleoutCountWords = kNumMaxExperts + topology::kNumMaxScaleupRanksCap + adaptive::kNumMaxChannels;
+    static constexpr int64_t kNumScaleoutCountBytes = 2 * static_cast<int64_t>(topology::kNumMaxScaleoutRanksCap) * kNumScaleoutCountWords * sizeof(int);
     // Channel tails of the scale-up domain: a row of `kNumMaxScaleupRanksCap` per channel
     static constexpr int64_t kNumChannelScaleupTailBytes = static_cast<int64_t>(kNumMaxChannels) * topology::kNumMaxScaleupRanksCap * sizeof(int);
     // Per-peer barrier: one arrival counter and one expectation per world rank
     static constexpr int64_t kNumPeerBarrierRowBytes = topology::kNumMaxRanksCap * sizeof(int64_t);
     static constexpr int64_t kNumPeerBarrierBytes = 2 * kNumPeerBarrierRowBytes;
-    // Separate completion words: dispatch clears its counters; combine keeps watermarks for the reduction epilogue
-    static constexpr int64_t kNumReadyAtomicBytes = static_cast<int64_t>(adaptive::kNumMaxChannels) * topology::kNumMaxScaleoutRanksCap * sizeof(int64_t);
+    // Dispatch publishes locally staged slots to its forwarding warps.
+    static constexpr int64_t kNumDispatchLocalReadyBytes = static_cast<int64_t>(adaptive::kNumMaxChannels) * sizeof(int64_t);
 
     // Direct work counters share a separate line: [0] dispatch tokens, [1] combine row chunks.
-    // Pad the profile header and direct grid counter; preserve every existing control offset.
     static constexpr int64_t kNumTakeCounterBytes = 128;
     static constexpr int64_t kNumProfileTailBytes = math::constexpr_align<int64_t>(sizeof(profile::Header) + sizeof(unsigned), kNumTakeCounterBytes);
     // Dispatch publishes its eligibility flags before READY and clears zero-copy counts before ARRIVED.
@@ -58,8 +57,8 @@ struct WorkspaceLayout {
 
     static int64_t get_num_bytes() {
         return kNumHostBytes + kNumScaleupAtomicCounterBytes +
-               kNumScaleoutRankCountBytes + kNumScaleoutExpertCountBytes + kNumChannelScaleupTailBytes +
-               kNumPeerBarrierBytes + 2 * kNumReadyAtomicBytes + kNumProfileTailBytes + kNumTakeCounterBytes +
+               kNumScaleoutCountBytes + kNumChannelScaleupTailBytes +
+               kNumPeerBarrierBytes + kNumDispatchLocalReadyBytes + kNumProfileTailBytes + kNumTakeCounterBytes +
                kNumDispatchFlagsBytes + kNumZeroCopyCountBytes + kNumZeroCopyBaseBytes + kNumPeerBarrierRowBytes;
     }
 
@@ -98,25 +97,17 @@ struct WorkspaceLayout {
     }
 
     template <bool kIsSendBuffer>
-    __forceinline__ __device__ __host__ int* get_scaleout_rank_count_ptr(
-        int scaleout_rank_idx = 0, int scaleup_rank_idx = 0) const {
-        const auto base_ptr = math::advance_ptr<int>(get_scaleup_atomic_sender_counter(), kNumScaleupAtomicCounterBytes) +
-                              (kIsSendBuffer ? 0 : topology::kNumMaxRanksCap);
-        return base_ptr + scaleout_rank_idx * topology::kNumMaxScaleupRanksCap + scaleup_rank_idx;
-    }
-
-    template <bool kIsSendBuffer>
-    __forceinline__ __device__ __host__ int* get_scaleout_expert_count_ptr(
-        int scaleout_rank_idx = 0, int expert_idx = 0) const {
-        const auto base_ptr = math::advance_ptr<int>(get_scaleout_rank_count_ptr<true>(), kNumScaleoutRankCountBytes) +
-                              (kIsSendBuffer ? 0 : topology::kNumMaxScaleoutRanksCap * kNumMaxExperts);
-        return base_ptr + scaleout_rank_idx * kNumMaxExperts + expert_idx;
+    __forceinline__ __device__ __host__ int* get_scaleout_count_ptr(
+        const int scaleout_rank_idx = 0, const int word = 0) const {
+        const auto base = math::advance_ptr<int>(get_scaleup_atomic_sender_counter(), kNumScaleupAtomicCounterBytes);
+        const int row = (kIsSendBuffer ? 0 : topology::kNumMaxScaleoutRanksCap) + scaleout_rank_idx;
+        return base + row * kNumScaleoutCountWords + word;
     }
 
     __forceinline__ __device__ __host__ int* get_channel_scaleup_tail_ptr(
         int channel_idx, int scaleup_rank_idx) const {
         const auto base_ptr = math::advance_ptr<int>(
-            get_scaleout_expert_count_ptr<true>(), kNumScaleoutExpertCountBytes);
+            get_scaleout_count_ptr<true>(), kNumScaleoutCountBytes);
         return base_ptr + (channel_idx * topology::kNumMaxScaleupRanksCap + scaleup_rank_idx);
     }
 
@@ -129,16 +120,12 @@ struct WorkspaceLayout {
         return math::advance_ptr<int64_t>(get_peer_barrier_signal_ptr(0), kNumPeerBarrierRowBytes) + world_rank;
     }
 
-    __forceinline__ __device__ __host__ int64_t* get_scaleout_channel_signaled_tail_ptr() const {
-        return math::advance_ptr<int64_t>(get_peer_barrier_expected_ptr(0), kNumPeerBarrierRowBytes);
-    }
-
-    __forceinline__ __device__ __host__ int64_t* get_combine_ready_atomic_buff() const {
-        return math::advance_ptr<int64_t>(get_scaleout_channel_signaled_tail_ptr(), kNumReadyAtomicBytes);
+    __forceinline__ __device__ __host__ int64_t* get_dispatch_local_ready_ptr(int channel_idx = 0) const {
+        return math::advance_ptr<int64_t>(get_peer_barrier_expected_ptr(0), kNumPeerBarrierRowBytes) + channel_idx;
     }
 
     __forceinline__ __device__ __host__ profile::Header* get_profile_header() const {
-        return math::advance_ptr<profile::Header>(get_combine_ready_atomic_buff(), kNumReadyAtomicBytes);
+        return math::advance_ptr<profile::Header>(get_dispatch_local_ready_ptr(), kNumDispatchLocalReadyBytes);
     }
 
     // Local last-block arrival counter for direct mode; zero at rest, initialized with the whole workspace.
@@ -219,10 +206,10 @@ struct ZeroCopyDispatch {
     int* enabled = nullptr;
 };
 
-// Notify shared memory: rank and expert counts, in whole strides of the notify threads.
+// Notify shared memory holds rank, expert and optional per-channel domain counts.
 __forceinline__ __device__ __host__ constexpr int get_num_notify_smem_bytes(int num_max_ranks, int num_experts,
-                                                                           int num_notify_threads) {
-    return math::constexpr_align(num_max_ranks + num_experts, num_notify_threads) * sizeof(int);
+                                                                           int num_notify_threads, int channel_words = 0) {
+    return math::constexpr_align(num_max_ranks + num_experts + channel_words, num_notify_threads) * sizeof(int);
 }
 
 struct TokenLayout {
