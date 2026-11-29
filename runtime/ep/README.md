@@ -280,9 +280,10 @@ By default, a CPU supervisor on each node starts GPU processes as their ranks
 join and waits for departing workers to exit before advancing. For example,
 `--plan '[[0,1],[0,1,2,3],[0,1]]'` starts only ranks 0 and 1, captures their CUDA graphs, then starts 2 and 3. Ranks 0 and 1
 replay those same graphs after expansion and again after 2 and 3 destroy their
-buffers and exit. Each phase checks eager execution and replay with both the
-original routing and routing for the new membership. A returning rank starts
-a fresh process. Each membership must form a product of domains and positions.
+buffers and exit. In every phase, active ranks check graph replay with both the
+original routing and routing for the new membership, and run the full eager API
+sweep. A returning rank starts a fresh process. Each membership must form a
+product of domains and positions.
 
 With an explicit plan that starts on the full allocation, the initial workers
 discover the physical domain sizes by default. For a partial start, the test
@@ -290,26 +291,18 @@ reserves capacity without probing future GPUs. Specify `--ranks-per-domain` for 
 partially occupied domain. The default is the GPUs per node, capped at
 `--max-scaleup-ranks` when supplied. The runtime discovers actual peer connectivity.
 
-To test replacement on another host, run the same membership plan on three
-launchers. Set `SERVER_ADDR` to host A's reachable address on each. For the
-commands below, define the same shell array on each host:
+To launch replacement workers independently, give all launchers the same
+`--plan`, `--max-scaleout-ranks`, `--max-scaleup-ranks`, and Store address.
+The launcher with `RANK` zero hosts the Store. Each launcher reserves
+`--num-processes` worker lifetimes in plan order, breaking ties by ascending
+world rank. Each worker starts when its rank joins and exits when it leaves.
+Launchers can request different worker counts. Concurrent launchers on the
+same node need separate visible GPUs.
 
-```bash
-test_ep=(python tests/elastic/test_elastic_ep.py --plan '[[0,1,2,3],[0,1],[0,1,2,3]]'
-         --num-processes 2 --max-scaleout-ranks 2 --max-scaleup-ranks 4
-         --num-tokens 16 --num-experts 16 --num-topk 8 --dtype bf16)
-```
-
-1. On A, run `RANK=0 "${test_ep[@]}" --worker-ranks 0,1 --save-output results.json`.
-2. On B, run `RANK=1 "${test_ep[@]}" --worker-ranks 2,3`. This launcher exits after shrink.
-3. After B exits and A reports its two-rank replay, run
-   `RANK=1 "${test_ep[@]}" --worker-ranks 2,3 --join-phase 2 --expect-new-host` on C.
-
-Each launcher assigns its listed world ranks to local GPUs in order. Only A
-hosts the Store. C can come online for the last phase. Its workers check that
-their host boot IDs and GPU UUIDs changed and that their new buffers received
-tokens from survivors replaying their original graphs. The two maximum
-dimensions reserve capacity for either one four-GPU domain or two two-GPU domains.
+For example, to grow back onto a different node, start two workers on A
+(the coordinator) and two on B (a nonzero `RANK`). Let the plan shrink from
+ranks 0–3 to ranks 0 and 1. After B exits, start two workers on C with B's
+settings. They take ranks 2 and 3 for the final four-rank phase.
 
 By default, the built-in plan uses temporary processes to discover the NVLink
 topology and starts fresh workers for returning ranks. It also offers two

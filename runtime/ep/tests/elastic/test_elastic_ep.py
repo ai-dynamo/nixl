@@ -116,13 +116,13 @@ def process_placement(args, plan, size):
         raise ValueError(
             "Each phase must name a nonempty list of distinct nonnegative rank IDs"
         )
-    if size is None:
+    if args.max_scaleout_ranks:
         world = sorted(set().union(*plan))
         max_so, max_su = args.max_scaleout_ranks, args.max_scaleup_ranks
         if max_so <= 0 or max_su <= 0 or world[-1] >= max_so * max_su:
             raise ValueError(
-                "With --worker-ranks, set --max-scaleout-ranks and --max-scaleup-ranks "
-                "to capacities covering every world rank"
+                "--max-scaleout-ranks and --max-scaleup-ranks must be positive "
+                "and cover every world rank in the plan"
             )
         return world, max_so, max_su
     if not args.ranks_per_domain and len(plan[0]) == size:
@@ -1314,16 +1314,16 @@ def switch_world(
         assert not buffer.get_connected_ranks()
 
 
-def run_api_cases(case: Case, present: List[int]) -> None:
+def run_api_cases(case: Case, phase_idx: int, phase: List[int]) -> None:
     buffer = case.buffer
     me = buffer.world_rank
-    tag = f"rank {me} {buffer._get_mode()} API {case.dtype}"
+    tag = f"phase {phase_idx} rank {me} {buffer._get_mode()} API {case.dtype}"
     buffer.deterministic = True
     for repeat in range(2):
         run_eager(
             case,
-            0,
-            present,
+            phase_idx,
+            phase,
             f"{tag} deterministic {repeat + 1}",
             EPMode(expert_alignment=5),
             check_expanded=True,
@@ -1340,23 +1340,28 @@ def run_api_cases(case: Case, present: List[int]) -> None:
     # Without CPU synchronization the receive buffer is sized for the declared world.
     small = Case(buffer, case.args, token_limit=4)
     run_eager(
-        small, 0, present, f"{tag} deterministic async", async_mode, do_cpu_sync=False
+        small,
+        phase_idx,
+        phase,
+        f"{tag} deterministic async",
+        async_mode,
+        do_cpu_sync=False,
     )
 
     buffer.deterministic = False
     run_eager(
         small,
-        0,
-        present,
+        phase_idx,
+        phase,
         f"{tag} async",
         async_mode,
         do_cpu_sync=False,
         check_expanded=True,
     )
     for mode in enumerate_ep_modes():
-        if me == min(present):
+        if me == min(phase):
             print(f" > [{tag} {mode}]", flush=True)
-        run_eager(case, 0, present, f"{tag} {mode}", mode, check_expanded=True)
+        run_eager(case, phase_idx, phase, f"{tag} {mode}", mode, check_expanded=True)
 
 
 def run_checked_phase(case, phase_idx, phase, graph, perf_phases):
@@ -1401,6 +1406,7 @@ def run_checked_phase(case, phase_idx, phase, graph, perf_phases):
         if measure_events or measure_kernels
         else None
     )
+    run_api_cases(case, phase_idx, phase)
     return dict(
         phase=phase_idx,
         ranks=phase,
@@ -1433,34 +1439,13 @@ def worker_location(local_rank):
     )
 
 
-def check_replacement_traffic(case, graph, phase, survivors, num_recv):
-    sources = (
-        graph.handle.recv_src_metadata[:num_recv, 0] // case.num_max_tokens_per_rank
-    )
-    retained = {case.flat_idx(rank, phase) for rank in survivors}
-    assert retained.intersection(sources.tolist()), (
-        f"Replacement rank {case.buffer.world_rank} received no graph traffic "
-        f"from surviving ranks {sorted(survivors)}"
-    )
-
-
 @torch.inference_mode()
 def run_worker(local_rank, world_rank, start_phase, plan, max_so, max_su, args):
     init_test_environment(local_rank, world_rank, args.seed)
     timeout = timedelta(seconds=args.store_timeout_secs)
     store = process_store(args)
-    if args.worker_ranks is not None:
+    if args.max_scaleout_ranks:
         location = worker_location(local_rank)
-        key = f"last-location/{world_rank}"
-        if args.expect_new_host:
-            if not store.check([key]):
-                raise ValueError(f"Rank {world_rank} has no previous worker to replace")
-            previous = json.loads(store.get(key))
-            for field in ("host_id", "gpu_uuid"):
-                assert (
-                    previous[field] != location[field]
-                ), f"Replacement rank {world_rank} reused {field} {location[field]}"
-        store.set(key, json.dumps(location))
     if max_so == max_su == 0:
         max_so, max_su = resolve_initial_geometry(
             store, plan, world_rank, start_phase, args
@@ -1505,8 +1490,6 @@ def run_worker(local_rank, world_rank, start_phase, plan, max_so, max_su, args):
         assert buffer.get_active_ranks() == sorted(phase)
         assert buffer._get_mode() == expected_mode(phase, max_su, rank_mapping(buffer))
 
-        if phase_idx == 0:
-            run_api_cases(case, phase)
         if graph is None:
             graph = GraphCase(case, phase, capture_phase_of, barrier)
             graph.capture()
@@ -1518,18 +1501,10 @@ def run_worker(local_rank, world_rank, start_phase, plan, max_so, max_su, args):
                 graph.capture(accompany=True)
         assert graph.graph is initial_graph, f"Rank {world_rank} recaptured its graph"
         record = run_checked_phase(case, phase_idx, phase, graph, perf_phases)
-        if args.worker_ranks is not None:
+        if args.max_scaleout_ranks:
             record.update(
                 location, graph_capture_phase=start_phase, graph_id=id(graph.graph)
             )
-            if args.expect_new_host and phase_idx == start_phase:
-                check_replacement_traffic(
-                    case,
-                    graph,
-                    phase,
-                    members - joining,
-                    record["graph_rerouted_num_recv"],
-                )
 
         next_members = set(plan[phase_idx + 1]) if phase_idx + 1 < len(plan) else set()
         leaving = members - next_members
@@ -1554,7 +1529,7 @@ def run_worker(local_rank, world_rank, start_phase, plan, max_so, max_su, args):
             f"phase/{phase_idx}/complete/{world_rank}",
             (
                 json.dumps(record)
-                if args.save_output or args.worker_ranks is not None
+                if args.save_output or args.max_scaleout_ranks
                 else b"1"
             ),
         )
@@ -1633,8 +1608,7 @@ def run_resident_worker(
     phase_records = []
 
     assert buffer.deterministic
-    run_api_cases(case, present)
-    cohort_print(f"API combinations passed ({case.dtype})")
+    buffer.deterministic = False
 
     graph = GraphCase(case, present, {rank: present for rank in present}, barrier)
     for phase_idx, phase in enumerate(plan):
@@ -1733,26 +1707,11 @@ def make_parser() -> argparse.ArgumentParser:
         help="inline JSON or JSON file of phases (lists of world ranks); default: a built-in plan",
     )
     parser.add_argument(
-        "--worker-ranks",
-        type=lambda value: [int(rank) for rank in value.split(",")],
-        help="comma-separated world ranks to launch here, in local GPU order, for one lifetime each",
-    )
-    parser.add_argument(
-        "--join-phase",
-        type=int,
-        default=0,
-        help="phase when this launcher's --worker-ranks join (default: 0)",
-    )
-    parser.add_argument(
-        "--expect-new-host",
-        action="store_true",
-        help="check that these returning workers use different hosts and GPUs and receive retained-graph traffic",
-    )
-    parser.add_argument(
         "--max-scaleout-ranks",
         type=int,
         default=0,
-        help="maximum number of NVLink domains for independently launched --worker-ranks",
+        help="run an explicit plan with independently launched workers, using this maximum "
+        "number of NVLink domains and --max-scaleup-ranks positions per domain",
     )
     parser.add_argument(
         "--benchmark",
@@ -1835,22 +1794,13 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not 0 <= args.hot_rank_fraction <= 1:
         parser.error("--hot-rank-fraction must be between 0 and 1")
-    if args.worker_ranks is not None and not args.plan:
-        parser.error("--worker-ranks requires --plan")
-    if (
-        args.expect_new_host or args.join_phase or args.max_scaleout_ranks
-    ) and args.worker_ranks is None:
+    if args.max_scaleout_ranks and not args.plan:
+        parser.error("--max-scaleout-ranks requires an explicit --plan")
+    if args.max_scaleout_ranks and (args.ranks_per_domain or args.position_offset):
         parser.error(
-            "--expect-new-host, --join-phase and --max-scaleout-ranks require --worker-ranks"
+            "The plan supplies public IDs for independent launches; omit "
+            "--ranks-per-domain and --position-offset"
         )
-    if args.worker_ranks is not None and (
-        args.ranks_per_domain or args.position_offset
-    ):
-        parser.error(
-            "--worker-ranks supplies public IDs directly; omit --ranks-per-domain and --position-offset"
-        )
-    if args.expect_new_host and args.join_phase <= 0:
-        parser.error("--expect-new-host requires a later --join-phase")
     assert (
         not args.profile or os.environ.get("NIXL_EP_ADAPTIVE_PROFILE") == "1"
     ), "--profile requires NIXL_EP_ADAPTIVE_PROFILE=1 before launch"
@@ -1873,13 +1823,11 @@ if __name__ == "__main__":
         node = int(os.getenv("RANK", 0))
         num_nodes = int(os.getenv("WORLD_SIZE", 1))
         size = num_nodes * args.num_processes
-        if args.worker_ranks is None and not 0 <= node < num_nodes:
+        if not args.max_scaleout_ranks and not 0 <= node < num_nodes:
             parser.error("RANK must identify a node in WORLD_SIZE")
         if args.plan:
             plan = load_plan(args.plan)
-            world, max_so, max_su = process_placement(
-                args, plan, size if args.worker_ranks is None else None
-            )
+            world, max_so, max_su = process_placement(args, plan, size)
             store = None
         else:
             # The supervisor keeps the store across discovery and every GPU worker lifetime.

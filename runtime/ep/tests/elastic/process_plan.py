@@ -8,6 +8,7 @@ import multiprocessing
 import os
 import time
 from datetime import timedelta
+from itertools import islice
 
 import torch
 import torch.distributed as dist
@@ -28,28 +29,33 @@ def run_process_plan(
     args, plan, world_ranks, max_so, max_su, worker, write_results, store=None
 ):
     node = int(os.getenv("RANK", "0"))
-    local = args.worker_ranks
-    if local is None:
-        local = world_ranks[node * args.num_processes : (node + 1) * args.num_processes]
-    else:
-        if not 0 <= args.join_phase < len(plan):
-            raise ValueError("--join-phase is outside the plan")
-        previous = plan[args.join_phase - 1] if args.join_phase else ()
-        joining = set(plan[args.join_phase]).difference(previous)
-        if not (
-            0 < len(local) <= args.num_processes
-            and len(set(local)) == len(local)
-            and set(local) <= joining
-        ):
-            raise ValueError(
-                "--worker-ranks must name distinct ranks joining at --join-phase, "
-                "one per local GPU"
-            )
-    if node and not any(set(local).intersection(phase) for phase in plan):
-        return
+    num_local = args.num_processes
+    if not args.max_scaleout_ranks:
+        local = world_ranks[node * num_local : (node + 1) * num_local]
+        if node and not any(set(local).intersection(phase) for phase in plan):
+            return
 
     if store is None:
         store = process_store(args, server=node == 0)
+    joins = (
+        (i, rank)
+        for i, phase in enumerate(plan)
+        for rank in sorted(set(phase).difference(plan[i - 1] if i else ()))
+    )
+    starts = [[] for _ in plan]
+    if args.max_scaleout_ranks:
+        # Each independently launched GPU takes one worker lifetime from the plan.
+        if node:
+            store.wait(["assigned-workers"])
+        first = store.add("assigned-workers", num_local) - num_local
+        for ordinal, (i, rank) in enumerate(islice(joins, first, first + num_local)):
+            starts[i].append((ordinal, rank))
+    else:
+        ordinals = {rank: ordinal for ordinal, rank in enumerate(local)}
+        for i, rank in joins:
+            if rank in ordinals:
+                starts[i].append((ordinals[rank], rank))
+
     spawn = multiprocessing.get_context("spawn")
     children = {}
 
@@ -90,24 +96,12 @@ def run_process_plan(
 
     try:
         for i, phase in enumerate(plan):
-            previous = plan[i - 1] if i else ()
-            starts = [
-                (ordinal, rank)
-                for ordinal, rank in enumerate(local)
-                if rank in phase
-                and rank not in previous
-                and (args.worker_ranks is None or i == args.join_phase)
-            ]
             if node == 0:
                 store.set(f"phase/{i}/start", "1")
-            elif not starts:
+            elif not starts[i]:
                 continue
             wait_for([f"phase/{i}/start"])
-            for local_rank, rank in starts:
-                if store.add(f"phase/{i}/owner/{rank}", 1) != 1:
-                    raise ValueError(
-                        f"Multiple launchers claimed rank {rank} in phase {i}"
-                    )
+            for local_rank, rank in starts[i]:
                 # A worker serves one contiguous run of phases on the same GPU.
                 last_phase = i
                 while last_phase + 1 < len(plan) and rank in plan[last_phase + 1]:
