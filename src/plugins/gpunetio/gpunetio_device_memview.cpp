@@ -210,9 +210,24 @@ nixlDocaEngine::prepareNativeView(const nixl_meta_dlist_t *local,
                                   &handler,
                                   &qps[c]->nic_handler,
                                   sizeof(handler),
-                                  cudaMemcpyDeviceToHost) ||
-                    handler != DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB) {
+                                  cudaMemcpyDeviceToHost)) {
+                    return NIXL_ERR_BACKEND;
+                }
+                if (handler != DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB) {
                     return NIXL_ERR_NOT_SUPPORTED;
+                }
+                bool need_mcst = false;
+                if (!copyOnStream(nativeState_->stream->stream,
+                                  &need_mcst,
+                                  &qps[c]->need_mcst,
+                                  sizeof(need_mcst),
+                                  cudaMemcpyDeviceToHost)) {
+                    return NIXL_ERR_BACKEND;
+                }
+                if (need_mcst) {
+                    NIXL_WARN << "Native GET channel " << c
+                              << " reports need_mcst=true; native MCST consistency is unsupported; "
+                                 "device GET returns NIXL_ERR_NOT_SUPPORTED before posting";
                 }
             }
         }

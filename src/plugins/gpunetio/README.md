@@ -184,8 +184,11 @@ helper; that path has no SDK compatibility guarantee. For batch reads, one CTA o
 the caller must synchronize WQE builders, poll every completion, retire in FIFO
 order, and keep the views, registrations and buffers alive until work retires.
 When required, `postConsistency` also needs a registered disjoint scratch byte.
-Standard operations and session acquisition return `NIXL_ERR_NOT_SUPPORTED` when the QP
-requires MCST. Such hardware remains outside the current qualification.
+The current standard GET and readSession paths require the exported QP's
+`need_mcst` capability to be false. Remote-view preparation reports a true value;
+the device guard then returns `NIXL_ERR_NOT_SUPPORTED` before posting work.
+Hardware qualification covers H20 with DOCA 3.5 and `need_mcst=false`.
+MCST support requires separate validation on a QP that actually needs it.
 An unsuccessful or abandoned operation must be failed and its resources kept
 until the engine is safely torn down. For a standard GET example, see
 `benchmark/nixlbench` with `--use_device_api --backend GPUNETIO --op_type READ`.
