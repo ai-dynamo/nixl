@@ -136,10 +136,6 @@ nixl_ep_rpath += ':' + nixl_lib_dir
 nixl_ep_rpath += ':' + join_paths(nixl_lib_dir, 'core')
 nixl_ep_rpath += ':' + join_paths(nixl_lib_dir, 'plugins')
 
-# nixl_ep follows the global buildtype: a debug build gets device debug (-G)
-# and host -g from Meson's CUDA debug args, while a release build gets neither.
-nixl_ep_override_options = []
-
 nixl_ep_install_rpath = join_paths(get_option('prefix'), get_option('libdir'))
 nixl_ep_install_rpath += ':' + join_paths(get_option('prefix'), get_option('libdir'), 'plugins')
 nixl_ep_install_rpath += ':' + torch_lib_dir
@@ -162,7 +158,6 @@ nixl_ep_ext = py.extension_module(nixl_ep_ext_name,
     link_with: [nixl_lib],
     build_rpath: nixl_ep_rpath,
     install_rpath: nixl_ep_install_rpath,
-    override_options: nixl_ep_override_options,
     install: true,
 )
 

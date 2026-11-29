@@ -145,7 +145,7 @@ getXferStatus(xferStatusH &xfer_status) {
 }
 
 template<level_t level, exec_mode_t mode>
-__device__ nixl_status_t
+__device__ NIXL_DEBUG_FORCEINLINE nixl_status_t
 put(const memViewElem &src,
     const memViewElem &dst,
     size_t size,
@@ -205,7 +205,7 @@ get(const memViewElem &dst,
 }
 
 template<level_t level, exec_mode_t mode>
-__device__ nixl_status_t
+__device__ NIXL_DEBUG_FORCEINLINE nixl_status_t
 atomicAdd(uint64_t value,
           const memViewElem &counter,
           unsigned channel_id,
