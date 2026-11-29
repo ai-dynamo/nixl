@@ -103,7 +103,8 @@ put(const memViewElem &src,
  *
  * @return NIXL_IN_PROG     Transfer posted successfully.
  * @return NIXL_ERR_BACKEND An error occurred in the backend.
- * @return NIXL_ERR_NOT_SUPPORTED The current implementation does not post a write.
+ * @return NIXL_ERR_INVALID_PARAM Invalid memory view or execution mode.
+ * @return NIXL_ERR_NOT_SUPPORTED Notifications are unavailable for these views.
  */
 template<level_t level = level_t::THREAD, exec_mode_t mode = exec_mode_t::DYNAMIC>
 __device__ nixl_status_t
@@ -114,7 +115,7 @@ putWithNotif(const memViewElem &src,
              unsigned channel_id = 0,
              uint64_t flags = 0,
              xferStatusH *xfer_status = nullptr) {
-    return NIXL_ERR_NOT_SUPPORTED;
+    return impl::putWithNotif<level, mode>(src, dst, size, notif, channel_id, flags, xfer_status);
 }
 
 /**
@@ -137,7 +138,11 @@ putWithNotif(const memViewElem &src,
  * @param notif_index [in]  Absolute index of the notification to poll
  * @param notif       [out] 32-bit value supplied by the sender, written only on success
  *
- * @return NIXL_ERR_NOT_SUPPORTED The current implementation leaves @a notif untouched.
+ * @return NIXL_SUCCESS The notification was written to @a notif.
+ * @return NIXL_IN_PROG The notification is pending.
+ * @return NIXL_ERR_INVALID_PARAM An argument is invalid.
+ * @return NIXL_ERR_NOT_SUPPORTED The backend or polling scope does not support notifications.
+ * @return NIXL_ERR_BACKEND An error occurred in the backend.
  */
 template<level_t level = level_t::THREAD, exec_mode_t mode = exec_mode_t::DYNAMIC>
 __device__ nixl_status_t
@@ -145,7 +150,7 @@ pollNotif(const memViewElem &peer,
           unsigned channel_id,
           uint64_t notif_index,
           uint32_t &notif) {
-    return NIXL_ERR_NOT_SUPPORTED;
+    return impl::pollNotif<level, mode>(peer, channel_id, notif_index, notif);
 }
 
 /**
@@ -325,7 +330,8 @@ nixlPut(const nixlMemViewElem &src,
  *
  * @return NIXL_IN_PROG     Transfer posted successfully.
  * @return NIXL_ERR_BACKEND An error occurred in the backend.
- * @return NIXL_ERR_NOT_SUPPORTED The current implementation does not post a write.
+ * @return NIXL_ERR_INVALID_PARAM Invalid memory view or execution mode.
+ * @return NIXL_ERR_NOT_SUPPORTED Notifications are unavailable for these views.
  */
 template<nixl_gpu_level_t level = nixl_gpu_level_t::THREAD,
          nixl_device_exec_mode_t mode = nixl_device_exec_mode_t::DYNAMIC>
@@ -360,7 +366,11 @@ nixlPutWithNotif(const nixlMemViewElem &src,
  * @param notif_index [in]  Absolute index of the notification to poll
  * @param notif       [out] 32-bit value supplied by the sender, written only on success
  *
- * @return NIXL_ERR_NOT_SUPPORTED The current implementation leaves @a notif untouched.
+ * @return NIXL_SUCCESS The notification was written to @a notif.
+ * @return NIXL_IN_PROG The notification is pending.
+ * @return NIXL_ERR_INVALID_PARAM An argument is invalid.
+ * @return NIXL_ERR_NOT_SUPPORTED The backend or polling scope does not support notifications.
+ * @return NIXL_ERR_BACKEND An error occurred in the backend.
  */
 template<nixl_gpu_level_t level = nixl_gpu_level_t::THREAD,
          nixl_device_exec_mode_t mode = nixl_device_exec_mode_t::DYNAMIC>

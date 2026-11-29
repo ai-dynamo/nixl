@@ -54,6 +54,18 @@ put(const memViewElem &, const memViewElem &, size_t, unsigned, uint64_t, xferSt
 
 template<level_t level>
 __device__ nixl_status_t
+putWithNotif(const memViewElem &, const memViewElem &, size_t, uint32_t, unsigned, uint64_t, xferStatusH *) {
+    return NIXL_ERR_NOT_SUPPORTED;
+}
+
+template<level_t level>
+__device__ nixl_status_t
+pollNotif(const memViewElem &, unsigned, uint64_t, uint32_t &) {
+    return NIXL_ERR_NOT_SUPPORTED;
+}
+
+template<level_t level>
+__device__ nixl_status_t
 atomicAdd(uint64_t, const memViewElem &, unsigned, uint64_t, xferStatusH *) {
     return NIXL_ERR_NOT_SUPPORTED;
 }
@@ -202,6 +214,65 @@ get(const memViewElem &dst,
                                 channel_id,
                                 flags,
                                 status);
+}
+
+template<level_t level, exec_mode_t mode>
+__device__ nixl_status_t
+putWithNotif(const memViewElem &src,
+             const memViewElem &dst,
+             size_t size,
+             uint32_t notif,
+             unsigned channel_id,
+             uint64_t flags,
+             xferStatusH *xfer_status) {
+    if (!src.mvh || !dst.mvh) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
+    const auto *src_view = detail::asDeviceMemView(src.mvh);
+    const auto *dst_view = detail::asDeviceMemView(dst.mvh);
+    const memViewElem backend_src{src_view->backend_memview, src.index, src.offset};
+    const memViewElem backend_dst{dst_view->backend_memview, dst.index, dst.offset};
+
+    // The destination decides: it is the view that names the peer.
+    const exec_mode_t execution_mode = detail::executionMode<mode>(*dst_view);
+    nixl_status_t status;
+    if (execution_mode == exec_mode_t::UCX_DIRECT) {
+        if (detail::executionMode<mode>(*src_view) == exec_mode_t::UCX_DIRECT) {
+            status = ucx::putWithNotif<level>(backend_src, backend_dst, size, notif,
+                                              channel_id, flags, xfer_status);
+        } else {
+            status = NIXL_ERR_NOT_SUPPORTED;
+        }
+    } else if (execution_mode == exec_mode_t::PROXY) {
+        status = NIXL_ERR_NOT_SUPPORTED;
+    } else {
+        status = NIXL_ERR_INVALID_PARAM;
+    }
+
+    detail::writeExecutionMode<level, mode>(xfer_status, status, execution_mode);
+    return status;
+}
+
+template<level_t level, exec_mode_t mode>
+__device__ nixl_status_t
+pollNotif(const memViewElem &peer,
+          unsigned channel_id,
+          uint64_t notif_index,
+          uint32_t &notif) {
+    if (!peer.mvh) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
+    const auto *view = detail::asDeviceMemView(peer.mvh);
+    const memViewElem backend_elem{view->backend_memview, peer.index, 0};
+
+    switch (detail::executionMode<mode>(*view)) {
+    case exec_mode_t::UCX_DIRECT:
+        return ucx::pollNotif<level>(backend_elem, channel_id, notif_index, notif);
+    case exec_mode_t::PROXY:
+        return NIXL_ERR_NOT_SUPPORTED;
+    default:
+        return NIXL_ERR_INVALID_PARAM;
+    }
 }
 
 template<level_t level, exec_mode_t mode>
