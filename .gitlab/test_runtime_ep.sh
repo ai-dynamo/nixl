@@ -64,9 +64,7 @@ cd runtime/ep
 run_runtime_ep_test() {
     local port
     port=$(get_next_tcp_port)
-    WORLD_SIZE=1 RANK=0 SERVER_ADDR=127.0.0.1 SERVER_PORT=${port} \
-    NIXL_TCPSTORE_ENDPOINT=127.0.0.1:${port} \
-    timeout 600 "${EP_PYTHON}" tests/elastic/test_elastic_ep.py --num-processes 4 "$@"
+    timeout 600 "${EP_PYTHON}" tests/elastic/test_elastic_ep.py --master-port "${port}" --num-processes 4 "$@"
 }
 
 # All tests run on 1x4 (one NVLink domain, direct mode).

@@ -8,8 +8,8 @@ Test elastic membership of adaptive EP kernels over NIXL (RDMA and NVLink).
 The host derives each phase's kernel mode from the active topology: direct when
 exactly one NVLink domain is active, hybrid when multiple domains are active.
 A plan scales membership up and down through lists of public world ranks; their
-discovered slots must form a product of NVLink domains and positions. By default,
-departing GPU processes exit and returning ranks start fresh processes.
+discovered slots must form a product of NVLink domains and positions.
+Departing GPU processes exit and returning ranks start fresh processes.
 
 Each active rank checks eager dispatch/combine and retained CUDA-graph replay.
 The test also exercises buffer setup, peer connections, membership updates and
@@ -50,46 +50,33 @@ def init_test_environment(local_rank: int, world_rank: int, seed: int) -> None:
 
 def make_buffer(
     args: argparse.Namespace,
-    rank_idx: int,
-    num_ranks: int,
+    world_rank: int,
     store: dist.Store,
-    **placement,
+    max_so: int,
+    max_su: int,
 ) -> runtime_ep.ElasticBuffer:
-    key_prefix = placement.pop("key_prefix", "NIXL_EP")
-    positions = placement.pop("num_group_scaleup_ranks", num_ranks)
-    max_so = placement.pop("max_num_scaleout_ranks", 0) or num_ranks // positions
-    max_su = placement.pop("max_num_scaleup_ranks", 0) or positions
-    world = placement.pop("world_ranks", None)
-    if world is None:
-        world = fixture_ranks(num_ranks, positions, max_su, args.position_offset)
-    assert len(world) == num_ranks and len(set(world)) == num_ranks
     max_ranks = max_so * max_su
     assert args.num_experts > 0 and args.num_experts % max_ranks == 0
     buffer = runtime_ep.ElasticBuffer(
-        world_rank=world[rank_idx],
+        world_rank=world_rank,
         max_num_scaleout_ranks=max_so,
         max_num_scaleup_ranks=max_su,
         store=store,
         num_max_tokens_per_rank=args.num_tokens,
         hidden=args.hidden,
-        num_topk=placement.pop("num_topk", args.num_topk),
+        num_topk=args.num_topk,
         num_experts_per_rank=args.num_experts // max_ranks,
         num_launch_sms=args.num_sms,
-        use_fp8_dispatch=getattr(args, "dtype", "bf16") != "bf16",
+        use_fp8_dispatch=args.dtype != "bf16",
+        deterministic=True,
         allow_multiple_reduction=bool(args.allow_multiple_reduction),
         prefer_overlap_with_compute=bool(args.prefer_overlap_with_compute),
         explicitly_destroy=True,
         num_gpu_timeout_secs=args.num_gpu_timeout_secs,
         num_cpu_timeout_secs=args.num_cpu_timeout_secs,
-        **placement,
     )
-    if num_ranks > 1:
-        buffer.connect_ranks(
-            [rank for rank in world if rank != buffer.world_rank],
-            key_prefix=key_prefix,
-            timeout_secs=args.store_timeout_secs,
-        )
-        buffer.set_active_ranks(world)
+    assert buffer.deterministic
+    buffer.deterministic = False
     return buffer
 
 
@@ -101,7 +88,7 @@ def fixture_ranks(size, width, max_su, offset):
     return [(r // width) * max_su + offset + r % width for r in range(size)]
 
 
-def process_placement(args, plan, size):
+def process_placement(args, plan):
     if (
         not isinstance(plan, list)
         or not plan
@@ -125,6 +112,7 @@ def process_placement(args, plan, size):
                 "and cover every world rank in the plan"
             )
         return world, max_so, max_su
+    size = args.num_processes
     if not args.ranks_per_domain and len(plan[0]) == size:
         # The whole allocation is already required in phase zero. Its live workers can discover the fixture.
         world, max_so, max_su = sorted(plan[0]), 0, 0
@@ -144,13 +132,14 @@ def process_placement(args, plan, size):
     return world, max_so, max_su
 
 
-def discover_default_width(local_rank, size, args):
+def discover_default_width(local_rank, args):
     # A short-lived probe keeps CUDA contexts off the supervisor when workers exit.
     torch.cuda.set_device(local_rank)
-    index = int(os.getenv("RANK", "0")) * args.num_processes + local_rank
     store = process_store(args)
-    cohort = NixlBootstrap(store, index, size, timeout_seconds=args.store_timeout_secs)
-    if index == 0:
+    cohort = NixlBootstrap(
+        store, local_rank, args.num_processes, timeout_seconds=args.store_timeout_secs
+    )
+    if local_rank == 0:
         store.set("default-width", str(cohort.num_scaleup_ranks))
 
 
@@ -189,17 +178,15 @@ def load_plan(spec: str) -> List[List[int]]:
     return json.loads(spec)
 
 
-def default_plan(max_su: int, present: List[int], mapping=None) -> List[List[int]]:
+def default_plan(max_su: int, present: List[int]) -> List[List[int]]:
     """The full world, then each candidate (a domain alone, uniform and holed position shrinks) followed by the full
     world again; all worlds are nonempty.
     The full world is the set of PRESENT ranks."""
-    mapping = mapping or {r: r for r in present}
-    inverse = {slot: rank for rank, slot in mapping.items()}
-    domains = sorted({mapping[r] // max_su for r in present})
-    positions = sorted({mapping[r] % max_su for r in present})
+    domains = sorted({r // max_su for r in present})
+    positions = sorted({r % max_su for r in present})
 
     def ids(ds, ks):
-        return sorted(inverse[d * max_su + k] for d in ds for k in ks)
+        return sorted(d * max_su + k for d in ds for k in ks)
 
     all_ranks = ids(domains, positions)
     assert all_ranks == sorted(
@@ -570,28 +557,6 @@ class Case:
             torch.cat([c[2] for c in chunks]),
             torch.cat([c[3] for c in chunks]),
         )
-
-
-def validate_plan(
-    case: Case, plan: List[List[int]], present: Optional[List[int]] = None
-) -> None:
-    """Check phase IDs and initial-mapping shapes, except for later reconnect phases.
-
-    Activation checks later reconnect phases against their prepared mappings.
-    """
-    assert plan, "The test plan must contain at least one phase"
-    max_so, max_su = case.max_so, case.max_su
-    for phase_idx, phase in enumerate(plan):
-        assert phase, "A topology phase must be nonempty"
-        assert all(0 <= r < max_so * max_su for r in phase) and len(set(phase)) == len(
-            phase
-        ), f"Phase {phase} names a rank outside the {max_so}x{max_su} world or a rank twice"
-        if present is not None:
-            assert set(phase) <= set(
-                present
-            ), f"Phase {phase} names ranks that are not in the job {present}"
-        if case.args.keep_connected or phase_idx == 0:
-            case.buffer._masks_of(phase)
 
 
 def check_expanded_dispatch(
@@ -993,19 +958,6 @@ def write_results(path, config, plan, ranks):
     print(f"Results saved to {path}", flush=True)
 
 
-def save_results(
-    cohort: NixlBootstrap, path: str, config: dict, plan: List[List[int]], records: dict
-) -> Optional[str]:
-    ranks = cohort._all_gather("results", records)
-    error = None
-    if cohort.rank == 0:
-        try:
-            write_results(path, config, plan, ranks)
-        except (OSError, TypeError, ValueError) as exc:
-            error = f"Failed to save results to {path}: {type(exc).__name__}: {exc}"
-    return cohort._all_gather("results-written", error)[0]
-
-
 def print_profile(
     buffer: runtime_ep.ElasticBuffer, phase_idx: int, execution: str
 ) -> None:
@@ -1262,58 +1214,6 @@ def expected_mode(
     return "direct" if one_domain else "hybrid"
 
 
-def switch_world(
-    buffer: runtime_ep.ElasticBuffer,
-    phase: List[int],
-    barrier_fn: Callable[[], None],
-    store_timeout_secs: float,
-    reconnect_on_leave: bool,
-) -> None:
-    """Update resident workers' membership, optionally reconnecting peers on rejoin."""
-    buffer.barrier(with_cpu_sync=True)
-    barrier_fn()
-    me = buffer.world_rank
-    active = me in phase
-    update_membership = active or (
-        not reconnect_on_leave and me in buffer.get_active_ranks()
-    )
-    connected = set(buffer.get_connected_ranks())
-    needed = (set(phase) - {me}) if active else set()
-    joining = sorted(needed - connected) if reconnect_on_leave else []
-    if joining:
-        buffer.connect_ranks(
-            joining,
-            key_prefix="adaptive-elastic/EP_NIXL",
-            timeout_secs=store_timeout_secs,
-        )
-    torch.cuda.synchronize()
-    barrier_fn()
-    if update_membership:
-        buffer.set_active_ranks(phase)
-    torch.cuda.synchronize()
-    barrier_fn()
-    if update_membership:
-        assert buffer.get_active_ranks() == sorted(phase)
-        expected = expected_mode(
-            phase, buffer.max_num_scaleup_ranks, rank_mapping(buffer)
-        )
-        assert (
-            buffer._get_mode() == expected
-        ), f"the host derived {buffer._get_mode()} for {phase}, expected {expected}"
-
-    leaving = sorted(connected - needed) if reconnect_on_leave else []
-    if leaving:
-        buffer.disconnect_ranks(leaving)
-    torch.cuda.synchronize()
-    barrier_fn()
-    if not reconnect_on_leave:
-        assert set(buffer.get_connected_ranks()) == connected
-        assert (me in buffer.get_active_ranks()) == active
-    elif not active:
-        assert buffer.get_active_ranks() == [me]
-        assert not buffer.get_connected_ranks()
-
-
 def run_api_cases(case: Case, phase_idx: int, phase: List[int]) -> None:
     buffer = case.buffer
     me = buffer.world_rank
@@ -1450,16 +1350,7 @@ def run_worker(local_rank, world_rank, start_phase, plan, max_so, max_su, args):
         max_so, max_su = resolve_initial_geometry(
             store, plan, world_rank, start_phase, args
         )
-    buffer = make_buffer(
-        args,
-        0,
-        1,
-        store,
-        world_ranks=[world_rank],
-        max_num_scaleout_ranks=max_so,
-        max_num_scaleup_ranks=max_su,
-        deterministic=False,
-    )
+    buffer = make_buffer(args, world_rank, store, max_so, max_su)
     case = Case(buffer, args)
     graph = None
     capture_phase_of = {}
@@ -1537,122 +1428,16 @@ def run_worker(local_rank, world_rank, start_phase, plan, max_so, max_su, args):
             return
 
 
-@torch.inference_mode()
-def run_resident_worker(
-    local_rank: int, num_local_ranks: int, args: argparse.Namespace
-):
-    num_nodes, node_rank = int(os.getenv("WORLD_SIZE", 1)), int(os.getenv("RANK", 0))
-    assert 0 <= node_rank < num_nodes and 0 <= local_rank < num_local_ranks
-    rank_idx = node_rank * num_local_ranks + local_rank
-    num_ranks = num_nodes * num_local_ranks
-    init_test_environment(local_rank, rank_idx, args.seed)
-    # The job's Store, served by the rank 0 process for the whole run; every Store wait is bounded by `--store-timeout-secs`
-    store = dist.TCPStore(
-        os.getenv("SERVER_ADDR", "127.0.0.1"),
-        int(os.getenv("SERVER_PORT", "8361")),
-        world_size=num_ranks,
-        is_master=rank_idx == 0,
-        timeout=timedelta(seconds=args.store_timeout_secs),
-    )
-    # The test's own cohort over the job: barriers, and its NVLink-domain size when the positions are offset
-    cohort = NixlBootstrap(
-        store,
-        rank_idx,
-        num_ranks,
-        timeout_seconds=args.store_timeout_secs,
-    )
-
-    def barrier():
-        # A Store barrier orders nothing on the device: finish this rank's queued CUDA work first
-        torch.cuda.synchronize()
-        cohort.barrier("test")
-
-    def cohort_print(message: str):
-        if local_rank == 0:
-            print(message, flush=True)
-        barrier()
-
-    buffer = make_buffer(
-        args,
-        rank_idx,
-        num_ranks,
-        store,
-        num_group_scaleup_ranks=cohort.num_scaleup_ranks,
-        max_num_scaleup_ranks=args.max_scaleup_ranks,
-        deterministic=True,
-    )
-    max_so, max_su = buffer.max_num_scaleout_ranks, buffer.max_num_scaleup_ranks
-    mode = buffer._get_mode()
-    present = (
-        buffer.get_active_ranks()
-    )  # the whole job, wherever it sits in the declared maximum world
-    assert mode == expected_mode(
-        present, max_su, rank_mapping(buffer)
-    ), f"setup derived {mode} for {present}"
-    plan = default_plan(max_su, present, rank_mapping(buffer))
-    cohort_print(
-        f"Elastic test: world {max_so}x{max_su}, world rank {buffer.world_rank}, internal coordinates {rank_coordinates(buffer)}, "
-        f"initial mode {mode}, launch grid {buffer.num_launch_sms}, "
-        f"connected {buffer.get_connected_ranks()}, active {present}\n"
-        f"Plan: {plan}"
-    )
-    case = Case(buffer, args)
-    validate_plan(case, plan, present)
-
-    me = buffer.world_rank
-    # Phases whose active ranks get benchmark timings, e.g. the phase a world grew or shrank into
-    perf_phases = set(int(p) for p in args.perf_phases.split(",") if p.strip() != "")
-    assert all(
-        0 <= p < len(plan) for p in perf_phases
-    ), f"--perf-phases {sorted(perf_phases)} outside the plan of {len(plan)} phases"
-    phase_records = []
-
-    assert buffer.deterministic
-    buffer.deterministic = False
-
-    graph = GraphCase(case, present, {rank: present for rank in present}, barrier)
-    for phase_idx, phase in enumerate(plan):
-        switch_world(
-            buffer, phase, barrier, args.store_timeout_secs, args.reconnect_on_leave
-        )
-        if phase_idx == 0:
-            graph.capture()
-        if me in phase:
-            record = run_checked_phase(case, phase_idx, phase, graph, perf_phases)
-            if args.save_output:
-                phase_records.append(record)
-        barrier()
-    graph.release()
-
-    # Back to the full world (the host derives its mode) before tearing down
-    switch_world(
-        buffer, present, barrier, args.store_timeout_secs, args.reconnect_on_leave
-    )
-    save_error = None
-    if args.save_output:
-        save_error = save_results(
-            cohort,
-            args.save_output,
-            dict(
-                vars(args),
-                maximum_world=[max_so, max_su],
-                torch_version=str(torch.__version__),
-            ),
-            plan,
-            dict(world_rank=me, phases=phase_records),
-        )
-    if save_error is None:
-        cohort_print("Adaptive elastic test passed")
-    buffer.destroy()
-    # Rank 0 owns the TCPStore server; keep it alive until all peers finish teardown.
-    barrier()
-    if save_error is not None and cohort.rank == 0:
-        raise RuntimeError(save_error)
-
-
 def add_common_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--num-processes", type=int, default=4, help="processes to spawn (one per GPU)"
+    )
+    parser.add_argument(
+        "--master-ip",
+        help="connect to the coordinator at this address; omit to start it",
+    )
+    parser.add_argument(
+        "--master-port", type=int, default=8361, help="coordinator Store port"
     )
     parser.add_argument(
         "--num-sms",
@@ -1699,8 +1484,7 @@ def make_parser() -> argparse.ArgumentParser:
         description="Adaptive EP kernels: elastic membership on the NIXL transport"
     )
     add_common_arguments(parser)
-    plans = parser.add_mutually_exclusive_group()
-    plans.add_argument(
+    parser.add_argument(
         "--plan",
         type=str,
         default="",
@@ -1759,26 +1543,14 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--profile",
         action="store_true",
-        help="print phase boundaries for each eager pair and graph replay; "
-        "requires NIXL_EP_ADAPTIVE_PROFILE set to 1",
-    )
-    plans.add_argument(
-        "--keep-connected",
-        action="store_true",
-        help="keep idle workers, buffers, and peer connections alive (built-in plan only)",
-    )
-    plans.add_argument(
-        "--reconnect-on-leave",
-        action="store_true",
-        help="keep idle workers and buffers alive, disconnect peers on leave and reconnect on rejoin (built-in plan only)",
+        help="record and print phase boundaries for each eager pair and graph replay",
     )
     parser.add_argument("--num-cpu-timeout-secs", type=int, default=100)
     parser.add_argument(
         "--ranks-per-domain",
         type=int,
         default=0,
-        help="GPUs per physical NVLink domain in an explicit plan's allocation; "
-        "use for partial initial groups when the domain spans nodes or has unused slots",
+        help="local GPUs per physical NVLink domain for an explicit single-node plan",
     )
     parser.add_argument(
         "--max-scaleup-ranks",
@@ -1792,6 +1564,12 @@ def make_parser() -> argparse.ArgumentParser:
 if __name__ == "__main__":
     parser = make_parser()
     args = parser.parse_args()
+    if args.profile:
+        os.environ["NIXL_EP_ADAPTIVE_PROFILE"] = "1"
+    if args.master_ip is not None and not args.max_scaleout_ranks:
+        parser.error(
+            "--master-ip requires --max-scaleout-ranks for independent launches"
+        )
     if not 0 <= args.hot_rank_fraction <= 1:
         parser.error("--hot-rank-fraction must be between 0 and 1")
     if args.max_scaleout_ranks and not args.plan:
@@ -1802,9 +1580,6 @@ if __name__ == "__main__":
             "--ranks-per-domain and --position-offset"
         )
     assert (
-        not args.profile or os.environ.get("NIXL_EP_ADAPTIVE_PROFILE") == "1"
-    ), "--profile requires NIXL_EP_ADAPTIVE_PROFILE=1 before launch"
-    assert (
         args.position_offset == 0 or args.max_scaleup_ranks > 0
     ), "--position-offset needs --max-scaleup-ranks"
     if args.ranks_per_domain and not args.plan:
@@ -1813,39 +1588,25 @@ if __name__ == "__main__":
         )
     if args.num_processes < 1:
         parser.error("--num-processes must be positive")
-    if args.keep_connected or args.reconnect_on_leave:
-        torch.multiprocessing.spawn(
-            run_resident_worker,
-            args=(args.num_processes, args),
-            nprocs=args.num_processes,
-        )
+    if args.plan:
+        plan = load_plan(args.plan)
+        world, max_so, max_su = process_placement(args, plan)
+        store = None
     else:
-        node = int(os.getenv("RANK", 0))
-        num_nodes = int(os.getenv("WORLD_SIZE", 1))
-        size = num_nodes * args.num_processes
-        if not args.max_scaleout_ranks and not 0 <= node < num_nodes:
-            parser.error("RANK must identify a node in WORLD_SIZE")
-        if args.plan:
-            plan = load_plan(args.plan)
-            world, max_so, max_su = process_placement(args, plan, size)
-            store = None
-        else:
-            # The supervisor keeps the store across discovery and every GPU worker lifetime.
-            store = process_store(args, server=node == 0)
-            torch.multiprocessing.spawn(
-                discover_default_width, args=(size, args), nprocs=args.num_processes
-            )
-            width = int(store.get("default-width"))
-            max_su = args.max_scaleup_ranks or width
-            max_so = size // width
-            world = fixture_ranks(size, width, max_su, args.position_offset)
-            plan = default_plan(max_su, world)
-        if any(
-            not 0 <= int(p) < len(plan)
-            for p in args.perf_phases.split(",")
-            if p.strip()
-        ):
-            parser.error("--perf-phases names a phase outside the plan")
-        run_process_plan(
-            args, plan, world, max_so, max_su, run_worker, write_results, store=store
+        # The supervisor keeps the store across discovery and every GPU worker lifetime.
+        store = process_store(args, server=True)
+        torch.multiprocessing.spawn(
+            discover_default_width, args=(args,), nprocs=args.num_processes
         )
+        width = int(store.get("default-width"))
+        max_su = args.max_scaleup_ranks or width
+        max_so = args.num_processes // width
+        world = fixture_ranks(args.num_processes, width, max_su, args.position_offset)
+        plan = default_plan(max_su, world)
+    if any(
+        not 0 <= int(p) < len(plan) for p in args.perf_phases.split(",") if p.strip()
+    ):
+        parser.error("--perf-phases names a phase outside the plan")
+    run_process_plan(
+        args, plan, world, max_so, max_su, run_worker, write_results, store=store
+    )

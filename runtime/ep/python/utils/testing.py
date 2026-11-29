@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: MIT AND Apache-2.0
 
-import os
 import warnings
 from typing import Callable, Optional, Union
 
@@ -26,9 +25,7 @@ def flush_l2_cache(enabled: bool = True):
 
 def _prepare_benchmark(flush_l2: bool, barrier: Optional[Callable]):
     flush_l2_cache(flush_l2)
-    if barrier is not None and not int(
-        os.environ.get("NIXL_EP_DISABLE_BARRIER_PROFILING", 0)
-    ):
+    if barrier is not None:
         torch.cuda._sleep(
             int(2e7)
         )  # ~10ms: hide CPU launch skew before the rank barrier
@@ -112,18 +109,9 @@ def bench_kineto(
     Returns:
         durations: the average kernel duration(s) in seconds; missing samples
             produce a warning and `None` for that kernel.
-
-    Raises:
-        RuntimeError: if external NVIDIA tools are enabled, which conflict with Kineto.
     """
     assert isinstance(kernel_names, (str, tuple))
     is_tuple = isinstance(kernel_names, tuple)
-
-    if int(os.environ.get("NIXL_EP_USE_NVIDIA_TOOLS", 0)):
-        raise RuntimeError(
-            "Kineto timing conflicts with NIXL_EP_USE_NVIDIA_TOOLS: disable Kineto "
-            "timing in the caller, or unset NIXL_EP_USE_NVIDIA_TOOLS when external tools are not active"
-        )
 
     # For some auto-tuning kernels with prints
     fn()

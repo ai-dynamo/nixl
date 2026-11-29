@@ -262,11 +262,9 @@ validated.
 ## Tests
 
 Run `tests/elastic/test_elastic_ep.py` from `runtime/ep` after installing the
-package. Launch one invocation per node with node-level `WORLD_SIZE` and `RANK`;
-`--num-processes` selects the GPUs per node. Run with `--help` for workload,
-format and timing options. `SERVER_ADDR` and `SERVER_PORT` select the test's
-Store, defaulting to loopback and port 8361; multi-node runs need a rank-0 node
-address reachable from every node.
+package. One invocation can run a whole plan on a single node.
+`--num-processes` selects the number of local GPUs. Use `--help` for workload,
+format and timing options.
 
 `tests/elastic/test_elastic_ep.py` accepts an inline JSON plan or a
 plan file through `--plan`. `--benchmark` times dispatch, combine and the pair.
@@ -276,48 +274,42 @@ not per-NIC bandwidth measurements. `--dtype` selects BF16, FP8 or NVFP4
 dispatch for checked and timed pairs, with matching buffer capacity.
 Payload values and scales are checked byte for byte; combine stays BF16.
 
-By default, a CPU supervisor on each node starts GPU processes as their ranks
-join and waits for departing workers to exit before advancing. For example,
-`--plan '[[0,1],[0,1,2,3],[0,1]]'` starts only ranks 0 and 1, captures their CUDA graphs, then starts 2 and 3. Ranks 0 and 1
+A GPU process starts when its rank joins and exits when it leaves. The
+coordinator waits for departures before advancing. For example, a plan can
+start ranks 0 and 1, capture their CUDA graphs, then add ranks 2 and 3. Ranks 0 and 1
 replay those same graphs after expansion and again after 2 and 3 destroy their
 buffers and exit. In every phase, active ranks check graph replay with both the
 original routing and routing for the new membership, and run the full eager API
 sweep. A returning rank starts a fresh process. Each membership must form a
 product of domains and positions.
 
-With an explicit plan that starts on the full allocation, the initial workers
-discover the physical domain sizes by default. For a partial start, the test
-reserves capacity without probing future GPUs. Specify `--ranks-per-domain` for a domain spanning nodes or for a
-partially occupied domain. The default is the GPUs per node, capped at
+With an explicit single-node plan that starts on all local GPUs, the initial
+workers discover the physical domain sizes by default. For a partial start,
+use `--ranks-per-domain` to specify the local GPUs per physical domain.
+The default is the number of local GPUs, capped at
 `--max-scaleup-ranks` when supplied. The runtime discovers actual peer connectivity.
 
-To launch replacement workers independently, give all launchers the same
-`--plan`, `--max-scaleout-ranks`, `--max-scaleup-ranks`, and Store address.
-The launcher with `RANK` zero hosts the Store. Each launcher reserves
+For multi-node runs, give every launcher the same `--plan`, `--max-scaleout-ranks`
+and `--max-scaleup-ranks`. Omit `--master-ip` on the coordinator to start the
+Store. Supply its reachable address to each joining launcher. All launchers use
+the same `--master-port`, which defaults to 8361. Each launcher reserves
 `--num-processes` worker lifetimes in plan order, breaking ties by ascending
 world rank. Each worker starts when its rank joins and exits when it leaves.
 Launchers can request different worker counts. Concurrent launchers on the
 same node need separate visible GPUs.
 
 For example, to grow back onto a different node, start two workers on A
-(the coordinator) and two on B (a nonzero `RANK`). Let the plan shrink from
+(the coordinator) and two on B. Let the plan shrink from
 ranks 0–3 to ranks 0 and 1. After B exits, start two workers on C with B's
 settings. They take ranks 2 and 3 for the final four-rank phase.
 
-By default, the built-in plan uses temporary processes to discover the NVLink
-topology and starts fresh workers for returning ranks. It also offers two
-mutually exclusive options that keep idle workers, buffers and CUDA graphs alive.
-
-- `--keep-connected` keeps peer connections open while a rank is inactive.
-- `--reconnect-on-leave` disconnects peers on leave and reconnects them on rejoin.
-
-Both options apply only to the built-in plan. The test rejects either option
-when combined with `--plan`.
+The built-in plan uses temporary processes to discover the NVLink topology
+before launching its workers.
 
 ## Phase profiling
 
-Set `NIXL_EP_ADAPTIVE_PROFILE` to 1 before importing NIXL EP to record diagnostic
-timestamps. Dispatch and combine keep their existing arguments. Profiling
+Applications can set `NIXL_EP_ADAPTIVE_PROFILE` to 1 before importing NIXL EP
+to record diagnostic timestamps. Dispatch and combine keep their existing arguments. Profiling
 adds one buffer-owned timestamp table and a descriptor after the workspace
 controls; existing control offsets and kernel signatures are unchanged.
 Without the flag, timestamp recording is compiled out.
@@ -330,8 +322,8 @@ warm-up samples with one read, then read after each isolated pair or graph
 replay. The method cannot run inside graph capture. Resetting between
 replays also removes samples from blocks or roles that become inactive.
 
-Enable `--profile` in the elastic test to print diagnostic timestamps alongside
-the eager and graph-replay correctness checks.
+Pass `--profile` to each elastic test launcher to record and print timestamps
+alongside the eager and graph-replay correctness checks.
 
 `PROFILE` reports the first and last observed phase boundaries relative to
 the earliest entry of that operation, in microseconds, plus the number of

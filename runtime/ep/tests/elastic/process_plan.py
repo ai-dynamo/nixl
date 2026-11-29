@@ -5,7 +5,6 @@
 
 import json
 import multiprocessing
-import os
 import time
 from datetime import timedelta
 from itertools import islice
@@ -16,8 +15,8 @@ import torch.distributed as dist
 
 def process_store(args, *, server=False):
     return dist.TCPStore(
-        os.getenv("SERVER_ADDR", "127.0.0.1"),
-        int(os.getenv("SERVER_PORT", "8361")),
+        args.master_ip or "127.0.0.1",
+        args.master_port,
         world_size=None,
         is_master=server,
         timeout=timedelta(seconds=args.store_timeout_secs),
@@ -28,15 +27,10 @@ def process_store(args, *, server=False):
 def run_process_plan(
     args, plan, world_ranks, max_so, max_su, worker, write_results, store=None
 ):
-    node = int(os.getenv("RANK", "0"))
+    coordinator = args.master_ip is None
     num_local = args.num_processes
-    if not args.max_scaleout_ranks:
-        local = world_ranks[node * num_local : (node + 1) * num_local]
-        if node and not any(set(local).intersection(phase) for phase in plan):
-            return
-
     if store is None:
-        store = process_store(args, server=node == 0)
+        store = process_store(args, server=coordinator)
     joins = (
         (i, rank)
         for i, phase in enumerate(plan)
@@ -45,16 +39,15 @@ def run_process_plan(
     starts = [[] for _ in plan]
     if args.max_scaleout_ranks:
         # Each independently launched GPU takes one worker lifetime from the plan.
-        if node:
+        if not coordinator:
             store.wait(["assigned-workers"])
         first = store.add("assigned-workers", num_local) - num_local
         for ordinal, (i, rank) in enumerate(islice(joins, first, first + num_local)):
             starts[i].append((ordinal, rank))
     else:
-        ordinals = {rank: ordinal for ordinal, rank in enumerate(local)}
+        ordinals = {rank: ordinal for ordinal, rank in enumerate(world_ranks)}
         for i, rank in joins:
-            if rank in ordinals:
-                starts[i].append((ordinals[rank], rank))
+            starts[i].append((ordinals[rank], rank))
 
     spawn = multiprocessing.get_context("spawn")
     children = {}
@@ -77,7 +70,7 @@ def run_process_plan(
                     [f"phase/{last_phase}/complete/{rank}"]
                 ):
                     raise RuntimeError(
-                        f"Worker rank {rank} on node {node} exited with code {code}; "
+                        f"Worker rank {rank} exited with code {code}; "
                         f"expected successful completion through phase {last_phase}"
                     )
                 print(
@@ -89,14 +82,14 @@ def run_process_plan(
                 return
             # A client waiting for its next launch or last child can span many
             # phases. The coordinator enforces a separate deadline per phase.
-            if node == 0 and time.monotonic() >= deadline:
+            if coordinator and time.monotonic() >= deadline:
                 missing = [key for key in keys if not store.check([key])]
-                raise TimeoutError(f"Node {node} timed out waiting for {missing}")
+                raise TimeoutError(f"Coordinator timed out waiting for {missing}")
             time.sleep(0.05)
 
     try:
         for i, phase in enumerate(plan):
-            if node == 0:
+            if coordinator:
                 store.set(f"phase/{i}/start", "1")
             elif not starts[i]:
                 continue
@@ -114,7 +107,7 @@ def run_process_plan(
                 children[rank] = (process, last_phase)
                 print(f"Phase {i}: started rank {rank} (PID {process.pid})", flush=True)
 
-            if node == 0:
+            if coordinator:
                 following = plan[i + 1] if i + 1 < len(plan) else ()
                 complete = [f"phase/{i}/complete/{rank}" for rank in phase]
                 exited = [
@@ -122,7 +115,7 @@ def run_process_plan(
                 ]
                 wait_for(complete + exited)
 
-        if node == 0:
+        if coordinator:
             if args.save_output:
                 dimensions = (
                     [max_so, max_su] if max_so else json.loads(store.get("geometry"))
@@ -156,7 +149,7 @@ def run_process_plan(
     except BaseException as exc:
         # Preserve the first failure, including a local worker's exit status.
         try:
-            store.compare_set("failure", "", f"Node {node}: {exc}")
+            store.compare_set("failure", "", str(exc))
         except RuntimeError:
             pass  # The Store owner may have already reported the failure and exited.
         raise
