@@ -225,9 +225,8 @@ nixlDocaEngine::prepareNativeView(const nixl_meta_dlist_t *local,
                     return NIXL_ERR_BACKEND;
                 }
                 if (need_mcst) {
-                    NIXL_WARN << "Native GET channel " << c
-                              << " reports need_mcst=true; native MCST consistency is unsupported; "
-                                 "device GET returns NIXL_ERR_NOT_SUPPORTED before posting";
+                    NIXL_INFO << "Native GET channel " << c
+                              << " reports need_mcst=true; standard GET requires READ+DUMP completion";
                 }
             }
         }
