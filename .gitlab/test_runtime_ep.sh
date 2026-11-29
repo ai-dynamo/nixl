@@ -89,6 +89,13 @@ for dtype in bf16 fp8 nvfp4; do
         timeout 600 "${EP_PYTHON}" tests/elastic/test_zero_copy.py --dtype "$dtype"
 done
 
+# 6. Direct AFD routing, dispatch formats, buffer sizing, and CUDA graph replay.
+for test in test_afd.py test_afd_fp8.py test_afd_sizing.py test_afd_graph.py; do
+    port=$(get_next_tcp_port)
+    MASTER_ADDR=127.0.0.1 MASTER_PORT="$port" \
+        timeout 600 "${EP_PYTHON}" "tests/elastic/$test"
+done
+
 # TODO: once the test can split the node into 2 domains of 2 GPUs (2x2, hybrid mode), keep tests 1-2 and:
 #   3. Direct/hybrid topology coverage: 2x2, default plan
 #      [[0,1,2,3],[0,1],[0,1,2,3],[0,2],[0,1,2,3],[1,3],[0,1,2,3],[2,3],[0,1,2,3],[0],[0,1,2,3]]
