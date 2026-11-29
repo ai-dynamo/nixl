@@ -71,7 +71,7 @@ getXferStatus(xferStatusH &xfer_status) {
  * @return NIXL_ERR_BACKEND An error occurred in the backend.
  */
 template<level_t level = level_t::THREAD, exec_mode_t mode = exec_mode_t::DYNAMIC>
-__device__ nixl_status_t
+__device__ NIXL_DEBUG_FORCEINLINE nixl_status_t
 put(const memViewElem &src,
     const memViewElem &dst,
     size_t size,
@@ -128,7 +128,7 @@ get(const memViewElem &,
  * @return NIXL_ERR_BACKEND An error occurred in the backend.
  */
 template<level_t level = level_t::THREAD, exec_mode_t mode = exec_mode_t::DYNAMIC>
-__device__ nixl_status_t
+__device__ NIXL_DEBUG_FORCEINLINE nixl_status_t
 atomicAdd(uint64_t value,
           const memViewElem &counter,
           unsigned channel_id = 0,
@@ -225,7 +225,7 @@ nixlGpuGetXferStatus(nixlGpuXferStatusH &xfer_status) {
  */
 template<nixl_gpu_level_t level = nixl_gpu_level_t::THREAD,
          nixl_device_exec_mode_t mode = nixl_device_exec_mode_t::DYNAMIC>
-__device__ nixl_status_t
+__device__ NIXL_DEBUG_FORCEINLINE nixl_status_t
 nixlPut(const nixlMemViewElem &src,
         const nixlMemViewElem &dst,
         size_t size,
@@ -256,7 +256,7 @@ nixlPut(const nixlMemViewElem &src,
  */
 template<nixl_gpu_level_t level = nixl_gpu_level_t::THREAD,
          nixl_device_exec_mode_t mode = nixl_device_exec_mode_t::DYNAMIC>
-__device__ nixl_status_t
+__device__ NIXL_DEBUG_FORCEINLINE nixl_status_t
 nixlAtomicAdd(uint64_t value,
               const nixlMemViewElem &counter,
               unsigned channel_id = 0,
