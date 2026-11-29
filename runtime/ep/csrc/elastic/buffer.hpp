@@ -240,7 +240,7 @@ private:
     // Fixed number of participating main-kernel blocks for this buffer.
     const int num_launch_sms;
     // Adaptive kernels: device-side topology descriptor (+ host mirror)
-    torch::Tensor topology_tensor, rank_mapping_tensor;
+    torch::Tensor topology_tensor, rank_mapping_tensor, completion_usage_tensor;
     std::vector<int> committed_rank_maps;  // world-to-slot followed by slot-to-world
     topology::EPTopology topology_host;
 };
