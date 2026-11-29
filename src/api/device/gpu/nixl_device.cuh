@@ -177,8 +177,8 @@ getPtr(nixlMemViewH mvh, size_t index) {
  */
 template<level_t level = level_t::THREAD, exec_mode_t mode = exec_mode_t::DYNAMIC>
 __device__ nixl_status_t
-flush(const nixlMemViewH &remote, unsigned channel_id, xferStatusH *xfer_status) {
-    return impl::flush<level, mode>(remote, channel_id, xfer_status);
+flush(const nixlMemViewH &remote, unsigned channel_id, xferStatusH &xfer_status) {
+    return impl::flush<level, mode>(remote, channel_id, &xfer_status);
 }
 
 } // namespace nixl::gpu
