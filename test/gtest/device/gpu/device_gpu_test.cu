@@ -81,7 +81,7 @@ putAndComplete(const memViewElem &src,
     assert(status == NIXL_IN_PROG);
     if (put_flags & flags::defer) {
         xferStatusH flush_status;
-        status = flush(dst.mvh, channel_id, &flush_status);
+        status = flush(dst.mvh, channel_id, flush_status);
         assert(status == NIXL_SUCCESS);
     } else {
         waitPostedWithSystemFence(status, xfer_status);
