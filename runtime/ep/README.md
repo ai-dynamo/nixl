@@ -15,12 +15,12 @@ completed dispatch/combine pairs, including replay of retained CUDA graphs.
   Wheels must include an EP extension matching the installed PyTorch major/minor version.
 - CUDA 13.0 or newer toolkit with `nvcc` and `cuobjdump` on JIT hosts, including
   wheel installations, supporting the target GPU and the selected NIXL/UCX builds.
-- NIXL and UCX builds with the GPU device API (`nixlAtomicAdd` and UCX
-  device channels), including CUDA IPC support.
-- For buffers declaring `max_num_scaleout_ranks > 1`, use a GDA-enabled UCX
-  build. On each JIT host, `nvcc` must find its GDA device headers (packaged
-  with the wheel) and the RDMA development headers, including
-  `infiniband/mlx5dv.h` from rdma-core or OFED.
+- NIXL and UCX builds with the GPU device API and CUDA IPC support.
+- For `max_num_scaleout_ranks > 1`, use a GDA-enabled UCX build that provides
+  `ucp_device_put_with_notif` and `ucp_device_poll_notif`.
+  Build NIXL and its plugin against that UCX installation and use the same build at runtime.
+  The JIT needs its matching device headers and `infiniband/mlx5dv.h` from rdma-core or OFED.
+  Each worker’s local and remote memory views must expose one device lane for inter-domain transfers.
 - NVLink within scale-up domains and RDMA between domains.
 - `nvidia-ml-py>=13.580.65` for NVLink domain discovery during peer connection.
   The wheel builder adds this dependency automatically. For EP wheels built directly
@@ -58,7 +58,10 @@ environment. Explicit `NIXL_UCX_UD_LINGER_TIMEOUT` or `UCX_UD_LINGER_TIMEOUT`
 settings override this default; the NIXL-prefixed setting takes precedence.
 
 GPU RDMA channels per peer default to 64. For tuning, set
-`NIXL_EP_NIXL_NUM_CHANNELS` to a value from 1 through 64 before construction.
+`NIXL_EP_NIXL_NUM_CHANNELS` before construction. Hybrid-capable buffers take 2–64
+channels and reserve channel 0 for control traffic. Replacement peers get a fresh receive queue per
+physical channel and start at index zero.
+Direct-only buffers accept 1–64 channels.
 Buffers with `max_num_scaleout_ranks == 1` omit the local RDMA source view and
 default to excluding UCX's `rc_gda` transport, avoiding GPU RDMA queue allocations.
 NVLink mappings and CPU connection setup, including CPU-managed RDMA, remain available.
@@ -258,19 +261,19 @@ supply the consuming GEMM's global scale and any required scale swizzle;
 using one shared GEMM scale requires inputs quantized with that same scale.
 Column-major scale output is unsupported for NVFP4.
 
-## Automatic combine optimization
+## Hybrid token completion
 
-Hybrid combine across multiple active domains automatically uses incremental
-completion for destinations with at most 16 original input tokens, letting
-the reduction epilogue wait for each token's contributions. Larger batches
-use final channel completion; direct mode is
-unchanged. Selection uses actual input counts, independently
-for each rank, rather than buffer capacity. Traversal remains forward.
+Across NVLink domains, dispatch includes the logical channel and receive slot in the
+RDMA write's 32-bit immediate value. Combine attaches the original token index to
+the last write from each contributing domain. Each receiver warp scans its peer's
+shared completion queue with a private absolute cursor and consumes only its own
+entries. Polling the last entry in either half of the queue returns credits to the NIC.
+After combine finishes, the next dispatch advances its starting index by the number of
+dispatch and combine completions consumed on that peer and channel.
 
-The threshold follows BF16 measurements on a 2×8 GB200 topology: incremental
-completion materially improved batches 1 and 16, while larger batches had
-small gains or regressions. Other configurations have not been performance
-validated.
+`max_signals_per_channel` bounds those completions across one dispatch/combine pair.
+The default of 4,096 requests 8,192 receive entries per peer and channel for hybrid-capable
+buffers. An explicit `UCX_RC_GDA_RX_QUEUE_LEN` overrides the requested depth.
 
 ## Tests
 

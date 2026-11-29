@@ -22,7 +22,7 @@ static_assert(sizeof(NIXLDeviceContext) == 48, "Unexpected transport context siz
 
 }  // namespace nixl::runtime::ep::elastic::nixl
 
-// NIXL's GPU-initiated API (`nixlPut`, `nixlAtomicAdd` over memory views) and UCX's device API under it, for the
+// NIXL's GPU-initiated API and its UCX device backend, for the
 // JIT-compiled kernels and the extension's pointer-cache unit (`nixl_device.cu`), which define `EP_NIXL_DEVICE_API`;
 // the extension's host units see the context struct alone
 #if defined(__CUDACC__) && defined(EP_NIXL_DEVICE_API)
@@ -70,6 +70,22 @@ __device__ __forceinline__ NIXLDeviceContext load_context(const NIXLDeviceContex
 // One per warp: the context (copied by the kernel at entry) and the UCX device channel this warp issues on.
 // Operations of one warp on one channel to one peer are ordered; the kernels' data-then-announce protocols rely on it
 struct NIXLTransport {
+    static constexpr int kDispatchSlotBits = 22;
+    static constexpr uint32_t kDispatchSlotMask = (1u << kDispatchSlotBits) - 1;
+
+    // Dispatch packs a 10-bit logical channel and 22-bit receive slot; combine identifies the original source token.
+    __device__ static constexpr uint32_t dispatch_payload(const int logical_channel, const int slot) {
+        return (static_cast<uint32_t>(logical_channel) << kDispatchSlotBits) | static_cast<uint32_t>(slot);
+    }
+
+    __device__ static constexpr int dispatch_channel(const uint32_t payload) {
+        return static_cast<int>(payload >> kDispatchSlotBits);
+    }
+
+    __device__ static constexpr int dispatch_slot(const uint32_t payload) {
+        return static_cast<int>(payload & kDispatchSlotMask);
+    }
+
     NIXLDeviceContext ctx;
     unsigned channel;
 
@@ -119,12 +135,30 @@ struct NIXLTransport {
         }
     }
 
-    // Publish a batch's completion after its payload on the same peer and channel; the atomic rings the deferred puts.
-    __device__ __forceinline__ void rdma_put_and_signal(void* dst_sym_ptr, const void* src_sym_ptr, int num_bytes,
-                                                       int64_t* signal_sym_ptr, int world_rank,
-                                                       uint64_t signal_value) const {
-        rdma_put(dst_sym_ptr, src_sym_ptr, num_bytes, world_rank, false);
-        rdma_add(signal_sym_ptr, signal_value, world_rank);
+    // Fuse a token's notification into its last data write. The receiving CQE covers this write and earlier writes
+    // on this same peer/channel QP. No memory word written by the NIC is used as evidence of payload arrival.
+    __device__ __forceinline__ void rdma_put_with_signal(void* dst_sym_ptr, const void* src_sym_ptr, int num_bytes,
+                                                         int rid, const uint32_t signal,
+                                                         bool ring_doorbell = true) const {
+        const nixlMemViewElem src{ctx.local_mvh, 0, get_offset(src_sym_ptr)};
+        const nixlMemViewElem dst{ctx.remote_mvh, static_cast<size_t>(rid), get_offset(dst_sym_ptr)};
+        const auto status = nixlPutWithNotif<nixl_gpu_level_t::THREAD>(
+            src, dst, static_cast<size_t>(num_bytes), signal, channel, ring_doorbell ? 0 : nixl_gpu_flags::defer);
+        EP_DEVICE_ASSERT(status == NIXL_IN_PROG and "nixlPutWithNotif failed");
+    }
+
+    // A successful poll acquires the payload and advances this reader's cursor.
+    __device__ __forceinline__ bool poll_signal(int rid, uint64_t& signal_index, uint32_t& signal) const {
+        uint32_t received_signal = 0;
+        const nixlMemViewElem peer{ctx.remote_mvh, static_cast<size_t>(rid), 0};
+        const auto status = nixlPollNotif<nixl_gpu_level_t::THREAD>(peer, channel, signal_index, received_signal);
+        if (status == NIXL_SUCCESS) {
+            ++signal_index;
+            signal = received_signal;
+            return true;
+        }
+        EP_DEVICE_ASSERT(status == NIXL_IN_PROG and "nixlPollNotif failed");
+        return false;
     }
 
     // Release-add on a peer's word: a system-scope atomic over the mapping when the peer is reachable with stores,

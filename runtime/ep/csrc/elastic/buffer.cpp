@@ -35,7 +35,7 @@ buffer::buffer(bool allow_multiple_reduction,
                bool explicitly_destroy,
                int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                int world_rank,
-               int num_nixl_channels, const std::string& agent_name_prefix,
+               int num_nixl_channels, int max_signals_per_channel, const std::string& agent_name_prefix,
                int num_experts_per_rank, int num_launch_sms,
                int num_max_tokens_per_rank, int hidden, int num_topk,
                int num_zero_copy_slots):
@@ -79,12 +79,16 @@ buffer::buffer(bool allow_multiple_reduction,
     // One symmetric region includes the output slots so peers can address them over NVLink.
     this->nixl_context = std::make_shared<nixl::NIXLEPContext>(
         agent_name_prefix + "_" + std::to_string(world_rank), world_rank, max_num_ranks,
-        max_num_scaleup_ranks, num_workspace_bytes + num_bytes, num_nixl_channels);
+        max_num_scaleup_ranks, num_workspace_bytes + num_bytes, num_nixl_channels, max_signals_per_channel);
     workspace = this->nixl_context->region_base();
 
     // Topology descriptor (`EPTopology`); Python derives its mode from the active domains.
     topology_tensor = torch::empty({static_cast<int64_t>(sizeof(topology::EPTopology))},
                                    torch::TensorOptions().dtype(torch::kByte).device(torch::kCUDA));
+
+    if (max_num_scaleout_ranks > 1)
+        completion_usage_tensor = torch::empty({max_num_ranks, num_nixl_channels, static_cast<int64_t>(sizeof(topology::CompletionUsageState))},
+                                               topology_tensor.options());
 
     // Fixed device addresses let captured kernels use a newly activated rank mapping.
     rank_mapping_tensor = torch::empty({2, max_num_ranks}, torch::TensorOptions().dtype(torch::kInt).device(torch::kCUDA));
@@ -149,6 +153,7 @@ void buffer::destroy() noexcept {
     warn_cuda_cleanup("free host workspace", cudaFreeHost(host_workspace));
     host_workspace = nullptr;
     profile_storage = torch::Tensor();
+    completion_usage_tensor = torch::Tensor();
 
     // Cannot use anymore
     destroyed = true;
@@ -212,6 +217,8 @@ topology::EPTopology buffer::make_topology(int mode, uint32_t scaleout_mask, con
     next.scaleout_mask = scaleout_mask;
     next.scaleup_mask = scaleup_mask;
     next.transport = nixl_context->get_device_context_ptr();
+    next.completion_usage = completion_usage_tensor.defined() ?
+        static_cast<topology::CompletionUsageState*>(completion_usage_tensor.data_ptr()) : nullptr;
     EP_HOST_ASSERT((mode == topology::kModeHybrid or next.num_active_scaleout_ranks() == 1) and
                    "Direct mode needs exactly one active NVLink domain");
 
@@ -313,6 +320,11 @@ void buffer::connect_ranks(const std::vector<int>& world_ranks, const std::vecto
     for (const int wr: world_ranks) {
         if (nixl_context->is_connected(wr))
             EP_HOST_UNREACHABLE(absl::StrFormat("Rank %d: world rank %d is this rank or already connected", nixl_context->world_rank, wr));
+        // A fresh peer endpoint starts its completion queue at zero, including when a world rank is replaced.
+        if (completion_usage_tensor.defined()) {
+            const auto row_bytes = completion_usage_tensor.stride(0);
+            CUDA_RUNTIME_CHECK(cudaMemsetAsync(completion_usage_tensor.data_ptr<uint8_t>() + wr * row_bytes, 0, row_bytes, stream));
+        }
         CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_peer_barrier_signal_ptr(wr), 0, sizeof(int64_t), stream));
         CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_peer_barrier_expected_ptr(wr), 0, sizeof(int64_t), stream));
         CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_dispatch_arrived_epoch_ptr(wr), 0, sizeof(int64_t), stream));
@@ -697,7 +709,10 @@ buffer::dispatch(const torch::Tensor& x,
     const int num_smem_bytes = jit::device_runtime->get_num_smem_bytes();
     const int num_channels_per_sm = get_num_channels_per_sm(
         hidden, num_hidden_bytes, num_sf_packs, num_topk, max_num_ranks * num_experts_per_rank,
-        max_num_ranks, num_smem_bytes, prefer_overlap_with_compute);
+        max_num_ranks, num_smem_bytes, prefer_overlap_with_compute, max_num_scaleout_ranks, num_launch_sms);
+    if (completion_usage_tensor.defined() and (is_capturing or topo.mode == topology::kModeHybrid))
+        check_hybrid_queue_capacity(num_max_tokens_per_rank, num_launch_sms, num_channels_per_sm,
+                                    completion_usage_tensor.size(1), nixl_context->max_signals_per_channel);
     NIXL_DEBUG << "NIXL runtime ep buffer uses " << num_channels_per_sm << " channels per SM";
     const int num_channels = num_launch_sms * num_channels_per_sm;
 
@@ -708,7 +723,7 @@ buffer::dispatch(const torch::Tensor& x,
     const int64_t max_linked_list_len = needs_forwarding ? static_cast<int64_t>(num_channels) *
         (static_cast<int64_t>(max_num_scaleout_ranks) * num_max_tokens_per_channel + 1) : 0;
 
-    // Forwarded token [channel, token]: source rank/token (0), chunk-end flag (1),
+    // Forwarded token [channel, token]: source rank/token (0), reserved (1),
     // top-k scale-up peers (2:2+topk), then their destination slots (2+topk:).
     const auto num_max_forwarded_tokens = needs_forwarding ? topo.num_scaleout_ranks * num_max_tokens_per_channel + 1 : 0;
     const auto num_forward_metadata_dims = 2 + num_topk * 2;
@@ -1040,6 +1055,7 @@ buffer::combine(const torch::Tensor& x,
     EP_HOST_ASSERT(channel_linked_list.is_cuda() and channel_linked_list.is_contiguous());
 
     torch::Tensor combined_x;
+    std::optional<torch::Tensor> token_result_imm_completions;
     // Protect queued reads and writes through epilogue setup and return-value construction.
     const int exceptions_on_entry = std::uncaught_exceptions();
     auto preserve_combine_on_failure = c10::make_scope_exit([&] {
@@ -1051,6 +1067,8 @@ buffer::combine(const torch::Tensor& x,
             for (const auto* tensor : {&bias_0, &bias_1})
                 if (tensor->has_value())
                     tensor->value().record_stream(comm_stream);
+            if (token_result_imm_completions)
+                token_result_imm_completions->record_stream(comm_stream);
             if (combined_x.defined())
                 combined_x.record_stream(comm_stream);
         }
@@ -1067,7 +1085,7 @@ buffer::combine(const torch::Tensor& x,
         channel_linked_list_ptr,
         recv_buffers, math::advance_ptr(buffer_ptr, send_buffer_offset),
         get_topology_ptr(),
-        recv_count_is_exact ? num_reduced_tokens : -1, num_combined_tokens, num_max_tokens_per_rank,
+        recv_count_is_exact ? num_reduced_tokens : -1, num_max_tokens_per_rank,
         hidden, num_topk,
         num_gpu_timeout_cycles,
         max_num_scaleout_ranks == 1, max_num_scaleup_ranks,
@@ -1079,11 +1097,14 @@ buffer::combine(const torch::Tensor& x,
 
     // Allocate output tensors
     combined_x = torch::empty({num_combined_tokens, hidden}, x.options());
+    if (max_num_scaleout_ranks > 1)
+        token_result_imm_completions = torch::empty({num_combined_tokens}, x.options().dtype(torch::kByte));
 
     // Combine pushed data
     stream_control_before_epilogue(previous_event_before_epilogue);
     launch_combine_reduce_epilogue(combined_x.data_ptr(),
                                    combined_topk_idx.data_ptr<topk_idx_t>(),
+                                   token_result_imm_completions ? token_result_imm_completions->data_ptr<uint8_t>() : nullptr,
                                    num_combined_tokens, num_max_tokens_per_rank,
                                    hidden,
                                    num_experts_per_rank, num_topk,
@@ -1103,7 +1124,7 @@ buffer::combine(const torch::Tensor& x,
         {x, bias_0, bias_1,
          src_metadata,
          combined_topk_idx,
-         combined_x,
+         combined_x, token_result_imm_completions,
          psum_num_recv_tokens_per_scaleup_rank,
          token_metadata_at_forward,
          channel_linked_list},
@@ -1120,7 +1141,7 @@ void register_apis(pybind11::module_& m) {
         .def("current_stream_wait", &EventHandle::current_stream_wait);
 
     pybind11::class_<buffer>(m, "ElasticBuffer")
-        .def(pybind11::init<bool, bool, bool, int, int, bool, int, int, int, int, std::string, int, int, int, int, int, int>())
+        .def(pybind11::init<bool, bool, bool, int, int, bool, int, int, int, int, int, std::string, int, int, int, int, int, int>())
         .def_property_readonly("num_bytes", &buffer::get_num_bytes)
         .def("destroy", &buffer::destroy)
         .def("get_comm_stream", &buffer::get_comm_stream)

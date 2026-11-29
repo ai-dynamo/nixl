@@ -5,10 +5,12 @@
 #pragma once
 
 #include <absl/strings/str_format.h>
+#include <vector>
 
 #include <nixl_ep_v2/common/compiled.cuh>
 #include <nixl_ep_v2/common/exception.cuh>
 #include <nixl_ep_v2/common/layout.cuh>
+#include <nixl_ep_v2/common/nixl_channels.cuh>
 #include <nixl_ep_v2/common/topology.cuh>
 
 #include "../../../jit/compiler.hpp"
@@ -88,11 +90,6 @@ static void __instantiate_kernel() {
 
 constexpr int kNumNotifyWarps = 4;
 
-// Notify shared memory at the kernel's template maxima.
-static int get_num_notify_smem_bytes(int num_max_ranks, int num_max_expert_slots) {
-    return layout::get_num_notify_smem_bytes(num_max_ranks, num_max_expert_slots, kNumNotifyWarps * 32);
-}
-
 // Dispatch token layout with routing metadata
 static layout::TokenLayout get_dispatch_token_layout(
     int num_hidden_bytes, int num_sf_packs, int num_topk) {
@@ -107,21 +104,38 @@ static layout::TokenLayout get_combine_token_layout(int hidden) {
 static int get_num_channels_per_sm(int hidden, int num_hidden_bytes, int num_sf_packs, int num_topk,
                                    int num_max_expert_slots, int num_max_ranks,
                                    int num_smem_bytes,
-                                   bool prefer_overlap_with_compute) {
+                                   bool prefer_overlap_with_compute, int num_max_scaleout_ranks, int num_launch_sms) {
     const auto dispatch_token_layout = get_dispatch_token_layout(num_hidden_bytes, num_sf_packs, num_topk);
     const auto combine_token_layout = get_combine_token_layout(hidden);
-    int num_channels_per_sm = std::min<int>(
-        (num_smem_bytes - get_num_notify_smem_bytes(num_max_ranks, num_max_expert_slots)) / dispatch_token_layout.get_num_bytes<true>(),
-        32 - kNumNotifyWarps);
-    num_channels_per_sm = std::min<int>(
-        num_smem_bytes / combine_token_layout.get_num_bytes<true>(),
-        num_channels_per_sm);
-    num_channels_per_sm = std::min<int>(
-        /* 2 kinds of warps */ num_channels_per_sm / 2, kNumMaxChannelsPerSM);
-    if (not prefer_overlap_with_compute)
-        num_channels_per_sm = std::min<int>(num_channels_per_sm, 4);
+    // Each logical channel uses one send warp and one forward/reduce warp.
+    int num_channels_per_sm = std::min((32 - kNumNotifyWarps) / 2, prefer_overlap_with_compute ? kNumMaxChannelsPerSM : 4);
+    for (; num_channels_per_sm > 0; --num_channels_per_sm) {
+        const int channel_words = num_max_scaleout_ranks > 1 ? num_channels_per_sm * num_launch_sms * num_max_scaleout_ranks : 0;
+        const int notify_bytes = layout::get_num_notify_smem_bytes(num_max_ranks, num_max_expert_slots,
+                                                                   kNumNotifyWarps * 32, channel_words);
+        if (notify_bytes + 2 * num_channels_per_sm * dispatch_token_layout.get_num_bytes<true>() <= num_smem_bytes and
+            2 * num_channels_per_sm * combine_token_layout.get_num_bytes<true>() <= num_smem_bytes)
+            break;
+    }
     EP_HOST_ASSERT(num_channels_per_sm >= 1);
     return num_channels_per_sm;
+}
+
+// Each token can generate one dispatch and one combine CQE from a given peer on the same QP.
+static void check_hybrid_queue_capacity(int max_tokens_per_rank, int num_launch_sms, int channels_per_sm,
+                                        int num_nixl_channels, int max_signals_per_channel) {
+    if (max_tokens_per_rank <= max_signals_per_channel / 2)
+        return;
+    const int logical_channels = num_launch_sms * channels_per_sm;
+    std::vector<int> rows_per_qp(num_nixl_channels);
+    for (int c = 0; c < logical_channels; ++c) {
+        const int qp = comm::get_nixl_channel_idx(c % num_launch_sms, c / num_launch_sms, num_launch_sms, num_nixl_channels);
+        rows_per_qp[qp] += max_tokens_per_rank / logical_channels + (c < max_tokens_per_rank % logical_channels);
+        if (rows_per_qp[qp] > max_signals_per_channel / 2)
+            EP_HOST_UNREACHABLE(absl::StrFormat(
+                "Hybrid token capacity %d exceeds the budget of %d signals on NIXL channel %d: reduce num_max_tokens_per_rank or increase the signal budget or channel count",
+                max_tokens_per_rank, max_signals_per_channel, qp));
+    }
 }
 
 static void launch_dispatch(void* x, void* sf,

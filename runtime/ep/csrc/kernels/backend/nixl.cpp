@@ -4,6 +4,7 @@
 
 // The NIXL transport of the adaptive EP kernels, host side (see `nixl.hpp`)
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -75,6 +76,24 @@ static void set_direct_transport_default(std::string& engine_config) {
     ucs_config_parser_release_opts(&tls, fields);
     if (use_default)
         engine_config.append(",TLS=").append(default_tls);
+}
+
+// Match the UCX plugin's precedence for explicit settings over engine_config.
+static std::string ucx_env_override(const std::string& key) {
+    for (const auto prefix : {"NIXL_UCX_", "UCX_"}) {
+        const auto name = prefix + key;
+        if (std::getenv(name.c_str()))
+            return name;
+    }
+    return {};
+}
+
+static void require_engine_option(std::string& config, const std::string& key, const std::string& value) {
+    const auto name = ucx_env_override(key);
+    if (not name.empty() and value != std::getenv(name.c_str()))
+        throw EPException("UCX", __FILE__, __LINE__, "Hybrid completion queues require " + key + "=" + value +
+                          ": unset " + name + " or set it to " + value);
+    config += "," + key + "=" + value;
 }
 
 // Kernel edges stay within a domain or join the same internal position across domains.
@@ -152,15 +171,20 @@ static nixl_status_t invalidate_remote_md(nixlAgent& agent, const std::string& n
 }
 
 NIXLEPContext::NIXLEPContext(const std::string& agent_name, int world_rank, int num_world_ranks,
-                             int max_num_scaleup_ranks, int64_t num_region_bytes, int num_channels):
+                             int max_num_scaleup_ranks, int64_t num_region_bytes, int num_channels, int max_signals_per_channel):
     world_rank(world_rank), num_world_ranks(num_world_ranks), max_num_scaleup_ranks(max_num_scaleup_ranks),
-    num_region_bytes(num_region_bytes), peers(num_world_ranks), connected(num_world_ranks, 0),
+    max_signals_per_channel(max_signals_per_channel), num_region_bytes(num_region_bytes), peers(num_world_ranks), connected(num_world_ranks, 0),
     world_to_slot(num_world_ranks, -1), endpoint_connected(num_world_ranks, 0),
     known_agent_names(num_world_ranks), p2p_ptrs_host(num_world_ranks, nullptr) {
     world_to_slot[world_rank] = 0;
-    if (num_channels < 1 or num_channels > kNumMaxUCXDeviceChannels)
-        throw EPException("NIXL", __FILE__, __LINE__, "UCX connects at most " + std::to_string(kNumMaxUCXDeviceChannels) + " device channels per peer, got " + std::to_string(num_channels) + ": set NIXL_EP_NIXL_NUM_CHANNELS between 1 and " + std::to_string(kNumMaxUCXDeviceChannels));
     const bool direct_only = num_world_ranks == max_num_scaleup_ranks;
+    if (!direct_only && !has_ucx_signal_api())
+        throw EPException("NIXL", __FILE__, __LINE__, "Hybrid operation requires NIXL EP built against UCX with GDA device notification support");
+    if (not direct_only and (max_signals_per_channel <= 0 or max_signals_per_channel > 16384))
+        throw EPException("NIXL", __FILE__, __LINE__, "Hybrid max_signals_per_channel must be between 1 and 16384");
+    const int min_channels = direct_only ? 1 : 2;  // Hybrid reserves channel zero for metadata.
+    if (num_channels < min_channels or num_channels > kNumMaxUCXDeviceChannels)
+        throw EPException("NIXL", __FILE__, __LINE__, "UCX connects at most " + std::to_string(kNumMaxUCXDeviceChannels) + " device channels per peer, got " + std::to_string(num_channels) + ": set NIXL_EP_NIXL_NUM_CHANNELS between " + std::to_string(min_channels) + " and " + std::to_string(kNumMaxUCXDeviceChannels));
     CUDA_RUNTIME_CHECK(cudaGetDevice(&device_id));
     CUdevice device;
     CUDA_DRIVER_CHECK(lazy_cuDeviceGet(&device, device_id));
@@ -220,11 +244,29 @@ NIXLEPContext::NIXLEPContext(const std::string& agent_name, int world_rank, int 
     init_params["ucx_num_device_channels"] = std::to_string(num_channels);
     init_params["ucx_error_handling_mode"] = "none";
     init_params["num_workers"] = "1";
-    init_params["engine_config"] =
-        "RC_GDA_NUM_PRE_ALLOC_EPS=" + std::to_string(std::max(1, num_world_ranks / max_num_scaleup_ranks - 1)) +
-        ",UD_LINGER_TIMEOUT=1s";
-    if (direct_only)
+    init_params["engine_config"] = "UD_LINGER_TIMEOUT=1s";
+    if (direct_only) {
+        init_params["engine_config"] += ",RC_GDA_NUM_PRE_ALLOC_EPS=1";
         set_direct_transport_default(init_params["engine_config"]);
+    } else {
+        const auto channel_override = ucx_env_override("RC_GDA_NUM_CHANNELS");
+        if (not channel_override.empty()) {
+            const int channels = get_env<int>(channel_override.c_str(), 0);
+            if (channels < 1 or (channels < num_channels and std::bit_ceil(static_cast<unsigned>(channels)) < static_cast<unsigned>(num_channels)))
+                throw EPException("UCX", __FILE__, __LINE__, channel_override + " provides fewer device channels than NIXL EP needs: unset it or increase it to " + std::to_string(num_channels));
+        }
+        // A replacement endpoint starts polling at index zero and needs a fresh hardware receive CQ.
+        require_engine_option(init_params["engine_config"], "RC_GDA_EP_ALLOC_MODE", "direct");
+        init_params["ucx_max_signals_per_channel"] = std::to_string(max_signals_per_channel);
+        const auto depth_override = ucx_env_override("RC_GDA_RX_QUEUE_LEN");
+        if (not depth_override.empty()) {
+            const int depth = get_env<int>(depth_override);
+            if (depth < 2 or depth > 32768)
+                throw EPException("UCX", __FILE__, __LINE__, depth_override + " must be between 2 and 32768 for hybrid signal queues");
+            const int half_ring = static_cast<int>(std::bit_ceil(static_cast<unsigned>(depth))) / 2;
+            this->max_signals_per_channel = std::min(max_signals_per_channel, half_ring);
+        }
+    }
     NIXL_CHECK(state->agent->createBackend("UCX", init_params, state->backend));
     state->extra_params.backends.push_back(state->backend);
 
