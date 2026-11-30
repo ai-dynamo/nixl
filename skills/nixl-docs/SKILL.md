@@ -28,6 +28,7 @@ Find relevant files in the index and read them. Paths are relative to this skill
 Project overview, contribution and community policies, security reporting, and third-party license attributions.
 - [NVIDIA Inference Xfer Library (NIXL)](../../README.md): Project overview, supported platforms, source builds, Python wheel, Rust bindings, Docker, ROCm, examples, and etcd.
 - [Contribution Guidelines](../../CONTRIBUTING.md): Development environment, code standards, contribution process, plugin development, testing, documentation, pull requests, and DCO.
+- [NIXL PR Review Guidelines](../../REVIEW.md): PR review rules: CI gates, scope, backports, tests, risk checklist, and comment style.
 - [Contributor Covenant Code of Conduct](../../CODE_OF_CONDUCT.md): Community behavior standards, scope, reporting, and enforcement guidelines.
 - [Report a Security Vulnerability](../../SECURITY.md): Security vulnerability reporting via NVIDIA PSIRT email, web form, PGP key, and required details.
 - [C++ third-party attributions](../../ATTRIBUTIONS-CPP.md): Third-party C and C++ libraries, repository links, and license texts.

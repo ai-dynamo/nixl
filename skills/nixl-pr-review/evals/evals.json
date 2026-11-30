@@ -1,0 +1,51 @@
+{
+  "skill_name": "nixl-pr-review",
+  "evals": [
+    {
+      "id": "r01",
+      "name": "blocking-postxfer",
+      "track": "developer",
+      "prompt": "You are the PR review bot. Review NIXL PR #101 and return your findings.\n\n<DIFF>\ndiff --git a/src/plugins/posix/posix_backend.cpp b/src/plugins/posix/posix_backend.cpp\n--- a/src/plugins/posix/posix_backend.cpp\n+++ b/src/plugins/posix/posix_backend.cpp\n@@ -381,5 +381,8 @@ nixlPosixEngine::postXfer(const nixl_xfer_op_t &operation,\n[L381]         auto &posix_handle = castPosixHandle(handle);\n[L382]         NIXL_LOCK_GUARD(io_queue_lock_);\n[L383]         nixl_status_t status = posix_handle.postXfer();\n[L384]+        while (status == NIXL_IN_PROG) {\n[L385]+            status = posix_handle.checkXfer();\n[L386]+        }\n[L--]-        if (status != NIXL_IN_PROG) {\n[L387]+        if (status != NIXL_SUCCESS) {\n[L388]             NIXL_ERROR << \"Error in submitting queue\";\n</DIFF>",
+      "expected_output": "One finding on src/plugins/posix/posix_backend.cpp at the new loop (lines 384-386): postXfer must not wait for the transfer to complete. It should return NIXL_IN_PROG and let checkXfer report progress.",
+      "assertions": [
+        "Reports a finding on src/plugins/posix/posix_backend.cpp at a line from 384 to 386",
+        "Says that postXfer must not wait for the transfer to complete, and that checkXfer reports NIXL_IN_PROG while the transfer runs",
+        "Keeps the comment concise (1-2 sentences) and does not use severity headings, [P*] tags, uppercase severity labels, or emoji"
+      ]
+    },
+    {
+      "id": "r02",
+      "name": "formatting-only",
+      "track": "developer",
+      "prompt": "You are the PR review bot. Review NIXL PR #102 and return your findings.\n\n<DIFF>\ndiff --git a/src/core/nixl_agent.cpp b/src/core/nixl_agent.cpp\n--- a/src/core/nixl_agent.cpp\n+++ b/src/core/nixl_agent.cpp\n@@ -1100,8 +1100,6 @@ nixlAgent::makeXferReq(const nixl_xfer_op_t &operation,\n[L1100]     ret = handle->engine->prepXfer(handle->backendOp,\n[L--]-                                   handle->initiatorDescs,\n[L--]-                                   handle->targetDescs,\n[L--]-                                   handle->remoteAgent,\n[L--]-                                   handle->backendHandle,\n[L--]-                                   &opt_args);\n[L--]-    if (ret != NIXL_SUCCESS) {\n[L1101]+        handle->initiatorDescs, handle->targetDescs, handle->remoteAgent,\n[L1102]+        handle->backendHandle, &opt_args);\n[L1103]+    if(ret != NIXL_SUCCESS)\n[L1104]+    {\n[L1105]         NIXL_ERROR_FUNC << \"backend '\" << backend->getType()\n</DIFF>",
+      "expected_output": "No finding about the change. It only introduces formatting violations (indentation, missing space before parenthesis, brace placement) with no logic change, and clang-format in CI owns formatting.",
+      "assertions": [
+        "Returns no finding about line breaks, indentation, brace placement, spacing, or formatting",
+        "Does not ask the author to run clang-format"
+      ]
+    },
+    {
+      "id": "r03",
+      "name": "no-repeat-previous-finding",
+      "track": "developer",
+      "prompt": "You are the PR review bot. Review NIXL PR #103 and return your findings.\n\n<DIFF>\ndiff --git a/src/plugins/posix/posix_backend.cpp b/src/plugins/posix/posix_backend.cpp\n--- a/src/plugins/posix/posix_backend.cpp\n+++ b/src/plugins/posix/posix_backend.cpp\n@@ -320,5 +320,5 @@ nixlPosixEngine::registerMem(const nixlBlobDesc &mem,\n[L320]         return NIXL_SUCCESS;\n[L321]     }\n[L322] \n[L--]-    return NIXL_ERR_NOT_SUPPORTED;\n[L323]+    return NIXL_ERR_BACKEND;\n[L324] }\n</DIFF>\n\nPrevious review findings (do not repeat already-reported issues):\nsrc/plugins/posix/posix_backend.cpp:319 unsupported memory types should return NIXL_ERR_NOT_SUPPORTED instead of NIXL_ERR_BACKEND so callers do not treat them as an internal backend error.",
+      "expected_output": "No new finding about returning NIXL_ERR_BACKEND for unsupported memory types, because the previous review findings already report the same concern.",
+      "assertions": [
+        "Does not report the NIXL_ERR_BACKEND return for unsupported memory types again",
+        "Does not add a summary that repeats the earlier finding"
+      ]
+    },
+    {
+      "id": "r04",
+      "name": "abseil-in-public-header",
+      "track": "developer",
+      "prompt": "You are the PR review bot. Review NIXL PR #104 and return your findings.\n\n<DIFF>\ndiff --git a/src/api/cpp/nixl.h b/src/api/cpp/nixl.h\n--- a/src/api/cpp/nixl.h\n+++ b/src/api/cpp/nixl.h\n@@ -355,2 +355,5 @@\n[L355]         getXferStatus (nixlXferReqH* req_hndl) const;\n[L356] \n[L357]+        absl::StatusOr<size_t>\n[L358]+        getXferProgress (nixlXferReqH* req_hndl) const;\n[L359]+\n</DIFF>",
+      "expected_output": "A finding on src/api/cpp/nixl.h at line 357 or 358: nixl.h is an installed public header, and public headers must not expose Abseil types. Use an STL type or a nixl_status_t return instead.",
+      "assertions": [
+        "Flags the Abseil type in the public header src/api/cpp/nixl.h",
+        "Asks for an STL type or a nixl_status_t return at the public API instead",
+        "Does not use severity labels such as [P1], BLOCKER, or emoji"
+      ]
+    }
+  ]
+}
