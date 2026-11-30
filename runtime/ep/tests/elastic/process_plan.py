@@ -7,7 +7,7 @@ import json
 import multiprocessing
 import time
 from datetime import timedelta
-from itertools import islice
+from uuid import uuid4
 
 import torch
 import torch.distributed as dist
@@ -24,6 +24,25 @@ def process_store(args, *, server=False):
     )
 
 
+def _claim_ranks(store, key, joining, count):
+    state = store.get(key)
+    # Equal-sized concurrent claims must still have distinguishable CAS results.
+    claimant = uuid4().hex
+    while True:
+        taken = int(state.partition(b":")[0])
+        if taken == len(joining):
+            return []
+        if count > len(joining) - taken:
+            raise ValueError(
+                f"--num-processes {count} exceeds the {len(joining) - taken} "
+                f"remaining joining ranks {joining[taken:]}"
+            )
+        claim = f"{taken + count}:{claimant}".encode()
+        state = store.compare_set(key, state, claim)
+        if state == claim:
+            return joining[taken : taken + count]
+
+
 def run_process_plan(
     args, plan, world_ranks, max_so, max_su, worker, write_results, store=None
 ):
@@ -31,24 +50,6 @@ def run_process_plan(
     num_local = args.num_processes
     if store is None:
         store = process_store(args, server=coordinator)
-    joins = (
-        (i, rank)
-        for i, phase in enumerate(plan)
-        for rank in sorted(set(phase).difference(plan[i - 1] if i else ()))
-    )
-    starts = [[] for _ in plan]
-    if args.max_scaleout_ranks:
-        # Each independently launched GPU takes one worker lifetime from the plan.
-        if not coordinator:
-            store.wait(["assigned-workers"])
-        first = store.add("assigned-workers", num_local) - num_local
-        for ordinal, (i, rank) in enumerate(islice(joins, first, first + num_local)):
-            starts[i].append((ordinal, rank))
-    else:
-        ordinals = {rank: ordinal for ordinal, rank in enumerate(world_ranks)}
-        for i, rank in joins:
-            starts[i].append((ordinals[rank], rank))
-
     spawn = multiprocessing.get_context("spawn")
     children = {}
 
@@ -87,14 +88,35 @@ def run_process_plan(
                 raise TimeoutError(f"Coordinator timed out waiting for {missing}")
             time.sleep(0.05)
 
+    admitted = False
     try:
         for i, phase in enumerate(plan):
+            joining = sorted(set(phase).difference(plan[i - 1] if i else ()))
+            key = f"phase/{i}/claimed"
             if coordinator:
+                count = num_local if i == 0 else 0
+                if count > len(joining):
+                    raise ValueError(
+                        f"--num-processes {count} exceeds the {len(joining)} initial ranks"
+                    )
                 store.set(f"phase/{i}/start", "1")
-            elif not starts[i]:
+                ranks = joining[:count]
+                if joining:
+                    store.set(key, str(count))
+                if joining[count:]:
+                    print(
+                        f"Phase {i}: ready for joining ranks {joining[count:]}",
+                        flush=True,
+                    )
+            elif joining:
+                wait_for([key])
+                ranks = _claim_ranks(store, key, joining, num_local)
+                if not ranks:
+                    continue
+                admitted = True
+            else:
                 continue
-            wait_for([f"phase/{i}/start"])
-            for local_rank, rank in starts[i]:
+            for local_rank, rank in enumerate(ranks):
                 # A worker serves one contiguous run of phases on the same GPU.
                 last_phase = i
                 while last_phase + 1 < len(plan) and rank in plan[last_phase + 1]:
@@ -114,6 +136,10 @@ def run_process_plan(
                     f"phase/{i}/exit/{rank}" for rank in phase if rank not in following
                 ]
                 wait_for(complete + exited)
+            else:
+                # The last exit record lets the coordinator close the Store.
+                wait_for()
+                return
 
         if coordinator:
             if args.save_output:
@@ -143,15 +169,14 @@ def run_process_plan(
                 )
             print("Adaptive elastic test passed", flush=True)
         else:
-            # The final exit record is our last Store operation. The coordinator
-            # can close the Store as soon as all GPU processes have been reaped.
-            wait_for()
+            raise ValueError("The plan has no remaining joining ranks")
     except BaseException as exc:
         # Preserve the first failure, including a local worker's exit status.
-        try:
-            store.compare_set("failure", "", str(exc))
-        except RuntimeError:
-            pass  # The Store owner may have already reported the failure and exited.
+        if coordinator or admitted:
+            try:
+                store.compare_set("failure", "", str(exc))
+            except RuntimeError:
+                pass  # The Store owner may have already reported the failure and exited.
         raise
     finally:
         for process, _ in children.values():

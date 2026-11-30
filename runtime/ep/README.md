@@ -262,9 +262,8 @@ validated.
 ## Tests
 
 Run `tests/elastic/test_elastic_ep.py` from `runtime/ep` after installing the
-package. One invocation can run a whole plan on a single node.
-`--num-processes` selects the number of local GPUs. Use `--help` for workload,
-format and timing options.
+package. Each invocation starts `--num-processes` workers in one phase,
+one per visible GPU. Use `--help` for workload, format and timing options.
 
 `tests/elastic/test_elastic_ep.py` accepts an inline JSON plan or a
 plan file through `--plan`. `--benchmark` times dispatch, combine and the pair.
@@ -274,29 +273,32 @@ not per-NIC bandwidth measurements. `--dtype` selects BF16, FP8 or NVFP4
 dispatch for checked and timed pairs, with matching buffer capacity.
 Payload values and scales are checked byte for byte; combine stays BF16.
 
-A GPU process starts when its rank joins and exits when it leaves. The
-coordinator waits for departures before advancing. For example, a plan can
-start ranks 0 and 1, capture their CUDA graphs, then add ranks 2 and 3. Ranks 0 and 1
-replay those same graphs after expansion and again after 2 and 3 destroy their
-buffers and exit. In every phase, active ranks check graph replay with both the
-original routing and routing for the new membership, and run the full eager API
-sweep. A returning rank starts a fresh process. Each membership must form a
-product of domains and positions.
+A GPU worker starts when its rank joins, serves through consecutive active
+phases and exits when it leaves. For a two-to-four expansion, launch two
+workers initially. When the coordinator announces expansion, start a second
+two-worker invocation. Ranks 0 and 1 keep their original processes and CUDA
+graphs. If ranks 2 and 3 leave and later return, start a fresh invocation for
+their return. CI issues these launches automatically.
 
-With an explicit single-node plan that starts on all local GPUs, the initial
+The coordinator waits for departing workers to exit before opening the next
+phase. Joining workers take the lowest free public rank IDs in the fixture.
+A plan may retain any active IDs, and each phase must request the IDs the new
+workers will receive. Each membership must form a product of domains and
+positions. In every phase, active ranks run the full eager API sweep and check
+graph replay with both the original and updated routing.
+
+With an explicit single-node plan that starts on all planned GPUs, the initial
 workers discover the physical domain sizes by default. For a partial start,
-use `--ranks-per-domain` to specify the local GPUs per physical domain.
-The default is the number of local GPUs, capped at
-`--max-scaleup-ranks` when supplied. The runtime discovers actual peer connectivity.
+the default fixture places all planned ranks in one domain. Use
+`--ranks-per-domain` to specify a different width, or set
+`--max-scaleout-ranks` and `--max-scaleup-ranks` for a multi-node plan.
+The runtime discovers actual peer connectivity.
 
-For multi-node runs, give every launcher the same `--plan`, `--max-scaleout-ranks`
-and `--max-scaleup-ranks`. Omit `--master-ip` on the coordinator to start the
-Store. Supply its reachable address to each joining launcher. All launchers use
-the same `--master-port`, which defaults to 8361. Each launcher reserves
-`--num-processes` worker lifetimes in plan order, breaking ties by ascending
-world rank. Each worker starts when its rank joins and exits when it leaves.
-Launchers can request different worker counts. Concurrent launchers on the
-same node need separate visible GPUs.
+Omit `--master-ip` on the coordinator to start the Store. Give each joining
+launcher the coordinator's reachable address, the same `--master-port`
+(default 8361), and matching workload options. It reads the plan and join
+phase from the Store. Concurrent launchers on the same node need separate
+visible GPUs.
 
 For example, to grow back onto a different node, start two workers on A
 (the coordinator) and two on B. Let the plan shrink from

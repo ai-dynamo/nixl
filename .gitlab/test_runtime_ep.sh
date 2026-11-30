@@ -64,7 +64,7 @@ cd runtime/ep
 run_runtime_ep_test() {
     local port
     port=$(get_next_tcp_port)
-    timeout 600 "${EP_PYTHON}" tests/elastic/test_elastic_ep.py --master-port "${port}" --num-processes 4 "$@"
+    timeout 600 "${EP_PYTHON}" ../../.gitlab/launch_runtime_ep.py --master-port "${port}" "$@"
 }
 
 # All tests run on 1x4 (one NVLink domain, direct mode).
@@ -85,10 +85,10 @@ run_runtime_ep_test --plan '[[0,1],[0,1,2,3]]' --dtype fp8
 # TODO: once the test can split the node into 2 domains of 2 GPUs (2x2, hybrid mode), keep tests 1-2 and:
 #   3. Direct/hybrid topology coverage: 2x2, default plan
 #      [[0,1,2,3],[0,1],[0,1,2,3],[0,2],[0,1,2,3],[1,3],[0,1,2,3],[2,3],[0,1,2,3],[0],[0,1,2,3]]
-#   4. Late join domain, domain replacement, mode switch with the same number of GPUs and a 1-GPU phase:
-#      2x2, [[0,1],[0,1,2,3],[0,1],[2,3],[0,2],[3],[0,1]]
+#   4. Late join domain, mode switch with the same number of GPUs and a 1-GPU phase:
+#      2x2, [[0,1],[0,1,2,3],[2,3],[0,1,2,3],[1,3],[0,1],[1],[0,1]]
 #      --num-topk 6 --num-tokens 63 --num-experts 96
-#   5. Short hybrid NVFP4 expansion: 2x2, [[0,2],[0,1,2,3]] --dtype nvfp4 (replaces test 3)
-#   6. Short hybrid FP8 expansion: 2x2, [[0,2],[0,1,2,3]] --dtype fp8 (replaces test 4)
+#   5. Short hybrid NVFP4 expansion: 2x2, [[0,1],[0,1,2,3]] --dtype nvfp4 (replaces test 3)
+#   6. Short hybrid FP8 expansion: 2x2, [[0,1],[0,1,2,3]] --dtype fp8 (replaces test 4)
 
 echo "==== NIXL runtime/ep tests done ===="
