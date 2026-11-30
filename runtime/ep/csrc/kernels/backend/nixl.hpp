@@ -34,11 +34,11 @@ static void mutate_transport_or_abort(int world_rank, const char* operation, con
     try {
         func();
     } catch (const std::exception& e) {
-        NIXL_ERROR << "NIXL EP world rank " << world_rank << ": " << operation
+        NIXL_ERROR << "NIXL runtime ep world rank " << world_rank << ": " << operation
                    << " failed; recovery is unsupported; restart the process: " << e.what();
         std::abort();
     } catch (...) {
-        NIXL_ERROR << "NIXL EP world rank " << world_rank << ": " << operation
+        NIXL_ERROR << "NIXL runtime ep world rank " << world_rank << ": " << operation
                    << " failed; recovery is unsupported; restart the process";
         std::abort();
     }

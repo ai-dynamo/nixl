@@ -9,7 +9,8 @@ The host derives each phase's kernel mode from the active topology: direct when
 exactly one NVLink domain is active, hybrid when multiple domains are active.
 A plan scales membership up and down through lists of public world ranks; their
 discovered slots must form a product of NVLink domains and positions.
-Departing GPU processes exit and returning ranks start fresh processes.
+Workers can start before their first active phase. Departing processes exit and
+returning ranks start fresh processes.
 
 Each active rank checks eager dispatch/combine and retained CUDA-graph replay.
 The test also exercises buffer setup, peer connections, membership updates and
@@ -101,39 +102,26 @@ def process_placement(args, plan):
         raise ValueError(
             "Each phase must name a nonempty list of distinct nonnegative rank IDs"
         )
-    planned = sorted(set().union(*plan))
-    size = len(planned)
-    world = list(range(size))
+    world = sorted(set().union(*plan))
     if args.max_scaleout_ranks:
         max_so, max_su = args.max_scaleout_ranks, args.max_scaleup_ranks
-        if max_so <= 0 or max_su <= 0 or planned[-1] >= max_so * max_su:
+        if max_so <= 0 or max_su <= 0 or world[-1] >= max_so * max_su:
             raise ValueError(
                 "--max-scaleout-ranks and --max-scaleup-ranks must be positive "
                 "and cover every world rank in the plan"
             )
-    elif not args.ranks_per_domain and len(plan[0]) == size:
-        # All planned GPUs can participate in discovery. A padded domain stride
-        # can leave gaps between their public IDs; discovery verifies those IDs.
-        if args.max_scaleup_ranks:
-            world = planned
-        max_so, max_su = 0, 0
-    else:
-        max_su = args.max_scaleup_ranks or args.ranks_per_domain or size
-        width = args.ranks_per_domain or (max_su - args.position_offset)
-        world = fixture_ranks(size, width, max_su, args.position_offset)
-        max_so = world[-1] // max_su + 1
-    previous = set()
-    for i, phase in enumerate(plan):
-        active = set(phase)
-        joining = sorted(active - previous)
-        surviving = active & previous
-        lowest_free = [rank for rank in world if rank not in surviving][: len(joining)]
-        if joining != lowest_free:
-            raise ValueError(
-                f"Phase {i} requests new ranks {joining}; the lowest free rank IDs are {lowest_free}"
-            )
-        previous = active
-    return world, max_so, max_su
+        return world, max_so, max_su
+    if not args.ranks_per_domain and len(plan[0]) == len(world):
+        # All planned GPUs can participate in topology discovery.
+        return world, 0, 0
+    max_su = args.max_scaleup_ranks or args.ranks_per_domain or (world[-1] + 1)
+    offset = args.position_offset
+    width = args.ranks_per_domain or (max_su - offset)
+    if not 0 <= offset < offset + width <= max_su or any(
+        rank % max_su not in range(offset, offset + width) for rank in world
+    ):
+        raise ValueError("Plan ranks must fit within the configured domain positions")
+    return world, world[-1] // max_su + 1, max_su
 
 
 def discover_default_width(local_rank, args):
@@ -854,7 +842,7 @@ def run_perf(
     case: Case,
     phase_idx: int,
     phase: List[int],
-    mode: str,
+    phase_tag: str,
     args: argparse.Namespace,
     *,
     measure_events: bool = True,
@@ -866,7 +854,6 @@ def run_perf(
     One `PERF` line per active rank; eager dispatch includes its CPU synchronization and output allocation.
     """
     buffer = case.buffer
-    me = buffer.world_rank
     pc = PairCase(case, phase_idx, phase, args)
     pc.pair()
     torch.cuda.synchronize()
@@ -934,7 +921,7 @@ def run_perf(
                 record[name] = fields[name] = size / pair["avg_us"] / 1000
     so_extent, su_extent = case.extent(phase)
     print(
-        f"PERF tag={args.perf_tag} mode={mode} phase={phase_idx} live={len(phase)} bounds={so_extent}x{su_extent} rank={me} "
+        f"PERF tag={args.perf_tag} {phase_tag} live={len(phase)} bounds={so_extent}x{su_extent} "
         f"tokens={pc.num_tokens} "
         + " ".join(
             f"{name}={value:.1f}" if value is not None else f"{name}=N/A"
@@ -959,15 +946,15 @@ def write_results(path, config, plan, ranks):
             )
             output.write("\n")
         os.replace(temporary_path, path)
-    print(f"Results saved to {path}", flush=True)
+    print(f"[runtime ep] Results saved to {path}", flush=True)
 
 
 def print_profile(
-    buffer: runtime_ep.ElasticBuffer, phase_idx: int, execution: str
+    buffer: runtime_ep.ElasticBuffer, phase_tag: str, execution: str
 ) -> None:
     for name, bounds in summarize_profile(buffer.read_profile()).items():
         print(
-            f"PROFILE rank={buffer.world_rank} phase={phase_idx} execution={execution} stage={name} "
+            f"PROFILE {phase_tag} execution={execution} stage={name} "
             f'first_us={bounds["first_us"]:.3f} last_us={bounds["last_us"]:.3f} writers={bounds["writers"]}',
             flush=True,
         )
@@ -1218,10 +1205,10 @@ def expected_mode(
     return "direct" if one_domain else "hybrid"
 
 
-def run_api_cases(case: Case, phase_idx: int, phase: List[int]) -> None:
+def run_api_cases(case: Case, phase_idx: int, phase: List[int], phase_tag: str) -> None:
     buffer = case.buffer
     me = buffer.world_rank
-    tag = f"phase {phase_idx} rank {me} {buffer._get_mode()} API {case.dtype}"
+    tag = f"{phase_tag} API {case.dtype}"
     buffer.deterministic = True
     for repeat in range(2):
         run_eager(
@@ -1271,23 +1258,28 @@ def run_api_cases(case: Case, phase_idx: int, phase: List[int]) -> None:
 def run_checked_phase(case, phase_idx, phase, graph, perf_phases):
     args, buffer = case.args, case.buffer
     me, active_mode = buffer.world_rank, buffer._get_mode()
+    scaleout_mask, _ = buffer._get_topology_masks()
+    phase_tag = (
+        f'rank={me} phase={phase_idx} kernels="runtime ep" '
+        f"mode={active_mode} active_domains={scaleout_mask.bit_count()}"
+    )
     so_extent, su_extent = case.extent(phase)
-    tag = f"rank {me} {active_mode} phase {phase_idx} {phase} (extent {so_extent}x{su_extent})"
+    tag = f"{phase_tag} ranks={phase} (extent {so_extent}x{su_extent})"
     if args.profile:
         buffer.read_profile()  # Discard warm-up or prior-phase samples before this isolated pair.
     num_recv = run_eager(case, phase_idx, phase, tag)
     if args.profile:
-        print_profile(buffer, phase_idx, "eager")
+        print_profile(buffer, phase_tag, "eager")
     num_recv_graph = graph.replay_and_check(phase, tag)
     if args.profile:
-        print_profile(buffer, phase_idx, "graph")
+        print_profile(buffer, phase_tag, "graph")
     num_recv_rerouted = graph.replay_and_check(
         phase,
         tag,
         routing_phase_idx=GraphCase.REROUTE_ROUTING_PHASE + phase_idx,
     )
     if args.profile:
-        print_profile(buffer, phase_idx, "graph-rerouted")
+        print_profile(buffer, phase_tag, "graph-rerouted")
     # One line per phase from the lowest active rank (local rank 0 may sit the phase out)
     if me == min(phase):
         print(
@@ -1302,7 +1294,7 @@ def run_checked_phase(case, phase_idx, phase, graph, perf_phases):
             case,
             phase_idx,
             phase,
-            active_mode,
+            phase_tag,
             args,
             measure_events=measure_events,
             measure_kernels=measure_kernels,
@@ -1310,7 +1302,7 @@ def run_checked_phase(case, phase_idx, phase, graph, perf_phases):
         if measure_events or measure_kernels
         else None
     )
-    run_api_cases(case, phase_idx, phase)
+    run_api_cases(case, phase_idx, phase, phase_tag)
     return dict(
         phase=phase_idx,
         ranks=phase,
@@ -1366,10 +1358,10 @@ def run_worker(local_rank, world_rank, start_phase, plan, max_so, max_su, args):
         members = set(phase)
         joining = members - capture_phase_of.keys()
         capture_phase_of = {r: capture_phase_of.get(r, phase) for r in phase}
+        store.wait([f"phase/{phase_idx}/start"], timeout)
         if phase_idx < start_phase:
             continue
 
-        store.wait([f"phase/{phase_idx}/start"], timeout)
         barrier = phase_barrier(store, phase_idx, phase, world_rank, timeout)
         peers = sorted(members - {world_rank})
         if joining:
@@ -1430,7 +1422,7 @@ def add_common_arguments(parser: argparse.ArgumentParser) -> None:
         "--num-processes",
         type=int,
         default=4,
-        help="workers this invocation starts in one phase (one per visible GPU)",
+        help="workers to launch (assigned workers may start early; surplus workers exit)",
     )
     parser.add_argument(
         "--master-ip",
@@ -1572,7 +1564,7 @@ if __name__ == "__main__":
         parser.error("--max-scaleout-ranks requires an explicit --plan")
     if args.max_scaleout_ranks and (args.ranks_per_domain or args.position_offset):
         parser.error(
-            "The plan uses contiguous public IDs when both maxima are explicit; omit "
+            "The plan supplies public IDs when both maxima are explicit; omit "
             "--ranks-per-domain and --position-offset"
         )
     assert (

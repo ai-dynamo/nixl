@@ -90,9 +90,9 @@ static void cleanup(const char* what, const func_t& func) noexcept {
     try {
         func();
     } catch (const std::exception& e) {
-        NIXL_WARN << "NIXL EP cleanup (" << what << ") failed: " << e.what();
+        NIXL_WARN << "NIXL runtime ep cleanup (" << what << ") failed: " << e.what();
     } catch (...) {
-        NIXL_WARN << "NIXL EP cleanup (" << what << ") failed: unknown exception";
+        NIXL_WARN << "NIXL runtime ep cleanup (" << what << ") failed: unknown exception";
     }
 }
 
@@ -194,7 +194,7 @@ NIXLEPContext::NIXLEPContext(const std::string& agent_name, int world_rank, int 
             access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
             CUDA_DRIVER_CHECK(lazy_cuMemSetAccess(region.ptr, aligned, &access, 1));
         } else {
-            NIXL_WARN << "NIXL EP context (world rank " << world_rank << "): cuMemCreate(FABRIC) failed ("
+            NIXL_WARN << "NIXL runtime ep context (world rank " << world_rank << "): cuMemCreate(FABRIC) failed ("
                       << static_cast<int>(status) << "), falling back to cudaMalloc; "
                       << "NVLink peers on other hosts cannot map this region and are rejected at commit";
         }
@@ -254,7 +254,7 @@ NIXLEPContext::NIXLEPContext(const std::string& agent_name, int world_rank, int 
                                  .world_rank = world_rank, .num_channels = direct_only ? 0 : num_channels, .num_world_ranks = num_world_ranks};
     CUDA_RUNTIME_CHECK(cudaMemcpy(ctx_device.get(), &ctx_host, sizeof(NIXLDeviceContext), cudaMemcpyHostToDevice));
 
-    NIXL_DEBUG << "NIXL EP context created: agent " << agent_name << ", world rank " << world_rank << " of "
+    NIXL_DEBUG << "NIXL runtime ep context created: agent " << agent_name << ", world rank " << world_rank << " of "
                << num_world_ranks << " (" << max_num_scaleup_ranks << " per domain), " << ctx_host.num_channels
                << " channels, region " << region_base() << " (" << num_region_bytes << " bytes, "
                << (region.is_vmm ? "VMM with a fabric handle" : "cudaMalloc") << ")";
@@ -368,7 +368,7 @@ void NIXLEPContext::connect_ranks(const std::vector<int>& world_ranks, const std
         endpoint_connected.swap(previous_endpoints);
         known_agent_names.swap(previous_names);
         if (preparation_failed)
-            NIXL_ERROR << "NIXL EP: connection cancellation failed; the committed world may keep serving, but recreate the buffer before changing membership";
+            NIXL_ERROR << "NIXL runtime ep: connection cancellation failed; the committed world may keep serving, but recreate the buffer before changing membership";
         throw;
     }
 }
@@ -587,7 +587,7 @@ void NIXLEPContext::commit(const topology::EPTopology& next, cudaStream_t stream
         std::stringstream ss;
         for (int i = 0; i < num_world_ranks; ++ i) if (i == world_rank or connected[i])
             ss << i << (i == world_rank ? ":self" : not has_endpoint[i] ? ":no-endpoint" : p2p_ptrs_host[i] != nullptr ? ":p2p" : ":rdma") << " ";
-        NIXL_DEBUG << "NIXL EP context (world rank " << world_rank << ") committed views (nixlGetPtr), peers: " << ss.str();
+        NIXL_DEBUG << "NIXL runtime ep context (world rank " << world_rank << ") committed views (nixlGetPtr), peers: " << ss.str();
     }
 }
 

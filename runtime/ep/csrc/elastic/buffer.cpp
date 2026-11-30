@@ -47,7 +47,7 @@ buffer::buffer(int64_t num_buffer_bytes,
     max_num_scaleout_ranks(max_num_scaleout_ranks), max_num_scaleup_ranks(max_num_scaleup_ranks),
     num_experts_per_rank(num_experts_per_rank),
     num_launch_sms(num_launch_sms) {
-    NIXL_DEBUG << "Initializing EP elastic buffer with " << num_buffer_bytes << " bytes at world rank " << world_rank;
+    NIXL_DEBUG << "Initializing NIXL runtime ep buffer with " << num_buffer_bytes << " bytes at world rank " << world_rank;
 
     // Check buffer bytes alignment (2 MB)
     EP_HOST_ASSERT(num_buffer_bytes > 0 and num_buffer_bytes % kNumAlignmentBytes == 0);
@@ -129,7 +129,7 @@ buffer::~buffer() noexcept {
         destroy();
 
     if (not destroyed) {
-        NIXL_WARN << "`destroy()` is not called before NIXL EP elastic buffer destruction, which can leak resources.";
+        NIXL_WARN << "`destroy()` is not called before NIXL runtime ep buffer destruction, which can leak resources.";
     }
 }
 
@@ -239,6 +239,9 @@ void buffer::publish_topology(const topology::EPTopology& next, const at::cuda::
     CUDA_RUNTIME_CHECK(cudaMemcpyAsync(topology_tensor.data_ptr(), &topology_host, sizeof(topology::EPTopology),
                                        cudaMemcpyHostToDevice, stream));
     stream_wait(comm_stream, stream);
+    NIXL_INFO << "runtime ep topology: world_rank=" << nixl_context->world_rank
+              << " mode=" << (next.mode == topology::kModeDirect ? "direct" : "hybrid")
+              << " active_domains=" << next.num_active_scaleout_ranks();
 }
 
 int buffer::get_mode() const {
@@ -615,7 +618,7 @@ buffer::dispatch(const torch::Tensor& x,
     const int num_channels_per_sm = get_num_channels_per_sm(
         hidden, num_hidden_bytes, num_sf_packs, num_topk, max_num_ranks * num_experts_per_rank,
         max_num_ranks, num_smem_bytes, prefer_overlap_with_compute);
-    NIXL_DEBUG << "Elastic buffer uses " << num_channels_per_sm << " channels per SM";
+    NIXL_DEBUG << "NIXL runtime ep buffer uses " << num_channels_per_sm << " channels per SM";
     const int num_channels = num_launch_sms * num_channels_per_sm;
 
     // Retain forwarding capacity for graph mode changes only when multiple domains are possible.
@@ -745,7 +748,7 @@ buffer::dispatch(const torch::Tensor& x,
                 return ss.str();
             };
             if (ready) {
-                NIXL_DEBUG << get_buffer_info();
+                NIXL_DEBUG << "NIXL runtime ep: " << get_buffer_info();
                 break;
             }
 

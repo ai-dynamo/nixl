@@ -53,11 +53,11 @@ nvidia-smi topo -m || true
 
 # The native NIXL runtime/ep implementation is not merged yet: nothing to test.
 if [ ! -d runtime/ep/csrc ] && ! "${EP_PYTHON}" -c "import nixl.runtime.ep._C" 2>/dev/null; then
-    echo "SKIP: Native NIXL runtime/ep is not in this tree"
+    echo "SKIP: Native NIXL runtime ep is not in this tree"
     exit 0
 fi
 
-echo "==== Running NIXL runtime/ep tests ===="
+echo "==== Running NIXL runtime ep tests ===="
 cd runtime/ep
 
 # run_runtime_ep_test [args...]: test_elastic_ep.py on 4 GPUs, each run on a free port.
@@ -85,10 +85,10 @@ run_runtime_ep_test --plan '[[0,1],[0,1,2,3]]' --dtype fp8
 # TODO: once the test can split the node into 2 domains of 2 GPUs (2x2, hybrid mode), keep tests 1-2 and:
 #   3. Direct/hybrid topology coverage: 2x2, default plan
 #      [[0,1,2,3],[0,1],[0,1,2,3],[0,2],[0,1,2,3],[1,3],[0,1,2,3],[2,3],[0,1,2,3],[0],[0,1,2,3]]
-#   4. Late join domain, mode switch with the same number of GPUs and a 1-GPU phase:
-#      2x2, [[0,1],[0,1,2,3],[2,3],[0,1,2,3],[1,3],[0,1],[1],[0,1]]
+#   4. Late join domain, domain replacement, mode switch with the same number of GPUs and a 1-GPU phase:
+#      2x2, [[0,1],[0,1,2,3],[0,1],[2,3],[0,2],[3],[0,1]]
 #      --num-topk 6 --num-tokens 63 --num-experts 96
-#   5. Short hybrid NVFP4 expansion: 2x2, [[0,1],[0,1,2,3]] --dtype nvfp4 (replaces test 3)
-#   6. Short hybrid FP8 expansion: 2x2, [[0,1],[0,1,2,3]] --dtype fp8 (replaces test 4)
+#   5. Short hybrid NVFP4 expansion: 2x2, [[0,2],[0,1,2,3]] --dtype nvfp4 (replaces test 3)
+#   6. Short hybrid FP8 expansion: 2x2, [[0,2],[0,1,2,3]] --dtype fp8 (replaces test 4)
 
-echo "==== NIXL runtime/ep tests done ===="
+echo "==== NIXL runtime ep tests done ===="

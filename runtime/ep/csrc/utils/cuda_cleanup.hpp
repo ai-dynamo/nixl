@@ -13,7 +13,7 @@ inline void warn_cuda_cleanup(const char* operation, cudaError_t status) noexcep
     if (status != cudaSuccess) {
         // PyTorch's allocator checks this thread's last CUDA error when freeing tensors.
         (void)cudaGetLastError();
-        NIXL_WARN << "NIXL EP cleanup (" << operation << ") failed: " << cudaGetErrorString(status);
+        NIXL_WARN << "NIXL runtime ep cleanup (" << operation << ") failed: " << cudaGetErrorString(status);
     }
 }
 

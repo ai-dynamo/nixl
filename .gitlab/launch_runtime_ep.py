@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Launch each joining group of a single-node, four-GPU CI plan on its own GPUs."""
+"""Start the CI workers together and launch fresh processes for returning ranks."""
 
 import argparse
 import json
@@ -21,8 +21,14 @@ def main():
     parser.add_argument("--master-port", type=int, required=True)
     parser.add_argument("--plan")
     args, _ = parser.parse_known_args()
-    initial = json.loads(args.plan)[0] if args.plan else range(4)
+    initial = list(range(4))
+    if args.plan:
+        phases = json.loads(args.plan)
+        initial = list(
+            dict.fromkeys(rank for phase in phases for rank in sorted(phase))
+        )
     devices = os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2,3").split(",")
+    device_for_rank = dict(zip(sorted(initial), devices))
     launchers = []
 
     def launch(ranks, *extra):
@@ -34,7 +40,7 @@ def main():
             str(len(ranks)),
             *extra,
         ]
-        mask = ",".join(devices[rank] for rank in ranks)
+        mask = ",".join(device_for_rank[rank] for rank in ranks)
         launchers.append(
             subprocess.Popen(
                 command,
@@ -57,16 +63,18 @@ def main():
             return probe.connect_ex(("127.0.0.1", args.master_port)) == 0
 
     try:
-        launch(sorted(initial))
+        launch(initial)
         wait_until(listening)
         store = dist.TCPStore("127.0.0.1", args.master_port, is_master=False)
         wait_until(lambda: store.check(["test-plan"]))
         plan = json.loads(store.get("test-plan"))[0]
+        seen = set(plan[0])
         for i in range(1, len(plan)):
-            joining = sorted(set(plan[i]).difference(plan[i - 1]))
-            if joining:
+            returning = sorted(seen.intersection(plan[i]).difference(plan[i - 1]))
+            seen.update(plan[i])
+            if returning:
                 wait_until(lambda: store.check([f"phase/{i}/start"]))
-                launch(joining, "--master-ip", "127.0.0.1")
+                launch(returning, "--master-ip", "127.0.0.1")
         wait_until(lambda: all(proc.returncode is not None for proc in launchers))
     except BaseException:
         # Include the GPU workers if a launcher fails or the CI timeout expires.

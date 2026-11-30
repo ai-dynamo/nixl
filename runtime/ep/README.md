@@ -262,8 +262,9 @@ validated.
 ## Tests
 
 Run `tests/elastic/test_elastic_ep.py` from `runtime/ep` after installing the
-package. Each invocation starts `--num-processes` workers in one phase,
-one per visible GPU. Use `--help` for workload, format and timing options.
+package. Each invocation launches `--num-processes` workers once. Each assigned
+worker uses one visible GPU. Surplus workers exit without initializing a GPU.
+Use `--help` for workload, format and timing options.
 
 `tests/elastic/test_elastic_ep.py` accepts an inline JSON plan or a
 plan file through `--plan`. `--benchmark` times dispatch, combine and the pair.
@@ -273,19 +274,18 @@ not per-NIC bandwidth measurements. `--dtype` selects BF16, FP8 or NVFP4
 dispatch for checked and timed pairs, with matching buffer capacity.
 Payload values and scales are checked byte for byte; combine stays BF16.
 
-A GPU worker starts when its rank joins, serves through consecutive active
-phases and exits when it leaves. For a two-to-four expansion, launch two
-workers initially. When the coordinator announces expansion, start a second
-two-worker invocation. Ranks 0 and 1 keep their original processes and CUDA
-graphs. If ranks 2 and 3 leave and later return, start a fresh invocation for
-their return. CI issues these launches automatically.
+A worker may start before its rank first participates. For a two-to-four
+expansion, CI launches all four workers at startup. Ranks 0 and 1 run the
+first phase. Ranks 2 and 3 initialize and wait for expansion. A manual run
+can also supply those two workers later in a separate invocation.
 
-The coordinator waits for departing workers to exit before opening the next
-phase. Joining workers take the lowest free public rank IDs in the fixture.
-A plan may retain any active IDs, and each phase must request the IDs the new
-workers will receive. Each membership must form a product of domains and
-positions. In every phase, active ranks run the full eager API sweep and check
-graph replay with both the original and updated routing.
+The plan names the public rank IDs. Initial workers are assigned in order of
+first appearance, with ties broken by ascending ID. A worker exits when its
+rank leaves. If the plan adds that rank again, a fresh invocation supplies a
+new process. CI issues that invocation after the old process exits. Surviving
+workers retain their CUDA graphs. Each membership must form a product of
+domains and positions. In every phase, active ranks run the full eager API
+sweep and check graph replay with both the original and updated routing.
 
 With an explicit single-node plan that starts on all planned GPUs, the initial
 workers discover the physical domain sizes by default. For a partial start,
