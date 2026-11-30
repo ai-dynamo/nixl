@@ -60,6 +60,35 @@ public:
         return 0;
     }
 
+    /** Whether the queue can do I/O to a dma-buf, see registerDmabuf(). */
+    virtual bool
+    supportsDmabuf(void) const {
+        return false;
+    }
+
+    /** Attach the whole of @p dmabuf_fd to the device behind @p target_fd and map it for DMA.
+     * The resulting @p buf_index can only be used for I/O on that same open file. */
+    virtual nixl_status_t
+    registerDmabuf(int dmabuf_fd, int target_fd, uint32_t &buf_index) {
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
+
+    virtual void
+    unregisterDmabuf(uint32_t buf_index) {}
+
+    /** As enqueue(), with the memory given as an offset into a registered dma-buf. */
+    virtual nixl_status_t
+    enqueueDmabuf(int fd,
+                  uint32_t buf_index,
+                  uint64_t buf_offset,
+                  size_t len,
+                  off_t offset,
+                  bool read,
+                  nixlPosixIOQueueDoneCb clb,
+                  void *ctx) {
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
+
     static std::unique_ptr<nixlPosixIOQueue>
     instantiate(std::string_view io_queue_type, uint32_t ios_pool_size, uint32_t kernel_queue_size);
     static std::string_view
