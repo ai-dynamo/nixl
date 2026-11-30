@@ -60,7 +60,7 @@ if has_posix_plugin
             install: true)
         test('posix_uring_backend_test', nixl_posix_uring_app)
 
-        # Exits as skipped unless NIXL_POSIX_DMABUF_TEST_PATH names a target to overwrite.
+        # These exit as skipped unless NIXL_POSIX_DMABUF_TEST_PATH names a target to overwrite.
         if cpp.has_header('linux/udmabuf.h')
             nixl_posix_uring_dmabuf_app = executable(
                 'nixl_posix_uring_dmabuf_test', 'nixl_posix_uring_dmabuf_test.cpp',
@@ -70,6 +70,15 @@ if has_posix_plugin
                 link_args: ['-Wl,--export-dynamic'],
                 install: true)
             test('posix_uring_dmabuf_test', nixl_posix_uring_dmabuf_app)
+        endif
+
+        if rocm_dep.found()
+            nixl_posix_vram_dmabuf_app = executable(
+                'nixl_posix_vram_dmabuf_test', 'nixl_posix_vram_dmabuf_test.cpp',
+                dependencies: [nixl_dep, nixl_infra, absl_log_dep, rocm_dep],
+                include_directories: [nixl_inc_dirs, utils_inc_dirs],
+                install: true)
+            test('posix_vram_dmabuf_test', nixl_posix_vram_dmabuf_app)
         endif
     endif
 endif
