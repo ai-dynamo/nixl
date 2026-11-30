@@ -122,6 +122,8 @@ public:
     operator=(nixlSecDescList &&) = default;
 
 private:
+    friend class nixlRemoteSection;
+
     void
     addSortedDescs(std::vector<nixlSectionDesc> batch);
 
@@ -224,11 +226,6 @@ class nixlLocalSection : public nixlMemSection {
 class nixlRemoteSection : public nixlMemSection {
     private:
         std::string agentName;
-
-        nixl_status_t
-        addDescList(const nixl_reg_dlist_t &mem_elms,
-                    nixlBackendEngine *backend,
-                    const nixlSecDescList *existing);
 
     public:
         explicit nixlRemoteSection(std::string agent_name) noexcept;

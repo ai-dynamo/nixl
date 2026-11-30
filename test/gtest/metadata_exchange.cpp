@@ -485,6 +485,47 @@ TEST_F(MetadataExchangeTestFixture, LoadRemoteAfterSectionError) {
     ASSERT_EQ(dst.agent->invalidateRemoteMD(src.name), NIXL_SUCCESS);
 }
 
+TEST_F(MetadataExchangeTestFixture, RollBackMiddleAndTailAfterRejectedRefresh) {
+    initAgentsDefault();
+    auto &src = agents_[0];
+    auto &dst = agents_[1];
+    std::vector<nixlBlobDesc> sorted;
+    for (const auto &buf : src.buffers) {
+        sorted.push_back(buf.getBlobDesc());
+    }
+    ASSERT_GE(sorted.size(), 4U);
+    std::sort(sorted.begin(), sorted.end());
+
+    nixl_reg_dlist_t keep(DRAM_SEG), update(DRAM_SEG);
+    keep.addDesc(sorted[1]);
+    for (const auto i : {0, 2, 3}) {
+        update.addDesc(sorted[i]);
+    }
+    nixl_opt_args_t opts;
+    opts.includeConnInfo = true;
+    nixl_blob_t metadata;
+    std::string peer;
+    ASSERT_EQ(src.agent->getLocalPartialMD(keep, metadata, &opts), NIXL_SUCCESS);
+    ASSERT_EQ(dst.agent->loadRemoteMD(metadata, peer), NIXL_SUCCESS);
+    ASSERT_EQ(src.agent->getLocalPartialMD(update, metadata), NIXL_SUCCESS);
+    // Keep the first two real UCX keys; make the final descriptor overlap the appended key.
+    const auto last = sorted[3].nixlBasicDesc::serialize();
+    const auto pos = metadata.find(last);
+    ASSERT_NE(pos, std::string::npos);
+    metadata.replace(
+        pos, last.size(), nixlBasicDesc(sorted[2].addr + 1, sorted[2].len - 1, 0).serialize());
+    const LogIgnoreGuard overlap("remote descriptor overlaps existing descriptor");
+    const LogIgnoreGuard rejected("loadRemoteMD: error loading remote metadata for agent 'agent_0' "
+                                  "with status NIXL_ERR_NOT_ALLOWED");
+    EXPECT_EQ(dst.agent->loadRemoteMD(metadata, peer), NIXL_ERR_NOT_ALLOWED);
+    EXPECT_EQ(dst.agent->checkRemoteMD(src.name, keep.trim()), NIXL_SUCCESS);
+    for (const auto i : {0, 2}) {
+        nixl_xfer_dlist_t query(DRAM_SEG);
+        query.addDesc(sorted[i]);
+        EXPECT_EQ(dst.agent->checkRemoteMD(src.name, query), NIXL_ERR_NOT_FOUND);
+    }
+}
+
 TEST_F(MetadataExchangeTestFixture, RejectOverlappingRemoteDescriptor) {
     initAgentsDefault();
 
