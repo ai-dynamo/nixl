@@ -53,11 +53,6 @@ public:
            std::string_view value,
            condition_t condition = condition_t::DEFAULT) const;
 
-    // Set the RMA rails under the DEFAULT condition, keeping the rails of the GPU buffers whose
-    // NICs UCX assigns
-    void
-    modifyMaxRmaRails(unsigned rails) const;
-
     void
     validateTlsCudaSupport() const;
 

@@ -133,14 +133,6 @@ getValue(const nixl::ucx::config &config, std::string_view key) {
     return line.substr(line.find('=') + 1);
 }
 
-// MAX_RMA_RAILS after setting it as the UCX context does, with the UCX config read now
-[[nodiscard]] std::string
-modifyMaxRmaRails() {
-    const nixl::ucx::config config;
-    config.modifyMaxRmaRails(2);
-    return getValue(config, "MAX_RMA_RAILS");
-}
-
 // Add a line of a UCX configuration file. UCX reads its configuration files once per process, so
 // do it only in a child process.
 void
@@ -280,56 +272,4 @@ TEST_F(UcxConfigTest, ModifyAlwaysOverridesEnvValue) {
         config.modify("MAX_EAGER_RAILS", "2", condition_t::ALWAYS);
         EXPECT_EQ(getValue(config, "MAX_EAGER_RAILS"), "2");
     }
-}
-
-TEST_F(UcxConfigTest, ModifyMaxRmaRailsSetsDefaultValue) {
-    // Since openucx/ucx#12325 the UCX default is 1 rail, except for the GPU buffers whose NICs
-    // UCX assigns: these buffers get every lane of their NICs
-    const auto line = getDumpLine(nixl::ucx::config(), "MAX_RMA_RAILS");
-    std::string rails;
-    if (line == "# UCX_MAX_RMA_RAILS=1") {
-        rails = "2";
-    } else if (line == "# UCX_MAX_RMA_RAILS=default:1,assigned:auto") {
-        rails = "2,assigned:auto";
-    } else {
-        GTEST_SKIP() << "UCX_MAX_RMA_RAILS is set in a UCX configuration file: " << line;
-    }
-
-    EXPECT_EQ(modifyMaxRmaRails(), getPrintedValue("MAX_RMA_RAILS", rails));
-}
-
-TEST_F(UcxConfigTest, ModifyMaxRmaRailsKeepsEnvValue) {
-    for (const auto prefix : ucx_env_var_prefixes) {
-        for (const std::string value : {"1", "4"}) {
-            const auto var = std::string(prefix) + "MAX_RMA_RAILS";
-            SCOPED_TRACE(var + "=" + value);
-            gtest::ScopedEnv env;
-            env.addVar(var, value);
-            EXPECT_EQ(modifyMaxRmaRails(), getPrintedValue("MAX_RMA_RAILS", value));
-        }
-    }
-}
-
-TEST_F(UcxConfigDeathTest, ModifyMaxRmaRailsKeepsConfigFileValue) {
-    // As a platform section of ucx.conf sets 4 rails. A UCX version that dumps a value from a
-    // configuration file as a default one does not tell it from a default value, so then the
-    // value is modified
-    EXPECT_EXIT(
-        {
-            addConfigFileLine("UCX_MAX_RMA_RAILS=4");
-            const auto rails = getPrintedValue("MAX_RMA_RAILS", "4");
-            const nixl::ucx::config initial;
-            if (getValue(initial, "MAX_RMA_RAILS") != rails) {
-                std::cerr << "The UCX configuration file is not applied" << std::endl;
-                std::_Exit(1);
-            }
-
-            const bool reported = !getDumpLine(initial, "MAX_RMA_RAILS").starts_with("# ");
-            const auto expected = reported ? rails : getPrintedValue("MAX_RMA_RAILS", "2");
-            const auto value = modifyMaxRmaRails();
-            std::cerr << "MAX_RMA_RAILS=" << value << ", expected " << expected << std::endl;
-            std::_Exit((value == expected) ? 0 : 1);
-        },
-        ::testing::ExitedWithCode(0),
-        "");
 }

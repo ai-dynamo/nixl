@@ -575,9 +575,11 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
 
     config.modify("RNDV_THRESH", "inf");
 
+    // Since UCX 1.25 the default is "1,assigned:auto": keep the auto rails of the GPU buffers
+    // whose NICs UCX assigns
     // TODO: Stop setting MAX_RMA_RAILS in NIXL and change the UCX default instead, after a
     // performance evaluation
-    config.modifyMaxRmaRails(2);
+    config.modify("MAX_RMA_RAILS", (ucpVersion_ >= UCP_VERSION(1, 25)) ? "2,assigned:auto" : "2");
 
     config.modify("IB_PCI_RELAXED_ORDERING", "try");
     config.modify("CUDA_IPC_ENABLE_GET_ZCOPY", "on");

@@ -130,21 +130,6 @@ config::keptValue(std::string_view key, condition_t condition) const {
 }
 
 void
-config::modifyMaxRmaRails(unsigned rails) const {
-    auto value = std::to_string(rails);
-
-    // Since openucx/ucx#12325 the UCX default is "1,assigned:auto", dumped as
-    // "default:1,assigned:auto": 1 rail, except for the GPU buffers whose NICs UCX assigns,
-    // which get every lane of their NICs. Keep that exception.
-    const auto it = initialValues_.find("MAX_RMA_RAILS");
-    if ((it != initialValues_.end()) && it->second.value.starts_with("default:")) {
-        value += ",assigned:auto";
-    }
-
-    modify("MAX_RMA_RAILS", value);
-}
-
-void
 config::validateTlsCudaSupport() const {
     const auto tls = findUcxEnvVar("TLS");
     if (nixl::hwInfo::instance().numNvidiaGpus == 0 || !tls || tlsEnablesCudaSupport(tls->second)) {
