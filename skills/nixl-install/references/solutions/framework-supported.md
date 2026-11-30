@@ -11,7 +11,9 @@ observed layer. The
 shared checks run and what their evidence proves; this file defines the
 framework-supported expectation and fixes.
 
-1. **NIXL is unavailable or import fails:** use the
+1. ### NIXL is unavailable or import fails
+
+   Use the
    [Framework package check](#framework-package-check) and shared [Imported NIXL build](../shared/runtime-validation.md#imported-nixl-build). Add [Environment and native loading](../shared/runtime-validation.md#environment-and-native-loading)
    when the original exception names a native library. If the only evidence is
    a short framework error, inspect its original exception first. If that
@@ -22,17 +24,18 @@ framework-supported expectation and fixes.
    [The connector did not initialize although imports pass](#the-connector-did-not-initialize-although-imports-pass).
 2. ### PyTorch or CUDA fails without NIXL
 
-   use shared [PyTorch and CUDA without
+   Use shared [PyTorch and CUDA without
    NIXL](../shared/runtime-validation.md#pytorch-and-cuda-without-nixl) and stop at that layer.
-3. **A plugin, backend, or GPU-memory registration fails, or a crash or hang
-   names UCX:** use shared [Environment and native loading](../shared/runtime-validation.md#environment-and-native-loading) and [Backend and
+3. ### A plugin, backend, or GPU-memory registration fails, or a crash or hang names UCX
+
+   Use shared [Environment and native loading](../shared/runtime-validation.md#environment-and-native-loading) and [Backend and
    memory](../shared/runtime-validation.md#backend-and-memory). Also use the [Framework package check](#framework-package-check)
    when a loaded binding or UCX
    path comes from an unexpected `nixl_cu*` tree. Continue with [Conflicting
    UCX copies](../shared/runtime-validation.md#conflicting-ucx-copies) only when the evidence points to UCX.
 4. ### The connector did not initialize although imports pass
 
-   use shared
+   Use shared
    [Framework readiness](../shared/runtime-validation.md#framework-readiness). When the effective configuration does not enable
    NIXL, stop investigating. When the user expects NIXL, follow the remedy
    [The effective framework configuration does not enable expected NIXL, or the
@@ -65,7 +68,8 @@ package origins, image digest, and changed configuration values before making
 an authorized change. Do not copy a package recipe or compatibility matrix from
 another release.
 
-1. **The NIXL package set is missing or differs from the framework release.**
+1. ### The NIXL package set is missing or differs from the framework release
+
    Restore the package set declared by that release in the workload's
    interpreter, using its supported installation method or image. When that
    method installs NIXL wheels directly, confirm their declared dependencies
@@ -82,12 +86,15 @@ another release.
    redirect loading, use the remedy
    [A loader, plugin, or runtime configuration override redirects or breaks
    NIXL](#a-loader-plugin-or-runtime-configuration-override-redirects-or-breaks-nixl).
-2. **PyTorch or CUDA fails without NIXL.** Make no NIXL change. Attribute the
+2. ### Make no NIXL change for a PyTorch or CUDA failure
+
+   Attribute the
    failure to the observed runtime, container, or host layer. Driver, kernel,
    firmware, BIOS, and privileged host changes require their owner and explicit
    authorization.
-3. **The framework's expected NIXL build is incompatible with its Python,
-   PyTorch, or CUDA environment.** Use a combination supported by that
+3. ### The framework's expected NIXL build is incompatible with its Python, PyTorch, or CUDA environment
+
+   Use a combination supported by that
    framework release, normally its supported image. Determine published build
    coverage from release-matched package metadata and build records rather than
    a hard-coded matrix. If no compatible published build exists, report that
@@ -106,7 +113,9 @@ another release.
    need incompatible UCX installations with no removable override, use a
    framework-supported single-UCX image or report that no supported runtime fix
    exists.
-5. **A required plugin or native dependency is absent.** If the framework's
+5. ### A required plugin or native dependency is absent
+
+   If the framework's
    package should contain the plugin, restore that package. If the wheel
    intentionally excludes a userspace dependency, use the selected backend's
    release-matched requirements and add it to the image only with appropriate

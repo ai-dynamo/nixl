@@ -11,11 +11,9 @@ production workload only to add diagnostics. Read linked source and
 documentation from the deployed release or target ref when it differs from
 this repository.
 
-When runtime logs are needed, set `NIXL_LOG_LEVEL=INFO` before NIXL loads. The
-native [logger initialization](../../../../src/utils/common/nixl_log.cpp) reads
-the setting while the library loads and defaults to `WARN`; when the build or
-release emits them, build identity, UCX binding, and plugin `dlopen` failure
-details are logged at `INFO`.
+When runtime logs are needed, set `NIXL_LOG_LEVEL=INFO` before NIXL loads; see
+the [Logging Guide](../../../../fern/docs/pages/user-guide/logging.md). Check
+the deployed release's source for message availability and severity.
 
 ## Imported NIXL build
 

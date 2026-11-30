@@ -81,24 +81,34 @@ and [environment-variable reference](../../../../fern/docs/pages/resources/envir
    Follow the canonical
    [AWS EFA setup](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/efa-start.html)
    rather than copying package instructions from this file.
-3. **NIXL cannot create LIBFABRIC.** Use a compatible NIXL artifact with
+3. ### NIXL cannot create LIBFABRIC
+
+   Use a compatible NIXL artifact with
    LIBFABRIC support and satisfy its runtime dependencies. Follow the matching
    NIXL backend, plugin, and build documentation linked above rather than
    inferring build or loading behavior here.
-4. **LIBFABRIC initializes the wrong provider.** Follow the installed
+4. ### LIBFABRIC initializes the wrong provider
+
+   Follow the installed
    libfabric documentation to diagnose and configure provider selection.
    Consult the installed `fi_efa` manual; use the
    [upstream EFA provider page](https://ofiwg.github.io/libfabric/main/man/fi_efa.7.html)
    only as a fallback because it describes rolling source.
-5. **The integration selects another NIXL backend.** Select LIBFABRIC through
+5. ### The integration selects another NIXL backend
+
+   Select LIBFABRIC through
    the installed integration's supported interface on every peer. If that
    release cannot select it, treat this as an integration limitation instead
    of patching integration source as an installation fix.
-6. **Memory registration fails.** Identify the exact memory type and runtime,
+6. ### Memory registration fails
+
+   Identify the exact memory type and runtime,
    then follow the matching installed NIXL, libfabric-provider, and runtime
    documentation. Do not infer requirements from another memory type or
    runtime.
-7. **An isolated test passes but the deployment does not.** Reproduce with the
+7. ### An isolated test passes but the deployment does not
+
+   Reproduce with the
    real peers, memory type, library paths, and integration configuration, then
    correct the differing layer.
 

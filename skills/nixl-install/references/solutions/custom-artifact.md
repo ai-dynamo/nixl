@@ -135,11 +135,13 @@ failure:
 ## Fix
 
 Apply only the remedy supported by the failing check. Record the original
-package set and image digest before an authorized change. Commit local NIXL
-patches before building so the resulting artifact identifies the source.
+package set and image digest before an authorized change. Record the source ref
+and any local changes before building so artifact provenance is explicit.
 Never patch framework source or bypass its NIXL version check.
 
-1. **A published set fits.** Skip the build and continue with
+1. ### A published set fits
+
+   Skip the build and continue with
    [Install and integrate the chosen set](#install-and-integrate-the-chosen-set).
 2. ### A custom wheel set is required or the build is wrong
 
@@ -198,7 +200,9 @@ Never patch framework source or bypass its NIXL version check.
    framework image by digest and deploy it by digest after authorization. For a
    non-container framework deployment, install into the exact environment
    identified during investigation and preserve its previous state.
-5. **Another NIXL tree or UCX installation supplies native code.** Confirm the
+5. ### Another NIXL tree or UCX installation supplies native code
+
+   Confirm the
    competing path in a disposable process, then remove its plugin and loader
    path entries together. Ask before removing an explicitly configured
    deployment override. For a UCX conflict, align the chosen set with the one
@@ -209,7 +213,9 @@ Never patch framework source or bypass its NIXL version check.
    the binding with its
    [UCX binding check](../../../../contrib/check_ucx_binding.py). Do not base a
    framework image on NIXL's development container.
-6. **A required plugin or userspace dependency is absent.** If the plugin was
+6. ### A required plugin or userspace dependency is absent
+
+   If the plugin was
    skipped during the build, follow the two remedies
    [A custom wheel set is required or the build is wrong](#a-custom-wheel-set-is-required-or-the-build-is-wrong) and
    [The candidate set is incomplete or inconsistent](#the-candidate-set-is-incomplete-or-inconsistent). If the plugin is present
@@ -217,11 +223,15 @@ Never patch framework source or bypass its NIXL version check.
    release-matched backend dependency to the target environment or image with
    authorization. Treat host drivers and privileged OS packages as host
    changes.
-7. **PyTorch or CUDA fails without NIXL.** Make no NIXL change. Attribute the
+7. ### PyTorch or CUDA fails without NIXL
+
+   Make no NIXL change. Attribute the
    failure to the observed runtime, container, or host layer. Driver, kernel,
    firmware, BIOS, and privileged host changes require their owner and explicit
    authorization.
-8. **The framework rejects the chosen build.** Use a framework release that
+8. ### The framework rejects the chosen build
+
+   Use a framework release that
    supports it when available and authorized. Otherwise report that the
    combination requires a framework change and offer the framework's supported
    NIXL. Do not claim the chosen build can be made compatible through package

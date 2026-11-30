@@ -9,9 +9,8 @@ outcome line:
 2. Routing is unresolved: `**Outcome:** Routing incomplete — missing: <fact or
    choice>.`
 
-When the request asks for investigation, evidence, or limitations, optionally
-add at most one `**Evidence:**` line and one `**Limitation:**` line. Omit every
-other section.
+Optionally add at most one `**Evidence:**` line for a decisive routing
+observation and one `**Limitation:**` line for missing evidence or scope.
 
 ## Selected use cases
 
