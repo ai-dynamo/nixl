@@ -21,6 +21,9 @@ if enabled_plugins.get('UCX')
     endif
 endif
 
+if 'NVCOMP' in static_plugins
+    error('NVCOMP does not support -Dstatic_plugins=NVCOMP')
+endif
 if enabled_plugins.get('NVCOMP')
     subdir('nvcomp')
 endif
