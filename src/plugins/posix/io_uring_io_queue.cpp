@@ -16,13 +16,20 @@
  */
 
 #include "io_queue.h"
+#include "io_uring_dmabuf.h"
 #include "common/nixl_log.h"
 #include <liburing.h>
 #include <absl/strings/str_format.h>
 #include <cerrno>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #define MAX_IO_SUBMIT_BATCH_SIZE 64
 #define MAX_IO_CHECK_COMPLETED_BATCH_SIZE 64
+
+// Size of the registered buffer table, i.e. how many (dma-buf, file) pairs can be mapped
+// at a time. The table is sparse, a slot costs nothing until it is used.
+#define DMABUF_TABLE_SIZE 1024
 
 enum class nixlPosixIoUringCQEKind {
     IO,
@@ -61,7 +68,8 @@ struct nixlPosixIoUringIO : public nixlPosixIoUringCQEData {
     }
 
     int fd;
-    void *buf_;
+    void *buf_; // an offset into the registered buffer if buf_index_ >= 0
+    int buf_index_ = -1;
     size_t len_;
     off_t offset_;
     size_t completed_ = 0;
@@ -97,6 +105,25 @@ public:
     poll(void) override;
     virtual unsigned
     cancel(void *ctx, nixlPosixIOQueueCancelDoneCb clb) override;
+
+    virtual bool
+    supportsDmabuf(void) const override {
+        return dmabuf_supported_;
+    }
+
+    virtual nixl_status_t
+    registerDmabuf(int dmabuf_fd, int target_fd, uint32_t &buf_index) override;
+    virtual void
+    unregisterDmabuf(uint32_t buf_index) override;
+    virtual nixl_status_t
+    enqueueDmabuf(int fd,
+                  uint32_t buf_index,
+                  uint64_t buf_offset,
+                  size_t len,
+                  off_t offset,
+                  bool read,
+                  nixlPosixIOQueueDoneCb clb,
+                  void *ctx) override;
     virtual ~nixlPosixIOQueueUring() override;
 
 protected:
@@ -106,6 +133,19 @@ protected:
 private:
     nixl_status_t
     driveSubmissions(void);
+    nixl_status_t
+    enqueueIO(int fd,
+              void *buf,
+              int buf_index,
+              size_t len,
+              off_t offset,
+              bool read,
+              nixlPosixIOQueueDoneCb clb,
+              void *ctx);
+    int
+    registerBufferTable(void);
+    int
+    updateBufferSlot(uint32_t buf_index, const nixlIoUringRegbufDesc &desc);
     void
     failQueuedIOs(void *ctx);
     void
@@ -123,6 +163,9 @@ private:
 
     struct io_uring uring; // The io_uring instance for async I/O operations
     bool terminal_error_ = false;
+    bool dmabuf_supported_ = false;
+    bool buf_table_registered_ = false;
+    std::vector<uint32_t> free_buf_slots_;
     std::list<nixlPosixIoUringIO *> cancels_to_submit_;
     std::vector<nixlPosixIoUringCancel> cancels_;
 };
@@ -140,6 +183,7 @@ nixlPosixIOQueueUring::nixlPosixIOQueueUring(uint32_t ios_pool_size, uint32_t ke
         throw std::runtime_error(
             absl::StrFormat("Failed to initialize io_uring instance: %s", nixl_strerror(-ret)));
     }
+    dmabuf_supported_ = params.features & NIXL_IORING_FEAT_REGBUF_TYPES;
 }
 
 // Prepare pending cancellation SQEs before normal I/O SQEs, without submitting them.
@@ -167,7 +211,23 @@ nixlPosixIOQueueUring::prepareSQEs(void) {
         } else {
             nixlPosixIoUringIO *io = ios_to_submit_.front();
             ios_to_submit_.pop_front();
-            if (io->read_) {
+            if (io->buf_index_ >= 0) {
+                if (io->read_) {
+                    io_uring_prep_read_fixed(sqe,
+                                             io->fd,
+                                             io->currentBuf(),
+                                             io->remaining(),
+                                             io->currentOffset(),
+                                             io->buf_index_);
+                } else {
+                    io_uring_prep_write_fixed(sqe,
+                                              io->fd,
+                                              io->currentBuf(),
+                                              io->remaining(),
+                                              io->currentOffset(),
+                                              io->buf_index_);
+                }
+            } else if (io->read_) {
                 io_uring_prep_read(
                     sqe, io->fd, io->currentBuf(), io->remaining(), io->currentOffset());
             } else {
@@ -341,7 +401,37 @@ nixlPosixIOQueueUring::enqueue(int fd,
                                nixlPosixIOQueueDoneCb clb,
                                void *ctx) {
     NIXL_ASSERT(buf != nullptr);
+    return enqueueIO(fd, buf, -1, len, offset, read, clb, ctx);
+}
 
+nixl_status_t
+nixlPosixIOQueueUring::enqueueDmabuf(int fd,
+                                     uint32_t buf_index,
+                                     uint64_t buf_offset,
+                                     size_t len,
+                                     off_t offset,
+                                     bool read,
+                                     nixlPosixIOQueueDoneCb clb,
+                                     void *ctx) {
+    return enqueueIO(fd,
+                     reinterpret_cast<void *>(buf_offset),
+                     static_cast<int>(buf_index),
+                     len,
+                     offset,
+                     read,
+                     clb,
+                     ctx);
+}
+
+nixl_status_t
+nixlPosixIOQueueUring::enqueueIO(int fd,
+                                 void *buf,
+                                 int buf_index,
+                                 size_t len,
+                                 off_t offset,
+                                 bool read,
+                                 nixlPosixIOQueueDoneCb clb,
+                                 void *ctx) {
     if (free_ios_.empty()) {
         NIXL_ERROR << "No more free blocks available";
         return NIXL_ERR_NOT_ALLOWED;
@@ -351,6 +441,7 @@ nixlPosixIOQueueUring::enqueue(int fd,
     free_ios_.pop_front();
     io->fd = fd;
     io->buf_ = buf;
+    io->buf_index_ = buf_index;
     io->len_ = len;
     io->offset_ = offset;
     io->completed_ = 0;
@@ -405,6 +496,102 @@ nixlPosixIOQueueUring::cancel(void *ctx, nixlPosixIOQueueCancelDoneCb clb) {
         driveSubmissions();
     }
     return cancels_requested;
+}
+
+int
+nixlPosixIOQueueUring::registerBufferTable(void) {
+    nixlIoUringRsrcRegister reg = {};
+    reg.nr = DMABUF_TABLE_SIZE;
+    reg.flags = NIXL_IORING_RSRC_REGISTER_SPARSE;
+
+    if (syscall(__NR_io_uring_register,
+                uring.ring_fd,
+                NIXL_IORING_REGISTER_BUFFERS2,
+                &reg,
+                sizeof(reg)) < 0) {
+        return -errno;
+    }
+
+    free_buf_slots_.reserve(DMABUF_TABLE_SIZE);
+    for (uint32_t i = DMABUF_TABLE_SIZE; i > 0; i--) {
+        free_buf_slots_.push_back(i - 1);
+    }
+    buf_table_registered_ = true;
+    return 0;
+}
+
+int
+nixlPosixIOQueueUring::updateBufferSlot(uint32_t buf_index, const nixlIoUringRegbufDesc &desc) {
+    nixlIoUringRsrcUpdate2 up = {};
+    up.offset = buf_index;
+    up.flags = NIXL_IORING_RSRC_UPDATE_EXTENDED;
+    up.data = reinterpret_cast<uintptr_t>(&desc);
+    up.nr = 1;
+
+    long ret = syscall(__NR_io_uring_register,
+                       uring.ring_fd,
+                       NIXL_IORING_REGISTER_BUFFERS_UPDATE,
+                       &up,
+                       sizeof(up));
+    if (ret < 0) {
+        return -errno;
+    }
+    return ret == 1 ? 0 : -EINVAL;
+}
+
+nixl_status_t
+nixlPosixIOQueueUring::registerDmabuf(int dmabuf_fd, int target_fd, uint32_t &buf_index) {
+    if (!dmabuf_supported_) {
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
+
+    if (!buf_table_registered_) {
+        int ret = registerBufferTable();
+        if (ret < 0) {
+            NIXL_ERROR << "Failed to register an io_uring buffer table: " << nixl_strerror(-ret);
+            return NIXL_ERR_BACKEND;
+        }
+    }
+
+    if (free_buf_slots_.empty()) {
+        return NIXL_ERR_NOT_ALLOWED;
+    }
+
+    nixlIoUringRegbufDesc desc = {};
+    desc.type = NIXL_IO_REGBUF_TYPE_DMABUF;
+    desc.dmabuf_fd = dmabuf_fd;
+    desc.target_fd = target_fd;
+
+    const uint32_t slot = free_buf_slots_.back();
+    int ret = updateBufferSlot(slot, desc);
+    if (ret == -EOPNOTSUPP) {
+        NIXL_ERROR << "The file does not support I/O to a dma-buf, or the dma-buf does not "
+                      "support being mapped for it";
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
+    if (ret < 0) {
+        NIXL_ERROR << "Failed to register a dma-buf with io_uring: " << nixl_strerror(-ret);
+        return NIXL_ERR_BACKEND;
+    }
+
+    free_buf_slots_.pop_back();
+    buf_index = slot;
+    return NIXL_SUCCESS;
+}
+
+// I/O that is in flight holds its own reference on the buffer, which stays mapped until it
+// completes.
+void
+nixlPosixIOQueueUring::unregisterDmabuf(uint32_t buf_index) {
+    nixlIoUringRegbufDesc desc = {};
+    desc.type = NIXL_IO_REGBUF_TYPE_EMPTY;
+
+    int ret = updateBufferSlot(buf_index, desc);
+    if (ret < 0) {
+        NIXL_ERROR << "Failed to unregister a dma-buf from io_uring: " << nixl_strerror(-ret);
+        return;
+    }
+    free_buf_slots_.push_back(buf_index);
 }
 
 nixlPosixIOQueueUring::~nixlPosixIOQueueUring() {
