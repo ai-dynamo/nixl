@@ -71,9 +71,10 @@ private:
     [[nodiscard]] static dumped_values_t
     dumpValues(const ucp_config_t &config);
 
-    // The variable name and value that modify() keeps under the condition, if any
+    // The variable name and value that modify() keeps under DEFAULT: the key set in the
+    // environment or in a UCX configuration file, if any
     [[nodiscard]] std::optional<std::pair<std::string, std::string>>
-    keptValue(std::string_view key, condition_t condition) const;
+    keptValue(std::string_view key) const;
 
     const std::unique_ptr<ucp_config_t, void (*)(ucp_config_t *)> config_{readUcpConfig(),
                                                                           &ucp_config_release};

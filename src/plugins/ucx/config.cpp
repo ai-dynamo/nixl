@@ -87,9 +87,11 @@ namespace nixl::ucx {
 
 void
 config::modify(std::string_view key, std::string_view value, condition_t condition) const {
-    if (const auto kept = keptValue(key, condition)) {
-        NIXL_DEBUG << "UCX config already set: " << kept->first << "=" << kept->second;
-        return;
+    if (condition == condition_t::DEFAULT) {
+        if (const auto kept = keptValue(key)) {
+            NIXL_DEBUG << "UCX config already set: " << kept->first << "=" << kept->second;
+            return;
+        }
     }
 
     std::string key_str(key);
@@ -104,11 +106,7 @@ config::modify(std::string_view key, std::string_view value, condition_t conditi
 }
 
 std::optional<std::pair<std::string, std::string>>
-config::keptValue(std::string_view key, condition_t condition) const {
-    if (condition == condition_t::ALWAYS) {
-        return std::nullopt;
-    }
-
+config::keptValue(std::string_view key) const {
     // The UCX config dump shows a NIXL_UCX_<key> value as a default one, so check the
     // environment first
     if (auto env_var = findUcxEnvVar(key)) {
