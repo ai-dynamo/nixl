@@ -491,7 +491,9 @@ class nixl_agent:
 
         return self.agent.queryMem(reg_descs, self.backends[backend])
 
-    def make_connection(self, remote_agent: str, backends: list[str] = []):
+    def make_connection(
+        self, remote_agent: Union[str, bytes], backends: list[str] = []
+    ):
         """Proactively establish a connection with a remote agent,
         which will reduce the time spent in the first transfer between the two agents.
         NIXL will establish the connection for all the backends that talk to that remote
@@ -510,7 +512,7 @@ class nixl_agent:
 
     def prep_xfer_dlist(
         self,
-        agent_name: str,
+        agent_name: Union[str, bytes],
         xfer_list,
         mem_type: Optional[str] = None,
         backends: list[str] = [],
@@ -637,7 +639,7 @@ class nixl_agent:
         operation: str,
         local_descs: nixlBind.nixlXferDList,
         remote_descs: nixlBind.nixlXferDList,
-        remote_agent: str,
+        remote_agent: Union[str, bytes],
         notif_msg: bytes = b"",
         backends: list[str] = [],
     ) -> nixl_xfer_handle:
@@ -874,7 +876,7 @@ class nixl_agent:
         Will only remove the notification that is found.
 
         Args:
-            remote_agent_name: Text name or the name returned by add_remote_agent.
+            remote_agent_name: Text name or UTF-8 bytes returned by add_remote_agent.
             lookup_tag: A tag to match against available messages in the notification map.
                 The tag Can be the same as the entire expected message.
             backends: Optional list of backend names to limit which backends are checked for notifications.
@@ -909,7 +911,10 @@ class nixl_agent:
         return found
 
     def send_notif(
-        self, remote_agent_name: str, notif_msg: bytes, backend: Optional[str] = None
+        self,
+        remote_agent_name: Union[str, bytes],
+        notif_msg: bytes,
+        backend: Optional[str] = None,
     ):
         """Send a standalone notification to a remote agent, not bound to a transfer.
 
@@ -967,7 +972,7 @@ class nixl_agent:
         agent_name = self.agent.loadRemoteMD(metadata)
         return agent_name
 
-    def remove_remote_agent(self, agent: str) -> bool:
+    def remove_remote_agent(self, agent: Union[str, bytes]) -> bool:
         """Remove a remote agent. After this call, current agent cannot initiate
         transfers towards the remote agent specified in the call anymore.
         This call will also result in a disconnect between the two agents.
@@ -1030,7 +1035,7 @@ class nixl_agent:
 
     def fetch_remote_metadata(
         self,
-        remote_agent: str,
+        remote_agent: Union[str, bytes],
         ip_addr: str = "",
         port: int = DEFAULT_COMM_PORT,
         label: str = "",
@@ -1055,7 +1060,7 @@ class nixl_agent:
         self.agent.invalidateLocalMD(ip_addr, port)
 
     def check_remote_metadata(
-        self, agent: str, descs: nixlBind.nixlXferDList = None
+        self, agent: Union[str, bytes], descs: nixlBind.nixlXferDList = None
     ) -> bool:
         """Check if the remote metadata for a specific agent is available.
         When partial metadata methods are used, the descriptor list in question can be specified.
