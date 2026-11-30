@@ -21,22 +21,34 @@ nvcomp_frame_test = executable('nvcomp_frame_test',
 test('nvcomp_frame', nvcomp_frame_test)
 
 if is_variable('nvcomp_codec_dep')
+    nvcomp_cuda_fault_wrappers = [
+        '-Xlinker=--wrap=cudaEventRecord',
+        '-Xlinker=--wrap=cudaEventQuery',
+        '-Xlinker=--wrap=cudaStreamQuery',
+        '-Xlinker=--wrap=cudaEventSynchronize',
+        '-Xlinker=--wrap=cudaStreamSynchronize',
+        '-Xlinker=--wrap=cudaGetDevice',
+    ]
     nvcomp_encode_test = executable('nvcomp_encode_test',
         ['nvcomp_encode_test.cpp', 'nvcomp_cuda_faults.cpp', '../main.cpp'],
         include_directories: nixl_inc_dirs,
         dependencies: [nvcomp_codec_dep, gtest_dep],
         link_language: 'cuda',
         build_rpath: nvcomp_lib_dir,
-        link_args: [
+        link_args: nvcomp_cuda_fault_wrappers + [
             '-Xlinker=--wrap=cudaLaunchCooperativeKernel',
             '-Xlinker=--wrap=cudaFreeHost',
-            '-Xlinker=--wrap=cudaEventRecord',
-            '-Xlinker=--wrap=cudaEventQuery',
-            '-Xlinker=--wrap=cudaStreamQuery',
-            '-Xlinker=--wrap=cudaEventSynchronize',
-            '-Xlinker=--wrap=cudaStreamSynchronize',
-            '-Xlinker=--wrap=cudaGetDevice',
         ],
     )
     test('nvcomp_encode', nvcomp_encode_test, timeout: 120)
+
+    nvcomp_decode_test = executable('nvcomp_decode_test',
+        ['nvcomp_decode_test.cpp', 'nvcomp_cuda_faults.cpp', '../main.cpp'],
+        include_directories: nixl_inc_dirs,
+        dependencies: [nvcomp_codec_dep, gtest_dep],
+        link_language: 'cuda',
+        build_rpath: nvcomp_lib_dir,
+        link_args: nvcomp_cuda_fault_wrappers,
+    )
+    test('nvcomp_decode', nvcomp_decode_test, timeout: 120)
 endif

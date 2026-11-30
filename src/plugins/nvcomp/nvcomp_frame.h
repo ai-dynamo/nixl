@@ -27,6 +27,7 @@
 namespace nixl::nvcomp {
 
 constexpr size_t chunk_bytes = size_t{64} << 10;
+constexpr size_t max_compressed_chunk_bytes = chunk_bytes * 3 / 2;
 constexpr size_t max_plain_bytes = size_t{64} << 30;
 constexpr size_t frame_alignment = 16;
 constexpr uint32_t frame_magic = 0x564e584e; // NXNV
