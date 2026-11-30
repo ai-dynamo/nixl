@@ -41,6 +41,10 @@ if is_variable('daos_backend_interface')
     unit_test_deps += [daos_unit_test_dep]
 endif
 
+if enabled_plugins.get('NVCOMP')
+    subdir('nvcomp')
+endif
+
 subdir('agent')
 unit_test_deps += [agent_unit_test_dep]
 
