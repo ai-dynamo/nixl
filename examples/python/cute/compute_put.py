@@ -245,13 +245,12 @@ def main():
         compiled(*tensors, local, remote, cutlass.Int64(sequence), cu_stream)
         # Validation/reuse boundary only; no CPU involvement inside the kernel.
         stream.synchronize()
+        if rank == 0 and status.count_nonzero().item():
+            raise RuntimeError(
+                f"sequence {sequence}: transfer status {status.tolist()}"
+            )
         dist.barrier()  # Read the final counter and guards after sender completion.
-        if rank == 0:
-            if status.count_nonzero().item():
-                raise RuntimeError(
-                    f"sequence {sequence}: transfer status {status.tolist()}"
-                )
-        else:
+        if rank == 1:
             torch.testing.assert_close(observed, expected, rtol=0, atol=0)
             counter = ready.tolist()
             if counter != [0, sequence * 7]:
