@@ -411,7 +411,7 @@ RUN if [ -z "$TORCH_CUDA_INDEX" ]; then \
 RUN uv pip install --upgrade 'setuptools>=80.9.0'
 
 ARG UCX_REPO="https://github.com/openucx/ucx.git"
-ARG UCX_REF="v1.23.x"
+ARG UCX_REF="221bb2a2f70539f9e51bca4a5bff1d88249e2bca"
 ARG UCX_SONAME_SUFFIX=""
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig cd /usr/local/src && \
      git clone "$UCX_REPO" ucx && \
