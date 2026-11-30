@@ -198,6 +198,12 @@ public:
     codec &
     operator=(const codec &) = delete;
 
+    static std::array<ansRequirements, data_types.size()>
+    queryRequirements();
+
+    int
+    device() const;
+
     nixl_status_t
     prepare(const std::byte *src,
             size_t plain_bytes,

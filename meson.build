@@ -641,6 +641,9 @@ static_plugins = []
 # Check for static plugins, then set compiler flags to enable
 if get_option('static_plugins') != ''
     static_plugins = get_option('static_plugins').split(',')
+    if 'NVCOMP' in static_plugins
+        error('NVCOMP does not support -Dstatic_plugins=NVCOMP')
+    endif
     foreach p : static_plugins
         flagname = '-DSTATIC_PLUGIN_' + p
         add_project_arguments(flagname, language: 'cpp')
