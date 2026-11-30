@@ -512,7 +512,7 @@ class nixl_agent:
 
     def prep_xfer_dlist(
         self,
-        agent_name: Union[str, bytes],
+        agent_name: str,
         xfer_list,
         mem_type: Optional[str] = None,
         backends: list[str] = [],
