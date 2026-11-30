@@ -317,6 +317,30 @@ makeSglParam(const ucp_dt_remote_sgl_t &remote, const size_t count) noexcept {
 
 } // namespace
 
+template<nixl_xfer_op_t Op>
+nixl_status_t
+nixlUcxEp::post(const void *buffer,
+                const size_t count,
+                const uint64_t raddr,
+                const ucp_rkey_h rkey,
+                const ucp_request_param_t &param,
+                nixlUcxReq &req) {
+    req = nullptr;
+
+    const nixl_status_t status = checkTxState();
+    if (status != NIXL_SUCCESS) [[unlikely]] {
+        return status;
+    }
+
+    if constexpr (Op == NIXL_READ) {
+        // ucp_get_nbx() takes a non-const buffer pointer, but never modifies an SGL descriptor.
+        return completeRequest(
+            ucp_get_nbx(eph_, const_cast<void *>(buffer), count, raddr, rkey, &param), req);
+    } else {
+        return completeRequest(ucp_put_nbx(eph_, buffer, count, raddr, rkey, &param), req);
+    }
+}
+
 nixl_status_t
 nixlUcxEp::read(uint64_t raddr,
                 const nixl::ucx::rkey &rkey,
@@ -324,13 +348,7 @@ nixlUcxEp::read(uint64_t raddr,
                 nixlUcxMem &mem,
                 size_t size,
                 nixlUcxReq &req) {
-    const nixl_status_t status = checkTxState();
-    if (status != NIXL_SUCCESS) [[unlikely]] {
-        return status;
-    }
-
-    const ucp_request_param_t param = makeContigParam(mem.memh);
-    return completeRequest(ucp_get_nbx(eph_, laddr, size, raddr, rkey.get(), &param), req);
+    return post<NIXL_READ>(laddr, size, raddr, rkey.get(), makeContigParam(mem.memh), req);
 }
 
 nixl_status_t
@@ -340,13 +358,7 @@ nixlUcxEp::write(void *laddr,
                  const nixl::ucx::rkey &rkey,
                  size_t size,
                  nixlUcxReq &req) {
-    const nixl_status_t status = checkTxState();
-    if (status != NIXL_SUCCESS) [[unlikely]] {
-        return status;
-    }
-
-    const ucp_request_param_t param = makeContigParam(mem.memh);
-    return completeRequest(ucp_put_nbx(eph_, laddr, size, raddr, rkey.get(), &param), req);
+    return post<NIXL_WRITE>(laddr, size, raddr, rkey.get(), makeContigParam(mem.memh), req);
 }
 
 nixl_status_t
@@ -416,21 +428,11 @@ nixlUcxEp::readSgl(const ucp_dt_local_sgl_t &local,
                    const ucp_dt_remote_sgl_t &remote,
                    const size_t count,
                    nixlUcxReq &req) {
-    req = nullptr;
-
-    const nixl_status_t status = checkTxState();
-    if (status != NIXL_SUCCESS) [[unlikely]] {
-        return status;
-    }
-
-    const ucp_request_param_t param = makeSglParam(remote, count);
-    // ucp_get_nbx() takes a non-const buffer pointer, but never modifies the SGL descriptor.
-    return completeRequest(ucp_get_nbx(eph_,
-                                       const_cast<ucp_dt_local_sgl_t *>(&local),
-                                       count,
-                                       UCP_REMOTE_ADDR_INVALID,
-                                       UCP_RKEY_INVALID,
-                                       &param),
+    return post<NIXL_READ>(&local,
+                           count,
+                           UCP_REMOTE_ADDR_INVALID,
+                           UCP_RKEY_INVALID,
+                           makeSglParam(remote, count),
                            req);
 }
 
@@ -439,16 +441,12 @@ nixlUcxEp::writeSgl(const ucp_dt_local_sgl_t &local,
                     const ucp_dt_remote_sgl_t &remote,
                     const size_t count,
                     nixlUcxReq &req) {
-    req = nullptr;
-
-    const nixl_status_t status = checkTxState();
-    if (status != NIXL_SUCCESS) [[unlikely]] {
-        return status;
-    }
-
-    const ucp_request_param_t param = makeSglParam(remote, count);
-    return completeRequest(
-        ucp_put_nbx(eph_, &local, count, UCP_REMOTE_ADDR_INVALID, UCP_RKEY_INVALID, &param), req);
+    return post<NIXL_WRITE>(&local,
+                            count,
+                            UCP_REMOTE_ADDR_INVALID,
+                            UCP_RKEY_INVALID,
+                            makeSglParam(remote, count),
+                            req);
 }
 #endif
 

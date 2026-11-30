@@ -70,6 +70,15 @@ private:
     static void
     sendAmCallback(void *request, ucs_status_t status, void *user_data);
 
+    template<nixl_xfer_op_t Op>
+    [[nodiscard]] nixl_status_t
+    post(const void *buffer,
+         size_t count,
+         uint64_t raddr,
+         ucp_rkey_h rkey,
+         const ucp_request_param_t &param,
+         nixlUcxReq &req);
+
 public:
     void
     err_cb(ucp_ep_h ucp_ep, ucs_status_t status);
