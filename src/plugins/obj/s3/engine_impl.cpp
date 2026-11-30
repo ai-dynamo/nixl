@@ -68,20 +68,22 @@ public:
         // Requests write into caller-owned buffers, so the transfer is not done (and the
         // buffers are not safe to reuse) until every request has completed. Consume completed
         // futures, remember the first failure, and report it only once nothing is pending.
-        bool has_pending = false;
-        auto it = statusFutures_.begin();
-        while (it != statusFutures_.end()) {
-            if (it->wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-                const auto current_status = it->get();
+        auto pending_end = statusFutures_.begin();
+        for (auto &future : statusFutures_) {
+            if (future.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                const auto current_status = future.get();
                 if (firstError_ == NIXL_SUCCESS) {
                     firstError_ = current_status;
                 }
-                it = statusFutures_.erase(it);
             } else {
-                ++it;
-                has_pending = true;
+                if (&*pending_end != &future) {
+                    *pending_end = std::move(future);
+                }
+                ++pending_end;
             }
         }
+        statusFutures_.erase(pending_end, statusFutures_.end());
+        const bool has_pending = !statusFutures_.empty();
         // Reset so a prepared request that is posted again starts clean.
         return has_pending ? NIXL_IN_PROG : std::exchange(firstError_, NIXL_SUCCESS);
     }
