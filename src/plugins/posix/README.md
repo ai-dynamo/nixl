@@ -29,6 +29,36 @@ Optionally POSIX plugin can also use liburing.
 `"<modes>:<path>"` string in `metaInfo` (path-mode, backend owns the
 open/close); see [`src/utils/file/README.md`](../../utils/file/README.md#path-mode-file-registration).
 
+## GPU memory (`VRAM_SEG`) with io_uring and dma-buf
+
+With `params["uring_dmabuf"] = "true"` the backend also takes `VRAM_SEG`: GPU memory is
+exported as a dma-buf and registered with io_uring, and the storage device then does DMA
+straight to and from the GPU memory, with no copy through host memory. The parameter selects
+the io_uring queue, so `use_uring` does not have to be set as well.
+
+Requirements:
+
+- A build with ROCm (`-Drocm_path=<prefix>`). The memory has to come from the ROCm runtime,
+  for instance `hipMalloc`, and is exported with `hsa_amd_portable_export_dmabuf`.
+- Linux 7.4 or later, which added dma-buf backed registered buffers to io_uring. Creating
+  the backend fails on an older kernel.
+- Files opened with `O_DIRECT`: the `direct` flag in path-mode, or an fd opened with it in
+  fd-mode. Offsets and lengths have to be aligned as `O_DIRECT` asks for.
+- A file whose storage supports I/O to a dma-buf. In Linux 7.4 that is an NVMe block device
+  that is neither a multipath nor a stacked device. Creating the transfer request fails
+  with `NIXL_ERR_NOT_SUPPORTED` for anything else.
+
+The kernel maps a dma-buf for one file at a time, so the backend maps each pair of a
+registered memory region and a registered file when a transfer request first uses it, in
+`createXferReq`, and keeps the mapping until one of the two is deregistered. The mapping
+covers the whole dma-buf, which is the GPU allocation the region is part of and can be
+larger than the region; Linux 7.4 limits it to 4 GiB. At most 1024 pairs are mapped at a
+time, and pairs that no transfer request uses are unmapped to make room.
+
+Whether the I/O is peer-to-peer is up to the GPU driver. If the storage device cannot reach
+the GPU memory, because of how the two are connected for example, the driver can move the
+memory to system memory when it is mapped, and I/O still works.
+
 ## Dependencies
 To enable Linux AIO support, you need to install the libaio package:
 
