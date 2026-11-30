@@ -66,6 +66,9 @@ __wrap_cudaStreamQuery(cudaStream_t stream) {
 
 extern "C" cudaError_t
 __wrap_cudaEventSynchronize(cudaEvent_t event) {
+    if (auto *entered = std::exchange(cuda_faults.eventSyncEntered, nullptr)) {
+        entered->set_value();
+    }
     return std::exchange(cuda_faults.eventSync, false) ? cudaErrorInvalidValue :
                                                          __real_cudaEventSynchronize(event);
 }

@@ -97,6 +97,40 @@ namespace {
         return device;
     }
 
+    nvcompBatchedANSCompressOpts_t
+    compressOptions(const dataTypeInfo &type) {
+        nvcompBatchedANSCompressOpts_t options{};
+        options.type = nvcomp_rANS;
+        options.data_type = type.type;
+        options.states_per_lane = 1;
+        options.histogram_reduction_log2 = 4;
+        return options;
+    }
+
+    nvcompAlignmentRequirements_t
+    compressionAlignments(nvcompBatchedANSCompressOpts_t options) {
+        nvcompAlignmentRequirements_t alignments{};
+        requireNvcomp(nvcompBatchedANSCompressGetRequiredAlignments(options, &alignments),
+                      "query ANS encode alignments");
+        return alignments;
+    }
+
+    nvcompAlignmentRequirements_t
+    decompressionAlignments() {
+        nvcompAlignmentRequirements_t alignments{};
+        requireNvcomp(nvcompBatchedANSDecompressGetRequiredAlignments(decode_options, &alignments),
+                      "query ANS decode alignments");
+        return alignments;
+    }
+
+    ansRequirements
+    externalRequirements(const dataTypeInfo &type,
+                         const nvcompAlignmentRequirements_t &encode,
+                         const nvcompAlignmentRequirements_t &decode) {
+        return {std::max({frame_alignment, encode.input, decode.output}),
+                std::max({type.elementBytes, encode.input, decode.output})};
+    }
+
     class cudaDeviceScope {
     public:
         explicit cudaDeviceScope(int device) : device_(device) {
@@ -224,9 +258,7 @@ codec::codec(cudaStream_t stream, size_t word_limit)
     requireCuda(getScanScratchSize(max_chunks, stream_, scanBytes_), "size ANS offset scan");
     scratchBytes_ = scanBytes_;
 
-    requireNvcomp(
-        nvcompBatchedANSDecompressGetRequiredAlignments(decode_options, &decodeAlignments_),
-        "query ANS decode alignments");
+    decodeAlignments_ = decompressionAlignments();
     if (decodeAlignments_.input > frame_alignment || decodeAlignments_.temp > temp_alignment) {
         throw std::runtime_error("NVCOMP: ANS decode alignment exceeds frame or scratch alignment");
     }
@@ -238,21 +270,14 @@ codec::codec(cudaStream_t stream, size_t word_limit)
     scratchBytes_ = std::max(scratchBytes_, decode_temp_bytes);
     for (size_t i = 0; i < layouts_.size(); ++i) {
         auto &layout = layouts_[i];
-        layout.options.type = nvcomp_rANS;
-        layout.options.data_type = data_types[i].type;
-        layout.options.states_per_lane = 1;
-        layout.options.histogram_reduction_log2 = 4;
-
-        nvcompAlignmentRequirements_t alignments{};
-        requireNvcomp(nvcompBatchedANSCompressGetRequiredAlignments(layout.options, &alignments),
-                      "query ANS encode alignments");
+        const auto &type = data_types[i];
+        layout.options = compressOptions(type);
+        const auto alignments = compressionAlignments(layout.options);
         if (alignments.output > frame_alignment || alignments.temp > temp_alignment) {
             throw std::runtime_error(
                 "NVCOMP: ANS alignment exceeds the frame or scratch alignment");
         }
-        layout.requirements = {
-            std::max({frame_alignment, alignments.input, decodeAlignments_.output}),
-            std::max({data_types[i].elementBytes, alignments.input, decodeAlignments_.output})};
+        layout.requirements = externalRequirements(type, alignments, decodeAlignments_);
 
         size_t max_output = 0;
         requireNvcomp(
@@ -321,6 +346,23 @@ codec::releaseEncodeResult(uint64_t *result) {
         }
     }
     cudaOk(cudaFreeHost(result), "free ANS phase result");
+}
+
+std::array<ansRequirements, data_types.size()>
+codec::queryRequirements() {
+    const auto decode = decompressionAlignments();
+    std::array<ansRequirements, data_types.size()> requirements{};
+    for (size_t i = 0; i < requirements.size(); ++i) {
+        const auto &type = data_types[i];
+        requirements[i] =
+            externalRequirements(type, compressionAlignments(compressOptions(type)), decode);
+    }
+    return requirements;
+}
+
+int
+codec::device() const {
+    return device_;
 }
 
 nixl_status_t

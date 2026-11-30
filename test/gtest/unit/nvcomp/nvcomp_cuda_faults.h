@@ -19,6 +19,7 @@
 #define NIXL_TEST_GTEST_UNIT_NVCOMP_CUDA_FAULTS_H
 
 #include <cstddef>
+#include <future>
 #include <cuda_runtime.h>
 
 namespace nixl::nvcomp::test {
@@ -28,6 +29,7 @@ struct cudaFaults {
     cudaError_t eventQuery = cudaSuccess;
     cudaError_t streamQuery = cudaSuccess;
     bool eventSync = false;
+    std::promise<void> *eventSyncEntered = nullptr;
     bool streamSync = false;
     cudaError_t deviceSelection = cudaSuccess;
     size_t streamSyncCalls = 0;
