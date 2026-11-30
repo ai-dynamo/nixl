@@ -18,6 +18,7 @@
 #include "nvcomp_codec.h"
 
 #include <algorithm>
+#include <bit>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -29,10 +30,19 @@ namespace nixl::nvcomp {
 namespace {
     constexpr size_t max_chunks = chunkCount(max_plain_bytes);
     constexpr size_t temp_alignment = 256;
-    constexpr size_t status_offset =
+    constexpr size_t actual_sizes_offset =
         max_chunks * (sizeof(const void *) + sizeof(void *) + sizeof(size_t));
+    constexpr size_t status_offset = actual_sizes_offset + max_chunks * sizeof(size_t);
     constexpr size_t failure_offset = status_offset + max_chunks * sizeof(nvcompStatus_t);
-    constexpr size_t temp_offset = alignUp(failure_offset + sizeof(unsigned int), temp_alignment);
+    constexpr size_t verification_offset = failure_offset + sizeof(unsigned int);
+    constexpr size_t temp_offset =
+        alignUp(verification_offset + verification_words * sizeof(unsigned int), temp_alignment);
+
+    const auto decode_options = [] {
+        auto options = nvcompBatchedANSDecompressDefaultOpts;
+        options.skip_validate = 0;
+        return options;
+    }();
 
     void
     requireCuda(cudaError_t status, const char *operation) {
@@ -200,16 +210,32 @@ completionFence::drain(cudaStream_t stream, int device, const char *operation) c
     }
 }
 
-encoder::encoder(cudaStream_t stream) : stream_(stream), device_(streamDevice(stream)) {
+codec::codec(cudaStream_t stream, size_t word_limit)
+    : stream_(stream),
+      device_(streamDevice(stream)) {
+    if (word_limit == 0 || word_limit > verification_words) {
+        throw std::invalid_argument("NVCOMP: invalid verification table limit");
+    }
+    for (size_t i = 0; i < word_limit; ++i) {
+        freeWords_[i / bitsPerWord] |= uint64_t{1} << (i % bitsPerWord);
+    }
     const cudaDeviceScope device_scope(device_);
     requireCuda(device_scope.status(), "select CUDA stream device");
     requireCuda(getScanScratchSize(max_chunks, stream_, scanBytes_), "size ANS offset scan");
     scratchBytes_ = scanBytes_;
 
-    nvcompAlignmentRequirements_t decode_alignments{};
-    requireNvcomp(nvcompBatchedANSDecompressGetRequiredAlignments(
-                      nvcompBatchedANSDecompressDefaultOpts, &decode_alignments),
-                  "query ANS decode alignments");
+    requireNvcomp(
+        nvcompBatchedANSDecompressGetRequiredAlignments(decode_options, &decodeAlignments_),
+        "query ANS decode alignments");
+    if (decodeAlignments_.input > frame_alignment || decodeAlignments_.temp > temp_alignment) {
+        throw std::runtime_error("NVCOMP: ANS decode alignment exceeds frame or scratch alignment");
+    }
+    size_t decode_temp_bytes = 0;
+    requireNvcomp(
+        nvcompBatchedANSDecompressGetTempSize(
+            max_chunks, chunk_bytes, decode_options, &decode_temp_bytes, max_plain_bytes, stream_),
+        "size ANS decode scratch");
+    scratchBytes_ = std::max(scratchBytes_, decode_temp_bytes);
     for (size_t i = 0; i < layouts_.size(); ++i) {
         auto &layout = layouts_[i];
         layout.options.type = nvcomp_rANS;
@@ -220,20 +246,19 @@ encoder::encoder(cudaStream_t stream) : stream_(stream), device_(streamDevice(st
         nvcompAlignmentRequirements_t alignments{};
         requireNvcomp(nvcompBatchedANSCompressGetRequiredAlignments(layout.options, &alignments),
                       "query ANS encode alignments");
-        if (alignments.output > frame_alignment || decode_alignments.input > frame_alignment ||
-            alignments.temp > temp_alignment) {
+        if (alignments.output > frame_alignment || alignments.temp > temp_alignment) {
             throw std::runtime_error(
                 "NVCOMP: ANS alignment exceeds the frame or scratch alignment");
         }
         layout.requirements = {
-            std::max({frame_alignment, alignments.input, decode_alignments.output}),
-            std::max({data_types[i].elementBytes, alignments.input, decode_alignments.output})};
+            std::max({frame_alignment, alignments.input, decodeAlignments_.output}),
+            std::max({data_types[i].elementBytes, alignments.input, decodeAlignments_.output})};
 
         size_t max_output = 0;
         requireNvcomp(
             nvcompBatchedANSCompressGetMaxOutputChunkSize(chunk_bytes, layout.options, &max_output),
             "query ANS output bound");
-        if (max_output > chunk_bytes * 3 / 2) {
+        if (max_output > max_compressed_chunk_bytes) {
             throw std::runtime_error("NVCOMP: ANS chunk bound exceeds the two-phase split ratio");
         }
         layout.stride = alignUp(std::max(max_output, chunk_bytes), frame_alignment);
@@ -248,13 +273,21 @@ encoder::encoder(cudaStream_t stream) : stream_(stream), device_(streamDevice(st
         scratchBytes_ = std::max(scratchBytes_, temp_bytes);
     }
 
-    requireCuda(cudaMalloc(&scratch_, temp_offset + scratchBytes_), "allocate ANS workspace");
+    requireCuda(cudaMallocHost(&hostResults_, word_limit * sizeof(*hostResults_)),
+                "allocate ANS decode results");
+    const auto status = cudaMalloc(&scratch_, temp_offset + scratchBytes_);
+    if (status != cudaSuccess) {
+        cudaOk(cudaFreeHost(hostResults_), "free ANS decode results");
+        requireCuda(status, "allocate ANS workspace");
+    }
+    deviceResults_ = reinterpret_cast<unsigned int *>(scratch_ + verification_offset);
 }
 
-encoder::~encoder() {
+codec::~codec() {
     const cudaDeviceScope device_scope(device_);
     cudaOk(device_scope.status(), "select CUDA stream device for workspace destruction");
     cudaOk(cudaFree(scratch_), "free ANS workspace");
+    cudaOk(cudaFreeHost(hostResults_), "free ANS decode results");
     for (auto *result : idleEncodeResults_) {
         if (result) {
             cudaOk(cudaFreeHost(result), "free ANS phase result");
@@ -263,7 +296,7 @@ encoder::~encoder() {
 }
 
 uint64_t *
-encoder::acquireEncodeResult() {
+codec::acquireEncodeResult() {
     {
         const std::lock_guard lock(mutex_);
         for (auto &result : idleEncodeResults_) {
@@ -278,7 +311,7 @@ encoder::acquireEncodeResult() {
 }
 
 void
-encoder::releaseEncodeResult(uint64_t *result) {
+codec::releaseEncodeResult(uint64_t *result) {
     {
         const std::lock_guard lock(mutex_);
         const auto slot = std::ranges::find(idleEncodeResults_, nullptr);
@@ -291,12 +324,12 @@ encoder::releaseEncodeResult(uint64_t *result) {
 }
 
 nixl_status_t
-encoder::prepare(const std::byte *src,
-                 size_t plain_bytes,
-                 std::byte *dst,
-                 size_t capacity,
-                 nvcompType_t type,
-                 std::unique_ptr<encodeRequest> &request) {
+codec::prepare(const std::byte *src,
+               size_t plain_bytes,
+               std::byte *dst,
+               size_t capacity,
+               nvcompType_t type,
+               std::unique_ptr<encodeRequest> &request) {
     const auto info = std::ranges::find(data_types, type, &dataTypeInfo::type);
     if (info == data_types.end() || !src || !dst || plain_bytes == 0 ||
         plain_bytes > max_plain_bytes || capacity == 0) {
@@ -321,10 +354,10 @@ encoder::prepare(const std::byte *src,
 }
 
 bool
-encoder::enqueueCompress(const std::byte *src,
-                         size_t plain_bytes,
-                         std::byte *dst,
-                         const ansLayout &layout) {
+codec::enqueueCompress(const std::byte *src,
+                       size_t plain_bytes,
+                       std::byte *dst,
+                       const ansLayout &layout) {
     const size_t chunks = chunkCount(plain_bytes);
     auto **inputs = reinterpret_cast<const void **>(scratch_);
     auto **outputs = reinterpret_cast<void **>(scratch_ + max_chunks * sizeof(const void *));
@@ -376,7 +409,7 @@ encoder::enqueueCompress(const std::byte *src,
                   "pack ANS phase");
 }
 
-encodeRequest::encodeRequest(encoder &codec,
+encodeRequest::encodeRequest(codec &codec,
                              const std::byte *src,
                              size_t plain_bytes,
                              std::byte *dst,
@@ -514,6 +547,354 @@ encodeRequest::finish(nixl_status_t status) {
 size_t
 encodeRequest::encodedBytes() const {
     return encodedBytes_;
+}
+
+nixl_status_t
+codec::prepareDecode(std::span<const decodePair> pairs,
+                     nvcompType_t type,
+                     std::unique_ptr<decodeRequest> &request) {
+    const auto info = std::ranges::find(data_types, type, &dataTypeInfo::type);
+    if (info == data_types.end() || pairs.empty()) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
+    const auto index = static_cast<size_t>(info - data_types.begin());
+    const auto requirements = layouts_[index].requirements;
+    for (const auto &pair : pairs) {
+        if (!pair.source || !pair.destination || pair.bytes == 0 ||
+            pair.bytes % requirements.granularity != 0 ||
+            reinterpret_cast<uintptr_t>(pair.source) % requirements.alignment != 0 ||
+            reinterpret_cast<uintptr_t>(pair.destination) % requirements.alignment != 0 ||
+            overlaps(pair.source, pair.bytes, pair.destination, pair.bytes)) {
+            return NIXL_ERR_INVALID_PARAM;
+        }
+    }
+
+    try {
+        const cudaDeviceScope device_scope(device_);
+        requireCuda(device_scope.status(), "select CUDA stream device for decode preparation");
+        auto prepared = std::unique_ptr<decodeRequest>(new decodeRequest(*this, pairs));
+        for (auto &pair : prepared->pairs_) {
+            requireCuda(cudaEventCreateWithFlags(&pair.event, cudaEventDisableTiming),
+                        "create ANS decode completion event");
+        }
+        request = std::move(prepared);
+    }
+    catch (const std::exception &error) {
+        NIXL_ERROR << "NVCOMP: " << error.what();
+        return NIXL_ERR_BACKEND;
+    }
+    return NIXL_SUCCESS;
+}
+
+std::optional<size_t>
+codec::reserveWord() {
+    const std::lock_guard lock(mutex_);
+    for (size_t i = 0; i < freeWords_.size(); ++i) {
+        auto &free = freeWords_[i];
+        if (free != 0) {
+            const auto bit = std::countr_zero(free);
+            free &= free - 1;
+            return i * bitsPerWord + bit;
+        }
+    }
+    return std::nullopt;
+}
+
+void
+codec::releaseWord(size_t word) {
+    const std::lock_guard lock(mutex_);
+    freeWords_[word / bitsPerWord] |= uint64_t{1} << (word % bitsPerWord);
+}
+
+bool
+codec::enqueueDecompress(const std::byte *tables,
+                         std::byte *dst,
+                         const phaseHeader &header,
+                         size_t word) {
+    const size_t chunks = header.numChunks;
+    const auto *offsets = reinterpret_cast<const size_t *>(tables);
+    const auto *sizes = offsets + chunks;
+    const auto *payload = reinterpret_cast<const std::byte *>(sizes + chunks);
+    auto **inputs = reinterpret_cast<const void **>(scratch_);
+    auto **outputs = reinterpret_cast<void **>(scratch_ + max_chunks * sizeof(const void *));
+    auto *expected_sizes = reinterpret_cast<size_t *>(outputs + max_chunks);
+    auto *actual_sizes = reinterpret_cast<size_t *>(scratch_ + actual_sizes_offset);
+    auto *statuses = reinterpret_cast<nvcompStatus_t *>(scratch_ + status_offset);
+
+    if (!cudaOk(prepareDecompression(payload,
+                                     offsets,
+                                     dst,
+                                     header.originalSize,
+                                     chunks,
+                                     inputs,
+                                     outputs,
+                                     expected_sizes,
+                                     statuses,
+                                     stream_),
+                "initialize ANS decode phase")) {
+        return false;
+    }
+    const auto status = nvcompBatchedANSDecompressAsync(inputs,
+                                                        sizes,
+                                                        expected_sizes,
+                                                        actual_sizes,
+                                                        chunks,
+                                                        scratch_ + temp_offset,
+                                                        scratchBytes_,
+                                                        outputs,
+                                                        decode_options,
+                                                        statuses,
+                                                        stream_);
+    if (status != nvcompSuccess) {
+        NIXL_ERROR << "NVCOMP: ANS decompression submission failed with status " << status;
+        return false;
+    }
+    return cudaOk(
+               verifyDecompression(
+                   actual_sizes, expected_sizes, statuses, chunks, deviceResults_ + word, stream_),
+               "verify decoded ANS chunks") &&
+        cudaOk(cudaMemcpyAsync(&hostResults_[word].status,
+                               deviceResults_ + word,
+                               sizeof(hostResults_[word].status),
+                               cudaMemcpyDeviceToHost,
+                               stream_),
+               "copy ANS verification result");
+}
+
+decodeRequest::decodeRequest(codec &owner, std::span<const decodePair> pairs) : codec_(owner) {
+    pairs_.reserve(pairs.size());
+    for (const auto &pair : pairs) {
+        pairState state{};
+        state.buffers = pair;
+        pairs_.push_back(state);
+    }
+}
+
+decodeRequest::~decodeRequest() {
+    for (auto &pair : pairs_) {
+        if (pair.word) {
+            pair.completion.drain(codec_.stream_, codec_.device_, "READ");
+            codec_.releaseWord(*pair.word);
+        }
+    }
+    const cudaDeviceScope device_scope(codec_.device_);
+    cudaOk(device_scope.status(), "select CUDA device for decode event destruction");
+    for (const auto &pair : pairs_) {
+        if (pair.event) {
+            cudaOk(cudaEventDestroy(pair.event), "destroy ANS decode event");
+        }
+    }
+}
+
+nixl_status_t
+decodeRequest::post() {
+    if (status_ == NIXL_IN_PROG) {
+        return NIXL_ERR_REPOST_ACTIVE;
+    }
+    nextPair_ = 0;
+    completed_ = 0;
+    deviceError_ = false;
+    for (auto &pair : pairs_) {
+        pair.sourceOffset = 0;
+        pair.destOffset = 0;
+        pair.result = NIXL_IN_PROG;
+    }
+
+    const cudaDeviceScope device_scope(codec_.device_);
+    if (!cudaOk(device_scope.status(), "select CUDA device for ANS decode")) {
+        status_ = NIXL_ERR_BACKEND;
+        return status_;
+    }
+    startPending();
+    status_ = nextPair_ == 0 ? NIXL_ERR_NOT_ALLOWED : NIXL_IN_PROG;
+    return status_;
+}
+
+nixl_status_t
+decodeRequest::poll() {
+    if (status_ != NIXL_IN_PROG) {
+        return status_;
+    }
+
+    const cudaDeviceScope device_scope(codec_.device_);
+    if (!deviceError_ && !cudaOk(device_scope.status(), "select CUDA device for decode progress")) {
+        deviceError_ = true;
+        // Unstarted pairs have no outstanding accesses. Retire them now and let
+        // each started pair keep its buffers and word until its fence succeeds.
+        for (size_t i = nextPair_; i < pairs_.size(); ++i) {
+            pairs_[i].result = NIXL_ERR_BACKEND;
+        }
+        completed_ += pairs_.size() - nextPair_;
+    }
+    for (size_t i = 0; i < nextPair_; ++i) {
+        if (pairs_[i].word) {
+            advance(pairs_[i]);
+        }
+    }
+    if (!deviceError_) {
+        startPending();
+    }
+    if (completed_ == pairs_.size()) {
+        const auto failed = std::find_if(pairs_.begin(), pairs_.end(), [](const pairState &pair) {
+            return pair.result != NIXL_SUCCESS;
+        });
+        status_ = failed == pairs_.end() ? NIXL_SUCCESS : failed->result;
+    }
+    return status_;
+}
+
+nixl_status_t
+decodeRequest::pairStatus(size_t index) const {
+    const auto result = pairs_.at(index).result;
+    return result == NIXL_IN_PROG && status_ != NIXL_IN_PROG ? status_ : result;
+}
+
+void
+decodeRequest::startPending() {
+    while (nextPair_ < pairs_.size()) {
+        const auto word = codec_.reserveWord();
+        if (!word) {
+            return;
+        }
+        auto &pair = pairs_[nextPair_++];
+        pair.word = word;
+        readHeader(pair);
+    }
+}
+
+void
+decodeRequest::readHeader(pairState &pair) {
+    if (pair.buffers.bytes - pair.sourceOffset < sizeof(phaseHeader)) {
+        finish(pair, NIXL_ERR_BACKEND);
+        return;
+    }
+    const std::lock_guard lock(codec_.mutex_);
+    const bool copied = cudaOk(cudaMemcpyAsync(&codec_.hostResults_[*pair.word].header,
+                                               pair.buffers.source + pair.sourceOffset,
+                                               sizeof(phaseHeader),
+                                               cudaMemcpyDeviceToHost,
+                                               codec_.stream_),
+                               "copy ANS decode header");
+    record(pair, stage_t::HEADER, copied);
+}
+
+void
+decodeRequest::record(pairState &pair, stage_t next, bool queued) {
+    // A failed enqueue may have left writes to the owned word or destination in flight.
+    pair.completion.record(pair.event, codec_.stream_, queued);
+    pair.pending = next;
+}
+
+void
+decodeRequest::advance(pairState &pair) {
+    const auto ready = pair.completion.poll(codec_.stream_, codec_.device_);
+    if (ready == NIXL_IN_PROG) {
+        return;
+    }
+    if (deviceError_ || ready != NIXL_SUCCESS) {
+        finish(pair, NIXL_ERR_BACKEND);
+        return;
+    }
+    if (pair.pending == stage_t::HEADER) {
+        processHeader(pair);
+        return;
+    }
+    if (pair.header.action == phase_action::COMPRESS &&
+        codec_.hostResults_[*pair.word].status != 0) {
+        finish(pair, NIXL_ERR_BACKEND);
+        return;
+    }
+    if (pair.pending == stage_t::TABLES) {
+        const std::lock_guard lock(codec_.mutex_);
+        const bool queued =
+            codec_.enqueueDecompress(pair.buffers.source + pair.sourceOffset + sizeof(phaseHeader),
+                                     pair.buffers.destination + pair.destOffset,
+                                     pair.header,
+                                     *pair.word);
+        record(pair, stage_t::OUTPUT, queued);
+        return;
+    }
+
+    pair.destOffset += pair.header.originalSize;
+    if (pair.destOffset == pair.buffers.bytes) {
+        finish(pair, NIXL_SUCCESS);
+        return;
+    }
+    const size_t end = pair.sourceOffset + sizeof(phaseHeader) + tableBytes(pair.header.numChunks) +
+        pair.header.payloadSize;
+    const size_t padding = (frame_alignment - end % frame_alignment) % frame_alignment;
+    if (padding > pair.buffers.bytes - end) {
+        finish(pair, NIXL_ERR_BACKEND);
+        return;
+    }
+    pair.sourceOffset = end + padding;
+    readHeader(pair);
+}
+
+void
+decodeRequest::processHeader(pairState &pair) {
+    const auto &header = codec_.hostResults_[*pair.word].header;
+    if (header.magic != frame_magic || header.version != frame_version) {
+        finish(pair, NIXL_ERR_BACKEND);
+        return;
+    }
+    const size_t remaining = pair.buffers.bytes - pair.sourceOffset;
+    if (header.originalSize == 0 || header.originalSize > pair.buffers.bytes - pair.destOffset ||
+        !fits(remaining, header.payloadSize, header.numChunks)) {
+        finish(pair, NIXL_ERR_BACKEND);
+        return;
+    }
+
+    const auto *tables = pair.buffers.source + pair.sourceOffset + sizeof(phaseHeader);
+    auto *dst = pair.buffers.destination + pair.destOffset;
+    if (header.action == phase_action::COPY) {
+        if (header.numChunks != 0 || header.payloadSize != header.originalSize) {
+            finish(pair, NIXL_ERR_BACKEND);
+            return;
+        }
+        pair.header = header;
+        const std::lock_guard lock(codec_.mutex_);
+        const bool copied =
+            cudaOk(cudaMemcpyAsync(
+                       dst, tables, header.payloadSize, cudaMemcpyDeviceToDevice, codec_.stream_),
+                   "copy decoded ANS literals");
+        record(pair, stage_t::OUTPUT, copied);
+        return;
+    }
+    const auto alignments = codec_.decodeAlignments_;
+    if (header.action != phase_action::COMPRESS || header.originalSize > max_plain_bytes ||
+        header.numChunks != chunkCount(header.originalSize) || header.payloadSize == 0 ||
+        reinterpret_cast<uintptr_t>(dst) % alignments.output != 0) {
+        finish(pair, NIXL_ERR_BACKEND);
+        return;
+    }
+
+    pair.header = header;
+    auto *device_result = codec_.deviceResults_ + *pair.word;
+    auto *host_result = &codec_.hostResults_[*pair.word].status;
+    const std::lock_guard lock(codec_.mutex_);
+    const bool queued = cudaOk(validateChunkTables(tables,
+                                                   header.numChunks,
+                                                   header.payloadSize,
+                                                   alignments.input,
+                                                   device_result,
+                                                   codec_.stream_),
+                               "validate ANS chunk tables") &&
+        cudaOk(cudaMemcpyAsync(host_result,
+                               device_result,
+                               sizeof(*host_result),
+                               cudaMemcpyDeviceToHost,
+                               codec_.stream_),
+               "copy ANS table validation result");
+    record(pair, stage_t::TABLES, queued);
+}
+
+void
+decodeRequest::finish(pairState &pair, nixl_status_t result) {
+    pair.result = result;
+    codec_.releaseWord(*pair.word);
+    pair.word.reset();
+    ++completed_;
 }
 
 } // namespace nixl::nvcomp
