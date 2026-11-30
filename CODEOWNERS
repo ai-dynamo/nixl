@@ -70,3 +70,6 @@ CODEOWNERS @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/nixl-maintainers
 # GPUDirect-TCPXO Plugins
 /src/plugins/gpudirect_tcpxo @kugurst @mathurvedant @weichic-tw
 /test/unit/plugins/gpudirect_tcpxo @kugurst @mathurvedant @weichic-tw
+
+# NIXL Operations
+/runtime/ops/ @etoledano @arel64 @alex-mikheev @shai-malin
