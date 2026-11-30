@@ -21,6 +21,10 @@ if enabled_plugins.get('UCX')
     endif
 endif
 
+if enabled_plugins.get('NVCOMP')
+    subdir('nvcomp')
+endif
+
 if enabled_plugins.get('POSIX')
     subdir('posix')
 endif
