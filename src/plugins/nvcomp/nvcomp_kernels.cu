@@ -167,6 +167,74 @@ namespace {
     writeCopyHeaderKernel(phaseHeader *header, size_t plain_bytes) {
         *header = {frame_magic, frame_version, phase_action::COPY, plain_bytes, plain_bytes, 0};
     }
+
+    __global__ void
+    validateChunkTablesKernel(const size_t *offsets,
+                              const size_t *sizes,
+                              size_t chunks,
+                              size_t payload_bytes,
+                              size_t alignment,
+                              unsigned int *failed) {
+        const size_t index = blockIdx.x * blockDim.x + threadIdx.x;
+        bool invalid = false;
+        if (index < chunks) {
+            const size_t offset = offsets[index];
+            const size_t bytes = sizes[index];
+            invalid = offset > payload_bytes || bytes == 0 || bytes > max_compressed_chunk_bytes ||
+                bytes > payload_bytes - offset || offset % alignment != 0 ||
+                (index == 0 && offset != 0);
+            if (!invalid) {
+                const size_t end = offset + bytes;
+                if (index + 1 == chunks) {
+                    invalid = end != payload_bytes;
+                } else {
+                    const size_t padding =
+                        (frame_alignment - end % frame_alignment) % frame_alignment;
+                    invalid = padding > payload_bytes - end || offsets[index + 1] != end + padding;
+                }
+            }
+        }
+        if (__syncthreads_or(invalid) != 0 && threadIdx.x == 0) {
+            atomicOr(failed, 1U);
+        }
+    }
+
+    __global__ void
+    prepareDecompressionKernel(const std::byte *payload,
+                               const size_t *offsets,
+                               std::byte *dst,
+                               size_t plain_bytes,
+                               size_t chunks,
+                               const void **inputs,
+                               void **outputs,
+                               size_t *expected_sizes,
+                               nvcompStatus_t *statuses) {
+        const size_t index = blockIdx.x * blockDim.x + threadIdx.x;
+        if (index < chunks) {
+            inputs[index] = payload + offsets[index];
+            outputs[index] = dst + index * chunk_bytes;
+            expected_sizes[index] =
+                index + 1 == chunks ? plain_bytes - index * chunk_bytes : chunk_bytes;
+            statuses[index] = nvcompErrorInvalidValue;
+        }
+    }
+
+    __global__ void
+    verifyDecompressionKernel(const size_t *actual_sizes,
+                              const size_t *expected_sizes,
+                              const nvcompStatus_t *statuses,
+                              size_t chunks,
+                              unsigned int *failed) {
+        bool invalid = false;
+        for (size_t i = threadIdx.x; i < chunks; i += blockDim.x) {
+            invalid =
+                invalid || statuses[i] != nvcompSuccess || actual_sizes[i] != expected_sizes[i];
+        }
+        const bool any_invalid = __syncthreads_or(invalid) != 0;
+        if (threadIdx.x == 0) {
+            *failed = any_invalid ? 1U : 0U;
+        }
+    }
 } // namespace
 
 cudaError_t
@@ -276,6 +344,54 @@ packCompressed(std::byte *dst,
 cudaError_t
 writeCopyHeader(std::byte *dst, size_t plain_bytes, cudaStream_t stream) {
     writeCopyHeaderKernel<<<1, 1, 0, stream>>>(reinterpret_cast<phaseHeader *>(dst), plain_bytes);
+    return cudaGetLastError();
+}
+
+cudaError_t
+validateChunkTables(const std::byte *tables,
+                    size_t chunks,
+                    size_t payload_bytes,
+                    size_t alignment,
+                    unsigned int *failed,
+                    cudaStream_t stream) {
+    if (const auto err = cudaMemsetAsync(failed, 0, sizeof(*failed), stream); err != cudaSuccess) {
+        return err;
+    }
+    const auto *offsets = reinterpret_cast<const size_t *>(tables);
+    const auto blocks =
+        static_cast<unsigned int>((chunks + threads_per_block - 1) / threads_per_block);
+    validateChunkTablesKernel<<<blocks, threads_per_block, 0, stream>>>(
+        offsets, offsets + chunks, chunks, payload_bytes, alignment, failed);
+    return cudaGetLastError();
+}
+
+cudaError_t
+prepareDecompression(const std::byte *payload,
+                     const size_t *offsets,
+                     std::byte *dst,
+                     size_t plain_bytes,
+                     size_t chunks,
+                     const void **inputs,
+                     void **outputs,
+                     size_t *expected_sizes,
+                     nvcompStatus_t *statuses,
+                     cudaStream_t stream) {
+    const auto blocks =
+        static_cast<unsigned int>((chunks + threads_per_block - 1) / threads_per_block);
+    prepareDecompressionKernel<<<blocks, threads_per_block, 0, stream>>>(
+        payload, offsets, dst, plain_bytes, chunks, inputs, outputs, expected_sizes, statuses);
+    return cudaGetLastError();
+}
+
+cudaError_t
+verifyDecompression(const size_t *actual_sizes,
+                    const size_t *expected_sizes,
+                    const nvcompStatus_t *statuses,
+                    size_t chunks,
+                    unsigned int *failed,
+                    cudaStream_t stream) {
+    verifyDecompressionKernel<<<1, threads_per_block, 0, stream>>>(
+        actual_sizes, expected_sizes, statuses, chunks, failed);
     return cudaGetLastError();
 }
 

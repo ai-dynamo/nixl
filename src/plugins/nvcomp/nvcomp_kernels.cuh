@@ -63,6 +63,34 @@ packCompressed(std::byte *dst,
 cudaError_t
 writeCopyHeader(std::byte *dst, size_t plain_bytes, cudaStream_t stream);
 
+cudaError_t
+validateChunkTables(const std::byte *tables,
+                    size_t chunks,
+                    size_t payload_bytes,
+                    size_t alignment,
+                    unsigned int *failed,
+                    cudaStream_t stream);
+
+cudaError_t
+prepareDecompression(const std::byte *payload,
+                     const size_t *offsets,
+                     std::byte *dst,
+                     size_t plain_bytes,
+                     size_t chunks,
+                     const void **inputs,
+                     void **outputs,
+                     size_t *expected_sizes,
+                     nvcompStatus_t *statuses,
+                     cudaStream_t stream);
+
+cudaError_t
+verifyDecompression(const size_t *actual_sizes,
+                    const size_t *expected_sizes,
+                    const nvcompStatus_t *statuses,
+                    size_t chunks,
+                    unsigned int *failed,
+                    cudaStream_t stream);
+
 } // namespace nixl::nvcomp
 
 #endif
