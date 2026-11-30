@@ -256,6 +256,19 @@ namespace {
             return status;
         }
 
+        nixl_status_t
+        waitForEvents(nixlXferReqH *request, nixl_xfer_entry_events_t &events) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+            for (;;) {
+                const auto status = agent_->getXferStatus(request, events);
+                if ((status != NIXL_IN_PROG && status != NIXL_IN_PROG_WITH_ERR) ||
+                    std::chrono::steady_clock::now() >= deadline) {
+                    return status;
+                }
+                std::this_thread::yield();
+            }
+        }
+
         void
         release(nixlXferReqH *request) {
             ASSERT_EQ(agent_->releaseXferReq(request), NIXL_SUCCESS);
@@ -653,11 +666,16 @@ namespace {
         nixlXferReqH *refused = nullptr;
         ASSERT_EQ(createRequest(NIXL_READ, accepted_dest, descriptors(1), accepted, hints_),
                   NIXL_SUCCESS);
-        ASSERT_EQ(createRequest(NIXL_READ, refused_dest, descriptors(1), refused, hints_),
+        auto refused_opts = hints_;
+        refused_opts.trackFlags = NIXL_XFER_TRACK_ERRORS;
+        ASSERT_EQ(createRequest(NIXL_READ, refused_dest, descriptors(1), refused, refused_opts),
                   NIXL_SUCCESS);
         ASSERT_EQ(agent_->postXferReq(accepted), NIXL_IN_PROG);
         EXPECT_EQ(agent_->postXferReq(refused), NIXL_ERR_NOT_ALLOWED);
         EXPECT_EQ(agent_->getXferStatus(refused), NIXL_ERR_NOT_ALLOWED);
+        nixl_xfer_entry_events_t events;
+        EXPECT_EQ(agent_->getXferStatus(refused, events), NIXL_ERR_NOT_ALLOWED);
+        EXPECT_TRUE(events.empty());
         expectBytes(2, guard_bytes + pair_bytes, pair_bytes, sentinel);
 
         ASSERT_EQ(waitFor(accepted, NIXL_IN_PROG), NIXL_SUCCESS);
@@ -705,6 +723,27 @@ namespace {
         auto opts = hints_;
         opts.customParam = codec_blob;
         opts.skipDescMerge = true;
+        constexpr nixl_xfer_track_flags_t successes = NIXL_XFER_TRACK_SUCCESSES;
+        constexpr nixl_xfer_track_flags_t errors = NIXL_XFER_TRACK_ERRORS;
+        for (const auto flags : {successes, successes | errors}) {
+            SCOPED_TRACE(flags);
+            auto tracked = opts;
+            tracked.trackFlags = flags;
+            nixlXferReqH *declined = nullptr;
+            ASSERT_EQ(createRequest(NIXL_WRITE, descriptors(0), descriptors(1), declined, tracked),
+                      NIXL_SUCCESS);
+            ASSERT_EQ(agent_->postXferReq(declined), NIXL_IN_PROG);
+            nixl_xfer_entry_events_t events;
+            ASSERT_EQ(waitForEvents(declined, events), NIXL_ERR_NOT_SUPPORTED);
+            EXPECT_EQ(agent_->getXferStatus(declined, events), NIXL_ERR_NOT_SUPPORTED);
+            ASSERT_EQ(events.size(), flags & errors ? 1u : 0u);
+            if (flags & errors) {
+                EXPECT_EQ(events.front().index, 0u);
+                EXPECT_EQ(events.front().status, NIXL_ERR_NOT_SUPPORTED);
+            }
+            ASSERT_NO_FATAL_FAILURE(release(declined));
+        }
+
         nixlXferReqH *batch = nullptr;
         ASSERT_NO_FATAL_FAILURE(
             makeRequest(NIXL_WRITE, descriptors(0, 2), descriptors(1, 2), batch, opts));
@@ -920,6 +959,210 @@ namespace {
         ASSERT_EQ(WEXITSTATUS(status), EXIT_SUCCESS);
 
         expectGuards(1);
+    }
+
+    TEST_F(nvcompAgentTest, ReportsEachEncodedPairWithoutTelemetry) {
+        ASSERT_NO_FATAL_FAILURE(createBackend());
+        ASSERT_NO_FATAL_FAILURE(makeBuffers());
+
+        auto opts = hints_;
+        opts.customParam = codec_blob;
+        opts.trackFlags = NIXL_XFER_TRACK_SUCCESSES;
+        const auto src = descriptors(0, 2);
+        const auto dst = descriptors(1, 2);
+        std::vector<uint8_t> plain(pair_bytes);
+        std::vector<uint8_t> wire(region_bytes);
+        for (const bool prepared : {false, true}) {
+            SCOPED_TRACE(prepared);
+            nixlXferReqH *write = nullptr;
+            if (prepared) {
+                ASSERT_NO_FATAL_FAILURE(makeRequest(NIXL_WRITE, src, dst, write, opts));
+            } else {
+                ASSERT_EQ(createRequest(NIXL_WRITE, src, dst, write, opts), NIXL_SUCCESS);
+            }
+
+            size_t previous_second_size = 0;
+            for (const unsigned int mask : {15u, 63u}) {
+                SCOPED_TRACE(mask);
+                std::mt19937 random(42);
+                std::ranges::generate(plain, [&] { return static_cast<uint8_t>(random() & mask); });
+                ASSERT_EQ(cudaMemcpyAsync(buffer(0) + pair_bytes,
+                                          plain.data(),
+                                          plain.size(),
+                                          cudaMemcpyHostToDevice,
+                                          stream_),
+                          cudaSuccess);
+                ASSERT_NO_FATAL_FAILURE(fill(buffer(1), sentinel, region_bytes));
+
+                ASSERT_EQ(agent_->postXferReq(write), NIXL_IN_PROG);
+                nixl_xfer_entry_events_t events;
+                ASSERT_EQ(waitForEvents(write, events), NIXL_SUCCESS);
+                ASSERT_EQ(events.size(), 2u);
+                ASSERT_EQ(cudaMemcpy(wire.data(), buffer(1), wire.size(), cudaMemcpyDeviceToHost),
+                          cudaSuccess);
+
+                std::array<size_t, 2> sizes{};
+                for (const auto &event : events) {
+                    ASSERT_LT(event.index, sizes.size());
+                    EXPECT_EQ(event.status, NIXL_SUCCESS);
+                    EXPECT_EQ(sizes[event.index], 0u);
+                    const auto *compression =
+                        std::get_if<xferEntryEventDataCompression>(&event.data);
+                    ASSERT_NE(compression, nullptr);
+                    const auto frame =
+                        std::span{wire}.subspan(event.index * pair_bytes, pair_bytes);
+                    const auto first = readPhase(frame, 0, pair_bytes);
+                    ASSERT_TRUE(first);
+                    ASSERT_LT(first->plainBytes, pair_bytes);
+                    const size_t tail_start = (first->end + 15) / 16 * 16;
+                    const auto tail = readPhase(frame, tail_start, pair_bytes - first->plainBytes);
+                    ASSERT_TRUE(tail);
+                    ASSERT_EQ(first->plainBytes + tail->plainBytes, pair_bytes);
+                    EXPECT_EQ(compression->compressedSize, tail->end);
+                    EXPECT_LT(compression->compressedSize, pair_bytes);
+                    sizes[event.index] = compression->compressedSize;
+                }
+                EXPECT_NE(sizes[0], sizes[1]);
+                EXPECT_GT(sizes[1], previous_second_size);
+                previous_second_size = sizes[1];
+                nixl_xfer_telem_t telemetry{};
+                EXPECT_EQ(agent_->getXferTelemetry(write, telemetry), NIXL_ERR_NO_TELEMETRY);
+                EXPECT_EQ(agent_->getXferStatus(write, events), NIXL_SUCCESS);
+                EXPECT_EQ(events.size(), 2u);
+            }
+            // Leave the last successful execution's results unread, then reject a repost.
+            ASSERT_EQ(waitFor(write, agent_->postXferReq(write)), NIXL_SUCCESS);
+            nixl_opt_args_t invalid_post;
+            invalid_post.customParam = codec_blob;
+            ASSERT_EQ(agent_->postXferReq(write, &invalid_post), NIXL_ERR_INVALID_PARAM);
+            nixl_xfer_entry_events_t events;
+            EXPECT_EQ(agent_->getXferStatus(write, events), NIXL_ERR_INVALID_PARAM);
+            EXPECT_TRUE(events.empty());
+            ASSERT_NO_FATAL_FAILURE(release(write));
+        }
+    }
+
+    TEST_F(nvcompAgentTest, ReportsCorruptReadWhileSiblingIsPending) {
+        ASSERT_NO_FATAL_FAILURE(createBackend());
+        ASSERT_NO_FATAL_FAILURE(makeBuffers());
+
+        auto opts = hints_;
+        opts.customParam = codec_blob;
+        const auto wire = descriptors(1, 2);
+        nixlXferReqH *write = nullptr;
+        ASSERT_EQ(createRequest(NIXL_WRITE, descriptors(0, 2), wire, write, opts), NIXL_SUCCESS);
+        ASSERT_EQ(waitFor(write, agent_->postXferReq(write)), NIXL_SUCCESS);
+        ASSERT_NO_FATAL_FAILURE(release(write));
+        ASSERT_NO_FATAL_FAILURE(fill(buffer(1), 0, 1));
+
+        constexpr nixl_xfer_track_flags_t successes = NIXL_XFER_TRACK_SUCCESSES;
+        constexpr nixl_xfer_track_flags_t errors = NIXL_XFER_TRACK_ERRORS;
+        for (const auto flags : {successes, errors, successes | errors}) {
+            SCOPED_TRACE(flags);
+            ASSERT_NO_FATAL_FAILURE(fill(buffer(2), sentinel, region_bytes));
+            opts.trackFlags = flags;
+            nixlXferReqH *read = nullptr;
+            ASSERT_NO_FATAL_FAILURE(makeRequest(NIXL_READ, descriptors(2, 2), wire, read, opts));
+            ASSERT_EQ(agent_->postXferReq(read), NIXL_IN_PROG);
+            // Both header reads are ready. This poll retires the corrupt pair and starts
+            // table validation for the valid pair, which still cannot be complete.
+            ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
+            nixl_xfer_entry_events_t events{{7, NIXL_SUCCESS}};
+            ASSERT_EQ(agent_->getXferStatus(read, events), NIXL_IN_PROG_WITH_ERR);
+            ASSERT_EQ(events.size(), flags & errors ? 2u : 1u);
+            EXPECT_EQ(events.front().index, 7u);
+            EXPECT_EQ(events.front().status, NIXL_SUCCESS);
+            if (flags & errors) {
+                EXPECT_EQ(events.back().index, 0u);
+                EXPECT_EQ(events.back().status, NIXL_ERR_BACKEND);
+                EXPECT_TRUE(std::holds_alternative<std::monostate>(events.back().data));
+            }
+
+            events.clear();
+            ASSERT_EQ(waitForEvents(read, events), NIXL_ERR_BACKEND);
+            ASSERT_EQ(events.size(), flags & successes ? 1u : 0u);
+            if (flags & successes) {
+                EXPECT_EQ(events.front().index, 1u);
+                EXPECT_EQ(events.front().status, NIXL_SUCCESS);
+                EXPECT_TRUE(std::holds_alternative<std::monostate>(events.front().data));
+            }
+            EXPECT_EQ(agent_->getXferStatus(read, events), NIXL_ERR_BACKEND);
+            EXPECT_EQ(events.size(), flags & successes ? 1u : 0u);
+
+            ASSERT_NO_FATAL_FAILURE(release(read));
+            expectBytes(2, guard_bytes, pair_bytes, sentinel);
+            expectBytes(2, guard_bytes + pair_bytes, pair_bytes, 23);
+        }
+    }
+
+    TEST_F(nvcompAgentTest, ReportsInlineDeclineOnFirstIndexedPoll) {
+        ASSERT_NO_FATAL_FAILURE(createBackend());
+        ASSERT_NO_FATAL_FAILURE(makeBuffers());
+        auto opts = hints_;
+        opts.customParam = codec_blob;
+
+        auto src = descriptors(0);
+        auto dst = descriptors(1);
+        src[0].len = dst[0].len = 16;
+        constexpr nixl_xfer_track_flags_t errors = NIXL_XFER_TRACK_ERRORS;
+        constexpr nixl_xfer_track_flags_t successes = NIXL_XFER_TRACK_SUCCESSES;
+        for (const auto flags : {errors, successes}) {
+            SCOPED_TRACE(flags);
+            opts.trackFlags = flags;
+            nixlXferReqH *write = nullptr;
+            ASSERT_EQ(createRequest(NIXL_WRITE, src, dst, write, opts), NIXL_SUCCESS);
+            nixl_xfer_entry_events_t events;
+            EXPECT_EQ(agent_->postXferReq(write),
+                      flags == errors ? NIXL_IN_PROG : NIXL_ERR_NOT_SUPPORTED);
+            EXPECT_EQ(agent_->getXferStatus(write, events), NIXL_ERR_NOT_SUPPORTED);
+            EXPECT_EQ(agent_->getXferStatus(write, events), NIXL_ERR_NOT_SUPPORTED);
+            ASSERT_EQ(events.size(), flags == errors ? 1u : 0u);
+            if (flags == errors) {
+                EXPECT_EQ(events.front().index, 0u);
+                EXPECT_EQ(events.front().status, NIXL_ERR_NOT_SUPPORTED);
+                EXPECT_TRUE(std::holds_alternative<std::monostate>(events.front().data));
+            }
+            expectBytes(1, guard_bytes, region_bytes, sentinel);
+            ASSERT_NO_FATAL_FAILURE(release(write));
+        }
+    }
+
+    TEST_F(nvcompAgentTest, ReportsInlineEncodeErrorWhileSiblingIsPending) {
+        ASSERT_NO_FATAL_FAILURE(createBackend());
+        ASSERT_NO_FATAL_FAILURE(makeBuffers());
+        auto opts = hints_;
+        opts.customParam = codec_blob;
+        opts.trackFlags = NIXL_XFER_TRACK_ERRORS | NIXL_XFER_TRACK_SUCCESSES;
+        ASSERT_NO_FATAL_FAILURE(warmUp(NIXL_WRITE, opts));
+
+        auto src = descriptors(0, 2);
+        auto dst = descriptors(1, 2);
+        src[0].len = dst[0].len = 16;
+        nixlXferReqH *write = nullptr;
+        ASSERT_EQ(createRequest(NIXL_WRITE, src, dst, write, opts), NIXL_SUCCESS);
+
+        streamGate gate(stream_);
+        ASSERT_EQ(gate.enqueue(), cudaSuccess);
+        ASSERT_EQ(agent_->postXferReq(write), NIXL_IN_PROG);
+        nixl_xfer_entry_events_t events;
+        ASSERT_EQ(agent_->getXferStatus(write, events), NIXL_IN_PROG_WITH_ERR);
+        ASSERT_TRUE(gate.closed());
+        ASSERT_EQ(events.size(), 1u);
+        EXPECT_EQ(events.front().index, 0u);
+        EXPECT_EQ(events.front().status, NIXL_ERR_NOT_SUPPORTED);
+        EXPECT_TRUE(std::holds_alternative<std::monostate>(events.front().data));
+        EXPECT_EQ(agent_->getXferStatus(write, events), NIXL_IN_PROG_WITH_ERR);
+        EXPECT_EQ(events.size(), 1u);
+        gate.open();
+
+        ASSERT_EQ(waitForEvents(write, events), NIXL_ERR_NOT_SUPPORTED);
+        ASSERT_EQ(events.size(), 2u);
+        EXPECT_EQ(events.back().index, 1u);
+        EXPECT_EQ(events.back().status, NIXL_SUCCESS);
+        EXPECT_TRUE(std::holds_alternative<xferEntryEventDataCompression>(events.back().data));
+        EXPECT_EQ(agent_->getXferStatus(write, events), NIXL_ERR_NOT_SUPPORTED);
+        EXPECT_EQ(events.size(), 2u);
+        ASSERT_NO_FATAL_FAILURE(release(write));
     }
 
     TEST_F(nvcompAgentTest, HeldBorrowedStreamKeepsBothDirectionsInProgress) {

@@ -135,12 +135,29 @@ struct nixlNvcompEngine::initConfig {
 
 class nixlNvcompEngine::request final : public nixlBackendReqH {
 public:
+    request(nixl_xfer_track_flags_t track_flags, size_t pairs)
+        : trackFlags_(track_flags),
+          reported_(track_flags != 0 ? pairs : 0) {}
+
     nixl_status_t
-    post() {
+    post(bool has_post_parameters) {
         if (status == NIXL_IN_PROG) {
             return NIXL_ERR_REPOST_ACTIVE;
         }
+        if (has_post_parameters) {
+            posted_ = false;
+            status = NIXL_ERR_INVALID_PARAM;
+            return status;
+        }
+        std::fill(reported_.begin(), reported_.end(), false);
         status = read ? read->post() : progressWrites(&encodeRequest::post);
+        // READ can reject admission before establishing any pair outcomes.
+        // Each WRITE pair produces an outcome even if its extent is declined inline.
+        posted_ = !read || status >= NIXL_SUCCESS;
+        if (!read && status < NIXL_SUCCESS && (trackFlags_ & NIXL_XFER_TRACK_ERRORS)) {
+            // Keep the accepted execution pollable until its saved outcome can be collected.
+            return NIXL_IN_PROG;
+        }
         return status;
     }
 
@@ -150,6 +167,43 @@ public:
             status = read ? read->poll() : progressWrites(&encodeRequest::poll);
         }
         return status;
+    }
+
+    nixl_status_t
+    pollEvents(nixl_xfer_entry_events_t &events) {
+        if (trackFlags_ == 0) {
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
+        if (!posted_) {
+            return NIXL_ERR_NOT_POSTED;
+        }
+
+        const auto transfer_status = poll();
+        bool has_error = false;
+        for (size_t index = 0; index < reported_.size(); ++index) {
+            const auto result = read ? read->pairStatus(index) : writes[index]->status();
+            if (result == NIXL_IN_PROG) {
+                continue;
+            }
+            has_error |= result < 0;
+            if (reported_[index]) {
+                continue;
+            }
+
+            const bool success = result == NIXL_SUCCESS;
+            const auto flag = success ? NIXL_XFER_TRACK_SUCCESSES : NIXL_XFER_TRACK_ERRORS;
+            if (trackFlags_ & flag) {
+                nixl_xfer_entry_event_t event{index, result};
+                if (success && !read) {
+                    event.data = xferEntryEventDataCompression{writes[index]->encodedBytes()};
+                }
+                events.push_back(event);
+            }
+            reported_[index] = true;
+        }
+
+        return transfer_status == NIXL_IN_PROG && has_error ? NIXL_IN_PROG_WITH_ERR :
+                                                              transfer_status;
     }
 
     nixl_status_t
@@ -169,6 +223,11 @@ public:
     std::unique_ptr<decodeRequest> read;
     std::vector<std::unique_ptr<encodeRequest>> writes;
     nixl_status_t status = NIXL_ERR_NOT_ALLOWED;
+
+private:
+    const nixl_xfer_track_flags_t trackFlags_;
+    std::vector<bool> reported_;
+    bool posted_ = false;
 };
 
 nixlNvcompEngine::nixlNvcompEngine(const nixlBackendInitParams *init_params)
@@ -308,7 +367,8 @@ nixlNvcompEngine::prepXfer(const nixl_xfer_op_t &operation,
         }
     }
     try {
-        auto prepared = std::make_unique<request>();
+        auto prepared =
+            std::make_unique<request>(opt_args ? opt_args->trackFlags : 0, local.descCount());
         if (operation == NIXL_WRITE) {
             prepared->writes.resize(local.descCount());
             for (int i = 0; i < local.descCount(); ++i) {
@@ -357,15 +417,20 @@ nixlNvcompEngine::postXfer(const nixl_xfer_op_t &,
                            const std::string &,
                            nixlBackendReqH *&handle,
                            const nixl_opt_b_args_t *opt_args) const {
-    if (!handle || (opt_args && !opt_args->customParam.empty())) {
+    if (!handle) {
         return NIXL_ERR_INVALID_PARAM;
     }
-    return static_cast<request *>(handle)->post();
+    return static_cast<request *>(handle)->post(opt_args && !opt_args->customParam.empty());
 }
 
 nixl_status_t
 nixlNvcompEngine::checkXfer(nixlBackendReqH *handle) const {
     return handle ? static_cast<request *>(handle)->poll() : NIXL_ERR_INVALID_PARAM;
+}
+
+nixl_status_t
+nixlNvcompEngine::checkXferEvents(nixlBackendReqH *handle, nixl_xfer_entry_events_t &events) const {
+    return handle ? static_cast<request *>(handle)->pollEvents(events) : NIXL_ERR_INVALID_PARAM;
 }
 
 nixl_status_t

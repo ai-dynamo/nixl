@@ -83,6 +83,11 @@ public:
     size_t
     encodedBytes() const;
 
+    nixl_status_t
+    status() const {
+        return status_;
+    }
+
 private:
     friend class codec;
 
