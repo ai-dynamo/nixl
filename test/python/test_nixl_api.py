@@ -291,6 +291,24 @@ def test_notification_is_consumed_once(
     )
 
 
+@pytest.mark.timeout(5, func_only=True)
+def test_notification_from_loaded_remote_agent(two_agents):
+    sender, receiver = two_agents
+    sender.add_remote_agent(receiver.get_agent_metadata())
+    sender_id = receiver.add_remote_agent(sender.get_agent_metadata())
+    try:
+        tag = b"done"
+        sender.send_notif(receiver.name, tag)
+        while tag not in receiver.update_notifs().get(sender.name, []):
+            pass
+        assert not receiver.check_remote_xfer_done(b"\xff", tag)
+        assert receiver.check_remote_xfer_done(sender_id, tag)
+        assert not receiver.check_remote_xfer_done(sender.name, tag)
+    finally:
+        receiver.remove_remote_agent(sender.name)
+        sender.remove_remote_agent(receiver.name)
+
+
 def test_improper_get_xfer_descs(one_empty_agent, one_reg_list):
     # xfer list should be 3-tuple, not 4-tuple
     bad_list = [(1, 2, 3, 4)]

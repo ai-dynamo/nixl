@@ -865,7 +865,7 @@ class nixl_agent:
 
     def check_remote_xfer_done(
         self,
-        remote_agent_name: str,
+        remote_agent_name: Union[str, bytes],
         lookup_tag: bytes,
         backends: list[str] = [],
         tag_is_prefix=True,
@@ -874,7 +874,7 @@ class nixl_agent:
         Will only remove the notification that is found.
 
         Args:
-            remote_agent_name: Name of the remote agent.
+            remote_agent_name: Text name or the name returned by add_remote_agent.
             lookup_tag: A tag to match against available messages in the notification map.
                 The tag Can be the same as the entire expected message.
             backends: Optional list of backend names to limit which backends are checked for notifications.
@@ -887,6 +887,12 @@ class nixl_agent:
         for backend_string in backends:
             handle_list.append(self.backends[backend_string])
         self.notifs = self.agent.getNotifs(self.notifs, handle_list)  # Adds new notifs
+        if isinstance(remote_agent_name, bytes):
+            try:
+                remote_agent_name = remote_agent_name.decode("utf-8")
+            except UnicodeDecodeError:
+                # Notification keys from the binding are UTF-8 text.
+                return False
         found = False
         message = None
 
@@ -948,7 +954,7 @@ class nixl_agent:
             handle_list.append(self.backends[backend_string])
         return self.agent.getLocalPartialMD(descs, inc_conn_info, handle_list)
 
-    def add_remote_agent(self, metadata: bytes) -> str:
+    def add_remote_agent(self, metadata: bytes) -> bytes:
         """Add a remote agent using its metadata. After this call, current agent can
         initiate transfers towards the remote agent.
 
@@ -956,7 +962,7 @@ class nixl_agent:
             metadata: Metadata of the remote agent, received out-of-band in bytes.
 
         Returns:
-            Name of the added remote agent.
+            Name of the added remote agent as bytes.
         """
         agent_name = self.agent.loadRemoteMD(metadata)
         return agent_name
