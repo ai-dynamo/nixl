@@ -155,6 +155,27 @@ getPtr(nixlMemViewH mvh, size_t index) {
     return ptr;
 }
 
+// PUSH was introduced with ucp_device_flush. Probe the flag without making a
+// device-function call in this host-side constant expression.
+template<level_t level, typename UcpFlags = ucp_device_flags_t>
+inline constexpr bool flush_supported = requires { UcpFlags::UCP_DEVICE_FLAG_PUSH; };
+
+template<level_t level, typename UcpFlags = ucp_device_flags_t>
+__device__ nixl_status_t
+flush(const nixlMemViewH &remote, unsigned channel_id) {
+    if constexpr (flush_supported<level, UcpFlags>) {
+        constexpr auto ucs_level = ucsDeviceLevel<level>::value;
+        const auto status = ucp_device_flush<ucs_level>(
+            remoteMemList(remote), channel_id, UcpFlags::UCP_DEVICE_FLAG_PUSH);
+        if (status == UCS_OK) [[likely]] {
+            return NIXL_SUCCESS;
+        }
+        return NIXL_ERR_BACKEND;
+    } else {
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
+}
+
 } // namespace nixl::gpu::impl::ucx
 
 #endif // NIXL_SRC_API_DEVICE_GPU_IMPL_UCX_DEVICE_UCX_CUH

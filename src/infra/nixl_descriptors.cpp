@@ -62,14 +62,6 @@ bool operator!=(const nixlBasicDesc &lhs, const nixlBasicDesc &rhs) {
     return !(lhs==rhs);
 }
 
-bool nixlBasicDesc::overlaps (const nixlBasicDesc &query) const {
-    if (devId != query.devId)
-        return false;
-    if ((addr + len <= query.addr) || (query.addr + query.len <= addr))
-        return false;
-    return true;
-}
-
 nixl_blob_t nixlBasicDesc::serialize() const {
     return std::string(reinterpret_cast<const char*>(this),
                        sizeof(nixlBasicDesc));
@@ -203,8 +195,23 @@ nixlDescList<T>::nixlDescList(nixlSerDes* deserializer) {
     }
 }
 
+namespace {
+// Zero length is valid for FILE/BLK/OBJ segments (the name in metaInfo identifies the target),
+// so only warn for memory segments, where a zero-length buffer is most likely a bug.
+void
+warnIfZeroLength(nixl_mem_t type, const nixlBasicDesc &desc) {
+    if (desc.len != 0 || (type != DRAM_SEG && type != VRAM_SEG)) {
+        return;
+    }
+    NIXL_WARN << "addDesc: zero-length descriptor detected"
+              << " (addr=0x" << std::hex << desc.addr << std::dec << ", devId=" << desc.devId
+              << ")";
+}
+} // namespace
+
 template <class T>
 void nixlDescList<T>::addDesc (const T &desc) {
+    warnIfZeroLength(type, desc);
     descs.push_back(desc);
 }
 
@@ -377,6 +384,7 @@ operator== <nixlRemoteMetaDesc>(const nixlDescList<nixlRemoteMetaDesc> &lhs,
 // nixlSecDescList keeps the elements sorted
 void
 nixlSecDescList::addDesc(const nixlSectionDesc &desc) {
+    warnIfZeroLength(type, desc);
     nixlSectionDesc normalized = desc;
     normalizeSecDesc(normalized);
     auto &vec = this->descs;
@@ -386,6 +394,7 @@ nixlSecDescList::addDesc(const nixlSectionDesc &desc) {
 
 void
 nixlSecDescList::addDesc(nixlSectionDesc &&desc) {
+    warnIfZeroLength(type, desc);
     normalizeSecDesc(desc);
     auto &vec = this->descs;
     auto itr = std::upper_bound(vec.begin(), vec.end(), desc);
@@ -472,8 +481,8 @@ nixlSecDescList::remDescs(std::vector<size_t> indices, order ord) {
     }
 
     size_t ri = 0;
-    size_t write = 0;
-    for (size_t read = 0; read < descs.size(); ++read) {
+    size_t write = std::min(indices.front(), descs.size());
+    for (size_t read = write; read < descs.size(); ++read) {
         if (ri < indices.size() && read == indices[ri]) {
             ++ri;
         } else {
@@ -508,6 +517,14 @@ nixlSecDescList::getCoveringIndex(const nixlBasicDesc &query) const {
         if (prev_itr->covers(query)) return static_cast<int>(prev_itr - this->descs.begin());
     }
     return -1;
+}
+
+bool
+nixlSecDescList::overlapsAny(const nixlBasicDesc &query) const noexcept {
+    const nixlBasicDesc adjusted = normalizeQuery(query);
+    const auto itr = std::lower_bound(descs.begin(), descs.end(), adjusted);
+    return (itr != descs.end() && itr->overlaps(adjusted)) ||
+        (itr != descs.begin() && std::prev(itr)->overlaps(adjusted));
 }
 
 void

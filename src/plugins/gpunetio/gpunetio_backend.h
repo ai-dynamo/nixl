@@ -55,21 +55,6 @@ public:
     ~nixlDocaEngine();
 
     bool
-    supportsRemote() const {
-        return true;
-    }
-
-    bool
-    supportsLocal() const {
-        return false;
-    }
-
-    bool
-    supportsNotif() const {
-        return true;
-    }
-
-    bool
     supportsProgTh() const {
         return false;
     }
@@ -187,6 +172,7 @@ private:
     std::unordered_map<std::string, nixlDocaConnection> remoteConnMap;
     std::unordered_map<std::string, struct nixlDocaRdmaQp *> qpMap;
     std::unique_ptr<nixlDocaRdmaQp> retainedQp_;
+    bool qpRollbackFailed_ = false;
     std::unordered_map<std::string, int> connMap;
     std::unordered_map<std::string, struct nixlDocaNotif *> notifMap;
 
