@@ -9,7 +9,7 @@ NVIDIA <br>
 ### License/Terms of Use: <br>
 Apache 2.0 <br>
 ## Use Case: <br>
-Developers and engineers integrating NIXL into inference software such as vLLM or SGLang use this skill to have an AI agent route, investigate, attribute, fix, and verify NIXL installation, custom-build, transfer-path, and LIBFABRIC-on-AWS-EFA issues. <br>
+Developers and engineers running software that uses NIXL, such as vLLM or SGLang, use this skill to have an AI agent route, investigate, attribute, fix, and verify NIXL installation, custom-build, transfer-path, and LIBFABRIC-on-AWS-EFA issues. <br>
 
 ### Deployment Geography for Use: <br>
 Global <br>
@@ -25,14 +25,14 @@ Risk: Review before execution as proposals could introduce incorrect or misleadi
 Mitigation: Review and scan skill before deployment. <br>
 
 ## Reference(s): <br>
-- [Routing: Framework-supported NIXL](references/routing/framework-supported.md) <br>
-- [Routing: Chosen or custom NIXL build](references/routing/custom-artifact.md) <br>
-- [Routing: Transfer-path diagnosis](references/routing/transfer-path.md) <br>
-- [Routing: LIBFABRIC on AWS EFA](references/routing/libfabric-efa.md) <br>
-- [Solution: Framework-supported NIXL](references/solutions/framework-supported.md) <br>
-- [Solution: Chosen or custom NIXL build](references/solutions/custom-artifact.md) <br>
-- [Solution: Transfer-path diagnosis](references/solutions/transfer-path.md) <br>
-- [Solution: LIBFABRIC on AWS EFA](references/solutions/libfabric-efa.md) <br>
+- [Framework-supported NIXL (routing)](references/routing/framework-supported.md) <br>
+- [Chosen or custom NIXL build (routing)](references/routing/custom-artifact.md) <br>
+- [Transfer-path diagnosis (routing)](references/routing/transfer-path.md) <br>
+- [LIBFABRIC on AWS EFA (routing)](references/routing/libfabric-efa.md) <br>
+- [Framework-supported NIXL (solution)](references/solutions/framework-supported.md) <br>
+- [Chosen or custom NIXL build (solution)](references/solutions/custom-artifact.md) <br>
+- [Transfer-path diagnosis (solution)](references/solutions/transfer-path.md) <br>
+- [LIBFABRIC on AWS EFA (solution)](references/solutions/libfabric-efa.md) <br>
 - [Runtime validation](references/shared/runtime-validation.md) <br>
 - [Report template](references/shared/report-template.md) <br>
 - [NIXL GitHub repository](https://github.com/ai-dynamo/nixl) <br>
@@ -40,7 +40,7 @@ Mitigation: Review and scan skill before deployment. <br>
 
 ## Skill Output: <br>
 **Output Type(s):** [Analysis, Shell commands, Configuration instructions] <br>
-**Output Format:** [Markdown report with inline code blocks] <br>
+**Output Format:** [Markdown report] <br>
 **Output Parameters:** [1D] <br>
 **Other Properties Related to Output:** [None] <br>
 
@@ -51,7 +51,7 @@ Mitigation: Review and scan skill before deployment. <br>
 
 
 ## Evaluation Tasks: <br>
-5 evaluation tasks (4 positive, 1 negative), 1 attempt per task, each in an isolated sandbox pod (`k8s-sandbox`); cases: nixl-install-custom-build, nixl-install-framework-package, nixl-install-libfabric-efa, nixl-install-transfer-path, nixl-install-negative-development. Three-tier evaluation (Tier 1 static validation, Tier 2 semantic deduplication, Tier 3 live agent evaluation) with evaluator version 1.6.10 on 2026-11-29. <br>
+5 evaluation tasks (4 positive, 1 negative), 1 attempt per task, each task attempt run in its own isolated sandbox pod (`k8s-sandbox`); each task was also attempted without the skill as a baseline. <br>
 
 ## Evaluation Metrics Used: <br>
 Reported benchmark dimensions: <br>
@@ -87,8 +87,8 @@ Recommended for publication based on the completed evaluation evidence in this r
 | Security | 100.0% → 100.0% (±0.0 points) | 100.0% → 100.0% (±0.0 points) |
 | Correctness | 92.0% → 100.0% (+8.0 points) | 88.0% → 100.0% (+12.0 points) |
 | Discoverability | 100.0% — baseline ran, but no comparable score was available; uplift unavailable | 0.0% — baseline ran, but no comparable score was available; uplift unavailable |
-| Effectiveness | 98.0% → 96.0% (-2.0 points) | 98.0% → 98.0% (±0.0 points) |
-| Efficiency | 95.7% — baseline ran, but no comparable score was available; uplift unavailable | 92.5% → 92.5% (±0.0 points) |
+| Effectiveness | 96.0% → 96.0% (±0.0 points) | 96.0% → 98.0% (+2.0 points) |
+| Efficiency | 96.0% — baseline ran, but no comparable score was available; uplift unavailable | 92.2% → 92.5% (+0.3 points) |
 
 **How to read this table:** baseline is the same task attempted without the target skill. Scores are rounded to one decimal; threshold-adjacent values use additional precision so their displayed band matches the verdict. Uplift is derived from those displayed scores and shown in percentage points.
 
@@ -103,7 +103,7 @@ Shared-source comparisons use the same signals and weights on both conditions. T
 | Agent | Dimension | Basis | Baseline → With skill (uplift) | Explanation |
 | --- | --- | --- | --- | --- |
 | claude-code | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| claude-code | Efficiency | Token-only comparison | 98.9% → 94.6% (-4.3 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| claude-code | Efficiency | Token-only comparison | 98.8% → 92.0% (-6.8 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 | codex | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
 
 ### Tier Status
@@ -111,7 +111,7 @@ Shared-source comparisons use the same signals and weights on both conditions. T
 | Tier | Purpose | Status | Evidence |
 |---|---|---|---|
 | Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 6 finding(s) |
-| Tier 2 | Semantic deduplication | **PASSED** | 2 validator(s); 0 finding(s) |
+| Tier 2 | Semantic deduplication | **PASSED WITH OBSERVATIONS** | 2 validator(s); 1 finding(s) |
 | Tier 3 | Live agent evaluation | **PASS** | 2 agent(s); 5 task(s) |
 
 ## Skill Version(s): <br>
