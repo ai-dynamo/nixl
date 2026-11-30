@@ -440,12 +440,8 @@ nixlUcxEp::readSgl(const ucp_dt_local_sgl_t &local,
                    const ucp_dt_remote_sgl_t &remote,
                    const size_t count,
                    nixlUcxReq &req) {
-    return post<NIXL_READ>(&local,
-                           count,
-                           UCP_REMOTE_ADDR_INVALID,
-                           UCP_RKEY_INVALID,
-                           makeSglParam(remote, count),
-                           req);
+    return post<NIXL_READ>(
+        &local, count, UCP_REMOTE_ADDR_INVALID, UCP_RKEY_INVALID, makeSglParam(remote, count), req);
 }
 
 nixl_status_t
@@ -453,12 +449,8 @@ nixlUcxEp::writeSgl(const ucp_dt_local_sgl_t &local,
                     const ucp_dt_remote_sgl_t &remote,
                     const size_t count,
                     nixlUcxReq &req) {
-    return post<NIXL_WRITE>(&local,
-                            count,
-                            UCP_REMOTE_ADDR_INVALID,
-                            UCP_RKEY_INVALID,
-                            makeSglParam(remote, count),
-                            req);
+    return post<NIXL_WRITE>(
+        &local, count, UCP_REMOTE_ADDR_INVALID, UCP_RKEY_INVALID, makeSglParam(remote, count), req);
 }
 #endif
 
