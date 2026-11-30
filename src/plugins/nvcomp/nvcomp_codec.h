@@ -21,7 +21,10 @@
 #include <array>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <string_view>
+#include <vector>
 #include <cuda_runtime_api.h>
 #include <nvcomp/ans.h>
 #include "nixl_types.h"
@@ -63,7 +66,7 @@ private:
     bool failed_ = false;
 };
 
-class encoder;
+class codec;
 
 class encodeRequest {
 public:
@@ -81,7 +84,7 @@ public:
     encodedBytes() const;
 
 private:
-    friend class encoder;
+    friend class codec;
 
     enum class state_t {
         FIRST,
@@ -89,7 +92,7 @@ private:
         TAIL_COPY,
     };
 
-    encodeRequest(encoder &codec,
+    encodeRequest(codec &codec,
                   const std::byte *src,
                   size_t plain_bytes,
                   std::byte *dst,
@@ -101,7 +104,7 @@ private:
     nixl_status_t
     finish(nixl_status_t status);
 
-    encoder &codec_;
+    codec &codec_;
     const std::byte *src_;
     size_t plainBytes_;
     std::byte *dst_;
@@ -117,15 +120,83 @@ private:
     size_t encodedBytes_ = 0;
 };
 
-// The encoder and buffers outlive their requests. The borrowed stream outlives the encoder.
-class encoder {
-public:
-    explicit encoder(cudaStream_t stream);
-    ~encoder();
+struct decodePair {
+    const std::byte *source;
+    std::byte *destination;
+    size_t bytes;
+};
 
-    encoder(const encoder &) = delete;
-    encoder &
-    operator=(const encoder &) = delete;
+class decodeRequest {
+public:
+    ~decodeRequest();
+
+    decodeRequest(const decodeRequest &) = delete;
+    decodeRequest &
+    operator=(const decodeRequest &) = delete;
+
+    nixl_status_t
+    post();
+    nixl_status_t
+    poll();
+    nixl_status_t
+    pairStatus(size_t index) const;
+
+private:
+    friend class codec;
+
+    enum class stage_t {
+        HEADER,
+        TABLES,
+        OUTPUT,
+    };
+
+    struct pairState {
+        decodePair buffers;
+        cudaEvent_t event = nullptr;
+        std::optional<size_t> word;
+        size_t sourceOffset = 0;
+        size_t destOffset = 0;
+        phaseHeader header{};
+        stage_t pending = stage_t::HEADER;
+        completionFence completion;
+        nixl_status_t result = NIXL_ERR_NOT_ALLOWED;
+    };
+
+    decodeRequest(codec &owner, std::span<const decodePair> pairs);
+
+    void
+    startPending();
+    void
+    readHeader(pairState &pair);
+    void
+    record(pairState &pair, stage_t next, bool queued);
+    void
+    advance(pairState &pair);
+    void
+    processHeader(pairState &pair);
+    void
+    finish(pairState &pair, nixl_status_t result);
+
+    codec &codec_;
+    std::vector<pairState> pairs_;
+    size_t nextPair_ = 0;
+    size_t completed_ = 0;
+    bool deviceError_ = false;
+    nixl_status_t status_ = NIXL_ERR_NOT_ALLOWED;
+};
+
+constexpr size_t verification_words = 4096;
+
+// The codec and buffers outlive their requests. The borrowed stream outlives the codec.
+class codec {
+public:
+    // A smaller admission limit exercises exhaustion without thousands of GPU transfers.
+    explicit codec(cudaStream_t stream, size_t word_limit = verification_words);
+    ~codec();
+
+    codec(const codec &) = delete;
+    codec &
+    operator=(const codec &) = delete;
 
     nixl_status_t
     prepare(const std::byte *src,
@@ -135,8 +206,19 @@ public:
             nvcompType_t type,
             std::unique_ptr<encodeRequest> &request);
 
+    nixl_status_t
+    prepareDecode(std::span<const decodePair> pairs,
+                  nvcompType_t type,
+                  std::unique_ptr<decodeRequest> &request);
+
 private:
     friend class encodeRequest;
+    friend class decodeRequest;
+
+    struct decodeResult {
+        phaseHeader header;
+        unsigned int status;
+    };
 
     struct ansLayout {
         nvcompBatchedANSCompressOpts_t options;
@@ -156,12 +238,27 @@ private:
                     std::byte *dst,
                     const ansLayout &layout);
 
+    bool
+    enqueueDecompress(const std::byte *tables,
+                      std::byte *dst,
+                      const phaseHeader &header,
+                      size_t word);
+    std::optional<size_t>
+    reserveWord();
+    void
+    releaseWord(size_t word);
+
     cudaStream_t stream_;
     int device_;
     std::array<ansLayout, data_types.size()> layouts_{};
     std::byte *scratch_ = nullptr;
     size_t scratchBytes_ = 0;
     size_t scanBytes_ = 0;
+    nvcompAlignmentRequirements_t decodeAlignments_{};
+    unsigned int *deviceResults_ = nullptr;
+    decodeResult *hostResults_ = nullptr;
+    static constexpr size_t bitsPerWord = 64;
+    std::array<uint64_t, verification_words / bitsPerWord> freeWords_{};
     std::array<uint64_t *, 2> idleEncodeResults_{};
     std::mutex mutex_;
 };
