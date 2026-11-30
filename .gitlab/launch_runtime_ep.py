@@ -24,11 +24,9 @@ def main():
     initial = list(range(4))
     if args.plan:
         phases = json.loads(args.plan)
-        initial = list(
-            dict.fromkeys(rank for phase in phases for rank in sorted(phase))
-        )
+        initial = sorted(set().union(*phases))
     devices = os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2,3").split(",")
-    device_for_rank = dict(zip(sorted(initial), devices))
+    device_for_rank = dict(zip(initial, devices))
     launchers = []
 
     def launch(ranks, *extra):
@@ -68,13 +66,25 @@ def main():
         store = dist.TCPStore("127.0.0.1", args.master_port, is_master=False)
         wait_until(lambda: store.check(["test-plan"]))
         plan = json.loads(store.get("test-plan"))[0]
-        seen = set(plan[0])
+        assigned = set(initial)
+        last_phase = {rank: i for i, phase in enumerate(plan) for rank in phase}
         for i in range(1, len(plan)):
-            returning = sorted(seen.intersection(plan[i]).difference(plan[i - 1]))
-            seen.update(plan[i])
-            if returning:
+            active = set(plan[i])
+            assigned -= set(plan[i - 1]) - active
+            missing = active - assigned
+            if missing:
+                # Reaching the highest required ID also claims lower free IDs that return later.
+                highest = max(missing)
+                ranks = [
+                    rank
+                    for rank in initial
+                    if rank <= highest
+                    and rank not in assigned
+                    and last_phase[rank] >= i
+                ]
                 wait_until(lambda: store.check([f"phase/{i}/start"]))
-                launch(returning, "--master-ip", "127.0.0.1")
+                launch(ranks, "--master-ip", "127.0.0.1")
+                assigned.update(ranks)
         wait_until(lambda: all(proc.returncode is not None for proc in launchers))
     except BaseException:
         # Include the GPU workers if a launcher fails or the CI timeout expires.

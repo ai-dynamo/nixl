@@ -263,7 +263,8 @@ validated.
 
 Run `tests/elastic/test_elastic_ep.py` from `runtime/ep` after installing the
 package. Each invocation launches `--num-processes` workers once. Each assigned
-worker uses one visible GPU. Surplus workers exit without initializing a GPU.
+worker uses one visible GPU. Workers that cannot claim a rank at launch exit
+without initializing a GPU, even if a rank will become available in a later phase.
 Use `--help` for workload, format and timing options.
 
 `tests/elastic/test_elastic_ep.py` accepts an inline JSON plan or a
@@ -279,20 +280,19 @@ expansion, CI launches all four workers at startup. Ranks 0 and 1 run the
 first phase. Ranks 2 and 3 initialize and wait for expansion. A manual run
 can also supply those two workers later in a separate invocation.
 
-The plan names the public rank IDs. Initial workers are assigned in order of
-first appearance, with ties broken by ascending ID. A worker exits when its
-rank leaves. If the plan adds that rank again, a fresh invocation supplies a
-new process. CI issues that invocation after the old process exits. Surviving
-workers retain their CUDA graphs. Each membership must form a product of
+Each invocation takes the lowest available public rank IDs that still have work
+in the plan. A worker exits when its rank leaves. If that rank will return, it
+becomes available to a fresh invocation when the next phase opens, after the
+old worker has exited. The new worker waits until the plan activates its rank.
+Surviving workers retain their CUDA graphs. Each membership must form a product of
 domains and positions. In every phase, active ranks run the full eager API
 sweep and check graph replay with both the original and updated routing.
 
-With an explicit single-node plan that starts on all planned GPUs, the initial
-workers discover the physical domain sizes by default. For a partial start,
-the default fixture places all planned ranks in one domain. Use
-`--ranks-per-domain` to specify a different width, or set
-`--max-scaleout-ranks` and `--max-scaleup-ranks` for a multi-node plan.
-The runtime discovers actual peer connectivity.
+The runner defaults to one NVLink domain and reserves capacity through the
+highest public rank ID anywhere in the plan, including gaps. For a multi-domain
+run, supply both `--max-scaleout-ranks` (domains) and `--max-scaleup-ranks`
+(positions per domain). Their product must exceed the highest public rank ID.
+The runtime discovers actual peer connectivity when workers connect.
 
 Omit `--master-ip` on the coordinator to start the Store. Give each joining
 launcher the coordinator's reachable address, the same `--master-port`
@@ -305,8 +305,8 @@ For example, to grow back onto a different node, start two workers on A
 ranks 0–3 to ranks 0 and 1. After B exits, start two workers on C with B's
 settings. They take ranks 2 and 3 for the final four-rank phase.
 
-The built-in plan uses temporary processes to discover the NVLink topology
-before launching its workers.
+When generating a multi-domain plan, the runner probes the local GPUs to
+determine how many positions in each domain are occupied.
 
 ## Phase profiling
 

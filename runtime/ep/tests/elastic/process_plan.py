@@ -24,34 +24,28 @@ def process_store(args, *, server=False):
     )
 
 
-def _claim_workers(store, first_starts, restarts, count, wait_for):
-    key = "claimed-workers"
-    wait_for([key])
+def _claim_workers(store, count):
+    key = "unclaimed-workers"
     # Equal-sized concurrent claims must still have distinguishable CAS results.
     claimant = uuid4().hex
     while True:
         state = store.get(key)
-        started, restarted, _ = json.loads(state)
-        first = first_starts[started:]
-        available = first
-        if restarted < len(restarts):
-            # The coordinator cannot advance past a phase with an unclaimed return.
-            phase = restarts[restarted][0]
-            opened = f"phase/{phase}/start"
-            if store.check([opened]):
-                available = sorted(
-                    first + [job for job in restarts[restarted:] if job[0] == phase]
-                )
-            elif not first:
-                wait_for([opened])
-                continue
-        jobs = available[:count]
-        if not jobs:
+        pending, _ = json.loads(state)
+        available = []
+        for free_phase, rank, first_phase in pending:
+            if free_phase and not store.check([f"phase/{free_phase}/start"]):
+                break
+            available.append((rank, first_phase))
+        if not available:
             return []
-        num_first = len(set(first).intersection(jobs))
-        claim = json.dumps(
-            [started + num_first, restarted + len(jobs) - num_first, claimant]
-        ).encode()
+        jobs = sorted(available)[:count]
+        taken = set(jobs)
+        remaining = [
+            (free_phase, rank, first_phase)
+            for free_phase, rank, first_phase in pending
+            if (rank, first_phase) not in taken
+        ]
+        claim = json.dumps([remaining, claimant]).encode()
         if store.compare_set(key, state, claim) == claim:
             return jobs
 
@@ -65,13 +59,6 @@ def run_process_plan(
         store = process_store(args, server=coordinator)
     spawn = multiprocessing.get_context("spawn")
     children = {}
-    seen = set()
-    first_starts, restarts = [], []
-    for i, phase in enumerate(plan):
-        joining = set(phase).difference(plan[i - 1] if i else ())
-        first_starts.extend((i, rank) for rank in sorted(joining - seen))
-        restarts.extend((i, rank) for rank in sorted(joining & seen))
-        seen.update(phase)
 
     def wait_for(keys=()):
         # Poll the children as well as the Store so a failed worker wakes the
@@ -122,12 +109,21 @@ def run_process_plan(
     admitted = False
     try:
         if coordinator:
-            jobs = first_starts[:num_local]
-            store.set("claimed-workers", json.dumps([len(jobs), 0, ""]))
+            pending = []
+            last_active = {}
+            for i, phase in enumerate(plan):
+                for rank in phase:
+                    previous = last_active.get(rank, -1)
+                    if previous == -1 or previous + 1 != i:
+                        # The phase after departure opens once the old worker has exited.
+                        pending.append((previous + 1, rank, i))
+                    last_active[rank] = i
+            store.set("unclaimed-workers", json.dumps([sorted(pending), ""]))
         else:
-            jobs = _claim_workers(store, first_starts, restarts, num_local, wait_for)
-            admitted = bool(jobs)
-        for local_rank, (first_phase, rank) in enumerate(jobs):
+            wait_for(["phase/0/start"])
+        jobs = _claim_workers(store, num_local)
+        admitted = bool(jobs)
+        for local_rank, (rank, first_phase) in enumerate(jobs):
             # A worker serves one contiguous run of phases on the same GPU.
             last_phase = first_phase
             while last_phase + 1 < len(plan) and rank in plan[last_phase + 1]:
@@ -169,9 +165,6 @@ def run_process_plan(
         wait_for()
 
         if args.save_output:
-            dimensions = (
-                [max_so, max_su] if max_so else json.loads(store.get("geometry"))
-            )
             ranks = [
                 dict(
                     world_rank=rank,
@@ -187,7 +180,7 @@ def run_process_plan(
                 args.save_output,
                 dict(
                     vars(args),
-                    maximum_world=dimensions,
+                    maximum_world=[max_so, max_su],
                     torch_version=str(torch.__version__),
                 ),
                 plan,

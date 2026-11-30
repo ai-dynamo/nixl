@@ -103,25 +103,15 @@ def process_placement(args, plan):
             "Each phase must name a nonempty list of distinct nonnegative rank IDs"
         )
     world = sorted(set().union(*plan))
-    if args.max_scaleout_ranks:
-        max_so, max_su = args.max_scaleout_ranks, args.max_scaleup_ranks
-        if max_so <= 0 or max_su <= 0 or world[-1] >= max_so * max_su:
-            raise ValueError(
-                "--max-scaleout-ranks and --max-scaleup-ranks must be positive "
-                "and cover every world rank in the plan"
-            )
-        return world, max_so, max_su
-    if not args.ranks_per_domain and len(plan[0]) == len(world):
-        # All planned GPUs can participate in topology discovery.
-        return world, 0, 0
-    max_su = args.max_scaleup_ranks or args.ranks_per_domain or (world[-1] + 1)
-    offset = args.position_offset
-    width = args.ranks_per_domain or (max_su - offset)
-    if not 0 <= offset < offset + width <= max_su or any(
-        rank % max_su not in range(offset, offset + width) for rank in world
-    ):
-        raise ValueError("Plan ranks must fit within the configured domain positions")
-    return world, world[-1] // max_su + 1, max_su
+    max_so = args.max_scaleout_ranks or 1
+    max_su = args.max_scaleup_ranks or (world[-1] + 1)
+    if world[-1] >= max_so * max_su:
+        raise ValueError(
+            f"Rank {world[-1]} is outside the declared {max_so} x {max_su} capacity"
+        )
+    if world[0] < args.position_offset:
+        raise ValueError("Plan rank IDs must be at least --position-offset")
+    return world, max_so, max_su
 
 
 def discover_default_width(local_rank, args):
@@ -133,27 +123,6 @@ def discover_default_width(local_rank, args):
     )
     if local_rank == 0:
         store.set("default-width", str(cohort.num_scaleup_ranks))
-
-
-def resolve_initial_geometry(store, plan, world_rank, start_phase, args):
-    if start_phase == 0:
-        world = sorted(plan[0])
-        cohort = NixlBootstrap(
-            store,
-            world.index(world_rank),
-            len(world),
-            world_ranks=world,
-            timeout_seconds=args.store_timeout_secs,
-        )
-        if world_rank == world[0]:
-            width = cohort.num_scaleup_ranks
-            max_su = args.max_scaleup_ranks or width
-            if world != fixture_ranks(len(world), width, max_su, args.position_offset):
-                raise ValueError(
-                    "Initial phase IDs do not match the discovered fixture and --position-offset"
-                )
-            store.set("geometry", json.dumps([len(world) // width, max_su]))
-    return json.loads(store.get("geometry"))
 
 
 def extent_of(phase: Sequence[int], max_su: int, mapping=None) -> Tuple[int, int]:
@@ -1342,10 +1311,6 @@ def run_worker(local_rank, world_rank, start_phase, plan, max_so, max_su, args):
     store = process_store(args)
     if args.max_scaleout_ranks:
         location = worker_location(local_rank)
-    if max_so == max_su == 0:
-        max_so, max_su = resolve_initial_geometry(
-            store, plan, world_rank, start_phase, args
-        )
     buffer = make_buffer(args, world_rank, store, max_so, max_su)
     case = Case(buffer, args)
     graph = None
@@ -1486,7 +1451,7 @@ def make_parser() -> argparse.ArgumentParser:
         "--max-scaleout-ranks",
         type=int,
         default=0,
-        help="maximum number of NVLink domains in an explicit plan; use with --max-scaleup-ranks",
+        help="maximum NVLink domains (default: one); supply with --max-scaleup-ranks",
     )
     parser.add_argument(
         "--benchmark",
@@ -1538,16 +1503,10 @@ def make_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--num-cpu-timeout-secs", type=int, default=100)
     parser.add_argument(
-        "--ranks-per-domain",
-        type=int,
-        default=0,
-        help="local GPUs per physical NVLink domain for an explicit single-node plan",
-    )
-    parser.add_argument(
         "--max-scaleup-ranks",
         type=int,
         default=0,
-        help="declared maximum positions per domain (0 = the job's), e.g. 72 for an NVL72 domain",
+        help="maximum positions per domain (single-domain default: highest public rank ID plus one)",
     )
     return parser
 
@@ -1560,20 +1519,19 @@ if __name__ == "__main__":
     if not 0 <= args.hot_rank_fraction <= 1:
         parser.error("--hot-rank-fraction must be between 0 and 1")
     coordinator = args.master_ip is None
-    if coordinator and args.max_scaleout_ranks and not args.plan:
-        parser.error("--max-scaleout-ranks requires an explicit --plan")
-    if args.max_scaleout_ranks and (args.ranks_per_domain or args.position_offset):
+    if (
+        args.max_scaleout_ranks
+        and min(args.max_scaleout_ranks, args.max_scaleup_ranks) < 1
+    ):
         parser.error(
-            "The plan supplies public IDs when both maxima are explicit; omit "
-            "--ranks-per-domain and --position-offset"
+            "--max-scaleout-ranks requires both topology maxima to be positive"
         )
-    assert (
-        args.position_offset == 0 or args.max_scaleup_ranks > 0
-    ), "--position-offset needs --max-scaleup-ranks"
-    if coordinator and args.ranks_per_domain and not args.plan:
+    if args.plan and args.max_scaleout_ranks and args.position_offset:
         parser.error(
-            "--ranks-per-domain describes the allocation for an explicit --plan"
+            "The plan supplies public IDs when both maxima are explicit; omit --position-offset"
         )
+    if args.position_offset and not 0 < args.position_offset < args.max_scaleup_ranks:
+        parser.error("--position-offset must fit within --max-scaleup-ranks")
     if args.num_processes < 1:
         parser.error("--num-processes must be positive")
     store = process_store(args, server=coordinator)
@@ -1583,19 +1541,22 @@ if __name__ == "__main__":
         )
         if args.plan and load_plan(args.plan) != plan:
             parser.error("--plan differs from the coordinator's plan")
-    elif args.plan:
-        plan = load_plan(args.plan)
-        world, max_so, max_su = process_placement(args, plan)
     else:
-        # The supervisor keeps the store across discovery and every GPU worker lifetime.
-        torch.multiprocessing.spawn(
-            discover_default_width, args=(args,), nprocs=args.num_processes
-        )
-        width = int(store.get("default-width"))
-        max_su = args.max_scaleup_ranks or width
-        max_so = args.num_processes // width
-        world = fixture_ranks(args.num_processes, width, max_su, args.position_offset)
-        plan = default_plan(max_su, world)
+        if args.plan:
+            plan = load_plan(args.plan)
+        else:
+            width = args.num_processes
+            if args.max_scaleout_ranks > 1:
+                torch.multiprocessing.spawn(
+                    discover_default_width, args=(args,), nprocs=args.num_processes
+                )
+                width = int(store.get("default-width"))
+            max_su = args.max_scaleup_ranks or width
+            world = fixture_ranks(
+                args.num_processes, width, max_su, args.position_offset
+            )
+            plan = default_plan(max_su, world)
+        world, max_so, max_su = process_placement(args, plan)
     if any(
         not 0 <= int(p) < len(plan) for p in args.perf_phases.split(",") if p.strip()
     ):
