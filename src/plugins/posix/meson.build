@@ -26,7 +26,9 @@ posix_sources = [
     'posix_backend.h',
     'posix_plugin.cpp',
     'io_queue.h',
-    'io_queue.cpp'
+    'io_queue.cpp',
+    'dmabuf_export.h',
+    'dmabuf_export.cpp'
 ]
 
 posix_compile_flags = []
@@ -48,6 +50,21 @@ if has_io_uring
     message('liburing found, adding io_uring support')
 else
     warning('liburing not found')
+endif
+
+# I/O to VRAM_SEG needs io_uring and a way to export device memory as a dma-buf, which is
+# the ROCm runtime.
+if has_io_uring and rocm_dep.found()
+    hsa_runtime_lib = cpp.find_library('hsa-runtime64', dirs: [rocm_lib_path], required: false)
+    if hsa_runtime_lib.found() and cpp.has_header_symbol('hsa/hsa_ext_amd.h',
+                                                         'hsa_amd_portable_export_dmabuf',
+                                                         include_directories: rocm_inc)
+        posix_compile_flags += ['-DHAVE_ROCM_DMABUF']
+        posix_plugin_deps += [rocm_dep, hsa_runtime_lib]
+        message('ROCm found, adding dma-buf I/O for VRAM_SEG to io_uring')
+    else
+        warning('ROCm runtime (hsa-runtime64) not found, no dma-buf I/O for VRAM_SEG')
+    endif
 endif
 
 if has_posix_aio
