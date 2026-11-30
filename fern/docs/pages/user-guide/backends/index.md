@@ -18,6 +18,10 @@ auto-initialized when the agent is created. In C++ and Rust, you must call
 
 For a detailed explanation of how backends interact with the Transfer Agent, Memory Sections, and Metadata Handler, see [Architecture and Concepts](/nixl/getting-started/architecture).
 
+[NVCOMP](/nixl/user-guide/backend-selection/nvcomp) is a local codec for buffers on the
+same CUDA device. Select it explicitly to encode or decode VRAM. Use a transport backend for
+inter-agent transfers.
+
 ## Memory Types
 
 NIXL provides a unified interface for registering and transferring data across five memory and storage types. Each backend supports a specific subset of these types.
