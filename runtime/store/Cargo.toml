@@ -21,6 +21,8 @@ members = [
     "crates/allocator",
     "crates/logging",
     "crates/manager",
+    "crates/nsconnector",
+    "crates/nsconnector-test-peer",
 ]
 resolver = "3"
 
