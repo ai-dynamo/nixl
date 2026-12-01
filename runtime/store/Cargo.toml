@@ -24,6 +24,7 @@ members = [
     "crates/nsclient",
     "crates/nsconnector",
     "crates/nsconnector-test-peer",
+    "crates/python-bindings",
 ]
 resolver = "3"
 
