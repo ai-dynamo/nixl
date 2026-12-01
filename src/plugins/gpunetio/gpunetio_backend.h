@@ -56,9 +56,10 @@ public:
     ~nixlDocaEngine();
 
     /**
-     * Prepare a native view while the engine GPU is active on the calling thread.
-     * Select the same native_channel for matching local and remote views; remote
-     * descriptors require a completed connection to the engine's single peer.
+     * Prepare a device GET view while the engine GPU is active on the calling thread.
+     * Requires native_qp_count > 0. Select the same native_channel for matching local and
+     * remote views; remote descriptors require a completed connection, and every remote
+     * view must name the same peer while device channels are bound to it.
      * Keep registrations, buffers and views alive through kernels and NIC work.
      */
     nixl_status_t
@@ -153,7 +154,9 @@ public:
     recvRemoteAgentName(int oob_sock_client, std::string &remote_agent);
 
 private:
-    bool nativeMode_ = false;
+    // Device GET QPs per peer, next to the host transfer and notification QPs.
+    uint32_t nativeQpCount_ = 0;
+    // Device GET channels; null when nativeQpCount_ is 0.
     mutable std::unique_ptr<nixlGpunetioNativeState> nativeState_;
     void
     initializeNativeState();

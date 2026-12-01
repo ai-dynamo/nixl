@@ -262,7 +262,9 @@ nixlbenchLaunchDevicePut(const nixlbenchDeviceXferParams &params, unsigned block
         return NIXL_ERR_BACKEND;
     }
 
-    cuda_err = cudaDeviceSynchronize();
+    // Wait for this kernel only: a GPUNETIO backend keeps a progress kernel resident on the
+    // device, so a device-wide synchronization would not return.
+    cuda_err = cudaStreamSynchronize(nullptr);
     if (cuda_err != cudaSuccess) {
         std::cerr << "nixlbench: nixlbenchLaunchDevicePut: synchronize failed: "
                   << cudaGetErrorString(cuda_err) << '\n';

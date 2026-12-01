@@ -304,10 +304,8 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         }
         backend_params["oob_port"] = xferBenchConfig::gpunetio_oob_port;
         if (xferBenchConfig::use_device_api) {
-            // Device GET runs on the native QP pool: one QP per device channel.
-            backend_params["native_device_api"] = "true";
+            // Device GET uses its own QPs, one per device channel.
             backend_params["native_qp_count"] = std::to_string(xferBenchConfig::device_channel_num);
-            backend_params["data_qp_count"] = "1";
         }
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_MOONCAKE)) {
         std::cout << "Mooncake backend" << std::endl;
@@ -2202,11 +2200,13 @@ execDeviceTransfer(nixlMemViewH local_mvh,
     uint64_t *device_xfer_duration_ns = nullptr;
     auto duration_buffer_guard =
         make_scope_guard([&device_post_duration_ns, &device_xfer_duration_ns] {
+            // Stream-ordered like cleanupVramCuda(): cudaFree() would wait for the progress
+            // kernel a GPUNETIO backend keeps resident on the device.
             auto free_buffer = [](uint64_t *buffer) {
                 if (buffer == nullptr) {
                     return;
                 }
-                const cudaError_t error = cudaFree(buffer);
+                const cudaError_t error = cudaFreeAsync(buffer, 0);
                 if (error != cudaSuccess) {
                     std::cerr << "Failed to free Device API duration buffer: "
                               << cudaGetErrorString(error) << std::endl;
@@ -2214,6 +2214,11 @@ execDeviceTransfer(nixlMemViewH local_mvh,
             };
             free_buffer(device_post_duration_ns);
             free_buffer(device_xfer_duration_ns);
+            const cudaError_t error = cudaStreamSynchronize(0);
+            if (error != cudaSuccess) {
+                std::cerr << "Failed to free Device API duration buffers: "
+                          << cudaGetErrorString(error) << std::endl;
+            }
         });
     CHECK_CUDA_ERROR(cudaMalloc(&device_post_duration_ns, duration_bytes),
                      "Failed to allocate Device API post duration buffer");

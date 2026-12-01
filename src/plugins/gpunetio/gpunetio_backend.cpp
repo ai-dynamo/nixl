@@ -239,38 +239,85 @@ parseDataQpCount(const std::string &value) {
     return count;
 }
 
+/**
+ * QPNs a peer sends for its data QP set: the shared READ/WRITE QP, the striped WRITE QPs
+ * (data_qp_count > 1 only) and the device GET QPs (native_qp_count).
+ */
+uint32_t
+dataQpnCount(uint32_t write_count, uint32_t native_count) {
+    return 1 + (write_count > 1 ? write_count : 0) + native_count;
+}
+
+// A set of one QP keeps the legacy format: the bare data QPN. A larger set sends the header
+// {magic, version, data_qp_count, QPN count} and then all its QPNs. The QPN count is
+// data_qp_count + 1 without device GET QPs, as peers that predate them send and check.
 bool
-sendDataQps(int fd, const nixlDocaRdmaQp &peer, uint32_t count) {
-    if (count > 1) {
-        const uint32_t header[]{data_qp_protocol_magic, data_qp_protocol_version, count, count + 1};
+sendDataQps(int fd, const nixlDocaRdmaQp &peer, uint32_t write_count, uint32_t native_count) {
+    const uint32_t qpn_count = dataQpnCount(write_count, native_count);
+    if (qpn_count > 1) {
+        const uint32_t header[]{
+            data_qp_protocol_magic, data_qp_protocol_version, write_count, qpn_count};
         if (!sendAll(fd, header, sizeof(header))) {
             return false;
         }
     }
     return sendAll(fd, &peer.qpn_data, sizeof(peer.qpn_data)) &&
-        (count == 1 || sendAll(fd, peer.qpn_write.data(), count * sizeof(uint32_t)));
+        (write_count == 1 || sendAll(fd, peer.qpn_write.data(), write_count * sizeof(uint32_t))) &&
+        (native_count == 0 || sendAll(fd, peer.qpn_native.data(), native_count * sizeof(uint32_t)));
+}
+
+void
+logDataQpMismatch(uint32_t write_count, uint32_t native_count, const std::string &peer) {
+    NIXL_ERROR << "GPUNETIO data QP set differs from the peer's: local data_qp_count="
+               << write_count << " native_qp_count=" << native_count << ", peer " << peer
+               << "; both peers must use the same data_qp_count and native_qp_count";
 }
 
 nixl_status_t
-recvDataQps(int fd, uint32_t &data_qpn, std::vector<uint32_t> &write_qpns, uint32_t count) {
-    if (count > 1) {
+recvDataQps(int fd,
+            uint32_t write_count,
+            uint32_t native_count,
+            uint32_t &data_qpn,
+            std::vector<uint32_t> &write_qpns,
+            std::vector<uint32_t> &native_qpns) {
+    const uint32_t qpn_count = dataQpnCount(write_count, native_count);
+    if (qpn_count > 1) {
         uint32_t header[4]{};
         if (!recvAll(fd, header, sizeof(header))) {
             return NIXL_ERR_BACKEND;
         }
-        if (header[0] != data_qp_protocol_magic || header[1] != data_qp_protocol_version ||
-            header[2] != count || header[3] != count + 1) {
+        if (header[0] != data_qp_protocol_magic) {
+            logDataQpMismatch(write_count, native_count, "data_qp_count=1 native_qp_count=0");
             return NIXL_ERR_INVALID_PARAM;
         }
-        write_qpns.resize(count);
+        if (header[1] != data_qp_protocol_version) {
+            NIXL_ERROR << "GPUNETIO peer uses data QP protocol version " << header[1]
+                       << ", local version " << data_qp_protocol_version;
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        if (header[2] != write_count || header[3] != qpn_count) {
+            const uint32_t peer_write_qpns = header[2] > 1 ? header[2] : 0;
+            const std::string peer_native_qpns = header[3] > peer_write_qpns ?
+                std::to_string(header[3] - 1 - peer_write_qpns) :
+                "invalid";
+            logDataQpMismatch(write_count,
+                              native_count,
+                              "data_qp_count=" + std::to_string(header[2]) +
+                                  " native_qp_count=" + peer_native_qpns);
+            return NIXL_ERR_INVALID_PARAM;
+        }
     }
+    write_qpns.resize(write_count > 1 ? write_count : 0);
+    native_qpns.resize(native_count);
     if (!recvAll(fd, &data_qpn, sizeof(data_qpn))) {
         return NIXL_ERR_BACKEND;
     }
     if (data_qpn == data_qp_protocol_magic) {
+        logDataQpMismatch(write_count, native_count, "data_qp_count > 1 or native_qp_count > 0");
         return NIXL_ERR_INVALID_PARAM;
     }
-    return count == 1 || recvAll(fd, write_qpns.data(), count * sizeof(uint32_t)) ?
+    return recvAll(fd, write_qpns.data(), write_qpns.size() * sizeof(uint32_t)) &&
+            recvAll(fd, native_qpns.data(), native_qpns.size() * sizeof(uint32_t)) ?
         NIXL_SUCCESS :
         NIXL_ERR_BACKEND;
 }
@@ -283,26 +330,10 @@ recvDataQps(int fd, uint32_t &data_qpn, std::vector<uint32_t> &write_qpns, uint3
 
 nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
     : nixlBackendEngine(init_params,
-                        nixl_backend_capability_t::REMOTE |
-                            (init_params->customParams->count("native_device_api") &&
-                                     init_params->customParams->at("native_device_api") == "true" ?
-                                 nixl_backend_capability_t::NONE :
-                                 nixl_backend_capability_t::NOTIF)) {
+                        nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::NOTIF) {
     std::vector<std::string> ndevs, tmp_gdevs; /* Empty vector */
     doca_error_t result;
     nixl_b_params_t *custom_params = init_params->customParams;
-    const auto native_option = custom_params->find("native_device_api");
-    if (native_option != custom_params->end()) {
-        if (native_option->second != "true" && native_option->second != "false") {
-            throw std::invalid_argument("native_device_api must be true or false");
-        }
-        nativeMode_ = native_option->second == "true";
-    }
-#ifndef NIXL_GPUNETIO_DEVICE_API_HOST
-    if (nativeMode_) {
-        throw std::invalid_argument("GPUNETIO device API is disabled");
-    }
-#endif
     int ret;
     union ibv_gid rgid;
 
@@ -376,22 +407,21 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
         (!parseUnsigned(min_bytes->second, writeStripeMinBytes_) || writeStripeMinBytes_ == 0)) {
         throw std::invalid_argument("write_stripe_min_bytes must be a positive integer");
     }
-    const auto write_qps = parseDataQpCount((*custom_params)["data_qp_count"]);
-    const auto native_qps = nixl::gpunetio::parseNativeQps((*custom_params)["native_qp_count"]);
-    if (!nativeMode_ && native_qps != 1) {
-        throw std::invalid_argument("native_qp_count requires native_device_api");
-    }
-    if (nativeMode_ && write_qps != 1) {
-        throw std::invalid_argument("native mode uses native_qp_count, not data_qp_count");
-    }
-    dataQpCount_ = nativeMode_ ? native_qps : write_qps;
-    if (!nativeMode_ && dataQpCount_ > 1 &&
+    dataQpCount_ = parseDataQpCount((*custom_params)["data_qp_count"]);
+    if (dataQpCount_ > 1 &&
         (nstreams < static_cast<int>(dataQpCount_) ||
          nstreams > static_cast<int>(DOCA_POST_STREAM_NUM))) {
         throw std::invalid_argument("striped WRITE requires data_qp_count <= cuda_streams <= 4");
     }
-    NIXL_INFO << (nativeMode_ ? "Native READ pool QPs per peer: " : "WRITE data QPs per peer: ")
-              << dataQpCount_;
+    nativeQpCount_ = nixl::gpunetio::parseNativeQps((*custom_params)["native_qp_count"]);
+#ifndef NIXL_GPUNETIO_DEVICE_API_HOST
+    if (nativeQpCount_ > 0) {
+        throw std::invalid_argument(
+            "native_qp_count > 0 needs NIXL built with -Dgpunetio_device_api=enabled");
+    }
+#endif
+    NIXL_INFO << "WRITE data QPs per peer: " << dataQpCount_;
+    NIXL_INFO << "Device GET QPs per peer: " << nativeQpCount_;
     NIXL_INFO << "OOB listen port: " << local_port;
 
     // Reject an unusable explicit interface before acquiring RDMA/GPU resources.
@@ -489,12 +519,12 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
         }
     }
 
-    if (nativeMode_) {
+    // Set up device GET channels before the host transfer state: a failure here can still
+    // release what was acquired so far, while the resident progress kernel, once launched,
+    // only stops in the destructor.
+    if (nativeQpCount_ > 0) {
         try {
             initializeNativeState();
-            if (progressThreadStart() != NIXL_SUCCESS) {
-                throw std::runtime_error("Failed to start GPUNETIO connection thread");
-            }
         }
         catch (...) {
             nativeState_.reset();
@@ -507,7 +537,6 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
             rollbackOobDevice(ddev, verbs_pd, verbs_context);
             throw;
         }
-        return;
     }
 
     // DOCA_GPU_MEM_TYPE_GPU_CPU == GDRCopy
@@ -655,10 +684,8 @@ nixlDocaEngine::~nixlDocaEngine() {
     NIXL_DEBUG << "Before progressThreadStop ";
     progressThreadStop();
 
-    if (!nativeMode_) {
-        *reinterpret_cast<volatile uint32_t *>(&gpu_state_cpu->control) =
-            DOCA_GPU_EXIT | DOCA_GPU_ABORT;
-    }
+    *reinterpret_cast<volatile uint32_t *>(&gpu_state_cpu->control) =
+        DOCA_GPU_EXIT | DOCA_GPU_ABORT;
     nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
     if (cuda_device.status() != cudaSuccess) {
         NIXL_ERROR << "Cannot select GPUNETIO engine device; retaining device resources";
@@ -667,16 +694,19 @@ nixlDocaEngine::~nixlDocaEngine() {
         retainedQp_.release();
         return;
     }
-    if (!nativeMode_) {
-        nixlDocaEngineCheckCudaError(cudaStreamSynchronize(wait_stream), "stream synchronize");
-        nixlDocaEngineCheckCudaError(cudaStreamDestroy(wait_stream), "stream destroy");
-        for (int i = 0; i < nstreams; i++) {
-            nixlDocaEngineCheckCudaError(cudaStreamSynchronize(post_stream[i]),
-                                         "stream synchronize");
-            nixlDocaEngineCheckCudaError(cudaStreamDestroy(post_stream[i]), "stream destroy");
-        }
-    } else if (nativeState_ && !nativeState_->lanesIdle()) {
-        NIXL_ERROR << "Native lanes not idle or snapshot failed; retaining dependent resources";
+    NIXL_DEBUG << "Before cudaStreamSynchronize ";
+    nixlDocaEngineCheckCudaError(cudaStreamSynchronize(wait_stream), "stream synchronize");
+    nixlDocaEngineCheckCudaError(cudaStreamDestroy(wait_stream), "stream destroy");
+
+    for (int i = 0; i < nstreams; i++) {
+        NIXL_DEBUG << "Before cudaStreamSynchronize post_stream " << i;
+        nixlDocaEngineCheckCudaError(cudaStreamSynchronize(post_stream[i]), "stream synchronize");
+        nixlDocaEngineCheckCudaError(cudaStreamDestroy(post_stream[i]), "stream destroy");
+    }
+    // Busy or failed device GET channels can still use their QPs, views and registrations.
+    if (nativeState_ && !nativeState_->lanesIdle()) {
+        NIXL_ERROR << "Device GET channels not idle or snapshot failed; retaining dependent "
+                      "resources";
         nativeState_.release();
         retainedQp_.release();
         return;
@@ -718,14 +748,13 @@ nixlDocaEngine::~nixlDocaEngine() {
     }
     notifMap.clear();
     nativeState_.reset();
-    if (!nativeMode_) {
-        doca_gpu_mem_free(gdevs[0].second, xferReqRingGpu);
-        doca_gpu_mem_free(gdevs[0].second, gpu_state_gpu);
-        doca_gpu_mem_free(gdevs[0].second, host_state_gpu_);
-        doca_gpu_mem_free(gdevs[0].second, notif_fill_gpu);
-        doca_gpu_mem_free(gdevs[0].second, notif_progress_gpu);
-        doca_gpu_mem_free(gdevs[0].second, notif_send_gpu);
-    }
+
+    doca_gpu_mem_free(gdevs[0].second, xferReqRingGpu);
+    doca_gpu_mem_free(gdevs[0].second, gpu_state_gpu);
+    doca_gpu_mem_free(gdevs[0].second, host_state_gpu_);
+    doca_gpu_mem_free(gdevs[0].second, notif_fill_gpu);
+    doca_gpu_mem_free(gdevs[0].second, notif_progress_gpu);
+    doca_gpu_mem_free(gdevs[0].second, notif_send_gpu);
 
     result = doca_gpu_destroy(gdevs[0].second);
     if (result != DOCA_SUCCESS) {
@@ -765,9 +794,6 @@ nixlDocaEngine::~nixlDocaEngine() {
 
 nixl_status_t
 nixlDocaEngine::nixlDocaInitNotif(const std::string &remote_agent, doca_dev *dev, doca_gpu *gpu) {
-    if (nativeMode_) {
-        return NIXL_SUCCESS;
-    }
     const nixl_status_t completion_status =
         nixl::gpunetio::completionStatus(&host_state_cpu_->failed);
     if (completion_status != NIXL_SUCCESS) {
@@ -1049,6 +1075,19 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
             }
             rdma_qp->writeProgrammed.resize(dataQpCount_, false);
         }
+        for (uint32_t index = 0; index < nativeQpCount_; ++index) {
+            auto qp =
+                std::make_unique<nixl::doca::verbs::qp>(gdevs[0].second,
+                                                        ddev,
+                                                        verbs_context,
+                                                        verbs_pd,
+                                                        RDMA_SEND_QUEUE_SIZE,
+                                                        RDMA_RECV_QUEUE_SIZE,
+                                                        DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB);
+            rdma_qp->qpn_native.push_back(doca_verbs_qp_get_qpn(qp->get_qp()));
+            rdma_qp->qp_native.push_back(std::move(qp));
+        }
+        rdma_qp->nativeProgrammed.resize(nativeQpCount_, false);
     }
     catch (const nixl::doca::verbs::teardown_error &e) {
         NIXL_ERROR << e.what();
@@ -1144,6 +1183,7 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
     uint32_t lack = 0, rack = 1;
     uint32_t remote_qpn_data = 0, remote_qpn_notif = 0, remote_lid = 0;
     std::vector<uint32_t> remote_write_qpns;
+    std::vector<uint32_t> remote_native_qpns;
     doca_verbs_gid remote_gid{};
 
     {
@@ -1157,7 +1197,7 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
 
     NIXL_DEBUG << "connectClientRdmaQp: Send to server data qp connection details";
     // Data QP
-    if (!sendDataQps(oob_sock_client, *rdma_qp, dataQpCount_)) {
+    if (!sendDataQps(oob_sock_client, *rdma_qp, dataQpCount_, nativeQpCount_)) {
         NIXL_ERROR << "Failed to send connection details";
         result = DOCA_ERROR_CONNECTION_ABORTED;
         return NIXL_ERR_BACKEND;
@@ -1184,8 +1224,12 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
 
     // Data QP
     NIXL_DEBUG << "connectClientRdmaQp: Receive client remote data qp connection details";
-    const auto data_qp_status =
-        recvDataQps(oob_sock_client, remote_qpn_data, remote_write_qpns, dataQpCount_);
+    const auto data_qp_status = recvDataQps(oob_sock_client,
+                                            dataQpCount_,
+                                            nativeQpCount_,
+                                            remote_qpn_data,
+                                            remote_write_qpns,
+                                            remote_native_qpns);
     if (data_qp_status != NIXL_SUCCESS) {
         NIXL_ERROR << "Failed to receive remote connection details";
         result = DOCA_ERROR_CONNECTION_ABORTED;
@@ -1218,7 +1262,8 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
     std::unique_lock<std::mutex> lock(connectLock);
     if (rdma_qp->dataProgrammed || rdma_qp->notifProgrammed) {
         if (rdma_qp->rqpn_data != remote_qpn_data || rdma_qp->rqpn_write != remote_write_qpns ||
-            rdma_qp->rqpn_notif != remote_qpn_notif || rdma_qp->remote_lid != remote_lid ||
+            rdma_qp->rqpn_native != remote_native_qpns || rdma_qp->rqpn_notif != remote_qpn_notif ||
+            rdma_qp->remote_lid != remote_lid ||
             memcmp(rdma_qp->remote_gid.raw, remote_gid.raw, sizeof(remote_gid.raw)) != 0) {
             NIXL_ERROR << "Remote QP route changed during retry";
             return NIXL_ERR_BACKEND;
@@ -1226,6 +1271,7 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
     } else {
         rdma_qp->rqpn_data = remote_qpn_data;
         rdma_qp->rqpn_write = remote_write_qpns;
+        rdma_qp->rqpn_native = remote_native_qpns;
         rdma_qp->rqpn_notif = remote_qpn_notif;
         rdma_qp->remote_gid = remote_gid;
         rdma_qp->remote_lid = remote_lid;
@@ -1259,6 +1305,21 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
                 return NIXL_ERR_BACKEND;
             }
             rdma_qp->writeProgrammed[index] = true;
+        }
+    }
+
+    for (size_t index = 0; index < rdma_qp->qp_native.size(); ++index) {
+        if (!rdma_qp->nativeProgrammed[index]) {
+            result = connect_verbs_qp(this,
+                                      rdma_qp->qp_native[index]->get_qp(),
+                                      remote_native_qpns[index],
+                                      remote_gid,
+                                      remote_lid);
+            if (result != DOCA_SUCCESS) {
+                NIXL_ERROR << "Failed to connect device GET QP " << index;
+                return NIXL_ERR_BACKEND;
+            }
+            rdma_qp->nativeProgrammed[index] = true;
         }
     }
 
@@ -1360,6 +1421,7 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
     uint32_t lack = 0, rack = 1;
     uint32_t remote_qpn_data = 0, remote_qpn_notif = 0, remote_lid = 0;
     std::vector<uint32_t> remote_write_qpns;
+    std::vector<uint32_t> remote_native_qpns;
     doca_verbs_gid remote_gid{};
 
     {
@@ -1375,12 +1437,17 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
 
     // Data QP
     NIXL_DEBUG << "Server Receive client remote data qp connection details";
-    const auto data_qp_status =
-        recvDataQps(oob_sock_client, remote_qpn_data, remote_write_qpns, dataQpCount_);
+    const auto data_qp_status = recvDataQps(oob_sock_client,
+                                            dataQpCount_,
+                                            nativeQpCount_,
+                                            remote_qpn_data,
+                                            remote_write_qpns,
+                                            remote_native_qpns);
     if (data_qp_status != NIXL_SUCCESS) {
-        if (data_qp_status == NIXL_ERR_INVALID_PARAM && dataQpCount_ > 1) {
-            // Let the peer diagnose the pool mismatch from our header, not EOF.
-            sendDataQps(oob_sock_client, *rdma_qp, dataQpCount_);
+        if (data_qp_status == NIXL_ERR_INVALID_PARAM &&
+            dataQpnCount(dataQpCount_, nativeQpCount_) > 1) {
+            // Let the peer diagnose the QP set mismatch from our header, not EOF.
+            sendDataQps(oob_sock_client, *rdma_qp, dataQpCount_, nativeQpCount_);
         }
         NIXL_ERROR << "Failed to receive remote connection details";
         result = DOCA_ERROR_CONNECTION_ABORTED;
@@ -1409,7 +1476,7 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
 
     // Data QP
     NIXL_DEBUG << "Server Send remote notif qp connection details";
-    if (!sendDataQps(oob_sock_client, *rdma_qp, dataQpCount_)) {
+    if (!sendDataQps(oob_sock_client, *rdma_qp, dataQpCount_, nativeQpCount_)) {
         NIXL_ERROR << "Failed to send connection details";
         result = DOCA_ERROR_CONNECTION_ABORTED;
         return NIXL_ERR_BACKEND;
@@ -1442,7 +1509,8 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
     std::unique_lock<std::mutex> lock(connectLock);
     if (rdma_qp->dataProgrammed || rdma_qp->notifProgrammed) {
         if (rdma_qp->rqpn_data != remote_qpn_data || rdma_qp->rqpn_write != remote_write_qpns ||
-            rdma_qp->rqpn_notif != remote_qpn_notif || rdma_qp->remote_lid != remote_lid ||
+            rdma_qp->rqpn_native != remote_native_qpns || rdma_qp->rqpn_notif != remote_qpn_notif ||
+            rdma_qp->remote_lid != remote_lid ||
             memcmp(rdma_qp->remote_gid.raw, remote_gid.raw, sizeof(remote_gid.raw)) != 0) {
             NIXL_ERROR << "Remote QP route changed during retry";
             return NIXL_ERR_BACKEND;
@@ -1450,6 +1518,7 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
     } else {
         rdma_qp->rqpn_data = remote_qpn_data;
         rdma_qp->rqpn_write = remote_write_qpns;
+        rdma_qp->rqpn_native = remote_native_qpns;
         rdma_qp->rqpn_notif = remote_qpn_notif;
         rdma_qp->remote_gid = remote_gid;
         rdma_qp->remote_lid = remote_lid;
@@ -1483,6 +1552,21 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
                 return NIXL_ERR_BACKEND;
             }
             rdma_qp->writeProgrammed[index] = true;
+        }
+    }
+
+    for (size_t index = 0; index < rdma_qp->qp_native.size(); ++index) {
+        if (!rdma_qp->nativeProgrammed[index]) {
+            result = connect_verbs_qp(this,
+                                      rdma_qp->qp_native[index]->get_qp(),
+                                      remote_native_qpns[index],
+                                      remote_gid,
+                                      remote_lid);
+            if (result != DOCA_SUCCESS) {
+                NIXL_ERROR << "Failed to connect device GET QP " << index;
+                return NIXL_ERR_BACKEND;
+            }
+            rdma_qp->nativeProgrammed[index] = true;
         }
     }
 
@@ -1636,15 +1720,6 @@ nixl_status_t
 nixlDocaEngine::registerMem(const nixlBlobDesc &mem,
                             const nixl_mem_t &nixl_mem,
                             nixlBackendMD *&out) {
-    if (nativeMode_) {
-        cudaPointerAttributes attr{};
-        if (cudaPointerGetAttributes(&attr, reinterpret_cast<void *>(mem.addr)) != cudaSuccess ||
-            !((nixl_mem == VRAM_SEG && mem.devId == gdevs[0].first &&
-               attr.type == cudaMemoryTypeDevice && attr.device == int(gdevs[0].first)) ||
-              (nixl_mem == DRAM_SEG && attr.type == cudaMemoryTypeHost))) {
-            return NIXL_ERR_NOT_SUPPORTED;
-        }
-    }
     auto priv = std::make_unique<nixlDocaPrivateMetadata>();
     std::stringstream ss;
 
@@ -1721,7 +1796,7 @@ nixlDocaEngine::loadRemoteMD(const nixlBlobDesc &input,
     {
         std::lock_guard<std::mutex> lock(remoteConnLock);
         auto search = remoteConnMap.find(remote_agent);
-        if (search == remoteConnMap.end() || (nativeMode_ && !search->second.connected)) {
+        if (search == remoteConnMap.end()) {
             return NIXL_ERR_NOT_FOUND;
         }
         conn = search->second;
@@ -1768,9 +1843,6 @@ nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
                          const std::string &remote_agent,
                          nixlBackendReqH *&handle,
                          const nixl_opt_b_args_t *opt_args) const {
-    if (nativeMode_) {
-        return NIXL_ERR_NOT_SUPPORTED;
-    }
     uint32_t pos;
     nixlDocaBckndReq *treq;
     nixlDocaPrivateMetadata *lmd;
@@ -2073,9 +2145,6 @@ nixlDocaEngine::postXfer(const nixl_xfer_op_t &operation,
                          const std::string &remote_agent,
                          nixlBackendReqH *&handle,
                          const nixl_opt_b_args_t *opt_args) const {
-    if (nativeMode_) {
-        return NIXL_ERR_NOT_SUPPORTED;
-    }
     nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
     if (cuda_device.status() != cudaSuccess) {
         return NIXL_ERR_BACKEND;

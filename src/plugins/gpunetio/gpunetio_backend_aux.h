@@ -65,16 +65,23 @@ namespace nixl::gpunetio {
 
 inline constexpr uint32_t maxNativeQps = 32;
 
+#ifdef NIXL_GPUNETIO_DEVICE_API_HOST
+inline constexpr uint32_t defaultNativeQps = 1;
+#else
+inline constexpr uint32_t defaultNativeQps = 0;
+#endif
+
+/** Device GET QPs per peer; 0 creates none and disables device GET. */
 inline uint32_t
 parseNativeQps(std::string_view value) {
     if (value.empty()) {
-        return 1;
+        return defaultNativeQps;
     }
     uint32_t count = 0;
     const auto result = std::from_chars(value.data(), value.data() + value.size(), count);
-    if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || count == 0 ||
+    if (result.ec != std::errc{} || result.ptr != value.data() + value.size() ||
         count > maxNativeQps) {
-        throw std::invalid_argument("native_qp_count must be an integer in [1, 32]");
+        throw std::invalid_argument("native_qp_count must be an integer in [0, 32]");
     }
     return count;
 }
@@ -319,11 +326,20 @@ struct nixlDocaRdmaQp {
     std::vector<uint32_t> qpn_write;
     std::vector<uint32_t> rqpn_write;
     std::vector<bool> writeProgrammed;
+    // Device GET channels. Only device kernels post on them, never the host progress kernels:
+    // device completion checks every CQE of its QP in FIFO order.
+    std::vector<std::unique_ptr<nixl::doca::verbs::qp>> qp_native;
+    std::vector<uint32_t> qpn_native;
+    std::vector<uint32_t> rqpn_native;
+    std::vector<bool> nativeProgrammed;
 
     bool
     closeDataQps() {
         bool closed = qp_data == nullptr || qp_data->close();
         for (auto &qp : qp_write) {
+            closed = qp->close() && closed;
+        }
+        for (auto &qp : qp_native) {
             closed = qp->close() && closed;
         }
         return closed;

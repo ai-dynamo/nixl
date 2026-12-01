@@ -213,7 +213,7 @@ if $HAS_GPU ; then
             done
         done
     done
-    # Device API GET on the native QP pool (build.sh enables it with DOCA 3.5+):
+    # Device API GET on the device GET QPs (build.sh enables it with DOCA 3.5+):
     # 4 THREAD-level groups and 2 WARP-level groups, sharing 2 channels.
     if pkg-config --atleast-version=3.5 doca-gpunetio 2>/dev/null; then
         for num_threads in 4 64; do
