@@ -16,6 +16,8 @@
 [workspace]
 members = [
     "crates/types",
+    "crates/rpc",
+    "crates/ipc",
     "crates/allocator",
     "crates/logging",
 ]
@@ -40,7 +42,9 @@ anodized = "=0.7.0"
 bitvec = "1"
 clap = { version = "4", features = ["derive"] }
 nixl-store-types = { path = "crates/types" }
+nixl-store-rpc = { path = "crates/rpc" }
 nixl-store-allocator = { path = "crates/allocator" }
+nixl-store-ipc = { path = "crates/ipc" }
 nixl-store-logging = { path = "crates/logging" }
 prost = "0.13"
 rand = "0.8"
