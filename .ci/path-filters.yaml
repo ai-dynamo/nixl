@@ -10,6 +10,8 @@ components:
     - .ci/docs/**
     - skills/**
     - "*.md"
+  nixl_store:
+    - runtime/store/**
   # Everything else. One entry per top-level path so a new top-level directory
   # has to be classified here explicitly.
   all:
