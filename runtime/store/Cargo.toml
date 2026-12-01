@@ -21,6 +21,7 @@ members = [
     "crates/allocator",
     "crates/logging",
     "crates/manager",
+    "crates/nsclient",
     "crates/nsconnector",
     "crates/nsconnector-test-peer",
 ]
@@ -49,6 +50,7 @@ nixl-store-rpc = { path = "crates/rpc" }
 nixl-store-allocator = { path = "crates/allocator" }
 nixl-store-ipc = { path = "crates/ipc" }
 nixl-store-logging = { path = "crates/logging" }
+nixl-sys = { path = "../../src/bindings/rust" }
 prost = "0.13"
 rand = "0.8"
 thiserror = "2"
