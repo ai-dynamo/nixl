@@ -201,13 +201,11 @@ public:
      * @brief Append new terminal descriptor events selected by the request's trackFlags.
      *
      * An event index is the position of the original descriptor pair in the request.
-     * For a symmetric compressed WRITE, success events appear only after successful
-     * final completion, including peer confirmation. The size includes the original
-     * lengths of raw chunks. A failing multi-descriptor WRITE appends no events.
-     * Plain requests use the underlying agent's event support after success. A failed
-     * single-pair plain request appends its terminal error once when error tracking
-     * is enabled. Multi-pair requests append no results on failure, and polls during
-     * progress append nothing.
+     * Success events appear only after whole-request success. Symmetric compressed
+     * READ and WRITE sizes sum a pair's encoded and raw chunk lengths. Plain
+     * requests use the underlying agent's success events.
+     * Pending requests append no events. On failure only a single-pair request
+     * can append its requested error event, once.
      *
      * @param req_hndl Transfer request handle
      * @param events_out Append-only descriptor events
