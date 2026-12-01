@@ -15,7 +15,10 @@
 
 fs = import('fs')
 
-packages = ['"nixl"', '"nixl.runtime"']
+packages = ['"nixl"']
+if get_option('build_nixl_ep_runtime')
+  packages += '"nixl.runtime"'
+endif
 if get_option('build_nixl_ep')
   packages += '"nixl_ep"'
 endif
