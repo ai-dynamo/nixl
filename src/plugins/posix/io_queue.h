@@ -73,6 +73,9 @@ public:
         return NIXL_ERR_NOT_SUPPORTED;
     }
 
+    /** Release @p buf_index. I/O queued for it that has not completed still goes to its
+     * dma-buf, and the index is not handed out again before that I/O completes. No more I/O
+     * can be queued for it. */
     virtual void
     unregisterDmabuf(uint32_t buf_index) {}
 

@@ -19,6 +19,7 @@
 // through the io_uring queue of the POSIX backend, the storage device doing DMA straight
 // to/from the dma-buf. See dmabuf_test_common.h for what it needs.
 
+#include <functional>
 #include <string>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -47,7 +48,11 @@ ioDone(void *ctx, uint32_t, int error) {
 
 // One I/O per block, to block offsets within the dma-buf.
 bool
-queueTransfer(nixlPosixIOQueue &queue, int fd, uint32_t buf_index, bool read) {
+queueTransfer(nixlPosixIOQueue &queue,
+              int fd,
+              uint32_t buf_index,
+              bool read,
+              const std::function<bool()> &before_post = {}) {
     ioCounts counts;
     for (size_t i = 0; i < num_blocks; i++) {
         const size_t off = i * block_size;
@@ -55,6 +60,9 @@ queueTransfer(nixlPosixIOQueue &queue, int fd, uint32_t buf_index, bool read) {
             NIXL_SUCCESS) {
             return false;
         }
+    }
+    if (before_post && !before_post()) {
+        return false;
     }
     if (queue.post() < 0) {
         return false;
@@ -125,6 +133,39 @@ testUdmabuf(const char *path) {
 
         queue->unregisterDmabuf(buf_index);
     }
+
+    // Queued I/O goes to the dma-buf it was queued for, also if that is unregistered and
+    // another one registered before the I/O is submitted.
+    const int other_mem_fd = memfd_create("nixl-posix-dmabuf-test-other", MFD_ALLOW_SEALING);
+    TEST_CHECK(other_mem_fd >= 0, "memfd_create: " << strerror(errno));
+    TEST_CHECK(ftruncate(other_mem_fd, total_size) == 0, "ftruncate: " << strerror(errno));
+    TEST_CHECK(fcntl(other_mem_fd, F_ADD_SEALS, F_SEAL_SHRINK) == 0,
+               "F_SEAL_SHRINK: " << strerror(errno));
+    create.memfd = other_mem_fd; // left zeroed, unlike the pattern
+    const int other_dmabuf_fd = ioctl(dev_fd, UDMABUF_CREATE, &create);
+    TEST_CHECK(other_dmabuf_fd >= 0, "UDMABUF_CREATE: " << strerror(errno));
+
+    fillPattern(pattern.data(), total_size, 0x7265757300000000ULL);
+    memcpy(mem, pattern.data(), total_size);
+    uint32_t buf_index = 0;
+    uint32_t other_index = 0;
+    TEST_CHECK(queue->registerDmabuf(dmabuf_fd, fd, buf_index) == NIXL_SUCCESS,
+               "registering the udmabuf for " << path);
+    const auto replace = [&]() {
+        ioCounts unused;
+        queue->unregisterDmabuf(buf_index);
+        return queue->registerDmabuf(other_dmabuf_fd, fd, other_index) == NIXL_SUCCESS &&
+            other_index != buf_index &&
+            queue->enqueueDmabuf(fd, buf_index, 0, block_size, 0, false, ioDone, &unused) !=
+            NIXL_SUCCESS;
+    };
+    TEST_CHECK(queueTransfer(*queue, fd, buf_index, false, replace),
+               "write from a udmabuf that was unregistered while the write was queued");
+    TEST_CHECK(targetHolds(path, pattern.data()),
+               "the target does not hold what was queued from the unregistered udmabuf");
+    queue->unregisterDmabuf(other_index);
+    close(other_dmabuf_fd);
+    close(other_mem_fd);
 
     close(fd);
     munmap(mem, total_size);
