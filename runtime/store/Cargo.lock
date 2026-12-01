@@ -419,6 +419,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "nixl-store-nsconnector"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nixl-store-ipc",
+ "nixl-store-types",
+ "rustix",
+ "thiserror",
+]
+
+[[package]]
+name = "nixl-store-nsconnector-test-peer"
+version = "0.1.0"
+dependencies = [
+ "nixl-store-ipc",
+ "nixl-store-types",
+ "rustix",
+]
+
+[[package]]
 name = "nixl-store-rpc"
 version = "0.1.0"
 dependencies = [
