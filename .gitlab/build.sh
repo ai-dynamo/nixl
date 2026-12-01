@@ -36,7 +36,7 @@ EXTRA_BUILD_ARGS=${3:-""}
 NIXL_BUILD_DIR=${NIXL_BUILD_DIR:-nixl_build}
 NIXLBENCH_BUILD_DIR=${NIXLBENCH_BUILD_DIR:-nixlbench_build}
 # UCX_VERSION is the version of UCX to build override default with env variable.
-UCX_VERSION=${UCX_VERSION:-v1.23.x}
+UCX_VERSION=${UCX_VERSION:-v1.24.x}
 # LIBFABRIC_VERSION is the version of libfabric to build override default with env variable.
 LIBFABRIC_VERSION=${LIBFABRIC_VERSION:-v2.7.0}
 # Abseil and gRPC versions for consistent toolchain build.
@@ -207,23 +207,13 @@ else
         mpmath typing-extensions sympy numpy \
         networkx MarkupSafe fsspec filelock jinja2 nanobind
 
-    # Use system torch if present (>=2.7), else install it from the CUDA-matched
-    # PyTorch index. Detection mirrors contrib/Dockerfile (#1383); the
-    # nvcr.io/nvidia/pytorch base ships torch and has no cu133 wheel index.
+    # Use system torch if present (>=2.7), else install it from the PyTorch
+    # index; the nvcr.io/nvidia/pytorch base ships torch.
     if _torch_check_err=$(python3 -c "import torch; v=torch.__version__.split('.')[:2]; assert (int(v[0]),int(v[1])) >= (2,7)" 2>&1); then
         echo "Using PyTorch from system site-packages"
     else
         echo "System torch check failed: ${_torch_check_err}" >&2
-        cuda_version=$(nvcc --version | grep -oP 'release \K[0-9]+\.[0-9]+')
-        if [ -z "$cuda_version" ]; then
-            echo "ERROR: unable to determine CUDA version from nvcc" >&2
-            exit 1
-        fi
-        if [ "${cuda_version%%.*}" = "13" ]; then
-            torch_cu_tag="cu130"
-        else
-            torch_cu_tag="cu$(echo "${cuda_version}" | tr -d .)"
-        fi
+        torch_cu_tag="cu130"
         $SUDO pip3 --no-cache-dir install --break-system-packages \
             --index-url "https://download.pytorch.org/whl/${torch_cu_tag}" torch
     fi
@@ -404,7 +394,7 @@ else
 
     ( \
       cd ${BUILD_TMP} && \
-      MOONCAKE_VERSION="${MOONCAKE_VERSION:-v0.3.10.post1}" && \
+      MOONCAKE_VERSION="${MOONCAKE_VERSION:-v0.3.14}" && \
       echo "MOONCAKE_VERSION: ${MOONCAKE_VERSION}" && \
       git clone --depth 1 --branch "${MOONCAKE_VERSION}" https://github.com/kvcache-ai/Mooncake.git && \
       cd Mooncake && \
@@ -412,7 +402,7 @@ else
       sed -i 's/^\([[:space:]]*\)install_go$/\1true/' dependencies.sh && \
       $SUDO bash dependencies.sh -y && \
       mkdir build && cd build && \
-      cmake .. -DBUILD_SHARED_LIBS=ON -DWITH_STORE=OFF -G Ninja && \
+      cmake .. -DBUILD_SHARED_LIBS=ON -DWITH_STORE=OFF -DWITH_STORE_RUST=OFF -G Ninja && \
       ninja -j"$NPROC" && \
       $SUDO ninja install && \
       $SUDO ldconfig && \
@@ -500,6 +490,9 @@ if [ -n "$PRE_INSTALLED_NIXL_ENV" ]; then
 else
     if [ "${BUILD_NIXL_EP}" = "true" ]; then
         EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} -Dbuild_nixl_ep=true"
+    fi
+    if [ "${BUILD_NIXL_EP_RUNTIME:-false}" = "true" ]; then
+        EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} -Dbuild_nixl_ep_runtime=true"
     fi
     # When NIXL_PYTHON is set (currently only by test-dl-ep-matrix.yaml), build and
     # install NIXL EP against vLLM's Python/Torch venv to prevent ABI mismatches.
