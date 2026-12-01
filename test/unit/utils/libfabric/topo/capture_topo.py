@@ -69,6 +69,7 @@ p5en.48xl-topo.xml.
 import argparse
 import ctypes
 import glob
+import logging
 import os
 import re
 import shutil
@@ -80,6 +81,7 @@ from datetime import date
 from xml.sax.saxutils import escape
 
 TIMEOUT = 120  # seconds per external command
+log = logging.getLogger("capture_topo")
 
 # --------------------------------------------------------------------------
 # Capture
@@ -308,17 +310,18 @@ def capture(raw):
     devices = len(re.findall(r'osdev_type="3"', xml))
     guids = len(re.findall(r'name="NodeGUID"', xml))
     version = run(["lstopo-no-graphics", "--version"]).split()
-    print(
-        f"hwloc {version[-1] if version else '?'}, {devices} RDMA device(s), "
-        f"{guids} with a NodeGUID, {len(gpus)} NVIDIA GPU(s)"
+    log.info(
+        "hwloc %s, %d RDMA device(s), %d with a NodeGUID, %d NVIDIA GPU(s)",
+        version[-1] if version else "?",
+        devices,
+        guids,
+        len(gpus),
     )
     for bus, info in sorted(gpus.items()):
-        print(
-            f"  GPU {bus}: "
-            + (", ".join(f"{k}={v}" for k, v in sorted(info.items())) or "-")
-        )
+        facts = ", ".join(f"{k}={v}" for k, v in sorted(info.items()))
+        log.info("  GPU %s: %s", bus, facts or "-")
     rates = sorted({v["NIXLPort1Rate"] for v in rdma_devices.values()})
-    print(f"  RDMA port rates (Gb/s): {', '.join(rates) or '-'}")
+    log.info("  RDMA port rates (Gb/s): %s", ", ".join(rates) or "-")
     missing = (set(gpus) | set(rdma_devices)) - found
     if missing:
         warn(f"not found in the capture: {', '.join(sorted(missing))}")
@@ -570,7 +573,7 @@ def sanitize(lines, hostnames):
 
 
 def warn(message):
-    print(f"warning: {message}", file=sys.stderr)
+    log.warning("warning: %s", message)
 
 
 def write(path, lines):
@@ -603,6 +606,7 @@ def main():
         help="a host name to remove (repeatable)",
     )
     args = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
     hostnames = list(args.hostname)
     if args.sanitize is not None:
         text = read(args.sanitize)
@@ -616,10 +620,10 @@ def main():
         host = socket.gethostname()
         hostnames += [host, host.split(".")[0], socket.getfqdn()]
     out, report, fails = sanitize(lines, hostnames)
-    print(f"{args.sanitize or 'capture'} -> {args.out}: " + "\n  ".join(report))
+    log.info("%s -> %s: %s", args.sanitize or "capture", args.out, "\n  ".join(report))
     if fails:
         for fail in fails:
-            print(f"FAIL: {fail}", file=sys.stderr)
+            log.error("FAIL: %s", fail)
         hint = (
             "" if args.sanitize is not None or args.raw else "; --raw saves the capture"
         )
