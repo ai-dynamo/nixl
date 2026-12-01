@@ -46,6 +46,9 @@ parseFieldLength(std::string_view wire, size_t offset, std::string_view tag, boo
     if (wire.size() - header_end <= len) {
         return fail("incomplete data");
     }
+    if (wire[header_end + len] != '|') {
+        return fail("missing field separator");
+    }
     return len;
 }
 

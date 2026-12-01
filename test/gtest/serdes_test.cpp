@@ -53,6 +53,8 @@ expectRejectedField(nixlSerDes &reader, const std::string &tag, const char *reas
     EXPECT_EQ(reader.getBuf(tag, output.data(), output.size()), NIXL_ERR_MISMATCH);
     EXPECT_EQ(output, original);
     EXPECT_EQ(log.getIgnoredCount(), 3u);
+    EXPECT_EQ(reader.getBufLen(tag), -1);
+    EXPECT_EQ(log.getIgnoredCount(), 4u);
 }
 
 TEST(SerDesTest, RoundTripsMixedBinaryFields) {
@@ -135,6 +137,30 @@ TEST(SerDesTest, RejectsTruncatedFields) {
             const char *reason =
                 length < header_end ? "incomplete or missing header" : "incomplete data";
             expectRejectedField(reader, tag, reason);
+        }
+    }
+}
+
+TEST(SerDesTest, RejectsInvalidFieldSeparators) {
+    for (const std::string tag : {"", "field"}) {
+        for (const std::string payload : {"", "d|ta"}) {
+            for (const char separator : {'\0', ':'}) {
+                SCOPED_TRACE(tag);
+                SCOPED_TRACE(payload.size());
+                SCOPED_TRACE(static_cast<int>(separator));
+                nixlSerDes writer;
+                ASSERT_EQ(writer.addStr("first", "prefix"), NIXL_SUCCESS);
+                ASSERT_EQ(writer.addStr(tag, payload), NIXL_SUCCESS);
+                const size_t separator_offset = writer.exportStr().size() - 1;
+                ASSERT_EQ(writer.addStr("last", "value"), NIXL_SUCCESS);
+                auto wire = writer.exportStr();
+                wire[separator_offset] = separator;
+
+                nixlSerDes reader;
+                ASSERT_EQ(reader.importStr(wire), NIXL_SUCCESS);
+                EXPECT_EQ(reader.getStr("first"), "prefix");
+                expectRejectedField(reader, tag, "missing field separator");
+            }
         }
     }
 }
