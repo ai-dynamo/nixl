@@ -974,7 +974,8 @@ For a containerized AMD GPU + NVMe directory + `ais-stats` workflow, see
 # POSIX with io_uring
 ./nixlbench --backend POSIX --filepath /mnt/storage/testdir --posix_api_type URING --storage_enable_direct
 
-# POSIX with io_uring straight to and from GPU memory (Linux 7.4 or later, ROCm build).
+# POSIX with io_uring straight to and from GPU memory. Needs the dma-buf I/O support of
+# Linux 7.4, which is what lets the POSIX backend take VRAM, and a ROCm build.
 # The NVMe block device is overwritten.
 ./nixlbench --backend POSIX --filenames /dev/nvme0n1 --posix_api_type URING --posix_uring_dmabuf \
     --initiator_seg_type VRAM
