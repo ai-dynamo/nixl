@@ -181,6 +181,11 @@ public:
     static nixl_b_params_t
     getPluginParams();
 
+    // What a backend can support. VRAM_SEG is there if the build can do dma-buf I/O, a
+    // backend only takes it if created with uring_dmabuf.
+    static nixl_mem_list_t
+    getPluginMems();
+
     nixlPosixEngine(const nixlBackendInitParams *init_params);
     virtual ~nixlPosixEngine() = default;
 
