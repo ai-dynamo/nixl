@@ -70,6 +70,15 @@ private:
     static void
     sendAmCallback(void *request, ucs_status_t status, void *user_data);
 
+    template<nixl_xfer_op_t Op>
+    [[nodiscard]] nixl_status_t
+    post(const void *buffer,
+         size_t count,
+         uint64_t raddr,
+         ucp_rkey_h rkey,
+         const ucp_request_param_t &param,
+         nixlUcxReq &req);
+
 public:
     void
     err_cb(ucp_ep_h ucp_ep, ucs_status_t status);
@@ -129,10 +138,15 @@ public:
 #ifdef HAVE_UCX_SGL_API
     /* Scatter-gather list (SGL) operations */
     [[nodiscard]] nixl_status_t
-    postSgl(const ucp_dt_local_sgl_t &local,
+    readSgl(const ucp_dt_local_sgl_t &local,
             const ucp_dt_remote_sgl_t &remote,
             size_t count,
             nixlUcxReq &req);
+    [[nodiscard]] nixl_status_t
+    writeSgl(const ucp_dt_local_sgl_t &local,
+             const ucp_dt_remote_sgl_t &remote,
+             size_t count,
+             nixlUcxReq &req);
 #endif
 
     [[nodiscard]] ucp_ep_h

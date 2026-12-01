@@ -117,7 +117,7 @@ memTypeLabel(nixl_mem_t mem) {
 // ---------------------------------------------------------------------------
 
 nixlOdmEngine::nixlOdmEngine(const nixlBackendInitParams *init_params)
-    : nixlBackendEngine(init_params),
+    : nixlBackendEngine(init_params, nixl_backend_capability_t::LOCAL),
       dma_fd_(-1),
       qid_(0),
       qid_start_(0),

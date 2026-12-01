@@ -1544,17 +1544,33 @@ copyVramToHost(void *host_addr, const void *device_addr, size_t len) {
 #endif
 }
 
+/**
+ * Check that every byte of the @a data read back for @a iov is @a value.
+ * Report iov @a list : @a index as failed, and where and by how much it differs, if not.
+ */
 static bool
-allBytesAre(void *buffer, size_t size, uint8_t value) {
-    uint8_t *byte_buffer = static_cast<uint8_t *>(buffer);
+allBytesAre(const xferBenchIOV &iov, int list, int index, const void *data, uint8_t value) {
+    const uint8_t *bytes = static_cast<const uint8_t *>(data);
+    size_t first = 0, last = 0, count = 0;
 
-    // Iterate over each byte in the buffer
-    for (size_t i = 0; i < size; ++i) {
-        if (byte_buffer[i] != value) {
-            return false; // Return false if any byte doesn't match the value
+    for (size_t i = 0; i < iov.len; ++i) {
+        if (bytes[i] != value) {
+            if (count++ == 0) {
+                first = i;
+            }
+            last = i;
         }
     }
-    return true; // All bytes match the value
+    if (count == 0) {
+        return true;
+    }
+
+    std::cerr << "Consistency check failed for iov " << list << ":" << index << std::endl;
+    std::cerr << "  iov addr 0x" << std::hex << iov.addr << std::dec << " len " << iov.len << ": "
+              << count << " bytes differ, first at offset " << first << " (expected 0x" << std::hex
+              << (int)value << ", got 0x" << (int)bytes[first] << std::dec << "), last at offset "
+              << last << std::endl;
+    return false;
 }
 
 // Implement GUSLI device parser (declared in utils.h) so it can be reused by both utils and worker
@@ -1797,9 +1813,15 @@ xferBenchUtils::checkConsistency(std::vector<std::vector<xferBenchIOV>> &iov_lis
             if (xferBenchConfig::check_value >= 0) {
                 check_val = static_cast<uint8_t>(xferBenchConfig::check_value);
             }
-            rc = (addr != nullptr) && allBytesAre(addr, len, check_val);
+            if (addr == nullptr) {
+                // No data was read back (e.g. an ODM device read failed).
+                std::cerr << "Consistency check failed for iov " << i << ":" << j
+                          << " (no data read back)" << std::endl;
+                rc = false;
+            } else {
+                rc = allBytesAre(iov, i, j, addr, check_val);
+            }
             if (true != rc) {
-                std::cerr << "Consistency check failed for iov " << i << ":" << j << std::endl;
                 pass_check_consistency = false;
             }
             // Free the addr only if is allocated here
