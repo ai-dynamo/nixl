@@ -1126,8 +1126,8 @@ TEST_F(ucxTraceContextPropagation, SenderRecordsItsPhasesOncePerPost) {
     std::vector<nixl::trace::TraceContext> contexts;
     std::uint64_t request_id = 0;
     ASSERT_NO_FATAL_FAILURE(
-        writeToSelf(sender_name, {}, 1, {tagged_msg, std::nullopt}, contexts, request_id));
-    expectSenderPhases(sender_name, contexts, request_id, {1, 2}, {1});
+        writeToSelf(sender_name, {}, 1, {std::nullopt, tagged_msg}, contexts, request_id));
+    expectSenderPhases(sender_name, contexts, request_id, {1, 2}, {2});
 }
 
 TEST_F(ucxTraceContextPropagation, ReceiverRecordsEachNotifyingPostsExecution) {
@@ -1193,10 +1193,10 @@ TEST_F(ucxTraceContextPropagation, ThreadPoolRecordsItsPhasesOncePerPostNotPerCh
     ASSERT_NO_FATAL_FAILURE(writeToSelf(sender_name,
                                         threadPoolParams(),
                                         split_desc_count,
-                                        {tagged_msg, std::nullopt},
+                                        {std::nullopt, tagged_msg},
                                         contexts,
                                         request_id));
-    expectSenderPhases(sender_name, contexts, request_id, {1, 2}, {1});
+    expectSenderPhases(sender_name, contexts, request_id, {1, 2}, {2});
 }
 
 TEST_F(ucxTraceContextPropagation, ThreadPoolRecordsWireCompletedOncePerSplitPost) {
