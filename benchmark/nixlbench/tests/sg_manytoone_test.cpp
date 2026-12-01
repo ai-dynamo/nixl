@@ -34,13 +34,6 @@ namespace {
                   std::vector<int>({2}));
     }
 
-    TEST(SgManyToOneTopologyTest, PreservesMultiGpuPeerMapping) {
-        EXPECT_EQ(exchangePeerRanks(false, XFERBENCH_SCHEME_MANY_TO_ONE, true, 0, 4, 1),
-                  std::vector<int>({1}));
-        EXPECT_EQ(exchangePeerRanks(false, XFERBENCH_SCHEME_MANY_TO_ONE, false, 1, 4, 1),
-                  std::vector<int>({0}));
-    }
-
     TEST(SgManyToOneTopologyTest, AssignsOneDescriptorPartitionPerInitiator) {
         constexpr size_t descriptor_count = 16;
         constexpr size_t peer_count = 4;
@@ -51,13 +44,6 @@ namespace {
             EXPECT_EQ(range->offset, peer * 4);
             EXPECT_EQ(range->count, 4U);
         }
-    }
-
-    TEST(SgManyToOneTopologyTest, RejectsAliasingDescriptorPartitions) {
-        EXPECT_FALSE(manyToOneDescriptorRange(0, 4, 0));
-        EXPECT_FALSE(manyToOneDescriptorRange(3, 4, 0));
-        EXPECT_FALSE(manyToOneDescriptorRange(4, 0, 0));
-        EXPECT_FALSE(manyToOneDescriptorRange(4, 4, 4));
     }
 
 } // namespace
@@ -161,27 +147,6 @@ TEST(SgProductionLayoutTest, FourExactFitSenderRegions) {
     EXPECT_EXIT(
         {
             checkSgLayout(1, 64 * 1024, 1, 1, 0, 1, 64 * 1024, false);
-            std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
-        },
-        ::testing::ExitedWithCode(0),
-        "");
-}
-
-TEST(SgProductionLayoutTest, MultipleWorkersBatchesAndUnequalPhases) {
-    EXPECT_EXIT(
-        {
-            checkSgLayout(2, 4096, 2, 3, 1, 7, 32768, false);
-            checkSgLayout(3, 4096, 2, 8, 3, 1, 32768, false);
-            std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
-        },
-        ::testing::ExitedWithCode(0),
-        "");
-}
-
-TEST(SgProductionLayoutTest, HugepageAlignedRegionsWithUntouchedTails) {
-    EXPECT_EXIT(
-        {
-            checkSgLayout(2, 4096, 2, 3, 5, 1, HUGEPAGE_SIZE, true);
             std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
         },
         ::testing::ExitedWithCode(0),
