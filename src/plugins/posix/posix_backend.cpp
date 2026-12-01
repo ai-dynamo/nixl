@@ -295,6 +295,17 @@ nixlPosixEngine::getPluginParams() {
     return params;
 }
 
+nixl_mem_list_t
+nixlPosixEngine::getPluginMems() {
+    nixl_mem_list_t mems = {DRAM_SEG, FILE_SEG};
+#ifdef HAVE_LIBURING
+    if (nixlPosixDmabufExportAvailable()) {
+        mems.push_back(VRAM_SEG);
+    }
+#endif
+    return mems;
+}
+
 nixlPosixEngine::nixlPosixEngine(const nixlBackendInitParams *init_params)
     : nixlBackendEngine(init_params, nixl_backend_capability_t::LOCAL),
       io_queue_type_(getIoQueueType(init_params->customParams)),
