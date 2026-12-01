@@ -74,7 +74,7 @@ mock_init() {
 }
 EOF
 # Mock headers first: they shadow the real doca-common ones, as in the unit test build.
-DOCA_KV_CFLAGS=$(PKG_CONFIG_PATH="/opt/doca_memos/doca_kv/lib/${ARCH}-linux-gnu/pkgconfig" pkg-config --cflags doca-kv)
+DOCA_KV_CFLAGS=$(pkg-config --cflags doca-kv)
 g++ -std=c++20 -O2 -fPIC -shared -DDOCA_ALLOW_EXPERIMENTAL_API -I"${MOCK_DIR}" ${DOCA_KV_CFLAGS} \
     "${MOCK_DIR}/doca_memos_mocks.cpp" "${MOCK_STAGE}/mock_init.cpp" -o "${MOCK_LIB}"
 

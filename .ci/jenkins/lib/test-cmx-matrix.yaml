@@ -42,7 +42,6 @@ credentials:
   - credentialsId: 'svc-nixl-github-read-only-token'
     usernameVariable: 'NIXL_GITHUB_USER'
     passwordVariable: 'NIXL_GITHUB_TOKEN'
-  - {credentialsId: 'svc-nixl-ssh_key', type: 'sshUserPrivateKey', keyFileVariable: 'SSH_KEY'}
 
 env:
   NIXL_INSTALL_DIR: /opt/nixl
@@ -79,14 +78,12 @@ taskName: "${name}/${arch}/${axis_index}"
 
 steps:
   - name: Build
-    credentialsId:
-      - 'svc-nixl-github-read-only-token'
-      - 'svc-nixl-ssh_key'
+    credentialsId: 'svc-nixl-github-read-only-token'
     parallel: false
     run: |
       export PRE_INSTALLED_ENV="true"
       export PRE_INSTALLED_UCX_ENV="true"
-      # build.sh builds DOCA KV from git-nbu with the SSH_KEY bound above.
+      # build.sh moves DOCA to 3.6 and installs DOCA KV.
       export DOCA_KV_ENV="true"
       # Authenticate meson's [wrap-git] subproject clones (taskflow, prometheus-cpp) with the
       # github.com credential; git's environment config is inherited by every git it runs.

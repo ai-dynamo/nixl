@@ -480,41 +480,25 @@ else
 fi # PRE_INSTALLED_UCX_ENV end
 
 if [ -n "$DOCA_KV_ENV" ]; then
-    echo "DOCA_KV_ENV is set, compiling DOCA KV"
-    if [ ! -s "${SSH_KEY:-}" ]; then
-        echo "ERROR: DOCA_KV_ENV is set but SSH_KEY does not point to the git-nbu key" >&2
-        exit 1
-    fi
+    echo "DOCA_KV_ENV is set, installing DOCA KV"
     # libb2 is a DOCA_MEMOS plugin dependency. liburing is held for the meson wrap;
     # DOCA KV needs the system one.
     $SUDO apt-get -qq install -y --no-install-recommends --allow-change-held-packages liburing2 liburing-dev libb2-dev
-    # DOCA 3.6 is the first release with the doca_kv_* API the plugin uses.
-    GIT_SSH_COMMAND="ssh -i ${SSH_KEY} -o StrictHostKeyChecking=no -o IdentitiesOnly=yes" \
-        git clone --depth 1 -b 3.6.0085-1 ssh://svc-nixl@git-nbu.nvidia.com:12023/doca/doca.git ${BUILD_TMP}/doca_kv
-    ( \
-    cd ${BUILD_TMP}/doca_kv && \
-    meson setup build \
-    -Ddisable_all_applications=true -Ddisable_all_samples=false \
-    -Ddisable_all_tools=true -Ddisable_all_services=true \
-    -Ddisable_all_extensions=true -Denable_grpc_support=false \
-    -Denable_gpu_support=false -Dbuildtype=debug \
-    -Denable_libs=kv,argp -Dprefix=/opt/doca_memos/doca_kv && \
-    cd build && \
-    meson compile && \
-    $SUDO meson install \
-    )
-    echo "/opt/doca_memos/doca_kv/lib/${ARCH}-linux-gnu" | $SUDO tee /etc/ld.so.conf.d/doca_kv.conf
-    $SUDO ldconfig
-    # The DOCA 3.6 build ships its own doca-common, which doca-kv requires; it must
-    # win over the base image's DOCA 3.5 one.
-    export PKG_CONFIG_PATH="/opt/doca_memos/doca_kv/lib/$ARCH-linux-gnu/pkgconfig:${PKG_CONFIG_PATH}"
-    if [ "$(pkg-config --modversion doca-common)" != "$(pkg-config --modversion doca-kv)" ]; then
-        echo "ERROR: doca-common and doca-kv resolve to different DOCA versions" >&2
+    # DOCA 3.6 is the first release with the doca_kv_* API the plugin uses. Every DOCA
+    # SDK package moves to it, so no 3.5 library is left to link against 3.6's doca-common.
+    DOCA_OS=$(. /etc/os-release && echo "${ID}${VERSION_ID}")
+    DOCA_REPO_ARCH=$([ "$ARCH" = "aarch64" ] && echo arm64-sbsa || echo x86_64)
+    DOCA_REPO="https://artifactory.nvidia.com/artifactory/sw-ete-infra-mlnx-repo-remote/doca/3.6.0/${DOCA_OS}/${DOCA_REPO_ARCH}"
+    curl -fsSL --retry 3 "${DOCA_REPO}/doca_keyring.gpg" | $SUDO tee /usr/share/keyrings/doca-3.6.gpg >/dev/null
+    echo "deb [signed-by=/usr/share/keyrings/doca-3.6.gpg] ${DOCA_REPO} ./" | $SUDO tee /etc/apt/sources.list.d/doca-3.6.list
+    $SUDO apt-get -qq update
+    DOCA_PKGS=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' | awk '$1 == "ii" && $2 ~ /^(lib)?doca-sdk-/ {print $2}')
+    $SUDO apt-get -qq install -y --no-install-recommends --allow-change-held-packages libdoca-sdk-kv-dev ${DOCA_PKGS}
+    DOCA_VERSIONS=$(pkg-config --modversion doca-common doca-kv doca-gpunetio doca-verbs doca-telemetry-exporter | sort -u)
+    if [ "$(echo "${DOCA_VERSIONS}" | wc -l)" != 1 ]; then
+        echo "ERROR: the DOCA libraries resolve to different versions:" ${DOCA_VERSIONS} >&2
         exit 1
     fi
-    # These plugins use the base image's DOCA 3.5 libraries, which must not mix with
-    # DOCA 3.6's doca-common (the 3.5 telemetry exporter fails to link against it).
-    EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} -Ddisable_plugins=GPUNETIO,TELEMETRY_DOCA"
 fi
 
 $SUDO rm -rf ${BUILD_TMP}
