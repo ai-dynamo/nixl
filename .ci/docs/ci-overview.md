@@ -16,7 +16,7 @@ runs on-demand (`workflow_dispatch`, a PR comment, or a cron schedule).
 | [Copyright Checks](#copyright-checks-copyright-checksyml) | GitHub Actions | `pull_request` | Yes |
 | [PR Size Check](#pr-size-check-pr-size-checkyml) | GitHub Actions | `pull_request` | Yes |
 | [Python Checks](#python-checks-python-checksyml) | GitHub Actions | `pull_request` | Yes |
-| [NIXL Store Checks](#nixl-store-checks-store-checksyml) | GitHub Actions | `pull_request` / `push` to `main`, path-filtered | Only when `runtime/store/**` or `src/bindings/rust/**` change |
+| [NIXL Store Checks](#nixl-store-checks-store-checksyml) | GitHub Actions | `pull_request` / `push` to `main`, path-filtered | Only for changes to `runtime/store/**`, `src/bindings/rust/**`, or the workflow itself |
 | [Run Pre-Commit Hooks](#run-pre-commit-hooks-pre-commityml) | GitHub Actions | `push`, `pull_request` | Yes |
 | [Claude Code Review](#claude-code-review-claude-reviewyml) | GitHub Actions | `pull_request` (opened/synchronize/reopened) | Yes |
 | [External Contributor](#external-contributor-external_contributoryaml) | GitHub Actions | `pull_request_target` (opened, fork only) | Yes (fork PRs only) |
@@ -76,8 +76,9 @@ All files below live in `.github/workflows/`.
 
 ### NIXL Store Checks (`store-checks.yml`)
 - **Trigger:** `pull_request` and `push` to `main`, only when `runtime/store/**`, `src/bindings/rust/**` (the Store builds `nixl-sys` from it) or the workflow file itself change.
-- **What it does:** Runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo build` and `cargo test` over the whole NIXL Store Rust workspace under `runtime/store/`, on a GitHub-hosted `ubuntu-24.04` runner. The Rust version comes from `runtime/store/rust-toolchain.toml`. libnixl is not installed: `nixl-sys` builds its stub API and the tests that need real NIXL skip themselves.
-- **Automatic on every PR:** No. It is path-filtered and therefore not a required check; a PR that does not touch the store never produces this status.
+- **Rust workspace:** Checks formatting and runs locked Clippy, build and tests on GitHub-hosted Ubuntu 24.04. The toolchain comes from `runtime/store/rust-toolchain.toml`. With no native NIXL installation, `nixl-sys` builds its stub API and tests that require real NIXL skip themselves.
+- **Python bindings:** Builds a fresh CPython 3.12 wheel, installs it in a clean environment, runs `python/tests` against the test peer, and checks types with strict mypy. The job also runs Clippy and Rust tests with the binding's `python` feature enabled, plus Ruff lint and formatting checks.
+- NIXL, UCX, and two-host E2E are covered in the `/build` CI pipeline.
 
 ### Run Pre-Commit Hooks (`pre-commit.yml`)
 - **Trigger:** `push`, `pull_request`.

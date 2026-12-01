@@ -21,8 +21,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: store-checks-${{ github.ref }}
-  cancel-in-progress: true
+  # Group updates to one PR; give each main push its own run, including while pending.
+  group: store-checks-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -89,3 +90,44 @@ jobs:
         run: |
           export NSCONNECTOR_TEST_PEER="$PWD/target/debug/nixl-store-nsconnector-test-peer"
           cargo test --workspace --locked
+
+  python:
+    name: Python bindings (peer suite)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: runtime/store
+        shell: bash
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/runtime/store/target
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends python3.12-venv
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: "runtime/store -> target"
+
+      - name: Build wheel and run the peer suite
+        run: bash scripts/test-python-msrv.sh --suite=peer
+
+      - name: Binding Clippy, Rust tests and Ruff
+        run: |
+          tools="$CARGO_TARGET_DIR/python312-build-venv/bin"
+          export PYO3_PYTHON="$tools/python"
+          cargo clippy --locked -p nixl-store-python-bindings --features python --all-targets -- -D warnings
+          cargo test --locked -p nixl-store-python-bindings --features python
+          "$tools/ruff" check python
+          "$tools/ruff" format --check python
