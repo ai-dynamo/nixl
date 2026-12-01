@@ -20,6 +20,7 @@ members = [
     "crates/ipc",
     "crates/allocator",
     "crates/logging",
+    "crates/manager",
 ]
 resolver = "3"
 
