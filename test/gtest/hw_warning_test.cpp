@@ -131,7 +131,7 @@ TEST_F(HardwareWarningTest, WarnWhenGpuPresentButCudaNotSupported) {
     // UCX_TLS environment validation path.
     std::vector<std::string> devs;
     nixlUcxContext ctx(
-        devs, false, 1, nixl_thread_sync_t::NIXL_THREAD_SYNC_NONE, 0, "TLS=^cuda,rc_gda");
+        devs, false, 1, nixl_thread_sync_t::NIXL_THREAD_SYNC_NONE, 0, 0, "TLS=^cuda,rc_gda");
 
     const gtest::LogIgnoreGuard lig(
         "NVIDIA GPU\\(s\\) were detected, but UCX CUDA support was not found");

@@ -35,7 +35,7 @@ buffer::buffer(bool allow_multiple_reduction,
                bool explicitly_destroy,
                int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                int world_rank,
-               int num_nixl_channels, const std::string& agent_name_prefix,
+               int num_nixl_channels, int max_signals_per_channel, const std::string& agent_name_prefix,
                int num_experts_per_rank, int num_launch_sms,
                int num_max_tokens_per_rank, int hidden, int num_topk,
                int num_zero_copy_slots):
@@ -79,7 +79,7 @@ buffer::buffer(bool allow_multiple_reduction,
     // One symmetric region includes the output slots so peers can address them over NVLink.
     this->nixl_context = std::make_shared<nixl::NIXLEPContext>(
         agent_name_prefix + "_" + std::to_string(world_rank), world_rank, max_num_ranks,
-        max_num_scaleup_ranks, num_workspace_bytes + num_bytes, num_nixl_channels);
+        max_num_scaleup_ranks, num_workspace_bytes + num_bytes, num_nixl_channels, max_signals_per_channel);
     workspace = this->nixl_context->region_base();
 
     // Topology descriptor (`EPTopology`); Python derives its mode from the active domains.
@@ -711,7 +711,8 @@ buffer::dispatch(const torch::Tensor& x,
         hidden, num_hidden_bytes, num_sf_packs, num_topk, max_num_ranks * num_experts_per_rank,
         max_num_ranks, num_smem_bytes, prefer_overlap_with_compute, max_num_scaleout_ranks, num_launch_sms);
     if (completion_usage_tensor.defined() and (is_capturing or topo.mode == topology::kModeHybrid))
-        check_hybrid_queue_capacity(num_max_tokens_per_rank, num_launch_sms, num_channels_per_sm, completion_usage_tensor.size(1));
+        check_hybrid_queue_capacity(num_max_tokens_per_rank, num_launch_sms, num_channels_per_sm,
+                                    completion_usage_tensor.size(1), nixl_context->max_signals_per_channel);
     NIXL_DEBUG << "NIXL runtime ep buffer uses " << num_channels_per_sm << " channels per SM";
     const int num_channels = num_launch_sms * num_channels_per_sm;
 
@@ -1140,7 +1141,7 @@ void register_apis(pybind11::module_& m) {
         .def("current_stream_wait", &EventHandle::current_stream_wait);
 
     pybind11::class_<buffer>(m, "ElasticBuffer")
-        .def(pybind11::init<bool, bool, bool, int, int, bool, int, int, int, int, std::string, int, int, int, int, int, int>())
+        .def(pybind11::init<bool, bool, bool, int, int, bool, int, int, int, int, int, std::string, int, int, int, int, int, int>())
         .def_property_readonly("num_bytes", &buffer::get_num_bytes)
         .def("destroy", &buffer::destroy)
         .def("get_comm_stream", &buffer::get_comm_stream)

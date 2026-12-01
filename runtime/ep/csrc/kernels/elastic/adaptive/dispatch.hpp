@@ -122,18 +122,19 @@ static int get_num_channels_per_sm(int hidden, int num_hidden_bytes, int num_sf_
 }
 
 // Each token can generate one dispatch and one combine CQE from a given peer on the same QP.
-static void check_hybrid_queue_capacity(int max_tokens_per_rank, int num_launch_sms, int channels_per_sm, int num_nixl_channels) {
-    if (max_tokens_per_rank <= nixl::kRxQueueDepth / 4)
+static void check_hybrid_queue_capacity(int max_tokens_per_rank, int num_launch_sms, int channels_per_sm,
+                                        int num_nixl_channels, int max_signals_per_channel) {
+    if (max_tokens_per_rank <= max_signals_per_channel / 2)
         return;
     const int logical_channels = num_launch_sms * channels_per_sm;
     std::vector<int> rows_per_qp(num_nixl_channels);
     for (int c = 0; c < logical_channels; ++c) {
         const int qp = comm::get_nixl_channel_idx(c % num_launch_sms, c / num_launch_sms, num_launch_sms, num_nixl_channels);
         rows_per_qp[qp] += max_tokens_per_rank / logical_channels + (c < max_tokens_per_rank % logical_channels);
-        if (rows_per_qp[qp] > nixl::kRxQueueDepth / 4)
+        if (rows_per_qp[qp] > max_signals_per_channel / 2)
             EP_HOST_UNREACHABLE(absl::StrFormat(
-                "Hybrid token capacity %d exceeds %d receive credits on NIXL channel %d: reduce num_max_tokens_per_rank or increase NIXL_EP_NIXL_NUM_CHANNELS",
-                max_tokens_per_rank, nixl::kRxQueueDepth / 2, qp));
+                "Hybrid token capacity %d exceeds the budget of %d signals on NIXL channel %d: reduce num_max_tokens_per_rank or increase the signal budget or channel count",
+                max_tokens_per_rank, max_signals_per_channel, qp));
     }
 }
 

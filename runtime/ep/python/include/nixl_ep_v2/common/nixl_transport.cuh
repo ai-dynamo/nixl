@@ -8,9 +8,6 @@
 
 namespace nixl::runtime::ep::elastic::nixl {
 
-// Physical receive queue depth per hybrid peer and channel.
-constexpr int kRxQueueDepth = 32768;
-
 // Host-written at every commit, device-read; lives at a fixed device address for the life of the buffer (graphs replay)
 struct alignas(16) NIXLDeviceContext {
     void* local_mvh;    // Local RDMA source view; null for permanently single-domain buffers

@@ -60,8 +60,8 @@ settings override this default; the NIXL-prefixed setting takes precedence.
 
 GPU RDMA channels per peer default to 64. For tuning, set
 `NIXL_EP_NIXL_NUM_CHANNELS` before construction. Hybrid-capable buffers take 2–64
-channels and reserve channel 0 for control traffic. They request a fresh, 32,768-entry
-receive queue per physical channel so replacement peers start at index zero.
+channels and reserve channel 0 for control traffic. Replacement peers get a fresh receive queue per
+physical channel and start at index zero.
 Direct-only buffers accept 1–64 channels.
 Buffers with `max_num_scaleout_ranks == 1` omit the local RDMA source view and
 default to excluding UCX's `rc_gda` transport, avoiding GPU RDMA queue allocations.
@@ -271,6 +271,10 @@ shared completion queue with a private absolute cursor and consumes only its own
 entries. Polling the last entry in either half of the queue returns credits to the NIC.
 After combine finishes, the next dispatch advances its starting index by the number of
 dispatch and combine completions consumed on that peer and channel.
+
+`max_signals_per_channel` bounds those completions across one dispatch/combine pair.
+The default of 4,096 requests 8,192 receive entries per peer and channel for hybrid-capable
+buffers. An explicit `UCX_RC_GDA_RX_QUEUE_LEN` overrides the requested depth.
 
 ## Tests
 
