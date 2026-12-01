@@ -31,6 +31,13 @@ open/close); see [`src/utils/file/README.md`](../../utils/file/README.md#path-mo
 
 ## GPU memory (`VRAM_SEG`) with io_uring and dma-buf
 
+Without this the backend takes `FILE_SEG` and `DRAM_SEG` only. What makes `VRAM_SEG`
+possible is the dma-buf I/O support that Linux 7.4 added to io_uring, the block layer and
+the NVMe driver: a dma-buf can be registered with io_uring as a fixed buffer for a file.
+The backend checks for it when it is created, through the `IORING_FEAT_REGBUF_TYPES`
+feature flag of io_uring, and not by kernel version, so a kernel with the series
+backported works as well.
+
 With `params["uring_dmabuf"] = "true"` the backend also takes `VRAM_SEG`: GPU memory is
 exported as a dma-buf and registered with io_uring, and the storage device then does DMA
 straight to and from the GPU memory, with no copy through host memory. The parameter selects
@@ -40,8 +47,9 @@ Requirements:
 
 - A build with ROCm (`-Drocm_path=<prefix>`). The memory has to come from the ROCm runtime,
   for instance `hipMalloc`, and is exported with `hsa_amd_portable_export_dmabuf`.
-- Linux 7.4 or later, which added dma-buf backed registered buffers to io_uring. Creating
-  the backend fails on an older kernel.
+- Linux 7.4 or later, or a kernel with the dma-buf I/O series. Creating the backend with
+  `uring_dmabuf` fails on a kernel without it; without the parameter the backend works as
+  before on any kernel.
 - Files opened with `O_DIRECT`: the `direct` flag in path-mode, or an fd opened with it in
   fd-mode. Offsets and lengths have to be aligned as `O_DIRECT` asks for.
 - A file whose storage supports I/O to a dma-buf. In Linux 7.4 that is an NVMe block device
