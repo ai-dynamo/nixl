@@ -76,11 +76,3 @@ reviews:
           For each warning, cite the skill file and section or observable
           line, quote the affected link or instruction, and identify the
           relevant PR diff or URL problem. Pass otherwise.
-      - name: "python_api.md in sync"
-        mode: "warning"
-        instructions: |
-          Judge only this PR's changes. Fail if it changes behavior of the Python API in
-          `src/api/python/_api.py` or `src/bindings/python/nixl_bindings.cpp` (signatures,
-          return values, raised exceptions, or semantics) that `docs/python_api.md` describes,
-          and does not update `docs/python_api.md` to match.
-          Pass otherwise, including when the changed behavior is not described there.

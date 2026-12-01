@@ -161,8 +161,9 @@ Release everything you created; the examples use different orders:
 - The listener loads and invalidates metadata for any peer that connects. Keep the port on a private
   network; anyone who can reach it can inject or invalidate metadata.
 - Notifications are plain bytes, not proof of identity.
-- Build raw descriptors only from buffers your process owns. Treat storage paths, object keys and
-  backend metadata received from peers as untrusted.
+- Build local raw descriptors only from buffers your process owns. Build remote descriptors only from
+  regions a trusted peer advertised, and check that requested ranges fall inside them. Treat storage
+  paths, object keys and backend metadata received from peers as untrusted.
 
 ## Examples
 
