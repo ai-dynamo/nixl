@@ -565,7 +565,7 @@ def check_expanded_dispatch(
         assert payload_equal(
             payload_rows(recv_x, slots[chunk]), payload_rows(exp_x, rows[chunk])
         ), "expanded payload mismatch"
-    if do_zero_padding:
+    if do_zero_padding and num_rows > 0:
         assert recv_weights[:num_rows][~valid].count_nonzero().item() == 0
         for part in payload_parts(recv_x):
             assert part[:num_rows].view(torch.uint8)[~valid].count_nonzero().item() == 0
