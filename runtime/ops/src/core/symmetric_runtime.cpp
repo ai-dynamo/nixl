@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "write_runtime.h"
+#include "symmetric_runtime.h"
 
 #include "common/nixl_log.h"
 
@@ -286,8 +286,14 @@ struct receiveChunk {
     nixl_status_t status = NIXL_ERR_NOT_POSTED;
 };
 
-struct receiveWrite {
-    std::optional<writeStart> start;
+struct receiveTransfer {
+    receiveTransfer(nixl_mem_t mem, uint64_t count, codecOptions decoder)
+        : mem(mem),
+          count(count),
+          decoder(std::move(decoder)) {}
+
+    nixl_mem_t mem;
+    uint64_t count;
     codecOptions decoder;
     std::set<uint64_t> seen;
     std::deque<postedChunk> pending;
@@ -297,19 +303,20 @@ struct receiveWrite {
     bool done = false;
 };
 
-writeRequest::writeRequest() = default;
-writeRequest::~writeRequest() = default;
+symmetricRequest::symmetricRequest() = default;
+symmetricRequest::~symmetricRequest() = default;
 
 nixl_status_t
-writeRequest::appendEvents(nixl_status_t status, nixl_xfer_entry_events_t &events) {
+symmetricRequest::appendEvents(nixl_status_t status, nixl_xfer_entry_events_t &events) {
     if (!trackFlags) {
         return NIXL_ERR_INVALID_PARAM;
     }
 
     if (status == NIXL_SUCCESS) {
-        while (nextEvent < pairWireBytes.size()) {
-            events.push_back(
-                {nextEvent, NIXL_SUCCESS, xferEntryEventDataCompression{pairWireBytes[nextEvent]}});
+        while (nextEvent < pairResults.size()) {
+            events.push_back({nextEvent,
+                              NIXL_SUCCESS,
+                              xferEntryEventDataCompression{pairResults[nextEvent].wireBytes}});
             ++nextEvent;
         }
     } else if (status != NIXL_IN_PROG && status != NIXL_ERR_NOT_POSTED &&
@@ -320,18 +327,18 @@ writeRequest::appendEvents(nixl_status_t status, nixl_xfer_entry_events_t &event
     return status;
 }
 
-writeRuntime::writeRuntime(nixlAgent &agent,
-                           const codec_map_t &codecs,
-                           const std::string &name,
-                           const nixlBasicDesc &host_payload,
-                           const nixlBasicDesc &gpu_payload,
-                           const nixlBasicDesc &storage_headers)
+symmetricRuntime::symmetricRuntime(nixlAgent &agent,
+                                   const codec_map_t &codecs,
+                                   const std::string &name,
+                                   const nixlBasicDesc &host_payload,
+                                   const nixlBasicDesc &gpu_payload,
+                                   const nixlBasicDesc &storage_headers)
     : agent_(agent),
       codecs_(codecs),
       name_(name),
       regions_{host_payload, gpu_payload, storage_headers} {}
 
-writeRuntime::~writeRuntime() {
+symmetricRuntime::~symmetricRuntime() {
     receiving_.clear();
     if (copyStream_) {
         const deviceScope scope(regions_[1].devId);
@@ -340,11 +347,12 @@ writeRuntime::~writeRuntime() {
 }
 
 nixl_status_t
-writeRuntime::prepare(const nixl_xfer_dlist_t &local,
-                      const nixl_xfer_dlist_t &remote,
-                      const std::string &peer,
-                      const nixl_operations_opt_args_t &args,
-                      writeRequest &request) const {
+symmetricRuntime::prepare(nixl_xfer_op_t operation,
+                          const nixl_xfer_dlist_t &local,
+                          const nixl_xfer_dlist_t &remote,
+                          const std::string &peer,
+                          const nixl_operations_opt_args_t &args,
+                          symmetricRequest &request) const {
     if (local.isEmpty() || local.descCount() != remote.descCount() || peer.empty() ||
         (local.getType() != DRAM_SEG && local.getType() != VRAM_SEG) ||
         (remote.getType() != DRAM_SEG && remote.getType() != VRAM_SEG)) {
@@ -353,6 +361,12 @@ writeRuntime::prepare(const nixl_xfer_dlist_t &local,
     if (local.descCount() > 1 && (args.trackFlags & NIXL_XFER_TRACK_ERRORS)) {
         return NIXL_ERR_NOT_SUPPORTED;
     }
+    if (operation == NIXL_READ && peer == name_) {
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
+    request.operation = operation;
+    const auto &source = operation == NIXL_WRITE ? local : remote;
+    const auto &destination = operation == NIXL_WRITE ? remote : local;
     auto status = resolveCodec(codecs_, args.ops.front(), request.encoder);
     if (status != NIXL_SUCCESS) {
         return status;
@@ -361,13 +375,13 @@ writeRuntime::prepare(const nixl_xfer_dlist_t &local,
     if (status != NIXL_SUCCESS) {
         return status;
     }
-    if (!supportsMemory(codecs_, request.encoder, local.getType()) ||
-        !supportsMemory(codecs_, request.decoder, remote.getType())) {
+    if (!supportsMemory(codecs_, request.encoder, source.getType()) ||
+        !supportsMemory(codecs_, request.decoder, destination.getType())) {
         return NIXL_ERR_NOT_SUPPORTED;
     }
     request.peer = peer;
-    request.sourceMem = local.getType();
-    request.destinationMem = remote.getType();
+    request.sourceMem = source.getType();
+    request.destinationMem = destination.getType();
     request.transport.customParam = args.customParam;
     request.transport.notif = args.notif;
     request.encoder.args.trackFlags = NIXL_XFER_TRACK_SUCCESSES;
@@ -375,16 +389,21 @@ writeRuntime::prepare(const nixl_xfer_dlist_t &local,
 
     request.stride = chunkStride(request.encoder, request.decoder);
     const auto &slot_region = regions_[memoryIndex(local.getType())];
-    if (slot_region.addr % request.encoder.alignment != 0 ||
-        payload_slot_bytes % request.encoder.alignment != 0) {
+    const auto alignment =
+        operation == NIXL_WRITE ? request.encoder.alignment : request.decoder.alignment;
+    if (slot_region.addr % alignment != 0 || payload_slot_bytes % alignment != 0) {
         return NIXL_ERR_INVALID_PARAM;
     }
+    const bool track_success = request.trackFlags & NIXL_XFER_TRACK_SUCCESSES;
     request.pairs.reserve(local.descCount());
+    if (track_success) {
+        request.pairResults.reserve(local.descCount());
+    }
     for (int i = 0; i < local.descCount(); ++i) {
-        const auto &src = local[i];
-        const auto &dst = remote[i];
+        const auto &src = source[i];
+        const auto &dst = destination[i];
         if (src.len != dst.len || !meetsGeometry(src, request.encoder) ||
-            !meetsGeometry(dst, request.decoder) || src.devId != slot_region.devId ||
+            !meetsGeometry(dst, request.decoder) || local[i].devId != slot_region.devId ||
             (src.len > payload_slot_bytes && request.stride == 0)) {
             return NIXL_ERR_INVALID_PARAM;
         }
@@ -394,9 +413,9 @@ writeRuntime::prepare(const nixl_xfer_dlist_t &local,
         }
         request.count += count;
         request.pairs.push_back({src, dst});
-    }
-    if (request.trackFlags & NIXL_XFER_TRACK_SUCCESSES) {
-        request.pairWireBytes.resize(request.pairs.size());
+        if (track_success) {
+            request.pairResults.push_back({request.count});
+        }
     }
     if (request.telemetry) {
         request.telemetry->descCount = request.pairs.size();
@@ -405,7 +424,7 @@ writeRuntime::prepare(const nixl_xfer_dlist_t &local,
 }
 
 nixl_status_t
-writeRuntime::start(writeRequest &request, const std::optional<nixl_blob_t> &notif) {
+symmetricRuntime::start(symmetricRequest &request, const std::optional<nixl_blob_t> &notif) {
     if (request.telemetry) {
         request.telemetry->startTime = std::chrono::steady_clock::now();
     }
@@ -413,6 +432,9 @@ writeRuntime::start(writeRequest &request, const std::optional<nixl_blob_t> &not
         request.transport.notif = notif;
     }
     request.id = ++lastId_;
+    if (request.operation == NIXL_READ) {
+        return startRead(request);
+    }
     const auto start_msg = serialize(writeStart{request.id,
                                                 request.count,
                                                 payload_slot_bytes,
@@ -433,10 +455,40 @@ writeRuntime::start(writeRequest &request, const std::optional<nixl_blob_t> &not
 }
 
 nixl_status_t
-writeRuntime::send(writeRequest &request, sendChunk &chunk) {
+symmetricRuntime::startRead(symmetricRequest &request) {
+    request.readReceive = std::make_unique<receiveTransfer>(
+        request.destinationMem, request.count, std::move(request.decoder));
+    const auto query = serialize(readQuery{request.id,
+                                           request.count,
+                                           payload_slot_bytes,
+                                           request.stride,
+                                           request.sourceMem,
+                                           request.destinationMem,
+                                           request.encoder.type,
+                                           request.encoder.args.customParam,
+                                           std::move(request.pairs)});
+    reading_.emplace(request.id, &request);
+    const auto status = sendControl(request.peer, query);
+    if (status != NIXL_SUCCESS) {
+        reading_.erase(request.id);
+        return status;
+    }
+    if (request.telemetry) {
+        request.telemetry->postDuration = std::chrono::duration_cast<chrono_period_us_t>(
+            std::chrono::steady_clock::now() - request.telemetry->startTime);
+    }
+    return NIXL_IN_PROG;
+}
+
+nixl_status_t
+symmetricRuntime::send(symmetricRequest &request, sendChunk &chunk) {
     auto opts = request.transport;
-    opts.notif = serialize(
-        postedChunk{request.id, chunk.index, chunk.destination, chunk.wireBytes, chunk.raw});
+    opts.notif = serialize(postedChunk{request.id,
+                                       chunk.index,
+                                       chunk.destination,
+                                       chunk.wireBytes,
+                                       chunk.raw,
+                                       request.operation == NIXL_READ});
     auto source = chunk.raw ? chunk.source : chunk.encoded;
     source.len = chunk.wireBytes;
     auto destination = chunk.destination;
@@ -449,11 +501,14 @@ writeRuntime::send(writeRequest &request, sendChunk &chunk) {
                                       destination,
                                       request.peer,
                                       opts);
-    return status == NIXL_SUCCESS ? postSend(request, chunk) : status;
+    if (status != NIXL_SUCCESS) {
+        return status;
+    }
+    return request.operation == NIXL_WRITE ? postWritePayload(request, chunk) : chunk.child.post();
 }
 
 nixl_status_t
-writeRuntime::postSend(writeRequest &request, sendChunk &chunk) {
+symmetricRuntime::postWritePayload(symmetricRequest &request, sendChunk &chunk) {
     // Count actual posts across both slots to keep earlier PUTs pipelined.
     if (request.postedPayloads + 1 == request.count &&
         std::ranges::any_of(request.active, [&chunk](const auto &other) {
@@ -475,13 +530,16 @@ writeRuntime::postSend(writeRequest &request, sendChunk &chunk) {
 }
 
 nixl_status_t
-writeRuntime::advanceSend(writeRequest &request, sendChunk &chunk) {
+symmetricRuntime::advanceSend(symmetricRequest &request, sendChunk &chunk) {
+    const auto cancelled = [&request] {
+        return request.abortRequested || request.error != NIXL_SUCCESS ||
+            request.peerStatus.value_or(NIXL_SUCCESS) != NIXL_SUCCESS;
+    };
     if (chunk.waitingToPost) {
-        if (request.error != NIXL_SUCCESS ||
-            request.peerStatus.value_or(NIXL_SUCCESS) != NIXL_SUCCESS) {
+        if (cancelled()) {
             return chunk.child.close() == NIXL_SUCCESS ? NIXL_SUCCESS : NIXL_IN_PROG;
         }
-        chunk.status = postSend(request, chunk);
+        chunk.status = postWritePayload(request, chunk);
         return NIXL_IN_PROG;
     }
     if (chunk.sending && chunk.status == NIXL_IN_PROG) {
@@ -523,8 +581,7 @@ writeRuntime::advanceSend(writeRequest &request, sendChunk &chunk) {
         }
         return chunk.status;
     }
-    if (request.error != NIXL_SUCCESS ||
-        request.peerStatus.value_or(NIXL_SUCCESS) != NIXL_SUCCESS) {
+    if (cancelled()) {
         return NIXL_SUCCESS;
     }
     if (chunk.status != NIXL_SUCCESS) {
@@ -539,7 +596,7 @@ writeRuntime::advanceSend(writeRequest &request, sendChunk &chunk) {
 }
 
 nixl_status_t
-writeRuntime::progress(writeRequest &request) {
+symmetricRuntime::progressSend(symmetricRequest &request) {
     const auto advance = [this, &request](auto &chunk) {
         auto status = advanceSend(request, *chunk);
         if (status != NIXL_IN_PROG) {
@@ -554,16 +611,19 @@ writeRuntime::progress(writeRequest &request) {
             advance(chunk);
         }
     }
-    // A predecessor in a later slot may have finished during this pass.
-    for (auto &chunk : request.active) {
-        if (chunk && chunk->waitingToPost) {
-            advance(chunk);
+    if (request.operation == NIXL_WRITE) {
+        // A predecessor in a later slot may have finished during this pass.
+        for (auto &chunk : request.active) {
+            if (chunk && chunk->waitingToPost) {
+                advance(chunk);
+            }
         }
     }
 
     const auto index = memoryIndex(request.sourceMem);
     auto &slots = slots_[index];
-    for (size_t slot = 0; slot < request.active.size() && request.next < request.count &&
+    for (size_t slot = 0;
+         slot < request.active.size() && request.next < request.count && !request.abortRequested &&
          request.error == NIXL_SUCCESS && request.peerStatus.value_or(NIXL_SUCCESS) == NIXL_SUCCESS;
          ++slot) {
         if (slots[slot] || request.active[slot]) {
@@ -578,7 +638,7 @@ writeRuntime::progress(writeRequest &request) {
             pair.destination.addr + request.offset, length, pair.destination.devId);
         const auto encoded = slotDescriptor(regions_[index], slot, length);
         size_t *pair_bytes =
-            request.pairWireBytes.empty() ? nullptr : &request.pairWireBytes[request.pair];
+            request.pairResults.empty() ? nullptr : &request.pairResults[request.pair].wireBytes;
         auto chunk = std::make_unique<sendChunk>(
             agent_, slots[slot], src, dst, encoded, request.next, pair_bytes);
         const auto status = chunk->child.prepare(NIXL_WRITE,
@@ -604,6 +664,21 @@ writeRuntime::progress(writeRequest &request) {
     }
 
     if (std::ranges::any_of(request.active, [](const auto &chunk) { return bool(chunk); })) {
+        return NIXL_IN_PROG;
+    }
+    if (!request.abortRequested && request.error == NIXL_SUCCESS &&
+        request.peerStatus.value_or(NIXL_SUCCESS) == NIXL_SUCCESS && request.next < request.count) {
+        return NIXL_IN_PROG;
+    }
+    return request.error;
+}
+
+nixl_status_t
+symmetricRuntime::progress(symmetricRequest &request) {
+    if (request.operation == NIXL_READ) {
+        return progressRead(request);
+    }
+    if (progressSend(request) == NIXL_IN_PROG) {
         return NIXL_IN_PROG;
     }
     if (request.error == NIXL_SUCCESS &&
@@ -638,9 +713,42 @@ writeRuntime::progress(writeRequest &request) {
     return NIXL_SUCCESS;
 }
 
+nixl_status_t
+symmetricRuntime::progressRead(symmetricRequest &request) {
+    auto &receive = *request.readReceive;
+    const bool busy = progressReceive(receive);
+    if (receive.error != NIXL_SUCCESS) {
+        if (!request.remoteQuiesced && !request.abortRequested) {
+            request.abortRequested = true;
+            (void)sendControl(request.peer, serialize(readAbort{request.id}));
+        }
+        if (busy || !request.remoteQuiesced) {
+            return NIXL_IN_PROG;
+        }
+        reading_.erase(request.id);
+        return receive.error;
+    }
+    if (busy || receive.seen.size() != receive.count) {
+        return NIXL_IN_PROG;
+    }
+
+    reading_.erase(request.id);
+    if (request.transport.notif) {
+        const auto status = sendControl(request.peer, *request.transport.notif);
+        if (status != NIXL_SUCCESS) {
+            return status;
+        }
+    }
+    if (request.telemetry) {
+        request.telemetry->xferDuration = std::chrono::duration_cast<chrono_period_us_t>(
+            std::chrono::steady_clock::now() - request.telemetry->startTime);
+    }
+    return NIXL_SUCCESS;
+}
+
 void
-writeRuntime::receive(const std::string &peer, std::string_view message) {
-    auto decoded = parseWriteMessage(message);
+symmetricRuntime::receive(const std::string &peer, std::string_view message) {
+    auto decoded = parseSymmetricMessage(message);
     if (!decoded) {
         return;
     }
@@ -653,38 +761,40 @@ writeRuntime::receive(const std::string &peer, std::string_view message) {
                 receivePosted(peer, value);
             } else if constexpr (std::is_same_v<message_t, writeDone>) {
                 receiveDone(peer, value);
-            } else {
+            } else if constexpr (std::is_same_v<message_t, writeDelete>) {
                 receiveDelete(peer, value);
+            } else if constexpr (std::is_same_v<message_t, readQuery>) {
+                receiveQuery(peer, std::move(value));
+            } else if constexpr (std::is_same_v<message_t, readReject>) {
+                receiveReject(peer, value);
+            } else if constexpr (std::is_same_v<message_t, readAbort>) {
+                receiveAbort(peer, value);
+            } else {
+                receiveAbortAck(peer, value);
             }
         },
         std::move(*decoded));
 }
 
 void
-writeRuntime::receiveStart(const std::string &peer, writeStart start) {
+symmetricRuntime::receiveStart(const std::string &peer, writeStart start) {
     const auto key = key_t(peer, start.id);
-    auto &entry = receiving_[key];
-    if (!entry) {
-        entry = std::make_unique<receiveWrite>();
-    }
-    auto &request = *entry;
-    if (request.start || request.deleted) {
+    if (receiving_.contains(key)) {
         return;
     }
-    if (start.slotBytes != payload_slot_bytes || start.chunks == 0 ||
-        start.chunks > uint64_t{std::numeric_limits<int>::max()} * max_chunks_per_descriptor) {
-        request.error = NIXL_ERR_INVALID_PARAM;
-    } else {
-        request.error =
-            resolvePeerCodec(codecs_, start.codec, start.parameters, start.mem, request.decoder);
-    }
-    request.start = std::move(start);
+    codecOptions decoder;
+    const auto status = start.slotBytes != payload_slot_bytes || start.chunks == 0 ||
+            start.chunks > uint64_t{std::numeric_limits<int>::max()} * max_chunks_per_descriptor ?
+        NIXL_ERR_INVALID_PARAM :
+        resolvePeerCodec(codecs_, start.codec, start.parameters, start.mem, decoder);
+    auto request = std::make_unique<receiveTransfer>(start.mem, start.chunks, std::move(decoder));
+    request->error = status;
     auto early = earlyPosted_.extract(key);
-    if (request.error != NIXL_SUCCESS) {
-        completeReceive(peer, request.start->id, request);
-        return;
+    if (status != NIXL_SUCCESS) {
+        completeReceive(peer, start.id, *request);
     }
-    if (!early.empty()) {
+    receiving_.emplace(key, std::move(request));
+    if (status == NIXL_SUCCESS && !early.empty()) {
         for (const auto &posted : early.mapped()) {
             receivePosted(peer, posted);
         }
@@ -692,33 +802,50 @@ writeRuntime::receiveStart(const std::string &peer, writeStart start) {
 }
 
 void
-writeRuntime::receivePosted(const std::string &peer, const postedChunk &posted) {
-    const key_t key(peer, posted.id);
-    const auto it = receiving_.find(key);
-    if (it == receiving_.end()) {
-        earlyPosted_[key].push_back(posted);
-        return;
-    }
-    if (it->second->done || it->second->deleted) {
-        return;
-    }
-    auto &request = *it->second;
-    if (posted.index >= request.start->chunks || !request.seen.insert(posted.index).second) {
-        return;
-    }
-    if (request.error == NIXL_SUCCESS) {
-        if (!posted.raw) {
-            request.pending.push_back(posted);
-        } else if (posted.wireBytes == 0 || posted.wireBytes != posted.destination.len ||
-                   posted.wireBytes > payload_slot_bytes) {
-            request.error = NIXL_ERR_INVALID_PARAM;
-            request.pending.clear();
+symmetricRuntime::receivePosted(const std::string &peer, const postedChunk &posted) {
+    receiveTransfer *request = nullptr;
+    symmetricRequest *read = nullptr;
+    if (posted.read) {
+        read = findRead(peer, posted.id);
+        if (read) {
+            request = read->readReceive.get();
         }
+    } else {
+        const key_t key(peer, posted.id);
+        const auto it = receiving_.find(key);
+        if (it == receiving_.end()) {
+            earlyPosted_[key].push_back(posted);
+            return;
+        }
+        request = it->second.get();
+    }
+    if (!request || request->done || request->deleted || posted.index >= request->count ||
+        !request->seen.insert(posted.index).second || request->error != NIXL_SUCCESS) {
+        return;
+    }
+    if (posted.wireBytes == 0 || posted.wireBytes > posted.destination.len ||
+        posted.destination.len > payload_slot_bytes ||
+        (posted.raw && posted.wireBytes != posted.destination.len)) {
+        request->error = NIXL_ERR_INVALID_PARAM;
+        request->pending.clear();
+        return;
+    }
+    if (read && read->telemetry) {
+        read->telemetry->totalBytes += posted.wireBytes;
+    }
+    if (read && !read->pairResults.empty()) {
+        // POSTED uses a chunk index in request order. The cumulative ends map it to its pair.
+        const auto pair = std::ranges::upper_bound(
+            read->pairResults, posted.index, {}, &symmetricRequest::pairResult::endChunk);
+        pair->wireBytes += posted.wireBytes;
+    }
+    if (!posted.raw) {
+        request->pending.push_back(posted);
     }
 }
 
 void
-writeRuntime::receiveDone(const std::string &peer, const writeDone &done) {
+symmetricRuntime::receiveDone(const std::string &peer, const writeDone &done) {
     const auto it = sending_.find(done.id);
     if (it != sending_.end() && it->second->peer == peer && !it->second->peerStatus) {
         it->second->peerStatus = done.status;
@@ -726,7 +853,7 @@ writeRuntime::receiveDone(const std::string &peer, const writeDone &done) {
 }
 
 void
-writeRuntime::receiveDelete(const std::string &peer, const writeDelete &remove) {
+symmetricRuntime::receiveDelete(const std::string &peer, const writeDelete &remove) {
     const key_t key(peer, remove.id);
     earlyPosted_.erase(key);
     const auto it = receiving_.find(key);
@@ -736,12 +863,110 @@ writeRuntime::receiveDelete(const std::string &peer, const writeDelete &remove) 
     }
 }
 
+void
+symmetricRuntime::receiveQuery(const std::string &peer, readQuery query) {
+    const key_t key(peer, query.id);
+    if (serving_.contains(key)) {
+        return;
+    }
+    const auto reject = [&](nixl_status_t status) {
+        (void)sendControl(peer, serialize(readReject{query.id, status}));
+    };
+    if (query.slotBytes != payload_slot_bytes || query.chunks == 0 || query.pairs.empty() ||
+        query.stride > payload_slot_bytes) {
+        reject(NIXL_ERR_INVALID_PARAM);
+        return;
+    }
+
+    auto request = std::make_unique<symmetricRequest>();
+    const auto status =
+        resolvePeerCodec(codecs_, query.codec, query.parameters, query.sourceMem, request->encoder);
+    if (status != NIXL_SUCCESS) {
+        reject(status);
+        return;
+    }
+    const auto &region = regions_[memoryIndex(query.sourceMem)];
+    const auto alignment = request->encoder.alignment;
+    if (region.addr % alignment != 0 || payload_slot_bytes % alignment != 0 ||
+        query.stride % alignment != 0 || query.stride % request->encoder.granularity != 0) {
+        reject(NIXL_ERR_INVALID_PARAM);
+        return;
+    }
+    uint64_t count = 0;
+    for (const auto &pair : query.pairs) {
+        if (!meetsGeometry(pair.source, request->encoder) || !validRange(pair.destination) ||
+            pair.source.devId != region.devId || pair.source.len != pair.destination.len ||
+            (pair.source.len > payload_slot_bytes && query.stride == 0)) {
+            reject(NIXL_ERR_INVALID_PARAM);
+            return;
+        }
+        const size_t chunks =
+            pair.source.len <= payload_slot_bytes ? 1 : 1 + (pair.source.len - 1) / query.stride;
+        if (chunks > max_chunks_per_descriptor) {
+            reject(NIXL_ERR_INVALID_PARAM);
+            return;
+        }
+        count += chunks;
+    }
+    if (count != query.chunks) {
+        reject(NIXL_ERR_INVALID_PARAM);
+        return;
+    }
+
+    request->operation = NIXL_READ;
+    request->encoder.args.trackFlags = NIXL_XFER_TRACK_SUCCESSES;
+    request->id = query.id;
+    request->peer = peer;
+    request->sourceMem = query.sourceMem;
+    request->destinationMem = query.destinationMem;
+    request->stride = query.stride;
+    request->count = count;
+    request->pairs = std::move(query.pairs);
+    serving_.emplace(key, std::move(request));
+}
+
+symmetricRequest *
+symmetricRuntime::findRead(const std::string &peer, uint64_t id) {
+    const auto it = reading_.find(id);
+    return it != reading_.end() && it->second->peer == peer ? it->second : nullptr;
+}
+
+void
+symmetricRuntime::receiveReject(const std::string &peer, const readReject &reject) {
+    if (auto *request = findRead(peer, reject.id)) {
+        auto &receive = *request->readReceive;
+        if (receive.error == NIXL_SUCCESS) {
+            receive.error = reject.status;
+            receive.pending.clear();
+        }
+        request->remoteQuiesced = true;
+    }
+}
+
+void
+symmetricRuntime::receiveAbort(const std::string &peer, const readAbort &abort) {
+    const auto it = serving_.find({peer, abort.id});
+    if (it == serving_.end()) {
+        // The responder can have finished the last WRITE before the initiator decodes it.
+        (void)sendControl(peer, serialize(readAbortAck{abort.id}));
+    } else {
+        it->second->abortRequested = true;
+    }
+}
+
+void
+symmetricRuntime::receiveAbortAck(const std::string &peer, const readAbortAck &ack) {
+    if (auto *request = findRead(peer, ack.id); request && request->abortRequested) {
+        request->remoteQuiesced = true;
+    }
+}
+
 nixl_status_t
-writeRuntime::advanceReceive(receiveWrite &request,
-                             const postedChunk &posted,
-                             size_t slot,
-                             bool &busy) {
-    const auto index = memoryIndex(request.start->mem);
+symmetricRuntime::advanceReceive(receiveTransfer &request,
+                                 const postedChunk &posted,
+                                 size_t slot,
+                                 bool &busy) {
+    const auto index = memoryIndex(request.mem);
     const auto buffer = slotDescriptor(regions_[index], slot + 2, posted.destination.len);
     if (posted.wireBytes == 0 || posted.wireBytes > posted.destination.len ||
         posted.destination.len > payload_slot_bytes || posted.destination.devId != buffer.devId ||
@@ -757,99 +982,114 @@ writeRuntime::advanceReceive(receiveWrite &request,
     }
 
     auto chunk = std::make_unique<receiveChunk>(agent_, busy);
-    const auto status = chunk->child.prepare(NIXL_READ,
-                                             request.start->mem,
-                                             dst,
-                                             request.start->mem,
-                                             buffer,
-                                             name_,
-                                             request.decoder.args);
+    const auto status = chunk->child.prepare(
+        NIXL_READ, request.mem, dst, request.mem, buffer, name_, request.decoder.args);
     if (status != NIXL_SUCCESS) {
         return status;
     }
-    chunk->copyStatus = chunk->copy.start(request.start->mem, posted, buffer, copyStream_);
+    chunk->copyStatus = chunk->copy.start(request.mem, posted, buffer, copyStream_);
     request.active[slot] = std::move(chunk);
     return NIXL_SUCCESS;
 }
 
 nixl_status_t
-writeRuntime::sendControl(const std::string &peer, const nixl_blob_t &message) const {
+symmetricRuntime::sendControl(const std::string &peer, const nixl_blob_t &message) const {
     return agent_.genNotif(peer, message);
 }
 
 void
-writeRuntime::completeReceive(const std::string &peer, uint64_t id, receiveWrite &request) {
+symmetricRuntime::completeReceive(const std::string &peer, uint64_t id, receiveTransfer &request) {
     request.done = true;
     (void)sendControl(peer, serialize(writeDone{id, request.error}));
 }
 
 bool
-writeRuntime::progressReceives() {
+symmetricRuntime::progressReceive(receiveTransfer &request) {
+    for (auto &chunk : request.active) {
+        if (!chunk) {
+            continue;
+        }
+        if (chunk->copyStatus == NIXL_IN_PROG) {
+            chunk->copyStatus = chunk->copy.poll();
+            if (chunk->copyStatus == NIXL_IN_PROG) {
+                continue;
+            }
+        }
+        if (chunk->status == NIXL_ERR_NOT_POSTED || chunk->status == NIXL_ERR_NOT_ALLOWED) {
+            if (chunk->copyStatus == NIXL_SUCCESS && request.error == NIXL_SUCCESS &&
+                !request.deleted) {
+                chunk->status = chunk->child.post();
+                if (chunk->status == NIXL_ERR_NOT_ALLOWED) {
+                    continue;
+                }
+            } else {
+                chunk->status = chunk->copyStatus;
+            }
+        } else if (chunk->status == NIXL_IN_PROG) {
+            chunk->status = chunk->child.poll();
+        }
+        if (chunk->status == NIXL_IN_PROG || chunk->child.close() != NIXL_SUCCESS) {
+            continue;
+        }
+        if (chunk->status < 0 && request.error == NIXL_SUCCESS) {
+            request.error = chunk->status;
+            request.pending.clear();
+        }
+        chunk.reset();
+    }
+
+    if (!request.done && !request.deleted) {
+        for (size_t slot = 0; slot < request.active.size() && !request.pending.empty(); ++slot) {
+            auto &taken = slots_[memoryIndex(request.mem)][slot + 2];
+            if (taken || request.active[slot]) {
+                continue;
+            }
+            auto status = advanceReceive(request, request.pending.front(), slot, taken);
+            if (status != NIXL_SUCCESS) {
+                request.error = status;
+                request.pending.clear();
+                break;
+            }
+            request.pending.pop_front();
+        }
+    }
+    const bool active =
+        std::ranges::any_of(request.active, [](const auto &chunk) { return bool(chunk); });
+    return active || !request.pending.empty();
+}
+
+bool
+symmetricRuntime::progressPeers() {
     bool busy = false;
     for (auto it = receiving_.begin(); it != receiving_.end();) {
         auto &[key, request_ptr] = *it;
         auto &request = *request_ptr;
-        for (auto &chunk : request.active) {
-            if (!chunk) {
-                continue;
-            }
-            if (chunk->copyStatus == NIXL_IN_PROG) {
-                chunk->copyStatus = chunk->copy.poll();
-                if (chunk->copyStatus == NIXL_IN_PROG) {
-                    continue;
-                }
-            }
-            if (chunk->status == NIXL_ERR_NOT_POSTED || chunk->status == NIXL_ERR_NOT_ALLOWED) {
-                if (chunk->copyStatus == NIXL_SUCCESS && request.error == NIXL_SUCCESS &&
-                    !request.deleted) {
-                    chunk->status = chunk->child.post();
-                    if (chunk->status == NIXL_ERR_NOT_ALLOWED) {
-                        continue;
-                    }
-                } else {
-                    chunk->status = chunk->copyStatus;
-                }
-            } else if (chunk->status == NIXL_IN_PROG) {
-                chunk->status = chunk->child.poll();
-            }
-            if (chunk->status == NIXL_IN_PROG || chunk->child.close() != NIXL_SUCCESS) {
-                continue;
-            }
-            if (chunk->status < 0 && request.error == NIXL_SUCCESS) {
-                request.error = chunk->status;
-                request.pending.clear();
-            }
-            chunk.reset();
-        }
-
-        if (!request.done && !request.deleted) {
-            for (size_t slot = 0; slot < request.active.size() && !request.pending.empty();
-                 ++slot) {
-                auto &taken = slots_[memoryIndex(request.start->mem)][slot + 2];
-                if (taken || request.active[slot]) {
-                    continue;
-                }
-                auto status = advanceReceive(request, request.pending.front(), slot, taken);
-                if (status != NIXL_SUCCESS) {
-                    request.error = status;
-                    request.pending.clear();
-                    break;
-                }
-                request.pending.pop_front();
-            }
-        }
-        const bool active =
-            std::ranges::any_of(request.active, [](const auto &chunk) { return bool(chunk); });
-        if (!active && request.deleted) {
+        const bool receiving = progressReceive(request);
+        if (!receiving && request.deleted) {
             it = receiving_.erase(it);
             continue;
         }
-        if (!active && !request.done && request.start && request.pending.empty() &&
-            request.seen.size() == request.start->chunks) {
+        if (!receiving && !request.done && request.seen.size() == request.count) {
             completeReceive(key.first, key.second, request);
         }
-        busy = busy || active || !request.pending.empty();
+        busy = busy || receiving;
         ++it;
+    }
+    for (auto it = serving_.begin(); it != serving_.end();) {
+        auto &[key, request_ptr] = *it;
+        auto &request = *request_ptr;
+        const auto status = progressSend(request);
+        if (status == NIXL_IN_PROG) {
+            busy = true;
+            ++it;
+            continue;
+        }
+        if (request.abortRequested) {
+            (void)sendControl(key.first, serialize(readAbortAck{key.second}));
+        } else if (status != NIXL_SUCCESS) {
+            (void)sendControl(key.first, serialize(readReject{key.second, status}));
+        }
+        it = serving_.erase(it);
     }
     return busy;
 }

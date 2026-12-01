@@ -16,7 +16,7 @@
  */
 #include "nixl_operations_agent.h"
 #include "notif_registration.h"
-#include "write_runtime.h"
+#include "symmetric_runtime.h"
 
 #include "common/nixl_log.h"
 #include "serdes/serdes.h"
@@ -227,9 +227,9 @@ validOperation(nixl_xfer_op_t operation) {
 }
 
 bool
-symmetricWrite(nixl_xfer_op_t operation, const nixl_operations_opt_args_t &args) {
-    if (operation != NIXL_WRITE || args.ops.size() != 3 ||
-        !std::holds_alternative<nixl::ops::op_xfer_t>(args.ops[1].op) || args.ops[1].backendCfg) {
+symmetricOperations(const nixl_operations_opt_args_t &args) {
+    if (args.ops.size() != 3 || !std::holds_alternative<nixl::ops::op_xfer_t>(args.ops[1].op) ||
+        args.ops[1].backendCfg) {
         return false;
     }
     const auto &encode = args.ops.front().op;
@@ -325,7 +325,7 @@ public:
 
     const nixlOperationsAgentData &owner;
     nixlXferReqH *inner = nullptr;
-    std::unique_ptr<writeRequest> write;
+    std::unique_ptr<symmetricRequest> symmetric;
     nixl_xfer_track_flags_t plainTrackFlags = 0;
     std::optional<nixl_status_t> plainEventStatus;
     nixl_status_t status = NIXL_ERR_NOT_POSTED;
@@ -363,12 +363,12 @@ public:
                           header_slots * header_slot_bytes,
                           0,
                           allocateHost(header_slots * header_slot_bytes)),
-          writes_(agent,
-                  codecs_,
-                  name_,
-                  payloadDescriptor(hostPayload_),
-                  payloadDescriptor(gpuPayload_),
-                  storageHeaders_.descriptor()),
+          symmetric_(agent,
+                     codecs_,
+                     name_,
+                     payloadDescriptor(hostPayload_),
+                     payloadDescriptor(gpuPayload_),
+                     storageHeaders_.descriptor()),
           registration_(agent) {
         for (const auto &[type, codec] : codecs_) {
             for (const auto *pool : {hostPayload_.get(), gpuPayload_.get()}) {
@@ -410,18 +410,19 @@ public:
     }
 
     nixl_status_t
-    prepareWrite(const nixl_xfer_dlist_t &local,
-                 const nixl_xfer_dlist_t &remote,
-                 const std::string &peer,
-                 const nixl_operations_opt_args_t &params,
-                 nixlOperationsXferReqH &request) const {
-        auto write = std::make_unique<writeRequest>();
+    prepareSymmetric(nixl_xfer_op_t operation,
+                     const nixl_xfer_dlist_t &local,
+                     const nixl_xfer_dlist_t &remote,
+                     const std::string &peer,
+                     const nixl_operations_opt_args_t &params,
+                     nixlOperationsXferReqH &request) const {
+        auto symmetric = std::make_unique<symmetricRequest>();
         if (captureTelemetry) {
-            write->telemetry.emplace();
+            symmetric->telemetry.emplace();
         }
-        const auto status = writes_.prepare(local, remote, peer, params, *write);
+        const auto status = symmetric_.prepare(operation, local, remote, peer, params, *symmetric);
         if (status == NIXL_SUCCESS) {
-            request.write = std::move(write);
+            request.symmetric = std::move(symmetric);
         }
         return status;
     }
@@ -437,8 +438,8 @@ public:
         activeRequests_.push_back(&request);
         request.posted = true;
         try {
-            if (request.write) {
-                request.status = writes_.start(*request.write, notif);
+            if (request.symmetric) {
+                request.status = symmetric_.start(*request.symmetric, notif);
             } else {
                 nixl_opt_args_t opts;
                 opts.notif = notif;
@@ -470,8 +471,8 @@ public:
     getStatus(nixlOperationsXferReqH &request, nixl_xfer_entry_events_t &events) {
         progressOnCaller();
         const std::lock_guard lock(requestMutex_);
-        if (request.write) {
-            return request.write->appendEvents(request.status, events);
+        if (request.symmetric) {
+            return request.symmetric->appendEvents(request.status, events);
         }
 
         if (!request.plainTrackFlags) {
@@ -503,7 +504,7 @@ public:
     [[nodiscard]] nixl_status_t
     getTelemetry(const nixlOperationsXferReqH &request, nixl_xfer_telem_t &telemetry) const {
         const std::lock_guard lock(requestMutex_);
-        if (!request.write) {
+        if (!request.symmetric) {
             return agent.getXferTelemetry(request.inner, telemetry);
         }
         if (!captureTelemetry) {
@@ -512,7 +513,7 @@ public:
         if (request.status != NIXL_SUCCESS) {
             return request.status;
         }
-        telemetry = *request.write->telemetry;
+        telemetry = *request.symmetric->telemetry;
         return NIXL_SUCCESS;
     }
 
@@ -522,7 +523,7 @@ public:
         if (request.status == NIXL_IN_PROG) {
             return NIXL_ERR_REPOST_ACTIVE;
         }
-        return request.write ? NIXL_SUCCESS : agent.releaseXferReq(request.inner);
+        return request.symmetric ? NIXL_SUCCESS : agent.releaseXferReq(request.inner);
     }
 
     void
@@ -545,15 +546,15 @@ private:
             messages.swap(notifications_);
         }
         for (const auto &[sender, message] : messages) {
-            writes_.receive(sender, message);
+            symmetric_.receive(sender, message);
         }
-        const bool receiving = writes_.progressReceives();
+        const bool peer_busy = symmetric_.progressPeers();
         std::erase_if(activeRequests_, [this](auto *request) {
-            request->status = request->write ? writes_.progress(*request->write) :
-                                               agent.getXferStatus(request->inner);
+            request->status = request->symmetric ? symmetric_.progress(*request->symmetric) :
+                                                   agent.getXferStatus(request->inner);
             return request->status != NIXL_IN_PROG;
         });
-        return receiving || !activeRequests_.empty();
+        return peer_busy || !activeRequests_.empty();
     }
 
     void
@@ -606,7 +607,7 @@ private:
     const std::unique_ptr<registeredRegion> hostPayload_;
     const std::unique_ptr<registeredRegion> gpuPayload_;
     const registeredRegion storageHeaders_;
-    writeRuntime writes_;
+    symmetricRuntime symmetric_;
 
     mutable std::mutex requestMutex_;
     std::vector<nixlOperationsXferReqH *> activeRequests_;
@@ -684,7 +685,7 @@ nixlOperationsAgent::makeXferReq(const nixl_xfer_op_t &operation,
     nixl_opt_args_t opts;
     const auto validation = plainOptions(extra_params, local_indices.size(), opts);
     const bool plain = validation == NIXL_SUCCESS;
-    if (!plain && !symmetricWrite(operation, *extra_params)) {
+    if (!plain && !symmetricOperations(*extra_params)) {
         return validation;
     }
 
@@ -706,9 +707,9 @@ nixlOperationsAgent::makeXferReq(const nixl_xfer_op_t &operation,
     } else {
         const auto local = selectDescriptors(*local_side, local_indices);
         const auto remote = selectDescriptors(*remote_side, remote_indices);
-        status =
-            data_->prepareWrite(local, remote, remote_side->agentName, *extra_params, *request);
-        if (status == NIXL_SUCCESS) {
+        status = data_->prepareSymmetric(
+            operation, local, remote, remote_side->agentName, *extra_params, *request);
+        if (status == NIXL_SUCCESS && operation == NIXL_WRITE) {
             // Use the original lists to validate metadata and transport coverage for a raw send.
             opts.customParam = extra_params->customParam;
             nixlXferReqH *check = nullptr;
@@ -745,7 +746,7 @@ nixlOperationsAgent::createXferReq(const nixl_xfer_op_t &operation,
     nixl_opt_args_t opts;
     const auto validation = plainOptions(extra_params, local_descs.descCount(), opts);
     const bool plain = validation == NIXL_SUCCESS;
-    if (!plain && !symmetricWrite(operation, *extra_params)) {
+    if (!plain && !symmetricOperations(*extra_params)) {
         return validation;
     }
     auto request = std::make_unique<nixlOperationsXferReqH>(*data_);
@@ -753,7 +754,8 @@ nixlOperationsAgent::createXferReq(const nixl_xfer_op_t &operation,
     const auto status = plain ?
         data_->agent.createXferReq(
             operation, local_descs, remote_descs, remote_agent, request->inner, &opts) :
-        data_->prepareWrite(local_descs, remote_descs, remote_agent, *extra_params, *request);
+        data_->prepareSymmetric(
+            operation, local_descs, remote_descs, remote_agent, *extra_params, *request);
     if (status == NIXL_SUCCESS) {
         req_hndl = request.release();
     }
