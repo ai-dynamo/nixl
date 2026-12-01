@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # NSClient config file, passed with --config. Every top-level key and table is
-# optional and shows its built-in value; `count` and `size` in a staging class
-# and `length` in a Global segment are required. An unknown key is an error.
+# optional and shows its built-in value; `length` in a Global segment (and
+# `count` and `size` in a staging class, with allocator = "size_classes") are
+# required. An unknown key is an error.
 # A command-line option overrides its corresponding key. Sizes are
 # bytes or "<n>KiB", "<n>MiB", "<n>GiB"; durations are "<n>s", "<n>ms" or "<n>us";
 # page sizes are "standard", "2MiB" or "1GiB".
@@ -24,19 +25,31 @@
 # How long stopping the listener and the orchestrator may take
 # (--shutdown-grace, in seconds).
 # shutdown_grace = "10s"
+# Allocator of staging: "buddy" splits [staging.buddy] into buddy blocks of
+# min_buffer to max_buffer bytes; "size_classes" lays out the
+# [[staging.classes]] tables instead, as below.
+allocator = "buddy"
 
 # Staging: the region shared with connectors, region 1.
 [staging]
 # Pages that back staging.
 page_size = "standard"
 
-# One table per slot class, laid out one after another; class IDs count from 1.
-# The staging length is the sum of count * size.
-[[staging.classes]]
-# Number of slots of the class.
-count = 16
-# Bytes per slot.
-size = "64KiB"
+# With allocator = "buddy".
+[staging.buddy]
+# Bytes of the staging region.
+length = "1MiB"
+# Staging buffers are buddy blocks of powers of two from min_buffer to
+# max_buffer bytes; max_buffer is the largest value that can be staged.
+min_buffer = "64KiB"
+max_buffer = "64KiB"
+
+# With allocator = "size_classes", instead of [staging.buddy]: one table per
+# slot class, laid out one after another, with class IDs from 1; the staging
+# length is the sum of count * size. The default is 16 slots of 64 KiB:
+# [[staging.classes]]
+# count = 16
+# size = "64KiB"
 
 # One table per Global segment, in segment ID order from 1 (regions from 2).
 # Listing any segment replaces the built-in one; `global_segment = []` has none.

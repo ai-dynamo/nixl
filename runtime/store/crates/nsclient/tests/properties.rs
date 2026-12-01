@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+mod common;
+
 use nixl_store_allocator::SlotClassLayout;
 use nixl_store_nsclient::{
-    ClientSlotLayout, CoreError, NsClientConfig, RegionConfig, SegmentConfig, SegmentSlotLayout,
-    SlotIndexRange,
+    AllocatorConfig, ClientSlotLayout, CoreError, NsClientConfig, RegionConfig, SegmentConfig,
+    SegmentSlotLayout, SlotGeometry, SlotIndexRange,
 };
 use nixl_store_types::internal::{
     AllocationAuthority, AllocationConstraints, RegionId, SegmentId, SizeClassId, SlotIndex,
@@ -85,7 +87,7 @@ fn complete_config(
             )
         })
         .collect();
-    NsClientConfig::try_new(
+    common::size_class_config(
         staging,
         vec![(
             SizeClassId::new(1),
@@ -145,19 +147,17 @@ proptest! {
         capacity in 1_u64..=64,
     ) {
         let config = complete_config(staging_count, local_count, local_class_count, manager_count, capacity);
-        for layout in config.client_slot_layout().segments() {
-            let region = config.segment(layout.segment_id()).unwrap().region();
-            for (_, class) in layout.classes() {
+        for segment in config.segments() {
+            let Some(SlotGeometry::SizeClasses(classes)) = config.local_layout(segment.id())
+            else {
+                continue;
+            };
+            let region = segment.region();
+            for (_, class) in classes {
                 let byte_end = u128::from(class.offset_within_region())
                     + u128::from(class.slot_count() - 1) * u128::from(class.stride())
                     + u128::from(class.slot_capacity());
-                let last_index = u128::from(class.first_slot_index().get()) + u128::from(class.slot_count() - 1);
                 prop_assert!(byte_end <= u128::from(region.length()));
-                prop_assert!(
-                    u128::from(layout.range().first().get())
-                        <= u128::from(class.first_slot_index().get())
-                );
-                prop_assert!(last_index <= u128::from(layout.range().last().get()));
             }
         }
     }
@@ -197,7 +197,7 @@ proptest! {
         let staging = RegionConfig::try_new(RegionId::new(1), 1).unwrap();
         let data = RegionConfig::try_new(RegionId::new(2), actual_length).unwrap();
         let padded = class(LOCAL_FIRST, count, 1, 0, stride, (count - 1) * stride + 1);
-        let config = NsClientConfig::try_new(
+        let config = common::size_class_config(
             staging,
             vec![(SizeClassId::new(1), class(0, 1, 1, 0, 1, 1))],
             vec![segment(10, data, AllocationAuthority::NsClient, actual_length)],
@@ -244,7 +244,7 @@ proptest! {
         ];
         let staging = RegionConfig::try_new(RegionId::new(1), 1).unwrap();
         let data = RegionConfig::try_new(RegionId::new(2), region_length).unwrap();
-        let config = NsClientConfig::try_new(
+        let config = common::size_class_config(
             staging,
             vec![(SizeClassId::new(1), class(0, 1, 1, 0, 1, 1))],
             vec![SegmentConfig::try_new(
@@ -270,11 +270,42 @@ proptest! {
 fn staging_indices_are_not_peer_identity_and_maximum_index_is_admitted() {
     let staging = RegionConfig::try_new(RegionId::new(1), 1).unwrap();
     let manager = RegionConfig::try_new(RegionId::new(2), 1).unwrap();
-    let config = NsClientConfig::try_new(
+    let config = common::size_class_config(
         staging,
         vec![(SizeClassId::new(1), class(u64::MAX, 1, 1, 0, 1, 1))],
         vec![segment(10, manager, AllocationAuthority::Manager, 1)],
         ClientSlotLayout::default(),
     );
     assert!(config.is_ok(), "{:?}", config.err());
+}
+
+// Buddy allocator.
+proptest! {
+    #[test]
+    fn local_segments_get_a_slot_for_every_block_that_fits(
+        alignment_shift in 0_u32..=6,
+        minimum in 1_u64..=200,
+        maximum_extra in 0_u64..=200,
+        capacity in 1_u64..=8192,
+    ) {
+        let alignment = 1_u64 << alignment_shift;
+        let maximum = minimum + maximum_extra;
+        let slot_size = |bytes: u64| bytes.max(alignment).next_power_of_two();
+        let (smallest, largest) = (slot_size(minimum), slot_size(maximum));
+        // Every block of each size that fits is a slot.
+        let blocks: u64 = (smallest.ilog2()..=largest.ilog2()).map(|shift| capacity >> shift).sum();
+        let id = segment_id(10, AllocationAuthority::NsClient);
+        let data = RegionConfig::try_new(RegionId::new(2), 8192).unwrap();
+        let segment = SegmentConfig::try_new(id, data, AllocationConstraints::new(minimum, maximum, alignment), capacity).unwrap();
+        let config = NsClientConfig::try_new(RegionConfig::try_new(RegionId::new(1), 1).unwrap(), AllocatorConfig::Buddy {
+ staging_buffers: 1..=1 }, vec![segment]);
+        let expected = if capacity < minimum.div_ceil(alignment) * alignment {
+            Err(CoreError::CapacityBelowMinimumObject(id))
+        } else if capacity < largest {
+            Err(CoreError::CapacityBelowMaximumObject(id))
+        } else {
+            Ok(blocks)
+        };
+        prop_assert_eq!(config.map(|config| config.local_layout(id).unwrap().slot_count()), expected);
+    }
 }

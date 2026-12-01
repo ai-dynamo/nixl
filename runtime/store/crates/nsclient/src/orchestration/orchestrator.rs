@@ -413,7 +413,7 @@ impl Orchestrator {
 }
 
 /// Logs the staging slots once every operation has ended: with no session
-/// left, every slot is free unless one leaked or was quarantined.
+/// left, none is allocated unless one leaked or was quarantined.
 fn log_staging(staging: &super::StagingPool) {
     let capacity = staging.capacity();
     for class in capacity.by_size_class() {
@@ -421,12 +421,14 @@ fn log_staging(staging: &super::StagingPool) {
             slot_size = class.slot_capacity(),
             total = class.total_slots(),
             free = class.free_slots(),
+            allocated = class.allocated_slots(),
             "staging class at stop"
         );
     }
     info!(
         total = capacity.total_slots(),
         free = capacity.free_slots(),
+        allocated = capacity.allocated_slots(),
         quarantined = staging.quarantined(),
         waiting = staging.waiting(),
         "staging at stop"

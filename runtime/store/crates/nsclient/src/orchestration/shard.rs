@@ -8,8 +8,8 @@
 //! it produces are pushed to the [`OutputChannels`] and the [`Router`] right
 //! after the step, and every push is non-blocking.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -426,9 +426,8 @@ impl Shard {
     fn handle_stray_event(&mut self, operation: OperationRef, event: Event) {
         match event {
             Event::StagingAvailable => {
-                if let Some(next) = self.env.services.staging.cancel(operation) {
-                    self.route_wake(next);
-                }
+                let woken = self.env.services.staging.cancel(operation);
+                self.route_wakes(woken);
             }
             event => debug!(
                 ipc_session = operation.session_id().get(),
@@ -571,17 +570,29 @@ impl Shard {
     /// Delivers a wake-up to the shard that owns `operation`.
     ///
     /// A "staging available" wake-up for an operation that is gone goes on to
-    /// the next waiter, until one takes it or none is left.
-    fn route_wake(&mut self, mut operation: OperationRef) {
-        while self
+    /// the waiters that can use its slot, until each slot is taken or no
+    /// waiter is left.
+    fn route_wake(&mut self, operation: OperationRef) {
+        if self
             .router
             .send(operation, Event::StagingAvailable)
             .is_err()
         {
-            let Some(next) = self.env.services.staging.cancel(operation) else {
-                return;
-            };
-            operation = next;
+            self.route_wakes(self.env.services.staging.cancel(operation));
+        }
+    }
+
+    /// Delivers wake-ups in order.
+    fn route_wakes(&mut self, operations: Vec<OperationRef>) {
+        let mut queue = VecDeque::from(operations);
+        while let Some(operation) = queue.pop_front() {
+            if self
+                .router
+                .send(operation, Event::StagingAvailable)
+                .is_err()
+            {
+                queue.extend(self.env.services.staging.cancel(operation));
+            }
         }
     }
 
@@ -1312,7 +1323,7 @@ mod tests {
         // Operations 40 and 41 wait in the queue but have no live operation.
         staging.acquire(operation(40), 10).unwrap();
         staging.acquire(operation(41), 10).unwrap();
-        assert_eq!(staging.release(blocker), Some(operation(40)));
+        assert_eq!(staging.release(blocker), [operation(40)]);
 
         harness.shard.route_wake(operation(40));
         assert!(staging_is_free(&harness.env.services.staging));

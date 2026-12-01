@@ -463,6 +463,11 @@ pub trait SegmentAllocator: Send + fmt::Debug {
 
     /// Returns the segment's current capacity.
     fn capacity_snapshot(&self) -> CapacitySnapshot;
+
+    /// Returns the largest free slot capacity, or `None` when no slot is free.
+    fn largest_allocatable_extent(&self) -> Option<u64> {
+        self.capacity_snapshot().largest_allocatable_extent()
+    }
 }
 
 impl SegmentAllocator for SlotArena {
@@ -484,6 +489,14 @@ impl SegmentAllocator for SlotArena {
 
     fn capacity_snapshot(&self) -> CapacitySnapshot {
         SlotArena::capacity_snapshot(self)
+    }
+
+    fn largest_allocatable_extent(&self) -> Option<u64> {
+        self.size_classes
+            .iter()
+            .rev()
+            .find(|class| class.free_slots() != 0)
+            .map(|class| class.layout.slot_capacity)
     }
 }
 
@@ -970,6 +983,14 @@ impl SegmentAllocator for BuddyArena {
             by_size_class: rows,
         }
     }
+
+    fn largest_allocatable_extent(&self) -> Option<u64> {
+        if self.nonempty_levels == 0 {
+            return None;
+        }
+        let highest_level = u64::BITS - 1 - self.nonempty_levels.leading_zeros();
+        Some(self.layout.block_size(highest_level))
+    }
 }
 
 #[derive(Debug)]
@@ -1425,6 +1446,12 @@ impl LocalAllocator {
     /// The staging arena's slots per size class: total, free and allocated.
     pub fn staging_capacity_snapshot(&self) -> CapacitySnapshot {
         self.staging.lock().unwrap().capacity_snapshot()
+    }
+
+    /// Returns the capacity of the largest free staging slot, or `None` when
+    /// no staging slot is free.
+    pub fn largest_free_staging_extent(&self) -> Option<u64> {
+        self.staging.lock().unwrap().largest_allocatable_extent()
     }
 
     #[instrument(

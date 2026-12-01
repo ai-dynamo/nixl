@@ -972,3 +972,35 @@ fn random_buddy_traffic_never_overlaps_and_merges_back() {
     }
     assert_eq!(allocator.capacity_snapshot(segment_ref).unwrap(), initial);
 }
+
+#[test]
+fn largest_free_staging_extent_tracks_allocations_splits_and_merges() {
+    let buddy = LocalAllocator::staging_only(buddy_arena(1, 0, 256, 64, 256));
+    assert_eq!(buddy.largest_free_staging_extent(), Some(256));
+    let first = buddy.allocate_staging(64).unwrap();
+    assert_eq!(buddy.largest_free_staging_extent(), Some(128));
+    let second = buddy.allocate_staging(128).unwrap();
+    assert_eq!(buddy.largest_free_staging_extent(), Some(64));
+    let third = buddy.allocate_staging(64).unwrap();
+    assert_eq!(buddy.largest_free_staging_extent(), None);
+    buddy.release_staging(first).unwrap();
+    assert_eq!(buddy.largest_free_staging_extent(), Some(64));
+    buddy.release_staging(third).unwrap();
+    assert_eq!(buddy.largest_free_staging_extent(), Some(128));
+    buddy.release_staging(second).unwrap();
+    assert_eq!(buddy.largest_free_staging_extent(), Some(256));
+
+    let size_classes = LocalAllocator::staging_only(make_arena(
+        1,
+        vec![class(1, 0, 1, 64, 0, 64), class(2, 1, 1, 256, 64, 256)],
+    ));
+    assert_eq!(size_classes.largest_free_staging_extent(), Some(256));
+    let large = size_classes.allocate_staging(200).unwrap();
+    assert_eq!(size_classes.largest_free_staging_extent(), Some(64));
+    let small = size_classes.allocate_staging(10).unwrap();
+    assert_eq!(size_classes.largest_free_staging_extent(), None);
+    size_classes.release_staging(small).unwrap();
+    assert_eq!(size_classes.largest_free_staging_extent(), Some(64));
+    size_classes.release_staging(large).unwrap();
+    assert_eq!(size_classes.largest_free_staging_extent(), Some(256));
+}

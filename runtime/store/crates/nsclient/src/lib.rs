@@ -20,7 +20,7 @@ mod registration;
 pub mod rpc;
 pub mod settings;
 
-pub use config::NsClientConfig;
+pub use config::{AllocatorConfig, NsClientConfig, SlotGeometry};
 pub use core::{NsClientRuntime, SegmentRegistrationFailure};
 pub use domain::{RegionConfig, SegmentConfig, SegmentRegistrationFailurePolicy, SlotIndexRange};
 pub use error::CoreError;

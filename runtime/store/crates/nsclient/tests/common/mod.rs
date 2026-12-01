@@ -5,14 +5,32 @@
 
 use nixl_store_allocator::SlotClassLayout;
 use nixl_store_nsclient::{
-    ClientSlotLayout, NsClientConfig, PageSize, RegionConfig, SegmentConfig, SegmentSlotLayout,
-    SlotIndexRange,
+    AllocatorConfig, ClientSlotLayout, CoreError, NsClientConfig, PageSize, RegionConfig,
+    SegmentConfig, SegmentSlotLayout, SlotIndexRange,
 };
 use nixl_store_types::internal::{
     AllocationAuthority, AllocationConstraints, RegionId, SegmentId, SizeClassId, SlotIndex,
 };
 
 const LOCAL_FIRST: u64 = SlotIndex::FIRST_LOCAL.get();
+
+/// Admits a configuration that lays out staging and the Local segments as
+/// size classes.
+pub fn size_class_config(
+    staging: RegionConfig,
+    staging_classes: Vec<(SizeClassId, SlotClassLayout)>,
+    segments: Vec<SegmentConfig>,
+    client_slot_layout: ClientSlotLayout,
+) -> Result<NsClientConfig, CoreError> {
+    NsClientConfig::try_new(
+        staging,
+        AllocatorConfig::SizeClasses {
+            staging_classes,
+            client_slot_layout,
+        },
+        segments,
+    )
+}
 
 pub fn mixed_config() -> NsClientConfig {
     mixed_config_with_local_region(RegionConfig::try_new(RegionId::new(2), 1024).unwrap())
@@ -37,11 +55,7 @@ pub fn mixed_config_with_huge_last_local() -> NsClientConfig {
         AllocationAuthority::NsClient,
         1024,
     );
-    let mut layouts = base
-        .client_slot_layout()
-        .segments()
-        .cloned()
-        .collect::<Vec<_>>();
+    let mut layouts = vec![mixed_local_layout()];
     layouts.push(SegmentSlotLayout::new(
         huge.id(),
         SlotIndexRange::try_new(SlotIndex::new(LOCAL_FIRST + 8), 1).unwrap(),
@@ -52,13 +66,35 @@ pub fn mixed_config_with_huge_last_local() -> NsClientConfig {
     ));
     let mut segments = base.segments().copied().collect::<Vec<_>>();
     segments.push(huge);
-    NsClientConfig::try_new(
+    size_class_config(
         *base.staging_region(),
-        base.staging_classes().to_vec(),
+        mixed_staging_classes(),
         segments,
         ClientSlotLayout::try_new(layouts).unwrap(),
     )
     .unwrap()
+}
+
+fn mixed_staging_classes() -> Vec<(SizeClassId, SlotClassLayout)> {
+    vec![(SizeClassId::new(1), layout(0, 8, 128, 0, 128, 1024))]
+}
+
+/// The slot layout of Local segment 10 of `mixed_config()`.
+fn mixed_local_layout() -> SegmentSlotLayout {
+    SegmentSlotLayout::new(
+        SegmentId::try_new(10, AllocationAuthority::NsClient).unwrap(),
+        SlotIndexRange::try_new(SlotIndex::new(LOCAL_FIRST), 8).unwrap(),
+        vec![
+            (
+                SizeClassId::new(1),
+                layout(LOCAL_FIRST, 4, 128, 0, 128, 1024),
+            ),
+            (
+                SizeClassId::new(2),
+                layout(LOCAL_FIRST + 4, 4, 64, 512, 64, 1024),
+            ),
+        ],
+    )
 }
 
 fn mixed_config_with_local_region(local: RegionConfig) -> NsClientConfig {
@@ -78,33 +114,11 @@ fn mixed_config_with_local_region(local: RegionConfig) -> NsClientConfig {
         2048,
     )
     .unwrap();
-    let staging_classes = vec![(
-        SizeClassId::new(1),
-        SlotClassLayout::try_new(SlotIndex::new(0), 8, 128, 0, 128, 1024).unwrap(),
-    )];
-    let local_classes = vec![
-        (
-            SizeClassId::new(1),
-            SlotClassLayout::try_new(SlotIndex::new(LOCAL_FIRST), 4, 128, 0, 128, 1024).unwrap(),
-        ),
-        (
-            SizeClassId::new(2),
-            SlotClassLayout::try_new(SlotIndex::new(LOCAL_FIRST + 4), 4, 64, 512, 64, 1024)
-                .unwrap(),
-        ),
-    ];
-    let client_layout = ClientSlotLayout::try_new(vec![SegmentSlotLayout::new(
-        SegmentId::try_new(10, AllocationAuthority::NsClient).unwrap(),
-        SlotIndexRange::try_new(SlotIndex::new(LOCAL_FIRST), 8).unwrap(),
-        local_classes,
-    )])
-    .unwrap();
-
-    NsClientConfig::try_new(
+    size_class_config(
         staging,
-        staging_classes,
+        mixed_staging_classes(),
         vec![local_segment, global_segment],
-        client_layout,
+        ClientSlotLayout::try_new(vec![mixed_local_layout()]).unwrap(),
     )
     .unwrap()
 }
@@ -123,7 +137,7 @@ pub fn global_only_config() -> NsClientConfig {
         SizeClassId::new(1),
         SlotClassLayout::try_new(SlotIndex::new(0), 8, 128, 0, 128, 1024).unwrap(),
     )];
-    NsClientConfig::try_new(
+    size_class_config(
         staging,
         staging_classes,
         vec![global_segment],
@@ -146,7 +160,7 @@ pub fn multiple_local_config() -> NsClientConfig {
         (SizeClassId::new(1)),
         layout(LOCAL_FIRST + 2, 3, 64, 0, 64, 192),
     )];
-    NsClientConfig::try_new(
+    size_class_config(
         staging,
         vec![((SizeClassId::new(1)), layout(0, 1, 64, 0, 64, 64))],
         vec![first_segment, second_segment],

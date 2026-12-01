@@ -17,9 +17,10 @@ socket=${TMPDIR:-/tmp}/nixl-store-initiator-$$.sock
 cat > "$logs/initiator.toml" <<TOML
 global_segment = []
 
-[[staging.classes]]
-count = $THREADS
-size = $SLOT_SIZE
+[staging.buddy]
+length = $((THREADS * SLOT_SIZE))
+min_buffer = $SLOT_SIZE
+max_buffer = $SLOT_SIZE
 TOML
 "$BIN_DIR/nixl-store-nsclient" --config "$logs/initiator.toml" --manager "$TARGET:$PORT" \
     --socket "$socket" > "$logs/initiator-nsclient.log" 2>&1 &

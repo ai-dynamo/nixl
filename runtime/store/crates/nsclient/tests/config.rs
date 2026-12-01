@@ -5,8 +5,8 @@ mod common;
 
 use nixl_store_allocator::SlotClassLayout;
 use nixl_store_nsclient::{
-    ClientSlotLayout, CoreError, NsClientConfig, RegionConfig, SegmentConfig, SegmentSlotLayout,
-    SlotIndexRange,
+    AllocatorConfig, ClientSlotLayout, CoreError, NsClientConfig, RegionConfig, SegmentConfig,
+    SegmentSlotLayout, SlotGeometry, SlotIndexRange,
 };
 use nixl_store_types::internal::{
     AllocationAuthority, AllocationConstraints, RegionId, SegmentId, SizeClassId, SlotIndex,
@@ -44,11 +44,10 @@ fn complete_mixed_authority_configuration_is_admitted() {
     assert_eq!(config.segments().count(), 2);
     assert_eq!(config.staging_region().id().get(), 1);
     assert_eq!(config.total_memory_bytes(), 4096);
-    assert_eq!(config.client_slot_layout().segments().count(), 1);
+    assert_eq!(local_count(&config), 1);
     assert!(
         config
-            .client_slot_layout()
-            .segment(segment_id(20, AllocationAuthority::Manager))
+            .local_layout(segment_id(20, AllocationAuthority::Manager))
             .is_none()
     );
     assert_eq!(
@@ -66,8 +65,24 @@ fn multiple_local_segments_are_admitted() {
     let config = common::multiple_local_config();
 
     assert_eq!(config.segments().count(), 2);
-    assert_eq!(config.client_slot_layout().segments().count(), 2);
+    assert_eq!(local_count(&config), 2);
     assert_eq!(config.total_memory_bytes(), 384);
+}
+
+/// Returns how many segments of `config` have a Local slot layout.
+fn local_count(config: &NsClientConfig) -> usize {
+    config
+        .segments()
+        .filter(|segment| config.local_layout(segment.id()).is_some())
+        .count()
+}
+
+/// Returns the size classes of staging.
+fn staging_classes(config: &NsClientConfig) -> &[(SizeClassId, SlotClassLayout)] {
+    match config.staging_layout() {
+        SlotGeometry::SizeClasses(classes) => classes,
+        SlotGeometry::Buddy { .. } => panic!("staging uses size classes"),
+    }
 }
 
 fn class(
@@ -144,7 +159,7 @@ fn admission_rejects_total_memory_overflow() {
         .unwrap()
     };
     let config = |staging_length| {
-        NsClientConfig::try_new(
+        common::size_class_config(
             RegionConfig::try_new(RegionId::new(1), staging_length).unwrap(),
             vec![(SizeClassId::new(1), class(0, 1, 64, 0, 64, staging_length))],
             vec![segment(10, data, AllocationAuthority::NsClient, 64)],
@@ -180,7 +195,7 @@ fn admission_rejects_layout_coverage_geometry_and_capacity_defects() {
     .unwrap();
 
     assert_eq!(
-        NsClientConfig::try_new(
+        common::size_class_config(
             staging,
             staging_classes.clone(),
             vec![data_segment],
@@ -200,7 +215,7 @@ fn admission_rejects_layout_coverage_geometry_and_capacity_defects() {
     )])
     .unwrap();
     assert_eq!(
-        NsClientConfig::try_new(
+        common::size_class_config(
             staging,
             staging_classes.clone(),
             vec![data_segment],
@@ -220,7 +235,7 @@ fn admission_rejects_layout_coverage_geometry_and_capacity_defects() {
     )])
     .unwrap();
     assert_eq!(
-        NsClientConfig::try_new(
+        common::size_class_config(
             staging,
             staging_classes.clone(),
             vec![data_segment],
@@ -231,7 +246,7 @@ fn admission_rejects_layout_coverage_geometry_and_capacity_defects() {
     );
     let oversized = segment(10, data, AllocationAuthority::NsClient, 65);
     assert_eq!(
-        NsClientConfig::try_new(staging, staging_classes, vec![oversized], valid).unwrap_err(),
+        common::size_class_config(staging, staging_classes, vec![oversized], valid).unwrap_err(),
         CoreError::SegmentCapacityExceedsRegion(
             segment_id(10, AllocationAuthority::NsClient),
             RegionId::new(2)
@@ -248,7 +263,7 @@ fn local_layout_does_not_match_a_global_segment_with_the_same_numeric_id() {
         class(local_index(10), 1, 64, 0, 64, 64),
     )];
     assert_eq!(
-        NsClientConfig::try_new(
+        common::size_class_config(
             staging,
             vec![(SizeClassId::new(1), class(0, 1, 64, 0, 64, 64))],
             vec![segment(10, data, AllocationAuthority::Manager, 64)],
@@ -270,7 +285,7 @@ fn complete_configuration_rejects_a_zero_capacity_global_segment_without_a_layou
     let staging = RegionConfig::try_new(RegionId::new(1), 1).unwrap();
     let data = RegionConfig::try_new(RegionId::new(2), 1).unwrap();
     assert_eq!(
-        NsClientConfig::try_new(
+        common::size_class_config(
             staging,
             vec![(SizeClassId::new(1), class(0, 1, 1, 0, 1, 1))],
             vec![segment(10, data, AllocationAuthority::Manager, 0)],
@@ -308,7 +323,7 @@ fn capacity_must_hold_the_rounded_minimum_object_for_both_authorities() {
             } else {
                 ClientSlotLayout::default()
             };
-            let result = NsClientConfig::try_new(
+            let result = common::size_class_config(
                 staging,
                 vec![(SizeClassId::new(1), class(0, 1, 64, 0, 64, 64))],
                 vec![segment],
@@ -331,15 +346,23 @@ fn capacity_must_hold_the_rounded_minimum_object_for_both_authorities() {
 fn capacity_must_hold_the_rounded_maximum_object() {
     let staging = RegionConfig::try_new(RegionId::new(1), 64).unwrap();
     let data = RegionConfig::try_new(RegionId::new(2), 128).unwrap();
-    // A 100-byte maximum aligned to 16 bytes needs at least 112 bytes.
+    // A 100-byte maximum aligned to 16 bytes needs at least 112 bytes in a
+    // Local segment; a Global one needs a 128-byte slot for the Manager.
     let constraints = AllocationConstraints::new(1, 100, 16);
-    let id = segment_id(10, AllocationAuthority::Manager);
+    let id = segment_id(10, AllocationAuthority::NsClient);
+    let first = local_index(0);
+    let client_layout = ClientSlotLayout::try_new(vec![SegmentSlotLayout::new(
+        id,
+        SlotIndexRange::try_new(SlotIndex::new(first), 1).unwrap(),
+        vec![(SizeClassId::new(1), class(first, 1, 112, 0, 112, 128))],
+    )])
+    .unwrap();
     for (capacity, admitted) in [(111, false), (112, true)] {
-        let result = NsClientConfig::try_new(
+        let result = common::size_class_config(
             staging,
             vec![(SizeClassId::new(1), class(0, 1, 64, 0, 64, 64))],
             vec![SegmentConfig::try_new(id, data, constraints, capacity).unwrap()],
-            ClientSlotLayout::default(),
+            client_layout.clone(),
         );
         if admitted {
             assert!(result.is_ok(), "rejected capacity {capacity}");
@@ -367,7 +390,7 @@ fn constrained_config(
         512,
     )
     .unwrap();
-    NsClientConfig::try_new(
+    common::size_class_config(
         staging,
         vec![(SizeClassId::new(1), class(0, 1, 64, 0, 64, 64))],
         vec![segment],
@@ -449,7 +472,7 @@ fn classes_with_the_same_slot_capacity_are_rejected() {
         ]
     };
     let config = |staging_classes, segment_classes| {
-        NsClientConfig::try_new(
+        common::size_class_config(
             staging,
             staging_classes,
             vec![segment(10, data, AllocationAuthority::NsClient, 64)],
@@ -499,7 +522,7 @@ fn huge_class_config(
     } else {
         ClientSlotLayout::default()
     };
-    NsClientConfig::try_new(
+    common::size_class_config(
         staging,
         vec![(
             SizeClassId::new(1),
@@ -577,7 +600,7 @@ fn admission_rejects_segment_identity_and_layout_coverage_defects() {
     let valid_segment = segment(10, data, AllocationAuthority::NsClient, 64);
 
     assert_eq!(
-        NsClientConfig::try_new(
+        common::size_class_config(
             staging,
             classes.clone(),
             vec![valid_segment, valid_segment],
@@ -587,7 +610,7 @@ fn admission_rejects_segment_identity_and_layout_coverage_defects() {
         CoreError::DuplicateSegment(segment_id(10, AllocationAuthority::NsClient)),
     );
     assert_eq!(
-        NsClientConfig::try_new(
+        common::size_class_config(
             staging,
             classes.clone(),
             vec![segment(10, staging, AllocationAuthority::NsClient, 64)],
@@ -618,7 +641,7 @@ fn admission_rejects_segment_identity_and_layout_coverage_defects() {
     ])
     .unwrap();
     assert_eq!(
-        NsClientConfig::try_new(
+        common::size_class_config(
             staging,
             classes.clone(),
             vec![
@@ -652,7 +675,7 @@ fn admission_rejects_segment_identity_and_layout_coverage_defects() {
     ])
     .unwrap();
     assert_eq!(
-        NsClientConfig::try_new(staging, classes, vec![valid_segment], unknown_layout,)
+        common::size_class_config(staging, classes, vec![valid_segment], unknown_layout,)
             .unwrap_err(),
         CoreError::UnknownSegmentLayout(segment_id(99, AllocationAuthority::NsClient)),
     );
@@ -674,7 +697,7 @@ fn admission_rejects_invalid_local_class_sets_and_packed_capacity() {
     )])
     .unwrap();
     assert_eq!(
-        NsClientConfig::try_new(
+        common::size_class_config(
             staging,
             staging_classes.clone(),
             vec![segment(10, data, AllocationAuthority::NsClient, 100)],
@@ -700,7 +723,7 @@ fn admission_rejects_invalid_local_class_sets_and_packed_capacity() {
     )])
     .unwrap();
     assert_eq!(
-        NsClientConfig::try_new(
+        common::size_class_config(
             staging,
             staging_classes,
             vec![segment(10, data, AllocationAuthority::NsClient, 128)],
@@ -727,7 +750,7 @@ fn local_padding_requires_the_full_strided_extent() {
             )],
         )])
         .unwrap();
-        let config = NsClientConfig::try_new(
+        let config = common::size_class_config(
             staging,
             staging_classes.clone(),
             vec![segment(10, data, AllocationAuthority::NsClient, 128)],
@@ -750,7 +773,7 @@ fn staging_geometry_uses_the_admitted_region_length() {
     let oversized_staging_layout = vec![(SizeClassId::new(1), class(0, 2, 64, 0, 128, 192))];
 
     assert_eq!(
-        NsClientConfig::try_new(
+        common::size_class_config(
             staging,
             oversized_staging_layout,
             vec![],
@@ -787,7 +810,7 @@ fn segment_ranges_with_staging_index_overlap_are_admitted() {
         ),
     ])
     .unwrap();
-    let config = NsClientConfig::try_new(
+    let config = common::size_class_config(
         staging,
         vec![(
             SizeClassId::new(1),
@@ -803,7 +826,7 @@ fn segment_ranges_with_staging_index_overlap_are_admitted() {
 
     assert_eq!(config.segments().count(), 2);
     assert_eq!(
-        config.staging_classes()[0].1.first_slot_index().get(),
+        staging_classes(&config)[0].1.first_slot_index().get(),
         local_index(10)
     );
 }
@@ -812,7 +835,7 @@ fn segment_ranges_with_staging_index_overlap_are_admitted() {
 fn staging_only_config_accepts_region_zero_and_both_registration_policies() {
     let staging = RegionConfig::try_new(RegionId::new(0), 64).unwrap();
     let classes = vec![(SizeClassId::new(1), class(0, 1, 64, 0, 64, 64))];
-    let default_config = NsClientConfig::try_new(
+    let default_config = common::size_class_config(
         staging,
         classes.clone(),
         vec![],
@@ -827,7 +850,7 @@ fn staging_only_config_accepts_region_zero_and_both_registration_policies() {
     assert_eq!(default_config.staging_region().length(), 64);
 
     let fail_startup =
-        NsClientConfig::try_new(staging, classes, vec![], ClientSlotLayout::default())
+        common::size_class_config(staging, classes, vec![], ClientSlotLayout::default())
             .unwrap()
             .with_segment_registration_failure_policy(
                 nixl_store_nsclient::SegmentRegistrationFailurePolicy::FailStartup,
@@ -844,7 +867,7 @@ fn admission_rejects_overlapping_class_index_and_byte_extents() {
     let data = RegionConfig::try_new(RegionId::new(2), 128).unwrap();
     let staging_classes = vec![(SizeClassId::new(1), class(0, 1, 64, 0, 64, 64))];
     let invalid = |classes| {
-        NsClientConfig::try_new(
+        common::size_class_config(
             staging,
             staging_classes.clone(),
             vec![segment(10, data, AllocationAuthority::NsClient, 128)],
@@ -918,7 +941,7 @@ fn local_layouts_cover_the_high_half_of_the_slot_index_space() {
         let client_layout =
             ClientSlotLayout::try_new(vec![layout(id, first, 1, classes(first))]).unwrap();
         assert!(
-            NsClientConfig::try_new(
+            common::size_class_config(
                 staging,
                 vec![(SizeClassId::new(1), class(0, 1, 1, 0, 1, 1))],
                 vec![segment(10, data, AllocationAuthority::NsClient, 1)],
@@ -934,7 +957,8 @@ fn admission_rejects_empty_staging_and_local_class_sets() {
     let staging = RegionConfig::try_new(RegionId::new(1), 64).unwrap();
     let data = RegionConfig::try_new(RegionId::new(2), 64).unwrap();
     assert_eq!(
-        NsClientConfig::try_new(staging, vec![], vec![], ClientSlotLayout::default()).unwrap_err(),
+        common::size_class_config(staging, vec![], vec![], ClientSlotLayout::default())
+            .unwrap_err(),
         CoreError::InvalidClassGeometry(RegionId::new(1)),
     );
     let client_layout = ClientSlotLayout::try_new(vec![layout(
@@ -945,7 +969,7 @@ fn admission_rejects_empty_staging_and_local_class_sets() {
     )])
     .unwrap();
     assert_eq!(
-        NsClientConfig::try_new(
+        common::size_class_config(
             staging,
             vec![(SizeClassId::new(1), class(0, 1, 64, 0, 64, 64))],
             vec![segment(10, data, AllocationAuthority::NsClient, 64)],
@@ -960,12 +984,12 @@ fn admission_rejects_empty_staging_and_local_class_sets() {
 fn global_configuration_needs_no_nsclient_slot_layout() {
     let config = common::global_only_config();
     assert_eq!(config.segments().count(), 1);
-    assert_eq!(config.client_slot_layout().segments().count(), 0);
+    assert_eq!(local_count(&config), 0);
     assert_eq!(config.total_memory_bytes(), 3072);
     let staging = RegionConfig::try_new(RegionId::new(1), 64).unwrap();
     let data = RegionConfig::try_new(RegionId::new(2), 64).unwrap();
     assert_eq!(
-        NsClientConfig::try_new(
+        common::size_class_config(
             staging,
             vec![(SizeClassId::new(1), class(0, 1, 64, 0, 64, 64))],
             vec![segment(10, data, AllocationAuthority::Manager, 65)],
@@ -995,4 +1019,75 @@ fn client_layout_rejects_global_segment_layouts() {
         .unwrap_err(),
         CoreError::GlobalSegmentLayout(id),
     );
+}
+
+// Buddy allocator.
+
+#[test]
+fn local_segments_are_numbered_from_first_local_in_segment_id_order() {
+    let staging = RegionConfig::try_new(RegionId::new(1), 64).unwrap();
+    let first = RegionConfig::try_new(RegionId::new(2), 128).unwrap();
+    let second = RegionConfig::try_new(RegionId::new(3), 192).unwrap();
+    let config = NsClientConfig::try_new(
+        staging,
+        AllocatorConfig::Buddy {
+            staging_buffers: 64..=64,
+        },
+        vec![
+            segment(20, second, AllocationAuthority::NsClient, 192),
+            segment(10, first, AllocationAuthority::NsClient, 128),
+        ],
+    )
+    .unwrap();
+
+    let first_slot = |id| match config.local_layout(segment_id(id, AllocationAuthority::NsClient)) {
+        Some(SlotGeometry::Buddy {
+            first_slot_index, ..
+        }) => *first_slot_index,
+        geometry => panic!("not a buddy Local segment: {geometry:?}"),
+    };
+    // Segment 10 has 128 one-byte blocks.
+    assert_eq!(first_slot(10), SlotIndex::FIRST_LOCAL);
+    assert_eq!(first_slot(20), SlotIndex::new(local_index(128)));
+}
+
+#[test]
+fn capacity_must_hold_one_slot_of_the_largest_size() {
+    let staging = RegionConfig::try_new(RegionId::new(1), 64).unwrap();
+    let data = RegionConfig::try_new(RegionId::new(2), 512).unwrap();
+    // A 100-byte maximum aligned to 16 bytes is stored in a 128-byte slot.
+    let constraints = AllocationConstraints::new(1, 100, 16);
+    for authority in [AllocationAuthority::NsClient, AllocationAuthority::Manager] {
+        let id = segment_id(10, authority);
+        for (capacity, admitted) in [(127, false), (128, true)] {
+            let result = NsClientConfig::try_new(
+                staging,
+                AllocatorConfig::Buddy {
+                    staging_buffers: 64..=64,
+                },
+                vec![SegmentConfig::try_new(id, data, constraints, capacity).unwrap()],
+            );
+            if admitted {
+                assert!(result.is_ok(), "rejected capacity {capacity}");
+            } else {
+                assert_eq!(
+                    result.unwrap_err(),
+                    CoreError::CapacityBelowMaximumObject(id),
+                    "admitted capacity {capacity}"
+                );
+            }
+        }
+    }
+    // Four 128-byte blocks, each splittable down to 16 bytes: 4 * 15 blocks.
+    let local = segment_id(10, AllocationAuthority::NsClient);
+    let segment = SegmentConfig::try_new(local, data, constraints, 512).unwrap();
+    let config = NsClientConfig::try_new(
+        staging,
+        AllocatorConfig::Buddy {
+            staging_buffers: 64..=64,
+        },
+        vec![segment],
+    )
+    .unwrap();
+    assert_eq!(config.local_layout(local).unwrap().slot_count(), 60);
 }

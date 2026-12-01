@@ -5,9 +5,8 @@
 //!
 //! The file is TOML. It holds the memory layout, the orchestration and
 //! listener settings and the process options. Every top-level key and table
-//! is optional and defaults to the built-in value; `count` and `size` in a
-//! staging class and `length` in a Global segment are required. An unknown
-//! key is an error.
+//! is optional and defaults to the built-in value; `length` in a Global
+//! segment is required. An unknown key is an error.
 //! `crates/nsclient/nsclient.example.toml` lists every key.
 
 use std::fmt::{self, Display};
@@ -29,7 +28,10 @@ use serde::{Deserialize, Deserializer};
 
 use crate::frontend::ListenerConfig;
 use crate::orchestration::OrchestrationConfig;
-use crate::{ClientSlotLayout, CoreError, NsClientConfig, PageSize, RegionConfig, SegmentConfig};
+use crate::{
+    AllocatorConfig, ClientSlotLayout, CoreError, NsClientConfig, PageSize, RegionConfig,
+    SegmentConfig,
+};
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
@@ -60,6 +62,8 @@ pub struct Settings {
     /// default is 10 seconds.
     #[serde(deserialize_with = "duration")]
     pub shutdown_grace: Duration,
+    /// The allocator of staging; the default is buddy.
+    allocator: Allocator,
     staging: StagingSettings,
     /// The default is one segment; `global_segment = []` has none.
     global_segment: Vec<GlobalSegmentSettings>,
@@ -78,6 +82,7 @@ impl Default for Settings {
             rpc_receive_batch_frames: DEFAULT_RECEIVE_BATCH_FRAMES,
             socket: None,
             shutdown_grace: Duration::from_secs(10),
+            allocator: Allocator::Buddy,
             staging: StagingSettings::default(),
             global_segment: vec![GlobalSegmentSettings {
                 length: Size(2 * MIB),
@@ -107,22 +112,41 @@ pub enum SettingsError {
     Invalid { key: String, reason: String },
 }
 
-#[derive(Debug, Deserialize)]
+/// The allocator that divides staging into buffers.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Allocator {
+    #[default]
+    Buddy,
+    SizeClasses,
+}
+
+/// The staging region. With the buddy allocator its buffers are given by
+/// `buddy`; with size classes they are `classes`, laid out one after another.
+#[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct StagingSettings {
     page_size: PageSize,
+    buddy: Option<BuddySettings>,
     /// The default is 16 slots of 64 KiB.
-    classes: Vec<ClassSettings>,
+    classes: Option<Vec<ClassSettings>>,
 }
 
-impl Default for StagingSettings {
+/// Buddy blocks of `min_buffer` to `max_buffer` bytes over `length` bytes.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct BuddySettings {
+    length: Size,
+    min_buffer: Size,
+    max_buffer: Size,
+}
+
+impl Default for BuddySettings {
     fn default() -> Self {
         Self {
-            page_size: PageSize::Standard,
-            classes: vec![ClassSettings {
-                count: 16,
-                size: Size(64 * KIB),
-            }],
+            length: Size(MIB),
+            min_buffer: Size(64 * KIB),
+            max_buffer: Size(64 * KIB),
         }
     }
 }
@@ -317,21 +341,48 @@ impl Settings {
 
     /// Builds the memory configuration: staging and the Global segments.
     ///
-    /// Staging is region 1; its classes get class IDs from 1 and lie one after
-    /// another. Global segment `i` (from 0, in file order) gets segment ID
-    /// `i + 1` and region ID `i + 2`, and its capacity is its length.
+    /// Staging is region 1. Global segment `i` (from 0, in file order) gets
+    /// segment ID `i + 1` and region ID `i + 2`, and its capacity is its length.
     pub fn nsclient_config(&self) -> Result<NsClientConfig, SettingsError> {
-        let (staging, classes) = self.staging()?;
+        let (staging, allocator) = match self.allocator {
+            Allocator::Buddy => self.buddy_staging()?,
+            Allocator::SizeClasses => self.size_class_staging()?,
+        };
         let segments = self.global_segments()?;
-        NsClientConfig::try_new(staging, classes, segments, ClientSlotLayout::default())
+        NsClientConfig::try_new(staging, allocator, segments)
             .map_err(|error| invalid(key_of(&error), error))
     }
 
-    fn staging(
-        &self,
-    ) -> Result<(RegionConfig, Vec<(SizeClassId, SlotClassLayout)>), SettingsError> {
-        let StagingSettings { page_size, classes } = &self.staging;
-        let page_size = *page_size;
+    /// The staging region and its buddy buffer sizes.
+    fn buddy_staging(&self) -> Result<(RegionConfig, AllocatorConfig), SettingsError> {
+        let staging = &self.staging;
+        if staging.classes.is_some() {
+            return Err(invalid(
+                "staging.classes",
+                "needs allocator = \"size_classes\"",
+            ));
+        }
+        let default = BuddySettings::default();
+        let buddy = staging.buddy.as_ref().unwrap_or(&default);
+        let region =
+            RegionConfig::try_with_page_size(STAGING_REGION_ID, buddy.length.0, staging.page_size)
+                .map_err(|error| invalid("staging.buddy", error))?;
+        let staging_buffers = buddy.min_buffer.0..=buddy.max_buffer.0;
+        Ok((region, AllocatorConfig::Buddy { staging_buffers }))
+    }
+
+    /// The staging region and its size classes, which get class IDs from 1
+    /// and lie one after another; the region is as long as the classes.
+    fn size_class_staging(&self) -> Result<(RegionConfig, AllocatorConfig), SettingsError> {
+        let staging = &self.staging;
+        if staging.buddy.is_some() {
+            return Err(invalid("staging.buddy", "needs allocator = \"buddy\""));
+        }
+        let default_classes = [ClassSettings {
+            count: 16,
+            size: Size(64 * KIB),
+        }];
+        let classes = staging.classes.as_deref().unwrap_or(&default_classes);
 
         let overflow = || invalid("staging.classes", "the staging length overflows u64");
         let mut starts = Vec::with_capacity(classes.len());
@@ -342,9 +393,9 @@ impl Settings {
             first_index = first_index.checked_add(class.count).ok_or_else(overflow)?;
             length = length.checked_add(bytes).ok_or_else(overflow)?;
         }
-        let region = RegionConfig::try_with_page_size(STAGING_REGION_ID, length, page_size)
+        let region = RegionConfig::try_with_page_size(STAGING_REGION_ID, length, staging.page_size)
             .map_err(|error| invalid("staging", error))?;
-        let layouts = classes
+        let staging_classes = classes
             .iter()
             .zip(starts)
             .enumerate()
@@ -364,7 +415,11 @@ impl Settings {
                 Ok((SizeClassId::new(id), layout))
             })
             .collect::<Result<_, SettingsError>>()?;
-        Ok((region, layouts))
+        let allocator = AllocatorConfig::SizeClasses {
+            staging_classes,
+            client_slot_layout: ClientSlotLayout::default(),
+        };
+        Ok((region, allocator))
     }
 
     fn global_segments(&self) -> Result<Vec<SegmentConfig>, SettingsError> {
@@ -417,19 +472,22 @@ fn key_of(error: &CoreError) -> String {
     use CoreError::*;
     let region = |id: RegionId| {
         if id == STAGING_REGION_ID {
-            "staging.classes".to_owned()
+            "staging".to_owned()
         } else {
             format!("global_segment[{}]", id.get() - 2)
         }
     };
     let segment = |id: SegmentId| format!("global_segment[{}]", id.get() - 1);
     match *error {
-        InvalidRegion(id)
-        | UnalignedHugePageRegion(id, ..)
-        | DuplicateSegmentRegion(id)
-        | LocalClassTooLarge(id)
-        | InvalidClassGeometry(id)
-        | DuplicateClassCapacity(id) => region(id),
+        LocalClassTooLarge(id) | InvalidClassGeometry(id) | DuplicateClassCapacity(id)
+            if id == STAGING_REGION_ID =>
+        {
+            "staging.classes".to_owned()
+        }
+        InvalidStagingBuffers(_) => "staging.buddy".to_owned(),
+        InvalidRegion(id) | UnalignedHugePageRegion(id, ..) | DuplicateSegmentRegion(id) => {
+            region(id)
+        }
         InvalidAllocationConstraints(id)
         | DuplicateSegment(id)
         | SegmentUsesStagingRegion(id)
@@ -446,15 +504,15 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
-    use nixl_store_allocator::SlotClassLayout;
+    use nixl_store_allocator::BuddyLayout;
     use nixl_store_types::internal::{
-        AllocationAuthority, AllocationConstraints, RegionId, SegmentId, SizeClassId, SlotIndex,
+        AllocationAuthority, AllocationConstraints, RegionId, SegmentId,
     };
 
     use super::*;
-    use crate::PageSize;
     use crate::frontend::ListenerConfig;
     use crate::orchestration::OrchestrationConfig;
+    use crate::{PageSize, SlotGeometry};
 
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * KIB;
@@ -503,12 +561,11 @@ mod tests {
         assert_eq!(staging.length(), MIB);
         assert_eq!(staging.page_size(), PageSize::Standard);
         assert_eq!(
-            config.staging_classes(),
-            [(
-                SizeClassId::new(1),
-                SlotClassLayout::try_new(SlotIndex::new(0), 16, 64 * KIB, 0, 64 * KIB, MIB)
-                    .unwrap()
-            )]
+            config.staging_layout(),
+            &SlotGeometry::Buddy {
+                first_slot_index: SlotIndex::new(0),
+                layout: BuddyLayout::try_new(MIB, 64 * KIB, 64 * KIB).unwrap()
+            }
         );
         let segments: Vec<_> = config.segments().collect();
         assert_eq!(segments.len(), 1);
@@ -525,7 +582,6 @@ mod tests {
             AllocationConstraints::new(1, 256 * KIB, 64)
         );
         assert_eq!(segment.total_capacity_bytes(), 2 * MIB);
-        assert_eq!(config.client_slot_layout().segments().count(), 0);
 
         assert_eq!(settings.orchestration, OrchestrationConfig::default());
         let listener = settings.listener;
@@ -578,13 +634,10 @@ mod tests {
             [staging]
             page_size = "standard"
 
-            [[staging.classes]]
-            count = 8
-            size = "4KiB"
-
-            [[staging.classes]]
-            count = 4
-            size = "1MiB"
+            [staging.buddy]
+            length = "4MiB"
+            min_buffer = "4KiB"
+            max_buffer = "1MiB"
 
             [[global_segment]]
             length = "4MiB"
@@ -623,36 +676,13 @@ mod tests {
         assert_eq!(settings.shutdown_grace, Duration::from_secs(3));
 
         let config = settings.nsclient_config().unwrap();
-        let staging_length = 32 * KIB + 4 * MIB;
-        assert_eq!(config.staging_region().length(), staging_length);
+        assert_eq!(config.staging_region().length(), 4 * MIB);
         assert_eq!(
-            config.staging_classes(),
-            [
-                (
-                    SizeClassId::new(1),
-                    SlotClassLayout::try_new(
-                        SlotIndex::new(0),
-                        8,
-                        4 * KIB,
-                        0,
-                        4 * KIB,
-                        staging_length
-                    )
-                    .unwrap()
-                ),
-                (
-                    SizeClassId::new(2),
-                    SlotClassLayout::try_new(
-                        SlotIndex::new(8),
-                        4,
-                        MIB,
-                        32 * KIB,
-                        MIB,
-                        staging_length
-                    )
-                    .unwrap()
-                ),
-            ]
+            config.staging_layout(),
+            &SlotGeometry::Buddy {
+                first_slot_index: SlotIndex::new(0),
+                layout: BuddyLayout::try_new(4 * MIB, 4 * KIB, MIB).unwrap()
+            }
         );
         assert_eq!(config.segments().count(), 2);
         for (index, length, constraints) in [
@@ -690,7 +720,9 @@ mod tests {
 
     #[test]
     fn sizes_take_bytes_or_binary_units() {
-        let one_class = |size: &str| format!("[[staging.classes]]\ncount = 1\nsize = {size}\n");
+        let one_class = |size: &str| {
+            format!("[staging.buddy]\nlength = {size}\nmin_buffer = 1\nmax_buffer = 1\n")
+        };
         let rpc_read_ahead = |size: &str| format!("rpc_read_ahead_bytes = {size}");
         for (size, bytes) in [
             ("4096", 4096),
@@ -738,9 +770,8 @@ mod tests {
                 r#"
                 [staging]
                 page_size = "{name}"
-                [[staging.classes]]
-                count = 1
-                size = "1GiB"
+                [staging.buddy]
+                length = "1GiB"
                 [[global_segment]]
                 length = "1GiB"
                 page_size = "{name}"
@@ -760,7 +791,6 @@ mod tests {
         for text in [
             "bogus = 1",
             "[staging]\nbogus = 1",
-            "[[staging.classes]]\ncount = 1\nsize = 64\nbogus = 1",
             "[[global_segment]]\nlength = 64\nbogus = 1",
             "[orchestration]\nbogus = 1",
             "[listener]\nbogus = 1",
@@ -783,9 +813,8 @@ mod tests {
         for key in ["rpc_send_batch_frames", "rpc_receive_batch_frames"] {
             assert_eq!(invalid_key(&format!("{key} = 0")), key);
         }
-        let equal_sizes = "[[staging.classes]]\ncount = 1\nsize = 4096\n\
-                           [[staging.classes]]\ncount = 2\nsize = 4096\n";
-        assert_eq!(invalid_key(equal_sizes), "staging.classes");
+        let inverted_buffers = "[staging.buddy]\nmin_buffer = 8192\nmax_buffer = 4096\n";
+        assert_eq!(invalid_key(inverted_buffers), "staging.buddy");
         let unaligned = "[[global_segment]]\nlength = \"2MiB\"\n\
                          [[global_segment]]\nlength = \"3MiB\"\npage_size = \"2MiB\"\n";
         assert_eq!(invalid_key(unaligned), "global_segment[1]");
@@ -798,25 +827,74 @@ mod tests {
         let max_too_large = "[[global_segment]]\nlength = \"2MiB\"\n\
                              [[global_segment]]\nlength = \"2MiB\"\nmax_object = \"4MiB\"\n";
         assert_eq!(invalid_key(max_too_large), "global_segment[1]");
-        let overflow = "[[staging.classes]]\ncount = 2\nsize = \"8589934592GiB\"\n";
-        assert_eq!(invalid_key(overflow), "staging.classes");
         let session_limit = "[orchestration]\nsession_admission_limit = 5000\n";
         assert_eq!(invalid_key(session_limit), "orchestration");
     }
 
     #[test]
     fn a_missing_required_key_is_named() {
-        for (text, key) in [
-            ("[[global_segment]]\nmin_object = 1", "length"),
-            ("[[staging.classes]]\ncount = 1", "size"),
-            ("[[staging.classes]]\nsize = 64", "count"),
-        ] {
-            let message = parse_error(text);
-            assert!(
-                message.contains(&format!("missing field `{key}`")),
-                "{text:?}: {message}"
-            );
-        }
+        let message = parse_error("[[global_segment]]\nmin_object = 1");
+        assert!(message.contains("missing field `length`"), "{message}");
+    }
+
+    /// The staging classes of a size-class configuration.
+    fn staging_classes(config: &NsClientConfig) -> Vec<(u32, u64, u64, u64, u64)> {
+        let SlotGeometry::SizeClasses(classes) = config.staging_layout() else {
+            panic!("staging uses size classes");
+        };
+        classes
+            .iter()
+            .map(|(id, class)| {
+                (
+                    id.get(),
+                    class.first_slot_index().get(),
+                    class.slot_count(),
+                    class.slot_capacity(),
+                    class.offset_within_region(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn size_classes_lie_one_after_another() {
+        let settings = parse(
+            r#"
+            allocator = "size_classes"
+
+            [staging]
+            page_size = "standard"
+
+            [[staging.classes]]
+            count = 8
+            size = "4KiB"
+
+            [[staging.classes]]
+            count = 4
+            size = "1MiB"
+            "#,
+        );
+        let config = settings.nsclient_config().unwrap();
+        assert_eq!(config.staging_region().length(), 8 * 4 * KIB + 4 * MIB);
+        assert_eq!(
+            staging_classes(&config),
+            [(1, 0, 8, 4 * KIB, 0), (2, 8, 4, MIB, 32 * KIB)]
+        );
+    }
+
+    #[test]
+    fn size_class_errors_name_their_key() {
+        let size_classes = "allocator = \"size_classes\"\n";
+        let equal_sizes = "[[staging.classes]]\ncount = 1\nsize = 4096\n\
+                           [[staging.classes]]\ncount = 2\nsize = 4096\n";
+        assert_eq!(
+            invalid_key(&format!("{size_classes}{equal_sizes}")),
+            "staging.classes"
+        );
+        // Buddy keys and classes exclude each other.
+        let text = format!("{size_classes}[staging.buddy]\nlength = 64\n");
+        assert_eq!(invalid_key(&text), "staging.buddy");
+        assert_eq!(invalid_key(equal_sizes), "staging.classes");
     }
 
     #[test]
