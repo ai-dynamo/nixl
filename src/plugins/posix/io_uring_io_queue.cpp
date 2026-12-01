@@ -48,7 +48,7 @@ struct nixlPosixIoUringIO : public nixlPosixIoUringCQEData {
 
     void *
     currentBuf() const {
-        return static_cast<char *>(buf_) + completed_;
+        return reinterpret_cast<void *>(buf_ + completed_);
     }
 
     off_t
@@ -68,7 +68,7 @@ struct nixlPosixIoUringIO : public nixlPosixIoUringCQEData {
     }
 
     int fd;
-    void *buf_; // an offset into the registered buffer if buf_index_ >= 0
+    uintptr_t buf_; // an address, or an offset into the registered buffer if buf_index_ >= 0
     int buf_index_ = -1;
     size_t len_;
     off_t offset_;
@@ -135,7 +135,7 @@ private:
     driveSubmissions(void);
     nixl_status_t
     enqueueIO(int fd,
-              void *buf,
+              uintptr_t buf,
               int buf_index,
               size_t len,
               off_t offset,
@@ -401,7 +401,7 @@ nixlPosixIOQueueUring::enqueue(int fd,
                                nixlPosixIOQueueDoneCb clb,
                                void *ctx) {
     NIXL_ASSERT(buf != nullptr);
-    return enqueueIO(fd, buf, -1, len, offset, read, clb, ctx);
+    return enqueueIO(fd, reinterpret_cast<uintptr_t>(buf), -1, len, offset, read, clb, ctx);
 }
 
 nixl_status_t
@@ -414,7 +414,7 @@ nixlPosixIOQueueUring::enqueueDmabuf(int fd,
                                      nixlPosixIOQueueDoneCb clb,
                                      void *ctx) {
     return enqueueIO(fd,
-                     reinterpret_cast<void *>(buf_offset),
+                     static_cast<uintptr_t>(buf_offset),
                      static_cast<int>(buf_index),
                      len,
                      offset,
@@ -425,7 +425,7 @@ nixlPosixIOQueueUring::enqueueDmabuf(int fd,
 
 nixl_status_t
 nixlPosixIOQueueUring::enqueueIO(int fd,
-                                 void *buf,
+                                 uintptr_t buf,
                                  int buf_index,
                                  size_t len,
                                  off_t offset,
