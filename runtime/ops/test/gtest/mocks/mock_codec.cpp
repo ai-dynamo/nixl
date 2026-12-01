@@ -30,15 +30,23 @@ namespace {
     constexpr char default_supported_ops[] = "compress_lossless,decompress_lossless";
 
     struct codecRequest : nixlBackendReqH {
-        codecRequest(nixl_xfer_op_t op, const nixlMetaDesc &local, const nixlMetaDesc &remote)
+        codecRequest(nixl_xfer_op_t op,
+                     const nixlMetaDesc &local,
+                     const nixlMetaDesc &remote,
+                     nixl_xfer_track_flags_t track_flags)
             : op(op),
               local(local),
-              remote(remote) {}
+              remote(remote),
+              trackFlags(track_flags) {}
 
         nixl_xfer_op_t op;
         nixlMetaDesc local;
         nixlMetaDesc remote;
         size_t attempt = 0;
+        size_t bytes = 0;
+        nixl_xfer_track_flags_t trackFlags;
+        nixl_status_t status = NIXL_ERR_NOT_POSTED;
+        bool reported = false;
     };
 
     class mockCodec : public nixlBackendEngine {
@@ -113,15 +121,25 @@ namespace {
                  const nixl_opt_b_args_t *opts) const override {
             if (local.getType() != DRAM_SEG || remote.getType() != DRAM_SEG ||
                 local.descCount() != 1 || remote.descCount() != 1 ||
-                local[0].len != remote[0].len || local[0].len < 2 || !opts ||
-                (!opts->customParam.empty() && opts->customParam != "data_type=UCHAR\n" &&
-                 opts->customParam != "data_type=UCHAR\ncompression_algorithm=ANS\n")) {
+                local[0].len != remote[0].len || local[0].len < 2 || !opts) {
+                return NIXL_ERR_INVALID_PARAM;
+            }
+            const auto &parameters = opts->customParam;
+            const bool valid = !control_.expectedCustomParam.empty() ?
+                parameters == control_.expectedCustomParam :
+                parameters.empty() || parameters == "data_type=UCHAR\n" ||
+                    parameters == "data_type=UCHAR\ncompression_algorithm=ANS\n" ||
+                    parameters == "compression_algorithm=ANS\ndata_type=UCHAR\n";
+            if (!valid) {
                 return NIXL_ERR_INVALID_PARAM;
             }
             if (op == NIXL_READ) {
                 ++control_.decodePrepares;
+            } else if (++control_.encodePrepares == control_.failEncodePrepare) {
+                return NIXL_ERR_BACKEND;
             }
-            auto request = std::make_unique<codecRequest>(op, local[0], remote[0]);
+            auto request =
+                std::make_unique<codecRequest>(op, local[0], remote[0], opts->trackFlags);
             handle = request.release();
             return NIXL_SUCCESS;
         }
@@ -137,26 +155,66 @@ namespace {
                 return NIXL_ERR_INVALID_PARAM;
             }
             auto &request = *static_cast<codecRequest *>(handle);
+            request.reported = false;
+            request.bytes = 0;
             if (request.op == NIXL_READ) {
                 if (activeDecodes_ == control_.decodeLimit) {
                     ++control_.decodeRefusals;
-                    return NIXL_ERR_NOT_ALLOWED;
+                    return request.status = NIXL_ERR_NOT_ALLOWED;
                 }
                 request.attempt = ++control_.decodePosts;
                 ++activeDecodes_;
-                return NIXL_IN_PROG;
+                return request.status = NIXL_IN_PROG;
             }
             request.attempt = ++control_.encodePosts;
-            if (request.attempt == control_.failEncodePost) {
+            if (control_.failAllEncodePosts || request.attempt == control_.failEncodePost) {
                 *reinterpret_cast<uint8_t *>(request.remote.addr) = 0xed;
-                return NIXL_ERR_BACKEND;
+                return request.status = NIXL_ERR_BACKEND;
             }
-            return NIXL_IN_PROG;
+            return request.status = control_.inlineEncode ? progress(request) : NIXL_IN_PROG;
         }
 
         nixl_status_t
         checkXfer(nixlBackendReqH *handle) const override {
             auto &request = *static_cast<codecRequest *>(handle);
+            if (request.status == NIXL_IN_PROG) {
+                request.status = progress(request);
+            }
+            return request.status;
+        }
+
+        nixl_status_t
+        checkXferEvents(nixlBackendReqH *handle, nixl_xfer_entry_events_t &events) const override {
+            auto &request = *static_cast<codecRequest *>(handle);
+            if (request.trackFlags == 0) {
+                return NIXL_ERR_NOT_SUPPORTED;
+            }
+            const auto status = checkXfer(handle);
+            if (status != NIXL_IN_PROG && status != NIXL_ERR_NOT_POSTED && !request.reported) {
+                const auto flag =
+                    status == NIXL_SUCCESS ? NIXL_XFER_TRACK_SUCCESSES : NIXL_XFER_TRACK_ERRORS;
+                if (request.trackFlags & flag) {
+                    nixl_xfer_entry_event_t event{0, status};
+                    if (status == NIXL_SUCCESS && request.op == NIXL_WRITE) {
+                        event.data = xferEntryEventDataCompression{
+                            control_.reportedEncodedBytes.value_or(request.bytes)};
+                    }
+                    events.push_back(event);
+                }
+                request.reported = true;
+            }
+            return status;
+        }
+
+        nixl_status_t
+        releaseReqH(nixlBackendReqH *handle) const override {
+            delete handle;
+            return NIXL_SUCCESS;
+        }
+
+    private:
+        nixl_status_t
+        progress(codecRequest &request) const {
             auto *local = reinterpret_cast<uint8_t *>(request.local.addr);
             auto *remote = reinterpret_cast<uint8_t *>(request.remote.addr);
             if (request.op == NIXL_READ) {
@@ -188,21 +246,16 @@ namespace {
             if (local[0] == 0x31) {
                 remote[0] = 0xff;
                 remote[1] = local[0];
+                request.bytes = 2;
             } else {
                 std::transform(local, local + request.local.len, remote, [](uint8_t byte) {
                     return byte ^ 0x80;
                 });
+                request.bytes = request.local.len;
             }
             return NIXL_SUCCESS;
         }
 
-        nixl_status_t
-        releaseReqH(nixlBackendReqH *handle) const override {
-            delete handle;
-            return NIXL_SUCCESS;
-        }
-
-    private:
         codecControl &control_;
         mutable size_t activeDecodes_ = 0;
     };

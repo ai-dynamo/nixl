@@ -360,6 +360,7 @@ TEST_F(operationsAgentTest, DirectReadWriteWithCorePeer) {
         }
         nixl_operations_opt_args_t args;
         args.notif = operation == NIXL_WRITE ? "write" : "replaced on post";
+        args.trackFlags = operation == NIXL_WRITE ? NIXL_XFER_TRACK_SUCCESSES : 0;
         const auto post_notif =
             operation == NIXL_READ ? std::optional<nixl_blob_t>{""} : std::nullopt;
         nixlOperationsXferReqH *request = nullptr;
@@ -370,6 +371,12 @@ TEST_F(operationsAgentTest, DirectReadWriteWithCorePeer) {
         nixl_notifs_t received;
         ASSERT_EQ(await(operations, request, operations.postXferReq(request, post_notif), received),
                   NIXL_SUCCESS);
+        nixl_xfer_entry_events_t events{{99, NIXL_ERR_BACKEND}};
+        EXPECT_EQ(operations.getXferStatus(request, events),
+                  args.trackFlags ? NIXL_ERR_NOT_SUPPORTED : NIXL_ERR_INVALID_PARAM);
+        ASSERT_EQ(events.size(), 1u);
+        EXPECT_EQ(events.front().index, 99u);
+        EXPECT_EQ(events.front().status, NIXL_ERR_BACKEND);
         EXPECT_EQ(local_, remote_);
         EXPECT_EQ(local_.front(), 1);
         nixl_xfer_telem_t telemetry;
@@ -620,6 +627,16 @@ TEST_F(operationsAgentTest, ActiveReleasePreservesSinglePostRequest) {
         EXPECT_CALL(mock, checkXfer(&request_md)).WillRepeatedly([&](auto *) {
             return complete.load() ? NIXL_SUCCESS : NIXL_IN_PROG;
         });
+        if (native_capture) {
+            EXPECT_CALL(mock, checkXferEvents(&request_md, _))
+                .WillRepeatedly([&](auto *, auto &events) {
+                    if (!complete.load()) {
+                        return NIXL_IN_PROG;
+                    }
+                    events.push_back({0, NIXL_SUCCESS});
+                    return NIXL_SUCCESS;
+                });
+        }
         EXPECT_CALL(mock, releaseReqH(&request_md)).Times(2);
 
         auto core_cfg = agentConfig();
@@ -639,6 +656,7 @@ TEST_F(operationsAgentTest, ActiveReleasePreservesSinglePostRequest) {
         ASSERT_NO_FATAL_FAILURE(registerBuffer(agent, describe(local_), DRAM_SEG, &mock_only));
         nixl_operations_opt_args_t opts;
         opts.customParam = "local transport parameters";
+        opts.trackFlags = native_capture ? NIXL_XFER_TRACK_SUCCESSES : 0;
         nixl_xfer_dlist_t descs(DRAM_SEG);
         descs.addDesc(describe(local_));
 
@@ -665,6 +683,15 @@ TEST_F(operationsAgentTest, ActiveReleasePreservesSinglePostRequest) {
         nixl_notifs_t unused;
         ASSERT_EQ(await(operations, request, NIXL_IN_PROG, unused), NIXL_SUCCESS);
         check_telemetry(NIXL_SUCCESS);
+        if (native_capture) {
+            nixl_xfer_entry_events_t events;
+            ASSERT_EQ(operations.getXferStatus(request, events), NIXL_SUCCESS);
+            EXPECT_EQ(operations.getXferStatus(request, events), NIXL_SUCCESS);
+            ASSERT_EQ(events.size(), 1u);
+            EXPECT_EQ(events.front().index, 0u);
+            EXPECT_EQ(events.front().status, NIXL_SUCCESS);
+            EXPECT_TRUE(std::holds_alternative<std::monostate>(events.front().data));
+        }
         EXPECT_EQ(operations.postXferReq(request), NIXL_ERR_NOT_ALLOWED);
         ASSERT_EQ(operations.releaseXferReq(request), NIXL_SUCCESS);
 
@@ -674,6 +701,187 @@ TEST_F(operationsAgentTest, ActiveReleasePreservesSinglePostRequest) {
         EXPECT_EQ(operations.postXferReq(request), NIXL_ERR_NOT_ALLOWED);
         EXPECT_EQ(operations.releaseXferReq(request), NIXL_SUCCESS);
     }
+}
+
+TEST_F(operationsAgentTest, PlainEventsWaitForTheWholeRequest) {
+    NiceMock<mocks::GMockBackendEngine> mock;
+    nixlBackendMD registration_md(true);
+    nixlBackendReqH request_md;
+    nixl_status_t status = NIXL_ERR_NOT_POSTED;
+    bool single_pair = false;
+    size_t event_queries = 0;
+    ON_CALL(mock, supportsRemote()).WillByDefault(Return(false));
+    ON_CALL(mock, registerMem(_, _, _)).WillByDefault([&](const auto &, auto, auto *&out) {
+        out = &registration_md;
+        return NIXL_SUCCESS;
+    });
+    ON_CALL(mock, loadLocalMD(_, _)).WillByDefault([](auto *in, auto *&out) {
+        out = in;
+        return NIXL_SUCCESS;
+    });
+    ON_CALL(mock, prepXfer(_, _, _, _, _, _))
+        .WillByDefault(
+            [&](auto &, const auto &local, const auto &remote, auto &, auto *&out, auto *) {
+                EXPECT_EQ(local.descCount(), single_pair ? 1 : 2);
+                EXPECT_EQ(remote.descCount(), local.descCount());
+                out = &request_md;
+                return NIXL_SUCCESS;
+            });
+    EXPECT_CALL(mock, postXfer(_, _, _, _, _, _)).Times(5).WillRepeatedly(Return(NIXL_IN_PROG));
+    ON_CALL(mock, checkXfer(&request_md)).WillByDefault([&](auto *) { return status; });
+    ON_CALL(mock, checkXferEvents(&request_md, _)).WillByDefault([&](auto *, auto &events) {
+        ++event_queries;
+        events.push_back({0, NIXL_SUCCESS});
+        if (status == NIXL_SUCCESS) {
+            events.push_back({1, NIXL_SUCCESS});
+            return NIXL_SUCCESS;
+        }
+        return NIXL_IN_PROG_WITH_ERR;
+    });
+    EXPECT_CALL(mock, releaseReqH(&request_md)).Times(5);
+
+    nixlAgent agent(initiator_name, agentConfig());
+    nixlBackendH *ucx = nullptr, *backend = nullptr;
+    ASSERT_NO_FATAL_FAILURE(createUcx(agent, ucx));
+    nixl_b_params_t params;
+    mock.SetToParams(params);
+    ASSERT_EQ(agent.createBackend(gtest::GetMockBackendName(), params, backend), NIXL_SUCCESS);
+    nixlOperationsAgent operations({.agent = &agent, .backends = {}});
+    nixl_opt_args_t mock_only;
+    mock_only.backends = {backend};
+    const auto region = describe(local_);
+    ASSERT_NO_FATAL_FAILURE(registerBuffer(agent, region, DRAM_SEG, &mock_only));
+    nixl_xfer_dlist_t descs(DRAM_SEG);
+    descs.addDesc({region.addr + region.len / 2, region.len / 2, 0});
+    descs.addDesc({region.addr, region.len / 2, 0});
+    nixlOperationsDlistH *local = nullptr, *remote = nullptr;
+    ASSERT_EQ(operations.prepXferDlist(descs, local), NIXL_SUCCESS);
+    ASSERT_EQ(operations.prepXferDlist(initiator_name, descs, remote), NIXL_SUCCESS);
+    // Submit adjacent buffers in address order with list indices distinct from request positions.
+    const std::array indices{1, 0};
+
+    constexpr nixl_xfer_track_flags_t successes = NIXL_XFER_TRACK_SUCCESSES;
+    constexpr nixl_xfer_track_flags_t errors = NIXL_XFER_TRACK_ERRORS;
+    nixl_operations_opt_args_t opts;
+    for (const bool prepared : {false, true}) {
+        SCOPED_TRACE(prepared);
+        const auto create = [&](nixlOperationsXferReqH *&request) {
+            return prepared ?
+                operations.makeXferReq(NIXL_READ, local, indices, remote, indices, request, &opts) :
+                operations.createXferReq(NIXL_WRITE, descs, descs, initiator_name, request, &opts);
+        };
+        nixlOperationsXferReqH *request = nullptr;
+        for (const auto flags : {errors, errors | successes}) {
+            opts.trackFlags = flags;
+            EXPECT_EQ(create(request), NIXL_ERR_NOT_SUPPORTED);
+            ASSERT_EQ(request, nullptr);
+        }
+
+        opts.trackFlags = successes;
+        for (const auto terminal : {NIXL_SUCCESS, NIXL_ERR_REMOTE_DISCONNECT}) {
+            SCOPED_TRACE(terminal);
+            status = NIXL_IN_PROG;
+            const auto previous_queries = event_queries;
+            ASSERT_EQ(create(request), NIXL_SUCCESS);
+            nixl_xfer_entry_events_t events{{99, NIXL_ERR_NOT_FOUND}};
+            ASSERT_EQ(operations.postXferReq(request), NIXL_IN_PROG);
+            EXPECT_EQ(operations.getXferStatus(request, events), NIXL_IN_PROG);
+            EXPECT_EQ(operations.getXferStatus(request), NIXL_IN_PROG);
+            EXPECT_EQ(operations.releaseXferReq(request), NIXL_ERR_REPOST_ACTIVE);
+            EXPECT_EQ(events.size(), 1u);
+            EXPECT_EQ(event_queries, previous_queries);
+
+            status = terminal;
+            EXPECT_EQ(operations.getXferStatus(request, events), terminal);
+            EXPECT_EQ(operations.getXferStatus(request, events), terminal);
+            ASSERT_EQ(events.size(), terminal == NIXL_SUCCESS ? 3u : 1u);
+            EXPECT_EQ(events.front().index, 99u);
+            EXPECT_EQ(events.front().status, NIXL_ERR_NOT_FOUND);
+            if (terminal == NIXL_SUCCESS) {
+                for (size_t i = 0; i < 2; ++i) {
+                    EXPECT_EQ(events[i + 1].index, i);
+                    EXPECT_EQ(events[i + 1].status, NIXL_SUCCESS);
+                    EXPECT_TRUE(std::holds_alternative<std::monostate>(events[i + 1].data));
+                }
+            }
+            ASSERT_EQ(operations.releaseXferReq(request), NIXL_SUCCESS);
+        }
+    }
+    EXPECT_EQ(event_queries, 2u);
+
+    single_pair = true;
+    opts.trackFlags = errors | successes;
+    const std::array selected{1};
+    nixlOperationsXferReqH *request = nullptr;
+    ASSERT_EQ(operations.makeXferReq(NIXL_READ, local, selected, remote, selected, request, &opts),
+              NIXL_SUCCESS);
+    ASSERT_EQ(operations.releasedDlistH(local), NIXL_SUCCESS);
+    ASSERT_EQ(operations.releasedDlistH(remote), NIXL_SUCCESS);
+    ASSERT_EQ(operations.postXferReq(request), NIXL_IN_PROG);
+    nixl_xfer_entry_events_t events{{99, NIXL_ERR_NOT_FOUND}};
+    EXPECT_EQ(operations.getXferStatus(request), NIXL_ERR_REMOTE_DISCONNECT);
+    EXPECT_EQ(operations.getXferStatus(request, events), NIXL_ERR_REMOTE_DISCONNECT);
+    EXPECT_EQ(operations.getXferStatus(request, events), NIXL_ERR_REMOTE_DISCONNECT);
+    ASSERT_EQ(events.size(), 2u);
+    EXPECT_EQ(events.front().index, 99u);
+    EXPECT_EQ(events.front().status, NIXL_ERR_NOT_FOUND);
+    EXPECT_EQ(events.back().index, 0u);
+    EXPECT_EQ(events.back().status, NIXL_ERR_REMOTE_DISCONNECT);
+    EXPECT_EQ(event_queries, 2u);
+    ASSERT_EQ(operations.releaseXferReq(request), NIXL_SUCCESS);
+}
+
+TEST_F(operationsAgentTest, PlainPollingPreservesPostRejection) {
+    NiceMock<mocks::GMockBackendEngine> mock;
+    nixlBackendMD registration_md(true);
+    nixlBackendReqH request_md;
+    ON_CALL(mock, supportsRemote()).WillByDefault(Return(false));
+    ON_CALL(mock, capabilities()).WillByDefault(Return(nixl_backend_capability_t::NONE));
+    ON_CALL(mock, registerMem(_, _, _)).WillByDefault([&](const auto &, auto, auto *&out) {
+        out = &registration_md;
+        return NIXL_SUCCESS;
+    });
+    ON_CALL(mock, loadLocalMD(_, _)).WillByDefault([](auto *in, auto *&out) {
+        out = in;
+        return NIXL_SUCCESS;
+    });
+    EXPECT_CALL(mock, prepXfer(_, _, _, _, _, _))
+        .WillOnce([&](auto &, auto &, auto &, auto &, auto *&out, auto *) {
+            out = &request_md;
+            return NIXL_SUCCESS;
+        });
+    EXPECT_CALL(mock, postXfer(_, _, _, _, _, _)).Times(0);
+    EXPECT_CALL(mock, checkXferEvents(_, _)).Times(0);
+    EXPECT_CALL(mock, releaseReqH(&request_md)).Times(1);
+
+    nixlAgent agent(initiator_name, agentConfig());
+    nixlBackendH *backend = nullptr;
+    nixl_b_params_t params;
+    mock.SetToParams(params);
+    ASSERT_EQ(agent.createBackend(gtest::GetMockBackendName(), params, backend), NIXL_SUCCESS);
+    nixlOperationsAgent operations({.agent = &agent, .backends = {}});
+    ASSERT_NO_FATAL_FAILURE(registerBuffer(agent, describe(local_)));
+    nixl_xfer_dlist_t descs(DRAM_SEG);
+    descs.addDesc(describe(local_));
+
+    nixl_operations_opt_args_t args;
+    args.trackFlags = NIXL_XFER_TRACK_ERRORS;
+    nixlOperationsXferReqH *request = nullptr;
+    ASSERT_EQ(operations.createXferReq(NIXL_WRITE, descs, descs, initiator_name, request, &args),
+              NIXL_SUCCESS);
+    const gtest::LogIgnoreGuard unsupported_notif("does not support notifications");
+    EXPECT_EQ(operations.postXferReq(request, nixl_blob_t{"post notification"}), NIXL_ERR_BACKEND);
+    EXPECT_EQ(operations.getXferStatus(request), NIXL_ERR_BACKEND);
+    EXPECT_EQ(operations.postXferReq(request), NIXL_ERR_NOT_ALLOWED);
+    nixl_xfer_entry_events_t events{{99, NIXL_ERR_NOT_FOUND}};
+    EXPECT_EQ(operations.getXferStatus(request, events), NIXL_ERR_BACKEND);
+    EXPECT_EQ(operations.getXferStatus(request, events), NIXL_ERR_BACKEND);
+    ASSERT_EQ(events.size(), 2u);
+    EXPECT_EQ(events.front().index, 99u);
+    EXPECT_EQ(events.front().status, NIXL_ERR_NOT_FOUND);
+    EXPECT_EQ(events.back().index, 0u);
+    EXPECT_EQ(events.back().status, NIXL_ERR_BACKEND);
+    EXPECT_EQ(operations.releaseXferReq(request), NIXL_SUCCESS);
 }
 
 TEST_F(operationsAgentTest, RejectsStorageHeaderRegistrationFailure) {

@@ -48,6 +48,10 @@ GMockBackendEngine::setDefaults() {
     ON_CALL(*this, prepXfer(_, _, _, _, _, _)).WillByDefault(Return(NIXL_SUCCESS));
     ON_CALL(*this, postXfer(_, _, _, _, _, _)).WillByDefault(Return(NIXL_SUCCESS));
     ON_CALL(*this, checkXfer(_)).WillByDefault(Return(NIXL_SUCCESS));
+    ON_CALL(*this, checkXferEvents(_, _))
+        .WillByDefault([this](nixlBackendReqH *req, nixl_xfer_entry_events_t &events) {
+            return nixlBackendEngine::checkXferEvents(req, events);
+        });
     ON_CALL(*this, releaseReqH(_)).WillByDefault(Return(NIXL_SUCCESS));
     ON_CALL(*this, prepMemView(A<const nixl_remote_meta_dlist_t &>(), _, _))
         .WillByDefault(

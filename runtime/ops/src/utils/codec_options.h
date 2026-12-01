@@ -31,6 +31,7 @@ inline constexpr size_t storage_payload_slots = 4;
 inline constexpr size_t payload_slot_count = symmetric_payload_slots + storage_payload_slots;
 inline constexpr size_t payload_slot_stride = 2;
 inline constexpr size_t storage_payload_first_slot = 1;
+inline constexpr size_t max_chunks_per_descriptor = 1024;
 
 struct codecBackend {
     nixlBackendH *handle;
@@ -40,8 +41,34 @@ struct codecBackend {
 
 using codec_map_t = std::unordered_map<nixl_backend_t, codecBackend>;
 
+struct codecOptions {
+    nixl_backend_t type;
+    nixl_opt_args_t args;
+    size_t alignment = 1;
+    size_t granularity = 1;
+};
+
 [[nodiscard]] bool
 validCodecRequirements(const nixl_b_params_t &params);
+
+[[nodiscard]] size_t
+payloadAlignment(const codec_map_t &codecs, nixl_mem_t mem);
+
+[[nodiscard]] nixl_status_t
+resolveCodec(const codec_map_t &codecs, const nixl::ops::opElement &element, codecOptions &out);
+
+[[nodiscard]] nixl_status_t
+resolvePeerCodec(const codec_map_t &codecs,
+                 const nixl_backend_t &type,
+                 std::string_view parameters,
+                 nixl_mem_t mem,
+                 codecOptions &out);
+
+[[nodiscard]] bool
+supportsMemory(const codec_map_t &codecs, const codecOptions &codec, nixl_mem_t mem);
+
+[[nodiscard]] size_t
+encodedExtent(const nixl_xfer_entry_events_t &events, size_t capacity);
 
 } // namespace nixlOperations
 
