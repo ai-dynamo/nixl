@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "nixl-store-rpc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared TCP framing, protocol rules, and socket helpers for NIXL Store RPC"
+
+[lints]
+workspace = true
+
+[dependencies]
+nixl-store-types.workspace = true
+prost.workspace = true
+socket2 = { version = "0.5", features = ["all"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net"] }
+tracing.workspace = true
