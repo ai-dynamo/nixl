@@ -585,6 +585,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nixl-store-bench"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "nixl-store-nsconnector",
+]
+
+[[package]]
 name = "nixl-store-ipc"
 version = "0.1.0"
 dependencies = [
