@@ -824,6 +824,7 @@
                 <info name="PCISlot" value="42"/>
                 <info name="PCIVendor" value="Amazon.com, Inc."/>
                 <object type="OSDev" gp_index="986" name="rdmap39s0" osdev_type="3">
+                  <info name="NodeGUID" value="5a00:0000:0001:0000"/>
                 </object>
               </object>
             </object>
@@ -833,6 +834,7 @@
                 <info name="PCISlot" value="43"/>
                 <info name="PCIVendor" value="Amazon.com, Inc."/>
                 <object type="OSDev" gp_index="975" name="rdmap40s0" osdev_type="3">
+                  <info name="NodeGUID" value="5a00:0000:0002:0000"/>
                 </object>
               </object>
             </object>
@@ -895,6 +897,7 @@
                 <info name="PCISlot" value="49"/>
                 <info name="PCIVendor" value="Amazon.com, Inc."/>
                 <object type="OSDev" gp_index="983" name="rdmap54s0" osdev_type="3">
+                  <info name="NodeGUID" value="5a00:0000:0001:0001"/>
                 </object>
               </object>
             </object>
@@ -904,6 +907,7 @@
                 <info name="PCISlot" value="50"/>
                 <info name="PCIVendor" value="Amazon.com, Inc."/>
                 <object type="OSDev" gp_index="978" name="rdmap55s0" osdev_type="3">
+                  <info name="NodeGUID" value="5a00:0000:0002:0001"/>
                 </object>
               </object>
             </object>
@@ -922,6 +926,7 @@
                 <info name="PCISlot" value="51"/>
                 <info name="PCIVendor" value="Amazon.com, Inc."/>
                 <object type="OSDev" gp_index="976" name="rdmap61s0" osdev_type="3">
+                  <info name="NodeGUID" value="5a00:0000:0003:0000"/>
                 </object>
               </object>
             </object>
@@ -931,6 +936,7 @@
                 <info name="PCISlot" value="52"/>
                 <info name="PCIVendor" value="Amazon.com, Inc."/>
                 <object type="OSDev" gp_index="987" name="rdmap62s0" osdev_type="3">
+                  <info name="NodeGUID" value="5a00:0000:0004:0000"/>
                 </object>
               </object>
             </object>
@@ -993,6 +999,7 @@
                 <info name="PCISlot" value="58"/>
                 <info name="PCIVendor" value="Amazon.com, Inc."/>
                 <object type="OSDev" gp_index="979" name="rdmap76s0" osdev_type="3">
+                  <info name="NodeGUID" value="5a00:0000:0003:0001"/>
                 </object>
               </object>
             </object>
@@ -1002,6 +1009,7 @@
                 <info name="PCISlot" value="59"/>
                 <info name="PCIVendor" value="Amazon.com, Inc."/>
                 <object type="OSDev" gp_index="973" name="rdmap77s0" osdev_type="3">
+                  <info name="NodeGUID" value="5a00:0000:0004:0001"/>
                 </object>
               </object>
             </object>
@@ -1880,6 +1888,7 @@
                 <info name="PCISlot" value="124"/>
                 <info name="PCIVendor" value="Amazon.com, Inc."/>
                 <object type="OSDev" gp_index="972" name="rdmap154s0" osdev_type="3">
+                  <info name="NodeGUID" value="5a00:0000:0005:0000"/>
                 </object>
               </object>
             </object>
@@ -1889,6 +1898,7 @@
                 <info name="PCISlot" value="125"/>
                 <info name="PCIVendor" value="Amazon.com, Inc."/>
                 <object type="OSDev" gp_index="984" name="rdmap155s0" osdev_type="3">
+                  <info name="NodeGUID" value="5a00:0000:0006:0000"/>
                 </object>
               </object>
             </object>
@@ -1951,6 +1961,7 @@
                 <info name="PCISlot" value="131"/>
                 <info name="PCIVendor" value="Amazon.com, Inc."/>
                 <object type="OSDev" gp_index="974" name="rdmap169s0" osdev_type="3">
+                  <info name="NodeGUID" value="5a00:0000:0005:0001"/>
                 </object>
               </object>
             </object>
@@ -1960,6 +1971,7 @@
                 <info name="PCISlot" value="132"/>
                 <info name="PCIVendor" value="Amazon.com, Inc."/>
                 <object type="OSDev" gp_index="981" name="rdmap170s0" osdev_type="3">
+                  <info name="NodeGUID" value="5a00:0000:0006:0001"/>
                 </object>
               </object>
             </object>
@@ -1978,6 +1990,7 @@
                 <info name="PCISlot" value="133"/>
                 <info name="PCIVendor" value="Amazon.com, Inc."/>
                 <object type="OSDev" gp_index="985" name="rdmap176s0" osdev_type="3">
+                  <info name="NodeGUID" value="5a00:0000:0007:0000"/>
                 </object>
               </object>
             </object>
@@ -1987,6 +2000,7 @@
                 <info name="PCISlot" value="134"/>
                 <info name="PCIVendor" value="Amazon.com, Inc."/>
                 <object type="OSDev" gp_index="980" name="rdmap177s0" osdev_type="3">
+                  <info name="NodeGUID" value="5a00:0000:0008:0000"/>
                 </object>
               </object>
             </object>
@@ -2049,6 +2063,7 @@
                 <info name="PCISlot" value="140"/>
                 <info name="PCIVendor" value="Amazon.com, Inc."/>
                 <object type="OSDev" gp_index="982" name="rdmap191s0" osdev_type="3">
+                  <info name="NodeGUID" value="5a00:0000:0007:0001"/>
                 </object>
               </object>
             </object>
@@ -2058,6 +2073,7 @@
                 <info name="PCISlot" value="141"/>
                 <info name="PCIVendor" value="Amazon.com, Inc."/>
                 <object type="OSDev" gp_index="977" name="rdmap192s0" osdev_type="3">
+                  <info name="NodeGUID" value="5a00:0000:0008:0001"/>
                 </object>
               </object>
             </object>

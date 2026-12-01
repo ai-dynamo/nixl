@@ -115,9 +115,14 @@ private:
         // True when this NIC meets every accelerator paired with it below a PCIe switch.
         // buildTopologyAwareGrouping() sets it.
         bool accel_via_pcie_switch;
-        // False when another NIC on the same NUMA node is nearer to its memory by pathDistance().
+        // False when another NIC on the same NUMA node is nearer to its memory by pathDistance(),
+        // or when another function of the same NIC reaches that memory faster.
         // markNumaNearestNics() sets it.
         bool numa_nearest;
+        // Name of the first EFA device, in PCIe bus order, of the NIC this device is a PCI
+        // function of; its own name when the NIC has no other function. groupPhysicalNics()
+        // sets it.
+        std::string physical_nic;
     };
 
     struct AccelInfo {
@@ -156,14 +161,26 @@ private:
                        const std::vector<AccelInfo> &discovered_accel,
                        std::vector<NicGroup> &nic_groups);
 
+    // Sets NicInfo::physical_nic. Two EFA devices are PCI functions of one NIC when their
+    // NodeGUIDs agree in the low 32 bits except bit 0, and no other EFA device shares that key.
+    void
+    groupPhysicalNics();
+
+    // Of the PCI functions of one NIC, the one the path from source reaches fastest by
+    // pathBottleneck(), then nearest by pathDistance(), then first in PCIe bus order.
+    static const NicInfo *
+    fastestFunction(hwloc_obj_t source, const std::vector<const NicInfo *> &functions);
+
     // Leaves out the EFA devices of the kind the "nics" setting does not keep, rdma by default.
     // RDMA devices are local to an accelerator, the ones accelerator grouping maps to it, and
     // converged devices are local to none of the accelerators; converged keeps the RDMA devices
-    // when there is no converged device.
+    // when there is no converged device. Every function of a NIC is of the kind of the NIC,
+    // which is RDMA when grouping maps any of them to an accelerator.
     void
     selectNics();
 
-    // Clears NicInfo::numa_nearest of the NICs farther from their NUMA node than another.
+    // Clears NicInfo::numa_nearest of the NICs farther from their NUMA node than another, and
+    // of every function of a nearest NIC but the one that reaches the node fastest.
     void
     markNumaNearestNics();
 
@@ -254,6 +271,19 @@ public:
      */
     static int
     pathDistance(hwloc_obj_t from, hwloc_obj_t to, hwloc_obj_t *meeting = nullptr);
+
+    /**
+     * @brief Slowest PCIe link on the path between two topology objects: the link speed of
+     * every PCI device and of every bridge with a PCI upstream side on the path, the two
+     * objects included and the object where the two paths meet left out. A speed of zero is
+     * unknown and skipped.
+     * @param from The first object.
+     * @param to The second object.
+     * @return The speed in GB/s, or 0 when no speed on the path is known, either object is
+     * null or they share no ancestor.
+     */
+    static float
+    pathBottleneck(hwloc_obj_t from, hwloc_obj_t to);
 
     // True when this EFA device and the accelerator paired with it sit under a common
     // PCIe switch, so the device reaches GPU memory over PCIe.
