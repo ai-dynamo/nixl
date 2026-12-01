@@ -51,8 +51,11 @@ struct xferBenchAsioIncoming {
 
 class xferBenchAsioRT : public xferBenchRT {
 public:
-    xferBenchAsioRT(const std::string &ip, const std::uint16_t port)
-        : endpoint_(asio::ip::make_address(ip), asio::ip::port_type(port)),
+    xferBenchAsioRT(const std::string &ip,
+                    const std::uint16_t port,
+                    const std::chrono::seconds recv_timeout = std::chrono::seconds(15))
+        : recvTimeout_(recv_timeout),
+          endpoint_(asio::ip::make_address(ip), asio::ip::port_type(port)),
           timer_(context_, asio::chrono::seconds(25)),
           acceptor_(attemptAcceptor()),
           thread_(&xferBenchAsioRT::main, this) {
@@ -312,7 +315,7 @@ private:
         // We don't care about scanning the whole list every time because
         // the list is expected to be very small and not checked frequently.
 
-        if (!cond_.wait_for(lock, std::chrono::seconds(15), [&]() {
+        if (!cond_.wait_for(lock, recvTimeout_, [&]() {
                 if (exception_) {
                     return true;
                 }
@@ -324,7 +327,9 @@ private:
                 }
                 return false;
             })) {
-            throw std::runtime_error("ASIO Receive timeout");
+            throw std::runtime_error("ASIO Receive timeout after " +
+                                     std::to_string(recvTimeout_.count()) +
+                                     " s (--asio_recv_timeout)");
         }
 
         if (exception_) {
@@ -332,6 +337,7 @@ private:
         }
     }
 
+    const std::chrono::seconds recvTimeout_; // For each wait on the other instance
     const asio::ip::tcp::endpoint endpoint_;
 
     std::atomic<unsigned> barrier_{0};
