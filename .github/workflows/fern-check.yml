@@ -5,9 +5,17 @@ name: Fern Documentation Checks
 
 on:
   pull_request:
+    paths:
+      - "fern/**"
+      - "examples/**"
+      - ".github/workflows/fern-check.yml"
   push:
     branches:
       - main
+    paths:
+      - "fern/**"
+      - "examples/**"
+      - ".github/workflows/fern-check.yml"
 
 permissions:
   contents: read
@@ -27,13 +35,25 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Cache D2
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/fern-docs-tools
+          key: fern-docs-tools-${{ runner.os }}-${{ hashFiles('fern/scripts/prepare_docs.sh') }}
+
+      - name: Prepare docs inputs (snippets and diagrams)
+        env:
+          NIXL_DOCS_SOURCE_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+          NIXL_DOCS_TOOLS_DIR: ${{ runner.temp }}/fern-docs-tools
+        run: bash fern/scripts/prepare_docs.sh
+
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
 
       - name: Install Fern CLI
-        run: npm install --global fern-api@5.90.1
+        run: npm install --global fern-api@5.168.0
 
       - name: Validate Fern documentation
         working-directory: fern
