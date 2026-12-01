@@ -636,8 +636,8 @@
           description: "NIXL version to use (tag like 1.6.0, branch name, or commit hash)"
       - string:
           name: "UCX_VERSION"
-          default: "v1.23.x"
-          description: "UCX version to use (tag like v1.23.x, branch name, or commit hash)"
+          default: "v1.24.x"
+          description: "UCX version to use (tag like v1.24.x, branch name, or commit hash)"
       - string:
           name: "BASE_IMAGE"
           default: "nvcr.io/nvidia/cuda-dl-base"
@@ -663,9 +663,7 @@
           name: "BUILD_NIXL_EP"
           default: true
           description: >
-            Build NIXL with EP example support (pass <code>--build-nixl-ep</code>).<br/>
-            Note: <code>build-container.sh</code> enables EP by default and has no
-            off-switch, so unchecking this does not disable EP.
+            Build NIXL with EP v1 example support.
       - bool:
           name: "BUILD_UCX_SPCX_PLUGIN"
           default: true
