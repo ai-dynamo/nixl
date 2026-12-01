@@ -47,7 +47,7 @@ agent = nixl_agent("example_agent", nixl_agent_config(backends=[]))
 plugins = agent.get_plugin_list()            # e.g. ["UCX", "POSIX", "GDS"]
 
 params = agent.get_plugin_params("UCX")
-params["ucx_error_handling_mode"] = "peer"   # or "none"
+params["ucx_error_handling_mode"] = "peer"   # or "failover", "none"
 params["ucx_vram_memtype_hint"] = "auto"     # recommended default
 agent.create_backend("UCX", params)
 mem_types = agent.get_backend_mem_types("UCX")  # e.g. ["DRAM", "VRAM"]
@@ -143,7 +143,9 @@ done = wait_for(lambda: agent.check_xfer_state(handle) == "DONE")
 
 Release everything you created; the examples use different orders:
 
-- `release_xfer_handle()` for transfer handles. On an active transfer it tries to cancel, and raises if it cannot.
+- `release_xfer_handle()` for transfer handles. It does not cancel an active transfer: if the transfer is
+  still running, or the backend refuses, it raises `nixlRepostActiveError` and keeps the handle valid.
+  Keep buffers and registrations alive, wait for the transfer to finish, and release again.
 - `release_dlist_handle()` for prepared descriptor lists.
 - `remove_remote_agent()` for peers you loaded, including peers added through your own side channel.
 - `invalidate_local_metadata(ip, port)` if you sent metadata to a peer's listener. Without arguments
