@@ -162,7 +162,7 @@ inline constexpr bool flush_supported = requires { UcpFlags::UCP_DEVICE_FLAG_PUS
 
 template<level_t level, typename UcpFlags = ucp_device_flags_t>
 __device__ nixl_status_t
-flush(const nixlMemViewH &remote, unsigned channel_id) {
+flush(const nixlMemViewH &remote, unsigned channel_id, xferStatusH *) {
     if constexpr (flush_supported<level, UcpFlags>) {
         constexpr auto ucs_level = ucsDeviceLevel<level>::value;
         const auto status = ucp_device_flush<ucs_level>(
