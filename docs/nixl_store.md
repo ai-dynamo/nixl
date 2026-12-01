@@ -58,21 +58,21 @@ An embedded NSClient is also planned.
 
 ## Further Reading
 
-The [implementation branch](https://github.com/ai-dynamo/nixl/tree/implementation/nixl-store/runtime/store) contains the Store source and standalone Cargo workspace.
-See the [Store technical documentation](https://github.com/ai-dynamo/nixl/tree/implementation/nixl-store/runtime/store/docs) for component
+The Store source and standalone Cargo workspace belong under `runtime/store/`.
+See the [Store technical documentation](../runtime/store/docs/) for component
 contracts, implementation details and validation:
 
-- [Python bindings](https://github.com/ai-dynamo/nixl/blob/implementation/nixl-store/runtime/store/docs/python-bindings.md) - Installation,
+- [Python bindings](../runtime/store/docs/python-bindings.md) - Installation,
   examples, buffers, callbacks, batches and validation coverage.
-- [Rust NSConnector](https://github.com/ai-dynamo/nixl/blob/implementation/nixl-store/runtime/store/docs/nsconnector-readme.md) - Application
+- [Rust NSConnector](../runtime/store/docs/nsconnector-readme.md) - Application
   API and connector responsibilities.
-- [Connector operations](https://github.com/ai-dynamo/nixl/blob/implementation/nixl-store/runtime/store/docs/nsconnector-operations.md) -
+- [Connector operations](../runtime/store/docs/nsconnector-operations.md) -
   Operation execution and completion.
-- [NSClient core](https://github.com/ai-dynamo/nixl/blob/implementation/nixl-store/runtime/store/docs/nsclient-core-readme.md) - Node runtime
+- [NSClient core](../runtime/store/docs/nsclient-core-readme.md) - Node runtime
   and memory ownership.
-- [Transfer orchestration](https://github.com/ai-dynamo/nixl/blob/implementation/nixl-store/runtime/store/docs/nsclient-transfer-orchestration.md) -
+- [Transfer orchestration](../runtime/store/docs/nsclient-transfer-orchestration.md) -
   Coordination of store operations and NIXL transfers.
-- [Manager RPC](https://github.com/ai-dynamo/nixl/blob/implementation/nixl-store/runtime/store/docs/manager-rpc-readme.md) - Control-plane
+- [Manager RPC](../runtime/store/docs/manager-rpc-readme.md) - Control-plane
   communication.
 
 For walkthroughs, see the [Store Quick Start](../fern/docs/pages/user-guide/nixl-store/quick-start.md),

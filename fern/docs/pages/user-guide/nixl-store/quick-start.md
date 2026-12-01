@@ -5,8 +5,6 @@ description: Start the services and store and read a value through the Python bi
 
 This walkthrough starts a Manager, one NSClient and a Python application on a Linux x86_64 node. It uses CPU DRAM and UCX. The Python wheel installs the application bindings. Deploy and supervise the Manager and NSClient binaries separately. This walkthrough builds the services and Python package from `runtime/store` in your NIXL checkout. Use separate terminals for the two services and the application.
 
-Use the [Store implementation branch](https://github.com/ai-dynamo/nixl/tree/implementation/nixl-store) for the source build.
-
 ## Install
 
 Install Rust and the system prerequisites from the [Developer Guide](/nixl/developer-guide/nixl-store). Build NIXL with UCX from the same checkout as described in [Building with NIXL](/nixl/developer-guide/nixl-store#building-with-nixl), and set the library and plugin paths to that installation. Then build Store and its Python package. This example uses CPython 3.12 on x86_64; use the matching wheel for your interpreter and architecture:

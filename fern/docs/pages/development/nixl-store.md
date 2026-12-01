@@ -5,8 +5,6 @@ description: Build, test and extend NIXL Store from source.
 
 This page covers the Rust workspace in `runtime/store`: building services, running tests, configuring nodes and working on the bindings. Run commands from `runtime/store` in your NIXL checkout. For component responsibilities and object lifetimes, start with [NIXL Store](/nixl/user-guide/nixl-store).
 
-Use the [Store implementation branch](https://github.com/ai-dynamo/nixl/tree/implementation/nixl-store) for the source build.
-
 ## Prerequisites
 
 The services and Rust connector require Linux. The workspace uses Rust edition 2024 and pins Rust 1.95.0. Install a C toolchain, `clang` and `libclang-dev` for bindgen. The types crate obtains protoc through `protoc-bin-vendored`; a separate system protoc installation is not required.
@@ -156,7 +154,7 @@ Build release binaries, then run `bench/target.sh` on the storage node and `benc
 Run formatting and lint checks from `runtime/store`:
 
 ```bash
-cargo fmt --all -- --check
+cargo fmt -- --check
 cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings
 ```
 
