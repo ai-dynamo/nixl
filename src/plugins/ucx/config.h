@@ -47,6 +47,9 @@ public:
     validateTlsCudaSupport() const;
 
     // Store memory types of registered memory only, without installing memory hooks.
+    // Since memory hooks are disabled, registered memory must stay allocated until it is
+    // deregistered. Freeing it earlier leaves a stale entry, and if the address range is reused,
+    // memory type lookups for it return the old memory type.
     void
     enableMemtypeMap() const;
 

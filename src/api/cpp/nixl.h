@@ -110,6 +110,9 @@ class nixlAgent {
          * @brief  Register a memory/storage with NIXL. If a list of backends hints is provided
          *         (via extra_params), the registration is limited to the specified backends.
          *
+         * @note   The memory must remain allocated until it is deregistered. Some backends (e.g.
+         *         UCX with the memtype map) do not track frees of registered memory.
+         *
          * @param  descs         Descriptor list of the buffers to be registered
          * @param  extra_params  Optional additional parameters used in registering memory
          * @return nixl_status_t Error code if call was not successful
@@ -122,6 +125,7 @@ class nixlAgent {
          * @brief  Deregister a memory/storage from NIXL. If a list of backends hints is provided
          *         (via extra_params), the deregistration is limited to the specified backends.
          *         Each descriptor in the list should match a descriptor used during registration.
+         *         Deregister the memory before freeing it.
          *
          * @param  descs         Descriptor list of the buffers to be deregistered
          * @param  extra_params  Optional additional parameters used in deregistering memory
