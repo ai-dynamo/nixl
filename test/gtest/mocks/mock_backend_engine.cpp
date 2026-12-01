@@ -91,6 +91,13 @@ MockBackendEngine::checkXfer(nixlBackendReqH *handle) const {
 }
 
 nixl_status_t
+MockBackendEngine::checkXferEvents(nixlBackendReqH *handle,
+                                   nixl_xfer_entry_events_t &events) const {
+    assert(sharedState > 0);
+    return gmock_backend_engine->checkXferEvents(handle, events);
+}
+
+nixl_status_t
 MockBackendEngine::releaseReqH(nixlBackendReqH *handle) const {
     assert(sharedState > 0);
     return gmock_backend_engine->releaseReqH(handle);

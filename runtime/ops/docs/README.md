@@ -32,8 +32,43 @@ operations progress. With manual progress, `getXferStatus` and `getNotifs` advan
 requests on the wrapper. Poll `getXferStatus` to completion before releasing a
 posted request. Plain requests use the core agent's telemetry setting.
 
-The default `nixl::ops::op_xfer_t{}` lets the core merge adjacent pairs in a plain
-prepared transfer. Set `nixl::ops::op_xfer_t{.skipDescMerge = true}` to preserve those
-pairs. A post-time notification overrides the creation-time notification
-when present, including an empty message. Call `getNotifs` on the operations
-agent to poll for application notifications.
+The default `nixl::ops::op_xfer_t{}` lets the core merge adjacent pairs in an untracked
+plain prepared transfer. Tracked requests preserve their original pairs.
+Use `nixl::ops::op_xfer_t{.skipDescMerge = true}` to preserve pairs without tracking.
+A failed single-pair plain request appends its saved terminal error once
+when error tracking is enabled. A post-time notification overrides the
+creation-time notification when present, including an empty message.
+Call `getNotifs` on the operations agent to poll for application notifications.
+
+## Symmetric compressed WRITE
+
+Attach the operations agent on both peers before exchanging metadata and
+use the same build on both sides. Configure UCX on each core agent
+and supply the codec handles to the operations agent. Use the operation
+list `{compress, nixl::ops::op_xfer_t, decompress}`. Request creation checks every
+codec step against the selected backend instance's `supported_ops`. Without an
+explicit handle, it looks up `NVCOMP` for lossless and `KVTC` for lossy compression
+and decompression by backend type. Configure that backend type or supply an
+explicit configured handle that supports the operation.
+Codec pipelines preserve the selected descriptor pairs.
+
+Alternative codecs receive their own parameters as newline-separated
+`key=value` records. Keys must be nonempty and contain neither `=` nor
+newlines. Values can contain `=` and must fit in a single record.
+
+For NVCOMP, the encoder and decoder both use VRAM. An encode failure sends
+the original chunk bytes. Successful WRITEs complete after the target reports
+that decoding has finished. When driving progress from the application, poll
+notifications on both peers.
+
+Set `nixlOperationsAgentConfig::captureTelemetry = true` to capture aggregate
+telemetry for transformed requests, including requests that send all chunks raw.
+`getXferTelemetry` reports the request status while work remains and fills the
+aggregate on success. `totalBytes` counts the payload bytes moved by the transfer
+step. When capture is disabled, the getter returns `NIXL_ERR_NO_TELEMETRY` and
+leaves the output untouched.
+
+If a payload send fails, the sender drains its outstanding work and
+returns the transport error. The target can still be writing or decoding
+earlier chunks. Destination reuse after a transport error requires
+coordination outside this API.

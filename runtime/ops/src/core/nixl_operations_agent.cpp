@@ -15,8 +15,8 @@
  * limitations under the License.
  */
 #include "nixl_operations_agent.h"
-#include "codec_options.h"
 #include "notif_registration.h"
+#include "write_runtime.h"
 
 #include "common/nixl_log.h"
 #include "serdes/serdes.h"
@@ -72,8 +72,8 @@ currentDevice() {
 using allocation_t = std::unique_ptr<void, void (*)(void *)>;
 
 allocation_t
-allocateHost(size_t bytes) {
-    allocation_t memory(std::aligned_alloc(host_alignment, bytes), std::free);
+allocateHost(size_t bytes, size_t alignment = host_alignment) {
+    allocation_t memory(std::aligned_alloc(alignment, bytes), std::free);
     if (!memory) {
         throw std::runtime_error("Allocate operations host pool");
     }
@@ -93,12 +93,14 @@ public:
                      nixl_mem_t mem,
                      size_t bytes,
                      uint64_t device,
-                     allocation_t allocation)
+                     allocation_t allocation,
+                     size_t alignment = 1)
         : agent_(agent),
           memory_(std::move(allocation)),
           registration_(mem) {
-        registration_.addDesc(
-            nixlBlobDesc{reinterpret_cast<uintptr_t>(memory_.get()), bytes, device});
+        const auto base = reinterpret_cast<uintptr_t>(memory_.get());
+        const auto aligned = base + (alignment - base % alignment) % alignment;
+        registration_.addDesc(nixlBlobDesc{aligned, bytes, device});
         checkStatus(agent_.registerMem(registration_), "Register operations pool");
     }
 
@@ -118,6 +120,11 @@ public:
     [[nodiscard]] nixl_mem_t
     memType() const noexcept {
         return registration_.getType();
+    }
+
+    [[nodiscard]] const nixlBasicDesc &
+    descriptor() const noexcept {
+        return registration_[0];
     }
 
     void
@@ -170,9 +177,19 @@ makePayload(nixlAgent &agent, const codec_map_t &codecs, nixl_mem_t mem, int dev
     if (!required) {
         return nullptr;
     }
-    auto allocation = mem == VRAM_SEG ? allocateDevice(payload_bytes) : allocateHost(payload_bytes);
+    const auto alignment = mem == VRAM_SEG ?
+        payloadAlignment(codecs, mem) :
+        std::max(host_alignment, payloadAlignment(codecs, mem));
+    auto allocation = mem == VRAM_SEG ? allocateDevice(payload_bytes + alignment - 1) :
+                                        allocateHost(payload_bytes, alignment);
     return std::make_unique<registeredRegion>(
-        agent, mem, payload_bytes, device, std::move(allocation));
+        agent, mem, payload_bytes, device, std::move(allocation), alignment);
+}
+
+const nixlBasicDesc &
+payloadDescriptor(const std::unique_ptr<registeredRegion> &payload) {
+    static const nixlBasicDesc empty{};
+    return payload ? payload->descriptor() : empty;
 }
 
 std::string
@@ -198,12 +215,33 @@ configuredAgent(const nixlOperationsAgentConfig &cfg) {
 }
 
 bool
+validTrackFlags(const nixl_operations_opt_args_t *args) {
+    constexpr nixl_xfer_track_flags_t supported_flags =
+        NIXL_XFER_TRACK_ERRORS | NIXL_XFER_TRACK_SUCCESSES;
+    return !args || (args->trackFlags & ~supported_flags) == 0;
+}
+
+bool
 validOperation(nixl_xfer_op_t operation) {
     return operation == NIXL_WRITE || operation == NIXL_READ;
 }
 
+bool
+symmetricWrite(nixl_xfer_op_t operation, const nixl_operations_opt_args_t &args) {
+    if (operation != NIXL_WRITE || args.ops.size() != 3 ||
+        !std::holds_alternative<nixl::ops::op_xfer_t>(args.ops[1].op) || args.ops[1].backendCfg) {
+        return false;
+    }
+    const auto &encode = args.ops.front().op;
+    const auto &decode = args.ops.back().op;
+    return (std::holds_alternative<nixl::ops::compression::op_compress_lossless_t>(encode) &&
+            std::holds_alternative<nixl::ops::compression::op_decompress_lossless_t>(decode)) ||
+        (std::holds_alternative<nixl::ops::compression::op_compress_lossy_t>(encode) &&
+         std::holds_alternative<nixl::ops::compression::op_decompress_lossy_t>(decode));
+}
+
 nixl_status_t
-plainOptions(const nixl_operations_opt_args_t *args, nixl_opt_args_t &opts) {
+plainOptions(const nixl_operations_opt_args_t *args, size_t pairs, nixl_opt_args_t &opts) {
     if (!args) {
         return NIXL_SUCCESS;
     }
@@ -214,8 +252,12 @@ plainOptions(const nixl_operations_opt_args_t *args, nixl_opt_args_t &opts) {
     if (args->ops.front().backendCfg) {
         return NIXL_ERR_INVALID_PARAM;
     }
+    if (pairs > 1 && (args->trackFlags & NIXL_XFER_TRACK_ERRORS)) {
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
     opts.notif = args->notif;
     opts.customParam = args->customParam;
+    opts.trackFlags = args->trackFlags;
     return NIXL_SUCCESS;
 }
 
@@ -237,12 +279,55 @@ public:
     nixlDlistH *inner = nullptr;
 };
 
+namespace {
+
+nixl_xfer_dlist_t
+selectDescriptors(const nixlOperationsDlistH &list, std::span<const int> indices) {
+    return std::visit(
+        [&](const auto &descs) {
+            nixl_xfer_dlist_t selected(descs.getType());
+            selected.reserve(indices.size());
+            for (const auto index : indices) {
+                if (index < 0) {
+                    selected.clear();
+                    break;
+                }
+                size_t offset = static_cast<size_t>(index);
+                if constexpr (std::is_same_v<std::decay_t<decltype(descs)>, nixl_xfer_dlist_t>) {
+                    if (offset >= static_cast<size_t>(descs.descCount())) {
+                        selected.clear();
+                        break;
+                    }
+                    selected.addDesc(descs[offset]);
+                } else {
+                    for (const auto &run : descs) {
+                        if (offset < run.count) {
+                            selected.addDesc({run.addr + offset * run.stride, run.len, run.devId});
+                            break;
+                        }
+                        offset -= run.count;
+                    }
+                }
+            }
+            if (static_cast<size_t>(selected.descCount()) != indices.size()) {
+                selected.clear();
+            }
+            return selected;
+        },
+        list.descriptors);
+}
+
+} // namespace
+
 class nixlOperationsXferReqH {
 public:
     explicit nixlOperationsXferReqH(const nixlOperationsAgentData &owner) : owner(owner) {}
 
     const nixlOperationsAgentData &owner;
     nixlXferReqH *inner = nullptr;
+    std::unique_ptr<writeRequest> write;
+    nixl_xfer_track_flags_t plainTrackFlags = 0;
+    std::optional<nixl_status_t> plainEventStatus;
     nixl_status_t status = NIXL_ERR_NOT_POSTED;
     bool posted = false;
 };
@@ -278,6 +363,12 @@ public:
                           header_slots * header_slot_bytes,
                           0,
                           allocateHost(header_slots * header_slot_bytes)),
+          writes_(agent,
+                  codecs_,
+                  name_,
+                  payloadDescriptor(hostPayload_),
+                  payloadDescriptor(gpuPayload_),
+                  storageHeaders_.descriptor()),
           registration_(agent) {
         for (const auto &[type, codec] : codecs_) {
             for (const auto *pool : {hostPayload_.get(), gpuPayload_.get()}) {
@@ -319,6 +410,23 @@ public:
     }
 
     nixl_status_t
+    prepareWrite(const nixl_xfer_dlist_t &local,
+                 const nixl_xfer_dlist_t &remote,
+                 const std::string &peer,
+                 const nixl_operations_opt_args_t &params,
+                 nixlOperationsXferReqH &request) const {
+        auto write = std::make_unique<writeRequest>();
+        if (captureTelemetry) {
+            write->telemetry.emplace();
+        }
+        const auto status = writes_.prepare(local, remote, peer, params, *write);
+        if (status == NIXL_SUCCESS) {
+            request.write = std::move(write);
+        }
+        return status;
+    }
+
+    nixl_status_t
     post(nixlOperationsXferReqH &request, const std::optional<nixl_blob_t> &notif) {
         const std::lock_guard lock(requestMutex_);
         if (request.posted) {
@@ -329,9 +437,13 @@ public:
         activeRequests_.push_back(&request);
         request.posted = true;
         try {
-            nixl_opt_args_t opts;
-            opts.notif = notif;
-            request.status = agent.postXferReq(request.inner, notif ? &opts : nullptr);
+            if (request.write) {
+                request.status = writes_.start(*request.write, notif);
+            } else {
+                nixl_opt_args_t opts;
+                opts.notif = notif;
+                request.status = agent.postXferReq(request.inner, notif ? &opts : nullptr);
+            }
         }
         catch (...) {
             activeRequests_.pop_back();
@@ -355,9 +467,53 @@ public:
     }
 
     [[nodiscard]] nixl_status_t
+    getStatus(nixlOperationsXferReqH &request, nixl_xfer_entry_events_t &events) {
+        progressOnCaller();
+        const std::lock_guard lock(requestMutex_);
+        if (request.write) {
+            return request.write->appendEvents(request.status, events);
+        }
+
+        if (!request.plainTrackFlags) {
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        if (!request.posted || request.status == NIXL_IN_PROG) {
+            return request.status;
+        }
+        if (request.status != NIXL_SUCCESS) {
+            if ((request.plainTrackFlags & NIXL_XFER_TRACK_ERRORS) && !request.plainEventStatus) {
+                // Error tracking is allowed only for a single plain pair.
+                events.push_back({0, request.status});
+                request.plainEventStatus = request.status;
+            }
+            return request.status;
+        }
+        if (!request.plainEventStatus) {
+            nixl_xfer_entry_events_t terminal;
+            request.plainEventStatus = agent.getXferStatus(request.inner, terminal);
+            for (const auto &event : terminal) {
+                if (event.status == NIXL_SUCCESS) {
+                    events.push_back({event.index, event.status});
+                }
+            }
+        }
+        return *request.plainEventStatus;
+    }
+
+    [[nodiscard]] nixl_status_t
     getTelemetry(const nixlOperationsXferReqH &request, nixl_xfer_telem_t &telemetry) const {
         const std::lock_guard lock(requestMutex_);
-        return agent.getXferTelemetry(request.inner, telemetry);
+        if (!request.write) {
+            return agent.getXferTelemetry(request.inner, telemetry);
+        }
+        if (!captureTelemetry) {
+            return NIXL_ERR_NO_TELEMETRY;
+        }
+        if (request.status != NIXL_SUCCESS) {
+            return request.status;
+        }
+        telemetry = *request.write->telemetry;
+        return NIXL_SUCCESS;
     }
 
     nixl_status_t
@@ -366,16 +522,12 @@ public:
         if (request.status == NIXL_IN_PROG) {
             return NIXL_ERR_REPOST_ACTIVE;
         }
-        return agent.releaseXferReq(request.inner);
+        return request.write ? NIXL_SUCCESS : agent.releaseXferReq(request.inner);
     }
 
     void
     progressOnCaller() {
         if (!progressThread_.joinable()) {
-            {
-                const std::lock_guard lock(queueMutex_);
-                notifications_.clear(); // Plain transfers have no protocol messages.
-            }
             progressRequests();
         }
     }
@@ -387,11 +539,21 @@ private:
     bool
     progressRequests() {
         const std::lock_guard lock(requestMutex_);
+        decltype(notifications_) messages;
+        {
+            const std::lock_guard queue_lock(queueMutex_);
+            messages.swap(notifications_);
+        }
+        for (const auto &[sender, message] : messages) {
+            writes_.receive(sender, message);
+        }
+        const bool receiving = writes_.progressReceives();
         std::erase_if(activeRequests_, [this](auto *request) {
-            request->status = agent.getXferStatus(request->inner);
+            request->status = request->write ? writes_.progress(*request->write) :
+                                               agent.getXferStatus(request->inner);
             return request->status != NIXL_IN_PROG;
         });
-        return !activeRequests_.empty();
+        return receiving || !activeRequests_.empty();
     }
 
     void
@@ -431,7 +593,6 @@ private:
                     queueChanged_.wait(lock, stop, has_work);
                 }
                 requestsPosted_ = false;
-                notifications_.clear(); // Plain transfers have no protocol messages.
             }
             if (!stop.stop_requested()) {
                 active = progressRequests();
@@ -445,6 +606,7 @@ private:
     const std::unique_ptr<registeredRegion> hostPayload_;
     const std::unique_ptr<registeredRegion> gpuPayload_;
     const registeredRegion storageHeaders_;
+    writeRuntime writes_;
 
     mutable std::mutex requestMutex_;
     std::vector<nixlOperationsXferReqH *> activeRequests_;
@@ -514,28 +676,54 @@ nixlOperationsAgent::makeXferReq(const nixl_xfer_op_t &operation,
                                  nixlOperationsXferReqH *&req_hndl,
                                  const nixl_operations_opt_args_t *extra_params) const {
     req_hndl = nullptr;
-    if (!validOperation(operation) || !local_side || !remote_side ||
-        &local_side->owner != data_.get() || &remote_side->owner != data_.get() ||
+    if (!validOperation(operation) || !validTrackFlags(extra_params) || !local_side ||
+        !remote_side || &local_side->owner != data_.get() || &remote_side->owner != data_.get() ||
         local_side->agentName != NIXL_INIT_AGENT || remote_side->agentName == NIXL_INIT_AGENT) {
         return NIXL_ERR_INVALID_PARAM;
     }
     nixl_opt_args_t opts;
-    const auto validation = plainOptions(extra_params, opts);
-    if (validation != NIXL_SUCCESS) {
+    const auto validation = plainOptions(extra_params, local_indices.size(), opts);
+    const bool plain = validation == NIXL_SUCCESS;
+    if (!plain && !symmetricWrite(operation, *extra_params)) {
         return validation;
     }
-    if (extra_params) {
-        opts.skipDescMerge =
-            std::get<nixl::ops::op_xfer_t>(extra_params->ops.front().op).skipDescMerge;
-    }
+
     auto request = std::make_unique<nixlOperationsXferReqH>(*data_);
-    const auto status = data_->agent.makeXferReq(operation,
-                                                 *local_side->inner,
-                                                 local_indices,
-                                                 *remote_side->inner,
-                                                 remote_indices,
-                                                 request->inner,
-                                                 &opts);
+    request->plainTrackFlags = opts.trackFlags;
+    nixl_status_t status;
+    if (plain) {
+        if (extra_params) {
+            opts.skipDescMerge =
+                std::get<nixl::ops::op_xfer_t>(extra_params->ops.front().op).skipDescMerge;
+        }
+        status = data_->agent.makeXferReq(operation,
+                                          *local_side->inner,
+                                          local_indices,
+                                          *remote_side->inner,
+                                          remote_indices,
+                                          request->inner,
+                                          &opts);
+    } else {
+        const auto local = selectDescriptors(*local_side, local_indices);
+        const auto remote = selectDescriptors(*remote_side, remote_indices);
+        status =
+            data_->prepareWrite(local, remote, remote_side->agentName, *extra_params, *request);
+        if (status == NIXL_SUCCESS) {
+            // Use the original lists to validate metadata and transport coverage for a raw send.
+            opts.customParam = extra_params->customParam;
+            nixlXferReqH *check = nullptr;
+            status = data_->agent.makeXferReq(operation,
+                                              *local_side->inner,
+                                              local_indices,
+                                              *remote_side->inner,
+                                              remote_indices,
+                                              check,
+                                              &opts);
+            if (status == NIXL_SUCCESS) {
+                status = data_->agent.releaseXferReq(check);
+            }
+        }
+    }
     if (status == NIXL_SUCCESS) {
         req_hndl = request.release();
     }
@@ -550,17 +738,22 @@ nixlOperationsAgent::createXferReq(const nixl_xfer_op_t &operation,
                                    nixlOperationsXferReqH *&req_hndl,
                                    const nixl_operations_opt_args_t *extra_params) const {
     req_hndl = nullptr;
-    if (!validOperation(operation) || local_descs.isEmpty() || remote_descs.isEmpty()) {
+    if (!validOperation(operation) || !validTrackFlags(extra_params) || local_descs.isEmpty() ||
+        remote_descs.isEmpty()) {
         return NIXL_ERR_INVALID_PARAM;
     }
     nixl_opt_args_t opts;
-    const auto validation = plainOptions(extra_params, opts);
-    if (validation != NIXL_SUCCESS) {
+    const auto validation = plainOptions(extra_params, local_descs.descCount(), opts);
+    const bool plain = validation == NIXL_SUCCESS;
+    if (!plain && !symmetricWrite(operation, *extra_params)) {
         return validation;
     }
     auto request = std::make_unique<nixlOperationsXferReqH>(*data_);
-    const auto status = data_->agent.createXferReq(
-        operation, local_descs, remote_descs, remote_agent, request->inner, &opts);
+    request->plainTrackFlags = opts.trackFlags;
+    const auto status = plain ?
+        data_->agent.createXferReq(
+            operation, local_descs, remote_descs, remote_agent, request->inner, &opts) :
+        data_->prepareWrite(local_descs, remote_descs, remote_agent, *extra_params, *request);
     if (status == NIXL_SUCCESS) {
         req_hndl = request.release();
     }
@@ -582,6 +775,15 @@ nixlOperationsAgent::getXferStatus(nixlOperationsXferReqH *req_hndl) const {
         return NIXL_ERR_INVALID_PARAM;
     }
     return data_->getStatus(*req_hndl);
+}
+
+nixl_status_t
+nixlOperationsAgent::getXferStatus(nixlOperationsXferReqH *req_hndl,
+                                   nixl_xfer_entry_events_t &events_out) const {
+    if (!req_hndl || &req_hndl->owner != data_.get()) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
+    return data_->getStatus(*req_hndl, events_out);
 }
 
 nixl_status_t
