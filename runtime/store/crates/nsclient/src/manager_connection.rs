@@ -1,0 +1,843 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Business adapter for the Manager connection. Operations reserve reusable RPC
+//! credits before admission. Responses return credit before reaching the router.
+//! TODO: Recovery is deliberately disabled: losing a registered connection stops
+//! this adapter. Restart the deployment; do not re-register its live memory pools.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+
+use nixl_store_types::api::IdentifierLimits;
+use nixl_store_types::internal::{
+    AbortPutError, AbortPutRequest, AbortPutResponse, AcquireSeqNum, CompletionKind,
+    CompletionRecord, ObjectId, PeerId, Placement, RequestSeq, RpcSessionId, StartPutResponse,
+    WriteFailed,
+};
+use nixl_store_types::manager_rpc::{self as convert, wire};
+use prost::Message as _;
+use tokio::sync::watch;
+
+use crate::orchestration::{
+    CompletionCredit, EnqueueError, ManagerPort, ManagerRequest, ManagerReservation,
+    ManagerResponse, PendingCompletion, Router,
+};
+use crate::rpc::{self, RequestCredit, Rpc, RpcClient, RpcConfig, RpcError};
+
+type Credits = Mutex<Vec<RequestCredit>>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ManagerBinding {
+    pub peer_id: PeerId,
+    pub session_id: RpcSessionId,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ManagerConnectionError {
+    #[error(transparent)]
+    Config(#[from] rpc::RpcConfigError),
+    #[error(transparent)]
+    Rpc(#[from] rpc::RpcLifecycleError),
+    #[error("Manager adapter stopped: {0}")]
+    Stopped(String),
+    #[error("Manager response router is already attached")]
+    RouterAlreadyAttached,
+}
+
+#[derive(Debug)]
+enum PendingKind {
+    StartPut {
+        object_id: ObjectId,
+    },
+    Commit,
+    AbortPut,
+    StartGet {
+        acquire_seq_num: AcquireSeqNum,
+    },
+    Metadata,
+    Clear,
+    SizeQuery,
+    WriteFailed,
+    /// A live GET's completion, holding its credit until the acknowledgement.
+    Completion {
+        _credit: CompletionCredit,
+    },
+    CleanupAbort,
+    CleanupCompletion,
+}
+
+#[derive(Debug)]
+struct Pending {
+    owner: Weak<Credits>,
+    kind: PendingKind,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    binding: Option<ManagerBinding>,
+    max_send_frame_bytes: usize,
+    router: Option<Arc<Router>>,
+    // Bounded by the RPC instance's request-credit budget.
+    pending: HashMap<(RpcSessionId, RequestSeq), Pending>,
+    failure: Option<String>,
+    stopping: bool,
+}
+
+#[derive(Debug)]
+struct Shared {
+    rpc: RpcClient,
+    limits: IdentifierLimits,
+    max_frame_bytes: usize,
+    state: Mutex<State>,
+    ready: Condvar,
+    registered: watch::Sender<Option<ManagerBinding>>,
+    failure: watch::Sender<Option<String>>,
+}
+
+impl rpc::InboundHandler for Shared {
+    fn request(&self, message: rpc::IncomingMessage) {
+        reject_local_request(message);
+    }
+
+    fn response(&self, response: rpc::IncomingResponse) {
+        receive_response(self, response);
+    }
+
+    fn stopped(&self) {
+        self.fail("Manager RPC worker stopped");
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("Manager adapter state poisoned")
+    }
+
+    fn fail(&self, reason: impl Into<String>) {
+        let reason = reason.into();
+        let (binding, router) = {
+            // Worker-stop notification can run while a handler panic unwinds.
+            // Recover this guard only to mark the adapter terminal.
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.stopping || state.failure.is_some() {
+                return;
+            }
+            state.failure = Some(reason.clone());
+            state.pending.clear();
+            (state.binding, state.router.clone())
+        };
+        tracing::error!(
+            peer_id = binding.map(|binding| binding.peer_id.get()),
+            rpc_session = binding.map(|binding| binding.session_id.get()),
+            %reason,
+            "Manager connection failed; restart the deployment"
+        );
+        if let (Some(binding), Some(router)) = (binding, router) {
+            // End business waits for replies that this connection can no longer
+            // deliver. This does not authorize reclaiming old memory or peers.
+            router.manager_session_changed(binding.session_id);
+        }
+        self.failure.send_replace(Some(reason));
+        self.ready.notify_all();
+        if let Some(binding) = binding {
+            // Wakes I/O even when socket writes are blocked. RPC's stop policy
+            // closes both incoming queues instead of starting a new session.
+            let _ = self.rpc.disconnect(binding.session_id);
+        }
+    }
+
+    fn check(state: &State, session: RpcSessionId) -> Result<(), EnqueueError> {
+        if state.stopping || state.failure.is_some() {
+            return Err(EnqueueError::Unavailable);
+        }
+        let binding = state.binding.ok_or(EnqueueError::Unavailable)?;
+        if binding.session_id != session {
+            return Err(EnqueueError::SessionMismatch);
+        }
+        Ok(())
+    }
+
+    fn submit(
+        &self,
+        session: RpcSessionId,
+        credits: &Arc<Credits>,
+        payload: wire::message::Payload,
+        kind: PendingKind,
+    ) -> Result<RequestSeq, EnqueueError> {
+        // The inbound handler takes this same lock after RPC validation. It cannot
+        // see a reply before its reservation owner and context are recorded.
+        let mut state = self.lock();
+        Self::check(&state, session)?;
+        if state.router.is_none() {
+            return Err(EnqueueError::InvalidRequest);
+        }
+        let credit = credits
+            .lock()
+            .expect("Manager reservation poisoned")
+            .pop()
+            .ok_or(EnqueueError::QueueFull)?;
+        let result = self.send(credit, payload);
+        match result {
+            Ok(sequence) => {
+                let old = state.pending.insert(
+                    (session, sequence),
+                    Pending {
+                        owner: Arc::downgrade(credits),
+                        kind,
+                    },
+                );
+                debug_assert!(old.is_none());
+                Ok(sequence)
+            }
+            Err(error) => {
+                credits
+                    .lock()
+                    .expect("Manager reservation poisoned")
+                    .push(error.credit);
+                let error = match error.error {
+                    RpcError::StaleSession { .. } => EnqueueError::SessionMismatch,
+                    RpcError::NotConnected | RpcError::Stopped => EnqueueError::Unavailable,
+                    _ => EnqueueError::InvalidRequest,
+                };
+                drop(state);
+                self.fail(format!("reserved Manager request was rejected: {error}"));
+                Err(error)
+            }
+        }
+    }
+
+    fn send(
+        &self,
+        credit: RequestCredit,
+        payload: wire::message::Payload,
+    ) -> Result<RequestSeq, rpc::SubmitError> {
+        match payload {
+            wire::message::Payload::StartPutRequest(request) => self.rpc.start_put(credit, request),
+            wire::message::Payload::CommitRequest(request) => self.rpc.commit(credit, request),
+            wire::message::Payload::AbortPutRequest(request) => self.rpc.abort_put(credit, request),
+            wire::message::Payload::StartGetRequest(request) => self.rpc.start_get(credit, request),
+            wire::message::Payload::StableMetadataQueryRequest(request) => {
+                self.rpc.stable_metadata_query(credit, request)
+            }
+            wire::message::Payload::ClearRequest(request) => self.rpc.clear(credit, request),
+            wire::message::Payload::SizeQueryRequest(request) => {
+                self.rpc.size_query(credit, request)
+            }
+            wire::message::Payload::WriteFailed(request) => self.rpc.write_failed(credit, request),
+            wire::message::Payload::Completion(request) => self.rpc.completion(credit, request),
+            _ => unreachable!("adapter constructs only supported requests"),
+        }
+    }
+
+    fn cleanup(&self, credit: RequestCredit, payload: wire::message::Payload, kind: PendingKind) {
+        let mut state = self.lock();
+        let session = credit.session_id();
+        if Self::check(&state, session).is_err() {
+            return;
+        }
+        match self.send(credit, payload) {
+            Ok(sequence) => {
+                let old = state.pending.insert(
+                    (session, sequence),
+                    Pending {
+                        owner: Weak::new(),
+                        kind,
+                    },
+                );
+                debug_assert!(old.is_none());
+            }
+            Err(error) => {
+                drop(state);
+                self.fail(format!(
+                    "late Manager response cleanup failed: {}",
+                    error.error
+                ));
+            }
+        }
+    }
+}
+
+/// Owns the unused part of one operation's reservation. Pending exchanges hold
+/// weak references, so dropping the business owner releases unused credits at
+/// once; submitted requests keep their own credit until response or shutdown.
+#[derive(Debug)]
+struct Reservation {
+    shared: Arc<Shared>,
+    session: RpcSessionId,
+    credits: Arc<Credits>,
+}
+
+impl ManagerReservation for Reservation {
+    fn session_id(&self) -> RpcSessionId {
+        self.session
+    }
+
+    fn validate_operation(
+        &self,
+        object: &ObjectId,
+        kind: CompletionKind,
+    ) -> Result<(), EnqueueError> {
+        use wire::message::Payload as P;
+        let maximum = {
+            let state = self.shared.lock();
+            Shared::check(&state, self.session)?;
+            state.max_send_frame_bytes
+        };
+        // This bounds the largest request of the kind's current Global flow,
+        // with every number at full width to allow for sequence growth.
+        // TODO: Extend this bound to a full-width StartPut with a Local
+        // proposal (and any piggybacked report) before NSClient sends one.
+        let object_id = Some(convert::object_id_to_wire(object));
+        let size = |payload| {
+            wire::Message {
+                session_id: u64::MAX,
+                sequence: u64::MAX,
+                payload: Some(payload),
+            }
+            .encoded_len()
+        };
+        let size = match kind {
+            // An Update Commit with two full slot references. A PUT's other
+            // requests are smaller.
+            CompletionKind::Put | CompletionKind::Upsert => {
+                let slot = wire::SlotRef {
+                    peer_id: u64::MAX,
+                    slot_index: u64::MAX,
+                    pool_epoch: u64::MAX,
+                    slot_generation: u64::MAX,
+                };
+                size(P::CommitRequest(wire::CommitRequest {
+                    object_id,
+                    slot_ref: Some(slot),
+                    mutation_request_seq: u64::MAX,
+                    base_version: Some(slot),
+                }))
+            }
+            // With a short key, the metadata query or the completion can be
+            // larger than StartGet.
+            CompletionKind::Get => {
+                let start = size(P::StartGetRequest(wire::StartGetRequest {
+                    object_id,
+                    acquire_seq_num: u64::MAX,
+                    destination_capacity: u64::MAX,
+                }));
+                let metadata = size(P::StableMetadataQueryRequest(
+                    wire::StableMetadataQueryRequest {
+                        peer_id: u64::MAX,
+                        segment_id: Some(wire::SegmentId {
+                            id: u64::MAX,
+                            allocation_authority: wire::AllocationAuthority::Manager as i32,
+                        }),
+                    },
+                ));
+                let completion = size(P::Completion(wire::CompletionNotif {
+                    completions: vec![wire::CompletionRecord {
+                        peer_id: u64::MAX,
+                        acquire_seq_num: u64::MAX,
+                    }],
+                }));
+                start.max(metadata).max(completion)
+            }
+            CompletionKind::Clear => size(P::ClearRequest(wire::ClearRequest { object_id })),
+            CompletionKind::SizeQuery => {
+                size(P::SizeQueryRequest(wire::SizeQueryRequest { object_id }))
+            }
+        };
+        if size > maximum {
+            return Err(EnqueueError::MessageTooLarge { size, maximum });
+        }
+        Ok(())
+    }
+
+    fn request(&self, request: ManagerRequest) -> Result<RequestSeq, EnqueueError> {
+        use wire::message::Payload as P;
+        let (payload, kind) = match request {
+            ManagerRequest::StartPut(request) => (
+                P::StartPutRequest(convert::start_put_request_to_wire(&request)),
+                PendingKind::StartPut {
+                    object_id: request.object_id().clone(),
+                },
+            ),
+            ManagerRequest::Commit(request) => (
+                P::CommitRequest(convert::commit_request_to_wire(&request)),
+                PendingKind::Commit,
+            ),
+            ManagerRequest::AbortPut(request) => (
+                P::AbortPutRequest(convert::abort_put_request_to_wire(&request)),
+                PendingKind::AbortPut,
+            ),
+            ManagerRequest::StartGet(request) => (
+                P::StartGetRequest(convert::start_get_request_to_wire(&request)),
+                PendingKind::StartGet {
+                    acquire_seq_num: request.acquire_seq_num(),
+                },
+            ),
+            ManagerRequest::StableMetadataQuery(request) => (
+                P::StableMetadataQueryRequest(convert::stable_metadata_query_request_to_wire(
+                    &request,
+                )),
+                PendingKind::Metadata,
+            ),
+            ManagerRequest::Clear(request) => (
+                P::ClearRequest(convert::clear_request_to_wire(&request)),
+                PendingKind::Clear,
+            ),
+            ManagerRequest::SizeQuery(request) => (
+                P::SizeQueryRequest(convert::size_query_request_to_wire(&request)),
+                PendingKind::SizeQuery,
+            ),
+        };
+        self.shared
+            .submit(self.session, &self.credits, payload, kind)
+    }
+
+    fn write_failed(&self, failure: WriteFailed) -> Result<(), EnqueueError> {
+        self.shared
+            .submit(
+                self.session,
+                &self.credits,
+                wire::message::Payload::WriteFailed(convert::write_failed_to_wire(&failure)),
+                PendingKind::WriteFailed,
+            )
+            .map(|_| ())
+    }
+
+    fn completion(&self, completion: PendingCompletion) -> Result<(), EnqueueError> {
+        let PendingCompletion { record, credit } = completion;
+        self.shared
+            .submit(
+                self.session,
+                &self.credits,
+                wire::message::Payload::Completion(convert::completion_notif_to_wire(&[record])),
+                PendingKind::Completion { _credit: credit },
+            )
+            .map(|_| ())
+    }
+}
+
+#[derive(Debug)]
+struct Port {
+    shared: Arc<Shared>,
+}
+
+impl ManagerPort for Port {
+    fn reserve_credits(
+        &self,
+        session: RpcSessionId,
+        count: usize,
+    ) -> Result<Arc<dyn ManagerReservation>, EnqueueError> {
+        let state = self.shared.lock();
+        Shared::check(&state, session)?;
+        let credits =
+            self.shared
+                .rpc
+                .reserve_credits(session, count)
+                .map_err(|error| match error {
+                    RpcError::Overloaded => EnqueueError::QueueFull,
+                    RpcError::StaleSession { .. } => EnqueueError::SessionMismatch,
+                    RpcError::NotConnected | RpcError::Stopped => EnqueueError::Unavailable,
+                    _ => EnqueueError::InvalidRequest,
+                })?;
+        Ok(Arc::new(Reservation {
+            shared: self.shared.clone(),
+            session,
+            credits: Arc::new(Mutex::new(credits)),
+        }))
+    }
+}
+
+/// The initial business connection. Attach the orchestrator's existing Router
+/// before admitting operations. Keep this connection alive until operation and
+/// cleanup obligations have drained; stop NIXL and deregister memory afterward.
+#[derive(Debug)]
+pub struct ManagerConnection {
+    rpc: Rpc,
+    shared: Arc<Shared>,
+}
+
+impl ManagerConnection {
+    pub fn start(
+        mut config: RpcConfig,
+        registration: wire::RegisterRequest,
+        limits: IdentifierLimits,
+    ) -> Result<Self, ManagerConnectionError> {
+        config.reconnect_after_registration = false;
+        let max_frame_bytes = config.max_frame_bytes;
+        let mut rpc = Rpc::new(config)?;
+        let (failure, _) = watch::channel(None);
+        let shared = Arc::new(Shared {
+            rpc: rpc.client(),
+            limits,
+            max_frame_bytes,
+            state: Mutex::new(State::default()),
+            ready: Condvar::new(),
+            registered: watch::channel(None).0,
+            failure,
+        });
+        rpc.start_with_handler(registration, Some(shared.clone()))?;
+        Ok(Self { rpc, shared })
+    }
+
+    pub fn client(&self) -> Arc<dyn ManagerPort> {
+        Arc::new(Port {
+            shared: self.shared.clone(),
+        })
+    }
+
+    /// Waits for initial registration. Initial handshake failures may retry;
+    /// loss after successful registration permanently stops this connection.
+    pub fn wait_registered(&self) -> Result<ManagerBinding, ManagerConnectionError> {
+        let mut state = self.shared.lock();
+        loop {
+            if let Some(reason) = &state.failure {
+                return Err(ManagerConnectionError::Stopped(reason.clone()));
+            }
+            if state.stopping {
+                return Err(ManagerConnectionError::Stopped("shutdown requested".into()));
+            }
+            if let Some(binding) = state.binding {
+                return Ok(binding);
+            }
+            state = self
+                .shared
+                .ready
+                .wait(state)
+                .expect("Manager adapter state poisoned");
+        }
+    }
+
+    /// Waits for initial registration like [`Self::wait_registered`], without
+    /// blocking the async runtime. Returns an error after failure or shutdown.
+    pub async fn registered(&self) -> Result<ManagerBinding, ManagerConnectionError> {
+        {
+            let state = self.shared.lock();
+            if let Some(reason) = &state.failure {
+                return Err(ManagerConnectionError::Stopped(reason.clone()));
+            }
+            if state.stopping {
+                return Err(ManagerConnectionError::Stopped("shutdown requested".into()));
+            }
+        }
+        let mut registered = self.shared.registered.subscribe();
+        let mut failure = self.failure();
+        tokio::select! {
+            biased;
+            reason = failure.wait_for(Option::is_some) => Err(ManagerConnectionError::Stopped(
+                reason.map_or_else(|_| "Manager failure observer closed".into(), |reason| {
+                    reason.clone().unwrap_or_default()
+                }),
+            )),
+            binding = registered.wait_for(Option::is_some) => match binding {
+                Ok(binding) => Ok((*binding).expect("waited for a binding")),
+                Err(_) => Err(ManagerConnectionError::Stopped(
+                    "Manager registration observer closed".into(),
+                )),
+            },
+        }
+    }
+
+    pub fn attach_router(&self, router: Arc<Router>) -> Result<(), ManagerConnectionError> {
+        let mut state = self.shared.lock();
+        if state.stopping || state.failure.is_some() {
+            return Err(ManagerConnectionError::Stopped(
+                state
+                    .failure
+                    .clone()
+                    .unwrap_or_else(|| "shutdown requested".into()),
+            ));
+        }
+        if state.router.is_some() {
+            return Err(ManagerConnectionError::RouterAlreadyAttached);
+        }
+        state.router = Some(router);
+        tracing::debug!("business router attached");
+        Ok(())
+    }
+
+    /// A permanent failure requires stopping the integrated services and a
+    /// coordinated deployment restart. It is not a request to reuse old pools.
+    pub fn failure(&self) -> watch::Receiver<Option<String>> {
+        self.shared.failure.subscribe()
+    }
+
+    pub fn shutdown(&mut self) -> Result<(), ManagerConnectionError> {
+        let stopping = {
+            let mut state = self.shared.lock();
+            let pending = (!state.stopping).then(|| state.pending.len());
+            state.stopping = true;
+            state.pending.clear();
+            pending
+        };
+        if let Some(pending) = stopping {
+            tracing::debug!(pending, "Manager connection stopping");
+        }
+        self.shared.ready.notify_all();
+        self.rpc.shutdown()?;
+        Ok(())
+    }
+}
+
+impl Drop for ManagerConnection {
+    fn drop(&mut self) {
+        if let Err(error) = self.shutdown() {
+            tracing::error!(%error, "Manager connection shutdown failed");
+        }
+    }
+}
+
+fn reject_local_request(request: rpc::IncomingMessage) {
+    // TODO: Dispatch Local fence/release requests into the owning key shard.
+    // This integration advertises only Global segments and has no Local index.
+    let failure = || wire::GenericResponse {
+        code: wire::GenericResponseCode::Failure as i32,
+        reason: "Local storage is not implemented by this NSClient".into(),
+    };
+    let result = match request {
+        rpc::IncomingMessage::InstallReadFence(request) => request.responder.reject(failure()),
+        rpc::IncomingMessage::ResolveReadFence(request) => request.responder.reject(failure()),
+        rpc::IncomingMessage::ReleaseAuthorization(request) => request.responder.reject(failure()),
+    };
+    tracing::error!(?result, "Manager requested an unsupported Local operation");
+}
+
+fn receive_response(shared: &Shared, response: rpc::IncomingResponse) {
+    let Some(credit) = response.credit else {
+        let Some(wire::message::Payload::RegisterResponse(response)) = response.message.payload
+        else {
+            shared.fail("creditless response was not registration");
+            return;
+        };
+        let Some(wire::register_response::Outcome::Registered(registered)) = response.outcome
+        else {
+            shared.fail("business registration notification was not Registered");
+            return;
+        };
+        let mut state = shared.lock();
+        if state.binding.is_some() {
+            drop(state);
+            shared.fail("session replacement is not implemented by the business adapter");
+            return;
+        }
+        if state.failure.is_none() && !state.stopping {
+            state.max_send_frame_bytes = shared
+                .max_frame_bytes
+                .min(response.max_frame_bytes as usize);
+            let binding = ManagerBinding {
+                peer_id: PeerId::new(registered.peer_id),
+                session_id: RpcSessionId::new(registered.session_id),
+            };
+            state.binding = Some(binding);
+            drop(state);
+            tracing::debug!(
+                peer_id = binding.peer_id.get(),
+                rpc_session = binding.session_id.get(),
+                "Manager session bound"
+            );
+            shared.ready.notify_all();
+            shared.registered.send_replace(Some(binding));
+        }
+        return;
+    };
+    let session = credit.session_id();
+    let sequence = RequestSeq::new(response.message.sequence);
+    let (pending, router) = {
+        let mut state = shared.lock();
+        if state.stopping || state.failure.is_some() {
+            return;
+        }
+        (
+            state.pending.remove(&(session, sequence)),
+            state.router.clone(),
+        )
+    };
+    let Some(pending) = pending else {
+        shared.fail("received a response with no adapter request context");
+        return;
+    };
+    let Some(payload) = response.message.payload else {
+        shared.fail("Manager response has no payload");
+        return;
+    };
+    if let wire::message::Payload::GenericResponse(reply) = &payload {
+        if reply.code == wire::GenericResponseCode::Success as i32
+            && matches!(
+                pending.kind,
+                PendingKind::WriteFailed
+                    | PendingKind::Completion { .. }
+                    | PendingKind::CleanupCompletion
+            )
+        {
+            if let Some(owner) = pending.owner.upgrade() {
+                owner
+                    .lock()
+                    .expect("Manager reservation poisoned")
+                    .push(credit);
+            }
+            return;
+        }
+        // TODO: Define per-operation generic-error outcomes and side effects.
+        // An error is not proof that an acquisition or mutation did not occur.
+        shared.fail(format!(
+            "Manager generic response {}: {}",
+            reply.code, reply.reason
+        ));
+        return;
+    }
+    if matches!(pending.kind, PendingKind::CleanupAbort) {
+        match payload {
+            wire::message::Payload::AbortPutResponse(reply) => {
+                match convert::abort_put_response_from_wire(reply, shared.limits) {
+                    Ok(
+                        AbortPutResponse::Aborted
+                        | AbortPutResponse::Rejected {
+                            error: AbortPutError::NotFound,
+                        },
+                    ) => {}
+                    other => {
+                        shared.fail(format!("late mutation cleanup did not complete: {other:?}"))
+                    }
+                }
+            }
+            _ => shared.fail("unexpected response to late mutation cleanup"),
+        }
+        return;
+    }
+    let response = match decode_response(payload, shared.limits) {
+        Ok(response) => response,
+        Err(error) => {
+            shared.fail(format!("invalid Manager business response: {error}"));
+            return;
+        }
+    };
+    // NSClient sends no Local proposal yet, so any accepted one is a Manager
+    // fault. Checked before delivery and late cleanup.
+    if let ManagerResponse::StartPut(
+        StartPutResponse::Put {
+            placement: Placement::LocalAccepted { .. },
+        }
+        | StartPutResponse::Update {
+            placement: Placement::LocalAccepted { .. },
+            ..
+        },
+    ) = &response
+    {
+        shared.fail("Manager accepted a Local proposal that was never sent");
+        return;
+    }
+    // PUT/GET retain their reservation until placement/acquisition is consumed,
+    // including after connector teardown. The shard keeps it through cleanup dispatch.
+    // TODO: Earlier retirement must carry cleanup ownership with the response;
+    // checking this weak reference once would not protect that handoff.
+    if let Some(owner) = pending.owner.upgrade() {
+        owner
+            .lock()
+            .expect("Manager reservation poisoned")
+            .push(credit);
+        // Only the business owner should retain idle quota after delivery.
+        drop(owner);
+        if let Some(router) = router {
+            tracing::trace!(
+                rpc_session = session.get(),
+                request_seq = sequence.get(),
+                "Manager response routed"
+            );
+            router.route_response(session, sequence, response);
+        } else {
+            shared.fail("received business response without an attached router");
+        }
+        return;
+    }
+    // Shard dispatch retains the reservation until expect_response has run, so
+    // no future route can appear after its owner has retired. Remove the route
+    // without storing a completed early answer that nobody will consume.
+    if let Some(router) = router {
+        router.forget_response(session, sequence);
+    }
+    // The operation owner disappeared. Keep its returned credit and request
+    // context long enough to release any resources created by the late reply.
+    match (pending.kind, response) {
+        (PendingKind::StartPut { object_id }, ManagerResponse::StartPut(reply)) => {
+            let placement = match reply {
+                StartPutResponse::Put { placement }
+                | StartPutResponse::Update { placement, .. } => placement,
+                StartPutResponse::Rejected { .. } => return,
+            };
+            let request = match placement {
+                // An accepted proposal is checked for above, but its slot is
+                // cancelled like a Global one if it gets here regardless.
+                Placement::Global { buffer } | Placement::LocalAccepted { buffer } => {
+                    AbortPutRequest::Allocated {
+                        object_id,
+                        slot_ref: buffer.slot_ref(),
+                        mutation_request_seq: sequence,
+                    }
+                }
+                Placement::Local { .. } => AbortPutRequest::Reserved {
+                    object_id,
+                    mutation_request_seq: sequence,
+                },
+            };
+            shared.cleanup(
+                credit,
+                wire::message::Payload::AbortPutRequest(convert::abort_put_request_to_wire(
+                    &request,
+                )),
+                PendingKind::CleanupAbort,
+            );
+        }
+        (
+            PendingKind::StartGet { acquire_seq_num },
+            ManagerResponse::StartGet(nixl_store_types::internal::StartGetResponse::Acquired {
+                ..
+            }),
+        ) => {
+            let peer_id = shared.lock().binding.expect("registered response").peer_id;
+            let record = CompletionRecord::new(peer_id, acquire_seq_num);
+            shared.cleanup(
+                credit,
+                wire::message::Payload::Completion(convert::completion_notif_to_wire(&[record])),
+                PendingKind::CleanupCompletion,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn decode_response(
+    payload: wire::message::Payload,
+    limits: IdentifierLimits,
+) -> Result<ManagerResponse, convert::WireToDomainError> {
+    use wire::message::Payload as P;
+    Ok(match payload {
+        P::StartPutResponse(reply) => {
+            ManagerResponse::StartPut(convert::start_put_response_from_wire(reply, limits)?)
+        }
+        P::CommitResponse(reply) => {
+            ManagerResponse::Commit(convert::commit_response_from_wire(reply, limits)?)
+        }
+        P::AbortPutResponse(reply) => {
+            ManagerResponse::AbortPut(convert::abort_put_response_from_wire(reply, limits)?)
+        }
+        P::StartGetResponse(reply) => {
+            ManagerResponse::StartGet(convert::start_get_response_from_wire(reply, limits)?)
+        }
+        P::StableMetadataQueryResponse(reply) => ManagerResponse::StableMetadataQuery(
+            convert::stable_metadata_query_response_from_wire(reply, limits)?,
+        ),
+        P::ClearResponse(reply) => {
+            ManagerResponse::Clear(convert::clear_response_from_wire(reply, limits)?)
+        }
+        P::SizeQueryResponse(reply) => {
+            ManagerResponse::SizeQuery(convert::size_query_response_from_wire(reply, limits)?)
+        }
+        _ => {
+            return Err(convert::WireToDomainError::UnexpectedField {
+                field: "manager.response",
+            });
+        }
+    })
+}

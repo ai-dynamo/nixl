@@ -1,0 +1,84 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# NSClient config file, passed with --config. Every top-level key and table is
+# optional and shows its built-in value; `count` and `size` in a staging class
+# and `length` in a Global segment are required. An unknown key is an error.
+# A command-line option overrides its corresponding key. Sizes are
+# bytes or "<n>KiB", "<n>MiB", "<n>GiB"; durations are "<n>s", "<n>ms" or "<n>us";
+# page sizes are "standard", "2MiB" or "1GiB".
+
+# Manager control-plane address (--manager).
+# manager = "127.0.0.1:50051"
+# RPC read-ahead capacity after registration (--read-ahead-bytes, in bytes).
+# rpc_read_ahead_bytes = "32KiB"
+# RPC send batch capacity after registration (--send-batch-bytes, in bytes).
+# rpc_send_batch_bytes = "32KiB"
+# Maximum number of frames in one RPC send batch (--send-batch-frames).
+# rpc_send_batch_frames = 32
+# Maximum number of received RPC frames handled before the RPC worker polls
+# other work (--receive-batch-frames).
+# rpc_receive_batch_frames = 32
+# Socket path that connectors attach to (--socket); no built-in value.
+# socket = "/run/nixl-store/nsclient.sock"
+# How long stopping the listener and the orchestrator may take
+# (--shutdown-grace, in seconds).
+# shutdown_grace = "10s"
+
+# Staging: the region shared with connectors, region 1.
+[staging]
+# Pages that back staging.
+page_size = "standard"
+
+# One table per slot class, laid out one after another; class IDs count from 1.
+# The staging length is the sum of count * size.
+[[staging.classes]]
+# Number of slots of the class.
+count = 16
+# Bytes per slot.
+size = "64KiB"
+
+# One table per Global segment, in segment ID order from 1 (regions from 2).
+# Listing any segment replaces the built-in one; `global_segment = []` has none.
+[[global_segment]]
+# Bytes of the segment's region; also its capacity.
+length = "2MiB"
+# Pages that back the region; a huge-page length is a multiple of the page.
+page_size = "standard"
+# Smallest object the Manager places in the segment.
+min_object = 1
+# Largest object the Manager places in the segment; rounded up to the
+# alignment, it fits in the length.
+max_object = "256KiB"
+# Alignment of objects in the segment, a power of two.
+alignment = 64
+
+[orchestration]
+# Key shards, each one worker task.
+shard_count = 4
+# Connector sessions open at once.
+max_sessions = 64
+# Operations one session may have admitted at once.
+session_admission_limit = 256
+# Operations all sessions together may have admitted.
+process_admission_limit = 4096
+# GET completions that may wait to be sent; above process_admission_limit.
+get_completion_credits = 8192
+# How long an operation may wait for staging; at least transfer_deadline.
+staging_wait_deadline = "60s"
+# How long a transfer may run before it counts as lost.
+transfer_deadline = "30s"
+# How often running transfers are polled.
+transfer_poll_interval = "200us"
+# How long to keep polling without sleeping after progress; "0s" never spins.
+transfer_spin = "10ms"
+# Segment metadata entries the peer cache keeps.
+peer_cache_capacity = 1024
+
+[listener]
+# Time limit of one attachment handshake; not zero.
+handshake_deadline = "5s"
+# Handshakes in progress at once.
+max_handshakes = 64
+# Most completion records for one attachment.
+max_records = 16384

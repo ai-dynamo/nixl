@@ -1,0 +1,213 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+mod common;
+
+use nixl_store_allocator::AllocatorError;
+use nixl_store_nsclient::frontend::OfferedRegions;
+use nixl_store_nsclient::orchestration::{OperationRef, StagingPool};
+use nixl_store_nsclient::{
+    CoreError, NsClientRuntime, PageSize, SegmentRegistrationFailurePolicy, SharedMemory,
+};
+use nixl_store_types::internal::{
+    AllocationAuthority, IpcOperationId, IpcRegionKind, IpcSessionId, SegmentId,
+};
+use nixl_sys::MemoryRegion;
+
+#[test]
+fn global_startup_builds_standalone_registrations_and_manager_snapshot_when_available() {
+    let config = common::global_only_config();
+    if !common::nixl_available() {
+        assert!(matches!(
+            NsClientRuntime::start(config, "nixl-unavailable"),
+            Err(CoreError::NixlUnavailable)
+        ));
+        return;
+    }
+
+    let core = NsClientRuntime::start(config, "global-startup").unwrap();
+    assert_eq!(core.config().total_memory_bytes(), 3072);
+    assert_eq!(core.registration_count(), 2);
+    assert_eq!(core.staging().memory().size(), 1024);
+    let pool = StagingPool::for_core(&core);
+    assert_eq!(pool.maximum_length(), 128);
+    assert_eq!(core.global_segments().count(), 1);
+    let request = core.manager_registration().unwrap();
+    assert_eq!(request.segments().len(), 1);
+    let info = &request.segments()[0];
+    assert!(info.capacity_report().is_none());
+    assert_eq!(info.remote_descriptor().remote_agent(), "global-startup");
+    assert_ne!(info.remote_descriptor().base_address(), 0);
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn offered_staging_matches_the_staging_pool() {
+    if !common::nixl_available() {
+        return;
+    }
+
+    let core = NsClientRuntime::start(common::global_only_config(), "offered-staging").unwrap();
+    let offered = OfferedRegions::staging(&core).unwrap();
+    let [(info, memfd)] = offered.regions() else {
+        panic!("expected exactly the staging region");
+    };
+    assert_eq!(info.kind(), IpcRegionKind::Staging);
+    assert_eq!(info.length(), memfd.length());
+    assert_eq!(info.length(), core.staging().memory().size() as u64);
+
+    let pool = StagingPool::for_core(&core);
+    let operation = OperationRef::new(IpcSessionId::new(1), IpcOperationId::new(1));
+    let buffer = pool.acquire(operation, 10).unwrap().unwrap();
+    let range = buffer.range();
+    assert_eq!(range.region_id(), info.region_id());
+    assert_eq!(range.pool_epoch(), info.pool_epoch());
+    assert!(range.offset() + range.length() <= info.length());
+    pool.release(buffer);
+    core.shutdown().unwrap();
+}
+
+fn local_id(id: u64) -> SegmentId {
+    SegmentId::try_new(id, AllocationAuthority::NsClient).unwrap()
+}
+
+fn global_id(id: u64) -> SegmentId {
+    SegmentId::try_new(id, AllocationAuthority::Manager).unwrap()
+}
+
+fn inode(fd: impl std::os::fd::AsFd) -> u64 {
+    rustix::fs::fstat(fd).unwrap().st_ino
+}
+
+#[test]
+fn mixed_startup_registers_local_global_and_staging() {
+    if !common::nixl_available() {
+        return;
+    }
+
+    let core = NsClientRuntime::start(common::mixed_config(), "mixed-startup").unwrap();
+    assert_eq!(core.registration_count(), 3);
+    assert_eq!(core.local_segments().count(), 1);
+    assert_eq!(core.global_segments().count(), 1);
+    let local = core.local_segment(local_id(10)).unwrap();
+    assert_ne!(
+        inode(local.region().memory().memfd()),
+        inode(core.staging().memory().memfd())
+    );
+
+    let before = core.local_capacity_snapshot(local_id(10)).unwrap();
+    let allocation = core.allocate_local(local_id(10), 60).unwrap();
+    assert_eq!(allocation.region_id(), local.region().config().id());
+    assert!(allocation.offset() + allocation.capacity() <= 1024);
+    core.release_local(allocation).unwrap();
+    assert_eq!(core.local_capacity_snapshot(local_id(10)).unwrap(), before);
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn multiple_local_segments_allocate_independently() {
+    if !common::nixl_available() {
+        return;
+    }
+
+    let core = NsClientRuntime::start(common::multiple_local_config(), "multiple-local").unwrap();
+    let mut held = Vec::new();
+    while let Ok(allocation) = core.allocate_local(local_id(10), 1) {
+        held.push(allocation);
+    }
+    assert_eq!(held.len(), 2);
+    assert_eq!(
+        core.allocate_local(local_id(10), 1),
+        Err(AllocatorError::InsufficientCapacity)
+    );
+    let other = core.allocate_local(local_id(20), 1).unwrap();
+    assert_eq!(
+        other.region_id(),
+        core.local_segment(local_id(20))
+            .unwrap()
+            .region()
+            .config()
+            .id()
+    );
+    core.release_local(other).unwrap();
+    for allocation in held {
+        core.release_local(allocation).unwrap();
+    }
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn local_allocation_rejects_non_local_segments() {
+    if !common::nixl_available() {
+        return;
+    }
+
+    let core = NsClientRuntime::start(common::mixed_config(), "non-local").unwrap();
+    for id in [global_id(20), local_id(99)] {
+        assert_eq!(
+            core.allocate_local(id, 1),
+            Err(AllocatorError::UnknownLocalSegment(id))
+        );
+    }
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn manager_registration_refuses_live_local_segments() {
+    if !common::nixl_available() {
+        return;
+    }
+
+    let core = NsClientRuntime::start(common::mixed_config(), "local-not-advertised").unwrap();
+    assert_eq!(
+        core.manager_registration().unwrap_err(),
+        CoreError::LocalSegmentNotAdvertised(local_id(10))
+    );
+    core.shutdown().unwrap();
+}
+
+/// Whether this host has 2 MiB hugetlb pages, so the huge-page Local
+/// segment of `mixed_config_with_huge_local` would not fail.
+fn huge_pages_available() -> bool {
+    SharedMemory::create_with_page_size(c"probe", 2 << 20, PageSize::Huge2MiB).is_ok()
+}
+
+#[test]
+fn failed_local_segment_is_left_out_and_not_advertised() {
+    let config = common::mixed_config_with_huge_local().with_segment_registration_failure_policy(
+        SegmentRegistrationFailurePolicy::ContinueWithoutFailedSegments,
+    );
+    if !common::nixl_available() || huge_pages_available() {
+        return;
+    }
+
+    let core = NsClientRuntime::start(config, "failed-local").unwrap();
+    assert_eq!(core.local_segments().count(), 0);
+    assert_eq!(core.registration_count(), 2);
+    assert_eq!(core.registration_failures().len(), 1);
+    assert_eq!(core.registration_failures()[0].segment_id(), local_id(10));
+    assert_eq!(
+        core.allocate_local(local_id(10), 1),
+        Err(AllocatorError::UnknownLocalSegment(local_id(10)))
+    );
+    let request = core.manager_registration().unwrap();
+    assert_eq!(request.segments().len(), 1);
+    assert_eq!(request.segments()[0].segment_id(), global_id(20));
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn fail_startup_on_a_local_segment_fails_startup() {
+    // Local 10 and Global 20 register before Local 30 fails, so startup
+    // deregisters both before failing.
+    let config = common::mixed_config_with_huge_last_local()
+        .with_segment_registration_failure_policy(SegmentRegistrationFailurePolicy::FailStartup);
+    if !common::nixl_available() || huge_pages_available() {
+        return;
+    }
+
+    assert!(matches!(
+        NsClientRuntime::start(config, "fail-local"),
+        Err(CoreError::SegmentRegistration { segment_id, .. }) if segment_id == local_id(30)
+    ));
+}
