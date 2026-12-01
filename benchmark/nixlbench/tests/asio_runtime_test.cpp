@@ -22,8 +22,8 @@ const std::string loopback = "127.0.0.1";
 std::uint16_t
 freePort() {
     asio::io_context context;
-    asio::ip::tcp::acceptor acceptor(
-        context, asio::ip::tcp::endpoint(asio::ip::make_address(loopback), 0));
+    asio::ip::tcp::acceptor acceptor(context,
+                                     asio::ip::tcp::endpoint(asio::ip::make_address(loopback), 0));
     return acceptor.local_endpoint().port();
 }
 

@@ -1047,6 +1047,10 @@ xferBenchConfig::loadParams(void) {
     asio_address = NB_ARG(asio_address);
     asio_port = NB_ARG(asio_port);
     asio_recv_timeout = NB_ARG(asio_recv_timeout);
+    // The flag's validator does not see a value that comes from the config file.
+    if (!validateAsioRecvTimeout("asio_recv_timeout", asio_recv_timeout)) {
+        return -1;
+    }
     randomize_location_mode = NB_ARG(randomize_location_mode);
     randomize_location_mode_seed = NB_ARG(randomize_location_mode_seed);
     filepath = NB_ARG(filepath);
