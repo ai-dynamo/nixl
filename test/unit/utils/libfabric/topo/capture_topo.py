@@ -60,7 +60,8 @@ RDMA devices and the same NIC function pairs, every info left is allowlisted, an
 the output holds no removed value (6 or more characters, not part of a kept
 value such as a vendor name), no host name (this host's when capturing, and any
 given with --hostname), no MAC address, instance ID or IPv4 address, and no GUID
-but a synthetic label.
+but a synthetic label, either as written or once character references are decoded.
+--raw must name another file than OUT.xml.
 
 Fixture names shorten the instance type's "xlarge" to "xl", e.g.
 p5en.48xl-topo.xml.
@@ -539,7 +540,13 @@ def sanitize(lines, hostnames):
     stray = {i.get("name") for i in root.iter("info")} - KEEP - set(GUID_INFOS)
     if stray:
         fails.append(f"infos not allowlisted: {', '.join(sorted(map(str, stray)))}")
-    scan = LABEL.sub("", text).replace(ZERO, "")
+    # the checks run on the text as written and on the values as parsed, so a character
+    # reference (&#58;) cannot hide an identifier
+    parsed = "\n".join(
+        [v for e in root.iter() for v in e.attrib.values()]
+        + [t for e in root.iter() for t in (e.text, e.tail) if t and t.strip()]
+    )
+    scan = "\n".join(LABEL.sub("", t).replace(ZERO, "") for t in (text, parsed))
     leaks = sorted(
         v
         for v in removed
@@ -548,13 +555,13 @@ def sanitize(lines, hostnames):
     if leaks:
         fails.append(f"{len(leaks)} removed value(s) still present")
     for host in sorted({h for h in hostnames if h}):
-        if re.search(rf"(?<![\w.-]){re.escape(host)}(?![\w-])", text, re.IGNORECASE):
+        if re.search(rf"(?<![\w.-]){re.escape(host)}(?![\w-])", scan, re.IGNORECASE):
             fails.append(f"host name {host} present")
     checks = {
         "MAC address": r"\b[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}\b",
         "instance ID": r"\bi-[0-9a-f]{8,17}\b",
         "IPv4 address": rf"\b{OCTET}(\.{OCTET}){{3}}\b",
-        "GUID": GUID.pattern,
+        "GUID": "(?i)" + GUID.pattern,
     }
     for what, rx in checks.items():
         if re.search(rx, scan):
@@ -606,6 +613,8 @@ def main():
         help="a host name to remove (repeatable)",
     )
     args = ap.parse_args()
+    if args.raw and os.path.realpath(args.raw) == os.path.realpath(args.out):
+        sys.exit("--raw must name a file other than OUT.xml")
     logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
     hostnames = list(args.hostname)
     if args.sanitize is not None:
