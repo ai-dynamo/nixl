@@ -639,6 +639,7 @@ devices can differ between the initiator and target processes.
 --device_list LIST         # Comma-separated device names, or all (default: all)
 --asio_address IP          # ASIO TCP address used by both two-node instances (default: 127.0.0.1)
 --asio_port PORT           # ASIO TCP port used by both two-node instances (default: 12345)
+--asio_recv_timeout SEC    # Seconds one ASIO instance waits for the other before giving up (default: 15)
 --etcd_endpoints URL       # ETCD server URL when using --runtime_type ETCD
 ```
 
