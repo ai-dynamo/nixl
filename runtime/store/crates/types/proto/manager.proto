@@ -1,0 +1,576 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package nixl.store.manager.v1;
+
+// One request or response. The TCP transport prefixes each
+// encoded Message with its byte length as a four-byte unsigned big-endian integer.
+//
+// Registration envelopes use session_id = 0 and sequence = 0; the session granted
+// by registration is carried in Registered.
+// All other envelopes require a non-zero session_id and sequence.
+//
+// Each endpoint allocates request sequences from its own counter during request
+// submission. The counter starts at one and resets only when session_id changes.
+// Sequences on the wire need not be contiguous or increasing.
+//
+// A response copies its request's session_id and sequence; it does not advance
+// the responding endpoint's counter. Payload type distinguishes requests from
+// responses, so one endpoint may send a request and a response with the same
+// numeric sequence. Every request expects one response.
+//
+// TODO: Implement session resume/rejoin. For now, reconnect is assumed to grant
+// a new session, and requests and responses are not retransmitted.
+message Message {
+  uint64 session_id = 1;
+  uint64 sequence = 2;
+  oneof payload {
+    RegisterRequest register_request = 10;
+    RegisterResponse register_response = 11;
+    StartPutRequest start_put_request = 12;
+    StartPutResponse start_put_response = 13;
+    CommitRequest commit_request = 14;
+    CommitResponse commit_response = 15;
+    StartGetRequest start_get_request = 16;
+    StartGetResponse start_get_response = 17;
+    ClearRequest clear_request = 18;
+    ClearResponse clear_response = 19;
+    SizeQueryRequest size_query_request = 20;
+    SizeQueryResponse size_query_response = 21;
+    CompletionNotif completion = 22;
+    ReadFenceInstalled read_fence_installed = 23;
+    ReadFenceResolved read_fence_resolved = 24;
+    InstallReadFence install_read_fence = 25;
+    ResolveReadFence resolve_read_fence = 26;
+    ReleaseAuthorization release_authorization = 27;
+    StableMetadataQueryRequest stable_metadata_query_request = 28;
+    StableMetadataQueryResponse stable_metadata_query_response = 29;
+    GenericResponse generic_response = 30;
+    WriteFailed write_failed = 31;
+    AbortPutRequest abort_put_request = 32;
+    AbortPutResponse abort_put_response = 33;
+  }
+}
+
+// SUCCESS acknowledges CompletionNotif, WriteFailed, or ReleaseAuthorization
+// after business logic finishes processing the request. OVERLOADED, FAILURE, and
+// DROPPED can answer any session request in place of its normal response.
+// Registration uses RegisterResponse.
+message GenericResponse {
+  GenericResponseCode code = 1;
+  string reason = 2;
+}
+
+enum GenericResponseCode {
+  GENERIC_RESPONSE_CODE_UNSPECIFIED = 0;
+  GENERIC_RESPONSE_CODE_OVERLOADED = 1;
+  GENERIC_RESPONSE_CODE_SUCCESS = 2;
+  GENERIC_RESPONSE_CODE_FAILURE = 3;
+  // The business request was destroyed without its responder being used.
+  GENERIC_RESPONSE_CODE_DROPPED = 4;
+}
+
+message RegisterRequest {
+  uint32 protocol_version = 1;
+  repeated SegmentInfo segments = 2;
+  bytes transport_metadata = 3;
+  // Nonzero incoming-request queue capacity for this connection. The peer limits
+  // outgoing in-flight requests to the minimum of this and its configured limit.
+  uint64 incoming_request_queue_capacity = 4;
+  // Nonempty NSClient RPC instance identity, reused across TCP reconnects.
+  // Temporary format: construction time (Unix nanoseconds), PID, and a configured
+  // suffix (hostname by default), comma-separated. Manager treats it as opaque
+  // and hashes it to select one business request queue.
+  string client_id = 5;
+  // Nonzero maximum encoded Message size this client receives, excluding the
+  // four-byte TCP length prefix. The peer caps sends at the minimum of this
+  // and its configured maximum. The initial RegisterRequest is checked against
+  // the Manager's receive limit before that limit is known to the client.
+  uint32 max_frame_bytes = 6;
+}
+
+message SegmentInfo {
+  uint64 segment_id = 1;
+  uint64 region_id = 2;
+  uint64 pool_epoch = 3;
+  MemoryType memory_type = 4;
+  AllocationAuthority allocation_authority = 5;
+  AllocationConstraints allocation_constraints = 6;
+  uint64 total_capacity_bytes = 7;
+  // Required iff allocation_authority is ALLOCATION_AUTHORITY_NSCLIENT.
+  // Must be absent when allocation_authority is ALLOCATION_AUTHORITY_MANAGER.
+  CapacityReport capacity_report = 8;
+  bytes transport_metadata = 9;
+  uint64 base_address = 10;
+  uint64 device_id = 11;
+  string remote_agent = 12;
+}
+
+message AllocationConstraints {
+  uint64 minimum_object_size_bytes = 1;
+  uint64 maximum_object_size_bytes = 2;
+  uint64 alignment_bytes = 3;
+}
+
+message CapacityReport {
+  uint64 report_seq = 1;
+  repeated SizeClassCapacity by_size_class = 2;
+  optional uint64 largest_allocatable_extent_bytes = 3;
+}
+
+message SizeClassCapacity {
+  uint64 slot_size_bytes = 1;
+  uint64 total_count = 2;
+  uint64 free_count = 3;
+  uint64 free_capacity_bytes = 4;
+}
+
+message RegisterResponse {
+  uint32 protocol_version = 1;
+  oneof outcome {
+    Registered registered = 2;
+    ReRegisterPool re_register_pool = 3;
+    RegisterRejected rejected = 4;
+  }
+  // The Manager's per-client incoming-request queue capacity, not its shared
+  // queue capacity. Must be nonzero for Registered. The peer limits outgoing
+  // in-flight requests to the minimum of this and its configured limit.
+  uint64 incoming_request_queue_capacity = 5;
+  // Maximum encoded Message size the Manager receives, excluding the four-byte
+  // TCP length prefix. Must be nonzero for Registered. The peer caps sends at
+  // the minimum of this and its configured maximum.
+  uint32 max_frame_bytes = 6;
+}
+
+message Registered {
+  uint64 peer_id = 1;
+  uint64 session_id = 2;
+}
+
+// TODO: Implement pool re-registration in the NSClient RPC runtime.
+message ReRegisterPool {
+  repeated MinimumNextEpoch minimum_next_epochs = 1;
+}
+
+message MinimumNextEpoch {
+  uint64 segment_id = 1;
+  uint64 minimum_next_epoch = 2;
+}
+
+message RegisterRejected {
+  RegisterRejectionCode code = 1;
+  string reason = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Shared identifiers
+// ---------------------------------------------------------------------------
+
+message ObjectId {
+  bytes namespace = 1;
+  bytes key = 2;
+}
+
+// Caller-visible segment ID (63 bits) plus the allocation authority that the
+// domain type packs into the top bit.
+message SegmentId {
+  uint64 id = 1;
+  AllocationAuthority allocation_authority = 2;
+}
+
+message SlotRef {
+  uint64 peer_id = 1;
+  uint64 slot_index = 2;
+  uint64 pool_epoch = 3;
+  uint64 slot_generation = 4;
+}
+
+// Slot-backed buffer used as a NIXL transfer endpoint.
+message SlotBufferRef {
+  SlotRef slot_ref = 1;
+  SegmentId segment_id = 2;
+  uint64 offset = 3;
+  uint64 length = 4;
+}
+
+// ---------------------------------------------------------------------------
+// PUT
+// ---------------------------------------------------------------------------
+
+message StartPutRequest {
+  ObjectId object_id = 1;
+  uint64 value_length = 2;
+  // Piggybacked Local Segment capacity.
+  CapacityReport capacity_report = 3;
+  PutRequestKind request_kind = 4;
+  // Delegated Local allocation: a slot that the requester allocated in one of
+  // its own Local segments and proposes for the value. The Manager answers with
+  // `local_accepted`, echoing it, or with an ordinary Global placement, which
+  // refuses it.
+  optional SlotBufferRef local_proposal = 5;
+}
+
+message StartPutResponse {
+  oneof outcome {
+    PutPlacement put = 1;
+    UpdatePlacement update = 2;
+    StartPutRejected rejected = 3;
+  }
+}
+
+// Used by Put and by an Upsert that resolved against an absent key.
+message PutPlacement {
+  oneof placement {
+    // A Local segment of the requester's in which the requester allocates the
+    // slot, granted by the Manager without a slot. Not sent by the current
+    // Manager.
+    SegmentId local_segment = 1;
+    SlotBufferRef global_buffer = 2;
+    // Delegated Local allocation: the requester's `local_proposal`, echoed
+    // exactly; the Manager accepted it.
+    SlotBufferRef local_accepted = 3;
+  }
+}
+
+// Used only by an Upsert that resolved against a readable key.
+message UpdatePlacement {
+  // Required. Commit must echo this exact version.
+  SlotRef base_version = 1;
+  oneof placement {
+    // As in PutPlacement.
+    SegmentId local_segment = 2;
+    SlotBufferRef global_buffer = 3;
+    // Delegated Local allocation, as in PutPlacement.
+    SlotBufferRef local_accepted = 4;
+  }
+}
+
+message StartPutRejected {
+  StartPutRejectionCode code = 1;
+}
+
+message CommitRequest {
+  ObjectId object_id = 1;
+  SlotRef slot_ref = 2;
+  // Sequence of the StartPutRequest that admitted the mutation. Required and
+  // non-zero; independent of this CommitRequest's envelope sequence.
+  uint64 mutation_request_seq = 3;
+  // Required only when an Upsert resolved to UPDATE.
+  optional SlotRef base_version = 4;
+}
+
+message CommitResponse {
+  oneof outcome {
+    Committed committed = 1;
+    Cancelled cancelled = 2;
+    CommitRejected rejected = 3;
+  }
+}
+
+message Committed {
+  // Present only when the commit published a Local slot.
+  LocalPublish publish = 1;
+}
+
+message LocalPublish {
+  ObjectId object_id = 1;
+  SlotRef slot_ref = 2;
+  uint64 value_length = 3;
+}
+
+message Cancelled {}
+
+message CommitRejected {
+  CommitRejectionCode code = 1;
+}
+
+// NSClient to Manager: cancel an unpublished Put or Upsert placement.
+message AbortPutRequest {
+  ObjectId object_id = 1;
+  // Absent for an unallocated reservation; present for an allocated placement.
+  optional SlotRef slot_ref = 2;
+  // Sequence of the StartPut that admitted the mutation. Required and non-zero.
+  // The abort envelope has its own sequence; its response repeats that sequence.
+  uint64 mutation_request_seq = 3;
+}
+
+message AbortPutResponse {
+  oneof outcome {
+    Aborted aborted = 1;
+    AbortPutRejected rejected = 2;
+  }
+}
+
+message Aborted {}
+
+message AbortPutRejected {
+  AbortPutRejectionCode code = 1;
+}
+
+// NSClient to Manager: a write failed. Business logic acknowledges processing
+// with GenericResponse.
+message WriteFailed {
+  SlotRef slot_ref = 1;
+  WriteFailureReason reason = 2;
+}
+
+enum WriteFailureReason {
+  WRITE_FAILURE_REASON_UNSPECIFIED = 0;
+  WRITE_FAILURE_REASON_REMOTE_DISCONNECTED = 1;
+  WRITE_FAILURE_REASON_BACKEND_FAILURE = 2;
+  WRITE_FAILURE_REASON_COMPLETION_LOST = 3;
+}
+
+// ---------------------------------------------------------------------------
+// GET
+// ---------------------------------------------------------------------------
+
+message StartGetRequest {
+  ObjectId object_id = 1;
+  uint64 acquire_seq_num = 2;
+  // Destination capacity in bytes. Zero is a valid capacity.
+  uint64 destination_capacity = 3;
+}
+
+message StartGetResponse {
+  oneof outcome {
+    SlotBufferRef acquired = 1;
+    StartGetRejectionCode rejected = 2;
+    // Required value length in bytes; no reader reference was acquired.
+    uint64 buffer_too_small = 3;
+  }
+}
+
+// NSClient to Manager: coalesced batch of completed GET acquisitions.
+// Business logic acknowledges processing with GenericResponse.
+message CompletionNotif {
+  repeated CompletionRecord completions = 1;
+}
+
+message CompletionRecord {
+  uint64 peer_id = 1;
+  uint64 acquire_seq_num = 2;
+}
+
+// ---------------------------------------------------------------------------
+// CLEAR
+// ---------------------------------------------------------------------------
+
+message ClearRequest {
+  ObjectId object_id = 1;
+}
+
+message ClearResponse {
+  oneof outcome {
+    ClearCompleted completed = 1;
+    InvalidateLocally invalidate_locally = 2;
+    ClearRejected rejected = 3;
+  }
+}
+
+message ClearCompleted {}
+
+// The requester owns the Local slot and must invalidate it itself.
+message InvalidateLocally {
+  ObjectId object_id = 1;
+  SlotRef slot_ref = 2;
+}
+
+message ClearRejected {
+  ClearRejectionCode code = 1;
+}
+
+// Identity of the client request that owns a read fence.
+message FenceOwner {
+  uint64 peer_id = 1;
+  uint64 session_id = 2;
+  uint64 request_seq = 3;
+}
+
+// Manager to slot owner: replace the published Local binding with a fence.
+message InstallReadFence {
+  FenceOwner fence_owner = 1;
+  ObjectId object_id = 2;
+  SlotRef old_slot_ref = 3;
+}
+
+// Slot owner to Manager: the read fence is installed.
+message ReadFenceInstalled {
+  FenceOwner fence_owner = 1;
+  ObjectId object_id = 2;
+  SlotRef old_slot_ref = 3;
+}
+
+// Manager to slot owner: resolve a previously installed read fence.
+message ResolveReadFence {
+  FenceOwner fence_owner = 1;
+  ObjectId object_id = 2;
+  oneof resolution {
+    // A pre-swap operation aborted; restore the old Local binding.
+    RestoreOldBinding restore_old = 3;
+    // A clear removed the binding; leave the key absent.
+    RemoveOldBinding remove_old = 4;
+    // A same-owner update replaced the binding.
+    SlotRef replace_with = 5;
+  }
+}
+
+message RestoreOldBinding {}
+
+message RemoveOldBinding {}
+
+// Slot owner to Manager: the identified read fence has been resolved.
+message ReadFenceResolved {
+  FenceOwner fence_owner = 1;
+  ObjectId object_id = 2;
+}
+
+// Manager to slot owner: the slot may be released. Business logic acknowledges
+// processing with GenericResponse.
+message ReleaseAuthorization {
+  SlotRef slot_ref = 1;
+}
+
+// ---------------------------------------------------------------------------
+// SIZE QUERY
+// ---------------------------------------------------------------------------
+
+message SizeQueryRequest {
+  ObjectId object_id = 1;
+}
+
+message SizeQueryResponse {
+  oneof outcome {
+    ObjectSize size = 1;
+    SizeQueryRejected rejected = 2;
+  }
+}
+
+message ObjectSize {
+  // Committed value length, not the rounded slot capacity.
+  uint64 value_length = 1;
+}
+
+message SizeQueryRejected {
+  SizeQueryRejectionCode code = 1;
+}
+
+// ---------------------------------------------------------------------------
+// STABLE METADATA QUERY
+// ---------------------------------------------------------------------------
+
+message StableMetadataQueryRequest {
+  uint64 peer_id = 1;
+  SegmentId segment_id = 2;
+}
+
+message StableMetadataQueryResponse {
+  oneof outcome {
+    StableSegmentMetadata metadata = 1;
+    StableMetadataQueryRejected rejected = 2;
+  }
+}
+
+// Transfer metadata of one registered segment, valid only for pool_epoch.
+message StableSegmentMetadata {
+  uint64 pool_epoch = 1;
+  uint64 base_address = 2;
+  uint64 device_id = 3;
+  MemoryType memory_type = 4;
+  string remote_agent = 5;
+  // The segment's own NIXL metadata. It holds no connection information.
+  bytes transport_metadata = 6;
+  // The owning peer's agent-wide NIXL metadata from its RegisterRequest,
+  // holding its connection information. Load it before transport_metadata.
+  bytes connection_metadata = 7;
+}
+
+message StableMetadataQueryRejected {
+  StableMetadataQueryRejectionCode code = 1;
+}
+
+enum MemoryType {
+  MEMORY_TYPE_UNSPECIFIED = 0;
+  MEMORY_TYPE_CPU_DRAM = 1;
+}
+
+enum AllocationAuthority {
+  ALLOCATION_AUTHORITY_UNSPECIFIED = 0;
+  ALLOCATION_AUTHORITY_NSCLIENT = 1;
+  ALLOCATION_AUTHORITY_MANAGER = 2;
+}
+
+enum RegisterRejectionCode {
+  REGISTER_REJECTION_CODE_UNSPECIFIED = 0;
+  REGISTER_REJECTION_CODE_PROTOCOL_VIOLATION = 1;
+  REGISTER_REJECTION_CODE_UNSUPPORTED_PROTOCOL_VERSION = 2;
+  REGISTER_REJECTION_CODE_SESSION_EXPIRED = 3;
+  REGISTER_REJECTION_CODE_INVALID_REQUEST = 4;
+  REGISTER_REJECTION_CODE_REGISTRATION_FAILED = 5;
+  REGISTER_REJECTION_CODE_INTERNAL = 6;
+}
+
+enum StartPutRejectionCode {
+  START_PUT_REJECTION_CODE_UNSPECIFIED = 0;
+  START_PUT_REJECTION_CODE_KEY_ALREADY_BOUND = 1;
+  START_PUT_REJECTION_CODE_INVALID_VALUE_SIZE = 2;
+  START_PUT_REJECTION_CODE_NO_ELIGIBLE_SEGMENT = 3;
+  START_PUT_REJECTION_CODE_INSUFFICIENT_CAPACITY = 4;
+  START_PUT_REJECTION_CODE_SESSION_EXPIRED = 5;
+  START_PUT_REJECTION_CODE_INTERNAL = 6;
+  START_PUT_REJECTION_CODE_MUTATION_CONTENTION = 7;
+  START_PUT_REJECTION_CODE_RETAINED_GENERATION_LIMIT = 8;
+}
+
+enum CommitRejectionCode {
+  COMMIT_REJECTION_CODE_UNSPECIFIED = 0;
+  COMMIT_REJECTION_CODE_STALE_REFERENCE = 1;
+  COMMIT_REJECTION_CODE_SESSION_EXPIRED = 2;
+  COMMIT_REJECTION_CODE_INTERNAL = 3;
+  COMMIT_REJECTION_CODE_BASE_VERSION_MISMATCH = 4;
+}
+
+enum AbortPutRejectionCode {
+  ABORT_PUT_REJECTION_CODE_UNSPECIFIED = 0;
+  ABORT_PUT_REJECTION_CODE_NOT_FOUND = 1;
+  ABORT_PUT_REJECTION_CODE_SESSION_EXPIRED = 2;
+  ABORT_PUT_REJECTION_CODE_INTERNAL = 3;
+}
+
+enum PutRequestKind {
+  PUT_REQUEST_KIND_UNSPECIFIED = 0;
+  PUT_REQUEST_KIND_PUT = 1;
+  PUT_REQUEST_KIND_UPSERT = 2;
+}
+
+enum StartGetRejectionCode {
+  START_GET_REJECTION_CODE_UNSPECIFIED = 0;
+  START_GET_REJECTION_CODE_MISSING_KEY = 1;
+  START_GET_REJECTION_CODE_STALE_REFERENCE = 2;
+  START_GET_REJECTION_CODE_SESSION_EXPIRED = 3;
+  START_GET_REJECTION_CODE_INTERNAL = 4;
+}
+
+enum ClearRejectionCode {
+  CLEAR_REJECTION_CODE_UNSPECIFIED = 0;
+  CLEAR_REJECTION_CODE_MISSING_KEY = 1;
+  CLEAR_REJECTION_CODE_SESSION_EXPIRED = 2;
+  CLEAR_REJECTION_CODE_INTERNAL = 3;
+  CLEAR_REJECTION_CODE_ALREADY_CLEARING = 4;
+}
+
+enum SizeQueryRejectionCode {
+  SIZE_QUERY_REJECTION_CODE_UNSPECIFIED = 0;
+  SIZE_QUERY_REJECTION_CODE_MISSING_KEY = 1;
+  SIZE_QUERY_REJECTION_CODE_SESSION_EXPIRED = 2;
+  SIZE_QUERY_REJECTION_CODE_INTERNAL = 3;
+}
+
+enum StableMetadataQueryRejectionCode {
+  STABLE_METADATA_QUERY_REJECTION_CODE_UNSPECIFIED = 0;
+  STABLE_METADATA_QUERY_REJECTION_CODE_UNKNOWN_SEGMENT = 1;
+  STABLE_METADATA_QUERY_REJECTION_CODE_SESSION_EXPIRED = 2;
+  STABLE_METADATA_QUERY_REJECTION_CODE_INTERNAL = 3;
+}
