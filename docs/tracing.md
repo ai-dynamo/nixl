@@ -364,8 +364,9 @@ carries no context.
 From Python, `initialize_xfer`, `make_prepped_xfer`, `transfer` and `send_notif` take it
 as `trace_context`, a `traceparent` string or the record as bytes; from Rust,
 `OptArgs::set_trace_context` sets it for any of the four calls. A post whose options
-carry only a context or baggage keeps the request's notification; any other options
-replace it, with the one they carry or with none, for that post and every later one.
+carry only a context or baggage keeps the request's notification, as any options do that
+carry no notification of their own; one they carry replaces it, for that post and every
+later one.
 
 ### An application's baggage
 

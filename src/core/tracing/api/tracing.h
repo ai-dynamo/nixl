@@ -272,12 +272,6 @@ suppliedBaggage(const nixl_opt_args_t *extra_params) noexcept {
     return (extra_params != nullptr) ? extra_params->traceBaggage : noSuppliedBaggage;
 }
 
-[[nodiscard]] inline bool
-carriesOnlyTraceOptions(const nixl_opt_args_t &extra_params) noexcept {
-    return !extra_params.notif && !extra_params.hasNotif && extra_params.customParam.empty() &&
-        (!extra_params.traceContext.empty() || !extra_params.traceBaggage.empty());
-}
-
 } // namespace nixl::trace
 
 /*

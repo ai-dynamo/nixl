@@ -34,12 +34,21 @@
 #include "config.h"
 #include "serdes/serdes.h"
 
+bool
+isFailoverErrHandlingMode(ucp_err_handling_mode_t mode) noexcept {
+#ifdef HAVE_UCX_ERR_HANDLING_FAILOVER
+    return mode == UCP_ERR_HANDLING_MODE_FAILOVER;
+#else
+    return false;
+#endif
+}
+
 [[nodiscard]] nixl_b_params_t
 get_ucx_backend_common_options() {
     nixl_b_params_t params = {{"ucx_devices", ""}, {"num_workers", "1"}};
 
     params.emplace(nixl_ucx_err_handling_param_name,
-                   ucx_err_mode_to_string(UCP_ERR_HANDLING_MODE_PEER));
+                   ucx_err_mode_to_string(nixl_ucx_default_err_handling_mode));
     params.emplace(nixl_ucx_vram_memtype_hint_param_name,
                    ucx_vram_memtype_hint_to_string(nixl_ucx_vram_memtype_hint_t::AUTO));
     return params;
@@ -55,6 +64,9 @@ template<typename E> struct EnumName {
 constexpr auto ucx_err_handling_mode_names = std::to_array<EnumName<ucp_err_handling_mode_t>>({
     {UCP_ERR_HANDLING_MODE_NONE, "none"},
     {UCP_ERR_HANDLING_MODE_PEER, "peer"},
+#ifdef HAVE_UCX_ERR_HANDLING_FAILOVER
+    {UCP_ERR_HANDLING_MODE_FAILOVER, "failover"},
+#endif
 });
 
 constexpr auto ucx_vram_memtype_hint_names = std::to_array<EnumName<nixl_ucx_vram_memtype_hint_t>>({
@@ -210,7 +222,7 @@ nixlUcxEp::disconnect() {
 }
 
 nixlUcxEp::nixlUcxEp(ucp_worker_h worker, void *addr, ucp_err_handling_mode_t err_handling_mode)
-    : closeFlags_(err_handling_mode == UCP_ERR_HANDLING_MODE_PEER ? UCP_EP_CLOSE_FLAG_FORCE : 0) {
+    : closeFlags_(err_handling_mode != UCP_ERR_HANDLING_MODE_NONE ? UCP_EP_CLOSE_FLAG_FORCE : 0) {
     ucp_ep_params_t ep_params;
 
     ep_params.field_mask = UCP_EP_PARAM_FIELD_REMOTE_ADDRESS | UCP_EP_PARAM_FIELD_ERR_HANDLING_MODE;
@@ -303,6 +315,72 @@ nixlUcxEp::sendAm(nixl::ucx::am_cb_op_t msg_id,
  * Data transfer
  * =========================================== */
 
+namespace {
+
+[[nodiscard]] nixl_status_t
+completeRequest(const ucs_status_ptr_t request,
+                nixlUcxReq &req,
+                ucs_status_t *failure = nullptr) noexcept {
+    if (UCS_PTR_IS_PTR(request)) {
+        req = static_cast<nixlUcxReq>(request);
+        return NIXL_IN_PROG;
+    }
+
+    return UCS_PTR_IS_ERR(request) ? failedImmediately(UCS_PTR_STATUS(request), failure) :
+                                     NIXL_SUCCESS;
+}
+
+[[nodiscard]] ucp_request_param_t
+makeContigParam(const ucp_mem_h memh) noexcept {
+    return {
+        .op_attr_mask = UCP_OP_ATTR_FIELD_MEMH | UCP_OP_ATTR_FLAG_MULTI_SEND,
+        .memh = memh,
+    };
+}
+
+#ifdef HAVE_UCX_SGL_API
+[[nodiscard]] ucp_request_param_t
+makeSglParam(const ucp_dt_remote_sgl_t &remote, const size_t count) noexcept {
+    return {
+        .op_attr_mask = UCP_OP_ATTR_FIELD_DATATYPE | UCP_OP_ATTR_FIELD_REMOTE_DATATYPE |
+            UCP_OP_ATTR_FIELD_REMOTE | UCP_OP_ATTR_FIELD_REMOTE_COUNT,
+        .datatype = ucp_dt_make_sgl(),
+        .remote_datatype = ucp_dt_make_sgl(),
+        .remote = &remote,
+        .remote_count = count,
+    };
+}
+#endif
+
+} // namespace
+
+template<nixl_xfer_op_t Op>
+nixl_status_t
+nixlUcxEp::post(const void *buffer,
+                const size_t count,
+                const uint64_t raddr,
+                const ucp_rkey_h rkey,
+                const ucp_request_param_t &param,
+                nixlUcxReq &req,
+                ucs_status_t *failure) {
+    req = nullptr;
+
+    const nixl_status_t status = checkTxState();
+    if (status != NIXL_SUCCESS) [[unlikely]] {
+        return refused(status, failure);
+    }
+
+    if constexpr (Op == NIXL_READ) {
+        // ucp_get_nbx() takes a non-const buffer pointer, but never modifies an SGL descriptor.
+        return completeRequest(
+            ucp_get_nbx(eph_, const_cast<void *>(buffer), count, raddr, rkey, &param),
+            req,
+            failure);
+    } else {
+        return completeRequest(ucp_put_nbx(eph_, buffer, count, raddr, rkey, &param), req, failure);
+    }
+}
+
 nixl_status_t
 nixlUcxEp::read(uint64_t raddr,
                 const nixl::ucx::rkey &rkey,
@@ -311,23 +389,7 @@ nixlUcxEp::read(uint64_t raddr,
                 size_t size,
                 nixlUcxReq &req,
                 ucs_status_t *failure) {
-    nixl_status_t status = checkTxState();
-    if (status != NIXL_SUCCESS) [[unlikely]] {
-        return refused(status, failure);
-    }
-
-    ucp_request_param_t param;
-    param.op_attr_mask = UCP_OP_ATTR_FIELD_MEMH | UCP_OP_ATTR_FLAG_MULTI_SEND;
-    param.memh = mem.memh;
-
-    const ucs_status_ptr_t request = ucp_get_nbx(eph_, laddr, size, raddr, rkey.get(), &param);
-    if (UCS_PTR_IS_PTR(request)) {
-        req = static_cast<nixlUcxReq>(request);
-        return NIXL_IN_PROG;
-    }
-
-    return UCS_PTR_IS_ERR(request) ? failedImmediately(UCS_PTR_STATUS(request), failure) :
-                                     NIXL_SUCCESS;
+    return post<NIXL_READ>(laddr, size, raddr, rkey.get(), makeContigParam(mem.memh), req, failure);
 }
 
 nixl_status_t
@@ -338,23 +400,8 @@ nixlUcxEp::write(void *laddr,
                  size_t size,
                  nixlUcxReq &req,
                  ucs_status_t *failure) {
-    nixl_status_t status = checkTxState();
-    if (status != NIXL_SUCCESS) [[unlikely]] {
-        return refused(status, failure);
-    }
-
-    ucp_request_param_t param;
-    param.op_attr_mask = UCP_OP_ATTR_FIELD_MEMH | UCP_OP_ATTR_FLAG_MULTI_SEND;
-    param.memh = mem.memh;
-
-    const ucs_status_ptr_t request = ucp_put_nbx(eph_, laddr, size, raddr, rkey.get(), &param);
-    if (UCS_PTR_IS_PTR(request)) {
-        req = static_cast<nixlUcxReq>(request);
-        return NIXL_IN_PROG;
-    }
-
-    return UCS_PTR_IS_ERR(request) ? failedImmediately(UCS_PTR_STATUS(request), failure) :
-                                     NIXL_SUCCESS;
+    return post<NIXL_WRITE>(
+        laddr, size, raddr, rkey.get(), makeContigParam(mem.memh), req, failure);
 }
 
 nixl_status_t
@@ -372,14 +419,8 @@ nixlUcxEp::atomicAdd(uint64_t value,
         .datatype = ucp_dt_make_contig(sizeof(uint64_t)),
     };
 
-    const ucs_status_ptr_t request =
-        ucp_atomic_op_nbx(eph_, UCP_ATOMIC_OP_ADD, &value, 1, raddr, rkey.get(), &param);
-    if (UCS_PTR_IS_PTR(request)) {
-        req = static_cast<nixlUcxReq>(request);
-        return NIXL_IN_PROG;
-    }
-
-    return nixl::ucx::ucsToNixlStatus(UCS_PTR_STATUS(request));
+    return completeRequest(
+        ucp_atomic_op_nbx(eph_, UCP_ATOMIC_OP_ADD, &value, 1, raddr, rkey.get(), &param), req);
 }
 
 nixl_status_t
@@ -416,7 +457,6 @@ nixlUcxEp::flushEp(nixlUcxReq &req,
                    void *user_data,
                    ucs_status_t *failure) const noexcept {
     ucp_request_param_t param;
-    ucs_status_ptr_t request;
 
     param.op_attr_mask = 0;
     if (cb != nullptr) {
@@ -424,48 +464,39 @@ nixlUcxEp::flushEp(nixlUcxReq &req,
         param.cb.send = cb;
         param.user_data = user_data;
     }
-    request = ucp_ep_flush_nbx(eph_, &param);
 
-    if (UCS_PTR_IS_PTR(request)) {
-        req = static_cast<nixlUcxReq>(request);
-        return NIXL_IN_PROG;
-    }
-
-    return UCS_PTR_IS_ERR(request) ? failedImmediately(UCS_PTR_STATUS(request), failure) :
-                                     NIXL_SUCCESS;
+    return completeRequest(ucp_ep_flush_nbx(eph_, &param), req, failure);
 }
 
 #ifdef HAVE_UCX_SGL_API
 nixl_status_t
-nixlUcxEp::postSgl(const ucp_dt_local_sgl_t &local,
+nixlUcxEp::readSgl(const ucp_dt_local_sgl_t &local,
                    const ucp_dt_remote_sgl_t &remote,
-                   size_t count,
+                   const size_t count,
                    nixlUcxReq &req,
                    ucs_status_t *failure) {
-    const nixl_status_t status = checkTxState();
-    if (status != NIXL_SUCCESS) {
-        return refused(status, failure);
-    }
+    return post<NIXL_READ>(&local,
+                           count,
+                           UCP_REMOTE_ADDR_INVALID,
+                           UCP_RKEY_INVALID,
+                           makeSglParam(remote, count),
+                           req,
+                           failure);
+}
 
-    const ucp_request_param_t param = {
-        .op_attr_mask = UCP_OP_ATTR_FIELD_DATATYPE | UCP_OP_ATTR_FIELD_REMOTE_DATATYPE |
-            UCP_OP_ATTR_FIELD_REMOTE | UCP_OP_ATTR_FIELD_REMOTE_COUNT,
-        .datatype = ucp_dt_make_sgl(),
-        .remote_datatype = ucp_dt_make_sgl(),
-        .remote = &remote,
-        .remote_count = count,
-    };
-
-    const ucs_status_ptr_t request =
-        ucp_put_nbx(eph_, &local, count, UCP_REMOTE_ADDR_INVALID, UCP_RKEY_INVALID, &param);
-    if (UCS_PTR_IS_PTR(request)) {
-        req = static_cast<nixlUcxReq>(request);
-        return NIXL_IN_PROG;
-    }
-
-    req = nullptr;
-    return UCS_PTR_IS_ERR(request) ? failedImmediately(UCS_PTR_STATUS(request), failure) :
-                                     NIXL_SUCCESS;
+nixl_status_t
+nixlUcxEp::writeSgl(const ucp_dt_local_sgl_t &local,
+                    const ucp_dt_remote_sgl_t &remote,
+                    const size_t count,
+                    nixlUcxReq &req,
+                    ucs_status_t *failure) {
+    return post<NIXL_WRITE>(&local,
+                            count,
+                            UCP_REMOTE_ADDR_INVALID,
+                            UCP_RKEY_INVALID,
+                            makeSglParam(remote, count),
+                            req,
+                            failure);
 }
 #endif
 
@@ -564,6 +595,9 @@ ucx_policy_to_mem_type(const nixl_ucx_vram_memtype_hint_t policy) {
 
 } // namespace
 
+/**
+ * @brief Create the UCX context and apply NIXL transport settings
+ */
 nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
                                bool prog_thread,
                                unsigned long num_workers,
@@ -571,7 +605,8 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
                                size_t num_device_channels,
                                const std::string &engine_config,
                                const std::string &name,
-                               nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy)
+                               nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy,
+                               ucp_err_handling_mode_t err_handling_mode)
     : mtType_(makeMtType(prog_thread, sync_mode)),
       ucpVersion_(makeUcpVersion()),
       name_(name),
@@ -639,6 +674,11 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
         if (ucpVersion_ >= UCP_VERSION(1, 19)) {
             config.modify("MAX_COMPONENT_MDS", "32");
         }
+    }
+
+    /* UCX_FAILOVER_MODE=token requires UCX_IB_INDIRECT_ATOMIC=n. */
+    if (isFailoverErrHandlingMode(err_handling_mode)) {
+        config.modify("IB_INDIRECT_ATOMIC", "n");
     }
 
     std::string elem;

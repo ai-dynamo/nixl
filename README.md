@@ -32,6 +32,8 @@ NVIDIA Inference Xfer Library (NIXL) is targeted for accelerating point to point
 
 * [Use cases](https://github.com/ai-dynamo/nixl/blob/main/docs/uses.md) - NIXL usage examples and integrations (`docs/uses.md`)
 
+* [AI agent skills](https://github.com/ai-dynamo/nixl/tree/main/skills) - Agent guidance for NIXL docs and installation (`skills/`)
+
 ## Supported Platforms
 NIXL is supported on a Linux environment only. It is tested on Ubuntu (22.04/24.04) and Fedora. macOS and Windows are not currently supported; use a Linux host or container/VM.
 
@@ -65,14 +67,14 @@ NIXL requires a C++20 compatible compiler (GCC >= 11 or Clang >= 14).
 
 ### UCX
 
-NIXL was tested with UCX version 1.23.x.
+NIXL builds use UCX version 1.24.x by default.
 
 [GDRCopy](https://github.com/NVIDIA/gdrcopy) is available on Github and is necessary for maximum performance, but UCX and NIXL will work without it.
 
 ```
 git clone https://github.com/openucx/ucx.git
 cd ucx
-git checkout v1.23.x
+git checkout v1.24.x
 ./autogen.sh
 ./contrib/configure-release-mt       \
     --enable-shared                    \
