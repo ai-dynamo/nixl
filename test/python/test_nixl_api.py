@@ -938,3 +938,65 @@ def test_leaked_xfer_handle_is_queued_on_the_agent(one_empty_agent, monkeypatch)
         # 0xDEAD is not a real request, so the agent's destructor must not
         # hand it to the native release once the real agent is back.
         one_empty_agent._leaked_xfer_handles.clear()
+
+
+def _wait_for_notif(agent, sender_name, expected):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        notifs = agent.get_new_notifs()
+        if sender_name in notifs:
+            assert notifs[sender_name] == [expected]
+            return
+        time.sleep(0.005)
+    raise AssertionError(f"Timed out waiting for notification {expected!r}")
+
+
+@pytest.mark.parametrize("op", ["READ", "WRITE"])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("mode", ["all_zero", "zero_first", "zero_last"])
+def test_zero_length_tensor_transfer(backend_name, op, device, mode):
+    if backend_name != "UCX":
+        pytest.skip("Zero-length tensor transfer test targets UCX")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA device not available")
+
+    agent = nixl_agent(str(uuid.uuid4()), nixl_agent_config(True, False))
+    zero_local = torch.zeros(0, dtype=torch.float32, device=device)
+    zero_remote = torch.zeros(0, dtype=torch.float32, device=device)
+    if mode == "all_zero":
+        local_tensors, remote_tensors = [zero_local], [zero_remote]
+    else:
+        src = torch.arange(16, dtype=torch.float32, device=device)
+        dst = torch.zeros(16, dtype=torch.float32, device=device)
+        if device == "cuda":
+            torch.cuda.synchronize()
+        local_data, remote_data = (src, dst) if op == "WRITE" else (dst, src)
+        local_tensors = (
+            [zero_local, local_data]
+            if mode == "zero_first"
+            else [local_data, zero_local]
+        )
+        remote_tensors = (
+            [zero_remote, remote_data]
+            if mode == "zero_first"
+            else [remote_data, zero_remote]
+        )
+
+    local_reg = agent.register_memory(local_tensors)
+    remote_reg = agent.register_memory(remote_tensors)
+    local = agent.prep_xfer_dlist("", agent.get_xfer_descs(local_tensors))
+    remote = agent.prep_xfer_dlist(agent.name, agent.get_xfer_descs(remote_tensors))
+    indices = list(range(len(local_tensors)))
+    handle = agent.make_prepped_xfer(op, local, indices, remote, indices, b"done")
+    try:
+        for _ in range(2 if mode == "all_zero" else 1):
+            _post_to_done(agent, handle)
+            _wait_for_notif(agent, agent.name, b"done")
+        if mode != "all_zero":
+            assert torch.equal(local_data, remote_data)
+    finally:
+        agent.release_xfer_handle(handle)
+        agent.release_dlist_handle(local)
+        agent.release_dlist_handle(remote)
+        agent.deregister_memory(local_reg)
+        agent.deregister_memory(remote_reg)
