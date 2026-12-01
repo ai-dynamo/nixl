@@ -513,6 +513,8 @@ testNicsSetting();
 
 int
 main(int argc, char *argv[]) {
+    // the nics cases set NIXL_LIBFABRIC_NICS themselves; the rest expect the default
+    unsetenv("NIXL_LIBFABRIC_NICS");
     if (argc > 1) {
         // testing for a single instance type: either NUMA-aware DRAM_SEG rail selection
         // (default, GPU-oriented) or Neuron preflight (`neuron:<instance>` prefix). Hwloc

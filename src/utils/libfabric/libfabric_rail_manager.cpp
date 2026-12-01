@@ -1898,7 +1898,9 @@ nixlLibfabricNumaRailSelectionPolicy::buildNumaDataRails(const nixlLibfabricTopo
                            << " at NUMA node " << numa_node_id << " is zero (internal error)";
                 return false;
             }
-            switch_rail_data.max_rails_ = switch_data.switch_link_speed_ / avg_nic_link_speed;
+            // a switch carries no more rails than it holds, though its link may fit more
+            switch_rail_data.max_rails_ = std::min(
+                switch_data.switch_link_speed_ / avg_nic_link_speed, switch_data.rail_ids_.size());
             switch_rail_data.rail_ids_.insert(switch_rail_data.rail_ids_.end(),
                                               switch_data.rail_ids_.begin(),
                                               switch_data.rail_ids_.end());

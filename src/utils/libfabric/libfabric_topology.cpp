@@ -1405,6 +1405,13 @@ nixlLibfabricTopology::pathDistance(hwloc_obj_t from, hwloc_obj_t to, hwloc_obj_
 void
 nixlLibfabricTopology::selectNics() {
     const bool set_by_user = !nics_.empty();
+    if (provider_name != "efa") {
+        if (set_by_user) {
+            NIXL_WARN << "nics=" << nics_ << " applies to EFA devices only; ignored for provider "
+                      << provider_name;
+        }
+        return;
+    }
     if (nics_ != "rdma" && nics_ != "converged") {
         if (set_by_user) {
             NIXL_WARN << "Unknown nics value \"" << nics_
@@ -1428,6 +1435,7 @@ nixlLibfabricTopology::selectNics() {
         rdma_nics.insert(entry.second.begin(), entry.second.end());
     }
     const bool keep_rdma = nics_ == "rdma";
+    // A device without NIC info (no hwloc object) cannot be classified, and stays.
     std::vector<std::string> left_out;
     for (const auto &entry : nic_info_map) {
         if ((rdma_nics.count(entry.first) != 0) != keep_rdma) {
