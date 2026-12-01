@@ -214,6 +214,7 @@ public:
     static std::string posix_api_type;
     static int posix_ios_pool_size;
     static int posix_kernel_queue_size;
+    static bool posix_uring_dmabuf;
     static bool storage_enable_direct;
     static bool reregister_mem;
     static bool prepared_xfer;
