@@ -1062,10 +1062,10 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
         return notif_status;
     }
 
+    NIXL_SHARED_LOCK_GUARD(data->lock);
     // The prepped remote dlist snapshot is only valid for the remote registration generation
     // it was prepared from: reject if that generation was invalidated or replaced since.
     if (!remote_side.remoteAgent.empty()) {
-        NIXL_SHARED_LOCK_GUARD(data->lock);
         auto remote_sec_ref = remote_side.remoteSectionRef.lock();
         if (!remote_sec_ref || !remote_sec_ref->isValid()) {
             NIXL_ERROR_FUNC << "remote agent '" << remote_side.remoteAgent
@@ -1087,7 +1087,7 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
                                        local_descs.getType(),
                                        remote_descs.getType(),
                                        desc_count,
-                                       std::move(remote_sec_ref),
+                                       remote_side.remoteSectionRef.lock(),
                                        nixl::trace::TraceContext{data->tracer_.get()},
                                        nixl::trace::generateRequestId(data->tracer_.get()));
     NIXL_TRACE_ATTR(trace_span, "nixl.xfer_request_id", std::to_string(handle->traceRequestId()));
@@ -1104,6 +1104,29 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
                        total_bytes);
     if (ret != NIXL_SUCCESS) {
         return ret;
+    }
+
+    // When the local side was prepped with the agent's own name (loopback),
+    // its descriptors carry remote/public metadata (e.g. nixlUcxPublicMetadata).
+    // The initiator side needs local/private metadata (e.g. nixlUcxPrivateMetadata)
+    // which contains the local memory handle required for RDMA operations.
+    // Re-populate from localSection_ to get the correct metadata type.
+    if (local_side.remoteAgent == data->name_) {
+        nixl_xfer_dlist_t local_query(handle->initiatorDescs.getType());
+        for (int i = 0; i < handle->initiatorDescs.descCount(); ++i) {
+            const auto &d = handle->initiatorDescs[i];
+            local_query.addDesc(nixlBasicDesc(d.addr, d.len, d.devId));
+        }
+        nixl_meta_dlist_t correct_local(handle->initiatorDescs.getType());
+        ret = data->localSection_.populate(local_query, backend, correct_local);
+        if (ret != NIXL_SUCCESS) {
+            NIXL_ERROR_FUNC << "failed to re-populate local descriptors for loopback transfer";
+            data->addErrorTelemetry(ret);
+            return ret;
+        }
+        for (int i = 0; i < handle->initiatorDescs.descCount(); ++i) {
+            handle->initiatorDescs[i].metadataP = correct_local[i].metadataP;
+        }
     }
 
     NIXL_DEBUG << "makeXfer bytes: " << total_bytes
@@ -1234,15 +1257,15 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
     // TODO: merge descriptors back to back in memory (like makeXferReq).
     // TODO [Perf]: Avoid heap allocation on the datapath, maybe use a mem pool
 
-    auto handle =
-        std::make_unique<nixlXferReqH>(remote_agent,
-                                       operation,
-                                       local_descs.getType(),
-                                       remote_descs.getType(),
-                                       local_descs.descCount(),
-                                       is_local ? nixl_remote_section_weak_t() : remote_section,
-                                       nixl::trace::TraceContext{data->tracer_.get()},
-                                       nixl::trace::generateRequestId(data->tracer_.get()));
+    auto handle = std::make_unique<nixlXferReqH>(
+        remote_agent,
+        operation,
+        local_descs.getType(),
+        remote_descs.getType(),
+        local_descs.descCount(),
+        is_local ? std::shared_ptr<nixlRemoteSection>() : remote_section,
+        nixl::trace::TraceContext{data->tracer_.get()},
+        nixl::trace::generateRequestId(data->tracer_.get()));
     NIXL_TRACE_ATTR(trace_span, "nixl.xfer_request_id", std::to_string(handle->traceRequestId()));
 
     // Currently we loop through and find first local match. Can use a

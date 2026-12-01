@@ -2020,10 +2020,9 @@ namespace agent {
         // Prep target side using own name (loopback: uses self-target section
         // which only contains supportsLocal() backends)
         nixlDlistH *remote_side = nullptr;
-        ASSERT_EQ(
-            agent_->prepXferDlist(
-                agent_helper_->getName(), setup.dstXferDlist, remote_side, &setup.extraParams),
-            NIXL_SUCCESS);
+        ASSERT_EQ(agent_->prepXferDlist(
+                      local_agent_name, setup.dstXferDlist, remote_side, &setup.extraParams),
+                  NIXL_SUCCESS);
 
         const std::vector<int> indices{0};
         nixlXferReqH *req = nullptr;
@@ -2048,16 +2047,14 @@ namespace agent {
 
         // Prep both sides using own name (simulates Python "" → self.name mapping)
         nixlDlistH *local_side = nullptr;
-        ASSERT_EQ(
-            agent_->prepXferDlist(
-                agent_helper_->getName(), setup.srcXferDlist, local_side, &setup.extraParams),
-            NIXL_SUCCESS);
+        ASSERT_EQ(agent_->prepXferDlist(
+                      local_agent_name, setup.srcXferDlist, local_side, &setup.extraParams),
+                  NIXL_SUCCESS);
 
         nixlDlistH *remote_side = nullptr;
-        ASSERT_EQ(
-            agent_->prepXferDlist(
-                agent_helper_->getName(), setup.dstXferDlist, remote_side, &setup.extraParams),
-            NIXL_SUCCESS);
+        ASSERT_EQ(agent_->prepXferDlist(
+                      local_agent_name, setup.dstXferDlist, remote_side, &setup.extraParams),
+                  NIXL_SUCCESS);
 
         const std::vector<int> indices{0};
         nixlXferReqH *req = nullptr;
