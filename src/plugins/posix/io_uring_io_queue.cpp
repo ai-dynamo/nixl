@@ -20,7 +20,9 @@
 #include "common/nixl_log.h"
 #include <liburing.h>
 #include <absl/strings/str_format.h>
+#include <algorithm>
 #include <cerrno>
+#include <new>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -30,6 +32,10 @@
 // Size of the registered buffer table, i.e. how many (dma-buf, file) pairs can be mapped
 // at a time. The table is sparse, a slot costs nothing until it is used.
 #define DMABUF_TABLE_SIZE 1024
+
+// The most that one I/O to a registered buffer asks of the kernel, which fails a larger one.
+// The rest of a longer I/O follows as for a partial completion. Aligned for direct I/O.
+#define MAX_FIXED_IO_SIZE (1UL << 30)
 
 enum class nixlPosixIoUringCQEKind {
     IO,
@@ -59,6 +65,12 @@ struct nixlPosixIoUringIO : public nixlPosixIoUringCQEData {
     size_t
     remaining() const {
         return len_ - completed_;
+    }
+
+    // How much of what remains to submit next.
+    size_t
+    nextLen() const {
+        return buf_index_ >= 0 ? std::min<size_t>(remaining(), MAX_FIXED_IO_SIZE) : remaining();
     }
 
     void
@@ -147,6 +159,10 @@ private:
     int
     updateBufferSlot(uint32_t buf_index, const nixlIoUringRegbufDesc &desc);
     void
+    releaseBufferSlot(uint32_t buf_index);
+    void
+    putBufferSlot(nixlPosixIoUringIO *io);
+    void
     failQueuedIOs(void *ctx);
     void
     prepareSQEs(void);
@@ -166,6 +182,15 @@ private:
     bool dmabuf_supported_ = false;
     bool buf_table_registered_ = false;
     std::vector<uint32_t> free_buf_slots_;
+
+    // Per slot: the I/Os that have not completed, and whether it is unregistered once they
+    // have.
+    struct bufSlot {
+        uint32_t users = 0;
+        bool retired = false;
+    };
+
+    std::vector<bufSlot> buf_slots_;
     std::list<nixlPosixIoUringIO *> cancels_to_submit_;
     std::vector<nixlPosixIoUringCancel> cancels_;
 };
@@ -216,14 +241,14 @@ nixlPosixIOQueueUring::prepareSQEs(void) {
                     io_uring_prep_read_fixed(sqe,
                                              io->fd,
                                              io->currentBuf(),
-                                             io->remaining(),
+                                             io->nextLen(),
                                              io->currentOffset(),
                                              io->buf_index_);
                 } else {
                     io_uring_prep_write_fixed(sqe,
                                               io->fd,
                                               io->currentBuf(),
-                                              io->remaining(),
+                                              io->nextLen(),
                                               io->currentOffset(),
                                               io->buf_index_);
                 }
@@ -252,6 +277,7 @@ nixlPosixIOQueueUring::failQueuedIOs(void *ctx) {
         if (io->clb_) {
             io->clb_(io->ctx_, 0, 1);
         }
+        putBufferSlot(io);
         it = ios_to_submit_.erase(it);
         free_ios_.push_back(io);
     }
@@ -281,6 +307,7 @@ nixlPosixIOQueueUring::finishIO(nixlPosixIoUringIO *io, int res, bool error) {
         io->clb_(io->ctx_, error ? 0 : static_cast<uint32_t>(io->len_), error);
     }
 
+    putBufferSlot(io);
     io->in_flight_ = false;
     releaseIOIfIdle(io);
 }
@@ -413,6 +440,9 @@ nixlPosixIOQueueUring::enqueueDmabuf(int fd,
                                      bool read,
                                      nixlPosixIOQueueDoneCb clb,
                                      void *ctx) {
+    if (buf_index >= buf_slots_.size() || buf_slots_[buf_index].retired) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
     return enqueueIO(fd,
                      static_cast<uintptr_t>(buf_offset),
                      static_cast<int>(buf_index),
@@ -451,6 +481,9 @@ nixlPosixIOQueueUring::enqueueIO(int fd,
     io->in_flight_ = false;
     io->cancel_requested_ = false;
     io->cancel_pending_ = false;
+    if (buf_index >= 0) {
+        buf_slots_[buf_index].users++;
+    }
 
     queueForSubmission(io);
 
@@ -504,6 +537,20 @@ nixlPosixIOQueueUring::registerBufferTable(void) {
     reg.nr = DMABUF_TABLE_SIZE;
     reg.flags = NIXL_IORING_RSRC_REGISTER_SPARSE;
 
+    // Before the table is registered, so that running out of memory leaves nothing behind.
+    std::vector<uint32_t> free_slots;
+    std::vector<bufSlot> slots;
+    try {
+        free_slots.reserve(DMABUF_TABLE_SIZE);
+        slots.resize(DMABUF_TABLE_SIZE);
+    }
+    catch (const std::bad_alloc &) {
+        return -ENOMEM;
+    }
+    for (uint32_t i = DMABUF_TABLE_SIZE; i > 0; i--) {
+        free_slots.push_back(i - 1);
+    }
+
     if (syscall(__NR_io_uring_register,
                 uring.ring_fd,
                 NIXL_IORING_REGISTER_BUFFERS2,
@@ -512,10 +559,8 @@ nixlPosixIOQueueUring::registerBufferTable(void) {
         return -errno;
     }
 
-    free_buf_slots_.reserve(DMABUF_TABLE_SIZE);
-    for (uint32_t i = DMABUF_TABLE_SIZE; i > 0; i--) {
-        free_buf_slots_.push_back(i - 1);
-    }
+    free_buf_slots_ = std::move(free_slots);
+    buf_slots_ = std::move(slots);
     buf_table_registered_ = true;
     return 0;
 }
@@ -579,10 +624,37 @@ nixlPosixIOQueueUring::registerDmabuf(int dmabuf_fd, int target_fd, uint32_t &bu
     return NIXL_SUCCESS;
 }
 
-// I/O that is in flight holds its own reference on the buffer, which stays mapped until it
-// completes.
+// I/O that has not completed, queued or resubmitted after a partial completion included, is
+// to go to the buffer it was queued for. The slot is released, and can be reused, after it.
 void
 nixlPosixIOQueueUring::unregisterDmabuf(uint32_t buf_index) {
+    if (buf_index >= buf_slots_.size()) {
+        return;
+    }
+    if (buf_slots_[buf_index].users != 0) {
+        buf_slots_[buf_index].retired = true;
+        return;
+    }
+    releaseBufferSlot(buf_index);
+}
+
+void
+nixlPosixIOQueueUring::putBufferSlot(nixlPosixIoUringIO *io) {
+    if (io->buf_index_ < 0) {
+        return;
+    }
+    bufSlot &slot = buf_slots_[io->buf_index_];
+    NIXL_ASSERT(slot.users != 0);
+    if (--slot.users == 0 && slot.retired) {
+        releaseBufferSlot(io->buf_index_);
+    }
+    io->buf_index_ = -1;
+}
+
+void
+nixlPosixIOQueueUring::releaseBufferSlot(uint32_t buf_index) {
+    buf_slots_[buf_index].retired = false;
+
     nixlIoUringRegbufDesc desc = {};
     desc.type = NIXL_IO_REGBUF_TYPE_EMPTY;
 
