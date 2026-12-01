@@ -198,6 +198,28 @@ public:
     getXferStatus(nixlOperationsXferReqH *req_hndl) const;
 
     /**
+     * @brief Append new terminal descriptor events selected by the request's trackFlags.
+     *
+     * An event index is the position of the original descriptor pair in the request.
+     * For a symmetric compressed WRITE, success events appear only after successful
+     * final completion, including peer confirmation. The size includes the original
+     * lengths of raw chunks. A failing multi-descriptor WRITE appends no events.
+     * Plain requests use the underlying agent's event support after success. A failed
+     * single-pair plain request appends its terminal error once when error tracking
+     * is enabled. Multi-pair requests append no results on failure, and polls during
+     * progress append nothing.
+     *
+     * @param req_hndl Transfer request handle
+     * @param events_out Append-only descriptor events
+     * @return Progress or terminal status, NIXL_ERR_INVALID_PARAM without tracking flags, or
+     *         NIXL_ERR_NOT_SUPPORTED when a successful plain transfer uses a backend without
+     *         indexed event support, such as UCX. The scalar overload returns NIXL_SUCCESS
+     *         for that successful transfer.
+     */
+    nixl_status_t
+    getXferStatus(nixlOperationsXferReqH *req_hndl, nixl_xfer_entry_events_t &events_out) const;
+
+    /**
      * @brief  Get telemetry for a transfer request.
      *
      * totalBytes counts the bytes moved by the nixl::ops::op_xfer_t step.
