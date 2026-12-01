@@ -14,11 +14,11 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#ifndef NIXL_RUNTIME_OPS_SRC_CORE_WRITE_RUNTIME_H
-#define NIXL_RUNTIME_OPS_SRC_CORE_WRITE_RUNTIME_H
+#ifndef NIXL_RUNTIME_OPS_SRC_CORE_SYMMETRIC_RUNTIME_H
+#define NIXL_RUNTIME_OPS_SRC_CORE_SYMMETRIC_RUNTIME_H
 
 #include "codec_options.h"
-#include "write_wire.h"
+#include "symmetric_wire.h"
 
 #include <cuda_runtime_api.h>
 
@@ -26,34 +26,36 @@
 #include <deque>
 #include <map>
 #include <memory>
-#include <optional>
 #include <set>
+#include <unordered_map>
 
 namespace nixlOperations {
 
-struct writePair {
-    nixlBasicDesc source;
-    nixlBasicDesc destination;
-};
-
 struct sendChunk;
-struct receiveWrite;
+struct receiveTransfer;
 
-struct writeRequest {
-    writeRequest();
-    ~writeRequest();
+struct symmetricRequest {
+    struct pairResult {
+        uint64_t endChunk;
+        size_t wireBytes = 0;
+    };
+
+    symmetricRequest();
+    ~symmetricRequest();
 
     nixl_status_t
     appendEvents(nixl_status_t status, nixl_xfer_entry_events_t &events);
 
     std::string peer;
+    nixl_xfer_op_t operation = NIXL_WRITE;
     nixl_mem_t sourceMem = DRAM_SEG;
     nixl_mem_t destinationMem = DRAM_SEG;
     codecOptions encoder;
     codecOptions decoder;
     nixl_opt_args_t transport;
-    std::vector<writePair> pairs;
-    std::vector<size_t> pairWireBytes;
+    std::vector<descriptorPair> pairs;
+    std::vector<pairResult> pairResults;
+    std::unique_ptr<receiveTransfer> readReceive;
     nixl_xfer_track_flags_t trackFlags = 0;
     size_t nextEvent = 0;
     std::array<std::unique_ptr<sendChunk>, symmetric_send_slots> active;
@@ -67,36 +69,39 @@ struct writeRequest {
     size_t stride = 0;
     size_t pair = 0;
     size_t offset = 0;
+    bool abortRequested = false;
+    bool remoteQuiesced = false;
 };
 
-class writeRuntime {
+class symmetricRuntime {
 public:
-    writeRuntime(nixlAgent &agent,
-                 const codec_map_t &codecs,
-                 const std::string &name,
-                 const nixlBasicDesc &host_payload,
-                 const nixlBasicDesc &gpu_payload,
-                 const nixlBasicDesc &storage_headers);
-    ~writeRuntime();
+    symmetricRuntime(nixlAgent &agent,
+                     const codec_map_t &codecs,
+                     const std::string &name,
+                     const nixlBasicDesc &host_payload,
+                     const nixlBasicDesc &gpu_payload,
+                     const nixlBasicDesc &storage_headers);
+    ~symmetricRuntime();
 
     nixl_status_t
-    prepare(const nixl_xfer_dlist_t &local,
+    prepare(nixl_xfer_op_t operation,
+            const nixl_xfer_dlist_t &local,
             const nixl_xfer_dlist_t &remote,
             const std::string &peer,
             const nixl_operations_opt_args_t &args,
-            writeRequest &request) const;
+            symmetricRequest &request) const;
 
     nixl_status_t
-    start(writeRequest &request, const std::optional<nixl_blob_t> &notif);
+    start(symmetricRequest &request, const std::optional<nixl_blob_t> &notif);
 
     nixl_status_t
-    progress(writeRequest &request);
+    progress(symmetricRequest &request);
 
     void
     receive(const std::string &peer, std::string_view message);
 
     bool
-    progressReceives();
+    progressPeers();
 
 private:
     using key_t = std::pair<std::string, uint64_t>;
@@ -113,23 +118,50 @@ private:
     void
     receiveDelete(const std::string &peer, const writeDelete &remove);
 
-    nixl_status_t
-    send(writeRequest &request, sendChunk &chunk);
+    void
+    receiveQuery(const std::string &peer, readQuery query);
+
+    void
+    receiveReject(const std::string &peer, const readReject &reject);
+
+    void
+    receiveAbort(const std::string &peer, const readAbort &abort);
+
+    void
+    receiveAbortAck(const std::string &peer, const readAbortAck &ack);
+
+    [[nodiscard]] symmetricRequest *
+    findRead(const std::string &peer, uint64_t id);
 
     nixl_status_t
-    postSend(writeRequest &request, sendChunk &chunk);
+    startRead(symmetricRequest &request);
 
     nixl_status_t
-    advanceSend(writeRequest &request, sendChunk &chunk);
+    progressRead(symmetricRequest &request);
 
     nixl_status_t
-    advanceReceive(receiveWrite &request, const postedChunk &posted, size_t slot, bool &busy);
+    progressSend(symmetricRequest &request);
+
+    bool
+    progressReceive(receiveTransfer &request);
+
+    nixl_status_t
+    send(symmetricRequest &request, sendChunk &chunk);
+
+    nixl_status_t
+    postWritePayload(symmetricRequest &request, sendChunk &chunk);
+
+    nixl_status_t
+    advanceSend(symmetricRequest &request, sendChunk &chunk);
+
+    nixl_status_t
+    advanceReceive(receiveTransfer &request, const postedChunk &posted, size_t slot, bool &busy);
 
     nixl_status_t
     sendControl(const std::string &peer, const nixl_blob_t &message) const;
 
     void
-    completeReceive(const std::string &peer, uint64_t id, receiveWrite &request);
+    completeReceive(const std::string &peer, uint64_t id, receiveTransfer &request);
 
     nixlAgent &agent_;
     const codec_map_t &codecs_;
@@ -138,9 +170,11 @@ private:
     std::array<std::array<bool, symmetric_payload_slots>, 2> slots_{};
     cudaStream_t copyStream_ = nullptr;
     uint64_t lastId_ = 0;
-    std::unordered_map<uint64_t, writeRequest *> sending_;
-    std::map<key_t, std::unique_ptr<receiveWrite>> receiving_;
+    std::unordered_map<uint64_t, symmetricRequest *> sending_;
+    std::map<key_t, std::unique_ptr<receiveTransfer>> receiving_;
     std::map<key_t, std::deque<postedChunk>> earlyPosted_;
+    std::unordered_map<uint64_t, symmetricRequest *> reading_;
+    std::map<key_t, std::unique_ptr<symmetricRequest>> serving_;
 };
 
 } // namespace nixlOperations

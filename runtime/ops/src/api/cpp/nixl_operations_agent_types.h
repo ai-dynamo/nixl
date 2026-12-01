@@ -137,9 +137,8 @@ struct nixlOperationsOptArgs {
     nixl_blob_t customParam; ///< Opaque parameters for the local transport
     /**
      * @brief Select descriptor completion events. Zero requests scalar status only.
-     *        With more than one descriptor pair, plain requests and symmetric
-     *        compressed WRITEs reject NIXL_XFER_TRACK_ERRORS, alone or combined
-     *        with success tracking.
+     *        Requests with more than one selected descriptor pair return NIXL_ERR_NOT_SUPPORTED
+     *        at creation if NIXL_XFER_TRACK_ERRORS is set, alone or with success tracking.
      */
     nixl_xfer_track_flags_t trackFlags = 0;
 };

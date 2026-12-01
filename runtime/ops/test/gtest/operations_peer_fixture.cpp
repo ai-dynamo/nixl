@@ -15,6 +15,9 @@
  * limitations under the License.
  */
 #include "operations_peer_fixture.h"
+#include "codec_options.h"
+
+#include <algorithm>
 
 namespace nixlOperations::test {
 
@@ -169,6 +172,179 @@ operationsPeerTest::registerHostBuffers(const nixl_opt_args_t *sender_hints) {
     ASSERT_NO_FATAL_FAILURE(
         registerBuffer(target_, {address(destination_), destination_.size(), 0}, DRAM_SEG));
     ASSERT_NO_FATAL_FAILURE(exchange());
+}
+
+void
+operationsPeerTest::checkInvalidEncodedSize(nixl_xfer_op_t op) {
+    using testing::_;
+    ASSERT_NO_FATAL_FAILURE(createPeer(sender_, sender_name, false, false));
+    ASSERT_NO_FATAL_FAILURE(createPeer(target_, target_name, false, false));
+    nixlBackendH *sender_observer = nullptr, *target_observer = nullptr;
+    ASSERT_NO_FATAL_FAILURE(createTransportObserver(sender_, sender_observer));
+    ASSERT_NO_FATAL_FAILURE(createTransportObserver(target_, target_observer));
+    const bool writing = op == NIXL_WRITE;
+    auto &encoder = writing ? sender_ : target_;
+    auto &decoder = writing ? target_ : sender_;
+    const auto *receive_name = writing ? target_name : sender_name;
+    auto &input = writing ? source_ : destination_;
+    auto &output = writing ? destination_ : source_;
+    auto *encode_observer = writing ? sender_observer : target_observer;
+    auto *decode_observer = writing ? target_observer : sender_observer;
+    ON_CALL(*decoder.transportObserver, getPublicData(_, _))
+        .WillByDefault([](const auto *, auto &metadata) {
+            metadata = "payload observer";
+            return NIXL_SUCCESS;
+        });
+    attachPeer(sender_);
+    attachPeer(target_);
+
+    // Only the observer covers the rejected destination. UCX still carries controls and
+    // serves the valid transfer to a disjoint destination on the same peer.
+    nixl_opt_args_t observer_only, ucx_only;
+    observer_only.backends = {decode_observer};
+    ucx_only.backends = {decoder.ucx, decoder.codec};
+    ASSERT_NO_FATAL_FAILURE(registerBuffer(encoder, {address(input), input.size(), 0}, DRAM_SEG));
+    ASSERT_NO_FATAL_FAILURE(
+        registerBuffer(decoder, {address(output), 2 * block_bytes, 0}, DRAM_SEG, &observer_only));
+    ASSERT_NO_FATAL_FAILURE(registerBuffer(
+        decoder, {address(output) + 2 * block_bytes, block_bytes, 0}, DRAM_SEG, &ucx_only));
+    ASSERT_NO_FATAL_FAILURE(exchange());
+
+    nixl_xfer_dlist_t local(DRAM_SEG), remote(DRAM_SEG);
+    local.addDesc({encoder.control.payload, block_bytes, 0});
+    remote.addDesc({address(output), block_bytes, 0});
+    nixlXferReqH *route_check = nullptr;
+    ASSERT_EQ(encoder.agent->createXferReq(NIXL_WRITE, local, remote, receive_name, route_check),
+              NIXL_SUCCESS);
+    nixlBackendH *selected = nullptr;
+    ASSERT_EQ(encoder.agent->queryXferBackend(route_check, selected), NIXL_SUCCESS);
+    EXPECT_EQ(selected, encode_observer);
+    ASSERT_EQ(encoder.agent->releaseXferReq(route_check), NIXL_SUCCESS);
+    EXPECT_CALL(*encoder.transportObserver, prepXfer(NIXL_WRITE, _, _, _, _, _)).Times(0);
+    EXPECT_CALL(*encoder.transportObserver, postXfer(NIXL_WRITE, _, _, _, _, _)).Times(0);
+    input.fill(0x31);
+    output.fill(0xa5);
+    auto args = options();
+    args.notif = "bad encoded size";
+    for (const auto reported : {size_t{0}, block_bytes + 1}) {
+        SCOPED_TRACE(reported);
+        encoder.control.reportedEncodedBytes = reported;
+        nixlOperationsXferReqH *request = nullptr;
+        ASSERT_NO_FATAL_FAILURE(makeRequest(op, 0, 1, request, args));
+        ASSERT_EQ(sender_.operations->postXferReq(request), NIXL_IN_PROG);
+        EXPECT_EQ(awaitWithPeerProgress(request), NIXL_ERR_BACKEND);
+        EXPECT_EQ(sender_.operations->releaseXferReq(request), NIXL_SUCCESS);
+        encoder.control.reportedEncodedBytes.reset();
+        EXPECT_EQ(decoder.control.decodePosts, 0u);
+        EXPECT_TRUE(received_.empty());
+        EXPECT_TRUE(std::ranges::all_of(output, [](uint8_t value) { return value == 0xa5; }));
+    }
+    EXPECT_EQ(encoder.control.encodePosts, 2u);
+
+    args.notif = "valid encoded size";
+    nixlOperationsXferReqH *request = nullptr;
+    ASSERT_NO_FATAL_FAILURE(makeRequest(op, 2, 1, request, args));
+    ASSERT_EQ(sender_.operations->postXferReq(request), NIXL_IN_PROG);
+    ASSERT_EQ(awaitWithPeerProgress(request), NIXL_SUCCESS);
+    ASSERT_EQ(sender_.operations->releaseXferReq(request), NIXL_SUCCESS);
+    EXPECT_EQ(decoder.control.decodePosts, 1u);
+    EXPECT_TRUE(std::all_of(output.begin(), output.begin() + 2 * block_bytes, [](uint8_t value) {
+        return value == 0xa5;
+    }));
+    EXPECT_TRUE(std::all_of(output.begin() + 2 * block_bytes,
+                            output.begin() + 3 * block_bytes,
+                            [](uint8_t value) { return value == 0x31; }));
+    ASSERT_TRUE(progressPeersUntil([&] { return !received_.empty(); }));
+    EXPECT_EQ(received_[sender_name], (std::vector<nixl_blob_t>{"valid encoded size"}));
+}
+
+void
+operationsPeerTest::checkMixedChunkDescriptors(nixl_xfer_op_t op) {
+    const bool writing = op == NIXL_WRITE;
+    auto &encoder = writing ? sender_ : target_;
+    auto &decoder = writing ? target_ : sender_;
+    encoder.nativeCapture = false;
+    decoder.nativeCapture = false;
+    encoder.control.inlineEncode = !writing;
+    ASSERT_NO_FATAL_FAILURE(createPeers());
+    constexpr size_t offset = 2 * block_bytes;
+    constexpr size_t long_bytes = payload_slot_bytes + block_bytes;
+    constexpr size_t bytes = offset + long_bytes + block_bytes;
+    largeSource_.reset(std::aligned_alloc(block_bytes, bytes));
+    largeDestination_.reset(std::aligned_alloc(block_bytes, bytes));
+    ASSERT_NE(largeSource_, nullptr);
+    ASSERT_NE(largeDestination_, nullptr);
+    auto *local_buffer = static_cast<uint8_t *>(largeSource_.get());
+    auto *remote_buffer = static_cast<uint8_t *>(largeDestination_.get());
+    auto *source = writing ? local_buffer : remote_buffer;
+    auto *destination = writing ? remote_buffer : local_buffer;
+    std::fill_n(source, bytes, 0x74);
+    std::fill_n(source, block_bytes, 0x21);
+    std::fill_n(source + offset, payload_slot_bytes, 0x31);
+    std::fill_n(source + offset + payload_slot_bytes, block_bytes, 0x42);
+    std::fill_n(destination, bytes, 0xa5);
+    const auto local_addr = reinterpret_cast<uintptr_t>(local_buffer);
+    const auto remote_addr = reinterpret_cast<uintptr_t>(remote_buffer);
+    ASSERT_NO_FATAL_FAILURE(registerBuffer(sender_, {local_addr, bytes, 0}, DRAM_SEG));
+    ASSERT_NO_FATAL_FAILURE(registerBuffer(target_, {remote_addr, bytes, 0}, DRAM_SEG));
+    ASSERT_NO_FATAL_FAILURE(exchange());
+    nixl_xfer_dlist_t local(DRAM_SEG), remote(DRAM_SEG);
+    local.addDesc({local_addr, block_bytes, 0});
+    local.addDesc({local_addr + offset, long_bytes, 0});
+    remote.addDesc({remote_addr, block_bytes, 0});
+    remote.addDesc({remote_addr + offset, long_bytes, 0});
+    auto args = options();
+    args.trackFlags = NIXL_XFER_TRACK_SUCCESSES;
+    nixlOperationsXferReqH *request = nullptr;
+    ASSERT_EQ(sender_.operations->createXferReq(op, local, remote, target_name, request, &args),
+              NIXL_SUCCESS);
+    ASSERT_EQ(sender_.operations->postXferReq(request), NIXL_IN_PROG);
+    ASSERT_EQ(awaitWithPeerProgress(request), NIXL_SUCCESS);
+    EXPECT_EQ(encoder.control.encodePosts, 3u);
+    EXPECT_EQ(decoder.control.decodePosts, 3u);
+    nixl_xfer_entry_events_t events;
+    ASSERT_EQ(sender_.operations->getXferStatus(request, events), NIXL_SUCCESS);
+    const std::array<size_t, 2> expected_sizes{block_bytes, 2 + block_bytes};
+    ASSERT_EQ(events.size(), expected_sizes.size());
+    for (size_t i = 0; i < events.size(); ++i) {
+        EXPECT_EQ(events[i].index, i);
+        EXPECT_EQ(events[i].status, NIXL_SUCCESS);
+        const auto *size = std::get_if<xferEntryEventDataCompression>(&events[i].data);
+        ASSERT_NE(size, nullptr);
+        EXPECT_EQ(size->compressedSize, expected_sizes[i]);
+    }
+    EXPECT_EQ(sender_.operations->getXferStatus(request, events), NIXL_SUCCESS);
+    EXPECT_EQ(events.size(), expected_sizes.size());
+    EXPECT_EQ(sender_.operations->releaseXferReq(request), NIXL_SUCCESS);
+    EXPECT_TRUE(std::equal(source, source + block_bytes, destination));
+    EXPECT_TRUE(std::equal(source + offset, source + offset + long_bytes, destination + offset));
+    const auto sentinel = [](uint8_t value) { return value == 0xa5; };
+    EXPECT_TRUE(std::all_of(destination + block_bytes, destination + offset, sentinel));
+    EXPECT_TRUE(std::all_of(destination + offset + long_bytes, destination + bytes, sentinel));
+
+    const gtest::LogIgnoreGuard decode_failure("MOCK_CODEC.*returned error status");
+    decoder.control.failDecode = 5;
+    args.trackFlags = NIXL_XFER_TRACK_ERRORS | NIXL_XFER_TRACK_SUCCESSES;
+    nixlOperationsDlistH *local_list = nullptr, *remote_list = nullptr;
+    ASSERT_EQ(sender_.operations->prepXferDlist(local, local_list), NIXL_SUCCESS);
+    ASSERT_EQ(sender_.operations->prepXferDlist(target_name, remote, remote_list), NIXL_SUCCESS);
+    const std::array selected{1};
+    ASSERT_EQ(sender_.operations->makeXferReq(
+                  op, local_list, selected, remote_list, selected, request, &args),
+              NIXL_SUCCESS);
+    ASSERT_EQ(sender_.operations->releasedDlistH(local_list), NIXL_SUCCESS);
+    ASSERT_EQ(sender_.operations->releasedDlistH(remote_list), NIXL_SUCCESS);
+    ASSERT_EQ(sender_.operations->postXferReq(request), NIXL_IN_PROG);
+    ASSERT_EQ(awaitWithPeerProgress(request), NIXL_ERR_BACKEND);
+    EXPECT_EQ(decoder.control.decodePosts, 5u);
+    events.clear();
+    EXPECT_EQ(sender_.operations->getXferStatus(request, events), NIXL_ERR_BACKEND);
+    EXPECT_EQ(sender_.operations->getXferStatus(request, events), NIXL_ERR_BACKEND);
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events.front().index, 0u);
+    EXPECT_EQ(events.front().status, NIXL_ERR_BACKEND);
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(events.front().data));
+    EXPECT_EQ(sender_.operations->releaseXferReq(request), NIXL_SUCCESS);
 }
 
 } // namespace nixlOperations::test

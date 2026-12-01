@@ -145,6 +145,12 @@ protected:
     void
     registerHostBuffers(const nixl_opt_args_t *sender_hints = nullptr);
 
+    void
+    checkInvalidEncodedSize(nixl_xfer_op_t op);
+
+    void
+    checkMixedChunkDescriptors(nixl_xfer_op_t op);
+
     gtest::ScopedEnv env_;
     gtest::ScopedEnv ucxTls_;
     const gtest::LogIgnoreGuard ibWarning_{
