@@ -8,13 +8,19 @@
 //! under the pool's one lock, so a release can never slip between a failed
 //! allocation and the waiter joining the queue.
 //!
-//! A released slot never goes back to the allocator while a waiter fits it. It
-//! is granted to the first fitting waiter, which takes it when woken. So a
-//! free slot never has a fitting waiter, and a wake-up never races with other
-//! callers for its slot.
+//! A released slot goes back to the allocator, where it can merge with free
+//! neighbours. The pool then reserves a buffer for every queued waiter that
+//! fits, in queue order, and each takes its buffer when woken. So a free slot
+//! never has a fitting waiter, and a wake-up never races with other callers
+//! for its slot.
 //!
-//! The pool never sends anything. A release returns the operation to wake, and
-//! the step that released tells that operation's shard.
+//! Because smaller waiters (and new smaller requests when a small block is
+//! free) are served without waiting for larger ones ahead of them, a steady
+//! stream of small requests can starve a large waiter until its staging-wait
+//! deadline expires.
+//!
+//! The pool never sends anything. A release returns the operations to wake,
+//! and the step that released tells their shards.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -108,17 +114,10 @@ impl StagingPool {
     /// part of the client may hand out staging slots. The largest value that
     /// can be staged is the largest configured staging slot.
     pub fn for_core(core: &NsClientRuntime) -> Self {
-        let maximum_length = core
-            .config()
-            .staging_classes()
-            .iter()
-            .map(|(_, layout)| layout.slot_capacity())
-            .max()
-            .unwrap_or(0);
         Self::new(
             Arc::clone(core.allocator()),
             core.staging().pool_epoch(),
-            maximum_length,
+            core.config().staging_layout().max_slot_size(),
         )
     }
 
@@ -173,26 +172,25 @@ impl StagingPool {
 
     /// Returns a buffer nothing can still access, and says whom to wake.
     ///
-    /// The slot goes to the first queued operation that fits it, which is the
-    /// result. The caller must send that operation a wake-up. With no fitting
-    /// waiter the slot becomes free and the result is `None`.
-    pub fn release(&self, buffer: StagingBuffer) -> Option<OperationRef> {
+    /// The freed space goes to the queued operations that now fit, which are
+    /// the result. The caller must send each of them a wake-up.
+    pub fn release(&self, buffer: StagingBuffer) -> Vec<OperationRef> {
         self.hand_over(&mut lock(&self.inner), buffer)
     }
 
     /// Removes `operation` from the queue and says whom to wake instead.
     ///
     /// Use this when a waiter ends its wait, or when its wake-up arrives and it
-    /// no longer waits. A slot granted to the waiter goes to the next fitting
-    /// waiter, which the caller must wake.
-    pub fn cancel(&self, operation: OperationRef) -> Option<OperationRef> {
+    /// no longer waits. A slot granted to the waiter goes to the waiters that
+    /// now fit, which the caller must wake.
+    pub fn cancel(&self, operation: OperationRef) -> Vec<OperationRef> {
         let mut inner = lock(&self.inner);
-        let index = inner
+        let granted = inner
             .waiters
             .iter()
-            .position(|waiter| waiter.operation == operation)?;
-        let buffer = inner.waiters.remove(index)?.granted?;
-        self.hand_over(&mut inner, buffer)
+            .position(|waiter| waiter.operation == operation)
+            .and_then(|index| inner.waiters.remove(index)?.granted);
+        granted.map_or_else(Vec::new, |buffer| self.hand_over(&mut inner, buffer))
     }
 
     /// Withdraws a buffer that a transfer might still access.
@@ -250,20 +248,31 @@ impl StagingPool {
         StagingBuffer { allocation, range }
     }
 
-    /// Grants the slot of `buffer` to the first waiter that has no slot and
-    /// fits it, and returns that waiter. Frees the slot when none fits.
-    fn hand_over(&self, inner: &mut Inner, buffer: StagingBuffer) -> Option<OperationRef> {
-        let capacity = buffer.allocation.capacity();
-        let Some(waiter) = inner
-            .waiters
-            .iter_mut()
-            .find(|waiter| waiter.granted.is_none() && waiter.length <= capacity)
-        else {
-            self.release_allocation(buffer.allocation);
-            return None;
+    /// Frees the slot of `buffer` and reserves a buffer for every waiter
+    /// without one that now fits, in queue order. Returns those waiters.
+    fn hand_over(&self, inner: &mut Inner, buffer: StagingBuffer) -> Vec<OperationRef> {
+        self.release_allocation(buffer.allocation);
+        if inner.waiters.is_empty() {
+            return Vec::new();
+        }
+        let Some(mut largest_free) = self.allocator.largest_free_staging_extent() else {
+            return Vec::new();
         };
-        waiter.granted = Some(self.buffer(buffer.allocation, waiter.length));
-        Some(waiter.operation)
+        let mut woken = Vec::new();
+        for waiter in inner.waiters.iter_mut() {
+            if waiter.granted.is_some() || waiter.length > largest_free {
+                continue;
+            }
+            if let Ok(allocation) = self.allocator.allocate_staging(waiter.length) {
+                waiter.granted = Some(self.buffer(allocation, waiter.length));
+                woken.push(waiter.operation);
+            }
+            match self.allocator.largest_free_staging_extent() {
+                Some(extent) => largest_free = extent,
+                None => break,
+            }
+        }
+        woken
     }
 
     /// Frees a slot in the allocator.
@@ -276,7 +285,7 @@ impl StagingPool {
 
 #[cfg(test)]
 mod tests {
-    use nixl_store_allocator::{SlotArena, SlotClass, SlotClassLayout};
+    use nixl_store_allocator::{BuddyArena, BuddyLayout, SlotArena, SlotClass, SlotClassLayout};
     use nixl_store_types::internal::{
         IpcOperationId, IpcSessionId, RegionId, SizeClassId, SlotIndex,
     };
@@ -374,7 +383,7 @@ mod tests {
     fn release_wakes_the_first_fitting_waiter() {
         let (fifo, held) = queued(2..=3);
 
-        assert_eq!(fifo.release(held), Some(operation(2)));
+        assert_eq!(fifo.release(held), [operation(2)]);
         assert!(fifo.retry(operation(2)).is_some());
         assert_eq!(fifo.waiting(), 1);
 
@@ -386,8 +395,8 @@ mod tests {
         pool.acquire(operation(4), 10).unwrap();
 
         // A freed small slot skips the large waiter.
-        assert_eq!(pool.release(small), Some(operation(4)));
-        assert_eq!(pool.release(large), Some(operation(3)));
+        assert_eq!(pool.release(small), [operation(4)]);
+        assert_eq!(pool.release(large), [operation(3)]);
     }
 
     #[test]
@@ -396,25 +405,25 @@ mod tests {
 
         // Nothing is granted yet, so a retry finds nothing.
         assert!(pool.retry(operation(2)).is_none());
-        assert_eq!(pool.release(held), Some(operation(2)));
+        assert_eq!(pool.release(held), [operation(2)]);
 
         let (pool, held) = queued([2]);
-        assert_eq!(pool.release(held), Some(operation(2)));
+        assert_eq!(pool.release(held), [operation(2)]);
 
         // The slot is granted to the woken waiter, so a newcomer queues.
         assert!(pool.acquire(operation(3), 10).unwrap().is_none());
         assert!(pool.retry(operation(2)).is_some());
 
         let (pool, held) = queued(2..=3);
-        assert_eq!(pool.release(held), Some(operation(2)));
+        assert_eq!(pool.release(held), [operation(2)]);
 
-        assert_eq!(pool.cancel(operation(2)), Some(operation(3)));
+        assert_eq!(pool.cancel(operation(2)), [operation(3)]);
         assert!(pool.retry(operation(3)).is_some());
 
         let (pool, _held) = queued(2..=3);
 
-        assert_eq!(pool.cancel(operation(2)), None);
-        assert_eq!(pool.cancel(operation(2)), None);
+        assert!(pool.cancel(operation(2)).is_empty());
+        assert!(pool.cancel(operation(2)).is_empty());
         assert_eq!(pool.waiting(), 1);
         assert!(pool.retry(operation(2)).is_none());
     }
@@ -428,12 +437,12 @@ mod tests {
         pool.acquire(operation(4), 200).unwrap();
 
         // The small waiter is first and fits the large slot, so it gets that one.
-        assert_eq!(pool.release(large), Some(operation(3)));
+        assert_eq!(pool.release(large), [operation(3)]);
         // No waiter fits the small slot, which becomes free.
-        assert_eq!(pool.release(small), None);
+        assert!(pool.release(small).is_empty());
         let granted = pool.retry(operation(3)).unwrap();
         // The large waiter is not left without a wake-up.
-        assert_eq!(pool.release(granted), Some(operation(4)));
+        assert_eq!(pool.release(granted), [operation(4)]);
         assert!(pool.retry(operation(4)).is_some());
     }
 
@@ -444,8 +453,8 @@ mod tests {
         let second = pool.acquire(operation(2), 10).unwrap().unwrap();
         pool.acquire(operation(3), 10).unwrap();
 
-        assert_eq!(pool.release(first), Some(operation(3)));
-        assert_eq!(pool.release(second), None);
+        assert_eq!(pool.release(first), [operation(3)]);
+        assert!(pool.release(second).is_empty());
         assert!(pool.acquire(operation(4), 10).unwrap().is_some());
         assert!(pool.retry(operation(3)).is_some());
     }
@@ -453,9 +462,128 @@ mod tests {
     #[test]
     fn a_cancelled_grant_frees_the_slot_when_no_waiter_fits() {
         let (pool, held) = queued([2]);
-        assert_eq!(pool.release(held), Some(operation(2)));
-        assert_eq!(pool.cancel(operation(2)), None);
+        assert_eq!(pool.release(held), [operation(2)]);
+        assert!(pool.cancel(operation(2)).is_empty());
         assert_eq!(pool.waiting(), 0);
         assert!(pool.acquire(operation(3), 10).unwrap().is_some());
+    }
+
+    /// A pool of buddy buffers of `min` to `max` bytes over `length` bytes.
+    fn buddy_pool(length: u64, min: u64, max: u64) -> StagingPool {
+        let layout = BuddyLayout::try_new(length, min, max).unwrap();
+        let arena = BuddyArena::try_new(RegionId::new(1), SlotIndex::new(0), layout).unwrap();
+        StagingPool::new(
+            Arc::new(LocalAllocator::staging_only(arena)),
+            PoolEpoch::INITIAL,
+            max,
+        )
+    }
+
+    #[test]
+    fn a_release_that_merges_free_buffers_wakes_the_waiter_that_now_fits() {
+        // One 128-byte root split into two 64-byte buffers.
+        let pool = buddy_pool(128, 64, 128);
+        let first = pool.acquire(operation(1), 10).unwrap().unwrap();
+        let second = pool.acquire(operation(2), 10).unwrap().unwrap();
+        assert!(pool.acquire(operation(3), 100).unwrap().is_none());
+
+        // Neither half fits the waiter, but the merged root does.
+        assert!(pool.release(first).is_empty());
+        assert_eq!(pool.release(second), [operation(3)]);
+        let granted = pool.retry(operation(3)).unwrap();
+        assert_eq!(granted.range().length(), 100);
+        assert_eq!(pool.waiting(), 0);
+    }
+
+    #[test]
+    fn a_released_large_buffer_is_split_among_small_waiters() {
+        let pool = buddy_pool(256, 64, 256);
+        let large = pool.acquire(operation(1), 200).unwrap().unwrap();
+        for id in 2..=6 {
+            assert!(pool.acquire(operation(id), 10).unwrap().is_none());
+        }
+
+        // Four 64-byte buffers fit in the freed 256 bytes; the fifth waits.
+        let woken = pool.release(large);
+        assert_eq!(woken, (2..=5).map(operation).collect::<Vec<_>>());
+        assert_eq!(pool.waiting(), 5);
+        for operation in woken {
+            assert!(pool.retry(operation).is_some());
+        }
+        assert_eq!(pool.waiting(), 1);
+    }
+
+    #[test]
+    fn release_skips_unfitting_waiters_and_stops_when_staging_is_full() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use nixl_store_allocator::SegmentAllocator;
+
+        #[derive(Debug)]
+        struct CountingArena {
+            inner: BuddyArena,
+            allocates: Arc<AtomicUsize>,
+        }
+
+        impl SegmentAllocator for CountingArena {
+            fn allocate(&mut self, size: u64) -> Result<SlotAllocation, AllocatorError> {
+                self.allocates.fetch_add(1, Ordering::Relaxed);
+                self.inner.allocate(size)
+            }
+
+            fn release(&mut self, slot: SlotIndex) -> Result<(), AllocatorError> {
+                self.inner.release(slot)
+            }
+
+            fn region_id(&self) -> RegionId {
+                self.inner.region_id()
+            }
+
+            fn is_allocated(&self, slot: SlotIndex) -> Result<bool, AllocatorError> {
+                self.inner.is_allocated(slot)
+            }
+
+            fn capacity_snapshot(&self) -> CapacitySnapshot {
+                self.inner.capacity_snapshot()
+            }
+
+            fn largest_allocatable_extent(&self) -> Option<u64> {
+                self.inner.largest_allocatable_extent()
+            }
+        }
+
+        let allocates = Arc::new(AtomicUsize::new(0));
+        let layout = BuddyLayout::try_new(128, 16, 128).unwrap();
+        let arena = CountingArena {
+            inner: BuddyArena::try_new(RegionId::new(1), SlotIndex::new(0), layout).unwrap(),
+            allocates: Arc::clone(&allocates),
+        };
+        let pool = StagingPool::new(
+            Arc::new(LocalAllocator::staging_only(arena)),
+            PoolEpoch::INITIAL,
+            128,
+        );
+
+        let first = pool.acquire(operation(1), 64).unwrap().unwrap();
+        let second = pool.acquire(operation(2), 64).unwrap().unwrap();
+        // Queue a 128-byte waiter (too big for a 64-byte half) followed by
+        // several 64-byte waiters (above min_buffer = 16).
+        assert!(pool.acquire(operation(3), 128).unwrap().is_none());
+        for id in 4..=8 {
+            assert!(pool.acquire(operation(id), 64).unwrap().is_none());
+        }
+        allocates.store(0, Ordering::Relaxed);
+
+        // Releasing 64 bytes skips the 128-byte waiter without calling
+        // allocate, grants operation 4, and stops immediately once no slot is
+        // free — never attempting allocate for operations 5..=8.
+        assert_eq!(pool.release(first), [operation(4)]);
+        assert_eq!(allocates.load(Ordering::Relaxed), 1);
+
+        // Releasing the other 64 bytes wakes operation 5 (not 3, because
+        // operation 4 holds the first half) in one allocate call.
+        allocates.store(0, Ordering::Relaxed);
+        assert_eq!(pool.release(second), [operation(5)]);
+        assert_eq!(allocates.load(Ordering::Relaxed), 1);
     }
 }

@@ -7,10 +7,12 @@ use nixl_store_allocator::AllocatorError;
 use nixl_store_nsclient::frontend::OfferedRegions;
 use nixl_store_nsclient::orchestration::{OperationRef, StagingPool};
 use nixl_store_nsclient::{
-    CoreError, NsClientRuntime, PageSize, SegmentRegistrationFailurePolicy, SharedMemory,
+    AllocatorConfig, CoreError, NsClientConfig, NsClientRuntime, PageSize, RegionConfig,
+    SegmentConfig, SegmentRegistrationFailurePolicy, SharedMemory,
 };
 use nixl_store_types::internal::{
-    AllocationAuthority, IpcOperationId, IpcRegionKind, IpcSessionId, SegmentId,
+    AllocationAuthority, AllocationConstraints, IpcOperationId, IpcRegionKind, IpcSessionId,
+    RegionId, SegmentId,
 };
 use nixl_sys::MemoryRegion;
 
@@ -210,4 +212,53 @@ fn fail_startup_on_a_local_segment_fails_startup() {
         NsClientRuntime::start(config, "fail-local"),
         Err(CoreError::SegmentRegistration { segment_id, .. }) if segment_id == local_id(30)
     ));
+}
+
+#[test]
+fn failed_large_buddy_local_segment_is_skipped_before_arena_bookkeeping() {
+    if !common::nixl_available() {
+        return;
+    }
+
+    // 1 PiB of 1 GiB huge pages with 1-byte minimum blocks would fail arena
+    // bookkeeping if built before backing memory creation; under
+    // ContinueWithoutFailedSegments startup skips the segment instead.
+    let huge_length = 1_u64 << 50;
+    let staging = RegionConfig::try_new(RegionId::new(1), 1024).unwrap();
+    let local = SegmentConfig::try_new(
+        local_id(10),
+        RegionConfig::try_with_page_size(RegionId::new(2), huge_length, PageSize::Huge1GiB)
+            .unwrap(),
+        AllocationConstraints::new(1, 1 << 30, 1),
+        huge_length,
+    )
+    .unwrap();
+    let global = SegmentConfig::try_new(
+        global_id(20),
+        RegionConfig::try_new(RegionId::new(3), 2048).unwrap(),
+        AllocationConstraints::new(1, 256, 1),
+        2048,
+    )
+    .unwrap();
+    let config = NsClientConfig::try_new(
+        staging,
+        AllocatorConfig::Buddy {
+            staging_buffers: 64..=128,
+        },
+        vec![local, global],
+    )
+    .unwrap()
+    .with_segment_registration_failure_policy(
+        SegmentRegistrationFailurePolicy::ContinueWithoutFailedSegments,
+    );
+
+    let core = NsClientRuntime::start(config, "skip-huge-buddy-local").unwrap();
+    assert_eq!(core.local_segments().count(), 0);
+    assert_eq!(core.registration_failures().len(), 1);
+    assert_eq!(core.registration_failures()[0].segment_id(), local_id(10));
+    assert_eq!(
+        core.allocate_local(local_id(10), 1),
+        Err(AllocatorError::UnknownLocalSegment(local_id(10)))
+    );
+    core.shutdown().unwrap();
 }

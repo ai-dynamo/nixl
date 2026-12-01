@@ -17,14 +17,15 @@ trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
 "$BIN_DIR/nixl-store-manager" --listen "0.0.0.0:$PORT" > "$logs/manager.log" 2>&1 &
 wait_for "$logs/manager.log" "Manager started"
 
-# One slot of staging, the smallest NSClient accepts, and a Global segment of
+# One staging buffer, the smallest NSClient accepts, and a Global segment of
 # one object size with room for four times the keys: an upsert holds the old
 # and the new value of a key, and cleared slots are released a little after
 # the clear completes.
 cat > "$logs/target.toml" <<TOML
-[[staging.classes]]
-count = 1
-size = $SLOT_SIZE
+[staging.buddy]
+length = $SLOT_SIZE
+min_buffer = $SLOT_SIZE
+max_buffer = $SLOT_SIZE
 
 [[global_segment]]
 length = $((4 * KEYS * SLOT_SIZE))

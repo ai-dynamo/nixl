@@ -29,7 +29,7 @@ pub enum CoreError {
     SegmentCapacityExceedsRegion(SegmentId, RegionId),
     #[error("segment {0:?} capacity is below its minimum object size rounded to its alignment")]
     CapacityBelowMinimumObject(SegmentId),
-    #[error("segment {0:?} capacity is below its maximum object size rounded to its alignment")]
+    #[error("segment {0:?} capacity cannot hold one slot of its largest size")]
     CapacityBelowMaximumObject(SegmentId),
     #[error("region {0:?} has a slot class too large for local allocator bookkeeping")]
     LocalClassTooLarge(RegionId),
@@ -59,6 +59,12 @@ pub enum CoreError {
     ClassBelowMinimumObject(SegmentId),
     #[error("segment {0:?} has no slot for its maximum object size rounded to its alignment")]
     LargestClassBelowMaximumObject(SegmentId),
+    #[error("staging region {0:?} has invalid buffer sizes")]
+    InvalidStagingBuffers(RegionId),
+    #[error("region {0:?} allocator bookkeeping cannot be allocated")]
+    AllocatorBookkeeping(RegionId),
+    #[error("Local segments need more slot indices than exist above SlotIndex::FIRST_LOCAL")]
+    LocalSlotIndicesExhausted,
     #[error("region {0:?} length {1} does not fit this process's address space")]
     RegionTooLarge(RegionId, u64),
     #[error("descriptor for region {region_id:?} has length {actual}, expected {expected}")]

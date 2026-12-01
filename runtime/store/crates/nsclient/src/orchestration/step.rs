@@ -247,20 +247,18 @@ impl<'a> StepContext<'a> {
         peer
     }
 
-    /// Returns a staging buffer nothing can still access, and wakes the next
-    /// operation that can use it.
+    /// Returns a staging buffer nothing can still access, and wakes the
+    /// operations that can use it.
     pub fn release_staging(&mut self, buffer: StagingBuffer) {
-        if let Some(next) = self.staging().release(buffer) {
-            self.effects.push(Effect::Wake(next));
-        }
+        let woken = self.staging().release(buffer);
+        self.effects.extend(woken.into_iter().map(Effect::Wake));
     }
 
-    /// Removes the operation from the staging queue, and wakes the next
-    /// operation if this one had been woken for a slot it will not take.
+    /// Removes the operation from the staging queue, and wakes the operations
+    /// that can use a slot this one had been woken for but will not take.
     pub fn cancel_staging_wait(&mut self) {
-        if let Some(next) = self.staging().cancel(self.operation) {
-            self.effects.push(Effect::Wake(next));
-        }
+        let woken = self.staging().cancel(self.operation);
+        self.effects.extend(woken.into_iter().map(Effect::Wake));
     }
 }
 

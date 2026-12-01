@@ -426,10 +426,14 @@ progress.
   active-operation limit.
 - **Waiting for staging:** an operation that needs staging when none is free
   waits in `AwaitingStaging`, in a FIFO wait queue, instead of failing.
-  - A release grants the freed slot to the first waiter that fits it, and wakes
-    that waiter by sending a message to its shard. The waiter takes the granted
-    slot when the wake-up arrives, so it never races for it. A slot is free only
-    when no waiter fits it, so a new request may take a free slot.
+  - A release returns the slot to the allocator (where buddy allocation can
+    merge it with free neighbours), grants a buffer to every queued waiter that
+    now fits in queue order, and wakes each by sending a message to its shard.
+    Each waiter takes its granted slot when the wake-up arrives, so it never
+    races for it. A slot is free only when no waiter fits it, so a new request
+    may take a free slot. Because smaller requests are served ahead of larger
+    waiters that do not fit, a steady stream of small requests can starve a
+    large waiter until its staging-wait deadline passes.
   - A waiter that ends its wait while holding a granted slot passes the slot to
     the next fitting waiter.
   - Allocation and queuing happen under the queue's lock, so no release can

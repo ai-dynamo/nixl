@@ -103,7 +103,7 @@ struct NsClientConfig {
     staging_region: RegionConfig,
     segments: HashMap<SegmentId, SegmentConfig>,
     segment_registration_failure_policy: SegmentRegistrationFailurePolicy,
-    client_slot_layout: ClientSlotLayout,
+    allocator: AllocatorConfig, // Buddy { staging_buffers } or SizeClasses { staging_classes, client_slot_layout }
 }
 
 enum SegmentRegistrationFailurePolicy {
@@ -203,6 +203,9 @@ across Global segments. Core accepts no caller-supplied Global layouts.
 
 `NsClientConfig` is the typed runtime configuration contract accepted by Core,
 supplying behavior choices, staging geometry, and segment metadata. Its
+`AllocatorConfig` picks the allocator of staging and the Local segments: buddy
+blocks, with Local slots numbered from `SlotIndex::FIRST_LOCAL` in segment ID
+order, or size classes with an explicit layout. With size classes its
 `ClientSlotLayout` maps every configured Local segment to its assigned range and
 classes; a Global-only configuration uses `ClientSlotLayout::default()`. Segment
 constraints, capacity, and region identity are validated for both authorities.

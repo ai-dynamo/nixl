@@ -8,12 +8,12 @@ use std::ffi::CString;
 use std::sync::Arc;
 
 use nixl_store_allocator::{
-    AllocatorError, CapacitySnapshot, LocalAllocator, LocalSegmentAllocator, SlotAllocation,
-    SlotArena, SlotClass, SlotClassLayout,
+    AllocatorError, BuddyArena, BuddyLayout, CapacitySnapshot, LocalAllocator,
+    LocalSegmentAllocator, SlotAllocation, SlotArena, SlotClass, SlotClassLayout,
 };
 use nixl_store_types::internal::{
-    AllocationAuthority, MemoryType, NixlRemoteDescriptor, PoolEpoch, RegisterRequest,
-    SegmentCapacity, SegmentId, SegmentInfo, SizeClassId,
+    AllocationAuthority, MemoryType, NixlRemoteDescriptor, PoolEpoch, RegionId, RegisterRequest,
+    SegmentCapacity, SegmentId, SegmentInfo, SizeClassId, SlotIndex,
 };
 use nixl_store_types::manager_rpc::PROTOCOL_VERSION;
 use nixl_sys::{MemType, NixlDescriptor};
@@ -22,6 +22,7 @@ use tracing::{debug, error, warn};
 use crate::{
     CoreError, NixlAgent, NixlAgentMetadata, NixlRegionMetadata, NsClientConfig, PrivateMemory,
     Region, RegionConfig, Segment, SegmentConfig, SegmentRegistrationFailurePolicy, SharedMemory,
+    SlotGeometry,
 };
 
 /// A configured segment that was left out because its registration failed.
@@ -73,9 +74,12 @@ impl NsClientRuntime {
     /// succeeded. Returns an error when NIXL is unavailable.
     pub fn start(config: NsClientConfig, agent_name: &str) -> Result<Self, CoreError> {
         let segment_configs = configured_segments(&config);
-        // `NsClientConfig::try_new` has already validated the slot classes of
-        // staging and of every Local segment, so nothing below fails on their
-        // geometry after a NIXL effect.
+        // Build the staging arena before any NIXL effect so staging
+        // bookkeeping failure stops startup cleanly. Each Local segment's
+        // arena is built inside `register_in_order` after its backing memory
+        // is created, so `ContinueWithoutFailedSegments` can skip a segment
+        // whose memory or bookkeeping fails.
+        let staging_arena = region_arena(config.staging_region().id(), config.staging_layout())?;
         let nixl_agent = NixlAgent::new(agent_name)?;
 
         let staging_config = *config.staging_region();
@@ -94,7 +98,7 @@ impl NsClientRuntime {
             &segment_configs,
             config.segment_registration_failure_policy(),
             |segment_config| {
-                let segment = create_segment(&nixl_agent, segment_config)?;
+                let segment = create_segment(&nixl_agent, &config, segment_config)?;
                 debug!(
                     segment_id = segment_config.id().get(),
                     region_id = segment_config.region_id().get(),
@@ -104,7 +108,7 @@ impl NsClientRuntime {
             },
             |segment| {
                 let (segment_id, result) = match segment {
-                    CreatedSegment::Local(mut segment) => (
+                    CreatedSegment::Local(mut segment, _) => (
                         segment.id(),
                         nixl_agent.deregister_region(segment.region_mut()),
                     ),
@@ -123,19 +127,24 @@ impl NsClientRuntime {
             },
         )?;
         let mut local_segments = HashMap::new();
+        let mut local_allocators = Vec::new();
         let mut global_segments = HashMap::new();
         for segment in created {
             match segment {
-                CreatedSegment::Local(segment) => {
+                CreatedSegment::Local(segment, allocator) => {
                     local_segments.insert(segment.id(), segment);
+                    local_allocators.push(allocator);
                 }
                 CreatedSegment::Global(segment) => {
                     global_segments.insert(segment.id(), segment);
                 }
             }
         }
-        let live_local = local_segments.keys().copied().collect::<Vec<_>>();
-        let allocator = Arc::new(local_allocator(&config, &live_local)?);
+        let allocator = Arc::new(build_local_allocator(
+            config.staging_region().id(),
+            staging_arena,
+            local_allocators,
+        )?);
 
         let agent_metadata = nixl_agent.local_metadata()?;
         Ok(Self {
@@ -316,14 +325,22 @@ fn create_global_segment(
 
 /// A registered segment of either authority.
 enum CreatedSegment {
-    Local(Segment<SharedMemory>),
+    Local(Segment<SharedMemory>, LocalSegmentAllocator),
     Global(Segment<PrivateMemory>),
 }
 
-/// Creates one segment's memory and registers it: shared memory for a
-/// Local segment, private memory for a Global one.
+/// One region's built slot arena, matching either configured allocator mode.
+enum RegionArena {
+    Buddy(BuddyArena),
+    SizeClasses(SlotArena),
+}
+
+/// Creates one segment's memory, prepares its Local arena when needed, and
+/// registers it: shared memory for a Local segment, private memory for a
+/// Global one.
 fn create_segment(
     nixl_agent: &NixlAgent,
+    client_config: &NsClientConfig,
     config: SegmentConfig,
 ) -> Result<CreatedSegment, CoreError> {
     match config.allocation_authority() {
@@ -333,8 +350,12 @@ fn create_segment(
                 region_length(config.region())?,
                 config.region().page_size(),
             )?;
+            let allocator = local_segment_allocator(client_config, config.id())?;
             let region = nixl_agent.register_region(config.region(), memory)?;
-            Ok(CreatedSegment::Local(Segment::new(config, region)?))
+            Ok(CreatedSegment::Local(
+                Segment::new(config, region)?,
+                allocator,
+            ))
         }
         AllocationAuthority::Manager => Ok(CreatedSegment::Global(create_global_segment(
             nixl_agent, config,
@@ -342,43 +363,93 @@ fn create_segment(
     }
 }
 
-/// Builds the allocator over staging and the Local segments in `live`, each
-/// from its configured slot classes.
-fn local_allocator(
+/// Builds the arena of a Local segment from its configured slot geometry.
+fn local_segment_allocator(
     config: &NsClientConfig,
-    live: &[SegmentId],
+    segment_id: SegmentId,
+) -> Result<LocalSegmentAllocator, CoreError> {
+    let (segment, layout) = config
+        .segment(segment_id)
+        .zip(config.local_layout(segment_id))
+        .expect("Local segments are configured");
+    Ok(match region_arena(segment.region_id(), layout)? {
+        RegionArena::Buddy(arena) => LocalSegmentAllocator::new(segment_id, arena),
+        RegionArena::SizeClasses(arena) => LocalSegmentAllocator::new(segment_id, arena),
+    })
+}
+
+/// Combines the staging arena and the registered Local segment arenas into a
+/// `LocalAllocator`.
+fn build_local_allocator(
+    staging_region_id: RegionId,
+    staging: RegionArena,
+    segments: Vec<LocalSegmentAllocator>,
 ) -> Result<LocalAllocator, CoreError> {
-    let arena = |region: RegionConfig, classes: &[(SizeClassId, SlotClassLayout)]| {
-        let classes = classes
-            .iter()
-            .map(|(id, layout)| SlotClass::new(*id, *layout))
-            .collect();
-        SlotArena::try_new(region.id(), classes)
-            .map_err(|_| CoreError::InvalidClassGeometry(region.id()))
-    };
-    let staging = arena(*config.staging_region(), config.staging_classes())?;
-    let mut segments = Vec::with_capacity(live.len());
-    for &segment_id in live {
-        let region = config
-            .segment(segment_id)
-            .ok_or(CoreError::UnknownSegmentLayout(segment_id))?
-            .region();
-        let layout = config
-            .client_slot_layout()
-            .segment(segment_id)
-            .ok_or(CoreError::UnknownSegmentLayout(segment_id))?;
-        segments.push(LocalSegmentAllocator::new(
-            segment_id,
-            arena(region, layout.classes())?,
-        ));
+    match staging {
+        RegionArena::Buddy(arena) => LocalAllocator::new(segments, arena),
+        RegionArena::SizeClasses(arena) => LocalAllocator::new(segments, arena),
     }
-    LocalAllocator::new(segments, staging).map_err(|error| {
+    .map_err(|error| {
         error!(
             %error,
             "Local allocator rejected staging and the Local segments"
         );
-        CoreError::InvalidClassGeometry(config.staging_region().id())
+        CoreError::AllocatorBookkeeping(staging_region_id)
     })
+}
+
+/// Builds the slot arena of region `region_id` from its slot geometry.
+fn region_arena(region_id: RegionId, geometry: &SlotGeometry) -> Result<RegionArena, CoreError> {
+    match geometry {
+        SlotGeometry::Buddy {
+            first_slot_index,
+            layout,
+        } => Ok(RegionArena::Buddy(buddy_arena(
+            region_id,
+            *first_slot_index,
+            layout,
+        )?)),
+        SlotGeometry::SizeClasses(classes) => Ok(RegionArena::SizeClasses(size_class_arena(
+            region_id, classes,
+        )?)),
+    }
+}
+
+/// Builds the allocator over staging and the Local segments in `live`, each
+/// divided by its slot geometry.
+#[cfg(test)]
+fn local_allocator(
+    config: &NsClientConfig,
+    live: &[SegmentId],
+) -> Result<LocalAllocator, CoreError> {
+    let staging = region_arena(config.staging_region().id(), config.staging_layout())?;
+    let mut segments = Vec::with_capacity(live.len());
+    for &segment_id in live {
+        segments.push(local_segment_allocator(config, segment_id)?);
+    }
+    build_local_allocator(config.staging_region().id(), staging, segments)
+}
+
+/// Builds the buddy arena of region `region_id`.
+fn buddy_arena(
+    region_id: RegionId,
+    first_slot_index: SlotIndex,
+    layout: &BuddyLayout,
+) -> Result<BuddyArena, CoreError> {
+    BuddyArena::try_new(region_id, first_slot_index, layout.clone())
+        .map_err(|_| CoreError::AllocatorBookkeeping(region_id))
+}
+
+/// Builds the size-class arena of region `region_id`.
+fn size_class_arena(
+    region_id: RegionId,
+    classes: &[(SizeClassId, SlotClassLayout)],
+) -> Result<SlotArena, CoreError> {
+    let classes = classes
+        .iter()
+        .map(|&(id, layout)| SlotClass::new(id, layout))
+        .collect();
+    SlotArena::try_new(region_id, classes).map_err(|_| CoreError::InvalidClassGeometry(region_id))
 }
 
 /// Returns the configured segments in ID order.
@@ -528,7 +599,7 @@ mod tests {
     use nixl_store_types::internal::{AllocationConstraints, RegionId, SlotIndex};
 
     use super::*;
-    use crate::ClientSlotLayout;
+    use crate::{AllocatorConfig, ClientSlotLayout};
 
     fn segment(authority: AllocationAuthority) -> SegmentConfig {
         SegmentConfig::try_new(
@@ -554,9 +625,11 @@ mod tests {
         )];
         let config = NsClientConfig::try_new(
             staging,
-            staging_classes,
+            AllocatorConfig::SizeClasses {
+                staging_classes,
+                client_slot_layout: ClientSlotLayout::default(),
+            },
             vec![global],
-            ClientSlotLayout::default(),
         )
         .unwrap();
 
@@ -727,21 +800,23 @@ mod tests {
         };
         let config = NsClientConfig::try_new(
             RegionConfig::try_new(RegionId::new(1), 64).unwrap(),
-            classes(0, 1),
+            AllocatorConfig::SizeClasses {
+                staging_classes: classes(0, 1),
+                client_slot_layout: ClientSlotLayout::try_new(vec![
+                    crate::SegmentSlotLayout::new(
+                        local(10),
+                        crate::SlotIndexRange::try_new(SlotIndex::new(first), 2).unwrap(),
+                        classes(first, 2),
+                    ),
+                    crate::SegmentSlotLayout::new(
+                        local(20),
+                        crate::SlotIndexRange::try_new(SlotIndex::new(first + 2), 2).unwrap(),
+                        classes(first + 2, 2),
+                    ),
+                ])
+                .unwrap(),
+            },
             vec![segment(10, 2), segment(20, 3)],
-            ClientSlotLayout::try_new(vec![
-                crate::SegmentSlotLayout::new(
-                    local(10),
-                    crate::SlotIndexRange::try_new(SlotIndex::new(first), 2).unwrap(),
-                    classes(first, 2),
-                ),
-                crate::SegmentSlotLayout::new(
-                    local(20),
-                    crate::SlotIndexRange::try_new(SlotIndex::new(first + 2), 2).unwrap(),
-                    classes(first + 2, 2),
-                ),
-            ])
-            .unwrap(),
         )
         .unwrap();
 
@@ -765,5 +840,45 @@ mod tests {
     fn only_dram_is_a_supported_remote_memory_type() {
         assert_eq!(remote_memory_type(MemType::Dram), Some(MemoryType::CpuDram));
         assert_eq!(remote_memory_type(MemType::Vram), None);
+    }
+
+    #[test]
+    fn buddy_local_allocator_covers_only_live_segments() {
+        let local = |id| SegmentId::try_new(id, AllocationAuthority::NsClient).unwrap();
+        let first = SlotIndex::FIRST_LOCAL.get();
+        let segment = |id, region| {
+            SegmentConfig::try_new(
+                local(id),
+                RegionConfig::try_new(RegionId::new(region), 128).unwrap(),
+                AllocationConstraints::new(1, 1, 1),
+                128,
+            )
+            .unwrap()
+        };
+        let config = NsClientConfig::try_new(
+            RegionConfig::try_new(RegionId::new(1), 64).unwrap(),
+            AllocatorConfig::Buddy {
+                staging_buffers: 64..=64,
+            },
+            vec![segment(20, 3), segment(10, 2)],
+        )
+        .unwrap();
+
+        let allocator = local_allocator(&config, &[local(20)]).unwrap();
+        assert_eq!(
+            allocator.allocate_local(local(10), 1),
+            Err(nixl_store_allocator::AllocatorError::UnknownLocalSegment(
+                local(10)
+            ))
+        );
+        let allocation = allocator.allocate_local(local(20), 1).unwrap();
+        assert_eq!(allocation.region_id(), RegionId::new(3));
+        // Segment 10 comes first in ID order and has 128 one-byte blocks.
+        assert_eq!(allocation.slot_index(), SlotIndex::new(first + 128));
+        allocator.release_local(allocation).unwrap();
+        assert_eq!(
+            allocator.local_segment_ids().collect::<Vec<_>>(),
+            vec![local(20)]
+        );
     }
 }

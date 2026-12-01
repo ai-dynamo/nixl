@@ -4,25 +4,27 @@ The approved [NSClient core state design](nsclient-core-state-design.md) is the 
 
 ## Admitting a configuration
 
-The following compilable-style example uses a mixed-authority configuration: a 1024-byte staging region 1, an NSClient-owned segment in a 1024-byte region 2, and a Manager-owned segment in a 2048-byte region 3. `try_new` returns typed `CoreError` values for invalid input and creates no backing memory, allocator, or registration state. A segment's allocation authority is encoded in its `SegmentId`. Only Local (`NsClient`-authority) segments have caller-supplied layouts; the Manager builds Global layouts.
+The following compilable-style example uses a mixed-authority configuration: a 1024-byte staging region 1, an NSClient-owned segment in a 1024-byte region 2, and a Manager-owned segment in a 2048-byte region 3. `try_new` returns typed `CoreError` values for invalid input and creates no backing memory, allocator, or registration state. A segment's allocation authority is encoded in its `SegmentId`. With size classes, only Local (`NsClient`-authority) segments have caller-supplied layouts; the Manager builds Global layouts.
 
 ```rust,no_run
 use nixl_store_allocator::SlotClassLayout;
-use nixl_store_nsclient::{NsClientConfig, ClientSlotLayout, RegionConfig, SegmentConfig, SegmentSlotLayout, SlotIndexRange};
+use nixl_store_nsclient::{AllocatorConfig, NsClientConfig, ClientSlotLayout, RegionConfig, SegmentConfig, SegmentSlotLayout, SlotIndexRange};
 use nixl_store_types::internal::{AllocationAuthority, AllocationConstraints, RegionId, SegmentId, SizeClassId, SlotIndex};
 
 let class = |first, count, capacity, offset, length| SlotClassLayout::try_new(SlotIndex::new(first), count, capacity, offset, capacity, length).unwrap();
 let first_local = SlotIndex::FIRST_LOCAL.get();
 let config = NsClientConfig::try_new(
     RegionConfig::try_new(RegionId::new(1), 1024)?,
-    vec![(SizeClassId::new(1), class(0, 8, 128, 0, 1024))],
+    AllocatorConfig::SizeClasses {
+        staging_classes: vec![(SizeClassId::new(1), class(0, 8, 128, 0, 1024))],
+        client_slot_layout: ClientSlotLayout::try_new(vec![
+            SegmentSlotLayout::new(SegmentId::try_new(10, AllocationAuthority::NsClient).unwrap(), SlotIndexRange::try_new(SlotIndex::FIRST_LOCAL, 8)?, vec![(SizeClassId::new(1), class(first_local, 4, 128, 0, 1024)), (SizeClassId::new(2), class(first_local + 4, 4, 64, 512, 1024))]),
+        ])?,
+    },
     vec![
         SegmentConfig::try_new(SegmentId::try_new(10, AllocationAuthority::NsClient).unwrap(), RegionConfig::try_new(RegionId::new(2), 1024)?, AllocationConstraints::new(1, 128, 1), 1024)?,
         SegmentConfig::try_new(SegmentId::try_new(20, AllocationAuthority::Manager).unwrap(), RegionConfig::try_new(RegionId::new(3), 2048)?, AllocationConstraints::new(1, 256, 1), 2048)?,
     ],
-    ClientSlotLayout::try_new(vec![
-        SegmentSlotLayout::new(SegmentId::try_new(10, AllocationAuthority::NsClient).unwrap(), SlotIndexRange::try_new(SlotIndex::FIRST_LOCAL, 8)?, vec![(SizeClassId::new(1), class(first_local, 4, 128, 0, 1024)), (SizeClassId::new(2), class(first_local + 4, 4, 64, 512, 1024))]),
-    ])?,
 )?;
 
 assert_eq!(config.segments().count(), 2);
@@ -30,11 +32,11 @@ assert_eq!(config.total_memory_bytes(), 4096);
 # Ok::<(), nixl_store_nsclient::CoreError>(())
 ```
 
-Global-only configurations pass `ClientSlotLayout::default()`. Mixed configurations supply a layout for each Local segment and none for Global segments. This example exercises configuration admission.
+Global-only size-class configurations pass `ClientSlotLayout::default()`. Mixed configurations supply a layout for each Local segment and none for Global segments. This example exercises configuration admission.
 
-Admission requires unique segment IDs, a distinct region ID for staging and each segment, and a total memory size that fits in `u64`. For either authority, segment constraints must satisfy Manager admission rules, and capacity must fit the region and hold the maximum object size rounded up to the alignment. A standalone `SegmentConfig` may carry zero total capacity; a complete configuration rejects it.
+Admission requires unique segment IDs, a distinct region ID for staging and each segment, and a total memory size that fits in `u64`. For either authority, segment constraints must satisfy Manager admission rules and capacity must fit the region. Global segments and buddy Local segments must hold one slot of the largest power-of-two size (at or above the maximum object size and alignment); size-class Local segments need only the maximum object size rounded up to the alignment. A standalone `SegmentConfig` may carry zero total capacity; a complete configuration rejects it.
 
-Local slot ranges start at or above `SlotIndex::FIRST_LOCAL` and are pairwise disjoint. Staging and Local classes must fit their actual regions, have unique class IDs and slot capacities, and have representable allocator bookkeeping: one `usize` free-list entry per slot. Local classes must also fit their assigned index range and segment capacity. Their offsets and strides are aligned relative to the region start; each slot holds the rounded minimum object, and the largest holds the rounded maximum object. Staging indices do not participate in peer identity and are not restricted by `FIRST_LOCAL`. Global layouts are built by the Manager from the advertised capacity and allocation constraints.
+`AllocatorConfig` picks the allocator of staging and every Local segment: `SizeClasses`, described next, or `Buddy`, the default of the config file, which splits staging and each Local segment into buddy blocks and numbers Local slots from `SlotIndex::FIRST_LOCAL` in segment ID order. With size classes, local slot ranges start at or above `SlotIndex::FIRST_LOCAL` and are pairwise disjoint. Staging and Local classes must fit their actual regions, have unique class IDs and slot capacities, and have representable allocator bookkeeping: one `usize` free-list entry per slot. Local classes must also fit their assigned index range and segment capacity. Their offsets and strides are aligned relative to the region start; each slot holds the rounded minimum object, and the largest holds the rounded maximum object. Staging indices do not participate in peer identity and are not restricted by `FIRST_LOCAL`. Global layouts are built by the Manager from the advertised capacity and allocation constraints.
 
 Run focused checks with:
 
@@ -94,7 +96,9 @@ nixl-store-nsclient --config /etc/nixl-store/nsclient.toml --manager 127.0.0.1:5
 A command-line option overrides the file, and the file overrides the built-in
 value. Every top-level key and table is optional; inside a table,
 `[[staging.classes]]` needs `count` and `size` and `[[global_segment]]` needs
-`length`. An unknown key is an error, and NSClient exits
+`length`. The top-level `allocator` is `"buddy"` (the default), which takes
+`length`, `min_buffer` and `max_buffer` in `[staging.buddy]`, or `"size_classes"`,
+which takes `[[staging.classes]]`. An unknown key is an error, and NSClient exits
 with status 1 on an invalid file before it sets up any memory. Relative paths
 in the file are relative to the working directory, as for `--socket`.
 Durations in the file are strings: `"<n>s"`, `"<n>ms"` or `"<n>us"`.

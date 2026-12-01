@@ -201,7 +201,7 @@ size or the number of stored values. Today's size-class allocator is
 - Local segments are configured by their allocation constraints and their
   index range; class layouts go away.
 - Staging is configured by its length and its smallest and largest buffer
-  sizes, for example `[staging] length, min_buffer, max_buffer`, with defaults
+  sizes, for example `[staging.buddy] length, min_buffer, max_buffer`, with defaults
   that match today's 16 x 64 KiB (1 MiB of 64 KiB buffers). This replaces
   `[[staging.classes]]`.
 
@@ -215,12 +215,10 @@ size or the number of stored values. Today's size-class allocator is
 - A segment with a tiny minimum object size and a large capacity can exceed
   the slot index budget and be rejected.
 - `StagingPool` relies on "a free buffer never has a fitting waiter". With
-  buddy, a released buffer that fits no waiter is freed and may merge with its
-  free buddy into a block that a waiter does fit, so the pool must offer the
-  merged block to the first waiter that now fits. Before the release every
-  free block was smaller than every waiter, and the merged block is at most
-  twice the largest of them, so at most one waiter can fit it: a release still
-  wakes at most one operation, and the callers do not change.
+  buddy, a released buffer returns to the allocator first, where it can merge
+  with a free buddy into a block that a larger waiter fits, or be split across
+  several smaller waiters. The pool then reserves a buffer for every queued
+  waiter that fits, in queue order, so a release can wake several operations.
 
 ## Drawbacks
 
