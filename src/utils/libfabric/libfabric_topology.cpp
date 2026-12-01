@@ -50,10 +50,11 @@ nixlLibfabricTopology::nixlLibfabricTopology(const nixl_b_params_t &custom_param
       avg_numa_speed(0),
       avg_nic_speed(0),
       avg_nic_upstream_speed(0),
-      has_pcie_devices_(false) {
+      has_pcie_devices_(false),
+      nics_set_(false) {
 
     // NOTE: corresponding env var is NIXL_LIBFABRIC_NICS, and it overrides the custom parameter
-    LibfabricUtils::getCustomStringParam(custom_params, "nics", nics_);
+    nics_set_ = LibfabricUtils::getCustomStringParam(custom_params, "nics", nics_) == NIXL_SUCCESS;
     std::transform(
         nics_.begin(), nics_.end(), nics_.begin(), [](unsigned char c) { return std::tolower(c); });
 
@@ -1404,7 +1405,7 @@ nixlLibfabricTopology::pathDistance(hwloc_obj_t from, hwloc_obj_t to, hwloc_obj_
 
 void
 nixlLibfabricTopology::selectNics() {
-    const bool set_by_user = !nics_.empty();
+    const bool set_by_user = nics_set_;
     if (provider_name != "efa") {
         if (set_by_user) {
             NIXL_WARN << "nics=" << nics_ << " applies to EFA devices only; ignored for provider "

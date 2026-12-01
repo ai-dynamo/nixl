@@ -143,6 +143,8 @@ private:
 
     // Kind of EFA device the "nics" setting keeps: "rdma" (the default) or "converged"
     std::string nics_;
+    // True when the setting was given, even as an empty value
+    bool nics_set_;
 
     // NIXL topology-aware grouping algorithm methods
     nixl_status_t

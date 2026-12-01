@@ -2043,6 +2043,16 @@ testNicsSetting() {
          gb200_converged,
          false,
          {}},
+        // an empty environment variable still overrides the parameter, and falls back to rdma
+        {"p6e-gb200.36xl",
+         "p6e-gb200.36xl-topo.xml",
+         16,
+         400,
+         "converged",
+         "",
+         gb200_rdma,
+         true,
+         {}},
         {"p5en.48xl", "p5en.48xl-topo.xml", 16, 200, "rdma", nullptr, {}, true, {}},
         // no converged device, or an unknown value, which falls back to rdma: every device stays
         {"p5en.48xl", "p5en.48xl-topo.xml", 16, 200, "converged", nullptr, {}, true, {}},
