@@ -321,6 +321,12 @@ if cuda_dep.found()
     # Build all CUDA targets with C++20 to match the core's standard and ABI.
     add_project_arguments('-std=c++20', language: 'cuda')
 
+    # Meson passes nvcc -G exactly when the debug option is true. Define DEBUG
+    # in that same case so the extra __syncthreads and forced inlines follow -G.
+    if get_option('debug')
+        add_project_arguments('-DDEBUG=1', language: 'cuda')
+    endif
+
     add_project_link_arguments(nvcc_flags_link, language: 'cuda')
 
     # When a sanitizer is enabled, forward its runtime to the nvcc-driven link so

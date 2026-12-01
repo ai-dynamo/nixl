@@ -136,17 +136,6 @@ nixl_ep_rpath += ':' + nixl_lib_dir
 nixl_ep_rpath += ':' + join_paths(nixl_lib_dir, 'core')
 nixl_ep_rpath += ':' + join_paths(nixl_lib_dir, 'plugins')
 
-# For now, nixl ep cannot be built with -G due to register usage limits;
-# build the EP target as release even in a global debug build (same flags
-# we ship in release wheels), and add -g back so we keep debug symbols.
-# Override buildtype, optimization, and debug explicitly so a global
-# buildtype=debug cannot leak --device-debug (-G) onto the EP nvcc line.
-nixl_ep_override_options = []
-if get_option('buildtype') == 'debug'
-    nixl_ep_override_options = ['buildtype=release', 'optimization=3', 'debug=false']
-    nixl_ep_cpp_args += ['-g']
-endif
-
 nixl_ep_install_rpath = join_paths(get_option('prefix'), get_option('libdir'))
 nixl_ep_install_rpath += ':' + join_paths(get_option('prefix'), get_option('libdir'), 'plugins')
 nixl_ep_install_rpath += ':' + torch_lib_dir
@@ -169,7 +158,6 @@ nixl_ep_ext = py.extension_module(nixl_ep_ext_name,
     link_with: [nixl_lib],
     build_rpath: nixl_ep_rpath,
     install_rpath: nixl_ep_install_rpath,
-    override_options: nixl_ep_override_options,
     install: true,
 )
 

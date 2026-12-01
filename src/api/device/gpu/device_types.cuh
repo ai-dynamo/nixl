@@ -27,6 +27,12 @@
 
 #include <nixl_types.h>
 
+#if DEBUG
+#define NIXL_DEBUG_FORCEINLINE __forceinline__
+#else
+#define NIXL_DEBUG_FORCEINLINE
+#endif
+
 namespace nixl::gpu {
 
 /**
