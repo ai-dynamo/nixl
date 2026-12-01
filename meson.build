@@ -459,14 +459,9 @@ if ucx_path != ''
   endif
 else
   ucx_dep = dependency('ucx', modules: ['ucx::ucs', 'ucx::ucp', 'ucx::uct'], required: false)
-  if ucx_dep.found()
-    # The UCX CMake package does not export ucx::ucm, so find libucm separately,
-    # also in the UCX library directory, which may be outside of the default paths
-    ucx_libdir = ucx_dep.get_variable(pkgconfig: 'libdir', default_value: '')
-    ucm_dep = cpp.find_library('ucm',
-                               dirs: ucx_libdir != '' ? [ucx_libdir] : [],
-                               required: true)
-    ucx_dep = declare_dependency(dependencies: [ucx_dep, ucm_dep])
+  # The pkg-config files already link libucm, but the UCX CMake package does not export it
+  if ucx_dep.found() and ucx_dep.type_name() == 'cmake'
+    ucx_dep = declare_dependency(dependencies: [ucx_dep, cpp.find_library('ucm', required: true)])
   endif
 endif
 

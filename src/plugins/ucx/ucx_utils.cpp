@@ -334,8 +334,10 @@ nixlUcxEp::atomicAdd(uint64_t value,
     }
 
     ucp_request_param_t param = {
-        .op_attr_mask = UCP_OP_ATTR_FIELD_DATATYPE,
+        .op_attr_mask = UCP_OP_ATTR_FIELD_DATATYPE | UCP_OP_ATTR_FIELD_MEMORY_TYPE,
         .datatype = ucp_dt_make_contig(sizeof(uint64_t)),
+        // The operand is a host stack variable, so skip memory type detection
+        .memory_type = UCS_MEMORY_TYPE_HOST,
     };
 
     const ucs_status_ptr_t request =
