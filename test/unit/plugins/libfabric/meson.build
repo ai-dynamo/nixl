@@ -65,3 +65,12 @@ if get_option('buildtype') != 'release'
 
     test('libfabric_cq_error_test', libfabric_cq_error_test, timeout: 120)
 endif
+
+libfabric_cross_rail_test = executable('libfabric_cross_rail_test',
+        'libfabric_cross_rail_test.cpp',
+        dependencies: libfabric_backend_test_dep,
+        include_directories: libfabric_test_include_directories,
+        cpp_args: ['-DHAVE_LIBFABRIC'],
+        install: true)
+
+test('libfabric_cross_rail_test', libfabric_cross_rail_test, timeout: 180)

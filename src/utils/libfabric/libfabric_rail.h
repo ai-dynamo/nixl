@@ -28,6 +28,7 @@
 #include <shared_mutex>
 #include <atomic>
 #include <thread>
+#include <optional>
 #include <ostream>
 #include <stack>
 #include <cstddef>
@@ -644,6 +645,15 @@ public:
     void
     setXferErrorCallback(std::function<void(uint16_t, uint32_t, uint32_t)> callback);
 
+    /** Set the function postWrite()/postRead() call on every
+     *  NIXL_LIBFABRIC_RETRY_ALL_RAILS_INTERVAL-th EAGAIN retry when no progress thread runs
+     *  (other retries progress only this rail). The
+     *  rail manager sets it to progress all active rails: clearing an EAGAIN can need another
+     *  rail's progress (shm to a same-host endpoint waits for that endpoint to answer its
+     *  connection request). Without it, only this rail is progressed. */
+    void
+    setRetryProgressCallback(std::function<nixl_status_t()> callback);
+
     // Optimized resource management methods
     /** Allocate control request with size validation */
     [[nodiscard]] nixlLibfabricReq *
@@ -687,6 +697,13 @@ private:
     using post_ring_t = MpscRing<nixlLibfabricPostRequest>;
     post_ring_t post_ring_;
 
+    // A post that returned -FI_EAGAIN, retried before anything else on the next drainPostQueue()
+    // pass. Only the PT touches it. Retrying in place instead could spin forever: clearing the
+    // EAGAIN can take progress on another rail (shm to a same-host endpoint waits for that
+    // endpoint to answer its connection request), and the PT reaches other rails only after
+    // drainPostQueue() returns.
+    std::optional<nixlLibfabricPostRequest> deferred_post_;
+
     // the post/poll interleave ratio constants
     static constexpr size_t POST_MAX_BATCH_SIZE = 256;
     static constexpr size_t POST_POLL_INTERLEAVE_RATIO = 32;
@@ -711,6 +728,12 @@ private:
     std::function<void(uint64_t, uint32_t)> xferIdCallback;
     std::function<void(const std::string &)> handshakeCallback;
     std::function<void(uint16_t, uint32_t, uint32_t)> xferErrorCallback;
+    std::function<nixl_status_t()> retryProgressCallback;
+
+    /** Progress made between EAGAIN retries of a direct post (no progress thread): this rail,
+     *  and all active rails every NIXL_LIBFABRIC_RETRY_ALL_RAILS_INTERVAL-th attempt */
+    nixl_status_t
+    progressForRetry(int attempt);
 
     // fi_addr_t -> local agent index, indexed directly by fi_addr_t (dense, as the AV is
     // FI_AV_TABLE). Written at connection setup, read on the completion path.
