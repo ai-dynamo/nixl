@@ -22,7 +22,14 @@
 #include <gpu/device_types.cuh>
 #include <gpu/impl/level_utils.cuh>
 
-#if !defined(NIXL_DISABLE_UCX_DEVICE_API) && __has_include(<ucp/api/device/ucp_device_impl.h>)
+// Select the enabled DOCA SDK before UCX can include its bundled legacy headers.
+#include <gpu/impl/gpunetio/device_gpunetio.cuh>
+
+namespace nixl::gpu::impl::gpunetio {
+inline constexpr bool available = NIXL_GPUNETIO_DEVICE_API_HAS_SDK_PROFILE;
+}
+
+#if __has_include(<ucp/api/device/ucp_device_impl.h>)
 #include <gpu/impl/ucx/device_ucx.cuh>
 
 namespace nixl::gpu::impl::ucx {
@@ -56,31 +63,13 @@ getPtr(nixlMemViewH, size_t) {
     return nullptr;
 }
 
+template<level_t level>
+__device__ nixl_status_t
+flush(const nixlMemViewH &, unsigned) {
+    return NIXL_ERR_NOT_SUPPORTED;
+}
+
 } // namespace nixl::gpu::impl::ucx
-#endif
-
-#if defined(NIXL_ENABLE_GPUNETIO_DEVICE_API) && NIXL_ENABLE_GPUNETIO_DEVICE_API
-#include <gpu/impl/gpunetio/device_gpunetio.cuh>
-
-namespace nixl::gpu::impl::gpunetio {
-inline constexpr bool available = true;
-} // namespace nixl::gpu::impl::gpunetio
-#else
-namespace nixl::gpu::impl::gpunetio {
-inline constexpr bool available = false;
-
-template<level_t level>
-__device__ nixl_status_t
-getXferStatus(xferStatusH &) {
-    return NIXL_ERR_NOT_SUPPORTED;
-}
-
-template<level_t level>
-__device__ nixl_status_t
-put(const memViewElem &, const memViewElem &, size_t, unsigned, uint64_t, xferStatusH *) {
-    return NIXL_ERR_NOT_SUPPORTED;
-}
-} // namespace nixl::gpu::impl::gpunetio
 #endif
 
 // The proxy implementation needs only CUDA, so unlike the UCX arm it is always
@@ -103,7 +92,7 @@ namespace detail {
     template<exec_mode_t mode>
     __device__ __forceinline__ exec_mode_t
     executionMode(const memViewWrapper &view) {
-        static_assert(buildable<mode>, "The fixed execution mode needs its device API enabled");
+        static_assert(buildable<mode>, "UCX_DIRECT needs UCX's GPU device API");
         if constexpr (mode == exec_mode_t::DYNAMIC) {
             return view.execution_mode;
         } else {
@@ -115,7 +104,7 @@ namespace detail {
     template<exec_mode_t mode>
     __device__ __forceinline__ exec_mode_t
     executionMode(const xferStatusH &status) {
-        static_assert(buildable<mode>, "The fixed execution mode needs its device API enabled");
+        static_assert(buildable<mode>, "UCX_DIRECT needs UCX's GPU device API");
         if constexpr (mode == exec_mode_t::DYNAMIC) {
             return status.mode;
         } else {
@@ -163,7 +152,7 @@ put(const memViewElem &src,
     unsigned channel_id,
     uint64_t flags,
     xferStatusH *xfer_status) {
-    if (src.mvh == nullptr || dst.mvh == nullptr) {
+    if (!src.mvh || !dst.mvh) {
         return NIXL_ERR_INVALID_PARAM;
     }
     const auto *src_view = detail::asDeviceMemView(src.mvh);
@@ -179,23 +168,10 @@ put(const memViewElem &src,
     } else if (execution_mode == exec_mode_t::PROXY) {
         status = proxy::put<level>(backend_src, backend_dst, size, channel_id, flags, xfer_status);
     } else if (execution_mode == exec_mode_t::GPUNETIO_DIRECT) {
-        if constexpr (level != level_t::THREAD) {
-            return NIXL_ERR_NOT_SUPPORTED;
-        }
-        if (src_view->execution_mode != exec_mode_t::GPUNETIO_DIRECT ||
-            dst_view->execution_mode != exec_mode_t::GPUNETIO_DIRECT ||
-            backend_src.mvh == nullptr || backend_dst.mvh == nullptr || xfer_status == nullptr ||
-            (xfer_status->mode != exec_mode_t{} && xfer_status->mode != execution_mode)) {
+        if (src_view->execution_mode != execution_mode) {
             return NIXL_ERR_INVALID_PARAM;
         }
-#if defined(NIXL_ENABLE_GPUNETIO_DEVICE_API) && NIXL_ENABLE_GPUNETIO_DEVICE_API
-        if ((mode == exec_mode_t::GPUNETIO_DIRECT || xfer_status->mode == execution_mode) &&
-            gpunetio::isStatusInProgress(*xfer_status)) {
-            return NIXL_ERR_REPOST_ACTIVE;
-        }
-#endif
-        status =
-            gpunetio::put<level>(backend_src, backend_dst, size, channel_id, flags, xfer_status);
+        return gpunetio::put<level>(backend_src, backend_dst, size, channel_id, flags, xfer_status);
     } else {
         status = NIXL_ERR_INVALID_PARAM;
     }
@@ -205,12 +181,40 @@ put(const memViewElem &src,
 
 template<level_t level, exec_mode_t mode>
 __device__ nixl_status_t
+get(const memViewElem &dst,
+    const memViewElem &src,
+    size_t size,
+    unsigned channel_id,
+    uint64_t flags,
+    xferStatusH *status) {
+    if (!src.mvh || !dst.mvh) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
+    const auto *remote = detail::asDeviceMemView(src.mvh);
+    const auto *local = detail::asDeviceMemView(dst.mvh);
+    const auto execution_mode = detail::executionMode<mode>(*remote);
+    if (execution_mode != exec_mode_t::GPUNETIO_DIRECT) {
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
+    if (local->execution_mode != execution_mode) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
+    return gpunetio::get<level>({local->backend_memview, dst.index, dst.offset},
+                                {remote->backend_memview, src.index, src.offset},
+                                size,
+                                channel_id,
+                                flags,
+                                status);
+}
+
+template<level_t level, exec_mode_t mode>
+__device__ nixl_status_t
 atomicAdd(uint64_t value,
           const memViewElem &counter,
           unsigned channel_id,
           uint64_t flags,
           xferStatusH *xfer_status) {
-    if (counter.mvh == nullptr) {
+    if (!counter.mvh) {
         return NIXL_ERR_INVALID_PARAM;
     }
     const auto *view = detail::asDeviceMemView(counter.mvh);
@@ -234,9 +238,6 @@ atomicAdd(uint64_t value,
 template<exec_mode_t mode>
 __device__ inline void *
 getPtr(nixlMemViewH mvh, size_t index) {
-    if (mvh == nullptr) {
-        return nullptr;
-    }
     const auto *view = detail::asDeviceMemView(mvh);
     switch (detail::executionMode<mode>(*view)) {
     case exec_mode_t::UCX_DIRECT:
@@ -245,6 +246,25 @@ getPtr(nixlMemViewH mvh, size_t index) {
         return proxy::getPtr(view->backend_memview, index);
     default:
         return nullptr;
+    }
+}
+
+template<level_t level, exec_mode_t mode>
+__device__ nixl_status_t
+flush(const nixlMemViewH &remote, unsigned channel_id) {
+    if (!remote) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
+    const auto *view = detail::asDeviceMemView(remote);
+    switch (detail::executionMode<mode>(*view)) {
+    case exec_mode_t::UCX_DIRECT:
+        return ucx::flush<level>(view->backend_memview, channel_id);
+    case exec_mode_t::PROXY:
+        return NIXL_ERR_NOT_SUPPORTED;
+    case exec_mode_t::GPUNETIO_DIRECT:
+        return NIXL_ERR_NOT_SUPPORTED;
+    default:
+        return NIXL_ERR_INVALID_PARAM;
     }
 }
 

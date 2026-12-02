@@ -32,28 +32,16 @@ Stream attached mode is optimal when the application has a sequence of CUDA task
 
 Stream pool mode instead is when applications mostly wants to process data on the CPU but still wants to take the advange of GPU taking care of network communications in a parallel way (every CUDA communication kernel will be executed in parallel to others on a different stream).
 
-## Native GPU PUT (opt-in)
-
-Build with `-Dgpunetio_device_api=enabled` and select the backend parameter
-`native_device_api=true` to submit and query a PUT from application CUDA code
-through NIXL's public device API. This mode uses one data QP, one remote peer,
-and one accepted, unretired PUT at a time. It supports THREAD scope and ordinary
-VRAM on the execution GPU; host READ/WRITE and notifications are unavailable
-in native mode. The default host path is unchanged. See
-[the native API guide](../../../README_GPUNETIO.md) for lifetime requirements,
-the supported SDK contract and paired correctness commands.
-
 ## Input parameters
 
 `data_qp_count` optionally selects 1–4 WRITE QPs per peer (default 1). Both peers
 must use the same count. Counts above 1 retain a dedicated READ QP, stripe WRITE
 chunks over one block per QP in a single kernel launch and require
 `data_qp_count <= cuda_streams <= 4`.
-The final chunk waits for all preceding chunks and the previous peer WRITE
-before posting, preserving ordering-tail/notification semantics. Each block
+Each block
 posts its non-final chunks and publishes arrival without waiting for other
-blocks. The last arriving block posts the final chunk after the existing RDMA
-completion checks. Requests share one posting stream, avoiding cross-stream
+blocks. The last arriving block posts the final chunk. Requests share one
+posting stream, avoiding cross-stream
 events while potentially reducing overlap between requests. Attached CUDA
 streams are supported for WRITE only with count 1. Single-QP mode preserves the
 legacy OOB format; multi-QP mode uses a versioned QPN exchange.
@@ -64,7 +52,157 @@ DOCA GPUNetIO backend takes these input parameters:
 - oob_port: TCP port used to listen for OOB connection setup. It must be an integer in the inclusive range [1, 65535] and defaults to 6544. Set a distinct port for each GPUNETIO backend sharing a host network namespace.
 - gid_index: RoCE GID table index, in [0, 255]. Defaults to 0; select the GID for the test fabric when a non-default index is required.
 - gpu_devices: GPU CUDA ID to be used during the execution (e.g. 0). Current release supports only 1 GPU device.
-- cuda_streams: how many CUDA streams the backend should created at setup time in the internal pool. Relevant only if the application wants to use the "stream pool" mode. If this parameter is not specified, default value is `DOCA_POST_STREAM_NUM`.
+- write_stripe: WRITE distribution across QPs: `slots` (default) or `bytes`. Byte balancing can help use multiple physical links with RoCE LAG.
+- write_stripe_min_bytes: minimum bytes per WRITE QP in `bytes` mode (default `4194304`); must be positive.
+- cuda_streams: how many CUDA streams the backend should create at setup time in the internal pool. Relevant only if the application wants to use the "stream pool" mode. It must be an integer in the inclusive range [1, 4]; if this parameter is not specified, default value is `DOCA_POST_STREAM_NUM` (4).
+
+### GPU-initiated GET and PUT
+
+Native view storage uses CUDA stream-ordered allocation and requires CUDA memory-pool support.
+Uploads and lane snapshots use an engine-private nonblocking stream. Callers must
+finish their kernels and retire NIC work before releasing views or destroying the engine;
+active or failed lanes retain their backing resources.
+DOCA QP unexport can wait in CUDA host-memory unregistration even for unrelated
+persistent kernels. Stop such kernels before destroying a backend. This SDK
+teardown constraint does not require a device-wide wait during view preparation.
+
+Build with `-Dgpunetio_device_api=enabled` and create a GPUNETIO backend with
+`native_device_api=true`. Native GET and PUT use registered local VRAM and
+registered remote VRAM or pinned Host memory. It does not support host
+transfer requests or notifications. `native_qp_count=1` keeps the existing
+single-QP default. Native mode can opt into a backend-owned pool of up to32
+active data QPs with `native_qp_count=N` on both peers. One agent/backend and
+one memory registration serve the entire pool. Legacy stream-mode WRITE uses
+the separate `data_qp_count` option and remains limited to4. The default
+backend remains in stream mode.
+
+Prepare local and remote views once, then select a channel per GET or PUT call with
+`channel_id` in `[0,native_qp_count)`. GET uses the standard destination-first
+signature and requires no caller scratch. PUT uses the source-first signature
+`put(src, dst, bytes, channel, flags, status)`.
+
+```cpp
+// Device code; views were prepared with agent.prepMemView on the host.
+nixl::gpu::xferStatusH status{};
+auto rc = nixl::gpu::get({local_view, 0, 0}, {remote_view, 0, 0},
+                          bytes, 3, nixl::gpu::flags::defer, &status);
+// Check rc == NIXL_IN_PROG before using the accepted request.
+while (rc == NIXL_IN_PROG) {
+    rc = nixl::gpu::getXferStatus(status);
+}
+// Check rc == NIXL_SUCCESS before consuming data or reusing buffers.
+```
+
+GET, PUT and getXferStatus support THREAD, WARP and BLOCK
+cooperation with one-dimensional blocks. WARP calls require all 32 lanes of a
+full warp; BLOCK calls require every thread in the block. A collective call
+requires matching arguments and a shared status handle when one is supplied.
+GRID returns
+`NIXL_ERR_NOT_SUPPORTED`. `getPtr` returns nullptr because an RDMA registration
+does not provide a local mapping of remote memory. GPUNETIO atomicAdd and flush
+return `NIXL_ERR_NOT_SUPPORTED` in this implementation.
+
+GET and PUT validate the entire requested range before posting and split transfers
+above the SDK WQE limit into bounded chunks. A status covers the complete request.
+A successful submission returns `NIXL_IN_PROG`. Its status pointer is optional.
+Supply a status on the last GET or PUT in each channel's sequence and poll it to a
+terminal result. Its successful FIFO completion also covers earlier statusless
+requests on that channel. A supplied status can be polled in any order and reused
+once its request is final: retired by a status poll or on a failed channel;
+reusing it earlier returns
+`NIXL_ERR_REPOST_ACTIVE`. Until getXferStatus has returned a terminal result for
+a status, polling it or passing it to `get` or `put` reads the state of the channel that
+accepted the request, so the engine that owns the channel must still exist.
+After that engine is torn down, reset the status (`xferStatusH{}`) before using
+it again. Every CQE is checked in FIFO order, including those
+from requests without a status. Completed requests stay complete if a later
+request fails; the failed channel rejects new work until teardown.
+
+`flags::defer` postpones doorbell publication until a nondeferred submission,
+status poll, or queue-capacity pressure drives progress. Other flags are
+rejected. Multiple producers may submit on the same channel; a per-channel lock
+serializes queue reservation and completion checks, and contending callers spin
+until it is released. When the channel queue is full, a submission waits under that
+lock until completions free a slot. With an unresponsive peer this lasts until
+the transport reports an error, and other requests on the channel wait behind it.
+Concurrent requests on different channels remain independent. A channel held by a backend readSession returns
+`NIXL_ERR_NOT_ALLOWED` to standard calls until the session finishes.
+
+getXferStatus acquires completed RDMA reads before reporting success.
+The completion path checks every CQE, including requests without a status.
+A nondeferred last GET or PUT publishes earlier deferred requests; polling its status
+provides their completion boundary.
+
+The backend-specific readSession extension retains its prepared-lane selector:
+set `nixl_opt_args_t::customParam` to `"native_channel=N"` when preparing matching
+local/remote views. Omitted/empty selects channel 0. This selector only affects
+readSession; standard operations use their explicit channel argument. Rebuild
+experimental scalar callers using `get(dst, src, bytes, channel, flags, status)`;
+the earlier extra-scratch scalar overload has been removed. This native
+context uses device-view ABI 3, distinct from the earlier ABI 2 context layout.
+Rebuild device consumers with the matching backend; layout IDs are checked for
+exact equality.
+
+Each pool channel has independent ownership, generations, SQ/CQ and FIFO
+submission/completion tracking. Independent GETs may be in flight concurrently,
+including on the same channel. Keep in-flight GET destination ranges disjoint.
+Before consuming or reusing a destination, or issuing a GET that depends on its
+data, wait for its status (or a later GET's status on the same channel) to return
+`NIXL_SUCCESS`. Batch owners follow the readSession polling/retirement
+contract below.
+
+PUT publishes source stores from every participating thread before the leader
+posts the WRITE. Keep source buffers unchanged and registered until their PUT
+status, or a later request's status on the same channel, returns `NIXL_SUCCESS`.
+That completion permits local source reuse. A remote GPU consumer requires its
+own visibility protocol before reading the target; local PUT completion alone
+provides no remote-kernel synchronization.
+
+The native pool remains one peer per engine. Re-preparing a
+bound channel does not reset its generation or credits. Views retain their MR pins while any channel is busy or failed, until safe teardown. Both peers must configure the
+same native pool size; a mismatched pool is rejected, not silently resized.
+
+The pool reuses the versioned multi-QP connection exchange. For pools larger
+than one, the legacy dedicated QP is retained for wire compatibility; the
+additional data-QP set supplies the active native channels. Native setup does
+not allocate the legacy CPU-mapped striped-WRITE completion counter.
+
+The experimental split-phase session also offers `acquireFifo()` and
+`pollFifo(ticket)` for single-thread, ordered checks through the public DOCA
+poll helper. `pollFifo` rejects out-of-order tickets and `retire` rejects a
+range that has not been checked. Do not mix this mode with parallel `poll` in
+one session. The default public-only profile does not reference the SDK
+internal CQ helper; a non-FIFO session cannot reserve READs, and parallel
+`poll()` returns `NIXL_ERR_NOT_SUPPORTED`. A non-FIFO `acquire()` can still be
+used for lane qualification and then finished without reserving. To experiment with the unsupported private helper, define
+`NIXL_GPUNETIO_PUBLIC_FIFO_ONLY=0` consistently in every CUDA consumer.
+Applications must still retire successful reads, perform any required
+consistency operation and keep all graph resources alive. The public FIFO mode has workload-dependent cost.
+
+When combining GPUNETIO and UCX device code, include `<gpu/nixl_device.cuh>`
+before any UCX device header. This selects the installed DOCA SDK before UCX's
+bundled legacy headers, which reuse its include guards.
+
+CUDA consumers define `NIXL_ENABLE_GPUNETIO_DEVICE_API=1` and include
+`<gpu/nixl_device.cuh>` for scalar `get`, or
+`<gpu/impl/gpunetio/device_gpunetio_batch.cuh>` for the backend-specific
+`nixl::gpu::gpunetio::experimental::readSession`. Builds require DOCA 3.5 or newer;
+hardware qualification uses DOCA 3.5. Its opt-in parallel batch completion path uses an internal SDK
+helper; that path has no SDK compatibility guarantee. For batch reads, one CTA owns a session;
+the caller must synchronize WQE builders, poll every completion, retire in FIFO
+order, and keep the views, registrations and buffers alive until work retires.
+When required, `postConsistency` also needs a registered disjoint scratch byte.
+Standard GET checks the exported QP's `need_mcst` capability. When required, it
+appends a one-byte DUMP using the registered GET destination and completes the
+status only after both READ and DUMP CQEs have been checked. No caller scratch
+buffer is needed; retain the destination until successful completion. The
+experimental `readSession` path still requires `need_mcst=false` and returns
+`NIXL_ERR_NOT_SUPPORTED` before posting otherwise. Hardware qualification of
+MCST ordering requires a QP that actually reports `need_mcst=true`; forcing the
+branch on an H20 only checks queue mechanics and buffer integrity.
+An unsuccessful or abandoned operation must be failed and its resources kept
+until the engine is safely torn down. For a standard GET example, see
+`benchmark/nixlbench` with `--use_device_api --backend GPUNETIO --op_type READ`.
 
 ## Example
 
@@ -76,6 +214,18 @@ NIXL bench also has the option to specify the DOCA GPUNetIO backend. An example 
 ```
 
 ## Caveats
+
+### Descriptor size
+
+One RDMA operation carries at most `DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE` (1 GiB), so a larger
+descriptor is posted as several consecutive operations of at most 1 GiB each. A request holds at
+most 32 x 512 operations; `prepXfer` rejects larger requests with `NIXL_ERR_INVALID_PARAM`.
+
+### Notifications
+
+Each peer has 4096 notification send buffers. A prepared request with a notification owns one
+until the request is released, and `genNotif` holds one while it sends. When all of them are owned,
+`prepXfer` and `genNotif` return `NIXL_ERR_BACKEND`.
 
 ### Comparing striped WRITE submission designs
 

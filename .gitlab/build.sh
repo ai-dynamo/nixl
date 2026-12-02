@@ -36,7 +36,7 @@ EXTRA_BUILD_ARGS=${3:-""}
 NIXL_BUILD_DIR=${NIXL_BUILD_DIR:-nixl_build}
 NIXLBENCH_BUILD_DIR=${NIXLBENCH_BUILD_DIR:-nixlbench_build}
 # UCX_VERSION is the version of UCX to build override default with env variable.
-UCX_VERSION=${UCX_VERSION:-v1.23.x}
+UCX_VERSION=${UCX_VERSION:-v1.24.x}
 # LIBFABRIC_VERSION is the version of libfabric to build override default with env variable.
 LIBFABRIC_VERSION=${LIBFABRIC_VERSION:-v2.7.0}
 # Abseil and gRPC versions for consistent toolchain build.
@@ -207,35 +207,34 @@ else
         mpmath typing-extensions sympy numpy \
         networkx MarkupSafe fsspec filelock jinja2 nanobind
 
-    # Use system torch if present (>=2.7), else install it from the CUDA-matched
-    # PyTorch index. Detection mirrors contrib/Dockerfile (#1383); the
-    # nvcr.io/nvidia/pytorch base ships torch and has no cu133 wheel index.
+    # Use system torch if present (>=2.7), else install it from the PyTorch
+    # index; the nvcr.io/nvidia/pytorch base ships torch.
     if _torch_check_err=$(python3 -c "import torch; v=torch.__version__.split('.')[:2]; assert (int(v[0]),int(v[1])) >= (2,7)" 2>&1); then
         echo "Using PyTorch from system site-packages"
     else
         echo "System torch check failed: ${_torch_check_err}" >&2
-        cuda_version=$(nvcc --version | grep -oP 'release \K[0-9]+\.[0-9]+')
-        if [ -z "$cuda_version" ]; then
-            echo "ERROR: unable to determine CUDA version from nvcc" >&2
-            exit 1
-        fi
-        if [ "${cuda_version%%.*}" = "13" ]; then
-            torch_cu_tag="cu130"
-        else
-            torch_cu_tag="cu$(echo "${cuda_version}" | tr -d .)"
-        fi
+        torch_cu_tag="cu130"
         $SUDO pip3 --no-cache-dir install --break-system-packages \
             --index-url "https://download.pytorch.org/whl/${torch_cu_tag}" torch
     fi
 
     # DOCA + RDMA build dependencies.
+    #  - AWS EFA environments (TEST_LIBFABRIC=true): install the distro RDMA
+    #    packages directly. The DOCA host repo's ibverbs-providers package only
+    #    ships mlx5.driver and strips /etc/libibverbs.d/efa.driver, hiding EFA
+    #    devices from ibv_devinfo, libfabric, and UCX.
     #  - Bases without DOCA (cuda-dl-base, nvidia/cuda, ubuntu22.04): add the pinned
     #    DOCA host repo (wget below), install the SDK + headers, then reinstall the
     #    RDMA packages to repair cuda-dl-base's broken libibverbs-dev.
     #  - Bases that already ship DOCA (nvcr.io/nvidia/pytorch bundles >=3.4): use that
     #    stack as-is. Adding a second DOCA repo would only downgrade/mismatch it, so
     #    skip the whole repo add + SDK install + RDMA reinstall.
-    if dpkg -s libdoca-sdk-gpunetio-dev >/dev/null 2>&1; then
+    if [ "${TEST_LIBFABRIC}" = "true" ]; then
+        echo "TEST_LIBFABRIC=true; installing distro RDMA packages (preserving efa.driver) and skipping DOCA repo"
+        $SUDO apt-get -qq -y install \
+            --reinstall libibverbs-dev rdma-core ibverbs-utils libibumad-dev \
+            libnuma-dev librdmacm-dev ibverbs-providers
+    elif dpkg -s libdoca-sdk-gpunetio-dev >/dev/null 2>&1; then
         echo "DOCA $(dpkg-query -W -f='${Version}' libdoca-sdk-gpunetio-dev) provided by base image; skipping DOCA repo add, SDK install, and RDMA reinstall"
     else
         ARCH_SUFFIX=$(if [ "${ARCH}" = "aarch64" ]; then echo "arm64"; else echo "amd64"; fi)
@@ -256,7 +255,7 @@ else
 
     wget --tries=3 --waitretry=5 https://static.rust-lang.org/rustup/dist/${ARCH}-unknown-linux-gnu/rustup-init -O ${BUILD_TMP}/rustup-init
     chmod +x ${BUILD_TMP}/rustup-init
-    ${BUILD_TMP}/rustup-init -y --default-toolchain 1.86.0
+    ${BUILD_TMP}/rustup-init -y --default-toolchain 1.95.0
 
     wget --tries=3 --waitretry=5 "https://astral.sh/uv/install.sh" -O ${BUILD_TMP}/install_uv.sh
     chmod +x ${BUILD_TMP}/install_uv.sh
@@ -269,7 +268,16 @@ else
     export NVM_DIR=${HOME}/.nvm
     [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
     nvm install --lts  # install nodejs
-    npm install -g azurite@${AZURITE_VER}
+    # npm's fetch-retries don't cover a connection dropped mid-download
+    for i in {1..3}; do
+        npm install -g "azurite@${AZURITE_VER}" && break
+        if [ "$i" = 3 ]; then
+            echo "ERROR: failed to install azurite@${AZURITE_VER}" >&2
+            exit 1
+        fi
+        echo "npm install azurite failed (attempt $i), retrying..." >&2
+        sleep $((10 * i))
+    done
 
     wget --tries=3 --waitretry=5 -O "${BUILD_TMP}/libfabric-${LIBFABRIC_VERSION#v}.tar.bz2" "https://github.com/ofiwg/libfabric/releases/download/${LIBFABRIC_VERSION}/libfabric-${LIBFABRIC_VERSION#v}.tar.bz2"
     tar xjf "${BUILD_TMP}/libfabric-${LIBFABRIC_VERSION#v}.tar.bz2" -C ${BUILD_TMP}
@@ -386,7 +394,7 @@ else
 
     ( \
       cd ${BUILD_TMP} && \
-      MOONCAKE_VERSION="${MOONCAKE_VERSION:-v0.3.10.post1}" && \
+      MOONCAKE_VERSION="${MOONCAKE_VERSION:-v0.3.14}" && \
       echo "MOONCAKE_VERSION: ${MOONCAKE_VERSION}" && \
       git clone --depth 1 --branch "${MOONCAKE_VERSION}" https://github.com/kvcache-ai/Mooncake.git && \
       cd Mooncake && \
@@ -394,7 +402,7 @@ else
       sed -i 's/^\([[:space:]]*\)install_go$/\1true/' dependencies.sh && \
       $SUDO bash dependencies.sh -y && \
       mkdir build && cd build && \
-      cmake .. -DBUILD_SHARED_LIBS=ON -DWITH_STORE=OFF -G Ninja && \
+      cmake .. -DBUILD_SHARED_LIBS=ON -DWITH_STORE=OFF -DWITH_STORE_RUST=OFF -G Ninja && \
       ninja -j"$NPROC" && \
       $SUDO ninja install && \
       $SUDO ldconfig && \
@@ -463,6 +471,7 @@ else
             --with-verbs \
             --with-dm \
             --without-gdrcopy \
+            --with-efa \
             ${UCX_CUDA_BUILD_ARGS} && \
           make -j"$NPROC" && \
           make -j install-strip && \
@@ -481,6 +490,13 @@ if [ -n "$PRE_INSTALLED_NIXL_ENV" ]; then
 else
     if [ "${BUILD_NIXL_EP}" = "true" ]; then
         EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} -Dbuild_nixl_ep=true"
+    fi
+    # Build the GPUNETIO device API with DOCA 3.5+, so CI compiles it and nixlbench runs it.
+    if pkg-config --atleast-version=3.5 doca-gpunetio 2>/dev/null; then
+        EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} -Dgpunetio_device_api=enabled"
+    fi
+    if [ "${BUILD_NIXL_EP_RUNTIME:-false}" = "true" ]; then
+        EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} -Dbuild_nixl_ep_runtime=true"
     fi
     # When NIXL_PYTHON is set (currently only by test-dl-ep-matrix.yaml), build and
     # install NIXL EP against vLLM's Python/Torch venv to prevent ABI mismatches.
@@ -509,6 +525,18 @@ else
     # cp ${BUILD_DIR}/nixl.pc ${INSTALL_DIR}/lib/pkgconfig/nixl.pc
 
     cd benchmark/nixlbench
-    meson setup ${NIXLBENCH_BUILD_DIR} -Dnixl_path=${INSTALL_DIR} -Dprefix=${INSTALL_DIR}
+    if ! meson setup ${NIXLBENCH_BUILD_DIR} -Dnixl_path=${INSTALL_DIR} -Dprefix=${INSTALL_DIR}; then
+        cat "${NIXLBENCH_BUILD_DIR}/meson-logs/meson-log.txt"
+        exit 1
+    fi
+    # GPU CI expects the device GET path when DOCA is available. Keep failures visible:
+    # a failed optional compiler probe otherwise only disables the feature in the summary.
+    if $HAS_GPU && pkg-config --atleast-version=3.5 doca-gpunetio 2>/dev/null; then
+        if ! meson introspect --targets "${NIXLBENCH_BUILD_DIR}" | grep -F -- '-DNIXLBENCH_GPUNETIO_DEVICE_API' >/dev/null; then
+            cat "${NIXLBENCH_BUILD_DIR}/meson-logs/meson-log.txt"
+            echo "GPUNETIO Device API compiler probe failed; see the compiler output above" >&2
+            exit 1
+        fi
+    fi
     ninja -j"$NPROC" -C ${NIXLBENCH_BUILD_DIR} && ninja -j"$NPROC" -C ${NIXLBENCH_BUILD_DIR} install
 fi

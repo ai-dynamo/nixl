@@ -104,6 +104,11 @@ public:
      * NUMA node, and subsequently, if still not reaching user-specified limit, spills over to
      * adjacent NUMA nodes if required. If user override exceeds total machine network capacity,
      * then all rails will be used for DRAM_SEG memory type.
+     *
+     * - striping_threshold (matching environment variable NIXL_LIBFABRIC_STRIPING_THRESHOLD):
+     * Transfer size in bytes from which a transfer is split across all the rails selected for its
+     * buffer, instead of being posted on one of them. If not specified, the value given to the
+     * constructor is used.
      */
     nixl_status_t
     init(const nixl_b_params_t &custom_params);
@@ -172,11 +177,15 @@ public:
     /** Deregister memory from specified rails
      * @param selected_rails List of rail IDs to deregister from
      * @param mr_list Memory registration handles to deregister
+     * @param mem_type Memory type the buffer was registered with
+     * @param device_id Device ID the buffer was registered with
      * @return NIXL_SUCCESS on success, error code on failure
      */
     nixl_status_t
     deregisterMemory(const std::vector<size_t> &selected_rails,
-                     const std::vector<struct fid_mr *> &mr_list);
+                     const std::vector<struct fid_mr *> &mr_list,
+                     nixl_mem_t mem_type,
+                     int device_id);
 
     // Connection Management APIs
     /** Insert addresses into address vectors for all rails
@@ -259,13 +268,15 @@ public:
     reserveBaseOffset();
 
     /** True when a transfer of this size across this many rails is striped (split across the
-     *  rails) rather than posted on a single rail.
+     *  rails) rather than posted on a single rail. A transfer smaller than the rail count is
+     *  never striped, because it cannot give every rail a chunk.
      * @param transfer_size Size of the transfer in bytes
      * @param rail_count Number of rails selected for the transfer
      */
     bool
     usesStriping(size_t transfer_size, size_t rail_count) const {
-        return transfer_size >= striping_threshold_ && rail_count > 1;
+        return transfer_size >= striping_threshold_ && rail_count > 1 &&
+            transfer_size >= rail_count;
     }
 
     // Control Message APIs
@@ -288,11 +299,23 @@ public:
                        fi_addr_t dest_addr,
                        std::function<void(nixl_status_t)> completion_callback = nullptr);
     // Progress APIs
+    /** How progressActiveRails() handles the calling thread's current CUDA device */
+    enum class ProgressCudaDevice {
+        /** Before progressing each rail, make the CUDA device of the VRAM registered on it
+         *  current, and leave it current. For threads NIXL owns (the progress thread). */
+        Set,
+        /** Like Set, then restore the caller's CUDA context before returning. For progress
+         *  driven from an application thread (progress thread disabled). */
+        SetAndRestore,
+    };
+
     /** Process completions on active rails only (optimized for CPU overhead)
+     * @param cuda_device  see ProgressCudaDevice. Same-host RMA through the shm peer provider
+     *                     runs CUDA IPC copies inside CQ progress, on the current CUDA device.
      * @return NIXL_SUCCESS if completions processed, NIXL_IN_PROG if none, error on failure
      */
     nixl_status_t
-    progressActiveRails();
+    progressActiveRails(ProgressCudaDevice cuda_device);
 
     /** Validate that all rails are properly initialized
      * @return NIXL_SUCCESS if all rails initialized, error code otherwise
@@ -384,6 +407,11 @@ public:
     getRuntime() const;
 
 private:
+    /** Whether a registration of mem_type on device_id is counted in the rails' VRAM device
+     *  tracking (nixlLibfabricRail::addVramDevice) */
+    bool
+    tracksVramDevice(nixl_mem_t mem_type, int device_id) const;
+
     size_t striping_threshold_;
 
     /** Mapping type that a VRAM registration requests when it exports a CUDA dmabuf. Auto
