@@ -262,8 +262,9 @@ private:
     // a progress kernel runs until its engine is destroyed. Another engine's teardown calls
     // holdPosts() on every engine, then pauseProgress(), and finally resumeProgress(). When
     // holdPosts() misses the deadline or pauseProgress() fails, both return false and the
-    // teardown releases the engines it holds instead.
-    void
+    // teardown releases the engines it holds instead. launchProgress() returns false, and marks
+    // the engine failed, when the kernel does not start.
+    bool
     launchProgress();
     bool
     holdPosts(std::chrono::steady_clock::time_point deadline);

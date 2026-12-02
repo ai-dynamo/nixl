@@ -700,14 +700,20 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
     xferRingPos = 0;
 
     // Launch and register together: another engine's teardown pauses only registered kernels.
+    // On failure, initErr makes the agent destroy this engine, which frees what it allocated.
     std::lock_guard<std::mutex> registry_lock(registry().lock);
-    launchProgress();
+    if (!launchProgress()) {
+        initErr = true;
+        return;
+    }
     if (progressThreadStart() != NIXL_SUCCESS) {
         // Stop the kernel: left running unregistered, it would block every other teardown.
         *reinterpret_cast<volatile uint32_t *>(&gpu_state_cpu->control) =
             DOCA_GPU_EXIT | DOCA_GPU_ABORT;
         cudaStreamSynchronize(wait_stream);
-        throw std::runtime_error("Failed to start GPUNETIO connection thread");
+        NIXL_ERROR << "Failed to start GPUNETIO connection thread";
+        initErr = true;
+        return;
     }
     registry().engines.push_back(this);
 }
@@ -1107,7 +1113,7 @@ nixlDocaEngine::progressThreadStop() {
     pthrStop = nullptr;
 }
 
-void
+bool
 nixlDocaEngine::launchProgress() {
     nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
     if (cuda_device.status() != cudaSuccess ||
@@ -1120,7 +1126,9 @@ nixlDocaEngine::launchProgress() {
                              host_state_gpu_) != DOCA_SUCCESS) {
         NIXL_ERROR << "Failed to launch the GPUNETIO progress kernel";
         markFailed();
+        return false;
     }
+    return true;
 }
 
 bool
