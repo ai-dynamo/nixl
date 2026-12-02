@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -34,5 +34,3 @@ nixl_test_utils_dep = declare_dependency(
     link_with: nixl_test_utils_lib,
     dependencies: [nixl_dep, nixl_common_dep]
 )
-
-subdir('bindings')

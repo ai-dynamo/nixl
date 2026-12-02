@@ -693,6 +693,10 @@ utils_inc_dirs = include_directories('src/utils')
 nixl_device_api_inc_dirs = [nixl_device_inc_dirs, utils_inc_dirs]
 
 subdir('src')
+if get_option('build_nixl_operations')
+    subdir('runtime/ops')
+endif
+subdir('src/bindings')
 if get_option('build_nixl_ep_runtime')
   subdir('runtime/ep')
 endif
@@ -711,6 +715,11 @@ if get_option('install_headers')
   install_headers('src/api/cpp/nixl_types.h', install_dir: prefix_inc)
   install_headers('src/api/cpp/nixl_params.h', install_dir: prefix_inc)
   install_headers('src/api/cpp/nixl_notif.h', install_dir: prefix_inc)
+  if get_option('build_nixl_operations')
+    install_headers('runtime/ops/src/api/cpp/nixl_operations_agent.h',
+                    'runtime/ops/src/api/cpp/nixl_operations_agent_types.h',
+                    install_dir: prefix_inc)
+  endif
   install_headers('src/api/cpp/nixl_descriptors.h', install_dir: prefix_inc)
   install_headers('src/api/cpp/nixl_monitor.h', install_dir: prefix_inc)
   install_headers('src/utils/serdes/serdes.h', install_dir: prefix_inc + '/utils/serdes')
