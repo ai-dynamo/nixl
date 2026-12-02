@@ -64,7 +64,8 @@ else
         name_prefix: 'libplugin_',
         install: true,
         install_dir: plugin_install_dir,
-        install_rpath: '$ORIGIN/..',
+        build_rpath: wqs_lib_path,
+        install_rpath: wqs_lib_path != '' ? '$ORIGIN/..:' + wqs_lib_path : '$ORIGIN/..',
     )
     if get_option('buildtype') == 'debug'
         run_command('sh', '-c',
