@@ -80,7 +80,8 @@ NsClientCore
   |- NixlAgent
   |- staging: Region<SharedMemory>
   |- segments: Map<SegmentId, Segment>
-  `- allocators: Map<RegionId, RegionAllocator>
+  |- staging_allocator: RegionAllocator
+  `- local_slots: LocalSlots
 ```
 
 The following Rust-like declarations describe ownership, not a required exact
@@ -92,10 +93,12 @@ struct NsClientCore {
     staging: Region<SharedMemory>,
     // Local segments use SharedMemory; global segments use PrivateMemory.
     segments: HashMap<SegmentId, Segment<impl NixlDescriptor>>,
-    // Staging and NSClient-authority regions only, and only while the region
-    // has a live registration. Shared by runtime tasks; see
+    // The staging region's slot allocator. Shared by runtime tasks; see
     // "Concurrency and runtime ownership".
-    allocators: HashMap<RegionId, RegionAllocator>,
+    staging_allocator: RegionAllocator,
+    // Each NSClient-authority segment's allocator and slot records. Every
+    // Local allocation goes through them.
+    local_slots: LocalSlots,
     nixl_agent: NixlAgent,
 }
 
@@ -147,6 +150,29 @@ struct RegionAllocator {
     region_id: RegionId,
     // Internally synchronized; allocate, release, and snapshot take &self.
     arena: Mutex<SlotArena>,
+}
+
+struct LocalSlots {
+    // In ascending segment ID order.
+    segments: Vec<LocalSegmentSlots>,
+}
+
+struct LocalSegmentSlots {
+    segment_id: SegmentId,
+    pool_epoch: PoolEpoch,
+    // One mutex per segment guards both the allocator and the slot records, so
+    // a state change and its allocation change are atomic.
+    state: Mutex<LocalSegmentState>,
+}
+
+struct LocalSegmentState {
+    allocator: LocalSegmentAllocator,
+    slots: HashMap<SlotIndex, SlotRecord>,
+}
+
+struct SlotRecord {
+    state: SlotState, // FREE, PROPOSED, BOUND, ORPHANED or QUARANTINED
+    generation: SlotGeneration,
 }
 
 struct NixlAgent {
@@ -374,12 +400,10 @@ SegmentConfig
 ```
 
 Current implementation: Core creates, registers and allocates Local
-segments, but does not report them yet. The format of a Local capacity report
-waits for the replacement of the slot-class allocator, so while a Local
-segment is registered, `manager_registration()` returns
-`CoreError::LocalSegmentNotAdvertised` instead of a request that would omit
-it. A configuration without Local segments registers as described here. The
-Manager rejects Local registration independently.
+segments, but does not advertise them. The format of a Local capacity report
+is not defined, so `manager_registration()` leaves Local segments out of the
+request. Global segments register as described here. The Manager rejects Local
+registration independently.
 
 Each reported `SegmentInfo` contains the existing segment and region IDs,
 region epoch, the region's NIXL remote descriptor (base address, device, memory
@@ -409,9 +433,10 @@ padding.
 A size class is identified by its slot size: allocation rounds a request up
 to the smallest class that fits, and the Manager accepts one `CapacityReport`
 row per slot size. Core therefore rejects at admission a staging or Local
-layout with two classes of the same slot capacity (see "Failure behavior"), and an
-NSClient-authority segment's report has exactly one row per slot class of its
-allocator snapshot. Each row carries the class's total and free counts and
+layout with two classes of the same slot capacity (see "Failure behavior"). The
+rows of a Local capacity report are not defined (see "Current implementation"
+above), so the rest of this paragraph describes the Manager's rules for a
+report. Each row carries the class's total and free counts and
 free bytes (`slot_size * free_count`), computed with checked arithmetic. Each
 class's `slot_size * total_count` and the sum of the free bytes across classes
 must not exceed segment total capacity. The report's largest allocatable
@@ -458,13 +483,15 @@ Core state falls into three classes after startup:
   `Send + Sync` and are shared read-only, for example through `Arc`, rather
   than copied or locked. The absence of runtime resizing and re-registration
   is what keeps them immutable.
-- **Per-region allocators, internally synchronized.** Staging has one allocator;
-  the planned Local runtime adds one per NSClient-authority segment.
-  Manager-authority segments have none. Allocate, release, and capacity snapshot
-  take `&self`.
-  The initial mechanism is one `Mutex` per region. A critical section covers
-  exactly one allocate, release, or snapshot and is never held across an
-  `.await`, a channel send, or any other effect. Snapshots taken under the lock
+- **Per-region allocators, internally synchronized.** Staging and each
+  registered NSClient-authority segment have one allocator; Manager-authority
+  segments have none. Allocate, release, Local slot state changes, and
+  snapshots take `&self`. The mechanism is one `Mutex` for staging, and one
+  `Mutex` per NSClient-authority segment in `LocalSlots` guarding both its
+  allocator and its slot records. A critical section covers one allocate,
+  release, Local slot state change, or snapshot, so a Local state change and
+  its allocation change happen atomically under a single lock. A critical
+  section is never held across an `.await`, a channel send, or any other effect. Snapshots taken under the lock
   are exact. Every key shard allocates from the same per-region allocator, so
   capacity is not partitioned between shards: the Manager places by
   whole-segment capacity, and the key it places may belong to any shard.
@@ -486,14 +513,15 @@ For the planned Local runtime, capacity reporting keeps one writer. A control
 owner maintains each NSClient-authority segment's `CapacityReportSeq` and forms
 reports from allocator snapshots while allocation is concurrent.
 
-The local slot table will add per-slot state to NSClient-authority segments: a
-slot generation and the owning shard. Both belong in the region allocator and
-change only inside its critical section. Release advances the generation before
-the slot re-enters the free list, so a late duplicate release authorization
-cannot match a reallocated slot. Allocation records the allocating shard, so
-the runtime can route Manager messages that name a `SlotRef` rather than a key
-(`InstallReadFence`, `ResolveReadFence`, `ReleaseAuthorization`). This routing
-and per-slot state remain part of the Local runtime work.
+`LocalSlots` keeps per-slot state for NSClient-authority segments alongside
+each segment's allocator: a state (FREE, PROPOSED, BOUND, ORPHANED or
+QUARANTINED) and a slot generation. Both change under the segment's single lock. Freeing a
+slot advances its generation and returns its block under that lock, so
+a late duplicate release authorization cannot match a reallocated slot. A slot
+index always names the same block or slot, so a generation stays with its index.
+`LocalSlots` does not record the owning shard of a slot. Routing Manager messages that
+name a `SlotRef` rather than a key (`InstallReadFence`, `ResolveReadFence`,
+`ReleaseAuthorization`) remains part of the Local runtime work.
 
 ## Contracts and invariants
 
@@ -530,11 +558,9 @@ The Core maintains these invariants:
 11. Local slot-index ranges start at or above `SlotIndex::FIRST_LOCAL` and are
     pairwise disjoint. The Manager assigns Global slots below that boundary;
     staging allocations have no peer slot identity.
-12. Staging and every Local segment have at most one slot class per slot size.
-    Every NSClient capacity report has one row per slot class, and so per slot
-    size, uses checked arithmetic, preserves its allocator snapshot's totals
-    and free bytes, and reports the exact largest currently allocatable
-    extent.
+12. Staging and every Local segment with size classes have at most one slot
+    class per slot size. A Local slot index always names the same block or
+    slot.
 13. Core serves allocation only from a region with a live registration,
     including staging. This gate is enforced by Core's public allocation API;
     callers cannot obtain its raw local allocator to bypass it. A failed region's local allocation state is destroyed.
@@ -546,10 +572,10 @@ The Core maintains these invariants:
     rounded maximum object size. Global layouts are built by the Manager within
     the advertised capacity.
 15. After startup, Core state reachable from more than one runtime task is
-    either immutable or internally synchronized. Each local allocator is
-    shared by all key shards, and its critical section covers one
-    allocate, release, or snapshot and is never held across an `.await` or an
-    effect.
+    either immutable or internally synchronized. Staging and each Local segment
+    in `LocalSlots` have one lock shared by all key shards. Each critical
+    section covers one allocate, release, state change, or snapshot, and is
+    never held across an `.await` or an effect.
 16. During operation, only the transfer-engine thread drives the NIXL backend;
     Core retains the agent and registered regions until teardown.
 
@@ -572,11 +598,12 @@ records do not receive artificial tests merely for line coverage.
 Example-based tests cover each accepted boundary and each typed validation
 error, including duplicate IDs, segment use of the staging region ID,
 total-size overflow, out-of-bounds byte or peer-wide slot-index ranges, and
-reporting without a registration. They cover both authority branches: NSClient
-segments require a capacity report, while Manager segments omit it and have no
-local allocator state. They also reject an advertised capacity larger than its
-region for both authorities, and reject a staging or Local layout whose final
-byte extent exceeds its region despite its packed slot-capacity sum fitting.
+reporting without a registration. They cover both authority branches:
+registration leaves NSClient-authority segments out, while Manager segments are
+advertised without a capacity report and have no local allocator state. They
+also reject an advertised capacity larger than its region for both authorities,
+and reject a staging or Local layout whose final byte extent exceeds its region despite
+its packed slot-capacity sum fitting.
 For both authorities, tests check capacity at and below the bound when the
 rounded minimum and maximum coincide. Separate Global tests cover a distinct
 rounded maximum bound. Local class tests reject a misaligned offset or stride,
@@ -625,10 +652,9 @@ list of examples. Initial properties include:
   admit.
 - pointer resolution never returns memory outside the selected region.
 - allocation and release preserve capacity accounting.
-- generated NSClient reports have one row per slot class with unique slot
-  sizes, preserve total/free counts and bytes with checked arithmetic, and match
-  the Manager's validation rules (including positive sequence, initial epoch,
-  total bytes within segment capacity, and exact largest free extent).
+- generated NSClient reports have a positive sequence and the initial epoch,
+  as the Manager's validation rules require. The rows of a Local capacity
+  report are not defined (see "Manager reporting").
 - each NSClient-authority segment's report sequence starts at 1 and is strictly
   monotonic independently of other segments; no generated sequence transition
   wraps at `u64::MAX`.

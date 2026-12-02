@@ -12,6 +12,7 @@ mod error;
 pub mod frontend;
 mod identity;
 mod layout;
+mod local_slots;
 pub mod manager_connection;
 mod memory;
 mod metadata;
@@ -26,6 +27,7 @@ pub use domain::{RegionConfig, SegmentConfig, SegmentRegistrationFailurePolicy, 
 pub use error::CoreError;
 pub use identity::new_instance_id;
 pub use layout::{ClientSlotLayout, SegmentSlotLayout};
+pub use local_slots::{LocalSlot, LocalSlots, SlotCounts};
 pub use memory::{PrivateMemory, SHARED_MEMORY_SEALS, SharedMemory};
 pub use metadata::{NixlAgentMetadata, NixlRegionMetadata};
 pub use nixl_store_ipc::PageSize;

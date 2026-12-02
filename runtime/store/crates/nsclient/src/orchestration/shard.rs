@@ -699,6 +699,7 @@ mod tests {
             let mut env = ShardEnv::new(
                 SharedServices {
                     staging: staging_pool(staging_slots),
+                    local_slots: Arc::default(),
                     peers: PeerMetadataCache::new(16),
                     acquire_seq: AcquireSeqGenerator::new(),
                     peer_id: LOCAL_PEER,

@@ -8,8 +8,8 @@ use std::ffi::CString;
 use std::sync::Arc;
 
 use nixl_store_allocator::{
-    AllocatorError, BuddyArena, BuddyLayout, CapacitySnapshot, LocalAllocator,
-    LocalSegmentAllocator, SlotAllocation, SlotArena, SlotClass, SlotClassLayout,
+    BuddyArena, BuddyLayout, LocalAllocator, LocalSegmentAllocator, SlotArena, SlotClass,
+    SlotClassLayout,
 };
 use nixl_store_types::internal::{
     AllocationAuthority, MemoryType, NixlRemoteDescriptor, PoolEpoch, RegionId, RegisterRequest,
@@ -20,9 +20,9 @@ use nixl_sys::{MemType, NixlDescriptor};
 use tracing::{debug, error, warn};
 
 use crate::{
-    CoreError, NixlAgent, NixlAgentMetadata, NixlRegionMetadata, NsClientConfig, PrivateMemory,
-    Region, RegionConfig, Segment, SegmentConfig, SegmentRegistrationFailurePolicy, SharedMemory,
-    SlotGeometry,
+    CoreError, LocalSlots, NixlAgent, NixlAgentMetadata, NixlRegionMetadata, NsClientConfig,
+    PrivateMemory, Region, RegionConfig, Segment, SegmentConfig, SegmentRegistrationFailurePolicy,
+    SharedMemory, SlotGeometry,
 };
 
 /// A configured segment that was left out because its registration failed.
@@ -54,6 +54,7 @@ pub struct NsClientRuntime {
     config: NsClientConfig,
     staging: Region<SharedMemory>,
     allocator: Arc<LocalAllocator>,
+    local_slots: Arc<LocalSlots>,
     local_segments: HashMap<SegmentId, Segment<SharedMemory>>,
     global_segments: HashMap<SegmentId, Segment<PrivateMemory>>,
     registration_failures: Vec<SegmentRegistrationFailure>,
@@ -143,14 +144,24 @@ impl NsClientRuntime {
         let allocator = Arc::new(build_local_allocator(
             config.staging_region().id(),
             staging_arena,
-            local_allocators,
+            Vec::new(),
         )?);
+        let local_slots = Arc::new(LocalSlots::new(
+            local_allocators
+                .into_iter()
+                .map(|segment| {
+                    let pool_epoch = local_segments[&segment.segment_id()].region().pool_epoch();
+                    (segment, pool_epoch)
+                })
+                .collect(),
+        ));
 
         let agent_metadata = nixl_agent.local_metadata()?;
         Ok(Self {
             config,
             staging,
             allocator,
+            local_slots,
             local_segments,
             global_segments,
             registration_failures,
@@ -174,10 +185,17 @@ impl NsClientRuntime {
         &self.staging
     }
 
+    /// Returns the regions that hold local data: the staging region, then the
+    /// region of each registered Local segment in segment ID order.
+    pub fn local_regions(&self) -> impl Iterator<Item = &Region<SharedMemory>> {
+        std::iter::once(&self.staging).chain(self.local_segments().map(Segment::region))
+    }
+
     /// Returns the allocator for the slots of the staging region.
     ///
-    /// Use it to hand out staging buffers. Share this one allocator instead of
-    /// building another, so two users never get the same slot.
+    /// Local segment allocators were moved into `local_slots()` at startup, so
+    /// this allocator manages staging only. Share this one allocator instead
+    /// of building another, so two users never get the same slot.
     pub(crate) fn allocator(&self) -> &Arc<LocalAllocator> {
         &self.allocator
     }
@@ -196,29 +214,12 @@ impl NsClientRuntime {
         self.local_segments.get(&segment_id)
     }
 
-    /// Allocates at least `size` bytes in registered Local segment `segment`.
+    /// Returns the slots of the registered Local segments. Every Local
+    /// allocation goes through them, never through `allocator()` directly.
     ///
-    /// Returns `AllocatorError::UnknownLocalSegment` for a segment that is not
-    /// a registered Local segment.
-    pub fn allocate_local(
-        &self,
-        segment: SegmentId,
-        size: u64,
-    ) -> Result<SlotAllocation, AllocatorError> {
-        self.allocator.allocate_local(segment, size)
-    }
-
-    /// Returns a Local allocation to its segment.
-    pub fn release_local(&self, allocation: SlotAllocation) -> Result<(), AllocatorError> {
-        self.allocator.release_local(allocation)
-    }
-
-    /// Returns a registered Local segment's current capacity.
-    pub fn local_capacity_snapshot(
-        &self,
-        segment: SegmentId,
-    ) -> Result<CapacitySnapshot, AllocatorError> {
-        self.allocator.local_capacity_snapshot(segment)
+    /// Share this one object, so two users never get the same slot.
+    pub const fn local_slots(&self) -> &Arc<LocalSlots> {
+        &self.local_slots
     }
 
     /// Returns every successfully registered global segment.
@@ -249,14 +250,10 @@ impl NsClientRuntime {
     /// Builds, but does not send, the initial Manager registration request.
     ///
     /// The request advertises every registered global segment in segment ID
-    /// order, and never staging. Returns `CoreError::LocalSegmentNotAdvertised`
-    /// while a Local segment is registered, since Local capacity reports are
-    /// not defined yet, and an error when a segment cannot be described to the
-    /// Manager.
+    /// order, and never staging. Local segments are not advertised until the
+    /// design of their capacity report exists. Returns an error when a segment
+    /// cannot be described to the Manager.
     pub fn manager_registration(&self) -> Result<RegisterRequest, CoreError> {
-        if let Some(local) = self.local_segments().next() {
-            return Err(CoreError::LocalSegmentNotAdvertised(local.id()));
-        }
         let agent_name = self.nixl_agent.name();
         let mut segments = self.global_segments.values().collect::<Vec<_>>();
         segments.sort_unstable_by_key(|segment| segment.id().get());
@@ -596,7 +593,7 @@ fn remote_memory_type(memory_type: MemType) -> Option<MemoryType> {
 
 #[cfg(test)]
 mod tests {
-    use nixl_store_types::internal::{AllocationConstraints, RegionId, SlotIndex};
+    use nixl_store_types::internal::{AllocationConstraints, PeerId, RegionId, SlotIndex};
 
     use super::*;
     use crate::{AllocatorConfig, ClientSlotLayout};
@@ -840,6 +837,44 @@ mod tests {
     fn only_dram_is_a_supported_remote_memory_type() {
         assert_eq!(remote_memory_type(MemType::Dram), Some(MemoryType::CpuDram));
         assert_eq!(remote_memory_type(MemType::Vram), None);
+    }
+
+    #[test]
+    fn local_slots_cover_only_live_segments() {
+        let local = |id| SegmentId::try_new(id, AllocationAuthority::NsClient).unwrap();
+        let segment = |id, region| {
+            SegmentConfig::try_new(
+                local(id),
+                RegionConfig::try_new(RegionId::new(region), 128).unwrap(),
+                AllocationConstraints::new(64, 128, 64),
+                128,
+            )
+            .unwrap()
+        };
+        let config = NsClientConfig::try_new(
+            RegionConfig::try_new(RegionId::new(1), 64).unwrap(),
+            AllocatorConfig::Buddy {
+                staging_buffers: 64..=64,
+            },
+            vec![segment(10, 2), segment(20, 3)],
+        )
+        .unwrap();
+
+        let segment = local_segment_allocator(&config, local(20)).unwrap();
+        let slots = LocalSlots::new(vec![(segment, PoolEpoch::INITIAL)]);
+        let counts = slots.counts();
+        assert_eq!(counts.len(), 1);
+        assert_eq!(counts[0].0, local(20));
+        let slot = slots.propose(PeerId::new(1), 100).unwrap();
+        assert_eq!(slot.range().region_id(), RegionId::new(3));
+        // Segment 10 has three blocks: its 128-byte block and the halves.
+        assert_eq!(
+            slot.slot_ref().slot_id().slot_index(),
+            SlotIndex::new(SlotIndex::FIRST_LOCAL.get() + 3)
+        );
+        assert_eq!(slots.counts()[0].1.allocated_bytes, 128);
+        slots.release_unpublished(slot);
+        assert_eq!(slots.counts()[0].1.allocated_bytes, 0);
     }
 
     #[test]

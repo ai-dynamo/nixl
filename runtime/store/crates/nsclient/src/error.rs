@@ -73,8 +73,6 @@ pub enum CoreError {
         expected: u64,
         actual: usize,
     },
-    #[error("segment {0:?} is NSClient-authority; Local capacity reports are not defined yet")]
-    LocalSegmentNotAdvertised(SegmentId),
     #[error("NIXL registration failed for segment {segment_id:?}: {error}")]
     SegmentRegistration {
         segment_id: SegmentId,

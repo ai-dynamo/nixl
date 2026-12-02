@@ -26,8 +26,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, watch};
 use tokio::task::JoinHandle;
 
 use super::replies::SessionReplies;
-use crate::NsClientRuntime;
 use crate::orchestration::Orchestrator;
+use crate::{NsClientRuntime, Region, SharedMemory};
 
 mod accept;
 mod connection;
@@ -91,16 +91,24 @@ impl OfferedRegions {
         Ok(Self(regions))
     }
 
-    /// Offers the staging region of `core`, as it is registered now.
-    pub fn staging(core: &NsClientRuntime) -> Result<Self, MemfdError> {
-        let staging = core.staging();
-        let info = IpcRegionInfo::new(
-            staging.config().id(),
-            IpcRegionKind::Staging,
-            staging.memory().memfd().length(),
-            staging.pool_epoch(),
-        );
-        Ok(Self(vec![(info, staging.memory().memfd().try_clone()?)]))
+    /// Offers the regions of `core` as they are registered now: the staging
+    /// region, then each registered Local segment in segment ID order.
+    pub fn for_core(core: &NsClientRuntime) -> Result<Self, RegionsError> {
+        let offer = |region: &Region<SharedMemory>, kind| {
+            let memfd = region.memory().memfd();
+            let info = IpcRegionInfo::new(
+                region.config().id(),
+                kind,
+                memfd.length(),
+                region.pool_epoch(),
+            );
+            memfd.try_clone().map(|memfd| (info, memfd))
+        };
+        let mut regions = vec![offer(core.staging(), IpcRegionKind::Staging)?];
+        for segment in core.local_segments() {
+            regions.push(offer(segment.region(), IpcRegionKind::Local)?);
+        }
+        Self::new(regions)
     }
 
     /// The offered regions, each with its memfd.

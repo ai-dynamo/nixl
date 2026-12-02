@@ -139,9 +139,11 @@ maximum records setting. The listener MUST create the completion records for
 the granted capacity. When the creation fails, the listener MUST release the
 reservation and send Rejected with `Refused`.
 
-The listener MUST offer the Staging region of the core and no other region. The
-region entry MUST carry the ID, the length and the epoch of that region. The
-descriptor MUST be a duplicate of the memfd of that region.
+The listener MUST offer the Staging region of the core first. The listener
+MUST then offer the region of each registered Local segment, in segment ID
+order, with kind Local. The listener MUST NOT offer a Global segment's region.
+Each region entry MUST carry the ID, the length and the epoch of its region.
+Each descriptor MUST be a duplicate of the memfd of its region.
 
 Rationale:
 
@@ -150,9 +152,13 @@ Rationale:
   Attached.
 - The orchestrator ends a session before the session task ends. The count of
   the listener never falls below the count of the orchestrator.
-- The region entry comes from the region that the staging pool addresses. The
-  buffer references of the pool lie inside the offered region.
-- NSClient offers no Local region until such regions exist.
+- The Staging entry comes from the region that the staging pool addresses.
+  The buffer references of the pool lie inside the offered region.
+- NSClient offers the Local regions so that a connector can copy a value
+  into a Local slot directly. The connector therefore maps every Local
+  segment's region.
+- A Global segment's region is private anonymous memory of NSClient. A
+  connector cannot map that region.
 
 ### Session start
 
@@ -238,6 +244,10 @@ NSClient MUST start in this order:
 3. NSClient starts the orchestrator with the session reply queues as its
    connector port.
 4. NSClient binds the socket path, as [Socket path](#socket-path) describes.
+
+The listener offers each connector the staging region and the region of each
+Local segment that step 1 registered, as
+[Decision after Hello](#decision-after-hello) describes.
 
 Rationale:
 

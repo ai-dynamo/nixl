@@ -3,9 +3,10 @@
 
 //! Runs the `nixl-store-nsclient` binary from a config file against a
 //! Manager, with a connector attached through the socket path that stores,
-//! replaces, reads and clears values; this needs real NIXL. Also checks that
-//! an invalid config file stops the binary before startup. The binary and
-//! the Manager each log at debug level to their own file.
+//! replaces, reads and clears values; this needs real NIXL. Also runs it with
+//! a Local segment, which the connector maps and PUT leaves free, and checks
+//! that an invalid config file stops the binary before startup. The binary
+//! and the Manager each log at debug level to their own file.
 
 #[path = "binary/batches.rs"]
 mod batches;
@@ -53,15 +54,17 @@ struct NsClientProcess {
 }
 
 impl NsClientProcess {
-    /// Starts the binary with the config file `config` and the Manager
-    /// address `manager`.
-    fn start(manager: SocketAddr, config: &Path, log: PathBuf) -> Self {
+    /// Starts the binary with the config file `config`, the Manager address
+    /// `manager` and the connector socket path `socket`.
+    fn start(manager: SocketAddr, socket: &Path, config: &Path, log: PathBuf) -> Self {
         let output = File::create(&log).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_nixl-store-nsclient"))
             .arg("--config")
             .arg(config)
             .arg("--manager")
             .arg(manager.to_string())
+            .arg("--socket")
+            .arg(socket)
             .env("RUST_LOG", LOG_LEVEL)
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
@@ -196,17 +199,9 @@ fn a_connector_stores_and_reads_values_and_sigterm_stops_cleanly() {
     )
     .unwrap();
     let socket = dir.path().join("nsclient.sock");
-    // The temporary path holds no quote or backslash, so it is a valid TOML
-    // basic string as it is.
-    let config = write_config(
-        dir.path(),
-        &format!(
-            "socket = \"{}\"\nshutdown_grace = \"5s\"\n",
-            socket.display()
-        ),
-    );
+    let config = write_config(dir.path(), r#"shutdown_grace = "5s""#);
     let log = log_file(dir.path(), "nsclient-binary-smoke.log");
-    let mut nsclient = NsClientProcess::start(manager.local_addr(), &config, log);
+    let mut nsclient = NsClientProcess::start(manager.local_addr(), &socket, &config, log);
     nsclient.wait_for_socket(&socket);
 
     let limits = IdentifierLimits::new(4096, 1024);
@@ -287,16 +282,83 @@ fn a_connector_stores_and_reads_values_and_sigterm_stops_cleanly() {
 }
 
 #[test]
-fn an_invalid_config_file_stops_nsclient_before_startup() {
+fn a_local_segment_is_offered_and_left_free() {
+    if !common::nixl_available() {
+        return;
+    }
+    // A tracing subscriber is process-wide and set once: this test installs
+    // none, so its Manager events go to the smoke test's log when both run in
+    // one process, and are not logged when this test runs alone.
     let dir = tempfile::tempdir().unwrap();
+    let mut manager = Manager::start(
+        RpcConfig::new("127.0.0.1:0".parse().unwrap()),
+        ManagerConfig::default(),
+    )
+    .unwrap();
     let socket = dir.path().join("nsclient.sock");
     let config = write_config(
         dir.path(),
-        &format!("socket = \"{}\"\nbogus = 1\n", socket.display()),
+        r#"
+        shutdown_grace = "5s"
+
+        [[local_segment]]
+        length = "1MiB"
+        max_object = "64KiB"
+        "#,
     );
+    let log = log_file(dir.path(), "nsclient-binary-local-segment.log");
+    let mut nsclient = NsClientProcess::start(manager.local_addr(), &socket, &config, log);
+    nsclient.wait_for_socket(&socket);
+
+    // The connector maps every offered region, the Local one included, before
+    // it can attach.
+    let limits = IdentifierLimits::new(4096, 1024);
+    let namespace = Namespace::try_new(b"local", limits).unwrap();
+    let connector = Connector::connect(Options::new(&socket, namespace)).unwrap();
+    let stored = value(4097, 3);
+    assert_eq!(
+        status(connector.put(b"k", &stored), &nsclient),
+        CompletionStatus::Success,
+        "{}",
+        nsclient.log()
+    );
+    assert_reads(&connector, b"k", &stored, &nsclient);
+    connector.shutdown().unwrap();
+    drop(connector);
+
+    let status = nsclient.terminate();
+    assert!(
+        status.success(),
+        "NSClient exited with {status}:\n{}",
+        nsclient.log()
+    );
+    // PUT uses staging only, so the Local segment ends with nothing allocated.
+    let log = nsclient.log();
+    let stop = log
+        .lines()
+        .find(|line| line.contains("Local segment at stop"))
+        .unwrap_or_else(|| panic!("no Local segment stop line:\n{log}"));
+    for field in [
+        "proposed=0",
+        "bound=0",
+        "orphaned=0",
+        "quarantined=0",
+        "allocated_bytes=0",
+    ] {
+        assert!(stop.contains(field), "{stop}");
+    }
+    manager.shutdown().unwrap();
+}
+
+#[test]
+fn an_invalid_config_file_stops_nsclient_before_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("nsclient.sock");
+    let config = write_config(dir.path(), "bogus = 1");
     let log = log_file(dir.path(), "nsclient-invalid-config.log");
     // Nothing listens on port 1: NSClient must stop before it connects.
-    let mut nsclient = NsClientProcess::start("127.0.0.1:1".parse().unwrap(), &config, log);
+    let mut nsclient =
+        NsClientProcess::start("127.0.0.1:1".parse().unwrap(), &socket, &config, log);
     let status = nsclient.wait();
     assert_eq!(status.code(), Some(1), "{}", nsclient.log());
     assert!(nsclient.log().contains("bogus"), "{}", nsclient.log());

@@ -640,6 +640,7 @@ dependencies = [
 name = "nixl-store-nsclient"
 version = "0.1.0"
 dependencies = [
+ "anodized",
  "clap",
  "libc",
  "nixl-store-allocator",

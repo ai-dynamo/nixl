@@ -83,6 +83,7 @@ impl NsClient {
     pub(super) fn start_with(config: OrchestrationConfig) -> Self {
         let services = SharedServices {
             staging: staging_pool(2),
+            local_slots: Arc::default(),
             peers: PeerMetadataCache::new(16),
             peer_id: LOCAL_PEER,
             acquire_seq: AcquireSeqGenerator::new(),

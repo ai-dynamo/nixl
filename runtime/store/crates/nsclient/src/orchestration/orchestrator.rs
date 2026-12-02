@@ -325,6 +325,7 @@ impl Orchestrator {
         }
         self.shards.shutdown().await;
         log_staging(&self.env.services.staging);
+        log_local_slots(&self.env.services.local_slots);
         // The last reference stops the transfer engine, which joins its thread,
         // so it is dropped off the async workers.
         let env = self.env;
@@ -405,6 +406,12 @@ impl Orchestrator {
         &self.env.services.staging
     }
 
+    /// The Local slot bookkeeping, for tests that check it is the one given.
+    #[cfg(test)]
+    pub(crate) fn local_slots(&self) -> &Arc<crate::LocalSlots> {
+        &self.env.services.local_slots
+    }
+
     /// Whether `session` is open, for tests that wait for its closure.
     #[cfg(test)]
     pub(crate) fn is_open(&self, session: IpcSessionId) -> bool {
@@ -433,6 +440,21 @@ fn log_staging(staging: &super::StagingPool) {
         waiting = staging.waiting(),
         "staging at stop"
     );
+}
+
+/// Logs each Local segment's slots once every operation has ended.
+fn log_local_slots(local_slots: &crate::LocalSlots) {
+    for (segment_id, counts) in local_slots.counts() {
+        info!(
+            segment_id = segment_id.get(),
+            proposed = counts.proposed,
+            bound = counts.bound,
+            orphaned = counts.orphaned,
+            quarantined = counts.quarantined,
+            allocated_bytes = counts.allocated_bytes,
+            "Local segment at stop"
+        );
+    }
 }
 
 #[cfg(test)]

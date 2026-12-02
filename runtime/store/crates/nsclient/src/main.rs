@@ -232,6 +232,7 @@ async fn run(
         &config,
         SharedServices {
             staging: StagingPool::for_core(core),
+            local_slots: Arc::clone(core.local_slots()),
             peers: PeerMetadataCache::new(config.peer_cache_capacity),
             acquire_seq: AcquireSeqGenerator::new(),
             peer_id: binding.peer_id,
@@ -239,7 +240,7 @@ async fn run(
         Arc::<SessionReplies>::clone(&replies),
         connection.client(),
         binding.session_id,
-        NixlTransferBackend::starter(core.nixl_agent(), core.staging()),
+        NixlTransferBackend::starter(core.nixl_agent(), core.local_regions()),
     )?);
     let listener = match listen(core, connection, settings, &orchestrator, replies) {
         Ok(listener) => listener,
@@ -280,7 +281,7 @@ async fn run(
 }
 
 /// Attaches the orchestrator to the Manager connection and binds the socket
-/// path, offering the staging region.
+/// path, offering the staging region and the Local segments.
 fn listen(
     core: &NsClientRuntime,
     connection: &ManagerConnection,
@@ -295,7 +296,7 @@ fn listen(
         settings.listener,
         Arc::clone(orchestrator),
         replies,
-        OfferedRegions::staging(core)?,
+        OfferedRegions::for_core(core)?,
         LIMITS,
     )?;
     Ok(listener)

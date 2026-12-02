@@ -160,6 +160,7 @@ fn global_puts_reuse_operation_credits_through_real_business_adapters() {
             &OrchestrationConfig::default(),
             SharedServices {
                 staging: staging(),
+                local_slots: Arc::default(),
                 // No seed: the first PUT must get metadata through RPC.
                 peers: PeerMetadataCache::new(4),
                 peer_id: binding.peer_id,
@@ -244,7 +245,7 @@ fn global_puts_reuse_operation_credits_through_real_business_adapters() {
         };
         assert_eq!(plan.peer.metadata().transport_metadata(), &[2, 3]);
         assert_eq!(plan.peer.metadata().connection_metadata(), &[4, 5]);
-        assert_eq!(plan.staging.length(), 16);
+        assert_eq!(plan.local.length(), 16);
     }
     drop(plans);
     assert!(connection.failure().borrow().is_none());
@@ -307,6 +308,7 @@ fn failed_put_quarantines_memory_and_reuses_credits_without_losing_manager() {
                 &OrchestrationConfig::default(),
                 SharedServices {
                     staging: StagingPool::new(staging_allocator.clone(), PoolEpoch::INITIAL, 64),
+                    local_slots: Arc::default(),
                     peers: PeerMetadataCache::new(4),
                     peer_id: binding.peer_id,
                     acquire_seq: AcquireSeqGenerator::new(),
@@ -472,6 +474,7 @@ fn clear_and_size_query_reuse_credits_and_global_capacity() {
                 &OrchestrationConfig::default(),
                 SharedServices {
                     staging: staging(),
+                    local_slots: Arc::default(),
                     peers: PeerMetadataCache::new(4),
                     peer_id: binding.peer_id,
                     acquire_seq: AcquireSeqGenerator::new(),
@@ -582,6 +585,7 @@ fn undersized_get_reports_required_length_without_retaining_a_reader() {
                 &OrchestrationConfig::default(),
                 SharedServices {
                     staging: staging(),
+                    local_slots: Arc::default(),
                     peers: PeerMetadataCache::new(4),
                     peer_id: binding.peer_id,
                     acquire_seq: AcquireSeqGenerator::new(),
@@ -712,6 +716,7 @@ fn negotiated_frame_limit_refuses_oversized_operations_before_admission() {
             &config,
             SharedServices {
                 staging: staging(),
+                local_slots: Arc::default(),
                 peers: PeerMetadataCache::new(4),
                 peer_id: binding.peer_id,
                 acquire_seq: AcquireSeqGenerator::new(),
@@ -882,6 +887,7 @@ fn disconnect_ends_an_admitted_operation_waiting_for_a_manager_reply() {
                 &OrchestrationConfig::default(),
                 SharedServices {
                     staging: staging(),
+                    local_slots: Arc::default(),
                     peers: PeerMetadataCache::new(4),
                     peer_id: binding.peer_id,
                     acquire_seq: AcquireSeqGenerator::new(),
