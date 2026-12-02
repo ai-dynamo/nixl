@@ -614,6 +614,9 @@ impl Shared {
         self.lock().send_queue_diagnostics
     }
 
+    /// Call only with an empty writer, after recording fully written requests
+    /// as in flight. This ensures `queued_requests` counts only requests in
+    /// `outgoing`, so matching the queue length means no replies are queued.
     pub fn take_outgoing_batch(
         &self,
         id: ConnectionId,
@@ -629,9 +632,14 @@ impl Shared {
         } = &mut *state;
         let connection = Self::connection_mut(connections, id)?;
         Self::check_connection_active(connection)?;
+        if connection.in_flight_requests.len() == connection.limits.max_in_flight_requests
+            && connection.outgoing.len() == connection.queued_requests
+        {
+            assert!(batch.is_empty(), "the previous send batch must be drained");
+            return Ok(());
+        }
         let available_requests =
             connection.limits.max_in_flight_requests - connection.in_flight_requests.len();
-        // The writer is empty, so all unwritten requests are still queued here.
         take_send_batch(
             &mut connection.outgoing,
             batch,
