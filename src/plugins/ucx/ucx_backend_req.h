@@ -130,14 +130,14 @@ public:
 
         worker_->progressLoop();
 
-        /* If the last request is incomplete, return NIXL_IN_PROG early without
-         * checking other requests. An errored last request falls through to the
-         * loop below, which releases it along with any other errored request.
-         */
+        /* If last request is incomplete, return NIXL_IN_PROG early without
+         * checking other requests */
         nixlUcxReq req = requests_.back();
         const nixl_status_t ret = nixl::ucx::ucsToNixlStatus(ucp_request_check_status(req));
         if (ret == NIXL_IN_PROG) {
             return NIXL_IN_PROG;
+        } else if (ret != NIXL_SUCCESS) {
+            return checkConnection(ret);
         }
 
         /* Last request completed successfully, all the others must be in the
@@ -149,15 +149,19 @@ public:
             if (ret == NIXL_SUCCESS) [[likely]] {
                 worker_->reqRelease(req);
             } else if (ret == NIXL_IN_PROG) {
+                NIXL_ERROR << "request handle " << this
+                           << ": UCX completed the endpoint flush before the data request";
                 if (out_ret == NIXL_SUCCESS) {
                     out_ret = NIXL_IN_PROG;
                 }
                 requests_[incomplete_reqs++] = req;
             } else {
-                // Any other ret value is ERR and will be returned. The
-                // request has completed with an error, so release it here
-                // instead of leaking it when the vector is compacted below.
-                worker_->reqRelease(req);
+                // Any other ret value is ERR and will be returned. Keep the
+                // failed request so that the error is remembered.
+                NIXL_ERROR << "request handle " << this
+                           << ": UCX completed the endpoint flush while the data request failed"
+                           << ret;
+                requests_[incomplete_reqs++] = req;
                 out_ret = checkConnection(ret);
             }
         }
