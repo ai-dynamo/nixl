@@ -22,18 +22,32 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace {
 
-[[nodiscard]] std::vector<nixl::trace::TraceContext> &
+struct pushedScope {
+    nixl::trace::TraceContext context;
+    std::uint64_t requestId = 0;
+};
+
+[[nodiscard]] std::vector<pushedScope> &
 contextStack() noexcept {
-    static thread_local std::vector<nixl::trace::TraceContext> stack;
+    static thread_local std::vector<pushedScope> stack;
     return stack;
+}
+
+void
+addAttributes(nixl::trace::SpanBackend &record, std::span<const nixl::trace::Attribute> attrs) {
+    for (const nixl::trace::Attribute &attr : attrs) {
+        std::visit([&](const auto value) { record.addAttribute(attr.key, value); }, attr.value);
+    }
 }
 
 class recordingSpan final : public nixl::trace::SpanBackend {
@@ -86,21 +100,53 @@ public:
 
     [[nodiscard]] std::unique_ptr<nixl::trace::SpanBackend>
     beginSpan(std::string_view name, nixl::trace::Kind) override {
-        std::string line = agent_ + " " + std::string(name);
-        if (!contextStack().empty()) {
-            const nixl::trace::TraceContext &context = contextStack().back();
-            line += " correlation=" + std::to_string(context.correlationId64()) +
-                " context=" + nixl::trace::formatTraceparent(context);
-        }
-        return std::make_unique<recordingSpan>(fd_, std::move(line));
+        const auto &stack = contextStack();
+        const pushedScope top = stack.empty() ? pushedScope{} : stack.back();
+        return std::make_unique<recordingSpan>(fd_, lineFor(name, top.context, top.requestId));
+    }
+
+    [[nodiscard]] std::unique_ptr<nixl::trace::SpanBackend>
+    beginContextSpan(std::string_view name,
+                     nixl::trace::Kind,
+                     const nixl::trace::TraceContext &context,
+                     std::uint64_t request_id) override {
+        return std::make_unique<recordingSpan>(fd_, lineFor(name, context, request_id, "span"));
     }
 
     void
-    mark(std::string_view, nixl::trace::Kind) override {}
+    mark(std::string_view name, nixl::trace::Kind kind) override {
+        static_cast<void>(beginSpan(name, kind));
+    }
 
     void
-    pushContext(const nixl::trace::TraceContext &context) override {
-        contextStack().push_back(context);
+    emitSpan(std::string_view name,
+             nixl::trace::Kind,
+             const nixl::trace::TraceContext &context,
+             std::uint64_t request_id,
+             nixlTime::us_t start,
+             nixlTime::us_t end,
+             std::span<const nixl::trace::Attribute> attrs) override {
+        recordingSpan span(fd_,
+                           lineFor(name, context, request_id) + " start_us=" +
+                               std::to_string(start) + " end_us=" + std::to_string(end));
+        addAttributes(span, attrs);
+    }
+
+    void
+    emitEvent(std::string_view name,
+              nixl::trace::Kind,
+              const nixl::trace::TraceContext &context,
+              std::uint64_t request_id,
+              nixlTime::us_t at,
+              std::span<const nixl::trace::Attribute> attrs) override {
+        recordingSpan event(fd_,
+                            lineFor(name, context, request_id) + " at_us=" + std::to_string(at));
+        addAttributes(event, attrs);
+    }
+
+    void
+    pushContext(const nixl::trace::TraceContext &context, std::uint64_t request_id) override {
+        contextStack().push_back({context, request_id});
     }
 
     void
@@ -116,6 +162,21 @@ public:
     }
 
 private:
+    [[nodiscard]] std::string
+    lineFor(std::string_view name,
+            const nixl::trace::TraceContext &context,
+            std::uint64_t request_id,
+            std::string_view context_key = "context") const {
+        std::string line = agent_ + " " + std::string(name);
+        if (request_id != 0) {
+            line += " correlation=" + std::to_string(request_id);
+        }
+        if (context.valid()) {
+            line += " " + std::string(context_key) + "=" + nixl::trace::formatTraceparent(context);
+        }
+        return line;
+    }
+
     [[nodiscard]] static int
     openTraceFile() {
         const char *path = std::getenv("NIXL_TEST_TRACE_FILE");
