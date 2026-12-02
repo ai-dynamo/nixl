@@ -2220,13 +2220,15 @@ execDeviceTransfer(nixlMemViewH local_mvh,
                           << cudaGetErrorString(error) << std::endl;
             }
         });
-    CHECK_CUDA_ERROR(cudaMalloc(&device_post_duration_ns, duration_bytes),
+    // Stream-ordered on stream 0, which also runs the kernel: CUDA documents that cudaMalloc can
+    // synchronize with the progress kernel a GPUNETIO backend keeps resident.
+    CHECK_CUDA_ERROR(cudaMallocAsync(&device_post_duration_ns, duration_bytes, 0),
                      "Failed to allocate Device API post duration buffer");
-    CHECK_CUDA_ERROR(cudaMalloc(&device_xfer_duration_ns, duration_bytes),
+    CHECK_CUDA_ERROR(cudaMallocAsync(&device_xfer_duration_ns, duration_bytes, 0),
                      "Failed to allocate Device API transfer duration buffer");
-    CHECK_CUDA_ERROR(cudaMemset(device_post_duration_ns, 0xFF, duration_bytes),
+    CHECK_CUDA_ERROR(cudaMemsetAsync(device_post_duration_ns, 0xFF, duration_bytes, 0),
                      "Failed to initialize Device API post duration buffer");
-    CHECK_CUDA_ERROR(cudaMemset(device_xfer_duration_ns, 0xFF, duration_bytes),
+    CHECK_CUDA_ERROR(cudaMemsetAsync(device_xfer_duration_ns, 0xFF, duration_bytes, 0),
                      "Failed to initialize Device API transfer duration buffer");
     CHECK_CUDA_ERROR(cudaStreamSynchronize(0),
                      "Failed to synchronize Device API duration buffer initialization");

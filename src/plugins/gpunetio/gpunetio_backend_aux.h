@@ -25,6 +25,7 @@
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -224,6 +225,9 @@ struct docaGpuState {
     // Host requests EXIT at teardown; either side can latch ABORT on failure.
     uint32_t control;
     uint32_t inflight;
+    // Only the host writes it: nonzero makes the progress kernel return between iterations, and a
+    // relaunch resumes from the state kept in GPU memory.
+    uint32_t pause;
 };
 
 constexpr uint32_t DOCA_GPU_EXIT = 1U;

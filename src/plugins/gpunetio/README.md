@@ -43,8 +43,9 @@ posts its non-final chunks and publishes arrival without waiting for other
 blocks. The last arriving block posts the final chunk. Requests share one
 posting stream, avoiding cross-stream
 events while potentially reducing overlap between requests. Attached CUDA
-streams are supported for WRITE only with count 1. Single-QP mode preserves the
-legacy OOB format; multi-QP mode uses a versioned QPN exchange.
+streams are supported for WRITE only with count 1. Peers keep the legacy OOB
+format only with `data_qp_count=1` and `native_qp_count=0`; any other setting uses
+a versioned QPN exchange.
 
 DOCA GPUNetIO backend takes these input parameters:
 - network_devices: network device to be used during the execution (e.g. mlx5_0). Current release supports only 1 network device.
@@ -88,9 +89,13 @@ memory-pool support; set `native_qp_count=0` where it is missing.
 Uploads and lane snapshots use an engine-private nonblocking stream. Callers must
 finish their kernels and retire NIC work before releasing views or destroying the engine;
 active or failed lanes retain their backing resources.
-DOCA QP unexport can wait in CUDA host-memory unregistration even for unrelated
-persistent kernels. Stop such kernels before destroying a backend. This SDK
-teardown constraint does not require a device-wide wait during view preparation.
+Destroying a backend unexports QPs and frees CUDA memory, which waits for every
+kernel in the process. Meanwhile it pauses the progress kernels of the other
+GPUNETIO backends in the process, after their posted transfers and notifications
+finish, so backends sharing a GPU can be destroyed in any order. If those do not
+finish within 10 seconds, the backend keeps its resources rather than hang. Stop
+your own persistent kernels before destroying a backend. View preparation needs no
+such device-wide wait.
 
 Prepare local and remote views once, then select a channel per GET call with
 `channel_id` in `[0, native_qp_count)`. GET uses the standard destination-first
@@ -100,7 +105,7 @@ signature and requires no caller scratch.
 // Device code; views were prepared with agent.prepMemView on the host.
 nixl::gpu::xferStatusH status{};
 auto rc = nixl::gpu::get({local_view, 0, 0}, {remote_view, 0, 0},
-                          bytes, 3, nixl::gpu::flags::defer, &status);
+                          bytes, 0, nixl::gpu::flags::defer, &status);
 // Check rc == NIXL_IN_PROG before using the accepted request.
 while (rc == NIXL_IN_PROG) {
     rc = nixl::gpu::getXferStatus(status);
