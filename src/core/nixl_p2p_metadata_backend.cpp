@@ -23,6 +23,7 @@
 #include <absl/strings/str_split.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -52,6 +53,16 @@ constexpr auto max_connection_retry_count = 10;
 constexpr auto min_accept_retry_delay = std::chrono::microseconds(50000); // 50ms
 
 constexpr auto module_prefix = "[P2P Metadata Backend]";
+
+std::string_view
+getFirstCommand(const std::string &message) {
+    std::array<std::string_view, 1> command = absl::StrSplit(message, "NIXLCOMM:");
+    if (command[0].size() < 4) {
+        return command[0];
+    } else {
+        return command[0].substr(0, 4);
+    }
+}
 } // namespace
 
 // Functions from this class must be called from the I/O context.
@@ -95,7 +106,9 @@ public:
             sendQueue_.push_back(std::move(message));
             sendNextMessage();
         } else {
-            NIXL_WARN << getLogPrefix() << "Message dropped after stop: " << message;
+            NIXL_WARN << getLogPrefix()
+                      << "Message dropped after stop: " << getFirstCommand(message)
+                      << ". Size: " << message.size();
         }
     }
 
@@ -133,24 +146,21 @@ private:
         STOP,
     };
 
-    template<on_stop_action_t StopAction,
-             typename Rep,
-             typename Period,
-             typename Fn,
-             typename... Args>
+    template<typename Fn>
     auto
     cancelAndErrorAdapter(std::string what,
-                          std::chrono::duration<Rep, Period> timeout,
-                          Fn &&on_success,
-                          void (Fn::*)(Args...)) {
+                          std::chrono::seconds timeout,
+                          on_stop_action_t stop_action,
+                          Fn &&on_success) {
         return asio::cancel_after(
             timeout,
             asio::cancellation_type::terminal,
             [shared_this = shared_from_this(),
+             stop_action,
              generation = this->generation_,
              what = std::move(what),
-             on_success = std::move(on_success)](asio::error_code error, Args... args) mutable {
-                if (StopAction == on_stop_action_t::STOP && shared_this->stopCalled_) {
+             on_success = std::move(on_success)](asio::error_code error, auto... args) mutable {
+                if (stop_action == on_stop_action_t::STOP && shared_this->stopCalled_) {
                     // No-op.
                 } else if (generation != shared_this->generation_) {
                     NIXL_WARN << shared_this->getLogPrefix()
@@ -158,21 +168,9 @@ private:
                 } else if (error) {
                     shared_this->onError(generation, error, what);
                 } else {
-                    on_success(std::forward<Args>(args)...);
+                    on_success(std::forward<decltype(args)>(args)...);
                 }
             });
-    }
-
-    template<on_stop_action_t StopAction = on_stop_action_t::CONTINUE_ON_STOP,
-             typename Rep,
-             typename Period,
-             typename Fn>
-    auto
-    cancelAndErrorAdapter(std::string what,
-                          std::chrono::duration<Rep, Period> timeout,
-                          Fn &&on_success) {
-        return cancelAndErrorAdapter<StopAction>(
-            std::move(what), timeout, std::forward<Fn>(on_success), &Fn::operator());
     }
 
     std::string
@@ -205,28 +203,38 @@ private:
             shared_this->connectPeer(std::move(results));
         };
 
-        resolver_ptr->async_resolve(
-            peerAddress_.ip_,
-            std::to_string(peerAddress_.port_),
-            asio::ip::tcp::resolver::numeric_host | asio::ip::tcp::resolver::numeric_service,
-            cancelAndErrorAdapter("resolve", receive_timeout, std::move(resolve_complete)));
+        resolver_ptr->async_resolve(peerAddress_.ip_,
+                                    std::to_string(peerAddress_.port_),
+                                    asio::ip::tcp::resolver::numeric_host |
+                                        asio::ip::tcp::resolver::numeric_service,
+                                    cancelAndErrorAdapter("resolve",
+                                                          receive_timeout,
+                                                          on_stop_action_t::CONTINUE_ON_STOP,
+                                                          std::move(resolve_complete)));
     }
 
     void
     connectPeer(asio::ip::tcp::resolver::results_type results) {
         auto connect_complete = [shared_this =
-                                     shared_from_this()](const asio::ip::tcp::endpoint &) mutable {
+                                     shared_from_this()](const asio::ip::tcp::endpoint &) {
+            // We reset the connection retry count after the first successful write to
+            // make sure the connection actually works. If there is nothing to write,
+            // reset the counter here.
+            if (shared_this->sendQueue_.empty()) {
+                shared_this->connectionRetryCount_ = 0;
+            }
             shared_this->connectionState_ = connection_state_t::CONNECTED;
-            shared_this->connectionRetryCount_ = 0;
             shared_this->hasInflightSend_ = false;
             shared_this->receiveMessageSize();
             shared_this->sendNextMessage();
         };
 
-        asio::async_connect(
-            socket_,
-            results,
-            cancelAndErrorAdapter("connect", receive_timeout, std::move(connect_complete)));
+        asio::async_connect(socket_,
+                            results,
+                            cancelAndErrorAdapter("connect",
+                                                  receive_timeout,
+                                                  on_stop_action_t::CONTINUE_ON_STOP,
+                                                  std::move(connect_complete)));
     }
 
     void
@@ -235,10 +243,10 @@ private:
             return;
         }
 
-        messageSizeBuf_.messageSize_ = 0;
+        receivedMessageSize_ = 0;
 
-        auto receive_complete = [shared_this = shared_from_this(), generation = this->generation_](
-                                    const asio::error_code &error, std::size_t bytes_transferred) {
+        auto read_ready = [shared_this = shared_from_this(),
+                           generation = this->generation_](const asio::error_code &error) {
             if (generation != shared_this->generation_) {
                 NIXL_INFO << shared_this->getLogPrefix()
                           << "Connection has been reset. Drop stale message.";
@@ -247,51 +255,29 @@ private:
             if (shared_this->stopCalled_) {
                 return;
             }
-
-            constexpr std::size_t buf_size = sizeof(shared_this->messageSizeBuf_.buf_);
-            if (bytes_transferred > 0) {
-                if (bytes_transferred == buf_size) {
-                    // We have received the message size.
-                    shared_this->receiveMessageBody();
-                } else {
-                    // Read the remaining bytes.
-                    auto buffer =
-                        asio::buffer(shared_this->messageSizeBuf_.buf_ + bytes_transferred,
-                                     buf_size - bytes_transferred);
-                    auto read_complete = [shared_this](std::size_t) mutable {
-                        shared_this->receiveMessageBody();
-                    };
-                    asio::async_read(
-                        shared_this->socket_,
-                        buffer,
-                        shared_this->cancelAndErrorAdapter<on_stop_action_t::STOP>(
-                            "receive message size", receive_timeout, std::move(read_complete)));
-                }
-                return;
+            if (error) {
+                shared_this->onError(generation, error, "receive message size");
             }
 
-            // Nothing has been received yet.
-            if (error == asio::error::interrupted || error == asio::error::try_again ||
-                error == asio::error::would_block || !error) {
-                // Retryable error (or no error).
-                shared_this->receiveMessageSize();
-                return;
-            }
+            auto buffer = asio::buffer(&shared_this->receivedMessageSize_,
+                                       sizeof(shared_this->receivedMessageSize_));
+            auto read_complete = [shared_this](std::size_t) { shared_this->receiveMessageBody(); };
+            asio::async_read(shared_this->socket_,
+                             buffer,
+                             shared_this->cancelAndErrorAdapter("receive message size",
+                                                                receive_timeout,
+                                                                on_stop_action_t::STOP,
+                                                                std::move(read_complete)));
 
-            shared_this->onError(generation, error, "receive message size");
+            return;
         };
 
-        // There is no guarantee that a complete message will ever come, so we
-        // cannot use async_read() to handle short reads. Instead, we use
-        // async_receive() with no timeout and we must handle short reads.
-        // Once we receive at least one byte, we know a message is coming and
-        // we can switch to async_read() with a timeout.
-        socket_.async_receive(asio::buffer(messageSizeBuf_.buf_), receive_complete);
+        socket_.async_wait(asio::ip::tcp::socket::wait_read, read_ready);
     }
 
     void
     receiveMessageBody() {
-        if (messageSizeBuf_.messageSize_ > max_frame_bytes) {
+        if (receivedMessageSize_ > max_frame_bytes) {
             onError(generation_,
                     asio::error::make_error_code(asio::error::message_size),
                     "message corrupted");
@@ -299,7 +285,7 @@ private:
         }
 
         try {
-            nixl::fixedCapacityBuffer buffer(messageSizeBuf_.messageSize_);
+            nixl::fixedCapacityBuffer buffer(receivedMessageSize_);
             auto read_buf = asio::buffer(buffer.data(), buffer.capacity());
 
             auto read_complete = [shared_this = shared_from_this(), buffer = std::move(buffer)](
@@ -308,11 +294,12 @@ private:
                 shared_this->processMessage(std::move(buffer));
             };
 
-            asio::async_read(
-                socket_,
-                read_buf,
-                cancelAndErrorAdapter<on_stop_action_t::STOP>(
-                    "receive message body", receive_timeout, std::move(read_complete)));
+            asio::async_read(socket_,
+                             read_buf,
+                             cancelAndErrorAdapter("receive message body",
+                                                   receive_timeout,
+                                                   on_stop_action_t::STOP,
+                                                   std::move(read_complete)));
         }
         catch (const std::exception &e) {
             onError(generation_,
@@ -376,32 +363,26 @@ private:
                 return;
             }
 
-            try {
-                nixl::dynamicSizedBuffer buf;
-                buf.put(sendQueue_.front());
+            sendMessageSize_ = sendQueue_.front().size();
+            std::array<asio::const_buffer, 2> buffers = {
+                asio::buffer(&sendMessageSize_, sizeof(sendMessageSize_)),
+                asio::buffer(sendQueue_.front())};
 
-                auto buffer = asio::buffer(buf.data(), buf.size());
+            auto send_complete = [shared_this = shared_from_this()](std::size_t) {
+                shared_this->connectionRetryCount_ = 0;
+                shared_this->hasInflightSend_ = false;
+                shared_this->sendMessageSize_ = 0;
+                shared_this->sendQueue_.pop_front();
+                shared_this->sendNextMessage();
+            };
 
-                auto send_complete = [shared_this = shared_from_this(),
-                                      buf = std::move(buf)](std::size_t) mutable {
-                    shared_this->hasInflightSend_ = false;
-                    shared_this->sendNextMessage();
-                };
-
-                hasInflightSend_ = true;
-                asio::async_write(socket_,
-                                  buffer,
-                                  cancelAndErrorAdapter<on_stop_action_t::CONTINUE_ON_STOP>(
-                                      "send message", receive_timeout, std::move(send_complete)));
-
-                sendQueue_.pop_front();
-            }
-            catch (const std::exception &e) {
-                onError(generation_,
-                        asio::error::make_error_code(asio::error::no_memory),
-                        "allocate buffer for send message");
-            }
-
+            hasInflightSend_ = true;
+            asio::async_write(socket_,
+                              buffers,
+                              cancelAndErrorAdapter("send message",
+                                                    receive_timeout,
+                                                    on_stop_action_t::CONTINUE_ON_STOP,
+                                                    std::move(send_complete)));
             break;
         }
     }
@@ -463,7 +444,11 @@ private:
                  generation = this->generation_](const asio::error_code &error) {
                     if (error != asio::error::operation_aborted &&
                         generation == shared_this->generation_) {
-                        shared_this->resolveEndpoint();
+                        // During graceful shutdown, if there is still work to do, it may make sense
+                        // to retry the connection.
+                        if (!shared_this->stopCalled_ || !shared_this->sendQueue_.empty()) {
+                            shared_this->resolveEndpoint();
+                        }
                     }
                 });
         } else {
@@ -501,13 +486,10 @@ private:
     // The timer for the shutdown grace period.
     asio::steady_timer shutdownTimer_;
 
-    // The per-peer buffer used to receive the message size.
     // This is an optimization to avoid allocating a small buffer
     // on the heap for each message.
-    union {
-        std::uint64_t messageSize_;
-        std::uint8_t buf_[sizeof(messageSize_)];
-    } messageSizeBuf_;
+    std::uint64_t receivedMessageSize_ = 0;
+    std::uint64_t sendMessageSize_ = 0;
 
     // The queue of messages to send to the peer.
     std::deque<std::string> sendQueue_;
@@ -544,9 +526,7 @@ nixlP2PMetadataBackend::nixlP2PMetadataBackend(nixlMetadataContext &ctx,
     }
 }
 
-nixlP2PMetadataBackend::~nixlP2PMetadataBackend() {
-    stop();
-}
+nixlP2PMetadataBackend::~nixlP2PMetadataBackend() = default;
 
 void
 nixlP2PMetadataBackend::bindListener(const asio::ip::tcp::endpoint &endpoint) {
@@ -577,7 +557,7 @@ nixlP2PMetadataBackend::acceptPeers() {
         if (error) {
             NIXL_ERROR << getLogPrefix() << "Failed to accept peer: " << error.message();
             acceptRetryTimer_.expires_after(acceptRetryInterval_);
-            acceptRetryTimer_.async_wait([this](const asio::error_code &error) {
+            acceptRetryTimer_.async_wait([this](const asio::error_code) {
                 if (acceptor_.is_open()) {
                     acceptPeers();
                 }
@@ -605,7 +585,7 @@ nixlP2PMetadataBackend::acceptPeers() {
 
             auto session = std::make_shared<nixlP2PMetadataPeer>(*this, address, std::move(socket));
             auto session_ptr = session.get();
-            peerSessions_.emplace(address, std::move(session));
+            peerSessions_.insert_or_assign(address, std::move(session));
             session_ptr->receiveMessage();
         }
         catch (const std::exception &e) {
@@ -688,7 +668,7 @@ nixlP2PMetadataBackend::fetchRemote(const std::string &remote_name,
         return NIXL_ERR_INVALID_PARAM;
     }
     // Socket fetch is keyed by address, not name; the reply is loaded into the
-    // remote-section cache by serviceEvents() when the peer answers.
+    // remote-section cache when the peer answers.
     const std::string ip = extra_params->ipAddr;
     const int port = extra_params->port;
 
@@ -726,7 +706,9 @@ nixlP2PMetadataBackend::getOrCreateSession(const peerAddress &address) {
 void
 nixlP2PMetadataBackend::sendMessage(const std::string &ip, int port, std::string message) {
     if (stopped_) {
-        NIXL_WARN << getLogPrefix() << "Stopped. Skipping message: " << message;
+        NIXL_WARN << getLogPrefix() << "Stopped. Skipping message: " << getFirstCommand(message)
+                  << ". Size: " << message.size();
+        ;
         return;
     }
     peerAddress address{.ip_ = ip, .port_ = port};
