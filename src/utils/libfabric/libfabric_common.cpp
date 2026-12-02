@@ -170,7 +170,7 @@ getNumConfiguredNumaNodes(int &node_count) {
     return true;
 }
 
-// Thread-safe atomic counter for optimized ID generation
+// Process-wide XFER_ID counter; must stay unique per (peer, xfer_id) while a transfer is pending.
 static std::atomic<uint16_t> g_xfer_id_counter{1}; // 16-bit XFER_ID counter, start from 1
 
 uint16_t
@@ -193,14 +193,6 @@ getNextXferId() {
     }
 
     return xfer_id;
-}
-
-uint8_t
-getNextSeqId() {
-    // The receiver never decodes SEQ_ID, so it needs no process-wide order or uniqueness.
-    // A per-thread counter keeps the 0-15 range without a shared atomic on every write.
-    static thread_local uint8_t seq_id_counter = 0;
-    return static_cast<uint8_t>(seq_id_counter++ & NIXL_SEQ_ID_MASK);
 }
 
 nixl_status_t
