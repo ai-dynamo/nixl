@@ -130,14 +130,14 @@ public:
 
         worker_->progressLoop();
 
-        /* If last request is incomplete, return NIXL_IN_PROG early without
-         * checking other requests */
+        /* If the last request is incomplete, return NIXL_IN_PROG early without
+         * checking other requests. An errored last request falls through to the
+         * loop below, which releases it along with any other errored request.
+         */
         nixlUcxReq req = requests_.back();
         const nixl_status_t ret = nixl::ucx::ucsToNixlStatus(ucp_request_check_status(req));
         if (ret == NIXL_IN_PROG) {
             return NIXL_IN_PROG;
-        } else if (ret != NIXL_SUCCESS) {
-            return checkConnection(ret);
         }
 
         /* Last request completed successfully, all the others must be in the
