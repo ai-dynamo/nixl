@@ -54,9 +54,12 @@ constexpr auto min_accept_retry_delay = std::chrono::microseconds(50000); // 50m
 
 constexpr auto module_prefix = "[P2P Metadata Backend]";
 
-std::string_view
-getFirstCommand(const std::string &message) {
-    std::string_view command = std::string_view(message).substr(message.find("NIXLCOMM:"));
+constexpr std::string_view command_prefix = "NIXLCOMM:";
+
+constexpr std::string_view
+getFirstCommand(std::string_view message) {
+    std::string_view command =
+        std::string_view(message).substr(message.find(command_prefix) + command_prefix.size());
     if (command.size() < 4) {
         return command;
     } else {
