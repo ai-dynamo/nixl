@@ -57,10 +57,11 @@ into OUT.xml:
 
 OUT.xml is written only when both input and output parse, they have the same
 RDMA devices and the same NIC function pairs, every info left is allowlisted, and
-the output holds no removed value (6 or more characters, not part of a kept
-value such as a vendor name), no host name (this host's when capturing, and any
-given with --hostname), no MAC address, instance ID or IPv4 address, and no GUID
-but a synthetic label, either as written or once character references are decoded.
+the output holds no removed value (6 or more characters, but for a vendor name
+such as "Amazon EC2"), no host name (the input's HostName and its first label,
+this host's when capturing, and any given with --hostname), no MAC address,
+instance ID or IPv4 address, and no GUID but a synthetic label, either as written
+or once character references are decoded.
 --raw must name another file than OUT.xml.
 
 Fixture names shorten the instance type's "xlarge" to "xl", e.g.
@@ -390,10 +391,13 @@ KEEP = {
 }
 GUID_INFOS = ("NodeGUID", "SysImageGUID")  # rewritten, see guid_labels()
 INFO = re.compile(r'^(\s*)<info\s+name="([^"]*)"\s+value="([^"]*)"\s*/>\s*$')
-GUID = re.compile(r"[0-9a-f]{4}(?::[0-9a-f]{4}){3}")
+GUID = re.compile(r"[0-9a-f]{4}(?::[0-9a-f]{4}){3}", re.IGNORECASE)
 LABEL = re.compile(r"\b(?:5a00:0000:[0-9a-f]{4}|5a01:0000:0000):[0-9a-f]{4}\b")
 OCTET = r"(25[0-5]|2[0-4]\d|1?\d?\d)"
 ZERO = "0000:0000:0000:0000"
+# removed values that name a vendor, not an instance, and that kept values hold,
+# e.g. the DMI vendor in the block device model "Amazon EC2 NVMe Instance Storage"
+VENDOR_NAMES = {"Amazon EC2"}
 EFA_VENDOR = "1d0f"
 
 
@@ -480,9 +484,8 @@ def spdx_header():
 
 def rewrite(lines, labels):
     """Lines with infos allowlisted and GUIDs relabeled, the counts of kept and
-    dropped infos, and the values removed and kept."""
-    out, kept, dropped = [], {}, {}
-    removed, kept_values = set(), set()
+    dropped infos, and the values removed."""
+    out, kept, dropped, removed = [], {}, {}, set()
     for line in lines:
         m = INFO.match(line)
         if not m:
@@ -500,14 +503,13 @@ def rewrite(lines, labels):
         elif name in KEEP:
             out.append(line)
             kept[name] = kept.get(name, 0) + 1
-            kept_values.add(value)
         else:
             dropped[name] = dropped.get(name, 0) + 1
             removed.add(value)
     if not any("SPDX-License-Identifier" in line for line in out[:10]):
         at = 1 if out and out[0].startswith("<?xml") else 0
         out[at:at] = spdx_header()
-    return out, kept, dropped, removed, kept_values
+    return out, kept, dropped, removed
 
 
 def sanitize(lines, hostnames):
@@ -524,7 +526,7 @@ def sanitize(lines, hostnames):
         i.get("value") for i in raw_root.iter("info") if i.get("name") == "SysImageGUID"
     ]
     labels = guid_labels(devices_raw, sys_image)
-    out, kept, dropped, removed, kept_values = rewrite(lines, labels)
+    out, kept, dropped, removed = rewrite(lines, labels)
     text = "".join(out)
     try:
         root = ET.fromstring(text)
@@ -547,21 +549,23 @@ def sanitize(lines, hostnames):
         + [t for e in root.iter() for t in (e.text, e.tail) if t and t.strip()]
     )
     scan = "\n".join(LABEL.sub("", t).replace(ZERO, "") for t in (text, parsed))
-    leaks = sorted(
-        v
-        for v in removed
-        if len(v) >= 6 and v in scan and not any(v in k for k in kept_values)
-    )
+    leaks = [v for v in removed if len(v) >= 6 and v not in VENDOR_NAMES and v in scan]
     if leaks:
         fails.append(f"{len(leaks)} removed value(s) still present")
-    for host in sorted({h for h in hostnames if h}):
+    named = [
+        i.get("value") for i in raw_root.iter("info") if i.get("name") == "HostName"
+    ]
+    hosts = {h for n in hostnames + named if n for h in (n, n.split(".")[0])}
+    if not hosts:
+        warn("no host name to check: the input has no HostName; pass --hostname")
+    for host in sorted(hosts):
         if re.search(rf"(?<![\w.-]){re.escape(host)}(?![\w-])", scan, re.IGNORECASE):
             fails.append(f"host name {host} present")
     checks = {
         "MAC address": r"\b[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}\b",
         "instance ID": r"\bi-[0-9a-f]{8,17}\b",
         "IPv4 address": rf"\b{OCTET}(\.{OCTET}){{3}}\b",
-        "GUID": "(?i)" + GUID.pattern,
+        "GUID": GUID,
     }
     for what, rx in checks.items():
         if re.search(rx, scan):
