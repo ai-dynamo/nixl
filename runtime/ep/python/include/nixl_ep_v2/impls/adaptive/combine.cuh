@@ -35,9 +35,8 @@ __global__ void __launch_bounds__(kNumThreads, 1)
 adaptive_combine_impl(nv_bfloat16* x,
                       int* src_metadata,
                       int* psum_num_recv_tokens_per_scaleup_rank,
-                      int* token_metadata_at_forward,
                       int* channel_linked_list,
-                      void* buffer, void* send_buffer,
+                      layout::CombineRecvBuffers buffer, void* send_buffer,
                       const topology::EPTopology* topology_ptr,
                       int num_reduced_tokens,
                       const int num_combined_tokens,
@@ -100,9 +99,9 @@ adaptive_combine_impl(nv_bfloat16* x,
         token_layout, kNumWarps, 1, smem).get_rank_buffer(warp_idx).get_token_buffer(0);
 
     // All the buffer layouts
-    auto scaleup_buffer = layout::BufferLayout<false>(
-        token_layout, num_tokens_in_scaleup_layout, num_scaleout_ranks * num_max_tokens_per_rank,
-        buffer);
+    const bool is_direct = kDirectOnly or topo.mode == topology::kModeDirect;
+    auto scaleup_buffer = buffer.scaleup(token_layout, num_tokens_in_scaleup_layout,
+                                        num_scaleout_ranks, num_max_tokens_per_rank, is_direct);
     auto scaleout_recv_buffer = layout::BufferLayout<false>(
         token_layout, num_tokens_in_scaleout_layout, num_max_tokens_per_rank,
         scaleup_buffer.get_buffer_end_ptr());
@@ -124,11 +123,13 @@ adaptive_combine_impl(nv_bfloat16* x,
     // Transport handle. Each warp is a channel, spread over the fixed launch grid and the context's channel count (`comm::get_channel_idx`)
     const auto transport = nixl::NIXLTransport(ctx, comm::get_channel_idx<kNumLaunchSMs, kNumChannelsPerSM>(sm_idx, channel_in_sm_idx, ctx.num_channels));
 
-    // Direct writers acquire each destination's READY below; hybrid synchronizes the grid before its peer barrier.
-    const bool is_direct = kDirectOnly or topo.mode == topology::kModeDirect;
     const bool use_incremental_combine = not kDirectOnly and combine_policy::use_incremental(topo, num_combined_tokens);
+    const bool separate_buffer = scaleup_buffer.base == buffer.separate;
     if (is_direct) {
-        comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(transport, workspace_layout, topo, sm_idx, thread_idx);
+        comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(
+            transport, workspace_layout, topo, sm_idx, thread_idx, [&](int peer) {
+                return not comm::skip_combine_ready(workspace_layout, peer, separate_buffer);
+            });
     } else {
         // Reset both completion protocols before the entry barrier lets remote producers send.
         if (warp_idx >= kNumScaleupWarps and topo.is_scaleout_active(lane_idx)) {
@@ -188,7 +189,7 @@ adaptive_combine_impl(nv_bfloat16* x,
         comm::AcquiredReadyMask<kNumMaxScaleupRanks> acquired_ready;
         const auto acquire_ready = [&](int pos) {
             comm::peer_ready_acquire_rt<kNumTimeoutCycles, comm::kDirectCombineTag, kNumMaxScaleupRanks>(
-                acquired_ready, workspace_layout, topo, pos);
+                acquired_ready, workspace_layout, topo, pos, separate_buffer);
         };
 
         // Static scheduling keeps one contiguous share per warp. Dynamic scheduling uses 1--8-row chunks;
@@ -318,7 +319,7 @@ adaptive_combine_impl(nv_bfloat16* x,
             if (lane_idx == 0)
                 *workspace_layout.get_take_counter_ptr(1) = 0u;
             comm::peer_arrived_exchange_rt<kNumTimeoutCycles, comm::kDirectCombineTag, kNumMaxScaleupRanks>(
-                transport, workspace_layout, topo, lane_idx);
+                transport, workspace_layout, topo, lane_idx, separate_buffer);
             cudaTriggerProgrammaticLaunchCompletion();
         }
         EP_PROFILE_STAMP(ctx.local_base, CombineMainEnd);
@@ -552,7 +553,8 @@ adaptive_combine_impl(nv_bfloat16* x,
 
         // Shape of `token_metadata_at_forward`: `[num_channels, num_scaleout_ranks * num_max_tokens_per_channel + 1, kNumForwardMetadataDims]`
         constexpr int kNumForwardMetadataDims = 2 + kNumTopk * 2;
-        token_metadata_at_forward += channel_idx * (num_tokens_in_linked_list * kNumForwardMetadataDims);
+        const int* token_metadata_at_forward = buffer.token_metadata_at_forward +
+            channel_idx * (num_tokens_in_linked_list * kNumForwardMetadataDims);
         const auto incremental_combine_domains = static_cast<uint32_t>(__ldg(token_metadata_at_forward +
             (num_tokens_in_linked_list - 1) * kNumForwardMetadataDims + 1));
 

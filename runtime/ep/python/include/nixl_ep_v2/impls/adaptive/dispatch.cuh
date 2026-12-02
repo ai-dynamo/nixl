@@ -121,9 +121,18 @@ adaptive_dispatch_impl(
         sm_idx, channel_in_sm_idx, ctx.num_channels, warp_idx < kNumNotifyWarps));
 
     // Direct writers acquire each destination's READY below; hybrid retains its team entry barrier.
-    if (is_direct)
-        comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks, true>(transport, workspace_layout, topo, sm_idx, thread_idx, kZeroCopy);
-    else
+    const bool small_capacity = num_max_tokens_per_rank <= kNumMaxSeparateCombineTokens;
+    const bool small_batch = num_tokens <= kNumMaxSeparateCombineTokens;
+    if (is_direct) {
+        // With a small declared capacity every rank's batch is small and none can take zero copy.
+        const int flags = (kZeroCopy ? comm::kZeroCopyEligible : 0) | (small_batch ? comm::kSmallCombineEligible : 0);
+        comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(
+            transport, workspace_layout, topo, sm_idx, thread_idx, [&](int peer) {
+                if (not small_capacity)
+                    transport.put_value<int>(workspace_layout.get_dispatch_flags_ptr(ctx.world_rank), flags, peer);
+                return true;
+            });
+    } else
         comm::gpu_barrier_rt<kNumThreads, kNumTimeoutCycles, comm::kHybridDispatchTag0, kNumMaxScaleupRanks, false, false, true>(
             ctx, workspace_layout, topo, sm_idx, thread_idx, kNumMaxScaleoutRanks > 1);
     EP_PROFILE_STAMP(ctx.local_base, DispatchEntryBarrier);
@@ -140,7 +149,8 @@ adaptive_dispatch_impl(
                     const int peer = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, pos);
                     comm::peer_signal_wait_rt<kNumTimeoutCycles, comm::kDirectDispatchTag>(
                         workspace_layout, topo, pos, peer, *workspace_layout.get_peer_barrier_expected_ptr(peer) + 1, false);
-                    eligible &= ptx::ld_volatile<int>(workspace_layout.get_zero_copy_eligible_ptr(peer)) != 0;
+                    const int flags = ptx::ld_volatile<int>(workspace_layout.get_dispatch_flags_ptr(peer));
+                    eligible &= (flags & comm::kZeroCopyEligible) != 0;
                 }
             }
             use_zero_copy = __syncthreads_and(eligible);
@@ -157,7 +167,7 @@ adaptive_dispatch_impl(
     // All the buffers
     // RDMA sources use the shared SEND arena, separate from RECEIVE; `comm::gpu_barrier_rt` protects reuse.
     auto scaleup_buffer = layout::BufferLayout<false>(
-        token_layout, num_scaleup_ranks, num_scaleout_ranks * num_max_tokens_per_rank, buffer);
+        token_layout, num_scaleup_ranks, (is_direct ? 1 : num_scaleout_ranks) * num_max_tokens_per_rank, buffer);
     auto scaleout_send_buffer = layout::BufferLayout<false>(
         token_layout, 1, num_max_tokens_per_rank, send_buffer);
     auto scaleout_recv_buffer = layout::BufferLayout<false>(
@@ -228,8 +238,21 @@ adaptive_dispatch_impl(
                 if constexpr (kZeroCopy)
                     *workspace_layout.get_zero_copy_base_ptr(pos) = 0;
             }
+            bool all_small = small_batch;
+            const auto read_peer_flags = [&](int peer) {
+                // Read this dispatch's vote before ARRIVED lets the peer publish its next one.
+                if (not small_capacity) {
+                    const int flags = ptx::ld_volatile<int>(workspace_layout.get_dispatch_flags_ptr(peer));
+                    all_small &= (flags & comm::kSmallCombineEligible) != 0;
+                }
+            };
             comm::peer_arrived_exchange_rt<kNumTimeoutCycles, comm::kDirectDispatchTag, kNumMaxScaleupRanks>(
-                transport, workspace_layout, topo, lane_idx);
+                transport, workspace_layout, topo, lane_idx, false, read_peer_flags);
+            if (not small_capacity) {
+                const bool use_separate = ptx::all(all_small);
+                if (lane_idx == 0)
+                    *token_metadata_at_forward = use_separate ? layout::CombineRecvBuffers::kAllSmall : 0;
+            }
             cudaTriggerProgrammaticLaunchCompletion();
         }
         end_sequence_done = true;
@@ -671,8 +694,7 @@ adaptive_dispatch_impl(
         constexpr int num_data_channels = kNumDataWarps * kNumLaunchSMs;
         const int channel_idx = data_warp_idx * kNumLaunchSMs + sm_idx;
 
-        // My region in every peer's scale-up buffer (`[num_scaleup_ranks][...]`, indexed by my position; the slots beyond
-        // `num_max_tokens_per_rank` that an extent above 1 adds stay unused in direct mode)
+        // Each destination reserves one region per source position.
         const auto recv_buffer = scaleup_buffer.get_rank_buffer(scaleup_rank_idx);
 
         // Keep the first wave static; faster warps claim subsequent tokens while their previous stores drain.

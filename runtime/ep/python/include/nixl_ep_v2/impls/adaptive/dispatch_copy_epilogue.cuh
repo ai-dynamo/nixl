@@ -60,7 +60,7 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
     const auto token_layout = layout::TokenLayout(kNumHiddenBytes, kNumSFPacks * sizeof(sf_pack_t), kNumTopk, true);
     const auto tma_buffer = layout::BufferLayout<true>(token_layout, kNumWarps, 1, smem)
         .get_rank_buffer(warp_idx).get_token_buffer(0);
-    const auto scaleup_buffer = layout::BufferLayout<false>(token_layout, num_scaleup_ranks, num_scaleout_ranks * num_max_tokens_per_rank, buffer);
+    const auto scaleup_buffer = layout::BufferLayout<false>(token_layout, num_scaleup_ranks, is_direct ? num_max_tokens_per_rank : num_scaleout_ranks * num_max_tokens_per_rank, buffer);
 
     // Init TMA
     ptx::arrival_phase phase = 0;

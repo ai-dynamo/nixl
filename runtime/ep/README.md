@@ -92,6 +92,11 @@ receive tensors then have maximum capacity, with actual counts in the
 handle. See the `ElasticBuffer` method docstrings for expanded layouts and
 FP8 scale-factor inputs.
 
+Direct combine can send into separate receive storage when every active rank has
+at most 256 input tokens. A single-domain buffer sizes this storage for the
+configured hidden width and top-k. Calls that exceed it use shared storage.
+Buffers sized for multiple domains reuse space reserved for hybrid communication.
+
 Compact, nondeterministic dispatch uses zero copy in direct mode when every rank
 has more than 1024 tokens, alignment 1 and row-major scales. One registered output
 slot is reserved by default. Set `num_zero_copy_slots=2` and pass a different
@@ -342,8 +347,9 @@ writers. These are samples from different warps, not additive phase durations:
 - Entry and barrier markers sample each participating warp. Dispatch count
   reduction/exchange markers sample block 0's notify warps; prefix markers
   sample its two prefix-sum warps.
-- In direct mode, `entry_barrier` samples passage through READY publication;
-  only block 0 publishes, and other blocks do not wait. The last
+- In direct mode, block 0 publishes READY at entry. A combine using separate receive
+  storage skips READY for peers whose preceding dispatch has retired the previous
+  reduction. Shared storage and consecutive combines use the entry handshake. The last
   `dispatch.final_barrier` and `combine.main_end`
   samples include the peer ARRIVED exchange; dispatch also includes the notify
   tail. Earlier samples can precede ARRIVED.

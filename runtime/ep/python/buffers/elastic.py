@@ -56,7 +56,8 @@ class EPHandle:
         num_unaligned_recv_tokens_per_expert: the actual (unaligned) number of tokens received per local
             expert, shape `[num_experts_per_rank]` with `torch.int`, in both compact and expanded layouts.
         recv_src_metadata: source token indices and buffer slot indices.
-        token_metadata_at_forward: per-channel hybrid forwarding metadata; empty when `max_num_scaleout_ranks` is one.
+        token_metadata_at_forward: hybrid forwarding metadata. Single-domain buffers use one device integer
+            for the collective batch-size decision when the per-rank token capacity exceeds 256, otherwise empty.
         channel_linked_list: per-channel hybrid linked list over scaleup peers; empty when `max_num_scaleout_ranks` is one.
         num_recv_tokens: the actual receive count with CPU synchronization; otherwise the declared maximum world's capacity.
         num_recv_tokens_device: 0-d `torch.int` device view of the real count, valid without a CPU sync and in graphs.
@@ -732,7 +733,8 @@ class ElasticBuffer:
             cumulative_local_expert_recv_stats: `[num_experts_per_rank]` with `torch.int`, cumulative physical-slot
                 receive counts. The local slot count and required allocation stay fixed across topology changes,
                 including graph replay; unused slots receive no tokens.
-            num_max_tokens_per_rank: the maximum number of tokens per rank (the constructor's value if not given).
+            num_max_tokens_per_rank: common per-rank capacity for this dispatch (defaults to the constructor value).
+                Actual input lengths may differ across ranks.
             expert_alignment: align the number of tokens received by each local expert to this variable.
             previous_event: the event to wait before actually executing the kernel.
                 If set, `allocate_on_comm_stream` must also be `True`.

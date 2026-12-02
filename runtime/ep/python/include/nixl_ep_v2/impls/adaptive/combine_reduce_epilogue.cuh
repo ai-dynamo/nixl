@@ -28,7 +28,7 @@ template <bool kUseExpandedLayout, bool kAllowMultipleReduction, bool kDirectOnl
 __global__ void __launch_bounds__(kNumThreads, 1)
 combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
                              topk_idx_t* combined_topk_idx,
-                             void* buffer,
+                             layout::CombineRecvBuffers buffer,
                              void* bias_0, void* bias_1,
                              const int num_combined_tokens,
                              const topology::EPTopology* topology_ptr,
@@ -63,8 +63,8 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     // The scale-out receive buffer sits right after the scale-up buffer
     extern __shared__ __align__(ptx::kNumTMAAlignBytes) int8_t smem[];
     const auto comm_token_layout = layout::TokenLayout(kNumHiddenBytes, 0, 0, false);
-    const auto scaleup_buffer = layout::BufferLayout<false>(
-        comm_token_layout, num_tokens_in_scaleup_layout, num_scaleout_ranks * num_max_tokens_per_rank, buffer);
+    const auto scaleup_buffer = buffer.scaleup(comm_token_layout, num_tokens_in_scaleup_layout,
+                                              num_scaleout_ranks, num_max_tokens_per_rank, is_direct);
     // Direct: the rows are the scale-up buffer the combine kernel wrote (its layout, its row stride); hybrid: the
     // scale-out receive rows after it, one `num_max_tokens_per_rank` row per reduce rank
     const auto comm_buffer = is_direct ? scaleup_buffer : layout::BufferLayout<false>(

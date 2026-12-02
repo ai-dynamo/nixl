@@ -14,7 +14,7 @@
 namespace nixl::runtime::ep::elastic::layout {
 
 // The control region of the symmetric buffer: every word a peer may write is zero at rest (each kernel zeroes what it
-// used), except combine readiness, monotonic per-peer barriers and zero-copy eligibility
+// used), except combine readiness, monotonic per-peer barriers and dispatch eligibility flags
 struct WorkspaceLayout {
     void* workspace;
 
@@ -30,6 +30,8 @@ struct WorkspaceLayout {
     // Scale-up rank and expert send/recv counts: `kNumMaxRanksCap` rank words then `kNumMaxExperts` expert words, each way
     static constexpr int kNumScaleupCountWords = topology::kNumMaxRanksCap + kNumMaxExperts;
     static constexpr int64_t kNumScaleupCountBytes = 2 * static_cast<int64_t>(kNumScaleupCountWords) * sizeof(int64_t);
+    // CPU-synchronized dispatch mirrors only the count prefix in pinned memory.
+    static constexpr int64_t kNumHostBytes = kNumNotifyReductionBytes + kNumScaleupCountBytes;
     // Scale-up atomic sender counters: one word per rank
     static constexpr int64_t kNumScaleupAtomicCounterBytes = topology::kNumMaxRanksCap * sizeof(int);
     // Scale-out rank send/recv counts: a row of maximum positions per domain, each way
@@ -48,17 +50,17 @@ struct WorkspaceLayout {
     // Pad the profile header and direct grid counter; preserve every existing control offset.
     static constexpr int64_t kNumTakeCounterBytes = 128;
     static constexpr int64_t kNumProfileTailBytes = math::constexpr_align<int64_t>(sizeof(profile::Header) + sizeof(unsigned), kNumTakeCounterBytes);
-    // Zero-copy eligibility is published before READY; count/base words are cleared before ARRIVED.
-    static constexpr int64_t kNumZeroCopyEligibleBytes = topology::kNumMaxRanksCap * sizeof(int);
+    // Dispatch publishes its eligibility flags before READY and clears zero-copy counts before ARRIVED.
+    static constexpr int64_t kNumDispatchFlagsBytes = topology::kNumMaxRanksCap * sizeof(int);
     static constexpr int64_t kNumZeroCopyCountBytes = static_cast<int64_t>(topology::kNumMaxScaleupRanksCap) *
                                                     topology::kNumMaxScaleupRanksCap * sizeof(int64_t);
     static constexpr int64_t kNumZeroCopyBaseBytes = topology::kNumMaxScaleupRanksCap * sizeof(int64_t);
 
     static int64_t get_num_bytes() {
-        return kNumNotifyReductionBytes + kNumScaleupCountBytes + kNumScaleupAtomicCounterBytes +
+        return kNumHostBytes + kNumScaleupAtomicCounterBytes +
                kNumScaleoutRankCountBytes + kNumScaleoutExpertCountBytes + kNumChannelScaleupTailBytes +
                kNumPeerBarrierBytes + 2 * kNumReadyAtomicBytes + kNumProfileTailBytes + kNumTakeCounterBytes +
-               kNumZeroCopyEligibleBytes + kNumZeroCopyCountBytes + kNumZeroCopyBaseBytes;
+               kNumDispatchFlagsBytes + kNumZeroCopyCountBytes + kNumZeroCopyBaseBytes + kNumPeerBarrierRowBytes;
     }
 
     __forceinline__ __device__ __host__ int64_t* get_notify_reduction_workspace_ptr() const {
@@ -148,17 +150,22 @@ struct WorkspaceLayout {
         return math::advance_ptr<unsigned>(get_profile_header(), kNumProfileTailBytes) + idx;
     }
 
-    __forceinline__ __device__ __host__ int* get_zero_copy_eligible_ptr(int world_rank) const {
+    __forceinline__ __device__ __host__ int* get_dispatch_flags_ptr(int world_rank) const {
         return math::advance_ptr<int>(get_take_counter_ptr(0), kNumTakeCounterBytes) + world_rank;
     }
 
     __forceinline__ __device__ __host__ int64_t* get_zero_copy_count_ptr(int src_pos, int dst_pos) const {
-        return math::advance_ptr<int64_t>(get_zero_copy_eligible_ptr(0), kNumZeroCopyEligibleBytes) +
+        return math::advance_ptr<int64_t>(get_dispatch_flags_ptr(0), kNumDispatchFlagsBytes) +
                src_pos * topology::kNumMaxScaleupRanksCap + dst_pos;
     }
 
     __forceinline__ __device__ __host__ int64_t* get_zero_copy_base_ptr(int pos) const {
         return math::advance_ptr<int64_t>(get_zero_copy_count_ptr(0, 0), kNumZeroCopyCountBytes) + pos;
+    }
+
+    // Local next epoch covered by this peer's last direct dispatch ARRIVED; zero before its first dispatch.
+    __forceinline__ __device__ __host__ int64_t* get_dispatch_arrived_epoch_ptr(int world_rank) const {
+        return math::advance_ptr<int64_t>(get_zero_copy_base_ptr(0), kNumZeroCopyBaseBytes) + world_rank;
     }
 };
 
@@ -347,6 +354,23 @@ struct BufferLayout {
         auto token_buffer = token_layout;
         token_buffer.set_base_ptr(static_cast<int8_t*>(base) + get_num_bytes_per_token() * token_idx);
         return token_buffer;
+    }
+};
+
+// The dispatch handle records one collective decision so every sender and the reducer use the same stride.
+struct CombineRecvBuffers {
+    void* shared;
+    void* separate;
+    const int* token_metadata_at_forward;
+    // On hybrid dispatch this word holds a source token index or the -1 end marker.
+    static constexpr int kAllSmall = -2;
+
+    __device__ __forceinline__ BufferLayout<false> scaleup(const TokenLayout& token_layout, int num_slots,
+                                                          int num_domains, int token_capacity, bool direct) const {
+        constexpr int limit = adaptive::kNumMaxSeparateCombineTokens;
+        if (direct and separate != nullptr and (token_capacity <= limit or *token_metadata_at_forward == kAllSmall))
+            return {token_layout, num_slots, token_capacity <= limit ? token_capacity : limit, separate};
+        return {token_layout, num_slots, num_domains * token_capacity, shared};
     }
 };
 

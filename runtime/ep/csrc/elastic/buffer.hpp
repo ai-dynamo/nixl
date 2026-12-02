@@ -104,12 +104,17 @@ public:
     static int get_max_num_fp8_sf_packs(int hidden);
 
     // Dispatch and combine share RECEIVE at the start and SEND at the end, each sized for the larger requirement.
-    // A declared one-domain maximum needs only scale-up RECEIVE storage.
+    // A declared one-domain maximum also reserves a compact buffer for small combine calls.
     static std::tuple<int64_t, int64_t> get_buffer_arena_sizes(int num_max_tokens_per_rank, int hidden, int num_topk,
                                                                bool allow_multiple_reduction, bool use_fp8_dispatch,
                                                                int num_scaleout_ranks, int num_scaleup_ranks);
 
     int64_t get_send_buffer_offset(int num_max_tokens_per_rank, int hidden, int num_topk) const;
+
+    static int64_t get_direct_combine_bytes(int num_max_tokens_per_rank, int hidden, int num_topk,
+                                            int max_num_scaleout_ranks, int max_num_scaleup_ranks,
+                                            bool allow_multiple_reduction);
+    void* get_small_combine_buffer(int num_max_tokens_per_rank, int hidden, int num_topk) const;
 
     static int64_t get_zero_copy_slot_bytes(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                                            int num_max_tokens_per_rank, int hidden, int num_topk,
@@ -176,8 +181,9 @@ private:
     // The committed topology descriptor of an active rank: `dispatch` / `combine` refuse a rank outside the committed world
     const topology::EPTopology& active_rank_topology() const;
 
-    // Registered region: [workspace][communication buffer][zero-copy output slots].
+    // Registered region: [workspace][communication buffer, including optional direct combine tail][zero-copy output slots].
     int64_t num_buffer_bytes;
+    int64_t direct_combine_bytes = 0;
     void* buffer_ptr;
     uint8_t* zero_copy_base = nullptr;
     int64_t zero_copy_slot_bytes = 0;
