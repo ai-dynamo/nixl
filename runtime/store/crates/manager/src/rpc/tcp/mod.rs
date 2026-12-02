@@ -56,7 +56,7 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
-use std::sync::mpsc::TryRecvError;
+use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 
@@ -541,7 +541,12 @@ impl Rpc {
         self.local_addr
     }
 
-    /// Binds synchronously, then starts the RPC thread. Port zero returns its bound address.
+    /// Waits for the bound listener to be registered on the RPC thread.
+    /// Port zero returns its bound address.
+    ///
+    /// If listener or worker setup fails, you can retry with the same RPC and
+    /// queue handles. To abandon startup, call [`Self::shutdown`] or drop the
+    /// RPC to close the queues and wake blocked receivers.
     pub fn start(&mut self) -> Result<SocketAddr, RpcLifecycleError> {
         let result = self.start_inner();
         if let Err(error) = &result {
@@ -560,10 +565,7 @@ impl Rpc {
             .set_nonblocking(true)
             .map_err(RpcLifecycleError::Io)?;
         let address = listener.local_addr().map_err(RpcLifecycleError::Io)?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(RpcLifecycleError::Io)?;
+        let (startup_tx, startup_rx) = mpsc::sync_channel(1);
         let (shutdown, stopped) = oneshot::channel();
         let shared = self.shared.clone();
         let dispatcher = tracing::dispatcher::get_default(Clone::clone);
@@ -571,12 +573,40 @@ impl Rpc {
             .name("nixl-store-manager-rpc".to_owned())
             .spawn(move || {
                 tracing::dispatcher::with_default(&dispatcher, || {
+                    let prepared = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .and_then(|runtime| {
+                            let listener = {
+                                let _entered = runtime.enter();
+                                tokio::net::TcpListener::from_std(listener)?
+                            };
+                            Ok((runtime, listener))
+                        });
+                    let (runtime, listener) = match prepared {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            let _ = startup_tx.send(Err(error));
+                            return;
+                        }
+                    };
+                    if startup_tx.send(Ok(())).is_err() {
+                        return;
+                    }
                     let _guard = transport::StoppedGuard(shared.clone());
                     tracing::info!(listen_addr = %address, "RPC listener started");
                     runtime.block_on(transport::serve(listener, shared, stopped));
                 });
             })
             .map_err(RpcLifecycleError::Io)?;
+        if let Err(error) = startup_rx
+            .recv()
+            .map_err(|_| RpcLifecycleError::ThreadPanicked)
+            .and_then(|result| result.map_err(RpcLifecycleError::Io))
+        {
+            let _ = worker.join();
+            return Err(error);
+        }
         self.local_addr = Some(address);
         self.shutdown = Some(shutdown);
         self.worker = Some(worker);
