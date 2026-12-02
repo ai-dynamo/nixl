@@ -23,7 +23,6 @@ set -x
 ulimit -c unlimited
 
 # Parse commandline arguments with first argument being the install directory.
-SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 INSTALL_DIR=$1
 
 if [ -z "$INSTALL_DIR" ]; then
@@ -50,9 +49,6 @@ uname -a || true
 echo "==== Running Nixlbench tests ===="
 cd ${INSTALL_DIR}
 
-export NIXLBENCH_BINARY="$PWD/bin/nixlbench"
-python3 "$SCRIPT_DIR/test_nixlbench_regressions.py" ./bin/nixlbench_tests ./nixlbench-regressions.xml
-
 DEFAULT_NB_PARAMS="--filepath /tmp --total_buffer_size 80000000 --start_block_size 16384 --max_block_size 16384 --start_batch_size 4 --max_batch_size 4"
 
 run_nixlbench_one_worker() {
@@ -65,8 +61,34 @@ for op_type in READ WRITE; do
 done
 
 
+# POSIX pipeline regressions, with each case using its own file.
+REGRESSION_DIR=$(mktemp -d)
+trap 'rm -rf "$REGRESSION_DIR"; kill -9 ${REDIS_PID:-} 2>/dev/null || true' EXIT
+
+for op_type in READ WRITE; do
+    ./bin/nixlbench --backend POSIX --op_type "$op_type" --check_consistency \
+        --filenames "$REGRESSION_DIR/no-warmup-$op_type" \
+        --num_threads 1 --pipeline_depth 3 --num_iter 2 --warmup_iter 0 \
+        --start_block_size 4096 --max_block_size 4096 --total_buffer_size 16384 \
+        --start_batch_size 1 --max_batch_size 1 --large_blk_iter_ftr 1
+    ./bin/nixlbench --backend POSIX --op_type "$op_type" --check_consistency \
+        --filenames "$REGRESSION_DIR/short-warmup-$op_type" \
+        --num_threads 1 --pipeline_depth 3 --num_iter 7 --warmup_iter 2 \
+        --start_block_size 4096 --max_block_size 4096 --total_buffer_size 16384 \
+        --start_batch_size 1 --max_batch_size 1 --large_blk_iter_ftr 1
+    ./bin/nixlbench --backend POSIX --op_type "$op_type" --check_consistency \
+        --filenames "$REGRESSION_DIR/short-measurement-$op_type" \
+        --num_threads 1 --pipeline_depth 4 --num_iter 2 --warmup_iter 3 \
+        --start_block_size 4096 --max_block_size 4096 --total_buffer_size 16384 \
+        --start_batch_size 1 --max_batch_size 1 --large_blk_iter_ftr 1
+    ./bin/nixlbench --backend POSIX --op_type "$op_type" --check_consistency \
+        --filenames "$REGRESSION_DIR/large-block-$op_type" \
+        --num_threads 2 --pipeline_depth 3 --num_iter 96 --warmup_iter 64 \
+        --start_block_size 2097152 --max_block_size 2097152 --total_buffer_size 12582912 \
+        --start_batch_size 1 --max_batch_size 1 --large_blk_iter_ftr 16 --prepared_xfer
+done
+
 # REDIS storage backend: single-process, no peer, no runtime coordinator needed
-trap 'kill -9 ${REDIS_PID:-} 2>/dev/null || true' EXIT
 start_redis_server
 
 for op_type in READ WRITE; do
