@@ -47,6 +47,7 @@ struct operationsPeer {
     nixlBackendH *ucx = nullptr;
     nixlBackendH *codec = nullptr;
     nixl_thread_sync_t syncMode = nixl_thread_sync_t::NIXL_THREAD_SYNC_RW;
+    bool useUcx = true;
     bool nativeCapture = true;
     bool operationsCapture = false;
     bool transportProgress = true;

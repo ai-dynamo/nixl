@@ -86,3 +86,28 @@ After a decode failure, the initiator drains its local work and waits for
 the responder to acknowledge that its outstanding writes have drained.
 When the responder application is idle, enable both its operations and
 transport progress threads.
+
+## One-sided compressed storage
+
+Use `{compress, nixl::ops::op_xfer_t}` to store data compressed and
+`{nixl::ops::op_xfer_t, decompress}` to read it back. The initiator runs the codec and
+the core agent selects the transport for storage I/O. Only the initiator
+needs an operations agent. With NVCOMP, the local plaintext is in VRAM and
+the compressed representation can reside in DRAM, VRAM, or a supported
+file backend.
+
+The stored extent must fit the header and all payloads at their aligned
+offsets. Each descriptor's header is published after its payloads complete.
+A completion notification is sent after all headers complete on WRITE or
+after the result is decoded on READ. File I/O uses the core file backend.
+The core notification path sends file completion notifications separately.
+
+If the stored extent is too small, the request completes with
+`NIXL_ERR_INVALID_PARAM`. Discard a stored object after a failed WRITE
+because it may contain partial payloads. Use a reader and writer of the same
+version. With attachment telemetry enabled, the aggregate counts the
+header and payload bytes moved, excluding alignment gaps.
+
+After invalidating remote storage metadata, release the old remote
+descriptor lists and any unposted requests made from them. Reload peer
+metadata and create fresh handles for the next transfer.

@@ -57,7 +57,9 @@ operationsPeerTest::createPeer(operationsPeer &peer,
     core.useProgThread = peer.transportProgress;
     core.captureTelemetry = peer.nativeCapture;
     peer.agent = std::make_unique<nixlAgent>(name, core);
-    ASSERT_EQ(peer.agent->createBackend("UCX", {}, peer.ucx), NIXL_SUCCESS);
+    if (peer.useUcx) {
+        ASSERT_EQ(peer.agent->createBackend("UCX", {}, peer.ucx), NIXL_SUCCESS);
+    }
     if (real_codec) {
         ASSERT_EQ(peer.agent->createBackend("NVCOMP", {}, peer.codec), NIXL_SUCCESS);
     } else {

@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 #include "symmetric_runtime.h"
+#include "transfer_helpers.h"
 
 #include "common/nixl_log.h"
 
@@ -24,42 +25,9 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
-#include <numeric>
-#include <thread>
 
 namespace nixlOperations {
 namespace {
-
-    bool
-    validRange(const nixlBasicDesc &desc) {
-        return desc.addr != 0 && desc.len != 0 &&
-            desc.len <= std::numeric_limits<uintptr_t>::max() - desc.addr;
-    }
-
-    bool
-    meetsGeometry(const nixlBasicDesc &desc, const codecOptions &codec) {
-        return validRange(desc) && desc.addr % codec.alignment == 0 &&
-            desc.len % codec.granularity == 0;
-    }
-
-    size_t
-    chunkStride(const codecOptions &encode, const codecOptions &decode) {
-        size_t unit = 1;
-        for (size_t requirement :
-             {encode.alignment, encode.granularity, decode.alignment, decode.granularity}) {
-            const auto factor = requirement / std::gcd(unit, requirement);
-            if (factor > payload_slot_bytes / unit) {
-                return 0;
-            }
-            unit *= factor;
-        }
-        return payload_slot_bytes - payload_slot_bytes % unit;
-    }
-
-    size_t
-    memoryIndex(nixl_mem_t memory) {
-        return memory == VRAM_SEG ? 1 : 0;
-    }
 
     nixlBasicDesc
     slotDescriptor(const nixlBasicDesc &region, size_t slot, size_t length) {
@@ -186,63 +154,6 @@ namespace {
     };
 
 } // namespace
-
-class childTransfer {
-public:
-    explicit childTransfer(nixlAgent &agent) : agent_(agent) {}
-
-    ~childTransfer() {
-        while (handle_ && close() != NIXL_SUCCESS) {
-            std::this_thread::yield();
-        }
-    }
-
-    nixl_status_t
-    prepare(nixl_xfer_op_t op,
-            nixl_mem_t local_mem,
-            const nixlBasicDesc &local,
-            nixl_mem_t remote_mem,
-            const nixlBasicDesc &remote,
-            const std::string &peer,
-            const nixl_opt_args_t &opts) {
-        nixl_xfer_dlist_t local_list(local_mem), remote_list(remote_mem);
-        local_list.addDesc(local);
-        remote_list.addDesc(remote);
-        return agent_.createXferReq(op, local_list, remote_list, peer, handle_, &opts);
-    }
-
-    nixl_status_t
-    post() {
-        return agent_.postXferReq(handle_);
-    }
-
-    nixl_status_t
-    poll() {
-        return agent_.getXferStatus(handle_);
-    }
-
-    nixl_status_t
-    pollEncode(nixl_xfer_entry_events_t &events) {
-        const auto status = agent_.getXferStatus(handle_, events);
-        return status == NIXL_IN_PROG_WITH_ERR ? NIXL_IN_PROG : status;
-    }
-
-    nixl_status_t
-    close() {
-        if (!handle_) {
-            return NIXL_SUCCESS;
-        }
-        const auto status = agent_.releaseXferReq(handle_);
-        if (status == NIXL_SUCCESS) {
-            handle_ = nullptr;
-        }
-        return status;
-    }
-
-private:
-    nixlAgent &agent_;
-    nixlXferReqH *handle_ = nullptr;
-};
 
 struct sendChunk {
     sendChunk(nixlAgent &agent,
