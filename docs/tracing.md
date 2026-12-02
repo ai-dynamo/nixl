@@ -388,7 +388,7 @@ attributes. A phase recorded for a request also carries the request's
 it belongs to a post, that post's `nixl.xfer_execution`; either is left out when
 the plugin passes 0. When every active tracing backend times its records itself,
 as NVTX does, no clock is read for an agent event or for a phase a plugin records
-through `nixlBackendPostTrace`: its timestamp is 0 and the event carries no
+through `nixlBackendPostTrace::record()`: its timestamp is 0 and the event carries no
 `nixl.phase.timestamp_us`. UCX still passes its own `nixlTime::getUs()` reading, so its
 phases carry one. Spans keep the times the plugin passes. The phase vocabulary is closed so that timelines stay
 comparable across backends,
