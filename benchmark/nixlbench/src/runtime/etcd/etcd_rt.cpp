@@ -34,9 +34,6 @@ constexpr int lease_ttl_s = 30;
 
 // Total wait before barrier() gives up, whatever its poll interval (the former 60 polls x 3 s).
 constexpr auto barrier_timeout = std::chrono::seconds(180);
-
-// Longest barrier() sleeps between checks for a termination signal, whatever its poll interval.
-constexpr auto barrier_terminate_check = std::chrono::milliseconds(100);
 } // namespace
 
 // ETCD Runtime implementation
@@ -510,13 +507,7 @@ xferBenchEtcdRT::barrier(const std::string &barrier_id, const bool finishing) {
             if (now >= deadline) {
                 break;
             }
-            // Wait for the next poll in short sleeps, so a termination signal is seen within
-            // barrier_terminate_check, not only at the next poll
-            const auto next_poll = std::min(now + barrier_poll, deadline);
-            while (!error() && std::chrono::steady_clock::now() < next_poll) {
-                std::this_thread::sleep_until(std::min(
-                    std::chrono::steady_clock::now() + barrier_terminate_check, next_poll));
-            }
+            std::this_thread::sleep_until(std::min(now + barrier_poll, deadline));
         }
 
         throw std::runtime_error("wait");

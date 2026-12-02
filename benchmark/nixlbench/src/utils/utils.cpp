@@ -225,8 +225,9 @@ NB_ARG_INT32(etcd_barrier_poll_ms,
              3000,
              "Interval in ms at which the ETCD runtime polls a barrier. A rank leaves a barrier "
              "at its first poll after the last rank arrives, so a short interval, e.g. 10, makes "
-             "the ranks leave together and start their SG pairwise timed loops together. The "
-             "barrier timeout does not depend on it.");
+             "the ranks leave together and start their SG pairwise timed loops together. At "
+             "most 3000, so a termination signal is seen within 3 s. The barrier timeout does "
+             "not depend on it.");
 
 NB_ARG_STRING(asio_address,
               "127.0.0.1",
@@ -976,8 +977,9 @@ xferBenchConfig::loadParams(void) {
     }
     etcd_endpoints = NB_ARG(etcd_endpoints);
     etcd_barrier_poll_ms = NB_ARG(etcd_barrier_poll_ms);
-    if (etcd_barrier_poll_ms < 1) {
-        std::cerr << "etcd_barrier_poll_ms must be >= 1" << std::endl;
+    // barrier() sees a termination signal only at its next poll
+    if (etcd_barrier_poll_ms < 1 || etcd_barrier_poll_ms > 3000) {
+        std::cerr << "etcd_barrier_poll_ms must be between 1 and 3000" << std::endl;
         return -1;
     }
     asio_address = NB_ARG(asio_address);

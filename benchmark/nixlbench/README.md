@@ -639,7 +639,7 @@ devices can differ between the initiator and target processes.
 --asio_address IP          # ASIO TCP address used by both two-node instances (default: 127.0.0.1)
 --asio_port PORT           # ASIO TCP port used by both two-node instances (default: 12345)
 --etcd_endpoints URL       # ETCD server URL when using --runtime_type ETCD
---etcd_barrier_poll_ms MS  # Interval at which the ETCD runtime polls a barrier, in ms (default: 3000)
+--etcd_barrier_poll_ms MS  # Interval at which the ETCD runtime polls a barrier, in ms, 1 to 3000 (default: 3000)
 ```
 
 With `--runtime_type ETCD`, a rank leaves a barrier at its first poll after the last rank
