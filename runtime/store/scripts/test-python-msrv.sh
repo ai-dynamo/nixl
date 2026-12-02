@@ -78,7 +78,10 @@ if [ -n "$msrv_selected_python" ]; then
     msrv_python_key=$(printf '%s\n' "$msrv_selected_python" | sha256sum)
     msrv_build_venv="$CARGO_TARGET_DIR/python${msrv_python_version/.}-peer-build-venvs/${msrv_python_key%% *}"
 fi
-test -x "$msrv_build_venv/bin/python" || "$msrv_python" -m venv "$msrv_build_venv"
+if ! "$msrv_build_venv/bin/python" -c 'import sys; sys.exit(sys.prefix == sys.base_prefix)' 2>/dev/null; then
+    "$msrv_python" -m venv --clear "$msrv_build_venv"
+fi
+export PIP_REQUIRE_VIRTUALENV=1
 "$msrv_build_venv/bin/python" -c "$msrv_python_check" "$msrv_python_version" >/dev/null
 "$msrv_build_venv/bin/python" python/verify_wheel.py --record-source "$msrv_run"
 "$msrv_build_venv/bin/python" -m pip install -r python/requirements-dev.txt
