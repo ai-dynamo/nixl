@@ -530,8 +530,12 @@ ENV NIXL_PREFIX=$NIXL_PREFIX
 # meson setup clones the taskflow and prometheus-cpp [wrap-git] subprojects from github.com.
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     mkdir build && \
+    GPUNETIO_DEVICE_API_FLAG="" && \
+    if pkg-config --atleast-version=3.5 doca-gpunetio 2>/dev/null; then \
+        GPUNETIO_DEVICE_API_FLAG="-Dgpunetio_device_api=enabled"; \
+    fi && \
     meson setup -Ducx_path=$UCX_PREFIX -Dlibfabric_path=$LIBFABRIC_INSTALL_PATH -Dbuild_nixl_ep="$BUILD_NIXL_EP" \
-        -Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" build/ --prefix=$NIXL_PREFIX --buildtype=$BUILD_TYPE && \
+        -Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" $GPUNETIO_DEVICE_API_FLAG build/ --prefix=$NIXL_PREFIX --buildtype=$BUILD_TYPE && \
     cd build && \
     ninja -j${NPROC:-$(nproc)} && \
     ninja install
