@@ -591,6 +591,16 @@ def write(path, lines):
         sys.exit(f"{path}: {e.strerror}")
 
 
+def same_file(a, b):
+    """Whether two paths name one file: the same path, a symlink or a hard link."""
+    if os.path.realpath(a) == os.path.realpath(b):
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 def main():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -613,7 +623,7 @@ def main():
         help="a host name to remove (repeatable)",
     )
     args = ap.parse_args()
-    if args.raw and os.path.realpath(args.raw) == os.path.realpath(args.out):
+    if args.raw and same_file(args.raw, args.out):
         sys.exit("--raw must name a file other than OUT.xml")
     logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
     hostnames = list(args.hostname)
