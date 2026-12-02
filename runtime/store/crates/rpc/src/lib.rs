@@ -30,4 +30,6 @@ pub use protocol::{
     effective_in_flight_limit, validate_message,
 };
 pub use send_queue::{SendBudget, take_send_batch};
+#[cfg(feature = "send-queue-diagnostics")]
+pub use send_queue::{SendQueueDiagnostics, take_send_batch_with_diagnostics};
 pub use tcp::{TcpKeepaliveConfig, TcpOptions, receive_frame, send_frame};

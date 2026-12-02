@@ -72,6 +72,8 @@ mod transport;
 
 pub use super::RequestContext as RequestId;
 pub use config::{RpcConfig, RpcConfigError};
+#[cfg(feature = "send-queue-diagnostics")]
+pub use nixl_store_rpc::SendQueueDiagnostics;
 pub use nixl_store_rpc::{
     Endpoint, FrameError, FrameReader, MessageKind, OutgoingFrame, ProtocolError, ReadProgress,
     RequestKind, TcpKeepaliveConfig, WriteProgress, validate_message,
@@ -535,6 +537,12 @@ impl Rpc {
         ResponseQueue {
             shared: self.shared.clone(),
         }
+    }
+
+    /// Returns cumulative send queue counts across this RPC's connections.
+    #[cfg(feature = "send-queue-diagnostics")]
+    pub fn send_queue_diagnostics(&self) -> SendQueueDiagnostics {
+        self.shared.send_queue_diagnostics()
     }
 
     pub fn local_addr(&self) -> Option<SocketAddr> {

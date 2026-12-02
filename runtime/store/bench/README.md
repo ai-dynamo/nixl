@@ -91,23 +91,47 @@ long the scripts wait for a process to become ready (default 120).
 ## RPC benchmark
 
 `rpc_bench` runs the Manager and NSClient RPC endpoints over loopback TCP on one
-Linux host. The Manager worker returns a fixed answer to each `SizeQuery`.
+Linux host. The stub handlers answer `SizeQuery` and `InstallReadFence`.
 The benchmark reuses a bounded window of RPC credits per client and checks
 each reply. This isolates the transport and its queue handoffs from the store's
 business logic, IPC, and NIXL data transfers.
 
 ```sh
-cargo build --release --locked -p nixl-store-nsclient \
+cargo build --release --locked -p nixl-store-bench \
     --example rpc_bench --features nixl-sys/stub-api
 target/release/examples/rpc_bench --clients 1 --depth 64
 target/release/examples/rpc_bench --clients 4 --depth 32
+target/release/examples/rpc_bench --mode bidirectional --clients 4 --depth 32 --duration-secs 5
+target/release/examples/rpc_bench --mode bidirectional --clients 4 --depth 32 --duration-secs 5 --manager-in-flight 8
+target/release/examples/rpc_bench --mode reply-bypass --clients 4 --depth 32 --blocked-requests 32
 ```
 
-`--requests` and `--warmup` set the measured and warm-up counts per client.
-All clients finish warm-up before one shared gate starts the timed run.
-The output reports aggregate completed RPCs per second and p50 and p99 latency
-from submission to dequeue from the NSClient response queue. Sweep `--depth`
-and `--clients` to compare one busy socket with several busy sockets.
+`--warmup` sets the warm-up count per client in each active direction. A shared
+gate starts the timed run when all request drivers are ready. Sweep `--depth`
+and `--clients` to compare one busy socket with several busy sockets. The
+benchmark reports p50, p99, p99.9 (`p999_us`), and maximum (`max_us`) latency
+from request submission to reply dequeue.
+
+- `unidirectional` is the default. Each NSClient sends `--requests` size
+  queries during the timed run.
+- `bidirectional` also runs a Manager request pipeline on each connection.
+  `--manager-in-flight` defaults to `--depth`. A lower limit leaves Manager
+  requests queued when the wire window is full while preserving the credit
+  depth and NSClient request queue capacity.
+  Both directions submit for `--duration-secs` and then drain their outstanding
+  requests. Each direction reports one line of results. Throughput counts replies
+  dequeued during the common window, and the percentiles include the drained
+  replies. If either direction has no samples, the benchmark reports an error
+  and exits with status 1. The benchmark stores one latency sample per reply,
+  so longer runs use more memory.
+- `reply-bypass` sends `--requests` size queries per client while one Manager
+  request occupies its only in-flight slot on each connection. The benchmark
+  prequeues `--blocked-requests` more Manager requests per connection. It
+  verifies that size-query replies arrive before the held requests complete
+  and drains and validates the Manager backlog after timing. The backlog stays
+  fixed during timing, so this mode exercises scanning past blocked requests.
+  Use `--blocked-requests 0` as a control with the same in-flight limit.
+
 `--request-queues` controls the number of Manager business workers. Each
 connection maps to one queue by client ID, so the distribution can vary across
 runs. `registrations_per_queue` reports the counts in queue index order as a
@@ -115,3 +139,11 @@ comma-separated list. `--send-batch-frames` and `--receive-batch-frames` set
 the respective caps on both endpoints.
 `--timeout-secs` (default 120) bounds the whole run, from setup to shutdown.
 If it expires, the benchmark exits with status 1.
+
+For a diagnostic run, build the example with
+`--features nixl-sys/stub-api,send-queue-diagnostics`. It reports Manager
+replies selected past blocked requests, removals with entries on both sides,
+and the subset of those removals with Manager requests behind the reply.
+It also counts blocked requests inspected, split by whether the search found
+a reply. Counts exclude warmup and reply-bypass cleanup. Bidirectional counts
+include its final drain. Use a build without the diagnostics feature for timings.

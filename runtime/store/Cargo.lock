@@ -589,7 +589,12 @@ name = "nixl-store-bench"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "nixl-store-manager",
+ "nixl-store-nsclient",
  "nixl-store-nsconnector",
+ "nixl-store-rpc",
+ "nixl-store-types",
+ "nixl-sys",
 ]
 
 [[package]]
