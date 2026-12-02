@@ -121,7 +121,10 @@ jobs:
           workspaces: "runtime/store -> target"
 
       - name: Build wheel and run the peer suite
-        run: bash scripts/test-python-msrv.sh --suite=peer
+        run: |
+          # A Cargo cache hit can restore the venv's interpreter without its packages or metadata.
+          python3.12 -m venv --clear "$CARGO_TARGET_DIR/python312-build-venv"
+          bash scripts/test-python-msrv.sh --suite=peer
 
       - name: Binding Clippy, Rust tests and Ruff
         run: |
