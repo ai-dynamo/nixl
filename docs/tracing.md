@@ -414,9 +414,10 @@ attributes. A phase recorded for a request also carries the request's
 `nixl.xfer_request_id`, which correlates it like the agent's own spans, and, when
 it belongs to a post, that post's `nixl.xfer_execution`; either is left out when
 the plugin passes 0. When every active tracing backend times its records itself,
-as NVTX does, no clock is read for a phase or an agent event: the plugin's
-timestamp is 0 and the event carries no `nixl.phase.timestamp_us`. Spans keep the
-times the plugin passes. The phase vocabulary is closed so that timelines stay
+as NVTX does, no clock is read for an agent event or for a phase a plugin records
+through `nixlBackendPostTrace::record()`: its timestamp is 0 and the event carries no
+`nixl.phase.timestamp_us`. Spans keep the times the plugin passes. The phase
+vocabulary is closed so that timelines stay
 comparable across backends,
 and each phase has a fixed kind. A notification's two ends are `CommSend` and
 `CommRecv`, so a backend that builds a graph can pair them; the other phases are
