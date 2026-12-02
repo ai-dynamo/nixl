@@ -57,11 +57,11 @@ into OUT.xml:
 
 OUT.xml is written only when both input and output parse, they have the same
 RDMA devices and the same NIC function pairs, every info left is allowlisted, and
-the output holds no removed value (6 or more characters, but for a vendor name
-such as "Amazon EC2"), no host name (the input's HostName and its first label,
-this host's when capturing, and any given with --hostname), no MAC address,
-instance ID or IPv4 address, and no GUID but a synthetic label, either as written
-or once character references are decoded.
+the output holds no removed value (6 or more characters, as written or decoded,
+but for the value of a vendor info such as "Amazon EC2"), no host name (the
+input's HostName and its first label, this host's when capturing, and any given
+with --hostname), no MAC address, instance ID or IPv4 address, and no GUID but a
+synthetic label, either as written or once character references are decoded.
 --raw must name another file than OUT.xml.
 
 Fixture names shorten the instance type's "xlarge" to "xl", e.g.
@@ -395,9 +395,6 @@ GUID = re.compile(r"[0-9a-f]{4}(?::[0-9a-f]{4}){3}", re.IGNORECASE)
 LABEL = re.compile(r"\b(?:5a00:0000:[0-9a-f]{4}|5a01:0000:0000):[0-9a-f]{4}\b")
 OCTET = r"(25[0-5]|2[0-4]\d|1?\d?\d)"
 ZERO = "0000:0000:0000:0000"
-# removed values that name a vendor, not an instance, and that kept values hold,
-# e.g. the DMI vendor in the block device model "Amazon EC2 NVMe Instance Storage"
-VENDOR_NAMES = {"Amazon EC2"}
 EFA_VENDOR = "1d0f"
 
 
@@ -482,22 +479,31 @@ def spdx_header():
     ]
 
 
+def decode(value):
+    """An attribute value as written, with its character and entity references
+    decoded as XML parses them."""
+    try:
+        return ET.fromstring(f'<i v="{value}"/>').get("v")
+    except ET.ParseError:
+        return value
+
+
 def rewrite(lines, labels):
     """Lines with infos allowlisted and GUIDs relabeled, the counts of kept and
-    dropped infos, and the values removed."""
+    dropped infos, and the values removed, as written and decoded."""
     out, kept, dropped, removed = [], {}, {}, set()
     for line in lines:
         m = INFO.match(line)
         if not m:
             out.append(line)
             continue
-        indent, name, value = m.groups()
+        indent, name, written = m.groups()
+        value = decode(written)
         if name in GUID_INFOS and (value == ZERO or value in labels):
             new = labels.get(value, value)
             if not LABEL.fullmatch(value) and value != ZERO:
-                removed.update(
-                    {value} | {h for h in (value[:9], value[10:]) if h != "0000:0000"}
-                )
+                halves = {h for h in (value[:9], value[10:]) if h != "0000:0000"}
+                removed.update({written, value} | halves)
             out.append(f'{indent}<info name="{name}" value="{new}"/>\n')
             kept[name] = kept.get(name, 0) + 1
         elif name in KEEP:
@@ -505,7 +511,7 @@ def rewrite(lines, labels):
             kept[name] = kept.get(name, 0) + 1
         else:
             dropped[name] = dropped.get(name, 0) + 1
-            removed.add(value)
+            removed.update({written, value})
     if not any("SPDX-License-Identifier" in line for line in out[:10]):
         at = 1 if out and out[0].startswith("<?xml") else 0
         out[at:at] = spdx_header()
@@ -549,7 +555,15 @@ def sanitize(lines, hostnames):
         + [t for e in root.iter() for t in (e.text, e.tail) if t and t.strip()]
     )
     scan = "\n".join(LABEL.sub("", t).replace(ZERO, "") for t in (text, parsed))
-    leaks = [v for v in removed if len(v) >= 6 and v not in VENDOR_NAMES and v in scan]
+    # a vendor info names a vendor, not an instance, and kept values may hold that name:
+    # a dropped DMIBoardVendor "Amazon EC2" is in the block device model "Amazon EC2
+    # NVMe Instance Storage", a dropped DMIBoardVendor "NVIDIA" may equal GPUVendor
+    vendors = {
+        i.get("value")
+        for i in raw_root.iter("info")
+        if i.get("name", "").endswith("Vendor")
+    }
+    leaks = [v for v in removed if len(v) >= 6 and v not in vendors and v in scan]
     if leaks:
         fails.append(f"{len(leaks)} removed value(s) still present")
     named = [
