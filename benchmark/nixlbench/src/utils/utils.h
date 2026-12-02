@@ -183,6 +183,8 @@ public:
     static std::string runtime_type;
     static std::string worker_type;
     static std::string backend;
+    static std::string operations;
+    static bool telemetry;
     static std::string initiator_seg_type;
     static std::string target_seg_type;
     static std::string scheme;
@@ -296,6 +298,11 @@ public:
     /* Parallel workers split iterations across both CPU and Device API. */
     static int
     workerNum();
+
+    static bool
+    usesCompression() {
+        return operations == "compress,xfer,decompress";
+    }
     static std::string doca_memos_device_name;
     static int doca_memos_num_tasks;
     static std::string doca_memos_nguid;
@@ -403,6 +410,8 @@ struct xferBenchStats {
     xferMetricStats prepare_duration;
     xferMetricStats post_duration;
     xferMetricStats transfer_duration;
+    uint64_t logical_bytes = 0;
+    uint64_t payload_bytes = 0;
 
     void
     clear();

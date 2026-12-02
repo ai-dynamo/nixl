@@ -14,6 +14,9 @@ gtest_dep = dependency('gtest',
 
 if gtest_dep.found()
   test_sources = ['print_stats_test.cpp', 'wqs_integration_test.cpp', 'asio_runtime_test.cpp']
+  if operations_available
+    test_sources += ['operations_request_test.cpp']
+  endif
   if raw_cli_available
     test_sources += ['raw_cli_test.cpp', 'posix_integration_test.cpp']
   endif

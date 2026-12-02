@@ -61,7 +61,11 @@ public:
 // B/W printed by an initiator's printStats() for 1000 iterations of one 1 MB block in 1 s. Without
 // any scaling that is 1 GB/s.
 double
-reportedBandwidth(const std::string &mode, const std::string &scheme, int devices, int ranks) {
+reportedBandwidth(const std::string &mode,
+                  const std::string &scheme,
+                  int devices,
+                  int ranks,
+                  std::string *report = nullptr) {
     const std::string saved_mode = xferBenchConfig::mode;
     const std::string saved_scheme = xferBenchConfig::scheme;
     const int saved_initiators = xferBenchConfig::num_initiator_dev;
@@ -83,10 +87,18 @@ reportedBandwidth(const std::string &mode, const std::string &scheme, int device
     stats.post_duration.add(1);
     stats.transfer_duration.add(1);
 
+    if (report) {
+        stats.logical_bytes = 128;
+        stats.payload_bytes = 32;
+    }
+
     std::ostringstream output;
     std::streambuf *const saved_cout = std::cout.rdbuf(output.rdbuf());
     xferBenchUtils::printStats(false, 1000000, 1, stats);
     std::cout.rdbuf(saved_cout);
+    if (report) {
+        *report = output.str();
+    }
     std::istringstream row(output.str());
 
     xferBenchUtils::setRT(nullptr);
@@ -159,6 +171,31 @@ TEST(XferMetricStatsTest, PercentilesOfOneOrNoSamples) {
     xferMetricStats empty;
     EXPECT_DOUBLE_EQ(empty.p90(), 0);
     EXPECT_DOUBLE_EQ(empty.p99(), 0);
+}
+
+TEST(PrintStatsTest, LabelsMultiRankPayloadAsRankZero) {
+    std::string output;
+    EXPECT_DOUBLE_EQ(reportedBandwidth("SG", "pairwise", 2, 4, &output), 1.0);
+    EXPECT_NE(output.find("Rank 0 timed payload bytes 32, logical bytes 128"), std::string::npos);
+
+    EXPECT_DOUBLE_EQ(reportedBandwidth("SG", "pairwise", 1, 2, &output), 1.0);
+    EXPECT_NE(output.find("\nTimed payload bytes 32, logical bytes 128"), std::string::npos);
+    EXPECT_EQ(output.find("Rank 0"), std::string::npos);
+}
+
+TEST(PrintStatsTest, PayloadTotalsAggregateAndResetWithTimings) {
+    xferBenchStats first, second;
+    first.logical_bytes = 32;
+    first.payload_bytes = 8;
+    second.logical_bytes = 64;
+    second.payload_bytes = 16;
+
+    first.add(second);
+    EXPECT_EQ(first.logical_bytes, 96u);
+    EXPECT_EQ(first.payload_bytes, 24u);
+    first.clear();
+    EXPECT_EQ(first.logical_bytes, 0u);
+    EXPECT_EQ(first.payload_bytes, 0u);
 }
 
 } // namespace
