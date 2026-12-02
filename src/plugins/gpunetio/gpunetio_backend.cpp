@@ -339,7 +339,8 @@ registry() {
     return *instance;
 }
 
-// How long a teardown waits for another engine's launched transfers before it gives up.
+// How long a teardown waits for the other engines' gates and launched transfers before it gives
+// up and keeps its resources.
 constexpr auto holdPostsTimeout = std::chrono::seconds(10);
 
 // Calls fn when the scope ends.
@@ -751,13 +752,14 @@ nixlDocaEngine::~nixlDocaEngine() {
     // work before any kernel pauses, since a transfer's notification can need the receiving
     // engine's kernel to repost a receive buffer.
     auto &engines = registry().engines;
+    const auto deadline = std::chrono::steady_clock::now() + holdPostsTimeout;
     for (size_t held = 0; held < engines.size(); ++held) {
-        if (!engines[held]->holdPosts()) {
-            // A transfer stuck elsewhere (for example on a peer that stopped consuming
-            // notifications) would hang this teardown: keep this engine's resources instead.
+        if (!engines[held]->holdPosts(deadline)) {
+            // A transfer or notification stuck elsewhere (for example on a peer that stopped
+            // consuming notifications) would hang this teardown: keep this engine's resources.
             NIXL_ERROR << "Other GPUNETIO backends' transfers did not finish; retaining dependent "
                           "resources";
-            for (size_t i = 0; i <= held; ++i) {
+            for (size_t i = 0; i < held; ++i) {
                 engines[i]->releasePosts();
             }
             nativeState_.release();
@@ -765,8 +767,28 @@ nixlDocaEngine::~nixlDocaEngine() {
             return;
         }
     }
-    for (auto *engine : engines) {
-        engine->pauseProgress();
+    size_t paused = 0;
+    while (paused < engines.size() && engines[paused]->pauseProgress()) {
+        ++paused;
+    }
+    if (paused < engines.size()) {
+        // That kernel may still run and use what this teardown frees: keep this engine's
+        // resources, and do not relaunch that kernel next to one that may still run.
+        NIXL_ERROR << "A GPUNETIO progress kernel did not confirm its pause; retaining dependent "
+                      "resources";
+        for (size_t i = 0; i < engines.size(); ++i) {
+            if (i < paused) {
+                engines[i]->resumeProgress();
+            } else {
+                if (i == paused) {
+                    engines[i]->markFailed();
+                }
+                engines[i]->releasePosts();
+            }
+        }
+        nativeState_.release();
+        retainedQp_.release();
+        return;
     }
     const scopeExit resume_others([] {
         for (auto *engine : registry().engines) {
@@ -1102,12 +1124,15 @@ nixlDocaEngine::launchProgress() {
 }
 
 bool
-nixlDocaEngine::holdPosts() {
-    // No new posts or notifications until releasePosts() or resumeProgress(). A post kernel can
-    // wait for this progress kernel to retire CQEs, so let every launched transfer finish first.
-    postGate_.lock();
+nixlDocaEngine::holdPosts(std::chrono::steady_clock::time_point deadline) {
+    // No new posts or notifications until releasePosts() or resumeProgress(). A genNotif() keeps
+    // the gate until its SEND completes, so taking it is bounded by the deadline too.
+    if (!postGate_.try_lock_until(deadline)) {
+        return false;
+    }
     nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
-    const auto deadline = std::chrono::steady_clock::now() + holdPostsTimeout;
+    // A post kernel can wait for this progress kernel to retire CQEs, so let every launched
+    // transfer finish first.
     for (uint32_t pending = launchedSlots_.load(std::memory_order_acquire); pending != 0;
          pending = launchedSlots_.load(std::memory_order_acquire)) {
         for (uint32_t bits = pending; bits != 0; bits &= bits - 1) {
@@ -1124,6 +1149,7 @@ nixlDocaEngine::holdPosts() {
             return true;
         }
         if (std::chrono::steady_clock::now() > deadline) {
+            postGate_.unlock();
             return false;
         }
         std::this_thread::yield();
@@ -1136,7 +1162,7 @@ nixlDocaEngine::releasePosts() {
     postGate_.unlock();
 }
 
-void
+bool
 nixlDocaEngine::pauseProgress() {
     nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
     *reinterpret_cast<volatile uint32_t *>(&gpu_state_cpu->pause) = 1;
@@ -1145,7 +1171,9 @@ nixlDocaEngine::pauseProgress() {
     if (result != cudaSuccess) {
         NIXL_ERROR << "Failed to pause the GPUNETIO progress kernel: "
                    << cudaGetErrorString(result);
+        return false;
     }
+    return true;
 }
 
 void
@@ -2307,11 +2335,16 @@ nixlDocaEngine::postXfer(const nixl_xfer_op_t &operation,
     }
 
     // Another engine's teardown pauses this engine only between posts, after their slots finish.
-    std::shared_lock<std::shared_mutex> post_gate(postGate_);
+    std::shared_lock<std::shared_timed_mutex> post_gate(postGate_);
+    uint32_t request_slots = 0;
     for (uint32_t idx : treq->positions) {
         std::atomic_ref<uint32_t>(host_state_cpu_->slot[idx])
             .store(DOCA_XFER_STATE_PREPARED, std::memory_order_release);
+        request_slots |= 1U << idx;
     }
+    // NIXL rejects reposting a request in progress, so earlier launches on these slots finished.
+    // Drop their bits: a launch that fails below must not leave a PREPARED slot marked launched.
+    launchedSlots_.fetch_and(~request_slots, std::memory_order_relaxed);
 
     treq->postedCount = 0;
     treq->postStatus = NIXL_SUCCESS;
@@ -2634,8 +2667,9 @@ nixlDocaEngine::genNotif(const std::string &remote_agent, const std::string &msg
                << " msg " << newMsg << " at " << slot << " msg_buf " << msg_buf << "\n";
 
     // Hand-off and SEND complete before another engine's teardown pauses the progress kernel.
-    std::shared_lock<std::shared_mutex> post_gate(postGate_);
+    std::shared_lock<std::shared_timed_mutex> post_gate(postGate_);
     std::lock_guard<std::mutex> lock(notifSendLock);
+    nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
     ((volatile struct docaNotif *)notif_send_cpu)->msg_buf = msg_buf;
     ((volatile struct docaNotif *)notif_send_cpu)->msg_lkey = notif->send_mr->get_lkey();
     ((volatile struct docaNotif *)notif_send_cpu)->msg_size = newMsg.size();
@@ -2647,6 +2681,12 @@ nixlDocaEngine::genNotif(const std::string &remote_agent, const std::string &msg
         if (wait_status != NIXL_SUCCESS) {
             // The SEND may still read the buffer, so it stays owned.
             return wait_status;
+        }
+        // A progress kernel ended by a CUDA error never completes the SEND; the buffer stays owned.
+        if (cudaStreamQuery(wait_stream) != cudaErrorNotReady) {
+            NIXL_ERROR << "GPUNETIO progress kernel is not running; notification not sent";
+            markFailed();
+            return NIXL_ERR_BACKEND;
         }
     }
     notif->releaseSendSlot(slot);

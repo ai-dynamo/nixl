@@ -185,8 +185,8 @@ private:
     mutable std::atomic<uint32_t> xferStream;
     mutable std::mutex postLock_;
     // postXfer and genNotif hand work to the GPU under a shared lock; holdPosts() takes it
-    // exclusively.
-    mutable std::shared_mutex postGate_;
+    // exclusively, with a deadline.
+    mutable std::shared_timed_mutex postGate_;
     // Ring slots with a launched post kernel; holdPosts() waits until each slot completes.
     mutable std::atomic<uint32_t> launchedSlots_{0};
 
@@ -260,15 +260,16 @@ private:
 
     // Freeing CUDA memory or unregistering host memory waits for every kernel in the process, and
     // a progress kernel runs until its engine is destroyed. Another engine's teardown calls
-    // holdPosts() on every engine, then pauseProgress(), and finally resumeProgress(); if a
-    // holdPosts() times out (returns false), it calls releasePosts() instead.
+    // holdPosts() on every engine, then pauseProgress(), and finally resumeProgress(). When
+    // holdPosts() misses the deadline or pauseProgress() fails, both return false and the
+    // teardown releases the engines it holds instead.
     void
     launchProgress();
     bool
-    holdPosts();
+    holdPosts(std::chrono::steady_clock::time_point deadline);
     void
     releasePosts();
-    void
+    bool
     pauseProgress();
     void
     resumeProgress();
