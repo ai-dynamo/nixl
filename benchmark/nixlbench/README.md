@@ -643,12 +643,12 @@ devices can differ between the initiator and target processes.
 --etcd_barrier_poll_ms MS  # Interval at which the ETCD runtime polls a barrier, in ms, 1 to 3000 (default: 3000)
 ```
 
-With `--runtime_type ETCD`, a rank leaves a barrier at its first poll after the last rank
-arrives, so the ranks leave up to one `--etcd_barrier_poll_ms` apart. In SG pairwise mode each
-initiator times its own loop after a barrier and Aggregate B/W sums their rates, so the loops
-should run over the same window: a short interval, e.g. `--etcd_barrier_poll_ms 10`, makes the
-ranks leave the barrier together and start their timed loops together. The barrier timeout does
-not depend on the interval (see [Using ETCD for Coordination](#using-etcd-for-coordination)).
+With `--runtime_type ETCD`, a rank leaves a barrier at its first poll after the last rank arrives,
+so the ranks leave up to one `--etcd_barrier_poll_ms` apart. In SG pairwise mode each initiator
+times its own loop after a barrier and Aggregate B/W sums their rates, so the loops should run
+over the same window, much longer than the interval. Smaller values (e.g. 10) narrow the spread
+but increase load on the etcd server while ranks wait. The barrier timeout does not depend on the
+interval (see [Using ETCD for Coordination](#using-etcd-for-coordination)).
 
 #### Storage Backend Options (GDS, GDS_MT, AIS, POSIX, HF3FS, OBJ, AZURE_BLOB, DAOS)
 ```

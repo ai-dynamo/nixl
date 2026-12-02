@@ -225,10 +225,10 @@ NB_ARG_STRING(etcd_endpoints,
 NB_ARG_INT32(etcd_barrier_poll_ms,
              3000,
              "Interval in ms at which the ETCD runtime polls a barrier. A rank leaves a barrier "
-             "at its first poll after the last rank arrives, so a short interval, e.g. 10, makes "
-             "the ranks leave together and start their SG pairwise timed loops together. At "
-             "most 3000, so a termination signal is seen within 3 s. The barrier timeout does "
-             "not depend on it.");
+             "at its first poll after the last rank arrives, so ranks leave up to one interval "
+             "apart. Smaller values (e.g. 10) narrow that spread but increase load on the etcd "
+             "server while ranks wait. At most 3000, so a termination signal is seen within 3 s. "
+             "The barrier timeout does not depend on it.");
 
 NB_ARG_STRING(asio_address,
               "127.0.0.1",

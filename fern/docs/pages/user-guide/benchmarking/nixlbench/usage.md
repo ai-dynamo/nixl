@@ -169,7 +169,7 @@ For backend-specific options not listed on this page, see the corresponding back
 | `--backend` | Communication backend (UCX, GDS, GDS_MT, POSIX, GPUNETIO, MOONCAKE, HF3FS, OBJ, AZURE_BLOB, GUSLI, INFINIA) | `UCX` |
 | `--benchmark_group` | Group name for parallel runs | `default` |
 | `--etcd_endpoints` | etcd server URL for ETCD coordination | `http://localhost:2379` |
-| `--etcd_barrier_poll_ms` | Interval in ms at which ETCD coordination polls a barrier, 1 to 3000; `10` makes ranks leave the barrier together | `3000` |
+| `--etcd_barrier_poll_ms` | Interval in ms at which ETCD coordination polls a barrier, 1 to 3000; smaller values (e.g. `10`) narrow the spread of ranks leaving a barrier but increase etcd server load | `3000` |
 
 ### Memory and Transfer Configuration
 
