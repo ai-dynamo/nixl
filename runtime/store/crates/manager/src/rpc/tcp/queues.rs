@@ -577,37 +577,30 @@ impl Shared {
     }
 
     fn connection_mut(
-        state: &mut State,
+        connections: &mut HashMap<RpcSessionId, Connection>,
         id: ConnectionId,
     ) -> Result<&mut Connection, ConnectionError> {
-        state
-            .connections
+        connections
             .get_mut(&id.session_id)
             .filter(|connection| connection.id == id)
             .ok_or(ConnectionError::Inactive)
     }
 
-    fn active_connection(state: &State, id: ConnectionId) -> Result<&Connection, ConnectionError> {
-        let connection = Self::connection(state, id)?;
+    fn check_connection_active(connection: &Connection) -> Result<(), ConnectionError> {
         match connection.disconnect_reason {
-            Some(DisconnectReason::Business) => return Err(ConnectionError::BusinessDisconnect),
-            Some(DisconnectReason::UnsendableResponse) => {
-                return Err(ConnectionError::State(
-                    "business response could not be sent".to_owned(),
-                ));
-            }
-            Some(DisconnectReason::OutgoingOverflow) => {
-                return Err(ConnectionError::State(
-                    "outgoing queue capacity exceeded".to_owned(),
-                ));
-            }
-            None => {}
+            Some(DisconnectReason::Business) => Err(ConnectionError::BusinessDisconnect),
+            Some(DisconnectReason::UnsendableResponse) => Err(ConnectionError::State(
+                "business response could not be sent".to_owned(),
+            )),
+            Some(DisconnectReason::OutgoingOverflow) => Err(ConnectionError::State(
+                "outgoing queue capacity exceeded".to_owned(),
+            )),
+            None => Ok(()),
         }
-        Ok(connection)
     }
 
     pub fn check_active(&self, id: ConnectionId) -> Result<(), ConnectionError> {
-        Self::active_connection(&self.lock(), id).map(|_| ())
+        Self::check_connection_active(Self::connection(&self.lock(), id)?)
     }
 
     pub fn take_outgoing_batch(
@@ -617,8 +610,8 @@ impl Shared {
         batch: &mut Vec<OutgoingMessage>,
     ) -> Result<(), ConnectionError> {
         let mut state = self.lock();
-        Self::active_connection(&state, id)?;
-        let connection = Self::connection_mut(&mut state, id)?;
+        let connection = Self::connection_mut(&mut state.connections, id)?;
+        Self::check_connection_active(connection)?;
         let available_requests =
             connection.limits.max_in_flight_requests - connection.in_flight_requests.len();
         take_send_batch(
@@ -640,7 +633,7 @@ impl Shared {
             return Ok(());
         };
         let mut state = self.lock();
-        let connection = Self::connection_mut(&mut state, id)?;
+        let connection = Self::connection_mut(&mut state.connections, id)?;
         for (sequence, kind, credit) in std::iter::once(first).chain(requests) {
             connection.queued_requests -= 1;
             let previous = connection
@@ -716,18 +709,35 @@ impl Shared {
         connection_id: ConnectionId,
         messages: &mut Vec<(wire::Message, MessageKind)>,
     ) -> Result<(), ConnectionError> {
+        if messages.is_empty() {
+            return Ok(());
+        }
         let mut state = self.lock();
+        let messages = messages.drain(..);
+        let State {
+            connections,
+            incoming_requests,
+            incoming_responses,
+            ..
+        } = &mut *state;
+        let connection = Self::connection_mut(connections, connection_id)?;
+        Self::check_connection_active(connection)?;
+
         let mut request_queue = None;
         let mut responses = 0;
-        let mut deliver = || {
-            for (message, kind) in messages.drain(..) {
+        let deliver = || {
+            for (message, kind) in messages {
                 match kind {
                     MessageKind::Request(kind) => {
-                        request_queue =
-                            Some(self.enqueue_request(&mut state, connection_id, message, kind)?);
+                        request_queue = Some(self.enqueue_request(
+                            connection,
+                            incoming_requests,
+                            message,
+                            kind,
+                        )?);
                     }
                     MessageKind::Response(_) | MessageKind::GenericResponse => {
-                        self.enqueue_response(&mut state, connection_id, message)?;
+                        self.enqueue_response(connection, incoming_responses, message)?;
                         responses += 1;
                     }
                     _ => {
@@ -765,19 +775,18 @@ impl Shared {
         result
     }
 
+    /// The caller must have checked that `connection` is active.
     fn enqueue_response(
         &self,
-        state: &mut State,
-        connection_id: ConnectionId,
+        connection: &mut Connection,
+        incoming_responses: &mut VecDeque<IncomingResponse>,
         message: wire::Message,
     ) -> Result<(), ConnectionError> {
-        Self::active_connection(state, connection_id)?;
-        if state.incoming_responses.len() >= self.config.incoming_response_queue_capacity {
+        if incoming_responses.len() >= self.config.incoming_response_queue_capacity {
             return Err(ConnectionError::State(
                 "incoming response queue overflow".to_owned(),
             ));
         }
-        let connection = Self::connection_mut(state, connection_id)?;
         let sent = connection
             .in_flight_requests
             .get(&message.sequence)
@@ -802,7 +811,7 @@ impl Shared {
             .remove(&message.sequence)
             .expect("validated response");
         let peer_id = connection.peer_id.expect("registered connection");
-        state.incoming_responses.push_back(IncomingResponse {
+        incoming_responses.push_back(IncomingResponse {
             peer_id,
             message,
             credit: sent.credit,
@@ -811,21 +820,22 @@ impl Shared {
     }
 
     /// Returns the index of the request queue that received the message.
+    /// The caller must have checked that `connection` is active.
     fn enqueue_request(
         self: &Arc<Self>,
-        state: &mut State,
-        connection_id: ConnectionId,
+        connection: &mut Connection,
+        incoming_requests: &mut [RequestQueue],
         message: wire::Message,
         kind: RequestKind,
     ) -> Result<usize, ConnectionError> {
-        let connection = Self::active_connection(state, connection_id)?;
-        let session = connection.session.clone();
+        let session = &connection.session;
         let peer_id = connection.peer_id.expect("registered connection");
         let index = connection
             .queue_index
             .expect("registered connection has a queue");
+        let queue = &mut incoming_requests[index];
         if connection.incoming_requests >= self.config.per_peer_request_queue_capacity
-            || !self.request_slot_available(&state.incoming_requests[index])
+            || !self.request_slot_available(queue)
         {
             return Err(ConnectionError::State(
                 "incoming request queue overflow".to_owned(),
@@ -835,7 +845,7 @@ impl Shared {
         let incoming = match message.payload.expect("validated request") {
             wire::message::Payload::StartPutRequest(payload) => {
                 IncomingMessage::StartPut(self.request(
-                    &session,
+                    session,
                     id,
                     kind,
                     payload,
@@ -844,7 +854,7 @@ impl Shared {
             }
             wire::message::Payload::CommitRequest(payload) => {
                 IncomingMessage::Commit(self.request(
-                    &session,
+                    session,
                     id,
                     kind,
                     payload,
@@ -853,7 +863,7 @@ impl Shared {
             }
             wire::message::Payload::AbortPutRequest(payload) => {
                 IncomingMessage::AbortPut(self.request(
-                    &session,
+                    session,
                     id,
                     kind,
                     payload,
@@ -862,7 +872,7 @@ impl Shared {
             }
             wire::message::Payload::StartGetRequest(payload) => {
                 IncomingMessage::StartGet(self.request(
-                    &session,
+                    session,
                     id,
                     kind,
                     payload,
@@ -870,7 +880,7 @@ impl Shared {
                 ))
             }
             wire::message::Payload::ClearRequest(payload) => IncomingMessage::Clear(self.request(
-                &session,
+                session,
                 id,
                 kind,
                 payload,
@@ -878,7 +888,7 @@ impl Shared {
             )),
             wire::message::Payload::SizeQueryRequest(payload) => {
                 IncomingMessage::SizeQuery(self.request(
-                    &session,
+                    session,
                     id,
                     kind,
                     payload,
@@ -887,7 +897,7 @@ impl Shared {
             }
             wire::message::Payload::StableMetadataQueryRequest(payload) => {
                 IncomingMessage::StableMetadataQuery(self.request(
-                    &session,
+                    session,
                     id,
                     kind,
                     payload,
@@ -896,7 +906,7 @@ impl Shared {
             }
             wire::message::Payload::Completion(payload) => {
                 IncomingMessage::Completion(self.request(
-                    &session,
+                    session,
                     id,
                     kind,
                     payload,
@@ -905,7 +915,7 @@ impl Shared {
             }
             wire::message::Payload::WriteFailed(payload) => {
                 IncomingMessage::WriteFailed(self.request(
-                    &session,
+                    session,
                     id,
                     kind,
                     payload,
@@ -918,12 +928,8 @@ impl Shared {
                 ));
             }
         };
-        state
-            .connections
-            .get_mut(&session.id)
-            .expect("validated connection")
-            .incoming_requests += 1;
-        state.incoming_requests[index].messages.push_back(incoming);
+        connection.incoming_requests += 1;
+        queue.messages.push_back(incoming);
         Ok(index)
     }
 
@@ -1126,7 +1132,7 @@ mod tests {
         let peer = PeerId::new(11);
         {
             let mut state = shared.lock();
-            let connection = Shared::connection_mut(&mut state, id).unwrap();
+            let connection = Shared::connection_mut(&mut state.connections, id).unwrap();
             connection.peer_id = Some(peer);
             connection.limits.max_in_flight_requests = responses;
             state.peers.insert(peer, id.session_id);
@@ -1140,7 +1146,7 @@ mod tests {
         let mut batch = Vec::new();
         {
             let mut state = shared.lock();
-            let connection = Shared::connection_mut(&mut state, id).unwrap();
+            let connection = Shared::connection_mut(&mut state.connections, id).unwrap();
             for (sequence, credit) in (1..).zip(credits) {
                 connection
                     .in_flight_requests

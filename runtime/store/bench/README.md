@@ -87,3 +87,31 @@ long the scripts wait for a process to become ready (default 120).
   the clear completes.
 - The scripts do not set UCX devices or CPU pinning. Set them in the environment
   of both scripts if you need them.
+
+## RPC benchmark
+
+`rpc_bench` runs the Manager and NSClient RPC endpoints over loopback TCP on one
+Linux host. The Manager worker returns a fixed answer to each `SizeQuery`.
+The benchmark reuses a bounded window of RPC credits per client and checks
+each reply. This isolates the transport and its queue handoffs from the store's
+business logic, IPC, and NIXL data transfers.
+
+```sh
+cargo build --release --locked -p nixl-store-nsclient \
+    --example rpc_bench --features nixl-sys/stub-api
+target/release/examples/rpc_bench --clients 1 --depth 64
+target/release/examples/rpc_bench --clients 4 --depth 32
+```
+
+`--requests` and `--warmup` set the measured and warm-up counts per client.
+All clients finish warm-up before one shared gate starts the timed run.
+The output reports aggregate completed RPCs per second and p50 and p99 latency
+from submission to dequeue from the NSClient response queue. Sweep `--depth`
+and `--clients` to compare one busy socket with several busy sockets.
+`--request-queues` controls the number of Manager business workers. Each
+connection maps to one queue by client ID, so the distribution can vary across
+runs. `registrations_per_queue` reports the counts in queue index order as a
+comma-separated list. `--send-batch-frames` and `--receive-batch-frames` set
+the respective caps on both endpoints.
+`--timeout-secs` (default 120) bounds the whole run, from setup to shutdown.
+If it expires, the benchmark exits with status 1.
