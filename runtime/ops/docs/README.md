@@ -111,3 +111,37 @@ header and payload bytes moved, excluding alignment gaps.
 After invalidating remote storage metadata, release the old remote
 descriptor lists and any unposted requests made from them. Reload peer
 metadata and create fresh handles for the next transfer.
+
+## Python
+
+With `build_nixl_operations` enabled, create a core `nixl_agent` and
+initialize its transport and codec backends before attaching
+`nixl_operations_agent(nixl_operations_agent_config(agent=agent))`. By
+default the Python wrapper supplies initialized backends that advertise
+`supported_ops`. Use the configuration's `backends` argument to select codec
+names explicitly. Keep registration and metadata exchange on the core
+agent. Use the wrapper for transfers and polling. Pass
+`capture_telemetry=True` in the attachment configuration to collect
+aggregates for requests with codec steps.
+
+A plain prepared transfer accepts `opXfer(skip_desc_merge=True)` as its
+transfer step. Set `notif_msg=b""` at post to override a creation message
+with an empty notification. Omit it to keep the creation message.
+
+To track descriptor outcomes, pass `track_flags=NIXL_XFER_TRACK_SUCCESSES`
+or `NIXL_XFER_TRACK_ERRORS` at request creation and pass a list to
+`check_xfer_state(request, events_out)`. Each event has an `index`,
+a NIXL `status`, and a `compressed_size` in bytes when available.
+Requests with multiple selected pairs may track successes. Setting error
+tracking on those requests raises `nixlNotSupportedError` at creation.
+Pending requests return `PROC` and leave the list untouched, including
+while draining after a failure. Whole-request success publishes the requested
+results. A failed multi-pair request raises its error and leaves the list
+untouched. A single-pair request can append its requested error event before
+raising. Plain transfers depend on the transport's event support.
+
+- [Symmetric WRITE and READ with UCX and NVCOMP](../examples/operations_two_peers.py)
+- [One-sided NVCOMP storage WRITE and readback](../examples/service_storage_example.py)
+  uses a host target by default. Pass `--memory-type vram` for a device
+  target or `--memory-type file` with the GDS_MT backend and
+  `NIXL_GDS_TEST_DIR` set to a GDS-capable filesystem.

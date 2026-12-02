@@ -49,14 +49,28 @@ namespace {
         bool reported = false;
     };
 
+    template<typename T>
+    T *
+    controlAddress(const nixl_b_params_t &params, const char *key) {
+        const auto it = params.find(key);
+        return it == params.end() ? nullptr : reinterpret_cast<T *>(std::stoull(it->second));
+    }
+
     class mockCodec : public nixlBackendEngine {
     public:
         explicit mockCodec(const nixlBackendInitParams *params)
             : nixlBackendEngine(params,
                                 nixl_backend_capability_t::LOCAL |
                                     nixl_backend_capability_t::TRANSFORM),
-              control_(*reinterpret_cast<codecControl *>(
-                  std::stoull(params->customParams->at("control")))) {
+              control_([&]() -> codecControl & {
+                  auto *control = controlAddress<codecControl>(*params->customParams, "control");
+                  return control ? *control : localControl_;
+              }()),
+              decodeGate_(controlAddress<uint8_t>(*params->customParams, "decode_gate")) {
+            const auto fail_decode = params->customParams->find("fail_decode");
+            if (fail_decode != params->customParams->end()) {
+                control_.failDecode = std::stoull(fail_decode->second);
+            }
             (void)setInitParam("supported_ops", default_supported_ops);
         }
 
@@ -218,6 +232,11 @@ namespace {
             auto *local = reinterpret_cast<uint8_t *>(request.local.addr);
             auto *remote = reinterpret_cast<uint8_t *>(request.remote.addr);
             if (request.op == NIXL_READ) {
+                // The caller-driven test uses the byte to hold and observe admitted decode work.
+                if (decodeGate_ && *decodeGate_) {
+                    *decodeGate_ = 2;
+                    return NIXL_IN_PROG;
+                }
                 if (control_.holdDecode || request.attempt == control_.holdDecodeAttempt) {
                     return NIXL_IN_PROG;
                 }
@@ -256,7 +275,9 @@ namespace {
             return NIXL_SUCCESS;
         }
 
+        codecControl localControl_;
         codecControl &control_;
+        uint8_t *const decodeGate_;
         mutable size_t activeDecodes_ = 0;
     };
 
@@ -266,11 +287,7 @@ namespace {
 extern "C" nixlBackendPlugin *
 nixl_plugin_init() {
     return nixlBackendPluginCreator<mocks::mockCodec>::create(
-        NIXL_PLUGIN_API_VERSION,
-        "MOCK_CODEC",
-        "0.1.0",
-        {{"supported_ops", mocks::default_supported_ops}},
-        {DRAM_SEG});
+        NIXL_PLUGIN_API_VERSION, "MOCK_CODEC", "0.1.0", {}, {DRAM_SEG});
 }
 
 extern "C" void
