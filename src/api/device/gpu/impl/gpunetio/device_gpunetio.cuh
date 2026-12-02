@@ -116,7 +116,7 @@ progress(GpunetioDeviceLane *lane, uint64_t target) {
 
 enum class operation { get, put };
 
-template<operation op, bool mcst>
+template<operation op, bool append_dump>
 __device__ inline nixl_status_t
 submitLockedImpl(GpunetioDeviceLane *lane,
                  uint32_t capacity,
@@ -127,8 +127,11 @@ submitLockedImpl(GpunetioDeviceLane *lane,
                  size_t bytes,
                  uint64_t flags,
                  xferStatusH *status) {
+    static_assert(op == operation::get || op == operation::put,
+                  "Unsupported native data operation");
+    static_assert(!append_dump || op == operation::get, "DUMP is only valid for GET");
     const uint64_t chunks = 1 + (bytes - 1) / DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE;
-    constexpr uint64_t consistency_wqes = mcst ? 1 : 0;
+    constexpr uint64_t consistency_wqes = append_dump ? 1 : 0;
     if (chunks + consistency_wqes > ~uint64_t{0} - lane->active_ticket) {
         return NIXL_ERR_BACKEND;
     }
@@ -167,7 +170,7 @@ submitLockedImpl(GpunetioDeviceLane *lane,
                                                 local_address + offset,
                                                 local_key,
                                                 chunk);
-        } else {
+        } else if constexpr (op == operation::put) {
             doca_gpu_dev_verbs_wqe_prepare_write(lane->qp,
                                                  wqe,
                                                  ticket,
@@ -184,7 +187,7 @@ submitLockedImpl(GpunetioDeviceLane *lane,
         lane->active_ticket = ticket + 1;
         offset += chunk;
     } while (offset < bytes);
-    if constexpr (mcst) {
+    if constexpr (append_dump) {
         // DUMP reads and discards one local byte; the GET destination stays registered
         // until this final CQE completes. Check READ and DUMP errors in the same FIFO.
         if (lane->active_ticket - lane->next_retire >= capacity - 1) {
@@ -242,16 +245,16 @@ submitLocked(GpunetioDeviceLane *lane,
         }
         if (compat::needsDump(lane->qp)) {
             // Leave capacity uncached: older ABI-3 consumers must still check MCST.
-            constexpr bool mcst = op == operation::get;
-            return submitLockedImpl<op, mcst>(lane,
-                                              capacity,
-                                              local_address,
-                                              local_key,
-                                              remote_address,
-                                              remote_key,
-                                              bytes,
-                                              flags,
-                                              status);
+            constexpr bool append_dump = op == operation::get;
+            return submitLockedImpl<op, append_dump>(lane,
+                                                     capacity,
+                                                     local_address,
+                                                     local_key,
+                                                     remote_address,
+                                                     remote_key,
+                                                     bytes,
+                                                     flags,
+                                                     status);
         }
         lane->capacity = capacity;
     }
