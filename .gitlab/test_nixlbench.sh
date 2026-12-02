@@ -103,6 +103,23 @@ for op_type in READ WRITE; do
     done
 done
 
+# UCX failover error handling needs an active RDMA port.
+if ls /dev/infiniband/uverbs* >/dev/null 2>&1 && ibv_devinfo 2>/dev/null | grep -q PORT_ACTIVE; then
+    failover_log=$(mktemp)
+    NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE=failover NIXL_LOG_LEVEL=DEBUG \
+        run_nixlbench_two_workers_asio --backend UCX --op_type WRITE --initiator_seg_type DRAM --target_seg_type DRAM --check_consistency \
+        >"$failover_log" 2>&1 || { cat "$failover_log"; exit 1; }
+    cat "$failover_log"
+    # Both workers must use failover, and UCX must not report errors.
+    [ "$(grep -c 'UCX error handling mode failover$' "$failover_log")" -eq 2 ]
+    if grep -E 'UCX error handling mode (none|peer)$|UCX +(ERROR|DIAG)' "$failover_log"; then
+        exit 1
+    fi
+    rm -f "$failover_log"
+else
+    echo "No active RDMA port, skipping UCX failover nixlbench test"
+fi
+
 # TODO: remove this once https://github.com/ai-dynamo/nixl/issues/1999 is fixed
 # Skip UCCL nixlbench transfer tests to reduce CI flakiness
 # if $HAS_GPU ; then

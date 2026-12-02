@@ -181,10 +181,15 @@ overridden before passing it to `createBackend` in C++ or `create_backend` in Py
 
 | Option key | Default | Description |
 | ---------- | ------- | ----------- |
-| `ucx_error_handling_mode` | `peer` | UCX endpoint error handling policy. `peer` requests peer failure reporting; `failover` (UCX 1.24 or newer) retries on another channel; `none` disables reporting. `failover` is used only when set explicitly. It does not support SGL offload, so setting it disables SGL offload. |
+| `ucx_error_handling_mode` | `peer` | UCX endpoint error handling policy. `peer` requests peer failure reporting; `failover` (UCX 1.24 or newer) retries on another channel; `none` disables reporting. `failover` is used only when set explicitly, by this option or by `NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE`. It does not support SGL offload, so setting it disables SGL offload. |
 | `ucx_vram_memtype_hint` | `auto` | Controls how NIXL hints the UCX memory type during VRAM registration. Supported values are exactly: `auto`, `none`, `cuda`, `cuda-managed`, `rocm`, `ze-device`. |
 
 The two options are independent; you do not need to set one to use the other.
+
+The config option `NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE` accepts the same values as
+`ucx_error_handling_mode` and replaces its default, including the default returned by
+`getPluginParams`, which is read when the UCX plugin is loaded. A value set explicitly in the
+backend parameters still takes precedence.
 
 Agents that connect to each other must use the same `ucx_error_handling_mode`. UCX rejects
 endpoints whose error handling modes differ, so set `failover` on all of them.
