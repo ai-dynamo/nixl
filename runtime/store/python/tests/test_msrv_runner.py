@@ -47,6 +47,7 @@ def test_msrv_runner_checks_dedicated_python_and_preserves_existing_venv(
 import sysconfig
 from pathlib import Path
 if sys.argv[1] == "-c":
+    sys.prefix = str(Path(sys.argv[0]).parents[1])
     sys.version_info = {version!r}
     code = sys.argv[2]
     sys.argv = sys.argv[2:]
@@ -90,6 +91,57 @@ assert sys.argv[1:] == ["--version"], sys.argv
     else:
         assert result.returncode != 0
         assert not pip_used.exists() and not build_used.exists()
+
+
+@pytest.mark.parametrize(
+    ("runner", "venv_dir"),
+    [
+        ("test-python-msrv.sh", "target/python312-build-venv"),
+        ("test-python-e2e.sh", ".venv"),
+    ],
+)
+def test_runner_recovers_cached_python_without_venv_config(tmp_path, runner, venv_dir):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copyfile(
+        Path(__file__).resolve().parents[2] / "scripts" / runner, scripts / runner
+    )
+    venv = tmp_path / venv_dir
+    python = venv / "bin/python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    stale = venv / "stale-tool"
+    stale.touch()
+
+    commands = tmp_path / "commands"
+    _executable(commands / "cargo", "pass")
+    _executable(commands / "rustc", "pass")
+    # Use the real venv creator, then stop before installing packages or building Rust.
+    _executable(
+        commands / "python3.12",
+        """import subprocess, sys
+assert sys.argv[1:3] == ["-m", "venv"]
+subprocess.run([sys.executable, *sys.argv[1:], "--without-pip"], check=True)
+sys.exit(75)
+""",
+    )
+    result = subprocess.run(
+        ["bash", str(scripts / runner)],
+        env=dict(
+            os.environ,
+            PATH=f"{commands}:{os.environ['PATH']}",
+            CARGO_TARGET_DIR=str(tmp_path / "target"),
+        ),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 75, result.stderr
+    assert not stale.exists()
+    prefix = subprocess.check_output(
+        [python, "-c", "import sys; print(sys.prefix)"], text=True
+    )
+    assert Path(prefix.strip()) == venv
 
 
 @pytest.fixture
@@ -173,13 +225,14 @@ if name in ("cargo", "maturin", "mypy") or args[:2] in (["-m", "pytest"], ["-m",
         stream.write(json.dumps(invocation) + "\n")
 if name in ("python", "python3.12", "python3.13", "alternate-python3.12"):
     if args[:2] == ["-m", "venv"]:
-        python = Path(args[2]) / "bin/python"
+        python = Path(args[-1]) / "bin/python"
         python.parent.mkdir(parents=True)
         python.symlink_to(os.environ["WHEEL_TEST_SHIM"])
         if any(part.endswith("-peer-build-venvs") for part in python.parts):
             for tool in ("maturin", "mypy"):
                 (python.parent / tool).symlink_to(os.environ["WHEEL_TEST_SHIM"])
     elif args[:2] == ["-m", "pip"]:
+        assert os.environ["PIP_REQUIRE_VIRTUALENV"] == "1"
         if "--no-index" in args:
             wheel = Path(args[-1]).resolve()
             with open(os.environ["WHEEL_TEST_INSTALLED"], "a") as stream:
@@ -199,6 +252,9 @@ if name in ("python", "python3.12", "python3.13", "alternate-python3.12"):
             exec(source)
         else:
             raise SystemExit(subprocess.run([sys.executable, *args], input=source, text=True).returncode)
+    elif args and args[0] == "-c" and "sys.base_prefix" in args[1]:
+        sys.prefix = str(Path(sys.argv[0]).parents[1])
+        exec(args[1])
     elif args and args[0] == "-c" and "sys.version_info" in args[1]:
         import sysconfig
         version = (3, 13) if name == "python3.13" or "python313-peer-build-venvs" in Path(sys.argv[0]).parts else (3, 12)
@@ -417,7 +473,7 @@ def test_peer_runner_uses_selected_python_and_manylinux_policy(wheel_runner, too
     ]
     venv_calls = [call for call in invocations if call["args"][:2] == ["-m", "venv"]]
     assert [call["tool"] for call in venv_calls] == [tool, tool]
-    build_dir = Path(venv_calls[0]["args"][2])
+    build_dir = Path(venv_calls[0]["args"][-1])
     selected_python = str(wheel_runner.repo / "commands" / tool)
     assert build_dir.parent == wheel_runner.target / f"python{tag}-peer-build-venvs"
     (build,) = [call for call in invocations if call["tool"] == "maturin"]

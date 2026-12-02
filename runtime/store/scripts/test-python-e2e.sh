@@ -8,7 +8,10 @@ CARGO_TARGET_DIR="$(realpath -m "${CARGO_TARGET_DIR:-$PWD/target}")"
 export CARGO_TARGET_DIR CARGO_BUILD_JOBS=1
 export TMPDIR="${TMPDIR:-$PWD/target/tmp}" PIP_CACHE_DIR="$PWD/target/python-cache"
 mkdir -p "$TMPDIR" "$PIP_CACHE_DIR" target/verification
-test -x .venv/bin/python || python3.12 -m venv .venv
+if ! .venv/bin/python -c 'import sys; sys.exit(sys.prefix == sys.base_prefix)' 2>/dev/null; then
+    python3.12 -m venv --clear .venv
+fi
+export PIP_REQUIRE_VIRTUALENV=1
 .venv/bin/python -m pip install -r python/requirements-dev.txt
 export PYO3_PYTHON="$PWD/.venv/bin/python"
 VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --locked
