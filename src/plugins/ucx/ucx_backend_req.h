@@ -154,7 +154,10 @@ public:
                 }
                 requests_[incomplete_reqs++] = req;
             } else {
-                // Any other ret value is ERR and will be returned
+                // Any other ret value is ERR and will be returned. The
+                // request has completed with an error, so release it here
+                // instead of leaking it when the vector is compacted below.
+                worker_->reqRelease(req);
                 out_ret = checkConnection(ret);
             }
         }
