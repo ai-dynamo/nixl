@@ -204,7 +204,7 @@ get(const memViewElem &dst,
     if (execution_mode == exec_mode_t::UCX_DIRECT) {
         status = ucx::get<level>(backend_dst, backend_src, size, channel_id, flags, xfer_status);
     } else if (execution_mode == exec_mode_t::PROXY) {
-        status = proxy::get<level>(backend_dst, backend_src, size, channel_id, flags, xfer_status);
+        status = NIXL_ERR_NOT_SUPPORTED;
     } else if (execution_mode == exec_mode_t::GPUNETIO_DIRECT) {
         if (dst_view->execution_mode != execution_mode) {
             return NIXL_ERR_INVALID_PARAM;
