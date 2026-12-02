@@ -24,6 +24,9 @@ description = "NIXL Store control-plane Manager process"
 [lints]
 workspace = true
 
+[features]
+send-queue-diagnostics = ["nixl-store-rpc/send-queue-diagnostics"]
+
 [dependencies]
 clap.workspace = true
 nixl-store-allocator.workspace = true

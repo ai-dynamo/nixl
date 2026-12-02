@@ -45,6 +45,22 @@ impl SendBudget {
     }
 }
 
+/// Counts reply searches and selections past requests waiting for in-flight slots.
+#[cfg(feature = "send-queue-diagnostics")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SendQueueDiagnostics {
+    /// Blocked requests inspected in searches that found a reply.
+    pub blocked_requests_scanned_with_reply: u64,
+    /// Blocked requests inspected in searches that found no reply.
+    pub blocked_requests_scanned_without_reply: u64,
+    /// Replies selected after one or more blocked requests.
+    pub bypasses: u64,
+    /// Bypasses with at least one entry left behind the selected reply.
+    pub middle_removals: u64,
+    /// Middle removals with a request behind the selected reply.
+    pub middle_removals_with_trailing_requests: u64,
+}
+
 /// Moves a batch that fits `budget` into empty, reusable storage. `details`
 /// returns the encoded payload length and whether the item needs an in-flight
 /// request slot. Replies can pass requests waiting for a slot. Pass the
@@ -53,19 +69,75 @@ impl SendBudget {
 pub fn take_send_batch<T>(
     outgoing: &mut VecDeque<T>,
     batch: &mut Vec<T>,
+    request_slots: usize,
+    budget: SendBudget,
+    details: impl Fn(&T) -> (usize, bool),
+) {
+    take_send_batch_inner(
+        outgoing,
+        batch,
+        request_slots,
+        budget,
+        details,
+        #[cfg(feature = "send-queue-diagnostics")]
+        0,
+        #[cfg(feature = "send-queue-diagnostics")]
+        None,
+    );
+}
+
+/// Like [`take_send_batch`], also recording reply searches and bypasses in `diagnostics`.
+/// Pass the number of request entries currently in `outgoing` as `queued_requests`.
+#[cfg(feature = "send-queue-diagnostics")]
+pub fn take_send_batch_with_diagnostics<T>(
+    outgoing: &mut VecDeque<T>,
+    batch: &mut Vec<T>,
+    request_slots: usize,
+    budget: SendBudget,
+    details: impl Fn(&T) -> (usize, bool),
+    queued_requests: usize,
+    diagnostics: &mut SendQueueDiagnostics,
+) {
+    take_send_batch_inner(
+        outgoing,
+        batch,
+        request_slots,
+        budget,
+        details,
+        queued_requests,
+        Some(diagnostics),
+    );
+}
+
+#[inline]
+fn take_send_batch_inner<T>(
+    outgoing: &mut VecDeque<T>,
+    batch: &mut Vec<T>,
     mut request_slots: usize,
     mut budget: SendBudget,
     details: impl Fn(&T) -> (usize, bool),
+    #[cfg(feature = "send-queue-diagnostics")] mut queued_requests: usize,
+    #[cfg(feature = "send-queue-diagnostics")] mut diagnostics: Option<&mut SendQueueDiagnostics>,
 ) {
     assert!(batch.is_empty(), "the previous send batch must be drained");
     let mut index = 0;
     while !budget.is_exhausted() {
         if request_slots == 0 {
-            let Some(skip) = outgoing
+            let skip = outgoing
                 .iter()
                 .skip(index)
-                .position(|item| !details(item).1)
-            else {
+                .position(|item| !details(item).1);
+            #[cfg(feature = "send-queue-diagnostics")]
+            if let Some(diagnostics) = diagnostics.as_deref_mut() {
+                match skip {
+                    Some(skip) => diagnostics.blocked_requests_scanned_with_reply += skip as u64,
+                    None => {
+                        diagnostics.blocked_requests_scanned_without_reply +=
+                            (outgoing.len() - index) as u64;
+                    }
+                }
+            }
+            let Some(skip) = skip else {
                 break;
             };
             index += skip;
@@ -78,6 +150,20 @@ pub fn take_send_batch<T>(
             break;
         }
         batch.push(outgoing.remove(index).expect("selected outgoing item"));
+        #[cfg(feature = "send-queue-diagnostics")]
+        if let Some(diagnostics) = diagnostics.as_deref_mut() {
+            if index > 0 {
+                diagnostics.bypasses += 1;
+                if index < outgoing.len() {
+                    diagnostics.middle_removals += 1;
+                    // The prefix consists entirely of blocked requests.
+                    if queued_requests > index {
+                        diagnostics.middle_removals_with_trailing_requests += 1;
+                    }
+                }
+            }
+            queued_requests -= usize::from(request);
+        }
         request_slots -= usize::from(request);
     }
 }
@@ -115,6 +201,57 @@ mod tests {
         );
         assert!(batch.is_empty());
         assert_eq!(queued, [(2, true), (4, true)]);
+    }
+
+    #[cfg(feature = "send-queue-diagnostics")]
+    #[test]
+    fn diagnostics_distinguish_tail_removal_and_middle_removals() {
+        let mut queued = VecDeque::from([
+            (1, true),
+            (2, true),
+            (3, false),
+            (4, true),
+            (5, false),
+            (6, false),
+        ]);
+        let mut batch = Vec::new();
+        let mut diagnostics = SendQueueDiagnostics::default();
+        take_send_batch_with_diagnostics(
+            &mut queued,
+            &mut batch,
+            1,
+            budget(64, DEFAULT_SEND_BATCH_FRAMES),
+            |&(_, request)| (1, request),
+            3,
+            &mut diagnostics,
+        );
+        assert_eq!(batch, [(1, true), (3, false), (5, false), (6, false)]);
+        assert_eq!(queued, [(2, true), (4, true)]);
+        assert_eq!(
+            diagnostics,
+            SendQueueDiagnostics {
+                blocked_requests_scanned_with_reply: 2,
+                blocked_requests_scanned_without_reply: 0,
+                bypasses: 3,
+                middle_removals: 2,
+                middle_removals_with_trailing_requests: 1,
+            }
+        );
+
+        batch.clear();
+        take_send_batch_with_diagnostics(
+            &mut queued,
+            &mut batch,
+            0,
+            budget(64, DEFAULT_SEND_BATCH_FRAMES),
+            |&(_, request)| (1, request),
+            2,
+            &mut diagnostics,
+        );
+        assert!(batch.is_empty());
+        assert_eq!(queued, [(2, true), (4, true)]);
+        assert_eq!(diagnostics.blocked_requests_scanned_with_reply, 2);
+        assert_eq!(diagnostics.blocked_requests_scanned_without_reply, 2);
     }
 
     #[test]

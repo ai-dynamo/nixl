@@ -7,7 +7,11 @@ use std::net::SocketAddr;
 use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use nixl_store_rpc::{ConnectionLimits, CreditPool, MessageKind, SendBudget, take_send_batch};
+#[cfg(not(feature = "send-queue-diagnostics"))]
+use nixl_store_rpc::take_send_batch;
+use nixl_store_rpc::{ConnectionLimits, CreditPool, MessageKind, SendBudget};
+#[cfg(feature = "send-queue-diagnostics")]
+use nixl_store_rpc::{SendQueueDiagnostics, take_send_batch_with_diagnostics as take_send_batch};
 use nixl_store_types::internal::{PeerId, RequestSeq, RpcSessionId};
 use nixl_store_types::manager_rpc::wire;
 use prost::Message as _;
@@ -85,6 +89,8 @@ struct State {
     peers: HashMap<PeerId, RpcSessionId>,
     incoming_requests: Vec<RequestQueue>,
     incoming_responses: VecDeque<IncomingResponse>,
+    #[cfg(feature = "send-queue-diagnostics")]
+    send_queue_diagnostics: SendQueueDiagnostics,
     // Consumers blocked on response_ready. std's Condvar notification always
     // makes a futex syscall, so frame delivery notifies only when one waits.
     response_waiters: usize,
@@ -603,6 +609,11 @@ impl Shared {
         Self::check_connection_active(Self::connection(&self.lock(), id)?)
     }
 
+    #[cfg(feature = "send-queue-diagnostics")]
+    pub fn send_queue_diagnostics(&self) -> SendQueueDiagnostics {
+        self.lock().send_queue_diagnostics
+    }
+
     pub fn take_outgoing_batch(
         &self,
         id: ConnectionId,
@@ -610,16 +621,27 @@ impl Shared {
         batch: &mut Vec<OutgoingMessage>,
     ) -> Result<(), ConnectionError> {
         let mut state = self.lock();
-        let connection = Self::connection_mut(&mut state.connections, id)?;
+        let State {
+            connections,
+            #[cfg(feature = "send-queue-diagnostics")]
+            send_queue_diagnostics,
+            ..
+        } = &mut *state;
+        let connection = Self::connection_mut(connections, id)?;
         Self::check_connection_active(connection)?;
         let available_requests =
             connection.limits.max_in_flight_requests - connection.in_flight_requests.len();
+        // The writer is empty, so all unwritten requests are still queued here.
         take_send_batch(
             &mut connection.outgoing,
             batch,
             available_requests,
             budget,
             |message| (message.payload_bytes, message.credit.is_some()),
+            #[cfg(feature = "send-queue-diagnostics")]
+            connection.queued_requests,
+            #[cfg(feature = "send-queue-diagnostics")]
+            send_queue_diagnostics,
         );
         Ok(())
     }

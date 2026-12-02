@@ -12,6 +12,9 @@ description = "Shared TCP framing, protocol rules, and socket helpers for NIXL S
 [lints]
 workspace = true
 
+[features]
+send-queue-diagnostics = []
+
 [dependencies]
 nixl-store-types.workspace = true
 prost.workspace = true

@@ -24,6 +24,16 @@ description = "Latency and bandwidth benchmark of NSConnector operations"
 [lints]
 workspace = true
 
+[features]
+send-queue-diagnostics = ["nixl-store-manager/send-queue-diagnostics"]
+
 [dependencies]
 clap.workspace = true
 nixl-store-nsconnector = { path = "../crates/nsconnector" }
+
+[dev-dependencies]
+nixl-store-manager = { path = "../crates/manager" }
+nixl-store-nsclient = { path = "../crates/nsclient" }
+nixl-store-rpc.workspace = true
+nixl-store-types.workspace = true
+nixl-sys.workspace = true
