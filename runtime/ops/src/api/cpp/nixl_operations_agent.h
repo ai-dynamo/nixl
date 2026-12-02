@@ -202,8 +202,9 @@ public:
      *
      * An event index is the position of the original descriptor pair in the request.
      * Success events appear only after whole-request success. Symmetric compressed
-     * READ and WRITE sizes sum a pair's encoded and raw chunk lengths. Plain
-     * requests use the underlying agent's success events.
+     * READ and WRITE sizes sum a pair's encoded and raw chunk lengths. Storage
+     * sizes include the header and transferred payload bytes for each pair.
+     * Plain requests use the underlying agent's success events.
      * Pending requests append no events. On failure only a single-pair request
      * can append its requested error event, once.
      *
