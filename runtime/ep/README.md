@@ -92,6 +92,14 @@ receive tensors then have maximum capacity, with actual counts in the
 handle. See the `ElasticBuffer` method docstrings for expanded layouts and
 FP8 scale-factor inputs.
 
+Compact, nondeterministic dispatch uses zero copy in direct mode when every rank
+has more than 1024 tokens, alignment 1 and row-major scales. One registered output
+slot is reserved by default. Set `num_zero_copy_slots=2` and pass a different
+`zero_copy_slot` to each dispatch to retain two batches' outputs, or set the
+slot count to zero to disable zero copy. Finish all readers, including combine, before reusing a slot or
+destroying the buffer. Large eligible calls borrow the same slot during hybrid
+fallback, allowing retained graphs to switch modes.
+
 ## Topology and graph replay
 
 Constructor `num_launch_sms` fixes the main dispatch/combine block count for

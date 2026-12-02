@@ -42,6 +42,7 @@ public:
         const topology::EPTopology* topology;
         bool dynamic_take;
         int num_max_tokens_per_rank;
+        layout::ZeroCopyDispatch zero_copy;
 
         jit::LaunchArgs launch_args;
     };
@@ -53,10 +54,11 @@ public:
 using namespace nixl::runtime::ep::elastic::adaptive;
 
 static void __instantiate_kernel() {
-    auto ptr = reinterpret_cast<void*>(&adaptive_dispatch_impl<%s, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d>);
+    auto ptr = reinterpret_cast<void*>(&adaptive_dispatch_impl<%s, %s, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d>);
 }
 )",
             args.do_cpu_sync ? "true" : "false",
+            args.zero_copy.x != nullptr ? "true" : "false",
             args.launch_args.grid_dim.first,
             args.num_notify_warps, args.num_channels_per_sm,
             args.num_max_scaleout_ranks, args.num_max_scaleup_ranks,
@@ -81,7 +83,8 @@ static void __instantiate_kernel() {
             args.mapped_host_workspace,
             args.topology,
             args.dynamic_take,
-            args.num_max_tokens_per_rank));
+            args.num_max_tokens_per_rank,
+            args.zero_copy));
     }
 };
 
@@ -145,6 +148,7 @@ static void launch_dispatch(void* x, void* sf,
                             int64_t num_timeout_cycles,
                             bool do_cpu_sync,
                             bool dynamic_take,
+                            const layout::ZeroCopyDispatch& zero_copy,
                             const at::cuda::CUDAStream& stream) {
     // Notify warps, then the scale-out and forward warps: each channel owns one warp of each kind
     const int num_threads = (kNumNotifyWarps + 2 * num_channels_per_sm) * 32;
@@ -171,6 +175,7 @@ static void launch_dispatch(void* x, void* sf,
         .topology = topology,
         .dynamic_take = dynamic_take,
         .num_max_tokens_per_rank = num_max_tokens_per_rank,
+        .zero_copy = zero_copy,
         // NOTES: make cluster dim 2 to overlap with clustered computation kernels
         .launch_args = jit::LaunchArgs(num_launch_sms, num_threads, num_smem_bytes, 2, true)};
     const auto code = DispatchRuntime::generate(args);
@@ -202,6 +207,7 @@ public:
         int recv_sf_token_stride, recv_sf_hidden_stride;
         const topology::EPTopology* topology;
         int num_max_tokens_per_rank;
+        int* zero_copy_enabled;
 
         jit::LaunchArgs launch_args;
     };
@@ -236,7 +242,8 @@ static void __instantiate_kernel() {
                                                  args.num_recv_tokens,
                                                  args.recv_sf_token_stride, args.recv_sf_hidden_stride,
                                                  args.topology,
-                                                 args.num_max_tokens_per_rank));
+                                                 args.num_max_tokens_per_rank,
+                                                 args.zero_copy_enabled));
     }
 };
 
@@ -256,6 +263,7 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
                                           int num_sms, int num_launch_sms, int num_smem_bytes,
                                           int num_channels_per_sm,
                                           bool do_expand, bool do_zero_padding,
+                                          int* zero_copy_enabled,
                                           const at::cuda::CUDAStream& stream) {
     // Maximize shared memory utilization
     const auto token_layout = get_dispatch_token_layout(num_hidden_bytes, num_sf_packs, num_topk);
@@ -281,6 +289,7 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
         .recv_sf_token_stride = recv_sf_token_stride, .recv_sf_hidden_stride = recv_sf_hidden_stride,
         .topology = topology,
         .num_max_tokens_per_rank = num_max_tokens_per_rank,
+        .zero_copy_enabled = zero_copy_enabled,
         .launch_args = jit::LaunchArgs(num_sms, num_threads, num_smem_bytes, 1, false, true)};
     const auto code = DispatchCopyEpilogueRuntime::generate(args);
     const auto runtime = jit::compiler->build("adaptive_dispatch_copy_epilogue", code);

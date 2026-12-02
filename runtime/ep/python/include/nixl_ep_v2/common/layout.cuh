@@ -14,7 +14,7 @@
 namespace nixl::runtime::ep::elastic::layout {
 
 // The control region of the symmetric buffer: every word a peer may write is zero at rest (each kernel zeroes what it
-// used), except the combine readiness counters and monotonic per-peer barrier words
+// used), except combine readiness, monotonic per-peer barriers and zero-copy eligibility
 struct WorkspaceLayout {
     void* workspace;
 
@@ -48,11 +48,17 @@ struct WorkspaceLayout {
     // Pad the profile header and direct grid counter; preserve every existing control offset.
     static constexpr int64_t kNumTakeCounterBytes = 128;
     static constexpr int64_t kNumProfileTailBytes = math::constexpr_align<int64_t>(sizeof(profile::Header) + sizeof(unsigned), kNumTakeCounterBytes);
+    // Zero-copy eligibility is published before READY; count/base words are cleared before ARRIVED.
+    static constexpr int64_t kNumZeroCopyEligibleBytes = topology::kNumMaxRanksCap * sizeof(int);
+    static constexpr int64_t kNumZeroCopyCountBytes = static_cast<int64_t>(topology::kNumMaxScaleupRanksCap) *
+                                                    topology::kNumMaxScaleupRanksCap * sizeof(int64_t);
+    static constexpr int64_t kNumZeroCopyBaseBytes = topology::kNumMaxScaleupRanksCap * sizeof(int64_t);
 
     static int64_t get_num_bytes() {
         return kNumNotifyReductionBytes + kNumScaleupCountBytes + kNumScaleupAtomicCounterBytes +
                kNumScaleoutRankCountBytes + kNumScaleoutExpertCountBytes + kNumChannelScaleupTailBytes +
-               kNumPeerBarrierBytes + 2 * kNumReadyAtomicBytes + kNumProfileTailBytes + kNumTakeCounterBytes;
+               kNumPeerBarrierBytes + 2 * kNumReadyAtomicBytes + kNumProfileTailBytes + kNumTakeCounterBytes +
+               kNumZeroCopyEligibleBytes + kNumZeroCopyCountBytes + kNumZeroCopyBaseBytes;
     }
 
     __forceinline__ __device__ __host__ int64_t* get_notify_reduction_workspace_ptr() const {
@@ -142,6 +148,68 @@ struct WorkspaceLayout {
         return math::advance_ptr<unsigned>(get_profile_header(), kNumProfileTailBytes) + idx;
     }
 
+    __forceinline__ __device__ __host__ int* get_zero_copy_eligible_ptr(int world_rank) const {
+        return math::advance_ptr<int>(get_take_counter_ptr(0), kNumTakeCounterBytes) + world_rank;
+    }
+
+    __forceinline__ __device__ __host__ int64_t* get_zero_copy_count_ptr(int src_pos, int dst_pos) const {
+        return math::advance_ptr<int64_t>(get_zero_copy_eligible_ptr(0), kNumZeroCopyEligibleBytes) +
+               src_pos * topology::kNumMaxScaleupRanksCap + dst_pos;
+    }
+
+    __forceinline__ __device__ __host__ int64_t* get_zero_copy_base_ptr(int pos) const {
+        return math::advance_ptr<int64_t>(get_zero_copy_count_ptr(0, 0), kNumZeroCopyCountBytes) + pos;
+    }
+};
+
+// Compact output arrays live outside the communication arenas so combine cannot overwrite its own inputs.
+struct ZeroCopyLayout {
+    int64_t num_rows;
+    int num_hidden_bytes, num_sf_packs, num_topk;
+    void* base;
+
+    __forceinline__ __device__ __host__
+    ZeroCopyLayout(int64_t num_rows, int num_hidden_bytes, int num_sf_packs, int num_topk, void* base = nullptr):
+        num_rows(num_rows), num_hidden_bytes(num_hidden_bytes), num_sf_packs(num_sf_packs), num_topk(num_topk), base(base) {}
+
+    __forceinline__ __device__ __host__ int64_t aligned_bytes(int64_t row_bytes) const {
+        return math::align<int64_t>(num_rows * row_bytes, ptx::kNumTMAAlignBytes);
+    }
+    __forceinline__ __device__ __host__ int64_t sf_offset() const { return aligned_bytes(num_hidden_bytes); }
+    __forceinline__ __device__ __host__ int64_t topk_offset() const {
+        return sf_offset() + aligned_bytes(num_sf_packs * sizeof(sf_pack_t));
+    }
+    __forceinline__ __device__ __host__ int64_t weights_offset() const {
+        return topk_offset() + aligned_bytes(num_topk * sizeof(topk_idx_t));
+    }
+    __forceinline__ __device__ __host__ int64_t metadata_offset() const {
+        return weights_offset() + aligned_bytes(num_topk * sizeof(float));
+    }
+    __forceinline__ __device__ __host__ int64_t get_num_bytes() const {
+        return metadata_offset() + aligned_bytes((num_topk + 2) * sizeof(int));
+    }
+    __forceinline__ __device__ __host__ void* get_x() const { return base; }
+    __forceinline__ __device__ __host__ sf_pack_t* get_sf() const {
+        return math::advance_ptr<sf_pack_t>(base, sf_offset());
+    }
+    __forceinline__ __device__ __host__ topk_idx_t* get_topk_idx() const {
+        return math::advance_ptr<topk_idx_t>(base, topk_offset());
+    }
+    __forceinline__ __device__ __host__ float* get_topk_weights() const {
+        return math::advance_ptr<float>(base, weights_offset());
+    }
+    __forceinline__ __device__ __host__ int* get_src_metadata() const {
+        return math::advance_ptr<int>(base, metadata_offset());
+    }
+};
+
+struct ZeroCopyDispatch {
+    void* x = nullptr;
+    sf_pack_t* sf = nullptr;
+    topk_idx_t* topk_idx = nullptr;
+    float* topk_weights = nullptr;
+    int* src_metadata = nullptr;
+    int* enabled = nullptr;
 };
 
 // Notify shared memory: rank and expert counts, in whole strides of the notify threads.

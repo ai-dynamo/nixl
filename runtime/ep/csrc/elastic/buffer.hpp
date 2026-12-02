@@ -34,7 +34,9 @@ public:
            int max_num_scaleout_ranks, int max_num_scaleup_ranks,
            int world_rank,
            int num_nixl_channels, const std::string& agent_name_prefix,
-           int num_experts_per_rank, int num_launch_sms, bool dynamic_take);
+           int num_experts_per_rank, int num_launch_sms, bool dynamic_take,
+           int num_max_tokens_per_rank, int hidden, int num_topk,
+           int num_zero_copy_slots);
 
     ~buffer() noexcept;
 
@@ -109,12 +111,16 @@ public:
 
     int64_t get_send_buffer_offset(int num_max_tokens_per_rank, int hidden, int num_topk) const;
 
-    // Buffer size for a declared maximum world (the committed extent's sub-layouts are prefixes of the maximum ones)
+    static int64_t get_zero_copy_slot_bytes(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
+                                           int num_max_tokens_per_rank, int hidden, int num_topk,
+                                           bool use_fp8_dispatch);
+
+    // Includes the output slots; the committed extent's communication sub-layouts are prefixes of the maximum ones.
     static int64_t calculate_buffer_size(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                                          int num_max_tokens_per_rank, int hidden,
                                          int num_topk,
                                          bool use_fp8_dispatch,
-                                         bool allow_multiple_reduction);
+                                         bool allow_multiple_reduction, int num_zero_copy_slots);
 
     std::tuple<torch::Tensor, std::optional<torch::Tensor>,
                std::optional<torch::Tensor>, std::optional<torch::Tensor>,
@@ -138,7 +144,8 @@ public:
              bool allocate_on_comm_stream,
              bool do_handle_copy, bool do_cpu_sync,
              bool do_expand, bool do_zero_padding,
-             bool use_tma_aligned_col_major_sf) const;
+             bool use_tma_aligned_col_major_sf,
+             bool allow_zero_copy, int zero_copy_slot) const;
 
     std::tuple<torch::Tensor, std::optional<EventHandle>>
     combine(const torch::Tensor& x,
@@ -159,6 +166,7 @@ public:
 
     // The 2 MB unit of the workspace, the GPU buffer and `calculate_buffer_size`
     static constexpr int64_t kNumAlignmentBytes = 2097152;
+    static constexpr int kNumZeroCopyThreshold = 1024;
 
 private:
     topology::EPTopology make_topology(int mode, uint32_t scaleout_mask, const topology::ScaleupMask& scaleup_mask) const;
@@ -168,10 +176,12 @@ private:
     // The committed topology descriptor of an active rank: `dispatch` / `combine` refuse a rank outside the committed world
     const topology::EPTopology& active_rank_topology() const;
 
-    // Buffer bytes (excludes workspace)
-    // Memory layout: [[Workspace] GPU buffer]
+    // Registered region: [workspace][communication buffer][zero-copy output slots].
     int64_t num_buffer_bytes;
     void* buffer_ptr;
+    uint8_t* zero_copy_base = nullptr;
+    int64_t zero_copy_slot_bytes = 0;
+    const int num_zero_copy_slots, zero_copy_num_max_tokens;
 
     // Destructor settings
     bool explicitly_destroy;

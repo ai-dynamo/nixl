@@ -37,8 +37,12 @@ buffer::buffer(int64_t num_buffer_bytes,
                int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                int world_rank,
                int num_nixl_channels, const std::string& agent_name_prefix,
-               int num_experts_per_rank, int num_launch_sms, bool dynamic_take):
+               int num_experts_per_rank, int num_launch_sms, bool dynamic_take,
+               int num_max_tokens_per_rank, int hidden, int num_topk,
+               int num_zero_copy_slots):
     num_buffer_bytes(num_buffer_bytes),
+    num_zero_copy_slots(num_zero_copy_slots),
+    zero_copy_num_max_tokens(num_max_tokens_per_rank),
     explicitly_destroy(explicitly_destroy),
     comm_stream(get_global_comm_stream()),
     allow_multiple_reduction(allow_multiple_reduction),
@@ -52,6 +56,12 @@ buffer::buffer(int64_t num_buffer_bytes,
 
     // Check buffer bytes alignment (2 MB)
     EP_HOST_ASSERT(num_buffer_bytes > 0 and num_buffer_bytes % kNumAlignmentBytes == 0);
+    zero_copy_slot_bytes = get_zero_copy_slot_bytes(max_num_scaleout_ranks, max_num_scaleup_ranks,
+                                                   num_max_tokens_per_rank, hidden, num_topk, use_fp8_dispatch);
+    EP_HOST_ASSERT(num_zero_copy_slots >= 0);
+    const int64_t zero_copy_bytes = math::align(zero_copy_slot_bytes * num_zero_copy_slots, kNumAlignmentBytes);
+    this->num_buffer_bytes -= zero_copy_bytes;
+    EP_HOST_ASSERT(this->num_buffer_bytes > 0);
     EP_HOST_ASSERT(2 <= num_launch_sms and num_launch_sms <= topology::kNumMaxLaunchSMs and num_launch_sms % 2 == 0 and
                    "`num_launch_sms` must be even, between 2 and 64");
 
@@ -72,8 +82,7 @@ buffer::buffer(int64_t num_buffer_bytes,
     EP_HOST_ASSERT(static_cast<int64_t>(max_num_ranks) * num_experts_per_rank <= layout::WorkspaceLayout::kNumMaxExperts and
                    "The declared maximum world's physical expert slots exceed workspace capacity");
 
-    // Create the transport: one symmetric region per rank, registered with this rank's agent
-    // Symmetric memory layout: [[Workspace] GPU buffer]
+    // One symmetric region includes the output slots so peers can address them over NVLink.
     this->nixl_context = std::make_shared<nixl::NIXLEPContext>(
         agent_name_prefix + "_" + std::to_string(world_rank), world_rank, max_num_ranks,
         max_num_scaleup_ranks, num_workspace_bytes + num_buffer_bytes, num_nixl_channels);
@@ -96,6 +105,7 @@ buffer::buffer(int64_t num_buffer_bytes,
 
     // Assign workspaces and buffers
     buffer_ptr = static_cast<uint8_t*>(workspace) + num_workspace_bytes;
+    zero_copy_base = static_cast<uint8_t*>(buffer_ptr) + this->num_buffer_bytes;
     CUDA_RUNTIME_CHECK(cudaMemset(workspace, 0, num_workspace_bytes));
 
     if (jit::Compiler::profiling_enabled()) {
@@ -477,12 +487,26 @@ int64_t buffer::get_send_buffer_offset(int num_max_tokens_per_rank, int hidden, 
     return num_buffer_bytes - num_send_bytes;
 }
 
+int64_t buffer::get_zero_copy_slot_bytes(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
+                                       int num_max_tokens_per_rank, int hidden, int num_topk,
+                                       bool use_fp8_dispatch) {
+    if (num_max_tokens_per_rank <= kNumZeroCopyThreshold)
+        return 0;
+    const int64_t rows = static_cast<int64_t>(num_max_tokens_per_rank) * max_num_scaleout_ranks * max_num_scaleup_ranks;
+    if (use_fp8_dispatch)
+        return layout::ZeroCopyLayout(rows, hidden, get_max_num_fp8_sf_packs(hidden), num_topk).get_num_bytes();
+    // BF16 capacity also accepts quantized rows whose activation and scale bytes together fit BF16.
+    return std::max(layout::ZeroCopyLayout(rows, hidden * 2, 0, num_topk).get_num_bytes(),
+                    layout::ZeroCopyLayout(rows, hidden, hidden / sizeof(sf_pack_t), num_topk).get_num_bytes());
+}
+
 int64_t buffer::calculate_buffer_size(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                                       int num_max_tokens_per_rank, int hidden,
                                       int num_topk,
                                       bool use_fp8_dispatch,
-                                      bool allow_multiple_reduction) {
+                                      bool allow_multiple_reduction, int num_zero_copy_slots) {
     EP_HOST_ASSERT(num_max_tokens_per_rank > 0 and hidden > 0);
+    EP_HOST_ASSERT(num_zero_copy_slots >= 0);
 
     // The worst case SF bytes must be less than the main part
     EP_HOST_ASSERT(get_max_num_fp8_sf_packs(hidden) * sizeof(sf_pack_t) <= hidden);
@@ -490,7 +514,10 @@ int64_t buffer::calculate_buffer_size(int max_num_scaleout_ranks, int max_num_sc
     // Separate receive and send arenas, shared by dispatch and combine, aligned to 2 MB
     const auto [num_recv_bytes, num_send_bytes] = get_buffer_arena_sizes(
         num_max_tokens_per_rank, hidden, num_topk, allow_multiple_reduction, use_fp8_dispatch, max_num_scaleout_ranks, max_num_scaleup_ranks);
-    return math::align(num_recv_bytes + num_send_bytes, kNumAlignmentBytes);
+    const auto slot_bytes = get_zero_copy_slot_bytes(max_num_scaleout_ranks, max_num_scaleup_ranks,
+                                                    num_max_tokens_per_rank, hidden, num_topk, use_fp8_dispatch);
+    return math::align(num_recv_bytes + num_send_bytes, kNumAlignmentBytes) +
+           math::align(slot_bytes * num_zero_copy_slots, kNumAlignmentBytes);
 }
 
 std::tuple<torch::Tensor, std::optional<torch::Tensor>,
@@ -515,9 +542,12 @@ buffer::dispatch(const torch::Tensor& x,
                  bool allocate_on_comm_stream,
                  bool do_handle_copy, bool do_cpu_sync,
                  bool do_expand, bool do_zero_padding,
-                 bool use_tma_aligned_col_major_sf) const {
+                 bool use_tma_aligned_col_major_sf,
+         bool allow_zero_copy, int zero_copy_slot) const {
     // Zero padding only makes sense with expand mode
     EP_HOST_ASSERT(not do_zero_padding or do_expand);
+    EP_HOST_ASSERT(zero_copy_slot >= 0 and (zero_copy_slot == 0 or zero_copy_slot < num_zero_copy_slots) and
+                   "zero_copy_slot must select a reserved output slot");
 
     const auto& topo = active_rank_topology();
 
@@ -598,6 +628,22 @@ buffer::dispatch(const torch::Tensor& x,
 
     // Handle tensors: maximum-world storage handed back as extent-shaped views
     const auto int_options = at::TensorOptions(torch::kCUDA).dtype(torch::kInt);
+    const int64_t zero_copy_rows = static_cast<int64_t>(num_max_tokens_per_rank) * max_num_ranks;
+    const auto zero_copy_layout = layout::ZeroCopyLayout(
+        zero_copy_rows, num_hidden_bytes, num_sf_packs, num_topk,
+        zero_copy_base + zero_copy_slot * zero_copy_slot_bytes);
+    const bool use_zero_copy_slot = allow_zero_copy and num_zero_copy_slots > 0 and
+        num_tokens > kNumZeroCopyThreshold and num_max_tokens_per_rank <= zero_copy_num_max_tokens and
+        not do_expand and expert_alignment == 1 and not use_tma_aligned_col_major_sf and
+        zero_copy_layout.get_num_bytes() <= zero_copy_slot_bytes;
+    auto zero_copy_enabled = std::optional<torch::Tensor>();
+    layout::ZeroCopyDispatch zero_copy;
+    if (use_zero_copy_slot) {
+        zero_copy_enabled = torch::empty({}, int_options);
+        zero_copy = {zero_copy_layout.get_x(), sf.has_value() ? zero_copy_layout.get_sf() : nullptr,
+                     zero_copy_layout.get_topk_idx(), topk_weights.has_value() ? zero_copy_layout.get_topk_weights() : nullptr,
+                     zero_copy_layout.get_src_metadata(), zero_copy_enabled->data_ptr<int>()};
+    }
     const auto alloc_flat = [&](int64_t capacity, const std::vector<int64_t>& extent_shape) {
         const auto extent_numel = std::accumulate(extent_shape.begin(), extent_shape.end(), int64_t(1), std::multiplies<>());
         EP_HOST_ASSERT(extent_numel <= capacity);
@@ -672,7 +718,7 @@ buffer::dispatch(const torch::Tensor& x,
                      &token_metadata_at_forward})
                 tensor->record_stream(comm_stream);
             for (const auto* tensor : std::initializer_list<const std::optional<torch::Tensor>*>{
-                     &sf, &topk_weights, &copied_topk_idx, &cumulative_local_expert_recv_stats})
+                     &sf, &topk_weights, &copied_topk_idx, &cumulative_local_expert_recv_stats, &zero_copy_enabled})
                 if (tensor->has_value())
                     tensor->value().record_stream(comm_stream);
         }
@@ -703,6 +749,7 @@ buffer::dispatch(const torch::Tensor& x,
                     num_gpu_timeout_cycles,
                     do_cpu_sync,
                     dynamic_take,
+                    zero_copy,
                     comm_stream);
 
     // Received token counters
@@ -770,11 +817,15 @@ buffer::dispatch(const torch::Tensor& x,
     // Allocate received tensors
     // `recv_src_metadata` includes source token indices and buffer slot indices
     const auto num_allocated_tokens = do_expand ? num_expanded_tokens : num_recv_tokens;
-    auto recv_x = torch::empty({num_allocated_tokens, num_cols}, x.options());
+    const auto output_tensor = [&](void* ptr, const std::vector<int64_t>& shape, const at::TensorOptions& options) {
+        // Borrowed views remain valid until this slot is reused or the buffer is destroyed.
+        return use_zero_copy_slot ? torch::from_blob(ptr, shape, options) : torch::empty(shape, options);
+    };
+    auto recv_x = output_tensor(zero_copy.x, {num_allocated_tokens, num_cols}, x.options());
     auto recv_sf = std::optional<torch::Tensor>();
     auto recv_topk_idx = std::optional<torch::Tensor>();
     auto recv_topk_weights = std::optional<torch::Tensor>();
-    auto recv_src_metadata = torch::empty({num_recv_tokens, num_topk + 2}, int_options);
+    auto recv_src_metadata = output_tensor(zero_copy.src_metadata, {num_recv_tokens, num_topk + 2}, int_options);
 
     // Optional tensors
     void* recv_sf_ptr = nullptr;
@@ -788,19 +839,19 @@ buffer::dispatch(const torch::Tensor& x,
             // TMA-aligned layout for the next GEMM input
             recv_sf_token_stride = 1, recv_sf_hidden_stride = math::align(num_allocated_tokens, kNumAlignedSFPacks);
         }
-        recv_sf = torch::empty_strided({num_allocated_tokens, num_sf_packs},
-                                       {recv_sf_token_stride, recv_sf_hidden_stride},
-                                       sf->options());
+        recv_sf = use_zero_copy_slot ? output_tensor(zero_copy.sf, {num_allocated_tokens, num_sf_packs}, sf->options()) :
+            torch::empty_strided({num_allocated_tokens, num_sf_packs},
+                                {recv_sf_token_stride, recv_sf_hidden_stride}, sf->options());
         recv_sf_ptr = recv_sf->data_ptr();
     }
     if (not do_expand) {
-        recv_topk_idx = torch::empty({num_allocated_tokens, num_topk}, topk_idx.options());
+        recv_topk_idx = output_tensor(zero_copy.topk_idx, {num_allocated_tokens, num_topk}, topk_idx.options());
         recv_topk_idx_ptr = recv_topk_idx->data_ptr<topk_idx_t>();
     }
     if (topk_weights.has_value()) {
         recv_topk_weights = do_expand ?
             torch::empty({num_allocated_tokens}, topk_weights->options()) :
-            torch::empty({num_allocated_tokens, num_topk}, topk_weights->options());
+            output_tensor(zero_copy.topk_weights, {num_allocated_tokens, num_topk}, topk_weights->options());
         recv_topk_weights_ptr = recv_topk_weights->data_ptr<float>();
     }
 
@@ -838,6 +889,7 @@ buffer::dispatch(const torch::Tensor& x,
                                   jit::device_runtime->get_num_smem_bytes(),
                                   num_channels_per_sm,
                                   do_expand, do_zero_padding,
+                                  zero_copy.enabled,
                                   comm_stream);
 
     // Stream control
@@ -849,6 +901,7 @@ buffer::dispatch(const torch::Tensor& x,
          psum_num_recv_tokens_per_scaleup_rank,
          psum_num_recv_tokens_per_expert,
          num_unaligned_recv_tokens_per_expert,
+         zero_copy_enabled,
          recv_src_metadata,
          token_metadata_at_forward,
          channel_linked_list},
@@ -1036,7 +1089,7 @@ void register_apis(pybind11::module_& m) {
         .def("current_stream_wait", &EventHandle::current_stream_wait);
 
     pybind11::class_<buffer>(m, "ElasticBuffer")
-        .def(pybind11::init<int64_t, bool, bool, bool, int, int, bool, int, int, int, int, std::string, int, int, bool>())
+        .def(pybind11::init<int64_t, bool, bool, bool, int, int, bool, int, int, int, int, std::string, int, int, bool, int, int, int, int>())
         .def("destroy", &buffer::destroy)
         .def("get_comm_stream", &buffer::get_comm_stream)
         .def("update_topology_masks", &buffer::update_topology_masks)

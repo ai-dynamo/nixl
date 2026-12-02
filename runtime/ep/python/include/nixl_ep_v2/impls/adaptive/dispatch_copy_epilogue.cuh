@@ -33,7 +33,8 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
                             int num_recv_tokens,
                             const int recv_sf_token_stride, const int recv_sf_hidden_stride,
                             const topology::EPTopology* topology_ptr,
-                            const int num_max_tokens_per_rank) {
+                            const int num_max_tokens_per_rank,
+                            const int* zero_copy_enabled) {
     EP_PROFILE_STAMP(workspace, DispatchCopyEntry);
 
     // Topology
@@ -72,6 +73,10 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
     // NOTES: PDL is used, please do not use `__ldg`
     cudaGridDependencySynchronize();
     EP_PROFILE_STAMP(workspace, DispatchCopyReady);
+    if (zero_copy_enabled != nullptr and *zero_copy_enabled) {
+        EP_PROFILE_STAMP(workspace, DispatchCopySubmitted);
+        return;
+    }
 
     // For no CPU sync case, the number of received tokens should be read from the GPU tensor
     if (num_recv_tokens < 0)

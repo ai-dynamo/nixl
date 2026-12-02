@@ -160,10 +160,10 @@ __device__ __forceinline__ void peer_barrier_leg_rt(const nixl::NIXLTransport& t
 // overtake this launch's ARRIVED and satisfy its threshold before the peer has completed its outgoing stores.
 template <int64_t kNumTimeoutCycles, int kTag>
 __device__ __forceinline__ void peer_signal_wait_rt(const layout::WorkspaceLayout& workspace, const topology::EPTopology& topo,
-                                                     const int& pos, const int& world_rank, const int64_t& threshold,
-                                                     const bool& arrived) {
+                                                     int pos, int world_rank, int64_t threshold,
+                                                     bool arrived) {
     const auto signal_ptr = workspace.get_peer_barrier_signal_ptr(world_rank);
-    timeout_while<kNumTimeoutCycles>([=](const bool& is_last_check) {
+    timeout_while<kNumTimeoutCycles>([=](bool is_last_check) {
         const auto signal = ptx::ld_acquire_sys<int64_t>(signal_ptr);
         if (signal >= threshold)
             return true;
@@ -178,16 +178,19 @@ __device__ __forceinline__ void peer_signal_wait_rt(const layout::WorkspaceLayou
     });
 }
 
-template <int kNumThreads, int kNumMaxScaleupRanks>
+template <int kNumThreads, int kNumMaxScaleupRanks, bool kPublishZeroCopy = false>
 __device__ __forceinline__ void peer_ready_publish_rt(const nixl::NIXLTransport& transport, const layout::WorkspaceLayout& workspace,
-                                                      const topology::EPTopology& topo, const int& sm_idx, const int& thread_idx) {
+                                                      const topology::EPTopology& topo, int sm_idx, int thread_idx,
+                                                      const bool zero_copy_eligible = false) {
     if (sm_idx != 0)
         return;
     for (int pos = thread_idx; pos < topo.num_scaleup_ranks; pos += kNumThreads) {
         if (pos == topo.scaleup_rank_idx or not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, pos))
             continue;
-        transport.red_add_rel(workspace.get_peer_barrier_signal_ptr(transport.ctx.world_rank), int64_t{1},
-                              topology::scaleup_peer<kNumMaxScaleupRanks>(topo, pos));
+        const int peer = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, pos);
+        if constexpr (kPublishZeroCopy)
+            transport.put_value<int>(workspace.get_zero_copy_eligible_ptr(transport.ctx.world_rank), zero_copy_eligible, peer);
+        transport.red_add_rel(workspace.get_peer_barrier_signal_ptr(transport.ctx.world_rank), int64_t{1}, peer);
     }
 }
 
@@ -197,7 +200,7 @@ struct AcquiredReadyMask {
     static constexpr int kNumWords = (kNumMaxScaleupRanks + 63) / 64;
     uint64_t words[kNumWords] = {};
 
-    __device__ __forceinline__ bool set(const int& pos) {
+    __device__ __forceinline__ bool set(int pos) {
         const uint64_t bit = 1ull << (pos & 63);
         bool was_clear = false;
         #pragma unroll
@@ -214,7 +217,7 @@ struct AcquiredReadyMask {
 template <int64_t kNumTimeoutCycles, int kTag, int kNumMaxScaleupRanks>
 __device__ __forceinline__ void peer_ready_acquire_rt(AcquiredReadyMask<kNumMaxScaleupRanks>& acquired,
                                                       const layout::WorkspaceLayout& workspace,
-                                                      const topology::EPTopology& topo, const int& pos) {
+                                                      const topology::EPTopology& topo, int pos) {
     if (pos == topo.scaleup_rank_idx or not acquired.set(pos))
         return;
     const int world_rank = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, pos);
@@ -226,7 +229,7 @@ __device__ __forceinline__ void peer_ready_acquire_rt(AcquiredReadyMask<kNumMaxS
 // completed stores; a reducing CTA barrier propagates that acquire to its signaling and counter-reset lanes.
 // No block polls the counter, so the last block resets it to zero for the next direct launch.
 template <int kNumThreads, int kBarrierIndex>
-__device__ __forceinline__ bool direct_grid_arrive(unsigned* grid_counter, const int& num_blocks) {
+__device__ __forceinline__ bool direct_grid_arrive(unsigned* grid_counter, int num_blocks) {
     ptx::tma_store_commit();
     ptx::tma_store_wait();
     ptx::cta_barrier<kNumThreads>(kBarrierIndex);
@@ -245,7 +248,7 @@ __device__ __forceinline__ bool direct_grid_arrive(unsigned* grid_counter, const
 template <int64_t kNumTimeoutCycles, int kTag, int kNumMaxScaleupRanks>
 __device__ __forceinline__ void peer_arrived_exchange_rt(const nixl::NIXLTransport& transport,
                                                          const layout::WorkspaceLayout& workspace,
-                                                         const topology::EPTopology& topo, const int& lane_idx) {
+                                                         const topology::EPTopology& topo, int lane_idx) {
     for (int pos = lane_idx; pos < topo.num_scaleup_ranks; pos += 32) {
         if (pos == topo.scaleup_rank_idx or not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, pos))
             continue;

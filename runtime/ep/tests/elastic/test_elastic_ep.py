@@ -828,7 +828,8 @@ def run_perf(
     torch.cuda.synchronize()
 
     def dispatch():
-        return buffer.dispatch(**pc.dispatch_args)
+        # The next isolated combine needs the handle for the slot's most recent dispatch.
+        pc.combine_args["handle"] = buffer.dispatch(**pc.dispatch_args)[3]
 
     def combine():
         return buffer.combine(**pc.combine_args)
