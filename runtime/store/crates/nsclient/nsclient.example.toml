@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # NSClient config file, passed with --config. Every top-level key and table is
-# optional and shows its built-in value; `length` in a Global segment (and
-# `count` and `size` in a staging class, with allocator = "size_classes") are
-# required. An unknown key is an error.
+# optional and shows its built-in value; `length` in a Global or Local segment
+# (and `count` and `size` in a staging class, with allocator = "size_classes")
+# are required. An unknown key is an error.
 # A command-line option overrides its corresponding key. Sizes are
 # bytes or "<n>KiB", "<n>MiB", "<n>GiB"; durations are "<n>s", "<n>ms" or "<n>us";
 # page sizes are "standard", "2MiB" or "1GiB".
@@ -25,9 +25,9 @@
 # How long stopping the listener and the orchestrator may take
 # (--shutdown-grace, in seconds).
 # shutdown_grace = "10s"
-# Allocator of staging: "buddy" splits [staging.buddy] into buddy blocks of
-# min_buffer to max_buffer bytes; "size_classes" lays out the
-# [[staging.classes]] tables instead, as below.
+# Allocator of staging and the Local segments: "buddy" splits [staging.buddy]
+# into buddy blocks of min_buffer to max_buffer bytes; "size_classes" lays out
+# the [[staging.classes]] tables instead, as below, and allows no Local segment.
 allocator = "buddy"
 
 # Staging: the region shared with connectors, region 1.
@@ -65,6 +65,18 @@ min_object = 1
 max_object = "256KiB"
 # Alignment of objects in the segment, a power of two.
 alignment = 64
+
+# One table per Local segment, whose slots the NSClient allocates; segment IDs
+# count from 1 and regions follow the Global segments. The keys and defaults
+# are those of a Global segment. There is none by default, and at most 249 (each
+# is offered to connectors beside staging). Local segments need
+# allocator = "buddy", which numbers their slots.
+# [[local_segment]]
+# length = "2MiB"
+# page_size = "standard"
+# min_object = 1
+# max_object = "256KiB"
+# alignment = 64
 
 [orchestration]
 # Key shards, each one worker task.

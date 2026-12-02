@@ -503,7 +503,7 @@ impl PutOperation {
         peer: ResolvedPeer,
     ) -> PutState {
         let plan = RemoteTransfer {
-            staging: staging.range(),
+            local: staging.range(),
             slot: placed.buffer,
             peer: peer.clone(),
         };
@@ -906,7 +906,7 @@ mod tests {
         let [Effect::Transfer(TransferPlan::Write(write))] = &effects[..] else {
             panic!("expected a write, got {effects:?}");
         };
-        assert_eq!(write.staging, *range);
+        assert_eq!(write.local, *range);
         assert_eq!(write.slot, slot);
 
         // Written: staging returns and the Manager is asked to commit.

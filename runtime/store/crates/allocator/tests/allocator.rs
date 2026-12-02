@@ -385,6 +385,16 @@ fn local_segment_ids_are_ascending() {
 }
 
 #[test]
+fn local_segment_allocates_and_releases_directly() {
+    let mut segment = local_segment(10, make_arena(2, vec![class(1, 100, 2, 64, 0, 64)]));
+    let allocation = segment.allocate(1).unwrap();
+    let index = allocation.slot_index();
+    assert_eq!(segment.is_allocated(index), Ok(true));
+    segment.release(index).unwrap();
+    assert_eq!(segment.is_allocated(index), Ok(false));
+}
+
+#[test]
 fn local_allocator_rejects_conflicting_segments() {
     let staging = || make_arena(1, vec![class(1, 0, 1, 64, 0, 64)]);
     let arena = |region| make_arena(region, vec![class(1, 100, 1, 64, 0, 64)]);

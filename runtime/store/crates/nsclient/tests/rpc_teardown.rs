@@ -151,6 +151,7 @@ impl Harness {
             },
             SharedServices {
                 staging: staging(),
+                local_slots: Arc::default(),
                 peers: PeerMetadataCache::new(4),
                 peer_id: PeerId::new(11),
                 acquire_seq,
