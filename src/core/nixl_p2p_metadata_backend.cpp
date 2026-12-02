@@ -56,11 +56,11 @@ constexpr auto module_prefix = "[P2P Metadata Backend]";
 
 std::string_view
 getFirstCommand(const std::string &message) {
-    std::array<std::string_view, 1> command = absl::StrSplit(message, "NIXLCOMM:");
-    if (command[0].size() < 4) {
-        return command[0];
+    std::string_view command = std::string_view(message).substr(message.find("NIXLCOMM:"));
+    if (command.size() < 4) {
+        return command;
     } else {
-        return command[0].substr(0, 4);
+        return command.substr(0, 4);
     }
 }
 } // namespace
@@ -200,7 +200,9 @@ private:
 
         auto resolve_complete = [shared_this = shared_from_this(), r = std::move(resolver)](
                                     asio::ip::tcp::resolver::results_type results) mutable {
-            shared_this->connectPeer(std::move(results));
+            if (!shared_this->cleanupCalled_) {
+                shared_this->connectPeer(std::move(results));
+            }
         };
 
         resolver_ptr->async_resolve(peerAddress_.ip_,
@@ -257,6 +259,7 @@ private:
             }
             if (error) {
                 shared_this->onError(generation, error, "receive message size");
+                return;
             }
 
             auto buffer = asio::buffer(&shared_this->receivedMessageSize_,
@@ -369,9 +372,14 @@ private:
                 asio::buffer(sendQueue_.front())};
 
             auto send_complete = [shared_this = shared_from_this()](std::size_t) {
-                shared_this->connectionRetryCount_ = 0;
                 shared_this->hasInflightSend_ = false;
+                shared_this->connectionRetryCount_ = 0;
                 shared_this->sendMessageSize_ = 0;
+
+                if (shared_this->cleanupCalled_) {
+                    shared_this->cleanup();
+                    return;
+                }
                 shared_this->sendQueue_.pop_front();
                 shared_this->sendNextMessage();
             };
@@ -400,6 +408,7 @@ private:
     void
     cleanup() {
         autoConnect_ = false;
+        cleanupCalled_ = true;
 
         if (socket_.is_open()) {
             asio::error_code ec;
@@ -412,12 +421,16 @@ private:
         connectionRetryCount_ = 0;
         connectionRetryTimer_.cancel();
         shutdownTimer_.cancel();
-        hasInflightSend_ = false;
-        sendQueue_.clear();
 
-        auto it = backend_.peerSessions_.find(peerAddress_);
-        if (it != backend_.peerSessions_.end() && it->second.get() == this) {
-            backend_.peerSessions_.erase(it);
+        // The inflight send holds a pointer to the first message in the queue,
+        // so we cannot clear the queue if there is an inflight send.
+        if (!hasInflightSend_) {
+            sendQueue_.clear();
+
+            auto it = backend_.peerSessions_.find(peerAddress_);
+            if (it != backend_.peerSessions_.end() && it->second.get() == this) {
+                backend_.peerSessions_.erase(it);
+            }
         }
     }
 
@@ -496,8 +509,8 @@ private:
     // Whether there is an inflight send.
     bool hasInflightSend_ = false;
 
-    // Whether the stop() method has been called.
     bool stopCalled_ = false;
+    bool cleanupCalled_ = false;
 };
 
 nixlP2PMetadataBackend::nixlP2PMetadataBackend(nixlMetadataContext &ctx,
