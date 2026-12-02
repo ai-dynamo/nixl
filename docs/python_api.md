@@ -89,6 +89,12 @@ with nixl_notification_monitor() as incoming:
   A monitor keeps each subscribed agent alive until its subscriptions are
   removed with `remove_notif_monitor()` or the monitor is closed.
 
+## Operations agent
+
+The optional [NIXL operations runtime](../runtime/ops/docs/README.md#python)
+adds symmetric compression and one-sided compressed storage to an existing
+Python core agent.
+
 ## Backend initialization parameters
 
 Backends expose their initialization parameters through `get_plugin_params(backend)`, which

@@ -128,7 +128,39 @@ for sub_name in submodules:
         if not attr.startswith("_"):
             setattr(sys.modules[__name__], attr, getattr(module, attr))
 
+if hasattr(_pkg, "_operations_api"):
+    _operations_api = _pkg._operations_api
+    _operations_bindings = _pkg._operations_bindings
+    sys.modules[f"{__name__}._operations_api"] = _operations_api
+    sys.modules[f"{__name__}._operations_bindings"] = _operations_bindings
+    for attr in _operations_api.__all__:
+        setattr(sys.modules[__name__], attr, getattr(_operations_api, attr))
+
 if TYPE_CHECKING:
+    from nixl_cu13 import _bindings  # type: ignore[import, attr-defined]  # noqa: F401
+    from nixl_cu13._operations_api import (  # type: ignore[import]  # noqa: F401
+        NIXL_XFER_TRACK_ERRORS,
+        NIXL_XFER_TRACK_SUCCESSES,
+        backendSpecificCfg,
+        nixl_operations_agent,
+        nixl_operations_agent_config,
+    )
+    from nixl_cu13._operations_api import (  # noqa: F401
+        nixl_operations_prepped_dlist_handle as nixl_operations_prepped_dlist_handle,
+    )
+    from nixl_cu13._operations_api import (  # noqa: F401
+        nixl_operations_xfer_handle as nixl_operations_xfer_handle,
+    )
+    from nixl_cu13._operations_api import (  # type: ignore[import]  # noqa: F401
+        nixlXferEntryEvent,
+        opCompressLossless,
+        opCompressLossy,
+        opDecompressLossless,
+        opDecompressLossy,
+        opElement,
+        opXfer,
+    )
+
     from nixl import logging  # noqa: F401
     from nixl._api import (  # type: ignore[attr-defined]  # noqa: F401
         DEFAULT_COMM_PORT,

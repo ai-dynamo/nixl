@@ -45,3 +45,6 @@ nixl_operations_test_sources = files(
     'test/gtest/operations_write.cpp',
 )
 nixl_operations_test_codec_source = files('test/gtest/mocks/mock_codec.cpp')
+
+nixl_operations_binding_sources = files('src/bindings/operations_bindings.cpp')
+py.install_sources('src/api/python/_operations_api.py', subdir: cuda_wheel_dir)
