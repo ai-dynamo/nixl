@@ -149,7 +149,7 @@ public:
             if (ret == NIXL_SUCCESS) [[likely]] {
                 worker_->reqRelease(req);
             } else if (ret == NIXL_IN_PROG) {
-                NIXL_ERROR << "request handle " << this
+                NIXL_WARN << "request handle " << this
                            << ": UCX completed the endpoint flush before the data request";
                 if (out_ret == NIXL_SUCCESS) {
                     out_ret = NIXL_IN_PROG;
