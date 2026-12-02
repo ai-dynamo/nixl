@@ -368,10 +368,10 @@ NB_ARG_BOOL(gusli_try_use_uring,
 // UCX GPU Device API options
 NB_ARG_BOOL(use_device_api,
             false,
-            "Use UCX GPU Device API for GPU-kernel-initiated PUT transfers. "
-            "When enabled, --num_threads is repurposed as the CUDA kernel "
-            "block size (num_threads <= 32 -> THREAD level; > 32 -> WARP level, must be a "
-            "multiple of 32), and the internal CPU thread count is forced to 1.");
+            "Use the NIXL GPU Device API for GPU-kernel-initiated transfers: PUT (WRITE) "
+            "with UCX, GET (READ) with GPUNETIO. When enabled, --num_threads is repurposed "
+            "as the CUDA kernel block size (num_threads <= 32 -> THREAD level; > 32 -> WARP "
+            "level, must be a multiple of 32), and the internal CPU thread count is forced to 1.");
 NB_ARG_INT32(device_channel_num,
              1,
              "Number of logical Device API channels, default to 1. "
@@ -513,20 +513,34 @@ validateDeviceAPIConfig() {
     if (!proxy && xferBenchConfig::device_mode != XFERBENCH_DEVICE_MODE_DIRECT) {
         return reject("device_mode must be direct or proxy");
     }
+    // GPUNETIO runs device GET directly on its native QP pool, with no progress thread.
+    const bool gpunetio = xferBenchConfig::backend == XFERBENCH_BACKEND_GPUNETIO;
 #ifndef HAVE_UCX_GPU_DEVICE_API
-    if (!proxy) {
+    if (!proxy && !gpunetio) {
         return reject("device_mode=direct needs UCX GPU Device API support, which is not enabled "
                       "in this build; set -Ducx_path=<path> with UCX GPU device headers available");
+    }
+#endif
+#ifndef NIXLBENCH_GPUNETIO_DEVICE_API
+    if (gpunetio) {
+        return reject("backend GPUNETIO needs the GPUNETIO device API, which is not enabled in "
+                      "this build; build NIXL with -Dgpunetio_device_api=enabled and DOCA 3.5+");
     }
 #endif
     if (xferBenchConfig::worker_type != XFERBENCH_WORKER_NIXL) {
         return reject("worker_type must be nixl");
     }
-    if (xferBenchConfig::backend != XFERBENCH_BACKEND_UCX) {
-        return reject("backend must be UCX");
-    }
-    if (xferBenchConfig::op_type != XFERBENCH_OP_WRITE) {
-        return reject("op_type must be WRITE");
+    if (gpunetio) {
+        if (proxy) {
+            return reject("backend GPUNETIO supports only device_mode=direct");
+        }
+        if (xferBenchConfig::op_type != XFERBENCH_OP_READ) {
+            return reject("backend GPUNETIO supports only op_type READ");
+        }
+    } else if (xferBenchConfig::backend != XFERBENCH_BACKEND_UCX) {
+        return reject("backend must be UCX or GPUNETIO");
+    } else if (xferBenchConfig::op_type != XFERBENCH_OP_WRITE) {
+        return reject("op_type must be WRITE with backend UCX");
     }
     if (xferBenchConfig::initiator_seg_type != XFERBENCH_SEG_TYPE_VRAM ||
         xferBenchConfig::target_seg_type != XFERBENCH_SEG_TYPE_VRAM) {
@@ -541,7 +555,7 @@ validateDeviceAPIConfig() {
                       << "progress threads" << std::endl;
             xferBenchConfig::enable_pt = false;
         }
-    } else if (!xferBenchConfig::enable_pt) {
+    } else if (!gpunetio && !xferBenchConfig::enable_pt) {
         return reject("--enable_pt must be set");
     }
     if (xferBenchConfig::mode != XFERBENCH_MODE_SG) {
@@ -553,7 +567,7 @@ validateDeviceAPIConfig() {
     if (xferBenchConfig::pipeline_depth != 1) {
         return reject("pipeline_depth must be 1");
     }
-    if (!proxy &&
+    if (!proxy && !gpunetio &&
         (std::getenv("NIXL_UCX_RC_GDA_NUM_CHANNELS") != nullptr ||
          std::getenv("UCX_RC_GDA_NUM_CHANNELS") != nullptr)) {
         return reject("NIXL_UCX_RC_GDA_NUM_CHANNELS and UCX_RC_GDA_NUM_CHANNELS must not be set; "
@@ -1495,17 +1509,33 @@ copyVramToHost(void *host_addr, const void *device_addr, size_t len) {
 #endif
 }
 
+/**
+ * Check that every byte of the @a data read back for @a iov is @a value.
+ * Report iov @a list : @a index as failed, and where and by how much it differs, if not.
+ */
 static bool
-allBytesAre(void *buffer, size_t size, uint8_t value) {
-    uint8_t *byte_buffer = static_cast<uint8_t *>(buffer);
+allBytesAre(const xferBenchIOV &iov, int list, int index, const void *data, uint8_t value) {
+    const uint8_t *bytes = static_cast<const uint8_t *>(data);
+    size_t first = 0, last = 0, count = 0;
 
-    // Iterate over each byte in the buffer
-    for (size_t i = 0; i < size; ++i) {
-        if (byte_buffer[i] != value) {
-            return false; // Return false if any byte doesn't match the value
+    for (size_t i = 0; i < iov.len; ++i) {
+        if (bytes[i] != value) {
+            if (count++ == 0) {
+                first = i;
+            }
+            last = i;
         }
     }
-    return true; // All bytes match the value
+    if (count == 0) {
+        return true;
+    }
+
+    std::cerr << "Consistency check failed for iov " << list << ":" << index << std::endl;
+    std::cerr << "  iov addr 0x" << std::hex << iov.addr << std::dec << " len " << iov.len << ": "
+              << count << " bytes differ, first at offset " << first << " (expected 0x" << std::hex
+              << (int)value << ", got 0x" << (int)bytes[first] << std::dec << "), last at offset "
+              << last << std::endl;
+    return false;
 }
 
 // Implement GUSLI device parser (declared in utils.h) so it can be reused by both utils and worker
@@ -1734,9 +1764,8 @@ xferBenchUtils::checkConsistency(std::vector<std::vector<xferBenchIOV>> &iov_lis
             } else if ("READ" == xferBenchConfig::op_type) {
                 check_val = XFERBENCH_TARGET_BUFFER_ELEMENT;
             }
-            rc = allBytesAre(addr, len, check_val);
+            rc = allBytesAre(iov, i, j, addr, check_val);
             if (true != rc) {
-                std::cerr << "Consistency check failed for iov " << i << ":" << j << std::endl;
                 pass_check_consistency = false;
             }
             // Free the addr only if is allocated here

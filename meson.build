@@ -273,7 +273,7 @@ if cuda_dep.found()
 
     cuda_arch_list = get_option('nixl_cuda_arch_list').strip()
     if cuda_arch_list == 'auto'
-        if get_option('build_nixl_ep')
+        if get_option('build_nixl_ep') or get_option('build_nixl_ep_runtime')
             cuda_arch_list = '90,100,103,120'
         else
             cuda_arch_list = '80,86,89,90,100,103,120'
@@ -339,7 +339,7 @@ if cuda_dep.found()
     endif
     message('nvcc version: ' + nvcc.version())
     message('CUDA targets: ' + ', '.join(selected_cuda_archs) + ' + ' + nvcc_ptx_arch)
-    doca_gpunetio_dep = dependency('doca-gpunetio', version : '>=3.5', required : false)
+    doca_gpunetio_dep = dependency('doca-gpunetio', version : '>=3.5', required : get_option('gpunetio_device_api').enabled())
 
     # Set the Python CUDA-specific wheel directory
     cuda_version_major = nvcc.version().split('.')[0]
@@ -485,6 +485,17 @@ if ucx_path != ''
 else
   ucx_dep = dependency('ucx', modules: ['ucx::ucs', 'ucx::ucp', 'ucx::uct'], required: false)
 endif
+
+have_ucx_err_handling_failover = false
+if ucx_dep.found()
+  have_ucx_err_handling_failover = cpp.has_header_symbol(
+    'ucp/api/ucp.h', 'UCP_ERR_HANDLING_MODE_FAILOVER',
+    dependencies: ucx_dep)
+  if have_ucx_err_handling_failover
+    add_project_arguments('-DHAVE_UCX_ERR_HANDLING_FAILOVER', language: 'cpp')
+  endif
+endif
+message('UCX error-handling failover:', have_ucx_err_handling_failover)
 
 libfabric_path = get_option('libfabric_path')
 if libfabric_path != ''
@@ -657,7 +668,7 @@ utils_inc_dirs = include_directories('src/utils')
 nixl_device_api_inc_dirs = [nixl_device_inc_dirs, utils_inc_dirs]
 
 subdir('src')
-if get_option('build_nixl_ep')
+if get_option('build_nixl_ep_runtime')
   subdir('runtime/ep')
 endif
 if get_option('build_tests') and get_option('buildtype') != 'release'
