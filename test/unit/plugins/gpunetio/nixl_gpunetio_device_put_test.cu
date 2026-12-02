@@ -208,15 +208,17 @@ main(int argc, char **argv) {
         const std::array cases = {test_case{"THREAD", 128, 11, launch<nixl::gpu::level_t::THREAD>},
                                   test_case{"WARP", 8, 29, launch<nixl::gpu::level_t::WARP>},
                                   test_case{"BLOCK", 2, 53, launch<nixl::gpu::level_t::BLOCK>}};
-        std::vector<uint8_t> expected(bytes), poison(bytes), received(bytes);
+        std::vector<uint8_t> expected(bytes), poison(bytes), source_poison(bytes), received(bytes);
         for (const auto &test : cases) {
             std::fill(expected.begin(), expected.end(), 0xc3);
             poison = expected;
+            std::fill(source_poison.begin(), source_poison.end(), 0xd7);
             for (unsigned group = 0; group < test.groups; ++group) {
                 for (unsigned i = 0; i < payload; ++i) {
                     const auto offset = guard + group * payload + i;
                     expected[offset] = value(group, i, test.seed);
                     poison[offset] = expected[offset] ^ 0xff;
+                    source_poison[offset] = poison[offset];
                 }
             }
             cudaGraph_t graph;
@@ -236,7 +238,8 @@ main(int argc, char **argv) {
                     check(cudaStreamSynchronize(nullptr), "complete target initialization");
                 }
                 check(cudaSetDevice(source_gpu), "select source for PUT");
-                check(cudaMemcpyAsync(source, poison.data(), bytes, cudaMemcpyHostToDevice, stream),
+                check(cudaMemcpyAsync(
+                          source, source_poison.data(), bytes, cudaMemcpyHostToDevice, stream),
                       "poison source");
                 check(cudaMemsetAsync(device_error, 0, sizeof(int), stream), "reset result");
                 if (!replay) {
