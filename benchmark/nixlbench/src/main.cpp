@@ -47,46 +47,51 @@ static int processBatchSizes(xferBenchWorker &worker,
         auto local_trans_lists = nixlbench::createTransferDescLists(
             worker.isInitiator(), iov_lists, block_size, effective_batch, num_threads);
 
-        if (worker.isTarget()) {
-            if (xferBenchConfig::isStorageBackend()) {
-                std::cerr << "storage backend should be always an initiator" << std::endl;
-                return EXIT_FAILURE;
-            }
-
-            worker.exchangeIOV(local_trans_lists, block_size);
-            worker.poll(block_size);
-            if (worker.signaled()) {
-                return EXIT_FAILURE;
-            }
-
-            if (!xferBenchUtils::validateTransfer(false, local_trans_lists, local_trans_lists)) {
-                return EXIT_FAILURE;
-            }
-            if (!xferBenchUtils::printStats(true, block_size, batch_size, xferBenchStats())) {
-                return EXIT_FAILURE;
-            }
-        } else if (worker.isInitiator()) {
-            std::vector<std::vector<xferBenchIOV>> remote_trans_lists(
-                worker.exchangeIOV(local_trans_lists, block_size));
-
-            auto result = worker.transfer(block_size, local_trans_lists, remote_trans_lists);
-            if (std::holds_alternative<int>(result)) {
-                return 1;
-            }
-
-            if (!xferBenchUtils::validateTransfer(true, local_trans_lists, remote_trans_lists)) {
-                return EXIT_FAILURE;
-            }
-
-            if (!xferBenchUtils::printStats(
-                    false, block_size, batch_size, std::get<xferBenchStats>(result))) {
-                return EXIT_FAILURE;
-            }
+        if (worker.isTarget() && xferBenchConfig::isStorageBackend()) {
+            std::cerr << "storage backend should be always an initiator" << std::endl;
+            return EXIT_FAILURE;
         }
-        if (xferBenchConfig::mode == XFERBENCH_MODE_SG &&
-            xferBenchConfig::scheme == XFERBENCH_SCHEME_MANY_TO_ONE) {
-            // Complete summary-message cleanup before the next IOV exchange reuses its keys.
-            worker.synchronize();
+
+        for (int repeat = 0; !worker.signaled() && repeat < xferBenchConfig::batch_repeat;
+             ++repeat) {
+            if (worker.isTarget()) {
+                worker.exchangeIOV(local_trans_lists, block_size);
+                worker.poll(block_size);
+                if (worker.signaled()) {
+                    return EXIT_FAILURE;
+                }
+
+                if (!xferBenchUtils::validateTransfer(
+                        false, local_trans_lists, local_trans_lists)) {
+                    return EXIT_FAILURE;
+                }
+                if (!xferBenchUtils::printStats(true, block_size, batch_size, xferBenchStats())) {
+                    return EXIT_FAILURE;
+                }
+            } else if (worker.isInitiator()) {
+                std::vector<std::vector<xferBenchIOV>> remote_trans_lists(
+                    worker.exchangeIOV(local_trans_lists, block_size));
+
+                auto result = worker.transfer(block_size, local_trans_lists, remote_trans_lists);
+                if (std::holds_alternative<int>(result)) {
+                    return 1;
+                }
+
+                if (!xferBenchUtils::validateTransfer(
+                        true, local_trans_lists, remote_trans_lists)) {
+                    return EXIT_FAILURE;
+                }
+
+                if (!xferBenchUtils::printStats(
+                        false, block_size, batch_size, std::get<xferBenchStats>(result))) {
+                    return EXIT_FAILURE;
+                }
+            }
+            if (xferBenchConfig::mode == XFERBENCH_MODE_SG &&
+                xferBenchConfig::scheme == XFERBENCH_SCHEME_MANY_TO_ONE) {
+                // Complete summary-message cleanup before the next IOV exchange reuses its keys.
+                worker.synchronize();
+            }
         }
         if (batch_size > xferBenchConfig::max_batch_size / 2) {
             break;

@@ -19,6 +19,7 @@
 #define GPUNETIO_BACKEND_H
 
 #include "gpunetio_backend_aux.h"
+#include "gpunetio_device_memview.h"
 
 class nixlDocaEngine : public nixlBackendEngine {
 public:
@@ -54,20 +55,26 @@ public:
     nixlDocaEngine(const nixlBackendInitParams *init_params);
     ~nixlDocaEngine();
 
-    bool
-    supportsRemote() const {
-        return true;
-    }
-
-    bool
-    supportsLocal() const {
-        return false;
-    }
-
-    bool
-    supportsNotif() const {
-        return true;
-    }
+    /**
+     * Prepare a native view while the engine GPU is active on the calling thread.
+     * Select the same native_channel for matching local and remote views; remote
+     * descriptors require a completed connection to the engine's single peer.
+     * Keep registrations, buffers and views alive through kernels and NIC work.
+     */
+    nixl_status_t
+    prepMemView(const nixl_meta_dlist_t &,
+                nixlMemViewH &,
+                const nixl_opt_b_args_t *) const override;
+    nixl_status_t
+    prepMemView(const nixl_remote_meta_dlist_t &,
+                nixlMemViewH &,
+                const nixl_opt_b_args_t *) const override;
+    /**
+     * Release a view after its kernels and accepted NIC work finish.
+     * Active or failed lanes retain the view and MR pins; their buffers must
+     * remain allocated until safe teardown. Release does not cancel GPU work.
+     */
+    void releaseMemView(nixlMemViewH) const override;
 
     bool
     supportsProgTh() const {
@@ -146,6 +153,15 @@ public:
     recvRemoteAgentName(int oob_sock_client, std::string &remote_agent);
 
 private:
+    bool nativeMode_ = false;
+    mutable std::unique_ptr<nixlGpunetioNativeState> nativeState_;
+    void
+    initializeNativeState();
+    nixl_status_t
+    prepareNativeView(const nixl_meta_dlist_t *,
+                      const nixl_remote_meta_dlist_t *,
+                      nixlMemViewH &,
+                      const nixl_opt_b_args_t *) const;
     struct doca_log_backend *sdk_log;
     std::string msg_tag_start = "DOCAS";
     std::string msg_tag_end = "DOCAE";
@@ -187,6 +203,7 @@ private:
     std::unordered_map<std::string, nixlDocaConnection> remoteConnMap;
     std::unordered_map<std::string, struct nixlDocaRdmaQp *> qpMap;
     std::unique_ptr<nixlDocaRdmaQp> retainedQp_;
+    bool qpRollbackFailed_ = false;
     std::unordered_map<std::string, int> connMap;
     std::unordered_map<std::string, struct nixlDocaNotif *> notifMap;
 
