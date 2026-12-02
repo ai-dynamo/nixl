@@ -32,7 +32,7 @@ namespace {
 // Lease TTL in seconds: rank key auto-expires this long after the last keepalive.
 constexpr int lease_ttl_s = 30;
 
-// Total wait before barrier() gives up, whatever its poll interval (the former 60 polls x 3 s).
+// Total wait before barrier() gives up, whatever its poll interval.
 constexpr auto barrier_timeout = std::chrono::seconds(180);
 } // namespace
 
