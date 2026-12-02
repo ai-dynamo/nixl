@@ -211,6 +211,26 @@ nixlbenchPutKernel(nixlbenchDeviceXferParams params) {
 } // namespace
 
 nixl_status_t
+nixlbenchLoadDeviceKernels() {
+    cudaFuncAttributes attributes;
+    void *read_status = nullptr;
+    cudaError_t cuda_err =
+        cudaFuncGetAttributes(&attributes, nixlbenchPutKernel<nixl_gpu_level_t::THREAD>);
+    if (cuda_err == cudaSuccess) {
+        cuda_err = cudaFuncGetAttributes(&attributes, nixlbenchPutKernel<nixl_gpu_level_t::WARP>);
+    }
+    if (cuda_err == cudaSuccess) {
+        cuda_err = cudaGetSymbolAddress(&read_status, nixlbenchDeviceReadStatus);
+    }
+    if (cuda_err != cudaSuccess) {
+        std::cerr << "nixlbench: nixlbenchLoadDeviceKernels: " << cudaGetErrorString(cuda_err)
+                  << '\n';
+        return NIXL_ERR_BACKEND;
+    }
+    return NIXL_SUCCESS;
+}
+
+nixl_status_t
 nixlbenchLaunchDevicePut(const nixlbenchDeviceXferParams &params, unsigned block_threads) {
     if (params.localMvh == nullptr || params.remoteMvh == nullptr) {
         std::cerr << "nixlbench: nixlbenchLaunchDevicePut: valid local and remote memory views "

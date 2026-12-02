@@ -82,7 +82,11 @@ device channels. The resident progress kernel that serves host transfers and
 notifications keeps running while device GET kernels run, so calls that wait for
 the whole device do not return while the backend exists: `cudaDeviceSynchronize`,
 `cudaFree` and `cudaFreeHost`, for example. Synchronize the streams that run the
-GET kernels and free device memory with `cudaFreeAsync` instead.
+GET kernels and free device memory with `cudaFreeAsync` instead. With lazy module
+loading (`CUDA_MODULE_LOADING=LAZY`, the CUDA default), loading a module waits
+the same way, and CUDA loads one when a kernel or variable in it is first used:
+load the GET kernels before creating the backend, for example with
+`cudaFuncGetAttributes`, or set `CUDA_MODULE_LOADING=EAGER`.
 
 Device view storage uses CUDA stream-ordered allocation and requires CUDA
 memory-pool support; set `native_qp_count=0` where it is missing.

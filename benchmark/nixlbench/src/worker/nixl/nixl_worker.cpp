@@ -306,6 +306,11 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         if (xferBenchConfig::use_device_api) {
             // Device GET uses its own QPs, one per device channel.
             backend_params["native_qp_count"] = std::to_string(xferBenchConfig::device_channel_num);
+#ifdef NIXLBENCH_DEVICE_API
+            // Before the backend starts its progress kernel, which would block a lazy load of
+            // the GET kernel.
+            CHECK_NIXL_ERROR(nixlbenchLoadDeviceKernels(), "Failed to load the device kernels");
+#endif
         }
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_MOONCAKE)) {
         std::cout << "Mooncake backend" << std::endl;
