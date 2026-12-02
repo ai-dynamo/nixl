@@ -184,11 +184,11 @@ CI separates fast checks from native transfer coverage:
 
 | Tier | Trigger | Coverage |
 | --- | --- | --- |
-| Fast gate - GitHub Actions | PR changes under `runtime/store/**` | Formatting, Clippy and unit tests from the Store workspace, without building NIXL/UCX or requiring `/build` |
-| Native suite - Jenkins | `/build` | Store NIXL/UCX tests and full end-to-end coverage against prebuilt NIXL and UCX libraries |
-| Cross-project smoke test | Regular `/build` on NIXL PRs | One Store end-to-end smoke test to detect integration breakage without the full Store suite |
+| Fast gate - GitHub Actions | Changes to Store, its in-tree Rust bindings dependency, or the Store workflow | Rust formatting, Clippy, workspace tests and installed-wheel Python peer tests |
+| Native smoke - Jenkins | `/build` on Store or NIXL core changes | Single-node put, get, clear and missing-key read against the checkout's NIXL and UCX build |
+| Full native suite (planned) | `/build` on Store changes | Native Store tests and multi-node coverage |
 
-The fast gate is planned in `.github/workflows/store-checks.yml`, with a feedback target of about two minutes. Native tests integrate with NIXL's Rust test harness. The CI toolchain uses Rust 1.95 for Store. Ordinary NIXL changes should use the Store smoke test rather than the entire Store suite.
+The smoke step runs in `nixl-ci-non-gpu` on x86_64 and aarch64. To exercise it locally from the repository root, run `runtime/store/scripts/test-native-smoke.sh <install-prefix>` on Linux with Rust 1.95, libclang and uv.
 
 ## Bindings
 
