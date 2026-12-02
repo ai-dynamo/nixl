@@ -98,6 +98,7 @@ gtest_sources = [
     'common.cpp',
     'unit/allocation_counter.cpp',
     'query_mem.cpp',
+    'serdes_test.cpp',
     'telemetry_test.cpp',
     'telemetry_mp_store_test.cpp',
     'telemetry_histogram_test.cpp',
