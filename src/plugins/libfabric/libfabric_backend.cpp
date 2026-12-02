@@ -1669,6 +1669,13 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
 
     // For very small transfers we can check for local completions immediately.
     if (backend_handle->is_completed()) {
+        // A request may already have completed with a CQ error. The failure is not reported
+        // here, because postXfer only promises the batch was accepted and an asynchronous
+        // failure must not turn the submit call into an error. Leave it to the caller's next
+        // checkXfer, which reports the error and tells the target.
+        if (backend_handle->get_error_status() != NIXL_SUCCESS) {
+            return NIXL_IN_PROG;
+        }
         if (backend_handle->has_notif && backend_handle->operation_ == nixl_xfer_op_t::NIXL_READ) {
             nixl_status_t notif_status = notifSendPriv(remote_agent,
                                                        backend_handle->binary_notifs,
@@ -1988,8 +1995,9 @@ nixlLibfabricEngine::notifXferErrorPriv(const std::string &remote_agent,
 void
 nixlLibfabricEngine::notifXferFailure(nixlLibfabricBackendH *backend_handle,
                                       nixl_status_t error_status) const {
-    if (!backend_handle->has_notif || backend_handle->operation_ != nixl_xfer_op_t::NIXL_WRITE ||
-        backend_handle->remote_agent_ == localAgent) {
+    // Same-agent WRITEs are included: their notification carries the real submitted count over
+    // the self-connection, so a failed write must lower that count on this agent too.
+    if (!backend_handle->has_notif || backend_handle->operation_ != nixl_xfer_op_t::NIXL_WRITE) {
         return;
     }
 

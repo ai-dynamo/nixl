@@ -43,3 +43,25 @@ libfabric_same_agent_test = executable('libfabric_same_agent_test',
         install: true)
 
 test('libfabric_same_agent_test', libfabric_same_agent_test, timeout: 180)
+
+if get_option('buildtype') != 'release'
+    # Builds the plugin sources into the test, so the --wrap mocks also replace the libfabric
+    # calls the plugin makes, and runs the engine on the mocked loopback fabric.
+    libfabric_cq_error_test = executable('libfabric_cq_error_test',
+            'libfabric_cq_error_test.cpp',
+            libfabric_backend_src,
+            '../../../../src/plugins/libfabric/libfabric_connection.cpp',
+            '../../../../src/plugins/libfabric/libfabric_handshake.cpp',
+            dependencies: libfabric_plugin_deps + nixl_test_utils_dep,
+            include_directories: libfabric_test_include_directories +
+                [include_directories('../../../../src/plugins/libfabric')],
+            cpp_args: libfabric_compile_flags,
+            link_args: [
+                '-Wl,--wrap=fi_getinfo',
+                '-Wl,--wrap=numa_max_node',
+                '-Wl,--wrap=numa_num_configured_nodes',
+                '-Wl,--wrap=fi_fabric' ],
+            install: true)
+
+    test('libfabric_cq_error_test', libfabric_cq_error_test, timeout: 120)
+endif
