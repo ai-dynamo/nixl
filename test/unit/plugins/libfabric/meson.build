@@ -43,3 +43,12 @@ libfabric_same_agent_test = executable('libfabric_same_agent_test',
         install: true)
 
 test('libfabric_same_agent_test', libfabric_same_agent_test, timeout: 180)
+
+libfabric_cross_rail_test = executable('libfabric_cross_rail_test',
+        'libfabric_cross_rail_test.cpp',
+        dependencies: libfabric_backend_test_dep,
+        include_directories: libfabric_test_include_directories,
+        cpp_args: ['-DHAVE_LIBFABRIC'],
+        install: true)
+
+test('libfabric_cross_rail_test', libfabric_cross_rail_test, timeout: 180)

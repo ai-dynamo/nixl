@@ -381,6 +381,11 @@ nixlLibfabricRailManager::createRails(const std::vector<std::string> &efa_device
         for (size_t i = 0; i < num_rails_; ++i) {
             rails_.emplace_back(std::make_unique<nixlLibfabricRail>(
                 efa_devices[i], provider_name, static_cast<uint16_t>(i), runtime_));
+            // Direct posts (no progress thread) retry EAGAIN on the caller's thread; progress every
+            // active rail meanwhile, since clearing the EAGAIN can need another rail's progress.
+            // Same CUDA handling as the other caller-thread progress paths (checkXfer etc.).
+            rails_.back()->setRetryProgressCallback(
+                [this]() { return progressActiveRails(ProgressCudaDevice::SetAndRestore); });
 
             // Initialize EFA device mapping
             efa_device_to_rail_map[efa_devices[i]] = i;
