@@ -219,6 +219,8 @@ if $HAS_GPU ; then
         for num_threads in 4 64; do
             NIXL_LOG_LEVEL=INFO run_nixlbench_two_workers_gpunetio --backend GPUNETIO --use_device_api --op_type READ --initiator_seg_type VRAM --target_seg_type VRAM --check_consistency --num_threads=$num_threads --device_channel_num=2
         done
+        # One backend for both paths: host READs with notifications run during the device GETs.
+        NIXL_LOG_LEVEL=INFO run_nixlbench_two_workers_gpunetio --backend GPUNETIO --use_device_api --device_api_mixed --op_type READ --initiator_seg_type VRAM --target_seg_type VRAM --check_consistency --num_threads=4 --device_channel_num=2
     else
         echo "DOCA 3.5+ not found, skipping GPUNETIO Device API GET tests"
     fi
