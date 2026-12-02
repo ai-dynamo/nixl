@@ -40,11 +40,8 @@ makeReq(size_t index,
         CUfileOpcode_t op = CUFILE_READ,
         size_t file_offset = 0,
         size_t size = block_size) {
-    return {reinterpret_cast<void *>(static_cast<uintptr_t>((index + 1) * block_size)),
-            size,
-            file_offset,
-            fh,
-            op};
+    void *addr = reinterpret_cast<void *>(static_cast<uintptr_t>((index + 1) * block_size));
+    return {addr, addr, 0, size, file_offset, fh, op};
 }
 
 std::vector<gdsXferReq>

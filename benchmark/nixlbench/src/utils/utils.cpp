@@ -794,6 +794,8 @@ xferBenchConfig::loadParams(void) {
 
         if (backend == XFERBENCH_BACKEND_GDS_MT || backend == XFERBENCH_BACKEND_AIS) {
             gds_mt_num_threads = NB_ARG(gds_mt_num_threads);
+        }
+        if (backend == XFERBENCH_BACKEND_GDS_MT) {
             gds_mt_vector_io = NB_ARG(gds_mt_vector_io);
             gds_mt_vector_max_entries = NB_ARG(gds_mt_vector_max_entries);
         }
@@ -1253,6 +1255,8 @@ xferBenchConfig::printConfig() {
         if (backend == XFERBENCH_BACKEND_GDS_MT || backend == XFERBENCH_BACKEND_AIS) {
             printOption("GDS_MT / AIS thread pool (--gds_mt_num_threads=N)",
                         std::to_string(gds_mt_num_threads));
+        }
+        if (backend == XFERBENCH_BACKEND_GDS_MT) {
             printOption("GDS MT vector I/O mode (--gds_mt_vector_io=[auto,off,on])",
                         gds_mt_vector_io);
             printOption("GDS MT vector max entries (--gds_mt_vector_max_entries=N)",

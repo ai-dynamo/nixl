@@ -265,7 +265,8 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
             std::to_string(xferBenchConfig::gds_mt_vector_max_entries);
         std::cout << "GDS MT Num threads: " << xferBenchConfig::gds_mt_num_threads << std::endl;
         std::cout << "GDS MT vector I/O mode: " << xferBenchConfig::gds_mt_vector_io << std::endl;
-        std::cout << "GDS MT vector max entries: " << xferBenchConfig::gds_mt_vector_max_entries << std::endl;
+        std::cout << "GDS MT vector max entries: " << xferBenchConfig::gds_mt_vector_max_entries
+                  << std::endl;
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_AIS)) {
         std::cout << "AIS backend" << std::endl;
         backend_params["thread_count"] = std::to_string(xferBenchConfig::gds_mt_num_threads);
