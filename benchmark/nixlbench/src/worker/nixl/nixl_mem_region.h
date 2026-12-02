@@ -107,7 +107,6 @@ cleanupIov(nixl_mem_t seg_type, xferBenchIOV &iov);
 // runs the per-IOV cleanup on destruction.
 class NixlMemRegion {
     nixlAgent &agent_;
-    nixlBackendH *backend_ = nullptr;
     nixl_mem_t seg_type_ = DRAM_SEG;
     std::vector<xferBenchIOV> iovs_;
     nixl_opt_args_t cached_opt_args_;
@@ -126,6 +125,9 @@ public:
     NixlMemRegion(const NixlMemRegion &) = delete;
     NixlMemRegion &
     operator=(const NixlMemRegion &) = delete;
+
+    nixl_status_t
+    registerBackend(nixlBackendH *backend, const nixl_reg_dlist_t &descs);
 
     const std::vector<xferBenchIOV> &
     iovs() const {

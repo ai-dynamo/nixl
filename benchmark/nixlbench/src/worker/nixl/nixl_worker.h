@@ -36,12 +36,20 @@
 #include <random>
 #include "worker/nixl/nixl_mem_region.h"
 
+#if HAVE_NIXL_OPERATIONS
+#include <nixl_operations_agent.h>
+#endif
+
 // Use shared GusliDeviceConfig and parseGusliDeviceList declared in utils.h
 
 class xferBenchNixlWorker: public xferBenchWorker {
     private:
         nixlAgent* agent;
         nixlBackendH* backend_engine;
+        nixlBackendH *codecEngine_ = nullptr;
+#if HAVE_NIXL_OPERATIONS
+        std::unique_ptr<nixlOperationsAgent> operations_;
+#endif
         nixl_mem_t seg_type;
         std::vector<xferFileState> remote_fds;
         std::vector<NixlMemRegion> remote_regs_;
@@ -71,7 +79,7 @@ class xferBenchNixlWorker: public xferBenchWorker {
         void
         poll(size_t block_size) override;
         int
-        synchronizeStart();
+        synchronizeStart() override;
 
         // Data operations
         std::variant<xferBenchStats, int>
