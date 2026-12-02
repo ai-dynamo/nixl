@@ -134,6 +134,16 @@ From a user perspective talking to the NIXL agent, the type of backend transport
 
 The plugin manager maintains API versioning of these above APIs. The check is strict equality against `NIXL_PLUGIN_API_VERSION`: a plugin reporting any other version is refused at load rather than being run against an incompatible core. There is no backward- or forward-compatibility range, so a bump requires rebuilding out-of-tree plugins. Furthermore, there can be both static and dynamic plugins, meaning being auto-loaded and/or built-in into the NIXL library directly or being loaded from disk on-demand respectively. Static plugins can provide slightly better performance at the expense of a larger application size. The API for both options are the same.
 
+## Plugin Documentation
+
+Each new backend plugin must include a `README.md` with these sections:
+
+* **Overview**: Basic functionality description
+* **Dependencies**: List all external requirements
+* **Build Instructions**: How to build with/without the plugin
+* **API Reference**: Key classes and functions
+* **Example Usage**: Simple, working example
+
 ## Comparing two plugins as an example
 
 NIXL UCX plugin provides networking across different nodes, while GDS plugin provides storage access. UCX plugin declares the `LOCAL`, `REMOTE` and `NOTIF` capabilities, while GDS only declares `LOCAL`. The reason being UCX is a network plugin that should support inter-agent communication and notifications, and it also supports intra-agent transfers, for instance from GPU to CPU.
@@ -171,10 +181,13 @@ overridden before passing it to `createBackend` in C++ or `create_backend` in Py
 
 | Option key | Default | Description |
 | ---------- | ------- | ----------- |
-| `ucx_error_handling_mode` | `peer` | UCX endpoint error handling policy. `peer` requests peer failure reporting; `none` disables it. |
+| `ucx_error_handling_mode` | `peer` | UCX endpoint error handling policy. `peer` requests peer failure reporting; `failover` (UCX 1.24 or newer) retries on another channel; `none` disables reporting. `failover` is used only when set explicitly. It does not support SGL offload, so setting it disables SGL offload. |
 | `ucx_vram_memtype_hint` | `auto` | Controls how NIXL hints the UCX memory type during VRAM registration. Supported values are exactly: `auto`, `none`, `cuda`, `cuda-managed`, `rocm`, `ze-device`. |
 
 The two options are independent; you do not need to set one to use the other.
+
+Agents that connect to each other must use the same `ucx_error_handling_mode`. UCX rejects
+endpoints whose error handling modes differ, so set `failover` on all of them.
 
 `ucx_error_handling_mode` affects UCP transport lane selection, not only error reporting.
 NIXL creates endpoints with `err_mode` set from this option, and UCP only selects lanes whose
