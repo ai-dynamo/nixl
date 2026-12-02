@@ -20,6 +20,7 @@
 #include <cassert>
 #include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 /* CUDA/HIP: include only via headers that load toml++ before HIP (see utils.h).
  * Early hip_runtime.h breaks toml++ on GCC + ROCm (__noinline__ macro). */
@@ -308,8 +309,14 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
             backend_params["native_qp_count"] = std::to_string(xferBenchConfig::device_channel_num);
 #ifdef NIXLBENCH_DEVICE_API
             // Before the backend starts its progress kernel, which would block a lazy load of
-            // the GET kernel.
+            // the GET kernel on the backend's GPU: the first one in gpu_devices, or GPU 0.
+            const std::string &gpus = xferBenchConfig::gpunetio_device_list;
+            const int gpu = gpus.empty() || gpus == "all" ? 0 : std::atoi(gpus.c_str());
+            int current_gpu = 0;
+            CHECK_CUDA_ERROR(cudaGetDevice(&current_gpu), "Failed to get the CUDA device");
+            CHECK_CUDA_ERROR(cudaSetDevice(gpu), "Failed to set the GPUNETIO device");
             CHECK_NIXL_ERROR(nixlbenchLoadDeviceKernels(), "Failed to load the device kernels");
+            CHECK_CUDA_ERROR(cudaSetDevice(current_gpu), "Failed to restore the CUDA device");
 #endif
         }
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_MOONCAKE)) {
