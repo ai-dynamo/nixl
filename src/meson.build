@@ -34,5 +34,3 @@ nixl_test_utils_dep = declare_dependency(
     link_with: nixl_test_utils_lib,
     dependencies: [nixl_dep, nixl_common_dep]
 )
-
-subdir('bindings')
