@@ -2118,6 +2118,44 @@ TEST(TracePhaseSink, PhaseUnderAnIdentityRecordsItsFields) {
     }
 }
 
+TEST(TracePhaseSink, PhaseUnderAContextPointerRecordsItsFields) {
+    CallLog a, b;
+    const auto tracer = makeMockTracer(a, b);
+    nixl::trace::TracerPhaseSink sink{*tracer, "UCX"};
+    nixlBackendTraceSink &backend_sink = sink;
+    constexpr std::string_view traceparent =
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const auto context = nixl::trace::parseTraceparent(traceparent);
+    ASSERT_TRUE(context.has_value());
+    constexpr std::uint64_t request_id = 0x7edcba9876543210ULL;
+    const nixlBackendTraceAttr attrs[] = {{"nixl.remote_agent", "peer"}, {"no.such.key", "x"}};
+
+    backend_sink.recordPhase(
+        nixl_trace_phase_t::NOTIF_RECEIVED, {}, 7, attrs, &*context, request_id, 2);
+    backend_sink.recordPhase(nixl_trace_phase_t::SUBMIT, {}, 8);
+
+    for (const CallLog *log : {&a, &b}) {
+        ASSERT_EQ(log->emittedEvents.size(), 2u);
+        EXPECT_EQ(log->emittedEvents[0].name, "nixl::notif.received");
+        EXPECT_EQ(log->emittedEvents[0].context, *context);
+        EXPECT_EQ(log->emittedEvents[0].requestId, request_id);
+        EXPECT_EQ(log->emittedEvents[0].times, std::vector<nixlTime::us_t>{7});
+        EXPECT_EQ(log->emittedEvents[0].attrs,
+                  (attr_list_t{{"nixl.backend", std::string("UCX")},
+                               {"nixl.phase.timestamp_us", std::int64_t{7}},
+                               {"nixl.xfer_request_id", static_cast<std::int64_t>(request_id)},
+                               {"nixl.xfer_execution", std::int64_t{2}},
+                               {"nixl.remote_agent", std::string("peer")},
+                               {"nixl.attribute", std::string("x")}}));
+        EXPECT_EQ(log->emittedEvents[1].name, "nixl::submit");
+        EXPECT_EQ(log->emittedEvents[1].context, nixl::trace::TraceContext{});
+        EXPECT_EQ(log->emittedEvents[1].requestId, 0u);
+        EXPECT_EQ(log->emittedEvents[1].attrs,
+                  (attr_list_t{{"nixl.backend", std::string("UCX")},
+                               {"nixl.phase.timestamp_us", std::int64_t{8}}}));
+    }
+}
+
 TEST(TracePhaseSink, PhaseWithoutATimeIsStampedWhenRecorded) {
     CallLog a, b;
     const auto tracer = makeMockTracer(a, b);

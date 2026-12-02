@@ -366,9 +366,10 @@ calls that carry tracing it opens a `nixl::trace::Scope`, which makes the call's
 identity current on that thread, and a backend reads it from its sink:
 
 - The sink's `currentIdentity()` returns the identity of the call only while a
-  sampled `prepXfer` or `postXfer`, or a `genNotif` given a context, runs on the calling
-  thread, so a backend that needs it later, at completion or on another thread, copies
-  it during the call.
+  sampled `prepXfer` or `postXfer`, a sampled request's `releaseXferReq` (its `checkXfer`
+  and `releaseReqH`), or a `genNotif` given a context, runs on the calling thread, so a
+  backend that needs it later, at completion or on another thread, copies it during the
+  call.
 - Outside those calls or on any other thread it returns null. Reading it at the wrong
   time is not an error, so a mistake shows only as a call that is not traced.
 
@@ -386,9 +387,10 @@ attributes. A phase recorded for a request also carries the request's
 `nixl.xfer_request_id`, which correlates it like the agent's own spans, and, when
 it belongs to a post, that post's `nixl.xfer_execution`; either is left out when
 the plugin passes 0. When every active tracing backend times its records itself,
-as NVTX does, no clock is read for a phase or an agent event: the plugin's
-timestamp is 0 and the event carries no `nixl.phase.timestamp_us`. Spans keep the
-times the plugin passes. The phase vocabulary is closed so that timelines stay
+as NVTX does, no clock is read for an agent event or for a phase a plugin records
+through `nixlBackendPostTrace`: its timestamp is 0 and the event carries no
+`nixl.phase.timestamp_us`. UCX still passes its own `nixlTime::getUs()` reading, so its
+phases carry one. Spans keep the times the plugin passes. The phase vocabulary is closed so that timelines stay
 comparable across backends,
 and each phase has a fixed kind. A notification's two ends are `CommSend` and
 `CommRecv`, so a backend that builds a graph can pair them; the other phases are
@@ -436,8 +438,9 @@ to the same per-metric filter as every other metric (see
 [telemetry](telemetry.md)).
 
 A backend also sees the trace identity of the request it is executing, from its
-sink's `currentIdentity()` while `prepXfer` and `postXfer` run (see "Where a
-backend's trace state comes from"): the agent opens a `nixl::trace::Scope` around both
+sink's `currentIdentity()` while `prepXfer` and `postXfer` run, and while a sampled
+request's `releaseXferReq` calls `checkXfer` and `releaseReqH` (see "Where a
+backend's trace state comes from"): the agent opens a `nixl::trace::Scope` around each
 when the request or post is sampled, and the pointer is null outside one, as for an
 unsampled one, in `prepMemView`, which has no request, or when an engine is called
 directly. It is one internal
