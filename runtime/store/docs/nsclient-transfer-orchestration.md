@@ -452,10 +452,13 @@ progress.
 
 - **Ownership:** the NIXL owner thread constructs and owns the transfer backend
   using a shared handle to Core's agent after startup registration. Core retains
-  the registered regions and agent until shutdown. The backend retains staging
-  addressing and the remote metadata loaded into the agent, one entry per peer
-  segment incarnation. Every transfer plan carries the validated metadata of
-  its remote segment, so the owner never reads shared state.
+  the registered regions and agent until shutdown. The backend retains the
+  addressing of the local regions, staging and each registered Local segment,
+  keyed by region ID. The backend also retains the remote metadata loaded into
+  the agent, one entry per peer segment incarnation. Every transfer plan
+  carries a `local` range in one of the local regions: a GET reads into it, a
+  PUT writes from it. Every transfer plan also carries the validated metadata
+  of its remote segment, so the owner never reads shared state.
 - **Progress and completion:** NIXL's progress thread runs with NIXL's default
   settings, so UCX progresses even when the NSClient is idle. That matters
   when other peers access this NSClient's segments. The owner learns

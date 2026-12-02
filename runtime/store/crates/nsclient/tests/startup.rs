@@ -3,7 +3,6 @@
 
 mod common;
 
-use nixl_store_allocator::AllocatorError;
 use nixl_store_nsclient::frontend::OfferedRegions;
 use nixl_store_nsclient::orchestration::{OperationRef, StagingPool};
 use nixl_store_nsclient::{
@@ -12,7 +11,7 @@ use nixl_store_nsclient::{
 };
 use nixl_store_types::internal::{
     AllocationAuthority, AllocationConstraints, IpcOperationId, IpcRegionKind, IpcSessionId,
-    RegionId, SegmentId,
+    PeerId, RegionId, SegmentId,
 };
 use nixl_sys::MemoryRegion;
 
@@ -50,7 +49,7 @@ fn offered_staging_matches_the_staging_pool() {
     }
 
     let core = NsClientRuntime::start(common::global_only_config(), "offered-staging").unwrap();
-    let offered = OfferedRegions::staging(&core).unwrap();
+    let offered = OfferedRegions::for_core(&core).unwrap();
     let [(info, memfd)] = offered.regions() else {
         panic!("expected exactly the staging region");
     };
@@ -66,6 +65,32 @@ fn offered_staging_matches_the_staging_pool() {
     assert_eq!(range.pool_epoch(), info.pool_epoch());
     assert!(range.offset() + range.length() <= info.length());
     pool.release(buffer);
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn offered_regions_include_local_segments() {
+    if !common::nixl_available() {
+        return;
+    }
+
+    let core = NsClientRuntime::start(common::mixed_config(), "offered-local").unwrap();
+    let offered = OfferedRegions::for_core(&core).unwrap();
+    let [(staging, _), (local, memfd)] = offered.regions() else {
+        panic!("expected the staging region and one Local region");
+    };
+    assert_eq!(staging.kind(), IpcRegionKind::Staging);
+    assert_eq!(local.kind(), IpcRegionKind::Local);
+    assert_eq!(
+        local.region_id(),
+        core.local_segment(local_id(10))
+            .unwrap()
+            .region()
+            .config()
+            .id()
+    );
+    assert_eq!(local.length(), 1024);
+    assert_eq!(memfd.length(), 1024);
     core.shutdown().unwrap();
 }
 
@@ -97,12 +122,13 @@ fn mixed_startup_registers_local_global_and_staging() {
         inode(core.staging().memory().memfd())
     );
 
-    let before = core.local_capacity_snapshot(local_id(10)).unwrap();
-    let allocation = core.allocate_local(local_id(10), 60).unwrap();
-    assert_eq!(allocation.region_id(), local.region().config().id());
-    assert!(allocation.offset() + allocation.capacity() <= 1024);
-    core.release_local(allocation).unwrap();
-    assert_eq!(core.local_capacity_snapshot(local_id(10)).unwrap(), before);
+    let slots = core.local_slots();
+    let before = slots.counts();
+    let slot = slots.propose(PeerId::new(1), 60).unwrap();
+    assert_eq!(slot.range().region_id(), local.region().config().id());
+    assert!(slot.range().offset() + slot.range().length() <= 1024);
+    slots.release_unpublished(slot);
+    assert_eq!(slots.counts(), before);
     core.shutdown().unwrap();
 }
 
@@ -113,58 +139,40 @@ fn multiple_local_segments_allocate_independently() {
     }
 
     let core = NsClientRuntime::start(common::multiple_local_config(), "multiple-local").unwrap();
+    let slots = core.local_slots();
+    let ids = slots.counts().iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    assert_eq!(ids, [local_id(10), local_id(20)]);
     let mut held = Vec::new();
-    while let Ok(allocation) = core.allocate_local(local_id(10), 1) {
-        held.push(allocation);
+    while let Some(slot) = slots.propose(PeerId::new(1), 1) {
+        held.push(slot);
     }
-    assert_eq!(held.len(), 2);
-    assert_eq!(
-        core.allocate_local(local_id(10), 1),
-        Err(AllocatorError::InsufficientCapacity)
-    );
-    let other = core.allocate_local(local_id(20), 1).unwrap();
-    assert_eq!(
-        other.region_id(),
-        core.local_segment(local_id(20))
+    // Every Local segment's slots were handed out, each within its own region.
+    for id in [10, 20] {
+        let region = core
+            .local_segment(local_id(id))
             .unwrap()
             .region()
             .config()
-            .id()
-    );
-    core.release_local(other).unwrap();
-    for allocation in held {
-        core.release_local(allocation).unwrap();
+            .id();
+        assert!(held.iter().any(|slot| slot.range().region_id() == region));
+    }
+    for slot in held {
+        slots.release_unpublished(slot);
     }
     core.shutdown().unwrap();
 }
 
 #[test]
-fn local_allocation_rejects_non_local_segments() {
-    if !common::nixl_available() {
-        return;
-    }
-
-    let core = NsClientRuntime::start(common::mixed_config(), "non-local").unwrap();
-    for id in [global_id(20), local_id(99)] {
-        assert_eq!(
-            core.allocate_local(id, 1),
-            Err(AllocatorError::UnknownLocalSegment(id))
-        );
-    }
-    core.shutdown().unwrap();
-}
-
-#[test]
-fn manager_registration_refuses_live_local_segments() {
+fn manager_registration_leaves_out_local_segments() {
     if !common::nixl_available() {
         return;
     }
 
     let core = NsClientRuntime::start(common::mixed_config(), "local-not-advertised").unwrap();
-    assert_eq!(
-        core.manager_registration().unwrap_err(),
-        CoreError::LocalSegmentNotAdvertised(local_id(10))
-    );
+    assert_eq!(core.local_segments().count(), 1);
+    let request = core.manager_registration().unwrap();
+    assert_eq!(request.segments().len(), 1);
+    assert_eq!(request.segments()[0].segment_id(), global_id(20));
     core.shutdown().unwrap();
 }
 
@@ -188,10 +196,7 @@ fn failed_local_segment_is_left_out_and_not_advertised() {
     assert_eq!(core.registration_count(), 2);
     assert_eq!(core.registration_failures().len(), 1);
     assert_eq!(core.registration_failures()[0].segment_id(), local_id(10));
-    assert_eq!(
-        core.allocate_local(local_id(10), 1),
-        Err(AllocatorError::UnknownLocalSegment(local_id(10)))
-    );
+    assert!(core.local_slots().counts().is_empty());
     let request = core.manager_registration().unwrap();
     assert_eq!(request.segments().len(), 1);
     assert_eq!(request.segments()[0].segment_id(), global_id(20));
@@ -256,9 +261,6 @@ fn failed_large_buddy_local_segment_is_skipped_before_arena_bookkeeping() {
     assert_eq!(core.local_segments().count(), 0);
     assert_eq!(core.registration_failures().len(), 1);
     assert_eq!(core.registration_failures()[0].segment_id(), local_id(10));
-    assert_eq!(
-        core.allocate_local(local_id(10), 1),
-        Err(AllocatorError::UnknownLocalSegment(local_id(10)))
-    );
+    assert!(core.local_slots().counts().is_empty());
     core.shutdown().unwrap();
 }

@@ -3,8 +3,8 @@
 
 //! The NIXL implementation of the transfer backend.
 //!
-//! The backend turns a read or write plan into a NIXL transfer between local
-//! staging and a remote segment. It loads a remote peer's metadata the first
+//! The backend turns a read or write plan into a NIXL transfer between a local
+//! region and a remote segment. It loads a remote peer's metadata the first
 //! time a transfer needs it. All its calls run on the transfer engine's
 //! thread.
 
@@ -19,9 +19,9 @@ use tracing::{debug, warn};
 use super::{RemoteTransfer, ResolvedPeer, TransferBackend, TransferPlan, TransferResult};
 use crate::{NixlAgent, Region};
 
-/// How the backend addresses the local staging region.
+/// How the backend addresses one local region.
 #[derive(Clone, Copy, Debug)]
-struct StagingTarget {
+struct LocalTarget {
     region_id: RegionId,
     pool_epoch: PoolEpoch,
     base_address: u64,
@@ -40,15 +40,15 @@ struct Endpoints<'a> {
     remote_agent: &'a str,
 }
 
-impl StagingTarget {
-    /// Resolves one transfer between local staging and a remote slot.
+impl LocalTarget {
+    /// Resolves one transfer between a local range and a remote slot.
     ///
-    /// Returns `BackendFailure` when the staging range does not belong to this
+    /// Returns `BackendFailure` when the local range does not belong to this
     /// region and epoch or ends past it, the two lengths differ, the remote
     /// segment is not CPU memory, or an address range does not fit.
     fn resolve<'a>(&self, transfer: &'a RemoteTransfer) -> Result<Endpoints<'a>, TransferError> {
         let RemoteTransfer {
-            staging: local,
+            local,
             slot: remote,
             peer,
         } = transfer;
@@ -84,6 +84,20 @@ impl StagingTarget {
     }
 }
 
+/// Resolves `transfer` against the local region it names.
+///
+/// Returns `BackendFailure` for a region that is not in `locals`, as for any
+/// other range that does not belong to a known region.
+fn resolve_local<'a>(
+    locals: &HashMap<RegionId, LocalTarget>,
+    transfer: &'a RemoteTransfer,
+) -> Result<Endpoints<'a>, TransferError> {
+    locals
+        .get(&transfer.local.region_id())
+        .ok_or(TransferError::BackendFailure)?
+        .resolve(transfer)
+}
+
 /// A NIXL transfer that was started.
 pub struct NixlRequest {
     request: XferRequest,
@@ -94,13 +108,14 @@ pub struct NixlRequest {
 /// The transfer backend that runs on a NIXL agent.
 ///
 /// Create it on the thread that builds the transfer engine's backend. The agent
-/// and the staging memory must outlive it: stop the engine before shutting the
+/// and the local memory must outlive it: stop the engine before shutting the
 /// client core down.
 pub struct NixlTransferBackend {
     agent: Agent,
     /// The name of `agent`.
     local_name: String,
-    staging: StagingTarget,
+    /// The registered local regions, by ID.
+    locals: HashMap<RegionId, LocalTarget>,
     /// The remote agent of every segment incarnation whose metadata is loaded.
     loaded: HashMap<(SegmentRef, PoolEpoch), String>,
     /// The remote agents whose connection metadata is loaded.
@@ -113,41 +128,47 @@ pub struct NixlTransferBackend {
 }
 
 impl NixlTransferBackend {
-    /// Creates a backend that transfers between `staging` and remote segments
+    /// Creates a backend that transfers between `regions` and remote segments
     /// through `agent`.
     ///
-    /// `staging` must be registered with `agent`. Staging ranges in plans must
-    /// name that region and its pool epoch. Returns an error if NIXL cannot
-    /// create the descriptor lists.
-    pub fn new<D: NixlDescriptor>(
+    /// Every region must be registered with `agent`. Local ranges in plans
+    /// must name one of the regions and its pool epoch. Returns an error if
+    /// NIXL cannot create the descriptor lists.
+    pub fn new<'a, D: NixlDescriptor + 'a>(
         agent: &NixlAgent,
-        staging: &Region<D>,
+        regions: impl IntoIterator<Item = &'a Region<D>>,
     ) -> Result<Self, TransferError> {
-        Self::starter(agent, staging)()
+        Self::starter(agent, regions)()
     }
 
     /// Returns a function that creates the backend as [`Self::new`] does.
     ///
     /// The backend cannot move between threads, but the function can: pass it
     /// to the transfer engine, which calls it on its own thread.
-    pub fn starter<D: NixlDescriptor>(
+    pub fn starter<'a, D: NixlDescriptor + 'a>(
         agent: &NixlAgent,
-        staging: &Region<D>,
+        regions: impl IntoIterator<Item = &'a Region<D>>,
     ) -> impl FnOnce() -> Result<Self, TransferError> + Send + 'static {
         let local_name = agent.name();
         let agent = agent.inner().clone();
-        let staging = StagingTarget {
-            region_id: staging.config().id(),
-            pool_epoch: staging.pool_epoch(),
-            base_address: staging.base_address(),
-            length: staging.config().length(),
-            device_id: staging.memory().device_id(),
-        };
+        let locals = regions
+            .into_iter()
+            .map(|region| {
+                let target = LocalTarget {
+                    region_id: region.config().id(),
+                    pool_epoch: region.pool_epoch(),
+                    base_address: region.base_address(),
+                    length: region.config().length(),
+                    device_id: region.memory().device_id(),
+                };
+                (target.region_id, target)
+            })
+            .collect::<HashMap<_, _>>();
         move || {
             Ok(Self {
                 agent,
                 local_name,
-                staging,
+                locals,
                 loaded: HashMap::new(),
                 connected: HashSet::new(),
                 fenced: HashSet::new(),
@@ -246,7 +267,7 @@ impl TransferBackend for NixlTransferBackend {
             TransferPlan::Read(transfer) => (XferOp::Read, transfer),
             TransferPlan::Write(transfer) => (XferOp::Write, transfer),
         };
-        let endpoints = self.staging.resolve(transfer)?;
+        let endpoints = resolve_local(&self.locals, transfer)?;
         self.ensure_loaded(&transfer.peer)?;
         self.start(operation, &endpoints)
     }
@@ -320,8 +341,8 @@ mod tests {
 
     const BASE: u64 = 0x10_0000;
 
-    fn staging() -> StagingTarget {
-        StagingTarget {
+    fn staging() -> LocalTarget {
+        LocalTarget {
             region_id: RegionId::new(1),
             pool_epoch: PoolEpoch::INITIAL,
             base_address: BASE,
@@ -335,9 +356,9 @@ mod tests {
     }
 
     /// Checks that endpoint resolution fails.
-    fn assert_invalid(target: StagingTarget, local: IpcBufferRef, slot: SlotBufferRef) {
+    fn assert_invalid(target: LocalTarget, local: IpcBufferRef, slot: SlotBufferRef) {
         let transfer = RemoteTransfer {
-            staging: local,
+            local,
             slot,
             peer: resolved_peer(slot),
         };
@@ -351,7 +372,7 @@ mod tests {
     fn endpoint_resolution_validates_addresses_and_errors() {
         let slot = remote_slot(10);
         let transfer = RemoteTransfer {
-            staging: range(64, 10),
+            local: range(64, 10),
             slot,
             peer: resolved_peer(slot),
         };
@@ -369,7 +390,41 @@ mod tests {
             }
         );
 
+        // A second region resolves against its own base; an unknown one fails.
+        let locals = HashMap::from([
+            (RegionId::new(1), staging()),
+            (
+                RegionId::new(7),
+                LocalTarget {
+                    region_id: RegionId::new(7),
+                    base_address: 0x9000,
+                    ..staging()
+                },
+            ),
+        ]);
         let slot = remote_slot(10);
+        let in_region = |id: u64, offset| RemoteTransfer {
+            local: IpcBufferRef::new(RegionId::new(id), offset, 10, PoolEpoch::INITIAL),
+            slot,
+            peer: resolved_peer(slot),
+        };
+        assert_eq!(
+            resolve_local(&locals, &in_region(7, 16))
+                .unwrap()
+                .local_address,
+            0x9010
+        );
+        assert_eq!(
+            resolve_local(&locals, &in_region(1, 16))
+                .unwrap()
+                .local_address,
+            0x10_0010
+        );
+        assert_eq!(
+            resolve_local(&locals, &in_region(8, 0)),
+            Err(TransferError::BackendFailure)
+        );
+
         for local in [
             IpcBufferRef::new(RegionId::new(2), 0, 10, PoolEpoch::INITIAL),
             IpcBufferRef::new(RegionId::new(1), 0, 10, PoolEpoch::new(2)),

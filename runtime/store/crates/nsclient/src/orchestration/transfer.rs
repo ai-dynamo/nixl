@@ -482,7 +482,7 @@ mod tests {
         let slot = remote_slot(10);
         TransferPlan::Read(RemoteTransfer {
             slot,
-            staging: IpcBufferRef::new(RegionId::new(1), 0, 10, PoolEpoch::INITIAL),
+            local: IpcBufferRef::new(RegionId::new(1), 0, 10, PoolEpoch::INITIAL),
             peer: resolved_peer(slot),
         })
     }

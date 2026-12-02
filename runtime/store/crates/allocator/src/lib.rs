@@ -1313,6 +1313,44 @@ impl LocalSegmentAllocator {
     pub fn region_id(&self) -> RegionId {
         self.slots.region_id()
     }
+
+    /// Reports whether `slot` is currently allocated.
+    pub fn is_allocated(&self, slot: SlotIndex) -> Result<bool, AllocatorError> {
+        self.slots.is_allocated(slot)
+    }
+
+    /// Allocates at least `size` bytes in this segment.
+    #[instrument(
+        level = "debug",
+        skip(self),
+        fields(segment_id = self.segment_id.get(), requested_bytes = size),
+        err(level = "debug")
+    )]
+    pub fn allocate(&mut self, size: u64) -> Result<SlotAllocation, AllocatorError> {
+        let allocation = self.slots.allocate(size)?;
+        debug_assert_eq!(
+            allocation.region_id(),
+            self.slots.region_id(),
+            "a SegmentAllocator returned an allocation of another region"
+        );
+        Ok(allocation)
+    }
+
+    /// Returns `slot` to this segment.
+    #[instrument(
+        level = "debug",
+        skip(self),
+        fields(segment_id = self.segment_id.get(), slot_index = slot.get()),
+        err
+    )]
+    pub fn release(&mut self, slot: SlotIndex) -> Result<(), AllocatorError> {
+        self.slots.release(slot)
+    }
+
+    /// Returns this segment's current capacity snapshot.
+    pub fn capacity_snapshot(&self) -> CapacitySnapshot {
+        self.slots.capacity_snapshot()
+    }
 }
 
 /// Allocation for NSClient's Local segments and staging.
@@ -1397,40 +1435,17 @@ impl LocalAllocator {
 
     /// Allocates at least `size` bytes in Local segment `segment`, never in
     /// another one.
-    #[instrument(
-        level = "debug",
-        skip(self),
-        fields(segment_id = segment.get(), requested_bytes = size),
-        err(level = "debug")
-    )]
     pub fn allocate_local(
         &self,
         segment: SegmentId,
         size: u64,
     ) -> Result<SlotAllocation, AllocatorError> {
-        let segment = self.segment(segment)?;
-        let mut segment = segment.lock().unwrap();
-        let allocation = segment.slots.allocate(size)?;
-        debug_assert_eq!(
-            allocation.region_id(),
-            segment.region_id(),
-            "a SegmentAllocator returned an allocation of another region"
-        );
-        Ok(allocation)
+        self.segment(segment)?.lock().unwrap().allocate(size)
     }
 
     /// Returns a Local allocation to the segment that owns its region.
     /// Returns `AllocatorError::InvalidSlot` when no Local segment owns it;
     /// the allocation is then lost.
-    #[instrument(
-        level = "debug",
-        skip(self, allocation),
-        fields(
-            region_id = allocation.region_id().get(),
-            slot_index = allocation.slot_index().get()
-        ),
-        err
-    )]
     pub fn release_local(&self, allocation: SlotAllocation) -> Result<(), AllocatorError> {
         let segment = self
             .segments_by_region
@@ -1439,7 +1454,6 @@ impl LocalAllocator {
         self.segment(*segment)?
             .lock()
             .unwrap()
-            .slots
             .release(allocation.slot_index())
     }
 
@@ -1464,12 +1478,7 @@ impl LocalAllocator {
         &self,
         segment: SegmentId,
     ) -> Result<CapacitySnapshot, AllocatorError> {
-        Ok(self
-            .segment(segment)?
-            .lock()
-            .unwrap()
-            .slots
-            .capacity_snapshot())
+        Ok(self.segment(segment)?.lock().unwrap().capacity_snapshot())
     }
 
     /// Returns the Local segments' IDs, in ascending order.

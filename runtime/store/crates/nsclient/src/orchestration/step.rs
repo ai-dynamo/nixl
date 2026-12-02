@@ -8,6 +8,7 @@
 //! happen next as [`Effect`]s. A step never awaits and never performs I/O; the
 //! shard carries out the effects after the step returns.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nixl_store_types::internal::{
@@ -20,6 +21,7 @@ use super::{
     PeerMetadataCache, PendingCompletion, ResolvedPeer, StagingBuffer, StagingError, StagingPool,
     TransferPlan,
 };
+use crate::LocalSlots;
 
 /// The result of a transfer, as the transfer engine reports it.
 pub type TransferResult = Result<(), TransferError>;
@@ -116,6 +118,8 @@ impl Default for AcquireSeqGenerator {
 pub struct SharedServices {
     /// The staging pool and its wait queue.
     pub staging: StagingPool,
+    /// The Local segments' slot bookkeeping, shared with the core.
+    pub local_slots: Arc<LocalSlots>,
     /// The cache of remote segment metadata.
     pub peers: PeerMetadataCache,
     /// The source of GET acquisition numbers.
@@ -157,6 +161,12 @@ impl<'a> StepContext<'a> {
     /// Returns the staging pool and its wait queue.
     pub const fn staging(&self) -> &'a StagingPool {
         &self.services.staging
+    }
+
+    /// Returns the Local segments' slot bookkeeping.
+    #[cfg_attr(not(test), allow(dead_code, reason = "used by the Local write path"))]
+    pub fn local_slots(&self) -> &'a LocalSlots {
+        &self.services.local_slots
     }
 
     /// Returns the cache of remote segment metadata.

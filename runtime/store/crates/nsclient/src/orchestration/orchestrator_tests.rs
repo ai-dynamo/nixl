@@ -6,15 +6,17 @@
 
 use std::time::Duration;
 
+use nixl_store_allocator::{BuddyArena, BuddyLayout, LocalSegmentAllocator};
 use nixl_store_types::api::{CopySpec, IdentifierLimits, MemoryType, Namespace};
 use nixl_store_types::internal::{
-    AbortPutResponse, ClearResponse, CommitResponse, CompletionKind, ObjectId, PutRequestKind,
-    RequestSeq, SizeQueryResponse, SlotBufferRef, SlotGeneration, SlotId, SlotIndex, SlotRef,
-    StartGetResponse, StartPutResponse, TransferError,
+    AbortPutResponse, AllocationAuthority, ClearResponse, CommitResponse, CompletionKind, ObjectId,
+    PoolEpoch, PutRequestKind, RegionId, RequestSeq, SegmentId, SizeQueryResponse, SlotBufferRef,
+    SlotGeneration, SlotId, SlotIndex, SlotRef, StartGetResponse, StartPutResponse, TransferError,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
+use crate::LocalSlots;
 use crate::orchestration::test_support::{
     LOCAL_PEER, MANAGER_SESSION, Recorder, SESSION, Sent, object_id, operation, placed_answer,
     remote_slot, seed_peer, staging_is_free, staging_pool,
@@ -98,6 +100,7 @@ fn start_configured<B: TransferBackend, F: FnOnce() -> B + Send + 'static>(
 ) -> (Orchestrator, UnboundedReceiver<Sent>, Arc<Recorder>) {
     let services = SharedServices {
         staging: staging_pool(2),
+        local_slots: Arc::default(),
         peers: PeerMetadataCache::new(16),
         acquire_seq: AcquireSeqGenerator::new(),
         peer_id: LOCAL_PEER,
@@ -622,6 +625,34 @@ async fn rpc_capacity_exhaustion_refuses_a_new_put_or_get_and_admits_nothing() {
 }
 
 #[tokio::test]
+async fn local_slots_reach_the_orchestrator() {
+    let layout = BuddyLayout::try_new(128, 64, 128).unwrap();
+    let arena = BuddyArena::try_new(RegionId::new(2), SlotIndex::FIRST_LOCAL, layout).unwrap();
+    let segment_id = SegmentId::try_new(10, AllocationAuthority::NsClient).unwrap();
+    let local_slots = Arc::new(LocalSlots::new(vec![(
+        LocalSegmentAllocator::new(segment_id, arena),
+        PoolEpoch::new(12),
+    )]));
+    let (recorder, _receiver) = Recorder::new();
+    let orchestrator = Orchestrator::start(
+        &OrchestrationConfig::default(),
+        SharedServices {
+            staging: staging_pool(1),
+            local_slots: Arc::clone(&local_slots),
+            peers: PeerMetadataCache::new(1),
+            acquire_seq: AcquireSeqGenerator::new(),
+            peer_id: LOCAL_PEER,
+        },
+        Arc::clone(&recorder) as Arc<dyn ConnectorPort>,
+        recorder,
+        MANAGER_SESSION,
+        || Ok(InstantBackend),
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&local_slots, orchestrator.local_slots()));
+}
+
+#[tokio::test]
 async fn an_invalid_config_does_not_start() {
     let config = OrchestrationConfig {
         session_admission_limit: 0,
@@ -632,6 +663,7 @@ async fn an_invalid_config_does_not_start() {
         &config,
         SharedServices {
             staging: staging_pool(1),
+            local_slots: Arc::default(),
             peers: PeerMetadataCache::new(1),
             acquire_seq: AcquireSeqGenerator::new(),
             peer_id: LOCAL_PEER,

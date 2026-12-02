@@ -52,13 +52,13 @@ export NIXL_NO_STUBS_FALLBACK=1 NIXL_STORE_REQUIRE_NIXL=1
 cargo test --locked -p nixl-store-nsclient
 ```
 
-Set `NIXL_STORE_TEST_LOGS` to retain binary smoke-test logs. NIXL asks UCX for peer failure handling, which needs a TCP device in `/sys/class/net`; without one, creating the UCX backend fails.
+Set `NIXL_STORE_TEST_LOGS` to retain the logs of the binary smoke test and of NSClient in the binary Local segment test. NIXL asks UCX for peer failure handling, which needs a TCP device in `/sys/class/net`; without one, creating the UCX backend fails.
 
 ## Memory registration
 
 `RegisteredMemory::register` accepts an existing NIXL agent and any owned `NixlDescriptor`. The native registration test creates the UCX backend and verifies DRAM support before registration; because UCX is the only initialized compatible backend, NIXL selects it for registration and descriptor-scoped metadata. The registered value retains the descriptor as the memory-lifetime guard. Orderly shutdown calls the idempotent `deregister`; `Drop` is a best-effort fallback.
 
-`NixlAgent::register_region` is the Store-level composition: it takes a region's backing memory, validates that it describes exactly one configured `RegionConfig`, and returns a `Region` that assigns `PoolEpoch::INITIAL` and owns the `RegisteredMemory`, including the local NIXL handle. `Segment::new` pairs a `SegmentConfig` with the `Region` registered for its own `RegionConfig`. Staging and local segments use `SharedMemory`, a sealed `memfd` mapping that connectors can also map (today the listener offers connectors staging only); global segments use `PrivateMemory`, a page-aligned anonymous mapping.
+`NixlAgent::register_region` is the Store-level composition: it takes a region's backing memory, validates that it describes exactly one configured `RegionConfig`, and returns a `Region` that assigns `PoolEpoch::INITIAL` and owns the `RegisteredMemory`, including the local NIXL handle. `Segment::new` pairs a `SegmentConfig` with the `Region` registered for its own `RegionConfig`. Staging and local segments use `SharedMemory`, a sealed `memfd` mapping that connectors can also map (the listener offers connectors staging and every registered Local segment); global segments use `PrivateMemory`, a page-aligned anonymous mapping.
 
 Agent-wide metadata remains separate and holds only the agent's connection information, not its registered memory. A remote peer can address a region only through that region's own metadata, so staging, whose metadata is never shared, stays unreachable.
 
@@ -95,10 +95,16 @@ nixl-store-nsclient --config /etc/nixl-store/nsclient.toml --manager 127.0.0.1:5
 
 A command-line option overrides the file, and the file overrides the built-in
 value. Every top-level key and table is optional; inside a table,
-`[[staging.classes]]` needs `count` and `size` and `[[global_segment]]` needs
-`length`. The top-level `allocator` is `"buddy"` (the default), which takes
-`length`, `min_buffer` and `max_buffer` in `[staging.buddy]`, or `"size_classes"`,
-which takes `[[staging.classes]]`. An unknown key is an error, and NSClient exits
+`[[staging.classes]]` needs `count` and `size`, and `[[global_segment]]` and
+`[[local_segment]]` need `length`. The top-level `allocator` is `"buddy"` (the
+default), which takes `length`, `min_buffer` and `max_buffer` in `[staging.buddy]`, or
+`"size_classes"`, which takes `[[staging.classes]]`. A `[[local_segment]]` table
+takes the keys and defaults of `[[global_segment]]`; there is none by default,
+and Local segments need `allocator = "buddy"`. There are at most 249 Local
+segments (`MAX_REGIONS` - 1), since each is offered to connectors beside staging.
+Global segments take IDs from 1
+and regions from 2. Local segments take NSClient-authority IDs from 1 and the
+regions after the Global ones. An unknown key is an error, and NSClient exits
 with status 1 on an invalid file before it sets up any memory. Relative paths
 in the file are relative to the working directory, as for `--socket`.
 Durations in the file are strings: `"<n>s"`, `"<n>ms"` or `"<n>us"`.
@@ -111,7 +117,7 @@ The binary generates a distinct agent name from creation time, process ID, and
 hostname. Endpoint names must differ across nodes because NIXL metadata loading
 and the transfer backend's connection cache use them as identities.
 
-`NsClientRuntime::start` creates staging and each NSClient-authority (Local) segment in its own shared memory and each Manager-authority segment in private memory, registers them through the agent in stable ID order, and owns the resulting regions and segments. Staging failure is fatal, and segment failures follow `SegmentRegistrationFailurePolicy`. A Local segment's slots can be allocated through the runtime (`allocate_local`, `release_local`, `local_capacity_snapshot`) once its registration succeeded. `manager_registration` builds, but does not send, the `RegisterRequest`: each registered global segment becomes a `SegmentInfo` with its region's base address and the agent name, and without a capacity report. While a Local segment is registered it returns `CoreError::LocalSegmentNotAdvertised` instead, since Local capacity reports are not defined yet. Staging is never advertised. Without a config file, the binary starts from a small built-in configuration with one staging allocation and one global segment; the file's `[staging]` and `[[global_segment]]` tables replace it.
+`NsClientRuntime::start` creates staging and each NSClient-authority (Local) segment in its own shared memory and each Manager-authority segment in private memory, registers them through the agent in stable ID order, and owns the resulting regions and segments. Staging failure is fatal, and segment failures follow `SegmentRegistrationFailurePolicy`. The shared `LocalAllocator` allocates staging, while the allocators of the Local segments whose registration succeeded are moved into `LocalSlots`. `local_slots()` returns the shared `LocalSlots`, through which every Local allocation goes. `LocalSlots` owns every Local slot: its segment allocator, its state (FREE, PROPOSED, BOUND, ORPHANED or QUARANTINED) and its generation, which advances when the slot is freed. One mutex per segment guards both the allocator and the slot records, so a state change and its allocation change are atomic. At stop, NSClient logs each Local segment's PROPOSED, BOUND, ORPHANED and QUARANTINED counts and allocated bytes beside the staging counts. `manager_registration` builds, but does not send, the `RegisterRequest`: each registered global segment becomes a `SegmentInfo` with its region's base address and the agent name, and without a capacity report. Local segments are left out of the request, because the Local capacity report is not defined. Staging is never advertised. Without a config file, the binary starts from a small built-in configuration with one staging allocation and one global segment and no Local segment; the file's `[staging]`, `[[global_segment]]` and `[[local_segment]]` tables replace it.
 
 ## Manager RPC
 

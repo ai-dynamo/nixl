@@ -52,6 +52,14 @@ fn real_nixl_reads_and_writes_a_remote_segment() {
             SharedMemory::create(c"nixl-store-backend-test", LENGTH).unwrap(),
         )
         .unwrap();
+    // A second local region, as a Local segment's region is beside staging.
+    let local_config = RegionConfig::try_new(RegionId::new(3), LENGTH as u64).unwrap();
+    let mut local = initiator
+        .register_region(
+            local_config,
+            SharedMemory::create(c"nixl-store-backend-test-local", LENGTH).unwrap(),
+        )
+        .unwrap();
     let segment_config = RegionConfig::try_new(RegionId::new(2), LENGTH as u64).unwrap();
     let mut segment = target
         .register_region(segment_config, PrivateMemory::create(LENGTH).unwrap())
@@ -97,7 +105,7 @@ fn real_nixl_reads_and_writes_a_remote_segment() {
     );
     let peer = cache.lookup(slot.segment_ref(), slot.pool_epoch()).unwrap();
 
-    let mut backend = NixlTransferBackend::new(&initiator, &staging).unwrap();
+    let mut backend = NixlTransferBackend::new(&initiator, [&staging, &local]).unwrap();
     let range = IpcBufferRef::new(RegionId::new(1), 0, VALUE.len() as u64, PoolEpoch::INITIAL);
 
     // Read the value into staging.
@@ -105,7 +113,7 @@ fn real_nixl_reads_and_writes_a_remote_segment() {
         &mut backend,
         &TransferPlan::Read(RemoteTransfer {
             slot,
-            staging: range,
+            local: range,
             peer: peer.clone(),
         }),
     );
@@ -113,6 +121,31 @@ fn real_nixl_reads_and_writes_a_remote_segment() {
     let staged =
         unsafe { std::slice::from_raw_parts(staging.base_address() as *const u8, VALUE.len()) };
     assert_eq!(staged, VALUE);
+
+    // Read the value into the second region, away from its start.
+    const LOCAL_OFFSET: u64 = 512;
+    finish(
+        &mut backend,
+        &TransferPlan::Read(RemoteTransfer {
+            slot,
+            local: IpcBufferRef::new(
+                RegionId::new(3),
+                LOCAL_OFFSET,
+                VALUE.len() as u64,
+                local.pool_epoch(),
+            ),
+            peer: peer.clone(),
+        }),
+    );
+    // SAFETY: the second region is a live mapping of LENGTH bytes, and no
+    // transfer is running.
+    let read_locally = unsafe {
+        std::slice::from_raw_parts(
+            (local.base_address() as *const u8).add(LOCAL_OFFSET as usize),
+            VALUE.len(),
+        )
+    };
+    assert_eq!(read_locally, VALUE);
 
     // Overwrite the target through a write of new staging bytes.
     let replacement = b"written back by the initiator";
@@ -128,7 +161,7 @@ fn real_nixl_reads_and_writes_a_remote_segment() {
     finish(
         &mut backend,
         &TransferPlan::Write(RemoteTransfer {
-            staging: IpcBufferRef::new(
+            local: IpcBufferRef::new(
                 RegionId::new(1),
                 0,
                 replacement.len() as u64,
@@ -151,7 +184,7 @@ fn real_nixl_reads_and_writes_a_remote_segment() {
     assert!(matches!(
         backend.submit(&TransferPlan::Read(RemoteTransfer {
             slot,
-            staging: IpcBufferRef::new(
+            local: IpcBufferRef::new(
                 RegionId::new(1),
                 0,
                 replacement.len() as u64,
@@ -164,5 +197,6 @@ fn real_nixl_reads_and_writes_a_remote_segment() {
 
     drop(backend);
     initiator.deregister_region(&mut staging).unwrap();
+    initiator.deregister_region(&mut local).unwrap();
     target.deregister_region(&mut segment).unwrap();
 }
