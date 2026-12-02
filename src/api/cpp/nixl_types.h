@@ -18,6 +18,7 @@
 #define _NIXL_TYPES_H
 #include <vector>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <optional>
 #include <chrono>
@@ -80,16 +81,16 @@ enum class nixl_thread_sync_t {
 
 /**
  * @enum  nixl_backend_capability_t
- * @brief Bit flags for what a backend supports. Backends pass a combination of them to
- *        nixlBackendEngine, and nixlAgent::getBackendCapabilities() reports them for a
- *        created backend.
+ * @brief Bit flags for what a backend supports. Backends pass a combination of them, with |,
+ *        to the nixlBackendEngine constructor, and nixlAgent::getBackendCapabilities()
+ *        reports them for a created backend.
  */
 enum class nixl_backend_capability_t : uint64_t {
     NONE = 0, ///< No capabilities
-    REMOTE = 1ULL << 0, ///< Operations with other agents
-    LOCAL = 1ULL << 1, ///< Operations within the same agent
-    NOTIF = 1ULL << 2, ///< Notifications
-    TRACE_CONTEXT = 1ULL << 3, ///< Carrying a request's trace context to the peer
+    REMOTE = 1ULL << 0, ///< Transfers across nodes, requires NOTIF
+    LOCAL = 1ULL << 1, ///< Transfers within a node
+    NOTIF = 1ULL << 2, ///< Transfer notifications, getNotifs() and genNotif()
+    TRACE_CONTEXT = 1ULL << 3, ///< Carries the trace context to the peer, in-tree plugins only
 };
 
 /**
@@ -123,14 +124,29 @@ std::string
 xferOpStr(const nixl_xfer_op_t &op);
 std::string
 statusStr(const nixl_status_t &status);
+
 /**
  * @brief  Get the name of a single capability flag, without the type prefix, such as "REMOTE".
  *
- * @param  capability  One capability flag, or NONE
- * @return The flag's name, or "BAD_CAPABILITY" for a combination of flags or an unknown value
+ * @param  cap  One capability flag, or NONE
+ * @return The flag's name, or "UNKNOWN" for a combination of flags or an unknown value
  */
-std::string
-backendCapabilityStr(const nixl_backend_capability_t &capability);
+[[nodiscard]] constexpr std::string_view
+backendCapabilityStr(const nixl_backend_capability_t cap) noexcept {
+    switch (cap) {
+    case nixl_backend_capability_t::NONE:
+        return "NONE";
+    case nixl_backend_capability_t::REMOTE:
+        return "REMOTE";
+    case nixl_backend_capability_t::LOCAL:
+        return "LOCAL";
+    case nixl_backend_capability_t::NOTIF:
+        return "NOTIF";
+    case nixl_backend_capability_t::TRACE_CONTEXT:
+        return "TRACE_CONTEXT";
+    }
+    return "UNKNOWN";
+}
 } // namespace nixlEnumStrings
 
 /*** NIXL typedefs and defines used in the API ***/

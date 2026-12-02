@@ -486,7 +486,7 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
                             nixl_backend_capability_t::NOTIF),
       progress_thread_enabled_(init_params->enableProgTh),
       progress_thread_delay_(std::chrono::microseconds(init_params->pthrDelay)),
-      rail_manager_(NIXL_LIBFABRIC_DEFAULT_STRIPING_THRESHOLD),
+      rail_manager_(NIXL_LIBFABRIC_DEFAULT_STRIPING_THRESHOLD, getCustomParams()),
       post_thread_count_(NIXL_LIBFABRIC_DEFAULT_POST_THREADS),
       post_split_batch_size_(NIXL_LIBFABRIC_DEFAULT_POST_SPLIT_BATCH_SIZE),
       runtime_(FI_HMEM_SYSTEM) {
@@ -521,23 +521,6 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
         }
     }
 #endif
-
-    // Parse striping threshold parameter
-    std::string threshold_str;
-    striping_threshold_ = NIXL_LIBFABRIC_DEFAULT_STRIPING_THRESHOLD;
-
-    if (getInitParam("striping_threshold", threshold_str) == NIXL_SUCCESS) {
-        try {
-            striping_threshold_ = std::stoull(threshold_str);
-            NIXL_INFO << "Striping threshold: " << striping_threshold_ << " bytes (custom)";
-        }
-        catch (const std::exception &e) {
-            NIXL_WARN << "Invalid striping_threshold value '" << threshold_str
-                      << "', using default: " << striping_threshold_ << " bytes";
-        }
-    } else {
-        NIXL_INFO << "Striping threshold: " << striping_threshold_ << " bytes (default)";
-    }
 
     initPostThreadPool();
     // Initialize Rail Manager which will discover the topology and create all rails.

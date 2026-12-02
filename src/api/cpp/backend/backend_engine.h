@@ -38,6 +38,19 @@ class nixlBackendEngine {
         std::mutex telemetryEventsMutex_;
         const nixl_backend_capability_t capabilities_;
 
+        [[nodiscard]] nixl_status_t
+        notImplemented(nixl_backend_capability_t cap, const char *func) const {
+            const auto name = nixlEnumStrings::backendCapabilityStr(cap);
+            if (supportsCapability(cap)) {
+                NIXL_ERROR << "backend '" << backendType << "' has capability " << name
+                           << " but does not implement " << func;
+                return NIXL_ERR_BACKEND;
+            }
+            NIXL_ERROR << "backend '" << backendType << "' does not have capability " << name
+                       << " needed by " << func;
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
+
     protected:
         // Members that can be accessed by the child (localAgent cannot be modified)
         bool              initErr = false;
@@ -117,8 +130,7 @@ class nixlBackendEngine {
             return supportsCapability(nixl_backend_capability_t::LOCAL);
         }
 
-        // Determines if a backend supports sending notifications. Related methods are not
-        // pure virtual, and return errors, as parent shouldn't call if supportsNotif is false.
+        // Deprecated: declare the NOTIF capability in the constructor instead.
         virtual bool
         supportsNotif() const {
             return supportsCapability(nixl_backend_capability_t::NOTIF);
@@ -132,9 +144,9 @@ class nixlBackendEngine {
         /**
          * @brief  Get all capabilities of this backend, as the agent and applications see them.
          *
-         * REMOTE, LOCAL and NOTIF come from supportsRemote(), supportsLocal() and
-         * supportsNotif(), which a backend may override. All other flags come from the
-         * capabilities passed to the constructor.
+         * REMOTE, LOCAL and NOTIF come from supportsRemote(), supportsLocal() and the
+         * deprecated supportsNotif(), which a backend may still override. All other flags
+         * come from the capabilities passed to the constructor.
          *
          * @return Combination of nixl_backend_capability_t flags
          */
@@ -258,15 +270,15 @@ class nixlBackendEngine {
             return NIXL_ERR_BACKEND;
         }
 
-
-        // *** Needs to be implemented if supportsNotif() is true *** //
-
         // Populate an empty received notif list. Elements are released within backend then.
-        virtual nixl_status_t getNotifs(notif_list_t &notif_list) { return NIXL_ERR_BACKEND; }
+        virtual nixl_status_t
+        getNotifs(notif_list_t &notif_list) {
+            return notImplemented(nixl_backend_capability_t::NOTIF, __func__);
+        }
 
         // Generates a standalone notification, not bound to a transfer.
         virtual nixl_status_t genNotif(const std::string &remote_agent, const std::string &msg) const {
-            return NIXL_ERR_BACKEND;
+            return notImplemented(nixl_backend_capability_t::NOTIF, __func__);
         }
 
 
