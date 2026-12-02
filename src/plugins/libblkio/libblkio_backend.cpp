@@ -297,8 +297,8 @@ nixlLibblkioEngine::createBlkioDevice(const std::string &path, uint64_t devId) {
         needs_mem_region_fd_ = nmrf;
     }
 
-    int mra = 1;
-    ret = blkio_get_int(dev.handle, "mem-region-alignment", &mra);
+    uint64_t mra = 1;
+    ret = blkio_get_uint64(dev.handle, "mem-region-alignment", &mra);
     if (ret == 0 && mra > 1) {
         mem_region_alignment_ = static_cast<size_t>(mra);
     }
