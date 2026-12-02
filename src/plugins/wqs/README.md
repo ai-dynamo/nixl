@@ -141,8 +141,24 @@ for plugin discovery when necessary.
 To build NIXL without this backend, pass `-Ddisable_plugins=WQS` instead of
 `-Denable_plugins=WQS`.
 
-For the optional WQS SDK staging supported by `contrib/Dockerfile`, see
-[the container build instructions](../../../contrib/README.md#wqs-sdk).
+### Container build
+
+[`contrib/Dockerfile`](../../../contrib/Dockerfile) can optionally build the WQS
+plugin using a platform-matched SDK supplied in the repository's Docker build
+context. Stage the public headers in `wqs-sdk/include/` and `libwqs_store.so`
+with its SPDK/DPDK runtime dependencies in `wqs-sdk/lib/`, then build from the
+repository root:
+
+```bash
+docker build -f contrib/Dockerfile \
+  --build-arg WQS_SDK_DIR=wqs-sdk \
+  -t nixl-wqs .
+```
+
+The SDK is installed in `/opt/wqs`, its library directory is added to the loader
+configuration, and its include/library paths are passed to Meson. Leaving
+`WQS_SDK_DIR` empty keeps the existing container build behavior. No WQS source
+checkout or SDK download is performed.
 
 ## Backend interface
 
@@ -202,16 +218,60 @@ meson test -C build-wqs-tests --no-rebuild --suite wqs --print-errorlogs
 
 ### Storage smoke test
 
-Run the Python round-trip example against a bound, ready wqsd using the newly
-built NIXL installation:
+Run the following Python code against a bound, ready wqsd using the newly built
+NIXL Python bindings. With the progress thread disabled, WQS transfers complete
+synchronously:
 
-```bash
-python3 examples/python/wqs_example.py --socket /var/run/wds/wqs --bytes 1048576
+```python
+import ctypes
+import uuid
+
+from nixl._api import nixl_agent, nixl_agent_config
+
+name = "wqs-smoke"
+pattern = bytes(range(256)) * 16
+size = len(pattern)
+source = ctypes.create_string_buffer(pattern, size)
+target = ctypes.create_string_buffer(size)
+agent = nixl_agent(name, nixl_agent_config(backends=[], enable_prog_thread=False))
+agent.create_backend(
+    "WQS",
+    {"unix_path": "/var/run/wds/wqs", "staging_pool_bytes": str(2 << 20)},
+)
+registrations = []
+try:
+    dram = agent.register_memory(
+        [(ctypes.addressof(buf), size, 0, "") for buf in (source, target)],
+        "DRAM",
+        backends=["WQS"],
+    )
+    registrations.append(dram)
+    obj = agent.register_memory(
+        [(0, size, 1, f"nixl-wqs-smoke/{uuid.uuid4()}")], "OBJ", backends=["WQS"]
+    )
+    registrations.append(obj)
+    for operation, buf in (("WRITE", source), ("READ", target)):
+        local = agent.get_xfer_descs([(ctypes.addressof(buf), size, 0)], "DRAM")
+        handle = agent.initialize_xfer(
+            operation, local, obj.trim(), name, backends=["WQS"]
+        )
+        try:
+            state = agent.transfer(handle)
+            if state != "DONE":
+                raise RuntimeError(f"WQS {operation} failed: {state}")
+        finally:
+            agent.release_xfer_handle(handle)
+    if target.raw != pattern:
+        raise RuntimeError("WQS read data differs from the written bytes")
+    print("WQS round trip passed")
+finally:
+    for registration in reversed(registrations):
+        agent.deregister_memory(registration, backends=["WQS"])
 ```
 
-The example verifies every byte and does not call `queryMem`. It writes a unique
-key by default and leaves that object to WQS eviction. The example is a storage
-smoke test.
+This verifies every byte without calling `queryMem` and leaves the uniquely
+named object to WQS eviction. To run with the public mock SDK, add
+`"use_hugepages": "false"` to the backend parameters; no wqsd is needed.
 
 ## Benchmarking
 
