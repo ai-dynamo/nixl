@@ -74,11 +74,11 @@ pub enum ManagerResponse {
     SizeQuery(SizeQueryResponse),
 }
 
-/// One remote transfer between local staging and a Manager-placed slot.
+/// One remote transfer between a local region and a Manager-placed slot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RemoteTransfer {
-    /// The local staging range.
-    pub staging: IpcBufferRef,
+    /// The local range: a GET reads into it, a PUT writes from it.
+    pub local: IpcBufferRef,
     /// The remote slot.
     pub slot: SlotBufferRef,
     /// The validated metadata of the slot's segment.

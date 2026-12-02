@@ -298,7 +298,7 @@ impl GetOperation {
             source,
         } = acquired;
         let plan = RemoteTransfer {
-            staging: staging.range(),
+            local: staging.range(),
             slot: source,
             peer,
         };
@@ -449,7 +449,7 @@ mod tests {
             panic!("expected one read, got {effects:?}");
         };
         assert_eq!(read.slot, slot);
-        assert_eq!(read.staging.length(), 40);
+        assert_eq!(read.local.length(), 40);
 
         // The read ends: the reference is released and staging is published.
         let effects = rig.step(transferred());
@@ -462,7 +462,7 @@ mod tests {
         };
         assert_eq!(record.peer_id(), LOCAL_PEER);
         assert_eq!(record.acquire_seq_num(), AcquireSeqNum::new(1));
-        assert_eq!(*reply, ConnectorReply::FromStore(read.staging));
+        assert_eq!(*reply, ConnectorReply::FromStore(read.local));
 
         // The connector's copy ends the GET and returns staging.
         let effects = rig.retired(copied());

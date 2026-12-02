@@ -5,8 +5,8 @@
 //!
 //! The file is TOML. It holds the memory layout, the orchestration and
 //! listener settings and the process options. Every top-level key and table
-//! is optional and defaults to the built-in value; `length` in a Global
-//! segment is required. An unknown key is an error.
+//! is optional and defaults to the built-in value; `length` in a Global or
+//! Local segment is required. An unknown key is an error.
 //! `crates/nsclient/nsclient.example.toml` lists every key.
 
 use std::fmt::{self, Display};
@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nixl_store_allocator::SlotClassLayout;
+use nixl_store_ipc::attach::MAX_REGIONS;
 use nixl_store_rpc::{
     DEFAULT_READ_AHEAD_BYTES, DEFAULT_RECEIVE_BATCH_FRAMES, DEFAULT_SEND_BATCH_BYTES,
     DEFAULT_SEND_BATCH_FRAMES, read_ahead_capacity, send_batch_capacity, validate_nonzero,
@@ -36,6 +37,8 @@ use crate::{
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 const STAGING_REGION_ID: RegionId = RegionId::new(1);
+/// Local segments one Offer carries beside the staging region.
+const MAX_LOCAL_SEGMENTS: usize = MAX_REGIONS - 1;
 
 /// The contents of an NSClient config file. A key or table it leaves out
 /// keeps its default.
@@ -66,7 +69,10 @@ pub struct Settings {
     allocator: Allocator,
     staging: StagingSettings,
     /// The default is one segment; `global_segment = []` has none.
-    global_segment: Vec<GlobalSegmentSettings>,
+    global_segment: Vec<SegmentSettings>,
+    /// Segments whose slots the NSClient allocates; the default is none. The
+    /// keys are those of `global_segment`.
+    local_segment: Vec<SegmentSettings>,
     /// Validated when the file is parsed.
     pub orchestration: OrchestrationConfig,
     pub listener: ListenerConfig,
@@ -84,13 +90,14 @@ impl Default for Settings {
             shutdown_grace: Duration::from_secs(10),
             allocator: Allocator::Buddy,
             staging: StagingSettings::default(),
-            global_segment: vec![GlobalSegmentSettings {
+            global_segment: vec![SegmentSettings {
                 length: Size(2 * MIB),
                 page_size: PageSize::Standard,
-                min_object: GlobalSegmentSettings::default_min_object(),
-                max_object: GlobalSegmentSettings::default_max_object(),
-                alignment: GlobalSegmentSettings::default_alignment(),
+                min_object: SegmentSettings::default_min_object(),
+                max_object: SegmentSettings::default_max_object(),
+                alignment: SegmentSettings::default_alignment(),
             }],
+            local_segment: Vec::new(),
             orchestration: OrchestrationConfig::default(),
             listener: ListenerConfig::default(),
         }
@@ -160,15 +167,15 @@ struct ClassSettings {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GlobalSegmentSettings {
+struct SegmentSettings {
     length: Size,
     #[serde(default)]
     page_size: PageSize,
-    #[serde(default = "GlobalSegmentSettings::default_min_object")]
+    #[serde(default = "SegmentSettings::default_min_object")]
     min_object: Size,
-    #[serde(default = "GlobalSegmentSettings::default_max_object")]
+    #[serde(default = "SegmentSettings::default_max_object")]
     max_object: Size,
-    #[serde(default = "GlobalSegmentSettings::default_alignment")]
+    #[serde(default = "SegmentSettings::default_alignment")]
     alignment: u64,
 }
 
@@ -339,18 +346,24 @@ impl Settings {
         })
     }
 
-    /// Builds the memory configuration: staging and the Global segments.
+    /// Builds the memory configuration: staging, the Global segments and the
+    /// Local segments.
     ///
     /// Staging is region 1. Global segment `i` (from 0, in file order) gets
     /// segment ID `i + 1` and region ID `i + 2`, and its capacity is its length.
+    /// Local segment `j` gets segment ID `j + 1` (NSClient authority) and
+    /// region ID `2 + G + j` for `G` Global segments, and its capacity is its
+    /// length. Local segments need `allocator = "buddy"`, which numbers their
+    /// slots.
     pub fn nsclient_config(&self) -> Result<NsClientConfig, SettingsError> {
         let (staging, allocator) = match self.allocator {
             Allocator::Buddy => self.buddy_staging()?,
             Allocator::SizeClasses => self.size_class_staging()?,
         };
-        let segments = self.global_segments()?;
+        let mut segments = self.global_segments()?;
+        segments.extend(self.local_segments()?);
         NsClientConfig::try_new(staging, allocator, segments)
-            .map_err(|error| invalid(key_of(&error), error))
+            .map_err(|error| invalid(key_of(&error, self.global_segment.len() as u64), error))
     }
 
     /// The staging region and its buddy buffer sizes.
@@ -422,20 +435,55 @@ impl Settings {
         Ok((region, allocator))
     }
 
+    /// The Local segments, which need the buddy allocator: it numbers their
+    /// slots from their capacities and allocation constraints. Every Local
+    /// segment is offered to connectors beside staging, so there are at most
+    /// [`MAX_LOCAL_SEGMENTS`].
+    fn local_segments(&self) -> Result<Vec<SegmentConfig>, SettingsError> {
+        if !self.local_segment.is_empty() && self.allocator != Allocator::Buddy {
+            return Err(invalid("local_segment", "needs allocator = \"buddy\""));
+        }
+        if self.local_segment.len() > MAX_LOCAL_SEGMENTS {
+            return Err(invalid(
+                "local_segment",
+                format!(
+                    "{} Local segments, more than the {MAX_LOCAL_SEGMENTS} that fit in one \
+                     Offer beside staging",
+                    self.local_segment.len()
+                ),
+            ));
+        }
+        let global_count = self.global_segment.len() as u64;
+        self.local_segment
+            .iter()
+            .enumerate()
+            .map(|(index, segment)| {
+                let position = index as u64;
+                segment
+                    .segment_config(
+                        position,
+                        AllocationAuthority::NsClient,
+                        global_count + position,
+                    )
+                    .map_err(|reason| invalid(format!("local_segment[{index}]"), reason))
+            })
+            .collect()
+    }
+
     fn global_segments(&self) -> Result<Vec<SegmentConfig>, SettingsError> {
         self.global_segment
             .iter()
             .enumerate()
             .map(|(index, segment)| {
                 segment
-                    .segment_config(index as u64)
+                    .segment_config(index as u64, AllocationAuthority::Manager, index as u64)
                     .map_err(|reason| invalid(format!("global_segment[{index}]"), reason))
             })
             .collect()
     }
 }
 
-impl GlobalSegmentSettings {
+impl SegmentSettings {
     const fn default_min_object() -> Size {
         Size(1)
     }
@@ -448,17 +496,23 @@ impl GlobalSegmentSettings {
         64
     }
 
-    /// The config of the segment at `index` in file order.
-    fn segment_config(&self, index: u64) -> Result<SegmentConfig, String> {
-        let region_id = index.checked_add(2).ok_or("too many Global segments")?;
+    /// The config of the segment at `index` among the segments of its
+    /// authority, in file order; `region_offset` is the index its region ID
+    /// counts from 2.
+    fn segment_config(
+        &self,
+        index: u64,
+        authority: AllocationAuthority,
+        region_offset: u64,
+    ) -> Result<SegmentConfig, String> {
+        let region_id = region_offset.checked_add(2).ok_or("too many segments")?;
         let region = RegionConfig::try_with_page_size(
             RegionId::new(region_id),
             self.length.0,
             self.page_size,
         )
         .map_err(|error| error.to_string())?;
-        let id = SegmentId::try_new(index + 1, AllocationAuthority::Manager)
-            .map_err(|error| error.to_string())?;
+        let id = SegmentId::try_new(index + 1, authority).map_err(|error| error.to_string())?;
         let constraints =
             AllocationConstraints::new(self.min_object.0, self.max_object.0, self.alignment);
         SegmentConfig::try_new(id, region, constraints, self.length.0)
@@ -468,16 +522,21 @@ impl GlobalSegmentSettings {
 
 /// The key of the file that an error of the whole memory configuration
 /// comes from, found by the region or segment the error names.
-fn key_of(error: &CoreError) -> String {
+fn key_of(error: &CoreError, global_count: u64) -> String {
     use CoreError::*;
     let region = |id: RegionId| {
         if id == STAGING_REGION_ID {
             "staging".to_owned()
+        } else if let Some(index) = (id.get() - 2).checked_sub(global_count) {
+            format!("local_segment[{index}]")
         } else {
             format!("global_segment[{}]", id.get() - 2)
         }
     };
-    let segment = |id: SegmentId| format!("global_segment[{}]", id.get() - 1);
+    let segment = |id: SegmentId| match id.allocation_authority() {
+        AllocationAuthority::Manager => format!("global_segment[{}]", id.get() - 1),
+        AllocationAuthority::NsClient => format!("local_segment[{}]", id.get() - 1),
+    };
     match *error {
         LocalClassTooLarge(id) | InvalidClassGeometry(id) | DuplicateClassCapacity(id)
             if id == STAGING_REGION_ID =>
@@ -493,7 +552,10 @@ fn key_of(error: &CoreError) -> String {
         | SegmentUsesStagingRegion(id)
         | SegmentCapacityExceedsRegion(id, _)
         | CapacityBelowMinimumObject(id)
-        | CapacityBelowMaximumObject(id) => segment(id),
+        | CapacityBelowMaximumObject(id)
+        | MissingSegmentLayout(id)
+        | UnknownSegmentLayout(id) => segment(id),
+        LocalSlotIndicesExhausted => "local_segment".to_owned(),
         _ => "memory".to_owned(),
     }
 }
@@ -909,6 +971,149 @@ mod tests {
         let config = parse("global_segment = []").nsclient_config().unwrap();
         assert_eq!(config.segments().count(), 0);
         assert_eq!(config.total_memory_bytes(), MIB);
+    }
+
+    #[test]
+    fn local_segments_are_built_in_order() {
+        let settings = parse(
+            r#"
+            [[global_segment]]
+            length = "2MiB"
+
+            [[local_segment]]
+            length = "4KiB"
+            min_object = 64
+            max_object = "1KiB"
+
+            [[local_segment]]
+            length = "8KiB"
+            min_object = 64
+            max_object = "1KiB"
+            "#,
+        );
+        let config = settings.nsclient_config().unwrap();
+        let local = |id| SegmentId::try_new(id, AllocationAuthority::NsClient).unwrap();
+        let blocks = |length| BuddyLayout::try_new(length, 64, KIB).unwrap().slot_count();
+        let (first, second) = (local(1), local(2));
+        assert_eq!(config.segment(first).unwrap().region_id(), RegionId::new(3));
+        assert_eq!(
+            config.segment(second).unwrap().region_id(),
+            RegionId::new(4)
+        );
+        assert_eq!(
+            config.segment(first).unwrap().total_capacity_bytes(),
+            4 * KIB
+        );
+        assert_eq!(
+            config.segment(second).unwrap().total_capacity_bytes(),
+            8 * KIB
+        );
+        let buddy = |id| match config.local_layout(id) {
+            Some(SlotGeometry::Buddy {
+                first_slot_index,
+                layout,
+            }) => (*first_slot_index, layout.slot_count()),
+            geometry => panic!("not a buddy Local segment: {geometry:?}"),
+        };
+        let n0 = blocks(4 * KIB);
+        assert_eq!(buddy(first), (SlotIndex::FIRST_LOCAL, n0));
+        assert_eq!(
+            buddy(second),
+            (
+                SlotIndex::new(SlotIndex::FIRST_LOCAL.get() + n0),
+                blocks(8 * KIB)
+            )
+        );
+    }
+
+    #[test]
+    fn no_local_segment_by_default() {
+        let config = parse("").nsclient_config().unwrap();
+        assert!(
+            config
+                .segments()
+                .all(|segment| segment.allocation_authority() == AllocationAuthority::Manager)
+        );
+    }
+
+    #[test]
+    fn local_segment_errors_name_their_key() {
+        let max_too_large = r#"
+            [[global_segment]]
+            length = "2MiB"
+
+            [[local_segment]]
+            length = "4KiB"
+            max_object = "8KiB"
+        "#;
+        assert_eq!(invalid_key(max_too_large), "local_segment[0]");
+        let second = r#"
+            [[local_segment]]
+            length = "4KiB"
+            max_object = "1KiB"
+
+            [[local_segment]]
+            length = "4KiB"
+            min_object = 8192
+            max_object = 8192
+        "#;
+        assert_eq!(invalid_key(second), "local_segment[1]");
+    }
+
+    #[test]
+    fn local_segments_need_the_buddy_allocator() {
+        let text = r#"
+            allocator = "size_classes"
+
+            [[local_segment]]
+            length = "4KiB"
+        "#;
+        assert_eq!(invalid_key(text), "local_segment");
+    }
+
+    #[test]
+    fn local_segments_fit_in_one_offer_beside_staging() {
+        let tables = |count| {
+            "[[local_segment]]\nlength = \"4KiB\"\nmin_object = 64\nmax_object = \"1KiB\"\n"
+                .repeat(count)
+        };
+        let config = parse(&tables(MAX_LOCAL_SEGMENTS))
+            .nsclient_config()
+            .unwrap();
+        let last =
+            SegmentId::try_new(MAX_LOCAL_SEGMENTS as u64, AllocationAuthority::NsClient).unwrap();
+        assert!(config.segment(last).is_some());
+        assert_eq!(
+            invalid_key(&tables(MAX_LOCAL_SEGMENTS + 1)),
+            "local_segment"
+        );
+    }
+
+    #[test]
+    fn whole_config_errors_name_local_segments_after_the_global_ones() {
+        let local = |id| SegmentId::try_new(id, AllocationAuthority::NsClient).unwrap();
+        let global = |id| SegmentId::try_new(id, AllocationAuthority::Manager).unwrap();
+        // Two Global segments use regions 2 and 3, so Local ones start at 4.
+        assert_eq!(
+            key_of(&CoreError::DuplicateSegmentRegion(RegionId::new(5)), 2),
+            "local_segment[1]"
+        );
+        assert_eq!(
+            key_of(&CoreError::DuplicateSegmentRegion(RegionId::new(3)), 2),
+            "global_segment[1]"
+        );
+        assert_eq!(
+            key_of(&CoreError::CapacityBelowMaximumObject(local(2)), 2),
+            "local_segment[1]"
+        );
+        assert_eq!(
+            key_of(&CoreError::LocalSlotIndicesExhausted, 2),
+            "local_segment"
+        );
+        assert_eq!(
+            key_of(&CoreError::DuplicateSegment(global(2)), 2),
+            "global_segment[1]"
+        );
     }
 
     #[test]

@@ -25,6 +25,7 @@ description = "NIXL Store per-node NSClient sidecar process"
 workspace = true
 
 [dependencies]
+anodized.workspace = true
 clap.workspace = true
 nixl-store-allocator.workspace = true
 nixl-store-ipc.workspace = true
