@@ -25,6 +25,7 @@
 
 #include "common.h"
 #include "config.h"
+#include "nixl.h"
 
 namespace {
 
@@ -82,7 +83,7 @@ protected:
 
     void
     SetUp() override {
-        for (const auto *key : {"TLS", "MAX_RMA_RAILS", "RNDV_THRESH"}) {
+        for (const auto *key : {"TLS", "NET_DEVICES", "MAX_RMA_RAILS", "RNDV_THRESH"}) {
             env_.unsetVar(std::string("UCX_") + key);
             env_.unsetVar(std::string("NIXL_UCX_") + key);
         }
@@ -134,4 +135,99 @@ TEST_F(UcxConfigTest, PrefixedVarDoesNotAffectOtherContexts) {
     EXPECT_EQ(getConfigValue(config.getUcpConfig(), "TLS"), getPrintedValue("TLS", "tcp"));
     EXPECT_EQ(getConfigValue(readConfig("MPI").get(), "TLS"), default_tls);
     EXPECT_EQ(getConfigValue(readConfig(nullptr).get(), "TLS"), default_tls);
+}
+
+TEST_F(UcxConfigTest, BackendTransportOptionsOverrideEnvironment) {
+    env_.addVar("UCX_TLS", "nixl_nonexistent_transport");
+    env_.addVar("NIXL_UCX_TLS", "nixl_nonexistent_transport");
+    env_.addVar("UCX_NET_DEVICES", "nixl_nonexistent_device");
+    env_.addVar("NIXL_UCX_NET_DEVICES", "nixl_nonexistent_device");
+
+    nixlAgent agent("transport_override", nixlAgentConfig(true));
+    nixlBackendH *backend = nullptr;
+    const nixl_b_params_t params{{"ucx_tls", "tcp,cuda_copy"},
+                                 {"ucx_net_devices", "all"},
+                                 {"engine_config", "TLS=nixl_nonexistent_transport"},
+                                 {"device_list", "nixl_nonexistent_device"}};
+    EXPECT_EQ(agent.createBackend("UCX", params, backend), NIXL_SUCCESS);
+    EXPECT_STREQ(std::getenv("UCX_TLS"), "nixl_nonexistent_transport");
+    EXPECT_STREQ(std::getenv("NIXL_UCX_TLS"), "nixl_nonexistent_transport");
+    EXPECT_STREQ(std::getenv("UCX_NET_DEVICES"), "nixl_nonexistent_device");
+    EXPECT_STREQ(std::getenv("NIXL_UCX_NET_DEVICES"), "nixl_nonexistent_device");
+}
+
+TEST_F(UcxConfigTest, BackendRejectsUnavailableTransportOrDevice) {
+    const gtest::LogIgnoreGuard backend_failure("backend creation failed for 'UCX'");
+    const gtest::LogIgnoreGuard engine_failure(
+        "Failed to create engine: (Failed to create UCX context|Invalid ucx_tls=)");
+    const gtest::LogIgnoreGuard invalid_gpu_tls("Invalid ucx_tls=.*CUDA memory support");
+
+    for (const auto &params :
+         {nixl_b_params_t{{"ucx_tls", "nixl_nonexistent_transport"}},
+          nixl_b_params_t{{"ucx_tls", "tcp"}, {"ucx_net_devices", "nixl_nonexistent_device"}}}) {
+        // On GPU hosts, tcp alone is rejected by CUDA validation before UCX device selection.
+        SCOPED_TRACE(params.at("ucx_tls"));
+        nixlAgent agent("invalid_transport_config", nixlAgentConfig(true));
+        nixlBackendH *backend = nullptr;
+        EXPECT_EQ(agent.createBackend("UCX", params, backend), NIXL_ERR_BACKEND);
+    }
+    EXPECT_EQ(backend_failure.getIgnoredCount(), 2);
+}
+
+TEST_F(UcxConfigTest, TransportOptionsPreserveListsAndIsolateConfigs) {
+    for (const auto *prefix : {"UCX_", "NIXL_UCX_"}) {
+        SCOPED_TRACE(prefix);
+        gtest::ScopedEnv env;
+        env.addVar(std::string(prefix) + "TLS", "self,cuda_copy");
+        env.addVar(std::string(prefix) + "NET_DEVICES", "nixl_original_device");
+
+        const nixl::ucx::config original;
+        const nixl::ucx::config overridden;
+        overridden.applyTransportOptions("tcp,cuda_copy", "eth0,eth1");
+        const nixl::ucx::config later;
+        later.applyTransportOptions("", "");
+
+        EXPECT_EQ(getConfigValue(overridden.getUcpConfig(), "TLS"),
+                  getPrintedValue("TLS", "tcp,cuda_copy"));
+        EXPECT_EQ(getConfigValue(overridden.getUcpConfig(), "NET_DEVICES"),
+                  getPrintedValue("NET_DEVICES", "eth0,eth1"));
+        for (const auto *config : {&original, &later}) {
+            EXPECT_EQ(getConfigValue(config->getUcpConfig(), "TLS"),
+                      getPrintedValue("TLS", "self,cuda_copy"));
+            EXPECT_EQ(getConfigValue(config->getUcpConfig(), "NET_DEVICES"),
+                      getPrintedValue("NET_DEVICES", "nixl_original_device"));
+        }
+        EXPECT_STREQ(std::getenv((std::string(prefix) + "TLS").c_str()), "self,cuda_copy");
+        EXPECT_STREQ(std::getenv((std::string(prefix) + "NET_DEVICES").c_str()),
+                     "nixl_original_device");
+    }
+}
+
+TEST_F(UcxConfigTest, AgentsWithDifferentTransportOptionsCoexist) {
+    env_.addVar("NIXL_UCX_TLS", "self,cuda_copy");
+    env_.addVar("NIXL_UCX_NET_DEVICES", "all");
+
+    nixlAgent original("original_transport", nixlAgentConfig(true));
+    nixlAgent overridden("overridden_transport", nixlAgentConfig(true));
+    nixlAgent later("later_transport", nixlAgentConfig(true));
+    nixlBackendH *backend = nullptr;
+    ASSERT_EQ(original.createBackend("UCX", {}, backend), NIXL_SUCCESS);
+    ASSERT_EQ(overridden.createBackend(
+                  "UCX", {{"ucx_tls", "tcp,cuda_copy"}, {"ucx_net_devices", "all"}}, backend),
+              NIXL_SUCCESS);
+    ASSERT_EQ(later.createBackend("UCX", {{"ucx_tls", ""}, {"ucx_net_devices", ""}}, backend),
+              NIXL_SUCCESS);
+    EXPECT_STREQ(std::getenv("NIXL_UCX_TLS"), "self,cuda_copy");
+    EXPECT_STREQ(std::getenv("NIXL_UCX_NET_DEVICES"), "all");
+}
+
+TEST_F(UcxConfigTest, BackendAdvertisesEmptyTransportDefaults) {
+    nixlAgent agent("transport_defaults", nixlAgentConfig(true));
+    nixl_mem_list_t mems;
+    nixl_b_params_t params;
+    ASSERT_EQ(agent.getPluginParams("UCX", mems, params), NIXL_SUCCESS);
+    ASSERT_TRUE(params.contains("ucx_tls"));
+    EXPECT_TRUE(params.at("ucx_tls").empty());
+    ASSERT_TRUE(params.contains("ucx_net_devices"));
+    EXPECT_TRUE(params.at("ucx_net_devices").empty());
 }

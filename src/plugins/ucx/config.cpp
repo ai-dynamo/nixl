@@ -81,7 +81,7 @@ config::modify(std::string_view key, std::string_view value) const {
     }
 }
 
-void
+ucs_status_t
 config::modifyAlways(std::string_view key, std::string_view value) const {
     std::string key_str(key);
     std::string value_str(value);
@@ -92,11 +92,30 @@ config::modifyAlways(std::string_view key, std::string_view value) const {
     } else {
         NIXL_DEBUG << "Modified UCX config: " << key_str << "=" << value_str;
     }
+    return status;
 }
 
 void
-config::validateTlsCudaSupport() const {
-    const auto tls = findUcxEnvVar("TLS");
+config::applyTransportOptions(std::string_view tls, std::string_view net_devices) const {
+    for (const auto &[key, value] :
+         {std::pair{"TLS", tls}, std::pair{"NET_DEVICES", net_devices}}) {
+        if (value.empty()) {
+            continue;
+        }
+        const auto status = modifyAlways(key, value);
+        if (status != UCS_OK) {
+            throw std::runtime_error("Invalid UCX config " + std::string(key) + "=" +
+                                     std::string(value) + ": " + ucs_status_string(status));
+        }
+    }
+    validateTlsCudaSupport(tls);
+}
+
+void
+config::validateTlsCudaSupport(std::string_view tls_override) const {
+    const auto tls = tls_override.empty() ?
+        findUcxEnvVar("TLS") :
+        std::make_optional(std::make_pair(std::string("ucx_tls"), std::string(tls_override)));
     if (nixl::hwInfo::instance().numNvidiaGpus == 0 || !tls || tlsEnablesCudaSupport(tls->second)) {
         return;
     }

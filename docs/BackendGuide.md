@@ -183,8 +183,25 @@ overridden before passing it to `createBackend` in C++ or `create_backend` in Py
 | ---------- | ------- | ----------- |
 | `ucx_error_handling_mode` | `peer` | UCX endpoint error handling policy. `peer` requests peer failure reporting; `failover` (UCX 1.24 or newer) retries on another channel; `none` disables reporting. `failover` is used only when set explicitly. It does not support SGL offload, so setting it disables SGL offload. |
 | `ucx_vram_memtype_hint` | `auto` | Controls how NIXL hints the UCX memory type during VRAM registration. Supported values are exactly: `auto`, `none`, `cuda`, `cuda-managed`, `rocm`, `ze-device`. |
+| `ucx_tls` | empty | Transport selection for this backend's UCX context, for example `tcp,cuda_copy`. Nonempty values override `NIXL_UCX_TLS`, `UCX_TLS`, and `engine_config`. |
+| `ucx_net_devices` | empty | Network device selection for this backend's UCX context, for example `all` or `eth0,eth1`. Nonempty values override `NIXL_UCX_NET_DEVICES`, `UCX_NET_DEVICES`, `device_list`, and `engine_config`. |
 
-The two options are independent; you do not need to set one to use the other.
+These options are independent; you do not need to set one to use another.
+
+Per-context transport and device selection lets agents in one process use different network
+fabrics or NIC sets for separate transfer groups.
+
+`ucx_tls` and `ucx_net_devices` accept UCX syntax verbatim, including comma-separated lists.
+Empty or omitted values leave the existing configuration behavior unchanged. The overrides
+apply only when creating this backend's context; they do not modify process environment
+variables or other agents. On NVIDIA GPU hosts, an explicit `ucx_tls` must enable CUDA memory
+support, such as `tcp,cuda_copy`, just like an environment setting. UCX configuration or context
+initialization errors fail backend creation.
+
+The existing `engine_config` remains a comma-separated sequence of `key=value` defaults, with
+environment variables taking precedence. Use the dedicated options above for transport/device
+lists containing commas and for explicit per-context overrides. Choosing peers or retrying a
+transfer with another agent remains the caller's responsibility.
 
 Agents that connect to each other must use the same `ucx_error_handling_mode`. UCX rejects
 endpoints whose error handling modes differ, so set `failover` on all of them.
