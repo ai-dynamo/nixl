@@ -19,7 +19,8 @@
 //
 // These tests are intentionally black-box: they assert behavior only through the
 // public nixlAgent / plugin-manager API and never reference any backend-internal
-// class. This keeps them valid regardless of how the plugins are implemented
+// class. Vector round trips additionally observe API-dispatch debug logs.
+// This keeps them valid regardless of how the plugins are implemented
 // (separate plugin entry points backed by shared implementation, or another
 // internal layout), so they remain valid while the implementation is
 // consolidated.
@@ -45,6 +46,7 @@
 
 #include <cuda_runtime_api.h>
 #include <gtest/gtest.h>
+#include <absl/log/globals.h>
 
 #include "common.h"
 #include "nixl.h"
@@ -64,6 +66,23 @@ constexpr uint8_t kVramInitialValue = 0x5A;
 constexpr uint8_t kVramClearedValue = 0xCD;
 
 static_assert(kVramInteriorOffset + kVramPayloadSize < kVramAllocationSize);
+
+// Enable only the GDS_MT dispatch diagnostics and restore the prior verbosity.
+class ScopedVectorDispatchLogging {
+public:
+    ScopedVectorDispatchLogging() : previous_level_(absl::SetVLogLevel("gds_mt_engine", 1)) {}
+
+    ~ScopedVectorDispatchLogging() {
+        absl::SetVLogLevel("gds_mt_engine", previous_level_);
+    }
+
+    ScopedVectorDispatchLogging(const ScopedVectorDispatchLogging &) = delete;
+    ScopedVectorDispatchLogging &
+    operator=(const ScopedVectorDispatchLogging &) = delete;
+
+private:
+    const int previous_level_;
+};
 
 bool
 hasMem(const nixl_mem_list_t &mems, nixl_mem_t m) {
@@ -231,13 +250,18 @@ dramVectorRoundTrip(nixlAgent &agent,
     }
 
     if (mem_registered) {
+        const ScopedVectorDispatchLogging dispatch_logging;
+        const gtest::LogMessageCounter write_dispatch("GDS_MT: dispatching cuFileWritev");
+        const gtest::LogMessageCounter read_dispatch("GDS_MT: dispatching cuFileReadv");
         nixl_xfer_dlist_t mx = mem_descs.trim();
         nixl_xfer_dlist_t fx = file_descs.trim();
         if (runTransfer(agent, self, be, NIXL_WRITE, mx, fx) == NIXL_SUCCESS) {
+            EXPECT_EQ(write_dispatch.count(), 1u);
             for (void *buffer : buffers) {
                 std::memset(buffer, 0, block_size);
             }
             if (runTransfer(agent, self, be, NIXL_READ, mx, fx) == NIXL_SUCCESS) {
+                EXPECT_EQ(read_dispatch.count(), 1u);
                 ok = true;
                 for (size_t i = 0; i < entry_count && ok; ++i) {
                     const auto expected = static_cast<unsigned char>(kPattern + i);

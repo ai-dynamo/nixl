@@ -53,6 +53,21 @@ single agent; creating one after the other returns `NIXL_ERR_NOT_ALLOWED`.
 | `vector_io` | `auto` | Vector I/O mode in `mt` mode: `auto`, `off`, or `on`. |
 | `vector_max_entries` | `32` | Maximum entries grouped into one vector I/O call in `mt` mode. |
 
+In `mt` mode, `vector_io=auto` enables `cuFileReadv`/`cuFileWritev` when the
+plugin was built with headers and libraries providing these APIs. Otherwise,
+it uses scalar I/O. It does not inspect `gdscheck` output or select based on
+the runtime CUDA version, compatibility mode, or the system's performance mode.
+cuFile selects the underlying execution path; calling a vector API does not
+guarantee the PIOV/P2P fast path.
+
+Vector calls require at least two consecutive eligible requests with the same
+file handle and operation and contiguous file offsets, up to
+`vector_max_entries`. Their memory addresses need not be contiguous.
+Single-entry groups and ineligible requests use scalar calls.
+`vector_io=off` always uses scalar calls; `vector_io=on` requires build-time
+vector API support and fails backend creation if that support is absent.
+The grouping requirements still apply with `on`.
+
 ## GDS_MT configuration
 
 | Parameter | Default | Description |

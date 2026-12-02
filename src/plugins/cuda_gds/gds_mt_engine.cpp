@@ -15,7 +15,6 @@
  * limitations under the License.
  */
 #include <algorithm>
-#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <limits>
@@ -27,6 +26,8 @@
 #include <utility>
 
 #include <sys/types.h>
+
+#include <absl/strings/ascii.h>
 
 #include "common/backend.h"
 #include "common/nixl_log.h"
@@ -90,7 +91,7 @@ getThreadCount(const nixlBackendInitParams *init_params) {
     return (count > 0) ? count : default_thread_count;
 }
 
-// cuFileRead/cuFileWrite report filesystem errors as -1 with errno set, and
+// Scalar and vector cuFile read/write APIs report filesystem errors as -1 with errno set, and
 // cuFile-level errors either as a negative CUfileOpError return value (as
 // documented) or, as observed in practice, as -1 with the CUfileOpError code
 // stored in errno. strerror is only meaningful for the first case.
@@ -105,17 +106,9 @@ logCuFileIOError(const char *api, ssize_t nbytes) {
     }
 }
 
-[[nodiscard]] std::string
-toLower(std::string str) {
-    std::transform(str.begin(), str.end(), str.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return str;
-}
-
 [[nodiscard]] nixlGdsMtVectorIoMode
 getVectorIoMode(const nixlBackendInitParams *init_params) {
-    const std::string value = toLower(nixl::getBackendParamDefaulted(
+    const std::string value = absl::AsciiStrToLower(nixl::getBackendParamDefaulted(
         init_params->customParams, "vector_io", std::string("auto")));
     if (value == "auto") {
         return nixlGdsMtVectorIoMode::AUTO;
@@ -267,6 +260,7 @@ runCuFileVectorOp(const nixlGdsMtVectorReq *req, std::atomic<nixl_status_t> *ove
 
     ssize_t nbytes = 0;
     if (req->op == CUFILE_READ) {
+        NIXL_DEBUG << "GDS_MT: dispatching cuFileReadv with " << iovecs.size() << " entries";
         nbytes = cuFileReadv(
             req->fh, iovecs.data(), iovecs.size(), static_cast<off_t>(req->file_offset), 0);
         if (nbytes < 0) {
@@ -275,6 +269,7 @@ runCuFileVectorOp(const nixlGdsMtVectorReq *req, std::atomic<nixl_status_t> *ove
             return;
         }
     } else if (req->op == CUFILE_WRITE) {
+        NIXL_DEBUG << "GDS_MT: dispatching cuFileWritev with " << iovecs.size() << " entries";
         nbytes = cuFileWritev(
             req->fh, iovecs.data(), iovecs.size(), static_cast<off_t>(req->file_offset), 0);
         if (nbytes < 0) {
@@ -335,9 +330,8 @@ nixlGdsMtEngine::nixlGdsMtEngine(const nixlBackendInitParams *init_params)
         return;
     }
     if (vector_io_mode_ == nixlGdsMtVectorIoMode::ON && !isCuFileVectorIoCompiledIn()) {
-        NIXL_ERROR << "GDS_MT: vector_io=on requires cuFile readv/writev support at build time";
-        this->initErr = true;
-        return;
+        throw std::runtime_error(
+            "GDS_MT: vector_io=on requires cuFile readv/writev support at build time");
     }
     if (vectorIoCanBeUsed(vector_io_mode_) && vector_max_entries_ > optimized_pooled_piov_limit) {
         NIXL_WARN << "GDS_MT: vector_max_entries=" << vector_max_entries_
