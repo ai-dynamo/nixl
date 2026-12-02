@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::io;
-use std::net::TcpListener;
 use std::sync::Arc;
 
 use nixl_store_rpc::{
@@ -12,7 +11,7 @@ use nixl_store_rpc::{
 use nixl_store_types::internal::RpcSessionId;
 use nixl_store_types::manager_rpc::{PROTOCOL_VERSION, wire};
 use socket2::SockRef;
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinSet;
 use tokio::time;
@@ -67,13 +66,6 @@ pub(super) async fn serve(
     shared: Arc<Shared>,
     mut stopped: oneshot::Receiver<()>,
 ) {
-    let listener = match tokio::net::TcpListener::from_std(listener) {
-        Ok(listener) => listener,
-        Err(error) => {
-            tracing::error!(%error, "RPC listener setup failed");
-            return;
-        }
-    };
     let mut tasks = JoinSet::new();
     loop {
         tokio::task::consume_budget().await;
