@@ -123,33 +123,40 @@ struct registeredBuffer {
     nixl_reg_dlist_t regs{VRAM_SEG};
 };
 
+// Call before creating any backend: cudaMalloc can wait for running kernels, and a backend's
+// progress kernel runs until the backend is destroyed.
 registeredBuffer
-registerBuffer(nixlAgent &agent, nixlBackendH *backend, int device, int fill) {
+allocateBuffer(int device, int fill) {
     registeredBuffer buffer;
     checkCuda(cudaMalloc(&buffer.addr, bufferBytes), "cudaMalloc");
     checkCuda(cudaMemset(buffer.addr, fill, bufferBytes), "cudaMemset");
-    // Not cudaDeviceSynchronize: it would wait for the backends' progress kernels.
     checkCuda(cudaStreamSynchronize(0), "cudaStreamSynchronize");
     buffer.regs.addDesc(
         nixlBlobDesc(reinterpret_cast<uintptr_t>(buffer.addr), bufferBytes, device, ""));
+    return buffer;
+}
+
+void
+registerBuffer(nixlAgent &agent, nixlBackendH *backend, registeredBuffer &buffer) {
     nixl_opt_args_t args;
     args.backends.push_back(backend);
     check(agent.registerMem(buffer.regs, &args) == NIXL_SUCCESS, "registerMem");
-    return buffer;
 }
 
 void
 testBusy(const options &opt) {
     const int device = std::atoi(opt.gpu.c_str());
     checkCuda(cudaSetDevice(device), "cudaSetDevice");
+    auto local = allocateBuffer(device, 0x00);
+    auto remote = allocateBuffer(device, 0x5a);
 
     nixlBackendH *backend_a = nullptr;
     nixlBackendH *backend_b = nullptr;
     nixlBackendH *backend_c = nullptr;
     auto b = makeAgent("B", opt, opt.ports[2], backend_b);
-    auto local = registerBuffer(*b, backend_b, device, 0x00);
+    registerBuffer(*b, backend_b, local);
     auto c = makeAgent("C", opt, opt.ports[3], backend_c);
-    auto remote = registerBuffer(*c, backend_c, device, 0x5a);
+    registerBuffer(*c, backend_c, remote);
     auto a = makeAgent("A", opt, opt.ports[4], backend_a);
 
     std::string md_b, md_c, name;
