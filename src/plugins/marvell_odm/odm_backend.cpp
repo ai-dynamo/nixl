@@ -1184,19 +1184,27 @@ nixlOdmEngine::odmUringFlushLocked() const {
     if (io_uring_sq_ready(&uring_) == 0) {
         return true;
     }
-    int rc = 0;
-    do {
-        rc = io_uring_submit(&uring_);
-    } while (rc == -EINTR);
-    if (rc > 0) {
-        return true;
-    }
-    if (rc == 0 || rc == -EAGAIN || rc == -EBUSY) {
+    /*
+     * io_uring_submit() may consume only part of the queued SQEs, so keep going until the SQ is
+     * empty. Stop when the kernel takes nothing (EAGAIN/EBUSY or 0): the rest stays queued and
+     * the next checkXfer/postXfer/release call retries.
+     */
+    while (io_uring_sq_ready(&uring_) > 0) {
+        int rc = 0;
+        do {
+            rc = io_uring_submit(&uring_);
+        } while (rc == -EINTR);
+        if (rc > 0) {
+            continue;
+        }
+        if (rc == 0 || rc == -EAGAIN || rc == -EBUSY) {
+            return false;
+        }
+        NIXL_ERROR << "ODM: io_uring_submit failed: " << strerror(-rc);
+        uring_ring_fatal_ = true;
         return false;
     }
-    NIXL_ERROR << "ODM: io_uring_submit failed: " << strerror(-rc);
-    uring_ring_fatal_ = true;
-    return false;
+    return true;
 }
 
 nixl_status_t
@@ -1294,7 +1302,16 @@ nixlOdmEngine::odmUringCheckXfer(nixlOdmBackendReqH *req) const {
             return cst;
         }
         odmUringSubmitLocked(req);
+    } else {
+        /*
+         * No chunk left to prepare, but SQEs queued by an earlier partial or EAGAIN/EBUSY
+         * submit may still sit in the SQ. Without a flush here nothing would ever submit them
+         * and this request would stay NIXL_IN_PROG (and so could not be released).
+         */
+        odmUringFlushLocked();
     }
+    /* uring_cmd runs inline in io_uring_submit(), so completions are already reapable. */
+    odmUringReapPeekableLocked();
     return odmUringStatusLocked(req);
 #endif
 }

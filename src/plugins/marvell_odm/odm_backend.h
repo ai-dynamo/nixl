@@ -391,7 +391,7 @@ private:
     odmUringProgressLocked(nixlOdmBackendReqH *req) const;
     void
     odmUringSubmitLocked(nixlOdmBackendReqH *req) const;
-    /* @return false if the kernel did not take the queued SQEs; they stay queued. */
+    /* @return true once the SQ is empty; false if SQEs stay queued (kernel took none, or fatal). */
     bool
     odmUringFlushLocked() const;
     /* @return NIXL_IN_PROG, the final status, or NIXL_ERR_BACKEND after a fatal ring error. */
