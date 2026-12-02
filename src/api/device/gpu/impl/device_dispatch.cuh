@@ -209,8 +209,7 @@ get(const memViewElem &dst,
         if (dst_view->execution_mode != execution_mode) {
             return NIXL_ERR_INVALID_PARAM;
         }
-        return gpunetio::get<level>(
-            backend_dst, backend_src, size, channel_id, flags, xfer_status);
+        return gpunetio::get<level>(backend_dst, backend_src, size, channel_id, flags, xfer_status);
     } else {
         status = NIXL_ERR_INVALID_PARAM;
     }
