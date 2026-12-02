@@ -47,9 +47,10 @@ public:
     ssize_t getBufLen(const std::string &tag) const;
 
     /**
-     * @brief Length of the next field's value when that field carries @p tag and is complete,
-     *        including its trailing '|' separator, without consuming it or logging.
-     * @return std::nullopt when the remaining buffer holds no complete field tagged @p tag.
+     * @brief Length of the next field's value, excluding its trailing '|' separator,
+     *        without consuming the field or logging.
+     * @return std::nullopt unless the remaining buffer holds a complete field tagged @p tag
+     *         with the required trailing '|' separator.
      */
     [[nodiscard]] std::optional<size_t>
     peekBufLen(std::string_view tag) const noexcept;
