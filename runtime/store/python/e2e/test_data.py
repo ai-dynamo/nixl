@@ -19,6 +19,19 @@ def _read(store, key, expected):
     assert target == expected + b"?" * 13
 
 
+def test_native_smoke(real_store):
+    store = ns.Connector(real_store, b"native-smoke")
+    try:
+        key = b"round-trip"
+        payload = b"Store smoke\x00\xff"
+        assert store.put(key, payload).status == ns.Status.COMPLETED
+        _read(store, key, payload)
+        assert store.clear(key).wait(5) == ns.Status.COMPLETED
+        assert store.get(key, bytearray(len(payload))).status == ns.Status.MISSING_KEY
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize("use_constructor", [False, True])
 def test_real_store_binary_put_and_upsert(real_store, use_constructor):
     # Broken submission/copy, PUT-as-UPSERT, or early success fails readback.
