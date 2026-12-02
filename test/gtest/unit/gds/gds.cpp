@@ -297,6 +297,22 @@ tryCreate(nixlAgent &agent,
     return agent.createBackend(name, params, be);
 }
 
+// Suppress only the expected unsupported-vector creation diagnostics. Other
+// constructor failures must still be reported by LogProblemCounter.
+nixl_status_t
+tryCreateVector(nixlAgent &agent,
+                const std::string &name,
+                nixlBackendH *&be,
+                const nixl_b_params_t &params) {
+    const std::string creator =
+        name == "GDS" ? "Failed to create GDS engine: " : "Failed to create engine: ";
+    const gtest::LogIgnoreGuard unsupported_vector(
+        "^" + creator + "GDS_MT: vector_io=on requires cuFile readv/writev support at build time$");
+    const gtest::LogIgnoreGuard creation_failed("^createBackend: backend creation failed for '" +
+                                                name + "'$");
+    return tryCreate(agent, name, be, params);
+}
+
 class GdsBackend : public ::testing::TestWithParam<std::string> {};
 
 // ---------------------------------------------------------------------------
@@ -586,7 +602,7 @@ TEST(GdsVectorIo, GdsMtCompatibilityRoundTrip) {
     const nixl_b_params_t params = {
         {"thread_count", "1"}, {"vector_io", "on"}, {"vector_max_entries", "4"}};
     nixlBackendH *be = nullptr;
-    if (tryCreate(agent, "GDS_MT", be, params) != NIXL_SUCCESS || be == nullptr) {
+    if (tryCreateVector(agent, "GDS_MT", be, params) != NIXL_SUCCESS || be == nullptr) {
         GTEST_SKIP() << "GDS_MT vector backend unavailable (no cuFile readv/writev or GDS)";
     }
 
@@ -601,7 +617,7 @@ TEST(GdsVectorIo, MtModeThroughGdsNameRoundTrip) {
     const nixl_b_params_t params = {
         {"mode", "mt"}, {"thread_count", "1"}, {"vector_io", "on"}, {"vector_max_entries", "4"}};
     nixlBackendH *be = nullptr;
-    if (tryCreate(agent, "GDS", be, params) != NIXL_SUCCESS || be == nullptr) {
+    if (tryCreateVector(agent, "GDS", be, params) != NIXL_SUCCESS || be == nullptr) {
         GTEST_SKIP() << "GDS mt vector backend unavailable (no cuFile readv/writev or GDS)";
     }
 

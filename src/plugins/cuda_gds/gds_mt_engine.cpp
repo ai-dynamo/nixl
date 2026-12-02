@@ -250,12 +250,19 @@ void
 runCuFileVectorOp(const nixlGdsMtVectorReq *req, std::atomic<nixl_status_t> *overall_status) {
 #if defined(NIXL_HAVE_CUFILE_VECTOR_IO)
     std::vector<CUfileIOVec_t> iovecs;
-    iovecs.reserve(req->entries.size());
-    for (const gdsXferReq &entry : req->entries) {
-        CUfileIOVec_t iov = {};
-        iov.base = entry.addr;
-        iov.len = entry.size;
-        iovecs.push_back(iov);
+    try {
+        iovecs.reserve(req->entries.size());
+        for (const gdsXferReq &entry : req->entries) {
+            CUfileIOVec_t iov = {};
+            iov.base = entry.addr;
+            iov.len = entry.size;
+            iovecs.push_back(iov);
+        }
+    }
+    catch (const std::exception &e) {
+        overall_status->store(NIXL_ERR_BACKEND);
+        NIXL_ERROR << "GDS_MT: failed to build cuFile iovec list: " << e.what();
+        return;
     }
 
     ssize_t nbytes = 0;
