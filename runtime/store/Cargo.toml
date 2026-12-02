@@ -17,6 +17,7 @@
 members = [
     "crates/types",
     "crates/rpc",
+    "crates/mirrored-ring",
     "crates/ipc",
     "crates/allocator",
     "crates/logging",

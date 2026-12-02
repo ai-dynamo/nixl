@@ -637,6 +637,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nixl-store-mirrored-ring"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustix",
+]
+
+[[package]]
 name = "nixl-store-nsclient"
 version = "0.1.0"
 dependencies = [
