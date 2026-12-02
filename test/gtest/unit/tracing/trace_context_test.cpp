@@ -382,6 +382,15 @@ TEST(TraceContext, RejectsZeroIdsOnDecode) {
     }
 }
 
+TEST(TraceContext, DecodeClearsAStaleParentSpanId) {
+    nixl::trace::TraceContext decoded;
+    decoded.parentSpanId->fill(0x7c);
+
+    ASSERT_EQ(nixl::trace::decodeTraceContext(kCanonicalWireRecord, decoded),
+              nixl::trace::WireDecodeResult::Ok);
+    EXPECT_EQ(decoded.parentSpanId, nixl::trace::SpanId{});
+}
+
 TEST(TraceContext, DropsReservedFlagBitsAcrossWireRoundTrip) {
     auto context = canonicalContext();
     context.flags = 0xff;

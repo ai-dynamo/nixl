@@ -288,6 +288,7 @@ nixl::trace::decodeTraceContext(std::span<const std::uint8_t> buffer,
         return nixl::trace::WireDecodeResult::Malformed;
     }
 
+    context.parentSpanId = nixl::trace::SpanId{};
     return nixl::trace::WireDecodeResult::Ok;
 }
 
