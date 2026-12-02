@@ -53,20 +53,18 @@ nvidia-smi topo -m || true
 
 # The native NIXL runtime/ep implementation is not merged yet: nothing to test.
 if [ ! -d runtime/ep/csrc ] && ! "${EP_PYTHON}" -c "import nixl.runtime.ep._C" 2>/dev/null; then
-    echo "SKIP: Native NIXL runtime/ep is not in this tree"
+    echo "SKIP: Native NIXL runtime ep is not in this tree"
     exit 0
 fi
 
-echo "==== Running NIXL runtime/ep tests ===="
+echo "==== Running NIXL runtime ep tests ===="
 cd runtime/ep
 
 # run_runtime_ep_test [args...]: test_elastic_ep.py on 4 GPUs, each run on a free port.
 run_runtime_ep_test() {
     local port
     port=$(get_next_tcp_port)
-    WORLD_SIZE=1 RANK=0 SERVER_ADDR=127.0.0.1 SERVER_PORT=${port} \
-    NIXL_TCPSTORE_ENDPOINT=127.0.0.1:${port} \
-    timeout 600 "${EP_PYTHON}" tests/elastic/test_elastic_ep.py --num-processes 4 "$@"
+    timeout 600 "${EP_PYTHON}" ../../.gitlab/launch_runtime_ep.py --master-port "${port}" "$@"
 }
 
 # All tests run on 1x4 (one NVLink domain, direct mode).
@@ -88,9 +86,9 @@ run_runtime_ep_test --plan '[[0,1],[0,1,2,3]]' --dtype fp8
 #   3. Direct/hybrid topology coverage: 2x2, default plan
 #      [[0,1,2,3],[0,1],[0,1,2,3],[0,2],[0,1,2,3],[1,3],[0,1,2,3],[2,3],[0,1,2,3],[0],[0,1,2,3]]
 #   4. Late join domain, domain replacement, mode switch with the same number of GPUs and a 1-GPU phase:
-#      2x2, [[0,1],[0,1,2,3],[0,1],[2,3],[0,2],[3],[0,1]] --reconnect-on-leave
+#      2x2, [[0,1],[0,1,2,3],[0,1],[2,3],[0,2],[3],[0,1]]
 #      --num-topk 6 --num-tokens 63 --num-experts 96
 #   5. Short hybrid NVFP4 expansion: 2x2, [[0,2],[0,1,2,3]] --dtype nvfp4 (replaces test 3)
 #   6. Short hybrid FP8 expansion: 2x2, [[0,2],[0,1,2,3]] --dtype fp8 (replaces test 4)
 
-echo "==== NIXL runtime/ep tests done ===="
+echo "==== NIXL runtime ep tests done ===="
