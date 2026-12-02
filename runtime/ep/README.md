@@ -281,8 +281,9 @@ without initializing a GPU, even if a rank will become available in a later phas
 Use `--help` for workload, format and timing options.
 
 `tests/elastic/test_elastic_ep.py` accepts an inline JSON plan or a
-plan file through `--plan`. `--benchmark` times dispatch, combine and the pair.
-`--kineto` times individual kernels. `--save-output` saves per-rank results
+plan file through `--plan`. `--benchmark` reports dispatch, the gap before combine,
+combine and end-to-end latency from the same pair. `--kineto` profiles the four
+communication kernels in a pair. `--save-output` saves per-rank results
 to the selected path. Payload byte counts exclude transport overhead and are
 not per-NIC bandwidth measurements. `--dtype` selects BF16, FP8 or NVFP4
 dispatch for checked and timed pairs, with matching buffer capacity.

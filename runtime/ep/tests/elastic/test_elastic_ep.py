@@ -36,7 +36,7 @@ from nixl.runtime.ep.utils.nixl_bootstrap import NixlBootstrap
 from nixl.runtime.ep.utils.profiling import summarize_profile
 from nixl.runtime.ep.utils.refs import combine as ref_combine
 from nixl.runtime.ep.utils.refs import generate_pre_combine_data, ordered_accumulate
-from nixl.runtime.ep.utils.testing import bench, bench_kineto
+from nixl.runtime.ep.utils.testing import _prepare_benchmark, bench_kineto
 
 
 def init_test_environment(local_rank: int, world_rank: int, seed: int) -> None:
@@ -817,61 +817,65 @@ def run_perf(
     measure_events: bool = True,
     measure_kernels: bool = True,
 ) -> dict:
-    """Mean kernel and CUDA-event call/pair times, with L2 flushing and active-rank alignment before each sample.
+    """Time eager dispatch/combine pairs, flushing L2 and aligning active ranks before each sample.
     PDL kernel durations include dependency waits and can overlap; their sum is not end-to-end latency.
-    Each isolated call starts with flushed L2; the pair flushes only before dispatch, so its time need not equal their sum.
-    One `PERF` line per active rank; eager dispatch includes its CPU synchronization and output allocation.
+    CUDA events measure dispatch, the gap before combine, combine, and the full pair.
     """
     buffer = case.buffer
     pc = PairCase(case, phase_idx, phase, args)
     pc.pair()
     torch.cuda.synchronize()
 
-    def dispatch():
-        # The next isolated combine needs the handle for the slot's most recent dispatch.
-        pc.combine_args["handle"] = buffer.dispatch(**pc.dispatch_args)[3]
-
-    def combine():
-        return buffer.combine(**pc.combine_args)
-
     record = dict(tokens=pc.num_tokens, num_recv=pc.num_recv)
     fields = {}
     if measure_kernels:
-        t_d, copy_d = bench_kineto(
-            dispatch,
-            kernel_names=("dispatch_impl", "dispatch_copy_epilogue_impl"),
-            barrier=buffer.barrier,
-        )
-        t_c, red_c = bench_kineto(
-            combine,
-            kernel_names=("combine_impl", "combine_reduce_epilogue_impl"),
+        durations = bench_kineto(
+            pc.pair,
+            kernel_names=(
+                "dispatch_impl",
+                "dispatch_copy_epilogue_impl",
+                "combine_impl",
+                "combine_reduce_epilogue_impl",
+            ),
             barrier=buffer.barrier,
         )
         record["kineto"] = dict(
             zip(
                 ("dispatch_us", "copy_us", "combine_us", "reduce_us"),
-                (
-                    float(t) * 1e6 if t is not None else None
-                    for t in (t_d, copy_d, t_c, red_c)
-                ),
+                (float(t) * 1e6 if t is not None else None for t in durations),
             )
         )
         fields.update(record["kineto"])
     if measure_events:
+        for _ in range(5):
+            pc.pair()
+        samples = [
+            tuple(torch.cuda.Event(enable_timing=True) for _ in range(4))
+            for _ in range(20)
+        ]
+        for start, dispatch_end, combine_start, end in samples:
+            _prepare_benchmark(flush_l2=True, barrier=buffer.barrier)
+            start.record()
+            pc.pair(dispatch_end, combine_start)
+            end.record()
+        torch.cuda.synchronize()
+
         record["events"] = {}
-        for name, fn in (
-            ("dispatch", dispatch),
-            ("combine", combine),
-            ("pair", pc.pair),
+        for name, begin, finish in (
+            ("dispatch", 0, 1),
+            ("gap", 1, 2),
+            ("combine", 2, 3),
+            ("pair", 0, 3),
         ):
-            times = bench(
-                fn, num_warmups=5, num_tests=20, flush_l2=True, barrier=buffer.barrier
-            )
+            # Discard the first measurement for every interval, as in bench().
+            times = [
+                events[begin].elapsed_time(events[finish]) * 1e3
+                for events in samples[1:]
+            ]
             record["events"][name] = dict(
-                zip(("avg_us", "min_us", "max_us"), (float(t) * 1e6 for t in times))
+                avg_us=sum(times) / len(times), min_us=min(times), max_us=max(times)
             )
             fields[f"{name}_wall_us"] = record["events"][name]["avg_us"]
-    torch.cuda.synchronize()
     record["bytes"] = sizes = pair_bytes(case, pc, phase)
     if measure_events:
         pair = record["events"]["pair"]
@@ -909,7 +913,7 @@ def write_results(path, config, plan, ranks):
         temporary_path = os.path.join(directory, "results.json")
         with open(temporary_path, "w") as output:
             json.dump(
-                dict(schema_version=2, config=config, plan=plan, ranks=ranks),
+                dict(schema_version=3, config=config, plan=plan, ranks=ranks),
                 output,
                 indent=2,
                 allow_nan=False,
@@ -971,11 +975,15 @@ class PairCase:
         )
         self.combine_bytes_per_token = case.hidden * self.y.element_size()
 
-    def pair(self):
+    def pair(self, dispatch_end=None, combine_start=None):
         _, _, _, handle, _ = self.case.buffer.dispatch(**self.dispatch_args)
+        if dispatch_end is not None:
+            dispatch_end.record()
         self.num_recv = handle.num_recv_tokens
-        self.combine_args = dict(x=self.y[: self.num_recv], handle=handle)
-        self.case.buffer.combine(**self.combine_args)
+        x = self.y[: self.num_recv]
+        if combine_start is not None:
+            combine_start.record()
+        self.case.buffer.combine(x=x, handle=handle)
 
 
 def capture(forward, barrier=dist.barrier, do_capture=True):
@@ -1457,7 +1465,7 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--benchmark",
         action="store_true",
-        help="CUDA-event call/pair timings in every phase (off by default)",
+        help="time dispatch, the gap before combine, combine, and the full pair with CUDA events in every phase",
     )
     parser.add_argument(
         "--kineto",
