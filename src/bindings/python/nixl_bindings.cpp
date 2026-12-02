@@ -31,9 +31,14 @@
 #include "nixl_monitor_impl.h"
 #include "gpu/device_types.cuh"
 #include "monitors.h"
+#include "transfer_bindings.h"
 #include "serdes/serdes.h"
 
 namespace py = pybind11;
+
+using nixlPython::indices_to_span;
+using nixlPython::make_opt_args;
+using nixlPython::to_stride_dlist;
 
 typedef std::map<std::string, std::vector<py::bytes>> nixl_py_notifs_t;
 
@@ -176,34 +181,6 @@ waitForNotifications(nixl::python::NotificationInbox &inbox, int timeout_ms) {
     }
 }
 
-// Builds a compressed (strided) descriptor list from an Nx5 numpy array, where each row is a run
-// of `count` blocks of `len` bytes with consecutive block starts spaced `stride` bytes apart:
-// (addr, len, dev_id, stride, count). A dense run has stride == len.
-nixl_stride_dlist_t
-to_stride_dlist(nixl_mem_t mem, const py::array &descs) {
-    static_assert(sizeof(nixlStrideDesc) == 5 * sizeof(uint64_t), "nixlStrideDesc size mismatch");
-
-    if (descs.ndim() != 2 || descs.shape(1) != 5) {
-        throw std::invalid_argument("descs must be a Nx5 numpy array");
-    }
-    if (!py::dtype::of<uint64_t>().equal(descs.dtype()) &&
-        !py::dtype::of<int64_t>().equal(descs.dtype())) {
-        throw std::invalid_argument("descs must be a Nx5 numpy array of uint64 or int64");
-    }
-    if (!(descs.flags() & py::array::c_style)) {
-        throw std::invalid_argument("descs must be a C-contiguous numpy array");
-    }
-
-    size_t n = descs.shape(0);
-    nixl_stride_dlist_t new_list(mem, n);
-    if (n > 0) {
-        // The Nx5 array matches the nixlStrideDesc layout so we can simply memcpy
-        std::memcpy(&new_list[0], descs.data(), descs.size() * sizeof(uint64_t));
-    }
-
-    return new_list;
-}
-
 // Resolves a Python index into a descriptor list. Negative indices count from the end, and an
 // index outside the list raises IndexError, which is also what stops Python's iteration over it.
 template<typename dlistT>
@@ -217,15 +194,6 @@ checkedIndex(const dlistT &list, py::ssize_t i) {
         throw py::index_error("descriptor list index out of range");
     }
     return static_cast<size_t>(i);
-}
-
-nixl_opt_args_t
-make_opt_args(const std::vector<uintptr_t> &backends) {
-    nixl_opt_args_t extra_params;
-    for (uintptr_t backend : backends) {
-        extra_params.backends.push_back(reinterpret_cast<nixlBackendH *>(backend));
-    }
-    return extra_params;
 }
 
 template<typename DlistT>
@@ -944,31 +912,6 @@ PYBIND11_MODULE(_bindings, m) {
                 std::vector<int> local_indices_vec;
                 std::vector<int> remote_indices_vec;
 
-                auto indices_to_span = [](const py::object &indices,
-                                          std::vector<int> &backing) -> std::span<const int> {
-                    if (py::isinstance<py::array>(indices)) {
-                        const auto indices_array = indices.cast<py::array>();
-                        if (indices_array.ndim() != 1)
-                            throw std::invalid_argument("indices numpy array must be 1D");
-
-                        if (py::dtype::of<int>().equal(indices_array.dtype()) &&
-                            (indices_array.flags() & py::array::c_style)) {
-                            return std::span<const int>(
-                                static_cast<const int *>(indices_array.data()),
-                                static_cast<size_t>(indices_array.size()));
-                        }
-
-                        // TODO: compatibility with previous version, to be removed
-                        using int_array_t =
-                            py::array_t<int, py::array::c_style | py::array::forcecast>;
-                        const auto converted = indices.cast<int_array_t>();
-                        backing.assign(converted.data(), converted.data() + converted.size());
-                        return std::span<const int>(backing);
-                    }
-                    backing = indices.cast<std::vector<int>>();
-                    return std::span<const int>(backing);
-                };
-
                 const auto local_span = indices_to_span(local_indices, local_indices_vec);
                 const auto remote_span = indices_to_span(remote_indices, remote_indices_vec);
 
@@ -1111,7 +1054,7 @@ PYBIND11_MODULE(_bindings, m) {
         .def(
             "getXferTelemetry",
             [](nixlAgent &agent, uintptr_t reqh) -> nixl_xfer_telem_t {
-                nixl_xfer_telem_t telemetry;
+                nixl_xfer_telem_t telemetry{};
                 nixl_status_t ret = agent.getXferTelemetry((nixlXferReqH *)reqh, telemetry);
                 throw_nixl_exception(ret);
                 return telemetry;
@@ -1416,4 +1359,9 @@ PYBIND11_MODULE(_bindings, m) {
             },
             py::arg("timeout_ms") = -1,
             py::call_guard<py::gil_scoped_release>());
+
+#ifdef HAVE_NIXL_OPERATIONS
+    auto operations = m.def_submodule("_operations_bindings");
+    nixlPython::bindOperations(operations);
+#endif
 }

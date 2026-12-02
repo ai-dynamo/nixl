@@ -19,11 +19,21 @@ nixl_dep = declare_dependency(link_with: nixl_lib, include_directories: nixl_inc
 
 py = import('python').find_installation('python3', pure: false)
 
+python_binding_sources = ['nixl_bindings.cpp']
+python_binding_deps = [nixl_dep, serdes_interface, pybind_dep]
+python_binding_args = []
+if get_option('build_nixl_operations')
+    python_binding_sources += nixl_operations_binding_sources
+    python_binding_deps += nixl_operations_dep
+    python_binding_args += '-DHAVE_NIXL_OPERATIONS'
+endif
+
 py.extension_module('_bindings',
-           'nixl_bindings.cpp',
+           python_binding_sources,
+           cpp_args: python_binding_args,
            subdir: (cuda_wheel_dir),
-           dependencies: [nixl_dep, serdes_interface, pybind_dep],
-           include_directories: [nixl_inc_dirs, nixl_device_inc_dirs, utils_inc_dirs],
+           dependencies: python_binding_deps,
+           include_directories: [nixl_inc_dirs, nixl_device_inc_dirs, utils_inc_dirs, include_directories('.')],
            install: true)
 
 py.extension_module('_utils',
