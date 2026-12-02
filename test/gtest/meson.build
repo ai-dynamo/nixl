@@ -181,6 +181,10 @@ if get_option('build_nixl_operations') and ucx_dep.found() and is_variable('ucx_
         cpp_flags += '-DHAVE_NVCOMP_OPERATIONS_TEST'
         operations_test_plugins += nvcomp_backend_lib
     endif
+    if is_variable('posix_backend_lib')
+        cpp_flags += '-DHAVE_POSIX_OPERATIONS_TEST'
+        operations_test_plugins += posix_backend_lib
+    endif
 endif
 
 test_exe = executable('gtest',

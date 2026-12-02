@@ -23,6 +23,7 @@ nixl_operations_utils_inc = include_directories('src/utils')
 nixl_operations_lib = library('nixl_operations',
     'src/core/nixl_operations_agent.cpp',
     'src/core/symmetric_runtime.cpp',
+    'src/core/storage_runtime.cpp',
     'src/utils/codec_options.cpp',
     include_directories: [nixl_operations_inc, nixl_operations_utils_inc, utils_inc_dirs],
     dependencies: [nixl_dep, nixl_infra, nixl_common_dep, serdes_interface, cuda_dep, thread_dep],
@@ -40,6 +41,7 @@ nixl_operations_test_sources = files(
     'test/gtest/operations_agent.cpp',
     'test/gtest/operations_peer_fixture.cpp',
     'test/gtest/operations_read.cpp',
+    'test/gtest/operations_storage.cpp',
     'test/gtest/operations_write.cpp',
 )
 nixl_operations_test_codec_source = files('test/gtest/mocks/mock_codec.cpp')
