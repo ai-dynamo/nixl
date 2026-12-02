@@ -35,7 +35,11 @@ class Tracer;
 class nixlTracePluginHandle : public nixlPluginHandle {
 public:
     nixlTracePluginHandle(void *handle, nixlTracePlugin *plugin);
-    ~nixlTracePluginHandle();
+    ~nixlTracePluginHandle() override;
+
+    nixlTracePluginHandle(const nixlTracePluginHandle &) = delete;
+    nixlTracePluginHandle &
+    operator=(const nixlTracePluginHandle &) = delete;
 
     std::unique_ptr<nixl::trace::TraceBackend>
     createBackend(const nixlTraceBackendInitParams &init_params) const;
@@ -51,7 +55,11 @@ private:
 class nixlTraceCorePluginHandle : public nixlPluginHandle {
 public:
     nixlTraceCorePluginHandle(void *handle, nixlTraceCorePlugin *plugin);
-    ~nixlTraceCorePluginHandle();
+    ~nixlTraceCorePluginHandle() override;
+
+    nixlTraceCorePluginHandle(const nixlTraceCorePluginHandle &) = delete;
+    nixlTraceCorePluginHandle &
+    operator=(const nixlTraceCorePluginHandle &) = delete;
 
     std::unique_ptr<nixl::trace::Tracer>
     createTracer(nixlTraceCoreConfig config) const;

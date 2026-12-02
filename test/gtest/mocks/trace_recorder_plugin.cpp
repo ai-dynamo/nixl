@@ -214,7 +214,7 @@ private:
 extern "C" NIXL_TRACE_PLUGIN_EXPORT nixlTracePlugin *
 nixl_trace_plugin_init() {
     return nixlTracePluginCreator<recordingBackend>::create(
-        nixl_trace_plugin_api_version::V2, "recorder", "0.1.0");
+        nixl_trace_plugin_api_version::V3, "recorder", "0.1.0");
 }
 
 extern "C" NIXL_TRACE_PLUGIN_EXPORT void

@@ -83,9 +83,7 @@ namespace {
         if (size_ == maxPooledSpans) {
             return false;
         }
-        auto *const span = static_cast<FreeSpan *>(memory);
-        span->next = head_;
-        head_ = span;
+        head_ = ::new (memory) FreeSpan{head_};
         ++size_;
         return true;
     }

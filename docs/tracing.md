@@ -390,9 +390,10 @@ calls that carry tracing it opens a `nixl::trace::Scope`, which makes the call's
 identity current on that thread, and a backend reads it from its sink:
 
 - The sink's `currentIdentity()` returns the identity of the call only while a
-  sampled `prepXfer` or `postXfer`, or a `genNotif` given a context, runs on the calling
-  thread, so a backend that needs it later, at completion or on another thread, copies
-  it during the call.
+  sampled `prepXfer` or `postXfer`, a sampled request's `releaseXferReq` (its `checkXfer`
+  and `releaseReqH`), or a `genNotif` given a context, runs on the calling thread, so a
+  backend that needs it later, at completion or on another thread, copies it during the
+  call.
 - Outside those calls or on any other thread it returns null. Reading it at the wrong
   time is not an error, so a mistake shows only as a call that is not traced.
 - The current identity lives with the tracer, and the notification's trace tags also
@@ -465,8 +466,9 @@ to the same per-metric filter as every other metric (see
 [telemetry](telemetry.md)).
 
 A backend also sees the trace identity of the request it is executing, from its
-sink's `currentIdentity()` while `prepXfer` and `postXfer` run (see "Where a
-backend's trace state comes from"): the agent opens a `nixl::trace::Scope` around both
+sink's `currentIdentity()` while `prepXfer` and `postXfer` run, and while a sampled
+request's `releaseXferReq` calls `checkXfer` and `releaseReqH` (see "Where a
+backend's trace state comes from"): the agent opens a `nixl::trace::Scope` around each
 when the request or post is sampled, and the pointer is null outside one, as for an
 unsampled one, in `prepMemView`, which has no request, or when an engine is called
 directly. It is one internal
@@ -560,9 +562,9 @@ never fails a transfer over it. A sampled
 request on a backend that supports remote transfers but not trace contexts runs
 as usual, its trace just does not reach the remote agent, and core logs a
 warning once per backend in each agent; backends without remote transfers are
-not reported. Likewise, if generating a request's context fails, the request
-runs with the zeroed context, and if a later `postXferReq` call cannot draw its
-span id, it keeps the request's span id; each agent logs its first such failure
+not reported. Likewise, if drawing a request's identity fails, the request
+records nothing, and if a later `postXferReq` call cannot draw its span id, that
+post records nothing and carries no context; each agent logs its first such failure
 as an error.
 
 ## Profiling with NVTX / Nsight Systems

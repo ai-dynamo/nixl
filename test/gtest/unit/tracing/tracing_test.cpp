@@ -459,6 +459,23 @@ zeroSpanIdOnceRandomBytes(std::span<std::uint8_t> bytes) {
     }
 }
 
+std::uint8_t next_random_byte = 0;
+
+void
+nextByteRandomBytes(std::span<std::uint8_t> bytes) {
+    std::ranges::fill(bytes, ++next_random_byte);
+}
+
+int draws_before_failure = 0;
+
+void
+failAfterDrawsRandomBytes(std::span<std::uint8_t> bytes) {
+    if (draws_before_failure-- <= 0) {
+        failRandomBytes(bytes);
+    }
+    std::ranges::fill(bytes, 0x5b);
+}
+
 [[nodiscard]] std::unique_ptr<nixl::trace::CompositeTracer>
 makeMockTracer(CallLog &a,
                CallLog &b,
@@ -1743,20 +1760,23 @@ TEST(Tracing, UnparsableParentIsIgnoredAndLoggedOncePerTracer) {
 
 TEST(Tracing, TraceableDrawsEachPostASpanIdUnderItsRequest) {
     CallLog a, b;
-    const auto tracer = makeMockTracer(a, b, 1.0, zeroFirstRandomBytes);
-    zero_draws_left = 0;
+    const auto tracer = makeMockTracer(a, b, 1.0, nextByteRandomBytes);
+    next_random_byte = 0x50;
     const auto sampled = testContext(0x31, 0x03);
     const auto unsampled = testContext(0x32, 0x02);
     nixl::trace::Traceable sampled_trace{tracer.get(), {sampled, nixl::trace::RequestId{0x31}}};
     nixl::trace::Traceable unsampled_trace{tracer.get(), {unsampled, nixl::trace::RequestId{0x32}}};
-    auto drawn = sampled;
-    drawn.spanId->fill(0x5a);
-    drawn.parentSpanId = sampled.spanId;
+    auto first = sampled;
+    first.spanId->fill(0x51);
+    first.parentSpanId = sampled.spanId;
+    auto second = first;
+    second.spanId->fill(0x52);
 
-    EXPECT_EQ(sampled_trace.post().context, drawn);
+    EXPECT_EQ(sampled_trace.post().context, first);
     EXPECT_EQ(unsampled_trace.post().context, unsampled);
-    EXPECT_EQ(sampled_trace.post().context, drawn);
+    EXPECT_EQ(sampled_trace.post().context, second);
     EXPECT_EQ(unsampled_trace.post().context, unsampled);
+    EXPECT_EQ(sampled_trace.postIdentity().context, second);
 }
 
 TEST(Tracing, TraceablePostTakesTheNextExecution) {
@@ -1772,6 +1792,40 @@ TEST(Tracing, TraceablePostTakesTheNextExecution) {
 
     EXPECT_EQ(traced.postIdentity().execution, 2u);
     EXPECT_EQ(untraced.postIdentity().execution, 0u);
+}
+
+TEST(Tracing, UnsampledRequestsPostThatCannotDrawItsSpanIdTakesNoExecution) {
+    gtest::LogMessageCounter failures("could not generate a trace context");
+    CallLog a, b;
+    const auto tracer = makeMockTracer(a, b, 0.0, failAfterDrawsRandomBytes);
+    const nixl_blob_t parent = nixl::trace::formatTraceparent(testContext(0x35, 0x03));
+    nixl::trace::Traceable traced{tracer.get(), {}};
+
+    draws_before_failure = 1;
+    EXPECT_EQ(traced.post(parent).execution, 1u);
+    EXPECT_FALSE(traced.post(parent).context.sampled());
+    EXPECT_EQ(traced.postIdentity().execution, 1u);
+    draws_before_failure = 1;
+    EXPECT_EQ(traced.post(parent).execution, 2u);
+    EXPECT_EQ(failures.count(), 1u);
+}
+
+TEST(Tracing, TraceInfoFindsNothingForAPostThatCannotDrawItsSpanId) {
+    gtest::LogMessageCounter failures("could not generate a trace context");
+    CallLog a, b;
+    const auto tracer = makeMockTracer(a, b, 1.0, failRandomBytes);
+    nixl::trace::Traceable traced{tracer.get(),
+                                  {testContext(0x36, 0x03), nixl::trace::RequestId{0x36}}};
+    nixl_xfer_trace_info_t info{};
+    EXPECT_EQ(nixl::trace::traceInfo(traced, info), NIXL_SUCCESS);
+
+    EXPECT_FALSE(traced.post().context.sampled());
+    nixl_xfer_trace_info_t after{7, 8, "untouched"};
+    EXPECT_EQ(nixl::trace::traceInfo(traced, after), NIXL_ERR_NOT_FOUND);
+    EXPECT_EQ(after.requestId, 7u);
+    EXPECT_EQ(after.execution, 8u);
+    EXPECT_EQ(after.traceparent, "untouched");
+    EXPECT_EQ(failures.count(), 1u);
 }
 
 TEST(Tracing, TraceablePostIdentityIsItsLatestPosts) {

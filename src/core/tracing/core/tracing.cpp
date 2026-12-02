@@ -251,7 +251,9 @@ Traceable::advancePost(const nixl_blob_t &parent, const nixl_blob_t &baggage) {
         const TraceContext &under = supplied ? *supplied : requestContext_;
         postIdentity_.context = under.sampled() ? generatePostContext(under, tracer_) : under;
     }
-    ++postIdentity_.execution;
+    if (requestContext_.sampled() || postIdentity_.context.sampled()) {
+        ++postIdentity_.execution;
+    }
     if (postIdentity_.context.sampled()) {
         const std::string_view own = parseBaggage(tracer_, baggage);
         postBaggage_.assign(own.empty() ? std::string_view{requestBaggage_} : own);
@@ -296,7 +298,7 @@ detail::suppliedIdentity(const Tracer *tracer, const nixl_blob_t &parent) {
 nixl_status_t
 traceInfo(const Traceable &traceable, nixl_xfer_trace_info_t &info) {
     const TraceIdentity identity = traceable.postIdentity();
-    if ((*identity.requestId == 0) || !identity.context.valid() ||
+    if ((*identity.requestId == 0) || !identity.context.valid() || !identity.context.sampled() ||
         (traceable.tracer() == nullptr)) {
         return NIXL_ERR_NOT_FOUND;
     }

@@ -19,7 +19,7 @@
 extern "C" NIXL_TRACE_PLUGIN_EXPORT nixlTracePlugin *
 nixl_trace_plugin_init() {
     static nixlTracePlugin plugin(
-        nixl_trace_plugin_api_version::V1, "mock_stale", "0.0.1", nullptr);
+        nixl_trace_plugin_api_version::V2, "mock_stale", "0.0.1", nullptr);
     return &plugin;
 }
 
