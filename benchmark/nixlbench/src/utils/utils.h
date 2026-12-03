@@ -111,6 +111,7 @@
 #define XFERBENCH_BACKEND_AZURE_BLOB "AZURE_BLOB"
 #define XFERBENCH_BACKEND_INFINIA "INFINIA"
 #define XFERBENCH_BACKEND_DOCA_MEMOS "DOCA_MEMOS"
+#define XFERBENCH_BACKEND_DAOS "DAOS"
 
 // POSIX API types
 #define XFERBENCH_POSIX_API_AIO "AIO"
@@ -189,6 +190,7 @@ public:
     static size_t max_block_size;
     static size_t start_batch_size;
     static size_t max_batch_size;
+    static int batch_repeat;
     static int num_iter;
     static int large_blk_iter_ftr;
     static int warmup_iter;
@@ -197,6 +199,7 @@ public:
     static size_t progress_threads;
     static std::string device_list;
     static std::string etcd_endpoints;
+    static int etcd_barrier_poll_ms;
     static std::string asio_address; // IPv4
     static uint16_t asio_port;
     static std::string randomize_location_mode;
@@ -243,6 +246,19 @@ public:
     static std::string azure_blob_account_url;
     static std::string azure_blob_container_name;
     static std::string azure_blob_connection_string;
+    static std::string daos_pool;
+    static std::string daos_container;
+    static std::string daos_system;
+    static std::string daos_mount_path;
+    static std::string daos_object_class;
+    static std::string daos_object_class_hint;
+    static std::string daos_progress_cpu_affinity;
+    static uint64_t daos_chunk_size;
+    static uint64_t daos_oclass_id;
+    static uint64_t daos_num_event_queues;
+    static uint64_t daos_max_inflight_per_queue;
+    static uint64_t daos_submission_batch_size;
+    static uint64_t daos_completion_batch_size;
     static int hf3fs_iopool_size;
     static std::string gusli_client_name;
     static int gusli_max_simultaneous_requests;
@@ -450,6 +466,12 @@ public:
     getObjS3(const std::string &name);
     static bool
     rmObjS3(const std::string &name);
+    static bool
+    putObjDaos(size_t buffer_size, const std::string &name);
+    static bool
+    getObjDaos(const std::string &name);
+    static bool
+    rmObjDaos(const std::string &name);
 
     static bool
     checkConsistency(std::vector<std::vector<xferBenchIOV>> &desc_lists);
