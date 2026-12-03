@@ -123,18 +123,21 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, 4>();
     constexpr int kChunkVec = kUnrollFactor * 32;
     constexpr int kSmallChunkVec = 32, kNumMaxSmallBatchTokens = 16;
-    const bool use_chunking = is_direct and num_combined_tokens < 1024;
-    const bool is_small_batch = use_chunking and num_combined_tokens <= kNumMaxSmallBatchTokens;
+    constexpr int kNumChunks = kHiddenVec / kChunkVec;
+    const int hybrid_warps_per_token = not is_direct and num_combined_tokens > 0 and num_combined_tokens <= kNumWarps * kNumSMs / 2 ?
+        min(kNumChunks, kNumWarps * kNumSMs / num_combined_tokens) : 1;
+    const bool use_chunking = is_direct ? num_combined_tokens < 1024 : hybrid_warps_per_token > 1;
+    const bool is_small_batch = is_direct and use_chunking and num_combined_tokens <= kNumMaxSmallBatchTokens;
     const int chunk_vec = is_small_batch ? kSmallChunkVec : kChunkVec;
-    // Small direct batches assign disjoint hidden slices to warps; otherwise each warp owns a row.
-    const int num_items_per_token = use_chunking ? kHiddenVec / chunk_vec : 1;
+    const int num_items_per_token = is_direct ? (use_chunking ? kHiddenVec / chunk_vec : 1) : hybrid_warps_per_token;
     const int num_work_items = num_combined_tokens * num_items_per_token;
 
     // These indices are immutable inputs; receive payload and bias loads stay after the main-kernel wait.
+    const int first_token_idx = global_warp_idx / num_items_per_token;
     int cached_token_idx = -1;
     TokenIndices token_indices = {-1, 0u};
     if ((use_chunking or not is_direct) and global_warp_idx < num_work_items) {
-        cached_token_idx = global_warp_idx / num_items_per_token;
+        cached_token_idx = first_token_idx;
         token_indices = preprocess_token(cached_token_idx);
     }
 
@@ -142,7 +145,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     cudaGridDependencySynchronize();
     EP_PROFILE_STAMP(profile_workspace, CombineReduceReady);
 
-    const auto finish_token = [&](const int token_idx, const int chunk_idx, const TokenIndices& indices) {
+    const auto finish_token = [&](const int token_idx, const int chunk_idx, const TokenIndices& indices, const int num_chunks = 1) {
         const int stored_dst_rank_idx = indices.stored_dst_rank_idx;
         const auto reduce_valid_mask = indices.reduce_valid_mask;
 
@@ -156,7 +159,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
                     return use_rank_layout ? ptx::exchange(stored_dst_rank_idx, idx) : idx;
                 }
             );
-            const auto reduce_chunk = [&]<int kChunkHiddenVec, int kChunkUnroll, bool kBatchRowLoads = false>(int vec_offset) {
+            const auto reduce_chunk = [&]<int kChunkHiddenVec, int kChunkUnroll, bool kBatchRowLoads = false>(int vec_offset, bool wait_for_staging = true) {
                 combine_reduce<kChunkHiddenVec, kChunkUnroll, kNumTokensInLayout, kBatchRowLoads>(
                     lane_idx, topk_slot_idx, static_cast<combine_vec_t*>(tma_buffer.get_base_ptr()) + vec_offset,
                     [=](int slot_idx) {
@@ -164,8 +167,10 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
                             comm_buffer.get_rank_buffer(slot_idx).get_token_buffer(token_idx).get_base_ptr()) + vec_offset;
                     },
                     [=]() {
-                        ptx::tma_store_wait();
-                        __syncwarp();
+                        if (wait_for_staging) {
+                            ptx::tma_store_wait();
+                            __syncwarp();
+                        }
                     },
                     bias_0 == nullptr ? nullptr :
                         static_cast<combine_vec_t*>(bias_0_buffer.get_token_buffer(token_idx).get_base_ptr()) + vec_offset,
@@ -176,8 +181,11 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
                 reduce_chunk.template operator()<kHiddenVec, kUnrollFactor>(0);
             else if (is_small_batch)
                 reduce_chunk.template operator()<kSmallChunkVec, 1, true>(chunk_idx * kSmallChunkVec);
-            else
-                reduce_chunk.template operator()<kChunkVec, kUnrollFactor>(chunk_idx * kChunkVec);
+            else {
+                #pragma unroll 1
+                for (int i = 0; i < num_chunks; ++ i)
+                    reduce_chunk.template operator()<kChunkVec, kUnrollFactor>((chunk_idx + i) * kChunkVec, i == 0);
+            }
         };
         switch (num_tokens_in_layout) {
             case 1: reduce_with.template operator()<1>(); break;
@@ -191,7 +199,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
         // Issue TMA copy
         if (ptx::elect_one_sync()) {
             const int byte_offset = chunk_idx * chunk_vec * sizeof(combine_vec_t);
-            const int num_bytes = use_chunking ? chunk_vec * sizeof(combine_vec_t) : kNumHiddenBytes;
+            const int num_bytes = use_chunking ? num_chunks * chunk_vec * sizeof(combine_vec_t) : kNumHiddenBytes;
             ptx::tma_store_1d(math::advance_ptr<int8_t>(output_buffer.get_token_buffer(token_idx).get_base_ptr(), byte_offset),
                               math::advance_ptr<int8_t>(tma_buffer.get_base_ptr(), byte_offset), num_bytes);
             ptx::tma_store_commit();
@@ -213,17 +221,54 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
         return;
     }
 
-    // Split each logical forwarding channel's tokens among its epilogue warps.
-    // The first token remains global_warp_idx; subsequent tokens stay on the same NIXL channel.
-    const int fw_logical_channel = global_warp_idx % num_channels;
-    const int warps_per_fw_channel = 1 + (kNumWarps * kNumSMs - 1 - fw_logical_channel) / num_channels;
-    const int token_stride = warps_per_fw_channel * num_channels;
+    // Every worker for a token polls the channel used by that token's forwarder.
+    const int fw_logical_channel = first_token_idx % num_channels;
     const auto ctx = nixl::load_context(topo.transport);
     const int rx_nixl_channel = comm::get_nixl_channel_idx(
         fw_logical_channel % kNumLaunchSMs, fw_logical_channel / kNumLaunchSMs,
         kNumLaunchSMs, ctx.num_channels);
     const nixl::NIXLTransport completion_transport(ctx, rx_nixl_channel);
     const int peer_id = topo.is_scaleout_active(lane_idx) ? topology::scaleout_peer<kNumMaxScaleupRanks>(topo, lane_idx) : -1;
+
+    if (hybrid_warps_per_token > 1) {
+        if (global_warp_idx < num_work_items) {
+            const int worker = global_warp_idx % hybrid_warps_per_token;
+            const unsigned domains = ptx::reduce_or(token_indices.stored_dst_rank_idx >= 0 ?
+                                                    1u << token_indices.stored_dst_rank_idx : 0u);
+            const unsigned remote_domains = domains & ~(1u << topo.scaleout_rank_idx);
+            const bool reads_peer = (remote_domains & (1u << lane_idx)) != 0;
+            if (remote_domains != 0) {
+                uint64_t ci = 0;
+                if (reads_peer) {
+                    const auto& usage = topo.completion_usage[peer_id * ctx.num_channels + rx_nixl_channel];
+                    ci = usage.dispatch_start_ci + usage.dispatch_consumed;
+                }
+                bool waiting = reads_peer;
+                comm::timeout_while<kNumTimeoutCycles>([&](bool is_last_check) {
+                    uint32_t immediate;
+                    if (waiting and completion_transport.poll_signal(peer_id, ci, immediate))
+                        waiting = immediate != static_cast<uint32_t>(first_token_idx);
+                    const bool ready = __all_sync(0xffffffffu, not waiting);
+                    if (is_last_check and not ready and lane_idx == 0)
+                        printf("NIXL EP V2 combine CQ timeout, token: %d, warp: %d\n", first_token_idx, global_warp_idx);
+                    return ready;
+                });
+                __syncwarp();
+            }
+            const int chunk_begin = worker * kNumChunks / hybrid_warps_per_token;
+            const int chunk_end = (worker + 1) * kNumChunks / hybrid_warps_per_token;
+            finish_token(first_token_idx, chunk_begin, token_indices, chunk_end - chunk_begin);
+            // Each worker reads the same notification, so only one counts it for this peer.
+            if (worker == 0 and reads_peer)
+                atomicAdd(&topo.completion_usage[peer_id * ctx.num_channels + rx_nixl_channel].combined_consumed, 1ull);
+        }
+        EP_PROFILE_STAMP(profile_workspace, CombineReduceSubmitted);
+        ptx::tma_store_wait();
+        return;
+    }
+
+    const int warps_per_fw_channel = 1 + (kNumWarps * kNumSMs - 1 - fw_logical_channel) / num_channels;
+    const int token_stride = warps_per_fw_channel * num_channels;
 
     // Lane d polls one CQ for domain d, with its own cursor and consumed-completion count.
     uint64_t local_ci_per_peer = 0;
