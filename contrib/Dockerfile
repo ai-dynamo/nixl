@@ -200,11 +200,28 @@ RUN apt-get update -y && \
     libhwloc-dev \
     pkg-config \
     wget \
+    xz-utils \
     git \
     # aws-sdk-cpp dependencies
     libcurl4-openssl-dev libssl-dev uuid-dev zlib1g-dev \
     # azure-sdk-for-cpp dependencies
     libxml2-dev
+
+# CUDA 13 nvCOMP developer files, pinned to NVIDIA's redistrib manifest.
+ENV NVCOMP_HOME=/opt/nvcomp
+RUN set -eu; \
+    case "$ARCH" in \
+        x86_64) nvcomp_arch=linux-x86_64; sha256=fc46eb005b1ad4d9ff6ee5b7c5b1892021adbe1b8db0ed12e9ded0df102e3611 ;; \
+        aarch64|arm64) nvcomp_arch=linux-sbsa; sha256=4ec203f46630a0333b02b54ef81da1d3904542acd06ce78bb832f2c2ee7c24d1 ;; \
+        *) echo "Unsupported nvCOMP architecture: $ARCH" >&2; exit 1 ;; \
+    esac; \
+    archive="$(mktemp)"; \
+    wget -q ${WGET_RETRY_OPTS} -O "$archive" \
+        "https://developer.download.nvidia.com/compute/nvcomp/redist/nvcomp/$nvcomp_arch/nvcomp-$nvcomp_arch-6.0.0.12_cuda13-archive.tar.xz"; \
+    printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c -; \
+    mkdir -p "$NVCOMP_HOME"; \
+    tar -xJf "$archive" --strip-components=1 -C "$NVCOMP_HOME"; \
+    rm -f "$archive"
 
 # Add DOCA repo + upgrade always so the RDMA reinstall below resolves MLNX/DOCA versions.
 # Skip only the DOCA SDK install when the base image already ships it.
@@ -549,7 +566,8 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     if [ -n "$WQS_SDK_DIR" ]; then \
         WQS_FLAGS="-Dwqs_inc_path=/opt/wqs/include -Dwqs_lib_path=/opt/wqs/lib"; \
     fi && \
-    meson setup -Ducx_path=$UCX_PREFIX -Dlibfabric_path=$LIBFABRIC_INSTALL_PATH -Dbuild_nixl_ep="$BUILD_NIXL_EP" \
+    meson setup -Ducx_path=$UCX_PREFIX -Dlibfabric_path=$LIBFABRIC_INSTALL_PATH -Dnvcomp_path="$NVCOMP_HOME" \
+        -Dbuild_nixl_ep="$BUILD_NIXL_EP" \
         -Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" $GPUNETIO_DEVICE_API_FLAG $WQS_FLAGS build/ --prefix=$NIXL_PREFIX --buildtype=$BUILD_TYPE && \
     cd build && \
     ninja -j${NPROC:-$(nproc)} && \
@@ -569,6 +587,12 @@ RUN set -e; \
         echo "cuObject: libplugin_OBJ.so links libcuobjclient"; \
     fi
 
+# Require the dynamically linked NVCOMP plugin in the native installation.
+RUN set -e; \
+    plugin="$(find "$NIXL_PREFIX" -name libplugin_NVCOMP.so -print -quit)"; \
+    test -n "$plugin" || { echo "ERROR: libplugin_NVCOMP.so not found" >&2; exit 1; }; \
+    LC_ALL=C readelf -d "$plugin" | grep -F 'Shared library: [libnvcomp.so.6]'
+
 RUN echo "$NIXL_PREFIX/lib/$ARCH-linux-gnu" > /etc/ld.so.conf.d/nixl.conf && \
     echo "$NIXL_PLUGIN_DIR" >> /etc/ld.so.conf.d/nixl.conf && \
     ldconfig
@@ -584,5 +608,6 @@ RUN cd src/bindings/rust && cargo build --release --locked
 # Redistributable wheels are produced by the wheel CI pipelines, not here.
 RUN ./contrib/tomlutil.py --wheel-name nixl-cu13 --build-nixl-ep-runtime "$BUILD_NIXL_EP_RUNTIME" pyproject.toml && \
     uv pip install --system --no-build-isolation -Csetup-args=-Dbuild_nixl_ep="$BUILD_NIXL_EP" \
-        -Csetup-args=-Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" . && \
+        -Csetup-args=-Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" \
+        -Csetup-args=-Dnvcomp_path="$NVCOMP_HOME" . && \
     uv pip install --system build/src/bindings/python/nixl-meta/nixl-*.whl
