@@ -48,7 +48,7 @@ get_ucx_backend_common_options() {
     nixl_b_params_t params = {{"ucx_devices", ""}, {"num_workers", "1"}};
 
     params.emplace(nixl_ucx_err_handling_param_name,
-                   ucx_err_mode_to_string(ucx_err_mode_default()));
+                   ucx_err_mode_to_string(ucx_err_mode()));
     params.emplace(nixl_ucx_vram_memtype_hint_param_name,
                    ucx_vram_memtype_hint_to_string(nixl_ucx_vram_memtype_hint_t::AUTO));
     return params;
@@ -126,7 +126,7 @@ ucx_err_mode_from_string(std::string_view s) {
 }
 
 [[nodiscard]] ucp_err_handling_mode_t
-ucx_err_mode_default() {
+ucx_err_mode(ucp_err_handling_mode_t mode) {
     const auto name =
         nixl::config::getValueOptional<std::string>("NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE");
     if (name) {
@@ -137,7 +137,7 @@ ucx_err_mode_default() {
             NIXL_ERROR << "Ignoring NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE: " << e.what();
         }
     }
-    return nixl_ucx_default_err_handling_mode;
+    return mode;
 }
 
 [[nodiscard]] std::string_view
