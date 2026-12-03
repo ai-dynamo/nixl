@@ -21,13 +21,19 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "backend/backend_engine.h"
+#include "kvtc_layout.h"
 
-struct kvtcBufferPair {
+// One descriptor pair: a plain chunk and its packed slot. With base_addr the slot starts with
+// the header and the segments' blobs follow it; without, the blobs start the slot.
+struct kvtcChunk {
     std::byte *plain;
     std::byte *packed;
+    nixl::kvtc::chunkLayout layout;
+    std::optional<nixl::kvtc::chunkHeader> header;
 };
 
 class kvtcCodecRequest : public nixlBackendReqH {
@@ -46,8 +52,9 @@ public:
     virtual bool
     isCompression() const noexcept = 0;
 
+    // Bytes written to the packed slots: headers plus blobs.
     virtual size_t
-    blockCount() const noexcept = 0;
+    wireBytes() const noexcept = 0;
 };
 
 class kvtcCodec {
@@ -60,11 +67,8 @@ public:
     virtual uint64_t
     deviceId() const noexcept = 0;
 
-    virtual size_t
-    decodedBlockBytes() const noexcept = 0;
-
-    virtual size_t
-    compressedBlockBytes() const noexcept = 0;
+    virtual const nixl::kvtc::layoutGeometry &
+    geometry() const noexcept = 0;
 
     virtual size_t
     bufferAlignment() const noexcept = 0;
@@ -76,7 +80,7 @@ public:
     runtimeParams() const = 0;
 
     virtual std::unique_ptr<kvtcCodecRequest>
-    prepare(bool compress, uint32_t offset, std::vector<kvtcBufferPair> blocks) const = 0;
+    prepare(bool compress, std::vector<kvtcChunk> chunks) const = 0;
 };
 
 #endif

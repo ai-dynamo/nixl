@@ -20,7 +20,6 @@
 
 #include <charconv>
 #include <cstdint>
-#include <limits>
 #include <new>
 #include <optional>
 #include <string>
@@ -34,35 +33,55 @@
 namespace {
 
 constexpr char offset_key[] = "batch_seq_offset";
+constexpr char base_key[] = "base_addr";
 constexpr char supported_ops_key[] = "supported_ops";
 constexpr char supported_ops[] = "compress_lossy,decompress_lossy";
 
-// Transfer-time parameter: optional "batch_seq_offset=<n>". Decompression must use the value
-// that was used when the block was compressed.
-std::optional<uint32_t>
-parseTransferParams(std::string_view blob) {
-    if (blob.empty()) {
-        return 0;
+struct transferParams {
+    uint32_t seqOffset = 0;
+    std::optional<uintptr_t> baseAddr;
+};
+
+template<typename T>
+bool
+parseDecimal(std::string_view raw, std::optional<T> &out) {
+    T value = 0;
+    const auto [end, error] = std::from_chars(raw.data(), raw.data() + raw.size(), value);
+    if (out || error != std::errc{} || end != raw.data() + raw.size()) {
+        return false;
     }
-    uint32_t value = 0;
-    bool has_offset = false;
+    out = value;
+    return true;
+}
+
+// Transfer-time parameters, "key=value" lines, both optional: "batch_seq_offset=<n>" and
+// "base_addr=<address>" (see kvtc_layout.h). Decompression must use the values that were used
+// when the chunk was compressed, with base_addr taken on its own side.
+std::optional<transferParams>
+parseTransferParams(std::string_view blob) {
+    std::optional<uint32_t> offset;
+    std::optional<uintptr_t> base;
     while (!blob.empty()) {
         const auto line_end = blob.find('\n');
         const auto record = blob.substr(0, line_end);
         const auto separator = record.find('=');
-        if (separator == std::string_view::npos || record.substr(0, separator) != offset_key ||
-            has_offset) {
+        if (separator == std::string_view::npos) {
             return std::nullopt;
         }
+        const auto key = record.substr(0, separator);
         const auto raw = record.substr(separator + 1);
-        const auto [end, error] = std::from_chars(raw.data(), raw.data() + raw.size(), value);
-        if (error != std::errc{} || end != raw.data() + raw.size()) {
-            return std::nullopt;
+        bool parsed = false;
+        if (key == offset_key) {
+            parsed = parseDecimal(raw, offset);
+        } else if (key == base_key) {
+            parsed = parseDecimal(raw, base);
         }
-        has_offset = true;
+        if (!parsed) {
+            return std::nullopt; // unknown key, duplicated key or malformed value
+        }
         blob.remove_prefix(line_end == std::string_view::npos ? blob.size() : line_end + 1);
     }
-    return value;
+    return transferParams{offset.value_or(0), base};
 }
 
 } // namespace
@@ -171,32 +190,45 @@ nixlKvtcEngine::prepXfer(const nixl_xfer_op_t &operation,
         local.descCount() == 0 || local.descCount() != remote.descCount()) {
         return NIXL_ERR_INVALID_PARAM;
     }
-    const auto offset =
+    const auto params =
         parseTransferParams(opt_args ? std::string_view(opt_args->customParam) : "");
-    if (!offset) {
+    if (!params) {
         return NIXL_ERR_INVALID_PARAM;
     }
 
-    // WRITE: local plain block -> remote packed block. READ: remote packed -> local plain.
-    // Core requires equal local and remote lengths, so a packed slot is one decoded block wide
-    // and holds compressedBlockBytes() at its start.
+    // WRITE: local plain chunk -> remote packed slot. READ: remote packed slot -> local plain.
+    // Core requires equal local and remote lengths, so a slot is as wide as its plain chunk and
+    // holds the chunk's wire bytes at its start. base_addr locates the local (plain) side.
     const auto device = codec->deviceId();
-    const auto decoded_bytes = codec->decodedBlockBytes();
     const auto alignment = codec->bufferAlignment();
-    std::vector<kvtcBufferPair> blocks;
-    blocks.reserve(local.descCount());
+    const auto &geometry = codec->geometry();
+    std::vector<kvtcChunk> chunks;
+    chunks.reserve(local.descCount());
     for (int i = 0; i < local.descCount(); ++i) {
-        if (local[i].len != decoded_bytes || remote[i].len != decoded_bytes ||
-            local[i].devId != device || remote[i].devId != device ||
-            local[i].addr % alignment != 0 || remote[i].addr % alignment != 0) {
+        if (local[i].len != remote[i].len || local[i].devId != device ||
+            remote[i].devId != device || local[i].addr % alignment != 0 ||
+            remote[i].addr % alignment != 0) {
             return NIXL_ERR_INVALID_PARAM;
         }
-        blocks.push_back({reinterpret_cast<std::byte *>(local[i].addr),
-                          reinterpret_cast<std::byte *>(remote[i].addr)});
+        auto layout = nixl::kvtc::planChunk(
+            geometry, local[i].addr, local[i].len, params->baseAddr, params->seqOffset);
+        if (!layout) {
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        std::optional<nixl::kvtc::chunkHeader> header;
+        if (params->baseAddr) {
+            // Accepted by planChunk above, so describeChunk accepts it too.
+            header = nixl::kvtc::describeChunk(
+                geometry, local[i].addr, local[i].len, *params->baseAddr, params->seqOffset);
+        }
+        chunks.push_back({reinterpret_cast<std::byte *>(local[i].addr),
+                          reinterpret_cast<std::byte *>(remote[i].addr),
+                          std::move(*layout),
+                          header});
     }
 
     try {
-        auto prepared = codec->prepare(operation == NIXL_WRITE, *offset, std::move(blocks));
+        auto prepared = codec->prepare(operation == NIXL_WRITE, std::move(chunks));
         auto *raw = prepared.get();
         const std::lock_guard lock(requestsMutex_);
         requests_.emplace(raw, std::move(prepared));
@@ -256,10 +288,6 @@ nixlKvtcEngine::getXferTotalBytes(nixlBackendReqH *handle, size_t *out) const {
     if (req.status() != NIXL_SUCCESS) {
         return req.status();
     }
-    if (req.blockCount() >
-        std::numeric_limits<size_t>::max() / compressor_->compressedBlockBytes()) {
-        return NIXL_ERR_BACKEND;
-    }
-    *out = req.blockCount() * compressor_->compressedBlockBytes();
+    *out = req.wireBytes();
     return NIXL_SUCCESS;
 }

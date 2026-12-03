@@ -45,14 +45,9 @@ public:
         return static_cast<uint64_t>(device_);
     }
 
-    size_t
-    decodedBlockBytes() const noexcept override {
-        return decodedBytes_;
-    }
-
-    size_t
-    compressedBlockBytes() const noexcept override {
-        return compressedBytes_;
+    const nixl::kvtc::layoutGeometry &
+    geometry() const noexcept override {
+        return geometry_;
     }
 
     size_t
@@ -67,7 +62,7 @@ public:
     runtimeParams() const override;
 
     std::unique_ptr<kvtcCodecRequest>
-    prepare(bool compress, uint32_t offset, std::vector<kvtcBufferPair> blocks) const override;
+    prepare(bool compress, std::vector<kvtcChunk> chunks) const override;
 
 private:
     class request;
@@ -95,23 +90,28 @@ private:
     using owned_stream_t = std::unique_ptr<std::remove_pointer_t<cudaStream_t>, streamDeleter>;
     using config_ptr = std::unique_ptr<kvtc_config_t, configDeleter>;
 
+    // Compares the header in every slot that should have one with the expected header, before
+    // a decode is launched. NIXL_ERR_MISMATCH on any difference. The slot's bytes must be
+    // complete when the decode is posted: this read does not wait for work queued on stream_.
     nixl_status_t
-    launch(bool compress,
-           uint32_t offset,
-           const std::vector<kvtcBufferPair> &blocks,
-           cudaEvent_t done) const;
+    checkHeaders(const std::vector<kvtcChunk> &chunks) const;
+
+    nixl_status_t
+    launch(bool compress, const std::vector<kvtcChunk> &chunks, cudaEvent_t done) const;
+
+    int
+    enqueue(bool compress, const kvtcChunk &chunk) const;
 
     int device_ = 0;
     cudaStream_t stream_ = nullptr;
-    size_t blockSize_ = 0;
-    size_t decodedBytes_ = 0;
+    nixl::kvtc::layoutGeometry geometry_;
     size_t compressedBytes_ = 0;
-    size_t keyCompressedBytes_ = 0;
-    size_t decodedHalfBytes_ = 0;
     owned_stream_t ownedStream_;
+    owned_stream_t headerStream_; // reads decode headers without queueing behind stream_
     config_ptr keyConfig_;
     config_ptr valueConfig_;
-    std::unique_ptr<void, workspaceDeleter> workspace_;
+    std::unique_ptr<void, workspaceDeleter> workspace_; // bounce buffer for kvtc
+    std::unique_ptr<void, workspaceDeleter> scratch_; // encode input copy, one plane
     std::unique_ptr<kvtc_cublas_t, cublasDeleter> cublas_;
     mutable std::mutex launchMutex_;
 };
