@@ -306,5 +306,16 @@ class nixlBackendEngine {
                          const nixl_opt_args_t *extra_params = nullptr) const {
             return NIXL_ERR_NOT_SUPPORTED;
         }
+
+        // Starts the cancellation of an in-flight transfer. It must not block or free the
+        // handle. The checkXfer() return codes keep their meaning. A requested cancellation only
+        // makes NIXL_ERR_CANCELED more likely. The transfer can still end with any status.
+        // The backend logs its own errors. The agent calls it only if capabilities() has
+        // XFER_CANCEL, and may call it repeatedly for one handle.
+        virtual void
+        cancelXfer(nixlBackendReqH *handle) const {
+            NIXL_DEBUG << "backend '" << backendType
+                       << "' does not support canceling transfer requests";
+        }
 };
 #endif

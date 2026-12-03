@@ -91,6 +91,7 @@ enum class nixl_backend_capability_t : uint64_t {
     LOCAL = 1ULL << 1, ///< Transfers within a node
     NOTIF = 1ULL << 2, ///< Transfer notifications, getNotifs() and genNotif()
     TRACE_CONTEXT = 1ULL << 3, ///< Carries the trace context to the peer, in-tree plugins only
+    XFER_CANCEL = 1ULL << 4, ///< Implements cancelXfer()
 };
 
 /**
@@ -144,6 +145,8 @@ backendCapabilityStr(const nixl_backend_capability_t cap) noexcept {
         return "NOTIF";
     case nixl_backend_capability_t::TRACE_CONTEXT:
         return "TRACE_CONTEXT";
+    case nixl_backend_capability_t::XFER_CANCEL:
+        return "XFER_CANCEL";
     }
     return "UNKNOWN";
 }
