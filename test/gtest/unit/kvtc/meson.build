@@ -1,0 +1,52 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Included only when the KVTC plugin is built (see ../meson.build).
+
+kvtc_gtest_dep = dependency('gtest', version: '>=1.11.0', main: true)
+
+# Pure chunk-to-segment walk: no GPU, no kvtc_opt.
+kvtc_layout_test = executable('kvtc_layout_test',
+    'kvtc_layout_test.cpp',
+    include_directories: include_directories('../../../../src/plugins/kvtc'),
+    dependencies: kvtc_gtest_dep,
+)
+test('kvtc_layout', kvtc_layout_test)
+
+# The plugin through the public agent API, with the kvtc_opt C API as the oracle.
+kvtc_engine_test = executable('kvtc_engine_test',
+    ['kvtc_engine_test.cpp', '../../common.cpp'],
+    include_directories: utils_inc_dirs,
+    dependencies: [nixl_dep, nixl_infra, nixl_common_dep, kvtc_dep, cuda_dep, kvtc_gtest_dep],
+    build_rpath: kvtc_lib_dir,
+)
+
+# The core's debug-only plugin list is unavailable in other test builds.
+# Stage the plugin in one directory for the agent to load.
+kvtc_test_env = environment()
+kvtc_test_env.set('NIXL_PLUGIN_DIR', meson.current_build_dir())
+kvtc_test_plugin_link = custom_target('kvtc_test_plugin_KVTC',
+    output: 'libplugin_KVTC.so',
+    command: [find_program('ln'), '-sfn', kvtc_backend_lib.full_path(), '@OUTPUT@'],
+    depends: kvtc_backend_lib,
+    build_by_default: true,
+)
+
+test('kvtc_engine', kvtc_engine_test,
+    depends: kvtc_test_plugin_link,
+    env: kvtc_test_env,
+    is_parallel: false,
+    timeout: 300,
+)

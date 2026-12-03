@@ -45,6 +45,10 @@ if enabled_plugins.get('NVCOMP')
     subdir('nvcomp')
 endif
 
+if is_variable('kvtc_backend_lib')
+    subdir('kvtc')
+endif
+
 subdir('agent')
 unit_test_deps += [agent_unit_test_dep]
 
