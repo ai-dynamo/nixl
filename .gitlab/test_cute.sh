@@ -29,6 +29,7 @@ python3 -m pip install --break-system-packages --no-deps --force-reinstall \
     "$build"/src/bindings/python/nixl-meta/nixl-*.whl
 python3 -m pip install --break-system-packages 'nixl[cute]'
 
-UCX_TLS=self,sm,cuda_copy,cuda_ipc PYTHONOPTIMIZE=0 \
+# TCP carries UCX control messages. CUDA IPC handles the GPU transfer.
+UCX_TLS=tcp,self,sm,cuda_copy,cuda_ipc PYTHONOPTIMIZE=0 \
     timeout --kill-after=10s 120s python3 -m torch.distributed.run --standalone \
     --nproc-per-node=2 examples/python/cute/compute_put.py --level warp --defer
