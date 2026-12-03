@@ -71,6 +71,7 @@ form-string = "variables[ARTIFACTORY_PYPI_URL]=${ARTIFACTORY_PYPI_URL}"
 form-string = "variables[WHEEL_FOLDER_URL]=${FOLDER_URL}"
 form-string = "variables[COMPLIANCE_FOLDER_URL]=${COMPLIANCE_URL}"
 form-string = "variables[JENKINS_BUILD_URL]=${BUILD_URL}"
+form-string = "variables[DRY_RUN]=true"
 EOF
 )" || rc=$?
 if [ "${rc}" -ne 0 ] || [ "${HTTP_CODE}" != "201" ]; then
