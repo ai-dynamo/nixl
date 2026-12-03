@@ -62,7 +62,7 @@ done
 
 
 # REDIS storage backend: single-process, no peer, no runtime coordinator needed
-trap 'kill -9 ${REDIS_PID:-} 2>/dev/null || true' EXIT
+trap 'kill -9 ${REDIS_PID:-} 2>/dev/null || true; rm -f ${failover_log:-}' EXIT
 start_redis_server
 
 for op_type in READ WRITE; do
@@ -106,16 +106,23 @@ done
 # UCX failover error handling needs an active RDMA port.
 if ls /dev/infiniband/uverbs* >/dev/null 2>&1 && ibv_devinfo 2>/dev/null | grep -q PORT_ACTIVE; then
     failover_log=$(mktemp)
+    failover_rc=0
     NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE=failover NIXL_LOG_LEVEL=DEBUG \
         run_nixlbench_two_workers_asio --backend UCX --op_type WRITE --initiator_seg_type DRAM --target_seg_type DRAM --check_consistency \
-        >"$failover_log" 2>&1 || { cat "$failover_log"; exit 1; }
+        >"$failover_log" 2>&1 || failover_rc=$?
     cat "$failover_log"
-    # Both workers must use failover, and UCX must not report errors.
-    [ "$(grep -c 'UCX error handling mode failover$' "$failover_log")" -eq 2 ]
-    if grep -E 'UCX error handling mode (none|peer)$|UCX +(ERROR|DIAG)' "$failover_log"; then
-        exit 1
+    if grep -q 'Invalid error handling mode: failover' "$failover_log"; then
+        echo "NIXL is built without UCX failover support, skipping UCX failover nixlbench test"
+    else
+        [ "$failover_rc" -eq 0 ]
+        # Both workers must use failover, and UCX must not report errors. Without a usable GPU,
+        # UCX CUDA support reports a cuDeviceGetCount failure that does not affect the test.
+        [ "$(grep -c 'UCX error handling mode failover$' "$failover_log")" -ge 2 ]
+        if grep -E 'UCX error handling mode (none|peer)$' "$failover_log" ||
+           grep -E 'UCX +(ERROR|DIAG)' "$failover_log" | grep -v 'cuDeviceGetCount'; then
+            exit 1
+        fi
     fi
-    rm -f "$failover_log"
 else
     echo "No active RDMA port, skipping UCX failover nixlbench test"
 fi

@@ -69,7 +69,7 @@ sglEnabledFromConfig([[maybe_unused]] ucp_err_handling_mode_t err_handling_mode)
 errHandlingModeFromParams(const nixl_b_params_t *custom_params) {
     const auto opt = nixl::getBackendParamOptional<std::string>(
         custom_params, std::string(nixl_ucx_err_handling_param_name));
-    return ucx_err_mode_from_string(opt.value_or(ucxConfigErrHandlingModeName()));
+    return opt ? ucx_err_mode_from_string(*opt) : ucx_err_mode_default();
 }
 } // namespace
 

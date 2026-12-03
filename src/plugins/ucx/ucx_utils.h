@@ -332,13 +332,12 @@ get_ucx_backend_common_options();
 isFailoverErrHandlingMode(ucp_err_handling_mode_t mode) noexcept;
 
 /**
- * @brief Error-handling mode name from the NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE config option
+ * @brief Error-handling mode from the NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE config option
  *
- * Falls back to nixl_ucx_default_err_handling_mode when the option is not set. The name is not
- * validated here, so an invalid value fails backend creation.
+ * Falls back to nixl_ucx_default_err_handling_mode when the option is not set or invalid.
  */
-[[nodiscard]] std::string
-ucxConfigErrHandlingModeName();
+[[nodiscard]] ucp_err_handling_mode_t
+ucx_err_mode_default();
 
 [[nodiscard]] std::string_view
 ucx_err_mode_to_string(ucp_err_handling_mode_t t);

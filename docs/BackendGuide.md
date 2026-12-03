@@ -188,8 +188,8 @@ The two options are independent; you do not need to set one to use the other.
 
 The config option `NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE` accepts the same values as
 `ucx_error_handling_mode` and replaces its default, including the default returned by
-`getPluginParams`, which is read when the UCX plugin is loaded. A value set explicitly in the
-backend parameters still takes precedence.
+`getPluginParams`, which is read when the UCX plugin is loaded. An invalid value is logged and
+ignored. A value set explicitly in the backend parameters still takes precedence.
 
 Agents that connect to each other must use the same `ucx_error_handling_mode`. UCX rejects
 endpoints whose error handling modes differ, so set `failover` on all of them.
