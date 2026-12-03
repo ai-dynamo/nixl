@@ -92,5 +92,5 @@ unit_test_exe = executable('unit',
 
 test('unit', unit_test_exe)
 test('unit_tracing', unit_test_exe,
-     args: ['--gtest_filter=Tracing.*:TracePhaseSink.*:TraceContext.*:NvtxEvents.*:NvtxSpan.*:*TracingAgentFixture.*'],
+     args: ['--gtest_filter=Tracing.*:TracePhaseSink.*:TraceContext.*:NvtxEvents.*:NvtxSpan.*:*TracingAgentFixture.*:tracingEnabledAgentFixture.*'],
      env: sanitizer_env, suite: 'sanitizer')
