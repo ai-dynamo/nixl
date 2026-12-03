@@ -18,6 +18,9 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
+#include <stdexcept>
+#include <thread>
 
 #include "thread_pool.h"
 
@@ -28,13 +31,22 @@ TEST(threadPoolTest, RunsQueuedTasksBeforeDestruction) {
     constexpr size_t num_tasks = 1000;
     std::atomic<size_t> runs{0};
     {
-        threadPool pool(2);
+        threadPool pool("test", 2);
         EXPECT_EQ(pool.size(), 2);
         for (size_t i = 0; i < num_tasks; ++i) {
             EXPECT_TRUE(pool.submit([&runs] { runs.fetch_add(1, std::memory_order_relaxed); }));
         }
+        // Still running when the pool is destroyed, so the destructor has to wait for it.
+        EXPECT_TRUE(pool.submit([&runs] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            runs.fetch_add(1, std::memory_order_relaxed);
+        }));
     }
-    EXPECT_EQ(runs.load(), num_tasks);
+    EXPECT_EQ(runs.load(), num_tasks + 1);
+}
+
+TEST(threadPoolTest, RejectsZeroThreads) {
+    EXPECT_THROW(threadPool("test", 0), std::invalid_argument);
 }
 
 } // namespace nixl

@@ -548,7 +548,8 @@ nixlLibfabricEngine::initPostThreadPool() {
     LibfabricUtils::getCustomIntParam(
         getCustomParams(), NIXL_LIBFABRIC_POST_SPLIT_BATCH_SIZE_PARAM, post_split_batch_size_);
     if (post_thread_count_ > 0) {
-        post_thread_pool_ = std::make_unique<nixl::threadPool>(post_thread_count_);
+        post_thread_pool_ =
+            std::make_unique<nixl::threadPool>("libfabric post", post_thread_count_);
         // The pool caps the thread count.
         post_thread_count_ = post_thread_pool_->size();
         NIXL_DEBUG << "Libfabric descriptor post thread pool enabled with " << post_thread_count_
