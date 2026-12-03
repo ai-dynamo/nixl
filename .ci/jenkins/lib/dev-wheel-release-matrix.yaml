@@ -88,6 +88,17 @@ steps:
       writeFile(file: 'wheel_build_number.txt', text: wheelBuild)
       currentBuild.description = "dev/${wheelBuild}"
 
+  # Best-effort: a compliance-generation failure must not fail an otherwise
+  # successful wheel build, so it's caught and only logged. The GitLab-side
+  # nvbug:attach-license job simply has nothing to attach if this didn't run.
+  - name: Generate Compliance Data
+    credentialsId:
+      - 'svc-nixl-new-artifactory-token'
+    parallel: false
+    run: |
+      .ci/scripts/wheel-nightly/generate-compliance.sh "$(cat wheel_build_number.txt)" \
+        || echo "WARNING: compliance data generation failed (wheels are still published fine)"
+
   - name: Trigger GitLab Dev Release
     credentialsId:
       - 'svc-nixl-new-artifactory-token'

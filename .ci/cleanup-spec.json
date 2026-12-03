@@ -97,7 +97,8 @@
             { "path": { "$match": "dev/**" } },
             { "$or": [
               { "name": { "$match": "*.whl" } },
-              { "name": "build-manifest.json" }
+              { "name": "build-manifest.json" },
+              { "name": { "$match": "compliance-*.zip" } }
             ]},
             { "modified": { "$before": "1w" } }
           ]

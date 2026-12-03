@@ -37,6 +37,11 @@ grep -q '^  "complete": true,$' build-manifest.json \
   || { echo "ERROR: dev/${WHEEL_BUILD} holds version '${VERSION}', not a dev version"; exit 1; }
 echo "Dev wheel set dev/${WHEEL_BUILD}: nixl ${VERSION} @ ${COMMIT}"
 
+# Written by generate-compliance.sh, best-effort (step failure there is only
+# logged, not fatal) — empty if that step didn't produce anything.
+COMPLIANCE_URL=""
+[ -f compliance-folder-url.txt ] && COMPLIANCE_URL="$(cat compliance-folder-url.txt)"
+
 # One attempt, no retry: a POST whose response is lost may still have
 # created the pipeline, and a retry would start a second one.
 GITLAB_HOST="$(printf '%s' "${GITLAB_TRIGGER_URL}" | sed -E 's|^[a-z]+://([^/:]+).*|\1|')"
@@ -55,6 +60,7 @@ form-string = "variables[COMMIT_SHA]=${COMMIT}"
 form-string = "variables[SONAR_BRANCH]=${SONAR_BRANCH}"
 form-string = "variables[ARTIFACTORY_PYPI_URL]=${ARTIFACTORY_PYPI_URL}"
 form-string = "variables[WHEEL_FOLDER_URL]=${FOLDER_URL}"
+form-string = "variables[COMPLIANCE_FOLDER_URL]=${COMPLIANCE_URL}"
 form-string = "variables[JENKINS_BUILD_URL]=${BUILD_URL}"
 EOF
 )" || rc=$?
