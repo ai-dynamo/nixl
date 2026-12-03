@@ -46,7 +46,7 @@ A comprehensive benchmarking tool for the NVIDIA Inference Xfer Library (NIXL) t
 
 - **Multiple Communication Backends**: UCX, GPUNETIO, Mooncake, Libfabric for network communication
 - **Storage Backend Support**: GDS, GDS_MT, AIS, POSIX, HF3FS, OBJ (S3), AZURE_BLOB,
-  GUSLI, INFINIA for storage operations
+  GUSLI, INFINIA, DAOS, WQS for storage operations
 - **Flexible Communication Patterns**:
   - **Pairwise**: Point-to-point communication between pairs
   - **Many-to-one**: Multiple initiators to single target
@@ -80,7 +80,7 @@ A comprehensive benchmarking tool for the NVIDIA Inference Xfer Library (NIXL) t
 - **Operating System**: Ubuntu 22.04/24.04 LTS (recommended) or RHEL-based
 - **Docker**: Version 20.10+ (for container builds)
 - **Git**: For source code management
-- **CUDA Toolkit**: 12.8+ (for GPU features)
+- **CUDA Toolkit**: 13.x (for GPU features)
 - **ROCm / HIP** (optional): when CUDA is absent, Meson can build VRAM paths
   with HIP. A single build can target one GPU stack. See
   [Building NIXL and NIXLBench with ROCm](#building-nixl-and-nixlbench-with-rocm).
@@ -185,7 +185,7 @@ cd nixl/benchmark/nixlbench/contrib
 | `--ucx <path>` | Path to custom UCX source (optional) | Uses base image UCX |
 | `--build-type <type>` | Build type: `debug` or `release` | `release` |
 | `--base-image <image>` | Base Docker image | `nvcr.io/nvidia/cuda-dl-base` |
-| `--base-image-tag <tag>` | Base image tag | `25.06-cuda12.9-devel-ubuntu24.04` |
+| `--base-image-tag <tag>` | Base image tag | `26.08-cuda13.4-devel-ubuntu24.04` |
 | `--arch <arch>` | Target architecture: `x86_64` or `aarch64` | Auto-detected |
 | `--python-versions <versions>` | Python versions (comma-separated) | `3.12` |
 | `--tag <tag>` | Custom Docker image tag | Auto-generated |
@@ -200,7 +200,7 @@ For development environments or when Docker is not available.
 **Required:**
 - **NIXL**: Core communication library
 - **UCX**: Unified Communication X library
-- **CUDA**: NVIDIA CUDA Toolkit (≥12.8)
+- **CUDA**: NVIDIA CUDA Toolkit 13.x
 - **CMake**: Build system (≥3.20)
 - **Meson**: Build system for NIXL/NIXLBench
 - **Ninja**: Build backend
@@ -249,9 +249,8 @@ sudo apt-get reinstall -y --no-install-recommends \
 
 #### CUDA Toolkit Installation
 ```bash
-# Download and install CUDA 12.8
-wget https://developer.download.nvidia.com/compute/cuda/12.8.0/local_installers/cuda_12.8.0_550.54.15_linux.run
-sudo sh cuda_12.8.0_550.54.15_linux.run
+# Install the CUDA toolkit
+# Follow https://developer.nvidia.com/cuda-downloads for your distribution
 
 # Set environment variables
 export PATH=/usr/local/cuda/bin:$PATH
@@ -572,6 +571,9 @@ wait
 ./nixlbench --backend OBJ --obj_bucket_name my-bucket \
   --obj_access_key "$AWS_ACCESS_KEY_ID" --obj_secret_key "$AWS_SECRET_ACCESS_KEY"
 
+# DAOS object storage benchmark (single process, no ETCD required)
+./nixlbench --backend DAOS --daos_pool nixl_pool --daos_container nixl_cont --daos_mount_path /mnt/dfuse
+
 # Multi-threaded two-node UCX benchmark with progress threads
 ./nixlbench --runtime_type ASIO --asio_address <target-node-ip> --asio_port 23456 \
   --backend UCX --num_threads 4 --enable_pt --progress_threads 2
@@ -585,7 +587,7 @@ wait
 --config_file PATH         # Configuration file (default: NONE)
 --runtime_type NAME        # Type of runtime to use [ETCD, ASIO] (default: ETCD)
 --worker_type NAME         # Worker to use to transfer data [nixl, nvshmem] (default: nixl)
---backend NAME             # Communication backend [UCX, GDS, GDS_MT, AIS, POSIX, GPUNETIO, MOONCAKE, HF3FS, OBJ, AZURE_BLOB, GUSLI, INFINIA] (default: UCX)
+--backend NAME             # Communication backend [UCX, GDS, GDS_MT, AIS, POSIX, GPUNETIO, MOONCAKE, HF3FS, OBJ, AZURE_BLOB, GUSLI, INFINIA, DAOS, WQS] (default: UCX)
 --benchmark_group NAME     # Name of benchmark group for parallel runs (default: default)
 ```
 
@@ -602,6 +604,7 @@ wait
 --max_block_size SIZE      # Maximum block size (default: 64MiB)
 --start_batch_size SIZE    # Starting batch size (default: 1)
 --max_batch_size SIZE      # Maximum batch size (default: 1)
+--batch_repeat NUM         # Number of times to repeat each batch size (default: 1)
 --recreate_xfer            # Recreate xfer for every iteration
 ```
 
@@ -637,9 +640,17 @@ devices can differ between the initiator and target processes.
 --asio_address IP          # ASIO TCP address used by both two-node instances (default: 127.0.0.1)
 --asio_port PORT           # ASIO TCP port used by both two-node instances (default: 12345)
 --etcd_endpoints URL       # ETCD server URL when using --runtime_type ETCD
+--etcd_barrier_poll_ms MS  # Interval at which the ETCD runtime polls a barrier, in ms, 1 to 3000 (default: 3000)
 ```
 
-#### Storage Backend Options (GDS, GDS_MT, AIS, POSIX, HF3FS, OBJ, AZURE_BLOB)
+With `--runtime_type ETCD`, a rank leaves a barrier at its first poll after the last rank arrives,
+so the ranks leave up to one `--etcd_barrier_poll_ms` apart. In SG pairwise mode each initiator
+times its own loop after a barrier and Aggregate B/W sums their rates, so the loops should run
+over the same window, much longer than the interval. Smaller values (e.g. 10) narrow the spread
+but increase load on the etcd server while ranks wait. The barrier timeout does not depend on the
+interval (see [Using ETCD for Coordination](#using-etcd-for-coordination)).
+
+#### Storage Backend Options (GDS, GDS_MT, AIS, POSIX, HF3FS, OBJ, AZURE_BLOB, DAOS)
 ```
 --filepath DIR             # Existing directory where the benchmark files are created (default: current directory)
 --num_files NUM            # Number of files used by benchmark (default: 1)
@@ -706,6 +717,23 @@ Both plugins use a `thread_count` init parameter; nixlbench forwards your CLI
 --azure_blob_account_url ACCOUNT_URL              # Account URL for Azure Blob backend
 --azure_blob_container_name CONTAINER_NAME        # Container name for Azure Blob backend
 --azure_blob_connection_string CONNECTION_STRING  # Connection string for Azure Blob backend
+```
+
+**DAOS Backend:**
+```
+--daos_pool NAME                       # DAOS pool label or UUID (required)
+--daos_container NAME                  # DAOS POSIX container label or UUID (required)
+--daos_system NAME                     # Optional DAOS system name
+--daos_mount_path PATH                 # dfuse mount used for setup, validation, and cleanup
+--daos_object_class NAME               # DAOS object class for newly created files
+--daos_object_class_hint HINT           # DAOS DFS object-class hint
+--daos_chunk_size BYTES                # DFS chunk size for newly created files (default: 0)
+--daos_oclass_id ID                    # Numeric DAOS object-class ID (default: 0)
+--daos_num_event_queues NUM            # Independent DAOS EQ/progress workers (default: 1)
+--daos_max_inflight_per_queue NUM      # Maximum in-flight I/O per EQ (default: 1024)
+--daos_submission_batch_size NUM       # Operations submitted per worker pass (default: 32)
+--daos_completion_batch_size NUM       # Completions reaped per progress call (default: 128)
+--daos_progress_cpu_affinity LIST       # Comma-separated CPUs, one entry per progress worker
 ```
 
 **GUSLI Backend:**
@@ -779,7 +807,7 @@ NIXLBench can also use an ETCD key-value store for coordination between benchmar
 **ETCD Requirements:**
 - **Optional**: Two-instance UCX, GPUNETIO, Mooncake, and Libfabric runs can use `--runtime_type ASIO` instead.
 - **Required**: Network backends when using `--runtime_type ETCD`.
-- **Optional**: Storage backends (GDS, GDS_MT, AIS, POSIX, HF3FS, OBJ, GUSLI) running as single instances.
+- **Optional**: Storage backends (GDS, GDS_MT, AIS, POSIX, HF3FS, OBJ, GUSLI, DAOS) running as single instances.
 - **Required**: Storage backends when ETCD coordination is explicitly requested with `--etcd_endpoints`.
 
 For non-storage backends using `--runtime_type ETCD`, NIXLBench defaults to `http://localhost:2379` when `--etcd_endpoints` is not provided. In that case, an ETCD server must be running on `localhost:2379`; otherwise, provide `--etcd_endpoints` explicitly to point to a custom ETCD server.
@@ -808,7 +836,7 @@ sudo systemctl start etcd && sudo systemctl enable etcd
 
 1. Ensure an ETCD server is running.
 2. Launch multiple nixlbench instances pointing to the same ETCD server
-3. Multiple instances should be launched within the default timeout of 60s.
+3. Multiple instances should be launched within the barrier timeout of 180 seconds, which does not depend on `--etcd_barrier_poll_ms`.
 
 **For single-instance storage benchmarks:**
 
@@ -831,7 +859,7 @@ sudo systemctl start etcd && sudo systemctl enable etcd
 ./nixlbench --runtime_type ETCD --etcd_endpoints http://etcd-server:2379 \
   --backend UCX --initiator_seg_type VRAM --target_seg_type VRAM
 ```
-The workers automatically coordinate ranks through ETCD as they connect. Note, the second nixlbench should be started within 60s, otherwise the first instance will stop with an error in the barrier.
+The workers automatically coordinate ranks through ETCD as they connect. Note, the second nixlbench should be started within the barrier timeout above, otherwise the first instance will stop with an error in the barrier.
 
 ### Backend-Specific Examples
 
@@ -850,7 +878,7 @@ The workers automatically coordinate ranks through ETCD as they connect. Note, t
   --backend UCX --device_list <ucx-device>
 ```
 
-For pairwise UCX runs, `--device_list` must match the configured initiator and target device counts. For UCX multi-rail experiments, keep `--device_list all` and use UCX environment variables such as `UCX_NET_DEVICES` to constrain NIC selection.
+For pairwise UCX runs, `--device_list` must match the configured initiator and target device counts. For UCX multi-rail experiments, keep `--device_list all` and use UCX environment variables such as `NIXL_UCX_NET_DEVICES` to constrain NIC selection. NIXL reads `NIXL_UCX_<X>` before falling back to `UCX_<X>`; the prefixed form does not affect other UCX users in the same process, such as MPI.
 
 **GPUNETIO Backend:**
 
@@ -1033,6 +1061,109 @@ EOF
 # NVSHMEM (GPU-only, VRAM required)
 ./nixlbench --etcd_endpoints http://etcd-server:2379 --worker_type nvshmem --initiator_seg_type VRAM --target_seg_type VRAM
 ```
+
+### WQS storage backend
+
+WQS transfers complete objects between DRAM and a local wqsd. Build NIXL with
+WQS enabled, then build nixlbench against that NIXL installation. The benchmark
+uses NIXL APIs for object preparation and verification; it does not link directly
+against the WQS SDK or use an external storage CLI. See the
+[WQS backend prerequisites and mock SDK instructions](../../src/plugins/wqs/README.md).
+
+```bash
+# WRITE with read-back verification, sweeping object and batch sizes
+./nixlbench --backend WQS --op_type WRITE --check_consistency \
+  --use_hugepages \
+  --wqs_unix_path /var/run/wds/wqs \
+  --wqs_staging_pool_bytes 536870912 \
+  --total_buffer_size 16777216 \
+  --start_block_size 4096 --max_block_size 1048576 \
+  --start_batch_size 1 --max_batch_size 8
+
+# READ; objects are populated before timing starts
+./nixlbench --backend WQS --op_type READ --check_consistency \
+  --use_hugepages \
+  --wqs_unix_path /var/run/wds/wqs \
+  --wqs_staging_pool_bytes 536870912 \
+  --total_buffer_size 16777216 \
+  --start_block_size 4096 --max_block_size 1048576 \
+  --start_batch_size 1 --max_batch_size 8 --enable_pt
+```
+
+| Option | Default | WQS backend parameter |
+| --- | --- | --- |
+| `--wqs_unix_path` | `/var/run/wds/wqs` | `unix_path` |
+| `--wqs_staging_pool_bytes` | `1073741824` | `staging_pool_bytes` |
+| `--wqs_max_inflight` | `64` | `max_inflight` |
+| `--wqs_max_batch_entries` | `64` | `max_batch_entries` |
+| `--wqs_payload_bytes` | `8192` | `payload_bytes` |
+| `--wqs_key_prefix` | empty | `key_prefix` |
+| `--use_hugepages` | `false` | `use_hugepages`; production WQS requires `true` |
+
+The same option names can be set in the TOML configuration file. Parameters are
+passed through NIXL's standard backend parameter map. No ETCD service is needed
+for a standalone storage run. Use DRAM initiator buffers; VRAM and byte-aligned
+partial-object randomization are unsupported. Block-aligned randomization,
+multiple threads, pipelining, and prepared transfer lists are supported.
+
+Each sweep entry gets fresh keys and exact object lengths. READ setup writes the
+target pattern and resets the caller buffers before measurement. With
+`--check_consistency`, WRITE results are read back after measurement. Object
+preparation and verification are excluded from reported transfer timings.
+Objects remain in WQS for storage eviction after their NIXL registrations are
+released; use a benchmark-specific key prefix and account for this storage use.
+The public mock SDK validates correctness only and does not measure WQS storage
+performance.
+
+The opt-in WQS integration tests require that mock SDK. Ordinary-memory cases
+run without reserved hugepages; hugepage cases skip when the required pages are
+unavailable. With a debug benchmark build and tests enabled, run:
+
+```bash
+NIXLBENCH_WQS_MOCK_TEST=1 meson test -C build-bench --suite nixlbench --print-errorlogs
+```
+
+### DAOS Backend
+
+The timed transfers use the DAOS plugin's native asynchronous `libdfs` path. A dfuse mount is
+used only to create input objects for READ tests, verify WRITE results, and remove benchmark
+objects; it is not part of the measured data path. Set `NIXL_PLUGIN_DIR` to the directory that
+contains `libplugin_DAOS.so` before running either test.
+
+First run the focused real-cluster correctness test:
+
+```bash
+export NIXL_PLUGIN_DIR="$PWD/build-daos-tests/src/plugins/daos"
+./build-daos-tests/test/unit/plugins/daos/nixl_daos_test \
+  nixl_pool nixl_cont 1048576 32 10
+```
+
+Then run a verified write benchmark. This example uses four event queues and pins their progress
+workers to CPUs 4 through 7:
+
+```bash
+./build-nixlbench/nixlbench \
+  --backend DAOS \
+  --daos_pool nixl_pool \
+  --daos_container nixl_cont \
+  --daos_mount_path /home/rladmin/daos/mnt \
+  --op_type WRITE \
+  --check_consistency \
+  --max_block_size $((16 * 1024 * 1024)) \
+  --start_block_size $((1 * 1024 * 1024)) \
+  --num_threads 4 \
+  --pipeline_depth 8 \
+  --enable_pt \
+  --num_iter 100 \
+  --warmup_iter 10 \
+  --daos_num_event_queues 4 \
+  --daos_progress_cpu_affinity 4,5,6,7
+```
+
+For a READ benchmark, use the same command with `--op_type READ`. NIXLBench creates the source
+objects through the supplied dfuse mount before starting the timed reads. A WRITE run without
+`--check_consistency` may omit `--daos_mount_path`, but NIXLBench then cannot remove the generated
+objects and prints their names so they can be cleaned up separately.
 
 ### S3 Object Storage Backend
 
@@ -1250,9 +1381,11 @@ ip link show  # For Ethernet devices
 # Test UCX
 ucx_info -d  # List UCX devices
 
-export UCX_LOG_LEVEL=DEBUG # Verbose UCX logging
+export UCX_LOG_LEVEL=DEBUG # Verbose UCX logging (process-wide, no NIXL_UCX_ form)
 
-export UCX_PROTO_INFO=y # See transport used by UCX
+export NIXL_UCX_PROTO_INFO=y # See transport used by UCX
+
+export NIXL_UCX_TLS=rc,cuda_copy # Restrict NIXL's UCX transports without affecting MPI/UCC
 ```
 
 #### ETCD Cleanup
