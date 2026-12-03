@@ -16,6 +16,10 @@ skips transforming backends even when the buffers are registered with both NVCOM
 - nvCOMP 6.1 or later with ANS compaction, stream-specific batched ANS workspace sizing,
   and FP8 support.
 
+The `nixl-cu13` wheel loads the CUDA 13 nvCOMP runtime from a separate installation. Make
+`libnvcomp.so.6` visible to the dynamic loader and verify the installed runtime version.
+The shared-library name encodes only the major version.
+
 ## Build and installation
 
 Meson enables the shared plugin when its dependencies are available. To require NVCOMP and
