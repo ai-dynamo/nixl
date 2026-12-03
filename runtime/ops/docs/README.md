@@ -1,7 +1,9 @@
 # NIXL operations runtime
 
-The optional `nixl_operations` library wraps an application-owned
-`nixlAgent`. Build it with `-Dbuild_nixl_operations=true`. In C++, include
+The `nixl_operations` library wraps an application-owned `nixlAgent`. The
+`nixl-cu13` wheel includes the library and bindings. Import the Python API
+with `from nixl import nixl_operations_agent`. For a source build, enable the
+library with `-Dbuild_nixl_operations=true`. In C++, include
 `nixl_operations_agent.h` and link `nixl_operations`.
 
 Create the transports and any codecs on the core agent before attaching the

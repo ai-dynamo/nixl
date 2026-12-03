@@ -270,6 +270,7 @@ build_wheel() {
         --out-dir "$OUT_DIR"
         --python "$VENV_PATH/bin/python"
         -Ccompile-args=-j"${NPROC:-$(nproc)}"
+        -Csetup-args=-Dbuild_nixl_operations=true
     )
     if [ "$BUILD_NIXL_EP" = "true" ]; then
         BUILD_ARGS+=(
