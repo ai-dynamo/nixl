@@ -1093,7 +1093,8 @@
       • Scheduled runs are triggered nightly from <code>main</code> by <code>nixl-verification-launcher</code><br/>
       • Run manually from any NIXL branch / tag / PR / SHA via <code>NIXL_VERSION</code><br/>
       • Also triggered per missing commit by <code>nixl-build-wheel-release-poller</code>
-      with <code>PUBLISH_DIR=release/&lt;ver&gt;</code><br/>
+      with <code>PUBLISH_DIR=release/&lt;ver&gt;</code>, and nightly by
+      <code>nixl-dev-wheel-release</code> with <code>PUBLISH_DIR=dev</code><br/>
       • Release runs publish to <code>release/&lt;ver&gt;/&lt;build number&gt;/</code> &mdash;
       browse them at
       <a href='https://artifactory.nvidia.com/ui/repos/tree/General/sw-nbu-swx-nixl-pypi-local/release'>sw-nbu-swx-nixl-pypi-local/release</a>.
@@ -1119,6 +1120,9 @@
             The release poller and manual release runs pass <code>release/&lt;ver&gt;</code>, whose folder is this
             build's number: <code>release/&lt;ver&gt;/&lt;build number&gt;/</code>. The nixl sha
             is recorded as an Artifactory property instead of in the path.
+            <code>dev</code> (passed by <code>nixl-dev-wheel-release</code>) publishes to
+            <code>dev/&lt;build number&gt;/</code> and versions the wheels
+            <code>&lt;ver&gt;.dev&lt;build number&gt;</code>.
       - string:
           name: "DEBUG"
           default: 0
@@ -1296,6 +1300,80 @@
               parent-credentials: true
       script-path: "{jjb_jenkinsfile}"
 
+# Dev wheel release: nightly, builds main's wheels as a dev version through
+# nixl-build-wheel and hands them to Dynamo's GitLab release pipeline.
+# Named without the nixl-ci- prefix: a scheduled standalone job, not part of CI.
+- job-template:
+    name: "nixl-dev-wheel-release"
+    project-type: pipeline
+    disabled: false
+    properties:
+      - build-discarder:
+          days-to-keep: 30
+          num-to-keep: 100
+      - inject:
+          keep-system-variables: true
+          properties-content: |
+            jjb_proj=nixl-dev-wheel-release
+            conf_file=.ci/jenkins/lib/dev-wheel-release-matrix.yaml
+    description: >
+      <b>NIXL dev wheel release</b><br/>
+      • Nightly: triggers <code>nixl-build-wheel</code> for <code>main</code> with
+      <code>PUBLISH_DIR=dev</code> and waits for it. The wheels are versioned
+      <code>&lt;ver&gt;.dev&lt;build number&gt;</code> and published to
+      <code>sw-nbu-swx-nixl-pypi-local/dev/&lt;build number&gt;/</code><br/>
+      • Then triggers Dynamo's GitLab release pipeline once for that wheel set
+      (scans + dev package release)<br/>
+      • Set <code>WHEEL_BUILD_NUMBER</code> to re-run only the GitLab trigger for a wheel set
+      that already exists under <code>dev/</code>, without rebuilding<br/>
+      • <i>Do NOT edit this job through the Jenkins GUI &mdash; managed by Jenkins Job Builder.</i>
+    # A re-trigger must not queue behind a nightly that is waiting on its wheel build.
+    concurrent: true
+    sandbox: true
+    triggers:
+      - timed: "H 3 * * *"    # After the midnight verification wheel build.
+    parameters:
+      - string:
+          name: "WHEEL_BUILD_NUMBER"
+          default: ""
+          description: >
+            Empty (scheduled runs): build the dev wheels first.<br/>
+            Build number of a green <code>nixl-build-wheel</code> run that published to
+            <code>dev/&lt;build number&gt;/</code>: skip the build and trigger the GitLab
+            pipeline for that existing wheel set.
+      - string:
+          name: "DEBUG"
+          default: 0
+          description: "Enable debug prints and traces, valid values are 0-9"
+      - string:
+          name: "MAIL_TO"
+          default: "nixl-ci-alerts@exchange.nvidia.com"
+          description: "Recipient(s) for the failure report, also passed to the wheel build. Mail is sent only when the build fails."
+      - string:
+          name: "ci_refspec"
+          default: "{jjb_branch}"
+          description: >
+            Git ref to check out the pipeline + matrix config from. Default main;
+            pass e.g. <code>refs/pull/1234/head</code> to test CI changes end to end before
+            merge - it is forwarded to the triggered wheel build.
+    pipeline-scm:
+      scm:
+        - git:
+            url: "{jjb_git}"
+            credentials-id: "{jjb_git_credentials}"
+            branches: ['${{ci_refspec}}']
+            shallow-clone: false
+            do-not-fetch-tags: false
+            refspec: "+refs/heads/*:refs/remotes/origin/* +refs/tags/*:refs/tags/* +refs/pull/*/head:refs/pull/*/head"
+            browser: githubweb
+            browser-url: "{jjb_git}"
+            submodule:
+              disable: false
+              recursive: true
+              tracking: true
+              parent-credentials: true
+      script-path: "{jjb_jenkinsfile}"
+
 # Template for the Artifactory cleanup job
 # Daily cleanup of NIXL Artifactory artifacts (Docker images + PyPI wheels).
 - job-template:
@@ -1432,5 +1510,6 @@
         - "nixl-build-wheel"  # Create wheel verification job
         - "nixl-verification-launcher"  # Create verification build launcher job (wheel + container crons)
         - "nixl-build-wheel-release-poller"  # Create release wheel poller job
+        - "nixl-dev-wheel-release"  # Create dev wheel release job
         - "{jjb_proj}-cleanup-artifacts"  # Create Artifactory cleanup job
         - "{jjb_proj}-nightly"  # Create nightly UCX-master validation orchestrator
