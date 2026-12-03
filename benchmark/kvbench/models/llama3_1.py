@@ -18,7 +18,7 @@ from typing import Any, Dict, Optional
 import yaml  # type: ignore
 from models.model_config import ModelConfig
 from models.models import BaseModelArch
-from models.utils import get_precision_size
+from models.utils import get_precision_size, kv_heads_per_rank
 
 
 class Llama3_1(BaseModelArch):
@@ -58,6 +58,9 @@ class Llama3_1(BaseModelArch):
         self.gqa_num_queries_in_group = gqa_num_queries_in_group
         self.num_model_params = num_model_params
         self.model_dimension = self.num_query_heads_with_mha * self.query_head_dimension
+        self.num_kv_heads = (
+            self.num_query_heads_with_mha // self.gqa_num_queries_in_group
+        )
 
     def get_kv_size_per_token(self, token_count: int = 1) -> int:
         """
@@ -88,7 +91,12 @@ class Llama3_1(BaseModelArch):
         kv_size = int(kv_size / self.num_layers)
         if kv_size <= 0:
             raise ValueError("Invalid KV Size: 0")
-        io_size = int(kv_size / self.model_config.model.tp_size)
+        # TP shards the KV cache by head; heads are replicated, not split,
+        # when tp_size is larger than the number of KV heads.
+        kv_size_per_head = kv_size // self.num_kv_heads
+        io_size = kv_size_per_head * kv_heads_per_rank(
+            self.num_kv_heads, self.model_config.model.tp_size
+        )
         if self.model_config.system.access_pattern == "block":
             io_size = int(io_size * (self.num_layers / self.model_config.model.pp_size))
         return int(io_size * page_size)

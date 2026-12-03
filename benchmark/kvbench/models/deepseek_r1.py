@@ -100,7 +100,10 @@ class DeepSeekR1(BaseModelArch):
 
         # we need the size of kv per token per attention layer
         kv_size = int(kv_size / self.num_layers)
-        io_size = kv_size / self.model_config.model.tp_size
+        # MLA caches one latent vector per token and layer that all heads share,
+        # so it is not sharded by tensor parallelism: every TP rank keeps the
+        # full latent vector.
+        io_size = kv_size
         if self.model_config.system.access_pattern == "block":
             io_size = io_size * math.ceil(
                 self.num_layers / self.model_config.model.pp_size

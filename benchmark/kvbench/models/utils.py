@@ -33,6 +33,17 @@ def get_precision_size(precision: str) -> int:
         raise ValueError(f"Unsupported precision: {precision}")
 
 
+def kv_heads_per_rank(num_kv_heads: int, tp_size: int) -> int:
+    """Number of KV heads each tensor parallel rank stores.
+
+    Tensor parallelism shards the KV cache by head, so a rank never holds a
+    fraction of a head. When tp_size is larger than the number of KV heads,
+    the engines (vLLM, SGLang, TensorRT-LLM) replicate the heads and every
+    rank still keeps one full head.
+    """
+    return max(1, math.ceil(num_kv_heads / max(tp_size, 1)))
+
+
 def get_batch_size(model: BaseModelArch, model_config: ModelConfig, io_size: int):
     return math.ceil(
         (model.get_kv_size_per_token(int(model_config.runtime.isl)) / io_size)
