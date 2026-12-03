@@ -18,7 +18,7 @@ CODEOWNERS @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/nixl-maintainers
 /src/bindings/rust @roiedanino @gleon99 @tomerg-nvidia @mkhazraee
 
 # NIXL Store
-/runtime/store/ @ColinNV @yanok @nbellalou @tomerg-nvidia
+/runtime/store/ @ColinNV @yanok @nbellalou @tomerg-nvidia @nbarzilie
 
 # Documentation
 /docs/ @lluki @ai-dynamo/nixl-maintainers
