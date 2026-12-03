@@ -609,11 +609,6 @@ nixlAgent::createBackend(const nixl_backend_t &type,
     std::string conn_info;
 
     if (backend->supportsRemote()) {
-        if (!backend->supportsNotif()) {
-            NIXL_ERROR_FUNC << "backend '" << type << "' supportsRemote but not notifications";
-            return NIXL_ERR_BACKEND;
-        }
-
         const nixl_status_t ret = backend->getConnInfo(conn_info);
         if (ret != NIXL_SUCCESS) {
             NIXL_ERROR_FUNC << "failed to get connection info for '" << type << "' with status "
@@ -639,8 +634,10 @@ nixlAgent::createBackend(const nixl_backend_t &type,
         data->memToBackend[elm].push_back(backend.get());
     }
 
-    if (backend->supportsRemote()) {
+    if (backend->supportsRemote() && backend->supportsNotif()) {
         data->notifEngines.push_back(backend.get());
+    }
+    if (backend->supportsRemote()) {
         data->connMd_[type] = conn_info;
         if ((data->tracer_ != nullptr) &&
             !backend->supportsCapability(nixl_backend_capability_t::TRACE_CONTEXT)) {
@@ -1553,6 +1550,27 @@ nixlAgent::queryXferBackend(const nixlXferReqH* req_hndl,
     NIXL_LOCK_GUARD(data->lock);
     backend = data->backendHandles_[req_hndl->engine->getType()].get();
     return NIXL_SUCCESS;
+}
+
+void
+nixlAgent::cancelXferReq(nixlXferReqH &req_hndl) const {
+    NIXL_TRACE_CORRELATION_SCOPE(
+        data->tracer_.get(), req_hndl.tracePostContext(), req_hndl.traceRequestId());
+    NIXL_TRACE_SCOPE(
+        trace_span, data->tracer_.get(), "nixl::cancelXferReq", nixl::trace::Kind::Generic);
+    NIXL_TRACE_ATTR(trace_span, "nixl.xfer_request_id", std::to_string(req_hndl.traceRequestId()));
+
+    NIXL_SHARED_LOCK_GUARD(data->lock);
+    if (req_hndl.status != NIXL_IN_PROG) {
+        NIXL_WARN << __FUNCTION__ << ": only an in-flight transfer request can be canceled";
+        return;
+    }
+    if (!req_hndl.engine->supportsCapability(nixl_backend_capability_t::XFER_CANCEL)) {
+        NIXL_DEBUG << "backend '" << req_hndl.engine->getType()
+                   << "' does not support canceling transfer requests";
+        return;
+    }
+    req_hndl.engine->cancelXfer(req_hndl.backendHandle);
 }
 
 /** Release only when safe; refusal preserves the request and its backend handle for retry. */

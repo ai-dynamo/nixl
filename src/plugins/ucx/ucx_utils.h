@@ -70,6 +70,15 @@ private:
     static void
     sendAmCallback(void *request, ucs_status_t status, void *user_data);
 
+    template<nixl_xfer_op_t Op>
+    [[nodiscard]] nixl_status_t
+    post(const void *buffer,
+         size_t count,
+         uint64_t raddr,
+         ucp_rkey_h rkey,
+         const ucp_request_param_t &param,
+         nixlUcxReq &req);
+
 public:
     void
     err_cb(ucp_ep_h ucp_ep, ucs_status_t status);
@@ -129,10 +138,15 @@ public:
 #ifdef HAVE_UCX_SGL_API
     /* Scatter-gather list (SGL) operations */
     [[nodiscard]] nixl_status_t
-    postSgl(const ucp_dt_local_sgl_t &local,
+    readSgl(const ucp_dt_local_sgl_t &local,
             const ucp_dt_remote_sgl_t &remote,
             size_t count,
             nixlUcxReq &req);
+    [[nodiscard]] nixl_status_t
+    writeSgl(const ucp_dt_local_sgl_t &local,
+             const ucp_dt_remote_sgl_t &remote,
+             size_t count,
+             nixlUcxReq &req);
 #endif
 
     [[nodiscard]] ucp_ep_h
@@ -186,15 +200,16 @@ private:
     supportsMemoryType(ucs_memory_type_t mem_type) const;
 
 public:
-    nixlUcxContext(const std::vector<std::string> &devs,
-                   bool prog_thread,
-                   unsigned long num_workers,
-                   nixl_thread_sync_t sync_mode,
-                   size_t num_device_channels,
-                   const std::string &engine_conf = "",
-                   const std::string &name = "",
-                   nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy =
-                       nixl_ucx_vram_memtype_hint_t::AUTO);
+    nixlUcxContext(
+        const std::vector<std::string> &devs,
+        bool prog_thread,
+        unsigned long num_workers,
+        nixl_thread_sync_t sync_mode,
+        size_t num_device_channels,
+        const std::string &engine_conf = "",
+        const std::string &name = "",
+        nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy = nixl_ucx_vram_memtype_hint_t::AUTO,
+        ucp_err_handling_mode_t err_handling_mode = UCP_ERR_HANDLING_MODE_PEER);
     nixlUcxContext(nixlUcxContext &&) = delete;
     nixlUcxContext(const nixlUcxContext &) = delete;
 
@@ -309,6 +324,12 @@ operator<<(std::ostream &os, const nixlUcxWorker &worker);
 
 [[nodiscard]] nixl_b_params_t
 get_ucx_backend_common_options();
+
+/**
+ * @brief Whether the mode is failover; false when UCX lacks failover
+ */
+[[nodiscard]] bool
+isFailoverErrHandlingMode(ucp_err_handling_mode_t mode) noexcept;
 
 [[nodiscard]] std::string_view
 ucx_err_mode_to_string(ucp_err_handling_mode_t t);
