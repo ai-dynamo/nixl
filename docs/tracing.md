@@ -229,6 +229,7 @@ backends/PRs):
 | `nixl::xfer.complete` | `Metadata` (event) | `nixl.xfer_request_id`, `nixl.xfer_execution` |
 | `nixl::xfer.error` | `Metadata` (event) | `nixl.xfer_request_id`, `nixl.xfer_execution`, `nixl.status`; `nixl.backend_status_code`, `nixl.backend_status_name` when the backend reports them |
 | `nixl::releaseXferReq` | `Generic` | `nixl.xfer_request_id`, `nixl.xfer_execution`, `nixl.status` |
+| `nixl::cancelXferReq` | `Generic` | `nixl.xfer_request_id`, `nixl.xfer_execution` |
 | `nixl::xferReq` | `Generic` | `nixl.xfer_request_id`, `nixl.xfer_execution` |
 | `nixl::makeConnection` | `Generic` | `remote_agent` |
 | `nixl::genNotif` | `Metadata` | `remote_agent` |
@@ -281,8 +282,8 @@ context and carrying its latest post's execution number, so a release refused wi
 A sampled request is itself a span, `nixl::xferReq`: the span its trace context
 identifies, from the request's creation until it is freed by a `releaseXferReq` that
 succeeds, or by a creation that fails after building it. It is emitted then, with its
-latest post's execution number, and its creation and release spans are inside its
-context.
+latest post's execution number, and its creation, cancel and release spans are inside
+its context.
 
 For a sampled request, each `postXferReq` span is the span that its post's trace context
 identifies (see "Backend phases"): a span id of its own, whose parent is the request's
@@ -391,9 +392,9 @@ identity current on that thread, and a backend reads it from its sink:
 
 - The sink's `currentIdentity()` returns the identity of the call only while a
   sampled `prepXfer` or `postXfer`, a sampled request's `releaseXferReq` (its `checkXfer`
-  and `releaseReqH`), or a `genNotif` given a context, runs on the calling thread, so a
-  backend that needs it later, at completion or on another thread, copies it during the
-  call.
+  and `releaseReqH`) or `cancelXferReq` (its `cancelXfer`), or a `genNotif` given a
+  context, runs on the calling thread, so a backend that needs it later, at completion
+  or on another thread, copies it during the call.
 - Outside those calls or on any other thread it returns null. Reading it at the wrong
   time is not an error, so a mistake shows only as a call that is not traced.
 - The current identity lives with the tracer, and the notification's trace tags also
@@ -467,8 +468,9 @@ to the same per-metric filter as every other metric (see
 [telemetry](telemetry.md)).
 
 A backend also sees the trace identity of the request it is executing, from its
-sink's `currentIdentity()` while `prepXfer` and `postXfer` run, and while a sampled
-request's `releaseXferReq` calls `checkXfer` and `releaseReqH` (see "Where a
+sink's `currentIdentity()` while `prepXfer` and `postXfer` run, while a sampled
+request's `releaseXferReq` calls `checkXfer` and `releaseReqH`, and while its
+`cancelXferReq` calls `cancelXfer` (see "Where a
 backend's trace state comes from"): the agent opens a `nixl::trace::Scope` around each
 when the request or post is sampled, and the pointer is null outside one, as for an
 unsampled one, in `prepMemView`, which has no request, or when an engine is called

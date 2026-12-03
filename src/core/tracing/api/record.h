@@ -67,9 +67,10 @@ enum class Record : std::uint8_t {
     WireInflightWrite,
     WireInflightRead,
     Span,
+    CancelXferReq,
 };
 
-inline constexpr std::size_t recordCount = static_cast<std::size_t>(Record::Span) + 1;
+inline constexpr std::size_t recordCount = static_cast<std::size_t>(Record::CancelXferReq) + 1;
 
 [[nodiscard]] constexpr std::string_view
 toStringView(Record record) noexcept {
@@ -128,6 +129,8 @@ toStringView(Record record) noexcept {
         return "nixl::wire.inflight.read";
     case Record::Span:
         return "nixl::span";
+    case Record::CancelXferReq:
+        return "nixl::cancelXferReq";
     }
     return "nixl::record";
 }
@@ -167,6 +170,7 @@ kindOf(Record record) noexcept {
     case Record::XferReq:
     case Record::ReleaseMemView:
     case Record::Span:
+    case Record::CancelXferReq:
         return Kind::Generic;
     }
     return Kind::Generic;
