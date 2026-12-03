@@ -43,9 +43,10 @@ VERSION="$(printf '%s\n' "${NIXL_BLOCK}" | sed -n 's/^ *"version": "\([^"]*\)",\
   || { echo "ERROR: no NIXL commit in dev/${WHEEL_BUILD}/build-manifest.json"; exit 1; }
 echo "Generating compliance data for nixl ${VERSION} @ ${COMMIT}"
 
-command -v python3 >/dev/null || { echo "ERROR: python3 is required"; exit 1; }
+command -v python3 >/dev/null || dnf install -y python3 >/dev/null
 command -v git >/dev/null || dnf install -y git >/dev/null
 command -v unzip >/dev/null || dnf install -y unzip >/dev/null
+command -v python3 >/dev/null || { echo "ERROR: python3 is required and could not be installed"; exit 1; }
 
 git clone --filter=blob:none --quiet "https://github.com/ai-dynamo/nixl.git" source
 git -C source checkout --quiet "${COMMIT}"
