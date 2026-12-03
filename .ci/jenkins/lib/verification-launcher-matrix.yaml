@@ -63,11 +63,11 @@ steps:
           // nixlbench + nixl, each on the job's default base image and on the
           // PyTorch release image. Empty base = the job's own default.
           def torchBase = 'nvcr.io/nvidia/pytorch'
-          // Keep the tag on the same NGC release as CUOBJ_DEV_IMAGE in
+          // Keep the tag on the same CUDA release as CUOBJ_DEV_IMAGE in
           // contrib/Dockerfile and benchmark/nixlbench/contrib/Dockerfile
-          // (26.08 = CUDA 13.4.1): they stage the cuObject dev files only when
-          // the base's libcuobjclient runtime matches them.
-          def torchTag = '26.08-py3'
+          // (26.08/26.09 = CUDA 13.4.1): they stage the cuObject dev files only
+          // when the base's libcuobjclient runtime matches them.
+          def torchTag = '26.09-py3'
           def containerRuns = [
               [buildTarget: 'nixlbench', base: '',         tag: ''],
               [buildTarget: 'nixl',      base: '',         tag: ''],

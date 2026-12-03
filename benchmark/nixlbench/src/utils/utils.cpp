@@ -222,6 +222,13 @@ NB_ARG_STRING(device_list,
 NB_ARG_STRING(etcd_endpoints,
               "",
               "ETCD server endpoints for communication (optional for storage backends)");
+NB_ARG_INT32(etcd_barrier_poll_ms,
+             3000,
+             "Interval in ms at which the ETCD runtime polls a barrier. A rank leaves a barrier "
+             "at its first poll after the last rank arrives, so ranks leave up to one interval "
+             "apart. Smaller values (e.g. 10) narrow that spread but increase load on the etcd "
+             "server while ranks wait. At most 3000, so a termination signal is seen within 3 s. "
+             "The barrier timeout does not depend on it.");
 
 NB_ARG_STRING(asio_address,
               "127.0.0.1",
@@ -361,10 +368,10 @@ NB_ARG_BOOL(gusli_try_use_uring,
 // UCX GPU Device API options
 NB_ARG_BOOL(use_device_api,
             false,
-            "Use UCX GPU Device API for GPU-kernel-initiated PUT transfers. "
-            "When enabled, --num_threads is repurposed as the CUDA kernel "
-            "block size (num_threads <= 32 -> THREAD level; > 32 -> WARP level, must be a "
-            "multiple of 32), and the internal CPU thread count is forced to 1.");
+            "Use the NIXL GPU Device API for GPU-kernel-initiated transfers: PUT (WRITE) "
+            "with UCX, GET (READ) with GPUNETIO. When enabled, --num_threads is repurposed "
+            "as the CUDA kernel block size (num_threads <= 32 -> THREAD level; > 32 -> WARP "
+            "level, must be a multiple of 32), and the internal CPU thread count is forced to 1.");
 NB_ARG_INT32(device_channel_num,
              1,
              "Number of logical Device API channels, default to 1. "
@@ -419,6 +426,7 @@ int xferBenchConfig::use_localized = -1;
 bool xferBenchConfig::use_hugepages = false;
 std::string xferBenchConfig::device_list = "";
 std::string xferBenchConfig::etcd_endpoints = "";
+int xferBenchConfig::etcd_barrier_poll_ms = 3000;
 std::string xferBenchConfig::asio_address = "127.0.0.1";
 std::uint16_t xferBenchConfig::asio_port = 12345;
 std::string xferBenchConfig::randomize_location_mode = "none";
@@ -500,20 +508,34 @@ validateDeviceAPIConfig() {
     if (!proxy && xferBenchConfig::device_mode != XFERBENCH_DEVICE_MODE_DIRECT) {
         return reject("device_mode must be direct or proxy");
     }
+    // GPUNETIO runs device GET directly on its native QP pool, with no progress thread.
+    const bool gpunetio = xferBenchConfig::backend == XFERBENCH_BACKEND_GPUNETIO;
 #ifndef HAVE_UCX_GPU_DEVICE_API
-    if (!proxy) {
+    if (!proxy && !gpunetio) {
         return reject("device_mode=direct needs UCX GPU Device API support, which is not enabled "
                       "in this build; set -Ducx_path=<path> with UCX GPU device headers available");
+    }
+#endif
+#ifndef NIXLBENCH_GPUNETIO_DEVICE_API
+    if (gpunetio) {
+        return reject("backend GPUNETIO needs the GPUNETIO device API, which is not enabled in "
+                      "this build; build NIXL with -Dgpunetio_device_api=enabled and DOCA 3.5+");
     }
 #endif
     if (xferBenchConfig::worker_type != XFERBENCH_WORKER_NIXL) {
         return reject("worker_type must be nixl");
     }
-    if (xferBenchConfig::backend != XFERBENCH_BACKEND_UCX) {
-        return reject("backend must be UCX");
-    }
-    if (xferBenchConfig::op_type != XFERBENCH_OP_WRITE) {
-        return reject("op_type must be WRITE");
+    if (gpunetio) {
+        if (proxy) {
+            return reject("backend GPUNETIO supports only device_mode=direct");
+        }
+        if (xferBenchConfig::op_type != XFERBENCH_OP_READ) {
+            return reject("backend GPUNETIO supports only op_type READ");
+        }
+    } else if (xferBenchConfig::backend != XFERBENCH_BACKEND_UCX) {
+        return reject("backend must be UCX or GPUNETIO");
+    } else if (xferBenchConfig::op_type != XFERBENCH_OP_WRITE) {
+        return reject("op_type must be WRITE with backend UCX");
     }
     if (xferBenchConfig::initiator_seg_type != XFERBENCH_SEG_TYPE_VRAM ||
         xferBenchConfig::target_seg_type != XFERBENCH_SEG_TYPE_VRAM) {
@@ -528,7 +550,7 @@ validateDeviceAPIConfig() {
                       << "progress threads" << std::endl;
             xferBenchConfig::enable_pt = false;
         }
-    } else if (!xferBenchConfig::enable_pt) {
+    } else if (!gpunetio && !xferBenchConfig::enable_pt) {
         return reject("--enable_pt must be set");
     }
     if (xferBenchConfig::mode != XFERBENCH_MODE_SG) {
@@ -540,7 +562,7 @@ validateDeviceAPIConfig() {
     if (xferBenchConfig::pipeline_depth != 1) {
         return reject("pipeline_depth must be 1");
     }
-    if (!proxy &&
+    if (!proxy && !gpunetio &&
         (std::getenv("NIXL_UCX_RC_GDA_NUM_CHANNELS") != nullptr ||
          std::getenv("UCX_RC_GDA_NUM_CHANNELS") != nullptr)) {
         return reject("NIXL_UCX_RC_GDA_NUM_CHANNELS and UCX_RC_GDA_NUM_CHANNELS must not be set; "
@@ -975,6 +997,12 @@ xferBenchConfig::loadParams(void) {
         return -1;
     }
     etcd_endpoints = NB_ARG(etcd_endpoints);
+    etcd_barrier_poll_ms = NB_ARG(etcd_barrier_poll_ms);
+    // barrier() sees a termination signal only at its next poll
+    if (etcd_barrier_poll_ms < 1 || etcd_barrier_poll_ms > 3000) {
+        std::cerr << "etcd_barrier_poll_ms must be between 1 and 3000" << std::endl;
+        return -1;
+    }
     asio_address = NB_ARG(asio_address);
     asio_port = NB_ARG(asio_port);
     randomize_location_mode = NB_ARG(randomize_location_mode);
@@ -1190,6 +1218,8 @@ xferBenchConfig::printConfig() {
             printOption("ETCD Endpoint ", "disabled (storage backend)");
         } else {
             printOption("ETCD Endpoint ", etcd_endpoints);
+            printOption("ETCD barrier poll interval (--etcd_barrier_poll_ms=N)",
+                        std::to_string(etcd_barrier_poll_ms));
         }
     } else if (runtime_type == XFERBENCH_RT_ASIO) {
         printOption("ASIO Address (--asio_address) ", asio_address);
