@@ -129,6 +129,7 @@ public:
         }
 
         // Stop the receive loop.
+        autoConnect_ = false;
         asio::error_code ec;
         socket_.shutdown(asio::ip::tcp::socket::shutdown_receive, ec);
 
@@ -196,7 +197,6 @@ private:
         generation_++;
         connectionRetryCount_++;
         NIXL_INFO << getLogPrefix() << " connecting to peer.";
-
 
         auto resolver = std::make_unique<asio::ip::tcp::resolver>(backend_.ioContext_);
         auto resolver_ptr = resolver.get();
@@ -274,7 +274,6 @@ private:
                                                                 receive_timeout,
                                                                 on_stop_action_t::STOP,
                                                                 std::move(read_complete)));
-
             return;
         };
 
@@ -452,8 +451,10 @@ private:
         asio::error_code ec;
         socket_.close(ec);
         connectionState_ = connection_state_t::CLOSED;
+        hasInflightSend_ = false;
 
-        if (autoConnect_ && connectionRetryCount_ < max_connection_retry_count) {
+        if (autoConnect_ && connectionRetryCount_ < max_connection_retry_count &&
+            connectionRetryTimer_.expiry() <= std::chrono::steady_clock::now()) {
             connectionRetryTimer_.expires_after(connection_retry_interval);
             connectionRetryTimer_.async_wait(
                 [shared_this = shared_from_this(),
