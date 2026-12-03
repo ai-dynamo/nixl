@@ -260,6 +260,7 @@ class nixlRemoteSection : public nixlMemSection {
     undo(const changes_t &changes) noexcept;
 
     std::string agentName;
+    bool valid_{true};
 
 public:
     explicit nixlRemoteSection(std::string agent_name) noexcept;
@@ -272,6 +273,16 @@ public:
     loadLocalData(nixlSecDescList mem_elms, nixlBackendEngine *backend);
     void
     removeLocalData(const nixl_reg_dlist_t &mem_elms, nixlBackendEngine &backend);
+    void
+    invalidate() noexcept {
+        valid_ = false;
+    }
+
+    [[nodiscard]] bool
+    isValid() const noexcept {
+        return valid_;
+    }
+
     ~nixlRemoteSection();
 };
 
