@@ -36,6 +36,7 @@ enum class nixl_backend_capability_t : uint64_t {
     LOCAL = 1ULL << 1, // Transfers within a node
     NOTIF = 1ULL << 2, // Transfer notifications, getNotifs() and genNotif()
     TRACE_CONTEXT = 1ULL << 3, // Carries the trace context to the peer, in-tree plugins only
+    XFER_CANCEL = 1ULL << 4, // Implements cancelXfer()
 };
 
 [[nodiscard]] constexpr nixl_backend_capability_t
@@ -58,6 +59,8 @@ backendCapabilityStr(const nixl_backend_capability_t cap) noexcept {
         return "NOTIF";
     case nixl_backend_capability_t::TRACE_CONTEXT:
         return "TRACE_CONTEXT";
+    case nixl_backend_capability_t::XFER_CANCEL:
+        return "XFER_CANCEL";
     }
     return "UNKNOWN";
 }
@@ -313,6 +316,17 @@ class nixlBackendEngine {
                          nixl_cost_t &method,
                          const nixl_opt_args_t *extra_params = nullptr) const {
             return NIXL_ERR_NOT_SUPPORTED;
+        }
+
+        // Starts the cancellation of an in-flight transfer. It must not block or free the
+        // handle. The checkXfer() return codes keep their meaning. A requested cancellation only
+        // makes NIXL_ERR_CANCELED more likely. The transfer can still end with any status.
+        // The backend logs its own errors. The agent calls it only if capabilities() has
+        // XFER_CANCEL, and may call it repeatedly for one handle.
+        virtual void
+        cancelXfer(nixlBackendReqH *handle) const {
+            NIXL_DEBUG << "backend '" << backendType
+                       << "' does not support canceling transfer requests";
         }
 };
 #endif
