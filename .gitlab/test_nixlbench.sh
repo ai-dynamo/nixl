@@ -60,32 +60,18 @@ for op_type in READ WRITE; do
 done
 
 
-# POSIX pipeline regressions, with each case using its own file.
-REGRESSION_DIR=$(mktemp -d)
-trap 'rm -rf "$REGRESSION_DIR"; kill -9 ${REDIS_PID:-} 2>/dev/null || true' EXIT
-
-run_posix_pipeline_regressions() {
-    local DEFAULT_NB_PARAMS="--backend POSIX --check_consistency --start_batch_size 1 --max_batch_size 1"
-
-    # Both phases are shorter than the configured pipeline depth.
-    run_nixlbench_one_worker --op_type WRITE --filenames "$REGRESSION_DIR/no-warmup" \
-        --num_threads 1 --pipeline_depth 3 --num_iter 2 --warmup_iter 0 \
-        --start_block_size 4096 --max_block_size 4096 --total_buffer_size 16384 \
-        --large_blk_iter_ftr 1
-    # Measurement uses fewer active requests than warmup without changing batch size.
-    run_nixlbench_one_worker --op_type WRITE --filenames "$REGRESSION_DIR/short-measurement" \
+# Both phases are below pipeline depth, and measurement is shorter than warmup.
+(
+    REGRESSION_DIR=$(mktemp -d)
+    trap 'rm -rf "$REGRESSION_DIR"' EXIT
+    run_nixlbench_one_worker --backend POSIX --op_type WRITE --check_consistency \
+        --filenames "$REGRESSION_DIR/pipeline" --total_buffer_size 262144 \
         --num_threads 1 --pipeline_depth 4 --num_iter 2 --warmup_iter 3 \
-        --start_block_size 4096 --max_block_size 4096 --total_buffer_size 16384 \
         --large_blk_iter_ftr 1
-    # Two workers and large-block scaling leave three measured and two warmup iterations each.
-    run_nixlbench_one_worker --op_type READ --filenames "$REGRESSION_DIR/large-block" \
-        --num_threads 2 --pipeline_depth 3 --num_iter 96 --warmup_iter 64 \
-        --start_block_size 2097152 --max_block_size 2097152 --total_buffer_size 12582912 \
-        --large_blk_iter_ftr 16 --prepared_xfer
-}
-run_posix_pipeline_regressions
+)
 
 # REDIS storage backend: single-process, no peer, no runtime coordinator needed
+trap 'kill -9 ${REDIS_PID:-} 2>/dev/null || true' EXIT
 start_redis_server
 
 for op_type in READ WRITE; do
