@@ -16,6 +16,7 @@ use nixl_store_types::internal::{PeerId, RequestSeq, RpcSessionId};
 use nixl_store_types::manager_rpc::{PROTOCOL_VERSION, wire};
 
 const VALUE_LENGTH: u64 = 4096;
+const NANOS_PER_SECOND: u32 = 1_000_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Mode {
@@ -43,7 +44,7 @@ struct Args {
     #[arg(long)]
     manager_in_flight: Option<usize>,
 
-    /// Measured SizeQuery requests per client in unidirectional and reply-bypass modes.
+    /// Measured SizeQuery requests per client in fixed-count runs.
     #[arg(long, default_value_t = 100_000)]
     requests: usize,
 
@@ -51,9 +52,13 @@ struct Args {
     #[arg(long, default_value_t = 10_000)]
     warmup: usize,
 
-    /// Common measurement window in bidirectional mode.
+    /// Common measurement window for bidirectional and rate-controlled runs.
     #[arg(long, default_value_t = 3)]
     duration_secs: u64,
+
+    /// Total scheduled SizeQuery requests per second across all clients.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(NANOS_PER_SECOND)))]
+    rate: Option<u32>,
 
     /// Manager requests queued behind one in-flight request per client in reply-bypass mode.
     #[arg(long, default_value_t = 32)]
@@ -77,6 +82,10 @@ struct Args {
 }
 
 impl Args {
+    fn timed(self) -> bool {
+        self.mode == Mode::Bidirectional || self.rate.is_some()
+    }
+
     fn manager_window(self) -> usize {
         match self.mode {
             Mode::Unidirectional | Mode::Bidirectional => self.depth,
@@ -88,7 +97,7 @@ impl Args {
     }
 
     fn measurement(self, start: Instant) -> RunLength {
-        if self.mode == Mode::Bidirectional {
+        if self.timed() {
             RunLength::Until(
                 start
                     .checked_add(Duration::from_secs(self.duration_secs))
@@ -106,15 +115,72 @@ enum RunLength {
     Until(Instant),
 }
 
+struct ArrivalSchedule {
+    start: Instant,
+    rate: u32,
+    offered: usize,
+    stride: usize,
+    next_slot: usize,
+}
+
+impl ArrivalSchedule {
+    fn next_arrival(&self) -> Option<Instant> {
+        if self.next_slot >= self.offered {
+            return None;
+        }
+        let nanos_per_second = u128::from(NANOS_PER_SECOND);
+        let offset = (self.next_slot as u128 * nanos_per_second).div_ceil(u128::from(self.rate));
+        Some(
+            self.start
+                + Duration::new(
+                    (offset / nanos_per_second) as u64,
+                    (offset % nanos_per_second) as u32,
+                ),
+        )
+    }
+
+    fn remaining(&self) -> usize {
+        self.offered
+            .saturating_sub(self.next_slot)
+            .div_ceil(self.stride)
+    }
+
+    fn enqueue_due(
+        &mut self,
+        now: Instant,
+        waiting: &mut VecDeque<Instant>,
+        capacity: usize,
+    ) -> usize {
+        let Some(elapsed) = now.checked_duration_since(self.start) else {
+            return 0;
+        };
+        // A slot rounded up to a nanosecond is due exactly when elapsed time reaches it.
+        let due = elapsed.as_nanos() * u128::from(self.rate) / u128::from(NANOS_PER_SECOND) + 1;
+        let due = due.min(self.offered as u128) as usize;
+        let arrivals = due.saturating_sub(self.next_slot).div_ceil(self.stride);
+        let admitted = arrivals.min(capacity - waiting.len());
+        for _ in 0..admitted {
+            waiting.push_back(self.next_arrival().expect("due arrival"));
+            self.next_slot = self.next_slot.saturating_add(self.stride);
+        }
+        let missed = arrivals - admitted;
+        self.next_slot = self
+            .next_slot
+            .saturating_add(missed.saturating_mul(self.stride));
+        missed
+    }
+}
+
 #[derive(Default)]
 struct Samples {
     latencies: Vec<Duration>,
     drained: usize,
+    missed: usize,
 }
 
 impl Samples {
-    fn record(&mut self, length: RunLength, sent: Instant, received: Instant) {
-        self.latencies.push(received.duration_since(sent));
+    fn record(&mut self, length: RunLength, started: Instant, received: Instant) {
+        self.latencies.push(received.duration_since(started));
         self.drained += usize::from(matches!(length, RunLength::Until(end) if received >= end));
     }
 
@@ -151,6 +217,18 @@ struct Stats {
     max_us: f64,
 }
 
+impl Stats {
+    const NO_SAMPLES: Self = Self {
+        completed: 0,
+        drained: 0,
+        rate: 0.0,
+        p50_us: f64::NAN,
+        p99_us: f64::NAN,
+        p999_us: f64::NAN,
+        max_us: f64::NAN,
+    };
+}
+
 struct Window<C> {
     credits: Vec<C>,
     pending: VecDeque<(RequestSeq, Instant)>,
@@ -182,19 +260,23 @@ impl<C> Window<C> {
             if matches!(length, RunLength::Until(end) if sent >= end) {
                 break;
             }
-            let credit = self.credits.pop().expect("available request credit");
-            self.pending.push_back((submit(credit, request), sent));
-            self.submitted += 1;
+            self.submit(sent, |credit| submit(credit, request));
         }
         self.submitted - before
     }
 
+    fn submit(&mut self, started: Instant, issue: impl FnOnce(C) -> RequestSeq) {
+        let credit = self.credits.pop().expect("available request credit");
+        self.pending.push_back((issue(credit), started));
+        self.submitted += 1;
+    }
+
     fn complete(&mut self, sequence: u64, credit: C) -> Instant {
         // Each connection has a single responder in each direction.
-        let (expected, sent) = self.pending.pop_front().expect("outstanding request");
+        let (expected, started) = self.pending.pop_front().expect("outstanding request");
         assert_eq!(sequence, expected.get());
         self.credits.push(credit);
-        sent
+        started
     }
 }
 
@@ -299,23 +381,107 @@ impl NsClientWorkload {
             }
             let response = self.responses.blocking_recv().expect("size query response");
             let received = Instant::now();
-            assert_eq!(response.message.session_id, self.session.get());
-            assert!(matches!(
-                response.message.payload,
-                Some(wire::message::Payload::SizeQueryResponse(
-                    wire::SizeQueryResponse {
-                        outcome: Some(wire::size_query_response::Outcome::Size(wire::ObjectSize {
-                            value_length: VALUE_LENGTH,
-                        })),
-                    }
-                )),
-            ));
-            let sent = self.window.complete(
-                response.message.sequence,
-                response.credit.expect("returned request credit"),
-            );
-            samples.record(length, sent, received);
+            self.record_reply(length, response, received, samples);
         }
+    }
+
+    fn relay_responses(
+        &self,
+    ) -> (
+        mpsc::Receiver<nsclient::IncomingResponse>,
+        thread::JoinHandle<()>,
+    ) {
+        let queue = self.responses.clone();
+        let (sender, receiver) = mpsc::sync_channel(self.window.credits.len());
+        let relay = thread::spawn(move || {
+            while let Some(response) = queue.blocking_recv() {
+                if sender.send(response).is_err() {
+                    break;
+                }
+            }
+        });
+        (receiver, relay)
+    }
+
+    fn exchange_at_rate(
+        &mut self,
+        mut schedule: ArrivalSchedule,
+        end: Instant,
+        replies: mpsc::Receiver<nsclient::IncomingResponse>,
+        samples: &mut Samples,
+    ) {
+        let length = RunLength::Until(end);
+        self.window.submitted = 0;
+        let backlog_limit = self.window.credits.len();
+        let mut waiting = VecDeque::new();
+        let mut reply = None;
+        let mut observed_at = Instant::now();
+        while observed_at < end {
+            // Free credits let arrivals go straight to RPC, in addition to the waiting backlog.
+            let capacity = backlog_limit + self.window.credits.len();
+            // Count arrivals through the reply's dequeue time before returning its credit.
+            samples.missed += schedule.enqueue_due(observed_at, &mut waiting, capacity);
+            if let Some(response) = reply.take() {
+                self.record_reply(length, response, observed_at, samples);
+            }
+            while !self.window.credits.is_empty() && !waiting.is_empty() {
+                let request = self.request.clone();
+                if Instant::now() >= end {
+                    break;
+                }
+                let arrival = waiting.pop_front().expect("queued arrival");
+                self.window.submit(arrival, |credit| {
+                    self.rpc
+                        .size_query(credit, request)
+                        .expect("submit size query")
+                });
+            }
+            // Without a credit we can account for elapsed arrivals when a reply returns one.
+            let wake_at = if self.window.credits.is_empty() {
+                end
+            } else {
+                schedule.next_arrival().unwrap_or(end)
+            };
+            reply = match replies.recv_timeout(wake_at.saturating_duration_since(Instant::now())) {
+                Ok(reply) => Some(reply),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("size query response relay"),
+            };
+            observed_at = Instant::now();
+        }
+        samples.missed += waiting.len() + schedule.remaining();
+        if let Some(response) = reply {
+            self.record_reply(length, response, observed_at, samples);
+        }
+        while !self.window.pending.is_empty() {
+            let response = replies.recv().expect("drain size query response");
+            self.record_reply(length, response, Instant::now(), samples);
+        }
+    }
+
+    fn record_reply(
+        &mut self,
+        length: RunLength,
+        response: nsclient::IncomingResponse,
+        received: Instant,
+        samples: &mut Samples,
+    ) {
+        assert_eq!(response.message.session_id, self.session.get());
+        assert!(matches!(
+            response.message.payload,
+            Some(wire::message::Payload::SizeQueryResponse(
+                wire::SizeQueryResponse {
+                    outcome: Some(wire::size_query_response::Outcome::Size(wire::ObjectSize {
+                        value_length: VALUE_LENGTH,
+                    })),
+                }
+            )),
+        ));
+        let started = self.window.complete(
+            response.message.sequence,
+            response.credit.expect("returned request credit"),
+        );
+        samples.record(length, started, received);
     }
 }
 
@@ -432,6 +598,7 @@ struct ClientResult {
     finished: Instant,
     samples: Samples,
     held_fence: Option<(nsclient::IncomingQueue, Fence)>,
+    response_relay: Option<thread::JoinHandle<()>>,
 }
 
 fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str> {
@@ -480,7 +647,7 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
     let start = Arc::new(OnceLock::new());
     let mut endpoints = Vec::with_capacity(args.clients);
     let mut clients = Vec::with_capacity(args.clients);
-    let mut responders = Vec::new();
+    let mut client_helpers = Vec::new();
     for index in 0..args.clients {
         let mut endpoint = nsclient::Rpc::new(nsclient::RpcConfig {
             client_id_suffix: Some(format!("rpc-bench-{index}")),
@@ -505,7 +672,7 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
         let requests = endpoint.incoming_requests();
         if args.mode == Mode::Bidirectional {
             let requests = requests.clone();
-            responders.push(thread::spawn(move || {
+            client_helpers.push(thread::spawn(move || {
                 while let Some(message) = requests.blocking_recv() {
                     answer(fence(message));
                 }
@@ -520,20 +687,46 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
                 // Leave the Manager's sole in-flight slot occupied throughout the run.
                 fence(requests.blocking_recv().expect("first Manager read fence"))
             });
-            let sample_capacity = if args.mode == Mode::Bidirectional {
+            let sample_capacity = if args.timed() {
                 args.warmup
             } else {
                 args.requests.max(args.warmup)
             };
             let mut samples = Samples {
                 latencies: Vec::with_capacity(sample_capacity),
-                drained: 0,
+                ..Samples::default()
             };
             workload.exchange(RunLength::Requests(args.warmup), &mut samples);
             samples.latencies.clear();
+            let pace = args.rate.map(|rate| {
+                let offered = expected_requests.expect("rate-controlled arrival count");
+                let sample_capacity = offered.div_ceil(args.clients);
+                if let Err(error) = samples.latencies.try_reserve_exact(sample_capacity) {
+                    eprintln!("could not preallocate rate-mode latency samples: {error}");
+                }
+                (rate, offered, workload.relay_responses())
+            });
             ready.send(()).expect("report client warmup completion");
             drop(ready);
-            workload.exchange(args.measurement(*start.wait()), &mut samples);
+            let started_at = *start.wait();
+            let length = args.measurement(started_at);
+            let response_relay = if let Some((rate, offered, (replies, relay))) = pace {
+                let RunLength::Until(end) = length else {
+                    unreachable!("rate-controlled runs are timed");
+                };
+                let schedule = ArrivalSchedule {
+                    start: started_at,
+                    rate,
+                    offered,
+                    stride: args.clients,
+                    next_slot: index,
+                };
+                workload.exchange_at_rate(schedule, end, replies, &mut samples);
+                Some(relay)
+            } else {
+                workload.exchange(length, &mut samples);
+                None
+            };
             let finished = Instant::now();
             let held_fence = held_fence.map(|held| {
                 assert!(
@@ -546,6 +739,7 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
                 finished,
                 samples,
                 held_fence,
+                response_relay,
             }
         }));
         endpoints.push(endpoint);
@@ -633,6 +827,8 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
         }
         samples.latencies.extend(result.samples.latencies);
         samples.drained += result.samples.drained;
+        samples.missed += result.samples.missed;
+        client_helpers.extend(result.response_relay);
     }
     if let Some(mut workload) = backlog {
         for _ in 0..total_manager_credits {
@@ -643,8 +839,8 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
     for endpoint in &mut endpoints {
         endpoint.shutdown().expect("stop NSClient RPC");
     }
-    for responder in responders {
-        responder.join().expect("NSClient benchmark responder");
+    for helper in client_helpers {
+        helper.join().expect("NSClient benchmark helper");
     }
     manager.shutdown().expect("stop Manager RPC");
     let registrations_per_queue: Vec<_> = handlers
@@ -658,12 +854,15 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
         .collect::<Vec<_>>()
         .join(",");
 
+    let missed = samples.missed;
     if let Some(expected) = expected_requests {
-        assert_eq!(samples.latencies.len(), expected);
+        assert_eq!(samples.latencies.len() + missed, expected);
     }
-    let stats = samples
-        .summarize(elapsed)
-        .ok_or("no latency samples in the NSClient-to-Manager direction")?;
+    let stats = match samples.summarize(elapsed) {
+        Some(stats) => stats,
+        None if args.rate.is_some() => Stats::NO_SAMPLES,
+        None => return Err("no latency samples in the NSClient-to-Manager direction"),
+    };
     let reverse = reverse
         .map(|samples| {
             samples
@@ -672,6 +871,14 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
         })
         .transpose()?;
     let mode = args.mode.to_possible_value().expect("benchmark mode");
+    let rate_fields = args.rate.map_or_else(String::new, |rate| {
+        let offered = expected_requests.expect("rate-controlled arrival count");
+        let missed_fraction = missed as f64 / offered as f64;
+        format!(
+            " offered_rpc_per_s={rate} offered={offered} missed={missed} \
+             missed_fraction={missed_fraction} latency_scope=replies"
+        )
+    });
     println!(
         concat!(
             "clients={} depth={} requests_per_client={} warmup_per_client={} request_queues={} ",
@@ -679,15 +886,11 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
             "send_batch_frames={} receive_batch_frames={} completed={} elapsed_s={:.6} ",
             "rpc_per_s={:.2} p50_us={:.3} p99_us={:.3} p999_us={:.3} max_us={:.3} mode={} ",
             "direction=nsclient-to-manager drained={} blocked_requests_per_client={} ",
-            "manager_in_flight={}",
+            "manager_in_flight={}{}",
         ),
         args.clients,
         args.depth,
-        if args.mode == Mode::Bidirectional {
-            0
-        } else {
-            args.requests
-        },
+        if args.timed() { 0 } else { args.requests },
         args.warmup,
         args.request_queues,
         registrations_per_queue,
@@ -708,6 +911,7 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
             0
         },
         manager_in_flight,
+        rate_fields,
     );
     if let Some(reverse) = reverse {
         println!(
@@ -758,12 +962,27 @@ fn main() -> ExitCode {
         );
         assert!(limit > 0, "--manager-in-flight must be positive");
     }
-    let expected_requests = if args.mode == Mode::Bidirectional {
+    if args.rate.is_some() {
+        assert!(
+            args.mode == Mode::Unidirectional,
+            "--rate requires unidirectional mode"
+        );
+    }
+    if args.timed() {
         assert!(args.duration_secs > 0, "--duration-secs must be positive");
         assert!(
             args.duration_secs < args.timeout_secs,
             "--duration-secs must be less than --timeout-secs"
         );
+    }
+    let expected_requests = if let Some(rate) = args.rate {
+        Some(
+            u64::from(rate)
+                .checked_mul(args.duration_secs)
+                .and_then(|total| usize::try_from(total).ok())
+                .expect("total scheduled request count"),
+        )
+    } else if args.timed() {
         None
     } else {
         assert!(args.requests > 0, "--requests must be positive");
@@ -798,6 +1017,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scheduled_arrivals_are_staggered_and_rounded_from_the_common_start() {
+        let start = Instant::now();
+        let mut even = ArrivalSchedule {
+            start,
+            rate: 3,
+            offered: 6,
+            stride: 2,
+            next_slot: 0,
+        };
+        let mut odd = ArrivalSchedule {
+            next_slot: 1,
+            ..even
+        };
+        let at = |nanos| start + Duration::from_nanos(nanos);
+        let mut waiting = VecDeque::new();
+
+        assert_eq!(odd.next_arrival(), Some(at(333_333_334)));
+        assert_eq!(odd.enqueue_due(at(333_333_333), &mut waiting, 3), 0);
+        assert!(waiting.is_empty());
+        assert_eq!(odd.enqueue_due(at(333_333_334), &mut waiting, 3), 0);
+        assert_eq!(waiting.pop_front(), Some(at(333_333_334)));
+        assert_eq!(odd.next_arrival(), Some(at(1_000_000_000)));
+        assert_eq!(odd.enqueue_due(at(2_000_000_000), &mut waiting, 3), 0);
+        assert_eq!(waiting, [at(1_000_000_000), at(1_666_666_667)]);
+        assert_eq!(odd.remaining(), 0);
+
+        waiting.clear();
+        assert_eq!(even.enqueue_due(at(2_000_000_000), &mut waiting, 3), 0);
+        assert_eq!(waiting, [start, at(666_666_667), at(1_333_333_334)]);
+        assert_eq!(even.next_arrival(), None);
+    }
+
+    #[test]
+    fn overdue_arrivals_keep_only_the_oldest_that_fit() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut schedule = ArrivalSchedule {
+            start,
+            rate: 10,
+            offered: 10,
+            stride: 1,
+            next_slot: 0,
+        };
+        let mut waiting = VecDeque::new();
+
+        assert_eq!(schedule.enqueue_due(at(500), &mut waiting, 2), 4);
+        assert_eq!(waiting, [start, at(100)]);
+        assert_eq!(schedule.next_arrival(), Some(at(600)));
+        waiting.pop_front();
+        assert_eq!(schedule.enqueue_due(at(700), &mut waiting, 2), 1);
+        assert_eq!(waiting, [at(100), at(600)]);
+        assert_eq!(schedule.remaining(), 2);
+    }
+
+    #[test]
+    fn paced_latency_includes_waiting_for_credit_and_retains_late_replies() {
+        let arrival = Instant::now();
+        let submitted = arrival + Duration::from_micros(80);
+        let received = submitted + Duration::from_micros(20);
+        let length = RunLength::Until(submitted);
+        let mut window = Window::new(vec![()]);
+        let mut samples = Samples::default();
+        window.submit(arrival, |()| RequestSeq::new(1));
+        samples.record(length, window.complete(1, ()), received);
+
+        assert_eq!(samples.latencies, [Duration::from_micros(100)]);
+        assert_eq!(samples.drained, 1);
+    }
+
+    #[test]
     fn empty_measurement_has_no_latency_summary() {
         assert!(Samples::default().summarize(1.0).is_none());
     }
@@ -807,6 +1096,7 @@ mod tests {
         let samples = Samples {
             latencies: (1..=1_001).rev().map(Duration::from_micros).collect(),
             drained: 1,
+            ..Samples::default()
         };
         let stats = samples.summarize(1.0).unwrap();
 
