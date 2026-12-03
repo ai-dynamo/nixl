@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -39,15 +40,13 @@ namespace agent {
         class ZeroLenAgentHelper {
         public:
             explicit ZeroLenAgentHelper(const std::string &name) {
-                trace_env_.addVar("NIXL_TRACE_BACKENDS", "");
-                trace_env_.addVar("NIXL_TRACE_SAMPLE_RATIO", "0");
                 nixlAgentConfig cfg;
                 cfg.useProgThread = true;
                 agent_ = std::make_unique<nixlAgent>(name, cfg);
             }
 
             ~ZeroLenAgentHelper() {
-                // Destroy agent before gmock_engine_ so backend cleanup callbacks stay valid.
+                // Destroy agent before gmockEngine_ so backend cleanup callbacks stay valid.
                 agent_.reset();
             }
 
@@ -58,25 +57,36 @@ namespace agent {
 
             mocks::GMockBackendEngine &
             mock() {
-                return gmock_engine_;
+                return gmockEngine_;
             }
 
             nixl_status_t
             createMockBackend(nixlBackendH *&backend) {
                 nixl_b_params_t params;
-                gmock_engine_.SetToParams(params);
+                gmockEngine_.SetToParams(params);
                 return agent_->createBackend(GetMockBackendName(), params, backend);
             }
 
         private:
-            ScopedEnv trace_env_;
-            testing::NiceMock<mocks::GMockBackendEngine> gmock_engine_;
+            testing::NiceMock<mocks::GMockBackendEngine> gmockEngine_;
             std::unique_ptr<nixlAgent> agent_;
+        };
+
+        class agentZeroLengthXfer : public ::testing::Test {
+        protected:
+            void
+            SetUp() override {
+                traceEnv_.addVar("NIXL_TRACE_BACKENDS", "");
+                traceEnv_.addVar("NIXL_TRACE_SAMPLE_RATIO", "0");
+            }
+
+        private:
+            ScopedEnv traceEnv_;
         };
 
     } // namespace
 
-    TEST(agentZeroLengthXfer, DropsZeroLengthMemoryDescriptorsAndCompressesNonZeroRuns) {
+    TEST_F(agentZeroLengthXfer, DropsZeroLengthMemoryDescriptorsAndCompressesNonZeroRuns) {
         ZeroLenAgentHelper helper(kLocalAgent);
         nixlAgent *agent = helper.agent();
         nixlBackendH *backend = nullptr;
@@ -165,7 +175,7 @@ namespace agent {
         EXPECT_EQ(agent->deregisterMem(reg_dlist), NIXL_SUCCESS);
     }
 
-    TEST(agentZeroLengthXfer, AllZeroOnlyMemoryLifecycleSingleAndDualAgent) {
+    TEST_F(agentZeroLengthXfer, AllZeroOnlyMemoryLifecycleSingleAndDualAgent) {
         ZeroLenAgentHelper local_helper(kLocalAgent);
         ZeroLenAgentHelper remote_helper(kRemoteAgent);
         for (auto *h : {&local_helper, &remote_helper}) {
@@ -257,7 +267,7 @@ namespace agent {
         verify(VRAM_SEG, kRemoteAgent);
     }
 
-    TEST(agentZeroLengthXfer, PreservesZeroLengthStorageAfterZeroOnlyMemoryRegistration) {
+    TEST_F(agentZeroLengthXfer, PreservesZeroLengthStorageDescriptors) {
         ZeroLenAgentHelper helper(kLocalAgent);
         nixlAgent *agent = helper.agent();
         auto &mock = helper.mock();
@@ -269,16 +279,17 @@ namespace agent {
 
         // Zero-length DRAM must be skipped by registerMem/deregisterMem, while FILE/BLK/OBJ must
         // not.
-        EXPECT_CALL(mock, registerMem(testing::_, DRAM_SEG, testing::_)).Times(0);
+        EXPECT_CALL(mock, registerMem(testing::Field(&nixlBlobDesc::len, 0u), DRAM_SEG, testing::_))
+            .Times(0);
         for (const nixl_mem_t seg : {FILE_SEG, BLK_SEG, OBJ_SEG}) {
             EXPECT_CALL(mock, registerMem(testing::Field(&nixlBlobDesc::len, 0u), seg, testing::_))
                 .Times(1);
         }
-        EXPECT_CALL(mock, deregisterMem).Times(3);
+        EXPECT_CALL(mock, deregisterMem).Times(4);
 
-        nixl_reg_dlist_t dram_reg(DRAM_SEG);
-        dram_reg.addDesc(nixlBlobDesc(0, 0, 0));
-        ASSERT_EQ(agent->registerMem(dram_reg), NIXL_SUCCESS);
+        nixl_reg_dlist_t zero_dram_reg(DRAM_SEG);
+        zero_dram_reg.addDesc(nixlBlobDesc(0, 0, 0));
+        ASSERT_EQ(agent->registerMem(zero_dram_reg), NIXL_SUCCESS);
 
         for (const nixl_mem_t seg : {BLK_SEG, OBJ_SEG}) {
             nixl_reg_dlist_t reg(seg);
@@ -291,10 +302,42 @@ namespace agent {
         file_reg.addDesc(nixlBlobDesc(0, 0, 1, "zero_file"));
         ASSERT_EQ(agent->registerMem(file_reg), NIXL_SUCCESS);
 
-        // Even with only zero-length DRAM registered, DRAM->FILE transfers must still be forwarded.
-        nixl_xfer_dlist_t local_xfer(DRAM_SEG), remote_xfer(FILE_SEG);
-        local_xfer.addDesc(nixlBasicDesc(0, 0, 0));
-        remote_xfer.addDesc(nixlBasicDesc(0, 0, 1));
+        // Uncovered zero-length DRAM against storage must fail with NIXL_ERR_NOT_FOUND rather than
+        // passing a null metadataP to the backend.
+        nixl_xfer_dlist_t uncov_dram(DRAM_SEG), remote_file(FILE_SEG);
+        uncov_dram.addDesc(nixlBasicDesc(0, 0, 0));
+        remote_file.addDesc(nixlBasicDesc(0, 0, 1));
+        EXPECT_CALL(mock, prepXfer).Times(0);
+
+        nixlXferReqH *req = nullptr;
+        EXPECT_EQ(agent->createXferReq(NIXL_WRITE, uncov_dram, remote_file, kLocalAgent, req),
+                  NIXL_ERR_NOT_FOUND);
+
+        nixlDlistH *uncov_ld = nullptr;
+        nixlDlistH *rd = nullptr;
+        ASSERT_EQ(agent->prepXferDlist(uncov_dram, uncov_ld), NIXL_SUCCESS);
+        ASSERT_EQ(agent->prepXferDlist(kLocalAgent, remote_file, rd), NIXL_SUCCESS);
+        const std::vector<int> idx{0};
+        EXPECT_EQ(agent->makeXferReq(NIXL_READ, *uncov_ld, idx, *rd, idx, req), NIXL_ERR_NOT_FOUND);
+        EXPECT_EQ(agent->releasedDlistH(uncov_ld), NIXL_SUCCESS);
+
+        // Register a covering DRAM buffer: zero-length DRAM->FILE transfers must now be forwarded
+        // with the covering registration's metadataP.
+        std::vector<char> memory(128);
+        const auto base = reinterpret_cast<uintptr_t>(memory.data());
+        nixlBackendMD dram_meta(false);
+        EXPECT_CALL(
+            mock,
+            registerMem(testing::Field(&nixlBlobDesc::len, memory.size()), DRAM_SEG, testing::_))
+            .Times(1)
+            .WillOnce(testing::DoAll(testing::SetArgReferee<2>(&dram_meta),
+                                     testing::Return(NIXL_SUCCESS)));
+        nixl_reg_dlist_t dram_reg(DRAM_SEG);
+        dram_reg.addDesc(nixlBlobDesc(base, memory.size(), 0));
+        ASSERT_EQ(agent->registerMem(dram_reg), NIXL_SUCCESS);
+
+        nixl_xfer_dlist_t cov_dram(DRAM_SEG);
+        cov_dram.addDesc(nixlBasicDesc(base, 0, 0));
         nixl_meta_dlist_t seen_src(DRAM_SEG), seen_dst(FILE_SEG);
         EXPECT_CALL(mock, prepXfer)
             .Times(2)
@@ -302,118 +345,281 @@ namespace agent {
                                            testing::SaveArg<2>(&seen_dst),
                                            testing::Return(NIXL_SUCCESS)));
 
-        nixlXferReqH *req = nullptr;
-        ASSERT_EQ(agent->createXferReq(NIXL_WRITE, local_xfer, remote_xfer, kLocalAgent, req),
+        ASSERT_EQ(agent->createXferReq(NIXL_WRITE, cov_dram, remote_file, kLocalAgent, req),
                   NIXL_SUCCESS);
         ASSERT_EQ(seen_src.descCount(), 1);
         ASSERT_EQ(seen_dst.descCount(), 1);
         EXPECT_EQ(seen_src[0].len, 0u);
+        EXPECT_EQ(seen_src[0].metadataP, &dram_meta);
         EXPECT_EQ(seen_dst[0].len, 0u);
         EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
 
-        nixlDlistH *ld = nullptr;
-        nixlDlistH *rd = nullptr;
-        ASSERT_EQ(agent->prepXferDlist(local_xfer, ld), NIXL_SUCCESS);
-        ASSERT_EQ(agent->prepXferDlist(kLocalAgent, remote_xfer, rd), NIXL_SUCCESS);
-        const std::vector<int> idx{0};
-        ASSERT_EQ(agent->makeXferReq(NIXL_READ, *ld, idx, *rd, idx, req), NIXL_SUCCESS);
+        nixlDlistH *cov_ld = nullptr;
+        ASSERT_EQ(agent->prepXferDlist(cov_dram, cov_ld), NIXL_SUCCESS);
+        ASSERT_EQ(agent->makeXferReq(NIXL_READ, *cov_ld, idx, *rd, idx, req), NIXL_SUCCESS);
         ASSERT_EQ(seen_src.descCount(), 1);
         ASSERT_EQ(seen_dst.descCount(), 1);
         EXPECT_EQ(seen_src[0].len, 0u);
+        EXPECT_EQ(seen_src[0].metadataP, &dram_meta);
         EXPECT_EQ(seen_dst[0].len, 0u);
         EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
 
-        EXPECT_EQ(agent->releasedDlistH(ld), NIXL_SUCCESS);
+        EXPECT_EQ(agent->releasedDlistH(cov_ld), NIXL_SUCCESS);
         EXPECT_EQ(agent->releasedDlistH(rd), NIXL_SUCCESS);
+        EXPECT_EQ(agent->deregisterMem(zero_dram_reg), NIXL_SUCCESS);
         EXPECT_EQ(agent->deregisterMem(dram_reg), NIXL_SUCCESS);
         EXPECT_EQ(agent->deregisterMem(file_reg), NIXL_SUCCESS);
     }
 
-    TEST(agentZeroLengthXfer, PreppedAllZeroPrefersNotifCapableBackend) {
-        ZeroLenAgentHelper helper(kLocalAgent);
-        nixlAgent *agent = helper.agent();
-
-        std::vector<nixl_backend_t> plugins;
-        ASSERT_EQ(agent->getAvailPlugins(plugins), NIXL_SUCCESS);
-        if (std::find(plugins.begin(), plugins.end(), "UCX") == plugins.end()) {
-            GTEST_SKIP() << "UCX plugin not available";
-        }
-
-        // Create a local-only mock backend without notification support alongside UCX, and register
-        // a non-zero DRAM buffer only on the mock backend so the section intersection is non-empty.
-        auto &mock = helper.mock();
-        ON_CALL(mock, supportsRemote()).WillByDefault(testing::Return(false));
-        ON_CALL(mock, supportsLocal()).WillByDefault(testing::Return(true));
-        ON_CALL(mock, capabilities())
-            .WillByDefault(testing::Return(nixl_backend_capability_t::NONE));
-
-        nixlBackendH *mock_bknd = nullptr;
-        nixlBackendH *ucx_bknd = nullptr;
-        ASSERT_EQ(helper.createMockBackend(mock_bknd), NIXL_SUCCESS);
-        nixl_b_params_t ucx_params;
-        ASSERT_EQ(agent->createBackend("UCX", ucx_params, ucx_bknd), NIXL_SUCCESS);
-
-        std::vector<char> dummy(64);
-        nixl_reg_dlist_t mock_only_reg(DRAM_SEG);
-        mock_only_reg.addDesc(
-            nixlBlobDesc(reinterpret_cast<uintptr_t>(dummy.data()), dummy.size(), 0));
-        nixl_opt_args_t mock_only_args;
-        mock_only_args.backends.push_back(mock_bknd);
-        ASSERT_EQ(agent->registerMem(mock_only_reg, &mock_only_args), NIXL_SUCCESS);
-
-        EXPECT_CALL(mock, registerMem).Times(0);
-        EXPECT_CALL(mock, deregisterMem).Times(0);
-
-        nixl_reg_dlist_t zero_reg(DRAM_SEG);
-        zero_reg.addDesc(nixlBlobDesc(0, 0, 0));
-        ASSERT_EQ(agent->registerMem(zero_reg), NIXL_SUCCESS);
-
-        nixl_xfer_dlist_t zero_xfer(DRAM_SEG);
-        zero_xfer.addDesc(nixlBasicDesc(0, 0, 0));
-
-        // createXferReq must still supplement UCX when notifications are requested.
-        nixl_opt_args_t notif_args;
-        notif_args.notif = "prepped_done";
-        nixlXferReqH *req = nullptr;
-        ASSERT_EQ(
-            agent->createXferReq(NIXL_WRITE, zero_xfer, zero_xfer, kLocalAgent, req, &notif_args),
-            NIXL_SUCCESS);
-        nixlBackendH *selected = nullptr;
-        EXPECT_EQ(agent->queryXferBackend(req, selected), NIXL_SUCCESS);
-        EXPECT_EQ(selected, ucx_bknd);
-        EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
-
-        // prepXferDlist + makeXferReq must also prefer UCX and deliver the notification.
-        nixlDlistH *ld = nullptr;
-        nixlDlistH *rd = nullptr;
-        ASSERT_EQ(agent->prepXferDlist(zero_xfer, ld), NIXL_SUCCESS);
-        ASSERT_EQ(agent->prepXferDlist(kLocalAgent, zero_xfer, rd), NIXL_SUCCESS);
-
-        const std::vector<int> idx{0};
-        ASSERT_EQ(agent->makeXferReq(NIXL_WRITE, *ld, idx, *rd, idx, req, &notif_args),
-                  NIXL_SUCCESS);
-
-        selected = nullptr;
-        EXPECT_EQ(agent->queryXferBackend(req, selected), NIXL_SUCCESS);
-        EXPECT_EQ(selected, ucx_bknd);
-        EXPECT_EQ(agent->postXferReq(req), NIXL_SUCCESS);
-
-        nixl_notifs_t notifs;
-        for (int i = 0; i < 500 && notifs.empty(); ++i) {
-            ASSERT_EQ(agent->getNotifs(notifs), NIXL_SUCCESS);
-            if (notifs.empty()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    TEST_F(agentZeroLengthXfer, PreppedAllZeroPrefersNotifCapableBackend) {
+        {
+            ZeroLenAgentHelper probe(kLocalAgent);
+            std::vector<nixl_backend_t> plugins;
+            ASSERT_EQ(probe.agent()->getAvailPlugins(plugins), NIXL_SUCCESS);
+            if (std::find(plugins.begin(), plugins.end(), "UCX") == plugins.end()) {
+                GTEST_SKIP() << "UCX plugin not available";
             }
         }
-        ASSERT_EQ(notifs.count(kLocalAgent), 1u);
-        EXPECT_EQ(notifs[kLocalAgent], std::vector<nixl_blob_t>{"prepped_done"});
 
-        EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
-        EXPECT_EQ(agent->releasedDlistH(ld), NIXL_SUCCESS);
-        EXPECT_EQ(agent->releasedDlistH(rd), NIXL_SUCCESS);
-        EXPECT_EQ(agent->deregisterMem(zero_reg), NIXL_SUCCESS);
-        testing::Mock::VerifyAndClearExpectations(&mock);
-        EXPECT_EQ(agent->deregisterMem(mock_only_reg, &mock_only_args), NIXL_SUCCESS);
+        // Verify both createXferReq and makeXferReq when the default (no-notification) selection
+        // picks the notification-incapable mock backend first, ensuring the fallback branch is
+        // genuinely exercised. Because backend_set_t (std::set) and nixlDlistH::descs_t
+        // (std::unordered_map) order entries by engine pointer, alternate backend creation order
+        // until both default-mock-first cases are observed (typically 2 attempts).
+        bool saw_create_fallback = false;
+        bool saw_make_fallback = false;
+        std::vector<std::unique_ptr<ZeroLenAgentHelper>> kept_helpers;
+
+        for (int attempt = 0; attempt < 8 && (!saw_create_fallback || !saw_make_fallback);
+             ++attempt) {
+            auto helper = std::make_unique<ZeroLenAgentHelper>(kLocalAgent);
+            nixlAgent *agent = helper->agent();
+
+            // Create a local-only mock backend without notification support alongside UCX, and
+            // register a non-zero DRAM buffer only on the mock backend so the section intersection
+            // is non-empty.
+            auto &mock = helper->mock();
+            ON_CALL(mock, supportsRemote()).WillByDefault(testing::Return(false));
+            ON_CALL(mock, supportsLocal()).WillByDefault(testing::Return(true));
+            ON_CALL(mock, capabilities())
+                .WillByDefault(testing::Return(nixl_backend_capability_t::NONE));
+
+            nixlBackendH *mock_bknd = nullptr;
+            nixlBackendH *ucx_bknd = nullptr;
+            nixl_b_params_t ucx_params;
+            if ((attempt % 2) == 0) {
+                ASSERT_EQ(helper->createMockBackend(mock_bknd), NIXL_SUCCESS);
+                ASSERT_EQ(agent->createBackend("UCX", ucx_params, ucx_bknd), NIXL_SUCCESS);
+            } else {
+                ASSERT_EQ(agent->createBackend("UCX", ucx_params, ucx_bknd), NIXL_SUCCESS);
+                ASSERT_EQ(helper->createMockBackend(mock_bknd), NIXL_SUCCESS);
+            }
+
+            std::vector<char> dummy(64);
+            nixl_reg_dlist_t mock_only_reg(DRAM_SEG);
+            mock_only_reg.addDesc(
+                nixlBlobDesc(reinterpret_cast<uintptr_t>(dummy.data()), dummy.size(), 0));
+            nixl_opt_args_t mock_only_args;
+            mock_only_args.backends.push_back(mock_bknd);
+            ASSERT_EQ(agent->registerMem(mock_only_reg, &mock_only_args), NIXL_SUCCESS);
+
+            EXPECT_CALL(mock, registerMem).Times(0);
+            EXPECT_CALL(mock, deregisterMem).Times(0);
+
+            nixl_reg_dlist_t zero_reg(DRAM_SEG);
+            zero_reg.addDesc(nixlBlobDesc(0, 0, 0));
+            ASSERT_EQ(agent->registerMem(zero_reg), NIXL_SUCCESS);
+
+            nixl_xfer_dlist_t zero_xfer(DRAM_SEG);
+            zero_xfer.addDesc(nixlBasicDesc(0, 0, 0));
+
+            nixl_opt_args_t notif_args;
+            notif_args.notif = "prepped_done";
+            nixlXferReqH *req = nullptr;
+            nixlBackendH *selected = nullptr;
+
+            // Probe default createXferReq choice without notifications, then verify with notif.
+            ASSERT_EQ(agent->createXferReq(NIXL_WRITE, zero_xfer, zero_xfer, kLocalAgent, req),
+                      NIXL_SUCCESS);
+            EXPECT_EQ(agent->queryXferBackend(req, selected), NIXL_SUCCESS);
+            const bool create_mock_first = (selected == mock_bknd);
+            EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
+
+            ASSERT_EQ(agent->createXferReq(
+                          NIXL_WRITE, zero_xfer, zero_xfer, kLocalAgent, req, &notif_args),
+                      NIXL_SUCCESS);
+            selected = nullptr;
+            EXPECT_EQ(agent->queryXferBackend(req, selected), NIXL_SUCCESS);
+            EXPECT_EQ(selected, ucx_bknd);
+            EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
+            if (create_mock_first) {
+                saw_create_fallback = true;
+            }
+
+            // Probe default makeXferReq choice without notifications, then verify fallback + notif.
+            nixlDlistH *ld = nullptr;
+            nixlDlistH *rd = nullptr;
+            ASSERT_EQ(agent->prepXferDlist(zero_xfer, ld), NIXL_SUCCESS);
+            ASSERT_EQ(agent->prepXferDlist(kLocalAgent, zero_xfer, rd), NIXL_SUCCESS);
+
+            const std::vector<int> idx{0};
+            ASSERT_EQ(agent->makeXferReq(NIXL_WRITE, *ld, idx, *rd, idx, req), NIXL_SUCCESS);
+            selected = nullptr;
+            EXPECT_EQ(agent->queryXferBackend(req, selected), NIXL_SUCCESS);
+            const bool make_mock_first = (selected == mock_bknd);
+            EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
+
+            // Explicit non-notification backend must still fail rather than silently falling back.
+            nixl_opt_args_t explicit_mock_notif = notif_args;
+            explicit_mock_notif.backends.push_back(mock_bknd);
+            EXPECT_EQ(agent->makeXferReq(NIXL_WRITE, *ld, idx, *rd, idx, req, &explicit_mock_notif),
+                      NIXL_ERR_BACKEND);
+
+            ASSERT_EQ(agent->makeXferReq(NIXL_WRITE, *ld, idx, *rd, idx, req, &notif_args),
+                      NIXL_SUCCESS);
+            selected = nullptr;
+            EXPECT_EQ(agent->queryXferBackend(req, selected), NIXL_SUCCESS);
+            EXPECT_EQ(selected, ucx_bknd);
+
+            if (make_mock_first && !saw_make_fallback) {
+                EXPECT_EQ(agent->postXferReq(req), NIXL_SUCCESS);
+
+                nixl_notifs_t notifs;
+                for (int i = 0; i < 500 && notifs.empty(); ++i) {
+                    ASSERT_EQ(agent->getNotifs(notifs), NIXL_SUCCESS);
+                    if (notifs.empty()) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    }
+                }
+                ASSERT_EQ(notifs.count(kLocalAgent), 1u);
+                EXPECT_EQ(notifs[kLocalAgent], std::vector<nixl_blob_t>{"prepped_done"});
+                saw_make_fallback = true;
+            }
+
+            EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
+            EXPECT_EQ(agent->releasedDlistH(ld), NIXL_SUCCESS);
+            EXPECT_EQ(agent->releasedDlistH(rd), NIXL_SUCCESS);
+            EXPECT_EQ(agent->deregisterMem(zero_reg), NIXL_SUCCESS);
+            testing::Mock::VerifyAndClearExpectations(&mock);
+            EXPECT_EQ(agent->deregisterMem(mock_only_reg, &mock_only_args), NIXL_SUCCESS);
+
+            kept_helpers.push_back(std::move(helper));
+        }
+
+        EXPECT_TRUE(saw_create_fallback);
+        EXPECT_TRUE(saw_make_fallback);
+    }
+
+    TEST_F(agentZeroLengthXfer, RejectsIncompatibleExplicitBackendForAllZero) {
+        ZeroLenAgentHelper local_helper(kLocalAgent);
+        nixlAgent *local_agent = local_helper.agent();
+        auto &local_mock = local_helper.mock();
+        ON_CALL(local_mock, getSupportedMems())
+            .WillByDefault(testing::Return(nixl_mem_list_t{DRAM_SEG}));
+
+        nixlBackendH *local_mock_bknd = nullptr;
+        ASSERT_EQ(local_helper.createMockBackend(local_mock_bknd), NIXL_SUCCESS);
+
+        nixl_opt_args_t mock_args;
+        mock_args.backends.push_back(local_mock_bknd);
+
+        // Register a DRAM buffer so self-loopback metadata (remoteSections_[kLocalAgent]) exists
+        // and the calls below exercise explicit-backend validation rather than missing-agent MD.
+        std::vector<char> dummy(64);
+        nixl_reg_dlist_t dram_reg(DRAM_SEG);
+        dram_reg.addDesc(nixlBlobDesc(reinterpret_cast<uintptr_t>(dummy.data()), dummy.size(), 0));
+        ASSERT_EQ(local_agent->registerMem(dram_reg, &mock_args), NIXL_SUCCESS);
+
+        // A DRAM-only backend explicitly selected for all-zero VRAM operations must be rejected.
+        nixl_reg_dlist_t zero_vram_reg(VRAM_SEG);
+        zero_vram_reg.addDesc(nixlBlobDesc(0, 0, 0));
+        EXPECT_EQ(local_agent->registerMem(zero_vram_reg, &mock_args), NIXL_ERR_BACKEND);
+        EXPECT_EQ(local_agent->deregisterMem(zero_vram_reg, &mock_args), NIXL_ERR_NOT_FOUND);
+
+        nixl_xfer_dlist_t zero_vram(VRAM_SEG);
+        zero_vram.addDesc(nixlBasicDesc(0, 0, 0));
+        nixlXferReqH *req = nullptr;
+        EXPECT_EQ(local_agent->createXferReq(
+                      NIXL_WRITE, zero_vram, zero_vram, kLocalAgent, req, &mock_args),
+                  NIXL_ERR_NOT_FOUND);
+        nixlDlistH *ld = nullptr;
+        nixlDlistH *rd = nullptr;
+        EXPECT_EQ(local_agent->prepXferDlist(zero_vram, ld, &mock_args), NIXL_ERR_NOT_FOUND);
+        EXPECT_EQ(local_agent->prepXferDlist(kLocalAgent, zero_vram, rd, &mock_args),
+                  NIXL_ERR_NOT_FOUND);
+
+        // If UCX is available locally, explicitly requesting UCX against a remote peer that only
+        // advertises the mock backend must also be rejected.
+        std::vector<nixl_backend_t> plugins;
+        ASSERT_EQ(local_agent->getAvailPlugins(plugins), NIXL_SUCCESS);
+        if (std::find(plugins.begin(), plugins.end(), "UCX") != plugins.end()) {
+            nixlBackendH *ucx_bknd = nullptr;
+            nixl_b_params_t ucx_params;
+            ASSERT_EQ(local_agent->createBackend("UCX", ucx_params, ucx_bknd), NIXL_SUCCESS);
+
+            ZeroLenAgentHelper remote_helper(kRemoteAgent);
+            ON_CALL(remote_helper.mock(), getSupportedMems())
+                .WillByDefault(testing::Return(nixl_mem_list_t{DRAM_SEG}));
+            nixlBackendH *remote_mock_bknd = nullptr;
+            ASSERT_EQ(remote_helper.createMockBackend(remote_mock_bknd), NIXL_SUCCESS);
+            EXPECT_EQ(remote_helper.agent()->registerMem(zero_vram_reg), NIXL_ERR_NOT_FOUND);
+
+            nixl_blob_t remote_md;
+            std::string loaded_name;
+            ASSERT_EQ(remote_helper.agent()->getLocalMD(remote_md), NIXL_SUCCESS);
+            ASSERT_EQ(local_agent->loadRemoteMD(remote_md, loaded_name), NIXL_SUCCESS);
+            ASSERT_EQ(loaded_name, kRemoteAgent);
+
+            nixl_xfer_dlist_t zero_dram(DRAM_SEG);
+            zero_dram.addDesc(nixlBasicDesc(0, 0, 0));
+            nixl_opt_args_t ucx_args;
+            ucx_args.backends.push_back(ucx_bknd);
+
+            EXPECT_EQ(local_agent->createXferReq(
+                          NIXL_WRITE, zero_dram, zero_dram, kRemoteAgent, req, &ucx_args),
+                      NIXL_ERR_NOT_FOUND);
+            EXPECT_EQ(local_agent->prepXferDlist(kRemoteAgent, zero_dram, rd, &ucx_args),
+                      NIXL_ERR_NOT_FOUND);
+
+            // The mock backend advertised by both peers remains valid.
+            ASSERT_EQ(local_agent->createXferReq(
+                          NIXL_WRITE, zero_dram, zero_dram, kRemoteAgent, req, &mock_args),
+                      NIXL_SUCCESS);
+            EXPECT_EQ(local_agent->releaseXferReq(req), NIXL_SUCCESS);
+        }
+
+        EXPECT_EQ(local_agent->deregisterMem(dram_reg, &mock_args), NIXL_SUCCESS);
+    }
+
+    TEST_F(agentZeroLengthXfer, MixedZeroAndOverflowingLengthsNotTreatedAsAllZero) {
+        ZeroLenAgentHelper helper(kLocalAgent);
+        nixlAgent *agent = helper.agent();
+        nixlBackendH *backend = nullptr;
+        ASSERT_EQ(helper.createMockBackend(backend), NIXL_SUCCESS);
+        EXPECT_CALL(helper.mock(), prepXfer).Times(0);
+
+        std::vector<char> dummy(64);
+        nixl_reg_dlist_t dram_reg(DRAM_SEG);
+        dram_reg.addDesc(nixlBlobDesc(reinterpret_cast<uintptr_t>(dummy.data()), dummy.size(), 0));
+        ASSERT_EQ(agent->registerMem(dram_reg), NIXL_SUCCESS);
+
+        nixl_xfer_dlist_t overflow_descs(DRAM_SEG);
+        overflow_descs.addDesc(nixlBasicDesc(0, 0, 0));
+        overflow_descs.addDesc(nixlBasicDesc(0, std::numeric_limits<size_t>::max(), 0));
+        overflow_descs.addDesc(nixlBasicDesc(0, 1, 0));
+
+        nixlXferReqH *req = nullptr;
+        EXPECT_EQ(
+            agent->createXferReq(NIXL_WRITE, overflow_descs, overflow_descs, kLocalAgent, req),
+            NIXL_ERR_INVALID_PARAM);
+
+        nixl_xfer_dlist_t unreg_mixed(DRAM_SEG);
+        unreg_mixed.addDesc(nixlBasicDesc(0, 0, 0));
+        unreg_mixed.addDesc(nixlBasicDesc(0, 64, 0));
+        EXPECT_EQ(agent->createXferReq(NIXL_WRITE, unreg_mixed, unreg_mixed, kLocalAgent, req),
+                  NIXL_ERR_NOT_FOUND);
+
+        EXPECT_EQ(agent->deregisterMem(dram_reg), NIXL_SUCCESS);
     }
 
 } // namespace agent

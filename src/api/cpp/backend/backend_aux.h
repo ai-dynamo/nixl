@@ -164,6 +164,7 @@ class nixlMetaStrideDesc : public nixlStrideDesc {
 public:
     nixlBackendMD *metadataP = nullptr;
     size_t start_idx = 0;
+    bool isRegistered = true;
 
     nixlMetaStrideDesc() = default;
 

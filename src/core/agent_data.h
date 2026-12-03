@@ -106,6 +106,17 @@ class nixlAgentData final : public nixlMetadataContext {
         getBackends(const nixl_opt_args_t *opt_args,
                     const nixlMemSection &section,
                     nixl_mem_t mem_type);
+        [[nodiscard]] const backend_set_t *
+        sideBackends(const std::string &agent_name,
+                     nixl_mem_t mem_type,
+                     bool zero_only,
+                     backend_set_t &storage) const;
+        [[nodiscard]] backend_set_t
+        commonBackends(nixl_mem_t local_type,
+                       bool local_zero_only,
+                       const std::string &remote_agent,
+                       nixl_mem_t remote_type,
+                       bool remote_zero_only) const;
         void
         warnAboutEfaHardwareMismatch();
         void

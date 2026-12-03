@@ -146,66 +146,90 @@ nixlMemSection::populate(const nixl_xfer_dlist_t &query,
         return NIXL_ERR_INVALID_PARAM;
     }
 
+    const bool allow_unreg_zero = (query.getType() == DRAM_SEG) || (query.getType() == VRAM_SEG);
     const section_key_t sec_key(query.getType(), backend);
     const auto it = sectionMap.find(sec_key);
-    if (it == sectionMap.end()) {
+    const nixlSecDescList *const base = (it != sectionMap.end()) ? &it->second : nullptr;
+    if (!base && !allow_unreg_zero) {
         return NIXL_ERR_NOT_FOUND;
     }
 
-    const nixlSecDescList &base = it->second;
     const int n = query.descCount();
-
     resp.clear();
 
-    int s_index = base.getCoveringIndex(query[0]);
-    if (s_index < 0) {
-        return NIXL_ERR_UNKNOWN;
+    int s_index = -1;
+    uintptr_t covering_end = 0;
+
+    auto resolve = [&](const nixlBasicDesc &desc, nixlBackendMD *&meta, bool &is_reg) -> bool {
+        if (base) {
+            if (s_index >= 0 && coversWithEnd((*base)[s_index], covering_end, desc)) [[likely]] {
+                meta = (*base)[s_index].metadataP;
+                is_reg = true;
+                return true;
+            }
+            const int next = s_index + 1;
+            if (s_index >= 0 && next < base->descCount() && (*base)[next].covers(desc)) {
+                s_index = next;
+            } else {
+                s_index = base->getCoveringIndex(desc);
+            }
+            if (s_index >= 0) {
+                covering_end = rangeEnd((*base)[s_index]);
+                meta = (*base)[s_index].metadataP;
+                is_reg = true;
+                return true;
+            }
+        }
+        if (allow_unreg_zero && desc.len == 0) [[unlikely]] {
+            meta = nullptr;
+            is_reg = false;
+            return true;
+        }
+        return false;
+    };
+
+    nixlBackendMD *first_meta = nullptr;
+    bool first_reg = false;
+    if (!resolve(query[0], first_meta, first_reg)) {
+        return base ? NIXL_ERR_UNKNOWN : NIXL_ERR_NOT_FOUND;
     }
 
     nixlMetaStrideDesc current(
-        query[0].addr, query[0].len, query[0].devId, base[s_index].metadataP, query[0].len, 1);
-    uintptr_t covering_end = rangeEnd(base[s_index]);
+        query[0].addr, query[0].len, query[0].devId, first_meta, query[0].len, 1);
+    current.isRegistered = first_reg;
     uintptr_t prev_addr = query[0].addr;
 
     for (int i = 1; i < n; ++i) {
-        const nixlBasicDesc &it = query[i];
-
-        if (!coversWithEnd(base[s_index], covering_end, it)) [[unlikely]] {
-            const int next = s_index + 1;
-            if (next < base.descCount() && base[next].covers(it)) {
-                s_index = next;
-            } else {
-                s_index = base.getCoveringIndex(it);
-            }
-            if (s_index < 0) {
-                resp.clear();
-                return NIXL_ERR_UNKNOWN;
-            }
-            covering_end = rangeEnd(base[s_index]);
+        const nixlBasicDesc &desc = query[i];
+        nixlBackendMD *meta = nullptr;
+        bool is_reg = false;
+        if (!resolve(desc, meta, is_reg)) [[unlikely]] {
+            resp.clear();
+            return base ? NIXL_ERR_UNKNOWN : NIXL_ERR_NOT_FOUND;
         }
 
-        nixlBackendMD *const meta = base[s_index].metadataP;
-
         bool extends;
-        if ((it.len != current.len) || (it.devId != current.devId) || (meta != current.metadataP)) {
+        if ((desc.len == 0) || (desc.len != current.len) || (desc.devId != current.devId) ||
+            (meta != current.metadataP) || (is_reg != current.isRegistered)) {
             extends = false;
         } else if (current.count == 1) {
-            extends = (it.addr > prev_addr);
+            extends = (desc.addr > prev_addr);
             if (extends) {
-                current.stride = it.addr - prev_addr;
+                current.stride = desc.addr - prev_addr;
             }
         } else {
-            extends = ((it.addr - prev_addr) == current.stride);
+            extends = ((desc.addr - prev_addr) == current.stride);
         }
 
         if (extends) {
             ++current.count;
-            prev_addr = it.addr;
+            prev_addr = desc.addr;
         } else {
             resp.addDesc(current);
-            current = nixlMetaStrideDesc(it.addr, it.len, it.devId, meta, it.len, 1);
+            current = nixlMetaStrideDesc(desc.addr, desc.len, desc.devId, meta, desc.len, 1);
             current.start_idx = static_cast<size_t>(i);
-            prev_addr = it.addr;
+            current.isRegistered = is_reg;
+            prev_addr = desc.addr;
         }
     }
 

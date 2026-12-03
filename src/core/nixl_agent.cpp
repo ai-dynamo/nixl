@@ -15,10 +15,12 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <chrono>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -170,104 +172,6 @@ filterZeroLenMemoryDescs(const dlist_t &descs) {
     return filtered;
 }
 
-nixlBackendMD *
-resolveZeroLenMeta(const nixlMemSection &section,
-                   const nixl_mem_t mem_type,
-                   const nixlBasicDesc &desc,
-                   nixlBackendEngine *backend) {
-    nixl_xfer_dlist_t single(mem_type);
-    single.addDesc(desc);
-    nixl_meta_dlist_t single_meta(mem_type);
-    return (section.populate(single, backend, single_meta) == NIXL_SUCCESS) ?
-        single_meta[0].metadataP :
-        nullptr;
-}
-
-// Populates a meta dlist when `descs` is a DRAM/VRAM xfer dlist containing zero-length entries
-// that must be preserved (e.g. a memory-to-storage transfer after zero-only memory registration).
-nixl_status_t
-populateMetaWithZeroLen(const nixlMemSection &section,
-                        const nixl_xfer_dlist_t &descs,
-                        const nixl_xfer_dlist_t &non_zero_descs,
-                        nixlBackendEngine *backend,
-                        nixl_meta_dlist_t &resp) {
-    nixl_meta_dlist_t non_zero_meta(descs.getType());
-    if (!non_zero_descs.isEmpty()) {
-        const nixl_status_t ret = section.populate(non_zero_descs, backend, non_zero_meta);
-        if (ret != NIXL_SUCCESS) {
-            resp.clear();
-            return ret;
-        }
-    }
-
-    resp.clear();
-    resp.reserve(descs.descCount());
-    int nz_idx = 0;
-    for (const auto &desc : descs) {
-        nixlBackendMD *const meta = (desc.len != 0) ?
-            non_zero_meta[nz_idx++].metadataP :
-            resolveZeroLenMeta(section, descs.getType(), desc, backend);
-        resp.emplace(desc.addr, desc.len, desc.devId, meta);
-    }
-    return NIXL_SUCCESS;
-}
-
-// Populates a stride dlist when `descs` is a DRAM/VRAM xfer dlist containing at least one
-// zero-length descriptor, preserving stride compression across compatible nonzero runs.
-nixl_status_t
-populateWithZeroLen(const nixlMemSection &section,
-                    const nixl_xfer_dlist_t &descs,
-                    const nixl_xfer_dlist_t &non_zero_descs,
-                    nixlBackendEngine *backend,
-                    nixl_meta_stride_dlist_t &resp) {
-    nixl_meta_dlist_t non_zero_meta(descs.getType());
-    if (!non_zero_descs.isEmpty()) {
-        const nixl_status_t ret = section.populate(non_zero_descs, backend, non_zero_meta);
-        if (ret != NIXL_SUCCESS) {
-            return ret;
-        }
-    }
-
-    resp.clear();
-    int nz_idx = 0;
-    auto resolve_meta = [&](const nixlBasicDesc &desc) -> nixlBackendMD * {
-        return (desc.len != 0) ? non_zero_meta[nz_idx++].metadataP :
-                                 resolveZeroLenMeta(section, descs.getType(), desc, backend);
-    };
-
-    nixlMetaStrideDesc current(
-        descs[0].addr, descs[0].len, descs[0].devId, resolve_meta(descs[0]), descs[0].len, 1);
-    current.start_idx = 0;
-    uintptr_t prev_addr = descs[0].addr;
-
-    for (int i = 1; i < descs.descCount(); ++i) {
-        const nixlBasicDesc &it = descs[i];
-        nixlBackendMD *const meta = resolve_meta(it);
-        bool extends = false;
-        if ((it.len != 0) && (it.len == current.len) && (it.devId == current.devId) &&
-            (meta == current.metadataP)) {
-            if (current.count == 1) {
-                extends = (it.addr > prev_addr);
-                if (extends) {
-                    current.stride = it.addr - prev_addr;
-                }
-            } else {
-                extends = ((it.addr - prev_addr) == current.stride);
-            }
-        }
-        if (extends) {
-            ++current.count;
-        } else {
-            resp.addDesc(current);
-            current = nixlMetaStrideDesc(it.addr, it.len, it.devId, meta, it.len, 1);
-            current.start_idx = static_cast<size_t>(i);
-        }
-        prev_addr = it.addr;
-    }
-    resp.addDesc(current);
-    return NIXL_SUCCESS;
-}
-
 // Builds the transfer descriptors, merging consecutive pairs inside dense stride runs.
 // Inlined or IPA-cloned into its single caller, the merge loop gets slower code.
 [[gnu::noinline, gnu::noclone]] nixl_status_t
@@ -332,8 +236,15 @@ mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
         }
 
         seq_count = 1;
-        if (drop_zero_len && local_run->len == 0) [[unlikely]] {
-            continue;
+        if (local_run->len == 0) [[unlikely]] {
+            if (drop_zero_len) {
+                continue;
+            }
+            if (!local_run->isRegistered || !remote_run->isRegistered) {
+                NIXL_ERROR_FUNC << "zero-length descriptor at index " << i
+                                << " has no covering registration";
+                return NIXL_ERR_NOT_FOUND;
+            }
         }
         if (dense) [[likely]] {
             const size_t cap =
@@ -901,8 +812,15 @@ nixlAgent::deregisterMem(const nixl_reg_dlist_t &descs,
 
     NIXL_LOCK_GUARD(data->lock);
     if (filtered_descs && eff_descs.isEmpty()) [[unlikely]] {
-        if ((!extra_params || extra_params->backends.empty()) &&
-            data->memToBackend[descs.getType()].empty()) {
+        const auto &supported = data->memToBackend[descs.getType()];
+        const bool has_supported = (!extra_params || extra_params->backends.empty()) ?
+            !supported.empty() :
+            std::any_of(
+                extra_params->backends.begin(), extra_params->backends.end(), [&](nixlBackendH *b) {
+                    return std::find(supported.begin(), supported.end(), b->getEngine()) !=
+                        supported.end();
+                });
+        if (!has_supported) {
             NIXL_ERROR_FUNC << "no available backends for mem type '" << descs.getType() << "'";
             return NIXL_ERR_NOT_FOUND;
         }
@@ -1018,8 +936,6 @@ nixlAgentData::prepXferDlist(const std::string &agent_name,
                              nixlDlistH *&dlist_hndl,
                              const nixl_opt_args_t *extra_params) {
 
-    // Using a set as order is not important to revert the operation
-    backend_set_t *backend_set;
     const bool init_side = (agent_name == NIXL_INIT_AGENT);
 
     NIXL_SHARED_LOCK_GUARD(lock);
@@ -1035,75 +951,53 @@ nixlAgentData::prepXferDlist(const std::string &agent_name,
     nixlMemSection &section = init_side ? static_cast<nixlMemSection &>(localSection_) :
                                           static_cast<nixlMemSection &>(*rem_sec_it->second);
 
-    std::optional<nixl_xfer_dlist_t> non_zero_descs;
+    bool all_zero_len = false;
     if constexpr (std::is_same_v<dlist_t, nixl_xfer_dlist_t>) {
-        non_zero_descs = filterZeroLenMemoryDescs(descs);
+        all_zero_len = isMemorySeg(descs.getType()) && !descs.isEmpty() &&
+            std::all_of(descs.begin(), descs.end(), [](const auto &d) { return d.len == 0; });
     }
-    const bool all_zero_len = non_zero_descs && non_zero_descs->isEmpty();
 
-    backend_set_t fallback_backends;
+    backend_set_t candidates_storage;
+    const backend_set_t *candidates = nullptr;
     if (!extra_params || (extra_params->backends.size() == 0)) {
-        backend_set = section.queryBackends(descs.getType());
-
-        if (all_zero_len) [[unlikely]] {
-            if (backend_set) {
-                fallback_backends.insert(backend_set->begin(), backend_set->end());
-            }
-            if (init_side || (agent_name == name_)) {
-                for (auto *backend : memToBackend[descs.getType()]) {
-                    if (init_side || backend->supportsLocal()) {
-                        fallback_backends.insert(backend);
-                    }
-                }
-            } else if (const auto rb_it = remoteBackends_.find(agent_name);
-                       rb_it != remoteBackends_.end()) {
-                for (const auto &[bknd_name, conn_info] : rb_it->second) {
-                    if (const auto be_it = backendEngines_.find(bknd_name);
-                        be_it != backendEngines_.end()) {
-                        fallback_backends.insert(be_it->second.get());
-                    }
-                }
-            }
-            backend_set = &fallback_backends;
-        }
-
-        if (!backend_set || backend_set->empty()) {
+        candidates = sideBackends(agent_name, descs.getType(), all_zero_len, candidates_storage);
+        if (!candidates || candidates->empty()) {
             NIXL_ERROR_FUNC << "no available backends for mem type '" << descs.getType() << "'";
             addErrorTelemetry(NIXL_ERR_NOT_FOUND);
             return NIXL_ERR_NOT_FOUND;
         }
-    } else {
-        backend_set = new backend_set_t();
-        for (auto &elm : extra_params->backends) {
-            backend_set->insert(elm->getEngine());
+    } else if (all_zero_len) [[unlikely]] {
+        backend_set_t allowed_storage;
+        const backend_set_t *const allowed =
+            sideBackends(agent_name, descs.getType(), true, allowed_storage);
+        if (allowed) {
+            for (auto &elm : extra_params->backends) {
+                if (allowed->count(elm->getEngine()) != 0) {
+                    candidates_storage.insert(elm->getEngine());
+                }
+            }
         }
+        candidates = &candidates_storage;
+    } else {
+        for (auto &elm : extra_params->backends) {
+            candidates_storage.insert(elm->getEngine());
+        }
+        candidates = &candidates_storage;
     }
 
     // TODO [Perf]: Avoid heap allocation on the datapath, maybe use a mem pool
 
     nixlDlistH::descs_t dlists;
 
-    for (const auto &backend : *backend_set) {
+    for (const auto &backend : *candidates) {
         nixl_meta_stride_dlist_t dlist(descs.getType());
-        nixl_status_t pop_ret;
-        if constexpr (std::is_same_v<dlist_t, nixl_xfer_dlist_t>) {
-            pop_ret = non_zero_descs ?
-                populateWithZeroLen(section, descs, *non_zero_descs, backend, dlist) :
-                section.populate(descs, backend, dlist);
-        } else {
-            pop_ret = section.populate(descs, backend, dlist);
-        }
-        if (pop_ret == NIXL_SUCCESS) {
+        if (section.populate(descs, backend, dlist) == NIXL_SUCCESS) {
             NIXL_DEBUG << "backend " << backend->getType() << ": prepared " << descs.descCount()
                        << " descriptors into " << dlist.descCount() << " strides";
 
             dlists.try_emplace(backend,
                                std::make_unique<nixl_meta_stride_dlist_t>(std::move(dlist)));
         }
-    }
-
-    if (extra_params && (extra_params->backends.size() > 0)) {
-        delete backend_set;
     }
 
     if (dlists.empty()) {
@@ -1208,8 +1102,8 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
         return NIXL_ERR_INVALID_PARAM;
     }
 
-    const bool need_notif = extra_params && (extra_params->notif || extra_params->hasNotif);
-    if (extra_params && extra_params->backends.size() > 0) {
+    const bool explicit_backends = extra_params && !extra_params->backends.empty();
+    if (explicit_backends) {
         for (auto & elm : extra_params->backends) {
             if ((local_side.descs.count(elm->getEngine()) > 0) &&
                 (remote_side.descs.count(elm->getEngine()) > 0)) {
@@ -1219,15 +1113,14 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
         }
     } else {
         for (auto &loc_bknd : local_side.descs) {
-            if (remote_side.descs.count(loc_bknd.first) != 0) {
-                if (!backend) {
-                    backend = loc_bknd.first;
-                }
-                if (!need_notif || loc_bknd.first->supportsNotif()) {
+            for (auto &rem_bknd : remote_side.descs) {
+                if (loc_bknd.first == rem_bknd.first) {
                     backend = loc_bknd.first;
                     break;
                 }
             }
+            if (backend)
+                break;
         }
     }
 
@@ -1239,6 +1132,18 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
 
     if (extra_params) {
         opt_args.customParam = extra_params->customParam;
+    }
+
+    if (extra_params && !explicit_backends && (extra_params->notif || extra_params->hasNotif) &&
+        !backend->supportsNotif()) [[unlikely]] {
+        // Cold path: the first automatic choice cannot send notifications; look for a common
+        // backend that can.
+        for (const auto &[cand, dlist] : local_side.descs) {
+            if (cand->supportsNotif() && (remote_side.descs.count(cand) != 0)) {
+                backend = cand;
+                break;
+            }
+        }
     }
 
     const nixl_status_t notif_status = setNotif(*backend, extra_params, opt_args);
@@ -1356,24 +1261,50 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
         return NIXL_ERR_INVALID_PARAM;
     }
 
+    const bool drop_zero_len =
+        isMemorySeg(local_descs.getType()) && isMemorySeg(remote_descs.getType());
+    bool has_zero_len = false;
+    bool has_non_zero_len = false;
     size_t total_bytes = 0;
     for (int i = 0; i < local_descs.descCount(); ++i) {
-        if (local_descs[i].len != remote_descs[i].len) [[unlikely]] {
+        const size_t len = local_descs[i].len;
+        if (len != remote_descs[i].len) [[unlikely]] {
             NIXL_ERROR_FUNC << "length mismatch at index " << i;
             return NIXL_ERR_INVALID_PARAM;
         }
-        total_bytes += local_descs[i].len;
+        if (len == 0) [[unlikely]] {
+            if (drop_zero_len) {
+                has_zero_len = true;
+            }
+        } else {
+            has_non_zero_len = true;
+            if (len > std::numeric_limits<size_t>::max() - total_bytes) [[unlikely]] {
+                NIXL_ERROR_FUNC << "total transfer length overflow at index " << i;
+                return NIXL_ERR_INVALID_PARAM;
+            }
+            total_bytes += len;
+        }
     }
 
-    const bool drop_zero_len =
-        isMemorySeg(local_descs.getType()) && isMemorySeg(remote_descs.getType());
-    const auto filtered_local = filterZeroLenMemoryDescs(local_descs);
-    const auto filtered_remote = filterZeroLenMemoryDescs(remote_descs);
-    const nixl_xfer_dlist_t &eff_local =
-        (drop_zero_len && filtered_local) ? *filtered_local : local_descs;
-    const nixl_xfer_dlist_t &eff_remote =
-        (drop_zero_len && filtered_remote) ? *filtered_remote : remote_descs;
-    const bool all_zero_len = drop_zero_len && filtered_local && eff_local.isEmpty();
+    std::optional<nixl_xfer_dlist_t> filtered_local;
+    std::optional<nixl_xfer_dlist_t> filtered_remote;
+    if (has_zero_len) [[unlikely]] {
+        filtered_local.emplace(local_descs.getType());
+        filtered_remote.emplace(remote_descs.getType());
+        if (has_non_zero_len) {
+            filtered_local->reserve(local_descs.descCount());
+            filtered_remote->reserve(remote_descs.descCount());
+            for (int i = 0; i < local_descs.descCount(); ++i) {
+                if (local_descs[i].len != 0) {
+                    filtered_local->addDesc(local_descs[i]);
+                    filtered_remote->addDesc(remote_descs[i]);
+                }
+            }
+        }
+    }
+    const nixl_xfer_dlist_t &eff_local = has_zero_len ? *filtered_local : local_descs;
+    const nixl_xfer_dlist_t &eff_remote = has_zero_len ? *filtered_remote : remote_descs;
+    const bool all_zero_len = has_zero_len && !has_non_zero_len;
 
     NIXL_SHARED_LOCK_GUARD(data->lock);
     const auto rem_sec_it = data->remoteSections_.find(remote_agent);
@@ -1386,50 +1317,26 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
     if (!extra_params || extra_params->backends.size() == 0) {
         // Finding backends that support the corresponding memories
         // locally and remotely, and find the common ones.
-        backend_set_t *local_set = data->localSection_.queryBackends(local_descs.getType());
-        backend_set_t *remote_set = rem_sec_it->second->queryBackends(remote_descs.getType());
-        if (!local_set || !remote_set) {
-            NIXL_ERROR_FUNC << "no backends found for local or remote for their "
-                               "corresponding memory type";
-            return NIXL_ERR_NOT_FOUND;
-        }
-
-        for (auto & elm : *local_set)
-            if (remote_set->count(elm) != 0) {
-                backend_set.insert(elm);
-            }
-
-        const bool local_zero_only = filtered_local && filtered_local->isEmpty();
-        const bool remote_zero_only = filtered_remote && filtered_remote->isEmpty();
-        if (all_zero_len || (backend_set.empty() && (local_zero_only || remote_zero_only)))
-            [[unlikely]] {
-            const bool is_self = (remote_agent == data->name_);
-            const auto &local_mem = data->memToBackend[local_descs.getType()];
-            const auto &remote_mem = data->memToBackend[remote_descs.getType()];
-            const auto rb_it = data->remoteBackends_.find(remote_agent);
-
-            backend_set_t local_cands = *local_set;
-            if (local_zero_only) {
-                local_cands.insert(local_mem.begin(), local_mem.end());
-            }
-            for (auto *backend : local_cands) {
-                bool remote_ok = (remote_set->count(backend) != 0);
-                if (!remote_ok && remote_zero_only) {
-                    remote_ok = is_self ?
-                        (backend->supportsLocal() &&
-                         std::find(remote_mem.begin(), remote_mem.end(), backend) !=
-                             remote_mem.end()) :
-                        (rb_it != data->remoteBackends_.end() &&
-                         rb_it->second.count(backend->getType()) != 0);
-                }
-                if (remote_ok) {
-                    backend_set.insert(backend);
-                }
-            }
-        }
-
+        backend_set = data->commonBackends(local_descs.getType(),
+                                           all_zero_len,
+                                           remote_agent,
+                                           remote_descs.getType(),
+                                           all_zero_len);
         if (backend_set.empty()) {
             NIXL_ERROR_FUNC << "no potential backend found to be able to do the transfer";
+            return NIXL_ERR_NOT_FOUND;
+        }
+    } else if (all_zero_len) [[unlikely]] {
+        const backend_set_t allowed = data->commonBackends(
+            local_descs.getType(), true, remote_agent, remote_descs.getType(), true);
+        for (auto &elm : extra_params->backends) {
+            if (allowed.count(elm->getEngine()) != 0) {
+                backend_set.insert(elm->getEngine());
+            }
+        }
+        if (backend_set.empty()) {
+            NIXL_ERROR_FUNC << "no specified backend is compatible with the transfer";
+            data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
             return NIXL_ERR_NOT_FOUND;
         }
     } else {
@@ -1469,14 +1376,8 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
             break;
         }
         // If populate fails, it clears the resp before return
-        ret1 = (!drop_zero_len && filtered_local) ?
-            populateMetaWithZeroLen(
-                data->localSection_, eff_local, *filtered_local, backend, handle->initiatorDescs) :
-            data->localSection_.populate(eff_local, backend, handle->initiatorDescs);
-        ret2 = (!drop_zero_len && filtered_remote) ?
-            populateMetaWithZeroLen(
-                *rem_sec_it->second, eff_remote, *filtered_remote, backend, handle->targetDescs) :
-            rem_sec_it->second->populate(eff_remote, backend, handle->targetDescs);
+        ret1 = data->localSection_.populate(eff_local, backend, handle->initiatorDescs);
+        ret2 = rem_sec_it->second->populate(eff_remote, backend, handle->targetDescs);
 
         if ((ret1 == NIXL_SUCCESS) && (ret2 == NIXL_SUCCESS)) {
             NIXL_DEBUG << "Selected backend: " << backend->getType();
@@ -2480,6 +2381,71 @@ nixlAgentData::getBackends(const nixl_opt_args_t *opt_args,
 
     const auto mem_type_backends = section.queryBackends(mem_type);
     return mem_type_backends ? *mem_type_backends : backend_set_t{};
+}
+
+const backend_set_t *
+nixlAgentData::sideBackends(const std::string &agent_name,
+                            const nixl_mem_t mem_type,
+                            const bool zero_only,
+                            backend_set_t &storage) const {
+    const bool init_side = (agent_name == NIXL_INIT_AGENT);
+    const nixlMemSection *section = nullptr;
+    if (init_side) {
+        section = &localSection_;
+    } else if (const auto it = remoteSections_.find(agent_name); it != remoteSections_.end()) {
+        section = it->second.get();
+    }
+
+    const backend_set_t *const registered = section ? section->queryBackends(mem_type) : nullptr;
+    if (!zero_only) [[likely]] {
+        return registered;
+    }
+
+    storage.clear();
+    if (registered) {
+        storage = *registered;
+    }
+    if (init_side || (agent_name == name_)) {
+        for (auto *backend : memToBackend[mem_type]) {
+            if (init_side || backend->supportsLocal()) {
+                storage.insert(backend);
+            }
+        }
+    } else if (const auto it = remoteBackends_.find(agent_name); it != remoteBackends_.end()) {
+        // Remote metadata advertises backend connection info and non-zero sections, not per-backend
+        // remote supported memory types; fall back to local memToBackend plus peer advertisement
+        // (zero-length memory transfers are no-ops and never access remote memory).
+        for (auto *backend : memToBackend[mem_type]) {
+            if (backend->supportsRemote() && (it->second.count(backend->getType()) != 0)) {
+                storage.insert(backend);
+            }
+        }
+    }
+    return &storage;
+}
+
+backend_set_t
+nixlAgentData::commonBackends(const nixl_mem_t local_type,
+                              const bool local_zero_only,
+                              const std::string &remote_agent,
+                              const nixl_mem_t remote_type,
+                              const bool remote_zero_only) const {
+    backend_set_t local_storage;
+    backend_set_t remote_storage;
+    const backend_set_t *const local =
+        sideBackends(NIXL_INIT_AGENT, local_type, local_zero_only, local_storage);
+    const backend_set_t *const remote =
+        sideBackends(remote_agent, remote_type, remote_zero_only, remote_storage);
+    backend_set_t common;
+    if (!local || !remote || local->empty() || remote->empty()) {
+        return common;
+    }
+    for (auto *backend : *local) {
+        if (remote->count(backend) != 0) {
+            common.insert(backend);
+        }
+    }
+    return common;
 }
 
 nixl_status_t
