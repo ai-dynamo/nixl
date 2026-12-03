@@ -87,8 +87,8 @@ enum class nixl_thread_sync_t {
  */
 enum class nixl_backend_capability_t : uint64_t {
     NONE = 0, ///< No capabilities
-    REMOTE = 1ULL << 0, ///< Transfers across nodes, requires NOTIF
-    LOCAL = 1ULL << 1, ///< Transfers within a node
+    REMOTE = 1ULL << 0, ///< Transfers with other agents, requires NOTIF
+    LOCAL = 1ULL << 1, ///< Transfers within the same agent
     NOTIF = 1ULL << 2, ///< Transfer notifications, getNotifs() and genNotif()
     TRACE_CONTEXT = 1ULL << 3, ///< Carries the trace context to the peer, in-tree plugins only
     XFER_CANCEL = 1ULL << 4, ///< Implements cancelXfer()

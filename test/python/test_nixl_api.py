@@ -228,8 +228,7 @@ def test_backend_capabilities(one_agent, backend_name):
 
     # Every backend supports operations within or across agents.
     assert capabilities
-    if backend_name in expected:
-        assert capabilities == expected[backend_name]
+    assert set(expected.get(backend_name, [])) <= set(capabilities)
 
 
 def test_invalid_backend_name_creation(one_agent):

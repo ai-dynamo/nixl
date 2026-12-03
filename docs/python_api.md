@@ -72,6 +72,7 @@ parameters:
 - `LOCAL`: operations within the same agent.
 - `NOTIF`: notifications.
 - `TRACE_CONTEXT`: carrying a request's trace context to the peer.
+- `XFER_CANCEL`: canceling an in-flight transfer with `cancel_xfer_handle()`.
 
 ```python
 agent.create_backend("POSIX")
