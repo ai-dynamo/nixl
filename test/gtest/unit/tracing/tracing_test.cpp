@@ -1828,6 +1828,27 @@ TEST(Tracing, TraceInfoFindsNothingForAPostThatCannotDrawItsSpanId) {
     EXPECT_EQ(failures.count(), 1u);
 }
 
+TEST(Tracing, TraceInfoFindsNothingForAPostGivenAnUnsampledContext) {
+    CallLog a, b;
+    const auto tracer = makeMockTracer(a, b, 0.0, zeroFirstRandomBytes);
+    zero_draws_left = 0;
+    nixl::trace::Traceable traced{tracer.get(),
+                                  {testContext(0x57, 0x01), nixl::trace::RequestId{0x57}}};
+    nixl_xfer_trace_info_t info{7, 8, "untouched"};
+
+    EXPECT_FALSE(
+        traced.post(nixl::trace::formatTraceparent(testContext(0x58, 0x00))).context.sampled());
+    EXPECT_EQ(nixl::trace::traceInfo(traced, info), NIXL_ERR_NOT_FOUND);
+    EXPECT_EQ(info.requestId, 7u);
+    EXPECT_EQ(info.execution, 8u);
+    EXPECT_EQ(info.traceparent, "untouched");
+
+    EXPECT_TRUE(traced.post().context.sampled());
+    EXPECT_EQ(nixl::trace::traceInfo(traced, info), NIXL_SUCCESS);
+    EXPECT_EQ(info.requestId, 0x57u);
+    EXPECT_EQ(info.execution, 2u);
+}
+
 TEST(Tracing, TraceablePostIdentityIsItsLatestPosts) {
     CallLog a, b;
     const auto tracer = makeMockTracer(a, b, 1.0, zeroFirstRandomBytes);

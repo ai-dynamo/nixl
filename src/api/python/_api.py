@@ -771,7 +771,7 @@ class nixl_agent:
         Returns:
             nixlXferTraceInfo object, or None if the request has no trace identity, such as
             when no tracing backend was active at its creation or the request is unsampled,
-            or if the handle was released.
+            if its latest post was not recorded, or if the handle was released.
         """
         if handle._released:
             return None

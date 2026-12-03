@@ -324,11 +324,11 @@ trace context as a W3C `traceparent`: the values that post's records carry. Befo
 post the `traceparent` is the request's own; each post of a sampled request has one of
 its own. A post refused by `postXferReq`'s checks changes none of the three. A request
 without an id, such as one created while no tracing backend is active or an unsampled one,
-returns `NIXL_ERR_NOT_FOUND`, and so does an unsampled request whose latest post was not
-recorded; the getter never enables tracing.
+returns `NIXL_ERR_NOT_FOUND`, and so does any request whose latest post was not recorded;
+the getter never enables tracing.
 From Python, `nixl_agent.get_xfer_trace_info(handle)` returns the same three as a
 `nixlXferTraceInfo` (`requestId`, `execution`, `traceparent`), or `None` when the
-request has no identity or the handle has been released.
+request has no identity, its latest post was not recorded or the handle has been released.
 
 From Rust, `XferRequest::get_trace_info()` returns `Ok(Some(XferTraceInfo))` with
 `request_id`, `execution` and `traceparent`, or `Ok(None)` when the request has no
