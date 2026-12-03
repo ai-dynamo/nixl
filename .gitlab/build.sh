@@ -479,6 +479,28 @@ else
     )
 fi # PRE_INSTALLED_UCX_ENV end
 
+if [ -n "$DOCA_KV_ENV" ]; then
+    echo "DOCA_KV_ENV is set, installing DOCA KV"
+    # libb2 is a DOCA_MEMOS plugin dependency. liburing is held for the meson wrap;
+    # DOCA KV needs the system one.
+    $SUDO apt-get -qq install -y --no-install-recommends --allow-change-held-packages liburing2 liburing-dev libb2-dev
+    # DOCA 3.6 is the first release with the doca_kv_* API the plugin uses. Every DOCA
+    # SDK package moves to it, so no 3.5 library is left to link against 3.6's doca-common.
+    DOCA_OS=$(. /etc/os-release && echo "${ID}${VERSION_ID}")
+    DOCA_REPO_ARCH=$([ "$ARCH" = "aarch64" ] && echo arm64-sbsa || echo x86_64)
+    DOCA_REPO="https://artifactory.nvidia.com/artifactory/sw-ete-infra-mlnx-repo-remote/doca/3.6.0/${DOCA_OS}/${DOCA_REPO_ARCH}"
+    curl -fsSL --retry 3 "${DOCA_REPO}/doca_keyring.gpg" | $SUDO tee /usr/share/keyrings/doca-3.6.gpg >/dev/null
+    echo "deb [signed-by=/usr/share/keyrings/doca-3.6.gpg] ${DOCA_REPO} ./" | $SUDO tee /etc/apt/sources.list.d/doca-3.6.list
+    $SUDO apt-get -qq update
+    DOCA_PKGS=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' | awk '$1 == "ii" && $2 ~ /^(lib)?doca-sdk-/ {print $2}')
+    $SUDO apt-get -qq install -y --no-install-recommends --allow-change-held-packages libdoca-sdk-kv-dev ${DOCA_PKGS}
+    DOCA_VERSIONS=$(pkg-config --modversion doca-common doca-kv doca-gpunetio doca-verbs doca-telemetry-exporter | sort -u)
+    if [ "$(echo "${DOCA_VERSIONS}" | wc -l)" != 1 ]; then
+        echo "ERROR: the DOCA libraries resolve to different versions:" ${DOCA_VERSIONS} >&2
+        exit 1
+    fi
+fi
+
 $SUDO rm -rf ${BUILD_TMP}
 
 # Disabling CUDA IPC not to use NVLINK, as it slows down local
