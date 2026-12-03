@@ -964,7 +964,7 @@ def test_loopback_prep_xfer_dlist(backend_name, loopback_local):
         utils.ba_buf(src_addr, size)
 
         reg = agent.register_memory(
-            [(src_addr, size, 0), (dst_addr, size, 0)], mem_type="DRAM"
+            [(src_addr, size, 0, ""), (dst_addr, size, 0, "")], mem_type="DRAM"
         )
 
         local_agent = agent.name if loopback_local else "NIXL_INIT_AGENT"

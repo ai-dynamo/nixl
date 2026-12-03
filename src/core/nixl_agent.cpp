@@ -1018,7 +1018,7 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
         return NIXL_ERR_INVALID_PARAM;
     }
 
-    const bool is_local = remote_side.remoteAgent.empty();
+    const bool is_local = (remote_side.remoteAgent == data->name_);
 
     if (extra_params && extra_params->backends.size() > 0) {
         for (auto &elm : extra_params->backends) {
@@ -1539,14 +1539,6 @@ nixlAgent::getXferStatus(nixlXferReqH *req_hndl) const {
     // If the status is done, no need to recheck and no state changes.
     // Same for users incorrectly recalling this method in error/done.
     if (req_hndl->status == NIXL_IN_PROG) {
-        // Check if the remote was invalidated before completion
-        if (!req_hndl->remoteAgent.empty() &&
-            (!req_hndl->remoteSection || !req_hndl->remoteSection->isValid())) {
-            NIXL_ERROR_FUNC << "remote agent '" << req_hndl->remoteAgent
-                            << "' was invalidated or re-registered during transfer";
-            return NIXL_ERR_NOT_FOUND;
-        }
-
         req_hndl->status = req_hndl->engine->checkXfer(req_hndl->backendHandle);
         if (req_hndl->status < 0) {
             traceXferError(data->tracer_.get(), *req_hndl, req_hndl->status);

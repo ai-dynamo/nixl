@@ -988,6 +988,10 @@ TEST_P(TestTransferTelemetry, GetXferTelemetryDisabled) {
 // descriptors initially carry remote/public metadata and must be re-populated
 // with local/private metadata before the transfer.
 TEST_P(TestTransfer, LoopbackPrepXferDlist) {
+    if (getBackendName() == "MOONCAKE") {
+        GTEST_SKIP() << "The Mooncake plugin cannot post transfers to its own agent";
+    }
+
     constexpr size_t size = 4096;
     constexpr size_t count = 4;
     constexpr nixl_mem_t mem_type = DRAM_SEG;
