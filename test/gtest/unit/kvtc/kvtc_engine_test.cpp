@@ -21,12 +21,9 @@
 // plain chunk into a packed slot; READ decodes a packed slot into a plain chunk.
 //
 // The kvtc_opt C API is the oracle: for every segment the test expects (a maximal run of rows in
-// one plane of one block, kvtc_streaming_design.md section 4.4) it calls kvtc_compress itself on a
-// copy of those rows, with the expected calibration and sequence position, and requires the
-// plugin's packed bytes to equal the oracle blobs back to back.
-//
-// Each test says whether it is expected GREEN on today's plugin or RED until the streaming
-// feature (row-group granularity, base_addr, segment walk, encode from a copy) exists.
+// one plane of one block) it calls kvtc_compress itself on a copy of those rows, with the expected
+// calibration and sequence position, and requires the plugin's packed bytes to equal the oracle
+// blobs back to back.
 
 #include "nixl.h"
 #include "kvtc_test_calibration.h"
@@ -62,7 +59,6 @@ namespace {
     constexpr size_t buffer_blocks = 6;
     constexpr uint32_t seq0 = 100;
     constexpr uint8_t sentinel = 0xa5;
-    constexpr size_t header_bytes = 32; // chunk header on the base_addr path (design 4.5)
 
     struct engineConfig {
         const char *name;
@@ -402,76 +398,20 @@ namespace {
             return rc;
         }
 
-        // ------------------------------------------------------------ chunk header (4.5)
-
-        // Compressed size of one call as fixed + rows * perRow, derived from the oracle's affine
-        // size function the way the design specifies (from S+1 and S+2 rows).
-        std::pair<uint64_t, uint64_t>
-        planeSizes(bool key) const {
-            const size_t s = config().sinkTokens;
-            const uint64_t per_row = blobBytes(key, s + 2) - blobBytes(key, s + 1);
-            return {blobBytes(key, s + 1) - (s + 1) * per_row, per_row};
-        }
-
-        // FNV-1a 64 over N, S, T, planes, value sizes and (two planes) key sizes, as u64 LE.
-        uint64_t
-        fingerprint() const {
-            std::vector<uint64_t> values{num_features, config().sinkTokens, block_rows, planes_};
-            const auto value = planeSizes(false);
-            values.insert(values.end(), {value.first, value.second});
-            if (planes_ == 2) {
-                const auto key = planeSizes(true);
-                values.insert(values.end(), {key.first, key.second});
-            }
-            uint64_t h = 14695981039346656037ULL;
-            for (const auto v : values) {
-                for (int i = 0; i < 8; ++i) {
-                    h ^= (v >> (8 * i)) & 0xff;
-                    h *= 1099511628211ULL;
-                }
-            }
-            return h;
-        }
-
-        // The 32 header bytes expected for rows [first_row, first_row + rows) of a buffer
-        // anchored at its start with batch_seq_offset `seq`.
-        std::vector<uint8_t>
-        expectedHeader(size_t first_row, size_t rows, uint32_t seq) const {
-            std::vector<uint8_t> out;
-            const auto put = [&out](uint64_t v, int bytes) {
-                for (int i = 0; i < bytes; ++i) {
-                    out.push_back(static_cast<uint8_t>(v >> (8 * i)));
-                }
-            };
-            const size_t block = first_row / (planes_ * block_rows);
-            const size_t in_block = first_row % (planes_ * block_rows);
-            out.insert(out.end(), {'N', 'X', 'K', 'V'});
-            put(1, 2); // version
-            put(planes_, 2);
-            put(fingerprint(), 8);
-            put(seq + block * block_rows + in_block % block_rows, 4);
-            put(in_block, 4); // plane * T + row
-            put(rows * row_bytes, 8);
-            EXPECT_EQ(out.size(), header_bytes);
-            return out;
-        }
-
         struct oracleChunk {
             size_t firstRow = 0;
             size_t rows = 0;
-            std::vector<uint8_t> header; // empty without base_addr
             std::vector<expectedSegment> segments;
             std::vector<uint8_t> packed; // oracle blobs back to back
             std::vector<uint16_t> decoded; // oracle decompression of those blobs, row order
         };
 
-        // A chunk encoded with base_addr = the buffer start: header, then the oracle blobs.
+        // A chunk encoded with base_addr = the buffer start.
         oracleChunk
         oracle(size_t first_row, size_t rows, uint32_t seq) {
             oracleChunk out;
             out.firstRow = first_row;
             out.rows = rows;
-            out.header = expectedHeader(first_row, rows, seq);
             out.segments = expectedSegments(first_row, rows, seq);
             for (const auto &s : out.segments) {
                 const auto blob = oracleCompress(s.key, s.firstRow, s.rows, s.seq);
@@ -757,14 +697,13 @@ namespace {
                                << (first < count ? fromBf16(expected[first]) : 0.0f);
         }
 
-        // Header (with base_addr) plus the blobs.
         static size_t
         wireOf(const oracleChunk &expected) {
-            return expected.header.size() + expected.packed.size();
+            return expected.packed.size();
         }
 
-        // Checks that the chunk's slot holds the header (with base_addr) and the oracle blobs back
-        // to back, and that the rest of the slot still holds the sentinel.
+        // Checks that the chunk's slot holds the oracle blobs back to back and that the rest of
+        // the slot still holds the sentinel.
         void
         expectSlotMatchesOracle(const oracleChunk &expected) {
             size_t blobs = 0;
@@ -772,20 +711,15 @@ namespace {
                 blobs += blobBytes(s.key, s.rows);
             }
             EXPECT_EQ(expected.packed.size(), blobs);
-            auto want = expected.header;
-            want.insert(want.end(), expected.packed.begin(), expected.packed.end());
             const auto slot = readDevice<uint8_t>(packed_ + expected.firstRow * row_bytes,
                                                   expected.rows * row_bytes);
-            ASSERT_LE(want.size(), slot.size());
-            const std::vector<uint8_t> head(slot.begin(), slot.begin() + want.size());
-            if (!expected.header.empty()) {
-                const std::vector<uint8_t> header(slot.begin(), slot.begin() + header_bytes);
-                expectSameBytes(header, expected.header, "slot header vs expected header");
-            }
-            expectSameBytes(head, want, "slot vs header + oracle blobs");
-            EXPECT_TRUE(std::all_of(slot.begin() + want.size(), slot.end(), [](uint8_t v) {
-                return v == sentinel;
-            })) << "encode wrote past header + blobs";
+            ASSERT_LE(expected.packed.size(), slot.size());
+            const std::vector<uint8_t> head(slot.begin(), slot.begin() + expected.packed.size());
+            expectSameBytes(head, expected.packed, "slot vs oracle blobs");
+            EXPECT_TRUE(std::all_of(slot.begin() + expected.packed.size(),
+                                    slot.end(),
+                                    [](uint8_t v) { return v == sentinel; }))
+                << "encode wrote past blobs";
         }
 
         // Checks one encoded chunk against the oracle: wire size and slot contents.
@@ -844,11 +778,9 @@ namespace {
         // slot holds the blobs only.
         oracleChunk
         legacyOracle(size_t block, uint32_t seq) {
-            auto out = oracle(blockFirstRow(block),
-                              planes_ * block_rows,
-                              seq - static_cast<uint32_t>(block * block_rows));
-            out.header.clear();
-            return out;
+            return oracle(blockFirstRow(block),
+                          planes_ * block_rows,
+                          seq - static_cast<uint32_t>(block * block_rows));
         }
 
         size_t
@@ -887,7 +819,7 @@ namespace {
 
     // ================================================================ backend parameters
 
-    // GREEN today: everything except granularity_bytes is unchanged by the feature.
+    // Backend parameters other than granularity retain their block-level meaning.
     TEST_P(kvtcEngineTest, ReportsUnchangedBackendParams) {
         nixl_mem_list_t mems;
         nixl_b_params_t params;
@@ -901,7 +833,7 @@ namespace {
         EXPECT_EQ(params.at("supported_ops"), "compress_lossy,decompress_lossy");
     }
 
-    // RED until the feature: granularity is one row group, g * 2N, instead of one block.
+    // Granularity is one row group, g * 2N, instead of one block.
     TEST_P(kvtcEngineTest, AdvertisesOneRowGroupAsGranularity) {
         nixl_mem_list_t mems;
         nixl_b_params_t params;
@@ -909,7 +841,7 @@ namespace {
         EXPECT_EQ(params.at("granularity_bytes"), std::to_string(groupBytes()));
     }
 
-    // GREEN: fixture sanity. The oracle's bytes depend on the position (RoPE) and, with two
+    // Fixture sanity: the oracle's bytes depend on the position (RoPE) and, with two
     // planes, on the calibration, so a wrong position or plane in the plugin is visible.
     TEST_P(kvtcEngineTest, OracleSeesPositionsAndCalibrations) {
         const size_t rows = config().groupRows * 2;
@@ -923,8 +855,8 @@ namespace {
         }
     }
 
-    // GREEN: fixture sanity. Decompressing the oracle's own blobs, for every segmentation the
-    // RED tests use, reproduces the original data within the tolerance those tests apply.
+    // Fixture sanity: decompressing the oracle's own blobs for every tested segmentation
+    // reproduces the original data within the applied tolerance.
     TEST_P(kvtcEngineTest, OracleRoundTripIsWithinTolerance) {
         for (const size_t stride : {config().groupRows, 5 * config().groupRows, totalRows_}) {
             for (size_t first = 0; first < totalRows_; first += stride) {
@@ -939,11 +871,10 @@ namespace {
         }
     }
 
-    // ================================================================ today's contract
+    // ================================================================ legacy full-block contract
 
-    // GREEN today: one block without base_addr is K blob then V blob at batch_seq_offset (only V
-    // for a null key calibration), the wire size is compressed_block_bytes, and decode restores
-    // the data.
+    // One block without base_addr is K blob then V blob at batch_seq_offset (only V for a null
+    // key calibration); the wire size is compressed_block_bytes and decode restores the data.
     TEST_P(kvtcEngineTest, OneBlockWithoutBaseMatchesOracleAndRoundTrips) {
         const size_t block = 2;
         const size_t first = block * planes_ * block_rows;
@@ -966,8 +897,7 @@ namespace {
         expectDecodedMatchesOracle(expected, first, rows);
     }
 
-    // RED until the feature: encoding must not modify the caller's source buffer (today
-    // kvtc_compress runs in place on it and leaves it mean-centred and RoPE-removed).
+    // Encoding must not modify the caller's source buffer.
     TEST_P(kvtcEngineTest, EncodeLeavesTheSourceUnchanged) {
         size_t wire = 0;
         ASSERT_NO_FATAL_FAILURE(encode(0, planes_ * block_rows, params(seq0, std::nullopt), wire));
@@ -979,7 +909,7 @@ namespace {
                         "source after an encode with base_addr");
     }
 
-    // GREEN today: without base_addr a chunk must be exactly one block.
+    // Without base_addr a chunk must be exactly one block.
     TEST_P(kvtcEngineTest, RejectsChunksThatAreNotOneBlockWithoutBase) {
         const auto p = params(seq0, std::nullopt);
         expectRejected(0, 2 * blockBytes(), p, p); // two blocks
@@ -1038,10 +968,8 @@ namespace {
         }
     };
 
-    // RED until the feature (today base_addr is an unknown parameter and the chunk is not one
-    // block, so request creation fails). With base_addr, the packed slot holds the oracle blob of
-    // every segment back to back, positions follow batch_seq_offset + block * T + row (checked
-    // through the RoPE calibrations), the wire size is their total, and a decode anchored at the
+    // With base_addr, the packed slot holds the oracle blob of every segment back to back.
+    // Positions follow batch_seq_offset + block * T + row, and a decode anchored at the
     // destination buffer's own base_addr reproduces the oracle's decompression.
     TEST_P(kvtcChunkTest, EncodesSegmentsLikeTheOracleAndDecodes) {
         const auto [first, rows] =
@@ -1064,11 +992,8 @@ namespace {
 
     // ================================================================ streaming a buffer
 
-    // RED until the feature. A buffer of several blocks is encoded as a sequence of chunks of
-    // five row groups (cutting planes and blocks at varying rows), each into its own slot; the
-    // chunks are then decoded in reverse order into a second buffer anchored at that buffer's own
-    // base_addr. The result matches the oracle's decompression of every expected segment and the
-    // original data within tolerance.
+    // A buffer of several blocks is encoded as chunks of five row groups, cutting planes and
+    // blocks at varying rows. Decoding in reverse order into another anchored buffer rebuilds it.
     TEST_P(kvtcEngineTest, StreamedChunksRebuildTheBuffer) {
         const size_t stride = 5 * config().groupRows;
         std::vector<std::pair<size_t, size_t>> chunks;
@@ -1097,12 +1022,8 @@ namespace {
     // ================================================================ rejections with base_addr
 
     // Each rejection test first shows that a valid request of the same shape is accepted, then
-    // that the faulty one returns NIXL_ERR_INVALID_PARAM at request creation, for encode and
-    // decode. Today every request carrying base_addr already returns NIXL_ERR_INVALID_PARAM
-    // because base_addr is an unknown key, so the rejections alone would pass for the wrong
-    // reason; the accepted control makes each of these tests RED until the feature exists.
+    // that the faulty one returns NIXL_ERR_INVALID_PARAM at request creation.
 
-    // RED until the feature.
     TEST_P(kvtcEngineTest, RejectsChunkBelowBase) {
         const auto ok = params(seq0, addr(plain_));
         expectAccepted(0, groupBytes(), ok, params(seq0, addr(decoded_)));
@@ -1116,7 +1037,6 @@ namespace {
                        params(seq0, addr(decoded_) + groupBytes()));
     }
 
-    // RED until the feature.
     TEST_P(kvtcEngineTest, RejectsOffsetNotAMultipleOfTheRowGroup) {
         const auto write = params(seq0, addr(plain_));
         const auto read = params(seq0, addr(decoded_));
@@ -1130,7 +1050,6 @@ namespace {
                        params(seq0, addr(decoded_) + groupBytes() / 2));
     }
 
-    // RED until the feature.
     TEST_P(kvtcEngineTest, RejectsLengthNotAMultipleOfTheRowGroup) {
         const auto write = params(seq0, addr(plain_));
         const auto read = params(seq0, addr(decoded_));
@@ -1139,8 +1058,7 @@ namespace {
         expectRejected(0, groupBytes() / 2, write, read);
     }
 
-    // RED until the feature (the controls carry base_addr). Malformed values, duplicated keys and
-    // unknown keys are caller errors.
+    // Malformed values, duplicated keys and unknown keys are caller errors.
     TEST_P(kvtcEngineTest, RejectsMalformedDuplicatedOrUnknownParams) {
         const auto base = std::to_string(addr(plain_));
         const auto len = groupBytes();
@@ -1195,7 +1113,6 @@ namespace {
         }
     }
 
-    // RED until the feature.
     TEST_P(kvtcEngineTest, RejectsPositionOverflowingThirtyTwoBits) {
         constexpr auto max = std::numeric_limits<uint32_t>::max();
         const auto write = [&](uint32_t seq) { return params(seq, addr(plain_)); };
@@ -1220,7 +1137,7 @@ namespace {
     // First position past the fixture's RoPE table.
     constexpr uint32_t rope_end = static_cast<uint32_t>(rope_positions);
 
-    // GREEN: premise of the post-time tests. kvtc rejects a call whose rows reach past the RoPE
+    // Premise of the post-time tests: kvtc rejects a call whose rows reach past the RoPE
     // table (an error the plugin cannot see in prepXfer) and accepts one that ends at its last
     // position, for compression and decompression, with both calibrations.
     TEST_P(kvtcEngineTest, OracleFailsPastTheRopeTable) {
@@ -1241,7 +1158,7 @@ namespace {
         }
     }
 
-    // GREEN today: a one-block encode whose positions are past the RoPE table is accepted at
+    // A one-block encode whose positions are past the RoPE table is accepted at
     // creation, fails with NIXL_ERR_BACKEND (post or poll, so the runtime falls back to raw),
     // leaves the source untouched, and the backend keeps working afterwards.
     TEST_P(kvtcEngineTest, LegacyEncodePastTheRopeTableFailsWithBackendErrorAndKeepsTheSource) {
@@ -1259,11 +1176,8 @@ namespace {
         expectDecodedMatchesOracle(expected, first, rows);
     }
 
-    // RED until the feature. With base_addr, a chunk whose first segment is inside the RoPE table
-    // and whose later segment is past it: creation succeeds, the encode fails with
-    // NIXL_ERR_BACKEND after the first segment was already compressed, and the whole source is
-    // still intact (the property that makes the runtime's raw fallback safe). The backend then
-    // keeps working.
+    // With base_addr, a chunk whose first segment is inside the RoPE table and whose later
+    // segment is past it fails with NIXL_ERR_BACKEND while leaving the whole source intact.
     TEST_P(kvtcEngineTest, EncodeWithALaterSegmentPastTheRopeTableFailsAndKeepsTheSource) {
         const size_t g = config().groupRows;
         const auto seq = static_cast<uint32_t>(rope_end - block_rows); // block 1 starts at the end
@@ -1288,7 +1202,7 @@ namespace {
         expectDecodedMatchesOracle(expected, blockFirstRow(1) - g, 2 * g);
     }
 
-    // GREEN today: a one-block decode past the RoPE table ends with NIXL_ERR_BACKEND (never
+    // A one-block decode past the RoPE table ends with NIXL_ERR_BACKEND (never
     // NIXL_ERR_NOT_ALLOWED or NIXL_ERR_NOT_POSTED); the backend keeps working.
     TEST_P(kvtcEngineTest, LegacyDecodePastTheRopeTableFails) {
         const size_t first = blockFirstRow(1);
@@ -1304,15 +1218,13 @@ namespace {
         expectDecodedMatchesOracle(expected, first, rows);
     }
 
-    // RED until the feature: the same with base_addr, the later segment past the table. An encode
-    // cannot produce such a slot (it fails), so the test writes the header the decoder expects,
-    // followed by zero blobs: the header check passes and kvtc_decompress fails.
+    // With base_addr, a later segment past the table also fails. An encode cannot produce such a
+    // slot, so the test supplies zero blobs directly and kvtc_decompress fails.
     TEST_P(kvtcEngineTest, DecodeWithALaterSegmentPastTheRopeTableFails) {
         const size_t g = config().groupRows;
         const size_t first = blockFirstRow(1) - g;
         const auto seq = static_cast<uint32_t>(rope_end - block_rows);
-        auto slot = expectedHeader(first, 2 * g, seq);
-        slot.resize(2 * g * row_bytes, 0);
+        const std::vector<uint8_t> slot(2 * g * row_bytes, 0);
         ASSERT_EQ(
             cudaMemcpy(
                 packed_ + first * row_bytes, slot.data(), slot.size(), cudaMemcpyHostToDevice),
@@ -1329,9 +1241,9 @@ namespace {
         expectDecodedMatchesOracle(expected, first, 2 * g);
     }
 
-    // ================================================================ requests in flight (4.9)
+    // ================================================================ requests in flight
 
-    // GREEN today: several one-block encodes posted before any is waited on, each into its own
+    // Several one-block encodes are posted before any is waited on, each into its own
     // slot; then several decodes; then an encode and a decode in flight together.
     TEST_P(kvtcEngineTest, LegacyBlocksInFlightTogether) {
         const auto p = params(seq0, std::nullopt);
@@ -1375,8 +1287,7 @@ namespace {
         expectDecodedMatchesOracle(expected[2], blockFirstRow(2), rows);
     }
 
-    // RED until the feature: the same with base_addr and chunks of three row groups, which cut
-    // planes and blocks; the scratch copy must stay correct with many requests queued.
+    // The same with base_addr and chunks of three row groups, which cut planes and blocks.
     TEST_P(kvtcEngineTest, PartialPlaneChunksInFlightTogether) {
         const size_t stride = 3 * config().groupRows;
         std::vector<span> chunks;
@@ -1427,108 +1338,9 @@ namespace {
         expectSourceUnchanged("source after an encode and a decode in flight");
     }
 
-    // ================================================================ chunk header (4.5, 4.6)
-
-    // RED until the feature. A decode whose expected header differs from the one in the slot ends
-    // with NIXL_ERR_MISMATCH (from post or from a later poll), writes nothing to the destination,
-    // and the backend then decodes the correct request.
-    TEST_P(kvtcEngineTest, DecodeRejectsAMismatchedHeader) {
-        const size_t g = config().groupRows;
-        const span chunk{blockFirstRow(1) + g, 2 * g};
-        const span other{blockFirstRow(3), 2 * g};
-        const auto good = params(seq0, addr(decoded_));
-        const auto expected = oracle(chunk.firstRow, chunk.rows, seq0);
-
-        const auto expectMismatch = [&](const std::vector<span> &spans, const std::string &custom) {
-            ASSERT_EQ(cudaMemset(decoded_, sentinel, regionBytes_), cudaSuccess);
-            nixlXferReqH *request = nullptr;
-            ASSERT_EQ(createSpans(NIXL_READ, spans, custom, request), NIXL_SUCCESS) << custom;
-            EXPECT_EQ(run(request), NIXL_ERR_MISMATCH);
-            EXPECT_NE(waitFor(request), NIXL_IN_PROG);
-            ASSERT_NO_FATAL_FAILURE(release(request));
-            const auto all = readDevice<uint8_t>(decoded_, regionBytes_);
-            EXPECT_TRUE(std::all_of(all.begin(), all.end(), [](uint8_t v) {
-                return v == sentinel;
-            })) << "a rejected decode wrote to the destination";
-        };
-        const auto encodeChunk = [&] {
-            size_t wire = 0;
-            ASSERT_NO_FATAL_FAILURE(
-                encode(chunk.firstRow, chunk.rows, params(seq0, addr(plain_)), wire));
-            ASSERT_NO_FATAL_FAILURE(expectPackedMatchesOracle(expected, chunk.firstRow, wire));
-        };
-        const auto expectRecovered = [&] {
-            ASSERT_EQ(cudaMemset(decoded_, sentinel, regionBytes_), cudaSuccess);
-            ASSERT_NO_FATAL_FAILURE(encodeChunk());
-            ASSERT_NO_FATAL_FAILURE(decode(chunk.firstRow, chunk.rows, good));
-            expectDecodedMatchesOracle(expected, chunk.firstRow, chunk.rows);
-        };
-
-        ASSERT_NO_FATAL_FAILURE(encodeChunk());
-        {
-            SCOPED_TRACE("(a) batch_seq_offset + 1");
-            ASSERT_NO_FATAL_FAILURE(expectMismatch({chunk}, params(seq0 + 1, addr(decoded_))));
-            ASSERT_NO_FATAL_FAILURE(expectRecovered());
-        }
-        {
-            SCOPED_TRACE("(b) base_addr one block lower");
-            ASSERT_NO_FATAL_FAILURE(
-                expectMismatch({chunk}, params(seq0, addr(decoded_) - blockBytes())));
-            ASSERT_NO_FATAL_FAILURE(expectRecovered());
-        }
-        if (planes_ == 2) {
-            SCOPED_TRACE("(c) base_addr one plane lower");
-            ASSERT_NO_FATAL_FAILURE(
-                expectMismatch({chunk}, params(seq0, addr(decoded_) - block_rows * row_bytes)));
-            ASSERT_NO_FATAL_FAILURE(expectRecovered());
-        }
-        {
-            SCOPED_TRACE("(d) decode only the first of the two encoded row groups");
-            ASSERT_NO_FATAL_FAILURE(expectMismatch({{chunk.firstRow, g}}, good));
-            ASSERT_NO_FATAL_FAILURE(expectRecovered());
-        }
-        {
-            SCOPED_TRACE("(e) slot overwritten with random bytes");
-            std::mt19937 random(99);
-            std::vector<uint8_t> junk(chunk.rows * row_bytes);
-            std::ranges::generate(junk, [&random] { return static_cast<uint8_t>(random()); });
-            ASSERT_EQ(cudaMemcpy(packed_ + chunk.firstRow * row_bytes,
-                                 junk.data(),
-                                 junk.size(),
-                                 cudaMemcpyHostToDevice),
-                      cudaSuccess);
-            ASSERT_NO_FATAL_FAILURE(expectMismatch({chunk}, good));
-            ASSERT_NO_FATAL_FAILURE(expectRecovered());
-        }
-        {
-            SCOPED_TRACE("(f) a whole block encoded without base_addr, decoded with it");
-            const span block{blockFirstRow(1), planes_ * block_rows};
-            size_t wire = 0;
-            ASSERT_NO_FATAL_FAILURE(
-                encode(block.firstRow, block.rows, params(seq0, std::nullopt), wire));
-            ASSERT_NO_FATAL_FAILURE(expectMismatch({block}, good));
-            ASSERT_NO_FATAL_FAILURE(expectRecovered());
-        }
-        {
-            SCOPED_TRACE("(g) two descriptors, only the second slot corrupted");
-            nixlXferReqH *request = nullptr;
-            size_t wire = 0;
-            ASSERT_NO_FATAL_FAILURE(
-                startEncode({chunk, other}, params(seq0, addr(plain_)), request));
-            ASSERT_NO_FATAL_FAILURE(finishEncode(request, wire));
-            uint8_t byte = 0;
-            auto *seq_byte = packed_ + other.firstRow * row_bytes + 16; // seqOffset, low byte
-            ASSERT_EQ(cudaMemcpy(&byte, seq_byte, 1, cudaMemcpyDeviceToHost), cudaSuccess);
-            byte ^= 1;
-            ASSERT_EQ(cudaMemcpy(seq_byte, &byte, 1, cudaMemcpyHostToDevice), cudaSuccess);
-            ASSERT_NO_FATAL_FAILURE(expectMismatch({chunk, other}, good));
-            ASSERT_NO_FATAL_FAILURE(expectRecovered());
-        }
-    }
-
     // ================================================================ several descriptors
 
-    // GREEN today: one request with three one-block descriptor pairs and no base_addr. Every
+    // One request has three one-block descriptor pairs and no base_addr. Every
     // block is encoded at batch_seq_offset into its own slot, the wire size is
     // 3 x compressed_block_bytes, and one decode request restores all three.
     TEST_P(kvtcEngineTest, LegacyRequestWithSeveralBlocks) {
@@ -1564,9 +1376,8 @@ namespace {
         }
     }
 
-    // RED until the feature: one request with base_addr and three descriptor pairs of different
-    // shapes. Each slot holds its own header and then its own segments' blobs, the wire size is
-    // the sum over the descriptors of 32 + blobs, and one decode request restores all of them.
+    // One request with base_addr and three descriptor pairs of different shapes. Each slot holds
+    // its segments' blobs, and one decode request restores all of them.
     TEST_P(kvtcEngineTest, RequestWithSeveralDescriptorsOfDifferentShapes) {
         const size_t g = config().groupRows;
         const std::vector<span> spans{
@@ -1598,9 +1409,8 @@ namespace {
         }
     }
 
-    // RED until the feature (the accepted control carries base_addr): a request in which one
-    // descriptor is valid and another is misaligned to the row group fails as a whole with
-    // NIXL_ERR_INVALID_PARAM, in both directions.
+    // A request with one valid descriptor and another misaligned to the row group fails as a
+    // whole with NIXL_ERR_INVALID_PARAM in both directions.
     TEST_P(kvtcEngineTest, RejectsARequestWithOneMisalignedDescriptor) {
         const size_t len = groupBytes();
         const auto attempt = [&](nixl_xfer_op_t op, size_t second_offset) {
@@ -1623,8 +1433,7 @@ namespace {
         }
     }
 
-    // GREEN today: the legacy parameter forms keep working, with and without the trailing
-    // newline the runtime appends, and with no parameters at all.
+    // Legacy parameter forms work with and without the trailing newline, and with no parameters.
     TEST_P(kvtcEngineTest, AcceptsLegacyParameterForms) {
         const size_t len = blockBytes();
         for (const std::string p : {"batch_seq_offset=7\n", "batch_seq_offset=7", ""}) {
@@ -1694,25 +1503,10 @@ namespace {
             EXPECT_EQ(p.agent->releaseXferReq(request), NIXL_SUCCESS);
             return status;
         }
-
-        // Writes key/value archives and a rank JSON named after `tag`; returns the JSON path.
-        std::filesystem::path
-        writeConfig(const std::string &tag,
-                    const calibrationSpec &key,
-                    const calibrationSpec &value) {
-            writeCalibration(dir_ / ("key_" + tag + ".tar"), key);
-            writeCalibration(dir_ / ("value_" + tag + ".tar"), value);
-            const auto json = dir_ / (tag + ".json");
-            writeRankConfig(json, "key_" + tag + ".tar", "value_" + tag + ".tar");
-            return json;
-        }
     };
 
-    // RED until the feature. A chunk encoded by one backend decodes on another agent whose
-    // backend has the same calibration, and is rejected with NIXL_ERR_MISMATCH, writing nothing,
-    // by a backend whose calibration has another shape (no sinks instead of 3). A whole block is
-    // valid in both geometries.
-    TEST_F(kvtcSingleConfigTest, HeaderTravelsBetweenBackendsAndCatchesAnotherShape) {
+    // A chunk encoded by one backend decodes on another agent with the same calibration.
+    TEST_F(kvtcSingleConfigTest, ChunkTravelsBetweenEquivalentBackends) {
         const span block{blockFirstRow(1), planes_ * block_rows};
         const auto expected = oracle(block.firstRow, block.rows, seq0);
         size_t wire = 0;
@@ -1725,61 +1519,6 @@ namespace {
         ASSERT_EQ(registerPeer(same), NIXL_SUCCESS);
         EXPECT_EQ(peerDecode(same, block, params(seq0, addr(decoded_))), NIXL_SUCCESS);
         expectDecodedMatchesOracle(expected, block.firstRow, block.rows);
-
-        const auto &no_sinks = engine_configs[0];
-        ASSERT_EQ(no_sinks.sinkTokens, 0U);
-        peer other;
-        ASSERT_EQ(makePeer("kvtc-unit-other",
-                           writeConfig("nosinks", keySpec(no_sinks), valueSpec(no_sinks)),
-                           other),
-                  NIXL_SUCCESS);
-        ASSERT_EQ(registerPeer(other), NIXL_SUCCESS);
-        ASSERT_EQ(cudaMemset(decoded_, sentinel, regionBytes_), cudaSuccess);
-        EXPECT_EQ(peerDecode(other, block, params(seq0, addr(decoded_))), NIXL_ERR_MISMATCH);
-        const auto all = readDevice<uint8_t>(decoded_, regionBytes_);
-        EXPECT_TRUE(std::all_of(all.begin(), all.end(), [](uint8_t v) { return v == sentinel; }))
-            << "a rejected decode wrote to the destination";
-    }
-
-    // RED until the feature. Backend creation fails for a calibration that passes today's checks
-    // but cannot hold the header plus one row group's blob in that row group (design 4.2):
-    // 32 FP8 PCA columns, no sinks, g = 1, 32 + (32 + 4) > 64. The control with 28 columns is
-    // exactly at the limit (32 + 28 + 4 = 64) and must be created, today and after the feature.
-    TEST_F(kvtcSingleConfigTest, CreationRejectsACalibrationThatCannotHoldTheHeader) {
-        struct row {
-            const char *tag;
-            uint32_t q;
-            bool created;
-        };
-
-        for (const auto &r : {row{"q28", 28, true}, row{"q32", 32, false}}) {
-            SCOPED_TRACE(r.tag);
-            calibrationSpec spec; // zero mean, no sinks, no RoPE
-            spec.proj0Pca = 16;
-            spec.proj1Pca = r.q - 16;
-            spec.fp8Cols = r.q;
-            spec.int4Cols = 0;
-            const auto json = writeConfig(r.tag, spec, spec);
-
-            // Premise: kvtc loads it, a row compresses to q bytes, and today's check (compressed
-            // block no larger than the plain block) passes.
-            bool present = true;
-            const std::unique_ptr<kvtc_config_t, configDeleter> cfg(
-                kvtc_config_create_from_json(json.c_str(), rank, false, false, &present));
-            ASSERT_NE(cfg, nullptr);
-            EXPECT_EQ(kvtc_sink_tokens(cfg.get()), 0U);
-            EXPECT_EQ(kvtc_compressed_size_in_bytes(cfg.get(), 1), r.q + 4);
-            EXPECT_EQ(kvtc_compressed_size_in_bytes(cfg.get(), 2), 2 * r.q + 4);
-            EXPECT_LE(2 * kvtc_compressed_size_in_bytes(cfg.get(), block_rows), blockBytes());
-
-            peer p;
-            const auto status = makePeer(std::string("kvtc-unit-") + r.tag, json, p);
-            if (r.created) {
-                EXPECT_EQ(status, NIXL_SUCCESS);
-            } else {
-                EXPECT_NE(status, NIXL_SUCCESS);
-            }
-        }
     }
 
     std::string

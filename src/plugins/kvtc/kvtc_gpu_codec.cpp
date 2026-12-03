@@ -64,7 +64,7 @@ public:
           compress_(compress),
           chunks_(std::move(chunks)) {
         for (const auto &chunk : chunks_) {
-            wireBytes_ += (chunk.header ? sizeof(*chunk.header) : 0) + chunk.layout.wireBytes;
+            wireBytes_ += chunk.layout.wireBytes;
         }
         throwIfCuda(cudaSetDevice(codec_.device_), "select event device");
         throwIfCuda(cudaEventCreateWithFlags(&done_, cudaEventDisableTiming), "event creation");
@@ -83,13 +83,7 @@ public:
         if (status_ == NIXL_IN_PROG) {
             return NIXL_ERR_REPOST_ACTIVE;
         }
-        // A decode checks every slot's header before it writes to any destination. status_ is
-        // written once, so it never reads NIXL_SUCCESS before the work is launched.
-        auto status = compress_ ? NIXL_SUCCESS : codec_.checkHeaders(chunks_);
-        if (status == NIXL_SUCCESS) {
-            status = codec_.launch(compress_, chunks_, done_);
-        }
-        status_ = status;
+        status_ = codec_.launch(compress_, chunks_, done_);
         return status_;
     }
 
@@ -125,7 +119,6 @@ public:
 private:
     const kvtcGpuCodec &codec_;
     const bool compress_;
-    // Owns the headers an encode copies asynchronously: they must outlive the request's work.
     const std::vector<kvtcChunk> chunks_;
     size_t wireBytes_ = 0;
     cudaEvent_t done_ = nullptr;
@@ -157,11 +150,6 @@ kvtcGpuCodec::kvtcGpuCodec(const nixl_b_params_t &params) {
         throwIfCuda(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream creation");
         ownedStream_.reset(stream_);
     }
-    cudaStream_t header_stream = nullptr;
-    throwIfCuda(cudaStreamCreateWithFlags(&header_stream, cudaStreamNonBlocking),
-                "header stream creation");
-    headerStream_.reset(header_stream);
-
     bool key_present = true;
     keyConfig_.reset(kvtc_config_create_from_json(
         config_path.c_str(), rank_id.c_str(), true, false, &key_present));
@@ -224,8 +212,7 @@ kvtcGpuCodec::kvtcGpuCodec(const nixl_b_params_t &params) {
     }
     geometry_.value = plane_size(valueConfig_.get());
     if (!geometry_.chunksFit()) {
-        throw std::runtime_error(
-            "KVTC: a row group cannot hold the chunk header and its compressed rows");
+        throw std::runtime_error("KVTC: a row group cannot hold its compressed rows");
     }
 
     const auto pca = std::max(keyConfig_ ? kvtc_sum_pca_components(keyConfig_.get()) : 0,
@@ -295,46 +282,12 @@ kvtcGpuCodec::prepare(bool compress, std::vector<kvtcChunk> chunks) const {
     return std::make_unique<request>(*this, compress, std::move(chunks));
 }
 
-nixl_status_t
-kvtcGpuCodec::checkHeaders(const std::vector<kvtcChunk> &chunks) const {
-    std::vector<nixl::kvtc::chunkHeader> found(chunks.size());
-    bool queued = false;
-    auto status = cudaSetDevice(device_);
-    for (size_t i = 0; i < chunks.size() && status == cudaSuccess; ++i) {
-        if (chunks[i].header) {
-            status = cudaMemcpyAsync(&found[i],
-                                     chunks[i].packed,
-                                     sizeof(found[i]),
-                                     cudaMemcpyDeviceToHost,
-                                     headerStream_.get());
-            queued = true;
-        }
-    }
-    // Wait even after a failed enqueue: earlier copies still write to `found`.
-    if (queued) {
-        const auto synced = cudaStreamSynchronize(headerStream_.get());
-        status = status == cudaSuccess ? synced : status;
-    }
-    if (status != cudaSuccess) {
-        NIXL_ERROR << "KVTC: reading chunk headers failed: " << cudaGetErrorString(status);
-        return NIXL_ERR_BACKEND;
-    }
-    for (size_t i = 0; i < chunks.size(); ++i) {
-        if (chunks[i].header && found[i] != *chunks[i].header) {
-            NIXL_ERROR << "KVTC: chunk header mismatch in descriptor " << i;
-            return NIXL_ERR_MISMATCH;
-        }
-    }
-    return NIXL_SUCCESS;
-}
-
 int
 kvtcGpuCodec::enqueue(bool compress, const kvtcChunk &chunk) const {
-    auto *payload = chunk.packed + (chunk.header ? sizeof(*chunk.header) : 0);
     for (const auto &segment : chunk.layout.segments) {
         const auto *config = segment.key ? keyConfig_.get() : valueConfig_.get();
         auto *plain = chunk.plain + segment.plainOffset;
-        auto *packed = payload + segment.packedOffset;
+        auto *packed = chunk.packed + segment.packedOffset;
         int rc = 0;
         if (compress) {
             // kvtc_compress overwrites its input, so it runs on a copy and the source stays
@@ -366,13 +319,6 @@ kvtcGpuCodec::enqueue(bool compress, const kvtcChunk &chunk) const {
         if (rc != 0) {
             return rc;
         }
-    }
-    if (compress && chunk.header) {
-        // On stream_, so the header is ordered with everything else that writes the slot. The
-        // copy is from pageable memory; CUDA stages 32 bytes at once and the call does not wait
-        // for the stream (measured: microseconds behind 100 ms of queued work).
-        return cudaMemcpyAsync(
-            chunk.packed, &*chunk.header, sizeof(*chunk.header), cudaMemcpyHostToDevice, stream_);
     }
     return 0;
 }

@@ -15,19 +15,15 @@
  * limitations under the License.
  */
 
-// Pure tests of the chunk-to-segment walk (kvtc_streaming_design.md, sections 4.2 and 4.4).
-// No GPU and no kvtc_opt. Every test here is expected RED until kvtc_layout.h is implemented:
-// the header is a TDD stub whose functions return 0 / std::nullopt.
+// Pure tests of the chunk-to-segment walk. No GPU or kvtc_opt is required.
 
 #include "kvtc_layout.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <optional>
-#include <string>
 #include <ostream>
 #include <vector>
 
@@ -637,208 +633,34 @@ namespace test {
             EXPECT_TRUE(layout->segments[0].key);
         }
 
-        // ---------------------------------------------------------------- chunk header (4.5)
+        TEST(kvtcLayout, ChunksFit) {
+            // g = 1, row 48 bytes: key 4 + 18 = 22, value 10 + 20 = 30.
+            EXPECT_TRUE(plainGeometry().chunksFit());
 
-        // Fingerprints computed independently (FNV-1a 64 in Python, see the round-3 report) for the
-        // three geometries above. They are part of the stored format.
-        constexpr uint64_t plain_fingerprint = 0x924f81e3c63f5a3fULL;
-        constexpr uint64_t sink_fingerprint = 0xc3ed1efdf8518f94ULL;
-        constexpr uint64_t one_plane_fingerprint = 0x2c0766c1da32574eULL;
-
-        // GREEN by nature (the declarations are real): the header's byte layout.
-        TEST(kvtcLayoutHeader, FormatIsPinned) {
-            char magic[sizeof(chunk_magic)];
-            std::memcpy(magic, &chunk_magic, sizeof(magic));
-            EXPECT_EQ(std::string(magic, sizeof(magic)), "NXKV");
-            EXPECT_EQ(chunk_version, 1);
-            EXPECT_EQ(sizeof(chunkHeader), 32U);
-            EXPECT_EQ(offsetof(chunkHeader, magic), 0U);
-            EXPECT_EQ(offsetof(chunkHeader, version), 4U);
-            EXPECT_EQ(offsetof(chunkHeader, planes), 6U);
-            EXPECT_EQ(offsetof(chunkHeader, calibration), 8U);
-            EXPECT_EQ(offsetof(chunkHeader, seqOffset), 16U);
-            EXPECT_EQ(offsetof(chunkHeader, rowInBlock), 20U);
-            EXPECT_EQ(offsetof(chunkHeader, plainBytes), 24U);
-        }
-
-        TEST(kvtcLayoutHeader, FingerprintMatchesPinnedValues) {
-            EXPECT_EQ(plainGeometry().fingerprint(), plain_fingerprint);
-            EXPECT_EQ(sinkGeometry().fingerprint(), sink_fingerprint);
-            EXPECT_EQ(onePlaneGeometry().fingerprint(), one_plane_fingerprint);
-        }
-
-        TEST(kvtcLayoutHeader, FingerprintCoversEveryInput) {
-            const auto g = plainGeometry();
-            const auto reference = g.fingerprint();
-            ASSERT_EQ(reference, plain_fingerprint);
-            const std::vector<std::pair<const char *, void (*)(layoutGeometry &)>> changes{
-                {"features", [](layoutGeometry &x) { ++x.features; }},
-                {"sinkTokens", [](layoutGeometry &x) { ++x.sinkTokens; }},
-                {"blockRows", [](layoutGeometry &x) { ++x.blockRows; }},
-                {"planes", [](layoutGeometry &x) { x.planes = 1; }},
-                {"value.fixedBytes", [](layoutGeometry &x) { ++x.value.fixedBytes; }},
-                {"value.rowBytes", [](layoutGeometry &x) { ++x.value.rowBytes; }},
-                {"key.fixedBytes", [](layoutGeometry &x) { ++x.key.fixedBytes; }},
-                {"key.rowBytes", [](layoutGeometry &x) { ++x.key.rowBytes; }},
-                // Swapping the two calibrations must be visible too.
-                {"key <-> value", [](layoutGeometry &x) { std::swap(x.key, x.value); }},
-            };
-            for (const auto &[name, change] : changes) {
-                SCOPED_TRACE(name);
-                auto changed = g;
-                change(changed);
-                EXPECT_NE(changed.fingerprint(), reference);
-            }
-
-            // With one plane the key sizes are not part of the fingerprint.
-            auto one = onePlaneGeometry();
-            ASSERT_EQ(one.fingerprint(), one_plane_fingerprint);
-            one.key = {1, 2};
-            EXPECT_EQ(one.fingerprint(), one_plane_fingerprint);
-            one.key = {};
-            EXPECT_EQ(one.fingerprint(), one_plane_fingerprint);
-        }
-
-        TEST(kvtcLayoutHeader, DescribeChunkFields) {
-            struct row {
-                const char *name;
-                layoutGeometry geometry;
-                size_t offset; // from base
-                size_t len;
-                uint32_t seq0;
-                uint16_t planes;
-                uint64_t fingerprint;
-                uint32_t seq;
-                uint32_t rowInBlock;
-            };
-
-            const std::vector<row> rows{
-                {"at the anchor", plainGeometry(), 0, 768, 0, 2, plain_fingerprint, 0, 0},
-                // Block 3, K row 5.
-                {"later block, key plane",
-                 plainGeometry(),
-                 3 * 768 + 5 * 48,
-                 96,
-                 0,
-                 2,
-                 plain_fingerprint,
-                 29,
-                 5},
-                // Block 1, V row 2: rowInBlock counts the K plane.
-                {"starting in the value plane",
-                 plainGeometry(),
-                 768 + 384 + 2 * 48,
-                 3 * 48,
-                 0,
-                 2,
-                 plain_fingerprint,
-                 10,
-                 10},
-                // Block 2, row 4 of the only plane.
-                {"one plane",
-                 onePlaneGeometry(),
-                 2 * 384 + 4 * 48,
-                 96,
-                 0,
-                 1,
-                 one_plane_fingerprint,
-                 20,
-                 4},
-                // Block 1, V row 7, seq0 = 1000.
-                {"non-zero batch_seq_offset",
-                 plainGeometry(),
-                 768 + 384 + 7 * 48,
-                 48,
-                 1000,
-                 2,
-                 plain_fingerprint,
-                 1015,
-                 15},
-                // Block 5, K row 4, with sinks (g = 4).
-                {"sinks", sinkGeometry(), 5 * 768 + 4 * 48, 192, 7, 2, sink_fingerprint, 51, 4},
-            };
-            for (const auto &r : rows) {
-                SCOPED_TRACE(r.name);
-                const auto header = describeChunk(r.geometry, base + r.offset, r.len, base, r.seq0);
-                ASSERT_TRUE(header.has_value());
-                const chunkHeader expected{chunk_magic,
-                                           chunk_version,
-                                           r.planes,
-                                           r.fingerprint,
-                                           r.seq,
-                                           r.rowInBlock,
-                                           r.len};
-                EXPECT_EQ(header->magic, expected.magic);
-                EXPECT_EQ(header->version, expected.version);
-                EXPECT_EQ(header->planes, expected.planes);
-                EXPECT_EQ(header->calibration, expected.calibration);
-                EXPECT_EQ(header->seqOffset, expected.seqOffset);
-                EXPECT_EQ(header->rowInBlock, expected.rowInBlock);
-                EXPECT_EQ(header->plainBytes, expected.plainBytes);
-                EXPECT_TRUE(*header == expected);
-            }
-        }
-
-        TEST(kvtcLayoutHeader, DescribeChunkRejectsWhatPlanChunkRejects) {
-            constexpr auto max = std::numeric_limits<uint32_t>::max();
-            const auto g = plainGeometry();
-
-            struct row {
-                const char *name;
-                uintptr_t addr;
-                size_t len;
-                uint32_t seq0;
-                bool accepted;
-            };
-
-            const std::vector<row> rows{
-                {"control: one row group", base, 48, 0, true},
-                {"control: two blocks", base + 768, 2 * 768, max - 1000, true},
-                {"empty", base, 0, 0, false},
-                {"length not a row group multiple", base, 47, 0, false},
-                {"below base", base - 768, 768, 0, false},
-                {"misaligned to base", base + 24, 48, 0, false},
-                {"first row past 32 bits", base + 768, 768, max - 7, false},
-                {"last row past 32 bits", base, 8 * 48, max - 3, false},
-            };
-            for (const auto &r : rows) {
-                SCOPED_TRACE(r.name);
-                EXPECT_EQ(planChunk(g, r.addr, r.len, base, r.seq0).has_value(), r.accepted);
-                EXPECT_EQ(describeChunk(g, r.addr, r.len, base, r.seq0).has_value(), r.accepted);
-            }
-        }
-
-        TEST(kvtcLayoutHeader, ChunksFit) {
-            // g = 1, row 48 bytes: 32 + 4 + 18 = 54 > 48.
-            EXPECT_FALSE(plainGeometry().chunksFit());
-
-            // The same with 32 features (row 64 bytes): key 32 + 4 + 18 = 54, value 32 + 10 + 20
-            // = 62.
-            auto wide = plainGeometry();
-            wide.features = 32;
-            EXPECT_TRUE(wide.chunksFit());
             // One byte too many in either plane.
-            auto tight = wide;
-            tight.value.fixedBytes = 13; // 32 + 13 + 20 = 65
+            auto tight = plainGeometry();
+            tight.value.fixedBytes = 29; // 29 + 20 = 49
             EXPECT_FALSE(tight.chunksFit());
-            tight = wide;
-            tight.key.fixedBytes = 15; // 32 + 15 + 18 = 65
+            tight.value.fixedBytes = 28; // exactly 48
+            EXPECT_TRUE(tight.chunksFit());
+            tight = plainGeometry();
+            tight.key.fixedBytes = 31; // 31 + 18 = 49
             EXPECT_FALSE(tight.chunksFit());
-            tight.key.fixedBytes = 14; // exactly 64
+            tight.key.fixedBytes = 30; // exactly 48
             EXPECT_TRUE(tight.chunksFit());
 
-            // g = 4 (192 bytes): key 32 + 22 + 72 = 126, value 32 + 16 + 80 = 128.
+            // g = 4 (192 bytes): key 22 + 72 = 94, value 16 + 80 = 96.
             EXPECT_TRUE(sinkGeometry().chunksFit());
-            // g = 2 (96 bytes): value 32 + 12 + 40 = 84; the oversized key is not in use.
+            // g = 2 (96 bytes): value 12 + 40 = 52; the oversized key is not in use.
             EXPECT_TRUE(onePlaneGeometry().chunksFit());
 
             // A compressed row larger than a plain one does not fit.
-            auto expanding = wide;
-            expanding.value = {0, 65};
+            auto expanding = plainGeometry();
+            expanding.value = {0, 49};
             EXPECT_FALSE(expanding.chunksFit());
 
             // With one plane an oversized key is ignored.
-            auto mla = wide;
+            auto mla = plainGeometry();
             mla.planes = 1;
             mla.key = {1000, 1000};
             EXPECT_TRUE(mla.chunksFit());

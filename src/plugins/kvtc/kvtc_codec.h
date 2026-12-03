@@ -21,19 +21,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <vector>
 
 #include "backend/backend_engine.h"
 #include "kvtc_layout.h"
 
-// One descriptor pair: a plain chunk and its packed slot. With base_addr the slot starts with
-// the header and the segments' blobs follow it; without, the blobs start the slot.
+// One descriptor pair: a plain chunk and its packed slot.
 struct kvtcChunk {
     std::byte *plain;
     std::byte *packed;
     nixl::kvtc::chunkLayout layout;
-    std::optional<nixl::kvtc::chunkHeader> header;
 };
 
 class kvtcCodecRequest : public nixlBackendReqH {
@@ -52,7 +49,7 @@ public:
     virtual bool
     isCompression() const noexcept = 0;
 
-    // Bytes written to the packed slots: headers plus blobs.
+    // Bytes written to the packed slots.
     virtual size_t
     wireBytes() const noexcept = 0;
 };

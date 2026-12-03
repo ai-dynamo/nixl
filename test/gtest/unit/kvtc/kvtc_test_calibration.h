@@ -21,15 +21,13 @@
 // Hermetic synthetic KVTC calibrations for the plugin tests: a C++ port of
 // kvtc_opt/python/tests/_fixtures.py (build_config_tarball), plus an optional RoPE table.
 //
-// Geometry (the Python fixture widened to 32 features, so that a row of 64 bytes can hold the
-// 32-byte chunk header plus one compressed row when the row group is one row):
+// Geometry:
 //   features = 32 per row
 //   projections: 0: (16 features, 12 pca) truncated identity over row[0, 16)
 //                1: (16 features, 6 pca)  truncated identity over row[16, 32)
 //   quant: Fp8 over PCA cols [0, 10), Int4 over PCA cols [10, 18); compressed row = 18 bytes
 // Row features therefore map to: 0-9 FP8, 10-11 and 16-21 Int4, 12-15 and 22-31 dropped.
-// calibrationSpec can override the PCA widths and quant columns (used for a calibration whose
-// compressed row is too large for the header).
+// calibrationSpec can override the PCA widths and quant columns.
 //
 // RoPE (key calibration only, optional): rope_pairs pairs (2j, 2j+1), j < rope_pairs, all in the
 // FP8 region. Pair j at position p rotates by 90 degrees * ((p >> 2j) & 3). Rotations by multiples

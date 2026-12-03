@@ -19,7 +19,6 @@
 #define NIXL_SRC_PLUGINS_KVTC_KVTC_LAYOUT_H
 
 #include <algorithm>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -30,35 +29,9 @@
 // [K plane: T rows x N features][V plane: T rows x N features] in BF16, or only the V plane
 // when the key calibration is null. A segment is a maximal run of rows inside one plane of one
 // block; each segment is one kvtc_compress / kvtc_decompress call, and the segments' blobs are
-// written back to back into the packed slot: at its start without base_addr, after a 32-byte
-// chunkHeader with base_addr. planChunk's offsets and wireBytes describe the blobs only.
+// written back to back into the packed slot.
 
 namespace nixl::kvtc {
-
-constexpr uint32_t chunk_magic = 0x564b584e; // NXKV
-constexpr uint16_t chunk_version = 1;
-
-// Starts every chunk encoded with base_addr. The decoder builds the header it expects and
-// compares all 32 bytes before it decompresses.
-struct chunkHeader {
-    uint32_t magic;
-    uint16_t version;
-    uint16_t planes;
-    uint64_t calibration; // layoutGeometry::fingerprint()
-    uint32_t seqOffset; // sequence position of the chunk's first row
-    uint32_t rowInBlock; // plane * blockRows + row of the chunk's first row
-    uint64_t plainBytes; // chunk length
-
-    bool
-    operator==(const chunkHeader &) const = default;
-};
-
-// The header is stored little-endian, byte for byte as this struct.
-static_assert(std::endian::native == std::endian::little);
-static_assert(sizeof(chunkHeader) == 32 && offsetof(chunkHeader, version) == 4 &&
-              offsetof(chunkHeader, planes) == 6 && offsetof(chunkHeader, calibration) == 8 &&
-              offsetof(chunkHeader, seqOffset) == 16 && offsetof(chunkHeader, rowInBlock) == 20 &&
-              offsetof(chunkHeader, plainBytes) == 24);
 
 // Compressed bytes of one kvtc call on `rows` rows (rows >= sink tokens): fixedBytes + rows *
 // rowBytes.
@@ -110,38 +83,14 @@ struct layoutGeometry {
         return groupRows() * rowBytes();
     }
 
-    // FNV-1a 64 over features, sinkTokens, blockRows, planes, value.fixedBytes, value.rowBytes
-    // and, with two planes, key.fixedBytes, key.rowBytes, each as 8 little-endian bytes.
-    uint64_t
-    fingerprint() const noexcept {
-        uint64_t hash = 0xcbf29ce484222325ULL; // FNV-1a 64 offset basis
-        const auto feed = [&hash](uint64_t value) {
-            for (int i = 0; i < 8; ++i) {
-                hash ^= (value >> (8 * i)) & 0xff;
-                hash *= 0x100000001b3ULL; // FNV-1a 64 prime
-            }
-        };
-        feed(features);
-        feed(sinkTokens);
-        feed(blockRows);
-        feed(planes);
-        feed(value.fixedBytes);
-        feed(value.rowBytes);
-        if (planes == 2) {
-            feed(key.fixedBytes);
-            feed(key.rowBytes);
-        }
-        return hash;
-    }
-
-    // True when, for every plane in use, the header plus one row group's blob fits in the row
-    // group (32 + fixedBytes + groupRows() * rowBytes <= groupBytes()) and a compressed row is no
-    // larger than a plain one (rowBytes <= rowBytes()).
+    // True when one row group's blob fits in the plain row group for every plane in use.
     bool
     chunksFit() const noexcept {
         const auto fits = [this](const planeSize &size) {
-            return size.rowBytes <= rowBytes() &&
-                sizeof(chunkHeader) + size.fixedBytes + groupRows() * size.rowBytes <= groupBytes();
+            const auto rows = groupRows();
+            const auto plain = groupBytes();
+            return rows != 0 && size.fixedBytes <= plain &&
+                size.rowBytes <= (plain - size.fixedBytes) / rows;
         };
         return fits(value) && (planes == 1 || fits(key));
     }
@@ -210,27 +159,6 @@ planChunk(const layoutGeometry &geometry,
         done += rows * row_bytes;
     }
     return layout;
-}
-
-// The header of a chunk located by base_addr. nullopt exactly when planChunk rejects the chunk.
-inline std::optional<chunkHeader>
-describeChunk(const layoutGeometry &geometry,
-              uintptr_t addr,
-              size_t len,
-              uintptr_t base_addr,
-              uint32_t batch_seq_offset) {
-    const auto layout = planChunk(geometry, addr, len, base_addr, batch_seq_offset);
-    if (!layout) {
-        return std::nullopt;
-    }
-    const size_t in_block = (addr - base_addr) % geometry.blockBytes();
-    return chunkHeader{chunk_magic,
-                       chunk_version,
-                       static_cast<uint16_t>(geometry.planes),
-                       geometry.fingerprint(),
-                       layout->segments.front().seqOffset,
-                       static_cast<uint32_t>(in_block / geometry.rowBytes()),
-                       len};
 }
 
 } // namespace nixl::kvtc

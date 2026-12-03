@@ -90,30 +90,15 @@ opts.customParam = "base_addr=" + std::to_string(buffer_addr) + "\nbatch_seq_off
 
 ## Packed format
 
-With `base_addr` the packed descriptor starts with a 32-byte little-endian header, followed by
-one kvtc blob per run of rows inside one plane of one block. Without `base_addr` it holds the
-blobs only.
-
-| Offset | Field | Value |
-|---|---|---|
-| 0 | `magic` (u32) | `NXKV` |
-| 4 | `version` (u16) | 1 |
-| 6 | `planes` (u16) | 1 or 2 |
-| 8 | `calibration` (u64) | fingerprint of `N`, sink tokens, `T`, planes and blob sizes |
-| 16 | `seqOffset` (u32) | sequence position of the first row |
-| 20 | `rowInBlock` (u32) | plane x `T` + row of the first row |
-| 24 | `plainBytes` (u64) | plain length |
-
-A decode with `base_addr` compares the header with the one it expects before it writes
-anything. It reads the header when the request is posted, so the packed bytes must be complete
-by then. The fingerprint covers the calibration's shape, not its weights.
+The packed descriptor contains one kvtc blob per run of rows inside one plane of one block.
+The blobs are stored back to back without additional KVTC metadata. The destination descriptor
+and transfer options determine the same runs during decompression.
 
 ## Errors
 
 | Situation | Status |
 |---|---|
 | Bad parameter, or a descriptor that is not valid for the layout | `NIXL_ERR_INVALID_PARAM` at request preparation |
-| The header differs from the expected one | `NIXL_ERR_MISMATCH` when the decode is posted |
 | CUDA or kvtc_opt failure | `NIXL_ERR_BACKEND` |
 
-Backend creation fails when a row group cannot hold the header and its compressed rows.
+Backend creation fails when a row group's compressed blobs cannot fit in the plain row group.

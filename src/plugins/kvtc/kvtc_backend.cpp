@@ -206,16 +206,9 @@ nixlKvtcEngine::prepXfer(const nixl_xfer_op_t &operation,
         if (!layout) {
             return NIXL_ERR_INVALID_PARAM;
         }
-        std::optional<nixl::kvtc::chunkHeader> header;
-        if (params->baseAddr) {
-            // Accepted by planChunk above, so describeChunk accepts it too.
-            header = nixl::kvtc::describeChunk(
-                geometry, local[i].addr, local[i].len, *params->baseAddr, params->seqOffset);
-        }
         chunks.push_back({reinterpret_cast<std::byte *>(local[i].addr),
                           reinterpret_cast<std::byte *>(remote[i].addr),
-                          std::move(*layout),
-                          header});
+                          std::move(*layout)});
     }
 
     try {

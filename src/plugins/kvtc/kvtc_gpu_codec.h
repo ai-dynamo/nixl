@@ -90,12 +90,6 @@ private:
     using owned_stream_t = std::unique_ptr<std::remove_pointer_t<cudaStream_t>, streamDeleter>;
     using config_ptr = std::unique_ptr<kvtc_config_t, configDeleter>;
 
-    // Compares the header in every slot that should have one with the expected header, before
-    // a decode is launched. NIXL_ERR_MISMATCH on any difference. The slot's bytes must be
-    // complete when the decode is posted: this read does not wait for work queued on stream_.
-    nixl_status_t
-    checkHeaders(const std::vector<kvtcChunk> &chunks) const;
-
     nixl_status_t
     launch(bool compress, const std::vector<kvtcChunk> &chunks, cudaEvent_t done) const;
 
@@ -107,7 +101,6 @@ private:
     nixl::kvtc::layoutGeometry geometry_;
     size_t compressedBytes_ = 0;
     owned_stream_t ownedStream_;
-    owned_stream_t headerStream_; // reads decode headers without queueing behind stream_
     config_ptr keyConfig_;
     config_ptr valueConfig_;
     std::unique_ptr<void, workspaceDeleter> workspace_; // bounce buffer for kvtc
