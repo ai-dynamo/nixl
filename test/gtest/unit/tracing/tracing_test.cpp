@@ -1937,8 +1937,8 @@ TEST(Tracing, TraceableRecordsAnEventWithSeveralAttributes) {
                                         {testContext(0x47), nixl::trace::RequestId{0x4747}});
     const nixl::trace::Attribute attrs[] = {
         {nixl::trace::AttributeKey::NixlStatus, NIXL_ERR_REMOTE_DISCONNECT},
-        {nixl::trace::AttributeKey::NixlBackendStatusCode, std::int64_t{-25}},
-        {nixl::trace::AttributeKey::NixlBackendStatusName, std::string_view{"reset"}}};
+        {nixl::trace::AttributeKey::Bytes, std::int64_t{4096}},
+        {nixl::trace::AttributeKey::NixlRemoteAgent, std::string_view{"peer"}}};
 
     traced.trace(nixl::trace::Record::XferError, attrs);
 
@@ -1949,8 +1949,8 @@ TEST(Tracing, TraceableRecordsAnEventWithSeveralAttributes) {
                   (attr_list_t{{"nixl.xfer_request_id", std::int64_t{0x4747}},
                                {"nixl.xfer_execution", std::int64_t{0}},
                                {"nixl.status", std::int64_t{NIXL_ERR_REMOTE_DISCONNECT}},
-                               {"nixl.backend_status_code", std::int64_t{-25}},
-                               {"nixl.backend_status_name", std::string("reset")}}));
+                               {"bytes", std::int64_t{4096}},
+                               {"nixl.remote_agent", std::string("peer")}}));
     }
 }
 

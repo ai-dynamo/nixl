@@ -285,19 +285,7 @@ nixlXferReqH::updateRequestStats(nixlTelemetry *telemetry_pub,
 void
 nixlXferReqH::traceFailure() const {
     const nixl::trace::Attribute status_attr{nixl::trace::AttributeKey::NixlStatus, status};
-    const std::optional<nixlBackendStatus> native =
-        (traceable_.recording() && (backendHandle != nullptr)) ? backendHandle->backendStatus :
-                                                                 std::nullopt;
-    if (!native) {
-        traceable_.trace(nixl::trace::Record::XferError, status_attr);
-        return;
-    }
-    const nixl::trace::Attribute attrs[] = {
-        status_attr,
-        {nixl::trace::AttributeKey::NixlBackendStatusCode, native->code},
-        {nixl::trace::AttributeKey::NixlBackendStatusName,
-         std::string_view((native->name != nullptr) ? native->name : "")}};
-    traceable_.trace(nixl::trace::Record::XferError, attrs);
+    traceable_.trace(nixl::trace::Record::XferError, status_attr);
 }
 
 nixlDlistH::nixlDlistH(const std::string &remote_agent,

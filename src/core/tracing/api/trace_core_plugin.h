@@ -30,8 +30,7 @@
 // nixlBackendTraceSink interfaces, Span (returned by value), TraceBackend and
 // SpanBackend, and the values they pass (TraceContext, TraceIdentity, Name,
 // Attribute and the record list). Bump it when any of them changes. A change to
-// TraceBackend or SpanBackend also bumps nixl_trace_plugin_api_version, and a
-// change to nixlBackendTraceSink also bumps NIXL_PLUGIN_API_VERSION.
+// TraceBackend or SpanBackend also bumps nixl_trace_plugin_api_version.
 enum class nixl_trace_core_api_version : unsigned int {
     V1 = 1,
 };

@@ -19,7 +19,6 @@
 
 #include <cstdint>
 #include <mutex>
-#include <optional>
 #include <string>
 #include "common/nixl_log.h"
 #include "nixl_types.h"
@@ -53,10 +52,6 @@ struct nixlBackendOptionalArgs {
 
 using nixl_opt_b_args_t = nixlBackendOptionalArgs;
 
-struct nixlBackendStatus {
-    std::int64_t code = 0;
-    const char *name = nullptr;
-};
 
 // A base class to point to backend initialization data
 // User doesn't know about fields such as local_agent but can access it
@@ -81,8 +76,6 @@ class nixlBackendReqH {
 public:
     nixlBackendReqH() { }
     virtual ~nixlBackendReqH() { }
-
-    std::optional<nixlBackendStatus> backendStatus;
 };
 
 // Pure virtual class to have a common pointer type for different backendMD.
