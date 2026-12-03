@@ -46,6 +46,8 @@ echo "Generating compliance data for nixl ${VERSION} @ ${COMMIT}"
 command -v python3 >/dev/null || dnf install -y python3 >/dev/null
 command -v git >/dev/null || dnf install -y git >/dev/null
 command -v unzip >/dev/null || dnf install -y unzip >/dev/null
+command -v zip >/dev/null || dnf install -y zip >/dev/null
+command -v gcc >/dev/null || dnf install -y gcc >/dev/null
 command -v python3 >/dev/null || { echo "ERROR: python3 is required and could not be installed"; exit 1; }
 
 git clone --filter=blob:none --quiet "https://github.com/ai-dynamo/nixl.git" source
@@ -88,7 +90,8 @@ PY
 (
   which cargo >/dev/null 2>&1 \
     || { curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y >/dev/null; export PATH="$HOME/.cargo/bin:$PATH"; }
-  cargo install --quiet cargo-license 2>/dev/null || true
+  cargo install --quiet cargo-license \
+    || echo "  WARN: cargo install cargo-license failed, Rust deps will be empty"
   cd source
   cargo license --manifest-path src/bindings/rust/Cargo.toml --json > ../rust-license.json 2>/dev/null \
     || echo "[]" > ../rust-license.json
