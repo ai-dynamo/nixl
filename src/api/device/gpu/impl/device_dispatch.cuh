@@ -92,7 +92,10 @@ namespace detail {
     template<exec_mode_t mode>
     __device__ __forceinline__ exec_mode_t
     executionMode(const memViewWrapper &view) {
-        static_assert(buildable<mode>, "UCX_DIRECT needs UCX's GPU device API");
+        static_assert(buildable<mode>,
+                      "The selected execution mode needs its GPU device API: UCX_DIRECT needs "
+                      "UCX device headers; GPUNETIO_DIRECT needs NIXL_ENABLE_GPUNETIO_DEVICE_API "
+                      "and DOCA 3.5 or newer");
         if constexpr (mode == exec_mode_t::DYNAMIC) {
             return view.execution_mode;
         } else {
@@ -104,7 +107,10 @@ namespace detail {
     template<exec_mode_t mode>
     __device__ __forceinline__ exec_mode_t
     executionMode(const xferStatusH &status) {
-        static_assert(buildable<mode>, "UCX_DIRECT needs UCX's GPU device API");
+        static_assert(buildable<mode>,
+                      "The selected execution mode needs its GPU device API: UCX_DIRECT needs "
+                      "UCX device headers; GPUNETIO_DIRECT needs NIXL_ENABLE_GPUNETIO_DEVICE_API "
+                      "and DOCA 3.5 or newer");
         if constexpr (mode == exec_mode_t::DYNAMIC) {
             return status.mode;
         } else {

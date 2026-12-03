@@ -5,27 +5,30 @@
 #ifndef NIXL_SRC_API_DEVICE_GPU_IMPL_GPUNETIO_DEVICE_GPUNETIO_CUH
 #define NIXL_SRC_API_DEVICE_GPU_IMPL_GPUNETIO_DEVICE_GPUNETIO_CUH
 
+#include "device_gpunetio_compat.cuh"
+
 #include <gpu/device_types.cuh>
 #include <gpu/impl/level_utils.cuh>
-#include <gpu/impl/gpunetio/device_gpunetio_compat.cuh>
-#include <cstdint>
+
 #include <cuda/atomic>
+
+#include <cstdint>
 
 namespace nixl::gpu::impl::gpunetio {
 
-static_assert(sizeof(GpunetioStatusPayload) <= xfer_status_payload_size);
+static_assert(sizeof(StatusPayload) <= xfer_status_payload_size);
 
 template<typename T> using device_atomic_ref = cuda::atomic_ref<T, cuda::thread_scope_device>;
 
 template<typename T>
-__device__ inline device_atomic_ref<T>
+__device__ device_atomic_ref<T>
 deviceAtomic(T &value) {
     return device_atomic_ref<T>(value);
 }
 
-__device__ inline GpunetioStatusPayload *
+__device__ inline StatusPayload *
 statusPayload(xferStatusH *status) {
-    return reinterpret_cast<GpunetioStatusPayload *>(status->storage);
+    return reinterpret_cast<StatusPayload *>(status->storage);
 }
 
 __device__ inline bool
@@ -46,8 +49,8 @@ rangeIsValid(uint64_t base, uint64_t length, size_t offset, size_t bytes, uint64
 }
 
 __device__ inline bool
-validView(const GpunetioDeviceView *view, uint32_t role) {
-    return view && view->abi_version == gpunetio_device_view_abi_version && view->role == role &&
+validView(const DeviceView *view, uint32_t role) {
+    return view && view->abi_version == device_view_abi_version && view->role == role &&
         view->context_cookie && view->context && view->context->channels && view->elems;
 }
 
@@ -61,22 +64,21 @@ validView(const GpunetioDeviceView *view, uint32_t role) {
 inline constexpr auto owned_qp_mode = DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE;
 
 __device__ inline void
-failLane(GpunetioDeviceLane *lane) {
+failLane(DeviceLane *lane) {
     deviceAtomic(lane->failed).store(1, cuda::memory_order_relaxed);
-    deviceAtomic(lane->phase).store(gpunetio_lane_phase_failed, cuda::memory_order_release);
+    deviceAtomic(lane->phase).store(lane_phase_failed, cuda::memory_order_release);
 }
 
 __device__ inline void
-unlockLane(GpunetioDeviceLane *lane) {
+unlockLane(DeviceLane *lane) {
     const uint32_t phase = lane->failed ?
-        gpunetio_lane_phase_failed :
-        (lane->next_retire == lane->active_ticket ? gpunetio_lane_phase_idle :
-                                                    gpunetio_lane_phase_posted);
+        lane_phase_failed :
+        (lane->next_retire == lane->active_ticket ? lane_phase_idle : lane_phase_posted);
     deviceAtomic(lane->phase).store(phase, cuda::memory_order_release);
 }
 
 __device__ inline void
-publish(GpunetioDeviceLane *lane) {
+publish(DeviceLane *lane) {
     if (lane->active_ticket != lane->next_retire) {
         doca_gpu_dev_verbs_submit<owned_qp_mode,
                                   DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU,
@@ -87,7 +89,7 @@ publish(GpunetioDeviceLane *lane) {
 
 // The scalar owner checks every CQE. Polling only the target would skip earlier errors.
 __device__ inline nixl_status_t
-progress(GpunetioDeviceLane *lane, uint64_t target) {
+progress(DeviceLane *lane, uint64_t target) {
     uint64_t next = lane->next_retire;
     nixl_status_t result = NIXL_SUCCESS;
     while (next < target) {
@@ -115,8 +117,8 @@ progress(GpunetioDeviceLane *lane, uint64_t target) {
 }
 
 template<bool mcst>
-__device__ inline nixl_status_t
-submitGetLockedImpl(GpunetioDeviceLane *lane,
+__device__ nixl_status_t
+submitGetLockedImpl(DeviceLane *lane,
                     uint32_t capacity,
                     uint64_t local_address,
                     uint32_t local_key,
@@ -202,7 +204,7 @@ submitGetLockedImpl(GpunetioDeviceLane *lane,
 }
 
 __device__ inline nixl_status_t
-submitGetLocked(GpunetioDeviceLane *lane,
+submitGetLocked(DeviceLane *lane,
                 uint64_t local_address,
                 uint32_t local_key,
                 uint64_t remote_address,
@@ -262,30 +264,29 @@ submitGet(const memViewElem &local,
         if (status->mode == exec_mode_t::GPUNETIO_DIRECT && old->initialized &&
             old->cached_status == NIXL_IN_PROG && old->lane &&
             old->ticket >= deviceAtomic(old->lane->next_retire).load(cuda::memory_order_acquire) &&
-            deviceAtomic(old->lane->phase).load(cuda::memory_order_acquire) !=
-                gpunetio_lane_phase_failed) {
+            deviceAtomic(old->lane->phase).load(cuda::memory_order_acquire) != lane_phase_failed) {
             return NIXL_ERR_REPOST_ACTIVE;
         }
     }
-    const auto *r = static_cast<const GpunetioDeviceView *>(remote.mvh);
-    if (!validView(r, gpunetio_device_view_role_remote) || channel >= r->context->channel_count ||
+    const auto *r = static_cast<const DeviceView *>(remote.mvh);
+    if (!validView(r, device_view_role_remote) || channel >= r->context->channel_count ||
         remote.index >= r->count || !bytes) {
         return NIXL_ERR_INVALID_PARAM;
     }
     const auto &re = r->elems[remote.index];
     uint64_t ra, la;
-    if (!re.valid || re.peer_slot != gpunetio_remote_peer_slot ||
+    if (!re.valid || re.peer_slot != remote_peer_slot ||
         !rangeIsValid(re.base, re.length, remote.offset, bytes, &ra)) {
         return NIXL_ERR_INVALID_PARAM;
     }
-    const auto *l = static_cast<const GpunetioDeviceView *>(local.mvh);
-    if (!validView(l, gpunetio_device_view_role_local) || local.index >= l->count ||
+    const auto *l = static_cast<const DeviceView *>(local.mvh);
+    if (!validView(l, device_view_role_local) || local.index >= l->count ||
         l->context_cookie != r->context_cookie || l->execution_gpu != r->execution_gpu ||
         l->context->channels != r->context->channels) {
         return NIXL_ERR_INVALID_PARAM;
     }
     const auto &le = l->elems[local.index];
-    if (!le.valid || le.peer_slot != gpunetio_local_peer_slot ||
+    if (!le.valid || le.peer_slot != local_peer_slot ||
         !rangeIsValid(le.base, le.length, local.offset, bytes, &la)) {
         return NIXL_ERR_INVALID_PARAM;
     }
@@ -295,15 +296,15 @@ submitGet(const memViewElem &local,
     // with 128 THREAD callers sharing one channel.
     for (;;) {
         uint32_t previous = phase.load(cuda::memory_order_acquire);
-        if (previous == gpunetio_lane_phase_failed) {
+        if (previous == lane_phase_failed) {
             return NIXL_ERR_BACKEND;
         }
-        if (previous == gpunetio_lane_phase_posting) {
+        if (previous == lane_phase_posting) {
             return NIXL_ERR_NOT_ALLOWED; // A readSession owns the lane until finish().
         }
-        if ((previous == gpunetio_lane_phase_idle || previous == gpunetio_lane_phase_posted) &&
+        if ((previous == lane_phase_idle || previous == lane_phase_posted) &&
             phase.compare_exchange_weak(previous,
-                                        gpunetio_lane_phase_scalar,
+                                        lane_phase_scalar,
                                         cuda::memory_order_acquire,
                                         cuda::memory_order_acquire)) {
             // Unlock inside this branch before leaving the loop: same-warp callers may contend.
@@ -330,7 +331,7 @@ pollStatus(xferStatusH &status) {
     }
     auto phase = deviceAtomic(lane->phase);
     uint32_t previous = phase.load(cuda::memory_order_acquire);
-    if (previous == gpunetio_lane_phase_failed) {
+    if (previous == lane_phase_failed) {
         // Acquiring FAILED also acquires the successfully checked prefix before the error.
         const auto result =
             payload->ticket < deviceAtomic(lane->next_retire).load(cuda::memory_order_acquire) ?
@@ -339,11 +340,9 @@ pollStatus(xferStatusH &status) {
         payload->cached_status = result;
         return result;
     }
-    if (previous != gpunetio_lane_phase_posted ||
-        !phase.compare_exchange_strong(previous,
-                                       gpunetio_lane_phase_scalar,
-                                       cuda::memory_order_acquire,
-                                       cuda::memory_order_acquire)) {
+    if (previous != lane_phase_posted ||
+        !phase.compare_exchange_strong(
+            previous, lane_phase_scalar, cuda::memory_order_acquire, cuda::memory_order_acquire)) {
         return NIXL_IN_PROG;
     }
     publish(lane);

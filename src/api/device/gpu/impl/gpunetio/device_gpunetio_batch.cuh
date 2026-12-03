@@ -21,28 +21,6 @@ namespace nixl::gpu::gpunetio::experimental {
  * replay does not grant simultaneous ownership of a lane to multiple CTAs.
  */
 class readSession {
-    using View = impl::gpunetio::GpunetioDeviceView;
-    using Elem = impl::gpunetio::GpunetioViewElem;
-    using Lane = impl::gpunetio::GpunetioDeviceLane;
-    View const *local_ = nullptr;
-    View const *remote_ = nullptr;
-    Lane *lane_ = nullptr;
-    doca_gpu_dev_verbs_qp *qp_ = nullptr;
-    doca_gpu_dev_verbs_cq *cq_ = nullptr;
-    uint64_t next_retire_ = 0;
-    uint64_t next_fifo_ = 0;
-    uint64_t reserved_first_ = 0;
-    uint64_t dump_ticket_ = 0;
-    uint32_t capacity_ = 0;
-    uint32_t outstanding_ = 0;
-    uint32_t reserved_count_ = 0;
-    bool acquired_ = false;
-    bool fifo_mode_ = false;
-    bool fifo_failed_ = false;
-    bool reserved_ = false;
-    bool consistency_pending_ = false;
-    bool dump_pending_ = false;
-
 public:
     readSession() = default;
     readSession(const readSession &) = delete;
@@ -73,13 +51,11 @@ public:
         }
         const auto *l = static_cast<const View *>(lw->backend_memview);
         const auto *r = static_cast<const View *>(rw->backend_memview);
-        if (l->abi_version != gpunetio_device_view_abi_version ||
-            r->abi_version != gpunetio_device_view_abi_version ||
-            l->role != gpunetio_device_view_role_local ||
-            r->role != gpunetio_device_view_role_remote || !l->context ||
-            l->context != r->context || !l->context->lane || !l->context_cookie ||
-            l->context_cookie != r->context_cookie || l->execution_gpu != r->execution_gpu ||
-            !l->elems || !r->elems) {
+        if (l->abi_version != device_view_abi_version ||
+            r->abi_version != device_view_abi_version || l->role != device_view_role_local ||
+            r->role != device_view_role_remote || !l->context || l->context != r->context ||
+            !l->context->lane || !l->context_cookie || l->context_cookie != r->context_cookie ||
+            l->execution_gpu != r->execution_gpu || !l->elems || !r->elems) {
             return NIXL_ERR_INVALID_PARAM;
         }
         local_ = l;
@@ -125,28 +101,26 @@ public:
             return NIXL_ERR_INVALID_PARAM;
         }
         auto phase = deviceAtomic(lane_->phase);
-        uint32_t old = gpunetio_lane_phase_idle;
-        if (!phase.compare_exchange_strong(old,
-                                           gpunetio_lane_phase_posting,
-                                           cuda::memory_order_acq_rel,
-                                           cuda::memory_order_acquire)) {
-            return old == gpunetio_lane_phase_failed ? NIXL_ERR_BACKEND : NIXL_ERR_NOT_ALLOWED;
+        uint32_t old = lane_phase_idle;
+        if (!phase.compare_exchange_strong(
+                old, lane_phase_posting, cuda::memory_order_acq_rel, cuda::memory_order_acquire)) {
+            return old == lane_phase_failed ? NIXL_ERR_BACKEND : NIXL_ERR_NOT_ALLOWED;
         }
         qp_ = lane_->qp;
         if (deviceAtomic(lane_->failed).load(cuda::memory_order_relaxed) || !qp_ ||
             !compat::usesGpuSmDoorbell(qp_)) {
             deviceAtomic(lane_->failed).store(1, cuda::memory_order_relaxed);
-            phase.store(gpunetio_lane_phase_failed, cuda::memory_order_release);
+            phase.store(lane_phase_failed, cuda::memory_order_release);
             return NIXL_ERR_BACKEND;
         }
         if (compat::needsDump(qp_)) {
-            phase.store(gpunetio_lane_phase_idle, cuda::memory_order_release);
+            phase.store(lane_phase_idle, cuda::memory_order_release);
             return NIXL_ERR_NOT_SUPPORTED;
         }
         cq_ = doca_gpu_dev_verbs_qp_get_cq_sq(qp_);
         if (!cq_ || qp_->sq_wqe_num < 2 || cq_->cqe_num < 2 ||
             deviceAtomic(lane_->generation).load(cuda::memory_order_relaxed) == ~uint64_t{0}) {
-            phase.store(gpunetio_lane_phase_idle, cuda::memory_order_release);
+            phase.store(lane_phase_idle, cuda::memory_order_release);
             return NIXL_ERR_INVALID_PARAM;
         }
         capacity_ = qp_->sq_wqe_num < cq_->cqe_num ? qp_->sq_wqe_num : cq_->cqe_num;
@@ -224,8 +198,8 @@ public:
         }
         const Elem &r = remote_->elems[remote_index], &l = local_->elems[local_index];
         uint64_t ra, la;
-        if (!r.valid || !l.valid || r.peer_slot != gpunetio_remote_peer_slot ||
-            l.peer_slot != gpunetio_local_peer_slot ||
+        if (!r.valid || !l.valid || r.peer_slot != remote_peer_slot ||
+            l.peer_slot != local_peer_slot ||
             !rangeIsValid(r.base, r.length, remote_offset, bytes, &ra) ||
             !rangeIsValid(l.base, l.length, local_offset, bytes, &la)) {
             return NIXL_ERR_INVALID_PARAM;
@@ -277,7 +251,7 @@ public:
         }
         const Elem &scratch = local_->elems[local_index];
         uint64_t address;
-        if (!scratch.valid || scratch.peer_slot != gpunetio_local_peer_slot ||
+        if (!scratch.valid || scratch.peer_slot != local_peer_slot ||
             !rangeIsValid(scratch.base, scratch.length, offset, 1, &address)) {
             return NIXL_ERR_INVALID_PARAM;
         }
@@ -411,7 +385,7 @@ public:
                 &qp_->sq_rsvd_index);
         deviceAtomic(lane_->next_retire).store(tail, cuda::memory_order_release);
         lane_->active_ticket = tail;
-        deviceAtomic(lane_->phase).store(gpunetio_lane_phase_idle, cuda::memory_order_release);
+        deviceAtomic(lane_->phase).store(lane_phase_idle, cuda::memory_order_release);
         acquired_ = false;
         return NIXL_SUCCESS;
     }
@@ -424,9 +398,32 @@ public:
             return;
         }
         deviceAtomic(lane_->failed).store(1, cuda::memory_order_relaxed);
-        deviceAtomic(lane_->phase).store(gpunetio_lane_phase_failed, cuda::memory_order_release);
+        deviceAtomic(lane_->phase).store(lane_phase_failed, cuda::memory_order_release);
         acquired_ = false;
     }
+
+private:
+    using View = impl::gpunetio::DeviceView;
+    using Elem = impl::gpunetio::ViewElem;
+    using Lane = impl::gpunetio::DeviceLane;
+    View const *local_ = nullptr;
+    View const *remote_ = nullptr;
+    Lane *lane_ = nullptr;
+    doca_gpu_dev_verbs_qp *qp_ = nullptr;
+    doca_gpu_dev_verbs_cq *cq_ = nullptr;
+    uint64_t next_retire_ = 0;
+    uint64_t next_fifo_ = 0;
+    uint64_t reserved_first_ = 0;
+    uint64_t dump_ticket_ = 0;
+    uint32_t capacity_ = 0;
+    uint32_t outstanding_ = 0;
+    uint32_t reserved_count_ = 0;
+    bool acquired_ = false;
+    bool fifo_mode_ = false;
+    bool fifo_failed_ = false;
+    bool reserved_ = false;
+    bool consistency_pending_ = false;
+    bool dump_pending_ = false;
 };
 #else
 class readSession {

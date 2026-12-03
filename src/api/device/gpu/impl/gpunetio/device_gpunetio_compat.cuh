@@ -82,7 +82,7 @@ needsDump(const doca_gpu_dev_verbs_qp *qp) {
 
 template<enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode =
              DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>
-__device__ inline int
+__device__ int
 pollOne(doca_gpu_dev_verbs_qp *qp, uint64_t ticket_bits) {
     const auto ticket = ticketFromBits(ticket_bits);
     return doca_gpu_dev_verbs_poll_one_cq_at<resource_sharing_mode, DOCA_GPUNETIO_VERBS_QP_SQ>(
