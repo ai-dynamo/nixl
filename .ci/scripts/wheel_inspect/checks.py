@@ -42,14 +42,18 @@ CHECK_NAMES = {
     6: "UCX plugins bundled",
     7: "Compressed wheel size",
     8: "Files added / removed / changed",
+    9: "NVCOMP plugin bundling",
 }
 SPCX_MODULES = ("libuct_ib_mlx5_ext.so.0.0.0", "libuct_ib_mlx5_gdp.so.0.0.0")
 INFINIA_PLUGIN = "libplugin_INFINIA.so"
+NVCOMP_PLUGIN = "libplugin_NVCOMP.so"
+NVCOMP_RUNTIME = "libnvcomp.so.6"
 BIG_DELTA_BYTES = 1_000_000
 
 _UCX_MODULE = re.compile(r"^nixl_cu\d+\.libs/ucx/([^/]+\.so\.0\.0\.0)$")
 _NIXL_PLUGIN = re.compile(r"^nixl_cu\d+\.libs/nixl/([^/]+\.so)$")
 _RED_LIB = re.compile(r"^(?:.*/)?libred_[^/]*$")
+_NVCOMP_LIB = re.compile(r"^(?:.*/)?libnvcomp[^/]*$")
 _MESONPY = re.compile(r"^\.nixl_cu\d+\.mesonpy\.libs/((?:plugins/)?[^/]+)$")
 _EP_MODULE = re.compile(r"^nixl_ep_cu\d+/.+\.so$")
 _SM_ARCH = re.compile(r"sm_\d+[af]?")
@@ -326,6 +330,39 @@ def check_infinia(cand: Side, ref: Side) -> Finding:
         "PASS",
         f"{INFINIA_PLUGIN} in all {len(universe)} binary wheels; DDN runtime libraries left external",
         details,
+    )
+
+
+def check_nvcomp(cand: Side) -> Finding:
+    cells = [cell for cell in cand.binary_cells if cell.cuda == "cu13"]
+    if not cells:
+        return _finding(9, "SKIPPED", "no CUDA 13 binary wheels", {})
+
+    failures = {}
+    for cell in cells:
+        members = cand.inventories[cell]
+        plugin = members.get(f"nixl_cu13.libs/nixl/{NVCOMP_PLUGIN}")
+        problems = []
+        if plugin is None:
+            problems.append(f"{NVCOMP_PLUGIN} missing from the wheel plugin directory")
+        else:
+            elf = parse_elf(cand.member_bytes(cell, plugin.path))
+            if elf is None or NVCOMP_RUNTIME not in elf.needed:
+                problems.append(
+                    f"{plugin.path} does not declare DT_NEEDED {NVCOMP_RUNTIME}"
+                )
+        problems.extend(
+            f"bundled vendor library {key}" for key in members if _NVCOMP_LIB.match(key)
+        )
+        if problems:
+            failures[cell.label] = problems
+
+    if failures:
+        return _finding(
+            9, "FAIL", "check failed for " + ", ".join(failures), {"failures": failures}
+        )
+    return _finding(
+        9, "PASS", "NVCOMP links the external runtime in every CUDA 13 wheel", {}
     )
 
 
@@ -949,6 +986,7 @@ def run_checks(cand: Side, ref: Side, cuobjdump: Optional[str] = None) -> list[F
     return [
         check_spcx(cand, ref),
         check_infinia(cand, ref),
+        check_nvcomp(cand),
         check_spcx_ref(cand, ref),
         check_ucx(cand, ref),
         check_nixl_plugins(cand, ref),
