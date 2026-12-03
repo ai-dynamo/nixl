@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Optional
+
 from models.model_config import ModelConfig
 from models.models import BaseModelArch
 
@@ -271,7 +273,7 @@ class NIXLBench:
         else:
             raise ValueError(f"Invalid backend: {backend}")
 
-    def configure_scheme(self, scheme: str = None, direction: str = "isl"):
+    def configure_scheme(self, scheme: Optional[str] = None, direction: str = "isl"):
         """
         Configure the scheme based on the model configuration.
         For ISL (input)
