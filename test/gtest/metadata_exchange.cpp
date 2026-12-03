@@ -22,8 +22,10 @@
 #include <sys/socket.h>
 #include <thread>
 #include <random>
+#include "absl/cleanup/cleanup.h"
 #include "nixl.h"
 #include "common.h"
+#include "common/nixl_log.h"
 #include "common/scoped_fd.h"
 
 // Used to avoid failures when etcd is not available
@@ -298,6 +300,25 @@ TEST_F(MetadataExchangeTestFixture, GetLocalPartialAndLoadRemote) {
     ASSERT_EQ(dst.agent->invalidateRemoteMD(src.name), NIXL_SUCCESS);
 }
 
+static void
+postReadAndWait(nixlAgent &reader, nixlAgent &source, nixlXferReqH *request) {
+    auto status = reader.postXferReq(request);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    nixl_notifs_t notifs;
+    nixl_status_t progress = NIXL_SUCCESS;
+    while (status == NIXL_IN_PROG && std::chrono::steady_clock::now() < deadline) {
+        const auto ret = source.getNotifs(notifs);
+        if (ret != NIXL_SUCCESS) {
+            progress = ret;
+        }
+        status = reader.getXferStatus(request);
+    }
+    // UCX cannot cancel an active read. Fixture teardown would free its buffers.
+    NIXL_ASSERT_ALWAYS(status != NIXL_IN_PROG) << "UCX read still active at the test deadline";
+    EXPECT_EQ(progress, NIXL_SUCCESS);
+    ASSERT_EQ(status, NIXL_SUCCESS);
+}
+
 TEST_F(MetadataExchangeTestFixture, ReadAfterFullAndPartialRefresh) {
     initAgentsDefault();
     auto &src = agents_[0];
@@ -313,6 +334,13 @@ TEST_F(MetadataExchangeTestFixture, ReadAfterFullAndPartialRefresh) {
     ASSERT_EQ(dst.agent->loadRemoteMD(partial, peer), NIXL_SUCCESS);
 
     nixlXferReqH *requests[2]{};
+    absl::Cleanup release = [&] {
+        for (auto *request : requests) {
+            if (request) {
+                EXPECT_EQ(dst.agent->releaseXferReq(request), NIXL_SUCCESS);
+            }
+        }
+    };
     auto prepareRead = [&](unsigned i) {
         const auto source = src.buffers[i].getBasicDesc();
         fillPayload(reinterpret_cast<void *>(source.addr), source.len, i, 123);
@@ -331,17 +359,9 @@ TEST_F(MetadataExchangeTestFixture, ReadAfterFullAndPartialRefresh) {
     ASSERT_NO_FATAL_FAILURE(prepareRead(1));
 
     for (unsigned i = 0; i < 2; ++i) {
-        auto status = dst.agent->postXferReq(requests[i]);
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        nixl_notifs_t notifs;
-        while (status == NIXL_IN_PROG && std::chrono::steady_clock::now() < deadline) {
-            ASSERT_EQ(src.agent->getNotifs(notifs), NIXL_SUCCESS);
-            status = dst.agent->getXferStatus(requests[i]);
-        }
-        ASSERT_EQ(status, NIXL_SUCCESS);
+        ASSERT_NO_FATAL_FAILURE(postReadAndWait(*dst.agent, *src.agent, requests[i]));
         const auto dest = dst.buffers[i].getBasicDesc();
         EXPECT_TRUE(checkPayload(reinterpret_cast<const void *>(dest.addr), dest.len, i, 123));
-        ASSERT_EQ(dst.agent->releaseXferReq(requests[i]), NIXL_SUCCESS);
     }
 }
 
@@ -475,10 +495,15 @@ TEST_F(MetadataExchangeTestFixture, LoadRemoteAfterSectionError) {
         EXPECT_EQ(lig2.getIgnoredCount(), 1);
     };
 
-    // Case 1: Remote agent not loaded before. The failed load must not leave a
-    // backend connection behind, otherwise loading the valid metadata fails.
+    // Check both the memory section and the cached connection before invalidating anything.
     ASSERT_NO_FATAL_FAILURE(loadInvalidMD());
     ASSERT_EQ(dst.agent->checkRemoteMD(src.name, {DRAM_SEG}), NIXL_ERR_NOT_FOUND);
+    {
+        const LogIgnoreGuard missing("makeConnection: metadata for remote agent '" + src.name +
+                                     "' not found");
+        ASSERT_EQ(dst.agent->makeConnection(src.name), NIXL_ERR_NOT_FOUND);
+        EXPECT_EQ(missing.getIgnoredCount(), 1);
+    }
     ASSERT_EQ(dst.agent->invalidateRemoteMD(src.name), NIXL_ERR_NOT_FOUND);
 
     ASSERT_EQ(dst.agent->loadRemoteMD(md, remote_name), NIXL_SUCCESS);
@@ -494,20 +519,14 @@ TEST_F(MetadataExchangeTestFixture, LoadRemoteAfterSectionError) {
     remote.addDesc(source);
     nixlXferReqH *request = nullptr;
     ASSERT_EQ(dst.agent->createXferReq(NIXL_READ, local, remote, src.name, request), NIXL_SUCCESS);
+    absl::Cleanup release = [&] { EXPECT_EQ(dst.agent->releaseXferReq(request), NIXL_SUCCESS); };
 
     ASSERT_NO_FATAL_FAILURE(loadInvalidMD());
     EXPECT_EQ(dst.agent->checkRemoteMD(src.name, remote), NIXL_SUCCESS);
 
-    auto status = dst.agent->postXferReq(request);
-    nixl_notifs_t notifs;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (status == NIXL_IN_PROG && std::chrono::steady_clock::now() < deadline) {
-        ASSERT_EQ(src.agent->getNotifs(notifs), NIXL_SUCCESS);
-        status = dst.agent->getXferStatus(request);
-    }
-    ASSERT_EQ(status, NIXL_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(postReadAndWait(*dst.agent, *src.agent, request));
     EXPECT_TRUE(checkPayload(reinterpret_cast<const void *>(dest.addr), dest.len, 0, 123));
-    ASSERT_EQ(dst.agent->releaseXferReq(request), NIXL_SUCCESS);
+    std::move(release).Invoke();
 
     ASSERT_EQ(dst.agent->invalidateRemoteMD(src.name), NIXL_SUCCESS);
 }
