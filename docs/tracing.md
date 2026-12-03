@@ -44,8 +44,9 @@ execution-trace tools.
 - **`beginContextSpan()` / `emitContextSpan()`** — begin, or record after the fact, the
   span that a trace context identifies, rather than a span inside the active correlation
   scope's context as `beginSpan()` does; like `emitSpan()`, they take the trace identity,
-  its context and request id, explicitly, and the span's parent is the context's `parentSpanId`, when
-  set. Every other span and event names its context's span id as its parent.
+  its context and request id, explicitly, and the span's parent is the context's
+  `parentSpanId`, when set. Every other span and event names its context's span id as its
+  parent.
 - **`nixl::trace::Scope`** — an RAII guard the agent opens around a request's
   creation, each of its posts and its release, when that call's trace identity is
   sampled. It makes the identity current on the calling thread, so the spans opened
@@ -324,11 +325,11 @@ trace context as a W3C `traceparent`: the values that post's records carry. Befo
 post the `traceparent` is the request's own; each post of a sampled request has one of
 its own. A post refused by `postXferReq`'s checks changes none of the three. A request
 without an id, such as one created while no tracing backend is active or an unsampled one,
-returns `NIXL_ERR_NOT_FOUND`, and so does an unsampled request whose latest post was not
-recorded; the getter never enables tracing.
+returns `NIXL_ERR_NOT_FOUND`, and so does any request whose latest post was not recorded;
+the getter never enables tracing.
 From Python, `nixl_agent.get_xfer_trace_info(handle)` returns the same three as a
 `nixlXferTraceInfo` (`requestId`, `execution`, `traceparent`), or `None` when the
-request has no identity or the handle has been released.
+request has no identity, its latest post was not recorded or the handle has been released.
 
 ### Joining an application's trace
 
@@ -390,8 +391,8 @@ the plugin passes 0. When every active tracing backend times its records itself,
 as NVTX does, no clock is read for an agent event or for a phase a plugin records
 through `nixlBackendPostTrace::record()`: its timestamp is 0 and the event carries no
 `nixl.phase.timestamp_us`. UCX still passes its own `nixlTime::getUs()` reading, so its
-phases carry one. Spans keep the times the plugin passes. The phase vocabulary is closed so that timelines stay
-comparable across backends,
+phases carry one. Spans keep the times the plugin passes. The phase vocabulary is closed
+so that timelines stay comparable across backends,
 and each phase has a fixed kind. A notification's two ends are `CommSend` and
 `CommRecv`, so a backend that builds a graph can pair them; the other phases are
 `Metadata`, since whether a wire phase sends or receives depends on the
