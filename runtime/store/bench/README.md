@@ -101,6 +101,7 @@ cargo build --release --locked -p nixl-store-bench \
     --example rpc_bench --features nixl-sys/stub-api
 target/release/examples/rpc_bench --clients 1 --depth 64
 target/release/examples/rpc_bench --clients 4 --depth 32
+target/release/examples/rpc_bench --clients 4 --depth 32 --rate 50000 --duration-secs 5
 target/release/examples/rpc_bench --mode bidirectional --clients 4 --depth 32 --duration-secs 5
 target/release/examples/rpc_bench --mode bidirectional --clients 4 --depth 32 --duration-secs 5 --manager-in-flight 8
 target/release/examples/rpc_bench --mode reply-bypass --clients 4 --depth 32 --blocked-requests 32
@@ -110,10 +111,26 @@ target/release/examples/rpc_bench --mode reply-bypass --clients 4 --depth 32 --b
 gate starts the timed run when all request drivers are ready. Sweep `--depth`
 and `--clients` to compare one busy socket with several busy sockets. The
 benchmark reports p50, p99, p99.9 (`p999_us`), and maximum (`max_us`) latency
-from request submission to reply dequeue.
+from request submission to reply dequeue by default.
 
 - `unidirectional` is the default. Each NSClient sends `--requests` size
-  queries during the timed run.
+  queries during the run. With `--rate`, the benchmark schedules that many size
+  queries per second **across all clients** for `--duration-secs`, assigning
+  arrivals round-robin independently of replies. Each client may hold up to
+  `--depth` arrivals waiting for credit in addition to its outstanding RPCs.
+  Arrivals that overflow this backlog or are still unsubmitted at the deadline
+  count as missed. Submitted requests are drained. The result adds
+  `offered_rpc_per_s`, `offered`, `missed`, and `missed_fraction` (missed
+  divided by offered). The total offered equals `completed + drained + missed`,
+  and `rpc_per_s` counts only replies the pacing thread dequeues within the
+  window. Latency runs from scheduled arrival to that dequeue, when the credit
+  becomes reusable. It includes pacing wake-up delays, credit waits, and the
+  per-client reply handoff. `latency_scope=replies` means the percentiles and
+  maximum cover completed and drained replies. Missed arrivals are accounted
+  for in the miss fraction. When every arrival misses, latency fields read
+  `NaN`. Rate mode attempts to reserve sample space for each client's share of
+  arrivals before timing. The reply handoff can affect saturation, so compare
+  both latency and misses at the same offered rate.
 - `bidirectional` also runs a Manager request pipeline on each connection.
   `--manager-in-flight` defaults to `--depth`. A lower limit leaves Manager
   requests queued when the wire window is full while preserving the credit
