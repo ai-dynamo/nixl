@@ -362,6 +362,13 @@ RUN dnf install -y libnl3-devel && \
     done && \
     rpm -ivh --nodeps /tmp/doca-rpms/*.rpm && \
     rm -rf /tmp/doca-rpms && \
+    # Stage FlexIO SDK and dpacc RPMs where nixl-ci-compile-ucx-plugin expects them.
+    mkdir -p /usr/share/doca-host-3.6.0/repo/Packages && \
+    for pkg in \
+        flexio-sdk-26.10.3392-1.el8.${ARCH}.rpm \
+        dpacc-3.0.0.521-1.el8.${ARCH}.rpm; do \
+        wget -q ${WGET_RETRY_OPTS} -P /usr/share/doca-host-3.6.0/repo/Packages "${DOCA_BASE}/rhel8/${DOCA_ARCH}/Packages/${pkg}" || exit 1; \
+    done && \
     pkg-config --cflags --libs doca-gpunetio && \
     pkg-config --cflags --libs doca-telemetry-exporter && \
     pkg-config --cflags --libs doca-kv
