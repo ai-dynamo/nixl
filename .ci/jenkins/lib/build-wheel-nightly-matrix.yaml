@@ -13,7 +13,9 @@
 # credential svc-nixl-gitlab-trigger-token) once the wheel set is marked, instead
 # of GitHub polling Artifactory for this commit's wheels. Nightly/verification
 # builds (PUBLISH_DIR empty) do NOT trigger GitLab - only a real release build
-# should kick off scans/compliance/publish.
+# should kick off scans/compliance/publish. WHEEL_VERSION is read straight from
+# this commit's Cargo.toml (never passed/typed manually), so it can't drift from
+# what was actually built.
 #
 # OPEN GAP: the crate (nixl-sys) still publishes from GitHub on the v* tag push
 # (dynamo-parity split - GitHub stages to Artifactory, GitLab only consumes it).
@@ -352,15 +354,17 @@ pipeline_stop:
     // GitHub dispatch below needs it regardless of publish path, and the
     // release-folder marker further down reuses it instead of resolving twice.
     def sha = null
+    def fullSha = null
     if (jobStatus == 'SUCCESS') {
         // The poller always passes a full sha; a manual run naming a
         // branch/tag needs one ls-remote.
-        sha = params.NIXL_VERSION ==~ /[0-9a-f]{40}/
-            ? params.NIXL_VERSION.take(8)
+        fullSha = params.NIXL_VERSION ==~ /[0-9a-f]{40}/
+            ? params.NIXL_VERSION
             : sh(returnStdout: true, script: """
                   git ls-remote "${env.NIXL_REPO_URL}" "${params.NIXL_VERSION}" \
-                    | head -1 | cut -c1-8
+                    | head -1 | cut -f1
               """).trim()
+        sha = fullSha?.take(8)
         if (!sha) {
             error("cannot resolve NIXL_SHA for ${env.JOB_NAME} [${env.BUILD_NUMBER}]")
         }
@@ -426,13 +430,22 @@ pipeline_stop:
     // wheel build, so trigger failures are caught and only logged.
     if (jobStatus == 'SUCCESS' && isRelease) {
         try {
-            // WHEEL_VERSION from the release folder itself (release/1.4.0 -> 1.4.0).
+            // WHEEL_VERSION: read straight from this commit's Cargo.toml (public repo,
+            // no auth needed) instead of parsing PUBLISH_DIR - that way it can never
+            // drift from what was actually built, on any ref (main, a release branch,
+            // or a tag), without relying on the PUBLISH_DIR naming convention.
+            def wheelVersion = sh(returnStdout: true, script: """
+                curl -fsSL "https://raw.githubusercontent.com/ai-dynamo/nixl/${fullSha}/Cargo.toml" \
+                  | grep -m1 '^version' | sed -E 's/version = "([^"]+)"/\\1/'
+            """).trim()
+            if (!wheelVersion) {
+                error("cannot read version from Cargo.toml at ${fullSha}")
+            }
             // RC_TAG/CRATE_VERSION: best-effort from NIXL_VERSION if it looks like a
             // v* tag (the poller/manual run names one); otherwise left blank and
             // release-automation's own defaults/manual input have to cover it.
-            def wheelVersion = publishDir.replaceFirst(/^release\//, '')
             def rcTag = params.NIXL_VERSION ==~ /v[0-9].*/ ? params.NIXL_VERSION : ''
-            def crateVersion = rcTag ? rcTag.replaceFirst(/^v/, '') : ''
+            def crateVersion = rcTag ? rcTag.replaceFirst(/^v/, '') : wheelVersion
             withCredentials([string(
                     credentialsId: 'svc-nixl-gitlab-trigger-token',
                     variable: 'GITLAB_TRIGGER_TOKEN')]) {
