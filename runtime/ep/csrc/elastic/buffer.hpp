@@ -34,7 +34,8 @@ public:
            int max_num_scaleout_ranks, int max_num_scaleup_ranks,
            int world_rank,
            int num_nixl_channels, const std::string& agent_name_prefix,
-           int num_experts_per_rank, int num_launch_sms);
+           int num_experts_per_rank, int num_launch_sms,
+           int emulated_nvlink_domain);
 
     ~buffer() noexcept;
 
