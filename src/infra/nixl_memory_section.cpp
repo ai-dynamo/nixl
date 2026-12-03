@@ -284,6 +284,33 @@ nixlMemSection::addElement(const nixlRemoteDesc &query,
     return NIXL_SUCCESS;
 }
 
+template<class dlist_t>
+bool
+nixlMemSection::isRegistered(const dlist_t &descs,
+                             nixlBackendEngine *backend,
+                             uint64_t epoch) const {
+    const auto it = sectionMap.find(section_key_t(descs.getType(), backend));
+    if (it == sectionMap.end()) {
+        return false;
+    }
+
+    // A later re-registration may reuse a freed metadata address, hence the epoch check.
+    const nixlSecDescList &base = it->second;
+    for (const auto &desc : descs) {
+        const int s_index = base.getCoveringIndex(desc);
+        if ((s_index < 0) || (base[s_index].metadataP != desc.metadataP) ||
+            (base[s_index].regEpoch > epoch)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template bool
+nixlMemSection::isRegistered(const nixl_meta_dlist_t &, nixlBackendEngine *, uint64_t) const;
+template bool
+nixlMemSection::isRegistered(const nixl_meta_stride_dlist_t &, nixlBackendEngine *, uint64_t) const;
+
 /*** Class nixlLocalSection implementation ***/
 
 // Calls into backend engine to register the memories in the desc list
@@ -301,6 +328,8 @@ nixlLocalSection::addDescList(const nixl_reg_dlist_t &mem_elms,
     nixlSecDescList &target = emplace(nixl_mem, backend);
 
     nixlSectionDesc local_sec, self_sec;
+    local_sec.regEpoch = epoch_;
+    self_sec.regEpoch = epoch_;
     nixlBasicDesc *lp = &local_sec;
     nixlBasicDesc *rp = &self_sec;
     nixl_status_t ret = NIXL_SUCCESS;
@@ -371,6 +400,8 @@ nixl_status_t nixlLocalSection::remDescList (const nixl_reg_dlist_t &mem_elms,
     if (!backend) {
         return NIXL_ERR_INVALID_PARAM;
     }
+    // Also covers the self section entries that deregisterMem removed just before.
+    ++epoch_;
     const nixl_mem_t nixl_mem = mem_elms.getType();
     const section_key_t sec_key(nixl_mem, backend);
     const auto it = sectionMap.find(sec_key);

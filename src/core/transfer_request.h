@@ -95,6 +95,7 @@ public:
     }
 
     friend class nixlAgent;
+    friend class nixlAgentData;
 
 private:
     nixlBackendEngine *engine = nullptr;
@@ -110,6 +111,8 @@ private:
     bool traceRequestSpanIdUsed_ = false;
     const std::uint64_t traceRequestId_;
     std::atomic<std::uint64_t> traceExecution_ = 0;
+    // Local section epoch at which the local registrations were last known to be valid.
+    mutable std::atomic<std::uint64_t> localEpoch_ = 0;
     nixl_blob_t notifMsg;
     bool hasNotif = false;
 
@@ -126,12 +129,15 @@ struct nixlDlistH {
 
     nixlDlistH(const std::string &remote_agent,
                descs_t &&descs,
-               const nixl_remote_section_weak_t &remote_section_ref);
+               const nixl_remote_section_weak_t &remote_section_ref,
+               std::uint64_t local_epoch);
 
     const std::string remoteAgent; // Empty means "local".
     const descs_t descs;
     // Empty for local descriptor lists.
     const nixl_remote_section_weak_t remoteSectionRef;
+    // Local section epoch at which the local registrations were last known to be valid.
+    mutable std::atomic<std::uint64_t> localEpoch;
 };
 
 #endif

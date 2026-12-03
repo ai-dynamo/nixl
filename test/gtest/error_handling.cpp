@@ -134,6 +134,16 @@ class TestErrorHandling : public nixl_test_t {
         }
 
         nixl_status_t
+        registerMem() const {
+            return m_priv->registerMem(m_mem.m_dlist, &m_mem.m_params);
+        }
+
+        nixl_status_t
+        deregisterMem() const {
+            return m_priv->deregisterMem(m_mem.m_dlist, &m_mem.m_params);
+        }
+
+        nixl_status_t
         waitForCompletion(nixlXferReqH *req_handle, Agent &peer, nixl_notifs_t &peer_notifs);
         nixl_status_t
         waitForNotif(const std::string &expectedNotif, nixl_notifs_t &notifs);
@@ -172,6 +182,8 @@ protected:
     testStaleXferHandle();
     void
     testMetadataReloadKeepsHandlesValid();
+    void
+    testStaleLocalRegistration();
     void
     excludeEfaTransports();
 
@@ -591,6 +603,10 @@ TEST_P(TestErrorHandling, MetadataReloadKeepsHandlesValid) {
     testMetadataReloadKeepsHandlesValid();
 }
 
+TEST_P(TestErrorHandling, StaleHandlesRejectedAfterLocalDeregistration) {
+    testStaleLocalRegistration();
+}
+
 // Transfer handles and prepped dlists bind to a remote registration generation: they
 // must be rejected after that generation is invalidated and the agent re-registers.
 void
@@ -723,6 +739,92 @@ TestErrorHandling::testMetadataReloadKeepsHandlesValid() {
     nixl_notifs_t target_notifs;
     EXPECT_EQ(m_Initiator.waitForCompletion(req, m_Target, target_notifs), NIXL_SUCCESS);
     EXPECT_EQ(initiator.releasedDlistH(local_side), NIXL_SUCCESS);
+    EXPECT_EQ(initiator.releasedDlistH(remote_side), NIXL_SUCCESS);
+    m_Target.destroy();
+    m_Initiator.destroy();
+}
+
+// Prepped local and self dlists and transfer handles use the local registrations: they must
+// be rejected once deregisterMem removes those, even if the memory is registered again.
+void
+TestErrorHandling::testStaleLocalRegistration() {
+    const std::string initiator_name = "initiator";
+    const std::string target_name = "target";
+    m_Initiator.init(
+        initiator_name, m_backend_name, progThread_, numWorkers_, numThreads_, errHandlingMode_);
+    m_Target.init(
+        target_name, m_backend_name, progThread_, numWorkers_, numThreads_, errHandlingMode_);
+    exchangeMetaData();
+
+    nixl_xfer_dlist_t l_descs(DRAM_SEG), r_descs(DRAM_SEG);
+    nixlBasicDesc l_desc, r_desc;
+    m_Initiator.fillRegList(l_descs, l_desc);
+    m_Target.fillRegList(r_descs, r_desc);
+
+    nixlAgent &initiator = *m_Initiator.getAgent();
+    nixlDlistH *local_side = nullptr, *self_side = nullptr, *remote_side = nullptr;
+    ASSERT_EQ(initiator.prepXferDlist(l_descs, local_side), NIXL_SUCCESS);
+    ASSERT_EQ(initiator.prepXferDlist(initiator_name, l_descs, self_side), NIXL_SUCCESS);
+    ASSERT_EQ(initiator.prepXferDlist(target_name, r_descs, remote_side), NIXL_SUCCESS);
+
+    const std::vector<int> indices = {0};
+    const auto make_xfer = [&](nixlDlistH *target_side) {
+        nixlXferReqH *req = nullptr;
+        const nixl_status_t ret =
+            initiator.makeXferReq(NIXL_WRITE, *local_side, indices, *target_side, indices, req);
+        if (req) {
+            EXPECT_EQ(initiator.releaseXferReq(req), NIXL_SUCCESS);
+        }
+        return ret;
+    };
+    nixlXferReqH *req = nullptr;
+    ASSERT_EQ(initiator.makeXferReq(NIXL_WRITE, *local_side, indices, *remote_side, indices, req),
+              NIXL_SUCCESS);
+
+    // Deregistering unrelated memory keeps the handles valid
+    std::vector<std::byte> other(64);
+    nixl_reg_dlist_t other_descs(DRAM_SEG);
+    other_descs.addDesc(
+        nixlBlobDesc(reinterpret_cast<uintptr_t>(other.data()), other.size(), 0, ""));
+    ASSERT_EQ(initiator.registerMem(other_descs), NIXL_SUCCESS);
+    ASSERT_EQ(initiator.deregisterMem(other_descs), NIXL_SUCCESS);
+    EXPECT_EQ(make_xfer(remote_side), NIXL_SUCCESS);
+    EXPECT_EQ(make_xfer(self_side), NIXL_SUCCESS);
+
+    ASSERT_EQ(m_Initiator.deregisterMem(), NIXL_SUCCESS);
+    ASSERT_EQ(m_Initiator.registerMem(), NIXL_SUCCESS);
+
+    {
+        const LogIgnoreGuard lig("local memory was deregistered after");
+        EXPECT_EQ(make_xfer(remote_side), NIXL_ERR_NOT_FOUND);
+        std::chrono::microseconds duration, err_margin;
+        nixl_cost_t method;
+        EXPECT_EQ(initiator.estimateXferCost(req, duration, err_margin, method),
+                  NIXL_ERR_NOT_FOUND);
+        EXPECT_EQ(initiator.postXferReq(req), NIXL_ERR_NOT_FOUND);
+    }
+    EXPECT_EQ(initiator.releaseXferReq(req), NIXL_SUCCESS);
+
+    // A fresh local dlist does not revive the stale self dlist
+    EXPECT_EQ(initiator.releasedDlistH(local_side), NIXL_SUCCESS);
+    ASSERT_EQ(initiator.prepXferDlist(l_descs, local_side), NIXL_SUCCESS);
+    {
+        const LogIgnoreGuard lig("local memory was deregistered after");
+        EXPECT_EQ(make_xfer(self_side), NIXL_ERR_NOT_FOUND);
+    }
+    EXPECT_EQ(initiator.releasedDlistH(self_side), NIXL_SUCCESS);
+    ASSERT_EQ(initiator.prepXferDlist(initiator_name, l_descs, self_side), NIXL_SUCCESS);
+    EXPECT_EQ(make_xfer(self_side), NIXL_SUCCESS);
+
+    // Re-prepped dlists post and complete
+    ASSERT_EQ(initiator.makeXferReq(NIXL_WRITE, *local_side, indices, *remote_side, indices, req),
+              NIXL_SUCCESS);
+    const nixl_status_t status = initiator.postXferReq(req);
+    ASSERT_TRUE(status == NIXL_SUCCESS || status == NIXL_IN_PROG);
+    nixl_notifs_t target_notifs;
+    EXPECT_EQ(m_Initiator.waitForCompletion(req, m_Target, target_notifs), NIXL_SUCCESS);
+    EXPECT_EQ(initiator.releasedDlistH(local_side), NIXL_SUCCESS);
+    EXPECT_EQ(initiator.releasedDlistH(self_side), NIXL_SUCCESS);
     EXPECT_EQ(initiator.releasedDlistH(remote_side), NIXL_SUCCESS);
     m_Target.destroy();
     m_Initiator.destroy();

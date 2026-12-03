@@ -288,10 +288,12 @@ nixlXferReqH::updateRequestStats(nixlTelemetry *telemetry_pub,
 
 nixlDlistH::nixlDlistH(const std::string &remote_agent,
                        descs_t &&descs,
-                       const nixl_remote_section_weak_t &remote_section_ref)
+                       const nixl_remote_section_weak_t &remote_section_ref,
+                       std::uint64_t local_epoch)
     : remoteAgent(remote_agent),
       descs(std::move(descs)),
-      remoteSectionRef(remote_section_ref) {}
+      remoteSectionRef(remote_section_ref),
+      localEpoch(local_epoch) {}
 
 /*** nixlAgentData constructor/destructor, as part of nixlAgent's ***/
 
@@ -922,11 +924,48 @@ nixlAgentData::prepXferDlist(const std::string &agent_name,
         return NIXL_ERR_NOT_FOUND;
     }
 
-    dlist_hndl =
-        new nixlDlistH(agent_name,
-                       std::move(dlists),
-                       init_side ? std::weak_ptr<nixlRemoteSection>() : rem_sec_it->second);
+    dlist_hndl = new nixlDlistH(agent_name,
+                                std::move(dlists),
+                                init_side ? std::weak_ptr<nixlRemoteSection>() : rem_sec_it->second,
+                                localSection_.getEpoch());
     return NIXL_SUCCESS;
+}
+
+bool
+nixlAgentData::isRegistered(const nixlDlistH &dlist, const nixlMemSection &section) const {
+    const uint64_t epoch = localSection_.getEpoch();
+    const uint64_t checked = dlist.localEpoch.load(std::memory_order_relaxed);
+    if (checked == epoch) [[likely]] {
+        return true;
+    }
+
+    // Only local and self dlists use local registrations.
+    if (dlist.remoteAgent.empty() || (dlist.remoteAgent == name_)) {
+        for (const auto &[backend, descs] : dlist.descs) {
+            if (!section.isRegistered(*descs, backend, checked)) {
+                return false;
+            }
+        }
+    }
+    dlist.localEpoch.store(epoch, std::memory_order_relaxed);
+    return true;
+}
+
+bool
+nixlAgentData::isRegistered(const nixlXferReqH &req) const {
+    const uint64_t epoch = localSection_.getEpoch();
+    const uint64_t checked = req.localEpoch_.load(std::memory_order_relaxed);
+    if (checked == epoch) [[likely]] {
+        return true;
+    }
+
+    if (!localSection_.isRegistered(req.initiatorDescs, req.engine, checked) ||
+        ((req.remoteAgent == name_) &&
+         !req.remoteSection->isRegistered(req.targetDescs, req.engine, checked))) {
+        return false;
+    }
+    req.localEpoch_.store(epoch, std::memory_order_relaxed);
+    return true;
 }
 
 nixl_status_t
@@ -1062,6 +1101,15 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
         data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
         return NIXL_ERR_NOT_FOUND;
     }
+    // Prepped local and self dlists are only valid while the local registrations they
+    // were prepared from remain: reject if deregisterMem removed any of them since.
+    if (!data->isRegistered(local_side, data->localSection_) ||
+        !data->isRegistered(remote_side, *remote_sec_ref)) {
+        NIXL_ERROR_FUNC << "local memory was deregistered after prepped xfer request creation; "
+                           "prepped descriptor lists must be re-created";
+        data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
+        return NIXL_ERR_NOT_FOUND;
+    }
 
     const nixl_meta_stride_dlist_t &local_descs = *local_side.descs.at(backend);
     const nixl_meta_stride_dlist_t &remote_descs = *remote_side.descs.at(backend);
@@ -1077,6 +1125,7 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
                                        std::move(remote_sec_ref),
                                        nixl::trace::TraceContext{data->tracer_.get()},
                                        nixl::trace::generateRequestId(data->tracer_.get()));
+    handle->localEpoch_.store(data->localSection_.getEpoch(), std::memory_order_relaxed);
     NIXL_TRACE_ATTR(trace_span, "nixl.xfer_request_id", std::to_string(handle->traceRequestId()));
 
     size_t total_bytes = 0;
@@ -1206,6 +1255,7 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
                                        rem_sec_it->second,
                                        nixl::trace::TraceContext{data->tracer_.get()},
                                        nixl::trace::generateRequestId(data->tracer_.get()));
+    handle->localEpoch_.store(data->localSection_.getEpoch(), std::memory_order_relaxed);
     NIXL_TRACE_ATTR(trace_span, "nixl.xfer_request_id", std::to_string(handle->traceRequestId()));
 
     // Currently we loop through and find first local match. Can use a
@@ -1295,6 +1345,13 @@ nixlAgent::estimateXferCost(const nixlXferReqH *req_hndl,
         return NIXL_ERR_UNKNOWN;
     }
 
+    if (!data->isRegistered(*req_hndl)) {
+        NIXL_ERROR_FUNC << "invalid request handle, local memory was deregistered after "
+                           "transfer request creation";
+        data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
+        return NIXL_ERR_NOT_FOUND;
+    }
+
     ret = req_hndl->engine->estimateXferCost(req_hndl->backendOp,
                                              req_hndl->initiatorDescs,
                                              req_hndl->targetDescs,
@@ -1356,6 +1413,14 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
     if (!req_hndl->remoteSection || !req_hndl->remoteSection->isValid()) {
         NIXL_ERROR_FUNC << "remote agent '" << req_hndl->remoteAgent
                         << "' was invalidated or re-registered after transfer request creation; "
+                           "not posting stale handle";
+        data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
+        NIXL_TRACE_ATTR(trace_span, "nixl.status", static_cast<std::int64_t>(NIXL_ERR_NOT_FOUND));
+        return NIXL_ERR_NOT_FOUND;
+    }
+    // Same for the local registrations the request uses, see deregisterMem.
+    if (!data->isRegistered(*req_hndl)) {
+        NIXL_ERROR_FUNC << "local memory was deregistered after transfer request creation; "
                            "not posting stale handle";
         data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
         NIXL_TRACE_ATTR(trace_span, "nixl.status", static_cast<std::int64_t>(NIXL_ERR_NOT_FOUND));

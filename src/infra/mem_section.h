@@ -49,6 +49,8 @@ using backend_map_t = std::unordered_map<nixl_backend_t, backend_ptr_t>;
 class nixlSectionDesc : public nixlMetaDesc {
 public:
     nixl_blob_t metaBlob;
+    // Local section epoch at registration time, unused for remote agents.
+    uint64_t regEpoch = 0;
 
     using nixlMetaDesc::nixlMetaDesc;
 
@@ -197,6 +199,11 @@ class nixlMemSection {
         addElement(const nixlRemoteDesc &query,
                    nixlBackendEngine *backend,
                    nixl_remote_meta_dlist_t &resp) const;
+
+        // True if all descs still use registrations made no later than epoch.
+        template<class dlist_t>
+        [[nodiscard]] bool
+        isRegistered(const dlist_t &descs, nixlBackendEngine *backend, uint64_t epoch) const;
 };
 
 
@@ -217,7 +224,16 @@ class nixlLocalSection : public nixlMemSection {
                                        const backend_set_t &backends,
                                        const nixl_reg_dlist_t &mem_elms) const;
 
+        [[nodiscard]] uint64_t
+        getEpoch() const noexcept {
+            return epoch_;
+        }
+
         ~nixlLocalSection();
+
+    private:
+        // Bumped by every deregistration, see nixlMemSection::isRegistered().
+        uint64_t epoch_ = 0;
 };
 
 
