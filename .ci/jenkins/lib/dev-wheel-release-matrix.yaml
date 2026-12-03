@@ -51,7 +51,10 @@ env:
   ARTIFACTORY_PYPI_URL: "https://artifactory.nvidia.com/artifactory/api/pypi/sw-nbu-swx-nixl-pypi-local/simple"
   # Branch of the GitLab release project to run, and the NIXL branch its scan
   # reports under.
-  GITLAB_REF: "main"
+  # TEST-ONLY: pointed at release-automation!100's branch (which has !101
+  # merged into it) to validate both before merging either to main. Revert to
+  # "main" before this lands anywhere real.
+  GITLAB_REF: "nmailhot/nixl-nightly-sonar-nspect"
   SONAR_BRANCH: "main"
   MAIL_FROM: "jenkins@nvidia.com"
 
