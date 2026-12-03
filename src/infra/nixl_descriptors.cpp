@@ -502,6 +502,39 @@ nixlSecDescList::getCoveringIndex(const nixlBasicDesc &query) const {
     return -1;
 }
 
+std::pair<size_t, nixlSecDescList::slot>
+nixlSecDescList::findSlot(const nixlBasicDesc &query) const noexcept {
+    const auto key = normalizeQuery(query);
+    auto pos = descs.end();
+    if (!descs.empty() && !(descs.back() < key)) {
+        pos = std::lower_bound(descs.begin(), descs.end(), key);
+    }
+    const size_t index = pos - descs.begin();
+    if (pos != descs.end() && static_cast<const nixlBasicDesc &>(*pos) == key) {
+        return {index, slot::EXACT};
+    }
+    if ((pos != descs.end() && pos->overlaps(key)) ||
+        (pos != descs.begin() && std::prev(pos)->overlaps(key))) {
+        return {index, slot::OVERLAP};
+    }
+    return {index, slot::FREE};
+}
+
+void
+nixlSecDescList::addDescAt(size_t index, nixlSectionDesc &&desc) {
+    if (desc.len == 0 && (type == DRAM_SEG || type == VRAM_SEG)) {
+        // Preserve the regular insertion path's zero-length memory diagnostic.
+        addDesc(std::move(desc));
+        return;
+    }
+    normalizeSecDesc(desc);
+    if (index == descs.size()) {
+        descs.push_back(std::move(desc));
+    } else {
+        descs.insert(descs.begin() + index, std::move(desc));
+    }
+}
+
 bool
 nixlSecDescList::overlapsAny(const nixlBasicDesc &query) const noexcept {
     const nixlBasicDesc adjusted = normalizeQuery(query);
