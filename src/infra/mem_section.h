@@ -273,6 +273,7 @@ public:
     loadLocalData(nixlSecDescList mem_elms, nixlBackendEngine *backend);
     void
     removeLocalData(const nixl_reg_dlist_t &mem_elms, nixlBackendEngine &backend);
+
     void
     invalidate() noexcept {
         valid_ = false;
