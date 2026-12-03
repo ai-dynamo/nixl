@@ -94,7 +94,13 @@ def run(args, file_directory):
         dtype=torch.bfloat16,
         device=f"cuda:{args.device}",
     )
-    codec = backendSpecificCfg(params={"batch_seq_offset": str(args.batch_seq_offset)})
+    # base_addr locates each chunk, so a block larger than a runtime slot works.
+    codec = backendSpecificCfg(
+        params={
+            "batch_seq_offset": str(args.batch_seq_offset),
+            "base_addr": str(tensor.data_ptr()),
+        }
+    )
     write = [opElement(opCompressLossy(), codec), opXfer()]
     read = [opXfer(), opElement(opDecompressLossy(), codec)]
 
@@ -127,7 +133,6 @@ def run(args, file_directory):
 
         torch.manual_seed(7)
         tensor.normal_()
-        # kvtc_compress currently uses its input as scratch.
         expected = tensor.float().cpu()
 
         transfer(

@@ -70,6 +70,9 @@ malformed values give `NIXL_ERR_INVALID_PARAM`.
   row-group offset from `base_addr`. Its rows take their positions and planes from that offset,
   so a buffer can be transferred in chunks, as the operations runtime does.
 
+The operations runtime cuts a descriptor that is larger than one of its slots (32 MiB) into
+chunks. Such a descriptor, a single block of that size included, needs `base_addr`.
+
 Local and remote descriptors have equal lengths. The packed descriptor holds the compressed
 bytes at its start; `getXferTotalBytes` (or the transfer telemetry) reports how many. They never
 exceed the plain length.
