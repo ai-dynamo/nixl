@@ -56,13 +56,14 @@ sink tokens (at least 1). `granularity_bytes` is one row group, `g x 2N` bytes.
 ## Transfer options
 
 Use `customParam` at request preparation (`createXferReq` or `makeXferReq`). The blob consists of
-`key=value` records separated by LF; one trailing LF is optional. Unknown keys, repeated keys and
-malformed values give `NIXL_ERR_INVALID_PARAM`.
+`key=value` records separated by LF; one trailing LF is optional. Values are decimal, or
+hexadecimal with a `0x` prefix. Unknown keys, repeated keys and malformed values give
+`NIXL_ERR_INVALID_PARAM`.
 
 | Key | Meaning | Default |
 |---|---|---|
 | `batch_seq_offset` | sequence position of the first row at `base_addr` | `0` |
-| `base_addr` | start address of the KV buffer on the local (plain) side, decimal | absent |
+| `base_addr` | start address of the KV buffer on the local (plain) side | absent |
 
 - Without `base_addr`, every descriptor must be exactly one block and its first row is at
   `batch_seq_offset`.

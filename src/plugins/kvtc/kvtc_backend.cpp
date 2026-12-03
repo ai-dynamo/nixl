@@ -18,15 +18,15 @@
 
 #include "kvtc_backend.h"
 
-#include <charconv>
 #include <cstdint>
+#include <exception>
 #include <new>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <vector>
 
+#include "common/config_traits.h"
 #include "kvtc_gpu_codec.h"
 #include "nixl_log.h"
 
@@ -41,18 +41,6 @@ struct transferParams {
     uint32_t seqOffset = 0;
     std::optional<uintptr_t> baseAddr;
 };
-
-template<typename T>
-bool
-parseDecimal(std::string_view raw, std::optional<T> &out) {
-    T value = 0;
-    const auto [end, error] = std::from_chars(raw.data(), raw.data() + raw.size(), value);
-    if (out || error != std::errc{} || end != raw.data() + raw.size()) {
-        return false;
-    }
-    out = value;
-    return true;
-}
 
 // Transfer-time parameters, "key=value" lines, both optional: "batch_seq_offset=<n>" and
 // "base_addr=<address>" (see kvtc_layout.h). Decompression must use the values that were used
@@ -69,15 +57,18 @@ parseTransferParams(std::string_view blob) {
             return std::nullopt;
         }
         const auto key = record.substr(0, separator);
-        const auto raw = record.substr(separator + 1);
-        bool parsed = false;
-        if (key == offset_key) {
-            parsed = parseDecimal(raw, offset);
-        } else if (key == base_key) {
-            parsed = parseDecimal(raw, base);
+        const std::string raw(record.substr(separator + 1));
+        try {
+            if (key == offset_key && !offset) {
+                offset = nixl::config::configTraits<uint32_t>::convert(raw);
+            } else if (key == base_key && !base) {
+                base = nixl::config::configTraits<uintptr_t>::convert(raw);
+            } else {
+                return std::nullopt; // unknown or duplicated key
+            }
         }
-        if (!parsed) {
-            return std::nullopt; // unknown key, duplicated key or malformed value
+        catch (const std::exception &) {
+            return std::nullopt; // malformed value
         }
         blob.remove_prefix(line_end == std::string_view::npos ? blob.size() : line_end + 1);
     }

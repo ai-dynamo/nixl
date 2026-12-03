@@ -43,6 +43,7 @@
 #include <optional>
 #include <ostream>
 #include <random>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -1157,6 +1158,16 @@ namespace {
                        "batch_seq_offset=7\nbase_addr=" + base,
                        "batch_seq_offset=7\nbase_addr=" + dbase);
         expectAccepted(0, len, "base_addr=" + base, "base_addr=" + dbase);
+        // Hexadecimal with a 0x prefix, as the common parameter parser takes it.
+        const auto hex = [](uintptr_t value) {
+            std::ostringstream out;
+            out << "0x" << std::hex << value;
+            return out.str();
+        };
+        expectAccepted(0,
+                       len,
+                       "base_addr=" + hex(addr(plain_)) + "\nbatch_seq_offset=0x7",
+                       "base_addr=" + hex(addr(decoded_)) + "\nbatch_seq_offset=0x7");
 
         const std::vector<std::string> bad{
             "base_addr=",
@@ -1165,7 +1176,9 @@ namespace {
             "base_addr=-" + base,
             "base_addr=" + base + "x",
             "base_addr= " + base,
-            "base_addr=0x" + base,
+            "base_addr=0x" + base, // the decimal digits read as hexadecimal: another address
+            "base_addr=0x",
+            "base_addr=0xg",
             "base_addr=18446744073709551616", // 2^64
             "base_addr=" + base + "\nbase_addr=" + base, // duplicated
             "batch_seq_offset=1\nbatch_seq_offset=1\nbase_addr=" + base,
