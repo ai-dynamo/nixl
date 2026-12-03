@@ -510,9 +510,9 @@ public:
              uint64_t remote_key,
              nixlLibfabricReq *req);
 
-    /** Process completion queue with batching support */
+    /** Process the completion queue in batches, and abort on any event queue event */
     nixl_status_t
-    progressCompletionQueue();
+    progressCompletionAndEventQueues();
 
     /** Enqueue a post request for the progress thread to execute */
     void

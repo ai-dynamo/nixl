@@ -1162,7 +1162,7 @@ nixlLibfabricRailManager::progressActiveRails() {
             continue;
         }
         // Process completions on rails
-        nixl_status_t status = rails_[rail_id]->progressCompletionQueue();
+        nixl_status_t status = rails_[rail_id]->progressCompletionAndEventQueues();
         if (status == NIXL_SUCCESS) {
             any_completions = true;
             NIXL_DEBUG << "Processed completions on rail " << rail_id;
