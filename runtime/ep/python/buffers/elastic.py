@@ -22,7 +22,7 @@ from .._C import EventHandle
 from ..utils.envs import check_torch_deterministic
 from ..utils.event import EventOverlap
 from ..utils.nixl_bootstrap import exchange_records
-from ..utils.nixl_fabric import inspect_fabric_device
+from ..utils.nixl_fabric import emulated_fabric_record, inspect_fabric_device
 from ..utils.nixl_topology import (
     _MODE_NAMES,
     _mode_code,
@@ -235,6 +235,21 @@ def _validate_buffer_size_options(num_topk: int, num_zero_copy_slots: int) -> No
         raise ValueError("num_zero_copy_slots must be a nonnegative integer")
 
 
+def _check_nvlink_domain_emulation(domain: int, max_num_scaleout_ranks: int) -> None:
+    if type(domain) is not int or not 0 <= domain < max_num_scaleout_ranks:
+        raise ValueError(
+            "debug_emulated_nvlink_domain must be an integer in [0, max_num_scaleout_ranks)"
+        )
+    # EP and UCX must see the same domain: NIXL drops the engine_config key when the environment
+    # sets it, and UCX ignores the domain when multi-node NVLink is off.
+    for name in ("NIXL_UCX_CUDA_IPC_NVLINK_DOMAIN", "UCX_CUDA_IPC_NVLINK_DOMAIN"):
+        if name in os.environ:
+            raise ValueError(f"Unset {name} to emulate NVLink domains")
+    mnnvl = os.environ.get("UCX_CUDA_IPC_ENABLE_MNNVL", "").lower()
+    if mnnvl in ("n", "no", "off", "0"):
+        raise ValueError("Emulating NVLink domains requires UCX_CUDA_IPC_ENABLE_MNNVL")
+
+
 class ElasticBuffer:
     """
     The elastic communication buffer, which supports:
@@ -292,6 +307,7 @@ class ElasticBuffer:
         explicitly_destroy: bool = False,
         num_launch_sms: int = 24,
         num_zero_copy_slots: int = 1,
+        debug_emulated_nvlink_domain: Optional[int] = None,
     ):
         """
         Initialize this rank's buffer without accessing a Store or waiting for peers.
@@ -327,6 +343,9 @@ class ElasticBuffer:
             num_cpu_timeout_secs: timeout for CPU synchronization, in seconds.
             num_gpu_timeout_secs: timeout for GPU operations, in seconds.
             explicitly_destroy: require explicit `destroy()` instead of releasing resources in the destructor.
+            debug_emulated_nvlink_domain: testing only: put this rank in this emulated NVLink domain
+                (`[0, max_num_scaleout_ranks)`) instead of discovering the physical topology, so peers
+                in other domains use RDMA. Every peer must emulate.
         """
         if store is None:
             raise ValueError("ElasticBuffer requires a Store at construction")
@@ -351,6 +370,11 @@ class ElasticBuffer:
         ):
             raise ValueError("num_launch_sms must be an even integer between 2 and 64")
         _validate_buffer_size_options(num_topk, num_zero_copy_slots)
+        if debug_emulated_nvlink_domain is not None:
+            _check_nvlink_domain_emulation(
+                debug_emulated_nvlink_domain, max_num_scaleout_ranks
+            )
+        self._emulated_nvlink_domain = debug_emulated_nvlink_domain
         self._num_launch_sms = num_launch_sms
         self.num_experts_per_rank = num_experts_per_rank
         self.world_rank = world_rank
@@ -386,6 +410,11 @@ class ElasticBuffer:
             hidden,
             num_topk,
             num_zero_copy_slots,
+            (
+                -1
+                if debug_emulated_nvlink_domain is None
+                else debug_emulated_nvlink_domain
+            ),
         )
         self.num_bytes = self.runtime.num_bytes
         # Complete local initialization before callers use the buffer on another stream.
@@ -538,7 +567,11 @@ class ElasticBuffer:
                     "Connected ranks must be other ranks within the declared maximum world"
                 )
         if self._fabric_record is None:
-            self._fabric_record = inspect_fabric_device()
+            self._fabric_record = (
+                inspect_fabric_device()
+                if self._emulated_nvlink_domain is None
+                else emulated_fabric_record(self._emulated_nvlink_domain)
+            )
         known = {
             rank: evidence
             for rank, evidence in self._fabric_records.items()
