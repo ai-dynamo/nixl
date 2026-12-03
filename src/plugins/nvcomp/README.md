@@ -15,6 +15,9 @@ skips transforming backends even when the buffers are registered with both NVCOM
 - A CUDA toolkit with `cudaStreamGetDevice` and the driver green-context API.
 - nvCOMP with stream-specific batched ANS workspace sizing and FP8 support.
 
+To use the NVCOMP backend from the `nixl-cu13` wheel, install the CUDA 13 nvCOMP runtime
+separately and make `libnvcomp.so.6` visible to the dynamic loader.
+
 ## Build and installation
 
 Meson enables the shared plugin when its dependencies are available. To require NVCOMP and

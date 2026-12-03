@@ -130,7 +130,24 @@ RUN yum groupinstall -y 'Development Tools' &&  \
     librdmacm-devel \
     pciutils-devel \
     wget \
+    xz \
     zlib
+
+# CUDA 13 nvCOMP developer files, pinned to NVIDIA's redistrib manifest.
+ENV NVCOMP_HOME=/opt/nvcomp
+RUN set -eu; \
+    case "$ARCH" in \
+        x86_64) nvcomp_arch=linux-x86_64; sha256=fc46eb005b1ad4d9ff6ee5b7c5b1892021adbe1b8db0ed12e9ded0df102e3611 ;; \
+        aarch64|arm64) nvcomp_arch=linux-sbsa; sha256=4ec203f46630a0333b02b54ef81da1d3904542acd06ce78bb832f2c2ee7c24d1 ;; \
+        *) echo "Unsupported nvCOMP architecture: $ARCH" >&2; exit 1 ;; \
+    esac; \
+    archive="$(mktemp)"; \
+    wget -q ${WGET_RETRY_OPTS} -O "$archive" \
+        "https://developer.download.nvidia.com/compute/nvcomp/redist/nvcomp/$nvcomp_arch/nvcomp-$nvcomp_arch-6.0.0.12_cuda13-archive.tar.xz"; \
+    printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c -; \
+    mkdir -p "$NVCOMP_HOME"; \
+    tar -xJf "$archive" --strip-components=1 -C "$NVCOMP_HOME"; \
+    rm -f "$archive"
 
 # Build latest hwloc from source to avoid older RHEL8 API limitations.
 RUN cd /tmp && \
@@ -595,6 +612,7 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     mkdir build && \
     meson setup build/ --prefix=/usr/local/nixl --buildtype=$BUILD_TYPE -Dbuild_nixl_ep="$BUILD_NIXL_EP" \
         -Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" -Ducx_path=/usr/local \
+    -Dnvcomp_path="$NVCOMP_HOME" \
     -Dcudapath_lib="/usr/local/cuda/lib64" \
     -Dcudapath_inc="/usr/local/cuda/include" \
     -Drelease_wheel=true && \
@@ -613,6 +631,12 @@ RUN echo "/usr/local/nixl/lib/$ARCH-linux-gnu" > /etc/ld.so.conf.d/nixl.conf && 
     test -n "$OBJ_PLUGIN" || { echo "ERROR: libplugin_OBJ.so not found" >&2; exit 1; } && \
     readelf -d "$OBJ_PLUGIN" | grep 'libcuobjclient' && \
     { test -n "$(find /usr/local/nixl -name libplugin_DOCA_MEMOS.so -print -quit)" || { echo "ERROR: libplugin_DOCA_MEMOS.so not found" >&2; exit 1; }; }
+
+# Require the dynamically linked NVCOMP plugin in the native installation.
+RUN set -e; \
+    plugin="$(find /usr/local/nixl -name libplugin_NVCOMP.so -print -quit)"; \
+    test -n "$plugin" || { echo "ERROR: libplugin_NVCOMP.so not found" >&2; exit 1; }; \
+    LC_ALL=C readelf -d "$plugin" | grep -F 'Shared library: [libnvcomp.so.6]'
 
 # Create the wheel
 # No need to specifically add path to libcuda.so here, meson finds the stubs and links them
