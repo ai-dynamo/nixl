@@ -22,6 +22,7 @@
 #include "libfabric_common.h"
 
 #ifdef HAVE_CUDA
+#include <cuda.h>
 #include <cuda_runtime.h>
 #endif
 
@@ -1389,21 +1390,19 @@ nixlLibfabricRail::drainPostQueue() {
     nixlLibfabricPostRequest pr;
     int posted = 0;
 #if HAVE_CUDA
-    // Applying the engine's CUDA context takes the engine's context lock, so apply it at the
-    // first CUDA post of the drain and reuse its status and workaround flag for the next CUDA
-    // posts. Between CQ polls only cudaSetDevice() below changes this thread's context, and only
-    // with the workaround off. The workaround covers the VRAM of one device and is only ever
-    // turned off: a post for another device means a registration has turned it off since the
-    // context was applied, so apply it again when the device changes. A CQ read can run provider
-    // code, such as CUDA IPC copies for a same-host peer, that may change the context or the
-    // device, so after each pollForCompletions() below the next CUDA post applies the context and
-    // sets the device again. A post that hit -FI_EAGAIN is not such a next post: it is retried
-    // right after its poll.
-    bool cuda_ctx_applied = false;
+    // Applying the engine's CUDA context takes the engine's context lock, so a CUDA post reuses
+    // the context that an earlier CUDA post of this drain applied, as long as:
+    // - the post is for the same device,
+    // - the engine has not changed what it applies since (cudaCtxGeneration()). A registration
+    //   that turns the CUDA address workaround off, or sets its context, changes the generation
+    //   before it returns, so a post of the memory it registered always sees the change,
+    // - this thread's current context is still the one the apply left. Provider code that a post
+    //   or a CQ read runs can change it.
+    // None of these checks takes a lock. A failed apply is not reused: the next post applies again.
+    bool cuda_ctx_valid = false;
     int cuda_ctx_device = -1;
-    nixl_status_t cuda_ctx_status = NIXL_SUCCESS;
-    bool use_cuda_addr_wa = false;
-    int current_cuda_device = -1;
+    uint64_t cuda_ctx_gen = 0;
+    CUcontext cuda_ctx_current = nullptr;
 #endif
 
     // drain the queue up to configured limit,
@@ -1415,50 +1414,54 @@ nixlLibfabricRail::drainPostQueue() {
 
 #if HAVE_CUDA
         if (pr.is_cuda_vram) {
-            // NOTE: for now we do not call engine to try to set context in work-around mode - this
-            // is postponsed to another PR, which requires substantial refactoring - instead we
-            // directly call cudaSetDevice() when needed
-            if (!cuda_ctx_applied || pr.device_id != cuda_ctx_device) {
-                use_cuda_addr_wa = false;
-                cuda_ctx_status = LibfabricUtils::cudaSetCtx(use_cuda_addr_wa);
-                cuda_ctx_applied = true;
-                cuda_ctx_device = pr.device_id;
-            }
-            if (cuda_ctx_status != NIXL_SUCCESS) {
-                // completion is notified also for failed requests
-                // (otherwise counters would never match)
-                if (pr.req && pr.req->completion_callback) {
-                    pr.req->completion_callback(cuda_ctx_status);
-                }
-                if (pr.req) {
-                    releaseRequest(pr.req);
-                }
-
-                // defrred request cannot be executed, continue to the next
-                NIXL_ERROR << "Failed to set CUDA context, while posting deferred descriptor";
-                continue;
-            }
-
-            // other-wise set cuda device before call if needed
-            if (!use_cuda_addr_wa && pr.device_id != current_cuda_device) {
-                cudaError_t cuda_ret = cudaSetDevice(pr.device_id);
-                if (cuda_ret != cudaSuccess) {
+            const uint64_t ctx_gen = LibfabricUtils::cudaCtxGeneration();
+            CUcontext current_ctx = nullptr;
+            if (!cuda_ctx_valid || pr.device_id != cuda_ctx_device || ctx_gen != cuda_ctx_gen ||
+                cuCtxGetCurrent(&current_ctx) != CUDA_SUCCESS || current_ctx != cuda_ctx_current) {
+                cuda_ctx_valid = false;
+                // NOTE: for now we do not call engine to try to set context in work-around mode -
+                // this is postponsed to another PR, which requires substantial refactoring -
+                // instead we directly call cudaSetDevice() when needed
+                bool use_cuda_addr_wa = false;
+                nixl_status_t status = LibfabricUtils::cudaSetCtx(use_cuda_addr_wa);
+                if (status != NIXL_SUCCESS) {
                     // completion is notified also for failed requests
                     // (otherwise counters would never match)
                     if (pr.req && pr.req->completion_callback) {
-                        pr.req->completion_callback(NIXL_ERR_BACKEND);
+                        pr.req->completion_callback(status);
                     }
                     if (pr.req) {
                         releaseRequest(pr.req);
                     }
 
                     // defrred request cannot be executed, continue to the next
-                    NIXL_ERROR << "Failed to set CUDA device " << pr.device_id
-                               << " while posting deferred descriptor: "
-                               << cudaGetErrorString(cuda_ret);
+                    NIXL_ERROR << "Failed to set CUDA context, while posting deferred descriptor";
                     continue;
                 }
-                current_cuda_device = pr.device_id;
+
+                // other-wise set cuda device before call
+                if (!use_cuda_addr_wa) {
+                    cudaError_t cuda_ret = cudaSetDevice(pr.device_id);
+                    if (cuda_ret != cudaSuccess) {
+                        // completion is notified also for failed requests
+                        // (otherwise counters would never match)
+                        if (pr.req && pr.req->completion_callback) {
+                            pr.req->completion_callback(NIXL_ERR_BACKEND);
+                        }
+                        if (pr.req) {
+                            releaseRequest(pr.req);
+                        }
+
+                        // defrred request cannot be executed, continue to the next
+                        NIXL_ERROR << "Failed to set CUDA device " << pr.device_id
+                                   << " while posting deferred descriptor: "
+                                   << cudaGetErrorString(cuda_ret);
+                        continue;
+                    }
+                }
+                cuda_ctx_valid = cuCtxGetCurrent(&cuda_ctx_current) == CUDA_SUCCESS;
+                cuda_ctx_device = pr.device_id;
+                cuda_ctx_gen = ctx_gen;
             }
         }
 #endif
@@ -1513,10 +1516,6 @@ nixlLibfabricRail::drainPostQueue() {
 
             if (ret == -FI_EAGAIN) {
                 pollForCompletions();
-#if HAVE_CUDA
-                cuda_ctx_applied = false;
-                current_cuda_device = -1;
-#endif
             }
         }
 
@@ -1536,10 +1535,6 @@ nixlLibfabricRail::drainPostQueue() {
         posted++;
         if (posted % POST_POLL_INTERLEAVE_RATIO == 0) {
             pollForCompletions();
-#if HAVE_CUDA
-            cuda_ctx_applied = false;
-            current_cuda_device = -1;
-#endif
         }
     }
 

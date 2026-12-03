@@ -318,4 +318,20 @@ cudaSetCtx(bool &use_cuda_addr_wa) {
     return cuda_ctx_mediator->cudaSetCtx(use_cuda_addr_wa);
 }
 
+// On a cache line of its own: drainPostQueue() reads it for every CUDA post, while other
+// counters here are written for every post.
+static struct alignas(64) {
+    std::atomic<uint64_t> value{0};
+} cuda_ctx_generation;
+
+uint64_t
+cudaCtxGeneration() {
+    return cuda_ctx_generation.value.load(std::memory_order_acquire);
+}
+
+void
+bumpCudaCtxGeneration() {
+    cuda_ctx_generation.value.fetch_add(1, std::memory_order_release);
+}
+
 } // namespace LibfabricUtils
