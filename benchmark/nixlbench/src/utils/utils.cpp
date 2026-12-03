@@ -261,7 +261,7 @@ validateAsioPort(const char *flagname, std::uint32_t value) {
 
 DEFINE_validator(asio_port, &validateAsioPort);
 
-NB_ARG_UINT32(asio_recv_timeout,
+NB_ARG_UINT32(asio_recv_timeout_s,
               15,
               "Seconds to wait for the other instance before giving up with ASIO runtime");
 
@@ -277,7 +277,7 @@ validateAsioRecvTimeout(const char *flagname, std::uint32_t value) {
 }
 } // namespace
 
-DEFINE_validator(asio_recv_timeout, &validateAsioRecvTimeout);
+DEFINE_validator(asio_recv_timeout_s, &validateAsioRecvTimeout);
 
 // POSIX options - only used when backend is POSIX
 NB_ARG_STRING(
@@ -454,7 +454,7 @@ std::string xferBenchConfig::etcd_endpoints = "";
 int xferBenchConfig::etcd_barrier_poll_ms = 3000;
 std::string xferBenchConfig::asio_address = "127.0.0.1";
 std::uint16_t xferBenchConfig::asio_port = 12345;
-std::uint32_t xferBenchConfig::asio_recv_timeout = 15;
+std::uint32_t xferBenchConfig::asio_recv_timeout_s = 15;
 std::string xferBenchConfig::randomize_location_mode = "none";
 uint64_t xferBenchConfig::randomize_location_mode_seed = 0;
 std::string xferBenchConfig::benchmark_group = "default";
@@ -1046,9 +1046,9 @@ xferBenchConfig::loadParams(void) {
     }
     asio_address = NB_ARG(asio_address);
     asio_port = NB_ARG(asio_port);
-    asio_recv_timeout = NB_ARG(asio_recv_timeout);
+    asio_recv_timeout_s = NB_ARG(asio_recv_timeout_s);
     // The flag's validator does not see a value that comes from the config file.
-    if (!validateAsioRecvTimeout("asio_recv_timeout", asio_recv_timeout)) {
+    if (!validateAsioRecvTimeout("asio_recv_timeout_s", asio_recv_timeout_s)) {
         return -1;
     }
     randomize_location_mode = NB_ARG(randomize_location_mode);
@@ -1277,8 +1277,8 @@ xferBenchConfig::printConfig() {
     } else if (runtime_type == XFERBENCH_RT_ASIO) {
         printOption("ASIO Address (--asio_address) ", asio_address);
         printOption("ASIO Port (--asio_port) ", std::to_string(asio_port));
-        printOption("ASIO Receive timeout (--asio_recv_timeout) ",
-                    std::to_string(asio_recv_timeout) + " s");
+        printOption("ASIO Receive timeout (--asio_recv_timeout_s) ",
+                    std::to_string(asio_recv_timeout_s) + " s");
     }
     printOption("Worker type (--worker_type=[nixl,nvshmem])", worker_type);
     if (worker_type == XFERBENCH_WORKER_NIXL) {

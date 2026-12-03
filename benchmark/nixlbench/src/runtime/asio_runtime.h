@@ -329,7 +329,7 @@ private:
             })) {
             throw std::runtime_error("ASIO Receive timeout after " +
                                      std::to_string(recvTimeout_.count()) +
-                                     " s (--asio_recv_timeout)");
+                                     " s (--asio_recv_timeout_s)");
         }
 
         if (exception_) {
