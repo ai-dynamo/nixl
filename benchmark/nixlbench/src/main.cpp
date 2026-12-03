@@ -61,8 +61,7 @@ static int processBatchSizes(xferBenchWorker &worker,
                     return EXIT_FAILURE;
                 }
 
-                if (!xferBenchUtils::validateTransfer(
-                        false, local_trans_lists, local_trans_lists)) {
+                if (!worker.validateTransfer(false, local_trans_lists, local_trans_lists)) {
                     return EXIT_FAILURE;
                 }
                 if (!xferBenchUtils::printStats(true, block_size, batch_size, xferBenchStats())) {
@@ -77,8 +76,7 @@ static int processBatchSizes(xferBenchWorker &worker,
                     return 1;
                 }
 
-                if (!xferBenchUtils::validateTransfer(
-                        true, local_trans_lists, remote_trans_lists)) {
+                if (!worker.validateTransfer(true, local_trans_lists, remote_trans_lists)) {
                     return EXIT_FAILURE;
                 }
 
