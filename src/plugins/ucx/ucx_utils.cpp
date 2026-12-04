@@ -47,8 +47,7 @@ isFailoverErrHandlingMode(ucp_err_handling_mode_t mode) noexcept {
 get_ucx_backend_common_options() {
     nixl_b_params_t params = {{"ucx_devices", ""}, {"num_workers", "1"}};
 
-    params.emplace(nixl_ucx_err_handling_param_name,
-                   ucx_err_mode_to_string(ucx_err_mode()));
+    params.emplace(nixl_ucx_err_handling_param_name, ucx_err_mode_to_string(ucx_err_mode()));
     params.emplace(nixl_ucx_vram_memtype_hint_param_name,
                    ucx_vram_memtype_hint_to_string(nixl_ucx_vram_memtype_hint_t::AUTO));
     return params;
@@ -134,7 +133,7 @@ ucx_err_mode(ucp_err_handling_mode_t mode) {
             return ucx_err_mode_from_string(*name);
         }
         catch (const std::invalid_argument &e) {
-            NIXL_ERROR << "Ignoring NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE: " << e.what();
+            NIXL_WARN << "Ignoring NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE: " << e.what();
         }
     }
     return mode;
