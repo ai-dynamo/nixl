@@ -15,6 +15,9 @@
 
 ARG BASE_IMAGE="nvcr.io/nvidia/cuda-dl-base"
 ARG BASE_IMAGE_TAG="26.08-cuda13.4-devel-ubuntu24.04"
+# Defaults to scratch (SW-only); pass WEBRTC_IMAGE=<tag> when building with
+# GPUDirect-TCPXO hardware support (ENABLE_GPUDIRECT_TCPXO_HW=true).
+ARG WEBRTC_IMAGE="scratch"
 ARG OS
 ARG APT_MIRROR=""
 # 3FS revision to build the client library from.
@@ -99,6 +102,8 @@ RUN set -e; \
     cp -a /usr/lib/pkgconfig/cuobjclient-*.pc /cuobj/pkgconfig/; \
     basename "$(ls "$T"/lib/libcuobjclient.so.1.*)" > /cuobj/soname
 
+# Define webrtc stage to allow copying pre-built WebRTC binaries
+FROM ${WEBRTC_IMAGE} AS webrtc
 FROM ${BASE_IMAGE}:${BASE_IMAGE_TAG}
 
 # Install them only when the base has a matching runtime and no dev files of
@@ -149,11 +154,17 @@ ARG WHL_DEFAULT_PYTHON_VERSIONS="3.12"
 ARG LIBFABRIC_VERSION="v1.21.0"
 ARG LIBFABRIC_INSTALL_PATH="/usr/local"
 ARG BUILD_TYPE="release"
-ARG ABSL_TAG="lts_2025_08_14"
-ARG GRPC_TAG="v1.73.0"
+ARG ABSL_TAG="20260526.0"
+ARG GRPC_TAG="v1.85.0"
 ARG HIREDIS_VERSION="1.4.0"
+ARG PROTOBUF_TAG="v33.4"
 ARG APT_MIRROR=""
 ARG WGET_RETRY_OPTS="--tries=10 --waitretry=15 --retry-connrefused --retry-on-http-error=429,500,502,503,504 --no-http-keep-alive --timeout=30 --read-timeout=60"
+
+ARG ENABLE_GPUDIRECT_TCPXO_HW="false"
+ARG RXDM_DXS_INSTALL_PATH="/usr/local/lib"
+ARG FASTRAK_RXDM_URI=""
+ARG DXS_CLIENT_URI=""
 
 # Optional apt mirror override, e.g. for CI environments with an internal
 # Ubuntu mirror. Empty (default) keeps the public archive/ports.ubuntu.com.
@@ -177,7 +188,6 @@ RUN apt-get update -y && \
     libclang-dev \
     cmake \
     libgflags-dev \
-    libprotobuf-dev \
     libaio-dev \
     libcpprest-dev \
     etcd-server \
@@ -272,6 +282,25 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone https://gi
     make install && \
     ldconfig
 
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone --recurse-submodules -b ${PROTOBUF_TAG} --depth 1 --shallow-submodules https://github.com/protocolbuffers/protobuf.git && \
+    cd protobuf && \
+    mkdir build && \
+    cmake -S . -B build \
+          -DCMAKE_CXX_STANDARD=20 \
+          -DCMAKE_INSTALL_PREFIX=/usr/local \
+          -Dprotobuf_BUILD_TESTS=OFF \
+          -DBUILD_SHARED_LIBS=ON \
+          -DCMAKE_BUILD_TYPE=Release \
+          -Dprotobuf_ABSL_PROVIDER=package && \
+    cmake --build build --parallel ${NPROC:-$(nproc)} && \
+    cmake --install build && \
+    ldconfig
+
+# Copy pre-built WebRTC from webrtc stage.
+COPY --from=webrtc / /usr/local/webrtc/
+
+ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:$PKG_CONFIG_PATH
+
 # Build gRPC from source against system/install-prefix Abseil.
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone --recurse-submodules -b ${GRPC_TAG} --depth 1 --shallow-submodules https://github.com/grpc/grpc && \
     cd grpc && \
@@ -290,7 +319,7 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone --recurse-
         -Dabsl_DIR=/usr/local/lib/cmake/absl \
         -DgRPC_SSL_PROVIDER=package \
         -DgRPC_ABSL_PROVIDER=package \
-        -DgRPC_PROTOBUF_PROVIDER=module \
+        -DgRPC_PROTOBUF_PROVIDER=package \
         -DgRPC_ZLIB_PROVIDER=package && \
     make -j${NPROC:-$(nproc)} && \
     make install && \
@@ -299,6 +328,7 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone --recurse-
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone --depth 1 https://github.com/etcd-cpp-apiv3/etcd-cpp-apiv3.git && \
     cd etcd-cpp-apiv3 && \
     sed -i '/^find_dependency(cpprestsdk)$/d' etcd-cpp-api-config.in.cmake && \
+    sed -i 's/find_dependency(Protobuf)/find_dependency(Protobuf CONFIG)/' etcd-cpp-api-config.in.cmake && \
     mkdir build && cd build && \
     cmake .. -DBUILD_ETCD_CORE_ONLY=ON -DCMAKE_BUILD_TYPE=Release -DETCD_CMAKE_CXX_STANDARD=20 -DCMAKE_CXX_STANDARD=20 -DCMAKE_PREFIX_PATH=/usr/local && \
     make -j${NPROC:-$(nproc)} && make install
@@ -465,6 +495,27 @@ RUN if TORCH_CHECK_ERR=$(/usr/bin/python${DEFAULT_PYTHON_VERSION} -c "import tor
 # setuptools for PEP 639 license metadata
 RUN uv pip install --system --upgrade 'setuptools>=80.9.0'
 
+ARG BAZELISK_VERSION="v1.28.1"
+ARG BAZELISK_SHA256="22e7d3a188699982f661cf4687137ee52d1f24fec1ec893d91a6c4d791a75de8"
+
+COPY contrib/gcp-rxdm-dxs/prepare_source.sh contrib/gcp-rxdm-dxs/build_rxdm.sh /workspace/contrib/gcp-rxdm-dxs/
+COPY contrib/gcp-rxdm-dxs/tcpxo_rxdm_module.bazel \
+     contrib/gcp-rxdm-dxs/rxdm.patch \
+     /tmp/gcp-rxdm-dxs/
+# Use POSIX positional parameters instead of bash arrays for /bin/sh (dash) compatibility.
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig if [ "$ENABLE_GPUDIRECT_TCPXO_HW" = "true" ]; then \
+        wget ${WGET_RETRY_OPTS} -O /usr/local/bin/bazel \
+            "https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}/bazelisk-linux-amd64" && \
+        echo "${BAZELISK_SHA256}  /usr/local/bin/bazel" | sha256sum -c - && \
+        chmod +x /usr/local/bin/bazel && \
+        set -- -o /workspace/gcp-rxdm-dxs -f /tmp/gcp-rxdm-dxs -s /workspace/contrib/gcp-rxdm-dxs -a "$ABSL_TAG" && \
+        if [ -n "$FASTRAK_RXDM_URI" ]; then set -- "$@" -r "$FASTRAK_RXDM_URI"; fi && \
+        if [ -n "$DXS_CLIENT_URI" ]; then set -- "$@" -d "$DXS_CLIENT_URI"; fi && \
+        /workspace/contrib/gcp-rxdm-dxs/prepare_source.sh "$@" && \
+        /workspace/gcp-rxdm-dxs/build_rxdm.sh -d "$RXDM_DXS_INSTALL_PATH" -j "${NPROC:-$(nproc)}"; \
+    fi && \
+    rm -rf /tmp/gcp-rxdm-dxs
+
 WORKDIR /workspace/nixl
 COPY . /workspace/nixl
 
@@ -550,10 +601,11 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
         WQS_FLAGS="-Dwqs_inc_path=/opt/wqs/include -Dwqs_lib_path=/opt/wqs/lib"; \
     fi && \
     meson setup -Ducx_path=$UCX_PREFIX -Dlibfabric_path=$LIBFABRIC_INSTALL_PATH -Dbuild_nixl_ep="$BUILD_NIXL_EP" \
-        -Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" $GPUNETIO_DEVICE_API_FLAG $WQS_FLAGS build/ --prefix=$NIXL_PREFIX --buildtype=$BUILD_TYPE && \
+        -Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" $GPUNETIO_DEVICE_API_FLAG $WQS_FLAGS build/ --prefix=$NIXL_PREFIX \
+        --buildtype=$BUILD_TYPE -Denable_gpudirect_tcpxo_hw=$ENABLE_GPUDIRECT_TCPXO_HW && \
     cd build && \
     ninja -j${NPROC:-$(nproc)} && \
-    ninja install
+    ninja install || { cat /workspace/nixl/build/meson-logs/meson-log.txt || true; exit 1; }
 
 # Fail the build if cuObject acceleration did not make it into the plugin.
 RUN set -e; \
@@ -584,5 +636,6 @@ RUN cd src/bindings/rust && cargo build --release --locked
 # Redistributable wheels are produced by the wheel CI pipelines, not here.
 RUN ./contrib/tomlutil.py --wheel-name nixl-cu13 --build-nixl-ep-runtime "$BUILD_NIXL_EP_RUNTIME" pyproject.toml && \
     uv pip install --system --no-build-isolation -Csetup-args=-Dbuild_nixl_ep="$BUILD_NIXL_EP" \
-        -Csetup-args=-Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" . && \
+        -Csetup-args=-Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" \
+        -Csetup-args=-Denable_gpudirect_tcpxo_hw="$ENABLE_GPUDIRECT_TCPXO_HW" . && \
     uv pip install --system build/src/bindings/python/nixl-meta/nixl-*.whl

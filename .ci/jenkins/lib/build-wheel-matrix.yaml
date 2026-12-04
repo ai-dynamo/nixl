@@ -227,6 +227,8 @@ env:
   # UCX version in wheel_base and the default in contrib/build-container.sh.
   UCX_SPCX_PLUGIN_REF: "v0.4.x"
   SPCX_STAGING_ROOT: "/mnt/pvc/${JOB_BASE_NAME}-spcx"
+  # Internal Ubuntu mirror for the WebRTC stage built when GPUDirect-TCPXO HW is enabled.
+  APT_MIRROR: "https://artifactory.nvidia.com/artifactory/ubuntu-public"
 
 # Compile the closed-source UCX spcx plugin before any wheel is built, so a
 # plugin break fails the job in ~1 minute instead of after the wheel builds.
@@ -323,7 +325,9 @@ steps:
         --torch-versions "${TORCH_VERSIONS}" \
         --dockerfile contrib/Dockerfile.manylinux \
         --wheel-base-image "${registry_host}${registry_path}/${arch}/${WHEEL_BASE_IMAGE_NAME}:${CI_IMAGE_TAG}" \
-        --ucx-spcx-plugin-install "${SPCX_STAGING_DIR}/${arch}"
+        --ucx-spcx-plugin-install "${SPCX_STAGING_DIR}/${arch}" \
+        --enable-gpudirect-tcpxo-hw \
+        --apt-mirror "${APT_MIRROR}"
 
   # =============================================================================
   # vLLM/SGLang sanity (aarch64 helper)

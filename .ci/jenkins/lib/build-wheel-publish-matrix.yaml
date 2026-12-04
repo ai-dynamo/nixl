@@ -108,6 +108,8 @@ env:
   # Source repo cloned in Build Wheel.
   NIXL_REPO_URL: "https://github.com/ai-dynamo/nixl.git"
   MAIL_FROM: "jenkins@nvidia.com"
+  # Internal Ubuntu mirror for the WebRTC stage built when GPUDirect-TCPXO HW is enabled.
+  APT_MIRROR: "https://artifactory.nvidia.com/artifactory/ubuntu-public"
 
 steps:
   - name: Prepare

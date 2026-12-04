@@ -12,6 +12,7 @@ virtual machines.
 -   [Building](#building)
     -   [Prerequisites](#prerequisites)
     -   [Meson](#meson)
+    -   [Containers and Wheels](#containers-and-wheels)
 -   [Environment Variables](#environment-variables)
     -   [Quick Reference Table](#quick-reference-table)
     -   [Select Variable Descriptions](#select-variable-descriptions)
@@ -93,16 +94,30 @@ $ ninja -C <builddir> src/plugins/gpudirect_tcpxo/libplugin_TCPXO.so
 
 Options for `meson`:
 
--   `-Ddisable_rxdm_dxs=[true|false]`
-    -   Uses stubs for RxDM and DXS. Useful for running unit tests without real
-        hardware.
--   `-Ddisable_gpudirect_tcpxo_cuda=[true|false]`
-    -   Should be kept in sync with `-Ddisable_rxdm_dxs=[true|false]`.
-    -   Disables CUDA integrations. Useful for doing development without real
-        hardware.
+-   `-Denable_gpudirect_tcpxo_hw=[true|false]`
+    -   Enables RxDM/DXS and CUDA hardware support. `false` stubs out RxDM/DXS
+        and disables CUDA function calls (useful for running unit tests and
+        doing development without real hardware).
 -   `-Drxdm_dxs_path=<path>`
     -   Path to the source for RxDM/DXS files (defaults to
         `/workspace/gcp-rxdm-dxs`).
+
+### Containers and Wheels
+
+Container and wheel builds disable GPUDirect-TCPXO hardware support by default.
+Pass `--enable-gpudirect-tcpxo-hw` to build with hardware support (actually
+invokes the GPU and network IPU):
+
+```sh
+# Standard NIXL container
+$ ./contrib/build-container.sh --enable-gpudirect-tcpxo-hw
+
+# Manylinux wheel image
+$ ./contrib/build-container.sh --dockerfile contrib/Dockerfile.manylinux --enable-gpudirect-tcpxo-hw
+
+# NIXLBench container
+$ ./benchmark/nixlbench/contrib/build.sh --nixl . --enable-gpudirect-tcpxo-hw
+```
 
 ## Environment Variables
 
@@ -134,6 +149,7 @@ variables or as NIXL engine initialization parameters:
 | `FASTRAK_SOCKET_FAMILY` | `""` (empty) | String (`AF_INET`/`AF_INET6`) | Force socket address family selection to IPv4 (`AF_INET`) or IPv6 (`AF_INET6`). |
 | `FASTRAK_COMM_ID` | `""` (empty) | String (`<IP>:<PORT>`) | Fallback for `FASTRAK_SOCKET_IFNAME` and `FASTRAK_SOCKET_FAMILY`. If neither is provided, we will use NICs on the same subnet as this endpoint. |
 | `FASTRAK_MIN_PROGRESS_THREAD_DELAY_US` | `50` (50 us) | `[0, 1000000]` us | Minimum sleep delay between loops of the progress thread. 1000 us also showed good performance in our testing. |
+| `FASTRAK_TRACK_SEND_STATUS` | `false` | Boolean (`true`/`false`) | Track completion statuses of control channel sends. Disabled by default because callers do not reap send statuses. |
 
 ### Select Variable Descriptions
 
@@ -463,6 +479,20 @@ address.
     -   Increase the block size of transfers (thus reducing the number of
         individual transfer operations)
         -   E.g. add `--block-size 128` or larger to your vLLM options.
+
+### CTRL_DEV selection causes crash
+
+-   **Symptom**: In DEBUG log mode, one of the last logs you see is:
+
+    > Found ### network interfaces
+
+    Before your workload crashes.
+-   **Cause**: Our logic to choose the control device for the control channel
+    scans a list of devices. If there are multiple devices that prefix match the
+    name given in `FASTRAK_CTRL_DEV`, we'll attempt to add them to a list that
+    only has a size of 1.
+-   **Workaround**: Use the *exact* ifname of the ethernet adapter for the
+    `FASTRAK_CTRL_DEV` environment variable.
 
 ## Troubleshooting
 

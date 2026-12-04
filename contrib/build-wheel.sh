@@ -24,6 +24,7 @@ OUTPUT_DIR="dist"
 BUILD_NIXL_EP="false"
 BUILD_NIXL_EP_RUNTIME="false"
 TORCH_VERSIONS=""
+ENABLE_GPUDIRECT_TCPXO_HW="false"
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -52,6 +53,15 @@ while [[ $# -gt 0 ]]; do
             shift
             shift
             ;;
+        --enable-gpudirect-tcpxo-hw)
+            if [[ "${2:-}" == "true" || "${2:-}" == "false" ]]; then
+                ENABLE_GPUDIRECT_TCPXO_HW=$2
+                shift 2
+            else
+                ENABLE_GPUDIRECT_TCPXO_HW="true"
+                shift
+            fi
+            ;;
         --help)
             echo "Usage: $0 [--python-version <python-version>] [--platform <platform>] [--output-dir <output-dir>] [--ucx-plugins-dir <ucx-plugins-dir>] [--nixl-plugins-dir <nixl-plugins-dir>]"
             echo "  --python-version: Python version to build the wheel for (default: $PYTHON_VERSION)"
@@ -62,6 +72,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --build-nixl-ep: Include the NIXL EP example (sm_90 or newer)"
             echo "  --build-nixl-ep-runtime: Include the experimental topology-aware EP runtime (CUDA 13, sm_90 or newer)"
             echo "  --torch-versions: Comma-separated list of torch versions to build the wheel for (default: $TORCH_VERSIONS)"
+            echo "  --enable-gpudirect-tcpxo-hw [true|false]: Build GPUDirect-TCPXO with hardware support (RxDM/DXS + CUDA) (default: $ENABLE_GPUDIRECT_TCPXO_HW)"
             echo "  --help: Show this help message"
             echo ""
             echo "Must be executed from the root of the NIXL repository."
@@ -280,6 +291,7 @@ build_wheel() {
     if [ "$BUILD_NIXL_EP_RUNTIME" = "true" ]; then
         BUILD_ARGS+=(-Csetup-args=-Dbuild_nixl_ep_runtime=true)
     fi
+    BUILD_ARGS+=(-Csetup-args=-Denable_gpudirect_tcpxo_hw=$ENABLE_GPUDIRECT_TCPXO_HW)
     uv build "${BUILD_ARGS[@]}"
 
     deactivate

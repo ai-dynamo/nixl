@@ -62,6 +62,7 @@ namespace {
         auto cleanup_flows = ScopedEnvVar(kFastrakNumFlowsPerDxsConnectionParamName);
         auto cleanup_timeout = ScopedEnvVar(kFastrakDataTransferTimeoutParamName);
         auto cleanup_delay = ScopedEnvVar(kFastrakMinProgressThreadDelayParamName);
+        auto cleanup_track_send_status = ScopedEnvVar(kFastrakTrackSendStatusParamName);
 
         nixlBackendInitParams init;
         nixl_b_params_t custom_params;
@@ -79,11 +80,15 @@ namespace {
                   unset_params.fastrak_data_transfer_timeout_ms.default_value);
         EXPECT_EQ(engine.params().fastrak_min_progress_thread_delay_us.value,
                   unset_params.fastrak_min_progress_thread_delay_us.default_value);
+        EXPECT_EQ(engine.params().fastrak_track_send_status.value,
+                  unset_params.fastrak_track_send_status.default_value);
+        EXPECT_FALSE(engine.params().fastrak_track_send_status.value);
     }
 
     TEST(TcpxoParamsTest, EnvVars) {
         auto cleanup_flows = ScopedEnvVar(kFastrakNumFlowsPerDxsConnectionParamName, "4");
         auto cleanup_timeout = ScopedEnvVar(kFastrakDataTransferTimeoutParamName, "5000");
+        auto cleanup_track_send_status = ScopedEnvVar(kFastrakTrackSendStatusParamName, "true");
 
         nixlBackendInitParams init;
         nixl_b_params_t custom_params;
@@ -96,6 +101,7 @@ namespace {
 
         EXPECT_EQ(engine.params().fastrak_num_flows_per_dxs_connection.value, 4);
         EXPECT_EQ(engine.params().fastrak_data_transfer_timeout_ms.value, 5000);
+        EXPECT_TRUE(engine.params().fastrak_track_send_status.value);
     }
 
     TEST(TcpxoParamsTest, InitParams) {
@@ -103,6 +109,7 @@ namespace {
         nixl_b_params_t custom_params;
         custom_params[kFastrakNumFlowsPerDxsConnectionParamName] = "6";
         custom_params[kFastrakDataTransferTimeoutParamName] = "10000";
+        custom_params[kFastrakTrackSendStatusParamName] = "true";
         init.localAgent = "TestAgentInit";
         init.customParams = &custom_params;
         init.enableProgTh = false;
@@ -112,6 +119,7 @@ namespace {
 
         EXPECT_EQ(engine.params().fastrak_num_flows_per_dxs_connection.value, 6);
         EXPECT_EQ(engine.params().fastrak_data_transfer_timeout_ms.value, 10000);
+        EXPECT_TRUE(engine.params().fastrak_track_send_status.value);
     }
 
     TEST(TcpxoParamsTest, Override) {
