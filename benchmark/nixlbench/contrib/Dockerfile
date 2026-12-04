@@ -373,10 +373,26 @@ COPY --from=nixlbench . /workspace/nixlbench
 
 WORKDIR /workspace/nixl
 
+# Optional real WQS SDK staged in the NIXL source tree (--nixl), with include/ and lib/ subdirectories,
+# given relative to it via WQS_SDK_DIR (declared with the other ARGs above). When set, it is used instead of
+# the mock built above, which meson would otherwise auto-detect in /usr/local.
+RUN if [ -n "$WQS_SDK_DIR" ]; then \
+        test -f "$WQS_SDK_DIR/include/shared_client.h" && \
+        test -f "$WQS_SDK_DIR/lib/libwqs_store.so" && \
+        mkdir -p /opt/wqs && \
+        cp -a "$WQS_SDK_DIR/include" "$WQS_SDK_DIR/lib" /opt/wqs/ && \
+        printf '%s\n' /opt/wqs/lib > /etc/ld.so.conf.d/wqs.conf && \
+        ldconfig; \
+    fi
+
 # meson setup clones the taskflow and prometheus-cpp [wrap-git] subprojects from github.com.
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     mkdir build && \
-    meson setup build --prefix=/usr/local/nixl --buildtype=$BUILD_TYPE && \
+    WQS_FLAGS="" && \
+    if [ -n "$WQS_SDK_DIR" ]; then \
+        WQS_FLAGS="-Dwqs_inc_path=/opt/wqs/include -Dwqs_lib_path=/opt/wqs/lib"; \
+    fi && \
+    meson setup build --prefix=/usr/local/nixl --buildtype=$BUILD_TYPE $WQS_FLAGS && \
     cd build && \
     ninja -j${NPROC:-$(nproc)} && \
     ninja install
