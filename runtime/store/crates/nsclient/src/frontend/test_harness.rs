@@ -73,6 +73,7 @@ pub(super) struct NsClient {
     pub(super) orchestrator: Arc<Orchestrator>,
     pub(super) replies: Arc<SessionReplies>,
     pub(super) manager: UnboundedReceiver<Sent>,
+    recorder: Arc<Recorder>,
 }
 
 impl NsClient {
@@ -95,7 +96,7 @@ impl NsClient {
             &config,
             services,
             Arc::clone(&replies) as Arc<dyn ConnectorPort>,
-            recorder as Arc<dyn ManagerPort>,
+            recorder.clone() as Arc<dyn ManagerPort>,
             MANAGER_SESSION,
             || Ok(InstantBackend),
         )
@@ -104,6 +105,7 @@ impl NsClient {
             orchestrator: Arc::new(orchestrator),
             replies,
             manager,
+            recorder,
         }
     }
 
@@ -119,7 +121,7 @@ impl NsClient {
     }
 
     pub(super) fn answer(&self, request_seq: u64, response: ManagerResponse) {
-        self.orchestrator
+        self.recorder
             .manager_response(MANAGER_SESSION, RequestSeq::new(request_seq), response);
     }
 

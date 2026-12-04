@@ -135,8 +135,8 @@ shard goes through it, and it is the shard's only queue.
 | `copy_done(outcome)` | Connector | The shard recorded at admission | Leaving a copying state |
 | `abort` | Connector, once its protocol has a cancel message (not in the connector design yet) | The shard recorded at admission | Ending an operation that has not published a buffer |
 | Staging-wait deadline | The shard's timer | The waiting operation's shard | Leaving `AwaitingStaging` |
-| Manager response | Manager layer | The session ID and request sequence saved at submission | Leaving an admitting, acquiring, committing or aborting state |
-| Metadata answer | Manager layer | The session ID and request sequence of the shared query | Waking every operation waiting for that segment |
+| Manager response | Manager layer | The originating shard's mailbox, supplied at submission | Leaving an admitting, acquiring, committing or aborting state |
+| Metadata answer | Manager layer | The querying shard's mailbox | Resolving the operation's peer metadata |
 | Wake-up: staging available | The step that released staging | The waiter's shard | Leaving `AwaitingStaging` |
 | Wake-up: peer resolved | The step that handled the metadata answer | The waiter's shard | Leaving `ResolvingPeer`, or recording the peer during the copy |
 | Transfer result | Transfer engine | The shard carried with the transfer | Leaving `Reading` or `Writing` |
@@ -146,7 +146,8 @@ shard goes through it, and it is the shard's only queue.
 | Effect | Goes to |
 | --- | --- |
 | `Publish(grant)` or `Completed(outcome)` | The connector, through the IPC frontend |
-| Manager request (`StartPut`, `Commit`, `AbortPut`, `StartGet`, `StableMetadataQuery`, `WriteFailed`) | The Manager layer; save the returned request sequence to route its response |
+| Manager request with an operation reply | The Manager layer, with this shard's reply route. Record the returned sequence before processing another message. |
+| `WriteFailed` | The Manager layer, which handles the acknowledgement |
 | Response to a Manager request about a local binding | The request's one-use RPC responder |
 | GET completion | The Manager layer, which may send completions in batches as requests acknowledged by `GenericResponse` |
 | Transfer plan or fence | The transfer engine |
@@ -159,7 +160,7 @@ shard goes through it, and it is the shard's only queue.
 - **`request_seq`:** allocated during RPC request submission, under the RPC
   queue mutex, from a per-session counter that starts at one. Requests are
   written in allocation order; a rejected submission can leave a gap.
-  Business logic routes responses by session ID and request sequence.
+  The shard matches replies by RPC session and request sequence.
   `Commit` and `AbortPut` name the original `StartPut` through
   `mutation_request_seq`, independently of their own envelope sequences.
 - **`acquire_seq_num`:** one per GET acquisition, unique for this peer. The
@@ -410,13 +411,11 @@ progress.
   multiple changes; repeating the current session produces no invalidation.
   A message refused with `SessionMismatch` gives its operation the same event;
   queue saturation does not.
-  Response routing and shard correlation use `(RpcSessionId, RequestSeq)`,
-  because sequences restart in each RPC session. The session travels with the
-  response into the shard mailbox, and cleanup removes only requests belonging
-  to the operation's original session. The router checks the current session
-  under the response-table lock before recording a route or an early answer.
-  See "Manager session loss" below. The peer metadata cache is kept, because
-  its entries are keyed by segment epoch.
+  The shard checks the response against the orchestrator's current RPC
+  session and its own outstanding requests. Cleanup removes only requests
+  belonging to the operation's original session. See "Manager session loss"
+  below. The peer metadata cache is kept because its entries are keyed by
+  segment epoch.
 - **GET completion credits:** a GET completion stays with the Manager layer
   after its GET retires, so the active-operation limit does not bound the
   completions the layer holds.

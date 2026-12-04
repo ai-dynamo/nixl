@@ -178,10 +178,11 @@ wakes I/O independently of message-queue capacity. While closing, new submission
 return NotConnected and responders report invalid. Incoming queue admission checks
 closing state under the same mutex. A requested close logs at info.
 
-Business logic correlates by session/sequence, plus peer identity on Manager.
-Its correlation map must atomically match or insert: a response can arrive before
-the submitting thread records the returned sequence, so retain early responses
-until the request is recorded. NSClient uses the existing orchestration Router.
+Business logic correlates replies by session and request sequence. Manager
+also uses the peer identity. NSClient's adapter records the originating shard's
+mailbox with the pending request and sends the reply there after returning its
+credit. A reply can reach the mailbox before submission returns. The shard
+finishes recording the request before it reads the next mailbox message.
 
 Incoming requests carry a typed, one-use responder. Business logic chooses when
 to respond; responses may follow completion order. Invalid or oversized replies
@@ -561,7 +562,7 @@ slot proposal and `local_accepted` placement, and the fence and release messages
 `ReadFenceResolved`, `ReleaseAuthorization`), whose domain types carry the
 wire's `FenceOwner`. Manager
 dispatches those requests to ManagerService. NSClient's adapter connects
-PUT/upsert, GET, Clear, and SizeQuery orchestration to RPC and the response Router.
+PUT/upsert, GET, Clear, and SizeQuery orchestration to RPC.
 
 | Handler | Current behavior |
 | --- | --- |

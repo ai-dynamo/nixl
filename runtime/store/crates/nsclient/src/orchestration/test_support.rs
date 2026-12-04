@@ -3,6 +3,7 @@
 
 //! Shared fixtures for the state-machine tests.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -20,10 +21,10 @@ use nixl_store_types::internal::{
 
 use super::{
     AcquireSeqGenerator, Admission, ConnectorPort, ConnectorReply, CopyOutcome, Effect,
-    EnqueueError, Event, ManagerPort, ManagerRequest, ManagerReservation, ManagerResponse,
-    OperationRef, OrchestrationConfig, Outcome, PeerMetadataCache, PendingCompletion, ResolvedPeer,
-    RouteError, Router, ShardMessage, SharedServices, StagingBuffer, StagingPool, StepContext,
-    TransferPlan, TransferPort, lock,
+    EnqueueError, Event, ManagerPort, ManagerReplyRoute, ManagerRequest, ManagerReservation,
+    ManagerResponse, OperationRef, OrchestrationConfig, Outcome, PeerMetadataCache,
+    PendingCompletion, ResolvedPeer, RouteError, Router, ShardMessage, SharedServices,
+    StagingBuffer, StagingPool, StepContext, TransferPlan, TransferPort, lock,
 };
 
 /// The session every test operation belongs to.
@@ -202,6 +203,12 @@ pub enum Sent {
 /// The RPC session that tests send Manager messages under.
 pub const MANAGER_SESSION: RpcSessionId = RpcSessionId::new(5);
 
+#[derive(Debug, Default)]
+struct RecordedReplies {
+    routes: HashMap<(RpcSessionId, RequestSeq), ManagerReplyRoute>,
+    inline: Option<ManagerResponse>,
+}
+
 /// All three output ports in one: every call becomes a [`Sent`] on a channel.
 ///
 /// It also keeps the RPC session of every Manager message, and can refuse
@@ -209,6 +216,7 @@ pub const MANAGER_SESSION: RpcSessionId = RpcSessionId::new(5);
 #[derive(Clone, Debug)]
 pub struct Recorder {
     sender: UnboundedSender<Sent>,
+    replies: Arc<Mutex<RecordedReplies>>,
     next_seq: Arc<AtomicU64>,
     reservation_exhausted: Arc<AtomicBool>,
     sessions: Arc<Mutex<Vec<RpcSessionId>>>,
@@ -226,6 +234,7 @@ impl Recorder {
         (
             Arc::new(Self {
                 sender,
+                replies: Arc::default(),
                 next_seq: Arc::new(AtomicU64::new(1)),
                 reservation_exhausted: Arc::new(AtomicBool::new(false)),
                 sessions: Arc::new(Mutex::new(Vec::new())),
@@ -256,6 +265,25 @@ impl Recorder {
     /// Makes the Manager port refuse every message with `error`, or accept again.
     pub fn refuse_manager_messages(&self, error: Option<EnqueueError>) {
         *lock(&self.refusal) = error;
+    }
+
+    /// Answers a recorded request through the route it supplied.
+    pub fn manager_response(
+        &self,
+        session: RpcSessionId,
+        request_seq: RequestSeq,
+        response: ManagerResponse,
+    ) {
+        let reply_to = lock(&self.replies)
+            .routes
+            .remove(&(session, request_seq))
+            .expect("an accepted Manager request");
+        reply_to.send(session, request_seq, response);
+    }
+
+    /// Queues a reply from inside the next accepted request's submission.
+    pub fn reply_to_next_request_inline(&self, response: ManagerResponse) {
+        lock(&self.replies).inline = Some(response);
     }
 
     /// Restarts request numbering when a test switches RPC sessions.
@@ -337,9 +365,27 @@ impl ManagerReservation for RecordingReservation {
         self.session
     }
 
-    fn request(&self, request: ManagerRequest) -> Result<RequestSeq, EnqueueError> {
-        self.recorder.accept(self.session)?;
-        let request_seq = RequestSeq::new(self.recorder.next_seq.fetch_add(1, Ordering::Relaxed));
+    fn request(
+        &self,
+        request: ManagerRequest,
+        reply_to: &ManagerReplyRoute,
+    ) -> Result<RequestSeq, EnqueueError> {
+        let (request_seq, inline) = {
+            let mut replies = lock(&self.recorder.replies);
+            self.recorder.accept(self.session)?;
+            let request_seq =
+                RequestSeq::new(self.recorder.next_seq.fetch_add(1, Ordering::Relaxed));
+            let inline = replies.inline.take();
+            if inline.is_none() {
+                replies
+                    .routes
+                    .insert((self.session, request_seq), reply_to.clone());
+            }
+            (request_seq, inline)
+        };
+        if let Some(response) = inline {
+            reply_to.send(self.session, request_seq, response);
+        }
         self.recorder.record(Sent::Manager(request));
         Ok(request_seq)
     }

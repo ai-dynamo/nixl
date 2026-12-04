@@ -21,10 +21,10 @@ use tokio::task::JoinHandle;
 use tracing::{Span, debug, debug_span, error, trace, warn};
 
 use super::{
-    ClearOperation, ConnectorReply, Effect, EnqueueError, Event, GetOperation, ManagerRequest,
-    ManagerReservation, ManagerResponse, OperationRef, OrchestrationConfig, Outcome,
-    OutputChannels, PutOperation, Router, ShardMessage, SharedServices, SizeQueryOperation,
-    StepContext,
+    ClearOperation, ConnectorReply, Effect, EnqueueError, Event, GetOperation, ManagerReplyRoute,
+    ManagerRequest, ManagerReservation, ManagerResponse, OperationRef, OrchestrationConfig,
+    Outcome, OutputChannels, PutOperation, Router, ShardMessage, SharedServices,
+    SizeQueryOperation, StepContext,
 };
 
 /// Test-only interception of the otherwise process-fatal capacity violation.
@@ -168,6 +168,7 @@ pub struct Shard {
     /// Operation expected to receive each Manager response, by the RPC
     /// session and sequence of its request.
     manager_requests: HashMap<(RpcSessionId, RequestSeq), (OperationRef, ResponseCheck)>,
+    manager_reply_route: ManagerReplyRoute,
     /// The effects of the step being handled. Every step pushes to this one
     /// buffer, and it is empty between steps.
     effects: Vec<Effect>,
@@ -189,6 +190,7 @@ impl Shard {
             index,
             operations: HashMap::new(),
             manager_requests: HashMap::new(),
+            manager_reply_route: router.manager_reply_route(index),
             effects: Vec::new(),
             env,
             router,
@@ -333,6 +335,14 @@ impl Shard {
         request_seq: RequestSeq,
         response: ManagerResponse,
     ) {
+        if session != self.env.manager_session() {
+            debug!(
+                rpc_session = session.get(),
+                request_seq = request_seq.get(),
+                "Manager response from a previous session; dropped"
+            );
+            return;
+        }
         // The answer to a request of a retired operation is expected.
         let Entry::Occupied(slot) = self.manager_requests.entry((session, request_seq)) else {
             debug!(
@@ -483,7 +493,7 @@ impl Shard {
         request: ManagerRequest,
     ) {
         let accepts = response_check(&request);
-        let request_seq = match reservation.request(request) {
+        let request_seq = match reservation.request(request, &self.manager_reply_route) {
             Ok(request_seq) => request_seq,
             Err(error) => {
                 self.handle_enqueue_error(session, operation, error);
@@ -495,8 +505,6 @@ impl Shard {
             request_seq = request_seq.get(),
             "Manager request sent"
         );
-        self.router
-            .expect_response(session, request_seq, self.index);
         // A retired operation takes no answer, so nothing is recorded for it.
         let Some(entry) = self.operations.get_mut(&operation) else {
             return;
@@ -764,6 +772,10 @@ mod tests {
             self.router.start(operation(id), shard, message).unwrap();
         }
 
+        fn reply(&self, session: RpcSessionId, seq: RequestSeq, response: ManagerResponse) {
+            self.shard.manager_reply_route.send(session, seq, response);
+        }
+
         fn send(&self, id: u64, event: Event) {
             self.router.send(operation(id), event).unwrap();
         }
@@ -830,16 +842,12 @@ mod tests {
             });
             // Reverse the response order to verify each step uses its own span.
             for seq in [RequestSeq::new(2), SEQ] {
-                harness
-                    .router
-                    .route_response(MANAGER_SESSION, seq, response.clone());
+                harness.reply(MANAGER_SESSION, seq, response.clone());
             }
             harness.pump();
 
             // A response already in the mailbox can outlive its operation.
-            harness
-                .router
-                .send_manager_response(0, MANAGER_SESSION, SEQ, response);
+            harness.reply(MANAGER_SESSION, SEQ, response);
             harness.pump();
         });
 
@@ -887,9 +895,7 @@ mod tests {
             harness.put(operation_id, b"first");
             harness.pump();
 
-            harness
-                .router
-                .route_response(MANAGER_SESSION, SEQ, metadata_answer());
+            harness.reply(MANAGER_SESSION, SEQ, metadata_answer());
             assert!(harness.pump().is_empty());
         });
 
@@ -955,11 +961,7 @@ mod tests {
                             if request.value_length() == SLOT_CAPACITY
                                 && request.request_kind() == kind
                     ));
-                    harness.router.route_response(
-                        MANAGER_SESSION,
-                        SEQ,
-                        placed_answer(remote_slot(length)),
-                    );
+                    harness.reply(MANAGER_SESSION, SEQ, placed_answer(remote_slot(length)));
                     assert!(published(&harness.pump()));
                     assert_eq!(harness.admission.active_operations(), 1);
                 }
@@ -1171,36 +1173,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_request_leaves_no_route_and_an_accepted_one_takes_an_early_answer() {
+    async fn a_reply_queued_during_submission_is_processed_after_the_request_is_recorded() {
         let mut harness = Harness::new(1);
         harness
             .recorder
-            .refuse_manager_messages(Some(EnqueueError::SessionMismatch));
-        harness.shard.send_manager_request(
-            MANAGER_SESSION,
-            operation(7),
-            harness.reservation(MANAGER_SESSION).as_ref(),
-            metadata_query(),
-        );
+            .reply_to_next_request_inline(ManagerResponse::StartPut(StartPutResponse::Rejected {
+                error: StartPutError::Internal,
+            }));
 
-        // The recorder numbers its first accepted request 1. The answer comes
-        // first, so it must wait: the refused request recorded no route.
         harness
-            .router
-            .route_response(MANAGER_SESSION, SEQ, metadata_answer());
-        assert!(harness.mailbox.try_recv().is_err());
+            .recorder
+            .refuse_manager_messages(Some(EnqueueError::SessionMismatch));
+        harness.put(1, b"k");
+        assert!(ended_as_lost(&harness.pump()));
+        assert!(harness.shard.manager_requests.is_empty());
 
         harness.recorder.refuse_manager_messages(None);
-        harness.shard.send_manager_request(
-            MANAGER_SESSION,
-            operation(7),
-            harness.reservation(MANAGER_SESSION).as_ref(),
-            metadata_query(),
+        harness.put(2, b"k");
+        let start = harness.mailbox.try_recv().unwrap();
+        harness.shard.handle(start);
+        assert!(
+            harness
+                .shard
+                .manager_requests
+                .contains_key(&(MANAGER_SESSION, SEQ))
         );
+
+        // The reply was already queued before request() returned. The shard
+        // now processes it using the correlation recorded by the start step.
         assert!(matches!(
-            harness.mailbox.try_recv(),
-            Ok(ShardMessage::ManagerResponse { request_seq, .. }) if request_seq == SEQ
+            harness.pump().as_slice(),
+            [
+                Sent::Manager(ManagerRequest::StartPut(_)),
+                Sent::Reply(op, ConnectorReply::Completed(Outcome::PutRejected(
+                    StartPutError::Internal
+                ))),
+            ] if *op == operation(2)
         ));
+        assert!(harness.shard.manager_requests.is_empty());
     }
 
     #[tokio::test]
@@ -1212,17 +1222,11 @@ mod tests {
         let new_session = RpcSessionId::new(MANAGER_SESSION.get() + 1);
         let old_session = harness.env.set_manager_session(new_session);
         harness.recorder.restart_request_sequence();
-        harness.router.keep_response_session(new_session);
         harness.put(2, b"k");
+        // An old reply can already be in the mailbox before the loss notice.
+        // Both operations use sequence 1.
+        harness.reply(MANAGER_SESSION, SEQ, placed_answer(remote_slot(10)));
         harness.router.manager_session_changed(old_session);
-        // Simulate an old response already forwarded to this mailbox. Both
-        // operations use sequence 1, but the old answer must not reach PUT 2.
-        harness.router.send_manager_response(
-            0,
-            MANAGER_SESSION,
-            SEQ,
-            placed_answer(remote_slot(10)),
-        );
 
         let sent = harness.pump();
         assert!(matches!(
@@ -1251,9 +1255,7 @@ mod tests {
         );
 
         // Old-session cleanup must leave the new session's request routable.
-        harness
-            .router
-            .route_response(new_session, SEQ, placed_answer(remote_slot(10)));
+        harness.reply(new_session, SEQ, placed_answer(remote_slot(10)));
         let sent = harness.pump();
         assert!(sent.iter().any(|sent| matches!(
             sent,
@@ -1366,31 +1368,22 @@ mod tests {
 
         // The wrong session, sequence and kind of answer are all dropped.
         let answer = placed_answer(remote_slot(10));
-        harness.router.send_manager_response(
-            0,
+        harness.reply(
             RpcSessionId::new(MANAGER_SESSION.get() + 1),
             SEQ,
             answer.clone(),
         );
         assert!(!published(&harness.pump()));
-        harness.router.send_manager_response(
-            0,
-            MANAGER_SESSION,
-            RequestSeq::new(99),
-            answer.clone(),
-        );
+        harness.reply(MANAGER_SESSION, RequestSeq::new(99), answer.clone());
         assert!(!published(&harness.pump()));
-        harness.router.send_manager_response(
-            0,
+        harness.reply(
             MANAGER_SESSION,
             RequestSeq::new(1),
             ManagerResponse::Commit(CommitResponse::Cancelled),
         );
         assert!(!published(&harness.pump()));
 
-        harness
-            .router
-            .send_manager_response(0, MANAGER_SESSION, RequestSeq::new(1), answer);
+        harness.reply(MANAGER_SESSION, SEQ, answer);
         assert!(published(&harness.pump()));
     }
 }

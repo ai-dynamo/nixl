@@ -22,8 +22,8 @@ use crate::orchestration::test_support::{
     remote_slot, seed_peer, staging_is_free, staging_pool,
 };
 use crate::orchestration::{
-    AcquireSeqGenerator, ConnectorReply, ManagerRequest, Outcome, PeerMetadataCache, ResolvedPeer,
-    TransferPlan,
+    AcquireSeqGenerator, ConnectorReply, ManagerRequest, ManagerResponse, Outcome,
+    PeerMetadataCache, ResolvedPeer, TransferPlan,
 };
 
 /// A backend whose transfers finish on the first poll.
@@ -78,13 +78,7 @@ impl TransferBackend for DisconnectingBackend {
 }
 
 /// Starts an orchestrator with one open session, and a cached remote peer.
-fn start() -> (Orchestrator, UnboundedReceiver<Sent>) {
-    let (orchestrator, receiver, _recorder) = start_recorded();
-    (orchestrator, receiver)
-}
-
-/// Like [`start`], and also returns the recorder that stands for all ports.
-fn start_recorded() -> (Orchestrator, UnboundedReceiver<Sent>, Arc<Recorder>) {
+fn start() -> (Orchestrator, UnboundedReceiver<Sent>, Arc<Recorder>) {
     start_with_backend(|| InstantBackend)
 }
 
@@ -139,12 +133,16 @@ fn get(orchestrator: &Orchestrator, id: u64) -> Result<(), SubmitError> {
 }
 
 /// Drives a GET up to the point where the connector holds the buffer.
-async fn get_until_published(orchestrator: &Orchestrator, receiver: &mut UnboundedReceiver<Sent>) {
+async fn get_until_published(
+    orchestrator: &Orchestrator,
+    recorder: &Recorder,
+    receiver: &mut UnboundedReceiver<Sent>,
+) {
     get(orchestrator, 1).unwrap();
     let Sent::Manager(ManagerRequest::StartGet(_)) = next(receiver).await else {
         panic!("a GET starts with a Manager request");
     };
-    orchestrator.manager_response(
+    recorder.manager_response(
         MANAGER_SESSION,
         RequestSeq::new(1),
         ManagerResponse::StartGet(StartGetResponse::Acquired {
@@ -170,7 +168,7 @@ async fn max_sessions_is_the_configured_limit() {
 
 #[tokio::test]
 async fn shutdown_finishes_when_nothing_is_live() {
-    let (orchestrator, _receiver) = start();
+    let (orchestrator, _receiver, _recorder) = start();
 
     tokio::time::timeout(Duration::from_secs(2), orchestrator.shutdown())
         .await
@@ -179,7 +177,7 @@ async fn shutdown_finishes_when_nothing_is_live() {
 
 #[tokio::test]
 async fn dropping_the_orchestrator_stops_its_shards() {
-    let (orchestrator, _receiver) = start();
+    let (orchestrator, _receiver, _recorder) = start();
     let router = Arc::clone(&orchestrator.router);
     drop(orchestrator);
 
@@ -195,7 +193,7 @@ async fn dropping_the_orchestrator_stops_its_shards() {
 
 #[tokio::test]
 async fn a_new_manager_session_ends_waiting_operations_and_is_used_from_then_on() {
-    let (orchestrator, mut receiver, recorder) = start_recorded();
+    let (orchestrator, mut receiver, recorder) = start();
     get(&orchestrator, 1).unwrap();
     assert!(matches!(
         next(&mut receiver).await,
@@ -219,7 +217,7 @@ async fn a_new_manager_session_ends_waiting_operations_and_is_used_from_then_on(
 
 #[tokio::test]
 async fn a_put_runs_end_to_end() {
-    let (orchestrator, mut receiver) = start();
+    let (orchestrator, mut receiver, recorder) = start();
     let request = PutIpcRequest::new(object_id(b"k"), 10, CopySpec::Auto);
     let id = IpcOperationId::new(1);
     orchestrator
@@ -237,7 +235,7 @@ async fn a_put_runs_end_to_end() {
     // Repeating the current session must not invalidate its operations.
     orchestrator.manager_session_changed(MANAGER_SESSION);
     let placed = placed_answer(remote_slot(10));
-    orchestrator.manager_response(MANAGER_SESSION, RequestSeq::new(1), placed);
+    recorder.manager_response(MANAGER_SESSION, RequestSeq::new(1), placed);
     assert!(matches!(
         next(&mut receiver).await,
         Sent::Reply(_, ConnectorReply::ToStore(_))
@@ -250,7 +248,7 @@ async fn a_put_runs_end_to_end() {
         Sent::Manager(ManagerRequest::Commit(_))
     ));
     let committed = ManagerResponse::Commit(CommitResponse::Committed { publish: None });
-    orchestrator.manager_response(MANAGER_SESSION, RequestSeq::new(2), committed);
+    recorder.manager_response(MANAGER_SESSION, RequestSeq::new(2), committed);
     assert!(matches!(
         next(&mut receiver).await,
         Sent::Reply(_, ConnectorReply::Completed(Outcome::Stored(_)))
@@ -259,7 +257,7 @@ async fn a_put_runs_end_to_end() {
 
 #[tokio::test]
 async fn session_close_cannot_overtake_an_operation_being_submitted() {
-    let (orchestrator, mut receiver) = start();
+    let (orchestrator, mut receiver, recorder) = start();
 
     std::thread::scope(|scope| {
         let closing = orchestrator
@@ -301,7 +299,7 @@ async fn session_close_cannot_overtake_an_operation_being_submitted() {
             other => panic!("unexpected orchestration output: {other:?}"),
         }
     }
-    orchestrator.manager_response(
+    recorder.manager_response(
         MANAGER_SESSION,
         RequestSeq::new(1),
         ManagerResponse::StartPut(StartPutResponse::Rejected {
@@ -315,7 +313,7 @@ async fn session_close_cannot_overtake_an_operation_being_submitted() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_put_survives_superseded_manager_session_notifications() {
-    let (orchestrator, mut receiver, recorder) = start_recorded();
+    let (orchestrator, mut receiver, recorder) = start();
     let current_session = RpcSessionId::new(7);
     orchestrator.manager_session_changed(RpcSessionId::new(6));
     orchestrator.manager_session_changed(current_session);
@@ -343,7 +341,7 @@ async fn a_put_survives_superseded_manager_session_notifications() {
     assert_eq!(recorder.manager_sessions(), vec![current_session]);
 
     let slot = remote_slot(10);
-    orchestrator.manager_response(current_session, RequestSeq::new(1), placed_answer(slot));
+    recorder.manager_response(current_session, RequestSeq::new(1), placed_answer(slot));
     let reply = next(&mut receiver).await;
     assert!(
         matches!(reply, Sent::Reply(_, ConnectorReply::ToStore(_))),
@@ -357,7 +355,7 @@ async fn a_put_survives_superseded_manager_session_notifications() {
         Sent::Manager(ManagerRequest::Commit(_))
     ));
     assert_eq!(recorder.manager_sessions(), vec![current_session; 2]);
-    orchestrator.manager_response(
+    recorder.manager_response(
         current_session,
         RequestSeq::new(2),
         ManagerResponse::Commit(CommitResponse::Committed { publish: None }),
@@ -374,7 +372,7 @@ async fn a_put_survives_superseded_manager_session_notifications() {
 
 #[tokio::test]
 async fn a_put_rejected_before_posting_releases_its_staging() {
-    let (orchestrator, mut receiver, _recorder) = start_with_backend(DisconnectingBackend::default);
+    let (orchestrator, mut receiver, recorder) = start_with_backend(DisconnectingBackend::default);
 
     for id in 1..=2 {
         let op = operation(id);
@@ -406,7 +404,7 @@ async fn a_put_rejected_before_posting_releases_its_staging() {
             10,
         );
         let request_seq = 2 * id - 1;
-        orchestrator.manager_response(
+        recorder.manager_response(
             MANAGER_SESSION,
             RequestSeq::new(request_seq),
             placed_answer(slot),
@@ -436,7 +434,7 @@ async fn a_put_rejected_before_posting_releases_its_staging() {
                     completed = true;
                 }
                 Sent::Manager(ManagerRequest::AbortPut(_)) => {
-                    orchestrator.manager_response(
+                    recorder.manager_response(
                         MANAGER_SESSION,
                         RequestSeq::new(request_seq + 1),
                         ManagerResponse::AbortPut(AbortPutResponse::Aborted),
@@ -471,8 +469,8 @@ async fn a_put_rejected_before_posting_releases_its_staging() {
 
 #[tokio::test]
 async fn shutdown_waits_for_the_live_operation_and_the_queued_completion() {
-    let (orchestrator, mut receiver, recorder) = start_recorded();
-    get_until_published(&orchestrator, &mut receiver).await;
+    let (orchestrator, mut receiver, recorder) = start();
+    get_until_published(&orchestrator, &recorder, &mut receiver).await;
     let router = Arc::clone(&orchestrator.router);
 
     let shutdown = tokio::spawn(orchestrator.shutdown());
@@ -499,8 +497,8 @@ async fn shutdown_waits_for_the_live_operation_and_the_queued_completion() {
 
 #[tokio::test]
 async fn exhausted_manager_credits_refuse_new_work_but_not_live_work() {
-    let (orchestrator, mut receiver, recorder) = start_recorded();
-    get_until_published(&orchestrator, &mut receiver).await;
+    let (orchestrator, mut receiver, recorder) = start();
+    get_until_published(&orchestrator, &recorder, &mut receiver).await;
 
     recorder.set_reservation_exhausted(true);
     assert_eq!(
@@ -523,7 +521,7 @@ async fn exhausted_manager_credits_refuse_new_work_but_not_live_work() {
 
 #[tokio::test]
 async fn an_invalid_request_is_refused_and_admits_nothing() {
-    let (orchestrator, _receiver) = start();
+    let (orchestrator, _receiver, _recorder) = start();
     let foreign = Namespace::try_new(b"other", LIMITS).unwrap();
     let key = nixl_store_types::api::Key::try_new(b"k", LIMITS).unwrap();
     let result = orchestrator.get(
@@ -545,7 +543,7 @@ async fn an_invalid_request_is_refused_and_admits_nothing() {
 
 #[tokio::test]
 async fn a_clear_and_a_size_query_run_end_to_end() {
-    let (orchestrator, mut receiver) = start();
+    let (orchestrator, mut receiver, recorder) = start();
     orchestrator
         .clear(SESSION, IpcOperationId::new(1), object_id(b"k"))
         .unwrap();
@@ -554,7 +552,7 @@ async fn a_clear_and_a_size_query_run_end_to_end() {
         Sent::Manager(ManagerRequest::Clear(_))
     ));
     let cleared = ManagerResponse::Clear(ClearResponse::Completed);
-    orchestrator.manager_response(MANAGER_SESSION, RequestSeq::new(1), cleared);
+    recorder.manager_response(MANAGER_SESSION, RequestSeq::new(1), cleared);
     assert!(matches!(
         next(&mut receiver).await,
         Sent::Reply(_, ConnectorReply::Completed(Outcome::Cleared))
@@ -568,7 +566,7 @@ async fn a_clear_and_a_size_query_run_end_to_end() {
         Sent::Manager(ManagerRequest::SizeQuery(_))
     ));
     let size = ManagerResponse::SizeQuery(SizeQueryResponse::Size { value_length: 7 });
-    orchestrator.manager_response(MANAGER_SESSION, RequestSeq::new(2), size);
+    recorder.manager_response(MANAGER_SESSION, RequestSeq::new(2), size);
     assert!(matches!(
         next(&mut receiver).await,
         Sent::Reply(_, ConnectorReply::Completed(Outcome::Size(7)))
@@ -589,7 +587,7 @@ async fn a_clear_and_a_size_query_run_end_to_end() {
 
 #[tokio::test]
 async fn an_unknown_or_closed_session_is_not_admitted() {
-    let (orchestrator, _receiver) = start();
+    let (orchestrator, _receiver, _recorder) = start();
     orchestrator.close_session(SESSION);
     assert_eq!(
         get(&orchestrator, 1),
@@ -599,7 +597,7 @@ async fn an_unknown_or_closed_session_is_not_admitted() {
 
 #[tokio::test]
 async fn rpc_capacity_exhaustion_refuses_a_new_put_or_get_and_admits_nothing() {
-    let (orchestrator, mut receiver, recorder) = start_recorded();
+    let (orchestrator, mut receiver, recorder) = start();
     recorder.set_reservation_exhausted(true);
     let put = orchestrator.put(
         SESSION,
@@ -678,7 +676,7 @@ async fn an_invalid_config_does_not_start() {
 
 #[tokio::test]
 async fn rpc_reservation_exhaustion_refuses_before_local_admission() {
-    let (orchestrator, mut sent, recorder) = start_recorded();
+    let (orchestrator, mut sent, recorder) = start();
     recorder.set_reservation_capacity(manager_credits(CompletionKind::Put) - 1);
     let error = orchestrator
         .put(
@@ -725,7 +723,7 @@ async fn local_admission_failure_returns_the_rpc_reservation() {
 
 #[tokio::test]
 async fn an_operation_keeps_its_reservation_until_retirement() {
-    let (orchestrator, mut sent, recorder) = start_recorded();
+    let (orchestrator, mut sent, recorder) = start();
     recorder.set_reservation_capacity(manager_credits(CompletionKind::Put));
     orchestrator
         .put(
@@ -756,7 +754,7 @@ async fn an_operation_keeps_its_reservation_until_retirement() {
     assert_eq!(error, SubmitError::NotAdmitted(AdmissionError::Busy));
     assert_eq!(orchestrator.admission.active_operations(), 1);
 
-    orchestrator.manager_response(
+    recorder.manager_response(
         MANAGER_SESSION,
         RequestSeq::new(1),
         placed_answer(remote_slot(10)),
@@ -774,7 +772,7 @@ async fn an_operation_keeps_its_reservation_until_retirement() {
         recorder.reserved_credits(),
         manager_credits(CompletionKind::Put)
     );
-    orchestrator.manager_response(
+    recorder.manager_response(
         MANAGER_SESSION,
         RequestSeq::new(2),
         ManagerResponse::Commit(CommitResponse::Committed { publish: None }),
@@ -790,7 +788,7 @@ async fn an_operation_keeps_its_reservation_until_retirement() {
 
 #[tokio::test]
 async fn duplicate_operation_routing_returns_only_the_failed_submissions_reservation() {
-    let (orchestrator, mut sent, recorder) = start_recorded();
+    let (orchestrator, mut sent, recorder) = start();
     let put = || {
         orchestrator.put(
             SESSION,
@@ -814,7 +812,7 @@ async fn duplicate_operation_routing_returns_only_the_failed_submissions_reserva
         recorder.reserved_credits(),
         manager_credits(CompletionKind::Put)
     );
-    orchestrator.manager_response(
+    recorder.manager_response(
         MANAGER_SESSION,
         RequestSeq::new(1),
         ManagerResponse::StartPut(StartPutResponse::Rejected {

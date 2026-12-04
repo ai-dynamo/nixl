@@ -12,7 +12,7 @@ use std::time::Duration;
 use nixl_store_types::api::{IdentifierLimits, MemoryType, Namespace};
 use nixl_store_types::internal::{
     ClearRequest, CompletionKind, GetIpcRequest, IpcOperationId, IpcSessionId, ObjectId,
-    PutIpcRequest, PutRequestKind, RequestSeq, RpcSessionId, SizeQueryRequest, TransferError,
+    PutIpcRequest, PutRequestKind, RpcSessionId, SizeQueryRequest, TransferError,
 };
 use thiserror::Error;
 use tokio::task::JoinSet;
@@ -20,10 +20,9 @@ use tracing::{debug, info, trace, warn};
 
 use super::{
     Admission, AdmissionError, ConnectorPort, CopyOutcome, EnqueueError, Event, InvalidConfig,
-    ManagerPort, ManagerReservation, ManagerResponse, OperationRef, OrchestrationConfig,
-    OutputChannels, RequestRefusal, RequestValidator, RouteError, Router, Shard, ShardEnv,
-    ShardMessage, SharedServices, TransferBackend, TransferEngine, manager_credits, read_lock,
-    write_lock,
+    ManagerPort, ManagerReservation, OperationRef, OrchestrationConfig, OutputChannels,
+    RequestRefusal, RequestValidator, RouteError, Router, Shard, ShardEnv, ShardMessage,
+    SharedServices, TransferBackend, TransferEngine, manager_credits, read_lock, write_lock,
 };
 
 /// Why an operation was not started.
@@ -117,11 +116,6 @@ impl Orchestrator {
     /// Switches to a new Manager RPC session and ends live operations that
     /// started under the session it replaces.
     pub fn manager_session_changed(&self, session: RpcSessionId) {
-        // The router drops the old session's routes before any request is sent
-        // under the new one, so no route of the new session is dropped. Each
-        // queued notification identifies only the session replaced here, even
-        // if another change happens before the shard processes it.
-        self.router.keep_response_session(session);
         let old_session = self.env.set_manager_session(session);
         if old_session != session {
             debug!(
@@ -293,20 +287,6 @@ impl Orchestrator {
     /// connector process is proven to have exited.
     pub fn copy_done(&self, operation: OperationRef, outcome: CopyOutcome) {
         let _ = self.router.send(operation, Event::CopyDone(outcome));
-    }
-
-    /// Delivers the Manager's answer to the request that got `request_seq`
-    /// under RPC `session`.
-    ///
-    /// Use it for every response the Manager layer receives, in any order. An
-    /// answer that arrives before its request is recorded is kept until it is.
-    pub fn manager_response(
-        &self,
-        session: RpcSessionId,
-        request_seq: RequestSeq,
-        response: ManagerResponse,
-    ) {
-        self.router.route_response(session, request_seq, response);
     }
 
     /// Stops the orchestration after every operation has ended.

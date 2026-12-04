@@ -21,7 +21,7 @@ use nixl_store_nsclient::orchestration::{
 use nixl_store_types::api::{IdentifierLimits, Key, Namespace};
 use nixl_store_types::internal::{
     AbortPutResponse, AcquireSeqNum, AllocationAuthority, ObjectId, PeerId, Placement, PoolEpoch,
-    RpcSessionId, SegmentId, SlotBufferRef, SlotGeneration, SlotId, SlotIndex, SlotRef,
+    RequestSeq, RpcSessionId, SegmentId, SlotBufferRef, SlotGeneration, SlotId, SlotIndex, SlotRef,
     StartGetRequest, StartGetResponse, StartPutError, StartPutRequest, StartPutResponse,
     WriteFailed, WriteFailureReason,
 };
@@ -36,11 +36,15 @@ struct Fixture {
     connection: ManagerConnection,
     stream: TcpStream,
     router: Arc<Router>,
-    mailbox: UnboundedReceiver<ShardMessage>,
+    mailboxes: Vec<UnboundedReceiver<ShardMessage>>,
 }
 
 impl Fixture {
     fn new(capacity: usize) -> Self {
+        Self::with_shards(capacity, NonZeroUsize::MIN)
+    }
+
+    fn with_shards(capacity: usize, shard_count: NonZeroUsize) -> Self {
         let peer = Manager::new();
         let mut config = peer.config();
         config.incoming_response_queue_capacity = capacity;
@@ -50,31 +54,34 @@ impl Fixture {
         let binding = connection.wait_registered().unwrap();
         assert_eq!(binding.peer_id, PeerId::new(11));
         assert_eq!(binding.session_id, SESSION);
-        let (router, mut mailboxes) = Router::new(NonZeroUsize::new(1).unwrap());
+        let (router, mailboxes) = Router::new(shard_count);
         connection.attach_router(router.clone()).unwrap();
         Self {
             peer,
             connection,
             stream,
             router,
-            mailbox: mailboxes.remove(0),
+            mailboxes,
         }
     }
 
-    fn response(&mut self) -> ManagerResponse {
+    fn response(&mut self, shard: usize, sequence: RequestSeq) -> ManagerResponse {
         let message = self.peer.runtime.block_on(async {
-            tokio::time::timeout(TEST_TIMEOUT, self.mailbox.recv())
+            tokio::time::timeout(TEST_TIMEOUT, self.mailboxes[shard].recv())
                 .await
                 .unwrap()
                 .unwrap()
         });
         let ShardMessage::ManagerResponse {
-            session, response, ..
+            session,
+            request_seq,
+            response,
         } = message
         else {
             panic!("expected business response");
         };
         assert_eq!(session, SESSION);
+        assert_eq!(request_seq, sequence);
         response
     }
 }
@@ -118,6 +125,15 @@ fn success(request: &wire::Message) -> wire::Message {
             code: wire::GenericResponseCode::Success as i32,
             reason: String::new(),
         }),
+    )
+}
+
+fn put_rejection(request: &wire::Message, error: StartPutError) -> wire::Message {
+    reply(
+        request,
+        wire::message::Payload::StartPutResponse(convert::start_put_response_to_wire(
+            StartPutResponse::Rejected { error },
+        )),
     )
 }
 
@@ -199,24 +215,21 @@ fn response_returns_credit_before_business_delivery_and_sequential_reuse() {
     let mut fixture = Fixture::new(1);
     let port = fixture.connection.client();
     let reservation = port.reserve_credits(SESSION, 1).unwrap();
+    let reply_to = fixture.router.manager_reply_route(0);
     assert_eq!(
         port.reserve_credits(SESSION, 1).unwrap_err(),
         EnqueueError::QueueFull
     );
     for _ in 0..2 {
-        let sequence = reservation.request(put()).unwrap();
-        fixture.router.expect_response(SESSION, sequence, 0);
+        let sequence = reservation.request(put(), &reply_to).unwrap();
         let request = receive(&mut fixture.stream);
         assert_eq!(request.sequence, sequence.get());
-        let response = convert::start_put_response_to_wire(StartPutResponse::Rejected {
-            error: StartPutError::Internal,
-        });
         send(
             &mut fixture.stream,
-            &reply(&request, wire::message::Payload::StartPutResponse(response)),
+            &put_rejection(&request, StartPutError::Internal),
         );
         assert!(matches!(
-            fixture.response(),
+            fixture.response(0, sequence),
             ManagerResponse::StartPut(StartPutResponse::Rejected {
                 error: StartPutError::Internal
             })
@@ -233,6 +246,50 @@ fn response_returns_credit_before_business_delivery_and_sequential_reuse() {
 }
 
 #[test]
+fn out_of_order_responses_reach_their_request_shards() {
+    let mut fixture = Fixture::with_shards(2, NonZeroUsize::new(2).unwrap());
+    let port = fixture.connection.client();
+    let first = port.reserve_credits(SESSION, 1).unwrap();
+    let second = port.reserve_credits(SESSION, 1).unwrap();
+    let first_sequence = first
+        .request(put(), &fixture.router.manager_reply_route(0))
+        .unwrap();
+    let second_sequence = second
+        .request(put(), &fixture.router.manager_reply_route(1))
+        .unwrap();
+    let first_request = receive(&mut fixture.stream);
+    let second_request = receive(&mut fixture.stream);
+    assert_eq!(first_request.sequence, first_sequence.get());
+    assert_eq!(second_request.sequence, second_sequence.get());
+
+    send(
+        &mut fixture.stream,
+        &put_rejection(&second_request, StartPutError::MutationContention),
+    );
+    assert!(matches!(
+        fixture.response(1, second_sequence),
+        ManagerResponse::StartPut(StartPutResponse::Rejected {
+            error: StartPutError::MutationContention
+        })
+    ));
+    assert!(fixture.mailboxes[0].is_empty());
+
+    send(
+        &mut fixture.stream,
+        &put_rejection(&first_request, StartPutError::KeyAlreadyBound),
+    );
+    assert!(matches!(
+        fixture.response(0, first_sequence),
+        ManagerResponse::StartPut(StartPutResponse::Rejected {
+            error: StartPutError::KeyAlreadyBound
+        })
+    ));
+    assert!(fixture.mailboxes[1].is_empty());
+    assert!(fixture.connection.failure().borrow().is_none());
+    fixture.connection.shutdown().unwrap();
+}
+
+#[test]
 fn late_placement_is_aborted_with_the_original_credit_and_mutation_sequence() {
     for placement in [
         Placement::Global { buffer: buffer() },
@@ -243,8 +300,9 @@ fn late_placement_is_aborted_with_the_original_credit_and_mutation_sequence() {
         let mut fixture = Fixture::new(1);
         let port = fixture.connection.client();
         let reservation = port.reserve_credits(SESSION, 1).unwrap();
-        let sequence = reservation.request(put()).unwrap();
-        fixture.router.expect_response(SESSION, sequence, 0);
+        let sequence = reservation
+            .request(put(), &fixture.router.manager_reply_route(0))
+            .unwrap();
         let request = receive(&mut fixture.stream);
         drop(reservation);
         assert_eq!(
@@ -285,7 +343,7 @@ fn late_placement_is_aborted_with_the_original_credit_and_mutation_sequence() {
         );
         drop(wait_credit(port.as_ref()));
         assert!(matches!(
-            fixture.mailbox.try_recv(),
+            fixture.mailboxes[0].try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         ));
         assert!(fixture.connection.failure().borrow().is_none());
@@ -298,14 +356,12 @@ fn late_acquisition_is_completed_and_holds_credit_until_acknowledged() {
     let mut fixture = Fixture::new(1);
     let port = fixture.connection.client();
     let reservation = port.reserve_credits(SESSION, 1).unwrap();
-    let sequence = reservation
-        .request(ManagerRequest::StartGet(StartGetRequest::new(
-            object(),
-            AcquireSeqNum::new(77),
-            64,
-        )))
+    reservation
+        .request(
+            ManagerRequest::StartGet(StartGetRequest::new(object(), AcquireSeqNum::new(77), 64)),
+            &fixture.router.manager_reply_route(0),
+        )
         .unwrap();
-    fixture.router.expect_response(SESSION, sequence, 0);
     let request = receive(&mut fixture.stream);
     drop(reservation);
     let response =
@@ -431,8 +487,8 @@ fn unsolicited_local_accepted_is_a_protocol_fault() {
     let mut fixture = Fixture::new(1);
     let port = fixture.connection.client();
     let reservation = port.reserve_credits(SESSION, 1).unwrap();
-    let sequence = reservation.request(put()).unwrap();
-    fixture.router.expect_response(SESSION, sequence, 0);
+    let reply_to = fixture.router.manager_reply_route(0);
+    reservation.request(put(), &reply_to).unwrap();
     let request = receive(&mut fixture.stream);
     let mut failure = fixture.connection.failure();
     send(&mut fixture.stream, &reply(&request, local_accepted()));
@@ -442,7 +498,7 @@ fn unsolicited_local_accepted_is_a_protocol_fault() {
         Some("Manager accepted a Local proposal that was never sent")
     );
     assert_eq!(
-        reservation.request(put()).unwrap_err(),
+        reservation.request(put(), &reply_to).unwrap_err(),
         EnqueueError::Unavailable
     );
     expect_closed(&mut fixture.stream);
@@ -454,8 +510,9 @@ fn late_local_accepted_is_a_protocol_fault() {
     let mut fixture = Fixture::new(1);
     let port = fixture.connection.client();
     let reservation = port.reserve_credits(SESSION, 1).unwrap();
-    let sequence = reservation.request(put()).unwrap();
-    fixture.router.expect_response(SESSION, sequence, 0);
+    reservation
+        .request(put(), &fixture.router.manager_reply_route(0))
+        .unwrap();
     let request = receive(&mut fixture.stream);
     drop(reservation);
     let mut failure = fixture.connection.failure();
@@ -475,7 +532,8 @@ fn generic_error_stops_the_adapter_without_claiming_no_business_effects() {
     let mut fixture = Fixture::new(1);
     let port = fixture.connection.client();
     let reservation = port.reserve_credits(SESSION, 1).unwrap();
-    reservation.request(put()).unwrap();
+    let reply_to = fixture.router.manager_reply_route(0);
+    reservation.request(put(), &reply_to).unwrap();
     let request = receive(&mut fixture.stream);
     let mut failure = fixture.connection.failure();
     send(
@@ -495,7 +553,7 @@ fn generic_error_stops_the_adapter_without_claiming_no_business_effects() {
             .unwrap();
     });
     assert_eq!(
-        reservation.request(put()).unwrap_err(),
+        reservation.request(put(), &reply_to).unwrap_err(),
         EnqueueError::Unavailable
     );
     expect_closed(&mut fixture.stream);

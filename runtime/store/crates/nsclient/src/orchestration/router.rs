@@ -19,7 +19,6 @@ use nixl_store_types::internal::{
 };
 use thiserror::Error;
 use tokio::sync::mpsc;
-use tracing::debug;
 
 use super::{
     CompletionCredit, Event, ManagerReservation, ManagerResponse, OperationPermit, OperationRef,
@@ -118,32 +117,19 @@ pub enum RouteError {
     ShardStopped,
 }
 
-/// What the router knows about one Manager request.
-#[derive(Debug)]
-enum ResponseRoute {
-    /// The shard with this index sent the request. No answer yet.
-    Waiting(usize),
-    /// The answer came before the shard recorded the request.
-    Early(ManagerResponse),
-}
+/// Delivers replies to the shard that submitted the Manager request.
+#[derive(Clone, Debug)]
+pub struct ManagerReplyRoute(mpsc::UnboundedSender<ShardMessage>);
 
-/// The response routes of the current RPC session.
-#[derive(Debug, Default)]
-struct Responses {
-    /// The current RPC session, once the first session change named it. Until
-    /// then only the starting session exists.
-    session: Option<RpcSessionId>,
-    /// The shard that sent each outstanding Manager request, or the answer
-    /// that came before the shard recorded it. A response names only its RPC
-    /// session and request sequence.
-    routes: HashMap<(RpcSessionId, RequestSeq), ResponseRoute>,
-}
-
-impl Responses {
-    /// Whether `session` is older than the current one, so its requests
-    /// have no answer to wait for.
-    fn is_stale(&self, session: RpcSessionId) -> bool {
-        self.session.is_some_and(|current| current != session)
+impl ManagerReplyRoute {
+    /// Queues a response for the matching request in the originating shard.
+    pub fn send(&self, session: RpcSessionId, request_seq: RequestSeq, response: ManagerResponse) {
+        // A closed mailbox means the shard has stopped.
+        let _ = self.0.send(ShardMessage::ManagerResponse {
+            session,
+            request_seq,
+            response,
+        });
     }
 }
 
@@ -153,8 +139,6 @@ pub struct Router {
     shards: Vec<mpsc::UnboundedSender<ShardMessage>>,
     /// The shard of each live operation.
     directory: Mutex<HashMap<OperationRef, usize>>,
-    /// The response routes, under one lock with the session they belong to.
-    responses: Mutex<Responses>,
 }
 
 impl Router {
@@ -170,7 +154,6 @@ impl Router {
         let router = Self {
             shards: senders,
             directory: Mutex::new(HashMap::new()),
-            responses: Mutex::new(Responses::default()),
         };
         (Arc::new(router), receivers)
     }
@@ -224,91 +207,9 @@ impl Router {
             })
     }
 
-    /// Sends a Manager answer to `shard`, which knows the operation that waits
-    /// for it.
-    pub fn send_manager_response(
-        &self,
-        shard: usize,
-        session: RpcSessionId,
-        request_seq: RequestSeq,
-        response: ManagerResponse,
-    ) {
-        // A closed mailbox means the shards have stopped.
-        let _ = self.shards[shard].send(ShardMessage::ManagerResponse {
-            session,
-            request_seq,
-            response,
-        });
-    }
-
-    /// Records that shard `shard` sent request `request_seq` of RPC `session`.
-    ///
-    /// A response that arrived earlier is delivered to the shard now. Whichever
-    /// of the two comes second completes the route and removes the entry. A
-    /// request of an older session is not recorded, since its answer is dropped.
-    pub fn expect_response(&self, session: RpcSessionId, request_seq: RequestSeq, shard: usize) {
-        let mut responses = lock(&self.responses);
-        if responses.is_stale(session) {
-            return;
-        }
-        match responses.routes.entry((session, request_seq)) {
-            Entry::Occupied(route) if matches!(route.get(), ResponseRoute::Early(_)) => {
-                if let ResponseRoute::Early(response) = route.remove() {
-                    self.send_manager_response(shard, session, request_seq, response);
-                }
-            }
-            route => {
-                route.insert_entry(ResponseRoute::Waiting(shard));
-            }
-        }
-    }
-
-    /// Removes a completed exchange whose reservation owner has retired.
-    /// Unlike route_response, this never retains an unmatched early answer.
-    pub fn forget_response(&self, session: RpcSessionId, request_seq: RequestSeq) {
-        lock(&self.responses).routes.remove(&(session, request_seq));
-    }
-
-    /// Delivers a Manager response to the shard that sent its request.
-    ///
-    /// If no shard has recorded the request yet, the response is kept until it
-    /// does. A response of an older session is dropped: its operation ends
-    /// with the session change.
-    pub fn route_response(
-        &self,
-        session: RpcSessionId,
-        request_seq: RequestSeq,
-        response: ManagerResponse,
-    ) {
-        let mut responses = lock(&self.responses);
-        if responses.is_stale(session) {
-            debug!(
-                rpc_session = session.get(),
-                request_seq = request_seq.get(),
-                "response of an old RPC session; dropped"
-            );
-            return;
-        }
-        match responses.routes.entry((session, request_seq)) {
-            Entry::Occupied(route) if matches!(route.get(), ResponseRoute::Waiting(_)) => {
-                if let ResponseRoute::Waiting(shard) = route.remove() {
-                    self.send_manager_response(shard, session, request_seq, response);
-                }
-            }
-            route => {
-                route.insert_entry(ResponseRoute::Early(response));
-            }
-        }
-    }
-
-    /// Makes `session` the current RPC session: drops the routes of every
-    /// other session, and from now on their answers and requests too.
-    pub fn keep_response_session(&self, session: RpcSessionId) {
-        let mut responses = lock(&self.responses);
-        responses.session = Some(session);
-        responses
-            .routes
-            .retain(|(entry_session, _), _| *entry_session == session);
+    /// Returns the mailbox route for replies to requests submitted by `shard`.
+    pub fn manager_reply_route(&self, shard: usize) -> ManagerReplyRoute {
+        ManagerReplyRoute(self.shards[shard].clone())
     }
 
     /// Tells every shard that IPC session `session` ended.
@@ -341,14 +242,8 @@ impl Router {
 
 #[cfg(test)]
 mod tests {
-    use nixl_store_types::internal::{StableMetadataQueryResponse, StableMetadataQueryRpcError};
-
     use super::*;
-    use crate::orchestration::test_support::{
-        MANAGER_SESSION, SESSION, Services, object_id, operation, start_put,
-    };
-
-    const SEQ: RequestSeq = RequestSeq::new(1);
+    use crate::orchestration::test_support::{SESSION, Services, object_id, operation, start_put};
 
     fn router(shards: usize) -> (Arc<Router>, Vec<mpsc::UnboundedReceiver<ShardMessage>>) {
         Router::new(NonZeroUsize::new(shards).unwrap())
@@ -476,58 +371,5 @@ mod tests {
                     if ended == old_session
             ));
         }
-    }
-
-    /// An answer to a metadata query.
-    fn metadata_answer() -> ManagerResponse {
-        ManagerResponse::StableMetadataQuery(StableMetadataQueryResponse::Rejected {
-            error: StableMetadataQueryRpcError::Internal,
-        })
-    }
-
-    /// Returns the number of Manager responses that wait in `receiver`.
-    fn queued_responses(receiver: &mut mpsc::UnboundedReceiver<ShardMessage>) -> usize {
-        std::iter::from_fn(|| receiver.try_recv().ok())
-            .filter(|message| matches!(message, ShardMessage::ManagerResponse { .. }))
-            .count()
-    }
-
-    #[test]
-    fn an_answer_after_the_request_goes_to_the_shard_that_sent_it() {
-        let (router, mut receivers) = router(2);
-        router.expect_response(MANAGER_SESSION, SEQ, 1);
-        router.route_response(MANAGER_SESSION, SEQ, metadata_answer());
-        assert_eq!(queued_responses(&mut receivers[0]), 0);
-        assert_eq!(queued_responses(&mut receivers[1]), 1);
-        assert!(lock(&router.responses).routes.is_empty());
-    }
-
-    #[test]
-    fn an_answer_before_the_request_is_kept_until_the_shard_records_it() {
-        let (router, mut receivers) = router(2);
-        router.route_response(MANAGER_SESSION, SEQ, metadata_answer());
-        assert_eq!(queued_responses(&mut receivers[1]), 0);
-
-        router.expect_response(MANAGER_SESSION, SEQ, 1);
-        assert_eq!(queued_responses(&mut receivers[1]), 1);
-        assert!(lock(&router.responses).routes.is_empty());
-    }
-
-    #[test]
-    fn a_new_session_drops_the_routes_of_the_old_ones() {
-        let (router, mut receivers) = router(1);
-        router.expect_response(MANAGER_SESSION, SEQ, 0);
-        router.route_response(MANAGER_SESSION, RequestSeq::new(2), metadata_answer());
-        let current = RpcSessionId::new(MANAGER_SESSION.get() + 1);
-        router.expect_response(current, SEQ, 0);
-        router.keep_response_session(current);
-        assert_eq!(lock(&router.responses).routes.len(), 1);
-
-        // Late requests and answers of the old session leave nothing behind.
-        router.expect_response(MANAGER_SESSION, RequestSeq::new(3), 0);
-        router.route_response(MANAGER_SESSION, RequestSeq::new(4), metadata_answer());
-        router.route_response(MANAGER_SESSION, SEQ, metadata_answer());
-        assert_eq!(lock(&router.responses).routes.len(), 1);
-        assert_eq!(queued_responses(&mut receivers[0]), 0);
     }
 }

@@ -21,7 +21,7 @@ use nixl_store_types::internal::{
 };
 use thiserror::Error;
 
-use super::{CompletionCredit, OperationRef, Outcome, ResolvedPeer};
+use super::{CompletionCredit, ManagerReplyRoute, OperationRef, Outcome, ResolvedPeer};
 
 /// A message from the core to the connector that owns an operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -165,9 +165,14 @@ pub trait ManagerReservation: std::fmt::Debug + Send + Sync + 'static {
     }
 
     /// Submits using one reserved credit, returning the request sequence.
-    /// The answer may reach the router before this method returns. Credits
-    /// return to this reservation before the business response is delivered.
-    fn request(&self, request: ManagerRequest) -> Result<RequestSeq, EnqueueError>;
+    /// The answer may enter `reply_to`'s mailbox before this method returns.
+    /// The originating shard finishes recording the request before reading its
+    /// mailbox again. Credits return to this reservation before delivery.
+    fn request(
+        &self,
+        request: ManagerRequest,
+        reply_to: &ManagerReplyRoute,
+    ) -> Result<RequestSeq, EnqueueError>;
 
     /// Sends a failure report. The adapter consumes its acknowledgement and
     /// retains the credit until then, including after operation retirement.

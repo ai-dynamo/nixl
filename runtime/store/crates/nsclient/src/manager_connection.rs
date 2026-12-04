@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Business adapter for the Manager connection. Operations reserve reusable RPC
-//! credits before admission. Responses return credit before reaching the router.
+//! credits before admission. Responses return credit before reaching the shard.
 //! TODO: Recovery is deliberately disabled: losing a registered connection stops
 //! this adapter. Restart the deployment; do not re-register its live memory pools.
 
@@ -20,8 +20,8 @@ use prost::Message as _;
 use tokio::sync::watch;
 
 use crate::orchestration::{
-    CompletionCredit, EnqueueError, ManagerPort, ManagerRequest, ManagerReservation,
-    ManagerResponse, PendingCompletion, Router,
+    CompletionCredit, EnqueueError, ManagerPort, ManagerReplyRoute, ManagerRequest,
+    ManagerReservation, ManagerResponse, PendingCompletion, Router,
 };
 use crate::rpc::{self, RequestCredit, Rpc, RpcClient, RpcConfig, RpcError};
 
@@ -41,7 +41,7 @@ pub enum ManagerConnectionError {
     Rpc(#[from] rpc::RpcLifecycleError),
     #[error("Manager adapter stopped: {0}")]
     Stopped(String),
-    #[error("Manager response router is already attached")]
+    #[error("Manager session router is already attached")]
     RouterAlreadyAttached,
 }
 
@@ -70,6 +70,7 @@ enum PendingKind {
 #[derive(Debug)]
 struct Pending {
     owner: Weak<Credits>,
+    reply_to: Option<ManagerReplyRoute>,
     kind: PendingKind,
 }
 
@@ -167,9 +168,10 @@ impl Shared {
         credits: &Arc<Credits>,
         payload: wire::message::Payload,
         kind: PendingKind,
+        reply_to: Option<&ManagerReplyRoute>,
     ) -> Result<RequestSeq, EnqueueError> {
-        // The inbound handler takes this same lock after RPC validation. It cannot
-        // see a reply before its reservation owner and context are recorded.
+        // The inbound handler takes this same lock after RPC validation. Record
+        // the reply route and credit owner before it can look up the request.
         let mut state = self.lock();
         Self::check(&state, session)?;
         if state.router.is_none() {
@@ -187,6 +189,7 @@ impl Shared {
                     (session, sequence),
                     Pending {
                         owner: Arc::downgrade(credits),
+                        reply_to: reply_to.cloned(),
                         kind,
                     },
                 );
@@ -245,6 +248,7 @@ impl Shared {
                     (session, sequence),
                     Pending {
                         owner: Weak::new(),
+                        reply_to: None,
                         kind,
                     },
                 );
@@ -353,7 +357,11 @@ impl ManagerReservation for Reservation {
         Ok(())
     }
 
-    fn request(&self, request: ManagerRequest) -> Result<RequestSeq, EnqueueError> {
+    fn request(
+        &self,
+        request: ManagerRequest,
+        reply_to: &ManagerReplyRoute,
+    ) -> Result<RequestSeq, EnqueueError> {
         use wire::message::Payload as P;
         let (payload, kind) = match request {
             ManagerRequest::StartPut(request) => (
@@ -392,7 +400,7 @@ impl ManagerReservation for Reservation {
             ),
         };
         self.shared
-            .submit(self.session, &self.credits, payload, kind)
+            .submit(self.session, &self.credits, payload, kind, Some(reply_to))
     }
 
     fn write_failed(&self, failure: WriteFailed) -> Result<(), EnqueueError> {
@@ -402,6 +410,7 @@ impl ManagerReservation for Reservation {
                 &self.credits,
                 wire::message::Payload::WriteFailed(convert::write_failed_to_wire(&failure)),
                 PendingKind::WriteFailed,
+                None,
             )
             .map(|_| ())
     }
@@ -414,6 +423,7 @@ impl ManagerReservation for Reservation {
                 &self.credits,
                 wire::message::Payload::Completion(convert::completion_notif_to_wire(&[record])),
                 PendingKind::Completion { _credit: credit },
+                None,
             )
             .map(|_| ())
     }
@@ -450,9 +460,10 @@ impl ManagerPort for Port {
     }
 }
 
-/// The initial business connection. Attach the orchestrator's existing Router
-/// before admitting operations. Keep this connection alive until operation and
-/// cleanup obligations have drained; stop NIXL and deregister memory afterward.
+/// The initial business connection. Attach the orchestrator's Router before
+/// admitting operations so it can notify shards of a lost session. Keep this
+/// connection alive until operations and cleanup have drained, then stop NIXL
+/// and deregister memory.
 #[derive(Debug)]
 pub struct ManagerConnection {
     rpc: Rpc,
@@ -644,15 +655,12 @@ fn receive_response(shared: &Shared, response: rpc::IncomingResponse) {
     };
     let session = credit.session_id();
     let sequence = RequestSeq::new(response.message.sequence);
-    let (pending, router) = {
+    let pending = {
         let mut state = shared.lock();
         if state.stopping || state.failure.is_some() {
             return;
         }
-        (
-            state.pending.remove(&(session, sequence)),
-            state.router.clone(),
-        )
+        state.pending.remove(&(session, sequence))
     };
     let Some(pending) = pending else {
         shared.fail("received a response with no adapter request context");
@@ -739,23 +747,17 @@ fn receive_response(shared: &Shared, response: rpc::IncomingResponse) {
             .push(credit);
         // Only the business owner should retain idle quota after delivery.
         drop(owner);
-        if let Some(router) = router {
+        if let Some(reply_to) = pending.reply_to {
             tracing::trace!(
                 rpc_session = session.get(),
                 request_seq = sequence.get(),
                 "Manager response routed"
             );
-            router.route_response(session, sequence, response);
+            reply_to.send(session, sequence, response);
         } else {
-            shared.fail("received business response without an attached router");
+            shared.fail("received a business response for a request without a reply route");
         }
         return;
-    }
-    // Shard dispatch retains the reservation until expect_response has run, so
-    // no future route can appear after its owner has retired. Remove the route
-    // without storing a completed early answer that nobody will consume.
-    if let Some(router) = router {
-        router.forget_response(session, sequence);
     }
     // The operation owner disappeared. Keep its returned credit and request
     // context long enough to release any resources created by the late reply.

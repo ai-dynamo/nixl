@@ -59,7 +59,7 @@ pub use ports::{
     manager_credits,
 };
 pub use put::PutOperation;
-pub use router::{RouteError, Router, ShardMessage};
+pub use router::{ManagerReplyRoute, RouteError, Router, ShardMessage};
 pub use shard::{Shard, ShardEnv};
 pub use size_query::SizeQueryOperation;
 pub use staging::{StagingBuffer, StagingError, StagingPool};

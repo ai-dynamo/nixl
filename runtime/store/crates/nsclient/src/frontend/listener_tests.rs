@@ -525,6 +525,7 @@ async fn clean_shutdown_releases_the_orchestrator() {
         orchestrator,
         replies,
         manager: _manager,
+        ..
     } = NsClient::start();
     let (_dir, path) = socket_path();
     let memfd = SealedMemfd::create(c"staging", STAGING.length()).unwrap();
@@ -729,6 +730,7 @@ async fn shut_down_stops_the_listener_then_the_orchestrator() {
         orchestrator,
         replies,
         manager: _manager,
+        ..
     } = NsClient::start();
     let (_dir, path) = socket_path();
     let memfd = SealedMemfd::create(c"staging", STAGING.length()).unwrap();
@@ -791,6 +793,7 @@ async fn shut_down_reports_an_operation_that_outlives_the_grace() {
         orchestrator,
         replies,
         mut manager,
+        ..
     } = NsClient::start();
     let (_dir, path) = socket_path();
     let listener = IpcListener::bind(
