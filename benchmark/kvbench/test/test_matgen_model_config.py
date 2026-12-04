@@ -1,0 +1,61 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import pytest
+
+from . import inference_workload_matgen as matgen
+
+
+def test_head_dim_defaults_to_hidden_size_over_heads():
+    model = matgen.ModelConfig(
+        hidden_size=8192, num_layers=80, num_heads=64, num_kv_heads=8
+    )
+    assert model.head_dim == 128
+    assert model.bytes_per_token() == 2 * 128 * 8 * 80 * 2
+
+
+def test_explicit_head_dim_sizes_the_kv_cache():
+    # Qwen3-30B-A3B: hidden 2048, 32 query heads, 4 KV heads, head_dim 128.
+    model = matgen.ModelConfig(
+        hidden_size=2048, num_layers=48, num_heads=32, num_kv_heads=4, head_dim=128
+    )
+    assert model.head_dim == 128
+    assert model.bytes_per_token() == 2 * 128 * 4 * 48 * 2
+
+
+def test_explicit_head_dim_without_gqa():
+    model = matgen.ModelConfig(
+        hidden_size=2048, num_layers=2, num_heads=8, head_dim=128, dtype_size=1
+    )
+    assert model.bytes_per_token() == 2 * 128 * 8 * 2 * 1
+
+
+@pytest.mark.parametrize(
+    "name, bytes_per_token",
+    [
+        ("llama-8b", 2 * 128 * 8 * 32 * 2),
+        ("llama-70b", 2 * 128 * 8 * 80 * 2),
+        ("llama-405b", 2 * 128 * 8 * 126 * 2),
+        ("qwen3-30B", 2 * 128 * 4 * 48 * 2),
+        ("deepseek-r1-distill-llama-70b", 2 * 128 * 8 * 80 * 2),
+    ],
+)
+def test_predefined_model_kv_bytes(name, bytes_per_token):
+    assert matgen.PREDEFINED_MODELS[name].bytes_per_token() == bytes_per_token
+
+
+def test_qwen3_30b_preset_matches_its_config():
+    model = matgen.PREDEFINED_MODELS["qwen3-30B"]
+    assert (model.hidden_size, model.head_dim) == (2048, 128)
