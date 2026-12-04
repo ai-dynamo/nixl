@@ -116,6 +116,7 @@ pub(super) struct Shared {
     state: Mutex<State>,
     request_ready: Vec<Condvar>,
     response_ready: Condvar,
+    response_notify: Notify,
 }
 
 struct RemovedConnection {
@@ -161,6 +162,7 @@ impl Shared {
             }),
             request_ready,
             response_ready: Condvar::new(),
+            response_notify: Notify::new(),
         }
     }
 
@@ -677,6 +679,11 @@ impl Shared {
         Ok(())
     }
 
+    /// Returns a notification future that wakes when a response arrives or the queue closes.
+    pub fn response_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.response_notify.notified()
+    }
+
     pub fn receive_response(&self, blocking: bool) -> Result<IncomingResponse, TryRecvError> {
         let mut state = self.lock();
         loop {
@@ -801,6 +808,9 @@ impl Shared {
             1 => self.response_ready.notify_one(),
             waiters if waiters <= responses => self.response_ready.notify_all(),
             _ => (0..responses).for_each(|_| self.response_ready.notify_one()),
+        }
+        if responses != 0 {
+            self.response_notify.notify_waiters();
         }
         result
     }
@@ -1106,6 +1116,7 @@ impl Shared {
             ready.notify_all();
         }
         self.response_ready.notify_all();
+        self.response_notify.notify_waiters();
     }
 }
 
@@ -1232,5 +1243,64 @@ mod tests {
         }
         let sequences = result.expect("each response reaches a waiting consumer");
         (sequences, receiver.try_iter().collect())
+    }
+
+    #[test]
+    fn async_response_recv_wakes_and_drains_on_close() {
+        let address = "127.0.0.1:0".parse().unwrap();
+        let shared = Arc::new(Shared::new(RpcConfig::new(address)));
+        let (id, _) = shared.add_connection(address).unwrap();
+        let peer = PeerId::new(12);
+        {
+            let mut state = shared.lock();
+            let connection = Shared::connection_mut(&mut state.connections, id).unwrap();
+            connection.peer_id = Some(peer);
+            connection.limits.max_in_flight_requests = 2;
+            state.peers.insert(peer, id.session_id);
+        }
+        let kind = RequestKind::InstallReadFence;
+        let credits = shared.reserve_credits(peer, id.session_id, 2).unwrap();
+        let mut batch = Vec::new();
+        {
+            let mut state = shared.lock();
+            let connection = Shared::connection_mut(&mut state.connections, id).unwrap();
+            for (sequence, credit) in (1..).zip(credits) {
+                connection
+                    .in_flight_requests
+                    .insert(sequence, SentRequest { kind, credit });
+                batch.push((
+                    wire::Message {
+                        session_id: id.session_id.get(),
+                        sequence,
+                        payload: Some(wire::message::Payload::ReadFenceInstalled(
+                            wire::ReadFenceInstalled::default(),
+                        )),
+                    },
+                    MessageKind::Response(kind),
+                ));
+            }
+        }
+        let mut second = batch.split_off(1);
+        let queue = super::super::ResponseQueue {
+            shared: Arc::clone(&shared),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut recv = Box::pin(queue.recv());
+            tokio::select! {
+                _ = &mut recv => panic!("recv returned before enqueue"),
+                _ = tokio::task::yield_now() => {}
+            }
+            shared.enqueue_incoming(id, &mut batch).unwrap();
+            assert_eq!(recv.await.unwrap().message.sequence, 1);
+
+            shared.enqueue_incoming(id, &mut second).unwrap();
+            shared.close();
+            assert_eq!(queue.recv().await.unwrap().message.sequence, 2);
+            assert!(queue.recv().await.is_none());
+        });
     }
 }

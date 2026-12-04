@@ -319,6 +319,18 @@ impl ResponseQueue {
     pub fn blocking_recv(&self) -> Option<IncomingResponse> {
         self.shared.receive_response(true).ok()
     }
+
+    /// Waits asynchronously for a response; after shutdown, drains completed replies before None.
+    pub async fn recv(&self) -> Option<IncomingResponse> {
+        loop {
+            let notified = self.shared.response_notified();
+            match self.try_recv() {
+                Ok(response) => return Some(response),
+                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Empty) => notified.await,
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
