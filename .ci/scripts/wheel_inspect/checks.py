@@ -10,7 +10,7 @@ import zipfile
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 from wheel_inspect import manifest as manifest_mod
 from wheel_inspect.buildinfo import BuildInfoBlock, WheelFacts, wheel_facts
@@ -45,6 +45,7 @@ CHECK_NAMES = {
 }
 SPCX_MODULES = ("libuct_ib_mlx5_ext.so.0.0.0", "libuct_ib_mlx5_gdp.so.0.0.0")
 INFINIA_PLUGIN = "libplugin_INFINIA.so"
+ARCH_ONLY_NIXL_PLUGINS = {"libplugin_TCPXO.so": ("x86_64",)}
 BIG_DELTA_BYTES = 1_000_000
 
 _UCX_MODULE = re.compile(r"^nixl_cu\d+\.libs/ucx/([^/]+\.so\.0\.0\.0)$")
@@ -691,11 +692,17 @@ def check_files(cand: Side, ref: Side) -> Finding:
 
 
 def _plugin_check(
-    id_: int, cand: Side, ref: Side, pattern: re.Pattern[str], what: str
+    id_: int,
+    cand: Side,
+    ref: Side,
+    pattern: re.Pattern[str],
+    what: str,
+    arch_only: Optional[Mapping[str, tuple[str, ...]]] = None,
 ) -> Finding:
     universe = cand.binary_cells
     sets = _module_sets(cand, pattern)
     ref_sets = _module_sets(ref, pattern)
+    arch_only = arch_only or {}
     by_variant: dict[str, list[Cell]] = defaultdict(list)
     for cell in universe:
         by_variant[cell.cuda].append(cell)
@@ -707,21 +714,24 @@ def _plugin_check(
         union = set().union(*(set(sets[c]) for c in cells))
         per_variant_count[cuda] = len(union)
         for module in sorted(union):
-            absent = [c for c in cells if module not in sets[c]]
-            if absent:
-                inconsistent.append(
-                    {
-                        "cuda": cuda,
-                        "module": module,
-                        "missing_in": fold_scope(absent, universe),
-                    }
-                )
+            arches = arch_only.get(module)
+            expected = [c for c in cells if arches is None or c.arch in arches]
+            absent = [c for c in expected if module not in sets[c]]
+            unexpected = [c for c in cells if c not in expected and module in sets[c]]
+            if absent or unexpected:
+                row = {"cuda": cuda, "module": module}
+                if absent:
+                    row["missing_in"] = fold_scope(absent, universe)
+                if unexpected:
+                    row["unexpected_in"] = fold_scope(unexpected, universe)
+                inconsistent.append(row)
     cand_modules = sorted(
         set().union(*(set(s) for s in sets.values())) if sets else set()
     )
     ref_modules = (
         set().union(*(set(s) for s in ref_sets.values())) if ref_sets else set()
     )
+    arch_exceptions = {m: list(arch_only[m]) for m in cand_modules if m in arch_only}
     added = [
         {
             "module": m,
@@ -740,7 +750,7 @@ def _plugin_check(
         for m in sorted(ref_modules)
         if m not in set(cand_modules)
     ]
-    details = {
+    details: dict[str, Any] = {
         "present": _presence(sets, universe, cand_modules),
         "per_variant_count": per_variant_count,
         "inconsistent": inconsistent,
@@ -759,28 +769,34 @@ def _plugin_check(
             )
         },
     }
+    if arch_exceptions:
+        details["arch_only"] = arch_exceptions
     counts = ", ".join(f"{cuda}: {n}" for cuda, n in per_variant_count.items())
     delta = f"; {len(added)} added, {len(removed)} removed since {ref.label}"
     if inconsistent:
         odd = "; ".join(
-            f"{i['module']} missing in {i['missing_in']}" for i in inconsistent
+            f"{i['module']} {k.removesuffix('_in')} in {i[k]}"
+            for i in inconsistent
+            for k in ("missing_in", "unexpected_in")
+            if k in i
         )
-        return _finding(
-            id_,
-            "FAIL",
-            f"{what} set differs within a CUDA variant: {odd}{delta}",
-            details,
+        lead = (
+            f"{what} set differs from expected"
+            if any("unexpected_in" in i for i in inconsistent)
+            else f"{what} set differs within a CUDA variant"
         )
-    return _finding(
-        id_,
-        "PASS",
-        f"{counts} {what} modules, identical across all wheels of each CUDA variant{delta}",
-        details,
-    )
+        return _finding(id_, "FAIL", f"{lead}: {odd}{delta}", details)
+    text = f"{counts} {what} modules, identical across all wheels of each CUDA variant"
+    if arch_exceptions:
+        note = "; ".join(f"{m}: {'/'.join(a)} only" for m, a in arch_exceptions.items())
+        text += f" ({note})"
+    return _finding(id_, "PASS", f"{text}{delta}", details)
 
 
 def check_nixl_plugins(cand: Side, ref: Side) -> Finding:
-    return _plugin_check(5, cand, ref, _NIXL_PLUGIN, "NIXL plugin")
+    return _plugin_check(
+        5, cand, ref, _NIXL_PLUGIN, "NIXL plugin", ARCH_ONLY_NIXL_PLUGINS
+    )
 
 
 def check_ucx_plugins(cand: Side, ref: Side) -> Finding:

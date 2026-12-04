@@ -399,7 +399,7 @@ WORKDIR /workspace/nixl
 # meson setup clones the taskflow and prometheus-cpp [wrap-git] subprojects from github.com.
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     mkdir build && \
-    meson setup build --prefix=/usr/local/nixl --buildtype=$BUILD_TYPE && \
+    meson setup build --prefix=/usr/local/nixl --buildtype=$BUILD_TYPE -Denable_gpudirect_tcpxo_hw=$ENABLE_GPUDIRECT_TCPXO_HW && \
     cd build && \
     ninja -j${NPROC:-$(nproc)} && \
     ninja install || { cat /workspace/nixl/build/meson-logs/meson-log.txt || true; exit 1; }
@@ -423,7 +423,8 @@ RUN echo "/usr/local/nixl/lib/$ARCH-linux-gnu" > /etc/ld.so.conf.d/nixl.conf && 
     ldconfig
 
 RUN ./contrib/tomlutil.py --wheel-name nixl-cu13 pyproject.toml && \
-    uv pip install --system . && \
+    uv pip install --system \
+        -Csetup-args=-Denable_gpudirect_tcpxo_hw="$ENABLE_GPUDIRECT_TCPXO_HW" . && \
     uv pip install --system \
         build/src/bindings/python/nixl-meta/nixl-*.whl
 

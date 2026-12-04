@@ -67,7 +67,20 @@ cluster meet the following requirements:
     VMs have FasTrak enabled (A3-Mega VMs are enabled by default), and have
     matching NVIDIA kernel drivers properly loaded.
 
-## Quick Start (Pairwise Execution)
+## Quick Start
+
+### 0. Building the NIXLBench Container (Optional)
+
+If you are building the NIXLBench container image yourself rather than pulling a
+published image, pass `--enable-gpudirect-tcpxo-hw` to include GPUDirect-TCPXO
+hardware support (uses the IPUs and GPUs, instead of faking the commands):
+
+```sh
+$ benchmark/nixlbench/contrib/build.sh \
+    --nixl /path/to/repo/root \
+    --enable-gpudirect-tcpxo-hw \
+    --tag <my.docker.registry/repository/image>:<TAG>
+```
 
 ### 1. Copy Scripts
 

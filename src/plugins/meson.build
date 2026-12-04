@@ -181,6 +181,26 @@ if enabled_plugins.get('DOCA_MEMOS')
     subdir('doca_memos')
 endif
 
+if 'TCPXO' in static_plugins and not enabled_plugins.get('TCPXO')
+    error('TCPXO listed in static_plugins must also be enabled')
+endif
+
+if enabled_plugins.get('TCPXO')
+    if host_machine.cpu_family() != 'x86_64'
+        if is_explicit_enable or ('TCPXO' in static_plugins)
+            error('TCPXO plugin is only supported on x86_64')
+        endif
+        message('Skipping TCPXO plugin on non-x86_64 host (' + host_machine.cpu_family() + ')')
+    else
+        tcpxo_cuda_ok = cuda_dep.found() or not get_option('enable_gpudirect_tcpxo_hw')
+        if not tcpxo_cuda_ok and (is_explicit_enable or ('TCPXO' in static_plugins))
+            error('TCPXO plugin requested but CUDA dependency not found')
+        elif tcpxo_cuda_ok
+            subdir('gpudirect_tcpxo')
+        endif
+    endif
+endif
+
 subdir('telemetry')
 
 if nixl_trace_enabled
