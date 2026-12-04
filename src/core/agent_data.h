@@ -26,6 +26,7 @@
 #include "sync.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <functional>
@@ -42,18 +43,19 @@ class nixlBackendIds {
 public:
     [[nodiscard]] bool
     full() const noexcept {
-        return engines_.size() >= std::numeric_limits<backend_mask_t>::digits;
+        return size_ == engines_.size();
     }
 
     void
-    add(nixlBackendEngine *engine) {
-        engines_.push_back(engine);
+    add(nixlBackendEngine *engine) noexcept {
+        engines_[size_++] = engine;
     }
 
     [[nodiscard]] backend_mask_t
     mask(const nixlBackendEngine *engine) const noexcept {
-        const size_t id = std::find(engines_.begin(), engines_.end(), engine) - engines_.begin();
-        return (id < engines_.size()) ? backend_mask_t{1} << id : backend_mask_t{0};
+        const auto end = engines_.begin() + size_;
+        const size_t id = std::find(engines_.begin(), end, engine) - engines_.begin();
+        return (id < size_) ? backend_mask_t{1} << id : backend_mask_t{0};
     }
 
     // Removes the first backend from the mask and returns it
@@ -65,7 +67,8 @@ public:
     }
 
 private:
-    backend_list_t engines_;
+    std::array<nixlBackendEngine *, std::numeric_limits<backend_mask_t>::digits> engines_{};
+    size_t size_ = 0;
 };
 
 // Implements nixlMetadataContext, which is the whole surface a metadata backend
