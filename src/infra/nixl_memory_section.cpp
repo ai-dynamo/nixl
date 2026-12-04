@@ -347,9 +347,8 @@ nixlLocalSection::addDescList(const nixl_reg_dlist_t &mem_elms,
     }
 
     if (ret == NIXL_SUCCESS) {
-        // Only now, and only with something to hold. An empty section would be
-        // serialized with the rest of the local metadata, and a remote agent
-        // rejects metadata that carries an empty descriptor list.
+        // Create the section only on success, so a failed registration leaves no
+        // empty section to serialize
         if (!local_batch.empty()) {
             emplace(nixl_mem, backend).addDescs(std::move(local_batch));
         }
