@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::SocketAddr;
 use std::sync::mpsc::TryRecvError;
@@ -817,29 +817,24 @@ impl Shared {
                 "incoming response queue overflow".to_owned(),
             ));
         }
-        let sent = connection
-            .in_flight_requests
-            .get(&message.sequence)
-            .ok_or_else(|| {
-                ConnectionError::State(format!(
-                    "response sequence {} has no in-flight request",
-                    message.sequence
-                ))
-            })?;
+        let Entry::Occupied(entry) = connection.in_flight_requests.entry(message.sequence) else {
+            return Err(ConnectionError::State(format!(
+                "response sequence {} has no in-flight request",
+                message.sequence
+            )));
+        };
+        let kind = entry.get().kind;
         if !message
             .payload
             .as_ref()
-            .is_some_and(|payload| sent.kind.accepts_response(payload))
+            .is_some_and(|payload| kind.accepts_response(payload))
         {
             return Err(ConnectionError::State(format!(
                 "unexpected response for in-flight {:?} request {}",
-                sent.kind, message.sequence
+                kind, message.sequence
             )));
         }
-        let sent = connection
-            .in_flight_requests
-            .remove(&message.sequence)
-            .expect("validated response");
+        let sent = entry.remove();
         let peer_id = connection.peer_id.expect("registered connection");
         incoming_responses.push_back(IncomingResponse {
             peer_id,
