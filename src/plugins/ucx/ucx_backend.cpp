@@ -140,6 +140,7 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params, size_t nu
 
     // Dedicated threads progress their workers concurrently with the agent's calls into them
     // (connect, rkey unpack, disconnect) under any agent lock mode.
+    // TODO: remove once access to dedicated workers is properly serialized.
     const nixl_thread_sync_t sync_mode = (num_dedicated_workers > 0) ?
         nixl_thread_sync_t::NIXL_THREAD_SYNC_RW :
         init_params.syncMode;

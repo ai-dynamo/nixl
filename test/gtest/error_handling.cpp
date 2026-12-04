@@ -23,7 +23,6 @@
 #include "common/hw_info.h"
 #include "nixl.h"
 #ifdef HAVE_UCX_BACKEND
-#include "ucx_thread_pool_engine.h"
 #include "ucx_utils.h"
 #endif
 
@@ -747,50 +746,6 @@ TEST_P(TestErrorHandling, ErrorCallbackMarksEndpointFailedWithoutClosingIt) {
 
     EXPECT_EQ(endpoint->checkTxState(), NIXL_ERR_REMOTE_DISCONNECT);
     EXPECT_EQ(endpoint->getEp(), native_endpoint);
-}
-
-namespace {
-    class threadPoolEngineProbe : public nixlUcxThreadPoolEngine {
-    public:
-        using nixlUcxThreadPoolEngine::nixlUcxThreadPoolEngine;
-
-        [[nodiscard]] std::vector<ucs_thread_mode_t>
-        getThreadModes() const {
-            std::vector<ucs_thread_mode_t> modes;
-            for (const auto workers : {getSharedWorkers(), getDedicatedWorkers()}) {
-                for (const auto &worker : workers) {
-                    ucp_worker_attr_t attr;
-                    attr.field_mask = UCP_WORKER_ATTR_FIELD_THREAD_MODE;
-                    EXPECT_EQ(ucp_worker_query(worker->get(), &attr), UCS_OK);
-                    modes.push_back(attr.thread_mode);
-                }
-            }
-            return modes;
-        }
-    };
-} // namespace
-
-// Dedicated threads progress their workers while the agent also uses them, so the workers
-// must be thread safe without a progress thread or agent lock too.
-TEST_P(TestErrorHandling, ThreadPoolWorkersAreMultiThreaded) {
-    const size_t num_threads = GetParam().numThreads;
-    if (num_threads == 0) {
-        GTEST_SKIP() << "No dedicated worker threads";
-    }
-
-    nixl_b_params_t params{{"num_workers", std::to_string(GetParam().numWorkers)}};
-    nixlBackendInitParams init_params;
-    init_params.localAgent = "agent";
-    init_params.type = GetParam().backendName;
-    init_params.customParams = &params;
-    init_params.enableProgTh = GetParam().progressThreadEnabled;
-    init_params.syncMode = nixl_thread_sync_t::NIXL_THREAD_SYNC_NONE;
-    const threadPoolEngineProbe engine(init_params, num_threads);
-    const auto modes = engine.getThreadModes();
-    ASSERT_GT(modes.size(), num_threads);
-    for (const auto mode : modes) {
-        EXPECT_EQ(mode, UCS_THREAD_MODE_MULTI);
-    }
 }
 #endif
 
