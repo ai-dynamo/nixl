@@ -20,7 +20,6 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
-#include <string_view>
 #include <vector>
 
 #include "nixl_types.h"
@@ -28,46 +27,6 @@
 #include "telemetry_event.h"
 
 constexpr size_t MAX_TELEMETRY_QUEUE_SIZE = 1000;
-
-// Capabilities a backend passes, combined with |, to the nixlBackendEngine constructor
-enum class nixl_backend_capability_t : uint64_t {
-    NONE = 0,
-    REMOTE = 1ULL << 0, // Transfers across nodes, requires NOTIF
-    LOCAL = 1ULL << 1, // Transfers within a node
-    NOTIF = 1ULL << 2, // Transfer notifications, getNotifs() and genNotif()
-    TRACE_CONTEXT = 1ULL << 3, // Carries the trace context to the peer, in-tree plugins only
-    XFER_CANCEL = 1ULL << 4, // Implements cancelXfer()
-    COMPLETION = 1ULL << 5, // Calls nixl_opt_b_args_t::callback when a posted request completes
-};
-
-[[nodiscard]] constexpr nixl_backend_capability_t
-operator|(nixl_backend_capability_t a, nixl_backend_capability_t b) noexcept {
-    return static_cast<nixl_backend_capability_t>(static_cast<uint64_t>(a) |
-                                                  static_cast<uint64_t>(b));
-}
-
-namespace nixlEnumStrings {
-[[nodiscard]] constexpr std::string_view
-backendCapabilityStr(const nixl_backend_capability_t cap) noexcept {
-    switch (cap) {
-    case nixl_backend_capability_t::NONE:
-        return "NONE";
-    case nixl_backend_capability_t::REMOTE:
-        return "REMOTE";
-    case nixl_backend_capability_t::LOCAL:
-        return "LOCAL";
-    case nixl_backend_capability_t::NOTIF:
-        return "NOTIF";
-    case nixl_backend_capability_t::TRACE_CONTEXT:
-        return "TRACE_CONTEXT";
-    case nixl_backend_capability_t::XFER_CANCEL:
-        return "XFER_CANCEL";
-    case nixl_backend_capability_t::COMPLETION:
-        return "COMPLETION";
-    }
-    return "UNKNOWN";
-}
-} // namespace nixlEnumStrings
 
 // Base backend engine class for different backend implementations
 class nixlBackendEngine {
@@ -180,6 +139,33 @@ class nixlBackendEngine {
         [[nodiscard]] bool
         supportsCapability(nixl_backend_capability_t cap) const noexcept {
             return (static_cast<uint64_t>(capabilities_) & static_cast<uint64_t>(cap)) != 0;
+        }
+
+        /**
+         * @brief  Get all capabilities of this backend, as the agent and applications see them.
+         *
+         * REMOTE, LOCAL and NOTIF come from supportsRemote(), supportsLocal() and the
+         * deprecated supportsNotif(), which a backend may still override. All other flags
+         * come from the capabilities passed to the constructor.
+         *
+         * @return Combination of nixl_backend_capability_t flags
+         */
+        [[nodiscard]] nixl_backend_capability_t
+        getCapabilities() const {
+            constexpr auto queried = nixl_backend_capability_t::REMOTE |
+                nixl_backend_capability_t::LOCAL | nixl_backend_capability_t::NOTIF;
+            auto result = static_cast<nixl_backend_capability_t>(
+                static_cast<uint64_t>(capabilities_) & ~static_cast<uint64_t>(queried));
+            if (supportsRemote()) {
+                result = result | nixl_backend_capability_t::REMOTE;
+            }
+            if (supportsLocal()) {
+                result = result | nixl_backend_capability_t::LOCAL;
+            }
+            if (supportsNotif()) {
+                result = result | nixl_backend_capability_t::NOTIF;
+            }
+            return result;
         }
 
         virtual nixl_mem_list_t getSupportedMems() const = 0;  // TODO: Return by const-reference and mark noexcept?

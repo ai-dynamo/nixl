@@ -46,7 +46,7 @@ The key/value parameters are a map of strings to byte arrays that are passed fro
 
 ### Capability Indicators:
 
-A backend passes its capabilities from `nixl_backend_capability_t`, combined with `|`, to the `nixlBackendEngine` constructor; none are set by default. Their meaning is described in `src/api/cpp/backend/backend_engine.h`.
+A backend passes its capabilities from `nixl_backend_capability_t`, combined with `|`, to the `nixlBackendEngine` constructor; none are set by default. Their meaning is described in `src/api/cpp/nixl_types.h`. Applications read them through `nixlAgent::getBackendCapabilities()`, which returns the backend's getCapabilities(), so they should describe the backend's current configuration.
 
 In addition, getSupportedMems() indicates the memory types supported by the backend.
 
