@@ -17,6 +17,7 @@
 #ifndef NIXL_SRC_CORE_AGENT_DATA_H
 #define NIXL_SRC_CORE_AGENT_DATA_H
 
+#include "backend_ids.h"
 #include "mem_section.h"
 #include "nixl_md_manager.h"
 #include "nixl_metadata_context.h"
@@ -25,51 +26,11 @@
 #include "tracing/trace_context.h"
 #include "sync.h"
 
-#include <algorithm>
-#include <array>
 #include <atomic>
-#include <bit>
 #include <functional>
-#include <limits>
 #include <memory>
 
 using backend_list_t = std::vector<nixlBackendEngine*>;
-
-// Set of backends: bit N stands for the Nth created backend
-using backend_mask_t = uint64_t;
-
-// Maps backend engines to their bits in backend_mask_t and back
-class nixlBackendIds {
-public:
-    [[nodiscard]] bool
-    full() const noexcept {
-        return size_ == engines_.size();
-    }
-
-    void
-    add(nixlBackendEngine *engine) noexcept {
-        engines_[size_++] = engine;
-    }
-
-    [[nodiscard]] backend_mask_t
-    mask(const nixlBackendEngine *engine) const noexcept {
-        const auto end = engines_.begin() + size_;
-        const size_t id = std::find(engines_.begin(), end, engine) - engines_.begin();
-        return (id < size_) ? backend_mask_t{1} << id : backend_mask_t{0};
-    }
-
-    // Removes the first backend from the mask and returns it
-    [[nodiscard]] nixlBackendEngine *
-    pop(backend_mask_t &mask) const noexcept {
-        nixlBackendEngine *engine = engines_[std::countr_zero(mask)];
-        mask &= mask - 1;
-        return engine;
-    }
-
-private:
-    std::array<nixlBackendEngine *, std::numeric_limits<backend_mask_t>::digits> engines_{};
-    size_t size_ = 0;
-};
 
 // Implements nixlMetadataContext, which is the whole surface a metadata backend
 // sees of the agent: serialization, cache load and invalidation, nothing else.
@@ -148,12 +109,12 @@ class nixlAgentData final : public nixlMetadataContext {
                     const nixlMemSection &section,
                     nixl_mem_t mem_type) const;
         [[nodiscard]] nixlBackendEngine *
-        findBackend(backend_mask_t backends,
-                    const nixl_xfer_dlist_t &local_descs,
-                    const nixl_xfer_dlist_t &remote_descs,
-                    const nixlRemoteSection &remote_section,
-                    nixl_meta_dlist_t &initiator_descs,
-                    nixl_meta_dlist_t &target_descs) const;
+        selectBackendAndPopulateDescs(backend_mask_t backends,
+                                      const nixl_xfer_dlist_t &local_descs,
+                                      const nixl_xfer_dlist_t &remote_descs,
+                                      const nixlRemoteSection &remote_section,
+                                      nixl_meta_dlist_t &initiator_descs,
+                                      nixl_meta_dlist_t &target_descs) const;
         void
         warnAboutEfaHardwareMismatch();
         void

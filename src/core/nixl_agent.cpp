@@ -1159,7 +1159,6 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
     NIXL_TRACE_ATTR(trace_span, "remote_agent", std::string_view{remote_agent});
     NIXL_TRACE_ATTR(trace_span, "desc_count", static_cast<std::int64_t>(local_descs.descCount()));
 
-    nixl_status_t ret1;
     nixl_opt_b_args_t opt_args;
     backend_mask_t backends = 0;
 
@@ -1229,12 +1228,12 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
                                        nixl::trace::generateRequestId(data->tracer_.get()));
     NIXL_TRACE_ATTR(trace_span, "nixl.xfer_request_id", std::to_string(handle->traceRequestId()));
 
-    handle->engine = data->findBackend(backends,
-                                       local_descs,
-                                       remote_descs,
-                                       *rem_sec_it->second,
-                                       handle->initiatorDescs,
-                                       handle->targetDescs);
+    handle->engine = data->selectBackendAndPopulateDescs(backends,
+                                                         local_descs,
+                                                         remote_descs,
+                                                         *rem_sec_it->second,
+                                                         handle->initiatorDescs,
+                                                         handle->targetDescs);
     if (!handle->engine) {
         NIXL_ERROR_FUNC << "no specified or potential backend had the required "
                            "registrations to be able to do the transfer";
@@ -1264,17 +1263,17 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
 
     opt_args.traceContext = &handle->traceContext();
     opt_args.traceRequestId = handle->traceRequestId();
-    ret1 = handle->engine->prepXfer(handle->backendOp,
-                                    handle->initiatorDescs,
-                                    handle->targetDescs,
-                                    handle->remoteAgent,
-                                    handle->backendHandle,
-                                    &opt_args);
-    if (ret1 != NIXL_SUCCESS) {
+    const nixl_status_t ret = handle->engine->prepXfer(handle->backendOp,
+                                                       handle->initiatorDescs,
+                                                       handle->targetDescs,
+                                                       handle->remoteAgent,
+                                                       handle->backendHandle,
+                                                       &opt_args);
+    if (ret != NIXL_SUCCESS) {
         NIXL_ERROR_FUNC << "backend '" << handle->engine->getType()
-                        << "' failed to prepare the transfer request with status " << ret1;
-        data->addErrorTelemetry(ret1);
-        return ret1;
+                        << "' failed to prepare the transfer request with status " << ret;
+        data->addErrorTelemetry(ret);
+        return ret;
     }
 
     data->warnIfTraceContextUnsupported(*handle->engine, handle->traceContext());
@@ -2229,12 +2228,12 @@ nixlAgentData::getBackends(const nixl_opt_args_t *opt_args,
 }
 
 nixlBackendEngine *
-nixlAgentData::findBackend(backend_mask_t backends,
-                           const nixl_xfer_dlist_t &local_descs,
-                           const nixl_xfer_dlist_t &remote_descs,
-                           const nixlRemoteSection &remote_section,
-                           nixl_meta_dlist_t &initiator_descs,
-                           nixl_meta_dlist_t &target_descs) const {
+nixlAgentData::selectBackendAndPopulateDescs(backend_mask_t backends,
+                                             const nixl_xfer_dlist_t &local_descs,
+                                             const nixl_xfer_dlist_t &remote_descs,
+                                             const nixlRemoteSection &remote_section,
+                                             nixl_meta_dlist_t &initiator_descs,
+                                             nixl_meta_dlist_t &target_descs) const {
     // Currently we loop through and find first local match. Can use a
     // preference list or more exhaustive search.
     while (backends != 0) {
