@@ -603,7 +603,13 @@ RUN cd src/bindings/rust && cargo build --release --locked
 # Install the python bindings from source, built against the container's own
 # torch - works on any base, no dependency on public torch wheels.
 # Redistributable wheels are produced by the wheel CI pipelines, not here.
+# This is a separate meson build (own build dir), so it gets the staged real SDK's paths too; the mock in
+# /usr/local needs no options.
 RUN ./contrib/tomlutil.py --wheel-name nixl-cu13 --build-nixl-ep-runtime "$BUILD_NIXL_EP_RUNTIME" pyproject.toml && \
+    WQS_SETUP_ARGS="" && \
+    if [ -n "$WQS_SDK_DIR" ]; then \
+        WQS_SETUP_ARGS="-Csetup-args=-Dwqs_inc_path=/opt/wqs/include -Csetup-args=-Dwqs_lib_path=/opt/wqs/lib"; \
+    fi && \
     uv pip install --system --no-build-isolation -Csetup-args=-Dbuild_nixl_ep="$BUILD_NIXL_EP" \
-        -Csetup-args=-Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" . && \
+        -Csetup-args=-Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" $WQS_SETUP_ARGS . && \
     uv pip install --system build/src/bindings/python/nixl-meta/nixl-*.whl
