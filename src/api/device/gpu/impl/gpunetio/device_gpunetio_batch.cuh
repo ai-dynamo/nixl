@@ -9,9 +9,10 @@
 
 namespace nixl::gpu::gpunetio::experimental {
 
-#if defined(NIXL_ENABLE_GPUNETIO_DEVICE_API) && NIXL_ENABLE_GPUNETIO_DEVICE_API
+#if NIXL_GPUNETIO_DEVICE_API_HAS_SDK_PROFILE
 /**
- * Experimental split-phase GPU read session. One CTA owns a session at a time.
+ * Experimental split-phase state used inside application CUDA kernels.
+ * One CTA owns a session at a time; the methods do not launch host-side kernels.
  * The caller synchronizes the CTA before publishing and before retiring a batch,
  * polls every ticket, and retires batches in FIFO order. A failed or abandoned
  * reserved batch must be failed, not published or reused. Views, registrations,
@@ -49,13 +50,13 @@ public:
             !rw->backend_memview) {
             return NIXL_ERR_NOT_SUPPORTED;
         }
-        const auto *l = static_cast<const View *>(lw->backend_memview);
-        const auto *r = static_cast<const View *>(rw->backend_memview);
-        if (l->abi_version != device_view_abi_version ||
-            r->abi_version != device_view_abi_version || l->role != device_view_role_local ||
-            r->role != device_view_role_remote || !l->context || l->context != r->context ||
-            !l->context->lane || !l->context_cookie || l->context_cookie != r->context_cookie ||
-            l->execution_gpu != r->execution_gpu || !l->elems || !r->elems) {
+        const auto *l = static_cast<const view_t *>(lw->backend_memview);
+        const auto *r = static_cast<const view_t *>(rw->backend_memview);
+        if (l->abiVersion != device_view_abi_version || r->abiVersion != device_view_abi_version ||
+            l->role != device_view_role_local || r->role != device_view_role_remote ||
+            !l->context || l->context != r->context || !l->context->lane || !l->contextCookie ||
+            l->contextCookie != r->contextCookie || l->executionGpu != r->executionGpu ||
+            !l->elems || !r->elems) {
             return NIXL_ERR_INVALID_PARAM;
         }
         local_ = l;
@@ -128,10 +129,10 @@ public:
         outstanding_ = 0;
         reserved_ = false;
         acquired_ = true;
-        fifo_mode_ = false;
-        fifo_failed_ = false;
-        consistency_pending_ = false;
-        dump_pending_ = false;
+        fifoMode_ = false;
+        fifoFailed_ = false;
+        consistencyPending_ = false;
+        dumpPending_ = false;
         return NIXL_SUCCESS;
     }
 
@@ -140,7 +141,7 @@ public:
     acquireFifo() {
         const auto rc = acquire();
         if (rc == NIXL_SUCCESS) {
-            fifo_mode_ = true;
+            fifoMode_ = true;
         }
         return rc;
     }
@@ -155,23 +156,23 @@ public:
             return NIXL_ERR_BACKEND;
         }
 #if NIXL_GPUNETIO_PUBLIC_FIFO_ONLY
-        if (acquired_ && !fifo_mode_) {
+        if (acquired_ && !fifoMode_) {
             return NIXL_ERR_NOT_SUPPORTED;
         }
 #endif
-        if (!acquired_ || reserved_ || dump_pending_ || !count || count >= capacity_ ||
+        if (!acquired_ || reserved_ || dumpPending_ || !count || count >= capacity_ ||
             (needsConsistency() && outstanding_) || outstanding_ >= capacity_ - count) {
             return NIXL_ERR_INVALID_PARAM;
         }
         first = doca_gpu_dev_verbs_reserve_wq_slots<>(qp_, count);
         if (!outstanding_) {
-            next_retire_ = first;
-            next_fifo_ = first;
+            nextRetire_ = first;
+            nextFifo_ = first;
         }
         outstanding_ += count;
         reserved_ = true;
-        reserved_first_ = first;
-        reserved_count_ = count;
+        reservedFirst_ = first;
+        reservedCount_ = count;
         return NIXL_SUCCESS;
     }
 
@@ -191,15 +192,15 @@ public:
             size_t local_offset,
             size_t bytes) {
         using namespace impl::gpunetio;
-        if (!acquired_ || !reserved_ || ticket - reserved_first_ >= reserved_count_ ||
+        if (!acquired_ || !reserved_ || ticket - reservedFirst_ >= reservedCount_ ||
             remote_index >= remote_->count || local_index >= local_->count || !bytes ||
             bytes > DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE) {
             return NIXL_ERR_INVALID_PARAM;
         }
-        const Elem &r = remote_->elems[remote_index], &l = local_->elems[local_index];
+        const elem_t &r = remote_->elems[remote_index], &l = local_->elems[local_index];
         uint64_t ra, la;
-        if (!r.valid || !l.valid || r.peer_slot != remote_peer_slot ||
-            l.peer_slot != local_peer_slot ||
+        if (!r.valid || !l.valid || r.peerSlot != remote_peer_slot ||
+            l.peerSlot != local_peer_slot ||
             !rangeIsValid(r.base, r.length, remote_offset, bytes, &ra) ||
             !rangeIsValid(l.base, l.length, local_offset, bytes, &la)) {
             return NIXL_ERR_INVALID_PARAM;
@@ -226,7 +227,7 @@ public:
             impl::gpunetio::deviceAtomic(lane_->failed).load(cuda::memory_order_relaxed)) {
             return NIXL_ERR_BACKEND;
         }
-        if (!acquired_ || !reserved_ || first != reserved_first_ || count != reserved_count_) {
+        if (!acquired_ || !reserved_ || first != reservedFirst_ || count != reservedCount_) {
             return NIXL_ERR_INVALID_PARAM;
         }
         doca_gpu_dev_verbs_mark_wqes_ready<>(qp_, first, first + count - 1);
@@ -234,9 +235,9 @@ public:
                                   DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU,
                                   DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB>(qp_, first + count);
         reserved_ = false;
-        reserved_count_ = 0;
+        reservedCount_ = 0;
         if (needsConsistency()) {
-            consistency_pending_ = true;
+            consistencyPending_ = true;
         }
         return NIXL_IN_PROG;
     }
@@ -245,13 +246,13 @@ public:
     __device__ nixl_status_t
     postConsistency(size_t local_index, size_t offset, uint64_t &ticket) {
         using namespace impl::gpunetio;
-        if (!acquired_ || reserved_ || outstanding_ || dump_pending_ || !consistency_pending_ ||
+        if (!acquired_ || reserved_ || outstanding_ || dumpPending_ || !consistencyPending_ ||
             local_index >= local_->count) {
             return NIXL_ERR_INVALID_PARAM;
         }
-        const Elem &scratch = local_->elems[local_index];
+        const elem_t &scratch = local_->elems[local_index];
         uint64_t address;
-        if (!scratch.valid || scratch.peer_slot != local_peer_slot ||
+        if (!scratch.valid || scratch.peerSlot != local_peer_slot ||
             !rangeIsValid(scratch.base, scratch.length, offset, 1, &address)) {
             return NIXL_ERR_INVALID_PARAM;
         }
@@ -267,11 +268,11 @@ public:
         doca_gpu_dev_verbs_submit<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
                                   DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU,
                                   DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB>(qp_, ticket + 1);
-        dump_ticket_ = ticket;
-        next_retire_ = ticket;
-        next_fifo_ = ticket;
+        dumpTicket_ = ticket;
+        nextRetire_ = ticket;
+        nextFifo_ = ticket;
         outstanding_ = 1;
-        dump_pending_ = true;
+        dumpPending_ = true;
         return NIXL_IN_PROG;
     }
 
@@ -290,12 +291,12 @@ public:
     __device__ nixl_status_t
     poll(uint64_t ticket) const {
 #if NIXL_GPUNETIO_PUBLIC_FIFO_ONLY
-        if (acquired_ && !fifo_mode_) {
+        if (acquired_ && !fifoMode_) {
             return NIXL_ERR_NOT_SUPPORTED;
         }
 #endif
-        if (!acquired_ || fifo_mode_ ||
-            ticket - next_retire_ >= outstanding_ - (reserved_ ? reserved_count_ : 0)) {
+        if (!acquired_ || fifoMode_ ||
+            ticket - nextRetire_ >= outstanding_ - (reserved_ ? reservedCount_ : 0)) {
             return NIXL_ERR_INVALID_PARAM;
         }
 #if defined(NIXL_GPUNETIO_PUBLIC_FIFO_ONLY) && NIXL_GPUNETIO_PUBLIC_FIFO_ONLY
@@ -323,25 +324,25 @@ public:
      */
     __device__ nixl_status_t
     pollFifo(uint64_t ticket) {
-        if (!acquired_ || !fifo_mode_) {
+        if (!acquired_ || !fifoMode_) {
             return NIXL_ERR_INVALID_PARAM;
         }
-        if (fifo_failed_) {
+        if (fifoFailed_) {
             return NIXL_ERR_BACKEND;
         }
-        if (ticket != next_fifo_ ||
-            ticket - next_retire_ >= outstanding_ - (reserved_ ? reserved_count_ : 0)) {
+        if (ticket != nextFifo_ ||
+            ticket - nextRetire_ >= outstanding_ - (reserved_ ? reservedCount_ : 0)) {
             return NIXL_ERR_INVALID_PARAM;
         }
         const int rc = impl::gpunetio::compat::pollOne(qp_, ticket);
         if (rc == 0) {
-            ++next_fifo_;
+            ++nextFifo_;
             return NIXL_SUCCESS;
         }
         if (rc == EBUSY) {
             return NIXL_IN_PROG;
         }
-        fifo_failed_ = true;
+        fifoFailed_ = true;
         impl::gpunetio::deviceAtomic(lane_->failed).store(1, cuda::memory_order_relaxed);
         return NIXL_ERR_BACKEND;
     }
@@ -353,19 +354,19 @@ public:
             impl::gpunetio::deviceAtomic(lane_->failed).load(cuda::memory_order_relaxed)) {
             return NIXL_ERR_BACKEND;
         }
-        if (!acquired_ || !count || first != next_retire_ ||
-            count > outstanding_ - (reserved_ ? reserved_count_ : 0) ||
-            (fifo_mode_ && count > next_fifo_ - next_retire_)) {
+        if (!acquired_ || !count || first != nextRetire_ ||
+            count > outstanding_ - (reserved_ ? reservedCount_ : 0) ||
+            (fifoMode_ && count > nextFifo_ - nextRetire_)) {
             return NIXL_ERR_INVALID_PARAM;
         }
         doca_gpu_dev_verbs_fence_acquire<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
         doca_gpu_dev_verbs_atomic_max<uint64_t, DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(
             &cq_->cqe_ci, first + count);
-        next_retire_ += count;
+        nextRetire_ += count;
         outstanding_ -= count;
-        if (dump_pending_ && first == dump_ticket_ && count == 1) {
-            dump_pending_ = false;
-            consistency_pending_ = false;
+        if (dumpPending_ && first == dumpTicket_ && count == 1) {
+            dumpPending_ = false;
+            consistencyPending_ = false;
         }
         return NIXL_SUCCESS;
     }
@@ -377,14 +378,14 @@ public:
         if (acquired_ && deviceAtomic(lane_->failed).load(cuda::memory_order_relaxed)) {
             return NIXL_ERR_BACKEND;
         }
-        if (!acquired_ || reserved_ || outstanding_ || consistency_pending_ || dump_pending_) {
+        if (!acquired_ || reserved_ || outstanding_ || consistencyPending_ || dumpPending_) {
             return NIXL_ERR_NOT_ALLOWED;
         }
         const uint64_t tail =
             doca_gpu_dev_verbs_atomic_read<uint64_t, DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(
                 &qp_->sq_rsvd_index);
-        deviceAtomic(lane_->next_retire).store(tail, cuda::memory_order_release);
-        lane_->active_ticket = tail;
+        deviceAtomic(lane_->nextRetire).store(tail, cuda::memory_order_release);
+        lane_->activeTicket = tail;
         deviceAtomic(lane_->phase).store(lane_phase_idle, cuda::memory_order_release);
         acquired_ = false;
         return NIXL_SUCCESS;
@@ -403,27 +404,27 @@ public:
     }
 
 private:
-    using View = impl::gpunetio::DeviceView;
-    using Elem = impl::gpunetio::ViewElem;
-    using Lane = impl::gpunetio::DeviceLane;
-    View const *local_ = nullptr;
-    View const *remote_ = nullptr;
-    Lane *lane_ = nullptr;
+    using view_t = impl::gpunetio::deviceView;
+    using elem_t = impl::gpunetio::viewElem;
+    using lane_t = impl::gpunetio::deviceLane;
+    view_t const *local_ = nullptr;
+    view_t const *remote_ = nullptr;
+    lane_t *lane_ = nullptr;
     doca_gpu_dev_verbs_qp *qp_ = nullptr;
     doca_gpu_dev_verbs_cq *cq_ = nullptr;
-    uint64_t next_retire_ = 0;
-    uint64_t next_fifo_ = 0;
-    uint64_t reserved_first_ = 0;
-    uint64_t dump_ticket_ = 0;
+    uint64_t nextRetire_ = 0;
+    uint64_t nextFifo_ = 0;
+    uint64_t reservedFirst_ = 0;
+    uint64_t dumpTicket_ = 0;
     uint32_t capacity_ = 0;
     uint32_t outstanding_ = 0;
-    uint32_t reserved_count_ = 0;
+    uint32_t reservedCount_ = 0;
     bool acquired_ = false;
-    bool fifo_mode_ = false;
-    bool fifo_failed_ = false;
+    bool fifoMode_ = false;
+    bool fifoFailed_ = false;
     bool reserved_ = false;
-    bool consistency_pending_ = false;
-    bool dump_pending_ = false;
+    bool consistencyPending_ = false;
+    bool dumpPending_ = false;
 };
 #else
 class readSession {

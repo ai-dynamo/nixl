@@ -94,8 +94,8 @@ namespace detail {
     executionMode(const memViewWrapper &view) {
         static_assert(buildable<mode>,
                       "The selected execution mode needs its GPU device API: UCX_DIRECT needs "
-                      "UCX device headers; GPUNETIO_DIRECT needs NIXL_ENABLE_GPUNETIO_DEVICE_API "
-                      "and DOCA 3.5 or newer");
+                      "UCX device headers; GPUNETIO_DIRECT needs DOCA 3.5 or newer device headers "
+                      "included before legacy UCX headers, and must not be explicitly disabled");
         if constexpr (mode == exec_mode_t::DYNAMIC) {
             return view.execution_mode;
         } else {
@@ -109,8 +109,8 @@ namespace detail {
     executionMode(const xferStatusH &status) {
         static_assert(buildable<mode>,
                       "The selected execution mode needs its GPU device API: UCX_DIRECT needs "
-                      "UCX device headers; GPUNETIO_DIRECT needs NIXL_ENABLE_GPUNETIO_DEVICE_API "
-                      "and DOCA 3.5 or newer");
+                      "UCX device headers; GPUNETIO_DIRECT needs DOCA 3.5 or newer device headers "
+                      "included before legacy UCX headers, and must not be explicitly disabled");
         if constexpr (mode == exec_mode_t::DYNAMIC) {
             return status.mode;
         } else {

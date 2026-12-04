@@ -29,13 +29,13 @@ constexpr uint32_t lane_phase_posted = 2;
 constexpr uint32_t lane_phase_failed = 3;
 constexpr uint32_t lane_phase_scalar = 4;
 
-struct alignas(16) DeviceLane {
+struct alignas(16) deviceLane {
     doca_gpu_dev_verbs_qp *qp;
     alignas(8) uint64_t generation;
     // One past the last accepted standard-operation ticket.
-    alignas(8) uint64_t active_ticket;
+    alignas(8) uint64_t activeTicket;
     // First ticket whose completion has not been checked successfully.
-    alignas(8) uint64_t next_retire;
+    alignas(8) uint64_t nextRetire;
     alignas(4) uint32_t phase;
     alignas(4) uint32_t failed;
     // Standard GET queue capacity, stored by the first GET whose QP checks pass and 0 until
@@ -45,51 +45,51 @@ struct alignas(16) DeviceLane {
 
 // Each prepared context retains a selected lane for the batch extension.
 // Standard operations select from the shared channel array at call time.
-struct DeviceContext {
-    DeviceLane *lane;
-    DeviceLane *channels;
-    uint32_t channel_count;
+struct deviceContext {
+    deviceLane *lane;
+    deviceLane *channels;
+    uint32_t channelCount;
 };
 
-struct ViewElem {
+struct viewElem {
     uint64_t base;
     uint64_t length;
     uint32_t key;
-    uint32_t peer_slot;
+    uint32_t peerSlot;
     uint32_t valid;
     uint32_t reserved;
 };
 
-struct DeviceView {
-    uint32_t abi_version;
+struct deviceView {
+    uint32_t abiVersion;
     uint32_t role;
     uint64_t count;
-    uint64_t context_cookie;
-    uint32_t execution_gpu;
+    uint64_t contextCookie;
+    uint32_t executionGpu;
     uint32_t reserved;
-    const ViewElem *elems;
-    DeviceContext *context;
+    const viewElem *elems;
+    deviceContext *context;
 };
 
-struct StatusPayload {
-    DeviceLane *lane;
+struct statusPayload {
+    deviceLane *lane;
     uint64_t ticket;
-    int32_t cached_status;
+    int32_t cachedStatus;
     uint32_t initialized;
 };
 
-static_assert(sizeof(ViewElem) == 32);
-static_assert(sizeof(StatusPayload) == 24);
-static_assert(sizeof(StatusPayload) <= 60);
-static_assert(sizeof(DeviceLane) == 48);
-static_assert(offsetof(DeviceLane, capacity) == 40);
-static_assert(alignof(DeviceLane) >= 16);
-static_assert(std::is_standard_layout_v<DeviceLane>);
-static_assert(std::is_trivial_v<DeviceLane>);
-static_assert(std::is_standard_layout_v<DeviceContext>);
-static_assert(std::is_trivial_v<DeviceContext>);
-static_assert(std::is_standard_layout_v<DeviceView>);
-static_assert(std::is_trivial_v<DeviceView>);
+static_assert(sizeof(viewElem) == 32);
+static_assert(sizeof(statusPayload) == 24);
+static_assert(sizeof(statusPayload) <= 60);
+static_assert(sizeof(deviceLane) == 48);
+static_assert(offsetof(deviceLane, capacity) == 40);
+static_assert(alignof(deviceLane) >= 16);
+static_assert(std::is_standard_layout_v<deviceLane>);
+static_assert(std::is_trivial_v<deviceLane>);
+static_assert(std::is_standard_layout_v<deviceContext>);
+static_assert(std::is_trivial_v<deviceContext>);
+static_assert(std::is_standard_layout_v<deviceView>);
+static_assert(std::is_trivial_v<deviceView>);
 
 } // namespace nixl::gpu::impl::gpunetio
 

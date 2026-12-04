@@ -16,19 +16,19 @@
 
 namespace nixl::gpu::impl::gpunetio {
 
-static_assert(sizeof(StatusPayload) <= xfer_status_payload_size);
+static_assert(sizeof(statusPayload) <= xfer_status_payload_size);
 
-template<typename T> using device_atomic_ref = cuda::atomic_ref<T, cuda::thread_scope_device>;
+template<typename T> using device_atomic_ref_t = cuda::atomic_ref<T, cuda::thread_scope_device>;
 
 template<typename T>
-__device__ device_atomic_ref<T>
+__device__ device_atomic_ref_t<T>
 deviceAtomic(T &value) {
-    return device_atomic_ref<T>(value);
+    return device_atomic_ref_t<T>(value);
 }
 
-__device__ inline StatusPayload *
-statusPayload(xferStatusH *status) {
-    return reinterpret_cast<StatusPayload *>(status->storage);
+__device__ inline statusPayload *
+getStatusPayload(xferStatusH *status) {
+    return reinterpret_cast<statusPayload *>(status->storage);
 }
 
 __device__ inline bool
@@ -49,9 +49,9 @@ rangeIsValid(uint64_t base, uint64_t length, size_t offset, size_t bytes, uint64
 }
 
 __device__ inline bool
-validView(const DeviceView *view, uint32_t role) {
-    return view && view->abi_version == device_view_abi_version && view->role == role &&
-        view->context_cookie && view->context && view->context->channels && view->elems;
+validView(const deviceView *view, uint32_t role) {
+    return view && view->abiVersion == device_view_abi_version && view->role == role &&
+        view->contextCookie && view->context && view->context->channels && view->elems;
 }
 
 #if NIXL_GPUNETIO_DEVICE_API_HAS_SDK_PROFILE
@@ -64,33 +64,33 @@ validView(const DeviceView *view, uint32_t role) {
 inline constexpr auto owned_qp_mode = DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE;
 
 __device__ inline void
-failLane(DeviceLane *lane) {
+failLane(deviceLane *lane) {
     deviceAtomic(lane->failed).store(1, cuda::memory_order_relaxed);
     deviceAtomic(lane->phase).store(lane_phase_failed, cuda::memory_order_release);
 }
 
 __device__ inline void
-unlockLane(DeviceLane *lane) {
+unlockLane(deviceLane *lane) {
     const uint32_t phase = lane->failed ?
         lane_phase_failed :
-        (lane->next_retire == lane->active_ticket ? lane_phase_idle : lane_phase_posted);
+        (lane->nextRetire == lane->activeTicket ? lane_phase_idle : lane_phase_posted);
     deviceAtomic(lane->phase).store(phase, cuda::memory_order_release);
 }
 
 __device__ inline void
-publish(DeviceLane *lane) {
-    if (lane->active_ticket != lane->next_retire) {
+publish(deviceLane *lane) {
+    if (lane->activeTicket != lane->nextRetire) {
         doca_gpu_dev_verbs_submit<owned_qp_mode,
                                   DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU,
                                   DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB>(lane->qp,
-                                                                             lane->active_ticket);
+                                                                             lane->activeTicket);
     }
 }
 
 // The scalar owner checks every CQE. Polling only the target would skip earlier errors.
 __device__ inline nixl_status_t
-progress(DeviceLane *lane, uint64_t target) {
-    uint64_t next = lane->next_retire;
+progress(deviceLane *lane, uint64_t target) {
+    uint64_t next = lane->nextRetire;
     nixl_status_t result = NIXL_SUCCESS;
     while (next < target) {
         // On success the SDK has issued its NIC acquire fence and advanced cqe_ci.
@@ -105,10 +105,10 @@ progress(DeviceLane *lane, uint64_t target) {
         }
         ++next;
     }
-    if (next != lane->next_retire) {
+    if (next != lane->nextRetire) {
         // Publish the checked prefix to pollers in other CTAs once per call.
         doca_gpu_dev_verbs_fence_acquire<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
-        deviceAtomic(lane->next_retire).store(next, cuda::memory_order_release);
+        deviceAtomic(lane->nextRetire).store(next, cuda::memory_order_release);
     }
     if (result == NIXL_ERR_BACKEND) {
         failLane(lane); // After the successful prefix is visible.
@@ -118,7 +118,7 @@ progress(DeviceLane *lane, uint64_t target) {
 
 template<bool mcst>
 __device__ nixl_status_t
-submitGetLockedImpl(DeviceLane *lane,
+submitGetLockedImpl(deviceLane *lane,
                     uint32_t capacity,
                     uint64_t local_address,
                     uint32_t local_key,
@@ -129,7 +129,7 @@ submitGetLockedImpl(DeviceLane *lane,
                     xferStatusH *status) {
     const uint64_t chunks = 1 + (bytes - 1) / DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE;
     constexpr uint64_t consistency_wqes = mcst ? 1 : 0;
-    if (chunks + consistency_wqes > ~uint64_t{0} - lane->active_ticket) {
+    if (chunks + consistency_wqes > ~uint64_t{0} - lane->activeTicket) {
         return NIXL_ERR_BACKEND;
     }
     if (lane->generation == ~uint64_t{0}) {
@@ -140,14 +140,14 @@ submitGetLockedImpl(DeviceLane *lane,
     size_t offset = 0;
     do {
         // Retire before reserve: the SDK availability wait does not propagate CQ errors.
-        if (lane->active_ticket - lane->next_retire >= capacity - 1) {
+        if (lane->activeTicket - lane->nextRetire >= capacity - 1) {
             publish(lane); // A full queue may hold deferred WQEs; nothing is added while waiting.
             do {
                 // Retire every completed CQE, not just one, before checking capacity again.
-                if (progress(lane, lane->active_ticket) == NIXL_ERR_BACKEND) {
+                if (progress(lane, lane->activeTicket) == NIXL_ERR_BACKEND) {
                     return NIXL_ERR_BACKEND;
                 }
-            } while (lane->active_ticket - lane->next_retire >= capacity - 1);
+            } while (lane->activeTicket - lane->nextRetire >= capacity - 1);
         }
         const size_t remaining = bytes - offset;
         const size_t chunk = remaining < DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE ?
@@ -167,19 +167,19 @@ submitGetLockedImpl(DeviceLane *lane,
                                             local_key,
                                             chunk);
         doca_gpu_dev_verbs_mark_wqes_ready<owned_qp_mode>(lane->qp, ticket, ticket);
-        lane->active_ticket = ticket + 1;
+        lane->activeTicket = ticket + 1;
         offset += chunk;
     } while (offset < bytes);
     if constexpr (mcst) {
         // DUMP reads and discards one local byte; the GET destination stays registered
         // until this final CQE completes. Check READ and DUMP errors in the same FIFO.
-        if (lane->active_ticket - lane->next_retire >= capacity - 1) {
+        if (lane->activeTicket - lane->nextRetire >= capacity - 1) {
             publish(lane);
             do {
-                if (progress(lane, lane->active_ticket) == NIXL_ERR_BACKEND) {
+                if (progress(lane, lane->activeTicket) == NIXL_ERR_BACKEND) {
                     return NIXL_ERR_BACKEND;
                 }
-            } while (lane->active_ticket - lane->next_retire >= capacity - 1);
+            } while (lane->activeTicket - lane->nextRetire >= capacity - 1);
         }
         ticket = doca_gpu_dev_verbs_reserve_wq_slots<owned_qp_mode>(lane->qp, 1);
         doca_gpu_dev_verbs_wqe_prepare_dump(lane->qp,
@@ -190,13 +190,13 @@ submitGetLockedImpl(DeviceLane *lane,
                                             local_key,
                                             1);
         doca_gpu_dev_verbs_mark_wqes_ready<owned_qp_mode>(lane->qp, ticket, ticket);
-        lane->active_ticket = ticket + 1;
+        lane->activeTicket = ticket + 1;
     }
     if (!(flags & nixl::gpu::flags::defer)) {
         publish(lane);
     }
     if (status) {
-        auto *payload = statusPayload(status);
+        auto *payload = getStatusPayload(status);
         *payload = {lane, ticket, NIXL_IN_PROG, 1};
         status->mode = exec_mode_t::GPUNETIO_DIRECT;
     }
@@ -204,7 +204,7 @@ submitGetLockedImpl(DeviceLane *lane,
 }
 
 __device__ inline nixl_status_t
-submitGetLocked(DeviceLane *lane,
+submitGetLocked(deviceLane *lane,
                 uint64_t local_address,
                 uint32_t local_key,
                 uint64_t remote_address,
@@ -260,33 +260,33 @@ submitGet(const memViewElem &local,
         // A request retired by another poller, or on a failed channel, is final even if its
         // handle was never polled; only a still-outstanding request blocks reuse. Like
         // pollStatus, this reads old->lane: the engine that accepted it must still exist.
-        const auto *old = statusPayload(status);
+        const auto *old = getStatusPayload(status);
         if (status->mode == exec_mode_t::GPUNETIO_DIRECT && old->initialized &&
-            old->cached_status == NIXL_IN_PROG && old->lane &&
-            old->ticket >= deviceAtomic(old->lane->next_retire).load(cuda::memory_order_acquire) &&
+            old->cachedStatus == NIXL_IN_PROG && old->lane &&
+            old->ticket >= deviceAtomic(old->lane->nextRetire).load(cuda::memory_order_acquire) &&
             deviceAtomic(old->lane->phase).load(cuda::memory_order_acquire) != lane_phase_failed) {
             return NIXL_ERR_REPOST_ACTIVE;
         }
     }
-    const auto *r = static_cast<const DeviceView *>(remote.mvh);
-    if (!validView(r, device_view_role_remote) || channel >= r->context->channel_count ||
+    const auto *r = static_cast<const deviceView *>(remote.mvh);
+    if (!validView(r, device_view_role_remote) || channel >= r->context->channelCount ||
         remote.index >= r->count || !bytes) {
         return NIXL_ERR_INVALID_PARAM;
     }
     const auto &re = r->elems[remote.index];
     uint64_t ra, la;
-    if (!re.valid || re.peer_slot != remote_peer_slot ||
+    if (!re.valid || re.peerSlot != remote_peer_slot ||
         !rangeIsValid(re.base, re.length, remote.offset, bytes, &ra)) {
         return NIXL_ERR_INVALID_PARAM;
     }
-    const auto *l = static_cast<const DeviceView *>(local.mvh);
+    const auto *l = static_cast<const deviceView *>(local.mvh);
     if (!validView(l, device_view_role_local) || local.index >= l->count ||
-        l->context_cookie != r->context_cookie || l->execution_gpu != r->execution_gpu ||
+        l->contextCookie != r->contextCookie || l->executionGpu != r->executionGpu ||
         l->context->channels != r->context->channels) {
         return NIXL_ERR_INVALID_PARAM;
     }
     const auto &le = l->elems[local.index];
-    if (!le.valid || le.peer_slot != local_peer_slot ||
+    if (!le.valid || le.peerSlot != local_peer_slot ||
         !rangeIsValid(le.base, le.length, local.offset, bytes, &la)) {
         return NIXL_ERR_INVALID_PARAM;
     }
@@ -317,16 +317,16 @@ submitGet(const memViewElem &local,
 
 __device__ inline nixl_status_t
 pollStatus(xferStatusH &status) {
-    auto *payload = statusPayload(&status);
+    auto *payload = getStatusPayload(&status);
     if (!payload->initialized || !payload->lane) {
         return NIXL_ERR_INVALID_PARAM;
     }
-    if (payload->cached_status != NIXL_IN_PROG) {
-        return static_cast<nixl_status_t>(payload->cached_status);
+    if (payload->cachedStatus != NIXL_IN_PROG) {
+        return static_cast<nixl_status_t>(payload->cachedStatus);
     }
     auto *lane = payload->lane;
-    if (payload->ticket < deviceAtomic(lane->next_retire).load(cuda::memory_order_acquire)) {
-        payload->cached_status = NIXL_SUCCESS;
+    if (payload->ticket < deviceAtomic(lane->nextRetire).load(cuda::memory_order_acquire)) {
+        payload->cachedStatus = NIXL_SUCCESS;
         return NIXL_SUCCESS;
     }
     auto phase = deviceAtomic(lane->phase);
@@ -334,10 +334,10 @@ pollStatus(xferStatusH &status) {
     if (previous == lane_phase_failed) {
         // Acquiring FAILED also acquires the successfully checked prefix before the error.
         const auto result =
-            payload->ticket < deviceAtomic(lane->next_retire).load(cuda::memory_order_acquire) ?
+            payload->ticket < deviceAtomic(lane->nextRetire).load(cuda::memory_order_acquire) ?
             NIXL_SUCCESS :
             NIXL_ERR_BACKEND;
-        payload->cached_status = result;
+        payload->cachedStatus = result;
         return result;
     }
     if (previous != lane_phase_posted ||
@@ -348,14 +348,14 @@ pollStatus(xferStatusH &status) {
     publish(lane);
     // Retire every completed CQE, not only this request's, so other pollers resolve
     // on the lock-free fast path. A failure after this request keeps its success.
-    progress(lane, lane->active_ticket);
+    progress(lane, lane->activeTicket);
     nixl_status_t result = NIXL_IN_PROG;
-    if (payload->ticket < lane->next_retire) {
+    if (payload->ticket < lane->nextRetire) {
         result = NIXL_SUCCESS;
     } else if (lane->failed) {
         result = NIXL_ERR_BACKEND;
     }
-    payload->cached_status = result;
+    payload->cachedStatus = result;
     unlockLane(lane);
     return result;
 }
