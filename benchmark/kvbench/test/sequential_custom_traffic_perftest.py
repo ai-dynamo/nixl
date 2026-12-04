@@ -813,14 +813,25 @@ class SequentialCTPerftest(CTPerftest):
 
     @staticmethod
     def _percentile_stats(iter_latencies) -> Dict[str, float]:
-        """fio-style latency stats in seconds: avg, p50, p90, p99, min, max."""
+        """fio-style latency stats in seconds: avg, p50, p90, p99, min, max.
+
+        Percentiles use the nearest-rank definition: pXX is the smallest
+        sample with at least XX% of the samples at or below it, i.e. index
+        ceil(XX * n / 100) - 1 of the sorted list. Integer math keeps the
+        index exact (int(n * 0.9) picks one rank too high whenever 0.9 * n
+        is a whole number, so p90 of 10 samples was the max).
+        """
         sorted_lats = sorted(iter_latencies)
         n = len(sorted_lats)
+
+        def nearest_rank(pct: int) -> float:
+            return sorted_lats[max(-(-pct * n // 100) - 1, 0)]
+
         return {
             "avg": sum(iter_latencies) / n,
-            "p50": sorted_lats[n // 2],
-            "p90": sorted_lats[int(n * 0.9)],
-            "p99": sorted_lats[int(n * 0.99)] if n >= 100 else sorted_lats[-1],
+            "p50": nearest_rank(50),
+            "p90": nearest_rank(90),
+            "p99": nearest_rank(99),
             "min": sorted_lats[0],
             "max": sorted_lats[-1],
         }
