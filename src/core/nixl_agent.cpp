@@ -1607,6 +1607,27 @@ nixlAgent::queryXferBackend(const nixlXferReqH *req_hndl, nixlBackendH *&backend
     return NIXL_SUCCESS;
 }
 
+void
+nixlAgent::cancelXferReq(nixlXferReqH &req_hndl) const {
+    NIXL_TRACE_CORRELATION_SCOPE(
+        data->tracer_.get(), req_hndl.tracePostContext(), req_hndl.traceRequestId());
+    NIXL_TRACE_SCOPE(
+        trace_span, data->tracer_.get(), "nixl::cancelXferReq", nixl::trace::Kind::Generic);
+    NIXL_TRACE_ATTR(trace_span, "nixl.xfer_request_id", std::to_string(req_hndl.traceRequestId()));
+
+    NIXL_SHARED_LOCK_GUARD(data->lock);
+    if (req_hndl.status != NIXL_IN_PROG) {
+        NIXL_WARN << __FUNCTION__ << ": only an in-flight transfer request can be canceled";
+        return;
+    }
+    if (!req_hndl.engine->supportsCapability(nixl_backend_capability_t::XFER_CANCEL)) {
+        NIXL_DEBUG << "backend '" << req_hndl.engine->getType()
+                   << "' does not support canceling transfer requests";
+        return;
+    }
+    req_hndl.engine->cancelXfer(req_hndl.backendHandle);
+}
+
 /** Release only when safe; refusal preserves the request and its backend handle for retry. */
 nixl_status_t
 nixlAgent::releaseXferReq(nixlXferReqH *req_hndl) const {

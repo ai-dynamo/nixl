@@ -993,3 +993,18 @@ def test_loopback_prep_xfer_dlist(backend_name, loopback_local):
     finally:
         utils.free_passthru(src_addr)
         utils.free_passthru(dst_addr)
+
+
+def test_cancel_xfer_handle_returns_nothing(backend_name):
+    with _xfer_handle(backend_name) as (agent, handle):
+        state = agent.transfer(handle)
+        if state == "PROC":
+            # No plugin cancels yet, so the transfer still completes.
+            assert agent.cancel_xfer_handle(handle) is None
+        deadline = time.monotonic() + 5
+        while state == "PROC" and time.monotonic() < deadline:
+            state = agent.check_xfer_state(handle)
+        assert state == "DONE"
+        agent.release_xfer_handle(handle)
+        with pytest.raises(bindings.nixlInvalidParamError):
+            agent.cancel_xfer_handle(handle)
