@@ -147,6 +147,39 @@ private:
     size_t chunkEnd_ = 0;
 };
 
+struct stridedRun {
+    size_t count = 1;
+    size_t step = 1;
+};
+
+[[nodiscard, gnu::noinline]] stridedRun
+findStridedRun(const unsigned *local,
+               const unsigned *remote,
+               size_t i,
+               size_t desc_count,
+               const nixlMetaStrideDesc &local_run,
+               const nixlMetaStrideDesc &remote_run) noexcept {
+    const size_t local_delta = local[i + 1] - local[i];
+    if (local_delta == 0 || remote[i + 1] - remote[i] != 1 || remote_run.stride != remote_run.len) {
+        return {};
+    }
+
+    const size_t local_room = local_run.start_idx + local_run.count - local[i];
+    const size_t remote_room = remote_run.start_idx + remote_run.count - remote[i];
+    const size_t cap =
+        std::min(std::min((local_room - 1) / local_delta + 1, remote_room), desc_count - i);
+    size_t count = 1;
+    size_t exp_local = size_t{local[i]} + local_delta;
+    size_t exp_remote = size_t{remote[i]} + 1;
+    while (count < cap && local[i + count] == exp_local && remote[i + count] == exp_remote) {
+        ++count;
+        exp_local += local_delta;
+        ++exp_remote;
+    }
+
+    return count > 1 ? stridedRun{count, local_delta} : stridedRun{};
+}
+
 // Builds the transfer descriptors, merging consecutive pairs inside dense stride runs.
 // Inlined or IPA-cloned into its single caller, the merge loop gets slower code.
 [[gnu::noinline, gnu::noclone]] nixl_status_t
@@ -155,6 +188,7 @@ mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
              std::span<const int> local_indices,
              std::span<const int> remote_indices,
              bool skip_desc_merge,
+             bool allow_strided,
              nixl_meta_dlist_t &initiator_descs,
              nixl_meta_dlist_t &target_descs,
              size_t &total_bytes) {
@@ -177,6 +211,7 @@ mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
     const nixlMetaStrideDesc *remote_run = &empty_run;
     bool dense = false;
     nixlContinuationBitmap bitmap(local, remote, desc_count);
+    const bool detect_strided = allow_strided && !skip_desc_merge;
 
     size_t seq_count = 1;
     for (size_t i = 0; i < desc_count; i += seq_count) {
@@ -210,6 +245,7 @@ mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
         }
 
         seq_count = 1;
+        size_t local_step = 1;
         if (dense) [[likely]] {
             const size_t cap =
                 std::min(std::min(local_run->start_idx + local_run->count - local_idx,
@@ -218,8 +254,23 @@ mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
             seq_count += bitmap.countContinuations(i + 1, cap - 1);
         }
 
-        local_run->getMetaDesc(initiator_descs.emplace(), local_idx, seq_count);
-        remote_run->getMetaDesc(target_descs.emplace(), remote_idx, seq_count);
+        if (seq_count == 1 && detect_strided && i + 1 < desc_count) [[unlikely]] {
+            const stridedRun run =
+                findStridedRun(local, remote, i, desc_count, *local_run, *remote_run);
+            seq_count = run.count;
+            local_step = run.step;
+        }
+
+        const bool contiguous =
+            seq_count == 1 || (local_step == 1 && local_run->stride == local_run->len);
+        if (contiguous) {
+            local_run->getMetaDesc(initiator_descs.emplace(), local_idx, seq_count);
+            remote_run->getMetaDesc(target_descs.emplace(), remote_idx, seq_count);
+        } else {
+            initiator_descs.emplace(
+                local_run->getStridedMetaDesc(local_idx, seq_count, local_step));
+            target_descs.emplace(remote_run->getStridedMetaDesc(remote_idx, seq_count));
+        }
         total_bytes += local_run->len * seq_count;
     }
     return NIXL_SUCCESS;
@@ -1081,11 +1132,15 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
 
     size_t total_bytes = 0;
     const bool skip_desc_merge = extra_params && extra_params->skipDescMerge;
+    const nixl_backend_capability_t strided_capability = operation == NIXL_WRITE ?
+        nixl_backend_capability_t::STRIDED_WRITE :
+        nixl_backend_capability_t::STRIDED_READ;
     ret = mergeIndices(local_descs,
                        remote_descs,
                        local_indices,
                        remote_indices,
                        skip_desc_merge,
+                       backend->supportsCapability(strided_capability),
                        handle->initiatorDescs,
                        handle->targetDescs,
                        total_bytes);

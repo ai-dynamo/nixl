@@ -108,6 +108,8 @@ class nixlMetaDesc : public nixlBasicDesc {
   public:
         // To be able to point to any object
         nixlBackendMD* metadataP;
+        size_t strideCount = 0;
+        size_t strideStep = 0;
 
         // Reuse parent constructor without the metadata pointer
         using nixlBasicDesc::nixlBasicDesc;
@@ -117,6 +119,16 @@ class nixlMetaDesc : public nixlBasicDesc {
         nixlMetaDesc(uintptr_t addr, size_t len, uint64_t dev_id, nixlBackendMD *metadata)
             : nixlBasicDesc(addr, len, dev_id),
               metadataP(metadata) {}
+
+        [[nodiscard]] bool
+        isStrided() const noexcept {
+            return strideCount > 0;
+        }
+
+        [[nodiscard]] size_t
+        totalLen() const noexcept {
+            return isStrided() ? len * strideCount : len;
+        }
 
         // No serializer or deserializer, using parent not to expose the metadata
 
@@ -185,6 +197,15 @@ public:
         desc.len = len * size;
         desc.devId = devId;
         desc.metadataP = metadataP;
+    }
+
+    [[nodiscard]] nixlMetaDesc
+    getStridedMetaDesc(size_t idx, size_t size, size_t step = 1) const noexcept {
+        nixlMetaDesc d(
+            addr + static_cast<uintptr_t>(idx - start_idx) * stride, len, devId, metadataP);
+        d.strideCount = size;
+        d.strideStep = stride * step;
+        return d;
     }
 };
 
