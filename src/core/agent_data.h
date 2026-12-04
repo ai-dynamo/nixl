@@ -25,11 +25,48 @@
 #include "tracing/trace_context.h"
 #include "sync.h"
 
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <functional>
+#include <limits>
 #include <memory>
 
 using backend_list_t = std::vector<nixlBackendEngine*>;
+
+// Set of backends: bit N stands for the Nth created backend
+using backend_mask_t = uint64_t;
+
+// Maps backend engines to their bits in backend_mask_t and back
+class nixlBackendIds {
+public:
+    [[nodiscard]] bool
+    full() const noexcept {
+        return engines_.size() >= std::numeric_limits<backend_mask_t>::digits;
+    }
+
+    void
+    add(nixlBackendEngine *engine) {
+        engines_.push_back(engine);
+    }
+
+    [[nodiscard]] backend_mask_t
+    mask(const nixlBackendEngine *engine) const noexcept {
+        const size_t id = std::find(engines_.begin(), engines_.end(), engine) - engines_.begin();
+        return (id < engines_.size()) ? backend_mask_t{1} << id : backend_mask_t{0};
+    }
+
+    // Removes the first backend from the mask and returns it
+    [[nodiscard]] nixlBackendEngine *
+    pop(backend_mask_t &mask) const noexcept {
+        nixlBackendEngine *engine = engines_[std::countr_zero(mask)];
+        mask &= mask - 1;
+        return engine;
+    }
+
+private:
+    backend_list_t engines_;
+};
 
 // Implements nixlMetadataContext, which is the whole surface a metadata backend
 // sees of the agent: serialization, cache load and invalidation, nothing else.
@@ -70,6 +107,7 @@ class nixlAgentData final : public nixlMetadataContext {
         std::unordered_map<nixl_backend_t, std::atomic<bool>> traceContextUnsupported_;
         // Bookkeeping for local connection metadata and user handles per backend
         std::unordered_map<nixl_backend_t, std::unique_ptr<nixlBackendH>> backendHandles_;
+        nixlBackendIds backendIds_;
         std::unordered_map<nixl_backend_t, nixl_blob_t> connMd_;
         backend_map_t backendEngines_;
         // Owning shared_ptr per registration generation; weak refs in handles expire on
@@ -102,10 +140,17 @@ class nixlAgentData final : public nixlMetadataContext {
                      const nixl_blob_t &conn_info);
         nixl_status_t
         loadRemoteSections(const std::string &remote_name, nixlSerDes &sd);
-        [[nodiscard]] static backend_set_t
+        [[nodiscard]] backend_mask_t
         getBackends(const nixl_opt_args_t *opt_args,
                     const nixlMemSection &section,
-                    nixl_mem_t mem_type);
+                    nixl_mem_t mem_type) const;
+        [[nodiscard]] nixlBackendEngine *
+        findBackend(backend_mask_t backends,
+                    const nixl_xfer_dlist_t &local_descs,
+                    const nixl_xfer_dlist_t &remote_descs,
+                    const nixlRemoteSection &remote_section,
+                    nixl_meta_dlist_t &initiator_descs,
+                    nixl_meta_dlist_t &target_descs) const;
         void
         warnAboutEfaHardwareMismatch();
         void
