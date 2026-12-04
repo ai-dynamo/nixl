@@ -1196,9 +1196,20 @@ nixlLibfabricRailManager::progressActiveRails(ProgressCudaDevice cuda_device) {
         bool active = false;
 
         ~CudaCtxRestorer() {
+            if (!active) {
+                return;
+            }
             CUcontext current = nullptr;
-            if (active && cuCtxGetCurrent(&current) == CUDA_SUCCESS && current != saved) {
-                cuCtxSetCurrent(saved);
+            const auto get_status = cuCtxGetCurrent(&current);
+            if (get_status != CUDA_SUCCESS) {
+                NIXL_ERROR << "Failed to get current context before restoration: "
+                           << static_cast<int>(get_status);
+            } else if (current != saved) {
+                const auto set_status = cuCtxSetCurrent(saved);
+                if (set_status != CUDA_SUCCESS) {
+                    NIXL_ERROR << "Failed to restore caller's context: "
+                               << static_cast<int>(set_status);
+                }
             }
         }
     } ctx_restorer;
