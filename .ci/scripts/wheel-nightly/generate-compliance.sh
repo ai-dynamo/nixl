@@ -19,8 +19,10 @@
 # compliance attach in this pipeline.
 #
 # Usage: generate-compliance.sh <nixl-build-wheel build number>
-# Env: WHEEL_REPO_URL, ARTIFACTORY_USER, ARTIFACTORY_TOKEN. Writes
-# compliance-folder-url.txt (consumed by trigger-gitlab-dev-release.sh).
+# Env: WHEEL_REPO_URL, ARTIFACTORY_USER, ARTIFACTORY_TOKEN. Publishes
+# dev/<build>/compliance-<build>.zip; trigger-gitlab-dev-release.sh derives
+# that same path rather than reading a file this step wrote (not guaranteed
+# visible to the next step in this matrix runner).
 
 set +x
 WHEEL_BUILD="${1:-}"
@@ -146,6 +148,4 @@ ZIP="compliance-${WHEEL_BUILD}.zip"
 zip -q "${ZIP}" python-deps.csv rust-deps.csv cpp-deps.csv "${NOTE}"
 curl -fsSL -u "${ARTIFACTORY_USER}:${ARTIFACTORY_TOKEN}" -T "${ZIP}" "${FOLDER_URL}/${ZIP}"
 
-cd - >/dev/null
-echo "${FOLDER_URL}/${ZIP}" > compliance-folder-url.txt
 echo "Published ${FOLDER_URL}/${ZIP}"

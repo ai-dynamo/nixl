@@ -37,10 +37,15 @@ grep -q '^  "complete": true,$' build-manifest.json \
   || { echo "ERROR: dev/${WHEEL_BUILD} holds version '${VERSION}', not a dev version"; exit 1; }
 echo "Dev wheel set dev/${WHEEL_BUILD}: nixl ${VERSION} @ ${COMMIT}"
 
-# Written by generate-compliance.sh, best-effort (step failure there is only
-# logged, not fatal) — empty if that step didn't produce anything.
+# generate-compliance.sh's output path is deterministic from WHEEL_BUILD, so
+# this is derived rather than read from a file it wrote: the matrix runner
+# doesn't guarantee a workspace file from one step is visible to the next.
+# Best-effort (a failure in that step is only logged, not fatal) - HEAD-check
+# so an empty/missing zip doesn't get passed down as a broken URL.
+COMPLIANCE_CANDIDATE="${FOLDER_URL}/compliance-${WHEEL_BUILD}.zip"
 COMPLIANCE_URL=""
-[ -f compliance-folder-url.txt ] && COMPLIANCE_URL="$(cat compliance-folder-url.txt)"
+curl -fsSL --head -u "${ARTIFACTORY_USER}:${ARTIFACTORY_TOKEN}" "${COMPLIANCE_CANDIDATE}" >/dev/null 2>&1 \
+  && COMPLIANCE_URL="${COMPLIANCE_CANDIDATE}"
 
 # One attempt, no retry: a POST whose response is lost may still have
 # created the pipeline, and a retry would start a second one.
