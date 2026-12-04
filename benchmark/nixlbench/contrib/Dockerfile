@@ -411,8 +411,14 @@ RUN echo "/usr/local/nixl/lib/$ARCH-linux-gnu" > /etc/ld.so.conf.d/nixl.conf && 
     echo "/usr/local/nixl/lib/$ARCH-linux-gnu/plugins" >> /etc/ld.so.conf.d/nixl.conf && \
     ldconfig
 
+# The python package is a separate meson build (own build dir), so give it the staged real SDK's paths too;
+# the mock in /usr/local needs no options.
 RUN ./contrib/tomlutil.py --wheel-name nixl-cu13 pyproject.toml && \
-    uv pip install --system . && \
+    WQS_SETUP_ARGS="" && \
+    if [ -n "$WQS_SDK_DIR" ]; then \
+        WQS_SETUP_ARGS="-Csetup-args=-Dwqs_inc_path=/opt/wqs/include -Csetup-args=-Dwqs_lib_path=/opt/wqs/lib"; \
+    fi && \
+    uv pip install --system $WQS_SETUP_ARGS . && \
     uv pip install --system \
         build/src/bindings/python/nixl-meta/nixl-*.whl
 
