@@ -609,4 +609,13 @@ else
         fi
     fi
     ninja -j"$NPROC" -C ${NIXLBENCH_BUILD_DIR} && ninja -j"$NPROC" -C ${NIXLBENCH_BUILD_DIR} install
+
+    # nixlbench's meson.build skips tests/ in release builds. Build the WQS mock integration test
+    # (tests/wqs_integration_test.cpp) from a separate debug build dir and install only its binary,
+    # so the release nixlbench installed above is the one the test drives.
+    if [ -f tests/wqs_integration_test.cpp ]; then
+        meson setup ${NIXLBENCH_BUILD_DIR}_tests -Dnixl_path=${INSTALL_DIR} -Dprefix=${INSTALL_DIR} --buildtype=debug
+        ninja -j"$NPROC" -C ${NIXLBENCH_BUILD_DIR}_tests tests/nixlbench_tests
+        cp ${NIXLBENCH_BUILD_DIR}_tests/tests/nixlbench_tests ${INSTALL_DIR}/bin/
+    fi
 fi
