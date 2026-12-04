@@ -134,7 +134,12 @@ env -u UCX_NET_DEVICES gtest-parallel --workers=1 --serialize_test_cases ./bin/g
 # WQS plugin unit tests (injected client; need neither hugepages nor a WQS service). The test
 # binary is not installed, so run it from the build tree; libwqs_store.so (wqs_mock) is
 # resolved through ${INSTALL_DIR}/lib. Skipped when the WQS plugin was not built.
-wqs_unit="${WORKSPACE_DIR}/${NIXL_BUILD_DIR:-nixl_build}/test/gtest/unit/plugins/wqs/wqs_unit"
+nixl_build_dir="${NIXL_BUILD_DIR:-nixl_build}"
+case "${nixl_build_dir}" in
+    /*) ;;
+    *) nixl_build_dir="${WORKSPACE_DIR}/${nixl_build_dir}" ;;
+esac
+wqs_unit="${nixl_build_dir}/test/gtest/unit/plugins/wqs/wqs_unit"
 if [ -x "${wqs_unit}" ]; then
     "${wqs_unit}"
 else
