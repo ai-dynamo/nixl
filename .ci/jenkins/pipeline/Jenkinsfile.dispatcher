@@ -278,9 +278,11 @@ currentBuild.description = githubHelper.getBuildDescription()
 def leafJobs = [
     'non-gpu':         [job: 'nixl-ci-non-gpu',            components: []],
     'gpu':             [job: 'nixl-ci-gpu',                components: []],
+    'cmx':             [job: 'nixl-ci-cmx',                components: []],
     'dl-gpu':          [job: 'nixl-ci-dl-gpu',             components: []],
     'dl-gpu-ep':       [job: 'nixl-ci-dl-gpu-ep',          components: []],
     'gpu-vr':          [job: 'nixl-ci-gpu-vr',             components: []],
+    'gpu-vr-ep':       [job: 'nixl-ci-gpu-vr-ep',          components: []],
     'wheel':           [job: 'nixl-ci-build-wheel',        components: []],
     'sanitizers':      [job: 'nixl-ci-test-sanitizers',    components: []],
     'build-container': [job: 'nixl-ci-build-container-pr', components: []],
