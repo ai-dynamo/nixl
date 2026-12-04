@@ -267,7 +267,7 @@ else
 endif
 
 if cuda_dep.found()
-    add_languages('CUDA')
+    add_languages('CUDA', native: false)
     cuda = import('unstable-cuda')
     nvcc = meson.get_compiler('cuda')
 
