@@ -80,6 +80,20 @@ done
 
 kill -9 $REDIS_PID 2>/dev/null || true
 
+# WQS storage backend against the wqs_mock SDK (process-local store, single process, no service).
+if [ -f "${NIXL_PLUGIN_DIR}/libplugin_WQS.so" ]; then
+    for op_type in READ WRITE; do
+        run_nixlbench_one_worker --backend WQS --op_type $op_type --check_consistency \
+            --wqs_unix_path /unused/wqs_mock --wqs_staging_pool_bytes 8388608
+    done
+    # The plugin's own nixlbench integration test (threads, batches, odd sizes, re-register, hugepage
+    # cases that skip themselves without hugepages), run against the mock.
+    NIXLBENCH_WQS_MOCK_TEST=1 NIXLBENCH_BINARY=${INSTALL_DIR}/bin/nixlbench \
+        ./bin/nixlbench_tests --gtest_filter='*wqsIntegrationTest*'
+else
+    echo "WQS plugin not built; skipping WQS nixlbench tests"
+fi
+
 if $HAS_GPU ; then
     seg_types="VRAM DRAM"
 else
