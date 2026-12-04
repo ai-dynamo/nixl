@@ -389,11 +389,21 @@ message FenceOwner {
   uint64 request_seq = 3;
 }
 
-// Manager to slot owner: replace the published Local binding with a fence.
+// What the slot owner does with its entry for the key when it installs a fence.
+enum ReadFenceKind {
+  READ_FENCE_KIND_UNSPECIFIED = 0;
+  // Keep the entry but stop local reads of it until a ResolveReadFence arrives.
+  READ_FENCE_KIND_HOLD = 1;
+  // Remove the entry if it still names old_slot_ref. No ResolveReadFence follows.
+  READ_FENCE_KIND_REMOVE = 2;
+}
+
+// Manager to slot owner: stop local reads of the published Local binding.
 message InstallReadFence {
   FenceOwner fence_owner = 1;
   ObjectId object_id = 2;
   SlotRef old_slot_ref = 3;
+  ReadFenceKind kind = 4;
 }
 
 // Slot owner to Manager: the read fence is installed.
@@ -403,10 +413,15 @@ message ReadFenceInstalled {
   SlotRef old_slot_ref = 3;
 }
 
-// Manager to slot owner: resolve a previously installed read fence.
+// Manager to slot owner: resolve a previously installed read fence. The
+// resolution changes the owner's entry for object_id only while that entry
+// still names old_slot_ref; otherwise the owner only lifts the fence, because
+// a newer binding it already learned about must not be undone.
 message ResolveReadFence {
   FenceOwner fence_owner = 1;
   ObjectId object_id = 2;
+  // The fenced Local binding, as sent in InstallReadFence.
+  SlotRef old_slot_ref = 6;
   oneof resolution {
     // A pre-swap operation aborted; restore the old Local binding.
     RestoreOldBinding restore_old = 3;

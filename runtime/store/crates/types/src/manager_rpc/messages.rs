@@ -921,6 +921,10 @@ pub fn install_read_fence_to_wire(request: &d::InstallReadFence) -> wire::Instal
         fence_owner: Some(fence_owner_to_wire(request.fence_owner())),
         object_id: Some(object_id_to_wire(request.object_id())),
         old_slot_ref: Some(slot_ref_to_wire(request.slot_ref())),
+        kind: match request.kind() {
+            d::ReadFenceKind::Hold => wire::ReadFenceKind::Hold,
+            d::ReadFenceKind::Remove => wire::ReadFenceKind::Remove,
+        } as i32,
     }
 }
 
@@ -928,6 +932,11 @@ pub fn install_read_fence_from_wire(
     request: wire::InstallReadFence,
     limits: d::IdentifierLimits,
 ) -> Result<d::InstallReadFence, WireToDomainError> {
+    let kind = match wire::ReadFenceKind::try_from(request.kind) {
+        Ok(wire::ReadFenceKind::Hold) => d::ReadFenceKind::Hold,
+        Ok(wire::ReadFenceKind::Remove) => d::ReadFenceKind::Remove,
+        _ => return Err(unsupported("install_read_fence.kind", request.kind)),
+    };
     Ok(d::InstallReadFence::new(
         fence_owner_from_wire(request.fence_owner, "install_read_fence.fence_owner")?,
         object_id_from_wire(request.object_id, limits, "install_read_fence.object_id")?,
@@ -935,6 +944,7 @@ pub fn install_read_fence_from_wire(
             request.old_slot_ref,
             "install_read_fence.old_slot_ref",
         )?)?,
+        kind,
     ))
 }
 
@@ -965,6 +975,7 @@ pub fn resolve_read_fence_to_wire(request: &d::ResolveReadFence) -> wire::Resolv
     wire::ResolveReadFence {
         fence_owner: Some(fence_owner_to_wire(request.fence_owner())),
         object_id: Some(object_id_to_wire(request.object_id())),
+        old_slot_ref: Some(slot_ref_to_wire(request.slot_ref())),
         resolution: Some(match request.resolution() {
             d::FenceResolution::RestoreOld => Resolution::RestoreOld(wire::RestoreOldBinding {}),
             d::FenceResolution::RemoveOld => Resolution::RemoveOld(wire::RemoveOldBinding {}),
@@ -982,12 +993,21 @@ pub fn resolve_read_fence_from_wire(
     use wire::resolve_read_fence::Resolution;
     let fence_owner = fence_owner_from_wire(request.fence_owner, "resolve_read_fence.fence_owner")?;
     let object_id = object_id_from_wire(request.object_id, limits, "resolve_read_fence.object_id")?;
+    let slot_ref = slot_ref_from_wire(required(
+        request.old_slot_ref,
+        "resolve_read_fence.old_slot_ref",
+    )?)?;
     let resolution = match required(request.resolution, "resolve_read_fence.resolution")? {
         Resolution::RestoreOld(_) => d::FenceResolution::RestoreOld,
         Resolution::RemoveOld(_) => d::FenceResolution::RemoveOld,
         Resolution::ReplaceWith(slot) => d::FenceResolution::ReplaceWith(slot_ref_from_wire(slot)?),
     };
-    Ok(d::ResolveReadFence::new(fence_owner, object_id, resolution))
+    Ok(d::ResolveReadFence::new(
+        fence_owner,
+        object_id,
+        slot_ref,
+        resolution,
+    ))
 }
 
 pub fn read_fence_resolved_to_wire(response: &d::ReadFenceResolved) -> wire::ReadFenceResolved {
@@ -1225,12 +1245,21 @@ mod tests {
             d::RequestSeq::new(5),
         );
         let slot = slot_ref_from_wire(slot()).unwrap();
+        let replacement = slot_ref_from_wire(wire::SlotRef {
+            peer_id: 9,
+            slot_index: 1,
+            pool_epoch: 8,
+            slot_generation: 12,
+        })
+        .unwrap();
 
-        let install = d::InstallReadFence::new(owner, domain_object(), slot);
-        assert_eq!(
-            install_read_fence_from_wire(install_read_fence_to_wire(&install), LIMITS).unwrap(),
-            install
-        );
+        for kind in [d::ReadFenceKind::Hold, d::ReadFenceKind::Remove] {
+            let install = d::InstallReadFence::new(owner, domain_object(), slot, kind);
+            assert_eq!(
+                install_read_fence_from_wire(install_read_fence_to_wire(&install), LIMITS).unwrap(),
+                install
+            );
+        }
         let installed = d::ReadFenceInstalled::new(owner, domain_object(), slot);
         assert_eq!(
             read_fence_installed_from_wire(read_fence_installed_to_wire(&installed), LIMITS)
@@ -1240,9 +1269,9 @@ mod tests {
         for resolution in [
             d::FenceResolution::RestoreOld,
             d::FenceResolution::RemoveOld,
-            d::FenceResolution::ReplaceWith(slot),
+            d::FenceResolution::ReplaceWith(replacement),
         ] {
-            let resolve = d::ResolveReadFence::new(owner, domain_object(), resolution);
+            let resolve = d::ResolveReadFence::new(owner, domain_object(), slot, resolution);
             assert_eq!(
                 resolve_read_fence_from_wire(resolve_read_fence_to_wire(&resolve), LIMITS).unwrap(),
                 resolve
@@ -1270,11 +1299,28 @@ mod tests {
                     fence_owner: None,
                     object_id: Some(object()),
                     old_slot_ref: Some(slot()),
+                    kind: wire::ReadFenceKind::Hold as i32,
                 },
                 LIMITS
             )
             .unwrap_err(),
             missing("install_read_fence.fence_owner")
+        );
+        assert_eq!(
+            install_read_fence_from_wire(
+                wire::InstallReadFence {
+                    fence_owner: Some(fence_owner()),
+                    object_id: Some(object()),
+                    old_slot_ref: Some(slot()),
+                    kind: wire::ReadFenceKind::Unspecified as i32,
+                },
+                LIMITS
+            )
+            .unwrap_err(),
+            WireToDomainError::UnsupportedEnumValue {
+                field: "install_read_fence.kind",
+                value: 0,
+            }
         );
         assert_eq!(
             read_fence_installed_from_wire(
@@ -1293,6 +1339,7 @@ mod tests {
                 wire::ResolveReadFence {
                     fence_owner: None,
                     object_id: Some(object()),
+                    old_slot_ref: Some(slot()),
                     resolution: Some(wire::resolve_read_fence::Resolution::RemoveOld(
                         wire::RemoveOldBinding {}
                     )),
@@ -1334,12 +1381,28 @@ mod tests {
                 wire::ResolveReadFence {
                     fence_owner: Some(fence_owner()),
                     object_id: Some(object()),
+                    old_slot_ref: Some(slot()),
                     resolution: None,
                 },
                 LIMITS
             )
             .unwrap_err(),
             missing("resolve_read_fence.resolution")
+        );
+        assert_eq!(
+            resolve_read_fence_from_wire(
+                wire::ResolveReadFence {
+                    fence_owner: Some(fence_owner()),
+                    object_id: Some(object()),
+                    old_slot_ref: None,
+                    resolution: Some(wire::resolve_read_fence::Resolution::RemoveOld(
+                        wire::RemoveOldBinding {}
+                    )),
+                },
+                LIMITS
+            )
+            .unwrap_err(),
+            missing("resolve_read_fence.old_slot_ref")
         );
     }
 

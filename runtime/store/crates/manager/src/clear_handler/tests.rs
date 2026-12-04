@@ -70,7 +70,12 @@ fn install(peer_id: PeerId, slot_ref: SlotRef) -> ManagerOutbound {
         requester.rpc_session_id,
         requester.request_seq,
     );
-    ManagerOutbound::InstallReadFence(InstallReadFence::new(owner, object(), slot_ref))
+    ManagerOutbound::InstallReadFence(InstallReadFence::new(
+        owner,
+        object(),
+        slot_ref,
+        ReadFenceKind::Hold,
+    ))
 }
 
 fn resolve(slot_ref: SlotRef) -> ManagerOutbound {

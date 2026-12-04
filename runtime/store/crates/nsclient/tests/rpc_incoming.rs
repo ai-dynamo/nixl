@@ -35,6 +35,7 @@ fn install(session: u64, sequence: u64) -> wire::Message {
                     pool_epoch: 7,
                     slot_generation: 8,
                 }),
+                kind: wire::ReadFenceKind::Remove as i32,
             },
         )),
     }
@@ -87,6 +88,9 @@ fn all_manager_request_types_have_business_controlled_responses() {
         .respond(installed(&request.payload))
         .unwrap();
     assert_installed(&receive(&mut stream), &first);
+    let Some(wire::message::Payload::InstallReadFence(fenced)) = &first.payload else {
+        panic!("test request has wrong payload");
+    };
 
     let resolve = wire::ResolveReadFence {
         fence_owner: Some(wire::FenceOwner {
@@ -98,6 +102,7 @@ fn all_manager_request_types_have_business_controlled_responses() {
             namespace: b"incoming-test".to_vec(),
             key: b"resolved".to_vec(),
         }),
+        old_slot_ref: fenced.old_slot_ref,
         resolution: Some(wire::resolve_read_fence::Resolution::RemoveOld(
             wire::RemoveOldBinding {},
         )),

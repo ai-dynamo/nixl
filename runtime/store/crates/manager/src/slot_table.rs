@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex};
 
 use nixl_store_types::internal::{
     AcquireSeqNum, AllocationAuthority, DrainWithInvalidate, FenceOwner, InstallReadFence,
-    LocalPublish, ObjectId, PeerId, PoolEpoch, ReleaseAuthorization, RequestSeq, RpcSessionId,
-    SegmentId, SegmentRef, SlotBufferRef, SlotGeneration, SlotId, SlotIndex, SlotRef,
+    LocalPublish, ObjectId, PeerId, PoolEpoch, ReadFenceKind, ReleaseAuthorization, RequestSeq,
+    RpcSessionId, SegmentId, SegmentRef, SlotBufferRef, SlotGeneration, SlotId, SlotIndex, SlotRef,
 };
 use thiserror::Error;
 use tracing::{debug, trace};
@@ -615,6 +615,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
                 pending
                     .base_version
                     .expect("Local Update always has a base version"),
+                ReadFenceKind::Hold,
             ));
         }
         Ok(UpsertAdmission::from_pending(pending, false, None))

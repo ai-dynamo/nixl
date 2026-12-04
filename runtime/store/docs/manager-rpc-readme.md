@@ -300,9 +300,14 @@ proposal; any other refusal gets a Global placement.
 The intended protocol for a bound slot, which nothing sends yet: a Local slot
 is freed only when both hold: the Manager has sent `ReleaseAuthorization` for
 it, and no local reader on the owner still uses it. Before a binding changes,
-the Manager is to fence the owner's local reads with `InstallReadFence` and
-later resolve the fence with `ResolveReadFence` (restore, remove, or replace).
-Each fence message names its `FenceOwner`, the client request that caused it.
+the Manager is to fence the owner's local reads with `InstallReadFence`. A
+Clear's fence (`kind: Remove`) also removes the owner's entry for the key, so
+the Clear completes when the owner acknowledges it, with no further message.
+An Update's fence (`kind: Hold`) keeps the entry until `ResolveReadFence`
+(restore, remove, or replace) ends it, which applies only while the owner's
+entry still names the fenced slot. A Clear that takes over an Update's fence
+ends it with `RemoveOld`. Each fence message names its `FenceOwner`, the client
+request that caused it.
 
 Current state: the Manager binds accepted proposals, but registration still
 rejects Local segments, so this does not happen outside tests. NSClient sends

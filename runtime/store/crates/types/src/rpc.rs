@@ -390,16 +390,28 @@ pub enum ClearResponse {
     },
 }
 
-/// Manager to slot owner, first phase of a local clear: move the key's local
-/// index entry from published to Manager-resolve, so local resolution falls
-/// through to the Manager. Sent and acknowledged before the binding is removed,
-/// so no reader can resolve the key locally after the clear is visible.
+/// Manager to slot owner: stop local reads of a published Local binding, so
+/// local resolution of the key falls through to the Manager. Sent and
+/// acknowledged before the binding changes, so no reader can resolve the key
+/// locally after the change is visible.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InstallReadFence {
     fence_owner: FenceOwner,
     object_id: ObjectId,
     /// The Local binding being fenced (`old_slot_ref` on the wire).
     slot_ref: SlotRef,
+    kind: ReadFenceKind,
+}
+
+/// What the slot owner does with its entry for the key when it installs a fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadFenceKind {
+    /// Keep the entry, but stop local reads of it until a `ResolveReadFence`
+    /// says how the fence ends. An Update uses this, since it may abort.
+    Hold,
+    /// Remove the entry if it still names the fenced slot. A Clear uses this,
+    /// and no `ResolveReadFence` follows.
+    Remove,
 }
 
 /// Slot owner to Manager: the read fence is installed and no further local
@@ -413,7 +425,7 @@ pub struct ReadFenceInstalled {
 
 /// The client request that owns a read fence: the Clear or Update that made
 /// the Manager install it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct FenceOwner {
     peer_id: PeerId,
     session_id: RpcSessionId,
@@ -431,11 +443,15 @@ pub enum FenceResolution {
     ReplaceWith(SlotRef),
 }
 
-/// Manager to slot owner: resolve a previously installed read fence.
+/// Manager to slot owner: resolve a previously installed read fence. The
+/// resolution applies only while the owner's entry for the key still names
+/// `slot_ref`; otherwise the owner only lifts the fence.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolveReadFence {
     fence_owner: FenceOwner,
     object_id: ObjectId,
+    /// The fenced Local binding (`old_slot_ref` on the wire).
+    slot_ref: SlotRef,
     resolution: FenceResolution,
 }
 
@@ -1268,11 +1284,17 @@ impl Heartbeat {
 }
 
 impl InstallReadFence {
-    pub const fn new(fence_owner: FenceOwner, object_id: ObjectId, slot_ref: SlotRef) -> Self {
+    pub const fn new(
+        fence_owner: FenceOwner,
+        object_id: ObjectId,
+        slot_ref: SlotRef,
+        kind: ReadFenceKind,
+    ) -> Self {
         Self {
             fence_owner,
             object_id,
             slot_ref,
+            kind,
         }
     }
 
@@ -1286,6 +1308,10 @@ impl InstallReadFence {
 
     pub const fn slot_ref(&self) -> SlotRef {
         self.slot_ref
+    }
+
+    pub const fn kind(&self) -> ReadFenceKind {
+        self.kind
     }
 }
 
@@ -1337,11 +1363,13 @@ impl ResolveReadFence {
     pub const fn new(
         fence_owner: FenceOwner,
         object_id: ObjectId,
+        slot_ref: SlotRef,
         resolution: FenceResolution,
     ) -> Self {
         Self {
             fence_owner,
             object_id,
+            slot_ref,
             resolution,
         }
     }
@@ -1352,6 +1380,10 @@ impl ResolveReadFence {
 
     pub const fn object_id(&self) -> &ObjectId {
         &self.object_id
+    }
+
+    pub const fn slot_ref(&self) -> SlotRef {
+        self.slot_ref
     }
 
     pub const fn resolution(&self) -> FenceResolution {

@@ -18,7 +18,7 @@ use std::sync::Mutex;
 
 use nixl_store_types::internal::{
     AllocationAuthority, ClearResponse, ClearRpcError, DrainWithInvalidate, FenceOwner,
-    InstallReadFence, ObjectId, PeerId, RequestSeq, RpcSessionId, SlotRef,
+    InstallReadFence, ObjectId, PeerId, ReadFenceKind, RequestSeq, RpcSessionId, SlotRef,
 };
 use tracing::{trace, warn};
 
@@ -275,7 +275,12 @@ impl ClearHandler {
     }
 
     fn install_fence(owner: FenceOwner, object_id: ObjectId, slot_ref: SlotRef) -> ManagerOutbound {
-        ManagerOutbound::InstallReadFence(InstallReadFence::new(owner, object_id, slot_ref))
+        ManagerOutbound::InstallReadFence(InstallReadFence::new(
+            owner,
+            object_id,
+            slot_ref,
+            ReadFenceKind::Hold,
+        ))
     }
 }
 

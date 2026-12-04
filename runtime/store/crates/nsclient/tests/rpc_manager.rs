@@ -92,6 +92,7 @@ fn exchange_requests(
                 pool_epoch: 1,
                 slot_generation: 2,
             }),
+            kind: wire::ReadFenceKind::Remove as i32,
         };
         let manager_sequence = manager_rpc
             .install_read_fence(manager_credits.pop().unwrap(), fence.clone())
