@@ -28,6 +28,7 @@ nixl_common_deps = [
     absl_synchronization_dep,
     tomlplusplus_dep,
     dependency('asio', version: '>=1.38.2', required: true, fallback: ['asio']),
+    thread_dep,
 ]
 
 # Get git commit hash

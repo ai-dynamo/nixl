@@ -31,6 +31,13 @@ ARG BASE_IMAGE_TAG="13.4.2-devel-ubi8"
 # image instead of building wheel_base locally (CI caching). Default builds wheel_base here.
 ARG wheel_base=wheel_base
 
+# Defaults to scratch (SW-only); pass WEBRTC_IMAGE=<tag> when building with
+# GPUDirect-TCPXO hardware support (ENABLE_GPUDIRECT_TCPXO_HW=true).
+ARG WEBRTC_IMAGE="scratch"
+ARG ABSL_TAG="20260526.0"
+ARG WGET_RETRY_OPTS="--tries=10 --waitretry=15 --retry-connrefused --retry-on-http-error=429,500,502,503,504 --no-http-keep-alive --timeout=30 --read-timeout=60"
+ARG GIT_TERMINAL_PROMPT=0
+
 # CUDA donor stage — copies the toolkit and cuObject client pkg-config files
 # onto the manylinux base. The cuobjclient*.pc files are staged in a separate
 # directory so they survive the copy even if /usr/lib64/pkgconfig has noise.
@@ -87,12 +94,13 @@ ENV CMAKE_INSTALL_ALWAYS=1
 ARG LIBFABRIC_VERSION="v1.21.0"
 ARG HWLOC_VERSION="2.12.2"
 ARG BUILD_TYPE="release"
-ARG ABSL_TAG="20260526.0"
+ARG ABSL_TAG
 ARG GRPC_TAG="v1.85.0"
+ARG PROTOBUF_TAG="v33.4"
 ARG HIREDIS_VERSION="1.4.0"
 ARG LIBURING_VERSION="2.14"
 ARG WQS_MOCK_REF="9c7b464a8e2c0ba9f333846cb57b578cad9294b8"
-ARG WGET_RETRY_OPTS="--tries=10 --waitretry=15 --retry-connrefused --retry-on-http-error=429,500,502,503,504 --no-http-keep-alive --timeout=30 --read-timeout=60"
+ARG WGET_RETRY_OPTS
 ARG NPROC
 
 RUN yum groupinstall -y 'Development Tools' &&  \
@@ -117,9 +125,6 @@ RUN yum groupinstall -y 'Development Tools' &&  \
     ninja-build \
     openssl \
     openssl-devel \
-    protobuf-compiler \
-    protobuf-c-devel \
-    protobuf-devel \
     libibverbs \
     libibverbs-devel \
     rdma-core \
@@ -175,7 +180,7 @@ WORKDIR /workspace
 
 # CI supplies a github.com credential as the optional "ghconfig" build secret;
 # without it these clones stay anonymous. RUN --mount needs BuildKit or podman.
-ARG GIT_TERMINAL_PROMPT=0
+ARG GIT_TERMINAL_PROMPT
 
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone --depth 1 --branch release-2.1.13-stable https://github.com/libevent/libevent.git && \
     cmake -S libevent -B libevent/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
@@ -233,6 +238,22 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone https://gi
     make install && \
     ldconfig
 
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone --recurse-submodules -b ${PROTOBUF_TAG} --depth 1 --shallow-submodules https://github.com/protocolbuffers/protobuf.git && \
+    cd protobuf && \
+    mkdir build && \
+    cmake -S . -B build \
+          -DCMAKE_CXX_STANDARD=20 \
+          -DCMAKE_INSTALL_PREFIX=/usr/local \
+          -Dprotobuf_BUILD_TESTS=OFF \
+          -DBUILD_SHARED_LIBS=ON \
+          -DCMAKE_BUILD_TYPE=Release \
+          -Dprotobuf_ABSL_PROVIDER=package && \
+    cmake --build build --parallel ${NPROC:-$(nproc)} && \
+    cmake --install build && \
+    ldconfig
+
+ENV PKG_CONFIG_PATH=/usr/local/lib64/pkgconfig:/usr/local/lib/pkgconfig:$PKG_CONFIG_PATH
+
 ARG GRPC_NPROC
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone --recurse-submodules -b ${GRPC_TAG} --depth 1 --shallow-submodules https://github.com/grpc/grpc && \
     cd grpc && \
@@ -250,7 +271,7 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone --recurse-
     -Dabsl_DIR=/usr/local/lib/cmake/absl \
     -DgRPC_SSL_PROVIDER=package \
     -DgRPC_ABSL_PROVIDER=package \
-    -DgRPC_PROTOBUF_PROVIDER=module \
+    -DgRPC_PROTOBUF_PROVIDER=package \
     -DgRPC_ZLIB_PROVIDER=package ../.. && \
     make -j${GRPC_NPROC:-$(nproc)} && \
     make install && \
@@ -262,6 +283,7 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig cd /workspace && \
     git clone --depth 1 https://github.com/etcd-cpp-apiv3/etcd-cpp-apiv3.git && \
     cd etcd-cpp-apiv3 && \
     sed -i '/^find_dependency(cpprestsdk)$/d' etcd-cpp-api-config.in.cmake && \
+    sed -i 's/find_dependency(Protobuf)/find_dependency(Protobuf CONFIG)/' etcd-cpp-api-config.in.cmake && \
     mkdir build && cd build && \
     cmake .. -DBUILD_ETCD_CORE_ONLY=ON -DCMAKE_BUILD_TYPE=Release -DETCD_CMAKE_CXX_STANDARD=20 -DCMAKE_CXX_STANDARD=20 && \
     make -j${NPROC:-$(nproc)} && make install
@@ -507,6 +529,9 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig cd /usr/local/src &&
      make -j install-strip &&        \
      ldconfig
 
+# Define webrtc stage after wheel_base so `--target wheel_base` builds never resolve it.
+FROM ${WEBRTC_IMAGE} AS webrtc
+
 FROM $wheel_base AS wheel
 
 ARG ARCH="x86_64"
@@ -517,6 +542,37 @@ ARG UCX_SONAME_SUFFIX=""
 ARG NPROC=1
 ARG UCX_SPCX_PLUGIN_VERSION=""
 ARG INFINIA_PLUGIN_VERSION=""
+
+ARG ENABLE_GPUDIRECT_TCPXO_HW="false"
+ARG RXDM_DXS_INSTALL_PATH="/usr/local/lib"
+ARG FASTRAK_RXDM_URI=""
+ARG DXS_CLIENT_URI=""
+ARG ABSL_TAG
+ARG WGET_RETRY_OPTS
+ARG GIT_TERMINAL_PROMPT
+ARG BAZELISK_VERSION="v1.28.1"
+ARG BAZELISK_SHA256="22e7d3a188699982f661cf4687137ee52d1f24fec1ec893d91a6c4d791a75de8"
+
+# Copy pre-built WebRTC from webrtc stage.
+COPY --from=webrtc / /usr/local/webrtc/
+
+COPY contrib/gcp-rxdm-dxs/prepare_source.sh contrib/gcp-rxdm-dxs/build_rxdm.sh /workspace/contrib/gcp-rxdm-dxs/
+COPY contrib/gcp-rxdm-dxs/tcpxo_rxdm_module.bazel \
+     contrib/gcp-rxdm-dxs/rxdm.patch \
+     /tmp/gcp-rxdm-dxs/
+# Use POSIX positional parameters instead of bash arrays for /bin/sh (dash) compatibility.
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig if [ "$ENABLE_GPUDIRECT_TCPXO_HW" = "true" ]; then \
+        wget ${WGET_RETRY_OPTS} -O /usr/local/bin/bazel \
+            "https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}/bazelisk-linux-amd64" && \
+        echo "${BAZELISK_SHA256}  /usr/local/bin/bazel" | sha256sum -c - && \
+        chmod +x /usr/local/bin/bazel && \
+        set -- -o /workspace/gcp-rxdm-dxs -f /tmp/gcp-rxdm-dxs -s /workspace/contrib/gcp-rxdm-dxs -a "$ABSL_TAG" && \
+        if [ -n "$FASTRAK_RXDM_URI" ]; then set -- "$@" -r "$FASTRAK_RXDM_URI"; fi && \
+        if [ -n "$DXS_CLIENT_URI" ]; then set -- "$@" -d "$DXS_CLIENT_URI"; fi && \
+        /workspace/contrib/gcp-rxdm-dxs/prepare_source.sh "$@" && \
+        /workspace/gcp-rxdm-dxs/build_rxdm.sh -d "$RXDM_DXS_INSTALL_PATH" -j "${NPROC:-$(nproc)}"; \
+    fi && \
+    rm -rf /tmp/gcp-rxdm-dxs
 
 COPY . /workspace/nixl
 WORKDIR /workspace/nixl
