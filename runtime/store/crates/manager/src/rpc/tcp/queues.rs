@@ -390,7 +390,14 @@ impl Shared {
     ) -> Result<Vec<RequestCredit>, RpcError> {
         let state = self.lock();
         let connection = Self::current(&state, peer, session)?;
-        let Some(permits) = self.credits.reserve(peer.get(), count) else {
+        let Some(credits) = self
+            .credits
+            .reserve_with(peer.get(), count, |permit| RequestCredit {
+                session: connection.session.clone(),
+                peer_id: peer,
+                permit,
+            })
+        else {
             drop(state);
             tracing::debug!(
                 peer_id = peer.get(),
@@ -404,14 +411,7 @@ impl Shared {
             );
             return Err(RpcError::Overloaded);
         };
-        Ok(permits
-            .into_iter()
-            .map(|permit| RequestCredit {
-                session: connection.session.clone(),
-                peer_id: peer,
-                permit,
-            })
-            .collect())
+        Ok(credits)
     }
 
     pub fn submit(

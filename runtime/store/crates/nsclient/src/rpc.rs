@@ -480,8 +480,14 @@ impl Shared {
         count: usize,
     ) -> Result<Vec<RequestCredit>, RpcError> {
         let state = self.lock();
-        let session = Self::check_session(&state, session_id)?.clone();
-        let Some(permits) = self.credit_pool.reserve(0, count) else {
+        let session = Self::check_session(&state, session_id)?;
+        let Some(credits) = self
+            .credit_pool
+            .reserve_with(0, count, |permit| RequestCredit {
+                session: session.clone(),
+                permit,
+            })
+        else {
             drop(state);
             tracing::debug!(
                 rpc_session = session_id.get(),
@@ -493,13 +499,7 @@ impl Shared {
             );
             return Err(RpcError::Overloaded);
         };
-        Ok(permits
-            .into_iter()
-            .map(|permit| RequestCredit {
-                session: session.clone(),
-                permit,
-            })
-            .collect())
+        Ok(credits)
     }
 
     fn submit(

@@ -267,13 +267,17 @@ fn invalid_response_does_not_consume_in_flight_credit() {
 }
 
 fn sent(rpc: &Rpc, session: &Arc<Session>, kind: RequestKind) -> SentRequest {
-    SentRequest {
-        kind,
-        credit: RequestCredit {
+    let credit = rpc
+        .shared
+        .credit_pool
+        .reserve_with(0, 1, |permit| RequestCredit {
             session: session.clone(),
-            permit: rpc.shared.credit_pool.reserve(0, 1).unwrap().pop().unwrap(),
-        },
-    }
+            permit,
+        })
+        .unwrap()
+        .pop()
+        .unwrap();
+    SentRequest { kind, credit }
 }
 
 #[test]
