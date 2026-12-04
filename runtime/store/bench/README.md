@@ -105,6 +105,7 @@ target/release/examples/rpc_bench --clients 4 --depth 32 --rate 50000 --duration
 target/release/examples/rpc_bench --mode bidirectional --clients 4 --depth 32 --duration-secs 5
 target/release/examples/rpc_bench --mode bidirectional --clients 4 --depth 32 --duration-secs 5 --manager-in-flight 8
 target/release/examples/rpc_bench --mode reply-bypass --clients 4 --depth 32 --blocked-requests 32
+target/release/examples/rpc_bench --mode nsclient-reply-bypass --clients 4 --depth 32 --blocked-requests 32
 ```
 
 `--warmup` sets the warm-up count per client in each active direction. A shared
@@ -148,6 +149,13 @@ from request submission to reply dequeue by default.
   and drains and validates the Manager backlog after timing. The backlog stays
   fixed during timing, so this mode exercises scanning past blocked requests.
   Use `--blocked-requests 0` as a control with the same in-flight limit.
+- `nsclient-reply-bypass` sends `--requests` Manager read fences per client
+  at pipeline depth `--depth`. One size query holds NSClient's sole in-flight
+  slot on each connection, with `--blocked-requests` more size queries already
+  queued. The benchmark checks that the Manager receives all fence replies
+  before releasing and draining the held size queries. It reports one
+  Manager-to-NSClient result line and the fixed `nsclient_in_flight=1`.
+  Use `--blocked-requests 0` for the control.
 
 `--request-queues` controls the number of Manager business workers. Each
 connection maps to one queue by client ID, so the distribution can vary across

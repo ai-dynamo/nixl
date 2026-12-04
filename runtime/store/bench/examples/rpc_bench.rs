@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock, mpsc};
@@ -23,6 +23,8 @@ enum Mode {
     Unidirectional,
     Bidirectional,
     ReplyBypass,
+    #[value(name = "nsclient-reply-bypass")]
+    NsClientReplyBypass,
 }
 
 #[derive(Clone, Copy, Parser)]
@@ -44,7 +46,7 @@ struct Args {
     #[arg(long)]
     manager_in_flight: Option<usize>,
 
-    /// Measured SizeQuery requests per client in fixed-count runs.
+    /// Measured requests per client in fixed-count modes.
     #[arg(long, default_value_t = 100_000)]
     requests: usize,
 
@@ -60,7 +62,7 @@ struct Args {
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(NANOS_PER_SECOND)))]
     rate: Option<u32>,
 
-    /// Manager requests queued behind one in-flight request per client in reply-bypass mode.
+    /// Requests queued behind the constrained endpoint's in-flight request in either bypass mode.
     #[arg(long, default_value_t = 32)]
     blocked_requests: usize,
 
@@ -87,13 +89,25 @@ impl Args {
     }
 
     fn manager_window(self) -> usize {
-        match self.mode {
-            Mode::Unidirectional | Mode::Bidirectional => self.depth,
-            Mode::ReplyBypass => self
-                .blocked_requests
-                .checked_add(1)
-                .expect("Manager request window"),
+        if self.mode == Mode::ReplyBypass {
+            self.held_request_window()
+        } else {
+            self.depth
         }
+    }
+
+    fn nsclient_window(self) -> usize {
+        if self.mode == Mode::NsClientReplyBypass {
+            self.held_request_window()
+        } else {
+            self.depth
+        }
+    }
+
+    fn held_request_window(self) -> usize {
+        self.blocked_requests
+            .checked_add(1)
+            .expect("reply-bypass request window")
     }
 
     fn measurement(self, start: Instant) -> RunLength {
@@ -280,9 +294,23 @@ impl<C> Window<C> {
     }
 }
 
+type SizeQuery = manager::IncomingRequest<wire::SizeQueryRequest, wire::SizeQueryResponse>;
+
+fn answer_size_query(request: SizeQuery) {
+    request
+        .responder
+        .respond(wire::SizeQueryResponse {
+            outcome: Some(wire::size_query_response::Outcome::Size(wire::ObjectSize {
+                value_length: VALUE_LENGTH,
+            })),
+        })
+        .expect("reply to benchmark size query");
+}
+
 fn serve(
     mut queue: manager::IncomingQueue,
     registered: Option<mpsc::Sender<manager::Peer>>,
+    held_queries: Option<mpsc::Sender<SizeQuery>>,
 ) -> usize {
     let mut registrations = 0;
     while let Some(message) = queue.blocking_recv() {
@@ -300,14 +328,15 @@ fn serve(
                 }
             }
             manager::IncomingMessage::Disconnected(_) => {}
-            manager::IncomingMessage::SizeQuery(request) => request
-                .responder
-                .respond(wire::SizeQueryResponse {
-                    outcome: Some(wire::size_query_response::Outcome::Size(wire::ObjectSize {
-                        value_length: VALUE_LENGTH,
-                    })),
-                })
-                .expect("reply to benchmark size query"),
+            manager::IncomingMessage::SizeQuery(request) => {
+                if let Some(held_queries) = &held_queries {
+                    held_queries
+                        .send(request)
+                        .expect("hold benchmark size query");
+                } else {
+                    answer_size_query(request);
+                }
+            }
             other => panic!("unexpected Manager event: {other:?}"),
         }
     }
@@ -364,24 +393,33 @@ impl NsClientWorkload {
         }
     }
 
+    fn fill(&mut self, length: RunLength) -> usize {
+        self.window.fill(
+            length,
+            || self.request.clone(),
+            |credit, request| {
+                self.rpc
+                    .size_query(credit, request)
+                    .expect("submit size query")
+            },
+        )
+    }
+
+    fn next_response(&mut self) -> (Instant, Instant) {
+        let response = self.responses.blocking_recv().expect("size query response");
+        let received = Instant::now();
+        (self.complete_response(response), received)
+    }
+
     fn exchange(&mut self, length: RunLength, samples: &mut Samples) {
         self.window.submitted = 0;
         loop {
-            self.window.fill(
-                length,
-                || self.request.clone(),
-                |credit, request| {
-                    self.rpc
-                        .size_query(credit, request)
-                        .expect("submit size query")
-                },
-            );
+            self.fill(length);
             if self.window.pending.is_empty() {
                 break;
             }
-            let response = self.responses.blocking_recv().expect("size query response");
-            let received = Instant::now();
-            self.record_reply(length, response, received, samples);
+            let (sent, received) = self.next_response();
+            samples.record(length, sent, received);
         }
     }
 
@@ -422,7 +460,7 @@ impl NsClientWorkload {
             // Count arrivals through the reply's dequeue time before returning its credit.
             samples.missed += schedule.enqueue_due(observed_at, &mut waiting, capacity);
             if let Some(response) = reply.take() {
-                self.record_reply(length, response, observed_at, samples);
+                samples.record(length, self.complete_response(response), observed_at);
             }
             while !self.window.credits.is_empty() && !waiting.is_empty() {
                 let request = self.request.clone();
@@ -451,21 +489,16 @@ impl NsClientWorkload {
         }
         samples.missed += waiting.len() + schedule.remaining();
         if let Some(response) = reply {
-            self.record_reply(length, response, observed_at, samples);
+            samples.record(length, self.complete_response(response), observed_at);
         }
         while !self.window.pending.is_empty() {
             let response = replies.recv().expect("drain size query response");
-            self.record_reply(length, response, Instant::now(), samples);
+            let received = Instant::now();
+            samples.record(length, self.complete_response(response), received);
         }
     }
 
-    fn record_reply(
-        &mut self,
-        length: RunLength,
-        response: nsclient::IncomingResponse,
-        received: Instant,
-        samples: &mut Samples,
-    ) {
+    fn complete_response(&mut self, response: nsclient::IncomingResponse) -> Instant {
         assert_eq!(response.message.session_id, self.session.get());
         assert!(matches!(
             response.message.payload,
@@ -477,11 +510,10 @@ impl NsClientWorkload {
                 }
             )),
         ));
-        let started = self.window.complete(
+        self.window.complete(
             response.message.sequence,
             response.credit.expect("returned request credit"),
-        );
-        samples.record(length, started, received);
+        )
     }
 }
 
@@ -603,7 +635,10 @@ struct ClientResult {
 
 fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str> {
     let address = SocketAddr::from(([127, 0, 0, 1], 0));
+    let nsclient_reply_bypass = args.mode == Mode::NsClientReplyBypass;
     let manager_window = args.manager_window();
+    let nsclient_window = args.nsclient_window();
+    let nsclient_in_flight = if nsclient_reply_bypass { 1 } else { args.depth };
     let total_manager_credits = args
         .clients
         .checked_mul(manager_window)
@@ -631,16 +666,19 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
     })
     .expect("configure Manager RPC");
     let (registered, registrations) = mpsc::channel();
+    let (hold_query, held_queries) = mpsc::channel();
     let handlers: Vec<_> = manager
         .take_incoming_requests()
         .expect("Manager request queues")
         .into_iter()
         .map(|queue| {
             let registered = (args.mode != Mode::Unidirectional).then(|| registered.clone());
-            thread::spawn(move || serve(queue, registered))
+            let hold_query = nsclient_reply_bypass.then(|| hold_query.clone());
+            thread::spawn(move || serve(queue, registered, hold_query))
         })
         .collect();
     drop(registered);
+    drop(hold_query);
     let address = manager.start().expect("start Manager RPC");
 
     let (ready, warmed_up) = mpsc::channel();
@@ -648,12 +686,13 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
     let mut endpoints = Vec::with_capacity(args.clients);
     let mut clients = Vec::with_capacity(args.clients);
     let mut client_helpers = Vec::new();
+    let mut nsclient_backlogs = Vec::new();
     for index in 0..args.clients {
         let mut endpoint = nsclient::Rpc::new(nsclient::RpcConfig {
             client_id_suffix: Some(format!("rpc-bench-{index}")),
             incoming_request_queue_capacity: args.depth.max(manager_in_flight),
-            incoming_response_queue_capacity: args.depth,
-            max_in_flight_requests: args.depth,
+            incoming_response_queue_capacity: nsclient_window,
+            max_in_flight_requests: nsclient_in_flight,
             reconnect_after_registration: false,
             send_batch_frames: args.send_batch_frames,
             receive_batch_frames: args.receive_batch_frames,
@@ -670,13 +709,23 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
         let rpc = endpoint.client();
         let responses = endpoint.incoming_responses();
         let requests = endpoint.incoming_requests();
-        if args.mode == Mode::Bidirectional {
+        if args.mode == Mode::Bidirectional || nsclient_reply_bypass {
             let requests = requests.clone();
             client_helpers.push(thread::spawn(move || {
                 while let Some(message) = requests.blocking_recv() {
                     answer(fence(message));
                 }
             }));
+        }
+        if nsclient_reply_bypass {
+            let mut workload = NsClientWorkload::registered(rpc, responses, nsclient_window);
+            assert_eq!(
+                workload.fill(RunLength::Requests(nsclient_window)),
+                nsclient_window
+            );
+            nsclient_backlogs.push(workload);
+            endpoints.push(endpoint);
+            continue;
         }
         let start = start.clone();
         let ready = ready.clone();
@@ -745,6 +794,16 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
         endpoints.push(endpoint);
     }
 
+    let mut held_size_queries = Vec::new();
+    if nsclient_reply_bypass {
+        let mut peers = HashSet::with_capacity(args.clients);
+        for _ in 0..args.clients {
+            let request = held_queries.recv().expect("first NSClient size query");
+            assert!(peers.insert(request.request_id.peer_id()));
+            held_size_queries.push(request);
+        }
+    }
+
     let mut backlog = None;
     let mut reverse = None;
     if args.mode != Mode::Unidirectional {
@@ -766,18 +825,23 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
             let args = *args;
             reverse = Some(thread::spawn(move || {
                 let mut samples = Samples::default();
+                if nsclient_reply_bypass {
+                    let warmup = args.clients.checked_mul(args.warmup).expect("total warmup");
+                    let measured = expected_requests.expect("Manager request count");
+                    samples.latencies.reserve_exact(warmup.max(measured));
+                }
                 workload.exchange(RunLength::Requests(args.warmup), &mut samples);
                 samples.latencies.clear();
                 ready.send(()).expect("report Manager warmup completion");
                 drop(ready);
                 workload.exchange(args.measurement(*start.wait()), &mut samples);
-                samples
+                (samples, Instant::now())
             }));
         }
     }
     drop(ready);
 
-    for _ in 0..args.clients + usize::from(reverse.is_some()) {
+    for _ in 0..clients.len() + usize::from(reverse.is_some()) {
         warmed_up.recv().expect("wait for warmup");
     }
     #[cfg(feature = "send-queue-diagnostics")]
@@ -787,15 +851,20 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
         .into_iter()
         .map(|client| client.join().expect("benchmark client thread"))
         .collect();
+    let reverse = reverse.map(|worker| worker.join().expect("Manager benchmark driver"));
     let elapsed = match args.measurement(started_at) {
         RunLength::Until(end) => end.duration_since(started_at),
         RunLength::Requests(_) => {
-            let finished = results.iter().map(|result| result.finished).max().unwrap();
+            let finished = if nsclient_reply_bypass {
+                reverse.as_ref().expect("Manager benchmark result").1
+            } else {
+                results.iter().map(|result| result.finished).max().unwrap()
+            };
             finished.duration_since(started_at)
         }
     }
     .as_secs_f64();
-    let reverse = reverse.map(|worker| worker.join().expect("Manager benchmark driver"));
+    let reverse = reverse.map(|(samples, _)| samples);
     #[cfg(feature = "send-queue-diagnostics")]
     let diagnostics_end = manager.send_queue_diagnostics();
 
@@ -808,14 +877,16 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
             "a Manager request completed before its responder was released"
         );
     }
-    let (first, rest) = results.split_first_mut().expect("benchmark client results");
-    // Reuse the first sample buffer and keep its fence for cleanup below.
-    let mut samples = std::mem::take(&mut first.samples);
-    let extra_samples = rest
-        .iter()
-        .map(|result| result.samples.latencies.len())
-        .sum();
-    samples.latencies.reserve_exact(extra_samples);
+    let mut samples = Samples::default();
+    if let Some((first, rest)) = results.split_first_mut() {
+        // Reuse the first sample buffer and keep its fence for cleanup below.
+        samples = std::mem::take(&mut first.samples);
+        let extra_samples = rest
+            .iter()
+            .map(|result| result.samples.latencies.len())
+            .sum();
+        samples.latencies.reserve_exact(extra_samples);
+    }
     for result in results {
         if let Some((queue, held)) = result.held_fence {
             answer(held);
@@ -833,6 +904,30 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
     if let Some(mut workload) = backlog {
         for _ in 0..total_manager_credits {
             workload.next_response();
+        }
+    }
+
+    if nsclient_reply_bypass {
+        assert!(
+            matches!(held_queries.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "another NSClient request passed the in-flight limit"
+        );
+        for request in held_size_queries {
+            answer_size_query(request);
+        }
+        let blocked = args
+            .clients
+            .checked_mul(args.blocked_requests)
+            .expect("total blocked NSClient requests");
+        for _ in 0..blocked {
+            answer_size_query(held_queries.recv().expect("queued NSClient size query"));
+        }
+        for mut workload in nsclient_backlogs {
+            for _ in 0..nsclient_window {
+                workload.next_response();
+            }
+            assert!(workload.window.pending.is_empty());
+            assert_eq!(workload.window.credits.len(), nsclient_window);
         }
     }
 
@@ -854,6 +949,21 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
         .collect::<Vec<_>>()
         .join(",");
 
+    let (samples, reverse, direction, empty_error) = if nsclient_reply_bypass {
+        (
+            reverse.expect("Manager benchmark samples"),
+            None,
+            "manager-to-nsclient",
+            "no latency samples in the Manager-to-NSClient direction",
+        )
+    } else {
+        (
+            samples,
+            reverse,
+            "nsclient-to-manager",
+            "no latency samples in the NSClient-to-Manager direction",
+        )
+    };
     let missed = samples.missed;
     if let Some(expected) = expected_requests {
         assert_eq!(samples.latencies.len() + missed, expected);
@@ -861,7 +971,7 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
     let stats = match samples.summarize(elapsed) {
         Some(stats) => stats,
         None if args.rate.is_some() => Stats::NO_SAMPLES,
-        None => return Err("no latency samples in the NSClient-to-Manager direction"),
+        None => return Err(empty_error),
     };
     let reverse = reverse
         .map(|samples| {
@@ -885,8 +995,8 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
             "registrations_per_queue={} ",
             "send_batch_frames={} receive_batch_frames={} completed={} elapsed_s={:.6} ",
             "rpc_per_s={:.2} p50_us={:.3} p99_us={:.3} p999_us={:.3} max_us={:.3} mode={} ",
-            "direction=nsclient-to-manager drained={} blocked_requests_per_client={} ",
-            "manager_in_flight={}{}",
+            "direction={} drained={} blocked_requests_per_client={} ",
+            "manager_in_flight={}{}{}",
         ),
         args.clients,
         args.depth,
@@ -904,13 +1014,19 @@ fn run(args: &Args, expected_requests: Option<usize>) -> Result<(), &'static str
         stats.p999_us,
         stats.max_us,
         mode.get_name(),
+        direction,
         stats.drained,
-        if args.mode == Mode::ReplyBypass {
+        if args.mode == Mode::ReplyBypass || nsclient_reply_bypass {
             args.blocked_requests
         } else {
             0
         },
         manager_in_flight,
+        if nsclient_reply_bypass {
+            " nsclient_in_flight=1"
+        } else {
+            ""
+        },
         rate_fields,
     );
     if let Some(reverse) = reverse {
@@ -1015,6 +1131,26 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_bypass_sizes_the_blocked_endpoint_independently_of_pipeline_depth() {
+        for (mode, windows) in [
+            ("reply-bypass", (129, 8)),
+            ("nsclient-reply-bypass", (8, 129)),
+        ] {
+            let args = Args::try_parse_from([
+                "rpc_bench",
+                "--mode",
+                mode,
+                "--depth",
+                "8",
+                "--blocked-requests",
+                "128",
+            ])
+            .unwrap();
+            assert_eq!((args.manager_window(), args.nsclient_window()), windows);
+        }
+    }
 
     #[test]
     fn scheduled_arrivals_are_staggered_and_rounded_from_the_common_start() {
