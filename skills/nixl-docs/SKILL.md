@@ -57,6 +57,7 @@ Transfer backends, etcd metadata exchange, telemetry events and exporters, NIXLB
 - [UCX](../../fern/docs/pages/user-guide/backends/ucx.md): UCX transfer backend for high-performance VRAM and DRAM transfers via RDMA and TCP.
 - [Libfabric](../../fern/docs/pages/user-guide/backends/libfabric.md): Libfabric (OFI) network backend for VRAM-to-VRAM, VRAM-to-DRAM, and DRAM-to-DRAM transfers as an alternative to UCX.
 - [Mooncake](../../fern/docs/pages/user-guide/backends/mooncake.md): Mooncake Transfer Engine backend for VRAM and DRAM transfers in Mooncake-enabled deployments.
+- [NVCOMP](../../fern/docs/pages/user-guide/backends/nvcomp.md): Local lossless ANS compression and decompression for CUDA VRAM buffers.
 - [UCCL-P2P](../../fern/docs/pages/user-guide/backends/uccl.md): UCCL-P2P network backend for VRAM and DRAM transfers.
 - [DOCA GPUNetIO](../../fern/docs/pages/user-guide/backends/gpunetio.md): DOCA GPUNetIO backend for high-performance GPU-to-GPU transfers using GPUDirect Async.
 - [GPUDirect Storage](../../fern/docs/pages/user-guide/backends/gds.md): GPUDirect Storage backend for direct GPU-to-file transfers without CPU bounce buffers.
@@ -111,6 +112,9 @@ RDMA, GPU-initiated, and peer-to-peer transfer backends.
 - [Libfabric Plugin](../../src/plugins/libfabric/README.md): Libfabric OFI multi-rail RDMA backend with GPU Direct, EFA, Neuron, and NUMA-aware rails.
 - [Mooncake Backend Plugin](../../src/plugins/mooncake/README.md): Mooncake Transfer Engine backend for TCP, RDMA, CXL shared memory, and NVMe-oF transfers.
 - [UCCL Backend Plugin](../../src/plugins/uccl/README.md): UCCL P2P backend for RDMA, TCP, TCP-X, EFA, intranode transfers, and vLLM KV-cache disaggregation.
+
+## Local codec plugins
+- [NVCOMP Backend Plugin](../../src/plugins/nvcomp/README.md): Build options, transfer parameters, frame format, and a CUDA VRAM loopback example.
 
 ## Storage backend plugins
 File, block, object, and key-value storage backends.

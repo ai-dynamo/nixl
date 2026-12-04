@@ -29,7 +29,7 @@ if enable_plugins_opt != '' and disable_plugins_opt != ''
     error('Cannot specify both enable_plugins and disable_plugins options')
 endif
 
-all_plugins = ['UCX', 'LIBFABRIC', 'POSIX', 'OBJ', 'REDIS', 'WQS', 'DAOS', 'GDS', 'GDS_MT', 'AIS', 'MOONCAKE', 'HF3FS', 'GUSLI', 'GPUNETIO', 'UCCL', 'AZURE_BLOB', 'INFINIA', 'TELEMETRY_DOCA', 'DOCA_MEMOS']
+all_plugins = ['UCX', 'LIBFABRIC', 'POSIX', 'OBJ', 'REDIS', 'WQS', 'DAOS', 'GDS', 'GDS_MT', 'AIS', 'MOONCAKE', 'HF3FS', 'GUSLI', 'GPUNETIO', 'UCCL', 'AZURE_BLOB', 'INFINIA', 'TELEMETRY_DOCA', 'DOCA_MEMOS', 'NVCOMP']
 
 enabled_plugins = {}
 
@@ -641,6 +641,9 @@ static_plugins = []
 # Check for static plugins, then set compiler flags to enable
 if get_option('static_plugins') != ''
     static_plugins = get_option('static_plugins').split(',')
+    if 'NVCOMP' in static_plugins
+        error('NVCOMP does not support -Dstatic_plugins=NVCOMP')
+    endif
     foreach p : static_plugins
         flagname = '-DSTATIC_PLUGIN_' + p
         add_project_arguments(flagname, language: 'cpp')
