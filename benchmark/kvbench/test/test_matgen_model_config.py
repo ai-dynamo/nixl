@@ -59,3 +59,24 @@ def test_predefined_model_kv_bytes(name, bytes_per_token):
 def test_qwen3_30b_preset_matches_its_config():
     model = matgen.PREDEFINED_MODELS["qwen3-30B"]
     assert (model.hidden_size, model.head_dim) == (2048, 128)
+
+
+def _compute_time(model, isl=1000, flops_per_gpu=1.0):
+    batch = matgen.Batch(user_requests=[matgen.UserRequest(isl=isl)])
+    return matgen.estimate_compute_time(
+        batch, model, matgen.WorkerConfig(tp=1), flops_per_gpu=flops_per_gpu
+    )
+
+
+def test_compute_time_unchanged_when_head_dim_is_derived():
+    model = matgen.PREDEFINED_MODELS["llama-8b"]
+    S, H, L = 1000, 4096, 32
+    assert _compute_time(model, isl=S) == 4 * S**2 * H * L + 16 * S * H**2 * L
+
+
+def test_compute_time_uses_attention_width_for_explicit_head_dim():
+    # Qwen3-30B-A3B attends over 32 * 128 = 4096 dims while hidden_size is 2048.
+    model = matgen.PREDEFINED_MODELS["qwen3-30B"]
+    S, H, L = 1000, 2048, 48
+    attn_width = 32 * 128
+    assert _compute_time(model, isl=S) == 4 * S**2 * attn_width * L + 16 * S * H**2 * L

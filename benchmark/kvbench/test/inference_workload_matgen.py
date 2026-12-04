@@ -403,7 +403,8 @@ def estimate_compute_time(
     """Estimate the compute time of a batch, in seconds.
 
     Accounts for:
-    - Attention FLOPs: O(S²) per layer
+    - Attention FLOPs: O(S²) per layer, over the attention width
+      num_heads * head_dim (equal to H unless head_dim is set explicitly)
     - MLP FLOPs: O(S × H) per layer (assumes intermediate_size = 4*H)
     - TP parallelism: divides compute across TP GPUs
 
@@ -414,12 +415,15 @@ def estimate_compute_time(
     S = batch.total_isl
     H = model_config.hidden_size
     L = model_config.num_layers
+    # Width of the attention scores; differs from H when head_dim is decoupled
+    # from hidden_size (e.g. Qwen3-30B-A3B: 32 heads * 128 = 4096 vs H = 2048).
+    A = model_config.num_heads * model_config.head_dim
 
-    # Attention score computation: 4 * B * S² * H per layer (Q·Kᵀ and Attn·V)
+    # Attention score computation: 4 * B * S² * A per layer (Q·Kᵀ and Attn·V)
     # Note: excludes QKV and output projections (8 * B * S * H² per layer).
     # These are linear ops like MLP but omitted here for simplicity since
     # they are relatively small compared to MLP (8H² vs 16H²).
-    attn_flop = 4 * B * S**2 * H * L
+    attn_flop = 4 * B * S**2 * A * L
 
     # MLP: 16 * B * S * H² per layer (H→4H and 4H→H projections)
     mlp_flop = 16 * B * S * H**2 * L
