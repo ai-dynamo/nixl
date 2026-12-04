@@ -123,6 +123,28 @@ nixl_b_params_t params = {
 agent.createBackend("VALKEY", params, backend);
 ```
 
+## InfiniBand and RoCE: the UCX transport
+
+By default the plugin moves data with GLIDE over libfabric, which targets EFA. For InfiniBand and RoCE, build it with the UCX transport instead:
+
+```bash
+meson setup build -Dvalkey_transport=ucx
+```
+
+This build needs hiredis and UCX and does not use GLIDE. It talks to a valkey-large-object server started with `largeobj.fabric-provider Ucx`.
+
+| | `glide` (default) | `ucx` |
+|---|---|---|
+| Fabric | EFA through libfabric | InfiniBand, RoCE through UCX |
+| `rdma_provider` values | `efa-direct`, `tcp` | `ucx` |
+| Build dependencies | GLIDE ffi, protoc, libprotobuf | hiredis, UCX |
+| `tls`, `cluster_mode` | supported | not yet: rejected at backend creation |
+| `rdma_interface` | fabric domain | ignored: set `UCX_NET_DEVICES` instead |
+
+One build has one transport. UCX picks its transport and device from the usual `UCX_*` environment variables; with no RDMA device it falls back to shared memory or TCP, which is enough for testing. Each worker registers a region with `ucp_mem_map`, sends its packed remote key one time (`BLOB.RDMA_REGISTER`) and then names it by id in every transfer.
+
+`test/unit/plugins/valkey/nixl_valkey_test` checks a build against a running server: it writes objects through the agent API, queries them, reads them back and compares.
+
 ## Transfer behavior
 
 ### Descriptors

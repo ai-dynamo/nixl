@@ -29,6 +29,20 @@
 
 namespace gtest::valkey {
 
+// The transport this build has decides which rdma_provider values exist, and the
+// UCX one has no tls or cluster mode yet.
+#ifdef VALKEY_TRANSPORT_UCX
+constexpr const char *DEFAULT_PROVIDER = "ucx";
+constexpr const char *OTHER_PROVIDER = "ucx";
+constexpr const char *OTHER_TLS = "off";
+constexpr const char *OTHER_CLUSTER_MODE = "false";
+#else
+constexpr const char *DEFAULT_PROVIDER = "efa-direct";
+constexpr const char *OTHER_PROVIDER = "tcp";
+constexpr const char *OTHER_TLS = "insecure";
+constexpr const char *OTHER_CLUSTER_MODE = "true";
+#endif
+
 TEST(valkeyConfigTest, UsesDefaultsWithoutParameters) {
     const auto config = nixlValkeyConfig::fromBackendParams(nullptr);
     const nixlValkeyConfig defaults;
@@ -36,7 +50,7 @@ TEST(valkeyConfigTest, UsesDefaultsWithoutParameters) {
     EXPECT_EQ(config.port, 6379);
     EXPECT_EQ(config.tls, "off");
     EXPECT_FALSE(config.clusterMode);
-    EXPECT_EQ(config.rdmaProvider, "efa-direct");
+    EXPECT_EQ(config.rdmaProvider, DEFAULT_PROVIDER);
     EXPECT_TRUE(config.username.empty());
     EXPECT_TRUE(config.password.empty());
     EXPECT_TRUE(config.rdmaInterface.empty());
@@ -50,11 +64,11 @@ TEST(valkeyConfigTest, UsesDefaultsWithoutParameters) {
 TEST(valkeyConfigTest, BackendParametersOverrideDefaults) {
     const nixl_b_params_t params = {{"host", "10.0.0.1"},
                                     {"port", "7000"},
-                                    {"tls", "insecure"},
-                                    {"cluster_mode", "true"},
+                                    {"tls", OTHER_TLS},
+                                    {"cluster_mode", OTHER_CLUSTER_MODE},
                                     {"username", "user"},
                                     {"password", "secret"},
-                                    {"rdma_provider", "tcp"},
+                                    {"rdma_provider", OTHER_PROVIDER},
                                     {"rdma_interface", "lo"},
                                     {"key_prefix", "kv:"},
                                     {"timeout_ms", "500"},
@@ -64,11 +78,11 @@ TEST(valkeyConfigTest, BackendParametersOverrideDefaults) {
     const auto config = nixlValkeyConfig::fromBackendParams(&params);
     EXPECT_EQ(config.host, "10.0.0.1");
     EXPECT_EQ(config.port, 7000);
-    EXPECT_EQ(config.tls, "insecure");
-    EXPECT_TRUE(config.clusterMode);
+    EXPECT_EQ(config.tls, OTHER_TLS);
+    EXPECT_EQ(config.clusterMode, std::string(OTHER_CLUSTER_MODE) == "true");
     EXPECT_EQ(config.username, "user");
     EXPECT_EQ(config.password, "secret");
-    EXPECT_EQ(config.rdmaProvider, "tcp");
+    EXPECT_EQ(config.rdmaProvider, OTHER_PROVIDER);
     EXPECT_EQ(config.rdmaInterface, "lo");
     EXPECT_EQ(config.keyPrefix, "kv:");
     EXPECT_EQ(config.timeoutMs, 500);
@@ -87,6 +101,13 @@ TEST(valkeyConfigTest, RejectsInvalidValues) {
         {{"cluster_mode", "maybe"}},
         {{"rdma_provider", "verbs"}},
         {{"rdma_provider", "none"}},
+#ifdef VALKEY_TRANSPORT_UCX
+        {{"rdma_provider", "efa-direct"}},
+        {{"tls", "on"}},
+        {{"cluster_mode", "true"}},
+#else
+        {{"rdma_provider", "ucx"}},
+#endif
         {{"username", "user"}},
         {{"timeout_ms", "0"}},
         {{"timeout_ms", "-1"}},
@@ -108,7 +129,7 @@ protected:
     SetUp() override {
         customParams_ = {{"host", "127.0.0.1"},
                          {"port", "1"},
-                         {"rdma_provider", "tcp"},
+                         {"rdma_provider", OTHER_PROVIDER},
                          {"timeout_ms", "200"},
                          {"key_prefix", "test:"}};
         initParams_.localAgent = "valkey-test-agent";

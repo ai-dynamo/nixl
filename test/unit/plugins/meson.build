@@ -130,3 +130,4 @@ if enabled_plugins.get('DOCA_MEMOS')
         subdir('doca_memos')
     endif
 endif
+subdir('valkey')
