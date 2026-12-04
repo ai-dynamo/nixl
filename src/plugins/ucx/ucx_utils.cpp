@@ -29,6 +29,7 @@
 #include <nixl_types.h>
 
 #include "backend/backend_aux.h"
+#include "common/configuration.h"
 #include "common/hw_info.h"
 #include "common/nixl_log.h"
 #include "config.h"
@@ -47,8 +48,7 @@ isFailoverErrHandlingMode(ucp_err_handling_mode_t mode) noexcept {
 get_ucx_backend_common_options() {
     nixl_b_params_t params = {{"ucx_devices", ""}, {"num_workers", "1"}};
 
-    params.emplace(nixl_ucx_err_handling_param_name,
-                   ucx_err_mode_to_string(nixl_ucx_default_err_handling_mode));
+    params.emplace(nixl_ucx_err_handling_param_name, ucx_err_mode_to_string(ucx_err_mode()));
     params.emplace(nixl_ucx_vram_memtype_hint_param_name,
                    ucx_vram_memtype_hint_to_string(nixl_ucx_vram_memtype_hint_t::AUTO));
     return params;
@@ -123,6 +123,21 @@ ucx_err_mode_from_string(std::string_view s) {
     }
     throw std::invalid_argument("Invalid error handling mode: " + std::string(s) +
                                 ". Valid values are: " + enumNames(ucx_err_handling_mode_names));
+}
+
+[[nodiscard]] ucp_err_handling_mode_t
+ucx_err_mode(ucp_err_handling_mode_t mode) {
+    const auto name =
+        nixl::config::getValueOptional<std::string>("NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE");
+    if (name) {
+        try {
+            return ucx_err_mode_from_string(*name);
+        }
+        catch (const std::invalid_argument &e) {
+            NIXL_WARN << "Ignoring NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE: " << e.what();
+        }
+    }
+    return mode;
 }
 
 [[nodiscard]] std::string_view
