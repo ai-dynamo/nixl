@@ -82,6 +82,73 @@ put(const memViewElem &src,
 }
 
 /**
+ * @brief Post a single-region memory transfer from local to remote GPU.
+ *
+ * This function creates and posts a transfer request using memory view
+ * elements @a src and @a dst.
+ * The write carries @a notif, a 32-bit value that the receiver can read
+ * with @ref nixl::gpu::pollNotif on the same channel.
+ *
+ * @tparam mode     Execution mode; DYNAMIC (default) reads it from the memory view at run
+ *                  time, a fixed mode must match the view.
+ *
+ * @param src         [in]  Source memory view element
+ * @param dst         [in]  Destination memory view element
+ * @param size        [in]  Size in bytes to transfer
+ * @param notif       [in]  32-bit notification value
+ * @param channel_id  [in]  Channel ID to use for the transfer
+ * @param flags       [in]  Transfer flags
+ * @param xfer_status [in,out] Optional status handle
+ *                            (use @ref nixl::gpu::getXferStatus)
+ *
+ * @return NIXL_IN_PROG     Transfer posted successfully.
+ * @return NIXL_ERR_BACKEND An error occurred in the backend.
+ * @return NIXL_ERR_NOT_SUPPORTED The current implementation does not post a write.
+ */
+template<level_t level = level_t::THREAD, exec_mode_t mode = exec_mode_t::DYNAMIC>
+__device__ nixl_status_t
+putWithNotif(const memViewElem &src,
+             const memViewElem &dst,
+             size_t size,
+             uint32_t notif,
+             unsigned channel_id = 0,
+             uint64_t flags = 0,
+             xferStatusH *xfer_status = nullptr) {
+    return NIXL_ERR_NOT_SUPPORTED;
+}
+
+/**
+ * @brief Poll once for a notification from a peer on a channel.
+ *
+ * Each reader maintains its own absolute notification index for that peer and channel.
+ * If the notification is pending, NIXL returns NIXL_IN_PROG and leaves @a notif
+ * unchanged. The application retries with the same @a notif_index.
+ * When the notification is ready, NIXL writes its value to @a notif and returns
+ * NIXL_SUCCESS. The application increments its index by one to poll for the next
+ * notification.
+ *
+ * @tparam level Polling scope. Use THREAD.
+ * @tparam mode  DYNAMIC selects the execution mode from the peer's memory view.
+ *               A fixed mode must match the view.
+ *
+ * @param peer        [in]  The receiver sets `peer.mvh` to its remote memory view and
+ *                          `peer.index` to the sender's entry in that view. The offset is unused.
+ * @param channel_id  [in]  Channel the sender used for @ref nixl::gpu::putWithNotif
+ * @param notif_index [in]  Absolute index of the notification to poll
+ * @param notif       [out] 32-bit value supplied by the sender, written only on success
+ *
+ * @return NIXL_ERR_NOT_SUPPORTED The current implementation leaves @a notif untouched.
+ */
+template<level_t level = level_t::THREAD, exec_mode_t mode = exec_mode_t::DYNAMIC>
+__device__ nixl_status_t
+pollNotif(const memViewElem &peer,
+          unsigned channel_id,
+          uint64_t notif_index,
+          uint32_t &notif) {
+    return NIXL_ERR_NOT_SUPPORTED;
+}
+
+/**
  * @brief Post a single-region memory transfer from remote to local GPU.
  *
  * @tparam mode     Execution mode; DYNAMIC (default) reads it from the memory view at run
@@ -234,6 +301,75 @@ nixlPut(const nixlMemViewElem &src,
         uint64_t flags = 0,
         nixlGpuXferStatusH *xfer_status = nullptr) {
     return nixl::gpu::put<level, mode>(src, dst, size, channel_id, flags, xfer_status);
+}
+
+/**
+ * @brief Post a single-region memory transfer from local to remote GPU.
+ *
+ * This function creates and posts a transfer request using memory view
+ * elements @a src and @a dst.
+ * The write carries @a notif, a 32-bit value that the receiver can read
+ * with @ref nixlPollNotif on the same channel.
+ *
+ * @tparam mode     Execution mode; DYNAMIC (default) reads it from the memory view at run
+ *                  time, a fixed mode must match the view.
+ *
+ * @param src         [in]  Source memory view element
+ * @param dst         [in]  Destination memory view element
+ * @param size        [in]  Size in bytes to transfer
+ * @param notif       [in]  32-bit notification value
+ * @param channel_id  [in]  Channel ID to use for the transfer
+ * @param flags       [in]  Transfer flags
+ * @param xfer_status [in,out] Optional status handle
+ *                            (use @ref nixlGpuGetXferStatus)
+ *
+ * @return NIXL_IN_PROG     Transfer posted successfully.
+ * @return NIXL_ERR_BACKEND An error occurred in the backend.
+ * @return NIXL_ERR_NOT_SUPPORTED The current implementation does not post a write.
+ */
+template<nixl_gpu_level_t level = nixl_gpu_level_t::THREAD,
+         nixl_device_exec_mode_t mode = nixl_device_exec_mode_t::DYNAMIC>
+__device__ nixl_status_t
+nixlPutWithNotif(const nixlMemViewElem &src,
+                 const nixlMemViewElem &dst,
+                 size_t size,
+                 uint32_t notif,
+                 unsigned channel_id = 0,
+                 uint64_t flags = 0,
+                 nixlGpuXferStatusH *xfer_status = nullptr) {
+    return nixl::gpu::putWithNotif<level, mode>(src, dst, size, notif, channel_id, flags, xfer_status);
+}
+
+/**
+ * @brief Poll once for a notification from a peer on a channel.
+ *
+ * Each reader maintains its own absolute notification index for that peer and channel.
+ * If the notification is pending, NIXL returns NIXL_IN_PROG and leaves @a notif
+ * unchanged. The application retries with the same @a notif_index.
+ * When the notification is ready, NIXL writes its value to @a notif and returns
+ * NIXL_SUCCESS. The application increments its index by one to poll for the next
+ * notification.
+ *
+ * @tparam level Polling scope. Use THREAD.
+ * @tparam mode  DYNAMIC selects the execution mode from the peer's memory view.
+ *               A fixed mode must match the view.
+ *
+ * @param peer        [in]  The receiver sets `peer.mvh` to its remote memory view and
+ *                          `peer.index` to the sender's entry in that view. The offset is unused.
+ * @param channel_id  [in]  Channel the sender used for @ref nixlPutWithNotif
+ * @param notif_index [in]  Absolute index of the notification to poll
+ * @param notif       [out] 32-bit value supplied by the sender, written only on success
+ *
+ * @return NIXL_ERR_NOT_SUPPORTED The current implementation leaves @a notif untouched.
+ */
+template<nixl_gpu_level_t level = nixl_gpu_level_t::THREAD,
+         nixl_device_exec_mode_t mode = nixl_device_exec_mode_t::DYNAMIC>
+__device__ nixl_status_t
+nixlPollNotif(const nixlMemViewElem &peer,
+              unsigned channel_id,
+              uint64_t notif_index,
+              uint32_t &notif) {
+    return nixl::gpu::pollNotif<level, mode>(peer, channel_id, notif_index, notif);
 }
 
 /**
