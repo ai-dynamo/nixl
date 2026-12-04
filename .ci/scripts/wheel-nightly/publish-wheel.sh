@@ -8,11 +8,12 @@
 set -x
 # Scheduled runs leave PUBLISH_DIR empty and publish to verification/;
 # manual staging runs can pass staging, manual release runs can pass
-# release/<ver>. Allowlist it - the URL is PUT with the service token,
+# release/<ver>, nixl-dev-wheel-release passes dev. Allowlist it - the
+# URL is PUT with the service token,
 # and a path like ../<other-repo> would normalize into a different
 # Artifactory repo.
 PUBLISH_DIR="${PUBLISH_DIR:-verification}"
-[[ "${PUBLISH_DIR}" =~ ^(verification|staging|release/[A-Za-z0-9][A-Za-z0-9._-]*)$ ]] \
+[[ "${PUBLISH_DIR}" =~ ^(verification|staging|dev|release/[A-Za-z0-9][A-Za-z0-9._-]*)$ ]] \
   || { echo "ERROR: invalid PUBLISH_DIR '${PUBLISH_DIR}'"; exit 1; }
 . ./wheel_build_ids.env
 . ./cell.env
@@ -59,7 +60,7 @@ PROPERTIES+=";CUDA_VERSION=${CELL_CUDA_VERSION}"
 
 # verification/ keeps its g<nixl-sha>.ucx<ucx-sha> schema (consumed by the
 # build-llm-container verification pipeline).
-# staging/ mirrors it. release/<ver> gets one folder per build.
+# staging/ mirrors it. release/<ver> and dev get one folder per build.
 if [ "${PUBLISH_DIR}" = "verification" ] || [ "${PUBLISH_DIR}" = "staging" ]; then
   FOLDER="g${NIXL_SHA}.ucx${UCX_SHA}"
 else
