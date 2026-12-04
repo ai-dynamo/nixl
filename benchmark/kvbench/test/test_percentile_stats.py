@@ -34,9 +34,7 @@ if "runtime.etcd_rt" not in sys.modules:
     _etcd_stub.etcd_dist_utils = None  # type: ignore[attr-defined]
     sys.modules["runtime.etcd_rt"] = _etcd_stub
 
-from test.sequential_custom_traffic_perftest import (  # noqa: E402
-    SequentialCTPerftest,
-)
+from test.sequential_custom_traffic_perftest import SequentialCTPerftest  # noqa: E402
 
 
 def _stats(n):
