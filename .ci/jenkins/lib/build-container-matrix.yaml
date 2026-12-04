@@ -145,6 +145,7 @@ steps:
         --arch "${arch}" \
         --no-cache \
         --apt-mirror "${APT_MIRROR}" \
+        --enable-gpudirect-tcpxo-hw \
         --nixl "$WORKSPACE" \
         --ucx "$WORKSPACE/ucx-src"
 
@@ -257,7 +258,7 @@ steps:
       echo -e "\nBuild config for manual repro:"
       if [[ "${BUILD_TARGET}" == "nixlbench" ]]; then
         echo "git clone https://github.com/openucx/ucx.git ucx-src && (cd ucx-src && git checkout ${UCX_VERSION})"
-        echo "benchmark/nixlbench/contrib/build.sh --base-image ${BASE_IMAGE} --base-image-tag ${BASE_IMAGE_TAG} --tag local-test-tag --arch ${arch} --no-cache --nixl \$WORKSPACE --ucx \$WORKSPACE/ucx-src"
+        echo "benchmark/nixlbench/contrib/build.sh --base-image ${BASE_IMAGE} --base-image-tag ${BASE_IMAGE_TAG} --tag local-test-tag --arch ${arch} --no-cache --enable-gpudirect-tcpxo-hw --nixl \$WORKSPACE --ucx \$WORKSPACE/ucx-src"
       else
         SPCX_FLAG=""
         if [[ "${BUILD_UCX_SPCX_PLUGIN}" == "true" ]]; then
