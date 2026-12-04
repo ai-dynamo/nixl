@@ -87,6 +87,13 @@ class ModelConfig:
         if self.head_dim is None:
             self.head_dim = self.hidden_size // self.num_heads
 
+    @property
+    def resolved_head_dim(self) -> int:
+        """head_dim as a plain int (explicit value or hidden_size // num_heads)."""
+        if self.head_dim is None:
+            return self.hidden_size // self.num_heads
+        return self.head_dim
+
     def bytes_per_token(self):
         if self.num_kv_heads is not None:
             return (
@@ -417,7 +424,7 @@ def estimate_compute_time(
     L = model_config.num_layers
     # Width of the attention scores; differs from H when head_dim is decoupled
     # from hidden_size (e.g. Qwen3-30B-A3B: 32 heads * 128 = 4096 vs H = 2048).
-    A = model_config.num_heads * model_config.head_dim
+    A = model_config.num_heads * model_config.resolved_head_dim
 
     # Attention score computation: 4 * B * S² * A per layer (Q·Kᵀ and Attn·V)
     # Note: excludes QKV and output projections (8 * B * S * H² per layer).
