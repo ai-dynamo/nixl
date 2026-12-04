@@ -173,17 +173,39 @@ consistency operation and keep all graph resources alive. The public FIFO mode h
 
 When combining GPUNETIO and UCX device code, include `<gpu/nixl_device.cuh>`
 before any UCX device header. This selects the installed DOCA SDK before UCX's
-bundled legacy headers, which reuse its include guards.
+bundled legacy headers, which reuse its include guards. In automatic mode,
+including UCX's legacy headers first keeps UCX available and disables GPUNETIO
+device templates in that translation unit. Fixed GPUNETIO mode then fails at
+compile time; dynamic GPUNETIO dispatch returns `NIXL_ERR_NOT_SUPPORTED`.
+Explicitly requiring the SDK with the legacy switch value `1` reports the
+include-order error directly. Keep SDK visibility, include order and explicit
+overrides consistent across CUDA translation units linked into one program, so
+they use the same device-template and session definitions.
 
-CUDA consumers define `NIXL_ENABLE_GPUNETIO_DEVICE_API=1` and include
+CUDA consumers include
 `<gpu/nixl_device.cuh>` for scalar `get`, or
 `<gpu/impl/gpunetio/device_gpunetio_batch.cuh>` for the backend-specific
-`nixl::gpu::gpunetio::experimental::readSession`. Builds require DOCA 3.5 or newer;
+`nixl::gpu::gpunetio::experimental::readSession`. The device headers select the native implementation automatically when DOCA 3.5 or newer
+headers are available. `NIXL_ENABLE_GPUNETIO_DEVICE_API=0` explicitly disables it;
+the legacy value `1` requires supported headers and reports an error if they are missing.
+This compile-time capability is separate from building the backend with
+`-Dgpunetio_device_api=enabled` and selecting `native_device_api=true` at runtime.
+Builds require DOCA 3.5 or newer;
 hardware qualification uses DOCA 3.5. Its opt-in parallel batch completion path uses an internal SDK
 helper; that path has no SDK compatibility guarantee. For batch reads, one CTA owns a session;
 the caller must synchronize WQE builders, poll every completion, retire in FIFO
 order, and keep the views, registrations and buffers alive until work retires.
 When required, `postConsistency` also needs a registered disjoint scratch byte.
+Application CUDA kernels use `readSession` as device-resident state: the CTA leader
+binds the views and acquires a lane, reserves a batch, then threads prepare distinct
+reads. After CTA synchronization, the leader publishes, polls every FIFO ticket,
+retires the batch, and finishes the session. The object retains ownership and queue
+cursors across these steps; it performs no host-side kernel launches. Applications
+may keep the object in device memory across publication and retirement kernels,
+including Graph replay, while preserving the same exclusive ownership and lifetime
+rules. This backend-specific experimental API has separate placement and evolution
+considerations from the standard template GET API.
+
 Standard GET checks the exported QP's `need_mcst` capability. When required, it
 appends a one-byte DUMP using the registered GET destination and completes the
 status only after both READ and DUMP CQEs have been checked. No caller scratch
