@@ -955,6 +955,61 @@ def test_leaked_xfer_handle_is_queued_on_the_agent(one_empty_agent, monkeypatch)
         one_empty_agent._leaked_xfer_handles.clear()
 
 
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    "loopback_local", [False, True], ids=["init_agent", "own_name"]
+)
+def test_loopback_prep_xfer_dlist(backend_name, loopback_local):
+    """Loopback transfer via prep_xfer_dlist + make_prepped_xfer.
+
+    When loopback_local is True the local side is prepped with the agent's own
+    name instead of NIXL_INIT_AGENT.  This exercises the code path where the
+    initiator descriptors initially carry remote/public metadata and must be
+    re-populated with local/private metadata before the transfer.
+    """
+    size = 256
+    agent = nixl_agent(
+        str(uuid.uuid4()), nixl_conf=nixl_agent_config(backends=[backend_name])
+    )
+
+    src_addr = utils.malloc_passthru(size)
+    dst_addr = utils.malloc_passthru(size)
+
+    try:
+        utils.ba_buf(src_addr, size)
+
+        reg = agent.register_memory(
+            [(src_addr, size, 0, ""), (dst_addr, size, 0, "")], mem_type="DRAM"
+        )
+
+        local_agent = agent.name if loopback_local else "NIXL_INIT_AGENT"
+        local_dlist = agent.prep_xfer_dlist(
+            local_agent, [(src_addr, size, 0)], mem_type="DRAM"
+        )
+        remote_dlist = agent.prep_xfer_dlist(
+            agent.name, [(dst_addr, size, 0)], mem_type="DRAM"
+        )
+
+        xfer = agent.make_prepped_xfer("WRITE", local_dlist, [0], remote_dlist, [0])
+
+        state = agent.transfer(xfer)
+        deadline = time.monotonic() + 5
+        while state == "PROC" and time.monotonic() < deadline:
+            time.sleep(0.001)
+            state = agent.check_xfer_state(xfer)
+        assert state == "DONE"
+
+        utils.verify_transfer(src_addr, dst_addr, size)
+
+        agent.release_xfer_handle(xfer)
+        agent.release_dlist_handle(local_dlist)
+        agent.release_dlist_handle(remote_dlist)
+        agent.deregister_memory(reg)
+    finally:
+        utils.free_passthru(src_addr)
+        utils.free_passthru(dst_addr)
+
+
 def test_cancel_xfer_handle_returns_nothing(backend_name):
     with _xfer_handle(backend_name) as (agent, handle):
         state = agent.transfer(handle)

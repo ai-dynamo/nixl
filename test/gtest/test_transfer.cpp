@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <chrono>
@@ -980,6 +981,83 @@ TEST_P(TestTransferTelemetry, GetXferTelemetryDisabled) {
     const LogIgnoreGuard lig("cannot return values when telemetry is not enabled");
     runTelemetryTransferTest(512, NIXL_ERR_NO_TELEMETRY, false);
     EXPECT_LE(lig.getIgnoredCount(), 1);
+}
+
+// Loopback transfer using prepXferDlist + makeXferReq with the agent's own
+// name for the local side.  This exercises the code path where the initiator
+// descriptors initially carry remote/public metadata and must be re-populated
+// with local/private metadata before the transfer.
+TEST_P(TestTransfer, LoopbackPrepXferDlist) {
+    if (getBackendName() == "MOONCAKE") {
+        GTEST_SKIP() << "The Mooncake plugin cannot post transfers to its own agent";
+    }
+
+    constexpr size_t size = 4096;
+    constexpr size_t count = 4;
+    constexpr nixl_mem_t mem_type = DRAM_SEG;
+    const std::string agent_name = getAgentName(0);
+    auto &agent = getAgent(0);
+
+    std::vector<MemBuffer> src_buffers, dst_buffers;
+    createRegisteredMem(agent, size, count, mem_type, src_buffers);
+    createRegisteredMem(agent, size, count, mem_type, dst_buffers);
+
+    // remoteSections_[own_name] is populated automatically by registerMem(),
+    // and cannot be invalidated, so no exchangeMD/invalidateMD calls needed.
+
+    std::vector<int> indices(count);
+    std::iota(indices.begin(), indices.end(), 0);
+
+    // Test two variants:
+    //   loopback_local == false → local side prepped with NIXL_INIT_AGENT (baseline)
+    //   loopback_local == true  → local side prepped with agent's own name (the bug case)
+    for (const bool loopback_local : {false, true}) {
+        fillPayloads(src_buffers, 42);
+        fillPayloads(dst_buffers, 0);
+
+        const std::string local_agent = loopback_local ? agent_name : std::string(NIXL_INIT_AGENT);
+
+        nixlDlistH *local_dlist = nullptr;
+        ASSERT_EQ(NIXL_SUCCESS,
+                  agent.prepXferDlist(local_agent,
+                                      makeDescList<nixlBasicDesc>(src_buffers, mem_type),
+                                      local_dlist));
+        ASSERT_NE(local_dlist, nullptr);
+
+        nixlDlistH *remote_dlist = nullptr;
+        ASSERT_EQ(NIXL_SUCCESS,
+                  agent.prepXferDlist(agent_name,
+                                      makeDescList<nixlBasicDesc>(dst_buffers, mem_type),
+                                      remote_dlist));
+        ASSERT_NE(remote_dlist, nullptr);
+
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(
+            NIXL_SUCCESS,
+            agent.makeXferReq(NIXL_WRITE, *local_dlist, indices, *remote_dlist, indices, req));
+        ASSERT_NE(req, nullptr);
+
+        nixl_status_t status = agent.postXferReq(req);
+        ASSERT_TRUE(status == NIXL_SUCCESS || status == NIXL_IN_PROG);
+        ASSERT_TRUE(wait_until_true([&]() {
+            status = agent.getXferStatus(req);
+            if (status == NIXL_IN_PROG && !isProgressThreadEnabled()) {
+                nixl_notifs_t notifs;
+                agent.getNotifs(notifs);
+            }
+            return status != NIXL_IN_PROG;
+        }));
+        ASSERT_EQ(NIXL_SUCCESS, status);
+
+        checkPayloads(dst_buffers, 42);
+
+        EXPECT_EQ(NIXL_SUCCESS, agent.releaseXferReq(req));
+        agent.releasedDlistH(local_dlist);
+        agent.releasedDlistH(remote_dlist);
+    }
+
+    deregisterMem(agent, src_buffers, mem_type);
+    deregisterMem(agent, dst_buffers, mem_type);
 }
 
 NIXL_INSTANTIATE_TEST(ucx, TestTransfer, "UCX", true, 2, 0, "");
