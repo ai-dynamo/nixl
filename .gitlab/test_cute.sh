@@ -17,17 +17,24 @@
 # Build the Python backend and its matching meta wheel for the GPU under test.
 set -euo pipefail
 prefix=${1:?expected the UCX install prefix}
+shift
+if (( $# == 0 )); then
+    set -- python3 -m pip
+fi
+installer=("$@")
 build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT
-export PATH="$HOME/.local/bin:$PATH"  # uv builds the meta wheel.
+export PATH="$PATH:$HOME/.local/bin"  # uv builds the meta wheel.
 sm=$(python3 -c 'import torch; print("%d%d" % torch.cuda.get_device_capability())')
-python3 -m pip install --break-system-packages --no-build-isolation \
+uv build --wheel --python "$(command -v python3)" --no-build-isolation --out-dir "$build/dist" \
     -Cbuild-dir="$build" -Ccompile-args="-j${NPROC:?}" \
     -Csetup-args=-Dbuild_cute=true -Csetup-args="-Dnixl_cuda_arch_list=$sm" \
     -Csetup-args="-Ducx_path=$prefix" -Csetup-args="-Dcudapath_inc=$CUDA_HOME/include" .
-python3 -m pip install --break-system-packages --no-deps --force-reinstall \
-    "$build"/src/bindings/python/nixl-meta/nixl-*.whl
-python3 -m pip install --break-system-packages 'nixl[cute]'
+backend=("$build"/dist/nixl_cu13-*.whl)
+meta=("$build"/src/bindings/python/nixl-meta/nixl-*.whl)
+# Replace any same-version install, then resolve extras against these exact wheels.
+"${installer[@]}" install --break-system-packages --no-deps --force-reinstall "${backend[0]}" "${meta[0]}"
+"${installer[@]}" install --break-system-packages "${backend[0]}" "${meta[0]}[cute]"
 
 # TCP carries UCX control messages. CUDA IPC handles the GPU transfer.
 UCX_TLS=tcp,self,sm,cuda_copy,cuda_ipc PYTHONOPTIMIZE=0 \
