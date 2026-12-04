@@ -1177,6 +1177,54 @@ namespace agent {
         }
     };
 
+    TEST_F(singleAgentSessionFixture, BackendCapabilitiesCombineFlagsAndSupportQueries) {
+        // The mock reports REMOTE and LOCAL through its supportsRemote() and supportsLocal()
+        // overrides, and NOTIF and TRACE_CONTEXT through the flags passed to the base engine.
+        ON_CALL(agent_helper_->getGMockEngine(), capabilities())
+            .WillByDefault(testing::Return(nixl_backend_capability_t::NOTIF |
+                                           nixl_backend_capability_t::TRACE_CONTEXT));
+        nixl_b_params_t params;
+        nixlBackendH *backend = nullptr;
+        ASSERT_EQ(agent_helper_->createBackendWithGMock(params, backend), NIXL_SUCCESS);
+
+        EXPECT_EQ(agent_->getBackendCapabilities(backend),
+                  nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::LOCAL |
+                      nixl_backend_capability_t::NOTIF | nixl_backend_capability_t::TRACE_CONTEXT);
+    }
+
+    TEST_F(singleAgentSessionFixture, BackendCapabilitiesFollowSupportOverrides) {
+        auto &engine = agent_helper_->getGMockEngine();
+        // The overrides win over flags passed to the base engine: REMOTE is dropped, and
+        // LOCAL is added although the flags lack it.
+        ON_CALL(engine, capabilities())
+            .WillByDefault(testing::Return(nixl_backend_capability_t::REMOTE |
+                                           nixl_backend_capability_t::NOTIF));
+        ON_CALL(engine, supportsRemote()).WillByDefault(testing::Return(false));
+        nixl_b_params_t params;
+        nixlBackendH *backend = nullptr;
+        ASSERT_EQ(agent_helper_->createBackendWithGMock(params, backend), NIXL_SUCCESS);
+
+        EXPECT_EQ(agent_->getBackendCapabilities(backend),
+                  nixl_backend_capability_t::LOCAL | nixl_backend_capability_t::NOTIF);
+    }
+
+    TEST_F(singleAgentSessionFixture, BackendCapabilitiesNoneWithoutBackend) {
+        EXPECT_EQ(agent_->getBackendCapabilities(nullptr), nixl_backend_capability_t::NONE);
+    }
+
+    TEST(backendCapabilityStr, NamesSingleFlags) {
+        using nixlEnumStrings::backendCapabilityStr;
+        EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::NONE), "NONE");
+        EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::REMOTE), "REMOTE");
+        EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::LOCAL), "LOCAL");
+        EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::NOTIF), "NOTIF");
+        EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::TRACE_CONTEXT), "TRACE_CONTEXT");
+        EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::XFER_CANCEL), "XFER_CANCEL");
+        EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::REMOTE |
+                                       nixl_backend_capability_t::LOCAL),
+                  "UNKNOWN");
+    }
+
     TEST_F(singleAgentSessionFixture, ActiveReleaseRequiresDrain) {
         selfXferSetup setup;
         nixl_b_params_t params;

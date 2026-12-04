@@ -95,6 +95,18 @@ class nixlAgent {
                           nixl_b_params_t &params) const;
 
         /**
+         * @brief  Get the capabilities of a created backend, such as whether it supports
+         *         operations with other agents or notifications. Capabilities belong to the
+         *         backend instance and can depend on its initialization parameters.
+         *
+         * @param  backend Backend handle returned by createBackend
+         * @return Combination of nixl_backend_capability_t flags, or
+         *         nixl_backend_capability_t::NONE if no backend handle is provided
+         */
+        [[nodiscard]] nixl_backend_capability_t
+        getBackendCapabilities(const nixlBackendH *backend) const;
+
+        /**
          * @brief  Instantiate a backend engine object based on the corresponding parameters
          *
          * @param  type          Backend type

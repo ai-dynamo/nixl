@@ -505,6 +505,17 @@ nixlAgent::getBackendParams (const nixlBackendH* backend,
     return NIXL_SUCCESS;
 }
 
+nixl_backend_capability_t
+nixlAgent::getBackendCapabilities(const nixlBackendH *backend) const {
+    if (!backend) {
+        NIXL_ERROR_FUNC << "backend handle is not provided";
+        return nixl_backend_capability_t::NONE;
+    }
+
+    NIXL_SHARED_LOCK_GUARD(data->lock);
+    return backend->getEngine()->getCapabilities();
+}
+
 void
 nixlAgentData::warnAboutEfaHardwareMismatch() {
     // Atomic test-and-set so concurrent registerMem() calls warn at most once
