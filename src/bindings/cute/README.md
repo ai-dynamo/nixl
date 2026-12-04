@@ -114,8 +114,8 @@ meson test -C build unit --test-args='--gtest_filter=CuteDeviceBinding.*'
 `pytest test/python/test_cute_packaging.py` checks lazy imports, CUDA backend
 selection and missing optional artifacts without requiring a GPU.
 
-The DLCluster GPU CI job builds the CuTe-enabled Python packages for its GPU
-and runs the two-GPU example at WARP level with CUDA IPC and `--defer`.
+The two-GPU CI job builds the CuTe-enabled Python packages and runs the example
+at WARP level with CUDA IPC and `--defer`.
 See [the smoke test](../../../.gitlab/test_cute.sh).
 
 The CPU shim tests check forwarding and progress policy, not GPU transport or
