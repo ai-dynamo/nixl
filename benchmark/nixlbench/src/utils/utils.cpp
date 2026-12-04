@@ -263,7 +263,8 @@ DEFINE_validator(asio_port, &validateAsioPort);
 
 NB_ARG_UINT32(asio_recv_timeout_s,
               15,
-              "Seconds to wait for the other instance before giving up with ASIO runtime");
+              "Seconds to wait for each message from the other instance with ASIO runtime; "
+              "connecting to it has a separate, fixed limit");
 
 namespace {
 bool
