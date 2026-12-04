@@ -360,7 +360,7 @@ Worker::ProcessEventLoop() {
 
 inline SendId
 Peer::EnqueueSend(std::vector<uint8_t> &&data) {
-    const SendId send_id = GenerateSendId();
+    const SendId send_id = track_send_status_ ? GenerateSendId() : SendId::kUnused;
     send_queue_.push_back({send_id, std::move(data), 0});
     return send_id;
 }
@@ -460,11 +460,13 @@ Peer::TryPopSentMessage() {
 ControlChannel::ControlChannel(std::string nic_name,
                                absl::Duration heartbeat_send_period,
                                absl::Duration heartbeat_timeout,
-                               EventCallback absl_nonnull event_callback)
+                               EventCallback absl_nonnull event_callback,
+                               bool track_send_status)
     : control_nic_dev_name_(nic_name),
       heartbeat_send_period_(heartbeat_send_period),
       heartbeat_timeout_(heartbeat_timeout),
-      event_callback_(std::move(event_callback)) {}
+      event_callback_(std::move(event_callback)),
+      track_send_status_(track_send_status) {}
 
 absl::Status
 ControlChannel::RunOnEpollThread(CommandFunction cmd) {
@@ -639,7 +641,7 @@ ControlChannel::Connect(const AgentAddress &addr,
         return status;
     }
 
-    auto peer = std::make_unique<Peer>(std::move(peer_fd), addr, addr);
+    auto peer = std::make_unique<Peer>(std::move(peer_fd), addr, addr, track_send_status_);
     const PeerHandle handle = static_cast<PeerHandle>(*peer->fd());
     auto id_payload =
         CreateIdentityMessagePayload(service_addr_, agent_name, std::move(endpoint_listen_infos));
@@ -672,7 +674,7 @@ ControlChannel::Connect(const AgentAddress &addr,
                        << send_id_or_status.status();
             result = send_id_or_status.status();
             peers_.erase(it);
-        } else {
+        } else if (track_send_status_) {
             // Immediately reap the send, as no one will be looking for it
             absl::MutexLock lock(send_statuses_mutex_);
             send_statuses_.erase(*send_id_or_status);
@@ -757,14 +759,19 @@ ControlChannel::ScheduleSendInternal(Peer &peer, std::vector<uint8_t> &&data) {
         ready_to_write_without_data_.erase(handle);
         ready_to_write_.insert(handle);
     }
-    absl::MutexLock lock(send_statuses_mutex_);
-    send_statuses_[send_id] = SendStatus::kPending;
+    if (track_send_status_) {
+        absl::MutexLock lock(send_statuses_mutex_);
+        send_statuses_[send_id] = SendStatus::kPending;
+    }
 
     return send_id;
 }
 
 SendStatus
 ControlChannel::CheckSendStatus(SendId send_id) {
+    if (!track_send_status_ || send_id == SendId::kUnused || send_id == SendId::kInvalid) {
+        return SendStatus::kNotFound;
+    }
     absl::MutexLock lock(send_statuses_mutex_);
 
     auto it = send_statuses_.find(send_id);
@@ -952,18 +959,22 @@ ControlChannel::HandlePeerWrite(PeerHandle handle) {
     }
 
     auto maybe_sent = peer_ptr->TryPopSentMessage();
-    if (maybe_sent.has_value()) {
+    if (!maybe_sent.has_value()) {
+        return;
+    }
+
+    if (track_send_status_) {
         auto completed_id = *maybe_sent;
-        {
-            absl::MutexLock status_lock(send_statuses_mutex_);
-            send_statuses_[completed_id] = SendStatus::kCompleted;
+        absl::MutexLock status_lock(send_statuses_mutex_);
+        if (auto it = send_statuses_.find(completed_id); it != send_statuses_.end()) {
+            it->second = SendStatus::kCompleted;
         }
-        // Check to see if that pop cleared our queue
-        if (!peer_ptr->HasMessageToSend()) {
-            // Move to waiting for data
-            ready_to_write_without_data_.insert(handle);
-            ready_to_write_.erase(handle);
-        }
+    }
+    // Check to see if that pop cleared our queue
+    if (!peer_ptr->HasMessageToSend()) {
+        // Move to waiting for data
+        ready_to_write_without_data_.insert(handle);
+        ready_to_write_.erase(handle);
     }
 }
 
@@ -1015,7 +1026,9 @@ ControlChannel::AcceptPeers() {
         const PeerHandle new_peer_handle = static_cast<PeerHandle>(new_peer_fd);
 
         auto [it, unused_inserted] = prospective_peers_.try_emplace(
-            new_peer_handle, std::make_unique<Peer>(std::move(client_fd), new_peer_addr));
+            new_peer_handle,
+            std::make_unique<Peer>(
+                std::move(client_fd), new_peer_addr, std::nullopt, track_send_status_));
         auto &peer_ptr = it->second;
 
         ManagedEpollRegistration peer_epoll_reg{
@@ -1138,20 +1151,28 @@ ControlChannel::FindPeer(PeerHandle handle) {
 
 void
 ControlChannel::FailPendingSends(Peer &peer) {
+    if (!track_send_status_) {
+        return;
+    }
     absl::MutexLock status_lock(send_statuses_mutex_);
 
     for (const auto &pending : peer.send_queue()) {
-        // Normal messages are failed and will eventually be reaped by our callers
-        send_statuses_[pending.id] = SendStatus::kFailed;
+        // Some messages (e.g. the IdentityMessage) are reaped when sent, so we don't want to fail
+        // them and thus re-insert them into the map.
+        if (auto it = send_statuses_.find(pending.id); it != send_statuses_.end()) {
+            // Normal messages are failed and will eventually be reaped by our callers
+            it->second = SendStatus::kFailed;
+        }
     }
 }
 
 SendId
 GenerateSendId() {
-    static std::atomic<uint64_t> next_id{1};
+    static std::atomic<uint64_t> next_id{static_cast<uint64_t>(SendId::kUnused) + 1};
 
     auto id = next_id.fetch_add(1, std::memory_order_relaxed);
-    while (id == static_cast<uint64_t>(SendId::kInvalid)) {
+    while (id == static_cast<uint64_t>(SendId::kInvalid) ||
+           id == static_cast<uint64_t>(SendId::kUnused)) {
         id = next_id.fetch_add(1, std::memory_order_relaxed);
     }
 
