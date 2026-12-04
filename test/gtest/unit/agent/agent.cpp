@@ -1187,9 +1187,7 @@ namespace agent {
         nixlBackendH *backend = nullptr;
         ASSERT_EQ(agent_helper_->createBackendWithGMock(params, backend), NIXL_SUCCESS);
 
-        auto capabilities = nixl_backend_capability_t::NONE;
-        ASSERT_EQ(agent_->getBackendCapabilities(backend, capabilities), NIXL_SUCCESS);
-        EXPECT_EQ(capabilities,
+        EXPECT_EQ(agent_->getBackendCapabilities(backend),
                   nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::LOCAL |
                       nixl_backend_capability_t::NOTIF | nixl_backend_capability_t::TRACE_CONTEXT);
     }
@@ -1206,16 +1204,12 @@ namespace agent {
         nixlBackendH *backend = nullptr;
         ASSERT_EQ(agent_helper_->createBackendWithGMock(params, backend), NIXL_SUCCESS);
 
-        auto capabilities = nixl_backend_capability_t::NONE;
-        ASSERT_EQ(agent_->getBackendCapabilities(backend, capabilities), NIXL_SUCCESS);
-        EXPECT_EQ(capabilities,
+        EXPECT_EQ(agent_->getBackendCapabilities(backend),
                   nixl_backend_capability_t::LOCAL | nixl_backend_capability_t::NOTIF);
     }
 
-    TEST_F(singleAgentSessionFixture, BackendCapabilitiesRequireBackend) {
-        auto capabilities = nixl_backend_capability_t::LOCAL;
-        EXPECT_EQ(agent_->getBackendCapabilities(nullptr, capabilities), NIXL_ERR_INVALID_PARAM);
-        EXPECT_EQ(capabilities, nixl_backend_capability_t::LOCAL);
+    TEST_F(singleAgentSessionFixture, BackendCapabilitiesNoneWithoutBackend) {
+        EXPECT_EQ(agent_->getBackendCapabilities(nullptr), nixl_backend_capability_t::NONE);
     }
 
     TEST(backendCapabilityStr, NamesSingleFlags) {

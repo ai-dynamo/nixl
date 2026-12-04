@@ -647,9 +647,8 @@ PYBIND11_MODULE(_bindings, m) {
         .def(
             "getBackendCapabilities",
             [](nixlAgent &agent, uintptr_t backend) -> std::vector<std::string> {
-                nixl_backend_capability_t capabilities = nixl_backend_capability_t::NONE;
-                throw_nixl_exception(
-                    agent.getBackendCapabilities((nixlBackendH *)backend, capabilities));
+                const nixl_backend_capability_t capabilities =
+                    agent.getBackendCapabilities((nixlBackendH *)backend);
                 // One name per set flag, in bit order.
                 std::vector<std::string> names;
                 for (uint64_t bit = 1; bit != 0; bit <<= 1) {

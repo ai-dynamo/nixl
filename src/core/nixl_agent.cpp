@@ -505,17 +505,15 @@ nixlAgent::getBackendParams (const nixlBackendH* backend,
     return NIXL_SUCCESS;
 }
 
-nixl_status_t
-nixlAgent::getBackendCapabilities(const nixlBackendH *backend,
-                                  nixl_backend_capability_t &capabilities) const {
+nixl_backend_capability_t
+nixlAgent::getBackendCapabilities(const nixlBackendH *backend) const {
     if (!backend) {
         NIXL_ERROR_FUNC << "backend handle is not provided";
-        return NIXL_ERR_INVALID_PARAM;
+        return nixl_backend_capability_t::NONE;
     }
 
     NIXL_SHARED_LOCK_GUARD(data->lock);
-    capabilities = backend->getEngine()->getCapabilities();
-    return NIXL_SUCCESS;
+    return backend->getEngine()->getCapabilities();
 }
 
 void
