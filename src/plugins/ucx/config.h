@@ -40,13 +40,17 @@ public:
     modify(std::string_view key, std::string_view value) const;
 
     // Modify the config always
-    void
+    ucs_status_t
     modifyAlways(std::string_view key, std::string_view value) const;
 
+    // Nonempty transport options override inherited defaults for this config only.
     void
-    validateTlsCudaSupport() const;
+    applyTransportOptions(std::string_view tls, std::string_view net_devices) const;
 
 private:
+    void
+    validateTlsCudaSupport(std::string_view tls_override) const;
+
     [[nodiscard]] static ucp_config_t *
     readUcpConfig();
 

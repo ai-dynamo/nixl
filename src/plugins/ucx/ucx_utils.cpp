@@ -50,6 +50,8 @@ get_ucx_backend_common_options() {
     params.emplace(nixl_ucx_err_handling_param_name, ucx_err_mode_to_string(ucx_err_mode()));
     params.emplace(nixl_ucx_vram_memtype_hint_param_name,
                    ucx_vram_memtype_hint_to_string(nixl_ucx_vram_memtype_hint_t::AUTO));
+    params.emplace(nixl_ucx_tls_param_name, "");
+    params.emplace(nixl_ucx_net_devices_param_name, "");
     return params;
 }
 
@@ -575,7 +577,9 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
                                const std::string &engine_config,
                                const std::string &name,
                                nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy,
-                               ucp_err_handling_mode_t err_handling_mode)
+                               ucp_err_handling_mode_t err_handling_mode,
+                               const std::string &tls,
+                               const std::string &net_devices)
     : mtType_(makeMtType(prog_thread, sync_mode)),
       ucpVersion_(makeUcpVersion()),
       name_(name),
@@ -662,7 +666,7 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
         }
     }
 
-    config.validateTlsCudaSupport();
+    config.applyTransportOptions(tls, net_devices);
 
     ucp_context_h new_ctx = nullptr;
     const auto status = ucp_init(&ucp_params, config.getUcpConfig(), &new_ctx);
