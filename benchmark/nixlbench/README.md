@@ -690,6 +690,11 @@ Both plugins use a `thread_count` init parameter; nixlbench forwards your CLI
 `--gds_mt_num_threads` flag unchanged. Paths start at `src/plugins/cuda_gds/`,
 `src/plugins/rocm_ais/`, `src/utils/file/` (shared file helpers).
 
+**GDS_MT-only vector I/O options:**
+```
+--gds_mt_vector_io MODE           # Vector I/O mode [auto, off, on] (default: auto)
+--gds_mt_vector_max_entries NUM   # Maximum entries per vector I/O call (default: 32)
+```
 
 **POSIX Backend:**
 ```

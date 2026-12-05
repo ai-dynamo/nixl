@@ -19,7 +19,8 @@
 //
 // These tests are intentionally black-box: they assert behavior only through the
 // public nixlAgent / plugin-manager API and never reference any backend-internal
-// class. This keeps them valid regardless of how the plugins are implemented
+// class. Vector round trips additionally observe API-dispatch debug logs.
+// This keeps them valid regardless of how the plugins are implemented
 // (separate plugin entry points backed by shared implementation, or another
 // internal layout), so they remain valid while the implementation is
 // consolidated.
@@ -45,6 +46,7 @@
 
 #include <cuda_runtime_api.h>
 #include <gtest/gtest.h>
+#include <absl/log/globals.h>
 
 #include "common.h"
 #include "nixl.h"
@@ -64,6 +66,23 @@ constexpr uint8_t kVramInitialValue = 0x5A;
 constexpr uint8_t kVramClearedValue = 0xCD;
 
 static_assert(kVramInteriorOffset + kVramPayloadSize < kVramAllocationSize);
+
+// Enable only the GDS_MT dispatch diagnostics and restore the prior verbosity.
+class ScopedVectorDispatchLogging {
+public:
+    ScopedVectorDispatchLogging() : previous_level_(absl::SetVLogLevel("gds_mt_engine", 1)) {}
+
+    ~ScopedVectorDispatchLogging() {
+        absl::SetVLogLevel("gds_mt_engine", previous_level_);
+    }
+
+    ScopedVectorDispatchLogging(const ScopedVectorDispatchLogging &) = delete;
+    ScopedVectorDispatchLogging &
+    operator=(const ScopedVectorDispatchLogging &) = delete;
+
+private:
+    const int previous_level_;
+};
 
 bool
 hasMem(const nixl_mem_list_t &mems, nixl_mem_t m) {
@@ -175,6 +194,100 @@ dramRoundTrip(nixlAgent &agent, const std::string &self, nixlBackendH *be, size_
     return ok;
 }
 
+// Round-trip multiple DRAM buffers through contiguous regions of one fd. With
+// vector_io=on this descriptor layout is eligible for one PIOV work item.
+bool
+dramVectorRoundTrip(nixlAgent &agent,
+                    const std::string &self,
+                    nixlBackendH *be,
+                    size_t block_size,
+                    size_t entry_count) {
+    if (entry_count < 2 || block_size == 0) {
+        return false;
+    }
+
+    const size_t total_size = block_size * entry_count;
+    const std::string path = makeSizedFile("nixl_gds_gtest_vector.bin", total_size);
+    const int fd = ::open(path.c_str(), O_RDWR);
+    if (fd < 0) {
+        std::filesystem::remove(path);
+        return false;
+    }
+
+    nixl_opt_args_t ep;
+    ep.backends = {be};
+    nixl_reg_dlist_t file_descs(FILE_SEG);
+    nixl_reg_dlist_t mem_descs(DRAM_SEG);
+    std::vector<void *> buffers(entry_count, nullptr);
+
+    bool allocations_ok = true;
+    for (size_t i = 0; i < entry_count; ++i) {
+        if (posix_memalign(&buffers[i], sysconf(_SC_PAGESIZE), block_size) != 0) {
+            allocations_ok = false;
+            break;
+        }
+        std::memset(buffers[i], static_cast<unsigned char>(kPattern + i), block_size);
+
+        nixlBlobDesc mdesc;
+        mdesc.addr = reinterpret_cast<uintptr_t>(buffers[i]);
+        mdesc.len = block_size;
+        mdesc.devId = 0;
+        mem_descs.addDesc(mdesc);
+
+        nixlBlobDesc fdesc;
+        fdesc.addr = i * block_size;
+        fdesc.len = block_size;
+        fdesc.devId = static_cast<uint64_t>(fd);
+        file_descs.addDesc(fdesc);
+    }
+
+    bool file_registered = false;
+    bool mem_registered = false;
+    bool ok = false;
+    if (allocations_ok) {
+        file_registered = agent.registerMem(file_descs, &ep) == NIXL_SUCCESS;
+        mem_registered = file_registered && agent.registerMem(mem_descs, &ep) == NIXL_SUCCESS;
+    }
+
+    if (mem_registered) {
+        const ScopedVectorDispatchLogging dispatch_logging;
+        const gtest::LogMessageCounter write_dispatch("GDS_MT: dispatching cuFileWritev");
+        const gtest::LogMessageCounter read_dispatch("GDS_MT: dispatching cuFileReadv");
+        nixl_xfer_dlist_t mx = mem_descs.trim();
+        nixl_xfer_dlist_t fx = file_descs.trim();
+        if (runTransfer(agent, self, be, NIXL_WRITE, mx, fx) == NIXL_SUCCESS) {
+            EXPECT_EQ(write_dispatch.count(), 1u);
+            for (void *buffer : buffers) {
+                std::memset(buffer, 0, block_size);
+            }
+            if (runTransfer(agent, self, be, NIXL_READ, mx, fx) == NIXL_SUCCESS) {
+                EXPECT_EQ(read_dispatch.count(), 1u);
+                ok = true;
+                for (size_t i = 0; i < entry_count && ok; ++i) {
+                    const auto expected = static_cast<unsigned char>(kPattern + i);
+                    const auto *begin = static_cast<unsigned char *>(buffers[i]);
+                    ok = std::all_of(begin, begin + block_size, [expected](unsigned char byte) {
+                        return byte == expected;
+                    });
+                }
+            }
+        }
+    }
+
+    if (mem_registered && agent.deregisterMem(mem_descs, &ep) != NIXL_SUCCESS) {
+        ok = false;
+    }
+    if (file_registered && agent.deregisterMem(file_descs, &ep) != NIXL_SUCCESS) {
+        ok = false;
+    }
+    for (void *buffer : buffers) {
+        free(buffer);
+    }
+    ::close(fd);
+    std::filesystem::remove(path);
+    return ok;
+}
+
 // Try to create the backend; on failure, the caller should skip (no GDS hw).
 nixl_status_t
 tryCreate(nixlAgent &agent,
@@ -182,6 +295,22 @@ tryCreate(nixlAgent &agent,
           nixlBackendH *&be,
           const nixl_b_params_t &params = {}) {
     return agent.createBackend(name, params, be);
+}
+
+// Suppress only the expected unsupported-vector creation diagnostics. Other
+// constructor failures must still be reported by LogProblemCounter.
+nixl_status_t
+tryCreateVector(nixlAgent &agent,
+                const std::string &name,
+                nixlBackendH *&be,
+                const nixl_b_params_t &params) {
+    const std::string creator =
+        name == "GDS" ? "Failed to create GDS engine: " : "Failed to create engine: ";
+    const gtest::LogIgnoreGuard unsupported_vector(
+        "^" + creator + "GDS_MT: vector_io=on requires cuFile readv/writev support at build time$");
+    const gtest::LogIgnoreGuard creation_failed("^createBackend: backend creation failed for '" +
+                                                name + "'$");
+    return tryCreate(agent, name, be, params);
 }
 
 class GdsBackend : public ::testing::TestWithParam<std::string> {};
@@ -223,6 +352,8 @@ TEST(GdsBatchOptions, AdvertisesBatchConfiguration) {
     EXPECT_EQ(params["max_request_size"], "16777216");
     EXPECT_EQ(params["thread_count"],
               std::to_string(std::max(1u, std::thread::hardware_concurrency() / 2)));
+    EXPECT_EQ(params["vector_io"], "auto");
+    EXPECT_EQ(params["vector_max_entries"], "32");
     EXPECT_EQ(params.find("submit_threads"), params.end());
     EXPECT_EQ(params.find("submit_cpus"), params.end());
 }
@@ -241,6 +372,8 @@ TEST(GdsMtOptions, AdvertisesThreadCount) {
     ASSERT_NE(thread_count, params.end());
     EXPECT_EQ(thread_count->second,
               std::to_string(std::max(1u, std::thread::hardware_concurrency() / 2)));
+    EXPECT_EQ(params["vector_io"], "auto");
+    EXPECT_EQ(params["vector_max_entries"], "32");
 }
 
 TEST(GdsMode, RejectsUnknownMode) {
@@ -454,6 +587,41 @@ TEST_P(GdsBackend, VramInteriorPointerRoundTrip) {
     EXPECT_TRUE(std::all_of(actual_contents.begin() + kVramInteriorOffset + kVramPayloadSize,
                             actual_contents.end(),
                             [](uint8_t value) { return value == kVramClearedValue; }));
+}
+
+// ---------------------------------------------------------------------------
+// Group B.1: vector I/O round-trip (hardware-gated). These tests use multiple
+// contiguous regions of one file handle so vector_io=on exercises PIOV.
+// ---------------------------------------------------------------------------
+
+TEST(GdsVectorIo, GdsMtCompatibilityRoundTrip) {
+    nixlAgentConfig cfg;
+    const std::string self = "gds_mt_vector_compat";
+    nixlAgent agent(self, cfg);
+
+    const nixl_b_params_t params = {
+        {"thread_count", "1"}, {"vector_io", "on"}, {"vector_max_entries", "4"}};
+    nixlBackendH *be = nullptr;
+    if (tryCreateVector(agent, "GDS_MT", be, params) != NIXL_SUCCESS || be == nullptr) {
+        GTEST_SKIP() << "GDS_MT vector backend unavailable (no cuFile readv/writev or GDS)";
+    }
+
+    EXPECT_TRUE(dramVectorRoundTrip(agent, self, be, 64 * 1024, 4));
+}
+
+TEST(GdsVectorIo, MtModeThroughGdsNameRoundTrip) {
+    nixlAgentConfig cfg;
+    const std::string self = "gds_mt_vector_primary";
+    nixlAgent agent(self, cfg);
+
+    const nixl_b_params_t params = {
+        {"mode", "mt"}, {"thread_count", "1"}, {"vector_io", "on"}, {"vector_max_entries", "4"}};
+    nixlBackendH *be = nullptr;
+    if (tryCreateVector(agent, "GDS", be, params) != NIXL_SUCCESS || be == nullptr) {
+        GTEST_SKIP() << "GDS mt vector backend unavailable (no cuFile readv/writev or GDS)";
+    }
+
+    EXPECT_TRUE(dramVectorRoundTrip(agent, self, be, 64 * 1024, 4));
 }
 
 // ---------------------------------------------------------------------------
