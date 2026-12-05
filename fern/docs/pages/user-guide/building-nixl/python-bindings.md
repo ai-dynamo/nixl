@@ -27,18 +27,9 @@ Then install PyTorch from the [PyTorch website](https://pytorch.org/get-started/
 
 ## Build and Install
 
-**For CUDA 12:**
+CUDA builds require CUDA 13.
 
 ```bash
-meson setup build
-ninja -C build install
-pip install build/src/bindings/python/nixl-meta/nixl-*-py3-none-any.whl
-```
-
-**For CUDA 13:**
-
-```bash
-./contrib/tomlutil.py --wheel-name nixl-cu13 pyproject.toml
 meson setup build
 ninja -C build install
 pip install build/src/bindings/python/nixl-meta/nixl-*-py3-none-any.whl
