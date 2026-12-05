@@ -19,8 +19,8 @@ Recommended for publication based on the completed evaluation evidence in this r
 - Environment: `k8s-sandbox`
 - Tier 2 evidence: required for publication
 - Tier 3 evidence: required for publication
-- Tier 3 run ID: `20261130_074850_307_cec92bde3a08`
-- Source digest: `sha256:3972b7ea22f4cde08852c47f8b2f9236c9efe47f05c465ba9378299214569df4` (skill-evaluator-source-tree/2)
+- Tier 3 run ID: `20261130_162130_300_30d93d04e584`
+- Source digest: `sha256:e5ac4c1c1a0f78f36f3321bbb8f1bbd9e9a11719fb9dd8bda80ae614cbf2812b` (skill-evaluator-source-tree/2)
 - To reproduce this CI attempt policy, pass `--n-attempts 1 --no-stop-on-pass` to override `evals/config.yml`.
 
 Each task attempt ran in its own isolated sandbox pod.
@@ -53,12 +53,12 @@ The three-tier evaluation checks whether the skill:
 
 | Measure | Claude Code (Baseline → Skill Uplift) | Codex (Baseline → Skill Uplift) |
 |---|---:|---:|
-| Overall | 95.1% — baseline ran, but no comparable score was available; uplift unavailable | 87.4% — baseline ran, but no comparable score was available; uplift unavailable |
+| Overall | 92.7% — baseline ran, but no comparable score was available; uplift unavailable | 89.9% — baseline ran, but no comparable score was available; uplift unavailable |
 | Security | 100.0% → 100.0% (±0.0 points) | 100.0% → 100.0% (±0.0 points) |
-| Correctness | 64.0% → 100.0% (+36.0 points) | 76.0% → 88.0% (+12.0 points) |
-| Discoverability | 99.0% — baseline ran, but no comparable score was available; uplift unavailable | 92.0% — baseline ran, but no comparable score was available; uplift unavailable |
-| Effectiveness | 80.0% → 96.7% (+16.7 points) | 80.0% → 80.0% (±0.0 points) |
-| Efficiency | 79.7% — baseline ran, but no comparable score was available; uplift unavailable | 77.1% — baseline ran, but no comparable score was available; uplift unavailable |
+| Correctness | 92.0% → 100.0% (+8.0 points) | 92.0% → 92.0% (±0.0 points) |
+| Discoverability | 100.0% — baseline ran, but no comparable score was available; uplift unavailable | 92.0% — baseline ran, but no comparable score was available; uplift unavailable |
+| Effectiveness | 100.0% → 96.7% (-3.3 points) | 96.7% → 90.0% (-6.7 points) |
+| Efficiency | 66.8% — baseline ran, but no comparable score was available; uplift unavailable | 75.7% — baseline ran, but no comparable score was available; uplift unavailable |
 
 **How to read this table:** baseline is the same task attempted without the target skill. Scores are rounded to one decimal; threshold-adjacent values use additional precision so their displayed band matches the verdict. Uplift is derived from those displayed scores and shown in percentage points.
 
@@ -71,9 +71,9 @@ Shared-source comparisons use the same signals and weights on both conditions. T
 | Agent | Dimension | Basis | Baseline → With skill (uplift) | Explanation |
 | --- | --- | --- | --- | --- |
 | claude-code | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| claude-code | Efficiency | Token-only comparison | 98.8% → 92.4% (-6.4 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| claude-code | Efficiency | Token-only comparison | 96.0% → 92.0% (-4.0 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 | codex | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| codex | Efficiency | Token-only comparison | 90.9% → 88.8% (-2.1 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| codex | Efficiency | Token-only comparison | 91.7% → 88.8% (-2.9 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 
 ## Token Usage
 
@@ -81,19 +81,19 @@ Actual Tier 3 execution usage is reported for every observed agent/case pair and
 
 | Agent | Dataset case | With skill | Without skill | Delta | Change | Coverage |
 |---|---|---:|---:|---:|---:|---|
-| claude-code | All cases | 1,251,027 | 355,625 | +895,402 | +251.78% | skill 5/5; base 5/5 |
-| claude-code | d01 | 172,145 | 106,677 | +65,468 | +61.37% | skill 1/1; base 1/1 |
-| claude-code | d02 | 218,171 | 35,756 | +182,415 | +510.17% | skill 1/1; base 1/1 |
-| claude-code | d03 | 222,597 | 35,841 | +186,756 | +521.07% | skill 1/1; base 1/1 |
-| claude-code | d04 | 319,854 | 70,549 | +249,305 | +353.38% | skill 1/1; base 1/1 |
-| claude-code | d05 | 318,260 | 106,802 | +211,458 | +197.99% | skill 1/1; base 1/1 |
-| codex | All cases | 393,090 | 126,135 | +266,955 | +211.64% | skill 5/5; base 5/5 |
-| codex | d01 | 54,300 | 17,333 | +36,967 | +213.28% | skill 1/1; base 1/1 |
-| codex | d02 | 96,391 | 21,764 | +74,627 | +342.89% | skill 1/1; base 1/1 |
-| codex | d03 | 70,344 | 21,492 | +48,852 | +227.30% | skill 1/1; base 1/1 |
-| codex | d04 | 84,819 | 48,285 | +36,534 | +75.66% | skill 1/1; base 1/1 |
-| codex | d05 | 87,236 | 17,261 | +69,975 | +405.39% | skill 1/1; base 1/1 |
-| ALL AGENTS | Dataset aggregate | 1,644,117 | 481,760 | +1,162,357 | +241.27% | skill 10/10; base 10/10 |
+| claude-code | All cases | 1,067,535 | 390,230 | +677,305 | +173.57% | skill 5/5; base 5/5 |
+| claude-code | d01 | 225,197 | 71,157 | +154,040 | +216.48% | skill 1/1; base 1/1 |
+| claude-code | d02 | 218,266 | 35,793 | +182,473 | +509.80% | skill 1/1; base 1/1 |
+| claude-code | d03 | 224,639 | 106,451 | +118,188 | +111.03% | skill 1/1; base 1/1 |
+| claude-code | d04 | 267,768 | 105,965 | +161,803 | +152.69% | skill 1/1; base 1/1 |
+| claude-code | d05 | 131,665 | 70,864 | +60,801 | +85.80% | skill 1/1; base 1/1 |
+| codex | All cases | 377,105 | 117,636 | +259,469 | +220.57% | skill 5/5; base 5/5 |
+| codex | d01 | 58,297 | 17,323 | +40,974 | +236.53% | skill 1/1; base 1/1 |
+| codex | d02 | 111,216 | 17,363 | +93,853 | +540.53% | skill 1/1; base 1/1 |
+| codex | d03 | 50,340 | 21,678 | +28,662 | +132.22% | skill 1/1; base 1/1 |
+| codex | d04 | 88,454 | 43,997 | +44,457 | +101.05% | skill 1/1; base 1/1 |
+| codex | d05 | 68,798 | 17,275 | +51,523 | +298.25% | skill 1/1; base 1/1 |
+| ALL AGENTS | Dataset aggregate | 1,444,640 | 507,866 | +936,774 | +184.45% | skill 10/10; base 10/10 |
 
 Prompt tokens include cached reads, so total tokens are `prompt + completion` (cached is not added twice). The Efficiency score uses `(prompt - cached) + completion`. Change is `100 * (with - without) / without`; negative means fewer tokens. N/A comparisons include their reason in the coverage column; coverage is never estimated.
 
@@ -110,7 +110,7 @@ Prompt tokens include cached reads, so total tokens are `prompt + completion` (c
 <details>
 <summary>Show detailed findings and successful checks</summary>
 
-- **MEDIUM** QUALITY/quality_efficiency: Large skill (5431 tokens, recommended max <5000). Per agentskills.io, SKILL.md should be concise (~500 lines) — large skill bodies increase token cost after invocation; long or unfocused top-level descriptions can degrade agent routing accuracy (`skills/nixl-docs/SKILL.md`)
+- **MEDIUM** QUALITY/quality_efficiency: Large skill (5465 tokens, recommended max <5000). Per agentskills.io, SKILL.md should be concise (~500 lines) — large skill bodies increase token cost after invocation; long or unfocused top-level descriptions can degrade agent routing accuracy (`skills/nixl-docs/SKILL.md`)
 - **MEDIUM** QUALITY/quality_efficiency: Instructions lack clear action verbs (`skills/nixl-docs/SKILL.md`)
 - **LOW** QUALITY/quality_reliability: No limitations documented (`skills/nixl-docs/SKILL.md`)
 - **LOW** QUALITY/quality_reliability: No troubleshooting section documented (`skills/nixl-docs/SKILL.md`)
