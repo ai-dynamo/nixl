@@ -149,12 +149,19 @@ public:
             if (ret == NIXL_SUCCESS) [[likely]] {
                 worker_->reqRelease(req);
             } else if (ret == NIXL_IN_PROG) {
+                NIXL_WARN << "request handle " << this
+                          << ": UCX completed the endpoint flush before the data request";
                 if (out_ret == NIXL_SUCCESS) {
                     out_ret = NIXL_IN_PROG;
                 }
                 requests_[incomplete_reqs++] = req;
             } else {
-                // Any other ret value is ERR and will be returned
+                // Any other ret value is ERR and will be returned. Keep the
+                // failed request so that the error is remembered.
+                NIXL_ERROR << "request handle " << this
+                           << ": UCX completed the endpoint flush while the data request failed"
+                           << ret;
+                requests_[incomplete_reqs++] = req;
                 out_ret = checkConnection(ret);
             }
         }
