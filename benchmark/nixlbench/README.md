@@ -670,7 +670,7 @@ interval (see [Using ETCD for Coordination](#using-etcd-for-coordination)).
                                   # bytealigned: randomizes the offset per iov scrambling the block order instead of being sequential.
 --randomize_location_mode_seed NUM  # random seed used for randomized location mode (default: 0)
                                     # 0 signals using the random_device for the seed
-
+--storage_enable_path_mode # Use NIXL path-mode FILE registration (encode open spec in metaInfo; the backend opens/owns the fd). FILE_SEG backends only (POSIX, GDS, GDS_MT). Default off.
 ```
 
 #### Backend-Specific Options
