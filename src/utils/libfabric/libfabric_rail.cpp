@@ -957,9 +957,12 @@ nixlLibfabricRail::progressCompletionAndEventQueues() {
                         NIXL_FATAL << "EQ on rail " << rail_id << " has an error, but "
                                    << "fi_eq_readerr failed: " << fi_strerror(-er) << ", aborting";
                     }
+                    const char *prov_str =
+                        fi_eq_strerror(eq, eq_err.prov_errno, eq_err.err_data, nullptr, 0);
                     NIXL_ERROR << "EQ error on rail " << rail_id << " (" << provider_name << ", "
-                               << device_name << "): err " << eq_err.err << ", prov_errno "
-                               << eq_err.prov_errno;
+                               << device_name << "): " << (prov_str ? prov_str : "unknown")
+                               << " (err " << eq_err.err << ", prov_errno "
+                               << eq_err.prov_errno << ")";
                 } else if (rd >= 0) {
                     NIXL_ERROR << "EQ event " << event << " on rail " << rail_id << " ("
                                << provider_name << ", " << device_name << ")";
