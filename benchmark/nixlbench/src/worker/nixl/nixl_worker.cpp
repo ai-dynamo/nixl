@@ -280,6 +280,16 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
             backend_params["ios_pool_size"] = std::to_string(xferBenchConfig::posix_ios_pool_size);
             backend_params["kernel_queue_size"] =
                 std::to_string(xferBenchConfig::posix_kernel_queue_size);
+            if (xferBenchConfig::posix_uring_dmabuf) {
+                backend_params["uring_dmabuf"] = "true";
+                // I/O to a dma-buf is direct I/O
+                if (!xferBenchConfig::storage_enable_direct) {
+                    std::cout << "POSIX backend: Automatically enabling storage_enable_direct "
+                                 "for I/O to dma-bufs"
+                              << std::endl;
+                    xferBenchConfig::storage_enable_direct = true;
+                }
+            }
         } else {
             std::cout << "POSIX backend with plugin parameters from raw CLI" << std::endl;
         }
