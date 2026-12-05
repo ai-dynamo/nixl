@@ -46,7 +46,7 @@ The key/value parameters are a map of strings to byte arrays that are passed fro
 
 ### Capability Indicators:
 
-A backend passes its capabilities from `nixl_backend_capability_t`, combined with `|`, to the `nixlBackendEngine` constructor; none are set by default. Their meaning is described in `src/api/cpp/backend/backend_engine.h`.
+A backend passes its capabilities from `nixl_backend_capability_t`, combined with `|`, to the `nixlBackendEngine` constructor; none are set by default. Their meaning is described in `src/api/cpp/nixl_types.h`. Applications read them through `nixlAgent::getBackendCapabilities()`, which returns the backend's getCapabilities(), so they should describe the backend's current configuration.
 
 In addition, getSupportedMems() indicates the memory types supported by the backend.
 
@@ -182,10 +182,15 @@ overridden before passing it to `createBackend` in C++ or `create_backend` in Py
 
 | Option key | Default | Description |
 | ---------- | ------- | ----------- |
-| `ucx_error_handling_mode` | `peer` | UCX endpoint error handling policy. `peer` requests peer failure reporting; `failover` (UCX 1.24 or newer) retries on another channel; `none` disables reporting. `failover` is used only when set explicitly. It does not support SGL offload, so setting it disables SGL offload. |
+| `ucx_error_handling_mode` | `peer` | UCX endpoint error handling policy. `peer` requests peer failure reporting; `failover` (UCX 1.24 or newer) retries on another channel; `none` disables reporting. `failover` is used only when set explicitly, by this option or by `NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE`. It does not support SGL offload, so setting it disables SGL offload. |
 | `ucx_vram_memtype_hint` | `auto` | Controls how NIXL hints the UCX memory type during VRAM registration. Supported values are exactly: `auto`, `none`, `cuda`, `cuda-managed`, `rocm`, `ze-device`. |
 
 The two options are independent; you do not need to set one to use the other.
+
+The config option `NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE` accepts the same values as
+`ucx_error_handling_mode` and takes precedence over it, including a value set explicitly in the
+backend parameters and the default returned by `getPluginParams`, which is read when the UCX
+plugin is loaded. An invalid value is logged and ignored.
 
 Agents that connect to each other must use the same `ucx_error_handling_mode`. UCX rejects
 endpoints whose error handling modes differ, so set `failover` on all of them.
