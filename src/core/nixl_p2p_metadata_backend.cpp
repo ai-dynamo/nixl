@@ -439,7 +439,7 @@ private:
     void
     onError(std::uint32_t generation, const asio::error_code &error, const std::string_view &msg) {
         if (error == asio::error::eof) {
-            NIXL_INFO << getLogPrefix() << "Peer closed.";
+            NIXL_INFO << getLogPrefix() << "Peer disconnected, closing its metadata socket";
         } else {
             NIXL_ERROR << getLogPrefix() << msg << " failed with error: " << error.message();
         }
@@ -707,16 +707,16 @@ nixlP2PMetadataBackend::invalidateLocal(const nixl_opt_args_t *extra_params) {
 }
 
 // Must be called from the I/O context.
-nixlP2PMetadataBackend::nixlP2PMetadataPeer *
+nixlP2PMetadataBackend::nixlP2PMetadataPeer &
 nixlP2PMetadataBackend::getOrCreateSession(const peerAddress &address) {
     auto it = peerSessions_.find(address);
     if (it == peerSessions_.end()) {
         auto session = std::make_shared<nixlP2PMetadataPeer>(*this, address);
         auto session_ptr = session.get();
         peerSessions_.emplace(address, std::move(session));
-        return session_ptr;
+        return *session_ptr;
     } else {
-        return it->second.get();
+        return *it->second;
     }
 }
 
@@ -729,7 +729,7 @@ nixlP2PMetadataBackend::sendMessage(const std::string &ip, int port, std::string
         return;
     }
     peerAddress address{.ip_ = ip, .port_ = port};
-    getOrCreateSession(address)->sendMessage(std::move(message));
+    getOrCreateSession(address).sendMessage(std::move(message));
 }
 
 std::string

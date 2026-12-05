@@ -71,7 +71,7 @@ public:
     [[nodiscard]] nixl_status_t
     invalidateLocal(const nixl_opt_args_t *extra_params) override;
 
-    // The I/O thread always runs.
+    // TODO: Remove this once all metadata backends use the I/O thread.
     [[nodiscard]] bool
     usesThread() const override {
         return true;
@@ -116,7 +116,7 @@ private:
     acceptPeers();
 
     // Get or create a session for the given peer address.
-    nixlP2PMetadataPeer *
+    nixlP2PMetadataPeer &
     getOrCreateSession(const peerAddress &address);
 
     void
