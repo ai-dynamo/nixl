@@ -95,6 +95,18 @@ class nixlAgent {
                           nixl_b_params_t &params) const;
 
         /**
+         * @brief  Get the capabilities of a created backend, such as whether it supports
+         *         operations with other agents or notifications. Capabilities belong to the
+         *         backend instance and can depend on its initialization parameters.
+         *
+         * @param  backend Backend handle returned by createBackend
+         * @return Combination of nixl_backend_capability_t flags, or
+         *         nixl_backend_capability_t::NONE if no backend handle is provided
+         */
+        [[nodiscard]] nixl_backend_capability_t
+        getBackendCapabilities(const nixlBackendH *backend) const;
+
+        /**
          * @brief  Instantiate a backend engine object based on the corresponding parameters
          *
          * @param  type          Backend type
@@ -389,6 +401,18 @@ class nixlAgent {
                           nixlBackendH* &backend) const;
 
         /**
+         * @brief  Ask the backend to cancel the in-flight request `req_hndl`. The transfer owns
+         *         the buffers until getXferStatus() returns a terminal status. The return
+         *         codes of getXferStatus() keep their meaning. Cancellation only makes
+         *         NIXL_ERR_CANCELED more likely. If the backend cannot cancel, nothing
+         *         happens and the transfer runs to completion.
+         *
+         * @param  req_hndl      Transfer request handle
+         */
+        void
+        cancelXferReq(nixlXferReqH &req_hndl) const;
+
+        /**
          * @brief  Release the transfer request `req_hndl`. If the transfer is active,
          *         return an error without canceling it.
          *
@@ -534,6 +558,9 @@ class nixlAgent {
         /**
          * @brief  Load other agent's metadata and unpack it internally. Now the local
          *         agent can initiate transfers towards the remote agent.
+         *         If an existing peer's memory section is rejected, its prior registrations
+         *         remain loaded. Connection information is processed separately. Explicitly
+         *         invalidate the peer before loading an overlapping replacement.
          *
          * @param  remote_metadata  Serialized metadata blob to be loaded
          * @param  agent_name [out] Agent name extracted from the loaded metadata blob
