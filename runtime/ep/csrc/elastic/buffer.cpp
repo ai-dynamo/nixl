@@ -37,7 +37,8 @@ buffer::buffer(int64_t num_buffer_bytes,
                int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                int world_rank,
                int num_nixl_channels, const std::string& agent_name_prefix,
-               int num_experts_per_rank, int num_launch_sms):
+               int num_experts_per_rank, int num_launch_sms,
+               int emulated_nvlink_domain):
     num_buffer_bytes(num_buffer_bytes),
     explicitly_destroy(explicitly_destroy),
     comm_stream(get_global_comm_stream()),
@@ -75,7 +76,7 @@ buffer::buffer(int64_t num_buffer_bytes,
     // Symmetric memory layout: [[Workspace] GPU buffer]
     this->nixl_context = std::make_shared<nixl::NIXLEPContext>(
         agent_name_prefix + "_" + std::to_string(world_rank), world_rank, max_num_ranks,
-        max_num_scaleup_ranks, num_workspace_bytes + num_buffer_bytes, num_nixl_channels);
+        max_num_scaleup_ranks, num_workspace_bytes + num_buffer_bytes, num_nixl_channels, emulated_nvlink_domain);
     workspace = this->nixl_context->region_base();
 
     // Topology descriptor (`EPTopology`); Python derives its mode from the active domains.
@@ -1033,7 +1034,7 @@ void register_apis(pybind11::module_& m) {
         .def("current_stream_wait", &EventHandle::current_stream_wait);
 
     pybind11::class_<buffer>(m, "ElasticBuffer")
-        .def(pybind11::init<int64_t, bool, bool, bool, int, int, bool, int, int, int, int, std::string, int, int>())
+        .def(pybind11::init<int64_t, bool, bool, bool, int, int, bool, int, int, int, int, std::string, int, int, int>())
         .def("destroy", &buffer::destroy)
         .def("get_comm_stream", &buffer::get_comm_stream)
         .def("update_topology_masks", &buffer::update_topology_masks)
