@@ -134,6 +134,8 @@ class nixlAgent {
          * @brief  Deregister a memory/storage from NIXL. If a list of backends hints is provided
          *         (via extra_params), the deregistration is limited to the specified backends.
          *         Each descriptor in the list should match a descriptor used during registration.
+         *         Prepped descriptor lists and transfer requests that use the deregistered
+         *         memory are rejected with NIXL_ERR_NOT_FOUND afterwards and must be re-created.
          *
          * @param  descs         Descriptor list of the buffers to be deregistered
          * @param  extra_params  Optional additional parameters used in deregistering memory

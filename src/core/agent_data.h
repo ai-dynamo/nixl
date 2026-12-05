@@ -119,6 +119,12 @@ class nixlAgentData final : public nixlMetadataContext {
                       nixlDlistH *&dlist_hndl,
                       const nixl_opt_args_t *extra_params);
 
+        // False if deregisterMem removed a local registration that the handle uses.
+        [[nodiscard]] bool
+        isRegistered(const nixlDlistH &dlist, const nixlMemSection &section) const;
+        [[nodiscard]] bool
+        isRegistered(const nixlXferReqH &req) const;
+
     public:
         nixlAgentData(const std::string &name, const nixlAgentConfig &config);
 
