@@ -1037,7 +1037,8 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
     } else {
         for (auto &loc_bknd : local_side.descs) {
             for (auto &rem_bknd : remote_side.descs) {
-                if (loc_bknd.first == rem_bknd.first) {
+                if (loc_bknd.first == rem_bknd.first &&
+                    !loc_bknd.first->supportsCapability(nixl_backend_capability_t::TRANSFORM)) {
                     backend = loc_bknd.first;
                     break;
                 }
@@ -1190,10 +1191,12 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
             return NIXL_ERR_NOT_FOUND;
         }
 
-        for (auto & elm : *local_set)
-            if (remote_set->count(elm) != 0) {
-                backend_set.insert(elm);
+        for (auto *candidate : *local_set) {
+            if (remote_set->count(candidate) != 0 &&
+                !candidate->supportsCapability(nixl_backend_capability_t::TRANSFORM)) {
+                backend_set.insert(candidate);
             }
+        }
 
         if (backend_set.empty()) {
             NIXL_ERROR_FUNC << "no potential backend found to be able to do the transfer";
