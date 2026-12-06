@@ -75,6 +75,9 @@ def make_buffer(
         explicitly_destroy=True,
         num_gpu_timeout_secs=args.num_gpu_timeout_secs,
         num_cpu_timeout_secs=args.num_cpu_timeout_secs,
+        debug_emulated_nvlink_domain=(
+            world_rank // max_su if args.emulate_nvlink_domains else None
+        ),
     )
     assert buffer.deterministic
     buffer.deterministic = False
@@ -1454,6 +1457,12 @@ def make_parser() -> argparse.ArgumentParser:
         help="maximum NVLink domains (default: one); supply with --max-scaleup-ranks",
     )
     parser.add_argument(
+        "--emulate-nvlink-domains",
+        action="store_true",
+        help="testing only: emulate --max-scaleout-ranks NVLink domains on one node; "
+        "rank r is in domain r // --max-scaleup-ranks, and domains talk over RDMA",
+    )
+    parser.add_argument(
         "--benchmark",
         action="store_true",
         help="CUDA-event call/pair timings in every phase (off by default)",
@@ -1526,6 +1535,10 @@ if __name__ == "__main__":
         parser.error(
             "--max-scaleout-ranks requires both topology maxima to be positive"
         )
+    if args.emulate_nvlink_domains and args.max_scaleout_ranks < 2:
+        parser.error(
+            "--emulate-nvlink-domains requires --max-scaleout-ranks of at least 2"
+        )
     if args.plan and args.max_scaleout_ranks and args.position_offset:
         parser.error(
             "The plan supplies public IDs when both maxima are explicit; omit --position-offset"
@@ -1536,9 +1549,14 @@ if __name__ == "__main__":
         parser.error("--num-processes must be positive")
     store = process_store(args, server=coordinator)
     if not coordinator:
-        plan, world, max_so, max_su, args.max_scaleout_ranks = json.loads(
-            store.get("test-plan")
-        )
+        (
+            plan,
+            world,
+            max_so,
+            max_su,
+            args.max_scaleout_ranks,
+            args.emulate_nvlink_domains,
+        ) = json.loads(store.get("test-plan"))
         if args.plan and load_plan(args.plan) != plan:
             parser.error("--plan differs from the coordinator's plan")
     else:
@@ -1546,7 +1564,10 @@ if __name__ == "__main__":
             plan = load_plan(args.plan)
         else:
             width = args.num_processes
-            if args.max_scaleout_ranks > 1:
+            if args.emulate_nvlink_domains:
+                # Emulated domains are filled from --position-offset: the physical topology is not probed.
+                width = args.max_scaleup_ranks - args.position_offset
+            elif args.max_scaleout_ranks > 1:
                 torch.multiprocessing.spawn(
                     discover_default_width, args=(args,), nprocs=args.num_processes
                 )
@@ -1564,7 +1585,16 @@ if __name__ == "__main__":
     if coordinator:
         store.set(
             "test-plan",
-            json.dumps([plan, world, max_so, max_su, args.max_scaleout_ranks]),
+            json.dumps(
+                [
+                    plan,
+                    world,
+                    max_so,
+                    max_su,
+                    args.max_scaleout_ranks,
+                    args.emulate_nvlink_domains,
+                ]
+            ),
         )
     run_process_plan(
         args, plan, world, max_so, max_su, run_worker, write_results, store=store

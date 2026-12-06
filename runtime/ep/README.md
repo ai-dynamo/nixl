@@ -308,6 +308,16 @@ settings. They take ranks 2 and 3 for the final four-rank phase.
 When generating a multi-domain plan, the runner probes the local GPUs to
 determine how many positions in each domain are occupied.
 
+To test hybrid mode on one node, add `--emulate-nvlink-domains` to a
+multi-domain run. Rank `r` is emulated into NVLink domain
+`r // --max-scaleup-ranks` instead of probing the topology, so different
+domains use RDMA (the node needs RDMA). For example, 2 domains of 2 GPUs:
+
+```bash
+python3 tests/elastic/test_elastic_ep.py --num-processes 4 \
+    --max-scaleout-ranks 2 --max-scaleup-ranks 2 --emulate-nvlink-domains
+```
+
 ## Phase profiling
 
 Applications can set `NIXL_EP_ADAPTIVE_PROFILE` to 1 before importing NIXL EP

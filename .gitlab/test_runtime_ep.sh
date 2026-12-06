@@ -67,7 +67,7 @@ run_runtime_ep_test() {
     timeout 600 "${EP_PYTHON}" ../../.gitlab/launch_runtime_ep.py --master-port "${port}" "$@"
 }
 
-# All tests run on 1x4 (one NVLink domain, direct mode).
+# Tests 1-2 run on 1x4 (one NVLink domain, direct mode).
 
 # 1. Single-domain membership patterns: the default plan
 #    [[0,1,2,3],[0,1],[0,1,2,3],[0,1,2],[0,1,2,3],[1,2,3],[0,1,2,3],[1,3],[0,1,2,3],[0],[0,1,2,3]]
@@ -76,19 +76,36 @@ run_runtime_ep_test
 # 2. Consecutive expansion and contraction
 run_runtime_ep_test --plan '[[0],[0,1,2],[0,1,2,3],[0,1,2],[0]]' --num-topk 16 --num-tokens 8192 --num-experts 512
 
-# 3. Short direct NVFP4 expansion
-run_runtime_ep_test --plan '[[0,1],[0,1,2,3]]' --dtype nvfp4
+# Tests 3-6 split the node into 2 emulated NVLink domains of 2 GPUs (2x2): RDMA between
+# the domains, so hybrid mode runs on one node. They need RDMA (rdma_supported);
+# NIXL_EP_REQUIRE_RDMA=true turns a failed check into a job failure.
+HYBRID_2X2=(--max-scaleout-ranks 2 --max-scaleup-ranks 2 --emulate-nvlink-domains)
+if (set +x; rdma_supported); then
+    # 3. Direct/hybrid topology coverage: the default plan
+    #    [[0,1,2,3],[0,1],[0,1,2,3],[0,2],[0,1,2,3],[1,3],[0,1,2,3],[2,3],[0,1,2,3],[0],[0,1,2,3]]
+    run_runtime_ep_test "${HYBRID_2X2[@]}"
 
-# 4. Short direct FP8 expansion
-run_runtime_ep_test --plan '[[0,1],[0,1,2,3]]' --dtype fp8
+    # 4. Late join domain, domain replacement, mode switch with the same number of GPUs and a 1-GPU phase
+    run_runtime_ep_test "${HYBRID_2X2[@]}" --plan '[[0,1],[0,1,2,3],[0,1],[2,3],[0,2],[3],[0,1]]' \
+        --num-topk 6 --num-tokens 63 --num-experts 96
 
-# TODO: once the test can split the node into 2 domains of 2 GPUs (2x2, hybrid mode), keep tests 1-2 and:
-#   3. Direct/hybrid topology coverage: 2x2, default plan
-#      [[0,1,2,3],[0,1],[0,1,2,3],[0,2],[0,1,2,3],[1,3],[0,1,2,3],[2,3],[0,1,2,3],[0],[0,1,2,3]]
-#   4. Late join domain, domain replacement, mode switch with the same number of GPUs and a 1-GPU phase:
-#      2x2, [[0,1],[0,1,2,3],[0,1],[2,3],[0,2],[3],[0,1]]
-#      --num-topk 6 --num-tokens 63 --num-experts 96
-#   5. Short hybrid NVFP4 expansion: 2x2, [[0,2],[0,1,2,3]] --dtype nvfp4 (replaces test 3)
-#   6. Short hybrid FP8 expansion: 2x2, [[0,2],[0,1,2,3]] --dtype fp8 (replaces test 4)
+    # 5. Short hybrid NVFP4 expansion
+    run_runtime_ep_test "${HYBRID_2X2[@]}" --plan '[[0,2],[0,1,2,3]]' --dtype nvfp4
+
+    # 6. Short hybrid FP8 expansion
+    run_runtime_ep_test "${HYBRID_2X2[@]}" --plan '[[0,2],[0,1,2,3]]' --dtype fp8
+elif [ "${NIXL_EP_REQUIRE_RDMA:-false}" = true ]; then
+    echo "ERROR: RDMA is required (NIXL_EP_REQUIRE_RDMA=true) but not supported on $(hostname)" >&2
+    exit 1
+else
+    echo "Skipping the hybrid tests on $(hostname): see the RDMA check above"
+
+    # Tests 3-4 run only without RDMA, in place of the hybrid dtype tests.
+    # 3. Short direct NVFP4 expansion
+    run_runtime_ep_test --plan '[[0,1],[0,1,2,3]]' --dtype nvfp4
+
+    # 4. Short direct FP8 expansion
+    run_runtime_ep_test --plan '[[0,1],[0,1,2,3]]' --dtype fp8
+fi
 
 echo "==== NIXL runtime ep tests done ===="
