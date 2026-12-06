@@ -352,6 +352,9 @@ nixlLibfabricEngine::vramUpdateCtx(void *address, uint64_t devId, bool &restart_
     if (ret) {
         return ret;
     }
+    if (was_updated) {
+        LibfabricUtils::bumpCudaCtxGeneration();
+    }
 
     restart_reqd = was_updated;
     return 0;
@@ -1038,6 +1041,7 @@ nixlLibfabricEngine::registerMem(const nixlBlobDesc &mem,
                     {
                         const std::lock_guard<std::mutex> lock(cuda_ctx_mutex_);
                         cuda_addr_wa_ = false;
+                        LibfabricUtils::bumpCudaCtxGeneration();
                     }
                 } else if (need_restart) {
                     NIXL_DEBUG << "CUDA context updated, restarting progress thread";
