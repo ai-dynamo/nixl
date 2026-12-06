@@ -323,7 +323,11 @@ namespace {
             void *output = nullptr;
             std::vector<uint8_t> blob(out_bytes);
             EXPECT_EQ(cudaMalloc(&input, plain_bytes), cudaSuccess);
-            EXPECT_EQ(cudaMalloc(&bounce, rows * sum_pca * 2), cudaSuccess);
+            EXPECT_EQ(
+                cudaMalloc(&bounce,
+                           std::max<size_t>(
+                               kvtc_compress_bounce_size_in_bytes(calibration(key), rows), 1)),
+                cudaSuccess);
             EXPECT_EQ(cudaMalloc(&output, out_bytes), cudaSuccess);
             EXPECT_EQ(cudaMemcpy(input,
                                  host_.data() + first_row * num_features,
@@ -350,7 +354,11 @@ namespace {
             void *output = nullptr;
             std::vector<uint16_t> plain(rows * num_features);
             EXPECT_EQ(cudaMalloc(&input, blob.size()), cudaSuccess);
-            EXPECT_EQ(cudaMalloc(&bounce, rows * sum_pca * 2), cudaSuccess);
+            EXPECT_EQ(
+                cudaMalloc(&bounce,
+                           std::max<size_t>(
+                               kvtc_decompress_bounce_size_in_bytes(calibration(key), rows), 1)),
+                cudaSuccess);
             EXPECT_EQ(cudaMalloc(&output, rows * row_bytes), cudaSuccess);
             EXPECT_EQ(cudaMemcpy(input, blob.data(), blob.size(), cudaMemcpyHostToDevice),
                       cudaSuccess);
@@ -377,7 +385,10 @@ namespace {
             void *bounce = nullptr;
             void *output = nullptr;
             EXPECT_EQ(cudaMalloc(&input, in_bytes), cudaSuccess);
-            EXPECT_EQ(cudaMalloc(&bounce, rows * sum_pca * 2), cudaSuccess);
+            const auto bounce_bytes = compress ?
+                kvtc_compress_bounce_size_in_bytes(calibration(key), rows) :
+                kvtc_decompress_bounce_size_in_bytes(calibration(key), rows);
+            EXPECT_EQ(cudaMalloc(&bounce, std::max<size_t>(bounce_bytes, 1)), cudaSuccess);
             EXPECT_EQ(cudaMalloc(&output, out_bytes), cudaSuccess);
             if (compress) {
                 EXPECT_EQ(cudaMemcpy(input, host_.data(), in_bytes, cudaMemcpyHostToDevice),

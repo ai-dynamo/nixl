@@ -215,13 +215,17 @@ kvtcGpuCodec::kvtcGpuCodec(const nixl_b_params_t &params) {
         throw std::runtime_error("KVTC: a row group cannot hold its compressed rows");
     }
 
-    const auto pca = std::max(keyConfig_ ? kvtc_sum_pca_components(keyConfig_.get()) : 0,
-                              kvtc_sum_pca_components(valueConfig_.get()));
-    if (pca > std::numeric_limits<size_t>::max() / elem_bytes ||
-        (pca != 0 && block_size > std::numeric_limits<size_t>::max() / (pca * elem_bytes))) {
-        throw std::runtime_error("KVTC: workspace geometry overflows");
+    const auto workspace_size = [block_size](const kvtc_config_t *config) {
+        const auto compression = kvtc_compress_bounce_size_in_bytes(config, block_size);
+        if (compression == 0) {
+            throw std::runtime_error("KVTC: invalid compression workspace geometry");
+        }
+        return std::max(compression, kvtc_decompress_bounce_size_in_bytes(config, block_size));
+    };
+    auto workspace_bytes = workspace_size(valueConfig_.get());
+    if (keyConfig_) {
+        workspace_bytes = std::max(workspace_bytes, workspace_size(keyConfig_.get()));
     }
-    const auto workspace_bytes = std::max<size_t>(block_size * pca * elem_bytes, 1);
 
     cublas_.reset(kvtc_cublas_create());
     if (!cublas_) {
@@ -230,9 +234,6 @@ kvtcGpuCodec::kvtcGpuCodec(const nixl_b_params_t &params) {
     void *workspace = nullptr;
     throwIfCuda(cudaMalloc(&workspace, workspace_bytes), "workspace allocation");
     workspace_.reset(workspace);
-    void *scratch = nullptr;
-    throwIfCuda(cudaMalloc(&scratch, plane_bytes), "scratch allocation");
-    scratch_.reset(scratch);
 }
 
 kvtcGpuCodec::~kvtcGpuCodec() {
@@ -290,22 +291,14 @@ kvtcGpuCodec::enqueue(bool compress, const kvtcChunk &chunk) const {
         auto *packed = chunk.packed + segment.packedOffset;
         int rc = 0;
         if (compress) {
-            // kvtc_compress overwrites its input, so it runs on a copy and the source stays
-            // intact. Scratch and bounce are reused in stream order.
-            rc = cudaMemcpyAsync(scratch_.get(),
-                                 plain,
-                                 segment.rows * geometry_.rowBytes(),
-                                 cudaMemcpyDeviceToDevice,
-                                 stream_);
-            rc = rc ? rc :
-                      kvtc_compress(config,
-                                    scratch_.get(),
-                                    workspace_.get(),
-                                    packed,
-                                    segment.rows,
-                                    segment.seqOffset,
-                                    stream_,
-                                    cublas_.get());
+            rc = kvtc_compress(config,
+                               plain,
+                               workspace_.get(),
+                               packed,
+                               segment.rows,
+                               segment.seqOffset,
+                               stream_,
+                               cublas_.get());
         } else {
             rc = kvtc_decompress(config,
                                  packed,

@@ -104,7 +104,6 @@ private:
     config_ptr keyConfig_;
     config_ptr valueConfig_;
     std::unique_ptr<void, workspaceDeleter> workspace_; // bounce buffer for kvtc
-    std::unique_ptr<void, workspaceDeleter> scratch_; // encode input copy, one plane
     std::unique_ptr<kvtc_cublas_t, cublasDeleter> cublas_;
     mutable std::mutex launchMutex_;
 };
