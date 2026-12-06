@@ -422,6 +422,7 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
     endpoint = nullptr;
     cq = nullptr;
     av = nullptr;
+    eq = nullptr;
     memset(ep_name, 0, sizeof(ep_name));
 
     // Initialize all Libfabric resources for this rail
@@ -560,6 +561,15 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
             throw std::runtime_error("fi_av_open failed for rail " + std::to_string(rail_id));
         }
 
+        struct fi_eq_attr eq_attr = {};
+        eq_attr.wait_obj = FI_WAIT_NONE;
+        ret = fi_eq_open(fabric, &eq_attr, &eq, NULL);
+        if (ret) {
+            NIXL_WARN << "fi_eq_open failed for rail " << rail_id << ": " << fi_strerror(-ret)
+                      << "; running without an EQ";
+            eq = nullptr;
+        }
+
         // Create endpoint for this rail
         ret = fi_endpoint(domain, info, &endpoint, NULL);
         if (ret) {
@@ -567,7 +577,7 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
             throw std::runtime_error("fi_endpoint failed for rail " + std::to_string(rail_id));
         }
 
-        // Bind endpoint with CQ and AV for this rail
+        // Bind endpoint with CQ, AV and EQ for this rail
         ret = fi_ep_bind(endpoint, &cq->fid, FI_TRANSMIT | FI_RECV);
         if (ret) {
             NIXL_ERROR << "fi_ep_bind cq failed for rail " << rail_id << ": " << fi_strerror(-ret);
@@ -578,6 +588,16 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
         if (ret) {
             NIXL_ERROR << "fi_ep_bind av failed for rail " << rail_id << ": " << fi_strerror(-ret);
             throw std::runtime_error("fi_ep_bind av failed for rail " + std::to_string(rail_id));
+        }
+
+        if (eq) {
+            ret = fi_ep_bind(endpoint, &eq->fid, 0);
+            if (ret) {
+                NIXL_WARN << "fi_ep_bind eq failed for rail " << rail_id << ": "
+                          << fi_strerror(-ret) << "; running without an EQ";
+                fi_close(&eq->fid);
+                eq = nullptr;
+            }
         }
 
         // On runtimes the shm provider cannot serve, disable it so that intra-node
@@ -721,7 +741,7 @@ nixlLibfabricRail::cleanup() {
         endpoint = nullptr;
     }
 
-    // STEP 2: Close CQ after endpoint
+    // STEP 2: Close CQ, AV and EQ after endpoint
     if (cq) {
         NIXL_TRACE << "Closing completion queue for rail " << rail_id;
         int ret = fi_close(&cq->fid);
@@ -738,6 +758,15 @@ nixlLibfabricRail::cleanup() {
             NIXL_WARN << "fi_close av failed for rail " << rail_id << ": " << fi_strerror(-ret);
         }
         av = nullptr;
+    }
+
+    if (eq) {
+        NIXL_TRACE << "Closing event queue for rail " << rail_id;
+        int ret = fi_close(&eq->fid);
+        if (ret) {
+            NIXL_WARN << "fi_close eq failed for rail " << rail_id << ": " << fi_strerror(-ret);
+        }
+        eq = nullptr;
     }
 
     // STEP 3: Clean up request pools while domain is still valid
@@ -872,7 +901,7 @@ nixlLibfabricRail::setXferErrorCallback(
 
 // Per-rail completion processing - handles one rail's CQ with configurable blocking behavior
 nixl_status_t
-nixlLibfabricRail::progressCompletionQueue() {
+nixlLibfabricRail::progressCompletionAndEventQueues() {
     // Completion processing FIRST — process arrivals before posting new items
     struct fi_cq_data_entry completions[NIXL_LIBFABRIC_CQ_BATCH_SIZE];
     fi_addr_t src_addrs[NIXL_LIBFABRIC_CQ_BATCH_SIZE];
@@ -892,6 +921,43 @@ nixlLibfabricRail::progressCompletionQueue() {
             // Handle error - but be careful about fi_cq_readerr
             memset(&err_entry, 0, sizeof(err_entry));
             err_ret = fi_cq_readerr(cq, &err_entry, 0);
+        }
+
+        // EFA writes EQ events during fi_cq_readfrom(); anything on the EQ is unrecoverable
+        if (eq) {
+            int eq_events = 0;
+            for (int i = 0; i < NIXL_LIBFABRIC_EQ_BATCH_SIZE; ++i) {
+                uint32_t event;
+                struct fi_eq_entry entry;
+                ssize_t rd = fi_eq_read(eq, &event, &entry, sizeof(entry), 0);
+                if (rd == -FI_EAGAIN) {
+                    break; // EQ is empty
+                }
+                ++eq_events;
+                if (rd == -FI_EAVAIL) {
+                    struct fi_eq_err_entry eq_err = {};
+                    ssize_t er = fi_eq_readerr(eq, &eq_err, 0);
+                    if (er < 0) {
+                        NIXL_FATAL << "EQ on rail " << rail_id << " has an error, but "
+                                   << "fi_eq_readerr failed: " << fi_strerror(-er) << ", aborting";
+                    }
+                    NIXL_ERROR << "EQ error on rail " << rail_id << " (" << provider_name << ", "
+                               << device_name << "): err " << eq_err.err << ", prov_errno "
+                               << eq_err.prov_errno;
+                } else if (rd >= 0) {
+                    NIXL_ERROR << "EQ event " << event << " on rail " << rail_id << " ("
+                               << provider_name << ", " << device_name << ")";
+                } else {
+                    // e.g. -FI_EOVERRUN; the EQ can't be read further
+                    NIXL_ERROR << "fi_eq_read failed on rail " << rail_id << ": "
+                               << fi_strerror(-rd);
+                    break;
+                }
+            }
+            if (eq_events > 0) {
+                NIXL_FATAL << "Unrecoverable libfabric event on rail " << rail_id << " ("
+                           << eq_events << " EQ event(s)), aborting";
+            }
         }
     }
     // CQ lock released here - completion is now local data
@@ -1337,9 +1403,9 @@ nixlLibfabricRail::postSend(uint64_t immediate_data, fi_addr_t dest_addr, nixlLi
 
             // Progress completion queue to drain pending completions before retry
             if (!progress_thread_enabled_) {
-                nixl_status_t progress_status = progressCompletionQueue();
+                nixl_status_t progress_status = progressCompletionAndEventQueues();
                 if (progress_status != NIXL_SUCCESS && progress_status != NIXL_IN_PROG) {
-                    NIXL_ERROR << "progressCompletionQueue failed on rail " << rail_id
+                    NIXL_ERROR << "progressCompletionAndEventQueues failed on rail " << rail_id
                                << " during fi_senddata retry";
                     return progress_status;
                 }
@@ -1581,9 +1647,9 @@ nixlLibfabricRail::postWrite(const void *local_buffer,
 
             // Progress completion queue to drain pending completions before retry
             if (!progress_thread_enabled_) {
-                nixl_status_t progress_status = progressCompletionQueue();
+                nixl_status_t progress_status = progressCompletionAndEventQueues();
                 if (progress_status != NIXL_SUCCESS && progress_status != NIXL_IN_PROG) {
-                    NIXL_ERROR << "progressCompletionQueue failed on rail " << rail_id
+                    NIXL_ERROR << "progressCompletionAndEventQueues failed on rail " << rail_id
                                << " during fi_writemsg retry";
                     return progress_status;
                 }
@@ -1664,9 +1730,9 @@ nixlLibfabricRail::postRead(void *local_buffer,
 
             // Progress completion queue to drain pending completions before retry
             if (!progress_thread_enabled_) {
-                nixl_status_t progress_status = progressCompletionQueue();
+                nixl_status_t progress_status = progressCompletionAndEventQueues();
                 if (progress_status != NIXL_SUCCESS && progress_status != NIXL_IN_PROG) {
-                    NIXL_ERROR << "progressCompletionQueue failed on rail " << rail_id
+                    NIXL_ERROR << "progressCompletionAndEventQueues failed on rail " << rail_id
                                << " during fi_read retry";
                     return progress_status;
                 }
