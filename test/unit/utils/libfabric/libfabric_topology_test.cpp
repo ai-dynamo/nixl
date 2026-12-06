@@ -409,6 +409,46 @@ static const DmabufMappingInfo dmabuf_mapping_topologies[] = {
                            "rdmap191s0",
                            "rdmap192s0"}},
 
+    // p7-rubin.48xl: each GPU shares a PCIe switch with two EFA devices, which need the PCIe
+    // (BAR1) mapping. Two more EFA devices hang off the CPU, nearest to no GPU, and serve
+    // host memory only. Captured on a live instance via
+    // `lstopo-no-graphics --whole-io --of xml`, then sanitized with topo/capture_topo.py.
+    {.enable = true,
+     .instance_type = "p7-rubin.48xl",
+     .topo_file = "p7-rubin.48xl-topo.xml",
+     .nic_count = 18,
+     .nic_line_speed = 400,
+     .expect_pcie_mapping = true,
+     .default_mapping_exceptions = {"rdmap12s0", "rdmap117s0"},
+     .expect_grouping_skipped = false,
+     .accel_efa_devices = {{"0000:14:00.0", {"rdmap18s0", "rdmap19s0"}},
+                           {"0000:1a:00.0", {"rdmap24s0", "rdmap25s0"}},
+                           {"0000:20:00.0", {"rdmap30s0", "rdmap31s0"}},
+                           {"0000:26:00.0", {"rdmap36s0", "rdmap37s0"}},
+                           {"0000:7d:00.0", {"rdmap123s0", "rdmap124s0"}},
+                           {"0000:83:00.0", {"rdmap129s0", "rdmap130s0"}},
+                           {"0000:89:00.0", {"rdmap135s0", "rdmap136s0"}},
+                           {"0000:8f:00.0", {"rdmap141s0", "rdmap142s0"}}},
+     .host_only_devices = {"rdmap12s0", "rdmap117s0"}},
+
+    // p7n-verarubin.88xl: no EFA device shares a PCIe switch with a GPU, so every device
+    // takes the default mapping. Each GPU takes the two EFA devices nearest to it; the two
+    // nearest to no GPU serve host memory only. Captured on a live instance via
+    // `lstopo-no-graphics --whole-io --of xml`, then sanitized with topo/capture_topo.py.
+    {.enable = true,
+     .instance_type = "p7n-verarubin.88xl",
+     .topo_file = "p7n-verarubin.88xl-topo.xml",
+     .nic_count = 10,
+     .nic_line_speed = 800,
+     .expect_pcie_mapping = false,
+     .default_mapping_exceptions = {},
+     .expect_grouping_skipped = false,
+     .accel_efa_devices = {{"0000:0f:00.0", {"rdmap17s0", "rdmap19s0"}},
+                           {"0000:15:00.0", {"rdmap23s0", "rdmap25s0"}},
+                           {"0000:48:00.0", {"rdmap74s0", "rdmap76s0"}},
+                           {"0000:4e:00.0", {"rdmap80s0", "rdmap82s0"}}},
+     .host_only_devices = {"rdmap8s0", "rdmap33s0"}},
+
     // end of list
 };
 static const size_t dmabuf_mapping_topology_count =
