@@ -152,14 +152,17 @@ main() {
     // fail, and its errors arrive in the initiator's CQ while B stays up.
     nixl_exit_on_failure(peer_b->deregisterMem(md_b) == NIXL_SUCCESS, "deregisterMem(B) failed");
     nixlBackendReqH *from_b = nullptr;
-    postRead(initiator,
-             "peerB",
-             local.data() + kBlocks * kBlock,
-             local_md,
-             buf_b.data(),
-             remote_b,
-             8,
-             from_b);
+    const nixl_status_t post_b = postRead(initiator,
+                                          "peerB",
+                                          local.data() + kBlocks * kBlock,
+                                          local_md,
+                                          buf_b.data(),
+                                          remote_b,
+                                          8,
+                                          from_b);
+    // postXfer must not report a READ whose requests failed as done; checkXfer reports it.
+    nixl_exit_on_failure(post_b == NIXL_IN_PROG,
+                         "postXfer of the READ from peerB returned " + to_string(post_b));
     const auto *failing = static_cast<nixlLibfabricBackendH *>(from_b);
 
     nixlBackendReqH *from_a = nullptr;

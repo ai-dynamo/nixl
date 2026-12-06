@@ -95,6 +95,7 @@ cd ${INSTALL_DIR}
 if $TEST_LIBFABRIC ; then
     ./bin/nixl_example LIBFABRIC
     ./bin/libfabric_backend_test
+    ./bin/libfabric_cq_error_test
 fi
 ./bin/nixl_etcd_example
 ./bin/ucx_backend_test
