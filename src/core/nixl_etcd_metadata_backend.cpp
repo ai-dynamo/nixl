@@ -261,54 +261,60 @@ public:
 
     void
     setupAgentWatcher(const std::string &agent_name) {
-        if (agentWatchers_.find(agent_name) != agentWatchers_.end()) {
-            // Expected: fetchRemote re-arms after every successful fetch, and
-            // this is what keeps watchers from stacking up per fetch.
-            NIXL_DEBUG << "Watcher already registered for agent: " << agent_name;
-            return;
-        }
-        // DELETE events are enqueued to be processed in the I/O thread (can't be
-        // done inside the Watcher callback).
-        const auto process_response = [this, agent_name](etcd::Response response) -> void {
-            if (!response.is_ok()) {
-                NIXL_ERROR << "Watcher failed to watch agent " << agent_name
-                           << " from etcd: " << response.error_message();
+        try {
+            if (agentWatchers_.find(agent_name) != agentWatchers_.end()) {
+                // Expected: fetchRemote re-arms after every successful fetch, and
+                // this is what keeps watchers from stacking up per fetch.
+                NIXL_DEBUG << "Watcher already registered for agent: " << agent_name;
                 return;
             }
-            NIXL_DEBUG << "Watcher received " << response.events().size() << " events from etcd";
-            if (response.events().size() != 1) {
-                NIXL_ERROR << "Watcher agent " << agent_name
-                           << " received unexpected number of events from etcd: "
-                           << response.events().size();
-                return;
-            }
-            const auto &event = response.events()[0];
-            if (event.event_type() == etcd::Event::EventType::DELETE_) {
-                NIXL_DEBUG << "Watcher DELETE: " << event.kv().key() << " (rev "
-                           << event.kv().modified_index() << ")";
+            // DELETE events are enqueued to be processed in the I/O thread (can't be
+            // done inside the Watcher callback).
+            const auto process_response = [this, agent_name](etcd::Response response) -> void {
+                if (!response.is_ok()) {
+                    NIXL_ERROR << "Watcher failed to watch agent " << agent_name
+                               << " from etcd: " << response.error_message();
+                    return;
+                }
+                NIXL_DEBUG << "Watcher received " << response.events().size()
+                           << " events from etcd";
+                if (response.events().size() != 1) {
+                    NIXL_ERROR << "Watcher agent " << agent_name
+                               << " received unexpected number of events from etcd: "
+                               << response.events().size();
+                    return;
+                }
+                const auto &event = response.events()[0];
+                if (event.event_type() == etcd::Event::EventType::DELETE_) {
+                    NIXL_DEBUG << "Watcher DELETE: " << event.kv().key() << " (rev "
+                               << event.kv().modified_index() << ")";
 
-                asio::post(backend_.ioContext_, [this, agent_name]() {
-                    NIXL_DEBUG << "Invalidated agent: " << agent_name;
-                    agentWatchers_.erase(agent_name);
-                    const nixl_status_t ret = backend_.ctx_.invalidateRemoteMD(agent_name);
-                    if (ret != NIXL_SUCCESS) {
-                        NIXL_ERROR
-                            << "Failed to invalidate remote metadata for agent: " << agent_name
-                            << ": " << ret;
-                    } else {
-                        NIXL_DEBUG << "Successfully invalidated remote metadata for agent: "
-                                   << agent_name;
-                    }
-                });
-            } else {
-                NIXL_ERROR << "Watcher for " << event.kv().key()
-                           << " received unexpected event from etcd: "
-                           << static_cast<int>(event.event_type());
-            }
-        };
-        const std::string agent_prefix = makeKey(agent_name, "");
-        agentWatchers_[agent_name] =
-            std::make_unique<etcd::Watcher>(*etcd_, agent_prefix, process_response);
+                    asio::post(backend_.ioContext_, [this, agent_name]() {
+                        NIXL_DEBUG << "Invalidated agent: " << agent_name;
+                        agentWatchers_.erase(agent_name);
+                        const nixl_status_t ret = backend_.ctx_.invalidateRemoteMD(agent_name);
+                        if (ret != NIXL_SUCCESS) {
+                            NIXL_ERROR
+                                << "Failed to invalidate remote metadata for agent: " << agent_name
+                                << ": " << ret;
+                        } else {
+                            NIXL_DEBUG << "Successfully invalidated remote metadata for agent: "
+                                       << agent_name;
+                        }
+                    });
+                } else {
+                    NIXL_ERROR << "Watcher for " << event.kv().key()
+                               << " received unexpected event from etcd: "
+                               << static_cast<int>(event.event_type());
+                }
+            };
+            const std::string agent_prefix = makeKey(agent_name, "");
+            agentWatchers_[agent_name] =
+                std::make_unique<etcd::Watcher>(*etcd_, agent_prefix, process_response);
+        }
+        catch (const std::exception &e) {
+            NIXL_ERROR << "Error setting up watcher for agent: " << agent_name << " : " << e.what();
+        }
     }
 };
 
