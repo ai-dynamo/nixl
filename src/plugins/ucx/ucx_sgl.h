@@ -50,13 +50,21 @@ public:
 private:
     [[nodiscard]] ucp_dt_local_sgl_t
     localView() const noexcept {
-        return {
+        ucp_dt_local_sgl_t view{
             .field_mask = UCP_DT_LOCAL_SGL_FIELD_BUFFERS | UCP_DT_LOCAL_SGL_FIELD_LENGTHS |
                 UCP_DT_LOCAL_SGL_FIELD_MEMHS,
             .buffers = localAddrs_,
             .lengths = lengths_,
             .memhs = memhs_,
         };
+
+        if (localStrided_) {
+            view.field_mask |= UCP_DT_LOCAL_SGL_FIELD_COUNTS | UCP_DT_LOCAL_SGL_FIELD_STRIDES;
+            view.counts = counts_;
+            view.strides = strides_;
+        }
+
+        return view;
     }
 
     [[nodiscard]] ucp_dt_remote_sgl_t
@@ -65,19 +73,24 @@ private:
             .field_mask = UCP_DT_REMOTE_SGL_FIELD_REMOTE_ADDRS | UCP_DT_REMOTE_SGL_FIELD_LENGTHS |
                 UCP_DT_REMOTE_SGL_FIELD_RKEYS,
             .remote_addrs = remoteAddrs_,
-            .lengths = lengths_,
+            .lengths = remoteLengths_,
             .rkeys = rkeys_,
         };
     }
 
-    static constexpr size_t num_fields = 5;
+    static constexpr size_t num_base_fields = 5;
+    static constexpr size_t num_strided_fields = 3;
 
     std::unique_ptr<std::byte[]> storage_;
-    void **localAddrs_;
-    uint64_t *remoteAddrs_;
-    size_t *lengths_;
-    ucp_mem_h *memhs_;
-    ucp_rkey_h *rkeys_;
+    void **localAddrs_ = nullptr;
+    uint64_t *remoteAddrs_ = nullptr;
+    size_t *lengths_ = nullptr;
+    ucp_mem_h *memhs_ = nullptr;
+    ucp_rkey_h *rkeys_ = nullptr;
+    size_t *counts_ = nullptr;
+    size_t *strides_ = nullptr;
+    size_t *remoteLengths_ = nullptr;
+    bool localStrided_ = false;
     size_t size_ = 0;
     ucx_connection_ptr_t conn_;
 };
