@@ -475,15 +475,19 @@ if ucx_path != ''
   # Check if path is absolute
   if ucx_inc_path.startswith('/')
     ucx_dep = declare_dependency(
-      link_args : ['-L' + ucx_lib_path, '-lucp', '-lucs', '-luct'],
+      link_args : ['-L' + ucx_lib_path, '-lucp', '-lucs', '-luct', '-lucm'],
       compile_args : ['-I' + ucx_inc_path])
   else
     ucx_dep = declare_dependency(
-      link_args : ['-L' + ucx_lib_path, '-lucp', '-lucs', '-luct'],
+      link_args : ['-L' + ucx_lib_path, '-lucp', '-lucs', '-luct', '-lucm'],
       include_directories : include_directories(ucx_inc_path))
   endif
 else
   ucx_dep = dependency('ucx', modules: ['ucx::ucs', 'ucx::ucp', 'ucx::uct'], required: false)
+  # The pkg-config files already link libucm, but the UCX CMake package does not export it
+  if ucx_dep.found() and ucx_dep.type_name() == 'cmake'
+    ucx_dep = declare_dependency(dependencies: [ucx_dep, cpp.find_library('ucm', required: true)])
+  endif
 endif
 
 have_ucx_err_handling_failover = false
