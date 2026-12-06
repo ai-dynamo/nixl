@@ -187,7 +187,7 @@ def main():
         raise ValueError("run with torchrun --standalone --nproc-per-node=2")
     rank, peer = dist.get_rank(), 1 - dist.get_rank()
     stream = torch.cuda.current_stream()
-    src = torch.full((args.elements + 4,), -1, device="cuda", dtype=torch.int32)
+    src = torch.zeros(args.elements + 4, device="cuda", dtype=torch.int32)
     recv = torch.full_like(src, -1)
     ready = torch.zeros(2, device="cuda", dtype=torch.int64)
     observed = torch.empty(args.elements, device="cuda", dtype=torch.int32)
@@ -233,21 +233,35 @@ def main():
         cu_stream,
     )
     compiled = cute.compile(launch, *tensors, local, remote, cutlass.Int64(1), *tail)
-    dist.barrier()
     for sequence in range(1, 4):
+        if rank == 1:
+            expected = torch.arange(args.elements, device="cuda", dtype=torch.int32)
+            expected += sequence * 10007
+            # Any byte a short PUT misses must differ from this generation's payload.
+            recv[3:-1].copy_(~expected)
+            stream.synchronize()
+        dist.barrier()  # Publish the receiver's initial payload before the PUT.
         # Constexpr launch parameters were consumed by cute.compile.
         compiled(*tensors, local, remote, cutlass.Int64(sequence), cu_stream)
         # Validation/reuse boundary only; no CPU involvement inside the kernel.
         stream.synchronize()
-        assert status.count_nonzero().item() == 0, status.cpu().tolist()
-        if rank == 1:
-            expected = torch.arange(args.elements, device="cuda", dtype=torch.int32)
-            torch.testing.assert_close(
-                observed, expected + sequence * 10007, rtol=0, atol=0
+        if rank == 0 and status.count_nonzero().item():
+            raise RuntimeError(
+                f"sequence {sequence}: transfer status {status.tolist()}"
             )
-            assert ready.tolist() == [0, sequence * 7]
-            assert recv[:3].tolist() == [-1, -1, -1] and recv[-1].item() == -1
-        dist.barrier()  # Receiver has consumed this generation before reuse.
+        dist.barrier()  # Read the final counter and guards after sender completion.
+        if rank == 1:
+            torch.testing.assert_close(observed, expected, rtol=0, atol=0)
+            counter = ready.tolist()
+            if counter != [0, sequence * 7]:
+                raise AssertionError(
+                    f"sequence {sequence}: readiness counter {counter}"
+                )
+            guards = recv[:3].tolist() + [recv[-1].item()]
+            if guards != [-1] * 4:
+                raise AssertionError(
+                    f"sequence {sequence}: destination guards {guards}"
+                )
     agent.release_mem_view(remote)
     agent.release_mem_view(local)
     dist.barrier()  # All borrowed views gone before owners deregister memory.
