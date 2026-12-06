@@ -331,6 +331,14 @@ get_ucx_backend_common_options();
 [[nodiscard]] bool
 isFailoverErrHandlingMode(ucp_err_handling_mode_t mode) noexcept;
 
+/**
+ * @brief Error-handling mode from the NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE config option
+ *
+ * Returns @a mode when the option is not set or invalid.
+ */
+[[nodiscard]] ucp_err_handling_mode_t
+ucx_err_mode(ucp_err_handling_mode_t mode = nixl_ucx_default_err_handling_mode);
+
 [[nodiscard]] std::string_view
 ucx_err_mode_to_string(ucp_err_handling_mode_t t);
 
