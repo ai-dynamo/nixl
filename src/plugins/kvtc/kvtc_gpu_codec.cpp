@@ -29,6 +29,8 @@
 namespace {
 
 constexpr size_t elem_bytes = sizeof(uint16_t); // BF16
+// The operations runtime never presents a codec payload larger than one slot.
+constexpr size_t operations_payload_bytes = 32 * 1024 * 1024;
 
 void
 throwIfCuda(cudaError_t status, const char *what) {
@@ -49,7 +51,9 @@ public:
           codec_(codec) {
         throwIfCuda(cudaSetDevice(codec_.device_), "select event device");
         if (!compress && memory_type == DRAM_SEG) {
-            size_t bounce_bytes = 0;
+            if (!codec_.h2dStream_) {
+                throw std::invalid_argument("KVTC: host decompression bounce is unavailable");
+            }
             for (auto &chunk : this->chunks()) {
                 cudaPointerAttributes attributes{};
                 throwIfCuda(cudaPointerGetAttributes(&attributes, chunk.plain),
@@ -58,12 +62,13 @@ public:
                     throw std::invalid_argument(
                         "KVTC: GPU decompression requires CUDA-pinned DRAM output");
                 }
-                chunk.plain = static_cast<std::byte *>(attributes.devicePointer);
-                bounce_bytes = std::max(bounce_bytes, chunk.layout.wireBytes);
+                if (chunk.layout.wireBytes > codec_.packedBounceBytes_ ||
+                    codec_.plainBytes(chunk) > codec_.plainStageBytes_) {
+                    throw std::invalid_argument(
+                        "KVTC: compressed chunk exceeds host decompression bounce");
+                }
             }
-            void *bounce = nullptr;
-            throwIfCuda(cudaMalloc(&bounce, bounce_bytes), "packed input bounce allocation");
-            packedBounce_.reset(bounce);
+            hostBounce_ = true;
         }
         throwIfCuda(cudaEventCreateWithFlags(&done_, cudaEventDisableTiming), "event creation");
     }
@@ -93,15 +98,15 @@ public:
 private:
     nixl_status_t
     start() override {
-        return codec_.launch(isCompression(), chunks(), packedBounce_.get(), done_);
+        return codec_.launch(isCompression(), chunks(), hostBounce_, done_);
     }
 
     const kvtcGpuCodec &codec_;
-    std::unique_ptr<void, workspaceDeleter> packedBounce_;
+    bool hostBounce_ = false;
     cudaEvent_t done_ = nullptr;
 };
 
-kvtcGpuCodec::kvtcGpuCodec(const nixl_b_params_t &params) {
+kvtcGpuCodec::kvtcGpuCodec(const nixl_b_params_t &params, decompressionMemory memory) {
     const auto config_path = nixl::kvtc::param::required(params, nixl::kvtc::param::configPath);
     const auto rank_id = nixl::kvtc::param::required(params, nixl::kvtc::param::rankId);
     device_ = nixl::getBackendParamDefaulted<int>(params, nixl::kvtc::param::cudaDevice, 0);
@@ -154,6 +159,32 @@ kvtcGpuCodec::kvtcGpuCodec(const nixl_b_params_t &params) {
         [this](size_t rows) { return kvtc_compressed_size_in_bytes(valueConfig_.get(), rows); },
         [this](size_t rows) { return kvtc_compressed_size_in_bytes(keyConfig_.get(), rows); });
 
+    if (memory == decompressionMemory::DRAM) {
+        packedBounceBytes_ = geometry_.compressedBytesBound(operations_payload_bytes);
+        plainStageBytes_ = operations_payload_bytes;
+        if (packedBounceBytes_ == 0) {
+            throw std::runtime_error("KVTC: invalid host decompression staging geometry");
+        }
+        for (auto *stream : {&h2dStream_, &d2hStream_}) {
+            cudaStream_t created = nullptr;
+            throwIfCuda(cudaStreamCreateWithFlags(&created, cudaStreamNonBlocking),
+                        "copy stream creation");
+            stream->reset(created);
+        }
+        for (auto &slot : slots_) {
+            void *packed = nullptr;
+            throwIfCuda(cudaMalloc(&packed, packedBounceBytes_), "packed bounce allocation");
+            slot.packed.reset(packed);
+            void *plain = nullptr;
+            throwIfCuda(cudaMalloc(&plain, plainStageBytes_), "plain stage allocation");
+            slot.plain.reset(plain);
+            for (auto *event : {&slot.h2dDone, &slot.computeDone, &slot.d2hDone}) {
+                throwIfCuda(cudaEventCreateWithFlags(event, cudaEventDisableTiming),
+                            "slot event creation");
+            }
+        }
+    }
+
     const auto workspace_size = [block_size](const kvtc_config_t *config) {
         const auto compression = kvtc_compress_bounce_size_in_bytes(config, block_size);
         if (compression == 0) {
@@ -178,6 +209,14 @@ kvtcGpuCodec::kvtcGpuCodec(const nixl_b_params_t &params) {
 kvtcGpuCodec::~kvtcGpuCodec() {
     cudaSetDevice(device_);
     cudaStreamSynchronize(stream_);
+    for (auto &slot : slots_) {
+        if (slot.h2dDone) {
+            cudaEventSynchronize(slot.d2hDone);
+            cudaEventDestroy(slot.h2dDone);
+            cudaEventDestroy(slot.computeDone);
+            cudaEventDestroy(slot.d2hDone);
+        }
+    }
 }
 
 nixl_b_params_t
@@ -224,44 +263,44 @@ kvtcGpuCodec::prepare(bool compress, nixl_mem_t memory_type, std::vector<kvtcChu
     return std::make_unique<request>(*this, compress, memory_type, std::move(chunks));
 }
 
+size_t
+kvtcGpuCodec::plainBytes(const kvtcChunk &chunk) const {
+    const auto &last = chunk.layout.segments.back();
+    return last.plainOffset + last.rows * geometry_.rowBytes();
+}
+
 int
-kvtcGpuCodec::enqueue(bool compress, const kvtcChunk &chunk, void *packed_bounce) const {
-    auto *packed = chunk.packed;
-    if (!compress && packed_bounce) {
-        if (!packed_bounce) {
-            return static_cast<int>(cudaErrorInvalidDevicePointer);
-        }
-        const auto status = cudaMemcpyAsync(
-            packed_bounce, packed, chunk.layout.wireBytes, cudaMemcpyHostToDevice, stream_);
-        if (status != cudaSuccess) {
-            return static_cast<int>(status);
-        }
-        packed = static_cast<std::byte *>(packed_bounce);
+kvtcGpuCodec::decodeSegment(bool compress,
+                            const nixl::kvtc::segment &segment,
+                            const std::byte *packed_base,
+                            std::byte *plain_base) const {
+    const auto *config = segment.key ? keyConfig_.get() : valueConfig_.get();
+    auto *plain = plain_base + segment.plainOffset;
+    const auto *packed = packed_base + segment.packedOffset;
+    if (compress) {
+        return kvtc_compress(config,
+                             plain,
+                             workspace_.get(),
+                             const_cast<std::byte *>(packed),
+                             segment.rows,
+                             segment.seqOffset,
+                             stream_,
+                             cublas_.get());
     }
+    return kvtc_decompress(config,
+                           packed,
+                           workspace_.get(),
+                           plain,
+                           segment.rows,
+                           segment.seqOffset,
+                           stream_,
+                           cublas_.get());
+}
+
+int
+kvtcGpuCodec::enqueue(bool compress, const kvtcChunk &chunk) const {
     for (const auto &segment : chunk.layout.segments) {
-        const auto *config = segment.key ? keyConfig_.get() : valueConfig_.get();
-        auto *plain = chunk.plain + segment.plainOffset;
-        auto *segment_packed = packed + segment.packedOffset;
-        int rc = 0;
-        if (compress) {
-            rc = kvtc_compress(config,
-                               plain,
-                               workspace_.get(),
-                               segment_packed,
-                               segment.rows,
-                               segment.seqOffset,
-                               stream_,
-                               cublas_.get());
-        } else {
-            rc = kvtc_decompress(config,
-                                 segment_packed,
-                                 workspace_.get(),
-                                 plain,
-                                 segment.rows,
-                                 segment.seqOffset,
-                                 stream_,
-                                 cublas_.get());
-        }
+        const int rc = decodeSegment(compress, segment, chunk.packed, chunk.plain);
         if (rc != 0) {
             return rc;
         }
@@ -269,10 +308,67 @@ kvtcGpuCodec::enqueue(bool compress, const kvtcChunk &chunk, void *packed_bounce
     return 0;
 }
 
+// Each segment is copied in, decoded and copied out on its own, so the copies of one segment
+// overlap the decode of its neighbours. The slot's events are re-recorded per segment; every
+// wait is enqueued right after its record, so it binds to that segment's record.
+int
+kvtcGpuCodec::enqueueHostDecompress(const kvtcChunk &chunk) const {
+    auto &slot = slots_[nextSlot_];
+    nextSlot_ = (nextSlot_ + 1) % slots_.size();
+    const auto &segments = chunk.layout.segments;
+    auto *packed_stage = static_cast<std::byte *>(slot.packed.get());
+    auto *plain_stage = static_cast<std::byte *>(slot.plain.get());
+    cudaError_t status = cudaSuccess;
+    for (size_t i = 0; i < segments.size() && status == cudaSuccess; ++i) {
+        const auto &segment = segments[i];
+        if (i == 0) {
+            status = cudaStreamWaitEvent(h2dStream_.get(), slot.computeDone, 0);
+        }
+        if (status == cudaSuccess) {
+            status = cudaMemcpyAsync(packed_stage + segment.packedOffset,
+                                     chunk.packed + segment.packedOffset,
+                                     segment.packedBytes,
+                                     cudaMemcpyHostToDevice,
+                                     h2dStream_.get());
+        }
+        if (status == cudaSuccess) {
+            status = cudaEventRecord(slot.h2dDone, h2dStream_.get());
+        }
+        if (status == cudaSuccess) {
+            status = cudaStreamWaitEvent(stream_, slot.h2dDone, 0);
+        }
+        if (status == cudaSuccess && i == 0) {
+            status = cudaStreamWaitEvent(stream_, slot.d2hDone, 0);
+        }
+        if (status != cudaSuccess) {
+            break;
+        }
+        const int rc = decodeSegment(false, segment, packed_stage, plain_stage);
+        if (rc != 0) {
+            return rc;
+        }
+        status = cudaEventRecord(slot.computeDone, stream_);
+        if (status == cudaSuccess) {
+            status = cudaStreamWaitEvent(d2hStream_.get(), slot.computeDone, 0);
+        }
+        if (status == cudaSuccess) {
+            status = cudaMemcpyAsync(chunk.plain + segment.plainOffset,
+                                     plain_stage + segment.plainOffset,
+                                     segment.rows * geometry_.rowBytes(),
+                                     cudaMemcpyDeviceToHost,
+                                     d2hStream_.get());
+        }
+    }
+    if (status == cudaSuccess) {
+        status = cudaEventRecord(slot.d2hDone, d2hStream_.get());
+    }
+    return static_cast<int>(status);
+}
+
 nixl_status_t
 kvtcGpuCodec::launch(bool compress,
                      const std::vector<kvtcChunk> &chunks,
-                     void *packed_bounce,
+                     bool host_bounce,
                      cudaEvent_t done) const {
     const std::lock_guard lock(launchMutex_);
     if (cudaSetDevice(device_) != cudaSuccess) {
@@ -280,17 +376,21 @@ kvtcGpuCodec::launch(bool compress,
     }
     int rc = 0;
     for (const auto &chunk : chunks) {
-        rc = enqueue(compress, chunk, packed_bounce);
+        rc = host_bounce ? enqueueHostDecompress(chunk) : enqueue(compress, chunk);
         if (rc != 0) {
             break;
         }
     }
     if (rc == 0) {
-        rc = cudaEventRecord(done, stream_);
+        rc = cudaEventRecord(done, host_bounce ? d2hStream_.get() : stream_);
     }
     if (rc != 0) {
         NIXL_ERROR << "KVTC: launch failed: " << cudaGetErrorString(static_cast<cudaError_t>(rc));
         cudaStreamSynchronize(stream_);
+        if (host_bounce) {
+            cudaStreamSynchronize(h2dStream_.get());
+            cudaStreamSynchronize(d2hStream_.get());
+        }
         return NIXL_ERR_BACKEND;
     }
     return NIXL_IN_PROG;

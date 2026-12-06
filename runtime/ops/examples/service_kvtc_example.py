@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Store one KVTC-compressed KV block in a file, then read and decompress it.
+"""Benchmark retrieval of KVTC-compressed KV blocks from file storage.
 
 GPU compression uses GDS_MT and VRAM. CPU compression uses POSIX and pinned DRAM;
 decompression still runs on the GPU.
@@ -11,12 +11,16 @@ Example:
   python runtime/ops/examples/service_kvtc_example.py \
       --kvtc-config /path/to/serving.json
 
+Add ``--check`` to run one correctness round trip instead of the retrieval
+benchmark.
+
   python runtime/ops/examples/service_kvtc_example.py \
-    --kvtc-config /path/to/serving.json --compressor cpu --chunk-tokens 2560
+    --kvtc-config /path/to/serving.json --compressor cpu --check
 """
 
 import argparse
 import os
+import statistics
 import tempfile
 import time
 from contextlib import ExitStack
@@ -28,6 +32,7 @@ from nixl import (
     nixl_agent_config,
     nixl_operations_agent,
     nixl_operations_agent_config,
+    nixl_thread_sync_t,
     opCompressLossy,
     opDecompressLossy,
     opElement,
@@ -41,6 +46,7 @@ STORAGE_OVERHEAD = 16 * 1024
 def transfer(operations, direction, local, stored, peer, steps):
     request = operations.initialize_xfer(direction, local, stored, peer, ops=steps)
     try:
+        start = time.perf_counter_ns()
         status = operations.transfer(request)
         while status == "PROC":
             time.sleep(0.001)
@@ -48,7 +54,11 @@ def transfer(operations, direction, local, stored, peer, steps):
         if status != "DONE":
             raise RuntimeError(f"KVTC {direction.lower()} failed: {status}")
         telemetry = operations.get_xfer_telemetry(request)
-        return telemetry.totalBytes if telemetry is not None else None
+        elapsed_us = (time.perf_counter_ns() - start) / 1_000
+        return (
+            telemetry.totalBytes if telemetry is not None else None,
+            elapsed_us,
+        )
     finally:
         request.release()
 
@@ -62,10 +72,36 @@ def parse_args():
     parser.add_argument("--batch-seq-offset", type=int, default=0)
     parser.add_argument("--compressor", choices=("gpu", "cpu"), default="gpu")
     parser.add_argument(
+        "--check",
+        action="store_true",
+        help="run one correctness round trip instead of the retrieval benchmark",
+    )
+    parser.add_argument(
         "--chunk-tokens",
         type=int,
         default=256,
-        help="number of KV tokens in the logical chunk",
+        help="number of KV tokens in the --check round trip",
+    )
+    parser.add_argument(
+        "--blocks",
+        type=int,
+        nargs="+",
+        default=[20, 40, 80, 160],
+        help="KV-cache block counts to benchmark",
+    )
+    parser.add_argument("--iterations", type=int, default=10)
+    parser.add_argument("--warmups", type=int, default=2)
+    parser.add_argument("--gds-threads", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument(
+        "--compare",
+        action="store_true",
+        help="also benchmark retrieval without KVTC compression",
+    )
+    parser.add_argument(
+        "--single-desc",
+        action="store_true",
+        help="represent all blocks with one contiguous descriptor",
     )
     parser.add_argument(
         "--file-directory",
@@ -83,22 +119,33 @@ def parse_args():
         parser.error("--batch-seq-offset must be non-negative")
     if args.chunk_tokens <= 0:
         parser.error("--chunk-tokens must be positive")
-    if args.chunk_tokens % args.block_size:
+    if args.check and args.chunk_tokens % args.block_size:
         parser.error("--chunk-tokens must be a multiple of --block-size")
+    if any(blocks <= 0 for blocks in args.blocks):
+        parser.error("--blocks values must be positive")
+    if args.iterations <= 0 or args.warmups < 0:
+        parser.error("--iterations must be positive and --warmups non-negative")
+    if args.gds_threads <= 0:
+        parser.error("--gds-threads must be positive")
     if not args.rank_id:
         parser.error("--rank-id must not be empty")
     return args
 
 
-def run(args, file_directory):
+def make_runtime(args):
     torch.cuda.set_device(args.device)
     agent = nixl_agent(
         "KVTC-Storage",
-        nixl_agent_config(backends=[], capture_telemetry=True),
+        nixl_agent_config(
+            backends=[],
+            enable_prog_thread=True,
+            capture_telemetry=True,
+            sync_mode=nixl_thread_sync_t.NIXL_THREAD_SYNC_RW,
+        ),
     )
     # The operations agent always owns a VRAM payload pool. GDS_MT registers that
     # pool in CPU mode; the actual file transfers below still use POSIX.
-    agent.create_backend("GDS_MT")
+    agent.create_backend("GDS_MT", {"thread_count": str(args.gds_threads)})
     storage_backend = "GDS_MT" if args.compressor == "gpu" else "POSIX"
     if storage_backend != "GDS_MT":
         agent.create_backend(storage_backend)
@@ -115,11 +162,16 @@ def run(args, file_directory):
     operations = nixl_operations_agent(
         nixl_operations_agent_config(
             agent=agent,
+            enable_prog_thread=True,
             backends=["KVTC"],
             capture_telemetry=True,
         )
     )
+    return agent, operations, storage_backend
 
+
+def run_check(args, file_directory):
+    agent, operations, storage_backend = make_runtime(args)
     backend_params = agent.get_backend_params("KVTC")
     decoded_block_bytes = int(backend_params["decoded_block_bytes"])
     compressed_block_bytes = int(backend_params["compressed_block_bytes"])
@@ -182,7 +234,7 @@ def run(args, file_directory):
         tensor.normal_()
         expected = tensor.float().cpu()
 
-        written_bytes = transfer(
+        written_bytes, _ = transfer(
             operations,
             "WRITE",
             local,
@@ -193,7 +245,7 @@ def run(args, file_directory):
         tensor.zero_()
         if args.compressor == "gpu":
             torch.cuda.synchronize(args.device)
-        read_bytes = transfer(
+        read_bytes, _ = transfer(
             operations,
             "READ",
             local,
@@ -217,6 +269,274 @@ def run(args, file_directory):
         )
 
 
+def transfer_steps(args, direction, use_kvtc, base_addr):
+    if not use_kvtc:
+        return [opXfer()]
+    codec = backendSpecificCfg(
+        params={
+            "batch_seq_offset": str(args.batch_seq_offset),
+            "base_addr": str(base_addr),
+        }
+    )
+    if direction == "WRITE":
+        return [opElement(opCompressLossy(), codec), opXfer()]
+    return [opXfer(), opElement(opDecompressLossy(), codec)]
+
+
+def memory_descriptors(address, block_bytes, num_blocks, device_id, single_desc):
+    if single_desc:
+        return [(address, block_bytes * num_blocks, device_id)]
+    return [
+        (address + index * block_bytes, block_bytes, device_id)
+        for index in range(num_blocks)
+    ]
+
+
+def file_descriptors(
+    block_bytes,
+    num_blocks,
+    file_descriptor,
+    single_desc,
+    use_kvtc,
+):
+    overhead = STORAGE_OVERHEAD if use_kvtc else 0
+    if single_desc:
+        return [
+            (
+                0,
+                block_bytes * num_blocks + overhead,
+                file_descriptor,
+            )
+        ]
+    slot_bytes = block_bytes + overhead
+    return [
+        (index * slot_bytes, slot_bytes, file_descriptor) for index in range(num_blocks)
+    ]
+
+
+def summarize(samples):
+    ordered = sorted(samples)
+    return {
+        "mean": statistics.fmean(ordered),
+        "p50": ordered[int(0.50 * (len(ordered) - 1))],
+        "p90": ordered[int(0.90 * (len(ordered) - 1))],
+        "min": ordered[0],
+        "max": ordered[-1],
+    }
+
+
+def benchmark_case(
+    agent,
+    operations,
+    args,
+    storage_backend,
+    file_directory,
+    block_bytes,
+    num_blocks,
+    use_kvtc,
+):
+    label = "kvtc" if use_kvtc else "raw"
+    elements = block_bytes * num_blocks // torch.bfloat16.itemsize
+    torch.manual_seed(args.seed)
+    if args.compressor == "gpu":
+        source = torch.empty(
+            elements,
+            dtype=torch.bfloat16,
+            device=f"cuda:{args.device}",
+        )
+        destination = torch.empty_like(source)
+        memory_type = "VRAM"
+        device_id = args.device
+    else:
+        source = torch.empty(elements, dtype=torch.bfloat16)
+        destination = torch.empty(
+            elements,
+            dtype=torch.bfloat16,
+            pin_memory=use_kvtc,
+        )
+        memory_type = "DRAM"
+        device_id = 0
+    source.normal_()
+    if source.is_cuda:
+        torch.cuda.synchronize(args.device)
+
+    decoded_bytes = block_bytes * num_blocks
+    with ExitStack() as cleanup:
+        memory_backend = "KVTC" if use_kvtc else storage_backend
+        memory_reg = agent.register_memory(
+            [source, destination],
+            backends=[memory_backend],
+        )
+        cleanup.callback(
+            agent.deregister_memory,
+            memory_reg,
+            backends=[memory_backend],
+        )
+
+        temporary_fd, stored_path = tempfile.mkstemp(
+            prefix=f"nixl_{label}_retrieval_",
+            dir=file_directory,
+        )
+        os.close(temporary_fd)
+        cleanup.callback(os.unlink, stored_path)
+        flags = os.O_RDWR | (os.O_DIRECT if storage_backend == "GDS_MT" else 0)
+        stored_fd = os.open(stored_path, flags)
+        cleanup.callback(os.close, stored_fd)
+        overhead = STORAGE_OVERHEAD if use_kvtc else 0
+        stored_capacity = (
+            decoded_bytes + overhead
+            if args.single_desc
+            else num_blocks * (block_bytes + overhead)
+        )
+        os.ftruncate(stored_fd, stored_capacity)
+        file_reg = agent.register_memory(
+            [(0, stored_capacity, stored_fd, b"")],
+            "FILE",
+            backends=[storage_backend],
+        )
+        cleanup.callback(
+            agent.deregister_memory,
+            file_reg,
+            backends=[storage_backend],
+        )
+
+        source_descs = agent.get_xfer_descs(
+            memory_descriptors(
+                source.data_ptr(),
+                block_bytes,
+                num_blocks,
+                device_id,
+                args.single_desc,
+            ),
+            memory_type,
+        )
+        destination_descs = agent.get_xfer_descs(
+            memory_descriptors(
+                destination.data_ptr(),
+                block_bytes,
+                num_blocks,
+                device_id,
+                args.single_desc,
+            ),
+            memory_type,
+        )
+        stored_descs = agent.get_xfer_descs(
+            file_descriptors(
+                block_bytes,
+                num_blocks,
+                stored_fd,
+                args.single_desc,
+                use_kvtc,
+            ),
+            "FILE",
+        )
+
+        stored_bytes, _ = transfer(
+            operations,
+            "WRITE",
+            source_descs,
+            stored_descs,
+            agent.name,
+            transfer_steps(
+                args,
+                "WRITE",
+                use_kvtc,
+                source.data_ptr(),
+            ),
+        )
+        samples = []
+        for iteration in range(args.warmups + args.iterations):
+            read_bytes, elapsed_us = transfer(
+                operations,
+                "READ",
+                destination_descs,
+                stored_descs,
+                agent.name,
+                transfer_steps(
+                    args,
+                    "READ",
+                    use_kvtc,
+                    destination.data_ptr(),
+                ),
+            )
+            if read_bytes != stored_bytes:
+                raise RuntimeError(
+                    f"{label} byte counts differ: write={stored_bytes}, "
+                    f"read={read_bytes}"
+                )
+            if iteration >= args.warmups:
+                samples.append(elapsed_us)
+
+    return {
+        **summarize(samples),
+        "stored_bytes": stored_bytes,
+        "decoded_bytes": decoded_bytes,
+    }
+
+
+def print_benchmark(results, raw_results, block_size):
+    print("\nRetrieval latency (microseconds, transfer start -> DONE)")
+    if not raw_results:
+        print(
+            f"{'blocks':>8} {'tokens':>10} {'ratio':>8} "
+            f"{'mean':>12} {'p50':>12} {'p90':>12} "
+            f"{'min':>12} {'max':>12}"
+        )
+        for blocks, result in results.items():
+            ratio = result["decoded_bytes"] / result["stored_bytes"]
+            print(
+                f"{blocks:>8} {blocks * block_size:>10} {ratio:>8.2f} "
+                f"{result['mean']:>12.1f} {result['p50']:>12.1f} "
+                f"{result['p90']:>12.1f} {result['min']:>12.1f} "
+                f"{result['max']:>12.1f}"
+            )
+        return
+
+    print(
+        f"{'blocks':>8} {'tokens':>10} {'ratio':>8} "
+        f"{'kvtc_mean':>12} {'raw_mean':>12} {'kvtc/raw':>10}"
+    )
+    for blocks, result in results.items():
+        raw = raw_results[blocks]
+        ratio = result["decoded_bytes"] / result["stored_bytes"]
+        print(
+            f"{blocks:>8} {blocks * block_size:>10} {ratio:>8.2f} "
+            f"{result['mean']:>12.1f} {raw['mean']:>12.1f} "
+            f"{result['mean'] / raw['mean']:>10.2f}"
+        )
+
+
+def run_benchmark(args, file_directory):
+    agent, operations, storage_backend = make_runtime(args)
+    backend_params = agent.get_backend_params("KVTC")
+    block_bytes = int(backend_params["decoded_block_bytes"])
+    results = {}
+    raw_results = {}
+    for num_blocks in args.blocks:
+        results[num_blocks] = benchmark_case(
+            agent,
+            operations,
+            args,
+            storage_backend,
+            file_directory,
+            block_bytes,
+            num_blocks,
+            use_kvtc=True,
+        )
+        if args.compare:
+            raw_results[num_blocks] = benchmark_case(
+                agent,
+                operations,
+                args,
+                storage_backend,
+                file_directory,
+                block_bytes,
+                num_blocks,
+                use_kvtc=False,
+            )
+    print_benchmark(results, raw_results, args.block_size)
+
+
 def main():
     args = parse_args()
     file_directory = args.file_directory
@@ -230,7 +550,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="nixl-kvtc-telemetry-") as telemetry_dir:
         os.environ["NIXL_TELEMETRY_ENABLE"] = "y"
         os.environ["NIXL_TELEMETRY_DIR"] = telemetry_dir
-        run(args, file_directory)
+        if args.check:
+            run_check(args, file_directory)
+        else:
+            run_benchmark(args, file_directory)
 
 
 if __name__ == "__main__":

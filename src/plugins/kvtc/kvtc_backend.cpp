@@ -87,11 +87,14 @@ struct nixlKvtcEngine::initConfig {
     explicit initConfig(const nixlBackendInitParams &init_params) : params(init_params) {
         const auto supplied =
             init_params.customParams ? *init_params.customParams : nixl_b_params_t{};
-        auto gpu = std::make_shared<kvtcGpuCodec>(supplied);
         const auto configured = supplied.find(compressor_key);
         const auto requested = configured == supplied.end() || configured->second.empty() ?
             std::string{"gpu"} :
             configured->second;
+        const auto decompression_memory = requested == "cpu" ?
+            kvtcGpuCodec::decompressionMemory::DRAM :
+            kvtcGpuCodec::decompressionMemory::VRAM;
+        auto gpu = std::make_shared<kvtcGpuCodec>(supplied, decompression_memory);
         if (requested == "gpu") {
             compressor = gpu;
         } else if (requested == "cpu") {

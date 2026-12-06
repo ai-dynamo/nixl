@@ -89,6 +89,37 @@ struct layoutGeometry {
         return bytes(value) + (planes == 2 ? bytes(key) : 0);
     }
 
+    // Conservative maximum packed bytes for any valid chunk no larger than plainBytes.
+    size_t
+    compressedBytesBound(size_t plainBytes) const noexcept {
+        const auto group_rows = groupRows();
+        const auto plain_row_bytes = rowBytes();
+        if (group_rows == 0 || plain_row_bytes == 0 || blockRows == 0) {
+            return 0;
+        }
+        auto rows = plainBytes / plain_row_bytes;
+        rows -= rows % group_rows;
+        if (rows == 0) {
+            return 0;
+        }
+        const auto compressed_row_bytes =
+            planes == 2 ? std::max(key.rowBytes, value.rowBytes) : value.rowBytes;
+        const auto fixed_bytes =
+            planes == 2 ? std::max(key.fixedBytes, value.fixedBytes) : value.fixedBytes;
+        // A valid segment starts on a group boundary and ends at a plane boundary.
+        const auto complete = (rows - 1) / blockRows;
+        const auto remainder = (rows - 1) % blockRows;
+        const auto segments =
+            1 + complete + static_cast<size_t>(remainder >= group_rows);
+        if (compressed_row_bytes > std::numeric_limits<size_t>::max() / rows ||
+            fixed_bytes > (std::numeric_limits<size_t>::max() -
+                           rows * compressed_row_bytes) /
+                    segments) {
+            return 0;
+        }
+        return rows * compressed_row_bytes + segments * fixed_bytes;
+    }
+
     // Smallest divisor of blockRows that is >= max(sinkTokens, 1).
     size_t
     groupRows() const noexcept {

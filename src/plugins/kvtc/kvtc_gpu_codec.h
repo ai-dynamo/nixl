@@ -20,6 +20,7 @@
 
 #include "kvtc_codec.h"
 
+#include <array>
 #include <memory>
 #include <mutex>
 #include <type_traits>
@@ -29,7 +30,9 @@
 
 class kvtcGpuCodec final : public kvtcCodec {
 public:
-    explicit kvtcGpuCodec(const nixl_b_params_t &params);
+    enum class decompressionMemory { VRAM, DRAM };
+
+    explicit kvtcGpuCodec(const nixl_b_params_t &params, decompressionMemory memory);
     ~kvtcGpuCodec() override;
 
     static nixl_b_params_t
@@ -88,11 +91,23 @@ private:
     nixl_status_t
     launch(bool compress,
            const std::vector<kvtcChunk> &chunks,
-           void *packed_bounce,
+           bool host_bounce,
            cudaEvent_t done) const;
 
     int
-    enqueue(bool compress, const kvtcChunk &chunk, void *packed_bounce) const;
+    enqueue(bool compress, const kvtcChunk &chunk) const;
+
+    int
+    enqueueHostDecompress(const kvtcChunk &chunk) const;
+
+    int
+    decodeSegment(bool compress,
+                  const nixl::kvtc::segment &segment,
+                  const std::byte *packed_base,
+                  std::byte *plain_base) const;
+
+    size_t
+    plainBytes(const kvtcChunk &chunk) const;
 
     int device_ = 0;
     cudaStream_t stream_ = nullptr;
@@ -101,8 +116,25 @@ private:
     config_ptr keyConfig_;
     config_ptr valueConfig_;
     std::unique_ptr<void, workspaceDeleter> workspace_; // bounce buffer for kvtc
+    // Host decompression: H2D copy, decode and D2H copy of consecutive chunks overlap by
+    // rotating between two staging slots.
+    struct hostSlot {
+        std::unique_ptr<void, workspaceDeleter> packed;
+        std::unique_ptr<void, workspaceDeleter> plain;
+        cudaEvent_t h2dDone = nullptr;
+        cudaEvent_t computeDone = nullptr;
+        cudaEvent_t d2hDone = nullptr;
+    };
+
+    size_t packedBounceBytes_ = 0;
+    size_t plainStageBytes_ = 0;
+    owned_stream_t h2dStream_;
+    owned_stream_t d2hStream_;
+    mutable std::array<hostSlot, 2> slots_;
+    mutable size_t nextSlot_ = 0;
     std::unique_ptr<kvtc_cublas_t, cublasDeleter> cublas_;
     mutable std::mutex launchMutex_;
+
 };
 
 #endif
