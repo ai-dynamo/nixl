@@ -225,8 +225,11 @@ using nixl_query_resp_t = std::optional<nixl_b_params_t>;
 /**
  * @struct nixlAgentOptionalArgs
  * @brief A structure for optional argument that can be provided to relevant agent methods.
+ *        The ABI tag is part of the symbol name of every function that takes this structure.
+ *        Change it whenever the layout changes, so that an application built with another
+ *        layout fails to load instead of passing a structure of a different size.
  */
-struct nixlAgentOptionalArgs {
+struct [[gnu::abi_tag("v2")]] nixlAgentOptionalArgs {
     /**
      * @var backends vector to specify a list of backend handles, to limit the list
      *      of backends to be considered. Used in registerMem / deregisterMem
@@ -300,6 +303,18 @@ struct nixlAgentOptionalArgs {
      *      stages, and any state retained in its prepared request.
      */
     nixl_blob_t customParam;
+
+    /**
+     * @var traceContext The trace context of the application's span, as a W3C
+     *      `traceparent` or NIXL's 26-byte trace context record.
+     */
+    nixl_blob_t traceContext;
+
+    /**
+     * @var traceBaggage The application's W3C `baggage`, up to 8192 bytes of printable
+     *      ASCII, recorded with its trace.
+     */
+    nixl_blob_t traceBaggage;
 };
 
 /**
