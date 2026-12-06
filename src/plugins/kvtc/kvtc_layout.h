@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <vector>
 
 // Maps a chunk of a contiguous KV buffer to the kvtc calls that encode it. A block is
@@ -38,6 +39,17 @@ namespace nixl::kvtc {
 struct planeSize {
     size_t fixedBytes = 0;
     size_t rowBytes = 0;
+
+    bool
+    operator==(const planeSize &) const = default;
+};
+
+struct calibrationShape {
+    size_t features = 0;
+    size_t sinkTokens = 0;
+
+    bool
+    operator==(const calibrationShape &) const = default;
 };
 
 struct layoutGeometry {
@@ -47,6 +59,9 @@ struct layoutGeometry {
     size_t planes = 2; // 2: [K][V]; 1: value plane only
     planeSize key; // unused when planes == 1
     planeSize value;
+
+    bool
+    operator==(const layoutGeometry &) const = default;
 
     // 2 * features
     size_t
@@ -64,6 +79,14 @@ struct layoutGeometry {
     size_t
     blockBytes() const noexcept {
         return planes * planeBytes();
+    }
+
+    size_t
+    compressedBlockBytes() const noexcept {
+        const auto bytes = [this](const planeSize &size) {
+            return size.fixedBytes + blockRows * size.rowBytes;
+        };
+        return bytes(value) + (planes == 2 ? bytes(key) : 0);
     }
 
     // Smallest divisor of blockRows that is >= max(sinkTokens, 1).
@@ -86,15 +109,76 @@ struct layoutGeometry {
     // True when one row group's blob fits in the plain row group for every plane in use.
     bool
     chunksFit() const noexcept {
-        const auto fits = [this](const planeSize &size) {
-            const auto rows = groupRows();
-            const auto plain = groupBytes();
-            return rows != 0 && size.fixedBytes <= plain &&
-                size.rowBytes <= (plain - size.fixedBytes) / rows;
+        const auto rows = groupRows();
+        const auto plain = rows * rowBytes();
+        const auto fits = [rows, plain](const planeSize &size) {
+            return size.fixedBytes <= plain && size.rowBytes <= (plain - size.fixedBytes) / rows;
         };
-        return fits(value) && (planes == 1 || fits(key));
+        return rows != 0 && fits(value) && (planes == 1 || fits(key));
     }
 };
+
+template<typename ValueSizeFn, typename KeySizeFn>
+layoutGeometry
+makeCodecGeometry(calibrationShape value,
+                  std::optional<calibrationShape> key,
+                  size_t block_rows,
+                  ValueSizeFn value_size,
+                  KeySizeFn key_size) {
+    constexpr size_t elem_bytes = sizeof(uint16_t);
+
+    if (key && *key != value) {
+        throw std::runtime_error("KVTC: key and value calibrations disagree on geometry");
+    }
+    if (value.features == 0 || block_rows == 0 || block_rows < value.sinkTokens ||
+        value.features > std::numeric_limits<size_t>::max() / elem_bytes ||
+        block_rows > std::numeric_limits<size_t>::max() / (value.features * elem_bytes)) {
+        throw std::invalid_argument("KVTC: invalid block geometry");
+    }
+
+    const auto plane_bytes = block_rows * value.features * elem_bytes;
+    if (key && plane_bytes > std::numeric_limits<size_t>::max() / 2) {
+        throw std::invalid_argument("KVTC: decoded block geometry overflows");
+    }
+    const auto decoded_bytes = key ? 2 * plane_bytes : plane_bytes;
+    const auto key_compressed = key ? key_size(block_rows) : 0;
+    const auto value_compressed = value_size(block_rows);
+    if (value_compressed == 0 || (key && key_compressed == 0) ||
+        key_compressed > std::numeric_limits<size_t>::max() - value_compressed) {
+        throw std::runtime_error("KVTC: invalid compressed block geometry");
+    }
+    const auto compressed_bytes = key_compressed + value_compressed;
+    if (compressed_bytes > decoded_bytes) {
+        throw std::runtime_error("KVTC: compressed block is larger than the decoded block");
+    }
+
+    const auto plane_size = [sinks = value.sinkTokens](const auto &size) {
+        const size_t rows = sinks + 1;
+        const auto one = size(rows);
+        const auto two = size(rows + 1);
+        if (two < one || one < rows * (two - one)) {
+            throw std::runtime_error("KVTC: calibration size is not a fixed part plus rows");
+        }
+        return planeSize{one - rows * (two - one), two - one};
+    };
+
+    layoutGeometry layout;
+    layout.features = value.features;
+    layout.sinkTokens = value.sinkTokens;
+    layout.blockRows = block_rows;
+    layout.planes = key ? 2 : 1;
+    if (key) {
+        layout.key = plane_size(key_size);
+    }
+    layout.value = plane_size(value_size);
+    if (layout.compressedBlockBytes() != compressed_bytes) {
+        throw std::runtime_error("KVTC: calibration size is not affine in the row count");
+    }
+    if (!layout.chunksFit()) {
+        throw std::runtime_error("KVTC: a row group cannot hold its compressed rows");
+    }
+    return layout;
+}
 
 struct segment {
     bool key = false; // true: key calibration, false: value calibration
@@ -121,8 +205,10 @@ planChunk(const layoutGeometry &geometry,
           size_t len,
           std::optional<uintptr_t> base_addr,
           uint32_t batch_seq_offset) {
-    const size_t group_bytes = geometry.groupBytes();
-    if (group_bytes == 0 || len == 0 || len % group_bytes != 0) {
+    const size_t group_rows = geometry.groupRows();
+    const size_t row_bytes = geometry.rowBytes();
+    const size_t group_bytes = group_rows * row_bytes;
+    if (group_rows == 0 || len == 0 || len % group_bytes != 0) {
         return std::nullopt;
     }
     // Without base_addr the chunk must be one whole block and is its own anchor.
@@ -134,7 +220,6 @@ planChunk(const layoutGeometry &geometry,
         return std::nullopt;
     }
 
-    const size_t row_bytes = geometry.rowBytes();
     const size_t plane_bytes = geometry.planeBytes();
     const size_t block_bytes = geometry.blockBytes();
     chunkLayout layout;

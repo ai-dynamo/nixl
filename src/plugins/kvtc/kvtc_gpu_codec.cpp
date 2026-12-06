@@ -18,7 +18,7 @@
 #include "kvtc_gpu_codec.h"
 
 #include <algorithm>
-#include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -28,25 +28,7 @@
 
 namespace {
 
-constexpr char config_path_key[] = "kvtc_config_path";
-constexpr char rank_id_key[] = "rank_id";
-constexpr char device_key[] = "cuda_device";
-constexpr char block_size_key[] = "block_size";
-constexpr char stream_key[] = "cuda_stream";
-constexpr char decoded_bytes_key[] = "decoded_block_bytes";
-constexpr char compressed_bytes_key[] = "compressed_block_bytes";
-constexpr char alignment_key[] = "alignment_bytes";
-constexpr char granularity_key[] = "granularity_bytes";
 constexpr size_t elem_bytes = sizeof(uint16_t); // BF16
-
-std::string
-requiredParam(const nixl_b_params_t &params, const char *key) {
-    const auto value = nixl::getBackendParamOptional<std::string>(params, key);
-    if (!value || value->empty()) {
-        throw std::invalid_argument(std::string("KVTC: required param '") + key + "' is missing");
-    }
-    return *value;
-}
 
 void
 throwIfCuda(cudaError_t status, const char *what) {
@@ -59,81 +41,77 @@ throwIfCuda(cudaError_t status, const char *what) {
 
 class kvtcGpuCodec::request final : public kvtcCodecRequest {
 public:
-    request(const kvtcGpuCodec &codec, bool compress, std::vector<kvtcChunk> chunks)
-        : codec_(codec),
-          compress_(compress),
-          chunks_(std::move(chunks)) {
-        for (const auto &chunk : chunks_) {
-            wireBytes_ += chunk.layout.wireBytes;
-        }
+    request(const kvtcGpuCodec &codec,
+            bool compress,
+            nixl_mem_t memory_type,
+            std::vector<kvtcChunk> chunks)
+        : kvtcCodecRequest(compress, std::move(chunks)),
+          codec_(codec) {
         throwIfCuda(cudaSetDevice(codec_.device_), "select event device");
+        if (!compress && memory_type == DRAM_SEG) {
+            size_t bounce_bytes = 0;
+            for (auto &chunk : this->chunks()) {
+                cudaPointerAttributes attributes{};
+                throwIfCuda(cudaPointerGetAttributes(&attributes, chunk.plain),
+                            "query pinned output");
+                if (attributes.type != cudaMemoryTypeHost || !attributes.devicePointer) {
+                    throw std::invalid_argument(
+                        "KVTC: GPU decompression requires CUDA-pinned DRAM output");
+                }
+                chunk.plain = static_cast<std::byte *>(attributes.devicePointer);
+                bounce_bytes = std::max(bounce_bytes, chunk.layout.wireBytes);
+            }
+            void *bounce = nullptr;
+            throwIfCuda(cudaMalloc(&bounce, bounce_bytes), "packed input bounce allocation");
+            packedBounce_.reset(bounce);
+        }
         throwIfCuda(cudaEventCreateWithFlags(&done_, cudaEventDisableTiming), "event creation");
     }
 
     ~request() override {
         cudaSetDevice(codec_.device_);
-        if (status_ == NIXL_IN_PROG) {
+        if (status() == NIXL_IN_PROG) {
             cudaEventSynchronize(done_);
         }
         cudaEventDestroy(done_);
     }
 
     nixl_status_t
-    post() override {
-        if (status_ == NIXL_IN_PROG) {
-            return NIXL_ERR_REPOST_ACTIVE;
-        }
-        status_ = codec_.launch(compress_, chunks_, done_);
-        return status_;
-    }
-
-    nixl_status_t
     poll() override {
-        if (status_ == NIXL_IN_PROG) {
+        if (status() == NIXL_IN_PROG) {
             const auto status = cudaEventQuery(done_);
             if (status == cudaSuccess) {
-                status_ = NIXL_SUCCESS;
+                setStatus(NIXL_SUCCESS);
             } else if (status != cudaErrorNotReady) {
                 NIXL_ERROR << "KVTC: " << cudaGetErrorString(status);
-                status_ = NIXL_ERR_BACKEND;
+                setStatus(NIXL_ERR_BACKEND);
             }
         }
-        return status_;
-    }
-
-    nixl_status_t
-    status() const noexcept override {
-        return status_;
-    }
-
-    bool
-    isCompression() const noexcept override {
-        return compress_;
-    }
-
-    size_t
-    wireBytes() const noexcept override {
-        return wireBytes_;
+        return status();
     }
 
 private:
+    nixl_status_t
+    start() override {
+        return codec_.launch(isCompression(), chunks(), packedBounce_.get(), done_);
+    }
+
     const kvtcGpuCodec &codec_;
-    const bool compress_;
-    const std::vector<kvtcChunk> chunks_;
-    size_t wireBytes_ = 0;
+    std::unique_ptr<void, workspaceDeleter> packedBounce_;
     cudaEvent_t done_ = nullptr;
-    nixl_status_t status_ = NIXL_ERR_NOT_ALLOWED;
 };
 
 kvtcGpuCodec::kvtcGpuCodec(const nixl_b_params_t &params) {
-    const auto config_path = requiredParam(params, config_path_key);
-    const auto rank_id = requiredParam(params, rank_id_key);
-    device_ = nixl::getBackendParamDefaulted<int>(params, device_key, 0);
-    const auto block_size = nixl::getBackendParamDefaulted<size_t>(params, block_size_key, 256);
-    const auto stream_param = params.find(stream_key);
+    const auto config_path = nixl::kvtc::param::required(params, nixl::kvtc::param::configPath);
+    const auto rank_id = nixl::kvtc::param::required(params, nixl::kvtc::param::rankId);
+    device_ = nixl::getBackendParamDefaulted<int>(params, nixl::kvtc::param::cudaDevice, 0);
+    const auto block_size =
+        nixl::getBackendParamDefaulted<size_t>(params, nixl::kvtc::param::blockSize, 256);
+    const auto stream_param = params.find(nixl::kvtc::param::cudaStream);
     const bool borrowed = stream_param != params.end() && !stream_param->second.empty();
-    const auto handle =
-        borrowed ? nixl::getBackendParamOptional<uintptr_t>(params, stream_key).value() : 0;
+    const auto handle = borrowed ?
+        nixl::getBackendParamOptional<uintptr_t>(params, nixl::kvtc::param::cudaStream).value() :
+        0;
 
     throwIfCuda(cudaSetDevice(device_), "cudaSetDevice");
     if (borrowed) {
@@ -163,57 +141,18 @@ kvtcGpuCodec::kvtcGpuCodec(const nixl_b_params_t &params) {
         throw std::runtime_error("KVTC: failed to load value calibration");
     }
 
-    const auto features = kvtc_num_features(valueConfig_.get());
-    const auto sinks = kvtc_sink_tokens(valueConfig_.get());
-    if (keyConfig_ &&
-        (kvtc_num_features(keyConfig_.get()) != features ||
-         kvtc_sink_tokens(keyConfig_.get()) != sinks)) {
-        throw std::runtime_error("KVTC: key and value calibrations disagree on geometry");
-    }
-    if (features == 0 || block_size == 0 || block_size < sinks ||
-        features > std::numeric_limits<size_t>::max() / elem_bytes ||
-        block_size > std::numeric_limits<size_t>::max() / (features * elem_bytes)) {
-        throw std::invalid_argument("KVTC: invalid block geometry");
-    }
-
-    const auto plane_bytes = block_size * features * elem_bytes;
-    if (keyConfig_ && plane_bytes > std::numeric_limits<size_t>::max() / 2) {
-        throw std::invalid_argument("KVTC: decoded block geometry overflows");
-    }
-    const auto decoded_bytes = keyConfig_ ? 2 * plane_bytes : plane_bytes;
-    const auto key_compressed =
-        keyConfig_ ? kvtc_compressed_size_in_bytes(keyConfig_.get(), block_size) : 0;
-    const auto value_compressed = kvtc_compressed_size_in_bytes(valueConfig_.get(), block_size);
-    if (value_compressed == 0 || (keyConfig_ && key_compressed == 0) ||
-        key_compressed > std::numeric_limits<size_t>::max() - value_compressed) {
-        throw std::runtime_error("KVTC: invalid compressed block geometry");
-    }
-    compressedBytes_ = key_compressed + value_compressed;
-    if (compressedBytes_ > decoded_bytes) {
-        throw std::runtime_error("KVTC: compressed block is larger than the decoded block");
-    }
-
-    // kvtc_compressed_size_in_bytes is affine in the row count (rows >= sinks).
-    const auto plane_size = [sinks](const kvtc_config_t *config) {
-        const size_t rows = size_t{sinks} + 1;
-        const auto one = kvtc_compressed_size_in_bytes(config, rows);
-        const auto two = kvtc_compressed_size_in_bytes(config, rows + 1);
-        if (two < one || one < rows * (two - one)) {
-            throw std::runtime_error("KVTC: calibration size is not a fixed part plus rows");
-        }
-        return nixl::kvtc::planeSize{one - rows * (two - one), two - one};
-    };
-    geometry_.features = features;
-    geometry_.sinkTokens = sinks;
-    geometry_.blockRows = block_size;
-    geometry_.planes = keyConfig_ ? 2 : 1;
+    const nixl::kvtc::calibrationShape value_shape{kvtc_num_features(valueConfig_.get()),
+                                                   kvtc_sink_tokens(valueConfig_.get())};
+    std::optional<nixl::kvtc::calibrationShape> key_shape;
     if (keyConfig_) {
-        geometry_.key = plane_size(keyConfig_.get());
+        key_shape = {{kvtc_num_features(keyConfig_.get()), kvtc_sink_tokens(keyConfig_.get())}};
     }
-    geometry_.value = plane_size(valueConfig_.get());
-    if (!geometry_.chunksFit()) {
-        throw std::runtime_error("KVTC: a row group cannot hold its compressed rows");
-    }
+    geometry_ = nixl::kvtc::makeCodecGeometry(
+        value_shape,
+        key_shape,
+        block_size,
+        [this](size_t rows) { return kvtc_compressed_size_in_bytes(valueConfig_.get(), rows); },
+        [this](size_t rows) { return kvtc_compressed_size_in_bytes(keyConfig_.get(), rows); });
 
     const auto workspace_size = [block_size](const kvtc_config_t *config) {
         const auto compression = kvtc_compress_bounce_size_in_bytes(config, block_size);
@@ -243,28 +182,28 @@ kvtcGpuCodec::~kvtcGpuCodec() {
 
 nixl_b_params_t
 kvtcGpuCodec::pluginParams() {
-    return {{config_path_key, ""},
-            {rank_id_key, ""},
-            {device_key, "0"},
-            {block_size_key, "256"},
-            {stream_key, ""},
-            {alignment_key, std::to_string(elem_bytes)},
-            {granularity_key, ""}};
+    return {{nixl::kvtc::param::configPath, ""},
+            {nixl::kvtc::param::rankId, ""},
+            {nixl::kvtc::param::cudaDevice, "0"},
+            {nixl::kvtc::param::blockSize, "256"},
+            {nixl::kvtc::param::cudaStream, ""},
+            {nixl::kvtc::param::alignment, std::to_string(elem_bytes)},
+            {nixl::kvtc::param::granularity, ""}};
 }
 
 nixl_b_params_t
 kvtcGpuCodec::runtimeParams() const {
-    return {{stream_key, std::to_string(reinterpret_cast<uintptr_t>(stream_))},
-            {decoded_bytes_key, std::to_string(geometry_.blockBytes())},
-            {compressed_bytes_key, std::to_string(compressedBytes_)},
-            {alignment_key, std::to_string(bufferAlignment())},
-            {granularity_key, std::to_string(geometry_.groupBytes())}};
+    auto params = kvtcCodec::runtimeParams();
+    params.emplace(nixl::kvtc::param::cudaStream,
+                   std::to_string(reinterpret_cast<uintptr_t>(stream_)));
+    return params;
 }
 
 bool
-kvtcGpuCodec::validateMemory(const nixlBlobDesc &mem, nixl_mem_t type) const noexcept {
-    if (type != memoryType() || mem.addr == 0 || mem.len == 0 ||
-        mem.len > std::numeric_limits<uintptr_t>::max() - mem.addr || mem.devId != deviceId()) {
+kvtcGpuCodec::validateMemoryType(const nixlBlobDesc &mem, nixl_mem_t type) const noexcept {
+    if ((type != VRAM_SEG && type != DRAM_SEG) ||
+        (type == VRAM_SEG && mem.devId != static_cast<uint64_t>(device_)) ||
+        (type == DRAM_SEG && mem.devId != 0) || cudaSetDevice(device_) != cudaSuccess) {
         return false;
     }
     cudaPointerAttributes attributes{};
@@ -274,34 +213,48 @@ kvtcGpuCodec::validateMemory(const nixlBlobDesc &mem, nixl_mem_t type) const noe
         cudaGetLastError();
         return false;
     }
-    return attributes.type == cudaMemoryTypeDevice &&
-        static_cast<uint64_t>(attributes.device) == deviceId();
+    return type == VRAM_SEG ?
+        attributes.type == cudaMemoryTypeDevice &&
+            static_cast<uint64_t>(attributes.device) == static_cast<uint64_t>(device_) :
+        attributes.type == cudaMemoryTypeHost && attributes.devicePointer != nullptr;
 }
 
 std::unique_ptr<kvtcCodecRequest>
-kvtcGpuCodec::prepare(bool compress, std::vector<kvtcChunk> chunks) const {
-    return std::make_unique<request>(*this, compress, std::move(chunks));
+kvtcGpuCodec::prepare(bool compress, nixl_mem_t memory_type, std::vector<kvtcChunk> chunks) const {
+    return std::make_unique<request>(*this, compress, memory_type, std::move(chunks));
 }
 
 int
-kvtcGpuCodec::enqueue(bool compress, const kvtcChunk &chunk) const {
+kvtcGpuCodec::enqueue(bool compress, const kvtcChunk &chunk, void *packed_bounce) const {
+    auto *packed = chunk.packed;
+    if (!compress && packed_bounce) {
+        if (!packed_bounce) {
+            return static_cast<int>(cudaErrorInvalidDevicePointer);
+        }
+        const auto status = cudaMemcpyAsync(
+            packed_bounce, packed, chunk.layout.wireBytes, cudaMemcpyHostToDevice, stream_);
+        if (status != cudaSuccess) {
+            return static_cast<int>(status);
+        }
+        packed = static_cast<std::byte *>(packed_bounce);
+    }
     for (const auto &segment : chunk.layout.segments) {
         const auto *config = segment.key ? keyConfig_.get() : valueConfig_.get();
         auto *plain = chunk.plain + segment.plainOffset;
-        auto *packed = chunk.packed + segment.packedOffset;
+        auto *segment_packed = packed + segment.packedOffset;
         int rc = 0;
         if (compress) {
             rc = kvtc_compress(config,
                                plain,
                                workspace_.get(),
-                               packed,
+                               segment_packed,
                                segment.rows,
                                segment.seqOffset,
                                stream_,
                                cublas_.get());
         } else {
             rc = kvtc_decompress(config,
-                                 packed,
+                                 segment_packed,
                                  workspace_.get(),
                                  plain,
                                  segment.rows,
@@ -317,14 +270,17 @@ kvtcGpuCodec::enqueue(bool compress, const kvtcChunk &chunk) const {
 }
 
 nixl_status_t
-kvtcGpuCodec::launch(bool compress, const std::vector<kvtcChunk> &chunks, cudaEvent_t done) const {
+kvtcGpuCodec::launch(bool compress,
+                     const std::vector<kvtcChunk> &chunks,
+                     void *packed_bounce,
+                     cudaEvent_t done) const {
     const std::lock_guard lock(launchMutex_);
     if (cudaSetDevice(device_) != cudaSuccess) {
         return NIXL_ERR_BACKEND;
     }
     int rc = 0;
     for (const auto &chunk : chunks) {
-        rc = enqueue(compress, chunk);
+        rc = enqueue(compress, chunk, packed_bounce);
         if (rc != 0) {
             break;
         }

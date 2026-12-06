@@ -20,11 +20,38 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "backend/backend_engine.h"
 #include "kvtc_layout.h"
+
+namespace nixl::kvtc::param {
+
+inline constexpr char configPath[] = "kvtc_config_path";
+inline constexpr char rankId[] = "rank_id";
+inline constexpr char blockSize[] = "block_size";
+inline constexpr char cudaDevice[] = "cuda_device";
+inline constexpr char cudaStream[] = "cuda_stream";
+inline constexpr char decodedBytes[] = "decoded_block_bytes";
+inline constexpr char compressedBytes[] = "compressed_block_bytes";
+inline constexpr char alignment[] = "alignment_bytes";
+inline constexpr char granularity[] = "granularity_bytes";
+
+inline std::string
+required(const nixl_b_params_t &params, const char *key) {
+    const auto value = params.find(key);
+    if (value == params.end() || value->second.empty()) {
+        throw std::invalid_argument(std::string("KVTC: required param '") + key + "' is missing");
+    }
+    return value->second;
+}
+
+} // namespace nixl::kvtc::param
 
 // One descriptor pair: a plain chunk and its packed slot.
 struct kvtcChunk {
@@ -37,21 +64,68 @@ class kvtcCodecRequest : public nixlBackendReqH {
 public:
     ~kvtcCodecRequest() override = default;
 
-    virtual nixl_status_t
-    post() = 0;
+    nixl_status_t
+    post() {
+        if (status_ == NIXL_IN_PROG) {
+            return NIXL_ERR_REPOST_ACTIVE;
+        }
+        status_ = start();
+        return status_;
+    }
 
     virtual nixl_status_t
-    poll() = 0;
+    poll() {
+        return status_;
+    }
 
-    virtual nixl_status_t
-    status() const noexcept = 0;
+    nixl_status_t
+    status() const noexcept {
+        return status_;
+    }
 
-    virtual bool
-    isCompression() const noexcept = 0;
+    bool
+    isCompression() const noexcept {
+        return compress_;
+    }
 
     // Bytes written to the packed slots.
-    virtual size_t
-    wireBytes() const noexcept = 0;
+    size_t
+    wireBytes() const noexcept {
+        return wireBytes_;
+    }
+
+protected:
+    kvtcCodecRequest(bool compress, std::vector<kvtcChunk> chunks)
+        : compress_(compress),
+          chunks_(std::move(chunks)) {
+        for (const auto &chunk : chunks_) {
+            wireBytes_ += chunk.layout.wireBytes;
+        }
+    }
+
+    const std::vector<kvtcChunk> &
+    chunks() const noexcept {
+        return chunks_;
+    }
+
+    std::vector<kvtcChunk> &
+    chunks() noexcept {
+        return chunks_;
+    }
+
+    virtual nixl_status_t
+    start() = 0;
+
+    void
+    setStatus(nixl_status_t status) noexcept {
+        status_ = status;
+    }
+
+private:
+    bool compress_;
+    std::vector<kvtcChunk> chunks_;
+    size_t wireBytes_ = 0;
+    nixl_status_t status_ = NIXL_ERR_NOT_ALLOWED;
 };
 
 class kvtcCodec {
@@ -61,23 +135,39 @@ public:
     virtual nixl_mem_t
     memoryType() const noexcept = 0;
 
-    virtual uint64_t
-    deviceId() const noexcept = 0;
-
     virtual const nixl::kvtc::layoutGeometry &
     geometry() const noexcept = 0;
 
     virtual size_t
     bufferAlignment() const noexcept = 0;
 
-    virtual bool
-    validateMemory(const nixlBlobDesc &mem, nixl_mem_t type) const noexcept = 0;
+    bool
+    validateMemory(const nixlBlobDesc &mem, nixl_mem_t type) const noexcept {
+        return mem.addr != 0 && mem.len != 0 &&
+            mem.len <= std::numeric_limits<uintptr_t>::max() - mem.addr &&
+            validateMemoryType(mem, type);
+    }
+
+    bool
+    validateTransferMemory(const nixlBlobDesc &mem, nixl_mem_t type) const noexcept {
+        return validateMemory(mem, type) && mem.addr % bufferAlignment() == 0;
+    }
 
     virtual nixl_b_params_t
-    runtimeParams() const = 0;
+    runtimeParams() const {
+        return {
+            {nixl::kvtc::param::decodedBytes, std::to_string(geometry().blockBytes())},
+            {nixl::kvtc::param::compressedBytes, std::to_string(geometry().compressedBlockBytes())},
+            {nixl::kvtc::param::alignment, std::to_string(bufferAlignment())},
+            {nixl::kvtc::param::granularity, std::to_string(geometry().groupBytes())}};
+    }
 
     virtual std::unique_ptr<kvtcCodecRequest>
-    prepare(bool compress, std::vector<kvtcChunk> chunks) const = 0;
+    prepare(bool compress, nixl_mem_t memory_type, std::vector<kvtcChunk> chunks) const = 0;
+
+protected:
+    virtual bool
+    validateMemoryType(const nixlBlobDesc &mem, nixl_mem_t type) const noexcept = 0;
 };
 
 #endif

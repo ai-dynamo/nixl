@@ -40,11 +40,6 @@ public:
         return VRAM_SEG;
     }
 
-    uint64_t
-    deviceId() const noexcept override {
-        return static_cast<uint64_t>(device_);
-    }
-
     const nixl::kvtc::layoutGeometry &
     geometry() const noexcept override {
         return geometry_;
@@ -55,17 +50,17 @@ public:
         return sizeof(uint16_t);
     }
 
-    bool
-    validateMemory(const nixlBlobDesc &mem, nixl_mem_t type) const noexcept override;
-
     nixl_b_params_t
     runtimeParams() const override;
 
     std::unique_ptr<kvtcCodecRequest>
-    prepare(bool compress, std::vector<kvtcChunk> chunks) const override;
+    prepare(bool compress, nixl_mem_t memory_type, std::vector<kvtcChunk> chunks) const override;
 
 private:
     class request;
+
+    bool
+    validateMemoryType(const nixlBlobDesc &mem, nixl_mem_t type) const noexcept override;
 
     struct streamDeleter {
         void
@@ -91,15 +86,17 @@ private:
     using config_ptr = std::unique_ptr<kvtc_config_t, configDeleter>;
 
     nixl_status_t
-    launch(bool compress, const std::vector<kvtcChunk> &chunks, cudaEvent_t done) const;
+    launch(bool compress,
+           const std::vector<kvtcChunk> &chunks,
+           void *packed_bounce,
+           cudaEvent_t done) const;
 
     int
-    enqueue(bool compress, const kvtcChunk &chunk) const;
+    enqueue(bool compress, const kvtcChunk &chunk, void *packed_bounce) const;
 
     int device_ = 0;
     cudaStream_t stream_ = nullptr;
     nixl::kvtc::layoutGeometry geometry_;
-    size_t compressedBytes_ = 0;
     owned_stream_t ownedStream_;
     config_ptr keyConfig_;
     config_ptr valueConfig_;

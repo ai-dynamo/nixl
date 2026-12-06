@@ -19,14 +19,18 @@
 #include "backend/backend_plugin.h"
 #include "kvtc_backend.h"
 
-
 extern "C" NIXL_PLUGIN_EXPORT nixlBackendPlugin *
 nixl_plugin_init() {
     return nixlBackendPluginCreator<nixlKvtcEngine>::create(NIXL_PLUGIN_API_VERSION,
-                                                           "KVTC",
-                                                           "0.1.0",
-                                                           nixlKvtcEngine::getPluginParams(),
-                                                           {VRAM_SEG});
+                                                            "KVTC",
+                                                            "0.1.0",
+                                                            nixlKvtcEngine::getPluginParams(),
+                                                            {
+                                                                VRAM_SEG,
+#ifdef HAVE_KVTC_CPU
+                                                                DRAM_SEG,
+#endif
+                                                            });
 }
 
 extern "C" NIXL_PLUGIN_EXPORT void

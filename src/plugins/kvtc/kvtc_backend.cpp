@@ -18,15 +18,20 @@
 
 #include "kvtc_backend.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <new>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "common/config_traits.h"
+#ifdef HAVE_KVTC_CPU
+#include "kvtc_cpu_codec.h"
+#endif
 #include "kvtc_gpu_codec.h"
 #include "nixl_log.h"
 
@@ -34,6 +39,7 @@ namespace {
 
 constexpr char offset_key[] = "batch_seq_offset";
 constexpr char base_key[] = "base_addr";
+constexpr char compressor_key[] = "compressor";
 constexpr char supported_ops_key[] = "supported_ops";
 constexpr char supported_ops[] = "compress_lossy,decompress_lossy";
 
@@ -82,10 +88,46 @@ struct nixlKvtcEngine::initConfig {
         const auto supplied =
             init_params.customParams ? *init_params.customParams : nixl_b_params_t{};
         auto gpu = std::make_shared<kvtcGpuCodec>(supplied);
-        compressor = gpu;
+        const auto configured = supplied.find(compressor_key);
+        const auto requested = configured == supplied.end() || configured->second.empty() ?
+            std::string{"gpu"} :
+            configured->second;
+        if (requested == "gpu") {
+            compressor = gpu;
+        } else if (requested == "cpu") {
+#ifdef HAVE_KVTC_CPU
+            compressor = std::make_shared<kvtcCpuCodec>(supplied);
+#else
+            throw std::invalid_argument("KVTC: CPU compressor was not built");
+#endif
+        } else {
+            throw std::invalid_argument("KVTC: compressor must be either 'gpu' or 'cpu', got '" +
+                                        requested + "'");
+        }
         decompressor = std::move(gpu);
+        if (compressor->geometry() != decompressor->geometry()) {
+            throw std::runtime_error("KVTC: compressor and decompressor geometries disagree");
+        }
+
+        auto runtime = compressor->runtimeParams();
+        for (auto &[key, value] : decompressor->runtimeParams()) {
+            const auto found = runtime.find(key);
+            if (found == runtime.end()) {
+                runtime.emplace(std::move(key), std::move(value));
+            } else if (key == nixl::kvtc::param::alignment) {
+                const auto compressor_alignment =
+                    nixl::config::configTraits<size_t>::convert(found->second);
+                const auto decompressor_alignment =
+                    nixl::config::configTraits<size_t>::convert(value);
+                found->second =
+                    std::to_string(std::max(compressor_alignment, decompressor_alignment));
+            } else if (found->second != value) {
+                throw std::runtime_error("KVTC: compressor and decompressor report different '" +
+                                         key + "'");
+            }
+        }
         advertised = supplied;
-        for (auto &[key, value] : compressor->runtimeParams()) {
+        for (auto &[key, value] : runtime) {
             advertised.insert_or_assign(std::move(key), std::move(value));
         }
         advertised.insert_or_assign(supported_ops_key, supported_ops);
@@ -116,16 +158,14 @@ nixlKvtcEngine::~nixlKvtcEngine() = default;
 nixl_b_params_t
 nixlKvtcEngine::getPluginParams() {
     auto params = kvtcGpuCodec::pluginParams();
+    params.emplace(compressor_key, "gpu");
     params.emplace(supported_ops_key, supported_ops);
     return params;
 }
 
 nixl_mem_list_t
 nixlKvtcEngine::getSupportedMems() const {
-    if (compressor_->memoryType() == decompressor_->memoryType()) {
-        return {compressor_->memoryType()};
-    }
-    return {compressor_->memoryType(), decompressor_->memoryType()};
+    return {compressor_->memoryType()};
 }
 
 nixl_status_t
@@ -176,9 +216,11 @@ nixlKvtcEngine::prepXfer(const nixl_xfer_op_t &operation,
     if (remote_agent != localAgent || (operation != NIXL_READ && operation != NIXL_WRITE)) {
         return NIXL_ERR_NOT_SUPPORTED;
     }
-    const auto &codec = operation == NIXL_WRITE ? compressor_ : decompressor_;
-    if (local.getType() != codec->memoryType() || remote.getType() != codec->memoryType() ||
-        local.descCount() == 0 || local.descCount() != remote.descCount()) {
+    const bool compress = operation == NIXL_WRITE;
+    const auto &codec = compress ? compressor_ : decompressor_;
+    if (local.descCount() == 0 || local.descCount() != remote.descCount() ||
+        local.getType() != compressor_->memoryType() ||
+        remote.getType() != compressor_->memoryType()) {
         return NIXL_ERR_INVALID_PARAM;
     }
     const auto params =
@@ -190,15 +232,16 @@ nixlKvtcEngine::prepXfer(const nixl_xfer_op_t &operation,
     // WRITE: local plain chunk -> remote packed slot. READ: remote packed slot -> local plain.
     // Core requires equal local and remote lengths, so a slot is as wide as its plain chunk and
     // holds the chunk's wire bytes at its start. base_addr locates the local (plain) side.
-    const auto device = codec->deviceId();
-    const auto alignment = codec->bufferAlignment();
     const auto &geometry = codec->geometry();
+    const auto &packed_codec = compress ? codec : compressor_;
     std::vector<kvtcChunk> chunks;
     chunks.reserve(local.descCount());
     for (int i = 0; i < local.descCount(); ++i) {
-        if (local[i].len != remote[i].len || local[i].devId != device ||
-            remote[i].devId != device || local[i].addr % alignment != 0 ||
-            remote[i].addr % alignment != 0) {
+        const nixlBlobDesc local_blob{local[i].addr, local[i].len, local[i].devId};
+        const nixlBlobDesc remote_blob{remote[i].addr, remote[i].len, remote[i].devId};
+        if (local[i].len != remote[i].len ||
+            !codec->validateTransferMemory(local_blob, local.getType()) ||
+            !packed_codec->validateTransferMemory(remote_blob, remote.getType())) {
             return NIXL_ERR_INVALID_PARAM;
         }
         auto layout = nixl::kvtc::planChunk(
@@ -212,7 +255,7 @@ nixlKvtcEngine::prepXfer(const nixl_xfer_op_t &operation,
     }
 
     try {
-        auto prepared = codec->prepare(operation == NIXL_WRITE, std::move(chunks));
+        auto prepared = codec->prepare(compress, local.getType(), std::move(chunks));
         auto *raw = prepared.get();
         const std::lock_guard lock(requestsMutex_);
         requests_.emplace(raw, std::move(prepared));

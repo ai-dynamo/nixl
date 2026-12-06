@@ -5,15 +5,21 @@ SPDX-License-Identifier: Apache-2.0
 
 # KVTC backend
 
-KVTC performs lossy, model-calibrated compression and decompression of KV-cache data between
-CUDA VRAM buffers on the same device. Use the local agent name as the transfer target and select
-KVTC explicitly via `opts.backends`. WRITE compresses the local (plain) descriptors into the
-remote (packed) descriptors; READ decompresses the remote descriptors into the local ones.
+KVTC performs lossy, model-calibrated compression and decompression of KV-cache data. Use the
+local agent name as the transfer target and select KVTC explicitly via `opts.backends`. WRITE
+compresses the local (plain) descriptors into the remote (packed) descriptors; READ decompresses
+the remote descriptors into the local ones.
+
+GPU compression uses CUDA VRAM for WRITE and READ. With `compressor=cpu`, WRITE synchronously
+compresses DRAM into DRAM. READ uses GPU decompression: compressed pageable DRAM is first copied
+to a VRAM bounce buffer, then decoded directly into CUDA-pinned DRAM. CPU decompression is not
+supported.
 
 ## Dependencies
 
 - A CUDA toolkit.
 - kvtc_opt with its C API (`kvtc_opt.h`, `libkvtc_gpu.so`).
+- For CPU compression, a kvtc CPU build (`codec.h`, `libkvtc_cpu.so`).
 
 ## Build
 
@@ -25,6 +31,13 @@ meson setup build -Dkvtc_opt_path=/path/to/kvtc_opt
 meson compile -C build
 ```
 
+When `kvtc_opt_path` is a source tree, build the optional CPU library before configuring NIXL:
+
+```bash
+meson setup /path/to/kvtc_opt/cpu/build /path/to/kvtc_opt/cpu -Dtests=disabled
+meson compile -C /path/to/kvtc_opt/cpu/build
+```
+
 ## Backend parameters
 
 Pass these to `createBackend`:
@@ -33,6 +46,7 @@ Pass these to `createBackend`:
 |---|---|---|
 | `kvtc_config_path` | rank-selection JSON that names the key and value calibrations | required |
 | `rank_id` | rank to load from that JSON | required |
+| `compressor` | compression implementation: `gpu` or `cpu` | `gpu` |
 | `cuda_device` | CUDA device | `0` |
 | `block_size` | token rows per block, `T` | `256` |
 | `cuda_stream` | stream to borrow, as a decimal handle; `0` is the legacy default stream | owned stream |
@@ -41,7 +55,7 @@ A borrowed stream must stay alive until the backend is destroyed. KVTC uses one 
 backend instance.
 
 `getBackendParams` reports `cuda_stream`, `decoded_block_bytes`, `compressed_block_bytes`,
-`alignment_bytes` (2), `granularity_bytes` (one row group, see below) and
+`alignment_bytes`, `granularity_bytes` (one row group, see below), and
 `supported_ops=compress_lossy,decompress_lossy`.
 
 ## Data layout

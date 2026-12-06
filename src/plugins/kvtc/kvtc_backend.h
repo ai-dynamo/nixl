@@ -26,9 +26,10 @@
 #include "backend/backend_engine.h"
 #include "kvtc_codec.h"
 
-// Local-only GPU KV-cache transform. WRITE compresses local chunks into remote buffers and READ
-// decompresses remote chunks into local buffers. Without base_addr each descriptor is exactly one
-// KV block; with base_addr it is any whole number of row groups of a KV buffer (kvtc_layout.h).
+// Local-only KV-cache transform. WRITE uses the selected CPU or GPU compressor. READ uses GPU
+// decompression; CPU-compressed data is staged in DRAM and decoded into pinned DRAM. Without
+// base_addr each descriptor is exactly one KV block; with base_addr it is any whole number of
+// row groups of a KV buffer (kvtc_layout.h).
 class nixlKvtcEngine final : public nixlBackendEngine {
 public:
     explicit nixlKvtcEngine(const nixlBackendInitParams *init_params);
