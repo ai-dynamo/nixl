@@ -54,28 +54,27 @@ nixlDocaEngine::initializeNativeState() {
     }
     state->laneCount = dataQpCount_;
     state->boundQps.resize(state->laneCount, nullptr);
-    if (!allocateOnStream(
-            state->stream, sizeof(GpunetioDeviceLane) * state->laneCount, state->lane) ||
+    if (!allocateOnStream(state->stream, sizeof(deviceLane) * state->laneCount, state->lane) ||
         !allocateOnStream(
-            state->stream, sizeof(GpunetioDeviceContext) * state->laneCount, state->context)) {
+            state->stream, sizeof(deviceContext) * state->laneCount, state->context)) {
         throw std::runtime_error("GPUNETIO native allocation failed");
     }
-    std::vector<GpunetioDeviceLane> lanes(state->laneCount);
-    std::vector<GpunetioDeviceContext> contexts(state->laneCount);
+    std::vector<deviceLane> lanes(state->laneCount);
+    std::vector<deviceContext> contexts(state->laneCount);
     for (uint32_t i = 0; i < state->laneCount; ++i) {
-        contexts[i].lane = static_cast<GpunetioDeviceLane *>(state->lane.get()) + i;
-        contexts[i].channels = static_cast<GpunetioDeviceLane *>(state->lane.get());
-        contexts[i].channel_count = state->laneCount;
+        contexts[i].lane = static_cast<deviceLane *>(state->lane.get()) + i;
+        contexts[i].channels = static_cast<deviceLane *>(state->lane.get());
+        contexts[i].channelCount = state->laneCount;
     }
     if (!copyOnStream(state->stream->stream,
                       state->lane.get(),
                       lanes.data(),
-                      sizeof(GpunetioDeviceLane) * lanes.size(),
+                      sizeof(deviceLane) * lanes.size(),
                       cudaMemcpyHostToDevice) ||
         !copyOnStream(state->stream->stream,
                       state->context.get(),
                       contexts.data(),
-                      sizeof(GpunetioDeviceContext) * contexts.size(),
+                      sizeof(deviceContext) * contexts.size(),
                       cudaMemcpyHostToDevice)) {
         throw std::runtime_error("GPUNETIO native upload failed");
     }
@@ -113,7 +112,7 @@ nixlDocaEngine::prepareNativeView(const nixl_meta_dlist_t *local,
     const size_t count = local ? local->descCount() : remote->descCount();
     const auto type = local ? local->getType() : remote->getType();
     const bool supported_type = type == VRAM_SEG || (remote != nullptr && type == DRAM_SEG);
-    if (!supported_type || count == 0 || count > SIZE_MAX / sizeof(GpunetioViewElem)) {
+    if (!supported_type || count == 0 || count > SIZE_MAX / sizeof(viewElem)) {
         return NIXL_ERR_INVALID_PARAM;
     }
     int device = -1;
@@ -124,7 +123,7 @@ nixlDocaEngine::prepareNativeView(const nixl_meta_dlist_t *local,
     try {
         nixlGpunetioNativeViewStorage storage;
         storage.remote = remote != nullptr;
-        std::vector<GpunetioViewElem> elements(count);
+        std::vector<viewElem> elements(count);
         std::string peer = nativeState_->peer;
         std::vector<doca_gpu_dev_verbs_qp *> qps(nativeState_->laneCount, nullptr);
         for (size_t i = 0; i < count; ++i) {
@@ -140,7 +139,7 @@ nixlDocaEngine::prepareNativeView(const nixl_meta_dlist_t *local,
             elem.base = desc.addr;
             elem.length = desc.len;
             elem.valid = 1;
-            elem.peer_slot = local ? UINT32_MAX : 0;
+            elem.peerSlot = local ? UINT32_MAX : 0;
             if (local) {
                 const auto *md = static_cast<const nixlDocaPrivateMetadata *>(desc.metadataP);
                 if (desc.devId != gdevs[0].first || md->devId != gdevs[0].first || !md->mr) {
@@ -231,27 +230,25 @@ nixlDocaEngine::prepareNativeView(const nixl_meta_dlist_t *local,
                 }
             }
         }
-        if (!allocateOnStream(
-                nativeState_->stream, count * sizeof(GpunetioViewElem), storage.elements) ||
-            !allocateOnStream(nativeState_->stream, sizeof(GpunetioDeviceView), storage.header) ||
+        if (!allocateOnStream(nativeState_->stream, count * sizeof(viewElem), storage.elements) ||
+            !allocateOnStream(nativeState_->stream, sizeof(deviceView), storage.header) ||
             !allocateOnStream(
                 nativeState_->stream, sizeof(nixlDeviceMemViewWrapper), storage.wrapper)) {
             return NIXL_ERR_BACKEND;
         }
-        GpunetioDeviceView header{};
-        header.abi_version = gpunetio_device_view_abi_version;
+        deviceView header{};
+        header.abiVersion = device_view_abi_version;
         header.role = local ? 1 : 2;
         header.count = count;
-        header.context_cookie = nativeState_->cookie;
-        header.execution_gpu = gdevs[0].first;
-        header.elems = static_cast<GpunetioViewElem *>(storage.elements.get());
-        header.context =
-            static_cast<GpunetioDeviceContext *>(nativeState_->context.get()) + channel;
+        header.contextCookie = nativeState_->cookie;
+        header.executionGpu = gdevs[0].first;
+        header.elems = static_cast<viewElem *>(storage.elements.get());
+        header.context = static_cast<deviceContext *>(nativeState_->context.get()) + channel;
         const auto stream = nativeState_->stream->stream;
         if (!copyOnStream(stream,
                           storage.elements.get(),
                           elements.data(),
-                          count * sizeof(GpunetioViewElem),
+                          count * sizeof(viewElem),
                           cudaMemcpyHostToDevice) ||
             !copyOnStream(
                 stream, storage.header.get(), &header, sizeof(header), cudaMemcpyHostToDevice)) {
@@ -263,10 +260,10 @@ nixlDocaEngine::prepareNativeView(const nixl_meta_dlist_t *local,
                 if (nativeState_->boundQps[c]) {
                     continue;
                 }
-                GpunetioDeviceLane lane{};
+                deviceLane lane{};
                 lane.qp = qps[c];
                 if (!copyOnStream(stream,
-                                  static_cast<GpunetioDeviceLane *>(nativeState_->lane.get()) + c,
+                                  static_cast<deviceLane *>(nativeState_->lane.get()) + c,
                                   &lane,
                                   sizeof(lane),
                                   cudaMemcpyHostToDevice)) {
@@ -323,18 +320,18 @@ nixlDocaEngine::releaseMemView(nixlMemViewH handle) const {
     if (was_remote && --nativeState_->remoteViews == 0) {
         // Common-wrapper publication can fail after backend prep succeeded.
         // Undo an unused binding, never reset an operated/live lane or its credits.
-        std::array<GpunetioDeviceLane, nixl::gpunetio::maxNativeQps> lanes{};
+        std::array<deviceLane, nixl::gpunetio::maxNativeQps> lanes{};
         if (!copyOnStream(stream,
                           lanes.data(),
                           nativeState_->lane.get(),
-                          sizeof(GpunetioDeviceLane) * nativeState_->laneCount,
+                          sizeof(deviceLane) * nativeState_->laneCount,
                           cudaMemcpyDeviceToHost)) {
             nativeState_->snapshotFailed = true;
             return;
         }
         if (std::all_of(
                 lanes.begin(), lanes.begin() + nativeState_->laneCount, [](const auto &lane) {
-                    return lane.phase == gpunetio_lane_phase_idle && lane.generation == 0;
+                    return lane.phase == lane_phase_idle && lane.generation == 0;
                 })) {
             for (auto &lane : lanes) {
                 lane.qp = nullptr;
@@ -342,7 +339,7 @@ nixlDocaEngine::releaseMemView(nixlMemViewH handle) const {
             if (copyOnStream(stream,
                              nativeState_->lane.get(),
                              lanes.data(),
-                             sizeof(GpunetioDeviceLane) * nativeState_->laneCount,
+                             sizeof(deviceLane) * nativeState_->laneCount,
                              cudaMemcpyHostToDevice)) {
                 nativeState_->peer.clear();
                 std::fill(nativeState_->boundQps.begin(), nativeState_->boundQps.end(), nullptr);
@@ -355,14 +352,14 @@ nixlDocaEngine::releaseMemView(nixlMemViewH handle) const {
 
 bool
 nixlGpunetioNativeState::lanesIdle() const {
-    std::array<GpunetioDeviceLane, nixl::gpunetio::maxNativeQps> lanes{};
+    std::array<deviceLane, nixl::gpunetio::maxNativeQps> lanes{};
     return !snapshotFailed &&
         copyOnStream(stream->stream,
                      lanes.data(),
                      lane.get(),
-                     sizeof(GpunetioDeviceLane) * laneCount,
+                     sizeof(deviceLane) * laneCount,
                      cudaMemcpyDeviceToHost) &&
         std::all_of(lanes.begin(), lanes.begin() + laneCount, [](const auto &entry) {
-            return entry.phase == gpunetio_lane_phase_idle;
+            return entry.phase == lane_phase_idle;
         });
 }
