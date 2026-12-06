@@ -696,6 +696,7 @@ Both plugins use a `thread_count` init parameter; nixlbench forwards your CLI
 --posix_api_type TYPE      # API type for POSIX operations [AIO, URING, POSIXAIO] (default: AIO)
 --posix_ios_pool_size SIZE # IO pool size for POSIX operations (default: 65536)
 --posix_kernel_queue_size SIZE # Kernel queue size for AIO and URING APIs (default: 256)
+--posix_uring_dmabuf       # I/O straight to and from GPU memory with io_uring and dma-bufs (default: false)
 ```
 
 **GPUNETIO Backend:**
@@ -958,6 +959,12 @@ For a containerized AMD GPU + NVMe directory + `ais-stats` workflow, see
 
 # POSIX with io_uring
 ./nixlbench --backend POSIX --filepath /mnt/storage/testdir --posix_api_type URING --storage_enable_direct
+
+# POSIX with io_uring straight to and from GPU memory. Needs the dma-buf I/O support of
+# Linux 7.4, which is what lets the POSIX backend take VRAM, and a ROCm build.
+# The NVMe block device is overwritten.
+./nixlbench --backend POSIX --filenames /dev/nvme0n1 --posix_api_type URING --posix_uring_dmabuf \
+    --initiator_seg_type VRAM
 ```
 
 **GUSLI Backend (G3+ User Space Access Library):**

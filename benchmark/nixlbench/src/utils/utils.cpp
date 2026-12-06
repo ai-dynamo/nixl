@@ -268,6 +268,10 @@ NB_ARG_STRING(
     "API type for POSIX operations [AIO, URING, POSIXAIO] (only used with POSIX backend)");
 NB_ARG_INT32(posix_ios_pool_size, 65536, "IO pool size for POSIX operations (default: 65536)");
 NB_ARG_INT32(posix_kernel_queue_size, 256, "Kernel queue size for AIO and URING (default: 256)");
+NB_ARG_BOOL(posix_uring_dmabuf,
+            false,
+            "Do I/O straight to and from GPU memory with io_uring and dma-bufs (needs "
+            "--posix_api_type=URING, VRAM as the initiator segment, Linux 7.4 and ROCm)");
 
 // DOCA GPUNetIO options - only used when backend is DOCA GPUNetIO
 NB_ARG_STRING(
@@ -454,6 +458,7 @@ int xferBenchConfig::num_files = 0;
 std::string xferBenchConfig::posix_api_type = "";
 int xferBenchConfig::posix_ios_pool_size = 0;
 int xferBenchConfig::posix_kernel_queue_size = 0;
+bool xferBenchConfig::posix_uring_dmabuf = false;
 std::string xferBenchConfig::filepath = "";
 std::string xferBenchConfig::filenames = "";
 bool xferBenchConfig::storage_enable_direct = false;
@@ -823,6 +828,12 @@ xferBenchConfig::loadParams(void) {
             }
             posix_ios_pool_size = NB_ARG(posix_ios_pool_size);
             posix_kernel_queue_size = NB_ARG(posix_kernel_queue_size);
+            posix_uring_dmabuf = NB_ARG(posix_uring_dmabuf);
+            if (posix_uring_dmabuf && posix_api_type != XFERBENCH_POSIX_API_URING) {
+                std::cerr << "--posix_uring_dmabuf needs --posix_api_type="
+                          << XFERBENCH_POSIX_API_URING << std::endl;
+                return -1;
+            }
         }
 
         // Load DOCA-specific configurations if backend is DOCA
@@ -1301,6 +1312,8 @@ xferBenchConfig::printConfig() {
                         std::to_string(posix_ios_pool_size));
             printOption("POSIX kernel queue size (--posix_kernel_queue_size=N)",
                         std::to_string(posix_kernel_queue_size));
+            printOption("POSIX io_uring dma-buf I/O (--posix_uring_dmabuf=[0,1])",
+                        std::to_string(posix_uring_dmabuf));
         }
 
         // Print OBJ options if backend is OBJ
