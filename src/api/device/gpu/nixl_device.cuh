@@ -95,8 +95,14 @@ put(const memViewElem &src,
  * @param xfer_status [in,out] Optional status handle
  *                            (use @ref nixl::gpu::getXferStatus)
  *
- * @return NIXL_IN_PROG Transfer posted successfully.
- * @return NIXL_ERR_NOT_SUPPORTED The backend does not support GET.
+ * The data is in @a dst only after @ref nixl::gpu::getXferStatus returns
+ * NIXL_SUCCESS for @a xfer_status, or after a successful @ref nixl::gpu::flush
+ * on the same channel.
+ *
+ * @return NIXL_IN_PROG           Transfer posted successfully.
+ * @return NIXL_ERR_BACKEND       An error occurred in the backend.
+ * @return NIXL_ERR_NOT_SUPPORTED The backend or its UCX version does not
+ *                                support get.
  */
 template<level_t level = level_t::THREAD, exec_mode_t mode = exec_mode_t::DYNAMIC>
 __device__ nixl_status_t
