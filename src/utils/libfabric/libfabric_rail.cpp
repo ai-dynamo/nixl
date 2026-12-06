@@ -911,6 +911,10 @@ nixlLibfabricRail::progressCompletionQueue() {
                 if (req && req->in_use) {
                     if (req->completion_callback) {
                         req->completion_callback(NIXL_ERR_BACKEND);
+                        releaseRequest(req);
+                        // The transfer that owns the request reports the error. The caller may
+                        // be progressing the rail for another transfer.
+                        return NIXL_SUCCESS;
                     }
                     releaseRequest(req);
                 }
