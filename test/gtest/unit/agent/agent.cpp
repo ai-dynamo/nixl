@@ -2231,9 +2231,10 @@ namespace agent {
             ASSERT_EQ(agent->prepXferDlist(
                           NIXL_INIT_AGENT, write ? overlapping : dense, local_side, &extra_params),
                       NIXL_SUCCESS);
-            ASSERT_EQ(agent->prepXferDlist(
-                          local_agent_name, write ? dense : overlapping, remote_side, &extra_params),
-                      NIXL_SUCCESS);
+            ASSERT_EQ(
+                agent->prepXferDlist(
+                    local_agent_name, write ? dense : overlapping, remote_side, &extra_params),
+                NIXL_SUCCESS);
 
             nixl_meta_dlist_t src(DRAM_SEG), dst(DRAM_SEG);
             EXPECT_CALL(engine, prepXfer)
