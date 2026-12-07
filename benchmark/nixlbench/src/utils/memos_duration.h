@@ -261,7 +261,7 @@ runMemosDurationPipeline(size_t banks,
             if (latency_sample) {
                 ++stats.latency_batches;
             }
-            complete(bank, latency_sample);
+            complete(bank, latency_sample, t);
             ++stats.completed_batches;
             busy[bank] = false;
             active[lane] = banks;

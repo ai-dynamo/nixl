@@ -85,9 +85,8 @@ struct Simulation {
                 return --remaining[bank] == 0 ? nixlbench::MemosBatchStatus::complete :
                                                 nixlbench::MemosBatchStatus::pending;
             },
-            [&](size_t bank, bool latency) {
-                // The clock increments after returning its observation timestamp.
-                const uint64_t t = clock - 1;
+            [&](size_t bank, bool latency, uint64_t t) {
+                check(t == clock - 1);
                 events.emplace_back(posting[bank], t);
                 if (latency) {
                     check(posting[bank] >= warmup && t < warmup + duration);
@@ -198,9 +197,9 @@ main() {
                     next = t;
                     return nixlbench::MemosBatchStatus::complete;
                 },
-                [&](size_t, bool latency) {
+                [&](size_t, bool latency, uint64_t completion_us) {
                     if (posts == 1) {
-                        check(!latency);
+                        check(!latency && completion_us == t);
                     }
                 },
                 [&] {
@@ -237,7 +236,7 @@ main() {
                     return nixlbench::MemosPostResult{nixlbench::MemosPostStatus::posted, 0};
                 },
                 [](size_t) { return nixlbench::MemosBatchStatus::complete; },
-                [&](size_t, bool) { ++completions; },
+                [&](size_t, bool, uint64_t) { ++completions; },
                 [&] { return clock; },
                 [] { return false; },
                 stats));
@@ -266,7 +265,7 @@ main() {
                     clock = 12;
                     return nixlbench::MemosBatchStatus::complete;
                 },
-                [&](size_t, bool latency) {
+                [&](size_t, bool latency, uint64_t) {
                     sampled = latency;
                     clock = 20;
                 },
@@ -343,7 +342,7 @@ main() {
                 ++callbacks;
                 return nixlbench::MemosBatchStatus::complete;
             },
-            [&](size_t, bool) { ++callbacks; },
+            [&](size_t, bool, uint64_t) { ++callbacks; },
             [] { return uint64_t{0}; },
             [] { return false; },
             impossible));

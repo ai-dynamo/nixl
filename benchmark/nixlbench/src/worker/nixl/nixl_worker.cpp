@@ -2211,6 +2211,9 @@ execTransferLoop(nixlAgent *agent,
                     break;
                 }
             }
+            if (terminate_ptr && terminate_ptr->load()) {
+                prepared = false;
+            }
             if (duration != nullptr && prepared) {
                 workspace.emplace(banks.size(), xferBenchConfig::pipeline_depth);
             }
@@ -2243,6 +2246,8 @@ execTransferLoop(nixlAgent *agent,
                 duration->warmup_us,
                 duration->duration_us,
                 [&](size_t bank) {
+                    // The cutoff applies to this dispatch check. Descheduling
+                    // before postSlot can delay the post into the drain period.
                     const uint64_t dispatch = nixlbench::steadyTimeUs();
                     if (dispatch >= end) {
                         return nixlbench::MemosPostResult{nixlbench::MemosPostStatus::skipped,
@@ -2267,11 +2272,11 @@ execTransferLoop(nixlAgent *agent,
                     return rc == NIXL_SUCCESS ? nixlbench::MemosBatchStatus::complete :
                                                 nixlbench::MemosBatchStatus::error;
                 },
-                [&](size_t bank, bool latency_sample) {
+                [&](size_t bank, bool latency_sample, uint64_t completion_us) {
                     if (latency_sample &&
                         thread_stats.transfer_duration.count() <
                             static_cast<size_t>(xferBenchConfig::duration_latency_samples)) {
-                        thread_stats.transfer_duration.add(nixlTime::getUs() - banks[bank].post_ts);
+                        thread_stats.transfer_duration.add(completion_us - banks[bank].post_ts);
                     }
                     banks[bank].in_flight = false;
                 },

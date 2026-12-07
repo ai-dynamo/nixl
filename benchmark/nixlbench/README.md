@@ -1502,7 +1502,8 @@ Use `--warmup_seconds=1 --duration_seconds=30` with the host MEMOS key-pool
 path to replace the iteration-based warmup and measurement with a continuous
 pipeline. Both flags accept whole seconds from 0 through 86,400. Duration 0
 retains the existing iteration mode; positive timed warmup requires positive
-duration. The first implementation supports one process, host NIXL/DOCA_MEMOS,
+duration. To disable timed mode, set both flags to 0 before disabling the key
+pool. The first implementation supports one process, host NIXL/DOCA_MEMOS,
 DRAM, SG/pairwise, a fixed batch, one device per side, and the key-pool option.
 Unsupported worker/backend/device/multi-process combinations are rejected.
 
@@ -1516,11 +1517,16 @@ duration-mode measurement budget.
 
 Throughput counts batches whose successful completions are **observed** within
 `[measurement_start, measurement_end)`, including warmup-issued batches that
-complete inside the measurement window. At the deadline, workers stop posting
-and drain outstanding requests. Later completions count only as drain work;
+complete inside the measurement window. Workers stop accepting new dispatches
+when their dispatch check reaches the deadline, then drain outstanding requests.
+A worker descheduled between that check and posting can post an accepted request
+after the deadline. Later completions count only as drain work;
 their bytes and drain/cleanup time are excluded from steady-state throughput.
-Latency samples require both posting and completion inside the measurement
-window. Request preparation is outside the window and is displayed as `n/a`.
+Transfer latency samples require an in-window dispatch check and an in-window
+completion observation. Post latency samples require an in-window dispatch check
+and a return from the posting call before the deadline. The transfer may complete
+during drain and still contribute a post latency sample. Request preparation is
+outside the window and is displayed as `n/a`.
 Native `Avg Lat.` remains amortized worker time per I/O, not hardware queue
 latency. Completions are timed at polling observation, not by device timestamps.
 
