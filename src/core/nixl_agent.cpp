@@ -590,7 +590,7 @@ nixlAgent::createBackend(const nixl_backend_t &type,
     }
 
     if (data->backendIds_.full()) {
-        NIXL_ERROR_FUNC << "maximum number of backends reached";
+        NIXL_ERROR_FUNC << "maximum number of backends per agent (64) reached";
         return NIXL_ERR_BACKEND;
     }
 
@@ -2237,7 +2237,7 @@ nixlAgentData::selectBackendAndPopulateDescs(backend_mask_t backends,
     // Currently we loop through and find first local match. Can use a
     // preference list or more exhaustive search.
     while (backends != 0) {
-        nixlBackendEngine *backend = backendIds_.pop(backends);
+        nixlBackendEngine *backend = backendIds_.popFirstFrom(backends);
         // If populate fails, it clears the resp before return
         const auto ret1 = localSection_.populate(local_descs, backend, initiator_descs);
         const auto ret2 = remote_section.populate(remote_descs, backend, target_descs);
@@ -2297,7 +2297,7 @@ nixlAgent::prepMemView(const nixl_remote_dlist_t &dlist,
         // remote metadata
         auto backends = data->getBackends(extra_params, *it->second, mem_type);
         while (backends != 0) {
-            nixlBackendEngine *backend = data->backendIds_.pop(backends);
+            nixlBackendEngine *backend = data->backendIds_.popFirstFrom(backends);
             const auto status = it->second->addElement(desc, backend, remote_meta_dlist);
             if (status == NIXL_SUCCESS) {
                 NIXL_DEBUG << "Selected backend: " << backend->getType();
@@ -2346,7 +2346,7 @@ nixlAgent::prepMemView(const nixl_local_dlist_t &dlist,
     const std::lock_guard lock_guard(data->lock);
     auto backends = data->getBackends(extra_params, data->localSection_, mem_type);
     while (backends != 0) {
-        nixlBackendEngine *backend = data->backendIds_.pop(backends);
+        nixlBackendEngine *backend = data->backendIds_.popFirstFrom(backends);
         const auto status = data->localSection_.populate(dlist, backend, meta_dlist);
         if (status == NIXL_SUCCESS) {
             NIXL_DEBUG << "Selected backend: " << backend->getType();

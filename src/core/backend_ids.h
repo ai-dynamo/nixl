@@ -46,12 +46,12 @@ public:
     mask(const nixlBackendEngine *engine) const noexcept {
         const auto end = engines_.begin() + size_;
         const size_t id = std::find(engines_.begin(), end, engine) - engines_.begin();
-        return (id < size_) ? backend_mask_t{1} << id : backend_mask_t{0};
+        return (id < size_) ? (backend_mask_t{1} << id) : backend_mask_t{0};
     }
 
     // Removes the first backend from the mask and returns it
     [[nodiscard]] nixlBackendEngine *
-    pop(backend_mask_t &mask) const noexcept {
+    popFirstFrom(backend_mask_t &mask) const noexcept {
         nixlBackendEngine *engine = engines_[std::countr_zero(mask)];
         mask &= mask - 1;
         return engine;
