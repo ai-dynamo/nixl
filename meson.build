@@ -640,7 +640,7 @@ endif
 
 # A lookup can also resolve to the subproject's static archives, e.g. with
 # --force-fallback-for=absl_base, so those must take the bundling path below too.
-absl_use_subproject = false
+absl_use_subproject = absl_base_dep.type_name() == 'internal'
 foreach dep : [absl_log_dep, absl_log_initialize_dep, absl_flat_hash_map_dep, absl_status_dep,
                absl_statusor_dep, absl_strings_dep, absl_synchronization_dep, absl_time_dep]
   absl_use_subproject = absl_use_subproject or not dep.found() or dep.type_name() == 'internal'
