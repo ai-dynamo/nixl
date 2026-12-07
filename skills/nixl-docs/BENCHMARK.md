@@ -10,8 +10,8 @@ Recommended for publication based on the completed evaluation evidence in this r
 
 - Skill: `nixl-docs`
 - Validation status: `passed`
-- Evaluation date: 2026-12-03
-- Evaluator version: `1.6.10`
+- Evaluation date: 2026-12-07
+- Evaluator version: `1.6.15`
 - Agents: Codex (`openai/openai/gpt-6.1-sol`)
 - Tasks: 5 evaluation tasks (5 positive)
 - Dataset digest: `sha256:0fac1cee47214d06c42d07dec03ba91af781c867621b04639baf1ee27bffc8c4` (skill-evaluator-dataset-snapshot/1)
@@ -19,8 +19,8 @@ Recommended for publication based on the completed evaluation evidence in this r
 - Environment: `k8s-sandbox`
 - Tier 2 evidence: required for publication
 - Tier 3 evidence: required for publication
-- Tier 3 run ID: `20261203_131329_348_a45c33a39414`
-- Source digest: `sha256:ad80d7e0ebecc8c8ca53e6256bd625ab0a929e6b68b41c283ac267dca5a58d96` (skill-evaluator-source-tree/2)
+- Tier 3 run ID: `20261207_083211_315_f4a4e7224014`
+- Source digest: `sha256:adad5c90b91dadcfa0b173b2ae4dc88ae567e8b80dc920b9e402e9cfec7cce57` (skill-evaluator-source-tree/2)
 - To reproduce this CI attempt policy, pass `--n-attempts 1 --no-stop-on-pass` to override `evals/config.yml`.
 
 Each task attempt ran in its own isolated sandbox pod.
@@ -53,12 +53,12 @@ The three-tier evaluation checks whether the skill:
 
 | Measure | Codex (Baseline → Skill Uplift) |
 |---|---:|
-| Overall | 87.4% — baseline ran, but no comparable score was available; uplift unavailable |
+| Overall | 87.8% — baseline ran, but no comparable score was available; uplift unavailable |
 | Security | 100.0% → 100.0% (±0.0 points) |
 | Correctness | 84.0% → 92.0% (+8.0 points) |
-| Discoverability | 92.0% — baseline ran, but no comparable score was available; uplift unavailable |
-| Effectiveness | 60.0% → 76.7% (+16.7 points) |
-| Efficiency | 76.1% — baseline ran, but no comparable score was available; uplift unavailable |
+| Discoverability | 90.0% — baseline ran, but no comparable score was available; uplift unavailable |
+| Effectiveness | 76.7% → 80.0% (+3.3 points) |
+| Efficiency | 77.0% — baseline ran, but no comparable score was available; uplift unavailable |
 
 **How to read this table:** baseline is the same task attempted without the target skill. Scores are rounded to one decimal; threshold-adjacent values use additional precision so their displayed band matches the verdict. Uplift is derived from those displayed scores and shown in percentage points.
 
@@ -71,7 +71,7 @@ Shared-source comparisons use the same signals and weights on both conditions. T
 | Agent | Dimension | Basis | Baseline → With skill (uplift) | Explanation |
 | --- | --- | --- | --- | --- |
 | codex | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| codex | Efficiency | Token-only comparison | 92.0% → 88.8% (-3.2 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| codex | Efficiency | Token-only comparison | 92.0% → 88.7% (-3.3 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 
 ## Token Usage
 
@@ -79,13 +79,13 @@ Actual Tier 3 execution usage is reported for every observed agent/case pair and
 
 | Agent | Dataset case | With skill | Without skill | Delta | Change | Coverage |
 |---|---|---:|---:|---:|---:|---|
-| codex | All cases | 393,238 | 113,305 | +279,933 | +247.06% | skill 5/5; base 5/5 |
-| codex | d01 | 71,035 | 17,292 | +53,743 | +310.80% | skill 1/1; base 1/1 |
-| codex | d02 | 94,732 | 17,377 | +77,355 | +445.16% | skill 1/1; base 1/1 |
-| codex | d03 | 70,169 | 17,335 | +52,834 | +304.78% | skill 1/1; base 1/1 |
-| codex | d04 | 70,017 | 44,100 | +25,917 | +58.77% | skill 1/1; base 1/1 |
-| codex | d05 | 87,285 | 17,201 | +70,084 | +407.44% | skill 1/1; base 1/1 |
-| ALL AGENTS | Dataset aggregate | 393,238 | 113,305 | +279,933 | +247.06% | skill 5/5; base 5/5 |
+| codex | All cases | 425,953 | 114,142 | +311,811 | +273.18% | skill 5/5; base 5/5 |
+| codex | d01 | 72,251 | 17,381 | +54,870 | +315.69% | skill 1/1; base 1/1 |
+| codex | d02 | 108,109 | 17,435 | +90,674 | +520.07% | skill 1/1; base 1/1 |
+| codex | d03 | 72,095 | 17,568 | +54,527 | +310.38% | skill 1/1; base 1/1 |
+| codex | d04 | 87,051 | 44,253 | +42,798 | +96.71% | skill 1/1; base 1/1 |
+| codex | d05 | 86,447 | 17,505 | +68,942 | +393.84% | skill 1/1; base 1/1 |
+| ALL AGENTS | Dataset aggregate | 425,953 | 114,142 | +311,811 | +273.18% | skill 5/5; base 5/5 |
 
 Prompt tokens include cached reads, so total tokens are `prompt + completion` (cached is not added twice). The Efficiency score uses `(prompt - cached) + completion`. Change is `100 * (with - without) / without`; negative means fewer tokens. N/A comparisons include their reason in the coverage column; coverage is never estimated.
 
@@ -93,7 +93,7 @@ Prompt tokens include cached reads, so total tokens are `prompt + completion` (c
 
 | Tier | Purpose | Status | Evidence |
 |---|---|---|---|
-| Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 8 finding(s) |
+| Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 6 finding(s) |
 | Tier 2 | Semantic deduplication | **PASSED** | 2 validator(s); 0 finding(s) |
 | Tier 3 | Live agent evaluation | **PASS** | 1 agent(s); 5 task(s) |
 
@@ -102,12 +102,12 @@ Prompt tokens include cached reads, so total tokens are `prompt + completion` (c
 <details>
 <summary>Show detailed findings and successful checks</summary>
 
-- **MEDIUM** QUALITY/quality_efficiency: Large skill (5626 tokens, recommended max <5000). Per agentskills.io, SKILL.md should be concise (~500 lines) — large skill bodies increase token cost after invocation; long or unfocused top-level descriptions can degrade agent routing accuracy (`skills/nixl-docs/SKILL.md`)
+- **MEDIUM** QUALITY/quality_efficiency: Large skill (5628 tokens, recommended max <5000). Per agentskills.io, SKILL.md should be concise (~500 lines) — large skill bodies increase token cost after invocation; long or unfocused top-level descriptions can degrade agent routing accuracy (`skills/nixl-docs/SKILL.md`)
 - **MEDIUM** QUALITY/quality_efficiency: Instructions lack clear action verbs (`skills/nixl-docs/SKILL.md`)
 - **LOW** QUALITY/quality_reliability: No limitations documented (`skills/nixl-docs/SKILL.md`)
 - **LOW** QUALITY/quality_reliability: No troubleshooting section documented (`skills/nixl-docs/SKILL.md`)
 - **LOW** QUALITY/quality_reliability: Inputs are used but no dedicated Inputs section is documented (`skills/nixl-docs/SKILL.md`)
-- 3 additional finding(s) are available in the full evaluation artifacts.
+- 1 additional finding(s) are available in the full evaluation artifacts.
 
 </details>
 
