@@ -10,6 +10,17 @@
 
 namespace nixlbench {
 
+// Cancel all active slots before release can drive progress on this agent.
+template<class Slots>
+void
+cancelActiveMemosSlots(nixlAgent &agent, const Slots &slots) {
+    for (const auto &slot : slots) {
+        if (slot.in_flight && slot.req) {
+            agent.cancelXferReq(*slot.req);
+        }
+    }
+}
+
 // Shared teardown policy for the worker and ownership tests. Keep handles on
 // refusal; callers must retain their owners rather than free active DMA memory.
 inline bool

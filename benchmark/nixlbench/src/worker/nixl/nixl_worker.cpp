@@ -2218,9 +2218,16 @@ recycleSlot(nixlAgent *agent, nixlBackendH *backend_engine, slotState &slot) {
 
 // Best-effort teardown for early-exit / error paths.
 static void
-cleanupSlots(nixlAgent *agent, nixlBackendH *backend_engine, std::vector<slotState> &slots) {
+cleanupSlots(nixlAgent *agent,
+             nixlBackendH *backend_engine,
+             std::vector<slotState> &slots,
+             const std::atomic<int> *terminate_ptr) {
+    const bool memos = xferBenchConfig::backend == XFERBENCH_BACKEND_DOCA_MEMOS;
+    if (memos && terminate_ptr && terminate_ptr->load()) {
+        nixlbench::cancelActiveMemosSlots(*agent, slots);
+    }
     for (auto &slot : slots) {
-        if (xferBenchConfig::backend == XFERBENCH_BACKEND_DOCA_MEMOS) {
+        if (memos) {
             if (!nixlbench::releaseMemosHandles(
                     *agent, slot.req, slot.prep_local_dlist, slot.prep_remote_dlist)) {
                 // Keep descriptor/buffer owners alive if release was refused.
@@ -2329,7 +2336,7 @@ execTransferLoop(nixlAgent *agent,
 #pragma omp single
             { duration->start_us = nixlbench::steadyTimeUs(); }
             if (duration->preparation_failed.load()) {
-                cleanupSlots(agent, backend_engine, banks);
+                cleanupSlots(agent, backend_engine, banks, terminate_ptr);
                 return -1;
             }
             thread_stats.clear(); // Request preparation is outside the measurement window.
@@ -2383,11 +2390,11 @@ execTransferLoop(nixlAgent *agent,
                 &*workspace);
             thread_stats.duration.latency_samples = thread_stats.transfer_duration.count();
             thread_stats.duration.post_samples = thread_stats.post_duration.count();
-            cleanupSlots(agent, backend_engine, banks);
+            cleanupSlots(agent, backend_engine, banks, terminate_ptr);
             return success ? 0 : -1;
         }
         if (!prepared) {
-            cleanupSlots(agent, backend_engine, banks);
+            cleanupSlots(agent, backend_engine, banks, terminate_ptr);
             return -1;
         }
         if (xferBenchConfig::pipeline_depth > 1) {
@@ -2413,35 +2420,35 @@ execTransferLoop(nixlAgent *agent,
                 },
                 [&] { return terminate_ptr && terminate_ptr->load(); },
                 xferBenchConfig::memos_reuse_local);
-            cleanupSlots(agent, backend_engine, banks);
+            cleanupSlots(agent, backend_engine, banks, terminate_ptr);
             return success ? 0 : -1;
         }
         for (int iteration = 0; iteration < num_iter; ++iteration) {
             if (terminate_ptr && terminate_ptr->load()) {
-                cleanupSlots(agent, backend_engine, banks);
+                cleanupSlots(agent, backend_engine, banks, terminate_ptr);
                 return -1;
             }
             auto &slot = banks[static_cast<size_t>(iteration) % banks.size()];
             auto rc = postSlot(agent, thread_stats, slot);
             if (rc != NIXL_SUCCESS) {
-                cleanupSlots(agent, backend_engine, banks);
+                cleanupSlots(agent, backend_engine, banks, terminate_ptr);
                 return -1;
             }
             do {
                 if (terminate_ptr && terminate_ptr->load()) {
-                    cleanupSlots(agent, backend_engine, banks);
+                    cleanupSlots(agent, backend_engine, banks, terminate_ptr);
                     return -1;
                 }
                 rc = agent->getXferStatus(slot.req);
             } while (rc == NIXL_IN_PROG);
             if (rc != NIXL_SUCCESS) {
-                cleanupSlots(agent, backend_engine, banks);
+                cleanupSlots(agent, backend_engine, banks, terminate_ptr);
                 return -1;
             }
             thread_stats.transfer_duration.add(nixlTime::getUs() - slot.post_ts);
             slot.in_flight = false;
         }
-        cleanupSlots(agent, backend_engine, banks);
+        cleanupSlots(agent, backend_engine, banks, terminate_ptr);
         return 0;
     }
     const int depth = std::min(descriptor_depth, num_iter);
@@ -2473,7 +2480,7 @@ execTransferLoop(nixlAgent *agent,
 
     for (int s = 0; s < depth; s++) {
         if (terminate_ptr && terminate_ptr->load()) [[unlikely]] {
-            cleanupSlots(agent, backend_engine, slots);
+            cleanupSlots(agent, backend_engine, slots, terminate_ptr);
             return -1;
         }
         nixl_status_t rc =
@@ -2481,14 +2488,14 @@ execTransferLoop(nixlAgent *agent,
         if (rc != NIXL_SUCCESS) [[unlikely]] {
             std::cerr << "prepareSlot failed for slot " << s << ": "
                       << nixlEnumStrings::statusStr(rc) << std::endl;
-            cleanupSlots(agent, backend_engine, slots);
+            cleanupSlots(agent, backend_engine, slots, terminate_ptr);
             return -1;
         }
         rc = postSlot(agent, thread_stats, slots[s]);
         if (rc != NIXL_SUCCESS) [[unlikely]] {
             std::cerr << "postSlot failed for slot " << s << ": " << nixlEnumStrings::statusStr(rc)
                       << std::endl;
-            cleanupSlots(agent, backend_engine, slots);
+            cleanupSlots(agent, backend_engine, slots, terminate_ptr);
             return -1;
         }
         issued++;
@@ -2496,7 +2503,7 @@ execTransferLoop(nixlAgent *agent,
 
     while (completed < num_iter) {
         if (terminate_ptr && terminate_ptr->load()) [[unlikely]] {
-            cleanupSlots(agent, backend_engine, slots);
+            cleanupSlots(agent, backend_engine, slots, terminate_ptr);
             return -1;
         }
         for (int s = 0; s < depth; s++) {
@@ -2512,7 +2519,7 @@ execTransferLoop(nixlAgent *agent,
             if (rc != NIXL_SUCCESS) [[unlikely]] {
                 std::cerr << "Transfer failed on slot " << s << ": "
                           << nixlEnumStrings::statusStr(rc) << std::endl;
-                cleanupSlots(agent, backend_engine, slots);
+                cleanupSlots(agent, backend_engine, slots, terminate_ptr);
                 return -1;
             }
 
@@ -2525,7 +2532,7 @@ execTransferLoop(nixlAgent *agent,
             }
 
             if (terminate_ptr && terminate_ptr->load()) [[unlikely]] {
-                cleanupSlots(agent, backend_engine, slots);
+                cleanupSlots(agent, backend_engine, slots, terminate_ptr);
                 return -1;
             }
 
@@ -2534,14 +2541,14 @@ execTransferLoop(nixlAgent *agent,
                 if (rc != NIXL_SUCCESS) [[unlikely]] {
                     std::cerr << "recycleSlot failed for slot " << s << ": "
                               << nixlEnumStrings::statusStr(rc) << std::endl;
-                    cleanupSlots(agent, backend_engine, slots);
+                    cleanupSlots(agent, backend_engine, slots, terminate_ptr);
                     return -1;
                 }
                 rc = prepareSlot(agent, backend_engine, op, target, params, thread_stats, slots[s]);
                 if (rc != NIXL_SUCCESS) [[unlikely]] {
                     std::cerr << "prepareSlot failed on resubmit for slot " << s << ": "
                               << nixlEnumStrings::statusStr(rc) << std::endl;
-                    cleanupSlots(agent, backend_engine, slots);
+                    cleanupSlots(agent, backend_engine, slots, terminate_ptr);
                     return -1;
                 }
             }
@@ -2550,14 +2557,14 @@ execTransferLoop(nixlAgent *agent,
             if (rc != NIXL_SUCCESS) [[unlikely]] {
                 std::cerr << "postSlot failed on resubmit for slot " << s << ": "
                           << nixlEnumStrings::statusStr(rc) << std::endl;
-                cleanupSlots(agent, backend_engine, slots);
+                cleanupSlots(agent, backend_engine, slots, terminate_ptr);
                 return -1;
             }
             issued++;
         }
     }
 
-    cleanupSlots(agent, backend_engine, slots);
+    cleanupSlots(agent, backend_engine, slots, terminate_ptr);
     return 0;
 }
 

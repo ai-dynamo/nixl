@@ -33,6 +33,7 @@ struct nixlBackendH {
 struct nixlXferReqH {
     int owner;
     int polls = 2;
+    bool cancelled = false;
 };
 
 struct nixlDlistH {
@@ -125,6 +126,12 @@ struct nixlAgent {
         completedRequest(request);
 #endif
         return NIXL_SUCCESS;
+    }
+
+    void
+    cancelXferReq(nixlXferReqH &request) {
+        mockCheck(request.owner == id && request.polls == 2 && !request.cancelled);
+        request.cancelled = true;
     }
 
     int

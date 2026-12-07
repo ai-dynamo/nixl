@@ -84,6 +84,29 @@ main() {
         check(releaseMemosHandles(agent, request, local, remote));
         check(!request && !local && !remote);
     }
+    {
+        MemosWorkerContext context("cancel-active-slots", 0);
+        check(context.initialize({}) == NIXL_SUCCESS);
+        auto &agent = *context.agent();
+
+        struct Slot {
+            nixlXferReqH *req;
+            bool in_flight;
+        };
+
+        Slot slots[] = {{new nixlXferReqH{agent.id}, true},
+                        {new nixlXferReqH{agent.id, -1}, false},
+                        {new nixlXferReqH{agent.id}, true},
+                        {nullptr, false}};
+        cancelActiveMemosSlots(agent, slots);
+        check(slots[0].req->cancelled && slots[2].req->cancelled);
+        check(!slots[1].req->cancelled);
+        for (auto &slot : slots) {
+            nixlDlistH *local = nullptr, *remote = nullptr;
+            check(releaseMemosHandles(agent, slot.req, local, remote));
+            check(!slot.req);
+        }
+    }
     // Backend ownership alone cannot identify a registration: retain copied
     // descriptor values per agent and reject cross-agent/duplicate deregistration.
     for (bool reverse : {false, true}) {
