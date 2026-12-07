@@ -37,8 +37,8 @@ enum class nixl_backend_capability_t : uint64_t {
     NOTIF = 1ULL << 2, // Transfer notifications, getNotifs() and genNotif()
     TRACE_CONTEXT = 1ULL << 3, // Carries the trace context to the peer, in-tree plugins only
     XFER_CANCEL = 1ULL << 4, // Implements cancelXfer()
-    STRIDED_WRITE = 1ULL << 5, // Accepts strided meta descriptors on WRITE
-    STRIDED_READ = 1ULL << 6, // Accepts strided meta descriptors on READ
+    STRIDED_LOCAL_WRITE = 1ULL << 5, // Accepts strided local meta descriptors on WRITE
+    STRIDED_REMOTE_READ = 1ULL << 6, // Accepts strided remote meta descriptors on READ
 };
 
 [[nodiscard]] constexpr nixl_backend_capability_t
@@ -63,10 +63,10 @@ backendCapabilityStr(const nixl_backend_capability_t cap) noexcept {
         return "TRACE_CONTEXT";
     case nixl_backend_capability_t::XFER_CANCEL:
         return "XFER_CANCEL";
-    case nixl_backend_capability_t::STRIDED_WRITE:
-        return "STRIDED_WRITE";
-    case nixl_backend_capability_t::STRIDED_READ:
-        return "STRIDED_READ";
+    case nixl_backend_capability_t::STRIDED_LOCAL_WRITE:
+        return "STRIDED_LOCAL_WRITE";
+    case nixl_backend_capability_t::STRIDED_REMOTE_READ:
+        return "STRIDED_REMOTE_READ";
     }
     return "UNKNOWN";
 }
