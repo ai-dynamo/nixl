@@ -40,11 +40,15 @@ echo "Dev wheel set dev/${WHEEL_BUILD}: nixl ${VERSION} @ ${COMMIT}"
 # generate-compliance.sh's output path is deterministic from WHEEL_BUILD, so
 # this is derived rather than read from a file it wrote: the matrix runner
 # doesn't guarantee a workspace file from one step is visible to the next.
-# Best-effort (a failure in that step is only logged, not fatal) - HEAD-check
-# so an empty/missing zip doesn't get passed down as a broken URL.
+# Best-effort (a failure in that step is only logged, not fatal) - existence
+# check so a missing zip doesn't get passed down as a broken URL. A plain GET
+# (discarding the body), not --head: verified against a real run that HEAD
+# unreliably fails here even when the object was just published seconds
+# earlier, while GET (same as every other Artifactory fetch in this script)
+# does not.
 COMPLIANCE_CANDIDATE="${FOLDER_URL}/compliance-${WHEEL_BUILD}.zip"
 COMPLIANCE_URL=""
-curl -fsSL --head -u "${ARTIFACTORY_USER}:${ARTIFACTORY_TOKEN}" "${COMPLIANCE_CANDIDATE}" >/dev/null 2>&1 \
+curl -fsSL -u "${ARTIFACTORY_USER}:${ARTIFACTORY_TOKEN}" "${COMPLIANCE_CANDIDATE}" -o /dev/null 2>&1 \
   && COMPLIANCE_URL="${COMPLIANCE_CANDIDATE}"
 
 # One attempt, no retry: a POST whose response is lost may still have
