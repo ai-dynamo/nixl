@@ -337,10 +337,10 @@ impl Shared {
     }
 
     fn current(
-        state: &State,
+        state: &mut State,
         peer: PeerId,
         session: RpcSessionId,
-    ) -> Result<&Connection, RpcError> {
+    ) -> Result<&mut Connection, RpcError> {
         if state.closed {
             return Err(RpcError::Stopped);
         }
@@ -357,7 +357,7 @@ impl Shared {
         }
         let connection = state
             .connections
-            .get(&session)
+            .get_mut(&session)
             .ok_or(RpcError::NotConnected)?;
         if connection.disconnect_reason.is_some() {
             return Err(RpcError::NotConnected);
@@ -366,10 +366,10 @@ impl Shared {
     }
 
     fn current_session<'a>(
-        state: &'a State,
+        state: &'a mut State,
         peer: PeerId,
         session: &Arc<Session>,
-    ) -> Result<&'a Connection, RpcError> {
+    ) -> Result<&'a mut Connection, RpcError> {
         let connection = Self::current(state, peer, session.id)?;
         if !Arc::ptr_eq(&connection.session, session) {
             return Err(RpcError::StaleSession {
@@ -381,7 +381,7 @@ impl Shared {
     }
 
     pub fn is_current(&self, peer: PeerId, session: &Arc<Session>) -> bool {
-        Self::current_session(&self.lock(), peer, session).is_ok()
+        Self::current_session(&mut self.lock(), peer, session).is_ok()
     }
 
     pub fn reserve_credits(
@@ -390,8 +390,8 @@ impl Shared {
         session: RpcSessionId,
         count: usize,
     ) -> Result<Vec<RequestCredit>, RpcError> {
-        let state = self.lock();
-        let connection = Self::current(&state, peer, session)?;
+        let mut state = self.lock();
+        let connection = Self::current(&mut state, peer, session)?;
         let Some(credits) = self
             .credits
             .reserve_with(peer.get(), count, |permit| RequestCredit {
@@ -421,62 +421,53 @@ impl Shared {
         credit: RequestCredit,
         payload: wire::message::Payload,
     ) -> Result<RequestSeq, SubmitError> {
+        let reject = |error, credit: RequestCredit| {
+            tracing::error!(peer_id = credit.peer_id.get(), rpc_session = credit.session.id.get(), %error,
+                "outgoing request rejected");
+            SubmitError { error, credit }
+        };
+        if !credit.permit.belongs_to(&self.credits) {
+            return Err(reject(RpcError::InvalidCredit, credit));
+        }
         let mut state = self.lock();
-        let result = (|| {
-            if !credit.permit.belongs_to(&self.credits) {
-                return Err(RpcError::InvalidCredit);
-            }
-            let connection = Self::current_session(&state, credit.peer_id, &credit.session)?;
-            let maximum = connection.limits.max_send_frame_bytes;
-            // A credit guarantees room alongside replies within the peer's window.
-            if connection.outgoing.len() >= self.outgoing_queue_capacity {
-                tracing::error!(
-                    peer_id = credit.peer_id.get(),
-                    rpc_session = credit.session.id.get(),
-                    outgoing = connection.outgoing.len(),
-                    outgoing_capacity = self.outgoing_queue_capacity,
-                    "outgoing queue overflowed despite a reserved credit; closing connection"
-                );
-                let connection = state
-                    .connections
-                    .get_mut(&credit.session.id)
-                    .expect("validated connection");
-                connection.disconnect_reason = Some(DisconnectReason::OutgoingOverflow);
-                connection.wake.notify_one();
-                return Err(RpcError::NotConnected);
-            }
-            let connection = state
-                .connections
-                .get_mut(&credit.session.id)
-                .expect("validated connection");
-            let sequence = connection.next_sequence;
-            connection.next_sequence = sequence.wrapping_add(1);
-            let message = wire::Message {
-                session_id: credit.session.id.get(),
-                sequence,
-                payload: Some(payload),
-            };
-            let payload_bytes = Self::check_size(&message, maximum)?;
-            Ok((sequence, message, payload_bytes))
-        })();
-        let (sequence, message, payload_bytes) = match result {
-            Ok(accepted) => accepted,
+        let connection = match Self::current_session(&mut state, credit.peer_id, &credit.session) {
+            Ok(connection) => connection,
+            Err(error) => return Err(SubmitError { error, credit }),
+        };
+        // A credit guarantees room alongside replies within the peer's window.
+        let outgoing = connection.outgoing.len();
+        if outgoing >= self.outgoing_queue_capacity {
+            connection.disconnect_reason = Some(DisconnectReason::OutgoingOverflow);
+            let wake = connection.wake.clone();
+            drop(state);
+            tracing::error!(
+                peer_id = credit.peer_id.get(),
+                rpc_session = credit.session.id.get(),
+                outgoing,
+                outgoing_capacity = self.outgoing_queue_capacity,
+                "outgoing queue overflowed despite a reserved credit; closing connection"
+            );
+            wake.notify_one();
+            return Err(SubmitError {
+                error: RpcError::NotConnected,
+                credit,
+            });
+        }
+        let sequence = connection.next_sequence;
+        connection.next_sequence = sequence.wrapping_add(1);
+        let message = wire::Message {
+            session_id: credit.session.id.get(),
+            sequence,
+            payload: Some(payload),
+        };
+        let maximum = connection.limits.max_send_frame_bytes;
+        let payload_bytes = match Self::check_size(&message, maximum) {
+            Ok(bytes) => bytes,
             Err(error) => {
                 drop(state);
-                if !matches!(
-                    error,
-                    RpcError::StaleSession { .. } | RpcError::NotConnected | RpcError::Stopped
-                ) {
-                    tracing::error!(peer_id = credit.peer_id.get(), rpc_session = credit.session.id.get(), %error,
-                        "outgoing request rejected");
-                }
-                return Err(SubmitError { error, credit });
+                return Err(reject(error, credit));
             }
         };
-        let connection = state
-            .connections
-            .get_mut(&credit.session.id)
-            .expect("validated connection");
         connection.queued_requests += 1;
         connection.outgoing.push_back(OutgoingMessage {
             message,
@@ -505,7 +496,7 @@ impl Shared {
         payload: wire::message::Payload,
     ) -> Result<(), RpcError> {
         let mut state = self.lock();
-        let connection = Self::current_session(&state, id.peer_id(), session)?;
+        let connection = Self::current_session(&mut state, id.peer_id(), session)?;
         if !kind.accepts_response(&payload) {
             return Err(RpcError::UnexpectedResponse { expected: kind });
         }
@@ -516,10 +507,6 @@ impl Shared {
         };
         let payload_bytes = Self::check_size(&message, connection.limits.max_send_frame_bytes)?;
         if connection.outgoing.len() >= self.outgoing_queue_capacity {
-            let connection = state
-                .connections
-                .get_mut(&id.session_id())
-                .expect("validated connection");
             connection.disconnect_reason = Some(DisconnectReason::OutgoingOverflow);
             let wake = connection.wake.clone();
             drop(state);
@@ -532,10 +519,6 @@ impl Shared {
             wake.notify_one();
             return Err(RpcError::NotConnected);
         }
-        let connection = state
-            .connections
-            .get_mut(&id.session_id())
-            .expect("validated connection");
         connection.outgoing.push_back(OutgoingMessage {
             message,
             credit: None,
@@ -550,11 +533,7 @@ impl Shared {
     /// Business logic can close one binding without affecting a replacement session.
     pub fn disconnect_peer(&self, peer: PeerId, session: RpcSessionId) -> Result<(), RpcError> {
         let mut state = self.lock();
-        Self::current(&state, peer, session)?;
-        let connection = state
-            .connections
-            .get_mut(&session)
-            .expect("validated connection");
+        let connection = Self::current(&mut state, peer, session)?;
         connection.disconnect_reason = Some(DisconnectReason::Business);
         let wake = connection.wake.clone();
         drop(state);
