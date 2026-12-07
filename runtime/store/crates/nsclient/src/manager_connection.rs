@@ -89,6 +89,7 @@ struct State {
 struct Shared {
     rpc: RpcClient,
     limits: IdentifierLimits,
+    operation_frame_bounds: OperationFrameBounds,
     max_frame_bytes: usize,
     state: Mutex<State>,
     ready: Condvar,
@@ -265,6 +266,127 @@ impl Shared {
     }
 }
 
+#[derive(Debug)]
+struct OperationFrameBounds {
+    put: usize,
+    get: usize,
+    get_follow_up: usize,
+    clear: usize,
+    size_query: usize,
+}
+
+impl OperationFrameBounds {
+    fn new(limits: IdentifierLimits) -> Self {
+        // In a 32-bit RPC frame, each of the two identifier fields needs at
+        // most five bytes for its tag and five for its length. The existing
+        // ObjectId and request payload length prefixes can each grow from one
+        // byte to at most five.
+        // See cached_operation_frame_bounds_cover_exact_sizes.
+        const MAX_IDENTIFIER_OVERHEAD: usize = 2 * (5 + 5) + 2 * (5 - 1);
+        let identifier_bytes = limits
+            .maximum_key_length()
+            .saturating_add(limits.maximum_namespace_length())
+            .saturating_add(MAX_IDENTIFIER_OVERHEAD);
+        let get_follow_up = get_follow_up_frame_size();
+        // A saturated bound exceeds any negotiated limit, which must also
+        // leave room for the four-byte TCP frame header.
+        let bound = |kind| {
+            operation_frame_size(wire::ObjectId::default(), kind, get_follow_up)
+                .saturating_add(identifier_bytes)
+        };
+        Self {
+            put: bound(CompletionKind::Upsert),
+            get: bound(CompletionKind::Get),
+            get_follow_up,
+            clear: bound(CompletionKind::Clear),
+            size_query: bound(CompletionKind::SizeQuery),
+        }
+    }
+
+    fn for_kind(&self, kind: CompletionKind) -> usize {
+        match kind {
+            CompletionKind::Put | CompletionKind::Upsert => self.put,
+            CompletionKind::Get => self.get,
+            CompletionKind::Clear => self.clear,
+            CompletionKind::SizeQuery => self.size_query,
+        }
+    }
+}
+
+fn full_width_frame_size(payload: wire::message::Payload) -> usize {
+    wire::Message {
+        session_id: u64::MAX,
+        sequence: u64::MAX,
+        payload: Some(payload),
+    }
+    .encoded_len()
+}
+
+fn get_follow_up_frame_size() -> usize {
+    use wire::message::Payload as P;
+    let metadata = full_width_frame_size(P::StableMetadataQueryRequest(
+        wire::StableMetadataQueryRequest {
+            peer_id: u64::MAX,
+            segment_id: Some(wire::SegmentId {
+                id: u64::MAX,
+                allocation_authority: wire::AllocationAuthority::Manager as i32,
+            }),
+        },
+    ));
+    let completion = full_width_frame_size(P::Completion(wire::CompletionNotif {
+        completions: vec![wire::CompletionRecord {
+            peer_id: u64::MAX,
+            acquire_seq_num: u64::MAX,
+        }],
+    }));
+    metadata.max(completion)
+}
+
+fn operation_frame_size(
+    object_id: wire::ObjectId,
+    kind: CompletionKind,
+    get_follow_up: usize,
+) -> usize {
+    use wire::message::Payload as P;
+    // This bounds the largest request of the kind's current Global flow,
+    // with every number at full width to allow for sequence growth.
+    // TODO: Extend this bound to a full-width StartPut with a Local
+    // proposal (and any piggybacked report) before NSClient sends one.
+    let object_id = Some(object_id);
+    match kind {
+        // An Update Commit with two full slot references. A PUT's other
+        // requests are smaller.
+        CompletionKind::Put | CompletionKind::Upsert => {
+            let slot = wire::SlotRef {
+                peer_id: u64::MAX,
+                slot_index: u64::MAX,
+                pool_epoch: u64::MAX,
+                slot_generation: u64::MAX,
+            };
+            full_width_frame_size(P::CommitRequest(wire::CommitRequest {
+                object_id,
+                slot_ref: Some(slot),
+                mutation_request_seq: u64::MAX,
+                base_version: Some(slot),
+            }))
+        }
+        CompletionKind::Get => {
+            let start = full_width_frame_size(P::StartGetRequest(wire::StartGetRequest {
+                object_id,
+                acquire_seq_num: u64::MAX,
+                destination_capacity: u64::MAX,
+            }));
+            start.max(get_follow_up)
+        }
+        CompletionKind::Clear => {
+            full_width_frame_size(P::ClearRequest(wire::ClearRequest { object_id }))
+        }
+        CompletionKind::SizeQuery => {
+            full_width_frame_size(P::SizeQueryRequest(wire::SizeQueryRequest { object_id }))
+        }
+    }
+}
+
 /// Owns the unused part of one operation's reservation. Pending exchanges hold
 /// weak references, so dropping the business owner releases unused credits at
 /// once; submitted requests keep their own credit until response or shutdown.
@@ -285,72 +407,24 @@ impl ManagerReservation for Reservation {
         object: &ObjectId,
         kind: CompletionKind,
     ) -> Result<(), EnqueueError> {
-        use wire::message::Payload as P;
         let maximum = {
             let state = self.shared.lock();
             Shared::check(&state, self.session)?;
             state.max_send_frame_bytes
         };
-        // This bounds the largest request of the kind's current Global flow,
-        // with every number at full width to allow for sequence growth.
-        // TODO: Extend this bound to a full-width StartPut with a Local
-        // proposal (and any piggybacked report) before NSClient sends one.
-        let object_id = Some(convert::object_id_to_wire(object));
-        let size = |payload| {
-            wire::Message {
-                session_id: u64::MAX,
-                sequence: u64::MAX,
-                payload: Some(payload),
-            }
-            .encoded_len()
-        };
-        let size = match kind {
-            // An Update Commit with two full slot references. A PUT's other
-            // requests are smaller.
-            CompletionKind::Put | CompletionKind::Upsert => {
-                let slot = wire::SlotRef {
-                    peer_id: u64::MAX,
-                    slot_index: u64::MAX,
-                    pool_epoch: u64::MAX,
-                    slot_generation: u64::MAX,
-                };
-                size(P::CommitRequest(wire::CommitRequest {
-                    object_id,
-                    slot_ref: Some(slot),
-                    mutation_request_seq: u64::MAX,
-                    base_version: Some(slot),
-                }))
-            }
-            // With a short key, the metadata query or the completion can be
-            // larger than StartGet.
-            CompletionKind::Get => {
-                let start = size(P::StartGetRequest(wire::StartGetRequest {
-                    object_id,
-                    acquire_seq_num: u64::MAX,
-                    destination_capacity: u64::MAX,
-                }));
-                let metadata = size(P::StableMetadataQueryRequest(
-                    wire::StableMetadataQueryRequest {
-                        peer_id: u64::MAX,
-                        segment_id: Some(wire::SegmentId {
-                            id: u64::MAX,
-                            allocation_authority: wire::AllocationAuthority::Manager as i32,
-                        }),
-                    },
-                ));
-                let completion = size(P::Completion(wire::CompletionNotif {
-                    completions: vec![wire::CompletionRecord {
-                        peer_id: u64::MAX,
-                        acquire_seq_num: u64::MAX,
-                    }],
-                }));
-                start.max(metadata).max(completion)
-            }
-            CompletionKind::Clear => size(P::ClearRequest(wire::ClearRequest { object_id })),
-            CompletionKind::SizeQuery => {
-                size(P::SizeQueryRequest(wire::SizeQueryRequest { object_id }))
-            }
-        };
+        let limits = self.shared.limits;
+        let bounds = &self.shared.operation_frame_bounds;
+        if bounds.for_kind(kind) <= maximum
+            && object.key().as_bytes().len() <= limits.maximum_key_length()
+            && object.namespace().as_bytes().len() <= limits.maximum_namespace_length()
+        {
+            return Ok(());
+        }
+        let size = operation_frame_size(
+            convert::object_id_to_wire(object),
+            kind,
+            bounds.get_follow_up,
+        );
         if size > maximum {
             return Err(EnqueueError::MessageTooLarge { size, maximum });
         }
@@ -483,6 +557,7 @@ impl ManagerConnection {
         let shared = Arc::new(Shared {
             rpc: rpc.client(),
             limits,
+            operation_frame_bounds: OperationFrameBounds::new(limits),
             max_frame_bytes,
             state: Mutex::new(State::default()),
             ready: Condvar::new(),
@@ -842,4 +917,42 @@ fn decode_response(
             });
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CompletionKind, IdentifierLimits, OperationFrameBounds, operation_frame_size, wire,
+    };
+
+    #[test]
+    fn cached_operation_frame_bounds_cover_exact_sizes() {
+        let lengths = [0, 1, 126, 127, 128, 129, 16_382, 16_383, 16_384, 16_385];
+        let kinds = [
+            CompletionKind::Put,
+            CompletionKind::Upsert,
+            CompletionKind::Get,
+            CompletionKind::Clear,
+            CompletionKind::SizeQuery,
+        ];
+        for key_len in lengths {
+            for namespace_len in lengths {
+                let bounds =
+                    OperationFrameBounds::new(IdentifierLimits::new(key_len, namespace_len));
+                let object_id = wire::ObjectId {
+                    key: vec![0; key_len],
+                    namespace: vec![0; namespace_len],
+                };
+                for kind in kinds {
+                    let exact = operation_frame_size(object_id.clone(), kind, bounds.get_follow_up);
+                    let bound = bounds.for_kind(kind);
+                    assert!(
+                        exact <= bound,
+                        "{kind:?} with key length {key_len} and namespace length {namespace_len}: \
+                         exact size {exact} exceeds cached bound {bound}"
+                    );
+                }
+            }
+        }
+    }
 }

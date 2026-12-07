@@ -11,7 +11,8 @@ use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
 use common::{
-    Manager, TEST_TIMEOUT, expect_closed, queue_result, receive, registered, registration, send,
+    Manager, TEST_TIMEOUT, expect_closed, queue_result, receive, registered,
+    registered_with_limits, registration, send,
 };
 use nixl_store_nsclient::manager_connection::{ManagerConnection, ManagerConnectionError};
 use nixl_store_nsclient::orchestration::{
@@ -20,12 +21,13 @@ use nixl_store_nsclient::orchestration::{
 };
 use nixl_store_types::api::{IdentifierLimits, Key, Namespace};
 use nixl_store_types::internal::{
-    AbortPutResponse, AcquireSeqNum, AllocationAuthority, ObjectId, PeerId, Placement, PoolEpoch,
-    RequestSeq, RpcSessionId, SegmentId, SlotBufferRef, SlotGeneration, SlotId, SlotIndex, SlotRef,
-    StartGetRequest, StartGetResponse, StartPutError, StartPutRequest, StartPutResponse,
-    WriteFailed, WriteFailureReason,
+    AbortPutResponse, AcquireSeqNum, AllocationAuthority, CompletionKind, ObjectId, PeerId,
+    Placement, PoolEpoch, RequestSeq, RpcSessionId, SegmentId, SlotBufferRef, SlotGeneration,
+    SlotId, SlotIndex, SlotRef, StartGetRequest, StartGetResponse, StartPutError, StartPutRequest,
+    StartPutResponse, WriteFailed, WriteFailureReason,
 };
 use nixl_store_types::manager_rpc::{self as convert, wire};
+use prost::Message as _;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 const LIMITS: IdentifierLimits = IdentifierLimits::new(4096, 1024);
@@ -44,13 +46,29 @@ impl Fixture {
         Self::with_shards(capacity, NonZeroUsize::MIN)
     }
 
+    fn with_frame_limit(capacity: usize, limits: IdentifierLimits, max_frame_bytes: u32) -> Self {
+        Self::with_options(capacity, limits, max_frame_bytes, NonZeroUsize::MIN)
+    }
+
     fn with_shards(capacity: usize, shard_count: NonZeroUsize) -> Self {
+        Self::with_options(capacity, LIMITS, 4 * 1024 * 1024, shard_count)
+    }
+
+    fn with_options(
+        capacity: usize,
+        limits: IdentifierLimits,
+        max_frame_bytes: u32,
+        shard_count: NonZeroUsize,
+    ) -> Self {
         let peer = Manager::new();
         let mut config = peer.config();
         config.incoming_response_queue_capacity = capacity;
-        let connection = ManagerConnection::start(config, registration(), LIMITS).unwrap();
+        let connection = ManagerConnection::start(config, registration(), limits).unwrap();
         let mut stream = peer.accept_registration();
-        send(&mut stream, &registered(11, SESSION.get()));
+        send(
+            &mut stream,
+            &registered_with_limits(11, SESSION.get(), 256, max_frame_bytes),
+        );
         let binding = connection.wait_registered().unwrap();
         assert_eq!(binding.peer_id, PeerId::new(11));
         assert_eq!(binding.session_id, SESSION);
@@ -143,6 +161,116 @@ fn wait_credit(port: &dyn ManagerPort) -> Arc<dyn ManagerReservation> {
         Err(EnqueueError::QueueFull) => Err(TryRecvError::Empty),
         other => panic!("unexpected reservation: {other:?}"),
     })
+}
+
+fn size_query_frame_size(object: &ObjectId) -> usize {
+    wire::Message {
+        session_id: u64::MAX,
+        sequence: u64::MAX,
+        payload: Some(wire::message::Payload::SizeQueryRequest(
+            wire::SizeQueryRequest {
+                object_id: Some(convert::object_id_to_wire(object)),
+            },
+        )),
+    }
+    .encoded_len()
+}
+
+#[test]
+fn operation_preflight_respects_the_exact_frame_limit_per_kind() {
+    // Use maximum-length identifiers on either side of a Protobuf varint boundary.
+    let limits = IdentifierLimits::new(127, 128);
+    let object = ObjectId::new(
+        Namespace::try_new(&[b'n'; 128], limits).unwrap(),
+        Key::try_new(&[b'k'; 127], limits).unwrap(),
+    );
+    let size = size_query_frame_size(&object);
+    let one_byte_under = size - 1;
+    for (maximum, expected) in [
+        (size, Ok(())),
+        (
+            one_byte_under,
+            Err(EnqueueError::MessageTooLarge {
+                size,
+                maximum: one_byte_under,
+            }),
+        ),
+    ] {
+        let fixture = Fixture::with_frame_limit(2, limits, u32::try_from(maximum).unwrap());
+        let reservation = fixture
+            .connection
+            .client()
+            .reserve_credits(SESSION, 2)
+            .unwrap();
+        assert_eq!(
+            reservation.validate_operation(&object, CompletionKind::SizeQuery),
+            expected,
+            "frame limit {maximum}",
+        );
+        assert!(matches!(
+            reservation.validate_operation(&object, CompletionKind::Put),
+            Err(EnqueueError::MessageTooLarge { size: put_size, maximum: limit })
+                if limit == maximum && put_size > size
+        ));
+    }
+}
+
+#[test]
+fn operation_preflight_sizes_identifiers_outside_the_cached_bound() {
+    const MAX_FRAME_BYTES: u32 = 256;
+    let fixture = Fixture::with_frame_limit(1, IdentifierLimits::new(32, 16), MAX_FRAME_BYTES);
+    let reservation = fixture
+        .connection
+        .client()
+        .reserve_credits(SESSION, 1)
+        .unwrap();
+    // Callers can construct identifiers using different limits from the adapter.
+    for (key_len, namespace_len) in [(32, 16), (33, 17), (240, 1), (1, 240)] {
+        let object = ObjectId::new(
+            Namespace::try_new(&vec![b'n'; namespace_len], LIMITS).unwrap(),
+            Key::try_new(&vec![b'k'; key_len], LIMITS).unwrap(),
+        );
+        let size = size_query_frame_size(&object);
+        let maximum = MAX_FRAME_BYTES as usize;
+        let expected = if size <= maximum {
+            Ok(())
+        } else {
+            Err(EnqueueError::MessageTooLarge { size, maximum })
+        };
+        assert_eq!(
+            reservation.validate_operation(&object, CompletionKind::SizeQuery),
+            expected,
+            "key length {key_len}, namespace length {namespace_len}",
+        );
+    }
+}
+
+#[test]
+fn operation_preflight_uses_exact_sizing_with_large_configured_identifier_limits() {
+    const MAX_FRAME_BYTES: u32 = 256;
+    let limits = IdentifierLimits::new(usize::MAX, usize::MAX);
+    let fixture = Fixture::with_frame_limit(1, limits, MAX_FRAME_BYTES);
+    let reservation = fixture
+        .connection
+        .client()
+        .reserve_credits(SESSION, 1)
+        .unwrap();
+    assert_eq!(
+        reservation.validate_operation(&object(), CompletionKind::Get),
+        Ok(())
+    );
+
+    let maximum = MAX_FRAME_BYTES as usize;
+    let large_object = ObjectId::new(
+        Namespace::try_new(b"adapter", LIMITS).unwrap(),
+        Key::try_new(&[b'k'; MAX_FRAME_BYTES as usize], LIMITS).unwrap(),
+    );
+    let size = size_query_frame_size(&large_object);
+    assert!(size > maximum);
+    assert_eq!(
+        reservation.validate_operation(&large_object, CompletionKind::SizeQuery),
+        Err(EnqueueError::MessageTooLarge { size, maximum }),
+    );
 }
 
 #[test]
