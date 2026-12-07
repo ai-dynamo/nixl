@@ -16,12 +16,80 @@
 ARG BASE_IMAGE="nvcr.io/nvidia/cuda-dl-base"
 ARG BASE_IMAGE_TAG="26.08-cuda13.4-devel-ubuntu24.04"
 ARG OS
+ARG APT_MIRROR=""
+# 3FS revision to build the client library from.
+ARG HF3FS_REF="22fca04564c7cc230fd8b9523b8b92864e1dad47"
+# libcuobjclient dev image used by the cuobj_dev stage below.
+ARG CUOBJ_DEV_IMAGE="nvcr.io/nvidia/cuda-dl-base:26.08-cuda13.4-inference-devel-ubuntu24.04"
+
+# Builder stage: build the 3FS client library (libhf3fs_api_shared.so + hf3fs_usrbio.h)
+# from source. The artifacts are copied into the final stage so the HF3FS plugin
+# gets compiled and link-checked by CI. The heavy build deps (boost, clang-14,
+# folly transitive prereqs) stay confined to this stage.
+FROM ${BASE_IMAGE}:${BASE_IMAGE_TAG} AS hf3fs-builder
+ARG HF3FS_REF
+ARG APT_MIRROR
+
+# Apply the same optional Ubuntu mirror used by the final build stage before
+# installing the 3FS build dependencies.
+RUN if [ -n "$APT_MIRROR" ]; then \
+        . /etc/os-release && \
+        printf '%s\n' \
+            'Types: deb' \
+            "URIs: $APT_MIRROR" \
+            "Suites: $VERSION_CODENAME $VERSION_CODENAME-updates $VERSION_CODENAME-backports $VERSION_CODENAME-security" \
+            'Components: main restricted universe multiverse' \
+            'Trusted: yes' > /etc/apt/sources.list.d/ubuntu.sources && \
+        grep -rlE 'archive\.ubuntu\.com|security\.ubuntu\.com|ports\.ubuntu\.com' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null | xargs -r rm -f; \
+    fi
+
+RUN apt-get update -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      git ca-certificates build-essential cmake ninja-build pkg-config \
+      gcc-12 g++-12 libstdc++-12-dev \
+      clang-14 clang-format-14 clang-tidy-14 lld-14 libclang-rt-14-dev \
+      libuv1-dev liblz4-dev liblzma-dev libdouble-conversion-dev \
+      libdwarf-dev libunwind-dev libaio-dev \
+      libgflags-dev libgoogle-glog-dev libgtest-dev libgmock-dev \
+      libgoogle-perftools-dev google-perftools \
+      libssl-dev libboost-all-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+# cuda-dl-base ships libibverbs-dev as dpkg-installed but strips the
+# unversioned `libibverbs.so` dev symlink. 3FS's hf3fs_api_shared link
+# step (`-libverbs`) needs it, and apt --reinstall can't recreate it
+# (the installed 56.0-1 isn't in any configured repo). Recreate it by
+# hand so the hf3fs_api_shared link step succeeds.
+RUN ln -sf libibverbs.so.1 /usr/lib/$(dpkg-architecture -q DEB_HOST_MULTIARCH)/libibverbs.so
+
+# Ubuntu 24.04 ships gcc-13 as the default toolchain. clang-14 paired with
+# gcc-13's libstdc++ fails on folly's <chrono> users (consteval). Expose a
+# gcc-toolchain dir that only contains gcc-12 so clang-14 selects that one.
+RUN MULTIARCH=$(dpkg-architecture -q DEB_HOST_MULTIARCH) && \
+    mkdir -p /opt/gcc12-only/lib/gcc/${MULTIARCH} && \
+    ln -sfn /usr/lib/gcc/${MULTIARCH}/12 /opt/gcc12-only/lib/gcc/${MULTIARCH}/12
+
+WORKDIR /build
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone https://github.com/deepseek-ai/3FS.git && \
+    cd 3FS && \
+    git checkout ${HF3FS_REF} && \
+    git submodule update --init --recursive && \
+    ./patches/apply.sh
+
+RUN cd /build/3FS && \
+    cmake -S . -B build \
+      -DCMAKE_C_COMPILER=clang-14 -DCMAKE_CXX_COMPILER=clang++-14 \
+      -DCMAKE_C_FLAGS=--gcc-toolchain=/opt/gcc12-only \
+      -DCMAKE_CXX_FLAGS=--gcc-toolchain=/opt/gcc12-only \
+      -DCMAKE_EXE_LINKER_FLAGS=--gcc-toolchain=/opt/gcc12-only \
+      -DCMAKE_SHARED_LINKER_FLAGS=--gcc-toolchain=/opt/gcc12-only \
+      -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+      -DSHUFFLE_METHOD=stdshuffle && \
+    cmake --build build --target hf3fs_api_shared -j"$(nproc)"
 
 # libcuobjclient dev files: the cuda-dl-base devel images ship the runtime but
 # not libcuobjclient-dev, so the OBJ plugin silently loses cuObject RDMA
 # acceleration. Keep pinned to the same release as BASE_IMAGE_TAG.
-ARG CUOBJ_DEV_IMAGE="nvcr.io/nvidia/cuda-dl-base:26.08-cuda13.4-inference-devel-ubuntu24.04"
-
 FROM ${CUOBJ_DEV_IMAGE} AS cuobj_dev
 RUN set -e; \
     T="$(echo "$(readlink -f /usr/local/cuda)"/targets/*-linux)"; \
@@ -60,15 +128,12 @@ RUN set -e; \
 # Set default OS if not provided
 ARG OS=${OS:-ubuntu24}
 ARG ARCH="x86_64"
-# PyTorch publishes wheels for only some CUDA minors, and the base image's own
-# CUDA_VERSION (13.4) has no index. Deliberately not named CUDA_VERSION: the base
-# exports that as ENV, which wins over an ARG of the same name.
-ARG TORCH_CUDA_INDEX="cu130"
 ARG DEFAULT_PYTHON_VERSION="3.12"
 ARG UCX_REPO="https://github.com/openucx/ucx.git"
-ARG UCX_REF="v1.23.x"
+ARG UCX_REF="v1.24.x"
 ARG UCX_SONAME_SUFFIX=""
 ARG BUILD_NIXL_EP="true"
+ARG BUILD_NIXL_EP_RUNTIME="false"
 ARG RDMA_CORE_PREFIX="/usr"
 ARG UCX_PREFIX="/usr"
 ARG UCX_PLUGIN_DIR="$UCX_PREFIX/lib/ucx"
@@ -156,6 +221,22 @@ RUN ARCH_SUFFIX=$(if [ "${ARCH}" = "aarch64" ]; then echo "arm64"; else echo "am
 RUN DEBIAN_FRONTEND=noninteractive apt-get -y install \
     --reinstall libibverbs-dev rdma-core ibverbs-utils libibumad-dev \
     libnuma-dev librdmacm-dev ibverbs-providers
+
+# Runtime libraries needed by libhf3fs_api_shared.so (copied in below from the
+# hf3fs-builder stage). libnuma/libgflags/libssl/libz are already present via
+# the build-deps apt block above; the rest are HF3FS-specific.
+RUN DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    libboost-context1.83.0 libboost-filesystem1.83.0 libboost-program-options1.83.0 \
+    libboost-regex1.83.0 libboost-system1.83.0 libboost-thread1.83.0 libboost-atomic1.83.0 \
+    libdouble-conversion3 libgoogle-glog0v6t64 libevent-2.1-7t64 libdwarf1 libgoogle-perftools4t64
+
+# Install the HF3FS client artifacts at the paths NIXL's meson build expects.
+# This must happen before the meson setup step below so the HF3FS plugin is
+# detected. Skipping the install (e.g. if the builder stage is omitted) makes
+# meson silently disable the plugin via cc.find_library(required: false).
+COPY --from=hf3fs-builder /build/3FS/build/src/lib/api/libhf3fs_api_shared.so /usr/lib/
+COPY --from=hf3fs-builder /build/3FS/src/lib/api/hf3fs_usrbio.h /usr/include/hf3fs/hf3fs_usrbio.h
+RUN ldconfig
 
 WORKDIR /workspace
 
@@ -261,7 +342,7 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:$PATH \
-    RUST_VERSION=1.86.0 \
+    RUST_VERSION=1.95.0 \
     RUSTARCH=${ARCH}-unknown-linux-gnu
 
 # Download rustup-init and its checksum for the target architecture
@@ -281,7 +362,10 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig cd /usr/local/src &&
      cd ucx && \
      echo "=== Using UCX_REF=$UCX_REF ===" && \
      git checkout $UCX_REF && \
-     if [ "$BUILD_NIXL_EP" = "true" ]; then EXPERIMENTAL_API_PARAM="--enable-experimental-api"; else EXPERIMENTAL_API_PARAM=""; fi && \
+     EXPERIMENTAL_API_PARAM="" && \
+     if [ "$BUILD_NIXL_EP" = "true" ] || [ "$BUILD_NIXL_EP_RUNTIME" = "true" ]; then \
+         EXPERIMENTAL_API_PARAM="--enable-experimental-api"; \
+     fi && \
      ./autogen.sh && \
      if [ -n "$UCX_SONAME_SUFFIX" ]; then \
          if ./configure --help | grep -q -- "--with-soname-suffix"; then \
@@ -366,12 +450,20 @@ ENV UV_PYTHON=python${DEFAULT_PYTHON_VERSION}
 # Build tools into system Python (no venv).
 RUN mkdir -p $UV_CACHE_DIR && uv pip install --system --upgrade \
     meson meson-python pybind11 patchelf pyYAML click tabulate auditwheel tomlkit
-# Use system torch if present (>=2.7), else install it.
+# Use system torch if present (>=2.7), else install it from the cu134 index: torch
+# built with older CUDA makes the driver re-finalize its sm_100 kernels for sm_103
+# (GB300/B300) on first use in every process, costing seconds (pytorch/pytorch#202323).
+# cu134 has no Python 3.10 torch, so Python 3.10 uses cu130.
 RUN if TORCH_CHECK_ERR=$(/usr/bin/python${DEFAULT_PYTHON_VERSION} -c "import torch; v=torch.__version__.split('.')[:2]; assert (int(v[0]),int(v[1])) >= (2,7)" 2>&1); then \
         echo "Using PyTorch from system site-packages"; \
     else \
         echo "System torch check failed: ${TORCH_CHECK_ERR}" >&2; \
-        export UV_INDEX="https://download.pytorch.org/whl/${TORCH_CUDA_INDEX}" && \
+        if [ "${DEFAULT_PYTHON_VERSION}" = "3.10" ]; then \
+            torch_index=cu130; \
+        else \
+            torch_index=cu134; \
+        fi && \
+        export UV_INDEX="https://download.pytorch.org/whl/${torch_index}" && \
         uv pip install --system torch torchvision torchaudio; \
     fi
 # setuptools for PEP 639 license metadata
@@ -434,6 +526,17 @@ RUN if [ "$BUILD_INFINIA" = "true" ]; then \
         cp -a /workspace/nixl/infinia-libs/. /opt/ddn/red/; \
     fi
 
+# Optional SDK staged in the build context, with include/ and lib/ subdirectories.
+ARG WQS_SDK_DIR=""
+RUN if [ -n "$WQS_SDK_DIR" ]; then \
+        test -f "$WQS_SDK_DIR/include/shared_client.h" && \
+        test -f "$WQS_SDK_DIR/lib/libwqs_store.so" && \
+        mkdir -p /opt/wqs && \
+        cp -a "$WQS_SDK_DIR/include" "$WQS_SDK_DIR/lib" /opt/wqs/ && \
+        printf '%s\n' /opt/wqs/lib > /etc/ld.so.conf.d/wqs.conf && \
+        ldconfig; \
+    fi
+
 # Set PKG_CONFIG_PATH for NIXL EP dependencies (rdma-core, UCX, DOCA)
 ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib/$ARCH-linux-gnu/pkgconfig
 ENV PKG_CONFIG_PATH=$RDMA_CORE_PREFIX/lib/$ARCH-linux-gnu/pkgconfig:$UCX_PREFIX/lib/pkgconfig:$DOCA_PREFIX/lib/$ARCH-linux-gnu/pkgconfig:$PKG_CONFIG_PATH
@@ -442,13 +545,16 @@ ENV NIXL_PREFIX=$NIXL_PREFIX
 # meson setup clones the taskflow and prometheus-cpp [wrap-git] subprojects from github.com.
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     mkdir build && \
-    if [ "$BUILD_NIXL_EP" = "true" ]; then \
-        echo "=== BUILD_NIXL_EP=true: Building NIXL with NIXL EP support ===" && \
-        NIXL_EP_FLAG="-Dbuild_nixl_ep=true -Dbuild_examples=true"; \
-    else \
-        NIXL_EP_FLAG=""; \
+    GPUNETIO_DEVICE_API_FLAG="" && \
+    if pkg-config --atleast-version=3.5 doca-gpunetio 2>/dev/null; then \
+        GPUNETIO_DEVICE_API_FLAG="-Dgpunetio_device_api=enabled"; \
     fi && \
-    meson setup -Ducx_path=$UCX_PREFIX -Dlibfabric_path=$LIBFABRIC_INSTALL_PATH $NIXL_EP_FLAG build/ --prefix=$NIXL_PREFIX --buildtype=$BUILD_TYPE && \
+    WQS_FLAGS="" && \
+    if [ -n "$WQS_SDK_DIR" ]; then \
+        WQS_FLAGS="-Dwqs_inc_path=/opt/wqs/include -Dwqs_lib_path=/opt/wqs/lib"; \
+    fi && \
+    meson setup -Ducx_path=$UCX_PREFIX -Dlibfabric_path=$LIBFABRIC_INSTALL_PATH -Dbuild_nixl_ep="$BUILD_NIXL_EP" \
+        -Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" $GPUNETIO_DEVICE_API_FLAG $WQS_FLAGS build/ --prefix=$NIXL_PREFIX --buildtype=$BUILD_TYPE && \
     cd build && \
     ninja -j${NPROC:-$(nproc)} && \
     ninja install
@@ -480,7 +586,7 @@ RUN cd src/bindings/rust && cargo build --release --locked
 # Install the python bindings from source, built against the container's own
 # torch - works on any base, no dependency on public torch wheels.
 # Redistributable wheels are produced by the wheel CI pipelines, not here.
-RUN CUDA_MAJOR=$(echo "${CUDA_VERSION}" | cut -d. -f1) && \
-    ./contrib/tomlutil.py --wheel-name "nixl-cu${CUDA_MAJOR}" pyproject.toml && \
-    uv pip install --system --no-build-isolation . && \
+RUN ./contrib/tomlutil.py --wheel-name nixl-cu13 --build-nixl-ep-runtime "$BUILD_NIXL_EP_RUNTIME" pyproject.toml && \
+    uv pip install --system --no-build-isolation -Csetup-args=-Dbuild_nixl_ep="$BUILD_NIXL_EP" \
+        -Csetup-args=-Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" . && \
     uv pip install --system build/src/bindings/python/nixl-meta/nixl-*.whl

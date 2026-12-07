@@ -88,10 +88,13 @@ class nixl_prepped_dlist_handle:
 
 class nixl_xfer_handle:
     """Opaque handle wrapper for a transfer request.
-    Use release() to explicitly free resources. If transfer was not complete, this will initiate
-    the abort process (if available) and will raise an exception.
-    __del__ calls release() and if it fails, it logs the failure and defers release by queuing
-    the handle in leaked xfer handles list, which will be re-released during agent destruction
+
+    Use release() explicitly. If a backend cannot release the transfer, it raises
+    nixlRepostActiveError and the handle remains valid. Keep the agents, buffers,
+    and registrations alive; poll a pending transfer and retry after completion.
+    Finalization makes a best-effort release attempt, not a completion guarantee.
+    To cancel an in-flight request, call cancel_xfer_handle() and poll check_xfer_state()
+    until it completes.
 
     Args:
         agent: Owning nixl_agent used to perform release operations.
@@ -109,6 +112,13 @@ class nixl_xfer_handle:
         return f"nixl_xfer_handle(0x{self._handle:x}, released={self._released})"
 
     def release(self):
+        """Release the request; on refusal retain it for explicit polling and retry.
+
+        Raises:
+            nixlRepostActiveError: The backend refused release. This may mean the
+                transfer is pending or the backend failed; retry is not guaranteed
+                to succeed. See nixl_agent.release_xfer_handle for lifetime rules.
+        """
         if not self._released:
             self._agent.agent.releaseXferReq(self._handle)
             self._released = True
@@ -271,7 +281,7 @@ class nixl_agent:
                 # TODO: improve population of init from nixl_conf
                 init: dict[str, str] = {}
                 if nixl_conf.num_threads > 0:
-                    if bknd == "UCX" or bknd == "OBJ" or bknd == "LIBFABRIC":
+                    if bknd in ("UCX", "OBJ", "LIBFABRIC", "MOONCAKE"):
                         init["num_threads"] = str(nixl_conf.num_threads)
                     elif bknd == "GDS_MT":
                         init["thread_count"] = str(nixl_conf.num_threads)
@@ -402,6 +412,27 @@ class nixl_agent:
                 "Backend %s not instantiated to get its parameters.", backend
             )
             return {}
+
+    def get_backend_capabilities(self, backend: str) -> list[str]:
+        """Get the capabilities of a backend.
+        Here, a backend means an initialized plugin. Capabilities belong to the
+        initialized backend and can depend on its initialization parameters.
+
+        Args:
+            backend: Name of the backend.
+
+        Returns:
+            List of capability names, such as "REMOTE" for operations with other
+            agents, "LOCAL" for operations within this agent, "NOTIF" for
+            notifications, "TRACE_CONTEXT" for carrying trace context, and
+            "XFER_CANCEL" for canceling in-flight transfers.
+        """
+        if backend not in self.backends:
+            logger.warning(
+                "Backend %s not instantiated to get its capabilities.", backend
+            )
+            return []
+        return self.agent.getBackendCapabilities(self.backends[backend])
 
     def create_backend(self, backend: str, initParams: dict[str, str] = {}):
         """Initialize a backend with the specified initialization parameters, described above.
@@ -755,13 +786,40 @@ class nixl_agent:
             if backendH == b_handle
         )
 
+    def cancel_xfer_handle(self, handle: nixl_xfer_handle) -> None:
+        """Ask the backend to cancel an in-flight transfer.
+        If the backend cannot cancel, nothing happens and the transfer runs to completion.
+        After the call, poll check_xfer_state() until it is not "PROC", then release the
+        handle. The transfer owns the buffers until then. Cancellation only makes "ERR"
+        more likely.
+
+        Args:
+            handle: Handle to a posted transfer operation from initialize_xfer or make_xfer.
+
+        Raises:
+            nixlInvalidParamError: the handle was released.
+        """
+        if handle._released:
+            raise nixlBind.nixlInvalidParamError("transfer handle was released")
+        self.agent.cancelXferReq(handle._handle)
+
     def release_xfer_handle(self, handle: nixl_xfer_handle):
-        """Releases a transfer handle, which internally frees the memory used for the handle.
-        If the transfer is active, NIXL will attempt to cancel it.
-        If it cannot be canceled, an error will be returned and the handle will not be freed.
+        """Release a transfer handle without canceling an active transfer.
+
+        On refusal, the handle remains valid. Keep the agents, buffers, and memory
+        registrations alive. Poll a pending transfer with check_xfer_state() and
+        retry after completion. A transfer still reported in progress, including
+        an in-flight notification, cannot be released. Backend failures may prevent release
+        indefinitely; agent destruction is not a completion barrier for
+        outstanding handles.
 
         Args:
             handle: Handle to the transfer operation from initialize_xfer or make_xfer.
+
+        Raises:
+            nixlRepostActiveError: The transfer is still active, or the backend
+                refused release. Only
+                successful release invalidates the handle.
         """
         handle.release()
 

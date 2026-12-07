@@ -32,6 +32,15 @@ if is_variable('redis_backend_interface')
     unit_test_deps += [redis_unit_test_dep]
 endif
 
+if is_variable('wqs_backend_interface')
+    subdir('plugins/wqs')
+endif
+
+if is_variable('daos_backend_interface')
+    subdir('daos')
+    unit_test_deps += [daos_unit_test_dep]
+endif
+
 subdir('agent')
 unit_test_deps += [agent_unit_test_dep]
 
@@ -40,6 +49,9 @@ unit_test_deps += [descriptors_unit_test_dep]
 
 subdir('device_ops')
 unit_test_deps += [device_ops_unit_test_dep]
+
+subdir('cute')
+unit_test_deps += [cute_unit_test_dep]
 
 subdir('util')
 unit_test_deps += [util_unit_test_dep]

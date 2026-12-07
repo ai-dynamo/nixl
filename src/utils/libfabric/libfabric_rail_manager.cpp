@@ -193,14 +193,15 @@ private:
     buildNumaDistanceMap();
 };
 
-nixlLibfabricRailManager::nixlLibfabricRailManager(size_t striping_threshold)
+nixlLibfabricRailManager::nixlLibfabricRailManager(size_t striping_threshold,
+                                                   const nixl_b_params_t &custom_params)
     : striping_threshold_(striping_threshold),
       runtime_(FI_HMEM_CUDA) {
     NIXL_DEBUG << "Creating rail manager with striping threshold: " << striping_threshold_
                << " bytes";
 
     // Initialize topology system
-    topology = std::make_unique<nixlLibfabricTopology>();
+    topology = std::make_unique<nixlLibfabricTopology>(custom_params);
 
     // Determine system runtime type once at initialization
     if (topology->getNumNvidiaAccel() > 0) {
@@ -266,6 +267,11 @@ nixlLibfabricRailManager::init(const nixl_b_params_t &custom_params) {
         dmabuf_mapping_mode_ = DmabufMappingMode::Auto;
     }
     NIXL_INFO << "CUDA dmabuf mapping mode: " << dmabuf_mapping;
+
+    // the value given to the constructor stays in effect when striping_threshold is absent or
+    // malformed
+    LibfabricUtils::getCustomIntParam(custom_params, "striping_threshold", striping_threshold_);
+    NIXL_INFO << "Striping threshold: " << striping_threshold_ << " bytes";
 
     // load from config or compute bandwidth limit per NUMA node
     // then from that deduce rail count limit
@@ -971,21 +977,39 @@ nixlLibfabricRailManager::registerMemory(void *buffer,
                    << " (mr=" << static_cast<const void *>(mr) << ", key=" << key << ")";
     }
 
+    // Counted only once every rail registered, so the failure paths above have nothing to undo.
+    // deregisterMemory() removes it again.
+    if (tracksVramDevice(mem_type, device_id)) {
+        for (size_t rail_idx : selected_rails) {
+            rails_[rail_idx]->addVramDevice(device_id);
+        }
+    }
+
     NIXL_INFO << "Registered memory on " << selected_rails.size() << " rails, mem_type=" << mem_type
               << " device=" << device_id;
 
     return NIXL_SUCCESS;
 }
 
+bool
+nixlLibfabricRailManager::tracksVramDevice(nixl_mem_t mem_type, int device_id) const {
+    // CUDA VRAM only: the shm IPC copies that need the right device current are CUDA copies
+    return mem_type == VRAM_SEG && device_id >= 0 &&
+        topology->getMrAttrIface(device_id) == FI_HMEM_CUDA;
+}
+
 nixl_status_t
 nixlLibfabricRailManager::deregisterMemory(const std::vector<size_t> &selected_rails,
-                                           const std::vector<struct fid_mr *> &mr_list) {
+                                           const std::vector<struct fid_mr *> &mr_list,
+                                           nixl_mem_t mem_type,
+                                           int device_id) {
     if (selected_rails.empty() || mr_list.size() != rails_.size()) {
         NIXL_ERROR << "Invalid parameters";
         return NIXL_ERR_INVALID_PARAM;
     }
 
     nixl_status_t overall_status = NIXL_SUCCESS;
+    const bool vram_device = tracksVramDevice(mem_type, device_id);
 
     for (size_t i = 0; i < selected_rails.size(); ++i) {
         size_t rail_idx = selected_rails[i];
@@ -999,6 +1023,10 @@ nixlLibfabricRailManager::deregisterMemory(const std::vector<size_t> &selected_r
             nixl_status_t status = rails_[rail_idx]->deregisterMemory(mr_list[rail_idx]);
             if (status == NIXL_SUCCESS) {
                 decRailActive(rail_idx);
+                // Like the active refcount: a registration that failed to deregister stays counted
+                if (vram_device) {
+                    rails_[rail_idx]->removeVramDevice(device_id);
+                }
             } else {
                 NIXL_ERROR << "Failed to deregister memory on rail " << rail_idx;
                 overall_status = status;
@@ -1140,16 +1168,68 @@ nixlLibfabricRailManager::postControlMessage(
 }
 
 nixl_status_t
-nixlLibfabricRailManager::progressActiveRails() {
-    std::unordered_set<size_t> rails_to_process;
+nixlLibfabricRailManager::progressActiveRails(ProgressCudaDevice cuda_device) {
+    // Reused by every call on this thread, so progress stops allocating once the list has grown
+    // to the rail count. One per thread, because the progress thread and application threads
+    // can progress at the same time. Reuse is safe only because nothing a rail's progress runs
+    // calls back into this function, which would refill the list while it is iterated.
+    static thread_local std::vector<size_t> rails_to_process;
+    rails_to_process.clear();
 
     // Copy active rails under lock to avoid iterator invalidation
     {
         std::lock_guard<std::mutex> lock(active_rails_mutex_);
-        // Always progress rail 0 for notifications (SEND/RECV)
-        rails_to_process.insert(0);
+        // Always progress rail 0 for notifications (SEND/RECV), once
+        rails_to_process.push_back(0);
         for (const auto &[rail_id, refcount] : active_rails_) {
-            rails_to_process.insert(rail_id);
+            if (rail_id != 0) {
+                rails_to_process.push_back(rail_id);
+            }
+        }
+    }
+
+    // CQ progress on a rail can execute the CUDA IPC copies for RMA that a peer on the same host
+    // targets at our VRAM (libfabric shm peer provider). libfabric runs those copies in the
+    // calling thread's current CUDA context. If that is not the context of the VRAM's device,
+    // the driver cannot use the peer-to-peer path and the copies are an order of magnitude
+    // slower. The progress thread has no CUDA device of its own, and an application thread may
+    // have any device current, so make the right one current for the CQ progress.
+    bool per_rail_cuda_device = false;
+#ifdef HAVE_CUDA
+    // SetAndRestore: put the caller's CUDA context back on every return path, so progress driven
+    // from an application thread does not change the application's current device.
+    struct CudaCtxRestorer {
+        CUcontext saved = nullptr;
+        bool active = false;
+
+        ~CudaCtxRestorer() {
+            CUcontext current = nullptr;
+            if (active && cuCtxGetCurrent(&current) == CUDA_SUCCESS && current != saved) {
+                cuCtxSetCurrent(saved);
+            }
+        }
+    } ctx_restorer;
+#endif
+    for (size_t rail_id : rails_to_process) {
+        if (rail_id < rails_.size() && rails_[rail_id]->getVramDevice() >= 0) {
+            per_rail_cuda_device = true;
+            break;
+        }
+    }
+#ifdef HAVE_CUDA
+    if (per_rail_cuda_device && cuda_device == ProgressCudaDevice::SetAndRestore) {
+        ctx_restorer.active = (cuCtxGetCurrent(&ctx_restorer.saved) == CUDA_SUCCESS);
+        if (!ctx_restorer.active) {
+            per_rail_cuda_device = false; // cannot restore, so do not touch the context
+        }
+    }
+#endif
+    if (per_rail_cuda_device) {
+        // With the CUDA address workaround the engine tracks the single context that owns
+        // all registered VRAM. Prefer it over the device's primary context.
+        bool use_cuda_addr_wa = false;
+        if (LibfabricUtils::cudaSetCtx(use_cuda_addr_wa) == NIXL_SUCCESS && use_cuda_addr_wa) {
+            per_rail_cuda_device = false;
         }
     }
 
@@ -1160,6 +1240,9 @@ nixlLibfabricRailManager::progressActiveRails() {
         if (rail_id >= rails_.size()) {
             NIXL_ERROR << "Invalid rail ID: " << rail_id;
             continue;
+        }
+        if (per_rail_cuda_device) {
+            rails_[rail_id]->applyVramDeviceForProgress();
         }
         // Process completions on rails
         nixl_status_t status = rails_[rail_id]->progressCompletionQueue();
@@ -1742,6 +1825,11 @@ nixlLibfabricNumaRailSelectionPolicy::buildNumaDataRails(const nixlLibfabricTopo
                       << " (out of range) for device " << device << ", skipping";
             continue;
         }
+        if (!topology->isNumaNearestDevice(device)) {
+            NIXL_DEBUG << "Device " << device << " is farther from NUMA node " << dev_numa_node_id
+                       << " than another device, skipping";
+            continue;
+        }
 
         // get parent switch bus id
         uint16_t numa_node_id = nixlLibfabricTopology::INVALID_NUMA_NODE_ID;
@@ -1822,7 +1910,9 @@ nixlLibfabricNumaRailSelectionPolicy::buildNumaDataRails(const nixlLibfabricTopo
                            << " at NUMA node " << numa_node_id << " is zero (internal error)";
                 return false;
             }
-            switch_rail_data.max_rails_ = switch_data.switch_link_speed_ / avg_nic_link_speed;
+            // a switch carries no more rails than it holds, though its link may fit more
+            switch_rail_data.max_rails_ = std::min(
+                switch_data.switch_link_speed_ / avg_nic_link_speed, switch_data.rail_ids_.size());
             switch_rail_data.rail_ids_.insert(switch_rail_data.rail_ids_.end(),
                                               switch_data.rail_ids_.begin(),
                                               switch_data.rail_ids_.end());
