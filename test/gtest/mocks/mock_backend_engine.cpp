@@ -32,7 +32,11 @@ nixl_status_t
 MockBackendEngine::registerMem(const nixlBlobDesc &mem,
                                const nixl_mem_t &nixl_mem,
                                nixlBackendMD *&out) {
-    sharedState++;
+    // With CONCURRENT_REG the agent calls this while other methods run on other threads,
+    // so a backend that declares it cannot write state they use.
+    if (!supportsCapability(nixl_backend_capability_t::CONCURRENT_REG)) {
+        sharedState++;
+    }
     return gmock_backend_engine->registerMem(mem, nixl_mem, out);
 }
 

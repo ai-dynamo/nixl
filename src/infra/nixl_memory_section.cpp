@@ -285,13 +285,42 @@ nixlMemSection::addElement(const nixlRemoteDesc &query,
     return NIXL_SUCCESS;
 }
 
+/*** Class nixlStagedReg implementation ***/
+
+nixlStagedReg::~nixlStagedReg() {
+    for (; next_ < metadata_.size(); ++next_) {
+        backend_.deregisterMem(metadata_[next_]);
+    }
+}
+
+nixl_status_t
+nixlStagedReg::registerAll(const nixl_reg_dlist_t &mem_elms) {
+    metadata_.reserve(mem_elms.descCount());
+    for (const auto &mem : mem_elms) {
+        nixlBackendMD *metadata = nullptr;
+        const nixl_status_t ret = backend_.registerMem(mem, mem_elms.getType(), metadata);
+        if (ret != NIXL_SUCCESS) {
+            return ret;
+        }
+        metadata_.push_back(metadata);
+    }
+    return NIXL_SUCCESS;
+}
+
+nixlBackendMD *
+nixlStagedReg::take() noexcept {
+    assert(next_ < metadata_.size());
+    return metadata_[next_++];
+}
+
 /*** Class nixlLocalSection implementation ***/
 
 // Calls into backend engine to register the memories in the desc list
 nixl_status_t
 nixlLocalSection::addDescList(const nixl_reg_dlist_t &mem_elms,
                               nixlBackendEngine *backend,
-                              nixlSecDescList &remote_self) {
+                              nixlSecDescList &remote_self,
+                              nixlStagedReg *staged) {
 
     if (!backend) {
         return NIXL_ERR_INVALID_PARAM;
@@ -317,9 +346,14 @@ nixlLocalSection::addDescList(const nixl_reg_dlist_t &mem_elms,
     for (const auto &mem : mem_elms) {
         // TODO: For now trusting the user, but there can be a more checks mode
         //       where we find overlaps and split the memories or warn the user
-        ret = backend->registerMem(mem, nixl_mem, local_sec.metadataP);
-        if (ret != NIXL_SUCCESS)
-            break;
+        if (staged) {
+            local_sec.metadataP = staged->take();
+        } else {
+            ret = backend->registerMem(mem, nixl_mem, local_sec.metadataP);
+            if (ret != NIXL_SUCCESS) {
+                break;
+            }
+        }
 
         if (backend->supportsLocal()) {
             ret = backend->loadLocalMD(local_sec.metadataP, self_sec.metadataP);

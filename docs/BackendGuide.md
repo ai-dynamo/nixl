@@ -70,6 +70,8 @@ Note that loadRemoteConnInfo does not initiate the connection, if the user wants
 
 Each backend inherits from nixlBackendMD base class to store any metadata required per registration. A pointer to an object of this class will be the output of registerMem, and the only input to deregisterMem.
 
+In `NIXL_THREAD_SYNC_RW` the agent holds its lock while it calls registerMem(), so every transfer on the agent waits for the registration, which takes longer the larger the region is. A backend that declares `CONCURRENT_REG` is called with the lock released in that mode, so transfers continue. Its registerMem() can then run at the same time as any other method, such as postXfer(), checkXfer(), connect(), loadRemoteMD() or getNotifs(), and the backend has to protect the state they share. The agent still never runs registerMem() at the same time as another registerMem() or a deregisterMem(), and still calls loadLocalMD(), getPublicData() and deregisterMem() with its lock held. It registers the elements of a descriptor list, up to the first failure, before the first loadLocalMD() or getPublicData() call for that list. So when a registration or one of those calls fails, deregisterMem() can be called for elements that got neither. The other sync modes are not affected.
+
 For backends that support `FILE_SEG`, NIXL ships a shared **path-mode**
 helper (`nixl::parsePathMeta()` + `nixlFilePathMD`) that lets callers
 register files by path in `nixlBlobDesc::metaInfo` instead of by

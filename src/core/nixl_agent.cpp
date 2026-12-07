@@ -24,6 +24,7 @@
 #include <set>
 #include <span>
 
+#include "absl/cleanup/cleanup.h"
 #include "nixl.h"
 #include "serdes/serdes.h"
 #include "backend/backend_engine.h"
@@ -458,6 +459,9 @@ nixlAgentData::nixlAgentData(const std::string &name, const nixlAgentConfig &con
       // Each backend decides whether it runs a thread, and such a thread shares
       // agent state - so they also decide the effective sync mode.
       lock(effectiveSyncMode(config.syncMode, md_.usesThread())),
+      regLock_(config.syncMode == nixl_thread_sync_t::NIXL_THREAD_SYNC_RW ?
+                   nixl_thread_sync_t::NIXL_THREAD_SYNC_STRICT :
+                   nixl_thread_sync_t::NIXL_THREAD_SYNC_NONE),
       tracer_(makeAgentTracer(name)) {
     if (name.empty()) {
         throw std::invalid_argument("Agent needs a non-empty name");
@@ -724,32 +728,58 @@ nixlAgent::registerMem(const nixl_reg_dlist_t &descs,
         trace_span, data->tracer_.get(), "nixl::registerMem", nixl::trace::Kind::MemoryW);
     NIXL_TRACE_ATTR(trace_span, "mem_type", static_cast<std::int64_t>(descs.getType()));
 
-    backend_list_t* backend_list;
+    backend_list_t backends;
     unsigned int    count = 0;
 
-    NIXL_LOCK_GUARD(data->lock);
+    NIXL_LOCK_GUARD(data->regLock_);
+    std::unique_lock<nixlLock> agent_lock(data->lock);
 
     data->warnAboutEfaHardwareMismatch();
 
+    // Copied, because memToBackend can change once the lock is released below.
     if (!extra_params || extra_params->backends.size() == 0) {
-        backend_list = &data->memToBackend[descs.getType()];
-        if (backend_list->empty()) {
+        backends = data->memToBackend[descs.getType()];
+        if (backends.empty()) {
             NIXL_ERROR_FUNC << "no available backends for mem type '" << descs.getType() << "'";
             return NIXL_ERR_NOT_FOUND;
         }
     } else {
-        backend_list = new backend_list_t();
         for (auto & elm : extra_params->backends)
-            backend_list->push_back(elm->getEngine());
+            backends.push_back(elm->getEngine());
     }
+
+    // A backend takes longer to register a larger region, and postXferReq() and
+    // getXferStatus() wait for data->lock all that time. Under NIXL_THREAD_SYNC_RW, a
+    // backend that declares CONCURRENT_REG therefore registers with the lock released.
+    // regLock_ keeps other registerMem() and deregisterMem() calls out meanwhile, and the
+    // backends stay valid because an agent only destroys them in its destructor. Other
+    // calls can run before the next backend registers. They then find the list registered
+    // with the backends so far, which is also what is left when a later backend fails.
+    const bool rw_sync = data->config_.syncMode == nixl_thread_sync_t::NIXL_THREAD_SYNC_RW;
 
     // Best effort, if at least one succeeds NIXL_SUCCESS is returned
     // Can become more sophisticated to have a soft error case
-    for (size_t i=0; i<backend_list->size(); ++i) {
-        nixlBackendEngine* backend = (*backend_list)[i];
+    for (nixlBackendEngine *backend : backends) {
+        // Declared before the lock is released, so that it is destroyed, and deregisters
+        // what it still holds, after the lock has been taken again.
+        nixlStagedReg staged(*backend);
+        const bool unlocked =
+            rw_sync && backend->supportsCapability(nixl_backend_capability_t::CONCURRENT_REG);
+        nixl_status_t staged_ret = NIXL_SUCCESS;
+        if (unlocked) {
+            agent_lock.unlock();
+            const absl::Cleanup relock = [&agent_lock] { agent_lock.lock(); };
+            staged_ret = staged.registerAll(descs);
+        }
+        if (staged_ret != NIXL_SUCCESS) {
+            // `staged` deregisters what was registered, and nothing of the list reaches the
+            // sections.
+            continue;
+        }
         // meta_descs use to be passed to loadLocalData
         nixl_sec_dlist_t sec_descs(descs.getType());
-        nixl_status_t ret = data->localSection_.addDescList(descs, backend, sec_descs);
+        nixl_status_t ret = data->localSection_.addDescList(
+            descs, backend, sec_descs, unlocked ? &staged : nullptr);
         if (ret == NIXL_SUCCESS) {
             if (backend->supportsLocal()) {
                 const auto [it, inserted] = data->remoteSections_.try_emplace(
@@ -766,9 +796,6 @@ nixlAgent::registerMem(const nixl_reg_dlist_t &descs,
             }
         } // a bad_ret can be saved in an else
     }
-
-    if (extra_params && extra_params->backends.size() > 0)
-        delete backend_list;
 
     if (count > 0) {
         // sum all the sizes of the descriptors using std::accumulate
@@ -796,6 +823,8 @@ nixlAgent::deregisterMem(const nixl_reg_dlist_t &descs,
     backend_set_t backend_set;
     nixl_status_t bad_ret = NIXL_SUCCESS;
 
+    // Waits for a registerMem() that is registering with the agent lock released.
+    NIXL_LOCK_GUARD(data->regLock_);
     NIXL_LOCK_GUARD(data->lock);
     if (!extra_params || extra_params->backends.size() == 0) {
         backend_set_t *avail_backends = data->localSection_.queryBackends(descs.getType());
