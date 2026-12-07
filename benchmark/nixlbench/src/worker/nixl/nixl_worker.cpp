@@ -2077,7 +2077,7 @@ postSlot(nixlAgent *agent,
         return rc;
     }
     slot.post_ts = nixlTime::getUs();
-    if (collect && (collect_before_us == 0 || nixlbench::steadyTimeUs() < collect_before_us)) {
+    if (collect && (collect_before_us == 0 || slot.post_ts < collect_before_us)) {
         if (collect_before_us != 0) {
             ++thread_stats.duration.post_eligible_batches;
         }
