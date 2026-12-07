@@ -91,6 +91,7 @@ ARG ABSL_TAG="20260526.0"
 ARG GRPC_TAG="v1.85.0"
 ARG HIREDIS_VERSION="1.4.0"
 ARG LIBURING_VERSION="2.14"
+ARG WQS_MOCK_REF="9c7b464a8e2c0ba9f333846cb57b578cad9294b8"
 ARG WGET_RETRY_OPTS="--tries=10 --waitretry=15 --retry-connrefused --retry-on-http-error=429,500,502,503,504 --no-http-keep-alive --timeout=30 --read-timeout=60"
 ARG NPROC
 
@@ -195,6 +196,25 @@ RUN cd /tmp && \
     ldconfig && \
     PKG_CONFIG_PATH=/usr/local/lib/pkgconfig pkg-config --atleast-version=1.0.1 hiredis && \
     rm -rf "/tmp/hiredis-${HIREDIS_VERSION}" "/tmp/hiredis-${HIREDIS_VERSION}.tar.gz"
+
+# Build the WQS plugin into the wheel: install the public WQS mock SDK (shared_client.h + libwqs_store.so), whose
+# headers are layout-identical to the production SDK's, so meson finds them in /usr/local and builds
+# libplugin_WQS.so. libwqs_store is excluded from the wheel (build-wheel.sh AUDITWHEEL_EXCLUDES); at runtime the
+# plugin loads the production libwqs_store.so from the user's WQS SDK installation.
+RUN wget -q ${WGET_RETRY_OPTS} "https://github.com/expontech/wqs_mock/archive/${WQS_MOCK_REF}.tar.gz" \
+        -O "/tmp/wqs_mock-${WQS_MOCK_REF}.tar.gz" && \
+    tar -xzf "/tmp/wqs_mock-${WQS_MOCK_REF}.tar.gz" -C /tmp && \
+    cd "/tmp/wqs_mock-${WQS_MOCK_REF}" && \
+    cmake -S . -B build \
+        -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DWQS_MOCK_BUILD_LEGACY=OFF && \
+    cmake --build build -j"${NPROC:-$(nproc)}" && \
+    ctest --test-dir build --output-on-failure && \
+    cmake --install build && \
+    ldconfig && \
+    rm -rf "/tmp/wqs_mock-${WQS_MOCK_REF}" "/tmp/wqs_mock-${WQS_MOCK_REF}.tar.gz"
 
 # Build Abseil from source (required for absl/log).
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone https://github.com/abseil/abseil-cpp.git && \
