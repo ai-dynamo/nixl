@@ -154,6 +154,8 @@ struct stridedRun {
     size_t step = 1;
 };
 
+// Finds pairs from i where the strided index grows by a constant step and the dense index by 1,
+// e.g. strided 1, 3, 5 with dense 8, 9, 10. The run stays within both stride runs.
 [[nodiscard, gnu::noinline]] stridedRun
 findStridedRun(const unsigned *strided,
                const unsigned *dense,
@@ -162,14 +164,18 @@ findStridedRun(const unsigned *strided,
                const nixlMetaStrideDesc &strided_run,
                const nixlMetaStrideDesc &dense_run) noexcept {
     const size_t strided_delta = strided[i + 1] - strided[i];
-    if (strided_delta == 0 || dense[i + 1] - dense[i] != 1 || dense_run.stride != dense_run.len) {
+    const size_t dense_delta = dense[i + 1] - dense[i];
+    if (strided_delta == 0 || dense_delta != 1 || dense_run.stride != dense_run.len) {
         return {};
     }
 
-    const size_t strided_room = strided_run.start_idx + strided_run.count - strided[i];
-    const size_t dense_room = dense_run.start_idx + dense_run.count - dense[i];
-    const size_t cap =
-        std::min(std::min((strided_room - 1) / strided_delta + 1, dense_room), desc_count - i);
+    // Entries remaining in each stride run, including pair i
+    const size_t strided_remaining = strided_run.start_idx + strided_run.count - strided[i];
+    const size_t dense_remaining = dense_run.start_idx + dense_run.count - dense[i];
+    // Pairs that fit in the strided run; a backward step wraps to a huge delta and fits only i
+    const size_t strided_fit = (strided_remaining - 1) / strided_delta + 1;
+    const size_t cap = std::min({strided_fit, dense_remaining, desc_count - i});
+
     size_t count = 1;
     size_t exp_strided = size_t{strided[i]} + strided_delta;
     size_t exp_dense = size_t{dense[i]} + 1;
