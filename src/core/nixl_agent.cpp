@@ -165,7 +165,8 @@ findStridedRun(const unsigned *strided,
                const nixlMetaStrideDesc &dense_run) noexcept {
     const size_t strided_delta = strided[i + 1] - strided[i];
     const size_t dense_delta = dense[i + 1] - dense[i];
-    if (strided_delta == 0 || dense_delta != 1 || dense_run.stride != dense_run.len) {
+    if (strided_delta == 0 || dense_delta != 1 || strided_run.stride < strided_run.len ||
+        dense_run.stride != dense_run.len) {
         return {};
     }
 

@@ -2186,6 +2186,76 @@ namespace agent {
         }
     }
 
+    TEST(agentMakeXferReq, OverlappingRunIsNotStrided) {
+        constexpr size_t block = 64;
+        constexpr size_t count = 4;
+        const std::vector<int> indices{0, 1, 2, 3};
+
+        for (const auto &[op, capabilities] :
+             {std::pair{NIXL_WRITE, nixl_backend_capability_t::STRIDED_LOCAL_WRITE},
+              std::pair{NIXL_READ, nixl_backend_capability_t::STRIDED_REMOTE_READ}}) {
+            SCOPED_TRACE(nixlEnumStrings::xferOpStr(op));
+            agentHelper helper(local_agent_name);
+            nixlAgent *agent = helper.getAgent();
+            const auto &engine = helper.getGMockEngine();
+            ON_CALL(engine, capabilities()).WillByDefault(testing::Return(capabilities));
+            nixlBackendH *backend = nullptr;
+            nixl_b_params_t params;
+            ASSERT_EQ(helper.createBackendWithGMock(params, backend), NIXL_SUCCESS);
+
+            std::vector<char> memory(4 * count * block);
+            const auto base = reinterpret_cast<uintptr_t>(memory.data());
+            const uintptr_t dense_base = base + 2 * count * block;
+            nixl_reg_dlist_t reg_dlist(DRAM_SEG);
+            reg_dlist.addDesc(nixlBlobDesc(base, memory.size(), 0));
+            nixl_opt_args_t extra_params;
+            extra_params.backends.push_back(backend);
+            ASSERT_EQ(agent->registerMem(reg_dlist, &extra_params), NIXL_SUCCESS);
+
+            nixl_xfer_dlist_t overlapping(DRAM_SEG), dense(DRAM_SEG);
+            for (size_t k = 0; k < count; ++k) {
+                overlapping.addDesc(nixlBasicDesc(base + k * block / 2, block, 0));
+                dense.addDesc(nixlBasicDesc(dense_base + k * block, block, 0));
+            }
+            const bool write = op == NIXL_WRITE;
+            nixlDlistH *local_side = nullptr;
+            nixlDlistH *remote_side = nullptr;
+            ASSERT_EQ(agent->prepXferDlist(
+                          NIXL_INIT_AGENT, write ? overlapping : dense, local_side, &extra_params),
+                      NIXL_SUCCESS);
+            ASSERT_EQ(agent->prepXferDlist(
+                          local_agent_name, write ? dense : overlapping, remote_side, &extra_params),
+                      NIXL_SUCCESS);
+
+            nixl_meta_dlist_t src(DRAM_SEG), dst(DRAM_SEG);
+            EXPECT_CALL(engine, prepXfer)
+                .WillOnce(testing::DoAll(testing::SaveArg<1>(&src),
+                                         testing::SaveArg<2>(&dst),
+                                         testing::Return(NIXL_SUCCESS)));
+            nixlXferReqH *req = nullptr;
+            ASSERT_EQ(agent->makeXferReq(
+                          op, *local_side, indices, *remote_side, indices, req, &extra_params),
+                      NIXL_SUCCESS);
+            ASSERT_EQ(static_cast<size_t>(src.descCount()), count);
+            ASSERT_EQ(dst.descCount(), src.descCount());
+            EXPECT_TRUE(src.strides().empty());
+            EXPECT_TRUE(dst.strides().empty());
+            const nixl_meta_dlist_t &overlapping_descs = write ? src : dst;
+            const nixl_meta_dlist_t &dense_descs = write ? dst : src;
+            for (size_t k = 0; k < count; ++k) {
+                EXPECT_EQ(overlapping_descs[k].addr, base + k * block / 2);
+                EXPECT_EQ(overlapping_descs[k].len, block);
+                EXPECT_EQ(dense_descs[k].addr, dense_base + k * block);
+                EXPECT_EQ(dense_descs[k].len, block);
+            }
+            EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
+
+            EXPECT_EQ(agent->releasedDlistH(local_side), NIXL_SUCCESS);
+            EXPECT_EQ(agent->releasedDlistH(remote_side), NIXL_SUCCESS);
+            EXPECT_EQ(agent->deregisterMem(reg_dlist, &extra_params), NIXL_SUCCESS);
+        }
+    }
+
     TEST_F(dualAgentBridgeFixture, CancelOfRequestWithoutBackendSupportDoesNothing) {
         DualAgentSetup s(DRAM_SEG);
         auto &engine = local_agent_helper_->getGMockEngine();
