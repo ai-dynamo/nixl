@@ -87,6 +87,9 @@ struct Case {
     int posts = 1; // posts of the same handle, each checked like the first
 };
 
+// One engine and buffer per case. A failed case may leave a transfer in flight, its handle
+// unreleased (releasing it under in-flight writes would be unsafe) or its notification pending;
+// a fresh engine keeps any of that from failing the next case.
 class Fixture {
 public:
     explicit Fixture(size_t total) : total_(total) {
@@ -281,17 +284,10 @@ main() {
         {"error_on_repost", 64, 4096, 5, false, 2},
     };
 
-    size_t total = 0;
-    for (const auto &c : cases) {
-        total = max(total, c.descs * c.desc_size);
-    }
-
     int failures = 0;
-    {
-        Fixture f(total);
-        for (const auto &c : cases) {
-            failures += f.run(c);
-        }
+    for (const auto &c : cases) {
+        Fixture f(c.descs * c.desc_size);
+        failures += f.run(c);
     }
     if (failures) {
         cerr << failures << " case(s) failed" << endl;

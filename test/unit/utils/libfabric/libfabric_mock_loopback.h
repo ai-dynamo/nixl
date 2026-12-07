@@ -92,10 +92,11 @@ struct State {
     long writes_seen = 0;
     long writes_failed = 0;
 
-    // When set, fi_senddata returns -FI_EAGAIN for a NOTIFICATION message until hold_writes
-    // writes were posted (the progress thread may post them from its queue) and every CQ is
-    // drained and settled, so the progress thread has run every write completion (the CQ error
-    // included) before postXfer reaches its immediate completion check.
+    // When set, fi_senddata returns -FI_EAGAIN for the next NOTIFICATION message until
+    // hold_writes writes were posted (the progress thread may post them from its queue) and every
+    // CQ is drained and settled, so the progress thread has run every write completion (the CQ
+    // error included) before postXfer reaches its immediate completion check. Cleared once that
+    // message is released, so a retry of it for another reason is not held or counted again.
     bool hold_notification = false;
     long hold_writes = 0;
     long notifications_held = 0;
@@ -255,14 +256,19 @@ epClose(struct fid *fid) {
 
 static int
 epGetname(fid_t fid, void *addr, size_t *addrlen) {
+    // As libfabric: a buffer too small for the name gets -FI_ETOOSMALL and the size it needs
+    if (*addrlen < LF_EP_NAME_MAX_LEN) {
+        *addrlen = LF_EP_NAME_MAX_LEN;
+        return -FI_ETOOSMALL;
+    }
     State &s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    const size_t len = std::min(*addrlen, static_cast<size_t>(LF_EP_NAME_MAX_LEN));
-    memset(addr, 0, *addrlen);
+    memset(addr, 0, LF_EP_NAME_MAX_LEN);
     snprintf(static_cast<char *>(addr),
-             len,
+             LF_EP_NAME_MAX_LEN,
              "mock-loopback-ep-%lu",
              static_cast<unsigned long>(s.next_ep_id++));
+    *addrlen = LF_EP_NAME_MAX_LEN;
     s.eps[reinterpret_cast<fid_ep *>(fid)].name =
         std::string(static_cast<const char *>(addr), LF_EP_NAME_MAX_LEN);
     return 0;
@@ -311,6 +317,7 @@ epSenddata(struct fid_ep *ep,
             s.hold_timed_out = true;
         }
         s.holding = false;
+        s.hold_notification = false;
     }
 
     Ep &src = s.eps[ep];
@@ -431,8 +438,8 @@ mock_loopback_install() {
 }
 
 // Make the k-th write with remote CQ data from now on (0-based) fail with a CQ error; -1 for
-// none. With hold_writes > 0, hold the next notification until that many writes were posted and
-// their completions processed. Also clears the counters.
+// none. With hold_writes > 0, hold the next notification once, until that many writes were
+// posted and their completions processed. Also clears the counters.
 [[maybe_unused]] static void
 mock_loopback_arm(long fail_write_index, long hold_writes) {
     auto &s = mock_loopback::state();
