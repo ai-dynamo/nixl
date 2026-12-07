@@ -52,14 +52,23 @@ cd ${INSTALL_DIR}
 DEFAULT_NB_PARAMS="--filepath /tmp --total_buffer_size 80000000 --start_block_size 16384 --max_block_size 16384 --start_batch_size 4 --max_batch_size 4"
 
 run_nixlbench_one_worker() {
-    args="$@"
-    ./bin/nixlbench $DEFAULT_NB_PARAMS $args
+    ./bin/nixlbench $DEFAULT_NB_PARAMS "$@"
 }
 
 for op_type in READ WRITE; do
     run_nixlbench_one_worker --backend POSIX --op_type $op_type --check_consistency
 done
 
+
+# Both phases are below pipeline depth, and measurement is shorter than warmup.
+(
+    REGRESSION_DIR=$(mktemp -d)
+    trap 'rm -rf "$REGRESSION_DIR"' EXIT
+    run_nixlbench_one_worker --backend POSIX --op_type WRITE --check_consistency \
+        --filenames "$REGRESSION_DIR/pipeline" --total_buffer_size 262144 \
+        --num_threads 1 --pipeline_depth 4 --num_iter 2 --warmup_iter 3 \
+        --large_blk_iter_ftr 1
+)
 
 # REDIS storage backend: single-process, no peer, no runtime coordinator needed
 trap 'kill -9 ${REDIS_PID:-} 2>/dev/null || true' EXIT
@@ -213,6 +222,15 @@ if $HAS_GPU ; then
             done
         done
     done
+    # Device API GET on the native QP pool (build.sh enables it with DOCA 3.5+):
+    # 4 THREAD-level groups and 2 WARP-level groups, sharing 2 channels.
+    if pkg-config --atleast-version=3.5 doca-gpunetio 2>/dev/null; then
+        for num_threads in 4 64; do
+            NIXL_LOG_LEVEL=INFO run_nixlbench_two_workers_gpunetio --backend GPUNETIO --use_device_api --op_type READ --initiator_seg_type VRAM --target_seg_type VRAM --check_consistency --num_threads=$num_threads --device_channel_num=2
+        done
+    else
+        echo "DOCA 3.5+ not found, skipping GPUNETIO Device API GET tests"
+    fi
 fi
 
 kill -9 $ETCD_PID 2>/dev/null || true
