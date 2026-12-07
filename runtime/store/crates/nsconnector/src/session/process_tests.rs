@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
 use crate::{CompletionMetadata, CompletionStatus};
+use nixl_store_ipc::session::RequestItem;
 use std::time::Instant;
 #[path = "../../tests/common/mod.rs"]
 mod common;

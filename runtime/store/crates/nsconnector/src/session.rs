@@ -14,7 +14,7 @@ use nixl_store_ipc::{
         ConnectorPoll, ConnectorWaiting, CopyDone, Outstanding, PublicationError, Ready, Taken,
         Token,
     },
-    session::{ConnectorMessage, Received, Request, RequestItem, Requests},
+    session::{ConnectorMessage, Received, Request, Requests},
 };
 use nixl_store_types::internal::{Assignment, RecordIndex};
 use rustix::event::{PollFd, PollFlags};
@@ -1184,18 +1184,11 @@ impl Session {
         {
             Ok((token, work)) => {
                 let operation = self.active[i].as_mut().unwrap();
-                let kind = RequestItem {
-                    operation: token.assignment().operation,
-                    record: index,
-                    key: Vec::new(),
-                    request: operation.request,
-                }
-                .kind();
                 let payload = Arc::new(Mutex::new(Some(CopyData {
                     memory: operation.memory.take().unwrap(),
                     mapping,
                     grant,
-                    kind,
+                    kind: operation.request.kind(),
                 })));
                 let assignment = token.assignment();
                 let clock = Arc::new(crate::copy::CallbackClock::default());

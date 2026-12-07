@@ -88,12 +88,14 @@ impl Requests {
     /// appears twice in it. The record of each item is checked separately,
     /// when NSClient accepts it.
     fn check(&self) -> Result<(), MessageFault> {
-        if self.items.is_empty() {
-            return Err(MessageFault::Empty);
-        }
-        let mut records = HashSet::with_capacity(self.items.len());
-        let mut operations = HashSet::with_capacity(self.items.len());
-        for item in &self.items {
+        let items = match self.items.as_slice() {
+            [] => return Err(MessageFault::Empty),
+            [_] => return Ok(()),
+            items => items,
+        };
+        let mut records = HashSet::with_capacity(items.len());
+        let mut operations = HashSet::with_capacity(items.len());
+        for item in items {
             if !records.insert(item.record) {
                 return Err(MessageFault::RepeatedRecord(item.record));
             }
@@ -126,13 +128,7 @@ impl RequestItem {
 
     /// The record kind of the item's operation.
     pub fn kind(&self) -> CompletionKind {
-        match self.request {
-            Request::Put(_) => CompletionKind::Put,
-            Request::Upsert(_) => CompletionKind::Upsert,
-            Request::Get(_) => CompletionKind::Get,
-            Request::SizeQuery => CompletionKind::SizeQuery,
-            Request::Clear => CompletionKind::Clear,
-        }
+        self.request.kind()
     }
 
     /// The record assignment the item names within `session`.
@@ -153,6 +149,19 @@ pub enum Request {
     Get(CopyArgs),
     SizeQuery,
     Clear,
+}
+
+impl Request {
+    /// The completion record kind for this operation.
+    pub fn kind(self) -> CompletionKind {
+        match self {
+            Self::Put(_) => CompletionKind::Put,
+            Self::Upsert(_) => CompletionKind::Upsert,
+            Self::Get(_) => CompletionKind::Get,
+            Self::SizeQuery => CompletionKind::SizeQuery,
+            Self::Clear => CompletionKind::Clear,
+        }
+    }
 }
 
 /// The arguments of an operation that copies a value.
@@ -376,9 +385,10 @@ mod tests {
     }
 
     #[test]
-    fn check_rejects_empty_and_repeated_items() {
+    fn check_rejects_only_empty_or_repeated_items() {
         let requests = |items| ConnectorMessage::Requests(Requests { items });
         assert_eq!(requests(vec![]).check(), Err(MessageFault::Empty));
+        assert_eq!(requests(vec![clear(1, 0)]).check(), Ok(()));
         assert_eq!(
             requests(vec![clear(1, 0), clear(2, 0)]).check(),
             Err(MessageFault::RepeatedRecord(RecordIndex::new(0)))
