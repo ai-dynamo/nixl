@@ -2208,11 +2208,14 @@ nixlAgentData::selectBackendAndPopulateDescs(const nixl_opt_args_t *extra_params
                                              nixlBackendEngine *&engine,
                                              nixl_meta_dlist_t &initiator_descs,
                                              nixl_meta_dlist_t &target_descs) const {
-    // Backends that support the corresponding memories both locally and remotely
-    backend_mask_t backends = getBackends(extra_params, localSection_, local_descs.getType()) &
-        getBackends(extra_params, remote_section, remote_descs.getType());
-    const std::string_view backend_str =
-        (extra_params && !extra_params->backends.empty()) ? "requested backend" : "backend";
+    const bool requested = extra_params && !extra_params->backends.empty();
+    backend_mask_t backends = getBackends(extra_params, localSection_, local_descs.getType());
+    if (!requested) {
+        // Keep only the backends that also support the remote memory
+        backends &= getBackends(nullptr, remote_section, remote_descs.getType());
+    }
+
+    const std::string_view backend_str = requested ? "requested backend" : "backend";
     if (backends == 0) {
         NIXL_ERROR_FUNC << "no " << backend_str << " found to be able to do the transfer";
         return NIXL_ERR_NOT_FOUND;
