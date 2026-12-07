@@ -417,6 +417,7 @@ nixlLibfabricBackendH::init_request_tracking(size_t num_requests) {
     completed_requests_.store(0);
     successful_requests_.store(0);
     error_status_.store(NIXL_SUCCESS);
+    xfer_error_sent_.store(false);
     NIXL_DEBUG << "Initialized request tracking for " << num_requests << " requests";
 }
 

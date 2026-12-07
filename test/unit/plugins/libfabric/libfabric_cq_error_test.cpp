@@ -21,7 +21,8 @@
 //  - a failed write is reported to the caller, and never as success by postXfer's immediate
 //    completion check;
 //  - the notification is still delivered: the initiator tells itself, through the transfer-error
-//    message, how many writes will arrive, so the pending notification is released.
+//    message, how many writes will arrive, so the pending notification is released;
+//  - the same holds for every post of a handle that is reposted after a failed transfer.
 
 #include <chrono>
 #include <cstdint>
@@ -83,6 +84,7 @@ struct Case {
     size_t desc_size;
     long fail_write_index; // -1: no failure
     bool hold_notification; // force postXfer's immediate completion check to see the result
+    int posts = 1; // posts of the same handle, each checked like the first
 };
 
 class Fixture {
@@ -121,8 +123,6 @@ public:
         cout << "--- " << c.name << endl;
         uint8_t *src = buf_.data();
         uint8_t *dst = buf_.data() + total_;
-        memset(src, 0x5a, c.descs * c.desc_size);
-        memset(dst, 0, c.descs * c.desc_size);
 
         nixl_meta_dlist_t src_descs(DRAM_SEG), dst_descs(DRAM_SEG);
         for (size_t k = 0; k < c.descs; k++) {
@@ -137,16 +137,43 @@ public:
             dst_descs.addDesc(d);
         }
 
-        const string notif = string("notif-") + c.name;
         nixl_opt_b_args_t opt;
         opt.hasNotif = true;
-        opt.notifMsg = notif;
+        opt.notifMsg = string("notif-") + c.name;
 
         nixlBackendReqH *handle = nullptr;
         if (engine_->prepXfer(NIXL_WRITE, src_descs, dst_descs, kAgent, handle, &opt) !=
             NIXL_SUCCESS) {
             return fail(c, "prepXfer failed");
         }
+
+        for (int p = 0; p < c.posts; p++) {
+            // A distinct message per post, so a notification left over from an earlier post
+            // cannot pass for this one
+            opt.notifMsg = string("notif-") + c.name + "-" + to_string(p);
+            if (postAndCheck(c, p, handle, src_descs, dst_descs, opt) != 0) {
+                return 1;
+            }
+        }
+        engine_->releaseReqH(handle);
+        cout << "PASS " << c.name << endl;
+        return 0;
+    }
+
+private:
+    // Posts handle once and checks the result and the notification. Returns 0 on success.
+    int
+    postAndCheck(const Case &c,
+                 int p,
+                 nixlBackendReqH *handle,
+                 const nixl_meta_dlist_t &src_descs,
+                 const nixl_meta_dlist_t &dst_descs,
+                 const nixl_opt_b_args_t &opt) {
+        uint8_t *src = buf_.data();
+        uint8_t *dst = buf_.data() + total_;
+        memset(src, 0x5a, c.descs * c.desc_size);
+        memset(dst, 0, c.descs * c.desc_size);
+        const string &notif = opt.notifMsg;
 
         // One write per descriptor: each descriptor is below the striping threshold
         mock_loopback_arm(c.fail_write_index, c.hold_notification ? static_cast<long>(c.descs) : 0);
@@ -168,14 +195,13 @@ public:
             held = ms.notifications_held;
             timed_out = ms.hold_timed_out;
         }
-        cout << "postXfer=" << post << " final=" << status << " writes_failed=" << failed
-             << " notifications_held=" << held << endl;
+        cout << "post=" << p << " postXfer=" << post << " final=" << status
+             << " writes_failed=" << failed << " notifications_held=" << held << endl;
 
         const bool expect_error = c.fail_write_index >= 0;
         if (status == NIXL_IN_PROG) {
             return fail(c, "transfer did not finish");
         }
-        engine_->releaseReqH(handle);
 
         if (c.hold_notification && (held != 1 || timed_out)) {
             return fail(c, "the mock did not hold the notification until the CQs were drained");
@@ -214,13 +240,12 @@ public:
             this_thread::sleep_for(milliseconds(1));
         }
         if (notifs.size() != 1 || notifs[0].first != kAgent || notifs[0].second != notif) {
-            return fail(c, "notification was not delivered exactly once");
+            return fail(c,
+                        "notification of post " + to_string(p) + " was not delivered exactly once");
         }
-        cout << "PASS " << c.name << endl;
         return 0;
     }
 
-private:
     static int
     fail(const Case &c, const string &why) {
         cerr << "FAIL " << c.name << ": " << why << endl;
@@ -251,6 +276,9 @@ main() {
         // The error is found by checkXfer or by postXfer's immediate check, whichever runs first
         {"error_first_write", 64, 4096, 0, false},
         {"error_last_write", 64, 4096, 63, false},
+        // A handle reposted after a failed transfer fails again: the second post must tell the
+        // target too, so its notification is delivered
+        {"error_on_repost", 64, 4096, 5, false, 2},
     };
 
     size_t total = 0;
