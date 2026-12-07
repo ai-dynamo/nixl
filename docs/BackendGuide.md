@@ -124,7 +124,7 @@ A key underlying abstraction for NIXL library is a descriptor list, that is made
 
 ### Strided transfer descriptors
 
-A backend that reports `STRIDED_LOCAL_WRITE` may receive strided local descriptors in prepXfer() for WRITE requests, and one that reports `STRIDED_REMOTE_READ` may receive strided remote descriptors for READ requests. Without these capabilities, every transfer descriptor is contiguous.
+A backend that reports `STRIDED_LOCAL_WRITE` may receive strided local descriptors for WRITE requests, and one that reports `STRIDED_REMOTE_READ` may receive strided remote descriptors for READ requests. The same descriptor lists are passed to prepXfer(), estimateXferCost() and postXfer(). Without these capabilities, every transfer descriptor is contiguous.
 
 `nixl_meta_dlist_t::strides()` lists the strided descriptors of a list, ordered by index. The descriptor at `descIdx` stands for `count` blocks of its `len` bytes, starting at its `addr`, with consecutive block starts `stride` bytes apart. A descriptor without an entry is contiguous. The descriptor at the same index on the other side is contiguous and covers `len * count` bytes, so the blocks map to it in order. Only one side of a request is strided, `count` is greater than 1, `stride` is at least `len` so blocks do not overlap, and all blocks lie within the registration of the descriptor's metadata.
 
