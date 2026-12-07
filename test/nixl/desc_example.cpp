@@ -166,20 +166,20 @@ int main()
     meta3.metadataP = nullptr;
     meta4.metadataP = nullptr;
 
-    nixl_meta_dlist_t dlist1 (DRAM_SEG);
+    nixlDescList<nixlMetaDesc> dlist1 (DRAM_SEG);
     dlist1.addDesc(meta1);
     dlist1.addDesc(meta3);
 
-    nixl_meta_dlist_t dlist2(VRAM_SEG, false);
+    nixlDescList<nixlMetaDesc> dlist2(VRAM_SEG, false);
     dlist2.addDesc(meta3);
     dlist2.addDesc(meta2);
 
-    nixl_meta_dlist_t dlist3(VRAM_SEG, true);
+    nixlDescList<nixlMetaDesc> dlist3(VRAM_SEG, true);
     dlist3.addDesc(meta3);
     dlist3.addDesc(meta2);
 
-    nixl_meta_dlist_t dlist4 (dlist1);
-    nixl_meta_dlist_t dlist5 (VRAM_SEG);
+    nixlDescList<nixlMetaDesc> dlist4 (dlist1);
+    nixlDescList<nixlMetaDesc> dlist5 (VRAM_SEG);
     dlist5 = dlist3;
 
     dlist1.print();

@@ -1994,6 +1994,146 @@ namespace agent {
         EXPECT_EQ(agent->deregisterMem(reg_dlist, &extra_params), NIXL_SUCCESS);
     }
 
+    TEST(agentMakeXferReq, StridedRunFollowsOperationCapability) {
+        constexpr size_t block = 64;
+        constexpr size_t region_blocks = 8;
+        constexpr auto none = nixl_backend_capability_t::NONE;
+        constexpr auto local_write = nixl_backend_capability_t::STRIDED_LOCAL_WRITE;
+        constexpr auto remote_read = nixl_backend_capability_t::STRIDED_REMOTE_READ;
+        constexpr auto both = local_write | remote_read;
+
+        struct piece {
+            size_t localBlock, remoteBlock, count, localStride, remoteStride;
+        };
+
+        struct testCase {
+            nixl_xfer_op_t op;
+            nixl_backend_capability_t capabilities;
+            std::vector<int> local, remote;
+            std::vector<piece> pieces;
+            bool localSparse = false;
+            bool remoteSparse = false;
+        };
+
+        const auto singles = [](const std::vector<int> &local, const std::vector<int> &remote) {
+            std::vector<piece> pieces;
+            for (size_t i = 0; i < local.size(); ++i) {
+                pieces.push_back({size_t(local[i]), size_t(remote[i]), 1, 0, 0});
+            }
+            return pieces;
+        };
+
+        const std::vector<int> strided{1, 3, 5, 7};
+        const std::vector<int> dense{8, 9, 10, 11};
+        const std::vector<int> first{0, 1, 2, 3};
+        const std::vector<testCase> cases = {
+            {NIXL_WRITE, local_write, strided, dense, {{1, 8, 4, 2, 0}}},
+            {NIXL_READ, remote_read, dense, strided, {{8, 1, 4, 0, 2}}},
+            {NIXL_WRITE, none, strided, dense, singles(strided, dense)},
+            {NIXL_WRITE, remote_read, strided, dense, singles(strided, dense)},
+            {NIXL_READ, none, dense, strided, singles(dense, strided)},
+            {NIXL_READ, local_write, dense, strided, singles(dense, strided)},
+            {NIXL_WRITE, both, dense, strided, singles(dense, strided)},
+            {NIXL_READ, both, strided, dense, singles(strided, dense)},
+            {NIXL_WRITE, both, first, dense, {{0, 8, 4, 0, 0}}},
+            {NIXL_READ, both, first, dense, {{0, 8, 4, 0, 0}}},
+            {NIXL_WRITE,
+             local_write,
+             {1, 3, 5, 7, 9, 11},
+             {0, 1, 2, 3, 4, 5},
+             {{1, 0, 4, 2, 0}, {9, 4, 2, 2, 0}}},
+            {NIXL_READ,
+             remote_read,
+             {0, 1, 2, 3, 4, 5},
+             {1, 3, 5, 7, 9, 11},
+             {{0, 1, 4, 0, 2}, {4, 9, 2, 0, 2}}},
+            {NIXL_WRITE, local_write, {0, 2, 4, 6}, {6, 7, 8, 9}, {{0, 6, 2, 2, 0}, {4, 8, 2, 2, 0}}},
+            {NIXL_READ, remote_read, {6, 7, 8, 9}, {0, 2, 4, 6}, {{6, 0, 2, 0, 2}, {8, 4, 2, 0, 2}}},
+            {NIXL_WRITE, local_write, first, dense, {{0, 8, 4, 2, 0}}, true, false},
+            {NIXL_READ, remote_read, dense, first, {{8, 0, 4, 0, 2}}, false, true},
+        };
+        for (const auto &c : cases) {
+            SCOPED_TRACE(testing::Message()
+                         << nixlEnumStrings::xferOpStr(c.op) << " with capabilities "
+                         << static_cast<uint64_t>(c.capabilities) << ", first local index "
+                         << c.local.front() << ", first remote index " << c.remote.front());
+            agentHelper helper(local_agent_name);
+            nixlAgent *agent = helper.getAgent();
+            const auto &engine = helper.getGMockEngine();
+            ON_CALL(engine, capabilities()).WillByDefault(testing::Return(c.capabilities));
+            nixlBackendH *backend = nullptr;
+            nixl_b_params_t params;
+            ASSERT_EQ(helper.createBackendWithGMock(params, backend), NIXL_SUCCESS);
+
+            std::vector<char> memory(2 * region_blocks * block);
+            const auto base = reinterpret_cast<uintptr_t>(memory.data());
+            const uintptr_t second = base + region_blocks * block;
+            nixl_reg_dlist_t reg_dlist(DRAM_SEG);
+            reg_dlist.addDesc(nixlBlobDesc(base, region_blocks * block, 0));
+            reg_dlist.addDesc(nixlBlobDesc(second, region_blocks * block, 0));
+            nixl_opt_args_t extra_params;
+            extra_params.backends.push_back(backend);
+            ASSERT_EQ(agent->registerMem(reg_dlist, &extra_params), NIXL_SUCCESS);
+
+            nixl_stride_dlist_t dense_list(DRAM_SEG);
+            dense_list.emplace(base, block, 0, block, region_blocks);
+            dense_list.emplace(second, block, 0, block, region_blocks);
+            nixl_stride_dlist_t sparse_list(DRAM_SEG);
+            sparse_list.emplace(base, block, 0, 2 * block, region_blocks / 2);
+            nixlDlistH *local_side = nullptr;
+            nixlDlistH *remote_side = nullptr;
+            ASSERT_EQ(agent->prepXferDlist(
+                          c.localSparse ? sparse_list : dense_list, local_side, &extra_params),
+                      NIXL_SUCCESS);
+            ASSERT_EQ(agent->prepXferDlist(local_agent_name,
+                                           c.remoteSparse ? sparse_list : dense_list,
+                                           remote_side,
+                                           &extra_params),
+                      NIXL_SUCCESS);
+
+            nixl_meta_dlist_t src(DRAM_SEG), dst(DRAM_SEG);
+            nixl_xfer_op_t op = NIXL_WRITE;
+            EXPECT_CALL(engine, prepXfer)
+                .WillOnce(testing::DoAll(testing::SaveArg<0>(&op),
+                                         testing::SaveArg<1>(&src),
+                                         testing::SaveArg<2>(&dst),
+                                         testing::Return(NIXL_SUCCESS)));
+            nixlXferReqH *req = nullptr;
+            ASSERT_EQ(agent->makeXferReq(
+                          c.op, *local_side, c.local, *remote_side, c.remote, req, &extra_params),
+                      NIXL_SUCCESS);
+            EXPECT_EQ(op, c.op);
+            ASSERT_EQ(static_cast<size_t>(src.descCount()), c.pieces.size());
+            ASSERT_EQ(dst.descCount(), src.descCount());
+
+            std::vector<nixlDescStride> src_strides, dst_strides;
+            const auto expect_desc = [&](const nixlMetaDesc &desc,
+                                         size_t idx,
+                                         size_t first_block,
+                                         size_t count,
+                                         size_t stride,
+                                         std::vector<nixlDescStride> &strides) {
+                EXPECT_EQ(desc.addr, base + first_block * block);
+                EXPECT_EQ(desc.len, stride ? block : count * block);
+                if (stride) {
+                    strides.push_back({idx, stride * block, count});
+                }
+            };
+            for (size_t i = 0; i < c.pieces.size(); ++i) {
+                const piece &p = c.pieces[i];
+                expect_desc(src[i], i, p.localBlock, p.count, p.localStride, src_strides);
+                expect_desc(dst[i], i, p.remoteBlock, p.count, p.remoteStride, dst_strides);
+            }
+            EXPECT_THAT(src.strides(), testing::ElementsAreArray(src_strides));
+            EXPECT_THAT(dst.strides(), testing::ElementsAreArray(dst_strides));
+            EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
+
+            EXPECT_EQ(agent->releasedDlistH(local_side), NIXL_SUCCESS);
+            EXPECT_EQ(agent->releasedDlistH(remote_side), NIXL_SUCCESS);
+            EXPECT_EQ(agent->deregisterMem(reg_dlist, &extra_params), NIXL_SUCCESS);
+        }
+    }
+
     TEST_F(dualAgentBridgeFixture, CancelOfRequestWithoutBackendSupportDoesNothing) {
         DualAgentSetup s(DRAM_SEG);
         auto &engine = local_agent_helper_->getGMockEngine();
