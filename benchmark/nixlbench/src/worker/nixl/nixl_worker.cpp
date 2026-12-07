@@ -2930,6 +2930,7 @@ xferBenchNixlWorker::transfer(size_t block_size,
     xferBenchStats stats;
     int ret = 0;
 
+    const int workers = xferBenchConfig::workerNum();
     std::cout << "NIXL ownership: mode="
               << (xferBenchConfig::agent_per_thread ? "per-thread" : "shared")
               << " workers=" << workers
