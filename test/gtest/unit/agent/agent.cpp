@@ -2185,8 +2185,8 @@ namespace agent {
                 expect_desc(src[i], i, p.localBlock, p.count, p.localStride, src_strides);
                 expect_desc(dst[i], i, p.remoteBlock, p.count, p.remoteStride, dst_strides);
             }
-            EXPECT_THAT(src.strides(), testing::ElementsAreArray(src_strides));
-            EXPECT_THAT(dst.strides(), testing::ElementsAreArray(dst_strides));
+            EXPECT_EQ(std::vector(src.strides().begin(), src.strides().end()), src_strides);
+            EXPECT_EQ(std::vector(dst.strides().begin(), dst.strides().end()), dst_strides);
             EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
 
             EXPECT_EQ(agent->releasedDlistH(local_side), NIXL_SUCCESS);
