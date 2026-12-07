@@ -222,6 +222,20 @@ TEST_F(secDescListTest, AddRandomBatches) {
     }
 }
 
+TEST_F(secDescListTest, RemoteSlotNormalizesUnboundedDescriptors) {
+    using slot = nixlSecDescList::slot;
+    for (const auto mem : {FILE_SEG, BLK_SEG, OBJ_SEG}) {
+        nixlSecDescList list(mem);
+        nixlSectionDesc desc(4096, 0, 1);
+        const auto [index, state] = list.findSlot(desc);
+        ASSERT_EQ(state, slot::FREE);
+        list.addDescAt(index, std::move(desc));
+        EXPECT_EQ(list[index].len, SIZE_MAX);
+        EXPECT_EQ(list.findSlot(nixlBasicDesc(4096, 0, 1)).second, slot::EXACT);
+        EXPECT_EQ(list.findSlot(nixlBasicDesc(8192, 64, 1)).second, slot::OVERLAP);
+    }
+}
+
 TEST_F(secDescListTest, ZeroLenFileSegQuery) {
     nixlSecDescList list(FILE_SEG);
     // Simulate addDescList behavior: zero-length FILE_SEG is stored as SIZE_MAX

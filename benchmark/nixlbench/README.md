@@ -46,7 +46,7 @@ A comprehensive benchmarking tool for the NVIDIA Inference Xfer Library (NIXL) t
 
 - **Multiple Communication Backends**: UCX, GPUNETIO, Mooncake, Libfabric for network communication
 - **Storage Backend Support**: GDS, GDS_MT, AIS, POSIX, HF3FS, OBJ (S3), AZURE_BLOB,
-  GUSLI, INFINIA, DAOS for storage operations
+  GUSLI, INFINIA, DAOS, WQS for storage operations
 - **Flexible Communication Patterns**:
   - **Pairwise**: Point-to-point communication between pairs
   - **Many-to-one**: Multiple initiators to single target
@@ -579,6 +579,16 @@ wait
   --backend UCX --num_threads 4 --enable_pt --progress_threads 2
 ```
 
+### Pipeline depth
+
+For NIXL workers, descriptor depth is the smaller of the configured pipeline depth
+and the larger per-worker iteration count across warmup and measurement, after
+iteration rounding and the large-block reduction. Each phase caps active requests
+to its iteration count while preserving each request's batch size.
+
+The POSIX integration tests cover short READ/WRITE phases, capped WRITE byte
+boundaries, large blocks with multiple workers, and phase warning behavior.
+
 ### Command Line Options
 
 #### Core Configuration
@@ -587,7 +597,7 @@ wait
 --config_file PATH         # Configuration file (default: NONE)
 --runtime_type NAME        # Type of runtime to use [ETCD, ASIO] (default: ETCD)
 --worker_type NAME         # Worker to use to transfer data [nixl, nvshmem] (default: nixl)
---backend NAME             # Communication backend [UCX, GDS, GDS_MT, AIS, POSIX, GPUNETIO, MOONCAKE, HF3FS, OBJ, AZURE_BLOB, GUSLI, INFINIA, DAOS] (default: UCX)
+--backend NAME             # Communication backend [UCX, GDS, GDS_MT, AIS, POSIX, GPUNETIO, MOONCAKE, HF3FS, OBJ, AZURE_BLOB, GUSLI, INFINIA, DAOS, WQS] (default: UCX)
 --benchmark_group NAME     # Name of benchmark group for parallel runs (default: default)
 ```
 
@@ -640,7 +650,15 @@ devices can differ between the initiator and target processes.
 --asio_address IP          # ASIO TCP address used by both two-node instances (default: 127.0.0.1)
 --asio_port PORT           # ASIO TCP port used by both two-node instances (default: 12345)
 --etcd_endpoints URL       # ETCD server URL when using --runtime_type ETCD
+--etcd_barrier_poll_ms MS  # Interval at which the ETCD runtime polls a barrier, in ms, 1 to 3000 (default: 3000)
 ```
+
+With `--runtime_type ETCD`, a rank leaves a barrier at its first poll after the last rank arrives,
+so the ranks leave up to one `--etcd_barrier_poll_ms` apart. In SG pairwise mode each initiator
+times its own loop after a barrier and Aggregate B/W sums their rates, so the loops should run
+over the same window, much longer than the interval. Smaller values (e.g. 10) narrow the spread
+but increase load on the etcd server while ranks wait. The barrier timeout does not depend on the
+interval (see [Using ETCD for Coordination](#using-etcd-for-coordination)).
 
 #### Storage Backend Options (GDS, GDS_MT, AIS, POSIX, HF3FS, OBJ, AZURE_BLOB, DAOS)
 ```
@@ -828,7 +846,7 @@ sudo systemctl start etcd && sudo systemctl enable etcd
 
 1. Ensure an ETCD server is running.
 2. Launch multiple nixlbench instances pointing to the same ETCD server
-3. Multiple instances should be launched within the default timeout of 60s.
+3. Multiple instances should be launched within the barrier timeout of 180 seconds, which does not depend on `--etcd_barrier_poll_ms`.
 
 **For single-instance storage benchmarks:**
 
@@ -851,7 +869,7 @@ sudo systemctl start etcd && sudo systemctl enable etcd
 ./nixlbench --runtime_type ETCD --etcd_endpoints http://etcd-server:2379 \
   --backend UCX --initiator_seg_type VRAM --target_seg_type VRAM
 ```
-The workers automatically coordinate ranks through ETCD as they connect. Note, the second nixlbench should be started within 60s, otherwise the first instance will stop with an error in the barrier.
+The workers automatically coordinate ranks through ETCD as they connect. Note, the second nixlbench should be started within the barrier timeout above, otherwise the first instance will stop with an error in the barrier.
 
 ### Backend-Specific Examples
 
@@ -1052,6 +1070,67 @@ EOF
 ```bash
 # NVSHMEM (GPU-only, VRAM required)
 ./nixlbench --etcd_endpoints http://etcd-server:2379 --worker_type nvshmem --initiator_seg_type VRAM --target_seg_type VRAM
+```
+
+### WQS storage backend
+
+WQS transfers complete objects between DRAM and a local wqsd. Build NIXL with
+WQS enabled, then build nixlbench against that NIXL installation. The benchmark
+uses NIXL APIs for object preparation and verification; it does not link directly
+against the WQS SDK or use an external storage CLI. See the
+[WQS backend prerequisites and mock SDK instructions](../../src/plugins/wqs/README.md).
+
+```bash
+# WRITE with read-back verification, sweeping object and batch sizes
+./nixlbench --backend WQS --op_type WRITE --check_consistency \
+  --use_hugepages \
+  --wqs_unix_path /var/run/wds/wqs \
+  --wqs_staging_pool_bytes 536870912 \
+  --total_buffer_size 16777216 \
+  --start_block_size 4096 --max_block_size 1048576 \
+  --start_batch_size 1 --max_batch_size 8
+
+# READ; objects are populated before timing starts
+./nixlbench --backend WQS --op_type READ --check_consistency \
+  --use_hugepages \
+  --wqs_unix_path /var/run/wds/wqs \
+  --wqs_staging_pool_bytes 536870912 \
+  --total_buffer_size 16777216 \
+  --start_block_size 4096 --max_block_size 1048576 \
+  --start_batch_size 1 --max_batch_size 8 --enable_pt
+```
+
+| Option | Default | WQS backend parameter |
+| --- | --- | --- |
+| `--wqs_unix_path` | `/var/run/wds/wqs` | `unix_path` |
+| `--wqs_staging_pool_bytes` | `1073741824` | `staging_pool_bytes` |
+| `--wqs_max_inflight` | `64` | `max_inflight` |
+| `--wqs_max_batch_entries` | `64` | `max_batch_entries` |
+| `--wqs_payload_bytes` | `8192` | `payload_bytes` |
+| `--wqs_key_prefix` | empty | `key_prefix` |
+| `--use_hugepages` | `false` | `use_hugepages`; production WQS requires `true` |
+
+The same option names can be set in the TOML configuration file. Parameters are
+passed through NIXL's standard backend parameter map. No ETCD service is needed
+for a standalone storage run. Use DRAM initiator buffers; VRAM and byte-aligned
+partial-object randomization are unsupported. Block-aligned randomization,
+multiple threads, pipelining, and prepared transfer lists are supported.
+
+Each sweep entry gets fresh keys and exact object lengths. READ setup writes the
+target pattern and resets the caller buffers before measurement. With
+`--check_consistency`, WRITE results are read back after measurement. Object
+preparation and verification are excluded from reported transfer timings.
+Objects remain in WQS for storage eviction after their NIXL registrations are
+released; use a benchmark-specific key prefix and account for this storage use.
+The public mock SDK validates correctness only and does not measure WQS storage
+performance.
+
+The opt-in WQS integration tests require that mock SDK. Ordinary-memory cases
+run without reserved hugepages; hugepage cases skip when the required pages are
+unavailable. With a debug benchmark build and tests enabled, run:
+
+```bash
+NIXLBENCH_WQS_MOCK_TEST=1 meson test -C build-bench --suite nixlbench --print-errorlogs
 ```
 
 ### DAOS Backend
