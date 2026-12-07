@@ -90,6 +90,13 @@ if get_option('buildtype') == 'release'
   add_global_arguments(abseil_flags, language: 'cpp')
 endif
 
+# Configure NDEBUG for release builds. Used by Abseil to strip DCHECK assertions,
+# DVLOG and the Mutex deadlock detector at compile time. Global so that the
+# Abseil subproject fallback is built with the same setting as NIXL itself.
+if get_option('buildtype') == 'release'
+  add_global_arguments('-DNDEBUG', language: 'cpp')
+endif
+
 # Sanitizer build, selected with -Dsanitizer=. Maps to -fsanitize and folds in
 # the third-party build workarounds so a plain `-Dsanitizer=...` build compiles:
 #  - undefined: GCC's UBSan null checks break Abseil's constexpr function-pointer
@@ -190,46 +197,6 @@ else
             section: 'Dependencies')
 endif
 
-# Search for Abseil dependencies in the system first
-absl_base_dep = dependency('absl_base', required: false)
-absl_log_dep = dependency('absl_log', required: false)
-absl_log_initialize_dep = dependency('absl_log_initialize', required: false)
-absl_flat_hash_map_dep = dependency('absl_flat_hash_map', required: false)
-absl_status_dep = dependency('absl_status', required: false)
-absl_statusor_dep = dependency('absl_statusor', required: false)
-absl_strings_dep = dependency('absl_strings', required: false)
-absl_synchronization_dep = dependency('absl_synchronization', required: false)
-absl_time_dep = dependency('absl_time', required: false)
-
-if absl_base_dep.found() and not absl_log_dep.found()
-  error('Your Abseil version is too old: found absl_base but missing support for absl_log. ' +
-        'Cannot fallback to subproject because that would result in a mix of Abseil versions at runtime. ' +
-        'Please install a recent Abseil from source on your system and remove old libabsl & libabsl-dev packages.')
-endif
-
-if not (absl_log_dep.found() and
-        absl_log_initialize_dep.found() and
-        absl_flat_hash_map_dep.found() and
-        absl_status_dep.found() and
-        absl_statusor_dep.found() and
-        absl_strings_dep.found() and
-        absl_synchronization_dep.found() and
-        absl_time_dep.found())
-  message('System Abseil missing required components; using subproject fallback')
-  abseil_proj = subproject('abseil-cpp')
-  absl_log_dep = abseil_proj.get_variable('absl_log_dep')
-  absl_log_initialize_dep = absl_log_dep
-  absl_flat_hash_map_dep = abseil_proj.get_variable('absl_container_dep')
-  absl_status_dep = abseil_proj.get_variable('absl_status_dep')
-  absl_statusor_dep = absl_status_dep
-  absl_strings_dep = abseil_proj.get_variable('absl_strings_dep')
-  absl_synchronization_dep = abseil_proj.get_variable('absl_synchronization_dep')
-  absl_time_dep = abseil_proj.get_variable('absl_time_dep')
-  summary({'Abseil source': 'subproject'}, section: 'Dependencies')
-else
-  message('Using system Abseil dependencies')
-  summary({'Abseil source': 'system'}, section: 'Dependencies')
-endif
 taskflow_proj = dependency('taskflow', fallback: ['taskflow', 'taskflow_dep'])
 
 cuda_inc_path = get_option('cudapath_inc')
@@ -576,12 +543,6 @@ if get_option('disable_rocm_ais_backend')
     add_project_arguments('-DDISABLE_AIS_BACKEND', language: 'cpp')
 endif
 
-# Configure NDEBUG for release builds
-if get_option('buildtype') == 'release'
-    # Used by Abseil to strip DCHECK assertions and DVLOG at compile time
-    add_project_arguments('-DNDEBUG', language: 'cpp')
-endif
-
 # ---- Tracing (nixl::trace) -------------------------------------------------
 # Two gates: build/packaging (which backend plugins are built, as separate .so
 # modules under src/plugins/tracing) and runtime (which built plugins the caller
@@ -656,6 +617,69 @@ if get_option('buildtype') == 'debug'
     add_project_arguments('-DNIXL_USE_PLUGIN_FILE="' + plugin_build_dir + '/pluginlist"',  language: 'cpp')
     plugfile = join_paths(plugin_build_dir, 'pluginlist')
     run_command('truncate', '-s 0', plugfile, check: true)
+endif
+
+# Search for Abseil dependencies in the system first.
+# NOTE: Must stay after all add_project_arguments() calls, because the subproject
+# fallback declares a build target and Meson forbids project arguments after that.
+absl_base_dep = dependency('absl_base', required: false)
+absl_log_dep = dependency('absl_log', required: false)
+absl_log_initialize_dep = dependency('absl_log_initialize', required: false)
+absl_flat_hash_map_dep = dependency('absl_flat_hash_map', required: false)
+absl_status_dep = dependency('absl_status', required: false)
+absl_statusor_dep = dependency('absl_statusor', required: false)
+absl_strings_dep = dependency('absl_strings', required: false)
+absl_synchronization_dep = dependency('absl_synchronization', required: false)
+absl_time_dep = dependency('absl_time', required: false)
+
+if absl_base_dep.found() and not absl_log_dep.found()
+  error('Your Abseil version is too old: found absl_base but missing support for absl_log. ' +
+        'Cannot fallback to subproject because that would result in a mix of Abseil versions at runtime. ' +
+        'Please install a recent Abseil from source on your system and remove old libabsl & libabsl-dev packages.')
+endif
+
+# A lookup can also resolve to the subproject's static archives, e.g. with
+# --force-fallback-for=absl_base, so those must take the bundling path below too.
+absl_use_subproject = false
+foreach dep : [absl_log_dep, absl_log_initialize_dep, absl_flat_hash_map_dep, absl_status_dep,
+               absl_statusor_dep, absl_strings_dep, absl_synchronization_dep, absl_time_dep]
+  absl_use_subproject = absl_use_subproject or not dep.found() or dep.type_name() == 'internal'
+endforeach
+
+if absl_use_subproject
+  message('System Abseil missing required components or fallback forced; using subproject')
+  abseil_proj = subproject('abseil-cpp')
+  # The subproject only builds static archives. Each NIXL shared library linking
+  # them would carry its own copy of Abseil's global state (e.g. the Mutex
+  # deadlock detection graph), and the copies corrupt each other at runtime.
+  # Bundle the archives into one shared library that all NIXL targets link.
+  # absl_synchronization is not linked whole: the wrap does not build
+  # absl/base/internal/tracing.cc, which absl::Notification and
+  # absl::BlockingCounter need, so only take what the other components use.
+  absl_static_libs = []
+  foreach component : ['base', 'container', 'crc', 'debugging', 'flags', 'hash', 'log',
+                       'numeric', 'profiling', 'status', 'strings', 'time']
+    absl_static_libs += abseil_proj.get_variable('absl_' + component + '_lib')
+  endforeach
+  nixl_absl_lib = shared_library('nixl_absl',
+      link_whole: absl_static_libs,
+      link_with: abseil_proj.get_variable('absl_synchronization_lib'),
+      install: true)
+  absl_dep = declare_dependency(
+      include_directories: abseil_proj.get_variable('absl_include_dir'),
+      link_with: nixl_absl_lib)
+  absl_log_dep = absl_dep
+  absl_log_initialize_dep = absl_dep
+  absl_flat_hash_map_dep = absl_dep
+  absl_status_dep = absl_dep
+  absl_statusor_dep = absl_dep
+  absl_strings_dep = absl_dep
+  absl_synchronization_dep = absl_dep
+  absl_time_dep = absl_dep
+  summary({'Abseil source': 'subproject'}, section: 'Dependencies')
+else
+  message('Using system Abseil dependencies')
+  summary({'Abseil source': 'system'}, section: 'Dependencies')
 endif
 
 nixl_inc_dirs = include_directories('src/api/cpp', 'src/api/cpp/backend', 'src/infra', 'src/core', 'src/core/telemetry')
