@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -2263,6 +2264,45 @@ namespace agent {
             EXPECT_EQ(agent->releasedDlistH(remote_side), NIXL_SUCCESS);
             EXPECT_EQ(agent->deregisterMem(reg_dlist, &extra_params), NIXL_SUCCESS);
         }
+    }
+
+    TEST(agentPrepXferDlist, StrideDlistIsLimitedToIntIndices) {
+        agentHelper helper(local_agent_name);
+        nixlAgent *agent = helper.getAgent();
+        nixlBackendH *backend = nullptr;
+        nixl_b_params_t params;
+        ASSERT_EQ(helper.createBackendWithGMock(params, backend), NIXL_SUCCESS);
+
+        // The mock backend never touches the registered range.
+        constexpr uintptr_t base = uintptr_t{1} << 40;
+        constexpr size_t max_blocks = size_t{std::numeric_limits<int>::max()} + 1;
+        nixl_reg_dlist_t reg_dlist(DRAM_SEG);
+        reg_dlist.addDesc(nixlBlobDesc(base, 2 * max_blocks, 0));
+        nixl_opt_args_t extra_params;
+        extra_params.backends.push_back(backend);
+        ASSERT_EQ(agent->registerMem(reg_dlist, &extra_params), NIXL_SUCCESS);
+
+        nixl_stride_dlist_t fits(DRAM_SEG);
+        fits.addDesc(nixlStrideDesc(base, 1, 0, 1, max_blocks - 2));
+        fits.addDesc(nixlStrideDesc(base, 1, 0, 1, 2));
+        nixlDlistH *dlist_hndl = nullptr;
+        ASSERT_EQ(agent->prepXferDlist(fits, dlist_hndl, &extra_params), NIXL_SUCCESS);
+        EXPECT_EQ(agent->releasedDlistH(dlist_hndl), NIXL_SUCCESS);
+
+        nixl_stride_dlist_t single(DRAM_SEG);
+        single.addDesc(nixlStrideDesc(base, 1, 0, 1, max_blocks + 1));
+        dlist_hndl = nullptr;
+        EXPECT_EQ(agent->prepXferDlist(single, dlist_hndl, &extra_params), NIXL_ERR_NOT_FOUND);
+        EXPECT_EQ(dlist_hndl, nullptr);
+
+        nixl_stride_dlist_t total(DRAM_SEG);
+        total.addDesc(nixlStrideDesc(base, 1, 0, 1, max_blocks - 2));
+        total.addDesc(nixlStrideDesc(base, 1, 0, 1, 3));
+        dlist_hndl = nullptr;
+        EXPECT_EQ(agent->prepXferDlist(total, dlist_hndl, &extra_params), NIXL_ERR_NOT_FOUND);
+        EXPECT_EQ(dlist_hndl, nullptr);
+
+        EXPECT_EQ(agent->deregisterMem(reg_dlist, &extra_params), NIXL_SUCCESS);
     }
 
     TEST_F(dualAgentBridgeFixture, CancelOfRequestWithoutBackendSupportDoesNothing) {
