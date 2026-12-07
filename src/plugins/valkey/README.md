@@ -101,7 +101,7 @@ RDMA:
 |---|---|---|
 | `rdma_provider` | `efa-direct` | `efa-direct` on EFA hosts; `tcp` for development against an `Emulated` server |
 | `rdma_interface` | empty | fabric domain to use when the host has several |
-| `transfer_timeout_ms` | `0` | abort a transfer that has not completed within this time; `0` waits for the server indefinitely (see [Limitations](#limitations)) |
+| `transfer_timeout_ms` | `0` | cancel a transfer still running after this time; `0` never cancels (see [Limitations](#limitations)) |
 | `write_checksum` | `false` | `true` makes the server verify a CRC-32c of every write, at the cost of one CPU pass over the data; reads are always verified |
 
 At runtime GLIDE loads libfabric with `dlopen`, looking under `/opt/amazon/efa` first. Set `GLIDE_LIBFABRIC_PATH` to use a different libfabric.
@@ -132,7 +132,7 @@ agent.createBackend("VALKEY", params, backend);
 | Local buffer | `DRAM_SEG` | address and length of a registered host buffer |
 | Valkey object | `OBJ_SEG` | `metaInfo` is the key; if empty, the decimal `devId` is the key. `len` is the object size |
 
-`key_prefix` is prepended to the key in either case. A descriptor always covers one whole object, so the `OBJ_SEG` offset (`addr`) must be 0 and the local descriptor's `len` must equal the object's size.
+`key_prefix` is prepended to the key in either case. A descriptor always covers one whole object: the `OBJ_SEG` offset (`addr`) must be 0, both descriptors' `len` must equal the object's size, and the local window must lie inside a registered `DRAM_SEG` region.
 
 Register one large `DRAM_SEG` region (for example a whole KV pool) rather than many small ones. Each transfer uses just its descriptor's window of the region, and each registration is replicated across all `num_workers` clients (see [Limitations](#limitations)).
 
@@ -148,10 +148,11 @@ A read of a missing key fails with `NIXL_ERR_NOT_FOUND`; a read of an object who
 
 ## Limitations
 
-- **Whole objects only.** The module has no range commands, so a descriptor cannot address part of an object. An `OBJ_SEG` offset other than 0, or a local buffer shorter than the object, fails with `NIXL_ERR_NOT_SUPPORTED`.
+- **Whole objects only.** The module has no range commands, so a descriptor cannot address part of an object. A nonzero `OBJ_SEG` offset or a length other than the object's size fails with `NIXL_ERR_NOT_SUPPORTED`.
 - **Host memory only.** GLIDE registers host memory (no `FI_HMEM`), so `VRAM_SEG` is not supported yet.
-- **A stalled transfer is only detected by `transfer_timeout_ms`.** The server sets no completion deadline, so with the default `0` a transfer the server never completes blocks `releaseReqH`, and `deregisterMem` of its region, forever. Set `transfer_timeout_ms` in production. Leave plenty of headroom over the time a normal transfer of your largest object takes, because a timeout cancels the transfer and drops the worker's connection, and the worker must then reconnect and re-register every region.
+- **A stalled transfer is only detected by `transfer_timeout_ms`.** The server sets no completion deadline, so with the default `0` a transfer the server never completes stays in progress, and `deregisterMem` of its region and backend shutdown wait for it forever. Set `transfer_timeout_ms` in production, with headroom over a normal transfer of your largest object: a timeout drops the worker's connection, and the worker must reconnect and register its regions again. If GLIDE cannot revoke the region, the cancelled transfer still waits for the server or the connection.
 - **Registration cost scales with `num_workers`.** Every worker's client registers each `DRAM_SEG` region, so the RDMA device sees `region size × num_workers`. Past the device's registration limit `registerMem` fails with `NIXL_ERR_BACKEND`. Prefer fewer, larger regions.
+- **GLIDE can keep memory registered for good.** If closing an RDMA region fails, which takes a device or driver error, the region's transfers and its `deregisterMem` fail with `NIXL_ERR_BACKEND`, and so does a `registerMem` that rolls back. The agent still reports the deregistration as successful, so keep that buffer allocated until the process exits.
 
 ## How it works
 
@@ -163,6 +164,16 @@ valkey_plugin.cpp      plugin registration
 
 Commands and replies travel over RESP as usual. The payload does not: the plugin passes the NIXL buffer to GLIDE's RDMA C API, and the server reads or writes it directly.
 
-`postXfer` validates every descriptor, then queues one job per descriptor for a pool of `num_workers` threads. Each worker owns a blocking GLIDE client that runs one transfer at a time, so `num_workers` is the transfer concurrency. A separate client without RDMA serves `queryMem`; in cluster mode it is a non-atomic batch across nodes.
+`postXfer` validates every descriptor, then queues one job per descriptor for a pool of `num_workers` threads. Each worker owns a blocking GLIDE client that runs one transfer at a time, so `num_workers` is the transfer concurrency. The job queue is unbounded. A separate client without RDMA serves `queryMem`; in cluster mode it is a non-atomic batch across nodes.
 
-`registerMem` on a `DRAM_SEG` registers the region with every worker's client in parallel from the calling thread and fails if any worker cannot. `deregisterMem` releases those registrations before returning, after waiting for any transfer still using the region. When `transfer_timeout_ms` is set, a watchdog thread closes the RDMA regions of any worker whose transfer is overdue. That transfer fails, the worker drops its client, and it reconnects and re-registers its regions on its next transfer.
+`registerMem` on a `DRAM_SEG` registers the region with every worker's client in parallel from the calling thread and fails if any worker cannot; a worker that has no client registers it on its next transfer. `deregisterMem` waits for transfers using that region and for GLIDE to release it, unless the close failed (see [Limitations](#limitations)). Meanwhile, other regions can still be registered and deregistered. When `transfer_timeout_ms` is set, a watchdog thread closes the RDMA regions of any worker whose transfer is overdue. That transfer fails, the worker drops its client, and it reconnects on its next transfer. After a failed reconnect, workers without a client fail their jobs for one second instead of each trying again.
+
+## Unit tests
+
+The tests need GLIDE to build the plugin, but use a mock client, so they run without a Valkey server or RDMA device. In a build with tests (`build_tests`, on by default), run:
+
+```bash
+meson test -C build unit --print-errorlogs
+# Or run only the VALKEY tests after building unit:
+build/test/gtest/unit/unit --gtest_filter='valkey*'
+```

@@ -23,6 +23,9 @@ valkey_sources = [
 valkey_cc = meson.get_compiler('cpp')
 valkey_fs = import('fs')
 valkey_glide_path = get_option('glide_path')
+if valkey_glide_path != '' and not valkey_fs.is_absolute(valkey_glide_path)
+    error('VALKEY: glide_path must be an absolute path')
+endif
 valkey_glide_inc = valkey_glide_path != '' ? [valkey_glide_path / 'include'] : []
 valkey_glide_lib = valkey_cc.find_library('glide_ffi',
     dirs: valkey_glide_path != '' ? [valkey_glide_path / 'lib'] : [],
@@ -33,10 +36,12 @@ valkey_protoc = find_program('protoc', required: false)
 valkey_protobuf_dep = dependency('protobuf', required: false)
 valkey_deps_found = valkey_glide_lib.found() and valkey_cc.has_header('glide_ffi.h',
     args: valkey_glide_inc.length() > 0 ? ['-I' + valkey_glide_inc[0]] : []) and \
-    valkey_fs.is_file(valkey_proto) and valkey_protoc.found() and valkey_protobuf_dep.found()
+    valkey_fs.is_file(valkey_proto) and valkey_protoc.found() and valkey_protobuf_dep.found() and \
+    (valkey_glide_path == '' or (valkey_fs.is_file(valkey_glide_path / 'lib' / 'libglide_ffi.a') and \
+        valkey_fs.is_file(valkey_glide_path / 'include' / 'glide_ffi.h')))
 
 if not valkey_deps_found
-    if is_explicit_enable or 'VALKEY' in static_plugins
+    if is_explicit_enable or valkey_glide_path != '' or 'VALKEY' in static_plugins
         error('VALKEY plugin requested but its dependencies were not found: lib/libglide_ffi.a, include/glide_ffi.h and proto/connection_request.proto under glide_path (valkey-glide ffi built with --features rdma), protoc and libprotobuf.')
     endif
     warning('VALKEY plugin dependencies not found, skipping VALKEY plugin build (see src/plugins/valkey/README.md)')
