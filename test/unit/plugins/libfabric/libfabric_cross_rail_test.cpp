@@ -36,8 +36,15 @@
 // rail) pairs, as postXfer() forms them. Sections 2 and 3 are skipped only when no transfer
 // crosses rails, and if that leaves no cross-rail section at all (e.g. a single NIC), the test
 // exits 77 (skipped).
+//
+// With shm on, libfabric 2.5 to 2.7 segfault in shm progress on a cross-rail READ within one
+// process; libfabric 2.8 fixes it (ofiwg/libfabric 7549ff0ec, "prov/shm: Map same-process peers
+// to endpoints in smr_map_to_region"). The test therefore needs libfabric 2.8 or later when shm
+// is on, and exits 77 (skipped) on older versions; with shm off it runs on any version.
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -48,6 +55,8 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include <rdma/fabric.h>
 
 #include "libfabric_backend.h"
 #include "test_utils.h"
@@ -435,8 +444,31 @@ runSections(nixlLibfabricEngine *engine, const string &self, const string &mode)
     }
 }
 
+// The EFA provider uses shm for same-host peers unless FI_EFA_ENABLE_SHM_TRANSFER is false.
+static bool
+shmTransferEnabled() {
+    const char *env = getenv("FI_EFA_ENABLE_SHM_TRANSFER");
+    if (!env) {
+        return true;
+    }
+    string value(env);
+    transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+        return static_cast<char>(tolower(c));
+    });
+    return !(value == "0" || value == "false" || value == "no" || value == "off");
+}
+
 int
 main() {
+    const uint32_t version = fi_version();
+    if (shmTransferEnabled() && FI_VERSION_LT(version, FI_VERSION(2, 8))) {
+        cout << "libfabric_cross_rail_test SKIP: shm is on and libfabric is " << FI_MAJOR(version)
+             << "." << FI_MINOR(version)
+             << "; this test needs libfabric 2.8 or later with shm (2.5 to 2.7 segfault in shm "
+                "progress on a cross-rail READ), or FI_EFA_ENABLE_SHM_TRANSFER=0"
+             << endl;
+        return 77; // meson: skipped
+    }
     startWatchdog();
     for (const bool progress_thread : {true, false}) {
         const string mode = progress_thread ? "progress thread" : "no progress thread";
