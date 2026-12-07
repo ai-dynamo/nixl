@@ -154,6 +154,14 @@ public:
         return rails_.size();
     }
 
+    /** Whether senders must identify themselves in the immediate data of each remote write.
+     *  All rails share one provider, so rail 0 answers for the engine. See
+     *  nixlLibfabricRail::stampsSenderIndex(). */
+    bool
+    stampsSenderIndex() const {
+        return !rails_.empty() && rails_[0]->stampsSenderIndex();
+    }
+
     /** Round-robin index of a descriptor into a selection array of `count` entries.
      * batch_write groups NIXL_LIBFABRIC_FI_MORE_BATCH_SIZE consecutive descriptors per entry.
      * The FI_MORE flush precompute and the rail selection must agree, so both call this. */
@@ -247,6 +255,9 @@ public:
      *        prepared now but posted when its FI_MORE group ends (apply_fi_more false), when
      *        the next write goes to another rail, or by flushWriteBatch(). submitted_count_out
      *        then counts the writes actually posted during this call.
+     * @param peer_idx Index identifying us to the target, stamped into the immediate data of
+     *        each WRITE. Defaults to NIXL_IMM_PEER_IDX_UNKNOWN, which leaves the field zero
+     *        for a target that resolves senders from the completion's source address.
      * @return NIXL_SUCCESS on success, error code on failure
      */
     nixl_status_t
@@ -268,7 +279,8 @@ public:
                              bool apply_fi_more = false,
                              int device_id = -1,
                              bool is_cuda_vram = false,
-                             nixlLibfabricWriteBatch *write_batch = nullptr);
+                             nixlLibfabricWriteBatch *write_batch = nullptr,
+                             uint8_t peer_idx = NIXL_IMM_PEER_IDX_UNKNOWN);
 
     /** Post every write held in @p batch and empty it.
      * @param posted_out Number of writes posted. On failure the unposted requests are released.
@@ -288,7 +300,8 @@ public:
                          int device_id,
                          bool is_cuda_vram,
                          size_t rail_id,
-                         nixlLibfabricReq *req);
+                         nixlLibfabricReq *req,
+                         uint8_t peer_idx = NIXL_IMM_PEER_IDX_UNKNOWN);
 
     /** Reserve a base offset for a transfer to ensure stable rail assignment
      *  across all descriptors in the transfer. Call once per postXfer. */

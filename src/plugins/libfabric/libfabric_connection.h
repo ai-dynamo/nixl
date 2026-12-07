@@ -40,6 +40,8 @@ struct nixlLibfabricConnection : public nixlBackendConnMD {
     disconnect();
 
     size_t agent_index_; // Unique agent identifier in agent_names vector
+    // The index this peer gave us, learned from its handshake.
+    uint8_t my_index_at_peer_ = NIXL_IMM_PEER_IDX_UNKNOWN;
     std::string remoteAgent_; // Remote agent name
     std::unordered_map<size_t, std::vector<fi_addr_t>>
         rail_remote_addr_list_; // Rail libfabric addresses. key=rail id.
