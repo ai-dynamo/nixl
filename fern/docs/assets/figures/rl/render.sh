@@ -5,6 +5,9 @@ set -euo pipefail
 
 # Pin the renderer so local and CI regeneration use the same version.
 D2_BIN="${D2_BIN:-d2}"
+if [[ "$D2_BIN" == */* && "$D2_BIN" != /* ]]; then
+    D2_BIN="$PWD/$D2_BIN"
+fi
 if [[ "$("$D2_BIN" --version)" != 'v0.10.1' ]]; then
     echo 'D2 v0.10.1 is required.' >&2
     exit 1
