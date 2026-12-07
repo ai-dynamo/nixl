@@ -22,8 +22,10 @@
 #include <sys/socket.h>
 #include <thread>
 #include <random>
+#include "absl/cleanup/cleanup.h"
 #include "nixl.h"
 #include "common.h"
+#include "common/nixl_log.h"
 #include "common/scoped_fd.h"
 
 // Used to avoid failures when etcd is not available
@@ -298,6 +300,71 @@ TEST_F(MetadataExchangeTestFixture, GetLocalPartialAndLoadRemote) {
     ASSERT_EQ(dst.agent->invalidateRemoteMD(src.name), NIXL_SUCCESS);
 }
 
+static void
+postReadAndWait(nixlAgent &reader, nixlAgent &source, nixlXferReqH *request) {
+    auto status = reader.postXferReq(request);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    nixl_notifs_t notifs;
+    nixl_status_t progress = NIXL_SUCCESS;
+    while (status == NIXL_IN_PROG && std::chrono::steady_clock::now() < deadline) {
+        const auto ret = source.getNotifs(notifs);
+        if (ret != NIXL_SUCCESS) {
+            progress = ret;
+        }
+        status = reader.getXferStatus(request);
+    }
+    // UCX cannot cancel an active read. Fixture teardown would free its buffers.
+    NIXL_ASSERT_ALWAYS(status != NIXL_IN_PROG) << "UCX read still active at the test deadline";
+    EXPECT_EQ(progress, NIXL_SUCCESS);
+    ASSERT_EQ(status, NIXL_SUCCESS);
+}
+
+TEST_F(MetadataExchangeTestFixture, ReadAfterFullAndPartialRefresh) {
+    initAgentsDefault();
+    auto &src = agents_[0];
+    auto &dst = agents_[1];
+
+    nixl_reg_dlist_t first(DRAM_SEG);
+    first.addDesc(src.buffers[0].getBlobDesc());
+    nixl_opt_args_t opts;
+    opts.includeConnInfo = true;
+    nixl_blob_t partial, full;
+    std::string peer;
+    ASSERT_EQ(src.agent->getLocalPartialMD(first, partial, &opts), NIXL_SUCCESS);
+    ASSERT_EQ(dst.agent->loadRemoteMD(partial, peer), NIXL_SUCCESS);
+
+    nixlXferReqH *requests[2]{};
+    absl::Cleanup release = [&] {
+        for (auto *request : requests) {
+            if (request) {
+                EXPECT_EQ(dst.agent->releaseXferReq(request), NIXL_SUCCESS);
+            }
+        }
+    };
+    auto prepareRead = [&](unsigned i) {
+        const auto source = src.buffers[i].getBasicDesc();
+        fillPayload(reinterpret_cast<void *>(source.addr), source.len, i, 123);
+        nixl_xfer_dlist_t local(DRAM_SEG), remote(DRAM_SEG);
+        local.addDesc(dst.buffers[i].getBasicDesc());
+        remote.addDesc(source);
+        ASSERT_EQ(dst.agent->createXferReq(NIXL_READ, local, remote, peer, requests[i]),
+                  NIXL_SUCCESS);
+    };
+    ASSERT_NO_FATAL_FAILURE(prepareRead(0));
+
+    // The full snapshot adds buffer 1. Replaying the older partial snapshot must keep both.
+    ASSERT_EQ(src.agent->getLocalMD(full), NIXL_SUCCESS);
+    ASSERT_EQ(dst.agent->loadRemoteMD(full, peer), NIXL_SUCCESS);
+    ASSERT_EQ(dst.agent->loadRemoteMD(partial, peer), NIXL_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(prepareRead(1));
+
+    for (unsigned i = 0; i < 2; ++i) {
+        ASSERT_NO_FATAL_FAILURE(postReadAndWait(*dst.agent, *src.agent, requests[i]));
+        const auto dest = dst.buffers[i].getBasicDesc();
+        EXPECT_TRUE(checkPayload(reinterpret_cast<const void *>(dest.addr), dest.len, i, 123));
+    }
+}
+
 TEST_F(MetadataExchangeTestFixture, GetLocalPartialWithErrors) {
     auto &src = agents_[0];
     auto &dst = agents_[1];
@@ -426,29 +493,83 @@ TEST_F(MetadataExchangeTestFixture, LoadRemoteAfterSectionError) {
 
         EXPECT_EQ(lig1.getIgnoredCount(), 1);
         EXPECT_EQ(lig2.getIgnoredCount(), 1);
-
-        // The failed load drops the remote agent, so there is nothing left to invalidate
-        ASSERT_EQ(dst.agent->checkRemoteMD(src.name, {DRAM_SEG}), NIXL_ERR_NOT_FOUND);
-        ASSERT_EQ(dst.agent->invalidateRemoteMD(src.name), NIXL_ERR_NOT_FOUND);
     };
 
-    // Case 1: Remote agent not loaded before. The failed load must not leave a
-    // backend connection behind, otherwise loading the valid metadata fails.
+    // Check both the memory section and the cached connection before invalidating anything.
     ASSERT_NO_FATAL_FAILURE(loadInvalidMD());
+    ASSERT_EQ(dst.agent->checkRemoteMD(src.name, {DRAM_SEG}), NIXL_ERR_NOT_FOUND);
+    {
+        const LogIgnoreGuard missing("makeConnection: metadata for remote agent '" + src.name +
+                                     "' not found");
+        ASSERT_EQ(dst.agent->makeConnection(src.name), NIXL_ERR_NOT_FOUND);
+        EXPECT_EQ(missing.getIgnoredCount(), 1);
+    }
+    ASSERT_EQ(dst.agent->invalidateRemoteMD(src.name), NIXL_ERR_NOT_FOUND);
 
     ASSERT_EQ(dst.agent->loadRemoteMD(md, remote_name), NIXL_SUCCESS);
     ASSERT_EQ(remote_name, src.name);
     ASSERT_EQ(dst.agent->checkRemoteMD(src.name, {DRAM_SEG}), NIXL_SUCCESS);
 
-    // Case 2: Remote agent already loaded and connected, e.g. a peer sends updated
-    // metadata that fails to load. The peer is dropped and can be loaded again.
-    ASSERT_NO_FATAL_FAILURE(loadInvalidMD());
+    // A request prepared before the rejected refresh can still read the original registration.
+    const auto source = src.buffers.front().getBasicDesc();
+    const auto dest = dst.buffers.front().getBasicDesc();
+    fillPayload(reinterpret_cast<void *>(source.addr), source.len, 0, 123);
+    nixl_xfer_dlist_t local(DRAM_SEG), remote(DRAM_SEG);
+    local.addDesc(dest);
+    remote.addDesc(source);
+    nixlXferReqH *request = nullptr;
+    ASSERT_EQ(dst.agent->createXferReq(NIXL_READ, local, remote, src.name, request), NIXL_SUCCESS);
+    absl::Cleanup release = [&] { EXPECT_EQ(dst.agent->releaseXferReq(request), NIXL_SUCCESS); };
 
-    ASSERT_EQ(dst.agent->loadRemoteMD(md, remote_name), NIXL_SUCCESS);
-    ASSERT_EQ(remote_name, src.name);
-    ASSERT_EQ(dst.agent->checkRemoteMD(src.name, {DRAM_SEG}), NIXL_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(loadInvalidMD());
+    EXPECT_EQ(dst.agent->checkRemoteMD(src.name, remote), NIXL_SUCCESS);
+
+    ASSERT_NO_FATAL_FAILURE(postReadAndWait(*dst.agent, *src.agent, request));
+    EXPECT_TRUE(checkPayload(reinterpret_cast<const void *>(dest.addr), dest.len, 0, 123));
+    std::move(release).Invoke();
 
     ASSERT_EQ(dst.agent->invalidateRemoteMD(src.name), NIXL_SUCCESS);
+}
+
+TEST_F(MetadataExchangeTestFixture, RollBackMiddleAndTailAfterRejectedRefresh) {
+    initAgentsDefault();
+    auto &src = agents_[0];
+    auto &dst = agents_[1];
+    std::vector<nixlBlobDesc> sorted;
+    for (const auto &buf : src.buffers) {
+        sorted.push_back(buf.getBlobDesc());
+    }
+    ASSERT_GE(sorted.size(), 4U);
+    std::sort(sorted.begin(), sorted.end());
+
+    nixl_reg_dlist_t keep(DRAM_SEG), update(DRAM_SEG);
+    keep.addDesc(sorted[1]);
+    for (const auto i : {0, 2, 3}) {
+        update.addDesc(sorted[i]);
+    }
+    nixl_opt_args_t opts;
+    opts.includeConnInfo = true;
+    nixl_blob_t metadata;
+    std::string peer;
+    ASSERT_EQ(src.agent->getLocalPartialMD(keep, metadata, &opts), NIXL_SUCCESS);
+    ASSERT_EQ(dst.agent->loadRemoteMD(metadata, peer), NIXL_SUCCESS);
+    ASSERT_EQ(src.agent->getLocalPartialMD(update, metadata), NIXL_SUCCESS);
+    // Keep the first two real UCX keys; make the final descriptor overlap the appended key.
+    const auto last = sorted[3].nixlBasicDesc::serialize();
+    const auto pos = metadata.find(last);
+    ASSERT_NE(pos, std::string::npos);
+    metadata.replace(
+        pos, last.size(), nixlBasicDesc(sorted[2].addr + 1, sorted[2].len - 1, 0).serialize());
+    const LogIgnoreGuard overlap("remote descriptor overlaps existing descriptor");
+    const LogIgnoreGuard rejected("loadRemoteMD: error loading remote metadata for agent 'agent_0' "
+                                  "with status NIXL_ERR_NOT_ALLOWED");
+    EXPECT_EQ(dst.agent->loadRemoteMD(metadata, peer), NIXL_ERR_NOT_ALLOWED);
+    EXPECT_EQ(dst.agent->checkRemoteMD(src.name, keep.trim()), NIXL_SUCCESS);
+    for (const auto i : {0, 2}) {
+        nixl_xfer_dlist_t query(DRAM_SEG);
+        query.addDesc(sorted[i]);
+        EXPECT_EQ(dst.agent->checkRemoteMD(src.name, query), NIXL_ERR_NOT_FOUND);
+    }
 }
 
 TEST_F(MetadataExchangeTestFixture, RejectOverlappingRemoteDescriptor) {
@@ -458,8 +579,9 @@ TEST_F(MetadataExchangeTestFixture, RejectOverlappingRemoteDescriptor) {
     auto &dst = agents_[1];
 
     constexpr size_t half_size = 1 << 16;
-    std::vector<uint8_t> buffer(2 * half_size, 0x5a);
-    const auto base_addr = reinterpret_cast<uintptr_t>(buffer.data());
+    std::vector<uint8_t> buffer(3 * half_size, 0x5a);
+    const auto prefix_addr = reinterpret_cast<uintptr_t>(buffer.data());
+    const auto base_addr = prefix_addr + half_size;
 
     nixl_opt_args_t partial_args;
     partial_args.includeConnInfo = true;
@@ -478,6 +600,8 @@ TEST_F(MetadataExchangeTestFixture, RejectOverlappingRemoteDescriptor) {
     ASSERT_EQ(src.agent->deregisterMem(reg_half), NIXL_SUCCESS);
 
     nixl_reg_dlist_t reg_full(DRAM_SEG);
+    // This lower-addressed descriptor will be unpacked before the overlap is detected.
+    reg_full.addDesc(nixlBlobDesc(prefix_addr, half_size, 0));
     reg_full.addDesc(nixlBlobDesc(base_addr, 2 * half_size, 0));
     ASSERT_EQ(src.agent->registerMem(reg_full), NIXL_SUCCESS);
 
@@ -494,13 +618,17 @@ TEST_F(MetadataExchangeTestFixture, RejectOverlappingRemoteDescriptor) {
         EXPECT_EQ(lig2.getIgnoredCount(), 1);
     }
 
-    // After the rejected overlapping load, reloading the new registration succeeds.
+    ASSERT_EQ(dst.agent->checkRemoteMD(src.name, reg_half.trim()), NIXL_SUCCESS);
+    nixl_xfer_dlist_t prefix(DRAM_SEG);
+    prefix.addDesc(nixlBasicDesc(prefix_addr, half_size, 0));
+    ASSERT_EQ(dst.agent->checkRemoteMD(src.name, prefix), NIXL_ERR_NOT_FOUND);
+
+    // Replacing the original registration requires explicit invalidation.
+    ASSERT_EQ(dst.agent->invalidateRemoteMD(src.name), NIXL_SUCCESS);
     ASSERT_EQ(dst.agent->loadRemoteMD(md_full, remote_name), NIXL_SUCCESS);
     ASSERT_EQ(remote_name, src.name);
 
-    nixl_xfer_dlist_t check_full(DRAM_SEG);
-    check_full.addDesc(nixlBasicDesc(base_addr, 2 * half_size, 0));
-    ASSERT_EQ(dst.agent->checkRemoteMD(src.name, check_full), NIXL_SUCCESS);
+    ASSERT_EQ(dst.agent->checkRemoteMD(src.name, reg_full.trim()), NIXL_SUCCESS);
 
     ASSERT_EQ(dst.agent->invalidateRemoteMD(src.name), NIXL_SUCCESS);
     ASSERT_EQ(src.agent->deregisterMem(reg_full), NIXL_SUCCESS);
@@ -532,26 +660,27 @@ TEST_F(MetadataExchangeTestFixture, SocketSendLocalAndInvalidateLocal) {
     const std::string port_str = std::to_string(port);
     send_args.ipAddr = ip_str;
     send_args.port = port;
-    {
-        const LogIgnoreGuard lig1("poll timed out for ip_addr: " + ip_str +
-                                  " and port: " + port_str);
-        const LogIgnoreGuard lig2("P2P backend could not connect to IP " + ip_str + " and port " +
-                                  port_str);
-        const LogIgnoreGuard lig3("getsockopt gave error for ip_addr: " + ip_str +
-                                  " and port: " + port_str + ": No route to host");
-        const LogIgnoreGuard lig4("poll returned but socket not ready for write for ip_addr: " +
-                                  ip_str + " and port: " + port_str);
+    const LogIgnoreGuard lig(
+        std::regex("\\[Peer: " + ip_str + ":" + port_str + "\\] connect failed with error:"));
 
-        ASSERT_EQ(src.agent->sendLocalMD(&send_args), NIXL_SUCCESS);
+    ASSERT_EQ(src.agent->sendLocalMD(&send_args), NIXL_SUCCESS);
 
-        std::this_thread::sleep_for(std::chrono::seconds(3)); // Must exceed timeout to catch logs.
-
-        const size_t ignored = lig1.getIgnoredCount() + lig2.getIgnoredCount() +
-            lig3.getIgnoredCount() + lig4.getIgnoredCount();
-        EXPECT_GE(ignored, 1);
+    auto start_time = std::chrono::steady_clock::now();
+    while (lig.getIgnoredCount() == 0 &&
+           (std::chrono::steady_clock::now() - start_time < std::chrono::seconds(10))) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
+    EXPECT_GE(lig.getIgnoredCount(), 1);
 
+    start_time = std::chrono::steady_clock::now();
+    while (dst.agent->checkRemoteMD(src.name, {DRAM_SEG}) != NIXL_ERR_NOT_FOUND &&
+           (std::chrono::steady_clock::now() - start_time < std::chrono::seconds(10))) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
     ASSERT_EQ(dst.agent->checkRemoteMD(src.name, {DRAM_SEG}), NIXL_ERR_NOT_FOUND);
+
+    // Stop the agent explicitly to ignore the retry connection failure logs.
+    src.agent.reset();
 }
 
 TEST_F(MetadataExchangeTestFixture, SocketFetchRemoteAndInvalidateLocal) {
@@ -762,8 +891,9 @@ TEST_F(MetadataExchangeTestFixture, SocketSendLocalPartialWithErrors) {
     // Case 2: Attempt to load connection info on agent without backend
     {
         const LogIgnoreGuard lig1("loadRemoteMD: no common backend found");
-        const LogIgnoreGuard lig2(std::regex("loadRemoteMD in P2P backend failed from "
-                                             "peer 127.0.0.1:[0-9]+ with error NIXL_ERR_BACKEND"));
+        const LogIgnoreGuard lig2(
+            std::regex("\\[Peer: 127.0.0.1:[0-9]+\\] loadRemoteMD in P2P backend "
+                       "failed with error NIXL_ERR_BACKEND"));
 
         ASSERT_EQ(src.agent->sendLocalPartialMD({DRAM_SEG}, &send_args), NIXL_SUCCESS);
 
