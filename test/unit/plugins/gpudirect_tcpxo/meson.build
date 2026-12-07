@@ -25,14 +25,14 @@ deps = [
     gmock_dep,
 ]
 
-if not get_option('disable_gpudirect_tcpxo_cuda') and cuda_dep.found()
+if get_option('enable_gpudirect_tcpxo_hw') and cuda_dep.found()
     deps += [cuda_dep]
     cpp_args = ['-DHAVE_CUDA']
 else
     cpp_args = ['-UHAVE_CUDA']
 endif
 
-if get_option('disable_rxdm_dxs')
+if not get_option('enable_gpudirect_tcpxo_hw')
     cpp_args += ['-DTCPXO_STUB_RXDM_DXS']
 endif
 

@@ -319,6 +319,8 @@ namespace {
     }
 
     TEST_F(ControlChannelTest, CheckSendStatus) {
+        channel1_ = test::MakeControlChannel(
+            [](...) {}, [](...) {}, [](...) {}, [](...) {}, /*track_send_status=*/true);
         Listen(*channel1_);
         auto addr2 = Listen(*channel2_);
         auto handle = ConnectAndWait(*channel1_, addr2);
@@ -328,6 +330,8 @@ namespace {
         auto send_id_or = channel1_->ScheduleSend(handle, std::move(msg));
         ASSERT_TRUE(send_id_or.ok());
         SendId send_id = *send_id_or;
+        EXPECT_NE(send_id, SendId::kInvalid);
+        EXPECT_NE(send_id, SendId::kUnused);
 
         SendStatus status = channel1_->CheckSendStatus(send_id);
         EXPECT_TRUE(status == SendStatus::kPending || status == SendStatus::kCompleted);
@@ -343,6 +347,31 @@ namespace {
         }
 
         EXPECT_EQ(status, SendStatus::kCompleted);
+        // Once completed and checked, the entry is reclaimed.
+        EXPECT_EQ(channel1_->CheckSendStatus(send_id), SendStatus::kNotFound);
+    }
+
+    TEST_F(ControlChannelTest, UntrackedSendReturnsUnused) {
+        absl::Notification received;
+        NotificationCallback cb = [&received](PeerHandle /* unused */,
+                                              const AgentAddress & /* unused */,
+                                              WorkloadNotificationMessage && /* unused */) {
+            received.Notify();
+        };
+
+        channel2_ = test::MakeControlChannel([](...) {}, [](...) {}, std::move(cb));
+        Listen(*channel1_);
+        auto addr2 = Listen(*channel2_);
+        auto handle = ConnectAndWait(*channel1_, addr2);
+
+        Message msg;
+        msg.mutable_notif()->set_message("Untracked Status Test");
+        auto send_id_or = channel1_->ScheduleSend(handle, std::move(msg));
+        ASSERT_TRUE(send_id_or.ok());
+        EXPECT_EQ(*send_id_or, SendId::kUnused);
+
+        ASSERT_TRUE(received.WaitForNotificationWithTimeout(kDefaultNotificationTimeout));
+        EXPECT_EQ(channel1_->CheckSendStatus(*send_id_or), SendStatus::kNotFound);
     }
 
     TEST_F(ControlChannelTest, SendMixOfNotifications) {

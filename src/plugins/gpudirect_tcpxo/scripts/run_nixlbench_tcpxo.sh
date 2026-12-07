@@ -227,7 +227,7 @@ gather_nixlbench_flags "$@"
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 NIXLBENCH_LOG_DIR_NAME="${NIXLBENCH_LOG_DIR_NAME:-nixlbench_${TIMESTAMP}}"
 HOST_LOG_DIR="${HOME}/test_logs/${NIXLBENCH_LOG_DIR_NAME}"
-mkdir -p "${HOST_LOG_DIR}" && chmod 777 "${HOST_LOG_DIR}"
+mkdir -p "${HOST_LOG_DIR}" && chmod 755 "${HOST_LOG_DIR}"
 
 INITIATOR_GPU=""
 TARGET_GPU=""
@@ -299,9 +299,10 @@ cleanup() {
     sudo docker rm -f rxdm nixlbench-fastrak-target 2>/dev/null || true
   fi
 
-  # Make all files (especially perf files) readable by all so that SCP succeeds
-  sudo chmod -R a+rX "${HOST_LOG_DIR}" 2>/dev/null || true
+  # Make log directories 755 and log files 644 (non-executable) so that SCP succeeds
   sudo chown -R "${USER:-$LOGNAME}" "${HOST_LOG_DIR}" 2>/dev/null || true
+  sudo find "${HOST_LOG_DIR}" -type d -exec chmod 755 {} + 2>/dev/null || true
+  sudo find "${HOST_LOG_DIR}" -type f -exec chmod 644 {} + 2>/dev/null || true
   exit "${exit_code}"
 }
 
