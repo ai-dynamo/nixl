@@ -17,6 +17,7 @@
 #ifndef NIXL_SRC_CORE_AGENT_DATA_H
 #define NIXL_SRC_CORE_AGENT_DATA_H
 
+#include "backend_ids.h"
 #include "mem_section.h"
 #include "nixl_md_manager.h"
 #include "nixl_metadata_context.h"
@@ -70,6 +71,7 @@ class nixlAgentData final : public nixlMetadataContext {
         std::unordered_map<nixl_backend_t, std::atomic<bool>> traceContextUnsupported_;
         // Bookkeeping for local connection metadata and user handles per backend
         std::unordered_map<nixl_backend_t, std::unique_ptr<nixlBackendH>> backendHandles_;
+        nixlBackendIds backendIds_;
         std::unordered_map<nixl_backend_t, nixl_blob_t> connMd_;
         backend_map_t backendEngines_;
         // Owning shared_ptr per registration generation; weak refs in handles expire on
@@ -102,10 +104,17 @@ class nixlAgentData final : public nixlMetadataContext {
                      const nixl_blob_t &conn_info);
         nixl_status_t
         loadRemoteSections(const std::string &remote_name, nixlSerDes &sd);
-        [[nodiscard]] static backend_set_t
+        [[nodiscard]] backend_mask_t
         getBackends(const nixl_opt_args_t *opt_args,
                     const nixlMemSection &section,
-                    nixl_mem_t mem_type);
+                    nixl_mem_t mem_type) const;
+        [[nodiscard]] nixlBackendEngine *
+        selectBackendAndPopulateDescs(backend_mask_t backends,
+                                      const nixl_xfer_dlist_t &local_descs,
+                                      const nixl_xfer_dlist_t &remote_descs,
+                                      const nixlRemoteSection &remote_section,
+                                      nixl_meta_dlist_t &initiator_descs,
+                                      nixl_meta_dlist_t &target_descs) const;
         void
         warnAboutEfaHardwareMismatch();
         void
@@ -143,37 +152,16 @@ class nixlBackendEngine;
 
 // This class hides away the nixlBackendEngine from user of the Agent API
 class nixlBackendH {
-    private:
-        nixlBackendEngine* engine;
+public:
+    explicit nixlBackendH(nixlBackendEngine *engine) noexcept : engine_(engine) {}
 
-        explicit nixlBackendH(nixlBackendEngine *engine) noexcept : engine(engine) {}
+    [[nodiscard]] nixlBackendEngine *
+    getEngine() const noexcept {
+        return engine_;
+    }
 
-    public:
-        ~nixlBackendH() = default;
-
-        // TODO? engine->getType() returns a const nixl_backend_t&
-        nixl_backend_t
-        getType() const noexcept {
-            return engine->getType();
-        }
-
-        bool
-        supportsRemote() const {
-            return engine->supportsRemote();
-        }
-
-        bool
-        supportsLocal() const {
-            return engine->supportsLocal();
-        }
-
-        bool
-        supportsNotif() const {
-            return engine->supportsNotif();
-        }
-
-    friend class nixlAgentData;
-    friend class nixlAgent;
+private:
+    nixlBackendEngine *const engine_;
 };
 
 #endif

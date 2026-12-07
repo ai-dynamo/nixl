@@ -14,7 +14,9 @@ NVIDIA Inference Xfer Library (NIXL) is targeted for accelerating point to point
 
 * [NIXL overview](https://github.com/ai-dynamo/nixl/blob/main/docs/nixl.md) - Core concepts/architecture overview (`docs/nixl.md`)
 
-* [NIXL EP API shell](https://github.com/ai-dynamo/nixl/blob/main/runtime/ep/README.md) - Interface review (`nixl.runtime.ep`)
+* [NIXL EP](https://github.com/ai-dynamo/nixl/blob/main/runtime/ep/README.md) - Adaptive expert-parallel dispatch/combine with elasticity (`nixl.runtime.ep`)
+
+* [NIXL Store](docs/nixl_store.md) - Distributed key-value store using NIXL for data transfers (`runtime/store`)
 
 * [Python API](https://github.com/ai-dynamo/nixl/blob/main/docs/python_api.md) - Python API usage and examples (`docs/python_api.md`)
 
@@ -31,6 +33,8 @@ NVIDIA Inference Xfer Library (NIXL) is targeted for accelerating point to point
 * [KVBench docs](https://github.com/ai-dynamo/nixl/tree/main/benchmark/kvbench/docs) - KVBench workflows and tutorials (`benchmark/kvbench/docs/`)
 
 * [Use cases](https://github.com/ai-dynamo/nixl/blob/main/docs/uses.md) - NIXL usage examples and integrations (`docs/uses.md`)
+
+* [AI agent skills](https://github.com/ai-dynamo/nixl/tree/main/skills) - Agent guidance for NIXL docs and installation (`skills/`)
 
 ## Supported Platforms
 NIXL is supported on a Linux environment only. It is tested on Ubuntu (22.04/24.04) and Fedora. macOS and Windows are not currently supported; use a Linux host or container/VM.
@@ -65,14 +69,14 @@ NIXL requires a C++20 compatible compiler (GCC >= 11 or Clang >= 14).
 
 ### UCX
 
-NIXL was tested with UCX version 1.23.x.
+NIXL builds use UCX version 1.24.x by default.
 
 [GDRCopy](https://github.com/NVIDIA/gdrcopy) is available on Github and is necessary for maximum performance, but UCX and NIXL will work without it.
 
 ```
 git clone https://github.com/openucx/ucx.git
 cd ucx
-git checkout v1.23.x
+git checkout v1.24.x
 ./autogen.sh
 ./contrib/configure-release-mt       \
     --enable-shared                    \
@@ -124,6 +128,7 @@ Some plugins may have additional build requirements, see them here:
 
 - [Mooncake](src/plugins/mooncake/README.md)
 - [POSIX](src/plugins/posix/README.md)
+- [WQS](src/plugins/wqs/README.md)
 - [GDS](src/plugins/cuda_gds/README.md)
 
 ## Getting started
@@ -170,7 +175,7 @@ Common build options:
 - `static_plugins`: Comma-separated list of plugins to build statically
 - `enable_plugins`: Comma-separated list of plugins to build (e.g. `-Denable_plugins=UCX,POSIX`). Cannot be used with `disable_plugins`.
 - `disable_plugins`: Comma-separated list of plugins to exclude (e.g. `-Ddisable_plugins=GDS`). Cannot be used with `enable_plugins`.
-- `wheel_variant`: Override the Python wheel variant suffix (e.g. `-Dwheel_variant=rocm` yields `nixl_rocm`). Empty (default) = autodetect from the CUDA major version.
+- `wheel_variant`: Override the suffix of the Python package name, `nixl_<variant>` (e.g. `-Dwheel_variant=rocm10_2` yields `nixl_rocm10_2`). Not needed for a normal build: left empty (the default), the build names the package itself, `nixl_cu13` for a CUDA build and `nixl_rocm<X>_<Y>` for a build with `rocm_path` set and no CUDA.
 
 #### Building for AMD ROCm
 NIXL itself builds vendor-neutrally; CPU-side hardware detection
@@ -185,7 +190,9 @@ are present.
 single translation unit cannot include CUDA and HIP headers together, so one
 build targets one stack. Use `-Dnixlbench_gpu=cuda|rocm` to force a stack
 (`auto`, the default, prefers CUDA); `-Duse_rocm=true` is a deprecated alias for
-`-Dnixlbench_gpu=rocm`. When packaging a ROCm wheel, pass `-Dwheel_variant=rocm` so the wheel is named `nixl_rocm`.
+`-Dnixlbench_gpu=rocm`. A build with ROCm and without CUDA names its Python package after the
+ROCm release, `nixl_rocm<X>_<Y>`, so that packages for different ROCm releases can be installed
+side by side; pass `-Dwheel_variant=<variant>` to choose another name.
 
 **Building with ROCm support:**
 ```bash

@@ -111,6 +111,11 @@ namespace agent {
             return agent_.get();
         }
 
+        mocks::GMockBackendEngine &
+        getGMockEngine() {
+            return gmock_engine_;
+        }
+
         const mocks::GMockBackendEngine &
         getGMockEngine() const {
             return gmock_engine_;
@@ -328,7 +333,8 @@ namespace agent {
         LogMessageCounter untraced(untraced_log);
         const auto &engine = agent_helper_->getGMockEngine();
         ON_CALL(engine, capabilities())
-            .WillByDefault(testing::Return(nixl_backend_capability_t::TRACE_CONTEXT));
+            .WillByDefault(testing::Return(nixl_backend_capability_t::TRACE_CONTEXT |
+                                           nixl_backend_capability_t::NOTIF));
         selfXferSetup setup;
         agent_helper_->setupSelfXfer(setup);
         nixlAgent *agent = agent_helper_->getAgent();
@@ -382,6 +388,14 @@ namespace agent {
             return "0";
         }
 
+        // The capabilities of a backend are fixed at its creation
+        virtual void
+        setupEngine(const mocks::GMockBackendEngine &engine) const {
+            ON_CALL(engine, capabilities())
+                .WillByDefault(testing::Return(nixl_backend_capability_t::TRACE_CONTEXT |
+                                               nixl_backend_capability_t::NOTIF));
+        }
+
         void
         SetUp() override {
 #if !defined(NIXL_TRACE_ENABLED)
@@ -391,8 +405,7 @@ namespace agent {
             env_.addVar("NIXL_TEST_TRACE_FILE", trace_file_.string());
             agent_helper_ =
                 std::make_unique<agentHelper>(local_agent_name, "recorder", sampleRatio());
-            ON_CALL(agent_helper_->getGMockEngine(), capabilities())
-                .WillByDefault(testing::Return(nixl_backend_capability_t::TRACE_CONTEXT));
+            setupEngine(agent_helper_->getGMockEngine());
             agent_helper_->setupSelfXfer(setup_);
         }
 
@@ -989,6 +1002,17 @@ namespace agent {
         }
     };
 
+    // A local backend without notifications: a remote backend must support them
+    class noNotifRecorderTracingAgentFixture : public sampledRecorderTracingAgentFixture {
+    protected:
+        void
+        setupEngine(const mocks::GMockBackendEngine &engine) const override {
+            ON_CALL(engine, capabilities())
+                .WillByDefault(testing::Return(nixl_backend_capability_t::TRACE_CONTEXT));
+            ON_CALL(engine, supportsRemote()).WillByDefault(testing::Return(false));
+        }
+    };
+
     TEST_F(sampledRecorderTracingAgentFixture, EachPostCarriesItsOwnContext) {
         nixlAgent *agent = agent_helper_->getAgent();
         const auto &engine = agent_helper_->getGMockEngine();
@@ -1051,10 +1075,8 @@ namespace agent {
         EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
     }
 
-    TEST_F(sampledRecorderTracingAgentFixture, RejectedFirstCallUsesTheRequestsSpanId) {
+    TEST_F(noNotifRecorderTracingAgentFixture, RejectedFirstCallUsesTheRequestsSpanId) {
         nixlAgent *agent = agent_helper_->getAgent();
-        ON_CALL(agent_helper_->getGMockEngine(), supportsNotif())
-            .WillByDefault(testing::Return(false));
         nixlXferReqH *req = nullptr;
         ASSERT_EQ(agent_helper_->createSelfXferReq(setup_, req), NIXL_SUCCESS);
 
@@ -1126,10 +1148,8 @@ namespace agent {
         EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
     }
 
-    TEST_F(sampledRecorderTracingAgentFixture, TraceInfoAfterARefusedFirstCall) {
+    TEST_F(noNotifRecorderTracingAgentFixture, TraceInfoAfterARefusedFirstCall) {
         nixlAgent *agent = agent_helper_->getAgent();
-        ON_CALL(agent_helper_->getGMockEngine(), supportsNotif())
-            .WillByDefault(testing::Return(false));
         nixlXferReqH *req = nullptr;
         ASSERT_EQ(agent_helper_->createSelfXferReq(setup_, req), NIXL_SUCCESS);
 
@@ -1161,6 +1181,54 @@ namespace agent {
             agent_ = agent_helper_->getAgent();
         }
     };
+
+    TEST_F(singleAgentSessionFixture, BackendCapabilitiesCombineFlagsAndSupportQueries) {
+        // The mock reports REMOTE and LOCAL through its supportsRemote() and supportsLocal()
+        // overrides, and NOTIF and TRACE_CONTEXT through the flags passed to the base engine.
+        ON_CALL(agent_helper_->getGMockEngine(), capabilities())
+            .WillByDefault(testing::Return(nixl_backend_capability_t::NOTIF |
+                                           nixl_backend_capability_t::TRACE_CONTEXT));
+        nixl_b_params_t params;
+        nixlBackendH *backend = nullptr;
+        ASSERT_EQ(agent_helper_->createBackendWithGMock(params, backend), NIXL_SUCCESS);
+
+        EXPECT_EQ(agent_->getBackendCapabilities(backend),
+                  nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::LOCAL |
+                      nixl_backend_capability_t::NOTIF | nixl_backend_capability_t::TRACE_CONTEXT);
+    }
+
+    TEST_F(singleAgentSessionFixture, BackendCapabilitiesFollowSupportOverrides) {
+        auto &engine = agent_helper_->getGMockEngine();
+        // The overrides win over flags passed to the base engine: REMOTE is dropped, and
+        // LOCAL is added although the flags lack it.
+        ON_CALL(engine, capabilities())
+            .WillByDefault(testing::Return(nixl_backend_capability_t::REMOTE |
+                                           nixl_backend_capability_t::NOTIF));
+        ON_CALL(engine, supportsRemote()).WillByDefault(testing::Return(false));
+        nixl_b_params_t params;
+        nixlBackendH *backend = nullptr;
+        ASSERT_EQ(agent_helper_->createBackendWithGMock(params, backend), NIXL_SUCCESS);
+
+        EXPECT_EQ(agent_->getBackendCapabilities(backend),
+                  nixl_backend_capability_t::LOCAL | nixl_backend_capability_t::NOTIF);
+    }
+
+    TEST_F(singleAgentSessionFixture, BackendCapabilitiesNoneWithoutBackend) {
+        EXPECT_EQ(agent_->getBackendCapabilities(nullptr), nixl_backend_capability_t::NONE);
+    }
+
+    TEST(backendCapabilityStr, NamesSingleFlags) {
+        using nixlEnumStrings::backendCapabilityStr;
+        EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::NONE), "NONE");
+        EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::REMOTE), "REMOTE");
+        EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::LOCAL), "LOCAL");
+        EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::NOTIF), "NOTIF");
+        EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::TRACE_CONTEXT), "TRACE_CONTEXT");
+        EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::XFER_CANCEL), "XFER_CANCEL");
+        EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::REMOTE |
+                                       nixl_backend_capability_t::LOCAL),
+                  "UNKNOWN");
+    }
 
     TEST_F(singleAgentSessionFixture, ActiveReleaseRequiresDrain) {
         selfXferSetup setup;
@@ -1516,6 +1584,61 @@ namespace agent {
                   NIXL_SUCCESS);
         EXPECT_EQ(remote_agent_helper_->createBackendWithGMock(remote_params, remote_backend),
                   NIXL_SUCCESS);
+
+        std::string remote_agent_name_out;
+        EXPECT_EQ(local_agent_helper_->getAndLoadRemoteMd(remote_agent_, remote_agent_name_out),
+                  NIXL_SUCCESS);
+        EXPECT_EQ(remote_agent_name, remote_agent_name_out);
+    }
+
+    /* A registration that fails must not leave an empty section in the local metadata:
+       the remote agent refuses metadata that carries an empty descriptor list. */
+    TEST_F(dualAgentBridgeFixture, FailedRegistrationKeepsMetadataLoadable) {
+        nixl_b_params_t local_params, remote_params;
+        nixlBackendH *local_backend, *remote_backend;
+        ASSERT_EQ(local_agent_helper_->createBackendWithGMock(local_params, local_backend),
+                  NIXL_SUCCESS);
+        ASSERT_EQ(remote_agent_helper_->createBackendWithGMock(remote_params, remote_backend),
+                  NIXL_SUCCESS);
+
+        EXPECT_CALL(remote_agent_helper_->getGMockEngine(), registerMem)
+            .WillOnce(testing::Return(NIXL_ERR_BACKEND));
+
+        blob remote_blob;
+        nixl_opt_args_t remote_extra_params;
+        nixl_reg_dlist_t remote_reg_dlist(DRAM_SEG);
+        EXPECT_EQ(remote_agent_helper_->initAndRegisterMemory(
+                      remote_blob, remote_reg_dlist, remote_extra_params, remote_backend),
+                  NIXL_ERR_BACKEND);
+
+        std::string remote_agent_name_out;
+        EXPECT_EQ(local_agent_helper_->getAndLoadRemoteMd(remote_agent_, remote_agent_name_out),
+                  NIXL_SUCCESS);
+        EXPECT_EQ(remote_agent_name, remote_agent_name_out);
+    }
+
+    /* Same, when the list fails part way and the descriptors before it are rolled back. */
+    TEST_F(dualAgentBridgeFixture, RolledBackRegistrationKeepsMetadataLoadable) {
+        nixl_b_params_t local_params, remote_params;
+        nixlBackendH *local_backend, *remote_backend;
+        ASSERT_EQ(local_agent_helper_->createBackendWithGMock(local_params, local_backend),
+                  NIXL_SUCCESS);
+        ASSERT_EQ(remote_agent_helper_->createBackendWithGMock(remote_params, remote_backend),
+                  NIXL_SUCCESS);
+
+        auto &remote_engine = remote_agent_helper_->getGMockEngine();
+        EXPECT_CALL(remote_engine, registerMem)
+            .WillOnce(testing::Return(NIXL_SUCCESS))
+            .WillOnce(testing::Return(NIXL_ERR_BACKEND));
+        EXPECT_CALL(remote_engine, deregisterMem).Times(1);
+
+        blob first_blob, second_blob;
+        nixl_opt_args_t remote_extra_params;
+        nixl_reg_dlist_t remote_reg_dlist(DRAM_SEG);
+        remote_reg_dlist.addDesc(first_blob.getDesc());
+        EXPECT_EQ(remote_agent_helper_->initAndRegisterMemory(
+                      second_blob, remote_reg_dlist, remote_extra_params, remote_backend),
+                  NIXL_ERR_BACKEND);
 
         std::string remote_agent_name_out;
         EXPECT_EQ(local_agent_helper_->getAndLoadRemoteMd(remote_agent_, remote_agent_name_out),
@@ -1977,6 +2100,71 @@ namespace agent {
         EXPECT_EQ(agent->releasedDlistH(local_side), NIXL_SUCCESS);
         EXPECT_EQ(agent->releasedDlistH(remote_side), NIXL_SUCCESS);
         EXPECT_EQ(agent->deregisterMem(reg_dlist, &extra_params), NIXL_SUCCESS);
+    }
+
+    TEST_F(dualAgentBridgeFixture, CancelOfRequestWithoutBackendSupportDoesNothing) {
+        DualAgentSetup s(DRAM_SEG);
+        auto &engine = local_agent_helper_->getGMockEngine();
+        nixlBackendReqH backend_request;
+        setupDualAgent(s);
+        ON_CALL(engine, prepXfer)
+            .WillByDefault(testing::DoAll(testing::SetArgReferee<4>(&backend_request),
+                                          testing::Return(NIXL_SUCCESS)));
+        nixl_xfer_dlist_t local_dlist(DRAM_SEG), remote_dlist(DRAM_SEG);
+        local_dlist.addDesc(s.local_blob.getDesc());
+        remote_dlist.addDesc(s.remote_blob.getDesc());
+        nixlXferReqH *req;
+        ASSERT_EQ(local_agent_->createXferReq(
+                      NIXL_WRITE, local_dlist, remote_dlist, s.remote_agent_name, req),
+                  NIXL_SUCCESS);
+        EXPECT_CALL(engine, postXfer).WillOnce(testing::Return(NIXL_IN_PROG));
+        EXPECT_CALL(engine, cancelXfer).Times(0);
+
+        {
+            const LogIgnoreGuard lig("only an in-flight transfer request can be canceled");
+            local_agent_->cancelXferReq(*req);
+        }
+        EXPECT_EQ(local_agent_->postXferReq(req), NIXL_IN_PROG);
+        local_agent_->cancelXferReq(*req);
+        EXPECT_EQ(local_agent_->getXferStatus(req), NIXL_SUCCESS);
+        {
+            const LogIgnoreGuard lig("only an in-flight transfer request can be canceled");
+            local_agent_->cancelXferReq(*req);
+        }
+        EXPECT_EQ(local_agent_->releaseXferReq(req), NIXL_SUCCESS);
+    }
+
+    TEST_F(dualAgentBridgeFixture, CancelIsForwardedToBackend) {
+        DualAgentSetup s(DRAM_SEG);
+        auto &engine = local_agent_helper_->getGMockEngine();
+        nixlBackendReqH backend_request;
+        ON_CALL(engine, capabilities())
+            .WillByDefault(testing::Return(nixl_backend_capability_t::NOTIF |
+                                           nixl_backend_capability_t::XFER_CANCEL));
+        setupDualAgent(s);
+        ON_CALL(engine, prepXfer)
+            .WillByDefault(testing::DoAll(testing::SetArgReferee<4>(&backend_request),
+                                          testing::Return(NIXL_SUCCESS)));
+        nixl_xfer_dlist_t local_dlist(DRAM_SEG), remote_dlist(DRAM_SEG);
+        local_dlist.addDesc(s.local_blob.getDesc());
+        remote_dlist.addDesc(s.remote_blob.getDesc());
+        nixlXferReqH *req;
+        ASSERT_EQ(local_agent_->createXferReq(
+                      NIXL_WRITE, local_dlist, remote_dlist, s.remote_agent_name, req),
+                  NIXL_SUCCESS);
+        EXPECT_CALL(engine, postXfer).WillRepeatedly(testing::Return(NIXL_IN_PROG));
+        EXPECT_CALL(engine, cancelXfer(&backend_request)).Times(2);
+        EXPECT_CALL(engine, checkXfer).WillOnce(testing::Return(NIXL_ERR_CANCELED));
+
+        EXPECT_EQ(local_agent_->postXferReq(req), NIXL_IN_PROG);
+        local_agent_->cancelXferReq(*req);
+        local_agent_->cancelXferReq(*req);
+        EXPECT_EQ(local_agent_->getXferStatus(req), NIXL_ERR_CANCELED);
+        {
+            const LogIgnoreGuard lig("only an in-flight transfer request can be canceled");
+            local_agent_->cancelXferReq(*req);
+        }
+        EXPECT_EQ(local_agent_->releaseXferReq(req), NIXL_SUCCESS);
     }
 
 } // namespace agent
