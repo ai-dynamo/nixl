@@ -1202,14 +1202,16 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
                                        nixl::trace::generateRequestId(data->tracer_.get()));
     NIXL_TRACE_ATTR(trace_span, "nixl.xfer_request_id", std::to_string(handle->traceRequestId()));
 
-    handle->engine = data->selectBackendAndPopulateDescs(extra_params,
-                                                         local_descs,
-                                                         remote_descs,
-                                                         *rem_sec_it->second,
-                                                         handle->initiatorDescs,
-                                                         handle->targetDescs);
-    if (!handle->engine) {
-        return NIXL_ERR_NOT_FOUND;
+    const nixl_status_t select_ret = data->selectBackendAndPopulateDescs(extra_params,
+                                                                         local_descs,
+                                                                         remote_descs,
+                                                                         *rem_sec_it->second,
+                                                                         handle->engine,
+                                                                         handle->initiatorDescs,
+                                                                         handle->targetDescs);
+    if (select_ret != NIXL_SUCCESS) {
+        data->addErrorTelemetry(select_ret);
+        return select_ret;
     }
 
     if (extra_params) {
@@ -2198,19 +2200,22 @@ nixlAgentData::getBackends(const nixl_opt_args_t *opt_args,
     return backends;
 }
 
-nixlBackendEngine *
+nixl_status_t
 nixlAgentData::selectBackendAndPopulateDescs(const nixl_opt_args_t *extra_params,
                                              const nixl_xfer_dlist_t &local_descs,
                                              const nixl_xfer_dlist_t &remote_descs,
                                              const nixlRemoteSection &remote_section,
+                                             nixlBackendEngine *&engine,
                                              nixl_meta_dlist_t &initiator_descs,
-                                             nixl_meta_dlist_t &target_descs) {
+                                             nixl_meta_dlist_t &target_descs) const {
     // Backends that support the corresponding memories both locally and remotely
     backend_mask_t backends = getBackends(extra_params, localSection_, local_descs.getType()) &
         getBackends(extra_params, remote_section, remote_descs.getType());
-    if ((backends == 0) && (!extra_params || extra_params->backends.empty())) {
-        NIXL_ERROR_FUNC << "no potential backend found to be able to do the transfer";
-        return nullptr;
+    const std::string_view backend_str =
+        (extra_params && !extra_params->backends.empty()) ? "requested backend" : "backend";
+    if (backends == 0) {
+        NIXL_ERROR_FUNC << "no " << backend_str << " found to be able to do the transfer";
+        return NIXL_ERR_NOT_FOUND;
     }
 
     // Currently we loop through and find first local match. Can use a
@@ -2223,14 +2228,14 @@ nixlAgentData::selectBackendAndPopulateDescs(const nixl_opt_args_t *extra_params
 
         if ((ret1 == NIXL_SUCCESS) && (ret2 == NIXL_SUCCESS)) {
             NIXL_DEBUG << "Selected backend: " << backend->getType();
-            return backend;
+            engine = backend;
+            return NIXL_SUCCESS;
         }
     }
 
-    NIXL_ERROR_FUNC << "no specified or potential backend had the required "
-                       "registrations to be able to do the transfer";
-    addErrorTelemetry(NIXL_ERR_NOT_FOUND);
-    return nullptr;
+    NIXL_ERROR_FUNC << "no " << backend_str
+                    << " has the required registrations to be able to do the transfer";
+    return NIXL_ERR_NOT_FOUND;
 }
 
 nixl_status_t
