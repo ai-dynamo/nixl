@@ -3,7 +3,9 @@
 Global PUT/upsert, GET, clear, and size query are implemented through the IPC
 frontend and Manager adapter. Native tests cover the single-NSClient path;
 remote-transfer and failure-path integration coverage remain incomplete.
-Local-storage workflows are not enabled.
+With `local_proposals` on, a PUT proposes a Local slot of this NSClient. The
+Local read side is not implemented: local GET hits, publication of Local
+bindings and release of bound Local slots.
 
 ## Purpose
 
@@ -69,6 +71,7 @@ components. They send events to the shards and receive the shards' effects.
 | Transfer engine | The NIXL agent, loaded peer metadata, in-flight transfer requests | One dedicated OS thread (the NIXL owner) |
 | NIXL progress thread | UCX progress for this agent's workers | A thread inside NIXL |
 | StorageHost | Region allocators, slot generations, the staging wait queue | Shared; one short mutex per region |
+| `LocalSlots` | Each Local segment's allocator, slot states and slot generations | Shared; one short mutex per segment |
 | Peer metadata cache | Validated remote segment metadata and in-flight metadata queries | Shared; one read-write lock |
 
 The shard count, the Tokio worker count and the NIXL poll interval are
@@ -132,10 +135,10 @@ shard goes through it, and it is the shard's only queue.
 | Event | Comes from | Reaches the shard through | Drives |
 | --- | --- | --- | --- |
 | `put`, `get`, `clear`, `size_query` | Connector, through the IPC frontend | Hash of the key; refused if invalid (see "Request validation"), or with `Busy` when local admission or RPC reservation capacity is exhausted | The first state |
-| `copy_done(outcome)` | Connector | The shard recorded at admission | Leaving a copying state |
+| `copy_done(outcome)` | Connector | The shard recorded at admission | Leaving a copying state or `Proposed` |
 | `abort` | Connector, once its protocol has a cancel message (not in the connector design yet) | The shard recorded at admission | Ending an operation that has not published a buffer |
 | Staging-wait deadline | The shard's timer | The waiting operation's shard | Leaving `AwaitingStaging` |
-| Manager response | Manager layer | The originating shard's mailbox, supplied at submission | Leaving an admitting, acquiring, committing or aborting state |
+| Manager response | Manager layer | The originating shard's mailbox, supplied at submission | Leaving an admitting, proposed, acquiring, committing or aborting state |
 | Metadata answer | Manager layer | The querying shard's mailbox | Resolving the operation's peer metadata |
 | Wake-up: staging available | The step that released staging | The waiter's shard | Leaving `AwaitingStaging` |
 | Wake-up: peer resolved | The step that handled the metadata answer | The waiter's shard | Leaving `ResolvingPeer`, or recording the peer during the copy |
@@ -197,66 +200,118 @@ are checked.
 
 ### PUT and upsert
 
-The current implementation supports only Global placements, which all use
-staging. At operation startup, a value larger than the largest staging slot
-completes as `ValueTooLarge`, without sending `StartPut` or `AbortPut`. Its
-admission permit and route are released before the terminal reply is sent.
-When direct-to-local-slot placement is implemented, this limit must apply
-only to paths that need staging.
+A PUT places its value in a Global slot through a NIXL write, or proposes a
+Local slot of this NSClient. Proposals are off by default; `local_proposals`
+turns them on (see "Configuration"). At operation startup, a value larger
+than the largest staging slot completes as `ValueTooLarge`, without sending
+`StartPut` or `AbortPut`. Its admission permit and route are released before
+the terminal reply is sent. The limit also applies with proposals on,
+because a PUT finds no Local slot when every Local segment is full, and then
+uses staging; a GET on this node also reads through staging.
+
+With proposals on, the PUT first asks `LocalSlots` for a slot. `LocalSlots`
+allocates one in the first Local segment, in segment ID order, whose
+object-size limits admit the value and that has a free block, and marks it
+PROPOSED. With a slot, the PUT sends `StartPut` with the slot as its
+`local_proposal`, publishes the slot to the connector at once as its `ToStore`
+buffer, and goes to `Proposed`. The connector's copy therefore overlaps the
+Manager's round trip. If `StartPut` is not queued because the Manager session
+is unavailable or has changed, the slot is freed without publishing `ToStore`
+and the PUT ends as `ManagerSessionLost`. Without a slot, or with proposals
+off, the PUT sends `StartPut` without a proposal and goes to `Admitting`.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Retired : staging-only path, value too large
-    [*] --> Admitting : value fits staging, send StartPut
-    [*] --> CopyingLocal : delegated, allocate and publish local slot, send StartPut
-    Admitting --> CopyingLocal : Local placement, allocate and publish local slot
-    Admitting --> CopyingStaging : Global placement, publish staging, look up peer
+    [*] --> Retired : value too large for staging
+    [*] --> Proposed : Local slot free, send StartPut with proposal, publish slot
+    [*] --> Admitting : no proposal, send StartPut
+    Proposed --> Copying : Global placement before copy_done, look up peer
+    Proposed --> Writing : Global placement after copy ok, peer known, submit write
+    Proposed --> ResolvingPeer : Global placement after copy ok, peer pending
+    Proposed --> Committing : accepted, copy ok, send Commit
+    Proposed --> Retired : copy ended, rejected or Manager session lost
+    Proposed --> Aborting : copy ended, otherwise
+    Admitting --> Copying : Global placement, publish staging, look up peer
     Admitting --> AwaitingStaging : Global placement, no staging free
     Admitting --> Retired : rejected
-    Admitting --> Aborting : placement after abort or teardown, or Update for a plain put
-    AwaitingStaging --> CopyingStaging : staging freed, publish staging
+    Admitting --> Aborting : slot-less Local grant, placement after abort or teardown, or Update for a plain put
+    AwaitingStaging --> Copying : staging freed, publish staging
     AwaitingStaging --> Aborting : abort, staging-wait deadline, or session teardown
-    CopyingLocal --> Committing : copy ok and admitted, send Commit
-    CopyingLocal --> Retired : delegated put rejected, copy ended
-    CopyingLocal --> Aborting : copy failed, or copy ended after teardown
-    CopyingStaging --> Writing : copy ok, peer known, submit write
-    CopyingStaging --> ResolvingPeer : copy ok, peer pending
-    CopyingStaging --> Aborting : copy failed, peer failed, or copy ended after teardown
+    Copying --> Writing : copy ok, peer known, submit write
+    Copying --> ResolvingPeer : copy ok, peer pending
+    Copying --> Aborting : copy failed, peer failed, or copy ended after teardown
     ResolvingPeer --> Writing : peer resolved, submit write
     ResolvingPeer --> Aborting : peer failed, or session teardown
-    Writing --> Committing : write ok, connector session open, release staging, send Commit
-    Writing --> Aborting : write ok, connector session closed, release staging, send AbortPut
+    Writing --> Committing : write ok, connector session open, release source, send Commit
+    Writing --> Aborting : write ok, connector session closed, release source, send AbortPut
     Writing --> Fencing : write failed, lost, or past deadline
-    Fencing --> Aborting : fence done, send WriteFailed
+    Fencing --> Aborting : fence done, quarantine source, send WriteFailed
     Committing --> Retired : committed or cancelled
     Committing --> Aborting : commit rejected
     Aborting --> Retired : AbortPut answer
     Retired --> [*]
 ```
 
+The source of a write is the buffer the connector copied the value into:
+staging, or a proposed Local slot that the Manager refused. `Copying`,
+`ResolvingPeer`, `Writing` and `Fencing` hold either kind. Releasing a
+source releases staging or frees the Local slot. Quarantining a source
+quarantines staging or marks the Local slot QUARANTINED for good.
+
 | State | Owns | Waits for | Transitions |
 | --- | --- | --- | --- |
-| `Admitting` | Nothing | The `StartPut` answer | A Local placement allocates a local slot and publishes it, going to `CopyingLocal`. A Global placement takes staging and publishes it, going to `CopyingStaging`, or waits in `AwaitingStaging`. A rejection ends the put; a `KeyAlreadyBound` rejection of an upsert breaks the Manager's contract and ends it as `Internal`. After an abort or session teardown, or on an `Update` answer for a plain put, the placement is cancelled, going to `Aborting`. |
-| `AwaitingStaging` | The Manager placement | A staging wake-up, or the staging-wait deadline | Staging freed: publish staging, going to `CopyingStaging`. Deadline: cancel the wait, ending as `StagingExhausted`, going to `Aborting`. Abort or session teardown: cancel the wait, ending as `Aborted`, going to `Aborting`. |
-| `CopyingLocal` | The local slot | `copy_done`, and for a delegated put also the `StartPut` answer, in either order | Copy ok, put admitted, session open: send `Commit`, going to `Committing`. Delegated put rejected: once the copy ends, release the slot, ending with the rejection, `Retired`. Otherwise, once the copy ends, release the slot, going to `Aborting`. Session teardown does not end this state: the slot stays pinned until `CopyDone`, `NotStarted` or proof that the connector exited. |
-| `CopyingStaging` | Staging, the placement, the peer lookup | `copy_done`, and the peer answer | A peer answer, including a failure, is recorded and the state stays. Copy ok: with the peer known, submit the write (`Writing`); still pending, `ResolvingPeer`; failed, release staging and go to `Aborting`. Copy failed: release staging, going to `Aborting`. Session teardown does not end this state: staging stays pinned until `CopyDone`, `NotStarted` or proof that the connector exited, then it is released and the put aborts. |
-| `ResolvingPeer` | Staging, the placement | The peer answer | Resolved: submit the write, going to `Writing`. Failed: release staging, ending as `StalePlacement` or `PeerMetadataUnavailable`, going to `Aborting`. Session teardown: the copy has ended and no write was submitted, so release staging, ending as `Aborted`, going to `Aborting`. |
-| `Writing` | Staging, the placement, the peer | The transfer result | Ok: release staging and send `Commit` if the connector session is open, or `AbortPut` if it closed. Manager-session loss suppresses both messages. `PeerFenced`: no write was posted, so release staging and cancel the placement, going to `Aborting`, without fencing again or sending `WriteFailed`. Other failures, lost completion, or transfer deadline: retain staging, end as `TransferFailed`, fence the endpoint, going to `Fencing`. The fence is a temporary remediation until OD-009 is resolved. |
-| `Fencing` | Staging, the placement | The fence result | Quarantine staging regardless of the fence result: even a successful fence only blocks new transfers and does not prove the abandoned write stopped reading it. Send `WriteFailed`, then cancel the placement, going to `Aborting`. |
-| `Committing` | The local slot, for a Local placement | The `Commit` answer | Committed: publish the local binding for a Local placement, ending as `Stored`. Rejected or cancelled: release the local slot. Committed or cancelled: `Retired`. Rejected: the Manager may still hold the admission, so cancel the placement, going to `Aborting`. |
-| `Aborting` | Nothing | The `AbortPut` answer | Classify the response as below, then retire local tracking. Retirement does not confirm physical reclamation. |
+| `Proposed` | The proposed Local slot, published to the connector | The `StartPut` answer and `copy_done`, in either order | A usable Global placement refuses the proposal. The slot becomes the source of the write and the put leaves at once: to `Copying` while the copy runs, or as `Copying` would on `copy_done` once the copy has ended. Every other answer is kept until `copy_done`, and is then settled as below. Session teardown does not end this state: the slot stays pinned until `CopyDone`, `NotStarted` or proof that the connector exited. |
+| `Admitting` | Nothing | The `StartPut` answer | A Global placement takes staging and publishes it, going to `Copying`, or waits in `AwaitingStaging`. A rejection ends the put; a `KeyAlreadyBound` rejection of an upsert breaks the Manager's contract and ends it as `Internal`. After an abort or session teardown, or on an `Update` answer for a plain put, the placement is cancelled, going to `Aborting`. A slot-less Local grant is not supported: it is cancelled with `AbortPut` for the reservation, ending as `Internal`, going to `Aborting`. |
+| `AwaitingStaging` | The Manager placement | A staging wake-up, or the staging-wait deadline | Staging freed: publish staging, going to `Copying`. Deadline: cancel the wait, ending as `StagingExhausted`, going to `Aborting`. Abort or session teardown: cancel the wait, ending as `Aborted`, going to `Aborting`. |
+| `Copying` | The source, the placement, the peer lookup | `copy_done`, and the peer answer | A peer answer, including a failure, is recorded and the state stays. Copy ok: with the peer known, submit the write (`Writing`); still pending, `ResolvingPeer`; failed, release the source and go to `Aborting`. Copy failed: release the source, going to `Aborting`. Session teardown does not end this state: the source stays pinned until `CopyDone`, `NotStarted` or proof that the connector exited, then it is released and the put aborts. |
+| `ResolvingPeer` | The source, the placement | The peer answer | Resolved: submit the write, going to `Writing`. Failed: release the source, ending as `StalePlacement` or `PeerMetadataUnavailable`, going to `Aborting`. Session teardown: the copy has ended and no write was submitted, so release the source, ending as `Aborted`, going to `Aborting`. |
+| `Writing` | The source, the placement, the peer | The transfer result | Ok: release the source and send `Commit` if the connector session is open, or `AbortPut` if it closed. Manager-session loss suppresses both messages. `PeerFenced`: no write was posted, so release the source and cancel the placement, going to `Aborting`, without fencing again or sending `WriteFailed`. Other failures, lost completion, or transfer deadline: retain the source, end as `TransferFailed`, fence the endpoint, going to `Fencing`. The fence is a temporary remediation until OD-009 is resolved. |
+| `Fencing` | The source, the placement | The fence result | Quarantine the source regardless of the fence result: even a successful fence only blocks new transfers and does not prove the abandoned write stopped reading it. Send `WriteFailed`, then cancel the placement, going to `Aborting`. |
+| `Committing` | The placement, and the Local slot of an accepted proposal | The `Commit` answer | Committed: end as `Stored`, binding the accepted Local slot, if any. The `LocalPublish` that a commit of a Local slot returns is logged and not sent. Cancelled: free the accepted Local slot. Committed or cancelled: `Retired`. Rejected: the Manager may still hold the admission, so cancel the placement, going to `Aborting`, with the accepted Local slot still held. |
+| `Aborting` | The Local slot of an accepted proposal, if any | The `AbortPut` answer | Classify the response as below, then retire local tracking. Retirement does not confirm physical reclamation. |
 
-- **Placement:** Global placements go through staging and a NIXL write. Local
-  placements, on this NSClient's own shared-memory segment, are copied by the
-  connector straight into the slot.
-- **Delegated local put:** when this NSClient holds a Local placement
-  delegation for the value's size class and has room, it allocates the local
-  slot before contacting the Manager, publishes it and sends `StartPut` with
-  the slot, so the copy and the admission run at once. A rejected put frees
-  the slot itself once the copy ends; nothing at the Manager needs undoing.
-  Without a delegation, or if the allocation fails, the put asks the Manager
-  first. This path needs the delegation messages and a `StartPut` carrying the
-  slot, which the Manager protocol does not have yet.
+`Proposed` settles an answer once `copy_done` has arrived. No terminal
+reply precedes `copy_done`, as for every published buffer. Once `copy_done`
+has arrived, a failed copy ends the connector reply at once with the copy
+outcome and a closed session ends it at once as `Aborted`, while a pending
+`StartPut` keeps the put in `Proposed` to settle the slot and any placement:
+
+- **Accepted** (`local_accepted` echoing the proposal): a good copy with the
+  session open sends `Commit`, going to `Committing` with the slot. A failed
+  copy or a closed session cancels the placement with `AbortPut`, going to
+  `Aborting` with the slot.
+- **Rejected** (a `StartPut` error): free the slot, end with the rejection if
+  not already ended, and go to `Retired`.
+- **`Update` for a plain put:** end as `KeyAlreadyBound` if not already ended,
+  and cancel the placement, going to `Aborting`. An accepted slot is held
+  there; a refused one is freed first.
+- **Slot-less Local grant** (`local_segment`): not supported. Free the slot,
+  cancel the reservation with `AbortPut`, end as `Internal` if not already
+  ended, and go to `Aborting`.
+
+The Manager connection checks each `local_accepted` against the proposal
+that its `StartPut` carried. An echo that differs, or one for a `StartPut`
+without a proposal, is a Manager protocol fault that fails the connection.
+`Admitting` therefore never sees an accepted proposal; if one reaches it
+regardless, the put cancels the placement and ends as `Internal`.
+
+- **Placement:** a Global placement goes through a source buffer and a NIXL
+  write. An accepted proposal places the value in the Local slot that the
+  connector copied it into, with no NIXL write.
+- **Local slot outcomes:** a freed slot's generation advances. A bound or
+  orphaned slot is not freed yet: release of Local slots comes with the
+  Local read side. A proposed slot ends in one of these ways:
+  - bound on `Committed`;
+  - freed on an unsent `StartPut`, a `Cancelled` commit, an `Aborted` or
+    `NotFound` abort, a rejected `StartPut`, a slot-less grant, an `Update`
+    for a plain put that refuses the proposal, or the release of a refused
+    slot as a source;
+  - orphaned when the Manager may still bind it: on an `Internal` or
+    `SessionExpired` abort, and on Manager-session loss while the answer is
+    pending or the proposal accepted, including in `Committing` and
+    `Aborting`;
+  - marked QUARANTINED for good when it was the source of a failed NIXL
+    write that may still be reading it (`Fencing`).
 - **Upsert:** an `Update` admission carries `base_version`, which the commit
   sends back (`CommitRequest::new_upsert`).
 - **Abort:** accepted in `Admitting` and `AwaitingStaging`, because no buffer
@@ -264,11 +319,14 @@ stateDiagram-v2
   that the connector protocol does not have yet. After publication, a failed
   `CopyDone` or `NotStarted` already ends the put.
 - **Abort reply:** `Aborted` and `NotFound` retire local tracking; `NotFound`
-  only says that no matching mutation or placement was found. `SessionExpired`
-  takes the Manager-session-loss path. `Internal` logs a cleanup error and
-  retires local tracking without claiming cancellation or reclamation succeeded.
-  The connector's terminal result was already reported and is not replaced.
-  No automatic retry is added here.
+  only says that no matching mutation or placement was found. Both free a
+  held Local slot, because the Manager holds no mutation that could bind it.
+  `SessionExpired` takes the Manager-session-loss path. `Internal` logs a
+  cleanup error and retires local tracking without claiming cancellation or
+  reclamation succeeded. `SessionExpired` and `Internal` orphan a held Local
+  slot, because the Manager may still bind it. The connector's terminal
+  result was already reported and is not replaced. No automatic retry is
+  added here.
 
   TODO: implement bounded Manager-owned recovery for unfinished cancellation and
   release coordination, retaining cleanup progress across partial success.
@@ -277,9 +335,9 @@ stateDiagram-v2
   Until recovery exists, an internal abort failure can leave Manager resources
   allocated even after the client operation retires.
 - **Commit gate:** once the connector session closes, no new write or commit is
-  submitted. A write already in flight finishes before staging is released and
-  the placement is aborted. A commit already sent may have published, so its
-  actual result is awaited rather than attempting to undo publication.
+  submitted. A write already in flight finishes before its source is released
+  and the placement is aborted. A commit already sent may have published, so
+  its actual result is awaited rather than attempting to undo publication.
 
 ### GET
 
@@ -344,9 +402,9 @@ Manager session loss work the same way.
   the Manager's answer, as a PUT does after `Commit`. A size query changes
   nothing, so it ends as `Aborted` at once, but waits for the answer before it
   retires.
-- **Local bindings:** an `InvalidateLocally` answer to a clear needs a local
-  segment, which this NSClient does not host yet. It ends as a clear refused
-  with `Internal`.
+- **Local bindings:** an `InvalidateLocally` answer to a clear needs the
+  Local read side, which is not implemented. It ends as a clear refused with
+  `Internal`.
 
 ## Admission and backpressure
 
@@ -466,21 +524,22 @@ progress.
   `transfer_poll_interval` between rounds. With no running transfers, it waits
   for commands.
 - **Transfers to self:** a value the Manager places on this NSClient's own
-  global segment uses the same path, through staging and NIXL loopback. That
+  global segment uses the same path, through its source and NIXL loopback. That
   keeps one completion and fencing path. A direct copy is a later optimization
   if measurements justify it.
 - **Transfer deadline:** this and the staging-wait deadline are the core's
   only timeouts. A transfer still running after it is reported as
   `CompletionLost`, as the three-layer design requires for an indefinitely
-  pending write. Read staging is quarantined. Write staging stays pinned while
-  fencing is attempted, then is quarantined regardless of the fence result.
+  pending write. Read staging is quarantined. A write's source stays pinned
+  while fencing is attempted, then is quarantined regardless of the fence
+  result.
   Fencing blocks new transfers but does not prove outstanding accesses ended;
   the fenced endpoint cannot be loaded again by that transfer engine.
   Quarantined allocations remain unavailable for the life of the process.
   This is a temporary remediation until OD-009 is resolved.
 - **Previously fenced peers:** submission returns `PeerFenced` before posting
   any NIXL transfer. The connector copy has already ended, so the PUT releases
-  its staging and sends ordinary `AbortPut`, without another fence or
+  its source and sends ordinary `AbortPut`, without another fence or
   `WriteFailed`. A GET whose read is refused this way releases its staging.
   Earlier uncertain transfers remain quarantined. Other submission errors do
   not establish that no access occurred and remain conservative.
@@ -504,8 +563,9 @@ session's operations:
 | --- | --- |
 | No buffer published, including a GET still reading | Terminal as `Aborted` now; cleanup when pending answers or transfer results arrive |
 | Buffer published, no copy report | Buffer stays pinned until `CopyDone`, `NotStarted` or proven exit, then the operation aborts |
-| PUT copy ended, write not yet submitted (`ResolvingPeer`) | Aborts: staging is released and the placement cancelled |
-| Write in flight | Waits for the write to finish. Success releases staging and aborts the placement without Commit; failure follows the fencing/abort path |
+| PUT with a proposed Local slot (`Proposed`) | The slot stays pinned until the copy report, which ends the connector reply at once as `Aborted` (or with the copy failure); a pending `StartPut` answer is still awaited to settle the slot and any placement. Then an accepted slot's placement is aborted and the slot held until the `AbortPut` answer; a refused slot takes the source path above; a rejected slot is freed; a slot-less Local grant frees the slot and aborts the reservation; an `Update` answer for a plain put is cancelled, as an accepted slot (placement aborted, slot held) or a refused one (slot freed first) |
+| PUT copy ended, write not yet submitted (`ResolvingPeer`) | Aborts: the source is released and the placement cancelled |
+| Write in flight | Waits for the write to finish. Success releases the source and aborts the placement without Commit; failure follows the fencing/abort path |
 | Commit already sent | Waits for the actual result; publication may already have happened |
 
 ## Manager session loss
@@ -520,10 +580,11 @@ so one under way finishes first.
 | --- | --- |
 | PUT or GET waiting for a Manager answer, or waiting for staging | Terminal now; staging wait cancelled; a held GET reference is queued as a completion |
 | Clear or size query waiting for its answer | Terminal now; whether a clear took effect is unknown |
-| PUT buffer published, no copy report | Staging stays pinned until the copy report, then is released without a write |
-| PUT copy ended, write not yet submitted | Staging released, no write |
-| PUT write in flight | The write finishes. Ok: staging released, no `Commit`. Failed: fencing is attempted and staging is quarantined regardless of the fence result; no `WriteFailed` or `AbortPut` is sent |
-| PUT commit or abort in flight | Terminal now; whether the commit took effect is unknown |
+| PUT buffer published, no copy report | The source stays pinned until the copy report, then is released without a write |
+| PUT with a proposed Local slot (`Proposed`) | The slot stays pinned until the copy report. Then a slot whose answer is pending or accepted is orphaned, and a refused or rejected slot is freed |
+| PUT copy ended, write not yet submitted | The source released, no write |
+| PUT write in flight | The write finishes. Ok: the source released, no `Commit`. Failed: fencing is attempted and the source is quarantined regardless of the fence result; no `WriteFailed` or `AbortPut` is sent |
+| PUT commit or abort in flight | Terminal now; whether the commit took effect is unknown; an accepted Local slot is orphaned |
 | GET read in flight | Terminal now; the read finishes and its data is discarded |
 | GET buffer published | The copy finishes normally |
 
@@ -565,3 +626,4 @@ implemented.
 | Transfer poll interval | CPU versus completion latency |
 | Transfer spin duration | How long to poll without sleeping after progress before using the poll interval; zero disables spinning |
 | Peer metadata cache capacity | Bound cached metadata; startup constructs the cache using `OrchestrationConfig.peer_cache_capacity` |
+| Local proposals | Whether a PUT proposes a Local slot (`OrchestrationConfig.local_proposals`); off by default, and on needs a Local segment |

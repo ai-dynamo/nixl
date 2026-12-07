@@ -9,14 +9,17 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use nixl_store_allocator::{LocalAllocator, SlotArena, SlotClass, SlotClassLayout};
+use nixl_store_allocator::{
+    BuddyArena, BuddyLayout, LocalAllocator, LocalSegmentAllocator, SlotArena, SlotClass,
+    SlotClassLayout,
+};
 use nixl_store_types::api::{CopySpec, IdentifierLimits, Key, Namespace};
 use nixl_store_types::internal::{
-    AllocationAuthority, IpcOperationId, IpcSessionId, MemoryType, NixlRemoteDescriptor, ObjectId,
-    PeerId, Placement, PoolEpoch, PutIpcRequest, PutRequestKind, RegionId, RequestSeq,
-    RpcSessionId, SegmentId, SegmentRef, SizeClassId, SlotBufferRef, SlotGeneration, SlotId,
-    SlotIndex, SlotRef, StableMetadataQueryResponse, StableMetadataQueryRpcError,
-    StableSegmentMetadata, StartPutResponse, WriteFailed,
+    AllocationAuthority, AllocationConstraints, IpcOperationId, IpcSessionId, MemoryType,
+    NixlRemoteDescriptor, ObjectId, PeerId, Placement, PoolEpoch, PutIpcRequest, PutRequestKind,
+    RegionId, RequestSeq, RpcSessionId, SegmentId, SegmentRef, SizeClassId, SlotBufferRef,
+    SlotGeneration, SlotId, SlotIndex, SlotRef, StableMetadataQueryResponse,
+    StableMetadataQueryRpcError, StableSegmentMetadata, StartPutResponse, WriteFailed,
 };
 
 use super::{
@@ -26,6 +29,7 @@ use super::{
     PendingCompletion, ResolvedPeer, RouteError, Router, ShardMessage, SharedServices,
     StagingBuffer, StagingPool, StepContext, TransferPlan, TransferPort, lock,
 };
+use crate::{LocalSlots, SlotCounts};
 
 /// The session every test operation belongs to.
 pub const SESSION: IpcSessionId = IpcSessionId::new(1);
@@ -37,6 +41,7 @@ pub const SLOT_CAPACITY: u64 = 64;
 /// The shared services of one test NSClient, and its admission.
 pub struct Services {
     shared: SharedServices,
+    local_proposals: bool,
     pub admission: Admission,
 }
 
@@ -60,7 +65,29 @@ impl Services {
             acquire_seq: AcquireSeqGenerator::new(),
             peer_id: LOCAL_PEER,
         };
-        Self { shared, admission }
+        Self {
+            shared,
+            local_proposals: false,
+            admission,
+        }
+    }
+
+    /// Creates services with `staging_slots` staging slots and the Local
+    /// segment of [`local_slots`], which PUTs propose from when
+    /// `local_proposals` is on.
+    pub fn with_local(staging_slots: u64, local_proposals: bool) -> Self {
+        let mut services = Self::new(staging_slots);
+        services.shared.local_slots = Arc::new(local_slots());
+        services.local_proposals = local_proposals;
+        services
+    }
+
+    /// Returns the counts of the Local segment of [`Services::with_local`].
+    pub fn local_counts(&self) -> SlotCounts {
+        let [(_, counts)] = self.local_slots.counts()[..] else {
+            panic!("the services hold one Local segment");
+        };
+        counts
     }
 
     /// Runs `step` for `operation` and returns its result and effects.
@@ -70,7 +97,12 @@ impl Services {
         step: impl FnOnce(&mut StepContext) -> R,
     ) -> (R, Vec<Effect>) {
         let mut effects = Vec::new();
-        let result = step(&mut StepContext::new(operation, &self.shared, &mut effects));
+        let result = step(&mut StepContext::new(
+            operation,
+            &self.shared,
+            self.local_proposals,
+            &mut effects,
+        ));
         (result, effects)
     }
 
@@ -432,6 +464,22 @@ pub fn staging_pool(slots: u64) -> StagingPool {
         PoolEpoch::INITIAL,
         SLOT_CAPACITY,
     )
+}
+
+/// The region of the Local segment of [`local_slots`].
+pub const LOCAL_REGION: RegionId = RegionId::new(2);
+
+/// One Local segment (ID 10, region [`LOCAL_REGION`]) of 128 bytes in
+/// blocks of 64 and 128 bytes, numbered from `SlotIndex::FIRST_LOCAL`.
+pub fn local_slots() -> LocalSlots {
+    let layout = BuddyLayout::try_new(128, 64, 128).unwrap();
+    let arena = BuddyArena::try_new(LOCAL_REGION, SlotIndex::FIRST_LOCAL, layout).unwrap();
+    let segment_id = SegmentId::try_new(10, AllocationAuthority::NsClient).unwrap();
+    LocalSlots::new(vec![(
+        LocalSegmentAllocator::new(segment_id, arena),
+        PoolEpoch::new(12),
+        AllocationConstraints::new(1, 128, 64),
+    )])
 }
 
 /// Caches metadata for the segment that holds `slot` in `peers`.

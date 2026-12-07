@@ -83,6 +83,9 @@ impl Orchestrator {
         F: FnOnce() -> Result<B, TransferError> + Send + 'static,
     {
         config.validate()?;
+        if config.local_proposals && services.local_slots.counts().is_empty() {
+            return Err(InvalidConfig("local_proposals requires a Local segment").into());
+        }
         let (router, mailboxes) = Router::new(config.shard_count);
         let engine = TransferEngine::start(backend, Arc::clone(&router), config)?;
         let outputs = OutputChannels {

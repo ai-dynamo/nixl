@@ -4,9 +4,10 @@
 //! Runs the `nixl-store-nsclient` binary from a config file against a
 //! Manager, with a connector attached through the socket path that stores,
 //! replaces, reads and clears values; this needs real NIXL. Also runs it with
-//! a Local segment, which the connector maps and PUT leaves free, and checks
-//! that an invalid config file stops the binary before startup. The binary
-//! and the Manager each log at debug level to their own file.
+//! a Local segment, which the connector maps and PUT leaves free, with and
+//! without Local proposals, and checks that an invalid config file stops the
+//! binary before startup. The binary and the Manager each log at debug level
+//! to their own file.
 
 #[path = "binary/batches.rs"]
 mod batches;
@@ -57,6 +58,18 @@ impl NsClientProcess {
     /// Starts the binary with the config file `config`, the Manager address
     /// `manager` and the connector socket path `socket`.
     fn start(manager: SocketAddr, socket: &Path, config: &Path, log: PathBuf) -> Self {
+        Self::start_with_filter(manager, socket, config, log, LOG_LEVEL)
+    }
+
+    /// Starts the binary as [`Self::start`] does, logging what the
+    /// `RUST_LOG` filter `filter` selects.
+    fn start_with_filter(
+        manager: SocketAddr,
+        socket: &Path,
+        config: &Path,
+        log: PathBuf,
+        filter: &str,
+    ) -> Self {
         let output = File::create(&log).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_nixl-store-nsclient"))
             .arg("--config")
@@ -65,7 +78,7 @@ impl NsClientProcess {
             .arg(manager.to_string())
             .arg("--socket")
             .arg(socket)
-            .env("RUST_LOG", LOG_LEVEL)
+            .env("RUST_LOG", filter)
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
             .stdout(output.try_clone().unwrap())
@@ -332,8 +345,14 @@ fn a_local_segment_is_offered_and_left_free() {
         "NSClient exited with {status}:\n{}",
         nsclient.log()
     );
-    // PUT uses staging only, so the Local segment ends with nothing allocated.
-    let log = nsclient.log();
+    // With Local proposals off, PUT uses staging only, so the Local segment
+    // ends with nothing allocated.
+    assert_local_segment_free(&nsclient.log());
+    manager.shutdown().unwrap();
+}
+
+/// Checks that the Local segment's stop line in `log` shows no slot in use.
+fn assert_local_segment_free(log: &str) {
     let stop = log
         .lines()
         .find(|line| line.contains("Local segment at stop"))
@@ -347,6 +366,117 @@ fn a_local_segment_is_offered_and_left_free() {
     ] {
         assert!(stop.contains(field), "{stop}");
     }
+}
+
+#[test]
+fn local_proposals_round_trip_through_refusal() {
+    if !common::nixl_available() {
+        return;
+    }
+    // No tracing subscriber is installed here, for the reason given in
+    // `a_local_segment_is_offered_and_left_free`.
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = Manager::start(
+        RpcConfig::new("127.0.0.1:0".parse().unwrap()),
+        ManagerConfig::default(),
+    )
+    .unwrap();
+    let socket = dir.path().join("nsclient.sock");
+    let config = write_config(
+        dir.path(),
+        r#"
+        shutdown_grace = "5s"
+
+        [[local_segment]]
+        length = "1MiB"
+        max_object = "64KiB"
+
+        [orchestration]
+        local_proposals = true
+        "#,
+    );
+    let log = log_file(dir.path(), "nsclient-binary-local-proposals.log");
+    // The PUT state transitions are logged at trace level only.
+    let filter = format!("{LOG_LEVEL},nixl_store_nsclient::orchestration::put=trace");
+    let mut nsclient =
+        NsClientProcess::start_with_filter(manager.local_addr(), &socket, &config, log, &filter);
+    nsclient.wait_for_socket(&socket);
+
+    // Registration leaves Local segments out, so the Manager does not know the
+    // proposed segment, refuses every Local proposal, and places every value in
+    // a Global slot. Each PUT and upsert therefore takes the refusal path: the
+    // connector copies into the proposed Local slot, and NSClient writes the
+    // value from there to the Global slot. Every value fits both a Local slot
+    // and staging, so each one is proposed.
+    let limits = IdentifierLimits::new(4096, 1024);
+    let namespace = Namespace::try_new(b"proposals", limits).unwrap();
+    let connector = Connector::connect(Options::new(&socket, namespace)).unwrap();
+    let first = value(4097, 4);
+    assert_eq!(
+        status(connector.put(b"k", &first), &nsclient),
+        CompletionStatus::Success,
+        "{}",
+        nsclient.log()
+    );
+    assert_reads(&connector, b"k", &first, &nsclient);
+    let second = value(60_000, 5);
+    assert_eq!(
+        status(connector.put(b"k", &second), &nsclient),
+        CompletionStatus::ResolveRefusal(RefusalDetail::KeyAlreadyBound),
+        "{}",
+        nsclient.log()
+    );
+    assert_reads(&connector, b"k", &first, &nsclient);
+    assert_eq!(
+        status(connector.upsert(b"k", &second), &nsclient),
+        CompletionStatus::Success,
+        "{}",
+        nsclient.log()
+    );
+    assert_reads(&connector, b"k", &second, &nsclient);
+    assert_eq!(
+        status(connector.upsert(b"new", b"\0\xffnew"), &nsclient),
+        CompletionStatus::Success,
+        "{}",
+        nsclient.log()
+    );
+    assert_reads(&connector, b"new", b"\0\xffnew", &nsclient);
+    connector.shutdown().unwrap();
+    drop(connector);
+
+    let status = nsclient.terminate();
+    assert!(
+        status.success(),
+        "NSClient exited with {status}:\n{}",
+        nsclient.log()
+    );
+    let log = nsclient.log();
+    // Each PUT and upsert left `Proposed` once, for the write from the Local
+    // slot (an accepted slot would go to `Committing` instead).
+    let proposed = log
+        .lines()
+        .filter(|line| {
+            line.contains("PUT state transition")
+                && line.contains("from=\"Proposed\"")
+                && ["Copying", "ResolvingPeer", "Writing"]
+                    .iter()
+                    .any(|to| line.contains(&format!("to=\"{to}\"")))
+        })
+        .count();
+    assert_eq!(proposed, 3, "{log}");
+    // The duplicate PUT was rejected by StartPut after its copy into the
+    // proposed Local slot, retiring directly from `Proposed`.
+    let rejected = log
+        .lines()
+        .filter(|line| {
+            line.contains("PUT state transition")
+                && line.contains("from=\"Proposed\"")
+                && line.contains("to=\"Retired\"")
+        })
+        .count();
+    assert_eq!(rejected, 1, "{log}");
+    // Every Local slot was freed after its write or rejection.
+    assert_local_segment_free(&log);
     manager.shutdown().unwrap();
 }
 

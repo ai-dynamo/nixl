@@ -99,6 +99,9 @@ transfer_poll_interval = "200us"
 transfer_spin = "10ms"
 # Segment metadata entries the peer cache keeps.
 peer_cache_capacity = 1024
+# Whether a PUT proposes a Local slot to the Manager; true needs a
+# [[local_segment]].
+local_proposals = false
 
 [listener]
 # Time limit of one attachment handshake; not zero.

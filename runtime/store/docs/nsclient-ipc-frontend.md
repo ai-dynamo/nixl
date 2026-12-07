@@ -155,8 +155,9 @@ Rationale:
 - The Staging entry comes from the region that the staging pool addresses.
   The buffer references of the pool lie inside the offered region.
 - NSClient offers the Local regions so that a connector can copy a value
-  into a Local slot directly. The connector therefore maps every Local
-  segment's region.
+  into a Local slot directly. A PUT that proposes a Local slot publishes
+  that slot to the connector. The connector therefore maps every Local
+  segment's region, whether or not proposals are on.
 - A Global segment's region is private anonymous memory of NSClient. A
   connector cannot map that region.
 
@@ -458,10 +459,10 @@ not produce.
 | `Read(n)` | — | Get: `Success` with length `n` |
 | `Size(n)` | SizeQuery: `Success` with length `n` | — |
 | `Cleared` | Clear: `Success` | — |
-| `PutRejected(KeyAlreadyBound)` | Put: `ResolveRefusal(KeyAlreadyBound)` | — |
-| `PutRejected` with `RetainedGenerationLimit`, `InvalidValueSize`, `NoEligibleSegment`, `InsufficientCapacity` or `SessionExpired` | Put and Upsert: `ResolveRefusal` with the same detail | — |
-| `PutRejected(MutationContention)` | Put and Upsert: `MutationContention` | — |
-| `PutRejected(Internal)` | Put and Upsert: `ResolveRefusal(BackendFailure)` | — |
+| `PutRejected(KeyAlreadyBound)` | Put: `ResolveRefusal(KeyAlreadyBound)` | Put: `ResolveRefusal(KeyAlreadyBound)` |
+| `PutRejected` with `RetainedGenerationLimit`, `InvalidValueSize`, `NoEligibleSegment`, `InsufficientCapacity` or `SessionExpired` | Put and Upsert: `ResolveRefusal` with the same detail | Put and Upsert: `ResolveRefusal` with the same detail |
+| `PutRejected(MutationContention)` | Put and Upsert: `MutationContention` | Put and Upsert: `MutationContention` |
+| `PutRejected(Internal)` | Put and Upsert: `ResolveRefusal(BackendFailure)` | Put and Upsert: `ResolveRefusal(BackendFailure)` |
 | `GetRejected` with `MissingKey`, `StaleReference` or `SessionExpired` | Get: `ResolveRefusal` with the same detail | — |
 | `GetRejected(Internal)` | Get: `ResolveRefusal(BackendFailure)` | — |
 | `SizeQueryRejected` or `ClearRejected` with `MissingKey` or `SessionExpired` | SizeQuery or Clear: `ResolveRefusal` with the same detail | — |
@@ -481,6 +482,10 @@ not produce.
 
 `CopyNotStarted` is the outcome of a `Withheld` operation. The operation
 finishes as `Cancelled`.
+
+The orchestrator publishes a proposed Local slot before the Manager answers
+`StartPut`. `PutRejected` follows a successful copy into that slot when the
+Manager rejects `StartPut`.
 
 After a successful Get copy, the orchestrator MUST reply `Read(n)`. The value
 `n` MUST equal the length of the published buffer. The orchestrator MUST do so

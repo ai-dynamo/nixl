@@ -932,3 +932,58 @@ fn an_unsupported_request_is_refused_before_a_copy() {
         CompletionStatus::ResolveRefusal(RefusalDetail::Unsupported)
     );
 }
+
+#[test]
+fn a_put_refusal_and_contention_reach_the_connector_after_a_copy() {
+    for (kind, terminal, expected) in [
+        (
+            CompletionKind::Put,
+            StoreTerminal::ResolveRefusal(RefusalDetail::KeyAlreadyBound),
+            CompletionStatus::ResolveRefusal(RefusalDetail::KeyAlreadyBound),
+        ),
+        (
+            CompletionKind::Upsert,
+            StoreTerminal::MutationContention,
+            CompletionStatus::MutationContention,
+        ),
+    ] {
+        let (mut c, mut p) = roles();
+        let (a, _) = dispatch(&mut c, 0, 1, kind);
+        let accepted = p.accept(a.assignment(), kind).unwrap();
+        let to_store = BufferGrant {
+            direction: BufferDirection::ToStore,
+            ..grant(17)
+        };
+        let waiting = p.publish_buffer(accepted, to_store).unwrap();
+        let r = ready(&mut c, a);
+        let done = finish_success(&mut c, r);
+        let copied = succeeded(&mut p, waiting);
+        p.complete(copied, terminal).unwrap();
+        assert_eq!(
+            completed(&mut c, done).result(),
+            CompletionResult {
+                kind,
+                status: expected,
+                metadata: CompletionMetadata::None,
+            }
+        );
+    }
+
+    let (mut c, mut p) = roles();
+    let (a, _) = dispatch(&mut c, 0, 1, CompletionKind::Get);
+    let accepted = p.accept(a.assignment(), CompletionKind::Get).unwrap();
+    let waiting = p.publish_buffer(accepted, grant(17)).unwrap();
+    let r = ready(&mut c, a);
+    let _done = finish_success(&mut c, r);
+    let copied = succeeded(&mut p, waiting);
+    let err = p
+        .complete(
+            copied,
+            StoreTerminal::ResolveRefusal(RefusalDetail::MissingKey),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        before(err).error,
+        CompletionError::TerminalNotAllowed
+    ));
+}

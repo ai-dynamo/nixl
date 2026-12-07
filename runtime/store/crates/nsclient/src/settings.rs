@@ -324,6 +324,12 @@ impl Settings {
             .orchestration
             .validate()
             .map_err(|error| invalid("orchestration", error))?;
+        if settings.orchestration.local_proposals && settings.local_segment.is_empty() {
+            return Err(invalid(
+                "orchestration.local_proposals",
+                "Local proposals need a [[local_segment]]",
+            ));
+        }
         Ok(settings)
     }
 
@@ -772,6 +778,7 @@ mod tests {
                 transfer_poll_interval: Duration::from_micros(300),
                 transfer_spin: Duration::ZERO,
                 peer_cache_capacity: 32,
+                local_proposals: false,
             }
         );
         let listener = settings.listener;
@@ -1034,6 +1041,51 @@ mod tests {
                 .segments()
                 .all(|segment| segment.allocation_authority() == AllocationAuthority::Manager)
         );
+    }
+
+    #[test]
+    fn local_proposals_default_off() {
+        assert!(!parse("").orchestration.local_proposals);
+        let other = parse(
+            r#"
+            [orchestration]
+            shard_count = 2
+            "#,
+        );
+        assert!(!other.orchestration.local_proposals);
+    }
+
+    #[test]
+    fn local_proposals_need_a_local_segment() {
+        let text = r#"
+            [orchestration]
+            local_proposals = true
+        "#;
+        assert_eq!(invalid_key(text), "orchestration.local_proposals");
+        let global_only = r#"
+            [[global_segment]]
+            length = "2MiB"
+
+            [orchestration]
+            local_proposals = true
+        "#;
+        assert_eq!(invalid_key(global_only), "orchestration.local_proposals");
+    }
+
+    #[test]
+    fn local_proposals_with_a_local_segment_parse() {
+        let settings = parse(
+            r#"
+            [[local_segment]]
+            length = "4KiB"
+            max_object = "1KiB"
+
+            [orchestration]
+            local_proposals = true
+            "#,
+        );
+        assert!(settings.orchestration.local_proposals);
+        settings.nsclient_config().unwrap();
     }
 
     #[test]

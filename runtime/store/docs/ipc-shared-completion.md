@@ -171,7 +171,7 @@ connector combines that with its own outcome into the delivered status.
 | Connector state | NSClient may write | Delivered status |
 | --- | --- | --- |
 | No copy phase (Completed after Assigned) | SizeQuery/Clear: Success. Any kind: ResolveRefusal, Cancelled. Put/Upsert: MutationContention. Get: TransferFailed | As written |
-| Copy outcome Success | Success. Put/Upsert only: TransferFailed, CommitRejected, Cancelled, OutcomeUnknown | As written |
+| Copy outcome Success | Success. Put/Upsert only: ResolveRefusal, MutationContention, TransferFailed, CommitRejected, Cancelled, OutcomeUnknown | As written |
 | Copy outcome Failed(e) | Released | CopyFailed with the detail of `e` |
 | Copy outcome NotStarted | Released, or Cancelled | NotStarted, or Cancelled |
 
@@ -184,9 +184,12 @@ Nothing else is legal. In particular:
   failed copy, which may have partly written a GET destination, or after a
   successful GET copy, which wrote it. There is no race with a late outcome:
   after BufferReady, NSClient cannot complete before it acquires CopyDone.
-- TransferFailed and CommitRejected cannot follow a failed copy: nothing was
-  copied to transfer or commit. A GET transfers before its copy, so its
-  TransferFailed is an early terminal.
+- ResolveRefusal, MutationContention, TransferFailed and CommitRejected cannot
+  follow a failed copy: nothing was copied to store, transfer or commit. A Put
+  or Upsert that publishes a proposed Local slot before admission can be
+  refused at resolution after its copy succeeds; nothing was stored. A GET
+  resolves and transfers before its copy, so its ResolveRefusal and
+  TransferFailed are early terminals.
 - OutcomeUnknown means NSClient cannot tell whether the store applied the
   mutation. A Manager session that ends while a commit is outstanding gives
   this result. OutcomeUnknown follows only a successful Put/Upsert copy. It

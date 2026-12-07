@@ -100,19 +100,10 @@ pub(crate) fn refusal(error: SubmitError) -> Option<EarlyTerminal> {
 pub(crate) fn early(outcome: Outcome) -> EarlyTerminal {
     let refuse = EarlyTerminal::ResolveRefusal;
     match outcome {
-        Outcome::PutRejected(StartPutError::MutationContention) => {
-            EarlyTerminal::MutationContention
-        }
-        Outcome::PutRejected(error) => refuse(match error {
-            StartPutError::KeyAlreadyBound => RefusalDetail::KeyAlreadyBound,
-            StartPutError::RetainedGenerationLimit => RefusalDetail::RetainedGenerationLimit,
-            StartPutError::InvalidValueSize => RefusalDetail::InvalidValueSize,
-            StartPutError::NoEligibleSegment => RefusalDetail::NoEligibleSegment,
-            StartPutError::InsufficientCapacity => RefusalDetail::InsufficientCapacity,
-            StartPutError::SessionExpired => RefusalDetail::SessionExpired,
-            StartPutError::Internal => RefusalDetail::BackendFailure,
-            StartPutError::MutationContention => unreachable!("matched above"),
-        }),
+        Outcome::PutRejected(error) => match put_refusal(error) {
+            Some(detail) => refuse(detail),
+            None => EarlyTerminal::MutationContention,
+        },
         Outcome::GetRejected(error) => refuse(match error {
             StartGetError::MissingKey => RefusalDetail::MissingKey,
             StartGetError::StaleReference => RefusalDetail::StaleReference,
@@ -160,6 +151,10 @@ pub(crate) fn store(outcome: Outcome) -> StoreTerminal {
             StoreTerminal::Success(CompletionMetadata::Placement(placement(slot)))
         }
         Outcome::Read(length) => StoreTerminal::Success(CompletionMetadata::Length(length)),
+        Outcome::PutRejected(error) => match put_refusal(error) {
+            Some(detail) => StoreTerminal::ResolveRefusal(detail),
+            None => StoreTerminal::MutationContention,
+        },
         Outcome::TransferFailed(error) => StoreTerminal::TransferFailed(transfer_detail(error)),
         Outcome::StalePlacement => StoreTerminal::TransferFailed(TransferDetail::StalePlacement),
         Outcome::PeerMetadataUnavailable(_) => {
@@ -173,8 +168,7 @@ pub(crate) fn store(outcome: Outcome) -> StoreTerminal {
         }),
         Outcome::Cancelled | Outcome::Aborted => StoreTerminal::Cancelled,
         Outcome::ManagerSessionLost => StoreTerminal::OutcomeUnknown,
-        Outcome::PutRejected(_)
-        | Outcome::GetRejected(_)
+        Outcome::GetRejected(_)
         | Outcome::BufferTooSmall(_)
         | Outcome::ValueTooLarge
         | Outcome::StagingExhausted
@@ -186,6 +180,20 @@ pub(crate) fn store(outcome: Outcome) -> StoreTerminal {
         | Outcome::SizeQueryRejected(_) => {
             panic!("the orchestrator produced {outcome:?} after a copy")
         }
+    }
+}
+
+/// Maps `StartPutError` to its refusal detail, or `None` for contention.
+const fn put_refusal(error: StartPutError) -> Option<RefusalDetail> {
+    match error {
+        StartPutError::MutationContention => None,
+        StartPutError::KeyAlreadyBound => Some(RefusalDetail::KeyAlreadyBound),
+        StartPutError::RetainedGenerationLimit => Some(RefusalDetail::RetainedGenerationLimit),
+        StartPutError::InvalidValueSize => Some(RefusalDetail::InvalidValueSize),
+        StartPutError::NoEligibleSegment => Some(RefusalDetail::NoEligibleSegment),
+        StartPutError::InsufficientCapacity => Some(RefusalDetail::InsufficientCapacity),
+        StartPutError::SessionExpired => Some(RefusalDetail::SessionExpired),
+        StartPutError::Internal => Some(RefusalDetail::BackendFailure),
     }
 }
 
@@ -519,6 +527,7 @@ mod tests {
     #[test]
     fn outcomes_map_to_store_terminals() {
         use StoreTerminal as S;
+        let refuse = S::ResolveRefusal;
         let rows = [
             (
                 Outcome::Stored(slot()),
@@ -527,6 +536,38 @@ mod tests {
             (
                 Outcome::Read(42),
                 S::Success(CompletionMetadata::Length(42)),
+            ),
+            (
+                Outcome::PutRejected(StartPutError::KeyAlreadyBound),
+                refuse(R::KeyAlreadyBound),
+            ),
+            (
+                Outcome::PutRejected(StartPutError::RetainedGenerationLimit),
+                refuse(R::RetainedGenerationLimit),
+            ),
+            (
+                Outcome::PutRejected(StartPutError::InvalidValueSize),
+                refuse(R::InvalidValueSize),
+            ),
+            (
+                Outcome::PutRejected(StartPutError::NoEligibleSegment),
+                refuse(R::NoEligibleSegment),
+            ),
+            (
+                Outcome::PutRejected(StartPutError::InsufficientCapacity),
+                refuse(R::InsufficientCapacity),
+            ),
+            (
+                Outcome::PutRejected(StartPutError::SessionExpired),
+                refuse(R::SessionExpired),
+            ),
+            (
+                Outcome::PutRejected(StartPutError::MutationContention),
+                S::MutationContention,
+            ),
+            (
+                Outcome::PutRejected(StartPutError::Internal),
+                refuse(R::BackendFailure),
             ),
             (
                 Outcome::TransferFailed(TransferError::RemoteDisconnected),
@@ -571,6 +612,23 @@ mod tests {
         }
     }
 
+    fn put_rejections(kind: CompletionKind) -> Vec<Outcome> {
+        let mut rejections = vec![
+            StartPutError::RetainedGenerationLimit,
+            StartPutError::InvalidValueSize,
+            StartPutError::NoEligibleSegment,
+            StartPutError::InsufficientCapacity,
+            StartPutError::SessionExpired,
+            StartPutError::MutationContention,
+            StartPutError::Internal,
+        ];
+        // The orchestrator ends an upsert's KeyAlreadyBound as Internal.
+        if kind == CompletionKind::Put {
+            rejections.push(StartPutError::KeyAlreadyBound);
+        }
+        rejections.into_iter().map(Outcome::PutRejected).collect()
+    }
+
     /// Every outcome the orchestrator produces for a record kind, with no copy
     /// phase, as the spec's "Record `Accepted`" column lists them.
     fn early_outcomes(kind: CompletionKind) -> Vec<Outcome> {
@@ -592,20 +650,7 @@ mod tests {
         ];
         match kind {
             CompletionKind::Put | CompletionKind::Upsert => {
-                let mut rejections = vec![
-                    StartPutError::RetainedGenerationLimit,
-                    StartPutError::InvalidValueSize,
-                    StartPutError::NoEligibleSegment,
-                    StartPutError::InsufficientCapacity,
-                    StartPutError::SessionExpired,
-                    StartPutError::MutationContention,
-                    StartPutError::Internal,
-                ];
-                // The orchestrator ends an upsert's KeyAlreadyBound as Internal.
-                if kind == CompletionKind::Put {
-                    rejections.push(StartPutError::KeyAlreadyBound);
-                }
-                outcomes.extend(rejections.into_iter().map(Outcome::PutRejected));
+                outcomes.extend(put_rejections(kind));
                 outcomes.push(Outcome::Cancelled);
                 outcomes.extend(copies);
             }
@@ -666,6 +711,7 @@ mod tests {
                     Outcome::Aborted,
                     Outcome::ManagerSessionLost,
                 ];
+                outcomes.extend(put_rejections(kind));
                 outcomes.extend(
                     [
                         TransferError::RemoteDisconnected,

@@ -21,7 +21,7 @@ use super::{
     PeerMetadataCache, PendingCompletion, ResolvedPeer, StagingBuffer, StagingError, StagingPool,
     TransferPlan,
 };
-use crate::LocalSlots;
+use crate::{LocalSlot, LocalSlots};
 
 /// The result of a transfer, as the transfer engine reports it.
 pub type TransferResult = Result<(), TransferError>;
@@ -137,6 +137,7 @@ pub struct StepContext<'a> {
     /// The operation being stepped.
     operation: OperationRef,
     services: &'a SharedServices,
+    local_proposals: bool,
     effects: &'a mut Vec<Effect>,
 }
 
@@ -149,11 +150,13 @@ impl<'a> StepContext<'a> {
     pub const fn new(
         operation: OperationRef,
         services: &'a SharedServices,
+        local_proposals: bool,
         effects: &'a mut Vec<Effect>,
     ) -> Self {
         Self {
             operation,
             services,
+            local_proposals,
             effects,
         }
     }
@@ -164,9 +167,18 @@ impl<'a> StepContext<'a> {
     }
 
     /// Returns the Local segments' slot bookkeeping.
-    #[cfg_attr(not(test), allow(dead_code, reason = "used by the Local write path"))]
     pub fn local_slots(&self) -> &'a LocalSlots {
         &self.services.local_slots
+    }
+
+    /// Allocates a Local slot for a value of `value_length` bytes, to propose
+    /// to the Manager. Returns `None` when Local proposals are off or no Local
+    /// segment fits the value.
+    pub fn propose_local(&self, value_length: u64) -> Option<LocalSlot> {
+        if !self.local_proposals {
+            return None;
+        }
+        self.local_slots().propose(self.peer_id(), value_length)
     }
 
     /// Returns the cache of remote segment metadata.

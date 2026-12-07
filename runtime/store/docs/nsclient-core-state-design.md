@@ -523,6 +523,37 @@ index always names the same block or slot, so a generation stays with its index.
 name a `SlotRef` rather than a key (`InstallReadFence`, `ResolveReadFence`,
 `ReleaseAuthorization`) remains part of the Local runtime work.
 
+A PUT drives the Local slot states, as
+[PUT and upsert](nsclient-transfer-orchestration.md#put-and-upsert) describes:
+
+| State | Meaning |
+| --- | --- |
+| FREE | Not allocated |
+| PROPOSED | Allocated for a PUT whose outcome is not settled |
+| BOUND | Committed by the Manager; holds a value |
+| ORPHANED | Allocated, but the Manager's view of the slot is unknown |
+| QUARANTINED | Allocated for good; was the source of a failed NIXL write that may still read it |
+
+The transitions are:
+
+- FREE to PROPOSED: `propose` allocates a slot for a PUT's value in the
+  first Local segment, in segment ID order, whose object-size limits admit
+  the value and that has a free block.
+- PROPOSED to FREE: `release_unpublished` releases the block and advances
+  the generation, once nothing can access the slot and the Manager can no
+  longer bind it. A slot whose generation cannot advance becomes ORPHANED
+  instead.
+- PROPOSED to BOUND: `bind`, after the Manager commits the slot.
+- PROPOSED to ORPHANED: `orphan`, when the Manager may still bind the slot.
+- PROPOSED to QUARANTINED: `quarantine`, for the source of a failed NIXL
+  write to a remote slot, when NSClient cannot tell whether NIXL has
+  stopped reading the slot.
+
+A handle to a PROPOSED slot is move-only, and each transition consumes it.
+BOUND and ORPHANED slots wait for the Local read side (release authorization,
+local readers and fences); QUARANTINED slots remain allocated for the life of
+the process.
+
 ## Contracts and invariants
 
 Types use private fields and validated constructors so invalid state cannot be

@@ -11,7 +11,7 @@ use thiserror::Error;
 /// A setting is zero, or two settings contradict each other.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[error("invalid orchestration config: {0}")]
-pub struct InvalidConfig(&'static str);
+pub struct InvalidConfig(pub(super) &'static str);
 
 /// Settings of the transfer orchestration.
 ///
@@ -48,6 +48,9 @@ pub struct OrchestrationConfig {
     pub transfer_spin: Duration,
     /// The most segment metadata entries the peer cache keeps.
     pub peer_cache_capacity: usize,
+    /// Whether a PUT proposes a Local slot to the Manager. Needs a Local
+    /// segment; off by default.
+    pub local_proposals: bool,
 }
 
 impl Default for OrchestrationConfig {
@@ -63,6 +66,7 @@ impl Default for OrchestrationConfig {
             transfer_poll_interval: Duration::from_micros(200),
             transfer_spin: Duration::from_millis(10),
             peer_cache_capacity: 1024,
+            local_proposals: false,
         }
     }
 }

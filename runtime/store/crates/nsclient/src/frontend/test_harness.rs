@@ -25,8 +25,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::{READ_BUDGET, SessionReplies};
 use crate::orchestration::test_support::{
-    LOCAL_PEER, MANAGER_SESSION, Recorder, Sent, placed_answer, remote_slot, seed_peer,
-    staging_is_free, staging_pool,
+    LOCAL_PEER, LOCAL_REGION, MANAGER_SESSION, Recorder, Sent, local_slots, placed_answer,
+    remote_slot, seed_peer, staging_is_free, staging_pool,
 };
 use crate::orchestration::{
     AcquireSeqGenerator, ConnectorPort, ManagerPort, ManagerRequest, ManagerResponse,
@@ -43,6 +43,9 @@ pub(super) const STAGING: IpcRegionInfo = IpcRegionInfo::new(
     4096,
     PoolEpoch::INITIAL,
 );
+/// The Local segment region of `local_slots`.
+pub(super) const LOCAL: IpcRegionInfo =
+    IpcRegionInfo::new(LOCAL_REGION, IpcRegionKind::Local, 128, PoolEpoch::new(12));
 /// How long a test waits for the task, the orchestrator or the connector.
 pub(super) const PATIENCE: Duration = Duration::from_secs(2);
 
@@ -82,9 +85,14 @@ impl NsClient {
     }
 
     pub(super) fn start_with(config: OrchestrationConfig) -> Self {
+        let local = if config.local_proposals {
+            Arc::new(local_slots())
+        } else {
+            Arc::default()
+        };
         let services = SharedServices {
             staging: staging_pool(2),
-            local_slots: Arc::default(),
+            local_slots: local,
             peers: PeerMetadataCache::new(16),
             peer_id: LOCAL_PEER,
             acquire_seq: AcquireSeqGenerator::new(),
@@ -255,9 +263,14 @@ impl Connector {
 
     /// Copies into the published buffer and publishes CopyDone.
     pub(super) fn copy(&mut self, ready: Ready) -> CopyDone {
+        self.copy_in(ready, STAGING)
+    }
+
+    /// Copies into the published buffer in `region` and publishes CopyDone.
+    pub(super) fn copy_in(&mut self, ready: Ready, region: IpcRegionInfo) -> CopyDone {
         let (pending, work) = self
             .records
-            .queue_copy(ready, STAGING, STAGING.length())
+            .queue_copy(ready, region, region.length())
             .unwrap();
         // SAFETY: the test accesses no data buffer.
         let report = unsafe { work.try_start().unwrap().finish(Ok(())) };

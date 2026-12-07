@@ -15,8 +15,8 @@ use std::sync::{Mutex, MutexGuard};
 use anodized::spec;
 use nixl_store_allocator::{LocalSegmentAllocator, SlotAllocation};
 use nixl_store_types::internal::{
-    IpcBufferRef, PeerId, PoolEpoch, RegionId, SegmentId, SlotBufferRef, SlotGeneration, SlotId,
-    SlotIndex, SlotRef,
+    AllocationConstraints, IpcBufferRef, PeerId, PoolEpoch, RegionId, SegmentId, SlotBufferRef,
+    SlotGeneration, SlotId, SlotIndex, SlotRef,
 };
 use tracing::warn;
 
@@ -32,6 +32,7 @@ pub struct LocalSlots {
 struct Segment {
     id: SegmentId,
     pool_epoch: PoolEpoch,
+    constraints: AllocationConstraints,
     state: Mutex<SegmentState>,
 }
 
@@ -92,19 +93,20 @@ pub struct SlotCounts {
 
 impl LocalSlots {
     /// Takes ownership of the Local segment allocators, each paired with the
-    /// pool epoch of its region.
+    /// pool epoch of its region and the segment's allocation constraints.
     ///
     /// Every slot handed out is a valid Local slot proposal as long as the
     /// segments are distinct NSClient-authority segments in distinct regions
     /// that number their slots from `SlotIndex::FIRST_LOCAL` without
     /// overlapping (a `SlotRef` names no segment). This does not check that:
     /// `NsClientConfig` guarantees it for Core.
-    pub fn new(segments: Vec<(LocalSegmentAllocator, PoolEpoch)>) -> Self {
+    pub fn new(segments: Vec<(LocalSegmentAllocator, PoolEpoch, AllocationConstraints)>) -> Self {
         let mut segments: Vec<_> = segments
             .into_iter()
-            .map(|(allocator, pool_epoch)| Segment {
+            .map(|(allocator, pool_epoch, constraints)| Segment {
                 id: allocator.segment_id(),
                 pool_epoch,
+                constraints,
                 state: Mutex::new(SegmentState {
                     allocator,
                     slots: HashMap::new(),
@@ -116,12 +118,17 @@ impl LocalSlots {
     }
 
     /// Allocates a slot for a value of `value_length` bytes in the first
-    /// segment, in segment-ID order, that fits it, and marks it PROPOSED.
-    /// `peer` is the peer ID the Manager gave this NSClient. Returns `None`
-    /// when no segment fits.
+    /// segment, in segment-ID order, whose object-size limits admit the value
+    /// and that has a free block, and marks it PROPOSED. `peer` is the peer ID
+    /// the Manager gave this NSClient. Returns `None` when no segment fits.
     #[must_use]
     pub fn propose(&self, peer: PeerId, value_length: u64) -> Option<LocalSlot> {
         self.segments.iter().find_map(|segment| {
+            if value_length < segment.constraints.minimum_object_size_bytes()
+                || value_length > segment.constraints.maximum_object_size_bytes()
+            {
+                return None;
+            }
             let (allocation, generation) = segment.state.lock().unwrap().propose(value_length)?;
             let slot_id = SlotId::new(peer, allocation.slot_index());
             let slot_ref = SlotRef::new(slot_id, segment.pool_epoch, generation);
@@ -366,10 +373,15 @@ mod tests {
     }
 
     /// Segment `id` with slots from Local index `first_slot`.
-    fn segment(id: u64, region: u64, first_slot: u64) -> (LocalSegmentAllocator, PoolEpoch) {
+    fn segment(
+        id: u64,
+        region: u64,
+        first_slot: u64,
+    ) -> (LocalSegmentAllocator, PoolEpoch, AllocationConstraints) {
         (
             LocalSegmentAllocator::new(segment_id(id), arena(region, local_index(first_slot))),
             PoolEpoch::new(region + 10),
+            AllocationConstraints::new(1, 128, 64),
         )
     }
 
@@ -427,6 +439,32 @@ mod tests {
         fn sendable<T: Send>() {}
         shareable::<LocalSlots>();
         sendable::<LocalSlot>();
+    }
+
+    #[test]
+    fn propose_checks_segment_object_size_constraints() {
+        let slots = LocalSlots::new(vec![
+            (
+                LocalSegmentAllocator::new(segment_id(10), arena(2, local_index(0))),
+                PoolEpoch::new(12),
+                AllocationConstraints::new(64, 96, 64),
+            ),
+            segment(20, 3, 3),
+        ]);
+
+        let below = slots.propose(PEER, 32).unwrap();
+        assert_eq!(below.segment_id(), segment_id(20));
+        slots.release_unpublished(below);
+
+        let above = slots.propose(PEER, 100).unwrap();
+        assert_eq!(above.segment_id(), segment_id(20));
+        slots.release_unpublished(above);
+
+        let within = slots.propose(PEER, 80).unwrap();
+        assert_eq!(within.segment_id(), segment_id(10));
+        assert_eq!(within.range().length(), 80);
+        assert_eq!(within.proposal().length(), 128);
+        slots.release_unpublished(within);
     }
 
     #[test]
@@ -546,6 +584,7 @@ mod tests {
         let slots = LocalSlots::new(vec![(
             LocalSegmentAllocator::new(segment_id(10), arena),
             PoolEpoch::new(12),
+            AllocationConstraints::new(1, 64, 64),
         )]);
 
         let freed = slots.propose(PEER, 10).unwrap();

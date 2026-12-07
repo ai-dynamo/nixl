@@ -12,8 +12,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use nixl_store_types::api::IdentifierLimits;
 use nixl_store_types::internal::{
     AbortPutError, AbortPutRequest, AbortPutResponse, AcquireSeqNum, CompletionKind,
-    CompletionRecord, ObjectId, PeerId, Placement, RequestSeq, RpcSessionId, StartPutResponse,
-    WriteFailed,
+    CompletionRecord, LocalSlotProposal, ObjectId, PeerId, Placement, RequestSeq, RpcSessionId,
+    SlotBufferRef, StartPutResponse, WriteFailed,
 };
 use nixl_store_types::manager_rpc::{self as convert, wire};
 use prost::Message as _;
@@ -49,6 +49,8 @@ pub enum ManagerConnectionError {
 enum PendingKind {
     StartPut {
         object_id: ObjectId,
+        /// The Local slot proposed with the request, if any.
+        proposal: Option<SlotBufferRef>,
     },
     Commit,
     AbortPut,
@@ -348,14 +350,14 @@ fn operation_frame_size(
     get_follow_up: usize,
 ) -> usize {
     use wire::message::Payload as P;
-    // This bounds the largest request of the kind's current Global flow,
-    // with every number at full width to allow for sequence growth.
-    // TODO: Extend this bound to a full-width StartPut with a Local
-    // proposal (and any piggybacked report) before NSClient sends one.
+    // This bounds the largest request of the kind's flow, with every
+    // number at full width to allow for sequence growth.
     let object_id = Some(object_id);
     match kind {
-        // An Update Commit with two full slot references. A PUT's other
-        // requests are smaller.
+        // An Update Commit with two full slot references, or a StartPut
+        // with a full Local proposal. A PUT's other requests are smaller.
+        // The full-width Commit is currently the larger of the two; the
+        // `max` keeps the bound correct if the proposal grows.
         CompletionKind::Put | CompletionKind::Upsert => {
             let slot = wire::SlotRef {
                 peer_id: u64::MAX,
@@ -363,12 +365,28 @@ fn operation_frame_size(
                 pool_epoch: u64::MAX,
                 slot_generation: u64::MAX,
             };
-            full_width_frame_size(P::CommitRequest(wire::CommitRequest {
-                object_id,
+            let commit = full_width_frame_size(P::CommitRequest(wire::CommitRequest {
+                object_id: object_id.clone(),
                 slot_ref: Some(slot),
                 mutation_request_seq: u64::MAX,
                 base_version: Some(slot),
-            }))
+            }));
+            let start = full_width_frame_size(P::StartPutRequest(wire::StartPutRequest {
+                object_id,
+                value_length: u64::MAX,
+                capacity_report: None,
+                request_kind: wire::PutRequestKind::Upsert as i32,
+                local_proposal: Some(Box::new(wire::SlotBufferRef {
+                    slot_ref: Some(slot),
+                    segment_id: Some(wire::SegmentId {
+                        id: u64::MAX,
+                        allocation_authority: wire::AllocationAuthority::Nsclient as i32,
+                    }),
+                    offset: u64::MAX,
+                    length: u64::MAX,
+                })),
+            }));
+            commit.max(start)
         }
         CompletionKind::Get => {
             let start = full_width_frame_size(P::StartGetRequest(wire::StartGetRequest {
@@ -442,6 +460,7 @@ impl ManagerReservation for Reservation {
                 P::StartPutRequest(convert::start_put_request_to_wire(&request)),
                 PendingKind::StartPut {
                     object_id: request.object_id().clone(),
+                    proposal: request.local_proposal().map(LocalSlotProposal::buffer),
                 },
             ),
             ManagerRequest::Commit(request) => (
@@ -796,20 +815,34 @@ fn receive_response(shared: &Shared, response: rpc::IncomingResponse) {
             return;
         }
     };
-    // NSClient sends no Local proposal yet, so any accepted one is a Manager
-    // fault. Checked before delivery and late cleanup.
+    // An accepted Local proposal must echo the one sent with the request.
+    // Checked before delivery and late cleanup.
     if let ManagerResponse::StartPut(
         StartPutResponse::Put {
-            placement: Placement::LocalAccepted { .. },
+            placement: Placement::LocalAccepted { buffer },
         }
         | StartPutResponse::Update {
-            placement: Placement::LocalAccepted { .. },
+            placement: Placement::LocalAccepted { buffer },
             ..
         },
     ) = &response
     {
-        shared.fail("Manager accepted a Local proposal that was never sent");
-        return;
+        match &pending.kind {
+            PendingKind::StartPut {
+                proposal: Some(proposal),
+                ..
+            } if proposal == buffer => {}
+            PendingKind::StartPut {
+                proposal: Some(_), ..
+            } => {
+                shared.fail("Manager accepted a Local proposal that differs from the one sent");
+                return;
+            }
+            _ => {
+                shared.fail("Manager accepted a Local proposal that was never sent");
+                return;
+            }
+        }
     }
     // PUT/GET retain their reservation until placement/acquisition is consumed,
     // including after connector teardown. The shard keeps it through cleanup dispatch.
@@ -837,15 +870,15 @@ fn receive_response(shared: &Shared, response: rpc::IncomingResponse) {
     // The operation owner disappeared. Keep its returned credit and request
     // context long enough to release any resources created by the late reply.
     match (pending.kind, response) {
-        (PendingKind::StartPut { object_id }, ManagerResponse::StartPut(reply)) => {
+        (PendingKind::StartPut { object_id, .. }, ManagerResponse::StartPut(reply)) => {
             let placement = match reply {
                 StartPutResponse::Put { placement }
                 | StartPutResponse::Update { placement, .. } => placement,
                 StartPutResponse::Rejected { .. } => return,
             };
             let request = match placement {
-                // An accepted proposal is checked for above, but its slot is
-                // cancelled like a Global one if it gets here regardless.
+                // An accepted proposal matches the one sent (checked above);
+                // its slot is cancelled like a Global one.
                 Placement::Global { buffer } | Placement::LocalAccepted { buffer } => {
                     AbortPutRequest::Allocated {
                         object_id,

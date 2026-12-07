@@ -141,6 +141,14 @@ impl Operation {
             Self::SizeQuery(query) => query.step(event, ctx),
         }
     }
+
+    /// Releases resources allocated at start when the initial Manager request
+    /// was never queued.
+    fn cancel_unsent(self, ctx: &mut StepContext<'_>) {
+        if let Self::Put(put) = self {
+            put.cancel_unsent(ctx);
+        }
+    }
 }
 
 /// A live operation with the shard's bookkeeping for it.
@@ -175,6 +183,7 @@ pub struct Shard {
     env: Arc<ShardEnv>,
     router: Arc<Router>,
     staging_wait_deadline: Duration,
+    local_proposals: bool,
 }
 
 impl Shard {
@@ -195,6 +204,7 @@ impl Shard {
             env,
             router,
             staging_wait_deadline: config.staging_wait_deadline,
+            local_proposals: config.local_proposals,
         }
     }
 
@@ -302,29 +312,93 @@ impl Shard {
         let _entered = span.clone().entered();
         let session = reservation.session_id();
         let mut effects = std::mem::take(&mut self.effects);
-        let mut ctx = StepContext::new(operation, &self.env.services, &mut effects);
+        let mut ctx = StepContext::new(
+            operation,
+            &self.env.services,
+            self.local_proposals,
+            &mut effects,
+        );
         match start(&mut ctx) {
             Ok(state) => {
-                trace!(kind = state.kind(), shard = self.index, "operation started");
-                self.operations.insert(
-                    operation,
-                    OperationEntry {
-                        span,
-                        session,
-                        reservation: Arc::clone(&reservation),
-                        state,
-                        pending_requests: Vec::new(),
-                        deadline: None,
-                    },
-                );
+                let Effect::Manager(request) = effects.remove(0) else {
+                    unreachable!("every started operation begins with a Manager request");
+                };
+                let accepts = response_check(&request);
+                match reservation.request(request, &self.manager_reply_route) {
+                    Ok(request_seq) => {
+                        trace!(kind = state.kind(), shard = self.index, "operation started");
+                        trace!(
+                            rpc_session = session.get(),
+                            request_seq = request_seq.get(),
+                            "Manager request sent"
+                        );
+                        self.operations.insert(
+                            operation,
+                            OperationEntry {
+                                span,
+                                session,
+                                reservation: Arc::clone(&reservation),
+                                state,
+                                pending_requests: vec![request_seq],
+                                deadline: None,
+                            },
+                        );
+                        self.track_manager_request(session, operation, request_seq, accepts);
+                    }
+                    Err(EnqueueError::SessionMismatch | EnqueueError::Unavailable) => {
+                        effects.clear();
+                        state.cancel_unsent(&mut StepContext::new(
+                            operation,
+                            &self.env.services,
+                            self.local_proposals,
+                            &mut effects,
+                        ));
+                        drop(reservation);
+                        self.router.forget(operation);
+                        warn!(
+                            ipc_session = operation.session_id().get(),
+                            operation = operation.operation_id().get(),
+                            rpc_session = session.get(),
+                            "the Manager RPC session is no longer current"
+                        );
+                        effects.push(Effect::Reply(ConnectorReply::Completed(
+                            Outcome::ManagerSessionLost,
+                        )));
+                        self.reply_only(operation, &mut effects);
+                        self.effects = effects;
+                        return;
+                    }
+                    Err(error) => {
+                        effects.clear();
+                        self.handle_enqueue_error(session, operation, error);
+                        self.effects = effects;
+                        return;
+                    }
+                }
             }
             Err(outcome) => {
+                drop(reservation);
                 self.router.forget(operation);
                 ctx.reply(ConnectorReply::Completed(outcome));
+                self.reply_only(operation, &mut effects);
+                self.effects = effects;
+                return;
             }
         }
         self.dispatch(operation, session, reservation.as_ref(), &mut effects);
         self.effects = effects;
+    }
+
+    fn reply_only(&self, operation: OperationRef, effects: &mut Vec<Effect>) {
+        for effect in effects.drain(..) {
+            let Effect::Reply(reply) = effect else {
+                unreachable!("an unstarted operation emits only its terminal reply");
+            };
+            if let ConnectorReply::Completed(outcome) = &reply {
+                trace!(?outcome, "operation completed");
+            }
+            self.env.outputs.connector.reply(operation, reply);
+        }
     }
 
     /// Passes a Manager response to the operation that waits for it, unless no
@@ -399,7 +473,12 @@ impl Shard {
         let mut effects = std::mem::take(&mut self.effects);
         let retired = entry.state.step(
             event,
-            &mut StepContext::new(operation, &self.env.services, &mut effects),
+            &mut StepContext::new(
+                operation,
+                &self.env.services,
+                self.local_proposals,
+                &mut effects,
+            ),
         );
         if retired {
             self.retire(operation);
@@ -493,23 +572,31 @@ impl Shard {
         request: ManagerRequest,
     ) {
         let accepts = response_check(&request);
-        let request_seq = match reservation.request(request, &self.manager_reply_route) {
-            Ok(request_seq) => request_seq,
-            Err(error) => {
-                self.handle_enqueue_error(session, operation, error);
-                return;
+        match reservation.request(request, &self.manager_reply_route) {
+            Ok(request_seq) => {
+                trace!(
+                    rpc_session = session.get(),
+                    request_seq = request_seq.get(),
+                    "Manager request sent"
+                );
+                // A retired operation takes no answer, so nothing is recorded for it.
+                let Some(entry) = self.operations.get_mut(&operation) else {
+                    return;
+                };
+                entry.pending_requests.push(request_seq);
+                self.track_manager_request(session, operation, request_seq, accepts);
             }
-        };
-        trace!(
-            rpc_session = session.get(),
-            request_seq = request_seq.get(),
-            "Manager request sent"
-        );
-        // A retired operation takes no answer, so nothing is recorded for it.
-        let Some(entry) = self.operations.get_mut(&operation) else {
-            return;
-        };
-        entry.pending_requests.push(request_seq);
+            Err(error) => self.handle_enqueue_error(session, operation, error),
+        }
+    }
+
+    fn track_manager_request(
+        &mut self,
+        session: RpcSessionId,
+        operation: OperationRef,
+        request_seq: RequestSeq,
+        accepts: ResponseCheck,
+    ) {
         if self
             .manager_requests
             .insert((session, request_seq), (operation, accepts))
@@ -637,9 +724,9 @@ mod tests {
 
     use super::*;
     use crate::orchestration::test_support::{
-        LOCAL_PEER, MANAGER_SESSION, Recorder, SESSION, SLOT_CAPACITY, Sent, block_staging,
-        object_id, operation, placed, placed_answer, remote_slot, staging_is_free, staging_pool,
-        start_put,
+        LOCAL_PEER, LOCAL_REGION, MANAGER_SESSION, Recorder, SESSION, SLOT_CAPACITY, Sent,
+        block_staging, copied, local_slots, object_id, operation, placed, placed_answer,
+        remote_slot, staging_is_free, staging_pool, start_put,
     };
     use crate::orchestration::{
         AcquireSeqGenerator, Admission, ConnectorPort, EnqueueError, ManagerPort, Outcome,
@@ -690,24 +777,40 @@ mod tests {
                 staging_slots,
                 &OrchestrationConfig::default(),
                 fatal_handler,
+                false,
             )
         }
 
         fn with_config(staging_slots: u64, config: &OrchestrationConfig) -> Self {
-            Self::configured(staging_slots, config, None)
+            Self::configured(staging_slots, config, None, false)
+        }
+
+        /// A harness whose PUTs propose slots of the Local segment of
+        /// [`local_slots`].
+        fn with_local_proposals(staging_slots: u64) -> Self {
+            let config = OrchestrationConfig {
+                local_proposals: true,
+                ..OrchestrationConfig::default()
+            };
+            Self::configured(staging_slots, &config, None, true)
         }
 
         fn configured(
             staging_slots: u64,
             config: &OrchestrationConfig,
             fatal_handler: Option<Arc<dyn FatalHandler>>,
+            has_local_slots: bool,
         ) -> Self {
             let (router, mut mailboxes) = Router::new(std::num::NonZeroUsize::MIN);
             let (recorder, sent) = Recorder::new();
             let mut env = ShardEnv::new(
                 SharedServices {
                     staging: staging_pool(staging_slots),
-                    local_slots: Arc::default(),
+                    local_slots: if has_local_slots {
+                        Arc::new(local_slots())
+                    } else {
+                        Arc::default()
+                    },
                     peers: PeerMetadataCache::new(16),
                     acquire_seq: AcquireSeqGenerator::new(),
                     peer_id: LOCAL_PEER,
@@ -1303,6 +1406,55 @@ mod tests {
         assert!(ended_as_lost(&harness.pump()));
         assert!(harness.shard.manager_requests.is_empty());
         assert!(harness.shard.operations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unsent_start_put_frees_local_slot_without_publishing_buffer() {
+        for error in [EnqueueError::SessionMismatch, EnqueueError::Unavailable] {
+            let mut harness = Harness::with_local_proposals(1);
+            harness.recorder.refuse_manager_messages(Some(error));
+            harness.put(1, b"k");
+
+            let sent = harness.pump();
+            assert!(ended_as_lost(&sent), "{sent:?}");
+            assert!(harness.shard.operations.is_empty());
+            assert!(harness.shard.manager_requests.is_empty());
+            let [(_, counts)] = harness.env.services.local_slots.counts()[..] else {
+                panic!("one Local segment");
+            };
+            assert_eq!(counts, crate::SlotCounts::default());
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_session_after_start_put_waits_for_copy_and_orphans_slot() {
+        let mut harness = Harness::with_local_proposals(1);
+        harness.put(1, b"k");
+
+        let sent = harness.pump();
+        assert!(
+            matches!(
+                &sent[..],
+                [
+                    Sent::Manager(ManagerRequest::StartPut(_)),
+                    Sent::Reply(_, ConnectorReply::ToStore(range)),
+                ] if range.region_id() == LOCAL_REGION
+            ),
+            "{sent:?}"
+        );
+        assert_eq!(harness.shard.operations.len(), 1);
+
+        harness.router.manager_session_changed(MANAGER_SESSION);
+        assert!(harness.pump().is_empty());
+
+        // StartPut was queued, so the Manager may have seen the proposal: orphan it.
+        harness.send(1, copied());
+        assert!(ended_as_lost(&harness.pump()));
+        assert!(harness.shard.operations.is_empty());
+        let [(_, counts)] = harness.env.services.local_slots.counts()[..] else {
+            panic!("one Local segment");
+        };
+        assert_eq!((counts.proposed, counts.orphaned), (0, 1));
     }
 
     #[tokio::test]

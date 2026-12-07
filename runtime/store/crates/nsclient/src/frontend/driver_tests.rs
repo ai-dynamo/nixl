@@ -18,15 +18,16 @@ use nixl_store_types::api::Namespace;
 use nixl_store_types::internal::{
     ClearResponse, CommitResponse, CompletionKind, CompletionMetadata, CompletionResult,
     CompletionStatus, IpcSessionId, RefusalDetail, SizeQueryResponse, StartGetResponse,
+    StartPutError, StartPutResponse,
 };
 
 use super::*;
 use crate::frontend::READ_BUDGET;
 use crate::frontend::test_harness::{
-    CAPACITY, Connector, LIMITS, NsClient, PATIENCE, STAGING, args, put,
+    CAPACITY, Connector, LIMITS, LOCAL, NsClient, PATIENCE, STAGING, args, put,
 };
 use crate::orchestration::test_support::{block_staging, remote_slot};
-use crate::orchestration::{ManagerRequest, ManagerResponse};
+use crate::orchestration::{ManagerRequest, ManagerResponse, OrchestrationConfig};
 
 const SESSION: IpcSessionId = IpcSessionId::new(21);
 
@@ -64,11 +65,12 @@ impl NsClient {
 }
 
 /// Runs the handshake in process: the connector asks for `CAPACITY` records,
-/// NSClient offers the staging region.
+/// NSClient offers the staging and Local regions.
 fn handshake() -> (ConnectorAttachment, ClientAttachment, PeerRecords) {
     let (connector, client) = UnixStream::pair().unwrap();
     let deadline = || Instant::now() + Duration::from_secs(10);
-    let memfd = SealedMemfd::create(c"staging", STAGING.length()).unwrap();
+    let staging = SealedMemfd::create(c"staging", STAGING.length()).unwrap();
+    let local = SealedMemfd::create(c"local", LOCAL.length()).unwrap();
     let namespace = Namespace::try_new(b"ns", LIMITS).unwrap();
     std::thread::scope(|scope| {
         let served = scope.spawn(|| {
@@ -76,7 +78,9 @@ fn handshake() -> (ConnectorAttachment, ClientAttachment, PeerRecords) {
             // SAFETY: each role is mapped once and used only through its API.
             let records =
                 unsafe { CompletionMapping::create(SESSION, request.capacity()) }.unwrap();
-            let attachment = request.offer(&records, &[(STAGING, &memfd)]).unwrap();
+            let attachment = request
+                .offer(&records, &[(STAGING, &staging), (LOCAL, &local)])
+                .unwrap();
             (attachment, records)
         });
         // SAFETY: as above.
@@ -788,4 +792,158 @@ async fn a_failed_open_unregisters_the_session() {
         Received::Eof { after_final: false },
         "the socket is dropped"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proposed_put_rejected_by_the_manager_completes_after_the_copy() {
+    let mut nsclient = NsClient::start_with(OrchestrationConfig {
+        local_proposals: true,
+        ..OrchestrationConfig::default()
+    });
+    let (mut connector, _raw, mut task) = nsclient.attach();
+    for (index, request, error, expected) in [
+        (
+            0,
+            put(),
+            StartPutError::KeyAlreadyBound,
+            CompletionStatus::ResolveRefusal(RefusalDetail::KeyAlreadyBound),
+        ),
+        (
+            1,
+            Request::Upsert(args(32)),
+            StartPutError::MutationContention,
+            CompletionStatus::MutationContention,
+        ),
+    ] {
+        let (item, assigned) = connector.dispatch(index, request);
+        connector.request(vec![item]);
+
+        let seq = u64::from(index) + 1;
+        let start = nsclient.manager_request().await;
+        assert!(
+            matches!(&start, ManagerRequest::StartPut(req) if req.local_proposal().is_some()),
+            "{start:?}"
+        );
+        // The proposed Local slot is published before the Manager answers, so
+        // the connector copies into it and reports CopyDone while StartPut is
+        // pending.
+        let ready = connector.buffer(assigned).await;
+        let done = connector.copy_in(ready, LOCAL);
+
+        nsclient.answer(
+            seq,
+            ManagerResponse::StartPut(StartPutResponse::Rejected { error }),
+        );
+        let result = tokio::select! {
+            result = connector.result_after_copy(done) => result,
+            () = task.join() => panic!("the session task ended before completing the record"),
+        };
+        assert_eq!(result.status, expected);
+    }
+    assert_eq!(
+        nsclient.orchestrator.local_slots().counts()[0].1,
+        crate::SlotCounts::default()
+    );
+
+    connector.detach();
+    ended(task).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withheld_proposed_put_finishes_as_cancelled_on_manager_loss() {
+    use nixl_store_ipc::session::Requests;
+    use nixl_store_types::internal::{AbortPutRequest, Placement, RpcSessionId};
+
+    // Accepted-then-loss-before-withhold is covered deterministically in
+    // put::tests::manager_lost_while_proposed_pending_orphans_after_copy;
+    // here `(true, false)` waits for the `Allocated` abort before switching
+    // sessions so `ShardEnv::manager_session` cannot outrun `LocalAccepted`.
+    for (accepted, loss_before_withhold) in [(false, false), (false, true), (true, false)] {
+        let mut nsclient = NsClient::start_with(OrchestrationConfig {
+            local_proposals: true,
+            ..OrchestrationConfig::default()
+        });
+        let (connector_att, attachment, records) = handshake();
+        let mut connector = Connector::new(connector_att);
+        let mut replies = nsclient.replies.register(SESSION).unwrap();
+        nsclient
+            .orchestrator
+            .open_session(SESSION, attachment.namespace.clone(), LIMITS)
+            .unwrap();
+        let mut core = SessionCore::new(
+            OrchestratorSession {
+                orchestrator: Arc::clone(&nsclient.orchestrator),
+                session: SESSION,
+            },
+            records,
+            SESSION,
+            attachment.namespace,
+            LIMITS,
+        );
+
+        let (item, assigned) = connector.dispatch(0, put());
+        core.requests(Requests { items: vec![item] }).unwrap();
+
+        let ManagerRequest::StartPut(start) = nsclient.manager_request().await else {
+            panic!("expected StartPut");
+        };
+        let proposal = start.local_proposal().unwrap().buffer();
+        if accepted {
+            nsclient.answer(
+                1,
+                ManagerResponse::StartPut(StartPutResponse::Put {
+                    placement: Placement::LocalAccepted { buffer: proposal },
+                }),
+            );
+        }
+
+        // Socket EOF arrives before ToStore reaches SessionCore, so ToStore is
+        // withheld and reports CopyDone(NotStarted).
+        core.socket_ended();
+        if loss_before_withhold {
+            nsclient
+                .orchestrator
+                .manager_session_changed(RpcSessionId::new(99));
+        }
+        let (op, to_store) = tokio::time::timeout(PATIENCE, replies.recv())
+            .await
+            .expect("the orchestrator should publish ToStore")
+            .expect("the session reply channel is open");
+        core.reply(op, to_store).unwrap();
+        let (op, completed) = tokio::time::timeout(PATIENCE, replies.recv())
+            .await
+            .expect("CopyDone(NotStarted) should finish the PUT reply")
+            .expect("the session reply channel is open");
+        core.reply(op, completed).unwrap();
+        if accepted {
+            let abort = nsclient.manager_request().await;
+            assert!(
+                matches!(
+                    abort,
+                    ManagerRequest::AbortPut(AbortPutRequest::Allocated { .. })
+                ),
+                "expected Allocated AbortPut, got {abort:?}"
+            );
+        }
+        if !loss_before_withhold {
+            nsclient
+                .orchestrator
+                .manager_session_changed(RpcSessionId::new(99));
+        }
+
+        let result = connector.result_without_copy(assigned).await;
+        assert_eq!(
+            result.status,
+            CompletionStatus::Cancelled,
+            "accepted={accepted}, loss_before_withhold={loss_before_withhold}"
+        );
+        assert!(core.is_finished());
+        drop(core);
+        let local_slots = Arc::clone(nsclient.orchestrator.local_slots());
+        let orchestrator = Arc::into_inner(nsclient.orchestrator).unwrap();
+        tokio::time::timeout(PATIENCE, orchestrator.shutdown())
+            .await
+            .unwrap();
+        assert_eq!(local_slots.counts()[0].1.orphaned, 1);
+    }
 }

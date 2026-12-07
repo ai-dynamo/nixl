@@ -309,11 +309,16 @@ entry still names the fenced slot. A Clear that takes over an Update's fence
 ends it with `RemoveOld`. Each fence message names its `FenceOwner`, the client
 request that caused it.
 
-Current state: the Manager binds accepted proposals, but registration still
-rejects Local segments, so this does not happen outside tests. NSClient sends
-no proposal and fails its Manager connection if it receives `local_accepted`.
-`local_segment` grants a Local segment without a slot, the requester allocating
-it afterwards; the current Manager does not send it.
+Current state: the Manager binds accepted proposals, but NSClient leaves Local
+segments out of registration and the Manager rejects them, so Local acceptance
+does not happen outside tests: the Manager refuses a proposal for a segment it
+does not know and places the value globally. NSClient
+sends a proposal when its `local_proposals` setting is on and a Local slot fits
+the value. It fails its Manager connection on a `local_accepted` that differs
+from the proposal it sent, or that answers a StartPut without one. NSClient's
+Local read side comes in a later change. `local_segment` grants a Local segment
+without a slot, the requester allocating it afterwards; the current Manager does
+not send it.
 
 ## Flow control and limits
 

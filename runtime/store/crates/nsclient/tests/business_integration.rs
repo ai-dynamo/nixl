@@ -952,3 +952,178 @@ fn disconnect_ends_an_admitted_operation_waiting_for_a_manager_reply() {
     assert!(transfers.lock().unwrap().is_empty());
     connection.shutdown().unwrap();
 }
+
+#[test]
+fn local_proposal_accepted_and_committed_over_wire_binds_slot_and_reports_value_length() {
+    use nixl_store_allocator::{BuddyArena, BuddyLayout, LocalSegmentAllocator};
+    use nixl_store_nsclient::{LocalSlots, SlotCounts};
+    use nixl_store_types::internal::{
+        AllocationAuthority, AllocationConstraints, CommitResponse, LocalPublish, Placement,
+        SegmentId, StartPutResponse,
+    };
+    use nixl_store_types::manager_rpc as convert;
+
+    let peer = common::Manager::new();
+    let mut connection =
+        ManagerConnection::start(peer.config(), common::registration(), LIMITS).unwrap();
+    let mut stream = peer.accept_registration();
+    common::send(&mut stream, &common::registered(11, 17));
+    let binding = connection.wait_registered().unwrap();
+    let transfers = Arc::new(Mutex::new(Vec::new()));
+    let recorded = transfers.clone();
+    let (connector, mut replies) = mpsc::unbounded_channel();
+
+    let local_region = RegionId::new(3);
+    let local_segment = SegmentId::try_new(10, AllocationAuthority::NsClient).unwrap();
+    let layout = BuddyLayout::try_new(128, 64, 128).unwrap();
+    let arena = BuddyArena::try_new(local_region, SlotIndex::FIRST_LOCAL, layout).unwrap();
+    let local_slots = Arc::new(LocalSlots::new(vec![(
+        LocalSegmentAllocator::new(local_segment, arena),
+        PoolEpoch::new(5),
+        AllocationConstraints::new(1, 128, 64),
+    )]));
+    let slots_for_orchestrator = Arc::clone(&local_slots);
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let config = OrchestrationConfig {
+                local_proposals: true,
+                ..OrchestrationConfig::default()
+            };
+            let orchestrator = Orchestrator::start(
+                &config,
+                SharedServices {
+                    staging: staging(),
+                    local_slots: slots_for_orchestrator,
+                    peers: PeerMetadataCache::new(4),
+                    peer_id: binding.peer_id,
+                    acquire_seq: AcquireSeqGenerator::new(),
+                },
+                Arc::new(Connector(connector)),
+                connection.client(),
+                binding.session_id,
+                move || Ok(Transfers(recorded)),
+            )
+            .unwrap();
+            connection.attach_router(orchestrator.router()).unwrap();
+            let session = IpcSessionId::new(1);
+            let namespace = Namespace::try_new(b"adapter-integration", LIMITS).unwrap();
+            orchestrator
+                .open_session(session, namespace.clone(), LIMITS)
+                .unwrap();
+            let operation_id = IpcOperationId::new(1);
+            let operation = OperationRef::new(session, operation_id);
+            let object = ObjectId::new(namespace, Key::try_new(b"local-commit", LIMITS).unwrap());
+            orchestrator
+                .put(
+                    session,
+                    operation_id,
+                    PutIpcRequest::new(object.clone(), 10, CopySpec::Auto),
+                    PutRequestKind::Put,
+                    MemoryType::CpuDram,
+                )
+                .unwrap();
+
+            // The Local slot is published with value length 10 before the Manager answers.
+            let (owner, reply) = tokio::time::timeout(TEST_TIMEOUT, replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(owner, operation);
+            let ConnectorReply::ToStore(range) = reply else {
+                panic!("expected ToStore, got {reply:?}");
+            };
+            assert_eq!(range.region_id(), local_region);
+            assert_eq!(range.length(), 10);
+            orchestrator.copy_done(operation, CopyOutcome::Success);
+
+            let object_for_peer = object.clone();
+            tokio::task::spawn_blocking(move || {
+                let start_msg = common::receive(&mut stream);
+                let Some(wire::message::Payload::StartPutRequest(wire_put)) =
+                    start_msg.payload.clone()
+                else {
+                    panic!("expected StartPutRequest");
+                };
+                let start = convert::start_put_request_from_wire(wire_put, LIMITS).unwrap();
+                assert_eq!(start.value_length(), 10);
+                let proposal = start
+                    .local_proposal()
+                    .expect("wire StartPutRequest must carry local_proposal")
+                    .buffer();
+                assert_eq!(proposal.segment_id(), local_segment);
+                assert_eq!(proposal.length(), 64);
+
+                let accepted = wire::Message {
+                    session_id: start_msg.session_id,
+                    sequence: start_msg.sequence,
+                    payload: Some(wire::message::Payload::StartPutResponse(
+                        convert::start_put_response_to_wire(StartPutResponse::Put {
+                            placement: Placement::LocalAccepted { buffer: proposal },
+                        }),
+                    )),
+                };
+                common::send(&mut stream, &accepted);
+
+                let commit_msg = common::receive(&mut stream);
+                let Some(wire::message::Payload::CommitRequest(wire_commit)) =
+                    commit_msg.payload.clone()
+                else {
+                    panic!("expected CommitRequest");
+                };
+                let commit = convert::commit_request_from_wire(wire_commit, LIMITS).unwrap();
+                assert_eq!(commit.slot_ref(), proposal.slot_ref());
+
+                let committed = wire::Message {
+                    session_id: commit_msg.session_id,
+                    sequence: commit_msg.sequence,
+                    payload: Some(wire::message::Payload::CommitResponse(
+                        convert::commit_response_to_wire(CommitResponse::Committed {
+                            publish: Some(LocalPublish::new(
+                                object_for_peer,
+                                proposal.slot_ref(),
+                                10,
+                            )),
+                        }),
+                    )),
+                };
+                common::send(&mut stream, &committed);
+            })
+            .await
+            .unwrap();
+
+            let (owner, reply) = tokio::time::timeout(TEST_TIMEOUT, replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(owner, operation);
+            let ConnectorReply::Completed(Outcome::Stored(stored)) = reply else {
+                panic!("expected Stored, got {reply:?}");
+            };
+            assert_eq!(stored.segment_id(), local_segment);
+            assert_eq!(stored.length(), 10);
+
+            tokio::time::timeout(TEST_TIMEOUT, orchestrator.shutdown())
+                .await
+                .unwrap();
+        });
+
+    assert!(transfers.lock().unwrap().is_empty());
+    assert_eq!(
+        local_slots.counts(),
+        vec![(
+            local_segment,
+            SlotCounts {
+                proposed: 0,
+                bound: 1,
+                orphaned: 0,
+                quarantined: 0,
+                allocated_bytes: 64,
+            },
+        )]
+    );
+    connection.shutdown().unwrap();
+}

@@ -6,17 +6,15 @@
 
 use std::time::Duration;
 
-use nixl_store_allocator::{BuddyArena, BuddyLayout, LocalSegmentAllocator};
 use nixl_store_types::api::{CopySpec, IdentifierLimits, MemoryType, Namespace};
 use nixl_store_types::internal::{
-    AbortPutResponse, AllocationAuthority, ClearResponse, CommitResponse, CompletionKind, ObjectId,
-    PoolEpoch, PutRequestKind, RegionId, RequestSeq, SegmentId, SizeQueryResponse, SlotBufferRef,
-    SlotGeneration, SlotId, SlotIndex, SlotRef, StartGetResponse, StartPutResponse, TransferError,
+    AbortPutResponse, ClearResponse, CommitResponse, CompletionKind, ObjectId, PutRequestKind,
+    RequestSeq, SizeQueryResponse, SlotBufferRef, SlotGeneration, SlotId, SlotIndex, SlotRef,
+    StartGetResponse, StartPutResponse, TransferError,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
-use crate::LocalSlots;
 use crate::orchestration::test_support::{
     LOCAL_PEER, MANAGER_SESSION, Recorder, SESSION, Sent, object_id, operation, placed_answer,
     remote_slot, seed_peer, staging_is_free, staging_pool,
@@ -624,13 +622,7 @@ async fn rpc_capacity_exhaustion_refuses_a_new_put_or_get_and_admits_nothing() {
 
 #[tokio::test]
 async fn local_slots_reach_the_orchestrator() {
-    let layout = BuddyLayout::try_new(128, 64, 128).unwrap();
-    let arena = BuddyArena::try_new(RegionId::new(2), SlotIndex::FIRST_LOCAL, layout).unwrap();
-    let segment_id = SegmentId::try_new(10, AllocationAuthority::NsClient).unwrap();
-    let local_slots = Arc::new(LocalSlots::new(vec![(
-        LocalSegmentAllocator::new(segment_id, arena),
-        PoolEpoch::new(12),
-    )]));
+    let local_slots = Arc::new(crate::orchestration::test_support::local_slots());
     let (recorder, _receiver) = Recorder::new();
     let orchestrator = Orchestrator::start(
         &OrchestrationConfig::default(),
@@ -648,6 +640,128 @@ async fn local_slots_reach_the_orchestrator() {
     )
     .unwrap();
     assert!(Arc::ptr_eq(&local_slots, orchestrator.local_slots()));
+}
+
+#[tokio::test]
+async fn orchestration_config_local_proposals_controls_proposals() {
+    for enabled in [false, true] {
+        let local_slots = Arc::new(crate::orchestration::test_support::local_slots());
+        let (recorder, mut sent) = Recorder::new();
+        let config = OrchestrationConfig {
+            local_proposals: enabled,
+            ..OrchestrationConfig::default()
+        };
+        let orchestrator = Orchestrator::start(
+            &config,
+            SharedServices {
+                staging: staging_pool(2),
+                local_slots: Arc::clone(&local_slots),
+                peers: PeerMetadataCache::new(16),
+                acquire_seq: AcquireSeqGenerator::new(),
+                peer_id: LOCAL_PEER,
+            },
+            Arc::clone(&recorder) as Arc<dyn ConnectorPort>,
+            recorder,
+            MANAGER_SESSION,
+            || Ok(InstantBackend),
+        )
+        .unwrap();
+        orchestrator
+            .open_session(SESSION, Namespace::try_new(b"ns", LIMITS).unwrap(), LIMITS)
+            .unwrap();
+        orchestrator
+            .put(
+                SESSION,
+                IpcOperationId::new(1),
+                PutIpcRequest::new(object_id(b"k"), 10, CopySpec::Auto),
+                PutRequestKind::Put,
+                MemoryType::CpuDram,
+            )
+            .unwrap();
+
+        let Sent::Manager(ManagerRequest::StartPut(request)) = next(&mut sent).await else {
+            panic!("expected StartPut");
+        };
+        assert_eq!(request.local_proposal().is_some(), enabled);
+    }
+}
+
+#[tokio::test]
+async fn local_proposals_without_local_segments_is_rejected() {
+    let (recorder, _sent) = Recorder::new();
+    let config = OrchestrationConfig {
+        local_proposals: true,
+        ..OrchestrationConfig::default()
+    };
+    let result = Orchestrator::start(
+        &config,
+        SharedServices {
+            staging: staging_pool(2),
+            local_slots: Arc::default(),
+            peers: PeerMetadataCache::new(16),
+            acquire_seq: AcquireSeqGenerator::new(),
+            peer_id: LOCAL_PEER,
+        },
+        Arc::clone(&recorder) as Arc<dyn ConnectorPort>,
+        recorder,
+        MANAGER_SESSION,
+        || Ok(InstantBackend),
+    );
+    assert!(matches!(result, Err(StartError::InvalidConfig(_))));
+}
+
+#[tokio::test]
+async fn unsent_proposed_put_frees_local_slot_without_publishing_buffer() {
+    let local_slots = Arc::new(crate::orchestration::test_support::local_slots());
+    let (recorder, mut sent) = Recorder::new();
+    let config = OrchestrationConfig {
+        local_proposals: true,
+        ..OrchestrationConfig::default()
+    };
+    let orchestrator = Orchestrator::start(
+        &config,
+        SharedServices {
+            staging: staging_pool(2),
+            local_slots: Arc::clone(&local_slots),
+            peers: PeerMetadataCache::new(16),
+            acquire_seq: AcquireSeqGenerator::new(),
+            peer_id: LOCAL_PEER,
+        },
+        Arc::clone(&recorder) as Arc<dyn ConnectorPort>,
+        Arc::clone(&recorder) as Arc<dyn ManagerPort>,
+        MANAGER_SESSION,
+        || Ok(InstantBackend),
+    )
+    .unwrap();
+    orchestrator
+        .open_session(SESSION, Namespace::try_new(b"ns", LIMITS).unwrap(), LIMITS)
+        .unwrap();
+
+    // Admission reserves under the current session, then the RPC session
+    // changes before the shard enqueues StartPut.
+    recorder.refuse_manager_messages(Some(crate::orchestration::EnqueueError::SessionMismatch));
+    orchestrator
+        .put(
+            SESSION,
+            IpcOperationId::new(1),
+            PutIpcRequest::new(object_id(b"k"), 10, CopySpec::Auto),
+            PutRequestKind::Put,
+            MemoryType::CpuDram,
+        )
+        .unwrap();
+    orchestrator.manager_session_changed(RpcSessionId::new(MANAGER_SESSION.get() + 1));
+
+    let reply = next(&mut sent).await;
+    assert!(
+        matches!(
+            reply,
+            Sent::Reply(op, ConnectorReply::Completed(Outcome::ManagerSessionLost))
+                if op == operation(1)
+        ),
+        "{reply:?}"
+    );
+    assert_eq!(recorder.reserved_credits(), 0);
+    assert_eq!(local_slots.counts()[0].1, crate::SlotCounts::default());
 }
 
 #[tokio::test]

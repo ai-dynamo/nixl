@@ -423,7 +423,11 @@ impl EarlyTerminal {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StoreTerminal {
     Success(CompletionMetadata),
-    /// Put and Upsert only, as are the other failures.
+    /// Put and Upsert only, as are the other failures. A proposed Local slot
+    /// is published before `StartPut` is answered, so admission can refuse
+    /// the mutation after the copy.
+    ResolveRefusal(RefusalDetail),
+    MutationContention,
     TransferFailed(TransferDetail),
     CommitRejected(CommitDetail),
     /// The publication was cancelled; the store is unchanged.
@@ -435,6 +439,14 @@ impl StoreTerminal {
     pub fn result(self, kind: CompletionKind) -> CompletionResult {
         let (status, metadata) = match self {
             Self::Success(metadata) => (CompletionStatus::Success, metadata),
+            Self::ResolveRefusal(d) => (
+                CompletionStatus::ResolveRefusal(d),
+                CompletionMetadata::None,
+            ),
+            Self::MutationContention => (
+                CompletionStatus::MutationContention,
+                CompletionMetadata::None,
+            ),
             Self::TransferFailed(d) => (
                 CompletionStatus::TransferFailed(d),
                 CompletionMetadata::None,
@@ -494,9 +506,12 @@ pub fn combine_terminal(
         (Some(CopyOutcome::Success), PeerTerminal::Result(r))
             if match r.status {
                 S::Success => true,
-                S::TransferFailed(_) | S::CommitRejected(_) | S::Cancelled | S::OutcomeUnknown => {
-                    mutation
-                }
+                S::ResolveRefusal(_)
+                | S::MutationContention
+                | S::TransferFailed(_)
+                | S::CommitRejected(_)
+                | S::Cancelled
+                | S::OutcomeUnknown => mutation,
                 _ => false,
             } =>
         {
@@ -823,6 +838,13 @@ mod tests {
             Ok(S::Cancelled)
         );
         for (kind, status) in [
+            (K::Put, S::ResolveRefusal(RefusalDetail::KeyAlreadyBound)),
+            (
+                K::Upsert,
+                S::ResolveRefusal(RefusalDetail::InsufficientCapacity),
+            ),
+            (K::Put, S::MutationContention),
+            (K::Upsert, S::MutationContention),
             (K::Put, S::Cancelled),
             (K::Put, S::TransferFailed(TransferDetail::BackendFailure)),
             (
@@ -867,7 +889,13 @@ mod tests {
                 failed,
                 r(K::Get, S::CopyFailed(CopyDetail::CallbackFailed)),
             ),
-            // Nothing to cancel, transfer or commit after a failed copy.
+            // Nothing to refuse, cancel, transfer or commit after a failed copy.
+            (
+                K::Put,
+                failed,
+                r(K::Put, S::ResolveRefusal(RefusalDetail::KeyAlreadyBound)),
+            ),
+            (K::Put, failed, r(K::Put, S::MutationContention)),
             (K::Put, failed, r(K::Put, S::Cancelled)),
             (
                 K::Put,
@@ -879,7 +907,12 @@ mod tests {
                 failed,
                 r(K::Put, S::CommitRejected(CommitDetail::StaleReference)),
             ),
-            // A successful GET copy wrote the destination.
+            // GET resolves before its copy; a successful GET copy wrote the destination.
+            (
+                K::Get,
+                copied,
+                r(K::Get, S::ResolveRefusal(RefusalDetail::MissingKey)),
+            ),
             (K::Get, copied, r(K::Get, S::Cancelled)),
             // Release only follows a failed or unstarted copy.
             (K::Get, copied, PeerTerminal::Released),

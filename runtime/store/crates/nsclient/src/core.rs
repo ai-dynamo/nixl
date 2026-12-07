@@ -150,8 +150,12 @@ impl NsClientRuntime {
             local_allocators
                 .into_iter()
                 .map(|segment| {
-                    let pool_epoch = local_segments[&segment.segment_id()].region().pool_epoch();
-                    (segment, pool_epoch)
+                    let registered = &local_segments[&segment.segment_id()];
+                    (
+                        segment,
+                        registered.region().pool_epoch(),
+                        registered.config().allocation_constraints(),
+                    )
                 })
                 .collect(),
         ));
@@ -861,7 +865,8 @@ mod tests {
         .unwrap();
 
         let segment = local_segment_allocator(&config, local(20)).unwrap();
-        let slots = LocalSlots::new(vec![(segment, PoolEpoch::INITIAL)]);
+        let constraints = config.segment(local(20)).unwrap().allocation_constraints();
+        let slots = LocalSlots::new(vec![(segment, PoolEpoch::INITIAL, constraints)]);
         let counts = slots.counts();
         assert_eq!(counts.len(), 1);
         assert_eq!(counts[0].0, local(20));
@@ -875,6 +880,60 @@ mod tests {
         assert_eq!(slots.counts()[0].1.allocated_bytes, 128);
         slots.release_unpublished(slot);
         assert_eq!(slots.counts()[0].1.allocated_bytes, 0);
+    }
+
+    #[test]
+    fn local_slots_propose_only_within_segment_object_size_limits() {
+        let settings = crate::settings::Settings::from_toml(
+            r#"
+            global_segment = []
+
+            [[local_segment]]
+            length = "4KiB"
+            min_object = 1024
+            max_object = 1536
+
+            [[local_segment]]
+            length = "4KiB"
+            min_object = 1
+            max_object = "4KiB"
+            "#,
+        )
+        .unwrap();
+        let config = settings.nsclient_config().unwrap();
+        let local = |id| SegmentId::try_new(id, AllocationAuthority::NsClient).unwrap();
+        let (first, second) = (local(1), local(2));
+        let entry = |id| {
+            (
+                local_segment_allocator(&config, id).unwrap(),
+                PoolEpoch::INITIAL,
+                config.segment(id).unwrap().allocation_constraints(),
+            )
+        };
+        let only_first = LocalSlots::new(vec![entry(first)]);
+        let peer = PeerId::new(1);
+        assert!(only_first.propose(peer, 64).is_none());
+        assert!(only_first.propose(peer, 1700).is_none());
+
+        let slots = LocalSlots::new(vec![entry(first), entry(second)]);
+
+        // 64 < 1024 and 1700 > 1536 both fit in segment 1's buddy blocks
+        // (1024..=2048), yet segment 1's object-size limits reject both.
+        let small = slots.propose(peer, 64).unwrap();
+        assert_eq!(small.segment_id(), second);
+        slots.release_unpublished(small);
+
+        let above = slots.propose(peer, 1700).unwrap();
+        assert_eq!(above.segment_id(), second);
+        slots.release_unpublished(above);
+
+        let exact_min = slots.propose(peer, 1024).unwrap();
+        assert_eq!(exact_min.segment_id(), first);
+        slots.release_unpublished(exact_min);
+
+        let exact_max = slots.propose(peer, 1536).unwrap();
+        assert_eq!(exact_max.segment_id(), first);
+        slots.release_unpublished(exact_max);
     }
 
     #[test]
