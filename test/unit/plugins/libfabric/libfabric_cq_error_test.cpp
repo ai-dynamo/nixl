@@ -213,11 +213,14 @@ private:
             if (failed != 1) {
                 return fail(c, "the mock did not fail exactly one write");
             }
-            if (post == NIXL_SUCCESS) {
-                return fail(c, "postXfer reported success for a transfer with a failed write");
+            // The write fails asynchronously, so postXfer only accepts the batch and leaves the
+            // error to checkXfer, also when its immediate completion check already sees it
+            if (post != NIXL_IN_PROG) {
+                return fail(c, "postXfer did not return NIXL_IN_PROG for an asynchronous failure");
             }
-            if (status == NIXL_SUCCESS) {
-                return fail(c, "a transfer with a failed write was reported as successful");
+            // The rail reports a CQ error entry to the request as NIXL_ERR_BACKEND
+            if (status != NIXL_ERR_BACKEND) {
+                return fail(c, "a transfer with a failed write did not end with NIXL_ERR_BACKEND");
             }
         } else {
             if (status != NIXL_SUCCESS) {
@@ -245,6 +248,19 @@ private:
         if (notifs.size() != 1 || notifs[0].first != kAgent || notifs[0].second != notif) {
             return fail(c,
                         "notification of post " + to_string(p) + " was not delivered exactly once");
+        }
+
+        // getNotifs returns only what has arrived so far. Wait until the progress thread has
+        // processed every queued completion and message, then check that nothing else came.
+        while (!mock_loopback_settled() && steady_clock::now() < deadline) {
+            this_thread::sleep_for(milliseconds(1));
+        }
+        if (!mock_loopback_settled()) {
+            return fail(c, "completion queues did not drain after the notification");
+        }
+        notifs.clear();
+        if (engine_->getNotifs(notifs) == NIXL_SUCCESS && !notifs.empty()) {
+            return fail(c, "notification of post " + to_string(p) + " was delivered again");
         }
         return 0;
     }

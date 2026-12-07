@@ -454,4 +454,13 @@ mock_loopback_arm(long fail_write_index, long hold_writes) {
     s.holding = false;
 }
 
+// True when every CQ is drained and was read empty since its last entry: the progress thread has
+// run the callbacks of everything it read, so no completion or message is still to be processed.
+[[maybe_unused]] static bool
+mock_loopback_settled() {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return mock_loopback::allCqsSettled(s);
+}
+
 #endif // NIXL_TEST_UNIT_UTILS_LIBFABRIC_LIBFABRIC_MOCK_LOOPBACK_H
