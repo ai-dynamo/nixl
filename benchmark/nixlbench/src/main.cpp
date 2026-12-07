@@ -117,7 +117,10 @@ static int processBatchSizes(xferBenchWorker &worker,
          !worker.signaled() &&
              batch_size <= xferBenchConfig::max_batch_size;
          batch_size *= 2) {
-        size_t effective_batch = batch_size * xferBenchConfig::pipeline_depth;
+        const int descriptor_depth = xferBenchConfig::worker_type == XFERBENCH_WORKER_NIXL ?
+            xferBenchConfig::iterationPlan(block_size).descriptor_depth :
+            xferBenchConfig::pipeline_depth;
+        size_t effective_batch = batch_size * descriptor_depth;
         auto local_trans_lists =
             createTransferDescLists(worker, iov_lists, block_size, effective_batch, num_threads);
 
@@ -132,8 +135,7 @@ static int processBatchSizes(xferBenchWorker &worker,
                 worker.exchangeIOV(local_trans_lists, block_size);
                 worker.poll(block_size);
 
-                if (!xferBenchUtils::validateTransfer(
-                        false, local_trans_lists, local_trans_lists)) {
+                if (!worker.validateTransfer(false, local_trans_lists, local_trans_lists)) {
                     return EXIT_FAILURE;
                 }
                 if (IS_PAIRWISE_AND_SG()) {
@@ -150,8 +152,7 @@ static int processBatchSizes(xferBenchWorker &worker,
                     return 1;
                 }
 
-                if (!xferBenchUtils::validateTransfer(
-                        true, local_trans_lists, remote_trans_lists)) {
+                if (!worker.validateTransfer(true, local_trans_lists, remote_trans_lists)) {
                     return EXIT_FAILURE;
                 }
 
