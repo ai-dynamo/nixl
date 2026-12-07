@@ -22,20 +22,23 @@
 #include "valkey_client.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 inline constexpr const char *VALKEY_PLUGIN_NAME = "VALKEY";
 inline constexpr const char *VALKEY_PLUGIN_VERSION = "0.1.0";
 
-class nixlValkeyReqH;
+class nixlValkeyBackendReqH;
 
 /**
  * Storage backend for Valkey with the valkey-large-object module, through
@@ -44,6 +47,7 @@ class nixlValkeyReqH;
 class nixlValkeyEngine : public nixlBackendEngine {
 public:
     explicit nixlValkeyEngine(const nixlBackendInitParams *init_params);
+    nixlValkeyEngine(const nixlBackendInitParams *init_params, nixl::valkey::client_factory_t open);
     ~nixlValkeyEngine() override;
 
     // Also the plugin's list (valkey_plugin.cpp).
@@ -105,7 +109,7 @@ public:
     releaseReqH(nixlBackendReqH *handle) const override;
 
 private:
-    using client = nixl::valkey::client;
+    using region = nixl::valkey::region;
 
     // One descriptor (a whole object), run by a worker.
     struct job {
@@ -114,7 +118,7 @@ private:
         std::string key;
         uintptr_t addr;
         size_t len;
-        nixlValkeyReqH *req;
+        nixlValkeyBackendReqH *req;
     };
 
     struct memRegion {
@@ -122,45 +126,60 @@ private:
         size_t len;
     };
 
-    // regions is shared with registerMem/deregisterMem on the calling thread
-    // and guarded by lock; conn is written by the worker thread only (others
-    // read it under lock). Neither is locked during a transfer. active is the
-    // region id the running transfer uses (0 = none, guarded by lock), so
-    // deregisterMem can wait on idle before freeing it. deadline is the running
-    // transfer's cancel time for the watchdog (steady_clock ns; 0 = idle).
+    struct registration {
+        region *registered = nullptr;
+        nixl::valkey::memoryHold *hold = nullptr;
+    };
+
+    // lock guards conn, the registrations, and the active region (0 = idle).
+    // The active region and its client stay alive until the transfer call returns.
+    // cancelLock also guards conn so the watchdog can cancel without taking lock.
     struct worker {
         std::mutex lock;
-        client *conn = nullptr;
-        std::unordered_map<uint64_t, glide::RdmaRegion *> regions; // region id -> registration
+        std::mutex cancelLock;
+        std::unique_ptr<nixl::valkey::iValkeyClient> conn;
+        std::unordered_map<uint64_t, registration> regions;
+        // One entry per detached registration, even across overlapping client drops.
+        std::multiset<uint64_t> pendingRelease;
+        bool parked = false;
+        bool connLeaked = false;
         uint64_t active = 0;
         std::condition_variable idle;
-        std::atomic<int64_t> deadline{0};
+        std::atomic<int64_t> deadline{0}; // steady_clock ns; 0 = idle or claimed
     };
 
     std::string
     objectKey(const nixlBlobDesc &desc) const;
 
-    // Registration
     nixl_status_t
     registerDram(const nixlBlobDesc &mem, nixlBackendMD *&out);
-    void
+    nixl_status_t
     dropRegistrations(uint64_t id) const;
+    void
+    recordLeak(uint64_t id) const;
     std::vector<worker *>
     workers() const;
 
-    // Workers
+    void
+    shutdown();
     void
     workerLoop(size_t idx);
     void
     watchdogLoop();
     nixl_status_t
-    runJob(worker &w, const job &j) const;
+    runJob(worker &w, const job &j, bool &closed) const;
     nixl_status_t
-    regionFor(worker &w, uint64_t id, const memRegion &reg, glide::RdmaRegion *&region) const;
+    regionFor(worker &w, uint64_t id, const memRegion &reg, region *&registered) const;
     void
-    dropConn(worker &w) const;
+    finishJob(worker &w, bool closed, nixl_status_t &status) const;
+    // lk owns w.lock on entry and return.
+    void
+    dropConn(worker &w, std::unique_lock<std::mutex> &lk) const;
 
     const nixlValkeyConfig config_;
+    const nixl::valkey::client_factory_t open_;
+    mutable std::mutex reconnectMutex_;
+    mutable std::chrono::steady_clock::time_point retryAfter_{};
 
     // One blocking client per worker thread: num_workers is the transfer
     // concurrency.
@@ -171,23 +190,23 @@ private:
     mutable std::deque<job> queue_;
     bool stop_ = false;
     bool watchdogStop_ = false; // set only after the workers have joined
-    size_t started_ = 0; // workers past client::open
+    size_t started_ = 0; // workers past open_
     // Filled before any thread starts and freed only with the engine, so the
     // watchdog and registration may hold a pointer after a worker exits.
     std::vector<std::unique_ptr<worker>> workerState_;
     std::condition_variable startCv_;
 
-    // DRAM regions. registerMem registers a region with every worker's client
-    // from the calling thread and deregisterMem frees those
-    // registrations the same way, without waiting for transfers in progress:
-    // callers do not deregister memory a transfer still uses.
+    // DRAM regions, registered on every worker's client; a worker without one
+    // registers on its next transfer. Deregistration waits for active use and for
+    // GLIDE to release the memory.
     mutable std::mutex regMutex_;
     std::unordered_map<uint64_t, memRegion> liveRegions_;
+    mutable std::unordered_set<uint64_t> leakedRegions_;
     uint64_t nextRegion_ = 1;
 
     // Non-RDMA client for queryMem.
     mutable std::mutex ctrlMutex_;
-    client *ctrl_ = nullptr;
+    std::unique_ptr<nixl::valkey::iValkeyClient> ctrl_;
 };
 
 #endif // NIXL_SRC_PLUGINS_VALKEY_VALKEY_BACKEND_H

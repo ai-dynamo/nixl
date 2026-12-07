@@ -30,8 +30,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <exception>
+#include <utility>
 
-class nixlValkeyReqH : public nixlBackendReqH {
+class nixlValkeyBackendReqH : public nixlBackendReqH {
 public:
     std::atomic<int> pending{0};
     std::atomic<int> status{NIXL_SUCCESS};
@@ -44,17 +46,23 @@ public:
 };
 
 // A DRAM region (its id in liveRegions_) or an object (key and length).
-class nixlValkeyMD : public nixlBackendMD {
+class nixlValkeyMetadata : public nixlBackendMD {
 public:
-    nixlValkeyMD(nixl_mem_t nixl_mem, uint64_t region_id, size_t len, std::string key)
+    nixlValkeyMetadata(nixl_mem_t nixl_mem,
+                       uint64_t region_id,
+                       uintptr_t addr,
+                       size_t len,
+                       std::string key)
         : nixlBackendMD(true),
           mem(nixl_mem),
           regionId(region_id),
+          addr(addr),
           len(len),
           key(std::move(key)) {}
 
     nixl_mem_t mem;
     uint64_t regionId;
+    uintptr_t addr;
     size_t len;
     std::string key;
 };
@@ -69,34 +77,58 @@ nowNanos() {
 }
 
 template<typename T, typename Fn>
-void
+size_t
 inParallel(const std::vector<T *> &items, Fn fn) {
     std::vector<std::thread> threads;
-    threads.reserve(items.size());
-    for (T *item : items) {
-        threads.emplace_back([&fn, item] { fn(*item); });
+    try {
+        threads.reserve(items.size());
+        for (T *item : items) {
+            threads.emplace_back([&fn, item] { fn(*item); });
+        }
+    }
+    catch (const std::exception &) {
+        // Join what started before reporting the failure.
     }
     for (auto &t : threads) {
         t.join();
     }
+    if (threads.size() != items.size()) {
+        NIXL_ERROR << "VALKEY: could not start all registration threads";
+    }
+    return threads.size();
+}
+
+nixl::valkey::client_factory_t
+glideFactory() {
+    if (!nixl::valkey::rdmaUsable()) {
+        NIXL_ERROR << "VALKEY: GLIDE RDMA unavailable (built without the rdma feature, or "
+                      "libfabric not loadable)";
+        return {};
+    }
+    return nixl::valkey::openGlide;
 }
 
 } // namespace
 
 nixlValkeyEngine::nixlValkeyEngine(const nixlBackendInitParams *init_params)
+    : nixlValkeyEngine(init_params, glideFactory()) {}
+
+nixlValkeyEngine::nixlValkeyEngine(const nixlBackendInitParams *init_params,
+                                   nixl::valkey::client_factory_t open)
     : nixlBackendEngine(init_params, nixl_backend_capability_t::LOCAL),
-      config_(nixlValkeyConfig::fromBackendParams(init_params->customParams)) {
-    if (!nixl::valkey::rdmaUsable()) {
-        NIXL_ERROR << "VALKEY: GLIDE RDMA unavailable (built without the rdma feature, or "
-                      "libfabric not loadable)";
-        initErr = true;
-        return;
-    }
+      config_(nixlValkeyConfig::fromBackendParams(init_params->customParams)),
+      open_(std::move(open)) {
 
     // A wrong address or a server without the module fails here.
-    ctrl_ = client::open(config_, false);
-    if (!ctrl_ ||
-        ctrl_->blobLen(config_.keyPrefix + "nixl-valkey-probe") == nixl::valkey::BLOB_ERROR) {
+    try {
+        ctrl_ = open_ ? open_(config_, false) : nullptr;
+        if (!ctrl_ ||
+            ctrl_->blobLen(config_.keyPrefix + "nixl-valkey-probe") == nixl::valkey::BLOB_ERROR) {
+            initErr = true;
+            return;
+        }
+    }
+    catch (...) {
         initErr = true;
         return;
     }
@@ -105,27 +137,39 @@ nixlValkeyEngine::nixlValkeyEngine(const nixlBackendInitParams *init_params)
     for (int i = 0; i < config_.numWorkers; i++) {
         workerState_.push_back(std::make_unique<worker>());
     }
-    for (int i = 0; i < config_.numWorkers; i++) {
-        workers_.emplace_back(&nixlValkeyEngine::workerLoop, this, i);
+    try {
+        workers_.reserve(workerState_.size());
+        for (size_t i = 0; i < workerState_.size(); ++i) {
+            workers_.emplace_back(&nixlValkeyEngine::workerLoop, this, i);
+        }
+        {
+            std::unique_lock<std::mutex> lk(queueMutex_);
+            startCv_.wait(lk, [&] { return started_ == workerState_.size(); });
+            initErr = std::any_of(workerState_.begin(),
+                                  workerState_.end(),
+                                  [](const std::unique_ptr<worker> &w) { return !w->conn; });
+        }
+        if (initErr) {
+            return;
+        }
+        if (config_.transferTimeoutMs > 0) {
+            watchdog_ = std::thread(&nixlValkeyEngine::watchdogLoop, this);
+        }
+        NIXL_INFO << "VALKEY: backend " << config_.host << ":" << config_.port
+                  << " rdma_provider=" << config_.rdmaProvider << " workers=" << config_.numWorkers;
     }
-    {
-        std::unique_lock<std::mutex> lk(queueMutex_);
-        startCv_.wait(lk, [&] { return started_ == workerState_.size(); });
-        initErr = std::any_of(workerState_.begin(),
-                              workerState_.end(),
-                              [](const std::unique_ptr<worker> &w) { return !w->conn; });
+    catch (...) {
+        shutdown();
+        throw;
     }
-    if (initErr) {
-        return;
-    }
-    if (config_.transferTimeoutMs > 0) {
-        watchdog_ = std::thread(&nixlValkeyEngine::watchdogLoop, this);
-    }
-    NIXL_INFO << "VALKEY: backend " << config_.host << ":" << config_.port
-              << " rdma_provider=" << config_.rdmaProvider << " workers=" << config_.numWorkers;
 }
 
 nixlValkeyEngine::~nixlValkeyEngine() {
+    shutdown();
+}
+
+void
+nixlValkeyEngine::shutdown() {
     {
         std::lock_guard<std::mutex> lk(queueMutex_);
         stop_ = true;
@@ -162,10 +206,13 @@ nixlValkeyEngine::registerMem(const nixlBlobDesc &mem,
                               nixlBackendMD *&out) {
     out = nullptr;
     if (nixl_mem == OBJ_SEG) {
-        out = new nixlValkeyMD(OBJ_SEG, 0, mem.len, objectKey(mem));
+        out = new nixlValkeyMetadata(OBJ_SEG, 0, 0, mem.len, objectKey(mem));
         return NIXL_SUCCESS;
     }
     if (nixl_mem == DRAM_SEG) {
+        if (mem.len == 0) {
+            return NIXL_ERR_INVALID_PARAM;
+        }
         return registerDram(mem, out);
     }
     return NIXL_ERR_NOT_SUPPORTED;
@@ -181,61 +228,109 @@ nixlValkeyEngine::registerDram(const nixlBlobDesc &mem, nixlBackendMD *&out) {
         std::lock_guard<std::mutex> lk(regMutex_);
         id = nextRegion_++;
     }
+    auto md = std::make_unique<nixlValkeyMetadata>(DRAM_SEG, id, reg.addr, reg.len, "");
     std::atomic<bool> failed{false};
-    inParallel(workers(), [&](worker &w) {
-        std::lock_guard<std::mutex> lk(w.lock);
-        if (!w.conn) {
-            return; // registers on its next transfer
+    const auto ws = workers();
+    const auto count = inParallel(ws, [&](worker &w) {
+        try {
+            std::lock_guard<std::mutex> lk(w.lock);
+            region *registered;
+            if (w.conn && regionFor(w, id, reg, registered) != NIXL_SUCCESS) {
+                failed = true;
+            }
         }
-        if (auto *r = w.conn->registerHost(reg.addr, reg.len)) {
-            w.regions.emplace(id, r);
-        } else {
+        catch (...) {
             failed = true;
         }
     });
-    if (failed) {
+    if (count != ws.size() || failed) {
         dropRegistrations(id);
         return NIXL_ERR_BACKEND;
     }
-    {
+    try {
         std::lock_guard<std::mutex> lk(regMutex_);
-        liveRegions_[id] = reg;
+        liveRegions_.emplace(id, reg);
     }
-    out = new nixlValkeyMD(DRAM_SEG, id, 0, std::string());
+    catch (...) {
+        dropRegistrations(id);
+        return NIXL_ERR_BACKEND;
+    }
+    out = md.release();
     return NIXL_SUCCESS;
 }
 
 nixl_status_t
 nixlValkeyEngine::deregisterMem(nixlBackendMD *meta) {
-    auto *md = static_cast<nixlValkeyMD *>(meta);
+    auto *md = static_cast<nixlValkeyMetadata *>(meta);
+    nixl_status_t status = NIXL_SUCCESS;
     if (md && md->mem == DRAM_SEG) {
         {
             std::lock_guard<std::mutex> lk(regMutex_);
             liveRegions_.erase(md->regionId);
         }
-        dropRegistrations(md->regionId);
+        status = dropRegistrations(md->regionId);
     }
     delete md;
-    return NIXL_SUCCESS;
+    return status;
+}
+
+nixl_status_t
+nixlValkeyEngine::dropRegistrations(uint64_t id) const {
+    std::atomic<bool> failed{false};
+    const auto release = [&](worker &w) {
+        try {
+            std::unique_lock<std::mutex> lk(w.lock);
+            // The transfer and any detached registration still own the region.
+            w.idle.wait(lk, [&] { return w.active != id && !w.pendingRelease.contains(id); });
+            if (auto it = w.regions.find(id); it != w.regions.end()) {
+                auto &entry = it->second;
+                entry.hold = w.conn->freeRegion(entry.registered);
+                entry.registered = nullptr;
+                if (!entry.hold) {
+                    w.regions.erase(it);
+                } else if (w.conn->holdLeaked(entry.hold)) {
+                    w.connLeaked = true;
+                    recordLeak(id);
+                    w.conn->freeHold(entry.hold);
+                    w.regions.erase(it);
+                } else {
+                    w.parked = true;
+                    // Closing a client with a transfer still in flight is unsafe.
+                    w.idle.wait(lk, [&] {
+                        return !w.pendingRelease.contains(id) &&
+                            (w.active == 0 || !w.regions.contains(id));
+                    });
+                    if (w.regions.contains(id)) {
+                        dropConn(w, lk);
+                    }
+                }
+            }
+        }
+        catch (...) {
+            failed = true;
+        }
+    };
+    const auto ws = workers();
+    const auto count = inParallel(ws, release);
+    // Release on the workers whose thread did not start, too.
+    for (size_t i = count; i < ws.size(); ++i) {
+        release(*ws[i]);
+    }
+    std::lock_guard<std::mutex> lk(regMutex_);
+    if (leakedRegions_.erase(id)) {
+        NIXL_ERROR << "VALKEY: cannot deregister RDMA region " << id
+                   << "; its buffer must stay allocated for the life of the process";
+        return NIXL_ERR_BACKEND;
+    }
+    return count == ws.size() && !failed ? NIXL_SUCCESS : NIXL_ERR_BACKEND;
 }
 
 void
-nixlValkeyEngine::dropRegistrations(uint64_t id) const {
-    inParallel(workers(), [&](worker &w) {
-        glide::RdmaRegion *r = nullptr;
-        {
-            std::unique_lock<std::mutex> lk(w.lock);
-            // GLIDE must not free a region while a transfer still uses it.
-            w.idle.wait(lk, [&] { return w.active != id; });
-            if (auto it = w.regions.find(id); it != w.regions.end()) {
-                r = it->second;
-                w.regions.erase(it);
-            }
-        }
-        if (r) {
-            nixl::valkey::releaseRegion(r);
-        }
-    });
+nixlValkeyEngine::recordLeak(uint64_t id) const {
+    std::lock_guard<std::mutex> lk(regMutex_);
+    leakedRegions_.insert(id);
+    NIXL_ERROR << "VALKEY: GLIDE could not release RDMA region " << id
+               << "; its buffer must stay allocated for the life of the process";
 }
 
 std::vector<nixlValkeyEngine::worker *>
@@ -250,6 +345,9 @@ nixlValkeyEngine::workers() const {
 nixl_status_t
 nixlValkeyEngine::queryMem(const nixl_reg_dlist_t &descs,
                            std::vector<nixl_query_resp_t> &resp) const {
+    if (descs.getType() != OBJ_SEG) {
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
     std::vector<std::string> keys;
     keys.reserve(descs.descCount());
     for (int i = 0; i < descs.descCount(); i++) {
@@ -261,15 +359,15 @@ nixlValkeyEngine::queryMem(const nixl_reg_dlist_t &descs,
         lens = ctrl_->blobLens(keys);
     }
     resp.assign(descs.descCount(), std::nullopt);
+    nixl_status_t status = NIXL_SUCCESS;
     for (size_t i = 0; i < lens.size(); i++) {
         if (lens[i] == nixl::valkey::BLOB_ERROR) {
-            return NIXL_ERR_BACKEND;
-        }
-        if (lens[i] > 0) {
+            status = NIXL_ERR_BACKEND;
+        } else if (lens[i] > 0) {
             resp[i] = nixl_b_params_t{{"size", std::to_string(lens[i])}};
         }
     }
-    return NIXL_SUCCESS;
+    return status;
 }
 
 // ---- transfer requests -----------------------------------------------------
@@ -292,10 +390,10 @@ nixlValkeyEngine::prepXfer(const nixl_xfer_op_t &operation,
         NIXL_ERROR << "VALKEY: local must be DRAM_SEG and remote OBJ_SEG";
         return NIXL_ERR_INVALID_PARAM;
     }
-    if (local.descCount() != remote.descCount()) {
+    if (local.descCount() == 0 || local.descCount() != remote.descCount()) {
         return NIXL_ERR_INVALID_PARAM;
     }
-    handle = new nixlValkeyReqH();
+    handle = new nixlValkeyBackendReqH();
     return NIXL_SUCCESS;
 }
 
@@ -306,50 +404,73 @@ nixlValkeyEngine::postXfer(const nixl_xfer_op_t &operation,
                            const std::string &,
                            nixlBackendReqH *&handle,
                            const nixl_opt_b_args_t *) const {
-    auto *req = static_cast<nixlValkeyReqH *>(handle);
-    if (!req) {
-        return NIXL_ERR_INVALID_PARAM;
-    }
-    if (req->pending.load(std::memory_order_acquire) > 0) {
-        return NIXL_ERR_REPOST_ACTIVE;
-    }
-
-    // Validate everything before queuing anything.
-    std::vector<job> jobs;
-    jobs.reserve(local.descCount());
-    for (int i = 0; i < local.descCount(); i++) {
-        const auto *obj = static_cast<const nixlValkeyMD *>(remote[i].metadataP);
-        const auto *region = static_cast<const nixlValkeyMD *>(local[i].metadataP);
-        if (!obj || !region) {
+    try {
+        auto *req = static_cast<nixlValkeyBackendReqH *>(handle);
+        if (!req) {
             return NIXL_ERR_INVALID_PARAM;
         }
-        if (remote[i].addr != 0 || local[i].len < obj->len) {
-            NIXL_ERROR << "VALKEY: object " << obj->key
-                       << ": a descriptor must cover the whole object (offset " << remote[i].addr
-                       << ", " << local[i].len << " of " << obj->len << " bytes)";
-            return NIXL_ERR_NOT_SUPPORTED;
+        if (req->pending.load(std::memory_order_acquire) > 0) {
+            return NIXL_ERR_REPOST_ACTIVE;
         }
-        jobs.push_back({operation, region->regionId, obj->key, local[i].addr, local[i].len, req});
-    }
-    if (jobs.empty()) {
-        return NIXL_SUCCESS;
-    }
 
-    req->status.store(NIXL_SUCCESS, std::memory_order_relaxed);
-    req->pending.store((int)jobs.size(), std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lk(queueMutex_);
-        for (auto &j : jobs) {
-            queue_.push_back(std::move(j));
+        // Validate everything before queuing anything.
+        std::vector<job> jobs;
+        jobs.reserve(local.descCount());
+        for (int i = 0; i < local.descCount(); i++) {
+            const auto *obj = static_cast<const nixlValkeyMetadata *>(remote[i].metadataP);
+            const auto *reg = static_cast<const nixlValkeyMetadata *>(local[i].metadataP);
+            if (!obj || obj->mem != OBJ_SEG || obj->len == 0 || !reg || reg->mem != DRAM_SEG) {
+                return NIXL_ERR_INVALID_PARAM;
+            }
+            if (remote[i].addr != 0 || remote[i].len != obj->len || local[i].len != obj->len) {
+                NIXL_ERROR << "VALKEY: object " << obj->key
+                           << ": a descriptor must cover the whole object (offset "
+                           << remote[i].addr << ", local length " << local[i].len
+                           << ", remote length " << remote[i].len << ", object length " << obj->len
+                           << ")";
+                return NIXL_ERR_NOT_SUPPORTED;
+            }
+            const auto addr = local[i].addr;
+            if (addr < reg->addr || obj->len > reg->len || addr - reg->addr > reg->len - obj->len) {
+                return NIXL_ERR_INVALID_PARAM;
+            }
+            jobs.push_back({operation, reg->regionId, obj->key, addr, obj->len, req});
         }
+
+        {
+            std::lock_guard<std::mutex> lk(queueMutex_);
+            if (req->pending.load(std::memory_order_acquire) > 0) {
+                return NIXL_ERR_REPOST_ACTIVE;
+            }
+            const auto old_size = queue_.size();
+            try {
+                for (auto &j : jobs) {
+                    queue_.push_back(std::move(j));
+                }
+            }
+            catch (...) {
+                while (queue_.size() > old_size) {
+                    queue_.pop_back();
+                }
+                throw;
+            }
+            req->status.store(NIXL_SUCCESS, std::memory_order_relaxed);
+            req->pending.store(jobs.size(), std::memory_order_release);
+        }
+        queueCv_.notify_all();
+        return NIXL_IN_PROG;
     }
-    queueCv_.notify_all();
-    return NIXL_IN_PROG;
+    catch (...) {
+        return NIXL_ERR_BACKEND;
+    }
 }
 
 nixl_status_t
 nixlValkeyEngine::checkXfer(nixlBackendReqH *handle) const {
-    auto *req = static_cast<nixlValkeyReqH *>(handle);
+    auto *req = static_cast<nixlValkeyBackendReqH *>(handle);
+    if (!req) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
     if (req->pending.load(std::memory_order_acquire) > 0) {
         return NIXL_IN_PROG;
     }
@@ -358,10 +479,12 @@ nixlValkeyEngine::checkXfer(nixlBackendReqH *handle) const {
 
 nixl_status_t
 nixlValkeyEngine::releaseReqH(nixlBackendReqH *handle) const {
-    auto *req = static_cast<nixlValkeyReqH *>(handle);
-    // Workers hold the handle until their jobs finish.
-    while (req->pending.load(std::memory_order_acquire) > 0) {
-        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    auto *req = static_cast<nixlValkeyBackendReqH *>(handle);
+    if (!req) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
+    if (req->pending.load(std::memory_order_acquire) > 0) {
+        return NIXL_ERR_NOT_ALLOWED;
     }
     delete req;
     return NIXL_SUCCESS;
@@ -372,7 +495,12 @@ nixlValkeyEngine::releaseReqH(nixlBackendReqH *handle) const {
 void
 nixlValkeyEngine::workerLoop(size_t idx) {
     worker &w = *workerState_[idx];
-    w.conn = client::open(config_, true);
+    try {
+        w.conn = open_(config_, true);
+    }
+    catch (...) {
+        // A throw counts as a failed open.
+    }
     {
         std::lock_guard<std::mutex> lk(queueMutex_);
         started_++;
@@ -390,39 +518,73 @@ nixlValkeyEngine::workerLoop(size_t idx) {
             j = std::move(queue_.front());
             queue_.pop_front();
         }
-        nixl_status_t st = runJob(w, j);
+        bool closed = false;
+        nixl_status_t st;
+        try {
+            st = runJob(w, j, closed);
+        }
+        catch (...) {
+            closed = true;
+            st = NIXL_ERR_BACKEND;
+        }
+        finishJob(w, closed, st);
         if (st != NIXL_SUCCESS) {
             j.req->fail(st);
         }
         j.req->pending.fetch_sub(1, std::memory_order_acq_rel);
     }
-    dropConn(w);
+    std::unique_lock<std::mutex> lk(w.lock);
+    dropConn(w, lk);
 }
 
 nixl_status_t
-nixlValkeyEngine::runJob(worker &w, const job &j) const {
-    {
-        std::lock_guard<std::mutex> lk(w.lock);
-        if (!w.conn && !(w.conn = client::open(config_, true))) {
-            return NIXL_ERR_BACKEND;
-        }
-    }
+nixlValkeyEngine::runJob(worker &w, const job &j, bool &closed) const {
     memRegion reg;
-    glide::RdmaRegion *region = nullptr;
+    region *registered = nullptr;
     {
         // Checked under w.lock: deregisterMem either has already removed the
         // region, or finds this transfer active and waits for it.
-        std::lock_guard<std::mutex> lk(w.lock);
-        {
-            std::lock_guard<std::mutex> rlk(regMutex_);
-            auto live = liveRegions_.find(j.regionId);
-            if (live == liveRegions_.end()) {
-                NIXL_ERROR << "VALKEY: " << j.key << ": local memory was deregistered";
-                return NIXL_ERR_INVALID_PARAM;
+        std::unique_lock<std::mutex> lk(w.lock);
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> rlk(regMutex_);
+                if (leakedRegions_.contains(j.regionId)) {
+                    return NIXL_ERR_BACKEND;
+                }
+                auto live = liveRegions_.find(j.regionId);
+                if (live == liveRegions_.end()) {
+                    NIXL_ERROR << "VALKEY: " << j.key << ": local memory was deregistered";
+                    return NIXL_ERR_INVALID_PARAM;
+                }
+                reg = live->second;
             }
-            reg = live->second;
+            if (w.conn) {
+                break;
+            }
+            lk.unlock();
+            std::unique_ptr<nixl::valkey::iValkeyClient> conn;
+            {
+                std::lock_guard<std::mutex> reconnect(reconnectMutex_);
+                if (std::chrono::steady_clock::now() < retryAfter_) {
+                    return NIXL_ERR_BACKEND;
+                }
+                try {
+                    conn = open_(config_, true);
+                }
+                catch (...) {
+                    // A throw counts as a failed open.
+                }
+                if (!conn) {
+                    // Give the server time to recover without making each queued job wait.
+                    retryAfter_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                    return NIXL_ERR_BACKEND;
+                }
+            }
+            lk.lock();
+            std::lock_guard<std::mutex> cancel(w.cancelLock);
+            w.conn = std::move(conn);
         }
-        nixl_status_t st = regionFor(w, j.regionId, reg, region);
+        nixl_status_t st = regionFor(w, j.regionId, reg, registered);
         if (st != NIXL_SUCCESS) {
             return st;
         }
@@ -430,30 +592,39 @@ nixlValkeyEngine::runJob(worker &w, const job &j) const {
     }
 
     const bool write = j.op == NIXL_WRITE;
-    bool closed = false;
     if (config_.transferTimeoutMs > 0) {
         w.deadline = nowNanos() + int64_t(config_.transferTimeoutMs) * 1000000;
     }
     nixl_status_t st = w.conn->transfer(
-        write, j.key, region, j.addr - reg.addr, j.len, config_.writeChecksum, closed);
+        write, j.key, registered, j.addr - reg.addr, j.len, config_.writeChecksum, closed);
     // A zero here means the watchdog claimed the deadline and closed the
     // regions, possibly after the transfer returned, so the client must go.
     if (config_.transferTimeoutMs > 0 && w.deadline.exchange(0) == 0) {
         closed = true;
     }
+    return st;
+}
+
+void
+nixlValkeyEngine::finishJob(worker &w, bool closed, nixl_status_t &status) const {
     if (closed) {
-        dropConn(w);
+        w.deadline.exchange(0);
     }
     {
-        std::lock_guard<std::mutex> lk(w.lock);
+        std::unique_lock<std::mutex> lk(w.lock);
+        if (w.active == 0) {
+            return;
+        }
+        if (closed || w.parked) {
+            dropConn(w, lk);
+            std::lock_guard<std::mutex> rlk(regMutex_);
+            if (leakedRegions_.contains(w.active)) {
+                status = NIXL_ERR_BACKEND;
+            }
+        }
         w.active = 0;
     }
     w.idle.notify_all();
-    // A value larger than the buffer is refused before anything is written.
-    if (st == NIXL_ERR_BACKEND && !write && w.conn && w.conn->blobLen(j.key) > (long long)j.len) {
-        st = NIXL_ERR_MISMATCH;
-    }
-    return st;
 }
 
 // Cancel transfers that outlived transfer_timeout_ms: the worker's transfer
@@ -469,13 +640,13 @@ nixlValkeyEngine::watchdogLoop() {
                 return;
             }
         }
-        for (worker *w : workers()) {
+        for (const auto &w : workerState_) {
             int64_t deadline = w->deadline.load();
             if (deadline == 0 || nowNanos() < deadline) {
                 continue;
             }
-            std::lock_guard<std::mutex> lk(w->lock);
-            if (w->conn && w->deadline.compare_exchange_strong(deadline, 0)) {
+            std::lock_guard<std::mutex> lk(w->cancelLock);
+            if (w->deadline.compare_exchange_strong(deadline, 0)) {
                 NIXL_ERROR << "VALKEY: transfer exceeded " << config_.transferTimeoutMs
                            << " ms, cancelling";
                 w->conn->closeRegions();
@@ -484,38 +655,94 @@ nixlValkeyEngine::watchdogLoop() {
     }
 }
 
-// Registers a region the worker lost on reconnect. Caller holds w.lock.
+// Registers a region missing on this client. Caller holds w.lock.
 nixl_status_t
 nixlValkeyEngine::regionFor(worker &w,
                             uint64_t id,
                             const memRegion &reg,
-                            glide::RdmaRegion *&region) const {
-    auto it = w.regions.find(id);
-    if (it == w.regions.end()) {
-        glide::RdmaRegion *r = w.conn->registerHost(reg.addr, reg.len);
-        if (!r) {
+                            region *&registered) const {
+    auto [it, inserted] = w.regions.try_emplace(id);
+    if (inserted) {
+        try {
+            it->second.registered = w.conn->registerHost(reg.addr, reg.len);
+        }
+        catch (...) {
+            w.regions.erase(it);
+            throw;
+        }
+        if (!it->second.registered) {
+            w.regions.erase(it);
             return NIXL_ERR_BACKEND;
         }
-        it = w.regions.emplace(id, r).first;
     }
-    region = it->second;
+    registered = it->second.registered;
     return NIXL_SUCCESS;
 }
 
-// Drop the client with all its registrations; a transfer that ended early may
-// have left the server able to reach the memory.
+// Detach the client under w.lock, then release its registrations and wait for
+// parked memory with the lock released.
 void
-nixlValkeyEngine::dropConn(worker &w) const {
-    std::vector<glide::RdmaRegion *> regions;
-    client *c;
-    {
-        std::lock_guard<std::mutex> lk(w.lock);
-        for (auto &kv : w.regions) {
-            regions.push_back(kv.second);
-        }
-        w.regions.clear();
-        c = w.conn;
-        w.conn = nullptr;
+nixlValkeyEngine::dropConn(worker &w, std::unique_lock<std::mutex> &lk) const {
+    if (!w.conn) {
+        return;
     }
-    nixl::valkey::closeWithRegions(c, regions, config_.timeoutMs);
+    decltype(w.regions) regions;
+    // Until freeRegion runs, any detached registration may still own its buffer.
+    std::multiset<uint64_t> pending;
+    for (const auto &entry : w.regions) {
+        pending.insert(entry.first);
+    }
+    std::unique_ptr<nixl::valkey::iValkeyClient> conn;
+    {
+        // Drain a cancellation already claimed by the watchdog before closing.
+        std::lock_guard<std::mutex> cancel(w.cancelLock);
+        w.deadline = 0;
+        conn = std::move(w.conn);
+    }
+    w.pendingRelease.merge(pending);
+    regions.swap(w.regions);
+    const bool connLeaked = std::exchange(w.connLeaked, false);
+    w.parked = false;
+    lk.unlock();
+
+    const auto released = [&](uint64_t id) {
+        {
+            std::lock_guard<std::mutex> guard(w.lock);
+            w.pendingRelease.erase(w.pendingRelease.find(id));
+        }
+        w.idle.notify_all();
+    };
+    for (auto &[id, entry] : regions) {
+        if (entry.registered) {
+            entry.hold = conn->freeRegion(entry.registered);
+        }
+        if (!entry.hold) {
+            released(id);
+        }
+    }
+    conn->close();
+    std::erase_if(regions, [](const auto &entry) { return !entry.second.hold; });
+    // A failed region close can also pin every parked region on this client.
+    const bool leaked =
+        connLeaked || std::any_of(regions.begin(), regions.end(), [&](const auto &entry) {
+            return conn->holdLeaked(entry.second.hold);
+        });
+    while (!regions.empty()) {
+        std::erase_if(regions, [&](const auto &entry) {
+            auto *hold = entry.second.hold;
+            if (!conn->holdReleased(hold)) {
+                if (!leaked) {
+                    return false;
+                }
+                recordLeak(entry.first);
+            }
+            conn->freeHold(hold);
+            released(entry.first);
+            return true;
+        });
+        if (!regions.empty()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    lk.lock();
 }

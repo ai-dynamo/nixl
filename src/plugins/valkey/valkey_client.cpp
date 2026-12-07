@@ -23,8 +23,7 @@
 #include "connection_request.pb.h" // generated from GLIDE's connection_request.proto
 
 #include <array>
-#include <chrono>
-#include <thread>
+#include <utility>
 
 // GLIDE's cbindgen header: no extern "C" guard and hundreds of unscoped
 // enumerators, so it gets its own namespace.
@@ -109,13 +108,70 @@ nixlValkeyConfig::fromBackendParams(const nixl_b_params_t *params) {
 
 namespace nixl::valkey {
 
+namespace {
+
+    class glideClient final : public iValkeyClient {
+    public:
+        explicit glideClient(const void *handle) : handle_(handle) {}
+
+        ~glideClient() override {
+            close();
+        }
+
+        void
+        close() override;
+        std::vector<long long>
+        blobLens(const std::vector<std::string> &keys) override;
+        long long
+        blobLen(const std::string &key) override;
+        region *
+        registerHost(uintptr_t addr, size_t len) override;
+        nixl_status_t
+        transfer(bool write,
+                 const std::string &key,
+                 region *reg,
+                 size_t offset,
+                 size_t len,
+                 bool checksum,
+                 bool &closed) override;
+        void
+        closeRegions() override;
+
+        memoryHold *
+        freeRegion(region *reg) override {
+            return reinterpret_cast<memoryHold *>(
+                glide::free_rdma_region(reinterpret_cast<glide::RdmaRegion *>(reg)));
+        }
+
+        bool
+        holdReleased(const memoryHold *hold) override {
+            return glide::rdma_memory_released(
+                reinterpret_cast<const glide::RdmaMemoryHold *>(hold));
+        }
+
+        bool
+        holdLeaked(const memoryHold *hold) override {
+            return glide::rdma_memory_leaked(reinterpret_cast<const glide::RdmaMemoryHold *>(hold));
+        }
+
+        void
+        freeHold(memoryHold *hold) override {
+            glide::free_rdma_memory_hold(reinterpret_cast<glide::RdmaMemoryHold *>(hold));
+        }
+
+    private:
+        const void *handle_;
+    };
+
+} // namespace
+
 bool
 rdmaUsable() {
     return glide::rdma_usable();
 }
 
-client *
-client::open(const nixlValkeyConfig &config, bool rdma) {
+std::unique_ptr<iValkeyClient>
+openGlide(const nixlValkeyConfig &config, bool rdma) {
     connection_request::ConnectionRequest req;
     auto *addr = req.add_addresses();
     addr->set_host(config.host);
@@ -157,17 +213,18 @@ client::open(const nixlValkeyConfig &config, bool rdma) {
     if (resp) {
         glide::free_connection_response(const_cast<glide::ConnectionResponse *>(resp));
     }
-    return handle ? new client(handle) : nullptr;
+    return handle ? std::make_unique<glideClient>(handle) : nullptr;
 }
 
 void
-client::close() {
-    glide::close_client(handle_);
-    delete this;
+glideClient::close() {
+    if (handle_) {
+        glide::close_client(std::exchange(handle_, nullptr));
+    }
 }
 
 std::vector<long long>
-client::blobLens(const std::vector<std::string> &keys) {
+glideClient::blobLens(const std::vector<std::string> &keys) {
     static const char cmd[] = "BLOB.INFO", field[] = "LEN";
     std::vector<long long> lens(keys.size(), BLOB_ERROR);
     if (keys.empty()) {
@@ -207,32 +264,41 @@ client::blobLens(const std::vector<std::string> &keys) {
 }
 
 long long
-client::blobLen(const std::string &key) {
+glideClient::blobLen(const std::string &key) {
     return blobLens({key})[0];
 }
 
-glide::RdmaRegion *
-client::registerHost(uintptr_t addr, size_t len) {
+region *
+glideClient::registerHost(uintptr_t addr, size_t len) {
     glide::RdmaRegistration *r =
         glide::register_rdma_region(handle_, reinterpret_cast<uint8_t *>(addr), len);
-    glide::RdmaRegion *region = r ? r->region : nullptr;
-    if (!region) {
+    glide::RdmaRegion *reg = r ? r->region : nullptr;
+    if (!reg) {
         NIXL_ERROR << "VALKEY: RDMA registration of " << len
                    << " bytes failed: " << errStr(r ? r->error_message : nullptr);
     }
     glide::free_rdma_registration(r);
-    return region;
+    return reinterpret_cast<region *>(reg);
 }
 
 nixl_status_t
-client::transfer(bool write,
-                 const std::string &key,
-                 glide::RdmaRegion *region,
-                 size_t offset,
-                 size_t len,
-                 bool checksum,
-                 bool &closed) {
+rdmaReadErrorStatus(std::string_view message) {
+    // valkey-large-object src/commands/mod.rs uses this text for an undersized RDMA destination.
+    constexpr std::string_view BUFFER_TOO_SMALL = "smaller than object length";
+    return message.find(BUFFER_TOO_SMALL) != std::string_view::npos ? NIXL_ERR_MISMATCH :
+                                                                      NIXL_ERR_BACKEND;
+}
+
+nixl_status_t
+glideClient::transfer(bool write,
+                      const std::string &key,
+                      region *reg,
+                      size_t offset,
+                      size_t len,
+                      bool checksum,
+                      bool &closed) {
     const auto *k = reinterpret_cast<const uint8_t *>(key.data());
+    auto *region = reinterpret_cast<glide::RdmaRegion *>(reg);
     glide::RdmaResult *r = write ? glide::rdma_set(handle_,
                                                    k,
                                                    key.size(),
@@ -247,7 +313,7 @@ client::transfer(bool write,
     if (r->error_message) {
         NIXL_ERROR << "VALKEY: " << (write ? "write " : "read ") << key
                    << " failed: " << r->error_message;
-        st = NIXL_ERR_BACKEND;
+        st = write ? NIXL_ERR_BACKEND : rdmaReadErrorStatus(r->error_message);
     } else if (!write && !r->found) {
         st = NIXL_ERR_NOT_FOUND;
     } else if (!write && r->bytes_written != len) {
@@ -261,47 +327,11 @@ client::transfer(bool write,
 }
 
 void
-client::closeRegions() {
+glideClient::closeRegions() {
     if (char *err = glide::rdma_close_regions(handle_)) {
         // A region libfabric could not close keeps its transfer waiting.
         NIXL_ERROR << "VALKEY: cancelling transfers failed: " << err;
         glide::free_c_string(err);
-    }
-}
-
-void
-releaseRegion(glide::RdmaRegion *region) {
-    // Only a transfer that ended early leaves a hold, and that drops the whole
-    // client (closeWithRegions), so an idle region never has one.
-    if (glide::RdmaMemoryHold *hold = glide::free_rdma_region(region)) {
-        NIXL_ERROR << "VALKEY: GLIDE still holds the memory of a freed RDMA region"
-                   << (glide::rdma_memory_leaked(hold) ? " (the region failed to close)" : "");
-        glide::free_rdma_memory_hold(hold);
-    }
-}
-
-void
-closeWithRegions(client *c, const std::vector<glide::RdmaRegion *> &regions, int timeout_ms) {
-    std::vector<glide::RdmaMemoryHold *> holds;
-    for (auto *region : regions) {
-        if (auto *h = glide::free_rdma_region(region)) {
-            holds.push_back(h);
-        }
-    }
-    if (c) {
-        c->close();
-    }
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    for (auto *h : holds) {
-        while (!glide::rdma_memory_released(h) && !glide::rdma_memory_leaked(h) &&
-               std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        if (!glide::rdma_memory_released(h)) {
-            NIXL_ERROR << "VALKEY: GLIDE still holds registered memory after closing the client"
-                       << (glide::rdma_memory_leaked(h) ? " (a region failed to close)" : "");
-        }
-        glide::free_rdma_memory_hold(h);
     }
 }
 

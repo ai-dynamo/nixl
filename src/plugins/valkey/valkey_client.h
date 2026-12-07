@@ -22,7 +22,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // Everything that talks to GLIDE's C FFI and the valkey-large-object commands.
@@ -47,10 +50,6 @@ struct nixlValkeyConfig {
     fromBackendParams(const nixl_b_params_t *params);
 };
 
-namespace glide {
-struct RdmaRegion; // host memory registered with one client
-}
-
 namespace nixl::valkey {
 
 // GLIDE built with rdma and libfabric loadable.
@@ -60,59 +59,67 @@ rdmaUsable();
 constexpr long long BLOB_MISSING = -1;
 constexpr long long BLOB_ERROR = -2;
 
-// One blocking GLIDE client: a RESP connection and, with rdma, a fabric
-// session. Runs one command or transfer at a time.
-class client {
-public:
-    static client *
-    open(const nixlValkeyConfig &config, bool rdma); // null on failure
+nixl_status_t
+rdmaReadErrorStatus(std::string_view message);
 
-    // Release or drop every region of this client first.
-    void
-    close();
+struct region;
+struct memoryHold;
+
+// One blocking GLIDE client: a RESP connection and, with rdma, a fabric
+// session. Only one thread may use a region at a time, but a different region
+// may be registered or freed during a transfer. close() must not overlap any
+// client call, including closeRegions().
+class iValkeyClient {
+public:
+    virtual ~iValkeyClient() = default;
+
+    virtual void
+    close() = 0;
 
     // BLOB.INFO key LEN for every key in one pipeline: size, BLOB_MISSING (also
     // for a key of another type) or BLOB_ERROR.
-    std::vector<long long>
-    blobLens(const std::vector<std::string> &keys);
+    virtual std::vector<long long>
+    blobLens(const std::vector<std::string> &keys) = 0;
 
-    long long
-    blobLen(const std::string &key);
+    virtual long long
+    blobLen(const std::string &key) = 0;
 
-    glide::RdmaRegion *
-    registerHost(uintptr_t addr, size_t len); // null on failure
+    virtual region *
+    registerHost(uintptr_t addr, size_t len) = 0; // null on failure
 
     // BLOB.RDMA_SET/GET of len bytes at offset of region. Blocks until the
-    // server replies or closeRegions is called from another thread. closed: the
-    // server may still reach the memory, so drop the client (closeWithRegions).
-    nixl_status_t
+    // reply, connection failure, or successful cancellation. closed: the
+    // server may still reach the memory, so drop the client.
+    virtual nixl_status_t
     transfer(bool write,
              const std::string &key,
-             glide::RdmaRegion *region,
+             region *reg,
              size_t offset,
              size_t len,
              bool checksum,
-             bool &closed);
+             bool &closed) = 0;
 
-    // Cancel the transfers in flight on this client: they return with closed
+    // Try to cancel in-flight transfers; those cancelled return with closed
     // set. Safe from another thread; the client takes no transfer afterwards.
-    void
-    closeRegions();
+    virtual void
+    closeRegions() = 0;
 
-private:
-    explicit client(const void *handle) : handle_(handle) {}
-
-    const void *handle_;
+    virtual memoryHold *
+    freeRegion(region *reg) = 0;
+    // Hold operations remain valid after close().
+    virtual bool
+    holdReleased(const memoryHold *hold) = 0;
+    virtual bool
+    holdLeaked(const memoryHold *hold) = 0;
+    virtual void
+    freeHold(memoryHold *hold) = 0;
 };
 
-// Deregister an idle region.
-void
-releaseRegion(glide::RdmaRegion *region);
+using client_factory_t =
+    std::function<std::unique_ptr<iValkeyClient>(const nixlValkeyConfig &, bool rdma)>;
 
-// Free the regions, close the client and wait up to timeout_ms for GLIDE to let
-// go of memory parked by a transfer that ended early.
-void
-closeWithRegions(client *c, const std::vector<glide::RdmaRegion *> &regions, int timeout_ms);
+std::unique_ptr<iValkeyClient>
+openGlide(const nixlValkeyConfig &config, bool rdma);
 
 } // namespace nixl::valkey
 
