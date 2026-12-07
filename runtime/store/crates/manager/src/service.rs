@@ -32,9 +32,7 @@ use thiserror::Error;
 use tracing::{debug, error, trace, warn};
 
 use crate::catalog::{CatalogError, ClientCatalog};
-use crate::clear_handler::{
-    ClearDisposition, ClearHandler, ClearRequester, DrainStarted, DrainStep, ReadyRelease,
-};
+use crate::clear_handler::{ClearDisposition, ClearHandler, DrainKind, DrainStarted, ReadyRelease};
 use crate::outbound::ManagerOutbound;
 use crate::placement::{PlacementCandidate, PlacementPolicy};
 use crate::rpc::{ActivationError, ClientMessageHandler, RequestContext};
@@ -230,12 +228,11 @@ impl ManagerService<DEFAULT_METADATA_CAPACITY> {
 }
 
 impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<METADATA_CAPACITY> {
-    type Outbound = ManagerOutbound;
-
     fn handle_start_put(
         &self,
         context: RequestContext,
         request: StartPutRequest,
+        _emit: &mut dyn FnMut(ManagerOutbound),
     ) -> StartPutResponse {
         trace!(
             object_id = ?request.object_id(),
@@ -354,7 +351,12 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
         }
     }
 
-    fn handle_commit(&self, context: RequestContext, request: CommitRequest) -> CommitResponse {
+    fn handle_commit(
+        &self,
+        context: RequestContext,
+        request: CommitRequest,
+        emit: &mut dyn FnMut(ManagerOutbound),
+    ) {
         trace!(
             object_id = ?request.object_id(),
             slot_ref = ?request.slot_ref(),
@@ -366,34 +368,80 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
             context.session_id(),
             request.mutation_request_seq(),
         );
-        let mut action = None;
+        let mut emitted_response = false;
+        let mut update_drain: Option<(SlotRef, Option<ReadyRelease>, bool)> = None;
         let outcome = self.slot_table.commit_mutation(
             request.object_id(),
             mutation_id,
             request.slot_ref(),
             request.base_version(),
             None,
-            |event| action = Some(event),
+            |event| match event {
+                CommitAction::LocalPublish(publish) => {
+                    emitted_response = true;
+                    emit(ManagerOutbound::CommitResponse {
+                        context,
+                        response: CommitResponse::Committed {
+                            publish: Some(publish),
+                        },
+                    });
+                }
+                CommitAction::UpdateVisibility {
+                    publish,
+                    drain,
+                    old_release_ready,
+                } => {
+                    emitted_response = true;
+                    emit(ManagerOutbound::CommitResponse {
+                        context,
+                        response: CommitResponse::Committed { publish },
+                    });
+                    let old_slot_ref = drain.slot_ref();
+                    let ready = self.clear_handler.begin_drain(
+                        DrainStarted {
+                            object_id: drain.object_id(),
+                            slot_ref: old_slot_ref,
+                            // Local old generations are rejected by admission,
+                            // so every committed Update here is Global.
+                            kind: DrainKind::Global,
+                        },
+                        emit,
+                    );
+                    update_drain = Some((old_slot_ref, ready, old_release_ready));
+                }
+            },
         );
         match outcome {
             Ok(CommitOutcome::Committed { slot_ref, .. }) => {
-                let publish = match action {
-                    Some(CommitAction::LocalPublish(publish)) => Some(publish),
-                    None => None,
-                    Some(CommitAction::UpdateVisibility { .. }) => {
-                        unreachable!("Put-mode Upsert emitted Update visibility")
-                    }
-                };
                 trace!(
                     object_id = ?request.object_id(),
                     ?slot_ref,
-                    local = publish.is_some(),
+                    local = emitted_response,
                     "Commit published object"
                 );
-                CommitResponse::Committed { publish }
+                if !emitted_response {
+                    emit(ManagerOutbound::CommitResponse {
+                        context,
+                        response: CommitResponse::Committed { publish: None },
+                    });
+                }
             }
             Ok(CommitOutcome::UpdateCommitted { slot_ref, .. }) => {
-                self.finish_update_commit(&request, slot_ref, action)
+                let Some((old_slot_ref, ready, old_release_ready)) = update_drain else {
+                    unreachable!("Update commit must enqueue visibility work");
+                };
+                if let Some(release) = ready {
+                    self.release_action(release, emit);
+                }
+                if old_release_ready {
+                    self.release_drained_slot(old_slot_ref, emit);
+                }
+                debug!(
+                    object_id = ?request.object_id(),
+                    ?slot_ref,
+                    ?old_slot_ref,
+                    "Commit published Update"
+                );
             }
             Ok(CommitOutcome::FencePending) => todo!("Local Upsert service flow"),
             Ok(CommitOutcome::Cancelled { releasable_slot }) => {
@@ -408,7 +456,10 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
                     );
                 }
                 debug!(?releasable_slot, "Commit acknowledged cancellation");
-                CommitResponse::Cancelled
+                emit(ManagerOutbound::CommitResponse {
+                    context,
+                    response: CommitResponse::Cancelled,
+                });
             }
             Ok(CommitOutcome::BaseVersionMismatch {
                 releasable_slot,
@@ -417,7 +468,8 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
                 if resolve_old_fence.is_some() {
                     todo!("Local Upsert service flow");
                 }
-                self.reject_base_version_mismatch(&context, releasable_slot)
+                let response = self.reject_base_version_mismatch(&context, releasable_slot);
+                emit(ManagerOutbound::CommitResponse { context, response });
             }
             Err(error) => {
                 debug!(
@@ -426,9 +478,12 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
                     %error,
                     "Commit rejected"
                 );
-                CommitResponse::Rejected {
-                    error: Self::commit_error(error),
-                }
+                emit(ManagerOutbound::CommitResponse {
+                    context,
+                    response: CommitResponse::Rejected {
+                        error: Self::commit_error(error),
+                    },
+                });
             }
         }
     }
@@ -437,6 +492,7 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
         &self,
         context: RequestContext,
         request: AbortPutRequest,
+        _emit: &mut dyn FnMut(ManagerOutbound),
     ) -> AbortPutResponse {
         trace!(
             object_id = ?request.object_id(),
@@ -627,12 +683,15 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
         }
     }
 
-    fn handle_completion(&self, notification: CompletionNotif) -> Vec<Self::Outbound> {
+    fn handle_completion(
+        &self,
+        notification: CompletionNotif,
+        emit: &mut dyn FnMut(ManagerOutbound),
+    ) {
         trace!(
             completion_count = notification.completions().len(),
             "handling GET completions"
         );
-        let mut actions = Vec::new();
         for completion in notification.completions() {
             trace!(
                 peer_id = completion.peer_id().get(),
@@ -660,21 +719,18 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
                     ?slot_ref,
                     "GET completion made draining slot releasable"
                 );
-                actions.extend(self.release_drained_slot(slot_ref));
+                self.release_drained_slot(slot_ref, emit);
             }
         }
-        actions
     }
 
-    fn handle_clear(&self, context: RequestContext, request: ClearRequest) -> Vec<Self::Outbound> {
-        self.clear(
-            request.object_id(),
-            ClearRequester {
-                peer_id: context.peer_id(),
-                rpc_session_id: context.session_id(),
-                request_seq: context.request_seq(),
-            },
-        )
+    fn handle_clear(
+        &self,
+        context: RequestContext,
+        request: ClearRequest,
+        emit: &mut dyn FnMut(ManagerOutbound),
+    ) {
+        self.clear(request.object_id(), context, emit);
     }
 
     fn handle_register(&self, session: RpcSessionId, request: RegisterRequest) -> RegisterResponse {
@@ -726,6 +782,47 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
 
     fn abort_registration(&self, peer_id: PeerId) {
         self.rollback_registration(peer_id);
+    }
+}
+
+#[cfg(test)]
+impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
+    fn handle_start_put(
+        &self,
+        context: RequestContext,
+        request: StartPutRequest,
+    ) -> StartPutResponse {
+        ClientMessageHandler::handle_start_put(self, context, request, &mut |_| {})
+    }
+
+    fn handle_commit(&self, context: RequestContext, request: CommitRequest) -> CommitResponse {
+        let mut response = None;
+        ClientMessageHandler::handle_commit(self, context, request, &mut |action| {
+            if let ManagerOutbound::CommitResponse { response: r, .. } = action {
+                response = Some(r);
+            }
+        });
+        response.expect("synchronous commit must emit a response")
+    }
+
+    fn handle_abort_put(
+        &self,
+        context: RequestContext,
+        request: AbortPutRequest,
+    ) -> AbortPutResponse {
+        ClientMessageHandler::handle_abort_put(self, context, request, &mut |_| {})
+    }
+
+    fn handle_completion(&self, notification: CompletionNotif) -> Vec<ManagerOutbound> {
+        let mut actions = Vec::new();
+        ClientMessageHandler::handle_completion(self, notification, &mut |a| actions.push(a));
+        actions
+    }
+
+    fn handle_clear(&self, context: RequestContext, request: ClearRequest) -> Vec<ManagerOutbound> {
+        let mut actions = Vec::new();
+        ClientMessageHandler::handle_clear(self, context, request, &mut |a| actions.push(a));
+        actions
     }
 }
 
@@ -981,46 +1078,6 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
         }
     }
 
-    /// Registers the generation an Update replaced with the ordinary drain
-    /// workflow and releases it at once when no reader holds it.
-    fn finish_update_commit(
-        &self,
-        request: &CommitRequest,
-        slot_ref: SlotRef,
-        action: Option<CommitAction>,
-    ) -> CommitResponse {
-        // SlotTable has atomically swapped visibility.
-        let Some(CommitAction::UpdateVisibility {
-            publish,
-            drain,
-            old_release_ready,
-        }) = action
-        else {
-            unreachable!("Update commit must enqueue visibility work");
-        };
-        let old_slot_ref = drain.slot_ref();
-        let drain_step = self.clear_handler.begin_drain(DrainStarted {
-            object_id: drain.object_id().clone(),
-            slot_ref: old_slot_ref,
-            // Local old generations are rejected by the admission
-            // callback above, so every committed Update here is Global.
-            authority: AllocationAuthority::Manager,
-        });
-        // A Global drain emits no outbound work.
-        self.drain_actions(Some(drain_step));
-        if old_release_ready {
-            self.release_drained_slot(old_slot_ref);
-        }
-        debug!(
-            object_id = ?request.object_id(),
-            ?slot_ref,
-            ?old_slot_ref,
-            local = publish.is_some(),
-            "Commit published Update"
-        );
-        CommitResponse::Committed { publish }
-    }
-
     /// Releases the new generation of an Update whose base version no longer
     /// matches, and rejects the commit.
     fn reject_base_version_mismatch(
@@ -1069,19 +1126,27 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
         }
     }
 
-    fn clear(&self, object_id: &ObjectId, requester: ClearRequester) -> Vec<ManagerOutbound> {
+    fn clear(
+        &self,
+        object_id: &ObjectId,
+        requester: RequestContext,
+        emit: &mut dyn FnMut(ManagerOutbound),
+    ) {
         // retain the requester before SlotTable takes the key's visibility turn
         let attempt = self.clear_handler.start_clear(object_id.clone(), requester);
         let mut drained = None;
 
         let outcome = self.slot_table.clear(object_id, |event| {
-            // SlotTable invokes this callback for Global bindings. Local
-            // bindings return `FenceRequired` below.
-            drained = Some(self.clear_handler.begin_drain(DrainStarted {
-                object_id: event.object_id().clone(),
-                slot_ref: event.slot_ref(),
-                authority: AllocationAuthority::Manager,
-            }));
+            // SlotTable invokes this callback for Global bindings while holding
+            // the object shard lock. Local bindings return `FenceRequired` below.
+            drained = self.clear_handler.begin_drain(
+                DrainStarted {
+                    object_id: event.object_id(),
+                    slot_ref: event.slot_ref(),
+                    kind: DrainKind::Global,
+                },
+                emit,
+            );
         });
 
         let disposition = match &outcome {
@@ -1107,7 +1172,7 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
                 ClearDisposition::Aborted
             }
         };
-        let finished = self.clear_handler.finish_clear(attempt, disposition);
+        self.clear_handler.finish_clear(attempt, disposition, emit);
 
         let outcome = match outcome {
             Ok(outcome) => {
@@ -1115,27 +1180,26 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
                 outcome
             }
             Err(error) => {
-                debug_assert!(finished.is_none(), "an aborted clear answers no requester");
-                return vec![ManagerOutbound::ClearResponse {
-                    requester,
+                emit(ManagerOutbound::ClearResponse {
+                    context: requester,
                     response: ClearResponse::Rejected {
                         error: Self::clear_error(error),
                     },
-                }];
+                });
+                return;
             }
         };
 
-        // emit the clear response, then any drain work and release authorization.
+        // Release any already-drained slot after invalidation has been emitted.
         // Release failures never withhold an earned response.
-        finished
-            .into_iter()
-            .chain(self.drain_actions(drained))
-            .chain(self.release_if_ready(&outcome))
-            .collect()
+        if let Some(release) = drained {
+            self.release_action(release, emit);
+        }
+        self.release_if_ready(&outcome, emit);
     }
 
     /// Releases a binding the Slot Table removed with no references left.
-    fn release_if_ready(&self, outcome: &ClearOutcome) -> Option<ManagerOutbound> {
+    fn release_if_ready(&self, outcome: &ClearOutcome, emit: &mut dyn FnMut(ManagerOutbound)) {
         let slot_ref = match outcome {
             ClearOutcome::BindingInvalidated {
                 slot_ref,
@@ -1149,52 +1213,48 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
                     },
                 ..
             } => *slot_ref,
-            _ => return None,
+            _ => return,
         };
-        self.release_drained_slot(slot_ref)
-    }
-
-    fn drain_actions(&self, step: Option<DrainStep>) -> Vec<ManagerOutbound> {
-        let Some(DrainStep { message, release }) = step else {
-            return Vec::new();
-        };
-        message
-            .into_iter()
-            .chain(release.and_then(|release| self.release_action(release)))
-            .collect()
+        self.release_drained_slot(slot_ref, emit);
     }
 
     /// Releases a draining slot once the Clear Handler reports its Manager
-    /// references gone, and `None` while any remain.
-    fn release_drained_slot(&self, slot_ref: SlotRef) -> Option<ManagerOutbound> {
-        let release = self.clear_handler.manager_references_drained(slot_ref)?;
-        self.release_action(release)
+    /// references gone.
+    fn release_drained_slot(&self, slot_ref: SlotRef, emit: &mut dyn FnMut(ManagerOutbound)) {
+        if let Some(release) = self.clear_handler.manager_references_drained(slot_ref) {
+            self.release_action(release, emit);
+        }
     }
 
     /// Releases a drained slot: a Global slot returns to its allocator, and a
-    /// Local slot yields the release authorization for its owner. Logs a
-    /// failure rather than withholding outbound work already earned by the
-    /// completed clear transition.
-    fn release_action(&self, release: ReadyRelease) -> Option<ManagerOutbound> {
-        let released = match release.authority {
+    /// Local slot emits `AuthorizeLocalRelease` for its owner. Logs a failure
+    /// rather than withholding outbound work already earned by the clear.
+    fn release_action(&self, release: ReadyRelease, emit: &mut dyn FnMut(ManagerOutbound)) {
+        match release.authority {
             AllocationAuthority::Manager => {
-                self.finish_global_release(release.slot_ref).map(|_| None)
+                if let Err(error) = self.finish_global_release(release.slot_ref) {
+                    error!(
+                        slot_ref = ?release.slot_ref,
+                        authority = ?release.authority,
+                        %error,
+                        "a drained slot could not be released"
+                    );
+                }
             }
-            AllocationAuthority::NsClient => self
-                .slot_table
-                .authorize_local_release(release.slot_ref)
-                .map(|authorization| Some(ManagerOutbound::AuthorizeLocalRelease(authorization)))
-                .map_err(ManagerError::from),
-        };
-        released.unwrap_or_else(|error| {
-            error!(
-                slot_ref = ?release.slot_ref,
-                authority = ?release.authority,
-                %error,
-                "a drained slot could not be released"
-            );
-            None
-        })
+            AllocationAuthority::NsClient => {
+                match self.slot_table.authorize_local_release(release.slot_ref) {
+                    Ok(authorization) => {
+                        emit(ManagerOutbound::AuthorizeLocalRelease(authorization))
+                    }
+                    Err(error) => error!(
+                        slot_ref = ?release.slot_ref,
+                        authority = ?release.authority,
+                        %error,
+                        "a drained slot could not be released"
+                    ),
+                }
+            }
+        }
     }
 
     /// Releases the slot of a write that ended without publishing: aborted,

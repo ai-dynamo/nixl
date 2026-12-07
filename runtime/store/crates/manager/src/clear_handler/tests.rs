@@ -4,7 +4,10 @@
 use std::sync::{Arc, Barrier};
 
 use nixl_store_types::api::{IdentifierLimits, Key, Namespace};
-use nixl_store_types::internal::{FenceOwner, PoolEpoch, SlotGeneration, SlotId, SlotIndex};
+use nixl_store_types::internal::{
+    FenceOwner, FenceResolution, PeerId, PoolEpoch, RequestSeq, ResolveReadFence, RpcSessionId,
+    SlotGeneration, SlotId, SlotIndex,
+};
 
 use super::*;
 
@@ -28,29 +31,29 @@ fn slot(index: u64) -> SlotRef {
     )
 }
 
-fn requester(peer_id: PeerId) -> ClearRequester {
-    ClearRequester {
+fn requester(peer_id: PeerId) -> RequestContext {
+    RequestContext::new(
         peer_id,
-        rpc_session_id: RpcSessionId::new(peer_id.get()),
-        request_seq: RequestSeq::new(7),
-    }
+        RpcSessionId::new(peer_id.get()),
+        RequestSeq::new(7),
+    )
 }
 
 fn start(handler: &ClearHandler, peer_id: PeerId) -> ClearAttempt {
     handler.start_clear(object(), requester(peer_id))
 }
 
-fn drain(slot_ref: SlotRef, authority: AllocationAuthority) -> DrainStarted {
+fn drain(object_id: &ObjectId, slot_ref: SlotRef, kind: DrainKind) -> DrainStarted<'_> {
     DrainStarted {
-        object_id: object(),
+        object_id,
         slot_ref,
-        authority,
+        kind,
     }
 }
 
 fn answer(peer_id: PeerId, response: ClearResponse) -> ManagerOutbound {
     ManagerOutbound::ClearResponse {
-        requester: requester(peer_id),
+        context: requester(peer_id),
         response,
     }
 }
@@ -64,29 +67,40 @@ fn release(slot_ref: SlotRef, authority: AllocationAuthority) -> ReadyRelease {
 
 /// The fence a clear by `peer_id` installs: its owner is that clear request.
 fn install(peer_id: PeerId, slot_ref: SlotRef) -> ManagerOutbound {
-    let requester = requester(peer_id);
-    let owner = FenceOwner::new(
-        requester.peer_id,
-        requester.rpc_session_id,
-        requester.request_seq,
-    );
     ManagerOutbound::InstallReadFence(InstallReadFence::new(
-        owner,
+        requester(peer_id).into(),
         object(),
         slot_ref,
         ReadFenceKind::Hold,
     ))
 }
 
-fn resolve(slot_ref: SlotRef) -> ManagerOutbound {
-    ManagerOutbound::DrainWithInvalidate(DrainWithInvalidate::new(object(), slot_ref))
+fn resolve(peer_id: PeerId, slot_ref: SlotRef, resolution: FenceResolution) -> ManagerOutbound {
+    ManagerOutbound::ResolveReadFence(ResolveReadFence::new(
+        requester(peer_id).into(),
+        object(),
+        slot_ref,
+        resolution,
+    ))
 }
 
-fn step(message: ManagerOutbound, release: Option<ReadyRelease>) -> DrainStep {
-    DrainStep {
-        message: Some(message),
-        release,
-    }
+fn collect_finish(
+    handler: &ClearHandler,
+    attempt: ClearAttempt,
+    disposition: ClearDisposition,
+) -> Vec<ManagerOutbound> {
+    let mut out = Vec::new();
+    handler.finish_clear(attempt, disposition, &mut |a| out.push(a));
+    out
+}
+
+fn collect_drain(
+    handler: &ClearHandler,
+    event: DrainStarted<'_>,
+) -> (Vec<ManagerOutbound>, Option<ReadyRelease>) {
+    let mut out = Vec::new();
+    let release = handler.begin_drain(event, &mut |a| out.push(a));
+    (out, release)
 }
 
 // Global clears answer Completed, while an owner clearing its Local slot gets
@@ -96,13 +110,14 @@ fn immediate_clear_cases_answer_and_release_once() {
     let handler = ClearHandler::default();
     let global = slot(0);
     let attempt = start(&handler, REMOTE);
+    let object_id = object();
     assert_eq!(
-        handler.begin_drain(drain(global, AllocationAuthority::Manager)),
-        DrainStep::default()
+        collect_drain(&handler, drain(&object_id, global, DrainKind::Global)),
+        (Vec::new(), None)
     );
     assert_eq!(
-        handler.finish_clear(attempt, ClearDisposition::BindingInvalidated),
-        Some(answer(REMOTE, ClearResponse::Completed))
+        collect_finish(&handler, attempt, ClearDisposition::BindingInvalidated),
+        vec![answer(REMOTE, ClearResponse::Completed)]
     );
     assert_eq!(
         handler.manager_references_drained(global),
@@ -111,20 +126,27 @@ fn immediate_clear_cases_answer_and_release_once() {
     let local = slot(1);
     let attempt = start(&handler, OWNER);
     assert_eq!(
-        handler.finish_clear(attempt, ClearDisposition::FenceRequired { slot_ref: local }),
-        Some(install(OWNER, local))
+        collect_finish(
+            &handler,
+            attempt,
+            ClearDisposition::FenceRequired { slot_ref: local }
+        ),
+        vec![install(OWNER, local)]
     );
     assert_eq!(
-        handler.begin_drain(drain(local, LOCAL)),
-        step(
-            answer(
+        collect_drain(
+            &handler,
+            drain(&object_id, local, DrainKind::LocalFencedClear)
+        ),
+        (
+            vec![answer(
                 OWNER,
                 ClearResponse::InvalidateLocally {
                     object_id: object(),
                     slot_ref: local,
                 }
-            ),
-            None
+            )],
+            None,
         )
     );
     assert_eq!(
@@ -141,8 +163,8 @@ fn cancelled_reservation_answers_completed() {
     let attempt = start(&handler, REMOTE);
 
     assert_eq!(
-        handler.finish_clear(attempt, ClearDisposition::ReservationCancelled),
-        Some(answer(REMOTE, ClearResponse::Completed))
+        collect_finish(&handler, attempt, ClearDisposition::ReservationCancelled),
+        vec![answer(REMOTE, ClearResponse::Completed)]
     );
 }
 
@@ -155,12 +177,22 @@ fn remote_answer_and_release_are_independent() {
         let slot_ref = slot(10 + u64::from(release_first));
         let attempt = start(&handler, REMOTE);
         assert_eq!(
-            handler.finish_clear(attempt, ClearDisposition::FenceRequired { slot_ref }),
-            Some(install(REMOTE, slot_ref))
+            collect_finish(
+                &handler,
+                attempt,
+                ClearDisposition::FenceRequired { slot_ref }
+            ),
+            vec![install(REMOTE, slot_ref)]
         );
         assert_eq!(
-            handler.begin_drain(drain(slot_ref, LOCAL)),
-            step(resolve(slot_ref), None)
+            collect_drain(
+                &handler,
+                drain(&object(), slot_ref, DrainKind::LocalFencedClear)
+            ),
+            (
+                vec![resolve(REMOTE, slot_ref, FenceResolution::RemoveOld)],
+                None
+            )
         );
 
         if release_first {
@@ -169,11 +201,12 @@ fn remote_answer_and_release_are_independent() {
                 Some(release(slot_ref, LOCAL))
             );
         }
-        assert_eq!(
-            handler.fence_resolved(slot_ref),
-            Some(answer(REMOTE, ClearResponse::Completed))
-        );
-        assert_eq!(handler.fence_resolved(slot_ref), None);
+        let mut resolved = Vec::new();
+        handler.fence_resolved(slot_ref, &mut |a| resolved.push(a));
+        assert_eq!(resolved, vec![answer(REMOTE, ClearResponse::Completed)]);
+        resolved.clear();
+        handler.fence_resolved(slot_ref, &mut |a| resolved.push(a));
+        assert!(resolved.is_empty());
         if !release_first {
             assert_eq!(
                 handler.manager_references_drained(slot_ref),
@@ -191,15 +224,23 @@ fn fence_failure_answers_the_requester_once() {
     let slot_ref = slot(20);
     let attempt = start(&handler, REMOTE);
     assert_eq!(
-        handler.finish_clear(attempt, ClearDisposition::FenceRequired { slot_ref }),
-        Some(install(REMOTE, slot_ref))
+        collect_finish(
+            &handler,
+            attempt,
+            ClearDisposition::FenceRequired { slot_ref }
+        ),
+        vec![install(REMOTE, slot_ref)]
     );
     let error = ClearRpcError::SessionExpired;
+    let mut failed = Vec::new();
+    handler.fence_failed(slot_ref, error, &mut |a| failed.push(a));
     assert_eq!(
-        handler.fence_failed(slot_ref, error),
-        Some(answer(REMOTE, ClearResponse::Rejected { error }))
+        failed,
+        vec![answer(REMOTE, ClearResponse::Rejected { error })]
     );
-    assert_eq!(handler.fence_failed(slot_ref, error), None);
+    failed.clear();
+    handler.fence_failed(slot_ref, error, &mut |a| failed.push(a));
+    assert!(failed.is_empty());
     assert!(handler.state.lock().unwrap().workflows.is_empty());
 }
 
@@ -212,15 +253,15 @@ fn reader_release_before_drain_is_returned_by_begin_drain() {
     assert_eq!(handler.manager_references_drained(slot_ref), None);
     let attempt = start(&handler, REMOTE);
     assert_eq!(
-        handler.begin_drain(drain(slot_ref, AllocationAuthority::Manager)),
-        DrainStep {
-            message: None,
-            release: Some(release(slot_ref, AllocationAuthority::Manager)),
-        }
+        collect_drain(&handler, drain(&object(), slot_ref, DrainKind::Global)),
+        (
+            Vec::new(),
+            Some(release(slot_ref, AllocationAuthority::Manager))
+        )
     );
     assert_eq!(
-        handler.finish_clear(attempt, ClearDisposition::BindingInvalidated),
-        Some(answer(REMOTE, ClearResponse::Completed))
+        collect_finish(&handler, attempt, ClearDisposition::BindingInvalidated),
+        vec![answer(REMOTE, ClearResponse::Completed)]
     );
 }
 
@@ -228,17 +269,38 @@ fn reader_release_before_drain_is_returned_by_begin_drain() {
 // does not wait for a requester response before release.
 #[test]
 fn requesterless_local_drain_does_not_wait_for_admission() {
-    let handler = ClearHandler::default();
-    let slot_ref = slot(40);
-    assert_eq!(
-        handler.begin_drain(drain(slot_ref, LOCAL)),
-        step(resolve(slot_ref), None)
-    );
-    assert_eq!(
-        handler.manager_references_drained(slot_ref),
-        Some(release(slot_ref, LOCAL))
-    );
-    assert_eq!(handler.fence_resolved(slot_ref), None);
+    let object_id = object();
+    let owner: FenceOwner = requester(REMOTE).into();
+    let replacement = slot(42);
+    for (index, kind, expected) in [
+        (
+            40,
+            DrainKind::LocalRemove { owner },
+            FenceResolution::RemoveOld,
+        ),
+        (
+            41,
+            DrainKind::LocalReplace {
+                owner,
+                new_slot: replacement,
+            },
+            FenceResolution::ReplaceWith(replacement),
+        ),
+    ] {
+        let handler = ClearHandler::default();
+        let slot_ref = slot(index);
+        assert_eq!(
+            collect_drain(&handler, drain(&object_id, slot_ref, kind)),
+            (vec![resolve(REMOTE, slot_ref, expected)], None)
+        );
+        assert_eq!(
+            handler.manager_references_drained(slot_ref),
+            Some(release(slot_ref, LOCAL))
+        );
+        let mut resolved = Vec::new();
+        handler.fence_resolved(slot_ref, &mut |a| resolved.push(a));
+        assert!(resolved.is_empty());
+    }
 }
 
 // Concurrent duplicate fence-resolution acknowledgements answer the requester
@@ -249,12 +311,22 @@ fn concurrent_duplicate_fence_resolutions_are_one_shot() {
     let slot_ref = slot(50);
     let attempt = start(&handler, REMOTE);
     assert_eq!(
-        handler.finish_clear(attempt, ClearDisposition::FenceRequired { slot_ref }),
-        Some(install(REMOTE, slot_ref))
+        collect_finish(
+            &handler,
+            attempt,
+            ClearDisposition::FenceRequired { slot_ref }
+        ),
+        vec![install(REMOTE, slot_ref)]
     );
     assert_eq!(
-        handler.begin_drain(drain(slot_ref, LOCAL)),
-        step(resolve(slot_ref), None)
+        collect_drain(
+            &handler,
+            drain(&object(), slot_ref, DrainKind::LocalFencedClear)
+        ),
+        (
+            vec![resolve(REMOTE, slot_ref, FenceResolution::RemoveOld)],
+            None
+        )
     );
 
     let barrier = Arc::new(Barrier::new(9));
@@ -264,7 +336,9 @@ fn concurrent_duplicate_fence_resolutions_are_one_shot() {
             let barrier = Arc::clone(&barrier);
             std::thread::spawn(move || {
                 barrier.wait();
-                handler.fence_resolved(slot_ref)
+                let mut out = Vec::new();
+                handler.fence_resolved(slot_ref, &mut |a| out.push(a));
+                out
             })
         })
         .collect();
@@ -273,7 +347,7 @@ fn concurrent_duplicate_fence_resolutions_are_one_shot() {
     assert_eq!(
         resolutions
             .into_iter()
-            .filter_map(|thread| thread.join().unwrap())
+            .flat_map(|thread| thread.join().unwrap())
             .count(),
         1
     );

@@ -4,12 +4,14 @@
 //! Manager TCP transport and synchronous business-handler contracts.
 
 use nixl_store_types::internal::{
-    AbortPutRequest, AbortPutResponse, ClearRequest, CommitRequest, CommitResponse,
-    CompletionNotif, PeerId, RegisterRequest, RegisterResponse as DomainRegisterResponse,
-    RequestSeq, RpcSessionId, SizeQueryRequest, SizeQueryResponse, StableMetadataQueryRequest,
-    StableMetadataQueryResponse, StartGetRequest, StartGetResponse, StartPutRequest,
-    StartPutResponse,
+    AbortPutRequest, AbortPutResponse, ClearRequest, ClearRpcError, CommitRequest, CompletionNotif,
+    FenceOwner, InstallReadFence, PeerId, ReadFenceInstalled, ReadFenceResolved, RegisterRequest,
+    RegisterResponse as DomainRegisterResponse, RequestSeq, RpcSessionId, SizeQueryRequest,
+    SizeQueryResponse, StableMetadataQueryRequest, StableMetadataQueryResponse, StartGetRequest,
+    StartGetResponse, StartPutRequest, StartPutResponse,
 };
+
+use crate::outbound::ManagerOutbound;
 
 pub mod tcp;
 
@@ -27,7 +29,7 @@ pub enum ActivationError {
 /// Peer, session, and sequence identifying one incoming RPC request.
 /// Each request has its own sequence. A Commit or AbortPut request names
 /// the original StartPut separately through `mutation_request_seq`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct RequestContext {
     peer_id: PeerId,
     session_id: RpcSessionId,
@@ -35,6 +37,7 @@ pub struct RequestContext {
 }
 
 impl RequestContext {
+    /// Creates a request context for `(peer_id, session_id, request_seq)`.
     pub const fn new(peer_id: PeerId, session_id: RpcSessionId, request_seq: RequestSeq) -> Self {
         Self {
             peer_id,
@@ -43,35 +46,54 @@ impl RequestContext {
         }
     }
 
+    /// Returns the authenticated peer that sent the request.
     pub const fn peer_id(self) -> PeerId {
         self.peer_id
     }
 
+    /// Returns the RPC session on which the request arrived.
     pub const fn session_id(self) -> RpcSessionId {
         self.session_id
     }
 
+    /// Returns the request sequence number on `session_id`.
     pub const fn request_seq(self) -> RequestSeq {
         self.request_seq
     }
 }
 
-/// Synchronous business handlers for the future TCP queue adapter.
-///
-/// The transport delivers wire messages through queues. The adapter must convert
-/// them to domain types, invoke these handlers, and route returned actions.
-/// Registration is provisional until the TCP binding is usable; activation and
-/// rollback remain part of business integration.
-pub trait ClientMessageHandler: Send + Sync + 'static {
-    type Outbound;
+impl From<RequestContext> for FenceOwner {
+    fn from(context: RequestContext) -> Self {
+        Self::new(context.peer_id, context.session_id, context.request_seq)
+    }
+}
 
+/// Synchronous business handlers for the TCP queue adapter.
+///
+/// Handlers that produce Local outbound work emit [`ManagerOutbound`] events
+/// through `emit` while still holding their `SlotTable` / `ClearHandler` locks
+/// so downstream delivery preserves linearization order.
+///
+/// `emit` must be non-blocking and must not re-enter `ClientMessageHandler` or
+/// acquire `SlotTable`, `ClearHandler`, or transport locks; doing so can
+/// deadlock or invert lock ordering.
+pub(crate) trait ClientMessageHandler: Send + Sync + 'static {
+    /// Places a Put or Upsert, emitting any `InstallReadFence` under the shard lock.
     fn handle_start_put(
         &self,
         context: RequestContext,
         request: StartPutRequest,
+        emit: &mut dyn FnMut(ManagerOutbound),
     ) -> StartPutResponse;
 
-    fn handle_commit(&self, context: RequestContext, request: CommitRequest) -> CommitResponse;
+    /// Commits a mutation, emitting `CommitResponse` (immediately or later after
+    /// a fence completes) followed by any drain / release work in causal order.
+    fn handle_commit(
+        &self,
+        context: RequestContext,
+        request: CommitRequest,
+        emit: &mut dyn FnMut(ManagerOutbound),
+    );
 
     /// Cancels the mutation named by the request's original StartPut sequence.
     /// The context sequence identifies this AbortPut request and its response.
@@ -79,8 +101,10 @@ pub trait ClientMessageHandler: Send + Sync + 'static {
         &self,
         context: RequestContext,
         request: AbortPutRequest,
+        emit: &mut dyn FnMut(ManagerOutbound),
     ) -> AbortPutResponse;
 
+    /// Resolves a readable object and records a reader reference.
     fn handle_start_get(
         &self,
         context: RequestContext,
@@ -112,11 +136,52 @@ pub trait ClientMessageHandler: Send + Sync + 'static {
     /// Completions are reported in coalesced batches, so an invalid or stale
     /// record is logged and dropped without discarding valid records or
     /// outbound work already earned by the batch.
-    fn handle_completion(&self, notification: CompletionNotif) -> Vec<Self::Outbound>;
+    fn handle_completion(
+        &self,
+        notification: CompletionNotif,
+        emit: &mut dyn FnMut(ManagerOutbound),
+    );
 
-    /// Every clear answers its requester, rejections included.
-    fn handle_clear(&self, context: RequestContext, request: ClearRequest) -> Vec<Self::Outbound>;
+    /// Clears a key or pending mutation, emitting `ClearResponse` or `InstallReadFence`.
+    fn handle_clear(
+        &self,
+        context: RequestContext,
+        request: ClearRequest,
+        emit: &mut dyn FnMut(ManagerOutbound),
+    );
 
+    /// Processes a slot owner's acknowledgement that a read fence is installed.
+    #[allow(dead_code)]
+    fn handle_read_fence_installed(
+        &self,
+        _from_peer: PeerId,
+        _installed: ReadFenceInstalled,
+        _emit: &mut dyn FnMut(ManagerOutbound),
+    ) {
+    }
+
+    /// Handles failure to install a read fence on the slot owner.
+    #[allow(dead_code)]
+    fn handle_read_fence_install_failed(
+        &self,
+        _from_peer: PeerId,
+        _fence: &InstallReadFence,
+        _error: ClearRpcError,
+        _emit: &mut dyn FnMut(ManagerOutbound),
+    ) {
+    }
+
+    /// Processes a slot owner's acknowledgement that a read fence is resolved.
+    #[allow(dead_code)]
+    fn handle_read_fence_resolved(
+        &self,
+        _from_peer: PeerId,
+        _resolved: ReadFenceResolved,
+        _emit: &mut dyn FnMut(ManagerOutbound),
+    ) {
+    }
+
+    /// Provisionally registers a peer and its segments before TCP activation.
     fn handle_register(
         &self,
         session: RpcSessionId,

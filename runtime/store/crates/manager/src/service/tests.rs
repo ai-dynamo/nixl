@@ -13,7 +13,9 @@ use nixl_store_types::internal::{
     SlotBufferRef, SlotGeneration, SlotIndex, StableSegmentMetadata, WriteFailed,
     WriteFailureReason,
 };
-use nixl_store_types::internal::{DrainWithInvalidate, LocalPublish, ReleaseAuthorization};
+use nixl_store_types::internal::{
+    FenceOwner, FenceResolution, LocalPublish, ReleaseAuthorization, ResolveReadFence,
+};
 
 use super::*;
 
@@ -44,17 +46,9 @@ fn context(peer_id: PeerId, request: u64) -> RequestContext {
     RequestContext::new(peer_id, RpcSessionId::new(1), RequestSeq::new(request))
 }
 
-fn requester(peer_id: PeerId, request: u64) -> ClearRequester {
-    ClearRequester {
-        peer_id,
-        rpc_session_id: RpcSessionId::new(1),
-        request_seq: RequestSeq::new(request),
-    }
-}
-
 fn answer_clear(peer_id: PeerId, request: u64, response: ClearResponse) -> ManagerOutbound {
     ManagerOutbound::ClearResponse {
-        requester: requester(peer_id, request),
+        context: context(peer_id, request),
         response,
     }
 }
@@ -1892,24 +1886,37 @@ fn drained_local_slot_authorizes_its_owner_to_release_it_once() {
             ..
         })
     ));
-    let step = service.clear_handler.begin_drain(DrainStarted {
-        object_id: object_id.clone(),
-        slot_ref,
-        authority: AllocationAuthority::NsClient,
-    });
+    let owner = FenceOwner::new(writer, RpcSessionId::new(1), RequestSeq::new(301));
+    let mut actions = Vec::new();
+    let ready = service.clear_handler.begin_drain(
+        DrainStarted {
+            object_id: &object_id,
+            slot_ref,
+            kind: DrainKind::LocalRemove { owner },
+        },
+        &mut |a| actions.push(a),
+    );
+    assert!(ready.is_none());
     assert_eq!(
-        service.drain_actions(Some(step)),
-        vec![ManagerOutbound::DrainWithInvalidate(
-            DrainWithInvalidate::new(object_id, slot_ref)
+        actions,
+        vec![ManagerOutbound::ResolveReadFence(ResolveReadFence::new(
+            owner,
+            object_id,
+            slot_ref,
+            FenceResolution::RemoveOld,
+        ))]
+    );
+    actions.clear();
+    service.release_drained_slot(slot_ref, &mut |a| actions.push(a));
+    assert_eq!(
+        actions,
+        vec![ManagerOutbound::AuthorizeLocalRelease(
+            ReleaseAuthorization::new(slot_ref)
         )]
     );
-    assert_eq!(
-        service.release_drained_slot(slot_ref),
-        Some(ManagerOutbound::AuthorizeLocalRelease(
-            ReleaseAuthorization::new(slot_ref)
-        ))
-    );
-    assert_eq!(service.release_drained_slot(slot_ref), None);
+    actions.clear();
+    service.release_drained_slot(slot_ref, &mut |a| actions.push(a));
+    assert!(actions.is_empty());
     assert_local_slot_reusable(&service, writer, 0, 302);
 }
 
@@ -1946,16 +1953,25 @@ fn reader_completions_authorize_a_removed_local_slot_release_once() {
             ..
         })
     ));
-    let step = service.clear_handler.begin_drain(DrainStarted {
-        object_id: object_id.clone(),
-        slot_ref,
-        authority: AllocationAuthority::NsClient,
-    });
+    let owner = FenceOwner::new(reader, RpcSessionId::new(1), RequestSeq::new(304));
+    let mut actions = Vec::new();
+    let ready = service.clear_handler.begin_drain(
+        DrainStarted {
+            object_id: &object_id,
+            slot_ref,
+            kind: DrainKind::LocalRemove { owner },
+        },
+        &mut |a| actions.push(a),
+    );
+    assert!(ready.is_none());
     assert_eq!(
-        service.drain_actions(Some(step)),
-        vec![ManagerOutbound::DrainWithInvalidate(
-            DrainWithInvalidate::new(object_id, slot_ref)
-        )]
+        actions,
+        vec![ManagerOutbound::ResolveReadFence(ResolveReadFence::new(
+            owner,
+            object_id,
+            slot_ref,
+            FenceResolution::RemoveOld,
+        ))]
     );
 
     let complete = |seq: u64| {

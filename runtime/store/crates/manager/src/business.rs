@@ -262,39 +262,67 @@ impl Shared {
             }
             IncomingMessage::StartPut(request) => {
                 let context = request.request_id;
+                let mut actions = Vec::new();
                 dispatch(
                     request,
                     |payload| convert::start_put_request_from_wire(payload, self.identifier_limits),
                     |domain| {
-                        convert::start_put_response_to_wire(
-                            self.service.handle_start_put(context, domain),
-                        )
+                        convert::start_put_response_to_wire(self.service.handle_start_put(
+                            context,
+                            domain,
+                            &mut |a| actions.push(a),
+                        ))
                     },
-                )
+                )?;
+                if !actions.is_empty() {
+                    return Err("TODO: Local outbound workflows are unsupported".into());
+                }
+                Ok(())
             }
             IncomingMessage::Commit(request) => {
                 let context = request.request_id;
-                dispatch(
-                    request,
-                    |payload| convert::commit_request_from_wire(payload, self.identifier_limits),
-                    |domain| {
-                        convert::commit_response_to_wire(
-                            self.service.handle_commit(context, domain),
-                        )
-                    },
-                )
+                let mut answer = None;
+                let mut extra = false;
+                match convert::commit_request_from_wire(request.payload, self.identifier_limits) {
+                    Ok(domain) => {
+                        self.service
+                            .handle_commit(context, domain, &mut |action| match action {
+                                ManagerOutbound::CommitResponse {
+                                    context: c,
+                                    response,
+                                } if c == context => answer = Some(response),
+                                _ => extra = true,
+                            });
+                        if extra {
+                            return Err("TODO: Local outbound workflows are unsupported".into());
+                        }
+                        let answer = answer.ok_or("Commit produced no response")?;
+                        request
+                            .responder
+                            .respond(convert::commit_response_to_wire(answer))
+                            .map_err(|error| error.to_string())
+                    }
+                    Err(error) => reject(request.responder, error),
+                }
             }
             IncomingMessage::AbortPut(request) => {
                 let context = request.request_id;
+                let mut actions = Vec::new();
                 dispatch(
                     request,
                     |payload| convert::abort_put_request_from_wire(payload, self.identifier_limits),
                     |domain| {
-                        convert::abort_put_response_to_wire(
-                            self.service.handle_abort_put(context, domain),
-                        )
+                        convert::abort_put_response_to_wire(self.service.handle_abort_put(
+                            context,
+                            domain,
+                            &mut |a| actions.push(a),
+                        ))
                     },
-                )
+                )?;
+                if !actions.is_empty() {
+                    return Err("TODO: Local outbound workflows are unsupported".into());
+                }
+                Ok(())
             }
             IncomingMessage::StartGet(request) => {
                 let context = request.request_id;
@@ -338,25 +366,18 @@ impl Shared {
                 let context = request.request_id;
                 match convert::clear_request_from_wire(request.payload, self.identifier_limits) {
                     Ok(domain) => {
-                        let actions = self.service.handle_clear(context, domain);
                         let mut answer = None;
-                        for action in actions {
-                            match action {
+                        let mut extra = false;
+                        self.service
+                            .handle_clear(context, domain, &mut |action| match action {
                                 ManagerOutbound::ClearResponse {
-                                    requester,
+                                    context: c,
                                     response,
-                                } if requester.peer_id == context.peer_id()
-                                    && requester.rpc_session_id == context.session_id()
-                                    && requester.request_seq == context.request_seq() =>
-                                {
-                                    answer = Some(response)
-                                }
-                                _ => {
-                                    return Err(
-                                        "TODO: Local outbound workflows are unsupported".into()
-                                    );
-                                }
-                            }
+                                } if c == context => answer = Some(response),
+                                _ => extra = true,
+                            });
+                        if extra {
+                            return Err("TODO: Local outbound workflows are unsupported".into());
                         }
                         let answer = answer.ok_or("Clear produced no response")?;
                         request
@@ -379,7 +400,10 @@ impl Shared {
                 }
                 match convert::completion_notif_from_wire(request.payload) {
                     Ok(domain) => {
-                        if !self.service.handle_completion(domain).is_empty() {
+                        let mut extra = false;
+                        self.service
+                            .handle_completion(domain, &mut |_| extra = true);
+                        if extra {
                             return Err("TODO: Local completion actions are unsupported".into());
                         }
                         acknowledge(request.responder)
