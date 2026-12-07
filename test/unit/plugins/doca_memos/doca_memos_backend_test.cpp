@@ -1971,6 +1971,72 @@ TEST_F(DocMemosBackendTest, ReleasePendingRequest) {
     }
 }
 
+TEST_F(DocMemosBackendTest, ExplicitCancelDropsUnsubmittedWrites) {
+    createEngine();
+    EXPECT_TRUE(engine_->supportsCapability(nixl_backend_capability_t::XFER_CANCEL));
+    auto &mock = DocaMockControl::instance();
+    mock.auto_complete_tasks = false;
+    mock.task_alloc_fail_after_n = 2;
+
+    xferBuffers x;
+    buildXfer(x, 5, 31000, "cancel_key_");
+    nixlBackendReqH *handle = nullptr;
+    ASSERT_EQ(engine_->prepXfer(NIXL_WRITE, x.local, x.remote, "", handle), NIXL_SUCCESS);
+    ASSERT_EQ(engine_->postXfer(NIXL_WRITE, x.local, x.remote, "", handle), NIXL_IN_PROG);
+    ASSERT_EQ(submittedTaskCount(), 2u);
+
+    engine_->cancelXfer(handle);
+    engine_->cancelXfer(handle);
+    mock.auto_complete_tasks = true;
+    mock.task_alloc_fail_after_n = -1;
+    EXPECT_EQ(waitForCompletion(handle), NIXL_ERR_CANCELED);
+    EXPECT_EQ(mock.kv_store.count("cancel_key_1"), 1u);
+    EXPECT_EQ(mock.kv_store.count("cancel_key_2"), 0u);
+    EXPECT_EQ(engine_->releaseReqH(handle), NIXL_SUCCESS);
+
+    for (int i = 0; i < 5; i++) {
+        engine_->deregisterMem(x.mds[i]);
+        free(x.buffers[i]);
+    }
+}
+
+TEST_F(DocMemosBackendTest, ExplicitCancelDropsUnsubmittedWrites_Threaded) {
+    setupInitParams(true);
+    auto &mock = DocaMockControl::instance();
+    mock.auto_complete_tasks = false;
+    mock.task_alloc_fail_after_n = 2;
+    createEngine();
+
+    xferBuffers x;
+    buildXfer(x, 5, 31100, "ct_key_");
+    nixlBackendReqH *handle = nullptr;
+    ASSERT_EQ(engine_->prepXfer(NIXL_WRITE, x.local, x.remote, "", handle), NIXL_SUCCESS);
+    ASSERT_EQ(engine_->postXfer(NIXL_WRITE, x.local, x.remote, "", handle), NIXL_IN_PROG);
+    for (int i = 0; i < 200 && submittedTaskCount() < 2; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_EQ(submittedTaskCount(), 2u);
+
+    engine_->cancelXfer(handle);
+    engine_->cancelXfer(handle);
+    {
+        auto lock = DocaMockControl::lock();
+        mock.auto_complete_tasks = true;
+    }
+    EXPECT_EQ(waitForCompletion(handle), NIXL_ERR_CANCELED);
+    EXPECT_EQ(releaseWhenDrained(handle), NIXL_SUCCESS);
+    {
+        auto lock = DocaMockControl::lock();
+        EXPECT_EQ(mock.kv_store.count("ct_key_1"), 1u);
+        EXPECT_EQ(mock.kv_store.count("ct_key_2"), 0u);
+    }
+
+    for (int i = 0; i < 5; i++) {
+        engine_->deregisterMem(x.mds[i]);
+        free(x.buffers[i]);
+    }
+}
+
 TEST_F(DocMemosBackendTest, ReleaseQueuedRequestWithNothingInFlight) {
     createEngine();
 

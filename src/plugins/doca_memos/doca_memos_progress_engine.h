@@ -82,6 +82,9 @@ public:
              const nixl_xfer_op_t &operation,
              const nixl_meta_dlist_t &local,
              const nixl_meta_dlist_t &remote) const = 0;
+    // Drops unsubmitted tasks without relinquishing the caller's handle.
+    virtual void
+    cancelRequest(nixlDocaMemosBackendReqH *req_h) const = 0;
     // Frees req_h and returns NIXL_SUCCESS once no task of it is in flight.
     // Otherwise drops its unsubmitted tasks and returns NIXL_ERR_REPOST_ACTIVE,
     // and the caller keeps ownership: DOCA cannot abort a submitted task, and
@@ -200,6 +203,8 @@ public:
              const nixl_xfer_op_t &operation,
              const nixl_meta_dlist_t &local,
              const nixl_meta_dlist_t &remote) const override;
+    void
+    cancelRequest(nixlDocaMemosBackendReqH *req_h) const override;
     nixl_status_t
     releaseRequest(nixlDocaMemosBackendReqH *req_h) const override;
     nixl_status_t
@@ -215,6 +220,8 @@ private:
     progress() const;
     void
     tryResumePendingRequests() const;
+    void
+    removePendingRequest(nixlDocaMemosBackendReqH *req_h) const;
 
     mutable nixlLock lock_;
 };
@@ -248,6 +255,8 @@ public:
              const nixl_xfer_op_t &operation,
              const nixl_meta_dlist_t &local,
              const nixl_meta_dlist_t &remote) const override;
+    void
+    cancelRequest(nixlDocaMemosBackendReqH *req_h) const override;
     nixl_status_t
     releaseRequest(nixlDocaMemosBackendReqH *req_h) const override;
     nixl_status_t
