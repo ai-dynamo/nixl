@@ -1492,5 +1492,6 @@ sizes; they are not rounded to 512 or 1024 KiB. Larger buffers and block-size
 sweeps use the same logical slot mapping.
 
 Existing
-random 128-bit object keys remain independent across threads and runs. Unset the
-environment variable to retain the default transfer path and key count.
+random 128-bit object keys remain independent across threads and runs. Unset both
+`NIXLBENCH_REUSE_LOCAL` and `NIXLBENCH_MEMOS_KEYS_PER_THREAD` to restore
+the default transfer path and key count.

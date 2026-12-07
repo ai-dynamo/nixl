@@ -2169,8 +2169,13 @@ execTransferLoop(nixlAgent *agent,
         // the number of batches in flight are configured independently.
         std::vector<slotState> banks;
         try {
-            banks.resize(keys / batch);
+            prepared = prepared && !(terminate_ptr && terminate_ptr->load());
+            banks.resize(prepared ? keys / batch : 0);
             for (size_t bank = 0; prepared && bank < banks.size(); ++bank) {
+                if (terminate_ptr && terminate_ptr->load()) {
+                    prepared = false;
+                    break;
+                }
                 auto &slot = banks[bank];
                 const size_t offset = bank * batch;
                 slot.local_iov.assign(local_iov.begin() + offset,

@@ -1156,6 +1156,10 @@ xferBenchConfig::loadParams(void) {
                     "SG/pairwise, fixed batch size, no request recreation, "
                     "memory reregistration or location randomization");
             }
+            if (memos_reuse_local && start_block_size == 0) {
+                throw std::invalid_argument(
+                    "local buffer reuse requires a nonzero start block size");
+            }
             nixlbench::validateMemosKeyPoolSize(memos_keys_per_thread,
                                                 max_batch_size,
                                                 max_block_size,
