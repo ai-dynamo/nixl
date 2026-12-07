@@ -109,12 +109,12 @@ class nixlAgentData final : public nixlMetadataContext {
                     const nixlMemSection &section,
                     nixl_mem_t mem_type) const;
         [[nodiscard]] nixlBackendEngine *
-        selectBackendAndPopulateDescs(backend_mask_t backends,
+        selectBackendAndPopulateDescs(const nixl_opt_args_t *extra_params,
                                       const nixl_xfer_dlist_t &local_descs,
                                       const nixl_xfer_dlist_t &remote_descs,
                                       const nixlRemoteSection &remote_section,
                                       nixl_meta_dlist_t &initiator_descs,
-                                      nixl_meta_dlist_t &target_descs) const;
+                                      nixl_meta_dlist_t &target_descs);
         void
         warnAboutEfaHardwareMismatch();
         void
