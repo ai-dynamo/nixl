@@ -265,8 +265,6 @@ mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
         }
 
         seq_count = 1;
-        size_t step = 1;
-        bool strided = false;
         if (dense) [[likely]] {
             const size_t cap = std::min(
                 std::min(local_run->blocksFrom(local_idx), remote_run->blocksFrom(remote_idx)),
@@ -275,26 +273,25 @@ mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
         }
 
         if (seq_count == 1 && detect_strided && i + 1 < desc_count) [[unlikely]] {
-            const bool local_strided = strided_side == stridedSide::LOCAL;
-            const nixlMetaStrideDesc &strided_run = local_strided ? *local_run : *remote_run;
-            const stridedRun run = local_strided ?
+            const stridedRun run = strided_side == stridedSide::LOCAL ?
                 findStridedRun(local, remote, i, desc_count, *local_run, *remote_run) :
                 findStridedRun(remote, local, i, desc_count, *remote_run, *local_run);
-            seq_count = run.count;
-            step = run.step;
-            strided = seq_count > 1 && !(step == 1 && strided_run.stride == strided_run.len);
+            if (run.count > 1) {
+                seq_count = run.count;
+                if (strided_side == stridedSide::LOCAL) {
+                    appendStrided(*local_run, local_idx, seq_count, run.step, initiator_descs);
+                    remote_run->getMetaDesc(target_descs.emplace(), remote_idx, seq_count);
+                } else {
+                    local_run->getMetaDesc(initiator_descs.emplace(), local_idx, seq_count);
+                    appendStrided(*remote_run, remote_idx, seq_count, run.step, target_descs);
+                }
+                total_bytes += local_run->len * seq_count;
+                continue;
+            }
         }
 
-        if (!strided) {
-            local_run->getMetaDesc(initiator_descs.emplace(), local_idx, seq_count);
-            remote_run->getMetaDesc(target_descs.emplace(), remote_idx, seq_count);
-        } else if (strided_side == stridedSide::LOCAL) {
-            appendStrided(*local_run, local_idx, seq_count, step, initiator_descs);
-            remote_run->getMetaDesc(target_descs.emplace(), remote_idx, seq_count);
-        } else {
-            local_run->getMetaDesc(initiator_descs.emplace(), local_idx, seq_count);
-            appendStrided(*remote_run, remote_idx, seq_count, step, target_descs);
-        }
+        local_run->getMetaDesc(initiator_descs.emplace(), local_idx, seq_count);
+        remote_run->getMetaDesc(target_descs.emplace(), remote_idx, seq_count);
         total_bytes += local_run->len * seq_count;
     }
     return NIXL_SUCCESS;
