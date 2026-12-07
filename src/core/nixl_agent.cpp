@@ -171,8 +171,8 @@ findStridedRun(const unsigned *strided,
     }
 
     // Entries remaining in each stride run, including pair i
-    const size_t strided_remaining = strided_run.start_idx + strided_run.count - strided[i];
-    const size_t dense_remaining = dense_run.start_idx + dense_run.count - dense[i];
+    const size_t strided_remaining = strided_run.blocksFrom(strided[i]);
+    const size_t dense_remaining = dense_run.blocksFrom(dense[i]);
     // Pairs that fit in the strided run; a backward step wraps to a huge delta and fits only i
     const size_t strided_fit = (strided_remaining - 1) / strided_delta + 1;
     const size_t cap = std::min({strided_fit, dense_remaining, desc_count - i});
@@ -268,10 +268,9 @@ mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
         size_t step = 1;
         bool strided = false;
         if (dense) [[likely]] {
-            const size_t cap =
-                std::min(std::min(local_run->start_idx + local_run->count - local_idx,
-                                  remote_run->start_idx + remote_run->count - remote_idx),
-                         desc_count - i);
+            const size_t cap = std::min(
+                std::min(local_run->blocksFrom(local_idx), remote_run->blocksFrom(remote_idx)),
+                desc_count - i);
             seq_count += bitmap.countContinuations(i + 1, cap - 1);
         }
 

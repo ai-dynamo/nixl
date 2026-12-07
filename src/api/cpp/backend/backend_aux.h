@@ -250,6 +250,12 @@ public:
         desc.devId = devId;
         desc.metadataP = metadataP;
     }
+
+    // Blocks of this run from idx to its end, including idx
+    [[nodiscard]] size_t
+    blocksFrom(size_t idx) const noexcept {
+        return start_idx + count - idx;
+    }
 };
 
 class nixlMetaStrideDescList : public nixlDescList<nixlMetaStrideDesc> {
