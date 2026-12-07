@@ -199,6 +199,8 @@ appendStrided(const nixlMetaStrideDesc &run,
 }
 
 // Builds the transfer descriptors, merging consecutive pairs inside dense stride runs.
+// With strided_side set, a run where that side's index grows by a constant step and the
+// other side's by 1 becomes one strided descriptor on that side and one contiguous on the other.
 // Inlined or IPA-cloned into its single caller, the merge loop gets slower code.
 [[gnu::noinline, gnu::noclone]] nixl_status_t
 mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
