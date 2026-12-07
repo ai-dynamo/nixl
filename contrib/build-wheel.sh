@@ -271,6 +271,13 @@ build_wheel() {
         --python "$VENV_PATH/bin/python"
         -Ccompile-args=-j"${NPROC:-$(nproc)}"
     )
+    # Dockerfile.manylinux builds the matching meta wheel with the same options.
+    if [ "${BUILD_CUTE:-false}" = true ]; then
+        BUILD_ARGS+=(
+            -Csetup-args=-Dbuild_cute=true -Csetup-args=-Dcute_llvm_path=/usr/bin
+            -Csetup-args="-Ducx_path=$(pkg-config --variable=prefix ucx)" -Csetup-args="-Dcudapath_inc=$CUDA_HOME/include"
+        )
+    fi
     if [ "$BUILD_NIXL_EP" = "true" ]; then
         BUILD_ARGS+=(
             -Csetup-args=-Dbuild_nixl_ep=true
