@@ -145,6 +145,20 @@ TEST(stridedDescList, ElementWritesKeepGeometry) {
     EXPECT_EQ(strides(list), expected);
 }
 
+TEST(stridedDescList, ToStringIncludesStrides) {
+    const nixl_meta_dlist_t list = makeList();
+    const std::string compact = list.to_string(true);
+    EXPECT_NE(compact.find("count=5"), std::string::npos) << compact;
+    EXPECT_NE(compact.find("strides=2"), std::string::npos) << compact;
+
+    const std::string full = list.to_string();
+    EXPECT_NE(full.find("strides=2 {idx=1, stride=1024, count=4} {idx=3, stride=2048, count=8}"),
+              std::string::npos)
+        << full;
+
+    EXPECT_NE(nixl_meta_dlist_t(VRAM_SEG).to_string(true).find("strides=0"), std::string::npos);
+}
+
 TEST(stridedDescList, FullRangeGeometry) {
     nixl_meta_dlist_t list(VRAM_SEG);
     const size_t max = std::numeric_limits<size_t>::max();

@@ -18,6 +18,7 @@
 #define __BACKEND_AUX_H_
 
 #include <cstdint>
+#include <iostream>
 #include <mutex>
 #include <span>
 #include <string>
@@ -184,8 +185,25 @@ public:
     using nixlDescList<nixlMetaDesc>::addDesc;
     using nixlDescList<nixlMetaDesc>::emplace;
     using nixlDescList<nixlMetaDesc>::getIndex;
-    using nixlDescList<nixlMetaDesc>::print;
-    using nixlDescList<nixlMetaDesc>::to_string;
+
+    [[nodiscard]] std::string
+    to_string(bool compact = false) const {
+        std::string out = nixlDescList<nixlMetaDesc>::to_string(compact);
+        out += " strides=" + std::to_string(strides_.size());
+        if (!compact) {
+            for (const nixlDescStride &s : strides_) {
+                out += " {idx=" + std::to_string(s.descIdx) +
+                    ", stride=" + std::to_string(s.stride) + ", count=" + std::to_string(s.count) +
+                    "}";
+            }
+        }
+        return out;
+    }
+
+    void
+    print() const {
+        std::cout << to_string() << std::endl;
+    }
 
     void
     clear() {
