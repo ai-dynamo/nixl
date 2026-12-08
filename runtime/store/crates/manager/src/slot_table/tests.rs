@@ -69,15 +69,50 @@ fn table_with_retained_limit(limit: usize) -> SlotTable<METADATA_CAPACITY> {
     table
 }
 
-// Clears an owner-published key through both fence phases, which is what a
-// Local binding now requires before its slot can be released.
-fn clear_fenced(table: &SlotTable<METADATA_CAPACITY>, object_id: &ObjectId) -> ClearOutcome {
-    let ClearOutcome::FenceRequired { slot_ref } = table.clear(object_id, |_| {}).unwrap() else {
+fn clear_owner(seq: u64) -> FenceOwner {
+    FenceOwner::new(PeerId::new(1), RpcSessionId::new(1), RequestSeq::new(seq))
+}
+
+// Clears an owner-published key: its Clear fence removes the binding as soon as
+// the owner acknowledges it, which a Local binding requires before its slot can
+// be released.
+fn clear_fenced(table: &SlotTable<METADATA_CAPACITY>, object_id: &ObjectId) {
+    let co = clear_owner(9000);
+    let mut fence = None;
+    let ClearOutcome::FenceRequired { slot_ref } = table
+        .clear(object_id, co, |action| {
+            let ClearAction::InstallFence(f) = action else {
+                panic!("expected InstallFence, got {action:?}");
+            };
+            fence = Some(f);
+        })
+        .unwrap()
+    else {
         panic!("an owner-published binding must be fenced before removal");
     };
-    table
-        .remove_fenced_binding(object_id, slot_ref, |_| {})
-        .unwrap()
+    assert_eq!(
+        fence,
+        Some(InstallReadFence::new(
+            co,
+            object_id.clone(),
+            slot_ref,
+            ReadFenceKind::Remove,
+        ))
+    );
+    let mut action = None;
+    assert!(matches!(
+        table.acknowledge_read_fence(object_id, co, slot_ref, |a| action = Some(a)),
+        Ok(ReadFenceAck::Cleared { .. })
+    ));
+    // The owner removed its entry when it installed the Clear fence, so there
+    // is no fence left to resolve.
+    assert_eq!(
+        action,
+        Some(ReadFenceAction::Drain {
+            slot_ref,
+            resolve_owner: None,
+        })
+    );
 }
 
 // Returns the slot's state, reference count, and object ID.
@@ -189,7 +224,9 @@ fn clear_installed_update(
     let mutation = owner(1, request + 1);
     install_upsert_generation(table, object_id, mutation, hidden, 2);
     assert!(matches!(
-        table.clear(object_id, |_| {}).unwrap(),
+        table
+            .clear(object_id, clear_owner(request + 2), |_| {})
+            .unwrap(),
         ClearOutcome::UpdateCancelled { .. }
     ));
     mutation
@@ -475,7 +512,7 @@ fn destination_capacity_is_checked_before_get_acquires_a_reader() {
         assert_eq!(slot_state(&table, resolved).1, 1);
         assert_eq!(reader_count(&table, reader), 1);
         assert!(matches!(
-            table.clear(&object_id, |_| {}),
+            table.clear(&object_id, clear_owner(9001), |_| {}),
             Ok(ClearOutcome::BindingInvalidated {
                 release_ready: false,
                 ..
@@ -1176,11 +1213,11 @@ fn abort_put_handles_slotless_and_slotted_reservations() {
         )
         .unwrap();
     assert_eq!(
-        table.abort_put(&slotless, owner(1, 2), None),
+        table.abort_put(&slotless, owner(1, 2), None, |_| {}),
         Err(SlotTableError::MutationIdMismatch)
     );
     assert_eq!(
-        table.abort_put(&slotless, put_owner, None),
+        table.abort_put(&slotless, put_owner, None, |_| {}),
         Ok(ClearOutcome::ReservationCancelled {
             slot_ref: None,
             release_ready: false,
@@ -1194,7 +1231,7 @@ fn abort_put_handles_slotless_and_slotted_reservations() {
         .begin_put_with_slot(slotted.clone(), put_owner, resolved, 1)
         .unwrap();
     assert_eq!(
-        table.abort_put(&slotted, put_owner, Some(resolved.slot_ref())),
+        table.abort_put(&slotted, put_owner, Some(resolved.slot_ref()), |_| {}),
         Ok(ClearOutcome::ReservationCancelled {
             slot_ref: Some(resolved.slot_ref()),
             release_ready: true,
@@ -1211,9 +1248,9 @@ fn abort_put_handles_slotless_and_slotted_reservations() {
     table
         .begin_put_with_slot(cleared.clone(), put_owner, cleared_slot, 1)
         .unwrap();
-    table.clear(&cleared, |_| {}).unwrap();
+    table.clear(&cleared, clear_owner(9002), |_| {}).unwrap();
     assert_eq!(
-        table.abort_put(&cleared, put_owner, Some(cleared_slot.slot_ref())),
+        table.abort_put(&cleared, put_owner, Some(cleared_slot.slot_ref()), |_| {}),
         Ok(ClearOutcome::ReservationCancelled {
             slot_ref: Some(cleared_slot.slot_ref()),
             release_ready: true,
@@ -1222,10 +1259,10 @@ fn abort_put_handles_slotless_and_slotted_reservations() {
 }
 
 #[test]
-fn unfenced_abort_cancels_local_reservations() {
+fn abort_put_cancels_local_reservations() {
     for allocated in [false, true] {
         let table = table();
-        let object_id = object(b"unfenced-abort-local-reservation");
+        let object_id = object(b"abort-local-reservation");
         let mutation = owner(1, 300);
         let local = slot(2, 300);
         let reference = allocated.then_some(local.slot_ref());
@@ -1245,18 +1282,18 @@ fn unfenced_abort_cancels_local_reservations() {
         }
         let before = object_state(&table, &object_id);
         assert_eq!(
-            table.abort_unfenced_put(&object_id, owner(1, 301), reference),
+            table.abort_put(&object_id, owner(1, 301), reference, |_| {}),
             Err(SlotTableError::MutationIdMismatch)
         );
         if allocated {
             assert_eq!(
-                table.abort_unfenced_put(&object_id, mutation, None),
+                table.abort_put(&object_id, mutation, None, |_| {}),
                 Err(SlotTableError::StaleReference)
             );
         }
         assert_eq!(object_state(&table, &object_id), before);
         assert_eq!(
-            table.abort_unfenced_put(&object_id, mutation, reference),
+            table.abort_put(&object_id, mutation, reference, |_| {}),
             Ok(ClearOutcome::ReservationCancelled {
                 slot_ref: reference,
                 release_ready: allocated,
@@ -1273,17 +1310,17 @@ fn unfenced_abort_cancels_local_reservations() {
 }
 
 #[test]
-fn unfenced_abort_acknowledges_cancelled_local_writers() {
+fn abort_put_acknowledges_cancelled_local_writers() {
     let table = table();
-    let object_id = object(b"unfenced-abort-cancelled-local");
+    let object_id = object(b"abort-cancelled-local");
     let mutation = owner(1, 302);
     let local = slot(2, 302);
     table
         .begin_put_with_slot(object_id.clone(), mutation, local, 1)
         .unwrap();
-    table.clear(&object_id, |_| {}).unwrap();
+    table.clear(&object_id, clear_owner(9003), |_| {}).unwrap();
     assert_eq!(
-        table.abort_unfenced_put(&object_id, owner(1, 303), Some(local.slot_ref())),
+        table.abort_put(&object_id, owner(1, 303), Some(local.slot_ref()), |_| {}),
         Err(SlotTableError::PutNotFound)
     );
     assert_eq!(
@@ -1291,7 +1328,7 @@ fn unfenced_abort_acknowledges_cancelled_local_writers() {
         (ManagerSlotState::Draining, 1, Some(object_id.clone()))
     );
     assert_eq!(
-        table.abort_unfenced_put(&object_id, mutation, Some(local.slot_ref())),
+        table.abort_put(&object_id, mutation, Some(local.slot_ref()), |_| {}),
         Ok(ClearOutcome::ReservationCancelled {
             slot_ref: Some(local.slot_ref()),
             release_ready: true,
@@ -1304,14 +1341,14 @@ fn unfenced_abort_acknowledges_cancelled_local_writers() {
 }
 
 #[test]
-fn unfenced_abort_rejects_only_updates_of_local_values() {
+fn abort_put_restores_installed_local_update_fence_under_lock() {
     for (local_base, local_new, allocated) in [
         (true, false, false),
         (true, false, true),
         (false, true, true),
     ] {
         let table = table();
-        let object_id = object(b"unfenced-abort-local-update");
+        let object_id = object(b"abort-local-update");
         let old = if local_base {
             slot(2, 304)
         } else {
@@ -1327,10 +1364,13 @@ fn unfenced_abort_rejects_only_updates_of_local_values() {
         table
             .begin_upsert(object_id.clone(), mutation, 2, |_| {})
             .unwrap();
+        let fence_owner =
+            FenceOwner::new(mutation.peer_id, mutation.session_id, mutation.request_seq);
         if local_base && allocated {
-            table
-                .acknowledge_update_read_fence(&object_id, mutation, old.slot_ref())
-                .unwrap();
+            assert_eq!(
+                table.acknowledge_read_fence(&object_id, fence_owner, old.slot_ref(), |_| {}),
+                Ok(ReadFenceAck::Update(mutation))
+            );
         }
         let reference = allocated.then_some(hidden.slot_ref());
         if allocated {
@@ -1338,34 +1378,27 @@ fn unfenced_abort_rejects_only_updates_of_local_values() {
                 .install_writing_slot(&object_id, mutation, hidden)
                 .unwrap();
         }
-        let aborted = Ok(ClearOutcome::UpdateAborted {
-            slot_ref: reference,
-            release_ready: allocated,
-            resolve_old_fence: local_base.then(|| UpdateFenceResolution {
-                object_id: object_id.clone(),
-                slot_ref: old.slot_ref(),
+        let mut restored = None;
+        assert_eq!(
+            table.abort_put(&object_id, mutation, reference, |req| {
+                restored = Some(req);
             }),
+            Ok(ClearOutcome::UpdateAborted {
+                slot_ref: reference,
+                release_ready: allocated,
+            })
+        );
+        // Only an already-installed Local fence emits RestoreOld immediately on abort;
+        // an in-flight Installing fence defers RestoreOld until ReadFenceInstalled.
+        let expected_restore = (local_base && allocated).then(|| {
+            ResolveReadFence::new(
+                fence_owner,
+                object_id.clone(),
+                old.slot_ref(),
+                FenceResolution::RestoreOld,
+            )
         });
-        if local_base {
-            let before = object_state(&table, &object_id);
-            assert_eq!(
-                table.abort_unfenced_put(&object_id, mutation, reference),
-                Err(SlotTableError::InvalidMutationMode)
-            );
-            assert_eq!(object_state(&table, &object_id), before);
-            if allocated {
-                assert_eq!(
-                    slot_state(&table, hidden),
-                    (ManagerSlotState::Writing, 1, Some(object_id.clone()))
-                );
-            }
-            assert_eq!(table.abort_put(&object_id, mutation, reference), aborted);
-        } else {
-            assert_eq!(
-                table.abort_unfenced_put(&object_id, mutation, reference),
-                aborted
-            );
-        }
+        assert_eq!(restored, expected_restore);
         assert_eq!(table.size_query(&object_id), Ok(1));
         assert_eq!(
             slot_state(&table, old),
@@ -1423,7 +1456,11 @@ fn clear_cancels_unpublished_reservations() {
         )
         .unwrap();
     assert_eq!(
-        table.clear(&slotless, |event| events.lock().unwrap().push(event)),
+        table.clear(&slotless, clear_owner(101), |action| {
+            if let ClearAction::Drain { slot_ref, .. } = action {
+                events.lock().unwrap().push(slot_ref);
+            }
+        }),
         Ok(ClearOutcome::ReservationCancelled {
             slot_ref: None,
             release_ready: false,
@@ -1436,7 +1473,7 @@ fn clear_cancels_unpublished_reservations() {
         Err(SlotTableError::PutNotFound)
     );
     assert_eq!(
-        table.abort_put(&slotless, owner(1, 1), None),
+        table.abort_put(&slotless, owner(1, 1), None, |_| {}),
         Err(SlotTableError::PutNotFound)
     );
     assert_eq!(object_state(&table, &slotless), (false, false, None));
@@ -1452,7 +1489,11 @@ fn clear_cancels_unpublished_reservations() {
         )
         .unwrap();
     assert_eq!(
-        table.clear(&slotted, |event| events.lock().unwrap().push(event)),
+        table.clear(&slotted, clear_owner(102), |action| {
+            if let ClearAction::Drain { slot_ref, .. } = action {
+                events.lock().unwrap().push(slot_ref);
+            }
+        }),
         Ok(ClearOutcome::ReservationCancelled {
             slot_ref: Some(resolved.slot_ref()),
             release_ready: false,
@@ -1507,40 +1548,64 @@ fn clear_invalidates_published_binding_and_drains_readers() {
     // No clear holds the turn yet, so an unsolicited fence ack cannot remove
     // the binding out from under a key that nobody asked to clear.
     assert_eq!(
-        table.remove_fenced_binding(&object_id, resolved.slot_ref(), |_| panic!(
-            "invalidated without a clear"
-        )),
+        table.acknowledge_read_fence(&object_id, clear_owner(500), resolved.slot_ref(), |_| {
+            panic!("invalidated without a clear")
+        }),
         Err(SlotTableError::FenceNotHeld)
     );
 
     // The clear asks for the read fence instead of invalidating, because the
     // key is resolvable from the owner's index.
+    let co = clear_owner(501);
+    let mut fence = None;
     assert_eq!(
-        table.clear(&object_id, |_| panic!("invalidated before fencing")),
+        table.clear(&object_id, co, |action| {
+            let ClearAction::InstallFence(f) = action else {
+                panic!("invalidated before fencing: {action:?}");
+            };
+            fence = Some(f);
+        }),
         Ok(ClearOutcome::FenceRequired {
             slot_ref: resolved.slot_ref(),
         })
     );
     assert_eq!(
-        table.clear(&object_id, |_| panic!("invalidated before fencing")),
+        fence,
+        Some(InstallReadFence::new(
+            co,
+            object_id.clone(),
+            resolved.slot_ref(),
+            ReadFenceKind::Remove,
+        ))
+    );
+    assert_eq!(
+        table.clear(&object_id, clear_owner(502), |_| panic!(
+            "duplicate clear must not invoke callback"
+        )),
         Err(SlotTableError::AlreadyClearing)
     );
     // Still the visible binding: the fence only redirects local resolution.
     assert_eq!(object_state(&table, &object_id), (true, false, Some(1)));
-
+    // The owner's acknowledgement removes the binding in the same step.
     assert_eq!(
-        table.remove_fenced_binding(&object_id, resolved.slot_ref(), |event| {
-            assert_eq!(*event.object_id(), object_id);
-            assert_eq!(event.slot_ref(), resolved.slot_ref());
+        table.acknowledge_read_fence(&object_id, co, resolved.slot_ref(), |action| {
+            assert_eq!(
+                action,
+                ReadFenceAction::Drain {
+                    slot_ref: resolved.slot_ref(),
+                    resolve_owner: None,
+                }
+            );
             ordered_events.lock().unwrap().push("invalidate");
         }),
-        Ok(ClearOutcome::BindingInvalidated {
-            slot_ref: resolved.slot_ref(),
-            release_ready: false,
+        Ok(ReadFenceAck::Cleared {
+            release_ready: false
         })
     );
     assert_eq!(
-        table.remove_fenced_binding(&object_id, resolved.slot_ref(), |_| {}),
+        table.acknowledge_read_fence(&object_id, co, resolved.slot_ref(), |_| {
+            panic!("removed twice")
+        }),
         Err(SlotTableError::FenceNotHeld)
     );
     assert_eq!(
@@ -1584,7 +1649,7 @@ fn global_release_advances_generation_after_drain() {
     table
         .acquire(&object_id, PeerId::new(3), AcquireSeqNum::new(1), u64::MAX)
         .unwrap();
-    table.clear(&object_id, |_| {}).unwrap();
+    table.clear(&object_id, clear_owner(9003), |_| {}).unwrap();
     assert_eq!(
         table.finalize_global_release(resolved.slot_ref()),
         Err(SlotTableError::SlotUnavailable)
@@ -1625,7 +1690,7 @@ fn release_rejects_invalid_retained_accounting_without_changing_the_slot() {
                 .begin_put_with_slot(object_id.clone(), put_owner, resolved, 1)
                 .unwrap();
             table
-                .abort_put(&object_id, put_owner, Some(resolved.slot_ref()))
+                .abort_put(&object_id, put_owner, Some(resolved.slot_ref()), |_| {})
                 .unwrap();
             {
                 let mut objects = table.object_shards[table.object_shard_index(&object_id)]
@@ -1715,7 +1780,7 @@ fn global_generation_exhaustion_retires_slot() {
         |_| {},
     )
     .unwrap();
-    table.clear(&object_id, |_| {}).unwrap();
+    table.clear(&object_id, clear_owner(9003), |_| {}).unwrap();
     assert_eq!(
         table.finalize_global_release(resolved.slot_ref()),
         Ok(GlobalReleaseOutcome::Retired {
@@ -2016,15 +2081,19 @@ fn upsert_update_keeps_old_visible_until_atomic_global_swap() {
     assert_eq!(slot_ref, new.slot_ref());
     let Some(CommitAction::UpdateVisibility {
         publish,
-        drain,
+        old_slot_ref,
+        old_authority,
+        old_fence_owner,
         old_release_ready,
     }) = action.lock().unwrap().take()
     else {
         panic!("global update must queue visibility");
     };
     assert!(!old_release_ready);
+    assert_eq!(old_authority, AllocationAuthority::Manager);
+    assert!(old_fence_owner.is_none());
     assert!(publish.is_none());
-    assert_eq!(drain.slot_ref(), old.slot_ref());
+    assert_eq!(old_slot_ref, old.slot_ref());
     assert_eq!(
         table
             .acquire(&object_id, PeerId::new(1), AcquireSeqNum::new(3), u64::MAX)
@@ -2092,14 +2161,16 @@ fn local_update_waits_for_the_exact_old_read_fence() {
         )
     };
     assert!(matches!(commit(), Ok(CommitOutcome::FencePending)));
+    let fence_owner = FenceOwner::new(mutation.peer_id, mutation.session_id, mutation.request_seq);
     assert_eq!(
-        table.acknowledge_update_read_fence(&object_id, mutation, new.slot_ref()),
-        Err(SlotTableError::BaseVersionMismatch)
+        table.acknowledge_read_fence(&object_id, fence_owner, new.slot_ref(), |_| {}),
+        Err(SlotTableError::StaleReference)
     );
     assert!(matches!(commit(), Ok(CommitOutcome::FencePending)));
-    table
-        .acknowledge_update_read_fence(&object_id, mutation, old.slot_ref())
-        .unwrap();
+    assert_eq!(
+        table.acknowledge_read_fence(&object_id, fence_owner, old.slot_ref(), |_| {}),
+        Ok(ReadFenceAck::Update(mutation))
+    );
     assert!(matches!(
         commit(),
         Ok(CommitOutcome::UpdateCommitted { .. })
@@ -2115,9 +2186,11 @@ fn local_update_publishes_new_binding_and_moves_reverse_binding() {
     commit_object(&table, &object_id, owner(1, 222), old, 1);
     let mutation = owner(1, 223);
     install_upsert_generation(&table, &object_id, mutation, new, 2);
-    table
-        .acknowledge_update_read_fence(&object_id, mutation, old.slot_ref())
-        .unwrap();
+    let fence_owner = FenceOwner::new(mutation.peer_id, mutation.session_id, mutation.request_seq);
+    assert_eq!(
+        table.acknowledge_read_fence(&object_id, fence_owner, old.slot_ref(), |_| {}),
+        Ok(ReadFenceAck::Update(mutation))
+    );
 
     let action = Mutex::new(None);
     let CommitOutcome::UpdateCommitted {
@@ -2139,6 +2212,8 @@ fn local_update_publishes_new_binding_and_moves_reverse_binding() {
     assert_eq!(slot_ref, new.slot_ref());
     let Some(CommitAction::UpdateVisibility {
         publish,
+        old_authority,
+        old_fence_owner,
         old_release_ready,
         ..
     }) = action.lock().unwrap().take()
@@ -2146,16 +2221,34 @@ fn local_update_publishes_new_binding_and_moves_reverse_binding() {
         panic!("local update must queue visibility");
     };
     assert!(old_release_ready);
+    assert_eq!(old_authority, AllocationAuthority::NsClient);
+    assert_eq!(old_fence_owner, Some(fence_owner));
     assert_eq!(publish.unwrap().slot_ref(), new.slot_ref());
     assert!(!peer_has_binding(&table, PeerId::new(2), &object_id));
     assert!(peer_has_binding(&table, PeerId::new(3), &object_id));
 
     // The new Local binding needs its own read fence before it can be cleared.
+    let co = clear_owner(224);
+    let mut fence = None;
     assert_eq!(
-        table.clear(&object_id, |_| panic!("Local clear must fence first")),
+        table.clear(&object_id, co, |action| {
+            let ClearAction::InstallFence(f) = action else {
+                panic!("Local clear must fence first: {action:?}");
+            };
+            fence = Some(f);
+        }),
         Ok(ClearOutcome::FenceRequired {
             slot_ref: new.slot_ref(),
         })
+    );
+    assert_eq!(
+        fence,
+        Some(InstallReadFence::new(
+            co,
+            object_id,
+            new.slot_ref(),
+            ReadFenceKind::Remove,
+        ))
     );
 }
 
@@ -2171,16 +2264,27 @@ fn clear_before_update_swap_cancels_new_and_invalidates_old() {
 
     let events = Mutex::new(Vec::new());
     assert!(matches!(
-        table.clear(&object_id, |event| events.lock().unwrap().push(event)),
+        table.clear(&object_id, clear_owner(232), |action| {
+            let ClearAction::Drain {
+                slot_ref,
+                authority: AllocationAuthority::Manager,
+                resolve_owner: None,
+            } = action
+            else {
+                panic!("expected Global Drain, got {action:?}");
+            };
+            events.lock().unwrap().push(slot_ref);
+        }),
         Ok(ClearOutcome::UpdateCancelled {
             slot_ref: Some(new_slot_ref),
             binding: BindingClearOutcome::BindingInvalidated {
                 slot_ref: old_slot_ref,
                 release_ready: true,
+                resolve_fence_owner: None,
             },
         }) if new_slot_ref == new.slot_ref() && old_slot_ref == old.slot_ref()
     ));
-    assert_eq!(events.lock().unwrap()[0].slot_ref(), old.slot_ref());
+    assert_eq!(events.lock().unwrap()[0], old.slot_ref());
     assert!(matches!(
         commit_update_outcome(&table, &object_id, mutation, new, old.slot_ref(), None),
         CommitOutcome::Cancelled {
@@ -2216,7 +2320,9 @@ fn clear_releases_key_ownership_before_writer_acknowledges_cancellation() {
         ResolvedMode::Put
     );
 
-    table.abort_put(&object_id, replacement, None).unwrap();
+    table
+        .abort_put(&object_id, replacement, None, |_| {})
+        .unwrap();
     assert!(matches!(
         table
             .commit_mutation(
@@ -2272,7 +2378,9 @@ fn rejected_update_clear_rolls_back_hidden_cancellation() {
     let old_owner = table.peer_indexes(PeerId::new(2)).unwrap();
     old_owner.detached.store(true, Ordering::Release);
     assert_eq!(
-        table.clear(&object_id, |_| panic!("rejected clear must not invalidate")),
+        table.clear(&object_id, clear_owner(239), |_| panic!(
+            "rejected clear must not invalidate"
+        )),
         Err(SlotTableError::PeerDetached)
     );
 
@@ -2296,30 +2404,49 @@ fn clear_takes_over_an_updates_old_local_fence() {
     let new = global_slot(3, 236);
     commit_object(&table, &object_id, owner(1, 235), old, 1);
     let mutation = owner(1, 236);
+    let update_owner = FenceOwner::new(mutation.peer_id, mutation.session_id, mutation.request_seq);
     let admission = install_upsert_generation(&table, &object_id, mutation, new, 2);
     assert!(admission.fence_required);
 
+    // Clear takes over the in-flight Update fence rather than installing a second one.
+    let mut clear_action = None;
     assert!(matches!(
-        table.clear(&object_id, |_| {}).unwrap(),
+        table
+            .clear(&object_id, clear_owner(237), |a| clear_action = Some(a))
+            .unwrap(),
         ClearOutcome::UpdateCancelled {
             slot_ref: Some(new_slot_ref),
-            binding: BindingClearOutcome::FenceRequired {
+            binding: BindingClearOutcome::FenceTakenOver {
                 slot_ref: old_slot_ref,
+                fence_owner,
             },
-        } if new_slot_ref == new.slot_ref() && old_slot_ref == old.slot_ref()
+        } if new_slot_ref == new.slot_ref()
+            && old_slot_ref == old.slot_ref()
+            && fence_owner == update_owner
     ));
     assert_eq!(
-        table.acknowledge_update_read_fence(&object_id, mutation, old.slot_ref()),
-        Err(SlotTableError::PutNotFound)
+        clear_action,
+        Some(ClearAction::TakeOverFence {
+            slot_ref: old.slot_ref(),
+        })
+    );
+    // The ack removes the binding; the taken-over Update fence still holds
+    // the owner's entry, so the drain must resolve it with RemoveOld.
+    let mut action = None;
+    assert_eq!(
+        table.acknowledge_read_fence(&object_id, update_owner, old.slot_ref(), |a| {
+            action = Some(a)
+        }),
+        Ok(ReadFenceAck::Cleared {
+            release_ready: true
+        })
     );
     assert_eq!(
-        table
-            .remove_fenced_binding(&object_id, old.slot_ref(), |_| {})
-            .unwrap(),
-        ClearOutcome::BindingInvalidated {
+        action,
+        Some(ReadFenceAction::Drain {
             slot_ref: old.slot_ref(),
-            release_ready: true,
-        }
+            resolve_owner: Some(update_owner),
+        })
     );
     assert!(matches!(
         commit_update_outcome(&table, &object_id, mutation, new, old.slot_ref(), None),
@@ -2346,7 +2473,7 @@ fn slotless_update_clear_releases_charge_and_key_ownership() {
     assert_eq!(object_state(&table, &object_id), (true, true, Some(2)));
 
     assert!(matches!(
-        table.clear(&object_id, |_| {}).unwrap(),
+        table.clear(&object_id, clear_owner(241), |_| {}).unwrap(),
         ClearOutcome::UpdateCancelled {
             slot_ref: None,
             binding: BindingClearOutcome::BindingInvalidated { .. },
@@ -2358,7 +2485,9 @@ fn slotless_update_clear_releases_charge_and_key_ownership() {
         .begin_upsert(object_id.clone(), replacement, 2, |_| {})
         .unwrap();
     assert_eq!(admission.resolved_mode, ResolvedMode::Put);
-    table.abort_put(&object_id, replacement, None).unwrap();
+    table
+        .abort_put(&object_id, replacement, None, |_| {})
+        .unwrap();
     table.finalize_global_release(old.slot_ref()).unwrap();
     assert_eq!(object_state(&table, &object_id), (false, false, None));
 }
@@ -2391,16 +2520,20 @@ fn clear_after_update_swap_targets_the_new_binding() {
     ));
     assert_eq!(object_state(&table, &object_id), (true, false, Some(2)));
     assert_eq!(
-        table.abort_put(&object_id, mutation, None),
+        table.abort_put(&object_id, mutation, None, |_| {}),
         Err(SlotTableError::PutNotFound)
     );
     assert_eq!(
         table
-            .clear(&object_id, |_| order.lock().unwrap().push("clear"))
+            .clear(&object_id, clear_owner(250), |_| order
+                .lock()
+                .unwrap()
+                .push("clear"))
             .unwrap(),
         ClearOutcome::BindingInvalidated {
             slot_ref: new.slot_ref(),
             release_ready: true,
+            resolve_fence_owner: None,
         }
     );
     assert_eq!(order.lock().unwrap().as_slice(), &["visibility", "clear"]);
@@ -2427,20 +2560,48 @@ fn update_base_mismatch_retires_new_without_touching_old() {
         commit_object(&table, &object_id, owner(1, 260), old, 7);
         let mutation = owner(1, 261);
         install_upsert_generation(&table, &object_id, mutation, new, 9);
+        let fence_owner =
+            FenceOwner::new(mutation.peer_id, mutation.session_id, mutation.request_seq);
+        if local_base {
+            assert_eq!(
+                table.acknowledge_read_fence(&object_id, fence_owner, old.slot_ref(), |_| {}),
+                Ok(ReadFenceAck::Update(mutation))
+            );
+        }
 
-        // A Local base hands its read fence back for the caller to resolve.
-        let expected_resolution = local_base.then(|| UpdateFenceResolution {
-            object_id: object_id.clone(),
-            slot_ref: old.slot_ref(),
-        });
+        // An installed Local fence emits RestoreOld under the shard lock on mismatch.
         let wrong_base = global_slot(2, 999).slot_ref();
-        assert!(matches!(
-            commit_update_outcome(&table, &object_id, mutation, new, wrong_base, None),
+        let mut restored = None;
+        let outcome = table
+            .commit_mutation(
+                &object_id,
+                mutation,
+                new.slot_ref(),
+                Some(wrong_base),
+                None,
+                |action| {
+                    let CommitAction::RestoreOldFence(request) = action else {
+                        panic!("mismatch may only emit RestoreOldFence");
+                    };
+                    restored = Some(request);
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
             CommitOutcome::BaseVersionMismatch {
-                releasable_slot,
-                resolve_old_fence,
-            } if releasable_slot == new.slot_ref() && resolve_old_fence == expected_resolution
-        ));
+                releasable_slot: new.slot_ref(),
+            }
+        );
+        let expected_restore = local_base.then(|| {
+            ResolveReadFence::new(
+                fence_owner,
+                object_id.clone(),
+                old.slot_ref(),
+                FenceResolution::RestoreOld,
+            )
+        });
+        assert_eq!(restored, expected_restore);
         assert_eq!(table.size_query(&object_id), Ok(7));
         assert_eq!(
             slot_state(&table, old),
@@ -2463,6 +2624,7 @@ fn local_update_abort_resolves_only_after_fence_install_is_queued() {
     let hidden = global_slot(3, 269);
     commit_object(&table, &object_id, owner(1, 268), old, 1);
     let mutation = owner(1, 269);
+    let update_owner = FenceOwner::new(mutation.peer_id, mutation.session_id, mutation.request_seq);
     let order = Mutex::new(Vec::new());
     table
         .begin_upsert(object_id.clone(), mutation, 2, |_| {
@@ -2473,17 +2635,40 @@ fn local_update_abort_resolves_only_after_fence_install_is_queued() {
         .install_writing_slot(&object_id, mutation, hidden)
         .unwrap();
 
-    let ClearOutcome::UpdateAborted {
-        resolve_old_fence: Some(resolution),
-        ..
-    } = table
-        .abort_put(&object_id, mutation, Some(hidden.slot_ref()))
-        .unwrap()
-    else {
-        panic!("Local Update abort must return its queued fence");
-    };
-    assert_eq!(resolution.slot_ref, old.slot_ref());
-    order.lock().unwrap().push("resolve");
+    // Aborting while InstallReadFence is still in flight defers RestoreOld until ReadFenceInstalled.
+    assert_eq!(
+        table
+            .abort_put(&object_id, mutation, Some(hidden.slot_ref()), |_| {
+                panic!("in-flight fence must not emit RestoreOld before ReadFenceInstalled");
+            })
+            .unwrap(),
+        ClearOutcome::UpdateAborted {
+            slot_ref: Some(hidden.slot_ref()),
+            release_ready: true,
+        }
+    );
+    let mut restored = None;
+    assert_eq!(
+        table
+            .acknowledge_read_fence(&object_id, update_owner, old.slot_ref(), |action| {
+                let ReadFenceAction::Restore(request) = action else {
+                    panic!("expected RestoreOld, got {action:?}");
+                };
+                order.lock().unwrap().push("resolve");
+                restored = Some(request);
+            },)
+            .unwrap(),
+        ReadFenceAck::Restored
+    );
+    assert_eq!(
+        restored,
+        Some(ResolveReadFence::new(
+            update_owner,
+            object_id,
+            old.slot_ref(),
+            FenceResolution::RestoreOld,
+        ))
+    );
     assert_eq!(order.lock().unwrap().as_slice(), &["install", "resolve"]);
 }
 
@@ -2505,20 +2690,35 @@ fn update_abort_retires_only_the_hidden_generation() {
         commit_object(&table, &object_id, owner(1, 270), old, 5);
         let mutation = owner(1, 271);
         install_upsert_generation(&table, &object_id, mutation, new, 6);
+        let fence_owner =
+            FenceOwner::new(mutation.peer_id, mutation.session_id, mutation.request_seq);
+        if local_base {
+            assert_eq!(
+                table.acknowledge_read_fence(&object_id, fence_owner, old.slot_ref(), |_| {}),
+                Ok(ReadFenceAck::Update(mutation))
+            );
+        }
 
-        // A Local base hands its read fence back for the caller to resolve.
-        let resolve_old_fence = local_base.then(|| UpdateFenceResolution {
-            object_id: object_id.clone(),
-            slot_ref: old.slot_ref(),
-        });
+        // An installed Local base emits RestoreOld under the shard lock on abort.
+        let mut restored = None;
         assert_eq!(
-            table.abort_put(&object_id, mutation, Some(new.slot_ref())),
+            table.abort_put(&object_id, mutation, Some(new.slot_ref()), |req| {
+                restored = Some(req);
+            }),
             Ok(ClearOutcome::UpdateAborted {
                 slot_ref: Some(new.slot_ref()),
                 release_ready: true,
-                resolve_old_fence,
             })
         );
+        let expected_restore = local_base.then(|| {
+            ResolveReadFence::new(
+                fence_owner,
+                object_id.clone(),
+                old.slot_ref(),
+                FenceResolution::RestoreOld,
+            )
+        });
+        assert_eq!(restored, expected_restore);
         assert_eq!(table.size_query(&object_id), Ok(5));
         table.finalize_global_release(new.slot_ref()).unwrap();
         assert_eq!(object_state(&table, &object_id), (true, false, Some(1)));
@@ -2616,7 +2816,7 @@ fn write_failed_revalidates_a_snapshot_after_slot_reuse() {
     assert_eq!(snapshot_object, old_object);
 
     table
-        .abort_unfenced_put(&old_object, mutation, Some(destination.slot_ref()))
+        .abort_put(&old_object, mutation, Some(destination.slot_ref()), |_| {})
         .unwrap();
     let GlobalReleaseOutcome::Released {
         next_generation, ..
@@ -2709,7 +2909,7 @@ fn failed_write_waits_for_abort_then_retires_without_reusing_the_slot() {
         Err(SlotTableError::SlotUnavailable)
     ));
     table
-        .abort_unfenced_put(&object_id, mutation, Some(destination.slot_ref()))
+        .abort_put(&object_id, mutation, Some(destination.slot_ref()), |_| {})
         .unwrap();
     assert_eq!(
         table.finalize_global_release(destination.slot_ref()),
@@ -2748,7 +2948,7 @@ fn write_failed_accepts_cleared_writer_without_touching_new_mutation() {
     let old = global_slot(2, 305);
     let old_mutation = owner(1, 1);
     install_upsert_generation(&table, &object_id, old_mutation, old, 1);
-    table.clear(&object_id, |_| {}).unwrap();
+    table.clear(&object_id, clear_owner(9003), |_| {}).unwrap();
     let new = global_slot(3, 306);
     install_upsert_generation(&table, &object_id, owner(3, 2), new, 2);
 
@@ -2762,7 +2962,7 @@ fn write_failed_accepts_cleared_writer_without_touching_new_mutation() {
         )
         .unwrap();
     table
-        .abort_unfenced_put(&object_id, old_mutation, Some(old.slot_ref()))
+        .abort_put(&object_id, old_mutation, Some(old.slot_ref()), |_| {})
         .unwrap();
     assert_eq!(
         table.finalize_global_release(old.slot_ref()),
@@ -2808,7 +3008,7 @@ fn failed_upsert_keeps_old_value_visible_after_abort() {
     ));
     assert_eq!(table.size_query(&object_id), Ok(5));
     table
-        .abort_unfenced_put(&object_id, mutation, Some(hidden.slot_ref()))
+        .abort_put(&object_id, mutation, Some(hidden.slot_ref()), |_| {})
         .unwrap();
     assert_eq!(
         table.finalize_global_release(hidden.slot_ref()),
@@ -2842,7 +3042,7 @@ fn quarantine_failure_still_prevents_later_release() {
         Err(SlotTableError::QuarantineFailed)
     );
     table
-        .abort_unfenced_put(&object_id, mutation, Some(destination.slot_ref()))
+        .abort_put(&object_id, mutation, Some(destination.slot_ref()), |_| {})
         .unwrap();
     assert_eq!(
         table.finalize_global_release(destination.slot_ref()),
@@ -2876,7 +3076,7 @@ fn rejected_clear_does_not_restore_a_quarantined_writer() {
         .detached
         .store(true, Ordering::Release);
     assert_eq!(
-        table.clear(&object_id, |_| panic!(
+        table.clear(&object_id, clear_owner(301), |_| panic!(
             "a rejected clear must not invalidate"
         )),
         Err(SlotTableError::PeerDetached)
@@ -2899,7 +3099,7 @@ fn write_failed_racing_clear_keeps_writer_until_cancellation_acknowledgement() {
     std::thread::scope(|scope| {
         let clear = scope.spawn(|| {
             barrier.wait();
-            table.clear(&object_id, |_| {}).unwrap();
+            table.clear(&object_id, clear_owner(9003), |_| {}).unwrap();
         });
         barrier.wait();
         table
@@ -2999,7 +3199,7 @@ fn update_admission_respects_retained_generation_limit() {
     let current = global_slot(2, 291);
     commit_object(&table, &object_id, owner(1, 290), draining, 1);
     assert!(matches!(
-        table.clear(&object_id, |_| {}).unwrap(),
+        table.clear(&object_id, clear_owner(302), |_| {}).unwrap(),
         ClearOutcome::BindingInvalidated { .. }
     ));
     commit_object(&table, &object_id, owner(1, 291), current, 2);
@@ -3069,4 +3269,205 @@ fn update_swap_error_precedence_is_old_then_new() {
         slot_state(&table, new),
         (ManagerSlotState::Writing, 1, Some(object_id))
     );
+}
+
+#[test]
+fn clear_takes_over_installed_update_fence_and_invalidates_immediately() {
+    let table = table();
+    let object_id = object(b"clear-takeover-installed");
+    let old = slot(2, 400);
+    let new = global_slot(3, 401);
+    commit_object(&table, &object_id, owner(1, 400), old, 1);
+    let mutation = owner(1, 401);
+    let update_owner = FenceOwner::new(mutation.peer_id, mutation.session_id, mutation.request_seq);
+    install_upsert_generation(&table, &object_id, mutation, new, 2);
+    assert_eq!(
+        table.acknowledge_read_fence(&object_id, update_owner, old.slot_ref(), |_| {}),
+        Ok(ReadFenceAck::Update(mutation))
+    );
+
+    let mut observed = None;
+    let outcome = table
+        .clear(&object_id, clear_owner(402), |action| {
+            observed = Some(action);
+        })
+        .unwrap();
+    assert_eq!(
+        outcome,
+        ClearOutcome::UpdateCancelled {
+            slot_ref: Some(new.slot_ref()),
+            binding: BindingClearOutcome::BindingInvalidated {
+                slot_ref: old.slot_ref(),
+                release_ready: true,
+                resolve_fence_owner: Some(update_owner),
+            },
+        }
+    );
+    assert_eq!(
+        observed,
+        Some(ClearAction::Drain {
+            slot_ref: old.slot_ref(),
+            authority: AllocationAuthority::NsClient,
+            resolve_owner: Some(update_owner),
+        })
+    );
+    table.authorize_local_release(old.slot_ref()).unwrap();
+}
+
+#[test]
+fn abort_and_fence_failure_clear_fence_so_next_operation_orders_cleanly() {
+    let table = table();
+    let object_id = object(b"fence-restore-and-fail");
+    let old = slot(2, 410);
+    let hidden = global_slot(3, 411);
+    commit_object(&table, &object_id, owner(1, 410), old, 1);
+
+    // 1. Update installs fence, then aborts -> RestoreOld is emitted under the
+    //    shard lock before any subsequent InstallReadFence can be queued.
+    let events = Mutex::new(Vec::new());
+    let m1 = owner(1, 411);
+    let o1 = FenceOwner::new(m1.peer_id, m1.session_id, m1.request_seq);
+    table
+        .begin_upsert(object_id.clone(), m1, 2, |f| {
+            events.lock().unwrap().push(("install", f.fence_owner()));
+        })
+        .unwrap();
+    table.install_writing_slot(&object_id, m1, hidden).unwrap();
+    assert_eq!(
+        table.acknowledge_read_fence(&object_id, o1, old.slot_ref(), |_| {}),
+        Ok(ReadFenceAck::Update(m1))
+    );
+    // Installed fences reject a contradictory `fail_read_fence` call.
+    assert_eq!(
+        table.fail_read_fence(&object_id, o1, old.slot_ref(), || {
+            panic!("installed Update fence must not invoke on_clear_failed");
+        }),
+        Err(SlotTableError::FenceNotHeld)
+    );
+    assert_eq!(
+        table
+            .abort_put(&object_id, m1, Some(hidden.slot_ref()), |req| {
+                assert!(
+                    table.object_shards[table.object_shard_index(&object_id)]
+                        .try_lock()
+                        .is_err(),
+                    "RestoreOld must run while holding the object-shard lock"
+                );
+                assert_eq!(req.resolution(), FenceResolution::RestoreOld);
+                events.lock().unwrap().push(("restore", req.fence_owner()));
+            })
+            .unwrap(),
+        ClearOutcome::UpdateAborted {
+            slot_ref: Some(hidden.slot_ref()),
+            release_ready: true,
+        }
+    );
+    table.finalize_global_release(hidden.slot_ref()).unwrap();
+
+    // 2. A subsequent Update immediately claims a fresh fence behind RestoreOld;
+    //    if it aborts while Installing and InstallReadFence fails, `fail_read_fence`
+    //    reports `AbortedUpdate` rather than a live Update failure.
+    let m2 = owner(1, 414);
+    let o2 = FenceOwner::new(m2.peer_id, m2.session_id, m2.request_seq);
+    table
+        .begin_upsert(object_id.clone(), m2, 2, |f| {
+            events.lock().unwrap().push(("install", f.fence_owner()));
+        })
+        .unwrap();
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        &[("install", o1), ("restore", o1), ("install", o2)]
+    );
+    assert_eq!(
+        table.abort_put(&object_id, m2, None, |_| {}).unwrap(),
+        ClearOutcome::UpdateAborted {
+            slot_ref: None,
+            release_ready: false,
+        }
+    );
+    assert_eq!(
+        table.fail_read_fence(&object_id, o2, old.slot_ref(), || {
+            panic!("Update fence failure must not invoke on_clear_failed");
+        }),
+        Ok(FailedReadFence::AbortedUpdate)
+    );
+
+    // 3. A live Update whose InstallReadFence fails reports `LiveUpdate(m3)`.
+    let m3 = owner(1, 415);
+    let o3 = FenceOwner::new(m3.peer_id, m3.session_id, m3.request_seq);
+    table
+        .begin_upsert(object_id.clone(), m3, 2, |_| {})
+        .unwrap();
+    assert_eq!(
+        table.fail_read_fence(&object_id, o3, old.slot_ref(), || {
+            panic!("Update fence failure must not invoke on_clear_failed");
+        }),
+        Ok(FailedReadFence::LiveUpdate(m3))
+    );
+    assert_eq!(
+        table.abort_put(&object_id, m3, None, |_| {}).unwrap(),
+        ClearOutcome::UpdateAborted {
+            slot_ref: None,
+            release_ready: false,
+        }
+    );
+
+    // 4. Clear fence failure runs `on_clear_failed` under lock and resets the
+    //    binding so a subsequent Clear can fence again.
+    let c1 = clear_owner(416);
+    assert_eq!(
+        table.clear(&object_id, c1, |_| {}),
+        Ok(ClearOutcome::FenceRequired {
+            slot_ref: old.slot_ref(),
+        })
+    );
+    let mut clear_failed_called = false;
+    assert_eq!(
+        table.fail_read_fence(&object_id, c1, old.slot_ref(), || {
+            clear_failed_called = true;
+        }),
+        Ok(FailedReadFence::Clear)
+    );
+    assert!(clear_failed_called);
+    let c2 = clear_owner(417);
+    assert_eq!(
+        table.clear(&object_id, c2, |_| {}),
+        Ok(ClearOutcome::FenceRequired {
+            slot_ref: old.slot_ref(),
+        })
+    );
+}
+
+#[test]
+fn clear_ack_from_a_detached_owner_fails_the_clear_and_frees_the_key() {
+    let table = table();
+    let object_id = object(b"clear-ack-detached-owner");
+    let local = slot(2, 430);
+    commit_object(&table, &object_id, owner(2, 430), local, 1);
+    let co = clear_owner(431);
+    assert!(matches!(
+        table.clear(&object_id, co, |_| {}),
+        Ok(ClearOutcome::FenceRequired { .. })
+    ));
+
+    // The owner acknowledges its fence, but has been detached meanwhile, so
+    // the binding cannot be removed and the Clear must be answered with an error.
+    table
+        .peer_indexes(PeerId::new(2))
+        .unwrap()
+        .detached
+        .store(true, Ordering::Release);
+    let mut action = None;
+    assert_eq!(
+        table.acknowledge_read_fence(&object_id, co, local.slot_ref(), |a| action = Some(a)),
+        Ok(ReadFenceAck::ClearFailed(SlotTableError::PeerDetached))
+    );
+    assert_eq!(action, Some(ReadFenceAction::FailClear));
+
+    // The binding is unchanged and no longer fenced, so a later Clear can try again.
+    assert_eq!(object_state(&table, &object_id), (true, false, Some(1)));
+    assert!(matches!(
+        table.clear(&object_id, clear_owner(432), |_| {}),
+        Ok(ClearOutcome::FenceRequired { .. })
+    ));
 }

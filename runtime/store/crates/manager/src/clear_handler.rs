@@ -18,7 +18,7 @@ use std::sync::Mutex;
 
 use nixl_store_types::internal::{
     AllocationAuthority, ClearResponse, ClearRpcError, FenceOwner, FenceResolution,
-    InstallReadFence, ObjectId, ReadFenceKind, ResolveReadFence, SlotRef,
+    InstallReadFence, ObjectId, PeerId, ResolveReadFence, SlotRef,
 };
 use tracing::{trace, warn};
 
@@ -31,27 +31,6 @@ pub(crate) struct ReadyRelease {
     pub(crate) authority: AllocationAuthority,
 }
 
-/// Opaque token for one synchronous `SlotTable::clear` call.
-#[must_use = "a started clear must be finished"]
-#[derive(Debug)]
-pub(crate) struct ClearAttempt {
-    object_id: ObjectId,
-    requester: RequestContext,
-}
-
-/// What the synchronous SlotTable clear call decided.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ClearDisposition {
-    /// SlotTable cancelled an unpublished reservation.
-    ReservationCancelled,
-    /// SlotTable removed a published binding and invoked the drain callback.
-    BindingInvalidated,
-    /// A Local binding remains until its owner installs a read fence.
-    FenceRequired { slot_ref: SlotRef },
-    /// SlotTable rejected the operation; ManagerService owns the error reply.
-    Aborted,
-}
-
 /// Authority and Local-fence handling for a slot entering `DRAINING`.
 ///
 /// Only `RemoveOld` and `ReplaceWith` are representable; `RestoreOld` is never
@@ -60,11 +39,21 @@ pub(crate) enum ClearDisposition {
 pub(crate) enum DrainKind {
     /// Global slot: Manager owns release directly, no Local read fence.
     Global,
-    /// Local slot drained by a fenced Clear registered in `ClearHandler`.
-    LocalFencedClear,
-    /// Local slot drained without a waiting Clear requester (for example, an
-    /// Update to Global or another peer): removes the owner's fenced binding.
-    LocalRemove { owner: FenceOwner },
+    /// Local slot whose owner already removed its entry via a Clear
+    /// `InstallReadFence(Remove)`: answers the registered Clear requester with
+    /// `Completed` and emits no `ResolveReadFence`.
+    LocalAlreadyRemoved,
+    /// Local slot whose owner still holds a `Hold` fence that must be removed
+    /// via `ResolveReadFence(RemoveOld)`.
+    ///
+    /// Covers both requesterless drains (Update to Global or another peer) and
+    /// Clear taking over an Update's `Hold` fence (requester either registered
+    /// in `state.fencing` for an Installing takeover, or passed directly in
+    /// `takeover_requester` for a synchronous Installed takeover).
+    LocalRemove {
+        owner: FenceOwner,
+        takeover_requester: Option<RequestContext>,
+    },
     /// Local slot drained by a same-peer Local Update: replaces the owner's
     /// fenced binding with `new_slot`.
     LocalReplace {
@@ -78,7 +67,7 @@ impl DrainKind {
     const fn authority(self) -> AllocationAuthority {
         match self {
             Self::Global => AllocationAuthority::Manager,
-            Self::LocalFencedClear | Self::LocalRemove { .. } | Self::LocalReplace { .. } => {
+            Self::LocalAlreadyRemoved | Self::LocalRemove { .. } | Self::LocalReplace { .. } => {
                 AllocationAuthority::NsClient
             }
         }
@@ -109,6 +98,10 @@ impl DrainingWorkflow {
 struct ClearState {
     /// Requesters waiting for their Local binding to enter `DRAINING`.
     fencing: HashMap<SlotRef, RequestContext>,
+    /// Active `ResolveReadFence` owners mapped to their draining slot so
+    /// `ReadFenceResolved` can verify the host peer before answering the
+    /// waiting requester.
+    resolving: HashMap<FenceOwner, SlotRef>,
     workflows: HashMap<SlotRef, DrainingWorkflow>,
     /// Slots whose last reader completed before their workflow was installed.
     /// A stored generation-fenced reference must be consumed by the matching
@@ -125,47 +118,28 @@ pub(crate) struct ClearHandler {
 }
 
 impl ClearHandler {
-    /// Captures the requester for one synchronous `SlotTable::clear` call.
-    pub(crate) fn start_clear(
+    /// Records the Clear requester waiting for a Local binding's read fence to
+    /// install, and emits `install` when Clear claimed a fresh fence. Called
+    /// inside `SlotTable::clear`'s object-shard lock so a concurrent
+    /// `ReadFenceInstalled` cannot race ahead of `state.fencing`.
+    pub(crate) fn begin_fence(
         &self,
-        object_id: ObjectId,
+        slot_ref: SlotRef,
         requester: RequestContext,
-    ) -> ClearAttempt {
-        ClearAttempt {
-            object_id,
-            requester,
-        }
-    }
-
-    /// Records what `SlotTable::clear` decided, admits a fenced requester when
-    /// needed, and emits the ready answer or fence install.
-    pub(crate) fn finish_clear(
-        &self,
-        attempt: ClearAttempt,
-        disposition: ClearDisposition,
+        install: Option<InstallReadFence>,
         emit: &mut dyn FnMut(ManagerOutbound),
     ) {
-        match disposition {
-            ClearDisposition::ReservationCancelled | ClearDisposition::BindingInvalidated => {
-                emit(Self::answer(attempt.requester, ClearResponse::Completed));
-            }
-            ClearDisposition::Aborted => {}
-            ClearDisposition::FenceRequired { slot_ref } => {
-                let mut state = self.state.lock().unwrap();
-                debug_assert!(!state.workflows.contains_key(&slot_ref));
-                let previous = state.fencing.insert(slot_ref, attempt.requester);
-                debug_assert!(previous.is_none(), "a slot has one fenced clear");
-                emit(Self::install_fence(
-                    attempt.requester.into(),
-                    attempt.object_id,
-                    slot_ref,
-                ));
-            }
+        let mut state = self.state.lock().unwrap();
+        debug_assert!(!state.workflows.contains_key(&slot_ref));
+        let previous = state.fencing.insert(slot_ref, requester);
+        debug_assert!(previous.is_none(), "a slot has one fenced clear");
+        if let Some(fence) = install {
+            emit(ManagerOutbound::InstallReadFence(fence));
         }
     }
 
     /// Installs the workflow for removal of one published `READABLE` binding,
-    /// emitting any invalidation/resolve message while holding the lock so a
+    /// emitting any answer or resolve message while holding the lock so a
     /// concurrent reader drain cannot emit release ahead of it.
     pub(crate) fn begin_drain(
         &self,
@@ -180,49 +154,34 @@ impl ClearHandler {
         }
 
         let authority = event.kind.authority();
-        let (message, waiting_requester) = match event.kind {
+        let (message, waiting_requester, resolving_owner) = match event.kind {
             DrainKind::Global => {
                 let unexpected = state.fencing.remove(&event.slot_ref);
                 debug_assert!(unexpected.is_none(), "global drain has no fenced clear");
-                (None, None)
+                (None, None, None)
             }
-            DrainKind::LocalFencedClear => match state.fencing.remove(&event.slot_ref) {
-                Some(requester) if requester.peer_id() == event.slot_ref.slot_id().peer_id() => (
-                    Some(Self::answer(
-                        requester,
-                        ClearResponse::InvalidateLocally {
-                            object_id: event.object_id.clone(),
-                            slot_ref: event.slot_ref,
-                        },
-                    )),
-                    None,
-                ),
+            DrainKind::LocalAlreadyRemoved => match state.fencing.remove(&event.slot_ref) {
+                // The owner removed its entry when it installed the Clear
+                // fence, so the Clear is complete once the binding is gone.
                 Some(requester) => (
-                    Some(Self::resolve_fence(
-                        requester.into(),
-                        event.object_id.clone(),
-                        event.slot_ref,
-                        FenceResolution::RemoveOld,
-                    )),
-                    Some(requester),
+                    Some(Self::answer(requester, ClearResponse::Completed)),
+                    None,
+                    None,
                 ),
                 None => {
                     warn!(
                         slot_ref = ?event.slot_ref,
-                        "local fenced clear drain without registered requester; ignored"
+                        "local clear drain without registered requester; ignored"
                     );
-                    debug_assert!(
-                        false,
-                        "local fenced clear drain without registered requester"
-                    );
+                    debug_assert!(false, "local clear drain without registered requester");
                     return None;
                 }
             },
-            DrainKind::LocalRemove { owner } => {
-                debug_assert!(
-                    !state.fencing.contains_key(&event.slot_ref),
-                    "requesterless drain should not have a fenced clear"
-                );
+            DrainKind::LocalRemove {
+                owner,
+                takeover_requester,
+            } => {
+                let requester = state.fencing.remove(&event.slot_ref).or(takeover_requester);
                 (
                     Some(Self::resolve_fence(
                         owner,
@@ -230,13 +189,14 @@ impl ClearHandler {
                         event.slot_ref,
                         FenceResolution::RemoveOld,
                     )),
-                    None,
+                    requester,
+                    requester.map(|_| owner),
                 )
             }
             DrainKind::LocalReplace { owner, new_slot } => {
                 debug_assert!(
                     !state.fencing.contains_key(&event.slot_ref),
-                    "requesterless drain should not have a fenced clear"
+                    "same-peer replace drain should not have a fenced clear"
                 );
                 (
                     Some(Self::resolve_fence(
@@ -246,6 +206,7 @@ impl ClearHandler {
                         FenceResolution::ReplaceWith(new_slot),
                     )),
                     None,
+                    None,
                 )
             }
         };
@@ -253,6 +214,10 @@ impl ClearHandler {
         let release_authorized = state.early_releasable.remove(&event.slot_ref);
         if let Some(message) = message {
             emit(message);
+        }
+        if let Some(fence_owner) = resolving_owner {
+            let previous = state.resolving.insert(fence_owner, event.slot_ref);
+            debug_assert!(previous.is_none(), "a fence owner resolves one clear");
         }
         state.workflows.insert(
             event.slot_ref,
@@ -290,10 +255,29 @@ impl ClearHandler {
         Self::manager_references_drained_locked(&mut state, slot_ref)
     }
 
-    /// Answers a remote requester after its owner resolves the read fence.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn fence_resolved(&self, slot_ref: SlotRef, emit: &mut dyn FnMut(ManagerOutbound)) {
+    /// Answers a waiting Clear requester after the slot owner resolves the read
+    /// fence identified by `fence_owner`. Ignores acknowledgements from another
+    /// peer without disturbing the pending Clear.
+    pub(crate) fn fence_resolved(
+        &self,
+        from_peer: PeerId,
+        fence_owner: FenceOwner,
+        emit: &mut dyn FnMut(ManagerOutbound),
+    ) {
         let mut state = self.state.lock().unwrap();
+        let Some(&slot_ref) = state.resolving.get(&fence_owner) else {
+            return;
+        };
+        if slot_ref.slot_id().peer_id() != from_peer {
+            warn!(
+                ?from_peer,
+                expected_peer = ?slot_ref.slot_id().peer_id(),
+                ?fence_owner,
+                "mismatched ReadFenceResolved peer; ignored"
+            );
+            return;
+        }
+        state.resolving.remove(&fence_owner);
         let Some(workflow) = state.workflows.get_mut(&slot_ref) else {
             return;
         };
@@ -306,7 +290,6 @@ impl ClearHandler {
 
     /// Cancels a fence that cannot proceed and answers its requester with the
     /// service-chosen error. The binding was never removed, so nothing drains.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn fence_failed(
         &self,
         slot_ref: SlotRef,
@@ -352,15 +335,7 @@ impl ClearHandler {
         ManagerOutbound::ClearResponse { context, response }
     }
 
-    fn install_fence(owner: FenceOwner, object_id: ObjectId, slot_ref: SlotRef) -> ManagerOutbound {
-        ManagerOutbound::InstallReadFence(InstallReadFence::new(
-            owner,
-            object_id,
-            slot_ref,
-            ReadFenceKind::Hold,
-        ))
-    }
-
+    /// Builds the resolve request for the fence on `slot_ref`, sent to its owner.
     fn resolve_fence(
         owner: FenceOwner,
         object_id: ObjectId,

@@ -502,22 +502,6 @@ pub enum StableMetadataQueryResponse {
     Rejected { error: StableMetadataQueryRpcError },
 }
 
-/// Manager to slot owner: drop the owner's local index entry for the key if
-/// it still names `slot_ref`. The proto has no message for it yet.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DrainWithInvalidate {
-    object_id: ObjectId,
-    slot_ref: SlotRef,
-}
-
-/// Slot owner to Manager: acknowledges a [`DrainWithInvalidate`]. The proto
-/// has no message for it yet.
-#[derive(Clone, Debug)]
-pub struct InvalidateProcessed {
-    object_id: ObjectId,
-    slot_ref: SlotRef,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReleaseAuthorization {
     slot_ref: SlotRef,
@@ -1236,23 +1220,6 @@ impl LocalPublish {
 
     pub const fn value_length(&self) -> u64 {
         self.value_length
-    }
-}
-
-impl DrainWithInvalidate {
-    pub const fn new(object_id: ObjectId, slot_ref: SlotRef) -> Self {
-        Self {
-            object_id,
-            slot_ref,
-        }
-    }
-
-    pub const fn object_id(&self) -> &ObjectId {
-        &self.object_id
-    }
-
-    pub const fn slot_ref(&self) -> SlotRef {
-        self.slot_ref
     }
 }
 

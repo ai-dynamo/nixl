@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, OnceLock};
 
 use nixl_store_types::api::{IdentifierLimits, Key, Namespace};
 use nixl_store_types::internal::{
-    FenceOwner, FenceResolution, PeerId, PoolEpoch, RequestSeq, ResolveReadFence, RpcSessionId,
-    SlotGeneration, SlotId, SlotIndex,
+    FenceOwner, FenceResolution, PeerId, PoolEpoch, ReadFenceKind, RequestSeq, ResolveReadFence,
+    RpcSessionId, SlotGeneration, SlotId, SlotIndex,
 };
 
 use super::*;
@@ -39,13 +39,14 @@ fn requester(peer_id: PeerId) -> RequestContext {
     )
 }
 
-fn start(handler: &ClearHandler, peer_id: PeerId) -> ClearAttempt {
-    handler.start_clear(object(), requester(peer_id))
+fn object_ref() -> &'static ObjectId {
+    static OBJECT: OnceLock<ObjectId> = OnceLock::new();
+    OBJECT.get_or_init(object)
 }
 
-fn drain(object_id: &ObjectId, slot_ref: SlotRef, kind: DrainKind) -> DrainStarted<'_> {
+fn drain(slot_ref: SlotRef, kind: DrainKind) -> DrainStarted<'static> {
     DrainStarted {
-        object_id,
+        object_id: object_ref(),
         slot_ref,
         kind,
     }
@@ -66,15 +67,20 @@ fn release(slot_ref: SlotRef, authority: AllocationAuthority) -> ReadyRelease {
 }
 
 /// The fence a clear by `peer_id` installs: its owner is that clear request.
-fn install(peer_id: PeerId, slot_ref: SlotRef) -> ManagerOutbound {
-    ManagerOutbound::InstallReadFence(InstallReadFence::new(
+fn install_request(peer_id: PeerId, slot_ref: SlotRef) -> InstallReadFence {
+    InstallReadFence::new(
         requester(peer_id).into(),
         object(),
         slot_ref,
-        ReadFenceKind::Hold,
-    ))
+        ReadFenceKind::Remove,
+    )
 }
 
+fn install(peer_id: PeerId, slot_ref: SlotRef) -> ManagerOutbound {
+    ManagerOutbound::InstallReadFence(install_request(peer_id, slot_ref))
+}
+
+/// The resolve for the fence a clear by `peer_id` installed on `slot_ref`.
 fn resolve(peer_id: PeerId, slot_ref: SlotRef, resolution: FenceResolution) -> ManagerOutbound {
     ManagerOutbound::ResolveReadFence(ResolveReadFence::new(
         requester(peer_id).into(),
@@ -84,13 +90,14 @@ fn resolve(peer_id: PeerId, slot_ref: SlotRef, resolution: FenceResolution) -> M
     ))
 }
 
-fn collect_finish(
+fn collect_fence(
     handler: &ClearHandler,
-    attempt: ClearAttempt,
-    disposition: ClearDisposition,
+    slot_ref: SlotRef,
+    peer_id: PeerId,
+    install: Option<InstallReadFence>,
 ) -> Vec<ManagerOutbound> {
     let mut out = Vec::new();
-    handler.finish_clear(attempt, disposition, &mut |a| out.push(a));
+    handler.begin_fence(slot_ref, requester(peer_id), install, &mut |a| out.push(a));
     out
 }
 
@@ -103,51 +110,29 @@ fn collect_drain(
     (out, release)
 }
 
-// Global clears answer Completed, while an owner clearing its Local slot gets
-// InvalidateLocally. Each path emits release only once.
+// Global and Local clears release each slot once; a plain Local clear answers
+// Completed on begin_drain because its InstallReadFence(Remove) already dropped
+// the owner's entry.
 #[test]
 fn immediate_clear_cases_answer_and_release_once() {
     let handler = ClearHandler::default();
     let global = slot(0);
-    let attempt = start(&handler, REMOTE);
-    let object_id = object();
     assert_eq!(
-        collect_drain(&handler, drain(&object_id, global, DrainKind::Global)),
+        collect_drain(&handler, drain(global, DrainKind::Global)),
         (Vec::new(), None)
-    );
-    assert_eq!(
-        collect_finish(&handler, attempt, ClearDisposition::BindingInvalidated),
-        vec![answer(REMOTE, ClearResponse::Completed)]
     );
     assert_eq!(
         handler.manager_references_drained(global),
         Some(release(global, AllocationAuthority::Manager))
     );
     let local = slot(1);
-    let attempt = start(&handler, OWNER);
     assert_eq!(
-        collect_finish(
-            &handler,
-            attempt,
-            ClearDisposition::FenceRequired { slot_ref: local }
-        ),
+        collect_fence(&handler, local, OWNER, Some(install_request(OWNER, local))),
         vec![install(OWNER, local)]
     );
     assert_eq!(
-        collect_drain(
-            &handler,
-            drain(&object_id, local, DrainKind::LocalFencedClear)
-        ),
-        (
-            vec![answer(
-                OWNER,
-                ClearResponse::InvalidateLocally {
-                    object_id: object(),
-                    slot_ref: local,
-                }
-            )],
-            None,
-        )
+        collect_drain(&handler, drain(local, DrainKind::LocalAlreadyRemoved)),
+        (vec![answer(OWNER, ClearResponse::Completed)], None)
     );
     assert_eq!(
         handler.manager_references_drained(local),
@@ -155,64 +140,43 @@ fn immediate_clear_cases_answer_and_release_once() {
     );
 }
 
-// Cancelling an unpublished reservation completes the clear immediately and
-// does not create a drain workflow.
-#[test]
-fn cancelled_reservation_answers_completed() {
-    let handler = ClearHandler::default();
-    let attempt = start(&handler, REMOTE);
-
-    assert_eq!(
-        collect_finish(&handler, attempt, ClearDisposition::ReservationCancelled),
-        vec![answer(REMOTE, ClearResponse::Completed)]
-    );
-}
-
-// A remote Local requester is answered on fence resolution, while slot release
-// depends only on reader drain; either event may arrive first.
+// A remote Local requester is answered when the drain starts, since its fence
+// already removed the owner's entry. Slot release depends only on reader drain
+// and may arrive before or after the owner's acknowledgement.
 #[test]
 fn remote_answer_and_release_are_independent() {
     for release_first in [true, false] {
         let handler = ClearHandler::default();
         let slot_ref = slot(10 + u64::from(release_first));
-        let attempt = start(&handler, REMOTE);
         assert_eq!(
-            collect_finish(
+            collect_fence(
                 &handler,
-                attempt,
-                ClearDisposition::FenceRequired { slot_ref }
+                slot_ref,
+                REMOTE,
+                Some(install_request(REMOTE, slot_ref))
             ),
             vec![install(REMOTE, slot_ref)]
         );
+        if release_first {
+            assert_eq!(handler.manager_references_drained(slot_ref), None);
+        }
         assert_eq!(
-            collect_drain(
-                &handler,
-                drain(&object(), slot_ref, DrainKind::LocalFencedClear)
-            ),
+            collect_drain(&handler, drain(slot_ref, DrainKind::LocalAlreadyRemoved)),
             (
-                vec![resolve(REMOTE, slot_ref, FenceResolution::RemoveOld)],
-                None
+                vec![answer(REMOTE, ClearResponse::Completed)],
+                release_first.then_some(release(slot_ref, LOCAL))
             )
         );
-
-        if release_first {
-            assert_eq!(
-                handler.manager_references_drained(slot_ref),
-                Some(release(slot_ref, LOCAL))
-            );
-        }
-        let mut resolved = Vec::new();
-        handler.fence_resolved(slot_ref, &mut |a| resolved.push(a));
-        assert_eq!(resolved, vec![answer(REMOTE, ClearResponse::Completed)]);
-        resolved.clear();
-        handler.fence_resolved(slot_ref, &mut |a| resolved.push(a));
-        assert!(resolved.is_empty());
         if !release_first {
             assert_eq!(
                 handler.manager_references_drained(slot_ref),
                 Some(release(slot_ref, LOCAL))
             );
         }
+        let mut resolved = Vec::new();
+        handler.fence_resolved(OWNER, requester(REMOTE).into(), &mut |a| resolved.push(a));
+        assert!(resolved.is_empty());
+        assert!(handler.state.lock().unwrap().workflows.is_empty());
     }
 }
 
@@ -222,12 +186,12 @@ fn remote_answer_and_release_are_independent() {
 fn fence_failure_answers_the_requester_once() {
     let handler = ClearHandler::default();
     let slot_ref = slot(20);
-    let attempt = start(&handler, REMOTE);
     assert_eq!(
-        collect_finish(
+        collect_fence(
             &handler,
-            attempt,
-            ClearDisposition::FenceRequired { slot_ref }
+            slot_ref,
+            REMOTE,
+            Some(install_request(REMOTE, slot_ref))
         ),
         vec![install(REMOTE, slot_ref)]
     );
@@ -251,17 +215,12 @@ fn reader_release_before_drain_is_returned_by_begin_drain() {
     let handler = ClearHandler::default();
     let slot_ref = slot(30);
     assert_eq!(handler.manager_references_drained(slot_ref), None);
-    let attempt = start(&handler, REMOTE);
     assert_eq!(
-        collect_drain(&handler, drain(&object(), slot_ref, DrainKind::Global)),
+        collect_drain(&handler, drain(slot_ref, DrainKind::Global)),
         (
             Vec::new(),
             Some(release(slot_ref, AllocationAuthority::Manager))
         )
-    );
-    assert_eq!(
-        collect_finish(&handler, attempt, ClearDisposition::BindingInvalidated),
-        vec![answer(REMOTE, ClearResponse::Completed)]
     );
 }
 
@@ -269,13 +228,15 @@ fn reader_release_before_drain_is_returned_by_begin_drain() {
 // does not wait for a requester response before release.
 #[test]
 fn requesterless_local_drain_does_not_wait_for_admission() {
-    let object_id = object();
     let owner: FenceOwner = requester(REMOTE).into();
     let replacement = slot(42);
     for (index, kind, expected) in [
         (
             40,
-            DrainKind::LocalRemove { owner },
+            DrainKind::LocalRemove {
+                owner,
+                takeover_requester: None,
+            },
             FenceResolution::RemoveOld,
         ),
         (
@@ -290,7 +251,7 @@ fn requesterless_local_drain_does_not_wait_for_admission() {
         let handler = ClearHandler::default();
         let slot_ref = slot(index);
         assert_eq!(
-            collect_drain(&handler, drain(&object_id, slot_ref, kind)),
+            collect_drain(&handler, drain(slot_ref, kind)),
             (vec![resolve(REMOTE, slot_ref, expected)], None)
         );
         assert_eq!(
@@ -298,33 +259,34 @@ fn requesterless_local_drain_does_not_wait_for_admission() {
             Some(release(slot_ref, LOCAL))
         );
         let mut resolved = Vec::new();
-        handler.fence_resolved(slot_ref, &mut |a| resolved.push(a));
+        handler.fence_resolved(OWNER, owner, &mut |a| resolved.push(a));
         assert!(resolved.is_empty());
     }
 }
 
-// Concurrent duplicate fence-resolution acknowledgements answer the requester
-// at most once.
+// Concurrent duplicate fence-resolution acknowledgements answer a Clear that
+// took over an Update fence at most once.
 #[test]
 fn concurrent_duplicate_fence_resolutions_are_one_shot() {
     let handler = Arc::new(ClearHandler::default());
     let slot_ref = slot(50);
-    let attempt = start(&handler, REMOTE);
-    assert_eq!(
-        collect_finish(
-            &handler,
-            attempt,
-            ClearDisposition::FenceRequired { slot_ref }
-        ),
-        vec![install(REMOTE, slot_ref)]
+    let update_owner = FenceOwner::new(PeerId::new(9), RpcSessionId::new(11), RequestSeq::new(44));
+    let event = drain(
+        slot_ref,
+        DrainKind::LocalRemove {
+            owner: update_owner,
+            takeover_requester: Some(requester(REMOTE)),
+        },
     );
     assert_eq!(
-        collect_drain(
-            &handler,
-            drain(&object(), slot_ref, DrainKind::LocalFencedClear)
-        ),
+        collect_drain(&handler, event),
         (
-            vec![resolve(REMOTE, slot_ref, FenceResolution::RemoveOld)],
+            vec![ManagerOutbound::ResolveReadFence(ResolveReadFence::new(
+                update_owner,
+                object(),
+                slot_ref,
+                FenceResolution::RemoveOld,
+            ))],
             None
         )
     );
@@ -337,7 +299,7 @@ fn concurrent_duplicate_fence_resolutions_are_one_shot() {
             std::thread::spawn(move || {
                 barrier.wait();
                 let mut out = Vec::new();
-                handler.fence_resolved(slot_ref, &mut |a| out.push(a));
+                handler.fence_resolved(OWNER, update_owner, &mut |a| out.push(a));
                 out
             })
         })
@@ -355,4 +317,104 @@ fn concurrent_duplicate_fence_resolutions_are_one_shot() {
         handler.manager_references_drained(slot_ref),
         Some(release(slot_ref, LOCAL))
     );
+}
+
+#[test]
+fn taken_over_update_fence_resolves_with_update_owner_and_waits_for_resolution() {
+    let handler = ClearHandler::default();
+    let update_owner = FenceOwner::new(PeerId::new(9), RpcSessionId::new(11), RequestSeq::new(42));
+
+    // 1. Synchronous takeover of an Installed Update fence by a remote Clear
+    //    resolves under `update_owner` and defers ClearResponse::Completed until
+    //    `fence_resolved` runs.
+    let slot_remote = slot(10);
+    assert_eq!(
+        collect_drain(
+            &handler,
+            drain(
+                slot_remote,
+                DrainKind::LocalRemove {
+                    owner: update_owner,
+                    takeover_requester: Some(requester(REMOTE)),
+                },
+            ),
+        ),
+        (
+            vec![ManagerOutbound::ResolveReadFence(ResolveReadFence::new(
+                update_owner,
+                object(),
+                slot_remote,
+                FenceResolution::RemoveOld,
+            ))],
+            None,
+        )
+    );
+    // Mismatched peer must not complete or drop the pending Clear.
+    let mut resolved = Vec::new();
+    handler.fence_resolved(REMOTE, update_owner, &mut |a| resolved.push(a));
+    assert!(resolved.is_empty());
+
+    handler.fence_resolved(OWNER, update_owner, &mut |a| resolved.push(a));
+    assert_eq!(resolved, vec![answer(REMOTE, ClearResponse::Completed)]);
+
+    // 2. Owner-peer Clear taking over a foreign Update fence must still send
+    //    ResolveReadFence(update_owner) rather than answering at once.
+    let slot_self = slot(11);
+    let update_owner_2 =
+        FenceOwner::new(PeerId::new(9), RpcSessionId::new(11), RequestSeq::new(43));
+    assert_eq!(
+        collect_drain(
+            &handler,
+            drain(
+                slot_self,
+                DrainKind::LocalRemove {
+                    owner: update_owner_2,
+                    takeover_requester: Some(requester(OWNER)),
+                },
+            ),
+        ),
+        (
+            vec![ManagerOutbound::ResolveReadFence(ResolveReadFence::new(
+                update_owner_2,
+                object(),
+                slot_self,
+                FenceResolution::RemoveOld,
+            ))],
+            None,
+        )
+    );
+    let mut resolved = Vec::new();
+    handler.fence_resolved(OWNER, update_owner_2, &mut |a| resolved.push(a));
+    assert_eq!(resolved, vec![answer(OWNER, ClearResponse::Completed)]);
+
+    // 3. Takeover of an Installing Update fence records the requester without
+    //    sending a second InstallReadFence, then resolves under update_owner.
+    let slot_installing = slot(12);
+    let update_owner_3 =
+        FenceOwner::new(PeerId::new(9), RpcSessionId::new(11), RequestSeq::new(45));
+    assert!(collect_fence(&handler, slot_installing, REMOTE, None).is_empty());
+    assert_eq!(
+        collect_drain(
+            &handler,
+            drain(
+                slot_installing,
+                DrainKind::LocalRemove {
+                    owner: update_owner_3,
+                    takeover_requester: None,
+                },
+            ),
+        ),
+        (
+            vec![ManagerOutbound::ResolveReadFence(ResolveReadFence::new(
+                update_owner_3,
+                object(),
+                slot_installing,
+                FenceResolution::RemoveOld,
+            ))],
+            None,
+        )
+    );
+    let mut resolved = Vec::new();
+    handler.fence_resolved(OWNER, update_owner_3, &mut |a| resolved.push(a));
+    assert_eq!(resolved, vec![answer(REMOTE, ClearResponse::Completed)]);
 }

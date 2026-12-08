@@ -11,7 +11,7 @@ use crate::rpc::RequestContext;
 /// for the outbound actor to route and encode in causal order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ManagerOutbound {
-    /// Answer to a Clear request (immediate, rejected, self-clear, or fenced).
+    /// Answer to a Clear request (immediate, rejected, or fenced).
     ClearResponse {
         context: RequestContext,
         response: ClearResponse,

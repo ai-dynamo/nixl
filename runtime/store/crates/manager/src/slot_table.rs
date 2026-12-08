@@ -20,9 +20,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nixl_store_types::internal::{
-    AcquireSeqNum, AllocationAuthority, DrainWithInvalidate, FenceOwner, InstallReadFence,
+    AcquireSeqNum, AllocationAuthority, FenceOwner, FenceResolution, InstallReadFence,
     LocalPublish, ObjectId, PeerId, PoolEpoch, ReadFenceKind, ReleaseAuthorization, RequestSeq,
-    RpcSessionId, SegmentId, SegmentRef, SlotBufferRef, SlotGeneration, SlotId, SlotIndex, SlotRef,
+    ResolveReadFence, RpcSessionId, SegmentId, SegmentRef, SlotBufferRef, SlotGeneration, SlotId,
+    SlotIndex, SlotRef,
 };
 use thiserror::Error;
 use tracing::{debug, trace};
@@ -58,11 +59,98 @@ pub(crate) enum PlacementStage {
     },
 }
 
+/// Lifecycle of the single active read fence on a published Local binding.
+///
+/// Only one fence is ever active per `SlotRef`. `Clear` cancelling a pending
+/// Local `Update` takes over its fence rather than installing a second one.
+/// `RestoreOld` is emitted under the object-shard lock as soon as the fence is
+/// cleared, so any subsequent `InstallReadFence` on the same key is ordered
+/// behind it on the per-peer FIFO.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum UpdateFenceState {
-    NotRequired,
-    InstallQueued,
-    Acknowledged,
+enum BindingFence {
+    /// `InstallReadFence(Hold)` emitted for `mutation`; awaiting
+    /// `ReadFenceInstalled`. When `restore_on_install` is true, the Update
+    /// aborted or mismatched before install ack, so `ReadFenceInstalled` emits
+    /// `RestoreOld` and clears the fence.
+    InstallingUpdate {
+        mutation: MutationId,
+        restore_on_install: bool,
+    },
+    /// `ReadFenceInstalled` received for an Update's `Hold` fence; ready for
+    /// Commit.
+    InstalledUpdate { mutation: MutationId },
+    /// `InstallReadFence` emitted for a Clear, or taken over from an
+    /// in-flight Update (`owner` retains the original `FenceOwner`). `kind` is
+    /// what the owner was told to do with its entry: a Clear's own fence
+    /// removes it, while a taken-over Update fence holds it for a later
+    /// `ResolveReadFence(RemoveOld)`. A Clear's fence never enters an
+    /// installed state: its ack removes the binding.
+    InstallingClear {
+        owner: FenceOwner,
+        kind: ReadFenceKind,
+    },
+}
+
+/// Result of acknowledging `ReadFenceInstalled` in `SlotTable`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReadFenceAck {
+    /// Update's old Local fence is installed and ready for Commit.
+    Update(MutationId),
+    /// Clear's fence is installed and the binding is removed; the slot drains,
+    /// and `release_ready` reports that no reader holds it.
+    Cleared { release_ready: bool },
+    /// Clear's fence is installed but the binding could not be removed, for
+    /// example because its owner was detached. The fence is cleared.
+    ClearFailed(SlotTableError),
+    /// Aborted or mismatched Update's fence finished installing; `RestoreOld`
+    /// was emitted under the shard lock and the fence is now cleared.
+    Restored,
+}
+
+/// Work `acknowledge_read_fence` hands to its caller under the object-shard lock.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ReadFenceAction {
+    /// Send this `RestoreOld` to the owner of an aborted Update's old slot.
+    Restore(ResolveReadFence),
+    /// A Clear removed the binding: start draining `slot_ref`. `resolve_owner`
+    /// is the fence to end with `RemoveOld` when the owner still holds its
+    /// entry (an Update fence the Clear took over), otherwise `None`.
+    Drain {
+        slot_ref: SlotRef,
+        resolve_owner: Option<FenceOwner>,
+    },
+    /// A Clear could not remove the binding: answer its requester with an error.
+    FailClear,
+}
+
+/// Work `SlotTable::clear` hands to its caller under the object-shard lock.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ClearAction {
+    /// A published binding was removed: start draining `slot_ref`. `resolve_owner`
+    /// is set when Clear took over an already-installed Update fence; `None` for
+    /// a Global binding.
+    Drain {
+        slot_ref: SlotRef,
+        authority: AllocationAuthority,
+        resolve_owner: Option<FenceOwner>,
+    },
+    /// Clear claimed a fresh Local read fence: record the waiting requester
+    /// and emit this `InstallReadFence(Remove)` under lock.
+    InstallFence(InstallReadFence),
+    /// Clear took over an in-flight Update read fence on `slot_ref`: record
+    /// the waiting requester under lock without emitting a second fence.
+    TakeOverFence { slot_ref: SlotRef },
+}
+
+/// Result of processing a rejected `InstallReadFence` in `SlotTable`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FailedReadFence {
+    /// Clear's fence failed; `on_clear_failed` ran under the object-shard lock.
+    Clear,
+    /// An already-aborted or mismatched Update's fence failed; nothing left to do.
+    AbortedUpdate,
+    /// A live Update's fence failed before Commit or Abort.
+    LiveUpdate(MutationId),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,7 +160,7 @@ pub(crate) struct PendingMutation {
     resolved_mode: ResolvedMode,
     base_version: Option<SlotRef>,
     stage: PlacementStage,
-    update_fence: UpdateFenceState,
+    update_fence_required: bool,
     value_length: u64,
 }
 
@@ -102,10 +190,14 @@ pub(crate) struct ObjectBinding<const METADATA_CAPACITY: usize> {
     slot_ref: SlotRef,
     value_length: u64,
     opaque_metadata: Option<OpaqueMetadata<METADATA_CAPACITY>>,
-    // Set while a clear waits for the owner to acknowledge its read fence.
-    // The binding stays visible until that ack arrives, so this is what tells
-    // a second clear the key is already spoken for.
-    clearing: bool,
+    /// Active read fence for a Local binding, if any.
+    fence: Option<BindingFence>,
+}
+
+impl<const METADATA_CAPACITY: usize> ObjectBinding<METADATA_CAPACITY> {
+    fn is_clearing(&self) -> bool {
+        matches!(self.fence, Some(BindingFence::InstallingClear { .. }))
+    }
 }
 
 pub(crate) struct SlotEntry {
@@ -153,7 +245,7 @@ pub(crate) struct ResolvedSlot {
     capacity: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CommitOutcome {
     Committed {
         slot_ref: SlotRef,
@@ -169,7 +261,6 @@ pub(crate) enum CommitOutcome {
     },
     BaseVersionMismatch {
         releasable_slot: SlotRef,
-        resolve_old_fence: Option<UpdateFenceResolution>,
     },
 }
 
@@ -178,9 +269,12 @@ pub(crate) enum CommitAction {
     LocalPublish(LocalPublish),
     UpdateVisibility {
         publish: Option<LocalPublish>,
-        drain: DrainWithInvalidate,
+        old_slot_ref: SlotRef,
+        old_authority: AllocationAuthority,
+        old_fence_owner: Option<FenceOwner>,
         old_release_ready: bool,
     },
+    RestoreOldFence(ResolveReadFence),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -192,24 +286,27 @@ pub(crate) struct UpsertAdmission {
     pub(crate) buffer: Option<SlotBufferRef>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct UpdateFenceResolution {
-    pub(crate) object_id: ObjectId,
-    pub(crate) slot_ref: SlotRef,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BindingClearOutcome {
     BindingInvalidated {
         slot_ref: SlotRef,
         release_ready: bool,
+        /// Set when Clear took over an already-installed Update fence and
+        /// invalidated the binding immediately; caller resolves with `RemoveOld`.
+        resolve_fence_owner: Option<FenceOwner>,
     },
     FenceRequired {
         slot_ref: SlotRef,
     },
+    /// Clear took over an in-flight Update read fence; no second
+    /// `InstallReadFence` should be sent.
+    FenceTakenOver {
+        slot_ref: SlotRef,
+        fence_owner: FenceOwner,
+    },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ClearOutcome {
     ReservationCancelled {
         slot_ref: Option<SlotRef>,
@@ -218,15 +315,20 @@ pub(crate) enum ClearOutcome {
     UpdateAborted {
         slot_ref: Option<SlotRef>,
         release_ready: bool,
-        resolve_old_fence: Option<UpdateFenceResolution>,
     },
     BindingInvalidated {
         slot_ref: SlotRef,
         release_ready: bool,
+        resolve_fence_owner: Option<FenceOwner>,
     },
     /// The key is marked clearing; its binding may be removed only once the
     /// owner acknowledges the read fence.
     FenceRequired { slot_ref: SlotRef },
+    /// Clear took over an in-flight Update read fence on the Local binding.
+    FenceTakenOver {
+        slot_ref: SlotRef,
+        fence_owner: FenceOwner,
+    },
     /// A pre-swap update was cancelled and its still-visible base binding was
     /// independently invalidated or fenced by the same clear.
     UpdateCancelled {
@@ -241,11 +343,20 @@ impl From<BindingClearOutcome> for ClearOutcome {
             BindingClearOutcome::BindingInvalidated {
                 slot_ref,
                 release_ready,
+                resolve_fence_owner,
             } => Self::BindingInvalidated {
                 slot_ref,
                 release_ready,
+                resolve_fence_owner,
             },
             BindingClearOutcome::FenceRequired { slot_ref } => Self::FenceRequired { slot_ref },
+            BindingClearOutcome::FenceTakenOver {
+                slot_ref,
+                fence_owner,
+            } => Self::FenceTakenOver {
+                slot_ref,
+                fence_owner,
+            },
         }
     }
 }
@@ -371,6 +482,10 @@ impl MutationId {
         self.session_id
     }
 
+    pub(crate) const fn fence_owner(self) -> FenceOwner {
+        FenceOwner::new(self.peer_id, self.session_id, self.request_seq)
+    }
+
     pub(crate) const fn request_seq(self) -> RequestSeq {
         self.request_seq
     }
@@ -385,7 +500,7 @@ impl UpsertAdmission {
         Self {
             resolved_mode: pending.resolved_mode,
             base_version: pending.base_version,
-            fence_required: pending.update_fence != UpdateFenceState::NotRequired,
+            fence_required: pending.update_fence_required,
             replayed,
             buffer,
         }
@@ -573,9 +688,9 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             return Err(SlotTableError::MutationContention);
         }
 
-        let (resolved_mode, base_version, update_fence) =
+        let (resolved_mode, base_version, update_fence_required) =
             if let Some(binding) = objects.objects.get(&object_id) {
-                if binding.clearing {
+                if binding.fence.is_some() {
                     return Err(SlotTableError::MutationContention);
                 }
                 let slot_ref = binding.slot_ref;
@@ -588,13 +703,11 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
                 {
                     return Err(SlotTableError::NotReadable);
                 }
-                let fence = match entry.segment_id.allocation_authority() {
-                    AllocationAuthority::NsClient => UpdateFenceState::InstallQueued,
-                    AllocationAuthority::Manager => UpdateFenceState::NotRequired,
-                };
-                (ResolvedMode::Update, Some(slot_ref), fence)
+                let needs_fence =
+                    entry.segment_id.allocation_authority() == AllocationAuthority::NsClient;
+                (ResolvedMode::Update, Some(slot_ref), needs_fence)
             } else {
-                (ResolvedMode::Put, None, UpdateFenceState::NotRequired)
+                (ResolvedMode::Put, None, false)
             };
 
         self.reserve_retained(&mut objects, &object_id)?;
@@ -604,46 +717,158 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             resolved_mode,
             base_version,
             stage: PlacementStage::AwaitingPlacement,
-            update_fence,
+            update_fence_required,
             value_length,
         };
         objects.pending_mutations.insert(object_id.clone(), pending);
-        if pending.update_fence == UpdateFenceState::InstallQueued {
+        if update_fence_required {
+            let fence_owner = id.fence_owner();
+            let slot_ref = base_version.expect("Local Update always has a base version");
+            objects
+                .objects
+                .get_mut(&object_id)
+                .expect("checked Local binding exists")
+                .fence = Some(BindingFence::InstallingUpdate {
+                mutation: id,
+                restore_on_install: false,
+            });
             fence_callback(InstallReadFence::new(
-                FenceOwner::new(id.peer_id, id.session_id, id.request_seq),
+                fence_owner,
                 object_id,
-                pending
-                    .base_version
-                    .expect("Local Update always has a base version"),
+                slot_ref,
                 ReadFenceKind::Hold,
             ));
         }
         Ok(UpsertAdmission::from_pending(pending, false, None))
     }
 
-    /// Records that the owner of an old Local binding has installed the exact
-    /// read fence required by an Update admission.
-    pub(crate) fn acknowledge_update_read_fence(
+    /// Processes `ReadFenceInstalled` for either an Update or a Clear fence,
+    /// invoking `action_callback` at most once under the object-shard lock.
+    ///
+    /// An Update's fence becomes `Installed`, ready for Commit. If the Update
+    /// aborted or mismatched while `InstallReadFence` was in flight
+    /// (`restore_on_install`), the fence is cleared instead and the callback
+    /// gets `RestoreOld`, so no later `InstallReadFence` on the key can
+    /// overtake it. A Clear's fence removes the binding at once and the
+    /// callback starts its drain; if the removal fails, the fence is cleared
+    /// and the callback fails the Clear.
+    pub(crate) fn acknowledge_read_fence(
         &self,
         object_id: &ObjectId,
-        id: MutationId,
-        base_version: SlotRef,
-    ) -> Result<(), SlotTableError> {
+        owner: FenceOwner,
+        slot_ref: SlotRef,
+        action_callback: impl FnOnce(ReadFenceAction),
+    ) -> Result<ReadFenceAck, SlotTableError> {
         let mut objects = self.object_shards[self.object_shard_index(object_id)]
             .lock()
             .unwrap();
-        let pending = Self::pending_mutation_mut(&mut objects, object_id, id)?;
-        if pending.resolved_mode != ResolvedMode::Update
-            || pending.base_version != Some(base_version)
-        {
-            return Err(SlotTableError::BaseVersionMismatch);
+        let binding = objects
+            .objects
+            .get_mut(object_id)
+            .ok_or(SlotTableError::FenceNotHeld)?;
+        if binding.slot_ref != slot_ref {
+            return Err(SlotTableError::StaleReference);
         }
-        match pending.update_fence {
-            UpdateFenceState::InstallQueued | UpdateFenceState::Acknowledged => {
-                pending.update_fence = UpdateFenceState::Acknowledged;
-                Ok(())
+        match binding.fence {
+            Some(BindingFence::InstallingUpdate {
+                mutation,
+                restore_on_install,
+            }) if mutation.fence_owner() == owner => {
+                if restore_on_install {
+                    binding.fence = None;
+                    action_callback(ReadFenceAction::Restore(ResolveReadFence::new(
+                        owner,
+                        object_id.clone(),
+                        slot_ref,
+                        FenceResolution::RestoreOld,
+                    )));
+                    return Ok(ReadFenceAck::Restored);
+                }
+                binding.fence = Some(BindingFence::InstalledUpdate { mutation });
+                Ok(ReadFenceAck::Update(mutation))
             }
-            UpdateFenceState::NotRequired => Err(SlotTableError::FenceNotHeld),
+            // A repeated acknowledgement of an installed Update fence changes nothing.
+            Some(BindingFence::InstalledUpdate { mutation }) if mutation.fence_owner() == owner => {
+                Ok(ReadFenceAck::Update(mutation))
+            }
+            Some(BindingFence::InstallingClear {
+                owner: active,
+                kind,
+            }) if active == owner => {
+                let mut action_callback = Some(action_callback);
+                let resolve_owner = (kind == ReadFenceKind::Hold).then_some(owner);
+                let removed = self.invalidate_binding(
+                    &mut objects,
+                    object_id,
+                    slot_ref,
+                    resolve_owner,
+                    |slot_ref, _authority, resolve_owner| {
+                        if let Some(callback) = action_callback.take() {
+                            callback(ReadFenceAction::Drain {
+                                slot_ref,
+                                resolve_owner,
+                            });
+                        }
+                    },
+                );
+                match removed {
+                    Ok(BindingClearOutcome::BindingInvalidated { release_ready, .. }) => {
+                        Ok(ReadFenceAck::Cleared { release_ready })
+                    }
+                    Ok(outcome) => unreachable!("invalidate_binding returned {outcome:?}"),
+                    // Removal changed nothing, so the key stays bound and usable.
+                    Err(error) => {
+                        Self::readable_binding_mut(&mut objects, object_id)?.fence = None;
+                        if let Some(callback) = action_callback.take() {
+                            callback(ReadFenceAction::FailClear);
+                        }
+                        Ok(ReadFenceAck::ClearFailed(error))
+                    }
+                }
+            }
+            _ => Err(SlotTableError::FenceNotHeld),
+        }
+    }
+
+    /// Processes a rejected `InstallReadFence`, clearing the binding's active
+    /// fence without emitting `RestoreOld`. For a Clear fence, invokes
+    /// `on_clear_failed` while holding the object-shard lock so no subsequent
+    /// Clear on the same `SlotRef` can race `ClearHandler::fence_failed`.
+    pub(crate) fn fail_read_fence(
+        &self,
+        object_id: &ObjectId,
+        owner: FenceOwner,
+        slot_ref: SlotRef,
+        on_clear_failed: impl FnOnce(),
+    ) -> Result<FailedReadFence, SlotTableError> {
+        let mut objects = self.object_shards[self.object_shard_index(object_id)]
+            .lock()
+            .unwrap();
+        let binding = objects
+            .objects
+            .get_mut(object_id)
+            .ok_or(SlotTableError::FenceNotHeld)?;
+        if binding.slot_ref != slot_ref {
+            return Err(SlotTableError::StaleReference);
+        }
+        match binding.fence {
+            Some(BindingFence::InstallingClear { owner: active, .. }) if active == owner => {
+                binding.fence = None;
+                on_clear_failed();
+                Ok(FailedReadFence::Clear)
+            }
+            Some(BindingFence::InstallingUpdate {
+                mutation,
+                restore_on_install,
+            }) if mutation.fence_owner() == owner => {
+                binding.fence = None;
+                if restore_on_install {
+                    Ok(FailedReadFence::AbortedUpdate)
+                } else {
+                    Ok(FailedReadFence::LiveUpdate(mutation))
+                }
+            }
+            _ => Err(SlotTableError::FenceNotHeld),
         }
     }
 
@@ -791,7 +1016,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
                     slot_ref,
                     value_length,
                     opaque_metadata,
-                    clearing: false,
+                    fence: None,
                 },
             );
             bindings.insert(object_id.clone());
@@ -836,20 +1061,43 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         }
 
         if pending.base_version != Some(base_version) {
-            return self.reject_update_base(objects, object_id, pending, new_slot_ref);
-        }
-        if pending.update_fence == UpdateFenceState::InstallQueued {
-            return Ok(CommitOutcome::FencePending);
+            return self.reject_update_base(
+                objects,
+                object_id,
+                pending,
+                new_slot_ref,
+                action_callback,
+            );
         }
         let value_length = pending.value_length;
 
         let binding_matches = objects
             .objects
             .get(object_id)
-            .is_some_and(|binding| binding.slot_ref == base_version && !binding.clearing);
+            .is_some_and(|binding| binding.slot_ref == base_version && !binding.is_clearing());
         if !binding_matches {
-            return self.reject_update_base(objects, object_id, pending, new_slot_ref);
+            return self.reject_update_base(
+                objects,
+                object_id,
+                pending,
+                new_slot_ref,
+                action_callback,
+            );
         }
+        let old_fence_owner = if pending.update_fence_required {
+            match objects.objects.get(object_id).and_then(|b| b.fence) {
+                Some(BindingFence::InstallingUpdate {
+                    mutation,
+                    restore_on_install: false,
+                }) if mutation == id => return Ok(CommitOutcome::FencePending),
+                Some(BindingFence::InstalledUpdate { mutation }) if mutation == id => {
+                    Some(mutation.fence_owner())
+                }
+                _ => return Err(SlotTableError::FenceNotHeld),
+            }
+        } else {
+            None
+        };
 
         let opaque_metadata = metadata.map(OpaqueMetadata::try_new).transpose()?;
         let writer_indexes = self.peer_indexes(id.peer_id)?;
@@ -863,7 +1111,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             reserved_segment,
             value_length,
         };
-        let (old_release_ready, new_authority) = self.swap_update_slots(
+        let (old_release_ready, old_authority, new_authority) = self.swap_update_slots(
             object_id,
             swap,
             &old_owner_indexes,
@@ -875,7 +1123,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
                         slot_ref: new_slot_ref,
                         value_length,
                         opaque_metadata,
-                        clearing: false,
+                        fence: None,
                     },
                 );
             },
@@ -883,49 +1131,30 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
 
         let publish = (new_authority == AllocationAuthority::NsClient)
             .then(|| LocalPublish::new(object_id.clone(), new_slot_ref, value_length));
-        let drain = DrainWithInvalidate::new(object_id.clone(), base_version);
         let outcome = CommitOutcome::UpdateCommitted {
             slot_ref: new_slot_ref,
             value_length,
         };
         action_callback(CommitAction::UpdateVisibility {
             publish,
-            drain,
+            old_slot_ref: base_version,
+            old_authority,
+            old_fence_owner,
             old_release_ready,
         });
         objects.pending_mutations.remove(object_id);
         Ok(outcome)
     }
 
-    /// Cancels an unpublished PUT and reports whether its slot can be released.
-    /// Used for explicit abort, connector loss, and CLEAR racing a writer.
+    /// Cancels an unpublished PUT or Update and reports whether its slot can be
+    /// released. If the Update's read fence is installed, clears the fence and
+    /// invokes `restore_callback` while still holding the object-shard lock.
     pub(crate) fn abort_put(
         &self,
         object_id: &ObjectId,
         owner: MutationId,
         slot_ref: Option<SlotRef>,
-    ) -> Result<ClearOutcome, SlotTableError> {
-        self.abort_put_inner(object_id, owner, slot_ref, false)
-    }
-
-    /// Cancels a mutation whose abort needs no read fence resolved: a Put, or
-    /// an Update of a Global value. Rejects an Update of a Local value before
-    /// changing its state.
-    pub(crate) fn abort_unfenced_put(
-        &self,
-        object_id: &ObjectId,
-        owner: MutationId,
-        slot_ref: Option<SlotRef>,
-    ) -> Result<ClearOutcome, SlotTableError> {
-        self.abort_put_inner(object_id, owner, slot_ref, true)
-    }
-
-    fn abort_put_inner(
-        &self,
-        object_id: &ObjectId,
-        owner: MutationId,
-        slot_ref: Option<SlotRef>,
-        reject_fence: bool,
+        restore_callback: impl FnOnce(ResolveReadFence),
     ) -> Result<ClearOutcome, SlotTableError> {
         trace!(?object_id, ?owner, ?slot_ref, "aborting PUT");
         let mut objects = self.object_shards[self.object_shard_index(object_id)]
@@ -946,10 +1175,6 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         if assigned_slot != slot_ref {
             return Err(SlotTableError::StaleReference);
         }
-        if reject_fence && pending.update_fence != UpdateFenceState::NotRequired {
-            // TODO: Resolve the old read fence of an aborted Local Update.
-            return Err(SlotTableError::InvalidMutationMode);
-        }
         let release_ready = match assigned_slot {
             Some(slot_ref) => {
                 let mut slots = self.slot_shards[self.slot_shard_index(slot_ref.slot_id())]
@@ -964,10 +1189,10 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             }
         };
         let outcome = if pending.resolved_mode == ResolvedMode::Update {
+            Self::release_update_fence(&mut objects, object_id, pending, restore_callback);
             ClearOutcome::UpdateAborted {
                 slot_ref: assigned_slot,
                 release_ready,
-                resolve_old_fence: Self::update_fence_resolution(object_id, pending),
             }
         } else {
             ClearOutcome::ReservationCancelled {
@@ -1177,12 +1402,14 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         Ok(binding.value_length)
     }
 
-    /// Invalidates a binding or PUT and enqueues exact-slot invalidation.
-    /// The Local owner conditionally removes only that exact binding.
+    /// Invalidates a binding or PUT and invokes `action_callback` at most once
+    /// under the object-shard lock to start draining, emit `InstallReadFence`,
+    /// or register a waiting requester on a taken-over Update fence.
     pub(crate) fn clear(
         &self,
         object_id: &ObjectId,
-        invalidation_callback: impl FnOnce(DrainWithInvalidate),
+        clear_owner: FenceOwner,
+        action_callback: impl FnOnce(ClearAction),
     ) -> Result<ClearOutcome, SlotTableError> {
         trace!(?object_id, "clearing object");
         let mut objects = self.object_shards[self.object_shard_index(object_id)]
@@ -1205,12 +1432,11 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
                     })
                 }
                 ResolvedMode::Update => {
-                    // TODO: Maybe we can optimize this by checking if a fence
-                    // is already installed, and if so just invalidate the binding.
                     let binding = match self.clear_visible_binding(
                         &mut objects,
                         object_id,
-                        invalidation_callback,
+                        clear_owner,
+                        action_callback,
                     ) {
                         Ok(binding) => binding,
                         Err(error) => {
@@ -1231,7 +1457,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             };
         }
 
-        self.clear_visible_binding(&mut objects, object_id, invalidation_callback)
+        self.clear_visible_binding(&mut objects, object_id, clear_owner, action_callback)
             .map(Into::into)
     }
 
@@ -1239,10 +1465,12 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         &self,
         objects: &mut ObjectShard<METADATA_CAPACITY>,
         object_id: &ObjectId,
-        invalidation_callback: impl FnOnce(DrainWithInvalidate),
+        clear_owner: FenceOwner,
+        action_callback: impl FnOnce(ClearAction),
     ) -> Result<BindingClearOutcome, SlotTableError> {
         let binding = Self::readable_binding(objects, object_id)?;
         let slot_ref = binding.slot_ref;
+        let active_fence = binding.fence;
         let allocation_authority = {
             let slots = self.slot_shards[self.slot_shard_index(slot_ref.slot_id())]
                 .lock()
@@ -1256,41 +1484,79 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         if allocation_authority == AllocationAuthority::Manager {
             // A Global segment carries no local key index anywhere, so no
             // local resolution of this key exists to fence.
-            return self.invalidate_binding(objects, object_id, slot_ref, invalidation_callback);
+            return self.invalidate_binding(
+                objects,
+                object_id,
+                slot_ref,
+                None,
+                |slot_ref, authority, resolve_owner| {
+                    action_callback(ClearAction::Drain {
+                        slot_ref,
+                        authority,
+                        resolve_owner,
+                    });
+                },
+            );
         }
-        if binding.clearing {
-            return Err(SlotTableError::AlreadyClearing);
-        }
-        Self::readable_binding_mut(objects, object_id)?.clearing = true;
-        debug!(
-            ?object_id,
-            ?slot_ref,
-            "CLEAR claimed the key; fence required"
-        );
-        Ok(BindingClearOutcome::FenceRequired { slot_ref })
-    }
-
-    /// Removes a binding whose owner has acknowledged its read fence. Clear
-    /// linearizes here, with local resolution already falling through.
-    pub(crate) fn remove_fenced_binding(
-        &self,
-        object_id: &ObjectId,
-        slot_ref: SlotRef,
-        invalidation_callback: impl FnOnce(DrainWithInvalidate),
-    ) -> Result<ClearOutcome, SlotTableError> {
-        let mut objects = self.object_shards[self.object_shard_index(object_id)]
-            .lock()
-            .unwrap();
-        match objects.objects.get(object_id) {
-            Some(binding) if binding.clearing => {
-                if binding.slot_ref != slot_ref {
-                    return Err(SlotTableError::StaleReference);
-                }
+        match active_fence {
+            None => {
+                Self::readable_binding_mut(objects, object_id)?.fence =
+                    Some(BindingFence::InstallingClear {
+                        owner: clear_owner,
+                        kind: ReadFenceKind::Remove,
+                    });
+                action_callback(ClearAction::InstallFence(InstallReadFence::new(
+                    clear_owner,
+                    object_id.clone(),
+                    slot_ref,
+                    ReadFenceKind::Remove,
+                )));
+                debug!(
+                    ?object_id,
+                    ?slot_ref,
+                    "CLEAR claimed the key; fence required"
+                );
+                Ok(BindingClearOutcome::FenceRequired { slot_ref })
             }
-            _ => return Err(SlotTableError::FenceNotHeld),
+            // Take over an in-flight Update fence (either actively cancelled
+            // above or an aborted Update waiting to restore) without sending a
+            // second InstallReadFence.
+            Some(BindingFence::InstallingUpdate { mutation, .. }) => {
+                let owner = mutation.fence_owner();
+                Self::readable_binding_mut(objects, object_id)?.fence =
+                    Some(BindingFence::InstallingClear {
+                        owner,
+                        kind: ReadFenceKind::Hold,
+                    });
+                action_callback(ClearAction::TakeOverFence { slot_ref });
+                debug!(
+                    ?object_id,
+                    ?slot_ref,
+                    ?owner,
+                    "CLEAR took over in-flight Update fence"
+                );
+                Ok(BindingClearOutcome::FenceTakenOver {
+                    slot_ref,
+                    fence_owner: owner,
+                })
+            }
+            // Take over an already-installed Update fence and invalidate the
+            // binding immediately, resolving the Update's fence with RemoveOld.
+            Some(BindingFence::InstalledUpdate { mutation }) => self.invalidate_binding(
+                objects,
+                object_id,
+                slot_ref,
+                Some(mutation.fence_owner()),
+                |slot_ref, authority, resolve_owner| {
+                    action_callback(ClearAction::Drain {
+                        slot_ref,
+                        authority,
+                        resolve_owner,
+                    });
+                },
+            ),
+            Some(BindingFence::InstallingClear { .. }) => Err(SlotTableError::AlreadyClearing),
         }
-        self.invalidate_binding(&mut objects, object_id, slot_ref, invalidation_callback)
-            .map(Into::into)
     }
 
     /// TODO(resiliency): a GET acquisition replayed after CLEAR resolves to
@@ -1321,11 +1587,12 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         objects: &mut ObjectShard<METADATA_CAPACITY>,
         object_id: &ObjectId,
         slot_ref: SlotRef,
-        invalidation_callback: impl FnOnce(DrainWithInvalidate),
+        resolve_fence_owner: Option<FenceOwner>,
+        invalidation_callback: impl FnOnce(SlotRef, AllocationAuthority, Option<FenceOwner>),
     ) -> Result<BindingClearOutcome, SlotTableError> {
         let peer_indexes = self.peer_indexes(slot_ref.slot_id().peer_id())?;
         // Only the object shard stays held across the callback.
-        let release_ready = {
+        let (release_ready, authority) = {
             let mut slots = self.slot_shards[self.slot_shard_index(slot_ref.slot_id())]
                 .lock()
                 .unwrap();
@@ -1338,12 +1605,16 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             objects.objects.remove(object_id);
             bindings.remove(object_id);
             entry.state = ManagerSlotState::Draining;
-            entry.global_ref_count == 0
+            (
+                entry.global_ref_count == 0,
+                entry.segment_id.allocation_authority(),
+            )
         };
-        invalidation_callback(DrainWithInvalidate::new(object_id.clone(), slot_ref));
+        invalidation_callback(slot_ref, authority, resolve_fence_owner);
         let outcome = BindingClearOutcome::BindingInvalidated {
             slot_ref,
             release_ready,
+            resolve_fence_owner,
         };
         trace!(
             ?object_id,
@@ -1492,7 +1763,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
                 resolved_mode: ResolvedMode::Put,
                 base_version: None,
                 stage,
-                update_fence: UpdateFenceState::NotRequired,
+                update_fence_required: false,
                 value_length,
             },
         );
@@ -1668,18 +1939,49 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         )))
     }
 
-    fn update_fence_resolution(
+    /// Releases an Update's read fence on abort or base mismatch.
+    ///
+    /// If `InstallReadFence` is still in flight, marks `restore_on_install` so
+    /// `acknowledge_read_fence` emits `RestoreOld` once installed. If already
+    /// `Installed`, clears the fence and invokes `restore_callback` under the
+    /// object-shard lock.
+    fn release_update_fence(
+        objects: &mut ObjectShard<METADATA_CAPACITY>,
         object_id: &ObjectId,
         pending: PendingMutation,
-    ) -> Option<UpdateFenceResolution> {
-        (pending.resolved_mode == ResolvedMode::Update
-            && pending.update_fence != UpdateFenceState::NotRequired)
-            .then(|| UpdateFenceResolution {
-                object_id: object_id.clone(),
-                slot_ref: pending
-                    .base_version
-                    .expect("Update mutation always has a base version"),
-            })
+        restore_callback: impl FnOnce(ResolveReadFence),
+    ) {
+        if pending.resolved_mode != ResolvedMode::Update || !pending.update_fence_required {
+            return;
+        }
+        let slot_ref = pending
+            .base_version
+            .expect("Update mutation always has a base version");
+        let Some(binding) = objects.objects.get_mut(object_id) else {
+            return;
+        };
+        if binding.slot_ref != slot_ref {
+            return;
+        }
+        match &mut binding.fence {
+            Some(BindingFence::InstallingUpdate {
+                mutation,
+                restore_on_install,
+            }) if *mutation == pending.id => {
+                *restore_on_install = true;
+            }
+            Some(BindingFence::InstalledUpdate { mutation }) if *mutation == pending.id => {
+                let owner = mutation.fence_owner();
+                binding.fence = None;
+                restore_callback(ResolveReadFence::new(
+                    owner,
+                    object_id.clone(),
+                    slot_ref,
+                    FenceResolution::RestoreOld,
+                ));
+            }
+            _ => {}
+        }
     }
 
     fn consume_writer(
@@ -1723,12 +2025,14 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         object_id: &ObjectId,
         pending: PendingMutation,
         new_slot_ref: SlotRef,
+        action_callback: impl FnOnce(CommitAction),
     ) -> Result<CommitOutcome, SlotTableError> {
-        let resolve_old_fence = Self::update_fence_resolution(object_id, pending);
         self.consume_writer(objects, object_id, new_slot_ref)?;
+        Self::release_update_fence(objects, object_id, pending, |request| {
+            action_callback(CommitAction::RestoreOldFence(request));
+        });
         Ok(CommitOutcome::BaseVersionMismatch {
             releasable_slot: new_slot_ref,
-            resolve_old_fence,
         })
     }
 
@@ -1800,7 +2104,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         old_owner_indexes: &Arc<PeerIndexes>,
         new_owner_indexes: &Arc<PeerIndexes>,
         publish_binding: impl FnOnce(),
-    ) -> Result<(bool, AllocationAuthority), SlotTableError> {
+    ) -> Result<(bool, AllocationAuthority, AllocationAuthority), SlotTableError> {
         let (old_id, new_id) = (swap.old_slot_ref.slot_id(), swap.new_slot_ref.slot_id());
         if old_id == new_id {
             return Err(SlotTableError::SlotUnavailable);
@@ -1821,6 +2125,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             Self::validate_update_entries(object_id, swap, old_entry, new_entry)?;
 
         let old_release_ready = old_entry.global_ref_count == 0;
+        let old_authority = old_entry.segment_id.allocation_authority();
         let new_authority = new_entry.segment_id.allocation_authority();
         self.with_peer_binding_swap(
             old_id.peer_id(),
@@ -1835,7 +2140,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
                 publish_binding();
             },
         )?;
-        Ok((old_release_ready, new_authority))
+        Ok((old_release_ready, old_authority, new_authority))
     }
 
     /// Checks the base and hidden entries of an Update swap. The check order is

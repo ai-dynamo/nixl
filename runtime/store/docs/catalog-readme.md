@@ -120,10 +120,13 @@ Commit publishes through `SlotTable` and does not mutate the catalog.
 
 ### PUT abort or write failure
 
-Abort uses `SlotTable::abort_unfenced_put` and releases an allocation when
-safe: a Global slot returns to its allocator, and a Local slot leaves Manager
-bookkeeping for its writer to free. Aborting an Update of a Local value is not
-integrated.
+Abort uses `SlotTable::abort_put` and releases an allocation when safe: a
+Global slot returns to its allocator, and a Local slot leaves Manager
+bookkeeping for its writer to free. Independently of whether the aborted
+Update's hidden allocation was Global, Local, or absent, if the Update held a
+read fence on an old Local binding, `abort_put` clears an installed fence and
+emits `ResolveReadFence(RestoreOld)` under the object-shard lock (or defers
+`RestoreOld` to `ReadFenceInstalled` if the `Hold` fence is still installing).
 
 Global WriteFailed validates the registered pool epoch and reporting writer,
 then quarantines the exact unpublished slot before acknowledging it. AbortPut

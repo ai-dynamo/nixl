@@ -14,7 +14,8 @@ use nixl_store_types::internal::{
     WriteFailureReason,
 };
 use nixl_store_types::internal::{
-    FenceOwner, FenceResolution, LocalPublish, ReleaseAuthorization, ResolveReadFence,
+    FenceOwner, FenceResolution, LocalPublish, ReadFenceKind, ReleaseAuthorization,
+    ResolveReadFence,
 };
 
 use super::*;
@@ -606,7 +607,11 @@ fn undersized_get_returns_required_length_without_holding_the_slot() {
         Ok(None)
     );
     assert!(matches!(
-        service.slot_table.clear(&object_id, |_| {}),
+        service.slot_table.clear(
+            &object_id,
+            FenceOwner::new(reader, RpcSessionId::new(1), RequestSeq::new(99)),
+            |_| {}
+        ),
         Ok(crate::slot_table::ClearOutcome::BindingInvalidated {
             release_ready: true,
             ..
@@ -810,7 +815,9 @@ fn capacity_failure_rolls_back_key_reservation() {
         Ok(())
     );
     assert!(matches!(
-        service.slot_table.abort_put(&retry_id, retry_owner, None),
+        service
+            .slot_table
+            .abort_put(&retry_id, retry_owner, None, |_| {}),
         Ok(crate::slot_table::ClearOutcome::ReservationCancelled { slot_ref: None, .. })
     ));
 }
@@ -1008,7 +1015,11 @@ fn size_query_reports_value_length_only_while_visible() {
 
     service
         .slot_table
-        .clear(&object_id, |_| {})
+        .clear(
+            &object_id,
+            FenceOwner::new(reader, RpcSessionId::new(1), RequestSeq::new(99)),
+            |_| {},
+        )
         .expect("clear visible object");
     assert_eq!(query(reader, 4), missing);
 }
@@ -1033,7 +1044,11 @@ fn size_query_does_not_hold_a_reader_reference() {
         );
     }
     assert!(matches!(
-        service.slot_table.clear(&queried, |_| {}),
+        service.slot_table.clear(
+            &queried,
+            FenceOwner::new(reader, RpcSessionId::new(1), RequestSeq::new(99)),
+            |_| {}
+        ),
         Ok(crate::slot_table::ClearOutcome::BindingInvalidated {
             release_ready: true,
             ..
@@ -1052,7 +1067,11 @@ fn size_query_does_not_hold_a_reader_reference() {
         StartGetResponse::Acquired { .. }
     ));
     assert!(matches!(
-        service.slot_table.clear(&acquired, |_| {}),
+        service.slot_table.clear(
+            &acquired,
+            FenceOwner::new(reader, RpcSessionId::new(1), RequestSeq::new(100)),
+            |_| {}
+        ),
         Ok(crate::slot_table::ClearOutcome::BindingInvalidated {
             release_ready: false,
             ..
@@ -1872,52 +1891,445 @@ fn drained_local_slot_authorizes_its_owner_to_release_it_once() {
         ),
         CommitResponse::Committed { publish: Some(_) }
     ));
-    // A Local binding is removed once its owner has fenced local reads.
+    // The owner's own Clear fences the binding with a fence that removes its
+    // entry, so no ResolveReadFence follows.
+    let clear_ctx = context(writer, 310);
+    let owner: FenceOwner = clear_ctx.into();
     assert_eq!(
-        service.slot_table.clear(&object_id, |_| {}),
-        Ok(ClearOutcome::FenceRequired { slot_ref })
-    );
-    assert!(matches!(
-        service
-            .slot_table
-            .remove_fenced_binding(&object_id, slot_ref, |_| {}),
-        Ok(ClearOutcome::BindingInvalidated {
-            release_ready: true,
-            ..
-        })
-    ));
-    let owner = FenceOwner::new(writer, RpcSessionId::new(1), RequestSeq::new(301));
-    let mut actions = Vec::new();
-    let ready = service.clear_handler.begin_drain(
-        DrainStarted {
-            object_id: &object_id,
-            slot_ref,
-            kind: DrainKind::LocalRemove { owner },
-        },
-        &mut |a| actions.push(a),
-    );
-    assert!(ready.is_none());
-    assert_eq!(
-        actions,
-        vec![ManagerOutbound::ResolveReadFence(ResolveReadFence::new(
+        service.handle_clear(clear_ctx, ClearRequest::new(object_id.clone())),
+        vec![ManagerOutbound::InstallReadFence(InstallReadFence::new(
             owner,
-            object_id,
+            object_id.clone(),
             slot_ref,
-            FenceResolution::RemoveOld,
+            ReadFenceKind::Remove,
         ))]
     );
-    actions.clear();
-    service.release_drained_slot(slot_ref, &mut |a| actions.push(a));
+
+    // The owner's ack removes the binding, answers the Clear, and, with no
+    // readers left, authorizes the owner to release the slot.
+    let mut actions = Vec::new();
+    ClientMessageHandler::handle_read_fence_installed(
+        &service,
+        writer,
+        ReadFenceInstalled::new(owner, object_id.clone(), slot_ref),
+        &mut |a| actions.push(a),
+    );
     assert_eq!(
         actions,
-        vec![ManagerOutbound::AuthorizeLocalRelease(
-            ReleaseAuthorization::new(slot_ref)
-        )]
+        vec![
+            ManagerOutbound::ClearResponse {
+                context: clear_ctx,
+                response: ClearResponse::Completed,
+            },
+            ManagerOutbound::AuthorizeLocalRelease(ReleaseAuthorization::new(slot_ref)),
+        ]
     );
     actions.clear();
     service.release_drained_slot(slot_ref, &mut |a| actions.push(a));
     assert!(actions.is_empty());
+    assert_eq!(
+        service.handle_size_query(context(writer, 311), SizeQueryRequest::new(object_id)),
+        SizeQueryResponse::Rejected {
+            error: SizeQueryRpcError::MissingKey
+        }
+    );
     assert_local_slot_reusable(&service, writer, 0, 302);
+}
+
+#[test]
+fn clear_takeover_of_installed_update_fence_answers_requester_on_read_fence_resolved() {
+    let (service, writer, reader, _) = service();
+    let object_id = object(b"local-takeover-resolved");
+    let slot_ref = begin_local_put(&service, writer, 350, &object_id, local_slot(writer, 0));
+    assert!(matches!(
+        service.handle_commit(
+            context(writer, 351),
+            CommitRequest::new_put(object_id.clone(), slot_ref, RequestSeq::new(350)),
+        ),
+        CommitResponse::Committed { .. }
+    ));
+
+    // Start an Update on the Local binding and acknowledge its read fence.
+    let update_ctx = context(reader, 352);
+    let update_mutation = MutationId::new(
+        update_ctx.peer_id(),
+        update_ctx.session_id(),
+        update_ctx.request_seq(),
+    );
+    let update_owner: FenceOwner = update_ctx.into();
+    let mut install_fence = None;
+    service
+        .slot_table
+        .begin_upsert(object_id.clone(), update_mutation, VALUE_LENGTH, |f| {
+            install_fence = Some(f);
+        })
+        .unwrap();
+    let fence = install_fence.expect("Local Update requires a read fence");
+    assert_eq!(fence.fence_owner(), update_owner);
+    let mut ack_actions = Vec::new();
+    ClientMessageHandler::handle_read_fence_installed(
+        &service,
+        writer,
+        ReadFenceInstalled::new(update_owner, object_id.clone(), slot_ref),
+        &mut |a| ack_actions.push(a),
+    );
+    assert!(ack_actions.is_empty());
+
+    // Clear takes over the installed Update fence: emits ResolveReadFence under
+    // `update_owner` + AuthorizeLocalRelease, and withholds ClearResponse::Completed
+    // until ReadFenceResolved arrives.
+    let clear_ctx = context(reader, 353);
+    let clear_actions = service.handle_clear(clear_ctx, ClearRequest::new(object_id.clone()));
+    assert_eq!(
+        clear_actions,
+        vec![
+            ManagerOutbound::ResolveReadFence(ResolveReadFence::new(
+                update_owner,
+                object_id.clone(),
+                slot_ref,
+                FenceResolution::RemoveOld,
+            )),
+            ManagerOutbound::AuthorizeLocalRelease(ReleaseAuthorization::new(slot_ref)),
+        ]
+    );
+
+    // ReadFenceResolved from the owner peer answers the parked Clear requester once.
+    let mut resolved_actions = Vec::new();
+    ClientMessageHandler::handle_read_fence_resolved(
+        &service,
+        writer,
+        ReadFenceResolved::new(update_owner, object_id),
+        &mut |a| resolved_actions.push(a),
+    );
+    assert_eq!(
+        resolved_actions,
+        vec![ManagerOutbound::ClearResponse {
+            context: clear_ctx,
+            response: ClearResponse::Completed,
+        }]
+    );
+}
+
+#[test]
+fn clear_takeover_of_installing_update_fence_resolves_and_answers_requester() {
+    let (service, writer, reader, _) = service();
+    let object_id = object(b"clear-takeover-installing-update");
+    let slot_ref = begin_local_put(&service, writer, 354, &object_id, local_slot(writer, 0));
+    assert!(matches!(
+        service.handle_commit(
+            context(writer, 355),
+            CommitRequest::new_put(object_id.clone(), slot_ref, RequestSeq::new(354)),
+        ),
+        CommitResponse::Committed { publish: Some(_) }
+    ));
+
+    // Start an Update whose Hold fence stays Installing.
+    let update_ctx = context(writer, 356);
+    let update_owner: FenceOwner = update_ctx.into();
+    let mut actions = Vec::new();
+    let StartPutResponse::Update { .. } = ClientMessageHandler::handle_start_put(
+        &service,
+        update_ctx,
+        StartPutRequest::new_upsert(object_id.clone(), VALUE_LENGTH, None),
+        &mut |a| actions.push(a),
+    ) else {
+        panic!("expected Update");
+    };
+    assert_eq!(
+        actions,
+        vec![ManagerOutbound::InstallReadFence(InstallReadFence::new(
+            update_owner,
+            object_id.clone(),
+            slot_ref,
+            ReadFenceKind::Hold,
+        ))]
+    );
+
+    // Clear takes over the Installing Update fence without sending a second InstallReadFence.
+    let clear_ctx = context(reader, 357);
+    assert!(
+        service
+            .handle_clear(clear_ctx, ClearRequest::new(object_id.clone()))
+            .is_empty()
+    );
+
+    // When the owner acknowledges the Update's Hold fence, Clear removes the
+    // binding, emits ResolveReadFence(RemoveOld) + AuthorizeLocalRelease, and
+    // answers ClearResponse::Completed on ReadFenceResolved.
+    actions.clear();
+    ClientMessageHandler::handle_read_fence_installed(
+        &service,
+        writer,
+        ReadFenceInstalled::new(update_owner, object_id.clone(), slot_ref),
+        &mut |a| actions.push(a),
+    );
+    assert_eq!(
+        actions,
+        vec![
+            ManagerOutbound::ResolveReadFence(ResolveReadFence::new(
+                update_owner,
+                object_id.clone(),
+                slot_ref,
+                FenceResolution::RemoveOld,
+            )),
+            ManagerOutbound::AuthorizeLocalRelease(ReleaseAuthorization::new(slot_ref)),
+        ]
+    );
+
+    actions.clear();
+    ClientMessageHandler::handle_read_fence_resolved(
+        &service,
+        writer,
+        ReadFenceResolved::new(update_owner, object_id),
+        &mut |a| actions.push(a),
+    );
+    assert_eq!(
+        actions,
+        vec![ManagerOutbound::ClearResponse {
+            context: clear_ctx,
+            response: ClearResponse::Completed,
+        }]
+    );
+}
+
+#[test]
+fn local_upsert_service_emits_fences_for_abort_commit_and_clear_failure() {
+    let (service, writer, reader, _) = service();
+    let object_id = object(b"local-upsert-service-flow");
+    let old_slot = begin_local_put(&service, writer, 360, &object_id, local_slot(writer, 0));
+    assert!(matches!(
+        service.handle_commit(
+            context(writer, 361),
+            CommitRequest::new_put(object_id.clone(), old_slot, RequestSeq::new(360)),
+        ),
+        CommitResponse::Committed { publish: Some(_) }
+    ));
+
+    // 1. StartPut Upsert on a Local binding emits InstallReadFence; AbortPut after
+    //    ReadFenceInstalled emits ResolveReadFence(RestoreOld).
+    let mut actions = Vec::new();
+    let abort_ctx = context(reader, 362);
+    let StartPutResponse::Update {
+        placement: Placement::Global { buffer },
+        base_version,
+    } = ClientMessageHandler::handle_start_put(
+        &service,
+        abort_ctx,
+        StartPutRequest::new_upsert(object_id.clone(), VALUE_LENGTH, None),
+        &mut |a| actions.push(a),
+    )
+    else {
+        panic!("Upsert on a Local binding must resolve to Update");
+    };
+    assert_eq!(base_version, old_slot);
+    let abort_owner: FenceOwner = abort_ctx.into();
+    assert_eq!(
+        actions,
+        vec![ManagerOutbound::InstallReadFence(InstallReadFence::new(
+            abort_owner,
+            object_id.clone(),
+            old_slot,
+            ReadFenceKind::Hold,
+        ))]
+    );
+    actions.clear();
+    ClientMessageHandler::handle_read_fence_installed(
+        &service,
+        writer,
+        ReadFenceInstalled::new(abort_owner, object_id.clone(), old_slot),
+        &mut |a| actions.push(a),
+    );
+    assert!(actions.is_empty());
+    assert!(matches!(
+        ClientMessageHandler::handle_abort_put(
+            &service,
+            context(reader, 363),
+            AbortPutRequest::Allocated {
+                object_id: object_id.clone(),
+                slot_ref: buffer.slot_ref(),
+                mutation_request_seq: RequestSeq::new(362),
+            },
+            &mut |a| actions.push(a),
+        ),
+        AbortPutResponse::Aborted
+    ));
+    assert_eq!(
+        actions,
+        vec![ManagerOutbound::ResolveReadFence(ResolveReadFence::new(
+            abort_owner,
+            object_id.clone(),
+            old_slot,
+            FenceResolution::RestoreOld,
+        ))]
+    );
+
+    // 2. Same-owner Local->Local Update commit emits CommitResponse(LocalPublish),
+    //    ResolveReadFence(ReplaceWith(new_slot)), and AuthorizeLocalRelease(old_slot).
+    actions.clear();
+    let update_ctx = context(writer, 364);
+    let second = proposal(writer, 1);
+    let new_slot = second.buffer().slot_ref();
+    assert_eq!(
+        ClientMessageHandler::handle_start_put(
+            &service,
+            update_ctx,
+            upsert_with_proposal(&object_id, second),
+            &mut |a| actions.push(a),
+        ),
+        StartPutResponse::Update {
+            placement: Placement::LocalAccepted {
+                buffer: second.buffer(),
+            },
+            base_version: old_slot,
+        }
+    );
+    let update_owner: FenceOwner = update_ctx.into();
+    assert_eq!(
+        actions,
+        vec![ManagerOutbound::InstallReadFence(InstallReadFence::new(
+            update_owner,
+            object_id.clone(),
+            old_slot,
+            ReadFenceKind::Hold,
+        ))]
+    );
+    actions.clear();
+    ClientMessageHandler::handle_read_fence_installed(
+        &service,
+        writer,
+        ReadFenceInstalled::new(update_owner, object_id.clone(), old_slot),
+        &mut |a| actions.push(a),
+    );
+    assert!(actions.is_empty());
+
+    let commit_ctx = context(writer, 365);
+    ClientMessageHandler::handle_commit(
+        &service,
+        commit_ctx,
+        CommitRequest::new_upsert(
+            object_id.clone(),
+            new_slot,
+            RequestSeq::new(364),
+            Some(old_slot),
+        ),
+        &mut |a| actions.push(a),
+    );
+    assert_eq!(
+        actions,
+        vec![
+            ManagerOutbound::CommitResponse {
+                context: commit_ctx,
+                response: CommitResponse::Committed {
+                    publish: Some(LocalPublish::new(object_id.clone(), new_slot, VALUE_LENGTH)),
+                },
+            },
+            ManagerOutbound::ResolveReadFence(ResolveReadFence::new(
+                update_owner,
+                object_id.clone(),
+                old_slot,
+                FenceResolution::ReplaceWith(new_slot),
+            )),
+            ManagerOutbound::AuthorizeLocalRelease(ReleaseAuthorization::new(old_slot)),
+        ]
+    );
+
+    // 3. Aborted Local Update whose in-flight InstallReadFence later fails is a
+    //    clean no-op (does not hit live-Update failure), and Clear fence failure
+    //    clears ClearHandler::fencing under the shard lock so a subsequent Clear
+    //    on the same SlotRef succeeds cleanly.
+    actions.clear();
+    let aborted_ctx = context(reader, 366);
+    let StartPutResponse::Update {
+        placement: Placement::Global {
+            buffer: aborted_buf,
+        },
+        ..
+    } = ClientMessageHandler::handle_start_put(
+        &service,
+        aborted_ctx,
+        StartPutRequest::new_upsert(object_id.clone(), VALUE_LENGTH, None),
+        &mut |a| actions.push(a),
+    )
+    else {
+        panic!("Upsert on a Local binding must resolve to Update");
+    };
+    let aborted_fence = InstallReadFence::new(
+        aborted_ctx.into(),
+        object_id.clone(),
+        new_slot,
+        ReadFenceKind::Hold,
+    );
+    assert_eq!(
+        actions,
+        vec![ManagerOutbound::InstallReadFence(aborted_fence.clone())]
+    );
+    actions.clear();
+    assert!(matches!(
+        ClientMessageHandler::handle_abort_put(
+            &service,
+            context(reader, 367),
+            AbortPutRequest::Allocated {
+                object_id: object_id.clone(),
+                slot_ref: aborted_buf.slot_ref(),
+                mutation_request_seq: RequestSeq::new(366),
+            },
+            &mut |a| actions.push(a),
+        ),
+        AbortPutResponse::Aborted
+    ));
+    assert!(actions.is_empty());
+    ClientMessageHandler::handle_read_fence_install_failed(
+        &service,
+        writer,
+        &aborted_fence,
+        ClearRpcError::Internal,
+        &mut |a| actions.push(a),
+    );
+    assert!(actions.is_empty());
+
+    let clear_ctx = context(reader, 368);
+    let clear_owner: FenceOwner = clear_ctx.into();
+    let expected_fence = InstallReadFence::new(
+        clear_owner,
+        object_id.clone(),
+        new_slot,
+        ReadFenceKind::Remove,
+    );
+    assert_eq!(
+        service.handle_clear(clear_ctx, ClearRequest::new(object_id.clone())),
+        vec![ManagerOutbound::InstallReadFence(expected_fence.clone())]
+    );
+    actions.clear();
+    ClientMessageHandler::handle_read_fence_install_failed(
+        &service,
+        writer,
+        &expected_fence,
+        ClearRpcError::Internal,
+        &mut |a| actions.push(a),
+    );
+    assert_eq!(
+        actions,
+        vec![ManagerOutbound::ClearResponse {
+            context: clear_ctx,
+            response: ClearResponse::Rejected {
+                error: ClearRpcError::Internal,
+            },
+        }]
+    );
+
+    // A second Clear on the same SlotRef succeeds without hitting a stale
+    // ClearHandler::fencing entry.
+    let clear_ctx_2 = context(reader, 369);
+    let clear_owner_2: FenceOwner = clear_ctx_2.into();
+    assert_eq!(
+        service.handle_clear(clear_ctx_2, ClearRequest::new(object_id.clone())),
+        vec![ManagerOutbound::InstallReadFence(InstallReadFence::new(
+            clear_owner_2,
+            object_id,
+            new_slot,
+            ReadFenceKind::Remove,
+        ))]
+    );
 }
 
 #[test]
@@ -1939,39 +2351,33 @@ fn reader_completions_authorize_a_removed_local_slot_release_once() {
             .unwrap();
     }
 
-    // The binding is removed while both readers still hold the slot.
+    // A remote Clear removes the binding while both readers still hold the
+    // slot. The owner's fence already removed its entry, so the Clear is
+    // answered at once and release waits for the readers.
+    let clear_ctx = context(reader, 310);
+    let owner: FenceOwner = clear_ctx.into();
     assert_eq!(
-        service.slot_table.clear(&object_id, |_| {}),
-        Ok(ClearOutcome::FenceRequired { slot_ref })
-    );
-    assert!(matches!(
-        service
-            .slot_table
-            .remove_fenced_binding(&object_id, slot_ref, |_| {}),
-        Ok(ClearOutcome::BindingInvalidated {
-            release_ready: false,
-            ..
-        })
-    ));
-    let owner = FenceOwner::new(reader, RpcSessionId::new(1), RequestSeq::new(304));
-    let mut actions = Vec::new();
-    let ready = service.clear_handler.begin_drain(
-        DrainStarted {
-            object_id: &object_id,
+        service.handle_clear(clear_ctx, ClearRequest::new(object_id.clone())),
+        vec![ManagerOutbound::InstallReadFence(InstallReadFence::new(
+            owner,
+            object_id.clone(),
             slot_ref,
-            kind: DrainKind::LocalRemove { owner },
-        },
+            ReadFenceKind::Remove,
+        ))]
+    );
+    let mut actions = Vec::new();
+    ClientMessageHandler::handle_read_fence_installed(
+        &service,
+        writer,
+        ReadFenceInstalled::new(owner, object_id, slot_ref),
         &mut |a| actions.push(a),
     );
-    assert!(ready.is_none());
     assert_eq!(
         actions,
-        vec![ManagerOutbound::ResolveReadFence(ResolveReadFence::new(
-            owner,
-            object_id,
-            slot_ref,
-            FenceResolution::RemoveOld,
-        ))]
+        vec![ManagerOutbound::ClearResponse {
+            context: clear_ctx,
+            response: ClearResponse::Completed,
+        }]
     );
 
     let complete = |seq: u64| {

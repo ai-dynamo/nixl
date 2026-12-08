@@ -134,8 +134,8 @@ in-progress retry reached `Writing`.
 `CommitAction::UpdateVisibility` carries ordered publication/drain work.
 Cancellation/base mismatch carries the releasable hidden slot.
 
-Commit and CLEAR callbacks use the shared `LocalPublish` and
-`DrainWithInvalidate` RPC types.
+Commit callbacks use the shared `LocalPublish` RPC type and pass the draining
+`SlotRef` directly.
 
 `ClearOutcome` reports a cancelled reservation, an invalidated binding, or
 `FenceRequired` for a Local binding awaiting fence acknowledgement.
@@ -292,14 +292,18 @@ new slot stays hidden in `Writing` while GET sees the old binding.
 
 For a Local old binding, `begin_upsert` invokes `fence_callback` with
 `InstallReadFence` while the object lock is held, on the first admission only;
-a replay does not invoke it again. The callback must only enqueue the message:
-it must not block, perform I/O, or take other locks. Because the install is
-queued before any abort or base mismatch can return an `UpdateFenceResolution`,
-a resolution never precedes its install in the outbound queue, provided
-delivery preserves queue order. Commit requires the exact acknowledgement via
-`acknowledge_update_read_fence`. `UpsertAdmission::fence_required` reports that
-the Update's old Local binding required a fence, including after it has been
-acknowledged; it does not report that an acknowledgement is still outstanding.
+a replay does not invoke it again. Callbacks invoked under the object-shard
+lock must only enqueue outbound messages or acquire leaf locks (such as
+`ClearHandler`'s state mutex, which follows the `object_shard -> ClearHandler`
+lock order): they must never block, perform network I/O, wait for a peer, or
+re-enter `SlotTable`. Because `InstallReadFence`
+and any subsequent `RestoreOld` (on abort, base mismatch, or post-abort fence
+install) are both emitted under the object lock, a resolution never precedes its
+install and never races a later `InstallReadFence` on the per-peer outbound
+FIFO. Commit requires the exact acknowledgement via `acknowledge_read_fence`.
+`UpsertAdmission::fence_required` reports that the Update's old Local binding
+required a fence, including after it has been acknowledged; it does not report
+that an acknowledgement is still outstanding.
 
 ## Commit UPSERT Update
 
@@ -318,8 +322,9 @@ and ordered peer binding indexes, a ready commit:
 
 It performs no I/O: an infallible callback queues work while the object lock is
 still held, and delivery happens later. Base mismatch drains the hidden
-generation without restoring a removed old binding; `UpdateFenceResolution`
-restores any old Local fence through an owner-checked handoff.
+generation without restoring a removed old binding, emitting
+`CommitAction::RestoreOldFence` under the object lock when an installed Local
+read fence must be restored.
 
 ## Commit PUT
 
@@ -370,18 +375,18 @@ instead of pinning the writer reference.
 
 ## Abort PUT
 
-ManagerService uses `abort_unfenced_put` for explicit aborts. It rejects an
-Update of a Local value, whose old read fence must be resolved, before changing
-state. The general SlotTable primitive is:
+ManagerService uses `abort_put` for explicit aborts:
 
 ```text
-SlotTable::abort_put(object_id, owner, slot_ref)
+SlotTable::abort_put(object_id, owner, slot_ref, restore_callback)
 ```
 
 The method verifies the exact `MutationId` and optional installed `SlotRef`,
 removes `PendingMutation`, and returns `ClearOutcome::ReservationCancelled`.
-Aborting an Update instead returns `ClearOutcome::UpdateAborted`, including an
-`UpdateFenceResolution` when the old Local binding must be restored.
+Aborting an Update instead returns `ClearOutcome::UpdateAborted`, invoking
+`restore_callback` under the object lock when an installed old Local fence must
+be restored (or deferring `RestoreOld` until `acknowledge_read_fence` if
+`InstallReadFence` is still in flight).
 
 - If no concrete slot had been installed, `slot_ref` is absent and retained
   admission accounting is released immediately.
@@ -476,26 +481,46 @@ the length of the generation it acquires.
 
 ## CLEAR
 
-SlotTable supports CLEAR for both placement types. ManagerService currently
-integrates only the Global path, using:
+SlotTable supports CLEAR for both placement types, and ManagerService wires
+both Global and Local Clear handlers (including takeover of an in-flight or
+installed Update fence). Note that `ManagerService::register` still rejects
+Local segments until Local registration is enabled; Local paths are currently
+exercised by provisioning Local segments directly through `ClientCatalog` in
+tests. It uses:
 
 ```text
-SlotTable::clear(object_id, invalidation_callback)
+SlotTable::clear(object_id, clear_owner, action_callback)
 ```
 
 Published bindings follow one of two paths:
 
 - A Global binding is removed immediately and returns
   `ClearOutcome::BindingInvalidated`.
-- A Local binding is marked `clearing` and returns
-  `ClearOutcome::FenceRequired`. The planned Local service flow must wait for
-  the owner's read-fence acknowledgement, then call
-  `remove_fenced_binding(object_id, slot_ref, invalidation_callback)` to remove
-  the binding and move the slot to `Draining`.
+- A Local binding gets a Clear fence that also removes the owner's entry for
+  the key, emits `ClearAction::InstallFence` under lock, and returns
+  `ClearOutcome::FenceRequired`. When the owner acknowledges the fence,
+  `acknowledge_read_fence` removes the binding under the same object lock and
+  moves the slot to `Draining`.
+- If an Update's `Hold` fence is already active on the Local binding, Clear
+  takes it over instead of installing a second fence:
+  - When the Update fence is still `Installing`, Clear emits
+    `ClearAction::TakeOverFence` and waits for `ReadFenceInstalled` before
+    removing the binding and emitting `ResolveReadFence(RemoveOld)`.
+  - When the Update fence is already `Installed`, Clear removes the binding
+    immediately under the object-shard lock via `ClearAction::Drain` without
+    waiting for a new `ReadFenceInstalled`, and emits
+    `ResolveReadFence(RemoveOld)`.
+  - In both takeover paths, the Clear requester is answered with `Completed`
+    only after `ReadFenceResolved`.
 
-Both removal paths invoke the callback with `DrainWithInvalidate`. A repeated
-clear while the fence is pending returns `AlreadyClearing`;
-`remove_fenced_binding` returns `FenceNotHeld` if no fence is pending.
+Both removal paths invoke their callback with the draining `SlotRef` and the
+`FenceOwner` to resolve with `RemoveOld` (and `ClearAction::Drain` also passes
+the slot's `AllocationAuthority`). That owner is `None` unless the clear
+took over an Update fence, whose owner still holds its entry. A repeated clear
+while the fence is pending returns `AlreadyClearing`. If the acknowledged
+binding cannot be removed, for example because its owner was detached, the ack
+clears the fence, leaves the binding in place, and asks the caller to fail the
+clear, so its requester is always answered.
 
 For an ongoing Put-mode mutation, `clear` moves any installed writer to
 `Draining` and returns `ClearOutcome::ReservationCancelled`. Installed writer
@@ -645,8 +670,8 @@ The planned `detach_peer` must set `PeerIndexes.detached` before draining
 records. Operations that add a reader or binding recheck this fence while
 holding the corresponding peer index lock.
 
-The Put branch of `commit_mutation`, `clear`, and `remove_fenced_binding` invoke infallible,
-nonblocking callbacks with `LocalPublish` or `DrainWithInvalidate` while the
+The Put branch of `commit_mutation`, `clear`, and `acknowledge_read_fence` invoke infallible,
+nonblocking callbacks with `LocalPublish` or the draining `SlotRef` while the
 object shard remains locked. Callbacks only collect or enqueue work; network
 I/O must happen outside the lock.
 

@@ -20,25 +20,27 @@ use nixl_store_allocator::{
 use nixl_store_types::internal::{
     AbortPutError, AbortPutRequest, AbortPutResponse, AcquireSeqNum, AllocationAuthority,
     ClearRequest, ClearResponse, ClearRpcError, CommitError, CommitRequest, CommitResponse,
-    CompletionNotif, IdentifierLimits, LocalSlotProposal, ObjectId, PeerId, Placement,
-    PutRequestKind, RegisterError, RegisterRequest, RegisterResponse, RpcSessionId, SegmentInfo,
-    SegmentRef, SizeClassId, SizeQueryRequest, SizeQueryResponse, SizeQueryRpcError, SlotId,
-    SlotIndex, SlotRef, StableMetadataQueryRequest, StableMetadataQueryResponse,
-    StableMetadataQueryRpcError, StartGetError, StartGetRequest, StartGetResponse, StartPutError,
-    StartPutRequest, StartPutResponse, WriteFailed,
+    CompletionNotif, IdentifierLimits, InstallReadFence, LocalSlotProposal, ObjectId, PeerId,
+    Placement, PutRequestKind, ReadFenceInstalled, ReadFenceResolved, RegisterError,
+    RegisterRequest, RegisterResponse, RpcSessionId, SegmentInfo, SegmentRef, SizeClassId,
+    SizeQueryRequest, SizeQueryResponse, SizeQueryRpcError, SlotId, SlotIndex, SlotRef,
+    StableMetadataQueryRequest, StableMetadataQueryResponse, StableMetadataQueryRpcError,
+    StartGetError, StartGetRequest, StartGetResponse, StartPutError, StartPutRequest,
+    StartPutResponse, WriteFailed,
 };
 use nixl_store_types::manager_rpc::PROTOCOL_VERSION;
 use thiserror::Error;
 use tracing::{debug, error, trace, warn};
 
 use crate::catalog::{CatalogError, ClientCatalog};
-use crate::clear_handler::{ClearDisposition, ClearHandler, DrainKind, DrainStarted, ReadyRelease};
+use crate::clear_handler::{ClearHandler, DrainKind, DrainStarted, ReadyRelease};
 use crate::outbound::ManagerOutbound;
 use crate::placement::{PlacementCandidate, PlacementPolicy};
 use crate::rpc::{ActivationError, ClientMessageHandler, RequestContext};
 use crate::slot_table::{
-    BindingClearOutcome, ClearOutcome, CommitAction, CommitOutcome, GlobalReleaseOutcome,
-    MutationId, ResolvedMode, ResolvedSlot, SlotTable, SlotTableError,
+    BindingClearOutcome, ClearAction, ClearOutcome, CommitAction, CommitOutcome, FailedReadFence,
+    GlobalReleaseOutcome, MutationId, ReadFenceAck, ReadFenceAction, ResolvedMode, ResolvedSlot,
+    SlotTable, SlotTableError,
 };
 
 const DEFAULT_METADATA_CAPACITY: usize = 128;
@@ -232,7 +234,7 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
         &self,
         context: RequestContext,
         request: StartPutRequest,
-        _emit: &mut dyn FnMut(ManagerOutbound),
+        emit: &mut dyn FnMut(ManagerOutbound),
     ) -> StartPutResponse {
         trace!(
             object_id = ?request.object_id(),
@@ -241,7 +243,7 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
             "handling StartPut"
         );
         if request.request_kind() == PutRequestKind::Upsert {
-            let response = self.start_upsert(context, &request);
+            let response = self.start_upsert(context, &request, emit);
             trace!(
                 object_id = ?request.object_id(),
                 ?response,
@@ -388,26 +390,47 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
                 }
                 CommitAction::UpdateVisibility {
                     publish,
-                    drain,
+                    old_slot_ref,
+                    old_authority,
+                    old_fence_owner,
                     old_release_ready,
                 } => {
+                    let new_local_slot = publish.as_ref().map(|p| p.slot_ref());
                     emitted_response = true;
                     emit(ManagerOutbound::CommitResponse {
                         context,
                         response: CommitResponse::Committed { publish },
                     });
-                    let old_slot_ref = drain.slot_ref();
+                    let kind = match old_fence_owner {
+                        None => {
+                            debug_assert_eq!(old_authority, AllocationAuthority::Manager);
+                            DrainKind::Global
+                        }
+                        Some(owner) => match new_local_slot {
+                            Some(new_slot)
+                                if new_slot.slot_id().peer_id()
+                                    == old_slot_ref.slot_id().peer_id() =>
+                            {
+                                DrainKind::LocalReplace { owner, new_slot }
+                            }
+                            _ => DrainKind::LocalRemove {
+                                owner,
+                                takeover_requester: None,
+                            },
+                        },
+                    };
                     let ready = self.clear_handler.begin_drain(
                         DrainStarted {
-                            object_id: drain.object_id(),
+                            object_id: request.object_id(),
                             slot_ref: old_slot_ref,
-                            // Local old generations are rejected by admission,
-                            // so every committed Update here is Global.
-                            kind: DrainKind::Global,
+                            kind,
                         },
                         emit,
                     );
                     update_drain = Some((old_slot_ref, ready, old_release_ready));
+                }
+                CommitAction::RestoreOldFence(request) => {
+                    emit(ManagerOutbound::ResolveReadFence(request));
                 }
             },
         );
@@ -430,12 +453,7 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
                 let Some((old_slot_ref, ready, old_release_ready)) = update_drain else {
                     unreachable!("Update commit must enqueue visibility work");
                 };
-                if let Some(release) = ready {
-                    self.release_action(release, emit);
-                }
-                if old_release_ready {
-                    self.release_drained_slot(old_slot_ref, emit);
-                }
+                self.finish_drain(old_slot_ref, ready, old_release_ready, emit);
                 debug!(
                     object_id = ?request.object_id(),
                     ?slot_ref,
@@ -461,13 +479,7 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
                     response: CommitResponse::Cancelled,
                 });
             }
-            Ok(CommitOutcome::BaseVersionMismatch {
-                releasable_slot,
-                resolve_old_fence,
-            }) => {
-                if resolve_old_fence.is_some() {
-                    todo!("Local Upsert service flow");
-                }
+            Ok(CommitOutcome::BaseVersionMismatch { releasable_slot }) => {
                 let response = self.reject_base_version_mismatch(&context, releasable_slot);
                 emit(ManagerOutbound::CommitResponse { context, response });
             }
@@ -492,7 +504,7 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
         &self,
         context: RequestContext,
         request: AbortPutRequest,
-        _emit: &mut dyn FnMut(ManagerOutbound),
+        emit: &mut dyn FnMut(ManagerOutbound),
     ) -> AbortPutResponse {
         trace!(
             object_id = ?request.object_id(),
@@ -505,12 +517,11 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
             context.session_id(),
             request.mutation_request_seq(),
         );
-        // TODO: Aborting an Update of a Local value needs its read fence
-        // resolved. SlotTable rejects it before changing the mutation.
-        let outcome = self.slot_table.abort_unfenced_put(
+        let outcome = self.slot_table.abort_put(
             request.object_id(),
             mutation_id,
             request.slot_ref(),
+            |request| emit(ManagerOutbound::ResolveReadFence(request)),
         );
         let (slot_ref, release_ready) = match outcome {
             Ok(
@@ -521,10 +532,9 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
                 | ClearOutcome::UpdateAborted {
                     slot_ref,
                     release_ready,
-                    resolve_old_fence: None,
                 },
             ) => (slot_ref, release_ready),
-            Ok(_) => unreachable!("an unfenced abort cannot require Local fence work"),
+            Ok(_) => unreachable!("abort_put returns only ReservationCancelled or UpdateAborted"),
             Err(error) => {
                 let rejection = Self::abort_put_error(error);
                 if rejection == AbortPutError::Internal {
@@ -733,6 +743,107 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
         self.clear(request.object_id(), context, emit);
     }
 
+    fn handle_read_fence_installed(
+        &self,
+        _from_peer: PeerId,
+        installed: ReadFenceInstalled,
+        emit: &mut dyn FnMut(ManagerOutbound),
+    ) {
+        let object_id = installed.object_id();
+        let slot_ref = installed.slot_ref();
+        let mut drained = None;
+        let ack = self.slot_table.acknowledge_read_fence(
+            object_id,
+            installed.fence_owner(),
+            slot_ref,
+            |action| match action {
+                ReadFenceAction::Restore(request) => {
+                    emit(ManagerOutbound::ResolveReadFence(request));
+                }
+                ReadFenceAction::Drain {
+                    slot_ref,
+                    resolve_owner,
+                } => {
+                    let kind = match resolve_owner {
+                        None => DrainKind::LocalAlreadyRemoved,
+                        Some(owner) => DrainKind::LocalRemove {
+                            owner,
+                            takeover_requester: None,
+                        },
+                    };
+                    drained = self.clear_handler.begin_drain(
+                        DrainStarted {
+                            object_id,
+                            slot_ref,
+                            kind,
+                        },
+                        emit,
+                    );
+                }
+                ReadFenceAction::FailClear => {
+                    self.clear_handler
+                        .fence_failed(slot_ref, ClearRpcError::Internal, emit);
+                }
+            },
+        );
+        match ack {
+            Ok(ReadFenceAck::Cleared { release_ready }) => {
+                self.finish_drain(slot_ref, drained, release_ready, emit);
+            }
+            Ok(ReadFenceAck::ClearFailed(error)) => {
+                warn!(?object_id, ?slot_ref, %error, "fenced Local binding was not removed");
+            }
+            Ok(ReadFenceAck::Update(_) | ReadFenceAck::Restored) => {}
+            Err(error) => {
+                debug!(
+                    object_id = ?installed.object_id(),
+                    fence_owner = ?installed.fence_owner(),
+                    %error,
+                    "ReadFenceInstalled did not match an active SlotTable fence"
+                );
+            }
+        }
+    }
+
+    fn handle_read_fence_install_failed(
+        &self,
+        _from_peer: PeerId,
+        fence: &InstallReadFence,
+        error: ClearRpcError,
+        emit: &mut dyn FnMut(ManagerOutbound),
+    ) {
+        match self.slot_table.fail_read_fence(
+            fence.object_id(),
+            fence.fence_owner(),
+            fence.slot_ref(),
+            || {
+                self.clear_handler
+                    .fence_failed(fence.slot_ref(), error, emit);
+            },
+        ) {
+            Ok(FailedReadFence::Clear | FailedReadFence::AbortedUpdate) => {}
+            Ok(FailedReadFence::LiveUpdate(_)) => todo!("Local Upsert fence failure"),
+            Err(slot_error) => {
+                debug!(
+                    object_id = ?fence.object_id(),
+                    fence_owner = ?fence.fence_owner(),
+                    %slot_error,
+                    "failed InstallReadFence did not match an active SlotTable fence"
+                );
+            }
+        }
+    }
+
+    fn handle_read_fence_resolved(
+        &self,
+        from_peer: PeerId,
+        resolved: ReadFenceResolved,
+        emit: &mut dyn FnMut(ManagerOutbound),
+    ) {
+        self.clear_handler
+            .fence_resolved(from_peer, resolved.fence_owner(), emit);
+    }
+
     fn handle_register(&self, session: RpcSessionId, request: RegisterRequest) -> RegisterResponse {
         trace!(
             rpc_session = session.get(),
@@ -900,8 +1011,13 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
         debug!(peer_id = peer_id.get(), "registration rolled back");
     }
 
-    /// Admits an Upsert, then resolves its Global placement.
-    fn start_upsert(&self, context: RequestContext, request: &StartPutRequest) -> StartPutResponse {
+    /// Admits an Upsert, then resolves its placement.
+    fn start_upsert(
+        &self,
+        context: RequestContext,
+        request: &StartPutRequest,
+        emit: &mut dyn FnMut(ManagerOutbound),
+    ) -> StartPutResponse {
         if request.value_length() == 0 {
             return StartPutResponse::Rejected {
                 error: StartPutError::InvalidValueSize,
@@ -912,13 +1028,11 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
             context.session_id(),
             context.request_seq(),
         );
-        // The fence request is not sent, because Local Update fencing is not
-        // supported yet. Admission reports that a fence is needed.
         let admission = match self.slot_table.begin_upsert(
             request.object_id().clone(),
             mutation_id,
             request.value_length(),
-            |_| {},
+            |fence| emit(ManagerOutbound::InstallReadFence(fence)),
         ) {
             Ok(admission) => admission,
             Err(error) => {
@@ -939,17 +1053,12 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
                 error: StartPutError::Internal,
             };
         }
-        let reject = |error| StartPutResponse::Rejected {
-            error: match self.rollback_upsert_start(request.object_id(), mutation_id) {
+        let mut reject = |error| StartPutResponse::Rejected {
+            error: match self.rollback_upsert_start(request.object_id(), mutation_id, emit) {
                 Ok(()) => error,
                 Err(_) => StartPutError::Internal,
             },
         };
-        // Roll back an Update that needs a Local fence, after SlotTable
-        // released its object lock.
-        if admission.fence_required {
-            return reject(StartPutError::Internal);
-        }
         // A refused proposal leaves the admission waiting for a Global slot.
         if let Some(proposal) = request.local_proposal() {
             match self.with_local_proposal(context.peer_id(), request, proposal, |slot| {
@@ -1106,11 +1215,14 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
         &self,
         object_id: &ObjectId,
         mutation_id: MutationId,
+        emit: &mut dyn FnMut(ManagerOutbound),
     ) -> Result<(), ManagerError> {
-        let outcome = self.slot_table.abort_put(object_id, mutation_id, None);
+        let outcome = self
+            .slot_table
+            .abort_put(object_id, mutation_id, None, |request| {
+                emit(ManagerOutbound::ResolveReadFence(request))
+            });
         match outcome {
-            // No read fence was sent for an Update that never reached
-            // placement, because Local Updates are rejected at admission.
             Ok(ClearOutcome::ReservationCancelled { slot_ref: None, .. })
             | Ok(ClearOutcome::UpdateAborted { slot_ref: None, .. })
             | Err(SlotTableError::PutNotFound) => Ok(()),
@@ -1129,59 +1241,59 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
     fn clear(
         &self,
         object_id: &ObjectId,
-        requester: RequestContext,
+        context: RequestContext,
         emit: &mut dyn FnMut(ManagerOutbound),
     ) {
-        // retain the requester before SlotTable takes the key's visibility turn
-        let attempt = self.clear_handler.start_clear(object_id.clone(), requester);
         let mut drained = None;
-
-        let outcome = self.slot_table.clear(object_id, |event| {
-            // SlotTable invokes this callback for Global bindings while holding
-            // the object shard lock. Local bindings return `FenceRequired` below.
-            drained = self.clear_handler.begin_drain(
-                DrainStarted {
-                    object_id: event.object_id(),
-                    slot_ref: event.slot_ref(),
-                    kind: DrainKind::Global,
-                },
-                emit,
-            );
-        });
-
-        let disposition = match &outcome {
-            Ok(ClearOutcome::ReservationCancelled { .. } | ClearOutcome::UpdateAborted { .. }) => {
-                ClearDisposition::ReservationCancelled
-            }
-            Ok(ClearOutcome::BindingInvalidated { .. }) => ClearDisposition::BindingInvalidated,
-            Ok(ClearOutcome::FenceRequired { .. }) => todo!("Local CLEAR service flow"),
-            Ok(ClearOutcome::UpdateCancelled {
-                binding: BindingClearOutcome::BindingInvalidated { .. },
-                ..
-            }) => ClearDisposition::BindingInvalidated,
-            Ok(ClearOutcome::UpdateCancelled {
-                binding: BindingClearOutcome::FenceRequired { .. },
-                ..
-            }) => todo!("Local CLEAR service flow"),
-            Err(error) => {
-                debug!(
-                    ?object_id,
-                    %error,
-                    "CLEAR rejected"
-                );
-                ClearDisposition::Aborted
-            }
-        };
-        self.clear_handler.finish_clear(attempt, disposition, emit);
-
+        let outcome = self
+            .slot_table
+            .clear(object_id, context.into(), |action| match action {
+                ClearAction::Drain {
+                    slot_ref,
+                    authority,
+                    resolve_owner,
+                } => {
+                    let kind = match resolve_owner {
+                        None => {
+                            debug_assert_eq!(authority, AllocationAuthority::Manager);
+                            DrainKind::Global
+                        }
+                        Some(owner) => DrainKind::LocalRemove {
+                            owner,
+                            takeover_requester: Some(context),
+                        },
+                    };
+                    drained = self.clear_handler.begin_drain(
+                        DrainStarted {
+                            object_id,
+                            slot_ref,
+                            kind,
+                        },
+                        emit,
+                    );
+                }
+                ClearAction::InstallFence(fence) => {
+                    self.clear_handler
+                        .begin_fence(fence.slot_ref(), context, Some(fence), emit);
+                }
+                ClearAction::TakeOverFence { slot_ref } => {
+                    self.clear_handler
+                        .begin_fence(slot_ref, context, None, emit);
+                }
+            });
         let outcome = match outcome {
             Ok(outcome) => {
                 trace!(?object_id, ?outcome, "CLEAR completed");
                 outcome
             }
             Err(error) => {
+                debug!(
+                    ?object_id,
+                    %error,
+                    "CLEAR rejected"
+                );
                 emit(ManagerOutbound::ClearResponse {
-                    context: requester,
+                    context,
                     response: ClearResponse::Rejected {
                         error: Self::clear_error(error),
                     },
@@ -1189,33 +1301,82 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
                 return;
             }
         };
+        let completed_now = match outcome {
+            ClearOutcome::ReservationCancelled { .. } | ClearOutcome::UpdateAborted { .. } => true,
+            ClearOutcome::BindingInvalidated {
+                resolve_fence_owner,
+                ..
+            }
+            | ClearOutcome::UpdateCancelled {
+                binding:
+                    BindingClearOutcome::BindingInvalidated {
+                        resolve_fence_owner,
+                        ..
+                    },
+                ..
+            } => resolve_fence_owner.is_none(),
+            // Local clears waiting on a fence install or resolution are
+            // answered by ClearHandler when the fence finishes.
+            ClearOutcome::FenceRequired { .. }
+            | ClearOutcome::FenceTakenOver { .. }
+            | ClearOutcome::UpdateCancelled {
+                binding:
+                    BindingClearOutcome::FenceRequired { .. }
+                    | BindingClearOutcome::FenceTakenOver { .. },
+                ..
+            } => false,
+        };
+        if completed_now {
+            emit(ManagerOutbound::ClearResponse {
+                context,
+                response: ClearResponse::Completed,
+            });
+        }
 
         // Release any already-drained slot after invalidation has been emitted.
         // Release failures never withhold an earned response.
-        if let Some(release) = drained {
-            self.release_action(release, emit);
+        if let Some((slot_ref, release_ready)) = Self::invalidated_binding(&outcome) {
+            self.finish_drain(slot_ref, drained, release_ready, emit);
         }
-        self.release_if_ready(&outcome, emit);
     }
 
-    /// Releases a binding the Slot Table removed with no references left.
-    fn release_if_ready(&self, outcome: &ClearOutcome, emit: &mut dyn FnMut(ManagerOutbound)) {
-        let slot_ref = match outcome {
+    /// Returns the removed slot and immediate drain status when `outcome`
+    /// invalidated a published binding.
+    fn invalidated_binding(outcome: &ClearOutcome) -> Option<(SlotRef, bool)> {
+        match outcome {
             ClearOutcome::BindingInvalidated {
                 slot_ref,
-                release_ready: true,
+                release_ready,
+                ..
             }
             | ClearOutcome::UpdateCancelled {
                 binding:
                     BindingClearOutcome::BindingInvalidated {
                         slot_ref,
-                        release_ready: true,
+                        release_ready,
+                        ..
                     },
                 ..
-            } => *slot_ref,
-            _ => return,
-        };
-        self.release_drained_slot(slot_ref, emit);
+            } => Some((*slot_ref, *release_ready)),
+            _ => None,
+        }
+    }
+
+    /// Releases a binding whose readers already drained — either before
+    /// `begin_drain` ran (`drained`) or with zero readers at invalidation
+    /// (`release_ready`).
+    fn finish_drain(
+        &self,
+        slot_ref: SlotRef,
+        drained: Option<ReadyRelease>,
+        release_ready: bool,
+        emit: &mut dyn FnMut(ManagerOutbound),
+    ) {
+        if let Some(release) = drained {
+            self.release_action(release, emit);
+        } else if release_ready {
+            self.release_drained_slot(slot_ref, emit);
+        }
     }
 
     /// Releases a draining slot once the Clear Handler reports its Manager
@@ -1510,7 +1671,11 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
         let allocation_result = allocation
             .map(|(segment_ref, index)| self.allocator.release(segment_ref, index))
             .transpose();
-        let slot_result = self.slot_table.abort_put(object_id, mutation_id, None);
+        let slot_result = self
+            .slot_table
+            .abort_put(object_id, mutation_id, None, |_| {
+                unreachable!("Put reservation never installs a read fence")
+            });
         let slot_rolled_back = matches!(slot_result, Ok(_) | Err(SlotTableError::PutNotFound));
         if allocation_result.is_err() || !slot_rolled_back {
             warn!(
