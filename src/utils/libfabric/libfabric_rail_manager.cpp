@@ -1501,6 +1501,16 @@ nixlLibfabricRailManager::clearActiveRails() {
     NIXL_DEBUG << "Cleared " << cleared_count << " active rails";
 }
 
+bool
+nixlLibfabricRailManager::hasDataRequestsInFlight() const {
+    for (const auto &rail : rails_) {
+        if (rail->hasDataRequestsInFlight()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 size_t
 nixlLibfabricRailManager::getActiveRailCount() const {
     std::lock_guard<std::mutex> lock(active_rails_mutex_);

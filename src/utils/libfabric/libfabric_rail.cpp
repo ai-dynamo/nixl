@@ -949,15 +949,17 @@ nixlLibfabricRail::progressCompletionQueue() {
     }
 
     // PT-owns-endpoint: drain pending posts AFTER processing completions
+    size_t posted = 0;
     if (progress_thread_enabled_) {
-        nixl_status_t status = drainPostQueue();
+        nixl_status_t status = drainPostQueue(posted);
         if (status != NIXL_SUCCESS) {
             NIXL_ERROR << "Failed to drain post-qeueu";
             return status;
         }
     }
 
-    return (ret > 0) ? NIXL_SUCCESS : NIXL_IN_PROG;
+    // Posting counts as progress, so the progress thread does not sleep right after a post
+    return (ret > 0 || posted > 0) ? NIXL_SUCCESS : NIXL_IN_PROG;
 }
 
 void
@@ -1297,6 +1299,12 @@ nixlLibfabricRail::postSend(uint64_t immediate_data, fi_addr_t dest_addr, nixlLi
                << " XFER_ID=" << NIXL_GET_XFER_ID_FROM_IMM(immediate_data)
                << " dest_addr=" << dest_addr << std::dec << " context=" << &req->ctx;
 
+    // Sends are posted from the calling thread, but the progress thread reaps their completions,
+    // the peer's reply, and clears FI_EAGAIN below: keep it awake for them.
+    if (progress_waker_) {
+        progress_waker_->kick();
+    }
+
     // Retry indefinitely until senddata succeeds or fails for all providers
     int ret = -FI_EAGAIN;
     int attempt = 0;
@@ -1366,12 +1374,15 @@ nixlLibfabricRail::postSend(uint64_t immediate_data, fi_addr_t dest_addr, nixlLi
 void
 nixlLibfabricRail::enqueuePost(const nixlLibfabricPostRequest &req) {
     post_ring_.push(req);
+    if (progress_waker_) {
+        progress_waker_->kick();
+    }
 }
 
 nixl_status_t
-nixlLibfabricRail::drainPostQueue() {
+nixlLibfabricRail::drainPostQueue(size_t &total_posted) {
     nixlLibfabricPostRequest pr;
-    int posted = 0;
+    size_t posted = 0;
 #if HAVE_CUDA
     bool use_cuda_addr_wa = false;
     int current_cuda_device = -1;
@@ -1502,6 +1513,7 @@ nixlLibfabricRail::drainPostQueue() {
         }
     }
 
+    total_posted += posted;
     return NIXL_SUCCESS;
 }
 

@@ -28,6 +28,8 @@
 #include <shared_mutex>
 #include <atomic>
 #include <thread>
+#include <chrono>
+#include <condition_variable>
 #include <ostream>
 #include <stack>
 #include <cstddef>
@@ -404,6 +406,51 @@ struct nixlLibfabricPostRequest {
     bool is_cuda_vram;
 };
 
+/**
+ * @brief Lets application threads wake an idle progress thread.
+ *
+ * The efa provider has no CQ wait object, so an idle progress thread sleeps on a timer. Posting
+ * threads call kick() after queueing work so that the thread does not sleep through it. kick()
+ * costs one atomic store and load unless the progress thread is asleep.
+ *
+ * kick() stores kicked_ then loads sleeping_; sleepFor() stores sleeping_ then loads kicked_
+ * under the mutex. Both are seq_cst, so at least one side sees the other: either the sleeper
+ * does not wait, or the kicker notifies it.
+ */
+class nixlLibfabricProgressWaker {
+public:
+    void
+    kick() {
+        kicked_.store(true, std::memory_order_seq_cst);
+        if (sleeping_.load(std::memory_order_seq_cst)) {
+            // Taking the mutex orders the notify after the sleeper started waiting
+            { std::lock_guard<std::mutex> lock(mutex_); }
+            cv_.notify_one();
+        }
+    }
+
+    /** Return whether kick() was called since the last call, and reset it */
+    bool
+    consumeKick() {
+        return kicked_.exchange(false, std::memory_order_acq_rel);
+    }
+
+    /** Sleep for up to duration, or until kick(). Does not consume the kick. */
+    void
+    sleepFor(std::chrono::microseconds duration) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        sleeping_.store(true, std::memory_order_seq_cst);
+        cv_.wait_for(lock, duration, [this] { return kicked_.load(std::memory_order_seq_cst); });
+        sleeping_.store(false, std::memory_order_relaxed);
+    }
+
+private:
+    std::atomic<bool> kicked_{false};
+    std::atomic<bool> sleeping_{false};
+    std::mutex mutex_;
+    std::condition_variable cv_;
+};
+
 /** Individual libfabric rail managing fabric, domain, endpoint, CQ, and AV */
 class nixlLibfabricRail {
 public:
@@ -529,9 +576,9 @@ public:
     void
     enqueuePost(const nixlLibfabricPostRequest &req);
 
-    /** Drain pending posts (called by progress thread) */
+    /** Drain pending posts (called by progress thread). Adds the number posted to posted. */
     nixl_status_t
-    drainPostQueue();
+    drainPostQueue(size_t &posted);
 
     // Callback registration methods
     /** Set callback for notification message processing.
@@ -555,6 +602,12 @@ public:
      */
     void
     setProgressThreadEnabled(bool enabled);
+
+    /** Waker to kick when this rail queues work for the progress thread (may be null) */
+    void
+    setProgressWaker(nixlLibfabricProgressWaker *waker) {
+        progress_waker_ = waker;
+    }
 
     /** Check if progress thread is enabled for this rail */
     bool
@@ -638,6 +691,12 @@ public:
     void
     releaseRequest(nixlLibfabricReq *req) const;
 
+    /** Whether any WRITE or READ posted on this rail (or queued for posting) has not completed */
+    bool
+    hasDataRequestsInFlight() const {
+        return data_request_pool_.getActiveRequestCount() > 0;
+    }
+
     /** Find request from libfabric context pointer */
     nixlLibfabricReq *
     findRequestFromContext(void *context) const;
@@ -674,6 +733,9 @@ private:
 
     // Whether a progress thread is handling CQ draining
     bool progress_thread_enabled_ = false;
+
+    // Kicked when work is queued for the progress thread; owned by the engine
+    nixlLibfabricProgressWaker *progress_waker_ = nullptr;
 
     // Live VRAM registrations on this rail per CUDA device (see addVramDevice()). Written on the
     // registration path under vram_devices_mutex_; the progress path only reads vram_device_id_,
