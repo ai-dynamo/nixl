@@ -410,8 +410,8 @@ static const DmabufMappingInfo dmabuf_mapping_topologies[] = {
                            "rdmap192s0"}},
 
     // p7-rubin.48xl: each GPU shares a PCIe switch with two EFA devices, which need the PCIe
-    // (BAR1) mapping. Two more EFA devices hang off the CPU, nearest to no GPU, and serve
-    // host memory only. Captured on a live instance via
+    // (BAR1) mapping. Two more EFA devices hang off the CPU, nearest to no GPU, and the
+    // default nics=rdma leaves them out. Captured on a live instance via
     // `lstopo-no-graphics --whole-io --of xml`, then sanitized with topo/capture_topo.py.
     {.enable = true,
      .instance_type = "p7-rubin.48xl",
@@ -419,7 +419,7 @@ static const DmabufMappingInfo dmabuf_mapping_topologies[] = {
      .nic_count = 18,
      .nic_line_speed = 400,
      .expect_pcie_mapping = true,
-     .default_mapping_exceptions = {"rdmap12s0", "rdmap117s0"},
+     .default_mapping_exceptions = {},
      .expect_grouping_skipped = false,
      .accel_efa_devices = {{"0000:14:00.0", {"rdmap18s0", "rdmap19s0"}},
                            {"0000:1a:00.0", {"rdmap24s0", "rdmap25s0"}},
@@ -433,7 +433,7 @@ static const DmabufMappingInfo dmabuf_mapping_topologies[] = {
 
     // p7n-verarubin.88xl: no EFA device shares a PCIe switch with a GPU, so every device
     // takes the default mapping. Each GPU takes the two EFA devices nearest to it; the two
-    // nearest to no GPU serve host memory only. Captured on a live instance via
+    // nearest to no GPU are left out by the default nics=rdma. Captured on a live instance via
     // `lstopo-no-graphics --whole-io --of xml`, then sanitized with topo/capture_topo.py.
     {.enable = true,
      .instance_type = "p7n-verarubin.88xl",
