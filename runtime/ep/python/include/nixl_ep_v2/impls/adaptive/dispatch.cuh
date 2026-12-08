@@ -383,7 +383,7 @@ adaptive_dispatch_impl(
                 __syncwarp();
 
                 // Even slots keep each 16-byte pair aligned and within one destination rank.
-                if (num_tokens > 0 and num_tokens <= 16 and not use_zero_copy and kNumExpertsPerRank % 2 == 0) {
+                if (num_tokens > 0 and not use_zero_copy and kNumExpertsPerRank % 2 == 0) {
                     for (int j = thread_idx; j < num_experts / 2; j += kNumNotifyThreads) {
                         const int i = j * 2;
                         const int dst_rank = i / num_experts_per_rank;
