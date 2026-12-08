@@ -93,6 +93,8 @@ class nixl_xfer_handle:
     nixlRepostActiveError and the handle remains valid. Keep the agents, buffers,
     and registrations alive; poll a pending transfer and retry after completion.
     Finalization makes a best-effort release attempt, not a completion guarantee.
+    To cancel an in-flight request, call cancel_xfer_handle() and poll check_xfer_state()
+    until it completes.
 
     Args:
         agent: Owning nixl_agent used to perform release operations.
@@ -410,6 +412,27 @@ class nixl_agent:
                 "Backend %s not instantiated to get its parameters.", backend
             )
             return {}
+
+    def get_backend_capabilities(self, backend: str) -> list[str]:
+        """Get the capabilities of a backend.
+        Here, a backend means an initialized plugin. Capabilities belong to the
+        initialized backend and can depend on its initialization parameters.
+
+        Args:
+            backend: Name of the backend.
+
+        Returns:
+            List of capability names, such as "REMOTE" for operations with other
+            agents, "LOCAL" for operations within this agent, "NOTIF" for
+            notifications, "TRACE_CONTEXT" for carrying trace context, and
+            "XFER_CANCEL" for canceling in-flight transfers.
+        """
+        if backend not in self.backends:
+            logger.warning(
+                "Backend %s not instantiated to get its capabilities.", backend
+            )
+            return []
+        return self.agent.getBackendCapabilities(self.backends[backend])
 
     def create_backend(self, backend: str, initParams: dict[str, str] = {}):
         """Initialize a backend with the specified initialization parameters, described above.
@@ -762,6 +785,23 @@ class nixl_agent:
             for backendS, backendH in self.backends.items()
             if backendH == b_handle
         )
+
+    def cancel_xfer_handle(self, handle: nixl_xfer_handle) -> None:
+        """Ask the backend to cancel an in-flight transfer.
+        If the backend cannot cancel, nothing happens and the transfer runs to completion.
+        After the call, poll check_xfer_state() until it is not "PROC", then release the
+        handle. The transfer owns the buffers until then. Cancellation only makes "ERR"
+        more likely.
+
+        Args:
+            handle: Handle to a posted transfer operation from initialize_xfer or make_xfer.
+
+        Raises:
+            nixlInvalidParamError: the handle was released.
+        """
+        if handle._released:
+            raise nixlBind.nixlInvalidParamError("transfer handle was released")
+        self.agent.cancelXferReq(handle._handle)
 
     def release_xfer_handle(self, handle: nixl_xfer_handle):
         """Release a transfer handle without canceling an active transfer.
