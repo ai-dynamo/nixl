@@ -57,6 +57,7 @@ private:
     int my_rank; // Rank information
     int global_size;
     uint64_t barrier_gen;
+    uint64_t reduction_gen = 0;
     // How often barrier() polls for the other ranks. A rank leaves the barrier at its first
     // poll after the last rank arrives, so ranks leave up to one interval apart.
     std::chrono::milliseconds barrier_poll;
@@ -101,7 +102,11 @@ public:
     int sendChar(char *buffer, size_t count, int dest_rank) override;
     int recvChar(char *buffer, size_t count, int src_rank) override;
 
-    int reduceSumDouble(double *local_value, double *global_value, int dest_rank) override;
+    int
+    reduceSumDouble(double *local_value,
+                    double *global_value,
+                    int dest_rank,
+                    int num_contributors = 0) override;
 
     // Barrier synchronization
     int
