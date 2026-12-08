@@ -316,6 +316,7 @@ adaptive_dispatch_impl(
                     rank_expert_count[i] = math::encode_decode_positive<int>(rank_expert_count[i]);
                     continue;
                 }
+                // Wait for every block to publish its partial counts.
                 comm::timeout_while<kNumTimeoutCycles>([=](bool is_last_check) {
                     const auto status = ptx::ld_volatile<int64_t>(workspace_layout.get_notify_reduction_workspace_ptr() + i);
                     if ((status >> 32) == kNumLaunchSMs) {
