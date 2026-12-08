@@ -595,7 +595,7 @@ RUN if [ "$BUILD_UCX_SPCX_PLUGIN" = "true" ]; then \
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     mkdir build && \
     meson setup build/ --prefix=/usr/local/nixl --buildtype=$BUILD_TYPE -Dbuild_nixl_ep="$BUILD_NIXL_EP" \
-        -Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" -Ducx_path="$(pkg-config --variable=prefix ucx)" \
+        -Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" \
     -Dbuild_cute="$BUILD_CUTE" -Dcute_llvm_path=/usr/bin \
     -Dcudapath_lib="/usr/local/cuda/lib64" \
     -Dcudapath_inc="/usr/local/cuda/include" \

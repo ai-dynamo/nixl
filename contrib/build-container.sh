@@ -313,6 +313,7 @@ show_build_options() {
     fi
     echo "Build NIXL EP v1: $BUILD_NIXL_EP"
     echo "Build NIXL EP runtime: $BUILD_NIXL_EP_RUNTIME"
+    echo "Build CuTe: $BUILD_CUTE"
     if [ "$BUILD_INFINIA" = "true" ]; then
         echo "Infinia DDN plugin: Enabled (image: ${INFINIA_LIBS_IMAGE})"
     else
@@ -359,6 +360,7 @@ UCX_SHA="${ucx_sha}"
 UCX_SONAME_SUFFIX="${UCX_SONAME_SUFFIX}"
 BUILD_NIXL_EP="${BUILD_NIXL_EP}"
 BUILD_NIXL_EP_RUNTIME="${BUILD_NIXL_EP_RUNTIME}"
+BUILD_CUTE="${BUILD_CUTE}"
 BUILD_INFINIA="${BUILD_INFINIA}"
 INFINIA_LIBS_IMAGE="${INFINIA_LIBS_IMAGE}"
 BUILD_UCX_SPCX_PLUGIN="${BUILD_UCX_SPCX_PLUGIN}"
@@ -433,7 +435,13 @@ BUILD_ARGS+=" --build-arg UCX_REF=$UCX_REF"
 BUILD_ARGS+=" --build-arg UCX_SONAME_SUFFIX=$UCX_SONAME_SUFFIX"
 BUILD_ARGS+=" --build-arg BUILD_NIXL_EP=$BUILD_NIXL_EP"
 BUILD_ARGS+=" --build-arg BUILD_NIXL_EP_RUNTIME=$BUILD_NIXL_EP_RUNTIME"
-BUILD_ARGS+="${BUILD_CUTE:+ --build-arg BUILD_CUTE=$BUILD_CUTE}"
+cute_default=$(sed -n 's/^ARG BUILD_CUTE=//p' "$DOCKER_FILE")
+if [ -n "$cute_default" ]; then
+    BUILD_CUTE=${BUILD_CUTE:-$cute_default}
+    BUILD_ARGS+=" --build-arg BUILD_CUTE=$BUILD_CUTE"
+else
+    BUILD_CUTE=false
+fi
 BUILD_ARGS+=" --build-arg NPROC=$NPROC"
 BUILD_ARGS+=" --build-arg GRPC_NPROC=$GRPC_NPROC"
 BUILD_ARGS+=" --build-arg OS=$OS"

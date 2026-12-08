@@ -33,12 +33,13 @@ Requires UCX device support and UCX development headers
 bitcode. The example uses CUDA 13.3, CuTe DSL 4.5.1, PyTorch and cuda-python.
 
 In an activated virtual environment, from the repository root
-(`CUDA_HOME` is the toolkit root; `UCX_PREFIX` is that UCX installation):
+(`CUDA_HOME` is the toolkit root). Meson uses the UCX found by pkg-config.
+For a custom installation, pass `-Ducx_path=<UCX prefix>`.
 
 ```sh
 meson setup build --prefix="$VIRTUAL_ENV" --libdir=lib \
   -Dbuild_cute=true \
-  -Ducx_path="$UCX_PREFIX" -Dcudapath_inc="$CUDA_HOME/include" \
+  -Dcudapath_inc="$CUDA_HOME/include" \
   -Dcudapath_lib="$CUDA_HOME/lib64"
 meson compile -C build
 meson install -C build

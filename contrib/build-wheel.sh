@@ -275,7 +275,7 @@ build_wheel() {
     if [ "${BUILD_CUTE:-false}" = true ]; then
         BUILD_ARGS+=(
             -Csetup-args=-Dbuild_cute=true -Csetup-args=-Dcute_llvm_path=/usr/bin
-            -Csetup-args="-Ducx_path=$(pkg-config --variable=prefix ucx)" -Csetup-args="-Dcudapath_inc=$CUDA_HOME/include"
+            -Csetup-args="-Dcudapath_inc=$CUDA_HOME/include"
         )
     fi
     if [ "$BUILD_NIXL_EP" = "true" ]; then
