@@ -350,6 +350,12 @@ struct [[gnu::abi_tag("v2")]] nixlAgentOptionalArgs {
     nixl_blob_t traceContext;
 
     /**
+     * @var traceBaggage The application's W3C `baggage`, up to 8192 bytes of printable
+     *      ASCII, recorded with its trace.
+     */
+    nixl_blob_t traceBaggage;
+
+    /**
      * @var monitor Completion monitor to attach the transfer posted by postXferReq to.
      *              It must be constructed with the posting agent and stay alive until
      *              the transfer request is released.

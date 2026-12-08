@@ -881,6 +881,8 @@ PYBIND11_MODULE(_bindings, m) {
                const std::string &notif_msg,
                const std::vector<uintptr_t> &backends,
                bool skip_desc_merge,
+               const std::string &trace_context,
+               const std::string &trace_baggage,
                const py::bytes &custom_param) -> uintptr_t {
                 nixlXferReqH *handle = nullptr;
                 nixl_opt_args_t extra_params;
@@ -898,6 +900,8 @@ PYBIND11_MODULE(_bindings, m) {
                     extra_params.notif = notif_msg;
                 }
                 extra_params.skipDescMerge = skip_desc_merge;
+                extra_params.traceContext = trace_context;
+                extra_params.traceBaggage = trace_baggage;
                 std::vector<int> local_indices_vec;
                 std::vector<int> remote_indices_vec;
 
@@ -953,6 +957,8 @@ PYBIND11_MODULE(_bindings, m) {
             py::arg("notif_msg") = std::string(""),
             py::arg("backend") = std::vector<uintptr_t>({}),
             py::arg("skip_desc_merg") = false,
+            py::arg("trace_context") = std::string(""),
+            py::arg("trace_baggage") = std::string(""),
             py::kw_only(),
             py::arg("custom_param") = py::bytes())
         .def(
@@ -964,6 +970,8 @@ PYBIND11_MODULE(_bindings, m) {
                const std::string &remote_agent,
                const std::string &notif_msg,
                const std::vector<uintptr_t> &backends,
+               const std::string &trace_context,
+               const std::string &trace_baggage,
                const py::bytes &custom_param) -> uintptr_t {
                 nixlXferReqH *handle = nullptr;
                 nixl_opt_args_t extra_params;
@@ -975,6 +983,8 @@ PYBIND11_MODULE(_bindings, m) {
                 if (notif_msg.size() > 0) {
                     extra_params.notif = notif_msg;
                 }
+                extra_params.traceContext = trace_context;
+                extra_params.traceBaggage = trace_baggage;
                 py::gil_scoped_release release;
                 throw_nixl_exception(agent.createXferReq(
                     operation, local_descs, remote_descs, remote_agent, handle, &extra_params));
@@ -986,6 +996,8 @@ PYBIND11_MODULE(_bindings, m) {
             py::arg("remote_agent"),
             py::arg("notif_msg") = std::string(""),
             py::arg("backend") = std::vector<uintptr_t>({}),
+            py::arg("trace_context") = std::string(""),
+            py::arg("trace_baggage") = std::string(""),
             py::kw_only(),
             py::arg("custom_param") = py::bytes())
         .def(
@@ -1006,14 +1018,19 @@ PYBIND11_MODULE(_bindings, m) {
             [](nixlAgent &agent,
                uintptr_t reqh,
                std::string notif_msg,
-               nixlCompletionMonitor *monitor) -> nixl_status_t {
+               nixlCompletionMonitor *monitor,
+               const std::string &trace_context,
+               const std::string &trace_baggage) -> nixl_status_t {
                 nixl_opt_args_t extra_params;
                 nixl_status_t ret;
                 extra_params.monitor = monitor;
                 if (notif_msg.size() > 0) {
                     extra_params.notif = notif_msg;
                 }
-                if ((notif_msg.size() > 0) || (monitor != nullptr)) {
+                extra_params.traceContext = trace_context;
+                extra_params.traceBaggage = trace_baggage;
+                if ((notif_msg.size() > 0) || (monitor != nullptr) || (trace_context.size() > 0) ||
+                    (trace_baggage.size() > 0)) {
                     ret = agent.postXferReq((nixlXferReqH *)reqh, &extra_params);
                 } else {
                     ret = agent.postXferReq((nixlXferReqH *)reqh);
@@ -1024,6 +1041,8 @@ PYBIND11_MODULE(_bindings, m) {
             py::arg("reqh"),
             py::arg("notif_msg") = std::string(""),
             py::arg("monitor") = py::none(),
+            py::arg("trace_context") = std::string(""),
+            py::arg("trace_baggage") = std::string(""),
             py::call_guard<py::gil_scoped_release>())
         .def(
             "getXferStatus",
@@ -1143,12 +1162,16 @@ PYBIND11_MODULE(_bindings, m) {
             [](nixlAgent &agent,
                const std::string &remote_agent,
                const std::string &msg,
-               const std::vector<uintptr_t> &backends) {
+               const std::vector<uintptr_t> &backends,
+               const std::string &trace_context,
+               const std::string &trace_baggage) {
                 nixl_opt_args_t extra_params;
                 nixl_status_t ret;
 
                 for (uintptr_t backend : backends)
                     extra_params.backends.push_back((nixlBackendH *)backend);
+                extra_params.traceContext = trace_context;
+                extra_params.traceBaggage = trace_baggage;
 
 
                 ret = agent.genNotif(remote_agent, msg, &extra_params);
@@ -1159,6 +1182,8 @@ PYBIND11_MODULE(_bindings, m) {
             py::arg("remote_agent"),
             py::arg("msg"),
             py::arg("backends") = std::vector<uintptr_t>({}),
+            py::arg("trace_context") = std::string(""),
+            py::arg("trace_baggage") = std::string(""),
             py::call_guard<py::gil_scoped_release>())
         .def("getLocalMD",
              [](nixlAgent &agent) -> py::bytes {

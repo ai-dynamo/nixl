@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstdint>
 #include <initializer_list>
+#include <string_view>
 
 #include "common/nixl_time.h"
 #include "tracing/api/attribute.h"
@@ -43,6 +44,9 @@ suppliedIdentity(const Tracer *tracer, const nixl_blob_t &parent);
 inline void
 addAttributes(Span &span, std::initializer_list<Attribute> attributes);
 
+inline void
+addBaggage(Span &span, std::string_view baggage);
+
 template<typename Status>
 [[nodiscard]] Status
 finish(Span &span, Status status);
@@ -58,7 +62,11 @@ namespace nixl::trace {
 inline Traceable::Traceable() : Traceable(detail::currentCall()) {}
 
 inline Traceable::Traceable(const detail::Call &call)
-    : Traceable(call.tracer, generateRequestIdentity(call.tracer, suppliedContext(call.options))) {}
+    : Traceable(call.tracer, generateRequestIdentity(call.tracer, suppliedContext(call.options))) {
+    if (requestContext_.sampled()) {
+        requestBaggage_ = parseBaggage(tracer_, suppliedBaggage(call.options));
+    }
+}
 
 inline Traceable::Traceable(Tracer *tracer, const TraceIdentity &identity) noexcept
     : tracer_(tracer),
@@ -87,10 +95,20 @@ Traceable::requestIdentity() const noexcept {
     return {requestContext_, postIdentity_.requestId, postIdentity_.execution};
 }
 
+inline std::string_view
+Traceable::requestBaggage() const noexcept {
+    return requestBaggage_;
+}
+
+inline std::string_view
+Traceable::postBaggage() const noexcept {
+    return postBaggage_;
+}
+
 inline const TraceIdentity &
-Traceable::post(const nixl_blob_t &parent) {
+Traceable::post(const nixl_blob_t &parent, const nixl_blob_t &baggage) {
     if ((*postIdentity_.requestId != 0) || ((tracer_ != nullptr) && !parent.empty())) {
-        advancePost(parent);
+        advancePost(parent, baggage);
     }
     return postIdentity_;
 }
@@ -131,27 +149,34 @@ detail::requestStart(const Tracer *tracer, const TraceContext &context) noexcept
 
 } // namespace nixl::trace
 
-#define NIXL_TRACE_DETAIL_REQUEST_SCOPE_(span, tracer_ptr, identity)                    \
-    std::optional<::nixl::trace::Scope> span##_scope;                                   \
-    if (::nixl::trace::Tracer *nixl_trace_scope_tracer_ = (tracer_ptr)) {               \
-        const ::nixl::trace::TraceIdentity &nixl_trace_scope_identity_ = (identity);    \
-        if (nixl_trace_scope_identity_.context.sampled()) {                             \
-            span##_scope.emplace(nixl_trace_scope_tracer_, nixl_trace_scope_identity_); \
-        }                                                                               \
+#define NIXL_TRACE_DETAIL_REQUEST_SCOPE_(span, tracer_ptr, identity, baggage)                      \
+    std::optional<::nixl::trace::Scope> span##_scope;                                              \
+    if (::nixl::trace::Tracer *nixl_trace_scope_tracer_ = (tracer_ptr)) {                          \
+        const ::nixl::trace::TraceIdentity &nixl_trace_scope_identity_ = (identity);               \
+        if (nixl_trace_scope_identity_.context.sampled()) {                                        \
+            span##_scope.emplace(nixl_trace_scope_tracer_, nixl_trace_scope_identity_, (baggage)); \
+        }                                                                                          \
     }
 
-#define NIXL_TRACE_DETAIL_SUPPLIED_SCOPE_(span, tracer_ptr, options)                    \
-    std::optional<::nixl::trace::Scope> span##_scope;                                   \
-    if (::nixl::trace::Tracer *nixl_trace_scope_tracer_ = (tracer_ptr)) {               \
-        const nixl_opt_args_t *const nixl_trace_scope_options_ = (options);             \
-        if (const nixl_blob_t &nixl_trace_scope_parent_ =                               \
-                ::nixl::trace::suppliedContext(nixl_trace_scope_options_);              \
-            !nixl_trace_scope_parent_.empty()) {                                        \
-            const ::nixl::trace::TraceIdentity nixl_trace_scope_identity_ =             \
-                ::nixl::trace::detail::suppliedIdentity(nixl_trace_scope_tracer_,       \
-                                                        nixl_trace_scope_parent_);      \
-            span##_scope.emplace(nixl_trace_scope_tracer_, nixl_trace_scope_identity_); \
-        }                                                                               \
+#define NIXL_TRACE_DETAIL_SUPPLIED_SCOPE_(span, tracer_ptr, options)                   \
+    std::optional<::nixl::trace::Scope> span##_scope;                                  \
+    std::string_view span##_baggage;                                                   \
+    if (::nixl::trace::Tracer *nixl_trace_scope_tracer_ = (tracer_ptr)) {              \
+        const nixl_opt_args_t *const nixl_trace_scope_options_ = (options);            \
+        if (const nixl_blob_t &nixl_trace_scope_parent_ =                              \
+                ::nixl::trace::suppliedContext(nixl_trace_scope_options_);             \
+            !nixl_trace_scope_parent_.empty()) {                                       \
+            const ::nixl::trace::TraceIdentity nixl_trace_scope_identity_ =            \
+                ::nixl::trace::detail::suppliedIdentity(nixl_trace_scope_tracer_,      \
+                                                        nixl_trace_scope_parent_);     \
+            if (nixl_trace_scope_identity_.context.sampled()) {                        \
+                span##_baggage = ::nixl::trace::parseBaggage(                          \
+                    nixl_trace_scope_tracer_,                                          \
+                    ::nixl::trace::suppliedBaggage(nixl_trace_scope_options_));        \
+            }                                                                          \
+            span##_scope.emplace(                                                      \
+                nixl_trace_scope_tracer_, nixl_trace_scope_identity_, span##_baggage); \
+        }                                                                              \
     }
 
 namespace nixl::trace::detail {
@@ -170,6 +195,13 @@ inline void
 addAttributes(Span &span, std::initializer_list<Attribute> attributes) {
     if (attributes.size() != 0) {
         span.addAttributes({attributes.begin(), attributes.size()});
+    }
+}
+
+inline void
+addBaggage(Span &span, std::string_view baggage) {
+    if (span.active() && !baggage.empty()) {
+        span.addAttribute(AttributeKey::NixlBaggage, baggage);
     }
 }
 
@@ -232,7 +264,8 @@ end(Span &span, Status status) {
             nixl_trace_record_,                                                               \
             ::nixl::trace::kindOf(nixl_trace_record_),                                        \
             span##_scope->identity()) __VA_OPT__(, ) __VA_ARGS__);                            \
-    }()
+    }();                                                                                      \
+    ::nixl::trace::detail::addBaggage(span, span##_baggage)
 
 #define NIXL_TRACE_DETAIL_SAMPLED_SCOPE(span, tracer_ptr, trace_record, context, ...)     \
     ::nixl::trace::Span span = [&]() -> ::nixl::trace::Span {                             \
@@ -261,30 +294,36 @@ end(Span &span, Status status) {
                                          __VA_OPT__(, ) __VA_ARGS__);                            \
     }()
 
-#define NIXL_TRACE_DETAIL_REQUEST_SPAN(span, traceable, trace_record, ...)                      \
-    NIXL_TRACE_DETAIL_REQUEST_SCOPE_(span, (traceable).tracer(), (traceable).requestIdentity()) \
-    NIXL_TRACE_DETAIL_SAMPLED_SCOPE(                                                            \
-        span,                                                                                   \
-        (traceable).tracer(),                                                                   \
-        trace_record,                                                                           \
-        (traceable).requestIdentity().context,                                                  \
-        __VA_ARGS__ __VA_OPT__(, ){::nixl::trace::AttributeKey::NixlXferRequestId,              \
-                                   *(traceable).requestIdentity().requestId},                   \
-        {::nixl::trace::AttributeKey::NixlXferExecution, (traceable).requestIdentity().execution})
+#define NIXL_TRACE_DETAIL_REQUEST_SPAN(span, traceable, trace_record, ...)                       \
+    NIXL_TRACE_DETAIL_REQUEST_SCOPE_(                                                            \
+        span, (traceable).tracer(), (traceable).requestIdentity(), (traceable).requestBaggage()) \
+    NIXL_TRACE_DETAIL_SAMPLED_SCOPE(                                                             \
+        span,                                                                                    \
+        (traceable).tracer(),                                                                    \
+        trace_record,                                                                            \
+        (traceable).requestIdentity().context,                                                   \
+        __VA_ARGS__ __VA_OPT__(, ){::nixl::trace::AttributeKey::NixlXferRequestId,               \
+                                   *(traceable).requestIdentity().requestId},                    \
+        {::nixl::trace::AttributeKey::NixlXferExecution,                                         \
+         (traceable).requestIdentity().execution});                                              \
+    ::nixl::trace::detail::addBaggage(span, (traceable).requestBaggage())
 
-#define NIXL_TRACE_DETAIL_POST_SPAN(span, traceable, options, trace_record, ...)   \
-    const nixl_opt_args_t *const span##_options = (options);                       \
-    const ::nixl::trace::TraceIdentity &span##_identity =                          \
-        (traceable).post(::nixl::trace::suppliedContext(span##_options));          \
-    NIXL_TRACE_DETAIL_REQUEST_SCOPE_(span, (traceable).tracer(), span##_identity)  \
-    NIXL_TRACE_DETAIL_CONTEXT_SPAN(                                                \
-        span,                                                                      \
-        (traceable).tracer(),                                                      \
-        trace_record,                                                              \
-        span##_identity,                                                           \
-        __VA_ARGS__ __VA_OPT__(, ){::nixl::trace::AttributeKey::NixlXferRequestId, \
-                                   *span##_identity.requestId},                    \
-        {::nixl::trace::AttributeKey::NixlXferExecution, span##_identity.execution})
+#define NIXL_TRACE_DETAIL_POST_SPAN(span, traceable, options, trace_record, ...)      \
+    const nixl_opt_args_t *const span##_options = (options);                          \
+    const ::nixl::trace::TraceIdentity &span##_identity =                             \
+        (traceable).post(::nixl::trace::suppliedContext(span##_options),              \
+                         ::nixl::trace::suppliedBaggage(span##_options));             \
+    NIXL_TRACE_DETAIL_REQUEST_SCOPE_(                                                 \
+        span, (traceable).tracer(), span##_identity, (traceable).postBaggage())       \
+    NIXL_TRACE_DETAIL_CONTEXT_SPAN(                                                   \
+        span,                                                                         \
+        (traceable).tracer(),                                                         \
+        trace_record,                                                                 \
+        span##_identity,                                                              \
+        __VA_ARGS__ __VA_OPT__(, ){::nixl::trace::AttributeKey::NixlXferRequestId,    \
+                                   *span##_identity.requestId},                       \
+        {::nixl::trace::AttributeKey::NixlXferExecution, span##_identity.execution}); \
+    ::nixl::trace::detail::addBaggage(span, (traceable).postBaggage())
 
 #define NIXL_TRACE_DETAIL_FINISH(span, status) (::nixl::trace::detail::finish((span), (status)))
 
