@@ -1144,8 +1144,12 @@ adaptive_dispatch_impl(
         if (lane_tracks_active_domain and lane_idx != scaleout_rank_idx and stored_num_consumed != 0)
             atomicAdd(&topo.completion_usage[scaleout_peer_id(lane_idx) * ctx.num_channels + transport.channel].dispatch_consumed,
                       static_cast<unsigned long long>(stored_num_consumed));
-        if (ptx::elect_one_sync())
+        if (ptx::elect_one_sync()) {
             token_metadata_at_forward[num_tokens_processed * kNumForwardMetadataDims] = -1;
+            // Store the row count in the last allocated metadata row for reverse Combine traversal.
+            token_metadata_at_forward[(num_tokens_in_linked_list - 1) * kNumForwardMetadataDims] =
+                -num_tokens_processed - 1;
+        }
         __syncwarp();
 
         // Update linked list's ending position
