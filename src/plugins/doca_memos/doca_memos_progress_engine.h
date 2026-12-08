@@ -255,6 +255,8 @@ public:
              const nixl_xfer_op_t &operation,
              const nixl_meta_dlist_t &local,
              const nixl_meta_dlist_t &remote) const override;
+    nixl_status_t
+    checkXfer(nixlDocaMemosBackendReqH *req_h) const override;
     void
     cancelRequest(nixlDocaMemosBackendReqH *req_h) const override;
     nixl_status_t

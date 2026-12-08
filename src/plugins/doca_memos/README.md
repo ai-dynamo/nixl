@@ -300,7 +300,7 @@ The `num_tasks` parameter controls the DOCA task pool size:
 
 - With progress thread: DOCA calls run only on the progress thread; other threads communicate through a queue guarded by a short-held mutex
 - Without progress thread: no threads are created. DOCA calls are serialized by a lock held across submission, progress, and cancellation, which follows the agent's `syncMode` and is a no-op under `NIXL_THREAD_SYNC_NONE`
-- Request-handle completion state uses atomic operations, allowing `checkXfer()` to poll without acquiring the engine mutex
+- Threaded `checkXfer()` polls in-flight requests without acquiring the queue mutex. Before returning a terminal status, it takes the mutex to confirm that queued cancellation has been processed.
 
 ## Troubleshooting
 

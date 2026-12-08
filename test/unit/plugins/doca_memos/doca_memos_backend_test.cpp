@@ -2037,6 +2037,42 @@ TEST_F(DocMemosBackendTest, ExplicitCancelDropsUnsubmittedWrites_Threaded) {
     }
 }
 
+TEST_F(DocMemosBackendTest, ThreadedCanceledStatusAllowsRepostAndRelease) {
+    setupInitParams(true);
+    auto &mock = DocaMockControl::instance();
+    mock.auto_complete_tasks = true;
+    createEngine();
+
+    xferBuffers x;
+    buildXfer(x, 1, 31200, "cancel_last_");
+    nixlBackendReqH *handle = nullptr;
+    ASSERT_EQ(engine_->prepXfer(NIXL_WRITE, x.local, x.remote, "", handle), NIXL_SUCCESS);
+    {
+        auto lock = DocaMockControl::lock();
+        mock.store_completion_hook = [this, handle](const std::function<void()> &complete) {
+            // Reap the last task before the progress loop processes the queued abort.
+            engine_->cancelXfer(handle);
+            complete();
+            EXPECT_EQ(engine_->checkXfer(handle), NIXL_IN_PROG);
+        };
+    }
+
+    ASSERT_EQ(engine_->postXfer(NIXL_WRITE, x.local, x.remote, "", handle), NIXL_IN_PROG);
+    ASSERT_EQ(waitForCompletion(handle), NIXL_ERR_CANCELED);
+
+    // Repost immediately after the terminal status. Cancel the repost the same
+    // way, then release immediately after its terminal status.
+    ASSERT_EQ(engine_->postXfer(NIXL_WRITE, x.local, x.remote, "", handle), NIXL_IN_PROG);
+    ASSERT_EQ(waitForCompletion(handle), NIXL_ERR_CANCELED);
+    ASSERT_EQ(engine_->releaseReqH(handle), NIXL_SUCCESS);
+    {
+        auto lock = DocaMockControl::lock();
+        mock.store_completion_hook = {};
+    }
+    engine_->deregisterMem(x.mds[0]);
+    free(x.buffers[0]);
+}
+
 TEST_F(DocMemosBackendTest, ReleaseQueuedRequestWithNothingInFlight) {
     createEngine();
 

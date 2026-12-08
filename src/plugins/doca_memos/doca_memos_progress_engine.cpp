@@ -888,6 +888,25 @@ nixlThreadedProgressEngine::postXfer(nixlDocaMemosBackendReqH *req_h,
     return NIXL_IN_PROG;
 }
 
+nixl_status_t
+nixlThreadedProgressEngine::checkXfer(nixlDocaMemosBackendReqH *req_h) const {
+    if (!req_h) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
+    if (!req_h->allTasksCompleted()) {
+        return NIXL_IN_PROG;
+    }
+
+    // The last callback can finish before the progress thread consumes an
+    // abort. Check under the same mutex used to enqueue and retire aborts so
+    // a terminal status also means the request can be released or reposted.
+    const std::lock_guard<std::mutex> g(queueMutex_);
+    if (req_h->abortQueued_) {
+        return NIXL_IN_PROG;
+    }
+    return nixlDocaMemosProgressEngine::checkXfer(req_h);
+}
+
 void
 nixlThreadedProgressEngine::cancelRequest(nixlDocaMemosBackendReqH *req_h) const {
     {
