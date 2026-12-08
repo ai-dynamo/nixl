@@ -413,8 +413,8 @@ the plugin passes 0. When every active tracing backend times its records itself,
 as NVTX does, no clock is read for an agent event or for a phase a plugin records
 through `nixlBackendPostTrace::record()`: its timestamp is 0 and the event carries no
 `nixl.phase.timestamp_us`. UCX still passes its own `nixlTime::getUs()` reading for its
-sender phases, so they carry one. Spans keep the times the plugin passes. The phase vocabulary is closed
-so that timelines stay comparable across backends,
+sender phases, so they carry one. Spans keep the times the plugin passes. The phase
+vocabulary is closed so that timelines stay comparable across backends,
 and each phase has a fixed kind. A notification's two ends are `CommSend` and
 `CommRecv`, so a backend that builds a graph can pair them; the other phases are
 `Metadata`, since whether a wire phase sends or receives depends on the
@@ -507,11 +507,12 @@ sender's `nixl.xfer_request_id` and `nixl.xfer_execution`, and from `tbag` its
 `nixl.baggage`; a missing or malformed `treq` costs the event only the pair, and a
 `tbag` NIXL would not accept only the baggage. UCX records it inside the active-message
 callback that receives the notification, so that it precedes the notification's
-delivery through `getNotifs`; recording there allocates nothing. An agent with tracing
-off skips the tags without reading them. The event's context thus holds the request's
-trace id and the span id of the sender's `nixl::postXferReq.write` or `.read` span, the
-event's remote parent, and the event carries the same request id and execution
-number as the sender's records of that post, so its correlation id is that span's.
+delivery through `getNotifs`; recording there allocates nothing for a notification without
+baggage. An agent with tracing off skips the tags without reading them. The event's
+context thus holds the request's trace id and the span id of the sender's
+`nixl::postXferReq.write` or `.read` span, the event's remote parent, and the event
+carries the same request id and execution number as the sender's records of that post, so
+its correlation id is that span's.
 Writes and reads without a notification give the receiver nothing to observe, so
 they are traced on the sender only.
 

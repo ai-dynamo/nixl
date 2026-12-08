@@ -299,10 +299,15 @@ nixl::trace::decodeTraceTags(nixlSerDes &ser_des) {
         return std::nullopt;
     }
     requestTag tag;
-    if ((ser_des.peekBufLen("treq") == sizeof(tag)) &&
-        (ser_des.getBuf("treq", &tag, sizeof(tag)) == NIXL_SUCCESS) && (tag.requestId != 0)) {
-        identity.requestId = RequestId{tag.requestId};
-        identity.execution = tag.execution;
+    const std::optional<std::size_t> request_size = ser_des.peekBufLen("treq");
+    if (request_size == sizeof(tag)) {
+        if ((ser_des.getBuf("treq", &tag, sizeof(tag)) == NIXL_SUCCESS) && (tag.requestId != 0)) {
+            identity.requestId = RequestId{tag.requestId};
+            identity.execution = tag.execution;
+        }
+    } else if (request_size) {
+        std::string skipped(*request_size, '\0');
+        ser_des.getBuf("treq", skipped.data(), static_cast<ssize_t>(skipped.size()));
     }
     return identity;
 }
