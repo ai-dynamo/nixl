@@ -69,7 +69,7 @@ sglEnabledFromConfig([[maybe_unused]] ucp_err_handling_mode_t err_handling_mode)
 errHandlingModeFromParams(const nixl_b_params_t *custom_params) {
     const auto opt = nixl::getBackendParamOptional<std::string>(
         custom_params, std::string(nixl_ucx_err_handling_param_name));
-    return opt ? ucx_err_mode_from_string(*opt) : nixl_ucx_default_err_handling_mode;
+    return opt ? ucx_err_mode(ucx_err_mode_from_string(*opt)) : ucx_err_mode();
 }
 } // namespace
 
@@ -114,6 +114,7 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params, size_t nu
       sharedWorkerIndex_(1),
       sglEnabled_(sglEnabledFromConfig(errHandlingMode_)),
       traceSink_(init_params.traceSink) {
+    NIXL_DEBUG << "UCX error handling mode " << ucx_err_mode_to_string(errHandlingMode_);
     std::vector<std::string> devs; /* Empty vector */
     nixl_b_params_t *custom_params = init_params.customParams;
 
@@ -139,10 +140,17 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params, size_t nu
     const auto engine_config =
         nixl::getBackendParamDefaulted(custom_params, "engine_config", std::string());
 
+    // Dedicated threads progress their workers concurrently with the agent's calls into them
+    // (connect, rkey unpack, disconnect) under any agent lock mode.
+    // TODO: remove once access to dedicated workers is properly serialized.
+    const nixl_thread_sync_t sync_mode = (num_dedicated_workers > 0) ?
+        nixl_thread_sync_t::NIXL_THREAD_SYNC_RW :
+        init_params.syncMode;
+
     uc = std::make_unique<nixlUcxContext>(devs,
                                           init_params.enableProgTh,
                                           num_workers,
-                                          init_params.syncMode,
+                                          sync_mode,
                                           num_device_channels,
                                           engine_config,
                                           localAgent,

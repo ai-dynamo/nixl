@@ -383,8 +383,9 @@ class nixlAgent {
          *
          * @param  req_hndl      Transfer request handle obtained from makeXferReq/createXferReq
          * @param  info [out]    Output trace identity, set only on success
-         * @return nixl_status_t NIXL_ERR_NOT_FOUND if the request has no trace identity,
-         *                       or another error code if call was not successful
+         * @return nixl_status_t NIXL_ERR_NOT_FOUND if the request has no trace identity
+         *                       or its latest post was not recorded, or another error
+         *                       code if call was not successful
          */
         nixl_status_t
         getXferTraceInfo(const nixlXferReqH *req_hndl, nixl_xfer_trace_info_t &info) const;
