@@ -268,7 +268,12 @@ public:
     setupAgentWatcher(const std::string &agent_name, int64_t revision) {
         if (agentWatchers_.find(agent_name) != agentWatchers_.end()) {
             // Expected: fetchRemote re-arms after every successful fetch, and
-            // this is what keeps watchers from stacking up per fetch.
+            // this is what keeps watchers from stacking up per fetch. The
+            // existing watcher is kept and this fetch's revision is unused: it
+            // started at an earlier revision, so it already covers this one
+            // (unless its stream failed, which is logged and not recovered).
+            // The revision is only used when no watcher exists, i.e. on the
+            // first fetch or after an invalidation erased the watcher.
             NIXL_DEBUG << "Watcher already registered for agent: " << agent_name;
             return;
         }
@@ -276,12 +281,11 @@ public:
         // done inside the Watcher callback).
         const auto process_response = [this, agent_name](etcd::Response response) -> void {
             if (!response.is_ok() || response.compact_revision() > 0) {
-                // The watch is dead (e.g. its start revision was compacted), so a
-                // DELETE may have been lost. Invalidate; a later fetch re-arms.
+                // Not queued for invalidation: erasing a watcher whose stream
+                // failed can block in ~Watcher, and a queued eviction could
+                // drop metadata reloaded by a later fetch.
                 NIXL_ERROR << "Watcher failed to watch agent " << agent_name
                            << " from etcd: " << response.error_message();
-                const std::lock_guard lock(invalidatedAgentsMutex_);
-                invalidatedAgents_.push_back(agent_name);
                 return;
             }
             NIXL_DEBUG << "Watcher received " << response.events().size() << " events from etcd";
