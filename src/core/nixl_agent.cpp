@@ -282,12 +282,6 @@ nixlXferReqH::updateRequestStats(nixlTelemetry *telemetry_pub,
                << duration.count() << "us.";
 }
 
-void
-nixlXferReqH::traceFailure() const {
-    const nixl::trace::Attribute status_attr{nixl::trace::AttributeKey::NixlStatus, status};
-    traceable_.trace(nixl::trace::Record::XferError, status_attr);
-}
-
 nixlDlistH::nixlDlistH(const std::string &remote_agent,
                        descs_t &&descs,
                        const nixl_remote_section_weak_t &remote_section_ref)

@@ -98,12 +98,10 @@ private:
         if (status == NIXL_SUCCESS) {
             traceable_.trace(nixl::trace::Record::XferComplete);
         } else if (status < 0) {
-            traceFailure();
+            traceable_.trace(nixl::trace::Record::XferError,
+                             nixl::trace::Attribute{nixl::trace::AttributeKey::NixlStatus, status});
         }
     }
-
-    [[gnu::cold, gnu::noinline]] void
-    traceFailure() const;
 
     nixlBackendEngine *engine = nullptr;
     nixlBackendReqH *backendHandle = nullptr;
