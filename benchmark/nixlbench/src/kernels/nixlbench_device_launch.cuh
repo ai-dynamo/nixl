@@ -32,6 +32,9 @@ struct nixlbenchDeviceCounters {
  *
  * Each group signals independently using @c nixlAtomicAdd over channel @c group_id%channelNum.
  * Duration outputs contain @c numIterations * num_groups entries in iteration-major order.
+ *
+ * With @a read set, groups GET their regions instead (GPUNETIO). GET is one-sided: the counter is
+ * not signaled, and the launcher returns the first device failure.
  */
 struct nixlbenchDeviceXferParams {
     nixlMemViewH localMvh; ///< Local memory view from prepMemView
@@ -43,7 +46,22 @@ struct nixlbenchDeviceXferParams {
     unsigned channelNum; ///< Logical channels shared by groups using group_id % channelNum
     uint64_t *postDurationNs; ///< Per-iteration, per-group PUT posting duration output
     uint64_t *xferDurationNs; ///< Per-iteration, per-group completion polling duration output
+    bool read = false; ///< GET the regions instead of PUT
 };
+
+/**
+ * @brief Loads the kernels and device variables of @ref nixlbenchLaunchDevicePut into the current
+ * device's context.
+ *
+ * With lazy module loading (CUDA_MODULE_LOADING=LAZY, the CUDA default), CUDA loads a module when
+ * one of its kernels or variables is first used, and the load waits for the kernels running on
+ * the device. A GPUNETIO backend keeps a progress kernel running while it exists, so call this
+ * before creating the backend.
+ *
+ * @return NIXL_SUCCESS, or NIXL_ERR_BACKEND if CUDA cannot load them.
+ */
+nixl_status_t
+nixlbenchLoadDeviceKernels();
 
 /**
  * @brief Launches @ref nixlbenchPutKernel with a 1-D block of @a block_threads threads.
@@ -64,7 +82,8 @@ struct nixlbenchDeviceXferParams {
  * @return NIXL_SUCCESS if the kernel launches and synchronizes without CUDA runtime errors;
  *         NIXL_ERR_INVALID_PARAM for invalid parameters;
  *         NIXL_ERR_BACKEND for CUDA launch or synchronization failures.
- *         Device transfer failures are reported separately through the remote error counter.
+ *         PUT failures are reported separately through the remote error counter; with
+ *         @a params.read, the first failing GET status is returned instead.
  */
 nixl_status_t
 nixlbenchLaunchDevicePut(const nixlbenchDeviceXferParams &params, unsigned block_threads);

@@ -36,7 +36,7 @@ EXTRA_BUILD_ARGS=${3:-""}
 NIXL_BUILD_DIR=${NIXL_BUILD_DIR:-nixl_build}
 NIXLBENCH_BUILD_DIR=${NIXLBENCH_BUILD_DIR:-nixlbench_build}
 # UCX_VERSION is the version of UCX to build override default with env variable.
-UCX_VERSION=${UCX_VERSION:-v1.23.x}
+UCX_VERSION=${UCX_VERSION:-v1.24.x}
 # LIBFABRIC_VERSION is the version of libfabric to build override default with env variable.
 LIBFABRIC_VERSION=${LIBFABRIC_VERSION:-v2.7.0}
 # Abseil and gRPC versions for consistent toolchain build.
@@ -207,23 +207,13 @@ else
         mpmath typing-extensions sympy numpy \
         networkx MarkupSafe fsspec filelock jinja2 nanobind
 
-    # Use system torch if present (>=2.7), else install it from the CUDA-matched
-    # PyTorch index. Detection mirrors contrib/Dockerfile (#1383); the
-    # nvcr.io/nvidia/pytorch base ships torch and has no cu133 wheel index.
+    # Use system torch if present (>=2.7), else install it from the PyTorch
+    # index; the nvcr.io/nvidia/pytorch base ships torch.
     if _torch_check_err=$(python3 -c "import torch; v=torch.__version__.split('.')[:2]; assert (int(v[0]),int(v[1])) >= (2,7)" 2>&1); then
         echo "Using PyTorch from system site-packages"
     else
         echo "System torch check failed: ${_torch_check_err}" >&2
-        cuda_version=$(nvcc --version | grep -oP 'release \K[0-9]+\.[0-9]+')
-        if [ -z "$cuda_version" ]; then
-            echo "ERROR: unable to determine CUDA version from nvcc" >&2
-            exit 1
-        fi
-        if [ "${cuda_version%%.*}" = "13" ]; then
-            torch_cu_tag="cu130"
-        else
-            torch_cu_tag="cu$(echo "${cuda_version}" | tr -d .)"
-        fi
+        torch_cu_tag="cu130"
         $SUDO pip3 --no-cache-dir install --break-system-packages \
             --index-url "https://download.pytorch.org/whl/${torch_cu_tag}" torch
     fi
@@ -489,6 +479,28 @@ else
     )
 fi # PRE_INSTALLED_UCX_ENV end
 
+if [ -n "$DOCA_KV_ENV" ]; then
+    echo "DOCA_KV_ENV is set, installing DOCA KV"
+    # libb2 is a DOCA_MEMOS plugin dependency. liburing is held for the meson wrap;
+    # DOCA KV needs the system one.
+    $SUDO apt-get -qq install -y --no-install-recommends --allow-change-held-packages liburing2 liburing-dev libb2-dev
+    # DOCA 3.6 is the first release with the doca_kv_* API the plugin uses. Every DOCA
+    # SDK package moves to it, so no 3.5 library is left to link against 3.6's doca-common.
+    DOCA_OS=$(. /etc/os-release && echo "${ID}${VERSION_ID}")
+    DOCA_REPO_ARCH=$([ "$ARCH" = "aarch64" ] && echo arm64-sbsa || echo x86_64)
+    DOCA_REPO="https://artifactory.nvidia.com/artifactory/sw-ete-infra-mlnx-repo-remote/doca/3.6.0/${DOCA_OS}/${DOCA_REPO_ARCH}"
+    curl -fsSL --retry 3 "${DOCA_REPO}/doca_keyring.gpg" | $SUDO tee /usr/share/keyrings/doca-3.6.gpg >/dev/null
+    echo "deb [signed-by=/usr/share/keyrings/doca-3.6.gpg] ${DOCA_REPO} ./" | $SUDO tee /etc/apt/sources.list.d/doca-3.6.list
+    $SUDO apt-get -qq update
+    DOCA_PKGS=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' | awk '$1 == "ii" && $2 ~ /^(lib)?doca-sdk-/ {print $2}')
+    $SUDO apt-get -qq install -y --no-install-recommends --allow-change-held-packages libdoca-sdk-kv-dev ${DOCA_PKGS}
+    DOCA_VERSIONS=$(pkg-config --modversion doca-common doca-kv doca-gpunetio doca-verbs doca-telemetry-exporter | sort -u)
+    if [ "$(echo "${DOCA_VERSIONS}" | wc -l)" != 1 ]; then
+        echo "ERROR: the DOCA libraries resolve to different versions:" ${DOCA_VERSIONS} >&2
+        exit 1
+    fi
+fi
+
 $SUDO rm -rf ${BUILD_TMP}
 
 # Disabling CUDA IPC not to use NVLINK, as it slows down local
@@ -500,6 +512,13 @@ if [ -n "$PRE_INSTALLED_NIXL_ENV" ]; then
 else
     if [ "${BUILD_NIXL_EP}" = "true" ]; then
         EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} -Dbuild_nixl_ep=true"
+    fi
+    # Build the GPUNETIO device API with DOCA 3.5+, so CI compiles it and nixlbench runs it.
+    if pkg-config --atleast-version=3.5 doca-gpunetio 2>/dev/null; then
+        EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} -Dgpunetio_device_api=enabled"
+    fi
+    if [ "${BUILD_NIXL_EP_RUNTIME:-false}" = "true" ]; then
+        EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} -Dbuild_nixl_ep_runtime=true"
     fi
     # When NIXL_PYTHON is set (currently only by test-dl-ep-matrix.yaml), build and
     # install NIXL EP against vLLM's Python/Torch venv to prevent ABI mismatches.
@@ -528,6 +547,18 @@ else
     # cp ${BUILD_DIR}/nixl.pc ${INSTALL_DIR}/lib/pkgconfig/nixl.pc
 
     cd benchmark/nixlbench
-    meson setup ${NIXLBENCH_BUILD_DIR} -Dnixl_path=${INSTALL_DIR} -Dprefix=${INSTALL_DIR}
+    if ! meson setup ${NIXLBENCH_BUILD_DIR} -Dnixl_path=${INSTALL_DIR} -Dprefix=${INSTALL_DIR}; then
+        cat "${NIXLBENCH_BUILD_DIR}/meson-logs/meson-log.txt"
+        exit 1
+    fi
+    # GPU CI expects the device GET path when DOCA is available. Keep failures visible:
+    # a failed optional compiler probe otherwise only disables the feature in the summary.
+    if $HAS_GPU && pkg-config --atleast-version=3.5 doca-gpunetio 2>/dev/null; then
+        if ! meson introspect --targets "${NIXLBENCH_BUILD_DIR}" | grep -F -- '-DNIXLBENCH_GPUNETIO_DEVICE_API' >/dev/null; then
+            cat "${NIXLBENCH_BUILD_DIR}/meson-logs/meson-log.txt"
+            echo "GPUNETIO Device API compiler probe failed; see the compiler output above" >&2
+            exit 1
+        fi
+    fi
     ninja -j"$NPROC" -C ${NIXLBENCH_BUILD_DIR} && ninja -j"$NPROC" -C ${NIXLBENCH_BUILD_DIR} install
 fi

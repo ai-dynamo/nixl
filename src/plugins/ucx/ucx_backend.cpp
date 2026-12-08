@@ -40,15 +40,26 @@
 #include "device/proxy/proxy_config.h"
 
 namespace {
+/**
+ * @brief SGL offload from config, disabled when the error-handling mode is failover
+ */
 [[nodiscard]] bool
-sglEnabledFromConfig() {
-    const bool enabled = nixl::config::getValueDefaulted("NIXL_UCX_SGL_ENABLE", false);
+sglEnabledFromConfig([[maybe_unused]] ucp_err_handling_mode_t err_handling_mode) {
+    // TODO: Remove NIXL_PLUGIN_UCX_SGL_ENABLE once SGL has had enough field exposure.
+    const auto configured =
+        nixl::config::getValueOptional<bool>("NIXL_PLUGIN_UCX_SGL_ENABLE", "NIXL_UCX_SGL_ENABLE");
 #ifdef HAVE_UCX_SGL_API
+    const bool enabled = configured.value_or(true);
+    if (enabled && isFailoverErrHandlingMode(err_handling_mode)) {
+        NIXL_DEBUG << "UCX SGL offload is not supported with failover error handling,"
+                   << " disabling SGL offload";
+        return false;
+    }
     NIXL_DEBUG << "UCX SGL offload " << (enabled ? "enabled" : "disabled");
     return enabled;
 #else
-    if (enabled) {
-        NIXL_WARN << "NIXL_UCX_SGL_ENABLE is set but NIXL was built without UCX SGL support";
+    if (configured.value_or(false)) {
+        NIXL_WARN << "NIXL_PLUGIN_UCX_SGL_ENABLE is set but NIXL was built without UCX SGL support";
     }
     return false;
 #endif
@@ -58,7 +69,7 @@ sglEnabledFromConfig() {
 errHandlingModeFromParams(const nixl_b_params_t *custom_params) {
     const auto opt = nixl::getBackendParamOptional<std::string>(
         custom_params, std::string(nixl_ucx_err_handling_param_name));
-    return opt ? ucx_err_mode_from_string(*opt) : UCP_ERR_HANDLING_MODE_PEER;
+    return opt ? ucx_err_mode(ucx_err_mode_from_string(*opt)) : ucx_err_mode();
 }
 } // namespace
 
@@ -100,8 +111,9 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params, size_t nu
                             nixl_backend_capability_t::TRACE_CONTEXT),
       errHandlingMode_(errHandlingModeFromParams(init_params.customParams)),
       sharedWorkerIndex_(1),
-      sglEnabled_(sglEnabledFromConfig()),
+      sglEnabled_(sglEnabledFromConfig(errHandlingMode_)),
       traceSink_(init_params.traceSink) {
+    NIXL_DEBUG << "UCX error handling mode " << ucx_err_mode_to_string(errHandlingMode_);
     std::vector<std::string> devs; /* Empty vector */
     nixl_b_params_t *custom_params = init_params.customParams;
 
@@ -127,14 +139,22 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params, size_t nu
     const auto engine_config =
         nixl::getBackendParamDefaulted(custom_params, "engine_config", std::string());
 
+    // Dedicated threads progress their workers concurrently with the agent's calls into them
+    // (connect, rkey unpack, disconnect) under any agent lock mode.
+    // TODO: remove once access to dedicated workers is properly serialized.
+    const nixl_thread_sync_t sync_mode = (num_dedicated_workers > 0) ?
+        nixl_thread_sync_t::NIXL_THREAD_SYNC_RW :
+        init_params.syncMode;
+
     uc = std::make_unique<nixlUcxContext>(devs,
                                           init_params.enableProgTh,
                                           num_workers,
-                                          init_params.syncMode,
+                                          sync_mode,
                                           num_device_channels,
                                           engine_config,
                                           localAgent,
-                                          vram_memtype_hint_policy);
+                                          vram_memtype_hint_policy,
+                                          errHandlingMode_);
 
     uc->warnAboutHardwareSupportMismatch();
 
@@ -426,7 +446,7 @@ nixl_status_t nixlUcxEngine::prepXfer (const nixl_xfer_op_t &operation,
     handle = new nixlUcxBackendReqH(getSharedWorker(worker_id).get());
 
 #ifdef HAVE_UCX_SGL_API
-    if (sglEnabled_ && operation == NIXL_WRITE) {
+    if (sglEnabled_) {
         return prepXferSgl(local, remote, handle);
     }
 #endif
@@ -504,7 +524,7 @@ nixlUcxEngine::prepXferSgl(const nixl_meta_dlist_t &local,
 }
 
 nixl_status_t
-nixlUcxEngine::sendXferSgl(nixlBackendReqH *handle) const {
+nixlUcxEngine::sendXferSgl(nixl_xfer_op_t operation, nixlBackendReqH *handle) const {
     const auto int_handle = static_cast<nixlUcxBackendReqH *>(handle);
     NIXL_ASSERT(int_handle->sgl);
     auto &sgl = *int_handle->sgl;
@@ -515,7 +535,7 @@ nixlUcxEngine::sendXferSgl(nixlBackendReqH *handle) const {
     int_handle->init(conn, *ep);
 
     nixlUcxReq req;
-    const nixl_status_t post_ret = sgl.post(*ep, req);
+    const nixl_status_t post_ret = sgl.post(operation, *ep, req);
     if (int_handle->append(post_ret, req) != NIXL_SUCCESS) {
         return post_ret;
     }
@@ -540,11 +560,11 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
     }
 
 #ifdef HAVE_UCX_SGL_API
-    if (sglEnabled_ && operation == NIXL_WRITE) {
+    if (sglEnabled_) {
         if (!int_handle->sgl) {
             int_handle->sgl.emplace(local, remote, worker_id, start_idx, end_idx);
         }
-        return sendXferSgl(handle);
+        return sendXferSgl(operation, handle);
     }
 #endif
 
@@ -765,10 +785,9 @@ nixlUcxEngine::buildNotif(const std::string &msg,
 nixl_status_t
 nixlUcxEngine::notifSendPriv(const std::string &remote_agent,
                              const std::string &msg,
-                             const nixlUcxEp &ep,
-                             nixlUcxReq *req) const {
+                             const nixlUcxEp &ep) const {
     return ep.sendAm(
-        nixl::ucx::am_cb_op_t::NOTIF_STR, buildNotif(msg, nullptr), UCP_AM_SEND_FLAG_EAGER, req);
+        nixl::ucx::am_cb_op_t::NOTIF_STR, buildNotif(msg, nullptr), UCP_AM_SEND_FLAG_EAGER);
 }
 
 ucx_connection_ptr_t

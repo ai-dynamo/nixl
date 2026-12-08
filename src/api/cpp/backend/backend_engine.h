@@ -28,20 +28,6 @@
 
 constexpr size_t MAX_TELEMETRY_QUEUE_SIZE = 1000;
 
-enum class nixl_backend_capability_t : uint64_t {
-    NONE = 0,
-    REMOTE = 1ULL << 0,
-    LOCAL = 1ULL << 1,
-    NOTIF = 1ULL << 2,
-    TRACE_CONTEXT = 1ULL << 3,
-};
-
-[[nodiscard]] constexpr nixl_backend_capability_t
-operator|(nixl_backend_capability_t a, nixl_backend_capability_t b) noexcept {
-    return static_cast<nixl_backend_capability_t>(static_cast<uint64_t>(a) |
-                                                  static_cast<uint64_t>(b));
-}
-
 // Base backend engine class for different backend implementations
 class nixlBackendEngine {
     private:
@@ -51,6 +37,19 @@ class nixlBackendEngine {
         std::vector<nixlTelemetryEvent> telemetryEvents_;
         std::mutex telemetryEventsMutex_;
         const nixl_backend_capability_t capabilities_;
+
+        [[nodiscard]] nixl_status_t
+        notImplemented(nixl_backend_capability_t cap, const char *func) const {
+            const auto name = nixlEnumStrings::backendCapabilityStr(cap);
+            if (supportsCapability(cap)) {
+                NIXL_ERROR << "backend '" << backendType << "' has capability " << name
+                           << " but does not implement " << func;
+                return NIXL_ERR_BACKEND;
+            }
+            NIXL_ERROR << "backend '" << backendType << "' does not have capability " << name
+                       << " needed by " << func;
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
 
     protected:
         // Members that can be accessed by the child (localAgent cannot be modified)
@@ -131,8 +130,7 @@ class nixlBackendEngine {
             return supportsCapability(nixl_backend_capability_t::LOCAL);
         }
 
-        // Determines if a backend supports sending notifications. Related methods are not
-        // pure virtual, and return errors, as parent shouldn't call if supportsNotif is false.
+        // Deprecated: declare the NOTIF capability in the constructor instead.
         virtual bool
         supportsNotif() const {
             return supportsCapability(nixl_backend_capability_t::NOTIF);
@@ -141,6 +139,33 @@ class nixlBackendEngine {
         [[nodiscard]] bool
         supportsCapability(nixl_backend_capability_t cap) const noexcept {
             return (static_cast<uint64_t>(capabilities_) & static_cast<uint64_t>(cap)) != 0;
+        }
+
+        /**
+         * @brief  Get all capabilities of this backend, as the agent and applications see them.
+         *
+         * REMOTE, LOCAL and NOTIF come from supportsRemote(), supportsLocal() and the
+         * deprecated supportsNotif(), which a backend may still override. All other flags
+         * come from the capabilities passed to the constructor.
+         *
+         * @return Combination of nixl_backend_capability_t flags
+         */
+        [[nodiscard]] nixl_backend_capability_t
+        getCapabilities() const {
+            constexpr auto queried = nixl_backend_capability_t::REMOTE |
+                nixl_backend_capability_t::LOCAL | nixl_backend_capability_t::NOTIF;
+            auto result = static_cast<nixl_backend_capability_t>(
+                static_cast<uint64_t>(capabilities_) & ~static_cast<uint64_t>(queried));
+            if (supportsRemote()) {
+                result = result | nixl_backend_capability_t::REMOTE;
+            }
+            if (supportsLocal()) {
+                result = result | nixl_backend_capability_t::LOCAL;
+            }
+            if (supportsNotif()) {
+                result = result | nixl_backend_capability_t::NOTIF;
+            }
+            return result;
         }
 
         virtual nixl_mem_list_t getSupportedMems() const = 0;  // TODO: Return by const-reference and mark noexcept?
@@ -184,7 +209,8 @@ class nixlBackendEngine {
         // Use a handle to progress backend engine and see if a transfer is completed or not
         virtual nixl_status_t checkXfer(nixlBackendReqH* handle) const = 0;
 
-        //Backend aborts the transfer if necessary, and destructs the relevant objects
+        // Release the request; a non-success result must preserve the handle.
+        // Core refuses release while checkXfer reports NIXL_IN_PROG; release does not cancel.
         virtual nixl_status_t releaseReqH(nixlBackendReqH* handle) const = 0;
 
         // Prepare a memory view for remote buffers
@@ -244,15 +270,15 @@ class nixlBackendEngine {
             return NIXL_ERR_BACKEND;
         }
 
-
-        // *** Needs to be implemented if supportsNotif() is true *** //
-
         // Populate an empty received notif list. Elements are released within backend then.
-        virtual nixl_status_t getNotifs(notif_list_t &notif_list) { return NIXL_ERR_BACKEND; }
+        virtual nixl_status_t
+        getNotifs(notif_list_t &notif_list) {
+            return notImplemented(nixl_backend_capability_t::NOTIF, __func__);
+        }
 
         // Generates a standalone notification, not bound to a transfer.
         virtual nixl_status_t genNotif(const std::string &remote_agent, const std::string &msg) const {
-            return NIXL_ERR_BACKEND;
+            return notImplemented(nixl_backend_capability_t::NOTIF, __func__);
         }
 
 
@@ -279,6 +305,17 @@ class nixlBackendEngine {
                          nixl_cost_t &method,
                          const nixl_opt_args_t *extra_params = nullptr) const {
             return NIXL_ERR_NOT_SUPPORTED;
+        }
+
+        // Starts the cancellation of an in-flight transfer. It must not block or free the
+        // handle. The checkXfer() return codes keep their meaning. A requested cancellation only
+        // makes NIXL_ERR_CANCELED more likely. The transfer can still end with any status.
+        // The backend logs its own errors. The agent calls it only if capabilities() has
+        // XFER_CANCEL, and may call it repeatedly for one handle.
+        virtual void
+        cancelXfer(nixlBackendReqH *handle) const {
+            NIXL_DEBUG << "backend '" << backendType
+                       << "' does not support canceling transfer requests";
         }
 };
 #endif

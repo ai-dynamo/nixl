@@ -124,22 +124,6 @@ RequestPool::release(nixlLibfabricReq *req) const {
     free_indices_.push(idx);
 }
 
-nixlLibfabricReq *
-RequestPool::findByContext(void *context) const {
-    std::lock_guard<std::mutex> lock(pool_mutex_);
-
-    if (!context) {
-        return nullptr;
-    }
-
-    // Since fi_context2 ctx is the first member of nixlLibfabricReq,
-    // we can directly cast the context pointer to the request pointer
-    nixlLibfabricReq *req = reinterpret_cast<nixlLibfabricReq *>(context);
-
-    NIXL_TRACE << "From context the request xfer_id is : " << req->xfer_id;
-    return req;
-}
-
 size_t
 RequestPool::getActiveRequestCount() const {
     std::lock_guard<std::mutex> lock(pool_mutex_);
@@ -801,6 +785,73 @@ nixlLibfabricRail::setHandshakeCallback(std::function<void(const std::string &)>
 void
 nixlLibfabricRail::setProgressThreadEnabled(bool enabled) {
     progress_thread_enabled_ = enabled;
+}
+
+void
+nixlLibfabricRail::addVramDevice(int device_id) {
+    if (device_id < 0) {
+        return;
+    }
+    const std::lock_guard<std::mutex> lock(vram_devices_mutex_);
+    ++vram_device_refs_[device_id];
+    updateVramDeviceLocked();
+}
+
+void
+nixlLibfabricRail::removeVramDevice(int device_id) {
+    const std::lock_guard<std::mutex> lock(vram_devices_mutex_);
+    auto it = vram_device_refs_.find(device_id);
+    if (it == vram_device_refs_.end()) {
+        return;
+    }
+    if (--it->second == 0) {
+        vram_device_refs_.erase(it);
+    }
+    updateVramDeviceLocked();
+}
+
+void
+nixlLibfabricRail::updateVramDeviceLocked() {
+    // Most live registrations wins. std::map iterates in device order, so a tie keeps the lower id.
+    int selected = VRAM_DEVICE_NONE;
+    size_t selected_refs = 0;
+    for (const auto &[device_id, refs] : vram_device_refs_) {
+        if (refs > selected_refs) {
+            selected = device_id;
+            selected_refs = refs;
+        }
+    }
+    vram_device_id_.store(selected, std::memory_order_relaxed);
+
+    if (vram_device_refs_.size() > 1 && !vram_shared_warned_) {
+        vram_shared_warned_ = true;
+        std::string devices;
+        for (const auto &[device_id, refs] : vram_device_refs_) {
+            devices += (devices.empty() ? "" : ", ") + std::to_string(device_id);
+        }
+        NIXL_WARN << "Rail " << rail_id << " has VRAM from CUDA devices " << devices
+                  << ". Progress uses device " << selected
+                  << ", so same-host (shm) RMA into the other devices' buffers may be slower";
+    }
+}
+
+void
+nixlLibfabricRail::applyVramDeviceForProgress() const {
+#ifdef HAVE_CUDA
+    const int device_id = vram_device_id_.load(std::memory_order_relaxed);
+    if (device_id < 0) {
+        return;
+    }
+    int current_device = -1;
+    if (cudaGetDevice(&current_device) == cudaSuccess && current_device == device_id) {
+        return;
+    }
+    const cudaError_t cuda_ret = cudaSetDevice(device_id);
+    if (cuda_ret != cudaSuccess) {
+        NIXL_WARN << "Failed to set CUDA device " << device_id << " for progress on rail "
+                  << rail_id << ": " << cudaGetErrorString(cuda_ret);
+    }
+#endif
 }
 
 bool
@@ -1740,11 +1791,11 @@ nixlLibfabricRail::registerMemory(void *buffer,
                 // AMD ROCr memory registration
                 // ROCr uses HSA agent handles for device identification.
                 // The device_id corresponds to the GPU index (0-based).
-                // The device.rocr union member was added in libfabric v2.3; on
+                // The device.rocr union member was added in libfabric v2.5; on
                 // older libfabric the union has no rocr member (and the EFA
                 // provider ignores the device handle for ROCr), so the
                 // zero-initialized union is sufficient.
-#if FI_VERSION(FI_MAJOR_VERSION, FI_MINOR_VERSION) >= FI_VERSION(2, 3)
+#if FI_VERSION(FI_MAJOR_VERSION, FI_MINOR_VERSION) >= FI_VERSION(2, 5)
                 mr_attr.device.rocr = device_id;
 #endif
                 NIXL_DEBUG << "ROCr memory registration - iface: FI_HMEM_ROCR, device_id: "
@@ -2043,18 +2094,12 @@ nixlLibfabricRail::findRequestFromContext(void *context) const {
         NIXL_ERROR << "Null context provided to findRequestFromContext on rail " << rail_id;
         return nullptr;
     }
-    // Try control pool first
-    nixlLibfabricReq *req = control_request_pool_.findByContext(context);
-    if (req) {
-        return req;
-    }
-    // Try data pool
-    req = data_request_pool_.findByContext(context);
-    if (req) {
-        return req;
-    }
-    NIXL_ERROR << "No request found for context " << context << " on rail " << rail_id;
-    return nullptr;
+    // Every request is posted with &req->ctx as its context, and ctx is the first member of
+    // nixlLibfabricReq (static_assert in libfabric_rail.h), so the context is the request itself.
+    // Neither pool needs to be consulted or locked.
+    nixlLibfabricReq *req = reinterpret_cast<nixlLibfabricReq *>(context);
+    NIXL_TRACE << "From context the request xfer_id is : " << req->xfer_id;
+    return req;
 }
 
 fi_info *

@@ -56,6 +56,22 @@
       }
     },
     {
+      "//": "Staging Docker images — older than 2 days",
+      "aql": {
+        "items.find": {
+          "$and": [
+            { "repo": "sw-nbu-swx-nixl-docker-local" },
+            { "path": { "$match": "ci/*/nixl-wheel-base-nightly-*/staging-*" } },
+            { "$or": [
+              { "name": "manifest.json" },
+              { "name": "list.manifest.json" }
+            ]},
+            { "modified": { "$before": "2d" } }
+          ]
+        }
+      }
+    },
+    {
       "//": "Verification PyPI wheels — older than 3 months",
       "aql": {
         "items.find": {
@@ -64,7 +80,8 @@
             { "path": { "$match": "verification/**" } },
             { "$or": [
               { "name": { "$match": "*.whl" } },
-              { "name": "build-manifest.json" }
+              { "name": "build-manifest.json" },
+              { "name": { "$match": "wheel-inspection.*" } }
             ]},
             { "modified": { "$before": "3mo" } }
           ]
