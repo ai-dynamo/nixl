@@ -40,6 +40,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 
 #include "common/nixl_time.h"
 #include "nixl_types.h"
@@ -69,7 +70,7 @@ makeAgentTracer(const std::string &name);
  * @brief A traced object's trace state: the context and request id it was
  *        created with, and the context and execution number of its latest post,
  *        whose parent is the span supplied to that post or else the request's
- *        span.
+ *        span, each with the application's baggage when sampled.
  */
 class Traceable {
 public:
@@ -92,8 +93,15 @@ public:
     [[nodiscard]] TraceIdentity
     requestIdentity() const noexcept;
 
+    [[nodiscard]] std::string_view
+    requestBaggage() const noexcept;
+
+    [[nodiscard]] std::string_view
+    postBaggage() const noexcept;
+
     [[nodiscard]] const TraceIdentity &
-    post(const nixl_blob_t &parent = noSuppliedContext);
+    post(const nixl_blob_t &parent = noSuppliedContext,
+         const nixl_blob_t &baggage = noSuppliedBaggage);
 
     [[nodiscard]] bool
     recording() const noexcept;
@@ -114,7 +122,7 @@ private:
     emitRequestSpan() const noexcept;
 
     void
-    advancePost(const nixl_blob_t &parent);
+    advancePost(const nixl_blob_t &parent, const nixl_blob_t &baggage);
 
     void
     emitEvent(Record record) const;
@@ -129,19 +137,23 @@ private:
     const TraceContext requestContext_;
     TraceIdentity postIdentity_;
     const nixlTime::us_t createdAt_;
+    std::string requestBaggage_;
+    std::string postBaggage_;
 };
 
 /**
- * @brief Makes @p identity current on the calling thread until it
- *        ends, so a backend called meanwhile reads it through its sink's
- *        currentIdentity().
+ * @brief Makes @p identity and @p baggage current on the calling thread until it
+ *        ends, so a backend called meanwhile reads them through its sink's
+ *        currentIdentity() and currentBaggage().
  *        Scopes nest; a scope without a tracer does nothing. A scope whose
  *        context is valid and sampled also pushes it to the tracer's backends
  *        for its lifetime, to correlate records across threads.
  */
 class Scope {
 public:
-    [[nodiscard]] Scope(Tracer *tracer, const TraceIdentity &identity);
+    [[nodiscard]] Scope(Tracer *tracer,
+                        const TraceIdentity &identity,
+                        std::string_view baggage = {});
     ~Scope();
 
     Scope(const Scope &) = delete;
@@ -162,11 +174,12 @@ private:
     Tracer *const tracer_;
     const TraceIdentity identity_;
     const TraceIdentity *const previous_;
+    const std::string_view previousBaggage_;
     const bool pushed_;
 };
 
 /**
- * @brief Makes @p tracer and the trace context in @p options current
+ * @brief Makes @p tracer and the trace context and baggage in @p options current
  *        on the calling thread until it ends, so a Traceable built meanwhile
  *        takes them. Call scopes nest; one without a tracer does nothing.
  */
@@ -254,6 +267,11 @@ suppliedContext(const nixl_opt_args_t *extra_params) noexcept {
     return (extra_params != nullptr) ? extra_params->traceContext : noSuppliedContext;
 }
 
+[[nodiscard]] inline const nixl_blob_t &
+suppliedBaggage(const nixl_opt_args_t *extra_params) noexcept {
+    return (extra_params != nullptr) ? extra_params->traceBaggage : noSuppliedBaggage;
+}
+
 } // namespace nixl::trace
 
 /*
@@ -272,11 +290,11 @@ suppliedContext(const nixl_opt_args_t *extra_params) noexcept {
  * record, {key, value}...) does the same for a call on a request, inside the
  * request's scope, and NIXL_TRACE_POST_SPAN(span, traceable, options, record, ...)
  * for a post, inside the scope of the post it begins under the context the call's
- * `options` supply, if any; both add the request id and execution number.
- * NIXL_TRACE_SCOPE_UNDER(span, tracer, options, record, ...)
+ * `options` supply, if any; both add the request id and execution number, and the
+ * baggage when sampled. NIXL_TRACE_SCOPE_UNDER(span, tracer, options, record, ...)
  * is NIXL_TRACE_SCOPE for a call the application may give a context: under a sampled
- * one its span is a child of it, inside a scope of its own; under an unsampled one
- * there is no span.
+ * one its span is a child of it, inside a scope of its own, with the baggage the
+ * `options` supply; under an unsampled one there is no span.
  * NIXL_TRACE_END(span, status) records the status as NIXL_TRACE_FINISH does and
  * ends the span at once, for a call whose last step must follow its span.
  * The explicit name avoids any hidden coupling/shadowing and allows more than

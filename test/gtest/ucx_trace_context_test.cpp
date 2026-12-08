@@ -15,13 +15,17 @@
  * limitations under the License.
  */
 #include "common.h"
+#include "common/nixl_time.h"
 #include "common/scoped_fd.h"
 #include "nixl.h"
+#include "plugin_manager.h"
 #include "serdes/serdes.h"
-#include "tracing/trace_context.h"
+#include "tracing/core/trace.h"
+#include "tracing/core/trace_context.h"
 #include "transfer_request.h"
 #include "ucx_backend.h"
 #include "ucx_trace_peer.h"
+#include "unit/allocation_counter.h"
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -37,11 +41,14 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -69,6 +76,7 @@ constexpr int wait_timeout_ms = static_cast<int>(std::chrono::milliseconds(wait_
 constexpr const char *target_name = "target";
 constexpr const char *unsampled_name = "unsampled";
 constexpr const char *untraced_name = "untraced";
+constexpr size_t split_desc_count = 2;
 constexpr std::array<const char *, 3> sender_phases{"nixl::submit",
                                                     "nixl::wire.submitted",
                                                     "nixl::notif.sent"};
@@ -76,6 +84,13 @@ constexpr std::uint64_t tagged_request_id = 0x8090a0b0c0d0e0f0;
 constexpr std::uint64_t tagged_execution = 0x0102030405060708;
 constexpr std::string_view tagged_request_bytes =
     "\xf0\xe0\xd0\xc0\xb0\xa0\x90\x80\x08\x07\x06\x05\x04\x03\x02\x01";
+
+[[nodiscard]] nixl::trace::TraceContext
+drawContext(double sample_ratio) {
+    const nixl::trace::CompositeTracer tracer{
+        std::vector<std::unique_ptr<nixl::trace::TraceBackend>>{}, sample_ratio};
+    return nixl::trace::generateRequestIdentity(&tracer).context;
+}
 
 [[nodiscard]] std::string
 olderSenderNotif(const std::string &agent, const std::string &msg) {
@@ -103,6 +118,59 @@ encodedRecord(const nixl::trace::TraceContext &context) {
     return std::string(record.begin(), record.begin() + size);
 }
 
+class discardingSink final : public nixlBackendTraceSink {
+public:
+    void
+    recordPhase(nixl_trace_phase_t,
+                nixlTime::us_t,
+                const nixl::trace::TraceIdentity &,
+                std::span<const nixlBackendTraceAttr>,
+                std::string_view) noexcept override {}
+
+    void
+    recordSpan(nixl_trace_span_t,
+               nixl_xfer_op_t,
+               nixlTime::us_t,
+               nixlTime::us_t,
+               const nixl::trace::TraceIdentity &,
+               std::span<const nixlBackendTraceAttr>,
+               std::string_view) noexcept override {}
+
+    [[nodiscard]] const nixl::trace::TraceIdentity *
+    currentIdentity() const noexcept override {
+        return nullptr;
+    }
+
+    [[nodiscard]] std::string_view
+    currentBaggage() const noexcept override {
+        return {};
+    }
+
+    void
+    writeTraceTags(nixlSerDes &ser_des,
+                   const nixl::trace::TraceIdentity &identity,
+                   std::string_view baggage) const override {
+        nixl::trace::encodeTraceTags(ser_des, identity, baggage);
+    }
+
+    [[nodiscard]] std::optional<nixl::trace::TraceIdentity>
+    readTraceTags(nixlSerDes &ser_des) const override {
+        return nixl::trace::decodeTraceTags(ser_des);
+    }
+
+    [[nodiscard]] std::string
+    readTraceBaggage(nixlSerDes &ser_des) const override {
+        return nixl::trace::decodeTraceBaggage(ser_des);
+    }
+};
+
+[[nodiscard]] std::string
+tracedNotif(const nixl::trace::TraceIdentity &identity, std::string_view baggage = {}) {
+    discardingSink sink;
+    return nixl::ucx::serializeNotif(
+        sender_name, "msg", nixlBackendPostTrace{&sink, identity, baggage});
+}
+
 [[nodiscard]] bool
 awaitBytes(int fd, void *data, size_t size) {
     pollfd pfd{fd, POLLIN, 0};
@@ -110,11 +178,30 @@ awaitBytes(int fd, void *data, size_t size) {
         (::read(fd, data, size) == static_cast<ssize_t>(size));
 }
 
+[[nodiscard]] nixlAgentConfig
+idleConfig() {
+    nixlAgentConfig cfg;
+    cfg.useProgThread = false;
+    return cfg;
+}
+
+[[nodiscard]] nixl_b_params_t
+threadPoolParams() {
+    return {{"num_threads", "2"}, {"split_batch_size", std::to_string(split_desc_count)}};
+}
+
+enum class completionPoll { sleeping, spinning };
+
 [[nodiscard]] nixl_status_t
-awaitCompletion(nixlAgent &agent, nixlXferReqH *req, nixl_status_t status) {
+awaitCompletion(nixlAgent &agent,
+                nixlXferReqH *req,
+                nixl_status_t status,
+                completionPoll poll = completionPoll::sleeping) {
     const auto deadline = std::chrono::steady_clock::now() + wait_timeout;
     while ((status == NIXL_IN_PROG) && (std::chrono::steady_clock::now() < deadline)) {
-        std::this_thread::sleep_for(poll_interval);
+        if (poll == completionPoll::sleeping) {
+            std::this_thread::sleep_for(poll_interval);
+        }
         status = agent.getXferStatus(req);
     }
     return status;
@@ -126,9 +213,12 @@ writeToSelf(const std::string &name,
             size_t desc_count,
             const std::vector<std::optional<std::string>> &post_notifs,
             std::vector<nixl::trace::TraceContext> &contexts,
-            std::uint64_t &request_id) {
+            std::uint64_t &request_id,
+            const nixlAgentConfig &config = agentConfig(),
+            completionPoll poll = completionPoll::sleeping,
+            const nixl_blob_t &baggage = {}) {
     const gtest::LogIgnoreGuard efa(efa_warning);
-    nixlAgent agent(name, agentConfig());
+    nixlAgent agent(name, config);
     nixlBackendH *backend = nullptr;
     ASSERT_EQ(agent.createBackend("UCX", backend_params, backend), NIXL_SUCCESS);
     const std::vector<char> src_buffer(desc_count * buffer_size, 'x');
@@ -146,12 +236,13 @@ writeToSelf(const std::string &name,
     }
     nixlXferReqH *req = nullptr;
     ASSERT_EQ(agent.createXferReq(NIXL_WRITE, src, dst, name, req), NIXL_SUCCESS);
-    request_id = req->traceRequestId();
+    request_id = *req->traceable().requestIdentity().requestId;
     for (const auto &notif : post_notifs) {
         nixl_opt_args_t params;
         params.notif = notif;
-        ASSERT_EQ(awaitCompletion(agent, req, agent.postXferReq(req, &params)), NIXL_SUCCESS);
-        contexts.push_back(req->tracePostContext());
+        params.traceBaggage = baggage;
+        ASSERT_EQ(awaitCompletion(agent, req, agent.postXferReq(req, &params), poll), NIXL_SUCCESS);
+        contexts.push_back(req->traceable().postIdentity().context);
     }
     const auto notifying_posts = static_cast<size_t>(std::ranges::count_if(
         post_notifs, [](const std::optional<std::string> &notif) { return notif.has_value(); }));
@@ -167,6 +258,51 @@ writeToSelf(const std::string &name,
     ASSERT_EQ(agent.deregisterMem(regs), NIXL_SUCCESS);
 }
 
+[[nodiscard]] std::size_t
+allocationsPerNotifications(
+    const std::string &name,
+    size_t warmup,
+    size_t measured,
+    const nixl_blob_t &trace_parent,
+    const nixlAgentConfig &config = idleConfig(),
+    gtest::AllocationCounter::scope counted = gtest::AllocationCounter::scope::thread) {
+    const gtest::LogIgnoreGuard efa(efa_warning);
+    nixlAgent agent(name, config);
+    nixlBackendH *backend = nullptr;
+    EXPECT_EQ(agent.createBackend("UCX", {}, backend), NIXL_SUCCESS);
+    nixl_opt_args_t params;
+    params.traceContext = trace_parent;
+    nixl_notifs_t notifs;
+    const auto run = [&](size_t notifications) {
+        for (size_t i = 0; i < notifications; ++i) {
+            ASSERT_EQ(agent.genNotif(name, tagged_msg, &params), NIXL_SUCCESS);
+            notifs.clear();
+            ASSERT_EQ(agent.getNotifs(notifs), NIXL_SUCCESS);
+            const auto deadline = std::chrono::steady_clock::now() + wait_timeout;
+            while (!notifs.contains(name) && (std::chrono::steady_clock::now() < deadline)) {
+                std::this_thread::sleep_for(poll_interval);
+                ASSERT_EQ(agent.getNotifs(notifs), NIXL_SUCCESS);
+            }
+            ASSERT_TRUE(notifs.contains(name));
+        }
+    };
+    run(warmup);
+    const gtest::AllocationCounter allocations(counted);
+    run(measured);
+    return allocations.count();
+}
+
+[[nodiscard]] bool
+addNvtxPluginDirectory() {
+    const std::string nvtx_dir = std::string(BUILD_DIR) + "/src/plugins/tracing/nvtx";
+    if (!std::filesystem::exists(nvtx_dir)) {
+        return false;
+    }
+    const gtest::LogIgnoreGuard registered("Plugin directory already registered");
+    nixlPluginManager::getInstance().addPluginDirectory(nvtx_dir);
+    return true;
+}
+
 [[nodiscard]] std::optional<std::string>
 pluginDirsArg() {
     std::ifstream cmdline("/proc/self/cmdline", std::ios::binary);
@@ -176,6 +312,17 @@ pluginDirsArg() {
         }
     }
     return std::nullopt;
+}
+
+[[nodiscard]] std::string
+parentField(const nixl::trace::TraceContext &parent) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string field = "parent=";
+    for (const std::uint8_t byte : *parent.spanId) {
+        field += digits[byte >> 4];
+        field += digits[byte & 0x0f];
+    }
+    return field;
 }
 
 [[nodiscard]] std::vector<span_record_t>
@@ -307,9 +454,10 @@ protected:
                 ASSERT_TRUE(context.sampled()) << phase;
                 const std::string traceparent = nixl::trace::formatTraceparent(context);
                 EXPECT_THAT(spans[i], testing::IsSupersetOf(expected)) << phase;
-                EXPECT_THAT(spans[i],
-                            testing::IsSupersetOf(
-                                {"context=" + traceparent, "nixl.traceparent=" + traceparent}))
+                EXPECT_THAT(spans[i], testing::Contains("context=" + traceparent)) << phase;
+                EXPECT_THAT(
+                    spans[i],
+                    testing::Not(testing::Contains(testing::StartsWith("nixl.traceparent="))))
                     << phase;
                 EXPECT_THAT(
                     spans[i],
@@ -363,10 +511,10 @@ TEST(SerDesProbe, PeekBufLenReportsEmptyValuesAndRejectsTruncatedOnes) {
 }
 
 TEST(UcxTraceContextWire, OlderReceiverStillReadsTheMessage) {
-    const auto context = nixl::trace::generateTraceContext(1.0);
+    const auto context = drawContext(1.0);
     nixlSerDes older_receiver;
-    ASSERT_EQ(older_receiver.importStr(nixl::ucx::serializeNotif(
-                  sender_name, "msg", &context, tagged_request_id, tagged_execution)),
+    ASSERT_EQ(older_receiver.importStr(tracedNotif(
+                  {context, nixl::trace::RequestId{tagged_request_id}, tagged_execution})),
               NIXL_SUCCESS);
 
     EXPECT_EQ(older_receiver.getStr("name"), sender_name);
@@ -374,52 +522,98 @@ TEST(UcxTraceContextWire, OlderReceiverStillReadsTheMessage) {
 }
 
 TEST(UcxTraceContextWire, UnsampledRequestWritesNoContextBytes) {
-    const auto unsampled = nixl::trace::generateTraceContext(0.0);
+    auto unsampled = drawContext(1.0);
+    unsampled.flags = 0x02;
     ASSERT_TRUE(unsampled.valid());
+    ASSERT_FALSE(unsampled.sampled());
 
-    EXPECT_EQ(nixl::ucx::serializeNotif(
-                  sender_name, "msg", &unsampled, tagged_request_id, tagged_execution),
+    EXPECT_EQ(tracedNotif({unsampled, nixl::trace::RequestId{tagged_request_id}, tagged_execution}),
               olderSenderNotif(sender_name, "msg"));
-    EXPECT_EQ(
-        nixl::ucx::serializeNotif(sender_name, "msg", nullptr, tagged_request_id, tagged_execution),
-        olderSenderNotif(sender_name, "msg"));
+    EXPECT_EQ(tracedNotif({{}, nixl::trace::RequestId{tagged_request_id}, tagged_execution}),
+              olderSenderNotif(sender_name, "msg"));
 }
 
 TEST(UcxTraceContextWire, SampledContextRoundTrips) {
-    const auto context = nixl::trace::generateTraceContext(1.0);
+    const auto context = drawContext(1.0);
+    discardingSink sink;
     const auto notif = nixl::ucx::deserializeNotif(
-        nixl::ucx::serializeNotif(
-            sender_name, "msg", &context, tagged_request_id, tagged_execution),
-        true);
+        tracedNotif({context, nixl::trace::RequestId{tagged_request_id}, tagged_execution}), &sink);
 
     EXPECT_EQ(notif.agent, sender_name);
     EXPECT_EQ(notif.msg, "msg");
-    EXPECT_EQ(notif.traceContext, context);
-    EXPECT_EQ(notif.traceRequestId, tagged_request_id);
-    EXPECT_EQ(notif.traceExecution, tagged_execution);
+    EXPECT_TRUE(notif.trace.active());
+    EXPECT_EQ(notif.trace.identity().context, context);
+    EXPECT_EQ(*notif.trace.identity().requestId, tagged_request_id);
+    EXPECT_EQ(notif.trace.identity().execution, tagged_execution);
+}
+
+TEST(UcxTraceContextWire, SampledBaggageRoundTrips) {
+    const auto context = drawContext(1.0);
+    discardingSink sink;
+    const auto notif = nixl::ucx::deserializeNotif(
+        tracedNotif({context, nixl::trace::RequestId{tagged_request_id}, tagged_execution},
+                    "tenant=a,job=7"),
+        &sink);
+
+    EXPECT_EQ(notif.msg, "msg");
+    EXPECT_TRUE(notif.trace.active());
+    EXPECT_EQ(notif.trace.baggage(), "tenant=a,job=7");
+}
+
+TEST(UcxTraceContextWire, UnsampledRequestWritesNoBaggage) {
+    auto unsampled = drawContext(1.0);
+    unsampled.flags = 0x02;
+    ASSERT_TRUE(unsampled.valid());
+    ASSERT_FALSE(unsampled.sampled());
+
+    EXPECT_EQ(tracedNotif({unsampled, nixl::trace::RequestId{tagged_request_id}, tagged_execution},
+                          "tenant=a"),
+              olderSenderNotif(sender_name, "msg"));
+}
+
+TEST(UcxTraceContextWire, BaggageNixlCannotCarryIsDropped) {
+    const std::string record = encodedRecord(drawContext(1.0));
+    discardingSink sink;
+    for (const std::string &baggage :
+         {std::string(nixl::trace::maxBaggageSize + 1, 'k'), std::string("tab\there")}) {
+        const auto notif = nixl::ucx::deserializeNotif(
+            handBuiltNotif({{"tctx", record}, {"tbag", baggage}}), &sink);
+        EXPECT_EQ(notif.msg, "msg");
+        EXPECT_TRUE(notif.trace.active());
+        EXPECT_TRUE(notif.trace.baggage().empty());
+    }
+}
+
+TEST(UcxTraceContextWire, OlderReceiverStillReadsABaggagedMessage) {
+    nixlSerDes older_receiver;
+    ASSERT_EQ(older_receiver.importStr(tracedNotif(
+                  {drawContext(1.0), nixl::trace::RequestId{tagged_request_id}, tagged_execution},
+                  "tenant=a")),
+              NIXL_SUCCESS);
+
+    EXPECT_EQ(older_receiver.getStr("name"), sender_name);
+    EXPECT_EQ(older_receiver.getStr("msg"), "msg");
 }
 
 TEST(UcxTraceContextWire, RequestTagHoldsTheIdThenTheExecutionLittleEndian) {
-    const auto context = nixl::trace::generateTraceContext(1.0);
+    const auto context = drawContext(1.0);
 
-    EXPECT_EQ(nixl::ucx::serializeNotif(
-                  sender_name, "msg", &context, tagged_request_id, tagged_execution),
+    EXPECT_EQ(tracedNotif({context, nixl::trace::RequestId{tagged_request_id}, tagged_execution}),
               handBuiltNotif(
                   {{"tctx", encodedRecord(context)}, {"treq", std::string(tagged_request_bytes)}}));
 }
 
 TEST(UcxTraceContextWire, ReceiverWithoutTracingIgnoresTheContext) {
-    const auto context = nixl::trace::generateTraceContext(1.0);
+    const auto context = drawContext(1.0);
     const auto notif = nixl::ucx::deserializeNotif(
-        nixl::ucx::serializeNotif(
-            sender_name, "msg", &context, tagged_request_id, tagged_execution),
-        false);
+        tracedNotif({context, nixl::trace::RequestId{tagged_request_id}, tagged_execution}),
+        nullptr);
 
     EXPECT_EQ(notif.agent, sender_name);
     EXPECT_EQ(notif.msg, "msg");
-    EXPECT_FALSE(notif.traceContext.has_value());
-    EXPECT_EQ(notif.traceRequestId, 0u);
-    EXPECT_EQ(notif.traceExecution, 0u);
+    EXPECT_EQ(notif.trace.identity().context, nixl::trace::TraceContext{});
+    EXPECT_EQ(*notif.trace.identity().requestId, 0u);
+    EXPECT_EQ(notif.trace.identity().execution, 0u);
 }
 
 TEST(UcxTraceContextWire, UndecodableContextKeepsTheMessage) {
@@ -434,52 +628,54 @@ TEST(UcxTraceContextWire, UndecodableContextKeepsTheMessage) {
         sender.addStr("tctx", record);
         notifications.push_back(sender.exportStr());
     }
-    const auto context = nixl::trace::generateTraceContext(1.0);
-    const std::string sampled = nixl::ucx::serializeNotif(sender_name, "msg", &context);
+    const auto context = drawContext(1.0);
+    const std::string sampled = tracedNotif({context});
     notifications.push_back(sampled.substr(0, sampled.size() - 2));
+    discardingSink sink;
 
     for (const auto &notification : notifications) {
         const size_t problems = gtest::LogProblemCounter::getProblemCount();
 
-        const auto notif = nixl::ucx::deserializeNotif(notification, true);
+        const auto notif = nixl::ucx::deserializeNotif(notification, &sink);
 
         EXPECT_EQ(notif.agent, sender_name);
         EXPECT_EQ(notif.msg, "msg");
-        EXPECT_FALSE(notif.traceContext.has_value());
+        EXPECT_EQ(notif.trace.identity().context, nixl::trace::TraceContext{});
         EXPECT_EQ(gtest::LogProblemCounter::getProblemCount(), problems);
     }
 }
 
 TEST(UcxTraceContextWire, OlderSenderNotificationParsesWithoutLogging) {
     const size_t problems = gtest::LogProblemCounter::getProblemCount();
-    const auto notif = nixl::ucx::deserializeNotif(olderSenderNotif(sender_name, "msg"), true);
+    discardingSink sink;
+    const auto notif = nixl::ucx::deserializeNotif(olderSenderNotif(sender_name, "msg"), &sink);
 
     EXPECT_EQ(notif.agent, sender_name);
     EXPECT_EQ(notif.msg, "msg");
-    EXPECT_FALSE(notif.traceContext.has_value());
-    EXPECT_EQ(notif.traceRequestId, 0u);
-    EXPECT_EQ(notif.traceExecution, 0u);
+    EXPECT_EQ(notif.trace.identity().context, nixl::trace::TraceContext{});
+    EXPECT_EQ(*notif.trace.identity().requestId, 0u);
+    EXPECT_EQ(notif.trace.identity().execution, 0u);
     EXPECT_EQ(gtest::LogProblemCounter::getProblemCount(), problems);
 }
 
 TEST(UcxTraceContextWire, SenderWithoutRequestTagGivesTheContextAlone) {
-    const auto context = nixl::trace::generateTraceContext(1.0);
+    const auto context = drawContext(1.0);
     const std::string context_only = handBuiltNotif({{"tctx", encodedRecord(context)}});
-    EXPECT_EQ(nixl::ucx::serializeNotif(sender_name, "msg", &context, 0, tagged_execution),
-              context_only);
+    EXPECT_EQ(tracedNotif({context, nixl::trace::RequestId{0}, tagged_execution}), context_only);
     const size_t problems = gtest::LogProblemCounter::getProblemCount();
+    discardingSink sink;
 
-    const auto notif = nixl::ucx::deserializeNotif(context_only, true);
+    const auto notif = nixl::ucx::deserializeNotif(context_only, &sink);
 
     EXPECT_EQ(notif.msg, "msg");
-    EXPECT_EQ(notif.traceContext, context);
-    EXPECT_EQ(notif.traceRequestId, 0u);
-    EXPECT_EQ(notif.traceExecution, 0u);
+    EXPECT_EQ(notif.trace.identity().context, context);
+    EXPECT_EQ(*notif.trace.identity().requestId, 0u);
+    EXPECT_EQ(notif.trace.identity().execution, 0u);
     EXPECT_EQ(gtest::LogProblemCounter::getProblemCount(), problems);
 }
 
 TEST(UcxTraceContextWire, MalformedRequestTagKeepsTheContext) {
-    const auto context = nixl::trace::generateTraceContext(1.0);
+    const auto context = drawContext(1.0);
     const std::string record = encodedRecord(context);
     const std::string request(tagged_request_bytes);
     std::vector<std::string> notifications;
@@ -490,19 +686,20 @@ TEST(UcxTraceContextWire, MalformedRequestTagKeepsTheContext) {
           std::string(sizeof(std::uint64_t), '\0') + request.substr(sizeof(std::uint64_t))}) {
         notifications.push_back(handBuiltNotif({{"tctx", record}, {"treq", value}}));
     }
-    const std::string sampled = nixl::ucx::serializeNotif(
-        sender_name, "msg", &context, tagged_request_id, tagged_execution);
+    const std::string sampled =
+        tracedNotif({context, nixl::trace::RequestId{tagged_request_id}, tagged_execution});
     notifications.push_back(sampled.substr(0, sampled.size() - 2));
+    discardingSink sink;
 
     for (const auto &notification : notifications) {
         const size_t problems = gtest::LogProblemCounter::getProblemCount();
 
-        const auto notif = nixl::ucx::deserializeNotif(notification, true);
+        const auto notif = nixl::ucx::deserializeNotif(notification, &sink);
 
         EXPECT_EQ(notif.msg, "msg");
-        EXPECT_EQ(notif.traceContext, context);
-        EXPECT_EQ(notif.traceRequestId, 0u);
-        EXPECT_EQ(notif.traceExecution, 0u);
+        EXPECT_EQ(notif.trace.identity().context, context);
+        EXPECT_EQ(*notif.trace.identity().requestId, 0u);
+        EXPECT_EQ(notif.trace.identity().execution, 0u);
         EXPECT_EQ(gtest::LogProblemCounter::getProblemCount(), problems);
     }
 }
@@ -511,17 +708,18 @@ TEST(UcxTraceContextWire, RequestTagWithoutADecodedContextIsIgnored) {
     const std::string later_version(nixl::trace::traceContextWireSize,
                                     static_cast<char>(nixl::trace::traceContextWireVersion + 1));
     const std::string request(tagged_request_bytes);
+    discardingSink sink;
     for (const auto &notification :
          {handBuiltNotif({{"treq", request}}),
           handBuiltNotif({{"tctx", later_version}, {"treq", request}})}) {
         const size_t problems = gtest::LogProblemCounter::getProblemCount();
 
-        const auto notif = nixl::ucx::deserializeNotif(notification, true);
+        const auto notif = nixl::ucx::deserializeNotif(notification, &sink);
 
         EXPECT_EQ(notif.msg, "msg");
-        EXPECT_FALSE(notif.traceContext.has_value());
-        EXPECT_EQ(notif.traceRequestId, 0u);
-        EXPECT_EQ(notif.traceExecution, 0u);
+        EXPECT_EQ(notif.trace.identity().context, nixl::trace::TraceContext{});
+        EXPECT_EQ(*notif.trace.identity().requestId, 0u);
+        EXPECT_EQ(notif.trace.identity().execution, 0u);
         EXPECT_EQ(gtest::LogProblemCounter::getProblemCount(), problems);
     }
 }
@@ -529,7 +727,7 @@ TEST(UcxTraceContextWire, RequestTagWithoutADecodedContextIsIgnored) {
 // The DISABLED_ tests below expect the nixl::notif.sent phase. The notification is now sent
 // when the flush completes, possibly from the progress thread, and the phase is not recorded
 // there yet. Re-enable them with the tracing rework.
-TEST_F(ucxTraceContextPropagation, DISABLED_OneTraceIdIsObservedOnBothAgents) {
+TEST_F(ucxTraceContextPropagation, OneTraceIdIsObservedOnBothAgents) {
     const std::vector<char> sender_buffer(buffer_size, 'x');
     int up[2];
     int down[2];
@@ -565,19 +763,30 @@ TEST_F(ucxTraceContextPropagation, DISABLED_OneTraceIdIsObservedOnBothAgents) {
     src.addDesc(nixlBasicDesc(address(sender_buffer), buffer_size, 0));
     nixl_xfer_dlist_t dst(DRAM_SEG);
     dst.addDesc(nixlBasicDesc(receiver_address, buffer_size, 0));
+    const nixl::trace::TraceContext application =
+        nixl::trace::parseTraceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+            .value();
     nixl_opt_args_t extra_params;
     extra_params.notif = tagged_msg;
+    extra_params.traceContext = nixl::trace::formatTraceparent(application);
     nixlXferReqH *req = nullptr;
     ASSERT_EQ(sender.createXferReq(NIXL_WRITE, src, dst, receiver_name, req, &extra_params),
               NIXL_SUCCESS);
-    const nixl::trace::TraceContext context = req->traceContext();
-    const std::uint64_t request_id = req->traceRequestId();
+    const nixl::trace::TraceContext context = req->traceable().requestIdentity().context;
+    const std::uint64_t request_id = *req->traceable().requestIdentity().requestId;
     ASSERT_TRUE(context.sampled());
+    EXPECT_EQ(context.traceId, application.traceId);
+    EXPECT_EQ(context.parentSpanId, application.spanId);
 
     ASSERT_EQ(awaitCompletion(sender, req, sender.postXferReq(req)), NIXL_SUCCESS);
-    EXPECT_EQ(req->tracePostContext(), context);
+    const nixl::trace::TraceContext post = req->traceable().postIdentity().context;
+    EXPECT_EQ(post.traceId, context.traceId);
+    EXPECT_NE(post.spanId, context.spanId);
+    EXPECT_EQ(post.parentSpanId, context.spanId);
     ASSERT_EQ(sender.releaseXferReq(req), NIXL_SUCCESS);
-    ASSERT_EQ(sender.genNotif(receiver_name, untagged_msg), NIXL_SUCCESS);
+    nixl_opt_args_t notif_params;
+    notif_params.traceContext = nixl::trace::formatTraceparent(application);
+    ASSERT_EQ(sender.genNotif(receiver_name, untagged_msg, &notif_params), NIXL_SUCCESS);
 
     char ack = 0;
     ASSERT_TRUE(awaitBytes(up_read.get(), &ack, 1))
@@ -593,26 +802,51 @@ TEST_F(ucxTraceContextPropagation, DISABLED_OneTraceIdIsObservedOnBothAgents) {
     EXPECT_EQ(gtest::LogProblemCounter::getProblemCount(), problems);
 
     const std::string correlation = "correlation=" + std::to_string(request_id);
-    const std::string traceparent = nixl::trace::formatTraceparent(context);
-#if defined(NIXL_TRACE_ENABLED)
+    const std::string traceparent = nixl::trace::formatTraceparent(post);
     const auto posted = recordedSpans(traceFile, sender_name, "nixl::postXferReq.write");
     ASSERT_EQ(posted.size(), 1u);
-    EXPECT_THAT(
-        posted[0],
-        testing::IsSupersetOf(
-            {correlation, "span=" + traceparent, std::string("remote_agent=") + receiver_name}));
-#endif
+    EXPECT_THAT(posted[0],
+                testing::IsSupersetOf({correlation,
+                                       "span=" + traceparent,
+                                       parentField(context),
+                                       std::string("remote_agent=") + receiver_name}));
+    const auto requests = recordedSpans(traceFile, sender_name, "nixl::xferReq");
+    ASSERT_EQ(requests.size(), 1u);
+    EXPECT_THAT(requests[0],
+                testing::IsSupersetOf({correlation,
+                                       "span=" + nixl::trace::formatTraceparent(context),
+                                       parentField(application),
+                                       std::string("nixl.xfer_execution=1")}));
     const auto received = recordedSpans(traceFile, receiver_name, "nixl::notif.received");
-    ASSERT_EQ(received.size(), 1u);
-    EXPECT_THAT(received[0],
+    ASSERT_EQ(received.size(), 2u);
+    const bool transfer_first = std::ranges::find(received[0], correlation) != received[0].end();
+    const span_record_t &transfer_notif = transfer_first ? received[0] : received[1];
+    const span_record_t &standalone_notif = transfer_first ? received[1] : received[0];
+    EXPECT_THAT(transfer_notif,
                 testing::IsSupersetOf({correlation,
                                        "context=" + traceparent,
-                                       "nixl.traceparent=" + traceparent,
                                        "nixl.xfer_request_id=" + std::to_string(request_id),
                                        std::string("nixl.xfer_execution=1"),
                                        std::string("nixl.remote_agent=") + sender_name}));
-    EXPECT_THAT(received[0], testing::Contains(phaseEventTime(received[0])));
-    expectSenderPhases(sender_name, {context}, request_id, {1}, {1});
+    EXPECT_THAT(transfer_notif, testing::Contains(phaseEventTime(transfer_notif)));
+    EXPECT_THAT(standalone_notif,
+                testing::AllOf(
+                    testing::Contains(std::string("nixl.remote_agent=") + sender_name),
+                    testing::Not(testing::Contains(testing::StartsWith("correlation="))),
+                    testing::Not(testing::Contains(testing::StartsWith("nixl.xfer_request_id=")))));
+    const auto standalone_field = std::ranges::find_if(
+        standalone_notif, [](const std::string &field) { return field.starts_with("context="); });
+    ASSERT_NE(standalone_field, standalone_notif.end());
+    const std::string standalone_traceparent = standalone_field->substr(8);
+    const auto standalone = nixl::trace::parseTraceparent(standalone_traceparent);
+    ASSERT_TRUE(standalone.has_value());
+    EXPECT_EQ(standalone->traceId, application.traceId);
+    EXPECT_NE(standalone->spanId, application.spanId);
+    const auto notified = recordedSpans(traceFile, sender_name, "nixl::genNotif");
+    ASSERT_EQ(notified.size(), 1u);
+    EXPECT_THAT(
+        notified[0],
+        testing::IsSupersetOf({"span=" + standalone_traceparent, parentField(application)}));
 }
 
 TEST_F(ucxTraceContextPropagation, DISABLED_SenderRecordsItsPhasesOncePerPost) {
@@ -623,7 +857,7 @@ TEST_F(ucxTraceContextPropagation, DISABLED_SenderRecordsItsPhasesOncePerPost) {
     expectSenderPhases(sender_name, contexts, request_id, {1, 2}, {1});
 }
 
-TEST_F(ucxTraceContextPropagation, DISABLED_ReceiverRecordsEachNotifyingPostsExecution) {
+TEST_F(ucxTraceContextPropagation, ReceiverRecordsEachNotifyingPostsExecution) {
     std::vector<nixl::trace::TraceContext> contexts;
     std::uint64_t request_id = 0;
     ASSERT_NO_FATAL_FAILURE(
@@ -631,15 +865,12 @@ TEST_F(ucxTraceContextPropagation, DISABLED_ReceiverRecordsEachNotifyingPostsExe
     ASSERT_EQ(contexts.size(), 2u);
     EXPECT_EQ(contexts[1].traceId, contexts[0].traceId);
     ASSERT_NE(contexts[1].spanId, contexts[0].spanId);
-    expectSenderPhases(sender_name, contexts, request_id, {1, 2}, {1, 2});
-#if defined(NIXL_TRACE_ENABLED)
     const auto posted = recordedSpans(traceFile, sender_name, "nixl::postXferReq.write");
     ASSERT_EQ(posted.size(), contexts.size());
     for (size_t i = 0; i < posted.size(); ++i) {
         EXPECT_THAT(posted[i],
                     testing::Contains("span=" + nixl::trace::formatTraceparent(contexts[i])));
     }
-#endif
 
     const auto received = recordedSpans(traceFile, sender_name, "nixl::notif.received");
     ASSERT_EQ(received.size(), 2u);
@@ -648,10 +879,37 @@ TEST_F(ucxTraceContextPropagation, DISABLED_ReceiverRecordsEachNotifyingPostsExe
         EXPECT_THAT(received[i],
                     testing::IsSupersetOf({"correlation=" + std::to_string(request_id),
                                            "context=" + traceparent,
-                                           "nixl.traceparent=" + traceparent,
                                            "nixl.xfer_request_id=" + std::to_string(request_id),
                                            "nixl.xfer_execution=" + std::to_string(i + 1),
                                            std::string("nixl.remote_agent=") + sender_name}));
+    }
+}
+
+TEST_F(ucxTraceContextPropagation, ReceiverRecordsTheSendersBaggage) {
+    std::string baggage = "tenant=";
+    baggage.resize(nixl::trace::maxBaggageSize, 'a');
+    const std::string recorded = "nixl.baggage=" + baggage;
+    for (const auto &[name, params, desc_count] :
+         {std::tuple{std::string(sender_name), nixl_b_params_t{}, size_t{1}},
+          std::tuple{std::string(sender_name) + "-split", threadPoolParams(), split_desc_count}}) {
+        std::vector<nixl::trace::TraceContext> contexts;
+        std::uint64_t request_id = 0;
+        ASSERT_NO_FATAL_FAILURE(writeToSelf(name,
+                                            params,
+                                            desc_count,
+                                            {tagged_msg},
+                                            contexts,
+                                            request_id,
+                                            agentConfig(),
+                                            completionPoll::sleeping,
+                                            baggage));
+
+        const auto posted = recordedSpans(traceFile, name, "nixl::postXferReq.write");
+        ASSERT_EQ(posted.size(), 1u) << name;
+        EXPECT_THAT(posted[0], testing::Contains(recorded)) << name;
+        const auto received = recordedSpans(traceFile, name, "nixl::notif.received");
+        ASSERT_EQ(received.size(), 1u) << name;
+        EXPECT_THAT(received[0], testing::Contains(recorded)) << name;
     }
 }
 
@@ -740,4 +998,93 @@ TEST_F(ucxTraceContextPropagation, UnsampledAndUntracedPostsRecordNoPhases) {
 #if defined(NIXL_TRACE_ENABLED)
     EXPECT_TRUE(recordedSpans(traceFile, unsampled_name, "nixl::postXferReq.write").empty());
 #endif
+}
+
+TEST_F(ucxTraceContextPropagation, SampledNotificationAllocatesNoMoreThanAnUntracedOne) {
+    if (!addNvtxPluginDirectory()) {
+        GTEST_SKIP() << "NVTX trace plugin (libtrace_backend_nvtx.so) was not built";
+    }
+    constexpr size_t warmup = 50;
+    constexpr size_t measured = 200;
+
+    env.addVar("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1");
+    const nixl_blob_t application = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    for (const nixl_blob_t &parent : {nixl_blob_t(), application}) {
+        env.addVar("NIXL_TRACE_BACKENDS", "nvtx");
+        const std::size_t traced =
+            allocationsPerNotifications(sender_name, warmup, measured, parent);
+        env.popVar();
+        env.addVar("NIXL_TRACE_BACKENDS", "");
+        const std::size_t untraced =
+            allocationsPerNotifications(untraced_name, warmup, measured, parent);
+        env.popVar();
+
+        EXPECT_GT(untraced, 0u) << "parent '" << parent << "'";
+        EXPECT_EQ(traced, untraced) << "parent '" << parent << "'";
+    }
+    env.popVar();
+}
+
+TEST_F(ucxTraceContextPropagation,
+       SampledNotificationAllocatesNoMoreThanAnUntracedOneOnEveryThread) {
+    if (!addNvtxPluginDirectory()) {
+        GTEST_SKIP() << "NVTX trace plugin (libtrace_backend_nvtx.so) was not built";
+    }
+    constexpr size_t warmup = 50;
+    constexpr size_t measured = 200;
+    constexpr auto every_thread = gtest::AllocationCounter::scope::process;
+    const nixl_blob_t application = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+
+    env.addVar("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1");
+    env.addVar("NIXL_TRACE_BACKENDS", "nvtx");
+    const std::size_t traced = allocationsPerNotifications(
+        sender_name, warmup, measured, application, agentConfig(), every_thread);
+    env.popVar();
+    env.addVar("NIXL_TRACE_BACKENDS", "");
+    const std::size_t untraced = allocationsPerNotifications(
+        untraced_name, warmup, measured, application, agentConfig(), every_thread);
+    env.popVar();
+
+    EXPECT_GT(untraced, 0u);
+    EXPECT_EQ(traced, untraced);
+    env.popVar();
+}
+
+TEST_F(ucxTraceContextPropagation, NvtxWithoutAProfilerLeavesTracingOff) {
+    if (std::getenv("NVTX_INJECTION64_PATH") != nullptr) {
+        GTEST_SKIP() << "a profiler is attached";
+    }
+    if (!addNvtxPluginDirectory()) {
+        GTEST_SKIP() << "NVTX trace plugin (libtrace_backend_nvtx.so) was not built";
+    }
+    const std::vector<char> src_buffer(buffer_size, 'x');
+    const std::vector<char> dst_buffer(buffer_size);
+    const auto traceInfoStatus = [&] {
+        const gtest::LogIgnoreGuard efa(efa_warning);
+        nixlAgent agent(sender_name, idleConfig());
+        nixlBackendH *backend = nullptr;
+        EXPECT_EQ(agent.createBackend("UCX", {}, backend), NIXL_SUCCESS);
+        nixl_reg_dlist_t regs(DRAM_SEG);
+        regs.addDesc(nixlBlobDesc(address(src_buffer), src_buffer.size(), 0));
+        regs.addDesc(nixlBlobDesc(address(dst_buffer), dst_buffer.size(), 0));
+        EXPECT_EQ(agent.registerMem(regs), NIXL_SUCCESS);
+        nixl_xfer_dlist_t src(DRAM_SEG);
+        nixl_xfer_dlist_t dst(DRAM_SEG);
+        src.addDesc(nixlBasicDesc(address(src_buffer), buffer_size, 0));
+        dst.addDesc(nixlBasicDesc(address(dst_buffer), buffer_size, 0));
+        nixlXferReqH *req = nullptr;
+        EXPECT_EQ(agent.createXferReq(NIXL_WRITE, src, dst, sender_name, req), NIXL_SUCCESS);
+        nixl_xfer_trace_info_t info;
+        const nixl_status_t status = agent.getXferTraceInfo(req, info);
+        EXPECT_EQ(agent.releaseXferReq(req), NIXL_SUCCESS);
+        EXPECT_EQ(agent.deregisterMem(regs), NIXL_SUCCESS);
+        return status;
+    };
+
+    env.addVar("NIXL_TRACE_BACKENDS", "nvtx");
+    EXPECT_EQ(traceInfoStatus(), NIXL_ERR_NOT_FOUND);
+    env.addVar("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1");
+    EXPECT_EQ(traceInfoStatus(), NIXL_SUCCESS);
+    env.popVar();
+    env.popVar();
 }
