@@ -641,6 +641,11 @@ adaptive_combine_impl(nv_bfloat16* x,
                         }
                     }
 
+                    // Drain the staged result before waiting for more NVLink inputs.
+                    if constexpr (kAllowMultipleReduction) {
+                        if (last_src_scaleout_rank_idx >= 0)
+                            flush_last_tma_and_issue_rdma();
+                    }
                     scan_window = reload_scaleup_tails();
                     if (is_last_check) {
                         if (lane_idx == 0)
