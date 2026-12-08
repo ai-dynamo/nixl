@@ -91,7 +91,7 @@ if [ -f "${NIXL_PLUGIN_DIR}/libplugin_WQS.so" ]; then
     # The test binary is only built when the tree has tests/wqs_integration_test.cpp.
     if [ -x ./bin/nixlbench_tests ]; then
         NIXLBENCH_WQS_MOCK_TEST=1 NIXLBENCH_BINARY=${INSTALL_DIR}/bin/nixlbench \
-            ./bin/nixlbench_tests --gtest_filter='*wqsIntegrationTest*'
+            timeout 600 ./bin/nixlbench_tests --gtest_filter='*wqsIntegrationTest*'
     else
         echo "nixlbench_tests not built; skipping WQS integration test"
     fi
