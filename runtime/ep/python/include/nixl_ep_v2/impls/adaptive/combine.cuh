@@ -358,19 +358,23 @@ adaptive_combine_impl(nv_bfloat16* x,
             __syncwarp();
         };
 
-        // Shape of `channel_linked_list`: `[num_channels, num_scaleout_ranks * num_max_tokens_per_channel + 1, num_scaleup_ranks]`
-        // Iterate until all scale-up peers finish
+        // Start at each active peer's last populated list row. The footer is -(length + 1).
+        const auto channel_list = channel_linked_list + channel_idx * num_tokens_in_linked_list * num_scaleup_ranks;
         int dst_scaleup_rank_idx = channel_idx;
-        int stored_ll_idx[kNumScaleupRanksPerLane] = {}, stored_token_idx[kNumScaleupRanksPerLane] = {};
+        int stored_ll_idx[kNumScaleupRanksPerLane], stored_token_idx[kNumScaleupRanksPerLane];
+        #pragma unroll
+        for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
+            const int peer = j * 32 + lane_idx;
+            stored_ll_idx[j] = topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, peer) ?
+                -__ldg(channel_list + (num_tokens_in_linked_list - 1) * num_scaleup_ranks + peer) - 2 : -1;
+        }
         while (true) {
             // Load token indices in the list
             #pragma unroll
-            for (int i = 0; i < kNumScaleupRanksPerLane; ++ i) {
-                const auto j = i * 32 + lane_idx;
-                stored_token_idx[i] = topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, j) ?
-                    __ldg(channel_linked_list +
-                          channel_idx * num_tokens_in_linked_list * num_scaleup_ranks +
-                          stored_ll_idx[i] * num_scaleup_ranks + j) : -1;
+            for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
+                const int peer = j * 32 + lane_idx;
+                stored_token_idx[j] = stored_ll_idx[j] >= 0 ?
+                    __ldg(channel_list + stored_ll_idx[j] * num_scaleup_ranks + peer) : -1;
             }
             __syncwarp();
 
@@ -525,10 +529,10 @@ adaptive_combine_impl(nv_bfloat16* x,
             // NOTES: TMA wait is inside
             update_tails();
 
-            // Move linked list
+            // Advance toward the start of each peer's list.
             #pragma unroll
             for (int i = 0; i < kNumScaleupRanksPerLane; ++ i)
-                stored_ll_idx[i] += (stored_token_idx[i] >= 0);
+                stored_ll_idx[i] -= (stored_token_idx[i] >= 0);
         }
 
         // Update for the unissued ones
@@ -563,12 +567,13 @@ adaptive_combine_impl(nv_bfloat16* x,
             last_src_scaleout_rank_idx = -1;
         };
 
-        // Replay the dispatch
+        // Replay Dispatch in the sender's order so each published tail counts the same rows.
         int stored_num_tokens_recv[kNumScaleupRanksPerLane] = {}, stored_cached_scaleup_tail[kNumScaleupRanksPerLane] = {};
-        for (int i = 0; ; ++ i) {
+        const int length_footer = __ldg(
+            token_metadata_at_forward + (num_tokens_in_linked_list - 1) * kNumForwardMetadataDims);
+        EP_DEVICE_ASSERT(length_footer < 0 and length_footer >= -num_tokens_in_linked_list);
+        for (int i = -length_footer - 2; i >= 0; --i) {
             const auto src_token_global_idx = __ldg(token_metadata_at_forward + i * kNumForwardMetadataDims);
-            if (src_token_global_idx < 0)
-                break;
             const auto src_rank_idx = src_token_global_idx / num_max_tokens_per_rank;
             const auto src_scaleout_rank_idx = src_rank_idx / num_scaleup_ranks;
             const auto src_token_idx = src_token_global_idx % num_max_tokens_per_rank;
