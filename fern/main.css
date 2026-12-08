@@ -237,8 +237,8 @@ svg.card-icon {
 
 /* Size Fern's generated wrapper so sequence diagrams are visible. */
 .sequence-diagram .fern-card > div > span {
-  flex: 0 0 78%;
-  width: 78%;
+  flex: 0 0 100%;
+  width: 100%;
 }
 
 #builtwithfern,

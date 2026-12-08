@@ -117,7 +117,9 @@ createRT(std::atomic<int> *terminate) {
                       << std::endl;
             exit(EXIT_FAILURE);
         }
-        return new xferBenchAsioRT(xferBenchConfig::asio_address, xferBenchConfig::asio_port);
+        return new xferBenchAsioRT(xferBenchConfig::asio_address,
+                                   xferBenchConfig::asio_port,
+                                   std::chrono::seconds(xferBenchConfig::asio_recv_timeout_s));
     }
 
     std::cerr << "Invalid runtime: " << xferBenchConfig::runtime_type << std::endl;
