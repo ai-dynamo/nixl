@@ -979,6 +979,29 @@ TEST(UcxTraceContextWire, MalformedRequestTagKeepsTheContext) {
     }
 }
 
+TEST(UcxTraceContextWire, MalformedRequestTagKeepsTheBaggage) {
+    const auto context = drawContext(1.0);
+    const std::string record = encodedRecord(context);
+    const std::string request(tagged_request_bytes);
+    discardingSink sink;
+    for (const auto &value :
+         {request.substr(1),
+          request + '\x01',
+          std::string{},
+          std::string(sizeof(std::uint64_t), '\0') + request.substr(sizeof(std::uint64_t))}) {
+        const size_t problems = gtest::LogProblemCounter::getProblemCount();
+
+        const auto notif = nixl::ucx::deserializeNotif(
+            handBuiltNotif({{"tctx", record}, {"treq", value}, {"tbag", "tenant=a"}}), &sink);
+
+        EXPECT_EQ(notif.msg, "msg");
+        EXPECT_EQ(notif.trace.identity().context, context);
+        EXPECT_EQ(*notif.trace.identity().requestId, 0u);
+        EXPECT_EQ(notif.trace.baggage(), "tenant=a");
+        EXPECT_EQ(gtest::LogProblemCounter::getProblemCount(), problems);
+    }
+}
+
 TEST(UcxTraceContextWire, RequestTagWithoutADecodedContextIsIgnored) {
     const std::string later_version(nixl::trace::traceContextWireSize,
                                     static_cast<char>(nixl::trace::traceContextWireVersion + 1));
@@ -1658,6 +1681,7 @@ TEST_F(ucxTraceContextPropagation, NvtxWithoutAProfilerLeavesTracingOff) {
     if (!addNvtxPluginDirectory()) {
         GTEST_SKIP() << "NVTX trace plugin (libtrace_backend_nvtx.so) was not built";
     }
+    env.unsetVar("NIXL_TRACE_NVTX_WITHOUT_PROFILER");
     const std::vector<char> src_buffer(buffer_size, 'x');
     const std::vector<char> dst_buffer(buffer_size);
     const auto traceInfoStatus = [&] {

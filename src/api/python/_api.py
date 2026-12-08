@@ -1000,7 +1000,7 @@ class nixl_agent:
             self.agent.genNotif(
                 remote_agent_name,
                 notif_msg,
-                self.backends[backend],
+                [self.backends[backend]],
                 trace_context,
                 trace_baggage,
             )
