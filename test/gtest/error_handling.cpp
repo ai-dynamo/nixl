@@ -173,6 +173,8 @@ protected:
     void
     testMetadataReloadKeepsHandlesValid();
     void
+    testNotifBeforeInvalidate();
+    void
     excludeEfaTransports();
 
 private:
@@ -724,6 +726,44 @@ TestErrorHandling::testMetadataReloadKeepsHandlesValid() {
     EXPECT_EQ(initiator.releasedDlistH(remote_side), NIXL_SUCCESS);
     m_Target.destroy();
     m_Initiator.destroy();
+}
+
+// A notification that genNotif has queued must still be delivered when the sender
+// invalidates the receiver right after.
+// The endpoint may be closed with the force flag, which cancels sends that are not done.
+void
+TestErrorHandling::testNotifBeforeInvalidate() {
+    const std::string initiator_name = "initiator";
+    const std::string target_name = "target";
+    m_Initiator.init(
+        initiator_name, m_backend_name, progThread_, numWorkers_, numThreads_, errHandlingMode_);
+    m_Target.init(
+        target_name, m_backend_name, progThread_, numWorkers_, numThreads_, errHandlingMode_);
+    exchangeMetaData();
+
+    // A large message is less likely to complete inside the send call itself.
+    const std::string msg(4 * 1024 * 1024, 'n');
+    nixlAgent &initiator = *m_Initiator.getAgent();
+    ASSERT_EQ(initiator.genNotif(target_name, msg), NIXL_SUCCESS);
+    ASSERT_EQ(initiator.invalidateRemoteMD(target_name), NIXL_SUCCESS);
+
+    // Without a progress thread, the initiator has to progress for its flush to finish.
+    nixlAgent &target = *m_Target.getAgent();
+    nixl_notifs_t initiator_notifs, target_notifs;
+    const auto deadline = std::chrono::steady_clock::now() + wait_timeout;
+    while (target_notifs[initiator_name].empty() && (std::chrono::steady_clock::now() < deadline)) {
+        ASSERT_EQ(initiator.getNotifs(initiator_notifs), NIXL_SUCCESS);
+        ASSERT_EQ(target.getNotifs(target_notifs), NIXL_SUCCESS);
+    }
+
+    ASSERT_EQ(target_notifs[initiator_name].size(), 1u);
+    EXPECT_EQ(target_notifs[initiator_name].front(), msg);
+    m_Target.destroy();
+    m_Initiator.destroy();
+}
+
+TEST_P(TestErrorHandling, NotifBeforeInvalidate) {
+    testNotifBeforeInvalidate();
 }
 
 #ifdef HAVE_UCX_BACKEND

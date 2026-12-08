@@ -310,6 +310,7 @@ proxyEngine::getNotifs(notif_list_t &notif_list) {
     }
 
     // Every shared worker is a ring worker that its proxy thread progresses.
+    reapClosingConnections();
     const std::lock_guard lock(notifMutex_);
     notifList_.swap(notif_list);
     return NIXL_SUCCESS;

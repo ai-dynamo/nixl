@@ -192,6 +192,13 @@ public:
     nixl_status_t
     genNotif(const std::string &remote_agent, const std::string &msg) const override;
 
+    // Number of disconnected connections still waiting for their flushes.
+    // For tests; not thread-safe.
+    [[nodiscard]] size_t
+    closingConnectionCount() const noexcept {
+        return closingConns_.size();
+    }
+
     nixl_status_t
     prepMemView(const nixl_remote_meta_dlist_t &,
                 nixlMemViewH &,
@@ -261,6 +268,10 @@ protected:
 
     notif_list_t notifList_;
 
+    // Destroys the disconnected connections whose flushes are all done.
+    void
+    reapClosingConnections();
+
 private:
     /** Shared by the local and remote prepMemView overloads; kind names which. */
     template<typename DlistT>
@@ -326,6 +337,17 @@ private:
 
     // Map of agent name to saved nixlUcxConnection info
     std::unordered_map<std::string, ucx_connection_ptr_t> remoteConnMap;
+
+    // A disconnected connection that is kept until its endpoints are flushed.
+    // Holds one flush request per endpoint, and nullptr once that flush is done.
+    struct closingConnection {
+        std::string agent;
+        ucx_connection_ptr_t conn;
+        std::vector<nixlUcxReq> flushReqs;
+    };
+
+    // Declared last, so it is destroyed before the workers.
+    std::vector<closingConnection> closingConns_;
 };
 
 #endif

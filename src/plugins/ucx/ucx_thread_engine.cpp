@@ -153,6 +153,7 @@ nixlUcxThreadEngine::getNotifs(notif_list_t &notif_list) {
     if (!thread_) {
         progressLoop();
     }
+    reapClosingConnections();
 
     const std::lock_guard lock(notifMutex_);
     notifList_.swap(notif_list);

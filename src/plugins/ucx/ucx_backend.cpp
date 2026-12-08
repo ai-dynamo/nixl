@@ -184,6 +184,13 @@ tlsSharedWorkerMap() {
 // Through parent destructor the unregister will be called.
 nixlUcxEngine::~nixlUcxEngine() {
     tlsSharedWorkerMap().erase(this);
+    for (const closingConnection &closing : closingConns_) {
+        for (nixlUcxReq req : closing.flushReqs) {
+            if (req != nullptr) {
+                ucp_request_free(req);
+            }
+        }
+    }
 }
 
 /****************************************
@@ -211,14 +218,67 @@ nixl_status_t nixlUcxEngine::disconnect(const std::string &remote_agent) {
         return NIXL_ERR_NOT_FOUND;
     }
 
+    // The endpoints may be closed with the force flag, which cancels sends that are not done.
+    // Start a flush on each endpoint of a shared worker, and keep the connection until the
+    // flushes are done.
+    // So a notification queued by genNotif still reaches the peer, and this call does not wait.
+    // Notifications go through the shared workers only.
+    // A dedicated worker is driven by its own thread, so its endpoints are not flushed here.
+    closingConnection closing{remote_agent, it->second, {}};
+    const auto &eps = it->second->eps;
+    for (size_t i = 0; i < eps.size(); ++i) {
+        nixlUcxReq req = nullptr;
+        if (i >= numSharedWorkers_) {
+            closing.flushReqs.push_back(req);
+            continue;
+        }
+        const nixl_status_t status = eps[i]->flushEp(req, nullptr, nullptr);
+        if (status != NIXL_IN_PROG) {
+            if (status != NIXL_SUCCESS) {
+                NIXL_DEBUG << "Failed to flush an endpoint to agent '" << remote_agent
+                           << "' before closing it, status: " << status;
+            }
+            req = nullptr;
+        }
+        closing.flushReqs.push_back(req);
+    }
+
     // thread safety?
     remoteConnMap.erase(it);
+    closingConns_.push_back(std::move(closing));
+    reapClosingConnections();
     return NIXL_SUCCESS;
+}
+
+void
+nixlUcxEngine::reapClosingConnections() {
+    std::erase_if(closingConns_, [](closingConnection &closing) {
+        bool done = true;
+        for (nixlUcxReq &req : closing.flushReqs) {
+            if (req == nullptr) {
+                continue;
+            }
+            const ucs_status_t status = ucp_request_check_status(req);
+            if (status == UCS_INPROGRESS) {
+                done = false;
+                continue;
+            }
+            if (status != UCS_OK) {
+                NIXL_DEBUG << "Flush of an endpoint to agent '" << closing.agent
+                           << "' failed: " << ucs_status_string(status);
+            }
+            ucp_request_free(req);
+            req = nullptr;
+        }
+        return done;
+    });
 }
 
 nixl_status_t nixlUcxEngine::loadRemoteConnInfo (const std::string &remote_agent,
                                                  const std::string &remote_conn_info)
 {
+    reapClosingConnections();
+
     size_t size = remote_conn_info.size();
     std::vector<char> addr(size);
 
@@ -839,6 +899,7 @@ nixlUcxEngine::getNotifs(notif_list_t &notif_list) {
     }
 
     progressLoop();
+    reapClosingConnections();
 
     // In the "no progress thread" case the lock in nixlAgent is sufficient.
     notifList_.swap(notif_list);
