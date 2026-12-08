@@ -147,7 +147,7 @@ NB_ARG_STRING(worker_type, XFERBENCH_WORKER_NIXL, "Type of worker [nixl, nvshmem
 NB_ARG_STRING(backend,
               XFERBENCH_BACKEND_UCX,
               "Name of NIXL backend [UCX, GDS, GDS_MT, AIS, POSIX, GPUNETIO, MOONCAKE, HF3FS, OBJ, "
-              "REDIS, GUSLI, AZURE_BLOB, DOCA_MEMOS, DAOS] (only used with nixl worker)");
+              "REDIS, WQS, GUSLI, AZURE_BLOB, DOCA_MEMOS, DAOS] (only used with nixl worker)");
 NB_ARG_STRING(initiator_seg_type,
               XFERBENCH_SEG_TYPE_DRAM,
               "Type of memory segment for initiator [DRAM, VRAM]. Note: the backend must support "
@@ -222,6 +222,13 @@ NB_ARG_STRING(device_list,
 NB_ARG_STRING(etcd_endpoints,
               "",
               "ETCD server endpoints for communication (optional for storage backends)");
+NB_ARG_INT32(etcd_barrier_poll_ms,
+             3000,
+             "Interval in ms at which the ETCD runtime polls a barrier. A rank leaves a barrier "
+             "at its first poll after the last rank arrives, so ranks leave up to one interval "
+             "apart. Smaller values (e.g. 10) narrow that spread but increase load on the etcd "
+             "server while ranks wait. At most 3000, so a termination signal is seen within 3 s. "
+             "The barrier timeout does not depend on it.");
 
 NB_ARG_STRING(asio_address,
               "127.0.0.1",
@@ -253,6 +260,25 @@ validateAsioPort(const char *flagname, std::uint32_t value) {
 } // namespace
 
 DEFINE_validator(asio_port, &validateAsioPort);
+
+NB_ARG_UINT32(asio_recv_timeout_s,
+              15,
+              "Seconds to wait for each message from the other instance with ASIO runtime; "
+              "connecting to it has a separate, fixed limit");
+
+namespace {
+bool
+validateAsioRecvTimeout(const char *flagname, std::uint32_t value) {
+    if (value > 0) {
+        return true;
+    }
+    std::cerr << "Invalid value for --" << flagname << ": " << value << " (must be > 0)"
+              << std::endl;
+    return false;
+}
+} // namespace
+
+DEFINE_validator(asio_recv_timeout_s, &validateAsioRecvTimeout);
 
 // POSIX options - only used when backend is POSIX
 NB_ARG_STRING(
@@ -308,6 +334,13 @@ NB_ARG_STRING(obj_accelerated_type,
               "S3 Accelerated client vendor type to use. "
               "Only used when obj_accelerated_enable=true");
 
+NB_ARG_STRING(wqs_unix_path, "/var/run/wds/wqs", "Local wqsd Unix socket path");
+NB_ARG_UINT64(wqs_staging_pool_bytes, 1073741824, "WQS staging pool size in bytes");
+NB_ARG_UINT64(wqs_max_inflight, 64, "Maximum outstanding WQS transfers");
+NB_ARG_UINT64(wqs_max_batch_entries, 64, "Maximum objects per WQS data call");
+NB_ARG_UINT64(wqs_payload_bytes, 8192, "WQS request/response metadata limit in bytes");
+NB_ARG_STRING(wqs_key_prefix, "", "Prefix prepended to WQS benchmark object keys");
+
 // AZURE BLOB options - only used when backend is AZURE_BLOB
 NB_ARG_STRING(azure_blob_account_url, "", "Account URL for Azure Blob backend");
 NB_ARG_STRING(azure_blob_container_name, "", "Container name for Azure Blob backend");
@@ -361,10 +394,10 @@ NB_ARG_BOOL(gusli_try_use_uring,
 // UCX GPU Device API options
 NB_ARG_BOOL(use_device_api,
             false,
-            "Use UCX GPU Device API for GPU-kernel-initiated PUT transfers. "
-            "When enabled, --num_threads is repurposed as the CUDA kernel "
-            "block size (num_threads <= 32 -> THREAD level; > 32 -> WARP level, must be a "
-            "multiple of 32), and the internal CPU thread count is forced to 1.");
+            "Use the NIXL GPU Device API for GPU-kernel-initiated transfers: PUT (WRITE) "
+            "with UCX, GET (READ) with GPUNETIO. When enabled, --num_threads is repurposed "
+            "as the CUDA kernel block size (num_threads <= 32 -> THREAD level; > 32 -> WARP "
+            "level, must be a multiple of 32), and the internal CPU thread count is forced to 1.");
 NB_ARG_INT32(device_channel_num,
              1,
              "Number of logical Device API channels, default to 1. "
@@ -419,8 +452,10 @@ int xferBenchConfig::use_localized = -1;
 bool xferBenchConfig::use_hugepages = false;
 std::string xferBenchConfig::device_list = "";
 std::string xferBenchConfig::etcd_endpoints = "";
+int xferBenchConfig::etcd_barrier_poll_ms = 3000;
 std::string xferBenchConfig::asio_address = "127.0.0.1";
 std::uint16_t xferBenchConfig::asio_port = 12345;
+std::uint32_t xferBenchConfig::asio_recv_timeout_s = 15;
 std::string xferBenchConfig::randomize_location_mode = "none";
 uint64_t xferBenchConfig::randomize_location_mode_seed = 0;
 std::string xferBenchConfig::benchmark_group = "default";
@@ -459,6 +494,12 @@ std::string xferBenchConfig::obj_ca_bundle = "";
 size_t xferBenchConfig::obj_crt_min_limit = 0;
 bool xferBenchConfig::obj_accelerated_enable = false;
 std::string xferBenchConfig::obj_accelerated_type = "";
+std::string xferBenchConfig::wqs_unix_path = "";
+uint64_t xferBenchConfig::wqs_staging_pool_bytes = 0;
+uint64_t xferBenchConfig::wqs_max_inflight = 0;
+uint64_t xferBenchConfig::wqs_max_batch_entries = 0;
+uint64_t xferBenchConfig::wqs_payload_bytes = 0;
+std::string xferBenchConfig::wqs_key_prefix = "";
 std::string xferBenchConfig::azure_blob_account_url = "";
 std::string xferBenchConfig::azure_blob_container_name = "";
 std::string xferBenchConfig::azure_blob_connection_string = "";
@@ -500,20 +541,34 @@ validateDeviceAPIConfig() {
     if (!proxy && xferBenchConfig::device_mode != XFERBENCH_DEVICE_MODE_DIRECT) {
         return reject("device_mode must be direct or proxy");
     }
+    // GPUNETIO runs device GET directly on its native QP pool, with no progress thread.
+    const bool gpunetio = xferBenchConfig::backend == XFERBENCH_BACKEND_GPUNETIO;
 #ifndef HAVE_UCX_GPU_DEVICE_API
-    if (!proxy) {
+    if (!proxy && !gpunetio) {
         return reject("device_mode=direct needs UCX GPU Device API support, which is not enabled "
                       "in this build; set -Ducx_path=<path> with UCX GPU device headers available");
+    }
+#endif
+#ifndef NIXLBENCH_GPUNETIO_DEVICE_API
+    if (gpunetio) {
+        return reject("backend GPUNETIO needs the GPUNETIO device API, which is not enabled in "
+                      "this build; build NIXL with -Dgpunetio_device_api=enabled and DOCA 3.5+");
     }
 #endif
     if (xferBenchConfig::worker_type != XFERBENCH_WORKER_NIXL) {
         return reject("worker_type must be nixl");
     }
-    if (xferBenchConfig::backend != XFERBENCH_BACKEND_UCX) {
-        return reject("backend must be UCX");
-    }
-    if (xferBenchConfig::op_type != XFERBENCH_OP_WRITE) {
-        return reject("op_type must be WRITE");
+    if (gpunetio) {
+        if (proxy) {
+            return reject("backend GPUNETIO supports only device_mode=direct");
+        }
+        if (xferBenchConfig::op_type != XFERBENCH_OP_READ) {
+            return reject("backend GPUNETIO supports only op_type READ");
+        }
+    } else if (xferBenchConfig::backend != XFERBENCH_BACKEND_UCX) {
+        return reject("backend must be UCX or GPUNETIO");
+    } else if (xferBenchConfig::op_type != XFERBENCH_OP_WRITE) {
+        return reject("op_type must be WRITE with backend UCX");
     }
     if (xferBenchConfig::initiator_seg_type != XFERBENCH_SEG_TYPE_VRAM ||
         xferBenchConfig::target_seg_type != XFERBENCH_SEG_TYPE_VRAM) {
@@ -528,7 +583,7 @@ validateDeviceAPIConfig() {
                       << "progress threads" << std::endl;
             xferBenchConfig::enable_pt = false;
         }
-    } else if (!xferBenchConfig::enable_pt) {
+    } else if (!gpunetio && !xferBenchConfig::enable_pt) {
         return reject("--enable_pt must be set");
     }
     if (xferBenchConfig::mode != XFERBENCH_MODE_SG) {
@@ -540,7 +595,7 @@ validateDeviceAPIConfig() {
     if (xferBenchConfig::pipeline_depth != 1) {
         return reject("pipeline_depth must be 1");
     }
-    if (!proxy &&
+    if (!proxy && !gpunetio &&
         (std::getenv("NIXL_UCX_RC_GDA_NUM_CHANNELS") != nullptr ||
          std::getenv("UCX_RC_GDA_NUM_CHANNELS") != nullptr)) {
         return reject("NIXL_UCX_RC_GDA_NUM_CHANNELS and UCX_RC_GDA_NUM_CHANNELS must not be set; "
@@ -863,6 +918,15 @@ xferBenchConfig::loadParams(void) {
             }
         }
 
+        if (backend == XFERBENCH_BACKEND_WQS) {
+            wqs_unix_path = NB_ARG(wqs_unix_path);
+            wqs_staging_pool_bytes = NB_ARG(wqs_staging_pool_bytes);
+            wqs_max_inflight = NB_ARG(wqs_max_inflight);
+            wqs_max_batch_entries = NB_ARG(wqs_max_batch_entries);
+            wqs_payload_bytes = NB_ARG(wqs_payload_bytes);
+            wqs_key_prefix = NB_ARG(wqs_key_prefix);
+        }
+
         // Load AZURE_BLOB-specific configurations if backend is AZURE_BLOB
         if (backend == XFERBENCH_BACKEND_AZURE_BLOB) {
             azure_blob_account_url = NB_ARG(azure_blob_account_url);
@@ -956,6 +1020,10 @@ xferBenchConfig::loadParams(void) {
     large_blk_iter_ftr = NB_ARG(large_blk_iter_ftr);
     warmup_iter = NB_ARG(warmup_iter);
     num_threads = NB_ARG(num_threads);
+    if (num_threads < 1) {
+        std::cerr << "num_threads must be >= 1" << std::endl;
+        return -1;
+    }
     pipeline_depth = NB_ARG(pipeline_depth);
     if (pipeline_depth < 1) {
         std::cerr << "pipeline_depth must be >= 1" << std::endl;
@@ -975,8 +1043,19 @@ xferBenchConfig::loadParams(void) {
         return -1;
     }
     etcd_endpoints = NB_ARG(etcd_endpoints);
+    etcd_barrier_poll_ms = NB_ARG(etcd_barrier_poll_ms);
+    // barrier() sees a termination signal only at its next poll
+    if (etcd_barrier_poll_ms < 1 || etcd_barrier_poll_ms > 3000) {
+        std::cerr << "etcd_barrier_poll_ms must be between 1 and 3000" << std::endl;
+        return -1;
+    }
     asio_address = NB_ARG(asio_address);
     asio_port = NB_ARG(asio_port);
+    asio_recv_timeout_s = NB_ARG(asio_recv_timeout_s);
+    // The flag's validator does not see a value that comes from the config file.
+    if (!validateAsioRecvTimeout("asio_recv_timeout_s", asio_recv_timeout_s)) {
+        return -1;
+    }
     randomize_location_mode = NB_ARG(randomize_location_mode);
     randomize_location_mode_seed = NB_ARG(randomize_location_mode_seed);
     filepath = NB_ARG(filepath);
@@ -1016,6 +1095,13 @@ xferBenchConfig::loadParams(void) {
         std::cerr << "prepared_xfer is incompatible with reregister_mem: the prepared "
                      "descriptor list handles pin the registration."
                   << std::endl;
+        return -1;
+    }
+
+    if (backend == XFERBENCH_BACKEND_WQS &&
+        (initiator_seg_type != XFERBENCH_SEG_TYPE_DRAM ||
+         randomize_location_mode == XFERBENCH_RANDOMIZE_LOCATION_MODE_BYTE_ALIGNED)) {
+        std::cerr << "WQS requires DRAM initiator buffers and whole-object transfers" << std::endl;
         return -1;
     }
 
@@ -1190,16 +1276,20 @@ xferBenchConfig::printConfig() {
             printOption("ETCD Endpoint ", "disabled (storage backend)");
         } else {
             printOption("ETCD Endpoint ", etcd_endpoints);
+            printOption("ETCD barrier poll interval (--etcd_barrier_poll_ms=N)",
+                        std::to_string(etcd_barrier_poll_ms));
         }
     } else if (runtime_type == XFERBENCH_RT_ASIO) {
         printOption("ASIO Address (--asio_address) ", asio_address);
         printOption("ASIO Port (--asio_port) ", std::to_string(asio_port));
+        printOption("ASIO Receive timeout (--asio_recv_timeout_s) ",
+                    std::to_string(asio_recv_timeout_s) + " s");
     }
     printOption("Worker type (--worker_type=[nixl,nvshmem])", worker_type);
     if (worker_type == XFERBENCH_WORKER_NIXL) {
         printOption(
             "Backend "
-            "(--backend=[UCX,GDS,GDS_MT,AIS,POSIX,MOONCAKE,HF3FS,OBJ,REDIS,GUSLI,AZURE_BLOB,"
+            "(--backend=[UCX,GDS,GDS_MT,AIS,POSIX,MOONCAKE,HF3FS,OBJ,REDIS,WQS,GUSLI,AZURE_BLOB,"
             "DOCA_MEMOS,DAOS])",
             backend);
         printOption("Enable pt (--enable_pt=[0,1])", std::to_string(enable_pt));
@@ -1404,6 +1494,18 @@ int
 xferBenchConfig::workerNum() {
     return xferBenchConfig::use_device_api ? xferBenchConfig::deviceGroupNum() :
                                              xferBenchConfig::num_threads;
+}
+
+xferBenchIterationPlan
+xferBenchConfig::iterationPlan(size_t block_size) {
+    const int workers = workerNum();
+    int warmup = warmup_iter / workers;
+    int iterations = num_iter / workers;
+    if (block_size > LARGE_BLOCK_SIZE) {
+        warmup /= large_blk_iter_ftr;
+        iterations /= large_blk_iter_ftr;
+    }
+    return {warmup, iterations, std::min(pipeline_depth, std::max(warmup, iterations))};
 }
 
 bool
@@ -1995,6 +2097,10 @@ xferBenchUtils::rmObj(const std::string &name) {
     // REDIS uses OBJ_SEG for remote addressing, but cleanup is not S3/Azure CLI-based.
     // Bench keys are ephemeral; skip explicit delete (same as prior DRAM_SEG teardown).
     if (xferBenchConfig::backend == XFERBENCH_BACKEND_REDIS) {
+        return true;
+    }
+    // WQS exposes no NIXL delete operation; benchmark keys remain for storage eviction.
+    if (xferBenchConfig::backend == XFERBENCH_BACKEND_WQS) {
         return true;
     }
     if (xferBenchConfig::backend == XFERBENCH_BACKEND_OBJ) {

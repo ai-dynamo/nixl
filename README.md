@@ -14,7 +14,9 @@ NVIDIA Inference Xfer Library (NIXL) is targeted for accelerating point to point
 
 * [NIXL overview](https://github.com/ai-dynamo/nixl/blob/main/docs/nixl.md) - Core concepts/architecture overview (`docs/nixl.md`)
 
-* [NIXL EP API shell](https://github.com/ai-dynamo/nixl/blob/main/runtime/ep/README.md) - Interface review (`nixl.runtime.ep`)
+* [NIXL EP](https://github.com/ai-dynamo/nixl/blob/main/runtime/ep/README.md) - Adaptive expert-parallel dispatch/combine with elasticity (`nixl.runtime.ep`)
+
+* [NIXL Store](docs/nixl_store.md) - Distributed key-value store using NIXL for data transfers (`runtime/store`)
 
 * [Python API](https://github.com/ai-dynamo/nixl/blob/main/docs/python_api.md) - Python API usage and examples (`docs/python_api.md`)
 
@@ -126,6 +128,7 @@ Some plugins may have additional build requirements, see them here:
 
 - [Mooncake](src/plugins/mooncake/README.md)
 - [POSIX](src/plugins/posix/README.md)
+- [WQS](src/plugins/wqs/README.md)
 - [GDS](src/plugins/cuda_gds/README.md)
 
 ## Getting started
