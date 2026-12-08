@@ -155,9 +155,38 @@ responses and consumes notification acknowledgements itself. The
 reservations, frame-size checks, cleanup ownership, and admission errors.
 
 Manager's `business::Manager` connects one worker per request queue to the shared
-ManagerService. Global handlers run synchronously; replies use their one-use
-responders. ManagerService supports concurrent workers through its shared-state
-locks. A separate response consumer rejects unsupported Local workflows.
+`ManagerService`, plus one single-threaded outbound/response actor on
+`nixl-store-manager-responses`. Request workers run `ManagerService` concurrently
+through its shard locks. All post-registration client replies (including parked
+`Clear` and `Commit` responders) and all Manager-initiated Local requests
+(`InstallReadFence`, `ResolveReadFence`, `ReleaseAuthorization`) flow through an
+unbounded business MPSC into that actor. `SlotTable` and `ClearHandler` emit
+`ManagerOutbound` actions via callback while holding their locks, so causal
+ordering is preserved without mutexes on outbound state: for example, a plain
+Local Clear using `InstallReadFence(Remove)` queues `ClearResponse` before
+`ReleaseAuthorization`, and an Update commit queues `CommitResponse` before
+follow-up fence resolution and release. When a Clear instead takes over an
+Update's `Hold` fence, `ReleaseAuthorization` can be queued as soon as readers
+drain while `ClearResponse` waits for `ReadFenceResolved`, so the owner may see
+the release authorization first. `SlotTable` owns the in-flight read-fence
+lifecycle per Local binding (`Clear` cancelling a Local `Update` takes over its
+active fence, and `RestoreOld` is emitted under the object-shard lock before any
+subsequent `InstallReadFence` on the same key can be queued). The actor runs a
+current-thread Tokio `select!` loop over the business MPSC and
+`ResponseQueue::recv()`, reserves RPC wire credits lazily (one credit per
+in-flight Manager-initiated request, bounded by
+`RpcConfig.incoming_response_queue_capacity`, default
+1024), and queues excess Manager-initiated requests per peer in FIFO
+order for round-robin flushing as replies return credits. Per-peer FIFO applies
+only to Manager-initiated requests: client replies bypass the credit queue and
+can overtake a Manager-initiated request that is waiting for a wire credit.
+NSClient's Local handler must process `InstallReadFence` and `ResolveReadFence`
+for the same key in wire order, and accept `CommitResponse(LocalPublish)` on a
+same-owner Local update before `ResolveReadFence(ReplaceWith)` arrives. Because
+a reply can overtake a waiting resolve, the owner may already have published a
+newer binding for the key when the resolve arrives. `ResolveReadFence` therefore
+names the fenced slot (`old_slot_ref`): the owner changes its entry for the key
+only while that entry still names that slot, and otherwise only lifts the fence.
 Neither side waits for a peer response inside a request worker. Conversion and
 business ownership remain outside the TCP transport.
 
@@ -167,9 +196,11 @@ slot, and peer shard counts, the per-key retained-generation limit, the per-peer
 Global slot limit, placement policy, and key/namespace length limits.
 `ManagerConfig::default()` uses 16 shards per table, two retained generations per
 key, 1,048,576 Global slots per peer, LocalFirst placement, and key/namespace limits
-of 4096/1024 bytes. Zero shard counts or a zero generation limit return InvalidInput
+of 4096/1024 bytes. Zero shard counts or a zero generation limit return `InvalidInput`
 before TCP starts. A zero slot limit still permits peers that advertise no segments.
-The binary uses the business defaults.
+Local workflow backpressure (bounding active Local fences and queued outbound
+work) will be added alongside the Local `Update` and `Clear` service paths. The
+binary uses the business defaults.
 
 Business logic can request a TCP close through `RpcClient::disconnect(session)`
 on NSClient or `disconnect(peer, session)` on Manager. The session check and close

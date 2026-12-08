@@ -151,7 +151,6 @@ pub(crate) trait ClientMessageHandler: Send + Sync + 'static {
     );
 
     /// Processes a slot owner's acknowledgement that a read fence is installed.
-    #[allow(dead_code)]
     fn handle_read_fence_installed(
         &self,
         _from_peer: PeerId,
@@ -161,7 +160,6 @@ pub(crate) trait ClientMessageHandler: Send + Sync + 'static {
     }
 
     /// Handles failure to install a read fence on the slot owner.
-    #[allow(dead_code)]
     fn handle_read_fence_install_failed(
         &self,
         _from_peer: PeerId,
@@ -172,7 +170,6 @@ pub(crate) trait ClientMessageHandler: Send + Sync + 'static {
     }
 
     /// Processes a slot owner's acknowledgement that a read fence is resolved.
-    #[allow(dead_code)]
     fn handle_read_fence_resolved(
         &self,
         _from_peer: PeerId,
