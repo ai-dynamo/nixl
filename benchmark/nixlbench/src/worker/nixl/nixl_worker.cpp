@@ -307,17 +307,6 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         if (xferBenchConfig::use_device_api) {
             // Device GET uses its own QPs, one per device channel.
             backend_params["native_qp_count"] = std::to_string(xferBenchConfig::device_channel_num);
-#ifdef NIXLBENCH_DEVICE_API
-            // Before the backend starts its progress kernel, which would block a lazy load of
-            // the GET kernel on the backend's GPU: the first one in gpu_devices, or GPU 0.
-            const std::string &gpus = xferBenchConfig::gpunetio_device_list;
-            const int gpu = gpus.empty() || gpus == "all" ? 0 : std::atoi(gpus.c_str());
-            int current_gpu = 0;
-            CHECK_CUDA_ERROR(cudaGetDevice(&current_gpu), "Failed to get the CUDA device");
-            CHECK_CUDA_ERROR(cudaSetDevice(gpu), "Failed to set the GPUNETIO device");
-            CHECK_NIXL_ERROR(nixlbenchLoadDeviceKernels(), "Failed to load the device kernels");
-            CHECK_CUDA_ERROR(cudaSetDevice(current_gpu), "Failed to restore the CUDA device");
-#endif
         }
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_MOONCAKE)) {
         std::cout << "Mooncake backend" << std::endl;
@@ -499,6 +488,22 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
             backend_params[name] = value;
         }
     }
+
+#ifdef NIXLBENCH_DEVICE_API
+    if (xferBenchConfig::use_device_api &&
+        0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_GPUNETIO)) {
+        // Before the backend starts its progress kernel, which would block a lazy load of the GET
+        // kernel on the backend's GPU: the first one in the final gpu_devices, or GPU 0.
+        const auto found = backend_params.find("gpu_devices");
+        const std::string gpus = found == backend_params.end() ? "" : found->second;
+        const int gpu = gpus.empty() || gpus == "all" ? 0 : std::atoi(gpus.c_str());
+        int current_gpu = 0;
+        CHECK_CUDA_ERROR(cudaGetDevice(&current_gpu), "Failed to get the CUDA device");
+        CHECK_CUDA_ERROR(cudaSetDevice(gpu), "Failed to set the GPUNETIO device");
+        CHECK_NIXL_ERROR(nixlbenchLoadDeviceKernels(), "Failed to load the device kernels");
+        CHECK_CUDA_ERROR(cudaSetDevice(current_gpu), "Failed to restore the CUDA device");
+    }
+#endif
 
     CHECK_NIXL_ERROR(agent->createBackend(backend_name, backend_params, backend_engine),
                      "createBackend failed!");
