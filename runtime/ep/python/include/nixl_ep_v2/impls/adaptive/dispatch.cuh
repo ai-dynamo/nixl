@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <utility>
+
 #include <nixl_ep_v2/common/comm.cuh>
 #include <nixl_ep_v2/common/compiled.cuh>
 #include <nixl_ep_v2/common/exception.cuh>
@@ -382,29 +384,26 @@ adaptive_dispatch_impl(
                 }
                 __syncwarp();
 
+                const auto acquire_expert_count_destination = [&](int i) -> std::pair<int64_t*, int> {
+                    const int dst_rank = i / num_experts_per_rank;
+                    if (not topology::is_rank_active<kNumMaxScaleupRanks>(topo, dst_rank))
+                        return {nullptr, -1};
+                    const int dst_pos = position_of(dst_rank);
+                    acquire_ready(dst_pos);
+                    const int idx = num_experts_per_rank * rank_idx + i % num_experts_per_rank;
+                    auto* dst = workspace_layout.get_scaleup_expert_count_ptr<false>() + idx;
+                    return {dst, topology::scaleup_peer<kNumMaxScaleupRanks>(topo, dst_pos)};
+                };
                 // Even slots keep each 16-byte pair aligned and within one destination rank.
                 if (num_tokens > 0 and not use_zero_copy and kNumExpertsPerRank % 2 == 0) {
-                    for (int j = thread_idx; j < num_experts / 2; j += kNumNotifyThreads) {
-                        const int i = j * 2;
-                        const int dst_rank = i / num_experts_per_rank;
-                        if (not topology::is_rank_active<kNumMaxScaleupRanks>(topo, dst_rank))
-                            continue;
-                        acquire_ready(position_of(dst_rank));
-                        const int idx = num_experts_per_rank * rank_idx + i % num_experts_per_rank;
-                        transport.put_value(reinterpret_cast<longlong2*>(workspace_layout.get_scaleup_expert_count_ptr<false>() + idx),
-                            make_longlong2(expert_count[i], expert_count[i + 1]),
-                            topology::scaleup_peer<kNumMaxScaleupRanks>(topo, position_of(dst_rank)));
+                    for (int i = 2 * thread_idx; i < num_experts; i += 2 * kNumNotifyThreads) {
+                        if (const auto [dst, peer] = acquire_expert_count_destination(i); dst != nullptr)
+                            transport.put_value(reinterpret_cast<longlong2*>(dst), make_longlong2(expert_count[i], expert_count[i + 1]), peer);
                     }
                 } else {
                     for (int i = thread_idx; i < num_experts; i += kNumNotifyThreads) {
-                        const auto dst_rank = i / num_experts_per_rank;
-                        if (not topology::is_rank_active<kNumMaxScaleupRanks>(topo, dst_rank))
-                            continue;
-                        acquire_ready(position_of(dst_rank));
-                        const auto idx = num_experts_per_rank * rank_idx + (i % num_experts_per_rank);
-                        transport.put_value<int64_t>(
-                            workspace_layout.get_scaleup_expert_count_ptr<false>() + idx,
-                            static_cast<int64_t>(expert_count[i]), topology::scaleup_peer<kNumMaxScaleupRanks>(topo, position_of(dst_rank)));
+                        if (const auto [dst, peer] = acquire_expert_count_destination(i); dst != nullptr)
+                            transport.put_value(dst, static_cast<int64_t>(expert_count[i]), peer);
                     }
                 }
                 // This is necessary, as the waited results will rewrite the shared memory
