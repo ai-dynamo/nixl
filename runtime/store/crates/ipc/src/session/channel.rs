@@ -128,7 +128,7 @@ pub enum Received {
     Eof { after_final: bool },
 }
 
-/// A message [`SessionChannel::send`] refused. The queue is unchanged.
+/// A failure to queue a message. The channel preserves previously queued frames.
 #[derive(Debug, thiserror::Error)]
 pub enum SendError {
     #[error("message does not encode: {0}")]
@@ -179,22 +179,27 @@ impl<Out: SessionMessage, In: SessionMessage> SessionChannel<Out, In> {
         })
     }
 
-    /// Queues `message` to the peer for [`flush`](Self::flush). Does no I/O.
-    /// Measures the message before it encodes it: a message that does not
-    /// fit one frame is refused without being encoded. [`fits`](super::fits)
-    /// makes the same check.
+    /// Queues `message` for [`flush`](Self::flush) with the protocol payload limit.
     pub fn send(&mut self, message: &Out) -> Result<(), SendError> {
+        self.send_with_limit(message, MAX_PAYLOAD as usize)
+    }
+
+    /// Queues `message` for [`flush`](Self::flush) without doing I/O.
+    /// Rejects payloads above the smaller of `maximum` and [`MAX_PAYLOAD`]
+    /// before encoding.
+    pub fn send_with_limit(&mut self, message: &Out, maximum: usize) -> Result<(), SendError> {
         if self.failed {
             return Err(SendError::Failed);
         }
         if self.writing == Writing::Final {
             return Err(SendError::AfterFinal);
         }
+        let maximum = maximum.min(MAX_PAYLOAD as usize);
         let length = payload_length(message).map_err(SendError::Encode)?;
-        if length > MAX_PAYLOAD as usize {
+        if length > maximum {
             return Err(SendError::TooLarge {
                 length,
-                maximum: MAX_PAYLOAD,
+                maximum: maximum as u32,
             });
         }
         let payload = postcard::to_allocvec(message).map_err(SendError::Encode)?;
@@ -341,7 +346,7 @@ mod tests {
     use crate::frame::FrameError;
     use crate::session::{
         ConnectorChannel as Connector, ConnectorMessage, MAX_PAYLOAD, NsClientChannel as Client,
-        Request, RequestItem, Requests, fits,
+        Request, RequestItem, Requests,
     };
     use nixl_store_types::internal::{IpcOperationId, RecordIndex};
 
@@ -443,17 +448,15 @@ mod tests {
         assert_eq!(encoded(length), MAX_PAYLOAD as usize);
         let largest = with_key(vec![7; length]);
         assert_eq!(payload_length(&largest).unwrap(), MAX_PAYLOAD as usize);
-        assert!(fits(&largest).unwrap());
-        assert!(!fits(&with_key(vec![7; length + 1])).unwrap());
         let (mut connector, mut client) = pair();
-        connector.send(&with_key(vec![7; length])).unwrap();
+        connector.send(&largest).unwrap();
         let mut got = Vec::new();
         while connector.flush().unwrap() == Flushed::WouldBlock || got.is_empty() {
             client.read(&mut got, budget(1)).unwrap();
         }
-        assert_eq!(got, [with_key(vec![7; length])]);
+        assert_eq!(got, [largest]);
         assert!(matches!(
-            connector.send(&with_key(vec![7; length + 1])),
+            connector.send_with_limit(&with_key(vec![7; length + 1]), usize::MAX),
             Err(SendError::TooLarge {
                 length: 65537,
                 maximum: 65536
@@ -463,26 +466,22 @@ mod tests {
     }
 
     #[test]
-    fn a_sender_cuts_a_batch_with_fits() {
-        let item = |n: usize| RequestItem {
-            operation: IpcOperationId::new(n as u64 + 1),
-            record: RecordIndex::new(n as u32),
-            key: vec![7; 200],
-            request: Request::Clear,
-        };
-        let message = |items| ConnectorMessage::Requests(Requests { items });
-        let mut items = Vec::new();
-        while fits(&message(items.clone())).unwrap() {
-            items.push(item(items.len()));
-        }
-        let over = message(items.clone());
-        items.pop();
-        let (mut connector, _client) = pair();
-        connector.send(&message(items)).unwrap();
+    fn send_checks_the_caller_payload_limit() {
+        let (mut connector, mut client) = pair();
+        let message = clear(1);
+        let length = payload_length(&message).unwrap();
         assert!(matches!(
-            connector.send(&over),
-            Err(SendError::TooLarge { .. })
+            connector.send_with_limit(&message, length - 1),
+            Err(SendError::TooLarge { length: actual, maximum })
+                if actual == length && maximum as usize == length - 1
         ));
+        assert!(!connector.wants_write());
+
+        connector.send_with_limit(&message, length).unwrap();
+        assert_eq!(connector.flush().unwrap(), Flushed::Empty);
+        let mut got = Vec::new();
+        assert_eq!(client.read(&mut got, budget(1)).unwrap(), Received::More);
+        assert_eq!(got, [message]);
     }
 
     #[test]

@@ -1108,13 +1108,22 @@ impl Session {
                 }
             }
             let message = ConnectorMessage::Requests(Requests { items: requests });
-            let fits = nixl_store_ipc::session::fits(&message).unwrap_or(false)
-                && nixl_store_ipc::session::payload_length(&message)
-                    .is_ok_and(|length| length <= self.shared.options.microbatch_encoded_bytes);
             if !call.slices.is_empty() {
                 self.queue.push_front(call);
             }
-            if !fits || self.transport.channel.send(&message).is_err() || self.flush().is_err() {
+            let sent = self
+                .transport
+                .channel
+                .send_with_limit(&message, self.shared.options.microbatch_encoded_bytes);
+            // The planner sizes each slice with maximum-width identities.
+            debug_assert!(
+                !matches!(
+                    sent,
+                    Err(nixl_store_ipc::session::SendError::TooLarge { .. })
+                ),
+                "the planner cut a batch the channel refuses: {sent:?}"
+            );
+            if sent.is_err() || self.flush().is_err() {
                 self.fail(LocalFailure::OutcomeUnknown);
                 return;
             }

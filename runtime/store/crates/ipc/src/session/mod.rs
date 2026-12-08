@@ -32,15 +32,8 @@ pub const MAX_PAYLOAD: u32 = 64 << 10;
 
 /// The payload length of `message` in a session frame, computed with the
 /// encoding that [`SessionChannel::send`] uses, without encoding it.
-pub fn payload_length<M: SessionMessage>(message: &M) -> Result<usize, postcard::Error> {
+fn payload_length<M: SessionMessage>(message: &M) -> Result<usize, postcard::Error> {
     postcard::experimental::serialized_size(message)
-}
-
-/// Whether `message` fits one session frame. A sender that cuts a batch into
-/// messages checks each message with it before
-/// [`send`](SessionChannel::send), which refuses a message that does not fit.
-pub fn fits<M: SessionMessage>(message: &M) -> Result<bool, postcard::Error> {
-    Ok(payload_length(message)? <= MAX_PAYLOAD as usize)
 }
 
 /// A message one side of a session sends.
