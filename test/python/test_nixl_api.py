@@ -992,7 +992,8 @@ def test_transfer_joins_a_supplied_trace_context(monkeypatch, backend_name):
 
 @requires_nvtx_plugin
 @pytest.mark.timeout(10, func_only=True)
-def test_send_notif_takes_a_trace_context(monkeypatch, backend_name):
+@pytest.mark.parametrize("named_backend", [False, True])
+def test_send_notif_takes_a_trace_context(monkeypatch, backend_name, named_backend):
     monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
     monkeypatch.setenv("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1")
     agent, target = (
@@ -1005,7 +1006,11 @@ def test_send_notif_takes_a_trace_context(monkeypatch, backend_name):
     target.add_remote_agent(agent.get_agent_metadata())
     try:
         agent.send_notif(
-            target.name, b"traced", trace_context=_APPLICATION, trace_baggage="tenant=a"
+            target.name,
+            b"traced",
+            backend=backend_name if named_backend else None,
+            trace_context=_APPLICATION,
+            trace_baggage="tenant=a",
         )
         while not target.check_remote_xfer_done(agent.name, b"traced"):
             pass
