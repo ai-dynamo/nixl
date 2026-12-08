@@ -261,6 +261,25 @@ validateAsioPort(const char *flagname, std::uint32_t value) {
 
 DEFINE_validator(asio_port, &validateAsioPort);
 
+NB_ARG_UINT32(asio_recv_timeout_s,
+              15,
+              "Seconds to wait for each message from the other instance with ASIO runtime; "
+              "connecting to it has a separate, fixed limit");
+
+namespace {
+bool
+validateAsioRecvTimeout(const char *flagname, std::uint32_t value) {
+    if (value > 0) {
+        return true;
+    }
+    std::cerr << "Invalid value for --" << flagname << ": " << value << " (must be > 0)"
+              << std::endl;
+    return false;
+}
+} // namespace
+
+DEFINE_validator(asio_recv_timeout_s, &validateAsioRecvTimeout);
+
 // POSIX options - only used when backend is POSIX
 NB_ARG_STRING(
     posix_api_type,
@@ -436,6 +455,7 @@ std::string xferBenchConfig::etcd_endpoints = "";
 int xferBenchConfig::etcd_barrier_poll_ms = 3000;
 std::string xferBenchConfig::asio_address = "127.0.0.1";
 std::uint16_t xferBenchConfig::asio_port = 12345;
+std::uint32_t xferBenchConfig::asio_recv_timeout_s = 15;
 std::string xferBenchConfig::randomize_location_mode = "none";
 uint64_t xferBenchConfig::randomize_location_mode_seed = 0;
 std::string xferBenchConfig::benchmark_group = "default";
@@ -521,7 +541,7 @@ validateDeviceAPIConfig() {
     if (!proxy && xferBenchConfig::device_mode != XFERBENCH_DEVICE_MODE_DIRECT) {
         return reject("device_mode must be direct or proxy");
     }
-    // GPUNETIO runs device GET directly on its native QP pool, with no progress thread.
+    // GPUNETIO runs device GET directly on its device GET QPs, with no progress thread.
     const bool gpunetio = xferBenchConfig::backend == XFERBENCH_BACKEND_GPUNETIO;
 #ifndef HAVE_UCX_GPU_DEVICE_API
     if (!proxy && !gpunetio) {
@@ -1031,6 +1051,11 @@ xferBenchConfig::loadParams(void) {
     }
     asio_address = NB_ARG(asio_address);
     asio_port = NB_ARG(asio_port);
+    asio_recv_timeout_s = NB_ARG(asio_recv_timeout_s);
+    // The flag's validator does not see a value that comes from the config file.
+    if (!validateAsioRecvTimeout("asio_recv_timeout_s", asio_recv_timeout_s)) {
+        return -1;
+    }
     randomize_location_mode = NB_ARG(randomize_location_mode);
     randomize_location_mode_seed = NB_ARG(randomize_location_mode_seed);
     filepath = NB_ARG(filepath);
@@ -1257,6 +1282,8 @@ xferBenchConfig::printConfig() {
     } else if (runtime_type == XFERBENCH_RT_ASIO) {
         printOption("ASIO Address (--asio_address) ", asio_address);
         printOption("ASIO Port (--asio_port) ", std::to_string(asio_port));
+        printOption("ASIO Receive timeout (--asio_recv_timeout_s) ",
+                    std::to_string(asio_recv_timeout_s) + " s");
     }
     printOption("Worker type (--worker_type=[nixl,nvshmem])", worker_type);
     if (worker_type == XFERBENCH_WORKER_NIXL) {

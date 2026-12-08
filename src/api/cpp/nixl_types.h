@@ -336,6 +336,12 @@ struct [[gnu::abi_tag("v2")]] nixlAgentOptionalArgs {
     nixl_blob_t customParam;
 
     /**
+     * @var traceContext The trace context of the application's span, as a W3C
+     *      `traceparent` or NIXL's 26-byte trace context record.
+     */
+    nixl_blob_t traceContext;
+
+    /**
      * @var monitor Completion monitor to attach the transfer posted by postXferReq to.
      *              It must outlive the transfer request until that request is released.
      */

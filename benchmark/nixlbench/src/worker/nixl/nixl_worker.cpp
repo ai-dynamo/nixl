@@ -20,6 +20,7 @@
 #include <cassert>
 #include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 /* CUDA/HIP: include only via headers that load toml++ before HIP (see utils.h).
  * Early hip_runtime.h breaks toml++ on GCC + ROCm (__noinline__ macro). */
@@ -304,10 +305,19 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         }
         backend_params["oob_port"] = xferBenchConfig::gpunetio_oob_port;
         if (xferBenchConfig::use_device_api) {
-            // Device GET runs on the native QP pool: one QP per device channel.
-            backend_params["native_device_api"] = "true";
+            // Device GET uses its own QPs, one per device channel.
             backend_params["native_qp_count"] = std::to_string(xferBenchConfig::device_channel_num);
-            backend_params["data_qp_count"] = "1";
+#ifdef NIXLBENCH_DEVICE_API
+            // Before the backend starts its progress kernel, which would block a lazy load of
+            // the GET kernel on the backend's GPU: the first one in gpu_devices, or GPU 0.
+            const std::string &gpus = xferBenchConfig::gpunetio_device_list;
+            const int gpu = gpus.empty() || gpus == "all" ? 0 : std::atoi(gpus.c_str());
+            int current_gpu = 0;
+            CHECK_CUDA_ERROR(cudaGetDevice(&current_gpu), "Failed to get the CUDA device");
+            CHECK_CUDA_ERROR(cudaSetDevice(gpu), "Failed to set the GPUNETIO device");
+            CHECK_NIXL_ERROR(nixlbenchLoadDeviceKernels(), "Failed to load the device kernels");
+            CHECK_CUDA_ERROR(cudaSetDevice(current_gpu), "Failed to restore the CUDA device");
+#endif
         }
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_MOONCAKE)) {
         std::cout << "Mooncake backend" << std::endl;
@@ -2337,11 +2347,13 @@ execDeviceTransfer(nixlMemViewH local_mvh,
     uint64_t *device_xfer_duration_ns = nullptr;
     auto duration_buffer_guard =
         make_scope_guard([&device_post_duration_ns, &device_xfer_duration_ns] {
+            // Stream-ordered like cleanupVramCuda(): cudaFree() would wait for the progress
+            // kernel a GPUNETIO backend keeps resident on the device.
             auto free_buffer = [](uint64_t *buffer) {
                 if (buffer == nullptr) {
                     return;
                 }
-                const cudaError_t error = cudaFree(buffer);
+                const cudaError_t error = cudaFreeAsync(buffer, 0);
                 if (error != cudaSuccess) {
                     std::cerr << "Failed to free Device API duration buffer: "
                               << cudaGetErrorString(error) << std::endl;
@@ -2349,14 +2361,21 @@ execDeviceTransfer(nixlMemViewH local_mvh,
             };
             free_buffer(device_post_duration_ns);
             free_buffer(device_xfer_duration_ns);
+            const cudaError_t error = cudaStreamSynchronize(0);
+            if (error != cudaSuccess) {
+                std::cerr << "Failed to free Device API duration buffers: "
+                          << cudaGetErrorString(error) << std::endl;
+            }
         });
-    CHECK_CUDA_ERROR(cudaMalloc(&device_post_duration_ns, duration_bytes),
+    // Stream-ordered on stream 0, which also runs the kernel: CUDA documents that cudaMalloc can
+    // synchronize with the progress kernel a GPUNETIO backend keeps resident.
+    CHECK_CUDA_ERROR(cudaMallocAsync(&device_post_duration_ns, duration_bytes, 0),
                      "Failed to allocate Device API post duration buffer");
-    CHECK_CUDA_ERROR(cudaMalloc(&device_xfer_duration_ns, duration_bytes),
+    CHECK_CUDA_ERROR(cudaMallocAsync(&device_xfer_duration_ns, duration_bytes, 0),
                      "Failed to allocate Device API transfer duration buffer");
-    CHECK_CUDA_ERROR(cudaMemset(device_post_duration_ns, 0xFF, duration_bytes),
+    CHECK_CUDA_ERROR(cudaMemsetAsync(device_post_duration_ns, 0xFF, duration_bytes, 0),
                      "Failed to initialize Device API post duration buffer");
-    CHECK_CUDA_ERROR(cudaMemset(device_xfer_duration_ns, 0xFF, duration_bytes),
+    CHECK_CUDA_ERROR(cudaMemsetAsync(device_xfer_duration_ns, 0xFF, duration_bytes, 0),
                      "Failed to initialize Device API transfer duration buffer");
     CHECK_CUDA_ERROR(cudaStreamSynchronize(0),
                      "Failed to synchronize Device API duration buffer initialization");

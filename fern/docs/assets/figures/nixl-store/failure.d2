@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Phase 5: Failure and Scaling
+# Solid arrows: requests. Dashed arrows: results or observed completion.
+shape: sequence-diagram
+
+actor0: "Application"
+actor1: "NSClient A"
+actor2: "Manager"
+actor3: "NSClient B"
+
+actor3 -> actor2: "Join: register Global Segments"
+actor2 -> actor3: "Registration accepted" {style.stroke-dash: 6}
+actor1 -> actor2: "Fetch peer metadata"
+actor2 -> actor1: "Connection and region metadata" {style.stroke-dash: 6}
+actor1 -> actor3: "WRITE fails or is abandoned"
+actor1 -> actor1: "Fence peer; quarantine staging"
+actor1 -> actor2: "Abort uncertain write"
+actor2 -> actor2: "Quarantine target slot"
+actor2 -> actor1: "Abort acknowledged" {style.stroke-dash: 6}
+actor1 -> actor0: "Report failed operation" {style.stroke-dash: 6}
