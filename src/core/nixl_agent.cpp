@@ -574,6 +574,11 @@ nixlAgent::createBackend(const nixl_backend_t &type,
     std::string conn_info;
 
     if (backend->supportsRemote()) {
+        if (!backend->supportsNotif()) {
+            NIXL_ERROR_FUNC << "backend '" << type << "' supportsRemote but not notifications";
+            return NIXL_ERR_BACKEND;
+        }
+
         const nixl_status_t ret = backend->getConnInfo(conn_info);
         if (ret != NIXL_SUCCESS) {
             NIXL_ERROR_FUNC << "failed to get connection info for '" << type << "' with status "
@@ -599,10 +604,8 @@ nixlAgent::createBackend(const nixl_backend_t &type,
         data->memToBackend[elm].push_back(backend.get());
     }
 
-    if (backend->supportsRemote() && backend->supportsNotif()) {
-        data->notifEngines.push_back(backend.get());
-    }
     if (backend->supportsRemote()) {
+        data->notifEngines.push_back(backend.get());
         data->connMd_[type] = conn_info;
     }
 
@@ -1067,7 +1070,6 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
                          nixlXferReqH* &req_hndl,
                          const nixl_opt_args_t* extra_params) const {
     nixl_opt_b_args_t opt_args;
-    backend_mask_t backends = 0;
 
     req_hndl = nullptr;
 
@@ -1095,31 +1097,6 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
         return NIXL_ERR_NOT_FOUND;
     }
 
-    if (!extra_params || extra_params->backends.size() == 0) {
-        // Finding backends that support the corresponding memories
-        // locally and remotely, and find the common ones.
-        backend_set_t *local_set = data->localSection_.queryBackends(local_descs.getType());
-        backend_set_t *remote_set = rem_sec_it->second->queryBackends(remote_descs.getType());
-        if (!local_set || !remote_set) {
-            NIXL_ERROR_FUNC << "no backends found for local or remote for their "
-                               "corresponding memory type";
-            return NIXL_ERR_NOT_FOUND;
-        }
-
-        for (auto & elm : *local_set)
-            if (remote_set->count(elm) != 0) {
-                backends |= data->backendIds_.mask(elm);
-            }
-
-        if (backends == 0) {
-            NIXL_ERROR_FUNC << "no potential backend found to be able to do the transfer";
-            return NIXL_ERR_NOT_FOUND;
-        }
-    } else {
-        for (auto & elm : extra_params->backends)
-            backends |= data->backendIds_.mask(elm->getEngine());
-    }
-
     // TODO: when central KV is supported, add a call to fetchRemoteMD
     // TODO: merge descriptors back to back in memory (like makeXferReq).
     // TODO [Perf]: Avoid heap allocation on the datapath, maybe use a mem pool
@@ -1138,17 +1115,16 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
                             {AttributeKey::RemoteAgent, remote_agent},
                             {AttributeKey::DescCount, local_descs.descCount()});
 
-    handle->engine = data->selectBackendAndPopulateDescs(backends,
-                                                         local_descs,
-                                                         remote_descs,
-                                                         *rem_sec_it->second,
-                                                         handle->initiatorDescs,
-                                                         handle->targetDescs);
-    if (!handle->engine) {
-        NIXL_ERROR_FUNC << "no specified or potential backend had the required "
-                           "registrations to be able to do the transfer";
-        data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
-        return NIXL_ERR_NOT_FOUND;
+    const nixl_status_t select_ret = data->selectBackendAndPopulateDescs(extra_params,
+                                                                         local_descs,
+                                                                         remote_descs,
+                                                                         *rem_sec_it->second,
+                                                                         handle->engine,
+                                                                         handle->initiatorDescs,
+                                                                         handle->targetDescs);
+    if (select_ret != NIXL_SUCCESS) {
+        data->addErrorTelemetry(select_ret);
+        return select_ret;
     }
 
     if (extra_params) {
@@ -2074,13 +2050,27 @@ nixlAgentData::getBackends(const nixl_opt_args_t *opt_args,
     return backends;
 }
 
-nixlBackendEngine *
-nixlAgentData::selectBackendAndPopulateDescs(backend_mask_t backends,
+nixl_status_t
+nixlAgentData::selectBackendAndPopulateDescs(const nixl_opt_args_t *extra_params,
                                              const nixl_xfer_dlist_t &local_descs,
                                              const nixl_xfer_dlist_t &remote_descs,
                                              const nixlRemoteSection &remote_section,
+                                             nixlBackendEngine *&engine,
                                              nixl_meta_dlist_t &initiator_descs,
                                              nixl_meta_dlist_t &target_descs) const {
+    const bool requested = extra_params && !extra_params->backends.empty();
+    backend_mask_t backends = getBackends(extra_params, localSection_, local_descs.getType());
+    if (!requested) {
+        // Keep only the backends that also support the remote memory
+        backends &= getBackends(nullptr, remote_section, remote_descs.getType());
+    }
+
+    const std::string_view backend_str = requested ? "requested backend" : "backend";
+    if (backends == 0) {
+        NIXL_ERROR_FUNC << "no " << backend_str << " found to be able to do the transfer";
+        return NIXL_ERR_NOT_FOUND;
+    }
+
     // Currently we loop through and find first local match. Can use a
     // preference list or more exhaustive search.
     while (backends != 0) {
@@ -2091,11 +2081,14 @@ nixlAgentData::selectBackendAndPopulateDescs(backend_mask_t backends,
 
         if ((ret1 == NIXL_SUCCESS) && (ret2 == NIXL_SUCCESS)) {
             NIXL_DEBUG << "Selected backend: " << backend->getType();
-            return backend;
+            engine = backend;
+            return NIXL_SUCCESS;
         }
     }
 
-    return nullptr;
+    NIXL_ERROR_FUNC << "no " << backend_str
+                    << " has the required registrations to be able to do the transfer";
+    return NIXL_ERR_NOT_FOUND;
 }
 
 nixl_status_t
