@@ -579,6 +579,16 @@ wait
   --backend UCX --num_threads 4 --enable_pt --progress_threads 2
 ```
 
+### Pipeline depth
+
+For NIXL workers, descriptor depth is the smaller of the configured pipeline depth
+and the larger per-worker iteration count across warmup and measurement, after
+iteration rounding and the large-block reduction. Each phase caps active requests
+to its iteration count while preserving each request's batch size.
+
+The POSIX integration tests cover short READ/WRITE phases, capped WRITE byte
+boundaries, large blocks with multiple workers, and phase warning behavior.
+
 ### Command Line Options
 
 #### Core Configuration
@@ -639,6 +649,7 @@ devices can differ between the initiator and target processes.
 --device_list LIST         # Comma-separated device names, or all (default: all)
 --asio_address IP          # ASIO TCP address used by both two-node instances (default: 127.0.0.1)
 --asio_port PORT           # ASIO TCP port used by both two-node instances (default: 12345)
+--asio_recv_timeout_s SEC  # Seconds an ASIO instance waits for each message from the other, once connected (default: 15)
 --etcd_endpoints URL       # ETCD server URL when using --runtime_type ETCD
 --etcd_barrier_poll_ms MS  # Interval at which the ETCD runtime polls a barrier, in ms, 1 to 3000 (default: 3000)
 ```

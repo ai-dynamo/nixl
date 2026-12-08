@@ -124,22 +124,6 @@ RequestPool::release(nixlLibfabricReq *req) const {
     free_indices_.push(idx);
 }
 
-nixlLibfabricReq *
-RequestPool::findByContext(void *context) const {
-    std::lock_guard<std::mutex> lock(pool_mutex_);
-
-    if (!context) {
-        return nullptr;
-    }
-
-    // Since fi_context2 ctx is the first member of nixlLibfabricReq,
-    // we can directly cast the context pointer to the request pointer
-    nixlLibfabricReq *req = reinterpret_cast<nixlLibfabricReq *>(context);
-
-    NIXL_TRACE << "From context the request xfer_id is : " << req->xfer_id;
-    return req;
-}
-
 size_t
 RequestPool::getActiveRequestCount() const {
     std::lock_guard<std::mutex> lock(pool_mutex_);
@@ -1807,11 +1791,11 @@ nixlLibfabricRail::registerMemory(void *buffer,
                 // AMD ROCr memory registration
                 // ROCr uses HSA agent handles for device identification.
                 // The device_id corresponds to the GPU index (0-based).
-                // The device.rocr union member was added in libfabric v2.3; on
+                // The device.rocr union member was added in libfabric v2.5; on
                 // older libfabric the union has no rocr member (and the EFA
                 // provider ignores the device handle for ROCr), so the
                 // zero-initialized union is sufficient.
-#if FI_VERSION(FI_MAJOR_VERSION, FI_MINOR_VERSION) >= FI_VERSION(2, 3)
+#if FI_VERSION(FI_MAJOR_VERSION, FI_MINOR_VERSION) >= FI_VERSION(2, 5)
                 mr_attr.device.rocr = device_id;
 #endif
                 NIXL_DEBUG << "ROCr memory registration - iface: FI_HMEM_ROCR, device_id: "
@@ -2110,18 +2094,12 @@ nixlLibfabricRail::findRequestFromContext(void *context) const {
         NIXL_ERROR << "Null context provided to findRequestFromContext on rail " << rail_id;
         return nullptr;
     }
-    // Try control pool first
-    nixlLibfabricReq *req = control_request_pool_.findByContext(context);
-    if (req) {
-        return req;
-    }
-    // Try data pool
-    req = data_request_pool_.findByContext(context);
-    if (req) {
-        return req;
-    }
-    NIXL_ERROR << "No request found for context " << context << " on rail " << rail_id;
-    return nullptr;
+    // Every request is posted with &req->ctx as its context, and ctx is the first member of
+    // nixlLibfabricReq (static_assert in libfabric_rail.h), so the context is the request itself.
+    // Neither pool needs to be consulted or locked.
+    nixlLibfabricReq *req = reinterpret_cast<nixlLibfabricReq *>(context);
+    NIXL_TRACE << "From context the request xfer_id is : " << req->xfer_id;
+    return req;
 }
 
 fi_info *
