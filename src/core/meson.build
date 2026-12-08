@@ -15,7 +15,7 @@
 
 # Add dependency on the common utility library which brings in logging deps
 
-nixl_lib_deps = [nixl_infra, serdes_interface, stream_interface, dl_dep, nixl_common_dep, thread_dep]
+nixl_lib_deps = [nixl_infra, serdes_interface, dl_dep, nixl_common_dep, thread_dep]
 
 if etcd_dep.found()
     nixl_lib_deps += [ etcd_dep ]
@@ -47,6 +47,14 @@ endif
 
 if is_variable('doca_memos_backend_interface') and 'DOCA_MEMOS' in static_plugins
     nixl_lib_deps += [ doca_memos_backend_interface ]
+endif
+
+if 'WQS' in static_plugins
+    nixl_lib_deps += [ wqs_backend_interface ]
+endif
+
+if 'DAOS' in static_plugins
+    nixl_lib_deps += [ daos_backend_interface ]
 endif
 
 disable_gds_backend = get_option('disable_gds_backend')
@@ -88,7 +96,7 @@ nixl_lib_sources = [
     'nixl_p2p_metadata_backend.cpp',
     'nixl_etcd_metadata_backend.cpp',
     'nixl_tcpstore_metadata_backend.cpp',
-    'nixl_tcpstore_client.cpp',
+    'nixl_tcpstore_client_async.cpp',
     'nixl_plugin_manager.cpp',
     'telemetry/telemetry.cpp',
     'telemetry/telemetry_staging_queue.cpp',
