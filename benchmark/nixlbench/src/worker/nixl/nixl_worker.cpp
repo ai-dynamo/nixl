@@ -359,6 +359,20 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         } else {
             std::cout << "OBJ backend with standard S3 enabled" << std::endl;
         }
+    } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_WQS) {
+        backend_params["unix_path"] = xferBenchConfig::wqs_unix_path;
+        backend_params["staging_pool_bytes"] =
+            std::to_string(xferBenchConfig::wqs_staging_pool_bytes);
+        backend_params["max_inflight"] = std::to_string(xferBenchConfig::wqs_max_inflight);
+        backend_params["max_batch_entries"] =
+            std::to_string(xferBenchConfig::wqs_max_batch_entries);
+        backend_params["payload_bytes"] = std::to_string(xferBenchConfig::wqs_payload_bytes);
+        backend_params["use_hugepages"] = xferBenchConfig::use_hugepages ? "true" : "false";
+        backend_params["key_prefix"] = xferBenchConfig::wqs_key_prefix;
+        struct timeval tv;
+        gettimeofday(&tv, nullptr);
+        wqs_run_prefix_ = "nixlbench/" + name + "/" + std::to_string(getpid()) + "/" +
+            std::to_string(tv.tv_sec * 1000000ULL + tv.tv_usec) + "/";
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_REDIS)) {
         // getPluginParams() pre-fills the plugin's advertised defaults, which take
         // precedence over REDIS_* env vars in fromBackendParams. Clear them so
@@ -1198,7 +1212,9 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
     // REDIS stays an independent backend (putRedis seeding), but remote values
     // use OBJ_SEG addressing semantics. Handle it before isObjStorageBackend()
     // so REDIS does not enter the S3/Azure putObj registration path.
-    if (xferBenchConfig::backend == XFERBENCH_BACKEND_REDIS) {
+    if (xferBenchConfig::backend == XFERBENCH_BACKEND_WQS) {
+        std::cout << "WQS objects will be registered for each block size and batch" << std::endl;
+    } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_REDIS) {
         struct timeval tv;
         gettimeofday(&tv, nullptr);
         uint64_t timestamp = tv.tv_sec * 1000000ULL + tv.tv_usec;
@@ -1450,7 +1466,12 @@ xferBenchNixlWorker::deallocateMemory(std::vector<std::vector<xferBenchIOV>> &io
         for (const auto &region : remote_regs_) {
             num_objs += region.iovs().size();
         }
-        std::cout << "Removing " << num_objs << " objects" << std::endl;
+        if (xferBenchConfig::backend == XFERBENCH_BACKEND_WQS) {
+            std::cout << "Releasing " << num_objs
+                      << " WQS registrations; objects remain for storage eviction" << std::endl;
+        } else {
+            std::cout << "Removing " << num_objs << " objects" << std::endl;
+        }
     }
     // Ordering: deregister remote regions before local ones
     // (remote registrations may reference local buffers).
@@ -1564,6 +1585,51 @@ xferBenchNixlWorker::exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &l
                                  size_t block_size) {
     std::vector<std::vector<xferBenchIOV>> res;
     int desc_str_sz;
+
+    if (xferBenchConfig::backend == XFERBENCH_BACKEND_WQS) {
+        remote_regs_.clear();
+        nixl_opt_args_t options;
+        options.backends.push_back(backend_engine);
+        for (const auto &local : local_iovs) {
+            std::vector<xferBenchIOV> objects;
+            objects.reserve(local.size());
+            for (const auto &iov : local) {
+                if (next_wqs_object_ > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+                    std::cerr << "WQS benchmark object IDs exhausted" << std::endl;
+                    std::exit(EXIT_FAILURE);
+                }
+                const int id = static_cast<int>(next_wqs_object_++);
+                objects.emplace_back(0, iov.len, id, wqs_run_prefix_ + std::to_string(id));
+            }
+            const auto descriptors = iovListToNixlRegDlist(objects, OBJ_SEG);
+            CHECK_NIXL_ERROR(agent->registerMem(descriptors, &options), "register WQS objects");
+            remote_regs_.emplace_back(*agent, backend_engine, OBJ_SEG, objects);
+            if (xferBenchConfig::op_type == XFERBENCH_OP_READ) {
+                for (const auto &iov : local) {
+                    std::memset(reinterpret_cast<void *>(iov.addr),
+                                XFERBENCH_TARGET_BUFFER_ELEMENT,
+                                iov.len);
+                }
+                CHECK_NIXL_ERROR(transferObjects(NIXL_WRITE, local, objects),
+                                 "seed WQS READ objects");
+                for (const auto &iov : local) {
+                    std::memset(reinterpret_cast<void *>(iov.addr),
+                                XFERBENCH_INITIATOR_BUFFER_ELEMENT,
+                                iov.len);
+                }
+            }
+            if (xferBenchConfig::randomize_location_mode ==
+                XFERBENCH_RANDOMIZE_LOCATION_MODE_BLOCK_ALIGNED) {
+                std::shuffle(objects.begin(), objects.end(), default_rng_);
+            }
+            res.push_back(std::move(objects));
+        }
+        if (xferBenchConfig::reregister_mem) {
+            // Per-iteration registration must own the object IDs without a base registration.
+            remote_regs_.clear();
+        }
+        return res;
+    }
 
     if (xferBenchConfig::isStorageBackend()) {
         size_t fd_idx = 0;
@@ -1759,6 +1825,70 @@ xferBenchNixlWorker::exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &l
     // Ensure all processes have completed the exchange with a barrier/sync
     synchronize();
     return res;
+}
+
+nixl_status_t
+xferBenchNixlWorker::transferObjects(nixl_xfer_op_t operation,
+                                     const std::vector<xferBenchIOV> &local,
+                                     const std::vector<xferBenchIOV> &remote) {
+    nixl_xfer_dlist_t local_desc(DRAM_SEG), remote_desc(OBJ_SEG);
+    iovListToNixlXferDlist(local, local_desc);
+    iovListToNixlXferDlist(remote, remote_desc);
+    nixl_opt_args_t options;
+    options.backends.push_back(backend_engine);
+    nixlXferReqH *request = nullptr;
+    auto status = agent->createXferReq(operation, local_desc, remote_desc, name, request, &options);
+    if (status != NIXL_SUCCESS) {
+        return status;
+    }
+    status = agent->postXferReq(request, &options);
+    while (status == NIXL_IN_PROG && !signaled()) {
+        std::this_thread::yield();
+        status = agent->getXferStatus(request);
+    }
+    const auto released = agent->releaseXferReq(request);
+    if (status == NIXL_IN_PROG) {
+        return NIXL_ERR_CANCELED;
+    }
+    return status == NIXL_SUCCESS ? released : status;
+}
+
+bool
+xferBenchNixlWorker::validateTransfer(bool is_initiator,
+                                      std::vector<std::vector<xferBenchIOV>> &local,
+                                      std::vector<std::vector<xferBenchIOV>> &remote) {
+    if (xferBenchConfig::backend != XFERBENCH_BACKEND_WQS || !xferBenchConfig::check_consistency ||
+        !is_initiator || xferBenchConfig::op_type != XFERBENCH_OP_WRITE) {
+        return xferBenchWorker::validateTransfer(is_initiator, local, remote);
+    }
+    for (size_t i = 0; i < local.size(); ++i) {
+        std::optional<NixlMemRegion> registration;
+        if (xferBenchConfig::reregister_mem) {
+            nixl_opt_args_t options;
+            options.backends.push_back(backend_engine);
+            const auto descriptors = iovListToNixlRegDlist(remote[i], OBJ_SEG);
+            if (agent->registerMem(descriptors, &options) != NIXL_SUCCESS) {
+                return false;
+            }
+            registration.emplace(*agent, backend_engine, OBJ_SEG, remote[i]);
+        }
+        for (const auto &iov : local[i]) {
+            std::memset(reinterpret_cast<void *>(iov.addr), 0, iov.len);
+        }
+        if (transferObjects(NIXL_READ, local[i], remote[i]) != NIXL_SUCCESS) {
+            return false;
+        }
+        for (const auto &iov : local[i]) {
+            const auto *bytes = reinterpret_cast<const uint8_t *>(iov.addr);
+            if (!std::all_of(bytes, bytes + iov.len, [](uint8_t value) {
+                    return value == XFERBENCH_INITIATOR_BUFFER_ELEMENT;
+                })) {
+                std::cerr << "WQS write consistency check failed" << std::endl;
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 // Helper to prepare transfer descriptors based on backend type
@@ -2009,24 +2139,27 @@ execTransferLoop(nixlAgent *agent,
                  const std::string &target,
                  nixl_opt_args_t &params,
                  const int num_iter,
+                 const int descriptor_depth,
                  xferBenchStats &thread_stats,
                  const std::vector<xferBenchIOV> &local_iov,
                  const std::vector<xferBenchIOV> &remote_iov,
                  xferBenchRT *runtime,
                  const std::atomic<int> *terminate_ptr = nullptr) {
-    const int depth = std::min(xferBenchConfig::pipeline_depth, num_iter);
-    if (depth < xferBenchConfig::pipeline_depth) {
-        std::cout << "Warning: pipeline_depth (" << xferBenchConfig::pipeline_depth
-                  << ") exceeds num_iter (" << num_iter << "), capping to " << depth << std::endl;
+    const int depth = std::min(descriptor_depth, num_iter);
+    if (depth < descriptor_depth && num_iter > 1 && omp_get_thread_num() == 0) {
+        std::cout << "Warning: capping descriptor_depth from " << descriptor_depth << " to "
+                  << depth << " (phase num_iter=" << num_iter << ")" << std::endl;
     }
     const bool recreate = xferBenchConfig::recreate_xfer;
 
-    if (local_iov.size() % depth != 0) {
+    if (local_iov.size() % descriptor_depth != 0) {
         std::cerr << "Error: descriptor count (" << local_iov.size()
-                  << ") is not evenly divisible by pipeline depth (" << depth << ")" << std::endl;
+                  << ") is not evenly divisible by descriptor depth (" << descriptor_depth << ")"
+                  << std::endl;
         return -1;
     }
-    const size_t entries_per_slot = local_iov.size() / depth;
+    // Capping concurrency must preserve each request's original descriptor group.
+    const size_t entries_per_slot = local_iov.size() / descriptor_depth;
 
     std::vector<slotState> slots(depth);
     for (int s = 0; s < depth; s++) {
@@ -2137,6 +2270,7 @@ execTransfer(nixlAgent *agent,
              const nixl_xfer_op_t op,
              const int num_iter,
              const int num_threads,
+             const int descriptor_depth,
              xferBenchStats &stats,
              xferBenchRT *runtime,
              const std::atomic<int> *terminate_ptr = nullptr) {
@@ -2165,6 +2299,7 @@ execTransfer(nixlAgent *agent,
                                       target,
                                       params,
                                       num_iter,
+                                      descriptor_depth,
                                       thread_stats,
                                       local_iov,
                                       remote_iov,
@@ -2435,9 +2570,9 @@ std::variant<xferBenchStats, int>
 xferBenchNixlWorker::transfer(size_t block_size,
                               const std::vector<std::vector<xferBenchIOV>> &local_iovs,
                               const std::vector<std::vector<xferBenchIOV>> &remote_iovs) {
-    const int workers = xferBenchConfig::workerNum();
-    int num_iter = xferBenchConfig::num_iter / workers;
-    int skip = xferBenchConfig::warmup_iter / workers;
+    const auto plan = xferBenchConfig::iterationPlan(block_size);
+    const int num_iter = plan.num_iter;
+    const int skip = plan.warmup_iter;
     xferBenchStats stats;
     int ret = 0;
 
@@ -2449,7 +2584,7 @@ xferBenchNixlWorker::transfer(size_t block_size,
             return std::variant<xferBenchStats, int>(-1);
         }
 
-        // Write every remote descriptor once so queryMem measures hits.
+        // Write every remote descriptor once in one slot so queryMem measures hits.
         xferBenchStats prepop_stats;
         std::cout << "Pre-populating with " << block_size << " byte values before QUERY test..."
                   << std::endl;
@@ -2460,18 +2595,13 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            NIXL_WRITE,
                            1,
                            xferBenchConfig::num_threads,
+                           1,
                            prepop_stats,
                            rt);
         if (ret < 0) {
             std::cerr << "Failed to pre-populate for QUERY (block_size=" << block_size << ")"
                       << std::endl;
             return std::variant<xferBenchStats, int>(ret);
-        }
-
-        // Reduce iterations for large block sizes
-        if (block_size > LARGE_BLOCK_SIZE) {
-            skip /= xferBenchConfig::large_blk_iter_ftr;
-            num_iter /= xferBenchConfig::large_blk_iter_ftr;
         }
 
         if (skip > 0) {
@@ -2515,7 +2645,8 @@ xferBenchNixlWorker::transfer(size_t block_size,
     // For DOCA_MEMOS READ: pre-populate keys by writing them first with the correct block_size.
     // DOCA_MEMOS stores exact key-value pairs; a retrieve fails with IO_FAILED if the stored
     // value length doesn't match the read buffer length. This mirrors fio's approach of
-    // running a write job before the read job.
+    // running a write job before the read job. Run each descriptor slot once to cover all keys
+    // while preserving the measured transfer's request grouping.
     if (xferBenchConfig::backend == XFERBENCH_BACKEND_DOCA_MEMOS &&
         xferBenchConfig::op_type == XFERBENCH_OP_READ) {
         xferBenchStats prepop_stats;
@@ -2527,8 +2658,9 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            local_iovs,
                            remote_iovs,
                            NIXL_WRITE,
-                           1,
+                           plan.descriptor_depth,
                            xferBenchConfig::num_threads,
+                           plan.descriptor_depth,
                            prepop_stats,
                            rt);
         if (ret < 0) {
@@ -2546,8 +2678,9 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            local_iovs,
                            remote_iovs,
                            NIXL_READ,
-                           1,
+                           plan.descriptor_depth,
                            xferBenchConfig::num_threads,
+                           plan.descriptor_depth,
                            verify_stats,
                            rt);
         if (ret < 0) {
@@ -2558,12 +2691,6 @@ xferBenchNixlWorker::transfer(size_t block_size,
         }
         std::cout << "DOCA_MEMOS: Verification complete - all keys verified successfully"
                   << std::endl;
-    }
-
-    // Reduce skip by 10x for large block sizes
-    if (block_size > LARGE_BLOCK_SIZE) {
-        skip /= xferBenchConfig::large_blk_iter_ftr;
-        num_iter /= xferBenchConfig::large_blk_iter_ftr;
     }
 
     nixlMemViewH local_mvh = nullptr;
@@ -2615,6 +2742,7 @@ xferBenchNixlWorker::transfer(size_t block_size,
                                xfer_op,
                                skip,
                                xferBenchConfig::num_threads,
+                               plan.descriptor_depth,
                                stats,
                                rt,
                                &terminate);
@@ -2645,6 +2773,7 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            xfer_op,
                            num_iter,
                            xferBenchConfig::num_threads,
+                           plan.descriptor_depth,
                            stats,
                            rt,
                            &terminate);
@@ -2661,16 +2790,10 @@ void
 xferBenchNixlWorker::poll(size_t block_size) {
     nixl_notifs_t notifs;
     nixl_status_t status;
-    int skip = 0, num_iter = 0, total_iter = 0;
-
-    skip = xferBenchConfig::warmup_iter;
-    num_iter = xferBenchConfig::num_iter;
-    // Reduce skip by 10x for large block sizes
-    if (block_size > LARGE_BLOCK_SIZE) {
-        skip /= xferBenchConfig::large_blk_iter_ftr;
-        num_iter /= xferBenchConfig::large_blk_iter_ftr;
-    }
-    total_iter = skip + num_iter;
+    const auto plan = xferBenchConfig::iterationPlan(block_size);
+    const uint64_t workers = xferBenchConfig::workerNum();
+    const uint64_t warmup_iter = static_cast<uint64_t>(plan.warmup_iter) * workers;
+    const uint64_t total_iter = (static_cast<uint64_t>(plan.warmup_iter) + plan.num_iter) * workers;
 
     // Periodically check if all peers are still alive via etcd lease keys.
     // Fires at most once every liveness_check_interval to avoid
@@ -2700,13 +2823,11 @@ xferBenchNixlWorker::poll(size_t block_size) {
         xferBenchConfig::use_device_api && completion_counter_iov.has_value();
     if (use_device_completion_counter) {
         const xferBenchIOV &counter_iov = completion_counter_iov.value();
-        if (!waitForDeviceCompletionCounter(
-                counter_iov, static_cast<uint64_t>(skip), "warmup", checkLiveness)) {
+        if (!waitForDeviceCompletionCounter(counter_iov, warmup_iter, "warmup", checkLiveness)) {
             return;
         }
         synchronize();
-        if (!waitForDeviceCompletionCounter(
-                counter_iov, static_cast<uint64_t>(total_iter), "transfer", checkLiveness)) {
+        if (!waitForDeviceCompletionCounter(counter_iov, total_iter, "transfer", checkLiveness)) {
             return;
         }
         synchronize();
@@ -2718,15 +2839,14 @@ xferBenchNixlWorker::poll(size_t block_size) {
     do {
         status = agent->getNotifs(notifs);
         checkLiveness();
-    } while (!signaled() && status == NIXL_SUCCESS && skip != int(notifs["initiator"].size()));
+    } while (!signaled() && status == NIXL_SUCCESS && warmup_iter != notifs["initiator"].size());
     synchronize();
 
     /* Polling for actual iterations*/
     do {
         status = agent->getNotifs(notifs);
         checkLiveness();
-    } while (!signaled() && status == NIXL_SUCCESS &&
-             total_iter != int(notifs["initiator"].size()));
+    } while (!signaled() && status == NIXL_SUCCESS && total_iter != notifs["initiator"].size());
     synchronize();
 }
 

@@ -27,3 +27,8 @@ subprojects/*
 # ucx-spcx-plugin source/module staged into the build context by build-container.sh
 ucx-spcx-plugin-src/
 ucx-spcx-plugin-install/
+
+# Generated Fern example assets
+/fern/snippets/generated/*
+/fern/docs/assets/figures/generated/
+/.cache/fern-docs-tools/

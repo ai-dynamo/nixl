@@ -26,7 +26,6 @@
 #include <nixl_params.h>
 #include <nixl.h>
 #include "test_utils.h"
-#include "stream/metadata_stream.h"
 #include "serdes/serdes.h"
 
 #define CUDA_THREADS 512
