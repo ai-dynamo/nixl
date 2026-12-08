@@ -211,9 +211,24 @@ def test_invalid_plugin_name(one_agent):
 
     backend_mems = one_agent.get_backend_mem_types("UVX")
     backend_params = one_agent.get_backend_mem_types("UVX")
+    backend_capabilities = one_agent.get_backend_capabilities("UVX")
 
     assert len(plugin_mems) == 0 and len(plugin_params) == 0
     assert len(backend_mems) == 0 and len(backend_params) == 0
+    assert len(backend_capabilities) == 0
+
+
+def test_backend_capabilities(one_agent, backend_name):
+    expected = {
+        "UCX": ["REMOTE", "LOCAL", "NOTIF", "TRACE_CONTEXT"],
+        "LIBFABRIC": ["REMOTE", "LOCAL", "NOTIF"],
+        "POSIX": ["LOCAL"],
+    }
+    capabilities = one_agent.get_backend_capabilities(backend_name)
+
+    # Every backend supports operations within or across agents.
+    assert capabilities
+    assert set(expected.get(backend_name, [])) <= set(capabilities)
 
 
 def test_invalid_backend_name_creation(one_agent):
@@ -958,3 +973,18 @@ def test_leaked_xfer_handle_is_queued_on_the_agent(one_empty_agent, monkeypatch)
         # 0xDEAD is not a real request, so the agent's destructor must not
         # hand it to the native release once the real agent is back.
         one_empty_agent._leaked_xfer_handles.clear()
+
+
+def test_cancel_xfer_handle_returns_nothing(backend_name):
+    with _xfer_handle(backend_name) as (agent, handle):
+        state = agent.transfer(handle)
+        if state == "PROC":
+            # No plugin cancels yet, so the transfer still completes.
+            assert agent.cancel_xfer_handle(handle) is None
+        deadline = time.monotonic() + 5
+        while state == "PROC" and time.monotonic() < deadline:
+            state = agent.check_xfer_state(handle)
+        assert state == "DONE"
+        agent.release_xfer_handle(handle)
+        with pytest.raises(bindings.nixlInvalidParamError):
+            agent.cancel_xfer_handle(handle)
