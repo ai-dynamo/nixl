@@ -128,7 +128,9 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params, size_t nu
     numSharedWorkers_ = num_workers - num_dedicated_workers;
 
     const size_t num_device_channels =
-        nixl::getBackendParamDefaulted(custom_params, "ucx_num_device_channels", 4u);
+        nixl::getBackendParamDefaulted(custom_params,
+                                       std::string(nixl_ucx_num_device_channels_param_name),
+                                       nixl_ucx_default_num_device_channels);
 
     nixl_ucx_vram_memtype_hint_t vram_memtype_hint_policy = nixl_ucx_vram_memtype_hint_t::AUTO;
     if (const auto opt = nixl::getBackendParamOptional<std::string>(
@@ -880,6 +882,12 @@ nixlUcxEngine::prepMemViewImpl(const DlistT &dlist,
                                nixlMemViewH &mvh,
                                const nixl_opt_b_args_t *opt_args,
                                const char *kind) const {
+    if (!uc->isDeviceApiEnabled()) {
+        NIXL_ERROR << "Cannot prepare " << kind
+                   << " memory view: UCX device API is disabled (ucx_num_device_channels=0)";
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
+
     nixl::deviceOps *ops = nixl::getDeviceOps();
     if (ops == nullptr) {
         NIXL_ERROR << "No device operations implementation is loaded";

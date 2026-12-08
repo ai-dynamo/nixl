@@ -44,6 +44,9 @@ inline constexpr std::string_view nixl_ucx_err_handling_param_name = "ucx_error_
 inline constexpr ucp_err_handling_mode_t nixl_ucx_default_err_handling_mode =
     UCP_ERR_HANDLING_MODE_PEER;
 inline constexpr std::string_view nixl_ucx_vram_memtype_hint_param_name = "ucx_vram_memtype_hint";
+inline constexpr std::string_view nixl_ucx_num_device_channels_param_name =
+    "ucx_num_device_channels";
+inline constexpr unsigned nixl_ucx_default_num_device_channels = 4;
 
 // The API `ucp_context_query(ctx, &attr)` sets `UCS_MEMORY_TYPE_RDMA` in `attr.memory_types`
 // field only from UCX 1.22
@@ -190,6 +193,7 @@ private:
     const unsigned ucpVersion_;
     const std::string name_;
     const nixl_ucx_vram_memtype_hint_t vramMemTypeHintPolicy_;
+    const bool deviceApi_;
     uint64_t supportedMemoryTypesMask_{0};
     ucs_memory_type_t vramMemTypeHint_{UCS_MEMORY_TYPE_UNKNOWN};
 
@@ -221,6 +225,12 @@ public:
     [[nodiscard]] const std::string &
     getName() const noexcept {
         return name_;
+    }
+
+    /** False when created with no device channels: UCP_FEATURE_DEVICE was not requested. */
+    [[nodiscard]] bool
+    isDeviceApiEnabled() const noexcept {
+        return deviceApi_;
     }
 
     /* Memory management */
