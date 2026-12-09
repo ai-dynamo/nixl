@@ -60,8 +60,8 @@ settings override this default; the NIXL-prefixed setting takes precedence.
 
 GPU RDMA channels per peer default to 64. For tuning, set
 `NIXL_EP_NIXL_NUM_CHANNELS` before construction. Hybrid-capable buffers take 2–64
-channels and reserve channel 0 for control traffic. Replacement peers get a fresh receive queue per
-physical channel and start at index zero.
+channels and reserve channel 0 for control traffic. UCX pools channels by default.
+Replacement peers start polling at logical index zero even when UCX reuses a receive CQ.
 Direct-only buffers accept 1–64 channels.
 Buffers with `max_num_scaleout_ranks == 1` omit the local RDMA source view and
 default to excluding UCX's `rc_gda` transport, avoiding GPU RDMA queue allocations.
