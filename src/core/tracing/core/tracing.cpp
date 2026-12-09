@@ -232,11 +232,12 @@ Traceable::emitRequestSpan() const noexcept {
 }
 
 void
-Traceable::advancePost(const nixl_blob_t &parent) {
+Traceable::advancePost(const nixl_blob_t &parent, const nixl_blob_t &baggage) {
     const std::optional<TraceContext> supplied =
         parent.empty() ? std::nullopt : parseParentContext(tracer_, parent);
     if (!requestContext_.sampled() && !(supplied && supplied->sampled())) {
         postIdentity_.context = requestContext_;
+        postBaggage_.clear();
         return;
     }
     if (*postIdentity_.requestId == 0) {
@@ -252,6 +253,12 @@ Traceable::advancePost(const nixl_blob_t &parent) {
     }
     if (requestContext_.sampled() || postIdentity_.context.sampled()) {
         ++postIdentity_.execution;
+    }
+    if (postIdentity_.context.sampled()) {
+        const std::string_view own = parseBaggage(tracer_, baggage);
+        postBaggage_.assign(own.empty() ? std::string_view{requestBaggage_} : own);
+    } else {
+        postBaggage_.clear();
     }
 }
 
@@ -301,10 +308,12 @@ traceInfo(const Traceable &traceable, nixl_xfer_trace_info_t &info) {
     return NIXL_SUCCESS;
 }
 
-Scope::Scope(Tracer *tracer, const TraceIdentity &identity)
+Scope::Scope(Tracer *tracer, const TraceIdentity &identity, std::string_view baggage)
     : tracer_(tracer),
       identity_(identity),
       previous_((tracer != nullptr) ? tracer->swapCurrentIdentity(&identity_) : nullptr),
+      previousBaggage_((tracer != nullptr) ? tracer->swapCurrentBaggage(baggage) :
+                                             std::string_view{}),
       pushed_((tracer != nullptr) && identity.context.valid() && identity.context.sampled()) {
     if (pushed_) {
         tracer_->pushContext(identity_);
@@ -314,6 +323,7 @@ Scope::Scope(Tracer *tracer, const TraceIdentity &identity)
 Scope::~Scope() {
     if (tracer_ != nullptr) {
         tracer_->swapCurrentIdentity(previous_);
+        tracer_->swapCurrentBaggage(previousBaggage_);
     }
     if (pushed_) {
         tracer_->popContext();

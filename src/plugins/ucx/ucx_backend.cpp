@@ -29,7 +29,7 @@
 #include "tracing/backend_trace.h"
 
 #include <array>
-#include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string.h>
@@ -650,10 +650,7 @@ nixlUcxEngine::postXfer(const nixl_xfer_op_t &operation,
     // Revisit with the serdes optimization and UCX memory pool for notifications.
     std::string notif;
     if (opt_args && opt_args->hasNotif) {
-        notif = buildNotif(opt_args->notifMsg,
-                           opt_args->traceContext,
-                           int_handle->traceRequestId,
-                           int_handle->traceExecution);
+        notif = buildNotif(opt_args->notifMsg, nixlBackendPostTrace{traceSink_});
     }
     int_handle->setNotif(std::move(notif));
 
@@ -703,91 +700,45 @@ nixlUcxEngine::progressLoop() {
  * Notifications
 *****************************************/
 
-namespace {
-
-static_assert(std::endian::native == std::endian::little);
-
-struct requestTag {
-    std::uint64_t requestId;
-    std::uint64_t execution;
-};
-
-void
-addRequestTag(nixlSerDes &ser_des, std::uint64_t request_id, std::uint64_t execution) {
-    const requestTag tag{request_id, execution};
-    ser_des.addBuf("treq", &tag, sizeof(tag));
-}
-
-void
-readRequestTag(nixlSerDes &ser_des, nixl::ucx::notifMessage &notif) {
-    requestTag tag;
-    if ((ser_des.peekBufLen("treq") == sizeof(tag)) &&
-        (ser_des.getBuf("treq", &tag, sizeof(tag)) == NIXL_SUCCESS) && (tag.requestId != 0)) {
-        notif.traceRequestId = tag.requestId;
-        notif.traceExecution = tag.execution;
-    }
-}
-
-} // namespace
-
 std::string
 nixl::ucx::serializeNotif(const std::string &agent,
                           const std::string &msg,
-                          const nixl::trace::TraceContext *trace_context,
-                          std::uint64_t request_id,
-                          std::uint64_t execution) {
+                          const nixlBackendPostTrace &trace) {
+    constexpr size_t notif_overhead = 128;
     nixlSerDes ser_des;
 
+    ser_des.reserve(agent.size() + msg.size() + trace.baggage().size() + notif_overhead);
     ser_des.addStr("name", agent);
     ser_des.addStr("msg", msg);
-    if ((trace_context != nullptr) && trace_context->sampled()) {
-        std::array<std::uint8_t, nixl::trace::traceContextWireSize> record;
-        if (const auto size = nixl::trace::encodeTraceContext(*trace_context, record)) {
-            ser_des.addBuf("tctx", record.data(), *size);
-            if (request_id != 0) {
-                addRequestTag(ser_des, request_id, execution);
-            }
-        }
-    }
+    nixl::trace::addTraceTags(ser_des, trace);
     return std::move(ser_des).exportMoveStr();
 }
 
 nixl::ucx::notifMessage
-nixl::ucx::deserializeNotif(const std::string &buffer, bool with_trace_context) {
+nixl::ucx::deserializeNotif(const std::string &buffer, nixlBackendTraceSink *sink) {
     nixlSerDes ser_des;
     ser_des.importStr(buffer);
 
     notifMessage notif;
     notif.agent = ser_des.getStr("name");
     notif.msg = ser_des.getStr("msg");
-    if (with_trace_context && (ser_des.peekBufLen("tctx") == nixl::trace::traceContextWireSize)) {
-        std::array<std::uint8_t, nixl::trace::traceContextWireSize> record;
-        nixl::trace::TraceContext context;
-        if ((ser_des.getBuf("tctx", record.data(), record.size()) == NIXL_SUCCESS) &&
-            (nixl::trace::decodeTraceContext(record, context) ==
-             nixl::trace::WireDecodeResult::Ok)) {
-            notif.traceContext = context;
-            readRequestTag(ser_des, notif);
-        }
-    }
+    notif.trace = nixlBackendNotifTrace{ser_des, sink};
     return notif;
 }
 
 std::string
-nixlUcxEngine::buildNotif(const std::string &msg,
-                          const nixl::trace::TraceContext *trace_context,
-                          std::uint64_t request_id,
-                          std::uint64_t execution) const {
+nixlUcxEngine::buildNotif(const std::string &msg, const nixlBackendPostTrace &trace) const {
     // TODO: replace with mpool for performance
-    return nixl::ucx::serializeNotif(localAgent, msg, trace_context, request_id, execution);
+    return nixl::ucx::serializeNotif(localAgent, msg, trace);
 }
 
 nixl_status_t
 nixlUcxEngine::notifSendPriv(const std::string &remote_agent,
                              const std::string &msg,
                              const nixlUcxEp &ep) const {
-    return ep.sendAm(
-        nixl::ucx::am_cb_op_t::NOTIF_STR, buildNotif(msg, nullptr), UCP_AM_SEND_FLAG_EAGER);
+    return ep.sendAm(nixl::ucx::am_cb_op_t::NOTIF_STR,
+                     buildNotif(msg, nixlBackendPostTrace{traceSink_}),
+                     UCP_AM_SEND_FLAG_EAGER);
 }
 
 ucx_connection_ptr_t
@@ -815,18 +766,8 @@ nixlUcxEngine::notifAmCb(void *arg, const void *header,
     NIXL_ASSERT(!(param->recv_attr & UCP_AM_RECV_ATTR_FLAG_RNDV));
     NIXL_ASSERT(header_length == 0) << "header_length " << header_length;
 
-    nixl::ucx::notifMessage notif =
-        nixl::ucx::deserializeNotif(ser_str, engine->traceSink_ != nullptr);
-    if ((engine->traceSink_ != nullptr) && notif.traceContext && notif.traceContext->sampled()) {
-        const std::array attrs{nixlBackendTraceAttr{"nixl.remote_agent", notif.agent}};
-        engine->traceSink_->recordPhase(nixl_trace_phase_t::NOTIF_RECEIVED,
-                                        {},
-                                        nixlTime::getUs(),
-                                        attrs,
-                                        &*notif.traceContext,
-                                        notif.traceRequestId,
-                                        notif.traceExecution);
-    }
+    nixl::ucx::notifMessage notif = nixl::ucx::deserializeNotif(ser_str, engine->traceSink_);
+    notif.trace.recordReceived(notif.agent);
 
     engine->appendNotif(std::move(notif.agent), std::move(notif.msg));
     return UCS_OK;

@@ -96,6 +96,7 @@ gtest_sources = [
     'md_manager.cpp',
     'metadata_worker.cpp',
     'common.cpp',
+    'unit/allocation_counter.cpp',
     'query_mem.cpp',
     'serdes_test.cpp',
     'telemetry_test.cpp',
@@ -138,6 +139,8 @@ if ucx_dep.found() and is_variable('ucx_backend_interface')
     gtest_sources += 'ucx_config_test.cpp'
     if nixl_trace_enabled
         gtest_sources += 'ucx_trace_context_test.cpp'
+    else
+        gtest_sources += 'ucx_trace_compiled_out_test.cpp'
     endif
     gtest_sources += 'ucx_request_release_test.cpp'
     gtest_sources += 'ucx_notif_test.cpp'

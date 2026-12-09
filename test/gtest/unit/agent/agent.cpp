@@ -1383,6 +1383,24 @@ namespace agent {
         EXPECT_THAT(records("nixl::createXferReq"), testing::ElementsAre(carries(request)));
     }
 
+    TEST_F(sampledRecorderTracingAgentFixture, SuppliedBaggageIsRecordedOnTheRequestAndItsPosts) {
+        nixlAgent *agent = agent_helper_->getAgent();
+        setup_.extraParams.traceBaggage = "tenant=a";
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(agent_helper_->createSelfXferReq(setup_, req), NIXL_SUCCESS);
+        EXPECT_EQ(agent->postXferReq(req), NIXL_SUCCESS);
+        nixl_opt_args_t own;
+        own.traceBaggage = "step=2";
+        EXPECT_EQ(agent->postXferReq(req, &own), NIXL_SUCCESS);
+        EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
+
+        EXPECT_THAT(records("nixl::createXferReq"),
+                    testing::ElementsAre(testing::Contains("nixl.baggage=tenant=a")));
+        EXPECT_THAT(records("nixl::postXferReq.write"),
+                    testing::ElementsAre(testing::Contains("nixl.baggage=tenant=a"),
+                                         testing::Contains("nixl.baggage=step=2")));
+    }
+
     TEST_F(sampledRecorderTracingAgentFixture, SuppliedContextIsTheRequestsParent) {
         nixlAgent *agent = agent_helper_->getAgent();
         const auto application = applicationContext("01");
@@ -2014,7 +2032,7 @@ namespace agent {
         const auto &engine = agent_helper_->getGMockEngine();
         std::vector<std::string> sent;
         EXPECT_CALL(engine, postXfer)
-            .Times(4)
+            .Times(5)
             .WillRepeatedly([&sent](const nixl_xfer_op_t &,
                                     const nixl_meta_dlist_t &,
                                     const nixl_meta_dlist_t &,
@@ -2031,13 +2049,17 @@ namespace agent {
         nixl_opt_args_t context_only;
         context_only.traceContext = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
         EXPECT_EQ(agent_->postXferReq(req, &context_only), NIXL_SUCCESS);
+        nixl_opt_args_t baggage_only;
+        baggage_only.traceBaggage = "tenant=a";
+        EXPECT_EQ(agent_->postXferReq(req, &baggage_only), NIXL_SUCCESS);
         EXPECT_EQ(agent_->postXferReq(req), NIXL_SUCCESS);
         nixl_opt_args_t context_and_param = context_only;
         context_and_param.customParam = "param";
         EXPECT_EQ(agent_->postXferReq(req, &context_and_param), NIXL_SUCCESS);
         EXPECT_EQ(agent_->postXferReq(req), NIXL_SUCCESS);
 
-        EXPECT_THAT(sent, testing::ElementsAre("created", "created", "created", "created"));
+        EXPECT_THAT(sent,
+                    testing::ElementsAre("created", "created", "created", "created", "created"));
         EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
     }
 
