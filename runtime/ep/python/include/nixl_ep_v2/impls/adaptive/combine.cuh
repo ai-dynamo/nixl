@@ -24,6 +24,7 @@ template <bool kUseExpandedLayout, bool kAllowMultipleReduction, bool kDirectOnl
           int kNumTopk,
           int64_t kNumTimeoutCycles,
           int kNumWarps,
+          bool kUseSmallHybridCapacity = false,
           int kNumScaleupRanksPerLane = math::constexpr_ceil_div(kNumMaxScaleupRanks, 32),
           int kNumScaleupUpdateInterval = 3,
           int kNumScaleupWarps = kNumChannelsPerSM,
@@ -327,6 +328,30 @@ adaptive_combine_impl(nv_bfloat16* x,
         if (use_scaleup_rank_layout)
             scaleup_buffer = scaleup_buffer.get_rank_buffer(scaleup_rank_idx);
 
+        // Cache the committed peer bases in lane registers for the small-capacity path.
+        unsigned long long scaleup_peer_bases[kNumScaleupRanksPerLane] = {};
+        if constexpr (kUseSmallHybridCapacity) {
+            #pragma unroll
+            for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
+                const int peer = j * 32 + lane_idx;
+                if (topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, peer)) {
+                    scaleup_peer_bases[j] = reinterpret_cast<unsigned long long>(transport.get_p2p_ptr(
+                        ctx.local_base, topology::scaleup_peer<kNumMaxScaleupRanks>(topo, peer)));
+                }
+            }
+        }
+        const auto scaleup_row_ptr = [&](void* local_ptr, int peer) {
+            unsigned long long base = 0;
+            #pragma unroll
+            for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
+                const auto candidate = __shfl_sync(0xffffffff, scaleup_peer_bases[j], peer % 32);
+                if (peer / 32 == j)
+                    base = candidate;
+            }
+            EP_DEVICE_ASSERT(base != 0);
+            return reinterpret_cast<uint8_t*>(base) + transport.get_offset(local_ptr);
+        };
+
         // Tail issuer
         // `st.release.sys` is pretty slow, so do it by an interval
         int update_counter = 0;
@@ -440,8 +465,12 @@ adaptive_combine_impl(nv_bfloat16* x,
                             .get_token_buffer(src_scaleout_rank_idx * num_max_tokens_per_rank + src_token_idx);
                     }
                 }();
-                token_buffer.set_base_ptr(transport.get_p2p_ptr(
-                    token_buffer.get_base_ptr(), topology::scaleup_peer<kNumMaxScaleupRanks>(topo, dst_scaleup_rank_idx)));
+                if constexpr (kUseSmallHybridCapacity) {
+                    token_buffer.set_base_ptr(scaleup_row_ptr(token_buffer.get_base_ptr(), dst_scaleup_rank_idx));
+                } else {
+                    token_buffer.set_base_ptr(transport.get_p2p_ptr(
+                        token_buffer.get_base_ptr(), topology::scaleup_peer<kNumMaxScaleupRanks>(topo, dst_scaleup_rank_idx)));
+                }
 
                 // Read source indices for expand mode
                 int stored_topk_slot_idx = -1;
@@ -481,6 +510,14 @@ adaptive_combine_impl(nv_bfloat16* x,
                         if (topk_slot_idx < 0)
                             continue;
 
+                        // The cached lookup uses warp shuffles, so every lane must reach it.
+                        uint8_t* dst_ptr = nullptr;
+                        if constexpr (kUseSmallHybridCapacity) {
+                            const auto dst_token_buffer = scaleup_buffer
+                                .get_rank_buffer(k)
+                                .get_token_buffer(src_scaleout_rank_idx * num_max_tokens_per_rank + src_token_idx);
+                            dst_ptr = scaleup_row_ptr(dst_token_buffer.get_base_ptr(), dst_scaleup_rank_idx);
+                        }
                         if (ptx::elect_one_sync()) {
                             // Load
                             const auto load_ptr = math::advance_ptr(x, static_cast<int64_t>(topk_slot_idx) * kNumHiddenBytes);
@@ -490,13 +527,17 @@ adaptive_combine_impl(nv_bfloat16* x,
                             ptx::mbarrier_wait_and_flip_phase(mbarrier_ptr, phase);
 
                             // Store
-                            const auto dst_token_buffer = scaleup_buffer
-                                .get_rank_buffer(k)
-                                .get_token_buffer(src_scaleout_rank_idx * num_max_tokens_per_rank + src_token_idx);
-                            ptx::tma_store_1d(
-                                transport.get_p2p_ptr(dst_token_buffer.get_base_ptr(),
-                                    topology::scaleup_peer<kNumMaxScaleupRanks>(topo, dst_scaleup_rank_idx)),
-                                tma_buffer.get_base_ptr(), token_layout.get_num_bytes<false>());
+                            if constexpr (kUseSmallHybridCapacity) {
+                                ptx::tma_store_1d(dst_ptr, tma_buffer.get_base_ptr(), token_layout.get_num_bytes<false>());
+                            } else {
+                                const auto dst_token_buffer = scaleup_buffer
+                                    .get_rank_buffer(k)
+                                    .get_token_buffer(src_scaleout_rank_idx * num_max_tokens_per_rank + src_token_idx);
+                                ptx::tma_store_1d(
+                                    transport.get_p2p_ptr(dst_token_buffer.get_base_ptr(),
+                                        topology::scaleup_peer<kNumMaxScaleupRanks>(topo, dst_scaleup_rank_idx)),
+                                    tma_buffer.get_base_ptr(), token_layout.get_num_bytes<false>());
+                            }
                             ptx::tma_store_commit();
                         }
                         __syncwarp();
