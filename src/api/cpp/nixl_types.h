@@ -31,6 +31,7 @@ class nixlDlistH;
 class nixlBackendH;
 class nixlXferReqH;
 class nixlAgentData;
+class nixlCompletionMonitor;
 
 /*** NIXL memory type, operation and status enums ***/
 
@@ -92,6 +93,7 @@ enum class nixl_backend_capability_t : uint64_t {
     NOTIF = 1ULL << 2, ///< Transfer notifications, getNotifs() and genNotif()
     TRACE_CONTEXT = 1ULL << 3, ///< Carries the trace context to the peer, in-tree plugins only
     XFER_CANCEL = 1ULL << 4, ///< Implements cancelXfer()
+    COMPLETION = 1ULL << 5, ///< Calls nixl_opt_b_args_t::callback when a posted request completes
 };
 
 /**
@@ -147,6 +149,8 @@ backendCapabilityStr(const nixl_backend_capability_t cap) noexcept {
         return "TRACE_CONTEXT";
     case nixl_backend_capability_t::XFER_CANCEL:
         return "XFER_CANCEL";
+    case nixl_backend_capability_t::COMPLETION:
+        return "COMPLETION";
     }
     return "UNKNOWN";
 }
@@ -221,6 +225,33 @@ enum class nixl_cost_t {
  *        and if true, the dictionary can be accessed by value() method.
  */
 using nixl_query_resp_t = std::optional<nixl_b_params_t>;
+
+/**
+ * @struct nixlXferCompletion
+ * @brief A completed transfer request and its status
+ */
+struct nixlXferCompletion {
+    nixlXferReqH *req;
+    nixl_status_t status;
+};
+
+/**
+ * @class nixlXferCallback
+ * @brief Receiver of transfer completions. completed() is called when a posted transfer
+ *        request may have completed. The call can come from a backend thread: it must
+ *        not block and must not call the agent or the backend.
+ */
+class nixlXferCallback {
+public:
+    virtual ~nixlXferCallback() = default;
+
+    /**
+     * @param  completion    The request, and NIXL_SUCCESS or the error code that the backend
+     *                       saw. The status returned by getXferStatus remains the reference.
+     */
+    virtual void
+    completed(const nixlXferCompletion &completion) = 0;
+};
 
 /**
  * @struct nixlAgentOptionalArgs
@@ -309,6 +340,12 @@ struct [[gnu::abi_tag("v2")]] nixlAgentOptionalArgs {
      *      `traceparent` or NIXL's 26-byte trace context record.
      */
     nixl_blob_t traceContext;
+
+    /**
+     * @var monitor Completion monitor to attach the transfer posted by postXferReq to.
+     *              It must outlive the transfer request until that request is released.
+     */
+    nixlCompletionMonitor *monitor = nullptr;
 };
 
 /**
