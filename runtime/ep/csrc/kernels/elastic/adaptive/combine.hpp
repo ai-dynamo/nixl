@@ -41,13 +41,16 @@ public:
     };
 
     static std::string generate_impl(const Args& args) {
+        // Specialize on the dispatch handle's token capacity, which is fixed during graph replay.
+        constexpr int kSmallHybridCapacity = 512;
+        const bool use_small_hybrid_capacity = not args.direct_only and args.num_max_tokens_per_rank <= kSmallHybridCapacity;
         return absl::StrFormat(R"(
 #include <nixl_ep_v2/impls/adaptive/combine.cuh>
 
 using namespace nixl::runtime::ep::elastic::adaptive;
 
 static void __instantiate_kernel() {
-    auto ptr = reinterpret_cast<void*>(&adaptive_combine_impl<%s, %s, %s, %d, %d, %d, %d, %d, %d, %d>);
+    auto ptr = reinterpret_cast<void*>(&adaptive_combine_impl<%s, %s, %s, %d, %d, %d, %d, %d, %d, %d, %s>);
 }
 )",
                            args.use_expanded_layout ? "true" : "false", args.allow_multiple_reduction ? "true" : "false",
@@ -58,7 +61,8 @@ static void __instantiate_kernel() {
                            args.hidden,
                            args.num_topk,
                            args.num_timeout_cycles,
-                           args.launch_args.num_threads / 32);
+                           args.launch_args.num_threads / 32,
+                           use_small_hybrid_capacity ? "true" : "false");
     }
 
     static void launch_impl(jit::KernelHandle kernel, const jit::LaunchConfigHandle& config, Args args) {
