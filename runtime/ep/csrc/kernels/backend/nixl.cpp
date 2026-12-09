@@ -88,14 +88,6 @@ static std::string ucx_env_override(const std::string& key) {
     return {};
 }
 
-static void require_engine_option(std::string& config, const std::string& key, const std::string& value) {
-    const auto name = ucx_env_override(key);
-    if (not name.empty() and value != std::getenv(name.c_str()))
-        throw EPException("UCX", __FILE__, __LINE__, "Hybrid completion queues require " + key + "=" + value +
-                          ": unset " + name + " or set it to " + value);
-    config += "," + key + "=" + value;
-}
-
 // Kernel edges stay within a domain or join the same internal position across domains.
 static bool needs_endpoint(const NIXLEPContext& ctx, int wr) {
     const int n = ctx.max_num_scaleup_ranks;
@@ -253,8 +245,6 @@ NIXLEPContext::NIXLEPContext(const std::string& agent_name, int world_rank, int 
             if (channels < 1 or (channels < num_channels and std::bit_ceil(static_cast<unsigned>(channels)) < static_cast<unsigned>(num_channels)))
                 throw EPException("UCX", __FILE__, __LINE__, channel_override + " provides fewer device channels than NIXL EP needs: unset it or increase it to " + std::to_string(num_channels));
         }
-        // Give each replacement endpoint a fresh hardware receive CQ.
-        require_engine_option(init_params["engine_config"], "RC_GDA_EP_ALLOC_MODE", "direct");
         init_params["ucx_max_signals_per_channel"] = std::to_string(max_signals_per_channel);
         const auto depth_override = ucx_env_override("RC_GDA_RX_QUEUE_LEN");
         if (not depth_override.empty()) {
