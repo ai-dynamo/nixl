@@ -39,7 +39,6 @@ buffer::buffer(bool allow_multiple_reduction,
                int num_experts_per_rank, int num_launch_sms,
                int num_max_tokens_per_rank, int hidden, int num_topk,
                int num_zero_copy_slots):
-    num_zero_copy_slots(num_zero_copy_slots),
     zero_copy_num_max_tokens(num_max_tokens_per_rank),
     explicitly_destroy(explicitly_destroy),
     comm_stream(get_global_comm_stream()),
@@ -70,7 +69,8 @@ buffer::buffer(bool allow_multiple_reduction,
                    "The declared maximum world's physical expert slots exceed workspace capacity");
 
     buffer_sizes = calculate_buffer_sizes(max_num_scaleout_ranks, max_num_scaleup_ranks, num_max_tokens_per_rank,
-                                          hidden, num_topk, use_fp8_dispatch, allow_multiple_reduction);
+                                          hidden, num_topk, use_fp8_dispatch, allow_multiple_reduction,
+                                          num_zero_copy_slots);
     const auto num_bytes = get_num_bytes();
     EP_HOST_ASSERT(num_bytes > 0 and num_bytes % kNumAlignmentBytes == 0);
     EP_HOST_ASSERT(buffer_sizes.arena_bytes() > 0);
@@ -517,8 +517,10 @@ int64_t buffer::get_zero_copy_slot_bytes(int max_num_scaleout_ranks, int max_num
 
 buffer::BufferSizes buffer::calculate_buffer_sizes(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                                                     int num_max_tokens_per_rank, int hidden, int num_topk,
-                                                    bool use_fp8_dispatch, bool allow_multiple_reduction) {
+                                                    bool use_fp8_dispatch, bool allow_multiple_reduction,
+                                                    int num_zero_copy_slots) {
     EP_HOST_ASSERT(num_max_tokens_per_rank > 0 and hidden > 0);
+    EP_HOST_ASSERT(num_zero_copy_slots >= 0);
 
     // The worst case SF bytes must be less than the main part
     EP_HOST_ASSERT(get_max_num_fp8_sf_packs(hidden) * sizeof(sf_pack_t) <= hidden);
@@ -531,23 +533,23 @@ buffer::BufferSizes buffer::calculate_buffer_sizes(int max_num_scaleout_ranks, i
     const auto direct_bytes = get_direct_combine_bytes(num_max_tokens_per_rank, hidden, num_topk,
         max_num_scaleout_ranks, max_num_scaleup_ranks, allow_multiple_reduction);
     return {math::align(num_recv_bytes + num_send_bytes, kNumAlignmentBytes),
-            math::align(direct_bytes, kNumAlignmentBytes), slot_bytes};
+            math::align(direct_bytes, kNumAlignmentBytes), slot_bytes, num_zero_copy_slots};
 }
 
-int64_t buffer::BufferSizes::total_bytes(int num_zero_copy_slots) const {
-    EP_HOST_ASSERT(num_zero_copy_slots >= 0);
-    return arena_bytes() + math::align(zero_copy_slot_bytes * num_zero_copy_slots, kNumAlignmentBytes);
+int64_t buffer::BufferSizes::zero_copy_bytes() const {
+    return math::align(zero_copy_slot_bytes * num_zero_copy_slots, kNumAlignmentBytes);
 }
 
 int64_t buffer::calculate_buffer_size(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                                       int num_max_tokens_per_rank, int hidden, int num_topk,
                                       bool use_fp8_dispatch, bool allow_multiple_reduction, int num_zero_copy_slots) {
     return calculate_buffer_sizes(max_num_scaleout_ranks, max_num_scaleup_ranks, num_max_tokens_per_rank,
-                                  hidden, num_topk, use_fp8_dispatch, allow_multiple_reduction).total_bytes(num_zero_copy_slots);
+                                  hidden, num_topk, use_fp8_dispatch, allow_multiple_reduction,
+                                  num_zero_copy_slots).total_bytes();
 }
 
 int64_t buffer::get_num_bytes() const {
-    return buffer_sizes.total_bytes(num_zero_copy_slots);
+    return buffer_sizes.total_bytes();
 }
 
 std::tuple<torch::Tensor, std::optional<torch::Tensor>,
@@ -576,7 +578,8 @@ buffer::dispatch(const torch::Tensor& x,
          bool allow_zero_copy, int zero_copy_slot) const {
     // Zero padding only makes sense with expand mode
     EP_HOST_ASSERT(not do_zero_padding or do_expand);
-    EP_HOST_ASSERT(zero_copy_slot >= 0 and (zero_copy_slot == 0 or zero_copy_slot < num_zero_copy_slots) and
+    EP_HOST_ASSERT(zero_copy_slot >= 0 and
+                   (zero_copy_slot == 0 or zero_copy_slot < buffer_sizes.num_zero_copy_slots) and
                    "zero_copy_slot must select a reserved output slot");
 
     const auto& topo = active_rank_topology();
@@ -662,7 +665,7 @@ buffer::dispatch(const torch::Tensor& x,
     const auto zero_copy_layout = layout::ZeroCopyLayout(
         zero_copy_rows, num_hidden_bytes, num_sf_packs, num_topk,
         zero_copy_base + zero_copy_slot * buffer_sizes.zero_copy_slot_bytes);
-    const bool use_zero_copy_slot = allow_zero_copy and num_zero_copy_slots > 0 and
+    const bool use_zero_copy_slot = allow_zero_copy and buffer_sizes.num_zero_copy_slots > 0 and
         num_tokens > kNumZeroCopyThreshold and num_max_tokens_per_rank <= zero_copy_num_max_tokens and
         not do_expand and expert_alignment == 1 and not use_tma_aligned_col_major_sf and
         zero_copy_layout.get_num_bytes() <= buffer_sizes.zero_copy_slot_bytes;

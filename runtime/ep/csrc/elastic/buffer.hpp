@@ -179,14 +179,17 @@ private:
         int64_t shared_bytes;
         int64_t direct_combine_bytes;
         int64_t zero_copy_slot_bytes;
+        int num_zero_copy_slots;
 
         int64_t arena_bytes() const { return shared_bytes + direct_combine_bytes; }
-        int64_t total_bytes(int num_zero_copy_slots) const;
+        int64_t zero_copy_bytes() const;
+        int64_t total_bytes() const { return arena_bytes() + zero_copy_bytes(); }
     };
 
     static BufferSizes calculate_buffer_sizes(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                                                int num_max_tokens_per_rank, int hidden, int num_topk,
-                                               bool use_fp8_dispatch, bool allow_multiple_reduction);
+                                               bool use_fp8_dispatch, bool allow_multiple_reduction,
+                                               int num_zero_copy_slots);
 
     topology::EPTopology make_topology(int mode, uint32_t scaleout_mask, const topology::ScaleupMask& scaleup_mask) const;
 
@@ -199,7 +202,7 @@ private:
     BufferSizes buffer_sizes{};
     void* buffer_ptr;
     uint8_t* zero_copy_base = nullptr;
-    const int num_zero_copy_slots, zero_copy_num_max_tokens;
+    const int zero_copy_num_max_tokens;
 
     // Destructor settings
     bool explicitly_destroy;
