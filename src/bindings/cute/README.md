@@ -2,7 +2,7 @@
 
 Call NIXL from a CuTe compute kernel, for example to transfer produced KV-cache
 data. Host registration, connections and memory views remain ordinary NIXL calls.
-The optional `nixl.cute` module links device bitcode from the selected CUDA backend.
+The `nixl.cute` module links device bitcode from the selected CUDA backend.
 Ordinary `import nixl` does not import CuTe.
 
 - [cute.py](../python/nixl-meta/nixl/cute.py): Python device operations using `@cute.extern`.
@@ -12,9 +12,10 @@ Ordinary `import nixl` does not import CuTe.
 
 ## Install and run
 
-`pip install nixl` installs the standard CUDA 13 wheels and a compatible
-CuTe DSL compiler (4.5.1 through 4.8.1). The existing `nixl[cute]` spelling
-also works. Import the device operations in Python.
+The standard CUDA 13 wheels include the CuTe bindings and device bitcode.
+If you already have a compatible CUDA 13 CuTe DSL compiler, `pip install nixl` is enough.
+To install a tested compiler (4.5.1 through 4.8.1) along with NIXL, use
+`pip install 'nixl[cute]'`.
 
 ```python
 from nixl import cute as device
