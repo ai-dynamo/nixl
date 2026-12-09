@@ -562,7 +562,7 @@ validateDeviceAPIConfig() {
     if (!proxy && xferBenchConfig::device_mode != XFERBENCH_DEVICE_MODE_DIRECT) {
         return reject("device_mode must be direct or proxy");
     }
-    // GPUNETIO runs device GET directly on its native QP pool, with no progress thread.
+    // GPUNETIO runs device GET directly on its device GET QPs, with no progress thread.
     const bool gpunetio = xferBenchConfig::backend == XFERBENCH_BACKEND_GPUNETIO;
 #ifndef HAVE_UCX_GPU_DEVICE_API
     if (!proxy && !gpunetio) {
