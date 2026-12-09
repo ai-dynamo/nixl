@@ -476,3 +476,5 @@ In Rust, resources are automatically cleaned up when they go out of scope via th
 `Drop` trait. Explicit cleanup calls are optional but can be useful for controlling
 the order of resource release.
 </Tip>
+
+This line only exists to test the Fern docs preview workflow. Do not merge.
