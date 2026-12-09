@@ -98,22 +98,23 @@ public:
 
     static std::tuple<int64_t, int64_t> get_dispatch_buffer_size(int num_max_tokens_per_rank,
                                             int num_hidden_bytes, int num_sf_packs, int num_topk,
-                                            int num_scaleout_ranks, int num_scaleup_ranks);
+                                            int num_scaleout_ranks, int num_scaleup_ranks, BufferRole role = BufferRole::Regular);
 
     static std::tuple<int64_t, int64_t> get_combine_buffer_size(int num_max_tokens_per_rank, int hidden, int num_topk,
                                            int num_scaleout_ranks, int num_scaleup_ranks,
-                                           bool allow_multiple_reduction);
+                                           bool allow_multiple_reduction, BufferRole role = BufferRole::Regular);
 
     static int get_max_num_fp8_sf_packs(int hidden);
 
-    // Dispatch and combine share RECEIVE at the start and SEND at the end, each sized for the larger requirement.
-    // A declared one-domain maximum also reserves a compact buffer for small combine calls.
-    static std::tuple<int64_t, int64_t> get_buffer_arena_sizes(int num_max_tokens_per_rank, int hidden, int num_topk,
-                                                               bool allow_multiple_reduction, bool use_fp8_dispatch,
-                                                               int num_scaleout_ranks, int num_scaleup_ranks,
-                                                               BufferRole role, int max_attention_ranks, int max_ffn_ranks);
+    struct ArenaSizes {
+        int64_t shared_bytes, dispatch_send_bytes, combine_send_bytes;
+    };
+    static ArenaSizes get_buffer_arena_sizes(int num_max_tokens_per_rank, int hidden, int num_topk,
+                                             bool allow_multiple_reduction, bool use_fp8_dispatch,
+                                             int num_scaleout_ranks, int num_scaleup_ranks,
+                                             BufferRole role, int max_attention_ranks, int max_ffn_ranks);
 
-    int64_t get_send_buffer_offset(int num_max_tokens_per_rank, int hidden, int num_topk) const;
+    int64_t get_send_buffer_offset(int num_max_tokens_per_rank, int hidden, int num_topk, bool dispatch) const;
 
     static int64_t get_direct_combine_bytes(int num_max_tokens_per_rank, int hidden, int num_topk,
                                             int max_num_scaleout_ranks, int max_num_scaleup_ranks,

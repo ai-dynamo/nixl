@@ -65,9 +65,12 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
     const auto token_layout = layout::TokenLayout(kNumHiddenBytes, kNumSFPacks * sizeof(sf_pack_t), kNumTopk, true);
     const auto tma_buffer = layout::BufferLayout<true>(token_layout, kNumWarps, 1, smem)
         .get_rank_buffer(warp_idx).get_token_buffer(0);
+    if (not is_direct and topo.afd != nullptr)
+        buffer = layout::dispatch_relay_layout(token_layout, num_scaleout_ranks, num_channels,
+                                              num_max_tokens_per_rank, buffer).get_buffer_end_ptr();
     const auto scaleup_buffer = layout::BufferLayout<false>(
         token_layout,
-        kAfd ? topo.afd->num_attention_ranks : num_scaleup_ranks,
+        kAfd and is_direct ? topo.afd->num_attention_ranks : num_scaleup_ranks,
         is_direct ? num_max_tokens_per_rank : num_scaleout_ranks * num_max_tokens_per_rank,
         buffer);
 
@@ -87,7 +90,7 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
     }
 
     // For no CPU sync case, the number of received tokens should be read from the GPU tensor
-    const bool check_bounds = kAfd and kDoExpand and num_recv_tokens < 0;
+    const bool check_bounds = kAfd and is_direct and kDoExpand and num_recv_tokens < 0;
     if (num_recv_tokens < 0)
         num_recv_tokens = psum_num_recv_tokens_per_scaleup_rank[kNumMaxScaleupRanks];
     if (check_bounds) {
@@ -119,7 +122,7 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
             current_rank_start = current_rank_end;
             current_rank_end = ptx::exchange(stored_psum_num_recv_tokens, stored_lane_idx);
         }
-        const int inbox_index = kAfd ? topo.afd->role_index[current_rank_idx] : current_rank_idx;
+        const int inbox_index = kAfd and is_direct ? topo.afd->role_index[current_rank_idx] : current_rank_idx;
         const auto buffer_token =
             scaleup_buffer.get_rank_buffer(inbox_index).get_token_buffer(i - current_rank_start);
 
