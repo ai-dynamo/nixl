@@ -23,6 +23,7 @@
 
 #include "absl/container/inlined_vector.h"
 #include "common/nixl_log.h"
+#include "tracing/core/trace_context.h"
 
 namespace nixl::trace {
 namespace {
@@ -137,6 +138,42 @@ TracerPhaseSink::recordSpan(nixl_trace_span_t span,
                                 end,
                                 span_attrs);
            });
+}
+
+void
+TracerPhaseSink::recordFailedPhase(nixl_trace_phase_t phase,
+                                   nixlTime::us_t timestamp,
+                                   const TraceIdentity &identity,
+                                   nixl_status_t status) noexcept {
+    const Attribute status_attr{AttributeKey::NixlStatus, status};
+    record(
+        AttributeKey::NixlPhaseLabel,
+        {},
+        (timestamp != 0) ? std::optional<nixlTime::us_t>{timestamp} : std::nullopt,
+        identity,
+        {},
+        {&status_attr, 1},
+        [&](std::span<const Attribute> event_attrs) {
+            tracer_.emitEvent(
+                Name(toRecord(phase)), kindOf(toRecord(phase)), identity, timestamp, event_attrs);
+        });
+}
+
+void
+TracerPhaseSink::writeTraceTags(nixlSerDes &ser_des,
+                                const TraceIdentity &identity,
+                                std::string_view baggage) const {
+    encodeTraceTags(ser_des, identity, baggage);
+}
+
+std::optional<TraceIdentity>
+TracerPhaseSink::readTraceTags(nixlSerDes &ser_des) const {
+    return decodeTraceTags(ser_des);
+}
+
+std::string
+TracerPhaseSink::readTraceBaggage(nixlSerDes &ser_des) const {
+    return decodeTraceBaggage(ser_des);
 }
 
 } // namespace nixl::trace

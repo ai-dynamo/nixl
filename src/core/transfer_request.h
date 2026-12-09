@@ -74,21 +74,6 @@ public:
         return traceable_;
     }
 
-    [[nodiscard]] nixl::trace::TraceContext
-    traceContext() const noexcept {
-        return traceable_.requestIdentity().context;
-    }
-
-    [[nodiscard]] nixl::trace::TraceContext
-    tracePostContext() const noexcept {
-        return traceable_.postIdentity().context;
-    }
-
-    [[nodiscard]] std::uint64_t
-    traceRequestId() const noexcept {
-        return *traceable_.requestIdentity().requestId;
-    }
-
     friend class nixlAgent;
 
 private:
@@ -98,10 +83,12 @@ private:
         if (status == NIXL_SUCCESS) {
             traceable_.trace(nixl::trace::Record::XferComplete);
         } else if (status < 0) {
-            traceable_.trace(nixl::trace::Record::XferError,
-                             nixl::trace::Attribute{nixl::trace::AttributeKey::NixlStatus, status});
+            traceFailure();
         }
     }
+
+    [[gnu::cold, gnu::noinline]] void
+    traceFailure() const;
 
     nixlBackendEngine *engine = nullptr;
     nixlBackendReqH *backendHandle = nullptr;

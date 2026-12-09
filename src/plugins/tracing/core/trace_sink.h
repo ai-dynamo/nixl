@@ -57,6 +57,12 @@ public:
                std::span<const nixlBackendTraceAttr> attrs,
                std::string_view label) noexcept override;
 
+    void
+    recordFailedPhase(nixl_trace_phase_t phase,
+                      nixlTime::us_t timestamp,
+                      const TraceIdentity &identity,
+                      nixl_status_t status) noexcept override;
+
     [[nodiscard]] bool
     needsTimestamps() const noexcept override {
         return tracer_.needsTimestamps();
@@ -64,6 +70,20 @@ public:
 
     [[nodiscard]] const TraceIdentity *
     currentIdentity() const noexcept override;
+
+    [[nodiscard]] std::string_view
+    currentBaggage() const noexcept override;
+
+    void
+    writeTraceTags(nixlSerDes &ser_des,
+                   const TraceIdentity &identity,
+                   std::string_view baggage) const override;
+
+    [[nodiscard]] std::optional<TraceIdentity>
+    readTraceTags(nixlSerDes &ser_des) const override;
+
+    [[nodiscard]] std::string
+    readTraceBaggage(nixlSerDes &ser_des) const override;
 
 private:
     template<typename Emit>

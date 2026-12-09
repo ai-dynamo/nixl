@@ -282,6 +282,24 @@ nixlXferReqH::updateRequestStats(nixlTelemetry *telemetry_pub,
                << duration.count() << "us.";
 }
 
+void
+nixlXferReqH::traceFailure() const {
+    const nixl::trace::Attribute status_attr{nixl::trace::AttributeKey::NixlStatus, status};
+    const std::optional<nixlBackendStatus> native =
+        (traceable_.recording() && (backendHandle != nullptr)) ? backendHandle->backendStatus :
+                                                                 std::nullopt;
+    if (!native) {
+        traceable_.trace(nixl::trace::Record::XferError, status_attr);
+        return;
+    }
+    const nixl::trace::Attribute attrs[] = {
+        status_attr,
+        {nixl::trace::AttributeKey::NixlBackendStatusCode, native->code},
+        {nixl::trace::AttributeKey::NixlBackendStatusName,
+         std::string_view((native->name != nullptr) ? native->name : "")}};
+    traceable_.trace(nixl::trace::Record::XferError, attrs);
+}
+
 nixlDlistH::nixlDlistH(const std::string &remote_agent,
                        descs_t &&descs,
                        const nixl_remote_section_weak_t &remote_section_ref)
@@ -347,15 +365,6 @@ setNotif(const nixlBackendEngine &engine,
     }
 
     return NIXL_SUCCESS;
-}
-
-void
-setTraceArgs(const nixl::trace::TraceIdentity &identity, nixl_opt_b_args_t &opt_args) noexcept {
-    if (identity.context.sampled()) {
-        opt_args.traceContext = &identity.context;
-        opt_args.traceRequestId = *identity.requestId;
-        opt_args.traceExecution = identity.execution;
-    }
 }
 
 [[nodiscard]] nixlBackendEngine *
@@ -1035,7 +1044,6 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
     handle->telemetry.totalBytes = total_bytes;
     handle->telemetry.descCount = handle->initiatorDescs.descCount();
 
-    setTraceArgs(handle->traceable().postIdentity(), opt_args);
     ret = handle->engine->prepXfer(handle->backendOp,
                                    handle->initiatorDescs,
                                    handle->targetDescs,
@@ -1139,7 +1147,6 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
     handle->telemetry.totalBytes = total_bytes;
     handle->telemetry.descCount = handle->initiatorDescs.descCount();
 
-    setTraceArgs(handle->traceable().postIdentity(), opt_args);
     const nixl_status_t ret = handle->engine->prepXfer(handle->backendOp,
                                                        handle->initiatorDescs,
                                                        handle->targetDescs,
@@ -1285,7 +1292,6 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
                                                              Record::PostXferReqRead,
                          {AttributeKey::RemoteAgent, req_hndl->remoteAgent},
                          {AttributeKey::Bytes, req_hndl->telemetry.totalBytes});
-    setTraceArgs(req_hndl->traceable().postIdentity(), opt_args);
 
     if (timer) {
         req_hndl->telemetry.startTime = start_time;

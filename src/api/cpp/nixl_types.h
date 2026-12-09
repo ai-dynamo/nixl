@@ -309,6 +309,12 @@ struct [[gnu::abi_tag("v2")]] nixlAgentOptionalArgs {
      *      `traceparent` or NIXL's 26-byte trace context record.
      */
     nixl_blob_t traceContext;
+
+    /**
+     * @var traceBaggage The application's W3C `baggage`, up to 8192 bytes of printable
+     *      ASCII, recorded with its trace.
+     */
+    nixl_blob_t traceBaggage;
 };
 
 /**

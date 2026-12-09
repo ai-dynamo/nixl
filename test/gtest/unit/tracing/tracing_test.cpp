@@ -276,6 +276,32 @@ public:
         return nullptr;
     }
 
+    [[nodiscard]] std::string_view
+    currentBaggage() const noexcept override {
+        return {};
+    }
+
+    void
+    writeTraceTags(nixlSerDes &,
+                   const nixl::trace::TraceIdentity &,
+                   std::string_view) const override {}
+
+    [[nodiscard]] std::optional<nixl::trace::TraceIdentity>
+    readTraceTags(nixlSerDes &) const override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::string
+    readTraceBaggage(nixlSerDes &) const override {
+        return {};
+    }
+
+    void
+    recordFailedPhase(nixl_trace_phase_t,
+                      nixlTime::us_t,
+                      const nixl::trace::TraceIdentity &,
+                      nixl_status_t) noexcept override {}
+
     mutable int questions = 0;
     std::vector<nixlTime::us_t> timestamps;
 };
@@ -1374,6 +1400,106 @@ TEST(Tracing, RequestJoinsTheCallScopesContext) {
     EXPECT_TRUE(identity.context.sampled());
 }
 
+TEST(Tracing, SampledRequestTakesTheCallsBaggageAndItsPostsInheritIt) {
+    CallLog a, b;
+    const auto tracer = makeMockTracer(a, b, 1.0);
+    nixl_opt_args_t options;
+    options.traceBaggage = "tenant=a,job=7";
+    const nixl::trace::CallScope call(tracer.get(), &options);
+    nixl::trace::Traceable traced;
+
+    EXPECT_EQ(traced.requestBaggage(), "tenant=a,job=7");
+    static_cast<void>(traced.post());
+    EXPECT_EQ(traced.postBaggage(), "tenant=a,job=7");
+    static_cast<void>(traced.post(nixl::trace::noSuppliedContext, "step=2"));
+    EXPECT_EQ(traced.postBaggage(), "step=2");
+    static_cast<void>(traced.post());
+    EXPECT_EQ(traced.postBaggage(), "tenant=a,job=7");
+}
+
+TEST(Tracing, UnsampledRequestKeepsNoBaggage) {
+    CallLog a, b;
+    const auto tracer = makeMockTracer(a, b, 0.0);
+    nixl_opt_args_t options;
+    options.traceBaggage = "tenant=a";
+    const nixl::trace::CallScope call(tracer.get(), &options);
+    nixl::trace::Traceable traced;
+
+    EXPECT_TRUE(traced.requestBaggage().empty());
+    static_cast<void>(traced.post(nixl::trace::noSuppliedContext, "step=2"));
+    EXPECT_TRUE(traced.postBaggage().empty());
+}
+
+TEST(Tracing, BaggageNixlCannotCarryIsIgnoredOnce) {
+    gtest::LogMessageCounter ignored("ignoring a supplied baggage");
+    CallLog a, b;
+    const auto tracer = makeMockTracer(a, b, 1.0);
+    nixl_opt_args_t options;
+    options.traceBaggage = std::string(nixl::trace::maxBaggageSize + 1, 'k');
+    const nixl::trace::CallScope call(tracer.get(), &options);
+    nixl::trace::Traceable traced;
+
+    EXPECT_TRUE(traced.requestBaggage().empty());
+    static_cast<void>(traced.post(nixl::trace::noSuppliedContext, "tab\there"));
+    EXPECT_TRUE(traced.postBaggage().empty());
+    const std::string largest(nixl::trace::maxBaggageSize, 'k');
+    static_cast<void>(traced.post(nixl::trace::noSuppliedContext, largest));
+    EXPECT_EQ(traced.postBaggage(), largest);
+    EXPECT_EQ(ignored.count(), 1u);
+}
+
+TEST(Tracing, RequestPostAndNotificationSpansRecordTheirBaggage) {
+    CallLog a, b;
+    const auto tracer = makeMockTracer(a, b, 1.0);
+    nixl_opt_args_t options;
+    options.traceBaggage = "tenant=a";
+    const nixl::trace::CallScope call(tracer.get(), &options);
+    nixl::trace::Traceable traced;
+    nixl_opt_args_t post_args;
+    post_args.traceBaggage = "step=2";
+    nixl_opt_args_t notif_options;
+    notif_options.traceContext = nixl::trace::formatTraceparent(testContext(0x64));
+    notif_options.traceBaggage = "notif=1";
+
+    {
+        NIXL_TRACE_REQUEST_SPAN(request, traced, nixl::trace::Record::CreateXferReq);
+        EXPECT_TRUE(request.active());
+    }
+    {
+        NIXL_TRACE_POST_SPAN(post, traced, &post_args, nixl::trace::Record::PostXferReqWrite);
+        EXPECT_TRUE(post.active());
+    }
+    {
+        NIXL_TRACE_SCOPE_UNDER(notif, tracer.get(), &notif_options, nixl::trace::Record::GenNotif);
+        EXPECT_TRUE(notif.active());
+    }
+
+    for (const CallLog *log : {&a, &b}) {
+        EXPECT_EQ(log->strAttrs,
+                  (std::vector<std::pair<std::string, std::string>>{{"nixl.baggage", "tenant=a"},
+                                                                    {"nixl.baggage", "step=2"},
+                                                                    {"nixl.baggage", "notif=1"}}));
+    }
+}
+
+TEST(Tracing, ScopesMakeTheirBaggageCurrentForTheBackend) {
+    CallLog a, b;
+    const auto tracer = makeMockTracer(a, b, 1.0);
+    const auto sink = tracer->makeSink("test", {});
+    nixl_opt_args_t options;
+    options.traceBaggage = "tenant=a";
+    const nixl::trace::CallScope call(tracer.get(), &options);
+    nixl::trace::Traceable traced;
+
+    {
+        NIXL_TRACE_POST_SPAN(post, traced, nullptr, nixl::trace::Record::PostXferReqWrite);
+        EXPECT_EQ(sink->currentBaggage(), "tenant=a");
+        EXPECT_EQ(nixlBackendPostTrace{sink.get()}.baggage(), "tenant=a");
+    }
+    EXPECT_TRUE(sink->currentBaggage().empty());
+    EXPECT_TRUE(nixlBackendPostTrace{sink.get()}.baggage().empty());
+}
+
 TEST(Tracing, ActiveTracerGeneratesValidDistinctContexts) {
     CallLog a, b;
     const auto tracer = makeMockTracer(a, b, 1.0);
@@ -1937,8 +2063,8 @@ TEST(Tracing, TraceableRecordsAnEventWithSeveralAttributes) {
                                         {testContext(0x47), nixl::trace::RequestId{0x4747}});
     const nixl::trace::Attribute attrs[] = {
         {nixl::trace::AttributeKey::NixlStatus, NIXL_ERR_REMOTE_DISCONNECT},
-        {nixl::trace::AttributeKey::Bytes, std::int64_t{4096}},
-        {nixl::trace::AttributeKey::NixlRemoteAgent, std::string_view{"peer"}}};
+        {nixl::trace::AttributeKey::NixlBackendStatusCode, std::int64_t{-25}},
+        {nixl::trace::AttributeKey::NixlBackendStatusName, std::string_view{"reset"}}};
 
     traced.trace(nixl::trace::Record::XferError, attrs);
 
@@ -1949,8 +2075,8 @@ TEST(Tracing, TraceableRecordsAnEventWithSeveralAttributes) {
                   (attr_list_t{{"nixl.xfer_request_id", std::int64_t{0x4747}},
                                {"nixl.xfer_execution", std::int64_t{0}},
                                {"nixl.status", std::int64_t{NIXL_ERR_REMOTE_DISCONNECT}},
-                               {"bytes", std::int64_t{4096}},
-                               {"nixl.remote_agent", std::string("peer")}}));
+                               {"nixl.backend_status_code", std::int64_t{-25}},
+                               {"nixl.backend_status_name", std::string("reset")}}));
     }
 }
 
@@ -2193,44 +2319,6 @@ TEST(TracePhaseSink, PhaseUnderAnIdentityRecordsItsFields) {
     }
 }
 
-TEST(TracePhaseSink, PhaseUnderAContextPointerRecordsItsFields) {
-    CallLog a, b;
-    const auto tracer = makeMockTracer(a, b);
-    nixl::trace::TracerPhaseSink sink{*tracer, "UCX"};
-    nixlBackendTraceSink &backend_sink = sink;
-    constexpr std::string_view traceparent =
-        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
-    const auto context = nixl::trace::parseTraceparent(traceparent);
-    ASSERT_TRUE(context.has_value());
-    constexpr std::uint64_t request_id = 0x7edcba9876543210ULL;
-    const nixlBackendTraceAttr attrs[] = {{"nixl.remote_agent", "peer"}, {"no.such.key", "x"}};
-
-    backend_sink.recordPhase(
-        nixl_trace_phase_t::NOTIF_RECEIVED, {}, 7, attrs, &*context, request_id, 2);
-    backend_sink.recordPhase(nixl_trace_phase_t::SUBMIT, {}, 8);
-
-    for (const CallLog *log : {&a, &b}) {
-        ASSERT_EQ(log->emittedEvents.size(), 2u);
-        EXPECT_EQ(log->emittedEvents[0].name, "nixl::notif.received");
-        EXPECT_EQ(log->emittedEvents[0].context, *context);
-        EXPECT_EQ(log->emittedEvents[0].requestId, request_id);
-        EXPECT_EQ(log->emittedEvents[0].times, std::vector<nixlTime::us_t>{7});
-        EXPECT_EQ(log->emittedEvents[0].attrs,
-                  (attr_list_t{{"nixl.backend", std::string("UCX")},
-                               {"nixl.phase.timestamp_us", std::int64_t{7}},
-                               {"nixl.xfer_request_id", static_cast<std::int64_t>(request_id)},
-                               {"nixl.xfer_execution", std::int64_t{2}},
-                               {"nixl.remote_agent", std::string("peer")},
-                               {"nixl.attribute", std::string("x")}}));
-        EXPECT_EQ(log->emittedEvents[1].name, "nixl::submit");
-        EXPECT_EQ(log->emittedEvents[1].context, nixl::trace::TraceContext{});
-        EXPECT_EQ(log->emittedEvents[1].requestId, 0u);
-        EXPECT_EQ(log->emittedEvents[1].attrs,
-                  (attr_list_t{{"nixl.backend", std::string("UCX")},
-                               {"nixl.phase.timestamp_us", std::int64_t{8}}}));
-    }
-}
-
 TEST(TracePhaseSink, PhaseWithoutATimeIsStampedWhenRecorded) {
     CallLog a, b;
     const auto tracer = makeMockTracer(a, b);
@@ -2422,6 +2510,105 @@ TEST(TracePhaseSink, PostTraceRecordsItsPostsIdentity) {
                                {"nixl.xfer_execution", std::int64_t{2}},
                                {"nixl.remote_agent", std::string("peer")}}));
     }
+}
+
+TEST(TracePhaseSink, CallbackCompletionRecordsAFailuresStatus) {
+    CallLog a, b;
+    const auto tracer = makeMockTracer(a, b);
+    nixl::trace::TracerPhaseSink sink{*tracer, "UCX"};
+    const nixl::trace::TraceIdentity failed{testContext(0x3c), nixl::trace::RequestId{0x3c}, 1};
+    const nixl::trace::TraceIdentity completed{testContext(0x3d), nixl::trace::RequestId{0x3d}, 1};
+    for (const auto &[identity, status] :
+         {std::pair{failed, NIXL_ERR_REMOTE_DISCONNECT}, std::pair{completed, NIXL_SUCCESS}}) {
+        nixlBackendPostPhases phases;
+        {
+            const nixl::trace::Scope scope(tracer.get(), identity);
+            phases.begin(&sink, NIXL_WRITE, nixl_trace_completion_t::CALLBACK);
+        }
+        phases.callbackCompleted(status);
+    }
+
+    for (const CallLog *log : {&a, &b}) {
+        std::vector<const EmittedRecord *> completions;
+        for (const EmittedRecord &event : log->emittedEvents) {
+            if (event.name == "nixl::wire.completed") {
+                completions.push_back(&event);
+            }
+        }
+        ASSERT_EQ(completions.size(), 2u);
+        EXPECT_EQ(completions[0]->context, failed.context);
+        const attr_t failure{"nixl.status", std::int64_t{NIXL_ERR_REMOTE_DISCONNECT}};
+        EXPECT_NE(std::ranges::find(completions[0]->attrs, failure), completions[0]->attrs.end());
+        EXPECT_EQ(completions[1]->context, completed.context);
+        EXPECT_TRUE(std::ranges::none_of(
+            completions[1]->attrs, [](const attr_t &attr) { return attr.first == "nixl.status"; }));
+        ASSERT_EQ(log->emittedSpans.size(), 2u);
+        ASSERT_EQ(completions[0]->times.size(), 1u);
+        EXPECT_EQ(log->emittedSpans[0].times.back(), completions[0]->times.front());
+    }
+}
+
+TEST(TracePhaseSink, CompletionRecordsAFailuresStatus) {
+    CallLog a, b;
+    const auto tracer = makeMockTracer(a, b);
+    nixl::trace::TracerPhaseSink sink{*tracer, "UCX"};
+    const nixl::trace::TraceIdentity failed{testContext(0x3f), nixl::trace::RequestId{0x3f}, 1};
+    const nixl::trace::TraceIdentity completed{testContext(0x40), nixl::trace::RequestId{0x40}, 1};
+    for (const auto &[identity, status] :
+         {std::pair{failed, NIXL_ERR_BACKEND}, std::pair{completed, NIXL_SUCCESS}}) {
+        nixlBackendPostPhases phases;
+        {
+            const nixl::trace::Scope scope(tracer.get(), identity);
+            phases.begin(&sink, NIXL_WRITE, nixl_trace_completion_t::LAST_PART);
+        }
+        phases.completed(status);
+    }
+
+    for (const CallLog *log : {&a, &b}) {
+        std::vector<const EmittedRecord *> completions;
+        for (const EmittedRecord &event : log->emittedEvents) {
+            if (event.name == "nixl::wire.completed") {
+                completions.push_back(&event);
+            }
+        }
+        ASSERT_EQ(completions.size(), 2u);
+        EXPECT_EQ(completions[0]->context, failed.context);
+        const attr_t failure{"nixl.status", std::int64_t{NIXL_ERR_BACKEND}};
+        EXPECT_NE(std::ranges::find(completions[0]->attrs, failure), completions[0]->attrs.end());
+        EXPECT_EQ(completions[1]->context, completed.context);
+        EXPECT_TRUE(std::ranges::none_of(
+            completions[1]->attrs, [](const attr_t &attr) { return attr.first == "nixl.status"; }));
+        ASSERT_EQ(log->emittedSpans.size(), 2u);
+        ASSERT_EQ(completions[0]->times.size(), 1u);
+        EXPECT_EQ(log->emittedSpans[0].times.back(), completions[0]->times.front());
+    }
+}
+
+TEST(TracePhaseSink, FailedCompletionRecordedLaterEndsItsSpanWhenTaken) {
+    CallLog a;
+    std::vector<std::unique_ptr<nixl::trace::TraceBackend>> backends;
+    backends.push_back(std::make_unique<SelfTimedBackend>("a", &a, 0));
+    nixl::trace::CompositeTracer tracer{std::move(backends), 0.0};
+    nixl::trace::TracerPhaseSink sink{tracer, "UCX"};
+    const nixl::trace::TraceIdentity identity{testContext(0x41), nixl::trace::RequestId{0x41}, 1};
+    nixlBackendPostPhases phases;
+    {
+        const nixl::trace::Scope scope(&tracer, identity);
+        phases.begin(&sink, NIXL_WRITE, nixl_trace_completion_t::LAST_PART);
+    }
+
+    const nixlBackendPostPhases::completion_time_t taken = phases.completionTime();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    phases.completed(NIXL_ERR_BACKEND, taken);
+
+    EXPECT_EQ(taken.phaseAt, 0u);
+    EXPECT_NE(taken.completedAt, 0u);
+    ASSERT_EQ(a.emittedSpans.size(), 1u);
+    EXPECT_EQ(a.emittedSpans[0].times.back(), taken.completedAt);
+    const auto completion = std::ranges::find(
+        a.emittedEvents, std::string("nixl::wire.completed"), &EmittedRecord::name);
+    ASSERT_NE(completion, a.emittedEvents.end());
+    EXPECT_EQ(completion->times, std::vector<nixlTime::us_t>{0});
 }
 
 // A backend may decline a span; Tracer drops the null, leaving the Span

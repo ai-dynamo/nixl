@@ -847,6 +847,37 @@ namespace agent {
         EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
     }
 
+    TEST_F(recorderTracingAgentFixture, FailureCarriesTheBackendsNativeStatus) {
+        nixlAgent *agent = agent_helper_->getAgent();
+        const auto &engine = agent_helper_->getGMockEngine();
+        nixlBackendReqH backend_request;
+        backend_request.backendStatus = nixlBackendStatus{-25, "Connection reset"};
+        EXPECT_CALL(engine, prepXfer)
+            .WillOnce([&](const auto &,
+                          const auto &,
+                          const auto &,
+                          const auto &,
+                          nixlBackendReqH *&request,
+                          const auto *) {
+                request = &backend_request;
+                return NIXL_SUCCESS;
+            });
+        EXPECT_CALL(engine, postXfer).WillOnce(testing::Return(NIXL_IN_PROG));
+        EXPECT_CALL(engine, checkXfer).WillOnce(testing::Return(NIXL_ERR_REMOTE_DISCONNECT));
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(agent_helper_->createSelfXferReq(setup_, req), NIXL_SUCCESS);
+
+        EXPECT_EQ(agent->postXferReq(req), NIXL_IN_PROG);
+        EXPECT_EQ(agent->getXferStatus(req), NIXL_ERR_REMOTE_DISCONNECT);
+        EXPECT_THAT(records("nixl::xfer.error"),
+                    testing::ElementsAre(
+                        testing::AllOf(postedAs(req, 1),
+                                       withStatus(NIXL_ERR_REMOTE_DISCONNECT),
+                                       testing::Contains("nixl.backend_status_code=-25"),
+                                       testing::Contains("nixl.backend_status_name=Connection"))));
+        EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
+    }
+
     TEST_F(recorderTracingAgentFixture, FailureSeenByARepostIsTheEarlierPosts) {
         nixlAgent *agent = agent_helper_->getAgent();
         const auto &engine = agent_helper_->getGMockEngine();
@@ -1004,29 +1035,6 @@ namespace agent {
         EXPECT_EQ(agent->releasedDlistH(remote_side), NIXL_SUCCESS);
     }
 
-    struct backendTraceArgs {
-        std::optional<nixl::trace::TraceContext> context;
-        std::uint64_t requestId = 0;
-        std::uint64_t execution = 0;
-    };
-
-    [[nodiscard]] auto
-    recordsBackendTraceArgs(std::vector<backendTraceArgs> &args) {
-        return [&args](const auto &,
-                       const auto &,
-                       const auto &,
-                       const auto &,
-                       nixlBackendReqH *&,
-                       const nixl_opt_b_args_t *opt_args) {
-            args.push_back({(opt_args->traceContext != nullptr) ?
-                                std::make_optional(*opt_args->traceContext) :
-                                std::nullopt,
-                            opt_args->traceRequestId,
-                            opt_args->traceExecution});
-            return NIXL_SUCCESS;
-        };
-    }
-
     class unsampledRecorderTracingAgentFixture : public recorderTracingAgentFixture {
     protected:
         [[nodiscard]] std::string
@@ -1034,22 +1042,6 @@ namespace agent {
             return "0";
         }
     };
-
-    TEST_F(unsampledRecorderTracingAgentFixture, UnsampledRequestLeavesTheBackendTraceArgsEmpty) {
-        nixlAgent *agent = agent_helper_->getAgent();
-        const auto &engine = agent_helper_->getGMockEngine();
-        std::vector<backendTraceArgs> args;
-        EXPECT_CALL(engine, prepXfer).WillOnce(recordsBackendTraceArgs(args));
-        EXPECT_CALL(engine, postXfer).WillOnce(recordsBackendTraceArgs(args));
-        nixlXferReqH *req = nullptr;
-        ASSERT_EQ(agent_helper_->createSelfXferReq(setup_, req), NIXL_SUCCESS);
-
-        EXPECT_EQ(agent->postXferReq(req), NIXL_SUCCESS);
-        EXPECT_THAT(args,
-                    testing::ElementsAre(testing::FieldsAre(std::nullopt, 0u, 0u),
-                                         testing::FieldsAre(std::nullopt, 0u, 0u)));
-        EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
-    }
 
     TEST_F(unsampledRecorderTracingAgentFixture, UnsampledRequestHandsPluginNoIdentity) {
         nixlAgent *agent = agent_helper_->getAgent();
@@ -1381,6 +1373,24 @@ namespace agent {
         EXPECT_TRUE(request.sampled());
         EXPECT_THAT(requests[0], testing::Contains("nixl.xfer_execution=0"));
         EXPECT_THAT(records("nixl::createXferReq"), testing::ElementsAre(carries(request)));
+    }
+
+    TEST_F(sampledRecorderTracingAgentFixture, SuppliedBaggageIsRecordedOnTheRequestAndItsPosts) {
+        nixlAgent *agent = agent_helper_->getAgent();
+        setup_.extraParams.traceBaggage = "tenant=a";
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(agent_helper_->createSelfXferReq(setup_, req), NIXL_SUCCESS);
+        EXPECT_EQ(agent->postXferReq(req), NIXL_SUCCESS);
+        nixl_opt_args_t own;
+        own.traceBaggage = "step=2";
+        EXPECT_EQ(agent->postXferReq(req, &own), NIXL_SUCCESS);
+        EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
+
+        EXPECT_THAT(records("nixl::createXferReq"),
+                    testing::ElementsAre(testing::Contains("nixl.baggage=tenant=a")));
+        EXPECT_THAT(records("nixl::postXferReq.write"),
+                    testing::ElementsAre(testing::Contains("nixl.baggage=tenant=a"),
+                                         testing::Contains("nixl.baggage=step=2")));
     }
 
     TEST_F(sampledRecorderTracingAgentFixture, SuppliedContextIsTheRequestsParent) {
@@ -1751,32 +1761,6 @@ namespace agent {
         EXPECT_EQ(agent->releasedDlistH(local_side), NIXL_SUCCESS);
         EXPECT_EQ(agent->releasedDlistH(remote_side), NIXL_SUCCESS);
     }
-
-    TEST_F(sampledRecorderTracingAgentFixture,
-           BackendTraceArgsCarryTheRequestsThenThePostsIdentity) {
-        nixlAgent *agent = agent_helper_->getAgent();
-        const auto &engine = agent_helper_->getGMockEngine();
-        std::vector<backendTraceArgs> args;
-        EXPECT_CALL(engine, prepXfer).WillOnce(recordsBackendTraceArgs(args));
-        EXPECT_CALL(engine, postXfer).Times(2).WillRepeatedly(recordsBackendTraceArgs(args));
-        nixlXferReqH *req = nullptr;
-        ASSERT_EQ(agent_helper_->createSelfXferReq(setup_, req), NIXL_SUCCESS);
-        const auto request = req->traceable().requestIdentity();
-        ASSERT_TRUE(request.context.sampled());
-
-        EXPECT_EQ(agent->postXferReq(req), NIXL_SUCCESS);
-        const auto first = req->traceable().postIdentity().context;
-        EXPECT_EQ(agent->postXferReq(req), NIXL_SUCCESS);
-        const auto second = req->traceable().postIdentity().context;
-        EXPECT_NE(first.spanId, second.spanId);
-        EXPECT_THAT(
-            args,
-            testing::ElementsAre(
-                testing::FieldsAre(testing::Optional(request.context), *request.requestId, 0u),
-                testing::FieldsAre(testing::Optional(first), *request.requestId, 1u),
-                testing::FieldsAre(testing::Optional(second), *request.requestId, 2u)));
-        EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
-    }
 #endif
 
     class singleAgentSessionFixture : public testing::Test {
@@ -2014,7 +1998,7 @@ namespace agent {
         const auto &engine = agent_helper_->getGMockEngine();
         std::vector<std::string> sent;
         EXPECT_CALL(engine, postXfer)
-            .Times(4)
+            .Times(5)
             .WillRepeatedly([&sent](const nixl_xfer_op_t &,
                                     const nixl_meta_dlist_t &,
                                     const nixl_meta_dlist_t &,
@@ -2031,13 +2015,17 @@ namespace agent {
         nixl_opt_args_t context_only;
         context_only.traceContext = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
         EXPECT_EQ(agent_->postXferReq(req, &context_only), NIXL_SUCCESS);
+        nixl_opt_args_t baggage_only;
+        baggage_only.traceBaggage = "tenant=a";
+        EXPECT_EQ(agent_->postXferReq(req, &baggage_only), NIXL_SUCCESS);
         EXPECT_EQ(agent_->postXferReq(req), NIXL_SUCCESS);
         nixl_opt_args_t context_and_param = context_only;
         context_and_param.customParam = "param";
         EXPECT_EQ(agent_->postXferReq(req, &context_and_param), NIXL_SUCCESS);
         EXPECT_EQ(agent_->postXferReq(req), NIXL_SUCCESS);
 
-        EXPECT_THAT(sent, testing::ElementsAre("created", "created", "created", "created"));
+        EXPECT_THAT(sent,
+                    testing::ElementsAre("created", "created", "created", "created", "created"));
         EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
     }
 
