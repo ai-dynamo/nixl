@@ -183,14 +183,15 @@ private:
     buildNumaDistanceMap();
 };
 
-nixlLibfabricRailManager::nixlLibfabricRailManager(size_t striping_threshold)
+nixlLibfabricRailManager::nixlLibfabricRailManager(size_t striping_threshold,
+                                                   const nixl_b_params_t &custom_params)
     : striping_threshold_(striping_threshold),
       runtime_(FI_HMEM_CUDA) {
     NIXL_DEBUG << "Creating rail manager with striping threshold: " << striping_threshold_
                << " bytes";
 
     // Initialize topology system
-    topology = std::make_unique<nixlLibfabricTopology>();
+    topology = std::make_unique<nixlLibfabricTopology>(custom_params);
 
     // Determine system runtime type once at initialization
     if (topology->getNumNvidiaAccel() > 0) {
@@ -256,6 +257,11 @@ nixlLibfabricRailManager::init(const nixl_b_params_t &custom_params) {
         dmabuf_mapping_mode_ = DmabufMappingMode::Auto;
     }
     NIXL_INFO << "CUDA dmabuf mapping mode: " << dmabuf_mapping;
+
+    // the value given to the constructor stays in effect when striping_threshold is absent or
+    // malformed
+    LibfabricUtils::getCustomIntParam(custom_params, "striping_threshold", striping_threshold_);
+    NIXL_INFO << "Striping threshold: " << striping_threshold_ << " bytes";
 
     // load from config or compute bandwidth limit per NUMA node
     // then from that deduce rail count limit
@@ -410,7 +416,8 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
     size_t base_offset,
     bool apply_fi_more,
     int device_id,
-    bool is_cuda_vram) {
+    bool is_cuda_vram,
+    nixlLibfabricWriteBatch *write_batch) {
     // Initialize output parameter
     submitted_count_out = 0;
 
@@ -464,7 +471,7 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
         req->remote_key = remote_keys[remote_ep_id];
         req->rail_id = rail_id;
         // Submit: either enqueue for PT, or post directly
-        nixl_status_t status;
+        nixl_status_t status = NIXL_SUCCESS;
         if (rails_[rail_id]->isProgressThreadEnabled()) {
             // PT-owns-endpoint: enqueue for progress thread to post
             deferTransferRequest(op_type,
@@ -479,6 +486,39 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
         } else if (op_type == nixlLibfabricReq::WRITE) {
             // Direct post (PT OFF path)
             uint64_t imm_data = NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id);
+            if (write_batch) {
+                // Batched post: everything above (request pool) runs now, and the
+                // fi_writemsg calls of the FI_MORE group follow back to back under one lock.
+                size_t posted = 0;
+                if (write_batch->count > 0 &&
+                    (write_batch->rail_id != rail_id ||
+                     write_batch->count == write_batch->writes.size())) {
+                    status = flushWriteBatch(*write_batch, posted);
+                    submitted_count_out = posted;
+                    if (status != NIXL_SUCCESS) {
+                        rails_[rail_id]->releaseRequest(req);
+                        return status;
+                    }
+                }
+                write_batch->rail_id = rail_id;
+                write_batch->writes[write_batch->count++] = {nixlLibfabricPostRequest::WRITE,
+                                                             req->local_addr,
+                                                             req->chunk_size,
+                                                             fi_mr_desc(req->local_mr),
+                                                             imm_data,
+                                                             dest_addrs.at(rail_id)[remote_ep_id],
+                                                             req->remote_addr,
+                                                             req->remote_key,
+                                                             req,
+                                                             fi_flags,
+                                                             device_id,
+                                                             is_cuda_vram};
+                if (!apply_fi_more) {
+                    status = flushWriteBatch(*write_batch, posted);
+                    submitted_count_out += posted;
+                }
+                return status;
+            }
             status = rails_[rail_id]->postWrite(req->local_addr,
                                                 req->chunk_size,
                                                 fi_mr_desc(req->local_mr),
@@ -608,6 +648,33 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
     NIXL_DEBUG << "Successfully submitted requests for " << transfer_size << " bytes";
 
     return NIXL_SUCCESS;
+}
+
+nixl_status_t
+nixlLibfabricRailManager::flushWriteBatch(nixlLibfabricWriteBatch &batch, size_t &posted_out) {
+    posted_out = 0;
+    if (batch.count == 0) {
+        return NIXL_SUCCESS;
+    }
+    const nixl_status_t status =
+        rails_[batch.rail_id]->postWriteBatch(batch.writes.data(), batch.count, posted_out);
+    if (status != NIXL_SUCCESS) {
+        NIXL_ERROR << "Batched write failed on rail " << batch.rail_id << " after " << posted_out
+                   << "/" << batch.count << " posts; releasing the rest";
+        for (size_t i = posted_out; i < batch.count; ++i) {
+            rails_[batch.rail_id]->releaseRequest(batch.writes[i].req);
+        }
+    }
+    batch.count = 0;
+    return status;
+}
+
+void
+nixlLibfabricRailManager::discardWriteBatch(nixlLibfabricWriteBatch &batch) {
+    for (size_t i = 0; i < batch.count; ++i) {
+        rails_[batch.rail_id]->releaseRequest(batch.writes[i].req);
+    }
+    batch.count = 0;
 }
 
 void
@@ -1145,15 +1212,22 @@ nixlLibfabricRailManager::postControlMessage(
 
 nixl_status_t
 nixlLibfabricRailManager::progressActiveRails(ProgressCudaDevice cuda_device) {
-    std::unordered_set<size_t> rails_to_process;
+    // Reused by every call on this thread, so progress stops allocating once the list has grown
+    // to the rail count. One per thread, because the progress thread and application threads
+    // can progress at the same time. Reuse is safe only because nothing a rail's progress runs
+    // calls back into this function, which would refill the list while it is iterated.
+    static thread_local std::vector<size_t> rails_to_process;
+    rails_to_process.clear();
 
     // Copy active rails under lock to avoid iterator invalidation
     {
         std::lock_guard<std::mutex> lock(active_rails_mutex_);
-        // Always progress rail 0 for notifications (SEND/RECV)
-        rails_to_process.insert(0);
+        // Always progress rail 0 for notifications (SEND/RECV), once
+        rails_to_process.push_back(0);
         for (const auto &[rail_id, refcount] : active_rails_) {
-            rails_to_process.insert(rail_id);
+            if (rail_id != 0) {
+                rails_to_process.push_back(rail_id);
+            }
         }
     }
 
@@ -1879,7 +1953,9 @@ nixlLibfabricNumaRailSelectionPolicy::buildNumaDataRails(const nixlLibfabricTopo
                            << " at NUMA node " << numa_node_id << " is zero (internal error)";
                 return false;
             }
-            switch_rail_data.max_rails_ = switch_data.switch_link_speed_ / avg_nic_link_speed;
+            // a switch carries no more rails than it holds, though its link may fit more
+            switch_rail_data.max_rails_ = std::min(
+                switch_data.switch_link_speed_ / avg_nic_link_speed, switch_data.rail_ids_.size());
             switch_rail_data.rail_ids_.insert(switch_rail_data.rail_ids_.end(),
                                               switch_data.rail_ids_.begin(),
                                               switch_data.rail_ids_.end());

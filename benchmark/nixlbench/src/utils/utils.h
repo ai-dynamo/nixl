@@ -106,6 +106,7 @@
 #define XFERBENCH_BACKEND_HF3FS "HF3FS"
 #define XFERBENCH_BACKEND_OBJ "OBJ"
 #define XFERBENCH_BACKEND_REDIS "REDIS"
+#define XFERBENCH_BACKEND_WQS "WQS"
 #define XFERBENCH_BACKEND_GUSLI "GUSLI"
 #define XFERBENCH_BACKEND_UCCL "UCCL"
 #define XFERBENCH_BACKEND_AZURE_BLOB "AZURE_BLOB"
@@ -171,6 +172,12 @@
     (XFERBENCH_SCHEME_MANY_TO_ONE == xferBenchConfig::scheme && \
      XFERBENCH_MODE_MG == xferBenchConfig::mode)
 
+struct xferBenchIterationPlan {
+    int warmup_iter;
+    int num_iter;
+    int descriptor_depth;
+};
+
 class xferBenchConfig {
 public:
     static std::string runtime_type;
@@ -190,6 +197,7 @@ public:
     static size_t max_block_size;
     static size_t start_batch_size;
     static size_t max_batch_size;
+    static int batch_repeat;
     static int num_iter;
     static int large_blk_iter_ftr;
     static int warmup_iter;
@@ -198,8 +206,10 @@ public:
     static size_t progress_threads;
     static std::string device_list;
     static std::string etcd_endpoints;
+    static int etcd_barrier_poll_ms;
     static std::string asio_address; // IPv4
     static uint16_t asio_port;
+    static uint32_t asio_recv_timeout_s; // Seconds
     static std::string randomize_location_mode;
     static uint64_t randomize_location_mode_seed;
     static std::string benchmark_group;
@@ -241,6 +251,12 @@ public:
     static size_t obj_crt_min_limit;
     static bool obj_accelerated_enable;
     static std::string obj_accelerated_type;
+    static std::string wqs_unix_path;
+    static uint64_t wqs_staging_pool_bytes;
+    static uint64_t wqs_max_inflight;
+    static uint64_t wqs_max_batch_entries;
+    static uint64_t wqs_payload_bytes;
+    static std::string wqs_key_prefix;
     static std::string azure_blob_account_url;
     static std::string azure_blob_container_name;
     static std::string azure_blob_connection_string;
@@ -271,6 +287,7 @@ public:
     static int device_channel_num;
     static std::string device_mode;
     static uint32_t device_proxy_threads;
+    static bool device_api_mixed;
 
     /* Number of independent groups Device API kernel runs with. */
     static int
@@ -283,6 +300,9 @@ public:
     static int doca_memos_num_tasks;
     static std::string doca_memos_nguid;
 
+    /* Per-worker iterations and descriptor slots needed by either execution phase. */
+    static xferBenchIterationPlan
+    iterationPlan(size_t block_size);
     // Cached set of memory segment types reported by the selected backend.
     // Populated pre-instantiation in loadParams via getPluginParams, then refreshed
     // post-instantiation by the worker via getBackendParams (so LIBFABRIC's runtime-added
