@@ -671,10 +671,8 @@ adaptive_dispatch_impl(
                 const auto total = do_psum(rank_count, psum_num_recv_tokens_per_scaleup_rank, num_scaleup_ranks, 0);
                 if (lane_idx == 0)
                     psum_num_recv_tokens_per_scaleup_rank[kNumMaxScaleupRanks] = total;
-                if constexpr (kNumMaxScaleoutRanks == 1 and not kZeroCopy) {
-                    for (int i = num_scaleup_ranks + lane_idx; i < kNumMaxScaleupRanks; i += 32)
-                        psum_num_recv_tokens_per_scaleup_rank[i] = 0;
-                }
+                for (int i = num_scaleup_ranks + lane_idx; i < kNumMaxScaleupRanks; i += 32)
+                    psum_num_recv_tokens_per_scaleup_rank[i] = 0;
                 EP_PROFILE_STAMP(ctx.local_base, DispatchCountPrefix);
             } else if (warp_idx == 1) {
                 // Exclusive prefix sum for later expanding

@@ -692,7 +692,7 @@ buffer::dispatch(const torch::Tensor& x,
     auto num_unaligned_recv_tokens_per_expert = torch::empty({num_local_experts}, int_options);
     int* num_unaligned_recv_tokens_per_expert_ptr = num_unaligned_recv_tokens_per_expert.data_ptr<int>();
 
-    // Combine's per-rank prefix sums; the total occupies the fixed last slot.
+    // Dispatch fills the prefix, zero padding, and the total in the fixed last slot.
     auto psum_num_recv_tokens_per_scaleup_rank = torch::empty({max_num_scaleup_ranks + 1}, int_options);
 
     // Decide number of channels by shared memory consumption
@@ -759,12 +759,6 @@ buffer::dispatch(const torch::Tensor& x,
                     tensor->value().record_stream(comm_stream);
         }
     });
-    // The direct-only kernel without a zero-copy slot initializes every prefix entry.
-    if (max_num_scaleout_ranks != 1 or use_zero_copy_slot) {
-        CUDA_RUNTIME_CHECK(cudaMemsetAsync(psum_num_recv_tokens_per_scaleup_rank.data_ptr(), 0,
-                                           psum_num_recv_tokens_per_scaleup_rank.nbytes(), comm_stream));
-    }
-
     // Do dispatch into the buffers (with SM limitation)
     launch_dispatch(x.data_ptr(), sf_ptr,
                     topk_idx.data_ptr<topk_idx_t>(), topk_weights_ptr,
