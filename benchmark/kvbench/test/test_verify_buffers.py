@@ -119,3 +119,58 @@ def test_verify_rejects_a_missing_buffer():
     matrix = [[0, 0], [4096, 0]]
     with pytest.raises(RuntimeError, match="verification failed"):
         _perftest(0)._verify_tp(_pattern(matrix), [None, None])
+
+
+@pytest.mark.parametrize("rank", [0, 1, 255, 256])
+def test_recv_unwritten_byte_differs_from_the_sender_byte(rank):
+    assert ctp.recv_unwritten_byte(rank) != ctp.rank_fill_byte(rank)
+
+
+def test_get_bufs_marks_recv_chunks_unwritten():
+    # Rank 1 receives from ranks 0 and 2; each chunk starts with a byte that
+    # is not its sender's, including rank 0 whose fill byte is 0.
+    matrix = [[0, 4096, 0], [0, 0, 0], [0, 8192, 0]]
+    perftest = _perftest(1)
+    perftest.world_size = 3
+    perftest.send_buf = ctp.NixlBuffer(0, mem_type="cpu", nixl_agent=_FakeAgent())
+    perftest.recv_buf = ctp.NixlBuffer(
+        ctp.NixlBuffer.aligned_total_size([4096, 0, 8192]),
+        mem_type="cpu",
+        nixl_agent=_FakeAgent(),
+    )
+    _, recv_bufs = perftest._get_bufs(_pattern(matrix))
+    for src in (0, 2):
+        assert torch.all(
+            recv_bufs[src].view(torch.uint8) == ctp.recv_unwritten_byte(src)
+        )
+
+
+def test_verify_rejects_a_chunk_rank_0_never_wrote():
+    # Before receive chunks were marked, rank 0's untouched (zeroed) chunk
+    # matched its fill byte 0 and passed.
+    matrix = [[0, 4096], [0, 0]]
+    perftest = _perftest(1)
+    perftest.world_size = 2
+    perftest.send_buf = ctp.NixlBuffer(0, mem_type="cpu", nixl_agent=_FakeAgent())
+    perftest.recv_buf = ctp.NixlBuffer(4096, mem_type="cpu", nixl_agent=_FakeAgent())
+    pattern = _pattern(matrix)
+    _, recv_bufs = perftest._get_bufs(pattern)
+    with pytest.raises(AssertionError, match="not all 0"):
+        perftest._verify_tp(pattern, recv_bufs)
+
+
+def test_reused_storage_file_read_region_is_prefilled_again(tmp_path):
+    from test.storage_backend import FilesystemBackend
+
+    backend = FilesystemBackend.__new__(FilesystemBackend)
+    path = tmp_path / "rank_1.bin"
+    # First run: 4 KiB read region, 4 KiB write region, then rank 1 stores
+    # rank 7's data in its write region.
+    backend._ensure_file(path, 8192, 4096, 1)
+    with open(path, "r+b") as f:
+        f.seek(4096)
+        f.write(bytes([7]) * 4096)
+    # Second run, same total size, larger read region: reads must not see
+    # rank 7's bytes.
+    backend._ensure_file(path, 8192, 8192, 1)
+    assert path.read_bytes() == bytes([1]) * 8192

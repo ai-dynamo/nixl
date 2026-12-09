@@ -63,6 +63,27 @@ def rank_fill_byte(rank: int) -> int:
     return rank % 256
 
 
+def recv_unwritten_byte(src_rank: int) -> int:
+    """Byte a receive chunk holds before src_rank's data lands in it.
+
+    It differs from rank_fill_byte(src_rank), so a chunk the transfer never
+    wrote fails --verify-buffers instead of passing (rank 0's fill byte is 0,
+    the same as a fresh zeroed buffer).
+    """
+    return (rank_fill_byte(src_rank) + 1) % 256
+
+
+def fill_tensor_bytes(tensor: "torch.Tensor", value: int) -> None:
+    """Set every byte of tensor to value (0 to 255), whatever its dtype.
+
+    fill_ is async on the current CUDA stream and NIXL reads the pointer
+    without ordering against it, so a CUDA fill is finished before returning.
+    """
+    tensor.view(torch.uint8).fill_(value)
+    if tensor.is_cuda:
+        torch.cuda.synchronize(tensor.device)
+
+
 def allocate_aligned_buffer(
     size: int,
     device: torch.device,
@@ -296,11 +317,7 @@ class NixlBuffer:
 
     def fill_bytes(self, value: int) -> None:
         """Set every byte of the buffer to value (0 to 255), whatever its dtype."""
-        self.buf.view(torch.uint8).fill_(value)
-        if self.buf.is_cuda:
-            # fill_ is async on the current stream; NIXL reads the pointer
-            # without ordering against it, so finish the fill first.
-            torch.cuda.synchronize(self.buf.device)
+        fill_tensor_bytes(self.buf, value)
 
     def destroy(self):
         # Deregister from additional backends first
@@ -508,6 +525,7 @@ class CTPerftest:
                 # Align offset before getting chunk
                 recv_offset = NixlBuffer.align_up(recv_offset)
                 recv_buf = self.recv_buf.get_chunk(recv_size, recv_offset)
+                fill_tensor_bytes(recv_buf, recv_unwritten_byte(other_rank))
                 recv_offset += recv_size
 
             send_bufs[other_rank] = send_buf
