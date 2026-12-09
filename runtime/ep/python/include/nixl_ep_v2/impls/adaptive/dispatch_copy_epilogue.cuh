@@ -74,7 +74,6 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
     cudaGridDependencySynchronize();
     EP_PROFILE_STAMP(workspace, DispatchCopyReady);
     if (zero_copy_enabled != nullptr and *zero_copy_enabled) {
-        EP_PROFILE_STAMP(workspace, DispatchCopySubmitted);
         return;
     }
 

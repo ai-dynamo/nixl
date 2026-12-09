@@ -42,6 +42,7 @@ class ZeroCopyCase(Case):
 
 def dispatch_checked(case, phase_idx, phase, *, do_cpu_sync=True, zero_copy_slot=0):
     indices, weights = case.routing(phase_idx, case.buffer.world_rank, phase)
+    case.buffer.read_profile()
     result = case.buffer.dispatch(
         case.payload(case.payload_indices(case.buffer.world_rank)),
         indices,
@@ -49,7 +50,16 @@ def dispatch_checked(case, phase_idx, phase, *, do_cpu_sync=True, zero_copy_slot
         zero_copy_slot=zero_copy_slot,
         **case.dispatch_kwargs(do_cpu_sync=do_cpu_sync),
     )
-    torch.cuda.synchronize()
+    profile = case.buffer.read_profile()
+    assert profile["dispatch.copy_ready"].any(), "dispatch copy epilogue did not run"
+    domains = {rank_coordinates(case.buffer, rank)[0] for rank in phase}
+    expect_zero_copy = len(domains) == 1 and all(
+        case.num_tokens_of(rank) > 1024 for rank in phase
+    )
+    used_zero_copy = not profile["dispatch.copy_submitted"].any().item()
+    assert used_zero_copy == expect_zero_copy, (
+        f"expected zero-copy={expect_zero_copy}, got {used_zero_copy}"
+    )
     expected = case.expected_receive(
         phase, lambda src: case.routing(phase_idx, src, phase)
     )
@@ -241,6 +251,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     args.num_tokens = 4096 if args.dtype == "bf16" else 2048
     args.hidden = 256 if args.dtype == "bf16" else 4096
+    os.environ["NIXL_EP_ADAPTIVE_PROFILE"] = "1"
     torch.multiprocessing.spawn(
         worker, args=(args.num_processes, args), nprocs=args.num_processes
     )
