@@ -239,7 +239,7 @@ else
     else
         ARCH_SUFFIX=$(if [ "${ARCH}" = "aarch64" ]; then echo "arm64"; else echo "amd64"; fi)
         MELLANOX_OS="$(. /etc/lsb-release; echo ${DISTRIB_ID}${DISTRIB_RELEASE} | tr A-Z a-z | tr -d .)"
-        wget --tries=3 --waitretry=5 --no-verbose https://www.mellanox.com/downloads/DOCA/DOCA_v3.5.0/host/doca-host_3.5.0-082000-26.07-${MELLANOX_OS}_${ARCH_SUFFIX}.deb -O ${BUILD_TMP}/doca-host.deb
+        wget --tries=3 --waitretry=5 --no-verbose https://www.mellanox.com/downloads/DOCA/DOCA_v3.6.1/host/doca-host_3.6.1-016000-26.10-${MELLANOX_OS}_${ARCH_SUFFIX}.deb -O ${BUILD_TMP}/doca-host.deb
         $SUDO dpkg -i ${BUILD_TMP}/doca-host.deb
         $SUDO apt-get update
         $SUDO apt-get upgrade -y
@@ -488,7 +488,7 @@ if [ -n "$DOCA_KV_ENV" ]; then
     # SDK package moves to it, so no 3.5 library is left to link against 3.6's doca-common.
     DOCA_OS=$(. /etc/os-release && echo "${ID}${VERSION_ID}")
     DOCA_REPO_ARCH=$([ "$ARCH" = "aarch64" ] && echo arm64-sbsa || echo x86_64)
-    DOCA_REPO="https://artifactory.nvidia.com/artifactory/sw-ete-infra-mlnx-repo-remote/doca/3.6.0/${DOCA_OS}/${DOCA_REPO_ARCH}"
+    DOCA_REPO="https://artifactory.nvidia.com/artifactory/sw-ete-infra-mlnx-repo-remote/doca/3.6.1/${DOCA_OS}/${DOCA_REPO_ARCH}"
     curl -fsSL --retry 3 "${DOCA_REPO}/doca_keyring.gpg" | $SUDO tee /usr/share/keyrings/doca-3.6.gpg >/dev/null
     echo "deb [signed-by=/usr/share/keyrings/doca-3.6.gpg] ${DOCA_REPO} ./" | $SUDO tee /etc/apt/sources.list.d/doca-3.6.list
     $SUDO apt-get -qq update
