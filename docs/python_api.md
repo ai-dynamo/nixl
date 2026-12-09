@@ -101,7 +101,7 @@ In C++, `nixlAgent::getBackendCapabilities()` returns the same information as a 
 - Raw tuples differ by purpose: registration uses `[(addr, len, dev_id, meta), ...]`, transfer uses
   `[(addr, len, dev_id), ...]`, both with `mem_type` (for example `"DRAM"`). A single tuple, or a list
   without `mem_type`, makes `get_reg_descs()` and `get_xfer_descs()` return `None`, and
-  `register_memory()` raise. For `FILE`, `OBJ` and `BLK` fields, see
+  `register_memory()` raise. For `FILE`, `OBJ` and `BLOCK` fields, see
   [Descriptor List Abstraction](BackendGuide.md#descriptor-list-abstraction).
 - `prep_xfer_dlist("", ...)` (or `"NIXL_INIT_AGENT"`) prepares the local side.
 
