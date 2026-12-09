@@ -86,7 +86,6 @@ public:
             s.completed = false;
             s.ret = 0;
         }
-        mapped_regions_.clear();
         bounce_bufs_.clear();
     }
 
@@ -101,7 +100,6 @@ public:
     std::set<blkioq *> unique_queues_;
     std::vector<nixlBlkioIoSlot> io_slots_;
 
-    std::vector<std::pair<blkio *, blkio_mem_region>> mapped_regions_;
     std::vector<nixlBlkioBounce> bounce_bufs_;
 };
 

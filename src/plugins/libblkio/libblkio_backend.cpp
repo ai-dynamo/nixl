@@ -502,8 +502,9 @@ nixlLibblkioEngine::postXfer(const nixl_xfer_op_t &operation,
         void *io_buf = reinterpret_cast<void *>(local_desc.addr);
         size_t io_len = local_desc.len;
 
-        if (needs_mem_region_fd_) {
-            // Allocate fd-backed bounce buffer for vhost-user / vDPA
+        if (needs_mem_regions_) {
+            // vhost-user / vDPA: I/O must target a registered memory region, so use a
+            // pooled bounce buffer from blkio_alloc_mem_region() (fd-backed if required).
             nixlBlkioBounce bounce;
             bounce.handle = bh;
             bounce.user_addr = io_buf;
@@ -557,23 +558,6 @@ nixlLibblkioEngine::postXfer(const nixl_xfer_op_t &operation,
 
             io_buf = bounce.region.addr;
             req->bounce_bufs_.push_back(bounce);
-
-        } else if (needs_mem_regions_) {
-            // Map user buffer directly (driver needs regions but not fd-backed)
-            blkio_mem_region region = {};
-            region.addr = io_buf;
-            region.len = io_len;
-            region.fd = -1;
-
-            int ret = blkio_map_mem_region(bh, &region);
-            if (ret < 0) {
-                NIXL_ERROR << absl::StrFormat("libblkio: blkio_map_mem_region failed: %s",
-                                              strerror(-ret));
-                cleanupReqResources(req);
-                return NIXL_ERR_BACKEND;
-            }
-
-            req->mapped_regions_.push_back({bh, region});
         }
         // io_uring: no memory region mapping needed
 
@@ -770,6 +754,11 @@ nixlLibblkioEngine::drainReqCompletions(nixlLibblkioBackendReqH *req) const {
             struct timespec poll_timeout = {0, 10 * 1000 * 1000};
             struct blkio_completion comps[COMPLETION_BATCH_SIZE];
             int n = blkioq_do_io(q, comps, 1, COMPLETION_BATCH_SIZE, &poll_timeout);
+            if (n == -ETIME) {
+                // No completion within this poll window; the I/O is still in flight.
+                // Keep waiting until the drain deadline.
+                continue;
+            }
             if (n < 0) {
                 NIXL_ERROR << absl::StrFormat(
                     "libblkio: drainReqCompletions: blkioq_do_io failed: %s", strerror(-n));
@@ -806,11 +795,6 @@ nixlLibblkioEngine::drainReqCompletions(nixlLibblkioBackendReqH *req) const {
 
 void
 nixlLibblkioEngine::cleanupReqResources(nixlLibblkioBackendReqH *req) const {
-    for (auto &[h, r] : req->mapped_regions_) {
-        blkio_unmap_mem_region(h, &r);
-    }
-    req->mapped_regions_.clear();
-
     // Return bounce buffers to pool for reuse instead of freeing
     for (auto &bounce : req->bounce_bufs_) {
         bounce_pool_.push_back({bounce.handle, bounce.region, bounce.alloc_size});
