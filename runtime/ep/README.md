@@ -128,7 +128,7 @@ The directional calls support the same stream and event controls as regular EP.
 Use `previous_event_before_epilogue` on receive calls. FFNs can accumulate
 per-expert counts and zero expanded padding through `dispatch_recv`.
 
-Keep one exchange outstanding per buffer.
+Keep one exchange outstanding per buffer in both direct and hybrid modes.
 Submit the current exchange's combine before the next dispatch on each rank.
 Reversing this order can stall the communication stream until timeout.
 
@@ -141,6 +141,19 @@ Set the same `afd_dispatch_format` on every endpoint. Supported values are
 int32), `fp8_unscaled`, and `nvfp4` (packed e2m1 codes with e4m3 block-16 scales).
 The default is `fp8` with `use_fp8_dispatch=True` and `bf16` otherwise. The
 activation format does not change the BF16 reply payload.
+
+### Hybrid Attention–FFN exchange
+
+For hybrid AFD, size the buffer for all participating NVLink domains and
+connect and activate the complete role roster. AFD uses the same-position
+RDMA forwarding path from hybrid EP. All ranks use the same token bucket per
+exchange and share the dispatch format. The four directional calls use the same
+API as direct AFD.
+
+Both hybrid roles reserve space for forwarding over RDMA and NVLink. FFNs also
+reserve the dispatch token inbox. Attention ranks reserve dispatch send staging
+and the final combine inbox. Each role reuses its registration between dispatch
+and combine and sizes it for the larger phase.
 
 ## Topology and graph replay
 

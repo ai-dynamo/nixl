@@ -387,8 +387,6 @@ class ElasticBuffer:
         if afd_dispatch_format is not None and self.role is None:
             raise ValueError("afd_dispatch_format requires an AFD role")
         if self.role is not None:
-            if max_num_scaleout_ranks != 1:
-                raise ValueError("AFD requires a single-domain ordinary-copy buffer")
             if hidden <= 0 or hidden % 256:
                 raise ValueError("AFD requires hidden divisible by 256")
             if afd_dispatch_format is None:
@@ -540,8 +538,6 @@ class ElasticBuffer:
             size: the total buffer size in bytes (2 MB-aligned, excluding workspace).
         """
         _validate_buffer_size_options(num_topk, num_zero_copy_slots)
-        if role is not None and max_num_scaleout_ranks != 1:
-            raise ValueError("AFD sizing requires a single domain")
         return _C.calculate_elastic_buffer_size(
             max_num_scaleout_ranks,
             max_num_scaleup_ranks,

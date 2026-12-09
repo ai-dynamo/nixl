@@ -404,7 +404,7 @@ adaptive_combine_impl(nv_bfloat16* x,
         #pragma unroll
         for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
             const int peer = j * 32 + lane_idx;
-            stored_ll_idx[j] = topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, peer) ?
+            stored_ll_idx[j] = kDirection != kRecv and topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, peer) ?
                 -__ldg(channel_list + (num_tokens_in_linked_list - 1) * num_scaleup_ranks + peer) - 2 : -1;
         }
         while (true) {
