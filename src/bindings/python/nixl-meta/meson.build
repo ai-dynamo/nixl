@@ -23,16 +23,27 @@ if get_option('build_nixl_ep')
   packages += '"nixl_ep"'
 endif
 
+backend = get_option('release_wheel') ? 'nixl-cu13' : cuda_wheel_dir.replace('_', '-')
+wheel_deps = ['"' + backend + '==' + meson.project_version() + '"']
+cute_extra = ''
+if get_option('build_cute')
+  compiler = '"nvidia-cutlass-dsl[cu13]>=4.5.1,<=4.8.1"'
+  if get_option('release_wheel')
+    wheel_deps += [compiler]
+    cute_extra = 'cute = []'  # Keep the existing install spelling.
+  else
+    cute_extra = 'cute = [' + compiler + ']'
+  endif
+endif
+
 pyproject_toml = configure_file(
   input: 'pyproject.toml.in',
   output: 'pyproject.toml',
   configuration: {
     'VERSION': meson.project_version(),
     'PACKAGES': ', '.join(packages),
-    'CUTE_EXTRA': get_option('build_cute') ? 'cute = ["nvidia-cutlass-dsl[cu13]==4.5.1"]' : '',
-    'WHEEL_DEPS': get_option('release_wheel') \
-      ? '"nixl-cu13==' + meson.project_version() + '"' \
-      : '"' + cuda_wheel_dir.replace('_', '-') + '==' + meson.project_version() + '"',
+    'CUTE_EXTRA': cute_extra,
+    'WHEEL_DEPS': ', '.join(wheel_deps),
   }
 )
 

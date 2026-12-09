@@ -1,7 +1,8 @@
 # nixl
 
-This is a *meta package*. The PyPI distribution installs the CUDA backend
-package. Source builds install the backend they were built for unless built
+This is a *meta package*. The standard CUDA 13 release installs the CUDA backend
+and the CuTe DSL compiler for `nixl.cute`.
+Source builds install the backend they were built for unless built
 with `-Drelease_wheel=true`.
 
 ```bash

@@ -12,15 +12,13 @@ Ordinary `import nixl` does not import CuTe.
 
 ## Install and run
 
-Use a NIXL wheel built with `-Dbuild_cute=true`, then install its optional
-dependencies with `pip install 'nixl[cute]'`. Import the operations explicitly:
+`pip install nixl` installs the standard CUDA 13 wheels and a compatible
+CuTe DSL compiler (4.5.1 through 4.8.1). The existing `nixl[cute]` spelling
+also works. Import the device operations in Python.
 
 ```python
 from nixl import cute as device
 ```
-
-Only CuTe-enabled builds include `nixl.cute` and the `[cute]` extra. The extra
-installs the tested CuTe DSL 4.5.1 with CUDA 13 support.
 
 The wheel example uses [upstream PyTorch](https://pytorch.org/get-started/previous-versions/)
 2.11 (CUDA 13). Keep UCX compatible across the process: NGC 26.06 PyTorch
@@ -30,7 +28,7 @@ preloads UCX 1.21, which conflicts with this UCX 1.23 build.
 
 Requires UCX device support and UCX development headers
 (`--enable-devel-headers`). Use the same NIXL/UCX sources for the host library and
-bitcode. The example uses CUDA 13.3, CuTe DSL 4.5.1, PyTorch and cuda-python.
+bitcode. The example uses CUDA 13.3, PyTorch and cuda-python.
 
 In an activated virtual environment, from the repository root
 (`CUDA_HOME` is the toolkit root). Meson uses the UCX found by pkg-config.
@@ -44,7 +42,7 @@ meson setup build --prefix="$VIRTUAL_ENV" --libdir=lib \
 meson compile -C build
 meson install -C build
 pip install --no-deps build/src/bindings/python/nixl-meta/nixl-*.whl
-pip install 'nvidia-cutlass-dsl[cu13]==4.5.1'
+pip install 'nvidia-cutlass-dsl[cu13]>=4.5.1,<=4.8.1'
 timeout --signal=TERM --kill-after=10s 120s \
   torchrun --standalone --nproc-per-node=2 examples/python/cute/compute_put.py
 ```
