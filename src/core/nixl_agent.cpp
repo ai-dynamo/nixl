@@ -376,7 +376,8 @@ findBackend(const nixlDlistH &local_side,
     }
 
     for (const auto &elm : local_side.descs) {
-        if (remote_side.descs.contains(elm.first)) {
+        if (remote_side.descs.contains(elm.first) &&
+            !elm.first->supportsCapability(nixl_backend_capability_t::TRANSFORM)) {
             return elm.first;
         }
     }
@@ -2111,6 +2112,9 @@ nixlAgentData::selectBackendAndPopulateDescs(const nixl_opt_args_t *extra_params
     // preference list or more exhaustive search.
     while (backends != 0) {
         nixlBackendEngine *backend = backendIds_.popFirstFrom(backends);
+        if (!requested && backend->supportsCapability(nixl_backend_capability_t::TRANSFORM)) {
+            continue;
+        }
         // If populate fails, it clears the resp before return
         const auto ret1 = localSection_.populate(local_descs, backend, initiator_descs);
         const auto ret2 = remote_section.populate(remote_descs, backend, target_descs);
