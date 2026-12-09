@@ -31,7 +31,7 @@ private:
     const kvtcCpuCodec &codec_;
 };
 
-kvtcCpuCodec::kvtcCpuCodec(const nixl_b_params_t &params) {
+kvtcCpuCodec::kvtcCpuCodec(const nixl_b_params_t &params, size_t layout_layers) {
     const auto config_path = nixl::kvtc::param::required(params, nixl::kvtc::param::configPath);
     const auto rank_id = nixl::kvtc::param::required(params, nixl::kvtc::param::rankId);
     const auto block_size =
@@ -55,6 +55,10 @@ kvtcCpuCodec::kvtcCpuCodec(const nixl_b_params_t &params) {
         block_size,
         [this](size_t rows) { return valueCodec_->compressedSizeInBytes(rows); },
         [this](size_t rows) { return keyCodec_->compressedSizeInBytes(rows); });
+    if (layout_layers != 0 && geometry_.features % layout_layers != 0) {
+        throw std::invalid_argument("KVTC: calibration layer count does not divide CPU features");
+    }
+    geometry_.layers = layout_layers;
 
     workspaceBytes_ = valueCodec_->compressBounceSizeInBytes(block_size);
     if (keyCodec_) {
@@ -63,6 +67,10 @@ kvtcCpuCodec::kvtcCpuCodec(const nixl_b_params_t &params) {
     }
     workspace_.reset(static_cast<std::byte *>(::operator new(
         std::max<size_t>(workspaceBytes_, 1), std::align_val_t{kvtc::cpu::workspaceAlignment})));
+    if (geometry_.layers) {
+        layerRows_.reset(static_cast<std::byte *>(::operator new(
+            geometry_.planeBytes(), std::align_val_t{kvtc::cpu::workspaceAlignment})));
+    }
 }
 
 kvtcCpuCodec::~kvtcCpuCodec() = default;
@@ -109,10 +117,22 @@ kvtcCpuCodec::launch(const std::vector<kvtcChunk> &chunks) const {
                     side.compressedSizeInBytes(segment.rows) != segment.packedBytes) {
                     throw std::runtime_error("KVTC: CPU segment geometry changed");
                 }
+                const uint16_t *plain = nullptr;
+                if (geometry_.layers) {
+                    const auto *anchor = chunk.plain - chunk.layout.anchorOffset;
+                    nixl::kvtc::gatherRows(geometry_,
+                                           anchor,
+                                           chunk.layout.anchorOffset + segment.plainOffset,
+                                           segment.rows,
+                                           layerRows_.get());
+                    plain = reinterpret_cast<const uint16_t *>(layerRows_.get());
+                } else {
+                    plain = reinterpret_cast<const uint16_t *>(
+                        chunk.plain + segment.plainOffset);
+                }
                 side.compressPrepared(
                     execution,
-                    {reinterpret_cast<const uint16_t *>(chunk.plain + segment.plainOffset),
-                     segment.rows * geometry_.features},
+                    {plain, segment.rows * geometry_.features},
                     workspace,
                     {reinterpret_cast<uint8_t *>(chunk.packed + segment.packedOffset),
                      segment.packedBytes},

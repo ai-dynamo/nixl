@@ -46,6 +46,23 @@ namespace test {
         // A base address far from zero so arithmetic on it is exercised realistically.
         constexpr uintptr_t base = 0x7f1200000000ULL;
 
+        // Most tests predate bounded base ranges and exercise other planner properties. Give
+        // those calls the largest whole-block range representable from their test anchor.
+        std::optional<chunkLayout>
+        planChunk(const layoutGeometry &geometry,
+                  uintptr_t addr,
+                  size_t len,
+                  std::optional<uintptr_t> base_addr,
+                  uint32_t batch_seq_offset) {
+            std::optional<size_t> base_len;
+            if (base_addr) {
+                const auto available = std::numeric_limits<uintptr_t>::max() - *base_addr;
+                base_len = available - available % geometry.blockBytes();
+            }
+            return nixl::kvtc::planChunk(
+                geometry, addr, len, base_addr, batch_seq_offset, base_len);
+        }
+
         size_t
         blob(const planeSize &size, size_t rows) {
             return size.fixedBytes + rows * size.rowBytes;
@@ -587,6 +604,19 @@ namespace test {
             EXPECT_FALSE(planChunk(g, base - 48, 96, base, 0).has_value());
         }
 
+        TEST(kvtcLayoutReject, ChunkOutsideTheBaseRange) {
+            const auto g = plainGeometry();
+            EXPECT_TRUE(planChunk(g, base + 768, 768, base, 0, 2 * 768).has_value());
+            EXPECT_FALSE(planChunk(g, base + 2 * 768, 48, base, 0, 2 * 768).has_value());
+            EXPECT_FALSE(planChunk(g, base + 768, 2 * 768, base, 0, 2 * 768).has_value());
+            EXPECT_FALSE(planChunk(g, base, 48, base, 0, 2 * 768 - 1).has_value());
+            EXPECT_FALSE(planChunk(g, base, 768, std::nullopt, 0, 768).has_value());
+            EXPECT_FALSE(planChunk(
+                             g, std::numeric_limits<uintptr_t>::max() - 767, 768,
+                             std::numeric_limits<uintptr_t>::max() - 767, 0, 768)
+                             .has_value());
+        }
+
         TEST(kvtcLayoutReject, ChunkMisalignedToTheBase) {
             const auto g = plainGeometry();
             EXPECT_TRUE(planChunk(g, base + 48, 48, base, 0).has_value());
@@ -667,6 +697,171 @@ namespace test {
             mla.planes = 2;
             EXPECT_FALSE(mla.chunksFit());
         }
+
+        // ---------------------------------------------------------------- layer-major buffers
+
+        // The chunk's offset from its anchor is kept, so a layer-major copy can find the block.
+        TEST(kvtcLayout, ChunkRecordsItsOffsetFromTheAnchor) {
+            const auto g = plainGeometry();
+            const auto at = planChunk(g, base + 5 * g.rowBytes(), 3 * g.rowBytes(), base, 0);
+            ASSERT_TRUE(at.has_value());
+            EXPECT_EQ(at->anchorOffset, 5 * g.rowBytes());
+            const auto whole = planChunk(g, base, g.blockBytes(), std::nullopt, 0);
+            ASSERT_TRUE(whole.has_value());
+            EXPECT_EQ(whole->anchorOffset, 0U);
+        }
+
+        // A layer-major buffer holds per block [plane][layer][token][features / layers]: all
+        // tokens of one layer, then the next. Row r of the token-major view is token r of every
+        // layer.
+        class kvtcLayerMajor : public testing::TestWithParam<size_t> {
+        protected:
+            static constexpr size_t blocks = 3;
+            static constexpr size_t layers = 3; // N = 24: 8 features per layer
+
+            layoutGeometry
+            geometry() const {
+                auto g = GetParam() == 2 ? plainGeometry() : onePlaneGeometry();
+                g.layers = layers;
+                return g;
+            }
+
+            // Token-major model: element (row, feature) of the whole buffer holds its own index.
+            std::vector<uint16_t>
+            tokenMajor() const {
+                const auto g = geometry();
+                std::vector<uint16_t> out(blocks * g.planes * g.blockRows * g.features);
+                for (size_t i = 0; i < out.size(); ++i) {
+                    out[i] = static_cast<uint16_t>(i);
+                }
+                return out;
+            }
+
+            // The same elements placed as [block][plane][layer][token][h], written independently
+            // of the code under test.
+            std::vector<uint16_t>
+            layerMajor(const std::vector<uint16_t> &token_major) const {
+                const auto g = geometry();
+                const size_t h_count = g.features / layers;
+                std::vector<uint16_t> out(token_major.size());
+                size_t i = 0;
+                for (size_t b = 0; b < blocks; ++b) {
+                    for (size_t p = 0; p < g.planes; ++p) {
+                        for (size_t l = 0; l < layers; ++l) {
+                            for (size_t t = 0; t < g.blockRows; ++t) {
+                                for (size_t h = 0; h < h_count; ++h) {
+                                    const size_t row = (b * g.planes + p) * g.blockRows + t;
+                                    out[i++] = token_major[row * g.features + l * h_count + h];
+                                }
+                            }
+                        }
+                    }
+                }
+                return out;
+            }
+
+            // Every run of rows that stays inside one plane of one block, as {first row, rows}.
+            std::vector<std::pair<size_t, size_t>>
+            runs() const {
+                const auto g = geometry();
+                std::vector<std::pair<size_t, size_t>> out;
+                for (size_t plane = 0; plane < blocks * g.planes; ++plane) {
+                    for (size_t first = 0; first < g.blockRows; ++first) {
+                        for (size_t rows = 1; first + rows <= g.blockRows; ++rows) {
+                            out.emplace_back(plane * g.blockRows + first, rows);
+                        }
+                    }
+                }
+                return out;
+            }
+        };
+
+        TEST_P(kvtcLayerMajor, LayerBytesIsOneLayerOfARow) {
+            EXPECT_EQ(geometry().layerBytes(), geometry().rowBytes() / layers);
+        }
+
+        // Layer l of the row at token-major offset `logical` lies at block, plane, layer, token.
+        TEST_P(kvtcLayerMajor, OffsetOfEveryLayerOfEveryRow) {
+            const auto g = geometry();
+            const size_t layer_bytes = g.rowBytes() / layers;
+            for (size_t row = 0; row < blocks * g.planes * g.blockRows; ++row) {
+                const size_t block = row / (g.planes * g.blockRows);
+                const size_t plane = row / g.blockRows % g.planes;
+                const size_t token = row % g.blockRows;
+                for (size_t l = 0; l < layers; ++l) {
+                    SCOPED_TRACE(testing::Message() << "row " << row << " layer " << l);
+                    EXPECT_EQ(layerMajorOffset(g, row * g.rowBytes(), l),
+                              block * g.blockBytes() + plane * g.planeBytes() +
+                                  (l * g.blockRows + token) * layer_bytes);
+                }
+            }
+        }
+
+        // Gathering any run of rows from the layer-major buffer gives the token-major rows.
+        TEST_P(kvtcLayerMajor, GatherGivesTheTokenMajorRows) {
+            const auto g = geometry();
+            const auto rows_model = tokenMajor();
+            const auto buffer = layerMajor(rows_model);
+            for (const auto &[first, rows] : runs()) {
+                SCOPED_TRACE(testing::Message() << "rows " << first << "+" << rows);
+                std::vector<uint16_t> out(rows * g.features, 0xffff);
+                gatherRows(g,
+                           reinterpret_cast<const std::byte *>(buffer.data()),
+                           first * g.rowBytes(),
+                           rows,
+                           reinterpret_cast<std::byte *>(out.data()));
+                EXPECT_TRUE(std::equal(out.begin(),
+                                       out.end(),
+                                       rows_model.begin() + first * g.features));
+            }
+        }
+
+        // Scattering a run writes exactly that run's elements of the layer-major buffer.
+        TEST_P(kvtcLayerMajor, ScatterWritesOnlyItsRows) {
+            const auto g = geometry();
+            const auto rows_model = tokenMajor();
+            const auto full = layerMajor(rows_model);
+            constexpr uint16_t untouched = 0xffff;
+            for (const auto &[first, rows] : runs()) {
+                SCOPED_TRACE(testing::Message() << "rows " << first << "+" << rows);
+                std::vector<uint16_t> buffer(full.size(), untouched);
+                scatterRows(g,
+                            reinterpret_cast<const std::byte *>(rows_model.data() +
+                                                                first * g.features),
+                            first * g.rowBytes(),
+                            rows,
+                            reinterpret_cast<std::byte *>(buffer.data()));
+                // Element i of `full` belongs to the run when its token-major index does.
+                for (size_t i = 0; i < full.size(); ++i) {
+                    const size_t row = full[i] / g.features;
+                    const bool inside = row >= first && row < first + rows;
+                    ASSERT_EQ(buffer[i], inside ? full[i] : untouched) << "element " << i;
+                }
+            }
+        }
+
+        // Scattering every plane of every block rebuilds the layer-major buffer.
+        TEST_P(kvtcLayerMajor, ScatterOfEveryPlaneRebuildsTheBuffer) {
+            const auto g = geometry();
+            const auto rows_model = tokenMajor();
+            std::vector<uint16_t> buffer(rows_model.size(), 0xffff);
+            for (size_t plane = 0; plane < blocks * g.planes; ++plane) {
+                scatterRows(g,
+                            reinterpret_cast<const std::byte *>(rows_model.data() +
+                                                                plane * g.blockRows * g.features),
+                            plane * g.planeBytes(),
+                            g.blockRows,
+                            reinterpret_cast<std::byte *>(buffer.data()));
+            }
+            EXPECT_EQ(buffer, layerMajor(rows_model));
+        }
+
+        INSTANTIATE_TEST_SUITE_P(kvtc,
+                                 kvtcLayerMajor,
+                                 testing::Values(size_t{2}, size_t{1}),
+                                 [](const auto &info) {
+                                     return info.param == 2 ? "TwoPlanes" : "ValueOnly";
+                                 });
 
     } // namespace
 } // namespace test

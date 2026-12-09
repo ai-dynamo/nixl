@@ -17,7 +17,7 @@
 
 class kvtcCpuCodec final : public kvtcCodec {
 public:
-    explicit kvtcCpuCodec(const nixl_b_params_t &params);
+    explicit kvtcCpuCodec(const nixl_b_params_t &params, size_t layout_layers);
     ~kvtcCpuCodec() override;
 
     nixl_mem_t
@@ -63,6 +63,7 @@ private:
     std::unique_ptr<kvtc::cpu::Codec> keyCodec_;
     std::unique_ptr<kvtc::cpu::Codec> valueCodec_;
     std::unique_ptr<std::byte, workspaceDeleter> workspace_;
+    std::unique_ptr<std::byte, workspaceDeleter> layerRows_;
     mutable std::map<std::pair<bool, size_t>, kvtc::cpu::ExecutionPlan> plans_;
     mutable std::mutex workspaceMutex_;
 };

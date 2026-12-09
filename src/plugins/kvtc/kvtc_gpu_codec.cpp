@@ -24,6 +24,7 @@
 #include <utility>
 
 #include "common/backend.h"
+#include "kvtc_permute.h"
 #include "nixl_log.h"
 
 namespace {
@@ -31,6 +32,50 @@ namespace {
 constexpr size_t elem_bytes = sizeof(uint16_t); // BF16
 // The operations runtime never presents a codec payload larger than one slot.
 constexpr size_t operations_payload_bytes = 32 * 1024 * 1024;
+
+size_t
+queryLayoutLayers(const kvtc_config_t *key, const kvtc_config_t *value) {
+    kvtc_input_layout_v1_t value_layout{};
+    if (!kvtc_get_input_layout_v1(value, &value_layout)) {
+        throw std::invalid_argument(
+            "KVTC: layer_major requires input_layout.json in the calibration archive");
+    }
+    if (value_layout.num_layers == 0 || !value_layout.layer_ids ||
+        value_layout.full_tokens_per_codec_row != 1) {
+        throw std::invalid_argument(
+            "KVTC: layer_major requires nonzero layers and one full token per codec row");
+    }
+    if (!key) {
+        if (value_layout.kind != KVTC_INPUT_MLA_LATENT) {
+            throw std::invalid_argument(
+                "KVTC: a value-only layer_major calibration must describe MLA latent input");
+        }
+        return value_layout.num_layers;
+    }
+
+    kvtc_input_layout_v1_t key_layout{};
+    if (!kvtc_get_input_layout_v1(key, &key_layout)) {
+        throw std::invalid_argument(
+            "KVTC: layer_major requires key input_layout.json in the calibration archive");
+    }
+    const bool matching_layers = key_layout.layer_ids &&
+        key_layout.num_layers == value_layout.num_layers &&
+        key_layout.layer_id_space == value_layout.layer_id_space &&
+        key_layout.calibration_pp_rank == value_layout.calibration_pp_rank &&
+        key_layout.calibration_tp_rank == value_layout.calibration_tp_rank &&
+        std::equal(key_layout.layer_ids,
+                   key_layout.layer_ids + key_layout.num_layers,
+                   value_layout.layer_ids);
+    if (key_layout.kind != KVTC_INPUT_MHA_KEY ||
+        value_layout.kind != KVTC_INPUT_MHA_VALUE ||
+        key_layout.full_tokens_per_codec_row != 1 || !matching_layers ||
+        key_layout.num_kv_heads != value_layout.num_kv_heads ||
+        key_layout.head_dim != value_layout.head_dim) {
+        throw std::invalid_argument(
+            "KVTC: key and value layer_major calibration layouts are incompatible");
+    }
+    return value_layout.num_layers;
+}
 
 void
 throwIfCuda(cudaError_t status, const char *what) {
@@ -158,6 +203,13 @@ kvtcGpuCodec::kvtcGpuCodec(const nixl_b_params_t &params, decompressionMemory me
         block_size,
         [this](size_t rows) { return kvtc_compressed_size_in_bytes(valueConfig_.get(), rows); },
         [this](size_t rows) { return kvtc_compressed_size_in_bytes(keyConfig_.get(), rows); });
+    if (nixl::kvtc::param::layerMajorLayout(params)) {
+        geometry_.layers = queryLayoutLayers(keyConfig_.get(), valueConfig_.get());
+        if (geometry_.features % geometry_.layers != 0) {
+            throw std::invalid_argument(
+                "KVTC: calibration layer count does not divide codec features");
+        }
+    }
 
     if (memory == decompressionMemory::DRAM) {
         packedBounceBytes_ = geometry_.compressedBytesBound(operations_payload_bytes);
@@ -204,6 +256,11 @@ kvtcGpuCodec::kvtcGpuCodec(const nixl_b_params_t &params, decompressionMemory me
     void *workspace = nullptr;
     throwIfCuda(cudaMalloc(&workspace, workspace_bytes), "workspace allocation");
     workspace_.reset(workspace);
+    if (geometry_.layers) {
+        void *rows = nullptr; // a segment never leaves its plane
+        throwIfCuda(cudaMalloc(&rows, geometry_.planeBytes()), "layer-major rows allocation");
+        layerRows_.reset(rows);
+    }
 }
 
 kvtcGpuCodec::~kvtcGpuCodec() {
@@ -226,6 +283,7 @@ kvtcGpuCodec::pluginParams() {
             {nixl::kvtc::param::cudaDevice, "0"},
             {nixl::kvtc::param::blockSize, "256"},
             {nixl::kvtc::param::cudaStream, ""},
+            {nixl::kvtc::param::kvLayout, nixl::kvtc::param::layerMajor},
             {nixl::kvtc::param::alignment, std::to_string(elem_bytes)},
             {nixl::kvtc::param::granularity, ""}};
 }
@@ -273,9 +331,8 @@ int
 kvtcGpuCodec::decodeSegment(bool compress,
                             const nixl::kvtc::segment &segment,
                             const std::byte *packed_base,
-                            std::byte *plain_base) const {
+                            std::byte *plain) const {
     const auto *config = segment.key ? keyConfig_.get() : valueConfig_.get();
-    auto *plain = plain_base + segment.plainOffset;
     const auto *packed = packed_base + segment.packedOffset;
     if (compress) {
         return kvtc_compress(config,
@@ -297,10 +354,39 @@ kvtcGpuCodec::decodeSegment(bool compress,
                            cublas_.get());
 }
 
+// Layer-major chunk: gathers/scatters all layers with one kernel launch.
+cudaError_t
+kvtcGpuCodec::copyLayers(bool gather,
+                         const kvtcChunk &chunk,
+                         const nixl::kvtc::segment &segment,
+                         std::byte *rows) const {
+    auto *anchor = chunk.plain - chunk.layout.anchorOffset;
+    const size_t logical = chunk.layout.anchorOffset + segment.plainOffset;
+    auto *physical = anchor + nixl::kvtc::layerMajorOffset(geometry_, logical, 0);
+    return nixl::kvtc::permuteLayerRows(gather,
+                                        physical,
+                                        rows,
+                                        segment.rows,
+                                        geometry_.blockRows,
+                                        geometry_.layers,
+                                        geometry_.features / geometry_.layers,
+                                        stream_);
+}
+
 int
 kvtcGpuCodec::enqueue(bool compress, const kvtcChunk &chunk) const {
+    auto *rows = static_cast<std::byte *>(layerRows_.get());
     for (const auto &segment : chunk.layout.segments) {
-        const int rc = decodeSegment(compress, segment, chunk.packed, chunk.plain);
+        int rc = 0;
+        if (!geometry_.layers) {
+            rc = decodeSegment(compress, segment, chunk.packed, chunk.plain + segment.plainOffset);
+        } else if (compress) {
+            rc = copyLayers(true, chunk, segment, rows);
+            rc = rc ? rc : decodeSegment(true, segment, chunk.packed, rows);
+        } else {
+            rc = decodeSegment(false, segment, chunk.packed, rows);
+            rc = rc ? rc : copyLayers(false, chunk, segment, rows);
+        }
         if (rc != 0) {
             return rc;
         }
@@ -343,7 +429,8 @@ kvtcGpuCodec::enqueueHostDecompress(const kvtcChunk &chunk) const {
         if (status != cudaSuccess) {
             break;
         }
-        const int rc = decodeSegment(false, segment, packed_stage, plain_stage);
+        const int rc =
+            decodeSegment(false, segment, packed_stage, plain_stage + segment.plainOffset);
         if (rc != 0) {
             return rc;
         }
@@ -352,11 +439,34 @@ kvtcGpuCodec::enqueueHostDecompress(const kvtcChunk &chunk) const {
             status = cudaStreamWaitEvent(d2hStream_.get(), slot.computeDone, 0);
         }
         if (status == cudaSuccess) {
-            status = cudaMemcpyAsync(chunk.plain + segment.plainOffset,
-                                     plain_stage + segment.plainOffset,
-                                     segment.rows * geometry_.rowBytes(),
-                                     cudaMemcpyDeviceToHost,
-                                     d2hStream_.get());
+            if (!geometry_.layers) {
+                status = cudaMemcpyAsync(chunk.plain + segment.plainOffset,
+                                         plain_stage + segment.plainOffset,
+                                         segment.rows * geometry_.rowBytes(),
+                                         cudaMemcpyDeviceToHost,
+                                         d2hStream_.get());
+            } else {
+                auto *anchor = chunk.plain - chunk.layout.anchorOffset;
+                const size_t logical = chunk.layout.anchorOffset + segment.plainOffset;
+                const size_t layer_bytes = geometry_.layerBytes();
+                const size_t row_bytes = geometry_.rowBytes();
+                for (size_t layer = 0;
+                     layer < geometry_.layers && status == cudaSuccess;
+                     ++layer) {
+                    auto *destination =
+                        anchor + nixl::kvtc::layerMajorOffset(geometry_, logical, layer);
+                    auto *source =
+                        plain_stage + segment.plainOffset + layer * layer_bytes;
+                    status = cudaMemcpy2DAsync(destination,
+                                               layer_bytes,
+                                               source,
+                                               row_bytes,
+                                               layer_bytes,
+                                               segment.rows,
+                                               cudaMemcpyDeviceToHost,
+                                               d2hStream_.get());
+                }
+            }
         }
     }
     if (status == cudaSuccess) {

@@ -50,6 +50,7 @@ Pass these to `createBackend`:
 | `cuda_device` | CUDA device | `0` |
 | `block_size` | token rows per block, `T` | `256` |
 | `cuda_stream` | stream to borrow, as a decimal handle; `0` is the legacy default stream | owned stream |
+| `kv_layout` | block layout in memory: `layer_major` or `token_major` (see Data layout) | `layer_major` |
 
 A borrowed stream must stay alive until the backend is destroyed. KVTC uses one stream per
 backend instance.
@@ -62,7 +63,22 @@ backend instance.
 
 A KV buffer is a whole number of blocks. A block is
 `[K plane: T rows x N features][V plane: T rows x N features]` in BF16, or only the V plane when
-the key calibration is null. `N` and the number of sink tokens come from the calibration.
+the key calibration is null. A row is one token: its features of every layer, so `N` is layers x
+KV heads x head dimension. `N` and the number of sink tokens come from the calibration.
+
+With `kv_layout=layer_major` each plane of a block is `[layers][T rows][N / layers]` instead:
+all tokens of one layer, then the next layer. The layer count is read from `input_layout.json`
+inside the calibration archives. Legacy archives without that member can only use
+`token_major`; currently one full token per codec row is required. Descriptors, the base range,
+and the packed format are unchanged: offsets index the token-major view of the buffer, and the
+plugin gathers a segment's rows from every layer before encoding and scatters them back after
+decoding. A chunk then reads and writes memory outside its own byte range, inside the blocks it
+covers. Both GPU and CPU compression support this layout.
+
+Decoding must therefore read the compressed bytes from memory outside the destination block.
+One-sided storage through the operations runtime does: it decodes from a runtime slot. A
+transfer between two peers lands each chunk's compressed bytes in that chunk's range of the
+destination, so there `layer_major` is only correct when every chunk is a whole number of blocks.
 
 A row group is `g` rows, where `g` is the smallest divisor of `T` that is at least the number of
 sink tokens (at least 1). `granularity_bytes` is one row group, `g x 2N` bytes.
@@ -78,10 +94,12 @@ hexadecimal with a `0x` prefix. Unknown keys, repeated keys and malformed values
 |---|---|---|
 | `batch_seq_offset` | sequence position of the first row at `base_addr` | `0` |
 | `base_addr` | start address of the KV buffer on the local (plain) side | absent |
+| `base_len` | byte length of the full KV buffer beginning at `base_addr` | absent |
 
 - Without `base_addr`, every descriptor must be exactly one block and its first row is at
   `batch_seq_offset`.
-- With `base_addr`, a descriptor is any whole number of row groups of the buffer, at a
+- `base_addr` and `base_len` must be supplied together. With them, a descriptor is any whole
+  number of row groups of the buffer, at a
   row-group offset from `base_addr`. Its rows take their positions and planes from that offset,
   so a buffer can be transferred in chunks, as the operations runtime does.
 
@@ -93,13 +111,14 @@ bytes at its start; `getXferTotalBytes` (or the transfer telemetry) reports how 
 exceed the plain length.
 
 Compression leaves the source unchanged. Decompression must use the calibration, `block_size`,
-`batch_seq_offset` and chunk boundaries that were used for compression, with `base_addr` taken
-on its own side, and data written with `base_addr` must be read with it.
+`batch_seq_offset` and chunk boundaries that were used for compression, with the base range
+taken on its own side, and data written with a base range must be read with one.
 
 ```cpp
 nixl_opt_args_t opts{};
 opts.backends = {kvtc};
-opts.customParam = "base_addr=" + std::to_string(buffer_addr) + "\nbatch_seq_offset=100\n";
+opts.customParam = "base_addr=" + std::to_string(buffer_addr) +
+    "\nbase_len=" + std::to_string(buffer_bytes) + "\nbatch_seq_offset=100\n";
 ```
 
 ## Packed format

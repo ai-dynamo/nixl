@@ -89,6 +89,7 @@ namespace {
         }
         spec.sinkTokens = config.sinkTokens;
         spec.rope = true;
+        spec.input = calibrationSpec::inputKind::mhaKey;
         return spec;
     }
 
@@ -100,6 +101,8 @@ namespace {
         }
         spec.sinkTokens = config.sinkTokens;
         spec.rope = true;
+        spec.input = config.keyPresent ? calibrationSpec::inputKind::mhaValue :
+                                         calibrationSpec::inputKind::mlaLatent;
         return spec;
     }
 
@@ -159,13 +162,7 @@ namespace {
             nixlAgentConfig agent_config;
             agent_config.captureTelemetry = true;
             agent_ = std::make_unique<nixlAgent>(self, agent_config);
-            ASSERT_EQ(agent_->createBackend("KVTC",
-                                            {{"kvtc_config_path", configPath_.string()},
-                                             {"rank_id", rank},
-                                             {"cuda_device", "0"},
-                                             {"block_size", std::to_string(block_rows)}},
-                                            backend_),
-                      NIXL_SUCCESS);
+            ASSERT_EQ(agent_->createBackend("KVTC", backendParams(), backend_), NIXL_SUCCESS);
             hints_.backends = {backend_};
 
             ASSERT_NO_FATAL_FAILURE(makeBuffers());
@@ -202,6 +199,30 @@ namespace {
         }
 
         // ------------------------------------------------------------ setup helpers
+
+        // Parameters of the fixture's backend; layoutParams() adds to them.
+        nixl_b_params_t
+        backendParams() const {
+            nixl_b_params_t params{{"kvtc_config_path", configPath_.string()},
+                                   {"rank_id", rank},
+                                   {"cuda_device", "0"},
+                                   {"block_size", std::to_string(block_rows)}};
+            for (const auto &[key, value] : layoutParams()) {
+                params.insert_or_assign(key, value);
+            }
+            return params;
+        }
+
+        virtual nixl_b_params_t
+        layoutParams() const {
+            return {{"kv_layout", "token_major"}};
+        }
+
+        // The bytes of plain_ for the token-major model `rows`: the rows themselves.
+        virtual std::vector<uint16_t>
+        deviceImage(const std::vector<uint16_t> &rows) const {
+            return rows;
+        }
 
         void
         writeCalibrations() {
@@ -257,7 +278,8 @@ namespace {
                 const auto row = makeRow(isKeyRow(r) ? key : value, random);
                 std::copy(row.begin(), row.end(), host_.begin() + r * num_features);
             }
-            ASSERT_EQ(cudaMemcpy(plain_, host_.data(), regionBytes_, cudaMemcpyHostToDevice),
+            const auto image = deviceImage(host_);
+            ASSERT_EQ(cudaMemcpy(plain_, image.data(), regionBytes_, cudaMemcpyHostToDevice),
                       cudaSuccess);
         }
 
@@ -439,11 +461,12 @@ namespace {
         // Exactly what the operations runtime sends (runtime/ops/src/utils/codec_options.cpp,
         // appendParameter / makeOptions): `key=value\n` per option in map order, so base_addr
         // precedes batch_seq_offset and the blob ends with a newline.
-        static std::string
+        std::string
         params(uint32_t seq, std::optional<uintptr_t> base) {
             std::string out;
             if (base) {
                 out += "base_addr=" + std::to_string(*base) + "\n";
+                out += "base_len=" + std::to_string(regionBytes_) + "\n";
             }
             out += "batch_seq_offset=" + std::to_string(seq) + "\n";
             return out;
@@ -770,7 +793,7 @@ namespace {
         // The source buffer must always equal the host model: encodes never modify it.
         void
         expectSourceUnchanged(const char *what) {
-            expectSameBytes(readDevice<uint16_t>(plain_, regionBytes_), host_, what);
+            expectSameBytes(readDevice<uint16_t>(plain_, regionBytes_), deviceImage(host_), what);
         }
 
         // The packed buffer outside [first_row, first_row + rows) still holds the sentinel.
@@ -1074,19 +1097,22 @@ namespace {
         const auto base = std::to_string(addr(plain_));
         const auto len = groupBytes();
         const auto dbase = std::to_string(addr(decoded_));
+        const auto extent = std::to_string(regionBytes_);
+        const auto range = "base_addr=" + base + "\nbase_len=" + extent;
+        const auto drange = "base_addr=" + dbase + "\nbase_len=" + extent;
         // The runtime's form (trailing newline, map order) ...
         expectAccepted(0, len, params(7, addr(plain_)), params(7, addr(decoded_)));
-        expectAccepted(0, len, "base_addr=" + base + "\n", "base_addr=" + dbase + "\n");
+        expectAccepted(0, len, range + "\n", drange + "\n");
         // ... and the same without the trailing newline, in either order.
         expectAccepted(0,
                        len,
-                       "base_addr=" + base + "\nbatch_seq_offset=7",
-                       "base_addr=" + dbase + "\nbatch_seq_offset=7");
+                       range + "\nbatch_seq_offset=7",
+                       drange + "\nbatch_seq_offset=7");
         expectAccepted(0,
                        len,
-                       "batch_seq_offset=7\nbase_addr=" + base,
-                       "batch_seq_offset=7\nbase_addr=" + dbase);
-        expectAccepted(0, len, "base_addr=" + base, "base_addr=" + dbase);
+                       "batch_seq_offset=7\n" + range,
+                       "batch_seq_offset=7\n" + drange);
+        expectAccepted(0, len, range, drange);
         // Hexadecimal with a 0x prefix, as the common parameter parser takes it.
         const auto hex = [](uintptr_t value) {
             std::ostringstream out;
@@ -1095,10 +1121,16 @@ namespace {
         };
         expectAccepted(0,
                        len,
-                       "base_addr=" + hex(addr(plain_)) + "\nbatch_seq_offset=0x7",
-                       "base_addr=" + hex(addr(decoded_)) + "\nbatch_seq_offset=0x7");
+                       "base_addr=" + hex(addr(plain_)) + "\nbase_len=" + extent +
+                           "\nbatch_seq_offset=0x7",
+                       "base_addr=" + hex(addr(decoded_)) + "\nbase_len=" + extent +
+                           "\nbatch_seq_offset=0x7");
 
         const std::vector<std::string> bad{
+            "base_addr=" + base, // base range must be complete
+            "base_len=" + extent,
+            "base_addr=" + base + "\nbase_len=0",
+            "base_addr=" + base + "\nbase_len=" + std::to_string(regionBytes_ - 1),
             "base_addr=",
             "base_addr",
             "base_addr=abc",
@@ -1532,6 +1564,240 @@ namespace {
         expectDecodedMatchesOracle(expected, block.firstRow, block.rows);
     }
 
+    // ================================================================ layer-major buffers
+
+    // Token-major remains available as an explicit compatibility layout.
+    TEST_P(kvtcEngineTest, ReportsExplicitTokenMajorLayout) {
+        nixl_mem_list_t mems;
+        nixl_b_params_t params;
+        ASSERT_EQ(agent_->getBackendParams(backend_, mems, params), NIXL_SUCCESS);
+        EXPECT_EQ(params.at("kv_layout"), "token_major");
+        EXPECT_FALSE(params.contains("num_layers"));
+    }
+
+    // With kv_layout=layer_major a block is [plane][layer][token][N / layers] instead of
+    // [plane][token][N]. Descriptors and base_addr still index the
+    // token-major view of the buffer, so the runtime cuts chunks as before; the plugin gathers a
+    // chunk's rows from every layer before encoding and scatters them back after decoding. The
+    // wire bytes are those of the same rows in a token-major buffer.
+    constexpr size_t test_layers = 4; // N = 32: 8 features per layer
+
+    class kvtcLayerMajorFixture : public kvtcEngineFixture {
+    protected:
+        nixl_b_params_t
+        layoutParams() const override {
+            return {};
+        }
+
+        std::vector<uint16_t>
+        deviceImage(const std::vector<uint16_t> &rows) const override {
+            return toLayerMajor(rows);
+        }
+
+        // Element (row, feature) of the token-major model at its place in the layer-major
+        // buffer: block, plane, layer = feature / H, token, h = feature % H.
+        size_t
+        layerMajorIndex(size_t row, size_t feature) const {
+            constexpr size_t h_count = num_features / test_layers;
+            const size_t plane = row / block_rows; // counts planes of all blocks
+            const size_t token = row % block_rows;
+            const size_t layer = feature / h_count;
+            return ((plane * test_layers + layer) * block_rows + token) * h_count +
+                feature % h_count;
+        }
+
+        std::vector<uint16_t>
+        toLayerMajor(const std::vector<uint16_t> &rows) const {
+            std::vector<uint16_t> out(rows.size());
+            for (size_t r = 0; r < rows.size() / num_features; ++r) {
+                for (size_t f = 0; f < num_features; ++f) {
+                    out[layerMajorIndex(r, f)] = rows[r * num_features + f];
+                }
+            }
+            return out;
+        }
+
+        std::vector<uint16_t>
+        toTokenMajor(const std::vector<uint16_t> &image) const {
+            std::vector<uint16_t> out(image.size());
+            for (size_t r = 0; r < image.size() / num_features; ++r) {
+                for (size_t f = 0; f < num_features; ++f) {
+                    out[r * num_features + f] = image[layerMajorIndex(r, f)];
+                }
+            }
+            return out;
+        }
+
+        // decoded_ read back in the token-major view.
+        std::vector<uint16_t>
+        decodedRows() {
+            return toTokenMajor(readDevice<uint16_t>(decoded_, regionBytes_));
+        }
+
+        // Rows [first, first + rows) of the decoded buffer match the oracle, and every other
+        // element of the buffer still holds the sentinel.
+        void
+        expectDecodedRowsMatchOracle(const oracleChunk &expected, size_t first, size_t rows) {
+            const auto all = decodedRows();
+            const std::vector<uint16_t> chunk(all.begin() + first * num_features,
+                                              all.begin() + (first + rows) * num_features);
+            expectSameBytes(chunk, expected.decoded, "decoded rows vs oracle kvtc_decompress");
+            expectClose(chunk, host_.data() + first * num_features, chunk.size(), "vs original");
+            const auto untouched = [](uint16_t v) { return v == 0xa5a5; };
+            EXPECT_TRUE(std::all_of(all.begin(), all.begin() + first * num_features, untouched))
+                << "decode wrote rows before its chunk";
+            EXPECT_TRUE(std::all_of(all.begin() + (first + rows) * num_features, all.end(), untouched))
+                << "decode wrote rows after its chunk";
+        }
+
+        // A backend on a fresh agent with the fixture's parameters changed by `changes`; an empty
+        // value removes the key.
+        nixl_status_t
+        createWith(const nixl_b_params_t &changes) {
+            auto params = backendParams();
+            for (const auto &[key, value] : changes) {
+                if (value.empty()) {
+                    params.erase(key);
+                } else {
+                    params.insert_or_assign(key, value);
+                }
+            }
+            nixlAgent agent("kvtc-unit-layout", nixlAgentConfig{});
+            nixlBackendH *backend = nullptr;
+            return agent.createBackend("KVTC", params, backend);
+        }
+    };
+
+    class kvtcLayerMajorTest : public kvtcLayerMajorFixture,
+                               public testing::WithParamInterface<engineConfig> {
+    protected:
+        const engineConfig &
+        config() const override {
+            return GetParam();
+        }
+    };
+
+    class kvtcLayerMajorChunkTest
+        : public kvtcLayerMajorFixture,
+          public testing::WithParamInterface<std::tuple<engineConfig, chunkCase>> {
+    protected:
+        const engineConfig &
+        config() const override {
+            return std::get<0>(GetParam());
+        }
+    };
+
+    // Fixture sanity: the device image is a permutation that the test can undo.
+    TEST_P(kvtcLayerMajorTest, FixtureImageIsAPermutationOfTheRows) {
+        const auto image = readDevice<uint16_t>(plain_, regionBytes_);
+        EXPECT_NE(image, host_);
+        EXPECT_EQ(toTokenMajor(image), host_);
+    }
+
+    // The layout is reported; block sizes and granularity keep their token-major values.
+    TEST_P(kvtcLayerMajorTest, ReportsTheLayoutAndUnchangedGeometry) {
+        nixl_mem_list_t mems;
+        nixl_b_params_t params;
+        ASSERT_EQ(agent_->getBackendParams(backend_, mems, params), NIXL_SUCCESS);
+        EXPECT_EQ(params.at("kv_layout"), "layer_major");
+        EXPECT_EQ(params.at("num_layers"), std::to_string(test_layers));
+        EXPECT_EQ(params.at("decoded_block_bytes"), std::to_string(blockBytes()));
+        EXPECT_EQ(params.at("granularity_bytes"), std::to_string(groupBytes()));
+    }
+
+    // The layer count comes from calibration metadata, not a backend parameter.
+    TEST_P(kvtcLayerMajorTest, RejectsInvalidLayoutParams) {
+        ASSERT_EQ(createWith({}), NIXL_SUCCESS);
+        EXPECT_NE(createWith({{"kv_layout", "bogus"}}), NIXL_SUCCESS);
+        EXPECT_EQ(createWith({{"kv_layout", "token_major"}}), NIXL_SUCCESS);
+#ifdef HAVE_KVTC_CPU
+        EXPECT_EQ(createWith({{"compressor", "cpu"}}), NIXL_SUCCESS);
+#endif
+    }
+
+    // One block without base_addr: the same blobs as the token-major block, and decode restores
+    // the layer-major block.
+    TEST_P(kvtcLayerMajorTest, OneBlockWithoutBaseMatchesOracleAndRoundTrips) {
+        const size_t first = blockFirstRow(2);
+        const size_t rows = planes_ * block_rows;
+        const auto expected = legacyOracle(2, seq0);
+        size_t wire = 0;
+        ASSERT_NO_FATAL_FAILURE(encode(first, rows, params(seq0, std::nullopt), wire));
+        ASSERT_NO_FATAL_FAILURE(expectPackedMatchesOracle(expected, first, wire));
+        ASSERT_NO_FATAL_FAILURE(decode(first, rows, params(seq0, std::nullopt)));
+        expectDecodedRowsMatchOracle(expected, first, rows);
+        expectSourceUnchanged("source after encode and decode");
+    }
+
+    // A chunk of the token-major view encodes like the oracle on those rows, and its decode
+    // writes those rows of every layer and nothing else.
+    TEST_P(kvtcLayerMajorChunkTest, EncodesLikeTheTokenMajorOracleAndDecodes) {
+        const auto [first, rows] =
+            std::get<1>(GetParam()).rows(planes_, config().groupRows, totalRows_);
+        const auto expected = oracle(first, rows, seq0);
+
+        size_t wire = 0;
+        ASSERT_NO_FATAL_FAILURE(encode(first, rows, params(seq0, addr(plain_)), wire));
+        ASSERT_NO_FATAL_FAILURE(expectPackedMatchesOracle(expected, first, wire));
+        expectPackedUntouchedOutside(first, rows);
+
+        ASSERT_NO_FATAL_FAILURE(decode(first, rows, params(seq0, addr(decoded_))));
+        expectDecodedRowsMatchOracle(expected, first, rows);
+        expectSourceUnchanged("source after encode and decode");
+    }
+
+    // The buffer streamed as chunks of five row groups, as the operations runtime cuts it, and
+    // decoded in reverse order, rebuilds the layer-major buffer.
+    TEST_P(kvtcLayerMajorTest, StreamedChunksRebuildTheBuffer) {
+        const size_t stride = 5 * config().groupRows;
+        std::vector<std::pair<size_t, size_t>> chunks;
+        for (size_t first = 0; first < totalRows_; first += stride) {
+            chunks.emplace_back(first, std::min(stride, totalRows_ - first));
+        }
+        std::vector<uint16_t> expected_rows;
+        for (const auto &[first, rows] : chunks) {
+            SCOPED_TRACE(testing::Message() << "encode rows " << first << "+" << rows);
+            const auto expected = oracle(first, rows, seq0);
+            expected_rows.insert(expected_rows.end(), expected.decoded.begin(), expected.decoded.end());
+            size_t wire = 0;
+            ASSERT_NO_FATAL_FAILURE(encode(first, rows, params(seq0, addr(plain_)), wire));
+            ASSERT_NO_FATAL_FAILURE(expectPackedMatchesOracle(expected, first, wire));
+        }
+        for (auto it = chunks.rbegin(); it != chunks.rend(); ++it) {
+            SCOPED_TRACE(testing::Message() << "decode rows " << it->first << "+" << it->second);
+            ASSERT_NO_FATAL_FAILURE(decode(it->first, it->second, params(seq0, addr(decoded_))));
+        }
+        expectSameBytes(readDevice<uint16_t>(decoded_, regionBytes_),
+                        toLayerMajor(expected_rows),
+                        "layer-major buffer vs oracle kvtc_decompress");
+    }
+
+    // Chunks of one block encoded and decoded by requests in flight together.
+    TEST_P(kvtcLayerMajorTest, ChunksOfOneBlockInFlightTogether) {
+        const size_t g = config().groupRows;
+        const size_t first = blockFirstRow(1);
+        const std::vector<span> spans{{first, g}, {first + g, planes_ * block_rows - g}};
+        std::vector<nixlXferReqH *> requests(spans.size());
+        for (size_t i = 0; i < spans.size(); ++i) {
+            ASSERT_NO_FATAL_FAILURE(startEncode({spans[i]}, params(seq0, addr(plain_)), requests[i]));
+        }
+        oracleChunk whole; // the two chunks' oracle decodes, in row order
+        for (size_t i = 0; i < spans.size(); ++i) {
+            size_t wire = 0;
+            ASSERT_NO_FATAL_FAILURE(finishEncode(requests[i], wire));
+            const auto expected = oracle(spans[i].firstRow, spans[i].rows, seq0);
+            ASSERT_NO_FATAL_FAILURE(expectPackedMatchesOracle(expected, spans[i].firstRow, wire));
+            whole.decoded.insert(whole.decoded.end(), expected.decoded.begin(), expected.decoded.end());
+        }
+        for (size_t i = 0; i < spans.size(); ++i) {
+            ASSERT_NO_FATAL_FAILURE(startDecode({spans[i]}, params(seq0, addr(decoded_)), requests[i]));
+        }
+        for (auto *request : requests) {
+            ASSERT_NO_FATAL_FAILURE(finishDecode(request));
+        }
+        expectDecodedRowsMatchOracle(whole, first, planes_ * block_rows);
+    }
+
     std::string
     configName(const testing::TestParamInfo<engineConfig> &info) {
         return info.param.name;
@@ -1545,6 +1811,12 @@ namespace {
     INSTANTIATE_TEST_SUITE_P(kvtc, kvtcEngineTest, testing::ValuesIn(engine_configs), configName);
     INSTANTIATE_TEST_SUITE_P(kvtc,
                              kvtcChunkTest,
+                             testing::Combine(testing::ValuesIn(engine_configs),
+                                              testing::ValuesIn(chunk_cases)),
+                             chunkName);
+    INSTANTIATE_TEST_SUITE_P(kvtc, kvtcLayerMajorTest, testing::ValuesIn(engine_configs), configName);
+    INSTANTIATE_TEST_SUITE_P(kvtc,
+                             kvtcLayerMajorChunkTest,
                              testing::Combine(testing::ValuesIn(engine_configs),
                                               testing::ValuesIn(chunk_cases)),
                              chunkName);

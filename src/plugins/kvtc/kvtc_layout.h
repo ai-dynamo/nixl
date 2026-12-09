@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -31,6 +32,11 @@
 // when the key calibration is null. A segment is a maximal run of rows inside one plane of one
 // block; each segment is one kvtc_compress / kvtc_decompress call, and the segments' blobs are
 // written back to back into the packed slot.
+//
+// A layer-major buffer (layers != 0) holds each plane of a block as [layer][T rows][N / layers]:
+// all tokens of one layer, then the next. Chunk offsets and base_addr still index the
+// token-major view above; a token-major row is gathered from every layer before encoding and
+// scattered back after decoding, so the packed bytes do not depend on the layout.
 
 namespace nixl::kvtc {
 
@@ -59,9 +65,16 @@ struct layoutGeometry {
     size_t planes = 2; // 2: [K][V]; 1: value plane only
     planeSize key; // unused when planes == 1
     planeSize value;
+    size_t layers = 0; // 0: token-major buffer; otherwise layer-major with this many layers
 
     bool
     operator==(const layoutGeometry &) const = default;
+
+    // Bytes of one layer of one row in a layer-major buffer: rowBytes() / layers
+    size_t
+    layerBytes() const noexcept {
+        return rowBytes() / layers;
+    }
 
     // 2 * features
     size_t
@@ -226,6 +239,7 @@ struct segment {
 struct chunkLayout {
     std::vector<segment> segments;
     size_t wireBytes = 0; // sum of packedBytes
+    size_t anchorOffset = 0; // chunk start minus anchor (base_addr, or the chunk itself), bytes
 };
 
 // Maps one chunk to its segments. Returns nullopt for a chunk that is invalid for this
@@ -235,25 +249,34 @@ planChunk(const layoutGeometry &geometry,
           uintptr_t addr,
           size_t len,
           std::optional<uintptr_t> base_addr,
-          uint32_t batch_seq_offset) {
+          uint32_t batch_seq_offset,
+          std::optional<size_t> base_len) {
     const size_t group_rows = geometry.groupRows();
     const size_t row_bytes = geometry.rowBytes();
     const size_t group_bytes = group_rows * row_bytes;
     if (group_rows == 0 || len == 0 || len % group_bytes != 0) {
         return std::nullopt;
     }
-    // Without base_addr the chunk must be one whole block and is its own anchor.
+    if (base_addr.has_value() != base_len.has_value()) {
+        return std::nullopt;
+    }
+    // Without an anchor range the chunk must be one whole block and is its own anchor.
     if (!base_addr && len != geometry.blockBytes()) {
         return std::nullopt;
     }
     const uintptr_t base = base_addr.value_or(addr);
-    if (addr < base || (addr - base) % group_bytes != 0) {
+    const size_t extent = base_len.value_or(len);
+    if (extent == 0 || extent % geometry.blockBytes() != 0 ||
+        extent > std::numeric_limits<uintptr_t>::max() - base || addr < base ||
+        addr - base > extent || len > extent - (addr - base) ||
+        (addr - base) % group_bytes != 0) {
         return std::nullopt;
     }
 
     const size_t plane_bytes = geometry.planeBytes();
     const size_t block_bytes = geometry.blockBytes();
     chunkLayout layout;
+    layout.anchorOffset = addr - base;
     size_t offset = addr - base; // from the anchor
     for (size_t done = 0; done < len;) {
         const size_t block = offset / block_bytes;
@@ -275,6 +298,53 @@ planChunk(const layoutGeometry &geometry,
         done += rows * row_bytes;
     }
     return layout;
+}
+
+// Layer-major buffer: offset from the anchor of layer `layer` of the row whose token-major
+// offset from the anchor is `logical`. The rows of one plane of one block are consecutive in
+// every layer.
+inline size_t
+layerMajorOffset(const layoutGeometry &geometry, size_t logical, size_t layer) noexcept {
+    const size_t block_bytes = geometry.blockBytes();
+    const size_t plane_bytes = geometry.planeBytes();
+    const size_t in_block = logical % block_bytes;
+    const size_t row = in_block % plane_bytes / geometry.rowBytes();
+    return logical - in_block + in_block / plane_bytes * plane_bytes +
+        (layer * geometry.blockRows + row) * geometry.layerBytes();
+}
+
+// Host copies between a layer-major buffer at `anchor` and `rows` token-major rows that start
+// at token-major offset `logical` and stay inside one plane of one block.
+inline void
+gatherRows(const layoutGeometry &geometry,
+           const std::byte *anchor,
+           size_t logical,
+           size_t rows,
+           std::byte *out) {
+    const size_t layer_bytes = geometry.layerBytes();
+    for (size_t l = 0; l < geometry.layers; ++l) {
+        const std::byte *from = anchor + layerMajorOffset(geometry, logical, l);
+        for (size_t r = 0; r < rows; ++r) {
+            std::memcpy(
+                out + r * geometry.rowBytes() + l * layer_bytes, from + r * layer_bytes, layer_bytes);
+        }
+    }
+}
+
+inline void
+scatterRows(const layoutGeometry &geometry,
+            const std::byte *in,
+            size_t logical,
+            size_t rows,
+            std::byte *anchor) {
+    const size_t layer_bytes = geometry.layerBytes();
+    for (size_t l = 0; l < geometry.layers; ++l) {
+        std::byte *to = anchor + layerMajorOffset(geometry, logical, l);
+        for (size_t r = 0; r < rows; ++r) {
+            std::memcpy(
+                to + r * layer_bytes, in + r * geometry.rowBytes() + l * layer_bytes, layer_bytes);
+        }
+    }
 }
 
 } // namespace nixl::kvtc

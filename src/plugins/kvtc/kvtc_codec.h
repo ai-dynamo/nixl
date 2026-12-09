@@ -41,6 +41,10 @@ inline constexpr char decodedBytes[] = "decoded_block_bytes";
 inline constexpr char compressedBytes[] = "compressed_block_bytes";
 inline constexpr char alignment[] = "alignment_bytes";
 inline constexpr char granularity[] = "granularity_bytes";
+inline constexpr char kvLayout[] = "kv_layout";
+inline constexpr char numLayers[] = "num_layers"; // reported from calibration, not configurable
+inline constexpr char tokenMajor[] = "token_major";
+inline constexpr char layerMajor[] = "layer_major";
 
 inline std::string
 required(const nixl_b_params_t &params, const char *key) {
@@ -49,6 +53,21 @@ required(const nixl_b_params_t &params, const char *key) {
         throw std::invalid_argument(std::string("KVTC: required param '") + key + "' is missing");
     }
     return value->second;
+}
+
+// Whether the caller's plain KV memory is [plane][layer][token][features/layer].
+// The layer count and feature geometry come from the calibration archive.
+inline bool
+layerMajorLayout(const nixl_b_params_t &params) {
+    const auto found = params.find(kvLayout);
+    if (found == params.end() || found->second.empty() || found->second == layerMajor) {
+        return true;
+    }
+    if (found->second != tokenMajor) {
+        throw std::invalid_argument("KVTC: kv_layout must be token_major or layer_major, got '" +
+                                    found->second + "'");
+    }
+    return false;
 }
 
 } // namespace nixl::kvtc::param
@@ -155,11 +174,17 @@ public:
 
     virtual nixl_b_params_t
     runtimeParams() const {
-        return {
+        nixl_b_params_t params{
             {nixl::kvtc::param::decodedBytes, std::to_string(geometry().blockBytes())},
             {nixl::kvtc::param::compressedBytes, std::to_string(geometry().compressedBlockBytes())},
             {nixl::kvtc::param::alignment, std::to_string(bufferAlignment())},
-            {nixl::kvtc::param::granularity, std::to_string(geometry().groupBytes())}};
+            {nixl::kvtc::param::granularity, std::to_string(geometry().groupBytes())},
+            {nixl::kvtc::param::kvLayout,
+             geometry().layers ? nixl::kvtc::param::layerMajor : nixl::kvtc::param::tokenMajor}};
+        if (geometry().layers) {
+            params.emplace(nixl::kvtc::param::numLayers, std::to_string(geometry().layers));
+        }
+        return params;
     }
 
     virtual std::unique_ptr<kvtcCodecRequest>

@@ -104,7 +104,13 @@ private:
     decodeSegment(bool compress,
                   const nixl::kvtc::segment &segment,
                   const std::byte *packed_base,
-                  std::byte *plain_base) const;
+                  std::byte *plain) const;
+
+    cudaError_t
+    copyLayers(bool gather,
+               const kvtcChunk &chunk,
+               const nixl::kvtc::segment &segment,
+               std::byte *rows) const;
 
     size_t
     plainBytes(const kvtcChunk &chunk) const;
@@ -116,6 +122,7 @@ private:
     config_ptr keyConfig_;
     config_ptr valueConfig_;
     std::unique_ptr<void, workspaceDeleter> workspace_; // bounce buffer for kvtc
+    std::unique_ptr<void, workspaceDeleter> layerRows_; // token-major rows of a layer-major segment
     // Host decompression: H2D copy, decode and D2H copy of consecutive chunks overlap by
     // rotating between two staging slots.
     struct hostSlot {

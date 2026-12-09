@@ -39,6 +39,7 @@ namespace {
 
 constexpr char offset_key[] = "batch_seq_offset";
 constexpr char base_key[] = "base_addr";
+constexpr char base_len_key[] = "base_len";
 constexpr char compressor_key[] = "compressor";
 constexpr char supported_ops_key[] = "supported_ops";
 constexpr char supported_ops[] = "compress_lossy,decompress_lossy";
@@ -46,15 +47,17 @@ constexpr char supported_ops[] = "compress_lossy,decompress_lossy";
 struct transferParams {
     uint32_t seqOffset = 0;
     std::optional<uintptr_t> baseAddr;
+    std::optional<size_t> baseLen;
 };
 
-// Transfer-time parameters, "key=value" lines, both optional: "batch_seq_offset=<n>" and
-// "base_addr=<address>" (see kvtc_layout.h). Decompression must use the values that were used
-// when the chunk was compressed, with base_addr taken on its own side.
+// Transfer-time parameters, "key=value" lines. base_addr and base_len are an optional pair.
+// Decompression must use the values that were used when the chunk was compressed, with the
+// base range taken on its own side.
 std::optional<transferParams>
 parseTransferParams(std::string_view blob) {
     std::optional<uint32_t> offset;
     std::optional<uintptr_t> base;
+    std::optional<size_t> base_len;
     while (!blob.empty()) {
         const auto line_end = blob.find('\n');
         const auto record = blob.substr(0, line_end);
@@ -69,6 +72,8 @@ parseTransferParams(std::string_view blob) {
                 offset = nixl::config::configTraits<uint32_t>::convert(raw);
             } else if (key == base_key && !base) {
                 base = nixl::config::configTraits<uintptr_t>::convert(raw);
+            } else if (key == base_len_key && !base_len) {
+                base_len = nixl::config::configTraits<size_t>::convert(raw);
             } else {
                 return std::nullopt; // unknown or duplicated key
             }
@@ -78,7 +83,10 @@ parseTransferParams(std::string_view blob) {
         }
         blob.remove_prefix(line_end == std::string_view::npos ? blob.size() : line_end + 1);
     }
-    return transferParams{offset.value_or(0), base};
+    if (base.has_value() != base_len.has_value()) {
+        return std::nullopt;
+    }
+    return transferParams{offset.value_or(0), base, base_len};
 }
 
 } // namespace
@@ -99,7 +107,7 @@ struct nixlKvtcEngine::initConfig {
             compressor = gpu;
         } else if (requested == "cpu") {
 #ifdef HAVE_KVTC_CPU
-            compressor = std::make_shared<kvtcCpuCodec>(supplied);
+            compressor = std::make_shared<kvtcCpuCodec>(supplied, gpu->geometry().layers);
 #else
             throw std::invalid_argument("KVTC: CPU compressor was not built");
 #endif
@@ -234,7 +242,7 @@ nixlKvtcEngine::prepXfer(const nixl_xfer_op_t &operation,
 
     // WRITE: local plain chunk -> remote packed slot. READ: remote packed slot -> local plain.
     // Core requires equal local and remote lengths, so a slot is as wide as its plain chunk and
-    // holds the chunk's wire bytes at its start. base_addr locates the local (plain) side.
+    // holds the chunk's wire bytes at its start. base_addr/base_len locate the local plain range.
     const auto &geometry = codec->geometry();
     const auto &packed_codec = compress ? codec : compressor_;
     std::vector<kvtcChunk> chunks;
@@ -248,7 +256,12 @@ nixlKvtcEngine::prepXfer(const nixl_xfer_op_t &operation,
             return NIXL_ERR_INVALID_PARAM;
         }
         auto layout = nixl::kvtc::planChunk(
-            geometry, local[i].addr, local[i].len, params->baseAddr, params->seqOffset);
+            geometry,
+            local[i].addr,
+            local[i].len,
+            params->baseAddr,
+            params->seqOffset,
+            params->baseLen);
         if (!layout) {
             return NIXL_ERR_INVALID_PARAM;
         }

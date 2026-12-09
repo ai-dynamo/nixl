@@ -72,6 +72,8 @@ fromBf16(uint16_t value) {
 }
 
 struct calibrationSpec {
+    enum class inputKind { mhaKey, mhaValue, mlaLatent };
+
     std::array<float, num_features> mean{};
     uint32_t sinkTokens = 0;
     bool rope = false;
@@ -79,6 +81,8 @@ struct calibrationSpec {
     uint32_t proj1Pca = 6; // over row[16, 32)
     uint32_t fp8Cols = 10; // PCA cols [0, fp8Cols), one byte each
     uint32_t int4Cols = 8; // PCA cols [fp8Cols, fp8Cols + int4Cols), 4 bits each + 4 bytes min/max
+    inputKind input = inputKind::mhaValue;
+    uint32_t numLayers = 4;
 };
 
 namespace detail {
@@ -215,6 +219,27 @@ writeCalibration(const std::filesystem::path &path, const calibrationSpec &spec)
     if (spec.rope) {
         detail::tarMember(tar, "rope", detail::ropeTable());
     }
+    const auto layer_width = num_features / spec.numLayers;
+    std::string layer_ids;
+    for (uint32_t layer = 0; layer < spec.numLayers; ++layer) {
+        layer_ids += (layer ? "," : "") + std::to_string(layer);
+    }
+    const bool mla = spec.input == calibrationSpec::inputKind::mlaLatent;
+    const auto tensor = mla ? "latent" :
+        (spec.input == calibrationSpec::inputKind::mhaKey ? "key" : "value");
+    std::string layout =
+        "{\"schema_version\":1,\"calibration_rank\":\"pp000_tp000\",\"cache_kind\":\"" +
+        std::string(mla ? "mla" : "mha") + "\",\"tensor\":\"" + tensor +
+        "\",\"layer_id_space\":\"model\",\"layer_ids\":[" + layer_ids +
+        "],\"num_layers\":" + std::to_string(spec.numLayers) +
+        ",\"feature_axes\":[\"layer\"," +
+        std::string(mla ? "\"latent_dim\"" : "\"kv_head\",\"head_dim\"") +
+        "],\"num_features\":" + std::to_string(num_features) +
+        ",\"full_tokens_per_codec_row\":1," +
+        (mla ? "\"latent_dim\":" + std::to_string(layer_width) :
+               "\"num_kv_heads\":1,\"head_dim\":" + std::to_string(layer_width)) +
+        "}";
+    detail::tarMember(tar, "input_layout.json", layout);
     tar.append(1024, '\0');
     std::ofstream file(path, std::ios::binary | std::ios::trunc);
     file.write(tar.data(), static_cast<std::streamsize>(tar.size()));

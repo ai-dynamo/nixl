@@ -72,6 +72,11 @@ def parse_args():
     parser.add_argument("--batch-seq-offset", type=int, default=0)
     parser.add_argument("--compressor", choices=("gpu", "cpu"), default="gpu")
     parser.add_argument(
+        "--kv-layout",
+        choices=("token_major", "layer_major"),
+        default="layer_major",
+    )
+    parser.add_argument(
         "--check",
         action="store_true",
         help="run one correctness round trip instead of the retrieval benchmark",
@@ -157,6 +162,7 @@ def make_runtime(args):
             "rank_id": args.rank_id,
             "block_size": str(args.block_size),
             "compressor": args.compressor,
+            "kv_layout": args.kv_layout,
         },
     )
     operations = nixl_operations_agent(
@@ -195,6 +201,7 @@ def run_check(args, file_directory):
         params={
             "batch_seq_offset": str(args.batch_seq_offset),
             "base_addr": str(tensor.data_ptr()),
+            "base_len": str(decoded_bytes),
         }
     )
     write = [opElement(opCompressLossy(), codec), opXfer()]
@@ -269,13 +276,14 @@ def run_check(args, file_directory):
         )
 
 
-def transfer_steps(args, direction, use_kvtc, base_addr):
+def transfer_steps(args, direction, use_kvtc, base_addr, base_len):
     if not use_kvtc:
         return [opXfer()]
     codec = backendSpecificCfg(
         params={
             "batch_seq_offset": str(args.batch_seq_offset),
             "base_addr": str(base_addr),
+            "base_len": str(base_len),
         }
     )
     if direction == "WRITE":
@@ -442,6 +450,7 @@ def benchmark_case(
                 "WRITE",
                 use_kvtc,
                 source.data_ptr(),
+                decoded_bytes,
             ),
         )
         samples = []
@@ -457,6 +466,7 @@ def benchmark_case(
                     "READ",
                     use_kvtc,
                     destination.data_ptr(),
+                    decoded_bytes,
                 ),
             )
             if read_bytes != stored_bytes:

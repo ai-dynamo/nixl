@@ -73,7 +73,12 @@ if not kvtc_dep.found()
     subdir_done()
 endif
 
-kvtc_sources = ['kvtc_plugin.cpp', 'kvtc_backend.cpp', 'kvtc_gpu_codec.cpp']
+kvtc_sources = [
+    'kvtc_plugin.cpp',
+    'kvtc_backend.cpp',
+    'kvtc_gpu_codec.cpp',
+    'kvtc_permute.cu',
+]
 kvtc_dependencies = [nixl_infra, kvtc_dep, cuda_dep, nixl_common_dep]
 kvtc_cpp_args = []
 kvtc_rpath = '$ORIGIN/..:' + kvtc_lib_dir
@@ -93,6 +98,7 @@ kvtc_backend_lib = shared_library('KVTC',
     include_directories: [nixl_inc_dirs, utils_inc_dirs],
     dependencies: kvtc_dependencies,
     cpp_args: kvtc_cpp_args,
+    link_language: 'cuda',
     name_prefix: 'libplugin_',
     install: true,
     install_dir: plugin_install_dir,
