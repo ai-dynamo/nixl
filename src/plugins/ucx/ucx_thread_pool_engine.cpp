@@ -177,10 +177,10 @@ nixlUcxChunkBackendReqH::complete(const nixl_status_t status) {
         nixlUcxBackendReqH::release();
         sharedState_->status.store(status);
     }
-    sharedState_->pendingReqs.fetch_sub(1);
     NIXL_TRACE << *this << " completed with status: " << status << ", " << *sharedState_;
     setWorker(nullptr);
-    sharedState_.reset();
+    const auto state = std::move(sharedState_);
+    state->pendingReqs.fetch_sub(1, std::memory_order_release);
 }
 
 nixl_status_t
@@ -266,7 +266,7 @@ public:
     status() override {
         getWorker()->progressLoop();
 
-        if (sharedState_->pendingReqs.load()) {
+        if (sharedState_->pendingReqs.load(std::memory_order_acquire)) {
             return NIXL_IN_PROG;
         }
 
