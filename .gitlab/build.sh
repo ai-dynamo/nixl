@@ -47,11 +47,9 @@ LIBFABRIC_INSTALL_DIR=${LIBFABRIC_INSTALL_DIR:-$INSTALL_DIR}
 # UCCL_COMMIT_SHA is the commit SHA of UCCL.
 UCCL_COMMIT_SHA="da914a2054c29725464803e379bb3b98de90dfa1"
 AZURITE_VER="3.35.0"
-# DOCA release for the DOCA SDK, the doca-host installer build that ships it, and the
-# version of its libdoca-sdk-* packages. Change all three together.
-DOCA_RELEASE="3.6.1"
-DOCA_HOST_BUILD="016000-26.10"
-DOCA_SDK_VERSION="3.6.1007-1"
+# DOCA_RELEASE, DOCA_HOST_BUILD and DOCA_SDK_VERSION, shared with the Dockerfiles.
+# shellcheck disable=SC1091
+. "$(dirname "$0")/../contrib/doca.env"
 BUILD_TMP=$(mktemp -d)
 
 # DEPS_SANITIZE, when set (e.g. "address"), builds the C++ dependency stack that
