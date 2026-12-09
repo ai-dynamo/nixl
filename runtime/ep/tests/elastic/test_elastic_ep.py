@@ -853,6 +853,12 @@ def run_perf(
             tuple(torch.cuda.Event(enable_timing=True) for _ in range(4))
             for _ in range(20)
         ]
+        # CUDA events are initialized on their first record.
+        for sample in samples:
+            for event in sample:
+                event.record()
+        torch.cuda.synchronize()
+
         for start, dispatch_end, combine_start, end in samples:
             _prepare_benchmark(flush_l2=True, barrier=buffer.barrier)
             start.record()
