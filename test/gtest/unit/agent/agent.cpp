@@ -1834,6 +1834,7 @@ namespace agent {
         EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::NOTIF), "NOTIF");
         EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::TRACE_CONTEXT), "TRACE_CONTEXT");
         EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::XFER_CANCEL), "XFER_CANCEL");
+        EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::COMPLETION), "COMPLETION");
         EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::REMOTE |
                                        nixl_backend_capability_t::LOCAL),
                   "UNKNOWN");
