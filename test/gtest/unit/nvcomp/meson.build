@@ -17,6 +17,7 @@ nvcomp_frame_test = executable('nvcomp_frame_test',
     ['nvcomp_frame_test.cpp', '../main.cpp'],
     include_directories: include_directories('../../../../src/plugins/nvcomp'),
     dependencies: gtest_dep,
+    install: true,
 )
 test('nvcomp_frame', nvcomp_frame_test)
 
@@ -43,6 +44,7 @@ if is_variable('nvcomp_codec_dep')
             '-Xlinker=--wrap=cudaLaunchCooperativeKernel',
             '-Xlinker=--wrap=cudaFreeHost',
         ],
+        install: true,
     )
     test('nvcomp_encode', nvcomp_encode_test, timeout: 120)
 
@@ -54,6 +56,7 @@ if is_variable('nvcomp_codec_dep')
         link_language: 'cuda',
         build_rpath: nvcomp_lib_dir,
         link_args: nvcomp_cuda_fault_wrappers,
+        install: true,
     )
     test('nvcomp_decode', nvcomp_decode_test, timeout: 120)
 
@@ -63,6 +66,7 @@ if is_variable('nvcomp_codec_dep')
         dependencies: [nixl_dep, nixl_infra, nvcomp_dep, cuda_dep, gtest_dep],
         link_language: 'cuda',
         build_rpath: nvcomp_lib_dir,
+        install: true,
     )
     # The core's debug-only plugin list is unavailable in other test builds.
     # Stage the shared plugins in one directory for the public tests and their child.
@@ -105,6 +109,7 @@ if is_variable('nvcomp_codec_dep')
         link_language: 'cuda',
         build_rpath: nvcomp_lib_dir,
         link_args: nvcomp_cuda_fault_wrappers,
+        install: true,
     )
     nvcomp_leak_case = 'nvcompEngineTest.RepeatedConstructionReleasesDeviceMemory'
     test('nvcomp_engine', nvcomp_engine_test,
