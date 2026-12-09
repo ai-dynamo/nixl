@@ -638,6 +638,28 @@ nixlNoThreadProgressEngine::tryResumePendingRequests() const {
     flushSubmittedTasks(tasks_queued);
 }
 
+void
+nixlNoThreadProgressEngine::removePendingRequest(nixlDocaMemosBackendReqH *req_h) const {
+    if (req_h->isPending_) {
+        auto it = std::find(pendingRequests_.begin(), pendingRequests_.end(), req_h);
+        if (it != pendingRequests_.end()) {
+            pendingRequests_.erase(it);
+        }
+        req_h->isPending_ = false;
+        dropUnsubmittedTasks(req_h);
+    }
+}
+
+void
+nixlNoThreadProgressEngine::cancelRequest(nixlDocaMemosBackendReqH *req_h) const {
+    NIXL_LOCK_GUARD(lock_);
+    if (!req_h || !req_h->posted_ || req_h->allTasksCompleted()) {
+        return;
+    }
+    req_h->cancelled_.store(true, std::memory_order_release);
+    removePendingRequest(req_h);
+}
+
 nixl_status_t
 nixlNoThreadProgressEngine::releaseRequest(nixlDocaMemosBackendReqH *req_h) const {
     NIXL_LOCK_GUARD(lock_);
@@ -647,14 +669,7 @@ nixlNoThreadProgressEngine::releaseRequest(nixlDocaMemosBackendReqH *req_h) cons
         return NIXL_SUCCESS;
     }
 
-    if (req_h->isPending_) {
-        auto it = std::find(pendingRequests_.begin(), pendingRequests_.end(), req_h);
-        if (it != pendingRequests_.end()) {
-            pendingRequests_.erase(it);
-        }
-        req_h->isPending_ = false;
-        dropUnsubmittedTasks(req_h);
-    }
+    removePendingRequest(req_h);
 
     if (req_h->allTasksCompleted()) {
         delete req_h;
@@ -874,6 +889,41 @@ nixlThreadedProgressEngine::postXfer(nixlDocaMemosBackendReqH *req_h,
 }
 
 nixl_status_t
+nixlThreadedProgressEngine::checkXfer(nixlDocaMemosBackendReqH *req_h) const {
+    if (!req_h) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
+    if (!req_h->allTasksCompleted()) {
+        return NIXL_IN_PROG;
+    }
+
+    // The last callback can finish before the progress thread consumes an
+    // abort. Check under the same mutex used to enqueue and retire aborts so
+    // a terminal status also means the request can be released or reposted.
+    const std::lock_guard<std::mutex> g(queueMutex_);
+    if (req_h->abortQueued_) {
+        return NIXL_IN_PROG;
+    }
+    return nixlDocaMemosProgressEngine::checkXfer(req_h);
+}
+
+void
+nixlThreadedProgressEngine::cancelRequest(nixlDocaMemosBackendReqH *req_h) const {
+    {
+        const std::lock_guard<std::mutex> g(queueMutex_);
+        if (!req_h || !req_h->posted_ || req_h->allTasksCompleted() || req_h->abortQueued_ ||
+            req_h->cancelled_.load(std::memory_order_acquire)) {
+            return;
+        }
+        cancelledRequests_.push_back({req_h, false});
+        req_h->abortQueued_ = true;
+        req_h->cancelled_.store(true, std::memory_order_release);
+        hasNewWork_.store(true, std::memory_order_release);
+    }
+    wakeup_.notify_one();
+}
+
+nixl_status_t
 nixlThreadedProgressEngine::releaseRequest(nixlDocaMemosBackendReqH *req_h) const {
     nixl_status_t status;
     {
@@ -882,6 +932,11 @@ nixlThreadedProgressEngine::releaseRequest(nixlDocaMemosBackendReqH *req_h) cons
         if (!req_h->posted_) {
             delete req_h;
             return NIXL_SUCCESS;
+        }
+
+        // The progress thread still owns a cancellation reference.
+        if (req_h->abortQueued_) {
+            return NIXL_ERR_REPOST_ACTIVE;
         }
 
         auto it = std::find_if(producerVec_->begin(),
@@ -896,9 +951,6 @@ nixlThreadedProgressEngine::releaseRequest(nixlDocaMemosBackendReqH *req_h) cons
         // pendingRequests_ belongs to the progress thread, and the thread can
         // still touch a request just after its last task completes, so even a
         // completed request is freed on the thread.
-        if (req_h->abortQueued_) {
-            return NIXL_ERR_REPOST_ACTIVE;
-        }
         if (req_h->allTasksCompleted()) {
             cancelledRequests_.push_back({req_h, true});
             status = NIXL_SUCCESS;
@@ -1059,6 +1111,13 @@ nixlThreadedProgressEngine::progressThreadFunc() {
 
         while (!pendingRequests_.empty()) {
             auto *req_h = pendingRequests_.front();
+            if (req_h->cancelled_.load(std::memory_order_acquire)) {
+                pendingRequests_.pop_front();
+                req_h->isPending_ = false;
+                dropUnsubmittedTasks(req_h);
+                made_progress = true;
+                continue;
+            }
             bool completed;
             if (req_h->isExistQuery_) {
                 completed = trySubmitExistTask(req_h, tasks_queued);

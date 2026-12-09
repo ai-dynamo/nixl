@@ -162,6 +162,8 @@ public:
     // auto_complete_tasks set, as a real PE does while the device is busy.
     int pe_progress_stall_calls = 0;
     bool auto_complete_tasks = false;
+    // Wrap a successful STORE callback to exercise races during a progress pass.
+    std::function<void(const std::function<void()> &)> store_completion_hook;
 
     // Notification handle
     doca_notification_handle_t notification_handle = 100;
@@ -216,6 +218,7 @@ public:
         pe_progress_return = 0;
         pe_progress_stall_calls = 0;
         auto_complete_tasks = false;
+        store_completion_hook = {};
         notification_handle = 100;
     }
 

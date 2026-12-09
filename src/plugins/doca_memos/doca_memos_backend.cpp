@@ -314,7 +314,8 @@ nixlDocaMemosEngine::createProgressEngine(const nixlBackendInitParams *init_para
 }
 
 nixlDocaMemosEngine::nixlDocaMemosEngine(const nixlBackendInitParams *init_params)
-    : nixlBackendEngine(init_params, nixl_backend_capability_t::LOCAL) {
+    : nixlBackendEngine(init_params,
+                        nixl_backend_capability_t::LOCAL | nixl_backend_capability_t::XFER_CANCEL) {
 
     NIXL_INFO << "Initializing DOCA KV backend";
 
@@ -548,6 +549,11 @@ nixl_status_t
 nixlDocaMemosEngine::checkXfer(nixlBackendReqH *handle) const {
     auto req_h = static_cast<nixlDocaMemosBackendReqH *>(handle);
     return progressEngine_->checkXfer(req_h);
+}
+
+void
+nixlDocaMemosEngine::cancelXfer(nixlBackendReqH *handle) const {
+    progressEngine_->cancelRequest(static_cast<nixlDocaMemosBackendReqH *>(handle));
 }
 
 nixl_status_t
