@@ -97,11 +97,12 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
             const int dst_expert_idx = static_cast<int>(combined_topk_idx[token_idx * kNumTopk + lane_idx]);
             owner = dst_expert_idx >= 0 ? dst_expert_idx / num_experts_per_rank : -1;
             if constexpr (kDirection == kRecv) {
+                // Direct AFD replies use FFN roster order. Hybrid replies use the FFN's domain.
                 const int extent = topology::ffn_extent_rank(topo, owner);
                 if (extent < 0)
                     owner = -1;
                 else
-                    stored_dst_rank_idx = owner;
+                    stored_dst_rank_idx = is_direct ? owner : extent / num_scaleup_ranks;
             } else {
                 const int owner_slot = topology::rank_slot(topo, owner);
                 const int owner_domain = owner_slot / kNumMaxScaleupRanks, owner_position = owner_slot % kNumMaxScaleupRanks;
