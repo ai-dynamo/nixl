@@ -407,13 +407,12 @@ adaptive_dispatch_impl(
                             transport.put_value(dst, static_cast<int64_t>(expert_count[i]), peer);
                     }
                 }
-                // This is necessary, as the waited results will rewrite the shared memory
-                ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
-
                 // Zero-copy data waits for these bases, so notify must finish before joining the block's arrival.
                 if (not use_zero_copy)
                     end_sequence();
                 else {
+                    // Finish reading outgoing counts before reusing shared memory for incoming counts.
+                    ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
                     for (int dst = thread_idx; dst < num_scaleup_ranks; dst += kNumNotifyThreads) {
                         if (not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, dst))
                             continue;
