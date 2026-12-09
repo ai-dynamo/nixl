@@ -31,7 +31,6 @@ if [[ ! -f "$NIXL_PLUGIN_DIR/libplugin_UCX.so" ]]; then
     exit 1
 fi
 export NIXL_PREFIX="$prefix" NIXL_NO_STUBS_FALLBACK=1 NIXL_STORE_REQUIRE_NIXL=1
-export NIXL_PLUGIN_UCX_SGL_ENABLE=false
 export LD_LIBRARY_PATH="$nixl_lib:$ucx_lib:$NIXL_PLUGIN_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PKG_CONFIG_PATH="$nixl_lib/pkgconfig:$ucx_lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 
