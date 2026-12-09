@@ -604,7 +604,12 @@ else
     # so the release nixlbench installed above is the one the test drives.
     if [ -f tests/wqs_integration_test.cpp ]; then
         meson setup ${NIXLBENCH_BUILD_DIR}_tests -Dnixl_path=${INSTALL_DIR} -Dprefix=${INSTALL_DIR} --buildtype=debug
-        ninja -j"$NPROC" -C ${NIXLBENCH_BUILD_DIR}_tests tests/nixlbench_tests
-        cp ${NIXLBENCH_BUILD_DIR}_tests/tests/nixlbench_tests ${INSTALL_DIR}/bin/
+        # The target exists only when GoogleTest was found; a compile error still fails the build.
+        if meson introspect --targets ${NIXLBENCH_BUILD_DIR}_tests | grep -Eq '"name": ?"nixlbench_tests"'; then
+            ninja -j"$NPROC" -C ${NIXLBENCH_BUILD_DIR}_tests tests/nixlbench_tests
+            cp ${NIXLBENCH_BUILD_DIR}_tests/tests/nixlbench_tests ${INSTALL_DIR}/bin/
+        else
+            echo "nixlbench_tests target not defined (GoogleTest missing?); skipping WQS integration test build"
+        fi
     fi
 fi
