@@ -81,7 +81,9 @@ done
 kill -9 $REDIS_PID 2>/dev/null || true
 
 # WQS storage backend against the wqs_mock SDK (process-local store, single process, no service).
-if [ -f "${NIXL_PLUGIN_DIR}/libplugin_WQS.so" ]; then
+# Only when the plugin links the mock: a real SDK (WQS_INC_PATH/WQS_LIB_PATH) needs a live wqsd.
+wqs_store_lib=$(ldd "${NIXL_PLUGIN_DIR}/libplugin_WQS.so" 2>/dev/null | awk '/libwqs_store/ {print $3}')
+if [ -f "${NIXL_PLUGIN_DIR}/libplugin_WQS.so" ] && [ -n "${wqs_store_lib}" ] && grep -q shared_client_mock "${wqs_store_lib}"; then
     for op_type in READ WRITE; do
         run_nixlbench_one_worker --backend WQS --op_type $op_type --check_consistency \
             --wqs_unix_path /unused/wqs_mock --wqs_staging_pool_bytes 8388608
@@ -96,7 +98,7 @@ if [ -f "${NIXL_PLUGIN_DIR}/libplugin_WQS.so" ]; then
         echo "nixlbench_tests not built; skipping WQS integration test"
     fi
 else
-    echo "WQS plugin not built; skipping WQS nixlbench tests"
+    echo "WQS plugin not built or not linked to wqs_mock; skipping WQS nixlbench tests"
 fi
 
 if $HAS_GPU ; then
