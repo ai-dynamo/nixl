@@ -382,7 +382,7 @@ adaptive_combine_impl(nv_bfloat16* x,
         // Iterate until all scale-up peers finish
         int dst_scaleup_rank_idx = channel_idx;
         int stored_ll_idx[kNumScaleupRanksPerLane] = {}, stored_token_idx[kNumScaleupRanksPerLane] = {};
-        while (true) {
+        while (kDirection != kRecv) {
             // Load token indices in the list
             #pragma unroll
             for (int i = 0; i < kNumScaleupRanksPerLane; ++ i) {
