@@ -94,8 +94,6 @@ C++, Python, Rust, and Docker source builds, plus contribution guidance.
 
 ## Resources (Fern)
 Environment variables for core, etcd, telemetry, and backends, plus troubleshooting.
-Resources also includes examples of how other projects integrate NIXL in different topic areas.
-- [RL Post-Training](../../fern/docs/pages/resources/rl-post-training.md): Weight transfer designs and framework integrations for reinforcement learning post-training.
 - [Environment Variables](../../fern/docs/pages/resources/environment-variables.md): Complete reference for all NIXL environment variables covering core configuration, etcd, telemetry, and backend-specific settings.
 - [Troubleshooting](../../fern/docs/pages/resources/troubleshooting.md): Common errors, debugging steps, and solutions for NIXL build, runtime, and transfer issues.
 
