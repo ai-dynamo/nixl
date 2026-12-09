@@ -413,6 +413,27 @@ class nixl_agent:
             )
             return {}
 
+    def get_backend_capabilities(self, backend: str) -> list[str]:
+        """Get the capabilities of a backend.
+        Here, a backend means an initialized plugin. Capabilities belong to the
+        initialized backend and can depend on its initialization parameters.
+
+        Args:
+            backend: Name of the backend.
+
+        Returns:
+            List of capability names, such as "REMOTE" for operations with other
+            agents, "LOCAL" for operations within this agent, "NOTIF" for
+            notifications, "TRACE_CONTEXT" for carrying trace context, and
+            "XFER_CANCEL" for canceling in-flight transfers.
+        """
+        if backend not in self.backends:
+            logger.warning(
+                "Backend %s not instantiated to get its capabilities.", backend
+            )
+            return []
+        return self.agent.getBackendCapabilities(self.backends[backend])
+
     def create_backend(self, backend: str, initParams: dict[str, str] = {}):
         """Initialize a backend with the specified initialization parameters, described above.
 
@@ -742,7 +763,8 @@ class nixl_agent:
 
         Returns:
             nixlXferTraceInfo object, or None if the request has no trace identity, such as
-            when no tracing backend was active at its creation, or if the handle was released.
+            when no tracing backend was active at its creation, if its latest post was not
+            recorded, or if the handle was released.
         """
         if handle._released:
             return None

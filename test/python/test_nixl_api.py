@@ -211,9 +211,24 @@ def test_invalid_plugin_name(one_agent):
 
     backend_mems = one_agent.get_backend_mem_types("UVX")
     backend_params = one_agent.get_backend_mem_types("UVX")
+    backend_capabilities = one_agent.get_backend_capabilities("UVX")
 
     assert len(plugin_mems) == 0 and len(plugin_params) == 0
     assert len(backend_mems) == 0 and len(backend_params) == 0
+    assert len(backend_capabilities) == 0
+
+
+def test_backend_capabilities(one_agent, backend_name):
+    expected = {
+        "UCX": ["REMOTE", "LOCAL", "NOTIF", "TRACE_CONTEXT"],
+        "LIBFABRIC": ["REMOTE", "LOCAL", "NOTIF"],
+        "POSIX": ["LOCAL"],
+    }
+    capabilities = one_agent.get_backend_capabilities(backend_name)
+
+    # Every backend supports operations within or across agents.
+    assert capabilities
+    assert set(expected.get(backend_name, [])) <= set(capabilities)
 
 
 def test_invalid_backend_name_creation(one_agent):
@@ -840,20 +855,31 @@ def test_xfer_trace_info_without_tracing(monkeypatch, backend_name):
 @requires_nvtx_plugin
 def test_xfer_trace_info_counts_posts(monkeypatch, backend_name):
     monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
-    monkeypatch.setenv("NIXL_TRACE_SAMPLE_RATIO", "0")
+    monkeypatch.setenv("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1")
+    monkeypatch.setenv("NIXL_TRACE_SAMPLE_RATIO", "1")
     with _xfer_handle(backend_name) as (agent, handle):
-        request_id, execution, traceparent = _trace_info(agent, handle)
+        request_id, execution, _ = _trace_info(agent, handle)
         assert request_id != 0 and execution == 0
-        match = _TRACEPARENT.fullmatch(traceparent)
-        assert match and match["flags"] == "02"
         for expected in (1, 2):
             _post_to_done(agent, handle)
-            assert _trace_info(agent, handle) == (request_id, expected, traceparent)
+            assert _trace_info(agent, handle)[:2] == (request_id, expected)
+
+
+@requires_nvtx_plugin
+def test_xfer_trace_info_unsampled_request_has_none(monkeypatch, backend_name):
+    monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
+    monkeypatch.setenv("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1")
+    monkeypatch.setenv("NIXL_TRACE_SAMPLE_RATIO", "0")
+    with _xfer_handle(backend_name) as (agent, handle):
+        assert agent.get_xfer_trace_info(handle) is None
+        _post_to_done(agent, handle)
+        assert agent.get_xfer_trace_info(handle) is None
 
 
 @requires_nvtx_plugin
 def test_xfer_trace_info_prepped_handle(monkeypatch, backend_name):
     monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
+    monkeypatch.setenv("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1")
     with _xfer_handle(backend_name, prepped=True) as (agent, handle):
         request_id, execution, _ = _trace_info(agent, handle)
         assert request_id != 0 and execution == 0
@@ -864,6 +890,7 @@ def test_xfer_trace_info_prepped_handle(monkeypatch, backend_name):
 @requires_nvtx_plugin
 def test_xfer_trace_info_sampled_posts_differ(monkeypatch, backend_name):
     monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
+    monkeypatch.setenv("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1")
     monkeypatch.setenv("NIXL_TRACE_SAMPLE_RATIO", "1")
     with _xfer_handle(backend_name) as (agent, handle):
         posts = []
@@ -879,6 +906,7 @@ def test_xfer_trace_info_sampled_posts_differ(monkeypatch, backend_name):
 @requires_nvtx_plugin
 def test_xfer_trace_info_after_release(monkeypatch, backend_name):
     monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
+    monkeypatch.setenv("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1")
     with _xfer_handle(backend_name) as (agent, handle):
         assert agent.get_xfer_trace_info(handle) is not None
         agent.release_xfer_handle(handle)
@@ -888,6 +916,7 @@ def test_xfer_trace_info_after_release(monkeypatch, backend_name):
 @requires_nvtx_plugin
 def test_xfer_trace_info_is_a_read_only_snapshot(monkeypatch, backend_name):
     monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
+    monkeypatch.setenv("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1")
     with _xfer_handle(backend_name) as (agent, handle):
         _post_to_done(agent, handle)
         info = agent.get_xfer_trace_info(handle)

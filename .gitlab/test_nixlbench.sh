@@ -52,8 +52,7 @@ cd ${INSTALL_DIR}
 DEFAULT_NB_PARAMS="--filepath /tmp --total_buffer_size 80000000 --start_block_size 16384 --max_block_size 16384 --start_batch_size 4 --max_batch_size 4"
 
 run_nixlbench_one_worker() {
-    args="$@"
-    ./bin/nixlbench $DEFAULT_NB_PARAMS $args
+    ./bin/nixlbench $DEFAULT_NB_PARAMS "$@"
 }
 
 for op_type in READ WRITE; do
@@ -61,8 +60,18 @@ for op_type in READ WRITE; do
 done
 
 
+# Both phases are below pipeline depth, and measurement is shorter than warmup.
+(
+    REGRESSION_DIR=$(mktemp -d)
+    trap 'rm -rf "$REGRESSION_DIR"' EXIT
+    run_nixlbench_one_worker --backend POSIX --op_type WRITE --check_consistency \
+        --filenames "$REGRESSION_DIR/pipeline" --total_buffer_size 262144 \
+        --num_threads 1 --pipeline_depth 4 --num_iter 2 --warmup_iter 3 \
+        --large_blk_iter_ftr 1
+)
+
 # REDIS storage backend: single-process, no peer, no runtime coordinator needed
-trap 'kill -9 ${REDIS_PID:-} 2>/dev/null || true' EXIT
+trap 'kill -9 ${REDIS_PID:-} 2>/dev/null || true; rm -f ${failover_log:-}' EXIT
 start_redis_server
 
 for op_type in READ WRITE; do
@@ -102,6 +111,30 @@ for op_type in READ WRITE; do
         done
     done
 done
+
+# UCX failover error handling needs an active RDMA port.
+if ls /dev/infiniband/uverbs* >/dev/null 2>&1 && ibv_devinfo 2>/dev/null | grep -q PORT_ACTIVE; then
+    failover_log=$(mktemp)
+    failover_rc=0
+    NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE=failover NIXL_LOG_LEVEL=DEBUG \
+        run_nixlbench_two_workers_asio --backend UCX --op_type WRITE --initiator_seg_type DRAM --target_seg_type DRAM --check_consistency \
+        >"$failover_log" 2>&1 || failover_rc=$?
+    cat "$failover_log"
+    if grep -q 'Invalid error handling mode: failover' "$failover_log"; then
+        echo "NIXL is built without UCX failover support, skipping UCX failover nixlbench test"
+    else
+        [ "$failover_rc" -eq 0 ]
+        # Both workers must use failover, and UCX must not report errors. Without a usable GPU,
+        # UCX CUDA support reports a cuDeviceGetCount failure that does not affect the test.
+        [ "$(grep -c 'UCX error handling mode failover$' "$failover_log")" -ge 2 ]
+        if grep -E 'UCX error handling mode (none|peer)$' "$failover_log" ||
+           grep -E 'UCX +(ERROR|DIAG)' "$failover_log" | grep -v 'cuDeviceGetCount'; then
+            exit 1
+        fi
+    fi
+else
+    echo "No active RDMA port, skipping UCX failover nixlbench test"
+fi
 
 # TODO: remove this once https://github.com/ai-dynamo/nixl/issues/1999 is fixed
 # Skip UCCL nixlbench transfer tests to reduce CI flakiness
@@ -213,7 +246,7 @@ if $HAS_GPU ; then
             done
         done
     done
-    # Device API GET on the native QP pool (build.sh enables it with DOCA 3.5+):
+    # Device API GET on the device GET QPs (build.sh enables it with DOCA 3.5+):
     # 4 THREAD-level groups and 2 WARP-level groups, sharing 2 channels.
     if pkg-config --atleast-version=3.5 doca-gpunetio 2>/dev/null; then
         for num_threads in 4 64; do

@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Phase 1: Initialization
+# Solid arrows: requests. Dashed arrows: results or observed completion.
+shape: sequence-diagram
+
+actor0: "Application"
+actor1: "NSClient"
+actor2: "NIXL"
+actor3: "Manager"
+
+actor1 -> actor2: "Register regions"
+actor2 -> actor1: "Registration and metadata" {style.stroke-dash: 6}
+actor1 -> actor3: "Publish Global Segments"
+actor3 -> actor1: "Registration accepted" {style.stroke-dash: 6}
+actor0 -> actor1: "Attach through Unix socket"
+actor1 -> actor0: "Staging mapping and session" {style.stroke-dash: 6}
