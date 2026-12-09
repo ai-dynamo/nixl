@@ -606,7 +606,7 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
                                const std::string &name,
                                nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy,
                                ucp_err_handling_mode_t err_handling_mode,
-                               std::string_view device_memory_type)
+                               std::optional<ucs_memory_type_t> required_device_type)
     : mtType_(makeMtType(prog_thread, sync_mode)),
       ucpVersion_(makeUcpVersion()),
       name_(name),
@@ -621,7 +621,7 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
         ucp_params.name = name_.c_str();
     }
 #ifdef HAVE_UCX_GPU_DEVICE_API
-    if (device_memory_type.empty()) {
+    if (!required_device_type) {
         ucp_params.features |= UCP_FEATURE_DEVICE;
     }
 #endif
@@ -645,11 +645,11 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
     config.modify("RNDV_THRESH", "inf");
     config.modify("MAX_RMA_RAILS", (ucpVersion_ >= UCP_VERSION(1, 24)) ? "2,assigned:auto" : "2");
     config.modify("IB_PCI_RELAXED_ORDERING", "try");
-    if (device_memory_type.empty()) {
+    if (!required_device_type) {
         config.modify("CUDA_IPC_ENABLE_GET_ZCOPY", "on");
     }
 
-    if (device_memory_type.empty() || device_memory_type == "rocm") {
+    if (!required_device_type || *required_device_type == UCS_MEMORY_TYPE_ROCM) {
         // rocm_ipc reports a 128-byte minimum zero-copy size by default, and
         // UCP's put/get zero-copy protocols only accept lanes whose minimum is
         // 0. Without this, GPU-to-GPU RMA on AMD never uses rocm_ipc (XGMI)
@@ -661,7 +661,7 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
     // provides without the need of strict order key.
     config.modify("RC_FENCE", "none");
 
-    if (device_memory_type.empty() && ucpVersion_ >= UCP_VERSION(1, 21)) {
+    if (!required_device_type && ucpVersion_ >= UCP_VERSION(1, 21)) {
         config.modify("RC_GDA_NUM_CHANNELS", std::to_string(num_device_channels));
         config.modify("MAX_HCA_PER_GPU", "auto");
     }
@@ -709,7 +709,7 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
     }
 
     ctx.reset(new_ctx);
-    if (!device_memory_type.empty()) {
+    if (required_device_type) {
         ucp_context_attr_t attr{};
         attr.field_mask = UCP_ATTR_FIELD_MEMORY_TYPES;
         const auto query_status = ucp_context_query(ctx.get(), &attr);
@@ -717,26 +717,16 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
             throw std::runtime_error("Failed to query UCX memory capabilities: " +
                                      std::string(ucs_status_string(query_status)));
         }
-        if (device_memory_type == "musa") {
-#ifdef HAVE_UCX_MUSA_MEMORY_TYPE
-            constexpr auto musa_type = static_cast<unsigned>(UCS_MEMORY_TYPE_MUSA);
-            if (musa_type < std::numeric_limits<uint64_t>::digits &&
-                (attr.memory_types & (uint64_t{1} << musa_type))) {
-                requiredDeviceMemoryType_ = musa_type;
-            }
-#endif
-        } else {
-            requiredDeviceMemoryType_ =
-                nixl::ucx::findDeviceMemoryType({ucs_memory_type_names, UCS_MEMORY_TYPE_LAST},
-                                                device_memory_type,
-                                                attr.memory_types,
-                                                UCS_MEMORY_TYPE_HOST);
-        }
-        if (!requiredDeviceMemoryType_) {
+        if (!UCS_BIT_GET(attr.memory_types, *required_device_type)) {
+            const auto type_index = static_cast<unsigned>(*required_device_type);
+            const bool named =
+                type_index < UCS_MEMORY_TYPE_LAST && ucs_memory_type_names[type_index] != nullptr;
+            const char *type_name = named ? ucs_memory_type_names[type_index] : "unknown";
             throw std::runtime_error("UCX does not advertise required device memory type '" +
-                                     std::string(device_memory_type) +
+                                     std::string(type_name) +
                                      "'. Install and enable a matching UCX provider.");
         }
+        requiredDeviceMemoryType_ = required_device_type;
     } else {
         resolveMemoryTypeConfig();
     }

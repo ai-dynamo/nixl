@@ -399,10 +399,11 @@ nixlUcxDedicatedThread::nixlUcxDedicatedThread(nixlUcxEngine *engine,
 
 } // namespace
 
-nixlUcxThreadPoolEngine::nixlUcxThreadPoolEngine(const nixlBackendInitParams &init_params,
-                                                 size_t num_threads,
-                                                 nixl::ucx::MemoryRegistrationPolicy policy)
-    : nixlUcxThreadEngine(init_params, num_threads, std::move(policy)),
+nixlUcxThreadPoolEngine::nixlUcxThreadPoolEngine(
+    const nixlBackendInitParams &init_params,
+    size_t num_threads,
+    std::optional<ucs_memory_type_t> required_device_type)
+    : nixlUcxThreadEngine(init_params, num_threads, required_device_type),
       splitBatchSize_(
           std::max<size_t>(num_threads,
                            nixl::getBackendParamDefaulted(init_params.customParams,

@@ -120,8 +120,8 @@ private:
 
 nixlUcxThreadEngine::nixlUcxThreadEngine(const nixlBackendInitParams &init_params,
                                          size_t num_dedicated_workers,
-                                         nixl::ucx::MemoryRegistrationPolicy policy)
-    : nixlUcxEngine(init_params, num_dedicated_workers, std::move(policy)) {
+                                         std::optional<ucs_memory_type_t> required_device_type)
+    : nixlUcxEngine(init_params, num_dedicated_workers, required_device_type) {
     if (!init_params.enableProgTh) {
         return;
     }

@@ -80,13 +80,8 @@ errHandlingModeFromParams(const nixl_b_params_t *custom_params) {
  *****************************************/
 
 std::unique_ptr<nixlUcxEngine>
-nixlUcxEngine::create(const nixlBackendInitParams &init_params) {
-    return createWithMemoryPolicy(init_params, {});
-}
-
-std::unique_ptr<nixlUcxEngine>
-nixlUcxEngine::createWithMemoryPolicy(const nixlBackendInitParams &init_params,
-                                      nixl::ucx::MemoryRegistrationPolicy policy) {
+nixlUcxEngine::create(const nixlBackendInitParams &init_params,
+                      std::optional<ucs_memory_type_t> required_device_type) {
     nixlUcxEngine *engine;
     const size_t num_threads =
         nixl::getBackendParamDefaulted(init_params.customParams, "num_threads", 0u);
@@ -101,35 +96,33 @@ nixlUcxEngine::createWithMemoryPolicy(const nixlBackendInitParams &init_params,
             nixl::throwRuntimeError(
                 "num_threads is not supported with device_proxy=true; use proxy_thread_count");
         }
-        if (policy.isStrict() || policy.validate) {
-            nixl::throwRuntimeError("A memory policy is not supported with device_proxy=true");
+        if (required_device_type) {
+            nixl::throwRuntimeError(
+                "A required device memory type is not supported with device_proxy=true");
         }
         engine = new nixl::ucx::proxyEngine(init_params, proxy_config);
     } else if (num_threads > 0) {
-        engine = new nixlUcxThreadPoolEngine(init_params, num_threads, std::move(policy));
+        engine = new nixlUcxThreadPoolEngine(init_params, num_threads, required_device_type);
     } else if (init_params.enableProgTh) {
-        engine = new nixlUcxThreadEngine(init_params, 0, std::move(policy));
+        engine = new nixlUcxThreadEngine(init_params, 0, required_device_type);
     } else {
-        engine = new nixlUcxEngine(init_params, 0, std::move(policy));
+        engine = new nixlUcxEngine(init_params, 0, required_device_type);
     }
     return std::unique_ptr<nixlUcxEngine>(engine);
 }
 
 nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
                              size_t num_dedicated_workers,
-                             nixl::ucx::MemoryRegistrationPolicy policy)
+                             std::optional<ucs_memory_type_t> required_device_type)
     : nixlBackendEngine(&init_params,
                         nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::LOCAL |
                             nixl_backend_capability_t::NOTIF |
                             nixl_backend_capability_t::TRACE_CONTEXT),
-      memoryPolicy_(std::move(policy)),
+      requiredDeviceType_(required_device_type),
       errHandlingMode_(errHandlingModeFromParams(init_params.customParams)),
       sharedWorkerIndex_(1),
-      sglEnabled_(!memoryPolicy_.isStrict() && sglEnabledFromConfig(errHandlingMode_)),
+      sglEnabled_(!requiredDeviceType_ && sglEnabledFromConfig(errHandlingMode_)),
       traceSink_(init_params.traceSink) {
-    if (memoryPolicy_.validate && !memoryPolicy_.isStrict()) {
-        throw std::invalid_argument("A memory policy must name its required device memory type");
-    }
     NIXL_DEBUG << "UCX error handling mode " << ucx_err_mode_to_string(errHandlingMode_);
     std::vector<std::string> devs; /* Empty vector */
     nixl_b_params_t *custom_params = init_params.customParams;
@@ -173,9 +166,9 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
                                           localAgent,
                                           vram_memtype_hint_policy,
                                           errHandlingMode_,
-                                          memoryPolicy_.device_memory_type);
+                                          requiredDeviceType_);
 
-    if (!memoryPolicy_.isStrict()) {
+    if (!requiredDeviceType_) {
         uc->warnAboutHardwareSupportMismatch();
     }
 
@@ -271,9 +264,11 @@ nixlUcxEngine::registerMem(const nixlBlobDesc &mem,
                            nixlBackendMD *&out) {
     out = nullptr;
     try {
-        const auto status = memoryPolicy_.validateBeforeMap(mem, nixl_mem);
-        if (status != NIXL_SUCCESS) {
-            return status;
+        if (requiredDeviceType_) {
+            const auto status = nixl::ucx::validateMemoryDescriptor(mem, nixl_mem);
+            if (status != NIXL_SUCCESS) {
+                return status;
+            }
         }
         auto priv = std::make_unique<nixlUcxPrivateMetadata>();
         if (uc->memReg(reinterpret_cast<void *>(mem.addr), mem.len, priv->mem, nixl_mem) != 0) {
@@ -377,11 +372,15 @@ nixl_status_t nixlUcxEngine::loadRemoteMD (const nixlBlobDesc &input,
                                            nixlBackendMD* &output)
 {
     output = nullptr;
-    if (!nixl::ucx::validMemoryRange(input.addr, input.len)) {
-        return NIXL_ERR_INVALID_PARAM;
-    }
-    if (memoryPolicy_.isStrict() && nixl_mem != DRAM_SEG && nixl_mem != VRAM_SEG) {
-        return NIXL_ERR_NOT_SUPPORTED;
+    // Stock UCX registers a zero-length DRAM_SEG and packs a key for it. Rejecting
+    // that descriptor here fails the whole metadata import, including real buffers.
+    if (requiredDeviceType_) {
+        if (!nixl::ucx::validMemoryRange(input.addr, input.len)) {
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        if (nixl_mem != DRAM_SEG && nixl_mem != VRAM_SEG) {
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
     }
     return internalMDHelper(input.metaInfo, remote_agent, output);
 }
@@ -905,7 +904,7 @@ nixl_status_t
 nixlUcxEngine::prepMemView(const nixl_remote_meta_dlist_t &dlist,
                            nixlMemViewH &mvh,
                            const nixl_opt_b_args_t *opt_args) const {
-    if (memoryPolicy_.isStrict()) {
+    if (requiredDeviceType_) {
         return NIXL_ERR_NOT_SUPPORTED;
     }
     return prepMemViewImpl(dlist, mvh, opt_args, "remote");
@@ -915,7 +914,7 @@ nixl_status_t
 nixlUcxEngine::prepMemView(const nixl_meta_dlist_t &dlist,
                            nixlMemViewH &mvh,
                            const nixl_opt_b_args_t *opt_args) const {
-    if (memoryPolicy_.isStrict()) {
+    if (requiredDeviceType_) {
         return NIXL_ERR_NOT_SUPPORTED;
     }
     return prepMemViewImpl(dlist, mvh, opt_args, "local");

@@ -111,13 +111,11 @@ private:
 
 class nixlUcxEngine : public nixlBackendEngine {
 public:
+    // nullopt keeps stock UCX. A value requires that UCX memory type and enables the
+    // strict descriptor checks. The caller passes the ucs_memory_type_t directly.
     static std::unique_ptr<nixlUcxEngine>
-    create(const nixlBackendInitParams &init_params);
-
-    // Provider callbacks are internal C++ state, not string-valued plugin ABI options.
-    static std::unique_ptr<nixlUcxEngine>
-    createWithMemoryPolicy(const nixlBackendInitParams &init_params,
-                           nixl::ucx::MemoryRegistrationPolicy policy);
+    create(const nixlBackendInitParams &init_params,
+           std::optional<ucs_memory_type_t> required_device_type = std::nullopt);
 
     ~nixlUcxEngine();
 
@@ -265,7 +263,7 @@ protected:
 
     nixlUcxEngine(const nixlBackendInitParams &init_params,
                   size_t num_dedicated_workers = 0,
-                  nixl::ucx::MemoryRegistrationPolicy policy = {});
+                  std::optional<ucs_memory_type_t> required_device_type = std::nullopt);
 
     notif_list_t notifList_;
 
@@ -323,7 +321,7 @@ private:
     getWorkerIdFromOptArgs(const nixl_opt_b_args_t &opt_args) const noexcept;
 
     /* UCX data */
-    const nixl::ucx::MemoryRegistrationPolicy memoryPolicy_;
+    const std::optional<ucs_memory_type_t> requiredDeviceType_;
     std::unique_ptr<nixlUcxContext> uc;
     std::vector<std::unique_ptr<nixlUcxWorker>> workers_;
     size_t numSharedWorkers_;
