@@ -25,8 +25,7 @@ public:
     // `(region base, device, world rank, registered bytes)`
     using peer_info_t = std::tuple<uint64_t, int, int, uint64_t>;
 
-    buffer(int64_t num_buffer_bytes,
-           bool allow_multiple_reduction,
+    buffer(bool allow_multiple_reduction,
            bool use_fp8_dispatch,
            bool prefer_overlap_with_compute,
            int num_cpu_timeout_secs, int num_gpu_timeout_secs,
@@ -127,6 +126,8 @@ public:
                                          bool use_fp8_dispatch,
                                          bool allow_multiple_reduction, int num_zero_copy_slots);
 
+    int64_t get_num_bytes() const;
+
     std::tuple<torch::Tensor, std::optional<torch::Tensor>,
                std::optional<torch::Tensor>, std::optional<torch::Tensor>,
                std::optional<torch::Tensor>,
@@ -174,6 +175,19 @@ public:
     static constexpr int kNumZeroCopyThreshold = 1024;
 
 private:
+    struct BufferSizes {
+        int64_t shared_bytes;
+        int64_t direct_combine_bytes;
+        int64_t zero_copy_slot_bytes;
+
+        int64_t arena_bytes() const { return shared_bytes + direct_combine_bytes; }
+        int64_t total_bytes(int num_zero_copy_slots) const;
+    };
+
+    static BufferSizes calculate_buffer_sizes(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
+                                               int num_max_tokens_per_rank, int hidden, int num_topk,
+                                               bool use_fp8_dispatch, bool allow_multiple_reduction);
+
     topology::EPTopology make_topology(int mode, uint32_t scaleout_mask, const topology::ScaleupMask& scaleup_mask) const;
 
     void publish_topology(const topology::EPTopology& next, const at::cuda::CUDAStream& stream);
@@ -182,11 +196,9 @@ private:
     const topology::EPTopology& active_rank_topology() const;
 
     // Registered region: [workspace][communication buffer, including optional direct combine tail][zero-copy output slots].
-    int64_t num_buffer_bytes;
-    int64_t direct_combine_bytes = 0;
+    BufferSizes buffer_sizes{};
     void* buffer_ptr;
     uint8_t* zero_copy_base = nullptr;
-    int64_t zero_copy_slot_bytes = 0;
     const int num_zero_copy_slots, zero_copy_num_max_tokens;
 
     // Destructor settings

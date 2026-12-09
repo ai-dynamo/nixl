@@ -28,8 +28,7 @@ namespace nixl::runtime::ep::elastic {
 
 using namespace adaptive;
 
-buffer::buffer(int64_t num_buffer_bytes,
-               bool allow_multiple_reduction,
+buffer::buffer(bool allow_multiple_reduction,
                bool use_fp8_dispatch,
                bool prefer_overlap_with_compute,
                int num_cpu_timeout_secs, int num_gpu_timeout_secs,
@@ -40,7 +39,6 @@ buffer::buffer(int64_t num_buffer_bytes,
                int num_experts_per_rank, int num_launch_sms,
                int num_max_tokens_per_rank, int hidden, int num_topk,
                int num_zero_copy_slots):
-    num_buffer_bytes(num_buffer_bytes),
     num_zero_copy_slots(num_zero_copy_slots),
     zero_copy_num_max_tokens(num_max_tokens_per_rank),
     explicitly_destroy(explicitly_destroy),
@@ -51,16 +49,6 @@ buffer::buffer(int64_t num_buffer_bytes,
     max_num_scaleout_ranks(max_num_scaleout_ranks), max_num_scaleup_ranks(max_num_scaleup_ranks),
     num_experts_per_rank(num_experts_per_rank),
     num_launch_sms(num_launch_sms) {
-    NIXL_DEBUG << "Initializing NIXL runtime ep buffer with " << num_buffer_bytes << " bytes at world rank " << world_rank;
-
-    // Check buffer bytes alignment (2 MB)
-    EP_HOST_ASSERT(num_buffer_bytes > 0 and num_buffer_bytes % kNumAlignmentBytes == 0);
-    zero_copy_slot_bytes = get_zero_copy_slot_bytes(max_num_scaleout_ranks, max_num_scaleup_ranks,
-                                                   num_max_tokens_per_rank, hidden, num_topk, use_fp8_dispatch);
-    EP_HOST_ASSERT(num_zero_copy_slots >= 0);
-    const int64_t zero_copy_bytes = math::align(zero_copy_slot_bytes * num_zero_copy_slots, kNumAlignmentBytes);
-    this->num_buffer_bytes -= zero_copy_bytes;
-    EP_HOST_ASSERT(this->num_buffer_bytes > 0);
     EP_HOST_ASSERT(2 <= num_launch_sms and num_launch_sms <= topology::kNumMaxLaunchSMs and num_launch_sms % 2 == 0 and
                    "`num_launch_sms` must be even, between 2 and 64");
 
@@ -71,16 +59,6 @@ buffer::buffer(int64_t num_buffer_bytes,
     // Capacity and wire-format settings must match across peers.
     EP_HOST_ASSERT(0 < max_num_scaleout_ranks and max_num_scaleout_ranks <= topology::kNumMaxScaleoutRanksCap and
                    0 < max_num_scaleup_ranks and max_num_scaleup_ranks <= topology::kNumMaxScaleupRanksCap and "Bad declared maximum world");
-    if (max_num_scaleout_ranks == 1) {
-        const auto [recv_bytes, send_bytes] = get_buffer_arena_sizes(num_max_tokens_per_rank, hidden, num_topk,
-            allow_multiple_reduction, use_fp8_dispatch, max_num_scaleout_ranks, max_num_scaleup_ranks);
-        const auto requested = get_direct_combine_bytes(num_max_tokens_per_rank, hidden, num_topk,
-            max_num_scaleout_ranks, max_num_scaleup_ranks, allow_multiple_reduction);
-        // Preserve the full rounded ordinary arena, including when a native caller supplies an older size.
-        const auto shared_bytes = math::align(recv_bytes + send_bytes, kNumAlignmentBytes);
-        direct_combine_bytes = std::min(math::align(requested, kNumAlignmentBytes),
-                                        std::max<int64_t>(0, this->num_buffer_bytes - shared_bytes));
-    }
     max_num_ranks = max_num_scaleout_ranks * max_num_scaleup_ranks;
     EP_HOST_ASSERT(0 <= world_rank and world_rank < max_num_ranks and
                    "World rank is outside the declared maximum world");
@@ -91,10 +69,17 @@ buffer::buffer(int64_t num_buffer_bytes,
     EP_HOST_ASSERT(static_cast<int64_t>(max_num_ranks) * num_experts_per_rank <= layout::WorkspaceLayout::kNumMaxExperts and
                    "The declared maximum world's physical expert slots exceed workspace capacity");
 
+    buffer_sizes = calculate_buffer_sizes(max_num_scaleout_ranks, max_num_scaleup_ranks, num_max_tokens_per_rank,
+                                          hidden, num_topk, use_fp8_dispatch, allow_multiple_reduction);
+    const auto num_bytes = get_num_bytes();
+    EP_HOST_ASSERT(num_bytes > 0 and num_bytes % kNumAlignmentBytes == 0);
+    EP_HOST_ASSERT(buffer_sizes.arena_bytes() > 0);
+    NIXL_DEBUG << "Initializing NIXL runtime ep buffer with " << num_bytes << " bytes at world rank " << world_rank;
+
     // One symmetric region includes the output slots so peers can address them over NVLink.
     this->nixl_context = std::make_shared<nixl::NIXLEPContext>(
         agent_name_prefix + "_" + std::to_string(world_rank), world_rank, max_num_ranks,
-        max_num_scaleup_ranks, num_workspace_bytes + num_buffer_bytes, num_nixl_channels);
+        max_num_scaleup_ranks, num_workspace_bytes + num_bytes, num_nixl_channels);
     workspace = this->nixl_context->region_base();
 
     // Topology descriptor (`EPTopology`); Python derives its mode from the active domains.
@@ -114,7 +99,7 @@ buffer::buffer(int64_t num_buffer_bytes,
 
     // Assign workspaces and buffers
     buffer_ptr = static_cast<uint8_t*>(workspace) + num_workspace_bytes;
-    zero_copy_base = static_cast<uint8_t*>(buffer_ptr) + this->num_buffer_bytes;
+    zero_copy_base = static_cast<uint8_t*>(buffer_ptr) + buffer_sizes.arena_bytes();
     CUDA_RUNTIME_CHECK(cudaMemset(workspace, 0, num_workspace_bytes));
 
     if (jit::Compiler::profiling_enabled()) {
@@ -491,11 +476,11 @@ void* buffer::get_small_combine_buffer(int num_max_tokens_per_rank, int hidden, 
     // Hybrid capacity reserves at least two domains' scale-up rows. Direct dispatch fits in the first
     // half for every accepted shape, leaving the second half free even if successive handles differ.
     if (max_num_scaleout_ranks > 1)
-        return math::advance_ptr(buffer_ptr, num_buffer_bytes / 2);
-    if (direct_combine_bytes == 0 or get_direct_combine_bytes(num_max_tokens_per_rank, hidden, num_topk,
-            max_num_scaleout_ranks, max_num_scaleup_ranks, allow_multiple_reduction) > direct_combine_bytes)
+        return math::advance_ptr(buffer_ptr, buffer_sizes.arena_bytes() / 2);
+    if (buffer_sizes.direct_combine_bytes == 0 or get_direct_combine_bytes(num_max_tokens_per_rank, hidden, num_topk,
+            max_num_scaleout_ranks, max_num_scaleup_ranks, allow_multiple_reduction) > buffer_sizes.direct_combine_bytes)
         return nullptr;
-    return math::advance_ptr(buffer_ptr, num_buffer_bytes - direct_combine_bytes);
+    return math::advance_ptr(buffer_ptr, buffer_sizes.shared_bytes);
 }
 
 std::tuple<int64_t, int64_t> buffer::get_buffer_arena_sizes(int num_max_tokens_per_rank, int hidden, int num_topk,
@@ -513,9 +498,8 @@ std::tuple<int64_t, int64_t> buffer::get_buffer_arena_sizes(int num_max_tokens_p
 int64_t buffer::get_send_buffer_offset(int num_max_tokens_per_rank, int hidden, int num_topk) const {
     const auto [num_recv_bytes, num_send_bytes] = get_buffer_arena_sizes(
         num_max_tokens_per_rank, hidden, num_topk, allow_multiple_reduction, use_fp8_dispatch, max_num_scaleout_ranks, max_num_scaleup_ranks);
-    const auto shared_bytes = num_buffer_bytes - direct_combine_bytes;
-    EP_HOST_ASSERT(num_recv_bytes + num_send_bytes <= shared_bytes);
-    return shared_bytes - num_send_bytes;
+    EP_HOST_ASSERT(num_recv_bytes + num_send_bytes <= buffer_sizes.shared_bytes);
+    return buffer_sizes.shared_bytes - num_send_bytes;
 }
 
 int64_t buffer::get_zero_copy_slot_bytes(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
@@ -531,13 +515,10 @@ int64_t buffer::get_zero_copy_slot_bytes(int max_num_scaleout_ranks, int max_num
                     layout::ZeroCopyLayout(rows, hidden, hidden / sizeof(sf_pack_t), num_topk).get_num_bytes());
 }
 
-int64_t buffer::calculate_buffer_size(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
-                                      int num_max_tokens_per_rank, int hidden,
-                                      int num_topk,
-                                      bool use_fp8_dispatch,
-                                      bool allow_multiple_reduction, int num_zero_copy_slots) {
+buffer::BufferSizes buffer::calculate_buffer_sizes(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
+                                                    int num_max_tokens_per_rank, int hidden, int num_topk,
+                                                    bool use_fp8_dispatch, bool allow_multiple_reduction) {
     EP_HOST_ASSERT(num_max_tokens_per_rank > 0 and hidden > 0);
-    EP_HOST_ASSERT(num_zero_copy_slots >= 0);
 
     // The worst case SF bytes must be less than the main part
     EP_HOST_ASSERT(get_max_num_fp8_sf_packs(hidden) * sizeof(sf_pack_t) <= hidden);
@@ -549,9 +530,24 @@ int64_t buffer::calculate_buffer_size(int max_num_scaleout_ranks, int max_num_sc
                                                     num_max_tokens_per_rank, hidden, num_topk, use_fp8_dispatch);
     const auto direct_bytes = get_direct_combine_bytes(num_max_tokens_per_rank, hidden, num_topk,
         max_num_scaleout_ranks, max_num_scaleup_ranks, allow_multiple_reduction);
-    return math::align(num_recv_bytes + num_send_bytes, kNumAlignmentBytes) +
-           math::align(direct_bytes, kNumAlignmentBytes) +
-           math::align(slot_bytes * num_zero_copy_slots, kNumAlignmentBytes);
+    return {math::align(num_recv_bytes + num_send_bytes, kNumAlignmentBytes),
+            math::align(direct_bytes, kNumAlignmentBytes), slot_bytes};
+}
+
+int64_t buffer::BufferSizes::total_bytes(int num_zero_copy_slots) const {
+    EP_HOST_ASSERT(num_zero_copy_slots >= 0);
+    return arena_bytes() + math::align(zero_copy_slot_bytes * num_zero_copy_slots, kNumAlignmentBytes);
+}
+
+int64_t buffer::calculate_buffer_size(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
+                                      int num_max_tokens_per_rank, int hidden, int num_topk,
+                                      bool use_fp8_dispatch, bool allow_multiple_reduction, int num_zero_copy_slots) {
+    return calculate_buffer_sizes(max_num_scaleout_ranks, max_num_scaleup_ranks, num_max_tokens_per_rank,
+                                  hidden, num_topk, use_fp8_dispatch, allow_multiple_reduction).total_bytes(num_zero_copy_slots);
+}
+
+int64_t buffer::get_num_bytes() const {
+    return buffer_sizes.total_bytes(num_zero_copy_slots);
 }
 
 std::tuple<torch::Tensor, std::optional<torch::Tensor>,
@@ -665,11 +661,11 @@ buffer::dispatch(const torch::Tensor& x,
     const int64_t zero_copy_rows = static_cast<int64_t>(num_max_tokens_per_rank) * max_num_ranks;
     const auto zero_copy_layout = layout::ZeroCopyLayout(
         zero_copy_rows, num_hidden_bytes, num_sf_packs, num_topk,
-        zero_copy_base + zero_copy_slot * zero_copy_slot_bytes);
+        zero_copy_base + zero_copy_slot * buffer_sizes.zero_copy_slot_bytes);
     const bool use_zero_copy_slot = allow_zero_copy and num_zero_copy_slots > 0 and
         num_tokens > kNumZeroCopyThreshold and num_max_tokens_per_rank <= zero_copy_num_max_tokens and
         not do_expand and expert_alignment == 1 and not use_tma_aligned_col_major_sf and
-        zero_copy_layout.get_num_bytes() <= zero_copy_slot_bytes;
+        zero_copy_layout.get_num_bytes() <= buffer_sizes.zero_copy_slot_bytes;
     auto zero_copy_enabled = std::optional<torch::Tensor>();
     layout::ZeroCopyDispatch zero_copy;
     if (use_zero_copy_slot) {
@@ -1121,7 +1117,8 @@ void register_apis(pybind11::module_& m) {
         .def("current_stream_wait", &EventHandle::current_stream_wait);
 
     pybind11::class_<buffer>(m, "ElasticBuffer")
-        .def(pybind11::init<int64_t, bool, bool, bool, int, int, bool, int, int, int, int, std::string, int, int, int, int, int, int>())
+        .def(pybind11::init<bool, bool, bool, int, int, bool, int, int, int, int, std::string, int, int, int, int, int, int>())
+        .def_property_readonly("num_bytes", &buffer::get_num_bytes)
         .def("destroy", &buffer::destroy)
         .def("get_comm_stream", &buffer::get_comm_stream)
         .def("update_topology_masks", &buffer::update_topology_masks)

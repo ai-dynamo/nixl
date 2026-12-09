@@ -228,6 +228,13 @@ class EPHandle:
             ]
 
 
+def _validate_buffer_size_options(num_topk: int, num_zero_copy_slots: int) -> None:
+    if type(num_topk) is not int or not 1 <= num_topk <= 32:
+        raise ValueError("num_topk must be an integer between 1 and 32")
+    if type(num_zero_copy_slots) is not int or num_zero_copy_slots < 0:
+        raise ValueError("num_zero_copy_slots must be a nonnegative integer")
+
+
 class ElasticBuffer:
     """
     The elastic communication buffer, which supports:
@@ -343,6 +350,7 @@ class ElasticBuffer:
             or num_launch_sms % 2
         ):
             raise ValueError("num_launch_sms must be an even integer between 2 and 64")
+        _validate_buffer_size_options(num_topk, num_zero_copy_slots)
         self._num_launch_sms = num_launch_sms
         self.num_experts_per_rank = num_experts_per_rank
         self.world_rank = world_rank
@@ -356,23 +364,11 @@ class ElasticBuffer:
         self.deterministic = deterministic
         self.store = store
 
-        num_bytes = self.get_buffer_size_hint(
-            max_num_scaleout_ranks,
-            max_num_scaleup_ranks,
-            num_max_tokens_per_rank,
-            hidden,
-            num_topk,
-            use_fp8_dispatch,
-            allow_multiple_reduction,
-            num_zero_copy_slots=num_zero_copy_slots,
-        )
-        self.num_bytes = num_bytes
         self.num_max_tokens_per_rank = num_max_tokens_per_rank
 
         num_nixl_channels = int(os.getenv("NIXL_EP_NIXL_NUM_CHANNELS", 64))
         self.explicitly_destroy = explicitly_destroy
         self.runtime = _C.ElasticBuffer(
-            num_bytes,
             allow_multiple_reduction,
             use_fp8_dispatch,
             prefer_overlap_with_compute,
@@ -391,6 +387,7 @@ class ElasticBuffer:
             num_topk,
             num_zero_copy_slots,
         )
+        self.num_bytes = self.runtime.num_bytes
         # Complete local initialization before callers use the buffer on another stream.
         torch.cuda.synchronize()
 
@@ -440,10 +437,7 @@ class ElasticBuffer:
         Returns:
             size: the total buffer size in bytes (2 MB-aligned, excluding workspace).
         """
-        if type(num_topk) is not int or not 1 <= num_topk <= 32:
-            raise ValueError("num_topk must be an integer between 1 and 32")
-        if type(num_zero_copy_slots) is not int or num_zero_copy_slots < 0:
-            raise ValueError("num_zero_copy_slots must be a nonnegative integer")
+        _validate_buffer_size_options(num_topk, num_zero_copy_slots)
         return _C.calculate_elastic_buffer_size(
             max_num_scaleout_ranks,
             max_num_scaleup_ranks,
