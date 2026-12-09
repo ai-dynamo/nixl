@@ -8,6 +8,7 @@ components:
     - docs/**
     - fern/**
     - .ci/docs/**
+    - .github/workflows/fern-check.yml
     - skills/**
     - "*.md"
   # Everything else. One entry per top-level path so a new top-level directory

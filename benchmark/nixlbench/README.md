@@ -649,6 +649,7 @@ devices can differ between the initiator and target processes.
 --device_list LIST         # Comma-separated device names, or all (default: all)
 --asio_address IP          # ASIO TCP address used by both two-node instances (default: 127.0.0.1)
 --asio_port PORT           # ASIO TCP port used by both two-node instances (default: 12345)
+--asio_recv_timeout_s SEC  # Seconds an ASIO instance waits for each message from the other, once connected (default: 15)
 --etcd_endpoints URL       # ETCD server URL when using --runtime_type ETCD
 --etcd_barrier_poll_ms MS  # Interval at which the ETCD runtime polls a barrier, in ms, 1 to 3000 (default: 3000)
 ```
@@ -896,7 +897,19 @@ For pairwise UCX runs, `--device_list` must match the configured initiator and t
 # DOCA GPUNetIO with specific GPU devices
 ./nixlbench --runtime_type ASIO --asio_address <target-node-ip> --asio_port 23456 \
   --backend GPUNETIO --gpunetio_device_list 0,1
+
+# GET from a GPU kernel while host READs run through the same backend
+./nixlbench --runtime_type ASIO --asio_address <target-node-ip> --asio_port 23456 \
+  --backend GPUNETIO --op_type READ --initiator_seg_type VRAM --target_seg_type VRAM \
+  --use_device_api --num_threads 64 --device_channel_num 2 --device_api_mixed
 ```
+
+With `--use_device_api`, a GPU kernel issues the GETs (READ only, VRAM on both sides).
+`--num_threads` is its block size, and `--device_channel_num` sets the device GET QPs per peer,
+which must match on both peers. `--device_api_mixed` also posts host READs with notifications
+from a CPU thread, on their own buffers, while the kernel runs. The table row reports the device
+GET; a "Host READs next to device GET" line above it reports the host READs.
+`--check_consistency` checks the buffers of both.
 
 **Note**: If two local GPUNETIO workers share one physical GPU, their persistent
 kernels may be time-sliced, causing high latency and low bandwidth. Use one GPU
