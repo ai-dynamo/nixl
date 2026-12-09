@@ -57,9 +57,9 @@ def dispatch_checked(case, phase_idx, phase, *, do_cpu_sync=True, zero_copy_slot
         case.num_tokens_of(rank) > 1024 for rank in phase
     )
     used_zero_copy = not profile["dispatch.copy_submitted"].any().item()
-    assert used_zero_copy == expect_zero_copy, (
-        f"expected zero-copy={expect_zero_copy}, got {used_zero_copy}"
-    )
+    assert (
+        used_zero_copy == expect_zero_copy
+    ), f"expected zero-copy={expect_zero_copy}, got {used_zero_copy}"
     expected = case.expected_receive(
         phase, lambda src: case.routing(phase_idx, src, phase)
     )
