@@ -1696,6 +1696,11 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
 
     // For very small transfers we can check for local completions immediately.
     if (backend_handle->is_completed()) {
+        // A request may have completed with a CQ error. Leave it to checkXfer, which reports the
+        // error and tells the target.
+        if (backend_handle->get_error_status() != NIXL_SUCCESS) {
+            return NIXL_IN_PROG;
+        }
         if (backend_handle->has_notif && backend_handle->operation_ == nixl_xfer_op_t::NIXL_READ) {
             nixl_status_t notif_status = notifSendPriv(remote_agent,
                                                        backend_handle->binary_notifs,
