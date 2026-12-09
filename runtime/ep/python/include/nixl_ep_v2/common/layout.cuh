@@ -344,6 +344,12 @@ struct BufferLayout {
     }
 };
 
+// Hybrid AFD lays out the RDMA relay inbox first on every role, followed by the FFN token inbox.
+__host__ __device__ __forceinline__ BufferLayout<false>
+dispatch_relay_layout(const TokenLayout &token, int domains, int channels, int capacity, void *base) {
+    return {token, domains, channels * math::ceil_div(capacity, channels), base};
+}
+
 // The dispatch handle records one collective decision so every sender and the reducer use the same stride.
 struct CombineRecvBuffers {
     void* shared;

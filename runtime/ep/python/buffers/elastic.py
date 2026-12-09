@@ -338,7 +338,7 @@ class ElasticBuffer:
                 per cycle. Multi-domain buffers accept 1–16,384 and request a receive queue twice that size.
                 NIXL_UCX_RC_GDA_RX_QUEUE_LEN or UCX_RC_GDA_RX_QUEUE_LEN can override the depth. Each cycle
                 may use at most half the resulting queue.
-            role: fixed role when using directional AFD on one NVLink domain.
+            role: fixed role when using directional AFD.
                 Connect all AFD endpoints in one round, then activate them together.
             afd_dispatch_format: shared AFD wire format, one of bf16, fp8, fp8_ue8m0,
                 fp8_unscaled, or nvfp4. Defaults to fp8 with use_fp8_dispatch, otherwise bf16.
@@ -371,13 +371,17 @@ class ElasticBuffer:
             raise ValueError("num_launch_sms must be an even integer between 2 and 64")
         self.role = AFDRole(role) if role is not None else None
         if self.role is not None:
-            if max_num_scaleout_ranks != 1 or deterministic:
-                raise ValueError("AFD requires a single-domain ordinary-copy buffer")
+            if deterministic:
+                raise ValueError(
+                    "AFD requires ordinary-copy buffers without deterministic sorting"
+                )
             if hidden <= 0 or hidden % 256:
                 raise ValueError("AFD requires hidden divisible by 256")
             num_zero_copy_slots = 0
             max_attention_ranks, max_ffn_ranks = self._afd_role_bounds(
-                max_num_scaleup_ranks, max_attention_ranks, max_ffn_ranks
+                max_num_scaleout_ranks * max_num_scaleup_ranks,
+                max_attention_ranks,
+                max_ffn_ranks,
             )
         if afd_dispatch_format is not None and self.role is None:
             raise ValueError("afd_dispatch_format requires an AFD role")
@@ -500,14 +504,12 @@ class ElasticBuffer:
             self.runtime = None  # Cannot use anymore
 
     @staticmethod
-    def _afd_role_bounds(max_num_scaleup_ranks, max_attention_ranks, max_ffn_ranks):
-        limit = max_num_scaleup_ranks - 1
+    def _afd_role_bounds(max_num_ranks, max_attention_ranks, max_ffn_ranks):
+        limit = max_num_ranks - 1
         attention = limit if max_attention_ranks is None else max_attention_ranks
         ffn = limit if max_ffn_ranks is None else max_ffn_ranks
         if not (1 <= attention <= limit and 1 <= ffn <= limit):
-            raise ValueError(
-                "AFD role bounds must leave space for each role in one NVLink domain"
-            )
+            raise ValueError("AFD role bounds must leave space for each role")
         return attention, ffn
 
     @staticmethod
@@ -544,10 +546,11 @@ class ElasticBuffer:
         _validate_buffer_size_options(num_topk, num_zero_copy_slots)
         native_role = _C.BufferRole.REGULAR
         if role is not None:
-            if max_num_scaleout_ranks != 1:
-                raise ValueError("AFD sizing requires a single domain")
+            num_zero_copy_slots = 0
             max_attention_ranks, max_ffn_ranks = ElasticBuffer._afd_role_bounds(
-                max_num_scaleup_ranks, max_attention_ranks, max_ffn_ranks
+                max_num_scaleout_ranks * max_num_scaleup_ranks,
+                max_attention_ranks,
+                max_ffn_ranks,
             )
             native_role = getattr(_C.BufferRole, AFDRole(role).name)
         return _C.calculate_elastic_buffer_size(
@@ -682,26 +685,12 @@ class ElasticBuffer:
                 self.runtime.get_local_metadata(),
                 connection_id,
             )
-            + (
-                (self.role.value, self._afd_dispatch_format)
-                if self.role is not None
-                else ()
-            ),
+            + ((self.role.value,) if self.role is not None else ()),
             key_prefix=key_prefix,
             timeout_seconds=timeout_secs,
         ) as records:
             roles = {}
-            if any(
-                (len(record) > 6) != (self.role is not None)
-                for record in records.values()
-            ):
-                raise ValueError("All peers must agree on whether the buffer uses AFD")
             if self.role is not None:
-                if any(
-                    record[7] != self._afd_dispatch_format
-                    for record in records.values()
-                ):
-                    raise ValueError("AFD peers must agree on the dispatch format")
                 roles = {rank: AFDRole(record[6]) for rank, record in records.items()}
                 roles[self.world_rank] = self.role
                 if set(roles.values()) != set(AFDRole):

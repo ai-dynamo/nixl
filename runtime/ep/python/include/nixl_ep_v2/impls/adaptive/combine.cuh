@@ -55,7 +55,8 @@ adaptive_combine_impl(nv_bfloat16* x,
     auto topo = topology::load(topology_ptr);
 
     topo.check_launch();
-    if constexpr (kDirection != kFused) {
+    const bool is_direct = kDirectOnly or topo.mode == topology::kModeDirect;
+    if (is_direct and kDirection != kFused) {
         topo.scaleup_mask = kDirection == kSend ? topo.afd->attention_mask : topo.afd->ffn_mask;
     }
 
@@ -71,7 +72,7 @@ adaptive_combine_impl(nv_bfloat16* x,
 
     // Layout decisions
     const bool use_scaleout_rank_layout = use_rank_layout(kAllowMultipleReduction, num_scaleout_ranks, kNumTopk);
-    const int reply_ranks = kDirection == kFused ? num_scaleup_ranks : topo.afd->num_ffn_ranks;
+    const int reply_ranks = is_direct and kDirection != kFused ? topo.afd->num_ffn_ranks : num_scaleup_ranks;
     const bool use_scaleup_rank_layout =
         use_rank_layout(kAllowMultipleReduction, reply_ranks, kNumTopk);
     const int num_tokens_in_scaleout_layout = get_num_tokens_in_layout(kAllowMultipleReduction, num_scaleout_ranks, kNumTopk);
@@ -102,7 +103,6 @@ adaptive_combine_impl(nv_bfloat16* x,
         token_layout, kNumWarps, 1, smem).get_rank_buffer(warp_idx).get_token_buffer(0);
 
     // All the buffer layouts
-    const bool is_direct = kDirectOnly or topo.mode == topology::kModeDirect;
     auto scaleup_buffer = buffer.scaleup(token_layout, num_tokens_in_scaleup_layout,
                                         num_scaleout_ranks, num_max_tokens_per_rank, is_direct);
     auto scaleout_recv_buffer = layout::BufferLayout<false>(
@@ -328,7 +328,7 @@ adaptive_combine_impl(nv_bfloat16* x,
                                                kNumMaxScaleupRanks>(
                     transport, workspace_layout, topo, lane_idx, separate_buffer);
             }
-            if constexpr (kDirection != kFused) {
+            if constexpr (kDirection == kSend or kDirection == kRecv) {
                 finish_afd_exchange<kDirection,
                                     false,
                                     kNumTimeoutCycles,
@@ -387,7 +387,8 @@ adaptive_combine_impl(nv_bfloat16* x,
         // Iterate until all scale-up peers finish
         int dst_scaleup_rank_idx = channel_idx;
         int stored_ll_idx[kNumScaleupRanksPerLane] = {}, stored_token_idx[kNumScaleupRanksPerLane] = {};
-        while (true) {
+        // Attention has no local expert replies. Its forward warps still process reverse routes.
+        while (kDirection != kRecv) {
             // Load token indices in the list
             #pragma unroll
             for (int i = 0; i < kNumScaleupRanksPerLane; ++ i) {

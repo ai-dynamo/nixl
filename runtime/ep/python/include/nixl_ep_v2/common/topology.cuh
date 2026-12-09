@@ -79,7 +79,7 @@ struct AFDTopology {
     int num_attention_ranks, num_ffn_ranks;
     int role_index[kNumMaxScaleupRanksCap];
     ScaleupMask attention_mask, ffn_mask;
-    int ffn_ranks[kNumMaxScaleupRanksCap];
+    int ffn_extent_ranks[kNumMaxRanksCap];
 };
 
 // Device-resident topology descriptor (`EPTopology`): written by the host between launches, read by every adaptive kernel block at entry
@@ -166,28 +166,24 @@ __device__ __host__ __forceinline__ int rank_slot(const EPTopology& topo, int wo
 #endif
 }
 
-// Direct AFD numbers experts by FFN roster order. Other paths use world-rank order.
-template <int kNumMaxScaleupRanks, int kNumExpertsPerRank, bool kDirectAFD = false>
+// AFD numbers experts by FFN roster order. Other paths use world-rank order.
+template <int kNumMaxScaleupRanks, int kNumExpertsPerRank, bool kAfd = false>
 __device__ __forceinline__ int world_expert_to_extent(const EPTopology& topo, int expert_idx) {
     if (expert_idx < 0)
         return -1;
     const int owner = expert_idx / kNumExpertsPerRank;
-    int domain, position;
-    if constexpr (kDirectAFD) {
+    if constexpr (kAfd) {
         if (owner >= topo.afd->num_ffn_ranks)
             return -1;
-        domain = topo.scaleout_rank_idx;
-        position = topo.afd->ffn_ranks[owner];
-    } else {
-        const int slot = rank_slot(topo, owner);
-        if (slot < 0)
-            return -1;
-        domain = slot / kNumMaxScaleupRanks;
-        position = slot % kNumMaxScaleupRanks;
-        // Check before changing strides: an inactive position must not alias a rank in another domain.
-        if (not topo.is_scaleout_active(domain) or not is_scaleup_active<kNumMaxScaleupRanks>(topo, position))
-            return -1;
+        return topo.afd->ffn_extent_ranks[owner] * kNumExpertsPerRank + expert_idx % kNumExpertsPerRank;
     }
+    const int slot = rank_slot(topo, owner);
+    if (slot < 0)
+        return -1;
+    const int domain = slot / kNumMaxScaleupRanks, position = slot % kNumMaxScaleupRanks;
+    // Check before changing strides: an inactive position must not alias a rank in another domain.
+    if (not topo.is_scaleout_active(domain) or not is_scaleup_active<kNumMaxScaleupRanks>(topo, position))
+        return -1;
     return (domain * topo.num_scaleup_ranks + position) * kNumExpertsPerRank + expert_idx % kNumExpertsPerRank;
 }
 
