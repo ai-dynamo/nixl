@@ -121,6 +121,8 @@ private:
     owned_stream_t ownedStream_;
     config_ptr keyConfig_;
     config_ptr valueConfig_;
+    config_ptr keyNoSinkConfig_;
+    config_ptr valueNoSinkConfig_;
     std::unique_ptr<void, workspaceDeleter> workspace_; // bounce buffer for kvtc
     std::unique_ptr<void, workspaceDeleter> layerRows_; // token-major rows of a layer-major segment
     // Host decompression: H2D copy, decode and D2H copy of consecutive chunks overlap by

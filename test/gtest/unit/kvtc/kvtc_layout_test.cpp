@@ -35,7 +35,8 @@ namespace nixl::kvtc {
 void
 PrintTo(const segment &s, std::ostream *os) {
     *os << "{" << (s.key ? "K" : "V") << " plain=" << s.plainOffset << " rows=" << s.rows
-        << " seq=" << s.seqOffset << " packed=" << s.packedOffset << "+" << s.packedBytes << "}";
+        << " seq=" << s.seqOffset << " sinks=" << s.sinks << " packed=" << s.packedOffset << "+"
+        << s.packedBytes << "}";
 }
 
 namespace test {
@@ -74,8 +75,9 @@ namespace test {
             size_t rows,
             uint32_t seq,
             size_t packed_offset,
-            size_t packed_bytes) {
-            return segment{key, plain_offset, rows, seq, packed_offset, packed_bytes};
+            size_t packed_bytes,
+            bool sinks = false) {
+            return segment{key, plain_offset, rows, seq, packed_offset, packed_bytes, sinks};
         }
 
         // N = 24 (row = 48 bytes), S = 0, T = 8: plane = 384 bytes, block = 768 bytes, g = 1.
@@ -89,6 +91,8 @@ namespace test {
             g.planes = 2;
             g.key = {4, 18};
             g.value = {10, 20};
+            g.keyNoSink = g.key;
+            g.valueNoSink = g.value;
             return g;
         }
 
@@ -103,6 +107,8 @@ namespace test {
             g.planes = 2;
             g.key = {3 * (24 - 18) + 4, 18};
             g.value = {3 * (24 - 20) + 4, 20};
+            g.keyNoSink = {4, 18};
+            g.valueNoSink = {4, 20};
             return g;
         }
 
@@ -116,6 +122,7 @@ namespace test {
             g.planes = 1;
             g.key = {999, 999}; // must never be used
             g.value = {2 * (24 - 20) + 4, 20};
+            g.valueNoSink = {4, 20};
             return g;
         }
 
@@ -144,7 +151,10 @@ namespace test {
                 if (g.planes == 1) {
                     EXPECT_FALSE(s.key);
                 }
-                EXPECT_EQ(s.packedBytes, blob(s.key ? g.key : g.value, s.rows));
+                const auto &size = s.key ?
+                    (s.sinks ? g.key : g.keyNoSink) :
+                    (s.sinks ? g.value : g.valueNoSink);
+                EXPECT_EQ(s.packedBytes, blob(size, s.rows));
                 plain += s.rows * 2 * g.features;
                 packed += s.packedBytes;
             }
@@ -317,9 +327,9 @@ namespace test {
             // Block 1, V rows 4-7: exactly one row group of 4 rows.
             const auto layout = planChunk(g, base + 768 + 384 + 4 * 48, 192, base, 7);
             ASSERT_TRUE(layout.has_value());
-            const std::vector<segment> expected{seg(false, 0, 4, 19, 0, 16 + 4 * 20)};
+            const std::vector<segment> expected{seg(false, 0, 4, 19, 0, 4 + 4 * 20)};
             EXPECT_EQ(layout->segments, expected);
-            EXPECT_EQ(layout->wireBytes, 96U);
+            EXPECT_EQ(layout->wireBytes, 84U);
         }
 
         TEST(kvtcLayoutPlan, ChunkStartingMidBlockAtALaterBlock) {
@@ -335,12 +345,12 @@ namespace test {
             const auto layout2 = planChunk(s, base + 5 * 768 + 384 + 4 * 48, 4 * 192, base, 1000);
             ASSERT_TRUE(layout2.has_value());
             const std::vector<segment> expected2{
-                seg(false, 0, 4, 1044, 0, 96),
-                seg(true, 192, 8, 1048, 96, 22 + 8 * 18),
-                seg(false, 576, 4, 1048, 96 + 166, 96),
+                seg(false, 0, 4, 1044, 0, 84),
+                seg(true, 192, 8, 1048, 84, 4 + 8 * 18),
+                seg(false, 576, 4, 1048, 84 + 148, 84),
             };
             EXPECT_EQ(layout2->segments, expected2);
-            EXPECT_EQ(layout2->wireBytes, 96U + 166U + 96U);
+            EXPECT_EQ(layout2->wireBytes, 84U + 148U + 84U);
         }
 
         TEST(kvtcLayoutPlan, SinkGeometryCrossingKeyValueAndBlock) {
@@ -349,13 +359,30 @@ namespace test {
             const auto layout = planChunk(g, base + 4 * 48, 4 * 192, base, 0);
             ASSERT_TRUE(layout.has_value());
             const std::vector<segment> expected{
-                seg(true, 0, 4, 4, 0, 22 + 4 * 18),
-                seg(false, 192, 8, 0, 94, 16 + 8 * 20),
-                seg(true, 576, 4, 8, 94 + 176, 22 + 4 * 18),
+                seg(true, 0, 4, 4, 0, 4 + 4 * 18),
+                seg(false, 192, 8, 0, 76, 16 + 8 * 20, true),
+                seg(true, 576, 4, 8, 76 + 176, 4 + 4 * 18),
             };
             EXPECT_EQ(layout->segments, expected);
-            EXPECT_EQ(layout->wireBytes, 94U + 176U + 94U);
+            EXPECT_EQ(layout->wireBytes, 76U + 176U + 76U);
             expectWellFormed(g, *layout, 4 * 192);
+        }
+
+        TEST(kvtcLayoutPlan, OnlyAbsoluteSequenceZeroUsesSinks) {
+            const auto g = sinkGeometry();
+            const auto layout = planChunk(g, base, 2 * g.blockBytes(), base, 0);
+            ASSERT_TRUE(layout.has_value());
+            ASSERT_EQ(layout->segments.size(), 4U);
+            EXPECT_TRUE(layout->segments[0].sinks);
+            EXPECT_TRUE(layout->segments[1].sinks);
+            EXPECT_FALSE(layout->segments[2].sinks);
+            EXPECT_FALSE(layout->segments[3].sinks);
+
+            const auto later = planChunk(g, base, g.blockBytes(), base, 1);
+            ASSERT_TRUE(later.has_value());
+            EXPECT_TRUE(std::none_of(later->segments.begin(),
+                                     later->segments.end(),
+                                     [](const segment &s) { return s.sinks; }));
         }
 
         // ---------------------------------------------------------------- one plane
@@ -365,9 +392,9 @@ namespace test {
             // One whole block without base_addr: a single value segment.
             auto layout = planChunk(g, base, 384, std::nullopt, 3);
             ASSERT_TRUE(layout.has_value());
-            std::vector<segment> expected{seg(false, 0, 8, 3, 0, 12 + 8 * 20)};
+            std::vector<segment> expected{seg(false, 0, 8, 3, 0, 4 + 8 * 20)};
             EXPECT_EQ(layout->segments, expected);
-            EXPECT_EQ(layout->wireBytes, 172U);
+            EXPECT_EQ(layout->wireBytes, 164U);
 
             // A whole block without base_addr must be one plane long, not two.
             EXPECT_FALSE(planChunk(g, base, 768, std::nullopt, 3).has_value());
@@ -481,6 +508,8 @@ namespace test {
             g.planes = 2;
             g.key = {4 * (16384 - 2731) + 4, 2731};
             g.value = {4 * (16384 - 4096) + 4, 4096};
+            g.keyNoSink = {4, 2731};
+            g.valueNoSink = {4, 4096};
             ASSERT_EQ(g.rowBytes(), 32768U);
             ASSERT_EQ(g.planeBytes(), 8 * mib);
             ASSERT_EQ(g.blockBytes(), 16 * mib);
@@ -491,10 +520,8 @@ namespace test {
 
             // Ten blocks, base_addr set: five chunks of two blocks, four segments each.
             const uint32_t seq0 = 512;
-            const size_t key_blob = 54616 + 256 * 2731; // 753,752
-            const size_t value_blob = 49156 + 256 * 4096; // 1,097,732
-            ASSERT_EQ(blob(g.key, 256), key_blob);
-            ASSERT_EQ(blob(g.value, 256), value_blob);
+            const size_t key_blob = blob(g.keyNoSink, 256);
+            const size_t value_blob = blob(g.valueNoSink, 256);
             for (size_t c = 0; c < 5; ++c) {
                 SCOPED_TRACE(c);
                 const auto layout = planChunk(g, base + c * stride, stride, base, seq0);
@@ -523,6 +550,8 @@ namespace test {
             g.planes = 2;
             g.key = {4 * (81920 - 27307) + 4, 27307};
             g.value = {4 * (81920 - 20480) + 4, 20480};
+            g.keyNoSink = {4, 27307};
+            g.valueNoSink = {4, 20480};
             ASSERT_EQ(g.rowBytes(), 163840U);
             ASSERT_EQ(g.planeBytes(), 40 * mib);
             ASSERT_EQ(g.blockBytes(), 80 * mib);
@@ -536,16 +565,17 @@ namespace test {
             ASSERT_TRUE(layout.has_value());
             const size_t k204 = 218456 + 204 * 27307; // 5,789,084: the ~5.8 MB of the design
             ASSERT_EQ(blob(g.key, 204), k204);
-            std::vector<segment> expected{seg(true, 0, 204, 0, 0, k204)};
+            std::vector<segment> expected{seg(true, 0, 204, 0, 0, k204, true)};
             EXPECT_EQ(layout->segments, expected);
             EXPECT_EQ(layout->wireBytes, k204);
 
             // Chunk 1: K rows 204-255 (52 rows), then V rows 0-151 (152 rows).
             layout = planChunk(g, base + stride, stride, base, seq0);
             ASSERT_TRUE(layout.has_value());
-            const size_t k52 = blob(g.key, 52);
+            const size_t k52 = blob(g.keyNoSink, 52);
             const size_t v152 = blob(g.value, 152);
-            expected = {seg(true, 0, 52, 204, 0, k52), seg(false, 52 * 163840, 152, 0, k52, v152)};
+            expected = {seg(true, 0, 52, 204, 0, k52),
+                        seg(false, 52 * 163840, 152, 0, k52, v152, true)};
             EXPECT_EQ(layout->segments, expected);
             EXPECT_EQ(layout->wireBytes, k52 + v152);
 
@@ -554,7 +584,7 @@ namespace test {
             ASSERT_EQ(tail, 17039360U);
             layout = planChunk(g, base + 2 * stride, tail, base, seq0);
             ASSERT_TRUE(layout.has_value());
-            expected = {seg(false, 0, 104, 152, 0, blob(g.value, 104))};
+            expected = {seg(false, 0, 104, 152, 0, blob(g.valueNoSink, 104))};
             EXPECT_EQ(layout->segments, expected);
 
             // The block now has four segments instead of two.

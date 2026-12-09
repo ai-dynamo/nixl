@@ -82,6 +82,10 @@ destination, so there `layer_major` is only correct when every chunk is a whole 
 
 A row group is `g` rows, where `g` is the smallest divisor of `T` that is at least the number of
 sink tokens (at least 1). `granularity_bytes` is one row group, `g x 2N` bytes.
+Only a segment whose `batch_seq_offset` is zero uses the calibration's sink count. Every later
+segment uses a shared zero-sink view of the same calibration. Since segments begin on row-group
+boundaries and `g` is at least the sink count, a segment always contains either all sink rows or
+none of them.
 
 ## Transfer options
 

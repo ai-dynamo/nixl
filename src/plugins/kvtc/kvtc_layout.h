@@ -65,6 +65,8 @@ struct layoutGeometry {
     size_t planes = 2; // 2: [K][V]; 1: value plane only
     planeSize key; // unused when planes == 1
     planeSize value;
+    planeSize keyNoSink; // same calibration with sink count overridden to zero
+    planeSize valueNoSink;
     size_t layers = 0; // 0: token-major buffer; otherwise layer-major with this many layers
 
     bool
@@ -99,7 +101,10 @@ struct layoutGeometry {
         const auto bytes = [this](const planeSize &size) {
             return size.fixedBytes + blockRows * size.rowBytes;
         };
-        return bytes(value) + (planes == 2 ? bytes(key) : 0);
+        const auto sink = bytes(value) + (planes == 2 ? bytes(key) : 0);
+        const auto no_sink =
+            bytes(valueNoSink) + (planes == 2 ? bytes(keyNoSink) : 0);
+        return std::max(sink, no_sink);
     }
 
     // Conservative maximum packed bytes for any valid chunk no larger than plainBytes.
@@ -115,10 +120,18 @@ struct layoutGeometry {
         if (rows == 0) {
             return 0;
         }
-        const auto compressed_row_bytes =
-            planes == 2 ? std::max(key.rowBytes, value.rowBytes) : value.rowBytes;
-        const auto fixed_bytes =
-            planes == 2 ? std::max(key.fixedBytes, value.fixedBytes) : value.fixedBytes;
+        const auto compressed_row_bytes = planes == 2 ?
+            std::max({key.rowBytes,
+                      value.rowBytes,
+                      keyNoSink.rowBytes,
+                      valueNoSink.rowBytes}) :
+            std::max(value.rowBytes, valueNoSink.rowBytes);
+        const auto fixed_bytes = planes == 2 ?
+            std::max({key.fixedBytes,
+                      value.fixedBytes,
+                      keyNoSink.fixedBytes,
+                      valueNoSink.fixedBytes}) :
+            std::max(value.fixedBytes, valueNoSink.fixedBytes);
         // A valid segment starts on a group boundary and ends at a plane boundary.
         const auto complete = (rows - 1) / blockRows;
         const auto remainder = (rows - 1) % blockRows;
@@ -158,17 +171,23 @@ struct layoutGeometry {
         const auto fits = [rows, plain](const planeSize &size) {
             return size.fixedBytes <= plain && size.rowBytes <= (plain - size.fixedBytes) / rows;
         };
-        return rows != 0 && fits(value) && (planes == 1 || fits(key));
+        return rows != 0 && fits(value) && fits(valueNoSink) &&
+            (planes == 1 || (fits(key) && fits(keyNoSink)));
     }
 };
 
-template<typename ValueSizeFn, typename KeySizeFn>
+template<typename ValueSizeFn,
+         typename KeySizeFn,
+         typename ValueNoSinkSizeFn,
+         typename KeyNoSinkSizeFn>
 layoutGeometry
 makeCodecGeometry(calibrationShape value,
                   std::optional<calibrationShape> key,
                   size_t block_rows,
                   ValueSizeFn value_size,
-                  KeySizeFn key_size) {
+                  KeySizeFn key_size,
+                  ValueNoSinkSizeFn value_no_sink_size,
+                  KeyNoSinkSizeFn key_no_sink_size) {
     constexpr size_t elem_bytes = sizeof(uint16_t);
 
     if (key && *key != value) {
@@ -196,7 +215,7 @@ makeCodecGeometry(calibrationShape value,
         throw std::runtime_error("KVTC: compressed block is larger than the decoded block");
     }
 
-    const auto plane_size = [sinks = value.sinkTokens](const auto &size) {
+    const auto plane_size = [](size_t sinks, const auto &size) {
         const size_t rows = sinks + 1;
         const auto one = size(rows);
         const auto two = size(rows + 1);
@@ -212,10 +231,14 @@ makeCodecGeometry(calibrationShape value,
     layout.blockRows = block_rows;
     layout.planes = key ? 2 : 1;
     if (key) {
-        layout.key = plane_size(key_size);
+        layout.key = plane_size(value.sinkTokens, key_size);
+        layout.keyNoSink = plane_size(0, key_no_sink_size);
     }
-    layout.value = plane_size(value_size);
-    if (layout.compressedBlockBytes() != compressed_bytes) {
+    layout.value = plane_size(value.sinkTokens, value_size);
+    layout.valueNoSink = plane_size(0, value_no_sink_size);
+    const auto initial_bytes = layout.value.fixedBytes + block_rows * layout.value.rowBytes +
+        (key ? layout.key.fixedBytes + block_rows * layout.key.rowBytes : 0);
+    if (initial_bytes != compressed_bytes) {
         throw std::runtime_error("KVTC: calibration size is not affine in the row count");
     }
     if (!layout.chunksFit()) {
@@ -231,6 +254,7 @@ struct segment {
     uint32_t seqOffset = 0; // batch_seq_offset for this kvtc call
     size_t packedOffset = 0; // offset of the segment's blob from the slot start, bytes
     size_t packedBytes = 0; // blob size
+    bool sinks = false; // use the archive sink count; false selects the zero-sink config
 
     bool
     operator==(const segment &) const = default;
@@ -289,10 +313,19 @@ planChunk(const layoutGeometry &geometry,
         if (first + rows - 1 > std::numeric_limits<uint32_t>::max()) {
             return std::nullopt;
         }
-        const auto &size = key ? geometry.key : geometry.value;
+        const bool sinks = geometry.sinkTokens != 0 && first == 0;
+        const auto &size = key ?
+            (sinks ? geometry.key : geometry.keyNoSink) :
+            (sinks ? geometry.value : geometry.valueNoSink);
         const size_t packed_bytes = size.fixedBytes + rows * size.rowBytes;
         layout.segments.push_back(
-            {key, done, rows, static_cast<uint32_t>(first), layout.wireBytes, packed_bytes});
+            {key,
+             done,
+             rows,
+             static_cast<uint32_t>(first),
+             layout.wireBytes,
+             packed_bytes,
+             sinks});
         layout.wireBytes += packed_bytes;
         offset += rows * row_bytes;
         done += rows * row_bytes;

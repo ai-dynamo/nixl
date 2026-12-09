@@ -197,12 +197,34 @@ kvtcGpuCodec::kvtcGpuCodec(const nixl_b_params_t &params, decompressionMemory me
     if (keyConfig_) {
         key_shape = {{kvtc_num_features(keyConfig_.get()), kvtc_sink_tokens(keyConfig_.get())}};
     }
+    const auto no_sink_copy = [](const config_ptr &source) {
+        config_ptr copy;
+        if (source && kvtc_sink_tokens(source.get()) != 0) {
+            copy.reset(kvtc_config_shallow_copy(source.get()));
+            if (!copy || kvtc_config_set_sink_tokens(copy.get(), 0) != 0) {
+                throw std::runtime_error("KVTC: failed to create zero-sink calibration view");
+            }
+        }
+        return copy;
+    };
+    keyNoSinkConfig_ = no_sink_copy(keyConfig_);
+    valueNoSinkConfig_ = no_sink_copy(valueConfig_);
+    const auto *key_no_sink =
+        keyNoSinkConfig_ ? keyNoSinkConfig_.get() : keyConfig_.get();
+    const auto *value_no_sink =
+        valueNoSinkConfig_ ? valueNoSinkConfig_.get() : valueConfig_.get();
     geometry_ = nixl::kvtc::makeCodecGeometry(
         value_shape,
         key_shape,
         block_size,
         [this](size_t rows) { return kvtc_compressed_size_in_bytes(valueConfig_.get(), rows); },
-        [this](size_t rows) { return kvtc_compressed_size_in_bytes(keyConfig_.get(), rows); });
+        [this](size_t rows) { return kvtc_compressed_size_in_bytes(keyConfig_.get(), rows); },
+        [value_no_sink](size_t rows) {
+            return kvtc_compressed_size_in_bytes(value_no_sink, rows);
+        },
+        [key_no_sink](size_t rows) {
+            return kvtc_compressed_size_in_bytes(key_no_sink, rows);
+        });
     if (nixl::kvtc::param::layerMajorLayout(params)) {
         geometry_.layers = queryLayoutLayers(keyConfig_.get(), valueConfig_.get());
         if (geometry_.features % geometry_.layers != 0) {
@@ -245,8 +267,12 @@ kvtcGpuCodec::kvtcGpuCodec(const nixl_b_params_t &params, decompressionMemory me
         return std::max(compression, kvtc_decompress_bounce_size_in_bytes(config, block_size));
     };
     auto workspace_bytes = workspace_size(valueConfig_.get());
-    if (keyConfig_) {
-        workspace_bytes = std::max(workspace_bytes, workspace_size(keyConfig_.get()));
+    for (const auto *config : {keyConfig_.get(),
+                               keyNoSinkConfig_.get(),
+                               valueNoSinkConfig_.get()}) {
+        if (config) {
+            workspace_bytes = std::max(workspace_bytes, workspace_size(config));
+        }
     }
 
     cublas_.reset(kvtc_cublas_create());
@@ -332,7 +358,9 @@ kvtcGpuCodec::decodeSegment(bool compress,
                             const nixl::kvtc::segment &segment,
                             const std::byte *packed_base,
                             std::byte *plain) const {
-    const auto *config = segment.key ? keyConfig_.get() : valueConfig_.get();
+    const auto *config = segment.key ?
+        (segment.sinks || !keyNoSinkConfig_ ? keyConfig_.get() : keyNoSinkConfig_.get()) :
+        (segment.sinks || !valueNoSinkConfig_ ? valueConfig_.get() : valueNoSinkConfig_.get());
     const auto *packed = packed_base + segment.packedOffset;
     if (compress) {
         return kvtc_compress(config,

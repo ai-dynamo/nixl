@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <tuple>
 #include <utility>
 
 #include <codec.h>
@@ -53,18 +54,20 @@ private:
     launch(const std::vector<kvtcChunk> &chunks) const;
 
     const kvtc::cpu::Codec &
-    codec(bool key) const;
+    codec(bool key, bool sinks) const;
 
     const kvtc::cpu::ExecutionPlan &
-    plan(bool key, size_t rows) const;
+    plan(bool key, bool sinks, size_t rows) const;
 
     nixl::kvtc::layoutGeometry geometry_;
     size_t workspaceBytes_ = 0;
     std::unique_ptr<kvtc::cpu::Codec> keyCodec_;
     std::unique_ptr<kvtc::cpu::Codec> valueCodec_;
+    std::unique_ptr<kvtc::cpu::Codec> keyNoSinkCodec_;
+    std::unique_ptr<kvtc::cpu::Codec> valueNoSinkCodec_;
     std::unique_ptr<std::byte, workspaceDeleter> workspace_;
     std::unique_ptr<std::byte, workspaceDeleter> layerRows_;
-    mutable std::map<std::pair<bool, size_t>, kvtc::cpu::ExecutionPlan> plans_;
+    mutable std::map<std::tuple<bool, bool, size_t>, kvtc::cpu::ExecutionPlan> plans_;
     mutable std::mutex workspaceMutex_;
 };
 

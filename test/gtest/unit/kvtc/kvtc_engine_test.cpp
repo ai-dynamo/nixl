@@ -118,6 +118,7 @@ namespace {
         size_t firstRow; // absolute row index from the start of the buffer
         size_t rows;
         uint32_t seq;
+        bool sinks;
     };
 
     struct configDeleter {
@@ -251,6 +252,19 @@ namespace {
             ASSERT_EQ(kvtc_num_features(valueConfig_.get()), num_features);
             ASSERT_EQ(kvtc_sink_tokens(valueConfig_.get()), config().sinkTokens);
             ASSERT_EQ(kvtc_sum_pca_components(valueConfig_.get()), sum_pca);
+            const auto no_sink_copy = [](const auto &source) {
+                std::unique_ptr<kvtc_config_t, configDeleter> copy;
+                if (source && kvtc_sink_tokens(source.get()) != 0) {
+                    copy.reset(kvtc_config_shallow_copy(source.get()));
+                    EXPECT_NE(copy, nullptr);
+                    if (copy) {
+                        EXPECT_EQ(kvtc_config_set_sink_tokens(copy.get(), 0), 0);
+                    }
+                }
+                return copy;
+            };
+            keyNoSinkConfig_ = no_sink_copy(keyConfig_);
+            valueNoSinkConfig_ = no_sink_copy(valueConfig_);
             cublas_.reset(kvtc_cublas_create());
             ASSERT_NE(cublas_, nullptr);
         }
@@ -317,7 +331,9 @@ namespace {
                     out.push_back({isKeyRow(r),
                                    r,
                                    0,
-                                   static_cast<uint32_t>(seq + block * block_rows + in_plane)});
+                                   static_cast<uint32_t>(seq + block * block_rows + in_plane),
+                                   config().sinkTokens != 0 &&
+                                       seq + block * block_rows + in_plane == 0});
                 }
                 ++out.back().rows;
             }
@@ -327,19 +343,25 @@ namespace {
         // ------------------------------------------------------------ oracle
 
         const kvtc_config_t *
-        calibration(bool key) const {
-            return key ? keyConfig_.get() : valueConfig_.get();
+        calibration(bool key, bool sinks = true) const {
+            if (key) {
+                return sinks || !keyNoSinkConfig_ ? keyConfig_.get() : keyNoSinkConfig_.get();
+            }
+            return sinks || !valueNoSinkConfig_ ? valueConfig_.get() :
+                                                  valueNoSinkConfig_.get();
         }
 
         size_t
-        blobBytes(bool key, size_t rows) const {
-            return kvtc_compressed_size_in_bytes(calibration(key), rows);
+        blobBytes(bool key, size_t rows, bool sinks = true) const {
+            return kvtc_compressed_size_in_bytes(calibration(key, sinks), rows);
         }
 
         std::vector<uint8_t>
         oracleCompress(bool key, size_t first_row, size_t rows, uint32_t seq) {
+            const bool sinks = config().sinkTokens != 0 && seq == 0;
+            const auto *selected = calibration(key, sinks);
             const size_t plain_bytes = rows * row_bytes;
-            const size_t out_bytes = blobBytes(key, rows);
+            const size_t out_bytes = blobBytes(key, rows, sinks);
             void *input = nullptr;
             void *bounce = nullptr;
             void *output = nullptr;
@@ -348,7 +370,7 @@ namespace {
             EXPECT_EQ(
                 cudaMalloc(&bounce,
                            std::max<size_t>(
-                               kvtc_compress_bounce_size_in_bytes(calibration(key), rows), 1)),
+                               kvtc_compress_bounce_size_in_bytes(selected, rows), 1)),
                 cudaSuccess);
             EXPECT_EQ(cudaMalloc(&output, out_bytes), cudaSuccess);
             EXPECT_EQ(cudaMemcpy(input,
@@ -357,8 +379,7 @@ namespace {
                                  cudaMemcpyHostToDevice),
                       cudaSuccess);
             EXPECT_EQ(
-                kvtc_compress(
-                    calibration(key), input, bounce, output, rows, seq, stream_, cublas_.get()),
+                kvtc_compress(selected, input, bounce, output, rows, seq, stream_, cublas_.get()),
                 0);
             EXPECT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
             EXPECT_EQ(cudaMemcpy(blob.data(), output, out_bytes, cudaMemcpyDeviceToHost),
@@ -371,6 +392,8 @@ namespace {
 
         std::vector<uint16_t>
         oracleDecompress(bool key, const std::vector<uint8_t> &blob, size_t rows, uint32_t seq) {
+            const bool sinks = config().sinkTokens != 0 && seq == 0;
+            const auto *selected = calibration(key, sinks);
             void *input = nullptr;
             void *bounce = nullptr;
             void *output = nullptr;
@@ -379,14 +402,13 @@ namespace {
             EXPECT_EQ(
                 cudaMalloc(&bounce,
                            std::max<size_t>(
-                               kvtc_decompress_bounce_size_in_bytes(calibration(key), rows), 1)),
+                               kvtc_decompress_bounce_size_in_bytes(selected, rows), 1)),
                 cudaSuccess);
             EXPECT_EQ(cudaMalloc(&output, rows * row_bytes), cudaSuccess);
             EXPECT_EQ(cudaMemcpy(input, blob.data(), blob.size(), cudaMemcpyHostToDevice),
                       cudaSuccess);
             EXPECT_EQ(
-                kvtc_decompress(
-                    calibration(key), input, bounce, output, rows, seq, stream_, cublas_.get()),
+                kvtc_decompress(selected, input, bounce, output, rows, seq, stream_, cublas_.get()),
                 0);
             EXPECT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
             EXPECT_EQ(cudaMemcpy(plain.data(), output, rows * row_bytes, cudaMemcpyDeviceToHost),
@@ -448,7 +470,7 @@ namespace {
             out.segments = expectedSegments(first_row, rows, seq);
             for (const auto &s : out.segments) {
                 const auto blob = oracleCompress(s.key, s.firstRow, s.rows, s.seq);
-                EXPECT_EQ(blob.size(), blobBytes(s.key, s.rows));
+                EXPECT_EQ(blob.size(), blobBytes(s.key, s.rows, s.sinks));
                 out.packed.insert(out.packed.end(), blob.begin(), blob.end());
                 const auto plain = oracleDecompress(s.key, blob, s.rows, s.seq);
                 out.decoded.insert(out.decoded.end(), plain.begin(), plain.end());
@@ -742,7 +764,7 @@ namespace {
         expectSlotMatchesOracle(const oracleChunk &expected) {
             size_t blobs = 0;
             for (const auto &s : expected.segments) {
-                blobs += blobBytes(s.key, s.rows);
+                blobs += blobBytes(s.key, s.rows, s.sinks);
             }
             EXPECT_EQ(expected.packed.size(), blobs);
             const auto slot = readDevice<uint8_t>(packed_ + expected.firstRow * row_bytes,
@@ -830,6 +852,8 @@ namespace {
         cudaStream_t stream_ = nullptr;
         std::unique_ptr<kvtc_config_t, configDeleter> keyConfig_;
         std::unique_ptr<kvtc_config_t, configDeleter> valueConfig_;
+        std::unique_ptr<kvtc_config_t, configDeleter> keyNoSinkConfig_;
+        std::unique_ptr<kvtc_config_t, configDeleter> valueNoSinkConfig_;
         std::unique_ptr<kvtc_cublas_t, cublasDeleter> cublas_;
         gtest::ScopedEnv env_;
         std::unique_ptr<nixlAgent> agent_;
@@ -1022,6 +1046,24 @@ namespace {
         ASSERT_NO_FATAL_FAILURE(decode(first, rows, params(seq0, addr(decoded_))));
         expectDecodedMatchesOracle(expected, first, rows);
         expectSourceUnchanged("source after encode and decode");
+    }
+
+    TEST_P(kvtcEngineTest, UsesSinksOnlyForAbsoluteSequenceZero) {
+        if (config().sinkTokens == 0) {
+            GTEST_SKIP() << "calibration has no sink rows";
+        }
+        const size_t rows = 2 * planes_ * block_rows;
+        const auto expected = oracle(0, rows, 0);
+        ASSERT_EQ(expected.segments.size(), 2 * planes_);
+        for (size_t i = 0; i < expected.segments.size(); ++i) {
+            EXPECT_EQ(expected.segments[i].sinks, i < planes_);
+        }
+
+        size_t wire = 0;
+        ASSERT_NO_FATAL_FAILURE(encode(0, rows, params(0, addr(plain_)), wire));
+        ASSERT_NO_FATAL_FAILURE(expectPackedMatchesOracle(expected, 0, wire));
+        ASSERT_NO_FATAL_FAILURE(decode(0, rows, params(0, addr(decoded_))));
+        expectDecodedMatchesOracle(expected, 0, rows);
     }
 
     // ================================================================ streaming a buffer
