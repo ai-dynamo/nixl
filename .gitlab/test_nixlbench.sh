@@ -52,13 +52,33 @@ cd ${INSTALL_DIR}
 DEFAULT_NB_PARAMS="--filepath /tmp --total_buffer_size 80000000 --start_block_size 16384 --max_block_size 16384 --start_batch_size 4 --max_batch_size 4"
 
 run_nixlbench_one_worker() {
-    args="$@"
-    ./bin/nixlbench $DEFAULT_NB_PARAMS $args
+    ./bin/nixlbench $DEFAULT_NB_PARAMS "$@"
 }
 
 for op_type in READ WRITE; do
     run_nixlbench_one_worker --backend POSIX --op_type $op_type --check_consistency
 done
+
+
+# Both phases are below pipeline depth, and measurement is shorter than warmup.
+(
+    REGRESSION_DIR=$(mktemp -d)
+    trap 'rm -rf "$REGRESSION_DIR"' EXIT
+    run_nixlbench_one_worker --backend POSIX --op_type WRITE --check_consistency \
+        --filenames "$REGRESSION_DIR/pipeline" --total_buffer_size 262144 \
+        --num_threads 1 --pipeline_depth 4 --num_iter 2 --warmup_iter 3 \
+        --large_blk_iter_ftr 1
+)
+
+# REDIS storage backend: single-process, no peer, no runtime coordinator needed
+trap 'kill -9 ${REDIS_PID:-} 2>/dev/null || true; rm -f ${failover_log:-}' EXIT
+start_redis_server
+
+for op_type in READ WRITE; do
+    run_nixlbench_one_worker --backend REDIS --op_type $op_type --check_consistency
+done
+
+kill -9 $REDIS_PID 2>/dev/null || true
 
 if $HAS_GPU ; then
     seg_types="VRAM DRAM"
@@ -80,7 +100,7 @@ s.close()
 run_nixlbench_two_workers_asio() {
     args="$@"
     asio_port=$(get_random_tcp_port)
-    command_line="./bin/nixlbench --runtime_type=ASIO --asio_port=$asio_port $DEFAULT_NB_PARAMS $args"
+    command_line="timeout --signal=INT --kill-after=15s 360s ./bin/nixlbench --runtime_type=ASIO --asio_port=$asio_port $DEFAULT_NB_PARAMS $args"
     parallel --line-buffer --halt now,fail=1 ::: "$command_line" "sleep 4 ; $command_line"
 }
 
@@ -91,6 +111,30 @@ for op_type in READ WRITE; do
         done
     done
 done
+
+# UCX failover error handling needs an active RDMA port.
+if ls /dev/infiniband/uverbs* >/dev/null 2>&1 && ibv_devinfo 2>/dev/null | grep -q PORT_ACTIVE; then
+    failover_log=$(mktemp)
+    failover_rc=0
+    NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE=failover NIXL_LOG_LEVEL=DEBUG \
+        run_nixlbench_two_workers_asio --backend UCX --op_type WRITE --initiator_seg_type DRAM --target_seg_type DRAM --check_consistency \
+        >"$failover_log" 2>&1 || failover_rc=$?
+    cat "$failover_log"
+    if grep -q 'Invalid error handling mode: failover' "$failover_log"; then
+        echo "NIXL is built without UCX failover support, skipping UCX failover nixlbench test"
+    else
+        [ "$failover_rc" -eq 0 ]
+        # Both workers must use failover, and UCX must not report errors. Without a usable GPU,
+        # UCX CUDA support reports a cuDeviceGetCount failure that does not affect the test.
+        [ "$(grep -c 'UCX error handling mode failover$' "$failover_log")" -ge 2 ]
+        if grep -E 'UCX error handling mode (none|peer)$' "$failover_log" ||
+           grep -E 'UCX +(ERROR|DIAG)' "$failover_log" | grep -v 'cuDeviceGetCount'; then
+            exit 1
+        fi
+    fi
+else
+    echo "No active RDMA port, skipping UCX failover nixlbench test"
+fi
 
 # TODO: remove this once https://github.com/ai-dynamo/nixl/issues/1999 is fixed
 # Skip UCCL nixlbench transfer tests to reduce CI flakiness
@@ -106,8 +150,9 @@ done
 
 run_nixlbench_two_workers_etcd() {
     args="$@"
-    benchmark_group=$(cat /dev/urandom | tr -dc 'a-zA-Z0-9' | fold -w 32 | head -n 1)
-    command_line="./bin/nixlbench --etcd_endpoints ${NIXL_ETCD_ENDPOINTS} $DEFAULT_NB_PARAMS --benchmark_group $benchmark_group $args"
+    # Bounded group name: an unbounded /dev/urandom pipeline can hang forever if SIGPIPE is ignored
+    benchmark_group="etcd-$$-$(date +%s)-${RANDOM}${RANDOM}"
+    command_line="timeout --signal=INT --kill-after=15s 360s ./bin/nixlbench --etcd_endpoints ${NIXL_ETCD_ENDPOINTS} $DEFAULT_NB_PARAMS --benchmark_group $benchmark_group $args"
     parallel --line-buffer --halt now,fail=1 ::: "$command_line" "sleep 4 ; $command_line"
 }
 
@@ -133,15 +178,45 @@ done
 #     done
 # fi
 
+capture_gpunetio_hang() {
+    local group=$1 child= pid
+    # Keep the watcher and its timer/debugger from surviving a completed case.
+    trap 'if [[ -n "${child:-}" ]]; then kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi' EXIT
+    trap 'exit 0' TERM INT
+    sleep "${2:-30}" & child=$!
+    wait "$child" || exit 0
+    child=
+    echo "GPUNETIO diagnostic: workers still running after the capture delay"
+    uname -m || true
+    printf 'CUDA_DEVICE_MAX_CONNECTIONS=%s CUDA_LAUNCH_BLOCKING=%s CUDA_MODULE_LOADING=%s\n' \
+        "${CUDA_DEVICE_MAX_CONNECTIONS:-unset}" "${CUDA_LAUNCH_BLOCKING:-unset}" "${CUDA_MODULE_LOADING:-unset}"
+    nvidia-smi --query-gpu=name,driver_version,compute_cap --format=csv || true
+    sha256sum ./bin/nixlbench "${NIXL_PLUGIN_DIR:-.}/libplugin_GPUNETIO.so" || true
+    # The generated group is unique to this case; never attach to other GPU users.
+    for pid in $(pgrep -f -- "^./bin/nixlbench .*--benchmark_group $group( |$)" || true); do
+        echo "GPUNETIO diagnostic: worker PID $pid"
+        ps -L -p "$pid" -o pid,tid,stat,wchan:32 || true
+        if command -v gdb >/dev/null 2>&1; then
+            timeout --kill-after=2s 10s gdb -batch \
+                -ex 'set pagination off' -ex 'set print frame-arguments none' \
+                -ex 'info sharedlibrary' -ex 'thread apply all bt' -p "$pid" & child=$!
+            wait "$child" || echo "GPUNETIO diagnostic: gdb capture failed for PID $pid"
+            child=
+        else
+            echo "GPUNETIO diagnostic: gdb unavailable; CPU wait channels shown above"
+        fi
+    done
+    exit 0
+}
+
 run_nixlbench_two_workers_gpunetio() {
     local benchmark_group port0 port1 command_line
-    benchmark_group=$(get_random_tcp_port)-$$
-    port0=$(get_random_tcp_port)
-    port1=$(get_random_tcp_port)
-    while [ "$port0" = "$port1" ]; do
-        port1=$(get_random_tcp_port)
-    done
-    command_line="timeout --signal=INT --kill-after=15s 180s ./bin/nixlbench --etcd_endpoints ${NIXL_ETCD_ENDPOINTS} $DEFAULT_NB_PARAMS --benchmark_group gpunetio-$benchmark_group $*"
+    # Take the OOB ports from the reserved range: ephemeral ports (get_random_tcp_port) can be
+    # grabbed by lingering sockets of earlier cases before the worker binds, failing with EADDRINUSE.
+    port0=$(get_next_tcp_port)
+    port1=$(get_next_tcp_port)
+    benchmark_group=${port0}-$$
+    command_line="timeout --signal=INT --kill-after=15s 360s ./bin/nixlbench --etcd_endpoints ${NIXL_ETCD_ENDPOINTS} $DEFAULT_NB_PARAMS --benchmark_group gpunetio-$benchmark_group $*"
     # Each worker keeps a GPUNetIO progress kernel running, and two processes on
     # one GPU get time-sliced: give each worker its own GPU when there are two.
     local gpus gpu0 gpu1
@@ -150,9 +225,14 @@ run_nixlbench_two_workers_gpunetio() {
     gpu1=${gpus[1]:-$gpu0}
     # Each local worker owns its listener; never share an SO_REUSEPORT endpoint.
     # Bound a failed case even if its peer is still waiting for a notification.
+    local diagnostic_pid status=0
+    capture_gpunetio_hang "gpunetio-$benchmark_group" & diagnostic_pid=$!
     parallel --line-buffer --halt now,fail=1 ::: \
         "CUDA_VISIBLE_DEVICES=$gpu0 $command_line --gpunetio_oob_port=$port0" \
-        "sleep 4 ; CUDA_VISIBLE_DEVICES=$gpu1 $command_line --gpunetio_oob_port=$port1"
+        "sleep 4 ; CUDA_VISIBLE_DEVICES=$gpu1 $command_line --gpunetio_oob_port=$port1" || status=$?
+    kill "$diagnostic_pid" 2>/dev/null || true
+    wait "$diagnostic_pid" 2>/dev/null || true
+    return "$status"
 }
 
 if $HAS_GPU ; then
@@ -160,10 +240,23 @@ if $HAS_GPU ; then
     for op_type in WRITE READ; do
         for initiator in $seg_types; do
             for target in $seg_types; do
-                run_nixlbench_two_workers_gpunetio --backend GPUNETIO --op_type $op_type --initiator_seg_type $initiator --target_seg_type $target --check_consistency
+                for qp_count in 1 2 4; do
+                    run_nixlbench_two_workers_gpunetio --backend GPUNETIO --op_type $op_type --initiator_seg_type $initiator --target_seg_type $target --check_consistency --gpunetio_data_qp_count=$qp_count
+                done
             done
         done
     done
+    # Device API GET on the device GET QPs (build.sh enables it with DOCA 3.5+):
+    # 4 THREAD-level groups and 2 WARP-level groups, sharing 2 channels.
+    if pkg-config --atleast-version=3.5 doca-gpunetio 2>/dev/null; then
+        for num_threads in 4 64; do
+            NIXL_LOG_LEVEL=INFO run_nixlbench_two_workers_gpunetio --backend GPUNETIO --use_device_api --op_type READ --initiator_seg_type VRAM --target_seg_type VRAM --check_consistency --num_threads=$num_threads --device_channel_num=2
+        done
+        # One backend for both paths: host READs with notifications run during the device GETs.
+        NIXL_LOG_LEVEL=INFO run_nixlbench_two_workers_gpunetio --backend GPUNETIO --use_device_api --device_api_mixed --op_type READ --initiator_seg_type VRAM --target_seg_type VRAM --check_consistency --num_threads=4 --device_channel_num=2
+    else
+        echo "DOCA 3.5+ not found, skipping GPUNETIO Device API GET tests"
+    fi
 fi
 
 kill -9 $ETCD_PID 2>/dev/null || true

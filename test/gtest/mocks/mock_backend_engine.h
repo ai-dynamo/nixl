@@ -42,16 +42,7 @@ public:
     assert(sharedState > 0);
     return gmock_backend_engine->supportsLocal();
   }
-  bool supportsNotif() const override {
-    assert(sharedState > 0);
-    return gmock_backend_engine->supportsNotif();
-  }
 
-  bool
-  supportsTraceContext() const noexcept override {
-      assert(sharedState > 0);
-      return gmock_backend_engine->supportsTraceContext();
-  }
   nixl_mem_list_t getSupportedMems() const override {
     assert(sharedState > 0);
     return gmock_backend_engine->getSupportedMems();
@@ -77,6 +68,11 @@ public:
   nixl_status_t checkXfer(nixlBackendReqH *handle) const override;
   nixl_status_t
   releaseReqH(nixlBackendReqH *handle) const override;
+
+  void
+  cancelXfer(nixlBackendReqH *handle) const override {
+      gmock_backend_engine->cancelXfer(handle);
+  }
 
   nixl_status_t
   prepMemView(const nixl_remote_meta_dlist_t &dlist,

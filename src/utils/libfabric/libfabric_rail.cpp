@@ -29,6 +29,22 @@
 #include <stdexcept>
 #include <stack>
 
+/*
+ * The value of the following libfabric EFA provider option is hard-coded on purpose.
+ * FI_OPT_EFA_USE_UNSOLICITED_WRITE_RECV first appears in the libfabric 2.5 headers, but NIXL (e.g.
+ * the PyPI wheels) can be built against older headers and still run on libfabric >= 2.5, where
+ * unsolicited write recv is on by default and can silently lose remote write completions. With the
+ * hard-coded value, the LIBFABRIC backend always calls fi_setopt() to disable it whenever the
+ * runtime libfabric supports the option, regardless of the headers it was built against. The value
+ * is ABI-stable, is checked by the static_assert below whenever the headers declare it, and older
+ * runtimes reject it with -FI_ENOPROTOOPT. Remove once all builds use libfabric >= 2.5 headers.
+ */
+#define NIXL_OPT_EFA_USE_UNSOLICITED_WRITE_RECV (-FI_PROV_SPECIFIC_EFA + 8)
+#ifdef HAVE_FI_OPT_EFA_USE_UNSOLICITED_WRITE_RECV
+static_assert(NIXL_OPT_EFA_USE_UNSOLICITED_WRITE_RECV == FI_OPT_EFA_USE_UNSOLICITED_WRITE_RECV,
+              "NIXL_OPT_EFA_USE_UNSOLICITED_WRITE_RECV does not match libfabric's value");
+#endif
+
 namespace {
 
 // Whether libfabric's shared memory (shm) provider can move data for an HMEM runtime.
@@ -106,22 +122,6 @@ RequestPool::release(nixlLibfabricReq *req) const {
     }
 
     free_indices_.push(idx);
-}
-
-nixlLibfabricReq *
-RequestPool::findByContext(void *context) const {
-    std::lock_guard<std::mutex> lock(pool_mutex_);
-
-    if (!context) {
-        return nullptr;
-    }
-
-    // Since fi_context2 ctx is the first member of nixlLibfabricReq,
-    // we can directly cast the context pointer to the request pointer
-    nixlLibfabricReq *req = reinterpret_cast<nixlLibfabricReq *>(context);
-
-    NIXL_TRACE << "From context the request xfer_id is : " << req->xfer_id;
-    return req;
 }
 
 size_t
@@ -601,12 +601,11 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
         }
 
         if (provider_name == "efa") {
-#ifdef HAVE_FI_OPT_EFA_USE_UNSOLICITED_WRITE_RECV
             // Disable unsolicited write recv for EFA RDM to reduce CQ overflow likelihood
             const bool use_unsolicited_write_recv = false; // Set to false to disable the feature
             ret = fi_setopt(&endpoint->fid,
                             FI_OPT_ENDPOINT,
-                            FI_OPT_EFA_USE_UNSOLICITED_WRITE_RECV,
+                            NIXL_OPT_EFA_USE_UNSOLICITED_WRITE_RECV,
                             &use_unsolicited_write_recv,
                             sizeof(use_unsolicited_write_recv));
             if (ret && ret != -FI_ENOSYS && ret != -FI_ENOPROTOOPT) {
@@ -615,10 +614,10 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
             } else if (ret == 0) {
                 NIXL_INFO << "Successfully disabled unsolicited write recv for rail " << rail_id;
             } else if (ret == -FI_ENOSYS || ret == -FI_ENOPROTOOPT) {
-                NIXL_DEBUG << "FI_OPT_EFA_USE_UNSOLICITED_WRITE_RECV not supported for rail "
-                           << rail_id << " (provider: " << provider_name << ") - skipping";
+                NIXL_INFO << "FI_OPT_EFA_USE_UNSOLICITED_WRITE_RECV not supported for rail "
+                          << rail_id << " (provider: " << provider_name
+                          << ") - skipping. Set FI_EFA_USE_UNSOLICITED_WRITE_RECV=0 to disable";
             }
-#endif
 
             size_t rnr_retry = 7; // EFA_RNR_INFINITE_RETRY
             ret = fi_setopt(&endpoint->fid,
@@ -786,6 +785,73 @@ nixlLibfabricRail::setHandshakeCallback(std::function<void(const std::string &)>
 void
 nixlLibfabricRail::setProgressThreadEnabled(bool enabled) {
     progress_thread_enabled_ = enabled;
+}
+
+void
+nixlLibfabricRail::addVramDevice(int device_id) {
+    if (device_id < 0) {
+        return;
+    }
+    const std::lock_guard<std::mutex> lock(vram_devices_mutex_);
+    ++vram_device_refs_[device_id];
+    updateVramDeviceLocked();
+}
+
+void
+nixlLibfabricRail::removeVramDevice(int device_id) {
+    const std::lock_guard<std::mutex> lock(vram_devices_mutex_);
+    auto it = vram_device_refs_.find(device_id);
+    if (it == vram_device_refs_.end()) {
+        return;
+    }
+    if (--it->second == 0) {
+        vram_device_refs_.erase(it);
+    }
+    updateVramDeviceLocked();
+}
+
+void
+nixlLibfabricRail::updateVramDeviceLocked() {
+    // Most live registrations wins. std::map iterates in device order, so a tie keeps the lower id.
+    int selected = VRAM_DEVICE_NONE;
+    size_t selected_refs = 0;
+    for (const auto &[device_id, refs] : vram_device_refs_) {
+        if (refs > selected_refs) {
+            selected = device_id;
+            selected_refs = refs;
+        }
+    }
+    vram_device_id_.store(selected, std::memory_order_relaxed);
+
+    if (vram_device_refs_.size() > 1 && !vram_shared_warned_) {
+        vram_shared_warned_ = true;
+        std::string devices;
+        for (const auto &[device_id, refs] : vram_device_refs_) {
+            devices += (devices.empty() ? "" : ", ") + std::to_string(device_id);
+        }
+        NIXL_WARN << "Rail " << rail_id << " has VRAM from CUDA devices " << devices
+                  << ". Progress uses device " << selected
+                  << ", so same-host (shm) RMA into the other devices' buffers may be slower";
+    }
+}
+
+void
+nixlLibfabricRail::applyVramDeviceForProgress() const {
+#ifdef HAVE_CUDA
+    const int device_id = vram_device_id_.load(std::memory_order_relaxed);
+    if (device_id < 0) {
+        return;
+    }
+    int current_device = -1;
+    if (cudaGetDevice(&current_device) == cudaSuccess && current_device == device_id) {
+        return;
+    }
+    const cudaError_t cuda_ret = cudaSetDevice(device_id);
+    if (cuda_ret != cudaSuccess) {
+        NIXL_WARN << "Failed to set CUDA device " << device_id << " for progress on rail "
+                  << rail_id << ": " << cudaGetErrorString(cuda_ret);
+    }
+#endif
 }
 
 bool
@@ -1538,6 +1604,78 @@ nixlLibfabricRail::postWrite(const void *local_buffer,
 }
 
 nixl_status_t
+nixlLibfabricRail::postWriteBatch(const nixlLibfabricPostRequest *writes,
+                                  size_t count,
+                                  size_t &posted_out) {
+    posted_out = 0;
+    int attempt = 0;
+    std::unique_lock<std::mutex> ep_lock(ep_mutex_);
+
+    while (posted_out < count) {
+        const nixlLibfabricPostRequest &write = writes[posted_out];
+        if (!write.req) {
+            NIXL_ERROR << "Invalid request for batched write on rail " << rail_id;
+            return NIXL_ERR_INVALID_PARAM;
+        }
+
+        struct iovec iov{};
+        iov.iov_base = write.local_addr;
+        iov.iov_len = write.length;
+
+        struct fi_rma_iov rma_iov{};
+        rma_iov.addr = write.remote_addr;
+        rma_iov.len = write.length;
+        rma_iov.key = write.remote_key;
+
+        void *local_desc = write.local_desc;
+        struct fi_msg_rma msg = {};
+        msg.msg_iov = &iov;
+        msg.desc = &local_desc;
+        msg.iov_count = 1;
+        msg.addr = write.dest_addr;
+        msg.rma_iov = &rma_iov;
+        msg.rma_iov_count = 1;
+        msg.context = &write.req->ctx;
+        msg.data = write.immediate_data;
+
+        const int ret = fi_writemsg(endpoint, &msg, write.fi_flags | FI_REMOTE_CQ_DATA);
+        if (ret == 0) {
+            NIXL_TRACE << "RDMA write " << posted_out << "/" << count << " posted on rail "
+                       << rail_id
+                       << (attempt > 0 ? " after " + std::to_string(attempt + 1) + " attempts" :
+                                         "");
+            ++posted_out;
+            attempt = 0;
+            continue;
+        }
+
+        if (ret != -FI_EAGAIN) {
+            NIXL_ERROR << "fi_writemsg failed on rail " << rail_id << ": " << fi_strerror(-ret);
+            return NIXL_ERR_BACKEND;
+        }
+
+        // SQ full - progress the CQ to free slots, then retry the same write
+        attempt++;
+        if (attempt % NIXL_LIBFABRIC_LOG_INTERVAL_ATTEMPTS == 0) {
+            NIXL_DEBUG << "fi_writemsg still retrying EAGAIN on rail " << rail_id << " after "
+                       << attempt << " attempts";
+        }
+        if (!progress_thread_enabled_) {
+            ep_lock.unlock();
+            const nixl_status_t progress_status = progressCompletionQueue();
+            ep_lock.lock();
+            if (progress_status != NIXL_SUCCESS && progress_status != NIXL_IN_PROG) {
+                NIXL_ERROR << "progressCompletionQueue failed on rail " << rail_id
+                           << " during batched fi_writemsg retry";
+                return progress_status;
+            }
+        }
+    }
+
+    return NIXL_SUCCESS;
+}
+
+nixl_status_t
 nixlLibfabricRail::postRead(void *local_buffer,
                             size_t length,
                             void *local_desc,
@@ -1725,11 +1863,11 @@ nixlLibfabricRail::registerMemory(void *buffer,
                 // AMD ROCr memory registration
                 // ROCr uses HSA agent handles for device identification.
                 // The device_id corresponds to the GPU index (0-based).
-                // The device.rocr union member was added in libfabric v2.3; on
+                // The device.rocr union member was added in libfabric v2.5; on
                 // older libfabric the union has no rocr member (and the EFA
                 // provider ignores the device handle for ROCr), so the
                 // zero-initialized union is sufficient.
-#if FI_VERSION(FI_MAJOR_VERSION, FI_MINOR_VERSION) >= FI_VERSION(2, 3)
+#if FI_VERSION(FI_MAJOR_VERSION, FI_MINOR_VERSION) >= FI_VERSION(2, 5)
                 mr_attr.device.rocr = device_id;
 #endif
                 NIXL_DEBUG << "ROCr memory registration - iface: FI_HMEM_ROCR, device_id: "
@@ -2028,18 +2166,12 @@ nixlLibfabricRail::findRequestFromContext(void *context) const {
         NIXL_ERROR << "Null context provided to findRequestFromContext on rail " << rail_id;
         return nullptr;
     }
-    // Try control pool first
-    nixlLibfabricReq *req = control_request_pool_.findByContext(context);
-    if (req) {
-        return req;
-    }
-    // Try data pool
-    req = data_request_pool_.findByContext(context);
-    if (req) {
-        return req;
-    }
-    NIXL_ERROR << "No request found for context " << context << " on rail " << rail_id;
-    return nullptr;
+    // Every request is posted with &req->ctx as its context, and ctx is the first member of
+    // nixlLibfabricReq (static_assert in libfabric_rail.h), so the context is the request itself.
+    // Neither pool needs to be consulted or locked.
+    nixlLibfabricReq *req = reinterpret_cast<nixlLibfabricReq *>(context);
+    NIXL_TRACE << "From context the request xfer_id is : " << req->xfer_id;
+    return req;
 }
 
 fi_info *

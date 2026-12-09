@@ -46,12 +46,42 @@ agent = nixl_agent("example_agent", nixl_agent_config(backends=[]))
 
 params = agent.get_plugin_params("UCX")
 params["ucx_error_handling_mode"] = "peer"   # or "none"
+params["ucx_vram_memtype_hint"] = "auto"     # recommended default
 agent.create_backend("UCX", params)
 ```
 
 See [UCX backend initialization options](BackendGuide.md#ucx-backend-initialization-options)
 for the supported UCX keys and their semantics. Note that `ucx_error_handling_mode` influences
 UCP transport lane selection in addition to error reporting.
+
+For `ucx_vram_memtype_hint`:
+
+- `auto` is the recommended default. It hints `ze-device` when the UCX context supports `ze-device` and none of `cuda`, `cuda-managed` or `rocm`, and otherwise leaves detection to UCX.
+- `none` never hints and always leaves detection to UCX. It differs from `auto` only on those contexts, where it turns the `ze-device` hint off.
+- Explicit accelerator hints are also supported for advanced tuning: `cuda`, `cuda-managed`, `rocm`, `ze-device`.
+- Values are case-sensitive, so `CUDA` is rejected.
+- An explicit hint fails backend creation when the UCX context does not support the requested memory type.
+
+## Backend capabilities
+
+After a backend is created, `get_backend_capabilities(backend)` returns the names of its
+capabilities. They belong to the created backend and can depend on its initialization
+parameters:
+
+- `REMOTE`: operations with other agents.
+- `LOCAL`: operations within the same agent.
+- `NOTIF`: notifications.
+- `TRACE_CONTEXT`: carrying a request's trace context to the peer.
+- `XFER_CANCEL`: canceling an in-flight transfer with `cancel_xfer_handle()`.
+
+```python
+agent.create_backend("POSIX")
+if "REMOTE" not in agent.get_backend_capabilities("POSIX"):
+    print("POSIX only transfers within this agent")
+```
+
+In C++, `nixlAgent::getBackendCapabilities()` returns the same information as a combination of
+`nixl_backend_capability_t` flags.
 
 ## Examples
 

@@ -6,6 +6,7 @@ This directory contains Python examples for NIXL demonstrating multi-peer transf
 
 - `basic_two_peers.py`: Simple two-peer example showing registration, metadata exchange, a single READ, notification, verification, and teardown.
 - `expanded_two_peers.py`: Comprehensive example with parallel READs (prepped), parallel WRITEs (initialized), reposting READs, notification patterns, and minimal layout sharing.
+- `nixl_etcd_example.py`: Two agents exchange metadata through ETCD and verify a UCX transfer between CPU buffers. See [Running with ETCD](../../README.md#running-with-etcd) for setup and execution.
 - `nixl_gds_example.py`: GPU Direct Storage integration—buffer-to-file write and read-back verification.
 - `partial_md_example.py`: Shows handling of partial metadata updates and retrying initialize_xfer.
 - `query_mem_example.py`: Demonstrates querying backend memory/storage details for registered regions.
@@ -29,6 +30,8 @@ Then start initiator:
 ```bash
 python3 examples/python/basic_two_peers.py --mode initiator --ip 127.0.0.1 --port 5555
 ```
+To exchange metadata through etcd instead of direct TCP, set `NIXL_ETCD_ENDPOINTS` (for example `http://localhost:2379`) and omit `--ip` on both commands. `--ip` is required for direct P2P mode.
+
 Note: `127.0.0.1` refers to localhost for same-machine testing. Replace it with the actual IP addresses of two machines to run across hosts.
 Options:
 - `--use_cuda True` to use GPU tensors if supported by the backend and the system.

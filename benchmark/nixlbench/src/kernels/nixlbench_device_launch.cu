@@ -2,8 +2,8 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
- * GPU-side nixlPut after host-side prepMemView (see xferBenchNixlWorker::prepareGPULocalView
- * and prepareGPURemoteView in nixl_worker.cpp).
+ * GPU-side nixlPut, or GET for GPUNETIO, after host-side prepMemView (see
+ * xferBenchNixlWorker::prepareGPULocalView and prepareGPURemoteView in nixl_worker.cpp).
  *
  * Flattening order (must match prepMemView):
  *   for each inner list in local_trans_lists / remote_trans_lists:
@@ -50,14 +50,37 @@ nixlbenchPostPut(const nixlbenchDeviceXferParams &params,
     return nixlPut<Level>(src, dst, params.regionSize, channel_id, 0, &xfer_status);
 }
 
+// First failing status of a read launch; one-sided GET has no remote error counter.
+__device__ int nixlbenchDeviceReadStatus;
+
+// GET every region but the last deferred and without a status: the last GET rings the doorbell,
+// and GPUNETIO completes its status only after every earlier CQE on the channel.
+template<nixl_gpu_level_t Level>
+__device__ nixl_status_t
+nixlbenchPostGet(const nixlbenchDeviceXferParams &params,
+                 size_t region_idx,
+                 bool last,
+                 unsigned channel_id,
+                 nixlGpuXferStatusH &xfer_status) {
+    const nixlMemViewElem dst{params.localMvh, region_idx, 0};
+    const nixlMemViewElem src{params.remoteMvh, region_idx, 0};
+    return nixl::gpu::get<Level>(dst,
+                                 src,
+                                 params.regionSize,
+                                 channel_id,
+                                 last ? 0 : nixl_gpu_flags::defer,
+                                 last ? &xfer_status : nullptr);
+}
+
 template<nixl_gpu_level_t Level>
 __device__ nixl_status_t
 nixlbenchSignalCounter(const nixlbenchDeviceXferParams &params,
-                       size_t counter_offset,
+                       size_t field_offset,
                        uint64_t value,
                        unsigned channel_id,
                        nixlGpuXferStatusH &xfer_status,
                        const char *counter_name) {
+    const size_t counter_offset = channel_id * sizeof(nixlbenchDeviceCounters) + field_offset;
     const nixlMemViewElem counter{params.remoteMvh, params.counterIndex, counter_offset};
     nixl_status_t status = nixlAtomicAdd<Level>(value, counter, channel_id, 0, &xfer_status);
     status = nixlbenchPollXferStatus<Level>(status, xfer_status);
@@ -77,7 +100,7 @@ nixlbenchSignalCompletion(const nixlbenchDeviceXferParams &params,
                           unsigned channel_id,
                           nixlGpuXferStatusH &xfer_status) {
     return nixlbenchSignalCounter<Level>(params,
-                                         params.completionCounterOffsetBytes,
+                                         offsetof(nixlbenchDeviceCounters, done),
                                          num_iterations,
                                          channel_id,
                                          xfer_status,
@@ -90,7 +113,7 @@ nixlbenchSignalError(const nixlbenchDeviceXferParams &params,
                      unsigned channel_id,
                      nixlGpuXferStatusH &xfer_status) {
     return nixlbenchSignalCounter<Level>(
-        params, params.errorCounterOffsetBytes, 1ull, channel_id, xfer_status, "error");
+        params, offsetof(nixlbenchDeviceCounters, error), 1ull, channel_id, xfer_status, "error");
 }
 
 /**
@@ -119,14 +142,23 @@ nixlbenchPutKernel(nixlbenchDeviceXferParams params) {
     const bool group_leader = Level == nixl_gpu_level_t::THREAD || threadIdx.x % warpSize == 0;
     const size_t region_base = group_id * params.numRegions;
     bool group_failed = false;
+    if (group_leader) {
+        xfer_status = nixlGpuXferStatusH{}; // Shared memory starts uninitialized.
+    }
+    if constexpr (Level == nixl_gpu_level_t::WARP) {
+        __syncwarp();
+    }
 
     for (uint64_t iter = 0; iter < params.numIterations && !group_failed; ++iter) {
         const uint64_t post_start_ns = nixlbenchGetTimeNs();
 
         nixl_status_t put_status = NIXL_SUCCESS;
         for (size_t region_idx = 0; region_idx < params.numRegions; ++region_idx) {
-            put_status =
-                nixlbenchPostPut<Level>(params, region_base + region_idx, channel_id, xfer_status);
+            const size_t region = region_base + region_idx;
+            put_status = params.read ?
+                nixlbenchPostGet<Level>(
+                    params, region, region_idx + 1 == params.numRegions, channel_id, xfer_status) :
+                nixlbenchPostPut<Level>(params, region, channel_id, xfer_status);
             if (put_status != NIXL_IN_PROG) {
                 break;
             }
@@ -155,11 +187,19 @@ nixlbenchPutKernel(nixlbenchDeviceXferParams params) {
                        blockIdx.x,
                        blockDim.x,
                        static_cast<int>(put_status));
+                if (params.read) {
+                    atomicCAS(&nixlbenchDeviceReadStatus,
+                              static_cast<int>(NIXL_SUCCESS),
+                              static_cast<int>(put_status));
+                }
             }
             group_failed = true;
         }
     }
 
+    if (params.read) {
+        return; // One-sided GET: the target only meets the initiator's barriers.
+    }
     if (group_failed) {
         (void)nixlbenchSignalError<Level>(params, channel_id, xfer_status);
     } else if (nixlbenchSignalCompletion<Level>(
@@ -169,6 +209,26 @@ nixlbenchPutKernel(nixlbenchDeviceXferParams params) {
 }
 
 } // namespace
+
+nixl_status_t
+nixlbenchLoadDeviceKernels() {
+    cudaFuncAttributes attributes;
+    void *read_status = nullptr;
+    cudaError_t cuda_err =
+        cudaFuncGetAttributes(&attributes, nixlbenchPutKernel<nixl_gpu_level_t::THREAD>);
+    if (cuda_err == cudaSuccess) {
+        cuda_err = cudaFuncGetAttributes(&attributes, nixlbenchPutKernel<nixl_gpu_level_t::WARP>);
+    }
+    if (cuda_err == cudaSuccess) {
+        cuda_err = cudaGetSymbolAddress(&read_status, nixlbenchDeviceReadStatus);
+    }
+    if (cuda_err != cudaSuccess) {
+        std::cerr << "nixlbench: nixlbenchLoadDeviceKernels: " << cudaGetErrorString(cuda_err)
+                  << '\n';
+        return NIXL_ERR_BACKEND;
+    }
+    return NIXL_SUCCESS;
+}
 
 nixl_status_t
 nixlbenchLaunchDevicePut(const nixlbenchDeviceXferParams &params, unsigned block_threads) {
@@ -201,6 +261,14 @@ nixlbenchLaunchDevicePut(const nixlbenchDeviceXferParams &params, unsigned block
         return NIXL_ERR_INVALID_PARAM;
     }
 
+    const int no_failure = NIXL_SUCCESS;
+    if (params.read &&
+        cudaMemcpyToSymbol(nixlbenchDeviceReadStatus, &no_failure, sizeof(no_failure)) !=
+            cudaSuccess) {
+        std::cerr << "nixlbench: nixlbenchLaunchDevicePut: cannot reset the read status\n";
+        return NIXL_ERR_BACKEND;
+    }
+
     if (block_threads <= kWarpSize) {
         nixlbenchPutKernel<nixl_gpu_level_t::THREAD><<<1, block_threads, 0, nullptr>>>(params);
     } else {
@@ -214,12 +282,23 @@ nixlbenchLaunchDevicePut(const nixlbenchDeviceXferParams &params, unsigned block
         return NIXL_ERR_BACKEND;
     }
 
-    cuda_err = cudaDeviceSynchronize();
+    // Wait for this kernel only: a GPUNETIO backend keeps a progress kernel resident on the
+    // device, so a device-wide synchronization would not return.
+    cuda_err = cudaStreamSynchronize(nullptr);
     if (cuda_err != cudaSuccess) {
         std::cerr << "nixlbench: nixlbenchLaunchDevicePut: synchronize failed: "
                   << cudaGetErrorString(cuda_err) << '\n';
         return NIXL_ERR_BACKEND;
     }
 
+    if (params.read) {
+        int read_status = NIXL_SUCCESS;
+        if (cudaMemcpyFromSymbol(&read_status, nixlbenchDeviceReadStatus, sizeof(read_status)) !=
+            cudaSuccess) {
+            std::cerr << "nixlbench: nixlbenchLaunchDevicePut: cannot read the read status\n";
+            return NIXL_ERR_BACKEND;
+        }
+        return static_cast<nixl_status_t>(read_status);
+    }
     return NIXL_SUCCESS;
 }

@@ -18,9 +18,10 @@ ARG NIXL_BUILD_DIR
 ARG PRE_INSTALLED_ENV
 ARG PRE_INSTALLED_NIXL_ENV
 ARG PRE_INSTALLED_UCX_ENV
-ARG UCX_VERSION=v1.23.x
+ARG UCX_VERSION=v1.24.x
 ARG HAS_GPU=true
 ARG BUILD_NIXL_EP=false
+ARG BUILD_NIXL_EP_RUNTIME=false
 ARG NIXL_PYTHON
 ARG WORKSPACE=/workspace/nixl
 
@@ -38,7 +39,7 @@ COPY --chown="${_UID}":"${_GID}" . .
 RUN --mount=type=secret,id=ghconfig,mode=0444 . /etc/os-release && \
     printf '%s\n' \
         'Types: deb' \
-        'URIs: https://urm.nvidia.com/artifactory/ubuntu-public' \
+        'URIs: https://artifactory.nvidia.com/artifactory/ubuntu-public' \
         "Suites: $VERSION_CODENAME $VERSION_CODENAME-updates $VERSION_CODENAME-backports $VERSION_CODENAME-security" \
         'Components: main restricted universe multiverse' \
         'Trusted: yes' | sudo tee /etc/apt/sources.list.d/ubuntu.sources >/dev/null && \

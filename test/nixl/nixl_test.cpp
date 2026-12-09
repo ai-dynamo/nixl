@@ -23,7 +23,6 @@
 #include <nixl_params.h>
 #include <nixl.h>
 #include "test_utils.h"
-#include "stream/metadata_stream.h"
 #include "serdes/serdes.h"
 #include <mutex>
 #include <vector>
@@ -240,6 +239,9 @@ static void runInitiator(const std::string &target_ip, int target_port, nixl_thr
     nixlAgentConfig cfg;
     cfg.useProgThread = true;
     cfg.useListenThread = true;
+    // The initiator only sends/fetches metadata to the target; let the OS pick a free port
+    // instead of falling back to the fixed default (8888), which may be taken on shared nodes.
+    cfg.listenPort = 0;
     cfg.syncMode = sync_mode;
 
     std::cout << "Starting Agent for initiator\n";

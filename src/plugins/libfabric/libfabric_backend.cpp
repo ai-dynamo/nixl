@@ -277,6 +277,10 @@ nixlLibfabricCudaCtx::cudaUpdateCtxPtr(void *address, int expected_dev, bool &wa
     if (dev != expected_dev) {
         return -1;
     }
+    // Context-independent allocations need the per-device primary-context path.
+    if (ctx == nullptr) {
+        return -1;
+    }
 
     if (pthrCudaCtx_) {
         if (pthrCudaCtx_ != ctx) {
@@ -413,6 +417,7 @@ nixlLibfabricBackendH::init_request_tracking(size_t num_requests) {
     completed_requests_.store(0);
     successful_requests_.store(0);
     error_status_.store(NIXL_SUCCESS);
+    xfer_error_sent_.store(false);
     NIXL_DEBUG << "Initialized request tracking for " << num_requests << " requests";
 }
 
@@ -425,12 +430,14 @@ nixlLibfabricBackendH::complete_request(nixl_status_t status) {
     } else {
         successful_requests_.fetch_add(1, std::memory_order_relaxed);
     }
+    // Read everything the log line needs before the final increment: once it is visible,
+    // is_completed() may return true and the owner may release (delete) this handle.
+    const size_t submitted = submitted_requests_.load(std::memory_order_relaxed);
     // Release ensures the error store above is visible to any thread that
     // observes the incremented count via an acquire load in is_completed().
-    completed_requests_.fetch_add(1, std::memory_order_release);
-    NIXL_DEBUG << "Request completed (status=" << status
-               << "), total completed: " << completed_requests_.load(std::memory_order_relaxed)
-               << "/" << submitted_requests_.load(std::memory_order_relaxed);
+    const size_t completed = completed_requests_.fetch_add(1, std::memory_order_release) + 1;
+    NIXL_DEBUG << "Request completed (status=" << status << "), total completed: " << completed
+               << "/" << submitted;
 }
 
 size_t
@@ -477,10 +484,12 @@ nixlLibfabricBackendH::is_completed() const {
  *****************************************/
 
 nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_params)
-    : nixlBackendEngine(init_params),
+    : nixlBackendEngine(init_params,
+                        nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::LOCAL |
+                            nixl_backend_capability_t::NOTIF),
       progress_thread_enabled_(init_params->enableProgTh),
       progress_thread_delay_(std::chrono::microseconds(init_params->pthrDelay)),
-      rail_manager_(NIXL_LIBFABRIC_DEFAULT_STRIPING_THRESHOLD),
+      rail_manager_(NIXL_LIBFABRIC_DEFAULT_STRIPING_THRESHOLD, getCustomParams()),
       post_thread_count_(NIXL_LIBFABRIC_DEFAULT_POST_THREADS),
       post_split_batch_size_(NIXL_LIBFABRIC_DEFAULT_POST_SPLIT_BATCH_SIZE),
       runtime_(FI_HMEM_SYSTEM) {
@@ -515,23 +524,6 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
         }
     }
 #endif
-
-    // Parse striping threshold parameter
-    std::string threshold_str;
-    striping_threshold_ = NIXL_LIBFABRIC_DEFAULT_STRIPING_THRESHOLD;
-
-    if (getInitParam("striping_threshold", threshold_str) == NIXL_SUCCESS) {
-        try {
-            striping_threshold_ = std::stoull(threshold_str);
-            NIXL_INFO << "Striping threshold: " << striping_threshold_ << " bytes (custom)";
-        }
-        catch (const std::exception &e) {
-            NIXL_WARN << "Invalid striping_threshold value '" << threshold_str
-                      << "', using default: " << striping_threshold_ << " bytes";
-        }
-    } else {
-        NIXL_INFO << "Striping threshold: " << striping_threshold_ << " bytes (default)";
-    }
 
     initPostThreadPool();
     // Initialize Rail Manager which will discover the topology and create all rails.
@@ -650,6 +642,17 @@ nixlLibfabricEngine::initPostThreadPool() {
 nixlLibfabricEngine::~nixlLibfabricEngine() {
     NIXL_DEBUG
         << "Destructor starting, stopping all threads FIRST to prevent timing report interruption";
+
+    // Stop the CM thread first: an in-flight reply send may be waiting on the progress
+    // thread to drain its completions, so the progress thread must stop after it.
+    {
+        const std::lock_guard<std::mutex> lock(cm_mutex_);
+        cm_thread_stop_ = true;
+    }
+    cm_cv_.notify_all();
+    if (cm_thread_.joinable()) {
+        cm_thread_.join();
+    }
 
     post_thread_pool_.reset();
     if (progress_thread_enabled_) {
@@ -798,6 +801,14 @@ nixlLibfabricEngine::disconnect(const std::string &remote_agent) {
 
     nixl_status_t status = it->second->disconnect();
     connections_.erase(it);
+    // Drop queued replies for this peer so teardown never posts toward it from the CM thread.
+    {
+        const std::lock_guard<std::mutex> cm_lock(cm_mutex_);
+        std::erase_if(pending_replies_,
+                      [&remote_agent](const std::shared_ptr<nixlLibfabricConnection> &pending) {
+                          return pending->remoteAgent_ == remote_agent;
+                      });
+    }
     return status;
 }
 
@@ -932,7 +943,8 @@ nixlLibfabricEngine::establishConnection(const std::string &remote_agent) const 
                 if (handshake_done()) {
                     break;
                 }
-                nixl_status_t progress_status = rail_manager_.progressActiveRails();
+                nixl_status_t progress_status = rail_manager_.progressActiveRails(
+                    nixlLibfabricRailManager::ProgressCudaDevice::SetAndRestore);
                 if (progress_status != NIXL_SUCCESS && progress_status != NIXL_IN_PROG) {
                     NIXL_ERROR << "Failed to progress rails when waiting for handshake.";
                     return progress_status;
@@ -1006,6 +1018,7 @@ nixlLibfabricEngine::registerMem(const nixlBlobDesc &mem,
     priv->buffer_ = (void *)mem.addr;
     priv->length_ = mem.len;
     priv->device_id_ = mem.devId; // Store device ID
+    priv->mem_type_ = nixl_mem;
 
     std::string pci_bus_id = "";
 
@@ -1023,8 +1036,8 @@ nixlLibfabricEngine::registerMem(const nixlBlobDesc &mem,
             if (use_cuda_addr_wa) {
                 bool need_restart;
                 if (vramUpdateCtx((void *)mem.addr, mem.devId, need_restart)) {
-                    NIXL_INFO << "Multi-GPU detected (device " << mem.devId
-                              << "), using cudaSetDevice fallback";
+                    NIXL_INFO << "CUDA pointer context unavailable or incompatible (device "
+                              << mem.devId << "), using cudaSetDevice fallback";
                     {
                         const std::lock_guard<std::mutex> lock(cuda_ctx_mutex_);
                         cuda_addr_wa_ = false;
@@ -1121,8 +1134,8 @@ nixl_status_t
 nixlLibfabricEngine::deregisterMem(nixlBackendMD *meta) {
     auto *priv = static_cast<nixlLibfabricPrivateMetadata *>(meta);
     // Use Rail Manager for centralized memory deregistration
-    nixl_status_t status =
-        rail_manager_.deregisterMemory(priv->selected_rails_, priv->rail_mr_list_);
+    nixl_status_t status = rail_manager_.deregisterMemory(
+        priv->selected_rails_, priv->rail_mr_list_, priv->mem_type_, priv->device_id_);
     if (status != NIXL_SUCCESS) {
         NIXL_ERROR << "Rail Manager deregisterMemory failed";
         // Continue with cleanup even if deregistration failed
@@ -1358,6 +1371,14 @@ nixlLibfabricEngine::postXferDescriptors(nixlLibfabricReq::OpType op_type,
     // posts on the same rail, so a per-chunk walk cannot know a rail's true last post there.
     const bool batch_writes = allow_fi_more && op_type == nixlLibfabricReq::WRITE;
 
+    // With the progress thread off this thread posts directly, so each FI_MORE group is
+    // prepared descriptor by descriptor and then posted under one endpoint-lock hold:
+    // a locked instruction right after a WQE copy to the device waits for the copy to drain,
+    // and one such wait per group instead of per write is what keeps the post rate up.
+    nixlLibfabricWriteBatch write_batch;
+    nixlLibfabricWriteBatch *const write_batch_ptr =
+        (batch_writes && !progress_thread_enabled_) ? &write_batch : nullptr;
+
     std::vector<int> last_desc_idx_per_rail(rail_manager_.getNumRails(), -1);
     std::vector<int> posts_since_flush(rail_manager_.getNumRails(), 0);
     if (batch_writes) {
@@ -1386,6 +1407,16 @@ nixlLibfabricEngine::postXferDescriptors(nixlLibfabricReq::OpType op_type,
         // should take place in the context of the progress thread
         if (!progress_thread_enabled_ && is_cuda_vram && !use_cuda_addr_wa &&
             device_id != current_cuda_device) {
+            // Writes already prepared were for the previous device: post them first.
+            if (write_batch_ptr) {
+                size_t posted = 0;
+                const nixl_status_t flush_status =
+                    rail_manager_.flushWriteBatch(write_batch, posted);
+                submitted_count += posted;
+                if (flush_status != NIXL_SUCCESS) {
+                    return flush_status;
+                }
+            }
             cudaError_t cuda_ret = cudaSetDevice(device_id);
             if (cuda_ret != cudaSuccess) {
                 NIXL_ERROR << "Failed to set CUDA device " << device_id
@@ -1421,18 +1452,24 @@ nixlLibfabricEngine::postXferDescriptors(nixlLibfabricReq::OpType op_type,
             xfer_base_offset,
             apply_fi_more,
             local[desc_idx].devId,
-            is_cuda_vram);
+            is_cuda_vram,
+            write_batch_ptr);
 
+        submitted_count += desc_submitted_count;
         if (status != NIXL_SUCCESS) {
             NIXL_ERROR << "prepareAndSubmitTransfer failed for descriptor " << desc_idx
                        << " device " << device_id;
+            rail_manager_.discardWriteBatch(write_batch);
             return status;
         }
-
-        submitted_count += desc_submitted_count;
     }
 
-    return NIXL_SUCCESS;
+    // The last group of each rail ends with a non-FI_MORE post and has been flushed already;
+    // anything left here was cut short by a rail change and still needs posting.
+    size_t posted = 0;
+    const nixl_status_t flush_status = rail_manager_.flushWriteBatch(write_batch, posted);
+    submitted_count += posted;
+    return flush_status;
 }
 
 nixl_status_t
@@ -1626,14 +1663,9 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
     NIXL_DEBUG << "Processing complete: submitted " << total_submitted << " requests from "
                << desc_count << " descriptors" << " for xfer_id" << backend_handle->post_xfer_id;
 
-    // For same-agent transfers, override to 0 since we bypassed all rail operations
-    if (remote_agent == localAgent) {
-        backend_handle->adjust_total_submitted_requests(0);
-        NIXL_DEBUG << "Same-agent transfer: adjusted total requests to 0 (all handled via memcpy)";
-    } else {
-        // Adjust to actual request count after all submissions complete
-        backend_handle->adjust_total_submitted_requests(total_submitted);
-    }
+    // Adjust to actual request count after all submissions complete. Same-agent transfers post
+    // real rail writes too, so they are tracked like any other transfer.
+    backend_handle->adjust_total_submitted_requests(total_submitted);
 
     // Send notification immediately after successful request submission
     if (backend_handle->has_notif && backend_handle->operation_ == nixl_xfer_op_t::NIXL_WRITE) {
@@ -1652,7 +1684,8 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
 
     // Progress rails to kick off transfers
     if (!progress_thread_enabled_) {
-        nixl_status_t progress_status = rail_manager_.progressActiveRails();
+        nixl_status_t progress_status = rail_manager_.progressActiveRails(
+            nixlLibfabricRailManager::ProgressCudaDevice::SetAndRestore);
         if (progress_status != NIXL_SUCCESS && progress_status != NIXL_IN_PROG) {
             NIXL_ERROR << "Failed to progress rails in postXfer";
             return progress_status;
@@ -1661,6 +1694,13 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
 
     // For very small transfers we can check for local completions immediately.
     if (backend_handle->is_completed()) {
+        // A request may already have completed with a CQ error. The failure is not reported
+        // here, because postXfer only promises the batch was accepted and an asynchronous
+        // failure must not turn the submit call into an error. Leave it to the caller's next
+        // checkXfer, which reports the error and tells the target.
+        if (backend_handle->get_error_status() != NIXL_SUCCESS) {
+            return NIXL_IN_PROG;
+        }
         if (backend_handle->has_notif && backend_handle->operation_ == nixl_xfer_op_t::NIXL_READ) {
             nixl_status_t notif_status = notifSendPriv(remote_agent,
                                                        backend_handle->binary_notifs,
@@ -1683,7 +1723,8 @@ nixlLibfabricEngine::checkXfer(nixlBackendReqH *handle) const {
     auto backend_handle = static_cast<nixlLibfabricBackendH *>(handle);
 
     if (!progress_thread_enabled_) {
-        nixl_status_t progress_status = rail_manager_.progressActiveRails();
+        nixl_status_t progress_status = rail_manager_.progressActiveRails(
+            nixlLibfabricRailManager::ProgressCudaDevice::SetAndRestore);
         if (progress_status != NIXL_SUCCESS && progress_status != NIXL_IN_PROG) {
             NIXL_ERROR << "Failed to progress rails in checkXfer";
             return progress_status;
@@ -1979,8 +2020,9 @@ nixlLibfabricEngine::notifXferErrorPriv(const std::string &remote_agent,
 void
 nixlLibfabricEngine::notifXferFailure(nixlLibfabricBackendH *backend_handle,
                                       nixl_status_t error_status) const {
-    if (!backend_handle->has_notif || backend_handle->operation_ != nixl_xfer_op_t::NIXL_WRITE ||
-        backend_handle->remote_agent_ == localAgent) {
+    // Same-agent WRITEs are included: their notification carries the real submitted count over
+    // the self-connection, so a failed write must lower that count on this agent too.
+    if (!backend_handle->has_notif || backend_handle->operation_ != nixl_xfer_op_t::NIXL_WRITE) {
         return;
     }
 
@@ -2023,7 +2065,8 @@ nixlLibfabricEngine::genNotif(const std::string &remote_agent, const std::string
 nixl_status_t
 nixlLibfabricEngine::getNotifs(notif_list_t &notif_list) {
     if (!progress_thread_enabled_) {
-        nixl_status_t progress_status = rail_manager_.progressActiveRails();
+        nixl_status_t progress_status = rail_manager_.progressActiveRails(
+            nixlLibfabricRailManager::ProgressCudaDevice::SetAndRestore);
         if (progress_status != NIXL_SUCCESS && progress_status != NIXL_IN_PROG) {
             NIXL_ERROR << "Failed to progress rails in getNotifs";
             return progress_status;
@@ -2064,7 +2107,9 @@ nixlLibfabricEngine::progressThread() {
     while (!progress_thread_stop_.load()) {
         // Process completions only on rails (non-blocking)
         bool any_completions = false;
-        nixl_status_t status = rail_manager_.progressActiveRails();
+        // Target-side shm CUDA IPC copies run here and need the device of the targeted VRAM
+        nixl_status_t status =
+            rail_manager_.progressActiveRails(nixlLibfabricRailManager::ProgressCudaDevice::Set);
         if (status == NIXL_SUCCESS) {
             any_completions = true;
             NIXL_DEBUG << "PT: Processed completions on rails";
@@ -2119,10 +2164,10 @@ nixlLibfabricEngine::processNotification(const std::string &serialized_notif,
                << " payload_chunk_size=" << payload_chunk.size()
                << " expected_completions=" << expected_completions;
 
+    const uint64_t key = makePendingKey(sender_peer_idx, notif_xfer_id);
     {
         std::lock_guard<std::mutex> lock(receiver_tracking_mutex_);
 
-        const uint64_t key = makePendingKey(sender_peer_idx, notif_xfer_id);
         auto [it, inserted] = pending_notifications_.try_emplace(key, notif_xfer_id);
 
         if (inserted) {
@@ -2174,20 +2219,19 @@ nixlLibfabricEngine::processNotification(const std::string &serialized_notif,
                    << " received_msg_fragments=" << it->second.received_msg_fragments
                    << " expected_completions=" << it->second.expected_completions
                    << " received_completions=" << it->second.received_completions;
-    }
 
-    // Check if any notifications can now be completed (after releasing the lock)
-    checkPendingNotifications();
+        completePendingIfReadyLocked(it);
+    }
 }
 
 void
 nixlLibfabricEngine::handleXferError(uint16_t notif_xfer_id,
                                      uint32_t sender_peer_idx,
                                      uint32_t final_completions) {
+    const uint64_t key = makePendingKey(sender_peer_idx, notif_xfer_id);
     {
         std::lock_guard<std::mutex> lock(receiver_tracking_mutex_);
 
-        const uint64_t key = makePendingKey(sender_peer_idx, notif_xfer_id);
         auto [it, inserted] = pending_notifications_.try_emplace(key, notif_xfer_id);
 
         if (inserted) {
@@ -2206,10 +2250,9 @@ nixlLibfabricEngine::handleXferError(uint16_t notif_xfer_id,
                    << " expected_completions=" << it->second.expected_completions
                    << (inserted ? " (error arrived before the notification)" : "")
                    << "; data for this transfer is incomplete";
-    }
 
-    // Check if any notifications can now be completed
-    checkPendingNotifications();
+        completePendingIfReadyLocked(it);
+    }
 }
 
 /****************************************
@@ -2218,31 +2261,28 @@ nixlLibfabricEngine::handleXferError(uint16_t notif_xfer_id,
 
 void
 nixlLibfabricEngine::addReceivedXferId(uint16_t xfer_id, uint32_t sender_peer_idx) {
-    {
-        std::lock_guard<std::mutex> lock(receiver_tracking_mutex_);
+    const uint64_t key = makePendingKey(sender_peer_idx, xfer_id);
+    std::lock_guard<std::mutex> lock(receiver_tracking_mutex_);
 
-        const uint64_t key = makePendingKey(sender_peer_idx, xfer_id);
-        auto [it, inserted] = pending_notifications_.try_emplace(key, xfer_id);
+    auto [it, inserted] = pending_notifications_.try_emplace(key, xfer_id);
 
-        if (inserted) {
-            // Set placeholder values for write-arrived-first case
-            it->second.remote_agent = "";
-            it->second.expected_completions = INT_MAX;
-            it->second.received_completions = 0;
-            it->second.expected_msg_fragments = 1; // Default to 1 fragment
-            it->second.received_msg_fragments = 0;
-            NIXL_DEBUG << "Created placeholder notification for sender_peer_idx=" << sender_peer_idx
-                       << " notif_xfer_id=" << xfer_id << " (write arrived first)";
-        }
-
-        it->second.received_completions++;
-        NIXL_DEBUG << "Incremented received count for sender_peer_idx=" << sender_peer_idx
-                   << " notif_xfer_id=" << xfer_id << ": " << it->second.received_completions << "/"
-                   << it->second.expected_completions;
+    if (inserted) {
+        // Set placeholder values for write-arrived-first case
+        it->second.remote_agent = "";
+        it->second.expected_completions = INT_MAX;
+        it->second.received_completions = 0;
+        it->second.expected_msg_fragments = 1; // Default to 1 fragment
+        it->second.received_msg_fragments = 0;
+        NIXL_DEBUG << "Created placeholder notification for sender_peer_idx=" << sender_peer_idx
+                   << " notif_xfer_id=" << xfer_id << " (write arrived first)";
     }
 
-    // Check if any notifications can now be completed (after releasing the lock)
-    checkPendingNotifications();
+    it->second.received_completions++;
+    NIXL_DEBUG << "Incremented received count for sender_peer_idx=" << sender_peer_idx
+               << " notif_xfer_id=" << xfer_id << ": " << it->second.received_completions << "/"
+               << it->second.expected_completions;
+
+    completePendingIfReadyLocked(it);
 }
 
 /****************************************
@@ -2250,66 +2290,59 @@ nixlLibfabricEngine::addReceivedXferId(uint16_t xfer_id, uint32_t sender_peer_id
  *****************************************/
 
 void
-nixlLibfabricEngine::checkPendingNotifications() {
-    std::lock_guard<std::mutex> lock(receiver_tracking_mutex_);
-    auto it = pending_notifications_.begin();
-    while (it != pending_notifications_.end()) {
-        // Check BOTH conditions: fragments complete AND writes complete
-        bool fragments_complete =
-            (it->second.received_msg_fragments >= it->second.expected_msg_fragments);
-        bool writes_complete = (it->second.received_completions >= it->second.expected_completions);
+nixlLibfabricEngine::completePendingIfReadyLocked(pending_map_t::iterator it) {
+    PendingNotification &pending = it->second;
 
-        if (fragments_complete && writes_complete) {
-            NIXL_TRACE << "Notification complete: fragments=" << it->second.received_msg_fragments
-                       << "/" << it->second.expected_msg_fragments
-                       << " writes=" << it->second.received_completions << "/"
-                       << it->second.expected_completions;
-
-            if (it->second.xfer_failed) {
-                NIXL_WARN << "Releasing the notification for notif_xfer_id="
-                          << it->second.notif_xfer_id
-                          << " whose transfer failed on the initiator; only "
-                          << it->second.received_completions
-                          << " writes arrived, so the data for this transfer is incomplete";
-            }
-
-            // Reassemble combined payload from fragments
-            std::string combined_payload;
-            combined_payload.reserve(it->second.total_message_length);
-            for (const auto &fragment : it->second.message_fragments) {
-                combined_payload.append(fragment);
-            }
-
-            // Extract agent_name and message from combined payload
-            uint16_t agent_name_len = it->second.agent_name_length;
-            std::string remote_agent;
-            std::string message;
-
-            if (agent_name_len > 0 && combined_payload.size() >= agent_name_len) {
-                remote_agent = combined_payload.substr(0, agent_name_len);
-                if (combined_payload.size() > agent_name_len) {
-                    message = combined_payload.substr(agent_name_len);
-                }
-            } else {
-                NIXL_ERROR << "Invalid combined payload: agent_name_len=" << agent_name_len
-                           << " combined_payload_size=" << combined_payload.size();
-            }
-
-            // Move notification to main list (need to acquire notif_mutex_)
-            {
-                std::lock_guard<std::mutex> notif_lock(notif_mutex_);
-                notifMainList_.push_back({remote_agent, message});
-            }
-
-            NIXL_TRACE << "Processed queued notification from " << remote_agent
-                       << " message_len=" << message.length();
-
-            // Remove from pending list
-            it = pending_notifications_.erase(it);
-        } else {
-            ++it;
-        }
+    // Ready only when BOTH the message (all fragments) and the data (all writes) are in
+    if (pending.received_msg_fragments < pending.expected_msg_fragments ||
+        pending.received_completions < pending.expected_completions) {
+        return;
     }
+
+    NIXL_TRACE << "Notification complete: fragments=" << pending.received_msg_fragments << "/"
+               << pending.expected_msg_fragments << " writes=" << pending.received_completions
+               << "/" << pending.expected_completions;
+
+    if (pending.xfer_failed) {
+        NIXL_WARN << "Releasing the notification for notif_xfer_id=" << pending.notif_xfer_id
+                  << " whose transfer failed on the initiator; only "
+                  << pending.received_completions
+                  << " writes arrived, so the data for this transfer is incomplete";
+    }
+
+    // Reassemble combined payload from fragments
+    std::string combined_payload;
+    combined_payload.reserve(pending.total_message_length);
+    for (const auto &fragment : pending.message_fragments) {
+        combined_payload.append(fragment);
+    }
+
+    // Extract agent_name and message from combined payload
+    uint16_t agent_name_len = pending.agent_name_length;
+    std::string remote_agent;
+    std::string message;
+
+    if (agent_name_len > 0 && combined_payload.size() >= agent_name_len) {
+        remote_agent = combined_payload.substr(0, agent_name_len);
+        if (combined_payload.size() > agent_name_len) {
+            message = combined_payload.substr(agent_name_len);
+        }
+    } else {
+        NIXL_ERROR << "Invalid combined payload: agent_name_len=" << agent_name_len
+                   << " combined_payload_size=" << combined_payload.size();
+    }
+
+    NIXL_TRACE << "Processed queued notification from " << remote_agent
+               << " message_len=" << message.length();
+
+    // Move notification to main list (need to acquire notif_mutex_)
+    {
+        std::lock_guard<std::mutex> notif_lock(notif_mutex_);
+        notifMainList_.emplace_back(std::move(remote_agent), std::move(message));
+    }
+
+    // Remove from pending list
+    pending_notifications_.erase(it);
 }
 
 void

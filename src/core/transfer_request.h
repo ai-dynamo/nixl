@@ -17,6 +17,7 @@
 #ifndef NIXL_SRC_CORE_TRANSFER_REQUEST_H
 #define NIXL_SRC_CORE_TRANSFER_REQUEST_H
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -26,7 +27,7 @@
 #include "backend_engine.h"
 #include "telemetry.h"
 #include "common/nixl_duration.h"
-#include "tracing/trace_context.h"
+#include "tracing/api/tracing.h"
 
 enum nixl_telemetry_stat_status_t {
     NIXL_TELEMETRY_POST = 0,
@@ -49,8 +50,7 @@ public:
                  const nixl_mem_t local_type,
                  const nixl_mem_t remote_type,
                  const size_t desc_count,
-                 const nixl_remote_section_weak_t &remote_section_ref,
-                 const nixl::trace::TraceContext &trace_context);
+                 std::shared_ptr<nixlRemoteSection> remote_section_ref);
 
     nixlXferReqH(nixlXferReqH &&) = delete;
     nixlXferReqH(const nixlXferReqH &) = delete;
@@ -69,19 +69,40 @@ public:
     void
     updateRequestStats(nixlTelemetry *telemetry, nixl_telemetry_stat_status_t stat_status);
 
-    [[nodiscard]] std::uint64_t
-    traceCorrelationId64() const noexcept {
-        return traceContext_.correlationId64();
+    [[nodiscard]] const nixl::trace::Traceable &
+    traceable() const noexcept {
+        return traceable_;
     }
 
-    [[nodiscard]] const nixl::trace::TraceContext &
+    [[nodiscard]] nixl::trace::TraceContext
     traceContext() const noexcept {
-        return traceContext_;
+        return traceable_.requestIdentity().context;
+    }
+
+    [[nodiscard]] nixl::trace::TraceContext
+    tracePostContext() const noexcept {
+        return traceable_.postIdentity().context;
+    }
+
+    [[nodiscard]] std::uint64_t
+    traceRequestId() const noexcept {
+        return *traceable_.requestIdentity().requestId;
     }
 
     friend class nixlAgent;
 
 private:
+    void
+    setStatus(nixl_status_t new_status) {
+        status = new_status;
+        if (status == NIXL_SUCCESS) {
+            traceable_.trace(nixl::trace::Record::XferComplete);
+        } else if (status < 0) {
+            traceable_.trace(nixl::trace::Record::XferError,
+                             nixl::trace::Attribute{nixl::trace::AttributeKey::NixlStatus, status});
+        }
+    }
+
     nixlBackendEngine *engine = nullptr;
     nixlBackendReqH *backendHandle = nullptr;
 
@@ -89,8 +110,8 @@ private:
     nixl_meta_dlist_t targetDescs;
 
     const std::string remoteAgent;
-    const nixl_remote_section_weak_t remoteSection;
-    const nixl::trace::TraceContext traceContext_;
+    const std::shared_ptr<nixlRemoteSection> remoteSection;
+    nixl::trace::Traceable traceable_;
     nixl_blob_t notifMsg;
     bool hasNotif = false;
 
