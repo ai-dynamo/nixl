@@ -297,6 +297,10 @@ class NixlBuffer:
     def fill_bytes(self, value: int) -> None:
         """Set every byte of the buffer to value (0 to 255), whatever its dtype."""
         self.buf.view(torch.uint8).fill_(value)
+        if self.buf.is_cuda:
+            # fill_ is async on the current stream; NIXL reads the pointer
+            # without ordering against it, so finish the fill first.
+            torch.cuda.synchronize(self.buf.device)
 
     def destroy(self):
         # Deregister from additional backends first
