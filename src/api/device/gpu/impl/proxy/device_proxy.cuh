@@ -108,6 +108,41 @@ put(const memViewElem &src,
 
 template<level_t level>
 __device__ __forceinline__ nixl_status_t
+get(const memViewElem &dst,
+    const memViewElem &src,
+    size_t size,
+    unsigned channel_id,
+    uint64_t,
+    xferStatusH *xfer_status) {
+    nixl_status_t status = NIXL_IN_PROG;
+    if (isLeader<level>()) {
+        const void *src_ptr = detail::elemPtr(src);
+        void *dst_ptr = detail::elemPtr(dst);
+        if (src_ptr != nullptr && dst_ptr != nullptr) {
+            detail::putDirect(src_ptr, dst_ptr, size, xfer_status);
+        } else {
+            auto src_memview = static_cast<const nixlProxyDeviceMemView *>(src.mvh);
+            auto dst_memview = static_cast<const nixlProxyDeviceMemView *>(dst.mvh);
+            auto ctx = proxyContextFromMemView(src_memview);
+            assert(src_memview->context == dst_memview->context);
+            status = ctx->enqueue(nixlProxyCommand{.operand = static_cast<uint64_t>(src.offset),
+                                                   .dst_offset = static_cast<uint64_t>(dst.offset),
+                                                   .size = static_cast<uint64_t>(size),
+                                                   .src_view = proxyHostViewFromHandle(src.mvh),
+                                                   .dst_view = proxyHostViewFromHandle(dst.mvh),
+                                                   .src_index = static_cast<uint32_t>(src.index),
+                                                   .dst_index = static_cast<uint32_t>(dst.index),
+                                                   .opcode = nixl_proxy_opcode_t::GET},
+                                  nixlProxyDeviceMemViewPeer(src_memview, src.index),
+                                  channel_id,
+                                  xfer_status);
+        }
+    }
+    return broadcastStatus<level>(status);
+}
+
+template<level_t level>
+__device__ __forceinline__ nixl_status_t
 atomicAdd(uint64_t value,
           const memViewElem &counter,
           unsigned channel_id,

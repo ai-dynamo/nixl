@@ -190,6 +190,20 @@ get(const memViewElem &dst,
     const auto *remote = detail::asDeviceMemView(src.mvh);
     const auto *local = detail::asDeviceMemView(dst.mvh);
     const auto execution_mode = detail::executionMode<mode>(*remote);
+    if (execution_mode == exec_mode_t::PROXY) {
+        if (local->execution_mode != execution_mode) {
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        const nixl_status_t submission_status =
+            proxy::get<level>({local->backend_memview, dst.index, dst.offset},
+                              {remote->backend_memview, src.index, src.offset},
+                              size,
+                              channel_id,
+                              flags,
+                              status);
+        detail::writeExecutionMode<level, mode>(status, submission_status, execution_mode);
+        return submission_status;
+    }
     if (execution_mode != exec_mode_t::GPUNETIO_DIRECT) {
         return NIXL_ERR_NOT_SUPPORTED;
     }
