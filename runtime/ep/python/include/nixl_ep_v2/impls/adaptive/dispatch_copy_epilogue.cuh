@@ -61,6 +61,9 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
     const auto token_layout = layout::TokenLayout(kNumHiddenBytes, kNumSFPacks * sizeof(sf_pack_t), kNumTopk, true);
     const auto tma_buffer = layout::BufferLayout<true>(token_layout, kNumWarps, 1, smem)
         .get_rank_buffer(warp_idx).get_token_buffer(0);
+    if (kAfd and not is_direct)
+        buffer = layout::dispatch_relay_layout(token_layout, num_scaleout_ranks, num_channels,
+                                              num_max_tokens_per_rank, buffer).get_buffer_end_ptr();
     const auto scaleup_buffer = layout::BufferLayout<false>(
         token_layout,
         kAfd and is_direct ? topo.afd_peer_mask().popc() : num_scaleup_ranks,
