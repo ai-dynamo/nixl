@@ -197,6 +197,66 @@ put(const memViewElem &src,
     return convertSubmitStatus(status);
 }
 
+template<typename Channel>
+inline constexpr bool notif_api_available = requires(ucp_device_local_mem_list_h local,
+                                                     ucp_device_remote_mem_list_h remote,
+                                                     Channel channel,
+                                                     uint32_t *notif,
+                                                     ucp_device_request_t *req) {
+    ucp_device_put_with_notif<UCS_DEVICE_LEVEL_THREAD>(
+        local, 0, 0, remote, 0, 0, 1, 0, channel, 0, req);
+    ucp_device_poll_notif(remote, 0, channel, 0, notif);
+};
+
+static_assert(notif_api_available<unsigned>,
+              "The NIXL UCX GPU device backend requires UCX device put and poll notification APIs");
+
+/** Post one write whose receive completion carries an immutable 32-bit value. */
+template<level_t level, typename Channel>
+__device__ nixl_status_t
+putWithNotif(const memViewElem &src,
+             const memViewElem &dst,
+             size_t size,
+             uint32_t notif,
+             Channel channel_id,
+             uint64_t flags,
+             xferStatusH *xfer_status) {
+    const auto status =
+        ucp_device_put_with_notif<ucsDeviceLevel<level>::value>(localMemList(src.mvh),
+                                                               src.index,
+                                                               src.offset,
+                                                               remoteMemList(dst.mvh),
+                                                               dst.index,
+                                                               dst.offset,
+                                                               size,
+                                                               notif,
+                                                               channel_id,
+                                                               toUcpFlags(flags),
+                                                               requestPtr(xfer_status));
+    return convertSubmitStatus(status);
+}
+
+template<typename Channel>
+__device__ nixl_status_t
+pollNotif(nixlMemViewH mvh,
+          size_t index,
+          Channel channel_id,
+          uint64_t notif_index,
+          uint32_t &notif) {
+    switch (ucp_device_poll_notif(remoteMemList(mvh), index, channel_id, notif_index, &notif)) {
+    case UCS_OK:
+        return NIXL_SUCCESS;
+    case UCS_INPROGRESS:
+        return NIXL_IN_PROG;
+    case UCS_ERR_INVALID_PARAM:
+        return NIXL_ERR_INVALID_PARAM;
+    case UCS_ERR_UNSUPPORTED:
+        return NIXL_ERR_NOT_SUPPORTED;
+    default:
+        return NIXL_ERR_BACKEND;
+    }
+}
+
 template<level_t level>
 __device__ nixl_status_t
 atomicAdd(uint64_t value,

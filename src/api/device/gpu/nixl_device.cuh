@@ -103,7 +103,7 @@ put(const memViewElem &src,
  *
  * @return NIXL_IN_PROG     Transfer posted successfully.
  * @return NIXL_ERR_BACKEND An error occurred in the backend.
- * @return NIXL_ERR_NOT_SUPPORTED The current implementation does not post a write.
+ * @return NIXL_ERR_NOT_SUPPORTED The backend does not support notifications.
  */
 template<level_t level = level_t::THREAD, exec_mode_t mode = exec_mode_t::DYNAMIC>
 __device__ nixl_status_t
@@ -114,7 +114,7 @@ putWithNotif(const memViewElem &src,
              unsigned channel_id = 0,
              uint64_t flags = 0,
              xferStatusH *xfer_status = nullptr) {
-    return NIXL_ERR_NOT_SUPPORTED;
+    return impl::putWithNotif<level, mode>(src, dst, size, notif, channel_id, flags, xfer_status);
 }
 
 /**
@@ -136,7 +136,9 @@ putWithNotif(const memViewElem &src,
  * @param notif_index [in]  Absolute index of the notification to poll
  * @param notif       [out] 32-bit value supplied by the sender, written only on success
  *
- * @return NIXL_ERR_NOT_SUPPORTED The current implementation leaves @a notif untouched.
+ * @return NIXL_SUCCESS The notification was read.
+ * @return NIXL_IN_PROG The notification is pending.
+ * @return NIXL_ERR_NOT_SUPPORTED The backend does not support notifications.
  */
 template<exec_mode_t mode = exec_mode_t::DYNAMIC>
 __device__ nixl_status_t
@@ -145,7 +147,7 @@ pollNotif(nixlMemViewH mvh,
           unsigned channel_id,
           uint64_t notif_index,
           uint32_t &notif) {
-    return NIXL_ERR_NOT_SUPPORTED;
+    return impl::pollNotif<mode>(mvh, index, channel_id, notif_index, notif);
 }
 
 /**
