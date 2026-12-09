@@ -120,14 +120,14 @@ jobs:
         with:
           workspaces: "runtime/store -> target"
 
+      - name: Set build venv outside the Cargo cache
+        run: echo "NIXL_STORE_BUILD_VENV=$RUNNER_TEMP/python312-build-venv" >> "$GITHUB_ENV"
+
       - name: Build wheel and run the peer suite
-        run: |
-          # A Cargo cache hit can restore the venv's interpreter without its packages or metadata.
-          python3.12 -m venv --clear "$CARGO_TARGET_DIR/python312-build-venv"
-          bash scripts/test-python-msrv.sh --suite=peer
+        run: bash scripts/test-python-msrv.sh --suite=peer
 
       - name: Binding Clippy and Rust tests
         run: |
-          export PYO3_PYTHON="$CARGO_TARGET_DIR/python312-build-venv/bin/python"
+          export PYO3_PYTHON="$NIXL_STORE_BUILD_VENV/bin/python"
           cargo clippy --locked -p nixl-store-python-bindings --features python --all-targets -- -D warnings
           cargo test --locked -p nixl-store-python-bindings --features python
