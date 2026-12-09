@@ -34,7 +34,7 @@ public:
            int max_num_scaleout_ranks, int max_num_scaleup_ranks,
            int world_rank,
            int num_nixl_channels, const std::string& agent_name_prefix,
-           int num_experts_per_rank, int num_launch_sms, bool dynamic_take,
+           int num_experts_per_rank, int num_launch_sms,
            int num_max_tokens_per_rank, int hidden, int num_topk,
            int num_zero_copy_slots);
 
@@ -210,9 +210,6 @@ private:
 
     // Whether to prefer overlapping communication with compute
     bool prefer_overlap_with_compute;
-
-    // The kernels combine this permission with the live topology on every graph replay.
-    const bool dynamic_take;
 
     // Timeout settings
     int num_cpu_timeout_secs;

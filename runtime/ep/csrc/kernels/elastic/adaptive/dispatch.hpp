@@ -40,7 +40,6 @@ public:
         void* buffer; void* send_buffer;
         void* mapped_host_workspace;
         const topology::EPTopology* topology;
-        bool dynamic_take;
         int num_max_tokens_per_rank;
         layout::ZeroCopyDispatch zero_copy;
 
@@ -82,7 +81,6 @@ static void __instantiate_kernel() {
             args.buffer, args.send_buffer,
             args.mapped_host_workspace,
             args.topology,
-            args.dynamic_take,
             args.num_max_tokens_per_rank,
             args.zero_copy));
     }
@@ -147,7 +145,6 @@ static void launch_dispatch(void* x, void* sf,
                             int num_smem_bytes,
                             int64_t num_timeout_cycles,
                             bool do_cpu_sync,
-                            bool dynamic_take,
                             const layout::ZeroCopyDispatch& zero_copy,
                             const at::cuda::CUDAStream& stream) {
     // Notify warps, then the scale-out and forward warps: each channel owns one warp of each kind
@@ -173,7 +170,6 @@ static void launch_dispatch(void* x, void* sf,
         .buffer = buffer, .send_buffer = send_buffer,
         .mapped_host_workspace = mapped_host_workspace,
         .topology = topology,
-        .dynamic_take = dynamic_take,
         .num_max_tokens_per_rank = num_max_tokens_per_rank,
         .zero_copy = zero_copy,
         // NOTES: make cluster dim 2 to overlap with clustered computation kernels

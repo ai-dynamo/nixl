@@ -52,7 +52,6 @@ adaptive_dispatch_impl(
     void* buffer, void* send_buffer,
     void* mapped_host_workspace,
     const topology::EPTopology* topology_ptr,
-    const bool dynamic_take,
     const int num_max_tokens_per_rank,
     const layout::ZeroCopyDispatch zero_copy) {
     nixl::require_gpu_rdma<(kNumMaxScaleoutRanks > 1)>();
@@ -699,8 +698,8 @@ adaptive_dispatch_impl(
         const auto recv_buffer = scaleup_buffer.get_rank_buffer(scaleup_rank_idx);
 
         // Keep the first wave static; faster warps claim subsequent tokens while their previous stores drain.
-        // Small batches and explicit opt-out retain the original partition without a scheduling atomic.
-        const bool take_tokens = dynamic_take and num_tokens > num_data_channels;
+        // Small batches issue no scheduling atomics.
+        const bool take_tokens = num_tokens > num_data_channels;
         const auto next_token = [&](int token_idx) {
             if (not take_tokens)
                 return token_idx + num_data_channels;

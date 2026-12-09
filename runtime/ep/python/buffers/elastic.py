@@ -284,7 +284,6 @@ class ElasticBuffer:
         num_gpu_timeout_secs: int = 100,
         explicitly_destroy: bool = False,
         num_launch_sms: int = 24,
-        dynamic_take: Optional[bool] = None,
         num_zero_copy_slots: int = 1,
     ):
         """
@@ -314,9 +313,6 @@ class ElasticBuffer:
             deterministic: whether to sort received tokens deterministically (eager execution only).
             allow_multiple_reduction: whether to allow multiple reductions in combine.
             prefer_overlap_with_compute: whether to prefer overlapping communication with compute.
-            dynamic_take: None (default) and True permit dynamic work assignment in direct mode; False disables it.
-                Small direct workloads retain static assignment; hybrid scheduling is unchanged.
-                This permission is fixed for the buffer lifetime; each graph replay uses the live topology.
             num_zero_copy_slots: registered output slots for automatic zero-copy dispatch (default 1; 0 disables it).
                 Use 2 for double buffering and select a slot with `dispatch(zero_copy_slot=...)`.
                 Must match across peers. Slots are reserved only when capacity exceeds 1024 tokens per rank.
@@ -327,8 +323,6 @@ class ElasticBuffer:
         """
         if store is None:
             raise ValueError("ElasticBuffer requires a Store at construction")
-        if dynamic_take is not None and type(dynamic_take) is not bool:
-            raise TypeError("dynamic_take must be None, True, or False")
         if (
             any(
                 type(value) is not int
@@ -392,7 +386,6 @@ class ElasticBuffer:
             uuid.uuid4().hex,
             num_experts_per_rank,
             num_launch_sms,
-            dynamic_take is not False,
             num_max_tokens_per_rank,
             hidden,
             num_topk,

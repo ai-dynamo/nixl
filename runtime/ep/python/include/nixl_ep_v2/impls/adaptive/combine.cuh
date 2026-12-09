@@ -40,7 +40,6 @@ adaptive_combine_impl(nv_bfloat16* x,
                       const topology::EPTopology* topology_ptr,
                       int num_reduced_tokens,
                       const int num_combined_tokens,
-                      const bool dynamic_take,
                       const int num_max_tokens_per_rank) {
     nixl::require_gpu_rdma<not kDirectOnly>();
     EP_STATIC_ASSERT(kNumMaxScaleupRanks <= topology::kNumMaxScaleupRanksCap, "Too many scale-up ranks");
@@ -199,7 +198,7 @@ adaptive_combine_impl(nv_bfloat16* x,
         const int num_tokens_per_warp = math::ceil_div(num_reduced_tokens, num_total_warps);
         const int dyn_chunk_rows = max(1, min(kNumMaxChunkRows, num_reduced_tokens / (kNumChunkWaves * num_total_warps)));
         const int dyn_num_chunks = math::ceil_div(num_reduced_tokens, dyn_chunk_rows);
-        const bool take_chunks = dynamic_take and dyn_num_chunks > num_total_warps;
+        const bool take_chunks = dyn_num_chunks > num_total_warps;
         const int chunk_rows = take_chunks ? dyn_chunk_rows : num_tokens_per_warp;
         const int num_chunks = chunk_rows > 0 ? math::ceil_div(num_reduced_tokens, chunk_rows) : 0;
         // Interleave equal row regions and rotate by position to spread writes. Under uneven routing these

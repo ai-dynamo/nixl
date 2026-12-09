@@ -36,7 +36,6 @@ public:
         const topology::EPTopology* topology;
         int num_reduced_tokens;
         int num_combined_tokens;
-        bool dynamic_take;
         int num_max_tokens_per_rank;
 
         jit::LaunchArgs launch_args;
@@ -73,7 +72,6 @@ static void __instantiate_kernel() {
                                                  args.topology,
                                                  args.num_reduced_tokens,
                                                  args.num_combined_tokens,
-                                                 args.dynamic_take,
                                                  args.num_max_tokens_per_rank));
     }
 };
@@ -93,7 +91,6 @@ static void launch_combine(void* x,
                            int num_channels_per_sm,
                            int num_smem_bytes,
                            bool use_expanded_layout, bool allow_multiple_reduction,
-                           bool dynamic_take,
                            const at::cuda::CUDAStream& stream) {
     // Direct-only combine fills shared memory independently; hybrid keeps dispatch's two warps per channel.
     const auto token_layout = get_combine_token_layout(hidden);
@@ -123,7 +120,6 @@ static void launch_combine(void* x,
         .topology = topology,
         .num_reduced_tokens = num_reduced_tokens,
         .num_combined_tokens = num_combined_tokens,
-        .dynamic_take = dynamic_take,
         .num_max_tokens_per_rank = num_max_tokens_per_rank,
         // NOTES: make cluster dim 2 to overlap with clustered computation kernels
         .launch_args = jit::LaunchArgs(num_launch_sms, num_threads, num_smem_bytes, 2, true)
