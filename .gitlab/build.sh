@@ -44,6 +44,9 @@ ABSL_TAG=${ABSL_TAG:-lts_2025_08_14}
 GRPC_TAG=${GRPC_TAG:-v1.73.0}
 # LIBFABRIC_INSTALL_DIR can be set via environment variable, defaults to INSTALL_DIR
 LIBFABRIC_INSTALL_DIR=${LIBFABRIC_INSTALL_DIR:-$INSTALL_DIR}
+# NVCOMP_VERSION is the version of nvCOMP to download override default with env variable.
+NVCOMP_VERSION=${NVCOMP_VERSION:-6.0.0.12}
+NVCOMP_INSTALL_DIR=${NVCOMP_INSTALL_DIR:-/opt/nvcomp}
 # UCCL_COMMIT_SHA is the commit SHA of UCCL.
 UCCL_COMMIT_SHA="da914a2054c29725464803e379bb3b98de90dfa1"
 AZURITE_VER="3.35.0"
@@ -121,6 +124,7 @@ else
                                  python3-pip \
                                  curl \
                                  wget \
+                                 xz-utils \
                                  libnuma-dev \
                                  numactl \
                                  autotools-dev \
@@ -298,6 +302,12 @@ else
       cd .. && \
       rm -rf libfabric-*
     )
+
+    NVCOMP_ARCH=$([ "$ARCH" = "aarch64" ] && echo linux-sbsa || echo linux-x86_64)
+    $SUDO mkdir -p "${NVCOMP_INSTALL_DIR}"
+    wget --tries=3 --waitretry=5 -O- "https://developer.download.nvidia.com/compute/nvcomp/redist/nvcomp/${NVCOMP_ARCH}/nvcomp-${NVCOMP_ARCH}-${NVCOMP_VERSION}_cuda13-archive.tar.xz" | $SUDO tar -xJ --strip-components=1 -C "${NVCOMP_INSTALL_DIR}"
+    echo "${NVCOMP_INSTALL_DIR}/lib" | $SUDO tee /etc/ld.so.conf.d/nvcomp.conf
+    $SUDO ldconfig
 
     ( \
       cd ${BUILD_TMP} && \
@@ -536,7 +546,7 @@ else
         NIXL_PYTHON_ARGS=(--native-file "${NIXL_PYTHON_NATIVE_FILE}" -Dpython.install_env=venv)
     fi
     # shellcheck disable=SC2086
-    meson setup "${NIXL_PYTHON_ARGS[@]}" ${NIXL_BUILD_DIR} --prefix=${INSTALL_DIR} -Ducx_path=${UCX_INSTALL_DIR} -Dbuild_docs=true -Drust=false ${EXTRA_BUILD_ARGS} -Dlibfabric_path="${LIBFABRIC_INSTALL_DIR}" --buildtype=debug
+    meson setup "${NIXL_PYTHON_ARGS[@]}" ${NIXL_BUILD_DIR} --prefix=${INSTALL_DIR} -Ducx_path=${UCX_INSTALL_DIR} -Dbuild_docs=true -Drust=false ${EXTRA_BUILD_ARGS} -Dlibfabric_path="${LIBFABRIC_INSTALL_DIR}" -Dnvcomp_path="${NVCOMP_INSTALL_DIR}" --buildtype=debug
     ninja -j"$NPROC" -C ${NIXL_BUILD_DIR} && ninja -j"$NPROC" -C ${NIXL_BUILD_DIR} install
     if [ -n "${NIXL_PYTHON_NATIVE_FILE}" ]; then
         rm -f "${NIXL_PYTHON_NATIVE_FILE}"
