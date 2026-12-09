@@ -37,6 +37,14 @@ nixl_gpunetio_dev_store_host_state(uint32_t &state, uint32_t value) {
         value, cuda::std::memory_order_release);
 }
 
+// Progress loops end on EXIT, or on a host pause; they check it only between iterations, so a
+// relaunched kernel resumes from the state in GPU memory.
+__device__ bool
+nixl_gpunetio_dev_keep_progressing(docaGpuState *gpu_state) {
+    return (nixl_gpunetio_dev_load_host_state(gpu_state->control) & DOCA_GPU_EXIT) == 0U &&
+        nixl_gpunetio_dev_load_host_state(gpu_state->pause) == 0U;
+}
+
 __device__ bool
 nixl_gpunetio_dev_has_sq_credit(doca_gpu_dev_verbs_qp *qp, uint32_t count) {
     auto *cq = doca_gpu_dev_verbs_qp_get_cq_sq(qp);
@@ -364,9 +372,7 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
     if (blockIdx.x == 0) {
         static_assert(DOCA_XFER_REQ_MAX == 32, "One warp owns the data request slots");
         const uint32_t pos = threadIdx.x;
-        while (__all_sync(0xffffffffU,
-                          (nixl_gpunetio_dev_load_host_state(gpu_state->control) & DOCA_GPU_EXIT) ==
-                              0U)) {
+        while (__all_sync(0xffffffffU, nixl_gpunetio_dev_keep_progressing(gpu_state))) {
             // Every polling lane acquires the descriptor's publication, including last_wqe.
             const uint32_t active =
                 cuda::atomic_ref<uint32_t, cuda::thread_scope_device>(gpu_state->inflight)
@@ -438,7 +444,7 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
 
     // Receive notif: fill recv in new queue and progress queue
     if (blockIdx.x == 1) {
-        while ((nixl_gpunetio_dev_load_host_state(gpu_state->control) & DOCA_GPU_EXIT) == 0U) {
+        while (nixl_gpunetio_dev_keep_progressing(gpu_state)) {
             // Check received notifications
             if (DOCA_GPUNETIO_VOLATILE(notif_progress->qp_gpu) != nullptr) {
                 // Each peer's notification QP has its own RQ CQ: poll that CQ's next CQE.
@@ -515,7 +521,7 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
 
     // Send standalone notifications
     if (blockIdx.x == 2) {
-        while ((nixl_gpunetio_dev_load_host_state(gpu_state->control) & DOCA_GPU_EXIT) == 0U) {
+        while (nixl_gpunetio_dev_keep_progressing(gpu_state)) {
             if (DOCA_GPUNETIO_VOLATILE(notif_send_gpu->qp_gpu) != nullptr) {
                 doca_gpu_dev_verbs_send(
                     notif_send_gpu->qp_gpu,
