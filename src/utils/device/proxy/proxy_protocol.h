@@ -85,15 +85,15 @@ nixlProxyDeviceMemViewBytes(size_t ptr_count, size_t peer_count) {
  *
  * What each field means, by opcode:
  *
- *   | field      | PUT                           | GET                            | ATOMIC_ADD          |
- *   |------------|-------------------------------|--------------------------------|---------------------|
- *   | operand    | local source offset           | remote source offset           | value to add        |
- *   | dst_offset | remote destination offset     | local destination offset       | counter offset      |
- *   | size       | bytes                         | bytes                          | unused              |
- *   | src_view   | local source view token       | remote source view token       | unused              |
- *   | src_index  | local source descriptor       | remote source descriptor       | unused              |
- *   | dst_view   | remote destination view token | local destination view token   | counter view token  |
- *   | dst_index  | remote destination descriptor | local destination descriptor  | counter descriptor  |
+ *   | field      | PUT                     | GET                      | ATOMIC_ADD         |
+ *   |------------|-------------------------|--------------------------|--------------------|
+ *   | operand    | local source offset     | remote source offset     | value to add       |
+ *   | dst_offset | remote dest offset      | local dest offset        | counter offset     |
+ *   | size       | bytes                   | bytes                    | unused             |
+ *   | src_view   | local source view token | remote source view token | unused             |
+ *   | src_index  | local source descriptor | remote source descriptor | unused             |
+ *   | dst_view   | remote dest view token  | local dest view token    | counter view token |
+ *   | dst_index  | remote dest descriptor  | local dest descriptor    | counter descriptor |
  *
  * The ring the command is written into implies its channel and peer. For PUT, the peer is the
  * remote destination; for GET, the peer is the remote source.
