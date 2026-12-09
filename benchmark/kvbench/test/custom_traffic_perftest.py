@@ -53,6 +53,16 @@ def notif_tag(tp_id: int, src_rank: int, dst_rank: int, round_tag: str) -> bytes
     return f"{tp_id}_{src_rank}_{dst_rank}_{round_tag}".encode()
 
 
+def rank_fill_byte(rank: int) -> int:
+    """Byte a rank writes into its send buffers.
+
+    The receiver checks it with --verify-buffers to tell which rank the data
+    came from. It is the same byte the storage backend prefills a rank's files
+    with, so data read from storage into a send buffer carries it too.
+    """
+    return rank % 256
+
+
 def allocate_aligned_buffer(
     size: int,
     device: torch.device,
@@ -284,6 +294,10 @@ class NixlBuffer:
         start = offset // itemsize
         return self.buf[start : start + size // itemsize]
 
+    def fill_bytes(self, value: int) -> None:
+        """Set every byte of the buffer to value (0 to 255), whatever its dtype."""
+        self.buf.view(torch.uint8).fill_(value)
+
     def destroy(self):
         # Deregister from additional backends first
         if self._backends:
@@ -347,6 +361,7 @@ class CTPerftest:
             nixl_agent=self.nixl_agent,
             dtype=tp.dtype,
         )
+        self.send_buf.fill_bytes(rank_fill_byte(self.my_rank))
         self.recv_buf: NixlBuffer = NixlBuffer(
             recv_total,
             mem_type=tp.mem_type,
@@ -438,7 +453,7 @@ class CTPerftest:
         )
         dist_rt.barrier()
 
-    def _share_recv_buf_descs(self, my_recv_bufs: list[Optional[NixlBuffer]]) -> list:
+    def _share_recv_buf_descs(self, my_recv_bufs: list[Optional[torch.Tensor]]) -> list:
         """Share receive buffer descriptors between all ranks, in alltoall style.
         Args:
             my_recv_bufs: List of receive buffers for current rank
@@ -499,7 +514,7 @@ class CTPerftest:
     def _prepare_tp(
         self, tp: TrafficPattern
     ) -> Tuple[
-        list[NixlHandle], list[Optional[NixlBuffer]], list[Optional[NixlBuffer]]
+        list[NixlHandle], list[Optional[torch.Tensor]], list[Optional[torch.Tensor]]
     ]:
         """Timing everything in this function because it takes a lot of time"""
 
@@ -657,7 +672,7 @@ class CTPerftest:
     def _verify_tp(
         self,
         tp: TrafficPattern,
-        recv_bufs: list[Optional[NixlBuffer]],
+        recv_bufs: list[Optional[torch.Tensor]],
         print_recv_buffers: bool = False,
     ):
         for r, recv_buf in enumerate(recv_bufs):
@@ -670,18 +685,19 @@ class CTPerftest:
                 continue
 
             if print_recv_buffers:
-                logger.info("Recv buffer %d:\n%s", r, recv_buf.buf)
+                logger.info("Recv buffer %d:\n%s", r, recv_buf)
 
-            # recv_buf has to be filled with the rank of the sender
-            # and its size has to be the same as matrix[r][my_rank]
-            full_recv_buf = recv_buf.buf
-            expected = torch.full_like(full_recv_buf, r)
-            assert torch.all(
-                full_recv_buf == expected
-            ), f"Vector not equal to {r}, got {full_recv_buf}"
+            # recv_buf is the chunk rank r wrote into: it has to hold
+            # matrix[r][my_rank] bytes, each one r's fill byte.
+            recv_bytes = recv_buf.view(torch.uint8)
+            expected_size = int(tp.matrix[r][self.my_rank])
             assert (
-                full_recv_buf.size(0) == tp.matrix[r][self.my_rank]
-            ), f"Size of vector {r} is not the same as matrix[r][{self.my_rank}], got {full_recv_buf.size(0)}"
+                recv_bytes.numel() == expected_size
+            ), f"Recv buffer from rank {r} holds {recv_bytes.numel()} bytes, expected matrix[{r}][{self.my_rank}] = {expected_size}"
+            expected_byte = rank_fill_byte(r)
+            assert torch.all(
+                recv_bytes == expected_byte
+            ), f"Recv buffer from rank {r} is not all {expected_byte}, got {recv_bytes}"
 
     def _get_tp_total_size(self, tp: TrafficPattern) -> int:
         """Return total size of matrix in bytes (0 if no matrix)"""

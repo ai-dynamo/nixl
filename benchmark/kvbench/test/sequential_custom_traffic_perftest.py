@@ -31,6 +31,7 @@ from test.custom_traffic_perftest import (
     NixlBuffer,
     StorageXferHandle,
     notif_tag,
+    rank_fill_byte,
     workload_round,
 )
 from test.storage_backend import FilesystemBackend, StorageBackend, StorageHandle
@@ -644,6 +645,7 @@ class SequentialCTPerftest(CTPerftest):
                 nixl_agent=self.nixl_agent,
                 backends=storage_backends,
             )
+            self.send_buf_by_mem_type[mem_type].fill_bytes(rank_fill_byte(self.my_rank))
 
         for mem_type, size in max_dst_by_mem_type.items():
             if not size:
