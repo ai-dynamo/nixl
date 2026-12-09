@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -22,16 +22,136 @@
 
 namespace nixl::gpu::impl::proxy {
 
+namespace detail {
+    // A flush walks the rings of a remote view one group at a time: it records where each ring of
+    // the group ends, and once the host has completed those ops it records the next group, and so
+    // on.
+    constexpr uint32_t flush_group = 3;
+
+    // Written into xferStatusH::storage by flush(). Its first word is null, which tells it apart
+    // from a transfer's proxyXferStatus, whose first word is a completion slot pointer.
+    struct proxyFlushStatus {
+        const void *transfer_slot;
+        const nixlProxyDeviceMemView *view;
+        uint32_t channel;
+        /** Position, in the view's peer list, of the first ring of the current group. */
+        uint32_t group_first;
+        /** The producer index recorded for each ring of the current group. */
+        uint64_t marks[flush_group];
+    };
+
+    static_assert(sizeof(proxyFlushStatus) <= xfer_status_payload_size,
+                  "proxyFlushStatus must fit in the transfer-status payload");
+    static_assert(offsetof(proxyFlushStatus, transfer_slot) == offsetof(proxyXferStatus, slot),
+                  "a flush status must be distinguishable by its first word");
+
+    __device__ __forceinline__ uint32_t
+    flushGroupSize(const proxyFlushStatus &fs) {
+        return min(flush_group, fs.view->peer_count - fs.group_first);
+    }
+
+    __device__ __forceinline__ const nixlProxyRingDesc &
+    flushRing(const proxyDeviceContext *ctx, const proxyFlushStatus &fs, uint32_t i) {
+        return ctx->rings[ctx->ringIndex(nixlProxyDeviceMemViewPeer(fs.view, fs.group_first + i),
+                                         fs.channel)];
+    }
+
+    __device__ __forceinline__ bool
+    proxyShuttingDown(const proxyDeviceContext *ctx) {
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_system> shut(*ctx->shutdown_word);
+        return shut.load(cuda::memory_order_relaxed) ==
+            static_cast<uint64_t>(nixl_proxy_control_state_t::SHUTDOWN);
+    }
+
+    // Record where each ring of the current group ends right now (GPU memory, cheap).
+    __device__ __forceinline__ void
+    flushMarkGroup(proxyFlushStatus &fs, const proxyDeviceContext *ctx) {
+        const uint32_t n = flushGroupSize(fs);
+        for (uint32_t i = 0; i < n; ++i) {
+            cuda::atomic_ref<uint64_t, cuda::thread_scope_device> posted(
+                *flushRing(ctx, fs, i).work_ring->producer_idx);
+            fs.marks[i] = posted.load(cuda::memory_order_relaxed);
+        }
+    }
+
+    // Same rule as proxyDeviceContext::pollXferStatus, written against the public slot fields:
+    // has op `op_idx` finished, failed, or is it still pending?
+    __device__ __forceinline__ nixl_status_t
+    pollCompletion(nixlProxyCompletionSlot *slot, uint64_t op_idx) {
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_system> comp_idx(slot->completed_idx);
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_system> fail_idx(slot->failed_idx);
+        const uint64_t completed_idx = comp_idx.load(cuda::memory_order_acquire);
+        const uint64_t failed_idx = fail_idx.load(cuda::memory_order_acquire);
+        if (failed_idx != 0 && op_idx >= failed_idx) {
+            return slot->completion_status;
+        }
+        return completed_idx >= op_idx ? NIXL_SUCCESS : NIXL_IN_PROG;
+    }
+
+    // Advance a flush as far as the host's progress allows. Read-only with respect to the rings and
+    // the host proxy, which do not know a flush is happening.
+    __device__ inline nixl_status_t
+    pollFlush(proxyFlushStatus &fs) {
+        assert(fs.view != nullptr);
+        const auto *ctx = proxyContextFromMemView(fs.view);
+
+        for (;;) {
+            const uint32_t n = flushGroupSize(fs);
+
+            // 1. Has the host retired every op up to the marks? consumer_idx is published into GPU
+            //    memory after the completion slot, so this does not read host memory.
+            for (uint32_t i = 0; i < n; ++i) {
+                cuda::atomic_ref<uint64_t, cuda::thread_scope_system> retired(
+                    *flushRing(ctx, fs, i).work_ring->consumer_idx);
+                if (retired.load(cuda::memory_order_relaxed) < fs.marks[i]) {
+                    return proxyShuttingDown(ctx) ? NIXL_ERR_BACKEND : NIXL_IN_PROG;
+                }
+            }
+            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+
+            // 2. Final check per ring: success, or the error the host latched.
+            for (uint32_t i = 0; i < n; ++i) {
+                const nixl_status_t status =
+                    pollCompletion(flushRing(ctx, fs, i).completion_slot, fs.marks[i]);
+                if (status == NIXL_IN_PROG) {
+                    return proxyShuttingDown(ctx) ? NIXL_ERR_BACKEND : NIXL_IN_PROG;
+                }
+                if (status != NIXL_SUCCESS) {
+                    return status;
+                }
+            }
+
+            // 3. The group is done: finish, or record the next group and carry on.
+            fs.group_first += n;
+            if (fs.group_first >= fs.view->peer_count) {
+                // The host can also advance consumer_idx while shutting down without completing
+                // ops.
+                return proxyShuttingDown(ctx) ? NIXL_ERR_BACKEND : NIXL_SUCCESS;
+            }
+            flushMarkGroup(fs, ctx);
+        }
+    }
+
+    __device__ __forceinline__ nixl_status_t
+    pollStatus(xferStatusH &xfer_status) {
+        auto *fs = reinterpret_cast<proxyFlushStatus *>(xfer_status.storage);
+        if (fs->transfer_slot == nullptr) {
+            return pollFlush(*fs);
+        }
+        return proxyDeviceContext::pollXferStatus(xfer_status);
+    }
+} // namespace detail
+
 template<level_t level>
 __device__ __forceinline__ nixl_status_t
 getXferStatus(xferStatusH &xfer_status) {
     if constexpr (level == level_t::GRID) {
-        return proxyDeviceContext::pollXferStatus(xfer_status);
+        return detail::pollStatus(xfer_status);
     }
 
     nixl_status_t status = NIXL_IN_PROG;
     if (isLeader<level>()) {
-        status = proxyDeviceContext::pollXferStatus(xfer_status);
+        status = detail::pollStatus(xfer_status);
     }
     return broadcastStatus<level>(status);
 }
@@ -133,6 +253,32 @@ atomicAdd(uint64_t value,
                              channel_id,
                              xfer_status);
         }
+    }
+    return broadcastStatus<level>(status);
+}
+
+// Post a flush of the ops already posted on `channel_id` to every peer of the remote view. The
+// handle in `xfer_status` completes (see getXferStatus) once the host has completed them.
+template<level_t level>
+__device__ __forceinline__ nixl_status_t
+flush(nixlMemViewH remote, unsigned channel_id, xferStatusH *xfer_status) {
+    if (xfer_status == nullptr) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
+    nixl_status_t status = NIXL_IN_PROG;
+    if (isLeader<level>()) {
+        auto view = static_cast<const nixlProxyDeviceMemView *>(remote);
+        const auto *ctx = proxyContextFromMemView(view);
+        assert(ctx->num_channels != 0);
+        detail::proxyFlushStatus fs{};
+        fs.view = view;
+        fs.channel = channel_id % ctx->num_channels;
+        if (view->peer_count == 0) {
+            status = NIXL_SUCCESS;
+        } else {
+            detail::flushMarkGroup(fs, ctx);
+        }
+        memcpy(xfer_status->storage, &fs, sizeof(fs));
     }
     return broadcastStatus<level>(status);
 }

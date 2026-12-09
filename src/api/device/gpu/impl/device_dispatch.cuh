@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -261,7 +261,7 @@ flush(const nixlMemViewH &remote, unsigned channel_id, xferStatusH *xfer_status)
         status = ucx::flush<level>(view->backend_memview, channel_id, xfer_status);
         break;
     case exec_mode_t::PROXY:
-        status = NIXL_ERR_NOT_SUPPORTED;
+        status = proxy::flush<level>(view->backend_memview, channel_id, xfer_status);
         break;
     case exec_mode_t::GPUNETIO_DIRECT:
         status = NIXL_ERR_NOT_SUPPORTED;
