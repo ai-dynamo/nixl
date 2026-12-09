@@ -250,9 +250,9 @@ class nixlAgent {
         /**
          * @brief  Make a transfer request `req_handl` by selecting indices from already
          *         prepared descriptor list handles. NIXL automatically determines the backend
-         *         that can perform the transfer. If a list of backends hints is provided
-         *         (via extra_params), the selection is limited to the specified backends.
-         *         Optionally, a notification message can also be provided through extra_params.
+         *         that can perform the transfer. With no hints, NIXL skips backends that
+         *         transform data. With hints in extra_params, NIXL selects from the specified
+         *         backends. Optionally, a notification message can also be provided.
          *
          * @deprecated Use the overload taking nixlDlistH references and std::span indices.
          *
@@ -276,7 +276,7 @@ class nixlAgent {
 
         /**
          * @overload
-         * @brief Span-based overload of makeXferReq.
+         * @brief Span-based overload of makeXferReq. Transforming backends require explicit hints.
          */
         nixl_status_t
         makeXferReq(nixl_xfer_op_t operation,
@@ -304,6 +304,7 @@ class nixlAgent {
          *         createXfer will result in repeated computation, such as validity checks and
          *         pre-processing done in the preparation step. If a list of backends hints is
          *         provided (via extra_params), the selection is limited to the specified backends.
+         *         Without hints, NIXL skips backends that transform data.
          *         Optionally, a notification message can also be provided through extra_params.
          *
          * @param  operation      Operation for transfer (e.g., NIXL_WRITE)

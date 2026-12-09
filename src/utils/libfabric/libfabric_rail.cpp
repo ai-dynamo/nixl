@@ -22,6 +22,7 @@
 #include "libfabric_common.h"
 
 #ifdef HAVE_CUDA
+#include <cuda.h>
 #include <cuda_runtime.h>
 #endif
 
@@ -1384,8 +1385,19 @@ nixlLibfabricRail::drainPostQueue(size_t &total_posted) {
     nixlLibfabricPostRequest pr;
     size_t posted = 0;
 #if HAVE_CUDA
-    bool use_cuda_addr_wa = false;
-    int current_cuda_device = -1;
+    // Applying the engine's CUDA context takes the engine's context lock, so a CUDA post reuses
+    // the context that an earlier CUDA post of this drain applied, as long as:
+    // - the post is for the same device,
+    // - the engine has not changed what it applies since (cudaCtxGeneration()). A registration
+    //   that turns the CUDA address workaround off, or sets its context, changes the generation
+    //   before it returns, so a post of the memory it registered always sees the change,
+    // - this thread's current context is still the one the apply left. Provider code that a post
+    //   or a CQ read runs can change it.
+    // None of these checks takes a lock. A failed apply is not reused: the next post applies again.
+    bool cuda_ctx_valid = false;
+    int cuda_ctx_device = -1;
+    uint64_t cuda_ctx_gen = 0;
+    CUcontext cuda_ctx_current = nullptr;
 #endif
 
     // drain the queue up to configured limit,
@@ -1397,46 +1409,54 @@ nixlLibfabricRail::drainPostQueue(size_t &total_posted) {
 
 #if HAVE_CUDA
         if (pr.is_cuda_vram) {
-            // NOTE: for now we do not call engine to try to set context in work-around mode - this
-            // is postponsed to another PR, which requires substantial refactoring - instead we
-            // directly call cudaSetDevice() when needed
-            use_cuda_addr_wa = false;
-            nixl_status_t status = LibfabricUtils::cudaSetCtx(use_cuda_addr_wa);
-            if (status != NIXL_SUCCESS) {
-                // completion is notified also for failed requests
-                // (otherwise counters would never match)
-                if (pr.req && pr.req->completion_callback) {
-                    pr.req->completion_callback(status);
-                }
-                if (pr.req) {
-                    releaseRequest(pr.req);
-                }
-
-                // defrred request cannot be executed, continue to the next
-                NIXL_ERROR << "Failed to set CUDA context, while posting deferred descriptor";
-                continue;
-            }
-
-            // other-wise set cuda device before call if needed
-            if (!use_cuda_addr_wa && pr.device_id != current_cuda_device) {
-                cudaError_t cuda_ret = cudaSetDevice(pr.device_id);
-                if (cuda_ret != cudaSuccess) {
+            const uint64_t ctx_gen = LibfabricUtils::cudaCtxGeneration();
+            CUcontext current_ctx = nullptr;
+            if (!cuda_ctx_valid || pr.device_id != cuda_ctx_device || ctx_gen != cuda_ctx_gen ||
+                cuCtxGetCurrent(&current_ctx) != CUDA_SUCCESS || current_ctx != cuda_ctx_current) {
+                cuda_ctx_valid = false;
+                // NOTE: for now we do not call engine to try to set context in work-around mode -
+                // this is postponsed to another PR, which requires substantial refactoring -
+                // instead we directly call cudaSetDevice() when needed
+                bool use_cuda_addr_wa = false;
+                nixl_status_t status = LibfabricUtils::cudaSetCtx(use_cuda_addr_wa);
+                if (status != NIXL_SUCCESS) {
                     // completion is notified also for failed requests
                     // (otherwise counters would never match)
                     if (pr.req && pr.req->completion_callback) {
-                        pr.req->completion_callback(NIXL_ERR_BACKEND);
+                        pr.req->completion_callback(status);
                     }
                     if (pr.req) {
                         releaseRequest(pr.req);
                     }
 
                     // defrred request cannot be executed, continue to the next
-                    NIXL_ERROR << "Failed to set CUDA device " << pr.device_id
-                               << " while posting deferred descriptor: "
-                               << cudaGetErrorString(cuda_ret);
+                    NIXL_ERROR << "Failed to set CUDA context, while posting deferred descriptor";
                     continue;
                 }
-                current_cuda_device = pr.device_id;
+
+                // other-wise set cuda device before call
+                if (!use_cuda_addr_wa) {
+                    cudaError_t cuda_ret = cudaSetDevice(pr.device_id);
+                    if (cuda_ret != cudaSuccess) {
+                        // completion is notified also for failed requests
+                        // (otherwise counters would never match)
+                        if (pr.req && pr.req->completion_callback) {
+                            pr.req->completion_callback(NIXL_ERR_BACKEND);
+                        }
+                        if (pr.req) {
+                            releaseRequest(pr.req);
+                        }
+
+                        // defrred request cannot be executed, continue to the next
+                        NIXL_ERROR << "Failed to set CUDA device " << pr.device_id
+                                   << " while posting deferred descriptor: "
+                                   << cudaGetErrorString(cuda_ret);
+                        continue;
+                    }
+                }
+                cuda_ctx_valid = cuCtxGetCurrent(&cuda_ctx_current) == CUDA_SUCCESS;
+                cuda_ctx_device = pr.device_id;
+                cuda_ctx_gen = ctx_gen;
             }
         }
 #endif
@@ -1613,6 +1633,78 @@ nixlLibfabricRail::postWrite(const void *local_buffer,
 
     NIXL_ERROR << "fi_writemsg failed on rail " << rail_id << ": " << fi_strerror(-ret);
     return NIXL_ERR_BACKEND;
+}
+
+nixl_status_t
+nixlLibfabricRail::postWriteBatch(const nixlLibfabricPostRequest *writes,
+                                  size_t count,
+                                  size_t &posted_out) {
+    posted_out = 0;
+    int attempt = 0;
+    std::unique_lock<std::mutex> ep_lock(ep_mutex_);
+
+    while (posted_out < count) {
+        const nixlLibfabricPostRequest &write = writes[posted_out];
+        if (!write.req) {
+            NIXL_ERROR << "Invalid request for batched write on rail " << rail_id;
+            return NIXL_ERR_INVALID_PARAM;
+        }
+
+        struct iovec iov{};
+        iov.iov_base = write.local_addr;
+        iov.iov_len = write.length;
+
+        struct fi_rma_iov rma_iov{};
+        rma_iov.addr = write.remote_addr;
+        rma_iov.len = write.length;
+        rma_iov.key = write.remote_key;
+
+        void *local_desc = write.local_desc;
+        struct fi_msg_rma msg = {};
+        msg.msg_iov = &iov;
+        msg.desc = &local_desc;
+        msg.iov_count = 1;
+        msg.addr = write.dest_addr;
+        msg.rma_iov = &rma_iov;
+        msg.rma_iov_count = 1;
+        msg.context = &write.req->ctx;
+        msg.data = write.immediate_data;
+
+        const int ret = fi_writemsg(endpoint, &msg, write.fi_flags | FI_REMOTE_CQ_DATA);
+        if (ret == 0) {
+            NIXL_TRACE << "RDMA write " << posted_out << "/" << count << " posted on rail "
+                       << rail_id
+                       << (attempt > 0 ? " after " + std::to_string(attempt + 1) + " attempts" :
+                                         "");
+            ++posted_out;
+            attempt = 0;
+            continue;
+        }
+
+        if (ret != -FI_EAGAIN) {
+            NIXL_ERROR << "fi_writemsg failed on rail " << rail_id << ": " << fi_strerror(-ret);
+            return NIXL_ERR_BACKEND;
+        }
+
+        // SQ full - progress the CQ to free slots, then retry the same write
+        attempt++;
+        if (attempt % NIXL_LIBFABRIC_LOG_INTERVAL_ATTEMPTS == 0) {
+            NIXL_DEBUG << "fi_writemsg still retrying EAGAIN on rail " << rail_id << " after "
+                       << attempt << " attempts";
+        }
+        if (!progress_thread_enabled_) {
+            ep_lock.unlock();
+            const nixl_status_t progress_status = progressCompletionQueue();
+            ep_lock.lock();
+            if (progress_status != NIXL_SUCCESS && progress_status != NIXL_IN_PROG) {
+                NIXL_ERROR << "progressCompletionQueue failed on rail " << rail_id
+                           << " during batched fi_writemsg retry";
+                return progress_status;
+            }
+        }
+    }
+
+    return NIXL_SUCCESS;
 }
 
 nixl_status_t

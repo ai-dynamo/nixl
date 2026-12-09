@@ -2747,6 +2747,74 @@ namespace agent {
         EXPECT_EQ(remote_agent_->makeConnection(local_agent_name_out), NIXL_SUCCESS);
     }
 
+    class transformingBackendSelectionTest : public testing::Test {
+    protected:
+        void
+        SetUp() override {
+            auto &engine = helper_.getGMockEngine();
+            ON_CALL(engine, supportsRemote()).WillByDefault(testing::Return(false));
+            ON_CALL(engine, capabilities())
+                .WillByDefault(testing::Return(nixl_backend_capability_t::LOCAL |
+                                               nixl_backend_capability_t::TRANSFORM));
+            nixl_b_params_t params;
+            ASSERT_EQ(helper_.createBackendWithGMock(params, setup_.backend), NIXL_SUCCESS);
+            ASSERT_EQ(helper_.initAndRegisterMemory(
+                          setup_.localBlob, setup_.regDlist, setup_.extraParams, setup_.backend),
+                      NIXL_SUCCESS);
+            setup_.xferDlist.addDesc(setup_.localBlob.getDesc());
+        }
+
+        selfXferSetup setup_;
+        agentHelper helper_{local_agent_name};
+    };
+
+    TEST_F(transformingBackendSelectionTest, AdvertisesTransformCapability) {
+        const auto capabilities = helper_.getAgent()->getBackendCapabilities(setup_.backend);
+        EXPECT_EQ(capabilities & nixl_backend_capability_t::TRANSFORM,
+                  nixl_backend_capability_t::TRANSFORM);
+        EXPECT_EQ(nixlEnumStrings::backendCapabilityStr(nixl_backend_capability_t::TRANSFORM),
+                  "TRANSFORM");
+    }
+
+    TEST_F(transformingBackendSelectionTest, DirectRequestsRequireExplicitBackend) {
+        auto &agent = *helper_.getAgent();
+        const auto &descs = setup_.xferDlist;
+        nixlXferReqH *request = nullptr;
+        const LogIgnoreGuard no_backend(std::string("no backend has the required registrations"));
+        EXPECT_CALL(helper_.getGMockEngine(), prepXfer).Times(1);
+        ASSERT_EQ(agent.createXferReq(NIXL_WRITE, descs, descs, local_agent_name, request),
+                  NIXL_ERR_NOT_FOUND);
+        EXPECT_EQ(request, nullptr);
+        ASSERT_EQ(agent.createXferReq(
+                      NIXL_WRITE, descs, descs, local_agent_name, request, &setup_.extraParams),
+                  NIXL_SUCCESS);
+        ASSERT_NE(request, nullptr);
+        EXPECT_EQ(agent.releaseXferReq(request), NIXL_SUCCESS);
+    }
+
+    TEST_F(transformingBackendSelectionTest, PreparedRequestsRequireExplicitBackend) {
+        auto &agent = *helper_.getAgent();
+        nixlDlistH *local = nullptr, *remote = nullptr;
+        const auto &descs = setup_.xferDlist;
+        ASSERT_EQ(agent.prepXferDlist(descs, local), NIXL_SUCCESS);
+        ASSERT_EQ(agent.prepXferDlist(local_agent_name, descs, remote), NIXL_SUCCESS);
+
+        const std::vector<int> indices{0};
+        nixlXferReqH *request = nullptr;
+        const LogIgnoreGuard no_backend(std::string("could not find a common backend"));
+        EXPECT_CALL(helper_.getGMockEngine(), prepXfer).Times(1);
+        ASSERT_EQ(agent.makeXferReq(NIXL_WRITE, *local, indices, *remote, indices, request),
+                  NIXL_ERR_INVALID_PARAM);
+        EXPECT_EQ(request, nullptr);
+        ASSERT_EQ(agent.makeXferReq(
+                      NIXL_WRITE, *local, indices, *remote, indices, request, &setup_.extraParams),
+                  NIXL_SUCCESS);
+        ASSERT_NE(request, nullptr);
+        EXPECT_EQ(agent.releaseXferReq(request), NIXL_SUCCESS);
+        EXPECT_EQ(agent.releasedDlistH(local), NIXL_SUCCESS);
+        EXPECT_EQ(agent.releasedDlistH(remote), NIXL_SUCCESS);
+    }
+
     TEST(agentMakeXferReq, MergeIndices) {
         constexpr size_t block = 64;
         constexpr size_t blocks = 20000;

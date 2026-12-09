@@ -177,9 +177,10 @@ public:
     get_error_status() const;
 
     /** Claim the right to send the transfer-error message to the target.
-     * @return true for the first caller only, so the message is sent at most once however many
-     *         times checkXfer is polled. There is deliberately no way to give the claim back:
-     *         delivery is best effort. */
+     * @return true for the first caller of each post only, so the message is sent at most once
+     *         per post however many times checkXfer is polled. init_request_tracking() resets
+     *         the claim when the handle is posted again. There is deliberately no way to give
+     *         the claim back within a post: delivery is best effort. */
     bool
     claim_xfer_error_send();
 };
