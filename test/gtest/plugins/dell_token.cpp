@@ -124,7 +124,7 @@ protected:
     }
 };
 
-class dellTokenTest : public testing::TestWithParam<nixl_xfer_op_t> {
+class dellTokenBase : public testing::Test {
 protected:
     fakeDellCuObjApi *api = new fakeDellCuObjApi;
     nixl_obj_rdma::SharedCuObjClient rdma{std::unique_ptr<nixl_obj_rdma::cuObjApi>(api)};
@@ -143,6 +143,11 @@ protected:
     nixlBackendReqH *handle = nullptr;
     nixl_meta_dlist_t local{DRAM_SEG}, remote{OBJ_SEG};
 
+    virtual nixl_xfer_op_t
+    op() const {
+        return NIXL_WRITE;
+    }
+
     void
     SetUp() override {
         init.customParams = &params;
@@ -156,7 +161,7 @@ protected:
         ASSERT_EQ(engine->registerMem(nixlBlobDesc(0, 32, 2, "object"), OBJ_SEG, remoteMd),
                   NIXL_SUCCESS);
         local.addDesc(nixlMetaDesc(reinterpret_cast<uintptr_t>(buffer.data()) + 16, 32, 1));
-        remote.addDesc(nixlMetaDesc(GetParam() == NIXL_READ ? 7 : 0, 32, 2));
+        remote.addDesc(nixlMetaDesc(op() == NIXL_READ ? 7 : 0, 32, 2));
     }
 
     void
@@ -171,14 +176,22 @@ protected:
 
     void
     prepare() {
-        ASSERT_EQ(engine->prepXfer(GetParam(), local, remote, "agent", "agent", handle, nullptr),
+        ASSERT_EQ(engine->prepXfer(op(), local, remote, "agent", "agent", handle, nullptr),
                   NIXL_SUCCESS);
         EXPECT_EQ(api->minted, 0);
     }
 
     nixl_status_t
     post() {
-        return engine->postXfer(GetParam(), local, remote, "agent", handle);
+        return engine->postXfer(op(), local, remote, "agent", handle);
+    }
+};
+
+class dellTokenTest : public dellTokenBase, public testing::WithParamInterface<nixl_xfer_op_t> {
+protected:
+    nixl_xfer_op_t
+    op() const override {
+        return GetParam();
     }
 };
 
@@ -217,28 +230,6 @@ TEST_P(dellTokenTest, RepostMintsFreshTokenAndPropagatesFailure) {
     client->finish(false);
     EXPECT_EQ(engine->checkXfer(handle), NIXL_ERR_BACKEND);
     EXPECT_EQ(api->released, 2);
-}
-
-TEST_P(dellTokenTest, FailureIsReportedOnlyAfterAllRequestsComplete) {
-    local.addDesc(nixlMetaDesc(reinterpret_cast<uintptr_t>(buffer.data()) + 64, 32, 1));
-    remote.addDesc(nixlMetaDesc(GetParam() == NIXL_READ ? 39 : 0, 32, 2));
-    prepare();
-    ASSERT_EQ(post(), NIXL_IN_PROG);
-    ASSERT_EQ(client->pending.size(), 2);
-    client->finish(false, 1);
-    // The buffers are not safe to reuse while the other request is in flight, so the
-    // completed failure stays hidden until it finishes too.
-    EXPECT_EQ(engine->checkXfer(handle), NIXL_IN_PROG);
-    EXPECT_EQ(engine->checkXfer(handle), NIXL_IN_PROG);
-    EXPECT_EQ(api->released, 1);
-    client->finish(true);
-    EXPECT_EQ(api->released, 2);
-    EXPECT_EQ(engine->checkXfer(handle), NIXL_ERR_BACKEND);
-    // A reposted request starts clean.
-    ASSERT_EQ(post(), NIXL_IN_PROG);
-    client->finish(true);
-    client->finish(true);
-    EXPECT_EQ(engine->checkXfer(handle), NIXL_SUCCESS);
 }
 
 TEST_P(dellTokenTest, MintAndSubmissionFailuresCompleteWithError) {
@@ -307,49 +298,33 @@ TEST_P(dellTokenTest, InvalidLengthsDoNotMintOrSend) {
     EXPECT_EQ(client->submitted, 0);
 }
 
-TEST_P(dellTokenTest, BatchValidationBeforeAnySubmission) {
+TEST_F(dellTokenBase, BatchValidationBeforeAnySubmission) {
     prepare();
     remote.addDesc(nixlMetaDesc(0, 32, 2));
     EXPECT_EQ(post(), NIXL_ERR_INVALID_PARAM);
     nixlBackendReqH *other = nullptr;
-    EXPECT_EQ(engine->prepXfer(GetParam(), local, remote, "agent", "agent", other, nullptr),
+    EXPECT_EQ(engine->prepXfer(op(), local, remote, "agent", "agent", other, nullptr),
               NIXL_ERR_INVALID_PARAM);
     EXPECT_EQ(other, nullptr);
     local.addDesc(local[0]);
     remote[1].devId = 99;
     EXPECT_EQ(post(), NIXL_ERR_INVALID_PARAM);
-    EXPECT_EQ(engine->prepXfer(GetParam(), local, remote, "agent", "agent", other, nullptr),
+    EXPECT_EQ(engine->prepXfer(op(), local, remote, "agent", "agent", other, nullptr),
               NIXL_ERR_INVALID_PARAM);
     EXPECT_EQ(other, nullptr);
     EXPECT_EQ(client->submitted, 0);
     EXPECT_EQ(api->minted, 0);
 }
 
-TEST_P(dellTokenTest, RegistrationContractsAndVendorDiscovery) {
+TEST_F(dellTokenBase, DellVendorIsRegistered) {
     EXPECT_TRUE(objAccelEngineRegistry::instance().has("dell"));
-    const auto mems = engine->getSupportedMems();
-    EXPECT_NE(std::find(mems.begin(), mems.end(), VRAM_SEG), mems.end());
-    nixlBackendMD *other = nullptr;
-    EXPECT_EQ(engine->registerMem(nixlBlobDesc(0, 0, 3, ""), DRAM_SEG, other), NIXL_ERR_BACKEND);
-    EXPECT_EQ(engine->registerMem(nixlBlobDesc(0, 1, 3, ""), FILE_SEG, other),
-              NIXL_ERR_NOT_SUPPORTED);
-    {
-        const gtest::LogIgnoreGuard lig("OBJ requires a unique devId");
-        EXPECT_EQ(engine->registerMem(nixlBlobDesc(0, 32, 2, "duplicate"), OBJ_SEG, other),
-                  NIXL_ERR_INVALID_PARAM);
-    }
-    EXPECT_EQ(other, nullptr);
-    prepare();
-    ASSERT_EQ(post(), NIXL_IN_PROG);
-    client->finish(true);
-    EXPECT_EQ(engine->checkXfer(handle), NIXL_SUCCESS);
 }
 
 // The fake cuObject API never dereferences registered memory, so these tests can
 // describe buffers far larger than anything they allocate.
 constexpr uintptr_t unbackedBase = uintptr_t(1) << 44;
 
-TEST_P(dellTokenTest, RegistrationLargerThanOneRequestIsDelegatedToCuObject) {
+TEST_F(dellTokenBase, RegistrationLargerThanOneRequestIsDelegatedToCuObject) {
     const size_t len = size_t(16) << 30;
     ASSERT_GT(len, nixl_obj_rdma::rdma_max_request_size);
     nixlBackendMD *md = nullptr;

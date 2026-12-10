@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <vector>
 #include <functional>
+#include <limits>
 #include <chrono>
 #include <thread>
 #include <map>
@@ -219,19 +220,22 @@ public:
         }
     }
 
+    /** @brief Run the first @p count queued callbacks (all by default) and drop them. */
     void
-    execAsync() {
-        if (executor_) {
-            for (auto &callback : pendingCallbacks_) {
+    execAsync(size_t count = std::numeric_limits<size_t>::max()) {
+        count = std::min(count, pendingCallbacks_.size());
+        const std::vector<std::function<void()>> ready(pendingCallbacks_.begin(),
+                                                       pendingCallbacks_.begin() + count);
+        pendingCallbacks_.erase(pendingCallbacks_.begin(), pendingCallbacks_.begin() + count);
+        for (const auto &callback : ready) {
+            if (executor_) {
                 executor_->Submit([callback]() { callback(); });
-            }
-            pendingCallbacks_.clear();
-            executor_->waitUntilIdle();
-        } else {
-            for (auto &callback : pendingCallbacks_) {
+            } else {
                 callback();
             }
-            pendingCallbacks_.clear();
+        }
+        if (executor_) {
+            executor_->waitUntilIdle();
         }
     }
 

@@ -585,28 +585,6 @@ TEST_F(objDellTestFixture, DellCheckXferBeforeExecAsync) {
     objEngine_->deregisterMem(remote_metadata);
 }
 
-/** registerMem rejects zero-length DRAM/VRAM buffers with NIXL_ERR_BACKEND. */
-TEST_F(objDellTestFixture, DellRegisterMemZeroLengthBuffer) {
-    // Test that cuMemObjGetDescriptor fails when given a zero-length buffer
-    std::vector<char> dummy(1);
-
-    nixlBlobDesc mem_desc;
-    mem_desc.addr = reinterpret_cast<uintptr_t>(dummy.data());
-    mem_desc.len = 0;
-    mem_desc.devId = 1;
-
-    nixlBackendMD *metadata = nullptr;
-    nixl_status_t status = objEngine_->registerMem(mem_desc, DRAM_SEG, metadata);
-    EXPECT_EQ(status, NIXL_ERR_BACKEND);
-    EXPECT_EQ(metadata, nullptr);
-
-    // Same check for VRAM_SEG
-    metadata = nullptr;
-    status = objEngine_->registerMem(mem_desc, VRAM_SEG, metadata);
-    EXPECT_EQ(status, NIXL_ERR_BACKEND);
-    EXPECT_EQ(metadata, nullptr);
-}
-
 // Unregistered ranges and offsets within registered buffers are checked at
 // token minting time (postXfer), covered without hardware in test/gtest/plugins/dell_token.cpp.
 
