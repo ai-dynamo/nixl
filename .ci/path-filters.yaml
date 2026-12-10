@@ -11,6 +11,10 @@ components:
     - .github/workflows/fern-check.yml
     - skills/**
     - "*.md"
+  nixl_store:
+    - runtime/store/**
+    - .github/workflows/store-checks.yml
+    - .gitlab/test_store_smoke.sh
   # Everything else. One entry per top-level path so a new top-level directory
   # has to be classified here explicitly.
   all:

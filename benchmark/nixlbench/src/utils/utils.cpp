@@ -427,6 +427,11 @@ NB_ARG_UINT32(device_proxy_threads,
               0,
               "Number of CPU proxy threads draining the device channels, 0 for one per channel. "
               "Only used with --device_mode=proxy.");
+NB_ARG_BOOL(device_api_mixed,
+            false,
+            "While the device GET kernel runs, also post host READs with notifications through "
+            "the same backend, from a CPU thread and on their own buffers. Needs "
+            "--use_device_api and backend GPUNETIO.");
 // DOCA_MEMOS options - only used when backend is DOCA_MEMOS
 NB_ARG_STRING(doca_memos_device_name, "/dev/nvme0n1", "DOCA_MEMOS device name");
 NB_ARG_INT32(doca_memos_num_tasks, 8192, "DOCA_MEMOS number of tasks");
@@ -550,6 +555,7 @@ int xferBenchConfig::block_threads = 1;
 int xferBenchConfig::device_channel_num = 0;
 std::string xferBenchConfig::device_mode = XFERBENCH_DEVICE_MODE_DIRECT;
 uint32_t xferBenchConfig::device_proxy_threads = 0;
+bool xferBenchConfig::device_api_mixed = false;
 
 static bool
 validateDeviceAPIConfig() {
@@ -590,6 +596,8 @@ validateDeviceAPIConfig() {
         return reject("backend must be UCX or GPUNETIO");
     } else if (xferBenchConfig::op_type != XFERBENCH_OP_WRITE) {
         return reject("op_type must be WRITE with backend UCX");
+    } else if (xferBenchConfig::device_api_mixed) {
+        return reject("device_api_mixed needs backend GPUNETIO");
     }
     if (xferBenchConfig::initiator_seg_type != XFERBENCH_SEG_TYPE_VRAM ||
         xferBenchConfig::target_seg_type != XFERBENCH_SEG_TYPE_VRAM) {
@@ -1087,6 +1095,11 @@ xferBenchConfig::loadParams(void) {
     device_channel_num = NB_ARG(device_channel_num);
     device_mode = NB_ARG(device_mode);
     device_proxy_threads = NB_ARG(device_proxy_threads);
+    device_api_mixed = NB_ARG(device_api_mixed);
+    if (device_api_mixed && !use_device_api) {
+        std::cerr << "--device_api_mixed needs --use_device_api" << std::endl;
+        return -1;
+    }
     if (use_device_api && (!validateDeviceAPIConfig() || !setupDeviceAPIConfig())) {
         return -1;
     }
@@ -1517,6 +1530,8 @@ xferBenchConfig::printConfig() {
             printOption("Device API proxy threads (--device_proxy_threads=N)",
                         std::to_string(device_proxy_threads));
         }
+        printOption("Device API with host READs (--device_api_mixed=[0,1])",
+                    std::to_string(device_api_mixed));
     }
     printSeparator('-');
     std::cout << std::endl;

@@ -291,6 +291,7 @@ public:
     static int device_channel_num;
     static std::string device_mode;
     static uint32_t device_proxy_threads;
+    static bool device_api_mixed;
 
     /* Number of independent groups Device API kernel runs with. */
     static int
