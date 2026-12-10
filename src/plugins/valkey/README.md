@@ -23,7 +23,7 @@ Requirements:
 
 ### 1. Build GLIDE
 
-The plugin needs three artifacts from GLIDE: the `ffi` crate as a static library, its C header, and the connection request `.proto`. `cargo build` leaves them scattered in the GLIDE source tree, so you collect them into a directory of your choice and pass it to meson as `-Dglide_path`. The examples below use `$HOME/glide-rdma`:
+The plugin needs three artifacts from GLIDE: the `ffi` crate as a static library, its C header, and the connection request `.proto`. Collect them under a single directory and pass its absolute path to Meson as `-Dglide_path`. The examples below use `$HOME/glide-rdma`:
 
 ```text
 $HOME/glide-rdma/lib/libglide_ffi.a
@@ -31,12 +31,10 @@ $HOME/glide-rdma/include/glide_ffi.h
 $HOME/glide-rdma/proto/connection_request.proto
 ```
 
-RDMA support is not in a GLIDE stable release yet, so these steps build a release candidate:
-
 ```bash
 GLIDE_PATH=$HOME/glide-rdma
 
-git clone --branch v2.6.0-rc2 https://github.com/valkey-io/valkey-glide
+git clone --branch v2.6.0 https://github.com/valkey-io/valkey-glide
 cd valkey-glide
 (cd ffi && cargo build --release --features rdma)
 cargo install --locked cbindgen@0.29.4
@@ -48,18 +46,22 @@ cp ffi/target/release/libglide_ffi.a $GLIDE_PATH/lib/
 cp glide-core/src/protobuf/connection_request.proto $GLIDE_PATH/proto/
 ```
 
+For the development TCP provider, build `ffi` with `--features rdma-tcp-dev` in place of `--features rdma`. In GLIDE v2.6.0, `rdma-tcp-dev` includes RDMA and enables TCP.
+
 `protoc` and libprotobuf must also be installed. GLIDE's symbols stay private to the plugin, so the plugin can coexist with another GLIDE in the same process (for example the Python client).
 
 ### 2. Build NIXL with the plugin
 
+Run these commands from the NIXL checkout.
+
 ```bash
-meson setup build -Denable_plugins=VALKEY -Dglide_path=$HOME/glide-rdma
+meson setup build -Denable_plugins=VALKEY -Dglide_path="$HOME/glide-rdma"
 meson compile -C build VALKEY            # build/src/plugins/valkey/libplugin_VALKEY.so
 ```
 
-For a static plugin, add `-Dstatic_plugins=VALKEY`.
+For a static plugin, add `-Dstatic_plugins=VALKEY` when configuring and run `meson compile -C build nixl` to link VALKEY into `libnixl`.
 
-If `VALKEY` is explicitly enabled or static and a dependency is missing, `meson setup` fails with an error. A default all-plugin build skips `VALKEY` with a warning instead.
+If a default all-plugin build has no `glide_path`, Meson skips VALKEY with a warning. Explicitly enabling VALKEY or selecting it as a static plugin requires `glide_path`. When you supply a path, Meson reports an error if any required dependency is missing.
 
 ## Server requirements
 
@@ -134,7 +136,9 @@ agent.createBackend("VALKEY", params, backend);
 
 `key_prefix` is prepended to the key in either case. A descriptor always covers one whole object: the `OBJ_SEG` offset (`addr`) must be 0, both descriptors' `len` must equal the object's size, and the local window must lie inside a registered `DRAM_SEG` region.
 
-Register one large `DRAM_SEG` region (for example a whole KV pool) rather than many small ones. Each transfer uses just its descriptor's window of the region, and each registration is replicated across all `num_workers` clients (see [Limitations](#limitations)).
+Use a distinct `devId` for each object registered with the same VALKEY backend, even when you supply a key in `metaInfo`. A transfer descriptor identifies the registration by `devId`, address and length. VALKEY rejects a second registration with an ID already in use.
+
+The transfer moves only the bytes in its descriptor's window. GLIDE's C API requires exclusive access to the entire registered `DRAM_SEG` region while the transfer is in flight. Use separate, nonoverlapping registrations for buffers that the application or other transfers must access concurrently.
 
 ### Transfers
 
@@ -148,10 +152,10 @@ A read of a missing key fails with `NIXL_ERR_NOT_FOUND`; a read of an object who
 
 ## Limitations
 
-- **Whole objects only.** The module has no range commands, so a descriptor cannot address part of an object. A nonzero `OBJ_SEG` offset or a length other than the object's size fails with `NIXL_ERR_NOT_SUPPORTED`.
+- **Whole objects only.** The module has no range commands. VALKEY rejects nonzero `OBJ_SEG` offsets and requires both descriptor lengths to match the size used to register the object.
 - **Host memory only.** GLIDE registers host memory (no `FI_HMEM`), so `VRAM_SEG` is not supported yet.
 - **A stalled transfer is only detected by `transfer_timeout_ms`.** The server sets no completion deadline, so with the default `0` a transfer the server never completes stays in progress, and `deregisterMem` of its region and backend shutdown wait for it forever. Set `transfer_timeout_ms` in production, with headroom over a normal transfer of your largest object: a timeout drops the worker's connection, and the worker must reconnect and register its regions again. If GLIDE cannot revoke the region, the cancelled transfer still waits for the server or the connection.
-- **Registration cost scales with `num_workers`.** Every worker's client registers each `DRAM_SEG` region, so the RDMA device sees `region size × num_workers`. Past the device's registration limit `registerMem` fails with `NIXL_ERR_BACKEND`. Prefer fewer, larger regions.
+- **Registration cost scales with `num_workers`.** Every worker's client registers each `DRAM_SEG` region, so the RDMA device sees `region size × num_workers`. Past the device's registration limit `registerMem` fails with `NIXL_ERR_BACKEND`.
 - **GLIDE can keep memory registered for good.** If closing an RDMA region fails, which takes a device or driver error, the region's transfers and its `deregisterMem` fail with `NIXL_ERR_BACKEND`, and so does a `registerMem` that rolls back. The agent still reports the deregistration as successful, so keep that buffer allocated until the process exits.
 
 ## How it works
@@ -166,14 +170,14 @@ Commands and replies travel over RESP as usual. The payload does not: the plugin
 
 `postXfer` validates every descriptor, then queues one job per descriptor for a pool of `num_workers` threads. Each worker owns a blocking GLIDE client that runs one transfer at a time, so `num_workers` is the transfer concurrency. The job queue is unbounded. A separate client without RDMA serves `queryMem`; in cluster mode it is a non-atomic batch across nodes.
 
-`registerMem` on a `DRAM_SEG` registers the region with every worker's client in parallel from the calling thread and fails if any worker cannot; a worker that has no client registers it on its next transfer. `deregisterMem` waits for transfers using that region and for GLIDE to release it, unless the close failed (see [Limitations](#limitations)). Meanwhile, other regions can still be registered and deregistered. When `transfer_timeout_ms` is set, a watchdog thread closes the RDMA regions of any worker whose transfer is overdue. That transfer fails, the worker drops its client, and it reconnects on its next transfer. After a failed reconnect, workers without a client fail their jobs for one second instead of each trying again.
+`registerMem` on a `DRAM_SEG` registers the region with every worker's client in parallel from the calling thread and fails if any worker cannot; a worker that has no client registers it on its next transfer. `deregisterMem` waits for transfers using that region and for GLIDE to release it, unless the close failed (see [Limitations](#limitations)). Agents with thread synchronization enabled serialize registration and deregistration calls. When `transfer_timeout_ms` is set, a watchdog thread closes the RDMA regions of any worker whose transfer is overdue. That transfer fails, the worker drops its client, and it reconnects on its next transfer. After a failed reconnect, workers without a client fail their jobs for one second instead of each trying again.
 
 ## Unit tests
 
-The tests need GLIDE to build the plugin, but use a mock client, so they run without a Valkey server or RDMA device. In a build with tests (`build_tests`, on by default), run:
+Install GoogleTest 1.11 or later and GoogleMock in addition to the VALKEY build dependencies. The tests run without a Valkey server or an RDMA device. Use a separate debug build because NIXL omits tests from its default release build.
 
 ```bash
-meson test -C build unit --print-errorlogs
-# Or run only the VALKEY tests after building unit:
-build/test/gtest/unit/unit --gtest_filter='valkey*'
+meson setup build-valkey-tests --buildtype=debug -Dbuild_tests=true \
+    -Denable_plugins=VALKEY -Dglide_path="$HOME/glide-rdma"
+meson test -C build-valkey-tests unit --print-errorlogs --test-args='--gtest_filter=valkey*'
 ```

@@ -194,6 +194,22 @@ TEST_F(valkeyEngineTest, RegistersAndDeregistersMemory) {
     EXPECT_EQ(unsupported, nullptr);
 }
 
+TEST_F(valkeyEngineTest, RejectsDuplicateObjectDevIdUntilDeregistered) {
+    auto *first = registerMem(nixlBlobDesc(0, 4096, 7, "alpha"), OBJ_SEG);
+    ASSERT_NE(first, nullptr);
+
+    const nixlBlobDesc second(0, 4096, 7, "beta");
+    nixlBackendMD *duplicate = nullptr;
+    EXPECT_EQ(engine_->registerMem(second, OBJ_SEG, duplicate), NIXL_ERR_INVALID_PARAM);
+    EXPECT_EQ(duplicate, nullptr);
+    EXPECT_EQ(engine_->deregisterMem(duplicate), NIXL_SUCCESS);
+
+    EXPECT_EQ(engine_->deregisterMem(first), NIXL_SUCCESS);
+    auto *reused = registerMem(second, OBJ_SEG);
+    ASSERT_NE(reused, nullptr);
+    EXPECT_EQ(engine_->deregisterMem(reused), NIXL_SUCCESS);
+}
+
 TEST_F(valkeyEngineTest, PrepXferValidatesRequests) {
     std::vector<char> buffer(16);
     nixl_meta_dlist_t local(DRAM_SEG);
@@ -749,14 +765,24 @@ namespace {
         EXPECT_EQ(state_.opens.load(), 4);
     }
 
-    TEST_F(valkeyWorkerTest, TimeoutCancelsTransferAndEngineShutsDown) {
+    TEST_F(valkeyWorkerTest, TimeoutCancelsTransferAndNextTransferReconnects) {
         state_.blockTransfer = true;
-        start("1", "10");
+        const auto timeout = 100ms;
+        const auto timeoutMs = std::to_string(timeout.count());
+        start("1", timeoutMs.c_str());
         ASSERT_NO_FATAL_FAILURE(registerBuffers());
 
+        const auto started = std::chrono::steady_clock::now();
         EXPECT_EQ(transfer(NIXL_WRITE, 2), NIXL_ERR_BACKEND);
+        EXPECT_GE(std::chrono::steady_clock::now() - started, timeout);
         EXPECT_EQ(state_.cancellations.load(), 1);
         EXPECT_EQ(state_.closes.load(), 1);
+
+        state_.blockTransfer = false;
+        EXPECT_EQ(transfer(NIXL_WRITE, 2), NIXL_SUCCESS);
+        EXPECT_EQ(state_.opens.load(), 2);
+        EXPECT_EQ(state_.registrations.load(), 2);
+
         EXPECT_EQ(deregister(std::exchange(dram_, nullptr)), NIXL_SUCCESS);
         EXPECT_EQ(deregister(std::exchange(object_, nullptr)), NIXL_SUCCESS);
     }
