@@ -84,6 +84,21 @@ jobs:
       - name: Build workspace
         run: cargo build --workspace --all-targets --locked
 
+      # Broken intra-doc links and doc markup fail here, not in build or Clippy.
+      - name: Build documentation
+        run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+
+      # Same tool versions as ai-dynamo/dynamo. rust-cache's default cache-bin
+      # restores ~/.cargo/bin, so the install is skipped on a cache hit.
+      - name: Check licenses, banned crates and unused dependencies
+        run: |
+          cargo-deny --version || cargo install --locked cargo-deny@0.19.0
+          cargo-machete --version || cargo install --locked cargo-machete@0.9.1
+          cargo-deny -L error --all-features check licenses bans
+          cargo machete
+
       # libnixl is not installed, so nixl-sys builds its stub API and the
       # tests that need real NIXL skip themselves.
       - name: Run unit tests
