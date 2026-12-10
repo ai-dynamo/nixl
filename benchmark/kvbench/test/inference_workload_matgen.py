@@ -79,10 +79,20 @@ class ModelConfig:
     num_heads: int = 1  # Number of attention heads (N_heads)
     num_kv_heads: Optional[int] = None  # Number of key/value heads (for MQA/GQA)
     dtype_size: float = 2  # Size in bytes (2 for FP16, 4 for FP32)
+    # Size of one attention head. Defaults to hidden_size // num_heads; set it
+    # for models that decouple the two (e.g. Qwen3 MoE, Gemma).
+    head_dim: Optional[int] = None
+
+    def __post_init__(self):
+        if self.head_dim is None:
+            self.head_dim = self.hidden_size // self.num_heads
 
     @property
-    def head_dim(self):
-        return self.hidden_size // self.num_heads
+    def resolved_head_dim(self) -> int:
+        """head_dim as a plain int (explicit value or hidden_size // num_heads)."""
+        if self.head_dim is None:
+            return self.hidden_size // self.num_heads
+        return self.head_dim
 
     def bytes_per_token(self):
         if self.num_kv_heads is not None:
@@ -94,11 +104,56 @@ class ModelConfig:
                 * self.dtype_size
             )
         else:
-            return 2 * self.hidden_size * self.num_layers * self.dtype_size
+            return (
+                2 * self.head_dim * self.num_heads * self.num_layers * self.dtype_size
+            )
 
     def kv_cache_size(self, isl):
         """KV cache size in bytes"""
         return isl * self.bytes_per_token()
+
+
+PREDEFINED_MODELS = {
+    "llama-8b": ModelConfig(
+        hidden_size=4096,
+        num_layers=32,
+        num_heads=32,
+        num_kv_heads=8,
+        dtype_size=2,
+    ),
+    "llama-70b": ModelConfig(
+        hidden_size=8192,
+        num_layers=80,
+        num_heads=64,
+        num_kv_heads=8,
+        dtype_size=2,
+    ),
+    "llama-405b": ModelConfig(
+        hidden_size=16384,
+        num_layers=126,
+        num_heads=128,
+        num_kv_heads=8,
+        dtype_size=2,
+    ),
+    "qwen3-30B": ModelConfig(
+        hidden_size=2048,
+        num_layers=48,
+        num_heads=32,
+        num_kv_heads=4,
+        head_dim=128,
+        dtype_size=2,
+    ),
+    "deepseek-r1-distill-llama-70b": ModelConfig(
+        hidden_size=8192, num_layers=80, num_heads=64, num_kv_heads=8, dtype_size=2
+    ),
+    "deepseek-r1": ModelConfig(
+        hidden_size=12288,
+        num_layers=100,
+        num_heads=96,
+        num_kv_heads=12,
+        dtype_size=2,
+    ),
+}
 
 
 @dataclass
@@ -355,7 +410,8 @@ def estimate_compute_time(
     """Estimate the compute time of a batch, in seconds.
 
     Accounts for:
-    - Attention FLOPs: O(S²) per layer
+    - Attention FLOPs: O(S²) per layer, over the attention width
+      num_heads * head_dim (equal to H unless head_dim is set explicitly)
     - MLP FLOPs: O(S × H) per layer (assumes intermediate_size = 4*H)
     - TP parallelism: divides compute across TP GPUs
 
@@ -366,12 +422,15 @@ def estimate_compute_time(
     S = batch.total_isl
     H = model_config.hidden_size
     L = model_config.num_layers
+    # Width of the attention scores; differs from H when head_dim is decoupled
+    # from hidden_size (e.g. Qwen3-30B-A3B: 32 heads * 128 = 4096 vs H = 2048).
+    A = model_config.num_heads * model_config.resolved_head_dim
 
-    # Attention score computation: 4 * B * S² * H per layer (Q·Kᵀ and Attn·V)
+    # Attention score computation: 4 * B * S² * A per layer (Q·Kᵀ and Attn·V)
     # Note: excludes QKV and output projections (8 * B * S * H² per layer).
     # These are linear ops like MLP but omitted here for simplicity since
     # they are relatively small compared to MLP (8H² vs 16H²).
-    attn_flop = 4 * B * S**2 * H * L
+    attn_flop = 4 * B * S**2 * A * L
 
     # MLP: 16 * B * S * H² per layer (H→4H and 4H→H projections)
     mlp_flop = 16 * B * S * H**2 * L
@@ -713,43 +772,6 @@ def main(
 if __name__ == "__main__":
     import click
 
-    PREDEFINED_MODELS = {
-        "llama-8b": ModelConfig(
-            hidden_size=4096,
-            num_layers=32,
-            num_heads=32,
-            num_kv_heads=8,
-            dtype_size=2,
-        ),
-        "llama-70b": ModelConfig(
-            hidden_size=8192,
-            num_layers=80,
-            num_heads=64,
-            num_kv_heads=8,
-            dtype_size=2,
-        ),
-        "llama-405b": ModelConfig(
-            hidden_size=16384,
-            num_layers=126,
-            num_heads=128,
-            num_kv_heads=8,
-            dtype_size=2,
-        ),
-        "qwen3-30B": ModelConfig(
-            hidden_size=32768, num_layers=48, num_heads=32, num_kv_heads=4, dtype_size=2
-        ),
-        "deepseek-r1-distill-llama-70b": ModelConfig(
-            hidden_size=8192, num_layers=80, num_heads=64, num_kv_heads=8, dtype_size=2
-        ),
-        "deepseek-r1": ModelConfig(
-            hidden_size=12288,
-            num_layers=100,
-            num_heads=96,
-            num_kv_heads=12,
-            dtype_size=2,
-        ),
-    }
-
     @click.group()
     def cli():
         """Generate communication matrices for inference workloads"""
@@ -807,6 +829,12 @@ if __name__ == "__main__":
         "--num-kv-heads",
         type=int,
         help="Number of KV attention heads (for custom model)",
+    )
+    @click.option(
+        "--head-dim",
+        type=int,
+        default=None,
+        help="Attention head size (for custom model); defaults to hidden_size // num_heads",
     )
     @click.option(
         "--dtype-size", type=int, help="Size of model dtype in bytes (for custom model)"
@@ -902,6 +930,7 @@ if __name__ == "__main__":
         num_layers,
         num_heads,
         num_kv_heads,
+        head_dim,
         dtype_size,
         results_dir,
         isl_mean,
@@ -939,6 +968,7 @@ if __name__ == "__main__":
                 num_layers=num_layers,
                 num_heads=num_heads,
                 num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
                 dtype_size=dtype_size,
             )
 
