@@ -78,11 +78,14 @@ pre-commit install
 
 ### Building Docs Locally
 
-To validate documentation changes:
+The example snippets and diagrams under `fern/` are generated, not committed. Generate them first (this installs the pinned D2 release if it is not on your `PATH`), then validate:
 
 ```bash
-fern check
+bash fern/scripts/prepare_docs.sh
+cd fern && fern check
 ```
+
+CI runs the same `prepare_docs.sh` script. By default snippet source links point at the current commit; set `NIXL_DOCS_SOURCE_REF` to link to a tag or branch instead.
 
 ### Required Tools
 
