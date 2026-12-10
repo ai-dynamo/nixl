@@ -206,10 +206,12 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
             backend_params["engine_config"] = "FENCE_MODE=ep_based";
         } else {
             backend_params["num_threads"] = std::to_string(xferBenchConfig::progress_threads);
-            // 0 keeps UCX from adding unused rc_gda device lanes to the endpoints.
-            backend_params["ucx_num_device_channels"] = xferBenchConfig::use_device_api ?
-                std::to_string(xferBenchConfig::device_channel_num) :
-                "0";
+            if (xferBenchConfig::use_device_api) {
+                backend_params["ucx_num_device_channels"] =
+                    std::to_string(xferBenchConfig::device_channel_num);
+            } else {
+                backend_params["device_api"] = "none";
+            }
         }
 
         // No need to set device_list if all is specified

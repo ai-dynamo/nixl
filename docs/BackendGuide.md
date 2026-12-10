@@ -184,7 +184,8 @@ overridden before passing it to `createBackend` in C++ or `create_backend` in Py
 | ---------- | ------- | ----------- |
 | `ucx_error_handling_mode` | `peer` | UCX endpoint error handling policy. `peer` requests peer failure reporting; `failover` (UCX 1.24 or newer) retries on another channel; `none` disables reporting. `failover` is used only when set explicitly, by this option or by `NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE`. It does not support SGL offload, so setting it disables SGL offload. |
 | `ucx_vram_memtype_hint` | `auto` | Controls how NIXL hints the UCX memory type during VRAM registration. Supported values are exactly: `auto`, `none`, `cuda`, `cuda-managed`, `rocm`, `ze-device`. |
-| `ucx_num_device_channels` | `4` | Number of UCX device API (GDA) channels, passed to UCX as `RC_GDA_NUM_CHANNELS` with UCX 1.21 or newer. `0` disables the device API: NIXL does not request `UCP_FEATURE_DEVICE`, so endpoints get no device lanes, and preparing a memory view fails with `NIXL_ERR_NOT_SUPPORTED`. |
+| `ucx_num_device_channels` | `4` | Number of UCX device API (GDA) channels, passed to UCX as `RC_GDA_NUM_CHANNELS` with UCX 1.21 or newer. Must be at least 1. |
+| `device_api` | not set | `none` disables the device API for this backend: NIXL does not request `UCP_FEATURE_DEVICE`, so endpoints get no device lanes, and preparing a memory view fails with `NIXL_ERR_NOT_SUPPORTED`. No other value is supported yet. Not returned by `getPluginParams`. |
 
 The options are independent; you do not need to set one to use another.
 

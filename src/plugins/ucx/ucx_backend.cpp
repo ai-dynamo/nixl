@@ -127,10 +127,24 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params, size_t nu
     }
     numSharedWorkers_ = num_workers - num_dedicated_workers;
 
-    const size_t num_device_channels =
+    size_t num_device_channels =
         nixl::getBackendParamDefaulted(custom_params,
                                        std::string(nixl_ucx_num_device_channels_param_name),
                                        nixl_ucx_default_num_device_channels);
+    // The context requests the UCX device API only with a non-zero channel count.
+    if (const auto opt = nixl::getBackendParamOptional<std::string>(
+            custom_params, std::string(nixl_ucx_device_api_param_name))) {
+        if (*opt != "none") {
+            nixl::throwRuntimeError("unsupported ",
+                                    nixl_ucx_device_api_param_name,
+                                    " value '",
+                                    *opt,
+                                    "'; only 'none' is supported");
+        }
+        num_device_channels = 0;
+    } else if (num_device_channels == 0) {
+        nixl::throwRuntimeError(nixl_ucx_num_device_channels_param_name, " must be at least 1");
+    }
 
     nixl_ucx_vram_memtype_hint_t vram_memtype_hint_policy = nixl_ucx_vram_memtype_hint_t::AUTO;
     if (const auto opt = nixl::getBackendParamOptional<std::string>(
@@ -884,7 +898,7 @@ nixlUcxEngine::prepMemViewImpl(const DlistT &dlist,
                                const char *kind) const {
     if (!uc->isDeviceApiEnabled()) {
         NIXL_ERROR << "Cannot prepare " << kind
-                   << " memory view: UCX device API is disabled (ucx_num_device_channels=0)";
+                   << " memory view: UCX device API is disabled (device_api=none)";
         return NIXL_ERR_NOT_SUPPORTED;
     }
 
