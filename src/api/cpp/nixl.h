@@ -371,6 +371,12 @@ class nixlAgent {
         nixl_status_t
         getXferStatus (nixlXferReqH* req_hndl) const;
 
+        /**
+         * @brief Poll a request with nonzero trackFlags and append new events to events_out.
+         * @return Overall status, including NIXL_IN_PROG_WITH_ERR if an entry failed while running.
+         */
+        nixl_status_t
+        getXferStatus(nixlXferReqH *req_hndl, nixl_xfer_entry_events_t &events_out) const;
 
         /**
          * @brief  Get the telemetry data associated with `req_hndl`.
