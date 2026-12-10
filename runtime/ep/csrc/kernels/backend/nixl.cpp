@@ -78,14 +78,25 @@ static void set_direct_transport_default(std::string& engine_config) {
         engine_config.append(",TLS=").append(default_tls);
 }
 
-// Match the UCX plugin's precedence for explicit settings over engine_config.
-static std::string ucx_env_override(const std::string& key) {
-    for (const auto prefix : {"NIXL_UCX_", "UCX_"}) {
-        const auto name = prefix + key;
-        if (std::getenv(name.c_str()))
-            return name;
+static void check_hybrid_queue_config(int max_signals_per_channel) {
+    if (max_signals_per_channel < 2 or max_signals_per_channel > 16384)
+        throw EPException("NIXL", __FILE__, __LINE__, "Hybrid max_signals_per_channel must be between 2 and 16384");
+
+    for (const char* name : {"NIXL_UCX_RC_GDA_RX_QUEUE_LEN", "UCX_RC_GDA_RX_QUEUE_LEN"}) {
+        const char* value = std::getenv(name);
+        if (value == nullptr)
+            continue;
+        unsigned depth;
+        if (ucs_config_sscanf_uint(value, &depth, nullptr) != 1 or depth < 4 or depth > 32768)
+            throw EPException("UCX", __FILE__, __LINE__, std::string(name) + "=" + value + " must be an integer between 4 and 32768 for hybrid queues");
+        // UCX rounds the ring up to a power of two. EP can use half per dispatch/combine cycle.
+        const unsigned capacity = std::bit_ceil(depth) / 2;
+        if (capacity < static_cast<unsigned>(max_signals_per_channel))
+            throw EPException("UCX", __FILE__, __LINE__, std::string(name) + "=" + value + " allows " +
+                              std::to_string(capacity) + " signals per channel, fewer than max_signals_per_channel=" +
+                              std::to_string(max_signals_per_channel));
+        return;
     }
-    return {};
 }
 
 // Kernel edges stay within a domain or join the same internal position across domains.
@@ -170,8 +181,8 @@ NIXLEPContext::NIXLEPContext(const std::string& agent_name, int world_rank, int 
     known_agent_names(num_world_ranks), p2p_ptrs_host(num_world_ranks, nullptr) {
     world_to_slot[world_rank] = 0;
     const bool direct_only = num_world_ranks == max_num_scaleup_ranks;
-    if (not direct_only and (max_signals_per_channel < 2 or max_signals_per_channel > 16384))
-        throw EPException("NIXL", __FILE__, __LINE__, "Hybrid max_signals_per_channel must be between 2 and 16384");
+    if (not direct_only)
+        check_hybrid_queue_config(max_signals_per_channel);
     const int min_channels = direct_only ? 1 : 2;  // Hybrid reserves channel zero for metadata.
     if (num_channels < min_channels or num_channels > kNumMaxUCXDeviceChannels)
         throw EPException("NIXL", __FILE__, __LINE__, "UCX connects at most " + std::to_string(kNumMaxUCXDeviceChannels) + " device channels per peer, got " + std::to_string(num_channels) + ": set NIXL_EP_NIXL_NUM_CHANNELS between " + std::to_string(min_channels) + " and " + std::to_string(kNumMaxUCXDeviceChannels));
@@ -232,28 +243,13 @@ NIXLEPContext::NIXLEPContext(const std::string& agent_name, int world_rank, int 
     nixl_b_params_t init_params;
     NIXL_CHECK(state->agent->getPluginParams("UCX", mems, init_params));
     init_params["ucx_num_device_channels"] = std::to_string(num_channels);
+    init_params["ucx_max_signals_per_channel"] = std::to_string(max_signals_per_channel);
     init_params["ucx_error_handling_mode"] = "none";
     init_params["num_workers"] = "1";
     init_params["engine_config"] = "UD_LINGER_TIMEOUT=1s";
     if (direct_only) {
         init_params["engine_config"] += ",RC_GDA_NUM_PRE_ALLOC_EPS=1";
         set_direct_transport_default(init_params["engine_config"]);
-    } else {
-        const auto channel_override = ucx_env_override("RC_GDA_NUM_CHANNELS");
-        if (not channel_override.empty()) {
-            const int channels = get_env<int>(channel_override.c_str(), 0);
-            if (channels < 1 or (channels < num_channels and std::bit_ceil(static_cast<unsigned>(channels)) < static_cast<unsigned>(num_channels)))
-                throw EPException("UCX", __FILE__, __LINE__, channel_override + " provides fewer device channels than NIXL EP needs: unset it or increase it to " + std::to_string(num_channels));
-        }
-        init_params["ucx_max_signals_per_channel"] = std::to_string(max_signals_per_channel);
-        const auto depth_override = ucx_env_override("RC_GDA_RX_QUEUE_LEN");
-        if (not depth_override.empty()) {
-            const int depth = get_env<int>(depth_override);
-            if (depth < 4 or depth > 32768)
-                throw EPException("UCX", __FILE__, __LINE__, depth_override + " must be between 4 and 32768 for hybrid signal queues");
-            const int half_ring = static_cast<int>(std::bit_ceil(static_cast<unsigned>(depth))) / 2;
-            this->max_signals_per_channel = std::min(max_signals_per_channel, half_ring);
-        }
     }
     NIXL_CHECK(state->agent->createBackend("UCX", init_params, state->backend));
     state->extra_params.backends.push_back(state->backend);

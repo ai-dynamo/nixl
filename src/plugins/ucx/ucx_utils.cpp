@@ -592,10 +592,6 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
     }
 #ifdef HAVE_UCX_GPU_DEVICE_API
     ucp_params.features |= UCP_FEATURE_DEVICE;
-#else
-    if (max_signals_per_channel != 0) {
-        throw std::invalid_argument("max_signals_per_channel requires UCX GPU device support");
-    }
 #endif
 
     if (prog_thread) ucp_params.features |= UCP_FEATURE_WAKEUP;
@@ -634,12 +630,8 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
         config.modify("MAX_HCA_PER_GPU", "auto");
     }
 
-    // The GDA device stores the power-of-two receive depth in a 16-bit field.
-    if (max_signals_per_channel > 16384) {
-        throw std::invalid_argument("ucx_max_signals_per_channel must be at most 16384");
-    }
-    if (ucpVersion_ >= UCP_VERSION(1, 24) && max_signals_per_channel != 0) {
-        config.modify("RC_GDA_RX_QUEUE_LEN", std::to_string(2 * max_signals_per_channel));
+    if (ucpVersion_ >= UCP_VERSION(1, 24)) {
+        config.modify("RC_GDA_RX_QUEUE_LEN", std::to_string(2ULL * max_signals_per_channel));
     }
 
     if (ucpVersion_ >= UCP_VERSION(1, 22)) {
