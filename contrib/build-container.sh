@@ -46,7 +46,7 @@ UCX_REF=${UCX_REF:-v1.24.x}
 UCX_SONAME_SUFFIX=${UCX_SONAME_SUFFIX:-}
 PRIVATE_UCX_SONAME_SUFFIX="nixl"
 BUILD_NIXL_EP=${BUILD_NIXL_EP:-true}
-BUILD_NIXL_EP_RUNTIME=${BUILD_NIXL_EP_RUNTIME:-false}
+BUILD_NIXL_EP_RUNTIME=${BUILD_NIXL_EP_RUNTIME:-true}
 OS="ubuntu24"
 NPROC=${NPROC:-$(nproc)}
 GRPC_NPROC=${GRPC_NPROC:-$(nproc)}
@@ -384,7 +384,7 @@ show_help() {
     echo "  [--ucx-soname-suffix suffix to pass to UCX --with-soname-suffix]"
     echo "  [--private-ucx shortcut for --ucx-soname-suffix ${PRIVATE_UCX_SONAME_SUFFIX}; requires a UCX ref with --with-soname-suffix and --enable-module-deepbind]"
     echo "  [--build-nixl-ep build NIXL EP v1 (default: enabled; set BUILD_NIXL_EP=false or pass --disable-device-apis to disable)]"
-    echo "  [--build-nixl-ep-runtime build the NIXL EP v2 runtime (requires CUDA 13; default: disabled)]"
+    echo "  [--build-nixl-ep-runtime build the NIXL EP v2 runtime (requires CUDA 13; default: enabled)]"
     echo "  [--disable-device-apis disable device API Python/EP builds (NIXL EP v1 and NIXL EP v2 runtime)]"
     echo "  [--build-ucx-spcx-plugin build the UCX spcx external plugin (requires NIXL_GITLAB_TOKEN and NIXL_SPCX_PLUGIN_REPO_URL in the environment) (requires --dockerfile contrib/Dockerfile or contrib/Dockerfile.manylinux; bundled into the wheel only on the manylinux path)]"
     echo "  [--ucx-spcx-plugin-ref git ref of ucx-spcx-plugin to build (default: ${UCX_SPCX_PLUGIN_REF})]"
