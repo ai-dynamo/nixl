@@ -14,8 +14,9 @@
 #   sw-nbu-swx-nixl-pypi-local/release/${NIXL_VERSION}/${WHEEL_BUILD_ID}/
 # WHEEL_BUILD_ID is the build number of the nixl-build-wheel run that
 # produced them. The directory is flat and holds one complete set - both
-# architectures, distinguished by the wheel filename. Reads need the
-# svc-nixl Artifactory credentials.
+# architectures, distinguished by the wheel filename. build-manifest.json
+# supplies the filenames; the package version may differ from NIXL_VERSION.
+# Reads need the svc-nixl Artifactory credentials.
 #
 # Runtime: podman (no docker). Cross-arch aarch64 builds on x86_64 hosts use
 # `podman build --platform linux/arm64` with QEMU registered via
@@ -63,6 +64,8 @@ env:
   WHEELS_REPO_NAME: "sw-nbu-swx-nixl-pypi-local"
   WHEELS_ARTIFACTORY_URL: "https://${REGISTRY_HOST_NAME}/artifactory/${WHEELS_REPO_NAME}"
   WHEELS_DIR: "${WORKSPACE}/llm-wheels"
+  # The Podman runner has no Python; use the manifest publisher's helper image.
+  CI_PYTHON_IMAGE: "docker.io/library/python:3.12-slim"
   MAIL_FROM: "jenkins@nvidia.com"
   # Build pods save image tarballs here; pipeline_stop loads them and runs the
   # registry pushes in one shot, so an arch failure leaves the registry clean.
@@ -149,16 +152,22 @@ steps:
       mkdir -p "${DEST}"
 
       BASE="${WHEELS_ARTIFACTORY_URL}/release/${NIXL_VERSION}/${WHEEL_BUILD_ID}"
-      WHEELS=(
-        "nixl-${NIXL_VERSION}-py3-none-any.whl"
-        "nixl_cu13-${NIXL_VERSION}-${PYTHON_TAG}-${PYTHON_TAG}-manylinux_${MANYLINUX_TAG}_${arch}.whl"
-      )
-      for whl in "${WHEELS[@]}"; do
+      # Keep the manifest outside the wheel-only Docker build context.
+      MANIFEST="${WHEELS_DIR}/${arch}-build-manifest.json"
+      curl -fL --retry 3 --retry-delay 2 \
+        -u "${ARTIFACTORY_USERNAME}:${ARTIFACTORY_PASSWORD}" \
+        -o "${MANIFEST}" "${BASE}/build-manifest.json"
+      WHEEL_NAMES=$(podman run --rm -i -v "${WORKSPACE}:/work:ro" -w /work \
+        "${CI_PYTHON_IMAGE}" python3 .ci/scripts/select_llm_wheels.py \
+        --arch "${arch}" --python-tag "${PYTHON_TAG}" \
+        --manylinux-tag "${MANYLINUX_TAG}" < "${MANIFEST}")
+      while IFS= read -r whl; do
+        echo "Downloading ${whl}"
         curl -fL --retry 3 --retry-delay 2 \
           -u "${ARTIFACTORY_USERNAME}:${ARTIFACTORY_PASSWORD}" \
           -o "${DEST}/${whl}" \
           "${BASE}/${whl}"
-      done
+      done <<< "${WHEEL_NAMES}"
       ls -lah "${DEST}"
 
   - name: Build vLLM CU13

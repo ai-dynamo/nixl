@@ -251,6 +251,7 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
 ### `nixl-ci-build-llm-container` (standalone)
 - **Trigger:** Manual only (no cron, no webhook).
 - **What it does:** Builds the 2 LLM inference container variants (`vllm-cu13-nixl`, `sglang-cu13-nixl`) for x86_64/aarch64 from a published NIXL wheel set, publishes multi-arch manifests, and optionally (`RUN_TEST`) fires `nixl-ci-test-llm-container` per built variant.
+- **Wheel selection:** Reads `build-manifest.json` from `release/${NIXL_VERSION}/${WHEEL_BUILD_ID}/` and downloads the listed meta wheel and the CU13 wheel matching `PYTHON_TAG`, `MANYLINUX_TAG`, and the matrix architecture. `NIXL_VERSION` controls the release directory and image tag; it need not equal the wheel package version. A missing, incomplete, unsupported, or ambiguous manifest fails the download step before image builds. The selector runs in the same plain Python helper image as the manifest publisher because the Podman runner has no Python. Local regression checks: `python -m pytest -q .ci/tests/test_llm_wheels.py` (requires pytest and PyYAML).
 - **Automatic on every PR:** No — standalone/manual only, used for release verification.
 
 ### `nixl-ci-cleanup-artifacts` (standalone)
