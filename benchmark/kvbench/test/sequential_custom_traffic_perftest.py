@@ -30,7 +30,10 @@ from test.custom_traffic_perftest import (
     CTPerftest,
     NixlBuffer,
     StorageXferHandle,
+    fill_tensor_bytes,
     notif_tag,
+    rank_fill_byte,
+    recv_unwritten_byte,
     workload_round,
 )
 from test.storage_backend import FilesystemBackend, StorageBackend, StorageHandle
@@ -644,6 +647,7 @@ class SequentialCTPerftest(CTPerftest):
                 nixl_agent=self.nixl_agent,
                 backends=storage_backends,
             )
+            self.send_buf_by_mem_type[mem_type].fill_bytes(rank_fill_byte(self.my_rank))
 
         for mem_type, size in max_dst_by_mem_type.items():
             if not size:
@@ -700,6 +704,7 @@ class SequentialCTPerftest(CTPerftest):
                 recv_buf = self.recv_buf_by_mem_type[tp.mem_type].get_chunk(
                     recv_size, recv_offset_by_memtype[tp.mem_type]
                 )
+                fill_tensor_bytes(recv_buf, recv_unwritten_byte(other_rank))
                 recv_offset_by_memtype[tp.mem_type] += recv_size
 
             send_bufs[other_rank] = send_buf
