@@ -1117,6 +1117,65 @@ cleanupIov(nixl_mem_t seg_type, xferBenchIOV &iov) {
     }
 }
 
+bool
+xferBenchNixlWorker::seedObjectsLoopback(const std::vector<xferBenchIOV> &remote_iovs, size_t len) {
+    auto scratch_alloc = nixlAlloc::make(len);
+    if (!scratch_alloc) {
+        std::cerr << "seedObjectsLoopback: failed to allocate " << len << " bytes" << std::endl;
+        return false;
+    }
+    void *scratch = scratch_alloc->addr();
+    memset(scratch, XFERBENCH_TARGET_BUFFER_ELEMENT, len);
+
+    nixl_reg_dlist_t scratch_reg(DRAM_SEG);
+    nixlBlobDesc reg_desc;
+    reg_desc.addr = (uintptr_t)scratch;
+    reg_desc.len = len;
+    reg_desc.devId = 0;
+    scratch_reg.addDesc(reg_desc);
+
+    nixl_opt_args_t opt_args;
+    opt_args.backends.push_back(backend_engine);
+
+    nixl_status_t rc = agent->registerMem(scratch_reg, &opt_args);
+    if (NIXL_SUCCESS != rc) {
+        std::cerr << "seedObjectsLoopback: registerMem failed: " << nixlEnumStrings::statusStr(rc)
+                  << std::endl;
+        return false;
+    }
+
+    // Every remote object pairs with the same scratch buffer, so seeding needs
+    // one buffer regardless of how many objects it writes.
+    std::vector<xferBenchIOV> local_iovs(remote_iovs.size(),
+                                         xferBenchIOV((uintptr_t)scratch, len, 0));
+    nixl_xfer_dlist_t local_desc(DRAM_SEG);
+    nixl_xfer_dlist_t remote_desc(OBJ_SEG);
+    iovListToNixlXferDlist(local_iovs, local_desc);
+    iovListToNixlXferDlist(remote_iovs, remote_desc);
+
+    bool ok = false;
+    nixlXferReqH *req = nullptr;
+    rc = agent->createXferReq(NIXL_WRITE, local_desc, remote_desc, name, req, &opt_args);
+    if (NIXL_SUCCESS == rc) {
+        rc = agent->postXferReq(req);
+        while (NIXL_IN_PROG == rc) {
+            rc = agent->getXferStatus(req);
+        }
+        ok = (NIXL_SUCCESS == rc);
+        if (!ok) {
+            std::cerr << "seedObjectsLoopback: transfer failed: " << nixlEnumStrings::statusStr(rc)
+                      << std::endl;
+        }
+        agent->releaseXferReq(req);
+    } else {
+        std::cerr << "seedObjectsLoopback: createXferReq failed: " << nixlEnumStrings::statusStr(rc)
+                  << std::endl;
+    }
+
+    agent->deregisterMem(scratch_reg, &opt_args);
+    return ok;
+}
+
 std::optional<xferBenchIOV>
 xferBenchNixlWorker::initBasicDescBlk(size_t buffer_size, int mem_dev_id, size_t dev_offset) {
     // The dev_offset represents the LBA (Logical Block Address) offset in the block device
@@ -1226,7 +1285,7 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
 
     // REDIS stays an independent backend (putRedis seeding), but remote values
     // use OBJ_SEG addressing semantics. Handle it before isObjStorageBackend()
-    // so REDIS does not enter the S3/Azure putObj registration path.
+    // so REDIS does not enter the loopback-seeded OBJ registration path.
     if (xferBenchConfig::backend == XFERBENCH_BACKEND_WQS) {
         std::cout << "WQS objects will be registered for each block size and batch" << std::endl;
     } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_REDIS) {
@@ -1298,34 +1357,6 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
         std::cout << "Using " << num_threads * num_devices << " objects of " << buffer_size
                   << " bytes" << std::endl;
 
-        // A READ first needs its objects created. Each put is a network round
-        // trip, so they are issued concurrently.
-        if (xferBenchConfig::op_type == XFERBENCH_OP_READ) {
-            constexpr int max_concurrent_puts = 16;
-            const int num_objs = num_threads * num_devices;
-            std::vector<char> obj_ok(num_objs, 0);
-#pragma omp parallel for num_threads(std::min(num_objs, max_concurrent_puts))
-            for (int n = 0; n < num_objs; n++) {
-                const std::string name = obj_name(n / num_devices, n % num_devices);
-                if (xferBenchUtils::putObj(buffer_size, name)) {
-                    obj_ok[n] = 1;
-                } else {
-#pragma omp critical
-                    std::cerr << "Failed to put object: " << name << std::endl;
-                }
-            }
-
-            if (std::find(obj_ok.begin(), obj_ok.end(), 0) != obj_ok.end()) {
-                for (int n = 0; n < num_objs; n++) {
-                    if (obj_ok[n]) {
-                        xferBenchUtils::rmObj(obj_name(n / num_devices, n % num_devices));
-                    }
-                }
-                std::cerr << "Failed to create the objects of the READ run" << std::endl;
-                exit(EXIT_FAILURE);
-            }
-        }
-
         for (int list_idx = 0; list_idx < num_threads; list_idx++) {
             std::vector<xferBenchIOV> iov_list;
             for (i = 0; i < num_devices; i++) {
@@ -1341,6 +1372,13 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
             }
             nixl_reg_dlist_t desc_list = iovListToNixlRegDlist(iov_list, OBJ_SEG);
             CHECK_NIXL_ERROR(agent->registerMem(desc_list, &opt_args), "registerMem failed");
+
+            if (xferBenchConfig::op_type == XFERBENCH_OP_READ &&
+                !seedObjectsLoopback(iov_list, buffer_size)) {
+                std::cerr << "Failed to seed objects for thread " << list_idx << std::endl;
+                exit(EXIT_FAILURE);
+            }
+
             remote_regs_.emplace_back(*agent, backend_engine, OBJ_SEG, std::move(iov_list));
         }
     } else if (XFERBENCH_BACKEND_GUSLI == xferBenchConfig::backend) {
