@@ -1118,62 +1118,67 @@ cleanupIov(nixl_mem_t seg_type, xferBenchIOV &iov) {
 }
 
 bool
-xferBenchNixlWorker::seedObjectsLoopback(const std::vector<xferBenchIOV> &remote_iovs, size_t len) {
-    auto scratch_alloc = nixlAlloc::make(len);
-    if (!scratch_alloc) {
-        std::cerr << "seedObjectsLoopback: failed to allocate " << len << " bytes" << std::endl;
-        return false;
-    }
-    void *scratch = scratch_alloc->addr();
-    memset(scratch, XFERBENCH_TARGET_BUFFER_ELEMENT, len);
-
-    nixl_reg_dlist_t scratch_reg(DRAM_SEG);
+xferBenchNixlWorker::objLoopback(const std::vector<xferBenchIOV> &remote_iovs,
+                                 void *local_buf,
+                                 size_t len,
+                                 nixl_xfer_op_t op) {
+    nixl_reg_dlist_t local_reg(DRAM_SEG);
     nixlBlobDesc reg_desc;
-    reg_desc.addr = (uintptr_t)scratch;
+    reg_desc.addr = (uintptr_t)local_buf;
     reg_desc.len = len;
     reg_desc.devId = 0;
-    scratch_reg.addDesc(reg_desc);
+    local_reg.addDesc(reg_desc);
 
     nixl_opt_args_t opt_args;
     opt_args.backends.push_back(backend_engine);
 
-    nixl_status_t rc = agent->registerMem(scratch_reg, &opt_args);
+    nixl_status_t rc = agent->registerMem(local_reg, &opt_args);
     if (NIXL_SUCCESS != rc) {
-        std::cerr << "seedObjectsLoopback: registerMem failed: " << nixlEnumStrings::statusStr(rc)
+        std::cerr << "objLoopback: registerMem failed: " << nixlEnumStrings::statusStr(rc)
                   << std::endl;
         return false;
     }
 
-    // Every remote object pairs with the same scratch buffer, so seeding needs
-    // one buffer regardless of how many objects it writes.
+    // Every remote object pairs with the same local buffer, so seeding needs
+    // one scratch buffer regardless of how many objects it writes.
     std::vector<xferBenchIOV> local_iovs(remote_iovs.size(),
-                                         xferBenchIOV((uintptr_t)scratch, len, 0));
-    nixl_xfer_dlist_t local_desc(DRAM_SEG);
-    nixl_xfer_dlist_t remote_desc(OBJ_SEG);
-    iovListToNixlXferDlist(local_iovs, local_desc);
-    iovListToNixlXferDlist(remote_iovs, remote_desc);
-
-    bool ok = false;
-    nixlXferReqH *req = nullptr;
-    rc = agent->createXferReq(NIXL_WRITE, local_desc, remote_desc, name, req, &opt_args);
-    if (NIXL_SUCCESS == rc) {
-        rc = agent->postXferReq(req);
-        while (NIXL_IN_PROG == rc) {
-            rc = agent->getXferStatus(req);
-        }
-        ok = (NIXL_SUCCESS == rc);
-        if (!ok) {
-            std::cerr << "seedObjectsLoopback: transfer failed: " << nixlEnumStrings::statusStr(rc)
-                      << std::endl;
-        }
-        agent->releaseXferReq(req);
-    } else {
-        std::cerr << "seedObjectsLoopback: createXferReq failed: " << nixlEnumStrings::statusStr(rc)
+                                         xferBenchIOV((uintptr_t)local_buf, len, 0));
+    rc = transferObjects(op, local_iovs, remote_iovs);
+    if (rc == NIXL_ERR_CANCELED) {
+        std::cerr << "objLoopback: aborted by signal" << std::endl;
+    } else if (rc != NIXL_SUCCESS) {
+        std::cerr << "objLoopback: transfer failed: " << nixlEnumStrings::statusStr(rc)
                   << std::endl;
     }
 
-    agent->deregisterMem(scratch_reg, &opt_args);
-    return ok;
+    agent->deregisterMem(local_reg, &opt_args);
+    return rc == NIXL_SUCCESS;
+}
+
+bool
+xferBenchNixlWorker::seedObjectsLoopback(const std::vector<xferBenchIOV> &remote_iovs, size_t len) {
+    auto scratch = nixlAlloc::make(len);
+    if (!scratch) {
+        std::cerr << "seedObjectsLoopback: failed to allocate " << len << " bytes" << std::endl;
+        return false;
+    }
+    memset(scratch->addr(), XFERBENCH_TARGET_BUFFER_ELEMENT, len);
+
+    return objLoopback(remote_iovs, scratch->addr(), len, NIXL_WRITE);
+}
+
+bool
+xferBenchNixlWorker::readRemoteForVerify(const xferBenchIOV &remote_iov, void *dst, size_t len) {
+    if (!xferBenchConfig::isObjStorageBackend()) {
+        std::cerr << "readRemoteForVerify: only supported for OBJ_SEG backends" << std::endl;
+        return false;
+    }
+    if (!dst || len == 0) {
+        std::cerr << "readRemoteForVerify: invalid arguments (dst=" << dst << ", len=" << len << ")"
+                  << std::endl;
+        return false;
+    }
+    return objLoopback({remote_iov}, dst, len, NIXL_READ);
 }
 
 std::optional<xferBenchIOV>
@@ -1349,8 +1354,12 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
         struct timeval tv;
         gettimeofday(&tv, nullptr);
         uint64_t timestamp = tv.tv_sec * 1000000ULL + tv.tv_usec;
-        auto obj_name = [timestamp](int list_idx, int dev) {
-            return "nixlbench_obj" + std::to_string(list_idx) + "_" + std::to_string(dev) + "_" +
+        const std::string benchmark_group =
+            xferBenchConfig::benchmark_group.empty() ? "default" : xferBenchConfig::benchmark_group;
+        const std::string name_prefix = "nixlbench_obj_" + benchmark_group + "_rank" +
+            std::to_string(rt->getRank()) + "_pid" + std::to_string(getpid()) + "_";
+        auto obj_name = [&name_prefix, timestamp](int list_idx, int dev) {
+            return name_prefix + std::to_string(list_idx) + "_" + std::to_string(dev) + "_" +
                 std::to_string(timestamp);
         };
 
@@ -1920,12 +1929,16 @@ xferBenchNixlWorker::transferObjects(nixl_xfer_op_t operation,
         return status;
     }
     status = agent->postXferReq(request, &options);
-    while (status == NIXL_IN_PROG && !signaled()) {
+    // The backend may still access the buffers until the request reaches a terminal state, so a
+    // signal stops waiting for the result but not for the transfer.
+    bool canceled = false;
+    while (status == NIXL_IN_PROG) {
+        canceled = canceled || signaled();
         std::this_thread::yield();
         status = agent->getXferStatus(request);
     }
     const auto released = agent->releaseXferReq(request);
-    if (status == NIXL_IN_PROG) {
+    if (canceled) {
         return NIXL_ERR_CANCELED;
     }
     return status == NIXL_SUCCESS ? released : status;
