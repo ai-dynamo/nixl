@@ -1938,7 +1938,7 @@ nixlLibfabricEngine::notifSendPriv(const std::string &remote_agent,
 
         // Progress rail 0 to ensure the message is sent
         if (!progress_thread_enabled_) {
-            status = rail_manager_.getRail(rail_id).progressCompletionQueue();
+            status = rail_manager_.getRail(rail_id).progressCompletionAndEventQueues();
             if (status != NIXL_SUCCESS && status != NIXL_IN_PROG) {
                 NIXL_ERROR << "Failed to progress rail 0 in notifSendPriv";
                 return status;
@@ -2009,7 +2009,7 @@ nixlLibfabricEngine::notifXferErrorPriv(const std::string &remote_agent,
 
     // Without a progress thread, progress rail to ensure the message is sent
     if (!progress_thread_enabled_) {
-        status = rail_manager_.getRail(rail_id).progressCompletionQueue();
+        status = rail_manager_.getRail(rail_id).progressCompletionAndEventQueues();
         if (status != NIXL_SUCCESS && status != NIXL_IN_PROG) {
             NIXL_ERROR << "Failed to progress rail 0 in notifXferErrorPriv";
             return status;

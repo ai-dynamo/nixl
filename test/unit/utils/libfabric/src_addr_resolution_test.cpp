@@ -93,7 +93,7 @@ __wrap_fi_fabric(struct fi_fabric_attr * /*attr*/, struct fid_fabric **fabric, v
 // --- Fake completion queue ---
 //
 // Tests push completions plus their source addresses, then call
-// progressCompletionQueue() and inspect what the rail's callbacks saw.
+// progressCompletionAndEventQueues() and inspect what the rail's callbacks saw.
 
 struct FakeCompletion {
     struct fi_cq_data_entry entry;
@@ -322,8 +322,8 @@ testRemoteWriteCompletionAttribution(nixlLibfabricRailManager &mgr) {
     pending_completions.push_back(make_write(22, addr_q));
     pending_completions.push_back(make_write(33, addr_p));
 
-    nixl_status_t st = rail.progressCompletionQueue();
-    TEST_ASSERT(st == NIXL_SUCCESS, "progressCompletionQueue processed the batch");
+    nixl_status_t st = rail.progressCompletionAndEventQueues();
+    TEST_ASSERT(st == NIXL_SUCCESS, "progressCompletionAndEventQueues processed the batch");
     TEST_ASSERT(seen.size() == 3, "all three write completions reached the callback");
     TEST_ASSERT(seen[0].first == 11 && seen[0].second == 300u, "first credited to P");
     TEST_ASSERT(seen[1].first == 22 && seen[1].second == 90000u,
@@ -339,7 +339,7 @@ testRemoteWriteCompletionAttribution(nixlLibfabricRailManager &mgr) {
     queue_reset();
     seen.clear();
     pending_completions.push_back(make_write(44, FI_ADDR_NOTAVAIL));
-    st = rail.progressCompletionQueue();
+    st = rail.progressCompletionAndEventQueues();
     // Dropped locally; reporting it would fail whichever API call progressed the CQ.
     TEST_ASSERT(st == NIXL_SUCCESS, "unattributable write completion is dropped, not an error");
     TEST_ASSERT(seen.empty(), "unattributable write completion is not credited to any peer");
@@ -384,7 +384,7 @@ testRecvCompletionAttribution(nixlLibfabricRailManager &mgr) {
 
     pending_completions.push_back(
         make_recv(NIXL_LIBFABRIC_MSG_NOTIFICTION, addr_r, std::string(64, 'n')));
-    nixl_status_t st = rail.progressCompletionQueue();
+    nixl_status_t st = rail.progressCompletionAndEventQueues();
     TEST_ASSERT(st == NIXL_SUCCESS, "notification processed");
     TEST_ASSERT(notif_senders.size() == 1 && notif_senders[0] == 65537u,
                 "notification attributed to the resolved sender");
@@ -395,7 +395,7 @@ testRecvCompletionAttribution(nixlLibfabricRailManager &mgr) {
     queue_reset();
     pending_completions.push_back(
         make_recv(NIXL_LIBFABRIC_MSG_HANDSHAKE, FI_ADDR_NOTAVAIL, std::string(32, 'h')));
-    st = rail.progressCompletionQueue();
+    st = rail.progressCompletionAndEventQueues();
     TEST_ASSERT(st == NIXL_SUCCESS, "handshake from an unknown source is still processed");
     TEST_ASSERT(handshakes.size() == 1, "handshake callback ran without source resolution");
 
@@ -404,7 +404,7 @@ testRecvCompletionAttribution(nixlLibfabricRailManager &mgr) {
     notif_senders.clear();
     pending_completions.push_back(
         make_recv(NIXL_LIBFABRIC_MSG_NOTIFICTION, FI_ADDR_NOTAVAIL, std::string(64, 'n')));
-    st = rail.progressCompletionQueue();
+    st = rail.progressCompletionAndEventQueues();
     TEST_ASSERT(st == NIXL_SUCCESS, "unattributable notification is dropped, not an error");
     TEST_ASSERT(notif_senders.empty(), "unattributable notification is not delivered");
 

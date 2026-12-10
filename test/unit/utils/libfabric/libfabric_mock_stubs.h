@@ -291,9 +291,18 @@ fi_domain_stub(struct fid_fabric *fabric,
 
 // --- Fabric stubs ---
 
+// Refuse the EQ: the rail then runs without one
+static int
+fi_eq_open_stub(struct fid_fabric *fabric,
+                struct fi_eq_attr *attr,
+                struct fid_eq **eq,
+                void *context) {
+    return -FI_ENOSYS;
+}
+
 static fi_ops_fabric fabric_ops_stub{.domain = fi_domain_stub,
                                      .passive_ep = nullptr,
-                                     .eq_open = nullptr,
+                                     .eq_open = fi_eq_open_stub,
                                      .wait_open = nullptr,
                                      .trywait = nullptr,
                                      .domain2 = nullptr};
