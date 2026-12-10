@@ -560,12 +560,9 @@ else
         NIXL_PYTHON_ARGS=(--native-file "${NIXL_PYTHON_NATIVE_FILE}" -Dpython.install_env=venv)
     fi
     # Point meson at the wqs_mock in INSTALL_DIR. Every image that runs this script got the mock
-    # from the dependency build above, so the flags are always passed (when the tree has the WQS
-    # options): a broken mock install then fails the build instead of silently skipping the plugin.
-    WQS_BUILD_ARGS=""
-    if grep -q "wqs_inc_path" meson_options.txt; then
-        WQS_BUILD_ARGS="-Dwqs_inc_path=${INSTALL_DIR}/include -Dwqs_lib_path=${INSTALL_DIR}/lib"
-    fi
+    # from the dependency build above, so the flags are always passed: a broken mock install then
+    # fails the build instead of silently skipping the plugin.
+    WQS_BUILD_ARGS="-Dwqs_inc_path=${INSTALL_DIR}/include -Dwqs_lib_path=${INSTALL_DIR}/lib"
     # shellcheck disable=SC2086
     meson setup "${NIXL_PYTHON_ARGS[@]}" ${NIXL_BUILD_DIR} --prefix=${INSTALL_DIR} -Ducx_path=${UCX_INSTALL_DIR} -Dbuild_docs=true -Drust=false ${EXTRA_BUILD_ARGS} ${WQS_BUILD_ARGS} -Dlibfabric_path="${LIBFABRIC_INSTALL_DIR}" --buildtype=debug
     ninja -j"$NPROC" -C ${NIXL_BUILD_DIR} && ninja -j"$NPROC" -C ${NIXL_BUILD_DIR} install
