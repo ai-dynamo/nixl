@@ -57,7 +57,7 @@ makeBackend([[maybe_unused]] nixlMetadataContext &ctx,
             throw std::runtime_error(
                 "NIXL_ETCD_ENDPOINTS and NIXL_TCPSTORE_ENDPOINT are mutually exclusive");
         }
-        return std::make_unique<nixlEtcdMetadataBackend>(ctx, config);
+        return std::make_unique<nixlEtcdMetadataBackend>(ctx, config, io_context);
     }
 #endif
     if (use_tcpstore) {
