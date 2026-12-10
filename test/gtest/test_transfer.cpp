@@ -655,6 +655,47 @@ TEST_P(TestTransfer, RandomSizes)
     }
 }
 
+// A zero-length DRAM_SEG is kept by addDesc() and UCX packs a key for it. Importing
+// that metadata must still leave the nonempty buffer usable.
+TEST_P(TestTransfer, ZeroLengthDramSegKeepsNonemptyTransfer) {
+    if (getBackendName() != "UCX") {
+        GTEST_SKIP() << "Zero-length DRAM_SEG export is a UCX metadata case";
+    }
+
+    constexpr size_t size = 64;
+    std::vector<MemBuffer> src_buffers, dst_buffers;
+    createRegisteredMem(getAgent(0), size, 1, DRAM_SEG, src_buffers);
+    createRegisteredMem(getAgent(1), size, 1, DRAM_SEG, dst_buffers);
+
+    alignas(64) char zero_anchor = 0;
+    nixl_reg_dlist_t zero_length(DRAM_SEG);
+    {
+        const LogIgnoreGuard lig("zero-length descriptor");
+        zero_length.addDesc(nixlBlobDesc(reinterpret_cast<uintptr_t>(&zero_anchor), 0, DEV_ID, ""));
+    }
+    ASSERT_EQ(getAgent(1).registerMem(zero_length), NIXL_SUCCESS);
+
+    exchangeMD(0, 1);
+    doTransfer(getAgent(0),
+               getAgentName(0),
+               getAgent(1),
+               getAgentName(1),
+               NIXL_WRITE,
+               size,
+               1,
+               1,
+               1,
+               DRAM_SEG,
+               src_buffers,
+               DRAM_SEG,
+               dst_buffers);
+
+    invalidateMD(0, 1);
+    deregisterMem(getAgent(0), src_buffers, DRAM_SEG);
+    deregisterMem(getAgent(1), dst_buffers, DRAM_SEG);
+    ASSERT_EQ(getAgent(1).deregisterMem(zero_length), NIXL_SUCCESS);
+}
+
 // Checks the bytes of every post of a transfer with more descriptors than a
 // Mooncake batch used to hold (1024). Reposts the same request, without a
 // notification, with a fresh payload each time.

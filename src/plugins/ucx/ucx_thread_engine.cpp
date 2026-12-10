@@ -119,8 +119,9 @@ private:
 } // namespace
 
 nixlUcxThreadEngine::nixlUcxThreadEngine(const nixlBackendInitParams &init_params,
-                                         size_t num_dedicated_workers)
-    : nixlUcxEngine(init_params, num_dedicated_workers) {
+                                         size_t num_dedicated_workers,
+                                         std::optional<ucs_memory_type_t> required_device_type)
+    : nixlUcxEngine(init_params, num_dedicated_workers, required_device_type) {
     if (!init_params.enableProgTh) {
         return;
     }
