@@ -101,7 +101,7 @@ RUN yum groupinstall -y 'Development Tools' &&  \
     dnf install -y \
     boost \
     boost-devel \
-    clang-devel \
+    'clang-devel-22.*' \
     cmake \
     distribution-gpg-keys-copr \
     dkms \
@@ -513,6 +513,7 @@ ARG ARCH="x86_64"
 ARG BUILD_TYPE="release"
 ARG BUILD_NIXL_EP="true"
 ARG BUILD_NIXL_EP_RUNTIME="false"
+ARG BUILD_CUTE=true
 ARG UCX_SONAME_SUFFIX=""
 ARG NPROC=1
 ARG UCX_SPCX_PLUGIN_VERSION=""
@@ -594,7 +595,8 @@ RUN if [ "$BUILD_UCX_SPCX_PLUGIN" = "true" ]; then \
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     mkdir build && \
     meson setup build/ --prefix=/usr/local/nixl --buildtype=$BUILD_TYPE -Dbuild_nixl_ep="$BUILD_NIXL_EP" \
-        -Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" -Ducx_path=/usr/local \
+        -Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" \
+    -Dbuild_cute="$BUILD_CUTE" -Dcute_llvm_path=/usr/bin \
     -Dcudapath_lib="/usr/local/cuda/lib64" \
     -Dcudapath_inc="/usr/local/cuda/include" \
     -Drelease_wheel=true && \

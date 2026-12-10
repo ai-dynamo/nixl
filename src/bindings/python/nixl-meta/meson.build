@@ -29,7 +29,7 @@ pyproject_toml = configure_file(
   configuration: {
     'VERSION': meson.project_version(),
     'PACKAGES': ', '.join(packages),
-    'CUTE_EXTRA': get_option('build_cute') ? 'cute = ["nvidia-cutlass-dsl[cu13]==4.5.1"]' : '',
+    'CUTE_EXTRA': get_option('build_cute') ? 'cute = ["nvidia-cutlass-dsl[cu13]>=4.5.1,<=4.8.1"]' : '',
     'WHEEL_DEPS': get_option('release_wheel') \
       ? '"nixl-cu13==' + meson.project_version() + '"' \
       : '"' + cuda_wheel_dir.replace('_', '-') + '==' + meson.project_version() + '"',

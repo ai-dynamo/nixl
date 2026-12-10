@@ -2,7 +2,7 @@
 
 Call NIXL from a CuTe compute kernel, for example to transfer produced KV-cache
 data. Host registration, connections and memory views remain ordinary NIXL calls.
-The optional `nixl.cute` module links device bitcode from the selected CUDA backend.
+The `nixl.cute` module links device bitcode from the selected CUDA backend.
 Ordinary `import nixl` does not import CuTe.
 
 - [cute.py](../python/nixl-meta/nixl/cute.py): Python device operations using `@cute.extern`.
@@ -12,38 +12,38 @@ Ordinary `import nixl` does not import CuTe.
 
 ## Install and run
 
-Use a NIXL wheel built with `-Dbuild_cute=true`, then install its optional
-dependencies with `pip install 'nixl[cute]'`. Import the operations explicitly:
+The standard CUDA 13 wheels include the CuTe bindings and device bitcode.
+If you already have a compatible CUDA 13 CuTe DSL compiler, `pip install nixl` is enough.
+To install a tested compiler (4.5.1 through 4.8.1) along with NIXL, use
+`pip install 'nixl[cute]'`.
 
 ```python
 from nixl import cute as device
 ```
 
-Only CuTe-enabled builds include `nixl.cute` and the `[cute]` extra. The extra
-installs the tested CuTe DSL 4.5.1 with CUDA 13 support.
-
-The wheel example uses [upstream PyTorch](https://pytorch.org/get-started/previous-versions/)
-2.11 (CUDA 13). Keep UCX compatible across the process: NGC 26.06 PyTorch
-preloads UCX 1.21, which conflicts with this UCX 1.23 build.
+The two-GPU example uses [PyTorch with CUDA 13](https://pytorch.org/get-started/previous-versions/).
+The NIXL wheel bundles UCX. If your container preloads UCX, run the example with
+`UCX_LOG_LEVEL=info` to see which version and library path it uses.
 
 ## Build from source
 
 Requires UCX device support and UCX development headers
 (`--enable-devel-headers`). Use the same NIXL/UCX sources for the host library and
-bitcode. The example uses CUDA 13.3, CuTe DSL 4.5.1, PyTorch and cuda-python.
+bitcode. The example uses CUDA 13.3, PyTorch and cuda-python.
 
 In an activated virtual environment, from the repository root
-(`CUDA_HOME` is the toolkit root; `UCX_PREFIX` is that UCX installation):
+(`CUDA_HOME` is the toolkit root). Meson uses the UCX found by pkg-config.
+For a custom installation, pass `-Ducx_path=<UCX prefix>`.
 
 ```sh
 meson setup build --prefix="$VIRTUAL_ENV" --libdir=lib \
   -Dbuild_cute=true \
-  -Ducx_path="$UCX_PREFIX" -Dcudapath_inc="$CUDA_HOME/include" \
+  -Dcudapath_inc="$CUDA_HOME/include" \
   -Dcudapath_lib="$CUDA_HOME/lib64"
 meson compile -C build
 meson install -C build
 pip install --no-deps build/src/bindings/python/nixl-meta/nixl-*.whl
-pip install 'nvidia-cutlass-dsl[cu13]==4.5.1'
+pip install 'nvidia-cutlass-dsl[cu13]>=4.5.1,<=4.8.1'
 timeout --signal=TERM --kill-after=10s 120s \
   torchrun --standalone --nproc-per-node=2 examples/python/cute/compute_put.py
 ```
