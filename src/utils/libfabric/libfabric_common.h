@@ -386,6 +386,15 @@ clearCudaCtxMediator();
 
 extern nixl_status_t
 cudaSetCtx(bool &use_cuda_addr_wa);
+
+// Changes whenever the engine changes what cudaSetCtx() applies: the CUDA address workaround
+// turning off, or its context being set. The engine bumps it under its context lock, after the
+// change and before the registration that made it returns. Reading it takes no lock.
+uint64_t
+cudaCtxGeneration();
+
+void
+bumpCudaCtxGeneration();
 } // namespace LibfabricUtils
 
 #endif // NIXL_SRC_UTILS_LIBFABRIC_LIBFABRIC_COMMON_H
