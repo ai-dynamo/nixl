@@ -29,11 +29,14 @@ if is_variable('nvcomp_codec_dep')
         '-Xlinker=--wrap=cudaStreamSynchronize',
         '-Xlinker=--wrap=cudaGetDevice',
     ]
+    nvcomp_codec_objects = nvcomp_codec_lib.extract_objects('nvcomp_codec.cpp', 'nvcomp_kernels.cu')
+    nvcomp_codec_test_deps = [nvcomp_dep, cuda_dep, nixl_common_dep, gtest_dep]
+
     nvcomp_encode_test = executable('nvcomp_encode_test',
         ['nvcomp_encode_test.cpp', 'nvcomp_cuda_faults.cpp', '../main.cpp'],
-        objects: nvcomp_codec_lib.extract_objects('nvcomp_kernels.cu'),
-        include_directories: nixl_inc_dirs,
-        dependencies: [nvcomp_codec_dep, gtest_dep],
+        objects: nvcomp_codec_objects,
+        include_directories: [nixl_inc_dirs, nvcomp_inc],
+        dependencies: nvcomp_codec_test_deps,
         link_language: 'cuda',
         build_rpath: nvcomp_lib_dir,
         link_args: nvcomp_cuda_fault_wrappers + [
@@ -45,9 +48,9 @@ if is_variable('nvcomp_codec_dep')
 
     nvcomp_decode_test = executable('nvcomp_decode_test',
         ['nvcomp_decode_test.cpp', 'nvcomp_cuda_faults.cpp', '../main.cpp'],
-        objects: nvcomp_codec_lib.extract_objects('nvcomp_kernels.cu'),
-        include_directories: nixl_inc_dirs,
-        dependencies: [nvcomp_codec_dep, gtest_dep],
+        objects: nvcomp_codec_objects,
+        include_directories: [nixl_inc_dirs, nvcomp_inc],
+        dependencies: nvcomp_codec_test_deps,
         link_language: 'cuda',
         build_rpath: nvcomp_lib_dir,
         link_args: nvcomp_cuda_fault_wrappers,
@@ -96,9 +99,9 @@ if is_variable('nvcomp_codec_dep')
 
     nvcomp_engine_test = executable('nvcomp_engine_test',
         ['nvcomp_engine_test.cpp', 'nvcomp_cuda_faults.cpp', '../main.cpp'],
-        objects: nvcomp_codec_lib.extract_objects('nvcomp_kernels.cu'),
-        include_directories: [nixl_inc_dirs, utils_inc_dirs],
-        dependencies: [nvcomp_engine_dep, gtest_dep],
+        objects: [nvcomp_engine_lib.extract_objects('nvcomp_backend.cpp'), nvcomp_codec_objects],
+        include_directories: [nixl_inc_dirs, utils_inc_dirs, nvcomp_inc],
+        dependencies: [nixl_infra] + nvcomp_codec_test_deps,
         link_language: 'cuda',
         build_rpath: nvcomp_lib_dir,
         link_args: nvcomp_cuda_fault_wrappers,
