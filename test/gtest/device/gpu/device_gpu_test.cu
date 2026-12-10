@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -26,6 +26,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstring>
 #include <string>
 #include <thread>
 
@@ -80,8 +81,9 @@ putAndComplete(const memViewElem &src,
     auto status = put(src, dst, bytes, channel_id, put_flags, &xfer_status);
     assert(status == NIXL_IN_PROG);
     if (put_flags & flags::defer) {
-        status = flush(dst.mvh, channel_id);
-        assert(status == NIXL_SUCCESS);
+        xferStatusH flush_status;
+        status = flush(dst.mvh, channel_id, flush_status);
+        waitPostedWithSystemFence(status, flush_status);
     } else {
         waitPostedWithSystemFence(status, xfer_status);
     }
@@ -124,6 +126,51 @@ putFlushKernel(void *src_mvh,
     const memViewElem src{src_mvh, 0, 0};
     const memViewElem dst{dst_mvh, 0, 0};
     putAndComplete(src, dst, bytes, channel_id, put_flags);
+}
+
+// Posts a flush and waits for it, returning the final status (NIXL_IN_PROG on a timeout).
+__device__ nixl_status_t
+flushAndWait(void *remote_mvh, unsigned channel_id) {
+    xferStatusH flush_status;
+    nixl_status_t status = flush(remote_mvh, channel_id, flush_status);
+    const uint64_t deadline = globalTimerNs() + wait_timeout_ns;
+    while ((status == NIXL_IN_PROG) && (globalTimerNs() < deadline)) {
+        status = getXferStatus(flush_status);
+    }
+    return status;
+}
+
+__global__ void
+flushNothingKernel(void *dst_mvh, int *result) {
+    *result = static_cast<int>(flushAndWait(dst_mvh, 0));
+}
+
+__global__ void
+flushManyPutsKernel(void *src_mvh, void *dst_mvh, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const memViewElem src{src_mvh, 0, i * size};
+        const memViewElem dst{dst_mvh, 0, i * size};
+        const nixl_status_t put_status = put(src, dst, size, 0, 0); // no per-op wait
+        assert(put_status == NIXL_IN_PROG);
+        (void)put_status;
+    }
+    const nixl_status_t flush_status = flushAndWait(dst_mvh, 0);
+    assert(flush_status == NIXL_SUCCESS);
+    (void)flush_status;
+}
+
+__global__ void
+flushOneChannelKernel(void *src_mvh, void *dst_mvh) {
+    for (unsigned channel = 0; channel < 2; ++channel) {
+        const memViewElem src{src_mvh, 0, 0};
+        const memViewElem dst{dst_mvh, channel, 0};
+        const nixl_status_t put_status = put(src, dst, size, channel, 0);
+        assert(put_status == NIXL_IN_PROG);
+        (void)put_status;
+    }
+    const nixl_status_t flush_status = flushAndWait(dst_mvh, 1); // channel 1 only
+    assert(flush_status == NIXL_SUCCESS);
+    (void)flush_status;
 }
 
 void
@@ -243,17 +290,16 @@ TEST_P(test, putChannel) {
 }
 
 TEST_P(test, deferredPutFlush) {
-    if (isProxy()) {
-        GTEST_SKIP() << "GPU flush is unsupported in proxy mode";
-    }
-    // Skip before submitting deferred work when the UCX headers lack flush support.
+    if (!isProxy()) {
+        // Skip before submitting deferred work when the UCX headers lack flush support.
 #if __has_include(<ucp/api/device/ucp_device_impl.h>)
-    if constexpr (!impl::ucx::flush_supported<level_t::THREAD>) {
-        GTEST_SKIP() << "UCX device flush API is unavailable";
-    }
+        if constexpr (!impl::ucx::flush_supported<level_t::THREAD>) {
+            GTEST_SKIP() << "UCX device flush API is unavailable";
+        }
 #else
-    GTEST_SKIP() << "UCX direct GPU API is unavailable";
+        GTEST_SKIP() << "UCX direct GPU API is unavailable";
 #endif
+    }
     constexpr size_t bytes = 4 * 1024;
     const std::vector<uint64_t> pattern(bytes / sizeof(test_value), test_value);
     std::vector<memBuffer> src_mbs;
@@ -269,6 +315,252 @@ TEST_P(test, deferredPutFlush) {
     ASSERT_EQ(launch_status, cudaSuccess) << cudaGetErrorString(launch_status);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     EXPECT_EQ(src_mbs[0], dst_mbs[0]);
+}
+
+// The flush tests below run only with the CPU proxy; otherwise they do nothing.
+TEST_P(test, flushNothing) {
+    if (!isProxy()) {
+        return;
+    }
+    std::vector<memBuffer> dst_mbs;
+    dst_mbs.emplace_back(memBuffer{size});
+    void *dst_mvh = prepRemoteMemView(dst_mbs);
+
+    int *result = nullptr;
+    ASSERT_EQ(cudaMallocManaged(&result, sizeof(int)), cudaSuccess);
+    *result = -1;
+    flushNothingKernel<<<1, 1>>>(dst_mvh, result);
+    ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(*result, static_cast<int>(NIXL_SUCCESS));
+    cudaFree(result);
+}
+
+TEST_P(test, flushManyPuts) {
+    if (!isProxy()) {
+        return;
+    }
+    constexpr size_t count = 8;
+    const std::vector<uint64_t> pattern(count, test_value);
+    std::vector<memBuffer> src_mbs;
+    src_mbs.emplace_back(memBuffer{count * size, pattern.data()});
+    std::vector<memBuffer> dst_mbs;
+    dst_mbs.emplace_back(memBuffer{count * size});
+
+    void *src_mvh = prepLocalMemView(src_mbs);
+    void *dst_mvh = prepRemoteMemView(dst_mbs);
+    flushManyPutsKernel<<<1, 1>>>(src_mvh, dst_mvh, count);
+    ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    // Checked at once, with no waitForData: flush has waited for every put.
+    EXPECT_EQ(src_mbs[0], dst_mbs[0]);
+}
+
+TEST_P(test, flushOneChannel) {
+    if (!isProxy()) {
+        return;
+    }
+    std::vector<memBuffer> src_mbs;
+    src_mbs.emplace_back(memBuffer{size, &test_value});
+    std::vector<memBuffer> dst_mbs;
+    dst_mbs.emplace_back(memBuffer{size});
+    dst_mbs.emplace_back(memBuffer{size});
+
+    void *src_mvh = prepLocalMemView(src_mbs);
+    void *dst_mvh = prepRemoteMemView(dst_mbs);
+    flushOneChannelKernel<<<1, 1>>>(src_mvh, dst_mvh);
+    ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(src_mbs[0], dst_mbs[1]); // the flushed channel: already there
+    waitForData(dst_mbs[0], src_mbs[0]); // the other channel is not flushed, so it may lag
+    EXPECT_EQ(src_mbs[0], dst_mbs[0]);
+}
+
+// Flush against fake rings: the test plays the host proxy, so it needs no UCX or IB. This covers
+// what the loopback tests cannot: several groups of rings, partial completion, a latched error and
+// shutdown. All control words live in mapped host memory (unified addressing is assumed).
+namespace {
+    template<typename T>
+    T *
+    hostMapped(size_t count) {
+        void *p = nullptr;
+        EXPECT_EQ(cudaHostAlloc(&p, count * sizeof(T), cudaHostAllocMapped), cudaSuccess);
+        std::memset(p, 0, count * sizeof(T));
+        return static_cast<T *>(p);
+    }
+
+    // What the host proxy does when it retires ops up to `last` on one ring.
+    void
+    retire(nixlProxyCompletionSlot &slot, uint64_t &consumer, uint64_t last, nixl_status_t status) {
+        slot.completion_status = status;
+        if (status < 0) {
+            __atomic_store_n(&slot.failed_idx, last, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&slot.completed_idx, last, __ATOMIC_RELEASE);
+        __atomic_store_n(&consumer, last, __ATOMIC_RELEASE);
+    }
+} // namespace
+
+__global__ void
+flushFakeKernel(void *view, int *result) {
+    xferStatusH flush_status;
+    nixl_status_t status = impl::proxy::flush<level_t::THREAD>(view, 0, &flush_status);
+    while (status == NIXL_IN_PROG) {
+        status = impl::proxy::getXferStatus<level_t::THREAD>(flush_status);
+    }
+    *result = static_cast<int>(status);
+}
+
+class proxyFlushRings : public testing::Test {
+protected:
+    static constexpr uint32_t peers = 9; // three groups of three rings
+
+    void
+    SetUp() override {
+        int count = 0;
+        if ((cudaGetDeviceCount(&count) != cudaSuccess) || (count < 1)) {
+            GTEST_SKIP() << "No CUDA-capable GPU is available";
+        }
+        if (cudaSetDevice(0) != cudaSuccess) {
+            FAIL() << "Failed to set CUDA device 0";
+        }
+        producer_ = hostMapped<uint64_t>(peers);
+        consumer_ = hostMapped<uint64_t>(peers);
+        shutdown_ = hostMapped<uint64_t>(1);
+        slots_ = hostMapped<nixlProxyCompletionSlot>(peers);
+        work_rings_ = hostMapped<nixlProxyWorkRing>(peers);
+        rings_ = hostMapped<nixlProxyRingDesc>(peers);
+        ctx_ = hostMapped<nixlProxyDeviceContextData>(1);
+        result_ = hostMapped<int>(1);
+        for (uint32_t i = 0; i < peers; ++i) {
+            work_rings_[i].producer_idx = &producer_[i];
+            work_rings_[i].consumer_idx = &consumer_[i];
+            rings_[i].work_ring = &work_rings_[i];
+            rings_[i].completion_slot = &slots_[i];
+        }
+        ctx_->rings = rings_;
+        ctx_->max_peers = peers;
+        ctx_->num_channels = 1;
+        ctx_->shutdown_word = shutdown_;
+
+        view_ = reinterpret_cast<nixlProxyDeviceMemView *>(
+            hostMapped<char>(nixlProxyDeviceMemViewBytes(0, peers)));
+        view_->context = ctx_;
+        view_->direct_ptr_count = 0;
+        view_->peer_count = peers;
+        auto *peer_ids = reinterpret_cast<uint32_t *>(view_ + 1);
+        for (uint32_t i = 0; i < peers; ++i) {
+            peer_ids[i] = i;
+        }
+        ASSERT_EQ(cudaStreamCreate(&stream_), cudaSuccess);
+    }
+
+    void
+    TearDown() override {
+        if (stream_ != nullptr) {
+            // Release a kernel that is still waiting before synchronizing.
+            __atomic_store_n(shutdown_,
+                             static_cast<uint64_t>(nixl_proxy_control_state_t::SHUTDOWN),
+                             __ATOMIC_RELEASE);
+            cudaStreamSynchronize(stream_);
+            cudaStreamDestroy(stream_);
+        }
+    }
+
+    void
+    launch() {
+        *result_ = -12345;
+        flushFakeKernel<<<1, 1, 0, stream_>>>(view_, result_);
+        ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+    }
+
+    [[nodiscard]] bool
+    kernelRunning() const {
+        return cudaStreamQuery(stream_) == cudaErrorNotReady;
+    }
+
+    void
+    finish() {
+        ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
+    }
+
+    uint64_t *producer_ = nullptr;
+    uint64_t *consumer_ = nullptr;
+    uint64_t *shutdown_ = nullptr;
+    nixlProxyCompletionSlot *slots_ = nullptr;
+    nixlProxyWorkRing *work_rings_ = nullptr;
+    nixlProxyRingDesc *rings_ = nullptr;
+    nixlProxyDeviceContextData *ctx_ = nullptr;
+    nixlProxyDeviceMemView *view_ = nullptr;
+    int *result_ = nullptr;
+    cudaStream_t stream_ = nullptr;
+};
+
+TEST_F(proxyFlushRings, nothingPostedReturnsAtOnce) {
+    launch();
+    finish();
+    EXPECT_EQ(*result_, static_cast<int>(NIXL_SUCCESS));
+}
+
+TEST_F(proxyFlushRings, noPeersCompletesAtOnce) {
+    view_->peer_count = 0;
+    launch();
+    finish();
+    EXPECT_EQ(*result_, static_cast<int>(NIXL_SUCCESS));
+}
+
+TEST_F(proxyFlushRings, waitsForEveryGroup) {
+    for (uint32_t i = 0; i < peers; ++i) {
+        producer_[i] = 5;
+    }
+    launch();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(kernelRunning());
+    // The first two groups complete, so the flush moves on to the third and still has to wait.
+    for (uint32_t i = 0; i < peers - 1; ++i) {
+        retire(slots_[i], consumer_[i], 5, NIXL_SUCCESS);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(kernelRunning()); // the last ring is still pending
+    retire(slots_[peers - 1], consumer_[peers - 1], 5, NIXL_SUCCESS);
+    finish();
+    EXPECT_EQ(*result_, static_cast<int>(NIXL_SUCCESS));
+}
+
+TEST_F(proxyFlushRings, laterGroupWaitsEvenIfEarlierRingsAreIdle) {
+    // Only a ring of the last group has work. The flush must still reach it, group by group.
+    producer_[7] = 3;
+    launch();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(kernelRunning());
+    retire(slots_[7], consumer_[7], 3, NIXL_SUCCESS);
+    finish();
+    EXPECT_EQ(*result_, static_cast<int>(NIXL_SUCCESS));
+}
+
+TEST_F(proxyFlushRings, reportsLatchedError) {
+    for (uint32_t i = 0; i < peers; ++i) {
+        producer_[i] = 5;
+    }
+    for (uint32_t i = 0; i < peers; ++i) {
+        const bool fails = (i == 6);
+        retire(slots_[i], consumer_[i], fails ? 2 : 5, fails ? NIXL_ERR_BACKEND : NIXL_SUCCESS);
+        // The host advances consumer_idx past failed ops as well.
+        __atomic_store_n(&consumer_[i], uint64_t{5}, __ATOMIC_RELEASE);
+    }
+    launch();
+    finish();
+    EXPECT_EQ(*result_, static_cast<int>(NIXL_ERR_BACKEND));
+}
+
+TEST_F(proxyFlushRings, shutdownEndsTheWait) {
+    producer_[0] = 5;
+    launch();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    __atomic_store_n(
+        shutdown_, static_cast<uint64_t>(nixl_proxy_control_state_t::SHUTDOWN), __ATOMIC_RELEASE);
+    finish();
+    EXPECT_EQ(*result_, static_cast<int>(NIXL_ERR_BACKEND));
 }
 
 INSTANTIATE_TEST_SUITE_P(deviceGpu,
