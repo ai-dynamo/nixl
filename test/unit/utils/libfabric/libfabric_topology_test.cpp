@@ -24,6 +24,8 @@
 
 #include <cmath>
 #include <cassert>
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <thread>
 #include <bitset>
@@ -31,6 +33,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <unistd.h>
 
 // Renders a device list for an error message.
 static std::string
@@ -317,8 +320,11 @@ struct DmabufMappingInfo {
     // carrying both routes the rows below also state which route an accelerator's NICs take.
     std::vector<std::pair<std::string, std::vector<std::string>>> accel_efa_devices;
     // Devices nearest to no accelerator, which the default nics=rdma leaves out. Every
-    // other device on the node is expected in some accelerator's list above.
+    // other device on the node is expected in some accelerator's list above, or below.
     std::vector<std::string> host_only_devices;
+    // Devices kept for host memory that no accelerator selects: the other PCI functions of
+    // NICs whose fastest function an accelerator takes.
+    std::vector<std::string> host_memory_functions;
 };
 
 static const DmabufMappingInfo dmabuf_mapping_topologies[] = {
@@ -383,31 +389,39 @@ static const DmabufMappingInfo dmabuf_mapping_topologies[] = {
 
     // p6e-gb200.36xl carries both routes to GPU memory on one machine: eight EFA devices
     // share a PCIe switch with a GPU, and eight reach GPU memory through the Grace CPU and
-    // meet their nearest GPU at a Package object. Captured on a live instance via
-    // `lstopo-no-graphics --whole-io --of xml`, then sanitized.
+    // meet their nearest GPU at a Package object. Each NIC is a PCI function of each kind,
+    // which the NodeGUIDs tell (synthetic labels in the capture). Captured on a live instance
+    // via `lstopo-no-graphics --whole-io --of xml`, then sanitized.
     {.enable = true,
      .instance_type = "p6e-gb200.36xl",
      .topo_file = "p6e-gb200.36xl-topo.xml",
      .nic_count = 16,
      .nic_line_speed = 400,
      .expect_pcie_mapping = true,
-     .default_mapping_exceptions = {},
+     .default_mapping_exceptions = {"rdmap54s0",
+                                    "rdmap55s0",
+                                    "rdmap76s0",
+                                    "rdmap77s0",
+                                    "rdmap169s0",
+                                    "rdmap170s0",
+                                    "rdmap191s0",
+                                    "rdmap192s0"},
      .expect_grouping_skipped = false,
      // Every GPU takes the two EFA devices under its PCIe switch, which are nearer than the
      // ones it meets at its Package and need the PCIe (BAR1) mapping. The other eight are
-     // nearest to no GPU, and the default nics=rdma leaves them out.
+     // the other functions of the same NICs and serve host memory.
      .accel_efa_devices = {{"0000:29:00.0", {"rdmap39s0", "rdmap40s0"}},
                            {"0000:3f:00.0", {"rdmap61s0", "rdmap62s0"}},
                            {"0000:9c:00.0", {"rdmap154s0", "rdmap155s0"}},
                            {"0000:b2:00.0", {"rdmap176s0", "rdmap177s0"}}},
-     .host_only_devices = {"rdmap54s0",
-                           "rdmap55s0",
-                           "rdmap76s0",
-                           "rdmap77s0",
-                           "rdmap169s0",
-                           "rdmap170s0",
-                           "rdmap191s0",
-                           "rdmap192s0"}},
+     .host_memory_functions = {"rdmap54s0",
+                               "rdmap55s0",
+                               "rdmap76s0",
+                               "rdmap77s0",
+                               "rdmap169s0",
+                               "rdmap170s0",
+                               "rdmap191s0",
+                               "rdmap192s0"}},
 
     // p7-rubin.48xl: each GPU shares a PCIe switch with two EFA devices, which need the PCIe
     // (BAR1) mapping. Two more EFA devices hang off the CPU, nearest to no GPU, and the
@@ -551,6 +565,14 @@ testDmabufMappingTopology(const DmabufMappingInfo &mapping_info);
 static int
 testNicsSetting();
 
+// test the slowest link on the path between topology objects
+static int
+testPathBottleneck();
+
+// test host memory rails on NICs with several PCI functions
+static int
+testPhysicalNics();
+
 int
 main(int argc, char *argv[]) {
     // the nics cases set NIXL_LIBFABRIC_NICS themselves; the rest expect the default
@@ -614,7 +636,17 @@ main(int argc, char *argv[]) {
         return res;
     }
 
-    return testNicsSetting();
+    res = testNicsSetting();
+    if (res != 0) {
+        return res;
+    }
+
+    res = testPathBottleneck();
+    if (res != 0) {
+        return res;
+    }
+
+    return testPhysicalNics();
 }
 
 int
@@ -1954,10 +1986,15 @@ testDmabufMappingTopology(const DmabufMappingInfo &mapping_info) {
             }
         }
 
+        const auto &host_memory = mapping_info.host_memory_functions;
         for (const auto &device : devices) {
-            if (selectable.find(device) == selectable.end()) {
+            const bool expected =
+                std::find(host_memory.begin(), host_memory.end(), device) == host_memory.end();
+            if ((selectable.find(device) != selectable.end()) != expected) {
                 NIXL_ERROR << "EFA device " << device << " on " << mapping_info.instance_type
-                           << " is reachable by no accelerator";
+                           << (expected ? " is reachable by no accelerator" :
+                                          " was expected to serve host memory only, but an "
+                                          "accelerator selects it");
                 rc = 8;
             }
         }
@@ -2002,113 +2039,172 @@ testDmabufMappingTopologies() {
     return 0;
 }
 
+// Writes a copy of a topology capture without its NodeGUIDs, on which every EFA device is a
+// NIC of its own. Returns the path of the copy, or an empty string on failure.
+static std::string
+writeWithoutNodeGuids(const char *topo_file) {
+    std::ifstream in(topo_file);
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              ("nixl-" + std::to_string(getpid()) + "-no-node-guid-" + topo_file))
+                                 .string();
+    std::ofstream out(path);
+    std::string line;
+    while (in.is_open() && std::getline(in, line)) {
+        if (line.find("name=\"NodeGUID\"") == std::string::npos) {
+            out << line << '\n';
+        }
+    }
+    out.close();
+    return in.is_open() && in.eof() && out ? path : std::string();
+}
+
 int
 testNicsSetting() {
     NIXL_INFO << "=== Testing the nics setting on captured topologies ===";
 
-    // On the p6e-gb200 capture each GPU's two local devices are RDMA devices, and the other
-    // eight are converged devices. Every device on the p5en capture is an RDMA device, and c5n
-    // carries no GPU.
-    const std::vector<std::string> gb200_rdma = {"rdmap39s0",
-                                                 "rdmap40s0",
-                                                 "rdmap61s0",
-                                                 "rdmap62s0",
-                                                 "rdmap154s0",
-                                                 "rdmap155s0",
-                                                 "rdmap176s0",
-                                                 "rdmap177s0"};
-    const std::vector<std::string> gb200_converged = {"rdmap54s0",
-                                                      "rdmap55s0",
-                                                      "rdmap76s0",
-                                                      "rdmap77s0",
-                                                      "rdmap169s0",
-                                                      "rdmap170s0",
-                                                      "rdmap191s0",
-                                                      "rdmap192s0"};
+    // On the p6e-gb200 capture each GPU takes the functions of two NICs under its PCIe
+    // switch, and the other function of each of these NICs serves host memory, so every
+    // device is an RDMA device. Without the NodeGUIDs every function is a NIC of its own and
+    // the other eight are converged devices. Every device on the p5en capture is an RDMA
+    // device, and c5n carries no GPU.
+    const std::vector<std::string> gb200_switch_side = {"rdmap39s0",
+                                                        "rdmap40s0",
+                                                        "rdmap61s0",
+                                                        "rdmap62s0",
+                                                        "rdmap154s0",
+                                                        "rdmap155s0",
+                                                        "rdmap176s0",
+                                                        "rdmap177s0"};
+    const std::vector<std::string> gb200_cpu_side = {"rdmap54s0",
+                                                     "rdmap55s0",
+                                                     "rdmap76s0",
+                                                     "rdmap77s0",
+                                                     "rdmap169s0",
+                                                     "rdmap170s0",
+                                                     "rdmap191s0",
+                                                     "rdmap192s0"};
+    const std::vector<std::pair<std::string, std::vector<std::string>>> gb200_switch_side_accel = {
+        {"0000:29:00.0", {"rdmap39s0", "rdmap40s0"}},
+        {"0000:3f:00.0", {"rdmap61s0", "rdmap62s0"}},
+        {"0000:9c:00.0", {"rdmap154s0", "rdmap155s0"}},
+        {"0000:b2:00.0", {"rdmap176s0", "rdmap177s0"}}};
+    const std::string gb200 = "p6e-gb200.36xl-topo.xml";
+    const std::string gb200_no_guid = writeWithoutNodeGuids(gb200.c_str());
+    if (gb200_no_guid.empty()) {
+        NIXL_ERROR << "Failed to write a copy of " << gb200 << " without NodeGUIDs";
+        return 1;
+    }
 
     struct NicsCase {
         const char *instance_type;
-        const char *topo_file;
+        std::string topo_file;
         size_t nic_count; // feeds the fi_getinfo mock
         size_t nic_line_speed; // feeds the fi_getinfo mock
         const char *param; // "nics" custom parameter, or nullptr
         const char *env; // NIXL_LIBFABRIC_NICS, or nullptr
         std::vector<std::string> expected_devices; // empty: every device
-        bool expect_pcie_mapping;
+        bool expect_pcie_mapping; // expectation for every device not named below
+        std::vector<std::string> default_mapping_exceptions;
         std::vector<std::pair<std::string, std::vector<std::string>>> accel_efa_devices;
     };
 
     const NicsCase cases[] = {
-        // the default keeps the RDMA devices
+        // the default keeps the RDMA devices, and a NIC with a function an accelerator takes
+        // is an RDMA device with all its functions
         {"p6e-gb200.36xl",
-         "p6e-gb200.36xl-topo.xml",
+         gb200,
          16,
          400,
          nullptr,
          nullptr,
-         gb200_rdma,
+         {},
          true,
-         {}},
+         gb200_cpu_side,
+         gb200_switch_side_accel},
         {"p6e-gb200.36xl",
-         "p6e-gb200.36xl-topo.xml",
+         gb200,
          16,
          400,
          "rdma",
          nullptr,
-         gb200_rdma,
+         {},
          true,
-         {{"0000:29:00.0", {"rdmap39s0", "rdmap40s0"}},
-          {"0000:3f:00.0", {"rdmap61s0", "rdmap62s0"}},
-          {"0000:9c:00.0", {"rdmap154s0", "rdmap155s0"}},
-          {"0000:b2:00.0", {"rdmap176s0", "rdmap177s0"}}}},
+         gb200_cpu_side,
+         gb200_switch_side_accel},
+        // no converged device: every device stays
         {"p6e-gb200.36xl",
-         "p6e-gb200.36xl-topo.xml",
+         gb200,
          16,
          400,
          "converged",
          nullptr,
-         gb200_converged,
+         {},
+         true,
+         gb200_cpu_side,
+         gb200_switch_side_accel},
+        // without NodeGUIDs the functions no GPU takes are converged devices
+        {"p6e-gb200.36xl",
+         gb200_no_guid,
+         16,
+         400,
+         nullptr,
+         nullptr,
+         gb200_switch_side,
+         true,
+         {},
+         gb200_switch_side_accel},
+        {"p6e-gb200.36xl",
+         gb200_no_guid,
+         16,
+         400,
+         "converged",
+         nullptr,
+         gb200_cpu_side,
          false,
+         {},
          {{"0000:29:00.0", {"rdmap54s0", "rdmap55s0"}},
           {"0000:3f:00.0", {"rdmap76s0", "rdmap77s0"}},
           {"0000:9c:00.0", {"rdmap169s0", "rdmap170s0"}},
           {"0000:b2:00.0", {"rdmap191s0", "rdmap192s0"}}}},
         // the environment variable overrides the custom parameter, and case does not matter
         {"p6e-gb200.36xl",
-         "p6e-gb200.36xl-topo.xml",
+         gb200_no_guid,
          16,
          400,
          "rdma",
          "Converged",
-         gb200_converged,
+         gb200_cpu_side,
          false,
+         {},
          {}},
         // an empty environment variable still overrides the parameter, and falls back to rdma
         {"p6e-gb200.36xl",
-         "p6e-gb200.36xl-topo.xml",
+         gb200_no_guid,
          16,
          400,
          "converged",
          "",
-         gb200_rdma,
+         gb200_switch_side,
          true,
-         {}},
-        {"p5en.48xl", "p5en.48xl-topo.xml", 16, 200, "rdma", nullptr, {}, true, {}},
+         {},
+         gb200_switch_side_accel},
+        {"p5en.48xl", "p5en.48xl-topo.xml", 16, 200, "rdma", nullptr, {}, true, {}, {}},
         // no converged device, or an unknown value, which falls back to rdma: every device stays
-        {"p5en.48xl", "p5en.48xl-topo.xml", 16, 200, "converged", nullptr, {}, true, {}},
-        {"p5en.48xl", "p5en.48xl-topo.xml", 16, 200, "both", nullptr, {}, true, {}},
+        {"p5en.48xl", "p5en.48xl-topo.xml", 16, 200, "converged", nullptr, {}, true, {}, {}},
+        {"p5en.48xl", "p5en.48xl-topo.xml", 16, 200, "both", nullptr, {}, true, {}, {}},
         // no GPU to tell the two kinds apart: every device stays
-        {"c5n.18xl", "c5n.18xl-topo.xml", 1, 0, "converged", nullptr, {}, false, {}},
+        {"c5n.18xl", "c5n.18xl-topo.xml", 1, 0, "converged", nullptr, {}, false, {}, {}},
     };
 
     int rc = 0;
     for (const auto &test_case : cases) {
         const char *value = test_case.env ? test_case.env : test_case.param;
-        const std::string label =
-            std::string(test_case.instance_type) + " nics=" + (value ? value : "(default)");
+        const std::string label = std::string(test_case.instance_type) +
+            (test_case.topo_file == gb200_no_guid ? " without NodeGUIDs" : "") +
+            " nics=" + (value ? value : "(default)");
         TopologyInfo dummy = {.enable = true,
                               .instance_type = test_case.instance_type,
-                              .topo_file = test_case.topo_file,
+                              .topo_file = test_case.topo_file.c_str(),
                               .numa_node_count = 0,
                               .nic_count = test_case.nic_count,
                               .nic_line_speed = test_case.nic_line_speed,
@@ -2120,7 +2216,7 @@ testNicsSetting() {
                               .rail_partition = {}};
         curr_topology = &dummy;
         setTesting();
-        setenv("HWLOC_XMLFILE", test_case.topo_file, 1);
+        setenv("HWLOC_XMLFILE", test_case.topo_file.c_str(), 1);
         if (test_case.env) {
             setenv("NIXL_LIBFABRIC_NICS", test_case.env, 1);
         }
@@ -2159,7 +2255,12 @@ testNicsSetting() {
             rc = 2;
         }
         for (const auto &device : devices) {
-            if (topology.nicSharesPcieSwitchWithAccel(device) != test_case.expect_pcie_mapping) {
+            const auto &exceptions = test_case.default_mapping_exceptions;
+            const bool expected_mapping =
+                std::find(exceptions.begin(), exceptions.end(), device) == exceptions.end() ?
+                test_case.expect_pcie_mapping :
+                false;
+            if (topology.nicSharesPcieSwitchWithAccel(device) != expected_mapping) {
                 NIXL_ERROR << "Wrong dmabuf mapping decision for EFA device " << device << " on "
                            << label;
                 rc = 3;
@@ -2180,6 +2281,183 @@ testNicsSetting() {
         if (rc == 0) {
             NIXL_INFO << "   SUCCESS: " << label << " keeps " << devices.size() << " EFA device(s)";
         }
+    }
+    std::filesystem::remove(gb200_no_guid);
+    return rc;
+}
+
+int
+testPathBottleneck() {
+    NIXL_INFO << "=== Testing the slowest link on the path between topology objects ===";
+
+    // One socket laid out as on p6e-gb200: a PCIe switch on a narrow uplink holds a GPU and a
+    // NIC function, a wide root port holds the other function of that NIC on a narrower link,
+    // and a root port with unknown link speeds holds a third function.
+    auto pci_link = [](float speed) {
+        union hwloc_obj_attr_u attr = {};
+        attr.bridge.upstream_type = HWLOC_OBJ_BRIDGE_PCI;
+        attr.bridge.upstream.pci.linkspeed = speed;
+        return attr;
+    };
+    union hwloc_obj_attr_u host_attr = {};
+    host_attr.bridge.upstream_type = HWLOC_OBJ_BRIDGE_HOST;
+    union hwloc_obj_attr_u x1 = pci_link(1.97f), x8 = pci_link(31.5f), x16 = pci_link(63.0f),
+                           unknown = pci_link(0.0f);
+    union hwloc_obj_attr_u x16_device = {}, x8_device = {}, unknown_device = {};
+    x16_device.pcidev.linkspeed = 63.0f;
+    x8_device.pcidev.linkspeed = 31.5f;
+
+    hwloc_obj package = {}, numa = {};
+    package.type = HWLOC_OBJ_PACKAGE;
+    numa.type = HWLOC_OBJ_NUMANODE;
+    numa.parent = &package;
+    auto link =
+        [](hwloc_obj &obj, hwloc_obj &parent, hwloc_obj_type_t type, union hwloc_obj_attr_u &attr) {
+            obj.type = type;
+            obj.attr = &attr;
+            obj.parent = &parent;
+        };
+    hwloc_obj host_a = {}, root_a = {}, upstream = {}, down_gpu = {}, down_nic = {};
+    hwloc_obj host_b = {}, root_b = {}, down_cpu = {}, host_c = {}, root_c = {};
+    hwloc_obj gpu = {}, switch_nic = {}, cpu_nic = {}, unknown_nic = {};
+    link(host_a, package, HWLOC_OBJ_BRIDGE, host_attr);
+    link(root_a, host_a, HWLOC_OBJ_BRIDGE, x1);
+    link(upstream, root_a, HWLOC_OBJ_BRIDGE, x1);
+    link(down_gpu, upstream, HWLOC_OBJ_BRIDGE, x16);
+    link(down_nic, upstream, HWLOC_OBJ_BRIDGE, x16);
+    link(gpu, down_gpu, HWLOC_OBJ_PCI_DEVICE, x16_device);
+    link(switch_nic, down_nic, HWLOC_OBJ_PCI_DEVICE, x16_device);
+    link(host_b, package, HWLOC_OBJ_BRIDGE, host_attr);
+    link(root_b, host_b, HWLOC_OBJ_BRIDGE, x16);
+    link(down_cpu, root_b, HWLOC_OBJ_BRIDGE, x8);
+    link(cpu_nic, down_cpu, HWLOC_OBJ_PCI_DEVICE, x8_device);
+    link(host_c, package, HWLOC_OBJ_BRIDGE, host_attr);
+    link(root_c, host_c, HWLOC_OBJ_BRIDGE, unknown);
+    link(unknown_nic, root_c, HWLOC_OBJ_PCI_DEVICE, unknown_device);
+
+    struct BottleneckCase {
+        const char *name;
+        hwloc_obj_t from;
+        hwloc_obj_t to;
+        float expected;
+    };
+
+    const BottleneckCase cases[] = {
+        {"GPU to the function under its switch", &gpu, &switch_nic, 63.0f},
+        {"GPU to the CPU-side function", &gpu, &cpu_nic, 1.97f},
+        {"NUMA node to the function under the switch", &numa, &switch_nic, 1.97f},
+        {"NUMA node to the CPU-side function", &numa, &cpu_nic, 31.5f},
+        {"NUMA node to a function with unknown link speeds", &numa, &unknown_nic, 0.0f},
+        {"an object to itself", &gpu, &gpu, 0.0f},
+        {"no object", &gpu, nullptr, 0.0f},
+    };
+
+    int rc = 0;
+    for (const auto &test_case : cases) {
+        for (const bool reversed : {false, true}) {
+            const float speed = reversed ?
+                nixlLibfabricTopology::pathBottleneck(test_case.to, test_case.from) :
+                nixlLibfabricTopology::pathBottleneck(test_case.from, test_case.to);
+            if (speed != test_case.expected) {
+                NIXL_ERROR << "Path bottleneck wrong for '" << test_case.name << "'"
+                           << (reversed ? " (reversed)" : "") << ": expected " << test_case.expected
+                           << ", got " << speed;
+                rc = 1;
+            }
+        }
+    }
+
+    if (rc == 0) {
+        NIXL_INFO << "   SUCCESS: path bottleneck correct for every case";
+    }
+    return rc;
+}
+
+int
+testPhysicalNics() {
+    NIXL_INFO << "=== Testing NICs with several PCI functions on p6e-gb200 ===";
+
+    // On the p6e-gb200 capture each NIC has a function under a GPU's PCIe switch, whose uplink
+    // is narrow, and a function behind a wide CPU-side uplink, both as near to the NUMA node.
+    // Host memory takes the CPU-side function of each NIC, so the NUMA-aware DRAM_SEG policy
+    // selects these four on each node.
+    const std::vector<std::vector<std::string>> numa_devices = {
+        {"rdmap54s0", "rdmap55s0", "rdmap76s0", "rdmap77s0"},
+        {"rdmap169s0", "rdmap170s0", "rdmap191s0", "rdmap192s0"}};
+    TopologyInfo info = {.enable = true,
+                         .instance_type = "p6e-gb200.36xl",
+                         .topo_file = "p6e-gb200.36xl-topo.xml",
+                         .numa_node_count = numa_devices.size(),
+                         .nic_count = 16,
+                         .nic_line_speed = 400,
+                         .nic_upstream_link_speed = 0,
+                         .switch_count = 0,
+                         .numa_capacity = 0,
+                         .numa_rail_count = 0,
+                         .test_scenarios = {},
+                         .rail_partition = {}};
+    curr_topology = &info;
+    setTesting();
+    setenv("HWLOC_XMLFILE", info.topo_file, 1);
+
+    struct TestEnvGuard {
+        ~TestEnvGuard() {
+            clearTesting();
+            unsetenv("HWLOC_XMLFILE");
+            curr_topology = nullptr;
+        }
+    } env_guard;
+
+    nixlLibfabricRailManager rail_manager(0);
+    if (rail_manager.init(nixl_b_params_t()) != NIXL_SUCCESS) {
+        NIXL_ERROR << "Failed to initialize rail manager on " << info.instance_type;
+        return 1;
+    }
+    const nixlLibfabricTopology *topology = rail_manager.getTopology();
+    const std::vector<std::string> &devices = topology->getAllDevices();
+
+    int rc = 0;
+    for (const auto &device : devices) {
+        bool expected = false;
+        for (const auto &node_devices : numa_devices) {
+            expected = expected ||
+                std::find(node_devices.begin(), node_devices.end(), device) != node_devices.end();
+        }
+        if (topology->isNumaNearestDevice(device) != expected) {
+            NIXL_ERROR << "EFA device " << device << " on " << info.instance_type
+                       << (expected ? " was expected to" : " was not expected to")
+                       << " carry NUMA-aware DRAM_SEG rails";
+            rc = 2;
+        }
+    }
+
+    for (size_t node = 0; node < numa_devices.size(); ++node) {
+        // the get_mempolicy mock takes the address modulo the node count as the buffer's node
+        void *buffer = reinterpret_cast<void *>(numa_devices.size() + node);
+        std::vector<size_t> rails;
+        if (!rail_manager.getDramRailSelectionPolicy()->selectRails(buffer, rails)) {
+            NIXL_ERROR << "Failed to select DRAM_SEG rails for NUMA node " << node;
+            rc = 3;
+            continue;
+        }
+        std::vector<std::string> selected;
+        for (size_t rail : rails) {
+            selected.push_back(devices[rail]);
+        }
+        std::vector<std::string> expected = numa_devices[node];
+        std::sort(selected.begin(), selected.end());
+        std::sort(expected.begin(), expected.end());
+        if (selected != expected) {
+            NIXL_ERROR << "Wrong DRAM_SEG rails for NUMA node " << node << " on "
+                       << info.instance_type << ": expected [" << joinDevices(expected)
+                       << "], got [" << joinDevices(selected) << "]";
+            rc = 4;
+        }
+    }
+
+    if (rc == 0) {
+        NIXL_INFO << "   SUCCESS: host memory on " << info.instance_type
+                  << " takes the CPU-side function of each NIC";
     }
     return rc;
 }
