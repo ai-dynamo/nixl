@@ -871,6 +871,29 @@ nixlLibfabricRail::setXferErrorCallback(
     xferErrorCallback = callback;
 }
 
+void
+nixlLibfabricRail::setRetryProgressCallback(std::function<nixl_status_t()> callback) {
+    retryProgressCallback = std::move(callback);
+}
+
+nixl_status_t
+nixlLibfabricRail::progressForRetry(int attempt) {
+    // Every retry progresses this rail: cheap, and usually what frees the EAGAIN. Every Nth retry
+    // also progresses the other active rails, for an EAGAIN that waits on another rail. Sweeping
+    // them on every retry makes concurrent post threads contend on every rail's lock.
+    if (retryProgressCallback && attempt % NIXL_LIBFABRIC_RETRY_ALL_RAILS_INTERVAL == 0) {
+        // Only to move the other rails: an error there belongs to another transfer, whose
+        // request's callback has already taken it, so it must not fail this post.
+        const nixl_status_t others_status = retryProgressCallback();
+        if (others_status != NIXL_SUCCESS && others_status != NIXL_IN_PROG) {
+            NIXL_DEBUG << "Progressing the other rails during a retry on rail " << rail_id
+                       << " returned " << others_status << "; not this post's error";
+        }
+    }
+    // As before the other rails were progressed: only this rail's error fails the post
+    return progressCompletionQueue();
+}
+
 // Per-rail completion processing - handles one rail's CQ with configurable blocking behavior
 nixl_status_t
 nixlLibfabricRail::progressCompletionQueue() {
@@ -958,7 +981,8 @@ nixlLibfabricRail::progressCompletionQueue() {
         }
     }
 
-    return (ret > 0) ? NIXL_SUCCESS : NIXL_IN_PROG;
+    // A deferred post counts as work, so the PT retries it without its idle sleep
+    return (ret > 0 || deferred_post_) ? NIXL_SUCCESS : NIXL_IN_PROG;
 }
 
 void
@@ -1392,7 +1416,14 @@ nixlLibfabricRail::drainPostQueue() {
     // drain the queue up to configured limit,
     // to ensure requests from other rails do not wait too much time
     size_t post_req_count = 0;
-    while (post_req_count < POST_MAX_BATCH_SIZE && post_ring_.pop(pr)) {
+    while (post_req_count < POST_MAX_BATCH_SIZE) {
+        // A post deferred on EAGAIN goes first, so posts keep their order
+        if (deferred_post_) {
+            pr = *deferred_post_;
+            deferred_post_.reset();
+        } else if (!post_ring_.pop(pr)) {
+            break;
+        }
         ++post_req_count;
         int ret = -FI_EAGAIN;
 
@@ -1450,7 +1481,7 @@ nixlLibfabricRail::drainPostQueue() {
         }
 #endif
 
-        while (ret == -FI_EAGAIN) {
+        {
             if (pr.type == nixlLibfabricPostRequest::WRITE) {
                 struct iovec iov{};
                 iov.iov_base = pr.local_addr;
@@ -1497,10 +1528,15 @@ nixlLibfabricRail::drainPostQueue() {
                 const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
                 ret = fi_readmsg(endpoint, &msg, pr.fi_flags);
             }
+        }
 
-            if (ret == -FI_EAGAIN) {
-                pollForCompletions();
-            }
+        if (ret == -FI_EAGAIN) {
+            // Do not retry in place: what clears the EAGAIN may need another rail to be progressed
+            // first (see deferred_post_). Keep the post, reap this rail's completions, and return
+            // so the PT moves on; the next pass over this rail retries it first.
+            deferred_post_ = pr;
+            pollForCompletions();
+            break;
         }
 
         if (ret != 0) {
@@ -1599,11 +1635,12 @@ nixlLibfabricRail::postWrite(const void *local_buffer,
                            << ", retrying (attempt " << attempt << ")";
             }
 
-            // Progress completion queue to drain pending completions before retry
+            // Progress before retrying; periodically all rails, since the EAGAIN may wait on
+            // another rail (see progressForRetry()).
             if (!progress_thread_enabled_) {
-                nixl_status_t progress_status = progressCompletionQueue();
+                nixl_status_t progress_status = progressForRetry(attempt);
                 if (progress_status != NIXL_SUCCESS && progress_status != NIXL_IN_PROG) {
-                    NIXL_ERROR << "progressCompletionQueue failed on rail " << rail_id
+                    NIXL_ERROR << "Progress failed on rail " << rail_id
                                << " during fi_writemsg retry";
                     return progress_status;
                 }
@@ -1674,7 +1711,8 @@ nixlLibfabricRail::postWriteBatch(const nixlLibfabricPostRequest *writes,
             return NIXL_ERR_BACKEND;
         }
 
-        // SQ full - progress the CQ to free slots, then retry the same write
+        // SQ full - progress before retrying the same write; periodically all rails, since the
+        // EAGAIN may wait on another rail (see progressForRetry()).
         attempt++;
         if (attempt % NIXL_LIBFABRIC_LOG_INTERVAL_ATTEMPTS == 0) {
             NIXL_DEBUG << "fi_writemsg still retrying EAGAIN on rail " << rail_id << " after "
@@ -1682,10 +1720,10 @@ nixlLibfabricRail::postWriteBatch(const nixlLibfabricPostRequest *writes,
         }
         if (!progress_thread_enabled_) {
             ep_lock.unlock();
-            const nixl_status_t progress_status = progressCompletionQueue();
+            const nixl_status_t progress_status = progressForRetry(attempt);
             ep_lock.lock();
             if (progress_status != NIXL_SUCCESS && progress_status != NIXL_IN_PROG) {
-                NIXL_ERROR << "progressCompletionQueue failed on rail " << rail_id
+                NIXL_ERROR << "Progress failed on rail " << rail_id
                            << " during batched fi_writemsg retry";
                 return progress_status;
             }
@@ -1754,12 +1792,12 @@ nixlLibfabricRail::postRead(void *local_buffer,
                            << ", retrying (attempt " << attempt << ")";
             }
 
-            // Progress completion queue to drain pending completions before retry
+            // Progress before retrying; periodically all rails, since the EAGAIN may wait on
+            // another rail (see progressForRetry()).
             if (!progress_thread_enabled_) {
-                nixl_status_t progress_status = progressCompletionQueue();
+                nixl_status_t progress_status = progressForRetry(attempt);
                 if (progress_status != NIXL_SUCCESS && progress_status != NIXL_IN_PROG) {
-                    NIXL_ERROR << "progressCompletionQueue failed on rail " << rail_id
-                               << " during fi_read retry";
+                    NIXL_ERROR << "Progress failed on rail " << rail_id << " during fi_read retry";
                     return progress_status;
                 }
                 if (progress_status == NIXL_SUCCESS) {

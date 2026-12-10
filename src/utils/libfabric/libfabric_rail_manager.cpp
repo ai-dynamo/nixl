@@ -377,6 +377,13 @@ nixlLibfabricRailManager::createRails(const std::vector<std::string> &efa_device
         for (size_t i = 0; i < num_rails_; ++i) {
             rails_.emplace_back(std::make_unique<nixlLibfabricRail>(
                 efa_devices[i], provider_name, static_cast<uint16_t>(i), runtime_));
+            // Direct posts (no progress thread) retry EAGAIN on the caller's thread; progress the
+            // other active rails meanwhile, since clearing the EAGAIN can need another rail's
+            // progress. The posting rail progresses itself (see progressForRetry()). Same CUDA
+            // handling as the other caller-thread progress paths (checkXfer etc.).
+            rails_.back()->setRetryProgressCallback([this, rail_id = i]() {
+                return progressActiveRails(ProgressCudaDevice::SetAndRestore, rail_id);
+            });
 
             // Initialize EFA device mapping
             efa_device_to_rail_map[efa_devices[i]] = i;
@@ -1211,7 +1218,7 @@ nixlLibfabricRailManager::postControlMessage(
 }
 
 nixl_status_t
-nixlLibfabricRailManager::progressActiveRails(ProgressCudaDevice cuda_device) {
+nixlLibfabricRailManager::progressActiveRails(ProgressCudaDevice cuda_device, size_t skip_rail) {
     // Reused by every call on this thread, so progress stops allocating once the list has grown
     // to the rail count. One per thread, because the progress thread and application threads
     // can progress at the same time. Reuse is safe only because nothing a rail's progress runs
@@ -1223,9 +1230,11 @@ nixlLibfabricRailManager::progressActiveRails(ProgressCudaDevice cuda_device) {
     {
         std::lock_guard<std::mutex> lock(active_rails_mutex_);
         // Always progress rail 0 for notifications (SEND/RECV), once
-        rails_to_process.push_back(0);
+        if (skip_rail != 0) {
+            rails_to_process.push_back(0);
+        }
         for (const auto &[rail_id, refcount] : active_rails_) {
-            if (rail_id != 0) {
+            if (rail_id != 0 && rail_id != skip_rail) {
                 rails_to_process.push_back(rail_id);
             }
         }
