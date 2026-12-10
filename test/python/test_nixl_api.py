@@ -267,6 +267,16 @@ def test_remove_remote_agent_status(two_agents):
         agent1.remove_remote_agent(agent1.name)
 
 
+def test_notification_backend_suggests_advertised_name(one_agent, backend_name):
+    with pytest.raises(KeyError, match="Did you mean"):
+        one_agent.get_new_notifs(backends=[f" {backend_name.lower()} "])
+
+
+def test_backend_handles_deduplicate_repeated_name(one_agent, backend_name):
+    handle = one_agent.backends[backend_name]
+    assert one_agent._backend_handles([backend_name, backend_name]) == [handle]
+
+
 @pytest.mark.timeout(5, func_only=True)
 def test_empty_notif_tag(two_connected_agents):
     agent1, agent2 = two_connected_agents

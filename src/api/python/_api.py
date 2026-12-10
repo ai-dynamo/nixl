@@ -18,7 +18,7 @@ from __future__ import annotations
 import pickle
 import sys
 from enum import Enum
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING, Iterable, Optional, Union
 
 import numpy as np
 
@@ -44,6 +44,25 @@ def _is_torch_tensor(obj: object) -> bool:
 
 
 DEFAULT_COMM_PORT = nixlBind.DEFAULT_COMM_PORT
+
+
+def _spelling_hint(name: str, known: Iterable[str]) -> str:
+    """Suggest the known names that differ from name only in case or padding.
+
+    Backend names stay exact; this only makes a near miss easier to spot.
+    """
+    folded = name.strip().upper()
+    matches = sorted({k for k in known if k != name and k.upper() == folded})
+    if not matches:
+        return ""
+    return " Did you mean " + " or ".join(f"'{m}'" for m in matches) + "?"
+
+
+class _UnknownBackendError(KeyError):
+    """KeyError for a backend name that was not created, with a readable message."""
+
+    def __str__(self) -> str:
+        return str(self.args[0])
 
 
 class nixl_prepped_dlist_handle:
@@ -274,8 +293,9 @@ class nixl_agent:
         for bknd in nixl_conf.backends:
             if bknd not in self.plugin_list:
                 logger.warning(
-                    "Skipping backend registration %s due to the missing plugin.",
+                    "Skipping backend registration %s due to the missing plugin.%s",
                     bknd,
+                    _spelling_hint(bknd, self.plugin_list),
                 )
             else:
                 # TODO: improve population of init from nixl_conf
@@ -351,7 +371,9 @@ class nixl_agent:
             self._load_plugin_params(backend)
         if backend not in self.plugin_mem_types:
             logger.warning(
-                "Plugin %s is not available to get its supported mem types.", backend
+                "Plugin %s is not available to get its supported mem types.%s",
+                backend,
+                _spelling_hint(backend, self.plugin_list),
             )
             return []
         return self.plugin_mem_types[backend]
@@ -369,7 +391,11 @@ class nixl_agent:
         if backend not in self.plugin_b_options:
             self._load_plugin_params(backend)
         if backend not in self.plugin_b_options:
-            logger.warning("Plugin %s is not available to get its parameters.", backend)
+            logger.warning(
+                "Plugin %s is not available to get its parameters.%s",
+                backend,
+                _spelling_hint(backend, self.plugin_list),
+            )
             return {}
         return self.plugin_b_options[backend]
 
@@ -389,7 +415,9 @@ class nixl_agent:
             return self.backend_mems[backend]
         else:
             logger.warning(
-                "Backend %s not instantiated to get its supported mem types.", backend
+                "Backend %s not instantiated to get its supported mem types.%s",
+                backend,
+                _spelling_hint(backend, self.backends),
             )
             return []
 
@@ -409,7 +437,9 @@ class nixl_agent:
             return self.backend_options[backend]
         else:
             logger.warning(
-                "Backend %s not instantiated to get its parameters.", backend
+                "Backend %s not instantiated to get its parameters.%s",
+                backend,
+                _spelling_hint(backend, self.backends),
             )
             return {}
 
@@ -429,10 +459,26 @@ class nixl_agent:
         """
         if backend not in self.backends:
             logger.warning(
-                "Backend %s not instantiated to get its capabilities.", backend
+                "Backend %s not instantiated to get its capabilities.%s",
+                backend,
+                _spelling_hint(backend, self.backends),
             )
             return []
         return self.agent.getBackendCapabilities(self.backends[backend])
+
+    def _backend_handle(self, backend: str) -> nixl_backend_handle:
+        """The handle of a created backend; the error suggests a near-miss name."""
+        try:
+            return self.backends[backend]
+        except KeyError:
+            raise _UnknownBackendError(
+                f"Backend '{backend}' not found. Available backends: "
+                f"{list(self.backends)}.{_spelling_hint(backend, self.backends)}"
+            ) from None
+
+    def _backend_handles(self, backends: list[str]) -> list[nixl_backend_handle]:
+        """Each named backend's handle once, in first-occurrence order."""
+        return list(dict.fromkeys(self._backend_handle(name) for name in backends))
 
     def create_backend(self, backend: str, initParams: dict[str, str] = {}):
         """Initialize a backend with the specified initialization parameters, described above.
@@ -441,7 +487,14 @@ class nixl_agent:
             backend: Name of the backend.
             initParams: Dictionary of initialization parameters.
         """
-        self.backends[backend] = self.agent.createBackend(backend, initParams)
+        try:
+            handle = self.agent.createBackend(backend, initParams)
+        except nixlBind.nixlNotFoundError:
+            hint = _spelling_hint(backend, self.agent.getAvailPlugins())
+            if hint:
+                logger.warning("Backend plugin %s not found.%s", backend, hint)
+            raise
+        self.backends[backend] = handle
 
         (backend_options, mem_types) = self.agent.getBackendParams(
             self.backends[backend]
@@ -462,16 +515,15 @@ class nixl_agent:
             reg_list: List of either memory regions, tensors, or nixlRegDList to register.
             mem_type: Optional memory type, necessary if specifying a list of memory regions.
             backends: Optional list of backend names for registration, otherwise NIXL will try to
-                register with all backends that support this memory type.
+                register with all backends that support this memory type. Each backend is used
+                once, in first-occurrence order.
 
         Returns:
             nixlRegDList for the registered memory, can be used with deregister_memory.
         """
         reg_descs = self.get_reg_descs(reg_list, mem_type)
 
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
         self.agent.registerMem(reg_descs, handle_list)
 
         return reg_descs
@@ -486,9 +538,7 @@ class nixl_agent:
             backends: Optional list of backend names for deregistration, otherwise NIXL will deregister
                 with all the backends that have these memory regions registered.
         """
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
         self.agent.deregisterMem(dereg_list, handle_list)
 
     def query_memory(
@@ -509,7 +559,8 @@ class nixl_agent:
         # Get the backend handle
         if backend not in self.backends:
             raise ValueError(
-                f"Backend '{backend}' not found. Available backends: {list(self.backends.keys())}"
+                f"Backend '{backend}' not found. Available backends: "
+                f"{list(self.backends)}.{_spelling_hint(backend, self.backends)}"
             )
 
         return self.agent.queryMem(reg_descs, self.backends[backend])
@@ -527,9 +578,7 @@ class nixl_agent:
             backends: Optional list of backend names to limit the connections to specific backends
             remote_agent: Name of the remote agent.
         """
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
 
         self.agent.makeConnection(remote_agent, handle_list)
 
@@ -576,9 +625,7 @@ class nixl_agent:
         if is_local:
             agent_name = nixlBind.NIXL_INIT_AGENT
 
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
 
         if is_strided:
             if mem_type is None:
@@ -640,9 +687,7 @@ class nixl_agent:
                 The handle can be released by calling release_xfer_handle from agent, or release() method on itself.
         """
         op = self.nixl_ops[operation]
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
 
         handle = self.agent.makeXferReq(
             op,
@@ -686,9 +731,7 @@ class nixl_agent:
                 The handle can be released by calling release_xfer_handle from agent, or release() method on itself.
         """
         op = self.nixl_ops[operation]
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
 
         handle = self.agent.createXferReq(
             op, local_descs, remote_descs, remote_agent, notif_msg, handle_list
@@ -861,9 +904,7 @@ class nixl_agent:
         *,
         backends: Optional[list[str]] = None,
     ) -> int:
-        handle_list = []
-        for backend_string in backends or []:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends or [])
         return self.agent.prepMemView(dlist, handle_list)
 
     """
@@ -885,9 +926,7 @@ class nixl_agent:
             Dictionary of new notifications.
                 Return Dict is a map of remote agent names to a list of notification messages from that agent.
         """
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
         return self.agent.getNotifs({}, handle_list)
 
     def update_notifs(self, backends: list[str] = []) -> dict[str, list[bytes]]:
@@ -900,9 +939,7 @@ class nixl_agent:
         Returns:
             Dictionary of updated notifications.
         """
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
         self.notifs = self.agent.getNotifs(self.notifs, handle_list)  # Adds new notifs
         return self.notifs
 
@@ -926,9 +963,7 @@ class nixl_agent:
         Returns:
             True if the notification is found, False otherwise.
         """
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
         self.notifs = self.agent.getNotifs(self.notifs, handle_list)  # Adds new notifs
         if isinstance(remote_agent_name, bytes):
             try:
@@ -995,9 +1030,7 @@ class nixl_agent:
         Returns:
             Metadata of the local agent, in bytes.
         """
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
         return self.agent.getLocalPartialMD(descs, inc_conn_info, handle_list)
 
     def add_remote_agent(self, metadata: bytes) -> bytes:
@@ -1067,9 +1100,7 @@ class nixl_agent:
             label: Label to use for the metadata when sending to central metadata server.
                 Ignored when sending to a peer.
         """
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
         self.agent.sendLocalPartialMD(
             descs, inc_conn_info, handle_list, ip_addr, port, label
         )
