@@ -22,6 +22,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <optional>
+#include <variant>
 #include <chrono>
 #include <cstdint>
 
@@ -80,11 +81,18 @@ enum nixl_status_t {
  *        Chosen at createXferReq/makeXferReq. Extensible for future modes.
  */
 enum nixl_xfer_track_flag_t : uint32_t {
-    NIXL_XFER_TRACK_ERRORS    = NIXL_BIT(0),
+    NIXL_XFER_TRACK_ERRORS = NIXL_BIT(0),
     NIXL_XFER_TRACK_SUCCESSES = NIXL_BIT(1),
 };
 
 using nixl_xfer_track_flags_t = uint32_t;
+
+/** Optional payload for successful compression events requested with NIXL_XFER_TRACK_SUCCESSES. */
+struct xferEntryEventDataCompression {
+    size_t compressedSize; /**< Number of output bytes produced for this descriptor. */
+};
+
+using nixl_xfer_entry_event_data_t = std::variant<std::monostate, xferEntryEventDataCompression>;
 
 /**
  * @struct nixl_xfer_entry_event_t
@@ -92,11 +100,13 @@ using nixl_xfer_track_flags_t = uint32_t;
  *        user compares event list length to previous call to see new completions.
  */
 struct nixl_xfer_entry_event_t {
-    size_t index; /**< Descriptor index in the transfer. */
+    size_t index; /**< Zero-based position of the descriptor in the submitted transfer. */
     nixl_status_t status; /**< NIXL_SUCCESS or an error code; never NIXL_IN_PROG (entries are only
                              appended once complete). */
+    nixl_xfer_entry_event_data_t data{}; /**< Optional result supplied by the backend. */
 };
 
+// Appending to the deque grows the list without relocating earlier entries.
 using nixl_xfer_entry_events_t = std::deque<nixl_xfer_entry_event_t>;
 
 /**
@@ -300,6 +310,7 @@ struct [[gnu::abi_tag("v3")]] nixlAgentOptionalArgs {
      * @var trackFlags Per-entry tracking for this transfer (createXferReq/makeXferReq).
      *      Empty (0): getXferStatus(req, events) returns NIXL_ERR_INVALID_PARAM.
      *      NIXL_XFER_TRACK_ERRORS and/or NIXL_XFER_TRACK_SUCCESSES: append-only event list.
+     *      Unknown bits are rejected when the request is created.
      */
     nixl_xfer_track_flags_t trackFlags = 0;
 

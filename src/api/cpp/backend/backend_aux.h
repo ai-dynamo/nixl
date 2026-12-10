@@ -41,11 +41,6 @@ struct nixlBackendOptionalArgs {
     nixl_blob_t notifMsg;
     bool        hasNotif = false;
     nixl_blob_t customParam;
-    /** Per-entry tracking mode for this transfer. Default 0 = no per-entry events.
-     *  Set NIXL_XFER_TRACK_ERRORS to append error events, NIXL_XFER_TRACK_SUCCESSES
-     *  to also append success events. Propagated from nixlAgentOptionalArgs::trackFlags
-     *  by the agent during prepXfer/postXfer. */
-    nixl_xfer_track_flags_t trackFlags = 0;
     // The request's trace context in prepXfer and the post's in postXfer: the trace
     // id and flags are the request's, and each post of a sampled request has a span
     // id of its own. Valid for the call only, so copy it at each post to keep it.
@@ -53,6 +48,11 @@ struct nixlBackendOptionalArgs {
     const nixl::trace::TraceContext *traceContext = nullptr;
     std::uint64_t traceRequestId = 0;
     std::uint64_t traceExecution = 0;
+
+    /** Per-entry tracking mode for this transfer. Default 0 = no per-entry events.
+     *  Set NIXL_XFER_TRACK_ERRORS to collect errors and NIXL_XFER_TRACK_SUCCESSES
+     *  to collect successes. The agent supplies these flags during prepXfer and postXfer. */
+    nixl_xfer_track_flags_t trackFlags = 0;
 };
 
 using nixl_opt_b_args_t = nixlBackendOptionalArgs;

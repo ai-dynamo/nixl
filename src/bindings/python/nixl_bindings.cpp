@@ -33,36 +33,7 @@ namespace py = pybind11;
 
 typedef std::map<std::string, std::vector<py::bytes>> nixl_py_notifs_t;
 
-/**
- * Wrapper to hold nixl_xfer_entry_events_t for reuse across getXferStatus polling loops.
- * Create once, pass to getXferStatus each poll to avoid per-call allocation.
- */
-class nixlXferEntryEvents {
-public:
-    nixl_xfer_entry_events_t &
-    events() {
-        return data_;
-    }
-
-    const nixl_xfer_entry_events_t &
-    events() const {
-        return data_;
-    }
-
-    size_t
-    size() const {
-        return data_.size();
-    }
-
-    const nixl_xfer_entry_event_t &
-    get(size_t i) const {
-        if (i >= data_.size()) throw std::out_of_range("index out of range");
-        return data_[i];
-    }
-
-private:
-    nixl_xfer_entry_events_t data_;
-};
+PYBIND11_MAKE_OPAQUE(nixl_xfer_entry_events_t);
 
 class nixlNotPostedError : public std::runtime_error {
 public:
@@ -344,33 +315,33 @@ PYBIND11_MODULE(_bindings, m) {
         .def_readonly("execution", &nixl_xfer_trace_info_t::execution)
         .def_readonly("traceparent", &nixl_xfer_trace_info_t::traceparent);
 
-    py::class_<nixlXferEntryEvents>(
+    py::class_<nixl_xfer_entry_events_t>(
         m,
         "nixlXferEntryEvents",
         "Reusable container for per-entry transfer events. "
         "Create once, pass to getXferStatus each poll to avoid allocation.")
         .def(py::init<>())
-        .def("__len__", &nixlXferEntryEvents::size)
+        .def("__len__", &nixl_xfer_entry_events_t::size)
         .def("__getitem__",
-             [](const nixlXferEntryEvents &v, size_t i) {
-                 if (i >= v.size()) throw py::index_error("index out of range");
-                 const auto &e = v.get(i);
+             [](const nixl_xfer_entry_events_t &v, size_t i) {
+                 const auto &e = v.at(i);
                  return py::make_tuple(e.index, static_cast<int>(e.status));
              })
-        .def(
-            "__iter__",
-            [](const nixlXferEntryEvents &v) -> py::iterator {
-                py::list result;
-                for (const auto &e : v.events())
-                    result.append(py::make_tuple(e.index, static_cast<int>(e.status)));
-                return py::iter(result);
-            })
+        .def("__iter__",
+             [](const nixl_xfer_entry_events_t &v) -> py::iterator {
+                 py::list result;
+                 for (const auto &e : v) {
+                     result.append(py::make_tuple(e.index, static_cast<int>(e.status)));
+                 }
+                 return py::iter(result);
+             })
         .def(
             "to_list",
-            [](const nixlXferEntryEvents &v) {
+            [](const nixl_xfer_entry_events_t &v) {
                 py::list result;
-                for (const auto &e : v.events())
+                for (const auto &e : v) {
                     result.append(py::make_tuple(e.index, static_cast<int>(e.status)));
+                }
                 return result;
             },
             "Convert to a Python list of (index, status) tuples");
@@ -1010,20 +981,22 @@ PYBIND11_MODULE(_bindings, m) {
             )pbdoc")
         .def(
             "getXferStatus",
-            [](nixlAgent &agent, uintptr_t reqh, nixlXferEntryEvents &events) -> nixl_status_t {
-                // GIL must be held: C++ appends to events.data_ which Python may concurrently read.
-                return agent.getXferStatus((nixlXferReqH *)reqh, events.events());
+            [](nixlAgent &agent,
+               uintptr_t reqh,
+               nixl_xfer_entry_events_t &events) -> nixl_status_t {
+                // Hold the GIL while appending events that Python can read.
+                return agent.getXferStatus((nixlXferReqH *)reqh, events);
             },
             py::arg("reqh"),
             py::arg("events"),
             R"pbdoc(
-                Get transfer status with per-entry events. Never throws — always returns
+                Get transfer status with per-entry events. Returns
                 a nixl_status_t so the caller can inspect per-entry (index, status) pairs
                 even when the overall status indicates partial failure.
                 NIXL_SUCCESS: complete, no errors.
                 NIXL_IN_PROG: still running, no errors observed yet; poll again.
                 NIXL_IN_PROG_WITH_ERR: still running, but at least one entry has errored; poll again.
-                Other negative value: transfer finished with errors; inspect events.
+                Other negative values indicate a transfer or polling error.
                 Requires trackFlags != 0.
             )pbdoc")
         .def(

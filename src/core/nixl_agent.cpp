@@ -950,6 +950,13 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
 
     req_hndl = nullptr;
 
+    opt_args.trackFlags = extra_params ? extra_params->trackFlags : 0;
+    if (opt_args.trackFlags & ~(NIXL_XFER_TRACK_ERRORS | NIXL_XFER_TRACK_SUCCESSES)) {
+        NIXL_ERROR_FUNC << "unknown transfer tracking flags: " << opt_args.trackFlags;
+        data->addErrorTelemetry(NIXL_ERR_INVALID_PARAM);
+        return NIXL_ERR_INVALID_PARAM;
+    }
+
     if ((!local_side.remoteAgent.empty()) || remote_side.remoteAgent.empty()) {
         NIXL_ERROR_FUNC << "invalid sides (local must be local, remote must be remote)";
         data->addErrorTelemetry(NIXL_ERR_INVALID_PARAM);
@@ -1010,7 +1017,9 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
                             {AttributeKey::DescCount, local_indices.size()});
 
     size_t total_bytes = 0;
-    const bool skip_desc_merge = extra_params && extra_params->skipDescMerge;
+    // Preserve submitted descriptor positions for per-entry completion events.
+    const bool skip_desc_merge =
+        opt_args.trackFlags != 0 || (extra_params && extra_params->skipDescMerge);
     ret = mergeIndices(local_descs,
                        remote_descs,
                        local_indices,
@@ -1029,8 +1038,7 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
     handle->engine = backend;
     handle->notifMsg = opt_args.notifMsg;
     handle->hasNotif = opt_args.hasNotif;
-    handle->trackFlags = extra_params ? extra_params->trackFlags : 0;
-    opt_args.trackFlags = handle->trackFlags;
+    handle->trackFlags = opt_args.trackFlags;
 
     // Set unconditionally so the trace bytes/desc_count attributes are correct
     // even when telemetry is disabled; both telemetry and tracing read these
@@ -1067,6 +1075,13 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
     nixl_opt_b_args_t opt_args;
 
     req_hndl = nullptr;
+
+    opt_args.trackFlags = extra_params ? extra_params->trackFlags : 0;
+    if (opt_args.trackFlags & ~(NIXL_XFER_TRACK_ERRORS | NIXL_XFER_TRACK_SUCCESSES)) {
+        NIXL_ERROR_FUNC << "unknown transfer tracking flags: " << opt_args.trackFlags;
+        data->addErrorTelemetry(NIXL_ERR_INVALID_PARAM);
+        return NIXL_ERR_INVALID_PARAM;
+    }
 
     // Check the correspondence between descriptor lists
     if (local_descs.descCount() != remote_descs.descCount()) {
@@ -1135,9 +1150,7 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
 
     handle->notifMsg = opt_args.notifMsg;
     handle->hasNotif = opt_args.hasNotif;
-    handle->trackFlags = extra_params ? extra_params->trackFlags : 0;
-
-    opt_args.trackFlags = handle->trackFlags;
+    handle->trackFlags = opt_args.trackFlags;
 
     // Set unconditionally so the trace bytes/desc_count attributes are correct
     // even when telemetry is disabled; both telemetry and tracing read these
@@ -1378,7 +1391,8 @@ nixlAgent::getXferStatus(nixlXferReqH *req_hndl, nixl_xfer_entry_events_t &event
     if (previous_status < 0) {
         return previous_status;
     }
-    if (!req_hndl->remoteSection || !req_hndl->remoteSection->isValid()) {
+    if (previous_status == NIXL_IN_PROG &&
+        (!req_hndl->remoteSection || !req_hndl->remoteSection->isValid())) {
         NIXL_ERROR_FUNC << "remote agent '" << req_hndl->remoteAgent
                         << "' was invalidated during transfer";
         return NIXL_ERR_NOT_FOUND;
@@ -1386,10 +1400,13 @@ nixlAgent::getXferStatus(nixlXferReqH *req_hndl, nixl_xfer_entry_events_t &event
 
     const nixl_status_t status =
         req_hndl->engine->checkXferEvents(req_hndl->backendHandle, events_out);
-    if (status == NIXL_ERR_NOT_SUPPORTED) {
+    switch (status) {
+    case NIXL_ERR_NOT_SUPPORTED:
         return status;
-    }
-    if (status == NIXL_IN_PROG || status == NIXL_IN_PROG_WITH_ERR) {
+    case NIXL_IN_PROG_WITH_ERR:
+        req_hndl->setStatus(NIXL_IN_PROG);
+        return status;
+    case NIXL_IN_PROG:
         req_hndl->setStatus(NIXL_IN_PROG);
         for (const auto &event : events_out) {
             if (event.status < 0) {
@@ -1397,6 +1414,8 @@ nixlAgent::getXferStatus(nixlXferReqH *req_hndl, nixl_xfer_entry_events_t &event
             }
         }
         return status;
+    default:
+        break;
     }
     if (status != previous_status) {
         req_hndl->setStatus(status);
