@@ -572,6 +572,7 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
                                unsigned long num_workers,
                                nixl_thread_sync_t sync_mode,
                                size_t num_device_channels,
+                               uint32_t max_signals_per_channel,
                                const std::string &engine_config,
                                const std::string &name,
                                nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy,
@@ -627,6 +628,10 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
     if (ucpVersion_ >= UCP_VERSION(1, 21)) {
         config.modify("RC_GDA_NUM_CHANNELS", std::to_string(num_device_channels));
         config.modify("MAX_HCA_PER_GPU", "auto");
+    }
+
+    if (ucpVersion_ >= UCP_VERSION(1, 24)) {
+        config.modify("RC_GDA_RX_QUEUE_LEN", std::to_string(2ULL * max_signals_per_channel));
     }
 
     if (ucpVersion_ >= UCP_VERSION(1, 22)) {

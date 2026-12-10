@@ -61,13 +61,14 @@ public:
     int num_world_ranks;
     int max_num_scaleup_ranks;          // Stride of the internal domain/position slots, independent of world-rank numbering
     int device_id;
+    int max_signals_per_channel;  // Per-peer dispatch + combine budget, bounded by half the physical receive queue.
 
     // The region: `[workspace][buffer]`, `num_region_bytes` long (the allocation may be a little larger)
     void* region_base() const { return reinterpret_cast<void*>(static_cast<uintptr_t>(region.ptr)); }
     int64_t num_region_bytes = 0;
 
     NIXLEPContext(const std::string& agent_name, int world_rank, int num_world_ranks,
-                  int max_num_scaleup_ranks, int64_t num_region_bytes, int num_channels);
+                  int max_num_scaleup_ranks, int64_t num_region_bytes, int num_channels, int max_signals_per_channel);
     ~NIXLEPContext() noexcept;
 
     // Attempt all releases, warning on failure (idempotent).

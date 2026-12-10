@@ -213,17 +213,21 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
         __syncwarp();
     }
 
-    // Maintain linked list's ending
-    // Or you can understand it as writing the tail at once
-    // Active positions only: a masked position never published a tail (its word is zero and would alias channel 0's first entry)
+    // Close each active peer's list and record its length in the reserved final row for reverse Combine traversal.
+    // Masked positions never publish a tail, so their list entries stay untouched.
     if (not is_direct) {
         const auto workspace_layout = layout::WorkspaceLayout(workspace);
+        const int list_capacity = num_scaleout_ranks * math::ceil_div(num_max_tokens_per_rank, num_channels);
         for (int i = global_warp_idx; i < num_channels; i += kNumSMs * kNumWarps) {
             for (int k = lane_idx; k < num_scaleup_ranks; k += 32) {
                 if (not topo.is_scaleup_active(k))
                     continue;
                 const int tail_idx = *workspace_layout.get_channel_scaleup_tail_ptr(i, k);
+                const int list_base = i * (list_capacity + 1) * num_scaleup_ranks + k;
+                const int list_length = (tail_idx - list_base) / num_scaleup_ranks;
                 channel_linked_list[tail_idx] = -1;
+                // Negative even for an empty list, and also the end marker when the list is full.
+                channel_linked_list[list_base + list_capacity * num_scaleup_ranks] = -list_length - 1;
 
                 // Clean for combine usages
                 *workspace_layout.get_channel_scaleup_tail_ptr(i, k) = 0;

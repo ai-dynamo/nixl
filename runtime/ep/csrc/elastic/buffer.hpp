@@ -32,7 +32,7 @@ public:
            bool explicitly_destroy,
            int max_num_scaleout_ranks, int max_num_scaleup_ranks,
            int world_rank,
-           int num_nixl_channels, const std::string& agent_name_prefix,
+           int num_nixl_channels, int max_signals_per_channel, const std::string& agent_name_prefix,
            int num_experts_per_rank, int num_launch_sms,
            int num_max_tokens_per_rank, int hidden, int num_topk,
            int num_zero_copy_slots);
@@ -240,7 +240,7 @@ private:
     // Fixed number of participating main-kernel blocks for this buffer.
     const int num_launch_sms;
     // Adaptive kernels: device-side topology descriptor (+ host mirror)
-    torch::Tensor topology_tensor, rank_mapping_tensor;
+    torch::Tensor topology_tensor, rank_mapping_tensor, completion_usage_tensor;
     std::vector<int> committed_rank_maps;  // world-to-slot followed by slot-to-world
     topology::EPTopology topology_host;
 };

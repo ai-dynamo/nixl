@@ -10,7 +10,6 @@
 #include <nixl_ep_v2/common/nixl_transport.cuh>
 #include <nixl_ep_v2/common/ptx.cuh>
 #include <nixl_ep_v2/common/topology.cuh>
-#include <nixl_ep_v2/impls/adaptive/combine_policy.cuh>
 #include <nixl_ep_v2/impls/combine_utils.cuh>
 
 namespace nixl::runtime::ep::elastic::adaptive {
@@ -25,6 +24,7 @@ template <bool kUseExpandedLayout, bool kAllowMultipleReduction, bool kDirectOnl
           int kNumTopk,
           int64_t kNumTimeoutCycles,
           int kNumWarps,
+          bool kUseSmallHybridCapacity = false,
           int kNumScaleupRanksPerLane = math::constexpr_ceil_div(kNumMaxScaleupRanks, 32),
           int kNumScaleupUpdateInterval = 3,
           int kNumScaleupWarps = kNumChannelsPerSM,
@@ -39,7 +39,6 @@ adaptive_combine_impl(nv_bfloat16* x,
                       layout::CombineRecvBuffers buffer, void* send_buffer,
                       const topology::EPTopology* topology_ptr,
                       int num_reduced_tokens,
-                      const int num_combined_tokens,
                       const int num_max_tokens_per_rank) {
     nixl::require_gpu_rdma<not kDirectOnly>();
     EP_STATIC_ASSERT(kNumMaxScaleupRanks <= topology::kNumMaxScaleupRanksCap, "Too many scale-up ranks");
@@ -83,7 +82,6 @@ adaptive_combine_impl(nv_bfloat16* x,
 
     // Workspaces
     const auto workspace_layout = layout::WorkspaceLayout(ctx.local_base);
-    const auto ready_atomic_buff = workspace_layout.get_combine_ready_atomic_buff();
 
     // We should assign the real number of received tokens if without CPU sync
     if (num_reduced_tokens < 0)
@@ -115,26 +113,21 @@ adaptive_combine_impl(nv_bfloat16* x,
         ptx::mbarrier_init_with_fence(mbarrier_ptr, 1);
     __syncwarp();
 
-    // The data warp's channel: SM-major, one scale-up and one forward warp per channel
+    // One scale-up and one forward warp share each logical channel.
     const int channel_in_sm_idx = warp_idx % kNumChannelsPerSM;
-    const int channel_idx = sm_idx * kNumChannelsPerSM + channel_in_sm_idx;
+    const int channel_idx = channel_in_sm_idx * kNumLaunchSMs + sm_idx;
 
-    // Transport handle. Each warp is a channel, spread over the fixed launch grid and the context's channel count (`comm::get_channel_idx`)
-    const auto transport = nixl::NIXLTransport(ctx, comm::get_channel_idx<kNumLaunchSMs, kNumChannelsPerSM>(sm_idx, channel_in_sm_idx, ctx.num_channels));
-
-    const bool use_incremental_combine = not kDirectOnly and combine_policy::use_incremental(topo, num_combined_tokens);
+    const int nixl_channel_idx = is_direct ? 0 :
+        comm::get_nixl_channel_idx(sm_idx, channel_in_sm_idx, kNumLaunchSMs, ctx.num_channels);
+    const auto transport = nixl::NIXLTransport(ctx, nixl_channel_idx);
     const bool separate_buffer = scaleup_buffer.base == buffer.separate;
+
     if (is_direct) {
         comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(
             transport, workspace_layout, topo, sm_idx, thread_idx, [&](int peer) {
                 return not comm::skip_combine_ready(workspace_layout, peer, separate_buffer);
             });
     } else {
-        // Reset both completion protocols before the entry barrier lets remote producers send.
-        if (warp_idx >= kNumScaleupWarps and topo.is_scaleout_active(lane_idx)) {
-            ptx::st_relaxed_sys(ready_atomic_buff + channel_idx * topology::kNumMaxScaleoutRanksCap + lane_idx,
-                                int64_t{0});
-        }
         comm::gpu_barrier_rt<kNumThreads, kNumTimeoutCycles, comm::kHybridCombineTag0, kNumMaxScaleupRanks, false, true, true>(
             ctx, workspace_layout, topo, sm_idx, thread_idx);
     }
@@ -335,6 +328,30 @@ adaptive_combine_impl(nv_bfloat16* x,
         if (use_scaleup_rank_layout)
             scaleup_buffer = scaleup_buffer.get_rank_buffer(scaleup_rank_idx);
 
+        // Cache the committed peer bases in lane registers for the small-capacity path.
+        unsigned long long scaleup_peer_bases[kNumScaleupRanksPerLane] = {};
+        if constexpr (kUseSmallHybridCapacity) {
+            #pragma unroll
+            for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
+                const int peer = j * 32 + lane_idx;
+                if (topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, peer)) {
+                    scaleup_peer_bases[j] = reinterpret_cast<unsigned long long>(transport.get_p2p_ptr(
+                        ctx.local_base, topology::scaleup_peer<kNumMaxScaleupRanks>(topo, peer)));
+                }
+            }
+        }
+        const auto scaleup_row_ptr = [&](void* local_ptr, int peer) {
+            unsigned long long base = 0;
+            #pragma unroll
+            for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
+                const auto candidate = __shfl_sync(0xffffffff, scaleup_peer_bases[j], peer % 32);
+                if (peer / 32 == j)
+                    base = candidate;
+            }
+            EP_DEVICE_ASSERT(base != 0);
+            return reinterpret_cast<uint8_t*>(base) + transport.get_offset(local_ptr);
+        };
+
         // Tail issuer
         // `st.release.sys` is pretty slow, so do it by an interval
         int update_counter = 0;
@@ -366,19 +383,23 @@ adaptive_combine_impl(nv_bfloat16* x,
             __syncwarp();
         };
 
-        // Shape of `channel_linked_list`: `[num_channels, num_scaleout_ranks * num_max_tokens_per_channel + 1, num_scaleup_ranks]`
-        // Iterate until all scale-up peers finish
+        // Start at each active peer's last populated list row. The footer is -(length + 1).
+        const auto channel_list = channel_linked_list + channel_idx * num_tokens_in_linked_list * num_scaleup_ranks;
         int dst_scaleup_rank_idx = channel_idx;
-        int stored_ll_idx[kNumScaleupRanksPerLane] = {}, stored_token_idx[kNumScaleupRanksPerLane] = {};
+        int stored_ll_idx[kNumScaleupRanksPerLane], stored_token_idx[kNumScaleupRanksPerLane];
+        #pragma unroll
+        for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
+            const int peer = j * 32 + lane_idx;
+            stored_ll_idx[j] = topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, peer) ?
+                -__ldg(channel_list + (num_tokens_in_linked_list - 1) * num_scaleup_ranks + peer) - 2 : -1;
+        }
         while (true) {
             // Load token indices in the list
             #pragma unroll
-            for (int i = 0; i < kNumScaleupRanksPerLane; ++ i) {
-                const auto j = i * 32 + lane_idx;
-                stored_token_idx[i] = topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, j) ?
-                    __ldg(channel_linked_list +
-                          channel_idx * num_tokens_in_linked_list * num_scaleup_ranks +
-                          stored_ll_idx[i] * num_scaleup_ranks + j) : -1;
+            for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
+                const int peer = j * 32 + lane_idx;
+                stored_token_idx[j] = stored_ll_idx[j] >= 0 ?
+                    __ldg(channel_list + stored_ll_idx[j] * num_scaleup_ranks + peer) : -1;
             }
             __syncwarp();
 
@@ -444,8 +465,12 @@ adaptive_combine_impl(nv_bfloat16* x,
                             .get_token_buffer(src_scaleout_rank_idx * num_max_tokens_per_rank + src_token_idx);
                     }
                 }();
-                token_buffer.set_base_ptr(transport.get_p2p_ptr(
-                    token_buffer.get_base_ptr(), topology::scaleup_peer<kNumMaxScaleupRanks>(topo, dst_scaleup_rank_idx)));
+                if constexpr (kUseSmallHybridCapacity) {
+                    token_buffer.set_base_ptr(scaleup_row_ptr(token_buffer.get_base_ptr(), dst_scaleup_rank_idx));
+                } else {
+                    token_buffer.set_base_ptr(transport.get_p2p_ptr(
+                        token_buffer.get_base_ptr(), topology::scaleup_peer<kNumMaxScaleupRanks>(topo, dst_scaleup_rank_idx)));
+                }
 
                 // Read source indices for expand mode
                 int stored_topk_slot_idx = -1;
@@ -485,6 +510,14 @@ adaptive_combine_impl(nv_bfloat16* x,
                         if (topk_slot_idx < 0)
                             continue;
 
+                        // The cached lookup uses warp shuffles, so every lane must reach it.
+                        uint8_t* dst_ptr = nullptr;
+                        if constexpr (kUseSmallHybridCapacity) {
+                            const auto dst_token_buffer = scaleup_buffer
+                                .get_rank_buffer(k)
+                                .get_token_buffer(src_scaleout_rank_idx * num_max_tokens_per_rank + src_token_idx);
+                            dst_ptr = scaleup_row_ptr(dst_token_buffer.get_base_ptr(), dst_scaleup_rank_idx);
+                        }
                         if (ptx::elect_one_sync()) {
                             // Load
                             const auto load_ptr = math::advance_ptr(x, static_cast<int64_t>(topk_slot_idx) * kNumHiddenBytes);
@@ -494,13 +527,17 @@ adaptive_combine_impl(nv_bfloat16* x,
                             ptx::mbarrier_wait_and_flip_phase(mbarrier_ptr, phase);
 
                             // Store
-                            const auto dst_token_buffer = scaleup_buffer
-                                .get_rank_buffer(k)
-                                .get_token_buffer(src_scaleout_rank_idx * num_max_tokens_per_rank + src_token_idx);
-                            ptx::tma_store_1d(
-                                transport.get_p2p_ptr(dst_token_buffer.get_base_ptr(),
-                                    topology::scaleup_peer<kNumMaxScaleupRanks>(topo, dst_scaleup_rank_idx)),
-                                tma_buffer.get_base_ptr(), token_layout.get_num_bytes<false>());
+                            if constexpr (kUseSmallHybridCapacity) {
+                                ptx::tma_store_1d(dst_ptr, tma_buffer.get_base_ptr(), token_layout.get_num_bytes<false>());
+                            } else {
+                                const auto dst_token_buffer = scaleup_buffer
+                                    .get_rank_buffer(k)
+                                    .get_token_buffer(src_scaleout_rank_idx * num_max_tokens_per_rank + src_token_idx);
+                                ptx::tma_store_1d(
+                                    transport.get_p2p_ptr(dst_token_buffer.get_base_ptr(),
+                                        topology::scaleup_peer<kNumMaxScaleupRanks>(topo, dst_scaleup_rank_idx)),
+                                    tma_buffer.get_base_ptr(), token_layout.get_num_bytes<false>());
+                            }
                             ptx::tma_store_commit();
                         }
                         __syncwarp();
@@ -533,10 +570,10 @@ adaptive_combine_impl(nv_bfloat16* x,
             // NOTES: TMA wait is inside
             update_tails();
 
-            // Move linked list
+            // Advance toward the start of each peer's list.
             #pragma unroll
             for (int i = 0; i < kNumScaleupRanksPerLane; ++ i)
-                stored_ll_idx[i] += (stored_token_idx[i] >= 0);
+                stored_ll_idx[i] -= (stored_token_idx[i] >= 0);
         }
 
         // Update for the unissued ones
@@ -554,116 +591,140 @@ adaptive_combine_impl(nv_bfloat16* x,
         constexpr int kNumForwardMetadataDims = 2 + kNumTopk * 2;
         const int* token_metadata_at_forward = buffer.token_metadata_at_forward +
             channel_idx * (num_tokens_in_linked_list * kNumForwardMetadataDims);
-        const auto incremental_combine_domains = static_cast<uint32_t>(__ldg(token_metadata_at_forward +
-            (num_tokens_in_linked_list - 1) * kNumForwardMetadataDims + 1));
-
-        // Each destination selects its own protocol using its original batch size, including empty sends.
-        auto* channel_ready_atomic_buff = ready_atomic_buff +
-            channel_idx * topology::kNumMaxScaleoutRanksCap + scaleout_rank_idx;
-        // Lane d tracks the exclusive original-token watermark published to destination domain d.
-        int stored_last_published_token_end = 0;
-
-        // Return each reduced token to its source domain; publish small-batch progress at forward chunk ends.
-        // Overlap TMA stores and reduction
+        // Overlap the next reduction with completion of the preceding row's TMA store.
         int last_src_scaleout_rank_idx = -1, last_src_token_idx = -1;
-        bool last_is_token_last_in_chunk = false, last_publish_progress = false;
         void* last_recv_token_buffer_ptr = nullptr;
         void* last_send_token_buffer_ptr = nullptr;
         const auto flush_last_tma_and_issue_rdma = [&]() {
-            int64_t signal_delta = 0;
-            if (last_src_scaleout_rank_idx >= 0 and last_src_scaleout_rank_idx != scaleout_rank_idx and last_publish_progress) {
-                signal_delta = last_src_token_idx + 1 - ptx::exchange(stored_last_published_token_end, last_src_scaleout_rank_idx);
-                if (lane_idx == last_src_scaleout_rank_idx)
-                    stored_last_published_token_end = last_src_token_idx + 1;
-            }
             if (last_src_scaleout_rank_idx >= 0 and ptx::elect_one_sync()) {
                 ptx::tma_store_wait();
-
-                // Issue only if not local rank
                 if (last_src_scaleout_rank_idx != scaleout_rank_idx) {
-                    if (last_publish_progress) {
-                        transport.rdma_put_and_signal(
-                            last_recv_token_buffer_ptr,
-                            last_send_token_buffer_ptr,
-                            token_layout.get_num_bytes<false>(),
-                            channel_ready_atomic_buff,
-                            topology::scaleout_peer<kNumMaxScaleupRanks>(topo, last_src_scaleout_rank_idx),
-                            static_cast<uint64_t>(signal_delta));
-                    } else {
-                        transport.rdma_put(
-                            last_recv_token_buffer_ptr,
-                            last_send_token_buffer_ptr,
-                            token_layout.get_num_bytes<false>(),
-                            topology::scaleout_peer<kNumMaxScaleupRanks>(topo, last_src_scaleout_rank_idx),
-                            last_is_token_last_in_chunk);
-                    }
+                    transport.rdma_put_with_signal(
+                        last_recv_token_buffer_ptr, last_send_token_buffer_ptr, token_layout.get_num_bytes<false>(),
+                        topology::scaleout_peer<kNumMaxScaleupRanks>(topo, last_src_scaleout_rank_idx), last_src_token_idx);
                 }
             }
             __syncwarp();
+            last_src_scaleout_rank_idx = -1;
         };
 
-        // Replay the dispatch
-        int stored_num_tokens_recv[kNumScaleupRanksPerLane] = {}, stored_cached_scaleup_tail[kNumScaleupRanksPerLane] = {};
-        for (int i = 0; ; ++ i) {
-            const auto src_token_global_idx = __ldg(token_metadata_at_forward + i * kNumForwardMetadataDims);
-            if (src_token_global_idx < 0)
-                break;
-            const auto is_token_last_in_chunk = __ldg(token_metadata_at_forward + i * kNumForwardMetadataDims + 1);
+        // Scan in reverse Dispatch order to match each peer's send order. A tail counts its completed sends.
+        constexpr int kNumWindowRows = 32;
+        EP_STATIC_ASSERT(kNumWindowRows == 8 * sizeof(uint32_t), "The Combine lookahead uses one bit per row");
+        const int length_footer = __ldg(
+            token_metadata_at_forward + (num_tokens_in_linked_list - 1) * kNumForwardMetadataDims);
+        EP_DEVICE_ASSERT(length_footer < 0 and length_footer >= -num_tokens_in_linked_list);
+        int first_pending_row = -length_footer - 2, window_size = 0;
+        // Bit zero tracks the first pending row in send order.
+        uint32_t forwarded_rows = 0;
+        uint32_t rows_needing_peer[kNumScaleupRanksPerLane] = {};
+        int retired_peer_rows[kNumScaleupRanksPerLane] = {}, cached_scaleup_tails[kNumScaleupRanksPerLane] = {};
+
+        // Extend the window toward row zero when its earlier entries are waiting.
+        const auto admit_row = [&]() {
+            const int row_idx = first_pending_row - window_size;
+            if (row_idx < 0)
+                return false;
+            const auto row = token_metadata_at_forward + row_idx * kNumForwardMetadataDims;
+            const int peer = lane_idx < kNumTopk ? __ldg(row + 2 + lane_idx) : -1;
+            #pragma unroll
+            for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
+                const uint32_t need_peer = (ptx::gather_position_group(peer, j) >> lane_idx) & 1u;
+                rows_needing_peer[j] |= need_peer << window_size;
+            }
+            ++ window_size;
+            return true;
+        };
+
+        // Include every peer contribution through the candidate in send order, even if an earlier row is still waiting.
+        const auto is_ready = [&](uint32_t candidate_bit) {
+            const uint32_t through_candidate = candidate_bit | (candidate_bit - 1u);
+            bool arrived = true;
+            #pragma unroll
+            for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
+                const int required_tail = retired_peer_rows[j] + __popc(rows_needing_peer[j] & through_candidate);
+                arrived &= (rows_needing_peer[j] & candidate_bit) == 0 or cached_scaleup_tails[j] >= required_tail;
+            }
+            return ptx::all(arrived);
+        };
+
+        const auto reload_scaleup_tails = [&]() {
+            bool changed = false;
+            #pragma unroll
+            for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
+                const int peer = j * 32 + lane_idx;
+                if (topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, peer)) {
+                    const int tail =
+                        ptx::ld_acquire_sys(workspace_layout.get_channel_scaleup_tail_ptr(channel_idx, peer));
+                    changed |= tail != cached_scaleup_tails[j];
+                    cached_scaleup_tails[j] = tail;
+                }
+            }
+            return ptx::any(changed);
+        };
+
+        while (window_size != 0 or admit_row()) {
+            // Prefer the first pending row and reload the tails before scanning ahead.
+            int ready_offset = 0;
+            if (not is_ready(1u)) {
+                reload_scaleup_tails();
+                bool scan_window = true;
+                comm::timeout_while<kNumTimeoutCycles>([&](bool is_last_check) {
+                    if (scan_window) {
+                        for (int candidate = 0; candidate < kNumWindowRows; ++ candidate) {
+                            if (candidate == window_size and not admit_row())
+                                break;
+                            const uint32_t candidate_bit = 1u << candidate;
+                            if ((forwarded_rows & candidate_bit) == 0 and is_ready(candidate_bit)) {
+                                ready_offset = candidate;
+                                return true;
+                            }
+                        }
+                    }
+
+                    // Drain the staged result before waiting for more NVLink inputs.
+                    if constexpr (kAllowMultipleReduction) {
+                        if (last_src_scaleout_rank_idx >= 0)
+                            flush_last_tma_and_issue_rdma();
+                    }
+                    scan_window = reload_scaleup_tails();
+                    if (is_last_check) {
+                        if (lane_idx == 0)
+                            printf("NIXL EP adaptive combine (scale-up wait) timeout, scale-out: %d/%d, scale-up: %d/%d, "
+                                   "channel: %d, first pending row: %d, forwarded mask: %08x\n",
+                                   scaleout_rank_idx, num_scaleout_ranks, scaleup_rank_idx, num_scaleup_ranks,
+                                   channel_idx, first_pending_row, forwarded_rows);
+                        #pragma unroll
+                        for (int j = 0; j < kNumScaleupRanksPerLane; ++ j)
+                            if (rows_needing_peer[j] & 1u)
+                                printf("NIXL EP adaptive combine channel %d, peer %d: tail %d needs %d\n",
+                                       channel_idx, j * 32 + lane_idx, cached_scaleup_tails[j], retired_peer_rows[j] + 1);
+                    }
+                    return false;
+                });
+            }
+
+            // Keep the original row index for send staging. Retire contiguous rows from the high end.
+            const int i = first_pending_row - ready_offset;
+            forwarded_rows |= 1u << ready_offset;
+            while (forwarded_rows & 1u) {
+                #pragma unroll
+                for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
+                    retired_peer_rows[j] += rows_needing_peer[j] & 1u;
+                    rows_needing_peer[j] >>= 1;
+                }
+                forwarded_rows >>= 1;
+                -- first_pending_row;
+                -- window_size;
+            }
+
+            const auto row = token_metadata_at_forward + i * kNumForwardMetadataDims;
+            const auto src_token_global_idx = __ldg(row);
             const auto src_rank_idx = src_token_global_idx / num_max_tokens_per_rank;
             const auto src_scaleout_rank_idx = src_rank_idx / num_scaleup_ranks;
             const auto src_token_idx = src_token_global_idx % num_max_tokens_per_rank;
-            const bool publish_progress = is_token_last_in_chunk and
-                ((incremental_combine_domains >> src_scaleout_rank_idx) & 1u);
-            auto stored_src_scaleup_rank_idx = lane_idx < kNumTopk ?
-                __ldg(token_metadata_at_forward + i * kNumForwardMetadataDims + 2 + lane_idx) : -1;
-            auto stored_src_slot_idx = lane_idx < kNumTopk ?
-                __ldg(token_metadata_at_forward + i * kNumForwardMetadataDims + 2 + kNumTopk + lane_idx) : -1;
-
-            // Scaleup rank mask
-            bool stored_is_scaleup_rank_needed[kNumScaleupRanksPerLane];
-            #pragma unroll
-            for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
-                const auto group_mask = ptx::gather_position_group(stored_src_scaleup_rank_idx, j);
-                stored_is_scaleup_rank_needed[j] = (group_mask >> lane_idx) & 1;
-            }
-
-            // Wait all tails to arrive
-            comm::timeout_while<kNumTimeoutCycles>([&](bool is_last_check) {
-                bool arrived = true;
-                #pragma unroll
-                for (int j = 0; j < kNumScaleupRanksPerLane; ++ j)
-                    arrived &= not stored_is_scaleup_rank_needed[j] or stored_num_tokens_recv[j] < stored_cached_scaleup_tail[j];
-                if (ptx::all(arrived))
-                    return true;
-
-                // Reload cached
-                #pragma unroll
-                for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
-                    const auto k = j * 32 + lane_idx;
-                    stored_cached_scaleup_tail[j] = topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, k) ?
-                        ptx::ld_acquire_sys(workspace_layout.get_channel_scaleup_tail_ptr(channel_idx, k)) : -1;
-                }
-
-                // Timeout
-                if (is_last_check) {
-                    #pragma unroll
-                    for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
-                        printf("NIXL EP adaptive combine (scale-up wait) timeout, scale-out: %d/%d, scale-up: %d/%d, "
-                               "channel: %d, lane: %d, recv: %d, tail: %d (wait=%d)\n",
-                               scaleout_rank_idx, num_scaleout_ranks, scaleup_rank_idx, num_scaleup_ranks,
-                               channel_idx, j * 32 + lane_idx,
-                               stored_num_tokens_recv[j],
-                               stored_cached_scaleup_tail[j],
-                               stored_is_scaleup_rank_needed[j]);
-                    }
-                }
-                return false;
-            });
-
-            // Increase received count
-            #pragma unroll
-            for (int j = 0; j < kNumScaleupRanksPerLane; ++ j)
-                stored_num_tokens_recv[j] += static_cast<int>(stored_is_scaleup_rank_needed[j]);
+            const int stored_src_scaleup_rank_idx = lane_idx < kNumTopk ? __ldg(row + 2 + lane_idx) : -1;
+            const int stored_src_slot_idx = lane_idx < kNumTopk ? __ldg(row + 2 + kNumTopk + lane_idx) : -1;
 
             if constexpr (not kAllowMultipleReduction) {
                 // Cases where multiple reduction is disabled. We need to forward all data from scaleup peers to scaleout peers
@@ -672,12 +733,6 @@ adaptive_combine_impl(nv_bfloat16* x,
                 auto topk_valid_mask = kUseExpandedLayout ?
                     ptx::gather(stored_src_scaleup_rank_idx >= 0) :
                     ptx::gather(ptx::deduplicate(stored_src_scaleup_rank_idx, lane_idx) and stored_src_scaleup_rank_idx >= 0);  // Deduplicate w.r.t. scaleup rank index if expanded mode is disabled
-                int64_t signal_delta = 0;
-                if (src_scaleout_rank_idx != scaleout_rank_idx and publish_progress) {
-                    signal_delta = src_token_idx + 1 - ptx::exchange(stored_last_published_token_end, src_scaleout_rank_idx);
-                    if (lane_idx == src_scaleout_rank_idx)
-                        stored_last_published_token_end = src_token_idx + 1;
-                }
                 if (ptx::elect_one_sync()) {
                     #pragma unroll
                     for (int k = 0; k < kNumTopk; ++ k) {
@@ -702,21 +757,12 @@ adaptive_combine_impl(nv_bfloat16* x,
                         // Issue the RDMA put
                         topk_valid_mask ^= 1u << k;
                         if (src_scaleout_rank_idx != scaleout_rank_idx) {
-                            if (topk_valid_mask == 0 and publish_progress) {
-                                transport.rdma_put_and_signal(
-                                    recv_buffer_ptr,
-                                    send_buffer_ptr,
-                                    token_layout.get_num_bytes<false>(),
-                                    channel_ready_atomic_buff,
-                                    topology::scaleout_peer<kNumMaxScaleupRanks>(topo, src_scaleout_rank_idx),
-                                    static_cast<uint64_t>(signal_delta));
+                            const int peer = topology::scaleout_peer<kNumMaxScaleupRanks>(topo, src_scaleout_rank_idx);
+                            if (topk_valid_mask == 0) {
+                                transport.rdma_put_with_signal(
+                                    recv_buffer_ptr, send_buffer_ptr, token_layout.get_num_bytes<false>(), peer, src_token_idx);
                             } else {
-                                transport.rdma_put(
-                                    recv_buffer_ptr,
-                                    send_buffer_ptr,
-                                    token_layout.get_num_bytes<false>(),
-                                    topology::scaleout_peer<kNumMaxScaleupRanks>(topo, src_scaleout_rank_idx),
-                                    topk_valid_mask == 0 and is_token_last_in_chunk);
+                                transport.rdma_put(recv_buffer_ptr, send_buffer_ptr, token_layout.get_num_bytes<false>(), peer, false);
                             }
                         }
                     }
@@ -781,11 +827,9 @@ adaptive_combine_impl(nv_bfloat16* x,
                 }
                 __syncwarp();
 
-                // Defer the put until its TMA store completes; publish completion at the recorded chunk end
+                // The immediate identifies this token at its source.
                 last_src_scaleout_rank_idx = src_scaleout_rank_idx;
                 last_src_token_idx = src_token_idx;
-                last_is_token_last_in_chunk = is_token_last_in_chunk;
-                last_publish_progress = publish_progress;
                 last_recv_token_buffer_ptr = recv_token_buffer.get_base_ptr();
                 last_send_token_buffer_ptr = send_token_buffer.get_base_ptr();
             }
@@ -804,37 +848,7 @@ adaptive_combine_impl(nv_bfloat16* x,
         }
         __syncwarp();
 
-        // Other destinations use a final channel marker, including empty sends. Local stores must also finish.
-        if (ptx::elect_one_sync())
-            ptx::tma_store_wait();
-        __syncwarp();
-        const auto kExpectedSignal = math::pack2<int, int64_t>(1, 0);
-        if (topo.is_scaleout_active(lane_idx) and ((incremental_combine_domains >> lane_idx) & 1u) == 0) {
-            transport.red_add_rel(channel_ready_atomic_buff, kExpectedSignal,
-                                  topology::scaleout_peer<kNumMaxScaleupRanks>(topo, lane_idx));
-        }
-        __syncwarp();
-
         EP_PROFILE_STAMP(ctx.local_base, CombineForwardSubmitted);
-
-        // Small destinations defer remote waits to their epilogue; other destinations wait for every producer.
-        // The next entry barrier orders reuse of completion words and the shared SEND arena.
-        if (not use_incremental_combine and topo.is_scaleout_active(lane_idx)) {
-            const auto wait_ptr = ready_atomic_buff + channel_idx * topology::kNumMaxScaleoutRanksCap + lane_idx;
-            comm::timeout_while<kNumTimeoutCycles>([&](bool is_last_check) {
-                const auto signal = ptx::ld_acquire_sys<int64_t>(wait_ptr);
-                if (signal == kExpectedSignal)
-                    return true;
-                if (is_last_check) {
-                    printf("NIXL EP adaptive combine (scale-out wait all) timeout, scale-out: %d/%d, scale-up: %d/%d, "
-                           "channel: %d, lane: %d, signal: %lld, expected: %lld\n",
-                           scaleout_rank_idx, num_scaleout_ranks, scaleup_rank_idx, num_scaleup_ranks,
-                           channel_idx, lane_idx, static_cast<long long>(signal), static_cast<long long>(kExpectedSignal));
-                }
-                return false;
-            });
-        }
-        __syncwarp();
     }
 
     // No barrier at epilogue

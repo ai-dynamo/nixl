@@ -206,6 +206,7 @@ public:
         unsigned long num_workers,
         nixl_thread_sync_t sync_mode,
         size_t num_device_channels,
+        uint32_t max_signals_per_channel = 0,
         const std::string &engine_conf = "",
         const std::string &name = "",
         nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy = nixl_ucx_vram_memtype_hint_t::AUTO,

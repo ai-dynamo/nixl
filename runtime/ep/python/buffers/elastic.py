@@ -292,6 +292,7 @@ class ElasticBuffer:
         explicitly_destroy: bool = False,
         num_launch_sms: int = 24,
         num_zero_copy_slots: int = 1,
+        max_signals_per_channel: int = 4096,
     ):
         """
         Initialize this rank's buffer without accessing a Store or waiting for peers.
@@ -323,6 +324,10 @@ class ElasticBuffer:
             num_zero_copy_slots: registered output slots for automatic zero-copy dispatch (default 1; 0 disables it).
                 Use 2 for double buffering and select a slot with `dispatch(zero_copy_slot=...)`.
                 Must match across peers. Slots are reserved only when capacity exceeds 1024 tokens per rank.
+            max_signals_per_channel: maximum combined dispatch and combine signals from one peer on one UCX channel
+                per cycle. Multi-domain buffers accept 2–16,384 and request a receive queue twice that size.
+                NIXL_UCX_RC_GDA_RX_QUEUE_LEN or UCX_RC_GDA_RX_QUEUE_LEN can override the depth. Each cycle
+                may use at most half the resulting queue.
             store: required Store used by default for `connect_ranks`; not accessed during construction.
             num_cpu_timeout_secs: timeout for CPU synchronization, in seconds.
             num_gpu_timeout_secs: timeout for GPU operations, in seconds.
@@ -379,6 +384,7 @@ class ElasticBuffer:
             max_num_scaleup_ranks,
             world_rank,
             num_nixl_channels,
+            max_signals_per_channel,
             uuid.uuid4().hex,
             num_experts_per_rank,
             num_launch_sms,

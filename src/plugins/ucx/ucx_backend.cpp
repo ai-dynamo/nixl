@@ -129,6 +129,8 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params, size_t nu
 
     const size_t num_device_channels =
         nixl::getBackendParamDefaulted(custom_params, "ucx_num_device_channels", 4u);
+    const uint32_t max_signals_per_channel =
+        nixl::getBackendParamDefaulted(custom_params, "ucx_max_signals_per_channel", 0u);
 
     nixl_ucx_vram_memtype_hint_t vram_memtype_hint_policy = nixl_ucx_vram_memtype_hint_t::AUTO;
     if (const auto opt = nixl::getBackendParamOptional<std::string>(
@@ -151,6 +153,7 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params, size_t nu
                                           num_workers,
                                           sync_mode,
                                           num_device_channels,
+                                          max_signals_per_channel,
                                           engine_config,
                                           localAgent,
                                           vram_memtype_hint_policy,
