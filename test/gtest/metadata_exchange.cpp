@@ -16,9 +16,11 @@
  */
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <arpa/inet.h>
 #include <cerrno>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <thread>
 #include <random>
@@ -742,6 +744,110 @@ TEST_F(MetadataExchangeTestFixture, SocketClosesOnPeerEOF) {
     dst.agent.reset();
     EXPECT_TRUE(wait_for([&] { return disconnects.count() == 1; }))
         << "The listener did not close the disconnected peer's socket";
+}
+
+namespace {
+    bool
+    readExactFd(int fd, void *buf, size_t len) {
+        auto *p = static_cast<uint8_t *>(buf);
+        size_t done = 0;
+        while (done < len) {
+            const ssize_t n = ::recv(fd, p + done, len - done, 0);
+            if (n > 0) {
+                done += static_cast<size_t>(n);
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+} // namespace
+
+TEST_F(MetadataExchangeTestFixture, SocketRetrySurvivesDisconnectDuringSend) {
+    auto &src = agents_[0];
+    src.createAgentBackend();
+    src.initAndRegisterBuffers(1000, 64);
+
+    nixl::scopedFd listen_fd(::socket(AF_INET, SOCK_STREAM, 0));
+    ASSERT_TRUE(listen_fd.valid());
+    const int reuse = 1;
+    ASSERT_EQ(::setsockopt(listen_fd.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)), 0);
+    const int rcvbuf = 4096;
+    ASSERT_EQ(::setsockopt(listen_fd.get(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)), 0);
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    ASSERT_EQ(::bind(listen_fd.get(), reinterpret_cast<sockaddr *>(&addr), sizeof(addr)), 0);
+    ASSERT_EQ(::listen(listen_fd.get(), 4), 0);
+
+    socklen_t addr_len = sizeof(addr);
+    ASSERT_EQ(::getsockname(listen_fd.get(), reinterpret_cast<sockaddr *>(&addr), &addr_len), 0);
+    const uint16_t port = ntohs(addr.sin_port);
+
+    nixl_opt_args_t send_args;
+    send_args.ipAddr = "127.0.0.1";
+    send_args.port = port;
+    ASSERT_EQ(src.agent->sendLocalMD(&send_args), NIXL_SUCCESS);
+
+    pollfd pfd{listen_fd.get(), POLLIN, 0};
+    ASSERT_GT(::poll(&pfd, 1, 3000), 0);
+    nixl::scopedFd conn1(::accept(listen_fd.get(), nullptr, nullptr));
+    ASSERT_TRUE(conn1.valid());
+
+    // Drain the initial frame so the outbound session is CONNECTED with wait_read armed.
+    uint64_t frame_len = 0;
+    ASSERT_TRUE(readExactFd(conn1.get(), &frame_len, sizeof(frame_len)));
+    ASSERT_GT(frame_len, 0u);
+    ASSERT_LT(frame_len, 1024u * 1024u);
+    std::string first_frame(frame_len, '\0');
+    ASSERT_TRUE(readExactFd(conn1.get(), first_frame.data(), frame_len));
+
+    // Queue > 8 MiB (exceeding Linux 4 MiB tcp_wmem max) so async_write stays parked on EPOLLOUT.
+    constexpr size_t target_bytes = 8ULL * 1024 * 1024;
+    const size_t burst_count = std::max<size_t>(20, (target_bytes / frame_len) + 20);
+    for (size_t i = 0; i < burst_count; ++i) {
+        ASSERT_EQ(src.agent->sendLocalMD(&send_args), NIXL_SUCCESS);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    const LogIgnoreGuard lig(
+        std::regex("\\[Peer: 127\\.0\\.0\\.1:" + std::to_string(port) +
+                   "\\] (send message|receive message size) failed with error: "));
+    const LogMessageCounter died("Peer session died. Cleaning up.");
+    conn1.reset();
+
+    // Retry interval is 1s; if double-onError kills the session, no reconnect arrives.
+    pfd.revents = 0;
+    const int reconnect_poll = ::poll(&pfd, 1, 2500);
+    ASSERT_GT(reconnect_poll, 0)
+        << "P2P peer never retried after disconnect during send (died count=" << died.count()
+        << ")";
+    EXPECT_EQ(died.count(), 0u);
+
+    nixl::scopedFd conn2(::accept(listen_fd.get(), nullptr, nullptr));
+    ASSERT_TRUE(conn2.valid());
+    pollfd pfd2{conn2.get(), POLLIN, 0};
+    ASSERT_GT(::poll(&pfd2, 1, 2000), 0) << "Reconnected peer sent no queued metadata";
+    uint64_t retry_len = 0;
+    ASSERT_TRUE(readExactFd(conn2.get(), &retry_len, sizeof(retry_len)));
+    ASSERT_GT(retry_len, 0u);
+    ASSERT_LT(retry_len, 1024u * 1024u);
+    std::string retry_frame(retry_len, '\0');
+    ASSERT_TRUE(readExactFd(conn2.get(), retry_frame.data(), retry_len));
+    EXPECT_TRUE(retry_frame.starts_with("NIXLCOMM:LOAD"));
+
+    // Drain remaining queued frames so graceful shutdown finishes immediately without errors.
+    std::thread drainer([fd = conn2.get()]() {
+        char buf[65536];
+        while (::recv(fd, buf, sizeof(buf), 0) > 0) {}
+    });
+    src.agent.reset();
+    drainer.join();
+    conn2.reset();
 }
 
 TEST_F(MetadataExchangeTestFixture, SocketExchangeIPv6) {
