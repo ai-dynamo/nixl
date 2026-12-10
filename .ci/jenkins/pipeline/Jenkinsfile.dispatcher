@@ -276,7 +276,7 @@ currentBuild.description = githubHelper.getBuildDescription()
 // PR's component set contains 'all' or any of the job's components; [] means
 // it runs only on 'all'.
 def leafJobs = [
-    'non-gpu':         [job: 'nixl-ci-non-gpu',            components: []],
+    'non-gpu':         [job: 'nixl-ci-non-gpu',            components: ['nixl_store']],
     'gpu':             [job: 'nixl-ci-gpu',                components: []],
     'cmx':             [job: 'nixl-ci-cmx',                components: []],
     'dl-gpu':          [job: 'nixl-ci-dl-gpu',             components: []],

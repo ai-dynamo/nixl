@@ -82,6 +82,13 @@ run_runtime_ep_test --plan '[[0,1],[0,1,2,3]]' --dtype nvfp4
 # 4. Short direct FP8 expansion
 run_runtime_ep_test --plan '[[0,1],[0,1,2,3]]' --dtype fp8
 
+# 5. BF16 zero-copy cases and quantized zero-copy dispatch at 2048 tokens per rank
+for dtype in bf16 fp8 nvfp4; do
+    port=$(get_next_tcp_port)
+    WORLD_SIZE=1 RANK=0 MASTER_ADDR=127.0.0.1 MASTER_PORT="$port" \
+        timeout 600 "${EP_PYTHON}" tests/elastic/test_zero_copy.py --dtype "$dtype"
+done
+
 # TODO: once the test can split the node into 2 domains of 2 GPUs (2x2, hybrid mode), keep tests 1-2 and:
 #   3. Direct/hybrid topology coverage: 2x2, default plan
 #      [[0,1,2,3],[0,1],[0,1,2,3],[0,2],[0,1,2,3],[1,3],[0,1,2,3],[2,3],[0,1,2,3],[0],[0,1,2,3]]

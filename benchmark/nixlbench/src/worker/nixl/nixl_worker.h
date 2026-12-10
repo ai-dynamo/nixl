@@ -26,6 +26,7 @@
 #include <vector>
 #include <optional>
 #include <memory>
+#include <span>
 #include <unistd.h>
 #include <functional>
 #include <nixl.h>
@@ -105,9 +106,9 @@ class xferBenchNixlWorker: public xferBenchWorker {
         void
         releaseMemView(nixlMemViewH &mvh);
         nixlMemViewH
-        prepareGPULocalView(const std::vector<std::vector<xferBenchIOV>> &local_iov_lists);
+        prepareGPULocalView(std::span<const std::vector<xferBenchIOV>> local_iov_lists);
         nixlMemViewH
-        prepareGPURemoteView(const std::vector<std::vector<xferBenchIOV>> &remote_iov_lists);
+        prepareGPURemoteView(std::span<const std::vector<xferBenchIOV>> remote_iov_lists);
         std::optional<xferBenchIOV>
         initCompletionCounterVram();
         bool
