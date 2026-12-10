@@ -93,6 +93,17 @@ namespace agent {
         }
     };
 
+    TEST(XferEntryEvents, CompressionPayloadIsOptionalPerDescriptor) {
+        const nixl_xfer_entry_events_t events{
+            {0, NIXL_SUCCESS, xferEntryEventDataCompression{17}},
+            {1, NIXL_SUCCESS, xferEntryEventDataCompression{0}},
+            {2, NIXL_SUCCESS},
+        };
+        EXPECT_EQ(std::get<xferEntryEventDataCompression>(events[0].data).compressedSize, 17u);
+        EXPECT_EQ(std::get<xferEntryEventDataCompression>(events[1].data).compressedSize, 0u);
+        EXPECT_TRUE(std::holds_alternative<std::monostate>(events[2].data));
+    }
+
     // Test that getXferStatus with entry_status returns NOT_SUPPORTED for backends without support
     TEST_F(getXferStatusListTest, ReturnsNotSupportedForDefaultBackend) {
         // Create backends on BOTH agents
@@ -134,9 +145,22 @@ namespace agent {
 
         nixl_opt_args_t create_extra_params;
         create_extra_params.backends.push_back(local_backend);
+        nixlXferReqH *req_hndl = nullptr;
+        create_extra_params.trackFlags = NIXL_BIT(31);
+        {
+            const LogIgnoreGuard expected_log(std::string("unknown transfer tracking flags"));
+            EXPECT_EQ(local_agent_->createXferReq(NIXL_WRITE,
+                                                  local_xfer_dlist,
+                                                  remote_xfer_dlist,
+                                                  remote_agent_name_out,
+                                                  req_hndl,
+                                                  &create_extra_params),
+                      NIXL_ERR_INVALID_PARAM);
+        }
+        ASSERT_EQ(req_hndl, nullptr);
+
         create_extra_params.trackFlags = NIXL_XFER_TRACK_ERRORS | NIXL_XFER_TRACK_SUCCESSES;
 
-        nixlXferReqH *req_hndl = nullptr;
         ASSERT_EQ(local_agent_->createXferReq(NIXL_WRITE,
                                               local_xfer_dlist,
                                               remote_xfer_dlist,
