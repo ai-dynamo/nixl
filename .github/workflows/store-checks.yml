@@ -96,7 +96,7 @@ jobs:
         run: |
           cargo-deny --version || cargo install --locked cargo-deny@0.19.0
           cargo-machete --version || cargo install --locked cargo-machete@0.9.1
-          cargo-deny -L error --all-features check licenses bans
+          cargo-deny --locked -L error --all-features check licenses bans
           cargo machete
 
       # libnixl is not installed, so nixl-sys builds its stub API and the
