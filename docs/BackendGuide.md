@@ -65,6 +65,12 @@ Some backends require a self connection for loopback, so connect and disconnect 
 
 Note that loadRemoteConnInfo does not initiate the connection, if the user wants to pre-establish the connection before the first transfer, there will be a call to the connect method. Another option when connect is called is when the backend has the `LOCAL` capability and a connection to the agent itself is called right after instantiation. During the time of the first transfer to an agent, if the connection was not pre-established, the backend should make the connection, either in prepXfer() or postXfer().
 
+NIXL handles these `createBackend` options for every backend:
+
+| Option key | Default | Description |
+| ---------- | ------- | ----------- |
+| `allow_local_connection` | `true` | Exactly `true` or `false`. With `false`, the `nixlBackendEngine` constructor removes `LOCAL` from the backend's capabilities, so the agent does not connect the backend to itself or use it within the agent. A loopback the backend sets up on its own does not change. `createBackend` fails with `NIXL_ERR_NOT_SUPPORTED` if the backend still reports `LOCAL` (for example by overriding `supportsLocal()`), and with `NIXL_ERR_INVALID_PARAM` if it has no `REMOTE` capability. |
+
 ### Memory Management:
 
 * registerMem(): Registers memory regions with the backend. Only a single contiguous memory descriptor, alongside the type of memory space is passed.

@@ -528,6 +528,16 @@ nixlAgent::createBackend(const nixl_backend_t &type,
         }
     }
 
+    bool allow_local = true;
+    if (const auto it = params.find(kAllowLocalConnectionParamName); it != params.end()) {
+        if (it->second != "true" && it->second != "false") {
+            NIXL_ERROR_FUNC << "invalid value '" << it->second << "' for "
+                            << kAllowLocalConnectionParamName << ", expected true or false";
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        allow_local = (it->second == "true");
+    }
+
     nixlBackendInitParams init_params;
     init_params.localAgent = data->name_;
     init_params.type = type;
@@ -561,6 +571,19 @@ nixlAgent::createBackend(const nixl_backend_t &type,
     if (backend->getInitErr()) {
         NIXL_ERROR_FUNC << "backend initialization error for '" << type << "'";
         return NIXL_ERR_BACKEND;
+    }
+
+    if (!allow_local) {
+        // An older plugin binary, or one that overrides supportsLocal(), may keep LOCAL
+        if (backend->supportsLocal()) {
+            NIXL_ERROR_FUNC << "backend '" << type << "' still reports LOCAL with "
+                            << kAllowLocalConnectionParamName << "=false";
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
+        if (!backend->supportsRemote()) {
+            NIXL_ERROR_FUNC << "backend '" << type << "' has no capability left without LOCAL";
+            return NIXL_ERR_INVALID_PARAM;
+        }
     }
 
     std::string conn_info;
