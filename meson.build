@@ -632,12 +632,6 @@ absl_strings_dep = dependency('absl_strings', required: false)
 absl_synchronization_dep = dependency('absl_synchronization', required: false)
 absl_time_dep = dependency('absl_time', required: false)
 
-if absl_base_dep.found() and not absl_log_dep.found()
-  error('Your Abseil version is too old: found absl_base but missing support for absl_log. ' +
-        'Cannot fallback to subproject because that would result in a mix of Abseil versions at runtime. ' +
-        'Please install a recent Abseil from source on your system and remove old libabsl & libabsl-dev packages.')
-endif
-
 # A lookup can also resolve to the subproject's static archives, e.g. with
 # --force-fallback-for=absl_base, so those must take the bundling path below too.
 absl_use_subproject = absl_base_dep.type_name() == 'internal'
@@ -645,6 +639,13 @@ foreach dep : [absl_log_dep, absl_log_initialize_dep, absl_flat_hash_map_dep, ab
                absl_statusor_dep, absl_strings_dep, absl_synchronization_dep, absl_time_dep]
   absl_use_subproject = absl_use_subproject or not dep.found() or dep.type_name() == 'internal'
 endforeach
+
+if absl_use_subproject and absl_base_dep.found() and absl_base_dep.type_name() != 'internal'
+  error('Your system Abseil is too old or incomplete: found absl_base but not all the components NIXL needs. ' +
+        'Cannot fallback to subproject because that would result in a mix of Abseil versions at runtime. ' +
+        'Please install a recent Abseil from source on your system and remove old libabsl & libabsl-dev packages, ' +
+        'or use --force-fallback-for=absl_base to build with the bundled Abseil only.')
+endif
 
 if absl_use_subproject
   message('System Abseil missing required components or fallback forced; using subproject')
