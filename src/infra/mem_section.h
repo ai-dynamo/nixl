@@ -25,6 +25,7 @@
 #include <set>
 #include <cassert>
 
+#include "absl/container/inlined_vector.h"
 #include "nixl_descriptors.h"
 #include "nixl.h"
 #include "backend/backend_engine.h"
@@ -109,6 +110,25 @@ public:
 
     bool
     overlapsAny(const nixlBasicDesc &query) const noexcept;
+
+    enum class slot : uint8_t { FREE, EXACT, OVERLAP };
+
+    [[nodiscard]] std::pair<size_t, slot>
+    findSlot(const nixlBasicDesc &query) const noexcept;
+
+    // Insert at the free position returned by findSlot for this descriptor.
+    void
+    addDescAt(size_t index, nixlSectionDesc &&desc);
+
+    size_t
+    size() const noexcept {
+        return descs.size();
+    }
+
+    void
+    eraseDescAt(size_t index) {
+        descs.erase(descs.begin() + index);
+    }
 
     void
     resize(const size_t &count) override;
@@ -222,36 +242,49 @@ class nixlLocalSection : public nixlMemSection {
 
 
 class nixlRemoteSection : public nixlMemSection {
-    private:
-        std::string agentName;
-        bool valid_{true};
+    // A tail append needs only the original size. Interior insertions also record
+    // their position so rollback can remove them in reverse insertion order.
+    struct Change {
+        section_map_t::iterator section;
+        size_t oldSize;
+        bool created;
+        std::vector<size_t> middle;
+    };
 
-        nixl_status_t addDescList (
-                           const nixl_reg_dlist_t &mem_elms,
-                           nixlBackendEngine *backend);
-    public:
-        explicit nixlRemoteSection(std::string agent_name) noexcept;
+    using changes_t = absl::InlinedVector<Change, 1>;
 
-        nixl_status_t loadRemoteData (nixlSerDes* deserializer,
-                                      backend_map_t &backendToEngineMap);
+    nixl_status_t
+    addDescList(const nixl_reg_dlist_t &descs, nixlBackendEngine *backend, changes_t &changes);
 
-        // When adding self as a remote agent for local operations
-        nixl_status_t
-        loadLocalData(nixlSecDescList mem_elms, nixlBackendEngine *backend);
-        void
-        removeLocalData(const nixl_reg_dlist_t &mem_elms, nixlBackendEngine &backend);
+    void
+    undo(const changes_t &changes) noexcept;
 
-        void
-        invalidate() noexcept {
-            valid_ = false;
-        }
+    std::string agentName;
+    bool valid_{true};
 
-        [[nodiscard]] bool
-        isValid() const noexcept {
-            return valid_;
-        }
+public:
+    explicit nixlRemoteSection(std::string agent_name) noexcept;
 
-        ~nixlRemoteSection();
+    nixl_status_t
+    loadRemoteData(nixlSerDes *deserializer, backend_map_t &backendToEngineMap);
+
+    // When adding self as a remote agent for local operations
+    nixl_status_t
+    loadLocalData(nixlSecDescList mem_elms, nixlBackendEngine *backend);
+    void
+    removeLocalData(const nixl_reg_dlist_t &mem_elms, nixlBackendEngine &backend);
+
+    void
+    invalidate() noexcept {
+        valid_ = false;
+    }
+
+    [[nodiscard]] bool
+    isValid() const noexcept {
+        return valid_;
+    }
+
+    ~nixlRemoteSection();
 };
 
 #endif
