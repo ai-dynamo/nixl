@@ -28,6 +28,10 @@
 
 constexpr size_t MAX_TELEMETRY_QUEUE_SIZE = 1000;
 
+// createBackend option for every backend: "true" (default) or "false". With "false" the
+// backend is created without the LOCAL capability, so the agent does not use it within itself.
+inline constexpr char kAllowLocalConnectionParamName[] = "allow_local_connection";
+
 // Base backend engine class for different backend implementations
 class nixlBackendEngine {
     private:
@@ -37,6 +41,20 @@ class nixlBackendEngine {
         std::vector<nixlTelemetryEvent> telemetryEvents_;
         std::mutex telemetryEventsMutex_;
         const nixl_backend_capability_t capabilities_;
+
+        // nixlAgent::createBackend has already checked that the value is "true" or "false";
+        // an engine built outside the agent keeps LOCAL for any value but "false".
+        [[nodiscard]] static nixl_backend_capability_t
+        withAllowLocalConnection(const nixl_b_params_t &params,
+                                 nixl_backend_capability_t capabilities) {
+            const auto it = params.find(kAllowLocalConnectionParamName);
+            if (it == params.end() || it->second != "false") {
+                return capabilities;
+            }
+            return static_cast<nixl_backend_capability_t>(
+                static_cast<uint64_t>(capabilities) &
+                ~static_cast<uint64_t>(nixl_backend_capability_t::LOCAL));
+        }
 
         [[nodiscard]] nixl_status_t
         notImplemented(nixl_backend_capability_t cap, const char *func) const {
@@ -93,7 +111,7 @@ class nixlBackendEngine {
             : backendType(init_params->type),
               customParams(init_params->customParams ? *init_params->customParams :
                                                        nixl_b_params_t{}),
-              capabilities_(capabilities),
+              capabilities_(withAllowLocalConnection(customParams, capabilities)),
               localAgent(init_params->localAgent),
               enableTelemetry_(init_params->enableTelemetry_) {}
 

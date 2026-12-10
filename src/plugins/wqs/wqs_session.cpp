@@ -4,6 +4,7 @@
 
 #include "common/nixl_log.h"
 #include "common/backend.h"
+#include "backend/backend_engine.h"
 
 #include <sys/un.h>
 
@@ -38,7 +39,8 @@ nixlWqsConfig::fromParams(const nixl_b_params_t &params) {
                                                             "max_batch_entries",
                                                             "payload_bytes",
                                                             "use_hugepages",
-                                                            "key_prefix"};
+                                                            "key_prefix",
+                                                            kAllowLocalConnectionParamName};
     for (const auto &[name, value] : params) {
         if (!keys.contains(name)) {
             throw std::invalid_argument("Unknown WQS parameter: " + name);

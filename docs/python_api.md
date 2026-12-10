@@ -54,6 +54,9 @@ See [UCX backend initialization options](BackendGuide.md#ucx-backend-initializat
 for the supported UCX keys and their semantics. Note that `ucx_error_handling_mode` influences
 UCP transport lane selection in addition to error reporting.
 
+Every backend also accepts `allow_local_connection` (`"true"` by default, or `"false"`); see
+[the backend guide](BackendGuide.md) for what `"false"` does.
+
 For `ucx_vram_memtype_hint`:
 
 - `auto` is the recommended default. It hints `ze-device` when the UCX context supports `ze-device` and none of `cuda`, `cuda-managed` or `rocm`, and otherwise leaves detection to UCX.

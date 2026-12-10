@@ -243,6 +243,7 @@ TEST(wqsConfigTest, RejectsInvalidAndUnknownParameters) {
     EXPECT_THROW((void)nixlWqsConfig::fromParams({{"typo", "1"}}), std::invalid_argument);
     EXPECT_TRUE(nixlWqsConfig::fromParams({}).useHugepages);
     EXPECT_FALSE(nixlWqsConfig::fromParams({{"use_hugepages", "false"}}).useHugepages);
+    EXPECT_NO_THROW((void)nixlWqsConfig::fromParams({{kAllowLocalConnectionParamName, "false"}}));
 }
 
 TEST_F(wqsEngineTest, ValidatesPayloadAgainstSdkCapacity) {
