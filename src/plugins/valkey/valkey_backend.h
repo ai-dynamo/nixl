@@ -196,10 +196,12 @@ private:
     std::vector<std::unique_ptr<worker>> workerState_;
     std::condition_variable startCv_;
 
+    mutable std::mutex regMutex_;
+    std::unordered_set<uint64_t> registeredObjectIds_;
+
     // DRAM regions, registered on every worker's client; a worker without one
     // registers on its next transfer. Deregistration waits for active use and for
     // GLIDE to release the memory.
-    mutable std::mutex regMutex_;
     std::unordered_map<uint64_t, memRegion> liveRegions_;
     mutable std::unordered_set<uint64_t> leakedRegions_;
     uint64_t nextRegion_ = 1;

@@ -45,23 +45,22 @@ public:
     }
 };
 
-// A DRAM region (its id in liveRegions_) or an object (key and length).
 class nixlValkeyMetadata : public nixlBackendMD {
 public:
     nixlValkeyMetadata(nixl_mem_t nixl_mem,
-                       uint64_t region_id,
+                       uint64_t registration_id,
                        uintptr_t addr,
                        size_t len,
                        std::string key)
         : nixlBackendMD(true),
           mem(nixl_mem),
-          regionId(region_id),
+          registrationId(registration_id),
           addr(addr),
           len(len),
           key(std::move(key)) {}
 
     nixl_mem_t mem;
-    uint64_t regionId;
+    uint64_t registrationId;
     uintptr_t addr;
     size_t len;
     std::string key;
@@ -206,7 +205,14 @@ nixlValkeyEngine::registerMem(const nixlBlobDesc &mem,
                               nixlBackendMD *&out) {
     out = nullptr;
     if (nixl_mem == OBJ_SEG) {
-        out = new nixlValkeyMetadata(OBJ_SEG, 0, 0, mem.len, objectKey(mem));
+        auto md =
+            std::make_unique<nixlValkeyMetadata>(OBJ_SEG, mem.devId, 0, mem.len, objectKey(mem));
+        std::lock_guard<std::mutex> lk(regMutex_);
+        if (!registeredObjectIds_.insert(mem.devId).second) {
+            NIXL_ERROR << "VALKEY: object devId " << mem.devId << " is already registered";
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        out = md.release();
         return NIXL_SUCCESS;
     }
     if (nixl_mem == DRAM_SEG) {
@@ -263,12 +269,15 @@ nixl_status_t
 nixlValkeyEngine::deregisterMem(nixlBackendMD *meta) {
     auto *md = static_cast<nixlValkeyMetadata *>(meta);
     nixl_status_t status = NIXL_SUCCESS;
-    if (md && md->mem == DRAM_SEG) {
+    if (md && md->mem == OBJ_SEG) {
+        std::lock_guard<std::mutex> lk(regMutex_);
+        registeredObjectIds_.erase(md->registrationId);
+    } else if (md && md->mem == DRAM_SEG) {
         {
             std::lock_guard<std::mutex> lk(regMutex_);
-            liveRegions_.erase(md->regionId);
+            liveRegions_.erase(md->registrationId);
         }
-        status = dropRegistrations(md->regionId);
+        status = dropRegistrations(md->registrationId);
     }
     delete md;
     return status;
@@ -434,7 +443,7 @@ nixlValkeyEngine::postXfer(const nixl_xfer_op_t &operation,
             if (addr < reg->addr || obj->len > reg->len || addr - reg->addr > reg->len - obj->len) {
                 return NIXL_ERR_INVALID_PARAM;
             }
-            jobs.push_back({operation, reg->regionId, obj->key, addr, obj->len, req});
+            jobs.push_back({operation, reg->registrationId, obj->key, addr, obj->len, req});
         }
 
         {

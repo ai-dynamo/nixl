@@ -308,6 +308,12 @@ glideClient::transfer(bool write,
                                                    checksum ? glide::Compute : glide::Skip,
                                                    0) :
                                    glide::rdma_get(handle_, k, key.size(), region, offset, len);
+    if (!r) {
+        NIXL_ERROR << "VALKEY: " << (write ? "write " : "read ") << key
+                   << " returned no RDMA result";
+        closed = true;
+        return NIXL_ERR_BACKEND;
+    }
     nixl_status_t st = NIXL_SUCCESS;
 
     if (r->error_message) {
