@@ -31,6 +31,7 @@ if is_variable('nvcomp_codec_dep')
     ]
     nvcomp_encode_test = executable('nvcomp_encode_test',
         ['nvcomp_encode_test.cpp', 'nvcomp_cuda_faults.cpp', '../main.cpp'],
+        objects: nvcomp_codec_lib.extract_objects('nvcomp_kernels.cu'),
         include_directories: nixl_inc_dirs,
         dependencies: [nvcomp_codec_dep, gtest_dep],
         link_language: 'cuda',
@@ -44,6 +45,7 @@ if is_variable('nvcomp_codec_dep')
 
     nvcomp_decode_test = executable('nvcomp_decode_test',
         ['nvcomp_decode_test.cpp', 'nvcomp_cuda_faults.cpp', '../main.cpp'],
+        objects: nvcomp_codec_lib.extract_objects('nvcomp_kernels.cu'),
         include_directories: nixl_inc_dirs,
         dependencies: [nvcomp_codec_dep, gtest_dep],
         link_language: 'cuda',
@@ -94,6 +96,7 @@ if is_variable('nvcomp_codec_dep')
 
     nvcomp_engine_test = executable('nvcomp_engine_test',
         ['nvcomp_engine_test.cpp', 'nvcomp_cuda_faults.cpp', '../main.cpp'],
+        objects: nvcomp_codec_lib.extract_objects('nvcomp_kernels.cu'),
         include_directories: [nixl_inc_dirs, utils_inc_dirs],
         dependencies: [nvcomp_engine_dep, gtest_dep],
         link_language: 'cuda',
