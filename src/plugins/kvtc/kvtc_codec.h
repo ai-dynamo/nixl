@@ -89,6 +89,9 @@ public:
             return NIXL_ERR_REPOST_ACTIVE;
         }
         status_ = start();
+        // A post that fails before any work starts reports no entry events.
+        posted_ = status_ >= NIXL_SUCCESS;
+        reported_ = false;
         return status_;
     }
 
@@ -107,20 +110,43 @@ public:
         return compress_;
     }
 
-    // Bytes written to the packed slots.
-    size_t
-    wireBytes() const noexcept {
-        return wireBytes_;
+    // Entry events the caller asked for when it created the request (opt_args->trackFlags).
+    void
+    setTrackFlags(nixl_xfer_track_flags_t flags) noexcept {
+        trackFlags_ = flags;
+    }
+
+    // Appends one terminal event per descriptor of the latest post, once it has finished.
+    // Descriptors complete together, so all of them share the request's status. A successful
+    // compression event carries the bytes written to that descriptor's packed slot.
+    nixl_status_t
+    appendEvents(nixl_xfer_entry_events_t &events) {
+        if (trackFlags_ == 0) {
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
+        const auto status = poll();
+        if (status == NIXL_IN_PROG || !posted_ || reported_) {
+            return status;
+        }
+        reported_ = true;
+        const bool success = status == NIXL_SUCCESS;
+        if (!(trackFlags_ & (success ? NIXL_XFER_TRACK_SUCCESSES : NIXL_XFER_TRACK_ERRORS))) {
+            return status;
+        }
+        for (size_t index = 0; index < chunks_.size(); ++index) {
+            xferEntryEvent event{index, status};
+            if (success && compress_) {
+                event.data = xferEntryEventDataCompression{chunks_[index].layout.wireBytes};
+            }
+            events.push_back(event);
+        }
+        return status;
     }
 
 protected:
     kvtcCodecRequest(bool compress, std::vector<kvtcChunk> chunks)
         : compress_(compress),
-          chunks_(std::move(chunks)) {
-        for (const auto &chunk : chunks_) {
-            wireBytes_ += chunk.layout.wireBytes;
-        }
-    }
+          chunks_(std::move(chunks)) {}
 
     const std::vector<kvtcChunk> &
     chunks() const noexcept {
@@ -143,8 +169,10 @@ protected:
 private:
     bool compress_;
     std::vector<kvtcChunk> chunks_;
-    size_t wireBytes_ = 0;
     nixl_status_t status_ = NIXL_ERR_NOT_ALLOWED;
+    nixl_xfer_track_flags_t trackFlags_ = 0;
+    bool posted_ = false;
+    bool reported_ = false;
 };
 
 class kvtcCodec {

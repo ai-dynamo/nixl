@@ -37,6 +37,7 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <ostream>
 #include <random>
@@ -44,6 +45,8 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
+#include <variant>
 #include <vector>
 
 #include <cuda_runtime_api.h>
@@ -518,10 +521,12 @@ namespace {
             auto opts = hints_;
             opts.customParam = custom;
             opts.skipDescMerge = true;
+            opts.trackFlags = NIXL_XFER_TRACK_SUCCESSES | NIXL_XFER_TRACK_ERRORS;
             out = nullptr;
             const auto status = agent_->createXferReq(op, local, remote, self, out, &opts);
             if (status == NIXL_SUCCESS) {
                 requests_.push_back(out);
+                descriptors_[out] = pairs.size();
             }
             return status;
         }
@@ -577,6 +582,7 @@ namespace {
         release(nixlXferReqH *request) {
             ASSERT_EQ(agent_->releaseXferReq(request), NIXL_SUCCESS);
             std::erase(requests_, request);
+            descriptors_.erase(request);
         }
 
         // Resets the slots of `spans` to the sentinel, then creates and posts an encode of them
@@ -593,13 +599,38 @@ namespace {
             ASSERT_TRUE(posted == NIXL_SUCCESS || posted == NIXL_IN_PROG) << posted;
         }
 
-        // Waits for a posted encode, returns its telemetry wire size and releases it.
+        // The request's entry events after it finished: one success per descriptor, in index
+        // order. Returns each descriptor's compressed size, or nothing for a decode.
+        void
+        readEvents(nixlXferReqH *request, size_t descriptors, std::vector<size_t> &sizes) {
+            nixl_xfer_entry_events_t events;
+            ASSERT_EQ(agent_->getXferStatus(request, events), NIXL_SUCCESS);
+            ASSERT_EQ(events.size(), descriptors);
+            sizes.clear();
+            for (size_t i = 0; i < events.size(); ++i) {
+                EXPECT_EQ(events[i].index, i);
+                EXPECT_EQ(events[i].status, NIXL_SUCCESS);
+                const auto *data = std::get_if<xferEntryEventDataCompression>(&events[i].data);
+                if (data) {
+                    sizes.push_back(data->compressedSize);
+                }
+            }
+            // Events are reported once.
+            nixl_xfer_entry_events_t again;
+            EXPECT_EQ(agent_->getXferStatus(request, again), NIXL_SUCCESS);
+            EXPECT_TRUE(again.empty());
+        }
+
+        // Waits for a posted encode, returns the compressed bytes of all its descriptors, from
+        // their entry events, and releases it.
         void
         finishEncode(nixlXferReqH *request, size_t &wire) {
             ASSERT_EQ(waitFor(request), NIXL_SUCCESS);
-            nixl_xfer_telem_t telemetry{};
-            ASSERT_EQ(agent_->getXferTelemetry(request, telemetry), NIXL_SUCCESS);
-            wire = telemetry.totalBytes;
+            std::vector<size_t> sizes;
+            ASSERT_NO_FATAL_FAILURE(readEvents(request, descriptors_.at(request), sizes));
+            ASSERT_EQ(sizes.size(), descriptors_.at(request))
+                << "every encoded descriptor has a size";
+            wire = std::accumulate(sizes.begin(), sizes.end(), size_t{0});
             ASSERT_NO_FATAL_FAILURE(release(request));
         }
 
@@ -613,10 +644,13 @@ namespace {
         void
         finishDecode(nixlXferReqH *request) {
             ASSERT_EQ(waitFor(request), NIXL_SUCCESS);
+            std::vector<size_t> sizes;
+            ASSERT_NO_FATAL_FAILURE(readEvents(request, descriptors_.at(request), sizes));
+            EXPECT_TRUE(sizes.empty()) << "a decode reports no compressed size";
             ASSERT_NO_FATAL_FAILURE(release(request));
         }
 
-        // Runs one encode to completion and returns the wire size reported by telemetry.
+        // Runs one encode to completion and returns its compressed size.
         void
         encode(size_t first_row, size_t rows, const std::string &custom, size_t &wire) {
             nixlXferReqH *request = nullptr;
@@ -860,6 +894,7 @@ namespace {
         nixlBackendH *backend_ = nullptr;
         nixl_opt_args_t hints_{};
         std::vector<nixlXferReqH *> requests_;
+        std::unordered_map<nixlXferReqH *, size_t> descriptors_; // per request, from creation
         std::byte *plain_ = nullptr; // source of encodes (A)
         std::byte *packed_ = nullptr; // packed slots, chunk i's slot at chunk i's offset (P)
         std::byte *decoded_ = nullptr; // destination of decodes (B)
@@ -949,7 +984,9 @@ namespace {
         nixl_mem_list_t mems;
         nixl_b_params_t backend_params;
         ASSERT_EQ(agent_->getBackendParams(backend_, mems, backend_params), NIXL_SUCCESS);
-        EXPECT_EQ(std::to_string(wire), backend_params.at("compressed_block_bytes"));
+        // compressed_block_bytes bounds a block: one away from position 0 has no sinks and can
+        // be smaller.
+        EXPECT_LE(wire, std::stoull(backend_params.at("compressed_block_bytes")));
 
         ASSERT_NO_FATAL_FAILURE(decode(first, rows, params(seq0, std::nullopt)));
         expectDecodedMatchesOracle(expected, first, rows);
@@ -1445,14 +1482,16 @@ namespace {
         nixl_mem_list_t mems;
         nixl_b_params_t backend_params;
         ASSERT_EQ(agent_->getBackendParams(backend_, mems, backend_params), NIXL_SUCCESS);
-        EXPECT_EQ(std::to_string(wire),
-                  std::to_string(3 * std::stoull(backend_params.at("compressed_block_bytes"))));
+        size_t expected_wire = 0;
         for (size_t i = 0; i < blocks.size(); ++i) {
             SCOPED_TRACE(blocks[i]);
-            EXPECT_EQ(wireOf(expected[i]),
+            // compressed_block_bytes bounds each block (see OneBlockWithoutBase...).
+            EXPECT_LE(wireOf(expected[i]),
                       std::stoull(backend_params.at("compressed_block_bytes")));
+            expected_wire += wireOf(expected[i]);
             expectSlotMatchesOracle(expected[i]);
         }
+        EXPECT_EQ(wire, expected_wire);
         ASSERT_NO_FATAL_FAILURE(startDecode(spans, p, request));
         ASSERT_NO_FATAL_FAILURE(finishDecode(request));
         for (size_t i = 0; i < blocks.size(); ++i) {
@@ -1550,7 +1589,8 @@ namespace {
                                             {{"kvtc_config_path", json.string()},
                                              {"rank_id", rank},
                                              {"cuda_device", "0"},
-                                             {"block_size", std::to_string(block_rows)}},
+                                             {"block_size", std::to_string(block_rows)},
+                                             {"kv_layout", "token_major"}},
                                             out.backend);
         }
 

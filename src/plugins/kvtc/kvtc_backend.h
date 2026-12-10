@@ -38,11 +38,6 @@ public:
     static nixl_b_params_t
     getPluginParams();
 
-    bool
-    isTransformingData() const override {
-        return true;
-    }
-
     nixl_mem_list_t
     getSupportedMems() const override;
 
@@ -79,7 +74,7 @@ public:
     nixl_status_t
     releaseReqH(nixlBackendReqH *handle) const override;
     nixl_status_t
-    getXferTotalBytes(nixlBackendReqH *handle, size_t *out) const override;
+    checkXferEvents(nixlBackendReqH *handle, nixl_xfer_entry_events_t &events) const override;
 
 private:
     struct initConfig;

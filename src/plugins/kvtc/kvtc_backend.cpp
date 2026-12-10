@@ -160,7 +160,8 @@ nixlKvtcEngine::nixlKvtcEngine(const nixlBackendInitParams *init_params)
     : nixlKvtcEngine(initConfig(*init_params)) {}
 
 nixlKvtcEngine::nixlKvtcEngine(initConfig config)
-    : nixlBackendEngine(config.backendParams(), nixl_backend_capability_t::LOCAL),
+    : nixlBackendEngine(config.backendParams(),
+                        nixl_backend_capability_t::LOCAL | nixl_backend_capability_t::TRANSFORM),
       compressor_(std::move(config.compressor)),
       decompressor_(std::move(config.decompressor)) {}
 
@@ -272,6 +273,7 @@ nixlKvtcEngine::prepXfer(const nixl_xfer_op_t &operation,
 
     try {
         auto prepared = codec->prepare(compress, local.getType(), std::move(chunks));
+        prepared->setTrackFlags(opt_args ? opt_args->trackFlags : 0);
         auto *raw = prepared.get();
         const std::lock_guard lock(requestsMutex_);
         requests_.emplace(raw, std::move(prepared));
@@ -320,17 +322,9 @@ nixlKvtcEngine::releaseReqH(nixlBackendReqH *handle) const {
 }
 
 nixl_status_t
-nixlKvtcEngine::getXferTotalBytes(nixlBackendReqH *handle, size_t *out) const {
-    if (!handle || !out) {
+nixlKvtcEngine::checkXferEvents(nixlBackendReqH *handle, nixl_xfer_entry_events_t &events) const {
+    if (!handle) {
         return NIXL_ERR_INVALID_PARAM;
     }
-    const auto &req = *static_cast<const kvtcCodecRequest *>(handle);
-    if (!req.isCompression()) {
-        return NIXL_ERR_NOT_SUPPORTED;
-    }
-    if (req.status() != NIXL_SUCCESS) {
-        return req.status();
-    }
-    *out = req.wireBytes();
-    return NIXL_SUCCESS;
+    return static_cast<kvtcCodecRequest *>(handle)->appendEvents(events);
 }

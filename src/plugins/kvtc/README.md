@@ -111,8 +111,11 @@ The operations runtime cuts a descriptor that is larger than one of its slots (3
 chunks. Such a descriptor, a single block of that size included, needs `base_addr`.
 
 Local and remote descriptors have equal lengths. The packed descriptor holds the compressed
-bytes at its start; `getXferTotalBytes` (or the transfer telemetry) reports how many. They never
-exceed the plain length.
+bytes at its start, never more than the plain length. To learn how many, create the request with
+`trackFlags` including `NIXL_XFER_TRACK_SUCCESSES` and read the events from
+`getXferStatus(request, events)`: each WRITE descriptor's event carries
+`xferEntryEventDataCompression::compressedSize`. Descriptors of one request finish together, so
+they share its status. Transfer telemetry counts plain bytes.
 
 Compression leaves the source unchanged. Decompression must use the calibration, `block_size`,
 `batch_seq_offset` and chunk boundaries that were used for compression, with the base range

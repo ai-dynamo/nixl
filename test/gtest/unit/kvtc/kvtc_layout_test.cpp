@@ -402,16 +402,16 @@ namespace test {
             // Block 1 rows 6-7 then block 2 rows 0-1: two value segments at block positions.
             layout = planChunk(g, base + 384 + 6 * 48, 4 * 48, base, 3);
             ASSERT_TRUE(layout.has_value());
-            expected = {seg(false, 0, 2, 17, 0, 52), seg(false, 96, 2, 19, 52, 52)};
+            expected = {seg(false, 0, 2, 17, 0, 44), seg(false, 96, 2, 19, 44, 44)};
             EXPECT_EQ(layout->segments, expected);
-            EXPECT_EQ(layout->wireBytes, 104U);
+            EXPECT_EQ(layout->wireBytes, 88U);
 
-            // Several blocks.
+            // Several blocks: only the block at absolute position 0 carries sinks.
             layout = planChunk(g, base, 3 * 384, base, 0);
             ASSERT_TRUE(layout.has_value());
-            expected = {seg(false, 0, 8, 0, 0, 172),
-                        seg(false, 384, 8, 8, 172, 172),
-                        seg(false, 768, 8, 16, 344, 172)};
+            expected = {seg(false, 0, 8, 0, 0, 172, true),
+                        seg(false, 384, 8, 8, 172, 164),
+                        seg(false, 768, 8, 16, 336, 164)};
             EXPECT_EQ(layout->segments, expected);
             expectWellFormed(g, *layout, 3 * 384);
         }
