@@ -123,3 +123,9 @@ steps:
     timeout: "${TEST_TIMEOUT}"
     run: |
       .gitlab/test_rust.sh ${NIXL_INSTALL_DIR}
+
+  - name: Test Store smoke
+    parallel: false
+    timeout: "${TEST_TIMEOUT}"
+    run: |
+      .gitlab/test_store_smoke.sh ${NIXL_INSTALL_DIR}
