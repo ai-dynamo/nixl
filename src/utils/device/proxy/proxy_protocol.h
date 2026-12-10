@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -35,6 +35,7 @@
 enum class nixl_proxy_opcode_t : uint8_t {
     PUT = 0,
     ATOMIC_ADD = 1,
+    GET = 2,
 };
 
 enum class nixl_proxy_control_state_t : uint32_t {
@@ -80,26 +81,27 @@ nixlProxyDeviceMemViewBytes(size_t ptr_count, size_t peer_count) {
 }
 
 /**
- * A GPU-submitted PUT or atomic-add operation for the CPU proxy to execute.
+ * A GPU-submitted PUT, GET, or atomic-add operation for the CPU proxy to execute.
  *
  * What each field means, by opcode:
  *
- *   | field      | PUT                     | ATOMIC_ADD          |
- *   |------------|-------------------------|---------------------|
- *   | operand    | source offset           | value to add        |
- *   | dst_offset | destination offset      | counter offset      |
- *   | size       | bytes                   | unused              |
- *   | src_view   | source view token       | unused              |
- *   | src_index  | source descriptor       | unused              |
- *   | dst_view   | destination view token  | counter view token  |
- *   | dst_index  | destination descriptor  | counter descriptor  |
+ *   | field      | PUT                     | GET                      | ATOMIC_ADD         |
+ *   |------------|-------------------------|--------------------------|--------------------|
+ *   | operand    | local source offset     | remote source offset     | value to add       |
+ *   | dst_offset | remote dest offset      | local dest offset        | counter offset     |
+ *   | size       | bytes                   | bytes                    | unused             |
+ *   | src_view   | local source view token | remote source view token | unused             |
+ *   | src_index  | local source descriptor | remote source descriptor | unused             |
+ *   | dst_view   | remote dest view token  | local dest view token    | counter view token |
+ *   | dst_index  | remote dest descriptor  | local dest descriptor    | counter descriptor |
  *
- * The ring the command is written into implies its channel and peer.
+ * The ring the command is written into implies its channel and peer. For PUT, the peer is the
+ * remote destination; for GET, the peer is the remote source.
  * For ATOMIC_ADD the size field is unused and the host uses 8 bytes.
  */
 struct alignas(64) nixlProxyCommand {
     uint64_t op_idx = 0;
-    uint64_t operand = 0; // PUT: source offset; ATOMIC_ADD: value.
+    uint64_t operand = 0; // PUT: local source offset; GET: remote source offset; ATOMIC_ADD: value.
     uint64_t dst_offset = 0;
     uint64_t size = 0;
     uint64_t src_view = 0;
@@ -110,7 +112,9 @@ struct alignas(64) nixlProxyCommand {
     /** Reserved. Keeps the command 64 bytes. */
     uint8_t reserved[7] = {};
 
-    /** PUT: byte offset into the source descriptor. */
+    /** PUT: byte offset into the local source descriptor; GET: byte offset into the remote source
+     *  descriptor.
+     */
     NIXL_PROXY_PROTO_FN uint64_t
     sourceOffset() const {
         return operand;

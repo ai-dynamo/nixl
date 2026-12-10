@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -58,6 +58,9 @@ public:
         switch (submission.opcode) {
         case nixl_proxy_opcode_t::PUT:
             status = postPut(submission, worker_id, req);
+            break;
+        case nixl_proxy_opcode_t::GET:
+            status = postGet(submission, worker_id, req);
             break;
         case nixl_proxy_opcode_t::ATOMIC_ADD:
             status = postAtomicAdd(submission, worker_id, req);
@@ -189,6 +192,39 @@ private:
                          rmd->getRkey(worker_id),
                          submission.size,
                          req);
+    }
+
+    /** Post one get on the endpoint that reaches the submission's peer. */
+    nixl_status_t
+    postGet(const nixl::proxyBackendSubmission &submission,
+            size_t worker_id,
+            nixlUcxReq &req) const {
+        req = nullptr;
+        const nixlMetaDesc &local = submission.local;
+        const nixlMetaDesc &remote = submission.remote;
+
+        if (local.len != submission.size || remote.len != submission.size) {
+            return NIXL_ERR_INVALID_PARAM;
+        }
+
+        if (worker_id >= workers_.size()) {
+            return NIXL_ERR_INVALID_PARAM;
+        }
+
+        auto *lmd = static_cast<nixlUcxPrivateMetadata *>(local.metadataP);
+        auto *rmd = static_cast<nixlUcxPublicMetadata *>(remote.metadataP);
+        if (lmd == nullptr || rmd == nullptr || rmd->conn == nullptr) {
+            return NIXL_ERR_INVALID_PARAM;
+        }
+
+        auto &ep = rmd->conn->getEp(worker_id);
+        return ep->read(static_cast<uint64_t>(remote.addr),
+                        rmd->getRkey(worker_id),
+                        reinterpret_cast<void *>(local.addr),
+                        // nixlUcxEp::read takes a non-const nixlUcxMem but only reads it.
+                        const_cast<nixlUcxMem &>(lmd->getMem()),
+                        submission.size,
+                        req);
     }
 
     nixl_status_t

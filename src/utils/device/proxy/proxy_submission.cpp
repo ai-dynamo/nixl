@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -71,9 +71,11 @@ resolveSubmission(const nixlProxyCommand &command,
                   proxyBackendSubmission &out) noexcept {
     bool known_opcode = false;
     bool needs_source = false;
+    const bool is_get = command.opcode == nixl_proxy_opcode_t::GET;
     size_t transfer_size = 0;
     switch (command.opcode) {
     case nixl_proxy_opcode_t::PUT:
+    case nixl_proxy_opcode_t::GET:
         known_opcode = true;
         needs_source = true;
         transfer_size = command.size;
@@ -95,7 +97,7 @@ resolveSubmission(const nixlProxyCommand &command,
                                       command.dst_index,
                                       command.dst_offset,
                                       transfer_size,
-                                      /*want_remote=*/true,
+                                      /*want_remote=*/!is_get,
                                       dst_desc);
     if (status != NIXL_SUCCESS) {
         return status;
@@ -108,25 +110,44 @@ resolveSubmission(const nixlProxyCommand &command,
     prepared.peer_index = peer;
     prepared.size = transfer_size;
     prepared.value = needs_source ? 0 : command.atomicValue();
-    prepared.remote = dst_desc->desc;
-    prepared.remote.addr += command.dst_offset;
-    prepared.remote.len = transfer_size;
 
+    const proxyHostView::storedDesc *src_desc = nullptr;
     if (needs_source) {
-        const proxyHostView::storedDesc *src_desc = nullptr;
         status = lookupDesc(command.src_view,
                             command.src_index,
                             command.sourceOffset(),
                             transfer_size,
-                            /*want_remote=*/false,
+                            /*want_remote=*/is_get,
                             src_desc);
         if (status != NIXL_SUCCESS) {
             return status;
         }
+    }
+
+    switch (command.opcode) {
+    case nixl_proxy_opcode_t::PUT:
+        prepared.remote = dst_desc->desc;
+        prepared.remote.addr += command.dst_offset;
+        prepared.remote.len = transfer_size;
 
         prepared.local = src_desc->desc;
         prepared.local.addr += command.sourceOffset();
         prepared.local.len = transfer_size;
+        break;
+    case nixl_proxy_opcode_t::GET:
+        prepared.remote = src_desc->desc;
+        prepared.remote.addr += command.sourceOffset();
+        prepared.remote.len = transfer_size;
+
+        prepared.local = dst_desc->desc;
+        prepared.local.addr += command.dst_offset;
+        prepared.local.len = transfer_size;
+        break;
+    case nixl_proxy_opcode_t::ATOMIC_ADD:
+        prepared.remote = dst_desc->desc;
+        prepared.remote.addr += command.dst_offset;
+        prepared.remote.len = transfer_size;
+        break;
     }
 
     out = prepared;

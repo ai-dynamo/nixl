@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -80,7 +80,8 @@ putAndComplete(const memViewElem &src,
     auto status = put(src, dst, bytes, channel_id, put_flags, &xfer_status);
     assert(status == NIXL_IN_PROG);
     if (put_flags & flags::defer) {
-        status = flush(dst.mvh, channel_id);
+        xferStatusH flush_status;
+        status = flush(dst.mvh, channel_id, flush_status);
         assert(status == NIXL_SUCCESS);
     } else {
         waitPostedWithSystemFence(status, xfer_status);
@@ -124,6 +125,20 @@ putFlushKernel(void *src_mvh,
     const memViewElem src{src_mvh, 0, 0};
     const memViewElem dst{dst_mvh, 0, 0};
     putAndComplete(src, dst, bytes, channel_id, put_flags);
+}
+
+__global__ void
+getKernel(void *dst_mvh, void *src_mvh, size_t bytes, size_t chunk, unsigned channel_id) {
+    assert(threadIdx.x == 0);
+    // Pull the remote source into the local destination in chunk-sized pieces.
+    for (size_t off = 0; off < bytes; off += chunk) {
+        const memViewElem dst{dst_mvh, 0, off};
+        const memViewElem src{src_mvh, 0, off};
+        xferStatusH xfer_status;
+        const nixl_status_t status = get(dst, src, chunk, channel_id, 0, &xfer_status);
+        assert(status == NIXL_IN_PROG);
+        waitPostedWithSystemFence(status, xfer_status);
+    }
 }
 
 void
@@ -240,6 +255,53 @@ TEST_P(test, putChannel) {
     waitForData(dst_mbs[1], src_mbs[0]);
     EXPECT_EQ(src_mbs[0], dst_mbs[0]);
     EXPECT_EQ(src_mbs[0], dst_mbs[1]);
+}
+
+// These GET tests run only with the CPU proxy; otherwise they do nothing. The sender pulls from the
+// receiver's registered memory.
+TEST_P(test, getOffset) {
+    if (!isProxy()) {
+        return;
+    }
+    std::vector<memBuffer> remote_mbs;
+    remote_mbs.emplace_back(memBuffer{size, &test_value});
+    std::vector<memBuffer> local_mbs;
+    local_mbs.emplace_back(memBuffer{size});
+
+    void *dst_mvh = prepLocalMemView(local_mbs);
+    void *src_mvh = prepRemoteMemView(remote_mbs);
+
+    getKernel<<<1, 1>>>(dst_mvh, src_mvh, size, half_size, 0);
+    const cudaError_t launch_status = cudaGetLastError();
+    ASSERT_EQ(launch_status, cudaSuccess) << cudaGetErrorString(launch_status);
+
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    waitForData(local_mbs[0], remote_mbs[0]);
+    EXPECT_EQ(local_mbs[0], remote_mbs[0]);
+}
+
+TEST_P(test, getChannel) {
+    if (!isProxy()) {
+        return;
+    }
+    constexpr size_t bytes = 4 * 1024;
+    const std::vector<uint64_t> pattern(bytes / sizeof(test_value), test_value);
+    std::vector<memBuffer> remote_mbs;
+    remote_mbs.emplace_back(memBuffer{bytes, pattern.data()});
+    std::vector<memBuffer> local_mbs;
+    local_mbs.emplace_back(memBuffer{bytes});
+
+    void *dst_mvh = prepLocalMemView(local_mbs);
+    void *src_mvh = prepRemoteMemView(remote_mbs);
+
+    // Non-default channel, single 4 KiB get.
+    getKernel<<<1, 1>>>(dst_mvh, src_mvh, bytes, bytes, 1);
+    const cudaError_t launch_status = cudaGetLastError();
+    ASSERT_EQ(launch_status, cudaSuccess) << cudaGetErrorString(launch_status);
+
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    waitForData(local_mbs[0], remote_mbs[0]);
+    EXPECT_EQ(local_mbs[0], remote_mbs[0]);
 }
 
 TEST_P(test, deferredPutFlush) {
