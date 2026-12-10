@@ -23,10 +23,10 @@ ARG ARCH="x86_64"
 ARG MANYLINUX_IMAGE="quay.io/pypa/manylinux_2_28"
 ARG MANYLINUX_IMAGE_TAG="2026.06.06-1"
 # CUDA toolkit provider: a public NGC CUDA *devel* image, el8/ubi8 to match
-# the AlmaLinux-8 manylinux base. 13.4 matches the CUDA 13 container images;
+# the AlmaLinux-8 manylinux base. 13.5 matches the CUDA 13 container images;
 # 13.2 is the minimum for cuObject support.
 ARG BASE_IMAGE="nvcr.io/nvidia/cuda"
-ARG BASE_IMAGE_TAG="13.4.2-devel-ubi8"
+ARG BASE_IMAGE_TAG="13.5.1-devel-ubi8"
 # When overridden to an Artifactory URL, the wheel stage pulls the pre-built deps
 # image instead of building wheel_base locally (CI caching). Default builds wheel_base here.
 ARG wheel_base=wheel_base

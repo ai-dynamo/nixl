@@ -14,13 +14,13 @@
 # limitations under the License.
 
 ARG BASE_IMAGE="nvcr.io/nvidia/cuda-dl-base"
-ARG BASE_IMAGE_TAG="26.08-cuda13.4-devel-ubuntu24.04"
+ARG BASE_IMAGE_TAG="26.11-cuda13.5-devel-ubuntu24.04"
 ARG OS
 ARG APT_MIRROR=""
 # 3FS revision to build the client library from.
 ARG HF3FS_REF="22fca04564c7cc230fd8b9523b8b92864e1dad47"
 # libcuobjclient dev image used by the cuobj_dev stage below.
-ARG CUOBJ_DEV_IMAGE="nvcr.io/nvidia/cuda-dl-base:26.08-cuda13.4-inference-devel-ubuntu24.04"
+ARG CUOBJ_DEV_IMAGE="nvcr.io/nvidia/cuda-dl-base:26.11-cuda13.5-inference-devel-ubuntu24.04"
 
 # Builder stage: build the 3FS client library (libhf3fs_api_shared.so + hf3fs_usrbio.h)
 # from source. The artifacts are copied into the final stage so the HF3FS plugin

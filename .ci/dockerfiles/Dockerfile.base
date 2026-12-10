@@ -6,7 +6,7 @@
 #   docker build -f .ci/dockerfiles/Dockerfile.ci -t nixl-ci .
 #
 
-ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.08-py3
+ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.11-py3
 ARG INFINIA_LIBS_IMAGE=il.artifactory.nvidia.com/sw-nbu-swx-nixl-docker-local/static/infinia-libs:v2.5.0-rcx.1
 
 # Stage that just holds the pre-fetched DDN Infinia libraries.
