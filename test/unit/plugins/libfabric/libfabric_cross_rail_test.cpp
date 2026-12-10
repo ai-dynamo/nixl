@@ -39,8 +39,9 @@
 //
 // With shm on, libfabric 2.5 to 2.7 segfault in shm progress on a cross-rail READ within one
 // process; libfabric 2.8 fixes it (ofiwg/libfabric 7549ff0ec, "prov/shm: Map same-process peers
-// to endpoints in smr_map_to_region"). The test therefore needs libfabric 2.8 or later when shm
-// is on, and exits 77 (skipped) on older versions; with shm off it runs on any version.
+// to endpoints in smr_map_to_region"). On those versions with shm on, the test skips only the
+// cross-rail READs: section 1 and the cross-rail WRITEs, which the EAGAIN deadlock affects, still
+// run. With shm off, or on libfabric 2.8 or later, everything runs.
 
 #include <algorithm>
 #include <atomic>
@@ -156,6 +157,9 @@ struct Span {
 
 // Number of cross-rail sections that ran; the test exits 77 (skipped) if none did.
 static int g_cross_rail_sections = 0;
+
+// Why cross-rail READs are skipped (shm on and libfabric older than 2.8), or empty if they run
+static string g_cross_rail_read_skip;
 
 using RailPair = pair<size_t, size_t>; // (initiator rail, target rail)
 
@@ -384,6 +388,10 @@ runSections(nixlLibfabricEngine *engine, const string &self, const string &mode)
             if (!cross) {
                 break;
             }
+            if (op == NIXL_READ && !g_cross_rail_read_skip.empty()) {
+                printSkip(mode, "section 2 READ", g_cross_rail_read_skip);
+                continue;
+            }
             memset(src.ptr(), 0xa5, len);
             memset(dst.ptr(), 0x00, len);
             copyToSelf(engine,
@@ -416,6 +424,10 @@ runSections(nixlLibfabricEngine *engine, const string &self, const string &mode)
         for (nixl_xfer_op_t op : {NIXL_WRITE, NIXL_READ}) {
             if (!cross) {
                 break;
+            }
+            if (op == NIXL_READ && !g_cross_rail_read_skip.empty()) {
+                printSkip(mode, "section 3 READ", g_cross_rail_read_skip);
+                continue;
             }
             const auto t0 = steady_clock::now();
             for (int i = 0; i < iterations; ++i) {
@@ -462,12 +474,12 @@ int
 main() {
     const uint32_t version = fi_version();
     if (shmTransferEnabled() && FI_VERSION_LT(version, FI_VERSION(2, 8))) {
-        cout << "libfabric_cross_rail_test SKIP: shm is on and libfabric is " << FI_MAJOR(version)
-             << "." << FI_MINOR(version)
-             << "; this test needs libfabric 2.8 or later with shm (2.5 to 2.7 segfault in shm "
-                "progress on a cross-rail READ), or FI_EFA_ENABLE_SHM_TRANSFER=0"
+        g_cross_rail_read_skip = "shm is on and libfabric is " + to_string(FI_MAJOR(version)) +
+            "." + to_string(FI_MINOR(version)) +
+            ": 2.5 to 2.7 segfault in shm progress on a cross-rail READ (fixed in 2.8; "
+            "FI_EFA_ENABLE_SHM_TRANSFER=0 runs it)";
+        cout << "libfabric_cross_rail_test: cross-rail READs skipped, " << g_cross_rail_read_skip
              << endl;
-        return 77; // meson: skipped
     }
     startWatchdog();
     for (const bool progress_thread : {true, false}) {
