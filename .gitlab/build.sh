@@ -202,6 +202,30 @@ else
       rm -rf "hiredis-${HIREDIS_VERSION}" "hiredis-${HIREDIS_VERSION}.tar.gz" \
     )
 
+    # Build the public WQS mock SDK (libwqs_store.so + shared_client.h): an in-process stand-in
+    # for the WQS SharedClient SDK that lets the WQS plugin be built and tested without a WQS
+    # cluster. Pinned for reproducibility; the legacy KVCache mock is not needed.
+    WQS_MOCK_REF="9c7b464a8e2c0ba9f333846cb57b578cad9294b8"
+    ( \
+      cd "${BUILD_TMP}" && \
+      wget -q --tries=3 "https://github.com/expontech/wqs_mock/archive/${WQS_MOCK_REF}.tar.gz" \
+          -O "wqs_mock-${WQS_MOCK_REF}.tar.gz" && \
+      tar -xzf "wqs_mock-${WQS_MOCK_REF}.tar.gz" && \
+      cd "wqs_mock-${WQS_MOCK_REF}" && \
+      cmake -S . -B build \
+          "${DEPS_SANITIZE_CMAKE_ARGS[@]}" \
+          -DCMAKE_INSTALL_PREFIX="${INSTALL_DIR}" \
+          -DCMAKE_INSTALL_LIBDIR=lib \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DWQS_MOCK_BUILD_LEGACY=OFF && \
+      cmake --build build -j"$NPROC" && \
+      ctest --test-dir build --output-on-failure && \
+      cmake --install build && \
+      $SUDO ldconfig && \
+      cd "${BUILD_TMP}" && \
+      rm -rf "wqs_mock-${WQS_MOCK_REF}" "wqs_mock-${WQS_MOCK_REF}.tar.gz" \
+    )
+
     # Install python dependencies and upgrade to latest version
     $SUDO pip3 --no-cache-dir install --break-system-packages \
         meson meson-python pybind11 patchelf \
@@ -555,8 +579,12 @@ else
         printf "[binaries]\npython = '%s'\n" "${NIXL_PYTHON}" > "${NIXL_PYTHON_NATIVE_FILE}"
         NIXL_PYTHON_ARGS=(--native-file "${NIXL_PYTHON_NATIVE_FILE}" -Dpython.install_env=venv)
     fi
+    # Point meson at the wqs_mock in INSTALL_DIR. Every image that runs this script got the mock
+    # from the dependency build above, so the flags are always passed: a broken mock install then
+    # fails the build instead of silently skipping the plugin.
+    WQS_BUILD_ARGS="-Dwqs_inc_path=${INSTALL_DIR}/include -Dwqs_lib_path=${INSTALL_DIR}/lib"
     # shellcheck disable=SC2086
-    meson setup "${NIXL_PYTHON_ARGS[@]}" ${NIXL_BUILD_DIR} --prefix=${INSTALL_DIR} -Ducx_path=${UCX_INSTALL_DIR} -Dbuild_docs=true -Drust=false ${EXTRA_BUILD_ARGS} -Dlibfabric_path="${LIBFABRIC_INSTALL_DIR}" --buildtype=debug
+    meson setup "${NIXL_PYTHON_ARGS[@]}" ${NIXL_BUILD_DIR} --prefix=${INSTALL_DIR} -Ducx_path=${UCX_INSTALL_DIR} -Dbuild_docs=true -Drust=false ${EXTRA_BUILD_ARGS} ${WQS_BUILD_ARGS} -Dlibfabric_path="${LIBFABRIC_INSTALL_DIR}" --buildtype=debug
     ninja -j"$NPROC" -C ${NIXL_BUILD_DIR} && ninja -j"$NPROC" -C ${NIXL_BUILD_DIR} install
     if [ -n "${NIXL_PYTHON_NATIVE_FILE}" ]; then
         rm -f "${NIXL_PYTHON_NATIVE_FILE}"
