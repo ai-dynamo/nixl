@@ -1,0 +1,133 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: NIXL Store Checks
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'runtime/store/**'
+      - 'src/bindings/rust/**'
+      - '.github/workflows/store-checks.yml'
+  pull_request:
+    paths:
+      - 'runtime/store/**'
+      - 'src/bindings/rust/**'
+      - '.github/workflows/store-checks.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  # Group updates to one PR; give each main push its own run, including while pending.
+  group: store-checks-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  fmt:
+    name: Rustfmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: runtime/store
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      # Version and components come from runtime/store/rust-toolchain.toml.
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      # Not --all: that also formats the nixl-sys path dependency.
+      - name: Check formatting
+        run: cargo fmt -- --check
+
+  check-and-test:
+    name: Clippy, Build & Test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: runtime/store
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends clang libclang-dev
+
+      # Version and components come from runtime/store/rust-toolchain.toml.
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: "runtime/store -> target"
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings
+
+      - name: Build workspace
+        run: cargo build --workspace --all-targets --locked
+
+      # libnixl is not installed, so nixl-sys builds its stub API and the
+      # tests that need real NIXL skip themselves.
+      - name: Run unit tests
+        run: |
+          export NSCONNECTOR_TEST_PEER="$PWD/target/debug/nixl-store-nsconnector-test-peer"
+          cargo test --workspace --locked
+
+  python:
+    name: Python bindings (peer suite)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: runtime/store
+        shell: bash
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/runtime/store/target
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends clang libclang-dev python3.12-venv
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: "runtime/store -> target"
+
+      - name: Set build venv outside the Cargo cache
+        run: echo "NIXL_STORE_BUILD_VENV=$RUNNER_TEMP/python312-build-venv" >> "$GITHUB_ENV"
+
+      - name: Build wheel and run the peer suite
+        run: bash scripts/test-python-msrv.sh --suite=peer
+
+      - name: Binding Clippy and Rust tests
+        run: |
+          export PYO3_PYTHON="$NIXL_STORE_BUILD_VENV/bin/python"
+          cargo clippy --locked -p nixl-store-python-bindings --features python --all-targets -- -D warnings
+          cargo test --locked -p nixl-store-python-bindings --features python
