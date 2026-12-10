@@ -142,8 +142,11 @@ esac
 wqs_unit="${nixl_build_dir}/test/gtest/unit/plugins/wqs/wqs_unit"
 if [ -x "${wqs_unit}" ]; then
     "${wqs_unit}"
+elif [ -f "${NIXL_PLUGIN_DIR}/libplugin_WQS.so" ]; then
+    echo "ERROR: WQS plugin is built but ${wqs_unit} is missing" >&2
+    exit 1
 else
-    echo "WQS unit tests not built (${wqs_unit}); skipping"
+    echo "WQS plugin not built; skipping WQS unit tests"
 fi
 
 # DOCA telemetry exporter tests: present only when built with the DOCA SDK
