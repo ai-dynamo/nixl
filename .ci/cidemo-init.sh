@@ -11,6 +11,7 @@ CI_FILES=(
     ".gitlab/build.sh"
     ".ci/scripts/common.sh"
     "contrib/Dockerfile.manylinux"
+    "contrib/doca.env"
 )
 
 # Matrix YAML files that contain the CI_MANAGED placeholder.
