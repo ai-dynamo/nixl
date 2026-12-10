@@ -18,8 +18,11 @@
 #define __BACKEND_AUX_H_
 
 #include <cstdint>
+#include <iostream>
 #include <mutex>
+#include <span>
 #include <string>
+#include <vector>
 #include "common/nixl_log.h"
 #include "nixl_types.h"
 #include "nixl_descriptors.h"
@@ -155,7 +158,86 @@ operator==(const nixlRemoteMetaDesc &lhs, const nixlRemoteMetaDesc &rhs) {
         (lhs.remoteAgent == rhs.remoteAgent);
 }
 
-typedef nixlDescList<nixlMetaDesc> nixl_meta_dlist_t;
+// Stride geometry of the descriptor at descIdx: count blocks of the descriptor's len,
+// consecutive block starts stride bytes apart.
+struct nixlDescStride {
+    size_t descIdx;
+    size_t stride;
+    size_t count;
+
+    friend bool
+    operator==(const nixlDescStride &, const nixlDescStride &) = default;
+};
+
+// Transfer descriptor list. A descriptor without a stride entry is contiguous.
+// Operations that would move descriptors, drop the stride table or convert the list
+// to its base are not available.
+class nixlMetaDescList : private nixlDescList<nixlMetaDesc> {
+public:
+    using nixlDescList<nixlMetaDesc>::nixlDescList;
+    using nixlDescList<nixlMetaDesc>::getType;
+    using nixlDescList<nixlMetaDesc>::descCount;
+    using nixlDescList<nixlMetaDesc>::isEmpty;
+    using nixlDescList<nixlMetaDesc>::operator[];
+    using nixlDescList<nixlMetaDesc>::begin;
+    using nixlDescList<nixlMetaDesc>::end;
+    using nixlDescList<nixlMetaDesc>::reserve;
+    using nixlDescList<nixlMetaDesc>::addDesc;
+    using nixlDescList<nixlMetaDesc>::emplace;
+    using nixlDescList<nixlMetaDesc>::getIndex;
+
+    [[nodiscard]] std::string
+    to_string(bool compact = false) const {
+        std::string out = nixlDescList<nixlMetaDesc>::to_string(compact);
+        out += " strides=" + std::to_string(strides_.size());
+        if (!compact) {
+            for (const nixlDescStride &s : strides_) {
+                out += " {idx=" + std::to_string(s.descIdx) +
+                    ", stride=" + std::to_string(s.stride) + ", count=" + std::to_string(s.count) +
+                    "}";
+            }
+        }
+        return out;
+    }
+
+    void
+    print() const {
+        std::cout << to_string() << std::endl;
+    }
+
+    void
+    clear() {
+        nixlDescList<nixlMetaDesc>::clear();
+        strides_.clear();
+    }
+
+    template<class... Args>
+    nixlMetaDesc &
+    emplaceStrided(size_t stride, size_t count, Args &&...args) {
+        strides_.push_back({descs.size(), stride, count});
+        try {
+            return emplace(std::forward<Args>(args)...);
+        }
+        catch (...) {
+            strides_.pop_back();
+            throw;
+        }
+    }
+
+    // Ordered by descIdx
+    [[nodiscard]] std::span<const nixlDescStride>
+    strides() const noexcept {
+        return strides_;
+    }
+
+    friend bool
+    operator==(const nixlMetaDescList &, const nixlMetaDescList &) = delete;
+
+private:
+    std::vector<nixlDescStride> strides_;
+};
+
+typedef nixlMetaDescList nixl_meta_dlist_t;
 using nixl_remote_meta_dlist_t = nixlDescList<nixlRemoteMetaDesc>;
 
 // Internal compressed descriptor: extends the public nixlStrideDesc geometry with
@@ -185,6 +267,12 @@ public:
         desc.len = len * size;
         desc.devId = devId;
         desc.metadataP = metadataP;
+    }
+
+    // Blocks of this run from idx to its end, including idx
+    [[nodiscard]] size_t
+    blocksFrom(size_t idx) const noexcept {
+        return start_idx + count - idx;
     }
 };
 

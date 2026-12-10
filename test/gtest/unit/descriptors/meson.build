@@ -16,6 +16,7 @@
 descriptors_unit_test_dep = declare_dependency(
     sources: [
         'sec_desc_list.cpp',
+        'strided_dlist.cpp',
     ],
     include_directories: [nixl_inc_dirs, gtest_inc_dirs],
     dependencies: [nixl_common_dep],
