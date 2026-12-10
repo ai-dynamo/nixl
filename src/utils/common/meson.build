@@ -49,6 +49,8 @@ nixl_common_lib = shared_library('nixl_common',
         '-DNIXL_GIT_HASH="' + git_commit + '"'
     ],
     install: true,
+    # Finds the bundled libnixl_absl.so when loaded on its own, e.g. via LD_PRELOAD.
+    install_rpath: absl_use_subproject ? '$ORIGIN' : '',
 )
 
 # Make the library and includes available to other parts of the build

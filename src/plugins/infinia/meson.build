@@ -84,9 +84,6 @@ else
     infinia_compile_flags = [ '-UHAVE_CUDA' ]
 endif
 
-# Get Abseil dependencies
-absl_log_dep = dependency('absl_log', required: true)
-
 if 'INFINIA' in static_plugins
   infinia_backend_lib = static_library('INFINIA',
     'infinia_backend.cpp', 'infinia_backend.h',
