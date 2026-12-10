@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <nixl_ep_v2/common/comm.cuh>
+#include <nixl_ep_v2/impls/adaptive/afd.cuh>
 #include <nixl_ep_v2/common/layout.cuh>
 #include <nixl_ep_v2/common/math.cuh>
 #include <nixl_ep_v2/common/nixl_transport.cuh>
@@ -24,6 +24,7 @@ template <bool kUseExpandedLayout, bool kAllowMultipleReduction, bool kDirectOnl
           int kNumTopk,
           int64_t kNumTimeoutCycles,
           int kNumWarps,
+          int kDirection = kFused,
           int kNumScaleupRanksPerLane = math::constexpr_ceil_div(kNumMaxScaleupRanks, 32),
           int kNumScaleupUpdateInterval = 3,
           int kNumScaleupWarps = kNumChannelsPerSM,
@@ -51,9 +52,13 @@ adaptive_combine_impl(nv_bfloat16* x,
     const auto sm_idx = static_cast<int>(blockIdx.x);
     const auto thread_idx = static_cast<int>(threadIdx.x);
     // Topology: uniform per block, read once
-    const auto topo = topology::load(topology_ptr);
+    auto topo = topology::load(topology_ptr);
 
     topo.check_launch();
+    const bool is_direct = kDirectOnly or topo.mode == topology::kModeDirect;
+    if (is_direct and kDirection != kFused) {
+        topo.scaleup_mask = kDirection == kSend ? topo.afd->attention_mask : topo.afd->ffn_mask;
+    }
 
     // The transport context comes from the topology descriptor (`EPTopology`)
     const auto ctx = nixl::load_context(topo.transport);
@@ -67,9 +72,12 @@ adaptive_combine_impl(nv_bfloat16* x,
 
     // Layout decisions
     const bool use_scaleout_rank_layout = use_rank_layout(kAllowMultipleReduction, num_scaleout_ranks, kNumTopk);
-    const bool use_scaleup_rank_layout = use_rank_layout(kAllowMultipleReduction, num_scaleup_ranks, kNumTopk);
+    const int reply_ranks = is_direct and kDirection != kFused ? topo.afd->num_ffn_ranks : num_scaleup_ranks;
+    const bool use_scaleup_rank_layout =
+        use_rank_layout(kAllowMultipleReduction, reply_ranks, kNumTopk);
     const int num_tokens_in_scaleout_layout = get_num_tokens_in_layout(kAllowMultipleReduction, num_scaleout_ranks, kNumTopk);
-    const int num_tokens_in_scaleup_layout = get_num_tokens_in_layout(kAllowMultipleReduction, num_scaleup_ranks, kNumTopk);
+    const int num_tokens_in_scaleup_layout =
+        get_num_tokens_in_layout(kAllowMultipleReduction, reply_ranks, kNumTopk);
 
     const auto warp_idx = ptx::get_warp_idx();
     const auto lane_idx = ptx::get_lane_idx();
@@ -95,7 +103,6 @@ adaptive_combine_impl(nv_bfloat16* x,
         token_layout, kNumWarps, 1, smem).get_rank_buffer(warp_idx).get_token_buffer(0);
 
     // All the buffer layouts
-    const bool is_direct = kDirectOnly or topo.mode == topology::kModeDirect;
     auto scaleup_buffer = buffer.scaleup(token_layout, num_tokens_in_scaleup_layout,
                                         num_scaleout_ranks, num_max_tokens_per_rank, is_direct);
     auto scaleout_recv_buffer = layout::BufferLayout<false>(
@@ -119,12 +126,14 @@ adaptive_combine_impl(nv_bfloat16* x,
     const int nixl_channel_idx = is_direct ? 0 :
         comm::get_nixl_channel_idx(sm_idx, channel_in_sm_idx, kNumLaunchSMs, ctx.num_channels);
     const auto transport = nixl::NIXLTransport(ctx, nixl_channel_idx);
-    const bool separate_buffer = scaleup_buffer.base == buffer.separate;
+    const bool separate_buffer = kDirection == kFused and scaleup_buffer.base == buffer.separate;
     if (is_direct) {
-        comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(
-            transport, workspace_layout, topo, sm_idx, thread_idx, [&](int peer) {
-                return not comm::skip_combine_ready(workspace_layout, peer, separate_buffer);
-            });
+        if constexpr (kDirection != kSend) {
+            comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(
+                transport, workspace_layout, topo, sm_idx, thread_idx, [&](int peer) {
+                    return not comm::skip_combine_ready(workspace_layout, peer, separate_buffer);
+                });
+        }
     } else {
         comm::gpu_barrier_rt<kNumThreads, kNumTimeoutCycles, comm::kHybridCombineTag0, kNumMaxScaleupRanks, false, true, true>(
             ctx, workspace_layout, topo, sm_idx, thread_idx);
@@ -213,11 +222,15 @@ adaptive_combine_impl(nv_bfloat16* x,
             const int src_peer = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, position_of(src_rank_idx));   // the source rank's NVLink peer, by its position
             const int src_topk_idx = __ldg(src_metadata + i * kMetadataStride + 1) % kNumTopk;
 
-            // Destination row in the source rank's receive rows, addressed over NVLink
-            auto master_token_buffer = scaleup_buffer
-                .get_rank_buffer(use_scaleup_rank_layout ? scaleup_rank_idx : src_topk_idx)
-                .get_token_buffer(src_token_idx);
-            master_token_buffer.set_base_ptr(transport.get_p2p_ptr(master_token_buffer.get_base_ptr(), src_peer));
+            // Destination row in the source rank's receive rows, addressed over NVLink.
+            auto peer_buffer = scaleup_buffer;
+            peer_buffer.base = transport.get_p2p_ptr(peer_buffer.base, src_peer);
+            EP_DEVICE_ASSERT(peer_buffer.base != nullptr);
+            const int reply_index =
+                kDirection == kSend ? topo.afd->role_index[scaleup_rank_idx] : scaleup_rank_idx;
+            auto master_token_buffer =
+                peer_buffer.get_rank_buffer(use_scaleup_rank_layout ? reply_index : src_topk_idx)
+                    .get_token_buffer(src_token_idx);
 
             // Read source indices for expand mode
             int stored_topk_slot_idx = -1;
@@ -270,13 +283,14 @@ adaptive_combine_impl(nv_bfloat16* x,
                     const auto slot_idx = ptx::exchange(stored_topk_slot_idx, k);
                     if (slot_idx >= 0) {
                         const auto src_token_ptr = math::advance_ptr<int4>(x, slot_idx * static_cast<int64_t>(kNumHiddenBytes));
-                        const auto token_buffer = scaleup_buffer.get_rank_buffer(k).get_token_buffer(src_token_idx);
+                        const auto token_buffer =
+                            peer_buffer.get_rank_buffer(k).get_token_buffer(src_token_idx);
                         if (ptx::elect_one_sync()) {
                             ptx::tma_store_wait();
                             ptx::tma_load_1d(tma_buffer.get_base_ptr(), src_token_ptr, mbarrier_ptr, kNumHiddenBytes);
                             ptx::mbarrier_arrive_and_set_tx(mbarrier_ptr, kNumHiddenBytes);
                             ptx::mbarrier_wait_and_flip_phase(mbarrier_ptr, phase);
-                            ptx::tma_store_1d(transport.get_p2p_ptr(token_buffer.get_base_ptr(), src_peer),
+                            ptx::tma_store_1d(token_buffer.get_base_ptr(),
                                               tma_buffer.get_base_ptr(), kNumHiddenBytes);
                             ptx::tma_store_commit();
                         }
@@ -308,8 +322,20 @@ adaptive_combine_impl(nv_bfloat16* x,
             // Every data warp has finished claiming; reset before publishing ARRIVED.
             if (lane_idx == 0)
                 *workspace_layout.get_take_counter_ptr(1) = 0u;
-            comm::peer_arrived_exchange_rt<kNumTimeoutCycles, comm::kDirectCombineTag, kNumMaxScaleupRanks>(
-                transport, workspace_layout, topo, lane_idx, separate_buffer);
+            if constexpr (kDirection == kFused) {
+                comm::peer_arrived_exchange_rt<kNumTimeoutCycles,
+                                               comm::kDirectCombineTag,
+                                               kNumMaxScaleupRanks>(
+                    transport, workspace_layout, topo, lane_idx, separate_buffer);
+            }
+            if constexpr (kDirection == kSend or kDirection == kRecv) {
+                finish_afd_exchange<kDirection,
+                                    false,
+                                    kNumTimeoutCycles,
+                                    comm::kDirectCombineTag,
+                                    kNumMaxScaleupRanks>(
+                    transport, workspace_layout, topo, lane_idx);
+            }
             cudaTriggerProgrammaticLaunchCompletion();
         }
         EP_PROFILE_STAMP(ctx.local_base, CombineMainEnd);
@@ -361,7 +387,8 @@ adaptive_combine_impl(nv_bfloat16* x,
         // Iterate until all scale-up peers finish
         int dst_scaleup_rank_idx = channel_idx;
         int stored_ll_idx[kNumScaleupRanksPerLane] = {}, stored_token_idx[kNumScaleupRanksPerLane] = {};
-        while (true) {
+        // Attention has no local expert replies. Its forward warps still process reverse routes.
+        while (kDirection != kRecv) {
             // Load token indices in the list
             #pragma unroll
             for (int i = 0; i < kNumScaleupRanksPerLane; ++ i) {

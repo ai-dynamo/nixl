@@ -108,6 +108,40 @@ slot count to zero to disable zero copy. Finish all readers, including combine, 
 destroying the buffer. Large eligible calls borrow the same slot during hybrid
 fallback, allowing retained graphs to switch modes.
 
+## Attention–FFN exchange
+
+Direct AFD serves attention and FFN ranks within one NVLink domain. Construct
+each rank's `ElasticBuffer` with the same hidden size, top-k, expert slots per
+FFN, dispatch dtype, and maximum token capacity. Assign
+`role=ep.AFDRole.ATTENTION` or `role=ep.AFDRole.FFN`, then use `connect_ranks`
+with every participating peer in the same round. `set_active_ranks` activates
+the connected role roster. Logical expert IDs number the FFNs in ascending world-rank order.
+
+Attention ranks call `dispatch_send` with tokens and routes and use its handle
+with `combine_recv`. FFN ranks call `dispatch_recv`, apply routing weights to
+their expert outputs, and return BF16 replies with `combine_send`. Use the same token bucket on every endpoint
+in a round. It controls the transport row stride, source token IDs and receive
+allocation, and defaults to the configured capacity.
+
+Set the same `afd_dispatch_format` on every endpoint. Supported values are
+`bf16`, `fp8` (FP32 block-128 scales), `fp8_ue8m0` (four packed scale bytes per
+int32), `fp8_unscaled`, and `nvfp4` (packed e2m1 codes with e4m3 block-16 scales).
+The default is `fp8` with `use_fp8_dispatch=True` and `bf16` otherwise. The
+activation format does not change the BF16 reply payload.
+
+### Hybrid Attention–FFN exchange
+
+For hybrid AFD, size the buffer for all participating NVLink domains and
+connect and activate the complete role roster. AFD uses the same-position
+RDMA forwarding path from hybrid EP. All ranks use the same token bucket per
+exchange and share the dispatch format. The four directional calls use the same
+API as direct AFD and allow one outstanding exchange per buffer.
+
+Both hybrid roles reserve space for forwarding over RDMA and NVLink. FFNs also
+reserve the dispatch token inbox. Attention ranks reserve dispatch send staging
+and the final combine inbox. Each role reuses its registration between dispatch
+and combine and sizes it for the larger phase.
+
 ## Topology and graph replay
 
 Constructor `num_launch_sms` fixes the main dispatch/combine block count for
