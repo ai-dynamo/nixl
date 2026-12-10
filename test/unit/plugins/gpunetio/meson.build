@@ -27,4 +27,9 @@ if cuda_dep.found()
                                                 cuda_args: gpunetio_test_compile_flags,
                                                 link_with: [serdes_lib],
                                                 install: true)
+
+        nixl_gpunetio_teardown_app = executable('nixl_gpunetio_teardown_test', 'nixl_gpunetio_teardown_test.cpp',
+                                                dependencies: [nixl_dep, nixl_infra] + cuda_dep,
+                                                include_directories: [nixl_inc_dirs, utils_inc_dirs],
+                                                install: true)
 endif

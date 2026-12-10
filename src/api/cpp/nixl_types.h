@@ -92,8 +92,9 @@ enum class nixl_backend_capability_t : uint64_t {
     NOTIF = 1ULL << 2, ///< Transfer notifications, getNotifs() and genNotif()
     TRACE_CONTEXT = 1ULL << 3, ///< Carries the trace context to the peer, in-tree plugins only
     XFER_CANCEL = 1ULL << 4, ///< Implements cancelXfer()
-    STRIDED_LOCAL_WRITE = 1ULL << 5, ///< Accepts strided local meta descriptors on WRITE
-    STRIDED_REMOTE_READ = 1ULL << 6, ///< Accepts strided remote meta descriptors on READ
+    TRANSFORM = 1ULL << 5, ///< Changes the data representation and requires explicit selection
+    STRIDED_LOCAL_WRITE = 1ULL << 6, ///< Accepts strided local meta descriptors on WRITE
+    STRIDED_REMOTE_READ = 1ULL << 7, ///< Accepts strided remote meta descriptors on READ
 };
 
 /**
@@ -149,6 +150,8 @@ backendCapabilityStr(const nixl_backend_capability_t cap) noexcept {
         return "TRACE_CONTEXT";
     case nixl_backend_capability_t::XFER_CANCEL:
         return "XFER_CANCEL";
+    case nixl_backend_capability_t::TRANSFORM:
+        return "TRANSFORM";
     case nixl_backend_capability_t::STRIDED_LOCAL_WRITE:
         return "STRIDED_LOCAL_WRITE";
     case nixl_backend_capability_t::STRIDED_REMOTE_READ:
@@ -231,8 +234,11 @@ using nixl_query_resp_t = std::optional<nixl_b_params_t>;
 /**
  * @struct nixlAgentOptionalArgs
  * @brief A structure for optional argument that can be provided to relevant agent methods.
+ *        The ABI tag is part of the symbol name of every function that takes this structure.
+ *        Change it whenever the layout changes, so that an application built with another
+ *        layout fails to load instead of passing a structure of a different size.
  */
-struct nixlAgentOptionalArgs {
+struct [[gnu::abi_tag("v2")]] nixlAgentOptionalArgs {
     /**
      * @var backends vector to specify a list of backend handles, to limit the list
      *      of backends to be considered. Used in registerMem / deregisterMem
@@ -306,6 +312,12 @@ struct nixlAgentOptionalArgs {
      *      stages, and any state retained in its prepared request.
      */
     nixl_blob_t customParam;
+
+    /**
+     * @var traceContext The trace context of the application's span, as a W3C
+     *      `traceparent` or NIXL's 26-byte trace context record.
+     */
+    nixl_blob_t traceContext;
 };
 
 /**

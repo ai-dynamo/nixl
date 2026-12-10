@@ -261,6 +261,25 @@ validateAsioPort(const char *flagname, std::uint32_t value) {
 
 DEFINE_validator(asio_port, &validateAsioPort);
 
+NB_ARG_UINT32(asio_recv_timeout_s,
+              15,
+              "Seconds to wait for each message from the other instance with ASIO runtime; "
+              "connecting to it has a separate, fixed limit");
+
+namespace {
+bool
+validateAsioRecvTimeout(const char *flagname, std::uint32_t value) {
+    if (value > 0) {
+        return true;
+    }
+    std::cerr << "Invalid value for --" << flagname << ": " << value << " (must be > 0)"
+              << std::endl;
+    return false;
+}
+} // namespace
+
+DEFINE_validator(asio_recv_timeout_s, &validateAsioRecvTimeout);
+
 // POSIX options - only used when backend is POSIX
 NB_ARG_STRING(
     posix_api_type,
@@ -392,6 +411,11 @@ NB_ARG_UINT32(device_proxy_threads,
               0,
               "Number of CPU proxy threads draining the device channels, 0 for one per channel. "
               "Only used with --device_mode=proxy.");
+NB_ARG_BOOL(device_api_mixed,
+            false,
+            "While the device GET kernel runs, also post host READs with notifications through "
+            "the same backend, from a CPU thread and on their own buffers. Needs "
+            "--use_device_api and backend GPUNETIO.");
 // DOCA_MEMOS options - only used when backend is DOCA_MEMOS
 NB_ARG_STRING(doca_memos_device_name, "/dev/nvme0n1", "DOCA_MEMOS device name");
 NB_ARG_INT32(doca_memos_num_tasks, 8192, "DOCA_MEMOS number of tasks");
@@ -436,6 +460,7 @@ std::string xferBenchConfig::etcd_endpoints = "";
 int xferBenchConfig::etcd_barrier_poll_ms = 3000;
 std::string xferBenchConfig::asio_address = "127.0.0.1";
 std::uint16_t xferBenchConfig::asio_port = 12345;
+std::uint32_t xferBenchConfig::asio_recv_timeout_s = 15;
 std::string xferBenchConfig::randomize_location_mode = "none";
 uint64_t xferBenchConfig::randomize_location_mode_seed = 0;
 std::string xferBenchConfig::benchmark_group = "default";
@@ -509,6 +534,7 @@ int xferBenchConfig::block_threads = 1;
 int xferBenchConfig::device_channel_num = 0;
 std::string xferBenchConfig::device_mode = XFERBENCH_DEVICE_MODE_DIRECT;
 uint32_t xferBenchConfig::device_proxy_threads = 0;
+bool xferBenchConfig::device_api_mixed = false;
 
 static bool
 validateDeviceAPIConfig() {
@@ -521,7 +547,7 @@ validateDeviceAPIConfig() {
     if (!proxy && xferBenchConfig::device_mode != XFERBENCH_DEVICE_MODE_DIRECT) {
         return reject("device_mode must be direct or proxy");
     }
-    // GPUNETIO runs device GET directly on its native QP pool, with no progress thread.
+    // GPUNETIO runs device GET directly on its device GET QPs, with no progress thread.
     const bool gpunetio = xferBenchConfig::backend == XFERBENCH_BACKEND_GPUNETIO;
 #ifndef HAVE_UCX_GPU_DEVICE_API
     if (!proxy && !gpunetio) {
@@ -549,6 +575,8 @@ validateDeviceAPIConfig() {
         return reject("backend must be UCX or GPUNETIO");
     } else if (xferBenchConfig::op_type != XFERBENCH_OP_WRITE) {
         return reject("op_type must be WRITE with backend UCX");
+    } else if (xferBenchConfig::device_api_mixed) {
+        return reject("device_api_mixed needs backend GPUNETIO");
     }
     if (xferBenchConfig::initiator_seg_type != XFERBENCH_SEG_TYPE_VRAM ||
         xferBenchConfig::target_seg_type != XFERBENCH_SEG_TYPE_VRAM) {
@@ -1019,6 +1047,11 @@ xferBenchConfig::loadParams(void) {
     device_channel_num = NB_ARG(device_channel_num);
     device_mode = NB_ARG(device_mode);
     device_proxy_threads = NB_ARG(device_proxy_threads);
+    device_api_mixed = NB_ARG(device_api_mixed);
+    if (device_api_mixed && !use_device_api) {
+        std::cerr << "--device_api_mixed needs --use_device_api" << std::endl;
+        return -1;
+    }
     if (use_device_api && (!validateDeviceAPIConfig() || !setupDeviceAPIConfig())) {
         return -1;
     }
@@ -1031,6 +1064,11 @@ xferBenchConfig::loadParams(void) {
     }
     asio_address = NB_ARG(asio_address);
     asio_port = NB_ARG(asio_port);
+    asio_recv_timeout_s = NB_ARG(asio_recv_timeout_s);
+    // The flag's validator does not see a value that comes from the config file.
+    if (!validateAsioRecvTimeout("asio_recv_timeout_s", asio_recv_timeout_s)) {
+        return -1;
+    }
     randomize_location_mode = NB_ARG(randomize_location_mode);
     randomize_location_mode_seed = NB_ARG(randomize_location_mode_seed);
     filepath = NB_ARG(filepath);
@@ -1257,6 +1295,8 @@ xferBenchConfig::printConfig() {
     } else if (runtime_type == XFERBENCH_RT_ASIO) {
         printOption("ASIO Address (--asio_address) ", asio_address);
         printOption("ASIO Port (--asio_port) ", std::to_string(asio_port));
+        printOption("ASIO Receive timeout (--asio_recv_timeout_s) ",
+                    std::to_string(asio_recv_timeout_s) + " s");
     }
     printOption("Worker type (--worker_type=[nixl,nvshmem])", worker_type);
     if (worker_type == XFERBENCH_WORKER_NIXL) {
@@ -1424,6 +1464,8 @@ xferBenchConfig::printConfig() {
             printOption("Device API proxy threads (--device_proxy_threads=N)",
                         std::to_string(device_proxy_threads));
         }
+        printOption("Device API with host READs (--device_api_mixed=[0,1])",
+                    std::to_string(device_api_mixed));
     }
     printSeparator('-');
     std::cout << std::endl;
