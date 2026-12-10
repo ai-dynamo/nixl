@@ -353,12 +353,15 @@ RUN cd /tmp && \
     ldconfig && \
     rm -rf "/tmp/liburing-liburing-${LIBURING_VERSION}" "/tmp/liburing-${LIBURING_VERSION}.tar.gz"
 
-# DOCA 3.6.0 SDK packages (compile/link-time only; libdoca* is excluded by auditwheel).
+# DOCA SDK packages of the release pinned in contrib/doca.env (compile/link-time only;
+# libdoca* is excluded by auditwheel).
 # doca-sdk-kv is only published in the rhel9 repo (requires glibc <= 2.14, compatible with EL8).
-RUN dnf install -y libnl3-devel && \
+COPY contrib/doca.env /tmp/doca.env
+RUN . /tmp/doca.env && \
+    dnf install -y libnl3-devel && \
     DOCA_ARCH=$([ "$ARCH" = "aarch64" ] && echo arm64-sbsa || echo x86_64) && \
-    DOCA_BASE="https://linux.mellanox.com/public/repo/doca/3.6.0" && \
-    DOCA_VER="3.6.0084-1" && \
+    DOCA_BASE="https://linux.mellanox.com/public/repo/doca/${DOCA_RELEASE}" && \
+    DOCA_VER="${DOCA_SDK_VERSION}" && \
     mkdir -p /tmp/doca-rpms && cd /tmp/doca-rpms && \
     for pkg in \
         doca-sdk-common-${DOCA_VER}.el8.${ARCH}.rpm \
@@ -371,8 +374,8 @@ RUN dnf install -y libnl3-devel && \
         doca-sdk-gpunetio-devel-${DOCA_VER}.el9.${ARCH}.rpm \
         doca-sdk-telemetry-exporter-${DOCA_VER}.el8.${ARCH}.rpm \
         doca-sdk-telemetry-exporter-devel-${DOCA_VER}.el8.${ARCH}.rpm \
-        collectx-clxapi-1.27.4-1.${ARCH}.rpm \
-        collectx-clxapidev-1.27.4-1.${ARCH}.rpm; do \
+        collectx-clxapi-${DOCA_COLLECTX_VERSION}.${ARCH}.rpm \
+        collectx-clxapidev-${DOCA_COLLECTX_VERSION}.${ARCH}.rpm; do \
         wget -q ${WGET_RETRY_OPTS} "${DOCA_BASE}/rhel8/${DOCA_ARCH}/Packages/${pkg}" || exit 1; \
     done && \
     for pkg in \
@@ -383,11 +386,11 @@ RUN dnf install -y libnl3-devel && \
     rpm -ivh --nodeps /tmp/doca-rpms/*.rpm && \
     rm -rf /tmp/doca-rpms && \
     # Stage FlexIO SDK and dpacc RPMs where nixl-ci-compile-ucx-plugin expects them.
-    mkdir -p /usr/share/doca-host-3.6.0/repo/Packages && \
+    mkdir -p /usr/share/doca-host-${DOCA_RELEASE}/repo/Packages && \
     for pkg in \
-        flexio-sdk-26.10.3392-1.el8.${ARCH}.rpm \
-        dpacc-3.0.0.521-1.el8.${ARCH}.rpm; do \
-        wget -q ${WGET_RETRY_OPTS} -P /usr/share/doca-host-3.6.0/repo/Packages "${DOCA_BASE}/rhel8/${DOCA_ARCH}/Packages/${pkg}" || exit 1; \
+        flexio-sdk-${DOCA_FLEXIO_SDK_VERSION}.el8.${ARCH}.rpm \
+        dpacc-${DOCA_DPACC_VERSION}.el8.${ARCH}.rpm; do \
+        wget -q ${WGET_RETRY_OPTS} -P /usr/share/doca-host-${DOCA_RELEASE}/repo/Packages "${DOCA_BASE}/rhel8/${DOCA_ARCH}/Packages/${pkg}" || exit 1; \
     done && \
     pkg-config --cflags --libs doca-gpunetio && \
     pkg-config --cflags --libs doca-telemetry-exporter && \
