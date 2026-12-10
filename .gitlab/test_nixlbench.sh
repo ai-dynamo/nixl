@@ -246,6 +246,11 @@ run_nixlbench_two_workers_gpunetio() {
 }
 
 if $HAS_GPU ; then
+    # GPUNETIO backends sharing a GPU in one process: destroy one while the others run and transfer.
+    if [ -x ./bin/nixl_gpunetio_teardown_test ]; then
+        timeout --signal=INT --kill-after=15s 180s ./bin/nixl_gpunetio_teardown_test \
+            --ports "$(for _ in 1 2 3 4 5; do get_next_tcp_port; done | paste -sd, -)"
+    fi
     # WRITE first: so far every hang was READ, and CI stops at the first failure
     for op_type in WRITE READ; do
         for initiator in $seg_types; do
@@ -256,12 +261,14 @@ if $HAS_GPU ; then
             done
         done
     done
-    # Device API GET on the native QP pool (build.sh enables it with DOCA 3.5+):
+    # Device API GET on the device GET QPs (build.sh enables it with DOCA 3.5+):
     # 4 THREAD-level groups and 2 WARP-level groups, sharing 2 channels.
     if pkg-config --atleast-version=3.5 doca-gpunetio 2>/dev/null; then
         for num_threads in 4 64; do
             NIXL_LOG_LEVEL=INFO run_nixlbench_two_workers_gpunetio --backend GPUNETIO --use_device_api --op_type READ --initiator_seg_type VRAM --target_seg_type VRAM --check_consistency --num_threads=$num_threads --device_channel_num=2
         done
+        # One backend for both paths: host READs with notifications run during the device GETs.
+        NIXL_LOG_LEVEL=INFO run_nixlbench_two_workers_gpunetio --backend GPUNETIO --use_device_api --device_api_mixed --op_type READ --initiator_seg_type VRAM --target_seg_type VRAM --check_consistency --num_threads=4 --device_channel_num=2
     else
         echo "DOCA 3.5+ not found, skipping GPUNETIO Device API GET tests"
     fi
