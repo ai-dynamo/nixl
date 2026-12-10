@@ -19,7 +19,7 @@ ARG BASE_IMAGE_TAG="26.08-cuda13.4-devel-ubuntu24.04"
 # libcuobjclient dev files: the cuda-dl-base devel images ship the runtime but
 # not libcuobjclient-dev, so the OBJ plugin silently loses cuObject RDMA
 # acceleration. Keep pinned to the same release as BASE_IMAGE_TAG.
-ARG CUOBJ_DEV_IMAGE="nvcr.io/nvidia/cuda-dl-base:26.08-cuda13.4-inference-devel-ubuntu24.04"
+ARG CUOBJ_DEV_IMAGE="nvcr.io/nvidia/cuda-dl-base:26.11-cuda13.5-inference-devel-ubuntu24.04"
 
 # UCX argument is either "upstream" (default installed in base image) or "custom" (build from source)
 ARG UCX="upstream"
