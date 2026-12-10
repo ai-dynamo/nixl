@@ -19,7 +19,8 @@
 // (ai-dynamo/nixl#2696). With shm on, a same-host write from one rail's endpoint to another's
 // gets -FI_EAGAIN until the target endpoint answers shm's connection request, which only that
 // endpoint's progress does. Retry loops that progress only the posting rail never get there:
-// drainPostQueue() with a progress thread, postWrite()/postRead() without one.
+// drainPostQueue() with a progress thread, postWrite(), postWriteBatch() and postRead() without
+// one.
 //
 // Needs real completion tracking for same-agent transfers (libfabric_same_agent_test): without
 // it, these transfers reported done at post time and the stuck posts went unnoticed.
