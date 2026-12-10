@@ -21,9 +21,9 @@ To install a tested compiler (4.5.1 through 4.8.1) along with NIXL, use
 from nixl import cute as device
 ```
 
-The wheel example uses [upstream PyTorch](https://pytorch.org/get-started/previous-versions/)
-2.11 (CUDA 13). Keep UCX compatible across the process: NGC 26.06 PyTorch
-preloads UCX 1.21, which conflicts with this UCX 1.23 build.
+The two-GPU example uses [PyTorch with CUDA 13](https://pytorch.org/get-started/previous-versions/).
+The NIXL wheel bundles UCX. If your container preloads UCX, run the example with
+`UCX_LOG_LEVEL=info` to see which version and library path it uses.
 
 ## Build from source
 

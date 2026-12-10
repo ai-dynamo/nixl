@@ -9,7 +9,9 @@ with `-Drelease_wheel=true`.
 pip install nixl
 ```
 
-To also install the CuTe DSL compiler, use `pip install 'nixl[cute]'`.
+With the standard CUDA 13 wheels, `pip install 'nixl[cute]'` also installs the
+CuTe DSL compiler. For source builds, pass `-Dbuild_cute=true` to include
+`nixl.cute` and the `[cute]` extra.
 
 The `nixl[cu13]` extra is accepted for backwards compatibility but has no
 additional effect.
