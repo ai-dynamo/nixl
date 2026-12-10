@@ -24,7 +24,7 @@ completed dispatch/combine pairs, including replay of retained CUDA graphs.
 - NVLink within scale-up domains and RDMA between domains.
 - `nvidia-ml-py>=13.580.65` for NVLink domain discovery during peer connection.
   The wheel builder adds this dependency automatically. For EP wheels built directly
-  with pip or uv, prepare the metadata with `contrib/tomlutil.py` using `--build-nixl-ep-runtime true`.
+  with pip or uv, run `./contrib/tomlutil.py --wheel-name nixl-cu13 --build-nixl-ep-runtime true pyproject.toml`.
   For a native Meson install, install the dependency separately.
 
 ### Installation
