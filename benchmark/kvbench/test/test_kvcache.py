@@ -149,3 +149,48 @@ def test_io_size_uses_kvcache_quant_mode(
 
     assert model is not None
     assert model.get_io_size() == expected_io_size
+
+
+@pytest.mark.parametrize(
+    "num_kv_heads, tp_size, expected",
+    [
+        (8, 1, 8),
+        (8, 8, 1),
+        (8, 16, 1),
+        (4, 2, 2),
+        (4, 8, 1),
+        (1, 8, 1),
+    ],
+)
+def test_kv_heads_per_rank(num_kv_heads, tp_size, expected):
+    from models.utils import kv_heads_per_rank
+
+    assert kv_heads_per_rank(num_kv_heads, tp_size) == expected
+
+
+@pytest.mark.parametrize(
+    "model_arch, model_config, expected_io_size",
+    [
+        # Qwen3-235B-A22B has 4 KV heads of 128 dims; at TP8 each rank still
+        # holds one full head (2 * 128 * 1 byte), not half of one.
+        ("model_qwen3_235b_a22b.yaml", "layer-tp1-pp1.yaml", 1024),
+        ("model_qwen3_235b_a22b.yaml", "layer-tp8-pp8.yaml", 256),
+        ("model_qwen3_235b_a22b.yaml", "block-tp8-pp2.yaml", 256 * 47),
+        # Llama 3.1 70B has 8 KV heads, so TP8 still splits them evenly.
+        ("model_llama_3_1_70b.yaml", "layer-tp8-pp8.yaml", 256),
+        # The DeepSeek-R1 MLA latent (512 + 64 dims) is shared by all heads and
+        # replicated on every TP rank.
+        ("model_deepseek_r1.yaml", "layer-tp1-pp1.yaml", 576),
+        ("model_deepseek_r1.yaml", "layer-tp8-pp8.yaml", 576),
+        ("model_deepseek_r1.yaml", "block-tp8-pp8.yaml", 576 * 8),
+    ],
+)
+def test_io_size_does_not_split_kv_heads(
+    examples_dir, model_arch, model_config, expected_io_size
+):
+    from models.models import BaseModelArch, ModelConfig
+
+    model = BaseModelArch.from_yaml(examples_dir / model_arch)
+    model.set_model_config(ModelConfig.from_yaml(examples_dir / model_config))
+
+    assert model.get_io_size() == expected_io_size
