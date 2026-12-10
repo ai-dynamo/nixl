@@ -368,6 +368,10 @@ public:
     size_t
     getActiveRailCount() const;
 
+    /** Whether any rail has a WRITE or READ that has not completed */
+    bool
+    hasDataRequestsInFlight() const;
+
     // Memory Descriptor APIs
     /** Get memory descriptor for specified rail and MR */
     struct fid_mr *

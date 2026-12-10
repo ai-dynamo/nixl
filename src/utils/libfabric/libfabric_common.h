@@ -42,6 +42,13 @@
 #define NIXL_LIBFABRIC_DEFAULT_STRIPING_THRESHOLD (128 * 1024) // 128KB
 #define LF_EP_NAME_MAX_LEN 56
 #define NIXL_LIBFABRC_DEFAULT_POST_QUEUE_SIZE (32 * 1024) // 32K MPSC entries
+// Progress thread: poll for this long after the last activity before sleeping
+#define NIXL_LIBFABRIC_DEFAULT_PROGRESS_SPIN_US 5000
+// Progress thread: longest idle sleep when pthrDelay is 0
+#define NIXL_LIBFABRIC_DEFAULT_PROGRESS_IDLE_US 1000
+// Progress thread: requests in flight keep it polling for at most this long without progress, so
+// a request that never completes (or is never released) cannot make it poll forever
+#define NIXL_LIBFABRIC_PROGRESS_INFLIGHT_SPIN_US 100000
 
 // Number of consecutive WRITE descriptors batched onto one rail with FI_MORE before flushing.
 #define NIXL_LIBFABRIC_FI_MORE_BATCH_SIZE 16

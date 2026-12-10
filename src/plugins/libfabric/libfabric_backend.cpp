@@ -491,7 +491,9 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
                         nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::LOCAL |
                             nixl_backend_capability_t::NOTIF),
       progress_thread_enabled_(init_params->enableProgTh),
-      progress_thread_delay_(std::chrono::microseconds(init_params->pthrDelay)),
+      progress_spin_window_(NIXL_LIBFABRIC_DEFAULT_PROGRESS_SPIN_US),
+      progress_idle_sleep_(init_params->pthrDelay ? init_params->pthrDelay :
+                                                    NIXL_LIBFABRIC_DEFAULT_PROGRESS_IDLE_US),
       rail_manager_(NIXL_LIBFABRIC_DEFAULT_STRIPING_THRESHOLD, getCustomParams()),
       post_thread_count_(NIXL_LIBFABRIC_DEFAULT_POST_THREADS),
       post_split_batch_size_(NIXL_LIBFABRIC_DEFAULT_POST_SPLIT_BATCH_SIZE),
@@ -589,8 +591,16 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
             LibfabricUtils::getCustomIntParam(
                 getCustomParams(), "post_queue_size", post_queue_size);
 
+            size_t spin_us = progress_spin_window_.count();
+            size_t idle_us = progress_idle_sleep_.count();
+            LibfabricUtils::getCustomIntParam(getCustomParams(), "progress_spin_us", spin_us);
+            LibfabricUtils::getCustomIntParam(getCustomParams(), "progress_idle_us", idle_us);
+            progress_spin_window_ = std::chrono::microseconds(spin_us);
+            progress_idle_sleep_ = std::chrono::microseconds(idle_us);
+
             for (size_t i = 0; i < rail_manager_.getNumRails(); ++i) {
                 rail_manager_.getRail(i).setProgressThreadEnabled(true);
+                rail_manager_.getRail(i).setProgressWaker(&progress_waker_);
                 if (!rail_manager_.getRail(i).initPostQueue(post_queue_size)) {
                     NIXL_ERROR << "Failed to initialize post-queue for rail " << i;
                     throw std::runtime_error("Failed to initialize the rail manager: unable to "
@@ -598,8 +608,10 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
                 }
             }
 
-            NIXL_INFO << "Starting Progress thread for rails with delay: "
-                      << progress_thread_delay_.count() << " microseconds";
+            NIXL_INFO << "Starting Progress thread for rails: spin "
+                      << progress_spin_window_.count() << " us after activity, then idle sleep "
+                      << progress_idle_sleep_.count() << " us"
+                      << (progress_idle_sleep_.count() ? "" : " (polls continuously)");
             progress_thread_stop_ = false;
             progress_thread_ = std::thread(&nixlLibfabricEngine::progressThread, this);
 
@@ -660,6 +672,7 @@ nixlLibfabricEngine::~nixlLibfabricEngine() {
     post_thread_pool_.reset();
     if (progress_thread_enabled_) {
         progress_thread_stop_.store(true);
+        progress_waker_.kick();
     }
 
     if (progress_thread_enabled_ && progress_thread_.joinable()) {
@@ -2103,27 +2116,54 @@ nixlLibfabricEngine::getNotifs(notif_list_t &notif_list) {
  * Progress Thread Function (Data Rails Only)
  *****************************************/
 
-// Progress thread that continuously processes completions only on rails
+// Progress thread for the rail CQs. The efa provider has no CQ wait object, so the thread polls
+// while there is work and sleeps on a timer once idle:
+//  - a pass made progress if it reaped completions or posted queued work, or if an application
+//    thread queued work or sent a message since the last pass
+//  - a WRITE or READ in flight also keeps the thread polling, but only for
+//    NIXL_LIBFABRIC_PROGRESS_INFLIGHT_SPIN_US past the last progress: a request that is never
+//    completed or released must not cost a core forever, and a transfer stalled for that long
+//    only waits for one more idle sleep
+//  - after the last activity it keeps polling for progress_spin_window_, so back-to-back work
+//    never waits on a sleep
+//  - then it sleeps up to progress_idle_sleep_ at a time; queueing work or sending wakes it at
+//    once, but an inbound message that nothing on this side expects waits for the sleep to end
 nixl_status_t
 nixlLibfabricEngine::progressThread() {
     NIXL_DEBUG << "PT: Thread started successfully for rails only";
-    // Main progress loop - continuously process completions only on rails
+    using clock = std::chrono::steady_clock;
+    constexpr std::chrono::microseconds inflight_spin(NIXL_LIBFABRIC_PROGRESS_INFLIGHT_SPIN_US);
+    auto last_progress = clock::now();
+    auto last_activity = last_progress;
     while (!progress_thread_stop_.load()) {
-        // Process completions only on rails (non-blocking)
-        bool any_completions = false;
+        // Consume the kick before the pass, so work queued during the pass kicks again
+        bool progressed = progress_waker_.consumeKick();
         // Target-side shm CUDA IPC copies run here and need the device of the targeted VRAM
         nixl_status_t status =
             rail_manager_.progressActiveRails(nixlLibfabricRailManager::ProgressCudaDevice::Set);
         if (status == NIXL_SUCCESS) {
-            any_completions = true;
+            progressed = true;
             NIXL_DEBUG << "PT: Processed completions on rails";
-        } else if (status != NIXL_IN_PROG && status != NIXL_SUCCESS) {
+        } else if (status != NIXL_IN_PROG) {
             NIXL_ERROR << "PT: Failed to process completions on rails";
             // Don't return error, continue for robustness
         }
-        if (!any_completions) {
-            std::this_thread::sleep_for(progress_thread_delay_);
+        const auto now = clock::now();
+        if (progressed) {
+            last_progress = last_activity = now;
+            continue;
         }
+        // "Active rails" are rails with registered memory, not with transfers: test requests
+        if (now - last_progress < inflight_spin && rail_manager_.hasDataRequestsInFlight()) {
+            last_activity = now;
+            continue;
+        }
+        if (progress_idle_sleep_.count() == 0 || now - last_activity < progress_spin_window_) {
+            continue;
+        }
+        // Idle: last_activity is left alone, so a sleep that times out sleeps again on the
+        // next pass instead of starting a new spin window
+        progress_waker_.sleepFor(progress_idle_sleep_);
     }
     NIXL_DEBUG << "PT: Thread exiting cleanly";
     return NIXL_SUCCESS;
