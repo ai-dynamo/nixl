@@ -108,9 +108,12 @@ RUN apt-get update -y && \
 
 # Add DOCA repo + upgrade always so the RDMA reinstall below resolves MLNX/DOCA versions.
 # Skip only the DOCA SDK install when the base image already ships it.
-RUN ARCH_SUFFIX=$(if [ "${ARCH}" = "aarch64" ]; then echo "arm64"; else echo "amd64"; fi) && \
+# contrib/doca.env in the NIXL tree pins the DOCA release.
+COPY --from=nixl contrib/doca.env /tmp/doca.env
+RUN . /tmp/doca.env && \
+    ARCH_SUFFIX=$(if [ "${ARCH}" = "aarch64" ]; then echo "arm64"; else echo "amd64"; fi) && \
     MELLANOX_OS="$(. /etc/lsb-release; echo ${DISTRIB_ID}${DISTRIB_RELEASE} | tr A-Z a-z | tr -d .)" && \
-    wget ${WGET_RETRY_OPTS} --no-verbose https://www.mellanox.com/downloads/DOCA/DOCA_v3.5.0/host/doca-host_3.5.0-082000-26.07-${MELLANOX_OS}_${ARCH_SUFFIX}.deb -O doca-host.deb && \
+    wget ${WGET_RETRY_OPTS} --no-verbose https://www.mellanox.com/downloads/DOCA/DOCA_v${DOCA_RELEASE}/host/doca-host_${DOCA_RELEASE}-${DOCA_HOST_BUILD}-${MELLANOX_OS}_${ARCH_SUFFIX}.deb -O doca-host.deb && \
     dpkg -i doca-host.deb && \
     apt-get update && \
     apt-get upgrade -y && \
@@ -177,10 +180,6 @@ FROM ucx_${UCX}_image AS ucx_image
 # --- Stage 4: Final Image Assembly ---
 # Re-declare ARGs needed in this final stage
 ARG ARCH="x86_64"
-# PyTorch publishes wheels for only some CUDA minors, and the base image's own
-# CUDA_VERSION (13.4) has no index. Deliberately not named CUDA_VERSION: the base
-# exports that as ENV, which wins over an ARG of the same name.
-ARG TORCH_CUDA_INDEX="cu130"
 ARG DEFAULT_PYTHON_VERSION
 ARG WHL_PYTHON_VERSIONS="3.12"
 ARG WHL_PLATFORM="manylinux_2_39_$ARCH"
@@ -331,12 +330,20 @@ ENV UV_PYTHON=python${DEFAULT_PYTHON_VERSION}
 # Build tools into system Python (no venv).
 RUN uv pip install --system --upgrade \
     meson meson-python pybind11 patchelf pyYAML click tabulate auditwheel tomlkit
-# Use system torch if present (>=2.7), else install it.
+# Use system torch if present (>=2.7), else install it from the cu134 index: torch
+# built with older CUDA makes the driver re-finalize its sm_100 kernels for sm_103
+# (GB300/B300) on first use in every process, costing seconds (pytorch/pytorch#202323).
+# cu134 has no Python 3.10 torch, so Python 3.10 uses cu130.
 RUN if TORCH_CHECK_ERR=$(/usr/bin/python${DEFAULT_PYTHON_VERSION} -c "import torch; v=torch.__version__.split('.')[:2]; assert (int(v[0]),int(v[1])) >= (2,7)" 2>&1); then \
         echo "Using PyTorch from system site-packages"; \
     else \
         echo "System torch check failed: ${TORCH_CHECK_ERR}" >&2; \
-        export UV_INDEX="https://download.pytorch.org/whl/${TORCH_CUDA_INDEX}" && \
+        if [ "${DEFAULT_PYTHON_VERSION}" = "3.10" ]; then \
+            torch_index=cu130; \
+        else \
+            torch_index=cu134; \
+        fi && \
+        export UV_INDEX="https://download.pytorch.org/whl/${torch_index}" && \
         uv pip install --system torch torchvision torchaudio; \
     fi
 # setuptools for PEP 639 license metadata

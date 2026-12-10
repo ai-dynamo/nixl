@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
+import os
 
 import torch
 
@@ -15,7 +16,13 @@ logger = get_logger(__name__)
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--ip", type=str, required=True)
+    parser.add_argument(
+        "--ip",
+        type=str,
+        default="",
+        help="Peer IP for direct P2P metadata exchange. Required unless "
+        "NIXL_ETCD_ENDPOINTS is set, in which case metadata goes through etcd.",
+    )
     parser.add_argument("--port", type=int, default=5555)
     parser.add_argument("--use_cuda", type=bool, default=False)
     parser.add_argument(
@@ -24,11 +31,19 @@ def parse_args():
         default="initiator",
         help="Local IP in target, peer IP (target's) in initiator",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not args.ip and not os.environ.get("NIXL_ETCD_ENDPOINTS"):
+        parser.error("--ip is required unless NIXL_ETCD_ENDPOINTS is set (etcd mode)")
+    return args
 
 
 if __name__ == "__main__":
     args = parse_args()
+
+    # In etcd mode (NIXL_ETCD_ENDPOINTS set and no --ip) metadata is exchanged
+    # through the etcd server; otherwise it is exchanged directly with the peer.
+    use_etcd = not args.ip
+    peer_ip = args.ip  # "" selects the central (etcd) metadata server
 
     # initiator use default port
     listen_port = args.port
@@ -73,6 +88,11 @@ if __name__ == "__main__":
             exit(1)
         target_desc_str = agent.get_serialized_descs(target_descs)
 
+        if use_etcd:
+            # Publish our metadata and look up the initiator through etcd
+            agent.send_local_metadata()
+            agent.fetch_remote_metadata("initiator")
+
         # Send desc list to initiator when metadata is ready
         while not ready:
             ready = agent.check_remote_metadata("initiator")
@@ -88,9 +108,12 @@ if __name__ == "__main__":
 
     # Initiator code
     else:
-        logger.info("Initiator sending to %s", args.ip)
-        agent.fetch_remote_metadata("target", args.ip, args.port)
-        agent.send_local_metadata(args.ip, args.port)
+        if use_etcd:
+            logger.info("Initiator exchanging metadata through etcd")
+        else:
+            logger.info("Initiator sending to %s", args.ip)
+        agent.fetch_remote_metadata("target", peer_ip, args.port)
+        agent.send_local_metadata(peer_ip, args.port)
 
         notifs = agent.get_new_notifs()
         while len(notifs) == 0:
@@ -138,7 +161,7 @@ if __name__ == "__main__":
     if args.mode != "target":
         agent.remove_remote_agent("target")
         agent.release_xfer_handle(xfer_handle)
-        agent.invalidate_local_metadata(args.ip, args.port)
+        agent.invalidate_local_metadata(peer_ip, args.port)
 
     agent.deregister_memory(reg_descs)
 

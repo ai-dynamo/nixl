@@ -128,15 +128,12 @@ RUN set -e; \
 # Set default OS if not provided
 ARG OS=${OS:-ubuntu24}
 ARG ARCH="x86_64"
-# PyTorch publishes wheels for only some CUDA minors, and the base image's own
-# CUDA_VERSION (13.4) has no index. Deliberately not named CUDA_VERSION: the base
-# exports that as ENV, which wins over an ARG of the same name.
-ARG TORCH_CUDA_INDEX="cu130"
 ARG DEFAULT_PYTHON_VERSION="3.12"
 ARG UCX_REPO="https://github.com/openucx/ucx.git"
 ARG UCX_REF="v1.24.x"
 ARG UCX_SONAME_SUFFIX=""
 ARG BUILD_NIXL_EP="true"
+ARG BUILD_NIXL_EP_RUNTIME="false"
 ARG RDMA_CORE_PREFIX="/usr"
 ARG UCX_PREFIX="/usr"
 ARG UCX_PLUGIN_DIR="$UCX_PREFIX/lib/ucx"
@@ -207,9 +204,12 @@ RUN apt-get update -y && \
 
 # Add DOCA repo + upgrade always so the RDMA reinstall below resolves MLNX/DOCA versions.
 # Skip only the DOCA SDK install when the base image already ships it.
-RUN ARCH_SUFFIX=$(if [ "${ARCH}" = "aarch64" ]; then echo "arm64"; else echo "amd64"; fi) && \
+# contrib/doca.env pins the DOCA release.
+COPY contrib/doca.env /tmp/doca.env
+RUN . /tmp/doca.env && \
+    ARCH_SUFFIX=$(if [ "${ARCH}" = "aarch64" ]; then echo "arm64"; else echo "amd64"; fi) && \
     MELLANOX_OS="$(. /etc/lsb-release; echo ${DISTRIB_ID}${DISTRIB_RELEASE} | tr A-Z a-z | tr -d .)" && \
-    wget ${WGET_RETRY_OPTS} --no-verbose https://www.mellanox.com/downloads/DOCA/DOCA_v3.5.0/host/doca-host_3.5.0-082000-26.07-${MELLANOX_OS}_${ARCH_SUFFIX}.deb -O doca-host.deb && \
+    wget ${WGET_RETRY_OPTS} --no-verbose https://www.mellanox.com/downloads/DOCA/DOCA_v${DOCA_RELEASE}/host/doca-host_${DOCA_RELEASE}-${DOCA_HOST_BUILD}-${MELLANOX_OS}_${ARCH_SUFFIX}.deb -O doca-host.deb && \
     dpkg -i doca-host.deb && \
     apt-get update && \
     apt-get upgrade -y && \
@@ -365,7 +365,10 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig cd /usr/local/src &&
      cd ucx && \
      echo "=== Using UCX_REF=$UCX_REF ===" && \
      git checkout $UCX_REF && \
-     if [ "$BUILD_NIXL_EP" = "true" ]; then EXPERIMENTAL_API_PARAM="--enable-experimental-api"; else EXPERIMENTAL_API_PARAM=""; fi && \
+     EXPERIMENTAL_API_PARAM="" && \
+     if [ "$BUILD_NIXL_EP" = "true" ] || [ "$BUILD_NIXL_EP_RUNTIME" = "true" ]; then \
+         EXPERIMENTAL_API_PARAM="--enable-experimental-api"; \
+     fi && \
      ./autogen.sh && \
      if [ -n "$UCX_SONAME_SUFFIX" ]; then \
          if ./configure --help | grep -q -- "--with-soname-suffix"; then \
@@ -450,12 +453,20 @@ ENV UV_PYTHON=python${DEFAULT_PYTHON_VERSION}
 # Build tools into system Python (no venv).
 RUN mkdir -p $UV_CACHE_DIR && uv pip install --system --upgrade \
     meson meson-python pybind11 patchelf pyYAML click tabulate auditwheel tomlkit
-# Use system torch if present (>=2.7), else install it.
+# Use system torch if present (>=2.7), else install it from the cu134 index: torch
+# built with older CUDA makes the driver re-finalize its sm_100 kernels for sm_103
+# (GB300/B300) on first use in every process, costing seconds (pytorch/pytorch#202323).
+# cu134 has no Python 3.10 torch, so Python 3.10 uses cu130.
 RUN if TORCH_CHECK_ERR=$(/usr/bin/python${DEFAULT_PYTHON_VERSION} -c "import torch; v=torch.__version__.split('.')[:2]; assert (int(v[0]),int(v[1])) >= (2,7)" 2>&1); then \
         echo "Using PyTorch from system site-packages"; \
     else \
         echo "System torch check failed: ${TORCH_CHECK_ERR}" >&2; \
-        export UV_INDEX="https://download.pytorch.org/whl/${TORCH_CUDA_INDEX}" && \
+        if [ "${DEFAULT_PYTHON_VERSION}" = "3.10" ]; then \
+            torch_index=cu130; \
+        else \
+            torch_index=cu134; \
+        fi && \
+        export UV_INDEX="https://download.pytorch.org/whl/${torch_index}" && \
         uv pip install --system torch torchvision torchaudio; \
     fi
 # setuptools for PEP 639 license metadata
@@ -518,6 +529,17 @@ RUN if [ "$BUILD_INFINIA" = "true" ]; then \
         cp -a /workspace/nixl/infinia-libs/. /opt/ddn/red/; \
     fi
 
+# Optional SDK staged in the build context, with include/ and lib/ subdirectories.
+ARG WQS_SDK_DIR=""
+RUN if [ -n "$WQS_SDK_DIR" ]; then \
+        test -f "$WQS_SDK_DIR/include/shared_client.h" && \
+        test -f "$WQS_SDK_DIR/lib/libwqs_store.so" && \
+        mkdir -p /opt/wqs && \
+        cp -a "$WQS_SDK_DIR/include" "$WQS_SDK_DIR/lib" /opt/wqs/ && \
+        printf '%s\n' /opt/wqs/lib > /etc/ld.so.conf.d/wqs.conf && \
+        ldconfig; \
+    fi
+
 # Set PKG_CONFIG_PATH for NIXL EP dependencies (rdma-core, UCX, DOCA)
 ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib/$ARCH-linux-gnu/pkgconfig
 ENV PKG_CONFIG_PATH=$RDMA_CORE_PREFIX/lib/$ARCH-linux-gnu/pkgconfig:$UCX_PREFIX/lib/pkgconfig:$DOCA_PREFIX/lib/$ARCH-linux-gnu/pkgconfig:$PKG_CONFIG_PATH
@@ -526,13 +548,16 @@ ENV NIXL_PREFIX=$NIXL_PREFIX
 # meson setup clones the taskflow and prometheus-cpp [wrap-git] subprojects from github.com.
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     mkdir build && \
-    if [ "$BUILD_NIXL_EP" = "true" ]; then \
-        echo "=== BUILD_NIXL_EP=true: Building NIXL with NIXL EP support ===" && \
-        NIXL_EP_FLAG="-Dbuild_nixl_ep=true -Dbuild_examples=true"; \
-    else \
-        NIXL_EP_FLAG=""; \
+    GPUNETIO_DEVICE_API_FLAG="" && \
+    if pkg-config --atleast-version=3.5 doca-gpunetio 2>/dev/null; then \
+        GPUNETIO_DEVICE_API_FLAG="-Dgpunetio_device_api=enabled"; \
     fi && \
-    meson setup -Ducx_path=$UCX_PREFIX -Dlibfabric_path=$LIBFABRIC_INSTALL_PATH $NIXL_EP_FLAG build/ --prefix=$NIXL_PREFIX --buildtype=$BUILD_TYPE && \
+    WQS_FLAGS="" && \
+    if [ -n "$WQS_SDK_DIR" ]; then \
+        WQS_FLAGS="-Dwqs_inc_path=/opt/wqs/include -Dwqs_lib_path=/opt/wqs/lib"; \
+    fi && \
+    meson setup -Ducx_path=$UCX_PREFIX -Dlibfabric_path=$LIBFABRIC_INSTALL_PATH -Dbuild_nixl_ep="$BUILD_NIXL_EP" \
+        -Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" $GPUNETIO_DEVICE_API_FLAG $WQS_FLAGS build/ --prefix=$NIXL_PREFIX --buildtype=$BUILD_TYPE && \
     cd build && \
     ninja -j${NPROC:-$(nproc)} && \
     ninja install
@@ -564,6 +589,7 @@ RUN cd src/bindings/rust && cargo build --release --locked
 # Install the python bindings from source, built against the container's own
 # torch - works on any base, no dependency on public torch wheels.
 # Redistributable wheels are produced by the wheel CI pipelines, not here.
-RUN ./contrib/tomlutil.py --wheel-name nixl-cu13 pyproject.toml && \
-    uv pip install --system --no-build-isolation -Csetup-args=-Dbuild_nixl_ep="$BUILD_NIXL_EP" . && \
+RUN ./contrib/tomlutil.py --wheel-name nixl-cu13 --build-nixl-ep-runtime "$BUILD_NIXL_EP_RUNTIME" pyproject.toml && \
+    uv pip install --system --no-build-isolation -Csetup-args=-Dbuild_nixl_ep="$BUILD_NIXL_EP" \
+        -Csetup-args=-Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" . && \
     uv pip install --system build/src/bindings/python/nixl-meta/nixl-*.whl
