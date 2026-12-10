@@ -271,10 +271,11 @@ build_wheel() {
         --python "$VENV_PATH/bin/python"
         -Ccompile-args=-j"${NPROC:-$(nproc)}"
     )
-    # Dockerfile.manylinux builds the matching meta wheel with the same options.
-    if [ "${BUILD_CUTE:-false}" = true ]; then
+    # Meson accepts case-insensitive booleans in the matching meta-wheel build.
+    local build_cute=${BUILD_CUTE:-false}
+    if [[ ${build_cute,,} != false ]]; then
         BUILD_ARGS+=(
-            -Csetup-args=-Dbuild_cute=true -Csetup-args=-Dcute_llvm_path=/usr/bin
+            -Csetup-args="-Dbuild_cute=$build_cute" -Csetup-args=-Dcute_llvm_path=/usr/bin
             -Csetup-args="-Dcudapath_inc=$CUDA_HOME/include"
         )
     fi
