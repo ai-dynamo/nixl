@@ -569,15 +569,22 @@ class nixl_agent:
         """Each named backend's handle once, in first-occurrence order."""
         return list(dict.fromkeys(self._backend_handle(name) for name in backends))
 
-    def create_backend(self, backend: str, initParams: dict[str, str] = {}):
+    def create_backend(
+        self,
+        backend: str,
+        initParams: dict[str, str] = {},
+        exclude_capabilities: list[str] = [],
+    ):
         """Initialize a backend with the specified initialization parameters, described above.
 
         Args:
             backend: Name of the backend.
             initParams: Dictionary of initialization parameters.
+            exclude_capabilities: Capability names to remove from the backend, as
+                get_backend_capabilities returns them.
         """
         try:
-            handle = self.agent.createBackend(backend, initParams)
+            handle = self.agent.createBackend(backend, initParams, exclude_capabilities)
         except nixlBind.nixlNotFoundError:
             hint = _spelling_hint(backend, self.agent.getAvailPlugins())
             if hint:

@@ -504,6 +504,14 @@ nixl_status_t
 nixlAgent::createBackend(const nixl_backend_t &type,
                          const nixl_b_params_t &params,
                          nixlBackendH* &bknd_hndl) {
+    return createBackend(type, params, nixl_backend_capability_t::NONE, bknd_hndl);
+}
+
+nixl_status_t
+nixlAgent::createBackend(const nixl_backend_t &type,
+                         const nixl_b_params_t &params,
+                         nixl_backend_capability_t exclude_caps,
+                         nixlBackendH *&bknd_hndl) {
 
     NIXL_LOCK_GUARD(data->lock);
     // Registering same type of backend is not supported, unlikely and prob error
@@ -540,6 +548,7 @@ nixlAgent::createBackend(const nixl_backend_t &type,
     init_params.syncMode = data->config_.syncMode;
     init_params.enableTelemetry_ = (data->telemetry_ != nullptr);
     init_params.notifSink = &data->notifDispatcher_;
+    init_params.excludeCaps = exclude_caps;
 
     auto trace_sink =
         data->backendTraceSinks_.makeSink(data->tracer(), type, data->telemetry_.get());
@@ -565,6 +574,18 @@ nixlAgent::createBackend(const nixl_backend_t &type,
     if (backend->getInitErr()) {
         NIXL_ERROR_FUNC << "backend initialization error for '" << type << "'";
         return NIXL_ERR_BACKEND;
+    }
+
+    if (exclude_caps != nixl_backend_capability_t::NONE) {
+        // An older plugin binary, or one that overrides supportsLocal(), may keep a capability
+        if ((backend->getCapabilities() & exclude_caps) != nixl_backend_capability_t::NONE) {
+            NIXL_ERROR_FUNC << "backend '" << type << "' still reports an excluded capability";
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
+        if (!backend->supportsRemote() && !backend->supportsLocal()) {
+            NIXL_ERROR_FUNC << "backend '" << type << "' has neither REMOTE nor LOCAL left";
+            return NIXL_ERR_INVALID_PARAM;
+        }
     }
 
     std::string conn_info;

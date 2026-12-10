@@ -99,6 +99,9 @@ See [UCX backend initialization options](BackendGuide.md#ucx-backend-initializat
 for the supported UCX keys and their semantics. Note that `ucx_error_handling_mode` influences
 UCP transport lane selection in addition to error reporting.
 
+`create_backend` also takes `exclude_capabilities`, a list of capability names to remove from the
+backend (for example `["LOCAL"]`); see [the backend guide](BackendGuide.md).
+
 For `ucx_vram_memtype_hint`:
 
 - `auto` is the recommended default. It hints `ze-device` when the UCX context supports `ze-device` and none of `cuda`, `cuda-managed` or `rocm`, and otherwise leaves detection to UCX.
