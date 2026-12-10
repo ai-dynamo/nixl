@@ -429,7 +429,7 @@ TEST_F(objTestFixture, FailureIsReportedOnlyAfterAllRequestsComplete) {
 
     // The buffers are not safe to reuse while the other request is in flight, so the
     // completed failure stays hidden until it finishes too.
-    mockS3Client_->execAsync(1);
+    mockS3Client_->execFirstInline(1);
     EXPECT_EQ(objEngine_->checkXfer(handle), NIXL_IN_PROG);
     EXPECT_EQ(objEngine_->checkXfer(handle), NIXL_IN_PROG);
     mockS3Client_->execAsync();
