@@ -577,12 +577,12 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
                                const std::string &engine_config,
                                const std::string &name,
                                nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy,
-                               ucp_err_handling_mode_t err_handling_mode)
+                               ucp_err_handling_mode_t err_handling_mode,
+                               [[maybe_unused]] bool device_api)
     : mtType_(makeMtType(prog_thread, sync_mode)),
       ucpVersion_(makeUcpVersion()),
       name_(name),
-      vramMemTypeHintPolicy_(vram_mem_type_hint_policy),
-      deviceApi_(num_device_channels > 0) {
+      vramMemTypeHintPolicy_(vram_mem_type_hint_policy) {
 
     ucp_params_t ucp_params;
     ucp_params.field_mask = UCP_PARAM_FIELD_FEATURES | UCP_PARAM_FIELD_MT_WORKERS_SHARED;
@@ -594,8 +594,8 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
     }
 #ifdef HAVE_UCX_GPU_DEVICE_API
     // UCP_FEATURE_DEVICE adds device lanes to every endpoint, so request it only when
-    // device channels are configured.
-    if (deviceApi_) {
+    // the device API is enabled.
+    if (device_api) {
         ucp_params.features |= UCP_FEATURE_DEVICE;
     }
 #endif
@@ -632,10 +632,7 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
     config.modify("RC_FENCE", "none");
 
     if (ucpVersion_ >= UCP_VERSION(1, 21)) {
-        // UCX requires at least one channel.
-        if (deviceApi_) {
-            config.modify("RC_GDA_NUM_CHANNELS", std::to_string(num_device_channels));
-        }
+        config.modify("RC_GDA_NUM_CHANNELS", std::to_string(num_device_channels));
         config.modify("MAX_HCA_PER_GPU", "auto");
     }
 

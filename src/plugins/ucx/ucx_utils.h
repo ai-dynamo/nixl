@@ -194,7 +194,6 @@ private:
     const unsigned ucpVersion_;
     const std::string name_;
     const nixl_ucx_vram_memtype_hint_t vramMemTypeHintPolicy_;
-    const bool deviceApi_;
     uint64_t supportedMemoryTypesMask_{0};
     ucs_memory_type_t vramMemTypeHint_{UCS_MEMORY_TYPE_UNKNOWN};
 
@@ -214,7 +213,8 @@ public:
         const std::string &engine_conf = "",
         const std::string &name = "",
         nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy = nixl_ucx_vram_memtype_hint_t::AUTO,
-        ucp_err_handling_mode_t err_handling_mode = UCP_ERR_HANDLING_MODE_PEER);
+        ucp_err_handling_mode_t err_handling_mode = UCP_ERR_HANDLING_MODE_PEER,
+        bool device_api = true);
     nixlUcxContext(nixlUcxContext &&) = delete;
     nixlUcxContext(const nixlUcxContext &) = delete;
 
@@ -226,12 +226,6 @@ public:
     [[nodiscard]] const std::string &
     getName() const noexcept {
         return name_;
-    }
-
-    /** False when created with no device channels: UCP_FEATURE_DEVICE was not requested. */
-    [[nodiscard]] bool
-    isDeviceApiEnabled() const noexcept {
-        return deviceApi_;
     }
 
     /* Memory management */
