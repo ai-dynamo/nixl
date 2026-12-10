@@ -11,6 +11,14 @@
 
 namespace nixl::kvtc {
 
+// Copies `rows` consecutive tokens of one layer-major plane between `physical` and a
+// token-major buffer, on `stream`. `physical` points at layer 0 of the first token; layer l
+// of token r is at physical + (l * block_rows + r) * layer_elements BF16 elements.
+// `token_major` is [rows][layers][layer_elements]. gather copies physical -> token_major,
+// otherwise the reverse. `sm_count` is the device's multiprocessor count, which sizes the grid;
+// callers query it once rather than per launch. Returns cudaErrorInvalidValue when one layer
+// of a block exceeds 2^32 - 1 elements, layers exceed 65535, rows exceed block_rows or
+// sm_count is not positive.
 cudaError_t
 permuteLayerRows(bool gather,
                  void *physical,
@@ -19,6 +27,7 @@ permuteLayerRows(bool gather,
                  size_t block_rows,
                  size_t layers,
                  size_t layer_elements,
+                 int sm_count,
                  cudaStream_t stream);
 
 } // namespace nixl::kvtc

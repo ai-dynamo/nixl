@@ -116,6 +116,7 @@ private:
     plainBytes(const kvtcChunk &chunk) const;
 
     int device_ = 0;
+    int smCount_ = 0; // sizes the permute grid; queried once here, not per launch
     cudaStream_t stream_ = nullptr;
     nixl::kvtc::layoutGeometry geometry_;
     owned_stream_t ownedStream_;

@@ -25,6 +25,15 @@ kvtc_layout_test = executable('kvtc_layout_test',
 )
 test('kvtc_layout', kvtc_layout_test)
 
+# The layer-major permute kernel against a host reference.
+kvtc_permute_test = executable('kvtc_permute_test',
+    ['kvtc_permute_test.cpp', '../../../../src/plugins/kvtc/kvtc_permute.cu'],
+    include_directories: include_directories('../../../../src/plugins/kvtc'),
+    dependencies: [cuda_dep, kvtc_gtest_dep],
+    link_language: 'cuda',
+)
+test('kvtc_permute', kvtc_permute_test)
+
 # The plugin through the public agent API, with the kvtc_opt C API as the oracle.
 kvtc_engine_test = executable('kvtc_engine_test',
     ['kvtc_engine_test.cpp', '../../common.cpp'],

@@ -164,6 +164,8 @@ kvtcGpuCodec::kvtcGpuCodec(const nixl_b_params_t &params, decompressionMemory me
         0;
 
     throwIfCuda(cudaSetDevice(device_), "cudaSetDevice");
+    throwIfCuda(cudaDeviceGetAttribute(&smCount_, cudaDevAttrMultiProcessorCount, device_),
+                "multiprocessor count");
     if (borrowed) {
         stream_ = handle == 0 ? cudaStreamLegacy : reinterpret_cast<cudaStream_t>(handle);
         if (stream_ == cudaStreamPerThread) {
@@ -398,6 +400,7 @@ kvtcGpuCodec::copyLayers(bool gather,
                                         geometry_.blockRows,
                                         geometry_.layers,
                                         geometry_.features / geometry_.layers,
+                                        smCount_,
                                         stream_);
 }
 
