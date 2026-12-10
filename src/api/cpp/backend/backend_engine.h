@@ -37,6 +37,7 @@ class nixlBackendEngine {
         std::vector<nixlTelemetryEvent> telemetryEvents_;
         std::mutex telemetryEventsMutex_;
         const nixl_backend_capability_t capabilities_;
+        const nixlBackendNotifSink *const notifSink_;
 
         [[nodiscard]] nixl_status_t
         notImplemented(nixl_backend_capability_t cap, const char *func) const {
@@ -56,6 +57,12 @@ class nixlBackendEngine {
         bool              initErr = false;
         const std::string localAgent;
         const bool enableTelemetry_;
+
+        // False leaves the notification for the backend to queue for getNotifs().
+        [[nodiscard]] bool
+        deliverNotif(std::string_view remote_agent, std::string_view message) const noexcept {
+            return notifSink_ && notifSink_->dispatch(remote_agent, message);
+        }
 
         [[nodiscard]] nixl_status_t
         setInitParam(const std::string &key, const std::string &value) {
@@ -94,6 +101,7 @@ class nixlBackendEngine {
               customParams(init_params->customParams ? *init_params->customParams :
                                                        nixl_b_params_t{}),
               capabilities_(capabilities),
+              notifSink_(init_params->notifSink),
               localAgent(init_params->localAgent),
               enableTelemetry_(init_params->enableTelemetry_) {}
 
