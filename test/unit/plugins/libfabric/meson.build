@@ -64,6 +64,24 @@ if get_option('buildtype') != 'release'
             install: true)
 
     test('libfabric_cq_error_test', libfabric_cq_error_test, timeout: 120)
+
+    libfabric_retry_foreign_error_test = executable('libfabric_retry_foreign_error_test',
+            'libfabric_retry_foreign_error_test.cpp',
+            libfabric_backend_src,
+            '../../../../src/plugins/libfabric/libfabric_connection.cpp',
+            '../../../../src/plugins/libfabric/libfabric_handshake.cpp',
+            dependencies: libfabric_plugin_deps + nixl_test_utils_dep,
+            include_directories: libfabric_test_include_directories +
+                [include_directories('../../../../src/plugins/libfabric')],
+            cpp_args: libfabric_compile_flags,
+            link_args: [
+                '-Wl,--wrap=fi_getinfo',
+                '-Wl,--wrap=numa_max_node',
+                '-Wl,--wrap=numa_num_configured_nodes',
+                '-Wl,--wrap=fi_fabric' ],
+            install: true)
+
+    test('libfabric_retry_foreign_error_test', libfabric_retry_foreign_error_test, timeout: 60)
 endif
 
 libfabric_cross_rail_test = executable('libfabric_cross_rail_test',

@@ -103,6 +103,19 @@ struct State {
     bool hold_timed_out = false;
     std::chrono::steady_clock::time_point hold_start{};
     bool holding = false;
+
+    // With defer_error, the failed write's CQ error is held back instead of being queued at once.
+    // The next write from another endpoint queues it on the failed write's CQ and gets
+    // -FI_EAGAIN eagain_writes times, so that poster's EAGAIN retries (no progress thread)
+    // progress the other rails while another transfer's error is waiting on one of them.
+    bool defer_error = false;
+    bool error_deferred = false;
+    bool deferred_error_released = false;
+    fid_ep *deferred_ep = nullptr;
+    fid_cq *deferred_cq = nullptr;
+    CqEntry deferred_entry{};
+    long eagain_writes = 0;
+    long eagains_returned = 0;
 };
 
 static State &
@@ -365,6 +378,15 @@ epWritemsg(struct fid_ep *ep, const struct fi_msg_rma *msg, uint64_t flags) {
     const size_t len = msg->msg_iov[0].iov_len;
     const bool remote_cq_data = flags & FI_REMOTE_CQ_DATA;
 
+    if (s.error_deferred && ep != s.deferred_ep && s.eagains_returned < s.eagain_writes) {
+        if (!s.deferred_error_released) {
+            push(s, s.deferred_cq, s.deferred_entry);
+            s.deferred_error_released = true;
+        }
+        ++s.eagains_returned;
+        return -FI_EAGAIN;
+    }
+
     bool fail = false;
     if (remote_cq_data) {
         fail = (s.writes_seen == s.fail_write_index);
@@ -383,6 +405,13 @@ epWritemsg(struct fid_ep *ep, const struct fi_msg_rma *msg, uint64_t flags) {
         local.err.len = len;
         local.err.err = FI_EIO;
         local.err.prov_errno = FI_EIO;
+        if (s.defer_error) {
+            s.error_deferred = true;
+            s.deferred_ep = ep;
+            s.deferred_cq = src.cq;
+            s.deferred_entry = local;
+            return 0;
+        }
         push(s, src.cq, local);
         return 0;
     }
@@ -452,6 +481,35 @@ mock_loopback_arm(long fail_write_index, long hold_writes) {
     s.notifications_held = 0;
     s.hold_timed_out = false;
     s.holding = false;
+    s.defer_error = false;
+    s.error_deferred = false;
+    s.deferred_error_released = false;
+    s.deferred_ep = nullptr;
+    s.deferred_cq = nullptr;
+    s.eagain_writes = 0;
+    s.eagains_returned = 0;
+}
+
+// Like mock_loopback_arm(fail_write_index, 0), but hold the failed write's CQ error back until
+// a write from another endpoint arrives; that write then gets -FI_EAGAIN eagain_writes times
+// (see State::defer_error).
+[[maybe_unused]] static void
+mock_loopback_arm_foreign_error(long fail_write_index, long eagain_writes) {
+    mock_loopback_arm(fail_write_index, 0);
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.defer_error = true;
+    s.eagain_writes = eagain_writes;
+}
+
+// What mock_loopback_arm_foreign_error() did: whether the deferred error was queued, and how
+// many -FI_EAGAIN it returned.
+[[maybe_unused]] static void
+mock_loopback_foreign_error_stats(bool &released, long &eagains) {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    released = s.deferred_error_released;
+    eagains = s.eagains_returned;
 }
 
 // True when every CQ is drained and was read empty since its last entry: the progress thread has

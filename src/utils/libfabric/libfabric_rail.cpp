@@ -877,12 +877,19 @@ nixlLibfabricRail::setRetryProgressCallback(std::function<nixl_status_t()> callb
 
 nixl_status_t
 nixlLibfabricRail::progressForRetry(int attempt) {
-    // Most retries progress only this rail: cheap, and usually what frees the EAGAIN. Every Nth
-    // retry progresses all active rails, for an EAGAIN that waits on another rail. Sweeping all
-    // rails on every retry makes concurrent post threads contend on every rail's lock.
+    // Every retry progresses this rail: cheap, and usually what frees the EAGAIN. Every Nth retry
+    // also progresses the other active rails, for an EAGAIN that waits on another rail. Sweeping
+    // them on every retry makes concurrent post threads contend on every rail's lock.
     if (retryProgressCallback && attempt % NIXL_LIBFABRIC_RETRY_ALL_RAILS_INTERVAL == 0) {
-        return retryProgressCallback();
+        // Only to move the other rails: an error there belongs to another transfer, whose
+        // request's callback has already taken it, so it must not fail this post.
+        const nixl_status_t others_status = retryProgressCallback();
+        if (others_status != NIXL_SUCCESS && others_status != NIXL_IN_PROG) {
+            NIXL_DEBUG << "Progressing the other rails during a retry on rail " << rail_id
+                       << " returned " << others_status << "; not this post's error";
+        }
     }
+    // As before the other rails were progressed: only this rail's error fails the post
     return progressCompletionQueue();
 }
 

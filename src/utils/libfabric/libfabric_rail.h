@@ -645,12 +645,12 @@ public:
     void
     setXferErrorCallback(std::function<void(uint16_t, uint32_t, uint32_t)> callback);
 
-    /** Set the function postWrite()/postRead() call on every
-     *  NIXL_LIBFABRIC_RETRY_ALL_RAILS_INTERVAL-th EAGAIN retry when no progress thread runs
-     *  (other retries progress only this rail). The
-     *  rail manager sets it to progress all active rails: clearing an EAGAIN can need another
-     *  rail's progress (shm to a same-host endpoint waits for that endpoint to answer its
-     *  connection request). Without it, only this rail is progressed. */
+    /** Set the function postWrite(), postWriteBatch() and postRead() call on every
+     *  NIXL_LIBFABRIC_RETRY_ALL_RAILS_INTERVAL-th EAGAIN retry when no progress thread runs,
+     *  besides progressing this rail. The rail manager sets it to progress the other active
+     *  rails: clearing an EAGAIN can need another rail's progress (shm to a same-host endpoint
+     *  waits for that endpoint to answer its connection request). Its status is not the post's:
+     *  an error there belongs to another transfer. Without it, only this rail is progressed. */
     void
     setRetryProgressCallback(std::function<nixl_status_t()> callback);
 
@@ -731,7 +731,8 @@ private:
     std::function<nixl_status_t()> retryProgressCallback;
 
     /** Progress made between EAGAIN retries of a direct post (no progress thread): this rail,
-     *  and all active rails every NIXL_LIBFABRIC_RETRY_ALL_RAILS_INTERVAL-th attempt */
+     *  plus the other active rails every NIXL_LIBFABRIC_RETRY_ALL_RAILS_INTERVAL-th attempt.
+     *  Returns this rail's status only: an error on another rail belongs to another transfer. */
     nixl_status_t
     progressForRetry(int attempt);
 
