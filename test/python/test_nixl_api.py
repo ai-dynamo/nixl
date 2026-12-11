@@ -1021,6 +1021,8 @@ def test_remove_remote_agent_during_inflight_xfer(two_agents, op):
 
     reg1 = agent1.register_memory(local_tensor)
     reg2 = agent2.register_memory(remote_tensor)
+    handle = None
+    released = False
     try:
         agent1.add_remote_agent(agent2.get_agent_metadata())
         agent2.add_remote_agent(agent1.get_agent_metadata())
@@ -1038,7 +1040,6 @@ def test_remove_remote_agent_during_inflight_xfer(two_agents, op):
         # Removing the remote agent while a transfer is in flight must not
         # break status polling or drop the peer notification.
         agent1.remove_remote_agent(agent2.name)
-        released = False
         if state == "PROC":
             try:
                 agent1.release_xfer_handle(handle)
@@ -1060,7 +1061,18 @@ def test_remove_remote_agent_during_inflight_xfer(two_agents, op):
         assert torch.equal(local_tensor, remote_tensor)
         if not released:
             agent1.release_xfer_handle(handle)
+            released = True
         agent2.remove_remote_agent(agent1.name)
     finally:
-        agent1.deregister_memory(reg1)
-        agent2.deregister_memory(reg2)
+        if handle is not None and not released:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    agent1.release_xfer_handle(handle)
+                    released = True
+                    break
+                except bindings.nixlRepostActiveError:
+                    time.sleep(0.01)
+        if handle is None or released:
+            agent1.deregister_memory(reg1)
+            agent2.deregister_memory(reg2)
