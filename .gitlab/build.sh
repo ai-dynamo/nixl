@@ -582,12 +582,12 @@ else
         printf "[binaries]\npython = '%s'\n" "${NIXL_PYTHON}" > "${NIXL_PYTHON_NATIVE_FILE}"
         NIXL_PYTHON_ARGS=(--native-file "${NIXL_PYTHON_NATIVE_FILE}" -Dpython.install_env=venv)
     fi
-    # WQS SDK: a real one given by WQS_INC_PATH/WQS_LIB_PATH takes priority; otherwise use the
-    # wqs_mock installed in INSTALL_DIR (when present, e.g. not on stale prebuilt images).
-    WQS_BUILD_ARGS=""
+    # WQS SDK: a real one given by WQS_INC_PATH/WQS_LIB_PATH takes priority; otherwise the wqs_mock
+    # built above into INSTALL_DIR. Flags are always passed, so a broken mock install fails the
+    # build instead of silently skipping the plugin.
     if [ -n "${WQS_INC_PATH}${WQS_LIB_PATH}" ]; then
         WQS_BUILD_ARGS="-Dwqs_inc_path=${WQS_INC_PATH} -Dwqs_lib_path=${WQS_LIB_PATH}"
-    elif [ -f "${INSTALL_DIR}/include/shared_client.h" ]; then
+    else
         WQS_BUILD_ARGS="-Dwqs_inc_path=${INSTALL_DIR}/include -Dwqs_lib_path=${INSTALL_DIR}/lib"
     fi
     # shellcheck disable=SC2086
