@@ -17,6 +17,7 @@
 
 #include "ucx_thread_pool_engine.h"
 #include "ucx_backend_req.h"
+#include "backend/backend_merge.h"
 
 #include "common/backend.h"
 #include "common/blocking_queue.h"
@@ -229,6 +230,11 @@ public:
         NIXL_ASSERT(sharedState_->pendingReqs.load() == 0);
         sharedState_->status.store(NIXL_SUCCESS);
         sharedState_->pendingReqs.store(getNumChunks());
+    }
+
+    [[nodiscard]] nixlUcxChunkBackendReqH &
+    getChunk(size_t idx) noexcept {
+        return sharedState_->chunks[idx];
     }
 
     [[nodiscard]] nixlUcxChunkBackendReqH *
@@ -448,10 +454,61 @@ nixlUcxThreadPoolEngine::prepXfer(const nixl_xfer_op_t &operation,
     const size_t num_chunks = getDedicatedWorkers().size();
     const auto comp_handle =
         new nixlUcxCompositeBackendReqH(getSharedWorker(getSharedWorkerId()).get(), num_chunks);
+    const ucx_connection_ptr_t &conn =
+        static_cast<nixlUcxPublicMetadata *>(remote[0].metadataP)->conn;
+    comp_handle->init(conn, *conn->getEp(comp_handle->getWorkerId()));
+#ifdef HAVE_UCX_SGL_API
+    if (isSglEnabled()) {
+        for (size_t i = 0; i < num_chunks; ++i) {
+            comp_handle->getChunk(i).sgl.emplace(local,
+                                                 remote,
+                                                 getSharedWorkersSize() + i,
+                                                 i * batch_size / num_chunks,
+                                                 (i + 1) * batch_size / num_chunks);
+        }
+    }
+#endif
     NIXL_TRACE << "created " << *comp_handle;
     handle = comp_handle;
     return NIXL_SUCCESS;
 }
+
+#ifdef HAVE_UCX_SGL_API
+nixl_status_t
+nixlUcxThreadPoolEngine::prepXfer(const nixl_xfer_op_t &operation,
+                                  nixlIndexMerge &merge,
+                                  const std::string &remote_agent,
+                                  nixlBackendReqH *&handle,
+                                  const nixl_opt_b_args_t *opt_args) const {
+    // The merged size is not known yet, so the split is by the index pairs
+    const size_t index_count = merge.indexCount();
+    if (index_count < splitBatchSize_) {
+        return nixlUcxEngine::prepXfer(operation, merge, remote_agent, handle, opt_args);
+    }
+
+    const size_t num_chunks = getDedicatedWorkers().size();
+    auto comp_handle = std::make_unique<nixlUcxCompositeBackendReqH>(
+        getSharedWorker(getSharedWorkerId()).get(), num_chunks);
+    size_t desc_count = 0;
+    for (size_t i = 0; i < num_chunks; ++i) {
+        const size_t offset = i * index_count / num_chunks;
+        const size_t count = (i + 1) * index_count / num_chunks - offset;
+        auto &sgl = comp_handle->getChunk(i).sgl.emplace(count);
+        const nixl_status_t status = sgl.merge(merge, getSharedWorkersSize() + i, offset, count);
+        if (status != NIXL_SUCCESS) {
+            return status;
+        }
+        desc_count += sgl.size();
+    }
+
+    const ucx_connection_ptr_t &conn = comp_handle->getChunk(0).sgl->conn();
+    comp_handle->init(conn, *conn->getEp(comp_handle->getWorkerId()));
+    merge.setDescCount(desc_count);
+    NIXL_TRACE << "created " << *comp_handle;
+    handle = comp_handle.release();
+    return NIXL_SUCCESS;
+}
+#endif
 
 nixl_status_t
 nixlUcxThreadPoolEngine::sendXferRange(const nixl_xfer_op_t &operation,
@@ -469,11 +526,6 @@ nixlUcxThreadPoolEngine::sendXferRange(const nixl_xfer_op_t &operation,
 
     const auto comp_handle = static_cast<nixlUcxCompositeBackendReqH *>(int_handle);
     comp_handle->startXfer();
-
-    // Notifications of the composite request are sent over its shared worker
-    const ucx_connection_ptr_t &conn =
-        static_cast<nixlUcxPublicMetadata *>(remote[start_idx].metadataP)->conn;
-    comp_handle->init(conn, *conn->getEp(comp_handle->getWorkerId()));
 
     const size_t batch_size = local.descCount();
     const size_t num_chunks = comp_handle->getNumChunks();

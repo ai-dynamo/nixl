@@ -21,6 +21,7 @@
 #include "ucx_thread_pool_engine.h"
 #include "ucx_backend_req.h"
 #include "ucx_sgl.h"
+#include "backend/backend_merge.h"
 #include "common/nixl_log.h"
 #include "serdes/serdes.h"
 #include "common/backend.h"
@@ -71,6 +72,14 @@ errHandlingModeFromParams(const nixl_b_params_t *custom_params) {
         custom_params, std::string(nixl_ucx_err_handling_param_name));
     return opt ? ucx_err_mode(ucx_err_mode_from_string(*opt)) : ucx_err_mode();
 }
+
+// The merge goes straight to the SGL, so the capability follows the SGL offload
+[[nodiscard]] nixl_backend_capability_t
+prepMergeCapability(const nixl_b_params_t *custom_params) {
+    return sglEnabledFromConfig(errHandlingModeFromParams(custom_params)) ?
+        nixl_backend_capability_t::PREP_MERGE :
+        nixl_backend_capability_t::NONE;
+}
 } // namespace
 
 /****************************************
@@ -108,7 +117,8 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params, size_t nu
     : nixlBackendEngine(&init_params,
                         nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::LOCAL |
                             nixl_backend_capability_t::NOTIF |
-                            nixl_backend_capability_t::TRACE_CONTEXT),
+                            nixl_backend_capability_t::TRACE_CONTEXT |
+                            prepMergeCapability(init_params.customParams)),
       errHandlingMode_(errHandlingModeFromParams(init_params.customParams)),
       sharedWorkerIndex_(1),
       sglEnabled_(sglEnabledFromConfig(errHandlingMode_)),
@@ -524,6 +534,25 @@ nixlUcxEngine::prepXferSgl(const nixl_meta_dlist_t &local,
 }
 
 nixl_status_t
+nixlUcxEngine::prepXfer(const nixl_xfer_op_t &operation,
+                        nixlIndexMerge &merge,
+                        const std::string &remote_agent,
+                        nixlBackendReqH *&handle,
+                        const nixl_opt_b_args_t *opt_args) const {
+    const size_t worker_id = getSharedWorkerId(opt_args);
+    auto int_handle = std::make_unique<nixlUcxBackendReqH>(getSharedWorker(worker_id).get());
+    auto &sgl = int_handle->sgl.emplace(merge.indexCount());
+    const nixl_status_t status = sgl.merge(merge, worker_id, 0, merge.indexCount());
+    if (status != NIXL_SUCCESS) {
+        return status;
+    }
+
+    merge.setDescCount(sgl.size());
+    handle = int_handle.release();
+    return NIXL_SUCCESS;
+}
+
+nixl_status_t
 nixlUcxEngine::sendXferSgl(nixl_xfer_op_t operation, nixlBackendReqH *handle) const {
     const auto int_handle = static_cast<nixlUcxBackendReqH *>(handle);
     NIXL_ASSERT(int_handle->sgl);
@@ -561,9 +590,6 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
 
 #ifdef HAVE_UCX_SGL_API
     if (sglEnabled_) {
-        if (!int_handle->sgl) {
-            int_handle->sgl.emplace(local, remote, worker_id, start_idx, end_idx);
-        }
         return sendXferSgl(operation, handle);
     }
 #endif

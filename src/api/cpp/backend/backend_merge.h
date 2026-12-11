@@ -142,16 +142,23 @@ public:
 
     // Each block is passed to the merge impl, which writes it to its own representation:
     // merge_impl(local_run, local_idx, remote_run, remote_idx, seq_count).
+    // A backend may run the index pairs in parts, each part with its own merge impl.
     template<typename impl>
     nixl_status_t
-    run(impl merge_impl) {
+    run(impl merge_impl, size_t offset = 0, size_t count = std::dynamic_extent) {
         return mergeIndices(localDescs_,
                             remoteDescs_,
-                            localIndices_,
-                            remoteIndices_,
+                            localIndices_.subspan(offset, count),
+                            remoteIndices_.subspan(offset, count),
                             skipDescMerge_,
                             merge_impl,
                             totalBytes_);
+    }
+
+    // Number of index pairs: the upper bound of the number of blocks
+    [[nodiscard]] size_t
+    indexCount() const noexcept {
+        return localIndices_.size();
     }
 
     // The owner of the merge impl reports how many blocks it wrote: counting them in the
