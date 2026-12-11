@@ -253,6 +253,10 @@ After `invalidateRemoteMD`, loading the same peer's metadata again reconnects on
 for that peer. A peer that restarted has new QPs, and its connection attempt fails: destroy and
 recreate the backend that was connected to the old process.
 
+If the backend cannot create a peer's QPs, for example because GPU memory ran out, loading the
+peer's metadata fails, and loading it again retries. Each failed attempt keeps the QPs that it
+created until the backend is destroyed.
+
 ### Notifications
 
 Each peer has 4096 notification send buffers. A prepared request with a notification owns one

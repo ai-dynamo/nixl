@@ -221,6 +221,12 @@ private:
     std::unordered_map<std::string, struct nixlDocaRdmaQp *> qpMap;
     std::unique_ptr<nixlDocaRdmaQp> retainedQp_;
     bool qpRollbackFailed_ = false;
+    // Closing QPs and freeing GPU memory wait for this engine's progress kernel, so neither happens
+    // before the destructor pauses it: QPs and CQs hand their GPU memory to gpuFreeList_, and
+    // failedQps_ keeps the QPs of each setup that failed. Like qpMap's QPs, the destructor closes
+    // and deletes them, or keeps them when it keeps the other device resources.
+    nixl::doca::verbs::gpu_free_list gpuFreeList_;
+    std::vector<nixlDocaRdmaQp *> failedQps_;
     std::unordered_map<std::string, int> connMap;
     std::unordered_map<std::string, struct nixlDocaNotif *> notifMap;
 

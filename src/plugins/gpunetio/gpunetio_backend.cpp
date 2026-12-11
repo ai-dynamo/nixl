@@ -845,6 +845,11 @@ nixlDocaEngine::~nixlDocaEngine() {
         retained_closed = data_closed && notif_closed;
         qps_closed = retained_closed && qps_closed;
     }
+    for (auto *qp : failedQps_) {
+        const bool data_closed = qp->closeDataQps();
+        const bool notif_closed = qp->qp_notif == nullptr || qp->qp_notif->close();
+        qps_closed = data_closed && notif_closed && qps_closed;
+    }
     if (!qps_closed || qpRollbackFailed_) {
         NIXL_ERROR << "GPUNETIO QP teardown failed; retaining dependent resources";
         if (!retained_closed) {
@@ -859,7 +864,16 @@ nixlDocaEngine::~nixlDocaEngine() {
         delete qp.second;
     }
     qpMap.clear();
+    for (auto *qp : failedQps_) {
+        if (qp->progress_gpu != nullptr) {
+            doca_gpu_mem_free(gdevs[0].second, qp->progress_gpu);
+        }
+        delete qp;
+    }
+    failedQps_.clear();
     retainedQp_.reset();
+    // The closed QPs and CQs handed their GPU memory to this list.
+    gpuFreeList_.release(gdevs[0].second);
 
     NIXL_DEBUG << "Before nixlDocaDestroyNotif ";
     for (auto notif : notifMap) {
@@ -1260,12 +1274,10 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
     }
 
     auto rdma_qp = std::make_unique<nixlDocaRdmaQp>();
-    auto close_or_retain = [&]() {
-        const bool data_closed = rdma_qp->closeDataQps();
-        const bool notif_closed = rdma_qp->qp_notif == nullptr || rdma_qp->qp_notif->close();
-        if (!data_closed || !notif_closed) {
-            retainedQp_ = std::move(rdma_qp);
-        }
+    // Closing these QPs would wait for this engine's progress kernel: the destructor closes them.
+    auto keep_failed = [&]() {
+        failedQps_.push_back(rdma_qp.get());
+        rdma_qp.release();
     };
     try {
         rdma_qp->qp_data =
@@ -1275,7 +1287,8 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
                                                     verbs_pd,
                                                     RDMA_SEND_QUEUE_SIZE,
                                                     RDMA_RECV_QUEUE_SIZE,
-                                                    DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB);
+                                                    DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB,
+                                                    &gpuFreeList_);
         if (dataQpCount_ > 1) {
             for (uint32_t index = 0; index < dataQpCount_; ++index) {
                 auto qp = std::make_unique<nixl::doca::verbs::qp>(
@@ -1285,7 +1298,8 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
                     verbs_pd,
                     RDMA_SEND_QUEUE_SIZE,
                     RDMA_RECV_QUEUE_SIZE,
-                    DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB);
+                    DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB,
+                    &gpuFreeList_);
                 rdma_qp->qpn_write.push_back(doca_verbs_qp_get_qpn(qp->get_qp()));
                 rdma_qp->qp_write.push_back(std::move(qp));
             }
@@ -1299,7 +1313,8 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
                                                         verbs_pd,
                                                         RDMA_SEND_QUEUE_SIZE,
                                                         RDMA_RECV_QUEUE_SIZE,
-                                                        DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB);
+                                                        DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB,
+                                                        &gpuFreeList_);
             rdma_qp->qpn_native.push_back(doca_verbs_qp_get_qpn(qp->get_qp()));
             rdma_qp->qp_native.push_back(std::move(qp));
         }
@@ -1313,9 +1328,7 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
     }
     catch (const std::exception &e) {
         NIXL_ERROR << e.what();
-        if (!rdma_qp->closeDataQps()) {
-            retainedQp_ = std::move(rdma_qp);
-        }
+        keep_failed();
         return NIXL_ERR_BACKEND;
     }
 
@@ -1330,7 +1343,8 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
                                                     verbs_pd,
                                                     RDMA_SEND_QUEUE_SIZE,
                                                     RDMA_RECV_QUEUE_SIZE,
-                                                    DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB);
+                                                    DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB,
+                                                    &gpuFreeList_);
     }
     catch (const nixl::doca::verbs::teardown_error &e) {
         NIXL_ERROR << e.what();
@@ -1340,7 +1354,7 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
     }
     catch (const std::exception &e) {
         NIXL_ERROR << e.what();
-        close_or_retain();
+        keep_failed();
         return NIXL_ERR_BACKEND;
     }
 
@@ -1356,7 +1370,8 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
                                 nullptr);
     if (result != DOCA_SUCCESS || rdma_qp->progress_gpu == nullptr) {
         NIXL_ERROR << "Failed to allocate QP progress state " << doca_error_get_descr(result);
-        close_or_retain();
+        rdma_qp->progress_gpu = nullptr;
+        keep_failed();
         return NIXL_ERR_BACKEND;
     }
 
@@ -1377,9 +1392,7 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
     }
     if (cuda_result != cudaSuccess) {
         NIXL_ERROR << "Failed to initialize QP progress state " << cudaGetErrorString(cuda_result);
-        doca_gpu_mem_free(gdevs[0].second, rdma_qp->progress_gpu);
-        rdma_qp->progress_gpu = nullptr;
-        close_or_retain();
+        keep_failed();
         return NIXL_ERR_BACKEND;
     }
 
