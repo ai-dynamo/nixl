@@ -240,6 +240,13 @@ One RDMA operation carries at most `DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE` (1 Gi
 descriptor is posted as several consecutive operations of at most 1 GiB each. A request holds at
 most 32 x 512 operations; `prepXfer` rejects larger requests with `NIXL_ERR_INVALID_PARAM`.
 
+### MTU
+
+Each backend's QPs use its port's active MTU as their path MTU. On RoCE, that is the largest
+InfiniBand MTU that fits the interface MTU: 1024 bytes with the default Ethernet MTU of 1500, and
+4096 bytes with an interface MTU of 9000. The two backends of a connection do not exchange their
+MTUs, so give both hosts the same interface MTU.
+
 ### Reconnecting
 
 After `invalidateRemoteMD`, loading the same peer's metadata again reconnects on the QPs created

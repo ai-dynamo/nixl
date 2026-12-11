@@ -179,6 +179,27 @@ logCudaFailure(cudaError_t result, const char *what) {
     }
 }
 
+// The DOCA path MTU for a port's active MTU. On RoCE, the active MTU is the largest InfiniBand MTU
+// that fits the interface MTU, and the network drops larger packets.
+doca_mtu_size
+pathMtu(ibv_mtu active_mtu) {
+    switch (active_mtu) {
+    case IBV_MTU_256:
+        return DOCA_MTU_SIZE_256_BYTES;
+    case IBV_MTU_512:
+        return DOCA_MTU_SIZE_512_BYTES;
+    case IBV_MTU_1024:
+        return DOCA_MTU_SIZE_1K_BYTES;
+    case IBV_MTU_2048:
+        return DOCA_MTU_SIZE_2K_BYTES;
+    case IBV_MTU_4096:
+        return DOCA_MTU_SIZE_4K_BYTES;
+    }
+    NIXL_WARN << "GPUNETIO port reports unknown active MTU " << static_cast<int>(active_mtu)
+              << "; using a 4096-byte path MTU";
+    return DOCA_MTU_SIZE_4K_BYTES;
+}
+
 uint32_t
 parseCudaStreams(std::string_view value) {
     if (value.empty()) {
@@ -550,6 +571,8 @@ nixlDocaEngine::acquireResources(bool explicit_oob) {
     if (ibv_query_port(pd->context, 1, &port_attr)) {
         throw std::invalid_argument("Failed to query ibv port attributes");
     }
+    path_mtu = pathMtu(port_attr.active_mtu);
+    NIXL_DEBUG << "GPUNETIO QP path MTU " << (256 << path_mtu) << " bytes";
 
     union ibv_gid rgid;
     if (ibv_query_gid(pd->context, 1, gid_index, &rgid)) {

@@ -42,6 +42,7 @@ public:
     int dlid; /* IB: destination ID */
     int gid_index;
     struct ibv_port_attr port_attr;
+    doca_mtu_size path_mtu = DOCA_MTU_SIZE_4K_BYTES; /* QP path MTU: the port's active MTU */
     std::vector<std::string> oobdev;
 
     nixl_status_t

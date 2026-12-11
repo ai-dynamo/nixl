@@ -233,7 +233,7 @@ connect_verbs_qp(nixlDocaEngine *eng,
         return status;
     }
 
-    status = doca_verbs_qp_attr_set_path_mtu(verbs_qp_attr, DOCA_MTU_SIZE_4K_BYTES);
+    status = doca_verbs_qp_attr_set_path_mtu(verbs_qp_attr, eng->path_mtu);
     if (status != DOCA_SUCCESS) {
         NIXL_ERROR << "Failed to set path MTU " << doca_error_get_descr(status);
         goto destroy_verbs_qp_attr;
