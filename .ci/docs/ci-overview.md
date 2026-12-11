@@ -16,6 +16,7 @@ runs on-demand (`workflow_dispatch`, a PR comment, or a cron schedule).
 | [Copyright Checks](#copyright-checks-copyright-checksyml) | GitHub Actions | `pull_request` | Yes |
 | [PR Size Check](#pr-size-check-pr-size-checkyml) | GitHub Actions | `pull_request` | Yes |
 | [Python Checks](#python-checks-python-checksyml) | GitHub Actions | `pull_request` | Yes |
+| [NIXL Store Checks](#nixl-store-checks-store-checksyml) | GitHub Actions | `pull_request` / `push` to `main`, path-filtered | Only for changes to `runtime/store/**`, `src/bindings/rust/**`, or the workflow itself |
 | [Run Pre-Commit Hooks](#run-pre-commit-hooks-pre-commityml) | GitHub Actions | `push`, `pull_request` | Yes |
 | [Claude Code Review](#claude-code-review-claude-reviewyml) | GitHub Actions | `pull_request` (opened/synchronize/reopened) | Yes |
 | [External Contributor](#external-contributor-external_contributoryaml) | GitHub Actions | `pull_request_target` (opened, fork only) | Yes (fork PRs only) |
@@ -72,6 +73,13 @@ All files below live in `.github/workflows/`.
 - **Trigger:** `pull_request`.
 - **What it does:** Runs `.ci/scripts/check_prints.sh` against `./src`, `./test`, `./benchmark`, `./examples/python` to flag stray `print()` calls.
 - **Automatic on every PR:** Yes.
+
+### NIXL Store Checks (`store-checks.yml`)
+- **Trigger:** `pull_request` and `push` to `main`, only when `runtime/store/**`, `src/bindings/rust/**` (the Store builds `nixl-sys` from it) or the workflow file itself change.
+- **Rust workspace:** Checks formatting and runs locked Clippy, build and tests on GitHub-hosted Ubuntu 24.04. The toolchain comes from `runtime/store/rust-toolchain.toml`. With no native NIXL installation, `nixl-sys` builds its stub API and tests that require real NIXL skip themselves.
+- **Python bindings:** Builds a fresh CPython 3.12 wheel, installs it in a clean environment, runs `python/tests` against the test peer, and checks types with strict mypy. The job also runs Clippy and Rust tests with the binding's `python` feature enabled.
+- **Native coverage:** On `/build`, the non-GPU job builds Store against the checkout's NIXL and UCX install and tests an installed Python wheel on one node. A Manager and NSClient round-trip a payload, verify its bytes, clear the key and confirm that a subsequent read returns `MISSING_KEY`. Two-host native CI is planned separately.
+- To run the same smoke locally on Linux, use `runtime/store/scripts/test-native-smoke.sh <install-prefix>` with Rust 1.95, libclang and uv. The prefix must contain NIXL with the UCX plugin. Set `UCX_INSTALL_DIR` if UCX uses a separate prefix. uv selects CPython 3.12 for the wheel and test.
 
 ### Run Pre-Commit Hooks (`pre-commit.yml`)
 - **Trigger:** `push`, `pull_request`.
@@ -303,15 +311,10 @@ always means "run every job".
 
 ### Components
 
-Step one defines a single filtered component, agreed with the developers so
-the skip path is proven on docs-only PRs before any product component is
-wired in. `nixl_ep` and, when it lands, `nixl_store` (which brings its own
-GitHub Actions workflow and should skip most or all Jenkins jobs) are each
-added later as a YAML block here plus a line in the dispatcher's job table.
-
 | Component | Covers | Why |
 |---|---|---|
 | `docs` | `docs/**`, `fern/**`, `.ci/docs/**` (this file), and `*.md` anywhere a more specific entry does not claim it, i.e. the root-level `ATTRIBUTIONS-*.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `SECURITY.md` | a docs-only PR runs no Jenkins job; Markdown inside `src/`, `examples/` etc. stays with `all` because those entries are more specific |
+| `nixl_store` | `runtime/store/**`, `.github/workflows/store-checks.yml`, `.gitlab/test_store_smoke.sh` | runs the non-GPU job, including its Store smoke step |
 | `all` | one entry per top-level directory and root file, plus `/README.md` | runs every job; the root README is pulled back out of `docs` because `pyproject.toml` embeds it in the wheel, so renaming or deleting it must build on main |
 
 `CODEOWNERS` routes `.ci/path-filters.yaml` to `@ai-dynamo/nixl-devops` on
@@ -338,12 +341,11 @@ duplicate component key, unsupported glob) with exit code 2 and the reason.
 
 The dispatcher's `leafJobs` map carries the components each job cares about.
 A job runs when the PR's component set contains `all` or any of the job's
-components; `[]` means a core job that runs only on `all`. In step one every
-job is core, so `docs` maps to nothing:
+components; `[]` means a core job that runs only on `all`. The `docs` component selects no leaf job.
 
 | Branch | Job | Components |
 |---|---|---|
-| `non-gpu` | `nixl-ci-non-gpu` | `[]` |
+| `non-gpu` | `nixl-ci-non-gpu` | `[nixl_store]` |
 | `gpu` | `nixl-ci-gpu` | `[]` |
 | `cmx` | `nixl-ci-cmx` | `[]` |
 | `dl-gpu` | `nixl-ci-dl-gpu` | `[]` |
@@ -376,6 +378,8 @@ run.
 | PR touches | Component set | Runs | Statuses |
 |---|---|---|---|
 | `docs/...` or `CONTRIBUTING.md` only | `docs` | nothing | 10 green "Skipped by path filter: PR touches docs", `blossom-ci` green `NIXL CI ended: ran 0/10 jobs (docs)` |
+| `runtime/store/...` only | `nixl_store` | non-GPU job, including Store smoke | other 9 jobs skipped |
+| `runtime/store/...` + core code | `nixl_store`, `all` | all 10, including Store smoke | as before |
 | root `README.md` only | `all` (`/README.md`) | all 10 | as before |
 | `docs/...` + `src/core/...` | `docs`, `all` | all 10 | as before |
 | `.ci/path-filters.yaml` only | `all` (`.ci/**`) | all 10 | as before |

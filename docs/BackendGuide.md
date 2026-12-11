@@ -48,7 +48,9 @@ The key/value parameters are a map of strings to byte arrays that are passed fro
 
 A backend passes its capabilities from `nixl_backend_capability_t`, combined with `|`, to the `nixlBackendEngine` constructor; none are set by default. Their meaning is described in `src/api/cpp/nixl_types.h`. Applications read them through `nixlAgent::getBackendCapabilities()`, which returns the backend's getCapabilities(), so they should describe the backend's current configuration.
 
-In addition, getSupportedMems() indicates the memory types supported by the backend.
+In addition, `getSupportedMems()` indicates the memory types supported by the backend.
+Set `TRANSFORM` in the engine's capability mask if its transfers change the data representation.
+NIXL only selects these engines when the caller provides an explicit backend hint.
 
 Based on the `LOCAL`, `REMOTE` and `NOTIF` capabilities, the required methods to be implemented change. Note that a network backend must have the `REMOTE` and `NOTIF` capabilities, and preferably `LOCAL` as well, so another backend doesn't need to be involved for local transfers. For a storage backend, it should have `LOCAL`, and `NOTIF` is optional.
 
@@ -260,6 +262,10 @@ Regarding marginal updates, they only require some extra bookkeeping within the 
 This API does the preparations on the agent side and does not call the backend SB API. However, it decides which backend to choose (unless optionally specified by the user). If a backend is not specified, the agent will look at the memory types of the request on both sides, the available backend engines on both sides, as well as the memory ranges registered with each backend for that specific memory type. Usually considering all these factors only a single backend can deliver the transfer request, otherwise we select the first match, or use a preference list.
 
 In addition to finding the best backend, this API does several checks, such as the request being proper in size, or the memory regions being available in the optional passed backend. Then it will populate each descriptor within the list on each side with the relevant metadata object key received from the backend, which can be different whether the element is on the initiator side of the transfer, or the target side, even for the within-agent transfers. After all the checks and preparations are done, a handle is returned to the user, which has all the required information for the backend engine to perform the transfer. Note that at this stage a transfer is not initiated.
+
+For both direct and prepared request creation, NIXL excludes transforming backends from automatic
+selection. An explicit backend hint can select a transforming backend. Preparing descriptor lists
+without a backend hint can still retain their metadata for a later explicitly hinted request.
 
 ### Post transfer request:
 
