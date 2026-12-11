@@ -88,10 +88,13 @@ class nixl_prepped_dlist_handle:
 
 class nixl_xfer_handle:
     """Opaque handle wrapper for a transfer request.
-    Use release() to explicitly free resources. If transfer was not complete, this will initiate
-    the abort process (if available) and will raise an exception.
-    __del__ calls release() and if it fails, it logs the failure and defers release by queuing
-    the handle in leaked xfer handles list, which will be re-released during agent destruction
+
+    Use release() explicitly. If a backend cannot release the transfer, it raises
+    nixlRepostActiveError and the handle remains valid. Keep the agents, buffers,
+    and registrations alive; poll a pending transfer and retry after completion.
+    Finalization makes a best-effort release attempt, not a completion guarantee.
+    To cancel an in-flight request, call cancel_xfer_handle() and poll check_xfer_state()
+    until it completes.
 
     Args:
         agent: Owning nixl_agent used to perform release operations.
@@ -109,6 +112,13 @@ class nixl_xfer_handle:
         return f"nixl_xfer_handle(0x{self._handle:x}, released={self._released})"
 
     def release(self):
+        """Release the request; on refusal retain it for explicit polling and retry.
+
+        Raises:
+            nixlRepostActiveError: The backend refused release. This may mean the
+                transfer is pending or the backend failed; retry is not guaranteed
+                to succeed. See nixl_agent.release_xfer_handle for lifetime rules.
+        """
         if not self._released:
             self._agent.agent.releaseXferReq(self._handle)
             self._released = True
@@ -271,7 +281,7 @@ class nixl_agent:
                 # TODO: improve population of init from nixl_conf
                 init: dict[str, str] = {}
                 if nixl_conf.num_threads > 0:
-                    if bknd == "UCX" or bknd == "OBJ" or bknd == "LIBFABRIC":
+                    if bknd in ("UCX", "OBJ", "LIBFABRIC", "MOONCAKE"):
                         init["num_threads"] = str(nixl_conf.num_threads)
                     elif bknd == "GDS_MT":
                         init["thread_count"] = str(nixl_conf.num_threads)
@@ -403,6 +413,27 @@ class nixl_agent:
             )
             return {}
 
+    def get_backend_capabilities(self, backend: str) -> list[str]:
+        """Get the capabilities of a backend.
+        Here, a backend means an initialized plugin. Capabilities belong to the
+        initialized backend and can depend on its initialization parameters.
+
+        Args:
+            backend: Name of the backend.
+
+        Returns:
+            List of capability names, such as "REMOTE" for operations with other
+            agents, "LOCAL" for operations within this agent, "NOTIF" for
+            notifications, "TRACE_CONTEXT" for carrying trace context, and
+            "XFER_CANCEL" for canceling in-flight transfers.
+        """
+        if backend not in self.backends:
+            logger.warning(
+                "Backend %s not instantiated to get its capabilities.", backend
+            )
+            return []
+        return self.agent.getBackendCapabilities(self.backends[backend])
+
     def create_backend(self, backend: str, initParams: dict[str, str] = {}):
         """Initialize a backend with the specified initialization parameters, described above.
 
@@ -483,7 +514,9 @@ class nixl_agent:
 
         return self.agent.queryMem(reg_descs, self.backends[backend])
 
-    def make_connection(self, remote_agent: str, backends: list[str] = []):
+    def make_connection(
+        self, remote_agent: Union[str, bytes], backends: list[str] = []
+    ):
         """Proactively establish a connection with a remote agent,
         which will reduce the time spent in the first transfer between the two agents.
         NIXL will establish the connection for all the backends that talk to that remote
@@ -629,7 +662,7 @@ class nixl_agent:
         operation: str,
         local_descs: nixlBind.nixlXferDList,
         remote_descs: nixlBind.nixlXferDList,
-        remote_agent: str,
+        remote_agent: Union[str, bytes],
         notif_msg: bytes = b"",
         backends: list[str] = [],
     ) -> nixl_xfer_handle:
@@ -732,7 +765,8 @@ class nixl_agent:
 
         Returns:
             nixlXferTraceInfo object, or None if the request has no trace identity, such as
-            when no tracing backend was active at its creation, or if the handle was released.
+            when no tracing backend was active at its creation, if its latest post was not
+            recorded, or if the handle was released.
         """
         if handle._released:
             return None
@@ -755,13 +789,40 @@ class nixl_agent:
             if backendH == b_handle
         )
 
+    def cancel_xfer_handle(self, handle: nixl_xfer_handle) -> None:
+        """Ask the backend to cancel an in-flight transfer.
+        If the backend cannot cancel, nothing happens and the transfer runs to completion.
+        After the call, poll check_xfer_state() until it is not "PROC", then release the
+        handle. The transfer owns the buffers until then. Cancellation only makes "ERR"
+        more likely.
+
+        Args:
+            handle: Handle to a posted transfer operation from initialize_xfer or make_xfer.
+
+        Raises:
+            nixlInvalidParamError: the handle was released.
+        """
+        if handle._released:
+            raise nixlBind.nixlInvalidParamError("transfer handle was released")
+        self.agent.cancelXferReq(handle._handle)
+
     def release_xfer_handle(self, handle: nixl_xfer_handle):
-        """Releases a transfer handle, which internally frees the memory used for the handle.
-        If the transfer is active, NIXL will attempt to cancel it.
-        If it cannot be canceled, an error will be returned and the handle will not be freed.
+        """Release a transfer handle without canceling an active transfer.
+
+        On refusal, the handle remains valid. Keep the agents, buffers, and memory
+        registrations alive. Poll a pending transfer with check_xfer_state() and
+        retry after completion. A transfer still reported in progress, including
+        an in-flight notification, cannot be released. Backend failures may prevent release
+        indefinitely; agent destruction is not a completion barrier for
+        outstanding handles.
 
         Args:
             handle: Handle to the transfer operation from initialize_xfer or make_xfer.
+
+        Raises:
+            nixlRepostActiveError: The transfer is still active, or the backend
+                refused release. Only
+                successful release invalidates the handle.
         """
         handle.release()
 
@@ -847,7 +908,7 @@ class nixl_agent:
 
     def check_remote_xfer_done(
         self,
-        remote_agent_name: str,
+        remote_agent_name: Union[str, bytes],
         lookup_tag: bytes,
         backends: list[str] = [],
         tag_is_prefix=True,
@@ -856,7 +917,7 @@ class nixl_agent:
         Will only remove the notification that is found.
 
         Args:
-            remote_agent_name: Name of the remote agent.
+            remote_agent_name: Text name or UTF-8 bytes returned by add_remote_agent.
             lookup_tag: A tag to match against available messages in the notification map.
                 The tag Can be the same as the entire expected message.
             backends: Optional list of backend names to limit which backends are checked for notifications.
@@ -869,6 +930,12 @@ class nixl_agent:
         for backend_string in backends:
             handle_list.append(self.backends[backend_string])
         self.notifs = self.agent.getNotifs(self.notifs, handle_list)  # Adds new notifs
+        if isinstance(remote_agent_name, bytes):
+            try:
+                remote_agent_name = remote_agent_name.decode("utf-8")
+            except UnicodeDecodeError:
+                # Notification keys from the binding are UTF-8 text.
+                return False
         found = False
         message = None
 
@@ -885,7 +952,10 @@ class nixl_agent:
         return found
 
     def send_notif(
-        self, remote_agent_name: str, notif_msg: bytes, backend: Optional[str] = None
+        self,
+        remote_agent_name: Union[str, bytes],
+        notif_msg: bytes,
+        backend: Optional[str] = None,
     ):
         """Send a standalone notification to a remote agent, not bound to a transfer.
 
@@ -930,7 +1000,7 @@ class nixl_agent:
             handle_list.append(self.backends[backend_string])
         return self.agent.getLocalPartialMD(descs, inc_conn_info, handle_list)
 
-    def add_remote_agent(self, metadata: bytes) -> str:
+    def add_remote_agent(self, metadata: bytes) -> bytes:
         """Add a remote agent using its metadata. After this call, current agent can
         initiate transfers towards the remote agent.
 
@@ -938,12 +1008,12 @@ class nixl_agent:
             metadata: Metadata of the remote agent, received out-of-band in bytes.
 
         Returns:
-            Name of the added remote agent.
+            Name of the added remote agent as bytes.
         """
         agent_name = self.agent.loadRemoteMD(metadata)
         return agent_name
 
-    def remove_remote_agent(self, agent: str) -> bool:
+    def remove_remote_agent(self, agent: Union[str, bytes]) -> bool:
         """Remove a remote agent. After this call, current agent cannot initiate
         transfers towards the remote agent specified in the call anymore.
         This call will also result in a disconnect between the two agents.
@@ -1006,7 +1076,7 @@ class nixl_agent:
 
     def fetch_remote_metadata(
         self,
-        remote_agent: str,
+        remote_agent: Union[str, bytes],
         ip_addr: str = "",
         port: int = DEFAULT_COMM_PORT,
         label: str = "",
@@ -1031,7 +1101,7 @@ class nixl_agent:
         self.agent.invalidateLocalMD(ip_addr, port)
 
     def check_remote_metadata(
-        self, agent: str, descs: nixlBind.nixlXferDList = None
+        self, agent: Union[str, bytes], descs: nixlBind.nixlXferDList = None
     ) -> bool:
         """Check if the remote metadata for a specific agent is available.
         When partial metadata methods are used, the descriptor list in question can be specified.

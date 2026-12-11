@@ -29,6 +29,9 @@
 #include <omp.h>
 #include <set>
 
+/* CUDA/HIP are pulled in via utils.h *after* toml++. Including hip/hip_runtime.h
+ * here first would load ROCm host_defines.h, which defines an empty __noinline__
+ * macro on GCC and breaks toml++ (TOML_HAS_ATTR(__noinline__)). */
 #include <fcntl.h>
 #include <filesystem>
 #include <gflags/gflags.h>
@@ -143,12 +146,12 @@ NB_ARG_STRING(runtime_type,
 NB_ARG_STRING(worker_type, XFERBENCH_WORKER_NIXL, "Type of worker [nixl, nvshmem]");
 NB_ARG_STRING(backend,
               XFERBENCH_BACKEND_UCX,
-              "Name of NIXL backend [UCX, GDS, GDS_MT, POSIX, GPUNETIO, MOONCAKE, HF3FS, OBJ, "
-              "REDIS, GUSLI, AZURE_BLOB, DOCA_MEMOS] (only used with nixl worker)");
+              "Name of NIXL backend [UCX, GDS, GDS_MT, AIS, POSIX, GPUNETIO, MOONCAKE, HF3FS, OBJ, "
+              "REDIS, WQS, GUSLI, AZURE_BLOB, DOCA_MEMOS, DAOS] (only used with nixl worker)");
 NB_ARG_STRING(initiator_seg_type,
               XFERBENCH_SEG_TYPE_DRAM,
-              "Type of memory segment for initiator [DRAM, VRAM]. Note: Storage backends always "
-              "use DRAM locally.");
+              "Type of memory segment for initiator [DRAM, VRAM]. Note: the backend must support "
+              "the chosen type. Defaults to DRAM.");
 NB_ARG_STRING(target_seg_type,
               XFERBENCH_SEG_TYPE_DRAM,
               "Type of memory segment for target [DRAM, VRAM]. Note: Storage backends determine "
@@ -164,6 +167,7 @@ NB_ARG_UINT64(start_block_size, 4 * (1 << 10), "Max size of block");
 NB_ARG_UINT64(max_block_size, 64 * (1 << 20), "Max size of block");
 NB_ARG_UINT64(start_batch_size, 1, "Starting size of batch");
 NB_ARG_UINT64(max_batch_size, 1, "Max size of batch");
+NB_ARG_INT32(batch_repeat, 1, "Repeat each batch size this many times");
 NB_ARG_INT32(num_iter, 1000, "Max iterations");
 NB_ARG_BOOL(recreate_xfer,
             false,
@@ -194,7 +198,7 @@ NB_ARG_INT32(use_localized,
              "one locality domain (requires enable_vmm)");
 NB_ARG_BOOL(use_hugepages, false, "Allocate data buffers using hugepages (2MB pages)");
 
-// Storage backend(GDS, GDS_MT, POSIX, HF3FS, OBJ) options
+// Storage backend (GDS, GDS_MT, AIS, POSIX, HF3FS, OBJ, DAOS) options
 NB_ARG_STRING(filepath, "", "Directory where storage backends create their benchmark files");
 NB_ARG_STRING(filenames, "", "Comma-separated filenames for storage operations");
 NB_ARG_INT32(num_files, 1, "Number of files used by benchmark");
@@ -205,7 +209,9 @@ NB_ARG_INT32(gds_batch_pool_size,
              32,
              "Batch pool size for GDS operations (only used with GDS backend)");
 NB_ARG_INT32(gds_batch_limit, 128, "Batch limit for GDS operations (only used with GDS backend)");
-NB_ARG_INT32(gds_mt_num_threads, 1, "Number of threads used by GDS MT plugin");
+NB_ARG_INT32(gds_mt_num_threads,
+             1,
+             "Number of Taskflow worker threads for GDS_MT and AIS backends");
 
 // TODO: We should take rank wise device list as input to extend support
 // <rank>:<device_list>, ...
@@ -216,6 +222,13 @@ NB_ARG_STRING(device_list,
 NB_ARG_STRING(etcd_endpoints,
               "",
               "ETCD server endpoints for communication (optional for storage backends)");
+NB_ARG_INT32(etcd_barrier_poll_ms,
+             3000,
+             "Interval in ms at which the ETCD runtime polls a barrier. A rank leaves a barrier "
+             "at its first poll after the last rank arrives, so ranks leave up to one interval "
+             "apart. Smaller values (e.g. 10) narrow that spread but increase load on the etcd "
+             "server while ranks wait. At most 3000, so a termination signal is seen within 3 s. "
+             "The barrier timeout does not depend on it.");
 
 NB_ARG_STRING(asio_address,
               "127.0.0.1",
@@ -248,6 +261,25 @@ validateAsioPort(const char *flagname, std::uint32_t value) {
 
 DEFINE_validator(asio_port, &validateAsioPort);
 
+NB_ARG_UINT32(asio_recv_timeout_s,
+              15,
+              "Seconds to wait for each message from the other instance with ASIO runtime; "
+              "connecting to it has a separate, fixed limit");
+
+namespace {
+bool
+validateAsioRecvTimeout(const char *flagname, std::uint32_t value) {
+    if (value > 0) {
+        return true;
+    }
+    std::cerr << "Invalid value for --" << flagname << ": " << value << " (must be > 0)"
+              << std::endl;
+    return false;
+}
+} // namespace
+
+DEFINE_validator(asio_recv_timeout_s, &validateAsioRecvTimeout);
+
 // POSIX options - only used when backend is POSIX
 NB_ARG_STRING(
     posix_api_type,
@@ -273,6 +305,8 @@ NB_ARG_STRING(gpunetio_oob_port,
               "",
               "OOB TCP port for GPUNetIO (only used with nixl worker; default: 6544)");
 NB_ARG_INT32(gpunetio_data_qp_count, 1, "GPUNetIO WRITE QPs per peer [1,4]; default: 1");
+NB_ARG_STRING(gpunetio_write_stripe, "slots", "GPUNetIO WRITE distribution: slots or bytes");
+NB_ARG_UINT64(gpunetio_write_stripe_min_bytes, 4194304, "Minimum WRITE stripe size in bytes");
 
 // OBJ options - only used when backend is OBJ
 NB_ARG_STRING(obj_access_key, "", "Access key for S3 backend");
@@ -300,6 +334,13 @@ NB_ARG_STRING(obj_accelerated_type,
               "S3 Accelerated client vendor type to use. "
               "Only used when obj_accelerated_enable=true");
 
+NB_ARG_STRING(wqs_unix_path, "/var/run/wds/wqs", "Local wqsd Unix socket path");
+NB_ARG_UINT64(wqs_staging_pool_bytes, 1073741824, "WQS staging pool size in bytes");
+NB_ARG_UINT64(wqs_max_inflight, 64, "Maximum outstanding WQS transfers");
+NB_ARG_UINT64(wqs_max_batch_entries, 64, "Maximum objects per WQS data call");
+NB_ARG_UINT64(wqs_payload_bytes, 8192, "WQS request/response metadata limit in bytes");
+NB_ARG_STRING(wqs_key_prefix, "", "Prefix prepended to WQS benchmark object keys");
+
 // AZURE BLOB options - only used when backend is AZURE_BLOB
 NB_ARG_STRING(azure_blob_account_url, "", "Account URL for Azure Blob backend");
 NB_ARG_STRING(azure_blob_container_name, "", "Container name for Azure Blob backend");
@@ -307,6 +348,22 @@ NB_ARG_STRING(azure_blob_connection_string,
               "",
               "Connection string for Azure Blob backend (alternative to connect to Azurite for "
               "local testing)");
+
+// DAOS options - data transfers use libdfs directly. The dfuse path is used only by
+// NIXLBench to seed READ tests, validate WRITE tests, and remove benchmark objects.
+NB_ARG_STRING(daos_pool, "", "DAOS pool label or UUID");
+NB_ARG_STRING(daos_container, "", "DAOS POSIX container label or UUID");
+NB_ARG_STRING(daos_system, "", "Optional DAOS system name");
+NB_ARG_STRING(daos_mount_path, "", "dfuse mount of the DAOS container for benchmark setup");
+NB_ARG_STRING(daos_object_class, "", "DAOS object class for newly created files");
+NB_ARG_STRING(daos_object_class_hint, "", "DAOS DFS object-class hint");
+NB_ARG_STRING(daos_progress_cpu_affinity, "", "Comma-separated DAOS progress-thread CPUs");
+NB_ARG_UINT64(daos_chunk_size, 0, "DAOS DFS chunk size for newly created files");
+NB_ARG_UINT64(daos_oclass_id, 0, "Numeric DAOS object-class ID");
+NB_ARG_UINT64(daos_num_event_queues, 1, "Number of DAOS event queues");
+NB_ARG_UINT64(daos_max_inflight_per_queue, 1024, "Maximum in-flight DAOS I/O per event queue");
+NB_ARG_UINT64(daos_submission_batch_size, 32, "DAOS submission batch size");
+NB_ARG_UINT64(daos_completion_batch_size, 128, "DAOS completion batch size");
 
 // HF3FS options - only used when backend is HF3FS
 NB_ARG_INT32(hf3fs_iopool_size, 64, "Size of io memory pool");
@@ -337,10 +394,10 @@ NB_ARG_BOOL(gusli_try_use_uring,
 // UCX GPU Device API options
 NB_ARG_BOOL(use_device_api,
             false,
-            "Use UCX GPU Device API for GPU-kernel-initiated PUT transfers. "
-            "When enabled, --num_threads is repurposed as the CUDA kernel "
-            "block size (num_threads <= 32 -> THREAD level; > 32 -> WARP level, must be a "
-            "multiple of 32), and the internal CPU thread count is forced to 1.");
+            "Use the NIXL GPU Device API for GPU-kernel-initiated transfers: PUT (WRITE) "
+            "with UCX, GET (READ) with GPUNETIO. When enabled, --num_threads is repurposed "
+            "as the CUDA kernel block size (num_threads <= 32 -> THREAD level; > 32 -> WARP "
+            "level, must be a multiple of 32), and the internal CPU thread count is forced to 1.");
 NB_ARG_INT32(device_channel_num,
              1,
              "Number of logical Device API channels, default to 1. "
@@ -354,6 +411,11 @@ NB_ARG_UINT32(device_proxy_threads,
               0,
               "Number of CPU proxy threads draining the device channels, 0 for one per channel. "
               "Only used with --device_mode=proxy.");
+NB_ARG_BOOL(device_api_mixed,
+            false,
+            "While the device GET kernel runs, also post host READs with notifications through "
+            "the same backend, from a CPU thread and on their own buffers. Needs "
+            "--use_device_api and backend GPUNETIO.");
 // DOCA_MEMOS options - only used when backend is DOCA_MEMOS
 NB_ARG_STRING(doca_memos_device_name, "/dev/nvme0n1", "DOCA_MEMOS device name");
 NB_ARG_INT32(doca_memos_num_tasks, 8192, "DOCA_MEMOS number of tasks");
@@ -382,6 +444,7 @@ size_t xferBenchConfig::start_block_size = 0;
 size_t xferBenchConfig::max_block_size = 0;
 size_t xferBenchConfig::start_batch_size = 0;
 size_t xferBenchConfig::max_batch_size = 0;
+int xferBenchConfig::batch_repeat = 1;
 int xferBenchConfig::num_iter = 0;
 int xferBenchConfig::large_blk_iter_ftr = 16;
 int xferBenchConfig::warmup_iter = 0;
@@ -394,8 +457,10 @@ int xferBenchConfig::use_localized = -1;
 bool xferBenchConfig::use_hugepages = false;
 std::string xferBenchConfig::device_list = "";
 std::string xferBenchConfig::etcd_endpoints = "";
+int xferBenchConfig::etcd_barrier_poll_ms = 3000;
 std::string xferBenchConfig::asio_address = "127.0.0.1";
 std::uint16_t xferBenchConfig::asio_port = 12345;
+std::uint32_t xferBenchConfig::asio_recv_timeout_s = 15;
 std::string xferBenchConfig::randomize_location_mode = "none";
 uint64_t xferBenchConfig::randomize_location_mode_seed = 0;
 std::string xferBenchConfig::benchmark_group = "default";
@@ -407,6 +472,8 @@ std::string xferBenchConfig::gpunetio_oob_list = "";
 std::string xferBenchConfig::gpunetio_gid_index = "0";
 std::string xferBenchConfig::gpunetio_oob_port = "";
 int xferBenchConfig::gpunetio_data_qp_count = 1;
+std::string xferBenchConfig::gpunetio_write_stripe = "slots";
+uint64_t xferBenchConfig::gpunetio_write_stripe_min_bytes = 4194304;
 std::vector<std::string> devices = {};
 int xferBenchConfig::num_files = 0;
 std::string xferBenchConfig::posix_api_type = "";
@@ -432,9 +499,28 @@ std::string xferBenchConfig::obj_ca_bundle = "";
 size_t xferBenchConfig::obj_crt_min_limit = 0;
 bool xferBenchConfig::obj_accelerated_enable = false;
 std::string xferBenchConfig::obj_accelerated_type = "";
+std::string xferBenchConfig::wqs_unix_path = "";
+uint64_t xferBenchConfig::wqs_staging_pool_bytes = 0;
+uint64_t xferBenchConfig::wqs_max_inflight = 0;
+uint64_t xferBenchConfig::wqs_max_batch_entries = 0;
+uint64_t xferBenchConfig::wqs_payload_bytes = 0;
+std::string xferBenchConfig::wqs_key_prefix = "";
 std::string xferBenchConfig::azure_blob_account_url = "";
 std::string xferBenchConfig::azure_blob_container_name = "";
 std::string xferBenchConfig::azure_blob_connection_string = "";
+std::string xferBenchConfig::daos_pool = "";
+std::string xferBenchConfig::daos_container = "";
+std::string xferBenchConfig::daos_system = "";
+std::string xferBenchConfig::daos_mount_path = "";
+std::string xferBenchConfig::daos_object_class = "";
+std::string xferBenchConfig::daos_object_class_hint = "";
+std::string xferBenchConfig::daos_progress_cpu_affinity = "";
+uint64_t xferBenchConfig::daos_chunk_size = 0;
+uint64_t xferBenchConfig::daos_oclass_id = 0;
+uint64_t xferBenchConfig::daos_num_event_queues = 1;
+uint64_t xferBenchConfig::daos_max_inflight_per_queue = 1024;
+uint64_t xferBenchConfig::daos_submission_batch_size = 32;
+uint64_t xferBenchConfig::daos_completion_batch_size = 128;
 int xferBenchConfig::hf3fs_iopool_size = 0;
 std::string xferBenchConfig::gusli_client_name = "";
 int xferBenchConfig::gusli_max_simultaneous_requests = 0;
@@ -448,6 +534,7 @@ int xferBenchConfig::block_threads = 1;
 int xferBenchConfig::device_channel_num = 0;
 std::string xferBenchConfig::device_mode = XFERBENCH_DEVICE_MODE_DIRECT;
 uint32_t xferBenchConfig::device_proxy_threads = 0;
+bool xferBenchConfig::device_api_mixed = false;
 
 static bool
 validateDeviceAPIConfig() {
@@ -460,20 +547,36 @@ validateDeviceAPIConfig() {
     if (!proxy && xferBenchConfig::device_mode != XFERBENCH_DEVICE_MODE_DIRECT) {
         return reject("device_mode must be direct or proxy");
     }
+    // GPUNETIO runs device GET directly on its device GET QPs, with no progress thread.
+    const bool gpunetio = xferBenchConfig::backend == XFERBENCH_BACKEND_GPUNETIO;
 #ifndef HAVE_UCX_GPU_DEVICE_API
-    if (!proxy) {
+    if (!proxy && !gpunetio) {
         return reject("device_mode=direct needs UCX GPU Device API support, which is not enabled "
                       "in this build; set -Ducx_path=<path> with UCX GPU device headers available");
+    }
+#endif
+#ifndef NIXLBENCH_GPUNETIO_DEVICE_API
+    if (gpunetio) {
+        return reject("backend GPUNETIO needs the GPUNETIO device API, which is not enabled in "
+                      "this build; build NIXL with -Dgpunetio_device_api=enabled and DOCA 3.5+");
     }
 #endif
     if (xferBenchConfig::worker_type != XFERBENCH_WORKER_NIXL) {
         return reject("worker_type must be nixl");
     }
-    if (xferBenchConfig::backend != XFERBENCH_BACKEND_UCX) {
-        return reject("backend must be UCX");
-    }
-    if (xferBenchConfig::op_type != XFERBENCH_OP_WRITE) {
-        return reject("op_type must be WRITE");
+    if (gpunetio) {
+        if (proxy) {
+            return reject("backend GPUNETIO supports only device_mode=direct");
+        }
+        if (xferBenchConfig::op_type != XFERBENCH_OP_READ) {
+            return reject("backend GPUNETIO supports only op_type READ");
+        }
+    } else if (xferBenchConfig::backend != XFERBENCH_BACKEND_UCX) {
+        return reject("backend must be UCX or GPUNETIO");
+    } else if (xferBenchConfig::op_type != XFERBENCH_OP_WRITE) {
+        return reject("op_type must be WRITE with backend UCX");
+    } else if (xferBenchConfig::device_api_mixed) {
+        return reject("device_api_mixed needs backend GPUNETIO");
     }
     if (xferBenchConfig::initiator_seg_type != XFERBENCH_SEG_TYPE_VRAM ||
         xferBenchConfig::target_seg_type != XFERBENCH_SEG_TYPE_VRAM) {
@@ -488,7 +591,7 @@ validateDeviceAPIConfig() {
                       << "progress threads" << std::endl;
             xferBenchConfig::enable_pt = false;
         }
-    } else if (!xferBenchConfig::enable_pt) {
+    } else if (!gpunetio && !xferBenchConfig::enable_pt) {
         return reject("--enable_pt must be set");
     }
     if (xferBenchConfig::mode != XFERBENCH_MODE_SG) {
@@ -500,8 +603,10 @@ validateDeviceAPIConfig() {
     if (xferBenchConfig::pipeline_depth != 1) {
         return reject("pipeline_depth must be 1");
     }
-    if (!proxy && std::getenv("UCX_RC_GDA_NUM_CHANNELS") != nullptr) {
-        return reject("UCX_RC_GDA_NUM_CHANNELS must not be set; "
+    if (!proxy && !gpunetio &&
+        (std::getenv("NIXL_UCX_RC_GDA_NUM_CHANNELS") != nullptr ||
+         std::getenv("UCX_RC_GDA_NUM_CHANNELS") != nullptr)) {
+        return reject("NIXL_UCX_RC_GDA_NUM_CHANNELS and UCX_RC_GDA_NUM_CHANNELS must not be set; "
                       "use --device_channel_num to configure Device API channels");
     }
     return true;
@@ -588,6 +693,31 @@ discoverPluginMems(const std::string &backend) {
     }
     return mems;
 }
+
+[[nodiscard]] bool
+isValidStorageInitiatorSeg(const std::string &backend,
+                           const std::string &seg_type_str,
+                           const nixl_mem_list_t &backend_mems) {
+    nixl_mem_t seg_type; // Should only be DRAM or VRAM
+    if (seg_type_str.compare(XFERBENCH_SEG_TYPE_DRAM) == 0) {
+        seg_type = DRAM_SEG;
+    } else if (seg_type_str.compare(XFERBENCH_SEG_TYPE_VRAM) == 0) {
+        seg_type = VRAM_SEG;
+    } else {
+        std::cerr << "Unknown --initiator_seg_type=" << seg_type_str << std::endl;
+        return false;
+    }
+    if (std::find(backend_mems.begin(), backend_mems.end(), seg_type) == backend_mems.end()) {
+        std::cerr << backend << " does not support --initiator_seg_type=" << seg_type_str;
+        if (backend == XFERBENCH_BACKEND_AIS) {
+            std::cerr << "; use --initiator_seg_type=VRAM";
+        }
+        std::cerr << std::endl;
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 std::string xferBenchConfig::doca_memos_device_name = "/dev/nvme0n1";
@@ -703,7 +833,7 @@ xferBenchConfig::loadParams(void) {
             gds_batch_limit = NB_ARG(gds_batch_limit);
         }
 
-        if (backend == XFERBENCH_BACKEND_GDS_MT) {
+        if (backend == XFERBENCH_BACKEND_GDS_MT || backend == XFERBENCH_BACKEND_AIS) {
             gds_mt_num_threads = NB_ARG(gds_mt_num_threads);
         }
 
@@ -730,6 +860,8 @@ xferBenchConfig::loadParams(void) {
             gpunetio_gid_index = NB_ARG(gpunetio_gid_index);
             gpunetio_oob_port = NB_ARG(gpunetio_oob_port);
             gpunetio_data_qp_count = NB_ARG(gpunetio_data_qp_count);
+            gpunetio_write_stripe = NB_ARG(gpunetio_write_stripe);
+            gpunetio_write_stripe_min_bytes = NB_ARG(gpunetio_write_stripe_min_bytes);
         }
 
         // Load HD3FS-specific configurations if backend is HD3FS
@@ -794,15 +926,49 @@ xferBenchConfig::loadParams(void) {
             }
         }
 
+        if (backend == XFERBENCH_BACKEND_WQS) {
+            wqs_unix_path = NB_ARG(wqs_unix_path);
+            wqs_staging_pool_bytes = NB_ARG(wqs_staging_pool_bytes);
+            wqs_max_inflight = NB_ARG(wqs_max_inflight);
+            wqs_max_batch_entries = NB_ARG(wqs_max_batch_entries);
+            wqs_payload_bytes = NB_ARG(wqs_payload_bytes);
+            wqs_key_prefix = NB_ARG(wqs_key_prefix);
+        }
+
         // Load AZURE_BLOB-specific configurations if backend is AZURE_BLOB
         if (backend == XFERBENCH_BACKEND_AZURE_BLOB) {
             azure_blob_account_url = NB_ARG(azure_blob_account_url);
             azure_blob_container_name = NB_ARG(azure_blob_container_name);
             azure_blob_connection_string = NB_ARG(azure_blob_connection_string);
         }
+        if (backend == XFERBENCH_BACKEND_DAOS) {
+            daos_pool = NB_ARG(daos_pool);
+            daos_container = NB_ARG(daos_container);
+            daos_system = NB_ARG(daos_system);
+            daos_mount_path = NB_ARG(daos_mount_path);
+            daos_object_class = NB_ARG(daos_object_class);
+            daos_object_class_hint = NB_ARG(daos_object_class_hint);
+            daos_progress_cpu_affinity = NB_ARG(daos_progress_cpu_affinity);
+            daos_chunk_size = NB_ARG(daos_chunk_size);
+            daos_oclass_id = NB_ARG(daos_oclass_id);
+            daos_num_event_queues = NB_ARG(daos_num_event_queues);
+            daos_max_inflight_per_queue = NB_ARG(daos_max_inflight_per_queue);
+            daos_submission_batch_size = NB_ARG(daos_submission_batch_size);
+            daos_completion_batch_size = NB_ARG(daos_completion_batch_size);
+
+            if (daos_pool.empty() || daos_container.empty()) {
+                std::cerr << "DAOS requires --daos_pool and --daos_container" << std::endl;
+                return -1;
+            }
+        }
     }
 
     initiator_seg_type = NB_ARG(initiator_seg_type);
+    if (isStorageBackend() &&
+        !isValidStorageInitiatorSeg(backend, initiator_seg_type, backend_mems)) {
+        // isValidStorageInitiatorSeg will report the error message.
+        return -1;
+    }
     target_seg_type = NB_ARG(target_seg_type);
     if (use_localized >= 0 && initiator_seg_type != XFERBENCH_SEG_TYPE_VRAM &&
         target_seg_type != XFERBENCH_SEG_TYPE_VRAM) {
@@ -823,6 +989,11 @@ xferBenchConfig::loadParams(void) {
         return -1;
     }
     check_consistency = NB_ARG(check_consistency);
+    if (backend == XFERBENCH_BACKEND_DAOS && daos_mount_path.empty() &&
+        (op_type == XFERBENCH_OP_READ || check_consistency)) {
+        std::cerr << "DAOS READ and consistency checks require --daos_mount_path" << std::endl;
+        return -1;
+    }
     total_buffer_size = NB_ARG(total_buffer_size);
     num_initiator_dev = NB_ARG(num_initiator_dev);
     num_target_dev = NB_ARG(num_target_dev);
@@ -844,6 +1015,11 @@ xferBenchConfig::loadParams(void) {
     max_block_size = NB_ARG(max_block_size);
     start_batch_size = NB_ARG(start_batch_size);
     max_batch_size = NB_ARG(max_batch_size);
+    batch_repeat = NB_ARG(batch_repeat);
+    if (batch_repeat < 1) {
+        std::cerr << "batch_repeat must be >= 1" << std::endl;
+        return -1;
+    }
     num_iter = NB_ARG(num_iter);
     if (num_iter < 1) {
         std::cerr << "num_iter must be >= 1" << std::endl;
@@ -852,6 +1028,10 @@ xferBenchConfig::loadParams(void) {
     large_blk_iter_ftr = NB_ARG(large_blk_iter_ftr);
     warmup_iter = NB_ARG(warmup_iter);
     num_threads = NB_ARG(num_threads);
+    if (num_threads < 1) {
+        std::cerr << "num_threads must be >= 1" << std::endl;
+        return -1;
+    }
     pipeline_depth = NB_ARG(pipeline_depth);
     if (pipeline_depth < 1) {
         std::cerr << "pipeline_depth must be >= 1" << std::endl;
@@ -867,12 +1047,28 @@ xferBenchConfig::loadParams(void) {
     device_channel_num = NB_ARG(device_channel_num);
     device_mode = NB_ARG(device_mode);
     device_proxy_threads = NB_ARG(device_proxy_threads);
+    device_api_mixed = NB_ARG(device_api_mixed);
+    if (device_api_mixed && !use_device_api) {
+        std::cerr << "--device_api_mixed needs --use_device_api" << std::endl;
+        return -1;
+    }
     if (use_device_api && (!validateDeviceAPIConfig() || !setupDeviceAPIConfig())) {
         return -1;
     }
     etcd_endpoints = NB_ARG(etcd_endpoints);
+    etcd_barrier_poll_ms = NB_ARG(etcd_barrier_poll_ms);
+    // barrier() sees a termination signal only at its next poll
+    if (etcd_barrier_poll_ms < 1 || etcd_barrier_poll_ms > 3000) {
+        std::cerr << "etcd_barrier_poll_ms must be between 1 and 3000" << std::endl;
+        return -1;
+    }
     asio_address = NB_ARG(asio_address);
     asio_port = NB_ARG(asio_port);
+    asio_recv_timeout_s = NB_ARG(asio_recv_timeout_s);
+    // The flag's validator does not see a value that comes from the config file.
+    if (!validateAsioRecvTimeout("asio_recv_timeout_s", asio_recv_timeout_s)) {
+        return -1;
+    }
     randomize_location_mode = NB_ARG(randomize_location_mode);
     randomize_location_mode_seed = NB_ARG(randomize_location_mode_seed);
     filepath = NB_ARG(filepath);
@@ -912,6 +1108,13 @@ xferBenchConfig::loadParams(void) {
         std::cerr << "prepared_xfer is incompatible with reregister_mem: the prepared "
                      "descriptor list handles pin the registration."
                   << std::endl;
+        return -1;
+    }
+
+    if (backend == XFERBENCH_BACKEND_WQS &&
+        (initiator_seg_type != XFERBENCH_SEG_TYPE_DRAM ||
+         randomize_location_mode == XFERBENCH_RANDOMIZE_LOCATION_MODE_BYTE_ALIGNED)) {
+        std::cerr << "WQS requires DRAM initiator buffers and whole-object transfers" << std::endl;
         return -1;
     }
 
@@ -1086,16 +1289,21 @@ xferBenchConfig::printConfig() {
             printOption("ETCD Endpoint ", "disabled (storage backend)");
         } else {
             printOption("ETCD Endpoint ", etcd_endpoints);
+            printOption("ETCD barrier poll interval (--etcd_barrier_poll_ms=N)",
+                        std::to_string(etcd_barrier_poll_ms));
         }
     } else if (runtime_type == XFERBENCH_RT_ASIO) {
         printOption("ASIO Address (--asio_address) ", asio_address);
         printOption("ASIO Port (--asio_port) ", std::to_string(asio_port));
+        printOption("ASIO Receive timeout (--asio_recv_timeout_s) ",
+                    std::to_string(asio_recv_timeout_s) + " s");
     }
     printOption("Worker type (--worker_type=[nixl,nvshmem])", worker_type);
     if (worker_type == XFERBENCH_WORKER_NIXL) {
         printOption(
-            "Backend (--backend=[UCX,GDS,GDS_MT,POSIX,MOONCAKE,HF3FS,OBJ,REDIS,GUSLI,AZURE_BLOB,"
-            "DOCA_MEMOS])",
+            "Backend "
+            "(--backend=[UCX,GDS,GDS_MT,AIS,POSIX,MOONCAKE,HF3FS,OBJ,REDIS,WQS,GUSLI,AZURE_BLOB,"
+            "DOCA_MEMOS,DAOS])",
             backend);
         printOption("Enable pt (--enable_pt=[0,1])", std::to_string(enable_pt));
         printOption("Progress threads (--progress_threads=N)", std::to_string(progress_threads));
@@ -1121,8 +1329,8 @@ xferBenchConfig::printConfig() {
             printOption("GDS batch limit (--gds_batch_limit=N)", std::to_string(gds_batch_limit));
         }
 
-        if (backend == XFERBENCH_BACKEND_GDS_MT) {
-            printOption("GDS MT Number of threads (--gds_mt_num_threads=N)",
+        if (backend == XFERBENCH_BACKEND_GDS_MT || backend == XFERBENCH_BACKEND_AIS) {
+            printOption("GDS_MT / AIS thread pool (--gds_mt_num_threads=N)",
                         std::to_string(gds_mt_num_threads));
         }
 
@@ -1171,6 +1379,29 @@ xferBenchConfig::printConfig() {
                         azure_blob_connection_string);
         }
 
+        if (backend == XFERBENCH_BACKEND_DAOS) {
+            printOption("DAOS pool (--daos_pool=label-or-uuid)", daos_pool);
+            printOption("DAOS container (--daos_container=label-or-uuid)", daos_container);
+            printOption("DAOS system (--daos_system=name)", daos_system);
+            printOption("DAOS dfuse mount (--daos_mount_path=path)", daos_mount_path);
+            printOption("DAOS object class (--daos_object_class=name)", daos_object_class);
+            printOption("DAOS object-class hint (--daos_object_class_hint=hint)",
+                        daos_object_class_hint);
+            printOption("DAOS progress CPU affinity (--daos_progress_cpu_affinity=list)",
+                        daos_progress_cpu_affinity);
+            printOption("DAOS chunk size (--daos_chunk_size=N)", std::to_string(daos_chunk_size));
+            printOption("DAOS numeric object class (--daos_oclass_id=N)",
+                        std::to_string(daos_oclass_id));
+            printOption("DAOS event queues (--daos_num_event_queues=N)",
+                        std::to_string(daos_num_event_queues));
+            printOption("DAOS maximum in-flight per queue (--daos_max_inflight_per_queue=N)",
+                        std::to_string(daos_max_inflight_per_queue));
+            printOption("DAOS submission batch size (--daos_submission_batch_size=N)",
+                        std::to_string(daos_submission_batch_size));
+            printOption("DAOS completion batch size (--daos_completion_batch_size=N)",
+                        std::to_string(daos_completion_batch_size));
+        }
+
         if (xferBenchConfig::isStorageBackend()) {
             printOption("filepath (--filepath=path)", filepath);
             printOption("filenames (--filenames=filename1,filename2,...)", filenames);
@@ -1195,6 +1426,10 @@ xferBenchConfig::printConfig() {
             printOption("RoCE GID table index (--gpunetio_gid_index=N)", gpunetio_gid_index);
             printOption("WRITE QPs per peer (--gpunetio_data_qp_count=N)",
                         std::to_string(gpunetio_data_qp_count));
+            printOption("WRITE distribution (--gpunetio_write_stripe=slots|bytes)",
+                        gpunetio_write_stripe);
+            printOption("Minimum WRITE stripe bytes (--gpunetio_write_stripe_min_bytes=N)",
+                        std::to_string(gpunetio_write_stripe_min_bytes));
             printOption("OOB TCP port (--gpunetio_oob_port=N)",
                         gpunetio_oob_port.empty() ? "6544" : gpunetio_oob_port);
         }
@@ -1212,6 +1447,7 @@ xferBenchConfig::printConfig() {
     printOption("Max block size (--max_block_size=N)", std::to_string(max_block_size));
     printOption("Start batch size (--start_batch_size=N)", std::to_string(start_batch_size));
     printOption("Max batch size (--max_batch_size=N)", std::to_string(max_batch_size));
+    printOption("Batch repeat (--batch_repeat=N)", std::to_string(batch_repeat));
     printOption("Num iter (--num_iter=N)", std::to_string(num_iter));
     printOption("Warmup iter (--warmup_iter=N)", std::to_string(warmup_iter));
     printOption("Large block iter factor (--large_blk_iter_ftr=N)",
@@ -1228,6 +1464,8 @@ xferBenchConfig::printConfig() {
             printOption("Device API proxy threads (--device_proxy_threads=N)",
                         std::to_string(device_proxy_threads));
         }
+        printOption("Device API with host READs (--device_api_mixed=[0,1])",
+                    std::to_string(device_api_mixed));
     }
     printSeparator('-');
     std::cout << std::endl;
@@ -1273,6 +1511,18 @@ xferBenchConfig::workerNum() {
                                              xferBenchConfig::num_threads;
 }
 
+xferBenchIterationPlan
+xferBenchConfig::iterationPlan(size_t block_size) {
+    const int workers = workerNum();
+    int warmup = warmup_iter / workers;
+    int iterations = num_iter / workers;
+    if (block_size > LARGE_BLOCK_SIZE) {
+        warmup /= large_blk_iter_ftr;
+        iterations /= large_blk_iter_ftr;
+    }
+    return {warmup, iterations, std::min(pipeline_depth, std::max(warmup, iterations))};
+}
+
 bool
 xferBenchConfig::isStorageBackend() {
     return std::any_of(backend_mems.begin(), backend_mems.end(), [](nixl_mem_t m) {
@@ -1291,7 +1541,6 @@ xferBenchConfig::isBlkStorageBackend() {
     return std::any_of(
         backend_mems.begin(), backend_mems.end(), [](nixl_mem_t m) { return m == BLK_SEG; });
 }
-
 
 /**********
  * xferBench Utils
@@ -1326,25 +1575,41 @@ copyVramToHost(void *host_addr, const void *device_addr, size_t len) {
     CHECK_CUDA_ERROR(cudaMemcpy(host_addr, (void *)device_addr, len, cudaMemcpyDeviceToHost),
                      "cudaMemcpy failed");
 #elif HAVE_ROCM
-    CHECK_CUDA_ERROR(hipMemcpy(host_addr, (void *)device_addr, len, hipMemcpyDeviceToHost),
-                     "hipMemcpy failed");
+    CHECK_HIP_ERROR(hipMemcpy(host_addr, (void *)device_addr, len, hipMemcpyDeviceToHost),
+                    "hipMemcpy failed");
 #else
     std::cerr << "VRAM not supported without CUDA, ROCm or Neuron" << std::endl;
     exit(EXIT_FAILURE);
 #endif
 }
 
+/**
+ * Check that every byte of the @a data read back for @a iov is @a value.
+ * Report iov @a list : @a index as failed, and where and by how much it differs, if not.
+ */
 static bool
-allBytesAre(void *buffer, size_t size, uint8_t value) {
-    uint8_t *byte_buffer = static_cast<uint8_t *>(buffer);
+allBytesAre(const xferBenchIOV &iov, int list, int index, const void *data, uint8_t value) {
+    const uint8_t *bytes = static_cast<const uint8_t *>(data);
+    size_t first = 0, last = 0, count = 0;
 
-    // Iterate over each byte in the buffer
-    for (size_t i = 0; i < size; ++i) {
-        if (byte_buffer[i] != value) {
-            return false; // Return false if any byte doesn't match the value
+    for (size_t i = 0; i < iov.len; ++i) {
+        if (bytes[i] != value) {
+            if (count++ == 0) {
+                first = i;
+            }
+            last = i;
         }
     }
-    return true; // All bytes match the value
+    if (count == 0) {
+        return true;
+    }
+
+    std::cerr << "Consistency check failed for iov " << list << ":" << index << std::endl;
+    std::cerr << "  iov addr 0x" << std::hex << iov.addr << std::dec << " len " << iov.len << ": "
+              << count << " bytes differ, first at offset " << first << " (expected 0x" << std::hex
+              << (int)value << ", got 0x" << (int)bytes[first] << std::dec << "), last at offset "
+              << last << std::endl;
+    return false;
 }
 
 // Implement GUSLI device parser (declared in utils.h) so it can be reused by both utils and worker
@@ -1573,9 +1838,8 @@ xferBenchUtils::checkConsistency(std::vector<std::vector<xferBenchIOV>> &iov_lis
             } else if ("READ" == xferBenchConfig::op_type) {
                 check_val = XFERBENCH_TARGET_BUFFER_ELEMENT;
             }
-            rc = allBytesAre(addr, len, check_val);
+            rc = allBytesAre(iov, i, j, addr, check_val);
             if (true != rc) {
-                std::cerr << "Consistency check failed for iov " << i << ":" << j << std::endl;
                 pass_check_consistency = false;
             }
             // Free the addr only if is allocated here
@@ -1812,6 +2076,8 @@ xferBenchUtils::putObj(size_t buffer_size, const std::string &name) {
         return putObjS3(buffer_size, name);
     } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_AZURE_BLOB) {
         return putObjAzure(buffer_size, name);
+    } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_DAOS) {
+        return putObjDaos(buffer_size, name);
     } else {
         std::cerr << "Error: putObj called with unsupported object storage backend: "
                   << xferBenchConfig::backend << std::endl;
@@ -1829,6 +2095,8 @@ xferBenchUtils::getObj(const std::string &name) {
         return getObjS3(name);
     } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_AZURE_BLOB) {
         return getObjAzure(name);
+    } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_DAOS) {
+        return getObjDaos(name);
     } else {
         std::cerr << "Error: getObj called with unsupported object storage backend: "
                   << xferBenchConfig::backend << std::endl;
@@ -1846,10 +2114,16 @@ xferBenchUtils::rmObj(const std::string &name) {
     if (xferBenchConfig::backend == XFERBENCH_BACKEND_REDIS) {
         return true;
     }
+    // WQS exposes no NIXL delete operation; benchmark keys remain for storage eviction.
+    if (xferBenchConfig::backend == XFERBENCH_BACKEND_WQS) {
+        return true;
+    }
     if (xferBenchConfig::backend == XFERBENCH_BACKEND_OBJ) {
         return rmObjS3(name);
     } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_AZURE_BLOB) {
         return rmObjAzure(name);
+    } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_DAOS) {
+        return rmObjDaos(name);
     } else {
         std::cerr << "Error: rmObj called with unsupported object storage backend: "
                   << xferBenchConfig::backend << std::endl;
@@ -1954,6 +2228,120 @@ xferBenchUtils::rmObjS3(const std::string &name) {
     if (result != 0) {
         std::cerr << "Warning: Failed to remove S3 object " << name << " from bucket "
                   << bucket_name << " (exit code: " << result << ")" << std::endl;
+        return false;
+    }
+    return true;
+}
+
+static bool
+getDaosObjectPath(const std::string &name, std::filesystem::path &path) {
+    if (xferBenchConfig::daos_mount_path.empty()) {
+        std::cerr << "DAOS object setup requires --daos_mount_path" << std::endl;
+        return false;
+    }
+
+    std::filesystem::path object_name(name);
+    if (name.empty() || object_name.is_absolute() || object_name.has_parent_path()) {
+        std::cerr << "Invalid DAOS benchmark object name: " << name << std::endl;
+        return false;
+    }
+
+    path = std::filesystem::path(xferBenchConfig::daos_mount_path) / object_name;
+    return true;
+}
+
+bool
+xferBenchUtils::putObjDaos(size_t buffer_size, const std::string &name) {
+    std::filesystem::path path;
+    if (!getDaosObjectPath(name, path)) {
+        return false;
+    }
+
+    int fd = createFile(buffer_size, path.string());
+    if (fd < 0) {
+        return false;
+    }
+    close(fd);
+    return true;
+}
+
+bool
+xferBenchUtils::getObjDaos(const std::string &name) {
+    std::filesystem::path path;
+    if (!getDaosObjectPath(name, path)) {
+        return false;
+    }
+
+    int source_fd = open(path.c_str(), O_RDONLY);
+    if (source_fd < 0) {
+        std::cerr << "Failed to open DAOS object " << path << ": " << strerror(errno) << std::endl;
+        return false;
+    }
+    int destination_fd = open(name.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (destination_fd < 0) {
+        std::cerr << "Failed to create local validation file " << name << ": " << strerror(errno)
+                  << std::endl;
+        close(source_fd);
+        return false;
+    }
+
+    std::vector<char> buffer(1 << 20);
+    bool success = true;
+    while (success) {
+        ssize_t bytes_read = read(source_fd, buffer.data(), buffer.size());
+        if (bytes_read == 0) {
+            break;
+        }
+        if (bytes_read < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            std::cerr << "Failed to read DAOS object " << path << ": " << strerror(errno)
+                      << std::endl;
+            success = false;
+            break;
+        }
+
+        ssize_t offset = 0;
+        while (offset < bytes_read) {
+            ssize_t bytes_written =
+                write(destination_fd, buffer.data() + offset, bytes_read - offset);
+            if (bytes_written < 0 && errno == EINTR) {
+                continue;
+            }
+            if (bytes_written <= 0) {
+                std::cerr << "Failed to write local validation file " << name << ": "
+                          << strerror(errno) << std::endl;
+                success = false;
+                break;
+            }
+            offset += bytes_written;
+        }
+    }
+
+    close(destination_fd);
+    close(source_fd);
+    if (!success) {
+        unlink(name.c_str());
+    }
+    return success;
+}
+
+bool
+xferBenchUtils::rmObjDaos(const std::string &name) {
+    if (xferBenchConfig::daos_mount_path.empty()) {
+        std::cerr << "Warning: --daos_mount_path is not set; leaving DAOS object " << name
+                  << " in place" << std::endl;
+        return true;
+    }
+
+    std::filesystem::path path;
+    if (!getDaosObjectPath(name, path)) {
+        return false;
+    }
+    if (unlink(path.c_str()) != 0 && errno != ENOENT) {
+        std::cerr << "Failed to remove DAOS object " << path << ": " << strerror(errno)
+                  << std::endl;
         return false;
     }
     return true;

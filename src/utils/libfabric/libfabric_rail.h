@@ -21,6 +21,7 @@
 #include <vector>
 #include <deque>
 #include <limits>
+#include <map>
 #include <string>
 #include <functional>
 #include <mutex>
@@ -29,6 +30,7 @@
 #include <thread>
 #include <ostream>
 #include <stack>
+#include <cstddef>
 
 #include "nixl.h"
 #include "backend/backend_aux.h"
@@ -41,9 +43,12 @@ class nixlLibfabricConnection;
 /**
  * @brief Request structure for libfabric operations
  *
+ * Every operation passes &ctx as its libfabric context, and a completion maps op_context back to
+ * the request with a plain cast (nixlLibfabricRail::findRequestFromContext()). ctx must therefore
+ * stay the first member; the static_assert after the struct enforces it.
  */
 struct nixlLibfabricReq {
-    fi_context ctx; ///< Libfabric context for operation tracking
+    fi_context ctx; ///< Libfabric context for operation tracking; must stay the first member
     size_t rail_id; ///< Rail ID that owns this request
     size_t pool_index; ///< Index in the pool for deque compatibility
     uint32_t xfer_id; ///< Pre-assigned globally unique transfer ID
@@ -82,6 +87,16 @@ struct nixlLibfabricReq {
     }
 };
 
+// The std::function member makes nixlLibfabricReq non-standard-layout, where offsetof is only
+// conditionally supported. GCC and Clang support it for classes without virtual bases but warn,
+// so the warning is suppressed for this check alone.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+static_assert(offsetof(nixlLibfabricReq, ctx) == 0,
+              "ctx must be the first member of nixlLibfabricReq: completions cast op_context "
+              "back to the request");
+#pragma GCC diagnostic pop
+
 /** Thread-safe request pool with O(1) allocation/release */
 class RequestPool {
 public:
@@ -94,10 +109,6 @@ public:
     /** Release request back to the pool */
     virtual void
     release(nixlLibfabricReq *req) const;
-
-    /** Find request by libfabric context pointer */
-    nixlLibfabricReq *
-    findByContext(void *context) const;
 
     /** Get count of currently active requests */
     size_t
@@ -508,6 +519,25 @@ public:
               nixlLibfabricReq *req,
               uint64_t fi_flags = 0);
 
+    /** Post a group of RDMA writes with immediate data, holding the endpoint lock once.
+     *
+     * Each fi_writemsg copies its WQE to the device's write-combined BAR, and the next locked
+     * instruction on this core stalls until that copy has drained over PCIe. Releasing ep_mutex_
+     * after every write therefore puts one drain on the critical path of every post; holding it
+     * across the group puts one there per group. On -FI_EAGAIN the lock is dropped while the
+     * completion queue is progressed, as postWrite() does, so completion handlers that post
+     * (receive reposts, notifications) can take it.
+     *
+     * Only for the progress-thread-off path, where the caller's thread posts directly.
+     *
+     * @param writes     WRITE requests, all for this rail
+     * @param count      Number of entries in @p writes
+     * @param posted_out Number of leading entries that were posted. On failure the remaining
+     *                   entries were not posted and their requests are still owned by the caller.
+     */
+    nixl_status_t
+    postWriteBatch(const nixlLibfabricPostRequest *writes, size_t count, size_t &posted_out);
+
     /** Post RDMA read operation */
     nixl_status_t
     postRead(void *local_buffer,
@@ -558,6 +588,43 @@ public:
     isProgressThreadEnabled() const {
         return progress_thread_enabled_;
     }
+
+    /** No VRAM is registered on this rail */
+    static constexpr int VRAM_DEVICE_NONE = -1;
+
+    /**
+     * @brief Count a live VRAM registration on CUDA device device_id on this rail.
+     *
+     * Remote peers target this rail's endpoint for RMA into the buffers registered on it. With
+     * the shm peer provider, CUDA IPC copies for that RMA run in this process, inside CQ progress,
+     * on the CUDA device that is current on the calling thread. The rail tracks which devices
+     * its VRAM lives on so that progress can make the right one current (see getVramDevice()).
+     */
+    void
+    addVramDevice(int device_id);
+
+    /** @brief Undo addVramDevice() when that registration is removed. */
+    void
+    removeVramDevice(int device_id);
+
+    /**
+     * @brief CUDA device to make current for this rail's CQ progress, or VRAM_DEVICE_NONE.
+     *
+     * The device with the most live VRAM registrations on this rail, the lower device id on a
+     * tie. When VRAM from several devices shares a rail, the device an incoming RMA needs is not
+     * known at CQ-read time; this choice is right for that device's buffers and no worse than
+     * any other for the rest (a copy on another device is only slower, not incorrect).
+     */
+    int
+    getVramDevice() const {
+        return vram_device_id_.load(std::memory_order_relaxed);
+    }
+
+    /**
+     * @brief Make getVramDevice() current on the calling thread; no-op if the rail has no VRAM.
+     */
+    void
+    applyVramDeviceForProgress() const;
 
     /**
      * @brief Initializes the post transfer queue (lokc-free ring buffer) for deferring requests
@@ -634,6 +701,17 @@ private:
 
     // Whether a progress thread is handling CQ draining
     bool progress_thread_enabled_ = false;
+
+    // Live VRAM registrations on this rail per CUDA device (see addVramDevice()). Written on the
+    // registration path under vram_devices_mutex_; the progress path only reads vram_device_id_,
+    // which is recomputed from the counts on every change.
+    std::mutex vram_devices_mutex_;
+    std::map<int, size_t> vram_device_refs_;
+    bool vram_shared_warned_ = false;
+    std::atomic<int> vram_device_id_{VRAM_DEVICE_NONE};
+
+    void
+    updateVramDeviceLocked();
 
     // Callback functions. Receive completions carry the sender's index in OUR table,
     // resolved from the completion's source address (see resolveSourceAddress()).
