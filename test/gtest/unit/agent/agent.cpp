@@ -2962,5 +2962,190 @@ namespace agent {
         EXPECT_EQ(local_agent_->releaseXferReq(req), NIXL_SUCCESS);
     }
 
+    TEST_F(dualAgentBridgeFixture, CreateXferReqRejectedAfterDeregisterAndReregister) {
+        DualAgentSetup s(DRAM_SEG);
+        auto &engine = local_agent_helper_->getGMockEngine();
+        nixlBackendReqH backend_request;
+        setupDualAgent(s);
+        ON_CALL(engine, prepXfer)
+            .WillByDefault(testing::DoAll(testing::SetArgReferee<4>(&backend_request),
+                                          testing::Return(NIXL_SUCCESS)));
+
+        nixl_xfer_dlist_t local_dlist(DRAM_SEG), remote_dlist(DRAM_SEG);
+        local_dlist.addDesc(s.local_blob.getDesc());
+        remote_dlist.addDesc(s.remote_blob.getDesc());
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(local_agent_->createXferReq(
+                      NIXL_WRITE, local_dlist, remote_dlist, s.remote_agent_name, req),
+                  NIXL_SUCCESS);
+        ASSERT_EQ(local_agent_->deregisterMem(s.local_reg_dlist, &s.local_extra_params),
+                  NIXL_SUCCESS);
+
+        {
+            const LogIgnoreGuard lig("local memory was deregistered after");
+            EXPECT_CALL(engine, estimateXferCost).Times(0);
+            EXPECT_CALL(engine, postXfer).Times(0);
+            std::chrono::microseconds duration{}, err_margin{};
+            nixl_cost_t method = nixl_cost_t::ANALYTICAL_BACKEND;
+            EXPECT_EQ(local_agent_->estimateXferCost(req, duration, err_margin, method),
+                      NIXL_ERR_NOT_FOUND);
+            EXPECT_EQ(local_agent_->postXferReq(req), NIXL_ERR_NOT_FOUND);
+
+            // Re-registering the same address must not revive handles bound to the old
+            // registration.
+            ASSERT_EQ(local_agent_->registerMem(s.local_reg_dlist, &s.local_extra_params),
+                      NIXL_SUCCESS);
+            EXPECT_EQ(local_agent_->estimateXferCost(req, duration, err_margin, method),
+                      NIXL_ERR_NOT_FOUND);
+            EXPECT_EQ(local_agent_->postXferReq(req), NIXL_ERR_NOT_FOUND);
+        }
+
+        EXPECT_EQ(local_agent_->releaseXferReq(req), NIXL_SUCCESS);
+
+        nixlXferReqH *fresh_req = nullptr;
+        ASSERT_EQ(local_agent_->createXferReq(
+                      NIXL_WRITE, local_dlist, remote_dlist, s.remote_agent_name, fresh_req),
+                  NIXL_SUCCESS);
+        EXPECT_CALL(engine, postXfer).WillOnce(testing::Return(NIXL_SUCCESS));
+        EXPECT_EQ(local_agent_->postXferReq(fresh_req), NIXL_SUCCESS);
+        EXPECT_EQ(local_agent_->releaseXferReq(fresh_req), NIXL_SUCCESS);
+    }
+
+    TEST_F(dualAgentBridgeFixture, DeregisterUnrelatedMemoryKeepsRequestValid) {
+        DualAgentSetup s(DRAM_SEG);
+        auto &engine = local_agent_helper_->getGMockEngine();
+        nixlBackendReqH backend_request;
+        setupDualAgent(s);
+        ON_CALL(engine, prepXfer)
+            .WillByDefault(testing::DoAll(testing::SetArgReferee<4>(&backend_request),
+                                          testing::Return(NIXL_SUCCESS)));
+
+        blob extra_blob;
+        nixl_reg_dlist_t extra_reg(DRAM_SEG);
+        extra_reg.addDesc(extra_blob.getDesc());
+        ASSERT_EQ(local_agent_->registerMem(extra_reg, &s.local_extra_params), NIXL_SUCCESS);
+
+        nixl_xfer_dlist_t local_dlist(DRAM_SEG), remote_dlist(DRAM_SEG);
+        local_dlist.addDesc(s.local_blob.getDesc());
+        remote_dlist.addDesc(s.remote_blob.getDesc());
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(local_agent_->createXferReq(
+                      NIXL_WRITE, local_dlist, remote_dlist, s.remote_agent_name, req),
+                  NIXL_SUCCESS);
+
+        ASSERT_EQ(local_agent_->deregisterMem(extra_reg, &s.local_extra_params), NIXL_SUCCESS);
+
+        EXPECT_CALL(engine, postXfer).WillOnce(testing::Return(NIXL_SUCCESS));
+        EXPECT_EQ(local_agent_->postXferReq(req), NIXL_SUCCESS);
+        EXPECT_EQ(local_agent_->releaseXferReq(req), NIXL_SUCCESS);
+    }
+
+    TEST_F(dualAgentBridgeFixture, PrepXferDlistRejectedAfterDeregister) {
+        DualAgentSetup s(DRAM_SEG);
+        auto &engine = local_agent_helper_->getGMockEngine();
+        setupDualAgent(s);
+
+        nixl_xfer_dlist_t local_dlist(DRAM_SEG), remote_dlist(DRAM_SEG);
+        local_dlist.addDesc(s.local_blob.getDesc());
+        remote_dlist.addDesc(s.remote_blob.getDesc());
+        nixlDlistH *local_side = nullptr, *remote_side = nullptr;
+        ASSERT_EQ(local_agent_->prepXferDlist(local_dlist, local_side), NIXL_SUCCESS);
+        ASSERT_EQ(local_agent_->prepXferDlist(s.remote_agent_name, remote_dlist, remote_side),
+                  NIXL_SUCCESS);
+
+        ASSERT_EQ(local_agent_->deregisterMem(s.local_reg_dlist, &s.local_extra_params),
+                  NIXL_SUCCESS);
+
+        {
+            const LogIgnoreGuard lig("local memory was deregistered after prepped");
+            EXPECT_CALL(engine, prepXfer).Times(0);
+            const std::vector<int> indices{0};
+            nixlXferReqH *req = nullptr;
+            EXPECT_EQ(local_agent_->makeXferReq(
+                          NIXL_WRITE, *local_side, indices, *remote_side, indices, req),
+                      NIXL_ERR_NOT_FOUND);
+            EXPECT_EQ(req, nullptr);
+        }
+
+        EXPECT_EQ(local_agent_->releasedDlistH(local_side), NIXL_SUCCESS);
+        EXPECT_EQ(local_agent_->releasedDlistH(remote_side), NIXL_SUCCESS);
+    }
+
+    TEST_F(dualAgentBridgeFixture, DeregisterRejectedWhileTransferInFlight) {
+        DualAgentSetup s(DRAM_SEG);
+        auto &engine = local_agent_helper_->getGMockEngine();
+        nixlBackendReqH backend_request;
+        setupDualAgent(s);
+        ON_CALL(engine, prepXfer)
+            .WillByDefault(testing::DoAll(testing::SetArgReferee<4>(&backend_request),
+                                          testing::Return(NIXL_SUCCESS)));
+
+        nixl_xfer_dlist_t local_dlist(DRAM_SEG), remote_dlist(DRAM_SEG);
+        local_dlist.addDesc(s.local_blob.getDesc());
+        remote_dlist.addDesc(s.remote_blob.getDesc());
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(local_agent_->createXferReq(
+                      NIXL_WRITE, local_dlist, remote_dlist, s.remote_agent_name, req),
+                  NIXL_SUCCESS);
+
+        EXPECT_CALL(engine, postXfer).WillOnce(testing::Return(NIXL_IN_PROG));
+        EXPECT_EQ(local_agent_->postXferReq(req), NIXL_IN_PROG);
+
+        {
+            const LogIgnoreGuard lig("cannot deregister memory with active transfers");
+            EXPECT_CALL(engine, deregisterMem).Times(0);
+            EXPECT_EQ(local_agent_->deregisterMem(s.local_reg_dlist, &s.local_extra_params),
+                      NIXL_ERR_REPOST_ACTIVE);
+        }
+
+        EXPECT_CALL(engine, checkXfer(&backend_request)).WillOnce(testing::Return(NIXL_SUCCESS));
+        EXPECT_EQ(local_agent_->getXferStatus(req), NIXL_SUCCESS);
+
+        EXPECT_CALL(engine, deregisterMem).WillOnce(testing::Return(NIXL_SUCCESS));
+        EXPECT_EQ(local_agent_->deregisterMem(s.local_reg_dlist, &s.local_extra_params),
+                  NIXL_SUCCESS);
+
+        {
+            const LogIgnoreGuard lig("local memory was deregistered after");
+            EXPECT_CALL(engine, postXfer).Times(0);
+            EXPECT_EQ(local_agent_->postXferReq(req), NIXL_ERR_NOT_FOUND);
+        }
+
+        EXPECT_EQ(local_agent_->releaseXferReq(req), NIXL_SUCCESS);
+    }
+
+    TEST_F(dualAgentBridgeFixture, SelfTransferRejectedAfterTargetDeregister) {
+        DualAgentSetup s(DRAM_SEG);
+        auto &engine = local_agent_helper_->getGMockEngine();
+        nixlBackendReqH backend_request;
+        setupDualAgent(s);
+        ON_CALL(engine, prepXfer)
+            .WillByDefault(testing::DoAll(testing::SetArgReferee<4>(&backend_request),
+                                          testing::Return(NIXL_SUCCESS)));
+
+        blob dst_blob;
+        nixl_reg_dlist_t dst_reg(DRAM_SEG);
+        dst_reg.addDesc(dst_blob.getDesc());
+        ASSERT_EQ(local_agent_->registerMem(dst_reg, &s.local_extra_params), NIXL_SUCCESS);
+
+        nixl_xfer_dlist_t src_dlist(DRAM_SEG), dst_dlist(DRAM_SEG);
+        src_dlist.addDesc(s.local_blob.getDesc());
+        dst_dlist.addDesc(dst_blob.getDesc());
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(
+            local_agent_->createXferReq(NIXL_WRITE, src_dlist, dst_dlist, local_agent_name, req),
+            NIXL_SUCCESS);
+
+        ASSERT_EQ(local_agent_->deregisterMem(dst_reg, &s.local_extra_params), NIXL_SUCCESS);
+
+        {
+            const LogIgnoreGuard lig("local memory was deregistered after");
+            EXPECT_CALL(engine, postXfer).Times(0);
+            EXPECT_EQ(local_agent_->postXferReq(req), NIXL_ERR_NOT_FOUND);
+        }
+
+        EXPECT_EQ(local_agent_->releaseXferReq(req), NIXL_SUCCESS);
+    }
+
 } // namespace agent
 } // namespace gtest

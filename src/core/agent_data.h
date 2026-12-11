@@ -107,13 +107,16 @@ class nixlAgentData final : public nixlMetadataContext {
                     const nixlMemSection &section,
                     nixl_mem_t mem_type) const;
         [[nodiscard]] nixl_status_t
-        selectBackendAndPopulateDescs(const nixl_opt_args_t *extra_params,
-                                      const nixl_xfer_dlist_t &local_descs,
-                                      const nixl_xfer_dlist_t &remote_descs,
-                                      const nixlRemoteSection &remote_section,
-                                      nixlBackendEngine *&engine,
-                                      nixl_meta_dlist_t &initiator_descs,
-                                      nixl_meta_dlist_t &target_descs) const;
+        selectBackendAndPopulateDescs(
+            const nixl_opt_args_t *extra_params,
+            const nixl_xfer_dlist_t &local_descs,
+            const nixl_xfer_dlist_t &remote_descs,
+            const nixlRemoteSection &remote_section,
+            nixlBackendEngine *&engine,
+            nixl_meta_dlist_t &initiator_descs,
+            nixl_meta_dlist_t &target_descs,
+            std::vector<std::shared_ptr<nixlSectionReg>> *local_regs_out = nullptr,
+            std::vector<std::shared_ptr<nixlSectionReg>> *remote_regs_out = nullptr) const;
         void
         warnAboutEfaHardwareMismatch();
         [[nodiscard]] nixl::trace::Tracer *
