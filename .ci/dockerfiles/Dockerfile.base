@@ -76,6 +76,7 @@ RUN if ! getent group "${_GID}" > /dev/null 2>&1; then \
 RUN mkdir -p ${NIXL_INSTALL_DIR} && chown -R "${_UID}":"${_GID}" ${NIXL_INSTALL_DIR}
 COPY --chown="${_UID}":"${_GID}" .ci/scripts/ /.ci/scripts/
 COPY --chown="${_UID}":"${_GID}" .gitlab/build.sh /.gitlab/build.sh
+COPY --chown="${_UID}":"${_GID}" contrib/doca.env /contrib/doca.env
 
 # Configure sudo access
 RUN mkdir -p /etc/sudoers.d && \
@@ -96,7 +97,7 @@ ENV VLLM_ELASTIC_TEST_DIR=${_HOME}/vllm
 # mode=0444 because this stage runs as a non-root user.
 ARG GIT_TERMINAL_PROMPT=0
 RUN --mount=type=secret,id=ghconfig,target=${_HOME}/.gitconfig,mode=0444 /.gitlab/build.sh ${NIXL_INSTALL_DIR}
-RUN sudo rm -rf /.gitlab/build.sh /.ci/scripts/
+RUN sudo rm -rf /.gitlab/build.sh /.ci/scripts/ /contrib/doca.env
 
 # Install editable vLLM source with matching CUDA 13 precompiled binaries.
 # VLLM_REF must name the release; never query GitHub for "latest".

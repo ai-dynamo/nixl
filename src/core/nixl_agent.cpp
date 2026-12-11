@@ -378,7 +378,9 @@ findBackend(const nixlDlistH &local_side,
     }
 
     for (const auto &elm : local_side.descs) {
-        if (remote_side.descs.contains(elm.first) && (!is_local || elm.first->supportsLocal())) {
+        if (remote_side.descs.contains(elm.first) &&
+            !elm.first->supportsCapability(nixl_backend_capability_t::TRANSFORM) &&
+            (!is_local || elm.first->supportsLocal())) {
             return elm.first;
         }
     }
@@ -2118,6 +2120,9 @@ nixlAgentData::selectBackendAndPopulateDescs(const nixl_opt_args_t *extra_params
     // preference list or more exhaustive search.
     while (backends != 0) {
         nixlBackendEngine *backend = backendIds_.popFirstFrom(backends);
+        if (!requested && backend->supportsCapability(nixl_backend_capability_t::TRANSFORM)) {
+            continue;
+        }
         // For local transfers, skip backends that don't support local operations
         if (is_local && !backend->supportsLocal()) {
             continue;
