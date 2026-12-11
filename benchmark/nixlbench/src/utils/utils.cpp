@@ -1142,7 +1142,8 @@ xferBenchConfig::loadParams(void) {
         }
         if (randomize_location_mode == XFERBENCH_RANDOMIZE_LOCATION_MODE_BYTE_ALIGNED) {
             bool should_exit = false;
-            if (storage_enable_direct) {
+            // I/O to a dma-buf is direct I/O: the worker turns storage_enable_direct on for it.
+            if (storage_enable_direct || posix_uring_dmabuf) {
                 should_exit = true;
                 std::cerr
                     << "Byte-aligned randomization violates direct storage access rules due to "
