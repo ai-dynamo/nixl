@@ -93,6 +93,7 @@ enum class nixl_backend_capability_t : uint64_t {
     TRACE_CONTEXT = 1ULL << 3, ///< Carries the trace context to the peer, in-tree plugins only
     XFER_CANCEL = 1ULL << 4, ///< Implements cancelXfer()
     TRANSFORM = 1ULL << 5, ///< Changes the data representation and requires explicit selection
+    PREP_MERGE = 1ULL << 6, ///< Runs the index merge of a request itself, in prepXfer()
 };
 
 /**
@@ -150,6 +151,8 @@ backendCapabilityStr(const nixl_backend_capability_t cap) noexcept {
         return "XFER_CANCEL";
     case nixl_backend_capability_t::TRANSFORM:
         return "TRANSFORM";
+    case nixl_backend_capability_t::PREP_MERGE:
+        return "PREP_MERGE";
     }
     return "UNKNOWN";
 }

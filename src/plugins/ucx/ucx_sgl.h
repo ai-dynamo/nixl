@@ -39,6 +39,16 @@ public:
             size_t start_idx,
             size_t end_idx);
 
+    explicit sglXfer(size_t capacity);
+
+    [[nodiscard]] nixl_status_t
+    merge(nixlIndexMerge &merge, size_t worker_id, size_t offset, size_t count);
+
+    [[nodiscard]] size_t
+    size() const noexcept {
+        return size_;
+    }
+
     [[nodiscard]] const ucx_connection_ptr_t &
     conn() const noexcept {
         return conn_;
@@ -47,7 +57,17 @@ public:
     [[nodiscard]] nixl_status_t
     post(nixl_xfer_op_t operation, nixlUcxEp &ep, nixlUcxReq &req) const;
 
+    // Adds the cost of every entry to `duration` and `err_margin`
+    [[nodiscard]] nixl_status_t
+    estimateCost(size_t worker_id,
+                 std::chrono::microseconds &duration,
+                 std::chrono::microseconds &err_margin,
+                 nixl_cost_t &method) const;
+
 private:
+    void
+    allocate(size_t capacity);
+
     [[nodiscard]] ucp_dt_local_sgl_t
     localView() const noexcept {
         return {

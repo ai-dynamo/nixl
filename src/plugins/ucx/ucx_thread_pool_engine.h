@@ -35,6 +35,15 @@ public:
              nixlBackendReqH *&handle,
              const nixl_opt_b_args_t *opt_args = nullptr) const override;
 
+#ifdef HAVE_UCX_SGL_API
+    nixl_status_t
+    prepXfer(const nixl_xfer_op_t &operation,
+             nixlIndexMerge &merge,
+             const std::string &remote_agent,
+             nixlBackendReqH *&handle,
+             const nixl_opt_b_args_t *opt_args = nullptr) const override;
+#endif
+
 protected:
     nixl_status_t
     sendXferRange(const nixl_xfer_op_t &operation,
