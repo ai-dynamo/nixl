@@ -61,7 +61,9 @@ if not status_methods or status_methods != injected_methods:
 # pairing, but release builds define NDEBUG and drop that assert, so check it here where
 # the build fails instead. A call site that passes std::nullopt for a transfer method
 # stops matching every directional rule, and the run still looks clean.
-carries_body = re.search(r"\bcarriesOperation\s*\([^)]*\)\s*\{(.*?)\}", config, flags=re.S)
+carries_body = re.search(
+    r"\bcarriesOperation\s*\([^)]*\)\s*\{(.*?)\}", config, flags=re.S
+)
 if carries_body is None:
     sys.exit("Cannot find carriesOperation(); update the interface check.")
 carries = set(re.findall(r"\bbackend_method_t::(\w+)", carries_body.group(1)))
@@ -76,9 +78,11 @@ if not carries or not call_sites or len(injections) != call_sites:
     sys.exit("Cannot read every injection call site; update the interface check.")
 mispaired = sorted(
     {
-        f"{method} must pass the operation"
-        if method in carries
-        else f"{method} must pass std::nullopt"
+        (
+            f"{method} must pass the operation"
+            if method in carries
+            else f"{method} must pass std::nullopt"
+        )
         for method, argument in injections
         if (argument != "std::nullopt") != (method in carries)
     }
