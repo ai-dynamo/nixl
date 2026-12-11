@@ -92,8 +92,15 @@ if [ -f "${NIXL_PLUGIN_DIR}/libplugin_WQS.so" ] && [ -n "${wqs_store_lib}" ] && 
     # cases that skip themselves without hugepages), run against the mock.
     # The test binary is only built when the tree has tests/wqs_integration_test.cpp.
     if [ -x ./bin/nixlbench_tests ]; then
+        # gtest exits 0 when the filter matches nothing; require at least one test.
+        wqs_filter='*wqsIntegrationTest*'
+        wqs_tests=$(./bin/nixlbench_tests --gtest_filter="${wqs_filter}" --gtest_list_tests)
+        if ! grep -q '^  ' <<< "${wqs_tests}"; then
+            echo "ERROR: no tests match ${wqs_filter} in nixlbench_tests" >&2
+            exit 1
+        fi
         NIXLBENCH_WQS_MOCK_TEST=1 NIXLBENCH_BINARY=${INSTALL_DIR}/bin/nixlbench \
-            timeout 600 ./bin/nixlbench_tests --gtest_filter='*wqsIntegrationTest*'
+            timeout 600 ./bin/nixlbench_tests --gtest_filter="${wqs_filter}"
     else
         echo "nixlbench_tests not built; skipping WQS integration test"
     fi
