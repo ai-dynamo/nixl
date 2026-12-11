@@ -17,9 +17,14 @@ def main():
             target = Path(project) / source.resolve().relative_to(wheel_dir)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
-        subprocess.run(
-            [uv, "build", "--wheel", "--out-dir", str(wheel_dir), project], check=True
+        result = subprocess.run(
+            [uv, "build", "--wheel", "--out-dir", str(wheel_dir), project],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
         )
+        if result.returncode:
+            sys.exit(result.stdout)
 
 
 if __name__ == "__main__":
