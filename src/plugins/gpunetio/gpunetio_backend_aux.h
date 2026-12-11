@@ -360,10 +360,9 @@ struct nixlDocaRdmaQp {
 
 struct nixlDocaEngine;
 
+/** Throws std::runtime_error naming message when result is not cudaSuccess. */
 void
 nixlDocaEngineCheckCudaError(cudaError_t result, const char *message);
-void
-nixlDocaEngineCheckCuError(CUresult result, const char *message);
 int
 oob_connection_client_setup(const char *server_ip,
                             int *oob_sock_fd,

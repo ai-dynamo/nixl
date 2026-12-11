@@ -154,6 +154,14 @@ public:
     recvRemoteAgentName(int oob_sock_client, std::string &remote_agent);
 
 private:
+    // Acquires the devices, memory and streams after the constructor opened the verbs context.
+    // Throws on failure; the destructor releases whatever was acquired.
+    void
+    acquireResources(bool explicit_oob);
+    template<typename stateType>
+    void
+    allocateMailbox(stateType *&gpu, stateType *&cpu, const char *what);
+
     // Device GET QPs per peer, next to the host transfer and notification QPs.
     uint32_t nativeQpCount_ = 0;
     // Device GET channels; null when nativeQpCount_ is 0.
@@ -169,7 +177,7 @@ private:
     std::string msg_tag_start = "DOCAS";
     std::string msg_tag_end = "DOCAE";
     std::vector<struct nixlDocaRdmaQp> rdma_qp_v;
-    int nstreams;
+    int nstreams = 0;
     uint32_t dataQpCount_ = 1;
     bool writeStripeBytes_ = false;
     size_t writeStripeMinBytes_ = 4 * 1024 * 1024;
@@ -181,7 +189,7 @@ private:
     struct sockaddr oob_netmask;
     std::thread pthr;
     cudaStream_t post_stream[DOCA_POST_STREAM_NUM]{};
-    cudaStream_t wait_stream;
+    cudaStream_t wait_stream = nullptr;
     mutable std::atomic<uint32_t> xferStream;
     mutable std::mutex postLock_;
     // postXfer and genNotif hand work to the GPU under a shared lock; holdPosts() takes it
@@ -190,8 +198,8 @@ private:
     // Ring slots with a launched post kernel; holdPosts() waits until each slot completes.
     mutable std::atomic<uint32_t> launchedSlots_{0};
 
-    struct docaSlotDesc *xferReqRingGpu;
-    struct docaSlotDesc *xferReqRingCpu;
+    struct docaSlotDesc *xferReqRingGpu = nullptr;
+    struct docaSlotDesc *xferReqRingCpu = nullptr;
     mutable std::atomic<uint32_t> xferRingPos;
     mutable std::array<std::atomic_bool, DOCA_XFER_REQ_MAX> xferReqReserved_;
     docaHostState *host_state_cpu_ = nullptr;
@@ -199,13 +207,13 @@ private:
 
     struct docaGpuState *gpu_state_gpu = nullptr;
     struct docaGpuState *gpu_state_cpu = nullptr;
-    struct docaNotif *notif_fill_gpu;
-    struct docaNotif *notif_fill_cpu;
-    struct docaNotif *notif_progress_gpu;
-    struct docaNotif *notif_progress_cpu;
+    struct docaNotif *notif_fill_gpu = nullptr;
+    struct docaNotif *notif_fill_cpu = nullptr;
+    struct docaNotif *notif_progress_gpu = nullptr;
+    struct docaNotif *notif_progress_cpu = nullptr;
 
-    struct docaNotif *notif_send_gpu;
-    struct docaNotif *notif_send_cpu;
+    struct docaNotif *notif_send_gpu = nullptr;
+    struct docaNotif *notif_send_cpu = nullptr;
 
     // Map of agent name to saved nixlDocaConnection info
     std::unordered_map<std::string, nixlDocaConnection> remoteConnMap;

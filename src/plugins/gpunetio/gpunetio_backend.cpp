@@ -152,6 +152,33 @@ parseGidIndex(const std::string &value) {
     return parsed_value;
 }
 
+/** A visible CUDA device ID; checked before the constructor acquires any resource. */
+uint32_t
+parseGpuId(std::string_view value) {
+    uint32_t id = 0;
+    if (!parseUnsigned(value, id)) {
+        throw std::invalid_argument("gpu_devices must be a CUDA device ID");
+    }
+    int count = 0;
+    const cudaError_t result = cudaGetDeviceCount(&count);
+    if (result != cudaSuccess) {
+        throw std::runtime_error(std::string("Failed to count CUDA devices: ") +
+                                 cudaGetErrorString(result));
+    }
+    if (id >= static_cast<uint32_t>(count)) {
+        throw std::invalid_argument("gpu_devices names CUDA device " + std::to_string(id) +
+                                    ", but " + std::to_string(count) + " are visible");
+    }
+    return id;
+}
+
+void
+logCudaFailure(cudaError_t result, const char *what) {
+    if (result != cudaSuccess) {
+        NIXL_ERROR << "GPUNETIO " << what << " failed: " << cudaGetErrorString(result);
+    }
+}
+
 uint32_t
 parseCudaStreams(std::string_view value) {
     if (value.empty()) {
@@ -199,30 +226,6 @@ recvAll(int fd, void *buffer, size_t size) {
         size -= static_cast<size_t>(received);
     }
     return true;
-}
-
-void
-rollbackOobDevice(doca_dev *device,
-                  doca_verbs_pd *protection_domain,
-                  doca_verbs_context *context) noexcept {
-    // Discovery runs before GPU/AH allocation; retain dependents if a close fails.
-    doca_error_t result = doca_dev_close(device);
-    if (result != DOCA_SUCCESS) {
-        NIXL_ERROR << "Failed to close DOCA device after OOB discovery failure: "
-                   << doca_error_get_descr(result);
-        return;
-    }
-    result = doca_verbs_pd_destroy(protection_domain);
-    if (result != DOCA_SUCCESS) {
-        NIXL_ERROR << "Failed to destroy DOCA PD after OOB discovery failure: "
-                   << doca_error_get_descr(result);
-        return;
-    }
-    result = doca_verbs_context_destroy(context);
-    if (result != DOCA_SUCCESS) {
-        NIXL_ERROR << "Failed to destroy DOCA context after OOB discovery failure: "
-                   << doca_error_get_descr(result);
-    }
 }
 
 constexpr uint32_t data_qp_protocol_magic = 0x4e585150;
@@ -379,10 +382,7 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
     : nixlBackendEngine(init_params,
                         nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::NOTIF) {
     std::vector<std::string> ndevs, tmp_gdevs; /* Empty vector */
-    doca_error_t result;
     nixl_b_params_t *custom_params = init_params->customParams;
-    int ret;
-    union ibv_gid rgid;
 
     for (auto &reserved : xferReqReserved_) {
         reserved.store(false, std::memory_order_relaxed);
@@ -391,49 +391,44 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
     sdk_log = initializeDocaLogging();
 
     NIXL_INFO << "DOCA network devices ";
-    // Temporary: will extend to more GPUs in a dedicated PR
-    if (custom_params->count("network_devices") > 1) {
-        throw std::invalid_argument("Only 1 network device is allowed");
-    }
-
     if (custom_params->count("network_devices") == 0 || (*custom_params)["network_devices"] == "" ||
         (*custom_params)["network_devices"] == "all") {
         ndevs.push_back("mlx5_0");
         NIXL_INFO << "Using default network device mlx5_0";
     } else {
-        ndevs = absl::StrSplit((*custom_params)["network_devices"], " ");
+        ndevs = absl::StrSplit((*custom_params)["network_devices"], ' ', absl::SkipEmpty());
+        // Temporary: will extend to more devices in a dedicated PR
+        if (ndevs.size() != 1) {
+            throw std::invalid_argument("Only 1 network device is allowed");
+        }
         NIXL_INFO << "Using network devices" << ndevs[0];
     }
     NIXL_INFO << std::endl;
 
     if (custom_params->count("oob_interface") > 0) {
-        NIXL_INFO << "DOCA network devices ";
-        // Temporary: will extend to more GPUs in a dedicated PR
-        if (custom_params->count("oob_interface") > 1) {
+        oobdev = absl::StrSplit((*custom_params)["oob_interface"], ' ', absl::SkipEmpty());
+        // Temporary: will extend to more interfaces in a dedicated PR
+        if (oobdev.size() > 1) {
             throw std::invalid_argument("Only 1 oob interface is allowed");
         }
-
-        oobdev = absl::StrSplit((*custom_params)["oob_interface"], " ");
-        NIXL_INFO << "Using oob interface" << oobdev[0];
-        NIXL_INFO << std::endl;
+        if (!oobdev.empty()) {
+            NIXL_INFO << "Using oob interface" << oobdev[0];
+        }
     }
 
     NIXL_INFO << "DOCA GPU devices: ";
-    // Temporary: will extend to more GPUs in a dedicated PR
-    if (custom_params->count("gpu_devices") > 1) {
-        throw std::invalid_argument("Only 1 GPU device is allowed");
-    }
-
     if (custom_params->count("gpu_devices") == 0 || (*custom_params)["gpu_devices"] == "" ||
         (*custom_params)["gpu_devices"] == "all") {
-        gdevs.push_back(std::pair((uint32_t)0, nullptr));
+        gdevs.push_back(std::pair(parseGpuId("0"), nullptr));
         NIXL_INFO << "Using default CUDA device ID 0";
     } else {
-        tmp_gdevs = absl::StrSplit((*custom_params)["gpu_devices"], " ");
-        for (auto &cuda_id : tmp_gdevs) {
-            gdevs.push_back(std::pair((uint32_t)std::stoi(cuda_id), nullptr));
-            NIXL_INFO << "cuda_id " << cuda_id;
+        tmp_gdevs = absl::StrSplit((*custom_params)["gpu_devices"], ' ', absl::SkipEmpty());
+        // Temporary: will extend to more GPUs in a dedicated PR
+        if (tmp_gdevs.size() != 1) {
+            throw std::invalid_argument("Only 1 GPU device is allowed");
         }
+        gdevs.push_back(std::pair(parseGpuId(tmp_gdevs[0]), nullptr));
+        NIXL_INFO << "cuda_id " << tmp_gdevs[0];
     }
     NIXL_INFO << std::endl;
 
@@ -442,6 +437,7 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
     NIXL_INFO << "CUDA streams used for pool mode: " << nstreams;
 
     local_port = parseGpunetioOobPort((*custom_params)["oob_port"]);
+    gid_index = parseGidIndex((*custom_params)["gid_index"]);
     const auto stripe = custom_params->find("write_stripe");
     if (stripe != custom_params->end() && !stripe->second.empty()) {
         if (stripe->second != "slots" && stripe->second != "bytes") {
@@ -488,11 +484,44 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
         throw std::invalid_argument("Failed to open DOCA device");
     }
 
-    // Todo: fix any leak if error in constructor
-    result = doca_verbs_pd_create(verbs_context, &verbs_pd);
+    // A constructor that throws now would leak the device. Instead, initErr makes the agent
+    // destroy this engine, and the destructor releases what was acquired.
+    try {
+        acquireResources(explicit_oob);
+    }
+    catch (const std::exception &e) {
+        NIXL_ERROR << "GPUNETIO backend initialization failed: " << e.what();
+        initErr = true;
+        return;
+    }
+
+    xferRingPos = 0;
+
+    // Launch and register together: another engine's teardown pauses only registered kernels.
+    // On failure, initErr makes the agent destroy this engine, which frees what it allocated.
+    std::lock_guard<std::mutex> registry_lock(registry().lock);
+    if (!launchProgress()) {
+        initErr = true;
+        return;
+    }
+    if (progressThreadStart() != NIXL_SUCCESS) {
+        // Stop the kernel: left running unregistered, it would block every other teardown.
+        *reinterpret_cast<volatile uint32_t *>(&gpu_state_cpu->control) =
+            DOCA_GPU_EXIT | DOCA_GPU_ABORT;
+        cudaStreamSynchronize(wait_stream);
+        NIXL_ERROR << "Failed to start GPUNETIO connection thread";
+        initErr = true;
+        return;
+    }
+    registry().engines.push_back(this);
+}
+
+void
+nixlDocaEngine::acquireResources(bool explicit_oob) {
+    doca_error_t result = doca_verbs_pd_create(verbs_context, &verbs_pd);
     if (result != DOCA_SUCCESS) {
-        NIXL_ERROR << "Failed to create doca verbs pd: %s", doca_error_get_descr(result);
-        throw std::invalid_argument("Failed to create doca verbs pd");
+        throw std::runtime_error(std::string("Failed to create doca verbs pd: ") +
+                                 doca_error_get_descr(result));
     }
 
     pd = doca_verbs_bridge_verbs_pd_get_ibv_pd(verbs_pd);
@@ -502,31 +531,27 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
 
     result = doca_rdma_bridge_open_dev_from_pd(pd, &ddev);
     if (result != DOCA_SUCCESS) {
-        NIXL_ERROR << "Failed to create doca verbs pd: %s", doca_error_get_descr(result);
-        throw std::invalid_argument("Failed to create doca verbs pd");
+        throw std::runtime_error(std::string("Failed to open DOCA device from verbs pd: ") +
+                                 doca_error_get_descr(result));
     }
 
     if (!explicit_oob) {
         result = doca_devinfo_get_ipv4_addr(
             doca_dev_as_devinfo(ddev), ipv4_addr, DOCA_DEVINFO_IPV4_ADDR_SIZE);
         if (result != DOCA_SUCCESS) {
-            rollbackOobDevice(ddev, verbs_pd, verbs_context);
             throw std::invalid_argument(
                 "Failed to determine the GPUNETIO IPv4 address; set oob_interface explicitly");
         }
     }
 
-    ret = ibv_query_port(pd->context, 1, &port_attr);
-    if (ret) {
+    if (ibv_query_port(pd->context, 1, &port_attr)) {
         throw std::invalid_argument("Failed to query ibv port attributes");
     }
 
-    gid_index = parseGidIndex((*custom_params)["gid_index"]);
-
-    ret = ibv_query_gid(pd->context, 1, gid_index, &rgid);
-    if (ret) {
-        NIXL_ERROR << "Failed to query ibv gid attributes";
-        throw std::invalid_argument("Failed to query ibv gid attributes");
+    union ibv_gid rgid;
+    if (ibv_query_gid(pd->context, 1, gid_index, &rgid)) {
+        throw std::invalid_argument("Failed to query ibv gid attributes for gid_index " +
+                                    std::to_string(gid_index));
     }
     memcpy(gid.raw, rgid.raw, DOCA_GID_BYTE_LENGTH);
 
@@ -546,44 +571,25 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
         }
     }
 
-    int cuda_id;
     char pciBusId[DOCA_DEVINFO_IBDEV_NAME_SIZE];
-    for (auto &item : gdevs) {
-        nixlDocaEngineCheckCudaError(
-            cudaDeviceGetPCIBusId(pciBusId, DOCA_DEVINFO_IBDEV_NAME_SIZE, item.first),
-            "cudaDeviceGetPCIBusId");
+    nixlDocaEngineCheckCudaError(
+        cudaDeviceGetPCIBusId(pciBusId, DOCA_DEVINFO_IBDEV_NAME_SIZE, gdevs[0].first),
+        "cudaDeviceGetPCIBusId");
 
-        nixlDocaEngineCheckCudaError(cudaDeviceGetByPCIBusId(&cuda_id, pciBusId),
-                                     "cudaDeviceGetByPCIBusId");
+    /* Initialize default CUDA context implicitly via CUDA RT API */
+    nixlDocaEngineCheckCudaError(cudaSetDevice(gdevs[0].first), "cudaSetDevice");
+    nixlDocaEngineCheckCudaError(cudaFree(0), "CUDA context initialization");
 
-        /* Initialize default CUDA context implicitly via CUDA RT API */
-        cudaSetDevice(cuda_id);
-        cudaFree(0);
-
-        result = doca_gpu_create(pciBusId, &item.second);
-        if (result != DOCA_SUCCESS) {
-            NIXL_ERROR << "Failed to create DOCA GPU device " << doca_error_get_descr(result);
-        }
+    result = doca_gpu_create(pciBusId, &gdevs[0].second);
+    if (result != DOCA_SUCCESS) {
+        throw std::runtime_error(std::string("Failed to create DOCA GPU device: ") +
+                                 doca_error_get_descr(result));
     }
 
-    // Set up device GET channels before the host transfer state: a failure here can still
-    // release what was acquired so far, while the resident progress kernel, once launched,
-    // only stops in the destructor.
+    // Set up device GET channels before the host transfer state, while no progress kernel of this
+    // engine runs yet.
     if (nativeQpCount_ > 0) {
-        try {
-            initializeNativeState();
-        }
-        catch (...) {
-            nativeState_.reset();
-            if (gdevs[0].second && doca_gpu_destroy(gdevs[0].second) != DOCA_SUCCESS) {
-                throw;
-            }
-            if (verbs_ah_attr && doca_verbs_ah_attr_destroy(verbs_ah_attr) != DOCA_SUCCESS) {
-                throw;
-            }
-            rollbackOobDevice(ddev, verbs_pd, verbs_context);
-            throw;
-        }
+        initializeNativeState();
     }
 
     // DOCA_GPU_MEM_TYPE_GPU_CPU == GDRCopy
@@ -597,6 +603,8 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
         NIXL_ERROR << "Function doca_gpu_mem_alloc with DOCA_GPU_MEM_TYPE_GPU_CPU returned "
                    << doca_error_get_descr(result);
         NIXL_ERROR << "Allocating memory with DOCA_GPU_MEM_TYPE_CPU_GPU";
+        xferReqRingGpu = nullptr;
+        xferReqRingCpu = nullptr;
         result = doca_gpu_mem_alloc(gdevs[0].second,
                                     sizeof(struct docaSlotDesc) * DOCA_XFER_REQ_MAX,
                                     4096,
@@ -606,6 +614,8 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
         if (result != DOCA_SUCCESS || xferReqRingGpu == nullptr || xferReqRingCpu == nullptr) {
             NIXL_ERROR << "Function doca_gpu_mem_alloc with DOCA_GPU_MEM_TYPE_CPU_GPU returned "
                        << doca_error_get_descr(result);
+            xferReqRingGpu = nullptr;
+            xferReqRingCpu = nullptr;
             throw std::invalid_argument("Can't allocate memory");
         }
     }
@@ -630,6 +640,8 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
                                 (void **)&gpu_state_gpu,
                                 (void **)&gpu_state_cpu);
     if (result != DOCA_SUCCESS || gpu_state_gpu == nullptr || gpu_state_cpu == nullptr) {
+        gpu_state_gpu = nullptr;
+        gpu_state_cpu = nullptr;
         result = doca_gpu_mem_alloc(gdevs[0].second,
                                     sizeof(struct docaGpuState),
                                     4096,
@@ -638,93 +650,57 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
                                     (void **)&gpu_state_cpu);
     }
     if (result != DOCA_SUCCESS || gpu_state_gpu == nullptr || gpu_state_cpu == nullptr) {
+        gpu_state_gpu = nullptr;
+        gpu_state_cpu = nullptr;
         throw std::runtime_error("Failed to allocate GPUNETIO progress state");
     }
 
     memset(gpu_state_cpu, 0, sizeof(struct docaGpuState));
-    result = doca_gpu_mem_alloc(gdevs[0].second,
-                                sizeof(docaHostState),
-                                4096,
-                                DOCA_GPU_MEM_TYPE_CPU_GPU,
-                                (void **)&host_state_gpu_,
-                                (void **)&host_state_cpu_);
-    if (result != DOCA_SUCCESS || host_state_gpu_ == nullptr || host_state_cpu_ == nullptr) {
-        throw std::runtime_error("Failed to allocate GPUNETIO host completion state");
-    }
-    memset(host_state_cpu_, 0, sizeof(docaHostState));
+    allocateMailbox(host_state_gpu_, host_state_cpu_, "host completion state");
     std::atomic_thread_fence(std::memory_order_seq_cst);
-
-    result = doca_gpu_mem_alloc(gdevs[0].second,
-                                sizeof(struct docaNotif),
-                                4096,
-                                DOCA_GPU_MEM_TYPE_CPU_GPU,
-                                (void **)&notif_fill_gpu,
-                                (void **)&notif_fill_cpu);
-    if (result != DOCA_SUCCESS || notif_fill_gpu == nullptr || notif_fill_cpu == nullptr) {
-        NIXL_ERROR << "Function doca_gpu_mem_alloc return " << doca_error_get_descr(result);
-    }
-
-    result = doca_gpu_mem_alloc(gdevs[0].second,
-                                sizeof(struct docaNotif),
-                                4096,
-                                DOCA_GPU_MEM_TYPE_CPU_GPU,
-                                (void **)&notif_progress_gpu,
-                                (void **)&notif_progress_cpu);
-    if (result != DOCA_SUCCESS || notif_progress_gpu == nullptr || notif_progress_cpu == nullptr) {
-        NIXL_ERROR << "Function doca_gpu_mem_alloc return " << doca_error_get_descr(result);
-    }
-
-    memset(notif_progress_cpu, 0, sizeof(struct docaNotif));
-
-    result = doca_gpu_mem_alloc(gdevs[0].second,
-                                sizeof(struct docaNotif),
-                                4096,
-                                DOCA_GPU_MEM_TYPE_CPU_GPU,
-                                (void **)&notif_send_gpu,
-                                (void **)&notif_send_cpu);
-    if (result != DOCA_SUCCESS || notif_send_gpu == nullptr || notif_send_cpu == nullptr) {
-        NIXL_ERROR << "Function doca_gpu_mem_alloc return " << doca_error_get_descr(result);
-    }
-
-    memset(notif_send_cpu, 0, sizeof(struct docaNotif));
+    allocateMailbox(notif_fill_gpu, notif_fill_cpu, "notification fill mailbox");
+    allocateMailbox(notif_progress_gpu, notif_progress_cpu, "notification progress mailbox");
+    allocateMailbox(notif_send_gpu, notif_send_cpu, "notification send mailbox");
 
     // We may need a GPU warmup with relevant DOCA engine kernels
-    doca_kernel_write(0, nullptr, nullptr, nullptr, nullptr, 0);
-    if (dataQpCount_ > 1) {
-        doca_kernel_write_striped(0, nullptr, nullptr, nullptr, {}, dataQpCount_);
+    if (doca_kernel_write(0, nullptr, nullptr, nullptr, nullptr, 0) != DOCA_SUCCESS ||
+        (dataQpCount_ > 1 &&
+         doca_kernel_write_striped(0, nullptr, nullptr, nullptr, {}, dataQpCount_) !=
+             DOCA_SUCCESS) ||
+        doca_kernel_read(0, nullptr, nullptr, nullptr, nullptr, 0, false) != DOCA_SUCCESS) {
+        throw std::runtime_error("Failed to launch the GPUNETIO transfer kernels");
     }
-    doca_kernel_read(0, nullptr, nullptr, nullptr, nullptr, 0, false);
     nixlDocaEngineCheckCudaError(cudaStreamSynchronize(0), "stream synchronize");
 
     // Warmup
-    doca_kernel_progress(wait_stream,
-                         nullptr,
-                         nullptr,
-                         notif_fill_gpu,
-                         notif_progress_gpu,
-                         notif_send_gpu,
-                         host_state_gpu_);
+    if (doca_kernel_progress(wait_stream,
+                             nullptr,
+                             nullptr,
+                             notif_fill_gpu,
+                             notif_progress_gpu,
+                             notif_send_gpu,
+                             host_state_gpu_) != DOCA_SUCCESS) {
+        throw std::runtime_error("Failed to launch the GPUNETIO progress kernel");
+    }
     nixlDocaEngineCheckCudaError(cudaStreamSynchronize(wait_stream), "stream synchronize");
+}
 
-    xferRingPos = 0;
-
-    // Launch and register together: another engine's teardown pauses only registered kernels.
-    // On failure, initErr makes the agent destroy this engine, which frees what it allocated.
-    std::lock_guard<std::mutex> registry_lock(registry().lock);
-    if (!launchProgress()) {
-        initErr = true;
-        return;
+template<typename stateType>
+void
+nixlDocaEngine::allocateMailbox(stateType *&gpu, stateType *&cpu, const char *what) {
+    const doca_error_t result = doca_gpu_mem_alloc(gdevs[0].second,
+                                                   sizeof(stateType),
+                                                   4096,
+                                                   DOCA_GPU_MEM_TYPE_CPU_GPU,
+                                                   (void **)&gpu,
+                                                   (void **)&cpu);
+    if (result != DOCA_SUCCESS || gpu == nullptr || cpu == nullptr) {
+        gpu = nullptr;
+        cpu = nullptr;
+        throw std::runtime_error(std::string("Failed to allocate the GPUNETIO ") + what + ": " +
+                                 doca_error_get_descr(result));
     }
-    if (progressThreadStart() != NIXL_SUCCESS) {
-        // Stop the kernel: left running unregistered, it would block every other teardown.
-        *reinterpret_cast<volatile uint32_t *>(&gpu_state_cpu->control) =
-            DOCA_GPU_EXIT | DOCA_GPU_ABORT;
-        cudaStreamSynchronize(wait_stream);
-        NIXL_ERROR << "Failed to start GPUNETIO connection thread";
-        initErr = true;
-        return;
-    }
-    registry().engines.push_back(this);
+    memset(cpu, 0, sizeof(stateType));
 }
 
 nixl_mem_list_t
@@ -742,8 +718,11 @@ nixlDocaEngine::~nixlDocaEngine() {
     std::lock_guard<std::mutex> registry_lock(registry().lock);
     std::erase(registry().engines, this);
 
-    *reinterpret_cast<volatile uint32_t *>(&gpu_state_cpu->control) =
-        DOCA_GPU_EXIT | DOCA_GPU_ABORT;
+    // A failed constructor can leave any of the resources below unallocated.
+    if (gpu_state_cpu != nullptr) {
+        *reinterpret_cast<volatile uint32_t *>(&gpu_state_cpu->control) =
+            DOCA_GPU_EXIT | DOCA_GPU_ABORT;
+    }
     nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
     if (cuda_device.status() != cudaSuccess) {
         NIXL_ERROR << "Cannot select GPUNETIO engine device; retaining device resources";
@@ -752,14 +731,20 @@ nixlDocaEngine::~nixlDocaEngine() {
         retainedQp_.release();
         return;
     }
+    // A kernel that ended on a CUDA error reports it here; nothing runs on these streams any more.
     NIXL_DEBUG << "Before cudaStreamSynchronize ";
-    nixlDocaEngineCheckCudaError(cudaStreamSynchronize(wait_stream), "stream synchronize");
-    nixlDocaEngineCheckCudaError(cudaStreamDestroy(wait_stream), "stream destroy");
+    if (wait_stream != nullptr) {
+        logCudaFailure(cudaStreamSynchronize(wait_stream), "progress stream synchronize");
+        logCudaFailure(cudaStreamDestroy(wait_stream), "progress stream destroy");
+    }
 
     for (int i = 0; i < nstreams; i++) {
+        if (post_stream[i] == nullptr) {
+            continue;
+        }
         NIXL_DEBUG << "Before cudaStreamSynchronize post_stream " << i;
-        nixlDocaEngineCheckCudaError(cudaStreamSynchronize(post_stream[i]), "stream synchronize");
-        nixlDocaEngineCheckCudaError(cudaStreamDestroy(post_stream[i]), "stream destroy");
+        logCudaFailure(cudaStreamSynchronize(post_stream[i]), "post stream synchronize");
+        logCudaFailure(cudaStreamDestroy(post_stream[i]), "post stream destroy");
     }
 
     // Closing QPs and freeing memory below wait for every kernel in the process: pause the other
@@ -857,43 +842,57 @@ nixlDocaEngine::~nixlDocaEngine() {
     notifMap.clear();
     nativeState_.reset();
 
-    doca_gpu_mem_free(gdevs[0].second, xferReqRingGpu);
-    doca_gpu_mem_free(gdevs[0].second, gpu_state_gpu);
-    doca_gpu_mem_free(gdevs[0].second, host_state_gpu_);
-    doca_gpu_mem_free(gdevs[0].second, notif_fill_gpu);
-    doca_gpu_mem_free(gdevs[0].second, notif_progress_gpu);
-    doca_gpu_mem_free(gdevs[0].second, notif_send_gpu);
-
-    result = doca_gpu_destroy(gdevs[0].second);
-    if (result != DOCA_SUCCESS) {
-        NIXL_ERROR << "Failed to close DOCA GPU device " << doca_error_get_descr(result);
+    for (void *memory : {static_cast<void *>(xferReqRingGpu),
+                         static_cast<void *>(gpu_state_gpu),
+                         static_cast<void *>(host_state_gpu_),
+                         static_cast<void *>(notif_fill_gpu),
+                         static_cast<void *>(notif_progress_gpu),
+                         static_cast<void *>(notif_send_gpu)}) {
+        if (memory != nullptr) {
+            doca_gpu_mem_free(gdevs[0].second, memory);
+        }
     }
-    gdevs[0].second = nullptr;
 
-    result = doca_verbs_ah_attr_destroy(verbs_ah_attr);
-    if (result != DOCA_SUCCESS) {
-        NIXL_ERROR << "Failed to destroy DOCA verbs AH " << doca_error_get_descr(result);
+    if (gdevs[0].second != nullptr) {
+        result = doca_gpu_destroy(gdevs[0].second);
+        if (result != DOCA_SUCCESS) {
+            NIXL_ERROR << "Failed to close DOCA GPU device " << doca_error_get_descr(result);
+        }
+        gdevs[0].second = nullptr;
     }
-    verbs_ah_attr = nullptr;
 
-    result = doca_dev_close(ddev);
-    if (result != DOCA_SUCCESS) {
-        NIXL_ERROR << "Failed to close DOCA device " << doca_error_get_descr(result);
+    if (verbs_ah_attr != nullptr) {
+        result = doca_verbs_ah_attr_destroy(verbs_ah_attr);
+        if (result != DOCA_SUCCESS) {
+            NIXL_ERROR << "Failed to destroy DOCA verbs AH " << doca_error_get_descr(result);
+        }
+        verbs_ah_attr = nullptr;
     }
-    ddev = nullptr;
 
-    result = doca_verbs_pd_destroy(verbs_pd);
-    if (result != DOCA_SUCCESS) {
-        NIXL_ERROR << "Failed to destroy DOCA verbs PD " << doca_error_get_descr(result);
+    if (ddev != nullptr) {
+        result = doca_dev_close(ddev);
+        if (result != DOCA_SUCCESS) {
+            NIXL_ERROR << "Failed to close DOCA device " << doca_error_get_descr(result);
+        }
+        ddev = nullptr;
     }
-    verbs_pd = nullptr;
-    pd = nullptr;
 
-    result = doca_verbs_context_destroy(verbs_context);
-    if (result != DOCA_SUCCESS) {
-        NIXL_ERROR << "Failed to destroy DOCA verbs context " << doca_error_get_descr(result);
+    if (verbs_pd != nullptr) {
+        result = doca_verbs_pd_destroy(verbs_pd);
+        if (result != DOCA_SUCCESS) {
+            NIXL_ERROR << "Failed to destroy DOCA verbs PD " << doca_error_get_descr(result);
+        }
+        verbs_pd = nullptr;
+        pd = nullptr;
     }
-    verbs_context = nullptr;
+
+    if (verbs_context != nullptr) {
+        result = doca_verbs_context_destroy(verbs_context);
+        if (result != DOCA_SUCCESS) {
+            NIXL_ERROR << "Failed to destroy DOCA verbs context " << doca_error_get_descr(result);
+        }
+        verbs_context = nullptr;
+    }
 }
 
 /****************************************

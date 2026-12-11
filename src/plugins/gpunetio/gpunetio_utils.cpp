@@ -38,19 +38,8 @@ constexpr uint16_t min_rnr_timer = 12;
 void
 nixlDocaEngineCheckCudaError(cudaError_t result, const char *message) {
     if (result != cudaSuccess) {
-        NIXL_ERROR << message << " (Error code: " << result << " - " << cudaGetErrorString(result)
-                   << ")";
-        exit(EXIT_FAILURE);
-    }
-}
-
-void
-nixlDocaEngineCheckCuError(CUresult result, const char *message) {
-    const char *pStr;
-    cuGetErrorString(result, &pStr);
-    if (result != CUDA_SUCCESS) {
-        NIXL_ERROR << message << " (Error code: " << result << " - " << pStr << ")";
-        exit(EXIT_FAILURE);
+        throw std::runtime_error(std::string(message) + " (Error code: " + std::to_string(result) +
+                                 " - " + cudaGetErrorString(result) + ")");
     }
 }
 
