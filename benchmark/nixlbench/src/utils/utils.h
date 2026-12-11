@@ -209,6 +209,7 @@ public:
     static int etcd_barrier_poll_ms;
     static std::string asio_address; // IPv4
     static uint16_t asio_port;
+    static uint32_t asio_recv_timeout_s; // Seconds
     static std::string randomize_location_mode;
     static uint64_t randomize_location_mode_seed;
     static std::string benchmark_group;
@@ -286,6 +287,7 @@ public:
     static int device_channel_num;
     static std::string device_mode;
     static uint32_t device_proxy_threads;
+    static bool device_api_mixed;
 
     /* Number of independent groups Device API kernel runs with. */
     static int
