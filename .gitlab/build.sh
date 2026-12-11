@@ -47,6 +47,9 @@ LIBFABRIC_INSTALL_DIR=${LIBFABRIC_INSTALL_DIR:-$INSTALL_DIR}
 # UCCL_COMMIT_SHA is the commit SHA of UCCL.
 UCCL_COMMIT_SHA="da914a2054c29725464803e379bb3b98de90dfa1"
 AZURITE_VER="3.35.0"
+# DOCA_RELEASE, DOCA_HOST_BUILD and DOCA_SDK_VERSION, shared with the Dockerfiles.
+# shellcheck disable=SC1091
+. "$(dirname "$0")/../contrib/doca.env"
 BUILD_TMP=$(mktemp -d)
 
 # DEPS_SANITIZE, when set (e.g. "address"), builds the C++ dependency stack that
@@ -199,6 +202,30 @@ else
       rm -rf "hiredis-${HIREDIS_VERSION}" "hiredis-${HIREDIS_VERSION}.tar.gz" \
     )
 
+    # Build the public WQS mock SDK (libwqs_store.so + shared_client.h): an in-process stand-in
+    # for the WQS SharedClient SDK that lets the WQS plugin be built and tested without a WQS
+    # cluster. Pinned for reproducibility; the legacy KVCache mock is not needed.
+    WQS_MOCK_REF="9c7b464a8e2c0ba9f333846cb57b578cad9294b8"
+    ( \
+      cd "${BUILD_TMP}" && \
+      wget -q --tries=3 "https://github.com/expontech/wqs_mock/archive/${WQS_MOCK_REF}.tar.gz" \
+          -O "wqs_mock-${WQS_MOCK_REF}.tar.gz" && \
+      tar -xzf "wqs_mock-${WQS_MOCK_REF}.tar.gz" && \
+      cd "wqs_mock-${WQS_MOCK_REF}" && \
+      cmake -S . -B build \
+          "${DEPS_SANITIZE_CMAKE_ARGS[@]}" \
+          -DCMAKE_INSTALL_PREFIX="${INSTALL_DIR}" \
+          -DCMAKE_INSTALL_LIBDIR=lib \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DWQS_MOCK_BUILD_LEGACY=OFF && \
+      cmake --build build -j"$NPROC" && \
+      ctest --test-dir build --output-on-failure && \
+      cmake --install build && \
+      $SUDO ldconfig && \
+      cd "${BUILD_TMP}" && \
+      rm -rf "wqs_mock-${WQS_MOCK_REF}" "wqs_mock-${WQS_MOCK_REF}.tar.gz" \
+    )
+
     # Install python dependencies and upgrade to latest version
     $SUDO pip3 --no-cache-dir install --break-system-packages \
         meson meson-python pybind11 patchelf \
@@ -223,27 +250,38 @@ else
     #    packages directly. The DOCA host repo's ibverbs-providers package only
     #    ships mlx5.driver and strips /etc/libibverbs.d/efa.driver, hiding EFA
     #    devices from ibv_devinfo, libfabric, and UCX.
-    #  - Bases without DOCA (cuda-dl-base, nvidia/cuda, ubuntu22.04): add the pinned
-    #    DOCA host repo (wget below), install the SDK + headers, then reinstall the
-    #    RDMA packages to repair cuda-dl-base's broken libibverbs-dev.
-    #  - Bases that already ship DOCA (nvcr.io/nvidia/pytorch bundles >=3.4): use that
-    #    stack as-is. Adding a second DOCA repo would only downgrade/mismatch it, so
-    #    skip the whole repo add + SDK install + RDMA reinstall.
+    #  - Bases without the DOCA SDK headers or with older ones: add the pinned DOCA
+    #    host repo (wget below), install the SDK + headers, then reinstall the RDMA
+    #    packages to repair cuda-dl-base's broken libibverbs-dev. That covers
+    #    cuda-dl-base, nvidia/cuda and ubuntu22.04, which have no DOCA, and
+    #    nvcr.io/nvidia/pytorch:26.08, which has only DOCA 3.5.0 runtime packages.
+    #    Every DOCA SDK package the base already has moves to the pinned version too:
+    #    libdoca_common has a single SONAME, so no older DOCA library may stay behind.
+    #  - Bases whose DOCA SDK headers are the pinned version or newer: use that stack
+    #    as-is. Adding the pinned repo would only downgrade or mix it, so skip the
+    #    repo add, SDK install and RDMA reinstall.
+    DOCA_BASE_VERSION=$(dpkg-query -W -f='${db:Status-Abbrev}${Version}' libdoca-sdk-gpunetio-dev 2>/dev/null | sed -n 's/^ii *//p' || true)
     if [ "${TEST_LIBFABRIC}" = "true" ]; then
         echo "TEST_LIBFABRIC=true; installing distro RDMA packages (preserving efa.driver) and skipping DOCA repo"
         $SUDO apt-get -qq -y install \
             --reinstall libibverbs-dev rdma-core ibverbs-utils libibumad-dev \
             libnuma-dev librdmacm-dev ibverbs-providers
-    elif dpkg -s libdoca-sdk-gpunetio-dev >/dev/null 2>&1; then
-        echo "DOCA $(dpkg-query -W -f='${Version}' libdoca-sdk-gpunetio-dev) provided by base image; skipping DOCA repo add, SDK install, and RDMA reinstall"
+    elif [ -n "${DOCA_BASE_VERSION}" ] && dpkg --compare-versions "${DOCA_BASE_VERSION}" ge "${DOCA_SDK_VERSION}"; then
+        echo "DOCA ${DOCA_BASE_VERSION} provided by base image; skipping DOCA repo add, SDK install, and RDMA reinstall"
     else
+        if [ -n "${DOCA_BASE_VERSION}" ]; then
+            echo "Base image ships DOCA ${DOCA_BASE_VERSION}, older than the pinned ${DOCA_SDK_VERSION}; upgrading it"
+        fi
+        # DOCA SDK packages already installed (none on a base without DOCA). They are
+        # named in the SDK install below, so all of them move to the pinned version.
+        DOCA_BASE_PKGS=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' | awk '$1 == "ii" && $2 ~ /^(lib)?doca-sdk-/ {print $2}')
         ARCH_SUFFIX=$(if [ "${ARCH}" = "aarch64" ]; then echo "arm64"; else echo "amd64"; fi)
         MELLANOX_OS="$(. /etc/lsb-release; echo ${DISTRIB_ID}${DISTRIB_RELEASE} | tr A-Z a-z | tr -d .)"
-        wget --tries=3 --waitretry=5 --no-verbose https://www.mellanox.com/downloads/DOCA/DOCA_v3.5.0/host/doca-host_3.5.0-082000-26.07-${MELLANOX_OS}_${ARCH_SUFFIX}.deb -O ${BUILD_TMP}/doca-host.deb
+        wget --tries=3 --waitretry=5 --no-verbose https://www.mellanox.com/downloads/DOCA/DOCA_v${DOCA_RELEASE}/host/doca-host_${DOCA_RELEASE}-${DOCA_HOST_BUILD}-${MELLANOX_OS}_${ARCH_SUFFIX}.deb -O ${BUILD_TMP}/doca-host.deb
         $SUDO dpkg -i ${BUILD_TMP}/doca-host.deb
         $SUDO apt-get update
         $SUDO apt-get upgrade -y
-        $SUDO apt-get install -y --no-install-recommends doca-sdk-gpunetio libdoca-sdk-gpunetio-dev libdoca-sdk-verbs-dev libdoca-sdk-telemetry-exporter-dev collectx-clxapidev
+        $SUDO apt-get install -y --no-install-recommends doca-sdk-gpunetio libdoca-sdk-gpunetio-dev libdoca-sdk-verbs-dev libdoca-sdk-telemetry-exporter-dev collectx-clxapidev ${DOCA_BASE_PKGS}
 
         # Force reinstall of RDMA packages from DOCA repository
         # Reinstall needed to fix broken libibverbs-dev, which may lead to lack of Infiniband support.
@@ -251,6 +289,12 @@ else
         $SUDO apt-get -qq -y install \
             --reinstall libibverbs-dev rdma-core ibverbs-utils libibumad-dev \
             libnuma-dev librdmacm-dev ibverbs-providers
+
+        DOCA_SDK_VERSIONS=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package} ${Version}\n' | awk '$1 == "ii" && $2 ~ /^(lib)?doca-sdk-/ {print $3}' | sort -u)
+        if [ "${DOCA_SDK_VERSIONS}" != "${DOCA_SDK_VERSION}" ]; then
+            echo "ERROR: the DOCA SDK packages are not all at ${DOCA_SDK_VERSION}:" ${DOCA_SDK_VERSIONS} >&2
+            exit 1
+        fi
     fi
 
     wget --tries=3 --waitretry=5 https://static.rust-lang.org/rustup/dist/${ARCH}-unknown-linux-gnu/rustup-init -O ${BUILD_TMP}/rustup-init
@@ -479,6 +523,28 @@ else
     )
 fi # PRE_INSTALLED_UCX_ENV end
 
+if [ -n "$DOCA_KV_ENV" ]; then
+    echo "DOCA_KV_ENV is set, installing DOCA KV"
+    # libb2 is a DOCA_MEMOS plugin dependency. liburing is held for the meson wrap;
+    # DOCA KV needs the system one.
+    $SUDO apt-get -qq install -y --no-install-recommends --allow-change-held-packages liburing2 liburing-dev libb2-dev
+    # DOCA 3.6 is the first release with the doca_kv_* API the plugin uses. Every DOCA
+    # SDK package moves to it, so no 3.5 library is left to link against 3.6's doca-common.
+    DOCA_OS=$(. /etc/os-release && echo "${ID}${VERSION_ID}")
+    DOCA_REPO_ARCH=$([ "$ARCH" = "aarch64" ] && echo arm64-sbsa || echo x86_64)
+    DOCA_REPO="https://artifactory.nvidia.com/artifactory/sw-ete-infra-mlnx-repo-remote/doca/${DOCA_RELEASE}/${DOCA_OS}/${DOCA_REPO_ARCH}"
+    curl -fsSL --retry 3 "${DOCA_REPO}/doca_keyring.gpg" | $SUDO tee /usr/share/keyrings/doca-3.6.gpg >/dev/null
+    echo "deb [signed-by=/usr/share/keyrings/doca-3.6.gpg] ${DOCA_REPO} ./" | $SUDO tee /etc/apt/sources.list.d/doca-3.6.list
+    $SUDO apt-get -qq update
+    DOCA_PKGS=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' | awk '$1 == "ii" && $2 ~ /^(lib)?doca-sdk-/ {print $2}')
+    $SUDO apt-get -qq install -y --no-install-recommends --allow-change-held-packages libdoca-sdk-kv-dev ${DOCA_PKGS}
+    DOCA_VERSIONS=$(pkg-config --modversion doca-common doca-kv doca-gpunetio doca-verbs doca-telemetry-exporter | sort -u)
+    if [ "$(echo "${DOCA_VERSIONS}" | wc -l)" != 1 ]; then
+        echo "ERROR: the DOCA libraries resolve to different versions:" ${DOCA_VERSIONS} >&2
+        exit 1
+    fi
+fi
+
 $SUDO rm -rf ${BUILD_TMP}
 
 # Disabling CUDA IPC not to use NVLINK, as it slows down local
@@ -513,8 +579,12 @@ else
         printf "[binaries]\npython = '%s'\n" "${NIXL_PYTHON}" > "${NIXL_PYTHON_NATIVE_FILE}"
         NIXL_PYTHON_ARGS=(--native-file "${NIXL_PYTHON_NATIVE_FILE}" -Dpython.install_env=venv)
     fi
+    # Point meson at the wqs_mock in INSTALL_DIR. Every image that runs this script got the mock
+    # from the dependency build above, so the flags are always passed: a broken mock install then
+    # fails the build instead of silently skipping the plugin.
+    WQS_BUILD_ARGS="-Dwqs_inc_path=${INSTALL_DIR}/include -Dwqs_lib_path=${INSTALL_DIR}/lib"
     # shellcheck disable=SC2086
-    meson setup "${NIXL_PYTHON_ARGS[@]}" ${NIXL_BUILD_DIR} --prefix=${INSTALL_DIR} -Ducx_path=${UCX_INSTALL_DIR} -Dbuild_docs=true -Drust=false ${EXTRA_BUILD_ARGS} -Dlibfabric_path="${LIBFABRIC_INSTALL_DIR}" --buildtype=debug
+    meson setup "${NIXL_PYTHON_ARGS[@]}" ${NIXL_BUILD_DIR} --prefix=${INSTALL_DIR} -Ducx_path=${UCX_INSTALL_DIR} -Dbuild_docs=true -Drust=false ${EXTRA_BUILD_ARGS} ${WQS_BUILD_ARGS} -Dlibfabric_path="${LIBFABRIC_INSTALL_DIR}" --buildtype=debug
     ninja -j"$NPROC" -C ${NIXL_BUILD_DIR} && ninja -j"$NPROC" -C ${NIXL_BUILD_DIR} install
     if [ -n "${NIXL_PYTHON_NATIVE_FILE}" ]; then
         rm -f "${NIXL_PYTHON_NATIVE_FILE}"

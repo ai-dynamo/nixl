@@ -726,8 +726,7 @@ TEST_F(ucxTraceContextPropagation, UnsampledAndUntracedPostsRecordNoPhases) {
     env.addVar("NIXL_TRACE_SAMPLE_RATIO", "0");
     ASSERT_NO_FATAL_FAILURE(
         writeToSelf(unsampled_name, {}, 1, {tagged_msg}, unsampled, request_id));
-    ASSERT_TRUE(unsampled.at(0).valid());
-    ASSERT_FALSE(unsampled.at(0).sampled());
+    ASSERT_FALSE(unsampled.at(0).valid());
 
     std::vector<nixl::trace::TraceContext> untraced;
     env.addVar("NIXL_TRACE_BACKENDS", "");
@@ -739,6 +738,6 @@ TEST_F(ucxTraceContextPropagation, UnsampledAndUntracedPostsRecordNoPhases) {
         EXPECT_TRUE(recordedSpans(traceFile, untraced_name, phase).empty()) << phase;
     }
 #if defined(NIXL_TRACE_ENABLED)
-    EXPECT_EQ(recordedSpans(traceFile, unsampled_name, "nixl::postXferReq.write").size(), 1u);
+    EXPECT_TRUE(recordedSpans(traceFile, unsampled_name, "nixl::postXferReq.write").empty());
 #endif
 }

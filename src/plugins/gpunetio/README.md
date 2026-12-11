@@ -43,8 +43,9 @@ posts its non-final chunks and publishes arrival without waiting for other
 blocks. The last arriving block posts the final chunk. Requests share one
 posting stream, avoiding cross-stream
 events while potentially reducing overlap between requests. Attached CUDA
-streams are supported for WRITE only with count 1. Single-QP mode preserves the
-legacy OOB format; multi-QP mode uses a versioned QPN exchange.
+streams are supported for WRITE only with count 1. Peers keep the legacy OOB
+format only with `data_qp_count=1` and `native_qp_count=0`; any other setting uses
+a versioned QPN exchange.
 
 DOCA GPUNetIO backend takes these input parameters:
 - network_devices: network device to be used during the execution (e.g. mlx5_0). Current release supports only 1 network device.
@@ -55,29 +56,53 @@ DOCA GPUNetIO backend takes these input parameters:
 - write_stripe: WRITE distribution across QPs: `slots` (default) or `bytes`. Byte balancing can help use multiple physical links with RoCE LAG.
 - write_stripe_min_bytes: minimum bytes per WRITE QP in `bytes` mode (default `4194304`); must be positive.
 - cuda_streams: how many CUDA streams the backend should create at setup time in the internal pool. Relevant only if the application wants to use the "stream pool" mode. It must be an integer in the inclusive range [1, 4]; if this parameter is not specified, default value is `DOCA_POST_STREAM_NUM` (4).
+- native_qp_count: device GET/PUT QPs per peer, one per device channel, in [0, 32]. Defaults to 1 when NIXL is built with `-Dgpunetio_device_api=enabled`, otherwise 0. See [GPU-initiated GET and PUT](#gpu-initiated-get-and-put).
 
 ### GPU-initiated GET and PUT
 
-Native view storage uses CUDA stream-ordered allocation and requires CUDA memory-pool support.
+Build with `-Dgpunetio_device_api=enabled` (DOCA 3.5 or newer). Every GPUNETIO
+backend then supports GPU-initiated GET and PUT together with host transfer requests and
+notifications: one agent, one backend and one memory registration serve both.
+GET reads registered remote VRAM or Host memory into local VRAM of the backend's
+GPU. PUT writes registered local VRAM to registered remote VRAM or pinned Host memory.
+
+Device GET and PUT run on its own QPs, which host transfers never use.
+`native_qp_count=N` (0 to 32, default 1) creates N of them per peer, one per
+device channel, next to the host data QPs (`data_qp_count`, 1 to 4) and the
+notification QP. Both peers must configure the same `native_qp_count` and
+`data_qp_count`; a mismatch fails the connection. With `native_qp_count=0` the
+backend creates no device GET/PUT QPs and `prepMemView` returns
+`NIXL_ERR_NOT_SUPPORTED`. Without the build option, 0 is the default and the only
+accepted value.
+
+Host transfers and device GET/PUT are not ordered with respect to each other:
+synchronize between them before one reads data the other writes. A failed device
+channel does not fail host transfers, and a failed host transfer does not fail
+device channels. The resident progress kernel that serves host transfers and
+notifications keeps running while device GET/PUT kernels run, so calls that wait for
+the whole device do not return while the backend exists: `cudaDeviceSynchronize`,
+`cudaFree` and `cudaFreeHost`, for example. Synchronize the streams that run the
+device kernels and free device memory with `cudaFreeAsync` instead. With lazy module
+loading (`CUDA_MODULE_LOADING=LAZY`, the CUDA default), loading a module waits
+the same way, and CUDA loads one when a kernel or variable in it is first used:
+load the device kernels before creating the backend, for example with
+`cudaFuncGetAttributes`, or set `CUDA_MODULE_LOADING=EAGER`.
+
+Device view storage uses CUDA stream-ordered allocation and requires CUDA
+memory-pool support; set `native_qp_count=0` where it is missing.
 Uploads and lane snapshots use an engine-private nonblocking stream. Callers must
 finish their kernels and retire NIC work before releasing views or destroying the engine;
 active or failed lanes retain their backing resources.
-DOCA QP unexport can wait in CUDA host-memory unregistration even for unrelated
-persistent kernels. Stop such kernels before destroying a backend. This SDK
-teardown constraint does not require a device-wide wait during view preparation.
-
-Build with `-Dgpunetio_device_api=enabled` and create a GPUNETIO backend with
-`native_device_api=true`. Native GET and PUT use registered local VRAM and
-registered remote VRAM or pinned Host memory. It does not support host
-transfer requests or notifications. `native_qp_count=1` keeps the existing
-single-QP default. Native mode can opt into a backend-owned pool of up to32
-active data QPs with `native_qp_count=N` on both peers. One agent/backend and
-one memory registration serve the entire pool. Legacy stream-mode WRITE uses
-the separate `data_qp_count` option and remains limited to4. The default
-backend remains in stream mode.
+Destroying a backend unexports QPs and frees CUDA memory, which waits for every
+kernel in the process. Meanwhile it pauses the progress kernels of the other
+GPUNETIO backends in the process, after their posted transfers and notifications
+finish, so backends sharing a GPU can be destroyed in any order. If those do not
+finish within 10 seconds, the backend keeps its resources rather than hang. Stop
+your own persistent kernels before destroying a backend. View preparation needs no
+such device-wide wait.
 
 Prepare local and remote views once, then select a channel per GET or PUT call with
-`channel_id` in `[0,native_qp_count)`. GET uses the standard destination-first
+`channel_id` in `[0, native_qp_count)`. GET uses the standard destination-first
 signature and requires no caller scratch. PUT uses the source-first signature
 `put(src, dst, bytes, channel, flags, status)`.
 
@@ -85,7 +110,7 @@ signature and requires no caller scratch. PUT uses the source-first signature
 // Device code; views were prepared with agent.prepMemView on the host.
 nixl::gpu::xferStatusH status{};
 auto rc = nixl::gpu::get({local_view, 0, 0}, {remote_view, 0, 0},
-                          bytes, 3, nixl::gpu::flags::defer, &status);
+                          bytes, 0, nixl::gpu::flags::defer, &status);
 // Check rc == NIXL_IN_PROG before using the accepted request.
 while (rc == NIXL_IN_PROG) {
     rc = nixl::gpu::getXferStatus(status);
@@ -158,14 +183,15 @@ That completion permits local source reuse. A remote GPU consumer requires its
 own visibility protocol before reading the target; local PUT completion alone
 provides no remote-kernel synchronization.
 
-The native pool remains one peer per engine. Re-preparing a
-bound channel does not reset its generation or credits. Views retain their MR pins while any channel is busy or failed, until safe teardown. Both peers must configure the
-same native pool size; a mismatched pool is rejected, not silently resized.
+Device channels serve one peer per engine: the first remote view binds them to
+its peer's device GET/PUT QPs, and remote views of other peers return
+`NIXL_ERR_NOT_SUPPORTED`. Host transfers still reach every peer. Re-preparing a
+bound channel does not reset its generation or credits. Views retain their MR pins while any channel is busy or failed, until safe teardown. A
+mismatched pool size between peers is rejected, not silently resized.
 
-The pool reuses the versioned multi-QP connection exchange. For pools larger
-than one, the legacy dedicated QP is retained for wire compatibility; the
-additional data-QP set supplies the active native channels. Native setup does
-not allocate the legacy CPU-mapped striped-WRITE completion counter.
+The device GET QPNs follow the data QPNs in the versioned multi-QP connection
+exchange. Peers with `data_qp_count=1` and `native_qp_count=0` keep the legacy
+single-QPN format.
 
 The experimental split-phase session also offers `acquireFifo()` and
 `pollFifo(ticket)` for single-thread, ordered checks through the public DOCA
@@ -184,7 +210,7 @@ before any UCX device header. This selects the installed DOCA SDK before UCX's
 bundled legacy headers, which reuse its include guards.
 
 CUDA consumers define `NIXL_ENABLE_GPUNETIO_DEVICE_API=1` and include
-`<gpu/nixl_device.cuh>` for scalar `get`, or
+`<gpu/nixl_device.cuh>` for standard `get` and `put`, or
 `<gpu/impl/gpunetio/device_gpunetio_batch.cuh>` for the backend-specific
 `nixl::gpu::gpunetio::experimental::readSession`. Builds require DOCA 3.5 or newer;
 hardware qualification uses DOCA 3.5. Its opt-in parallel batch completion path uses an internal SDK
@@ -202,7 +228,8 @@ MCST ordering requires a QP that actually reports `need_mcst=true`; forcing the
 branch on an H20 only checks queue mechanics and buffer integrity.
 An unsuccessful or abandoned operation must be failed and its resources kept
 until the engine is safely torn down. For a standard GET example, see
-`benchmark/nixlbench` with `--use_device_api --backend GPUNETIO --op_type READ`.
+`benchmark/nixlbench` with `--use_device_api --backend GPUNETIO --op_type READ`; add
+`--device_api_mixed` to also post host READs through the same backend while the GETs run.
 
 ## Example
 

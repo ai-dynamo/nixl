@@ -73,6 +73,9 @@ cooperation run directly and through three Graph replays. Each replay poisons
 source and target; the host checks every target byte and surrounding guards.
 VRAM initialization finishes on the target GPU before the source GPU starts.
 The target can be registered pinned Host memory or VRAM on another GPU.
+The test loads its kernels before creating the backends and destroys both
+backends before freeing CUDA allocations, so their resident progress kernels
+can coexist with PUT and Graph execution.
 
 This is a component correctness test with post-kernel target verification.
 Remote live-consumer visibility, transport fault injection and large-transfer
