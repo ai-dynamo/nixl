@@ -175,6 +175,13 @@ main(int argc, char **argv) {
                 require(errors == 1, "GPU validator corruption control");
                 gpu(cudaMemset(a.data, 0xa5, 1));
             }
+        }
+        // Finish every application allocation and module warmup before resident progress starts.
+        if (sender) {
+            gpu(fillPayload(agents[0].data, agents[0].marker, 0));
+        }
+        for (size_t i = 0; i < (sender ? 1 : P); ++i) {
+            auto &a = agents[i];
             nixlAgentConfig cfg;
             cfg.useProgThread = false;
             a.api = std::make_unique<nixlAgent>(
