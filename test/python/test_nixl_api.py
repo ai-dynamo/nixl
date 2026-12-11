@@ -1004,6 +1004,9 @@ def test_cancel_xfer_handle_returns_nothing(backend_name):
             agent.cancel_xfer_handle(handle)
 
 
+_OUTSTANDING_XFER_REFS = []
+
+
 @pytest.mark.parametrize("op", ["WRITE", "READ"])
 def test_remove_remote_agent_during_inflight_xfer(two_agents, op):
     agent1, agent2 = two_agents
@@ -1076,3 +1079,7 @@ def test_remove_remote_agent_during_inflight_xfer(two_agents, op):
         if handle is None or released:
             agent1.deregister_memory(reg1)
             agent2.deregister_memory(reg2)
+        else:
+            _OUTSTANDING_XFER_REFS.append(
+                (agent1, agent2, reg1, reg2, local_tensor, remote_tensor, handle)
+            )
