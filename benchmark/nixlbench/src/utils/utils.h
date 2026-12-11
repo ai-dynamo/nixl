@@ -226,6 +226,7 @@ public:
     static bool storage_enable_direct;
     static bool reregister_mem;
     static bool prepared_xfer;
+    static bool skip_desc_merge;
     static int pipeline_depth;
     static int gds_batch_pool_size;
     static int gds_batch_limit;

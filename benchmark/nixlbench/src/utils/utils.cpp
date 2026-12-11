@@ -176,6 +176,9 @@ NB_ARG_BOOL(reregister_mem, false, "Register and deregister memory on every iter
 NB_ARG_BOOL(prepared_xfer,
             false,
             "Use prepared transfer API (prepare+make), incompatible with reregister_mem");
+NB_ARG_BOOL(skip_desc_merge,
+            false,
+            "Do not merge contiguous descriptors of a prepared transfer (needs prepared_xfer)");
 NB_ARG_INT32(pipeline_depth, 1, "Number of transfer requests in flight simultaneously");
 NB_ARG_INT32(large_blk_iter_ftr,
              16,
@@ -484,6 +487,7 @@ std::string xferBenchConfig::filenames = "";
 bool xferBenchConfig::storage_enable_direct = false;
 bool xferBenchConfig::reregister_mem = false;
 bool xferBenchConfig::prepared_xfer = false;
+bool xferBenchConfig::skip_desc_merge = false;
 int xferBenchConfig::pipeline_depth = 1;
 long xferBenchConfig::page_size = sysconf(_SC_PAGESIZE);
 std::string xferBenchConfig::obj_access_key = "";
@@ -1087,6 +1091,7 @@ xferBenchConfig::loadParams(void) {
     recreate_xfer = NB_ARG(recreate_xfer);
     reregister_mem = NB_ARG(reregister_mem);
     prepared_xfer = NB_ARG(prepared_xfer);
+    skip_desc_merge = NB_ARG(skip_desc_merge);
     use_hugepages = NB_ARG(use_hugepages);
     if (use_hugepages && (total_buffer_size % HUGEPAGE_SIZE) != 0) {
         size_t hugepage_aligned_size = ROUND_UP(total_buffer_size, HUGEPAGE_SIZE);
@@ -1319,6 +1324,8 @@ xferBenchConfig::printConfig() {
                     std::to_string(reregister_mem));
         printOption("Prepared xfer (prep+make) (--prepared_xfer=[0,1])",
                     std::to_string(prepared_xfer));
+        printOption("Skip descriptor merge (--skip_desc_merge=[0,1])",
+                    std::to_string(skip_desc_merge));
         printOption("Pipeline depth (--pipeline_depth=N)", std::to_string(pipeline_depth));
         printOption("Use hugepages (--use_hugepages=[0,1])", std::to_string(use_hugepages));
 
