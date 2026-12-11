@@ -104,7 +104,8 @@ nixl_gpunetio_dev_prepare_gather_write(doca_gpu_dev_verbs_qp *qp,
                                        uint32_t item_size,
                                        uint64_t local_stride) {
     auto segment = [&](uint32_t seg) {
-        auto *bb = reinterpret_cast<uint8_t *>(doca_gpu_dev_verbs_get_wqe_ptr(qp, index + seg / 4U));
+        auto *bb =
+            reinterpret_cast<uint8_t *>(doca_gpu_dev_verbs_get_wqe_ptr(qp, index + seg / 4U));
         return reinterpret_cast<uint64_t *>(bb + (seg % 4U) * 16U);
     };
     doca_gpu_dev_verbs_wqe_ctrl_seg cseg{};

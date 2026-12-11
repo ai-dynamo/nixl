@@ -2177,14 +2177,14 @@ nixlDocaEngine::prepXferImpl(const nixl_xfer_op_t &operation,
         local_stride_bytes = size_t(plan.itemSize) * plan.localStride;
         remote_stride_bytes = size_t(plan.itemSize) * plan.remoteStride;
         if (plan.remoteStride == 1) {
-            // Contiguous remote rows: one WRITE gathers several. By default, enough to fill one
-            // packet, so each WQE carries one full packet instead of two rows.
-            const uint32_t wanted = stridedRowsPerWqe_ != 0 ?
-                stridedRowsPerWqe_ :
-                std::clamp<uint32_t>(
-                    DOCA_STRIDED_PACKET_BYTES / plan.itemSize, 2, DOCA_STRIDED_MAX_ROWS_PER_WQE);
+            // Contiguous remote rows: one WRITE gathers several, by default as many as a WQE
+            // holds. The NIC cuts each WRITE into MTU-size packets, so larger WRITEs keep packets
+            // full and take fewer WQEs and ACKs.
+            const uint32_t wanted =
+                stridedRowsPerWqe_ != 0 ? stridedRowsPerWqe_ : DOCA_STRIDED_MAX_ROWS_PER_WQE;
             strided_group = static_cast<uint32_t>(std::max<uint64_t>(
-                1, std::min<uint64_t>(wanted, DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE / plan.itemSize)));
+                1,
+                std::min<uint64_t>(wanted, DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE / plan.itemSize)));
         }
         const uint64_t per_run = (uint64_t(plan.rows) + strided_group - 1) / strided_group;
         if (per_run >= DOCA_XFER_REQ_SIZE) {

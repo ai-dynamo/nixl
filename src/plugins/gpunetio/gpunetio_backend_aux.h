@@ -207,8 +207,6 @@ constexpr uint32_t DOCA_STRIDED_WRITE_RUNS = 16;
 // A compact WRITE with contiguous remote rows gathers up to this many rows into one WQE: 14 data
 // segments plus the control and remote-address segments fill four 64-byte WQE basic blocks.
 constexpr uint32_t DOCA_STRIDED_MAX_ROWS_PER_WQE = 14;
-// Path MTU the QPs connect with; by default a gathered WQE fills one packet of this size.
-constexpr uint32_t DOCA_STRIDED_PACKET_BYTES = 4096;
 constexpr uint32_t DOCA_ENG_MAX_CONN = 20;
 constexpr uint32_t VERBS_TEST_HOP_LIMIT = 255;
 

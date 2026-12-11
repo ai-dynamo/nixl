@@ -50,6 +50,13 @@ Compact affine WRITE uses the opt-in request parameter
 Strides are in items. Each payload descriptor represents one affine run; the
 last descriptor is an ordinary ordering marker. Expanded spans must fit their
 registered MRs. See the manual [PD replay](../../../contrib/gpunetio_pd/README.md).
+
+`strided_rows_per_wqe` sets how many rows a compact WRITE gathers into one WQE
+when the remote rows are contiguous (`remote_stride` 1): `auto` (default) or an
+integer in [1, 14]. `auto` takes 14, the most one WQE holds, limited by the
+maximum transfer size. The NIC splits each WRITE into MTU-size packets. Set it
+at backend creation.
+
 `lag_tx_policy=spread` requires DOCA 3.6.1007 or newer, LAG and INIT2 affinity
 capabilities and at least two ports. It assigns peer base ports round-robin;
 data/notification QPs use that base and striped WRITE QPs rotate across ports.
