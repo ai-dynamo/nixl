@@ -1033,7 +1033,8 @@ TEST_P(TestTransfer, DrainAfterInvalidationWithNotification) {
         }));
         ASSERT_EQ(NIXL_SUCCESS, status);
         checkPayloads(dst, seed);
-        verifyNotifs(getAgent(1), getAgentName(0), 1, notif_msg, std::move(notif_map), &getAgent(0));
+        verifyNotifs(
+            getAgent(1), getAgentName(0), 1, notif_msg, std::move(notif_map), &getAgent(0));
 
         ASSERT_EQ(NIXL_SUCCESS, getAgent(0).releaseXferReq(req));
         ASSERT_EQ(NIXL_SUCCESS, getAgent(1).invalidateRemoteMD(getAgentName(0)));
