@@ -358,14 +358,18 @@ setTraceArgs(const nixl::trace::TraceIdentity &identity, nixl_opt_b_args_t &opt_
     }
 }
 
+// For local (loopback) transfers, only backends that support local operations
+// are eligible.
 [[nodiscard]] nixlBackendEngine *
 findBackend(const nixlDlistH &local_side,
             const nixlDlistH &remote_side,
-            const nixl_opt_args_t *extra_params) {
+            const nixl_opt_args_t *extra_params,
+            bool is_local) {
     if (extra_params && !extra_params->backends.empty()) {
         for (const auto &elm : extra_params->backends) {
             nixlBackendEngine *backend = elm->getEngine();
-            if (local_side.descs.contains(backend) && remote_side.descs.contains(backend)) {
+            if (local_side.descs.contains(backend) && remote_side.descs.contains(backend) &&
+                (!is_local || backend->supportsLocal())) {
                 return backend;
             }
         }
@@ -375,7 +379,8 @@ findBackend(const nixlDlistH &local_side,
 
     for (const auto &elm : local_side.descs) {
         if (remote_side.descs.contains(elm.first) &&
-            !elm.first->supportsCapability(nixl_backend_capability_t::TRANSFORM)) {
+            !elm.first->supportsCapability(nixl_backend_capability_t::TRANSFORM) &&
+            (!is_local || elm.first->supportsLocal())) {
             return elm.first;
         }
     }
@@ -950,8 +955,9 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
 
     req_hndl = nullptr;
 
-    if ((!local_side.remoteAgent.empty()) || remote_side.remoteAgent.empty()) {
-        NIXL_ERROR_FUNC << "invalid sides (local must be local, remote must be remote)";
+    if ((!local_side.remoteAgent.empty() && local_side.remoteAgent != data->name_) ||
+        remote_side.remoteAgent.empty()) {
+        NIXL_ERROR_FUNC << "invalid sides (local must be local or loopback, remote must be remote)";
         data->addErrorTelemetry(NIXL_ERR_INVALID_PARAM);
         return NIXL_ERR_INVALID_PARAM;
     }
@@ -963,7 +969,9 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
         return NIXL_ERR_INVALID_PARAM;
     }
 
-    backend = findBackend(local_side, remote_side, extra_params);
+    const bool is_local = (remote_side.remoteAgent == data->name_);
+
+    backend = findBackend(local_side, remote_side, extra_params, is_local);
     if (!backend) {
         NIXL_ERROR_FUNC << "could not find a common backend in the specified or "
                            "available list of backends for the prepped Dlists";
@@ -1021,6 +1029,29 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
                        total_bytes);
     if (ret != NIXL_SUCCESS) {
         return ret;
+    }
+
+    // When the local side was prepped with the agent's own name (loopback),
+    // its descriptors carry remote/public metadata (e.g. nixlUcxPublicMetadata).
+    // The initiator side needs local/private metadata (e.g. nixlUcxPrivateMetadata)
+    // which contains the local memory handle required for RDMA operations.
+    // Re-populate from localSection_ to get the correct metadata type.
+    if (local_side.remoteAgent == data->name_) {
+        nixl_xfer_dlist_t local_query(handle->initiatorDescs.getType());
+        for (int i = 0; i < handle->initiatorDescs.descCount(); ++i) {
+            const auto &d = handle->initiatorDescs[i];
+            local_query.addDesc(nixlBasicDesc(d.addr, d.len, d.devId));
+        }
+        nixl_meta_dlist_t correct_local(handle->initiatorDescs.getType());
+        ret = data->localSection_.populate(local_query, backend, correct_local);
+        if (ret != NIXL_SUCCESS) {
+            NIXL_ERROR_FUNC << "failed to re-populate local descriptors for loopback transfer";
+            data->addErrorTelemetry(ret);
+            return ret;
+        }
+        for (int i = 0; i < handle->initiatorDescs.descCount(); ++i) {
+            handle->initiatorDescs[i].metadataP = correct_local[i].metadataP;
+        }
     }
 
     NIXL_DEBUG << "makeXfer bytes: " << total_bytes
@@ -1082,12 +1113,28 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
         total_bytes += local_descs[i].len;
     }
 
+    const bool is_local = remote_agent.empty();
+
     NIXL_SHARED_LOCK_GUARD(data->lock);
-    const auto rem_sec_it = data->remoteSections_.find(remote_agent);
-    if (data->remoteSections_.end() == rem_sec_it) {
-        NIXL_ERROR_FUNC << "metadata for remote agent '" << remote_agent << "' not found";
-        data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
-        return NIXL_ERR_NOT_FOUND;
+
+    std::shared_ptr<nixlRemoteSection> remote_section;
+    if (!is_local) {
+        const auto rem_sec_it = data->remoteSections_.find(remote_agent);
+        if (data->remoteSections_.end() == rem_sec_it) {
+            NIXL_ERROR_FUNC << "metadata for remote agent '" << remote_agent << "' not found";
+            data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
+            return NIXL_ERR_NOT_FOUND;
+        }
+        remote_section = rem_sec_it->second;
+    } else {
+        // Local transfers use the self-target section (public/loaded metadata)
+        const auto self_it = data->remoteSections_.find(data->name_);
+        if (self_it == data->remoteSections_.end()) {
+            NIXL_ERROR_FUNC << "no local-capable backends registered for local transfer";
+            data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
+            return NIXL_ERR_NOT_FOUND;
+        }
+        remote_section = self_it->second;
     }
 
     // TODO: when central KV is supported, add a call to fetchRemoteMD
@@ -1101,7 +1148,7 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
                               local_descs.getType(),
                               remote_descs.getType(),
                               local_descs.descCount(),
-                              rem_sec_it->second);
+                              is_local ? std::shared_ptr<nixlRemoteSection>() : remote_section);
     NIXL_TRACE_REQUEST_SPAN(span,
                             handle->traceable(),
                             Record::CreateXferReq,
@@ -1111,7 +1158,8 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
     const nixl_status_t select_ret = data->selectBackendAndPopulateDescs(extra_params,
                                                                          local_descs,
                                                                          remote_descs,
-                                                                         *rem_sec_it->second,
+                                                                         *remote_section,
+                                                                         is_local,
                                                                          handle->engine,
                                                                          handle->initiatorDescs,
                                                                          handle->targetDescs);
@@ -1224,7 +1272,8 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
     std::shared_lock<nixlLock> read_lock(data->lock);
     // The request was created against a specific remote registration generation: refuse to
     // post if that generation was invalidated or replaced by a re-registration meanwhile.
-    if (!req_hndl->remoteSection || !req_hndl->remoteSection->isValid()) {
+    if (!req_hndl->remoteAgent.empty() &&
+        (!req_hndl->remoteSection || !req_hndl->remoteSection->isValid())) {
         NIXL_ERROR_FUNC << "remote agent '" << req_hndl->remoteAgent
                         << "' was invalidated or re-registered after transfer request creation; "
                            "not posting stale handle";
@@ -2050,6 +2099,7 @@ nixlAgentData::selectBackendAndPopulateDescs(const nixl_opt_args_t *extra_params
                                              const nixl_xfer_dlist_t &local_descs,
                                              const nixl_xfer_dlist_t &remote_descs,
                                              const nixlRemoteSection &remote_section,
+                                             bool is_local,
                                              nixlBackendEngine *&engine,
                                              nixl_meta_dlist_t &initiator_descs,
                                              nixl_meta_dlist_t &target_descs) const {
@@ -2071,6 +2121,10 @@ nixlAgentData::selectBackendAndPopulateDescs(const nixl_opt_args_t *extra_params
     while (backends != 0) {
         nixlBackendEngine *backend = backendIds_.popFirstFrom(backends);
         if (!requested && backend->supportsCapability(nixl_backend_capability_t::TRANSFORM)) {
+            continue;
+        }
+        // For local transfers, skip backends that don't support local operations
+        if (is_local && !backend->supportsLocal()) {
             continue;
         }
         // If populate fails, it clears the resp before return

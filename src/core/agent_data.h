@@ -111,6 +111,7 @@ class nixlAgentData final : public nixlMetadataContext {
                                       const nixl_xfer_dlist_t &local_descs,
                                       const nixl_xfer_dlist_t &remote_descs,
                                       const nixlRemoteSection &remote_section,
+                                      bool is_local,
                                       nixlBackendEngine *&engine,
                                       nixl_meta_dlist_t &initiator_descs,
                                       nixl_meta_dlist_t &target_descs) const;
