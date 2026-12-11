@@ -28,7 +28,7 @@
 // constexpr auto connection_delay = 500ms;
 constexpr std::chrono::microseconds connection_delay(500000);
 
-#define ALIGN_SIZE(size, align) size = ((size + (align)-1) / (align)) * (align);
+#define ALIGN_SIZE(size, align) size = ((size + (align) - 1) / (align)) * (align);
 
 void
 nixlDocaEngineCheckCudaError(cudaError_t result, const char *message) {
