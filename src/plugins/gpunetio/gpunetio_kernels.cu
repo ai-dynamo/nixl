@@ -55,17 +55,20 @@ nixl_gpunetio_dev_has_sq_credit(doca_gpu_dev_verbs_qp *qp,
     const uint64_t reserved =
         doca_gpu_dev_verbs_atomic_read<uint64_t, DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(
             &qp->sq_rsvd_index);
+    // Relaxed, like the CQ consumer index this replaces: the NIC finished reading the WQEs below
+    // sqDone before it wrote their CQE, and no WQE store is issued before this check passes.
     const uint64_t done = cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(progress->sqDone)
-                              .load(cuda::std::memory_order_acquire);
+                              .load(cuda::std::memory_order_relaxed);
     return reserved + count <= done + __ldg(&qp->sq_wqe_num);
 }
 
 // A CQE for the WQE ending just before SQ index `end` arrived: RC completes an SQ in order, so
-// every WQE before `end` has completed and its BBs may be reused.
+// every WQE before `end` has completed and its BBs may be reused. Lanes of one owner can complete
+// a QP's slots in any order, hence the max.
 __device__ inline void
 nixl_gpunetio_dev_sq_done(docaQpProgress *progress, uint64_t end) {
     cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(progress->sqDone)
-        .fetch_max(end, cuda::std::memory_order_release);
+        .fetch_max(end, cuda::std::memory_order_relaxed);
 }
 
 __device__ inline uint8_t
@@ -190,9 +193,8 @@ nixl_gpunetio_dev_reserve_sq(doca_gpu_dev_verbs_qp *qp,
             doca_gpu_dev_verbs_reserve_wq_slots<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
                                                 DOCA_GPUNETIO_VERBS_QP_SQ>(
                 qp, count, DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_SKIP_AVAILABILITY_CHECK);
-        cuda::atomic_ref<uint64_t, cuda::thread_scope_device> cqe_reserved(progress->cqeReserved);
-        *base_cqe = cqe_reserved.load(cuda::std::memory_order_relaxed);
-        cqe_reserved.store(*base_cqe + cqes, cuda::std::memory_order_relaxed);
+        *base_cqe = cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(progress->cqeReserved)
+                        .fetch_add(cqes, cuda::std::memory_order_relaxed);
         doca_gpu_dev_verbs_unlock<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(
             &progress->data_producer_lock);
         return true;
@@ -214,14 +216,11 @@ hasOrderedNotification(const docaSlotDesc &request) {
     return request.orderedNotif && request.has_notif_msg_idx != DOCA_NOTIF_NULL;
 }
 
-// Records where the slot's data ends: its only CQE is number `cqe`, and SQ index `end` follows it.
-// Then prepares the ordered notification SEND at `end`, numbered `cqe + 1`. Returns the SQ index
-// of the last WQE to submit.
+// Prepares the ordered notification SEND at SQ index `end`, right after the slot's data, when the
+// slot has one. Returns the SQ index of the last WQE to submit.
 __device__ inline uint64_t
-prepareOrderedNotification(docaSlotDesc &request, uint64_t end, uint64_t cqe) {
-    request.dataCqe = cqe;
-    request.dataEnd = end;
-    if (!hasOrderedNotification(request)) {
+prepareOrderedNotification(docaSlotDesc &request, uint64_t end, bool ordered) {
+    if (!ordered) {
         return end - 1;
     }
     doca_gpu_dev_verbs_wqe_prepare_send(
@@ -235,10 +234,21 @@ prepareOrderedNotification(docaSlotDesc &request, uint64_t end, uint64_t cqe) {
         request.lbuf_notif,
         request.lkey_notif,
         request.msg_sz);
-    request.notifCqe = cqe + 1;
-    request.notifEnd = end + 1;
-    request.dataFailed = false;
     return end;
+}
+
+// Records where the slot completes: its data CQE is number `cqe`, after which the SQ is free up to
+// `end`; an ordered notification SEND follows as CQE `cqe + 1`, freeing `end + 1`. Called after the
+// doorbell, which then does not wait for these stores: the ring may sit in host memory.
+__device__ inline void
+recordCompletions(docaSlotDesc &request, uint64_t end, uint64_t cqe, bool ordered) {
+    request.dataCqe = cqe;
+    request.dataEnd = end;
+    if (ordered) {
+        request.notifCqe = cqe + 1;
+        request.notifEnd = end + 1;
+        request.dataFailed = false;
+    }
 }
 
 __global__ void
@@ -263,9 +273,10 @@ kernel_read(doca_gpu_dev_verbs_qp *qp,
 
     tot_wqe = xferReqRing[pos].num;
     const bool need_mcst = qp->need_mcst;
+    bool ordered = false;
 
     if (threadIdx.x == 0) {
-        const uint32_t ordered = hasOrderedNotification(xferReqRing[pos]);
+        ordered = hasOrderedNotification(xferReqRing[pos]);
         const uint32_t count = tot_wqe + (need_mcst ? 1 : 0) + ordered;
         reserved = nixl_gpunetio_dev_reserve_sq(qp,
                                                 xferReqRing[pos].qp_progress,
@@ -320,9 +331,10 @@ kernel_read(doca_gpu_dev_verbs_qp *qp,
         doca_gpu_dev_verbs_cq *const cq = doca_gpu_dev_verbs_qp_get_cq_sq(qp);
         const uint64_t completion_cqe = base_cqe;
         const uint64_t last_posted =
-            prepareOrderedNotification(xferReqRing[pos], last_wqe_idx + 1, base_cqe);
+            prepareOrderedNotification(xferReqRing[pos], last_wqe_idx + 1, ordered);
         doca_gpu_dev_verbs_mark_wqes_ready(qp, base_wqe_idx, last_posted);
         doca_gpu_dev_verbs_submit(qp, last_posted + 1);
+        recordCompletions(xferReqRing[pos], last_wqe_idx + 1, base_cqe, ordered);
         nixl_gpunetio_dev_publish_data(gpu_state, pos, xferReqRing[pos].qp_progress->owner);
         if (wait_for_completion) {
             // The progress kernel polls this CQE and advances cqe_ci past it.
@@ -372,8 +384,10 @@ kernel_write_strided(docaSlotDesc *requests,
     const uint32_t total = payload_wqes + (launch.tailSize != 0);
     const uint32_t data_bbs = payload_bbs + (launch.tailSize != 0);
 
+    bool ordered = false;
+
     if (threadIdx.x == 0) {
-        const uint32_t ordered = hasOrderedNotification(requests[pos]);
+        ordered = hasOrderedNotification(requests[pos]);
         reserved = nixl_gpunetio_dev_reserve_sq(requests[pos].qp_data,
                                                 requests[pos].qp_progress,
                                                 data_bbs + ordered,
@@ -431,9 +445,10 @@ kernel_write_strided(docaSlotDesc *requests,
 
     if (threadIdx.x == 0) {
         const uint64_t last_posted =
-            prepareOrderedNotification(requests[pos], base_wqe_idx + data_bbs, base_cqe);
+            prepareOrderedNotification(requests[pos], base_wqe_idx + data_bbs, ordered);
         doca_gpu_dev_verbs_mark_wqes_ready(requests[pos].qp_data, base_wqe_idx, last_posted);
         doca_gpu_dev_verbs_submit(requests[pos].qp_data, last_posted + 1);
+        recordCompletions(requests[pos], base_wqe_idx + data_bbs, base_cqe, ordered);
         nixl_gpunetio_dev_publish_data(gpu_state, pos, requests[pos].qp_progress->owner);
     }
 }
@@ -457,9 +472,10 @@ nixl_gpunetio_dev_write_chunk(doca_gpu_dev_verbs_qp *qp,
     }
 
     tot_wqe = xferReqRing[pos].num;
+    bool ordered = false;
 
     if (threadIdx.x == 0) {
-        const uint32_t ordered = hasOrderedNotification(xferReqRing[pos]);
+        ordered = hasOrderedNotification(xferReqRing[pos]);
         abort_write = !nixl_gpunetio_dev_reserve_sq(qp,
                                                     xferReqRing[pos].qp_progress,
                                                     tot_wqe + ordered,
@@ -525,9 +541,10 @@ nixl_gpunetio_dev_write_chunk(doca_gpu_dev_verbs_qp *qp,
 
     if (threadIdx.x == 0) {
         const uint64_t last_posted =
-            prepareOrderedNotification(xferReqRing[pos], base_wqe_idx + tot_wqe, base_cqe);
+            prepareOrderedNotification(xferReqRing[pos], base_wqe_idx + tot_wqe, ordered);
         doca_gpu_dev_verbs_mark_wqes_ready(qp, base_wqe_idx, last_posted);
         doca_gpu_dev_verbs_submit(qp, last_posted + 1);
+        recordCompletions(xferReqRing[pos], base_wqe_idx + tot_wqe, base_cqe, ordered);
         nixl_gpunetio_dev_publish_data(gpu_state, pos, xferReqRing[pos].qp_progress->owner);
     }
 
@@ -625,26 +642,28 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                       cuda::atomic_ref<uint32_t, cuda::thread_scope_device>(gpu_state->inflight)
                           .load(cuda::std::memory_order_acquire)) &
                  request->wait_completion_mask) == 0U) {
+                // Read the completion fields before polling, together: the ring may sit in host
+                // memory, and the CPU may reuse the slot once it is finished. SQ credit is
+                // released after the finish, off the completion's latency.
+                const uint64_t data_cqe = request->dataCqe;
+                const uint64_t data_end = request->dataEnd;
+                docaQpProgress *const qp_progress = request->qp_progress;
+                const bool ordered = hasOrderedNotification(*request);
                 const int poll_status =
                     nixl_gpunetio_dev_poll_one_cq_at<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
                                                      DOCA_GPUNETIO_VERBS_QP_SQ>(
-                        doca_gpu_dev_verbs_qp_get_cq_sq(request->qp_data), request->dataCqe);
-                if (poll_status == 0) {
-                    nixl_gpunetio_dev_sq_done(request->qp_progress, request->dataEnd);
-                }
-                if (hasOrderedNotification(*request)) {
+                        doca_gpu_dev_verbs_qp_get_cq_sq(request->qp_data), data_cqe);
+                if (ordered) {
                     if (poll_status != 0 && poll_status != EBUSY) {
                         request->dataFailed = true;
                         nixl_gpunetio_dev_mark_failed(gpu_state, host_state);
                     }
                     if (poll_status != EBUSY) {
+                        const uint64_t notif_end = request->notifEnd;
                         const int send_status = nixl_gpunetio_dev_poll_one_cq_at<
                             DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
                             DOCA_GPUNETIO_VERBS_QP_SQ>(
                             doca_gpu_dev_verbs_qp_get_cq_sq(request->qp_notif), request->notifCqe);
-                        if (send_status == 0) {
-                            nixl_gpunetio_dev_sq_done(request->qp_progress, request->notifEnd);
-                        }
                         if (send_status != EBUSY) {
                             if (request->dataFailed || send_status != 0) {
                                 nixl_gpunetio_dev_fail_request(
@@ -655,6 +674,9 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                                                                  pos,
                                                                  DOCA_XFER_STATE_COMPLETE,
                                                                  blockIdx.x);
+                            }
+                            if (send_status == 0) {
+                                nixl_gpunetio_dev_sq_done(qp_progress, notif_end);
                             }
                         }
                     }
@@ -669,6 +691,7 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                         nixl_gpunetio_dev_finish_request(
                             gpu_state, host_state, pos, DOCA_XFER_STATE_COMPLETE, blockIdx.x);
                     }
+                    nixl_gpunetio_dev_sq_done(qp_progress, data_end);
                 } else if (poll_status != EBUSY) {
                     nixl_gpunetio_dev_fail_request(gpu_state, host_state, pos, blockIdx.x);
                 }
