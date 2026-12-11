@@ -112,30 +112,33 @@ doca_verbs_context *
 open_ib_device(char *name) {
     int nb_ibdevs = 0;
     struct ibv_device **ibdev_list = ibv_get_device_list(&nb_ibdevs);
-    doca_verbs_context *context;
+    doca_verbs_context *context = NULL;
 
     if ((ibdev_list == NULL) || (nb_ibdevs == 0)) {
         NIXL_ERROR << "Failed to get RDMA devices list, ibdev_list null";
+        if (ibdev_list != NULL) {
+            ibv_free_device_list(ibdev_list);
+        }
         return NULL;
     }
 
+    // A device of the list is valid only until the list is freed, unless it was opened.
     for (int i = 0; i < nb_ibdevs; i++) {
         if (strcmp(ibv_get_device_name(ibdev_list[i]), name) == 0) {
-            struct ibv_device *dev_handle = ibdev_list[i];
-            ibv_free_device_list(ibdev_list);
-
-            if (doca_verbs_bridge_verbs_context_create(
-                    dev_handle, DOCA_VERBS_CONTEXT_CREATE_FLAGS_NONE, &context) != DOCA_SUCCESS) {
-                return NULL;
+            const doca_error_t status = doca_verbs_bridge_verbs_context_create(
+                ibdev_list[i], DOCA_VERBS_CONTEXT_CREATE_FLAGS_NONE, &context);
+            if (status != DOCA_SUCCESS) {
+                NIXL_ERROR << "Failed to open RDMA device " << name << ": "
+                           << doca_error_get_descr(status);
+                context = NULL;
             }
-
-            return context;
+            break;
         }
     }
 
     ibv_free_device_list(ibdev_list);
 
-    return NULL;
+    return context;
 }
 
 #define RC_QP_RST2INIT_REQ_ATTR_MASK                                         \
@@ -163,26 +166,26 @@ create_verbs_ah_attr(doca_verbs_context *verbs_context,
 
     status = doca_verbs_ah_attr_create(verbs_context, &new_ah_attr);
     if (status != DOCA_SUCCESS) {
-        NIXL_ERROR << "Failed to create doca verbs ah attributes: %s", doca_error_get_descr(status);
+        NIXL_ERROR << "Failed to create doca verbs ah attributes: " << doca_error_get_descr(status);
         return status;
     }
 
     status = doca_verbs_ah_attr_set_addr_type(new_ah_attr, addr_type);
     if (status != DOCA_SUCCESS) {
-        NIXL_ERROR << "Failed to set address type: %s", doca_error_get_descr(status);
+        NIXL_ERROR << "Failed to set address type: " << doca_error_get_descr(status);
         goto destroy_verbs_ah;
     }
 
     status = doca_verbs_ah_attr_set_sgid_index(new_ah_attr, gid_index);
     if (status != DOCA_SUCCESS) {
-        NIXL_ERROR << "Failed to set sgid index: %s", doca_error_get_descr(status);
+        NIXL_ERROR << "Failed to set sgid index: " << doca_error_get_descr(status);
         goto destroy_verbs_ah;
     }
 
     if (addr_type == DOCA_VERBS_ADDR_TYPE_IPv4 || addr_type == DOCA_VERBS_ADDR_TYPE_IPv6) {
         status = doca_verbs_ah_attr_set_hop_limit(new_ah_attr, VERBS_TEST_HOP_LIMIT);
         if (status != DOCA_SUCCESS) {
-            NIXL_ERROR << "Failed to set hop limit: %s", doca_error_get_descr(status);
+            NIXL_ERROR << "Failed to set hop limit: " << doca_error_get_descr(status);
             goto destroy_verbs_ah;
         }
     }
@@ -194,7 +197,7 @@ create_verbs_ah_attr(doca_verbs_context *verbs_context,
 destroy_verbs_ah:
     tmp_status = doca_verbs_ah_attr_destroy(new_ah_attr);
     if (tmp_status != DOCA_SUCCESS) {
-        NIXL_ERROR << "Failed to destroy doca verbs AH: %s", doca_error_get_descr(tmp_status);
+        NIXL_ERROR << "Failed to destroy doca verbs AH: " << doca_error_get_descr(tmp_status);
     }
 
     return status;
@@ -383,8 +386,8 @@ connect_verbs_qp(nixlDocaEngine *eng,
 
     status = doca_verbs_qp_attr_destroy(verbs_qp_attr);
     if (status != DOCA_SUCCESS) {
-        NIXL_ERROR << "Failed to destroy DOCA verbs QP attributes: %s",
-            doca_error_get_descr(status);
+        NIXL_ERROR << "Failed to destroy DOCA verbs QP attributes: "
+                   << doca_error_get_descr(status);
         return status;
     }
 
@@ -395,8 +398,8 @@ connect_verbs_qp(nixlDocaEngine *eng,
 destroy_verbs_qp_attr:
     tmp_status = doca_verbs_qp_attr_destroy(verbs_qp_attr);
     if (tmp_status != DOCA_SUCCESS) {
-        NIXL_ERROR << "Failed to destroy DOCA verbs QP attributes: %s",
-            doca_error_get_descr(tmp_status);
+        NIXL_ERROR << "Failed to destroy DOCA verbs QP attributes: "
+                   << doca_error_get_descr(tmp_status);
     }
 
     return status;
@@ -414,7 +417,7 @@ threadProgressFunc(void *arg) {
     while (ACCESS_ONCE(*eng->pthrStop) == 0) {
         /* Accept an incoming connection: */
         client_size = sizeof(client_addr);
-        NIXL_ERROR << "Waiting on socket server ";
+        NIXL_DEBUG << "Waiting on socket server";
         oob_sock_client =
             accept(eng->oob_sock_server, (struct sockaddr *)&client_addr, &client_size);
         if (oob_sock_client < 0) {
