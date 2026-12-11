@@ -303,6 +303,9 @@ struct docaGpuState {
     // Host requests EXIT at teardown; either side can latch ABORT on failure.
     uint32_t control;
     uint32_t inflight;
+    // Posting publishes a slot only to its assigned owner; retirement clears it before host DONE.
+    uint32_t ownerActive[4];
+    uint32_t ownerCount; // Immutable after host initialization; one keeps the main fast path.
     // Only the host writes it: nonzero makes the progress kernel return between iterations, and a
     // relaunch resumes from the state kept in GPU memory.
     uint32_t pause;

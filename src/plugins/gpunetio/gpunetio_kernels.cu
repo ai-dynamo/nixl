@@ -68,8 +68,13 @@ __device__ void
 nixl_gpunetio_dev_finish_request(docaGpuState *gpu_state,
                                  docaHostState *host_state,
                                  uint32_t pos,
-                                 uint32_t terminal) {
+                                 uint32_t terminal,
+                                 uint32_t owner) {
     auto *completion = &host_state->slot[pos];
+    if (gpu_state->ownerCount > 1) {
+        cuda::atomic_ref<uint32_t, cuda::thread_scope_device>(gpu_state->ownerActive[owner])
+            .fetch_and(~(1U << pos), cuda::std::memory_order_release);
+    }
     cuda::atomic_ref<uint32_t, cuda::thread_scope_device>(gpu_state->inflight)
         .fetch_and(~(1U << pos), cuda::std::memory_order_release);
     // Last publication: CPU may rearm/release the slot immediately afterwards.
@@ -77,9 +82,12 @@ nixl_gpunetio_dev_finish_request(docaGpuState *gpu_state,
 }
 
 __device__ void
-nixl_gpunetio_dev_fail_request(docaGpuState *gpu_state, docaHostState *host_state, uint32_t pos) {
+nixl_gpunetio_dev_fail_request(docaGpuState *gpu_state,
+                               docaHostState *host_state,
+                               uint32_t pos,
+                               uint32_t owner) {
     nixl_gpunetio_dev_mark_failed(gpu_state, host_state);
-    nixl_gpunetio_dev_finish_request(gpu_state, host_state, pos, DOCA_XFER_STATE_ERROR);
+    nixl_gpunetio_dev_finish_request(gpu_state, host_state, pos, DOCA_XFER_STATE_ERROR, owner);
 }
 
 __device__ bool
@@ -113,9 +121,13 @@ nixl_gpunetio_dev_reserve_sq(doca_gpu_dev_verbs_qp *qp,
 }
 
 __device__ void
-nixl_gpunetio_dev_publish_data(docaGpuState *gpu_state, uint32_t pos) {
+nixl_gpunetio_dev_publish_data(docaGpuState *gpu_state, uint32_t pos, uint32_t owner) {
     cuda::atomic_ref<uint32_t, cuda::thread_scope_device>(gpu_state->inflight)
         .fetch_or(1U << pos, cuda::std::memory_order_release);
+    if (gpu_state->ownerCount > 1) {
+        cuda::atomic_ref<uint32_t, cuda::thread_scope_device>(gpu_state->ownerActive[owner])
+            .fetch_or(1U << pos, cuda::std::memory_order_release);
+    }
 }
 
 __device__ inline bool
@@ -173,7 +185,8 @@ kernel_read(doca_gpu_dev_verbs_qp *qp,
         reserved = nixl_gpunetio_dev_reserve_sq(
             qp, xferReqRing[pos].qp_progress, count, gpu_state, &base_wqe_idx);
         if (reserved == 0U) {
-            nixl_gpunetio_dev_fail_request(gpu_state, host_state, pos);
+            nixl_gpunetio_dev_fail_request(
+                gpu_state, host_state, pos, xferReqRing[pos].qp_progress->owner);
         }
     }
     __syncthreads();
@@ -217,7 +230,7 @@ kernel_read(doca_gpu_dev_verbs_qp *qp,
         doca_gpu_dev_verbs_mark_wqes_ready(qp, base_wqe_idx, last_posted);
         doca_gpu_dev_verbs_submit(qp, last_posted + 1);
         xferReqRing[pos].last_wqe = last_wqe_idx;
-        nixl_gpunetio_dev_publish_data(gpu_state, pos);
+        nixl_gpunetio_dev_publish_data(gpu_state, pos, xferReqRing[pos].qp_progress->owner);
         if (wait_for_completion) {
             while (nixl_gpunetio_dev_load_host_state(gpu_state->control) == 0U &&
                    doca_gpu_dev_verbs_atomic_read<uint64_t,
@@ -264,7 +277,8 @@ kernel_write_strided(docaSlotDesc *requests,
                                                 gpu_state,
                                                 &base_wqe_idx);
         if (reserved == 0U) {
-            nixl_gpunetio_dev_fail_request(gpu_state, host_state, pos);
+            nixl_gpunetio_dev_fail_request(
+                gpu_state, host_state, pos, requests[pos].qp_progress->owner);
         }
     }
     __syncthreads();
@@ -332,7 +346,7 @@ kernel_write_strided(docaSlotDesc *requests,
         doca_gpu_dev_verbs_mark_wqes_ready(requests[pos].qp_data, base_wqe_idx, last_posted);
         doca_gpu_dev_verbs_submit(requests[pos].qp_data, last_posted + 1);
         requests[pos].last_wqe = last_wqe_idx;
-        nixl_gpunetio_dev_publish_data(gpu_state, pos);
+        nixl_gpunetio_dev_publish_data(gpu_state, pos, requests[pos].qp_progress->owner);
     }
 }
 
@@ -364,7 +378,8 @@ nixl_gpunetio_dev_write_chunk(doca_gpu_dev_verbs_qp *qp,
                                           gpu_state,
                                           &base_wqe_idx);
         if (abort_write) {
-            nixl_gpunetio_dev_fail_request(gpu_state, host_state, pos);
+            nixl_gpunetio_dev_fail_request(
+                gpu_state, host_state, pos, xferReqRing[pos].qp_progress->owner);
         }
     }
     __syncthreads();
@@ -421,7 +436,7 @@ nixl_gpunetio_dev_write_chunk(doca_gpu_dev_verbs_qp *qp,
         doca_gpu_dev_verbs_mark_wqes_ready(qp, base_wqe_idx, last_posted);
         doca_gpu_dev_verbs_submit(qp, last_posted + 1);
         xferReqRing[pos].last_wqe = last_wqe_idx;
-        nixl_gpunetio_dev_publish_data(gpu_state, pos);
+        nixl_gpunetio_dev_publish_data(gpu_state, pos, xferReqRing[pos].qp_progress->owner);
     }
 
 #if ENABLE_DEBUG == 1
@@ -504,14 +519,18 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
         const uint32_t pos = threadIdx.x;
         while (__all_sync(0xffffffffU, nixl_gpunetio_dev_keep_progressing(gpu_state))) {
             // Every polling lane acquires the descriptor's publication, including last_wqe.
+            // A nonowner never sees this slot's old publication across CPU reuse.
+            auto &owner_mask =
+                progress_owners == 1 ? gpu_state->inflight : gpu_state->ownerActive[blockIdx.x];
             const uint32_t active =
-                cuda::atomic_ref<uint32_t, cuda::thread_scope_device>(gpu_state->inflight)
+                cuda::atomic_ref<uint32_t, cuda::thread_scope_device>(owner_mask)
                     .load(cuda::std::memory_order_acquire);
             docaSlotDesc *request = &xfer_req_ring[pos];
             bool send_notification = false;
             if ((active & (1U << pos)) != 0U &&
-                (progress_owners == 1 || request->qp_progress->owner == blockIdx.x) &&
-                (active & request->wait_completion_mask) == 0U) {
+                (cuda::atomic_ref<uint32_t, cuda::thread_scope_device>(gpu_state->inflight)
+                     .load(cuda::std::memory_order_acquire) &
+                 request->wait_completion_mask) == 0U) {
                 const int poll_status =
                     nixl_gpunetio_dev_poll_one_cq_at<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
                                                      DOCA_GPUNETIO_VERBS_QP_SQ>(
@@ -528,26 +547,30 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                             doca_gpu_dev_verbs_qp_get_cq_sq(request->qp_notif), request->notifWqe);
                         if (send_status != EBUSY) {
                             if (request->dataFailed || send_status != 0) {
-                                nixl_gpunetio_dev_fail_request(gpu_state, host_state, pos);
+                                nixl_gpunetio_dev_fail_request(
+                                    gpu_state, host_state, pos, blockIdx.x);
                             } else {
-                                nixl_gpunetio_dev_finish_request(
-                                    gpu_state, host_state, pos, DOCA_XFER_STATE_COMPLETE);
+                                nixl_gpunetio_dev_finish_request(gpu_state,
+                                                                 host_state,
+                                                                 pos,
+                                                                 DOCA_XFER_STATE_COMPLETE,
+                                                                 blockIdx.x);
                             }
                         }
                     }
                 } else if (poll_status == 0) {
                     if (request->wait_completion_mask != 0U &&
                         nixl_gpunetio_dev_load_host_state(gpu_state->control) != 0U) {
-                        nixl_gpunetio_dev_fail_request(gpu_state, host_state, pos);
+                        nixl_gpunetio_dev_fail_request(gpu_state, host_state, pos, blockIdx.x);
                     } else if (DOCA_GPUNETIO_VOLATILE(request->has_notif_msg_idx) !=
                                DOCA_NOTIF_NULL) {
                         send_notification = true;
                     } else {
                         nixl_gpunetio_dev_finish_request(
-                            gpu_state, host_state, pos, DOCA_XFER_STATE_COMPLETE);
+                            gpu_state, host_state, pos, DOCA_XFER_STATE_COMPLETE, blockIdx.x);
                     }
                 } else if (poll_status != EBUSY) {
-                    nixl_gpunetio_dev_fail_request(gpu_state, host_state, pos);
+                    nixl_gpunetio_dev_fail_request(gpu_state, host_state, pos, blockIdx.x);
                 }
             }
 
@@ -576,13 +599,13 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                     } while (notif_status == EBUSY &&
                              nixl_gpunetio_dev_load_host_state(gpu_state->control) == 0U);
                     if (notif_status != 0) {
-                        nixl_gpunetio_dev_fail_request(gpu_state, host_state, pos);
+                        nixl_gpunetio_dev_fail_request(gpu_state, host_state, pos, blockIdx.x);
                         printf("kernel_progress: notification CQ error %d wqe %ld\n",
                                notif_status,
                                out_ticket);
                     } else {
                         nixl_gpunetio_dev_finish_request(
-                            gpu_state, host_state, pos, DOCA_XFER_STATE_COMPLETE);
+                            gpu_state, host_state, pos, DOCA_XFER_STATE_COMPLETE, blockIdx.x);
                     }
 #if ENABLE_DEBUG == 1
                     printf("Notif correctly sent %ld\n", out_ticket);

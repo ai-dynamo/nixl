@@ -675,6 +675,7 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
     }
 
     memset(gpu_state_cpu, 0, sizeof(struct docaGpuState));
+    gpu_state_cpu->ownerCount = progressOwnerCount_;
     result = doca_gpu_mem_alloc(gdevs[0].second,
                                 sizeof(docaHostState),
                                 4096,
