@@ -164,7 +164,7 @@ if _cuobj_probe.returncode() == 0
         endif
     endforeach
 endif
-foreach _fallback : ['cuobjclient-13.4', 'cuobjclient-13.3', 'cuobjclient-13.2', 'cuobjclient-13.1']
+foreach _fallback : ['cuobjclient-13.5', 'cuobjclient-13.4', 'cuobjclient-13.3', 'cuobjclient-13.2', 'cuobjclient-13.1']
     if _fallback not in _cuobj_modules
         _cuobj_modules += _fallback
     endif
