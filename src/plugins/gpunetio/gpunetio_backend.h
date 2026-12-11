@@ -175,6 +175,8 @@ private:
     bool orderedNotifications_ = false;
     // Rows a compact WRITE gathers into one WQE when the remote rows are contiguous; 0 is auto.
     uint32_t stridedRowsPerWqe_ = 0;
+    // Device code signals one CQE per slot; else every WQE, and compact WRITEs keep to one BB.
+    bool sparseCqes_ = false;
     uint8_t lagPortCount_ = 0;
     bool writeStripeBytes_ = false;
     size_t writeStripeMinBytes_ = 4 * 1024 * 1024;

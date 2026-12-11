@@ -45,9 +45,22 @@ nixl_gpunetio_dev_keep_progressing(docaGpuState *gpu_state) {
         nixl_gpunetio_dev_load_host_state(gpu_state->pause) == 0U;
 }
 
-// SQ indexes count 64-byte WQE basic blocks (BBs), and a gathered WRITE takes several. Only the
-// last WQE of a slot produces a CQE, so the CQ consumer index cannot tell how much of the SQ is
-// free: the completion path records that in progress->sqDone instead.
+// One CQE per slot ("sparse CQEs") needs device code built for SM90 or newer: built for an older
+// architecture, DOCA's CQ poll also requires a CQE's WQE counter to equal the polled index. There,
+// every WQE asks for a CQE and takes one BB, so CQE numbers are SQ indexes. kernel_progress's
+// warmup tells the host which applies; without sparse CQEs it keeps compact WRITEs to one BB.
+__device__ constexpr bool
+nixl_gpunetio_dev_sparse_cqes() {
+#if __CUDA_ARCH__ >= 900
+    return true;
+#else
+    return false;
+#endif
+}
+
+// SQ indexes count 64-byte WQE basic blocks (BBs), and a gathered WRITE takes several. With sparse
+// CQEs only the last WQE of a slot produces a CQE, so the CQ consumer index cannot tell how much of
+// the SQ is free: the completion path records that in progress->sqDone instead.
 __device__ bool
 nixl_gpunetio_dev_has_sq_credit(doca_gpu_dev_verbs_qp *qp,
                                 docaQpProgress *progress,
@@ -71,9 +84,12 @@ nixl_gpunetio_dev_sq_done(docaQpProgress *progress, uint64_t end) {
         .fetch_max(end, cuda::std::memory_order_relaxed);
 }
 
+// Control flags of a data WQE: with sparse CQEs only the slot's last data WQE asks for a CQE.
 __device__ inline uint8_t
-nixl_gpunetio_dev_signal(bool signaled) {
-    return signaled ? static_cast<uint8_t>(DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE) : 0U;
+nixl_gpunetio_dev_data_signal(bool last) {
+    return last || !nixl_gpunetio_dev_sparse_cqes() ?
+        static_cast<uint8_t>(DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE) :
+        0U;
 }
 
 __device__ inline uint32_t
@@ -165,8 +181,8 @@ nixl_gpunetio_dev_fail_request(docaGpuState *gpu_state,
     nixl_gpunetio_dev_finish_request(gpu_state, host_state, pos, DOCA_XFER_STATE_ERROR, owner);
 }
 
-// Reserves `count` SQ BBs and `cqes` CQE numbers, in the order the SQ will execute and complete
-// them. Every QP with a docaQpProgress posts only through here.
+// Reserves `count` SQ BBs and, with sparse CQEs, `cqes` CQE numbers, in the order the SQ will
+// execute and complete them. Every QP with a docaQpProgress posts only through here.
 __device__ bool
 nixl_gpunetio_dev_reserve_sq(doca_gpu_dev_verbs_qp *qp,
                              docaQpProgress *progress,
@@ -193,8 +209,11 @@ nixl_gpunetio_dev_reserve_sq(doca_gpu_dev_verbs_qp *qp,
             doca_gpu_dev_verbs_reserve_wq_slots<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
                                                 DOCA_GPUNETIO_VERBS_QP_SQ>(
                 qp, count, DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_SKIP_AVAILABILITY_CHECK);
-        *base_cqe = cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(progress->cqeReserved)
-                        .fetch_add(cqes, cuda::std::memory_order_relaxed);
+        // Without sparse CQEs every WQE has a CQE, so CQE numbers are SQ indexes.
+        *base_cqe = nixl_gpunetio_dev_sparse_cqes() ?
+            cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(progress->cqeReserved)
+                .fetch_add(cqes, cuda::std::memory_order_relaxed) :
+            *base_wqe_idx;
         doca_gpu_dev_verbs_unlock<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(
             &progress->data_producer_lock);
         return true;
@@ -237,11 +256,14 @@ prepareOrderedNotification(docaSlotDesc &request, uint64_t end, bool ordered) {
     return end;
 }
 
-// Records where the slot completes: its data CQE is number `cqe`, after which the SQ is free up to
-// `end`; an ordered notification SEND follows as CQE `cqe + 1`, freeing `end + 1`. Called after the
-// doorbell, which then does not wait for these stores: the ring may sit in host memory.
-__device__ inline void
-recordCompletions(docaSlotDesc &request, uint64_t end, uint64_t cqe, bool ordered) {
+// Records where the slot completes and returns the number of its data CQE: with sparse CQEs the
+// first one it reserved (`base_cqe`), else the CQE of its last data WQE, at SQ index end - 1. The SQ
+// is then free up to `end`; an ordered notification SEND follows as the next CQE, freeing
+// `end + 1`. Called after the doorbell, which then does not wait for these stores: the ring may sit
+// in host memory.
+__device__ inline uint64_t
+recordCompletions(docaSlotDesc &request, uint64_t end, uint64_t base_cqe, bool ordered) {
+    const uint64_t cqe = nixl_gpunetio_dev_sparse_cqes() ? base_cqe : end - 1;
     request.dataCqe = cqe;
     request.dataEnd = end;
     if (ordered) {
@@ -249,6 +271,7 @@ recordCompletions(docaSlotDesc &request, uint64_t end, uint64_t cqe, bool ordere
         request.notifEnd = end + 1;
         request.dataFailed = false;
     }
+    return cqe;
 }
 
 __global__ void
@@ -299,13 +322,12 @@ kernel_read(doca_gpu_dev_verbs_qp *qp,
         wqe_idx = base_wqe_idx + idx;
         wqe_ptr = doca_gpu_dev_verbs_get_wqe_ptr(qp, wqe_idx);
 
-        // Only the slot's last data WQE asks for a CQE.
         doca_gpu_dev_verbs_wqe_prepare_read(
             qp,
             wqe_ptr,
             wqe_idx,
             static_cast<doca_gpu_dev_verbs_wqe_ctrl_flags>(
-                nixl_gpunetio_dev_signal(!need_mcst && idx == tot_wqe - 1)),
+                nixl_gpunetio_dev_data_signal(!need_mcst && idx == tot_wqe - 1)),
             (uint64_t)(xferReqRing[pos].rbuf[idx]),
             xferReqRing[pos].rkey[idx],
             (uint64_t)(xferReqRing[pos].lbuf[idx]),
@@ -329,12 +351,12 @@ kernel_read(doca_gpu_dev_verbs_qp *qp,
                                                 1);
         }
         doca_gpu_dev_verbs_cq *const cq = doca_gpu_dev_verbs_qp_get_cq_sq(qp);
-        const uint64_t completion_cqe = base_cqe;
         const uint64_t last_posted =
             prepareOrderedNotification(xferReqRing[pos], last_wqe_idx + 1, ordered);
         doca_gpu_dev_verbs_mark_wqes_ready(qp, base_wqe_idx, last_posted);
         doca_gpu_dev_verbs_submit(qp, last_posted + 1);
-        recordCompletions(xferReqRing[pos], last_wqe_idx + 1, base_cqe, ordered);
+        const uint64_t completion_cqe =
+            recordCompletions(xferReqRing[pos], last_wqe_idx + 1, base_cqe, ordered);
         nixl_gpunetio_dev_publish_data(gpu_state, pos, xferReqRing[pos].qp_progress->owner);
         if (wait_for_completion) {
             // The progress kernel polls this CQE and advances cqe_ci past it.
@@ -407,8 +429,7 @@ kernel_write_strided(docaSlotDesc *requests,
 
     const uint32_t index = threadIdx.x;
     if (index < total) {
-        // Only the slot's last data WQE asks for a CQE.
-        const uint8_t flags = nixl_gpunetio_dev_signal(index == total - 1);
+        const uint8_t flags = nixl_gpunetio_dev_data_signal(index == total - 1);
         if (index < payload_wqes) {
             const uint32_t run_index = index / per_run;
             const uint32_t wqe_in_run = index % per_run;
@@ -496,9 +517,8 @@ nixl_gpunetio_dev_write_chunk(doca_gpu_dev_verbs_qp *qp,
     for (idx = threadIdx.x; idx < tot_wqe; idx += blockDim.x) {
         wqe_idx = base_wqe_idx + idx;
         wqe_ptr = doca_gpu_dev_verbs_get_wqe_ptr(qp, wqe_idx);
-        // Only the slot's last data WQE asks for a CQE.
         const auto cflag = static_cast<doca_gpu_dev_verbs_wqe_ctrl_flags>(
-            nixl_gpunetio_dev_signal(idx == tot_wqe - 1));
+            nixl_gpunetio_dev_data_signal(idx == tot_wqe - 1));
 
 #if ENABLE_DEBUG == 1
         printf("prepare_write radd %lx rkey %x ladd %lx lkey %x size %ld\n",
@@ -612,8 +632,11 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                 uint32_t progress_owners) {
     doca_gpu_dev_verbs_ticket_t out_ticket;
 
-    // Warmup
+    // Warmup: also tells the host whether this device code uses sparse CQEs.
     if (xfer_req_ring == nullptr) {
+        if (host_state != nullptr && blockIdx.x == 0 && threadIdx.x == 0) {
+            host_state->sparseCqes = nixl_gpunetio_dev_sparse_cqes();
+        }
         return;
     }
 

@@ -748,6 +748,20 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
                          host_state_gpu_,
                          progressOwnerCount_);
     nixlDocaEngineCheckCudaError(cudaStreamSynchronize(wait_stream), "stream synchronize");
+    // The warmup reported whether the device code signals one CQE per slot. Built below SM90,
+    // DOCA's CQ poll needs a CQE for every WQE, so compact WRITEs then keep to one BB.
+    sparseCqes_ = host_state_cpu_->sparseCqes != 0;
+    if (!sparseCqes_) {
+        NIXL_INFO
+            << "GPUNETIO kernels are built for an architecture below SM90: every WQE asks for "
+               "a CQE and compact WRITEs gather at most "
+            << DOCA_STRIDED_ONE_BB_ROWS_PER_WQE << " rows";
+        if (stridedRowsPerWqe_ > DOCA_STRIDED_ONE_BB_ROWS_PER_WQE) {
+            NIXL_WARN << "strided_rows_per_wqe " << stridedRowsPerWqe_
+                      << " needs GPUNETIO kernels built for SM90 or newer; using "
+                      << DOCA_STRIDED_ONE_BB_ROWS_PER_WQE;
+        }
+    }
 
     xferRingPos = 0;
 
@@ -2178,10 +2192,12 @@ nixlDocaEngine::prepXferImpl(const nixl_xfer_op_t &operation,
         remote_stride_bytes = size_t(plan.itemSize) * plan.remoteStride;
         if (plan.remoteStride == 1) {
             // Contiguous remote rows: one WRITE gathers several, by default as many as a WQE
-            // holds. The NIC cuts each WRITE into MTU-size packets, so larger WRITEs keep packets
-            // full and take fewer WQEs and ACKs.
+            // holds (one BB without one CQE per slot). The NIC cuts each WRITE into MTU-size
+            // packets, so larger WRITEs keep packets full and take fewer WQEs and ACKs.
+            const uint32_t most =
+                sparseCqes_ ? DOCA_STRIDED_MAX_ROWS_PER_WQE : DOCA_STRIDED_ONE_BB_ROWS_PER_WQE;
             const uint32_t wanted =
-                stridedRowsPerWqe_ != 0 ? stridedRowsPerWqe_ : DOCA_STRIDED_MAX_ROWS_PER_WQE;
+                std::min(stridedRowsPerWqe_ != 0 ? stridedRowsPerWqe_ : most, most);
             strided_group = static_cast<uint32_t>(std::max<uint64_t>(
                 1,
                 std::min<uint64_t>(wanted, DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE / plan.itemSize)));

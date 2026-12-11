@@ -207,6 +207,9 @@ constexpr uint32_t DOCA_STRIDED_WRITE_RUNS = 16;
 // A compact WRITE with contiguous remote rows gathers up to this many rows into one WQE: 14 data
 // segments plus the control and remote-address segments fill four 64-byte WQE basic blocks.
 constexpr uint32_t DOCA_STRIDED_MAX_ROWS_PER_WQE = 14;
+// Without one CQE per slot (GPUNETIO kernels built below SM90) a WQE must fit one 64-byte BB: two
+// rows.
+constexpr uint32_t DOCA_STRIDED_ONE_BB_ROWS_PER_WQE = 2;
 constexpr uint32_t DOCA_ENG_MAX_CONN = 20;
 constexpr uint32_t VERBS_TEST_HOP_LIMIT = 255;
 
@@ -306,6 +309,8 @@ struct docaQpProgress {
 struct docaHostState {
     uint32_t failed;
     uint32_t slot[DOCA_XFER_REQ_MAX];
+    // Set by kernel_progress's warmup: 1 if the device code signals one CQE per slot (SM90+).
+    uint32_t sparseCqes;
 };
 
 static_assert(DOCA_XFER_REQ_MAX > 0 && DOCA_XFER_REQ_MAX <= 32 &&

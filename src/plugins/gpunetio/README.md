@@ -57,6 +57,12 @@ integer in [1, 14]. `auto` takes 14, the most one WQE holds, limited by the
 maximum transfer size. The NIC splits each WRITE into MTU-size packets. Set it
 at backend creation.
 
+Only the last WQE of a transfer asks for a completion, which needs GPUNETIO
+kernels built for SM90 or newer. When the GPU runs kernels built for an older
+architecture (A100, L40, or a build without SM90 code), every WQE asks for one and
+compact WRITEs gather at most 2 rows; larger `strided_rows_per_wqe` values are
+reduced to 2.
+
 `lag_tx_policy=spread` requires DOCA 3.6.1007 or newer, LAG and INIT2 affinity
 capabilities and at least two ports. It assigns peer base ports round-robin;
 data/notification QPs use that base and striped WRITE QPs rotate across ports.
