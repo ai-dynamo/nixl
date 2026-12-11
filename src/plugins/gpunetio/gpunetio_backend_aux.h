@@ -159,8 +159,14 @@ constexpr uint32_t VERBS_TEST_HOP_LIMIT = 255;
 #define MAX(a, b) (((a) > (b)) ? (a) : (b))
 #define DOCA_RDMA_SERVER_ADDR_LEN \
     (MAX(MAX(DOCA_DEVINFO_IPV4_ADDR_SIZE, DOCA_DEVINFO_IPV6_ADDR_SIZE), DOCA_GID_BYTE_LENGTH))
-// Pre-fill the whole recv queue with notif once
+// Notification buffers per peer and direction. Receive WQE i always uses receive buffer i.
 constexpr uint32_t DOCA_MAX_NOTIF_INFLIGHT = RDMA_RECV_QUEUE_SIZE;
+// Most notifications the progress kernel takes from one peer per getNotifs() handshake. That many
+// receive buffers stay unposted, so the buffers a handshake reposts hold notifications that the
+// host consumed before the handshake started.
+constexpr uint32_t DOCA_NOTIF_RECV_BATCH = 256;
+static_assert(DOCA_NOTIF_RECV_BATCH > 0 && DOCA_NOTIF_RECV_BATCH < DOCA_MAX_NOTIF_INFLIGHT,
+              "Some notification receive buffers must stay posted");
 constexpr uint32_t DOCA_MAX_NOTIF_MESSAGE_SIZE = 8192;
 constexpr time_t DOCA_OOB_SOCKET_TIMEOUT_SEC = 10;
 constexpr uint32_t DOCA_NOTIF_NULL = 0xFFFFFFFF;
@@ -354,10 +360,9 @@ struct nixlDocaRdmaQp {
 
 struct nixlDocaEngine;
 
+/** Throws std::runtime_error naming message when result is not cudaSuccess. */
 void
 nixlDocaEngineCheckCudaError(cudaError_t result, const char *message);
-void
-nixlDocaEngineCheckCuError(CUresult result, const char *message);
 int
 oob_connection_client_setup(const char *server_ip,
                             int *oob_sock_fd,

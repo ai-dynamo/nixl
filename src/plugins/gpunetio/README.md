@@ -240,11 +240,43 @@ One RDMA operation carries at most `DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE` (1 Gi
 descriptor is posted as several consecutive operations of at most 1 GiB each. A request holds at
 most 32 x 512 operations; `prepXfer` rejects larger requests with `NIXL_ERR_INVALID_PARAM`.
 
+### MTU
+
+Each backend's QPs use its port's active MTU as their path MTU. On RoCE, that is the largest
+InfiniBand MTU that fits the interface MTU: 1024 bytes with the default Ethernet MTU of 1500, and
+4096 bytes with an interface MTU of 9000. The two backends of a connection do not exchange their
+MTUs, so give both hosts the same interface MTU.
+
+### Reconnecting
+
+After `invalidateRemoteMD`, loading the same peer's metadata again reconnects on the QPs created
+for that peer. A peer that restarted has new QPs, and its connection attempt fails: destroy and
+recreate the backend that was connected to the old process.
+
+If the backend cannot create a peer's QPs, for example because GPU memory ran out, loading the
+peer's metadata fails, and loading it again retries. Each failed attempt keeps the QPs that it
+created until the backend is destroyed.
+
 ### Notifications
 
 Each peer has 4096 notification send buffers. A prepared request with a notification owns one
 until the request is released, and `genNotif` holds one while it sends. When all of them are owned,
 `prepXfer` and `genNotif` return `NIXL_ERR_BACKEND`.
+
+Each peer also has 4096 receive buffers. Up to 3840 notifications from a peer can wait for
+`getNotifs`, which returns the ones that arrived, at most 4096 per peer per call. When 3840 are
+waiting, the sender's next notification waits until the receiver calls `getNotifs`, instead of
+failing: `genNotif` returns later, and a transfer with a notification completes later. The sender's
+progress kernel completes transfers in the same loop that sends their notifications, so its other
+transfers complete later too.
+
+### CUDA errors
+
+A kernel fault anywhere in the process ends every kernel in the CUDA context, the progress kernel
+included. Transfer status checks, `getNotifs`, `genNotif` and connection setup then return
+`NIXL_ERR_BACKEND` instead of waiting. The NIC can still complete RDMA operations that were posted
+before the fault. The backend keeps the resources that it can no longer release safely until the
+process exits.
 
 ### Comparing striped WRITE submission designs
 
