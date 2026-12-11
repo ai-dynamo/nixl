@@ -164,6 +164,35 @@ testUdmabuf(const char *path) {
     TEST_CHECK(targetHolds(path, pattern.data()),
                "the target does not hold what was queued from the unregistered udmabuf");
     queue->unregisterDmabuf(other_index);
+
+    // An unregistered index takes no I/O, also before its slot is handed out again.
+    TEST_CHECK(queue->registerDmabuf(dmabuf_fd, fd, buf_index) == NIXL_SUCCESS,
+               "registering the udmabuf for " << path);
+    queue->unregisterDmabuf(buf_index);
+    ioCounts stale;
+    TEST_CHECK(queue->enqueueDmabuf(fd, buf_index, 0, block_size, 0, false, ioDone, &stale) ==
+                   NIXL_ERR_INVALID_PARAM,
+               "I/O was queued for an unregistered index");
+    TEST_CHECK(queue->post() >= 0 && queue->poll() >= 0, "driving the queue");
+    TEST_CHECK(stale.done == 0, "I/O for an unregistered index completed");
+
+    // Unregistering an index twice releases its slot once: the next two registrations do
+    // not share an index.
+    queue->unregisterDmabuf(buf_index);
+    TEST_CHECK(queue->registerDmabuf(dmabuf_fd, fd, buf_index) == NIXL_SUCCESS,
+               "registering the udmabuf for " << path);
+    TEST_CHECK(queue->registerDmabuf(other_dmabuf_fd, fd, other_index) == NIXL_SUCCESS,
+               "registering the other udmabuf for " << path);
+    TEST_CHECK(other_index != buf_index, "two registered dma-bufs share an index");
+    fillPattern(pattern.data(), total_size, 0x7477696365000000ULL);
+    memcpy(mem, pattern.data(), total_size);
+    TEST_CHECK(queueTransfer(*queue, fd, buf_index, false),
+               "write from the udmabuf registered first");
+    TEST_CHECK(targetHolds(path, pattern.data()),
+               "the target does not hold what the udmabuf registered first has");
+    queue->unregisterDmabuf(buf_index);
+    queue->unregisterDmabuf(other_index);
+
     close(other_dmabuf_fd);
     close(other_mem_fd);
 
