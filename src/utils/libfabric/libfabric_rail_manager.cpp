@@ -410,7 +410,6 @@ nixlLibfabricRailManager::createRails(const std::vector<std::string> &efa_device
                           "registers their CUDA memory by virtual address" :
                           "keeps the dmabuf choice the topology makes");
     }
-    updateAutoRegistersCudaByVa();
     return NIXL_SUCCESS;
 }
 

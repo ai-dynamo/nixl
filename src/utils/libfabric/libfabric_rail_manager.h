@@ -452,9 +452,8 @@ private:
     // message size (libfabric 2.8 and later)
     bool efa_bounds_gdrcopy_from_hmem_ = false;
     // Per rail: whether a CUDA registration registers by virtual address instead of exporting
-    // a dmabuf (cudaAutoRegistersByVirtualAddress). Its inputs change only when the rails are
-    // created and when init() sets the mapping mode, so it is computed then, not per
-    // registration (see updateAutoRegistersCudaByVa).
+    // a dmabuf (cudaAutoRegistersByVirtualAddress). Its inputs are fixed once init() has set
+    // the mapping mode, so init() computes it once instead of every registration doing so.
     std::vector<bool> auto_registers_cuda_by_va_;
 
     void
