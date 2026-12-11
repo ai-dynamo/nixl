@@ -1533,12 +1533,14 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
 
     for (size_t index = 0; index < rdma_qp->qp_write.size(); ++index) {
         if (!rdma_qp->writeProgrammed[index]) {
+            const uint8_t write_port =
+                lagPortCount_ == 0 ? 0 : 1 + (rdma_qp->lagTxPort - 1 + index) % lagPortCount_;
             result = connect_verbs_qp(this,
                                       rdma_qp->qp_write[index]->get_qp(),
                                       remote_write_qpns[index],
                                       remote_gid,
                                       remote_lid,
-                                      rdma_qp->lagTxPort);
+                                      write_port);
             if (result != DOCA_SUCCESS) {
                 NIXL_ERROR << "Failed to connect striped WRITE QP " << index;
                 return NIXL_ERR_BACKEND;
@@ -1789,12 +1791,14 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
 
     for (size_t index = 0; index < rdma_qp->qp_write.size(); ++index) {
         if (!rdma_qp->writeProgrammed[index]) {
+            const uint8_t write_port =
+                lagPortCount_ == 0 ? 0 : 1 + (rdma_qp->lagTxPort - 1 + index) % lagPortCount_;
             result = connect_verbs_qp(this,
                                       rdma_qp->qp_write[index]->get_qp(),
                                       remote_write_qpns[index],
                                       remote_gid,
                                       remote_lid,
-                                      rdma_qp->lagTxPort);
+                                      write_port);
             if (result != DOCA_SUCCESS) {
                 NIXL_ERROR << "Failed to connect striped WRITE QP " << index;
                 return NIXL_ERR_BACKEND;
