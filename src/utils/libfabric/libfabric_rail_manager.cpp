@@ -258,6 +258,9 @@ nixlLibfabricRailManager::init(const nixl_b_params_t &custom_params) {
     }
     NIXL_INFO << "CUDA dmabuf mapping mode: " << dmabuf_mapping;
 
+    // the mapping mode is now final, so the per-rail virtual-address decision is too
+    updateAutoRegistersCudaByVa();
+
     // the value given to the constructor stays in effect when striping_threshold is absent or
     // malformed
     LibfabricUtils::getCustomIntParam(custom_params, "striping_threshold", striping_threshold_);
@@ -407,6 +410,7 @@ nixlLibfabricRailManager::createRails(const std::vector<std::string> &efa_device
                           "registers their CUDA memory by virtual address" :
                           "keeps the dmabuf choice the topology makes");
     }
+    updateAutoRegistersCudaByVa();
     return NIXL_SUCCESS;
 }
 
@@ -894,6 +898,17 @@ nixlLibfabricRailManager::selectRailsForMemory(void *mem_addr,
     return {};
 }
 
+void
+nixlLibfabricRailManager::updateAutoRegistersCudaByVa() {
+    auto_registers_cuda_by_va_.assign(rails_.size(), false);
+    for (size_t i = 0; i < rails_.size(); ++i) {
+        auto_registers_cuda_by_va_[i] = LibfabricUtils::cudaAutoRegistersByVirtualAddress(
+            dmabuf_mapping_mode_ == DmabufMappingMode::Auto,
+            rails_[i]->copiesCudaThroughHost(),
+            efa_bounds_gdrcopy_from_hmem_);
+    }
+}
+
 nixl_status_t
 nixlLibfabricRailManager::registerMemory(void *buffer,
                                          size_t length,
@@ -978,10 +993,7 @@ nixlLibfabricRailManager::registerMemory(void *buffer,
         const LibfabricUtils::CudaDmabufExport *dmabuf = nullptr;
         if (dmabuf_mapping_mode_ != DmabufMappingMode::Off &&
             rails_[rail_idx]->canRegisterWithDmabuf(mem_type, iface) &&
-            !LibfabricUtils::cudaAutoRegistersByVirtualAddress(
-                dmabuf_mapping_mode_ == DmabufMappingMode::Auto,
-                rails_[rail_idx]->copiesCudaThroughHost(),
-                efa_bounds_gdrcopy_from_hmem_) &&
+            !auto_registers_cuda_by_va_[rail_idx] &&
             LibfabricUtils::cudaDmabufExportSupported(device_id)) {
             bool want_pcie_mapping = false;
             switch (dmabuf_mapping_mode_) {
