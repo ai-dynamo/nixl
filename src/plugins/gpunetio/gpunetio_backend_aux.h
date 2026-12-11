@@ -204,6 +204,12 @@ constexpr uint32_t DOCA_XFER_REQ_SIZE = 512;
 constexpr uint32_t DOCA_XFER_REQ_MAX = 32;
 constexpr uint32_t DOCA_XFER_REQ_MASK = (DOCA_XFER_REQ_MAX - 1);
 constexpr uint32_t DOCA_STRIDED_WRITE_RUNS = 16;
+// A compact WRITE with contiguous remote rows gathers up to this many rows into one WQE: 14 data
+// segments plus the control and remote-address segments fill four 64-byte WQE basic blocks.
+constexpr uint32_t DOCA_STRIDED_MAX_ROWS_PER_WQE = 14;
+// Without one CQE per slot (GPUNETIO kernels built below SM90) a WQE must fit one 64-byte BB: two
+// rows.
+constexpr uint32_t DOCA_STRIDED_ONE_BB_ROWS_PER_WQE = 2;
 constexpr uint32_t DOCA_ENG_MAX_CONN = 20;
 constexpr uint32_t VERBS_TEST_HOP_LIMIT = 255;
 
@@ -230,8 +236,13 @@ struct docaSlotDesc {
     uint32_t conn_idx;
     uint32_t has_notif_msg_idx;
     uint32_t msg_sz;
-    uint64_t last_wqe;
-    uint64_t notifWqe;
+    // Only the last data WQE and the ordered notification SEND produce a CQE. dataCqe and notifCqe
+    // number those CQEs in the order the SQ produces them; dataEnd and notifEnd are the SQ indexes
+    // just past each WQE, up to which the SQ is free once its CQE arrives.
+    uint64_t dataCqe;
+    uint64_t dataEnd;
+    uint64_t notifCqe;
+    uint64_t notifEnd;
     bool orderedNotif;
     bool dataFailed;
     uintptr_t lbuf_notif;
@@ -268,7 +279,8 @@ struct docaStridedWriteLaunch {
     uint32_t count;
     uint32_t rows;
     uint32_t itemSize;
-    uint32_t pairRows;
+    // Rows gathered into one WQE; above 1 only when the remote rows are contiguous.
+    uint32_t rowsPerWqe;
     size_t localStrideBytes;
     size_t remoteStrideBytes;
     uintptr_t tailLocal;
@@ -288,11 +300,17 @@ struct docaQpProgress {
     // Keep SQ credit checking and posting ordered while waits remain cancellable.
     int data_producer_lock;
     uint32_t owner;
+    // CQE numbers handed out so far, under data_producer_lock: only signaled WQEs produce a CQE.
+    uint64_t cqeReserved;
+    // SQ index, in 64-byte WQE basic blocks, up to which every WQE has completed.
+    uint64_t sqDone;
 };
 
 struct docaHostState {
     uint32_t failed;
     uint32_t slot[DOCA_XFER_REQ_MAX];
+    // Set by kernel_progress's warmup: 1 if the device code signals one CQE per slot (SM90+).
+    uint32_t sparseCqes;
 };
 
 static_assert(DOCA_XFER_REQ_MAX > 0 && DOCA_XFER_REQ_MAX <= 32 &&

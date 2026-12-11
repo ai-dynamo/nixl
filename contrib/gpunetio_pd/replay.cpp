@@ -206,6 +206,9 @@ main(int argc, char **argv) {
                 if (const char *ordered = std::getenv("PD_REPLAY_ORDERED_NOTIFICATIONS")) {
                     params["ordered_notifications"] = ordered;
                 }
+                if (const char *rows = std::getenv("PD_REPLAY_ROWS_PER_WQE")) {
+                    params["strided_rows_per_wqe"] = rows;
+                }
             }
             nixlBackendH *handle = nullptr;
             check(a.api->createBackend(backend, params, handle));

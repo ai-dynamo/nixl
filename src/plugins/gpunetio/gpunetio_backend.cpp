@@ -452,6 +452,13 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
         throw std::invalid_argument("ordered_notifications must be 0 or 1");
     }
     orderedNotifications_ = ordered == "1";
+    const std::string &rows_per_wqe = (*custom_params)["strided_rows_per_wqe"];
+    if (!rows_per_wqe.empty() && rows_per_wqe != "auto" &&
+        (!parseUnsigned(rows_per_wqe, stridedRowsPerWqe_) || stridedRowsPerWqe_ == 0 ||
+         stridedRowsPerWqe_ > DOCA_STRIDED_MAX_ROWS_PER_WQE)) {
+        throw std::invalid_argument("strided_rows_per_wqe must be auto or an integer in [1, " +
+                                    std::to_string(DOCA_STRIDED_MAX_ROWS_PER_WQE) + "]");
+    }
     const std::string &lag_policy = (*custom_params)["lag_tx_policy"];
     if (!lag_policy.empty() && lag_policy != "default" && lag_policy != "spread") {
         throw std::invalid_argument("lag_tx_policy must be default or spread");
@@ -741,6 +748,20 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
                          host_state_gpu_,
                          progressOwnerCount_);
     nixlDocaEngineCheckCudaError(cudaStreamSynchronize(wait_stream), "stream synchronize");
+    // The warmup reported whether the device code signals one CQE per slot. Built below SM90,
+    // DOCA's CQ poll needs a CQE for every WQE, so compact WRITEs then keep to one BB.
+    sparseCqes_ = host_state_cpu_->sparseCqes != 0;
+    if (!sparseCqes_) {
+        NIXL_INFO
+            << "GPUNETIO kernels are built for an architecture below SM90: every WQE asks for "
+               "a CQE and compact WRITEs gather at most "
+            << DOCA_STRIDED_ONE_BB_ROWS_PER_WQE << " rows";
+        if (stridedRowsPerWqe_ > DOCA_STRIDED_ONE_BB_ROWS_PER_WQE) {
+            NIXL_WARN << "strided_rows_per_wqe " << stridedRowsPerWqe_
+                      << " needs GPUNETIO kernels built for SM90 or newer; using "
+                      << DOCA_STRIDED_ONE_BB_ROWS_PER_WQE;
+        }
+    }
 
     xferRingPos = 0;
 
@@ -2169,8 +2190,17 @@ nixlDocaEngine::prepXferImpl(const nixl_xfer_op_t &operation,
         }
         local_stride_bytes = size_t(plan.itemSize) * plan.localStride;
         remote_stride_bytes = size_t(plan.itemSize) * plan.remoteStride;
-        if (plan.remoteStride == 1 && plan.itemSize <= DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE / 2) {
-            strided_group = 2;
+        if (plan.remoteStride == 1) {
+            // Contiguous remote rows: one WRITE gathers several, by default as many as a WQE
+            // holds (one BB without one CQE per slot). The NIC cuts each WRITE into MTU-size
+            // packets, so larger WRITEs keep packets full and take fewer WQEs and ACKs.
+            const uint32_t most =
+                sparseCqes_ ? DOCA_STRIDED_MAX_ROWS_PER_WQE : DOCA_STRIDED_ONE_BB_ROWS_PER_WQE;
+            const uint32_t wanted =
+                std::min(stridedRowsPerWqe_ != 0 ? stridedRowsPerWqe_ : most, most);
+            strided_group = static_cast<uint32_t>(std::max<uint64_t>(
+                1,
+                std::min<uint64_t>(wanted, DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE / plan.itemSize)));
         }
         const uint64_t per_run = (uint64_t(plan.rows) + strided_group - 1) / strided_group;
         if (per_run >= DOCA_XFER_REQ_SIZE) {
@@ -2277,7 +2307,7 @@ nixlDocaEngine::prepXferImpl(const nixl_xfer_op_t &operation,
             docaStridedWriteLaunch launch{};
             launch.rows = plan.rows;
             launch.itemSize = plan.itemSize;
-            launch.pairRows = strided_group == 2;
+            launch.rowsPerWqe = strided_group;
             launch.localStrideBytes = local_stride_bytes;
             launch.remoteStrideBytes = remote_stride_bytes;
             while (desc_offset + 1 < lcnt && launch.count < strided_runs_per_entry) {
