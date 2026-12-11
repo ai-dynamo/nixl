@@ -149,6 +149,30 @@ sglXfer::post(nixl_xfer_op_t operation, nixlUcxEp &ep, nixlUcxReq &req) const {
                                      ep.readSgl(localView(), remoteView(), size_, req);
 }
 
+nixl_status_t
+sglXfer::estimateCost(size_t worker_id,
+                      std::chrono::microseconds &duration,
+                      std::chrono::microseconds &err_margin,
+                      nixl_cost_t &method) const {
+    nixlUcxEp &ep = *conn_->getEp(worker_id);
+    for (size_t i = 0; i < size_; ++i) {
+        std::chrono::microseconds entry_duration;
+        std::chrono::microseconds entry_err_margin;
+        const nixl_status_t status =
+            ep.estimateCost(lengths_[i], entry_duration, entry_err_margin, method);
+        if (status != NIXL_SUCCESS) {
+            NIXL_ERROR << "Worker failed to estimate cost for segment " << i
+                       << " status: " << status;
+            return status;
+        }
+
+        duration += entry_duration;
+        err_margin += entry_err_margin;
+    }
+
+    return NIXL_SUCCESS;
+}
+
 } // namespace nixl::ucx
 
 #endif // HAVE_UCX_SGL_API

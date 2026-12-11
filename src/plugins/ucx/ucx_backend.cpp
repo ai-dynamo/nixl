@@ -487,6 +487,12 @@ nixl_status_t nixlUcxEngine::estimateXferCost (const nixl_xfer_op_t &operation,
     err_margin = std::chrono::microseconds(0);
 
     if (local.descCount() == 0) {
+#ifdef HAVE_UCX_SGL_API
+        if (sglEnabled_) {
+            // A request prepared from an index merge has its blocks only in the SGL
+            return int_handle->estimateCost(duration, err_margin, method);
+        }
+#endif
         // Nothing to do, use a default value
         method = nixl_cost_t::ANALYTICAL_BACKEND;
         return NIXL_SUCCESS;

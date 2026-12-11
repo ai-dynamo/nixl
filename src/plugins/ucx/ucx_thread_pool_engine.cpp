@@ -250,6 +250,23 @@ public:
         return true;
     }
 
+#ifdef HAVE_UCX_SGL_API
+    [[nodiscard]] nixl_status_t
+    estimateCost(std::chrono::microseconds &duration,
+                 std::chrono::microseconds &err_margin,
+                 nixl_cost_t &method) const override {
+        for (const auto &chunk : sharedState_->chunks) {
+            const nixl_status_t status =
+                chunk.sgl->estimateCost(getWorkerId(), duration, err_margin, method);
+            if (status != NIXL_SUCCESS) {
+                return status;
+            }
+        }
+
+        return NIXL_SUCCESS;
+    }
+#endif
+
     void
     setNotif(std::string &&notif) override {
         sharedState_->notif = std::move(notif);
