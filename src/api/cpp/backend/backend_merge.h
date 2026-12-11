@@ -125,19 +125,83 @@ private:
     size_t chunkEnd_ = 0;
 };
 
-// Finds the transfer blocks of the index pairs, merging consecutive pairs inside dense stride
-// runs. Each block is passed to the strategy, which writes it to its own representation:
-// strategy(local_run, local_idx, remote_run, remote_idx, seq_count).
-// Inlined or IPA-cloned into its caller, the merge loop gets slower code.
-template<typename impl>
-[[gnu::noinline, gnu::noclone]] nixl_status_t
-nixlMergeIndices(const nixl_meta_stride_dlist_t &local_descs,
+// The merge of the index pairs of a request into transfer blocks: consecutive pairs inside
+// dense stride runs become one block.
+class nixlIndexMerge {
+public:
+    nixlIndexMerge(const nixl_meta_stride_dlist_t &local_descs,
+                   const nixl_meta_stride_dlist_t &remote_descs,
+                   std::span<const int> local_indices,
+                   std::span<const int> remote_indices,
+                   bool skip_desc_merge) noexcept
+        : localDescs_(local_descs),
+          remoteDescs_(remote_descs),
+          localIndices_(local_indices),
+          remoteIndices_(remote_indices),
+          skipDescMerge_(skip_desc_merge) {}
+
+    // Each block is passed to the merge impl, which writes it to its own representation:
+    // merge_impl(local_run, local_idx, remote_run, remote_idx, seq_count).
+    template<typename impl>
+    nixl_status_t
+    run(impl merge_impl) {
+        return mergeIndices(localDescs_,
+                            remoteDescs_,
+                            localIndices_,
+                            remoteIndices_,
+                            skipDescMerge_,
+                            merge_impl,
+                            totalBytes_);
+    }
+
+    // The owner of the merge impl reports how many blocks it wrote: counting them in the
+    // merge loop would slow it down.
+    void
+    setDescCount(size_t count) noexcept {
+        descCount_ = count;
+    }
+
+    [[nodiscard]] size_t
+    descCount() const noexcept {
+        return descCount_;
+    }
+
+    // Total size of the blocks, set by a successful run()
+    [[nodiscard]] size_t
+    totalBytes() const noexcept {
+        return totalBytes_;
+    }
+
+private:
+    // Inlined or IPA-cloned into its caller, the merge loop gets slower code.
+    template<typename impl>
+    [[gnu::noinline, gnu::noclone]] static nixl_status_t
+    mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
                  const nixl_meta_stride_dlist_t &remote_descs,
                  std::span<const int> local_indices,
                  std::span<const int> remote_indices,
                  bool skip_desc_merge,
-                 impl mergeImpl,
-                 size_t &total_bytes) {
+                 impl merge_impl,
+                 size_t &total_bytes);
+
+    const nixl_meta_stride_dlist_t &localDescs_;
+    const nixl_meta_stride_dlist_t &remoteDescs_;
+    const std::span<const int> localIndices_;
+    const std::span<const int> remoteIndices_;
+    const bool skipDescMerge_;
+    size_t descCount_ = 0;
+    size_t totalBytes_ = 0;
+};
+
+template<typename impl>
+nixl_status_t
+nixlIndexMerge::mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
+                             const nixl_meta_stride_dlist_t &remote_descs,
+                             std::span<const int> local_indices,
+                             std::span<const int> remote_indices,
+                             bool skip_desc_merge,
+                             impl merge_impl,
+                             size_t &total_bytes) {
     const size_t desc_count = local_indices.size();
     // Compared as unsigned, so that the difference of two indices wraps instead of overflowing.
     auto local = reinterpret_cast<const unsigned *>(local_indices.data());
@@ -198,7 +262,7 @@ nixlMergeIndices(const nixl_meta_stride_dlist_t &local_descs,
             seq_count += bitmap.countContinuations(i + 1, cap - 1);
         }
 
-        mergeImpl(*local_run, local_idx, *remote_run, remote_idx, seq_count);
+        merge_impl(*local_run, local_idx, *remote_run, remote_idx, seq_count);
         total_bytes += local_run->len * seq_count;
     }
     return NIXL_SUCCESS;

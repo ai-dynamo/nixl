@@ -26,6 +26,8 @@
 #include "backend_aux.h"
 #include "telemetry_event.h"
 
+class nixlIndexMerge;
+
 constexpr size_t MAX_TELEMETRY_QUEUE_SIZE = 1000;
 
 // Base backend engine class for different backend implementations
@@ -316,6 +318,19 @@ class nixlBackendEngine {
         cancelXfer(nixlBackendReqH *handle) const {
             NIXL_DEBUG << "backend '" << backendType
                        << "' does not support canceling transfer requests";
+        }
+
+        // Preparing a request from an index merge, in place of descriptor lists. The backend
+        // runs the merge with its own merge impl and reports the number of blocks it wrote,
+        // see nixlIndexMerge. The merge is valid only during the call. postXfer() then gets
+        // empty descriptor lists. The agent calls it only if capabilities() has PREP_MERGE.
+        virtual nixl_status_t
+        prepXfer(const nixl_xfer_op_t &operation,
+                 nixlIndexMerge &merge,
+                 const std::string &remote_agent,
+                 nixlBackendReqH *&handle,
+                 const nixl_opt_b_args_t *opt_args = nullptr) const {
+            return notImplemented(nixl_backend_capability_t::PREP_MERGE, __func__);
         }
 };
 #endif

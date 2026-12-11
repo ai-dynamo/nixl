@@ -820,69 +820,72 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
 
     // TODO [Perf]: Avoid heap allocation on the datapath, maybe use a mem pool
 
+    // Such a backend runs the merge itself, so the request keeps no descriptor lists
+    const bool backend_merge = backend->supportsCapability(nixl_backend_capability_t::PREP_MERGE);
     auto handle = makeRequest(data->tracer(),
                               extra_params,
                               remote_side.remoteAgent,
                               operation,
                               local_descs.getType(),
                               remote_descs.getType(),
-                              desc_count,
+                              backend_merge ? 0 : desc_count,
                               std::move(remote_sec_ref));
     NIXL_TRACE_REQUEST_SPAN(span,
                             handle->traceable(),
                             Record::MakeXferReq,
                             {AttributeKey::DescCount, local_indices.size()});
 
-    size_t total_bytes = 0;
     const bool skip_desc_merge = extra_params && extra_params->skipDescMerge;
-    // Default strategy: writes each block to the meta descriptor lists of the request
-    nixl_meta_dlist_t &initiator_descs = handle->initiatorDescs;
-    nixl_meta_dlist_t &target_descs = handle->targetDescs;
-    const auto strategy = [&initiator_descs, &target_descs](const nixlMetaStrideDesc &local_run,
-                                                            size_t local_idx,
-                                                            const nixlMetaStrideDesc &remote_run,
-                                                            size_t remote_idx,
-                                                            size_t seq_count) {
-        local_run.getMetaDesc(initiator_descs.emplace(), local_idx, seq_count);
-        remote_run.getMetaDesc(target_descs.emplace(), remote_idx, seq_count);
-    };
-    ret = nixlMergeIndices(local_descs,
-                           remote_descs,
-                           local_indices,
-                           remote_indices,
-                           skip_desc_merge,
-                           strategy,
-                           total_bytes);
-    if (ret != NIXL_SUCCESS) {
-        return ret;
-    }
-
-    NIXL_DEBUG << "makeXfer bytes: " << total_bytes
-               << ", descs: " << handle->initiatorDescs.descCount() << ", indices: " << desc_count;
+    nixlIndexMerge merge(local_descs, remote_descs, local_indices, remote_indices, skip_desc_merge);
 
     handle->engine = backend;
     handle->notifMsg = opt_args.notifMsg;
     handle->hasNotif = opt_args.hasNotif;
-
-    // Set unconditionally so the trace bytes/desc_count attributes are correct
-    // even when telemetry is disabled; both telemetry and tracing read these
-    // fields when active.
-    handle->telemetry.totalBytes = total_bytes;
-    handle->telemetry.descCount = handle->initiatorDescs.descCount();
-
     setTraceArgs(handle->traceable().postIdentity(), opt_args);
-    ret = handle->engine->prepXfer(handle->backendOp,
-                                   handle->initiatorDescs,
-                                   handle->targetDescs,
-                                   handle->remoteAgent,
-                                   handle->backendHandle,
-                                   &opt_args);
+
+    if (backend_merge) {
+        ret = handle->engine->prepXfer(
+            handle->backendOp, merge, handle->remoteAgent, handle->backendHandle, &opt_args);
+    } else {
+        // Default impl: writes each block to the meta descriptor lists of the request
+        nixl_meta_dlist_t &initiator_descs = handle->initiatorDescs;
+        nixl_meta_dlist_t &target_descs = handle->targetDescs;
+        const auto impl = [&initiator_descs, &target_descs](const nixlMetaStrideDesc &local_run,
+                                                            size_t local_idx,
+                                                            const nixlMetaStrideDesc &remote_run,
+                                                            size_t remote_idx,
+                                                            size_t seq_count) {
+            local_run.getMetaDesc(initiator_descs.emplace(), local_idx, seq_count);
+            remote_run.getMetaDesc(target_descs.emplace(), remote_idx, seq_count);
+        };
+        ret = merge.run(impl);
+        if (ret != NIXL_SUCCESS) {
+            return ret;
+        }
+        merge.setDescCount(handle->initiatorDescs.descCount());
+
+        ret = handle->engine->prepXfer(handle->backendOp,
+                                       handle->initiatorDescs,
+                                       handle->targetDescs,
+                                       handle->remoteAgent,
+                                       handle->backendHandle,
+                                       &opt_args);
+    }
     if (ret != NIXL_SUCCESS) {
         NIXL_ERROR_FUNC << "backend '" << backend->getType()
                         << "' failed to prepare the transfer request with status " << ret;
         data->addErrorTelemetry(ret);
         return ret;
     }
+
+    NIXL_DEBUG << "makeXfer bytes: " << merge.totalBytes() << ", descs: " << merge.descCount()
+               << ", indices: " << desc_count;
+
+    // Set unconditionally so the trace bytes/desc_count attributes are correct
+    // even when telemetry is disabled; both telemetry and tracing read these
+    // fields when active.
+    handle->telemetry.totalBytes = merge.totalBytes();
+    handle->telemetry.descCount = merge.descCount();
 
     data->backendTraceSinks_.warnIfContextUnsupported(*backend, handle->traceable());
     req_hndl = handle.release();
