@@ -209,6 +209,8 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
             if (xferBenchConfig::use_device_api) {
                 backend_params["ucx_num_device_channels"] =
                     std::to_string(xferBenchConfig::device_channel_num);
+            } else {
+                backend_params["device_api"] = "none";
             }
         }
 

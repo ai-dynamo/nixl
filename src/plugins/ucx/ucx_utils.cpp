@@ -50,6 +50,8 @@ get_ucx_backend_common_options() {
     params.emplace(nixl_ucx_err_handling_param_name, ucx_err_mode_to_string(ucx_err_mode()));
     params.emplace(nixl_ucx_vram_memtype_hint_param_name,
                    ucx_vram_memtype_hint_to_string(nixl_ucx_vram_memtype_hint_t::AUTO));
+    params.emplace(nixl_ucx_num_device_channels_param_name,
+                   std::to_string(nixl_ucx_default_num_device_channels));
     return params;
 }
 
@@ -575,7 +577,8 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
                                const std::string &engine_config,
                                const std::string &name,
                                nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy,
-                               ucp_err_handling_mode_t err_handling_mode)
+                               ucp_err_handling_mode_t err_handling_mode,
+                               [[maybe_unused]] bool device_api)
     : mtType_(makeMtType(prog_thread, sync_mode)),
       ucpVersion_(makeUcpVersion()),
       name_(name),
@@ -590,7 +593,11 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
         ucp_params.name = name_.c_str();
     }
 #ifdef HAVE_UCX_GPU_DEVICE_API
-    ucp_params.features |= UCP_FEATURE_DEVICE;
+    // UCP_FEATURE_DEVICE adds device lanes to every endpoint, so request it only when
+    // the device API is enabled.
+    if (device_api) {
+        ucp_params.features |= UCP_FEATURE_DEVICE;
+    }
 #endif
 
     if (prog_thread) ucp_params.features |= UCP_FEATURE_WAKEUP;
