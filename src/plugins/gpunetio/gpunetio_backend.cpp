@@ -269,6 +269,15 @@ sendDataQps(int fd, const nixlDocaRdmaQp &peer, uint32_t write_count, uint32_t n
         (native_count == 0 || sendAll(fd, peer.qpn_native.data(), native_count * sizeof(uint32_t)));
 }
 
+// A peer that connects again must reuse the QPs it connected with: disconnect() keeps them.
+void
+logPeerRouteChanged(const std::string &peer) {
+    NIXL_ERROR << "GPUNETIO peer " << peer
+               << " sent QPs other than the ones this backend is connected to, for example after "
+                  "it restarted; a backend cannot connect a peer to new QPs, so recreate this "
+                  "backend to reconnect";
+}
+
 void
 logDataQpMismatch(uint32_t write_count, uint32_t native_count, const std::string &peer) {
     NIXL_ERROR << "GPUNETIO data QP set differs from the peer's: local data_qp_count="
@@ -1443,7 +1452,7 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
             rdma_qp->rqpn_native != remote_native_qpns || rdma_qp->rqpn_notif != remote_qpn_notif ||
             rdma_qp->remote_lid != remote_lid ||
             memcmp(rdma_qp->remote_gid.raw, remote_gid.raw, sizeof(remote_gid.raw)) != 0) {
-            NIXL_ERROR << "Remote QP route changed during retry";
+            logPeerRouteChanged(remote_agent);
             return NIXL_ERR_BACKEND;
         }
     } else {
@@ -1690,7 +1699,7 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
             rdma_qp->rqpn_native != remote_native_qpns || rdma_qp->rqpn_notif != remote_qpn_notif ||
             rdma_qp->remote_lid != remote_lid ||
             memcmp(rdma_qp->remote_gid.raw, remote_gid.raw, sizeof(remote_gid.raw)) != 0) {
-            NIXL_ERROR << "Remote QP route changed during retry";
+            logPeerRouteChanged(remote_agent);
             return NIXL_ERR_BACKEND;
         }
     } else {
@@ -1813,7 +1822,11 @@ nixlDocaEngine::connect(const std::string &remote_agent) {
 
 nixl_status_t
 nixlDocaEngine::disconnect(const std::string &remote_agent) {
-    // Disconnection should be handled here
+    // The peer's QPs stay connected: closing them frees GPU memory, which waits for this engine's
+    // own progress kernel. Forgetting the connection lets loadRemoteConnInfo() repeat the
+    // handshake on the same QPs when the agent loads this peer's metadata again.
+    std::lock_guard<std::mutex> lock(remoteConnLock);
+    remoteConnMap.erase(remote_agent);
     return NIXL_SUCCESS;
 }
 
