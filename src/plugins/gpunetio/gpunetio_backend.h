@@ -249,6 +249,16 @@ private:
         }
     };
 
+    template<bool Strided>
+    nixl_status_t
+    prepXferImpl(const nixl_xfer_op_t &operation,
+                 const nixl_meta_dlist_t &local,
+                 const nixl_meta_dlist_t &remote,
+                 const std::string &remote_agent,
+                 nixlBackendReqH *&handle,
+                 const nixl_opt_b_args_t *opt_args,
+                 const nixl::gpunetio::stridedWritePlan *strided_plan) const;
+
     void
     retireRequest(nixlDocaBckndReq *request) const;
 

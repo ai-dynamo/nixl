@@ -2093,13 +2093,15 @@ nixlDocaEngine::unloadMD(nixlBackendMD *input) {
 /****************************************
  * Data movement
  *****************************************/
+template<bool Strided>
 nixl_status_t
-nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
-                         const nixl_meta_dlist_t &local,
-                         const nixl_meta_dlist_t &remote,
-                         const std::string &remote_agent,
-                         nixlBackendReqH *&handle,
-                         const nixl_opt_b_args_t *opt_args) const {
+nixlDocaEngine::prepXferImpl(const nixl_xfer_op_t &operation,
+                             const nixl_meta_dlist_t &local,
+                             const nixl_meta_dlist_t &remote,
+                             const std::string &remote_agent,
+                             nixlBackendReqH *&handle,
+                             const nixl_opt_b_args_t *opt_args,
+                             const nixl::gpunetio::stridedWritePlan *strided_plan) const {
     uint32_t pos;
     nixlDocaBckndReq *treq;
     nixlDocaPrivateMetadata *lmd;
@@ -2109,15 +2111,6 @@ nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
     uint32_t stream_id = DOCA_POST_STREAM_NUM;
     struct nixlDocaRdmaQp *rdma_qp;
     uintptr_t notif_addr;
-    std::optional<nixl::gpunetio::stridedWritePlan> strided_plan;
-    try {
-        if (opt_args != nullptr) {
-            strided_plan = nixl::gpunetio::parseStridedWritePlan(opt_args->customParam);
-        }
-    }
-    catch (const std::invalid_argument &) {
-        return NIXL_ERR_INVALID_PARAM;
-    }
 
 
     if (operation != NIXL_READ && operation != NIXL_WRITE) {
@@ -2164,7 +2157,7 @@ nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
     uint32_t strided_runs_per_entry = 0;
     size_t local_stride_bytes = 0;
     size_t remote_stride_bytes = 0;
-    if (strided_plan) {
+    if constexpr (Strided) {
         const auto &plan = *strided_plan;
         const auto max = std::numeric_limits<size_t>::max();
         if (opt_args->customParam.size() == sizeof(cudaStream_t) || operation != NIXL_WRITE ||
@@ -2211,7 +2204,7 @@ nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
 
     for (uint32_t idx = 0; idx < lcnt; idx++) {
         lmd = (nixlDocaPrivateMetadata *)local[idx].metadataP;
-        if (lmd->peerGpu && !strided_plan && opt_args && !opt_args->customParam.empty()) {
+        if (lmd->peerGpu && !Strided && opt_args && !opt_args->customParam.empty()) {
             NIXL_ERROR << "Attached CUDA streams are not supported for peer-GPU payloads";
             return NIXL_ERR_NOT_SUPPORTED;
         }
@@ -2235,7 +2228,7 @@ nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
         delete treq;
     };
 
-    if (strided_plan || opt_args == nullptr || opt_args->customParam.empty()) {
+    if (Strided || opt_args == nullptr || opt_args->customParam.empty()) {
         stream_id = xferStream.fetch_add(1) % static_cast<uint32_t>(nstreams);
         treq->stream = post_stream[stream_id];
     } else {
@@ -2264,12 +2257,12 @@ nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
 
     treq->qpData = orderedNotifications_ ? rdma_qp->qp_notif->get_qp_gpu_dev() :
                                            rdma_qp->qp_data->get_qp_gpu_dev();
-    const size_t request_count = strided_plan ?
+    const size_t request_count = Strided ?
         (lcnt - 1 + strided_runs_per_entry - 1) / strided_runs_per_entry :
         (byte_striping ? DOCA_XFER_REQ_MAX :
                          (wqe_count + DOCA_XFER_REQ_SIZE - 1) / DOCA_XFER_REQ_SIZE);
     treq->positions.reserve(request_count);
-    if (strided_plan) {
+    if constexpr (Strided) {
         treq->stridedLaunches.reserve(request_count);
     }
     if (!reserve_position()) {
@@ -2278,7 +2271,7 @@ nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
     }
 
     uint32_t desc_offset = 0;
-    if (strided_plan) {
+    if constexpr (Strided) {
         const auto &plan = *strided_plan;
         while (desc_offset + 1 < lcnt) {
             docaStridedWriteLaunch launch{};
@@ -2507,6 +2500,30 @@ nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
     handle = treq;
 
     return NIXL_SUCCESS;
+}
+
+nixl_status_t
+nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
+                         const nixl_meta_dlist_t &local,
+                         const nixl_meta_dlist_t &remote,
+                         const std::string &remote_agent,
+                         nixlBackendReqH *&handle,
+                         const nixl_opt_b_args_t *opt_args) const {
+    std::optional<nixl::gpunetio::stridedWritePlan> strided_plan;
+    try {
+        if (opt_args != nullptr) {
+            strided_plan = nixl::gpunetio::parseStridedWritePlan(opt_args->customParam);
+        }
+    }
+    catch (const std::invalid_argument &) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
+
+    if (strided_plan) {
+        return prepXferImpl<true>(
+            operation, local, remote, remote_agent, handle, opt_args, &*strided_plan);
+    }
+    return prepXferImpl<false>(operation, local, remote, remote_agent, handle, opt_args, nullptr);
 }
 
 nixl_status_t
