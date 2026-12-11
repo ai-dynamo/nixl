@@ -63,7 +63,7 @@ get_backend_options() {
     params["lag_tx_policy"] = "default";
     params["progress_owners"] = "1";
     params["ordered_notifications"] = "0";
-    params["strided_rows_per_wqe"] = "auto";
+    params["strided_rows_per_wqe"] = "2";
     params["write_stripe"] = "slots";
     params["write_stripe_min_bytes"] = "4194304";
     params["native_qp_count"] = std::to_string(nixl::gpunetio::defaultNativeQps);

@@ -52,9 +52,10 @@ last descriptor is an ordinary ordering marker. Expanded spans must fit their
 registered MRs. See the manual [PD replay](../../../contrib/gpunetio_pd/README.md).
 
 `strided_rows_per_wqe` sets how many rows a compact WRITE gathers into one WQE
-when the remote rows are contiguous (`remote_stride` 1): `auto` (default) or an
-integer in [1, 14]. `auto` takes 14, the most one WQE holds, limited by the
-maximum transfer size. The NIC splits each WRITE into MTU-size packets. Set it
+when the remote rows are contiguous (`remote_stride` 1): an integer in [1, 14]
+or `auto`. The default is 2, the rows one basic block holds; raise it or use
+`auto` (14, the most one WQE holds, limited by the maximum transfer size) to
+opt into the larger gather. The NIC splits each WRITE into MTU-size packets. Set it
 at backend creation.
 
 Only the last WQE of a transfer asks for a completion, which needs GPUNETIO
