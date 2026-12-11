@@ -257,10 +257,10 @@ prepareOrderedNotification(docaSlotDesc &request, uint64_t end, bool ordered) {
 }
 
 // Records where the slot completes and returns the number of its data CQE: with sparse CQEs the
-// first one it reserved (`base_cqe`), else the CQE of its last data WQE, at SQ index end - 1. The SQ
-// is then free up to `end`; an ordered notification SEND follows as the next CQE, freeing
-// `end + 1`. Called after the doorbell, which then does not wait for these stores: the ring may sit
-// in host memory.
+// first one it reserved (`base_cqe`), else the CQE of its last data WQE, at SQ index end - 1. The
+// SQ is then free up to `end`; an ordered notification SEND follows as the next CQE, freeing `end +
+// 1`. Called after the doorbell, which then does not wait for these stores: the ring may sit in
+// host memory.
 __device__ inline uint64_t
 recordCompletions(docaSlotDesc &request, uint64_t end, uint64_t base_cqe, bool ordered) {
     const uint64_t cqe = nixl_gpunetio_dev_sparse_cqes() ? base_cqe : end - 1;
