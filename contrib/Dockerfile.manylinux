@@ -84,7 +84,8 @@ ENV CMAKE_POLICY_VERSION_MINIMUM=3.5
 ENV CMAKE_INSTALL_ALWAYS=1
 
 # === end Option B header ======================================================
-ARG LIBFABRIC_VERSION="v1.21.0"
+# GLIDE RDMA requires libfabric API 2.4 or a later 2.x at runtime.
+ARG LIBFABRIC_VERSION="v2.7.0"
 ARG HWLOC_VERSION="2.12.2"
 ARG BUILD_TYPE="release"
 ARG ABSL_TAG="20260526.0"
@@ -318,6 +319,19 @@ RUN wget ${WGET_RETRY_OPTS} "https://static.rust-lang.org/rustup/archive/1.28.1/
     rm rustup-init && \
     chmod -R a+w $RUSTUP_HOME $CARGO_HOME
 
+ARG GLIDE_VERSION="v2.6.0"
+ENV GLIDE_PATH=/opt/glide
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig \
+    git clone --depth 1 --branch "${GLIDE_VERSION}" https://github.com/valkey-io/valkey-glide.git /tmp/valkey-glide && \
+    cd /tmp/valkey-glide/ffi && \
+    cargo build --locked --release --features rdma -j"${NPROC:-$(nproc)}" && \
+    cargo install --locked cbindgen@0.29.4 && \
+    mkdir -p "$GLIDE_PATH/lib" "$GLIDE_PATH/include" "$GLIDE_PATH/proto" && \
+    cp target/release/libglide_ffi.a "$GLIDE_PATH/lib/" && \
+    cbindgen --config cbindgen.toml --crate glide-ffi --lang c --output "$GLIDE_PATH/include/glide_ffi.h" && \
+    cp ../glide-core/src/protobuf/connection_request.proto "$GLIDE_PATH/proto/" && \
+    cd / && rm -rf /tmp/valkey-glide
+
 RUN wget ${WGET_RETRY_OPTS} https://www.mellanox.com/downloads/DOCA/DOCA_v3.5.0/host/doca-host-3.5.0-082000_26.07_rhel8.${ARCH}.rpm -O doca-host.rpm && \
     rpm -i doca-host.rpm && \
     dnf install -y libnl3-devel && \
@@ -535,7 +549,7 @@ RUN if [ "$BUILD_UCX_SPCX_PLUGIN" = "true" ]; then \
 # meson setup clones the taskflow and prometheus-cpp [wrap-git] subprojects from github.com.
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     mkdir build && \
-    meson setup build/ --prefix=/usr/local/nixl --buildtype=$BUILD_TYPE -Dbuild_nixl_ep="$BUILD_NIXL_EP" \
+    meson setup build/ -Dglide_path="$GLIDE_PATH" --prefix=/usr/local/nixl --buildtype=$BUILD_TYPE -Dbuild_nixl_ep="$BUILD_NIXL_EP" \
         -Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" -Ducx_path=/usr/local \
     -Dcudapath_lib="/usr/local/cuda/lib64" \
     -Dcudapath_inc="/usr/local/cuda/include" \
@@ -543,6 +557,8 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     cd build && \
     ninja -j"${NPROC}" && \
     ninja install
+
+RUN test -n "$(find /usr/local/nixl -name libplugin_VALKEY.so -print -quit)"
 
 ENV LD_LIBRARY_PATH=/usr/local/nixl/lib64/:$LD_LIBRARY_PATH
 ENV LD_LIBRARY_PATH=/usr/local/nixl/lib64/plugins:$LD_LIBRARY_PATH
@@ -575,6 +591,7 @@ RUN IFS=',' read -ra PYTHON_VERSIONS <<< "$WHL_PYTHON_VERSIONS" && \
             --ucx-plugins-dir /usr/lib64/ucx \
             --nixl-plugins-dir $NIXL_PLUGIN_DIR \
             --output-dir dist \
+            --glide-path "$GLIDE_PATH" \
             "${EP_BUILD_FLAGS[@]}"; \
     done
 

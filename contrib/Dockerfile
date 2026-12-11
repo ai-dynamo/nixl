@@ -146,7 +146,8 @@ ARG NIXL_PREFIX="/usr/local/nixl"
 ARG NIXL_PLUGIN_DIR="$NIXL_PREFIX/lib/$ARCH-linux-gnu/plugins"
 ARG NPROC
 ARG WHL_DEFAULT_PYTHON_VERSIONS="3.12"
-ARG LIBFABRIC_VERSION="v1.21.0"
+# GLIDE RDMA requires libfabric API 2.4 or a later 2.x at runtime.
+ARG LIBFABRIC_VERSION="v2.7.0"
 ARG LIBFABRIC_INSTALL_PATH="/usr/local"
 ARG BUILD_TYPE="release"
 ARG ABSL_TAG="lts_2025_08_14"
@@ -178,6 +179,7 @@ RUN apt-get update -y && \
     cmake \
     libgflags-dev \
     libprotobuf-dev \
+    protobuf-compiler \
     libaio-dev \
     libcpprest-dev \
     etcd-server \
@@ -359,6 +361,19 @@ RUN wget ${WGET_RETRY_OPTS} \
     rm rustup-init* && \
     chmod -R a+w $RUSTUP_HOME $CARGO_HOME
 
+ARG GLIDE_VERSION="v2.6.0"
+ENV GLIDE_PATH=/opt/glide
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig \
+    git clone --depth 1 --branch "${GLIDE_VERSION}" https://github.com/valkey-io/valkey-glide.git /tmp/valkey-glide && \
+    cd /tmp/valkey-glide/ffi && \
+    cargo build --locked --release --features rdma -j"${NPROC:-$(nproc)}" && \
+    cargo install --locked cbindgen@0.29.4 && \
+    mkdir -p "$GLIDE_PATH/lib" "$GLIDE_PATH/include" "$GLIDE_PATH/proto" && \
+    cp target/release/libglide_ffi.a "$GLIDE_PATH/lib/" && \
+    cbindgen --config cbindgen.toml --crate glide-ffi --lang c --output "$GLIDE_PATH/include/glide_ffi.h" && \
+    cp ../glide-core/src/protobuf/connection_request.proto "$GLIDE_PATH/proto/" && \
+    cd / && rm -rf /tmp/valkey-glide
+
 RUN rm -rf /usr/lib/ucx /opt/hpcx/ucx
 
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig cd /usr/local/src && \
@@ -535,7 +550,7 @@ RUN if [ -n "$WQS_SDK_DIR" ]; then \
 
 # Set PKG_CONFIG_PATH for NIXL EP dependencies (rdma-core, UCX, DOCA)
 ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib/$ARCH-linux-gnu/pkgconfig
-ENV PKG_CONFIG_PATH=$RDMA_CORE_PREFIX/lib/$ARCH-linux-gnu/pkgconfig:$UCX_PREFIX/lib/pkgconfig:$DOCA_PREFIX/lib/$ARCH-linux-gnu/pkgconfig:$PKG_CONFIG_PATH
+ENV PKG_CONFIG_PATH=$PKG_CONFIG_PATH:$RDMA_CORE_PREFIX/lib/$ARCH-linux-gnu/pkgconfig:$UCX_PREFIX/lib/pkgconfig:$DOCA_PREFIX/lib/$ARCH-linux-gnu/pkgconfig
 
 ENV NIXL_PREFIX=$NIXL_PREFIX
 # meson setup clones the taskflow and prometheus-cpp [wrap-git] subprojects from github.com.
@@ -549,11 +564,13 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     if [ -n "$WQS_SDK_DIR" ]; then \
         WQS_FLAGS="-Dwqs_inc_path=/opt/wqs/include -Dwqs_lib_path=/opt/wqs/lib"; \
     fi && \
-    meson setup -Ducx_path=$UCX_PREFIX -Dlibfabric_path=$LIBFABRIC_INSTALL_PATH -Dbuild_nixl_ep="$BUILD_NIXL_EP" \
+    meson setup -Dglide_path="$GLIDE_PATH" -Ducx_path=$UCX_PREFIX -Dlibfabric_path=$LIBFABRIC_INSTALL_PATH -Dbuild_nixl_ep="$BUILD_NIXL_EP" \
         -Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" $GPUNETIO_DEVICE_API_FLAG $WQS_FLAGS build/ --prefix=$NIXL_PREFIX --buildtype=$BUILD_TYPE && \
     cd build && \
     ninja -j${NPROC:-$(nproc)} && \
     ninja install
+
+RUN test -n "$(find "$NIXL_PREFIX" -name libplugin_VALKEY.so -print -quit)"
 
 # Fail the build if cuObject acceleration did not make it into the plugin.
 RUN set -e; \
@@ -584,5 +601,6 @@ RUN cd src/bindings/rust && cargo build --release --locked
 # Redistributable wheels are produced by the wheel CI pipelines, not here.
 RUN ./contrib/tomlutil.py --wheel-name nixl-cu13 --build-nixl-ep-runtime "$BUILD_NIXL_EP_RUNTIME" pyproject.toml && \
     uv pip install --system --no-build-isolation -Csetup-args=-Dbuild_nixl_ep="$BUILD_NIXL_EP" \
-        -Csetup-args=-Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" . && \
+        -Csetup-args=-Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" \
+        -Csetup-args=-Dglide_path="$GLIDE_PATH" . && \
     uv pip install --system build/src/bindings/python/nixl-meta/nixl-*.whl

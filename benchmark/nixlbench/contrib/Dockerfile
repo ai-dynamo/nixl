@@ -89,6 +89,7 @@ RUN apt-get update -y && \
     cmake \
     libgflags-dev \
     libprotobuf-dev \
+    protobuf-compiler \
     libaio-dev \
     protobuf-compiler-grpc \
     libcpprest-dev \
@@ -185,7 +186,8 @@ ARG DEFAULT_PYTHON_VERSION
 ARG WHL_PYTHON_VERSIONS="3.12"
 ARG WHL_PLATFORM="manylinux_2_39_$ARCH"
 ARG BUILD_TYPE="release"
-ARG LIBFABRIC_VERSION="v1.21.0"
+# GLIDE RDMA requires libfabric API 2.4 or a later 2.x at runtime.
+ARG LIBFABRIC_VERSION="v2.7.0"
 ARG WGET_RETRY_OPTS
 ARG NPROC
 ARG ABSL_TAG="lts_2025_08_14"
@@ -312,6 +314,34 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone https://gi
     make all BUILD_RELEASE=1 BUILD_FOR_UNITEST=0 VERBOSE=1 ALLOW_USE_URING=1 CXX="g++ -std=c++20" && \
     cd ..
 
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH \
+    RUST_VERSION=1.95.0 \
+    RUSTARCH=${ARCH}-unknown-linux-gnu
+
+RUN wget ${WGET_RETRY_OPTS} \
+    "https://static.rust-lang.org/rustup/archive/1.28.1/${RUSTARCH}/rustup-init" \
+    "https://static.rust-lang.org/rustup/archive/1.28.1/${RUSTARCH}/rustup-init.sha256" && \
+    sha256sum -c rustup-init.sha256 && \
+    chmod +x rustup-init && \
+    ./rustup-init -y --no-modify-path --profile minimal --default-toolchain $RUST_VERSION --default-host ${RUSTARCH} && \
+    rm rustup-init* && \
+    chmod -R a+w $RUSTUP_HOME $CARGO_HOME
+
+ARG GLIDE_VERSION="v2.6.0"
+ENV GLIDE_PATH=/opt/glide
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig \
+    git clone --depth 1 --branch "${GLIDE_VERSION}" https://github.com/valkey-io/valkey-glide.git /tmp/valkey-glide && \
+    cd /tmp/valkey-glide/ffi && \
+    cargo build --locked --release --features rdma -j"${NPROC:-$(nproc)}" && \
+    cargo install --locked cbindgen@0.29.4 && \
+    mkdir -p "$GLIDE_PATH/lib" "$GLIDE_PATH/include" "$GLIDE_PATH/proto" && \
+    cp target/release/libglide_ffi.a "$GLIDE_PATH/lib/" && \
+    cbindgen --config cbindgen.toml --crate glide-ffi --lang c --output "$GLIDE_PATH/include/glide_ffi.h" && \
+    cp ../glide-core/src/protobuf/connection_request.proto "$GLIDE_PATH/proto/" && \
+    cd / && rm -rf /tmp/valkey-glide
+
 ENV LD_LIBRARY_PATH=/usr/local/lib:$LD_LIBRARY_PATH
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
@@ -350,10 +380,12 @@ WORKDIR /workspace/nixl
 # meson setup clones the taskflow and prometheus-cpp [wrap-git] subprojects from github.com.
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     mkdir build && \
-    meson setup build --prefix=/usr/local/nixl --buildtype=$BUILD_TYPE && \
+    meson setup build -Dglide_path="$GLIDE_PATH" --prefix=/usr/local/nixl --buildtype=$BUILD_TYPE && \
     cd build && \
     ninja -j${NPROC:-$(nproc)} && \
     ninja install
+
+RUN test -n "$(find /usr/local/nixl -name libplugin_VALKEY.so -print -quit)"
 
 # Fail the build if cuObject acceleration did not make it into the plugin.
 RUN set -e; \
@@ -374,7 +406,7 @@ RUN echo "/usr/local/nixl/lib/$ARCH-linux-gnu" > /etc/ld.so.conf.d/nixl.conf && 
     ldconfig
 
 RUN ./contrib/tomlutil.py --wheel-name nixl-cu13 pyproject.toml && \
-    uv pip install --system . && \
+    uv pip install --system -Csetup-args=-Dglide_path="$GLIDE_PATH" . && \
     uv pip install --system \
         build/src/bindings/python/nixl-meta/nixl-*.whl
 
