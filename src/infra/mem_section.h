@@ -17,13 +17,15 @@
 #ifndef NIXL_SRC_INFRA_MEM_SECTION_H
 #define NIXL_SRC_INFRA_MEM_SECTION_H
 
-#include <vector>
-#include <unordered_map>
-#include <map>
 #include <array>
-#include <string>
-#include <set>
+#include <atomic>
 #include <cassert>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "absl/container/inlined_vector.h"
 #include "nixl_descriptors.h"
@@ -41,6 +43,11 @@ struct nixlEngineDeleter {
 using backend_ptr_t = std::unique_ptr<nixlBackendEngine, nixlEngineDeleter>;
 using backend_map_t = std::unordered_map<nixl_backend_t, backend_ptr_t>;
 
+struct nixlSectionReg {
+    std::atomic<bool> valid{true};
+    std::atomic<size_t> inFlightCount{0};
+};
+
 /**
  * @brief Section descriptor for nixl
  *
@@ -50,6 +57,7 @@ using backend_map_t = std::unordered_map<nixl_backend_t, backend_ptr_t>;
 class nixlSectionDesc : public nixlMetaDesc {
 public:
     nixl_blob_t metaBlob;
+    std::shared_ptr<nixlSectionReg> reg;
 
     using nixlMetaDesc::nixlMetaDesc;
 
@@ -199,19 +207,23 @@ class nixlMemSection {
         const backend_set_t *
         queryBackends(nixl_mem_t mem) const noexcept;
 
-        nixl_status_t populate (const nixl_xfer_dlist_t &query,
-                                nixlBackendEngine* backend,
-                                nixl_meta_dlist_t &resp) const;
+        nixl_status_t
+        populate(const nixl_xfer_dlist_t &query,
+                 nixlBackendEngine *backend,
+                 nixl_meta_dlist_t &resp,
+                 std::vector<std::shared_ptr<nixlSectionReg>> *regs_out = nullptr) const;
 
         nixl_status_t
         populate(const nixl_xfer_dlist_t &query,
                  nixlBackendEngine *backend,
-                 nixl_meta_stride_dlist_t &resp) const;
+                 nixl_meta_stride_dlist_t &resp,
+                 std::vector<std::shared_ptr<nixlSectionReg>> *regs_out = nullptr) const;
 
         nixl_status_t
         populate(const nixl_stride_dlist_t &query,
                  nixlBackendEngine *backend,
-                 nixl_meta_stride_dlist_t &resp) const;
+                 nixl_meta_stride_dlist_t &resp,
+                 std::vector<std::shared_ptr<nixlSectionReg>> *regs_out = nullptr) const;
 
         [[nodiscard]] nixl_status_t
         addElement(const nixlRemoteDesc &query,
@@ -221,23 +233,36 @@ class nixlMemSection {
 
 
 class nixlLocalSection : public nixlMemSection {
-    public:
-        nixl_status_t
-        addDescList(const nixl_reg_dlist_t &mem_elms,
-                    nixlBackendEngine *backend,
-                    nixlSecDescList &remote_self);
+private:
+    uint64_t deregEpoch_{0};
 
-        // Each nixlBasicDesc should be same as original registration region
-        nixl_status_t remDescList (const nixl_reg_dlist_t &mem_elms,
-                                   nixlBackendEngine* backend);
+public:
+    [[nodiscard]] uint64_t
+    deregEpoch() const noexcept {
+        return deregEpoch_;
+    }
 
-        nixl_status_t serialize(nixlSerDes* serializer) const;
+    [[nodiscard]] bool
+    hasActiveXfers(const nixl_reg_dlist_t &mem_elms, nixlBackendEngine *backend) const noexcept;
 
-        nixl_status_t serializePartial(nixlSerDes* serializer,
-                                       const backend_set_t &backends,
-                                       const nixl_reg_dlist_t &mem_elms) const;
+    nixl_status_t
+    addDescList(const nixl_reg_dlist_t &mem_elms,
+                nixlBackendEngine *backend,
+                nixlSecDescList &remote_self);
 
-        ~nixlLocalSection();
+    // Each nixlBasicDesc should be same as original registration region
+    nixl_status_t
+    remDescList(const nixl_reg_dlist_t &mem_elms, nixlBackendEngine *backend);
+
+    nixl_status_t
+    serialize(nixlSerDes *serializer) const;
+
+    nixl_status_t
+    serializePartial(nixlSerDes *serializer,
+                     const backend_set_t &backends,
+                     const nixl_reg_dlist_t &mem_elms) const;
+
+    ~nixlLocalSection();
 };
 
 

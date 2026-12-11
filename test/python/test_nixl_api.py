@@ -1002,3 +1002,49 @@ def test_cancel_xfer_handle_returns_nothing(backend_name):
         agent.release_xfer_handle(handle)
         with pytest.raises(bindings.nixlInvalidParamError):
             agent.cancel_xfer_handle(handle)
+
+
+@pytest.mark.parametrize("op", ["WRITE", "READ"])
+def test_deregister_memory_after_initialize_xfer(two_agents, op):
+    agent1, agent2 = two_agents
+    mem_size = 4096
+    addr1 = utils.malloc_passthru(mem_size)
+    addr2 = utils.malloc_passthru(mem_size)
+
+    reg1 = agent1.get_reg_descs([(addr1, mem_size, 0, "")], mem_type="DRAM")
+    reg2 = agent2.get_reg_descs([(addr2, mem_size, 0, "")], mem_type="DRAM")
+    agent1.register_memory(reg1)
+    agent2.register_memory(reg2)
+    agent1.add_remote_agent(agent2.get_agent_metadata())
+    rereg1 = False
+    try:
+        src = agent1.get_xfer_descs([(addr1, mem_size, 0)], mem_type="DRAM")
+        dst = agent1.get_xfer_descs([(addr2, mem_size, 0)], mem_type="DRAM")
+        handle = agent1.initialize_xfer(op, src, dst, agent2.name)
+
+        agent1.deregister_memory(reg1)
+        with pytest.raises(bindings.nixlNotFoundError):
+            agent1.transfer(handle)
+
+        # Re-registering the same address must not revalidate the stale request.
+        agent1.register_memory(reg1)
+        rereg1 = True
+        with pytest.raises(bindings.nixlNotFoundError):
+            agent1.transfer(handle)
+        agent1.release_xfer_handle(handle)
+
+        fresh_handle = agent1.initialize_xfer(op, src, dst, agent2.name)
+        st = agent1.transfer(fresh_handle)
+        assert st in ("DONE", "PROC")
+        while st == "PROC":
+            st = agent1.check_xfer_state(fresh_handle)
+            assert st in ("DONE", "PROC")
+        assert st == "DONE"
+        agent1.release_xfer_handle(fresh_handle)
+    finally:
+        agent1.remove_remote_agent(agent2.name)
+        if rereg1:
+            agent1.deregister_memory(reg1)
+        agent2.deregister_memory(reg2)
+        utils.free_passthru(addr1)
+        utils.free_passthru(addr2)

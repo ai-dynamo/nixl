@@ -80,9 +80,11 @@ nixlMemSection::queryBackends(const nixl_mem_t mem) const noexcept {
     return &memToBackend[mem];
 }
 
-nixl_status_t nixlMemSection::populate (const nixl_xfer_dlist_t &query,
-                                        nixlBackendEngine* backend,
-                                        nixl_meta_dlist_t &resp) const {
+nixl_status_t
+nixlMemSection::populate(const nixl_xfer_dlist_t &query,
+                         nixlBackendEngine *backend,
+                         nixl_meta_dlist_t &resp,
+                         std::vector<std::shared_ptr<nixlSectionReg>> *regs_out) const {
 
     if ((query.getType() != resp.getType()) || (query.isEmpty())) {
         return NIXL_ERR_INVALID_PARAM;
@@ -98,6 +100,10 @@ nixl_status_t nixlMemSection::populate (const nixl_xfer_dlist_t &query,
 
     resp.clear();
     resp.reserve(query.descCount());
+    if (regs_out != nullptr) {
+        regs_out->clear();
+        regs_out->reserve(query.descCount());
+    }
 
     // Use logN search for the first element, instead of linear search
     int s_index = base.getCoveringIndex(query[0]);
@@ -106,6 +112,9 @@ nixl_status_t nixlMemSection::populate (const nixl_xfer_dlist_t &query,
     }
     const nixlSectionDesc *covering = &base[s_index];
     resp.emplace(query[0].addr, query[0].len, query[0].devId, covering->metadataP);
+    if ((regs_out != nullptr) && covering->reg) {
+        regs_out->push_back(covering->reg);
+    }
     uintptr_t covering_end = rangeEnd(*covering);
 
     for (int i = 1; i < query.descCount(); ++i) {
@@ -114,6 +123,9 @@ nixl_status_t nixlMemSection::populate (const nixl_xfer_dlist_t &query,
             s_index = base.getCoveringIndex(query[i]);
             if (s_index < 0) [[unlikely]] {
                 resp.clear();
+                if (regs_out != nullptr) {
+                    regs_out->clear();
+                }
                 return NIXL_ERR_UNKNOWN;
             }
             covering = &base[s_index];
@@ -126,6 +138,9 @@ nixl_status_t nixlMemSection::populate (const nixl_xfer_dlist_t &query,
                 s_index = base.getCoveringIndex(query[i]);
                 if (s_index < 0) [[unlikely]] {
                     resp.clear();
+                    if (regs_out != nullptr) {
+                        regs_out->clear();
+                    }
                     return NIXL_ERR_UNKNOWN;
                 }
             }
@@ -134,6 +149,11 @@ nixl_status_t nixlMemSection::populate (const nixl_xfer_dlist_t &query,
         }
 
         resp.emplace(query[i].addr, query[i].len, query[i].devId, covering->metadataP);
+        if ((regs_out != nullptr) && covering->reg) {
+            if (regs_out->empty() || (regs_out->back().get() != covering->reg.get())) {
+                regs_out->push_back(covering->reg);
+            }
+        }
     }
     return NIXL_SUCCESS;
 }
@@ -141,7 +161,8 @@ nixl_status_t nixlMemSection::populate (const nixl_xfer_dlist_t &query,
 nixl_status_t
 nixlMemSection::populate(const nixl_xfer_dlist_t &query,
                          nixlBackendEngine *backend,
-                         nixl_meta_stride_dlist_t &resp) const {
+                         nixl_meta_stride_dlist_t &resp,
+                         std::vector<std::shared_ptr<nixlSectionReg>> *regs_out) const {
 
     if ((query.getType() != resp.getType()) || (query.isEmpty())) {
         return NIXL_ERR_INVALID_PARAM;
@@ -157,6 +178,10 @@ nixlMemSection::populate(const nixl_xfer_dlist_t &query,
     const int n = query.descCount();
 
     resp.clear();
+    if (regs_out != nullptr) {
+        regs_out->clear();
+        regs_out->reserve(n);
+    }
 
     int s_index = base.getCoveringIndex(query[0]);
     if (s_index < 0) {
@@ -165,6 +190,7 @@ nixlMemSection::populate(const nixl_xfer_dlist_t &query,
 
     nixlMetaStrideDesc current(
         query[0].addr, query[0].len, query[0].devId, base[s_index].metadataP, query[0].len, 1);
+    const std::shared_ptr<nixlSectionReg> *current_reg = &base[s_index].reg;
     uintptr_t covering_end = rangeEnd(base[s_index]);
     uintptr_t prev_addr = query[0].addr;
 
@@ -180,6 +206,9 @@ nixlMemSection::populate(const nixl_xfer_dlist_t &query,
             }
             if (s_index < 0) {
                 resp.clear();
+                if (regs_out != nullptr) {
+                    regs_out->clear();
+                }
                 return NIXL_ERR_UNKNOWN;
             }
             covering_end = rangeEnd(base[s_index]);
@@ -188,7 +217,8 @@ nixlMemSection::populate(const nixl_xfer_dlist_t &query,
         nixlBackendMD *const meta = base[s_index].metadataP;
 
         bool extends;
-        if ((it.len != current.len) || (it.devId != current.devId) || (meta != current.metadataP)) {
+        if ((it.len != current.len) || (it.devId != current.devId) || (meta != current.metadataP) ||
+            ((regs_out != nullptr) && (base[s_index].reg.get() != current_reg->get()))) {
             extends = false;
         } else if (current.count == 1) {
             extends = (it.addr > prev_addr);
@@ -204,20 +234,28 @@ nixlMemSection::populate(const nixl_xfer_dlist_t &query,
             prev_addr = it.addr;
         } else {
             resp.addDesc(current);
+            if (regs_out != nullptr) {
+                regs_out->push_back(*current_reg);
+            }
             current = nixlMetaStrideDesc(it.addr, it.len, it.devId, meta, it.len, 1);
             current.start_idx = static_cast<size_t>(i);
+            current_reg = &base[s_index].reg;
             prev_addr = it.addr;
         }
     }
 
     resp.addDesc(current);
+    if (regs_out != nullptr) {
+        regs_out->push_back(*current_reg);
+    }
     return NIXL_SUCCESS;
 }
 
 nixl_status_t
 nixlMemSection::populate(const nixl_stride_dlist_t &query,
                          nixlBackendEngine *backend,
-                         nixl_meta_stride_dlist_t &resp) const {
+                         nixl_meta_stride_dlist_t &resp,
+                         std::vector<std::shared_ptr<nixlSectionReg>> *regs_out) const {
 
     if ((query.getType() != resp.getType()) || (query.isEmpty())) {
         return NIXL_ERR_INVALID_PARAM;
@@ -234,6 +272,10 @@ nixlMemSection::populate(const nixl_stride_dlist_t &query,
 
     resp.clear();
     resp.reserve(n);
+    if (regs_out != nullptr) {
+        regs_out->clear();
+        regs_out->reserve(n);
+    }
 
     size_t start_idx = 0;
     for (int i = 0; i < n; ++i) {
@@ -243,6 +285,9 @@ nixlMemSection::populate(const nixl_stride_dlist_t &query,
             run.count - 1 > (UINTPTR_MAX - run.addr - run.len) / run.stride ||
             run.count > SIZE_MAX - start_idx) [[unlikely]] {
             resp.clear();
+            if (regs_out != nullptr) {
+                regs_out->clear();
+            }
             return NIXL_ERR_INVALID_PARAM;
         }
 
@@ -252,12 +297,18 @@ nixlMemSection::populate(const nixl_stride_dlist_t &query,
         const int s_index = base.getCoveringIndex(nixlBasicDesc(run.addr, span_len, run.devId));
         if (s_index < 0) [[unlikely]] {
             resp.clear();
+            if (regs_out != nullptr) {
+                regs_out->clear();
+            }
             return NIXL_ERR_UNKNOWN;
         }
 
         nixlMetaStrideDesc &md = resp.emplace(
             run.addr, run.len, run.devId, base[s_index].metadataP, run.stride, run.count);
         md.start_idx = start_idx;
+        if (regs_out != nullptr) {
+            regs_out->push_back(base[s_index].reg);
+        }
         start_idx += run.count;
     }
 
@@ -338,11 +389,13 @@ nixlLocalSection::addDescList(const nixl_reg_dlist_t &mem_elms,
         }
 
         *lp = mem; // Copy the basic desc part
+        local_sec.reg = std::make_shared<nixlSectionReg>();
 
         local_batch.push_back(local_sec);
 
         if (backend->supportsLocal()) {
             *rp = *lp;
+            self_sec.reg = local_sec.reg;
             self_batch.push_back(self_sec);
         }
     }
@@ -366,6 +419,29 @@ nixlLocalSection::addDescList(const nixl_reg_dlist_t &mem_elms,
         }
     }
     return ret;
+}
+
+bool
+nixlLocalSection::hasActiveXfers(const nixl_reg_dlist_t &mem_elms,
+                                 nixlBackendEngine *backend) const noexcept {
+    if (!backend) {
+        return false;
+    }
+    const section_key_t sec_key(mem_elms.getType(), backend);
+    const auto it = sectionMap.find(sec_key);
+    if (it == sectionMap.end()) {
+        return false;
+    }
+
+    const nixlSecDescList &target = it->second;
+    for (const auto &elm : mem_elms) {
+        const int index = target.getIndex(elm);
+        if ((index >= 0) && target[index].reg &&
+            (target[index].reg->inFlightCount.load(std::memory_order_acquire) > 0)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 nixl_status_t nixlLocalSection::remDescList (const nixl_reg_dlist_t &mem_elms,
@@ -394,9 +470,15 @@ nixl_status_t nixlLocalSection::remDescList (const nixl_reg_dlist_t &mem_elms,
     }
 
     for (size_t idx : indices) {
+        if (target[idx].reg) {
+            target[idx].reg->valid.store(false, std::memory_order_release);
+        }
         backend->deregisterMem(target[idx].metadataP);
     }
 
+    if (!indices.empty()) {
+        ++deregEpoch_;
+    }
     target.remDescs(std::move(indices));
 
     if (target.isEmpty()) {
@@ -656,6 +738,9 @@ nixlRemoteSection::removeLocalData(const nixl_reg_dlist_t &mem_elms, nixlBackend
     }
 
     for (size_t idx : indices) {
+        if (target[idx].reg) {
+            target[idx].reg->valid.store(false, std::memory_order_release);
+        }
         backend.unloadMD(target[idx].metadataP);
     }
 

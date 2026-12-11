@@ -22,7 +22,9 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
+#include "absl/container/inlined_vector.h"
 #include "nixl_types.h"
 #include "backend_engine.h"
 #include "telemetry.h"
@@ -36,6 +38,7 @@ enum nixl_telemetry_stat_status_t {
 };
 
 class nixlRemoteSection;
+struct nixlSectionReg;
 
 // Weak ref to the owning remote section: expires when that registration generation is
 // invalidated or replaced, which is the staleness signal for handles created against it.
@@ -60,11 +63,7 @@ public:
     void
     operator=(const nixlXferReqH &) = delete;
 
-    ~nixlXferReqH() {
-        if ((backendHandle != nullptr) && (engine != nullptr)) {
-            engine->releaseReqH(backendHandle);
-        }
-    }
+    ~nixlXferReqH();
 
     void
     updateRequestStats(nixlTelemetry *telemetry, nixl_telemetry_stat_status_t stat_status);
@@ -93,8 +92,15 @@ public:
 
 private:
     void
+    syncInFlight(bool active) noexcept;
+
+    [[nodiscard]] bool
+    hasInvalidLocalReg(uint64_t current_epoch) const noexcept;
+
+    void
     setStatus(nixl_status_t new_status) {
         status = new_status;
+        syncInFlight(new_status == NIXL_IN_PROG);
         if (status == NIXL_SUCCESS) {
             traceable_.trace(nixl::trace::Record::XferComplete);
         } else if (status < 0) {
@@ -120,20 +126,30 @@ private:
 
     nixl_xfer_telem_t telemetry;
     nixlTime::nixlDuration timer;
+
+    uint64_t localDeregEpoch = 0;
+    absl::InlinedVector<std::shared_ptr<nixlSectionReg>, 2> localRegs;
+    bool inFlight_ = false;
 };
 
 struct nixlDlistH {
     using descs_t =
         std::unordered_map<nixlBackendEngine *, std::unique_ptr<nixl_meta_stride_dlist_t>>;
+    using regs_t =
+        std::unordered_map<nixlBackendEngine *, std::vector<std::shared_ptr<nixlSectionReg>>>;
 
     nixlDlistH(const std::string &remote_agent,
                descs_t &&descs,
-               const nixl_remote_section_weak_t &remote_section_ref);
+               const nixl_remote_section_weak_t &remote_section_ref,
+               uint64_t local_dereg_epoch = 0,
+               regs_t &&local_regs = {});
 
     const std::string remoteAgent; // Empty means "local".
     const descs_t descs;
     // Empty for local descriptor lists.
     const nixl_remote_section_weak_t remoteSectionRef;
+    const uint64_t localDeregEpoch;
+    const regs_t localRegs;
 };
 
 #endif

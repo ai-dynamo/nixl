@@ -148,6 +148,20 @@ private:
     size_t chunkEnd_ = 0;
 };
 
+void
+appendUniqueReg(absl::InlinedVector<std::shared_ptr<nixlSectionReg>, 2> &out,
+                const std::shared_ptr<nixlSectionReg> &reg) {
+    if (!reg) {
+        return;
+    }
+    for (const auto &existing : out) {
+        if (existing.get() == reg.get()) {
+            return;
+        }
+    }
+    out.push_back(reg);
+}
+
 // Builds the transfer descriptors, merging consecutive pairs inside dense stride runs.
 // Inlined or IPA-cloned into its single caller, the merge loop gets slower code.
 [[gnu::noinline, gnu::noclone]] nixl_status_t
@@ -158,7 +172,10 @@ mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
              bool skip_desc_merge,
              nixl_meta_dlist_t &initiator_descs,
              nixl_meta_dlist_t &target_descs,
-             size_t &total_bytes) {
+             size_t &total_bytes,
+             const std::vector<std::shared_ptr<nixlSectionReg>> *local_regs = nullptr,
+             const std::vector<std::shared_ptr<nixlSectionReg>> *remote_regs = nullptr,
+             absl::InlinedVector<std::shared_ptr<nixlSectionReg>, 2> *used_regs_out = nullptr) {
     const size_t desc_count = local_indices.size();
     // Compared as unsigned, so that the difference of two indices wraps instead of overflowing.
     auto local = reinterpret_cast<const unsigned *>(local_indices.data());
@@ -200,6 +217,29 @@ mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
             }
             local_run = &local_descs.find(local_idx, local_run_size);
             remote_run = &remote_descs.find(remote_idx, remote_run_size);
+            if (local_regs != nullptr) {
+                const auto &reg = (*local_regs)[static_cast<size_t>(local_run - &local_descs[0])];
+                if (!reg || !reg->valid.load(std::memory_order_acquire)) {
+                    NIXL_ERROR_FUNC << "local memory was deregistered after prepped descriptor "
+                                       "list creation; prepped descriptor lists must be re-created";
+                    return NIXL_ERR_NOT_FOUND;
+                }
+                if (used_regs_out != nullptr) {
+                    appendUniqueReg(*used_regs_out, reg);
+                }
+            }
+            if (remote_regs != nullptr) {
+                const auto &reg =
+                    (*remote_regs)[static_cast<size_t>(remote_run - &remote_descs[0])];
+                if (!reg || !reg->valid.load(std::memory_order_acquire)) {
+                    NIXL_ERROR_FUNC << "local memory was deregistered after prepped descriptor "
+                                       "list creation; prepped descriptor lists must be re-created";
+                    return NIXL_ERR_NOT_FOUND;
+                }
+                if (used_regs_out != nullptr) {
+                    appendUniqueReg(*used_regs_out, reg);
+                }
+            }
             if (local_run->len != remote_run->len) {
                 NIXL_ERROR_FUNC << "length mismatch at index " << i << " with local index "
                                 << local_indices[i] << " and remote index " << remote_indices[i];
@@ -255,6 +295,43 @@ nixlXferReqH::nixlXferReqH(const std::string &remote_agent,
     targetDescs.reserve(desc_count);
 }
 
+nixlXferReqH::~nixlXferReqH() {
+    syncInFlight(false);
+    if ((backendHandle != nullptr) && (engine != nullptr)) {
+        engine->releaseReqH(backendHandle);
+    }
+}
+
+void
+nixlXferReqH::syncInFlight(bool active) noexcept {
+    if (active == inFlight_) {
+        return;
+    }
+    inFlight_ = active;
+    for (const auto &reg : localRegs) {
+        if (reg) {
+            if (active) {
+                reg->inFlightCount.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                reg->inFlightCount.fetch_sub(1, std::memory_order_release);
+            }
+        }
+    }
+}
+
+bool
+nixlXferReqH::hasInvalidLocalReg(uint64_t current_epoch) const noexcept {
+    if (localDeregEpoch == current_epoch) [[likely]] {
+        return false;
+    }
+    for (const auto &reg : localRegs) {
+        if (!reg || !reg->valid.load(std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void
 nixlXferReqH::updateRequestStats(nixlTelemetry *telemetry_pub,
                                  nixl_telemetry_stat_status_t stat_status) {
@@ -284,10 +361,14 @@ nixlXferReqH::updateRequestStats(nixlTelemetry *telemetry_pub,
 
 nixlDlistH::nixlDlistH(const std::string &remote_agent,
                        descs_t &&descs,
-                       const nixl_remote_section_weak_t &remote_section_ref)
+                       const nixl_remote_section_weak_t &remote_section_ref,
+                       uint64_t local_dereg_epoch,
+                       regs_t &&local_regs)
     : remoteAgent(remote_agent),
       descs(std::move(descs)),
-      remoteSectionRef(remote_section_ref) {}
+      remoteSectionRef(remote_section_ref),
+      localDeregEpoch(local_dereg_epoch),
+      localRegs(std::move(local_regs)) {}
 
 /*** nixlAgentData constructor/destructor, as part of nixlAgent's ***/
 
@@ -722,6 +803,13 @@ nixlAgent::deregisterMem(const nixl_reg_dlist_t &descs,
             backend_set.insert(elm->getEngine());
     }
 
+    for (auto &backend : backend_set) {
+        if (data->localSection_.hasActiveXfers(descs, backend)) {
+            NIXL_ERROR_FUNC << "cannot deregister memory with active transfers in progress";
+            return NIXL_ERR_REPOST_ACTIVE;
+        }
+    }
+
     // Doing best effort, and returning err if any
     for (auto &backend : backend_set) {
         if (backend->supportsLocal()) {
@@ -849,15 +937,22 @@ nixlAgentData::prepXferDlist(const std::string &agent_name,
     // TODO [Perf]: Avoid heap allocation on the datapath, maybe use a mem pool
 
     nixlDlistH::descs_t dlists;
+    nixlDlistH::regs_t regs_map;
+    const bool track_local_regs = init_side || (agent_name == name_);
 
     for (const auto &backend : *backend_set) {
         nixl_meta_stride_dlist_t dlist(descs.getType());
-        if (section.populate(descs, backend, dlist) == NIXL_SUCCESS) {
+        std::vector<std::shared_ptr<nixlSectionReg>> regs;
+        if (section.populate(descs, backend, dlist, track_local_regs ? &regs : nullptr) ==
+            NIXL_SUCCESS) {
             NIXL_DEBUG << "backend " << backend->getType() << ": prepared " << descs.descCount()
                        << " descriptors into " << dlist.descCount() << " strides";
 
             dlists.try_emplace(backend,
                                std::make_unique<nixl_meta_stride_dlist_t>(std::move(dlist)));
+            if (track_local_regs) {
+                regs_map.try_emplace(backend, std::move(regs));
+            }
         }
     }
 
@@ -874,10 +969,11 @@ nixlAgentData::prepXferDlist(const std::string &agent_name,
         return NIXL_ERR_NOT_FOUND;
     }
 
-    dlist_hndl =
-        new nixlDlistH(agent_name,
-                       std::move(dlists),
-                       init_side ? std::weak_ptr<nixlRemoteSection>() : rem_sec_it->second);
+    dlist_hndl = new nixlDlistH(agent_name,
+                                std::move(dlists),
+                                init_side ? std::weak_ptr<nixlRemoteSection>() : rem_sec_it->second,
+                                track_local_regs ? localSection_.deregEpoch() : 0,
+                                std::move(regs_map));
     return NIXL_SUCCESS;
 }
 
@@ -1009,6 +1105,17 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
                             Record::MakeXferReq,
                             {AttributeKey::DescCount, local_indices.size()});
 
+    const auto local_regs_it = local_side.localRegs.find(backend);
+    const std::vector<std::shared_ptr<nixlSectionReg>> *local_regs =
+        (local_regs_it != local_side.localRegs.end()) ? &local_regs_it->second : nullptr;
+    const std::vector<std::shared_ptr<nixlSectionReg>> *remote_regs = nullptr;
+    if (remote_side.remoteAgent == data->name_) {
+        const auto remote_regs_it = remote_side.localRegs.find(backend);
+        if (remote_regs_it != remote_side.localRegs.end()) {
+            remote_regs = &remote_regs_it->second;
+        }
+    }
+
     size_t total_bytes = 0;
     const bool skip_desc_merge = extra_params && extra_params->skipDescMerge;
     ret = mergeIndices(local_descs,
@@ -1018,10 +1125,17 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
                        skip_desc_merge,
                        handle->initiatorDescs,
                        handle->targetDescs,
-                       total_bytes);
+                       total_bytes,
+                       local_regs,
+                       remote_regs,
+                       &handle->localRegs);
     if (ret != NIXL_SUCCESS) {
+        if (ret == NIXL_ERR_NOT_FOUND) {
+            data->addErrorTelemetry(ret);
+        }
         return ret;
     }
+    handle->localDeregEpoch = data->localSection_.deregEpoch();
 
     NIXL_DEBUG << "makeXfer bytes: " << total_bytes
                << ", descs: " << handle->initiatorDescs.descCount() << ", indices: " << desc_count;
@@ -1108,17 +1222,30 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
                             {AttributeKey::RemoteAgent, remote_agent},
                             {AttributeKey::DescCount, local_descs.descCount()});
 
-    const nixl_status_t select_ret = data->selectBackendAndPopulateDescs(extra_params,
-                                                                         local_descs,
-                                                                         remote_descs,
-                                                                         *rem_sec_it->second,
-                                                                         handle->engine,
-                                                                         handle->initiatorDescs,
-                                                                         handle->targetDescs);
+    std::vector<std::shared_ptr<nixlSectionReg>> local_regs;
+    std::vector<std::shared_ptr<nixlSectionReg>> remote_regs;
+    const bool self_transfer = (remote_agent == data->name_);
+    const nixl_status_t select_ret =
+        data->selectBackendAndPopulateDescs(extra_params,
+                                            local_descs,
+                                            remote_descs,
+                                            *rem_sec_it->second,
+                                            handle->engine,
+                                            handle->initiatorDescs,
+                                            handle->targetDescs,
+                                            &local_regs,
+                                            self_transfer ? &remote_regs : nullptr);
     if (select_ret != NIXL_SUCCESS) {
         data->addErrorTelemetry(select_ret);
         return select_ret;
     }
+    for (const auto &reg : local_regs) {
+        appendUniqueReg(handle->localRegs, reg);
+    }
+    for (const auto &reg : remote_regs) {
+        appendUniqueReg(handle->localRegs, reg);
+    }
+    handle->localDeregEpoch = data->localSection_.deregEpoch();
 
     if (extra_params) {
         if (extra_params->customParam.length() > 0)
@@ -1179,6 +1306,13 @@ nixlAgent::estimateXferCost(const nixlXferReqH *req_hndl,
         return NIXL_ERR_NOT_FOUND;
     }
 
+    if (req_hndl->hasInvalidLocalReg(data->localSection_.deregEpoch())) {
+        NIXL_ERROR_FUNC << "invalid request handle, local memory was deregistered after "
+                           "transfer request creation";
+        data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
+        return NIXL_ERR_NOT_FOUND;
+    }
+
     if (!req_hndl->engine) {
         NIXL_ERROR_FUNC << "invalid request handle: engine is null";
         data->addErrorTelemetry(NIXL_ERR_UNKNOWN);
@@ -1227,6 +1361,13 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
     if (!req_hndl->remoteSection || !req_hndl->remoteSection->isValid()) {
         NIXL_ERROR_FUNC << "remote agent '" << req_hndl->remoteAgent
                         << "' was invalidated or re-registered after transfer request creation; "
+                           "not posting stale handle";
+        data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
+        return NIXL_ERR_NOT_FOUND;
+    }
+
+    if (req_hndl->hasInvalidLocalReg(data->localSection_.deregEpoch())) {
+        NIXL_ERROR_FUNC << "local memory was deregistered after transfer request creation; "
                            "not posting stale handle";
         data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
         return NIXL_ERR_NOT_FOUND;
@@ -2046,13 +2187,16 @@ nixlAgentData::getBackends(const nixl_opt_args_t *opt_args,
 }
 
 nixl_status_t
-nixlAgentData::selectBackendAndPopulateDescs(const nixl_opt_args_t *extra_params,
-                                             const nixl_xfer_dlist_t &local_descs,
-                                             const nixl_xfer_dlist_t &remote_descs,
-                                             const nixlRemoteSection &remote_section,
-                                             nixlBackendEngine *&engine,
-                                             nixl_meta_dlist_t &initiator_descs,
-                                             nixl_meta_dlist_t &target_descs) const {
+nixlAgentData::selectBackendAndPopulateDescs(
+    const nixl_opt_args_t *extra_params,
+    const nixl_xfer_dlist_t &local_descs,
+    const nixl_xfer_dlist_t &remote_descs,
+    const nixlRemoteSection &remote_section,
+    nixlBackendEngine *&engine,
+    nixl_meta_dlist_t &initiator_descs,
+    nixl_meta_dlist_t &target_descs,
+    std::vector<std::shared_ptr<nixlSectionReg>> *local_regs_out,
+    std::vector<std::shared_ptr<nixlSectionReg>> *remote_regs_out) const {
     const bool requested = extra_params && !extra_params->backends.empty();
     backend_mask_t backends = getBackends(extra_params, localSection_, local_descs.getType());
     if (!requested) {
@@ -2074,8 +2218,10 @@ nixlAgentData::selectBackendAndPopulateDescs(const nixl_opt_args_t *extra_params
             continue;
         }
         // If populate fails, it clears the resp before return
-        const auto ret1 = localSection_.populate(local_descs, backend, initiator_descs);
-        const auto ret2 = remote_section.populate(remote_descs, backend, target_descs);
+        const auto ret1 =
+            localSection_.populate(local_descs, backend, initiator_descs, local_regs_out);
+        const auto ret2 =
+            remote_section.populate(remote_descs, backend, target_descs, remote_regs_out);
 
         if ((ret1 == NIXL_SUCCESS) && (ret2 == NIXL_SUCCESS)) {
             NIXL_DEBUG << "Selected backend: " << backend->getType();
@@ -2084,6 +2230,12 @@ nixlAgentData::selectBackendAndPopulateDescs(const nixl_opt_args_t *extra_params
         }
     }
 
+    if (local_regs_out != nullptr) {
+        local_regs_out->clear();
+    }
+    if (remote_regs_out != nullptr) {
+        remote_regs_out->clear();
+    }
     NIXL_ERROR_FUNC << "no " << backend_str
                     << " has the required registrations to be able to do the transfer";
     return NIXL_ERR_NOT_FOUND;
