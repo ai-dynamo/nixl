@@ -94,7 +94,7 @@ get(int fd) {
     return data;
 }
 
-struct Agent {
+struct replayAgent {
     std::unique_ptr<nixlAgent> api;
     nixl_reg_dlist_t reg{VRAM_SEG};
     void *data = nullptr, *marker = nullptr;
@@ -140,7 +140,7 @@ main(int argc, char **argv) {
                   << P << " reposts=" << replays << " standalone=" << standalone
                   << " layer_mrs=" << layerMrs << " cpu=" << sched_getcpu() << std::endl;
         gpu(cudaSetDevice(0));
-        std::array<Agent, P> agents;
+        std::array<replayAgent, P> agents;
         const size_t bytes = L * S * R * W * (sender ? P : 1);
         for (size_t i = 0; i < (sender ? 1 : P); ++i) {
             auto &a = agents[i];
