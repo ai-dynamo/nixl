@@ -528,8 +528,10 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
             docaSlotDesc *request = &xfer_req_ring[pos];
             bool send_notification = false;
             if ((active & (1U << pos)) != 0U &&
-                (cuda::atomic_ref<uint32_t, cuda::thread_scope_device>(gpu_state->inflight)
-                     .load(cuda::std::memory_order_acquire) &
+                ((progress_owners == 1 ?
+                      active :
+                      cuda::atomic_ref<uint32_t, cuda::thread_scope_device>(gpu_state->inflight)
+                          .load(cuda::std::memory_order_acquire)) &
                  request->wait_completion_mask) == 0U) {
                 const int poll_status =
                     nixl_gpunetio_dev_poll_one_cq_at<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
