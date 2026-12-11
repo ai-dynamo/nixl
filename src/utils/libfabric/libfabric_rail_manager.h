@@ -24,6 +24,7 @@
 #include <unordered_set>
 #include <functional>
 #include <mutex>
+#include <array>
 #include <atomic>
 #include "libfabric_rail.h"
 
@@ -35,6 +36,16 @@
 #include <cuda_runtime.h>
 #endif
 #endif
+
+/** WRITEs prepared for one rail but not yet posted, so that a FI_MORE group is posted under a
+ * single endpoint-lock hold (see nixlLibfabricRail::postWriteBatch). Each entry owns its
+ * request until the batch is flushed or discarded.
+ */
+struct nixlLibfabricWriteBatch {
+    size_t rail_id = 0;
+    size_t count = 0;
+    std::array<nixlLibfabricPostRequest, NIXL_LIBFABRIC_FI_MORE_BATCH_SIZE> writes{};
+};
 
 // Forward declarations
 class nixlLibfabricTopology;
@@ -76,9 +87,11 @@ public:
     /** Initialize rail manager with topology discovery and create rails based on available
      * network devices
      * @param striping_threshold Size threshold for enabling multi-rail striping
+     * @param custom_params Backend parameters read during topology discovery
      * @throws std::runtime_error if initialization fails
      */
-    nixlLibfabricRailManager(size_t striping_threshold);
+    nixlLibfabricRailManager(size_t striping_threshold,
+                             const nixl_b_params_t &custom_params = nixl_b_params_t());
     /** Destroy rail manager and cleanup all resources */
     ~nixlLibfabricRailManager();
 
@@ -104,6 +117,11 @@ public:
      * NUMA node, and subsequently, if still not reaching user-specified limit, spills over to
      * adjacent NUMA nodes if required. If user override exceeds total machine network capacity,
      * then all rails will be used for DRAM_SEG memory type.
+     *
+     * - striping_threshold (matching environment variable NIXL_LIBFABRIC_STRIPING_THRESHOLD):
+     * Transfer size in bytes from which a transfer is split across all the rails selected for its
+     * buffer, instead of being posted on one of them. If not specified, the value given to the
+     * constructor is used.
      */
     nixl_status_t
     init(const nixl_b_params_t &custom_params);
@@ -225,6 +243,10 @@ public:
      *        Defaults to false so an unmarked descriptor flushes safely.
      * @param device_id Device id when multi-GPU is enabled.
      * @param is_cuda_device Specifies whether this is CUDA-VRAM transfer.
+     * @param write_batch Progress-thread-off only: when non-null, a non-striped WRITE is
+     *        prepared now but posted when its FI_MORE group ends (apply_fi_more false), when
+     *        the next write goes to another rail, or by flushWriteBatch(). submitted_count_out
+     *        then counts the writes actually posted during this call.
      * @return NIXL_SUCCESS on success, error code on failure
      */
     nixl_status_t
@@ -245,7 +267,18 @@ public:
                              size_t base_offset,
                              bool apply_fi_more = false,
                              int device_id = -1,
-                             bool is_cuda_vram = false);
+                             bool is_cuda_vram = false,
+                             nixlLibfabricWriteBatch *write_batch = nullptr);
+
+    /** Post every write held in @p batch and empty it.
+     * @param posted_out Number of writes posted. On failure the unposted requests are released.
+     */
+    nixl_status_t
+    flushWriteBatch(nixlLibfabricWriteBatch &batch, size_t &posted_out);
+
+    /** Release the requests of every unposted write in @p batch and empty it (error paths). */
+    void
+    discardWriteBatch(nixlLibfabricWriteBatch &batch);
 
     void
     deferTransferRequest(nixlLibfabricReq::OpType op_type,
@@ -263,13 +296,15 @@ public:
     reserveBaseOffset();
 
     /** True when a transfer of this size across this many rails is striped (split across the
-     *  rails) rather than posted on a single rail.
+     *  rails) rather than posted on a single rail. A transfer smaller than the rail count is
+     *  never striped, because it cannot give every rail a chunk.
      * @param transfer_size Size of the transfer in bytes
      * @param rail_count Number of rails selected for the transfer
      */
     bool
     usesStriping(size_t transfer_size, size_t rail_count) const {
-        return transfer_size >= striping_threshold_ && rail_count > 1;
+        return transfer_size >= striping_threshold_ && rail_count > 1 &&
+            transfer_size >= rail_count;
     }
 
     // Control Message APIs

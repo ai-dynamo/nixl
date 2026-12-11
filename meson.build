@@ -29,7 +29,7 @@ if enable_plugins_opt != '' and disable_plugins_opt != ''
     error('Cannot specify both enable_plugins and disable_plugins options')
 endif
 
-all_plugins = ['UCX', 'LIBFABRIC', 'POSIX', 'OBJ', 'REDIS', 'DAOS', 'GDS', 'GDS_MT', 'AIS', 'MOONCAKE', 'HF3FS', 'GUSLI', 'GPUNETIO', 'UCCL', 'AZURE_BLOB', 'INFINIA', 'TELEMETRY_DOCA', 'DOCA_MEMOS']
+all_plugins = ['UCX', 'LIBFABRIC', 'POSIX', 'OBJ', 'REDIS', 'WQS', 'DAOS', 'GDS', 'GDS_MT', 'AIS', 'MOONCAKE', 'HF3FS', 'GUSLI', 'GPUNETIO', 'UCCL', 'AZURE_BLOB', 'INFINIA', 'TELEMETRY_DOCA', 'DOCA_MEMOS']
 
 enabled_plugins = {}
 
@@ -273,7 +273,7 @@ if cuda_dep.found()
 
     cuda_arch_list = get_option('nixl_cuda_arch_list').strip()
     if cuda_arch_list == 'auto'
-        if get_option('build_nixl_ep')
+        if get_option('build_nixl_ep') or get_option('build_nixl_ep_runtime')
             cuda_arch_list = '90,100,103,120'
         else
             cuda_arch_list = '80,86,89,90,100,103,120'
@@ -339,7 +339,7 @@ if cuda_dep.found()
     endif
     message('nvcc version: ' + nvcc.version())
     message('CUDA targets: ' + ', '.join(selected_cuda_archs) + ' + ' + nvcc_ptx_arch)
-    doca_gpunetio_dep = dependency('doca-gpunetio', version : '>=3.5', required : false)
+    doca_gpunetio_dep = dependency('doca-gpunetio', version : '>=3.5', required : get_option('gpunetio_device_api').enabled())
 
     # Set the Python CUDA-specific wheel directory
     cuda_version_major = nvcc.version().split('.')[0]
@@ -486,6 +486,17 @@ else
   ucx_dep = dependency('ucx', modules: ['ucx::ucs', 'ucx::ucp', 'ucx::uct'], required: false)
 endif
 
+have_ucx_err_handling_failover = false
+if ucx_dep.found()
+  have_ucx_err_handling_failover = cpp.has_header_symbol(
+    'ucp/api/ucp.h', 'UCP_ERR_HANDLING_MODE_FAILOVER',
+    dependencies: ucx_dep)
+  if have_ucx_err_handling_failover
+    add_project_arguments('-DHAVE_UCX_ERR_HANDLING_FAILOVER', language: 'cpp')
+  endif
+endif
+message('UCX error-handling failover:', have_ucx_err_handling_failover)
+
 libfabric_path = get_option('libfabric_path')
 if libfabric_path != ''
   libfabric_lib_path = libfabric_path + '/lib'
@@ -574,8 +585,8 @@ endif
 # ---- Tracing (nixl::trace) -------------------------------------------------
 # Two gates: build/packaging (which backend plugins are built, as separate .so
 # modules under src/plugins/tracing) and runtime (which built plugins the caller
-# activates via NIXL_TRACE_BACKENDS / nsys auto-load). The facade itself is
-# always compiled into libnixl.
+# activates via NIXL_TRACE_BACKENDS / nsys auto-load). With with_trace=false the
+# facade is not compiled at all.
 nixl_trace_enabled = get_option('with_trace')
 nixl_trace_nvtx_enabled = false
 
@@ -657,7 +668,7 @@ utils_inc_dirs = include_directories('src/utils')
 nixl_device_api_inc_dirs = [nixl_device_inc_dirs, utils_inc_dirs]
 
 subdir('src')
-if get_option('build_nixl_ep')
+if get_option('build_nixl_ep_runtime')
   subdir('runtime/ep')
 endif
 if get_option('build_tests') and get_option('buildtype') != 'release'

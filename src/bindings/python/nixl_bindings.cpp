@@ -26,6 +26,7 @@
 #include <span>
 
 #include "nixl.h"
+#include "gpu/device_types.cuh"
 #include "serdes/serdes.h"
 
 namespace py = pybind11;
@@ -234,6 +235,14 @@ PYBIND11_MODULE(_bindings, m) {
 #else
     m.attr("HAVE_UCX_GPU_DEVICE_API") = false;
 #endif
+
+    py::enum_<nixl_gpu_level_t>(m, "nixl_gpu_level_t")
+        .value("THREAD", nixl_gpu_level_t::THREAD)
+        .value("WARP", nixl_gpu_level_t::WARP)
+        .value("BLOCK", nixl_gpu_level_t::BLOCK)
+        .value("GRID", nixl_gpu_level_t::GRID);
+    m.attr("NIXL_GPU_DEFER") = nixl_gpu_flags::defer;
+    m.attr("NIXL_GPU_REQUEST_BYTES") = sizeof(nixlGpuXferStatusH);
 
     // cast types
     py::enum_<nixl_thread_sync_t>(m, "nixl_thread_sync_t")
@@ -636,6 +645,22 @@ PYBIND11_MODULE(_bindings, m) {
             },
             py::call_guard<py::gil_scoped_release>())
         .def(
+            "getBackendCapabilities",
+            [](nixlAgent &agent, uintptr_t backend) -> std::vector<std::string> {
+                const nixl_backend_capability_t capabilities =
+                    agent.getBackendCapabilities((nixlBackendH *)backend);
+                // One name per set flag, in bit order.
+                std::vector<std::string> names;
+                for (uint64_t bit = 1; bit != 0; bit <<= 1) {
+                    const auto flag = static_cast<nixl_backend_capability_t>(bit);
+                    if ((capabilities & flag) != nixl_backend_capability_t::NONE) {
+                        names.emplace_back(nixlEnumStrings::backendCapabilityStr(flag));
+                    }
+                }
+                return names;
+            },
+            py::call_guard<py::gil_scoped_release>())
+        .def(
             "createBackend",
             [](nixlAgent &agent,
                const nixl_backend_t &type,
@@ -929,6 +954,16 @@ PYBIND11_MODULE(_bindings, m) {
                 throw_nixl_exception(agent.queryXferBackend((nixlXferReqH *)reqh, backend));
                 return (uintptr_t)backend;
             },
+            py::call_guard<py::gil_scoped_release>())
+        .def(
+            "cancelXferReq",
+            [](nixlAgent &agent, uintptr_t reqh) {
+                if (!reqh) {
+                    throw nixlInvalidParamError("transfer request handle is null");
+                }
+                agent.cancelXferReq(*(nixlXferReqH *)reqh);
+            },
+            py::arg("reqh"),
             py::call_guard<py::gil_scoped_release>())
         .def(
             "releaseXferReq",
