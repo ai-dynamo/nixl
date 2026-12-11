@@ -983,6 +983,66 @@ TEST_P(TestTransferTelemetry, GetXferTelemetryDisabled) {
     EXPECT_LE(lig.getIgnoredCount(), 1);
 }
 
+TEST_P(TestTransfer, DrainAfterInvalidationWithNotification) {
+    constexpr size_t size = 4096;
+    constexpr size_t count = 8;
+    constexpr nixl_mem_t mem_type = DRAM_SEG;
+
+    std::vector<MemBuffer> local_buffers, remote_buffers;
+    createRegisteredMem(getAgent(0), size, count, mem_type, local_buffers);
+    createRegisteredMem(getAgent(1), size, count, mem_type, remote_buffers);
+
+    uint32_t seed = 1;
+    for (const auto op : {NIXL_WRITE, NIXL_READ}) {
+        exchangeMD(0, 1);
+
+        const auto &src = (op == NIXL_WRITE) ? local_buffers : remote_buffers;
+        const auto &dst = (op == NIXL_WRITE) ? remote_buffers : local_buffers;
+        fillPayloads(src, ++seed);
+        fillPayloads(dst, 0);
+
+        const std::string notif_msg = absl::StrFormat("drain-notif-%d", static_cast<int>(op));
+        nixl_opt_args_t extra_params;
+        extra_params.notif = notif_msg;
+
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(NIXL_SUCCESS,
+                  getAgent(0).createXferReq(op,
+                                            makeDescList<nixlBasicDesc>(local_buffers, mem_type),
+                                            makeDescList<nixlBasicDesc>(remote_buffers, mem_type),
+                                            getAgentName(1),
+                                            req,
+                                            &extra_params));
+
+        nixl_status_t status = getAgent(0).postXferReq(req);
+        ASSERT_TRUE((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG));
+
+        // Invalidating remote metadata while a transfer is active must succeed and
+        // allow the in-flight request and its peer notification to drain cleanly.
+        ASSERT_EQ(NIXL_SUCCESS, getAgent(0).invalidateRemoteMD(getAgentName(1)));
+
+        nixl_notifs_t notif_map;
+        ASSERT_TRUE(wait_until_true([&]() {
+            if (status == NIXL_IN_PROG) {
+                status = getAgent(0).getXferStatus(req);
+            }
+            if (!isProgressThreadEnabled()) {
+                EXPECT_EQ(NIXL_SUCCESS, getAgent(1).getNotifs(notif_map));
+            }
+            return status != NIXL_IN_PROG;
+        }));
+        ASSERT_EQ(NIXL_SUCCESS, status);
+        checkPayloads(dst, seed);
+        verifyNotifs(getAgent(1), getAgentName(0), 1, notif_msg, std::move(notif_map), &getAgent(0));
+
+        ASSERT_EQ(NIXL_SUCCESS, getAgent(0).releaseXferReq(req));
+        ASSERT_EQ(NIXL_SUCCESS, getAgent(1).invalidateRemoteMD(getAgentName(0)));
+    }
+
+    deregisterMem(getAgent(0), local_buffers, mem_type);
+    deregisterMem(getAgent(1), remote_buffers, mem_type);
+}
+
 NIXL_INSTANTIATE_TEST(ucx, TestTransfer, "UCX", true, 2, 0, "");
 NIXL_INSTANTIATE_TEST(ucx_no_pt, TestTransfer, "UCX", false, 2, 0, "");
 NIXL_INSTANTIATE_TEST(ucx_threadpool, TestTransfer, "UCX", true, 6, 4, "");

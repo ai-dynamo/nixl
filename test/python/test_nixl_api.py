@@ -1002,3 +1002,59 @@ def test_cancel_xfer_handle_returns_nothing(backend_name):
         agent.release_xfer_handle(handle)
         with pytest.raises(bindings.nixlInvalidParamError):
             agent.cancel_xfer_handle(handle)
+
+
+@pytest.mark.parametrize("op", ["WRITE", "READ"])
+def test_remove_remote_agent_during_inflight_xfer(two_agents, op):
+    agent1, agent2 = two_agents
+    num_elems = 1024 * 1024
+    local_tensor = (
+        torch.arange(num_elems, dtype=torch.int32)
+        if op == "WRITE"
+        else torch.zeros(num_elems, dtype=torch.int32)
+    )
+    remote_tensor = (
+        torch.zeros(num_elems, dtype=torch.int32)
+        if op == "WRITE"
+        else torch.arange(num_elems, dtype=torch.int32)
+    )
+
+    reg1 = agent1.register_memory(local_tensor)
+    reg2 = agent2.register_memory(remote_tensor)
+    try:
+        agent1.add_remote_agent(agent2.get_agent_metadata())
+        agent2.add_remote_agent(agent1.get_agent_metadata())
+
+        local_descs = agent1.get_xfer_descs(local_tensor)
+        remote_descs = agent1.get_xfer_descs(remote_tensor)
+        notif = f"drain_{op}".encode()
+
+        handle = agent1.initialize_xfer(
+            op, local_descs, remote_descs, agent2.name, notif
+        )
+        state = agent1.transfer(handle)
+        assert state in ("PROC", "DONE")
+
+        # Removing the remote agent while a transfer is in flight must not
+        # break status polling or drop the peer notification.
+        agent1.remove_remote_agent(agent2.name)
+        if state == "PROC":
+            with pytest.raises(bindings.nixlRepostActiveError):
+                agent1.release_xfer_handle(handle)
+
+        deadline = time.monotonic() + 5.0
+        while state == "PROC" and time.monotonic() < deadline:
+            state = agent1.check_xfer_state(handle)
+            assert state in ("PROC", "DONE")
+        assert state == "DONE"
+
+        deadline = time.monotonic() + 5.0
+        while not agent2.check_remote_xfer_done(agent1.name, notif):
+            assert time.monotonic() < deadline
+
+        assert torch.equal(local_tensor, remote_tensor)
+        agent1.release_xfer_handle(handle)
+        agent2.remove_remote_agent(agent1.name)
+    finally:
+        agent1.deregister_memory(reg1)
+        agent2.deregister_memory(reg2)
