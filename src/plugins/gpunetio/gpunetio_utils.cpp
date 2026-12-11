@@ -28,6 +28,11 @@
 // constexpr auto connection_delay = 500ms;
 constexpr std::chrono::microseconds connection_delay(500000);
 
+// RC QP RNR settings: 7 retries RNR NAKs without limit, and timer code 12 asks a sender to wait
+// 0.64 ms before it retries.
+constexpr uint16_t rnr_retry_unlimited = 7;
+constexpr uint16_t min_rnr_timer = 12;
+
 #define ALIGN_SIZE(size, align) size = ((size + (align) - 1) / (align)) * (align);
 
 void
@@ -275,13 +280,15 @@ connect_verbs_qp(nixlDocaEngine *eng,
         goto destroy_verbs_qp_attr;
     }
 
-    status = doca_verbs_qp_attr_set_rnr_retry(verbs_qp_attr, 1);
+    // Only notification SENDs consume receive WQEs. A SEND to a peer whose receive buffers are all
+    // in use waits until the peer's getNotifs() reposts them, instead of failing this engine.
+    status = doca_verbs_qp_attr_set_rnr_retry(verbs_qp_attr, rnr_retry_unlimited);
     if (status != DOCA_SUCCESS) {
         NIXL_ERROR << "Failed to set RNR retry " << doca_error_get_descr(status);
         goto destroy_verbs_qp_attr;
     }
 
-    status = doca_verbs_qp_attr_set_min_rnr_timer(verbs_qp_attr, 1);
+    status = doca_verbs_qp_attr_set_min_rnr_timer(verbs_qp_attr, min_rnr_timer);
     if (status != DOCA_SUCCESS) {
         NIXL_ERROR << "Failed to set minimum RNR timer " << doca_error_get_descr(status);
         goto destroy_verbs_qp_attr;

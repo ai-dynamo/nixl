@@ -246,6 +246,13 @@ Each peer has 4096 notification send buffers. A prepared request with a notifica
 until the request is released, and `genNotif` holds one while it sends. When all of them are owned,
 `prepXfer` and `genNotif` return `NIXL_ERR_BACKEND`.
 
+Each peer also has 4096 receive buffers. Up to 3840 notifications from a peer can wait for
+`getNotifs`, which returns the ones that arrived, at most 4096 per peer per call. When 3840 are
+waiting, the sender's next notification waits until the receiver calls `getNotifs`, instead of
+failing: `genNotif` returns later, and a transfer with a notification completes later. The sender's
+progress kernel completes transfers in the same loop that sends their notifications, so its other
+transfers complete later too.
+
 ### Comparing striped WRITE submission designs
 
 For a matched comparison, build both versions with the same release toolchain

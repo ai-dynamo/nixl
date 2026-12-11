@@ -2560,19 +2560,10 @@ nixlDocaEngine::getNotifs(notif_list_t &notif_list) {
     if (completion_status != NIXL_SUCCESS) {
         return completion_status;
     }
-    uint32_t recv_idx;
-    uint32_t num_msg = 0;
-    char *addr;
-
     // Lock required to prevent inconsistency if another notifyQp (new peer) is added
     // while getNotifs is running
     std::lock_guard<std::mutex> lock(notifLock);
     for (auto &notif : notifMap) {
-        const nixl_status_t preflight_status =
-            nixl::gpunetio::completionStatus(&host_state_cpu_->failed);
-        if (preflight_status != NIXL_SUCCESS) {
-            return preflight_status;
-        }
         doca_gpu_dev_verbs_qp *notif_qp_gpu;
         {
             std::lock_guard<std::mutex> qp_lock(qpLock);
@@ -2582,37 +2573,59 @@ nixlDocaEngine::getNotifs(notif_list_t &notif_list) {
             }
             notif_qp_gpu = qp->second->qp_notif->get_qp_gpu_dev();
         }
-        ((volatile struct docaNotif *)notif_progress_cpu)->qp_gpu = notif_qp_gpu;
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        while (((volatile struct docaNotif *)notif_progress_cpu)->qp_gpu != nullptr) {
-            const nixl_status_t wait_status =
+        // Each handshake returns at most one batch. Take this peer's notifications until a batch
+        // comes back short, but no more than its receive buffers per call, so that a sender that
+        // never stops cannot keep this call from returning.
+        uint32_t drained = 0;
+        uint32_t num_msg = DOCA_NOTIF_RECV_BATCH;
+        while (num_msg == DOCA_NOTIF_RECV_BATCH && drained < DOCA_MAX_NOTIF_INFLIGHT) {
+            const nixl_status_t preflight_status =
                 nixl::gpunetio::completionStatus(&host_state_cpu_->failed);
-            if (wait_status != NIXL_SUCCESS) {
-                return wait_status;
+            if (preflight_status != NIXL_SUCCESS) {
+                return preflight_status;
             }
-        }
-        const nixl_status_t progress_status =
-            nixl::gpunetio::completionStatus(&host_state_cpu_->failed);
-        if (progress_status != NIXL_SUCCESS) {
-            return progress_status;
-        }
-        num_msg = ((volatile struct docaNotif *)notif_progress_cpu)->msg_num;
-        while (num_msg > 0) {
-            recv_idx = notif.second->recv_pi.load() & (DOCA_MAX_NOTIF_INFLIGHT - 1);
-            addr = (char *)(notif.second->recv_addr + (recv_idx * notif.second->elems_size));
-            std::string_view payload;
-            const bool valid = parseNotification(std::string_view(addr, notif.second->elems_size),
-                                                 msg_tag_start,
-                                                 msg_tag_end,
-                                                 payload);
-            if (valid) {
-                notif_list.emplace_back(notif.first, std::string(payload));
+            ((volatile struct docaNotif *)notif_progress_cpu)->qp_gpu = notif_qp_gpu;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            while (((volatile struct docaNotif *)notif_progress_cpu)->qp_gpu != nullptr) {
+                const nixl_status_t wait_status =
+                    nixl::gpunetio::completionStatus(&host_state_cpu_->failed);
+                if (wait_status != NIXL_SUCCESS) {
+                    return wait_status;
+                }
             }
-            // Consume malformed messages too, rather than repeatedly parsing the same slot.
-            memset(addr, 0, msg_tag_start.size());
-            notif.second->recv_pi.fetch_add(1);
-            num_msg--;
-            if (!valid) {
+            // Read the count and the buffers only after the kernel's handoff.
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const nixl_status_t progress_status =
+                nixl::gpunetio::completionStatus(&host_state_cpu_->failed);
+            if (progress_status != NIXL_SUCCESS) {
+                return progress_status;
+            }
+            num_msg = ((volatile struct docaNotif *)notif_progress_cpu)->msg_num;
+            drained += num_msg;
+            // Consume the whole batch even past a malformed message: the next handshake reposts
+            // these buffers.
+            bool malformed = false;
+            for (uint32_t msg = 0; msg < num_msg; ++msg) {
+                const uint32_t recv_idx =
+                    notif.second->recv_pi.load() & (DOCA_MAX_NOTIF_INFLIGHT - 1);
+                char *addr =
+                    (char *)(notif.second->recv_addr + (recv_idx * notif.second->elems_size));
+                std::string_view payload;
+                const bool valid =
+                    parseNotification(std::string_view(addr, notif.second->elems_size),
+                                      msg_tag_start,
+                                      msg_tag_end,
+                                      payload);
+                if (valid) {
+                    notif_list.emplace_back(notif.first, std::string(payload));
+                } else {
+                    malformed = true;
+                }
+                // Clear the tag so that stale contents never parse as a new notification.
+                memset(addr, 0, msg_tag_start.size());
+                notif.second->recv_pi.fetch_add(1);
+            }
+            if (malformed) {
                 NIXL_ERROR << "Malformed notification from " << notif.first;
                 return NIXL_ERR_BACKEND;
             }
