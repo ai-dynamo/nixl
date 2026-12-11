@@ -50,8 +50,13 @@ Compact affine WRITE uses the opt-in request parameter
 Strides are in items. Each payload descriptor represents one affine run; the
 last descriptor is an ordinary ordering marker. Expanded spans must fit their
 registered MRs. See the manual [PD replay](../../../contrib/gpunetio_pd/README.md).
-The historical balanced-LAG result there is not a default-path guarantee;
-supported LAG integration remains a Draft qualification item.
+`lag_tx_policy=spread` requires DOCA 3.6.1007 or newer, LAG and INIT2 affinity
+capabilities and at least two ports. It assigns peer base ports round-robin;
+data/notification QPs use that base and striped WRITE QPs rotate across ports.
+The public SDK setter and QP query run in INIT before traffic; failure or a
+readback mismatch rejects setup. The default policy preserves SDK routing.
+Native device GET QPs retain their current policy. Historical balanced-LAG
+measurements remain tied to their recorded implementation and SDK version.
 
 `data_qp_count` optionally selects 1–4 WRITE QPs per peer (default 1). Both peers
 must use the same count. Counts above 1 retain a dedicated READ QP, stripe WRITE

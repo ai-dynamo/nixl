@@ -1,19 +1,22 @@
 # GPUNETIO PD component replay
 
-Manual companion for the integrated PD Draft on #2222's independent progress.
+Manual companion for the integrated PD Draft on current NIXL main's slot/inflight progress lifecycle.
 It exercises compact affine WRITE, independent progress owners and opt-in
 ordered data/notification submission without payload staging. Backend defaults
 remain one progress owner and separate data/notification QPs. The replay example
 opts into four owners and ordered notifications.
 
-[Integrated research results](INTEGRATED_RESULTS.md) are commit-pinned historical
-evidence, not a claim for this refreshed head. The balanced-LAG research adapter
-is NOT included. This runner measures the native path; reproducing the complete
-historical setup requires a qualified supported LAG path, a Draft exit criterion.
+[Integrated research results](INTEGRATED_RESULTS.md) retain the historical
+DOCA 3.5 measurements. The current implementation uses the public DOCA 3.6.1007
+capability, QP-affinity setter and query APIs for optional LAG placement. Hardware
+and performance results for the refreshed head are reported separately in
+[PR #2457](https://github.com/ai-dynamo/nixl/pull/2457). The historical adapter is
+excluded from the current implementation.
 
-Build and install this revision with GPUNETIO and UCX enabled. Use a supported
-CUDA/DOCA toolchain and a UCX build exposing the experimental SGL API; NIXL must
-report `HAVE_UCX_SGL_API`. Build the replay with:
+Build and install this revision with GPUNETIO. A paired UCX comparison also
+requires UCX and its experimental SGL API (`HAVE_UCX_SGL_API`). Optional
+`lag_tx_policy=spread` requires DOCA 3.6.1007 or newer and reported device support.
+Build the replay with:
 
 ```sh
 bash contrib/gpunetio_pd/build.sh "$NIXL_INCLUDE" "$NIXL_LIB" "$CUDA_ROOT"
@@ -42,8 +45,7 @@ The runner alternates five fresh UCX/GPUNETIO process pairs by default, with
 20 warmup and 600 measured requests per arm. It enables UCX SGL and fixes
 `PD_NOTIFICATION_PIPELINE=0` for both arms. It rejects `LD_PRELOAD`,
 `PD_LAG_POLICY`, alternate layer MRs, and UCX environment controls other than
-matching device/GID selection and the module directory. No LAG adapter is
-included. Keep UCX transport and rail-selection defaults.
+matching device/GID selection and the module directory. Keep UCX transport and rail-selection defaults.
 
 Only the selected GPU is checked: free memory must meet `min_free_mib`
 (default 4096; a private deployment may set 1500) and utilization must be at
@@ -55,6 +57,15 @@ at engine creation, not production environment toggles. Ordered notifications
 currently require `data_qp_count=1`; existing multi-QP WRITE remains available
 with ordered notifications disabled. A peer's striped QPs share one progress
 owner because they share a notification CQ.
+
+`lag_tx_policy` is `default` or `spread` in the replay JSON. Its default preserves
+SDK routing. Explicit `spread` queries LAG/INIT2 capabilities, distributes peer
+base ports round-robin, and sets/verifies each owned QP after RESET→INIT before
+traffic. A peer's data and ordered-notification QPs share its base port; striped
+WRITE QPs rotate from that base across the supported ports. Native device GET
+QPs retain their existing routing. Unsupported capability or readback mismatch
+fails setup. All application buffers and payload kernels are initialized before
+any persistent engine starts.
 
 The fixed workload has 27 layers, 64 rows per layer/peer, 576 bytes per row,
 four peers, and three rotating windows. GPUNETIO uses compact strided runs;

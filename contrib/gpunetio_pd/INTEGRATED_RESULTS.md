@@ -3,7 +3,7 @@
 
 # Integrated PD sender-component evidence
 
-## Historical measured reference, not the refreshed PR head
+## Historical measured reference
 
 Code: `73f057608e9b6aa92805de733ec42f41a79cbbdb`.
 Two H20 hosts, DOCA 3.5.0098, CUDA 12.8. Workload: 27 layers, 64 rows per
@@ -38,7 +38,7 @@ bandwidth or peer-MR performance. Receiver GPU validation/TCP ACK is outside
 the interval and has millisecond tails. UCX immediate AM API completion and
 GPUNETIO SEND-CQ completion are not identical hardware-CQ milestones.
 
-## LAG boundary
+## Historical LAG boundary
 
 The reference used a startup-only experimental DevX adapter to balance four
 active payload QPs across two physical bond members. Both backends used both
@@ -48,10 +48,10 @@ not included as a supported production dependency in this Draft.
 
 Public GPUNetIO main `b2b7a291ec70fdeeb1b27ba4b0ab8c8e260a729b` exposes
 `doca_verbs_qp_attr_set_lag_tx_port_affinity()` and capability queries in
-open-source mode; its changelog places the feature in 4.1.0. Latest tagged
-release v4.0.1 lacks it. The 5.0.0 development tree adds SDK wrappers, but
-does not identify the first SDK binary exporting it. SDK 3.5.0098 lacks those
-symbols. Qualification of a compatible supported path remains necessary.
+open-source mode; its changelog places the feature in 4.1.0. At the time of this historical measurement, tagged release v4.0.1 lacked it.
+SDK 3.5.0098 also lacked those symbols. The current refresh implements the
+public SDK 3.6.1007 bridge path with capability checks and QP readback; see the
+[current usage](README.md) and [current qualification](https://github.com/ai-dynamo/nixl/pull/2457).
 
 Sources: [pinned changelog](https://github.com/NVIDIA-DOCA/gpunetio/blob/b2b7a291ec70fdeeb1b27ba4b0ab8c8e260a729b/CHANGELOG.md),
 [public header](https://github.com/NVIDIA-DOCA/gpunetio/blob/b2b7a291ec70fdeeb1b27ba4b0ab8c8e260a729b/include/host/doca_verbs.h),
@@ -102,9 +102,9 @@ VRAM registration check reported HOST memory. That check was not bypassed.
 Initial GPUNETIO launches also exposed missing CUDA12/etcd dependency search
 paths in the freshly copied runtime; those invalid launches are not evidence.
 After completing the runtime dependency path and checking the loader, the
-three GPUNETIO cases above passed. A fresh UCX comparison, larger wrap/fault
-qualification and supported balanced-LAG integration remain Draft exit gates.
-No comparative performance claim is made for this refreshed head.
+three GPUNETIO cases above passed. Those records qualify that extraction only;
+the current refresh has separate build and runtime qualification. These older
+results supply no comparative performance claim for the current head.
 
 Follow-up: a clean build of UCX main
 `010d0965d74db7ee17ec864bf2a2bb33ce81497a` (2026-10-19, API 1.24.0)
@@ -116,4 +116,6 @@ blocker is no longer reproduced with this runtime. Its build includes CUDA,
 IB, MT and experimental API, with optional GDA disabled; GDA is not qualified.
 No UCX source fix or upstream issue was needed. The old runtime's exact failure
 cause remains unproven, and the small smoke is not five-pair performance evidence.
-Supported LAG integration and full final-head acceptance remain Draft gates.
+Current implementation and qualification status are recorded in the linked
+README and PR; the measurements in this document remain pinned to their named
+historical source versions.
