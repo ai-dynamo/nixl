@@ -478,7 +478,12 @@ TEST(Config, UcxDeviceApiNone) {
     const auto addr = reinterpret_cast<uintptr_t>(buffer.data());
     nixl_reg_dlist_t reg_dlist{DRAM_SEG};
     reg_dlist.addDesc(nixlBlobDesc{addr, buffer.size(), 0});
-    ASSERT_EQ(agent.registerMem(reg_dlist), NIXL_SUCCESS);
+    {
+        // Logged on the first registration on hosts with EFA devices.
+        const gtest::LogIgnoreGuard lig_efa(
+            "Amazon EFA\\(s\\) were detected, but the UCX backend was configured");
+        ASSERT_EQ(agent.registerMem(reg_dlist), NIXL_SUCCESS);
+    }
 
     nixl_local_dlist_t dlist{DRAM_SEG};
     dlist.addDesc(nixlBasicDesc{addr, buffer.size(), 0});
