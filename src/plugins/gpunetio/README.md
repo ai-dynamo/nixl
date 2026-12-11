@@ -259,6 +259,14 @@ failing: `genNotif` returns later, and a transfer with a notification completes 
 progress kernel completes transfers in the same loop that sends their notifications, so its other
 transfers complete later too.
 
+### CUDA errors
+
+A kernel fault anywhere in the process ends every kernel in the CUDA context, the progress kernel
+included. Transfer status checks, `getNotifs`, `genNotif` and connection setup then return
+`NIXL_ERR_BACKEND` instead of waiting. The NIC can still complete RDMA operations that were posted
+before the fault. The backend keeps the resources that it can no longer release safely until the
+process exits.
+
 ### Comparing striped WRITE submission designs
 
 For a matched comparison, build both versions with the same release toolchain

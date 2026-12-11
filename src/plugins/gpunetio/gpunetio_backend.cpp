@@ -355,6 +355,9 @@ registry() {
 // up and keeps its resources.
 constexpr auto holdPostsTimeout = std::chrono::seconds(10);
 
+// How often a wait on the progress kernel checks that the kernel is still alive.
+constexpr std::chrono::steady_clock::duration progressQueryInterval = std::chrono::milliseconds(1);
+
 // Calls fn when the scope ends.
 template<typename Fn> class scopeExit {
 public:
@@ -990,6 +993,9 @@ nixlDocaEngine::nixlDocaInitNotif(const std::string &remote_agent, doca_dev *dev
         if (wait_status != NIXL_SUCCESS) {
             return wait_status;
         }
+        if (progressKernelDied()) {
+            return NIXL_ERR_BACKEND;
+        }
     }
 
     NIXL_INFO << "nixlDocaInitNotif added new qp for " << remote_agent << std::endl;
@@ -1133,6 +1139,7 @@ nixlDocaEngine::launchProgress() {
                              notif_send_gpu,
                              host_state_gpu_) != DOCA_SUCCESS) {
         NIXL_ERROR << "Failed to launch the GPUNETIO progress kernel";
+        progressDied_.store(true, std::memory_order_release);
         markFailed();
         return false;
     }
@@ -2477,6 +2484,12 @@ nixlDocaEngine::checkXfer(nixlBackendReqH *handle) const {
         const uint32_t req_state =
             std::atomic_ref<uint32_t>(completion).load(std::memory_order_acquire);
         if (req_state != DOCA_XFER_STATE_COMPLETE && req_state != DOCA_XFER_STATE_ERROR) {
+            // An engine that failed still completes or fails each launched slot, but a kernel
+            // that died with the CUDA context completes none.
+            if (progressKernelDied()) {
+                treq->postStatus = NIXL_ERR_BACKEND;
+                return NIXL_ERR_BACKEND;
+            }
             return NIXL_IN_PROG;
         }
         if (req_state == DOCA_XFER_STATE_ERROR) {
@@ -2499,6 +2512,31 @@ nixlDocaEngine::markFailed() const {
     *reinterpret_cast<volatile uint32_t *>(&gpu_state_cpu->control) = DOCA_GPU_ABORT;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     std::atomic_ref<uint32_t>(host_state_cpu_->failed).store(1, std::memory_order_release);
+}
+
+bool
+nixlDocaEngine::progressKernelDied() const {
+    if (progressDied_.load(std::memory_order_acquire)) {
+        return true;
+    }
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    if (now < nextProgressQuery_.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    nextProgressQuery_.store(now + progressQueryInterval.count(), std::memory_order_relaxed);
+    // A kernel paused by another engine's teardown ended without an error and runs again when
+    // that teardown ends. A kernel fault anywhere in the process ends every kernel in the
+    // context, and each of its streams reports the fault from then on.
+    nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
+    const cudaError_t result =
+        cuda_device.status() != cudaSuccess ? cuda_device.status() : cudaStreamQuery(wait_stream);
+    if (result == cudaSuccess || result == cudaErrorNotReady) {
+        return false;
+    }
+    NIXL_ERROR << "GPUNETIO progress kernel is not running: " << cudaGetErrorString(result);
+    progressDied_.store(true, std::memory_order_release);
+    markFailed();
+    return true;
 }
 
 void
@@ -2603,6 +2641,9 @@ nixlDocaEngine::getNotifs(notif_list_t &notif_list) {
                     nixl::gpunetio::completionStatus(&host_state_cpu_->failed);
                 if (wait_status != NIXL_SUCCESS) {
                     return wait_status;
+                }
+                if (progressKernelDied()) {
+                    return NIXL_ERR_BACKEND;
                 }
             }
             // Read the count and the buffers only after the kernel's handoff.

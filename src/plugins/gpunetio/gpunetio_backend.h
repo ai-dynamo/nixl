@@ -258,6 +258,14 @@ private:
 
     void
     markFailed() const;
+    // True once the progress kernel stopped for good, and nothing waiting on it ever completes:
+    // its stream reported a CUDA error, since the kernel died with its context, or it did not
+    // launch again after a pause. Marks the engine failed then. A paused kernel is not dead.
+    // Queries the stream at most once per millisecond.
+    bool
+    progressKernelDied() const;
+    mutable std::atomic<bool> progressDied_{false};
+    mutable std::atomic<std::chrono::steady_clock::rep> nextProgressQuery_{0};
     nixl_status_t
     postStripedWrite(nixlDocaBckndReq *request, const std::string &remote_agent) const;
 
