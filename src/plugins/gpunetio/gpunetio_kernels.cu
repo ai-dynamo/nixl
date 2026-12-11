@@ -45,16 +45,87 @@ nixl_gpunetio_dev_keep_progressing(docaGpuState *gpu_state) {
         nixl_gpunetio_dev_load_host_state(gpu_state->pause) == 0U;
 }
 
+// SQ indexes count 64-byte WQE basic blocks (BBs), and a gathered WRITE takes several. Only the
+// last WQE of a slot produces a CQE, so the CQ consumer index cannot tell how much of the SQ is
+// free: the completion path records that in progress->sqDone instead.
 __device__ bool
-nixl_gpunetio_dev_has_sq_credit(doca_gpu_dev_verbs_qp *qp, uint32_t count) {
-    auto *cq = doca_gpu_dev_verbs_qp_get_cq_sq(qp);
+nixl_gpunetio_dev_has_sq_credit(doca_gpu_dev_verbs_qp *qp,
+                                docaQpProgress *progress,
+                                uint32_t count) {
     const uint64_t reserved =
         doca_gpu_dev_verbs_atomic_read<uint64_t, DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(
             &qp->sq_rsvd_index);
-    const uint64_t completed =
-        doca_gpu_dev_verbs_atomic_read<uint64_t, DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(
-            &cq->cqe_ci);
-    return reserved + count <= completed + __ldg(&qp->sq_wqe_num);
+    const uint64_t done = cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(progress->sqDone)
+                              .load(cuda::std::memory_order_acquire);
+    return reserved + count <= done + __ldg(&qp->sq_wqe_num);
+}
+
+// A CQE for the WQE ending just before SQ index `end` arrived: RC completes an SQ in order, so
+// every WQE before `end` has completed and its BBs may be reused.
+__device__ inline void
+nixl_gpunetio_dev_sq_done(docaQpProgress *progress, uint64_t end) {
+    cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(progress->sqDone)
+        .fetch_max(end, cuda::std::memory_order_release);
+}
+
+__device__ inline uint8_t
+nixl_gpunetio_dev_signal(bool signaled) {
+    return signaled ? static_cast<uint8_t>(DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE) : 0U;
+}
+
+__device__ inline uint32_t
+nixl_gpunetio_dev_wqe_key(uint32_t key) {
+#if defined(DOCA_GPUNETIO_VERBS_MKEY_SWAPPED) && DOCA_GPUNETIO_VERBS_MKEY_SWAPPED == 0
+    return doca_gpu_dev_verbs_bswap32(key);
+#else
+    // Like the DOCA WQE builders: keys arrive big-endian.
+    return key;
+#endif
+}
+
+// 64-byte BBs taken by a WRITE that gathers `rows` local segments: control and remote-address
+// segments plus one 16-byte data segment per row.
+__host__ __device__ inline uint32_t
+nixl_gpunetio_wqe_bbs(uint32_t rows) {
+    return (2U + rows + 3U) / 4U;
+}
+
+// Writes an RDMA WRITE of `rows` local rows, `local_stride` bytes apart, to `rows * item_size`
+// contiguous remote bytes. The WQE may span several BBs and wrap around the end of the SQ.
+__device__ inline void
+nixl_gpunetio_dev_prepare_gather_write(doca_gpu_dev_verbs_qp *qp,
+                                       uint64_t index,
+                                       uint8_t ctrl_flags,
+                                       uint64_t raddr,
+                                       uint32_t rkey,
+                                       uint64_t laddr,
+                                       uint32_t lkey,
+                                       uint32_t rows,
+                                       uint32_t item_size,
+                                       uint64_t local_stride) {
+    auto segment = [&](uint32_t seg) {
+        auto *bb = reinterpret_cast<uint8_t *>(doca_gpu_dev_verbs_get_wqe_ptr(qp, index + seg / 4U));
+        return reinterpret_cast<uint64_t *>(bb + (seg % 4U) * 16U);
+    };
+    doca_gpu_dev_verbs_wqe_ctrl_seg cseg{};
+    cseg.opmod_idx_opcode = doca_gpu_dev_verbs_bswap32(
+        (static_cast<uint32_t>(static_cast<uint16_t>(index)) << DOCA_GPUNETIO_VERBS_WQE_IDX_SHIFT) |
+        MLX5_OPCODE_RDMA_WRITE);
+    cseg.qpn_ds = doca_gpu_dev_verbs_load_const(&qp->sq_num_shift8_be) |
+        doca_gpu_dev_verbs_bswap32(2U + rows);
+    cseg.fm_ce_se = ctrl_flags;
+    mlx5_wqe_raddr_seg rseg{};
+    rseg.raddr = doca_gpu_dev_verbs_bswap64(raddr);
+    rseg.rkey = nixl_gpunetio_dev_wqe_key(rkey);
+    doca_gpu_dev_verbs_store_wqe_seg(segment(0), reinterpret_cast<uint64_t *>(&cseg));
+    doca_gpu_dev_verbs_store_wqe_seg(segment(1), reinterpret_cast<uint64_t *>(&rseg));
+    mlx5_wqe_data_seg dseg{};
+    dseg.byte_count = doca_gpu_dev_verbs_bswap32(item_size);
+    dseg.lkey = nixl_gpunetio_dev_wqe_key(lkey);
+    for (uint32_t row = 0; row < rows; ++row) {
+        dseg.addr = doca_gpu_dev_verbs_bswap64(laddr + row * local_stride);
+        doca_gpu_dev_verbs_store_wqe_seg(segment(2 + row), reinterpret_cast<uint64_t *>(&dseg));
+    }
 }
 
 __device__ void
@@ -90,12 +161,16 @@ nixl_gpunetio_dev_fail_request(docaGpuState *gpu_state,
     nixl_gpunetio_dev_finish_request(gpu_state, host_state, pos, DOCA_XFER_STATE_ERROR, owner);
 }
 
+// Reserves `count` SQ BBs and `cqes` CQE numbers, in the order the SQ will execute and complete
+// them. Every QP with a docaQpProgress posts only through here.
 __device__ bool
 nixl_gpunetio_dev_reserve_sq(doca_gpu_dev_verbs_qp *qp,
                              docaQpProgress *progress,
                              uint32_t count,
+                             uint32_t cqes,
                              docaGpuState *gpu_state,
-                             uint64_t *base_wqe_idx) {
+                             uint64_t *base_wqe_idx,
+                             uint64_t *base_cqe) {
     while (true) {
         doca_gpu_dev_verbs_lock<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(
             &progress->data_producer_lock);
@@ -104,7 +179,7 @@ nixl_gpunetio_dev_reserve_sq(doca_gpu_dev_verbs_qp *qp,
                 &progress->data_producer_lock);
             return false;
         }
-        if (!nixl_gpunetio_dev_has_sq_credit(qp, count)) {
+        if (!nixl_gpunetio_dev_has_sq_credit(qp, progress, count)) {
             doca_gpu_dev_verbs_unlock<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(
                 &progress->data_producer_lock);
             continue;
@@ -114,6 +189,9 @@ nixl_gpunetio_dev_reserve_sq(doca_gpu_dev_verbs_qp *qp,
             doca_gpu_dev_verbs_reserve_wq_slots<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
                                                 DOCA_GPUNETIO_VERBS_QP_SQ>(
                 qp, count, DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_SKIP_AVAILABILITY_CHECK);
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_device> cqe_reserved(progress->cqeReserved);
+        *base_cqe = cqe_reserved.load(cuda::std::memory_order_relaxed);
+        cqe_reserved.store(*base_cqe + cqes, cuda::std::memory_order_relaxed);
         doca_gpu_dev_verbs_unlock<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(
             &progress->data_producer_lock);
         return true;
@@ -135,16 +213,20 @@ hasOrderedNotification(const docaSlotDesc &request) {
     return request.orderedNotif && request.has_notif_msg_idx != DOCA_NOTIF_NULL;
 }
 
+// Records where the slot's data ends: its only CQE is number `cqe`, and SQ index `end` follows it.
+// Then prepares the ordered notification SEND at `end`, numbered `cqe + 1`. Returns the SQ index
+// of the last WQE to submit.
 __device__ inline uint64_t
-prepareOrderedNotification(docaSlotDesc &request, uint64_t last_data_wqe) {
+prepareOrderedNotification(docaSlotDesc &request, uint64_t end, uint64_t cqe) {
+    request.dataCqe = cqe;
+    request.dataEnd = end;
     if (!hasOrderedNotification(request)) {
-        return last_data_wqe;
+        return end - 1;
     }
-    const uint64_t index = last_data_wqe + 1;
     doca_gpu_dev_verbs_wqe_prepare_send(
         request.qp_notif,
-        doca_gpu_dev_verbs_get_wqe_ptr(request.qp_notif, index),
-        index,
+        doca_gpu_dev_verbs_get_wqe_ptr(request.qp_notif, end),
+        end,
         DOCA_GPUNETIO_MLX5_OPCODE_SEND,
         static_cast<doca_gpu_dev_verbs_wqe_ctrl_flags>(DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE |
                                                        MLX5_WQE_CTRL_FENCE),
@@ -152,9 +234,10 @@ prepareOrderedNotification(docaSlotDesc &request, uint64_t last_data_wqe) {
         request.lbuf_notif,
         request.lkey_notif,
         request.msg_sz);
-    request.notifWqe = index;
+    request.notifCqe = cqe + 1;
+    request.notifEnd = end + 1;
     request.dataFailed = false;
-    return index;
+    return end;
 }
 
 __global__ void
@@ -166,9 +249,9 @@ kernel_read(doca_gpu_dev_verbs_qp *qp,
             bool wait_for_completion) {
     uint64_t wqe_idx = 0;
     doca_gpu_dev_verbs_wqe *wqe_ptr;
-    enum doca_gpu_dev_verbs_wqe_ctrl_flags cflag = DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE;
     uint32_t tot_wqe, idx = 0;
     __shared__ uint64_t base_wqe_idx;
+    __shared__ uint64_t base_cqe;
     __shared__ uint64_t last_wqe_idx;
     __shared__ uint32_t reserved;
 
@@ -178,12 +261,18 @@ kernel_read(doca_gpu_dev_verbs_qp *qp,
     }
 
     tot_wqe = xferReqRing[pos].num;
+    const bool need_mcst = qp->need_mcst;
 
     if (threadIdx.x == 0) {
-        const uint32_t count =
-            tot_wqe + (qp->need_mcst ? 1 : 0) + hasOrderedNotification(xferReqRing[pos]);
-        reserved = nixl_gpunetio_dev_reserve_sq(
-            qp, xferReqRing[pos].qp_progress, count, gpu_state, &base_wqe_idx);
+        const uint32_t ordered = hasOrderedNotification(xferReqRing[pos]);
+        const uint32_t count = tot_wqe + (need_mcst ? 1 : 0) + ordered;
+        reserved = nixl_gpunetio_dev_reserve_sq(qp,
+                                                xferReqRing[pos].qp_progress,
+                                                count,
+                                                1 + ordered,
+                                                gpu_state,
+                                                &base_wqe_idx,
+                                                &base_cqe);
         if (reserved == 0U) {
             nixl_gpunetio_dev_fail_request(
                 gpu_state, host_state, pos, xferReqRing[pos].qp_progress->owner);
@@ -198,21 +287,24 @@ kernel_read(doca_gpu_dev_verbs_qp *qp,
         wqe_idx = base_wqe_idx + idx;
         wqe_ptr = doca_gpu_dev_verbs_get_wqe_ptr(qp, wqe_idx);
 
-        doca_gpu_dev_verbs_wqe_prepare_read(qp,
-                                            wqe_ptr,
-                                            wqe_idx,
-                                            cflag,
-                                            (uint64_t)(xferReqRing[pos].rbuf[idx]),
-                                            xferReqRing[pos].rkey[idx],
-                                            (uint64_t)(xferReqRing[pos].lbuf[idx]),
-                                            xferReqRing[pos].lkey[idx],
-                                            xferReqRing[pos].size[idx]);
+        // Only the slot's last data WQE asks for a CQE.
+        doca_gpu_dev_verbs_wqe_prepare_read(
+            qp,
+            wqe_ptr,
+            wqe_idx,
+            static_cast<doca_gpu_dev_verbs_wqe_ctrl_flags>(
+                nixl_gpunetio_dev_signal(!need_mcst && idx == tot_wqe - 1)),
+            (uint64_t)(xferReqRing[pos].rbuf[idx]),
+            xferReqRing[pos].rkey[idx],
+            (uint64_t)(xferReqRing[pos].lbuf[idx]),
+            xferReqRing[pos].lkey[idx],
+            xferReqRing[pos].size[idx]);
     }
     __syncthreads();
 
     if (threadIdx.x == 0) {
         last_wqe_idx = base_wqe_idx + tot_wqe - 1;
-        if (qp->need_mcst == true) {
+        if (need_mcst) {
             ++last_wqe_idx;
             wqe_ptr = doca_gpu_dev_verbs_get_wqe_ptr(qp, last_wqe_idx);
 
@@ -225,20 +317,21 @@ kernel_read(doca_gpu_dev_verbs_qp *qp,
                                                 1);
         }
         doca_gpu_dev_verbs_cq *const cq = doca_gpu_dev_verbs_qp_get_cq_sq(qp);
-        const uint64_t completion_wqe = last_wqe_idx;
-        const uint64_t last_posted = prepareOrderedNotification(xferReqRing[pos], last_wqe_idx);
+        const uint64_t completion_cqe = base_cqe;
+        const uint64_t last_posted =
+            prepareOrderedNotification(xferReqRing[pos], last_wqe_idx + 1, base_cqe);
         doca_gpu_dev_verbs_mark_wqes_ready(qp, base_wqe_idx, last_posted);
         doca_gpu_dev_verbs_submit(qp, last_posted + 1);
-        xferReqRing[pos].last_wqe = last_wqe_idx;
         nixl_gpunetio_dev_publish_data(gpu_state, pos, xferReqRing[pos].qp_progress->owner);
         if (wait_for_completion) {
+            // The progress kernel polls this CQE and advances cqe_ci past it.
             while (nixl_gpunetio_dev_load_host_state(gpu_state->control) == 0U &&
                    doca_gpu_dev_verbs_atomic_read<uint64_t,
                                                   DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(
-                       &cq->cqe_ci) <= completion_wqe) {}
+                       &cq->cqe_ci) <= completion_cqe) {}
             if (doca_gpu_dev_verbs_atomic_read<uint64_t,
                                                DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(
-                    &cq->cqe_ci) > completion_wqe) {
+                    &cq->cqe_ci) > completion_cqe) {
                 doca_gpu_dev_verbs_fence_acquire<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
             }
         }
@@ -264,18 +357,29 @@ kernel_write_strided(docaSlotDesc *requests,
         return;
     }
     __shared__ uint64_t base_wqe_idx;
+    __shared__ uint64_t base_cqe;
     __shared__ uint32_t reserved;
-    const uint32_t group = launch.pairRows ? 2 : 1;
+    // Each run is `rows` rows: per_run WQEs of `group` rows, the last one holding what remains.
+    // A WQE takes nixl_gpunetio_wqe_bbs(rows it gathers) SQ BBs, so a run takes run_bbs.
+    const uint32_t group = launch.rowsPerWqe;
     const uint32_t per_run = (launch.rows + group - 1) / group;
+    const uint32_t last_rows = launch.rows - (per_run - 1) * group;
+    const uint32_t full_bbs = nixl_gpunetio_wqe_bbs(group);
+    const uint32_t run_bbs = (per_run - 1) * full_bbs + nixl_gpunetio_wqe_bbs(last_rows);
     const uint32_t payload_wqes = per_run * launch.count;
+    const uint32_t payload_bbs = run_bbs * launch.count;
     const uint32_t total = payload_wqes + (launch.tailSize != 0);
+    const uint32_t data_bbs = payload_bbs + (launch.tailSize != 0);
 
     if (threadIdx.x == 0) {
+        const uint32_t ordered = hasOrderedNotification(requests[pos]);
         reserved = nixl_gpunetio_dev_reserve_sq(requests[pos].qp_data,
                                                 requests[pos].qp_progress,
-                                                total + hasOrderedNotification(requests[pos]),
+                                                data_bbs + ordered,
+                                                1 + ordered,
                                                 gpu_state,
-                                                &base_wqe_idx);
+                                                &base_wqe_idx,
+                                                &base_cqe);
         if (reserved == 0U) {
             nixl_gpunetio_dev_fail_request(
                 gpu_state, host_state, pos, requests[pos].qp_progress->owner);
@@ -288,64 +392,47 @@ kernel_write_strided(docaSlotDesc *requests,
 
     const uint32_t index = threadIdx.x;
     if (index < total) {
-        const uint64_t wqe_index = base_wqe_idx + index;
-        auto *wqe = doca_gpu_dev_verbs_get_wqe_ptr(requests[pos].qp_data, wqe_index);
-        constexpr auto flags = DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE;
+        // Only the slot's last data WQE asks for a CQE.
+        const uint8_t flags = nixl_gpunetio_dev_signal(index == total - 1);
         if (index < payload_wqes) {
-            const auto &run = launch.runs[index / per_run];
-            const uint32_t row = (index % per_run) * group;
-            const uintptr_t local = run.localAddress + row * launch.localStrideBytes;
-            const uintptr_t remote = run.remoteAddress + row * launch.remoteStrideBytes;
-            if (launch.pairRows && row + 1 < launch.rows) {
-                doca_gpu_dev_verbs_wqe_prepare_write(requests[pos].qp_data,
-                                                     wqe,
-                                                     wqe_index,
-                                                     MLX5_OPCODE_RDMA_WRITE,
-                                                     flags,
-                                                     0,
-                                                     remote,
-                                                     run.remoteKey,
-                                                     local,
-                                                     run.localKey,
-                                                     launch.itemSize,
-                                                     local + launch.localStrideBytes,
-                                                     run.localKey,
-                                                     launch.itemSize);
-            } else {
-                doca_gpu_dev_verbs_wqe_prepare_write(requests[pos].qp_data,
-                                                     wqe,
-                                                     wqe_index,
-                                                     MLX5_OPCODE_RDMA_WRITE,
-                                                     flags,
-                                                     0,
-                                                     remote,
-                                                     run.remoteKey,
-                                                     local,
-                                                     run.localKey,
-                                                     launch.itemSize);
-            }
+            const uint32_t run_index = index / per_run;
+            const uint32_t wqe_in_run = index % per_run;
+            const auto &run = launch.runs[run_index];
+            const uint32_t row = wqe_in_run * group;
+            nixl_gpunetio_dev_prepare_gather_write(
+                requests[pos].qp_data,
+                base_wqe_idx + uint64_t(run_index) * run_bbs + uint64_t(wqe_in_run) * full_bbs,
+                flags,
+                run.remoteAddress + row * launch.remoteStrideBytes,
+                run.remoteKey,
+                run.localAddress + row * launch.localStrideBytes,
+                run.localKey,
+                wqe_in_run + 1 == per_run ? last_rows : group,
+                launch.itemSize,
+                launch.localStrideBytes);
         } else {
-            doca_gpu_dev_verbs_wqe_prepare_write(requests[pos].qp_data,
-                                                 wqe,
-                                                 wqe_index,
-                                                 MLX5_OPCODE_RDMA_WRITE,
-                                                 flags,
-                                                 0,
-                                                 launch.tailRemote,
-                                                 launch.tailRemoteKey,
-                                                 launch.tailLocal,
-                                                 launch.tailLocalKey,
-                                                 launch.tailSize);
+            const uint64_t wqe_index = base_wqe_idx + payload_bbs;
+            doca_gpu_dev_verbs_wqe_prepare_write(
+                requests[pos].qp_data,
+                doca_gpu_dev_verbs_get_wqe_ptr(requests[pos].qp_data, wqe_index),
+                wqe_index,
+                MLX5_OPCODE_RDMA_WRITE,
+                static_cast<doca_gpu_dev_verbs_wqe_ctrl_flags>(flags),
+                0,
+                launch.tailRemote,
+                launch.tailRemoteKey,
+                launch.tailLocal,
+                launch.tailLocalKey,
+                launch.tailSize);
         }
     }
     __syncthreads();
 
     if (threadIdx.x == 0) {
-        const uint64_t last_wqe_idx = base_wqe_idx + total - 1;
-        const uint64_t last_posted = prepareOrderedNotification(requests[pos], last_wqe_idx);
+        const uint64_t last_posted =
+            prepareOrderedNotification(requests[pos], base_wqe_idx + data_bbs, base_cqe);
         doca_gpu_dev_verbs_mark_wqes_ready(requests[pos].qp_data, base_wqe_idx, last_posted);
         doca_gpu_dev_verbs_submit(requests[pos].qp_data, last_posted + 1);
-        requests[pos].last_wqe = last_wqe_idx;
         nixl_gpunetio_dev_publish_data(gpu_state, pos, requests[pos].qp_progress->owner);
     }
 }
@@ -358,9 +445,9 @@ nixl_gpunetio_dev_write_chunk(doca_gpu_dev_verbs_qp *qp,
                               uint32_t pos) {
     uint64_t wqe_idx = 0;
     doca_gpu_dev_verbs_wqe *wqe_ptr;
-    enum doca_gpu_dev_verbs_wqe_ctrl_flags cflag = DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE;
     uint32_t tot_wqe, idx = 0;
     __shared__ uint64_t base_wqe_idx;
+    __shared__ uint64_t base_cqe;
     __shared__ bool abort_write;
 
     // Warmup
@@ -371,12 +458,14 @@ nixl_gpunetio_dev_write_chunk(doca_gpu_dev_verbs_qp *qp,
     tot_wqe = xferReqRing[pos].num;
 
     if (threadIdx.x == 0) {
-        abort_write =
-            !nixl_gpunetio_dev_reserve_sq(qp,
-                                          xferReqRing[pos].qp_progress,
-                                          tot_wqe + hasOrderedNotification(xferReqRing[pos]),
-                                          gpu_state,
-                                          &base_wqe_idx);
+        const uint32_t ordered = hasOrderedNotification(xferReqRing[pos]);
+        abort_write = !nixl_gpunetio_dev_reserve_sq(qp,
+                                                    xferReqRing[pos].qp_progress,
+                                                    tot_wqe + ordered,
+                                                    1 + ordered,
+                                                    gpu_state,
+                                                    &base_wqe_idx,
+                                                    &base_cqe);
         if (abort_write) {
             nixl_gpunetio_dev_fail_request(
                 gpu_state, host_state, pos, xferReqRing[pos].qp_progress->owner);
@@ -390,6 +479,9 @@ nixl_gpunetio_dev_write_chunk(doca_gpu_dev_verbs_qp *qp,
     for (idx = threadIdx.x; idx < tot_wqe; idx += blockDim.x) {
         wqe_idx = base_wqe_idx + idx;
         wqe_ptr = doca_gpu_dev_verbs_get_wqe_ptr(qp, wqe_idx);
+        // Only the slot's last data WQE asks for a CQE.
+        const auto cflag = static_cast<doca_gpu_dev_verbs_wqe_ctrl_flags>(
+            nixl_gpunetio_dev_signal(idx == tot_wqe - 1));
 
 #if ENABLE_DEBUG == 1
         printf("prepare_write radd %lx rkey %x ladd %lx lkey %x size %ld\n",
@@ -431,11 +523,10 @@ nixl_gpunetio_dev_write_chunk(doca_gpu_dev_verbs_qp *qp,
     __syncthreads();
 
     if (threadIdx.x == 0) {
-        const uint64_t last_wqe_idx = base_wqe_idx + tot_wqe - 1;
-        const uint64_t last_posted = prepareOrderedNotification(xferReqRing[pos], last_wqe_idx);
+        const uint64_t last_posted =
+            prepareOrderedNotification(xferReqRing[pos], base_wqe_idx + tot_wqe, base_cqe);
         doca_gpu_dev_verbs_mark_wqes_ready(qp, base_wqe_idx, last_posted);
         doca_gpu_dev_verbs_submit(qp, last_posted + 1);
-        xferReqRing[pos].last_wqe = last_wqe_idx;
         nixl_gpunetio_dev_publish_data(gpu_state, pos, xferReqRing[pos].qp_progress->owner);
     }
 
@@ -518,7 +609,7 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
         static_assert(DOCA_XFER_REQ_MAX == 32, "One warp owns the data request slots");
         const uint32_t pos = threadIdx.x;
         while (__all_sync(0xffffffffU, nixl_gpunetio_dev_keep_progressing(gpu_state))) {
-            // Every polling lane acquires the descriptor's publication, including last_wqe.
+            // Every polling lane acquires the descriptor's publication, including dataCqe.
             // A nonowner never sees this slot's old publication across CPU reuse.
             auto &owner_mask =
                 progress_owners == 1 ? gpu_state->inflight : gpu_state->ownerActive[blockIdx.x];
@@ -536,7 +627,10 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                 const int poll_status =
                     nixl_gpunetio_dev_poll_one_cq_at<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
                                                      DOCA_GPUNETIO_VERBS_QP_SQ>(
-                        doca_gpu_dev_verbs_qp_get_cq_sq(request->qp_data), request->last_wqe);
+                        doca_gpu_dev_verbs_qp_get_cq_sq(request->qp_data), request->dataCqe);
+                if (poll_status == 0) {
+                    nixl_gpunetio_dev_sq_done(request->qp_progress, request->dataEnd);
+                }
                 if (hasOrderedNotification(*request)) {
                     if (poll_status != 0 && poll_status != EBUSY) {
                         request->dataFailed = true;
@@ -546,7 +640,10 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                         const int send_status = nixl_gpunetio_dev_poll_one_cq_at<
                             DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
                             DOCA_GPUNETIO_VERBS_QP_SQ>(
-                            doca_gpu_dev_verbs_qp_get_cq_sq(request->qp_notif), request->notifWqe);
+                            doca_gpu_dev_verbs_qp_get_cq_sq(request->qp_notif), request->notifCqe);
+                        if (send_status == 0) {
+                            nixl_gpunetio_dev_sq_done(request->qp_progress, request->notifEnd);
+                        }
                         if (send_status != EBUSY) {
                             if (request->dataFailed || send_status != 0) {
                                 nixl_gpunetio_dev_fail_request(
@@ -705,13 +802,18 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
     if (blockIdx.x == progress_owners + 1) {
         while (nixl_gpunetio_dev_keep_progressing(gpu_state)) {
             if (DOCA_GPUNETIO_VOLATILE(notif_send_gpu->qp_gpu) != nullptr) {
+                // With a docaQpProgress, the SQ also carries data and counts BBs and CQEs apart:
+                // poll by CQE number. Without one, the DOCA helper keeps one CQE per WQE.
+                uint64_t sq_end = 0;
                 if (notif_send_gpu->qpProgress != nullptr) {
                     uint64_t index = 0;
                     if (!nixl_gpunetio_dev_reserve_sq(notif_send_gpu->qp_gpu,
                                                       notif_send_gpu->qpProgress,
                                                       1,
+                                                      1,
                                                       gpu_state,
-                                                      &index)) {
+                                                      &index,
+                                                      &out_ticket)) {
                         nixl_gpunetio_dev_mark_failed(gpu_state, host_state);
                         DOCA_GPUNETIO_VOLATILE(notif_send_gpu->qp_gpu) = nullptr;
                         continue;
@@ -729,7 +831,7 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                         notif_send_gpu->msg_size);
                     doca_gpu_dev_verbs_mark_wqes_ready(notif_send_gpu->qp_gpu, index, index);
                     doca_gpu_dev_verbs_submit(notif_send_gpu->qp_gpu, index + 1);
-                    out_ticket = index;
+                    sq_end = index + 1;
                 } else {
                     doca_gpu_dev_verbs_send(
                         notif_send_gpu->qp_gpu,
@@ -751,6 +853,8 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                     printf("kernel_progress: standalone notification CQ error %d wqe %ld\n",
                            notif_status,
                            out_ticket);
+                } else if (sq_end != 0) {
+                    nixl_gpunetio_dev_sq_done(notif_send_gpu->qpProgress, sq_end);
                 }
 #if ENABLE_DEBUG == 1
                 if (notif_status == 0) {
