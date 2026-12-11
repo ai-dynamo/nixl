@@ -623,7 +623,8 @@ else
     if [ -f tests/wqs_integration_test.cpp ]; then
         meson setup ${NIXLBENCH_BUILD_DIR}_tests -Dnixl_path=${INSTALL_DIR} -Dprefix=${INSTALL_DIR} --buildtype=debug
         # The target exists only when GoogleTest was found; a compile error still fails the build.
-        if meson introspect --targets ${NIXLBENCH_BUILD_DIR}_tests | grep -Eq '"name": ?"nixlbench_tests"'; then
+        nixlbench_targets=$(meson introspect --targets ${NIXLBENCH_BUILD_DIR}_tests)
+        if grep -Eq '"name": ?"nixlbench_tests"' <<< "${nixlbench_targets}"; then
             ninja -j"$NPROC" -C ${NIXLBENCH_BUILD_DIR}_tests tests/nixlbench_tests
             cp ${NIXLBENCH_BUILD_DIR}_tests/tests/nixlbench_tests ${INSTALL_DIR}/bin/
         else
