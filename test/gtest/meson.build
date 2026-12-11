@@ -52,6 +52,19 @@ if sanitizer_opts.contains('thread')
     sanitizer_env.set('TSAN_OPTIONS', 'halt_on_error=1:suppressions=' + sanitizer_supp_dir / 'tsan.supp')
 endif
 
+# The forwarding engine needs only descriptors and mocks, not a live backend.
+# forwarding_interface_check comes from src/plugins/fault_injection, which guards the
+# shipped proxy with it.
+forwarding_test = executable('forwarding_engine_test',
+    ['forwarding_engine.cpp', 'mocks/gmock_engine.cpp'],
+    include_directories: [nixl_inc_dirs, utils_inc_dirs],
+    link_depends: forwarding_interface_check,
+    dependencies: [nixl_infra, nixl_common_dep, nixl_fault_config_dep, dl_dep, gmock_dep,
+                   dependency('gtest', version: '>=1.11.0', main: true)])
+test('forwarding_engine', forwarding_test,
+     env: sanitizer_env, suite: ['resiliency', 'sanitizer'])
+
+subdir('fault_injection')
 subdir('mocks')
 subdir('plugins')
 

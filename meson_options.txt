@@ -50,6 +50,9 @@ option('sanitizer', type: 'combo',
 option('with_trace', type: 'boolean', value: true, description: 'Build the nixl::trace tracing facade')
 option('trace_backends', type: 'string', value: 'nvtx', description: 'Comma-separated tracing backends to compile in (e.g. nvtx, chakra)')
 
+# Fault injection (nixl::fault)
+option('build_fault_injection', type: 'boolean', value: false, description: 'Build fault-injection backend support, including the installed proxy plugin')
+
 # Tests
 option('build_tests', type: 'boolean', value: true, description: 'Build all tests')
 option('build_examples', type: 'boolean', value: true, description: 'Build all examples')
