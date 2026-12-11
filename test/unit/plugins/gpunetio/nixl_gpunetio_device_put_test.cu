@@ -211,7 +211,7 @@ main(int argc, char **argv) {
             using launch_fn =
                 void (*)(nixlMemViewH, nixlMemViewH, uint8_t *, unsigned, int *, cudaStream_t);
 
-            struct test_case {
+            struct testCase {
                 const char *name;
                 unsigned groups;
                 unsigned seed;
@@ -219,9 +219,9 @@ main(int argc, char **argv) {
             };
 
             const std::array cases = {
-                test_case{"THREAD", 128, 11, launch<nixl::gpu::level_t::THREAD>},
-                test_case{"WARP", 8, 29, launch<nixl::gpu::level_t::WARP>},
-                test_case{"BLOCK", 2, 53, launch<nixl::gpu::level_t::BLOCK>}};
+                testCase{"THREAD", 128, 11, launch<nixl::gpu::level_t::THREAD>},
+                testCase{"WARP", 8, 29, launch<nixl::gpu::level_t::WARP>},
+                testCase{"BLOCK", 2, 53, launch<nixl::gpu::level_t::BLOCK>}};
             std::vector<uint8_t> expected(bytes), poison(bytes), source_poison(bytes),
                 received(bytes);
             for (const auto &test : cases) {

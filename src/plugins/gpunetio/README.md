@@ -66,7 +66,7 @@ notifications: one agent, one backend and one memory registration serve both.
 GET reads registered remote VRAM or Host memory into local VRAM of the backend's
 GPU. PUT writes registered local VRAM to registered remote VRAM or pinned Host memory.
 
-Device GET and PUT run on its own QPs, which host transfers never use.
+Device GET and PUT run on their own QPs, which host transfers never use.
 `native_qp_count=N` (0 to 32, default 1) creates N of them per peer, one per
 device channel, next to the host data QPs (`data_qp_count`, 1 to 4) and the
 notification QP. Both peers must configure the same `native_qp_count` and
@@ -212,9 +212,11 @@ bundled legacy headers, which reuse its include guards.
 CUDA consumers define `NIXL_ENABLE_GPUNETIO_DEVICE_API=1` and include
 `<gpu/nixl_device.cuh>` for standard `get` and `put`, or
 `<gpu/impl/gpunetio/device_gpunetio_batch.cuh>` for the backend-specific
-`nixl::gpu::gpunetio::experimental::readSession`. Builds require DOCA 3.5 or newer;
-hardware qualification uses DOCA 3.5. Its opt-in parallel batch completion path uses an internal SDK
-helper; that path has no SDK compatibility guarantee. For batch reads, one CTA owns a session;
+`nixl::gpu::gpunetio::experimental::readSession`. Builds require DOCA 3.5 or newer.
+The public PUT test has been run on H20 with DOCA 3.6.1, using registered VRAM
+sources and pinned Host or VRAM targets, THREAD/WARP/BLOCK cooperation, and
+CUDA Graph replay. An installed-header GET/status smoke check also passed.
+The opt-in parallel batch completion path uses an internal SDK helper; that path has no SDK compatibility guarantee. For batch reads, one CTA owns a session;
 the caller must synchronize WQE builders, poll every completion, retire in FIFO
 order, and keep the views, registrations and buffers alive until work retires.
 When required, `postConsistency` also needs a registered disjoint scratch byte.
