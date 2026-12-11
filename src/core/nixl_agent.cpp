@@ -148,9 +148,7 @@ private:
     size_t chunkEnd_ = 0;
 };
 
-// Builds the transfer descriptors, merging consecutive pairs inside dense stride runs.
-// Inlined or IPA-cloned into its single caller, the merge loop gets slower code.
-[[gnu::noinline, gnu::noclone]] void
+void
 appendUniqueReg(absl::InlinedVector<std::shared_ptr<nixlSectionReg>, 2> &out,
                 const std::shared_ptr<nixlSectionReg> &reg) {
     if (!reg) {
@@ -164,7 +162,9 @@ appendUniqueReg(absl::InlinedVector<std::shared_ptr<nixlSectionReg>, 2> &out,
     out.push_back(reg);
 }
 
-nixl_status_t
+// Builds the transfer descriptors, merging consecutive pairs inside dense stride runs.
+// Inlined or IPA-cloned into its single caller, the merge loop gets slower code.
+[[gnu::noinline, gnu::noclone]] nixl_status_t
 mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
              const nixl_meta_stride_dlist_t &remote_descs,
              std::span<const int> local_indices,
