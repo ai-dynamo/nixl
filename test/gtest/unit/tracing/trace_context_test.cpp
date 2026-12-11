@@ -21,15 +21,26 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include "common.h"
-#include "tracing/trace_context.h"
+#include "tracing/core/random_generator.h"
+#include "tracing/core/trace.h"
+#include "tracing/core/trace_config.h"
+#include "tracing/core/trace_context.h"
 
 constexpr char kCanonicalTraceparent[] = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 
@@ -50,9 +61,9 @@ canonicalContext() {
 [[nodiscard]] nixl::trace::TraceContext
 contextWithTraceIdRandomness(std::uint8_t randomness_byte) {
     nixl::trace::TraceContext context;
-    context.traceId.fill(randomness_byte);
-    context.traceId[0] = 0x01;
-    context.spanId.fill(0x01);
+    context.traceId->fill(randomness_byte);
+    (*context.traceId)[0] = 0x01;
+    context.spanId->fill(0x01);
     context.flags = 0x02;
     return context;
 }
@@ -63,10 +74,37 @@ contextWithTraceIdRandomness(std::uint8_t randomness_byte) {
 contextWithRandomnessValue(std::uint64_t randomness) {
     auto context = contextWithTraceIdRandomness(0x00);
     for (std::size_t index = 0; index < 7; ++index) {
-        context.traceId[context.traceId.size() - 1 - index] =
+        (*context.traceId)[context.traceId->size() - 1 - index] =
             static_cast<std::uint8_t>(randomness >> (8 * index));
     }
     return context;
+}
+
+[[nodiscard]] nixl::trace::TraceContext
+drawContext(double sample_ratio) {
+    const nixl::trace::CompositeTracer tracer{
+        std::vector<std::unique_ptr<nixl::trace::TraceBackend>>{}, sample_ratio};
+    return nixl::trace::generateRequestIdentity(&tracer).context;
+}
+
+std::size_t refill_count = 0;
+bool fail_next_refill = false;
+
+void
+countingRefill(std::span<std::uint8_t> bytes) {
+    ++refill_count;
+    if (std::exchange(fail_next_refill, false)) {
+        std::ranges::fill(bytes, std::uint8_t{0xff});
+        throw std::runtime_error("refill failed");
+    }
+    std::iota(bytes.begin(), bytes.end(), std::uint8_t{0});
+}
+
+[[nodiscard]] nixl::trace::RandomGenerator
+countingGenerator() {
+    refill_count = 0;
+    fail_next_refill = false;
+    return nixl::trace::RandomGenerator{countingRefill};
 }
 
 } // namespace
@@ -166,23 +204,23 @@ TEST(TraceContext, PreservesFlagsAndNormalizesOutput) {
 
 TEST(TraceContext, RoundTripsFixedContextWithoutFieldDrift) {
     nixl::trace::TraceContext expected;
-    expected.traceId = {0x4b,
-                        0xf9,
-                        0x2f,
-                        0x35,
-                        0x77,
-                        0xb3,
-                        0x4d,
-                        0xa6,
-                        0xa3,
-                        0xce,
-                        0x92,
-                        0x9d,
-                        0x0e,
-                        0x0e,
-                        0x47,
-                        0x36};
-    expected.spanId = {0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7};
+    *expected.traceId = {0x4b,
+                         0xf9,
+                         0x2f,
+                         0x35,
+                         0x77,
+                         0xb3,
+                         0x4d,
+                         0xa6,
+                         0xa3,
+                         0xce,
+                         0x92,
+                         0x9d,
+                         0x0e,
+                         0x0e,
+                         0x47,
+                         0x36};
+    *expected.spanId = {0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7};
     expected.flags = 0x03;
 
     const auto parsed = nixl::trace::parseTraceparent(nixl::trace::formatTraceparent(expected));
@@ -197,64 +235,15 @@ TEST(TraceContext, InvalidContextHasNoTextRepresentation) {
     EXPECT_TRUE(nixl::trace::formatTraceparent({}).empty());
 }
 
-TEST(TraceContext, ProjectsSpanIdBigEndian) {
-    const auto context = nixl::trace::parseTraceparent(kCanonicalTraceparent);
-
-    ASSERT_TRUE(context.has_value());
-    EXPECT_EQ(context->correlationId64(), 0x00f067aa0ba902b7ULL);
-}
-
-TEST(TraceContext, InvalidContextsProjectZero) {
-    EXPECT_EQ(nixl::trace::TraceContext{}.correlationId64(), 0ULL);
-
-    nixl::trace::TraceContext no_span;
-    no_span.traceId = {0x4b, 0xf9, 0x2f, 0x35, 0x77, 0xb3, 0x4d, 0xa6};
-    ASSERT_FALSE(no_span.valid());
-    EXPECT_EQ(no_span.correlationId64(), 0ULL);
-}
-
-TEST(TraceContext, NullTracerYieldsInertContext) {
-    const nixl::trace::TraceContext context{nullptr};
-
-    EXPECT_FALSE(context.valid());
-    EXPECT_EQ(context.correlationId64(), 0ULL);
-}
-
-TEST(TraceContext, ValidSpanIdProjectsNonzero) {
-    nixl::trace::TraceContext context;
-    context.traceId[15] = 0x01;
-    context.spanId[7] = 0x01;
-
-    ASSERT_TRUE(context.valid());
-    EXPECT_EQ(context.correlationId64(), 0x01ULL);
-}
-
-TEST(TraceContext, ProjectionFollowsSpanIdAndIsStable) {
-    auto context = nixl::trace::parseTraceparent(kCanonicalTraceparent);
-    ASSERT_TRUE(context.has_value());
-    const auto baseline = context->correlationId64();
-
-    EXPECT_EQ(context->correlationId64(), baseline);
-
-    auto trace_changed = *context;
-    trace_changed.traceId[0] ^= 0xFF;
-    trace_changed.traceId[15] ^= 0xFF;
-    EXPECT_EQ(trace_changed.correlationId64(), baseline);
-
-    auto span_changed = *context;
-    span_changed.spanId[7] ^= 0xFF;
-    EXPECT_NE(span_changed.correlationId64(), baseline);
-}
-
 TEST(TraceContext, GeneratesDistinctValidContexts) {
     std::set<std::string> generated;
     constexpr std::size_t count = 64;
 
     for (std::size_t index = 0; index < count; ++index) {
-        const auto context = nixl::trace::generateTraceContext();
+        const auto context = drawContext(1.0);
         EXPECT_TRUE(context.valid());
-        EXPECT_EQ(context.flags, 0x02);
-        EXPECT_FALSE(context.sampled());
+        EXPECT_EQ(context.flags, 0x03);
+        EXPECT_TRUE(context.sampled());
         generated.insert(nixl::trace::formatTraceparent(context));
     }
 
@@ -303,17 +292,16 @@ TEST(TraceContext, RefusesToEncodeInvalidContextOrShortBuffer) {
 
 TEST(TraceContext, RoundTripsThroughWireRecord) {
     nixl::trace::TraceContext minimal;
-    minimal.traceId[15] = 0x01;
-    minimal.spanId[7] = 0x01;
+    (*minimal.traceId)[15] = 0x01;
+    (*minimal.spanId)[7] = 0x01;
     minimal.flags = 0x03;
 
     nixl::trace::TraceContext maximal;
-    maximal.traceId.fill(0xff);
-    maximal.spanId.fill(0xff);
+    maximal.traceId->fill(0xff);
+    maximal.spanId->fill(0xff);
     maximal.flags = 0x01;
 
-    for (const auto &expected :
-         {canonicalContext(), nixl::trace::generateTraceContext(), minimal, maximal}) {
+    for (const auto &expected : {canonicalContext(), drawContext(1.0), minimal, maximal}) {
         std::array<std::uint8_t, nixl::trace::traceContextWireSize> buffer{};
         ASSERT_TRUE(nixl::trace::encodeTraceContext(expected, buffer).has_value());
 
@@ -327,7 +315,7 @@ TEST(TraceContext, RoundTripsThroughWireRecord) {
 }
 
 TEST(TraceContext, WireAndTextFormsAgree) {
-    auto expected = nixl::trace::generateTraceContext();
+    auto expected = drawContext(1.0);
     expected.flags |= 0x01;
 
     std::array<std::uint8_t, nixl::trace::traceContextWireSize> buffer{};
@@ -350,7 +338,7 @@ TEST(TraceContext, SkipsUnknownVersionWithoutTouchingContext) {
     auto buffer = kCanonicalWireRecord;
     buffer[0] = nixl::trace::traceContextWireVersion + 1;
 
-    auto context = nixl::trace::generateTraceContext();
+    auto context = drawContext(1.0);
     const auto untouched = context;
 
     EXPECT_EQ(nixl::trace::decodeTraceContext(buffer, context),
@@ -394,6 +382,15 @@ TEST(TraceContext, RejectsZeroIdsOnDecode) {
     }
 }
 
+TEST(TraceContext, DecodeClearsAStaleParentSpanId) {
+    nixl::trace::TraceContext decoded;
+    decoded.parentSpanId->fill(0x7c);
+
+    ASSERT_EQ(nixl::trace::decodeTraceContext(kCanonicalWireRecord, decoded),
+              nixl::trace::WireDecodeResult::Ok);
+    EXPECT_EQ(decoded.parentSpanId, nixl::trace::SpanId{});
+}
+
 TEST(TraceContext, DropsReservedFlagBitsAcrossWireRoundTrip) {
     auto context = canonicalContext();
     context.flags = 0xff;
@@ -421,7 +418,7 @@ TEST(TraceContext, NormalizesReservedFlagBitsFromRawRecord) {
 
 TEST(TraceContext, SampleRatioBoundsDecideEverythingOrNothing) {
     for (std::size_t index = 0; index < 32; ++index) {
-        const auto context = nixl::trace::generateTraceContext();
+        const auto context = drawContext(1.0);
         EXPECT_FALSE(nixl::trace::sampledByRatio(context, 0.0));
         EXPECT_TRUE(nixl::trace::sampledByRatio(context, 1.0));
         // Configuration rejects these, but the function takes any double, and
@@ -475,7 +472,7 @@ TEST(TraceContext, RatioScalesToNearestNotTowardZero) {
 // second stage thin an already-sampled stream instead of emptying it.
 TEST(TraceContext, LowerRatioKeepsSubsetOfHigherRatio) {
     for (std::size_t index = 0; index < 256; ++index) {
-        const auto context = nixl::trace::generateTraceContext();
+        const auto context = drawContext(1.0);
         if (!nixl::trace::sampledByRatio(context, 0.25)) {
             continue;
         }
@@ -489,7 +486,7 @@ TEST(TraceContext, LowerRatioKeepsSubsetOfHigherRatio) {
 TEST(TraceContext, SampleDecisionIgnoresLeadingTraceIdBytes) {
     const auto context = contextWithTraceIdRandomness(0xff);
     auto prefixed = context;
-    std::fill(prefixed.traceId.begin(), prefixed.traceId.end() - 7, 0x00);
+    std::fill(prefixed.traceId->begin(), prefixed.traceId->end() - 7, 0x00);
 
     ASSERT_TRUE(prefixed.valid());
     EXPECT_EQ(nixl::trace::sampledByRatio(prefixed, 0.5),
@@ -502,7 +499,7 @@ TEST(TraceContext, FractionalRatioProducesBothOutcomes) {
     bool unsampled_seen = false;
 
     for (std::size_t index = 0; index < 512 && !(sampled_seen && unsampled_seen); ++index) {
-        if (nixl::trace::generateTraceContext(0.5).sampled()) {
+        if (drawContext(0.5).sampled()) {
             sampled_seen = true;
         } else {
             unsampled_seen = true;
@@ -520,7 +517,7 @@ TEST(TraceContext, SampleDecisionIsStableAndIgnoresSpanId) {
     EXPECT_EQ(nixl::trace::sampledByRatio(context, 0.5), decision);
 
     auto span_changed = context;
-    span_changed.spanId[0] ^= 0xff;
+    (*span_changed.spanId)[0] ^= 0xff;
     EXPECT_EQ(nixl::trace::sampledByRatio(span_changed, 0.5), decision);
 }
 
@@ -529,21 +526,21 @@ TEST(TraceContext, InvalidContextIsNeverSampled) {
 }
 
 TEST(TraceContext, GeneratedContextCarriesSampledFlag) {
-    const auto sampled = nixl::trace::generateTraceContext(1.0);
+    const auto sampled = drawContext(1.0);
     EXPECT_EQ(sampled.flags, 0x03);
     EXPECT_TRUE(sampled.sampled());
 
-    const auto unsampled = nixl::trace::generateTraceContext();
-    EXPECT_EQ(unsampled.flags, 0x02);
-    EXPECT_FALSE(unsampled.sampled());
+    EXPECT_FALSE(drawContext(0.0).valid());
 }
 
-TEST(TraceContext, SampleRatioIsOffWhenUnset) {
+TEST(TraceContext, SampleRatioIsOnWhenUnset) {
     gtest::ScopedEnv env;
     env.unsetVar(std::string(nixl::trace::traceSampleRatioVar));
     env.unsetVar(std::string(nixl::trace::otelTracesSampleRatioVar));
+    EXPECT_EQ(nixl::trace::resolveTraceSampleRatio(), 1.0);
 
-    EXPECT_EQ(nixl::trace::resolveTraceSampleRatio(), 0.0);
+    env.addVar(std::string(nixl::trace::otelTracesSampleRatioVar), "");
+    EXPECT_EQ(nixl::trace::resolveTraceSampleRatio(), 1.0);
 }
 
 TEST(TraceContext, SampleRatioParsesOwnVariable) {
@@ -608,5 +605,125 @@ TEST(TraceContext, InvalidOtelVariableIsIgnoredNotFatal) {
     env.unsetVar(std::string(nixl::trace::traceSampleRatioVar));
 
     env.addVar(std::string(nixl::trace::otelTracesSampleRatioVar), "not-a-ratio");
-    EXPECT_EQ(nixl::trace::resolveTraceSampleRatio(), 0.0);
+    EXPECT_EQ(nixl::trace::resolveTraceSampleRatio(), 1.0);
+}
+
+TEST(TraceContext, RandomGeneratorSeedsOnce) {
+    auto generator = countingGenerator();
+    std::array<std::uint8_t, 32> bytes{};
+
+    for (int draw = 0; draw < 100000; ++draw) {
+        generator.fill(bytes);
+    }
+    EXPECT_EQ(refill_count, 1u);
+}
+
+TEST(TraceContext, RandomGeneratorDrawsTheSameBytesFromTheSameSeed) {
+    std::array<std::uint8_t, 24> first{};
+    std::array<std::uint8_t, 24> second{};
+    auto generator = countingGenerator();
+    generator.fill(first);
+    countingGenerator().fill(second);
+    EXPECT_EQ(first, second);
+
+    std::array<std::uint8_t, 24> seed_bytes{};
+    std::iota(seed_bytes.begin(), seed_bytes.end(), std::uint8_t{0});
+    EXPECT_NE(first, seed_bytes);
+
+    std::array<std::uint8_t, 24> next{};
+    generator.fill(next);
+    EXPECT_NE(next, first);
+}
+
+TEST(TraceContext, RandomGeneratorFillsAPartialWordFromTheNextWord) {
+    std::array<std::uint8_t, 16> whole{};
+    countingGenerator().fill(whole);
+    std::array<std::uint8_t, 13> partial{};
+    countingGenerator().fill(partial);
+
+    EXPECT_TRUE(std::equal(partial.begin(), partial.end(), whole.begin()));
+}
+
+TEST(TraceContext, RandomGeneratorClearSeedsAgain) {
+    auto generator = countingGenerator();
+    std::array<std::uint8_t, 8> first{};
+    std::array<std::uint8_t, 8> second{};
+
+    generator.fill(first);
+    generator.clear();
+    generator.fill(second);
+
+    EXPECT_EQ(refill_count, 2u);
+    EXPECT_EQ(second, first);
+}
+
+TEST(TraceContext, RandomGeneratorRetriesAfterAFailedSeed) {
+    std::array<std::uint8_t, 8> expected{};
+    countingGenerator().fill(expected);
+
+    auto generator = countingGenerator();
+    std::array<std::uint8_t, 8> bytes{};
+    fail_next_refill = true;
+    EXPECT_THROW(generator.fill(bytes), std::runtime_error);
+
+    generator.fill(bytes);
+    EXPECT_EQ(refill_count, 2u);
+    EXPECT_EQ(bytes, expected);
+}
+
+TEST(TraceContext, ForkedChildDrawsItsOwnIds) {
+    std::array<int, 2> pipe_fds{};
+    ASSERT_EQ(::pipe(pipe_fds.data()), 0);
+
+    pid_t child = -1;
+    nixl::trace::TraceContext parent_context;
+    std::thread([&] {
+        static_cast<void>(drawContext(1.0));
+        child = ::fork();
+        if (child == 0) {
+            const auto context = drawContext(1.0);
+            const auto written =
+                ::write(pipe_fds[1], context.traceId->data(), context.traceId->size());
+            ::_exit(written == static_cast<ssize_t>(context.traceId->size()) ? 0 : 1);
+        }
+        parent_context = drawContext(1.0);
+    }).join();
+    ::close(pipe_fds[1]);
+
+    std::array<std::uint8_t, 16> child_trace_id{};
+    const auto received = ::read(pipe_fds[0], child_trace_id.data(), child_trace_id.size());
+    ::close(pipe_fds[0]);
+    ASSERT_GT(child, 0);
+
+    int status = 0;
+    ASSERT_EQ(::waitpid(child, &status, 0), child);
+    EXPECT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+    EXPECT_EQ(received, static_cast<ssize_t>(child_trace_id.size()));
+    EXPECT_NE(child_trace_id, *parent_context.traceId);
+}
+
+TEST(TraceContext, DefaultSourceIdsAreDistinct) {
+    const nixl::trace::CompositeTracer tracer{
+        std::vector<std::unique_ptr<nixl::trace::TraceBackend>>{}, 1.0};
+    constexpr std::size_t count = 10000;
+    std::set<std::uint64_t> ids;
+
+    for (std::size_t index = 0; index < count; ++index) {
+        ids.insert(*nixl::trace::generateRequestIdentity(&tracer).requestId);
+    }
+
+    EXPECT_EQ(ids.size(), count);
+    EXPECT_FALSE(ids.contains(0));
+}
+
+TEST(TraceContext, TraceparentTextMatchesTheFormattedTraceparent) {
+    constexpr std::string_view traceparent =
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const auto context = nixl::trace::parseTraceparent(traceparent);
+    ASSERT_TRUE(context.has_value());
+    EXPECT_EQ(nixl::trace::TraceparentText(*context).view(), traceparent);
+    EXPECT_EQ(nixl::trace::formatTraceparent(*context), traceparent);
+    EXPECT_TRUE(nixl::trace::TraceparentText(nixl::trace::TraceContext{}).view().empty());
+    EXPECT_TRUE(nixl::trace::formatTraceparent(nixl::trace::TraceContext{}).empty());
 }

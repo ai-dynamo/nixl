@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Optional
+
 from models.model_config import ModelConfig
 from models.models import BaseModelArch
 
@@ -210,7 +212,7 @@ class NIXLBench:
             raise ValueError(f"Invalid source for POSIX/HF3FS: {source}")
 
     def _configure_ucx(self, backend: str, source: str, destination: str):
-        """Configure UCX, GPUNETIO, and Mooncake plugins (same logic for all)"""
+        """Configure UCX, GPUNETIO, Mooncake, and Libfabric plugins (same logic for all)"""
         arg_to_seg_type = {
             "memory": "DRAM",
             "gpu": "VRAM",
@@ -264,18 +266,25 @@ class NIXLBench:
             self._configure_gds(source, destination)
         elif backend_lower in ["posix", "hf3fs"]:
             self._configure_posix(source, destination)
-        elif backend_lower in ["ucx", "gpunetio", "mooncake"]:
+        elif backend_lower in ["ucx", "gpunetio", "mooncake", "libfabric"]:
             self._configure_ucx(backend_lower, source, destination)
         elif backend_lower == "obj":
             self._configure_obj(source, destination)
         else:
             raise ValueError(f"Invalid backend: {backend}")
 
-    def configure_scheme(self, scheme: str = "pairwise", direction: str = "isl"):
+    def configure_scheme(self, scheme: Optional[str] = None, direction: str = "isl"):
         """
         Configure the scheme based on the model configuration.
         For ISL (input)
+
+        Args:
+            scheme (str, optional): Communication scheme. Defaults to the
+                scheme this instance was created with (--scheme).
+            direction (str, optional): "isl" or "osl". Defaults to "isl".
         """
+        if scheme is None:
+            scheme = self.scheme
         if scheme == "tp":
             if direction == "isl":
                 self.num_initiator_dev = 1

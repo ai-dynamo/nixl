@@ -190,6 +190,9 @@ main(int argc, char **argv) {
                 params["gid_index"] = argv[8];
                 params["gpu_devices"] = "0";
                 params["oob_port"] = std::to_string(std::stoi(argv[5]) + int(i));
+                if (const char *lag = std::getenv("PD_REPLAY_LAG_POLICY")) {
+                    params["lag_tx_policy"] = lag;
+                }
                 if (const char *owners = std::getenv("PD_REPLAY_PROGRESS_OWNERS")) {
                     params["progress_owners"] = owners;
                 }

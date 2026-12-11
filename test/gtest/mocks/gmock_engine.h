@@ -22,11 +22,14 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
+#include <cstdint>
 #include <mutex>
 #include <optional>
+#include <utility>
+#include <vector>
 
 #include "backend/backend_engine.h"
-#include "tracing/trace_context.h"
+#include "tracing/api/phase_sink.h"
 
 namespace mocks {
 
@@ -81,10 +84,15 @@ public:
     [[nodiscard]] std::optional<nixl::trace::TraceContext>
     observedTraceContext() const;
 
+    [[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>>
+    observedTraceRequests() const;
+
+    [[nodiscard]] std::vector<std::optional<nixl::trace::TraceIdentity>>
+    observedTraceIdentities() const;
+
     MOCK_METHOD(bool, supportsRemote, (), (const, override));
     MOCK_METHOD(bool, supportsLocal, (), (const, override));
-    MOCK_METHOD(bool, supportsNotif, (), (const, override));
-    MOCK_METHOD(bool, supportsTraceContext, (), (const, noexcept, override));
+    MOCK_METHOD(nixl_backend_capability_t, capabilities, (), (const));
     MOCK_METHOD(nixl_mem_list_t, getSupportedMems, (), (const, override));
     MOCK_METHOD(nixl_status_t,
                 registerMem,
@@ -114,6 +122,7 @@ public:
                 (const, override));
     MOCK_METHOD(nixl_status_t, checkXfer, (nixlBackendReqH * req), (const, override));
     MOCK_METHOD(nixl_status_t, releaseReqH, (nixlBackendReqH * req), (const, override));
+    MOCK_METHOD(void, cancelXfer, (nixlBackendReqH * req), (const, override));
     MOCK_METHOD(nixl_status_t,
                 prepMemView,
                 (const nixl_remote_meta_dlist_t &dlist,
@@ -178,6 +187,8 @@ private:
     mutable std::mutex observedMutex_;
     std::optional<const nixlBackendTraceSink *> observedTraceSink_;
     std::optional<nixl::trace::TraceContext> observedTraceContext_;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> observedTraceRequests_;
+    std::vector<std::optional<nixl::trace::TraceIdentity>> observedTraceIdentities_;
 };
 
 } // namespace mocks

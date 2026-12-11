@@ -26,6 +26,7 @@ TEXT_CLEAR="\033[0m"
 
 # Parse commandline arguments with first argument being the install directory.
 INSTALL_DIR=$1
+WORKSPACE_DIR=$(pwd)
 PREVDIR=$(dirname "$(readlink -f "$0")")
 
 if [ -z "$INSTALL_DIR" ]; then
@@ -46,7 +47,16 @@ export NIXL_PLUGIN_DIR=${INSTALL_DIR}/lib/$ARCH-linux-gnu/plugins
 echo "==== Show system info ===="
 env
 nvidia-smi topo -m || true
-ibv_devinfo || true
+if $TEST_LIBFABRIC ; then
+    ibv_devinfo_out=$(ibv_devinfo 2>&1 || true)
+    echo "$ibv_devinfo_out"
+    if ! echo "$ibv_devinfo_out" | grep -q "hca_id:"; then
+        echo "ERROR: TEST_LIBFABRIC=true but ibv_devinfo found no RDMA/EFA devices" >&2
+        exit 1
+    fi
+else
+    ibv_devinfo || true
+fi
 uname -a || true
 cat /sys/devices/virtual/dmi/id/product_name || true
 
@@ -75,6 +85,9 @@ fi
 
 start_etcd_server "/nixl/cpp_ci"
 
+trap 'kill -9 ${REDIS_PID:-} 2>/dev/null || true' EXIT
+start_redis_server
+
 echo "==== Running C++ tests ===="
 cd ${INSTALL_DIR}
 ./bin/desc_example
@@ -82,6 +95,7 @@ cd ${INSTALL_DIR}
 ./bin/nixl_example
 if $TEST_LIBFABRIC ; then
     ./bin/nixl_example LIBFABRIC
+    ./bin/libfabric_backend_test
 fi
 ./bin/nixl_etcd_example
 ./bin/ucx_backend_test
@@ -107,14 +121,33 @@ done
 ./bin/nixl_gusli_test -n 4 -s 16
 ./bin/ucx_backend_multi
 ./bin/serdes_test
-# TODO: Enable Mooncake test once data corruption issue is resolved
-# if $HAS_GPU ; then
-#     ./bin/mooncake_backend_test
-# fi
+# build.sh builds Mooncake without GPU support, so only the DRAM cases run.
+MC_FORCE_TCP=1 NIXL_MOONCAKE_IP_ADDR=127.0.0.1 ./bin/mooncake_backend_test --skip-vram
 
 # shellcheck disable=SC2154
-gtest-parallel --workers=1 --serialize_test_cases ./bin/gtest -- --min-tcp-port="$min_gtest_port" --max-tcp-port="$max_gtest_port"
+env -u UCX_NET_DEVICES gtest-parallel --workers=1 --serialize_test_cases ./bin/gtest -- --min-tcp-port="$min_gtest_port" --max-tcp-port="$max_gtest_port"
 ./bin/test_plugin
+
+# Redis unit tests
+./bin/unit --gtest_filter='redis*:redisPool*'
+
+# WQS plugin unit tests (injected client; need neither hugepages nor a WQS service). The test
+# binary is not installed, so run it from the build tree; libwqs_store.so (wqs_mock) is
+# resolved through ${INSTALL_DIR}/lib. Skipped when the WQS plugin was not built.
+nixl_build_dir="${NIXL_BUILD_DIR:-nixl_build}"
+case "${nixl_build_dir}" in
+    /*) ;;
+    *) nixl_build_dir="${WORKSPACE_DIR}/${nixl_build_dir}" ;;
+esac
+wqs_unit="${nixl_build_dir}/test/gtest/unit/plugins/wqs/wqs_unit"
+if [ -x "${wqs_unit}" ]; then
+    "${wqs_unit}"
+elif [ -f "${NIXL_PLUGIN_DIR}/libplugin_WQS.so" ]; then
+    echo "ERROR: WQS plugin is built but ${wqs_unit} is missing" >&2
+    exit 1
+else
+    echo "WQS plugin not built; skipping WQS unit tests"
+fi
 
 # DOCA telemetry exporter tests: present only when built with the DOCA SDK
 # (TELEMETRY_DOCA). Self-contained - each binds a free loopback port via
@@ -133,6 +166,8 @@ echo "./bin/ucx_worker_test disabled"
 echo "${TEXT_CLEAR}"
 
 kill -9 $ETCD_PID 2>/dev/null || true
+
+kill -9 $REDIS_PID 2>/dev/null || true
 
 sleep 5
 

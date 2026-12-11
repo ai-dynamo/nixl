@@ -28,7 +28,7 @@
 // constexpr auto connection_delay = 500ms;
 constexpr std::chrono::microseconds connection_delay(500000);
 
-#define ALIGN_SIZE(size, align) size = ((size + (align) - 1) / (align)) * (align);
+#define ALIGN_SIZE(size, align) size = ((size + (align)-1) / (align)) * (align);
 
 void
 nixlDocaEngineCheckCudaError(cudaError_t result, const char *message) {
@@ -126,7 +126,7 @@ open_ib_device(char *name) {
     }
 
     for (int i = 0; i < nb_ibdevs; i++) {
-        if (strncmp(ibv_get_device_name(ibdev_list[i]), name, strlen(name)) == 0) {
+        if (strcmp(ibv_get_device_name(ibdev_list[i]), name) == 0) {
             struct ibv_device *dev_handle = ibdev_list[i];
             ibv_free_device_list(ibdev_list);
 
@@ -206,12 +206,65 @@ destroy_verbs_ah:
     return status;
 }
 
+namespace {
+doca_error_t
+setLagTxPortAffinity(doca_verbs_qp *qp, uint8_t port) {
+#if DOCA_VERSION_MAJOR > 3 ||   \
+    (DOCA_VERSION_MAJOR == 3 && \
+     (DOCA_VERSION_MINOR > 6 || (DOCA_VERSION_MINOR == 6 && DOCA_VERSION_PATCH >= 1007)))
+    doca_verbs_qp_attr *request = nullptr, *actual = nullptr;
+    doca_verbs_qp_init_attr *init = nullptr;
+    doca_error_t status = doca_verbs_qp_attr_create(&request);
+    if (status == DOCA_SUCCESS) {
+        status = doca_verbs_qp_attr_create(&actual);
+    }
+    if (status == DOCA_SUCCESS) {
+        status = doca_verbs_qp_init_attr_create(&init);
+    }
+    if (status == DOCA_SUCCESS) {
+        status = doca_verbs_qp_attr_set_lag_tx_port_affinity(request, port);
+    }
+    if (status == DOCA_SUCCESS) {
+        status = doca_verbs_qp_modify(qp, request, DOCA_VERBS_QP_ATTR_LAG_TX_PORT_AFFINITY);
+    }
+    int mask = 0;
+    if (status == DOCA_SUCCESS) {
+        status = doca_verbs_qp_query(qp, actual, init, &mask);
+    }
+    if (status == DOCA_SUCCESS &&
+        ((mask & DOCA_VERBS_QP_ATTR_LAG_TX_PORT_AFFINITY) == 0 ||
+         doca_verbs_qp_attr_get_lag_tx_port_affinity(actual) != port)) {
+        status = DOCA_ERROR_BAD_STATE;
+    }
+    if (status == DOCA_SUCCESS) {
+        NIXL_INFO << "GPUNETIO LAG affinity QPN " << doca_verbs_qp_get_qpn(qp) << " port "
+                  << unsigned(port) << " verified";
+    }
+    if (init != nullptr) {
+        doca_verbs_qp_init_attr_destroy(init);
+    }
+    if (actual != nullptr) {
+        doca_verbs_qp_attr_destroy(actual);
+    }
+    if (request != nullptr) {
+        doca_verbs_qp_attr_destroy(request);
+    }
+    return status;
+#else
+    (void)qp;
+    (void)port;
+    return DOCA_ERROR_NOT_SUPPORTED;
+#endif
+}
+} // namespace
+
 doca_error_t
 connect_verbs_qp(nixlDocaEngine *eng,
                  doca_verbs_qp *qp,
                  uint32_t rqpn,
                  const doca_verbs_gid &remote_gid,
-                 uint32_t remote_lid) {
+                 uint32_t remote_lid,
+                 uint8_t lag_tx_port) {
     doca_error_t status = DOCA_SUCCESS, tmp_status = DOCA_SUCCESS;
     doca_verbs_qp_attr *verbs_qp_attr = NULL;
 
@@ -359,6 +412,15 @@ connect_verbs_qp(nixlDocaEngine *eng,
     if (status != DOCA_SUCCESS) {
         NIXL_ERROR << "Failed to modify QP " << doca_error_get_descr(status);
         goto destroy_verbs_qp_attr;
+    }
+
+    if (lag_tx_port != 0) {
+        status = setLagTxPortAffinity(qp, lag_tx_port);
+        if (status != DOCA_SUCCESS) {
+            NIXL_ERROR << "Failed to set or verify LAG TX affinity "
+                       << doca_error_get_descr(status);
+            goto destroy_verbs_qp_attr;
+        }
     }
 
     status = doca_verbs_qp_attr_set_next_state(verbs_qp_attr, DOCA_VERBS_QP_STATE_RTR);

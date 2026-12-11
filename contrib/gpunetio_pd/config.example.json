@@ -3,6 +3,7 @@
   "iterations": 600,
   "warmup": 20,
   "progress_owners": 4,
+  "lag_tx_policy": "default",
   "ordered_notifications": true,
   "receiver_ip": "RECEIVER_IP",
   "control_port": 18080,

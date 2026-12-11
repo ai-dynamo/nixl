@@ -74,6 +74,9 @@ def main():
     cfg = json.loads(args.config.read_text())
     owners = cfg.get("progress_owners", 4)
     ordered = cfg.get("ordered_notifications", True)
+    lag_policy = cfg.get("lag_tx_policy", "default")
+    if lag_policy not in ("default", "spread"):
+        raise ValueError("lag_tx_policy must be default or spread")
     if type(owners) is not int or not 1 <= owners <= 4 or type(ordered) is not bool:
         raise ValueError(
             "progress_owners must be 1..4; ordered_notifications must be boolean"
@@ -163,6 +166,7 @@ def main():
                     PD_REPLAY_REPOSTS="1",
                     PD_REPLAY_STANDALONE="0",
                     PD_REPLAY_PROGRESS_OWNERS=str(owners),
+                    PD_REPLAY_LAG_POLICY=lag_policy,
                     PD_REPLAY_ORDERED_NOTIFICATIONS=str(int(ordered)),
                 )
                 command = ["env"] + [f"{k}={v}" for k, v in env.items()]

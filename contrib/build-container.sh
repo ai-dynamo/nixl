@@ -40,28 +40,22 @@ ARCH=$(uname -m)
 [ "$ARCH" = "arm64" ] && ARCH="aarch64"
 WHL_BASE=manylinux_2_39
 WHL_PLATFORM=${WHL_BASE}_${ARCH}
-WHL_PYTHON_VERSIONS="3.12"
+WHL_PYTHON_VERSIONS=""
 UCX_REPO=${UCX_REPO:-https://github.com/openucx/ucx.git}
-UCX_REF=${UCX_REF:-v1.23.x}
+UCX_REF=${UCX_REF:-v1.24.x}
 UCX_SONAME_SUFFIX=${UCX_SONAME_SUFFIX:-}
 PRIVATE_UCX_SONAME_SUFFIX="nixl"
-BUILD_NIXL_EP="true"
+BUILD_NIXL_EP=${BUILD_NIXL_EP:-true}
+BUILD_NIXL_EP_RUNTIME=${BUILD_NIXL_EP_RUNTIME:-false}
 OS="ubuntu24"
 NPROC=${NPROC:-$(nproc)}
 GRPC_NPROC=${GRPC_NPROC:-$(nproc)}
 BUILD_TYPE="release"
-# CUDA MAJOR.MINOR for the manylinux wheel build (cu12/cu13 split, cuda-<ver>
-# symlink); keep in step with Dockerfile.manylinux's BASE_IMAGE_TAG.
-CUDA_VERSION_DEFAULT="13.4"
-CUDA_VERSION=${CUDA_VERSION:-}
-# torch wheel index for the manylinux wheel build; unset = Dockerfile default
-# (cu132 for CUDA 13, cu<CUDA_VERSION> for CUDA 12).
-TORCH_CUDA_INDEX=${TORCH_CUDA_INDEX:-}
 BUILD_INFINIA="false"
 INFINIA_LIBS_IMAGE="il.artifactory.nvidia.com/sw-nbu-swx-nixl-docker-local/static/infinia-libs:v2.5.0-rcx.1"
 APT_MIRROR=""
 BUILD_UCX_SPCX_PLUGIN="false"
-UCX_SPCX_PLUGIN_REF="v0.3.x"
+UCX_SPCX_PLUGIN_REF="v0.4.x"
 UCX_SPCX_PLUGIN_INSTALL=""
 BUILD_OPTIONS_FILE=""
 
@@ -155,22 +149,6 @@ get_options() {
                 missing_requirement $1
             fi
             ;;
-        --cuda-version)
-            if [ "$2" ]; then
-                CUDA_VERSION=$2
-                shift
-            else
-                missing_requirement $1
-            fi
-            ;;
-        --torch-cuda-index)
-            if [ "$2" ]; then
-                TORCH_CUDA_INDEX=$2
-                shift
-            else
-                missing_requirement $1
-            fi
-            ;;
         --manylinux-image)
             if [ "$2" ]; then
                 MANYLINUX_IMAGE=$2
@@ -216,6 +194,13 @@ get_options() {
             ;;
         --build-nixl-ep)
             BUILD_NIXL_EP=true
+            ;;
+        --build-nixl-ep-runtime)
+            BUILD_NIXL_EP_RUNTIME=true
+            ;;
+        --disable-device-apis)
+            BUILD_NIXL_EP=false
+            BUILD_NIXL_EP_RUNTIME=false
             ;;
         --build-ucx-spcx-plugin)
             BUILD_UCX_SPCX_PLUGIN="true"
@@ -291,10 +276,13 @@ get_options() {
 
     if [[ $OS == "ubuntu22" ]]; then
         BASE_IMAGE=nvidia/cuda
-        BASE_IMAGE_TAG=13.0.1-devel-ubuntu22.04
+        BASE_IMAGE_TAG=13.4.2-devel-ubuntu22.04
         WHL_BASE=${WHL_BASE:-manylinux_2_34}
+        DEFAULT_PYTHON_VERSION="3.10"
+        WHL_PYTHON_VERSIONS="${WHL_PYTHON_VERSIONS:-3.10}"
     fi
 
+    WHL_PYTHON_VERSIONS="${WHL_PYTHON_VERSIONS:-3.12}"
     WHL_PLATFORM=${WHL_BASE}_${ARCH}
 
     if [ -z "$TAG" ]; then
@@ -313,7 +301,6 @@ show_build_options() {
     echo "Container arch: ${ARCH}"
     echo "Python Versions for wheel build: ${WHL_PYTHON_VERSIONS}"
     echo "Wheel Platform: ${WHL_PLATFORM}"
-    echo "Torch index: ${TORCH_CUDA_INDEX:-<Dockerfile default>}"
     echo "UCX Repo: ${UCX_REPO}"
     echo "UCX Ref: ${UCX_REF}"
     if [ -n "$UCX_SONAME_SUFFIX" ]; then
@@ -323,11 +310,8 @@ show_build_options() {
         echo "UCX SONAME suffix: Disabled"
         echo "UCX module deepbind: Disabled"
     fi
-    if [ "$BUILD_NIXL_EP" = "true" ]; then
-        echo "NIXL EP: Enabled"
-    else
-        echo "NIXL EP: Disabled"
-    fi
+    echo "Build NIXL EP v1: $BUILD_NIXL_EP"
+    echo "Build NIXL EP runtime: $BUILD_NIXL_EP_RUNTIME"
     if [ "$BUILD_INFINIA" = "true" ]; then
         echo "Infinia DDN plugin: Enabled (image: ${INFINIA_LIBS_IMAGE})"
     else
@@ -368,13 +352,12 @@ write_build_options_file() {
 BASE_IMAGE="${BASE_IMAGE}"
 BASE_IMAGE_TAG="${BASE_IMAGE_TAG}"
 ARCH="${ARCH}"
-CUDA_VERSION="${CUDA_VERSION}"
-TORCH_CUDA_INDEX="${TORCH_CUDA_INDEX}"
 UCX_REPO="${UCX_REPO}"
 UCX_REF="${UCX_REF}"
 UCX_SHA="${ucx_sha}"
 UCX_SONAME_SUFFIX="${UCX_SONAME_SUFFIX}"
 BUILD_NIXL_EP="${BUILD_NIXL_EP}"
+BUILD_NIXL_EP_RUNTIME="${BUILD_NIXL_EP_RUNTIME}"
 BUILD_INFINIA="${BUILD_INFINIA}"
 INFINIA_LIBS_IMAGE="${INFINIA_LIBS_IMAGE}"
 BUILD_UCX_SPCX_PLUGIN="${BUILD_UCX_SPCX_PLUGIN}"
@@ -400,16 +383,16 @@ show_help() {
     echo "  [--ucx-ref ucx git reference (branch, tag, or sha)]"
     echo "  [--ucx-soname-suffix suffix to pass to UCX --with-soname-suffix]"
     echo "  [--private-ucx shortcut for --ucx-soname-suffix ${PRIVATE_UCX_SONAME_SUFFIX}; requires a UCX ref with --with-soname-suffix and --enable-module-deepbind]"
-    echo "  [--build-nixl-ep build NIXL with NIXL EP support (requires UCX >= 1.21)]"
+    echo "  [--build-nixl-ep build NIXL EP v1 (default: enabled; set BUILD_NIXL_EP=false or pass --disable-device-apis to disable)]"
+    echo "  [--build-nixl-ep-runtime build the NIXL EP v2 runtime (requires CUDA 13; default: disabled)]"
+    echo "  [--disable-device-apis disable device API Python/EP builds (NIXL EP v1 and NIXL EP v2 runtime)]"
     echo "  [--build-ucx-spcx-plugin build the UCX spcx external plugin (requires NIXL_GITLAB_TOKEN and NIXL_SPCX_PLUGIN_REPO_URL in the environment) (requires --dockerfile contrib/Dockerfile or contrib/Dockerfile.manylinux; bundled into the wheel only on the manylinux path)]"
     echo "  [--ucx-spcx-plugin-ref git ref of ucx-spcx-plugin to build (default: ${UCX_SPCX_PLUGIN_REF})]"
     echo "  [--ucx-spcx-plugin-install directory holding a pre-built plugin module to install instead of building one (implies --build-ucx-spcx-plugin; no gitlab credentials needed)]"
     echo "  [--arch [x86_64|aarch64] to select target architecture]"
     echo "  [--dockerfile path to a dockerfile to use]"
     echo "  [--torch-versions torch versions to build for, comma separated (default: uses Dockerfile ARG default)]"
-    echo "  [--cuda-version CUDA MAJOR.MINOR for the manylinux wheel build, e.g. 12.9 (default: ${CUDA_VERSION_DEFAULT})]
-  [--torch-cuda-index torch wheel index for the manylinux wheel build (default: cu132 for CUDA 13, cu<CUDA_VERSION> for CUDA 12)]
-  [--manylinux-image PyPA manylinux image prefix (default: ${MANYLINUX_IMAGE})]
+    echo "  [--manylinux-image PyPA manylinux image prefix (default: ${MANYLINUX_IMAGE})]
   [--manylinux-image-tag pinned PyPA manylinux image tag (default: ${MANYLINUX_IMAGE_TAG})]"
     echo "  [--wheel-base-image pre-built wheel base image URL; skips wheel_base stage and builds only the wheel stage]"
     echo "  [--build-infinia build and bundle the Infinia DDN plugin (requires --dockerfile contrib/Dockerfile.manylinux; il.artifactory.nvidia.com must be reachable)]"
@@ -440,16 +423,15 @@ BUILD_ARGS+="${BASE_IMAGE:+ --build-arg BASE_IMAGE=$BASE_IMAGE}"
 BUILD_ARGS+="${BASE_IMAGE_TAG:+ --build-arg BASE_IMAGE_TAG=$BASE_IMAGE_TAG}"
 BUILD_ARGS+=" --build-arg MANYLINUX_IMAGE=$MANYLINUX_IMAGE --build-arg MANYLINUX_IMAGE_TAG=$MANYLINUX_IMAGE_TAG"
 BUILD_ARGS+=" --build-arg WHL_PYTHON_VERSIONS=$WHL_PYTHON_VERSIONS"
+BUILD_ARGS+="${DEFAULT_PYTHON_VERSION:+ --build-arg DEFAULT_PYTHON_VERSION=$DEFAULT_PYTHON_VERSION}"
 BUILD_ARGS+="${WHL_TORCH_VERSIONS:+ --build-arg WHL_TORCH_VERSIONS=$WHL_TORCH_VERSIONS}"
-CUDA_VERSION="${CUDA_VERSION:-$CUDA_VERSION_DEFAULT}"
-BUILD_ARGS+=" --build-arg CUDA_VERSION=$CUDA_VERSION"
-BUILD_ARGS+="${TORCH_CUDA_INDEX:+ --build-arg TORCH_CUDA_INDEX=$TORCH_CUDA_INDEX}"
 BUILD_ARGS+=" --build-arg WHL_PLATFORM=$WHL_PLATFORM"
 BUILD_ARGS+=" --build-arg ARCH=$ARCH"
 BUILD_ARGS+=" --build-arg UCX_REPO=$UCX_REPO"
 BUILD_ARGS+=" --build-arg UCX_REF=$UCX_REF"
 BUILD_ARGS+=" --build-arg UCX_SONAME_SUFFIX=$UCX_SONAME_SUFFIX"
 BUILD_ARGS+=" --build-arg BUILD_NIXL_EP=$BUILD_NIXL_EP"
+BUILD_ARGS+=" --build-arg BUILD_NIXL_EP_RUNTIME=$BUILD_NIXL_EP_RUNTIME"
 BUILD_ARGS+=" --build-arg NPROC=$NPROC"
 BUILD_ARGS+=" --build-arg GRPC_NPROC=$GRPC_NPROC"
 BUILD_ARGS+=" --build-arg OS=$OS"

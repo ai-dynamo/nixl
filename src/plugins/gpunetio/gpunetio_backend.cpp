@@ -16,33 +16,60 @@
  */
 
 #include "gpunetio_backend.h"
-#include "gpunetio_completion_status.h"
 #include "gpunetio_cuda_device_guard.h"
+#include "gpunetio_completion_status.h"
 #include "serdes/serdes.h"
 #include <algorithm>
 #include <arpa/inet.h>
+#include <bit>
 #include <cassert>
 #include <charconv>
+#include <chrono>
 #include <cstring>
 #include <cerrno>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
 #include <unistd.h>
+#include <utility>
 #include "common/nixl_log.h"
 #include <absl/strings/str_split.h>
 
 const char info_delimiter = '-';
 
-void
-nixlDocaGpuCounterDeleter::operator()(uint64_t *counter) const {
-    if (doca_gpu_mem_free(gpu, counter) != DOCA_SUCCESS) {
-        NIXL_ERROR << "Failed to free striped WRITE completion counter";
+namespace {
+doca_log_backend *
+initializeDocaLogging() {
+    static std::mutex mutex;
+    static bool standard_ready = false;
+    static doca_log_backend *sdk = nullptr;
+    static bool level_ready = false;
+    std::lock_guard lock(mutex);
+    if (!standard_ready) {
+        const auto rc = doca_log_backend_create_standard();
+        if (rc != DOCA_SUCCESS) {
+            throw std::runtime_error(std::string("DOCA standard logger: ") +
+                                     doca_error_get_descr(rc));
+        }
+        standard_ready = true;
     }
+    if (!sdk) {
+        const auto rc = doca_log_backend_create_with_file_sdk(stderr, &sdk);
+        if (rc != DOCA_SUCCESS) {
+            throw std::runtime_error(std::string("DOCA SDK logger: ") + doca_error_get_descr(rc));
+        }
+    }
+    if (!level_ready) {
+        const auto rc = doca_log_backend_set_sdk_level(sdk, DOCA_LOG_LEVEL_ERROR);
+        if (rc != DOCA_SUCCESS) {
+            throw std::runtime_error(std::string("DOCA SDK logger level: ") +
+                                     doca_error_get_descr(rc));
+        }
+        level_ready = true;
+    }
+    return sdk;
 }
 
-
-namespace {
 template<typename unsignedType>
 inline bool
 parseUnsigned(std::string_view field, unsignedType &value) {
@@ -125,6 +152,21 @@ parseGidIndex(const std::string &value) {
     return parsed_value;
 }
 
+uint32_t
+parseCudaStreams(std::string_view value) {
+    if (value.empty()) {
+        return DOCA_POST_STREAM_NUM;
+    }
+    uint32_t count = 0;
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), count);
+    if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || count < 1 ||
+        count > DOCA_POST_STREAM_NUM) {
+        throw std::invalid_argument("cuda_streams must be an integer in [1, " +
+                                    std::to_string(DOCA_POST_STREAM_NUM) + "]");
+    }
+    return count;
+}
+
 bool
 sendAll(int fd, const void *buffer, size_t size) {
     const auto *cursor = static_cast<const uint8_t *>(buffer);
@@ -200,31 +242,124 @@ parseDataQpCount(const std::string &value) {
     return count;
 }
 
+/**
+ * QPNs a peer sends for its data QP set: the shared READ/WRITE QP, the striped WRITE QPs
+ * (data_qp_count > 1 only) and the device GET QPs (native_qp_count).
+ */
+uint32_t
+dataQpnCount(uint32_t write_count, uint32_t native_count) {
+    return 1 + (write_count > 1 ? write_count : 0) + native_count;
+}
+
+// A set of one QP keeps the legacy format: the bare data QPN. A larger set sends the header
+// {magic, version, data_qp_count, QPN count} and then all its QPNs. The QPN count is
+// data_qp_count + 1 without device GET QPs, as peers that predate them send and check.
 bool
-sendDataQps(int fd, const nixlDocaRdmaQp &peer, uint32_t count) {
-    if (count > 1) {
-        const uint32_t header[]{data_qp_protocol_magic, data_qp_protocol_version, count, count + 1};
+sendDataQps(int fd, const nixlDocaRdmaQp &peer, uint32_t write_count, uint32_t native_count) {
+    const uint32_t qpn_count = dataQpnCount(write_count, native_count);
+    if (qpn_count > 1) {
+        const uint32_t header[]{
+            data_qp_protocol_magic, data_qp_protocol_version, write_count, qpn_count};
         if (!sendAll(fd, header, sizeof(header))) {
             return false;
         }
     }
     return sendAll(fd, &peer.qpn_data, sizeof(peer.qpn_data)) &&
-        (count == 1 || sendAll(fd, peer.qpn_write.data(), count * sizeof(uint32_t)));
+        (write_count == 1 || sendAll(fd, peer.qpn_write.data(), write_count * sizeof(uint32_t))) &&
+        (native_count == 0 || sendAll(fd, peer.qpn_native.data(), native_count * sizeof(uint32_t)));
 }
 
-bool
-recvDataQps(int fd, uint32_t &data_qpn, std::vector<uint32_t> &write_qpns, uint32_t count) {
-    if (count > 1) {
-        uint32_t header[4]{};
-        if (!recvAll(fd, header, sizeof(header)) || header[0] != data_qp_protocol_magic ||
-            header[1] != data_qp_protocol_version || header[2] != count || header[3] != count + 1) {
-            return false;
-        }
-        write_qpns.resize(count);
-    }
-    return recvAll(fd, &data_qpn, sizeof(data_qpn)) && data_qpn != data_qp_protocol_magic &&
-        (count == 1 || recvAll(fd, write_qpns.data(), count * sizeof(uint32_t)));
+void
+logDataQpMismatch(uint32_t write_count, uint32_t native_count, const std::string &peer) {
+    NIXL_ERROR << "GPUNETIO data QP set differs from the peer's: local data_qp_count="
+               << write_count << " native_qp_count=" << native_count << ", peer " << peer
+               << "; both peers must use the same data_qp_count and native_qp_count";
 }
+
+nixl_status_t
+recvDataQps(int fd,
+            uint32_t write_count,
+            uint32_t native_count,
+            uint32_t &data_qpn,
+            std::vector<uint32_t> &write_qpns,
+            std::vector<uint32_t> &native_qpns) {
+    const uint32_t qpn_count = dataQpnCount(write_count, native_count);
+    if (qpn_count > 1) {
+        uint32_t header[4]{};
+        if (!recvAll(fd, header, sizeof(header))) {
+            return NIXL_ERR_BACKEND;
+        }
+        if (header[0] != data_qp_protocol_magic) {
+            logDataQpMismatch(write_count, native_count, "data_qp_count=1 native_qp_count=0");
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        if (header[1] != data_qp_protocol_version) {
+            NIXL_ERROR << "GPUNETIO peer uses data QP protocol version " << header[1]
+                       << ", local version " << data_qp_protocol_version;
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        if (header[2] != write_count || header[3] != qpn_count) {
+            const uint32_t peer_write_qpns = header[2] > 1 ? header[2] : 0;
+            const std::string peer_native_qpns = header[3] > peer_write_qpns ?
+                std::to_string(header[3] - 1 - peer_write_qpns) :
+                "invalid";
+            logDataQpMismatch(write_count,
+                              native_count,
+                              "data_qp_count=" + std::to_string(header[2]) +
+                                  " native_qp_count=" + peer_native_qpns);
+            return NIXL_ERR_INVALID_PARAM;
+        }
+    }
+    write_qpns.resize(write_count > 1 ? write_count : 0);
+    native_qpns.resize(native_count);
+    if (!recvAll(fd, &data_qpn, sizeof(data_qpn))) {
+        return NIXL_ERR_BACKEND;
+    }
+    if (data_qpn == data_qp_protocol_magic) {
+        logDataQpMismatch(write_count, native_count, "data_qp_count > 1 or native_qp_count > 0");
+        return NIXL_ERR_INVALID_PARAM;
+    }
+    return recvAll(fd, write_qpns.data(), write_qpns.size() * sizeof(uint32_t)) &&
+            recvAll(fd, native_qpns.data(), native_qpns.size() * sizeof(uint32_t)) ?
+        NIXL_SUCCESS :
+        NIXL_ERR_BACKEND;
+}
+
+// Engines whose progress kernel runs in this process. The lock also orders kernel launches
+// against teardowns: a teardown pauses only the kernels registered here.
+struct progressRegistry {
+    std::mutex lock;
+    std::vector<nixlDocaEngine *> engines;
+};
+
+progressRegistry &
+registry() {
+    // Never destroyed: engines can be destroyed during static destruction.
+    static auto *instance = new progressRegistry;
+    return *instance;
+}
+
+// How long a teardown waits for the other engines' gates and launched transfers before it gives
+// up and keeps its resources.
+constexpr auto holdPostsTimeout = std::chrono::seconds(10);
+
+// Calls fn when the scope ends.
+template<typename Fn> class scopeExit {
+public:
+    explicit scopeExit(Fn fn) : fn_(std::move(fn)) {}
+
+    ~scopeExit() {
+        fn_();
+    }
+
+    scopeExit(const scopeExit &) = delete;
+    scopeExit &
+    operator=(const scopeExit &) = delete;
+
+private:
+    Fn fn_;
+};
+
 } // namespace
 
 /****************************************
@@ -232,7 +367,8 @@ recvDataQps(int fd, uint32_t &data_qpn, std::vector<uint32_t> &write_qpns, uint3
  *****************************************/
 
 nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
-    : nixlBackendEngine(init_params) {
+    : nixlBackendEngine(init_params,
+                        nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::NOTIF) {
     std::vector<std::string> ndevs, tmp_gdevs; /* Empty vector */
     doca_error_t result;
     nixl_b_params_t *custom_params = init_params->customParams;
@@ -243,20 +379,7 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
         reserved.store(false, std::memory_order_relaxed);
     }
 
-    result = doca_log_backend_create_standard();
-    if (result != DOCA_SUCCESS) {
-        throw std::invalid_argument("Can't initialize doca log");
-    }
-
-    result = doca_log_backend_create_with_file_sdk(stderr, &sdk_log);
-    if (result != DOCA_SUCCESS) {
-        throw std::invalid_argument("Can't initialize doca log");
-    }
-
-    result = doca_log_backend_set_sdk_level(sdk_log, DOCA_LOG_LEVEL_ERROR);
-    if (result != DOCA_SUCCESS) {
-        throw std::invalid_argument("Can't initialize doca log");
-    }
+    sdk_log = initializeDocaLogging();
 
     NIXL_INFO << "DOCA network devices ";
     // Temporary: will extend to more GPUs in a dedicated PR
@@ -305,17 +428,23 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
     }
     NIXL_INFO << std::endl;
 
-    nstreams = 0;
-    if (custom_params->count("cuda_streams") != 0 && (*custom_params)["cuda_streams"] != "") {
-        nstreams = std::stoi((*custom_params)["cuda_streams"]);
-    }
-    if (nstreams == 0) {
-        nstreams = DOCA_POST_STREAM_NUM;
-    }
+    nstreams = static_cast<int>(parseCudaStreams((*custom_params)["cuda_streams"]));
 
     NIXL_INFO << "CUDA streams used for pool mode: " << nstreams;
 
     local_port = parseGpunetioOobPort((*custom_params)["oob_port"]);
+    const auto stripe = custom_params->find("write_stripe");
+    if (stripe != custom_params->end() && !stripe->second.empty()) {
+        if (stripe->second != "slots" && stripe->second != "bytes") {
+            throw std::invalid_argument("write_stripe must be slots or bytes");
+        }
+        writeStripeBytes_ = stripe->second == "bytes";
+    }
+    const auto min_bytes = custom_params->find("write_stripe_min_bytes");
+    if (min_bytes != custom_params->end() && !min_bytes->second.empty() &&
+        (!parseUnsigned(min_bytes->second, writeStripeMinBytes_) || writeStripeMinBytes_ == 0)) {
+        throw std::invalid_argument("write_stripe_min_bytes must be a positive integer");
+    }
     dataQpCount_ = parseDataQpCount((*custom_params)["data_qp_count"]);
     progressOwnerCount_ = parseDataQpCount((*custom_params)["progress_owners"]);
     const std::string &ordered = (*custom_params)["ordered_notifications"];
@@ -323,15 +452,35 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
         throw std::invalid_argument("ordered_notifications must be 0 or 1");
     }
     orderedNotifications_ = ordered == "1";
+    const std::string &lag_policy = (*custom_params)["lag_tx_policy"];
+    if (!lag_policy.empty() && lag_policy != "default" && lag_policy != "spread") {
+        throw std::invalid_argument("lag_tx_policy must be default or spread");
+    }
+    const bool spread_lag = lag_policy == "spread";
+#if DOCA_VERSION_MAJOR < 3 ||   \
+    (DOCA_VERSION_MAJOR == 3 && \
+     (DOCA_VERSION_MINOR < 6 || (DOCA_VERSION_MINOR == 6 && DOCA_VERSION_PATCH < 1007)))
+    if (spread_lag) {
+        throw std::invalid_argument("lag_tx_policy=spread requires DOCA 3.6.1007 or newer");
+    }
+#endif
     if (orderedNotifications_ && dataQpCount_ > 1) {
-        throw std::invalid_argument("ordered_notifications currently requires data_qp_count=1");
+        throw std::invalid_argument("ordered_notifications requires data_qp_count=1");
     }
     if (dataQpCount_ > 1 &&
         (nstreams < static_cast<int>(dataQpCount_) ||
          nstreams > static_cast<int>(DOCA_POST_STREAM_NUM))) {
         throw std::invalid_argument("striped WRITE requires data_qp_count <= cuda_streams <= 4");
     }
+    nativeQpCount_ = nixl::gpunetio::parseNativeQps((*custom_params)["native_qp_count"]);
+#ifndef NIXL_GPUNETIO_DEVICE_API_HOST
+    if (nativeQpCount_ > 0) {
+        throw std::invalid_argument(
+            "native_qp_count > 0 needs NIXL built with -Dgpunetio_device_api=enabled");
+    }
+#endif
     NIXL_INFO << "WRITE data QPs per peer: " << dataQpCount_;
+    NIXL_INFO << "Device GET QPs per peer: " << nativeQpCount_;
     NIXL_INFO << "OOB listen port: " << local_port;
 
     // Reject an unusable explicit interface before acquiring RDMA/GPU resources.
@@ -368,6 +517,27 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
         NIXL_ERROR << "Failed to create doca verbs pd: %s", doca_error_get_descr(result);
         throw std::invalid_argument("Failed to create doca verbs pd");
     }
+
+#if DOCA_VERSION_MAJOR > 3 ||   \
+    (DOCA_VERSION_MAJOR == 3 && \
+     (DOCA_VERSION_MINOR > 6 || (DOCA_VERSION_MINOR == 6 && DOCA_VERSION_PATCH >= 1007)))
+    if (spread_lag) {
+        doca_verbs_device_attr *attrs = nullptr;
+        result = doca_verbs_query_device(verbs_context, &attrs);
+        if (result == DOCA_SUCCESS) {
+            if (doca_verbs_device_attr_get_is_lag_tx_port_affinity_supported(attrs) &&
+                doca_verbs_device_attr_get_is_init2_lag_tx_port_affinity_supported(attrs)) {
+                lagPortCount_ = doca_verbs_device_attr_get_num_lag_ports(attrs);
+            }
+            doca_verbs_device_attr_free(attrs);
+        }
+        if (result != DOCA_SUCCESS || lagPortCount_ < 2) {
+            rollbackOobDevice(ddev, verbs_pd, verbs_context);
+            throw std::invalid_argument(
+                "lag_tx_policy=spread requires supported INIT2 affinity and multiple LAG ports");
+        }
+    }
+#endif
 
     if (!explicit_oob) {
         result = doca_devinfo_get_ipv4_addr(
@@ -429,9 +599,29 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
         }
     }
 
+    // Set up device GET channels before the host transfer state: a failure here can still
+    // release what was acquired so far, while the resident progress kernel, once launched,
+    // only stops in the destructor.
+    if (nativeQpCount_ > 0) {
+        try {
+            initializeNativeState();
+        }
+        catch (...) {
+            nativeState_.reset();
+            if (gdevs[0].second && doca_gpu_destroy(gdevs[0].second) != DOCA_SUCCESS) {
+                throw;
+            }
+            if (verbs_ah_attr && doca_verbs_ah_attr_destroy(verbs_ah_attr) != DOCA_SUCCESS) {
+                throw;
+            }
+            rollbackOobDevice(ddev, verbs_pd, verbs_context);
+            throw;
+        }
+    }
+
     // DOCA_GPU_MEM_TYPE_GPU_CPU == GDRCopy
     result = doca_gpu_mem_alloc(gdevs[0].second,
-                                sizeof(struct docaXferReqGpu) * DOCA_XFER_REQ_MAX,
+                                sizeof(struct docaSlotDesc) * DOCA_XFER_REQ_MAX,
                                 4096,
                                 DOCA_GPU_MEM_TYPE_GPU_CPU,
                                 (void **)&xferReqRingGpu,
@@ -441,7 +631,7 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
                    << doca_error_get_descr(result);
         NIXL_ERROR << "Allocating memory with DOCA_GPU_MEM_TYPE_CPU_GPU";
         result = doca_gpu_mem_alloc(gdevs[0].second,
-                                    sizeof(struct docaXferReqGpu) * DOCA_XFER_REQ_MAX,
+                                    sizeof(struct docaSlotDesc) * DOCA_XFER_REQ_MAX,
                                     4096,
                                     DOCA_GPU_MEM_TYPE_CPU_GPU,
                                     (void **)&xferReqRingGpu,
@@ -454,7 +644,7 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
     }
 
     nixlDocaEngineCheckCudaError(
-        cudaMemset(xferReqRingGpu, 0, sizeof(struct docaXferReqGpu) * DOCA_XFER_REQ_MAX),
+        cudaMemset(xferReqRingGpu, 0, sizeof(struct docaSlotDesc) * DOCA_XFER_REQ_MAX),
         "Failed to memset GPU memory");
 
     nixlDocaEngineCheckCudaError(cudaStreamCreateWithFlags(&wait_stream, cudaStreamNonBlocking),
@@ -467,24 +657,24 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
     xferStream = 0;
 
     result = doca_gpu_mem_alloc(gdevs[0].second,
-                                sizeof(struct docaProgressState),
+                                sizeof(struct docaGpuState),
                                 4096,
                                 DOCA_GPU_MEM_TYPE_GPU_CPU,
-                                (void **)&progress_state_gpu,
-                                (void **)&progress_state_cpu);
-    if (result != DOCA_SUCCESS || progress_state_gpu == nullptr || progress_state_cpu == nullptr) {
+                                (void **)&gpu_state_gpu,
+                                (void **)&gpu_state_cpu);
+    if (result != DOCA_SUCCESS || gpu_state_gpu == nullptr || gpu_state_cpu == nullptr) {
         result = doca_gpu_mem_alloc(gdevs[0].second,
-                                    sizeof(struct docaProgressState),
+                                    sizeof(struct docaGpuState),
                                     4096,
                                     DOCA_GPU_MEM_TYPE_CPU_GPU,
-                                    (void **)&progress_state_gpu,
-                                    (void **)&progress_state_cpu);
+                                    (void **)&gpu_state_gpu,
+                                    (void **)&gpu_state_cpu);
     }
-    if (result != DOCA_SUCCESS || progress_state_gpu == nullptr || progress_state_cpu == nullptr) {
+    if (result != DOCA_SUCCESS || gpu_state_gpu == nullptr || gpu_state_cpu == nullptr) {
         throw std::runtime_error("Failed to allocate GPUNETIO progress state");
     }
 
-    memset(progress_state_cpu, 0, sizeof(struct docaProgressState));
+    memset(gpu_state_cpu, 0, sizeof(struct docaGpuState));
     result = doca_gpu_mem_alloc(gdevs[0].second,
                                 sizeof(docaHostState),
                                 4096,
@@ -495,34 +685,7 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
         throw std::runtime_error("Failed to allocate GPUNETIO host completion state");
     }
     memset(host_state_cpu_, 0, sizeof(docaHostState));
-    progress_state_cpu->host = host_state_gpu_;
     std::atomic_thread_fence(std::memory_order_seq_cst);
-
-    // DOCA_GPU_MEM_TYPE_GPU_CPU == GDRCopy
-    result = doca_gpu_mem_alloc(gdevs[0].second,
-                                sizeof(uint32_t),
-                                4096,
-                                DOCA_GPU_MEM_TYPE_GPU_CPU,
-                                (void **)&wait_exit_gpu,
-                                (void **)&wait_exit_cpu);
-    if (result != DOCA_SUCCESS || wait_exit_gpu == nullptr || wait_exit_cpu == nullptr) {
-        NIXL_ERROR << "Function doca_gpu_mem_alloc with DOCA_GPU_MEM_TYPE_GPU_CPU returned "
-                   << doca_error_get_descr(result);
-        NIXL_ERROR << "Allocating memory with DOCA_GPU_MEM_TYPE_CPU_GPU";
-        result = doca_gpu_mem_alloc(gdevs[0].second,
-                                    sizeof(uint32_t),
-                                    4096,
-                                    DOCA_GPU_MEM_TYPE_CPU_GPU,
-                                    (void **)&wait_exit_gpu,
-                                    (void **)&wait_exit_cpu);
-        if (result != DOCA_SUCCESS || wait_exit_gpu == nullptr || wait_exit_cpu == nullptr) {
-            NIXL_ERROR << "Function doca_gpu_mem_alloc with DOCA_GPU_MEM_TYPE_CPU_GPU returned "
-                       << doca_error_get_descr(result);
-            throw std::invalid_argument("Can't allocate memory");
-        }
-    }
-
-    std::atomic_ref<uint32_t>(*wait_exit_cpu).store(0, std::memory_order_release);
 
     result = doca_gpu_mem_alloc(gdevs[0].second,
                                 sizeof(struct docaNotif),
@@ -546,14 +709,25 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
 
     memset(notif_progress_cpu, 0, sizeof(struct docaNotif));
 
+    result = doca_gpu_mem_alloc(gdevs[0].second,
+                                sizeof(struct docaNotif),
+                                4096,
+                                DOCA_GPU_MEM_TYPE_CPU_GPU,
+                                (void **)&notif_send_gpu,
+                                (void **)&notif_send_cpu);
+    if (result != DOCA_SUCCESS || notif_send_gpu == nullptr || notif_send_cpu == nullptr) {
+        NIXL_ERROR << "Function doca_gpu_mem_alloc return " << doca_error_get_descr(result);
+    }
+
+    memset(notif_send_cpu, 0, sizeof(struct docaNotif));
+
     // We may need a GPU warmup with relevant DOCA engine kernels
     doca_kernel_write(0, nullptr, nullptr, nullptr, nullptr, 0);
-    doca_kernel_write_strided(0, nullptr, nullptr, nullptr, 0, {});
     if (dataQpCount_ > 1) {
         doca_kernel_write_striped(0, nullptr, nullptr, nullptr, {}, dataQpCount_);
     }
     doca_kernel_read(0, nullptr, nullptr, nullptr, nullptr, 0, false);
-    doca_kernel_publish_notif(0, nullptr, nullptr, 0);
+    doca_kernel_write_strided(0, nullptr, nullptr, nullptr, 0, {});
     nixlDocaEngineCheckCudaError(cudaStreamSynchronize(0), "stream synchronize");
 
     // Warmup
@@ -562,22 +736,30 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
                          nullptr,
                          notif_fill_gpu,
                          notif_progress_gpu,
-                         wait_exit_gpu,
+                         notif_send_gpu,
+                         host_state_gpu_,
                          progressOwnerCount_);
     nixlDocaEngineCheckCudaError(cudaStreamSynchronize(wait_stream), "stream synchronize");
-    doca_kernel_progress(wait_stream,
-                         xferReqRingGpu,
-                         progress_state_gpu,
-                         notif_fill_gpu,
-                         notif_progress_gpu,
-                         wait_exit_gpu,
-                         progressOwnerCount_);
 
     xferRingPos = 0;
 
-    if (progressThreadStart() != NIXL_SUCCESS) {
-        throw std::runtime_error("Failed to start GPUNETIO connection thread");
+    // Launch and register together: another engine's teardown pauses only registered kernels.
+    // On failure, initErr makes the agent destroy this engine, which frees what it allocated.
+    std::lock_guard<std::mutex> registry_lock(registry().lock);
+    if (!launchProgress()) {
+        initErr = true;
+        return;
     }
+    if (progressThreadStart() != NIXL_SUCCESS) {
+        // Stop the kernel: left running unregistered, it would block every other teardown.
+        *reinterpret_cast<volatile uint32_t *>(&gpu_state_cpu->control) =
+            DOCA_GPU_EXIT | DOCA_GPU_ABORT;
+        cudaStreamSynchronize(wait_stream);
+        NIXL_ERROR << "Failed to start GPUNETIO connection thread";
+        initErr = true;
+        return;
+    }
+    registry().engines.push_back(this);
 }
 
 nixl_mem_list_t
@@ -591,12 +773,17 @@ nixlDocaEngine::~nixlDocaEngine() {
     NIXL_DEBUG << "Before progressThreadStop ";
     progressThreadStop();
 
-    stopped_.store(1, std::memory_order_release);
-    std::atomic_ref<uint32_t>(*wait_exit_cpu).store(1, std::memory_order_release);
+    // Held to the end: no other engine launches or pauses a progress kernel meanwhile.
+    std::lock_guard<std::mutex> registry_lock(registry().lock);
+    std::erase(registry().engines, this);
+
+    *reinterpret_cast<volatile uint32_t *>(&gpu_state_cpu->control) =
+        DOCA_GPU_EXIT | DOCA_GPU_ABORT;
     nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
     if (cuda_device.status() != cudaSuccess) {
         NIXL_ERROR << "Cannot select GPUNETIO engine device; retaining device resources";
         // Host progress is joined; do not destroy device-owned objects in another context.
+        nativeState_.release();
         retainedQp_.release();
         return;
     }
@@ -608,6 +795,64 @@ nixlDocaEngine::~nixlDocaEngine() {
         NIXL_DEBUG << "Before cudaStreamSynchronize post_stream " << i;
         nixlDocaEngineCheckCudaError(cudaStreamSynchronize(post_stream[i]), "stream synchronize");
         nixlDocaEngineCheckCudaError(cudaStreamDestroy(post_stream[i]), "stream destroy");
+    }
+
+    // Closing QPs and freeing memory below wait for every kernel in the process: pause the other
+    // engines' progress kernels until this destructor returns. Every engine finishes its posted
+    // work before any kernel pauses, since a transfer's notification can need the receiving
+    // engine's kernel to repost a receive buffer.
+    auto &engines = registry().engines;
+    const auto deadline = std::chrono::steady_clock::now() + holdPostsTimeout;
+    for (size_t held = 0; held < engines.size(); ++held) {
+        if (!engines[held]->holdPosts(deadline)) {
+            // A transfer or notification stuck elsewhere (for example on a peer that stopped
+            // consuming notifications) would hang this teardown: keep this engine's resources.
+            NIXL_ERROR << "Other GPUNETIO backends' transfers did not finish; retaining dependent "
+                          "resources";
+            for (size_t i = 0; i < held; ++i) {
+                engines[i]->releasePosts();
+            }
+            nativeState_.release();
+            retainedQp_.release();
+            return;
+        }
+    }
+    size_t paused = 0;
+    while (paused < engines.size() && engines[paused]->pauseProgress()) {
+        ++paused;
+    }
+    if (paused < engines.size()) {
+        // That kernel may still run and use what this teardown frees: keep this engine's
+        // resources, and do not relaunch that kernel next to one that may still run.
+        NIXL_ERROR << "A GPUNETIO progress kernel did not confirm its pause; retaining dependent "
+                      "resources";
+        for (size_t i = 0; i < engines.size(); ++i) {
+            if (i < paused) {
+                engines[i]->resumeProgress();
+            } else {
+                if (i == paused) {
+                    engines[i]->markFailed();
+                }
+                engines[i]->releasePosts();
+            }
+        }
+        nativeState_.release();
+        retainedQp_.release();
+        return;
+    }
+    const scopeExit resume_others([] {
+        for (auto *engine : registry().engines) {
+            engine->resumeProgress();
+        }
+    });
+
+    // Busy or failed device GET channels can still use their QPs, views and registrations.
+    if (nativeState_ && !nativeState_->lanesIdle()) {
+        NIXL_ERROR << "Device GET channels not idle or snapshot failed; retaining dependent "
+                      "resources";
+        nativeState_.release();
+        retainedQp_.release();
+        return;
     }
 
     bool qps_closed = true;
@@ -624,15 +869,17 @@ nixlDocaEngine::~nixlDocaEngine() {
         retained_closed = data_closed && notif_closed;
         qps_closed = retained_closed && qps_closed;
     }
-    if (!qps_closed) {
-        NIXL_ERROR << "GPUNETIO QP unexport failed; retaining dependent resources";
+    if (!qps_closed || qpRollbackFailed_) {
+        NIXL_ERROR << "GPUNETIO QP teardown failed; retaining dependent resources";
         if (!retained_closed) {
             retainedQp_.release();
         }
+        nativeState_.release();
         return;
     }
 
     for (auto &qp : qpMap) {
+        doca_gpu_mem_free(gdevs[0].second, qp.second->progress_gpu);
         delete qp.second;
     }
     qpMap.clear();
@@ -643,17 +890,14 @@ nixlDocaEngine::~nixlDocaEngine() {
         nixlDocaDestroyNotif(gdevs[0].second, notif.second);
     }
     notifMap.clear();
+    nativeState_.reset();
 
-    for (auto *progress : qp_progress_gpu_) {
-        doca_gpu_mem_free(gdevs[0].second, progress);
-    }
-    qp_progress_gpu_.clear();
     doca_gpu_mem_free(gdevs[0].second, xferReqRingGpu);
-    doca_gpu_mem_free(gdevs[0].second, progress_state_gpu);
+    doca_gpu_mem_free(gdevs[0].second, gpu_state_gpu);
     doca_gpu_mem_free(gdevs[0].second, host_state_gpu_);
-    doca_gpu_mem_free(gdevs[0].second, wait_exit_gpu);
     doca_gpu_mem_free(gdevs[0].second, notif_fill_gpu);
     doca_gpu_mem_free(gdevs[0].second, notif_progress_gpu);
+    doca_gpu_mem_free(gdevs[0].second, notif_send_gpu);
 
     result = doca_gpu_destroy(gdevs[0].second);
     if (result != DOCA_SUCCESS) {
@@ -693,8 +937,10 @@ nixlDocaEngine::~nixlDocaEngine() {
 
 nixl_status_t
 nixlDocaEngine::nixlDocaInitNotif(const std::string &remote_agent, doca_dev *dev, doca_gpu *gpu) {
-    if (hasFailed()) {
-        return NIXL_ERR_BACKEND;
+    const nixl_status_t completion_status =
+        nixl::gpunetio::completionStatus(&host_state_cpu_->failed);
+    if (completion_status != NIXL_SUCCESS) {
+        return completion_status;
     }
 
     std::lock_guard<std::mutex> lock(notifLock);
@@ -756,7 +1002,10 @@ nixlDocaEngine::nixlDocaInitNotif(const std::string &remote_agent, doca_dev *dev
         return NIXL_ERR_BACKEND;
     }
 
-    notif->send_pi = 0;
+    notif->send_free.reserve(notif->elems_num);
+    for (uint32_t slot = notif->elems_num; slot > 0; --slot) {
+        notif->send_free.push_back(slot - 1);
+    }
     notif->recv_pi = 0;
 
     // Ensure notif list is not added twice for the same peer
@@ -772,8 +1021,10 @@ nixlDocaEngine::nixlDocaInitNotif(const std::string &remote_agent, doca_dev *dev
     std::atomic_thread_fence(std::memory_order_seq_cst);
     ((volatile struct docaNotif *)notif_fill_cpu)->qp_gpu = notif_qp_gpu;
     while (((volatile struct docaNotif *)notif_fill_cpu)->qp_gpu != nullptr) {
-        if (hasFailed()) {
-            return NIXL_ERR_BACKEND;
+        const nixl_status_t wait_status =
+            nixl::gpunetio::completionStatus(&host_state_cpu_->failed);
+        if (wait_status != NIXL_SUCCESS) {
+            return wait_status;
         }
     }
 
@@ -906,6 +1157,86 @@ nixlDocaEngine::progressThreadStop() {
     pthrStop = nullptr;
 }
 
+bool
+nixlDocaEngine::launchProgress() {
+    nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
+    if (cuda_device.status() != cudaSuccess ||
+        doca_kernel_progress(wait_stream,
+                             xferReqRingGpu,
+                             gpu_state_gpu,
+                             notif_fill_gpu,
+                             notif_progress_gpu,
+                             notif_send_gpu,
+                             host_state_gpu_,
+                             progressOwnerCount_) != DOCA_SUCCESS) {
+        NIXL_ERROR << "Failed to launch the GPUNETIO progress kernel";
+        markFailed();
+        return false;
+    }
+    return true;
+}
+
+bool
+nixlDocaEngine::holdPosts(std::chrono::steady_clock::time_point deadline) {
+    // No new posts or notifications until releasePosts() or resumeProgress(). A genNotif() keeps
+    // the gate until its SEND completes, so taking it is bounded by the deadline too.
+    if (!postGate_.try_lock_until(deadline)) {
+        return false;
+    }
+    nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
+    // A post kernel can wait for this progress kernel to retire CQEs, so let every launched
+    // transfer finish first.
+    for (uint32_t pending = launchedSlots_.load(std::memory_order_acquire); pending != 0;
+         pending = launchedSlots_.load(std::memory_order_acquire)) {
+        for (uint32_t bits = pending; bits != 0; bits &= bits - 1) {
+            const auto pos = static_cast<uint32_t>(std::countr_zero(bits));
+            const uint32_t state = std::atomic_ref<uint32_t>(host_state_cpu_->slot[pos])
+                                       .load(std::memory_order_acquire);
+            if (state == DOCA_XFER_STATE_COMPLETE || state == DOCA_XFER_STATE_ERROR) {
+                launchedSlots_.fetch_and(~(1U << pos), std::memory_order_acq_rel);
+            }
+        }
+        // A progress kernel that already ended on a CUDA error retires nothing.
+        if (cudaStreamQuery(wait_stream) != cudaErrorNotReady) {
+            NIXL_ERROR << "GPUNETIO progress kernel is not running; not waiting for posted work";
+            return true;
+        }
+        if (std::chrono::steady_clock::now() > deadline) {
+            postGate_.unlock();
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+void
+nixlDocaEngine::releasePosts() {
+    postGate_.unlock();
+}
+
+bool
+nixlDocaEngine::pauseProgress() {
+    nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
+    *reinterpret_cast<volatile uint32_t *>(&gpu_state_cpu->pause) = 1;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const cudaError_t result = cudaStreamSynchronize(wait_stream);
+    if (result != cudaSuccess) {
+        NIXL_ERROR << "Failed to pause the GPUNETIO progress kernel: "
+                   << cudaGetErrorString(result);
+        return false;
+    }
+    return true;
+}
+
+void
+nixlDocaEngine::resumeProgress() {
+    *reinterpret_cast<volatile uint32_t *>(&gpu_state_cpu->pause) = 0;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    launchProgress();
+    postGate_.unlock();
+}
+
 uint32_t
 nixlDocaEngine::getGpuCudaId() {
     return gdevs[0].first;
@@ -922,7 +1253,7 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
     if (qpMap.find(remote_agent) != qpMap.end()) {
         return NIXL_IN_PROG;
     }
-    if (retainedQp_ != nullptr) {
+    if (retainedQp_ != nullptr || qpRollbackFailed_) {
         return NIXL_ERR_BACKEND;
     }
 
@@ -936,6 +1267,9 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
     }
 
     auto rdma_qp = std::make_unique<nixlDocaRdmaQp>();
+    if (lagPortCount_ != 0) {
+        rdma_qp->lagTxPort = 1 + qpMap.size() % lagPortCount_;
+    }
     auto close_or_retain = [&]() {
         const bool data_closed = rdma_qp->closeDataQps();
         const bool notif_closed = rdma_qp->qp_notif == nullptr || rdma_qp->qp_notif->close();
@@ -966,21 +1300,26 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
                 rdma_qp->qp_write.push_back(std::move(qp));
             }
             rdma_qp->writeProgrammed.resize(dataQpCount_, false);
-            uint64_t *gpu_counter = nullptr;
-            const auto result =
-                doca_gpu_mem_alloc(gdevs[0].second,
-                                   sizeof(uint64_t),
-                                   64,
-                                   DOCA_GPU_MEM_TYPE_GPU_CPU,
-                                   reinterpret_cast<void **>(&gpu_counter),
-                                   reinterpret_cast<void **>(&rdma_qp->writeCompletedCpu));
-            if (result != DOCA_SUCCESS) {
-                throw std::runtime_error("Failed to allocate striped WRITE completion counter");
-            }
-            rdma_qp->writeCompletedGpu.get_deleter().gpu = gdevs[0].second;
-            rdma_qp->writeCompletedGpu.reset(gpu_counter);
-            *rdma_qp->writeCompletedCpu = 0;
         }
+        for (uint32_t index = 0; index < nativeQpCount_; ++index) {
+            auto qp =
+                std::make_unique<nixl::doca::verbs::qp>(gdevs[0].second,
+                                                        ddev,
+                                                        verbs_context,
+                                                        verbs_pd,
+                                                        RDMA_SEND_QUEUE_SIZE,
+                                                        RDMA_RECV_QUEUE_SIZE,
+                                                        DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB);
+            rdma_qp->qpn_native.push_back(doca_verbs_qp_get_qpn(qp->get_qp()));
+            rdma_qp->qp_native.push_back(std::move(qp));
+        }
+        rdma_qp->nativeProgrammed.resize(nativeQpCount_, false);
+    }
+    catch (const nixl::doca::verbs::teardown_error &e) {
+        NIXL_ERROR << e.what();
+        qpRollbackFailed_ = true;
+        retainedQp_ = std::move(rdma_qp);
+        return NIXL_ERR_BACKEND;
     }
     catch (const std::exception &e) {
         NIXL_ERROR << e.what();
@@ -1003,6 +1342,12 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
                                                     RDMA_RECV_QUEUE_SIZE,
                                                     DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB);
     }
+    catch (const nixl::doca::verbs::teardown_error &e) {
+        NIXL_ERROR << e.what();
+        qpRollbackFailed_ = true;
+        retainedQp_ = std::move(rdma_qp);
+        return NIXL_ERR_BACKEND;
+    }
     catch (const std::exception &e) {
         NIXL_ERROR << e.what();
         close_or_retain();
@@ -1021,24 +1366,19 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
                                 nullptr);
     if (result != DOCA_SUCCESS || rdma_qp->progress_gpu == nullptr) {
         NIXL_ERROR << "Failed to allocate QP progress state " << doca_error_get_descr(result);
-        if (rdma_qp->progress_gpu != nullptr) {
-            doca_gpu_mem_free(gdevs[0].second, rdma_qp->progress_gpu);
-            rdma_qp->progress_gpu = nullptr;
-        }
         close_or_retain();
         return NIXL_ERR_BACKEND;
     }
 
-    std::vector<docaQpProgress> initial_progress(progress_bytes / sizeof(docaQpProgress));
-    for (auto &progress : initial_progress) {
-        // A peer's striped data QPs share one notification CQ and therefore one owner.
-        progress.owner = uint32_t(qp_progress_gpu_.size() % progressOwnerCount_);
-    }
     cudaStream_t init_stream = nullptr;
     cudaError_t cuda_result = cudaStreamCreateWithFlags(&init_stream, cudaStreamNonBlocking);
+    std::vector<docaQpProgress> states(progress_bytes / sizeof(docaQpProgress));
+    for (auto &state : states) {
+        state.owner = static_cast<uint32_t>(qpMap.size() % progressOwnerCount_);
+    }
     if (cuda_result == cudaSuccess) {
         cuda_result = cudaMemcpyAsync(rdma_qp->progress_gpu,
-                                      initial_progress.data(),
+                                      states.data(),
                                       progress_bytes,
                                       cudaMemcpyHostToDevice,
                                       init_stream);
@@ -1061,27 +1401,8 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
         return NIXL_ERR_BACKEND;
     }
 
-    try {
-        qp_progress_gpu_.push_back(rdma_qp->progress_gpu);
-        const auto [qp_it, inserted] = qpMap.emplace(remote_agent, rdma_qp.get());
-        if (!inserted) {
-            qp_progress_gpu_.pop_back();
-            doca_gpu_mem_free(gdevs[0].second, rdma_qp->progress_gpu);
-            rdma_qp->progress_gpu = nullptr;
-            close_or_retain();
-            return NIXL_IN_PROG;
-        }
-    }
-    catch (const std::exception &e) {
-        NIXL_ERROR << "Failed to track QP progress state: " << e.what();
-        if (!qp_progress_gpu_.empty() && qp_progress_gpu_.back() == rdma_qp->progress_gpu) {
-            qp_progress_gpu_.pop_back();
-        }
-        doca_gpu_mem_free(gdevs[0].second, rdma_qp->progress_gpu);
-        rdma_qp->progress_gpu = nullptr;
-        close_or_retain();
-        return NIXL_ERR_BACKEND;
-    }
+    [[maybe_unused]] const bool inserted = qpMap.emplace(remote_agent, rdma_qp.get()).second;
+    assert(inserted);
     rdma_qp.release();
 
     NIXL_DEBUG << "DOCA addRdmaQp new QP added for " << remote_agent;
@@ -1096,6 +1417,7 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
     uint32_t lack = 0, rack = 1;
     uint32_t remote_qpn_data = 0, remote_qpn_notif = 0, remote_lid = 0;
     std::vector<uint32_t> remote_write_qpns;
+    std::vector<uint32_t> remote_native_qpns;
     doca_verbs_gid remote_gid{};
 
     {
@@ -1109,7 +1431,7 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
 
     NIXL_DEBUG << "connectClientRdmaQp: Send to server data qp connection details";
     // Data QP
-    if (!sendDataQps(oob_sock_client, *rdma_qp, dataQpCount_)) {
+    if (!sendDataQps(oob_sock_client, *rdma_qp, dataQpCount_, nativeQpCount_)) {
         NIXL_ERROR << "Failed to send connection details";
         result = DOCA_ERROR_CONNECTION_ABORTED;
         return NIXL_ERR_BACKEND;
@@ -1136,10 +1458,16 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
 
     // Data QP
     NIXL_DEBUG << "connectClientRdmaQp: Receive client remote data qp connection details";
-    if (!recvDataQps(oob_sock_client, remote_qpn_data, remote_write_qpns, dataQpCount_)) {
+    const auto data_qp_status = recvDataQps(oob_sock_client,
+                                            dataQpCount_,
+                                            nativeQpCount_,
+                                            remote_qpn_data,
+                                            remote_write_qpns,
+                                            remote_native_qpns);
+    if (data_qp_status != NIXL_SUCCESS) {
         NIXL_ERROR << "Failed to receive remote connection details";
         result = DOCA_ERROR_CONNECTION_ABORTED;
-        return NIXL_ERR_BACKEND;
+        return data_qp_status;
     }
 
     // Notif QP
@@ -1168,7 +1496,8 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
     std::unique_lock<std::mutex> lock(connectLock);
     if (rdma_qp->dataProgrammed || rdma_qp->notifProgrammed) {
         if (rdma_qp->rqpn_data != remote_qpn_data || rdma_qp->rqpn_write != remote_write_qpns ||
-            rdma_qp->rqpn_notif != remote_qpn_notif || rdma_qp->remote_lid != remote_lid ||
+            rdma_qp->rqpn_native != remote_native_qpns || rdma_qp->rqpn_notif != remote_qpn_notif ||
+            rdma_qp->remote_lid != remote_lid ||
             memcmp(rdma_qp->remote_gid.raw, remote_gid.raw, sizeof(remote_gid.raw)) != 0) {
             NIXL_ERROR << "Remote QP route changed during retry";
             return NIXL_ERR_BACKEND;
@@ -1176,6 +1505,7 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
     } else {
         rdma_qp->rqpn_data = remote_qpn_data;
         rdma_qp->rqpn_write = remote_write_qpns;
+        rdma_qp->rqpn_native = remote_native_qpns;
         rdma_qp->rqpn_notif = remote_qpn_notif;
         rdma_qp->remote_gid = remote_gid;
         rdma_qp->remote_lid = remote_lid;
@@ -1188,8 +1518,12 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
     /* Connect local rdma to the remote rdma */
     NIXL_DEBUG << "Connect DOCA RDMA to remote RDMA -- data";
     if (!rdma_qp->dataProgrammed) {
-        result = connect_verbs_qp(
-            this, rdma_qp->qp_data->get_qp(), remote_qpn_data, remote_gid, remote_lid);
+        result = connect_verbs_qp(this,
+                                  rdma_qp->qp_data->get_qp(),
+                                  remote_qpn_data,
+                                  remote_gid,
+                                  remote_lid,
+                                  rdma_qp->lagTxPort);
         if (result != DOCA_SUCCESS) {
             NIXL_ERROR << "Function connect_verbs_qp data failed " << doca_error_get_descr(result);
             return NIXL_ERR_BACKEND;
@@ -1203,7 +1537,8 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
                                       rdma_qp->qp_write[index]->get_qp(),
                                       remote_write_qpns[index],
                                       remote_gid,
-                                      remote_lid);
+                                      remote_lid,
+                                      rdma_qp->lagTxPort);
             if (result != DOCA_SUCCESS) {
                 NIXL_ERROR << "Failed to connect striped WRITE QP " << index;
                 return NIXL_ERR_BACKEND;
@@ -1212,11 +1547,30 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
         }
     }
 
+    for (size_t index = 0; index < rdma_qp->qp_native.size(); ++index) {
+        if (!rdma_qp->nativeProgrammed[index]) {
+            result = connect_verbs_qp(this,
+                                      rdma_qp->qp_native[index]->get_qp(),
+                                      remote_native_qpns[index],
+                                      remote_gid,
+                                      remote_lid);
+            if (result != DOCA_SUCCESS) {
+                NIXL_ERROR << "Failed to connect device GET QP " << index;
+                return NIXL_ERR_BACKEND;
+            }
+            rdma_qp->nativeProgrammed[index] = true;
+        }
+    }
+
     /* Connect local rdma to the remote rdma */
     NIXL_DEBUG << "Connect DOCA RDMA to remote RDMA -- notif";
     if (!rdma_qp->notifProgrammed) {
-        result = connect_verbs_qp(
-            this, rdma_qp->qp_notif->get_qp(), remote_qpn_notif, remote_gid, remote_lid);
+        result = connect_verbs_qp(this,
+                                  rdma_qp->qp_notif->get_qp(),
+                                  remote_qpn_notif,
+                                  remote_gid,
+                                  remote_lid,
+                                  rdma_qp->lagTxPort);
         if (result != DOCA_SUCCESS) {
             NIXL_ERROR << "Function connect_verbs_qp notif failed " << doca_error_get_descr(result);
             return NIXL_ERR_BACKEND;
@@ -1310,6 +1664,7 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
     uint32_t lack = 0, rack = 1;
     uint32_t remote_qpn_data = 0, remote_qpn_notif = 0, remote_lid = 0;
     std::vector<uint32_t> remote_write_qpns;
+    std::vector<uint32_t> remote_native_qpns;
     doca_verbs_gid remote_gid{};
 
     {
@@ -1325,10 +1680,21 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
 
     // Data QP
     NIXL_DEBUG << "Server Receive client remote data qp connection details";
-    if (!recvDataQps(oob_sock_client, remote_qpn_data, remote_write_qpns, dataQpCount_)) {
+    const auto data_qp_status = recvDataQps(oob_sock_client,
+                                            dataQpCount_,
+                                            nativeQpCount_,
+                                            remote_qpn_data,
+                                            remote_write_qpns,
+                                            remote_native_qpns);
+    if (data_qp_status != NIXL_SUCCESS) {
+        if (data_qp_status == NIXL_ERR_INVALID_PARAM &&
+            dataQpnCount(dataQpCount_, nativeQpCount_) > 1) {
+            // Let the peer diagnose the QP set mismatch from our header, not EOF.
+            sendDataQps(oob_sock_client, *rdma_qp, dataQpCount_, nativeQpCount_);
+        }
         NIXL_ERROR << "Failed to receive remote connection details";
         result = DOCA_ERROR_CONNECTION_ABORTED;
-        return NIXL_ERR_BACKEND;
+        return data_qp_status;
     }
 
     // Notif QP
@@ -1353,7 +1719,7 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
 
     // Data QP
     NIXL_DEBUG << "Server Send remote notif qp connection details";
-    if (!sendDataQps(oob_sock_client, *rdma_qp, dataQpCount_)) {
+    if (!sendDataQps(oob_sock_client, *rdma_qp, dataQpCount_, nativeQpCount_)) {
         NIXL_ERROR << "Failed to send connection details";
         result = DOCA_ERROR_CONNECTION_ABORTED;
         return NIXL_ERR_BACKEND;
@@ -1386,7 +1752,8 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
     std::unique_lock<std::mutex> lock(connectLock);
     if (rdma_qp->dataProgrammed || rdma_qp->notifProgrammed) {
         if (rdma_qp->rqpn_data != remote_qpn_data || rdma_qp->rqpn_write != remote_write_qpns ||
-            rdma_qp->rqpn_notif != remote_qpn_notif || rdma_qp->remote_lid != remote_lid ||
+            rdma_qp->rqpn_native != remote_native_qpns || rdma_qp->rqpn_notif != remote_qpn_notif ||
+            rdma_qp->remote_lid != remote_lid ||
             memcmp(rdma_qp->remote_gid.raw, remote_gid.raw, sizeof(remote_gid.raw)) != 0) {
             NIXL_ERROR << "Remote QP route changed during retry";
             return NIXL_ERR_BACKEND;
@@ -1394,6 +1761,7 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
     } else {
         rdma_qp->rqpn_data = remote_qpn_data;
         rdma_qp->rqpn_write = remote_write_qpns;
+        rdma_qp->rqpn_native = remote_native_qpns;
         rdma_qp->rqpn_notif = remote_qpn_notif;
         rdma_qp->remote_gid = remote_gid;
         rdma_qp->remote_lid = remote_lid;
@@ -1406,8 +1774,12 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
     /* Connect local rdma to the remote rdma */
     NIXL_DEBUG << "Connect DOCA RDMA to remote RDMA -- data";
     if (!rdma_qp->dataProgrammed) {
-        result = connect_verbs_qp(
-            this, rdma_qp->qp_data->get_qp(), remote_qpn_data, remote_gid, remote_lid);
+        result = connect_verbs_qp(this,
+                                  rdma_qp->qp_data->get_qp(),
+                                  remote_qpn_data,
+                                  remote_gid,
+                                  remote_lid,
+                                  rdma_qp->lagTxPort);
         if (result != DOCA_SUCCESS) {
             NIXL_ERROR << "Function connect_verbs_qp data failed " << doca_error_get_descr(result);
             return NIXL_ERR_BACKEND;
@@ -1421,7 +1793,8 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
                                       rdma_qp->qp_write[index]->get_qp(),
                                       remote_write_qpns[index],
                                       remote_gid,
-                                      remote_lid);
+                                      remote_lid,
+                                      rdma_qp->lagTxPort);
             if (result != DOCA_SUCCESS) {
                 NIXL_ERROR << "Failed to connect striped WRITE QP " << index;
                 return NIXL_ERR_BACKEND;
@@ -1430,11 +1803,30 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
         }
     }
 
+    for (size_t index = 0; index < rdma_qp->qp_native.size(); ++index) {
+        if (!rdma_qp->nativeProgrammed[index]) {
+            result = connect_verbs_qp(this,
+                                      rdma_qp->qp_native[index]->get_qp(),
+                                      remote_native_qpns[index],
+                                      remote_gid,
+                                      remote_lid);
+            if (result != DOCA_SUCCESS) {
+                NIXL_ERROR << "Failed to connect device GET QP " << index;
+                return NIXL_ERR_BACKEND;
+            }
+            rdma_qp->nativeProgrammed[index] = true;
+        }
+    }
+
     /* Connect local rdma to the remote rdma */
     NIXL_DEBUG << "Connect DOCA RDMA to remote RDMA -- notif";
     if (!rdma_qp->notifProgrammed) {
-        result = connect_verbs_qp(
-            this, rdma_qp->qp_notif->get_qp(), remote_qpn_notif, remote_gid, remote_lid);
+        result = connect_verbs_qp(this,
+                                  rdma_qp->qp_notif->get_qp(),
+                                  remote_qpn_notif,
+                                  remote_gid,
+                                  remote_lid,
+                                  rdma_qp->lagTxPort);
         if (result != DOCA_SUCCESS) {
             NIXL_ERROR << "Function connect_verbs_qp notif failed " << doca_error_get_descr(result);
             return NIXL_ERR_BACKEND;
@@ -1587,6 +1979,7 @@ nixlDocaEngine::registerMem(const nixlBlobDesc &mem,
         return x.first == mem.devId;
     });
 
+    // A DRAM devId does not name a GPU; only VRAM must belong to a visible device.
     if (nixl_mem == VRAM_SEG && it == gdevs.end()) {
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess ||
@@ -1597,7 +1990,7 @@ nixlDocaEngine::registerMem(const nixlBlobDesc &mem,
     }
 
     // A foreign payload GPU has no engine-owned DOCA handle; use its PeerDirect MR.
-    doca_gpu *memory_gpu = nixl_mem == VRAM_SEG && it != gdevs.end() ? it->second : nullptr;
+    doca_gpu *memory_gpu = it == gdevs.end() ? nullptr : it->second;
     nixl::doca::cudaDeviceGuard memory_device(
         nixl_mem == VRAM_SEG ? static_cast<uint32_t>(mem.devId) : gdevs[0].first);
     if (memory_device.status() != cudaSuccess) {
@@ -1617,7 +2010,8 @@ nixlDocaEngine::registerMem(const nixlBlobDesc &mem,
         return NIXL_ERR_BACKEND;
     }
 
-    priv->devId = mem.devId;
+    priv->devId = static_cast<uint32_t>(mem.devId);
+    priv->peerGpu = nixl_mem == VRAM_SEG && it == gdevs.end();
     ss << (uint32_t)priv->mr->get_rkey() << info_delimiter << ((uintptr_t)priv->mr->get_addr())
        << info_delimiter << ((size_t)priv->mr->get_tot_size());
     priv->remoteMrStr = ss.str();
@@ -1651,14 +2045,14 @@ nixlDocaEngine::loadRemoteMD(const nixlBlobDesc &input,
     // TODO: connection setup should move to connect
     nixlDocaConnection conn;
     auto md = std::make_unique<nixlDocaPublicMetadata>();
-    auto search = remoteConnMap.find(remote_agent);
-
-    if (search == remoteConnMap.end()) {
-        NIXL_ERROR << "err: remote connection not found remote_agent " << remote_agent;
-        return NIXL_ERR_NOT_FOUND;
+    {
+        std::lock_guard<std::mutex> lock(remoteConnLock);
+        auto search = remoteConnMap.find(remote_agent);
+        if (search == remoteConnMap.end()) {
+            return NIXL_ERR_NOT_FOUND;
+        }
+        conn = search->second;
     }
-
-    conn = (nixlDocaConnection)search->second;
 
     // directly copy underlying conn struct
     md->conn = conn;
@@ -1701,7 +2095,7 @@ nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
                          const std::string &remote_agent,
                          nixlBackendReqH *&handle,
                          const nixl_opt_b_args_t *opt_args) const {
-    uint32_t pos = 0;
+    uint32_t pos;
     nixlDocaBckndReq *treq;
     nixlDocaPrivateMetadata *lmd;
     nixlDocaPublicMetadata *rmd;
@@ -1720,21 +2114,41 @@ nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
         return NIXL_ERR_INVALID_PARAM;
     }
 
+
     if (operation != NIXL_READ && operation != NIXL_WRITE) {
         return NIXL_ERR_INVALID_PARAM;
     }
     if (lcnt != rcnt || lcnt == 0) {
         return NIXL_ERR_INVALID_PARAM;
     }
-    if ((lcnt + DOCA_XFER_REQ_SIZE - 1) / DOCA_XFER_REQ_SIZE > DOCA_XFER_REQ_MAX) {
-        return NIXL_ERR_INVALID_PARAM;
-    }
-
+    // Descriptors above the SDK transfer limit are split over several WQEs. The ring must hold
+    // the WQEs of the request even if no descriptor is merged or paired.
+    constexpr uint64_t max_wqes = uint64_t{DOCA_XFER_REQ_SIZE} * DOCA_XFER_REQ_MAX;
+    uint64_t wqe_count = 0;
+    const bool byte_striping = operation == NIXL_WRITE && dataQpCount_ > 1 && writeStripeBytes_;
+    size_t write_bytes = 0;
     for (uint32_t idx = 0; idx < lcnt; idx++) {
         if (local[idx].len != remote[idx].len) {
             return NIXL_ERR_INVALID_PARAM;
         }
+        wqe_count += nixl::gpunetio::descriptorWqeCount(local[idx].len);
+        if (wqe_count > max_wqes) {
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        if (byte_striping) {
+            write_bytes += local[idx].len;
+        }
     }
+
+    const uint32_t qps_used = byte_striping ?
+        static_cast<uint32_t>(std::max<size_t>(
+            1, std::min<size_t>(write_bytes / writeStripeMinBytes_, dataQpCount_))) :
+        1;
+    uint32_t owner = 0;
+    auto owner_budget = [&](uint32_t qp) {
+        return write_bytes / qps_used + (qp < write_bytes % qps_used);
+    };
+    size_t owner_remaining = owner_budget(0);
 
     if (operation == NIXL_WRITE && dataQpCount_ > 1 && opt_args != nullptr &&
         !opt_args->customParam.empty()) {
@@ -1792,8 +2206,7 @@ nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
 
     for (uint32_t idx = 0; idx < lcnt; idx++) {
         lmd = (nixlDocaPrivateMetadata *)local[idx].metadataP;
-        if (!strided_plan && lmd->devId != gdevs[0].first && opt_args &&
-            !opt_args->customParam.empty()) {
+        if (lmd->peerGpu && !strided_plan && opt_args && !opt_args->customParam.empty()) {
             NIXL_ERROR << "Attached CUDA streams are not supported for peer-GPU payloads";
             return NIXL_ERR_NOT_SUPPORTED;
         }
@@ -1810,8 +2223,6 @@ nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
     }
 
     treq = new nixlDocaBckndReq;
-    treq->qp_data = orderedNotifications_ ? rdma_qp->qp_notif->get_qp_gpu_dev() :
-                                            rdma_qp->qp_data->get_qp_gpu_dev();
     auto abandon_request = [&]() {
         for (uint32_t reserved_pos : treq->positions) {
             xferReqReserved_[reserved_pos].store(false, std::memory_order_release);
@@ -1820,7 +2231,7 @@ nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
     };
 
     if (strided_plan || opt_args == nullptr || opt_args->customParam.empty()) {
-        stream_id = (xferStream.fetch_add(1) & (nstreams - 1));
+        stream_id = xferStream.fetch_add(1) % static_cast<uint32_t>(nstreams);
         treq->stream = post_stream[stream_id];
     } else {
         if (opt_args->customParam.size() != sizeof(cudaStream_t)) {
@@ -1846,11 +2257,13 @@ nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
         return false;
     };
 
+    treq->qpData = orderedNotifications_ ? rdma_qp->qp_notif->get_qp_gpu_dev() :
+                                           rdma_qp->qp_data->get_qp_gpu_dev();
     const size_t request_count = strided_plan ?
         (lcnt - 1 + strided_runs_per_entry - 1) / strided_runs_per_entry :
-        (lcnt + DOCA_XFER_REQ_SIZE - 1) / DOCA_XFER_REQ_SIZE;
+        (byte_striping ? DOCA_XFER_REQ_MAX :
+                         (wqe_count + DOCA_XFER_REQ_SIZE - 1) / DOCA_XFER_REQ_SIZE);
     treq->positions.reserve(request_count);
-    treq->generations.reserve(request_count);
     if (strided_plan) {
         treq->stridedLaunches.reserve(request_count);
     }
@@ -1886,29 +2299,19 @@ nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
                 launch.tailSize = local[desc_offset].len;
             }
 
-            docaXferReqGpu staged{};
+            docaSlotDesc staged{};
             staged.num = launch.count * ((plan.rows + strided_group - 1) / strided_group) +
                 (launch.tailSize != 0);
             staged.has_notif_msg_idx = DOCA_NOTIF_NULL;
-            staged.generation = ++xferReqGenerations_[pos];
-            staged.state = DOCA_XFER_STATE_PREPARED;
-            staged.data_state = DOCA_XFER_DATA_NONE;
-            staged.notif_state = DOCA_XFER_NOTIF_NONE;
-            staged.qp_data = treq->qp_data;
+            staged.orderedNotif = orderedNotifications_;
+            staged.qp_data = treq->qpData;
             staged.qp_notif = rdma_qp->qp_notif->get_qp_gpu_dev();
             staged.qp_progress = rdma_qp->progress_gpu;
-            staged.notif_progress = rdma_qp->progress_gpu;
-            constexpr size_t control_offset = offsetof(docaXferReqGpu, num);
-            constexpr size_t control_size = offsetof(docaXferReqGpu, lbuf2) - control_offset;
+            constexpr size_t control_offset = offsetof(docaSlotDesc, num);
+            constexpr size_t control_size = offsetof(docaSlotDesc, lbuf2) - control_offset;
             std::memcpy(reinterpret_cast<char *>(&xferReqRingCpu[pos]) + control_offset,
                         reinterpret_cast<const char *>(&staged) + control_offset,
                         control_size);
-            std::atomic_ref<uint32_t>(xferReqRingCpu[pos].state)
-                .store(DOCA_XFER_STATE_PREPARED, std::memory_order_release);
-            treq->generations.push_back(staged.generation);
-            host_state_cpu_->completions[pos].generation = staged.generation;
-            std::atomic_ref<uint32_t>(host_state_cpu_->completions[pos].state)
-                .store(DOCA_XFER_STATE_PREPARED, std::memory_order_release);
             treq->stridedLaunches.push_back(launch);
 
             if (desc_offset + 1 < lcnt && !reserve_position()) {
@@ -1917,18 +2320,24 @@ nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
             }
         }
     } else {
+        // Bytes of local[desc_offset] already staged in earlier WQEs, possibly in an earlier slot.
+        size_t split_offset = 0;
         do {
-            docaXferReqGpu staged_req{};
+            if (byte_striping) {
+                treq->qpOwners.push_back(owner);
+            }
+            docaSlotDesc staged_req{};
             staged_req.has_notif_msg_idx = DOCA_NOTIF_NULL;
-            staged_req.generation = ++xferReqGenerations_[pos];
-            staged_req.state = DOCA_XFER_STATE_PREPARED;
-            staged_req.data_state = DOCA_XFER_DATA_NONE;
-            staged_req.notif_state = DOCA_XFER_NOTIF_NONE;
 
             uint32_t chunk_desc_count = 0;
+            size_t chunk_bytes = 0;
             while (desc_offset < lcnt && staged_req.num < DOCA_XFER_REQ_SIZE &&
                    (operation == NIXL_READ || chunk_desc_count < DOCA_XFER_REQ_SIZE)) {
                 const uint32_t desc_idx = desc_offset;
+
+                if (byte_striping && staged_req.num > 0 && chunk_bytes >= owner_remaining) {
+                    break;
+                }
 
                 lmd = (nixlDocaPrivateMetadata *)local[desc_idx].metadataP;
                 rmd = (nixlDocaPublicMetadata *)remote[desc_idx].metadataP;
@@ -1958,28 +2367,43 @@ nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
                 if (chunk_desc_count >= DOCA_XFER_REQ_SIZE && !mergeable) {
                     break;
                 }
-                ++desc_offset;
                 ++chunk_desc_count;
                 if (mergeable) {
+                    ++desc_offset;
                     continue;
                 }
 
+                const size_t remaining = local[desc_idx].len - split_offset;
+                const size_t wqe_size = byte_striping ?
+                    std::min({remaining,
+                              owner_remaining - chunk_bytes,
+                              size_t(DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE)}) :
+                    std::min<size_t>(remaining, DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE);
+                const size_t piece_offset = split_offset;
                 const uint32_t idx = staged_req.num;
-                staged_req.lbuf[idx] = local[desc_idx].addr;
+                staged_req.lbuf[idx] = local[desc_idx].addr + split_offset;
                 staged_req.lkey[idx] = lmd->mr->get_lkey();
-                staged_req.rbuf[idx] = remote[desc_idx].addr;
+                staged_req.rbuf[idx] = remote[desc_idx].addr + split_offset;
                 staged_req.rkey[idx] = rmd->mr->get_rkey();
-                staged_req.size[idx] = local[desc_idx].len;
+                staged_req.size[idx] = wqe_size;
                 staged_req.num_sge[idx] = 1;
                 staged_req.num++;
+                chunk_bytes += wqe_size;
+                if (wqe_size < remaining) {
+                    split_offset += wqe_size;
+                    continue;
+                }
+                split_offset = 0;
+                ++desc_offset;
 
-                if (operation == NIXL_WRITE && lcnt - desc_idx > 2) {
+                if (operation == NIXL_WRITE && lcnt - desc_idx > 2 &&
+                    (!byte_striping || local[desc_offset].len <= owner_remaining - chunk_bytes)) {
                     auto *next_lmd =
                         static_cast<nixlDocaPrivateMetadata *>(local[desc_offset].metadataP);
                     auto *next_rmd =
                         static_cast<nixlDocaPublicMetadata *>(remote[desc_offset].metadataP);
-                    if (nixl::gpunetio::canPairWrite(remote[desc_idx].addr,
-                                                     remote[desc_idx].len,
+                    if (nixl::gpunetio::canPairWrite(remote[desc_idx].addr + piece_offset,
+                                                     wqe_size,
                                                      staged_req.rkey[idx],
                                                      remote[desc_offset].addr,
                                                      remote[desc_offset].len,
@@ -1991,25 +2415,27 @@ nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
                         staged_req.size2[idx] = local[desc_offset].len;
                         staged_req.num_sge[idx] = 2;
                         staged_req.has_two_sge = 1;
+                        chunk_bytes += local[desc_offset].len;
                         ++desc_offset;
                     }
                 }
             }
 
-            staged_req.qp_data = treq->qp_data;
+            staged_req.orderedNotif = orderedNotifications_;
+            staged_req.qp_data = treq->qpData;
             staged_req.qp_notif = rdma_qp->qp_notif->get_qp_gpu_dev();
             staged_req.qp_progress = rdma_qp->progress_gpu;
-            staged_req.notif_progress = rdma_qp->progress_gpu;
             const size_t publish_size =
-                staged_req.has_two_sge ? sizeof(staged_req) : offsetof(docaXferReqGpu, lbuf2);
+                staged_req.has_two_sge ? sizeof(staged_req) : offsetof(docaSlotDesc, lbuf2);
             memcpy(&xferReqRingCpu[pos], &staged_req, publish_size);
-            std::atomic_ref<uint32_t>(xferReqRingCpu[pos].state)
-                .store(DOCA_XFER_STATE_PREPARED, std::memory_order_release);
-            treq->generations.push_back(staged_req.generation);
-            host_state_cpu_->completions[pos].generation = staged_req.generation;
-            std::atomic_ref<uint32_t>(host_state_cpu_->completions[pos].state)
-                .store(DOCA_XFER_STATE_PREPARED, std::memory_order_release);
 
+            if (byte_striping) {
+                owner_remaining -= chunk_bytes;
+                if (owner_remaining == 0 && owner + 1 < qps_used) {
+                    ++owner;
+                    owner_remaining = owner_budget(owner);
+                }
+            }
             if (desc_offset < lcnt && !reserve_position()) {
                 abandon_request();
                 return NIXL_ERR_BACKEND;
@@ -2041,18 +2467,27 @@ nixlDocaEngine::prepXfer(const nixl_xfer_op_t &operation,
             return NIXL_ERR_INVALID_PARAM;
         }
 
+        uint32_t slot = 0;
+        if (!notif->acquireSendSlot(slot)) {
+            NIXL_ERROR << "All notification buffers for " << remote_agent << " are in use";
+            abandon_request();
+            return NIXL_ERR_BACKEND;
+        }
+        // The request owns the buffer until it is released, so every repost sends this message.
+        treq->notif = notif;
+        treq->notifSlot = slot;
+        notif_addr = (uintptr_t)(notif->send_addr + size_t{slot} * notif->elems_size);
+
         auto &final_request = xferReqRingCpu[final_pos];
-        // The handle retains this ring position, including between reposts.
-        final_request.has_notif_msg_idx = final_pos;
-        notif_addr = (uintptr_t)notif->send_addr + (final_pos * notif->elems_size);
+        final_request.has_notif_msg_idx = slot;
         final_request.msg_sz = newMsg.size() + 1;
         final_request.lbuf_notif = notif_addr;
         final_request.lkey_notif = notif->send_mr->get_lkey();
 
-        memcpy((void *)notif_addr, newMsg.c_str(), final_request.msg_sz);
+        memcpy((void *)notif_addr, newMsg.c_str(), newMsg.size() + 1);
 
-        NIXL_INFO << "DOCA prepXfer with notif to " << remote_agent << " at "
-                  << final_request.has_notif_msg_idx << " msg " << newMsg << " to " << remote_agent;
+        NIXL_INFO << "DOCA prepXfer with notif to " << remote_agent << " at " << slot << " msg "
+                  << newMsg << " to " << remote_agent;
 
     } else {
         xferReqRingCpu[final_pos].has_notif_msg_idx = DOCA_NOTIF_NULL;
@@ -2080,48 +2515,32 @@ nixlDocaEngine::postXfer(const nixl_xfer_op_t &operation,
     if (cuda_device.status() != cudaSuccess) {
         return NIXL_ERR_BACKEND;
     }
+    const nixl_status_t completion_status =
+        nixl::gpunetio::completionStatus(&host_state_cpu_->failed);
+    if (completion_status != NIXL_SUCCESS) {
+        return completion_status;
+    }
     nixlDocaBckndReq *treq = (nixlDocaBckndReq *)handle;
 
     if (operation != NIXL_READ && operation != NIXL_WRITE) {
         return NIXL_ERR_INVALID_PARAM;
     }
-    if (hasFailed()) {
-        return NIXL_ERR_BACKEND;
-    }
+
     if (treq->postStatus != NIXL_SUCCESS) {
         return treq->postStatus;
     }
 
-    const auto completion_state = treq->completionState.load(std::memory_order_acquire);
-    if (completion_state == nixlDocaBckndReq::completion_state::COMPLETING ||
-        (completion_state == nixlDocaBckndReq::completion_state::IN_PROGRESS &&
-         treq->postedCount != 0)) {
-        return NIXL_IN_PROG;
+    // Another engine's teardown pauses this engine only between posts, after their slots finish.
+    std::shared_lock<std::shared_timed_mutex> post_gate(postGate_);
+    uint32_t request_slots = 0;
+    for (uint32_t idx : treq->positions) {
+        std::atomic_ref<uint32_t>(host_state_cpu_->slot[idx])
+            .store(DOCA_XFER_STATE_PREPARED, std::memory_order_release);
+        request_slots |= 1U << idx;
     }
-    if (completion_state == nixlDocaBckndReq::completion_state::COMPLETE) {
-        for (size_t i = 0; i < treq->positions.size(); ++i) {
-            const uint32_t idx = treq->positions[i];
-            auto &completion = host_state_cpu_->completions[idx];
-            if (std::atomic_ref<uint32_t>(completion.state).load(std::memory_order_acquire) !=
-                    DOCA_XFER_STATE_COMPLETE ||
-                completion.generation != treq->generations[i]) {
-                treq->postStatus = NIXL_ERR_BACKEND;
-                return NIXL_ERR_BACKEND;
-            }
-
-            auto &request = xferReqRingCpu[idx];
-            // Submission rewrites WQE/ticket fields before publishing their state.
-            request.generation = ++xferReqGenerations_[idx];
-            request.data_state = DOCA_XFER_DATA_NONE;
-            request.notif_state = DOCA_XFER_NOTIF_NONE;
-            treq->generations[i] = request.generation;
-            std::atomic_ref<uint32_t>(completion.state)
-                .store(DOCA_XFER_STATE_PREPARED, std::memory_order_release);
-            completion.generation = request.generation;
-            std::atomic_ref<uint32_t>(request.state)
-                .store(DOCA_XFER_STATE_PREPARED, std::memory_order_release);
-        }
-    }
+    // NIXL rejects reposting a request in progress, so earlier launches on these slots finished.
+    // Drop their bits: a launch that fails below must not leave a PREPARED slot marked launched.
+    launchedSlots_.fetch_and(~request_slots, std::memory_order_relaxed);
 
     treq->postedCount = 0;
     treq->postStatus = NIXL_SUCCESS;
@@ -2130,47 +2549,37 @@ nixlDocaEngine::postXfer(const nixl_xfer_op_t &operation,
     if (operation == NIXL_WRITE && dataQpCount_ > 1) {
         return postStripedWrite(treq, remote_agent);
     }
-    for (size_t ordinal = 0; ordinal < treq->positions.size(); ++ordinal) {
-        const uint32_t idx = treq->positions[ordinal];
+    size_t ordinal = 0;
+    for (uint32_t idx : treq->positions) {
         const doca_error_t result = !treq->stridedLaunches.empty() ?
             doca_kernel_write_strided(treq->stream,
                                       xferReqRingGpu,
-                                      progress_state_gpu,
-                                      wait_exit_gpu,
+                                      gpu_state_gpu,
+                                      host_state_gpu_,
                                       idx,
                                       treq->stridedLaunches[ordinal]) :
-            operation == NIXL_READ ? doca_kernel_read(treq->stream,
-                                                      treq->qp_data,
-                                                      xferReqRingGpu,
-                                                      progress_state_gpu,
-                                                      wait_exit_gpu,
-                                                      idx,
-                                                      treq->attachedStream) :
-                                     doca_kernel_write(treq->stream,
-                                                       treq->qp_data,
-                                                       xferReqRingGpu,
-                                                       progress_state_gpu,
-                                                       wait_exit_gpu,
-                                                       idx);
+            operation == NIXL_READ ?
+            doca_kernel_read(treq->stream,
+                             treq->qpData,
+                             xferReqRingGpu,
+                             gpu_state_gpu,
+                             host_state_gpu_,
+                             idx,
+                             treq->attachedStream) :
+            doca_kernel_write(
+                treq->stream, treq->qpData, xferReqRingGpu, gpu_state_gpu, host_state_gpu_, idx);
         if (result != DOCA_SUCCESS) {
             treq->postStatus = NIXL_ERR_BACKEND;
-            markFailed();
-            for (size_t pending = treq->postedCount; pending < treq->positions.size(); ++pending) {
-                std::atomic_ref<uint32_t>(xferReqRingCpu[treq->positions[pending]].state)
-                    .store(DOCA_XFER_STATE_ERROR, std::memory_order_release);
-                auto &completion = host_state_cpu_->completions[treq->positions[pending]];
-                completion.generation = treq->generations[pending];
-                std::atomic_ref<uint32_t>(completion.state)
-                    .store(DOCA_XFER_STATE_ERROR, std::memory_order_release);
-            }
             break;
         }
+        launchedSlots_.fetch_or(1U << idx, std::memory_order_release);
         ++treq->postedCount;
+        ++ordinal;
     }
 
     // A later launch can fail while earlier chunks still own GPU/NIC work.
     // Keep the frontend handle in progress until checkXfer has drained them.
-    return treq->postedCount != 0 ? NIXL_IN_PROG : treq->postStatus;
+    return treq->postedCount == 0 ? treq->postStatus : NIXL_IN_PROG;
 }
 
 nixl_status_t
@@ -2201,27 +2610,26 @@ nixlDocaEngine::postStripedWrite(nixlDocaBckndReq *request, const std::string &r
     launch.count = static_cast<uint32_t>(request->positions.size());
     for (size_t ordinal = 0; ordinal < request->positions.size(); ++ordinal) {
         launch.positions[ordinal] = request->positions[ordinal];
+        const uint32_t owner =
+            request->qpOwners.empty() ? ordinal % dataQpCount_ : request->qpOwners[ordinal];
+        launch.owners[ordinal] = owner;
         auto &entry = xferReqRingCpu[request->positions[ordinal]];
-        entry.qp_data = peer->qp_write[ordinal % dataQpCount_]->get_qp_gpu_dev();
-        entry.qp_progress = peer->progress_gpu + 1 + ordinal % dataQpCount_;
-        entry.notif_progress = peer->progress_gpu;
-        entry.wait_completion_count = 0;
-        entry.peer_write_completed = nullptr;
-        entry.write_ticket = 0;
+        entry.qp_data = peer->qp_write[owner]->get_qp_gpu_dev();
+        entry.qp_progress = peer->progress_gpu + 1 + owner;
+        entry.wait_completion_mask = 0;
     }
     auto &last = xferReqRingCpu[request->positions.back()];
     last.posting_ctas_done = 0;
-    last.peer_write_completed = peer->writeCompletedGpu.get();
-    last.write_ticket = ++peer->postedWriteTicket;
+    // Build the mask locally: |= on the slot would read it back through the GPU mapping.
+    uint32_t wait_completion_mask = 0;
     for (size_t ordinal = 0; ordinal + 1 < request->positions.size(); ++ordinal) {
-        last.wait_completion_positions[last.wait_completion_count++] = request->positions[ordinal];
+        wait_completion_mask |= 1U << request->positions[ordinal];
     }
+    last.wait_completion_mask = wait_completion_mask;
     std::atomic_thread_fence(std::memory_order_release);
 
-    // One stream orders all grids, including the previous same-peer final post.
-    // This can reduce overlap between requests compared with per-QP streams.
     const auto result = doca_kernel_write_striped(
-        post_stream[0], xferReqRingGpu, progress_state_gpu, wait_exit_gpu, launch, dataQpCount_);
+        post_stream[0], xferReqRingGpu, gpu_state_gpu, host_state_gpu_, launch, dataQpCount_);
     if (result != DOCA_SUCCESS) {
         request->postStatus = NIXL_ERR_BACKEND;
         markFailed();
@@ -2229,6 +2637,9 @@ nixlDocaEngine::postStripedWrite(nixlDocaBckndReq *request, const std::string &r
     }
     // A successful launch owns every chunk, even if a later GPU failure aborts it.
     request->postedCount = request->positions.size();
+    for (uint32_t pos : request->positions) {
+        launchedSlots_.fetch_or(1U << pos, std::memory_order_release);
+    }
     return NIXL_IN_PROG;
 }
 
@@ -2237,51 +2648,40 @@ nixlDocaEngine::checkXfer(nixlBackendReqH *handle) const {
     nixlDocaBckndReq *treq = (nixlDocaBckndReq *)handle;
     auto state = treq->completionState.load(std::memory_order_acquire);
     if (state == nixlDocaBckndReq::completion_state::COMPLETE) {
-        return !hasFailed() && treq->postStatus == NIXL_SUCCESS ? NIXL_SUCCESS : NIXL_ERR_BACKEND;
+        return treq->postStatus;
     }
     if (state == nixlDocaBckndReq::completion_state::COMPLETING) {
         treq->completionState.wait(state, std::memory_order_acquire);
-        return checkXfer(handle);
+        return treq->postStatus;
     }
 
     bool request_error = false;
-    for (size_t i = 0; i < treq->positions.size(); ++i) {
+    for (size_t i = 0; i < treq->postedCount; ++i) {
         const uint32_t idx = treq->positions[i];
-        auto &completion = host_state_cpu_->completions[idx];
+        auto &completion = host_state_cpu_->slot[idx];
         const uint32_t req_state =
-            std::atomic_ref<uint32_t>(completion.state).load(std::memory_order_acquire);
+            std::atomic_ref<uint32_t>(completion).load(std::memory_order_acquire);
         if (req_state != DOCA_XFER_STATE_COMPLETE && req_state != DOCA_XFER_STATE_ERROR) {
-            return NIXL_IN_PROG;
-        }
-        if (completion.generation != treq->generations[i]) {
-            markFailed();
-            treq->postStatus = NIXL_ERR_BACKEND;
             return NIXL_IN_PROG;
         }
         if (req_state == DOCA_XFER_STATE_ERROR) {
             request_error = true;
-            continue;
         }
     }
 
-    if (request_error || treq->postStatus != NIXL_SUCCESS || hasFailed()) {
+    if (request_error || treq->postStatus != NIXL_SUCCESS ||
+        nixl::gpunetio::completionStatus(&host_state_cpu_->failed) != NIXL_SUCCESS) {
         treq->postStatus = NIXL_ERR_BACKEND;
         return NIXL_ERR_BACKEND;
     }
 
     retireRequest(treq);
-    return hasFailed() ? NIXL_ERR_BACKEND : treq->postStatus;
-}
-
-bool
-nixlDocaEngine::hasFailed() const {
-    return stopped_.load(std::memory_order_acquire) != 0 ||
-        std::atomic_ref<uint32_t>(host_state_cpu_->failed).load(std::memory_order_acquire) != 0;
+    return NIXL_SUCCESS;
 }
 
 void
 nixlDocaEngine::markFailed() const {
-    std::atomic_ref<uint32_t>(progress_state_cpu->failed).store(1, std::memory_order_release);
+    *reinterpret_cast<volatile uint32_t *>(&gpu_state_cpu->control) = DOCA_GPU_ABORT;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     std::atomic_ref<uint32_t>(host_state_cpu_->failed).store(1, std::memory_order_release);
 }
@@ -2315,7 +2715,8 @@ nixlDocaEngine::retireRequest(nixlDocaBckndReq *request) const {
 nixl_status_t
 nixlDocaEngine::releaseReqH(nixlBackendReqH *handle) const {
     auto *treq = static_cast<nixlDocaBckndReq *>(handle);
-    if (dataQpCount_ > 1 && treq->postedCount > 0 && hasFailed()) {
+    if (dataQpCount_ > 1 && treq->postedCount > 0 &&
+        nixl::gpunetio::completionStatus(&host_state_cpu_->failed) != NIXL_SUCCESS) {
         nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
         if (cuda_device.status() != cudaSuccess) {
             return NIXL_ERR_BACKEND;
@@ -2327,16 +2728,6 @@ nixlDocaEngine::releaseReqH(nixlBackendReqH *handle) const {
         }
     }
     if (treq->postedCount == 0) {
-        // Prepared-only handles, including failures before the first enqueue.
-        for (size_t i = 0; i < treq->positions.size(); ++i) {
-            auto &completion = host_state_cpu_->completions[treq->positions[i]];
-            const auto state =
-                std::atomic_ref<uint32_t>(completion.state).load(std::memory_order_acquire);
-            if ((state != DOCA_XFER_STATE_PREPARED && state != DOCA_XFER_STATE_ERROR) ||
-                completion.generation != treq->generations[i]) {
-                return NIXL_ERR_REPOST_ACTIVE;
-            }
-        }
         for (uint32_t idx : treq->positions) {
             xferReqReserved_[idx].store(false, std::memory_order_release);
         }
@@ -2348,18 +2739,7 @@ nixlDocaEngine::releaseReqH(nixlBackendReqH *handle) const {
         nixlDocaBckndReq::completion_state::COMPLETE) {
         nixl_status_t status = checkXfer(handle);
         if (status == NIXL_IN_PROG) {
-            return NIXL_ERR_REPOST_ACTIVE;
-        }
-        if (status != NIXL_SUCCESS) {
-            for (size_t i = 0; i < treq->positions.size(); ++i) {
-                auto &completion = host_state_cpu_->completions[treq->positions[i]];
-                const auto terminal =
-                    std::atomic_ref<uint32_t>(completion.state).load(std::memory_order_acquire);
-                if ((terminal != DOCA_XFER_STATE_COMPLETE && terminal != DOCA_XFER_STATE_ERROR) ||
-                    completion.generation != treq->generations[i]) {
-                    return NIXL_ERR_REPOST_ACTIVE;
-                }
-            }
+            return NIXL_ERR_BACKEND;
         }
     }
 
@@ -2372,8 +2752,10 @@ nixlDocaEngine::releaseReqH(nixlBackendReqH *handle) const {
 
 nixl_status_t
 nixlDocaEngine::getNotifs(notif_list_t &notif_list) {
-    if (hasFailed()) {
-        return NIXL_ERR_BACKEND;
+    const nixl_status_t completion_status =
+        nixl::gpunetio::completionStatus(&host_state_cpu_->failed);
+    if (completion_status != NIXL_SUCCESS) {
+        return completion_status;
     }
     uint32_t recv_idx;
     uint32_t num_msg = 0;
@@ -2383,8 +2765,10 @@ nixlDocaEngine::getNotifs(notif_list_t &notif_list) {
     // while getNotifs is running
     std::lock_guard<std::mutex> lock(notifLock);
     for (auto &notif : notifMap) {
-        if (hasFailed()) {
-            return NIXL_ERR_BACKEND;
+        const nixl_status_t preflight_status =
+            nixl::gpunetio::completionStatus(&host_state_cpu_->failed);
+        if (preflight_status != NIXL_SUCCESS) {
+            return preflight_status;
         }
         doca_gpu_dev_verbs_qp *notif_qp_gpu;
         {
@@ -2395,20 +2779,21 @@ nixlDocaEngine::getNotifs(notif_list_t &notif_list) {
             }
             notif_qp_gpu = qp->second->qp_notif->get_qp_gpu_dev();
         }
-        // A receive buffer remains CPU-owned until its message has been copied below.
-        notif_progress_cpu->msg_last = notif.second->recv_pi.load(std::memory_order_relaxed);
-        // Order header clears and the consumer watermark before publishing the request.
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        std::atomic_ref<doca_gpu_dev_verbs_qp *> mailbox(notif_progress_cpu->qp_gpu);
-        mailbox.store(notif_qp_gpu, std::memory_order_release);
-        while (mailbox.load(std::memory_order_acquire) != nullptr) {
-            if (hasFailed()) {
-                return NIXL_ERR_BACKEND;
+        notif_progress_cpu->consumed = notif.second->recv_pi.load();
+        std::atomic_ref<doca_gpu_dev_verbs_qp *>(notif_progress_cpu->qp_gpu)
+            .store(notif_qp_gpu, std::memory_order_release);
+        while (std::atomic_ref<doca_gpu_dev_verbs_qp *>(notif_progress_cpu->qp_gpu)
+                   .load(std::memory_order_acquire) != nullptr) {
+            const nixl_status_t wait_status =
+                nixl::gpunetio::completionStatus(&host_state_cpu_->failed);
+            if (wait_status != NIXL_SUCCESS) {
+                return wait_status;
             }
-            std::this_thread::yield();
         }
-        if (hasFailed()) {
-            return NIXL_ERR_BACKEND;
+        const nixl_status_t progress_status =
+            nixl::gpunetio::completionStatus(&host_state_cpu_->failed);
+        if (progress_status != NIXL_SUCCESS) {
+            return progress_status;
         }
         num_msg = ((volatile struct docaNotif *)notif_progress_cpu)->msg_num;
         while (num_msg > 0) {
@@ -2438,16 +2823,13 @@ nixlDocaEngine::getNotifs(notif_list_t &notif_list) {
 
 nixl_status_t
 nixlDocaEngine::genNotif(const std::string &remote_agent, const std::string &msg) const {
-    nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
-    if (cuda_device.status() != cudaSuccess) {
-        return NIXL_ERR_BACKEND;
-    }
-    if (hasFailed()) {
-        return NIXL_ERR_BACKEND;
+    const nixl_status_t completion_status =
+        nixl::gpunetio::completionStatus(&host_state_cpu_->failed);
+    if (completion_status != NIXL_SUCCESS) {
+        return completion_status;
     }
     struct nixlDocaNotif *notif;
-    uint32_t buf_idx;
-    uint32_t pos = 0;
+    uint32_t slot = 0;
     uintptr_t msg_buf;
 
     {
@@ -2470,7 +2852,7 @@ nixlDocaEngine::genNotif(const std::string &remote_agent, const std::string &msg
     }
 
     doca_gpu_dev_verbs_qp *notif_qp_gpu;
-    docaQpProgress *notif_qp_progress;
+    docaQpProgress *notif_progress = nullptr;
     {
         std::lock_guard<std::mutex> lock(qpLock);
         auto searchQp = qpMap.find(remote_agent);
@@ -2479,93 +2861,47 @@ nixlDocaEngine::genNotif(const std::string &remote_agent, const std::string &msg
             return NIXL_ERR_INVALID_PARAM;
         }
         notif_qp_gpu = searchQp->second->qp_notif->get_qp_gpu_dev();
-        notif_qp_progress = searchQp->second->progress_gpu;
+        if (orderedNotifications_) {
+            notif_progress = searchQp->second->progress_gpu;
+        }
     }
 
     std::string newMsg = msg_tag_start + std::to_string((int)msg.size()) + msg_tag_end + msg;
-
-    bool ring_reserved = false;
-    for (uint32_t attempt = 0; attempt < DOCA_XFER_REQ_MAX; ++attempt) {
-        const uint32_t candidate = xferRingPos.fetch_add(1) & DOCA_XFER_REQ_MASK;
-        bool expected = false;
-        if (xferReqReserved_[candidate].compare_exchange_strong(
-                expected, true, std::memory_order_acq_rel)) {
-            pos = candidate;
-            ring_reserved = true;
-            break;
-        }
-        if (attempt + 1 == DOCA_XFER_REQ_MAX) {
-            NIXL_ERROR << "GPUNETIO transfer ring exhausted while sending notification";
-            return NIXL_ERR_BACKEND;
-        }
-    }
-    if (!ring_reserved) {
+    if (!notif->acquireSendSlot(slot)) {
+        NIXL_ERROR << "genNotif: all notification buffers for " << remote_agent << " are in use";
         return NIXL_ERR_BACKEND;
     }
-
-    // Reserve before writing: live handles and concurrent senders own other positions.
-    buf_idx = pos;
-    msg_buf = (uintptr_t)notif->send_addr + (buf_idx * notif->elems_size);
-    memcpy((void *)msg_buf, newMsg.c_str(), newMsg.size() + 1);
+    msg_buf = (uintptr_t)notif->send_addr + (size_t{slot} * notif->elems_size);
+    memcpy((void *)msg_buf, newMsg.c_str(), newMsg.size());
 
     NIXL_DEBUG << "genNotif to " << remote_agent << " msg size " << std::to_string((int)msg.size())
-               << " msg " << newMsg << " at " << buf_idx << " msg_buf " << msg_buf << "\n";
+               << " msg " << newMsg << " at " << slot << " msg_buf " << msg_buf << "\n";
 
-    docaXferReqGpu request{};
-    request.generation = ++xferReqGenerations_[pos];
-    request.state = DOCA_XFER_STATE_NOTIF_PENDING;
-    request.notif_state = DOCA_XFER_NOTIF_PENDING;
-    request.has_notif_msg_idx = buf_idx;
-    request.msg_sz = newMsg.size() + 1;
-    request.lbuf_notif = msg_buf;
-    request.lkey_notif = notif->send_mr->get_lkey();
-    request.qp_notif = notif_qp_gpu;
-    request.qp_data = orderedNotifications_ ? notif_qp_gpu : nullptr;
-    request.qp_progress = notif_qp_progress;
-    request.notif_progress = notif_qp_progress;
-    memcpy(&xferReqRingCpu[pos], &request, sizeof(request));
-    std::atomic_ref<uint32_t>(xferReqRingCpu[pos].state)
-        .store(DOCA_XFER_STATE_NOTIF_PENDING, std::memory_order_release);
-    host_state_cpu_->completions[pos].generation = request.generation;
-    std::atomic_ref<uint32_t>(host_state_cpu_->completions[pos].state)
-        .store(DOCA_XFER_STATE_PREPARED, std::memory_order_release);
-    const doca_error_t result =
-        doca_kernel_publish_notif(post_stream[xferStream.fetch_add(1) & (nstreams - 1)],
-                                  xferReqRingGpu,
-                                  progress_state_gpu,
-                                  pos);
-    if (result != DOCA_SUCCESS) {
-        markFailed();
-        std::atomic_ref<uint32_t>(xferReqRingCpu[pos].state)
-            .store(DOCA_XFER_STATE_ERROR, std::memory_order_release);
-        host_state_cpu_->completions[pos].generation = request.generation;
-        std::atomic_ref<uint32_t>(host_state_cpu_->completions[pos].state)
-            .store(DOCA_XFER_STATE_ERROR, std::memory_order_release);
-        xferReqReserved_[pos].store(false, std::memory_order_release);
-        return NIXL_ERR_BACKEND;
-    }
-
-    while (true) {
-        auto &completion = host_state_cpu_->completions[pos];
-        const uint32_t request_state =
-            std::atomic_ref<uint32_t>(completion.state).load(std::memory_order_acquire);
-        if ((request_state == DOCA_XFER_STATE_COMPLETE || request_state == DOCA_XFER_STATE_ERROR) &&
-            completion.generation != request.generation) {
+    // Hand-off and SEND complete before another engine's teardown pauses the progress kernel.
+    std::shared_lock<std::shared_timed_mutex> post_gate(postGate_);
+    std::lock_guard<std::mutex> lock(notifSendLock);
+    nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
+    notif_send_cpu->qpProgress = notif_progress;
+    ((volatile struct docaNotif *)notif_send_cpu)->msg_buf = msg_buf;
+    ((volatile struct docaNotif *)notif_send_cpu)->msg_lkey = notif->send_mr->get_lkey();
+    ((volatile struct docaNotif *)notif_send_cpu)->msg_size = newMsg.size();
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    ((volatile struct docaNotif *)notif_send_cpu)->qp_gpu = notif_qp_gpu;
+    while (((volatile struct docaNotif *)notif_send_cpu)->qp_gpu != nullptr) {
+        const nixl_status_t wait_status =
+            nixl::gpunetio::completionStatus(&host_state_cpu_->failed);
+        if (wait_status != NIXL_SUCCESS) {
+            // The SEND may still read the buffer, so it stays owned.
+            return wait_status;
+        }
+        // A progress kernel ended by a CUDA error never completes the SEND; the buffer stays owned.
+        if (cudaStreamQuery(wait_stream) != cudaErrorNotReady) {
+            NIXL_ERROR << "GPUNETIO progress kernel is not running; notification not sent";
             markFailed();
             return NIXL_ERR_BACKEND;
         }
-        if (request_state == DOCA_XFER_STATE_COMPLETE) {
-            xferReqReserved_[pos].store(false, std::memory_order_release);
-            return NIXL_SUCCESS;
-        }
-        if (request_state == DOCA_XFER_STATE_ERROR) {
-            xferReqReserved_[pos].store(false, std::memory_order_release);
-            return NIXL_ERR_BACKEND;
-        }
-        if (stopped_.load(std::memory_order_acquire) != 0) {
-            // Only teardown sets stopped_; retain ownership until its stream drain.
-            return NIXL_ERR_BACKEND;
-        }
-        std::this_thread::yield();
     }
+    notif->releaseSendSlot(slot);
+
+    return nixl::gpunetio::completionStatus(&host_state_cpu_->failed);
 }

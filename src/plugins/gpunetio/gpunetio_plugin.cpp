@@ -60,8 +60,12 @@ get_backend_options() {
     params["cuda_streams"] = "";
     params["gid_index"] = "";
     params["data_qp_count"] = "";
+    params["lag_tx_policy"] = "default";
     params["progress_owners"] = "1";
     params["ordered_notifications"] = "0";
+    params["write_stripe"] = "slots";
+    params["write_stripe_min_bytes"] = "4194304";
+    params["native_qp_count"] = std::to_string(nixl::gpunetio::defaultNativeQps);
     return params;
 }
 

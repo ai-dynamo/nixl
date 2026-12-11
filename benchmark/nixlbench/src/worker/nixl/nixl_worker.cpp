@@ -20,7 +20,10 @@
 #include <cassert>
 #include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+/* CUDA/HIP: include only via headers that load toml++ before HIP (see utils.h).
+ * Early hip_runtime.h breaks toml++ on GCC + ROCm (__noinline__ macro). */
 #include <fcntl.h>
 #include <filesystem>
 #include <iomanip>
@@ -30,6 +33,7 @@
 #include <numeric>
 #include <sstream>
 #include "utils/neuron.h"
+#include "utils/memos_key.h"
 #include "utils/scope_guard.h"
 #include "utils/utils.h"
 #include <unistd.h>
@@ -48,9 +52,7 @@
 
 static nixl_mem_t
 resolveVramSegment() {
-#if HAVE_CUDA
-    return VRAM_SEG;
-#elif HAVE_ROCM
+#if HAVE_CUDA || HAVE_ROCM
     return VRAM_SEG;
 #else
     if (neuronCoreCount() > 0) return VRAM_SEG;
@@ -75,10 +77,13 @@ resolveVramSegment() {
         _seg_type;                                                                          \
     })
 
-constexpr size_t kDeviceCounterDoneOffsetBytes = 0;
-constexpr size_t kDeviceCounterErrorOffsetBytes = sizeof(uint64_t);
-constexpr size_t kDeviceCounterBytes = 2 * sizeof(uint64_t);
 constexpr uint64_t kUnwrittenDeviceDurationNs = std::numeric_limits<uint64_t>::max();
+
+static size_t
+deviceCounterBytes() {
+    return static_cast<size_t>(xferBenchConfig::device_channel_num) *
+        sizeof(nixlbenchDeviceCounters);
+}
 
 // Reuse parser from utils
 
@@ -115,10 +120,35 @@ getRandomSeed() {
     return seed;
 }
 
+#if HAVE_CUDA
+/*
+ * Backends such as UCX can only use CUDA IPC with a VRAM peer when the DRAM
+ * process has an active CUDA context, which it would otherwise never create.
+ */
+static void
+initCudaContext() {
+    int num_devices = 0;
+
+    if ((cudaGetDeviceCount(&num_devices) != cudaSuccess) || (num_devices == 0)) {
+        (void)cudaGetLastError();
+        return;
+    }
+
+    CHECK_CUDA_ERROR(cudaFree(nullptr), "Failed to create CUDA context");
+}
+#endif
+
 xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices)
     : xferBenchWorker(),
       default_rng_(getRandomSeed()) {
     seg_type = GET_SEG_TYPE(isInitiator());
+
+#if HAVE_CUDA
+    if ((xferBenchConfig::initiator_seg_type == "VRAM") ||
+        (xferBenchConfig::target_seg_type == "VRAM")) {
+        initCudaContext();
+    }
+#endif
 
     int rank;
     std::string backend_name;
@@ -150,19 +180,27 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
 
     agent->getPluginParams(backend_name, mems, backend_params);
 
+    const bool device_proxy = xferBenchConfig::use_device_api &&
+        xferBenchConfig::device_mode == XFERBENCH_DEVICE_MODE_PROXY;
+    if (device_proxy) {
+        // Pairwise: each process talks to exactly one remote agent.
+        backend_params["device_proxy"] = "true";
+        backend_params["proxy_channel_count"] = std::to_string(xferBenchConfig::device_channel_num);
+        backend_params["proxy_max_peers"] = "1";
+        if (xferBenchConfig::device_proxy_threads > 0) {
+            backend_params["proxy_thread_count"] =
+                std::to_string(xferBenchConfig::device_proxy_threads);
+        }
+    }
+    if (xferBenchConfig::use_device_api) {
+        std::cout << "Device API mode: configuring " << xferBenchConfig::device_channel_num
+                  << (device_proxy ? " CPU proxy" : " " + xferBenchConfig::backend + " device")
+                  << " channels for " << xferBenchConfig::deviceGroupNum() << " execution groups"
+                  << std::endl;
+    }
+
     if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_UCX)) {
-        const bool device_proxy = xferBenchConfig::use_device_api &&
-            xferBenchConfig::device_mode == XFERBENCH_DEVICE_MODE_PROXY;
         if (device_proxy) {
-            // Pairwise: each process talks to exactly one remote agent.
-            backend_params["device_proxy"] = "true";
-            backend_params["proxy_channel_count"] =
-                std::to_string(xferBenchConfig::device_channel_num);
-            backend_params["proxy_max_peers"] = "1";
-            if (xferBenchConfig::device_proxy_threads > 0) {
-                backend_params["proxy_thread_count"] =
-                    std::to_string(xferBenchConfig::device_proxy_threads);
-            }
             // UCX host atomics need err-mode none.
             backend_params["ucx_error_handling_mode"] = "none";
             backend_params["engine_config"] = "FENCE_MODE=ep_based";
@@ -172,11 +210,6 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
                 backend_params["ucx_num_device_channels"] =
                     std::to_string(xferBenchConfig::device_channel_num);
             }
-        }
-        if (xferBenchConfig::use_device_api) {
-            std::cout << "Device API mode: configuring " << xferBenchConfig::device_channel_num
-                      << (device_proxy ? " CPU proxy" : " UCX device") << " channels for "
-                      << xferBenchConfig::deviceGroupNum() << " execution groups" << std::endl;
         }
 
         // No need to set device_list if all is specified
@@ -229,6 +262,10 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         std::cout << "GDS_MT backend" << std::endl;
         backend_params["thread_count"] = std::to_string(xferBenchConfig::gds_mt_num_threads);
         std::cout << "GDS MT Num threads: " << xferBenchConfig::gds_mt_num_threads << std::endl;
+    } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_AIS)) {
+        std::cout << "AIS backend" << std::endl;
+        backend_params["thread_count"] = std::to_string(xferBenchConfig::gds_mt_num_threads);
+        std::cout << "AIS thread_count: " << xferBenchConfig::gds_mt_num_threads << std::endl;
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_POSIX)) {
         if (!xferBenchConfig::plugin_parameters) {
             // Preserve the existing flags-only POSIX parameter assembly.
@@ -261,7 +298,16 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         backend_params["oob_interface"] = xferBenchConfig::gpunetio_oob_list;
         backend_params["gid_index"] = xferBenchConfig::gpunetio_gid_index;
         backend_params["data_qp_count"] = std::to_string(xferBenchConfig::gpunetio_data_qp_count);
+        backend_params["write_stripe"] = xferBenchConfig::gpunetio_write_stripe;
+        if (xferBenchConfig::gpunetio_write_stripe_min_bytes != 4194304) {
+            backend_params["write_stripe_min_bytes"] =
+                std::to_string(xferBenchConfig::gpunetio_write_stripe_min_bytes);
+        }
         backend_params["oob_port"] = xferBenchConfig::gpunetio_oob_port;
+        if (xferBenchConfig::use_device_api) {
+            // Device GET uses its own QPs, one per device channel.
+            backend_params["native_qp_count"] = std::to_string(xferBenchConfig::device_channel_num);
+        }
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_MOONCAKE)) {
         std::cout << "Mooncake backend" << std::endl;
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_HF3FS)) {
@@ -310,9 +356,28 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         } else {
             std::cout << "OBJ backend with standard S3 enabled" << std::endl;
         }
+    } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_WQS) {
+        backend_params["unix_path"] = xferBenchConfig::wqs_unix_path;
+        backend_params["staging_pool_bytes"] =
+            std::to_string(xferBenchConfig::wqs_staging_pool_bytes);
+        backend_params["max_inflight"] = std::to_string(xferBenchConfig::wqs_max_inflight);
+        backend_params["max_batch_entries"] =
+            std::to_string(xferBenchConfig::wqs_max_batch_entries);
+        backend_params["payload_bytes"] = std::to_string(xferBenchConfig::wqs_payload_bytes);
+        backend_params["use_hugepages"] = xferBenchConfig::use_hugepages ? "true" : "false";
+        backend_params["key_prefix"] = xferBenchConfig::wqs_key_prefix;
+        struct timeval tv;
+        gettimeofday(&tv, nullptr);
+        wqs_run_prefix_ = "nixlbench/" + name + "/" + std::to_string(getpid()) + "/" +
+            std::to_string(tv.tv_sec * 1000000ULL + tv.tv_usec) + "/";
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_REDIS)) {
-        // REDIS backend: host/port/password via REDIS_HOST, REDIS_PORT, REDIS_PASSWORD
-        std::cout << "REDIS backend configured (using defaults or environment variables)"
+        // getPluginParams() pre-fills the plugin's advertised defaults, which take
+        // precedence over REDIS_* env vars in fromBackendParams. Clear them so
+        // REDIS_HOST, REDIS_PORT, etc. are honoured.
+        for (const char *k : {"host", "port", "username", "password", "db", "pool_size"}) {
+            backend_params.erase(k);
+        }
+        std::cout << "REDIS backend configured (using REDIS_* environment variables or defaults)"
                   << std::endl;
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_GUSLI)) {
         // GUSLI backend requires direct I/O - enable it automatically
@@ -358,6 +423,20 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
                       << "]: " << dev.device_path << " (" << dev.security_flags << ")"
                       << ", offset = " << dev.dev_offset << std::endl;
         }
+    } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_DOCA_MEMOS)) {
+        // Set DOCA_MEMOS backend parameters
+        backend_params["device_name"] = xferBenchConfig::doca_memos_device_name;
+        backend_params["num_tasks"] = std::to_string(xferBenchConfig::doca_memos_num_tasks);
+        if (!xferBenchConfig::doca_memos_nguid.empty()) {
+            backend_params["nguid"] = xferBenchConfig::doca_memos_nguid;
+        }
+
+        std::cout << "DOCA_MEMOS backend initialized:" << std::endl;
+        std::cout << "  Device: " << xferBenchConfig::doca_memos_device_name << std::endl;
+        std::cout << "  Num tasks: " << xferBenchConfig::doca_memos_num_tasks << std::endl;
+        if (!xferBenchConfig::doca_memos_nguid.empty()) {
+            std::cout << "  Namespace GUID: " << xferBenchConfig::doca_memos_nguid << std::endl;
+        }
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_UCCL)) {
         std::cout << "UCCL backend" << std::endl;
         backend_params["in_python"] = "0";
@@ -372,6 +451,33 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         std::cout << "INFINIA backend (plugin will use RED_* environment variables, "
                      "NIXL_CONFIG_FILE, or defaults)"
                   << std::endl;
+    } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_DAOS)) {
+        backend_params["pool"] = xferBenchConfig::daos_pool;
+        backend_params["container"] = xferBenchConfig::daos_container;
+        backend_params["chunk_size"] = std::to_string(xferBenchConfig::daos_chunk_size);
+        backend_params["oclass_id"] = std::to_string(xferBenchConfig::daos_oclass_id);
+        backend_params["num_event_queues"] = std::to_string(xferBenchConfig::daos_num_event_queues);
+        backend_params["max_inflight_per_queue"] =
+            std::to_string(xferBenchConfig::daos_max_inflight_per_queue);
+        backend_params["submission_batch_size"] =
+            std::to_string(xferBenchConfig::daos_submission_batch_size);
+        backend_params["completion_batch_size"] =
+            std::to_string(xferBenchConfig::daos_completion_batch_size);
+        if (!xferBenchConfig::daos_system.empty()) {
+            backend_params["system"] = xferBenchConfig::daos_system;
+        }
+        if (!xferBenchConfig::daos_object_class.empty()) {
+            backend_params["object_class"] = xferBenchConfig::daos_object_class;
+        }
+        if (!xferBenchConfig::daos_object_class_hint.empty()) {
+            backend_params["object_class_hint"] = xferBenchConfig::daos_object_class_hint;
+        }
+        if (!xferBenchConfig::daos_progress_cpu_affinity.empty()) {
+            backend_params["progress_cpu_affinity"] = xferBenchConfig::daos_progress_cpu_affinity;
+        }
+        std::cout << "DAOS backend: pool=" << xferBenchConfig::daos_pool
+                  << ", container=" << xferBenchConfig::daos_container
+                  << ", event queues=" << xferBenchConfig::daos_num_event_queues << std::endl;
     } else {
         std::cerr << "Unsupported NIXLBench backend: " << xferBenchConfig::backend << std::endl;
         exit(EXIT_FAILURE);
@@ -382,6 +488,22 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
             backend_params[name] = value;
         }
     }
+
+#ifdef NIXLBENCH_DEVICE_API
+    if (xferBenchConfig::use_device_api &&
+        0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_GPUNETIO)) {
+        // Before the backend starts its progress kernel, which would block a lazy load of the GET
+        // kernel on the backend's GPU: the first one in the final gpu_devices, or GPU 0.
+        const auto found = backend_params.find("gpu_devices");
+        const std::string gpus = found == backend_params.end() ? "" : found->second;
+        const int gpu = gpus.empty() || gpus == "all" ? 0 : std::atoi(gpus.c_str());
+        int current_gpu = 0;
+        CHECK_CUDA_ERROR(cudaGetDevice(&current_gpu), "Failed to get the CUDA device");
+        CHECK_CUDA_ERROR(cudaSetDevice(gpu), "Failed to set the GPUNETIO device");
+        CHECK_NIXL_ERROR(nixlbenchLoadDeviceKernels(), "Failed to load the device kernels");
+        CHECK_CUDA_ERROR(cudaSetDevice(current_gpu), "Failed to restore the CUDA device");
+    }
+#endif
 
     CHECK_NIXL_ERROR(agent->createBackend(backend_name, backend_params, backend_engine),
                      "createBackend failed!");
@@ -625,6 +747,9 @@ getVramDescCuda(int devid, size_t buffer_size, uint8_t memset_value) {
     void *addr;
     CHECK_CUDA_ERROR(cudaMalloc(&addr, buffer_size), "Failed to allocate CUDA buffer");
     CHECK_CUDA_ERROR(cudaMemset(addr, memset_value, buffer_size), "Failed to set device memory");
+    // cudaMemset() of device memory is asynchronous with respect to the host: wait for it, so
+    // that a NIC or a drive that accesses this buffer directly does not race with the fill.
+    CHECK_CUDA_ERROR(cudaStreamSynchronize(0), "Failed to synchronize stream 0");
 
     return std::optional<xferBenchIOV>(std::in_place, (uintptr_t)addr, buffer_size, devid);
 }
@@ -693,6 +818,8 @@ getVramDescCudaVmm(int devid, size_t buffer_size, uint8_t memset_value) {
     // Set memory content based on role
     CHECK_CUDA_DRIVER_ERROR(cuMemsetD8(addr, memset_value, buffer_size),
                             "Failed to set VMM device memory");
+    // cuMemsetD8() is asynchronous as well: wait for the fill, as getVramDescCuda() does.
+    CHECK_CUDA_DRIVER_ERROR(cuCtxSynchronize(), "Failed to synchronize the current context");
 
     return std::optional<xferBenchIOV>(
         std::in_place, (uintptr_t)addr, buffer_size, devid, padded_size, handle);
@@ -723,15 +850,18 @@ cleanupVramCuda(xferBenchIOV &iov) {
 static std::optional<xferBenchIOV>
 getVramDescRocm(int devid, size_t buffer_size, uint8_t memset_value) {
     void *addr;
-    CHECK_CUDA_ERROR(hipMalloc(&addr, buffer_size), "Failed to allocate ROCm buffer");
-    CHECK_CUDA_ERROR(hipMemset(addr, memset_value, buffer_size), "Failed to set device memory");
+    CHECK_HIP_ERROR(hipMalloc(&addr, buffer_size), "Failed to allocate ROCm buffer");
+    CHECK_HIP_ERROR(hipMemset(addr, memset_value, buffer_size), "Failed to set device memory");
+    // hipMemset() of device memory is asynchronous with respect to the host: wait for it, so
+    // that a NIC or a drive that accesses this buffer directly does not race with the fill.
+    CHECK_HIP_ERROR(hipStreamSynchronize(nullptr), "Failed to synchronize the default stream");
     return std::optional<xferBenchIOV>(std::in_place, (uintptr_t)addr, buffer_size, devid);
 }
 
 static void
 cleanupVramRocm(xferBenchIOV &iov) {
-    CHECK_CUDA_ERROR(hipSetDevice(iov.devId), "Failed to set device");
-    CHECK_CUDA_ERROR(hipFree((void *)iov.addr), "Failed to deallocate ROCm buffer");
+    CHECK_HIP_ERROR(hipSetDevice(iov.devId), "Failed to set device");
+    CHECK_HIP_ERROR(hipFree((void *)iov.addr), "Failed to deallocate ROCm buffer");
 }
 #endif /* HAVE_ROCM */
 
@@ -752,7 +882,7 @@ getVramDesc(int devid, size_t buffer_size, bool isInit) {
         return getVramDescCuda(devid, buffer_size, memset_value);
     }
 #elif HAVE_ROCM
-    CHECK_CUDA_ERROR(hipSetDevice(devid), "Failed to set device");
+    CHECK_HIP_ERROR(hipSetDevice(devid), "Failed to set device");
     return getVramDescRocm(devid, buffer_size, memset_value);
 #else
     std::cerr << "VRAM not supported without CUDA, ROCm or Neuron" << std::endl;
@@ -763,7 +893,7 @@ getVramDesc(int devid, size_t buffer_size, bool isInit) {
 /** Allocate @a nbytes of VRAM on @a devid with all bytes set to zero. */
 static std::optional<xferBenchIOV>
 allocVramValueZero(int devid, size_t nbytes) {
-#ifdef HAVE_UCX_GPU_DEVICE_API
+#ifdef NIXLBENCH_DEVICE_API
     if (neuronCoreCount() > 0) {
         return getVramDescNeuron(devid, nbytes, 0);
     }
@@ -783,7 +913,7 @@ allocVramValueZero(int devid, size_t nbytes) {
 std::optional<xferBenchIOV>
 xferBenchNixlWorker::initCompletionCounterVram() {
     int counter_dev = rt->getRank() - xferBenchConfig::num_initiator_dev; // pairwise SG only
-    return allocVramValueZero(counter_dev, kDeviceCounterBytes);
+    return allocVramValueZero(counter_dev, deviceCounterBytes());
 }
 
 std::optional<xferBenchIOV>
@@ -1095,7 +1225,9 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
     // REDIS stays an independent backend (putRedis seeding), but remote values
     // use OBJ_SEG addressing semantics. Handle it before isObjStorageBackend()
     // so REDIS does not enter the S3/Azure putObj registration path.
-    if (xferBenchConfig::backend == XFERBENCH_BACKEND_REDIS) {
+    if (xferBenchConfig::backend == XFERBENCH_BACKEND_WQS) {
+        std::cout << "WQS objects will be registered for each block size and batch" << std::endl;
+    } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_REDIS) {
         struct timeval tv;
         gettimeofday(&tv, nullptr);
         uint64_t timestamp = tv.tv_sec * 1000000ULL + tv.tv_usec;
@@ -1122,6 +1254,34 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
             CHECK_NIXL_ERROR(agent->registerMem(desc_list, &opt_args), "registerMem failed");
             remote_regs_.emplace_back(*agent, backend_engine, OBJ_SEG, std::move(iov_list));
         }
+    } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_DOCA_MEMOS) {
+        // Independent OS entropy keeps keys distinct across clients and runs,
+        // even when all clients specify the same location-randomization seed.
+        // Generate only at registration; prepopulation and reads reuse these IOVs.
+        std::random_device key_entropy;
+        size_t max_batch = xferBenchConfig::max_batch_size;
+        size_t total_keys = 0;
+        for (int list_idx = 0; list_idx < num_threads; list_idx++) {
+            std::vector<xferBenchIOV> iov_list;
+            for (i = 0; i < num_devices; i++) {
+                for (size_t b = 0; b < max_batch; b++) {
+                    int dev_id =
+                        static_cast<int>(list_idx * num_devices * max_batch + i * max_batch + b);
+                    auto basic_desc =
+                        initBasicDescObj(buffer_size, dev_id, nixlbench::makeMemosKey(key_entropy));
+                    if (basic_desc) {
+                        iov_list.push_back(basic_desc.value());
+                    }
+                }
+            }
+            nixl_reg_dlist_t desc_list = iovListToNixlRegDlist(iov_list, OBJ_SEG);
+            CHECK_NIXL_ERROR(agent->registerMem(desc_list, &opt_args), "registerMem failed");
+            total_keys += iov_list.size();
+            remote_iovs.push_back(iov_list);
+        }
+        std::cout << "DOCA_MEMOS: Registered " << total_keys << " keys across " << num_threads
+                  << " threads x " << num_devices << " devices x " << max_batch << " batch"
+                  << std::endl;
     } else if (xferBenchConfig::isObjStorageBackend()) {
         buffer_size = xferBenchConfig::max_block_size;
 
@@ -1135,7 +1295,6 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
         for (int list_idx = 0; list_idx < num_threads; list_idx++) {
             std::vector<xferBenchIOV> iov_list;
             for (i = 0; i < num_devices; i++) {
-                std::optional<xferBenchIOV> basic_desc;
                 std::string unique_name = "nixlbench_obj" + std::to_string(list_idx) + "_" +
                     std::to_string(i) + "_" + std::to_string(timestamp);
 
@@ -1147,7 +1306,7 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
                 }
 
                 int obj_dev_id = list_idx * num_devices + i;
-                basic_desc = initBasicDescObj(buffer_size, obj_dev_id, unique_name);
+                auto basic_desc = initBasicDescObj(buffer_size, obj_dev_id, unique_name);
                 if (basic_desc) {
                     if (xferBenchUtils::debugEnabled()) {
                         std::cout << "Creating obj: " << unique_name << std::endl;
@@ -1243,7 +1402,9 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
         }
     }
 
-    for (int list_idx = 0; list_idx < num_threads; list_idx++) {
+    // --device_api_mixed adds a list, sized like a group's, for the host READs.
+    const int num_lists = num_threads + (xferBenchConfig::device_api_mixed ? 1 : 0);
+    for (int list_idx = 0; list_idx < num_lists; list_idx++) {
         std::vector<xferBenchIOV> iov_list;
         for (i = 0; i < num_devices; i++) {
             std::optional<xferBenchIOV> basic_desc;
@@ -1267,7 +1428,8 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
             }
 
             if (basic_desc) {
-                if (!remote_regs_.empty()) {
+                if (!remote_regs_.empty() &&
+                    xferBenchConfig::backend != XFERBENCH_BACKEND_DOCA_MEMOS) {
                     basic_desc.value().metaInfo = remote_regs_[list_idx].iovs()[i].metaInfo;
                 }
                 iov_list.push_back(basic_desc.value());
@@ -1319,13 +1481,31 @@ xferBenchNixlWorker::deallocateMemory(std::vector<std::vector<xferBenchIOV>> &io
         for (const auto &region : remote_regs_) {
             num_objs += region.iovs().size();
         }
-        std::cout << "Removing " << num_objs << " objects" << std::endl;
+        if (xferBenchConfig::backend == XFERBENCH_BACKEND_WQS) {
+            std::cout << "Releasing " << num_objs
+                      << " WQS registrations; objects remain for storage eviction" << std::endl;
+        } else {
+            std::cout << "Removing " << num_objs << " objects" << std::endl;
+        }
     }
     // Ordering: deregister remote regions before local ones
     // (remote registrations may reference local buffers).
-    // NixlMemRegion::release() handles deregisterMem + per-IOV cleanup.
+
+    // DOCA_MEMOS remote IOVs are stored separately from NixlMemRegion because
+    // the generic OBJ_SEG cleanup path calls rmObj, which DOCA_MEMOS doesn't support.
+    if (!remote_iovs.empty()) {
+        nixl_opt_args_t opt_args;
+        opt_args.backends.push_back(backend_engine);
+        for (auto &iov_list : remote_iovs) {
+            nixl_reg_dlist_t desc_list = iovListToNixlRegDlist(iov_list, OBJ_SEG);
+            CHECK_NIXL_ERROR(agent->deregisterMem(desc_list, &opt_args), "deregisterMem failed");
+        }
+        remote_iovs.clear();
+    }
+
+    // NixlMemRegion::release() handles deregisterMem + per-IOV cleanup for all
+    // other backends. xferFileState RAII closes backing fds after deregistrations.
     remote_regs_.clear();
-    // xferFileState RAII closes backing fds after deregistrations complete.
     remote_fds.clear();
 
     if (completion_counter_iov.has_value()) {
@@ -1421,6 +1601,51 @@ xferBenchNixlWorker::exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &l
     std::vector<std::vector<xferBenchIOV>> res;
     int desc_str_sz;
 
+    if (xferBenchConfig::backend == XFERBENCH_BACKEND_WQS) {
+        remote_regs_.clear();
+        nixl_opt_args_t options;
+        options.backends.push_back(backend_engine);
+        for (const auto &local : local_iovs) {
+            std::vector<xferBenchIOV> objects;
+            objects.reserve(local.size());
+            for (const auto &iov : local) {
+                if (next_wqs_object_ > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+                    std::cerr << "WQS benchmark object IDs exhausted" << std::endl;
+                    std::exit(EXIT_FAILURE);
+                }
+                const int id = static_cast<int>(next_wqs_object_++);
+                objects.emplace_back(0, iov.len, id, wqs_run_prefix_ + std::to_string(id));
+            }
+            const auto descriptors = iovListToNixlRegDlist(objects, OBJ_SEG);
+            CHECK_NIXL_ERROR(agent->registerMem(descriptors, &options), "register WQS objects");
+            remote_regs_.emplace_back(*agent, backend_engine, OBJ_SEG, objects);
+            if (xferBenchConfig::op_type == XFERBENCH_OP_READ) {
+                for (const auto &iov : local) {
+                    std::memset(reinterpret_cast<void *>(iov.addr),
+                                XFERBENCH_TARGET_BUFFER_ELEMENT,
+                                iov.len);
+                }
+                CHECK_NIXL_ERROR(transferObjects(NIXL_WRITE, local, objects),
+                                 "seed WQS READ objects");
+                for (const auto &iov : local) {
+                    std::memset(reinterpret_cast<void *>(iov.addr),
+                                XFERBENCH_INITIATOR_BUFFER_ELEMENT,
+                                iov.len);
+                }
+            }
+            if (xferBenchConfig::randomize_location_mode ==
+                XFERBENCH_RANDOMIZE_LOCATION_MODE_BLOCK_ALIGNED) {
+                std::shuffle(objects.begin(), objects.end(), default_rng_);
+            }
+            res.push_back(std::move(objects));
+        }
+        if (xferBenchConfig::reregister_mem) {
+            // Per-iteration registration must own the object IDs without a base registration.
+            remote_regs_.clear();
+        }
+        return res;
+    }
+
     if (xferBenchConfig::isStorageBackend()) {
         size_t fd_idx = 0;
         uint64_t file_offset = 0;
@@ -1428,6 +1653,31 @@ xferBenchNixlWorker::exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &l
             const auto &iov_list = local_iovs[list_idx];
             std::vector<xferBenchIOV> remote_iov_list;
             size_t num_devices = iov_list.size();
+
+            if (XFERBENCH_BACKEND_DOCA_MEMOS == xferBenchConfig::backend) {
+                // allocateMemory() registers max_batch_size keys per device. The local
+                // list is device-major too, so each device's descriptors cycle through
+                // that device's keys. Smaller batches use a prefix of them.
+                const auto &keys = remote_iovs[list_idx];
+                const size_t keys_per_dev = xferBenchConfig::max_batch_size;
+                const size_t num_devs = keys.size() / keys_per_dev;
+                if (num_devs == 0 || iov_list.size() % num_devs != 0) {
+                    std::cerr << "DOCA_MEMOS: local IOV count " << iov_list.size()
+                              << " does not split across " << num_devs << " devices" << std::endl;
+                    std::exit(EXIT_FAILURE);
+                }
+                const size_t local_per_dev = iov_list.size() / num_devs;
+                for (size_t idx = 0; idx < iov_list.size(); idx++) {
+                    const size_t dev = idx / local_per_dev;
+                    const size_t slot = (idx % local_per_dev) % keys_per_dev;
+                    xferBenchIOV remote_iov(keys[dev * keys_per_dev + slot]);
+                    remote_iov.len = iov_list[idx].len;
+                    remote_iov_list.push_back(remote_iov);
+                }
+                res.push_back(remote_iov_list);
+                continue;
+            }
+
             for (size_t devidx = 0; devidx < num_devices; devidx++) {
                 const auto &iov = iov_list[devidx];
                 if (XFERBENCH_BACKEND_REDIS == xferBenchConfig::backend) {
@@ -1577,9 +1827,11 @@ xferBenchNixlWorker::exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &l
                 std::exit(EXIT_FAILURE);
             }
             completion_counter_iov = cc_iovs[0];
-            if (completion_counter_iov->len < kDeviceCounterBytes) {
-                std::cerr << "NIXL: completion counter descriptor too small: "
-                          << completion_counter_iov->len << " bytes" << std::endl;
+            if (completion_counter_iov->len != deviceCounterBytes()) {
+                std::cerr << "NIXL: completion counter descriptor size mismatch: received "
+                          << completion_counter_iov->len << " bytes, expected "
+                          << deviceCounterBytes() << " bytes for "
+                          << xferBenchConfig::device_channel_num << " channels" << std::endl;
                 std::exit(EXIT_FAILURE);
             }
         }
@@ -1588,6 +1840,70 @@ xferBenchNixlWorker::exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &l
     // Ensure all processes have completed the exchange with a barrier/sync
     synchronize();
     return res;
+}
+
+nixl_status_t
+xferBenchNixlWorker::transferObjects(nixl_xfer_op_t operation,
+                                     const std::vector<xferBenchIOV> &local,
+                                     const std::vector<xferBenchIOV> &remote) {
+    nixl_xfer_dlist_t local_desc(DRAM_SEG), remote_desc(OBJ_SEG);
+    iovListToNixlXferDlist(local, local_desc);
+    iovListToNixlXferDlist(remote, remote_desc);
+    nixl_opt_args_t options;
+    options.backends.push_back(backend_engine);
+    nixlXferReqH *request = nullptr;
+    auto status = agent->createXferReq(operation, local_desc, remote_desc, name, request, &options);
+    if (status != NIXL_SUCCESS) {
+        return status;
+    }
+    status = agent->postXferReq(request, &options);
+    while (status == NIXL_IN_PROG && !signaled()) {
+        std::this_thread::yield();
+        status = agent->getXferStatus(request);
+    }
+    const auto released = agent->releaseXferReq(request);
+    if (status == NIXL_IN_PROG) {
+        return NIXL_ERR_CANCELED;
+    }
+    return status == NIXL_SUCCESS ? released : status;
+}
+
+bool
+xferBenchNixlWorker::validateTransfer(bool is_initiator,
+                                      std::vector<std::vector<xferBenchIOV>> &local,
+                                      std::vector<std::vector<xferBenchIOV>> &remote) {
+    if (xferBenchConfig::backend != XFERBENCH_BACKEND_WQS || !xferBenchConfig::check_consistency ||
+        !is_initiator || xferBenchConfig::op_type != XFERBENCH_OP_WRITE) {
+        return xferBenchWorker::validateTransfer(is_initiator, local, remote);
+    }
+    for (size_t i = 0; i < local.size(); ++i) {
+        std::optional<NixlMemRegion> registration;
+        if (xferBenchConfig::reregister_mem) {
+            nixl_opt_args_t options;
+            options.backends.push_back(backend_engine);
+            const auto descriptors = iovListToNixlRegDlist(remote[i], OBJ_SEG);
+            if (agent->registerMem(descriptors, &options) != NIXL_SUCCESS) {
+                return false;
+            }
+            registration.emplace(*agent, backend_engine, OBJ_SEG, remote[i]);
+        }
+        for (const auto &iov : local[i]) {
+            std::memset(reinterpret_cast<void *>(iov.addr), 0, iov.len);
+        }
+        if (transferObjects(NIXL_READ, local[i], remote[i]) != NIXL_SUCCESS) {
+            return false;
+        }
+        for (const auto &iov : local[i]) {
+            const auto *bytes = reinterpret_cast<const uint8_t *>(iov.addr);
+            if (!std::all_of(bytes, bytes + iov.len, [](uint8_t value) {
+                    return value == XFERBENCH_INITIATOR_BUFFER_ELEMENT;
+                })) {
+                std::cerr << "WQS write consistency check failed" << std::endl;
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 // Helper to prepare transfer descriptors based on backend type
@@ -1832,23 +2148,26 @@ execTransferLoop(nixlAgent *agent,
                  const std::string &target,
                  nixl_opt_args_t &params,
                  const int num_iter,
+                 const int descriptor_depth,
                  xferBenchStats &thread_stats,
                  const std::vector<xferBenchIOV> &local_iov,
                  const std::vector<xferBenchIOV> &remote_iov,
                  const std::atomic<int> *terminate_ptr = nullptr) {
-    const int depth = std::min(xferBenchConfig::pipeline_depth, num_iter);
-    if (depth < xferBenchConfig::pipeline_depth) {
-        std::cout << "Warning: pipeline_depth (" << xferBenchConfig::pipeline_depth
-                  << ") exceeds num_iter (" << num_iter << "), capping to " << depth << std::endl;
+    const int depth = std::min(descriptor_depth, num_iter);
+    if (depth < descriptor_depth && num_iter > 1 && omp_get_thread_num() == 0) {
+        std::cout << "Warning: capping descriptor_depth from " << descriptor_depth << " to "
+                  << depth << " (phase num_iter=" << num_iter << ")" << std::endl;
     }
     const bool recreate = xferBenchConfig::recreate_xfer;
 
-    if (local_iov.size() % depth != 0) {
+    if (local_iov.size() % descriptor_depth != 0) {
         std::cerr << "Error: descriptor count (" << local_iov.size()
-                  << ") is not evenly divisible by pipeline depth (" << depth << ")" << std::endl;
+                  << ") is not evenly divisible by descriptor depth (" << descriptor_depth << ")"
+                  << std::endl;
         return -1;
     }
-    const size_t entries_per_slot = local_iov.size() / depth;
+    // Capping concurrency must preserve each request's original descriptor group.
+    const size_t entries_per_slot = local_iov.size() / descriptor_depth;
 
     std::vector<slotState> slots(depth);
     for (int s = 0; s < depth; s++) {
@@ -1959,6 +2278,7 @@ execTransfer(nixlAgent *agent,
              const nixl_xfer_op_t op,
              const int num_iter,
              const int num_threads,
+             const int descriptor_depth,
              xferBenchStats &stats,
              const std::atomic<int> *terminate_ptr = nullptr) {
     int ret = 0;
@@ -1986,6 +2306,7 @@ execTransfer(nixlAgent *agent,
                                       target,
                                       params,
                                       num_iter,
+                                      descriptor_depth,
                                       thread_stats,
                                       local_iov,
                                       remote_iov,
@@ -2015,7 +2336,7 @@ execDeviceTransfer(nixlMemViewH local_mvh,
                    const bool collect_iteration_stats,
                    xferBenchStats &stats,
                    const std::atomic<int> *terminate_ptr = nullptr) {
-#ifdef HAVE_UCX_GPU_DEVICE_API
+#ifdef NIXLBENCH_DEVICE_API
     stats.clear();
     if (per_group_iter < 1) {
         std::cerr << "NIXL Device API requires at least one transfer iteration per group"
@@ -2033,11 +2354,13 @@ execDeviceTransfer(nixlMemViewH local_mvh,
     uint64_t *device_xfer_duration_ns = nullptr;
     auto duration_buffer_guard =
         make_scope_guard([&device_post_duration_ns, &device_xfer_duration_ns] {
+            // Stream-ordered like cleanupVramCuda(): cudaFree() would wait for the progress
+            // kernel a GPUNETIO backend keeps resident on the device.
             auto free_buffer = [](uint64_t *buffer) {
                 if (buffer == nullptr) {
                     return;
                 }
-                const cudaError_t error = cudaFree(buffer);
+                const cudaError_t error = cudaFreeAsync(buffer, 0);
                 if (error != cudaSuccess) {
                     std::cerr << "Failed to free Device API duration buffer: "
                               << cudaGetErrorString(error) << std::endl;
@@ -2045,14 +2368,21 @@ execDeviceTransfer(nixlMemViewH local_mvh,
             };
             free_buffer(device_post_duration_ns);
             free_buffer(device_xfer_duration_ns);
+            const cudaError_t error = cudaStreamSynchronize(0);
+            if (error != cudaSuccess) {
+                std::cerr << "Failed to free Device API duration buffers: "
+                          << cudaGetErrorString(error) << std::endl;
+            }
         });
-    CHECK_CUDA_ERROR(cudaMalloc(&device_post_duration_ns, duration_bytes),
+    // Stream-ordered on stream 0, which also runs the kernel: CUDA documents that cudaMalloc can
+    // synchronize with the progress kernel a GPUNETIO backend keeps resident.
+    CHECK_CUDA_ERROR(cudaMallocAsync(&device_post_duration_ns, duration_bytes, 0),
                      "Failed to allocate Device API post duration buffer");
-    CHECK_CUDA_ERROR(cudaMalloc(&device_xfer_duration_ns, duration_bytes),
+    CHECK_CUDA_ERROR(cudaMallocAsync(&device_xfer_duration_ns, duration_bytes, 0),
                      "Failed to allocate Device API transfer duration buffer");
-    CHECK_CUDA_ERROR(cudaMemset(device_post_duration_ns, 0xFF, duration_bytes),
+    CHECK_CUDA_ERROR(cudaMemsetAsync(device_post_duration_ns, 0xFF, duration_bytes, 0),
                      "Failed to initialize Device API post duration buffer");
-    CHECK_CUDA_ERROR(cudaMemset(device_xfer_duration_ns, 0xFF, duration_bytes),
+    CHECK_CUDA_ERROR(cudaMemsetAsync(device_xfer_duration_ns, 0xFF, duration_bytes, 0),
                      "Failed to initialize Device API transfer duration buffer");
     CHECK_CUDA_ERROR(cudaStreamSynchronize(0),
                      "Failed to synchronize Device API duration buffer initialization");
@@ -2069,8 +2399,7 @@ execDeviceTransfer(nixlMemViewH local_mvh,
     params.channelNum = static_cast<unsigned>(xferBenchConfig::device_channel_num);
     params.postDurationNs = device_post_duration_ns;
     params.xferDurationNs = device_xfer_duration_ns;
-    params.completionCounterOffsetBytes = kDeviceCounterDoneOffsetBytes;
-    params.errorCounterOffsetBytes = kDeviceCounterErrorOffsetBytes;
+    params.read = xferBenchConfig::op_type == XFERBENCH_OP_READ;
     xferBenchTimer total_timer;
     nixl_status_t st = nixlbenchLaunchDevicePut(params, static_cast<unsigned>(block_threads));
     const nixlTime::us_t total_duration = total_timer.lap();
@@ -2134,30 +2463,33 @@ xferBenchNixlWorker::waitForDeviceCompletionCounter(const xferBenchIOV &counter_
                                                     uint64_t expected_value,
                                                     const char *phase,
                                                     const std::function<void()> &checkLiveness) {
-#ifdef HAVE_UCX_GPU_DEVICE_API
-    struct xferBenchDeviceCounters {
-        uint64_t done;
-        uint64_t error;
-    };
-
+#ifdef NIXLBENCH_DEVICE_API
     if (expected_value == 0) {
         return true;
     }
+    const uint64_t channel_num = xferBenchConfig::device_channel_num;
+    const uint64_t expected_per_channel = expected_value / channel_num;
     CHECK_CUDA_ERROR(cudaSetDevice(counter_iov.devId), "Failed to set completion counter device");
+    std::vector<nixlbenchDeviceCounters> counters(static_cast<size_t>(channel_num));
     while (!signaled()) {
-        xferBenchDeviceCounters counters{};
-        CHECK_CUDA_ERROR(cudaMemcpy(&counters,
+        CHECK_CUDA_ERROR(cudaMemcpy(counters.data(),
                                     reinterpret_cast<const void *>(counter_iov.addr),
-                                    sizeof(counters),
+                                    deviceCounterBytes(),
                                     cudaMemcpyDeviceToHost),
                          "Failed to read completion counters from VRAM");
-        if (counters.error > 0) {
-            std::cerr << "NIXL Device API: " << phase << " failed: remote error counter is "
-                      << counters.error << std::endl;
-            terminate.store(1);
-            return false;
+        bool all_done = true;
+        for (size_t channel = 0; channel < counters.size(); ++channel) {
+            const auto &counter = counters[channel];
+            if ((counter.error > 0) || (counter.done > expected_per_channel)) {
+                std::cerr << "NIXL Device API: " << phase << " failed on channel " << channel
+                          << ": done=" << counter.done << " expected=" << expected_per_channel
+                          << " error=" << counter.error << std::endl;
+                terminate.store(1);
+                return false;
+            }
+            all_done &= counter.done == expected_per_channel;
         }
-        if (counters.done >= expected_value) {
+        if (all_done) {
             return true;
         }
         checkLiveness();
@@ -2181,10 +2513,11 @@ xferBenchNixlWorker::waitForDeviceCompletionCounter(const xferBenchIOV &counter_
 
 static void
 resetDeviceCounters(const xferBenchIOV &counter_iov) {
-#ifdef HAVE_UCX_GPU_DEVICE_API
+#ifdef NIXLBENCH_DEVICE_API
     CHECK_CUDA_ERROR(cudaSetDevice(counter_iov.devId), "Failed to set completion counter device");
-    CHECK_CUDA_ERROR(cudaMemset(reinterpret_cast<void *>(counter_iov.addr), 0, kDeviceCounterBytes),
-                     "Failed to reset completion counters in VRAM");
+    CHECK_CUDA_ERROR(
+        cudaMemset(reinterpret_cast<void *>(counter_iov.addr), 0, deviceCounterBytes()),
+        "Failed to reset completion counters in VRAM");
     CHECK_CUDA_ERROR(cudaStreamSynchronize(0), "Failed to synchronize completion counter reset");
 #else
     (void)counter_iov;
@@ -2192,15 +2525,149 @@ resetDeviceCounters(const xferBenchIOV &counter_iov) {
 #endif
 }
 
+// The table row of a --device_api_mixed run reports the device GET; this line reports the host
+// READs that ran next to it.
+static void
+printMixedHostStats(const std::vector<xferBenchIOV> &host_iov,
+                    int num_iter,
+                    const xferBenchStats &stats) {
+    size_t bytes = 0;
+    for (const auto &iov : host_iov) {
+        bytes += iov.len;
+    }
+    bytes *= static_cast<size_t>(num_iter);
+    const double duration_us = stats.total_duration.avg();
+    const double gb_per_sec =
+        duration_us > 0 ? static_cast<double>(bytes) / (duration_us * 1e3) : 0;
+    std::cout << std::fixed << std::setprecision(6) << "Host READs next to device GET: " << bytes
+              << " B, " << gb_per_sec << " GB/Sec, avg transfer " << std::setprecision(1)
+              << stats.transfer_duration.avg() << " us" << std::endl;
+}
+
+// Execute queryMem iterations across threads, measuring latency
+static int
+execQuery(nixlAgent *agent,
+          nixlBackendH *backend,
+          const std::vector<std::vector<xferBenchIOV>> &remote_iovs,
+          const int num_iter,
+          const int num_threads,
+          xferBenchStats &stats,
+          const std::atomic<int> *terminate_ptr = nullptr) {
+    int ret = 0;
+    stats.clear();
+
+    xferBenchTimer total_timer;
+#pragma omp parallel num_threads(num_threads)
+    {
+        xferBenchStats thread_stats;
+        thread_stats.reserve(num_iter);
+        xferBenchTimer timer;
+        const int tid = omp_get_thread_num();
+        const auto &remote_iov = remote_iovs[tid];
+
+        nixl_opt_args_t opt_args;
+        opt_args.backends.push_back(backend);
+
+        thread_stats.prepare_duration.add(timer.lap());
+
+        for (int i = 0; i < num_iter; ++i) {
+            if (__builtin_expect(terminate_ptr && terminate_ptr->load(), 0)) {
+                break;
+            }
+
+            nixl_reg_dlist_t desc_list = iovListToNixlRegDlist(remote_iov, getRemoteSegType());
+
+            std::vector<nixl_query_resp_t> resp;
+            nixl_status_t rc = agent->queryMem(desc_list, resp, &opt_args);
+            // queryMem is synchronous so the full latency lands in
+            // transfer_duration; prepare_/post_duration stay zero.
+            thread_stats.transfer_duration.add(timer.lap());
+
+            if (__builtin_expect(rc != NIXL_SUCCESS, 0)) {
+                std::cerr << "queryMem failed: " << nixlEnumStrings::statusStr(rc) << std::endl;
+#pragma omp atomic write
+                ret = -1;
+                break;
+            }
+        }
+
+#pragma omp critical
+        { stats.add(thread_stats); }
+    }
+
+    const nixlTime::us_t total_duration = total_timer.lap();
+    stats.total_duration.add(total_duration);
+    return ret;
+}
+
 std::variant<xferBenchStats, int>
 xferBenchNixlWorker::transfer(size_t block_size,
                               const std::vector<std::vector<xferBenchIOV>> &local_iovs,
                               const std::vector<std::vector<xferBenchIOV>> &remote_iovs) {
-    const int workers = xferBenchConfig::workerNum();
-    int num_iter = xferBenchConfig::num_iter / workers;
-    int skip = xferBenchConfig::warmup_iter / workers;
+    const auto plan = xferBenchConfig::iterationPlan(block_size);
+    const int num_iter = plan.num_iter;
+    const int skip = plan.warmup_iter;
     xferBenchStats stats;
     int ret = 0;
+
+    // QUERY op_type: benchmark queryMem instead of read/write transfers
+    if (xferBenchConfig::op_type == XFERBENCH_OP_QUERY) {
+        if (!xferBenchConfig::isStorageBackend()) {
+            std::cerr << "QUERY requires a storage backend, got " << xferBenchConfig::backend
+                      << std::endl;
+            return std::variant<xferBenchStats, int>(-1);
+        }
+
+        // Write every remote descriptor once in one slot so queryMem measures hits.
+        xferBenchStats prepop_stats;
+        std::cout << "Pre-populating with " << block_size << " byte values before QUERY test..."
+                  << std::endl;
+        ret = execTransfer(agent,
+                           backend_engine,
+                           local_iovs,
+                           remote_iovs,
+                           NIXL_WRITE,
+                           1,
+                           xferBenchConfig::num_threads,
+                           1,
+                           prepop_stats);
+        if (ret < 0) {
+            std::cerr << "Failed to pre-populate for QUERY (block_size=" << block_size << ")"
+                      << std::endl;
+            return std::variant<xferBenchStats, int>(ret);
+        }
+
+        if (skip > 0) {
+            ret = execQuery(agent,
+                            backend_engine,
+                            remote_iovs,
+                            skip,
+                            xferBenchConfig::num_threads,
+                            stats,
+                            &terminate);
+            if (ret < 0) {
+                return std::variant<xferBenchStats, int>(ret);
+            }
+        }
+
+        synchronize();
+        stats.clear();
+
+        ret = execQuery(agent,
+                        backend_engine,
+                        remote_iovs,
+                        num_iter,
+                        xferBenchConfig::num_threads,
+                        stats,
+                        &terminate);
+        if (ret < 0) {
+            return std::variant<xferBenchStats, int>(ret);
+        }
+
+        synchronize();
+        return std::variant<xferBenchStats, int>(stats);
+    }
+
     nixl_xfer_op_t xfer_op = XFERBENCH_OP_READ == xferBenchConfig::op_type ? NIXL_READ : NIXL_WRITE;
 
     if (!rt->checkKeepAlive()) { // also refreshes the lease internally.
@@ -2208,10 +2675,53 @@ xferBenchNixlWorker::transfer(size_t block_size,
         return std::variant<xferBenchStats, int>(-1);
     }
 
-    // Reduce skip by 10x for large block sizes
-    if (block_size > LARGE_BLOCK_SIZE) {
-        skip /= xferBenchConfig::large_blk_iter_ftr;
-        num_iter /= xferBenchConfig::large_blk_iter_ftr;
+    // For DOCA_MEMOS READ: pre-populate keys by writing them first with the correct block_size.
+    // DOCA_MEMOS stores exact key-value pairs; a retrieve fails with IO_FAILED if the stored
+    // value length doesn't match the read buffer length. This mirrors fio's approach of
+    // running a write job before the read job. Run each descriptor slot once to cover all keys
+    // while preserving the measured transfer's request grouping.
+    if (xferBenchConfig::backend == XFERBENCH_BACKEND_DOCA_MEMOS &&
+        xferBenchConfig::op_type == XFERBENCH_OP_READ) {
+        xferBenchStats prepop_stats;
+        std::cout << "DOCA_MEMOS: Pre-populating keys with " << block_size
+                  << " byte values before READ test..." << std::endl;
+
+        ret = execTransfer(agent,
+                           backend_engine,
+                           local_iovs,
+                           remote_iovs,
+                           NIXL_WRITE,
+                           plan.descriptor_depth,
+                           xferBenchConfig::num_threads,
+                           plan.descriptor_depth,
+                           prepop_stats);
+        if (ret < 0) {
+            std::cerr << "DOCA_MEMOS: Failed to pre-populate keys for READ (block_size="
+                      << block_size << ")" << std::endl;
+            return std::variant<xferBenchStats, int>(ret);
+        }
+        std::cout << "DOCA_MEMOS: Key pre-population complete" << std::endl;
+
+        // Verify pre-population by retrieving each object
+        std::cout << "DOCA_MEMOS: Verifying pre-populated keys..." << std::endl;
+        xferBenchStats verify_stats;
+        ret = execTransfer(agent,
+                           backend_engine,
+                           local_iovs,
+                           remote_iovs,
+                           NIXL_READ,
+                           plan.descriptor_depth,
+                           xferBenchConfig::num_threads,
+                           plan.descriptor_depth,
+                           verify_stats);
+        if (ret < 0) {
+            std::cerr << "DOCA_MEMOS: Verification failed - retrieve operations failed after "
+                         "pre-population (block_size="
+                      << block_size << ")" << std::endl;
+            return std::variant<xferBenchStats, int>(ret);
+        }
+        std::cout << "DOCA_MEMOS: Verification complete - all keys verified successfully"
+                  << std::endl;
     }
 
     nixlMemViewH local_mvh = nullptr;
@@ -2222,13 +2732,16 @@ xferBenchNixlWorker::transfer(size_t block_size,
     });
 
     // Regions owned by a single execution group. The memory views flatten one IOV list per group
-    // in order, so group g owns indices [g * num_regions, (g + 1) * num_regions).
+    // in order, so group g owns indices [g * num_regions, (g + 1) * num_regions). With
+    // --device_api_mixed, the host READs own the list after the groups' lists.
     size_t num_regions = 0;
     if (xferBenchConfig::use_device_api) {
         const size_t num_groups = static_cast<size_t>(xferBenchConfig::deviceGroupNum());
-        if (local_iovs.size() != num_groups || remote_iovs.size() != num_groups) {
+        const size_t num_lists = num_groups + (xferBenchConfig::device_api_mixed ? 1 : 0);
+        if (local_iovs.size() != num_lists || remote_iovs.size() != num_lists) {
             std::cerr << "NIXL Device API requires one local and one remote IOV list per group "
-                      << "(" << num_groups << "): local=" << local_iovs.size()
+                      << (xferBenchConfig::device_api_mixed ? "plus one for the host READs " : "")
+                      << "(" << num_lists << "): local=" << local_iovs.size()
                       << ", remote=" << remote_iovs.size() << std::endl;
             return std::variant<xferBenchStats, int>(-1);
         }
@@ -2240,21 +2753,70 @@ xferBenchNixlWorker::transfer(size_t block_size,
             return std::variant<xferBenchStats, int>(-1);
         }
         num_regions = remote_regions;
-        local_mvh = prepareGPULocalView(local_iovs);
-        remote_mvh = prepareGPURemoteView(remote_iovs);
+        local_mvh = prepareGPULocalView(std::span(local_iovs).first(num_groups));
+        remote_mvh = prepareGPURemoteView(std::span(remote_iovs).first(num_groups));
     }
+
+    // Runs the device kernel. With --device_api_mixed, host READs of the last list run on a CPU
+    // thread at the same time, through the same backend, and notify the target.
+    auto exec_device = [&](int iterations, bool measured) {
+        const bool collect_iteration_stats = measured && isMasterRank();
+        if (!xferBenchConfig::device_api_mixed) {
+            return execDeviceTransfer(local_mvh,
+                                      remote_mvh,
+                                      iterations,
+                                      xferBenchConfig::block_threads,
+                                      num_regions,
+                                      block_size,
+                                      collect_iteration_stats,
+                                      stats,
+                                      &terminate);
+        }
+        const std::vector<std::vector<xferBenchIOV>> host_local{local_iovs.back()};
+        const std::vector<std::vector<xferBenchIOV>> host_remote{remote_iovs.back()};
+        xferBenchStats host_stats;
+        int host_ret = 0;
+        std::jthread host_thread([&] {
+            host_ret = execTransfer(agent,
+                                    backend_engine,
+                                    host_local,
+                                    host_remote,
+                                    xfer_op,
+                                    iterations,
+                                    1,
+                                    plan.descriptor_depth,
+                                    host_stats,
+                                    &terminate);
+        });
+        const int device_ret = execDeviceTransfer(local_mvh,
+                                                  remote_mvh,
+                                                  iterations,
+                                                  xferBenchConfig::block_threads,
+                                                  num_regions,
+                                                  block_size,
+                                                  collect_iteration_stats,
+                                                  stats,
+                                                  &terminate);
+        if (device_ret < 0) {
+            terminate.store(1); // Stop the host READs too.
+        }
+        host_thread.join();
+        if (device_ret < 0) {
+            return device_ret;
+        }
+        if (host_ret < 0) {
+            std::cerr << "Host READs next to device GET failed" << std::endl;
+            return host_ret;
+        }
+        if (collect_iteration_stats) {
+            printMixedHostStats(host_local.front(), iterations, host_stats);
+        }
+        return 0;
+    };
 
     if (skip > 0) {
         if (xferBenchConfig::use_device_api) {
-            ret = execDeviceTransfer(local_mvh,
-                                     remote_mvh,
-                                     skip,
-                                     xferBenchConfig::block_threads,
-                                     num_regions,
-                                     block_size,
-                                     false, // collect_iteration_stats
-                                     stats,
-                                     &terminate);
+            ret = exec_device(skip, false);
         } else {
             ret = execTransfer(agent,
                                backend_engine,
@@ -2263,6 +2825,7 @@ xferBenchNixlWorker::transfer(size_t block_size,
                                xfer_op,
                                skip,
                                xferBenchConfig::num_threads,
+                               plan.descriptor_depth,
                                stats,
                                &terminate);
         }
@@ -2275,15 +2838,7 @@ xferBenchNixlWorker::transfer(size_t block_size,
     synchronize();
 
     if (xferBenchConfig::use_device_api) {
-        ret = execDeviceTransfer(local_mvh,
-                                 remote_mvh,
-                                 num_iter,
-                                 xferBenchConfig::block_threads,
-                                 num_regions,
-                                 block_size,
-                                 isMasterRank(), // collect_iteration_stats
-                                 stats,
-                                 &terminate);
+        ret = exec_device(num_iter, true);
     } else {
         ret = execTransfer(agent,
                            backend_engine,
@@ -2292,6 +2847,7 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            xfer_op,
                            num_iter,
                            xferBenchConfig::num_threads,
+                           plan.descriptor_depth,
                            stats,
                            &terminate);
     }
@@ -2307,16 +2863,12 @@ void
 xferBenchNixlWorker::poll(size_t block_size) {
     nixl_notifs_t notifs;
     nixl_status_t status;
-    int skip = 0, num_iter = 0, total_iter = 0;
-
-    skip = xferBenchConfig::warmup_iter;
-    num_iter = xferBenchConfig::num_iter;
-    // Reduce skip by 10x for large block sizes
-    if (block_size > LARGE_BLOCK_SIZE) {
-        skip /= xferBenchConfig::large_blk_iter_ftr;
-        num_iter /= xferBenchConfig::large_blk_iter_ftr;
-    }
-    total_iter = skip + num_iter;
+    const auto plan = xferBenchConfig::iterationPlan(block_size);
+    // With --device_api_mixed, only the host READs notify, and they run one execution group's
+    // share of the iterations.
+    const uint64_t workers = xferBenchConfig::device_api_mixed ? 1 : xferBenchConfig::workerNum();
+    const uint64_t warmup_iter = static_cast<uint64_t>(plan.warmup_iter) * workers;
+    const uint64_t total_iter = (static_cast<uint64_t>(plan.warmup_iter) + plan.num_iter) * workers;
 
     // Periodically check if all peers are still alive via etcd lease keys.
     // Fires at most once every liveness_check_interval to avoid
@@ -2335,17 +2887,25 @@ xferBenchNixlWorker::poll(size_t block_size) {
         }
     };
 
+    const bool device_get =
+        xferBenchConfig::use_device_api && xferBenchConfig::op_type == XFERBENCH_OP_READ;
+    if (device_get && !xferBenchConfig::device_api_mixed) {
+        // Device GET is one-sided: meet the initiator's warmup and transfer barriers.
+        synchronize();
+        synchronize();
+        return;
+    }
+
+    // Device GET does not signal the counter; mixed runs wait for the host READ notifications.
     const bool use_device_completion_counter =
-        xferBenchConfig::use_device_api && completion_counter_iov.has_value();
+        xferBenchConfig::use_device_api && !device_get && completion_counter_iov.has_value();
     if (use_device_completion_counter) {
         const xferBenchIOV &counter_iov = completion_counter_iov.value();
-        if (!waitForDeviceCompletionCounter(
-                counter_iov, static_cast<uint64_t>(skip), "warmup", checkLiveness)) {
+        if (!waitForDeviceCompletionCounter(counter_iov, warmup_iter, "warmup", checkLiveness)) {
             return;
         }
         synchronize();
-        if (!waitForDeviceCompletionCounter(
-                counter_iov, static_cast<uint64_t>(total_iter), "transfer", checkLiveness)) {
+        if (!waitForDeviceCompletionCounter(counter_iov, total_iter, "transfer", checkLiveness)) {
             return;
         }
         synchronize();
@@ -2357,15 +2917,14 @@ xferBenchNixlWorker::poll(size_t block_size) {
     do {
         status = agent->getNotifs(notifs);
         checkLiveness();
-    } while (!signaled() && status == NIXL_SUCCESS && skip != int(notifs["initiator"].size()));
+    } while (!signaled() && status == NIXL_SUCCESS && warmup_iter != notifs["initiator"].size());
     synchronize();
 
     /* Polling for actual iterations*/
     do {
         status = agent->getNotifs(notifs);
         checkLiveness();
-    } while (!signaled() && status == NIXL_SUCCESS &&
-             total_iter != int(notifs["initiator"].size()));
+    } while (!signaled() && status == NIXL_SUCCESS && total_iter != notifs["initiator"].size());
     synchronize();
 }
 
@@ -2394,7 +2953,7 @@ xferBenchNixlWorker::synchronizeStart() {
 
 nixlMemViewH
 xferBenchNixlWorker::prepareGPULocalView(
-    const std::vector<std::vector<xferBenchIOV>> &local_iov_lists) {
+    std::span<const std::vector<xferBenchIOV>> local_iov_lists) {
     nixl_xfer_dlist_t local_list(VRAM_SEG);
     for (const auto &local_iov_list : local_iov_lists) {
         for (const auto &iov : local_iov_list) {
@@ -2409,7 +2968,7 @@ xferBenchNixlWorker::prepareGPULocalView(
 
 nixlMemViewH
 xferBenchNixlWorker::prepareGPURemoteView(
-    const std::vector<std::vector<xferBenchIOV>> &remote_iov_lists) {
+    std::span<const std::vector<xferBenchIOV>> remote_iov_lists) {
     if (remote_agent_name.empty()) {
         std::cerr << "NIXL Device API: remote_agent_name is empty; "
                   << "exchangeMetadata must be called before prepareGPURemoteView" << std::endl;
