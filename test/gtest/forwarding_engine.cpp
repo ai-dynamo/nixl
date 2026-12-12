@@ -113,13 +113,15 @@ TEST_F(ForwardingEngineTest, ForwardsCapabilities) {
 
 TEST_F(ForwardingEngineTest, PreservesCapabilityFlagsThroughBasePointer) {
     const auto capabilities = nixl_backend_capability_t::REMOTE |
-        nixl_backend_capability_t::TRACE_CONTEXT | nixl_backend_capability_t::XFER_CANCEL;
+        nixl_backend_capability_t::TRACE_CONTEXT | nixl_backend_capability_t::XFER_CANCEL |
+        nixl_backend_capability_t::TRANSFORM;
     engine_ptr_t engine(new Mock(&params, capabilities), engineDeleter::forOwnedEngine());
     forwardingEngine wrapper(&params, std::move(engine));
     const nixlBackendEngine &base = wrapper;
     EXPECT_TRUE(base.supportsCapability(nixl_backend_capability_t::REMOTE));
     EXPECT_TRUE(base.supportsCapability(nixl_backend_capability_t::TRACE_CONTEXT));
     EXPECT_TRUE(base.supportsCapability(nixl_backend_capability_t::XFER_CANCEL));
+    EXPECT_TRUE(base.supportsCapability(nixl_backend_capability_t::TRANSFORM));
     EXPECT_FALSE(base.supportsCapability(nixl_backend_capability_t::LOCAL));
     EXPECT_FALSE(base.supportsCapability(nixl_backend_capability_t::NOTIF));
 }
