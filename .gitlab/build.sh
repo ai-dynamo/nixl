@@ -206,6 +206,8 @@ else
     # for the WQS SharedClient SDK that lets the WQS plugin be built and tested without a WQS
     # cluster. Pinned for reproducibility; the legacy KVCache mock is not needed.
     WQS_MOCK_REF="9c7b464a8e2c0ba9f333846cb57b578cad9294b8"
+    # Skipped when a real SDK is supplied via WQS_INC_PATH/WQS_LIB_PATH, which then takes priority.
+    if [ -z "${WQS_INC_PATH}${WQS_LIB_PATH}" ]; then
     ( \
       cd "${BUILD_TMP}" && \
       wget -q --tries=3 "https://github.com/expontech/wqs_mock/archive/${WQS_MOCK_REF}.tar.gz" \
@@ -225,6 +227,7 @@ else
       cd "${BUILD_TMP}" && \
       rm -rf "wqs_mock-${WQS_MOCK_REF}" "wqs_mock-${WQS_MOCK_REF}.tar.gz" \
     )
+    fi
 
     # Install python dependencies and upgrade to latest version
     $SUDO pip3 --no-cache-dir install --break-system-packages \
@@ -579,10 +582,14 @@ else
         printf "[binaries]\npython = '%s'\n" "${NIXL_PYTHON}" > "${NIXL_PYTHON_NATIVE_FILE}"
         NIXL_PYTHON_ARGS=(--native-file "${NIXL_PYTHON_NATIVE_FILE}" -Dpython.install_env=venv)
     fi
-    # Point meson at the wqs_mock in INSTALL_DIR. Every image that runs this script got the mock
-    # from the dependency build above, so the flags are always passed: a broken mock install then
-    # fails the build instead of silently skipping the plugin.
-    WQS_BUILD_ARGS="-Dwqs_inc_path=${INSTALL_DIR}/include -Dwqs_lib_path=${INSTALL_DIR}/lib"
+    # WQS SDK: a real one given by WQS_INC_PATH/WQS_LIB_PATH takes priority; otherwise the wqs_mock
+    # built above into INSTALL_DIR. Flags are always passed, so a broken mock install fails the
+    # build instead of silently skipping the plugin.
+    if [ -n "${WQS_INC_PATH}${WQS_LIB_PATH}" ]; then
+        WQS_BUILD_ARGS="-Dwqs_inc_path=${WQS_INC_PATH} -Dwqs_lib_path=${WQS_LIB_PATH}"
+    else
+        WQS_BUILD_ARGS="-Dwqs_inc_path=${INSTALL_DIR}/include -Dwqs_lib_path=${INSTALL_DIR}/lib"
+    fi
     # shellcheck disable=SC2086
     meson setup "${NIXL_PYTHON_ARGS[@]}" ${NIXL_BUILD_DIR} --prefix=${INSTALL_DIR} -Ducx_path=${UCX_INSTALL_DIR} -Dbuild_docs=true -Drust=false ${EXTRA_BUILD_ARGS} ${WQS_BUILD_ARGS} -Dlibfabric_path="${LIBFABRIC_INSTALL_DIR}" --buildtype=debug
     ninja -j"$NPROC" -C ${NIXL_BUILD_DIR} && ninja -j"$NPROC" -C ${NIXL_BUILD_DIR} install
@@ -609,4 +616,19 @@ else
         fi
     fi
     ninja -j"$NPROC" -C ${NIXLBENCH_BUILD_DIR} && ninja -j"$NPROC" -C ${NIXLBENCH_BUILD_DIR} install
+
+    # nixlbench's meson.build skips tests/ in release builds. Build the WQS mock integration test
+    # (tests/wqs_integration_test.cpp) from a separate debug build dir and install only its binary,
+    # so the release nixlbench installed above is the one the test drives.
+    if [ -f tests/wqs_integration_test.cpp ]; then
+        meson setup ${NIXLBENCH_BUILD_DIR}_tests -Dnixl_path=${INSTALL_DIR} -Dprefix=${INSTALL_DIR} --buildtype=debug
+        # The target exists only when GoogleTest was found; a compile error still fails the build.
+        nixlbench_targets=$(meson introspect --targets ${NIXLBENCH_BUILD_DIR}_tests)
+        if grep -Eq '"name": ?"nixlbench_tests"' <<< "${nixlbench_targets}"; then
+            ninja -j"$NPROC" -C ${NIXLBENCH_BUILD_DIR}_tests tests/nixlbench_tests
+            cp ${NIXLBENCH_BUILD_DIR}_tests/tests/nixlbench_tests ${INSTALL_DIR}/bin/
+        else
+            echo "nixlbench_tests target not defined (GoogleTest missing?); skipping WQS integration test build"
+        fi
+    fi
 fi
