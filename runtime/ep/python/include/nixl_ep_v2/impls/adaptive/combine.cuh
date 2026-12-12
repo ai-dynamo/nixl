@@ -35,9 +35,8 @@ __global__ void __launch_bounds__(kNumThreads, 1)
 adaptive_combine_impl(nv_bfloat16* x,
                       int* src_metadata,
                       int* psum_num_recv_tokens_per_scaleup_rank,
-                      int* token_metadata_at_forward,
                       int* channel_linked_list,
-                      void* buffer, void* send_buffer,
+                      layout::CombineRecvBuffers buffer, void* send_buffer,
                       const topology::EPTopology* topology_ptr,
                       int num_reduced_tokens,
                       const int num_combined_tokens,
@@ -99,9 +98,9 @@ adaptive_combine_impl(nv_bfloat16* x,
         token_layout, kNumWarps, 1, smem).get_rank_buffer(warp_idx).get_token_buffer(0);
 
     // All the buffer layouts
-    auto scaleup_buffer = layout::BufferLayout<false>(
-        token_layout, num_tokens_in_scaleup_layout, num_scaleout_ranks * num_max_tokens_per_rank,
-        buffer);
+    const bool is_direct = kDirectOnly or topo.mode == topology::kModeDirect;
+    auto scaleup_buffer = buffer.scaleup(token_layout, num_tokens_in_scaleup_layout,
+                                        num_scaleout_ranks, num_max_tokens_per_rank, is_direct);
     auto scaleout_recv_buffer = layout::BufferLayout<false>(
         token_layout, num_tokens_in_scaleout_layout, num_max_tokens_per_rank,
         scaleup_buffer.get_buffer_end_ptr());
@@ -123,13 +122,13 @@ adaptive_combine_impl(nv_bfloat16* x,
     // Transport handle. Each warp is a channel, spread over the fixed launch grid and the context's channel count (`comm::get_channel_idx`)
     const auto transport = nixl::NIXLTransport(ctx, comm::get_channel_idx<kNumLaunchSMs, kNumChannelsPerSM>(sm_idx, channel_in_sm_idx, ctx.num_channels));
 
-    // Global parallel barriers for scale-out subteam and scale-up subteam
-    // The hybrid entry synchronizes all blocks before the peer barrier; direct mode skips that initial synchronization.
-    const bool is_direct = kDirectOnly or topo.mode == topology::kModeDirect;
     const bool use_incremental_combine = not kDirectOnly and combine_policy::use_incremental(topo, num_combined_tokens);
+    const bool separate_buffer = scaleup_buffer.base == buffer.separate;
     if (is_direct) {
-        comm::gpu_barrier_rt<kNumThreads, kNumTimeoutCycles, comm::kCombineTag0, kNumMaxScaleupRanks, false, false, true>(
-            ctx, workspace_layout, topo, sm_idx, thread_idx, not kDirectOnly);
+        comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(
+            transport, workspace_layout, topo, sm_idx, thread_idx, [&](int peer) {
+                return not comm::skip_combine_ready(workspace_layout, peer, separate_buffer);
+            });
     } else {
         // Reset both completion protocols before the entry barrier lets remote producers send.
         if (warp_idx >= kNumScaleupWarps and topo.is_scaleout_active(lane_idx)) {
@@ -186,11 +185,36 @@ adaptive_combine_impl(nv_bfloat16* x,
         const auto rotated_warp_idx = (warp_idx + scaleup_rank_idx) % kNumWarps;
         const auto global_warp_idx = rotated_warp_idx * kNumLaunchSMs + sm_idx;
 
-        // Do TMA writes into the remote buffers: static partition over the active warps
-        const int num_tokens_per_warp = math::ceil_div(num_reduced_tokens, kNumLaunchSMs * kNumWarps);
-        const int token_start_idx = num_tokens_per_warp * global_warp_idx;
-        const int token_end_idx = min(token_start_idx + num_tokens_per_warp, num_reduced_tokens);
-        for (int i = token_start_idx; i < token_end_idx; ++ i) {
+        comm::AcquiredReadyMask<kNumMaxScaleupRanks> acquired_ready;
+        const auto acquire_ready = [&](int pos) {
+            comm::peer_ready_acquire_rt<kNumTimeoutCycles, comm::kDirectCombineTag, kNumMaxScaleupRanks>(
+                acquired_ready, workspace_layout, topo, pos, separate_buffer);
+        };
+
+        // Static scheduling keeps one contiguous share per warp. Dynamic scheduling uses 1--8-row chunks;
+        // the first wave is static and later chunks are claimed while the preceding stores drain.
+        constexpr int kNumMaxChunkRows = 8, kNumChunkWaves = 4;
+        constexpr int num_total_warps = kNumLaunchSMs * kNumWarps;
+        const int num_tokens_per_warp = math::ceil_div(num_reduced_tokens, num_total_warps);
+        const int dyn_chunk_rows = max(1, min(kNumMaxChunkRows, num_reduced_tokens / (kNumChunkWaves * num_total_warps)));
+        const int dyn_num_chunks = math::ceil_div(num_reduced_tokens, dyn_chunk_rows);
+        const bool take_chunks = dyn_num_chunks > num_total_warps;
+        const int chunk_rows = take_chunks ? dyn_chunk_rows : num_tokens_per_warp;
+        const int num_chunks = chunk_rows > 0 ? math::ceil_div(num_reduced_tokens, chunk_rows) : 0;
+        // Interleave equal row regions and rotate by position to spread writes. Under uneven routing these
+        // regions need not match source-rank boundaries; skipping the padded end still visits every chunk once.
+        const int num_regions = take_chunks ? num_scaleup_ranks : 1;
+        const int chunks_per_region = math::ceil_div(num_chunks, num_regions);
+        const int num_sequence = num_regions * chunks_per_region;
+        const auto next_chunk = [&]() {
+            if (not take_chunks)
+                return num_sequence;
+            int next = 0;
+            if (lane_idx == 0)
+                next = num_total_warps + static_cast<int>(atomicAdd(workspace_layout.get_take_counter_ptr(1), 1u));
+            return __shfl_sync(0xffffffff, next, 0);
+        };
+        const auto process_token = [&](const int i) {
             // Source token: rank from the global index, master top-k lane from the slot-relative field
             const int src_global_token_idx = __ldg(src_metadata + i * kMetadataStride);
             const int src_token_idx = src_global_token_idx % num_max_tokens_per_rank;
@@ -211,6 +235,9 @@ adaptive_combine_impl(nv_bfloat16* x,
                     stored_topk_slot_idx = __ldg(src_metadata + i * kMetadataStride + (2 + lane_idx));
                 __syncwarp();
             }
+
+            // Every lane acquires before any arm can issue the row's remote TMA stores.
+            acquire_ready(position_of(src_rank_idx));
 
             // 3 cases:
             //  - no expand + no reduce, or expand + no reduce
@@ -267,13 +294,33 @@ adaptive_combine_impl(nv_bfloat16* x,
                 }
             }
             __syncwarp();
+        };
+
+        for (int chunk = global_warp_idx; chunk < num_sequence; chunk = next_chunk()) {
+            const int mapped_chunk = take_chunks ?
+                ((chunk % num_regions + scaleup_rank_idx) % num_regions) * chunks_per_region + chunk / num_regions : chunk;
+            if (mapped_chunk >= num_chunks)
+                continue;
+            const int token_start_idx = mapped_chunk * chunk_rows;
+            const int token_end_idx = min(token_start_idx + chunk_rows, num_reduced_tokens);
+            for (int i = token_start_idx; i < token_end_idx; ++ i)
+                process_token(i);
         }
 
         EP_PROFILE_STAMP(ctx.local_base, CombineScaleupSubmitted);
 
-        // Final barrier to ensure data arrival (the hybrid roles use NVLink tails and scale-out completion counters)
-        comm::gpu_barrier_rt<kNumThreads, kNumTimeoutCycles, comm::kCombineTag1, kNumMaxScaleupRanks, true, true, false>(
-            ctx, workspace_layout, topo, sm_idx, thread_idx, not kDirectOnly);
+        // Every row store completes before the grid arrival; only the last block exchanges ARRIVED.
+        constexpr int kEndBarrierIndex = 1;
+        const bool is_last = comm::direct_grid_arrive<kNumThreads, kEndBarrierIndex>(
+            workspace_layout.get_direct_grid_counter_ptr(), kNumLaunchSMs);
+        if (is_last and warp_idx == 0) {
+            // Every data warp has finished claiming; reset before publishing ARRIVED.
+            if (lane_idx == 0)
+                *workspace_layout.get_take_counter_ptr(1) = 0u;
+            comm::peer_arrived_exchange_rt<kNumTimeoutCycles, comm::kDirectCombineTag, kNumMaxScaleupRanks>(
+                transport, workspace_layout, topo, lane_idx, separate_buffer);
+            cudaTriggerProgrammaticLaunchCompletion();
+        }
         EP_PROFILE_STAMP(ctx.local_base, CombineMainEnd);
         return;
     }
@@ -505,7 +552,8 @@ adaptive_combine_impl(nv_bfloat16* x,
 
         // Shape of `token_metadata_at_forward`: `[num_channels, num_scaleout_ranks * num_max_tokens_per_channel + 1, kNumForwardMetadataDims]`
         constexpr int kNumForwardMetadataDims = 2 + kNumTopk * 2;
-        token_metadata_at_forward += channel_idx * (num_tokens_in_linked_list * kNumForwardMetadataDims);
+        const int* token_metadata_at_forward = buffer.token_metadata_at_forward +
+            channel_idx * (num_tokens_in_linked_list * kNumForwardMetadataDims);
         const auto incremental_combine_domains = static_cast<uint32_t>(__ldg(token_metadata_at_forward +
             (num_tokens_in_linked_list - 1) * kNumForwardMetadataDims + 1));
 
