@@ -317,5 +317,14 @@ class nixlBackendEngine {
             NIXL_DEBUG << "backend '" << backendType
                        << "' does not support canceling transfer requests";
         }
+
+        // Called once during agent destruction, before deregisterMem(), unloadMD(),
+        // and disconnect(). These operations must remain valid until engine destruction.
+        // A backend can defer resource release until its workers have stopped. This
+        // is not a transfer cancellation or completion API and must not throw.
+        // Keep this optional entry last and call it only with PREPARE_SHUTDOWN,
+        // so plugins built without it retain their existing vtable contract.
+        virtual void
+        prepareShutdown() noexcept {}
 };
 #endif

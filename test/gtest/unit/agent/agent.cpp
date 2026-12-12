@@ -1806,6 +1806,30 @@ namespace agent {
                       nixl_backend_capability_t::NOTIF | nixl_backend_capability_t::TRACE_CONTEXT);
     }
 
+    TEST_F(singleAgentSessionFixture, PrepareShutdownPrecedesMemoryCleanup) {
+        auto &engine = agent_helper_->getGMockEngine();
+        ON_CALL(engine, capabilities())
+            .WillByDefault(testing::Return(nixl_backend_capability_t::NOTIF |
+                                           nixl_backend_capability_t::PREPARE_SHUTDOWN));
+        selfXferSetup setup;
+        agent_helper_->setupSelfXfer(setup);
+        testing::InSequence order;
+        EXPECT_CALL(engine, prepareShutdown()).Times(1);
+        EXPECT_CALL(engine, deregisterMem(testing::_)).Times(1);
+        agent_helper_.reset();
+    }
+
+    TEST_F(singleAgentSessionFixture, PrepareShutdownRequiresCapability) {
+        auto &engine = agent_helper_->getGMockEngine();
+        ON_CALL(engine, capabilities())
+            .WillByDefault(testing::Return(nixl_backend_capability_t::NOTIF));
+        selfXferSetup setup;
+        agent_helper_->setupSelfXfer(setup);
+        EXPECT_CALL(engine, prepareShutdown()).Times(0);
+        EXPECT_CALL(engine, deregisterMem(testing::_)).Times(1);
+        agent_helper_.reset();
+    }
+
     TEST_F(singleAgentSessionFixture, BackendCapabilitiesFollowSupportOverrides) {
         auto &engine = agent_helper_->getGMockEngine();
         // The overrides win over flags passed to the base engine: REMOTE is dropped, and
@@ -1834,6 +1858,8 @@ namespace agent {
         EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::NOTIF), "NOTIF");
         EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::TRACE_CONTEXT), "TRACE_CONTEXT");
         EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::XFER_CANCEL), "XFER_CANCEL");
+        EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::PREPARE_SHUTDOWN),
+                  "PREPARE_SHUTDOWN");
         EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::REMOTE |
                                        nixl_backend_capability_t::LOCAL),
                   "UNKNOWN");

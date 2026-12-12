@@ -289,4 +289,19 @@ If a backend is provided by the user, the agent will call **genNotif** from the 
 
 ### Destructor:
 
-When an agent is getting destroyed at the end of the application, it will deregister all the remaining memories that were not deregistered by the application (bad practice, but agent takes care of it). Then for each of the backends it will call their **destructor** from the SB API, and finally do the rest of internal clean up.
+Agent destruction stops metadata activity, then calls **prepareShutdown()** on backends
+that advertise `PREPARE_SHUTDOWN`. This optional, non-throwing hook runs before local and
+remote metadata cleanup. The backend must still accept **deregisterMem()**, **unloadMD()**,
+and **disconnect()** afterward; it can defer resource release until its destructor.
+Backends without this capability keep their existing cleanup sequence.
+
+The agent deregisters remaining local memory and releases its remote-metadata references before destroying
+the backend engines. During this cleanup, UCX retains local registrations until its progress
+threads have stopped and its workers have been destroyed, since outstanding completion
+callbacks may still reference those registrations. Explicit deregistration during normal
+operation remains immediate.
+
+Applications should complete and release requests before destroying an agent. During
+exceptional teardown, keep their buffers alive through agent destruction and do not use
+the agent's request handles afterward. This ordering safeguard does not make request
+release cancel a transfer or change the device proxy's shutdown protocol.

@@ -74,6 +74,7 @@ class nixlUcxPrivateMetadata : public nixlBackendMD {
     private:
         nixlUcxMem mem;
         nixl_blob_t rkeyStr;
+        nixlUcxPrivateMetadata *nextDeferred_ = nullptr;
 
     public:
         nixlUcxPrivateMetadata() : nixlBackendMD(true) {
@@ -114,6 +115,9 @@ public:
     create(const nixlBackendInitParams &init_params);
 
     ~nixlUcxEngine();
+
+    void
+    prepareShutdown() noexcept override;
 
     nixl_mem_list_t
     getSupportedMems() const override;
@@ -323,6 +327,8 @@ private:
     mutable std::atomic<size_t> sharedWorkerIndex_;
     const bool sglEnabled_;
     nixlBackendTraceSink *const traceSink_;
+    bool shuttingDown_ = false;
+    nixlUcxPrivateMetadata *deferredMem_ = nullptr;
 
     // Map of agent name to saved nixlUcxConnection info
     std::unordered_map<std::string, ucx_connection_ptr_t> remoteConnMap;

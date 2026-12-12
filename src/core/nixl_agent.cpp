@@ -425,6 +425,11 @@ nixlAgentData::~nixlAgentData() {
     // Runs before any member is destroyed, so no metadata backend thread can
     // still be in the caches below.
     md_.stop();
+    for (const auto &[type, engine] : backendEngines_) {
+        if (engine->supportsCapability(nixl_backend_capability_t::PREPARE_SHUTDOWN)) {
+            engine->prepareShutdown();
+        }
+    }
 }
 
 /*** nixlAgent implementation ***/

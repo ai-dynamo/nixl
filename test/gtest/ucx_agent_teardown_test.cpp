@@ -1,0 +1,252 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Muyu Yang. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "common.h"
+#include "nixl.h"
+
+#include <gtest/gtest.h>
+#include <ucp/api/ucp.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <dlfcn.h>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <tuple>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+// Observe real UCX calls in this executable only. TCP does not necessarily fault
+// on an early unmap, unlike an RDMA completion that still references the memh.
+std::atomic<void *> observed_address{nullptr};
+std::atomic<size_t> destroyed_workers{0};
+std::atomic<size_t> workers_at_unmap{0};
+std::atomic<size_t> observed_unmaps{0};
+std::atomic<size_t> posted_reads{0};
+std::atomic<bool> posted_sgl{false};
+} // namespace
+
+extern "C" ucs_status_ptr_t
+ucp_get_nbx(ucp_ep_h ep,
+            void *buffer,
+            size_t count,
+            uint64_t remote_addr,
+            ucp_rkey_h rkey,
+            const ucp_request_param_t *param) {
+    static const auto real_get =
+        reinterpret_cast<decltype(&ucp_get_nbx)>(dlsym(RTLD_NEXT, "ucp_get_nbx"));
+    if (real_get == nullptr) {
+        std::abort();
+    }
+    const auto result = real_get(ep, buffer, count, remote_addr, rkey, param);
+    if (!UCS_PTR_IS_ERR(result)) {
+#ifdef HAVE_UCX_SGL_API
+        if ((param->op_attr_mask & UCP_OP_ATTR_FIELD_DATATYPE) != 0 &&
+            param->datatype == ucp_dt_make_sgl()) {
+            posted_sgl = true;
+        }
+#endif
+        ++posted_reads;
+    }
+    return result;
+}
+
+extern "C" void
+ucp_worker_destroy(ucp_worker_h worker) {
+    static const auto real_destroy =
+        reinterpret_cast<decltype(&ucp_worker_destroy)>(dlsym(RTLD_NEXT, "ucp_worker_destroy"));
+    if (real_destroy == nullptr) {
+        std::abort();
+    }
+    real_destroy(worker);
+    ++destroyed_workers;
+}
+
+extern "C" ucs_status_t
+ucp_mem_unmap(ucp_context_h context, ucp_mem_h memh) {
+    static const auto real_unmap =
+        reinterpret_cast<decltype(&ucp_mem_unmap)>(dlsym(RTLD_NEXT, "ucp_mem_unmap"));
+    if (real_unmap == nullptr) {
+        std::abort();
+    }
+    if (observed_address.load() != nullptr) {
+        ucp_mem_attr_t attr{};
+        attr.field_mask = UCP_MEM_ATTR_FIELD_ADDRESS;
+        if (ucp_mem_query(memh, &attr) == UCS_OK && attr.address == observed_address.load()) {
+            workers_at_unmap = destroyed_workers.load();
+            ++observed_unmaps;
+        }
+    }
+    return real_unmap(context, memh);
+}
+
+namespace {
+// 0: application progress, 1: shared progress thread, 2: two dedicated threads.
+using teardown_params = std::tuple<int, const char *, bool>;
+
+class UcxAgentTeardown : public testing::TestWithParam<teardown_params> {
+protected:
+    void
+    exercise(bool pending) {
+        gtest::ScopedEnv env;
+        env.addVar("UCX_TLS", "tcp,cuda_copy");
+        env.addVar("NIXL_UCX_TLS", "tcp,cuda_copy");
+        env.addVar("NIXL_UCX_NET_DEVICES", "all");
+        env.addVar("UCX_MAX_RMA_RAILS", "2");
+        env.addVar("NIXL_UCX_MAX_RMA_RAILS", "2");
+        env.addVar("NIXL_PLUGIN_DIR", std::string(BUILD_DIR) + "/src/plugins/ucx");
+        env.addVar("NIXL_PLUGIN_UCX_DEEPBIND", "0");
+        env.addVar("NIXL_PLUGIN_UCX_SGL_ENABLE", std::get<2>(GetParam()) ? "1" : "0");
+        env.addVar("NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE", std::get<1>(GetParam()));
+        const gtest::LogIgnoreGuard efa_warning(
+            "Amazon EFA\\(s\\) were detected, but the UCX backend was configured");
+
+        constexpr size_t chunk_size = 1024 * 1024;
+        constexpr size_t chunks = 16;
+        const std::vector<char> source(chunks * chunk_size, 'x');
+        std::vector<char> destination(source.size(), 0);
+        nixlAgentConfig cfg;
+        cfg.useProgThread = false;
+        cfg.syncMode = nixl_thread_sync_t::NIXL_THREAD_SYNC_RW;
+        nixlAgent target("teardown_target", cfg);
+        cfg.useProgThread = std::get<0>(GetParam()) == 1;
+        auto initiator = std::make_unique<nixlAgent>("teardown_initiator", cfg);
+        nixlBackendH *backend = nullptr;
+        const size_t threads = std::get<0>(GetParam()) == 2 ? 2 : 0;
+        const nixl_b_params_t params{{"num_threads", std::to_string(threads)},
+                                     {"split_batch_size", "0"},
+                                     {"ucx_error_handling_mode", std::get<1>(GetParam())}};
+        ASSERT_EQ(target.createBackend("UCX", {}, backend), NIXL_SUCCESS);
+        ASSERT_EQ(initiator->createBackend("UCX", params, backend), NIXL_SUCCESS);
+
+        const auto src = reinterpret_cast<uintptr_t>(source.data());
+        const auto dst = reinterpret_cast<uintptr_t>(destination.data());
+        nixl_reg_dlist_t source_regs(DRAM_SEG), destination_regs(DRAM_SEG);
+        source_regs.addDesc(nixlBlobDesc(src, source.size(), 0));
+        destination_regs.addDesc(nixlBlobDesc(dst, destination.size(), 0));
+        ASSERT_EQ(target.registerMem(source_regs), NIXL_SUCCESS);
+        ASSERT_EQ(initiator->registerMem(destination_regs), NIXL_SUCCESS);
+        std::string metadata, target_name;
+        ASSERT_EQ(target.getLocalMD(metadata), NIXL_SUCCESS);
+        ASSERT_EQ(initiator->loadRemoteMD(metadata, target_name), NIXL_SUCCESS);
+
+        nixl_xfer_dlist_t local(DRAM_SEG), remote(DRAM_SEG);
+        for (size_t i = 0; i < chunks; ++i) {
+            local.addDesc(nixlBasicDesc(dst + i * chunk_size, chunk_size, 0));
+            remote.addDesc(nixlBasicDesc(src + i * chunk_size, chunk_size, 0));
+        }
+        nixlXferReqH *request = nullptr;
+        ASSERT_EQ(initiator->createXferReq(NIXL_READ, local, remote, target_name, request),
+                  NIXL_SUCCESS);
+        auto status = initiator->postXferReq(request);
+        nixl_notifs_t notifs;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (status == NIXL_IN_PROG && std::chrono::steady_clock::now() < deadline) {
+            ASSERT_EQ(target.getNotifs(notifs), NIXL_SUCCESS);
+            status = initiator->getXferStatus(request);
+        }
+        ASSERT_EQ(status, NIXL_SUCCESS);
+        ASSERT_EQ(destination, source);
+        ASSERT_EQ(initiator->releaseXferReq(request), NIXL_SUCCESS);
+
+        if (pending) {
+            // The connection is established. Withhold target progress so the next
+            // READ cannot finish, including on dedicated initiator workers.
+            ASSERT_EQ(initiator->createXferReq(NIXL_READ, local, remote, target_name, request),
+                      NIXL_SUCCESS);
+            posted_reads = 0;
+            posted_sgl = false;
+            ASSERT_EQ(initiator->postXferReq(request), NIXL_IN_PROG);
+            const auto post_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (posted_reads.load() == 0 && std::chrono::steady_clock::now() < post_deadline) {
+                ASSERT_EQ(initiator->getXferStatus(request), NIXL_IN_PROG);
+                std::this_thread::yield();
+            }
+            ASSERT_GT(posted_reads.load(), 0) << "READ never reached UCX";
+            EXPECT_EQ(posted_sgl.load(), std::get<2>(GetParam()));
+            ASSERT_EQ(initiator->getXferStatus(request), NIXL_IN_PROG);
+            ASSERT_EQ(initiator->releaseXferReq(request), NIXL_ERR_REPOST_ACTIVE);
+        }
+
+        observed_address = destination.data();
+        destroyed_workers = 0;
+        workers_at_unmap = 0;
+        observed_unmaps = 0;
+        if (!pending) {
+            // Explicit deregistration after completion must remain immediate.
+            ASSERT_EQ(initiator->deregisterMem(destination_regs), NIXL_SUCCESS);
+            EXPECT_EQ(observed_unmaps.load(), 1);
+            EXPECT_EQ(workers_at_unmap.load(), 0);
+        }
+        if (pending) {
+            const gtest::LogIgnoreGuard dropping_requests(".*dropping [0-9]+ requests on exit");
+            const gtest::LogIgnoreGuard releasing_requests(
+                "request handle 0x[0-9a-f]+ released with [0-9]+ requests in progress");
+            initiator.reset();
+        } else {
+            initiator.reset();
+        }
+        EXPECT_EQ(observed_unmaps.load(), 1);
+        EXPECT_EQ(destroyed_workers.load(), threads + 1);
+        if (pending) {
+            EXPECT_EQ(workers_at_unmap.load(), threads + 1)
+                << "registered memory was unmapped before worker teardown completed";
+        }
+        observed_address = nullptr;
+        // An unreleased request is invalid after its Agent dies. The child process
+        // exits below without touching that handle or progressing its former peer.
+    }
+};
+
+TEST_P(UcxAgentTeardown, PendingReadKeepsMemoryRegisteredThroughWorkerDestruction) {
+    ASSERT_EXIT(
+        {
+            alarm(45);
+            exercise(true);
+            EXPECT_EQ(gtest::LogProblemCounter::getProblemCount(), 0u);
+            const auto *result = testing::UnitTest::GetInstance()->current_test_info()->result();
+            for (int i = 0; i < result->total_part_count(); ++i) {
+                if (result->GetTestPartResult(i).failed()) {
+                    std::cerr << result->GetTestPartResult(i).summary() << std::endl;
+                }
+            }
+            std::_Exit(testing::Test::HasFailure() ? 1 : 0);
+        },
+        testing::ExitedWithCode(0),
+        "");
+}
+
+TEST_P(UcxAgentTeardown, CompletedReadCanDeregisterBeforeWorkerDestruction) {
+    exercise(false);
+}
+
+INSTANTIATE_TEST_SUITE_P(WorkerModes,
+                         UcxAgentTeardown,
+                         testing::Combine(testing::Values(0, 1, 2),
+                                          testing::Values("none", "peer"),
+#ifdef HAVE_UCX_SGL_API
+                                          testing::Values(false, true)
+#else
+                                          testing::Values(false)
+#endif
+                                              ));
+} // namespace
