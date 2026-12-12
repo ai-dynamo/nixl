@@ -299,7 +299,8 @@ private:
                                           nixl_backend_capability_t::LOCAL,
                                           nixl_backend_capability_t::NOTIF,
                                           nixl_backend_capability_t::TRACE_CONTEXT,
-                                          nixl_backend_capability_t::XFER_CANCEL}) {
+                                          nixl_backend_capability_t::XFER_CANCEL,
+                                          nixl_backend_capability_t::TRANSFORM}) {
                 if (engine->supportsCapability(capability)) {
                     capabilities = capabilities | capability;
                 }
