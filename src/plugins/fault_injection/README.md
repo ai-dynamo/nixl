@@ -49,9 +49,9 @@ generated `pluginlist` over `NIXL_PLUGIN_DIR`. Statically built-in backends also
 bypass dynamic discovery. Keep the framework's backend selection as `UCX`.
 
 Core caches loaded plugins. Start a fresh process after changing fault rules,
-`real_plugin_path` (including aliases), or `NIXL_UCX_DEEPBIND`. Creating another
-agent does not reload configuration or reset injection counters. In-process proxy
-unload/reinitialization is unsupported for harness runs.
+`real_plugin_path` (including aliases), or `NIXL_PLUGIN_UCX_DEEPBIND`. Creating
+another agent does not reload configuration or reset injection counters.
+In-process proxy unload/reinitialization is unsupported for harness runs.
 
 Use one proxied backend per process. The loaded proxy has one backend identity
 and configuration. Multiple symlinks to that library do not provide independent
@@ -115,7 +115,7 @@ omits. One immutable name/version pair keeps returned pointers stable across
 finalization and reinitialization while the proxy library remains loaded.
 Reinitialization with a different name or version fails; start a new process to
 change backend identity. When `real_plugin_path` names `libplugin_UCX.so`, the
-proxy applies core's `NIXL_UCX_DEEPBIND` policy to it. See
+proxy applies core's `NIXL_PLUGIN_UCX_DEEPBIND` policy to it. See
 [loader limitations](plugin_loader.md).
 
 The proxy mutex serializes its initialization and finalization callbacks, but

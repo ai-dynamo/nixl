@@ -31,7 +31,7 @@ class pluginLoader {
 
 public:
     // Throws for relative paths, loading errors, or an invalid plugin interface.
-    // deepbind adds RTLD_DEEPBIND, as core does for UCX when NIXL_UCX_DEEPBIND is set.
+    // deepbind adds RTLD_DEEPBIND, as core does when NIXL_PLUGIN_UCX_DEEPBIND is true.
     explicit pluginLoader(const std::filesystem::path &path, bool deepbind = false);
 
     pluginLoader(const pluginLoader &) = delete;
