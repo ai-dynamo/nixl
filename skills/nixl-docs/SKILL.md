@@ -131,6 +131,12 @@ File, block, object, and key-value storage backends.
 - [POSIX Plugin](../../src/plugins/posix/README.md): POSIX file backend using Linux AIO, libaio, io_uring, liburing, and FILE_SEG.
 - [Redis Plugin](../../src/plugins/redis/README.md): Redis key-value backend using hiredis, libevent, connection pooling, asynchronous reads and writes, and queryMem.
 
+## Backend fault injection
+
+- [Resiliency Backend Proxy](../../src/plugins/fault_injection/README.md): Build, deploy, and test the fault injection proxy with a dynamically loaded backend.
+- [Fault Configuration](../../src/plugins/fault_injection/fault_config.md): Configure TOML rules that inject a status on a selected backend call.
+- [Genuine Backend Plugin Loader](../../src/plugins/fault_injection/plugin_loader.md): Load a backend by path and manage plugin and engine lifetimes.
+
 ## Telemetry exporter plugins
 Custom exporter development plus DOCA and Prometheus telemetry plugins.
 - [Custom Telemetry Plugin Development Guide](../../src/plugins/telemetry/README.md): Custom telemetry exporter interface, built-in events, metric filtering, CSV example, and Meson build.
