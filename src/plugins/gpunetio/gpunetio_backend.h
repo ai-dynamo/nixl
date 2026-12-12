@@ -171,6 +171,13 @@ private:
     std::vector<struct nixlDocaRdmaQp> rdma_qp_v;
     int nstreams;
     uint32_t dataQpCount_ = 1;
+    uint32_t progressOwnerCount_ = 1;
+    bool orderedNotifications_ = false;
+    // Rows a compact WRITE gathers into one WQE when the remote rows are contiguous; 0 is auto.
+    uint32_t stridedRowsPerWqe_ = 0;
+    // Device code signals one CQE per slot; else every WQE, and compact WRITEs keep to one BB.
+    bool sparseCqes_ = false;
+    uint8_t lagPortCount_ = 0;
     bool writeStripeBytes_ = false;
     size_t writeStripeMinBytes_ = 4 * 1024 * 1024;
 
@@ -228,6 +235,7 @@ private:
         uint32_t devId;
         std::vector<uint32_t> positions;
         std::vector<uint32_t> qpOwners;
+        std::vector<docaStridedWriteLaunch> stridedLaunches;
         doca_gpu_dev_verbs_qp *qpData = nullptr;
         uintptr_t backendHandleGpu;
         size_t postedCount = 0;
@@ -244,6 +252,16 @@ private:
             }
         }
     };
+
+    template<bool Strided>
+    nixl_status_t
+    prepXferImpl(const nixl_xfer_op_t &operation,
+                 const nixl_meta_dlist_t &local,
+                 const nixl_meta_dlist_t &remote,
+                 const std::string &remote_agent,
+                 nixlBackendReqH *&handle,
+                 const nixl_opt_b_args_t *opt_args,
+                 const nixl::gpunetio::stridedWritePlan *strided_plan) const;
 
     void
     retireRequest(nixlDocaBckndReq *request) const;

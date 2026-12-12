@@ -34,6 +34,44 @@ Stream pool mode instead is when applications mostly wants to process data on th
 
 ## Input parameters
 
+`progress_owners` selects 1–4 independent GPU progress owners (default 1).
+A peer's data QPs and notification CQ remain with one owner, including striped
+WRITE, while different peers can progress concurrently. Separate active masks
+prevent a stale cross-owner slot snapshot from being treated as a new request.
+
+`ordered_notifications=1` routes data through the existing notification RC QP
+and may prepost a fenced SEND behind the data prefix. It still waits for both
+data and SEND completion before reporting success and drains a preposted SEND
+before releasing an errored request. The default is 0; this option currently
+requires `data_qp_count=1`. Set both options at backend creation.
+
+Compact affine WRITE uses the opt-in request parameter
+`gpunetio_strided_write_v1=rows,item_size,local_stride,remote_stride`.
+Strides are in items. Each payload descriptor represents one affine run; the
+last descriptor is an ordinary ordering marker. Expanded spans must fit their
+registered MRs. See the manual [PD replay](../../../contrib/gpunetio_pd/README.md).
+
+`strided_rows_per_wqe` sets how many rows a compact WRITE gathers into one WQE
+when the remote rows are contiguous (`remote_stride` 1): an integer in [1, 14]
+or `auto`. The default is 2, the rows one basic block holds; raise it or use
+`auto` (14, the most one WQE holds, limited by the maximum transfer size) to
+opt into the larger gather. The NIC splits each WRITE into MTU-size packets. Set it
+at backend creation.
+
+Only the last WQE of a transfer asks for a completion, which needs GPUNETIO
+kernels built for SM90 or newer. When the GPU runs kernels built for an older
+architecture (A100, L40, or a build without SM90 code), every WQE asks for one and
+compact WRITEs gather at most 2 rows; larger `strided_rows_per_wqe` values are
+reduced to 2.
+
+`lag_tx_policy=spread` requires DOCA 3.6.1007 or newer, LAG and INIT2 affinity
+capabilities and at least two ports. It assigns peer base ports round-robin;
+data/notification QPs use that base and striped WRITE QPs rotate across ports.
+The public SDK setter and QP query run in INIT before traffic; failure or a
+readback mismatch rejects setup. The default policy preserves SDK routing.
+Native device GET QPs retain their current policy. Historical balanced-LAG
+measurements remain tied to their recorded implementation and SDK version.
+
 `data_qp_count` optionally selects 1–4 WRITE QPs per peer (default 1). Both peers
 must use the same count. Counts above 1 retain a dedicated READ QP, stripe WRITE
 chunks over one block per QP in a single kernel launch and require

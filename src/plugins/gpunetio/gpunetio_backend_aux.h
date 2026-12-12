@@ -26,6 +26,7 @@
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
@@ -50,6 +51,7 @@
 #include <doca_error.h>
 #include <doca_log.h>
 #include <doca_verbs.h>
+#include <doca_version.h>
 #include <doca_verbs_bridge.h>
 #include <doca_rdma_bridge.h>
 #include <doca_gpunetio.h>
@@ -138,6 +140,54 @@ canPairWrite(uintptr_t address,
         next_length <= max_length && length <= max_length - next_length;
 }
 
+struct stridedWritePlan {
+    uint32_t rows;
+    uint32_t itemSize;
+    uint32_t localStride;
+    uint32_t remoteStride;
+};
+
+inline std::optional<stridedWritePlan>
+parseStridedWritePlan(std::string_view text) {
+    constexpr std::string_view prefix = "gpunetio_strided_write_v1=";
+    if (!text.starts_with(prefix)) {
+        return std::nullopt;
+    }
+    text.remove_prefix(prefix.size());
+    std::array<uint32_t, 4> values{};
+    for (size_t i = 0; i < values.size(); ++i) {
+        const size_t comma = text.find(',');
+        const auto part = text.substr(0, comma);
+        const auto result = std::from_chars(part.data(), part.data() + part.size(), values[i]);
+        if (part.empty() || result.ec != std::errc{} || result.ptr != part.data() + part.size() ||
+            values[i] == 0 || (i + 1 < values.size()) != (comma != std::string_view::npos)) {
+            throw std::invalid_argument("Invalid GPUNETIO strided WRITE geometry");
+        }
+        if (comma != std::string_view::npos) {
+            text.remove_prefix(comma + 1);
+        }
+    }
+    return stridedWritePlan{values[0], values[1], values[2], values[3]};
+}
+
+inline bool
+stridedSpanCovered(uintptr_t address,
+                   size_t rows,
+                   size_t itemSize,
+                   size_t rowStrideBytes,
+                   uintptr_t mrAddress,
+                   size_t mrSize) {
+    const auto max = std::numeric_limits<size_t>::max();
+    if (rows == 0 || itemSize == 0 || rowStrideBytes < itemSize || address < mrAddress ||
+        rows - 1 > (max - itemSize) / rowStrideBytes) {
+        return false;
+    }
+    const size_t span = (rows - 1) * rowStrideBytes + itemSize;
+    const size_t offset = address - mrAddress;
+    return span <= std::numeric_limits<uintptr_t>::max() - address && offset <= mrSize &&
+        span <= mrSize - offset;
+}
+
 /** WQEs for one descriptor: a WQE carries at most the SDK transfer limit, and at least one. */
 inline uint64_t
 descriptorWqeCount(size_t length) {
@@ -153,6 +203,13 @@ constexpr uint32_t DOCA_POST_STREAM_NUM = 4;
 constexpr uint32_t DOCA_XFER_REQ_SIZE = 512;
 constexpr uint32_t DOCA_XFER_REQ_MAX = 32;
 constexpr uint32_t DOCA_XFER_REQ_MASK = (DOCA_XFER_REQ_MAX - 1);
+constexpr uint32_t DOCA_STRIDED_WRITE_RUNS = 16;
+// A compact WRITE with contiguous remote rows gathers up to this many rows into one WQE: 14 data
+// segments plus the control and remote-address segments fill four 64-byte WQE basic blocks.
+constexpr uint32_t DOCA_STRIDED_MAX_ROWS_PER_WQE = 14;
+// Without one CQE per slot (GPUNETIO kernels built below SM90) a WQE must fit one 64-byte BB: two
+// rows.
+constexpr uint32_t DOCA_STRIDED_ONE_BB_ROWS_PER_WQE = 2;
 constexpr uint32_t DOCA_ENG_MAX_CONN = 20;
 constexpr uint32_t VERBS_TEST_HOP_LIMIT = 255;
 
@@ -179,7 +236,21 @@ struct docaSlotDesc {
     uint32_t conn_idx;
     uint32_t has_notif_msg_idx;
     uint32_t msg_sz;
-    uint64_t last_wqe;
+    // Only the last data WQE and the ordered notification SEND produce a CQE. dataCqe and notifCqe
+    // number those CQEs in the order the SQ produces them; dataEnd and notifEnd are the SQ indexes
+    // just past each WQE, up to which the SQ is free once its CQE arrives.
+    uint64_t dataCqe;
+    uint64_t dataEnd;
+    // SQ indexes of the slot's first and last data WQEs, in 64-byte basic blocks. A failed WQE
+    // makes the NIC emit an error or flush CQE for every later WQE, including ones without
+    // CQ_UPDATE; the progress kernel drains that range through dataLast (and the ordered SEND at
+    // dataEnd) before another slot is polled.
+    uint64_t dataStart;
+    uint64_t dataLast;
+    uint64_t notifCqe;
+    uint64_t notifEnd;
+    bool orderedNotif;
+    bool dataFailed;
     uintptr_t lbuf_notif;
     uint32_t lkey_notif;
     nixl_xfer_op_t backendOp; /* Needed only in case of GPU device transfer */
@@ -202,6 +273,29 @@ struct docaStripedWriteLaunch {
     uint32_t owners[DOCA_XFER_REQ_MAX];
 };
 
+struct docaStridedWriteRun {
+    uintptr_t localAddress;
+    uintptr_t remoteAddress;
+    uint32_t localKey;
+    uint32_t remoteKey;
+};
+
+struct docaStridedWriteLaunch {
+    docaStridedWriteRun runs[DOCA_STRIDED_WRITE_RUNS];
+    uint32_t count;
+    uint32_t rows;
+    uint32_t itemSize;
+    // Rows gathered into one WQE; above 1 only when the remote rows are contiguous.
+    uint32_t rowsPerWqe;
+    size_t localStrideBytes;
+    size_t remoteStrideBytes;
+    uintptr_t tailLocal;
+    uintptr_t tailRemote;
+    uint32_t tailLocalKey;
+    uint32_t tailRemoteKey;
+    uint32_t tailSize;
+};
+
 enum docaSlotState : uint32_t {
     DOCA_XFER_STATE_PREPARED = 1,
     DOCA_XFER_STATE_COMPLETE,
@@ -211,11 +305,18 @@ enum docaSlotState : uint32_t {
 struct docaQpProgress {
     // Keep SQ credit checking and posting ordered while waits remain cancellable.
     int data_producer_lock;
+    uint32_t owner;
+    // CQE numbers handed out so far, under data_producer_lock: only signaled WQEs produce a CQE.
+    uint64_t cqeReserved;
+    // SQ index, in 64-byte WQE basic blocks, up to which every WQE has completed.
+    uint64_t sqDone;
 };
 
 struct docaHostState {
     uint32_t failed;
     uint32_t slot[DOCA_XFER_REQ_MAX];
+    // Set by kernel_progress's warmup: 1 if the device code signals one CQE per slot (SM90+).
+    uint32_t sparseCqes;
 };
 
 static_assert(DOCA_XFER_REQ_MAX > 0 && DOCA_XFER_REQ_MAX <= 32 &&
@@ -226,6 +327,9 @@ struct docaGpuState {
     // Host requests EXIT at teardown; either side can latch ABORT on failure.
     uint32_t control;
     uint32_t inflight;
+    // Posting publishes a slot only to its assigned owner; retirement clears it before host DONE.
+    uint32_t ownerActive[4];
+    uint32_t ownerCount; // Immutable after host initialization; one keeps the main fast path.
     // Only the host writes it: nonzero makes the progress kernel return between iterations, and a
     // relaunch resumes from the state kept in GPU memory.
     uint32_t pause;
@@ -271,6 +375,8 @@ struct docaNotif {
     uintptr_t msg_buf;
     size_t msg_size;
     uint32_t msg_num;
+    docaQpProgress *qpProgress; // Shared SQ reservation protection in ordered mode.
+    uint32_t consumed; // Low32 CPU-consumed receive count; independent of the CQ cursor.
 };
 
 class nixlDocaConnection : public nixlBackendConnMD {
@@ -323,6 +429,7 @@ struct nixlDocaRdmaQp {
     std::unique_ptr<nixl::doca::verbs::qp> qp_notif;
     uint32_t qpn_notif;
     uint32_t rqpn_notif;
+    uint8_t lagTxPort = 0;
     doca_verbs_gid remote_gid{};
     uint32_t remote_lid = 0;
     bool dataProgrammed = false;
@@ -380,7 +487,8 @@ connect_verbs_qp(nixlDocaEngine *eng,
                  doca_verbs_qp *qp,
                  uint32_t rqpn,
                  const doca_verbs_gid &remote_gid,
-                 uint32_t remote_lid);
+                 uint32_t remote_lid,
+                 uint8_t lag_tx_port = 0);
 void *
 threadProgressFunc(void *arg);
 int
@@ -403,6 +511,13 @@ doca_kernel_write_striped(cudaStream_t stream,
                           docaStripedWriteLaunch launch,
                           uint32_t qp_count);
 doca_error_t
+doca_kernel_write_strided(cudaStream_t stream,
+                          struct docaSlotDesc *requests,
+                          struct docaGpuState *gpu_state,
+                          struct docaHostState *host_state,
+                          uint32_t pos,
+                          docaStridedWriteLaunch launch);
+doca_error_t
 doca_kernel_read(cudaStream_t stream,
                  doca_gpu_dev_verbs_qp *qp_gpu,
                  struct docaSlotDesc *xferReqRing,
@@ -417,6 +532,7 @@ doca_kernel_progress(cudaStream_t stream,
                      struct docaNotif *notif_fill,
                      struct docaNotif *notif_progress,
                      struct docaNotif *notif_send_gpu,
-                     docaHostState *host_state);
+                     docaHostState *host_state,
+                     uint32_t progress_owners);
 
 #endif /* GPUNETIO_BACKEND_AUX_H */

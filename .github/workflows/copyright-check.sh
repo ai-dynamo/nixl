@@ -12,6 +12,7 @@ AUTHORS=(
   "Advanced Micro Devices, Inc"
   "Google LLC"
   "Expontech"
+  "Yunxiao Ning"
 )
 
 # Base defaults to the PR merge ref's first parent; locally pass e.g. upstream/main.
