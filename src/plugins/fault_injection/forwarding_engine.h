@@ -173,11 +173,7 @@ public:
     nixl_status_t
     releaseReqH(nixlBackendReqH *handle) const override {
         if (const auto status = injectedStatus(backend_method_t::RELEASE_REQ_H, std::nullopt)) {
-            // An error means the call failed, not that it never ran, so release the resource
-            // anyway. A non-error status is the other fault: cleanup claimed but not done.
-            if (isErrorStatus(*status)) {
-                engine_->releaseReqH(handle);
-            }
+            // Core retries a failed release with the same handle.
             return *status;
         }
         return engine_->releaseReqH(handle);
