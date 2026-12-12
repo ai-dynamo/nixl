@@ -274,6 +274,8 @@ nixl_status_t nixlUcxEngine::registerMem (const nixlBlobDesc &mem,
     priv->rkeyStr = uc->packRkey(priv->mem);
 
     if (priv->rkeyStr.empty()) {
+        // This mapping has not reached the local section's rollback list yet.
+        uc->memDereg(priv->mem);
         return NIXL_ERR_BACKEND;
     }
     out = priv.release();

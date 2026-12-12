@@ -131,14 +131,18 @@ env -u UCX_NET_DEVICES gtest-parallel --workers=1 --serialize_test_cases ./bin/g
 # Redis unit tests
 ./bin/unit --gtest_filter='redis*:redisPool*'
 
-# WQS plugin unit tests (injected client; need neither hugepages nor a WQS service). The test
-# binary is not installed, so run it from the build tree; libwqs_store.so (wqs_mock) is
-# resolved through ${INSTALL_DIR}/lib. Skipped when the WQS plugin was not built.
+# The following test binaries run from the build tree.
 nixl_build_dir="${NIXL_BUILD_DIR:-nixl_build}"
 case "${nixl_build_dir}" in
     /*) ;;
     *) nixl_build_dir="${WORKSPACE_DIR}/${nixl_build_dir}" ;;
 esac
+
+# Keep UCX symbol interposition isolated from the main gtest executable.
+env -u UCX_NET_DEVICES "${nixl_build_dir}/test/gtest/ucx_agent_teardown"
+
+# WQS plugin unit tests use an injected client and need neither hugepages nor a WQS service.
+# libwqs_store.so (wqs_mock) is resolved through ${INSTALL_DIR}/lib. Skip when WQS was not built.
 wqs_unit="${nixl_build_dir}/test/gtest/unit/plugins/wqs/wqs_unit"
 if [ -x "${wqs_unit}" ]; then
     "${wqs_unit}"

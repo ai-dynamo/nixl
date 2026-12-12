@@ -303,5 +303,6 @@ operation remains immediate.
 
 Applications should complete and release requests before destroying an agent. During
 exceptional teardown, keep their buffers alive through agent destruction and do not use
-the agent's request handles afterward. This ordering safeguard does not make request
-release cancel a transfer or change the device proxy's shutdown protocol.
+the agent's request handles afterward. Outstanding handles may retain resources.
+This ordering safeguard does not cancel transfers, guarantee their completion, or
+change the device proxy's shutdown protocol.
