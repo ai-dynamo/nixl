@@ -362,7 +362,7 @@ TEST_F(ForwardingEngineTest, PreservesOptionalMethodOutputs) {
     EXPECT_EQ(method, nixl_cost_t::ANALYTICAL_BACKEND);
 }
 
-// The four cleanup methods are deliberately absent: they forward an injected error rather
+// The three cleanup methods are deliberately absent: they forward an injected error rather
 // than suppress it, and RunsCleanupOnlyForAnInjectedError covers them.
 TEST_F(ForwardingEngineTest, SuppressesStatusMethodsAndPreservesOutputs) {
     nixlBlobDesc desc(0x1234, 256, 7);
@@ -435,7 +435,6 @@ TEST_F(ForwardingEngineTest, SuppressesStatusMethodsAndPreservesOutputs) {
 
 TEST_F(ForwardingEngineTest, RunsCleanupOnlyForAnInjectedError) {
     nixlBackendMD metadata(false);
-    nixlBackendReqH request;
 
     struct cleanupCall {
         const char *method;
@@ -455,11 +454,6 @@ TEST_F(ForwardingEngineTest, RunsCleanupOnlyForAnInjectedError) {
         {"unloadMD",
          [&](Mock &mock) { EXPECT_CALL(mock, unloadMD(&metadata)).WillOnce(Return(NIXL_SUCCESS)); },
          [&](auto &engine) { return engine.unloadMD(&metadata); }},
-        {"releaseReqH",
-         [&](Mock &mock) {
-             EXPECT_CALL(mock, releaseReqH(&request)).WillOnce(Return(NIXL_SUCCESS));
-         },
-         [&](auto &engine) { return engine.releaseReqH(&request); }},
     };
 
     const auto ruleFor = [this](const char *method, const char *status) {
@@ -487,6 +481,24 @@ TEST_F(ForwardingEngineTest, RunsCleanupOnlyForAnInjectedError) {
             EXPECT_EQ(call.invoke(wrapper), NIXL_SUCCESS);
         }
     }
+}
+
+TEST_F(ForwardingEngineTest, PreservesRequestForRetryAfterInjectedReleaseError) {
+    const auto runtime = makeRuntime(R"([[fault_injection.rules]]
+id = "fail-first-release"
+method = "releaseReqH"
+inject_on_occurrence = 1
+status = "NIXL_ERR_BACKEND"
+)");
+    nixlBackendReqH request;
+    auto engine = makeEngine();
+    auto &mock = *engine;
+    forwardingEngine wrapper(&params, std::move(engine), runtime);
+
+    EXPECT_EQ(wrapper.releaseReqH(&request), NIXL_ERR_BACKEND);
+
+    EXPECT_CALL(mock, releaseReqH(&request)).WillOnce(Return(NIXL_SUCCESS));
+    EXPECT_EQ(wrapper.releaseReqH(&request), NIXL_SUCCESS);
 }
 
 TEST_F(ForwardingEngineTest, InjectsSuccessAndInProgressThenResumesForwarding) {
