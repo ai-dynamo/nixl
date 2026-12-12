@@ -73,7 +73,8 @@ Loading uses `RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE`. `RTLD_NODELETE` avoids
 Abseil/TLS unloading problems on older glibc; cleanup does not promise unmapping.
 
 Optional `deepbind = true` adds `RTLD_DEEPBIND` (default off). The proxy applies
-core's `NIXL_UCX_DEEPBIND` policy. Deep binding prefers plugin symbols, bypassing
+core's `NIXL_PLUGIN_UCX_DEEPBIND` setting, with `NIXL_UCX_DEEPBIND` as a
+deprecated fallback. Deep binding prefers plugin symbols, bypassing
 `LD_PRELOAD` and sanitizer interposition; enable only when needed. Unsupported
 platforms warn and continue without it.
 

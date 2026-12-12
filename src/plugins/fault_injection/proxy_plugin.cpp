@@ -41,11 +41,12 @@ shouldDeepBind(const std::filesystem::path &real_plugin_path) {
     if (real_plugin_path.filename() != "libplugin_UCX.so") {
         return false;
     }
+    constexpr auto setting = "NIXL_PLUGIN_UCX_DEEPBIND";
     try {
-        return nixl::config::getValueDefaulted<bool>("NIXL_UCX_DEEPBIND", false);
+        return nixl::config::getValueDefaulted<bool>(setting, "NIXL_UCX_DEEPBIND", false);
     }
     catch (const std::exception &error) {
-        NIXL_WARN << "Invalid NIXL_UCX_DEEPBIND value, enabling RTLD_DEEPBIND: " << error.what();
+        NIXL_WARN << "Invalid " << setting << " value, enabling RTLD_DEEPBIND: " << error.what();
         return true;
     }
 }
