@@ -241,6 +241,12 @@ struct docaSlotDesc {
     // just past each WQE, up to which the SQ is free once its CQE arrives.
     uint64_t dataCqe;
     uint64_t dataEnd;
+    // SQ indexes of the slot's first and last data WQEs, in 64-byte basic blocks. A failed WQE
+    // makes the NIC emit an error or flush CQE for every later WQE, including ones without
+    // CQ_UPDATE; the progress kernel drains that range through dataLast (and the ordered SEND at
+    // dataEnd) before another slot is polled.
+    uint64_t dataStart;
+    uint64_t dataLast;
     uint64_t notifCqe;
     uint64_t notifEnd;
     bool orderedNotif;

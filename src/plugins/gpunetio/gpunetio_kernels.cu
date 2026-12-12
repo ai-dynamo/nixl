@@ -23,7 +23,14 @@
 #include "gpunetio_backend.h"
 #include "gpunetio_completion.cuh"
 
+#ifndef ENABLE_DEBUG
 #define ENABLE_DEBUG 0
+#endif
+// Validation builds add -DGPUNETIO_DRAIN_LOG=1 to record which CQ ordinals the drain consumed
+// and the resulting sqDone. The logic is identical with and without the log.
+#ifndef GPUNETIO_DRAIN_LOG
+#define GPUNETIO_DRAIN_LOG 0
+#endif
 
 __device__ uint32_t
 nixl_gpunetio_dev_load_host_state(uint32_t &state) {
@@ -38,11 +45,40 @@ nixl_gpunetio_dev_store_host_state(uint32_t &state, uint32_t value) {
 }
 
 // Progress loops end on EXIT, or on a host pause; they check it only between iterations, so a
-// relaunched kernel resumes from the state in GPU memory.
+// relaunched kernel resumes from the state kept in GPU memory.
 __device__ bool
 nixl_gpunetio_dev_keep_progressing(docaGpuState *gpu_state) {
     return (nixl_gpunetio_dev_load_host_state(gpu_state->control) & DOCA_GPU_EXIT) == 0U &&
         nixl_gpunetio_dev_load_host_state(gpu_state->pause) == 0U;
+}
+
+// The failing lane publishes host_state->failed before it drains error CQEs, and the drain advances
+// cqe_ci with a device-scope relaxed RMW. A lane that observed that index through the SDK's relaxed
+// load needs an acquire fence before it reads failed; otherwise SM90 independent thread scheduling
+// can expose the advanced index while failed still reads 0 and a flushed slot would look complete.
+// The flag is engine-global: once any QP fails, healthy slots on other QPs also resolve as ERROR.
+__device__ bool
+nixl_gpunetio_dev_engine_failed(docaHostState *host_state) {
+    doca_gpu_dev_verbs_fence_acquire<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
+    return nixl_gpunetio_dev_load_host_state(host_state->failed) != 0U;
+}
+
+// A CQE belongs to this slot when its WQE counter falls in [data_start, data_end]. The terminal
+// ordered SEND sits at data_end, so the range is inclusive. wqe_counter is 16-bit and the
+// subtraction is modulo 65536; the SQ is 2048 BBs, so a slot span never reaches the alias distance.
+__device__ inline bool
+nixl_gpunetio_dev_cqe_in_slot(doca_gpu_dev_verbs_cqe64 *cqe,
+                              uint64_t data_start,
+                              uint64_t data_end) {
+    if (cqe == nullptr) {
+        return false;
+    }
+    const uint32_t span = static_cast<uint32_t>(data_end - data_start);
+    if (span > 0xFFFFU) {
+        return false;
+    }
+    return static_cast<uint32_t>(static_cast<uint16_t>(nixl_gpunetio_dev_cqe_wqe_counter(cqe) -
+                                                       static_cast<uint16_t>(data_start))) <= span;
 }
 
 // One CQE per slot ("sparse CQEs") needs device code built for SM90 or newer: built for an older
@@ -82,6 +118,70 @@ __device__ inline void
 nixl_gpunetio_dev_sq_done(docaQpProgress *progress, uint64_t end) {
     cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(progress->sqDone)
         .fetch_max(end, cuda::std::memory_order_relaxed);
+}
+
+// After a failed WQE the NIC flushes the rest of the SQ and writes an error or flush CQE for every
+// later WQE, including the ones that did not set CQ_UPDATE. Sparse CQEs reserve one data CQE for
+// the slot, so those extra CQEs shift every later CQ ordinal; the SDK poll also leaves cqe_ci in
+// place on errors. Consume the slot's CQEs through its last data WQE, and through the ordered SEND
+// posted at `data_end` when there is one, before another slot is polled.
+__device__ inline bool
+nixl_gpunetio_dev_drain_error_slot(docaGpuState *gpu_state,
+                                   doca_gpu_dev_verbs_cq *cq,
+                                   uint32_t pos,
+                                   uint64_t data_cqe,
+                                   doca_gpu_dev_verbs_cqe64 *first_cqe,
+                                   uint64_t data_start,
+                                   uint64_t data_end,
+                                   uint64_t data_last,
+                                   bool ordered) {
+    const uint64_t span = data_end - data_start;
+    const uint64_t terminal = ordered ? data_end : data_last;
+    const uint16_t terminal_wc = static_cast<uint16_t>(terminal);
+    doca_gpu_dev_verbs_cqe64 *cqe = first_cqe;
+    // A slot cannot produce more CQEs than it has BBs, plus the ordered SEND.
+    const uint64_t max_cqes = span + (ordered ? 1U : 0U);
+    uint64_t index = data_cqe;
+    uint64_t consumed = 0;
+    uint64_t spins = 0;
+    while (consumed < max_cqes) {
+        if (cqe == nullptr) {
+            const int status =
+                nixl_gpunetio_dev_poll_one_cq_at<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
+                                                 DOCA_GPUNETIO_VERBS_QP_SQ>(cq, index, &cqe);
+            if (status == EBUSY) {
+                // The first error CQE is already visible; the NIC may still be writing the flush
+                // CQEs for the WQEs posted behind it. Stop for teardown and bound the wait.
+                if (!nixl_gpunetio_dev_keep_progressing(gpu_state) || ++spins > (1U << 20)) {
+                    return false;
+                }
+                continue;
+            }
+            if (cqe == nullptr) {
+                return false; // consumed by a concurrent poll
+            }
+        }
+        // Validate every CQE, including the first one handed in by the caller: after an ordinal
+        // shift this range can hold another slot's flush.
+        if (!nixl_gpunetio_dev_cqe_in_slot(cqe, data_start, data_end)) {
+            return false;
+        }
+        const uint16_t wc = nixl_gpunetio_dev_cqe_wqe_counter(cqe);
+#if GPUNETIO_DRAIN_LOG == 1
+        printf("GPUNETIO_DRAIN_CONSUME pos=%u index=%llu wc=%u\n",
+               pos,
+               static_cast<unsigned long long>(index),
+               static_cast<unsigned>(wc));
+#endif
+        nixl_gpunetio_dev_consume_cqe(cq, index);
+        ++consumed;
+        if (wc == terminal_wc) {
+            return true;
+        }
+        ++index;
+        cqe = nullptr;
+    }
+    return false;
 }
 
 // Control flags of a data WQE: with sparse CQEs only the slot's last data WQE asks for a CQE.
@@ -259,13 +359,21 @@ prepareOrderedNotification(docaSlotDesc &request, uint64_t end, bool ordered) {
 // Records where the slot completes and returns the number of its data CQE: with sparse CQEs the
 // first one it reserved (`base_cqe`), else the CQE of its last data WQE, at SQ index end - 1. The
 // SQ is then free up to `end`; an ordered notification SEND follows as the next CQE, freeing `end +
-// 1`. Called after the doorbell, which then does not wait for these stores: the ring may sit in
-// host memory.
+// 1`. `start` and `last` are the SQ indexes of the slot's first and last data WQEs; the error path
+// uses them to find the end of the NIC's flush sequence. Called after the doorbell, which then does
+// not wait for these stores: the ring may sit in host memory.
 __device__ inline uint64_t
-recordCompletions(docaSlotDesc &request, uint64_t end, uint64_t base_cqe, bool ordered) {
+recordCompletions(docaSlotDesc &request,
+                  uint64_t start,
+                  uint64_t end,
+                  uint64_t last,
+                  uint64_t base_cqe,
+                  bool ordered) {
     const uint64_t cqe = nixl_gpunetio_dev_sparse_cqes() ? base_cqe : end - 1;
     request.dataCqe = cqe;
+    request.dataStart = start;
     request.dataEnd = end;
+    request.dataLast = last;
     if (ordered) {
         request.notifCqe = cqe + 1;
         request.notifEnd = end + 1;
@@ -355,8 +463,8 @@ kernel_read(doca_gpu_dev_verbs_qp *qp,
             prepareOrderedNotification(xferReqRing[pos], last_wqe_idx + 1, ordered);
         doca_gpu_dev_verbs_mark_wqes_ready(qp, base_wqe_idx, last_posted);
         doca_gpu_dev_verbs_submit(qp, last_posted + 1);
-        const uint64_t completion_cqe =
-            recordCompletions(xferReqRing[pos], last_wqe_idx + 1, base_cqe, ordered);
+        const uint64_t completion_cqe = recordCompletions(
+            xferReqRing[pos], base_wqe_idx, last_wqe_idx + 1, last_wqe_idx, base_cqe, ordered);
         nixl_gpunetio_dev_publish_data(gpu_state, pos, xferReqRing[pos].qp_progress->owner);
         if (wait_for_completion) {
             // The progress kernel polls this CQE and advances cqe_ci past it.
@@ -469,7 +577,11 @@ kernel_write_strided(docaSlotDesc *requests,
             prepareOrderedNotification(requests[pos], base_wqe_idx + data_bbs, ordered);
         doca_gpu_dev_verbs_mark_wqes_ready(requests[pos].qp_data, base_wqe_idx, last_posted);
         doca_gpu_dev_verbs_submit(requests[pos].qp_data, last_posted + 1);
-        recordCompletions(requests[pos], base_wqe_idx + data_bbs, base_cqe, ordered);
+        // The tail WQE, when present, is the last one; otherwise the last gather WQE is.
+        const uint64_t data_last = base_wqe_idx + payload_bbs -
+            (launch.tailSize != 0 ? 0 : nixl_gpunetio_wqe_bbs(last_rows));
+        recordCompletions(
+            requests[pos], base_wqe_idx, base_wqe_idx + data_bbs, data_last, base_cqe, ordered);
         nixl_gpunetio_dev_publish_data(gpu_state, pos, requests[pos].qp_progress->owner);
     }
 }
@@ -564,7 +676,12 @@ nixl_gpunetio_dev_write_chunk(doca_gpu_dev_verbs_qp *qp,
             prepareOrderedNotification(xferReqRing[pos], base_wqe_idx + tot_wqe, ordered);
         doca_gpu_dev_verbs_mark_wqes_ready(qp, base_wqe_idx, last_posted);
         doca_gpu_dev_verbs_submit(qp, last_posted + 1);
-        recordCompletions(xferReqRing[pos], base_wqe_idx + tot_wqe, base_cqe, ordered);
+        recordCompletions(xferReqRing[pos],
+                          base_wqe_idx,
+                          base_wqe_idx + tot_wqe,
+                          base_wqe_idx + tot_wqe - 1,
+                          base_cqe,
+                          ordered);
         nixl_gpunetio_dev_publish_data(gpu_state, pos, xferReqRing[pos].qp_progress->owner);
     }
 
@@ -669,26 +786,86 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                 // memory, and the CPU may reuse the slot once it is finished. SQ credit is
                 // released after the finish, off the completion's latency.
                 const uint64_t data_cqe = request->dataCqe;
+                const uint64_t data_start = request->dataStart;
                 const uint64_t data_end = request->dataEnd;
-                docaQpProgress *const qp_progress = request->qp_progress;
+                const uint64_t data_last = request->dataLast;
                 const bool ordered = hasOrderedNotification(*request);
+                const uint64_t notif_end = ordered ? request->notifEnd : 0U;
+                docaQpProgress *const qp_progress = request->qp_progress;
+                doca_gpu_dev_verbs_cqe64 *data_cqe64 = nullptr;
                 const int poll_status =
                     nixl_gpunetio_dev_poll_one_cq_at<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
                                                      DOCA_GPUNETIO_VERBS_QP_SQ>(
-                        doca_gpu_dev_verbs_qp_get_cq_sq(request->qp_data), data_cqe);
+                        doca_gpu_dev_verbs_qp_get_cq_sq(request->qp_data), data_cqe, &data_cqe64);
+                // With sparse CQEs this slot's data poll carries the CQE of its last data WQE.
+                // A different or missing CQE means the ordinal moved after a failure, and this
+                // slot's notification ordinal can no longer be trusted.
+                const bool own_data_cqe = data_cqe64 != nullptr &&
+                    nixl_gpunetio_dev_cqe_wqe_counter(data_cqe64) ==
+                        static_cast<uint16_t>(data_last);
                 if (ordered) {
+                    bool drained = false;
+                    bool sparse_data_error = false;
                     if (poll_status != 0 && poll_status != EBUSY) {
                         request->dataFailed = true;
                         nixl_gpunetio_dev_mark_failed(gpu_state, host_state);
+                        if (nixl_gpunetio_dev_sparse_cqes()) {
+                            // The data and the notification SEND share this QP and CQ, so the
+                            // slot's flush CQEs run through the SEND CQE at dataEnd.
+                            sparse_data_error = true;
+                            drained = nixl_gpunetio_dev_drain_error_slot(
+                                gpu_state,
+                                doca_gpu_dev_verbs_qp_get_cq_sq(request->qp_data),
+                                pos,
+                                data_cqe,
+                                data_cqe64,
+                                data_start,
+                                data_end,
+                                data_last,
+                                true);
+                        }
                     }
-                    if (poll_status != EBUSY) {
-                        const uint64_t notif_end = request->notifEnd;
+                    if (drained) {
+#if GPUNETIO_DRAIN_LOG == 1
+                        printf("GPUNETIO_DRAIN_DONE pos=%u sqDone=%llu ordered=1\n",
+                               pos,
+                               static_cast<unsigned long long>(notif_end));
+#endif
+                        nixl_gpunetio_dev_sq_done(qp_progress, notif_end);
+                        nixl_gpunetio_dev_fail_request(gpu_state, host_state, pos, blockIdx.x);
+                    } else if (sparse_data_error) {
+                        // The data error may have moved notifCqe onto another slot's CQE. Fail
+                        // without polling or consuming it; the abort guard below keeps later
+                        // skipped slots from reporting success.
+                        nixl_gpunetio_dev_fail_request(gpu_state, host_state, pos, blockIdx.x);
+                    } else if (poll_status != EBUSY) {
                         const int send_status = nixl_gpunetio_dev_poll_one_cq_at<
                             DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
                             DOCA_GPUNETIO_VERBS_QP_SQ>(
                             doca_gpu_dev_verbs_qp_get_cq_sq(request->qp_notif), request->notifCqe);
                         if (send_status != EBUSY) {
-                            if (request->dataFailed || send_status != 0) {
+                            // The SDK leaves cqe_ci in place on error. Consume the SEND CQE only
+                            // when this slot owns its data CQE, so a shifted ordinal cannot take
+                            // another slot's completion.
+                            if (nixl_gpunetio_dev_sparse_cqes() && send_status != 0 &&
+                                own_data_cqe) {
+                                nixl_gpunetio_dev_mark_failed(gpu_state, host_state);
+#if GPUNETIO_DRAIN_LOG == 1
+                                printf("GPUNETIO_NOTIF_CONSUME pos=%u index=%llu\n",
+                                       pos,
+                                       static_cast<unsigned long long>(request->notifCqe));
+#endif
+                                nixl_gpunetio_dev_consume_cqe(
+                                    doca_gpu_dev_verbs_qp_get_cq_sq(request->qp_notif),
+                                    request->notifCqe);
+                            }
+                            // A drained error can leave later slots behind the shared consumer
+                            // index: their poll returns 0 without (or with another slot's) CQE.
+                            // Those slots must not report success after a failure; a poll that
+                            // read its own data CQE can.
+                            if (request->dataFailed || send_status != 0 ||
+                                (nixl_gpunetio_dev_sparse_cqes() && !own_data_cqe &&
+                                 nixl_gpunetio_dev_engine_failed(host_state))) {
                                 nixl_gpunetio_dev_fail_request(
                                     gpu_state, host_state, pos, blockIdx.x);
                             } else {
@@ -704,8 +881,14 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                         }
                     }
                 } else if (poll_status == 0) {
-                    if (request->wait_completion_mask != 0U &&
-                        nixl_gpunetio_dev_load_host_state(gpu_state->control) != 0U) {
+                    // A sparse error drain moves the shared CQ consumer index past later slots'
+                    // reserved ordinals; a skipped poll returns 0 without a CQE and must not
+                    // report success after a failure. The pre-existing wait-completion check
+                    // still follows control.
+                    if ((request->wait_completion_mask != 0U &&
+                         nixl_gpunetio_dev_load_host_state(gpu_state->control) != 0U) ||
+                        (nixl_gpunetio_dev_sparse_cqes() && !own_data_cqe &&
+                         nixl_gpunetio_dev_engine_failed(host_state))) {
                         nixl_gpunetio_dev_fail_request(gpu_state, host_state, pos, blockIdx.x);
                     } else if (DOCA_GPUNETIO_VOLATILE(request->has_notif_msg_idx) !=
                                DOCA_NOTIF_NULL) {
@@ -716,6 +899,28 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                     }
                     nixl_gpunetio_dev_sq_done(qp_progress, data_end);
                 } else if (poll_status != EBUSY) {
+                    bool drained = false;
+                    if (nixl_gpunetio_dev_sparse_cqes()) {
+                        nixl_gpunetio_dev_mark_failed(gpu_state, host_state);
+                        drained = nixl_gpunetio_dev_drain_error_slot(
+                            gpu_state,
+                            doca_gpu_dev_verbs_qp_get_cq_sq(request->qp_data),
+                            pos,
+                            data_cqe,
+                            data_cqe64,
+                            data_start,
+                            data_end,
+                            data_last,
+                            false);
+                    }
+                    if (drained) {
+#if GPUNETIO_DRAIN_LOG == 1
+                        printf("GPUNETIO_DRAIN_DONE pos=%u sqDone=%llu ordered=0\n",
+                               pos,
+                               static_cast<unsigned long long>(data_end));
+#endif
+                        nixl_gpunetio_dev_sq_done(qp_progress, data_end);
+                    }
                     nixl_gpunetio_dev_fail_request(gpu_state, host_state, pos, blockIdx.x);
                 }
             }
@@ -736,15 +941,23 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                                                 .key = request->lkey_notif},
                         request->msg_sz,
                         &out_ticket);
+                    doca_gpu_dev_verbs_cqe64 *notif_cqe = nullptr;
                     int notif_status;
                     do {
                         notif_status = nixl_gpunetio_dev_poll_one_cq_at<
                             DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
                             DOCA_GPUNETIO_VERBS_QP_SQ>(
-                            doca_gpu_dev_verbs_qp_get_cq_sq(request->qp_notif), out_ticket);
+                            doca_gpu_dev_verbs_qp_get_cq_sq(request->qp_notif),
+                            out_ticket,
+                            &notif_cqe);
                     } while (notif_status == EBUSY &&
                              nixl_gpunetio_dev_load_host_state(gpu_state->control) == 0U);
-                    if (notif_status != 0) {
+                    // A drain can move this ordinal past the poll; a null CQE with 0 status is
+                    // not a completion once the engine has failed.
+                    const bool notif_skipped = notif_status == 0 && notif_cqe == nullptr &&
+                        nixl_gpunetio_dev_sparse_cqes() &&
+                        nixl_gpunetio_dev_engine_failed(host_state);
+                    if (notif_status != 0 || notif_skipped) {
                         nixl_gpunetio_dev_fail_request(gpu_state, host_state, pos, blockIdx.x);
                         printf("kernel_progress: notification CQ error %d wqe %ld\n",
                                notif_status,
@@ -887,15 +1100,21 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                         notif_send_gpu->msg_size,
                         &out_ticket);
                 }
+                doca_gpu_dev_verbs_cqe64 *notif_cqe = nullptr;
                 int notif_status;
                 do {
                     notif_status = nixl_gpunetio_dev_poll_one_cq_at<
                         DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
                         DOCA_GPUNETIO_VERBS_QP_SQ>(
-                        doca_gpu_dev_verbs_qp_get_cq_sq(notif_send_gpu->qp_gpu), out_ticket);
+                        doca_gpu_dev_verbs_qp_get_cq_sq(notif_send_gpu->qp_gpu),
+                        out_ticket,
+                        &notif_cqe);
                 } while (notif_status == EBUSY &&
                          nixl_gpunetio_dev_load_host_state(gpu_state->control) == 0U);
-                if (notif_status != 0) {
+                // This QP can share its SQ with data, so a drain may have consumed the ordinal.
+                const bool notif_skipped = notif_status == 0 && notif_cqe == nullptr &&
+                    nixl_gpunetio_dev_sparse_cqes() && nixl_gpunetio_dev_engine_failed(host_state);
+                if (notif_status != 0 || notif_skipped) {
                     nixl_gpunetio_dev_mark_failed(gpu_state, host_state);
                     printf("kernel_progress: standalone notification CQ error %d wqe %ld\n",
                            notif_status,

@@ -751,6 +751,7 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
     // The warmup reported whether the device code signals one CQE per slot. Built below SM90,
     // DOCA's CQ poll needs a CQE for every WQE, so compact WRITEs then keep to one BB.
     sparseCqes_ = host_state_cpu_->sparseCqes != 0;
+    NIXL_INFO << "GPUNETIO warmup sparseCqes=" << (sparseCqes_ ? 1 : 0) << std::endl;
     if (!sparseCqes_) {
         NIXL_INFO
             << "GPUNETIO kernels are built for an architecture below SM90: every WQE asks for "
