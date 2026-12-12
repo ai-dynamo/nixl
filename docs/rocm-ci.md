@@ -99,7 +99,7 @@ will differ):
 
 ```
 HIPFILE_STATS_LEVEL=1
-Running: /opt/nixl/bin/nixlbench --backend AIS --filepath /mnt/nvme-nixlbench/nixlbench-ais --initiator_seg_type VRAM --target_seg_type VRAM --gds_mt_num_threads 4 --total_buffer_size 67108864 --start_block_size 65536 --max_block_size 65536 --start_batch_size 1 --max_batch_size 1 --num_iter 200 --warmup_iter 40 --op_type WRITE --check_consistency
+Running: /opt/nixl/bin/nixlbench --backend AIS --filepath /mnt/nvme-nixlbench/nixlbench-ais --initiator_seg_type VRAM --target_seg_type VRAM --ais_mt_num_threads 4 --total_buffer_size 67108864 --start_block_size 65536 --max_block_size 65536 --start_batch_size 1 --max_batch_size 1 --num_iter 200 --warmup_iter 40 --op_type WRITE --check_consistency
 WARNING: Adjusting num_iter to 208 to allow equal distribution to 1 threads
 WARNING: Adjusting warmup_iter to 48 to allow equal distribution to 1 threads
 Using null runtime for storage backend without ETCD
@@ -127,7 +127,7 @@ Re-register memory each iteration (--reregister_mem=[0,1])  : 0
 Prepared xfer (prep+make) (--prepared_xfer=[0,1])           : 0
 Pipeline depth (--pipeline_depth=N)                         : 1
 Use hugepages (--use_hugepages=[0,1])                       : 0
-GDS_MT / AIS thread pool (--gds_mt_num_threads=N)           : 4
+AIS thread pool (--ais_mt_num_threads=N)                    : 4
 filepath (--filepath=path)                                  : /mnt/nvme-nixlbench/nixlbench-ais
 filenames (--filenames=filename1,filename2,...)             :
 Number of files (--num_files=N)                             : 1

@@ -209,9 +209,8 @@ NB_ARG_INT32(gds_batch_pool_size,
              32,
              "Batch pool size for GDS operations (only used with GDS backend)");
 NB_ARG_INT32(gds_batch_limit, 128, "Batch limit for GDS operations (only used with GDS backend)");
-NB_ARG_INT32(gds_mt_num_threads,
-             1,
-             "Number of Taskflow worker threads for GDS_MT and AIS backends");
+NB_ARG_INT32(gds_mt_num_threads, 1, "Number of Taskflow worker threads for the GDS_MT backend");
+NB_ARG_INT32(ais_mt_num_threads, 1, "Number of Taskflow worker threads for the AIS backend");
 
 // TODO: We should take rank wise device list as input to extend support
 // <rank>:<device_list>, ...
@@ -467,6 +466,7 @@ std::string xferBenchConfig::benchmark_group = "default";
 int xferBenchConfig::gds_batch_pool_size = 0;
 int xferBenchConfig::gds_batch_limit = 0;
 int xferBenchConfig::gds_mt_num_threads = 0;
+int xferBenchConfig::ais_mt_num_threads = 0;
 std::string xferBenchConfig::gpunetio_device_list = "";
 std::string xferBenchConfig::gpunetio_oob_list = "";
 std::string xferBenchConfig::gpunetio_gid_index = "0";
@@ -833,8 +833,21 @@ xferBenchConfig::loadParams(void) {
             gds_batch_limit = NB_ARG(gds_batch_limit);
         }
 
-        if (backend == XFERBENCH_BACKEND_GDS_MT || backend == XFERBENCH_BACKEND_AIS) {
+        if (backend == XFERBENCH_BACKEND_GDS_MT) {
             gds_mt_num_threads = NB_ARG(gds_mt_num_threads);
+        }
+        if (backend == XFERBENCH_BACKEND_AIS) {
+            const bool ais_threads_set =
+                !gflags::GetCommandLineFlagInfoOrDie("ais_mt_num_threads").is_default ||
+                (tbl != nullptr && tbl->contains("ais_mt_num_threads"));
+            if (!gflags::GetCommandLineFlagInfoOrDie("gds_mt_num_threads").is_default ||
+                (tbl != nullptr && tbl->contains("gds_mt_num_threads") && !ais_threads_set)) {
+                std::cerr << "AIS uses ais_mt_num_threads; replace gds_mt_num_threads in the "
+                             "command line or config file"
+                          << std::endl;
+                return -1;
+            }
+            ais_mt_num_threads = NB_ARG(ais_mt_num_threads);
         }
 
         // Load POSIX-specific configurations if backend is POSIX
@@ -1329,9 +1342,13 @@ xferBenchConfig::printConfig() {
             printOption("GDS batch limit (--gds_batch_limit=N)", std::to_string(gds_batch_limit));
         }
 
-        if (backend == XFERBENCH_BACKEND_GDS_MT || backend == XFERBENCH_BACKEND_AIS) {
-            printOption("GDS_MT / AIS thread pool (--gds_mt_num_threads=N)",
+        if (backend == XFERBENCH_BACKEND_GDS_MT) {
+            printOption("GDS_MT thread pool (--gds_mt_num_threads=N)",
                         std::to_string(gds_mt_num_threads));
+        }
+        if (backend == XFERBENCH_BACKEND_AIS) {
+            printOption("AIS thread pool (--ais_mt_num_threads=N)",
+                        std::to_string(ais_mt_num_threads));
         }
 
         // Print POSIX options if backend is POSIX
