@@ -108,7 +108,8 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params, size_t nu
     : nixlBackendEngine(&init_params,
                         nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::LOCAL |
                             nixl_backend_capability_t::NOTIF |
-                            nixl_backend_capability_t::TRACE_CONTEXT),
+                            nixl_backend_capability_t::TRACE_CONTEXT |
+                            nixl_backend_capability_t::PREPARE_SHUTDOWN),
       errHandlingMode_(errHandlingModeFromParams(init_params.customParams)),
       sharedWorkerIndex_(1),
       sglEnabled_(sglEnabledFromConfig(errHandlingMode_)),
@@ -181,9 +182,24 @@ tlsSharedWorkerMap() {
     return map;
 }
 
-// Through parent destructor the unregister will be called.
 nixlUcxEngine::~nixlUcxEngine() {
     tlsSharedWorkerMap().erase(this);
+    // Derived engines have stopped their progress threads. Close idle connections
+    // while their workers still exist, then purge outstanding UCX operations before
+    // unmapping local memory that their completion callbacks may still reference.
+    remoteConnMap.clear();
+    workers_.clear();
+    while (deferredMem_ != nullptr) {
+        auto *priv = deferredMem_;
+        deferredMem_ = priv->nextDeferred_;
+        uc->memDereg(priv->mem);
+        delete priv;
+    }
+}
+
+void
+nixlUcxEngine::prepareShutdown() noexcept {
+    shuttingDown_ = true;
 }
 
 /****************************************
@@ -258,6 +274,8 @@ nixl_status_t nixlUcxEngine::registerMem (const nixlBlobDesc &mem,
     priv->rkeyStr = uc->packRkey(priv->mem);
 
     if (priv->rkeyStr.empty()) {
+        // This mapping has not reached the local section's rollback list yet.
+        uc->memDereg(priv->mem);
         return NIXL_ERR_BACKEND;
     }
     out = priv.release();
@@ -267,6 +285,12 @@ nixl_status_t nixlUcxEngine::registerMem (const nixlBlobDesc &mem,
 nixl_status_t nixlUcxEngine::deregisterMem (nixlBackendMD* meta)
 {
     nixlUcxPrivateMetadata *priv = (nixlUcxPrivateMetadata*) meta;
+    if (shuttingDown_) {
+        // Reuse metadata storage so exceptional teardown needs no allocations.
+        priv->nextDeferred_ = deferredMem_;
+        deferredMem_ = priv;
+        return NIXL_SUCCESS;
+    }
     uc->memDereg(priv->mem);
     delete priv;
     return NIXL_SUCCESS;
