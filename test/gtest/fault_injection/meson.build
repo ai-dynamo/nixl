@@ -33,6 +33,7 @@ loader_fixture_no_fini = shared_library('loader_fixture_no_fini',
     dependencies: [nixl_plugin_loader_dep, gmock_dep],
     link_with: loader_fixture_mocks)
 
+loader_test_sanitized = get_option('sanitizer') != 'none' or get_option('b_sanitize') != 'none'
 plugin_loader_test = executable('plugin_loader_test',
     'plugin_loader_test.cpp',
     'fault_config_test.cpp',
@@ -42,7 +43,7 @@ plugin_loader_test = executable('plugin_loader_test',
     cpp_args: [
         '-DLOADER_FIXTURE_PATH="' + loader_fixture.full_path() + '"',
         '-DLOADER_NO_FINI_PATH="' + loader_fixture_no_fini.full_path() + '"',
-        '-DLOADER_TEST_SANITIZED=' + (get_option('sanitizer') == 'none' ? '0' : '1'),
+        '-DLOADER_TEST_SANITIZED=' + (loader_test_sanitized ? '1' : '0'),
     ],
     dependencies: [nixl_plugin_loader_dep, nixl_fault_config_dep, thread_dep,
                    dependency('gtest', version: '>=1.11.0', main: true)])
