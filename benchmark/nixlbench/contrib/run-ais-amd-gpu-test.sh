@@ -92,15 +92,13 @@ if [[ "$SKIP_AIS_STATS" != 1 ]]; then
     }
 fi
 
-# --gds_mt_num_threads is nixlbench's generic thread-count flag; it applies to
-# AIS too despite the GDS-specific name.
 nb_cmd=(
     "${NIXL_PREFIX}/bin/nixlbench"
     --backend AIS
     --filepath "$FILEPATH"
     --initiator_seg_type VRAM
     --target_seg_type VRAM
-    --gds_mt_num_threads 4
+    --ais_mt_num_threads 4
     --total_buffer_size $((64 * 1024 * 1024))
     --start_block_size 65536
     --max_block_size 65536
