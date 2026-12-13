@@ -215,7 +215,8 @@ CUDA consumers include
 headers are available. `NIXL_ENABLE_GPUNETIO_DEVICE_API=0` explicitly disables it;
 the legacy value `1` requires supported headers and reports an error if they are missing.
 This compile-time capability is separate from building the backend with
-`-Dgpunetio_device_api=enabled` and selecting `native_device_api=true` at runtime.
+`-Dgpunetio_device_api=enabled` and selecting `native_qp_count > 0` at runtime;
+the count defaults to 1 when the device API build option is enabled and 0 otherwise.
 Builds require DOCA 3.5 or newer;
 hardware qualification uses DOCA 3.5. Its opt-in parallel batch completion path uses an internal SDK
 helper; that path has no SDK compatibility guarantee. For batch reads, one CTA owns a session;
