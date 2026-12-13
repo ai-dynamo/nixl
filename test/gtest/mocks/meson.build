@@ -32,6 +32,8 @@ if get_option('build_nixl_operations')
         dependencies: [nixl_infra, nixl_common_dep],
         include_directories: [nixl_inc_dirs, utils_inc_dirs],
         name_prefix: 'libplugin_',
+        install: true,
+        install_dir: plugin_install_dir,
     )
     run_command('sh', '-c',
         'echo "MOCK_CODEC=' + mock_codec_plugin.full_path() + '" >> ' + plugin_build_dir + '/pluginlist',

@@ -54,7 +54,7 @@ then
     fi
     ./contrib/tomlutil.py --wheel-name nixl-cu13 pyproject.toml
     # Control ninja parallelism during pip build to prevent OOM (NPROC from common.sh)
-    $pip3 install --break-system-packages --no-build-isolation --config-settings=compile-args="-j${NPROC}" .
+    $pip3 install --break-system-packages --no-build-isolation --config-settings=compile-args="-j${NPROC}" --config-settings=setup-args=-Dbuild_nixl_operations=true .
     $pip3 install --break-system-packages dist/nixl-*none-any.whl
 fi
 
@@ -67,6 +67,7 @@ start_etcd_server "/nixl/python_ci"
 
 echo "==== Running python tests ===="
 pytest -s test/python
+pytest -s runtime/ops/test/python
 
 if $TEST_LIBFABRIC ; then
     cat /sys/devices/virtual/dmi/id/product_name
