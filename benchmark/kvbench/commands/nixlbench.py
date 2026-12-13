@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Optional
+
 from models.model_config import ModelConfig
 from models.models import BaseModelArch
 
@@ -271,11 +273,18 @@ class NIXLBench:
         else:
             raise ValueError(f"Invalid backend: {backend}")
 
-    def configure_scheme(self, scheme: str = "pairwise", direction: str = "isl"):
+    def configure_scheme(self, scheme: Optional[str] = None, direction: str = "isl"):
         """
         Configure the scheme based on the model configuration.
         For ISL (input)
+
+        Args:
+            scheme (str, optional): Communication scheme. Defaults to the
+                scheme this instance was created with (--scheme).
+            direction (str, optional): "isl" or "osl". Defaults to "isl".
         """
+        if scheme is None:
+            scheme = self.scheme
         if scheme == "tp":
             if direction == "isl":
                 self.num_initiator_dev = 1

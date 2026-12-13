@@ -147,6 +147,8 @@ echo "==== Running vLLM Elastic EP test ===="
     # Avoid SPCx loading HPC-X UCX 1.21; NIXL EP requires UCX >=1.22.
     unset NCCL_NET_PLUGIN
     unset UCX_NET_DEVICES
+    # Single node: let NCCL pick a running interface; the site-pinned front-end port can be down.
+    unset NCCL_SOCKET_IFNAME
     export PATH="${VLLM_ELASTIC_TEST_DIR}/.venv/bin:${PATH}"
     VLLM_LOG="${PWD}/elastic_ep_vllm_single_node.log"
     VLLM_REF="$(git -C "${VLLM_ELASTIC_TEST_DIR}" describe --tags --exact-match HEAD)"

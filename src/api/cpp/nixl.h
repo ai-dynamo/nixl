@@ -95,6 +95,18 @@ class nixlAgent {
                           nixl_b_params_t &params) const;
 
         /**
+         * @brief  Get the capabilities of a created backend, such as whether it supports
+         *         operations with other agents or notifications. Capabilities belong to the
+         *         backend instance and can depend on its initialization parameters.
+         *
+         * @param  backend Backend handle returned by createBackend
+         * @return Combination of nixl_backend_capability_t flags, or
+         *         nixl_backend_capability_t::NONE if no backend handle is provided
+         */
+        [[nodiscard]] nixl_backend_capability_t
+        getBackendCapabilities(const nixlBackendH *backend) const;
+
+        /**
          * @brief  Instantiate a backend engine object based on the corresponding parameters
          *
          * @param  type          Backend type
@@ -122,6 +134,10 @@ class nixlAgent {
          * @brief  Deregister a memory/storage from NIXL. If a list of backends hints is provided
          *         (via extra_params), the deregistration is limited to the specified backends.
          *         Each descriptor in the list should match a descriptor used during registration.
+         *         Prepped descriptor lists, memory views and transfer requests that use the
+         *         deregistered memory become invalid: they can only be released afterwards and
+         *         must be re-created. This also applies if the call fails. No transfer using
+         *         the memory may be in progress.
          *
          * @param  descs         Descriptor list of the buffers to be deregistered
          * @param  extra_params  Optional additional parameters used in deregistering memory
@@ -238,9 +254,9 @@ class nixlAgent {
         /**
          * @brief  Make a transfer request `req_handl` by selecting indices from already
          *         prepared descriptor list handles. NIXL automatically determines the backend
-         *         that can perform the transfer. If a list of backends hints is provided
-         *         (via extra_params), the selection is limited to the specified backends.
-         *         Optionally, a notification message can also be provided through extra_params.
+         *         that can perform the transfer. With no hints, NIXL skips backends that
+         *         transform data. With hints in extra_params, NIXL selects from the specified
+         *         backends. Optionally, a notification message can also be provided.
          *
          * @deprecated Use the overload taking nixlDlistH references and std::span indices.
          *
@@ -264,7 +280,7 @@ class nixlAgent {
 
         /**
          * @overload
-         * @brief Span-based overload of makeXferReq.
+         * @brief Span-based overload of makeXferReq. Transforming backends require explicit hints.
          */
         nixl_status_t
         makeXferReq(nixl_xfer_op_t operation,
@@ -292,6 +308,7 @@ class nixlAgent {
          *         createXfer will result in repeated computation, such as validity checks and
          *         pre-processing done in the preparation step. If a list of backends hints is
          *         provided (via extra_params), the selection is limited to the specified backends.
+         *         Without hints, NIXL skips backends that transform data.
          *         Optionally, a notification message can also be provided through extra_params.
          *
          * @param  operation      Operation for transfer (e.g., NIXL_WRITE)
@@ -370,8 +387,9 @@ class nixlAgent {
          *
          * @param  req_hndl      Transfer request handle obtained from makeXferReq/createXferReq
          * @param  info [out]    Output trace identity, set only on success
-         * @return nixl_status_t NIXL_ERR_NOT_FOUND if the request has no trace identity,
-         *                       or another error code if call was not successful
+         * @return nixl_status_t NIXL_ERR_NOT_FOUND if the request has no trace identity
+         *                       or its latest post was not recorded, or another error
+         *                       code if call was not successful
          */
         nixl_status_t
         getXferTraceInfo(const nixlXferReqH *req_hndl, nixl_xfer_trace_info_t &info) const;
@@ -546,6 +564,9 @@ class nixlAgent {
         /**
          * @brief  Load other agent's metadata and unpack it internally. Now the local
          *         agent can initiate transfers towards the remote agent.
+         *         If an existing peer's memory section is rejected, its prior registrations
+         *         remain loaded. Connection information is processed separately. Explicitly
+         *         invalidate the peer before loading an overlapping replacement.
          *
          * @param  remote_metadata  Serialized metadata blob to be loaded
          * @param  agent_name [out] Agent name extracted from the loaded metadata blob
