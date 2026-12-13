@@ -8,6 +8,7 @@
 #include <fstream>
 
 #include <absl/strings/str_format.h>
+#include <absl/strings/str_split.h>
 
 #include <nixl_ep_v2/common/exception.cuh>
 
@@ -45,11 +46,28 @@ public:
         std::istringstream iss(symbols);
         std::vector<std::string> symbol_names;
         for (std::string line; std::getline(iss, line); ) {
-            if (line.find("STT_FUNC") == 0 and line.find("STO_ENTRY") != std::string::npos and
-                std::none_of(illegal_names.begin(), illegal_names.end(),
-                [&](const auto name) { return line.find(name) != std::string::npos; })) {
-                const auto last_space = line.rfind(' ');
-                symbol_names.push_back(line.substr(last_space + 1));
+            const std::vector<absl::string_view> fields =
+                absl::StrSplit(line, absl::ByAnyChar(" \t\r"), absl::SkipEmpty());
+            if (fields.size() < 4 or (fields.front() != "STT_FUNC" and fields.front() != "FUNC") or
+                fields[fields.size() - 2] == "U") {
+                continue;
+            }
+
+            // CUDA 13.5 prints Type, Bind, Vis and Other separately and calls the entry flag ENTRY.
+            const bool legacy = fields.front() == "STT_FUNC";
+            const absl::string_view entry = legacy ? "STO_ENTRY" : "ENTRY";
+            const auto has_entry = std::any_of(
+                fields.begin() + (legacy ? 2 : 3), fields.end() - 1, [entry](auto column) {
+                    for (const auto attribute : absl::StrSplit(column, absl::ByAnyChar(",|"))) {
+                        if (attribute == entry)
+                            return true;
+                    }
+                    return false;
+                });
+            const auto symbol = fields.back();
+            if (has_entry and std::none_of(illegal_names.begin(), illegal_names.end(),
+                [symbol](const auto& name) { return symbol.find(name) != absl::string_view::npos; })) {
+                symbol_names.emplace_back(symbol.data(), symbol.size());
             }
         }
 
