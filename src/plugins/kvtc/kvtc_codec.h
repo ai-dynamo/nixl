@@ -134,7 +134,7 @@ public:
             return status;
         }
         for (size_t index = 0; index < chunks_.size(); ++index) {
-            xferEntryEvent event{index, status};
+            nixl_xfer_entry_event_t event{index, status};
             if (success && compress_) {
                 event.data = xferEntryEventDataCompression{chunks_[index].layout.wireBytes};
             }
