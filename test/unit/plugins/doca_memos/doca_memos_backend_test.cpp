@@ -2585,23 +2585,19 @@ TEST(MemosCacheLayoutTest, OpenRejectsMissingAndChangedLayouts) {
 }
 
 TEST(MemosCacheLayoutTest, RequiresExplicitHugepagesForEntireRange) {
-    const std::string huge =
-        "200000-400000 rw-s 00000000 00:00 0\nKernelPageSize: 2048 kB\n"
-        "VmFlags: rd wr sh ht sd\n";
-    const std::string second =
-        "400000-600000 rw-s 00000000 00:00 0\nKernelPageSize: 2048 kB\n"
-        "VmFlags: rd wr sh ht\n";
+    const std::string huge = "200000-400000 rw-s 00000000 00:00 0\nKernelPageSize: 2048 kB\n"
+                             "VmFlags: rd wr sh ht sd\n";
+    const std::string second = "400000-600000 rw-s 00000000 00:00 0\nKernelPageSize: 2048 kB\n"
+                               "VmFlags: rd wr sh ht\n";
     std::istringstream all_huge(huge + second);
     EXPECT_TRUE(nixlMemosIsHugepageRange(0x201000, 0x3fe000, all_huge));
     std::istringstream missing_tail(huge);
     EXPECT_FALSE(nixlMemosIsHugepageRange(0x201000, 0x300000, missing_tail));
-    std::istringstream thp(
-        "200000-400000 rw-p 00000000 00:00 0\nKernelPageSize: 2048 kB\n"
-        "VmFlags: rd wr hg sd\n");
+    std::istringstream thp("200000-400000 rw-p 00000000 00:00 0\nKernelPageSize: 2048 kB\n"
+                           "VmFlags: rd wr hg sd\n");
     EXPECT_FALSE(nixlMemosIsHugepageRange(0x200000, 0x200000, thp));
-    std::istringstream ordinary(
-        "400000-600000 rw-p 00000000 00:00 0\nKernelPageSize: 4 kB\n"
-        "VmFlags: rd wr sd\n");
+    std::istringstream ordinary("400000-600000 rw-p 00000000 00:00 0\nKernelPageSize: 4 kB\n"
+                                "VmFlags: rd wr sd\n");
     EXPECT_FALSE(nixlMemosIsHugepageRange(0x400000, 0x200000, ordinary));
     std::istringstream mixed(huge + ordinary.str());
     EXPECT_FALSE(nixlMemosIsHugepageRange(0x200000, 0x300000, mixed));

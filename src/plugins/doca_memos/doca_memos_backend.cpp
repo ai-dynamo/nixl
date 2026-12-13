@@ -191,8 +191,9 @@ nixlDocaMemosEngine::parseInitParams(const nixl_b_params_t *params) {
         throw std::runtime_error(
             "DOCA_MEMOS: hugepage mode and layout creation require cache_layout_file");
     }
-    if (!cacheLayoutFile_.empty() && (!std::filesystem::path(cacheLayoutFile_).is_absolute() ||
-                                      nguid_.empty() || nguid_ == kDefaultNguid)) {
+    if (!cacheLayoutFile_.empty() &&
+        (!std::filesystem::path(cacheLayoutFile_).is_absolute() || nguid_.empty() ||
+         nguid_ == kDefaultNguid)) {
         throw std::runtime_error(
             "DOCA_MEMOS: a managed cache requires an absolute layout path and explicit NGUID");
     }
@@ -327,8 +328,7 @@ nixlDocaMemosEngine::initDocaDevice() {
         std::transform(nguid.begin(), nguid.end(), nguid.begin(), [](unsigned char digit) {
             return static_cast<char>(std::tolower(digit));
         });
-        const auto record =
-            std::string("nixl-memos-chunk-v1 ") + nguid + " " +
+        const auto record = std::string("nixl-memos-chunk-v1 ") + nguid + " " +
             (hugepageBuffers_ ? "hugetlb_2m" : "ordinary") + " " +
             (convertKeyTo128bit_ ? "hash" : "raw") + " " + std::to_string(chunkSize_) + "\n";
         if (createCacheLayout_) {
@@ -531,7 +531,8 @@ nixlDocaMemosEngine::registerMem(const nixlBlobDesc &mem,
     } else if (nixl_mem == DRAM_SEG && hugepageBuffers_) {
         std::ifstream maps("/proc/self/smaps");
         if (!nixlMemosIsHugepageRange(mem.addr, mem.len, maps)) {
-            NIXL_ERROR << "hugetlb_2m cache layout requires a verified 2 MiB hugetlb DRAM registration";
+            NIXL_ERROR
+                << "hugetlb_2m cache layout requires a verified 2 MiB hugetlb DRAM registration";
             return NIXL_ERR_INVALID_PARAM;
         }
         out = new nixlBackendMD(true);

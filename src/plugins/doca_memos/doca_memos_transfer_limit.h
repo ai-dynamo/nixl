@@ -36,9 +36,9 @@ nixlMemosReadQueueLimits(const std::filesystem::path &queue, uint64_t page_bytes
     const auto transfer_bytes = kib <= UINT32_MAX / 1024 ? kib * 1024 : 0;
     // Leave one page of headroom for an unaligned buffer. Select one fixed
     // chunk size for the backend so buffer alignment cannot change object keys.
-    const auto segment_bytes = page_bytes && max_segments >= 2 && max_segment_size >= page_bytes
-                                   ? (max_segments - 1) * page_bytes
-                                   : 0;
+    const auto segment_bytes = page_bytes && max_segments >= 2 && max_segment_size >= page_bytes ?
+        (max_segments - 1) * page_bytes :
+        0;
     return {transfer_bytes, segment_bytes};
 }
 
@@ -47,8 +47,8 @@ nixlMemosReadQueueLimits(const std::filesystem::path &queue, uint64_t page_bytes
 // account for every matching nvmeXcCnY controller queue.
 inline nixlMemosQueueLimits
 nixlMemosKernelQueueLimits(const std::string &device,
-                          uint64_t page_bytes,
-                          const std::filesystem::path &sysfs = "/sys") {
+                           uint64_t page_bytes,
+                           const std::filesystem::path &sysfs = "/sys") {
     std::error_code error;
     auto path = std::filesystem::canonical(device, error);
     const auto name = (error ? std::filesystem::path(device) : path).filename().string();
@@ -87,12 +87,14 @@ nixlMemosKernelQueueLimits(const std::string &device,
 
 inline uint32_t
 nixlMemosChunkSize(uint32_t namespace_max, nixlMemosQueueLimits limits, uint32_t override_bytes) {
-    if (namespace_max == 0 || (!override_bytes && (!limits.transferBytes || !limits.segmentBytes))) {
+    if (namespace_max == 0 ||
+        (!override_bytes && (!limits.transferBytes || !limits.segmentBytes))) {
         return 0;
     }
     const auto requested = override_bytes ? override_bytes : limits.segmentBytes;
     const auto size = std::min(uint64_t{namespace_max}, requested);
-    return static_cast<uint32_t>(limits.transferBytes ? std::min(size, limits.transferBytes) : size);
+    return static_cast<uint32_t>(limits.transferBytes ? std::min(size, limits.transferBytes) :
+                                                        size);
 }
 
 #endif // NIXL_DOCA_MEMOS_TRANSFER_LIMIT_H

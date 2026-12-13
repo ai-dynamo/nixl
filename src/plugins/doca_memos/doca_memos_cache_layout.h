@@ -41,8 +41,7 @@ nixlMemosIsHugepageRange(uintptr_t addr, size_t len, std::istream &maps) {
             correct_page_size = false;
         } else if (covers_next && line.compare(0, 15, "KernelPageSize:") == 0) {
             unsigned long long kib = 0;
-            correct_page_size =
-                std::sscanf(line.c_str(), "KernelPageSize: %llu kB", &kib) == 1 &&
+            correct_page_size = std::sscanf(line.c_str(), "KernelPageSize: %llu kB", &kib) == 1 &&
                 kib == nixlMemosHugepageBytes / 1024;
         } else if (covers_next && line.compare(0, 8, "VmFlags:") == 0) {
             if (!correct_page_size || (line + ' ').find(" ht ") == std::string::npos) {
@@ -92,7 +91,8 @@ nixlMemosCreateLayout(const std::filesystem::path &path, const std::string &reco
     }
     unlink(name.data());
     if (!error) {
-        const auto parent = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+        const auto parent =
+            path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
         const int dir = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (dir == -1) {
             error = errno;
