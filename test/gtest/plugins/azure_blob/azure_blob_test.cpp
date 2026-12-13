@@ -131,24 +131,12 @@ TEST_P(setupAzureBlobTestFixture, queryMemTest) {
     descs.addDesc(nixlBlobDesc(nixlBasicDesc(), "test-obj-key-1"));
     descs.addDesc(nixlBlobDesc(nixlBasicDesc(), "test-obj-key-nonexistent"));
     std::vector<nixl_query_resp_t> resp;
-    localBackendEngine_->queryMem(descs, resp);
+    EXPECT_EQ(localBackendEngine_->queryMem(descs, resp), NIXL_SUCCESS);
 
     EXPECT_EQ(resp.size(), 3);
     EXPECT_EQ(resp[0].has_value(), true);
     EXPECT_EQ(resp[1].has_value(), true);
     EXPECT_EQ(resp[2].has_value(), false);
-}
-
-// A blob that does not exist in an existing container is a normal miss:
-// queryMem succeeds and reports the blob as absent.
-TEST_P(setupAzureBlobTestFixture, queryMemMissingBlobIsMiss) {
-    nixl_reg_dlist_t descs(OBJ_SEG);
-    descs.addDesc(nixlBlobDesc(nixlBasicDesc(), "test-obj-key-never-written"));
-    std::vector<nixl_query_resp_t> resp;
-
-    EXPECT_EQ(localBackendEngine_->queryMem(descs, resp), NIXL_SUCCESS);
-    ASSERT_EQ(resp.size(), 1);
-    EXPECT_FALSE(resp[0].has_value());
 }
 
 // A container that does not exist is a configuration error, not a miss.
