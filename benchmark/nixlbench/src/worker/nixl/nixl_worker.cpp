@@ -427,6 +427,9 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         // Set DOCA_MEMOS backend parameters
         backend_params["device_name"] = xferBenchConfig::doca_memos_device_name;
         backend_params["num_tasks"] = std::to_string(xferBenchConfig::doca_memos_num_tasks);
+        if (xferBenchConfig::doca_memos_chunk_size != 0) {
+            backend_params["chunk_size"] = std::to_string(xferBenchConfig::doca_memos_chunk_size);
+        }
         if (!xferBenchConfig::doca_memos_nguid.empty()) {
             backend_params["nguid"] = xferBenchConfig::doca_memos_nguid;
         }
