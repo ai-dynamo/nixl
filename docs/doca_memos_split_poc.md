@@ -14,16 +14,26 @@ payload copies, stored headers, manifests or internal metadata validation.
 - Chunk 0 keeps the original resolved key, K.
 - Continuation i uses BLAKE2b-128 of `"nixl-memos-chunk-v1" || key_length_u8 || K || i_le64`.
   This reuses the existing libb2 dependency and produces a 16-byte key.
-- At initialization, discover the namespace maximum value length (MXVL) through
-  DOCA and the kernel single-command transfer limit from the NVMe queue's
-  `max_hw_sectors_kb`. Default chunk bytes are the smaller of these limits.
+- Automatic sizing uses the smallest of the namespace maximum value length
+  (MXVL), the NVMe queue's `max_hw_sectors_kb` byte limit, and
+  `(max_segments - 1) × base page size`. The one-page margin covers an
+  unaligned buffer. For 128 segments and 4 KiB pages, the segment cap is
+  508 KiB. The calculation requires `max_segment_size` to cover a base page.
+  A managed cache with `buffer_layout=hugetlb_2m` uses the same calculation
+  with 2 MiB pages, subject to the queue accepting a segment that large.
+  On the tested CMX queue geometry, this preserves the 8 MiB chunk size.
+  NIXL checks the entire host registration in Linux `/proc/self/smaps` and
+  accepts only explicit 2 MiB hugetlb mappings, including staging buffers.
   Standard `/dev/ngXnY` and `/dev/nvmeXnY` names and resolvable aliases are
-  supported; discovery uses `/sys/block/nvmeXnY/queue/max_hw_sectors_kb`.
+  supported. For multipath, the backend checks the namespace head and all
+  matching controller queues so a path change cannot change chunk boundaries.
 - Optional backend initialization parameter `chunk_size` (advertised default `0`,
   meaning automatic discovery) overrides chunk bytes when nonzero,
-  capped by both discovered limits. If the kernel limit is unavailable, an
-  explicit override is required and is capped by MXVL; the caller must ensure
-  it fits the actual transport. A zero namespace maximum is rejected.
+  capped by MXVL and the known kernel byte limit in unmanaged mode. Use an
+  explicit value if discovery cannot establish both limits in unmanaged mode,
+  and ensure it fits the buffers and controller paths in use. Managed caches
+  require discovery and reject explicit values above the selected safe limit.
+  A zero namespace maximum is rejected.
   NIXLBench submits logical objects without specifying chunk size.
 - EXIST checks only K using the upstream backend's device query.
 - READ/WRITE succeed only when all children succeed. Missing reads return the
@@ -54,6 +64,24 @@ continuations after a size change. Concurrent updates may mix chunks. EXIST can
 succeed while a continuation is absent. A failed read may already have modified
 part of the destination. Use freshly populated test values; existing unsplit
 large values are not migrated.
+
+### Persisting the layout
+
+Set the same absolute `cache_layout_file` on every participant, on a durable
+volume shared by all writers and readers of that cache. Give each namespace
+and application key space its own file. Set the actual namespace `nguid`.
+For a fresh cache, start one backend with `cache_layout_create=true`. NIXL
+creates the record without overwriting an existing file. Start all subsequent
+backends with `cache_layout_create=false` (the default).
+
+Use `buffer_layout=hugetlb_2m` for a cache that guarantees 2 MiB hugepages,
+or `buffer_layout=ordinary` for a cache using the base-page limit. Leave
+`chunk_size=0` for automatic sizing. NIXL records the namespace, buffer layout,
+key encoding and effective chunk size. Restart fails when the record is absent
+or differs from the resolved configuration. Keep explicit overrides identical
+across participants if used. Reinitialize with a new key space to change layout.
+These backend parameters can be set in the LMCache-MP `backend_params` or the
+SGLang `[plugin.doca_memos]` block.
 
 ## Verification
 

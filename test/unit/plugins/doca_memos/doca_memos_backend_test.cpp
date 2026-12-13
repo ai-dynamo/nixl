@@ -17,7 +17,10 @@
 
 #include <gtest/gtest.h>
 #include <array>
+#include "doca_memos_cache_layout.h"
 #include "doca_memos_transfer_limit.h"
+
+#include <sstream>
 #include <initializer_list>
 #include <algorithm>
 #include <memory>
@@ -2517,29 +2520,91 @@ TEST(MemosTransferLimitTest, DiscoveryAndOverride) {
         std::filesystem::path(::testing::TempDir()) / ("memos-sysfs-" + std::to_string(getpid()));
     const auto queue = root / "block/nvme987n1/queue";
     std::filesystem::create_directories(queue);
+    std::filesystem::create_directories(root / "class/block");
     const auto attr = queue / "max_hw_sectors_kb";
     {
         std::ofstream out(attr);
         out << "16384\n";
     }
-    const auto limit = nixlMemosKernelTransferLimit("/dev/ng987n1", root);
-    EXPECT_EQ(limit, 16u * 1024 * 1024);
-    EXPECT_EQ(nixlMemosKernelTransferLimit("/dev/nvme987n1", root), limit);
-    EXPECT_EQ(nixlMemosChunkSize(32u << 20, limit, 0), 16u << 20);
-    EXPECT_EQ(nixlMemosChunkSize(32u << 20, limit, 4u << 20), 4u << 20);
-    EXPECT_EQ(nixlMemosChunkSize(32u << 20, limit, 64u << 20), 16u << 20);
-    EXPECT_EQ(nixlMemosChunkSize(8u << 20, limit, 0), 8u << 20);
-    EXPECT_EQ(nixlMemosChunkSize(32u << 20, 0, 0), 0u);
-    EXPECT_EQ(nixlMemosChunkSize(32u << 20, 0, 4u << 20), 4u << 20);
-    EXPECT_EQ(nixlMemosChunkSize(0, limit, 0), 0u);
-    EXPECT_EQ(nixlMemosKernelTransferLimit("/dev/unknown", root), 0u);
+    std::ofstream(queue / "max_segments") << "128\n";
+    std::ofstream(queue / "max_segment_size") << "65536\n";
+    const auto limits = nixlMemosKernelQueueLimits("/dev/ng987n1", 4096, root);
+    EXPECT_EQ(limits.transferBytes, 16u << 20);
+    EXPECT_EQ(limits.segmentBytes, 508u << 10);
+    EXPECT_EQ(nixlMemosKernelQueueLimits("/dev/nvme987n1", 4096, root).segmentBytes,
+              limits.segmentBytes);
+    EXPECT_EQ(nixlMemosChunkSize(32u << 20, limits, 0), 508u << 10);
+    std::ofstream(queue / "max_segment_size") << "4294967295\n";
+    const auto huge_limits =
+        nixlMemosKernelQueueLimits("/dev/ng987n1", nixlMemosHugepageBytes, root);
+    EXPECT_EQ(nixlMemosChunkSize(8u << 20, huge_limits, 0), 8u << 20);
+    EXPECT_EQ(nixlMemosChunkSize(32u << 20, limits, 4u << 20), 4u << 20);
+    EXPECT_EQ(nixlMemosChunkSize(32u << 20, limits, 64u << 20), 16u << 20);
+    EXPECT_EQ(nixlMemosChunkSize(256u << 10, limits, 0), 256u << 10);
+    EXPECT_EQ(nixlMemosChunkSize(32u << 20, {65536, limits.segmentBytes}, 0), 65536u);
+    EXPECT_EQ(nixlMemosChunkSize(32u << 20, {}, 0), 0u);
+    EXPECT_EQ(nixlMemosChunkSize(32u << 20, {}, 4u << 20), 4u << 20);
+    EXPECT_EQ(nixlMemosChunkSize(0, limits, 0), 0u);
+    EXPECT_EQ(nixlMemosKernelQueueLimits("/dev/unknown", 4096, root).transferBytes, 0u);
+    EXPECT_EQ(nixlMemosKernelQueueLimits("/dev/ng987n1", 0, root).segmentBytes, 0u);
+    const auto path_queue = root / "class/block/nvme987c88n1/queue";
+    std::filesystem::create_directories(path_queue);
+    std::ofstream(path_queue / "max_hw_sectors_kb") << "4096\n";
+    std::ofstream(path_queue / "max_segments") << "64\n";
+    std::ofstream(path_queue / "max_segment_size") << "65536\n";
+    const auto multipath = nixlMemosKernelQueueLimits("/dev/ng987n1", 4096, root);
+    EXPECT_EQ(multipath.transferBytes, 4u << 20);
+    EXPECT_EQ(nixlMemosChunkSize(32u << 20, multipath, 0), 252u << 10);
+    std::filesystem::remove(path_queue / "max_segments");
+    const auto unknown_segments = nixlMemosKernelQueueLimits("/dev/ng987n1", 4096, root);
+    EXPECT_EQ(nixlMemosChunkSize(32u << 20, unknown_segments, 0), 0u);
+    EXPECT_EQ(nixlMemosChunkSize(32u << 20, unknown_segments, 4u << 20), 4u << 20);
     {
         std::ofstream out(attr);
         out << "invalid\n";
     }
-    EXPECT_EQ(nixlMemosKernelTransferLimit("/dev/ng987n1", root), 0u);
+    EXPECT_EQ(nixlMemosKernelQueueLimits("/dev/ng987n1", 4096, root).transferBytes, 0u);
     std::filesystem::remove_all(root);
-    EXPECT_EQ(nixlMemosKernelTransferLimit("/dev/ng987n1", root), 0u);
+    EXPECT_EQ(nixlMemosKernelQueueLimits("/dev/ng987n1", 4096, root).transferBytes, 0u);
+}
+
+TEST(MemosCacheLayoutTest, OpenRejectsMissingAndChangedLayouts) {
+    const auto file =
+        std::filesystem::path(::testing::TempDir()) / ("memos-layout-" + std::to_string(getpid()));
+    const std::string initial = "nixl-memos-chunk-v1 0001 hugetlb_2m hash 8388608\n";
+    const std::string changed = "nixl-memos-chunk-v1 0001 ordinary hash 520192\n";
+    EXPECT_FALSE(nixlMemosMatchesLayout(file, initial));
+    ASSERT_FALSE(nixlMemosCreateLayout(file, initial));
+    EXPECT_TRUE(nixlMemosMatchesLayout(file, initial));
+    EXPECT_FALSE(nixlMemosMatchesLayout(file, changed));
+    EXPECT_EQ(nixlMemosCreateLayout(file, changed), std::errc::file_exists);
+    EXPECT_TRUE(nixlMemosMatchesLayout(file, initial));
+    std::ofstream(file, std::ios::app) << "unexpected\n";
+    EXPECT_FALSE(nixlMemosMatchesLayout(file, initial));
+    std::filesystem::remove(file);
+}
+
+TEST(MemosCacheLayoutTest, RequiresExplicitHugepagesForEntireRange) {
+    const std::string huge =
+        "200000-400000 rw-s 00000000 00:00 0\nKernelPageSize: 2048 kB\n"
+        "VmFlags: rd wr sh ht sd\n";
+    const std::string second =
+        "400000-600000 rw-s 00000000 00:00 0\nKernelPageSize: 2048 kB\n"
+        "VmFlags: rd wr sh ht\n";
+    std::istringstream all_huge(huge + second);
+    EXPECT_TRUE(nixlMemosIsHugepageRange(0x201000, 0x3fe000, all_huge));
+    std::istringstream missing_tail(huge);
+    EXPECT_FALSE(nixlMemosIsHugepageRange(0x201000, 0x300000, missing_tail));
+    std::istringstream thp(
+        "200000-400000 rw-p 00000000 00:00 0\nKernelPageSize: 2048 kB\n"
+        "VmFlags: rd wr hg sd\n");
+    EXPECT_FALSE(nixlMemosIsHugepageRange(0x200000, 0x200000, thp));
+    std::istringstream ordinary(
+        "400000-600000 rw-p 00000000 00:00 0\nKernelPageSize: 4 kB\n"
+        "VmFlags: rd wr sd\n");
+    EXPECT_FALSE(nixlMemosIsHugepageRange(0x400000, 0x200000, ordinary));
+    std::istringstream mixed(huge + ordinary.str());
+    EXPECT_FALSE(nixlMemosIsHugepageRange(0x200000, 0x300000, mixed));
 }
 
 TEST_F(DocMemosBackendTest, UnknownTransferLimitRequiresOverride) {

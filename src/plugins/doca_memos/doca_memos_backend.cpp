@@ -16,7 +16,10 @@
  */
 
 #include "doca_memos_backend.h"
+#include "doca_memos_cache_layout.h"
 #include "doca_memos_transfer_limit.h"
+
+#include <unistd.h>
 
 #include "common/backend.h"
 #include "common/nixl_log.h"
@@ -24,6 +27,7 @@
 
 #include <absl/strings/str_format.h>
 #include <charconv>
+#include <cctype>
 #include <iomanip>
 #include <memory>
 #include <algorithm>
@@ -142,6 +146,9 @@ nixlDocaMemosEngine::getPluginParams() {
     return {{"device_name", ""},
             {"num_tasks", std::to_string(kDefaultNumTasks)},
             {"chunk_size", "0"}, // Automatic transfer-limit discovery.
+            {"buffer_layout", "ordinary"},
+            {"cache_layout_file", ""},
+            {"cache_layout_create", "false"},
             {"nguid", kDefaultNguid},
             {"convert_key_to_128bit", "false"}};
 }
@@ -172,6 +179,23 @@ nixlDocaMemosEngine::parseInitParams(const nixl_b_params_t *params) {
     nguid_ = nixl::getBackendParamDefaulted(params, "nguid", std::string(kDefaultNguid));
     convertKeyTo128bit_ = nixl::getBackendParamDefaulted(params, "convert_key_to_128bit", false);
     chunkSize_ = nixl::getBackendParamDefaulted<uint32_t>(params, "chunk_size", 0);
+    const auto layout =
+        nixl::getBackendParamDefaulted(params, "buffer_layout", std::string("ordinary"));
+    if (layout != "ordinary" && layout != "hugetlb_2m") {
+        throw std::runtime_error("DOCA_MEMOS: buffer_layout must be ordinary or hugetlb_2m");
+    }
+    hugepageBuffers_ = layout == "hugetlb_2m";
+    cacheLayoutFile_ = nixl::getBackendParamDefaulted(params, "cache_layout_file", std::string());
+    createCacheLayout_ = nixl::getBackendParamDefaulted(params, "cache_layout_create", false);
+    if (cacheLayoutFile_.empty() && (hugepageBuffers_ || createCacheLayout_)) {
+        throw std::runtime_error(
+            "DOCA_MEMOS: hugepage mode and layout creation require cache_layout_file");
+    }
+    if (!cacheLayoutFile_.empty() && (!std::filesystem::path(cacheLayoutFile_).is_absolute() ||
+                                      nguid_.empty() || nguid_ == kDefaultNguid)) {
+        throw std::runtime_error(
+            "DOCA_MEMOS: a managed cache requires an absolute layout path and explicit NGUID");
+    }
 
     if (!params || !params->count("nguid")) {
         NIXL_WARN << "Using default nguid (all zeros); set 'nguid' to override";
@@ -281,19 +305,59 @@ nixlDocaMemosEngine::initDocaDevice() {
         cleanupDocaResources();
         return NIXL_ERR_BACKEND;
     }
-    const auto kernel_limit = nixlMemosKernelTransferLimit(deviceName_);
-    chunkSize_ = nixlMemosChunkSize(maxValueLen_, kernel_limit, chunkSize_);
+    const long page_size = sysconf(_SC_PAGESIZE);
+    const auto base_page_size = page_size > 0 ? static_cast<uint64_t>(page_size) : 0;
+    const auto buffer_page_size = hugepageBuffers_ ? nixlMemosHugepageBytes : base_page_size;
+    const auto limits = nixlMemosKernelQueueLimits(deviceName_, buffer_page_size);
+    if (cacheLayoutFile_.empty()) {
+        chunkSize_ = nixlMemosChunkSize(maxValueLen_, limits, chunkSize_);
+    } else {
+        const auto safe_size = nixlMemosChunkSize(maxValueLen_, limits, 0);
+        if (!chunkSize_) {
+            chunkSize_ = safe_size;
+        }
+        if (!chunkSize_ || chunkSize_ > safe_size) {
+            NIXL_ERROR << "Cache layout exceeds the safe transfer limit of " << safe_size
+                       << " bytes for the configured buffer layout";
+            cleanupDocaResources();
+            return NIXL_ERR_INVALID_PARAM;
+        }
+
+        auto nguid = nguid_;
+        std::transform(nguid.begin(), nguid.end(), nguid.begin(), [](unsigned char digit) {
+            return static_cast<char>(std::tolower(digit));
+        });
+        const auto record =
+            std::string("nixl-memos-chunk-v1 ") + nguid + " " +
+            (hugepageBuffers_ ? "hugetlb_2m" : "ordinary") + " " +
+            (convertKeyTo128bit_ ? "hash" : "raw") + " " + std::to_string(chunkSize_) + "\n";
+        if (createCacheLayout_) {
+            const auto error = nixlMemosCreateLayout(cacheLayoutFile_, record);
+            if (error) {
+                NIXL_ERROR << "Cannot create cache layout " << cacheLayoutFile_ << ": "
+                           << error.message();
+                cleanupDocaResources();
+                return NIXL_ERR_BACKEND;
+            }
+        } else if (!nixlMemosMatchesLayout(cacheLayoutFile_, record)) {
+            NIXL_ERROR << "Cache layout missing or incompatible: " << cacheLayoutFile_
+                       << "; expected " << record;
+            cleanupDocaResources();
+            return NIXL_ERR_INVALID_PARAM;
+        }
+    }
     if (chunkSize_ == 0) {
-        NIXL_ERROR << "Cannot determine NVMe-KV transfer limit; provide chunk_size explicitly "
-                      "and ensure the namespace maximum value length is nonzero";
+        NIXL_ERROR << "Cannot determine NVMe-KV transfer or segment limit; provide chunk_size "
+                      "explicitly and ensure the namespace maximum value length is nonzero";
         cleanupDocaResources();
         return NIXL_ERR_BACKEND;
     }
-    if (kernel_limit == 0) {
+    if (limits.transferBytes == 0) {
         NIXL_WARN << "Kernel transfer limit unavailable; using explicit chunk_size capped by MXVL";
     }
     NIXL_INFO << "Device max value length: " << maxValueLen_
-              << " bytes, kernel transfer limit: " << kernel_limit
+              << " bytes, kernel transfer limit: " << limits.transferBytes
+              << " bytes, buffer-page segment limit: " << limits.segmentBytes
               << " bytes, effective chunk size: " << chunkSize_ << " bytes";
 
     return NIXL_SUCCESS;
@@ -464,6 +528,13 @@ nixlDocaMemosEngine::registerMem(const nixlBlobDesc &mem,
 
         NIXL_DEBUG << "Registered OBJ_SEG memory with devId: " << mem.devId;
         out = kv_md.release();
+    } else if (nixl_mem == DRAM_SEG && hugepageBuffers_) {
+        std::ifstream maps("/proc/self/smaps");
+        if (!nixlMemosIsHugepageRange(mem.addr, mem.len, maps)) {
+            NIXL_ERROR << "hugetlb_2m cache layout requires a verified 2 MiB hugetlb DRAM registration";
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        out = new nixlBackendMD(true);
     } else {
         out = nullptr;
     }
@@ -473,11 +544,7 @@ nixlDocaMemosEngine::registerMem(const nixlBlobDesc &mem,
 
 nixl_status_t
 nixlDocaMemosEngine::deregisterMem(nixlBackendMD *meta) {
-    nixlDocaMemosMetadata *kv_md = static_cast<nixlDocaMemosMetadata *>(meta);
-    if (kv_md) {
-        NIXL_DEBUG << "Deregistered memory with devId: " << kv_md->devId;
-    }
-    delete kv_md;
+    delete meta;
 
     return NIXL_SUCCESS;
 }
@@ -512,10 +579,14 @@ nixlDocaMemosEngine::prepXfer(const nixl_xfer_op_t &operation,
     }
 
     auto req_h = std::make_unique<nixlDocaMemosBackendReqH>(0);
-    // PoC: all writers/readers must use the same chunk size. No stored metadata.
+    // All writers and readers of a cache share the same chunk boundaries.
     const size_t chunk_size = chunkSize_;
     for (int i = 0; i < desc_count; i++) {
         const auto &local_desc = local[i];
+        if (hugepageBuffers_ && !local_desc.metadataP) {
+            NIXL_ERROR << "Missing verified hugetlb registration for transfer";
+            return NIXL_ERR_INVALID_PARAM;
+        }
         if (local_desc.len > chunk_size && maxKeyLen_ < DOCA_MEMOS_MAX_OBJECT_KEY_LEN) {
             return NIXL_ERR_INVALID_PARAM; // Continuations use full-width keys.
         }
