@@ -491,9 +491,11 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
                         nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::LOCAL |
                             nixl_backend_capability_t::NOTIF),
       progress_thread_enabled_(init_params->enableProgTh),
+      progress_thread_delay_(std::chrono::microseconds(init_params->pthrDelay)),
+      progress_adaptive_(false),
       progress_spin_window_(NIXL_LIBFABRIC_DEFAULT_PROGRESS_SPIN_US),
-      progress_idle_sleep_(init_params->pthrDelay ? init_params->pthrDelay :
-                                                    NIXL_LIBFABRIC_DEFAULT_PROGRESS_IDLE_US),
+      progress_idle_sleep_(NIXL_LIBFABRIC_DEFAULT_PROGRESS_IDLE_US),
+      progress_nudge_interval_(NIXL_LIBFABRIC_DEFAULT_PROGRESS_NUDGE_US),
       rail_manager_(NIXL_LIBFABRIC_DEFAULT_STRIPING_THRESHOLD, getCustomParams()),
       post_thread_count_(NIXL_LIBFABRIC_DEFAULT_POST_THREADS),
       post_split_batch_size_(NIXL_LIBFABRIC_DEFAULT_POST_SPLIT_BATCH_SIZE),
@@ -591,16 +593,33 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
             LibfabricUtils::getCustomIntParam(
                 getCustomParams(), "post_queue_size", post_queue_size);
 
-            size_t spin_us = progress_spin_window_.count();
-            size_t idle_us = progress_idle_sleep_.count();
-            LibfabricUtils::getCustomIntParam(getCustomParams(), "progress_spin_us", spin_us);
-            LibfabricUtils::getCustomIntParam(getCustomParams(), "progress_idle_us", idle_us);
-            progress_spin_window_ = std::chrono::microseconds(spin_us);
-            progress_idle_sleep_ = std::chrono::microseconds(idle_us);
+            // Adaptive pacing is opt-in and replaces the continuous polling of pthrDelay 0 only;
+            // a non-zero pthrDelay keeps its fixed sleep
+            size_t adaptive = 0;
+            LibfabricUtils::getCustomIntParam(getCustomParams(), "progress_adaptive", adaptive);
+            if (adaptive && progress_thread_delay_.count() != 0) {
+                NIXL_WARN << "progress_adaptive applies only with a progress thread delay of 0; "
+                          << "keeping the fixed delay of " << progress_thread_delay_.count()
+                          << " us";
+            }
+            progress_adaptive_ = adaptive && progress_thread_delay_.count() == 0;
+            if (progress_adaptive_) {
+                size_t spin_us = progress_spin_window_.count();
+                size_t idle_us = progress_idle_sleep_.count();
+                LibfabricUtils::getCustomIntParam(getCustomParams(), "progress_spin_us", spin_us);
+                LibfabricUtils::getCustomIntParam(getCustomParams(), "progress_idle_us", idle_us);
+                size_t nudge_us = progress_nudge_interval_.count();
+                LibfabricUtils::getCustomIntParam(getCustomParams(), "progress_nudge_us", nudge_us);
+                progress_spin_window_ = std::chrono::microseconds(spin_us);
+                progress_idle_sleep_ = std::chrono::microseconds(idle_us);
+                progress_nudge_interval_ = std::chrono::microseconds(nudge_us);
+            }
 
             for (size_t i = 0; i < rail_manager_.getNumRails(); ++i) {
                 rail_manager_.getRail(i).setProgressThreadEnabled(true);
-                rail_manager_.getRail(i).setProgressWaker(&progress_waker_);
+                // Only adaptive pacing sleeps on the waker; without it rails never kick
+                rail_manager_.getRail(i).setProgressWaker(progress_adaptive_ ? &progress_waker_ :
+                                                                               nullptr);
                 if (!rail_manager_.getRail(i).initPostQueue(post_queue_size)) {
                     NIXL_ERROR << "Failed to initialize post-queue for rail " << i;
                     throw std::runtime_error("Failed to initialize the rail manager: unable to "
@@ -608,10 +627,17 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
                 }
             }
 
-            NIXL_INFO << "Starting Progress thread for rails: spin "
-                      << progress_spin_window_.count() << " us after activity, then idle sleep "
-                      << progress_idle_sleep_.count() << " us"
-                      << (progress_idle_sleep_.count() ? "" : " (polls continuously)");
+            if (progress_adaptive_) {
+                NIXL_INFO << "Starting Progress thread for rails, adaptive: spin "
+                          << progress_spin_window_.count() << " us after activity, then idle sleep "
+                          << progress_idle_sleep_.count() << " us"
+                          << (progress_idle_sleep_.count() ? "" : " (polls continuously)")
+                          << ", nudge on application poll at most every "
+                          << progress_nudge_interval_.count() << " us";
+            } else {
+                NIXL_INFO << "Starting Progress thread for rails with delay: "
+                          << progress_thread_delay_.count() << " microseconds";
+            }
             progress_thread_stop_ = false;
             progress_thread_ = std::thread(&nixlLibfabricEngine::progressThread, this);
 
@@ -1746,6 +1772,8 @@ nixlLibfabricEngine::checkXfer(nixlBackendReqH *handle) const {
             NIXL_ERROR << "Failed to progress rails in checkXfer";
             return progress_status;
         }
+    } else {
+        nudgeProgressThread();
     }
 
     // Then check for completions after processing any pending completions
@@ -2088,6 +2116,8 @@ nixlLibfabricEngine::getNotifs(notif_list_t &notif_list) {
             NIXL_ERROR << "Failed to progress rails in getNotifs";
             return progress_status;
         }
+    } else {
+        nudgeProgressThread();
     }
 
     // Then check for available notifications after processing completions
@@ -2116,8 +2146,41 @@ nixlLibfabricEngine::getNotifs(notif_list_t &notif_list) {
  * Progress Thread Function (Data Rails Only)
  *****************************************/
 
-// Progress thread for the rail CQs. The efa provider has no CQ wait object, so the thread polls
-// while there is work and sleeps on a timer once idle:
+// Progress thread for the rail CQs: adaptive pacing when opted in, else the fixed delay
+nixl_status_t
+nixlLibfabricEngine::progressThread() {
+    return progress_adaptive_ ? progressThreadAdaptive() : progressThreadFixedDelay();
+}
+
+// Fixed delay (default): polls the rails and sleeps pthrDelay after each pass that reaped no
+// completions; a pthrDelay of 0 polls continuously
+nixl_status_t
+nixlLibfabricEngine::progressThreadFixedDelay() {
+    NIXL_DEBUG << "PT: Thread started successfully for rails only";
+    // Main progress loop - continuously process completions only on rails
+    while (!progress_thread_stop_.load()) {
+        // Process completions only on rails (non-blocking)
+        bool any_completions = false;
+        // Target-side shm CUDA IPC copies run here and need the device of the targeted VRAM
+        nixl_status_t status =
+            rail_manager_.progressActiveRails(nixlLibfabricRailManager::ProgressCudaDevice::Set);
+        if (status == NIXL_SUCCESS) {
+            any_completions = true;
+            NIXL_DEBUG << "PT: Processed completions on rails";
+        } else if (status != NIXL_IN_PROG && status != NIXL_SUCCESS) {
+            NIXL_ERROR << "PT: Failed to process completions on rails";
+            // Don't return error, continue for robustness
+        }
+        if (!any_completions) {
+            std::this_thread::sleep_for(progress_thread_delay_);
+        }
+    }
+    NIXL_DEBUG << "PT: Thread exiting cleanly";
+    return NIXL_SUCCESS;
+}
+
+// Adaptive pacing (opt-in, progress_adaptive=1 with pthrDelay 0). The efa provider has no CQ wait
+// object, so the thread polls while there is work and sleeps on a timer once idle:
 //  - a pass made progress if it reaped completions or posted queued work, or if an application
 //    thread queued work or sent a message since the last pass
 //  - a WRITE or READ in flight also keeps the thread polling, but only for
@@ -2129,7 +2192,7 @@ nixlLibfabricEngine::getNotifs(notif_list_t &notif_list) {
 //  - then it sleeps up to progress_idle_sleep_ at a time; queueing work or sending wakes it at
 //    once, but an inbound message that nothing on this side expects waits for the sleep to end
 nixl_status_t
-nixlLibfabricEngine::progressThread() {
+nixlLibfabricEngine::progressThreadAdaptive() {
     NIXL_DEBUG << "PT: Thread started successfully for rails only";
     using clock = std::chrono::steady_clock;
     constexpr std::chrono::microseconds inflight_spin(NIXL_LIBFABRIC_PROGRESS_INFLIGHT_SPIN_US);

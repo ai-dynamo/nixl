@@ -429,6 +429,33 @@ public:
         }
     }
 
+    /**
+     * @brief Wake a sleeping progress thread for one pass, at most once per interval.
+     *
+     * Unlike kick(), a nudge does not count as activity: if the pass finds nothing the thread
+     * sleeps again at once. Called when the application asks for notifications or completions,
+     * so an agent that someone is waiting on reaps an inbound message without waiting out the
+     * whole sleep. A nudge that races with the thread going to sleep is dropped; the caller's
+     * next poll nudges again.
+     */
+    void
+    nudge(std::chrono::nanoseconds interval) {
+        if (!sleeping_.load(std::memory_order_seq_cst)) {
+            return; // polling already
+        }
+        const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count();
+        int64_t last = last_nudge_ns_.load(std::memory_order_relaxed);
+        if (now - last < interval.count() ||
+            !last_nudge_ns_.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+            return; // nudged recently, or another thread just did
+        }
+        nudged_.store(true, std::memory_order_seq_cst);
+        { std::lock_guard<std::mutex> lock(mutex_); }
+        cv_.notify_one();
+    }
+
     /** Return whether kick() was called since the last call, and reset it */
     bool
     consumeKick() {
@@ -440,13 +467,19 @@ public:
     sleepFor(std::chrono::microseconds duration) {
         std::unique_lock<std::mutex> lock(mutex_);
         sleeping_.store(true, std::memory_order_seq_cst);
-        cv_.wait_for(lock, duration, [this] { return kicked_.load(std::memory_order_seq_cst); });
+        cv_.wait_for(lock, duration, [this] {
+            return kicked_.load(std::memory_order_seq_cst) ||
+                nudged_.load(std::memory_order_seq_cst);
+        });
+        nudged_.store(false, std::memory_order_relaxed);
         sleeping_.store(false, std::memory_order_relaxed);
     }
 
 private:
     std::atomic<bool> kicked_{false};
     std::atomic<bool> sleeping_{false};
+    std::atomic<bool> nudged_{false};
+    std::atomic<int64_t> last_nudge_ns_{0};
     std::mutex mutex_;
     std::condition_variable cv_;
 };

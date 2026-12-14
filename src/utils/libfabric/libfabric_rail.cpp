@@ -959,8 +959,10 @@ nixlLibfabricRail::progressCompletionQueue() {
         }
     }
 
-    // Posting counts as progress, so the progress thread does not sleep right after a post
-    return (ret > 0 || posted > 0) ? NIXL_SUCCESS : NIXL_IN_PROG;
+    // With adaptive pacing (a waker is attached) posting counts as progress, so the progress
+    // thread does not sleep right after a post
+    const bool counts_as_progress = ret > 0 || (progress_waker_ && posted > 0);
+    return counts_as_progress ? NIXL_SUCCESS : NIXL_IN_PROG;
 }
 
 void
