@@ -78,6 +78,9 @@ if [ -n "$msrv_selected_python" ]; then
     msrv_python_key=$(printf '%s\n' "$msrv_selected_python" | sha256sum)
     msrv_build_venv="$CARGO_TARGET_DIR/python${msrv_python_version/.}-peer-build-venvs/${msrv_python_key%% *}"
 fi
+msrv_build_venv=$(realpath -m -- "${NIXL_STORE_BUILD_VENV:-$msrv_build_venv}")
+# Nested runner tests create their own build environments.
+unset NIXL_STORE_BUILD_VENV
 if ! "$msrv_build_venv/bin/python" -c 'import sys; sys.exit(sys.prefix == sys.base_prefix)' 2>/dev/null; then
     "$msrv_python" -m venv --clear "$msrv_build_venv"
 fi

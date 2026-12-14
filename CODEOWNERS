@@ -54,9 +54,9 @@ CODEOWNERS @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/nixl-maintainers
 /benchmark @aranadive @ovidiusm @brminich @ai-dynamo/nixl-maintainers
 
 # Libfabric Plugins
-/src/plugins/libfabric* @ovidiusm @amitrad-aws @akkart-aws @fengjica @oa-aws @rongbingzhou
-/src/utils/libfabric @ovidiusm @amitrad-aws @akkart-aws @fengjica @oa-aws @rongbingzhou
-/test/unit/utils/libfabric @ovidiusm @amitrad-aws @akkart-aws @fengjica @oa-aws @rongbingzhou
+/src/plugins/libfabric* @ovidiusm @amitrad-aws @akkart-aws @oa-aws @rongbingzhou
+/src/utils/libfabric @ovidiusm @amitrad-aws @akkart-aws @oa-aws @rongbingzhou
+/test/unit/utils/libfabric @ovidiusm @amitrad-aws @akkart-aws @oa-aws @rongbingzhou
 
 # GPUNetIO Plugin
 /src/plugins/gpunetio @hbadihi @Artemy-Mellanox @ai-dynamo/nixl-maintainers

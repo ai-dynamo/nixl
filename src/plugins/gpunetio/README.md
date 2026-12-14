@@ -220,7 +220,8 @@ MCST ordering requires a QP that actually reports `need_mcst=true`; forcing the
 branch on an H20 only checks queue mechanics and buffer integrity.
 An unsuccessful or abandoned operation must be failed and its resources kept
 until the engine is safely torn down. For a standard GET example, see
-`benchmark/nixlbench` with `--use_device_api --backend GPUNETIO --op_type READ`.
+`benchmark/nixlbench` with `--use_device_api --backend GPUNETIO --op_type READ`; add
+`--device_api_mixed` to also post host READs through the same backend while the GETs run.
 
 ## Example
 

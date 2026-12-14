@@ -25,8 +25,7 @@ public:
     // `(region base, device, world rank, registered bytes)`
     using peer_info_t = std::tuple<uint64_t, int, int, uint64_t>;
 
-    buffer(int64_t num_buffer_bytes,
-           bool allow_multiple_reduction,
+    buffer(bool allow_multiple_reduction,
            bool use_fp8_dispatch,
            bool prefer_overlap_with_compute,
            int num_cpu_timeout_secs, int num_gpu_timeout_secs,
@@ -34,7 +33,9 @@ public:
            int max_num_scaleout_ranks, int max_num_scaleup_ranks,
            int world_rank,
            int num_nixl_channels, const std::string& agent_name_prefix,
-           int num_experts_per_rank, int num_launch_sms);
+           int num_experts_per_rank, int num_launch_sms,
+           int num_max_tokens_per_rank, int hidden, int num_topk,
+           int num_zero_copy_slots);
 
     ~buffer() noexcept;
 
@@ -102,19 +103,30 @@ public:
     static int get_max_num_fp8_sf_packs(int hidden);
 
     // Dispatch and combine share RECEIVE at the start and SEND at the end, each sized for the larger requirement.
-    // A declared one-domain maximum needs only scale-up RECEIVE storage.
+    // A declared one-domain maximum also reserves a compact buffer for small combine calls.
     static std::tuple<int64_t, int64_t> get_buffer_arena_sizes(int num_max_tokens_per_rank, int hidden, int num_topk,
                                                                bool allow_multiple_reduction, bool use_fp8_dispatch,
                                                                int num_scaleout_ranks, int num_scaleup_ranks);
 
     int64_t get_send_buffer_offset(int num_max_tokens_per_rank, int hidden, int num_topk) const;
 
-    // Buffer size for a declared maximum world (the committed extent's sub-layouts are prefixes of the maximum ones)
+    static int64_t get_direct_combine_bytes(int num_max_tokens_per_rank, int hidden, int num_topk,
+                                            int max_num_scaleout_ranks, int max_num_scaleup_ranks,
+                                            bool allow_multiple_reduction);
+    void* get_small_combine_buffer(int num_max_tokens_per_rank, int hidden, int num_topk) const;
+
+    static int64_t get_zero_copy_slot_bytes(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
+                                           int num_max_tokens_per_rank, int hidden, int num_topk,
+                                           bool use_fp8_dispatch);
+
+    // Includes the output slots; the committed extent's communication sub-layouts are prefixes of the maximum ones.
     static int64_t calculate_buffer_size(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                                          int num_max_tokens_per_rank, int hidden,
                                          int num_topk,
                                          bool use_fp8_dispatch,
-                                         bool allow_multiple_reduction);
+                                         bool allow_multiple_reduction, int num_zero_copy_slots);
+
+    int64_t get_num_bytes() const;
 
     std::tuple<torch::Tensor, std::optional<torch::Tensor>,
                std::optional<torch::Tensor>, std::optional<torch::Tensor>,
@@ -138,7 +150,8 @@ public:
              bool allocate_on_comm_stream,
              bool do_handle_copy, bool do_cpu_sync,
              bool do_expand, bool do_zero_padding,
-             bool use_tma_aligned_col_major_sf) const;
+             bool use_tma_aligned_col_major_sf,
+             bool allow_zero_copy, int zero_copy_slot) const;
 
     std::tuple<torch::Tensor, std::optional<EventHandle>>
     combine(const torch::Tensor& x,
@@ -159,8 +172,25 @@ public:
 
     // The 2 MB unit of the workspace, the GPU buffer and `calculate_buffer_size`
     static constexpr int64_t kNumAlignmentBytes = 2097152;
+    static constexpr int kNumZeroCopyThreshold = 1024;
 
 private:
+    struct BufferSizes {
+        int64_t shared_bytes;
+        int64_t direct_combine_bytes;
+        int64_t zero_copy_slot_bytes;
+        int num_zero_copy_slots;
+
+        int64_t arena_bytes() const { return shared_bytes + direct_combine_bytes; }
+        int64_t zero_copy_bytes() const;
+        int64_t total_bytes() const { return arena_bytes() + zero_copy_bytes(); }
+    };
+
+    static BufferSizes calculate_buffer_sizes(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
+                                               int num_max_tokens_per_rank, int hidden, int num_topk,
+                                               bool use_fp8_dispatch, bool allow_multiple_reduction,
+                                               int num_zero_copy_slots);
+
     topology::EPTopology make_topology(int mode, uint32_t scaleout_mask, const topology::ScaleupMask& scaleup_mask) const;
 
     void publish_topology(const topology::EPTopology& next, const at::cuda::CUDAStream& stream);
@@ -168,10 +198,11 @@ private:
     // The committed topology descriptor of an active rank: `dispatch` / `combine` refuse a rank outside the committed world
     const topology::EPTopology& active_rank_topology() const;
 
-    // Buffer bytes (excludes workspace)
-    // Memory layout: [[Workspace] GPU buffer]
-    int64_t num_buffer_bytes;
+    // Registered region: [workspace][communication buffer, including optional direct combine tail][zero-copy output slots].
+    BufferSizes buffer_sizes{};
     void* buffer_ptr;
+    uint8_t* zero_copy_base = nullptr;
+    const int zero_copy_num_max_tokens;
 
     // Destructor settings
     bool explicitly_destroy;
