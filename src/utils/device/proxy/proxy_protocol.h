@@ -47,13 +47,14 @@ struct nixlProxyDeviceContextData;
 
 /**
  * A prepared memory view as device code sees it; `direct_ptr_count` pointers follow it,
- * then one peer per remote descriptor.
+ * then one peer per remote descriptor, then the view's distinct peers (`unique_peer_count`).
  */
 struct nixlProxyDeviceMemView {
     uint64_t host_view = 0;
     const nixlProxyDeviceContextData *context = nullptr;
     uint32_t direct_ptr_count = 0;
     uint32_t peer_count = 0;
+    uint32_t unique_peer_count = 0;
 };
 
 NIXL_PROXY_PROTO_FN void **
@@ -73,11 +74,26 @@ nixlProxyDeviceMemViewPeer(const nixlProxyDeviceMemView *view, size_t index) {
                                               view->direct_ptr_count)[index];
 }
 
-/** Bytes to allocate for a view carrying `ptr_count` direct pointers and `peer_count` peers. */
+/**
+ * The index-th distinct peer of the view, among the peers of its usable descriptors. Unlike
+ * nixlProxyDeviceMemViewPeer, a peer appears once however many descriptors it has, and a
+ * descriptor without metadata (a hole) adds none.
+ */
+NIXL_PROXY_PROTO_FN uint32_t
+nixlProxyDeviceMemViewUniquePeer(const nixlProxyDeviceMemView *view, size_t index) {
+    assert(index < view->unique_peer_count);
+    return reinterpret_cast<const uint32_t *>(nixlProxyDeviceMemViewDirectPtrs(view) +
+                                              view->direct_ptr_count)[view->peer_count + index];
+}
+
+/**
+ * Bytes to allocate for a view carrying `ptr_count` direct pointers, `peer_count` peers and
+ * `unique_peer_count` distinct peers.
+ */
 NIXL_PROXY_PROTO_FN size_t
-nixlProxyDeviceMemViewBytes(size_t ptr_count, size_t peer_count) {
+nixlProxyDeviceMemViewBytes(size_t ptr_count, size_t peer_count, size_t unique_peer_count) {
     return sizeof(nixlProxyDeviceMemView) + ptr_count * sizeof(void *) +
-        peer_count * sizeof(uint32_t);
+        (peer_count + unique_peer_count) * sizeof(uint32_t);
 }
 
 /**
@@ -170,7 +186,7 @@ static_assert(offsetof(nixlProxyCommand, op_idx) == 0,
               "op_idx must be the first word because it publishes command readiness");
 static_assert(alignof(nixlProxyCommand) == 64, "nixlProxyCommand must be cache-line aligned");
 
-static_assert(sizeof(nixlProxyDeviceMemView) == 24, "nixlProxyDeviceMemView layout changed");
+static_assert(sizeof(nixlProxyDeviceMemView) == 32, "nixlProxyDeviceMemView layout changed");
 static_assert(offsetof(nixlProxyDeviceMemView, host_view) == 0,
               "nixlProxyDeviceMemView layout changed");
 static_assert(sizeof(nixlProxyDeviceMemView) % alignof(void *) == 0,
