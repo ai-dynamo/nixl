@@ -285,7 +285,8 @@ atomicAdd(uint64_t value,
 }
 
 // Post a flush of the ops already posted on `channel_id` to every peer of the remote view. The
-// handle in `xfer_status` completes (see getXferStatus) once the host has completed them.
+// handle in `xfer_status` completes (see getXferStatus) once the host has completed them. That
+// does not guarantee the data is visible at the destination yet.
 template<level_t level>
 __device__ __forceinline__ nixl_status_t
 flush(nixlMemViewH remote, unsigned channel_id, xferStatusH *xfer_status) {
