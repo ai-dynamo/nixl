@@ -147,7 +147,7 @@ class nixl_xfer_handle:
 nixl_backend_handle = int
 
 
-class nixl_notification_monitor(nixlBind._NotificationMonitor):
+class nixl_notification_monitor:
     """Wait on notifications that agents route to it by byte prefix.
 
     Subscribe with nixl_agent.add_notif_monitor(), then drain with wait_any().
@@ -156,8 +156,10 @@ class nixl_notification_monitor(nixlBind._NotificationMonitor):
     removed or the monitor is closed.
     """
 
+    __slots__ = ("_monitor", "_lock", "_subscribed")
+
     def __init__(self) -> None:
-        super().__init__()
+        self._monitor = nixlBind._NotificationMonitor()
         # The native subscriptions refer to these agents. The lock pairs each
         # native subscription change with its update here, since the native
         # calls release the GIL.
@@ -177,6 +179,28 @@ class nixl_notification_monitor(nixlBind._NotificationMonitor):
         except Exception:
             pass
 
+    def fd(self) -> int:
+        """Borrow the eventfd for poll or an event loop.
+
+        When it becomes readable, drain the monitor with wait_any(timeout_ms=0)
+        instead of reading it. Raises RuntimeError after close().
+        """
+        return self._monitor.fd()
+
+    def fileno(self) -> int:
+        """Same as fd(), for select and asyncio."""
+        return self._monitor.fd()
+
+    def wait_any(self, timeout_ms: int = -1) -> list[tuple[str, str, bytes]]:
+        """Return all queued (local_agent, remote_agent, message) tuples.
+
+        Waits until at least one notification is queued. timeout_ms=0 drains
+        without blocking, -1 waits indefinitely, and a timeout returns an empty
+        list. Raises RuntimeError when the monitor is closed. Use one consumer
+        per monitor.
+        """
+        return self._monitor.wait_any(timeout_ms)
+
     def close(self) -> None:
         """Remove all subscriptions and discard queued notifications.
 
@@ -184,7 +208,7 @@ class nixl_notification_monitor(nixlBind._NotificationMonitor):
         Closing twice is allowed.
         """
         with self._lock:
-            super().close()
+            self._monitor.close()
             self._subscribed.clear()
 
     def _subscribe(self, agent: nixl_agent, prefix: bytes) -> None:
@@ -195,7 +219,7 @@ class nixl_notification_monitor(nixlBind._NotificationMonitor):
             tracked = key in self._subscribed
             self._subscribed[key] = agent
             try:
-                agent.agent.addNotifMonitor(self, agent.name, prefix)
+                agent.agent.addNotifMonitor(self._monitor, agent.name, prefix)
             except BaseException:
                 if not tracked:
                     del self._subscribed[key]
@@ -203,7 +227,7 @@ class nixl_notification_monitor(nixlBind._NotificationMonitor):
 
     def _unsubscribe(self, agent: nixl_agent, prefix: bytes) -> bool:
         with self._lock:
-            removed = agent.agent.removeNotifMonitor(self, prefix)
+            removed = agent.agent.removeNotifMonitor(self._monitor, prefix)
             if removed:
                 self._subscribed.pop((id(agent), bytes(prefix)), None)
             return removed
