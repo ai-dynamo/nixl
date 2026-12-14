@@ -845,8 +845,8 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
         local.reserve(descs.maxCount());
         remote.reserve(descs.maxCount());
         result = descs.forEach([&](size_t, const nixlMetaDesc &src, const nixlMetaDesc &dst) {
-            local.emplace() = src;
-            remote.emplace() = dst;
+            local.emplace(src);
+            remote.emplace(dst);
         });
         if (result.status == NIXL_SUCCESS) {
             result.status = backend->prepXfer(

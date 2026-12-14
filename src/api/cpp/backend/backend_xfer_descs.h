@@ -36,23 +36,25 @@ public:
           remote_(remote),
           count_(count) {}
 
-    // Number of consecutive pairs from `pair` with a continuation bit, at most `limit`.
+    // Length of the sequence starting at `pair`, including that pair, up to `limit`.
     size_t
-    countContinuations(size_t pair, size_t limit) noexcept {
-        size_t count = 0;
-        while (count < limit) {
-            const size_t next = pair + count;
+    countSequence(size_t pair, size_t limit) noexcept {
+        const size_t end = pair + limit;
+        size_t next = pair + 1;
+        while (next < end) {
             if (next >= chunkEnd_) {
                 fillChunk(next);
             }
-            const size_t in_chunk = std::min(limit - count, chunkEnd_ - next);
-            const size_t continued = countInChunk(next, in_chunk);
-            count += continued;
-            if (continued < in_chunk) {
+            const size_t bit = next - chunkFirst_;
+            const size_t offset = bit % wordBits;
+            const size_t ones = std::countr_one(words_[bit / wordBits] >> offset);
+            next += ones;
+            // Only a run that reaches the word boundary can continue in the next word.
+            if (offset + ones < wordBits) {
                 break;
             }
         }
-        return count;
+        return std::min(next, end) - pair;
     }
 
 private:
@@ -101,20 +103,6 @@ private:
                 }
             }
         }
-    }
-
-    // Consecutive continuation bits from `pair` inside the chunk, at most `limit`.
-    size_t
-    countInChunk(size_t pair, size_t limit) const noexcept {
-        const size_t first_bit = pair - chunkFirst_;
-        size_t ones = std::countr_one(words_[first_bit / wordBits] >> (first_bit % wordBits));
-        size_t count = ones;
-        // The run continues into the next word while it reaches a word boundary.
-        while (ones > 0 && count < limit && (first_bit + count) % wordBits == 0) {
-            ones = std::countr_one(words_[(first_bit + count) / wordBits]);
-            count += ones;
-        }
-        return std::min(count, limit);
     }
 
     const unsigned *local_;
@@ -224,10 +212,9 @@ nixlIndexDescs::mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
     const size_t remote_run_size =
         (remote_size + remote_descs.descCount() - 1) / remote_descs.descCount();
 
-    // Cached stride runs; the first pair leaves the empty run.
-    const nixlMetaStrideDesc empty_run;
-    const nixlMetaStrideDesc *local_run = &empty_run;
-    const nixlMetaStrideDesc *remote_run = &empty_run;
+    // Cached stride runs, none before the first pair
+    const nixlMetaStrideDesc *local_run = nullptr;
+    const nixlMetaStrideDesc *remote_run = nullptr;
     bool dense = false;
     nixlContinuationBitmap bitmap(local, remote, desc_count);
     nixlMetaDesc local_desc;
@@ -241,7 +228,7 @@ nixlIndexDescs::mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
         const size_t remote_idx = remote_indices[i];
 
         // The checks run only when a pair leaves the cached runs; inside them an index is valid.
-        if (local_idx - local_run->start_idx >= local_run->count ||
+        if (local_run == nullptr || local_idx - local_run->start_idx >= local_run->count ||
             remote_idx - remote_run->start_idx >= remote_run->count) [[unlikely]] {
             if (local_idx >= local_size) {
                 NIXL_ERROR_FUNC << "local index out of range at index " << i << " with value "
@@ -253,8 +240,8 @@ nixlIndexDescs::mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
                                 << remote_indices[i];
                 return {NIXL_ERR_INVALID_PARAM};
             }
-            local_run = &local_descs.find(local_idx, local_run_size);
-            remote_run = &remote_descs.find(remote_idx, remote_run_size);
+            local_run = &local_descs.find(local_idx, local_run_size, local_run);
+            remote_run = &remote_descs.find(remote_idx, remote_run_size, remote_run);
             if (local_run->len != remote_run->len) {
                 NIXL_ERROR_FUNC << "length mismatch at index " << i << " with local index "
                                 << local_indices[i] << " and remote index " << remote_indices[i];
@@ -271,13 +258,13 @@ nixlIndexDescs::mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
                 std::min(std::min(local_run->start_idx + local_run->count - local_idx,
                                   remote_run->start_idx + remote_run->count - remote_idx),
                          desc_count - i);
-            seq_count += bitmap.countContinuations(i + 1, cap - 1);
+            seq_count = bitmap.countSequence(i, cap);
         }
 
         local_run->getMetaDesc(local_desc, local_idx, seq_count);
         remote_run->getMetaDesc(remote_desc, remote_idx, seq_count);
-        desc_impl(result.descCount++, local_desc, remote_desc);
         result.totalBytes += local_run->len * seq_count;
+        desc_impl(result.descCount++, local_desc, remote_desc);
     }
     return result;
 }

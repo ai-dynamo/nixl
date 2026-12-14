@@ -209,10 +209,20 @@ public:
     }
 
     // Returns the run covering the given flat block index, using an educated probe
-    // with a binary-search fallback.
+    // with a binary-search fallback. The run after `prev` is tried first: the indices
+    // of a request mostly grow.
     [[nodiscard]] const nixlMetaStrideDesc &
-    find(size_t flat_idx, size_t run_size) const noexcept {
+    find(size_t flat_idx,
+         size_t run_size,
+         const nixlMetaStrideDesc *prev = nullptr) const noexcept {
         NIXL_ASSERT(run_size > 0);
+        if (prev != nullptr && prev != &descs.back()) {
+            const nixlMetaStrideDesc &next = prev[1];
+            if (flat_idx - next.start_idx < next.count) [[likely]] {
+                return next;
+            }
+        }
+
         // Educated first probe: assume uniform runs
         size_t mid = flat_idx / run_size;
         if (flat_idx - descs[mid].start_idx < descs[mid].count) [[likely]] {
