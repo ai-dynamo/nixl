@@ -152,7 +152,7 @@ def wrong_role(fn, *args):
         fn(*args)
 
 
-def make_buffer(rank, cohort, size, role=None):
+def make_buffer(rank, cohort, size, role=None, *, reconnect_before_activation=False):
     buf = ep.ElasticBuffer(
         world_rank=rank,
         max_num_scaleout_ranks=1,
@@ -165,8 +165,18 @@ def make_buffer(rank, cohort, size, role=None):
         explicitly_destroy=True,
         role=role,
     )
-    buf.connect_ranks(list(cohort.peers))
+    peers = list(cohort.peers)
+    buf.connect_ranks(peers)
     cohort.barrier("connected")
+    if reconnect_before_activation:
+        assert not buf.get_active_ranks()
+        buf.disconnect_ranks(peers)
+        assert not buf.get_connected_ranks()
+        assert not buf.get_active_ranks()
+        cohort.barrier("retired before activation")
+        buf.connect_ranks(peers)
+        assert set(buf.get_connected_ranks()) == set(peers)
+        cohort.barrier("reconnected before activation")
     buf.set_active_ranks(list(cohort.world_ranks))
     return buf
 
@@ -188,7 +198,13 @@ def run(rank, layout, weighted):
     attention = [r for r, role in enumerate(layout) if role == "A"]
     ffn = [r for r, role in enumerate(layout) if role == "F"]
     role = ep.AFDRole.ATTENTION if rank in attention else ep.AFDRole.FFN
-    buf = make_buffer(rank, cohort, len(layout), role)
+    buf = make_buffer(
+        rank,
+        cohort,
+        len(layout),
+        role,
+        reconnect_before_activation=layout == "AF" and weighted,
+    )
     cohort.barrier("roles configured")
     if layout == "AF" and weighted:
         with TestCase().assertRaisesRegex(ValueError, "fixed"):

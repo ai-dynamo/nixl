@@ -198,7 +198,8 @@ void buffer::update_topology_masks(int mode, uint32_t scaleout_mask, const std::
         }
     topology::AFDTopology descriptor{};
     torch::Tensor device_descriptor;
-    if (role != BufferRole::Regular) {
+    // Retiring prepared peers before activation does not need an AFD descriptor.
+    if (role != BufferRole::Regular and not inactive_retirement) {
         descriptor = make_afd_topology(next, attention_ranks, ffn_ranks);
         device_descriptor =
             torch::empty({static_cast<int64_t>(sizeof(descriptor))}, topology_tensor.options());
