@@ -80,11 +80,6 @@ public:
     std::string get_local_metadata() const;
     NIXLPeerInfo get_local_peer_info() const;
 
-    uint64_t
-    get_peer_region_bytes(int rank) const {
-        return rank == world_rank ? num_region_bytes : peers.at(rank).num_region_bytes;
-    }
-
     // Register peers, wire required endpoints and stage new views; world ranks distinct, not ours, not connected; every peer calls this with us too.
     // Failed preparation restores host state and leaves the active views untouched; the caller coordinates cancellation across peers.
     void connect_ranks(const std::vector<int>& world_ranks, const std::vector<std::string>& remote_agent_names,

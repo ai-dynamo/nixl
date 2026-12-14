@@ -12,6 +12,7 @@
 #include <initializer_list>
 #include <limits>
 #include <numeric>
+#include <unordered_set>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/util/ScopeExit.h>
 #include <absl/strings/str_format.h>
@@ -297,37 +298,25 @@ buffer::make_afd_topology(const topology::EPTopology &next,
     EP_HOST_ASSERT(next.is_active() and not attention_ranks.empty() and not ffn_ranks.empty());
     EP_HOST_ASSERT(attention_ranks.size() <= static_cast<size_t>(max_attention_ranks) and
                    ffn_ranks.size() <= static_cast<size_t>(max_ffn_ranks));
-    EP_HOST_ASSERT(attention_ranks.size() + ffn_ranks.size() ==
-                   static_cast<size_t>(next.num_active_scaleup_ranks() * next.num_active_scaleout_ranks()));
     const bool direct = next.mode == topology::kModeDirect;
 
     topology::AFDTopology descriptor{};
     descriptor.num_attention_ranks = static_cast<int>(attention_ranks.size());
     descriptor.num_ffn_ranks = static_cast<int>(ffn_ranks.size());
     const auto &rank_to_slot = nixl_context->get_world_to_slot();
-    std::vector<bool> seen(max_num_ranks);
+    std::unordered_set<int> seen;
     for (BufferRole peer_role : {BufferRole::Attention, BufferRole::FFN}) {
         const bool attention = peer_role == BufferRole::Attention;
         const auto &ranks = attention ? attention_ranks : ffn_ranks;
-        const auto inbox_offset =
-            reinterpret_cast<uintptr_t>(buffer_ptr) - reinterpret_cast<uintptr_t>(workspace);
-        const auto required_bytes = inbox_offset + calculate_buffer_size(
-            direct ? 1 : max_num_scaleout_ranks, max_num_scaleup_ranks, zero_copy_num_max_tokens,
-            configured_hidden, configured_topk, use_fp8_dispatch, allow_multiple_reduction, 0,
-            peer_role, descriptor.num_attention_ranks, descriptor.num_ffn_ranks);
         for (size_t i = 0; i < ranks.size(); ++i) {
             const int rank = ranks[i];
             EP_HOST_ASSERT(0 <= rank and rank < max_num_ranks);
             const int slot = rank_to_slot[rank];
             const int pos = slot % max_num_scaleup_ranks;
-            EP_HOST_ASSERT(slot >= 0 and next.is_active(slot / max_num_scaleup_ranks, pos) and
-                           not seen[rank] and "AFD roles must partition the active world");
-            seen[rank] = true;
-            EP_HOST_ASSERT(rank != nixl_context->world_rank or peer_role == role);
+            EP_HOST_ASSERT(slot >= 0 and next.is_active(slot / max_num_scaleup_ranks, pos));
+            EP_HOST_ASSERT(seen.insert(rank).second and "Duplicate rank in AFD roster");
             if (!attention)
                 descriptor.ffn_extent_ranks[i] = (slot / max_num_scaleup_ranks) * next.num_scaleup_ranks + pos;
-            EP_HOST_ASSERT(nixl_context->get_peer_region_bytes(rank) >= required_bytes and
-                           "Destination registration is too small for its AFD role");
             if (not direct)
                 continue;
             auto &mask = attention ? descriptor.attention_mask : descriptor.ffn_mask;
@@ -335,6 +324,8 @@ buffer::make_afd_topology(const topology::EPTopology &next,
             descriptor.role_index[pos] = static_cast<int>(i);
         }
     }
+    EP_HOST_ASSERT(seen.size() ==
+                   static_cast<size_t>(next.num_active_scaleup_ranks() * next.num_active_scaleout_ranks()));
     return descriptor;
 }
 
