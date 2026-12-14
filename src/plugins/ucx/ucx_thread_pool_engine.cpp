@@ -448,7 +448,7 @@ nixlUcxThreadPoolEngine::prepXfer(const nixl_xfer_op_t &operation,
 
     const size_t num_chunks = getDedicatedWorkers().size();
     auto comp_handle = std::make_unique<nixlUcxCompositeBackendReqH>(
-        getSharedWorker(getSharedWorkerId()).get(), num_chunks);
+        getSharedWorker(getSharedWorkerId(opt_args)).get(), num_chunks);
     NIXL_TRACE << "created " << *comp_handle;
     handle = comp_handle.release();
     return NIXL_SUCCESS;
