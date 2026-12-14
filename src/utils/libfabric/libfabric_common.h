@@ -297,7 +297,7 @@ template<typename T, typename U = T> struct pair_hash {
 
 // Global XFER_ID management
 namespace LibfabricUtils {
-// Get next unique XFER_ID
+// Next XFER_ID, cycling through 1..NIXL_XFER_ID_MASK. Never 0, the XFER_ID genNotif sends with.
 uint16_t
 getNextXferId();
 } // namespace LibfabricUtils
