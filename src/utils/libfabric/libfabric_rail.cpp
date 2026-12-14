@@ -1473,7 +1473,7 @@ nixlLibfabricRail::drainPostQueue() {
                 msg.data = pr.immediate_data;
 
                 const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
-                ret = fi_writemsg(endpoint, &msg, pr.fi_flags | FI_REMOTE_CQ_DATA);
+                ret = fi_writemsg(endpoint, &msg, pr.fi_flags);
             } else {
                 struct iovec iov{};
                 iov.iov_base = pr.local_addr;
@@ -1574,7 +1574,7 @@ nixlLibfabricRail::postWrite(const void *local_buffer,
         // Libfabric fi_writemsg call (supports FI_MORE flag)
         {
             const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
-            ret = fi_writemsg(endpoint, &msg, fi_flags | FI_REMOTE_CQ_DATA);
+            ret = fi_writemsg(endpoint, &msg, fi_flags);
         }
 
         if (ret == 0) {
@@ -1658,7 +1658,7 @@ nixlLibfabricRail::postWriteBatch(const nixlLibfabricPostRequest *writes,
         msg.context = &write.req->ctx;
         msg.data = write.immediate_data;
 
-        const int ret = fi_writemsg(endpoint, &msg, write.fi_flags | FI_REMOTE_CQ_DATA);
+        const int ret = fi_writemsg(endpoint, &msg, write.fi_flags);
         if (ret == 0) {
             NIXL_TRACE << "RDMA write " << posted_out << "/" << count << " posted on rail "
                        << rail_id
