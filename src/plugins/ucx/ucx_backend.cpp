@@ -21,6 +21,7 @@
 #include "ucx_thread_pool_engine.h"
 #include "ucx_backend_req.h"
 #include "ucx_sgl.h"
+#include "backend/backend_xfer_descs.h"
 #include "common/nixl_log.h"
 #include "serdes/serdes.h"
 #include "common/backend.h"
@@ -71,6 +72,14 @@ errHandlingModeFromParams(const nixl_b_params_t *custom_params) {
         custom_params, std::string(nixl_ucx_err_handling_param_name));
     return opt ? ucx_err_mode(ucx_err_mode_from_string(*opt)) : ucx_err_mode();
 }
+
+// The descriptors go straight to the SGL, so the capability follows the SGL offload
+[[nodiscard]] nixl_backend_capability_t
+rawDescsCapability(const nixl_b_params_t *custom_params) {
+    return sglEnabledFromConfig(errHandlingModeFromParams(custom_params)) ?
+        nixl_backend_capability_t::PREP_RAW_DESCS :
+        nixl_backend_capability_t::NONE;
+}
 } // namespace
 
 /****************************************
@@ -108,10 +117,11 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params, size_t nu
     : nixlBackendEngine(&init_params,
                         nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::LOCAL |
                             nixl_backend_capability_t::NOTIF |
-                            nixl_backend_capability_t::TRACE_CONTEXT),
+                            nixl_backend_capability_t::TRACE_CONTEXT |
+                            rawDescsCapability(init_params.customParams)),
       errHandlingMode_(errHandlingModeFromParams(init_params.customParams)),
       sharedWorkerIndex_(1),
-      sglEnabled_(sglEnabledFromConfig(errHandlingMode_)),
+      sglEnabled_(supportsCapability(nixl_backend_capability_t::PREP_RAW_DESCS)),
       traceSink_(init_params.traceSink) {
     NIXL_DEBUG << "UCX error handling mode " << ucx_err_mode_to_string(errHandlingMode_);
     std::vector<std::string> devs; /* Empty vector */
@@ -477,6 +487,12 @@ nixl_status_t nixlUcxEngine::estimateXferCost (const nixl_xfer_op_t &operation,
     err_margin = std::chrono::microseconds(0);
 
     if (local.descCount() == 0) {
+#ifdef HAVE_UCX_SGL_API
+        if (sglEnabled_) {
+            // A request prepared from an index merge has its blocks only in the SGL
+            return int_handle->estimateCost(duration, err_margin, method);
+        }
+#endif
         // Nothing to do, use a default value
         method = nixl_cost_t::ANALYTICAL_BACKEND;
         return NIXL_SUCCESS;
@@ -523,6 +539,22 @@ nixlUcxEngine::prepXferSgl(const nixl_meta_dlist_t &local,
     return NIXL_SUCCESS;
 }
 
+nixlXferPrepResult
+nixlUcxEngine::prepXfer(nixl_xfer_op_t operation,
+                        const nixlXferDescs &descs,
+                        const std::string &remote_agent,
+                        nixlBackendReqH *&handle,
+                        const nixl_opt_b_args_t *opt_args) const {
+    const size_t worker_id = getSharedWorkerId(opt_args);
+    auto int_handle = std::make_unique<nixlUcxBackendReqH>(getSharedWorker(worker_id).get());
+    auto &sgl = int_handle->sgl.emplace(descs.maxCount());
+    const auto result = sgl.fill(descs, worker_id, 0, descs.maxCount());
+    if (result.status == NIXL_SUCCESS) {
+        handle = int_handle.release();
+    }
+    return result;
+}
+
 nixl_status_t
 nixlUcxEngine::sendXferSgl(nixl_xfer_op_t operation, nixlBackendReqH *handle) const {
     const auto int_handle = static_cast<nixlUcxBackendReqH *>(handle);
@@ -561,9 +593,6 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
 
 #ifdef HAVE_UCX_SGL_API
     if (sglEnabled_) {
-        if (!int_handle->sgl) {
-            int_handle->sgl.emplace(local, remote, worker_id, start_idx, end_idx);
-        }
         return sendXferSgl(operation, handle);
     }
 #endif

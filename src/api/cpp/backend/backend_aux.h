@@ -158,6 +158,12 @@ operator==(const nixlRemoteMetaDesc &lhs, const nixlRemoteMetaDesc &rhs) {
 typedef nixlDescList<nixlMetaDesc> nixl_meta_dlist_t;
 using nixl_remote_meta_dlist_t = nixlDescList<nixlRemoteMetaDesc>;
 
+struct nixlXferPrepResult {
+    nixl_status_t status;
+    size_t descCount = 0;
+    size_t totalBytes = 0;
+};
+
 // Internal compressed descriptor: extends the public nixlStrideDesc geometry with
 // the backend metadata pointer.
 class nixlMetaStrideDesc : public nixlStrideDesc {

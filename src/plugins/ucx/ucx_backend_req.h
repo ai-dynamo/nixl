@@ -105,6 +105,17 @@ public:
         return false;
     }
 
+#ifdef HAVE_UCX_SGL_API
+    // Cost of a request by its SGL, for a request prepared without descriptor lists
+    [[nodiscard]] virtual nixl_status_t
+    estimateCost(std::chrono::microseconds &duration,
+                 std::chrono::microseconds &err_margin,
+                 nixl_cost_t &method) const {
+        NIXL_ASSERT(sgl);
+        return sgl->estimateCost(getWorkerId(), duration, err_margin, method);
+    }
+#endif
+
     virtual void
     release() {
         size_t incomplete_reqs = 0;
