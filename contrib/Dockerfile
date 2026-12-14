@@ -148,6 +148,8 @@ ARG BUILD_TYPE="release"
 ARG ABSL_TAG="lts_2025_08_14"
 ARG GRPC_TAG="v1.73.0"
 ARG HIREDIS_VERSION="1.4.0"
+ARG WQS_MOCK_REF="9c7b464a8e2c0ba9f333846cb57b578cad9294b8"
+ARG WQS_SDK_DIR=""
 ARG APT_MIRROR=""
 ARG WGET_RETRY_OPTS="--tries=10 --waitretry=15 --retry-connrefused --retry-on-http-error=429,500,502,503,504 --no-http-keep-alive --timeout=30 --read-timeout=60"
 
@@ -319,6 +321,26 @@ RUN wget -q ${WGET_RETRY_OPTS} "https://github.com/redis/hiredis/archive/refs/ta
     ldconfig && \
     PKG_CONFIG_PATH=/usr/local/lib/pkgconfig pkg-config --atleast-version=1.0.1 hiredis && \
     rm -rf "/tmp/hiredis-${HIREDIS_VERSION}" "/tmp/hiredis-${HIREDIS_VERSION}.tar.gz"
+
+# Fallback WQS SDK: build the WQS mock (in-process libwqs_store.so + shared_client.h) so the WQS plugin
+# builds and its tests run without a WQS cluster. Skipped when a real SDK is supplied via WQS_SDK_DIR,
+# which then takes priority. Installed to /usr/local, where meson finds it without extra options.
+RUN if [ -z "${WQS_SDK_DIR}" ]; then \
+        wget -q ${WGET_RETRY_OPTS} "https://github.com/expontech/wqs_mock/archive/${WQS_MOCK_REF}.tar.gz" \
+            -O "/tmp/wqs_mock-${WQS_MOCK_REF}.tar.gz" && \
+        tar -xzf "/tmp/wqs_mock-${WQS_MOCK_REF}.tar.gz" -C /tmp && \
+        cd "/tmp/wqs_mock-${WQS_MOCK_REF}" && \
+        cmake -S . -B build \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DWQS_MOCK_BUILD_LEGACY=OFF && \
+        cmake --build build -j"${NPROC:-$(nproc)}" && \
+        ctest --test-dir build --output-on-failure && \
+        cmake --install build && \
+        ldconfig && \
+        rm -rf "/tmp/wqs_mock-${WQS_MOCK_REF}" "/tmp/wqs_mock-${WQS_MOCK_REF}.tar.gz"; \
+    fi
 
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone --recurse-submodules --depth 1 --shallow-submodules https://github.com/aws/aws-sdk-cpp.git --branch 1.11.760 && \
     mkdir aws_sdk_build && cd aws_sdk_build && \
@@ -529,8 +551,7 @@ RUN if [ "$BUILD_INFINIA" = "true" ]; then \
         cp -a /workspace/nixl/infinia-libs/. /opt/ddn/red/; \
     fi
 
-# Optional SDK staged in the build context, with include/ and lib/ subdirectories.
-ARG WQS_SDK_DIR=""
+# Optional SDK staged in the build context, with include/ and lib/ subdirectories (WQS_SDK_DIR is declared with the other ARGs above).
 RUN if [ -n "$WQS_SDK_DIR" ]; then \
         test -f "$WQS_SDK_DIR/include/shared_client.h" && \
         test -f "$WQS_SDK_DIR/lib/libwqs_store.so" && \
@@ -589,7 +610,13 @@ RUN cd src/bindings/rust && cargo build --release --locked
 # Install the python bindings from source, built against the container's own
 # torch - works on any base, no dependency on public torch wheels.
 # Redistributable wheels are produced by the wheel CI pipelines, not here.
+# This is a separate meson build (own build dir), so it gets the staged real SDK's paths too; the mock in
+# /usr/local needs no options.
 RUN ./contrib/tomlutil.py --wheel-name nixl-cu13 --build-nixl-ep-runtime "$BUILD_NIXL_EP_RUNTIME" pyproject.toml && \
+    WQS_SETUP_ARGS="" && \
+    if [ -n "$WQS_SDK_DIR" ]; then \
+        WQS_SETUP_ARGS="-Csetup-args=-Dwqs_inc_path=/opt/wqs/include -Csetup-args=-Dwqs_lib_path=/opt/wqs/lib"; \
+    fi && \
     uv pip install --system --no-build-isolation -Csetup-args=-Dbuild_nixl_ep="$BUILD_NIXL_EP" \
-        -Csetup-args=-Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" . && \
+        -Csetup-args=-Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" $WQS_SETUP_ARGS . && \
     uv pip install --system build/src/bindings/python/nixl-meta/nixl-*.whl
