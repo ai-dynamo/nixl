@@ -27,9 +27,59 @@
 #include "common/nixl_log.h"
 #include "backend_aux.h"
 
+// The pairs that the indices select from two prepared lists, merged inside dense runs
+class nixlIndexDescs {
+public:
+    nixlIndexDescs(const nixl_meta_stride_dlist_t &local_descs,
+                   const nixl_meta_stride_dlist_t &remote_descs,
+                   std::span<const int> local_indices,
+                   std::span<const int> remote_indices,
+                   bool skip_desc_merge) noexcept
+        : localRuns_(local_descs),
+          remoteRuns_(remote_descs),
+          localIndices_(local_indices),
+          remoteIndices_(remote_indices),
+          skipDescMerge_(skip_desc_merge) {}
+
+    [[nodiscard]] size_t
+    maxCount() const noexcept {
+        return localIndices_.size();
+    }
+
+    template<typename impl>
+    [[nodiscard]] nixlXferPrepResult
+    forEach(impl &desc_impl, size_t offset, size_t count) const {
+        return mergeIndices(localRuns_,
+                            remoteRuns_,
+                            localIndices_.subspan(offset, count),
+                            remoteIndices_.subspan(offset, count),
+                            skipDescMerge_,
+                            desc_impl);
+    }
+
+private:
+    class nixlContinuationBitmap;
+
+    // Inlined or IPA-cloned into its caller, the merge loop gets slower code.
+    template<typename impl>
+    [[gnu::noinline, gnu::noclone]] static nixlXferPrepResult
+    mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
+                 const nixl_meta_stride_dlist_t &remote_descs,
+                 std::span<const int> local_indices,
+                 std::span<const int> remote_indices,
+                 bool skip_desc_merge,
+                 impl desc_impl);
+
+    const nixl_meta_stride_dlist_t &localRuns_;
+    const nixl_meta_stride_dlist_t &remoteRuns_;
+    const std::span<const int> localIndices_;
+    const std::span<const int> remoteIndices_;
+    const bool skipDescMerge_;
+};
+
 // One continuation bit per index pair: set when both indices grow by one from the pair before.
 // Filled on the stack one chunk of pairs at a time.
-class nixlContinuationBitmap {
+class nixlIndexDescs::nixlContinuationBitmap {
 public:
     nixlContinuationBitmap(const unsigned *local, const unsigned *remote, size_t count) noexcept
         : local_(local),
@@ -111,54 +161,6 @@ private:
     uint64_t words_[chunkPairs / wordBits];
     size_t chunkFirst_ = 0;
     size_t chunkEnd_ = 0;
-};
-
-// The pairs that the indices select from two prepared lists, merged inside dense runs
-class nixlIndexDescs {
-public:
-    nixlIndexDescs(const nixl_meta_stride_dlist_t &local_descs,
-                   const nixl_meta_stride_dlist_t &remote_descs,
-                   std::span<const int> local_indices,
-                   std::span<const int> remote_indices,
-                   bool skip_desc_merge) noexcept
-        : localRuns_(local_descs),
-          remoteRuns_(remote_descs),
-          localIndices_(local_indices),
-          remoteIndices_(remote_indices),
-          skipDescMerge_(skip_desc_merge) {}
-
-    [[nodiscard]] size_t
-    maxCount() const noexcept {
-        return localIndices_.size();
-    }
-
-    template<typename impl>
-    [[nodiscard]] nixlXferPrepResult
-    forEach(impl &desc_impl, size_t offset, size_t count) const {
-        return mergeIndices(localRuns_,
-                            remoteRuns_,
-                            localIndices_.subspan(offset, count),
-                            remoteIndices_.subspan(offset, count),
-                            skipDescMerge_,
-                            desc_impl);
-    }
-
-private:
-    // Inlined or IPA-cloned into its caller, the merge loop gets slower code.
-    template<typename impl>
-    [[gnu::noinline, gnu::noclone]] static nixlXferPrepResult
-    mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
-                 const nixl_meta_stride_dlist_t &remote_descs,
-                 std::span<const int> local_indices,
-                 std::span<const int> remote_indices,
-                 bool skip_desc_merge,
-                 impl desc_impl);
-
-    const nixl_meta_stride_dlist_t &localRuns_;
-    const nixl_meta_stride_dlist_t &remoteRuns_;
-    const std::span<const int> localIndices_;
-    const std::span<const int> remoteIndices_;
-    const bool skipDescMerge_;
 };
 
 // The descriptor pairs of a transfer request, produced one at a time instead of stored in lists
