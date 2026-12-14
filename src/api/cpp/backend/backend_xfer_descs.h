@@ -46,9 +46,16 @@ public:
         return localIndices_.size();
     }
 
+    // Visit a nonempty range of index pairs. std::dynamic_extent selects all pairs from offset.
+    // Returns NIXL_ERR_INVALID_PARAM for unequal index counts or an invalid range.
     template<typename impl>
     [[nodiscard]] nixlXferPrepResult
     forEach(impl &desc_impl, size_t offset, size_t count) const {
+        const size_t size = maxCount();
+        if (size != remoteIndices_.size() || offset >= size || count == 0 ||
+            (count != std::dynamic_extent && count > size - offset)) {
+            return {NIXL_ERR_INVALID_PARAM};
+        }
         return mergeIndices(localRuns_,
                             remoteRuns_,
                             localIndices_.subspan(offset, count),
@@ -178,12 +185,7 @@ public:
     template<typename impl>
     [[nodiscard]] nixlXferPrepResult
     forEach(impl &&desc_impl, size_t offset = 0, size_t count = std::dynamic_extent) const {
-        const size_t size = maxCount();
-        if (offset >= size || count == 0 ||
-            (count != std::dynamic_extent && count > size - offset)) {
-            return {NIXL_ERR_INVALID_PARAM};
-        }
-        return source_.forEach(desc_impl, offset, std::min(count, size - offset));
+        return source_.forEach(desc_impl, offset, count);
     }
 
 private:
