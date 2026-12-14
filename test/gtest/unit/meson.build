@@ -32,6 +32,10 @@ if is_variable('redis_backend_interface')
     unit_test_deps += [redis_unit_test_dep]
 endif
 
+if is_variable('wqs_backend_interface')
+    subdir('plugins/wqs')
+endif
+
 if is_variable('daos_backend_interface')
     subdir('daos')
     unit_test_deps += [daos_unit_test_dep]
@@ -52,8 +56,10 @@ unit_test_deps += [cute_unit_test_dep]
 subdir('util')
 unit_test_deps += [util_unit_test_dep]
 
-subdir('tracing')
-unit_test_deps += [tracing_unit_test_dep]
+if nixl_trace_enabled
+    subdir('tracing')
+    unit_test_deps += [tracing_unit_test_dep]
+endif
 
 subdir('telemetry')
 unit_test_deps += [telemetry_unit_test_dep]
@@ -89,3 +95,6 @@ unit_test_exe = executable('unit',
 )
 
 test('unit', unit_test_exe)
+test('unit_tracing', unit_test_exe,
+     args: ['--gtest_filter=Tracing.*:TracePhaseSink.*:TraceContext.*:NvtxEvents.*:NvtxSpan.*:*TracingAgentFixture.*:tracingEnabledAgentFixture.*'],
+     env: sanitizer_env, suite: 'sanitizer')

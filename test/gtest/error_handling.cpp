@@ -212,8 +212,6 @@ TestErrorHandling::Agent::init(const std::string &name,
     nixlAgentConfig cfg;
     m_progThread = use_prog_thread;
     cfg.useProgThread = use_prog_thread;
-    // TODO: remove once access to dedicated workers is properly serialized.
-    cfg.syncMode = nixl_thread_sync_t::NIXL_THREAD_SYNC_RW;
     m_priv = std::make_unique<nixlAgent>(name, cfg);
     // At the moment, only UCX backend is tested for error handling support.
     m_backend =

@@ -52,7 +52,7 @@ nixlDocaEngine::initializeNativeState() {
     if (state->cookie == 0) {
         throw std::runtime_error("GPUNETIO native context cookie exhausted");
     }
-    state->laneCount = dataQpCount_;
+    state->laneCount = nativeQpCount_;
     state->boundQps.resize(state->laneCount, nullptr);
     if (!allocateOnStream(
             state->stream, sizeof(GpunetioDeviceLane) * state->laneCount, state->lane) ||
@@ -102,7 +102,8 @@ nixlDocaEngine::prepareNativeView(const nixl_meta_dlist_t *local,
                                   nixlMemViewH &out,
                                   const nixl_opt_b_args_t *args) const {
     out = nullptr;
-    if (!nativeMode_ || !nativeState_) {
+    if (!nativeState_) {
+        // native_qp_count is 0: this engine has no device GET channels.
         return NIXL_ERR_NOT_SUPPORTED;
     }
     uint32_t channel = 0;
@@ -146,6 +147,14 @@ nixlDocaEngine::prepareNativeView(const nixl_meta_dlist_t *local,
                 if (desc.devId != gdevs[0].first || md->devId != gdevs[0].first || !md->mr) {
                     return NIXL_ERR_INVALID_PARAM;
                 }
+                // Host transfers also accept other memory; a GET destination must be device
+                // memory of the engine GPU.
+                cudaPointerAttributes attr{};
+                if (cudaPointerGetAttributes(&attr, reinterpret_cast<void *>(desc.addr)) !=
+                        cudaSuccess ||
+                    attr.type != cudaMemoryTypeDevice || attr.device != int(gdevs[0].first)) {
+                    return NIXL_ERR_NOT_SUPPORTED;
+                }
                 const auto base = reinterpret_cast<uintptr_t>(md->mr->get_addr());
                 if (desc.addr < base || desc.addr - base > md->mr->get_tot_size() ||
                     desc.len > md->mr->get_tot_size() - (desc.addr - base)) {
@@ -185,15 +194,12 @@ nixlDocaEngine::prepareNativeView(const nixl_meta_dlist_t *local,
                 if (it == qpMap.end()) {
                     return NIXL_ERR_NOT_FOUND;
                 }
-                if (nativeState_->laneCount == 1) {
-                    qps[0] = it->second->qp_data->get_qp_gpu_dev();
-                } else {
-                    if (it->second->qp_write.size() != nativeState_->laneCount) {
-                        return NIXL_ERR_BACKEND;
-                    }
-                    for (uint32_t c = 0; c < nativeState_->laneCount; ++c) {
-                        qps[c] = it->second->qp_write[c]->get_qp_gpu_dev();
-                    }
+                // Channels use the peer's device GET QPs; host transfers never post on them.
+                if (it->second->qp_native.size() != nativeState_->laneCount) {
+                    return NIXL_ERR_BACKEND;
+                }
+                for (uint32_t c = 0; c < nativeState_->laneCount; ++c) {
+                    qps[c] = it->second->qp_native[c]->get_qp_gpu_dev();
                 }
             }
         }

@@ -1199,7 +1199,7 @@
       - string:
           name: "MAIL_TO"
           default: "nixl-ci-alerts@exchange.nvidia.com"
-          description: "Recipient(s) for the failure report. Mail is sent only when the launcher itself fails to trigger."
+          description: "Recipient(s) of the failure report for a containers run; for a wheels run, passed to nixl-build-wheel as its MAIL_TO."
       - string:
           name: "ci_refspec"
           default: "{jjb_branch}"
