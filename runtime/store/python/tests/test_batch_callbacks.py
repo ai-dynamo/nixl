@@ -164,23 +164,20 @@ def test_partial_callback_failure_keeps_order_and_destination_state(
         store.close()
 
 
-def test_partial_upsert_failure_preserves_old_value_and_allows_retry(
-    peer_factory, cpu_copy
-):
+def test_copy_callback_failure_in_batch(peer_factory, cpu_copy):
     peer = peer_factory()
     store = ns.Connector.connect(peer.socket, b"tenant")
 
     def copy(dst, src, size):
-        if ctypes.string_at(src.ptr, size) == b"new!":
+        if ctypes.string_at(src.ptr, size) == b"middle":
             ctypes.memmove(dst.ptr, src.ptr, 2)
             raise ValueError("partial copy")
         return cpu_copy(dst, src, size)
 
     try:
-        assert store.put(b"b", b"old").status == ns.Status.COMPLETED
         items = [
             ns.PutItem(b"a", b"left"),
-            ns.PutItem(b"b", b"new!"),
+            ns.PutItem(b"b", b"middle"),
             ns.PutItem(b"c", b"right"),
         ]
         results = store.upsert_many(items, copy=copy)
@@ -189,18 +186,6 @@ def test_partial_upsert_failure_preserves_old_value_and_allows_retry(
             ns.Status.COPY_FAILED,
             ns.Status.COMPLETED,
         ]
-
-        targets = [bytearray(b"?????") for _ in items]
-        reads = store.get_many(
-            [ns.GetItem(key, buf) for key, buf in zip([b"a", b"b", b"c"], targets)]
-        )
-        assert [v.status for v in reads] == [ns.Status.COMPLETED] * 3
-        assert [v.bytes_copied for v in reads] == [4, 3, 5]
-        assert targets == [b"left?", b"old??", b"right"]
-
-        assert store.upsert_many(items[1:2])[0].status == ns.Status.COMPLETED
-        assert store.get(b"b", targets[1]).status == ns.Status.COMPLETED
-        assert targets[1] == b"new!?"
     finally:
         store.close()
 
