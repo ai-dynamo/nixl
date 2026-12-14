@@ -15,8 +15,6 @@ pub enum CoreError {
     InvalidSegmentId,
     #[error("segment {0:?} has invalid allocation constraints")]
     InvalidAllocationConstraints(SegmentId),
-    #[error("slot index range is invalid")]
-    InvalidSlotRange,
     #[error("total standalone memory length overflows u64")]
     TotalMemoryOverflow,
     #[error("duplicate segment {0:?}")]
@@ -37,20 +35,14 @@ pub enum CoreError {
     DuplicateOrZeroSegmentLayout(SegmentId),
     #[error("Global segment {0:?} must not have an NSClient slot layout")]
     GlobalSegmentLayout(SegmentId),
-    #[error("Local slot range for segment {0:?} starts below SlotIndex::FIRST_LOCAL")]
-    LocalSlotRangeTooLow(SegmentId),
     #[error("client slot layout is missing Local segment {0:?}")]
     MissingSegmentLayout(SegmentId),
     #[error("client slot layout has unknown segment {0:?}")]
     UnknownSegmentLayout(SegmentId),
-    #[error("segment slot ranges overlap")]
-    OverlappingSlotRanges,
     #[error("region {0:?} has invalid slot class geometry")]
     InvalidClassGeometry(RegionId),
     #[error("region {0:?} has two slot classes with the same slot capacity")]
     DuplicateClassCapacity(RegionId),
-    #[error("segment {0:?} has a class outside its assigned slot range")]
-    ClassOutsideAssignedRange(SegmentId),
     #[error("segment {0:?} packed slot capacity exceeds its total capacity")]
     PackedCapacityExceedsSegment(SegmentId),
     #[error("segment {0:?} has a class offset or stride not aligned to its alignment")]
@@ -63,8 +55,8 @@ pub enum CoreError {
     InvalidStagingBuffers(RegionId),
     #[error("region {0:?} allocator bookkeeping cannot be allocated")]
     AllocatorBookkeeping(RegionId),
-    #[error("Local segments need more slot indices than exist above SlotIndex::FIRST_LOCAL")]
-    LocalSlotIndicesExhausted,
+    #[error("Local segment {0:?} has invalid buddy geometry")]
+    InvalidLocalBuddyLayout(SegmentId),
     #[error("region {0:?} length {1} does not fit this process's address space")]
     RegionTooLarge(RegionId, u64),
     #[error("descriptor for region {region_id:?} has length {actual}, expected {expected}")]

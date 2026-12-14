@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //! Pinned Python buffers stay on the calling stack, never in native contexts.
-use crate::process::{self, ProcessOwned};
 use pyo3::{
     PyTraverseError, PyVisit,
     exceptions::{PyBufferError, PyRuntimeError, PyValueError},
@@ -19,9 +18,9 @@ use std::{
 
 struct Export {
     pid: u32,
-    view: ManuallyDrop<Box<ffi::Py_buffer>>,
-    owner: ProcessOwned<Py<PyAny>>,
-    view_owner: ProcessOwned<Option<Py<PyAny>>>,
+    view: Box<ffi::Py_buffer>,
+    owner: ManuallyDrop<Py<PyAny>>,
+    view_owner: ManuallyDrop<Option<Py<PyAny>>>,
 }
 // SAFETY: immutable export metadata pins Python storage. Release attaches to the
 // GIL; callers exclude conflicting memory access. Native execution never owns it.
@@ -29,19 +28,21 @@ unsafe impl Send for Export {}
 unsafe impl Sync for Export {}
 impl Drop for Export {
     fn drop(&mut self) {
-        if self.pid == std::process::id() {
-            let _ = Python::try_attach(|_| {
-                if self.pid == std::process::id() {
-                    // SAFETY: exactly one successful acquisition, released once.
-                    unsafe { ffi::PyBuffer_Release(self.view.as_mut()) };
-                }
-            });
-            if self.pid == std::process::id() {
-                // SAFETY: no hook fork occurred and the Box has not been dropped.
-                unsafe { ManuallyDrop::drop(&mut self.view) };
-            }
+        // A forked child leaks the export and its references: release or a last
+        // decref may run exporter code that is unsafe after fork. Release under
+        // the GIL; leak during finalization.
+        if self.pid != std::process::id() {
+            return;
         }
-        // Each owner independently checks PID: release/decref may itself fork.
+        let _ = Python::try_attach(|_| {
+            // SAFETY: exactly one successful acquisition, released once; each
+            // reference is dropped once, here, and never accessed afterwards.
+            unsafe {
+                ffi::PyBuffer_Release(self.view.as_mut());
+                ManuallyDrop::drop(&mut self.owner);
+                ManuallyDrop::drop(&mut self.view_owner);
+            }
+        });
     }
 }
 #[pyclass(
@@ -83,7 +84,11 @@ impl BufferRef {
         }
     }
     fn check(&self) -> PyResult<()> {
-        process::check(self.pid)?;
+        if self.pid != std::process::id() {
+            return Err(PyRuntimeError::new_err(
+                nixl_store_nsconnector::LocalFailure::PostFork.to_string(),
+            ));
+        }
         if self
             .scope
             .as_ref()
@@ -129,25 +134,22 @@ impl BufferRef {
     fn acquire(obj: &Bound<'_, PyAny>, flags: std::ffi::c_int) -> PyResult<Self> {
         let pid = std::process::id();
         // PyBuffer_FillInfo metadata can refer into Py_buffer: never move its pointee.
-        let mut view = ManuallyDrop::new(Box::<ffi::Py_buffer>::new_uninit());
+        let mut view = Box::<ffi::Py_buffer>::new_uninit();
         // SAFETY: final-address output is uninitialized, obj is live under the GIL.
         let acquired = unsafe { ffi::PyObject_GetBuffer(obj.as_ptr(), view.as_mut_ptr(), flags) };
-        process::check(pid)?; // includes the hook's error path; child abandons view
         if acquired != 0 {
-            let error = PyErr::fetch(obj.py());
-            drop(ManuallyDrop::into_inner(view));
-            return Err(error);
+            return Err(PyErr::fetch(obj.py()));
         }
         // SAFETY: successful GetBuffer initialized the entire structure.
-        let view = unsafe { ManuallyDrop::into_inner(view).assume_init() };
+        let view = unsafe { view.assume_init() };
         let export = Export {
             pid,
-            owner: ProcessOwned::new(obj.clone().unbind()),
+            owner: ManuallyDrop::new(obj.clone().unbind()),
             // SAFETY: successful GetBuffer's obj is null or a live owned reference.
-            view_owner: ProcessOwned::new(unsafe {
+            view_owner: ManuallyDrop::new(unsafe {
                 Py::from_borrowed_ptr_or_opt(obj.py(), view.obj)
             }),
-            view: ManuallyDrop::new(view),
+            view,
         };
         let view = export.view.as_ref();
         // SAFETY: live metadata. SIMPLE omits optional shape and stride fields.
@@ -155,8 +157,6 @@ impl BufferRef {
         let indirect = !view.suboffsets.is_null()
             && (0..view.ndim).any(|i| unsafe { *view.suboffsets.add(i as usize) } >= 0);
         if !contiguous || indirect || view.len < 0 || view.ndim < 0 {
-            drop(export);
-            process::check(pid)?; // release hooks can fork too
             return Err(PyBufferError::new_err(
                 "a C-contiguous direct buffer is required",
             ));
@@ -210,9 +210,7 @@ impl DataBuffer {
             BufferRole::Source => ffi::PyBUF_SIMPLE,
             BufferRole::Destination => ffi::PyBUF_WRITABLE,
         };
-        let pid = std::process::id();
-        let export = ProcessOwned::at(pid, BufferRef::acquire(value, flags)).into_inner()?;
-        let buffer = export.map_err(|error| {
+        let buffer = BufferRef::acquire(value, flags).map_err(|error| {
             let py = value.py();
             if error.is_instance_of::<PyValueError>(py) {
                 // Some exporters report an unsupported layout or access request as ValueError.
@@ -242,18 +240,11 @@ impl BufferRef {
 
     #[staticmethod]
     #[pyo3(signature = (ptr, nbytes, device=MemoryType::CpuDram))]
-    fn from_address(
-        ptr: &Bound<'_, PyAny>,
-        nbytes: &Bound<'_, PyAny>,
-        device: MemoryType,
-    ) -> PyResult<Self> {
-        let pid = std::process::id();
-        let address = process::after_hook(pid, ptr.extract::<usize>())?;
-        let capacity = process::after_hook(pid, nbytes.extract::<usize>())?;
+    fn from_address(ptr: usize, nbytes: usize, device: MemoryType) -> PyResult<Self> {
         let buffer = Self {
-            pid,
-            address,
-            capacity,
+            pid: std::process::id(),
+            address: ptr,
+            capacity: nbytes,
             writable: true,
             device,
             export: None,
@@ -281,10 +272,8 @@ impl BufferRef {
         if self.pid == std::process::id()
             && let Some(export) = &self.export
         {
-            if let Ok(owner) = export.owner.get() {
-                visit.call(owner)?;
-            }
-            if let Ok(owner) = export.view_owner.get() {
+            visit.call(&*export.owner)?;
+            if let Some(owner) = &*export.view_owner {
                 visit.call(owner)?;
                 // One more edge is owned by Py_buffer.obj, until Release.
                 visit.call(owner)?;
