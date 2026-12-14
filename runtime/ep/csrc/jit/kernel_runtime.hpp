@@ -8,13 +8,13 @@
 #include <fstream>
 
 #include <absl/strings/str_format.h>
-#include <absl/strings/str_split.h>
 
 #include <nixl_ep_v2/common/exception.cuh>
 
 #include "nixl_log.h"
 #include "../utils/system.hpp"
 #include "handle.hpp"
+#include "kernel_symbol_parser.hpp"
 
 namespace nixl::runtime::ep::jit {
 
@@ -40,36 +40,9 @@ public:
 
         // Find the only symbol
         // TODO: use kernel enumeration for newer drivers
-        const std::vector<std::string> illegal_names = {"vprintf", "__instantiate_kernel", "__internal", "__assertfail"};
         const auto [exit_code, symbols] = call_external_command(absl::StrFormat("%s -symbols %s", quote_path(cuobjdump_path), quote_path(cubin_path)));
         EP_HOST_ASSERT(exit_code == 0);
-        std::istringstream iss(symbols);
-        std::vector<std::string> symbol_names;
-        for (std::string line; std::getline(iss, line); ) {
-            const std::vector<absl::string_view> fields =
-                absl::StrSplit(line, absl::ByAnyChar(" \t\r"), absl::SkipEmpty());
-            if (fields.size() < 4 or (fields.front() != "STT_FUNC" and fields.front() != "FUNC") or
-                fields[fields.size() - 2] == "U") {
-                continue;
-            }
-
-            // CUDA 13.5 prints Type, Bind, Vis and Other separately and calls the entry flag ENTRY.
-            const bool legacy = fields.front() == "STT_FUNC";
-            const absl::string_view entry = legacy ? "STO_ENTRY" : "ENTRY";
-            const auto has_entry = std::any_of(
-                fields.begin() + (legacy ? 2 : 3), fields.end() - 1, [entry](auto column) {
-                    for (const auto attribute : absl::StrSplit(column, absl::ByAnyChar(",|"))) {
-                        if (attribute == entry)
-                            return true;
-                    }
-                    return false;
-                });
-            const auto symbol = fields.back();
-            if (has_entry and std::none_of(illegal_names.begin(), illegal_names.end(),
-                [symbol](const auto& name) { return symbol.find(name) != absl::string_view::npos; })) {
-                symbol_names.emplace_back(symbol.data(), symbol.size());
-            }
-        }
+        const auto symbol_names = parse_kernel_symbols(symbols);
 
         if (symbol_names.size() != 1) {
             NIXL_ERROR << "Expected 1 kernel entry in compiled CUBIN " << cubin_path.string()
