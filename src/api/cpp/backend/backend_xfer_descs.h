@@ -140,19 +140,19 @@ private:
     fillChunk(size_t first) noexcept {
         chunkFirst_ = first;
         chunkEnd_ = std::min(first + chunkPairs, count_);
-        for (size_t i = 0; first < chunkEnd_; ++i, first += wordBits) {
-            if (first + wordBits <= count_) {
-                const uint64_t high = continuationBits(local_, remote_, first + halfBits);
-                words_[i] = continuationBits(local_, remote_, first) | high << halfBits;
-            } else {
-                words_[i] = 0;
-                for (size_t pair = first; pair < count_; ++pair) {
-                    if (isContinuation(local_, remote_, pair)) {
-                        words_[i] |= uint64_t{1} << (pair - first);
-                    }
-                }
-            }
+        size_t i = 0;
+        for (; first + wordBits <= chunkEnd_; ++i, first += wordBits) {
+            const uint64_t high = continuationBits(local_, remote_, first + halfBits);
+            words_[i] = continuationBits(local_, remote_, first) | high << halfBits;
         }
+        if (first == chunkEnd_) {
+            return;
+        }
+        uint64_t tail = 0;
+        for (size_t bit = 0; first < chunkEnd_; ++first, ++bit) {
+            tail |= uint64_t{isContinuation(local_, remote_, first)} << bit;
+        }
+        words_[i] = tail;
     }
 
     const unsigned *local_;
