@@ -722,7 +722,9 @@ if get_option('build_docs')
 
   custom_target('docs',
     output: 'docs',
-    command: [doxygen, join_paths(meson.current_build_dir(), 'Doxyfile.configured')],
+    # Doxyfile input paths are relative to the source tree.
+    command: ['env', '-C', meson.current_source_dir(), doxygen,
+              join_paths(meson.current_build_dir(), 'Doxyfile.configured')],
     install: true,
     install_dir: join_paths(prefix_path),
     build_by_default: true
