@@ -204,14 +204,14 @@ def run_shared_bucket(rank, check_overflow):
     source = rank != 1
     count = 3 if rank == 2 else 1
     bucket = 3
-    routes = torch.zeros((count, 1), dtype=ep.topk_idx_t)
-    if rank == 2:
-        routes[-1] = -1
     x = (torch.arange(count, dtype=torch.bfloat16) + 4 * rank + 1)[:, None]
     x = x.expand(-1, HIDDEN).contiguous()
     options = {"do_expand": True, "expert_alignment": 1}
 
     for fp8 in (False, True):
+        routes = torch.zeros((count, 1), dtype=ep.topk_idx_t)
+        if rank == 2:
+            routes[-1] = -1
         buf = ep.ElasticBuffer(
             store=cohort.store,
             world_rank=rank,

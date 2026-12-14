@@ -147,7 +147,10 @@ def check_packed_hybrid(rank, world, width, store, group, device, wire):
                     num_max_tokens_per_rank=4,
                 )
                 combined, _, _ = buf.combine_recv(handle)
-                assert torch.all(combined == rank + 1)
+                expected = codes.view(torch.uint8)[:, :1].bfloat16()
+                torch.testing.assert_close(
+                    combined, expected.expand_as(combined), rtol=0, atol=0
+                )
             else:
                 payload, _, _, handle, _ = buf.dispatch_recv(
                     do_cpu_sync=sync, num_max_tokens_per_rank=4
@@ -171,13 +174,10 @@ def check_packed_hybrid(rank, world, width, store, group, device, wire):
                         )
                     else:
                         assert scales is None
-                buf.combine_send(
-                    torch.full(
-                        (len(codes), 512), (source or 0) + 1, dtype=torch.bfloat16
-                    ),
-                    handle,
-                )
+                replies = codes.view(torch.uint8)[:, :1].bfloat16()
+                buf.combine_send(replies.expand(-1, 512).contiguous(), handle)
     torch.cuda.synchronize()
+    buf.barrier(with_cpu_sync=True)
     dist.barrier(group=group)
     buf.destroy()
 
@@ -223,6 +223,8 @@ def main():
         )
         torch.cuda.synchronize()
         dist.barrier(group=group)
+    buf.barrier(with_cpu_sync=True)
+    dist.barrier(group=group)
     buf.destroy()
 
     sizing = dict(
@@ -283,6 +285,8 @@ def main():
                     f"AFD hybrid {domains}x{width} compact BF16 {placement} {cpu_sync=} passed",
                     flush=True,
                 )
+        buf.barrier(with_cpu_sync=True)
+        dist.barrier(group=group)
         buf.destroy()
     for wire in ("nvfp4", "fp8_ue8m0", "fp8_unscaled"):
         check_packed_hybrid(rank, world, width, store, group, device, wire)

@@ -307,6 +307,13 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--reference", type=Path)
     args = parser.parse_args()
+    fabric_output = args.output.with_suffix(".fabric.json")
+    if args.reference:
+        for output in (args.output, fabric_output):
+            if args.reference.resolve() == output.resolve() or (
+                output.exists() and args.reference.exists() and output.samefile(args.reference)
+            ):
+                parser.error("--reference must differ from the replay and fabric outputs")
     expected_topology = (
         (args.mode, 1, 8) if args.mode == "direct" else (args.mode, 2, 4)
     )
@@ -330,7 +337,7 @@ def main():
     devices = [None] * world
     dist.all_gather_object(devices, inspect_fabric_device(), group=group)
     if rank == 0:
-        args.output.with_suffix(".fabric.json").write_text(
+        fabric_output.write_text(
             json.dumps(devices, indent=2) + "\n"
         )
     observed = _validate_fabric_records(devices)
@@ -375,6 +382,8 @@ def main():
                     records[key] = run_case(
                         buf, rank, fp8, device, group, empty, expanded
                     )
+            buf.barrier(with_cpu_sync=True)
+            dist.barrier(group=group)
             buf.destroy()
             if rank == 0:
                 print(
@@ -389,12 +398,12 @@ def main():
             "ffn_ids": list(WORKERS),
             "observations": all_records,
         }
-        args.output.write_text(json.dumps(data, sort_keys=True, indent=2) + "\n")
         if args.reference:
             expected = json.loads(args.reference.read_text())
             assert (
                 data == expected
-            ), f"reference mismatch: compare {args.output} and {args.reference}"
+            ), f"{args.mode} replay observations differ from {args.reference}"
+        args.output.write_text(json.dumps(data, sort_keys=True, indent=2) + "\n")
         print(f"{args.mode} validated and wrote {args.output}", flush=True)
     dist.destroy_process_group()
 

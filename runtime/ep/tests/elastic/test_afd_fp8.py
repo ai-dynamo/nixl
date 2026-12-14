@@ -220,7 +220,10 @@ def run_packed(rank, wire):
                 codes if scales is None else (codes, scales), routes
             )
             combined, _, _ = buf.combine_recv(handle)
-            assert torch.all(combined == rank + 1)
+            expected = codes.view(torch.uint8)[:, :1].bfloat16()
+            torch.testing.assert_close(
+                combined, expected.expand_as(combined), rtol=0, atol=0
+            )
         else:
             payload, _, _, handle, _ = buf.dispatch_recv(do_cpu_sync=sync)
             source = attention[ffn.index(rank)]
@@ -240,10 +243,8 @@ def run_packed(rank, wire):
                 )
             else:
                 assert scales is None
-            buf.combine_send(
-                torch.full((len(codes), HIDDEN), source + 1, dtype=torch.bfloat16),
-                handle,
-            )
+            replies = codes.view(torch.uint8)[:, :1].bfloat16()
+            buf.combine_send(replies.expand(-1, HIDDEN).contiguous(), handle)
     torch.cuda.synchronize()
     cohort.barrier("packed done")
     buf.destroy()

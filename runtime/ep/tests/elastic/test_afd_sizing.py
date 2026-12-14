@@ -45,9 +45,9 @@ def inputs(source, ffn_count, fp8, skew):
     else:
         selected = torch.tensor([0, 1, EXPERTS_PER_FFN, 2 * EXPERTS_PER_FFN])
     ids = selected.to(ep.topk_idx_t).repeat(CAPACITY, 1)
-    weights = torch.tensor([0.25, 0.5, 1.0, 0.125], dtype=torch.float32).repeat(
-        CAPACITY, 1
-    )
+    # Unequal FP8 fan-out weights expose the extra BF16 rounding of an FFN subtotal.
+    coeffs = [0.25, 0.5, 1.0, 0.125] if skew else [0.25390625, 0.5, 1.0, 0.125]
+    weights = torch.tensor(coeffs, dtype=torch.float32).repeat(CAPACITY, 1)
     return rows, scales, ids, weights
 
 
@@ -154,6 +154,7 @@ def run(rank, layout, fp8):
         sizing = {
             **maxima,
             "allow_multiple_reduction": multiple,
+            "use_fp8_dispatch": fp8,
             "num_max_tokens_per_rank": CAPACITY,
             "hidden": HIDDEN,
             "num_topk": TOPK,
@@ -162,7 +163,6 @@ def run(rank, layout, fp8):
         options = {
             **sizing,
             "role": role,
-            "use_fp8_dispatch": fp8,
             "max_attention_ranks": len(attention),
             "max_ffn_ranks": len(ffn),
         }
@@ -196,12 +196,11 @@ def run(rank, layout, fp8):
                     payload, ids, weights, do_expand=True, expert_alignment=ALIGNMENT
                 )
                 result, _, _ = buf.combine_recv(receipt)
-                torch.testing.assert_close(
-                    result,
-                    reference(rows, scales, ids, weights, len(ffn), multiple),
-                    rtol=0,
-                    atol=0,
-                )
+                expected = reference(rows, scales, ids, weights, len(ffn), multiple)
+                if fp8 and not skew and not multiple:
+                    rounded = reference(rows, scales, ids, weights, len(ffn), True)
+                    assert not torch.equal(expected, rounded)
+                torch.testing.assert_close(result, expected, rtol=0, atol=0)
             else:
                 received = buf.dispatch_recv(
                     with_weights=True,
