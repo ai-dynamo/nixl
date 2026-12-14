@@ -453,9 +453,11 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
     }
     orderedNotifications_ = ordered == "1";
     const std::string &rows_per_wqe = (*custom_params)["strided_rows_per_wqe"];
-    if (!rows_per_wqe.empty() && rows_per_wqe != "auto" &&
-        (!parseUnsigned(rows_per_wqe, stridedRowsPerWqe_) || stridedRowsPerWqe_ == 0 ||
-         stridedRowsPerWqe_ > DOCA_STRIDED_MAX_ROWS_PER_WQE)) {
+    if (rows_per_wqe == "auto") {
+        stridedRowsPerWqe_ = 0;
+    } else if (!rows_per_wqe.empty() &&
+               (!parseUnsigned(rows_per_wqe, stridedRowsPerWqe_) || stridedRowsPerWqe_ == 0 ||
+                stridedRowsPerWqe_ > DOCA_STRIDED_MAX_ROWS_PER_WQE)) {
         throw std::invalid_argument("strided_rows_per_wqe must be auto or an integer in [1, " +
                                     std::to_string(DOCA_STRIDED_MAX_ROWS_PER_WQE) + "]");
     }

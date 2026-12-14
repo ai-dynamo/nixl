@@ -53,10 +53,11 @@ registered MRs. See the manual [PD replay](../../../contrib/gpunetio_pd/README.m
 
 `strided_rows_per_wqe` sets how many rows a compact WRITE gathers into one WQE
 when the remote rows are contiguous (`remote_stride` 1): an integer in [1, 14]
-or `auto`. The default is 2, the rows one basic block holds; raise it or use
-`auto` (14, the most one WQE holds, limited by the maximum transfer size) to
-opt into the larger gather. The NIC splits each WRITE into MTU-size packets. Set it
-at backend creation.
+or `auto`. The default is 2, the rows one basic block holds, both through the
+plugin option defaults and when a caller creates the backend directly without
+the key. `auto` (14, the most one WQE holds, limited by the maximum transfer
+size) opts into the larger gather. The NIC splits each WRITE into MTU-size
+packets. Set it at backend creation.
 
 Only the last WQE of a transfer asks for a completion, which needs GPUNETIO
 kernels built for SM90 or newer. When the GPU runs kernels built for an older

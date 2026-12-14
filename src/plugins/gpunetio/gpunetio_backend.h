@@ -174,7 +174,7 @@ private:
     uint32_t progressOwnerCount_ = 1;
     bool orderedNotifications_ = false;
     // Rows a compact WRITE gathers into one WQE when the remote rows are contiguous; 0 is auto.
-    uint32_t stridedRowsPerWqe_ = 0;
+    uint32_t stridedRowsPerWqe_ = DOCA_STRIDED_ONE_BB_ROWS_PER_WQE;
     // Device code signals one CQE per slot; else every WQE, and compact WRITEs keep to one BB.
     bool sparseCqes_ = false;
     uint8_t lagPortCount_ = 0;
