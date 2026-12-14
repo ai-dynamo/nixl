@@ -68,6 +68,7 @@ def make_buffer(
         num_topk=args.num_topk,
         num_experts_per_rank=args.num_experts // max_ranks,
         num_launch_sms=args.num_sms,
+        num_channels=args.num_channels,
         use_fp8_dispatch=args.dtype != "bf16",
         deterministic=True,
         allow_multiple_reduction=bool(args.allow_multiple_reduction),
@@ -1416,6 +1417,9 @@ def add_common_arguments(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=24,
         help="fixed dispatch/combine block count for every buffer in the plan",
+    )
+    parser.add_argument(
+        "--num-channels", type=int, default=64, help="GPU RDMA channels per peer"
     )
     parser.add_argument("--num-gpu-timeout-secs", type=int, default=100)
     parser.add_argument(

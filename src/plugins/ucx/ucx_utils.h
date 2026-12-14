@@ -221,7 +221,7 @@ public:
         bool prog_thread,
         unsigned long num_workers,
         nixl_thread_sync_t sync_mode,
-        size_t num_device_channels,
+        std::optional<size_t> num_device_channels,
         uint32_t max_notif_per_channel = 0,
         const std::string &engine_conf = "",
         const std::string &name = "",

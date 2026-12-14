@@ -58,9 +58,11 @@ replacement process to a stale wire-up endpoint, without changing the process
 environment. Explicit `NIXL_UCX_UD_LINGER_TIMEOUT` or `UCX_UD_LINGER_TIMEOUT`
 settings override this default; the NIXL-prefixed setting takes precedence.
 
-GPU RDMA channels per peer default to 64. For tuning, set
-`NIXL_EP_NIXL_NUM_CHANNELS` before construction. Hybrid-capable buffers take 2–64
-channels and reserve channel 0 for control traffic. UCX pools channels by default.
+Set `num_channels` on `ElasticBuffer` to choose the GPU RDMA channels per peer.
+Use the same value on every rank, including replacement ranks. The constructor
+value (default 64) overrides both `NIXL_UCX_RC_GDA_NUM_CHANNELS` and
+`UCX_RC_GDA_NUM_CHANNELS`. Hybrid-capable buffers take 2–64 channels and
+reserve channel 0 for control traffic. UCX pools channels by default.
 Replacement peers start polling at logical index zero even when UCX reuses a receive CQ.
 Direct-only buffers accept 1–64 channels.
 Buffers with `max_num_scaleout_ranks == 1` omit the local RDMA source view and

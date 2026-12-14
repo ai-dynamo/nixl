@@ -182,12 +182,14 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
     }
     numSharedWorkers_ = num_workers - num_dedicated_workers;
 
-    const size_t num_device_channels =
-        nixl::getBackendParamDefaulted(custom_params,
-                                       std::string(nixl_ucx_num_device_channels_param_name),
-                                       nixl_ucx_default_num_device_channels);
-    if (num_device_channels == 0) {
-        nixl::throwRuntimeError(nixl_ucx_num_device_channels_param_name, " must be at least 1");
+    std::optional<size_t> num_device_channels;
+    if (const auto opt = nixl::getBackendParamOptional<std::string>(
+            custom_params, std::string(nixl_ucx_num_device_channels_param_name));
+        opt && !opt->empty()) {
+        num_device_channels = nixl::config::configTraits<size_t>::convert(*opt);
+        if (*num_device_channels == 0) {
+            nixl::throwRuntimeError(nixl_ucx_num_device_channels_param_name, " must be at least 1");
+        }
     }
     const uint32_t max_notif_per_channel =
         nixl::getBackendParamDefaulted(custom_params, "ucx_max_notif_per_channel", 0u);

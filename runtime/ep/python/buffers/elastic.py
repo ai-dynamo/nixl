@@ -7,7 +7,6 @@
 # SPDX-License-Identifier: MIT AND Apache-2.0
 
 import functools
-import os
 import uuid
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
@@ -292,6 +291,7 @@ class ElasticBuffer:
         explicitly_destroy: bool = False,
         num_launch_sms: int = 24,
         num_zero_copy_slots: int = 1,
+        num_channels: int = 64,
         max_notif_per_channel: int = 4096,
     ):
         """
@@ -324,6 +324,9 @@ class ElasticBuffer:
             num_zero_copy_slots: registered output slots for automatic zero-copy dispatch (default 1; 0 disables it).
                 Use 2 for double buffering and select a slot with `dispatch(zero_copy_slot=...)`.
                 Must match across peers. Slots are reserved only when capacity exceeds 1024 tokens per rank.
+            num_channels: GPU RDMA channels per peer (default 64). Direct-only buffers accept 1–64.
+                Hybrid-capable buffers accept 2–64 and reserve channel 0 for control traffic.
+                Must match across peers, including joiners. Overrides UCX channel settings.
             max_notif_per_channel: maximum combined dispatch and combine notifications from one peer on one UCX channel
                 per cycle. Multi-domain buffers accept 2–16,384 and request a receive queue twice that size.
                 NIXL_UCX_RC_GDA_RX_QUEUE_LEN or UCX_RC_GDA_RX_QUEUE_LEN can override the depth. Each cycle
@@ -355,6 +358,11 @@ class ElasticBuffer:
             or num_launch_sms % 2
         ):
             raise ValueError("num_launch_sms must be an even integer between 2 and 64")
+        min_channels = 1 if max_num_scaleout_ranks == 1 else 2
+        if type(num_channels) is not int or not min_channels <= num_channels <= 64:
+            raise ValueError(
+                f"num_channels must be an integer between {min_channels} and 64"
+            )
         _validate_buffer_size_options(num_topk, num_zero_copy_slots)
         self._num_launch_sms = num_launch_sms
         self.num_experts_per_rank = num_experts_per_rank
@@ -371,7 +379,6 @@ class ElasticBuffer:
 
         self.num_max_tokens_per_rank = num_max_tokens_per_rank
 
-        num_nixl_channels = int(os.getenv("NIXL_EP_NIXL_NUM_CHANNELS", 64))
         self.explicitly_destroy = explicitly_destroy
         self.runtime = _C.ElasticBuffer(
             allow_multiple_reduction,
@@ -383,7 +390,7 @@ class ElasticBuffer:
             max_num_scaleout_ranks,
             max_num_scaleup_ranks,
             world_rank,
-            num_nixl_channels,
+            num_channels,
             max_notif_per_channel,
             uuid.uuid4().hex,
             num_experts_per_rank,

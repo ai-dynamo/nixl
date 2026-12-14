@@ -185,7 +185,8 @@ NIXLEPContext::NIXLEPContext(const std::string& agent_name, int world_rank, int 
         check_hybrid_queue_config(max_notif_per_channel);
     const int min_channels = direct_only ? 1 : 2;  // Hybrid reserves channel zero for metadata.
     if (num_channels < min_channels or num_channels > kNumMaxUCXDeviceChannels)
-        throw EPException("NIXL", __FILE__, __LINE__, "UCX connects at most " + std::to_string(kNumMaxUCXDeviceChannels) + " device channels per peer, got " + std::to_string(num_channels) + ": set NIXL_EP_NIXL_NUM_CHANNELS between " + std::to_string(min_channels) + " and " + std::to_string(kNumMaxUCXDeviceChannels));
+        throw EPException("NIXL", __FILE__, __LINE__, "num_channels must be between " + std::to_string(min_channels) +
+                          " and " + std::to_string(kNumMaxUCXDeviceChannels) + ", got " + std::to_string(num_channels));
     CUDA_RUNTIME_CHECK(cudaGetDevice(&device_id));
     CUdevice device;
     CUDA_DRIVER_CHECK(lazy_cuDeviceGet(&device, device_id));
