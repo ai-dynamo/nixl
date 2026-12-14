@@ -116,9 +116,15 @@ the connected role roster. Logical expert IDs number the FFNs in ascending world
 
 Attention ranks call `dispatch_send` with tokens and routes and use its handle
 with `combine_recv`. FFN ranks call `dispatch_recv`, apply routing weights to
-their expert outputs, and return BF16 replies with `combine_send`. Use the same token bucket on every endpoint
-in a round. It controls the transport row stride, source token IDs and receive
-allocation, and defaults to the configured capacity.
+their expert outputs, and return BF16 replies with `combine_send`.
+
+Keep one exchange outstanding per buffer in both direct and hybrid modes.
+Submit the current exchange's combine before the next dispatch on each rank.
+Reversing this order can stall the communication stream until timeout.
+
+Use the same token bucket on every endpoint in a round. It controls the transport
+row stride, source token IDs, and receive allocation, and defaults to the
+configured capacity.
 
 Set the same `afd_dispatch_format` on every endpoint. Supported values are
 `bf16`, `fp8` (FP32 block-128 scales), `fp8_ue8m0` (four packed scale bytes per
@@ -132,7 +138,7 @@ For hybrid AFD, size the buffer for all participating NVLink domains and
 connect and activate the complete role roster. AFD uses the same-position
 RDMA forwarding path from hybrid EP. All ranks use the same token bucket per
 exchange and share the dispatch format. The four directional calls use the same
-API as direct AFD and allow one outstanding exchange per buffer.
+API as direct AFD.
 
 Both hybrid roles reserve space for forwarding over RDMA and NVLink. FFNs also
 reserve the dispatch token inbox. Attention ranks reserve dispatch send staging
