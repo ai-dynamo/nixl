@@ -233,7 +233,7 @@ putWithNotif(const memViewElem &src,
                                                                 channel_id,
                                                                 toUcpFlags(flags),
                                                                 requestPtr(xfer_status));
-    return convertSubmitStatus(status);
+    return status == UCS_ERR_UNSUPPORTED ? NIXL_ERR_NOT_SUPPORTED : convertSubmitStatus(status);
 }
 
 template<typename Channel>

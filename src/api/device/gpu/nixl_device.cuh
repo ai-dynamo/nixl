@@ -104,10 +104,10 @@ put(const memViewElem &src,
  * @return NIXL_IN_PROG     Transfer posted successfully.
  * @return NIXL_ERR_BACKEND An error occurred in the backend.
  * @return NIXL_ERR_INVALID_PARAM Either memory view handle is null or the destination
- *                                mode is neither UCX_DIRECT nor PROXY.
- * @return NIXL_ERR_NOT_SUPPORTED The destination uses PROXY, a UCX_DIRECT destination
- *                                is paired with a non-UCX_DIRECT source, or the backend
- *                                does not support notifications.
+ *                                has an invalid execution mode.
+ * @return NIXL_ERR_NOT_SUPPORTED The destination uses PROXY or GPUNETIO_DIRECT,
+ *                                a UCX_DIRECT destination is paired with a non-UCX_DIRECT
+ *                                source, or the backend does not support notifications.
  */
 template<level_t level = level_t::THREAD, exec_mode_t mode = exec_mode_t::DYNAMIC>
 __device__ nixl_status_t
@@ -155,10 +155,10 @@ putWithNotif(const memViewElem &src,
  *
  * @return NIXL_SUCCESS The notification was read.
  * @return NIXL_IN_PROG The notification is pending.
- * @return NIXL_ERR_INVALID_PARAM @a mvh is null, the view's mode is neither UCX_DIRECT
- *                                nor PROXY, or the backend reports an invalid parameter.
- * @return NIXL_ERR_NOT_SUPPORTED The view uses PROXY or the backend does not support
- *                                notifications.
+ * @return NIXL_ERR_INVALID_PARAM @a mvh is null, the view has an invalid execution mode,
+ *                                or the backend reports an invalid parameter.
+ * @return NIXL_ERR_NOT_SUPPORTED The view uses PROXY or GPUNETIO_DIRECT, or the backend
+ *                                does not support notifications.
  * @return NIXL_ERR_BACKEND An error occurred in the backend.
  */
 template<exec_mode_t mode = exec_mode_t::DYNAMIC>

@@ -248,7 +248,8 @@ putWithNotif(const memViewElem &src,
         } else {
             status = NIXL_ERR_NOT_SUPPORTED;
         }
-    } else if (execution_mode == exec_mode_t::PROXY) {
+    } else if (execution_mode == exec_mode_t::PROXY ||
+               execution_mode == exec_mode_t::GPUNETIO_DIRECT) {
         status = NIXL_ERR_NOT_SUPPORTED;
     } else {
         status = NIXL_ERR_INVALID_PARAM;
@@ -274,6 +275,7 @@ readNotif(nixlMemViewH mvh,
     case exec_mode_t::UCX_DIRECT:
         return ucx::readNotif(view->backend_memview, index, channel_id, notif_index, notif);
     case exec_mode_t::PROXY:
+    case exec_mode_t::GPUNETIO_DIRECT:
         return NIXL_ERR_NOT_SUPPORTED;
     default:
         return NIXL_ERR_INVALID_PARAM;
