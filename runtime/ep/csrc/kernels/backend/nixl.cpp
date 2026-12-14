@@ -250,6 +250,9 @@ NIXLEPContext::NIXLEPContext(const std::string& agent_name, int world_rank, int 
     if (direct_only) {
         init_params["engine_config"] += ",RC_GDA_NUM_PRE_ALLOC_EPS=1";
         set_direct_transport_default(init_params["engine_config"]);
+    } else {
+        // Allow one slot for the self-connection alongside the remote rail peers.
+        init_params["engine_config"] += ",RC_GDA_NUM_PRE_ALLOC_EPS=" + std::to_string(num_world_ranks / max_num_scaleup_ranks);
     }
     NIXL_CHECK(state->agent->createBackend("UCX", init_params, state->backend));
     state->extra_params.backends.push_back(state->backend);
