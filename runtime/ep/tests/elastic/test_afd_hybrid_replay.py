@@ -311,9 +311,13 @@ def main():
     if args.reference:
         for output in (args.output, fabric_output):
             if args.reference.resolve() == output.resolve() or (
-                output.exists() and args.reference.exists() and output.samefile(args.reference)
+                output.exists()
+                and args.reference.exists()
+                and output.samefile(args.reference)
             ):
-                parser.error("--reference must differ from the replay and fabric outputs")
+                parser.error(
+                    "--reference must differ from the replay and fabric outputs"
+                )
     expected_topology = (
         (args.mode, 1, 8) if args.mode == "direct" else (args.mode, 2, 4)
     )
@@ -337,9 +341,7 @@ def main():
     devices = [None] * world
     dist.all_gather_object(devices, inspect_fabric_device(), group=group)
     if rank == 0:
-        fabric_output.write_text(
-            json.dumps(devices, indent=2) + "\n"
-        )
+        fabric_output.write_text(json.dumps(devices, indent=2) + "\n")
     observed = _validate_fabric_records(devices)
     assert tuple(observed) == expected_topology[1:], (observed, expected_topology)
     if args.mode == "direct" and local_size == 4:
