@@ -37,6 +37,7 @@
 
 #include "common/byte_buffer.h"
 #include "common/nixl_log.h"
+#include "common/operators.h"
 #include "nixl_types.h"
 
 namespace {

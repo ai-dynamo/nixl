@@ -22,6 +22,7 @@
 
 #include "common/configuration.h"
 #include "common/nixl_log.h"
+#include "common/operators.h"
 
 #include <algorithm>
 #include <cassert>
