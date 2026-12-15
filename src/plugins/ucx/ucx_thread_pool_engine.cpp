@@ -177,8 +177,9 @@ void
 nixlUcxChunkBackendReqH::complete(const nixl_status_t status) {
     NIXL_ASSERT(sharedState_.get() != nullptr);
     if (status != NIXL_SUCCESS) {
+        nixl_status_t expected = NIXL_SUCCESS;
+        sharedState_->status.compare_exchange_strong(expected, status);
         nixlUcxBackendReqH::release();
-        sharedState_->status.store(status);
     }
     NIXL_TRACE << *this << " completed with status: " << status << ", " << *sharedState_;
     setWorker(nullptr);
@@ -461,10 +462,10 @@ nixlUcxThreadPoolEngine::prepXfer(const nixl_xfer_op_t &operation,
     }
 
     const size_t num_chunks = getDedicatedWorkers().size();
-    const auto comp_handle =
-        new nixlUcxCompositeBackendReqH(getSharedWorker(getSharedWorkerId()).get(), num_chunks);
+    auto comp_handle = std::make_unique<nixlUcxCompositeBackendReqH>(
+        getSharedWorker(getSharedWorkerId(opt_args)).get(), num_chunks);
     NIXL_TRACE << "created " << *comp_handle;
-    handle = comp_handle;
+    handle = comp_handle.release();
     return NIXL_SUCCESS;
 }
 
@@ -517,5 +518,6 @@ nixlUcxThreadPoolEngine::sendXferRange(const nixl_xfer_op_t &operation,
     });
 
     NIXL_TRACE << "sent " << *comp_handle << " with status: " << status;
-    return status;
+    // A failed submission can leave other chunks in progress.
+    return status == NIXL_SUCCESS ? NIXL_SUCCESS : comp_handle->status();
 }

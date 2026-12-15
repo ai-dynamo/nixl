@@ -71,6 +71,27 @@ errHandlingModeFromParams(const nixl_b_params_t *custom_params) {
         custom_params, std::string(nixl_ucx_err_handling_param_name));
     return opt ? ucx_err_mode(ucx_err_mode_from_string(*opt)) : ucx_err_mode();
 }
+
+/**
+ * @brief Device API from params, disabled by device_api=none
+ */
+[[nodiscard]] bool
+deviceApiEnabledFromParams(const nixl_b_params_t *custom_params) {
+    const auto opt = nixl::getBackendParamOptional<std::string>(
+        custom_params, std::string(nixl_ucx_device_api_param_name));
+    if (!opt) {
+        return true;
+    }
+
+    if (*opt != "none") {
+        nixl::throwRuntimeError("unsupported ",
+                                nixl_ucx_device_api_param_name,
+                                " value '",
+                                *opt,
+                                "'; only 'none' is supported");
+    }
+    return false;
+}
 } // namespace
 
 /****************************************
@@ -93,6 +114,10 @@ nixlUcxEngine::create(const nixlBackendInitParams &init_params) {
             nixl::throwRuntimeError(
                 "num_threads is not supported with device_proxy=true; use proxy_thread_count");
         }
+        if (!deviceApiEnabledFromParams(init_params.customParams)) {
+            nixl::throwRuntimeError(nixl_ucx_device_api_param_name,
+                                    "=none is not supported with device_proxy=true");
+        }
         engine = new nixl::ucx::proxyEngine(init_params, proxy_config);
     } else if (num_threads > 0) {
         engine = new nixlUcxThreadPoolEngine(init_params, num_threads);
@@ -110,10 +135,12 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
     : nixlBackendEngine(&init_params,
                         nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::LOCAL |
                             nixl_backend_capability_t::NOTIF |
-                            nixl_backend_capability_t::TRACE_CONTEXT | extra_capabilities),
+                            nixl_backend_capability_t::TRACE_CONTEXT |
+                            nixl_backend_capability_t::NOTIF_CALLBACK | extra_capabilities),
       errHandlingMode_(errHandlingModeFromParams(init_params.customParams)),
       sharedWorkerIndex_(1),
       sglEnabled_(sglEnabledFromConfig(errHandlingMode_)),
+      deviceApiEnabled_(deviceApiEnabledFromParams(init_params.customParams)),
       traceSink_(init_params.traceSink) {
     NIXL_DEBUG << "UCX error handling mode " << ucx_err_mode_to_string(errHandlingMode_);
     std::vector<std::string> devs; /* Empty vector */
@@ -130,7 +157,12 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
     numSharedWorkers_ = num_workers - num_dedicated_workers;
 
     const size_t num_device_channels =
-        nixl::getBackendParamDefaulted(custom_params, "ucx_num_device_channels", 4u);
+        nixl::getBackendParamDefaulted(custom_params,
+                                       std::string(nixl_ucx_num_device_channels_param_name),
+                                       nixl_ucx_default_num_device_channels);
+    if (num_device_channels == 0) {
+        nixl::throwRuntimeError(nixl_ucx_num_device_channels_param_name, " must be at least 1");
+    }
 
     nixl_ucx_vram_memtype_hint_t vram_memtype_hint_policy = nixl_ucx_vram_memtype_hint_t::AUTO;
     if (const auto opt = nixl::getBackendParamOptional<std::string>(
@@ -156,7 +188,8 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
                                           engine_config,
                                           localAgent,
                                           vram_memtype_hint_policy,
-                                          errHandlingMode_);
+                                          errHandlingMode_,
+                                          deviceApiEnabled_);
 
     uc->warnAboutHardwareSupportMismatch();
 
@@ -835,7 +868,9 @@ nixlUcxEngine::notifAmCb(void *arg, const void *header,
                                         notif.traceExecution);
     }
 
-    engine->appendNotif(std::move(notif.agent), std::move(notif.msg));
+    if (!engine->deliverNotif(notif.agent, notif.msg)) {
+        engine->appendNotif(std::move(notif.agent), std::move(notif.msg));
+    }
     return UCS_OK;
 }
 
@@ -887,6 +922,12 @@ nixlUcxEngine::prepMemViewImpl(const DlistT &dlist,
                                nixlMemViewH &mvh,
                                const nixl_opt_b_args_t *opt_args,
                                const char *kind) const {
+    if (!deviceApiEnabled_) {
+        NIXL_ERROR << "Cannot prepare " << kind
+                   << " memory view: UCX device API is disabled (device_api=none)";
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
+
     nixl::deviceOps *ops = nixl::getDeviceOps();
     if (ops == nullptr) {
         NIXL_ERROR << "No device operations implementation is loaded";

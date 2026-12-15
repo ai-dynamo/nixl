@@ -94,7 +94,8 @@ enum class nixl_backend_capability_t : uint64_t {
     TRACE_CONTEXT = 1ULL << 3, ///< Carries the trace context to the peer, in-tree plugins only
     XFER_CANCEL = 1ULL << 4, ///< Implements cancelXfer()
     TRANSFORM = 1ULL << 5, ///< Changes the data representation and requires explicit selection
-    COMPLETION = 1ULL << 6, ///< Calls nixl_opt_b_args_t::callback when a posted request completes
+    NOTIF_CALLBACK = 1ULL << 6, ///< Passes received notifications to deliverNotif(), requires NOTIF
+    COMPLETION = 1ULL << 7, ///< Calls nixl_opt_b_args_t::callback when a posted request completes
 };
 
 /**
@@ -152,6 +153,8 @@ backendCapabilityStr(const nixl_backend_capability_t cap) noexcept {
         return "XFER_CANCEL";
     case nixl_backend_capability_t::TRANSFORM:
         return "TRANSFORM";
+    case nixl_backend_capability_t::NOTIF_CALLBACK:
+        return "NOTIF_CALLBACK";
     case nixl_backend_capability_t::COMPLETION:
         return "COMPLETION";
     }
