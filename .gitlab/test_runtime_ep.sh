@@ -23,9 +23,10 @@ set -e
 set -x
 
 INSTALL_DIR=$1
+REQUIRE_RDMA=${2:-}
 
-if [ -z "$INSTALL_DIR" ]; then
-    echo "Usage: $0 <install_dir>"
+if [ -z "$INSTALL_DIR" ] || { [ -n "$REQUIRE_RDMA" ] && [ "$REQUIRE_RDMA" != --require-rdma ]; }; then
+    echo "Usage: $0 <install_dir> [--require-rdma]"
     exit 1
 fi
 
@@ -70,7 +71,6 @@ run_runtime_ep_test() {
 # Tests 1-3 run on 1x4 (one NVLink domain, direct mode).
 
 # 1. Single-domain membership patterns: the default plan
-#    [[0,1,2,3],[0,1],[0,1,2,3],[0,1,2],[0,1,2,3],[1,2,3],[0,1,2,3],[1,3],[0,1,2,3],[0],[0,1,2,3]]
 run_runtime_ep_test
 
 # 2. Consecutive expansion and contraction
@@ -85,11 +85,10 @@ done
 
 # Tests 4-7 split the node into 2 emulated NVLink domains of 2 GPUs (2x2): RDMA between
 # the domains, so hybrid mode runs on one node. They need RDMA (rdma_supported);
-# NIXL_EP_REQUIRE_RDMA=true turns a failed check into a job failure.
+# --require-rdma turns a failed check into a job failure.
 HYBRID_2X2=(--max-scaleout-ranks 2 --max-scaleup-ranks 2 --emulate-nvlink-domains)
 if (set +x; rdma_supported); then
     # 4. Direct/hybrid topology coverage: the default plan
-    #    [[0,1,2,3],[0,1],[0,1,2,3],[0,2],[0,1,2,3],[1,3],[0,1,2,3],[2,3],[0,1,2,3],[0],[0,1,2,3]]
     run_runtime_ep_test "${HYBRID_2X2[@]}"
 
     # 5. Late join domain, domain replacement, mode switch with the same number of GPUs and a 1-GPU phase
@@ -101,8 +100,8 @@ if (set +x; rdma_supported); then
 
     # 7. Short hybrid FP8 expansion
     run_runtime_ep_test "${HYBRID_2X2[@]}" --plan '[[0,2],[0,1,2,3]]' --dtype fp8
-elif [ "${NIXL_EP_REQUIRE_RDMA:-false}" = true ]; then
-    echo "ERROR: RDMA is required (NIXL_EP_REQUIRE_RDMA=true) but not supported on $(hostname)" >&2
+elif [ "$REQUIRE_RDMA" = --require-rdma ]; then
+    echo "ERROR: RDMA is required (--require-rdma) but not supported on $(hostname)" >&2
     exit 1
 else
     echo "Skipping the hybrid tests on $(hostname): see the RDMA check above"

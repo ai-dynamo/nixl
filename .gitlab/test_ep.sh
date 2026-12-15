@@ -24,9 +24,10 @@ set -x
 set -o pipefail
 
 INSTALL_DIR=$1
+REQUIRE_RDMA=${2:-}
 
-if [ -z "$INSTALL_DIR" ]; then
-    echo "Usage: $0 <install_dir>"
+if [ -z "$INSTALL_DIR" ] || { [ -n "$REQUIRE_RDMA" ] && [ "$REQUIRE_RDMA" != --require-rdma ]; }; then
+    echo "Usage: $0 <install_dir> [--require-rdma]"
     exit 1
 fi
 
@@ -59,12 +60,12 @@ ibv_devinfo || true
 uname -a || true
 cat /sys/devices/virtual/dmi/id/product_name || true
 # Run the --disable-ll-nvlink (RDMA) elastic tests only when rdma_supported passes.
-# NIXL_EP_REQUIRE_RDMA=true (set by jobs whose nodes must support RDMA) turns a failed
+# --require-rdma (passed by jobs whose nodes must support RDMA) turns a failed
 # RDMA check into a job failure instead of skipping the RDMA tests.
 if (set +x; rdma_supported); then
     RDMA_SUPPORTED=true
-elif [ "${NIXL_EP_REQUIRE_RDMA:-false}" = true ]; then
-    echo "ERROR: RDMA is required (NIXL_EP_REQUIRE_RDMA=true) but not supported on $(hostname)" >&2
+elif [ "$REQUIRE_RDMA" = --require-rdma ]; then
+    echo "ERROR: RDMA is required (--require-rdma) but not supported on $(hostname)" >&2
     exit 1
 else
     RDMA_SUPPORTED=false
