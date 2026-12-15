@@ -166,14 +166,23 @@ TracerPhaseSink::writeTraceTags(nixlSerDes &ser_des,
     encodeTraceTags(ser_des, identity, baggage);
 }
 
-std::optional<TraceIdentity>
-TracerPhaseSink::readTraceTags(nixlSerDes &ser_des) const {
-    return decodeTraceTags(ser_des);
+std::size_t
+TracerPhaseSink::traceTagsSize(const TraceIdentity &identity,
+                               std::string_view baggage) const noexcept {
+    return encodedTraceTagsSize(identity, baggage);
 }
 
-std::string
-TracerPhaseSink::readTraceBaggage(nixlSerDes &ser_des) const {
-    return decodeTraceBaggage(ser_des);
+void
+TracerPhaseSink::recordNotifReceived(nixlSerDes &ser_des, std::string_view remote_agent) noexcept {
+    const std::optional<TraceTags> tags = decodeTraceTags(ser_des);
+    if (!tags || !tags->identity.context.sampled()) {
+        return;
+    }
+    const std::array attrs{nixlBackendTraceAttr{AttributeKey::NixlRemoteAgent, remote_agent},
+                           nixlBackendTraceAttr{AttributeKey::NixlBaggage, tags->baggage}};
+    recordPhase(nixl_trace_phase_t::NOTIF_RECEIVED,
+                tags->identity,
+                std::span(attrs).first(tags->baggage.empty() ? 1 : attrs.size()));
 }
 
 } // namespace nixl::trace

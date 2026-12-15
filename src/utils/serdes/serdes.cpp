@@ -105,6 +105,17 @@ nixlSerDes::peekBufLen(std::string_view tag) const noexcept {
     return parseFieldLength(workingStr, des_offset, tag, /*log_errors=*/false);
 }
 
+std::optional<std::string_view>
+nixlSerDes::getBufView(std::string_view tag) noexcept {
+    const std::optional<size_t> len = parseFieldLength(workingStr, des_offset, tag, false);
+    if (!len) {
+        return std::nullopt;
+    }
+    const size_t value_offset = des_offset + tag.size() + sizeof(size_t);
+    des_offset = value_offset + *len + 1;
+    return std::string_view(workingStr.data() + value_offset, *len);
+}
+
 // Byte buffers serialization
 nixl_status_t nixlSerDes::addBuf(const std::string &tag, const void* buf, ssize_t len){
 

@@ -395,8 +395,10 @@ identity current on that thread, and a backend reads it from its sink:
   and `releaseReqH`) or `cancelXferReq` (its `cancelXfer`), or a `genNotif` given a
   context, runs on the calling thread, so a backend that needs it later, at completion
   or on another thread, copies it during the call.
-- Outside those calls or on any other thread it returns null. Reading it at the wrong
-  time is not an error, so a mistake shows only as a call that is not traced.
+- Outside those calls, on any other thread, or during another agent's call, it returns
+  null, as it does inside a `genNotif` without a context, even one made during another
+  call of its own agent. Reading it at the wrong time is not an error, so a mistake shows
+  only as a call that is not traced.
 - The current identity lives with the tracer, and the notification's trace tags also
   go through the sink, so a plugin holds no tracing state of its own and traces in a
   build with `-Ddefault_library=static` too.
@@ -482,7 +484,8 @@ id of its own, whose parent is the span id prep saw. It is valid only for the ca
 plugin that needs the identity later, at completion or when building a notification,
 copies the value onto its own request handle at each post. A carrier never encodes it
 itself: `nixl::trace::addTraceTags()` appends a post's identity to a `nixlSerDes`
-message as the tags described below, and `getTraceTags()` reads a peer's back.
+message as the tags described below, and `nixl::trace::recordNotifReceived()` reads a
+peer's back and records `nixl::notif.received`.
 `TraceIdentity` is internal like the sink, so only in-tree plugins can read it. Its
 request id is the same at prep and at every post, its execution number is 0 at prep, and
 both are 0, meaning none, when tracing is off.
@@ -507,12 +510,11 @@ sender's `nixl.xfer_request_id` and `nixl.xfer_execution`, and from `tbag` its
 `nixl.baggage`; a missing or malformed `treq` costs the event only the pair, and a
 `tbag` NIXL would not accept only the baggage. UCX records it inside the active-message
 callback that receives the notification, so that it precedes the notification's
-delivery through `getNotifs`; recording there allocates nothing for a notification without
-baggage. An agent with tracing off skips the tags without reading them. The event's
-context thus holds the request's trace id and the span id of the sender's
-`nixl::postXferReq.write` or `.read` span, the event's remote parent, and the event
-carries the same request id and execution number as the sender's records of that post, so
-its correlation id is that span's.
+delivery through `getNotifs`; recording there allocates nothing. An agent with tracing off
+skips the tags without reading them. The event's context thus holds the request's trace id
+and the span id of the sender's `nixl::postXferReq.write` or `.read` span, the event's
+remote parent, and the event carries the same request id and execution number as the
+sender's records of that post, so its correlation id is that span's.
 Writes and reads without a notification give the receiver nothing to observe, so
 they are traced on the sender only.
 

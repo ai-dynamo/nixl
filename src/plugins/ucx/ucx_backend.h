@@ -39,7 +39,6 @@ namespace nixl::ucx {
 struct notifMessage {
     std::string agent;
     std::string msg;
-    nixlBackendNotifTrace trace;
 };
 
 [[nodiscard]] std::string

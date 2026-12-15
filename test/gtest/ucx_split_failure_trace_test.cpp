@@ -93,15 +93,13 @@ public:
                    const nixl::trace::TraceIdentity &,
                    std::string_view) const override {}
 
-    [[nodiscard]] std::optional<nixl::trace::TraceIdentity>
-    readTraceTags(nixlSerDes &) const override {
-        return std::nullopt;
+    [[nodiscard]] std::size_t
+    traceTagsSize(const nixl::trace::TraceIdentity &, std::string_view) const noexcept override {
+        return 0;
     }
 
-    [[nodiscard]] std::string
-    readTraceBaggage(nixlSerDes &) const override {
-        return {};
-    }
+    void
+    recordNotifReceived(nixlSerDes &, std::string_view) noexcept override {}
 
     void
     recordFailedPhase(nixl_trace_phase_t phase,

@@ -35,6 +35,14 @@
 
 namespace nixl::trace {
 
+class Tracer;
+
+struct CurrentScope {
+    const Tracer *owner = nullptr;
+    const TraceIdentity *identity = nullptr;
+    std::string_view baggage;
+};
+
 class Tracer {
 public:
     virtual ~Tracer() = default;
@@ -86,11 +94,8 @@ public:
     [[nodiscard]] virtual std::unique_ptr<nixlBackendTraceSink>
     makeSink(std::string backend, std::function<void(std::uint64_t)> on_dropped) = 0;
 
-    virtual const TraceIdentity *
-    swapCurrentIdentity(const TraceIdentity *identity) noexcept = 0;
-
-    virtual std::string_view
-    swapCurrentBaggage(std::string_view baggage) noexcept = 0;
+    virtual CurrentScope
+    swapCurrentScope(const CurrentScope &scope) noexcept = 0;
 };
 
 using TracerPtr = std::unique_ptr<Tracer>;

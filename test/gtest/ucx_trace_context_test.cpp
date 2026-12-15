@@ -121,8 +121,13 @@ encodedRecord(const nixl::trace::TraceContext &context) {
     return std::string(record.begin(), record.begin() + size);
 }
 
-class discardingSink final : public nixlBackendTraceSink {
+class recordingSink final : public nixlBackendTraceSink {
 public:
+    struct receivedNotif {
+        nixl::trace::TraceIdentity identity;
+        std::string baggage;
+    };
+
     void
     recordPhase(nixl_trace_phase_t,
                 nixlTime::us_t,
@@ -156,14 +161,18 @@ public:
         nixl::trace::encodeTraceTags(ser_des, identity, baggage);
     }
 
-    [[nodiscard]] std::optional<nixl::trace::TraceIdentity>
-    readTraceTags(nixlSerDes &ser_des) const override {
-        return nixl::trace::decodeTraceTags(ser_des);
+    [[nodiscard]] std::size_t
+    traceTagsSize(const nixl::trace::TraceIdentity &identity,
+                  std::string_view baggage) const noexcept override {
+        return nixl::trace::encodedTraceTagsSize(identity, baggage);
     }
 
-    [[nodiscard]] std::string
-    readTraceBaggage(nixlSerDes &ser_des) const override {
-        return nixl::trace::decodeTraceBaggage(ser_des);
+    void
+    recordNotifReceived(nixlSerDes &ser_des, std::string_view) noexcept override {
+        const auto tags = nixl::trace::decodeTraceTags(ser_des);
+        if (tags && tags->identity.context.sampled()) {
+            received = receivedNotif{tags->identity, std::string(tags->baggage)};
+        }
     }
 
     void
@@ -171,11 +180,13 @@ public:
                       nixlTime::us_t,
                       const nixl::trace::TraceIdentity &,
                       nixl_status_t) noexcept override {}
+
+    std::optional<receivedNotif> received;
 };
 
 [[nodiscard]] std::string
 tracedNotif(const nixl::trace::TraceIdentity &identity, std::string_view baggage = {}) {
-    discardingSink sink;
+    recordingSink sink;
     return nixl::ucx::serializeNotif(
         sender_name, "msg", nixlBackendPostTrace{&sink, identity, baggage});
 }
@@ -810,29 +821,29 @@ TEST(UcxTraceContextWire, UnsampledRequestWritesNoContextBytes) {
 
 TEST(UcxTraceContextWire, SampledContextRoundTrips) {
     const auto context = drawContext(1.0);
-    discardingSink sink;
+    recordingSink sink;
     const auto notif = nixl::ucx::deserializeNotif(
         tracedNotif({context, nixl::trace::RequestId{tagged_request_id}, tagged_execution}), &sink);
 
     EXPECT_EQ(notif.agent, sender_name);
     EXPECT_EQ(notif.msg, "msg");
-    EXPECT_TRUE(notif.trace.active());
-    EXPECT_EQ(notif.trace.identity().context, context);
-    EXPECT_EQ(*notif.trace.identity().requestId, tagged_request_id);
-    EXPECT_EQ(notif.trace.identity().execution, tagged_execution);
+    ASSERT_TRUE(sink.received.has_value());
+    EXPECT_EQ(sink.received->identity.context, context);
+    EXPECT_EQ(*sink.received->identity.requestId, tagged_request_id);
+    EXPECT_EQ(sink.received->identity.execution, tagged_execution);
 }
 
 TEST(UcxTraceContextWire, SampledBaggageRoundTrips) {
     const auto context = drawContext(1.0);
-    discardingSink sink;
+    recordingSink sink;
     const auto notif = nixl::ucx::deserializeNotif(
         tracedNotif({context, nixl::trace::RequestId{tagged_request_id}, tagged_execution},
                     "tenant=a,job=7"),
         &sink);
 
     EXPECT_EQ(notif.msg, "msg");
-    EXPECT_TRUE(notif.trace.active());
-    EXPECT_EQ(notif.trace.baggage(), "tenant=a,job=7");
+    ASSERT_TRUE(sink.received.has_value());
+    EXPECT_EQ(sink.received->baggage, "tenant=a,job=7");
 }
 
 TEST(UcxTraceContextWire, UnsampledRequestWritesNoBaggage) {
@@ -848,14 +859,14 @@ TEST(UcxTraceContextWire, UnsampledRequestWritesNoBaggage) {
 
 TEST(UcxTraceContextWire, BaggageNixlCannotCarryIsDropped) {
     const std::string record = encodedRecord(drawContext(1.0));
-    discardingSink sink;
     for (const std::string &baggage :
          {std::string(nixl::trace::maxBaggageSize + 1, 'k'), std::string("tab\there")}) {
+        recordingSink sink;
         const auto notif = nixl::ucx::deserializeNotif(
             handBuiltNotif({{"tctx", record}, {"tbag", baggage}}), &sink);
         EXPECT_EQ(notif.msg, "msg");
-        EXPECT_TRUE(notif.trace.active());
-        EXPECT_TRUE(notif.trace.baggage().empty());
+        ASSERT_TRUE(sink.received.has_value());
+        EXPECT_TRUE(sink.received->baggage.empty());
     }
 }
 
@@ -886,9 +897,6 @@ TEST(UcxTraceContextWire, ReceiverWithoutTracingIgnoresTheContext) {
 
     EXPECT_EQ(notif.agent, sender_name);
     EXPECT_EQ(notif.msg, "msg");
-    EXPECT_EQ(notif.trace.identity().context, nixl::trace::TraceContext{});
-    EXPECT_EQ(*notif.trace.identity().requestId, 0u);
-    EXPECT_EQ(notif.trace.identity().execution, 0u);
 }
 
 TEST(UcxTraceContextWire, UndecodableContextKeepsTheMessage) {
@@ -906,30 +914,28 @@ TEST(UcxTraceContextWire, UndecodableContextKeepsTheMessage) {
     const auto context = drawContext(1.0);
     const std::string sampled = tracedNotif({context});
     notifications.push_back(sampled.substr(0, sampled.size() - 2));
-    discardingSink sink;
 
     for (const auto &notification : notifications) {
         const size_t problems = gtest::LogProblemCounter::getProblemCount();
+        recordingSink sink;
 
         const auto notif = nixl::ucx::deserializeNotif(notification, &sink);
 
         EXPECT_EQ(notif.agent, sender_name);
         EXPECT_EQ(notif.msg, "msg");
-        EXPECT_EQ(notif.trace.identity().context, nixl::trace::TraceContext{});
+        EXPECT_FALSE(sink.received.has_value());
         EXPECT_EQ(gtest::LogProblemCounter::getProblemCount(), problems);
     }
 }
 
 TEST(UcxTraceContextWire, OlderSenderNotificationParsesWithoutLogging) {
     const size_t problems = gtest::LogProblemCounter::getProblemCount();
-    discardingSink sink;
+    recordingSink sink;
     const auto notif = nixl::ucx::deserializeNotif(olderSenderNotif(sender_name, "msg"), &sink);
 
     EXPECT_EQ(notif.agent, sender_name);
     EXPECT_EQ(notif.msg, "msg");
-    EXPECT_EQ(notif.trace.identity().context, nixl::trace::TraceContext{});
-    EXPECT_EQ(*notif.trace.identity().requestId, 0u);
-    EXPECT_EQ(notif.trace.identity().execution, 0u);
+    EXPECT_FALSE(sink.received.has_value());
     EXPECT_EQ(gtest::LogProblemCounter::getProblemCount(), problems);
 }
 
@@ -938,14 +944,15 @@ TEST(UcxTraceContextWire, SenderWithoutRequestTagGivesTheContextAlone) {
     const std::string context_only = handBuiltNotif({{"tctx", encodedRecord(context)}});
     EXPECT_EQ(tracedNotif({context, nixl::trace::RequestId{0}, tagged_execution}), context_only);
     const size_t problems = gtest::LogProblemCounter::getProblemCount();
-    discardingSink sink;
+    recordingSink sink;
 
     const auto notif = nixl::ucx::deserializeNotif(context_only, &sink);
 
     EXPECT_EQ(notif.msg, "msg");
-    EXPECT_EQ(notif.trace.identity().context, context);
-    EXPECT_EQ(*notif.trace.identity().requestId, 0u);
-    EXPECT_EQ(notif.trace.identity().execution, 0u);
+    ASSERT_TRUE(sink.received.has_value());
+    EXPECT_EQ(sink.received->identity.context, context);
+    EXPECT_EQ(*sink.received->identity.requestId, 0u);
+    EXPECT_EQ(sink.received->identity.execution, 0u);
     EXPECT_EQ(gtest::LogProblemCounter::getProblemCount(), problems);
 }
 
@@ -964,17 +971,18 @@ TEST(UcxTraceContextWire, MalformedRequestTagKeepsTheContext) {
     const std::string sampled =
         tracedNotif({context, nixl::trace::RequestId{tagged_request_id}, tagged_execution});
     notifications.push_back(sampled.substr(0, sampled.size() - 2));
-    discardingSink sink;
 
     for (const auto &notification : notifications) {
         const size_t problems = gtest::LogProblemCounter::getProblemCount();
+        recordingSink sink;
 
         const auto notif = nixl::ucx::deserializeNotif(notification, &sink);
 
         EXPECT_EQ(notif.msg, "msg");
-        EXPECT_EQ(notif.trace.identity().context, context);
-        EXPECT_EQ(*notif.trace.identity().requestId, 0u);
-        EXPECT_EQ(notif.trace.identity().execution, 0u);
+        ASSERT_TRUE(sink.received.has_value());
+        EXPECT_EQ(sink.received->identity.context, context);
+        EXPECT_EQ(*sink.received->identity.requestId, 0u);
+        EXPECT_EQ(sink.received->identity.execution, 0u);
         EXPECT_EQ(gtest::LogProblemCounter::getProblemCount(), problems);
     }
 }
@@ -983,21 +991,22 @@ TEST(UcxTraceContextWire, MalformedRequestTagKeepsTheBaggage) {
     const auto context = drawContext(1.0);
     const std::string record = encodedRecord(context);
     const std::string request(tagged_request_bytes);
-    discardingSink sink;
     for (const auto &value :
          {request.substr(1),
           request + '\x01',
           std::string{},
           std::string(sizeof(std::uint64_t), '\0') + request.substr(sizeof(std::uint64_t))}) {
         const size_t problems = gtest::LogProblemCounter::getProblemCount();
+        recordingSink sink;
 
         const auto notif = nixl::ucx::deserializeNotif(
             handBuiltNotif({{"tctx", record}, {"treq", value}, {"tbag", "tenant=a"}}), &sink);
 
         EXPECT_EQ(notif.msg, "msg");
-        EXPECT_EQ(notif.trace.identity().context, context);
-        EXPECT_EQ(*notif.trace.identity().requestId, 0u);
-        EXPECT_EQ(notif.trace.baggage(), "tenant=a");
+        ASSERT_TRUE(sink.received.has_value());
+        EXPECT_EQ(sink.received->identity.context, context);
+        EXPECT_EQ(*sink.received->identity.requestId, 0u);
+        EXPECT_EQ(sink.received->baggage, "tenant=a");
         EXPECT_EQ(gtest::LogProblemCounter::getProblemCount(), problems);
     }
 }
@@ -1006,18 +1015,16 @@ TEST(UcxTraceContextWire, RequestTagWithoutADecodedContextIsIgnored) {
     const std::string later_version(nixl::trace::traceContextWireSize,
                                     static_cast<char>(nixl::trace::traceContextWireVersion + 1));
     const std::string request(tagged_request_bytes);
-    discardingSink sink;
     for (const auto &notification :
          {handBuiltNotif({{"treq", request}}),
           handBuiltNotif({{"tctx", later_version}, {"treq", request}})}) {
         const size_t problems = gtest::LogProblemCounter::getProblemCount();
+        recordingSink sink;
 
         const auto notif = nixl::ucx::deserializeNotif(notification, &sink);
 
         EXPECT_EQ(notif.msg, "msg");
-        EXPECT_EQ(notif.trace.identity().context, nixl::trace::TraceContext{});
-        EXPECT_EQ(*notif.trace.identity().requestId, 0u);
-        EXPECT_EQ(notif.trace.identity().execution, 0u);
+        EXPECT_FALSE(sink.received.has_value());
         EXPECT_EQ(gtest::LogProblemCounter::getProblemCount(), problems);
     }
 }

@@ -168,11 +168,8 @@ public:
     [[nodiscard]] std::unique_ptr<nixlBackendTraceSink>
     makeSink(std::string backend, std::function<void(std::uint64_t)> on_dropped) override;
 
-    const TraceIdentity *
-    swapCurrentIdentity(const TraceIdentity *identity) noexcept override;
-
-    std::string_view
-    swapCurrentBaggage(std::string_view baggage) noexcept override;
+    CurrentScope
+    swapCurrentScope(const CurrentScope &scope) noexcept override;
 
 private:
     std::vector<std::unique_ptr<TraceBackend>> backends_;

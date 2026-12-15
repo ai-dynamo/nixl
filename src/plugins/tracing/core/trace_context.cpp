@@ -289,42 +289,41 @@ nixl::trace::encodeTraceTags(nixlSerDes &ser_des,
     }
 }
 
-std::optional<nixl::trace::TraceIdentity>
-nixl::trace::decodeTraceTags(nixlSerDes &ser_des) {
-    std::array<std::uint8_t, traceContextWireSize> record;
-    TraceIdentity identity;
-    if ((ser_des.peekBufLen("tctx") != traceContextWireSize) ||
-        (ser_des.getBuf("tctx", record.data(), traceContextWireSize) != NIXL_SUCCESS) ||
-        (decodeTraceContext(record, identity.context) != WireDecodeResult::Ok)) {
-        return std::nullopt;
+std::size_t
+nixl::trace::encodedTraceTagsSize(const TraceIdentity &identity,
+                                  std::string_view baggage) noexcept {
+    if (!identity.context.sampled()) {
+        return 0;
     }
-    requestTag tag;
-    const std::optional<std::size_t> request_size = ser_des.peekBufLen("treq");
-    if (request_size == sizeof(tag)) {
-        if ((ser_des.getBuf("treq", &tag, sizeof(tag)) == NIXL_SUCCESS) && (tag.requestId != 0)) {
-            identity.requestId = RequestId{tag.requestId};
-            identity.execution = tag.execution;
-        }
-    } else if (request_size) {
-        std::string skipped(*request_size, '\0');
-        ser_des.getBuf("treq", skipped.data(), static_cast<ssize_t>(skipped.size()));
-    }
-    return identity;
+    return nixlSerDes::fieldSize("tctx", traceContextWireSize) +
+        ((*identity.requestId != 0) ? nixlSerDes::fieldSize("treq", sizeof(requestTag)) : 0) +
+        (baggage.empty() ? 0 : nixlSerDes::fieldSize("tbag", baggage.size()));
 }
 
-std::string
-nixl::trace::decodeTraceBaggage(nixlSerDes &ser_des) {
-    const std::optional<std::size_t> size = ser_des.peekBufLen("tbag");
-    if (!size || (*size == 0) || (*size > maxBaggageSize)) {
-        return {};
+std::optional<nixl::trace::TraceTags>
+nixl::trace::decodeTraceTags(nixlSerDes &ser_des) noexcept {
+    const std::optional<std::string_view> record = ser_des.getBufView("tctx");
+    TraceTags tags;
+    if (!record || (record->size() != traceContextWireSize) ||
+        (decodeTraceContext(
+             std::span(reinterpret_cast<const std::uint8_t *>(record->data()), record->size()),
+             tags.identity.context) != WireDecodeResult::Ok)) {
+        return std::nullopt;
     }
-    std::string baggage(*size, '\0');
-    if ((ser_des.getBuf("tbag", baggage.data(), static_cast<ssize_t>(baggage.size())) !=
-         NIXL_SUCCESS) ||
-        !isBaggage(baggage)) {
-        return {};
+    if (const std::optional<std::string_view> request = ser_des.getBufView("treq");
+        request && (request->size() == sizeof(requestTag))) {
+        requestTag tag;
+        std::memcpy(&tag, request->data(), sizeof(tag));
+        if (tag.requestId != 0) {
+            tags.identity.requestId = RequestId{tag.requestId};
+            tags.identity.execution = tag.execution;
+        }
     }
-    return baggage;
+    if (const std::optional<std::string_view> baggage = ser_des.getBufView("tbag");
+        baggage && isBaggage(*baggage)) {
+        tags.baggage = *baggage;
+    }
+    return tags;
 }
 
 std::optional<std::size_t>

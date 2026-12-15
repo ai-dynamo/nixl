@@ -23,28 +23,21 @@
 
 namespace {
 
-thread_local const nixl::trace::TraceIdentity *current_identity = nullptr;
-
-thread_local std::string_view current_baggage;
+constinit thread_local nixl::trace::CurrentScope current_scope;
 
 } // namespace
 
-const nixl::trace::TraceIdentity *
-nixl::trace::CompositeTracer::swapCurrentIdentity(const TraceIdentity *identity) noexcept {
-    return std::exchange(current_identity, identity);
+nixl::trace::CurrentScope
+nixl::trace::CompositeTracer::swapCurrentScope(const CurrentScope &scope) noexcept {
+    return std::exchange(current_scope, scope);
 }
 
 const nixl::trace::TraceIdentity *
 nixl::trace::TracerPhaseSink::currentIdentity() const noexcept {
-    return current_identity;
-}
-
-std::string_view
-nixl::trace::CompositeTracer::swapCurrentBaggage(std::string_view baggage) noexcept {
-    return std::exchange(current_baggage, baggage);
+    return (current_scope.owner == &tracer_) ? current_scope.identity : nullptr;
 }
 
 std::string_view
 nixl::trace::TracerPhaseSink::currentBaggage() const noexcept {
-    return current_baggage;
+    return (current_scope.owner == &tracer_) ? current_scope.baggage : std::string_view{};
 }

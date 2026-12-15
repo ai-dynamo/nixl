@@ -104,14 +104,19 @@ isBaggage(std::string_view value) noexcept;
 [[nodiscard]] std::string
 formatTraceparent(const TraceContext &context);
 
+struct TraceTags {
+    TraceIdentity identity;
+    std::string_view baggage;
+};
+
 void
 encodeTraceTags(nixlSerDes &ser_des, const TraceIdentity &identity, std::string_view baggage = {});
 
-[[nodiscard]] std::optional<TraceIdentity>
-decodeTraceTags(nixlSerDes &ser_des);
+[[nodiscard]] std::size_t
+encodedTraceTagsSize(const TraceIdentity &identity, std::string_view baggage) noexcept;
 
-[[nodiscard]] std::string
-decodeTraceBaggage(nixlSerDes &ser_des);
+[[nodiscard]] std::optional<TraceTags>
+decodeTraceTags(nixlSerDes &ser_des) noexcept;
 
 class TraceparentText {
 public:

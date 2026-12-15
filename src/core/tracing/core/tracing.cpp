@@ -311,19 +311,24 @@ traceInfo(const Traceable &traceable, nixl_xfer_trace_info_t &info) {
 Scope::Scope(Tracer *tracer, const TraceIdentity &identity, std::string_view baggage)
     : tracer_(tracer),
       identity_(identity),
-      previous_((tracer != nullptr) ? tracer->swapCurrentIdentity(&identity_) : nullptr),
-      previousBaggage_((tracer != nullptr) ? tracer->swapCurrentBaggage(baggage) :
-                                             std::string_view{}),
+      previous_((tracer != nullptr) ? tracer->swapCurrentScope({tracer, &identity_, baggage}) :
+                                      CurrentScope{}),
       pushed_((tracer != nullptr) && identity.context.valid() && identity.context.sampled()) {
     if (pushed_) {
         tracer_->pushContext(identity_);
     }
 }
 
+Scope::Scope(Tracer *tracer)
+    : tracer_(tracer),
+      identity_(),
+      previous_((tracer != nullptr) ? tracer->swapCurrentScope({tracer, nullptr, {}}) :
+                                      CurrentScope{}),
+      pushed_(false) {}
+
 Scope::~Scope() {
     if (tracer_ != nullptr) {
-        tracer_->swapCurrentIdentity(previous_);
-        tracer_->swapCurrentBaggage(previousBaggage_);
+        tracer_->swapCurrentScope(previous_);
     }
     if (pushed_) {
         tracer_->popContext();
