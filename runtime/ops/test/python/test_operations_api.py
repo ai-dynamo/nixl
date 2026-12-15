@@ -20,11 +20,16 @@ import weakref
 
 import numpy as np
 import pytest
+import torch
 
 import nixl
 from nixl import _bindings, nixl_agent, nixl_agent_config, nixl_thread_sync_t
 
 ops_api = pytest.importorskip("nixl._operations_api")
+
+pytestmark = pytest.mark.skipif(
+    torch.cuda.device_count() == 0, reason="Operations pools require a CUDA device"
+)
 
 
 def _agent(*, capture_telemetry=True):
