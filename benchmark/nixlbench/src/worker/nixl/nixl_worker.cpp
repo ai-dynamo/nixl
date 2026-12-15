@@ -2115,13 +2115,26 @@ recycleSlot(nixlAgent *agent, nixlBackendH *backend_engine, slotState &slot) {
     return NIXL_SUCCESS;
 }
 
-// Best-effort teardown for early-exit / error paths.
+static constexpr nixlTime::us_t cleanup_drain_timeout_us = 10'000'000;
+
+// Teardown for early-exit / error paths. Waits a bounded time for in-flight
+// requests, and leaves a slot untouched if the agent refuses to release its
+// request, so nothing an active transfer still uses is freed.
 static void
 cleanupSlots(nixlAgent *agent, nixlBackendH *backend_engine, std::vector<slotState> &slots) {
+    const nixlTime::us_t deadline = nixlTime::getUs() + cleanup_drain_timeout_us;
     for (auto &slot : slots) {
         if (slot.req) {
-            agent->releaseXferReq(slot.req);
+            while (slot.in_flight && agent->getXferStatus(slot.req) == NIXL_IN_PROG &&
+                   nixlTime::getUs() < deadline) {}
+            nixl_status_t rc = agent->releaseXferReq(slot.req);
+            if (rc != NIXL_SUCCESS) {
+                std::cerr << "Could not release a transfer request, leaving it and its memory: "
+                          << nixlEnumStrings::statusStr(rc) << std::endl;
+                continue;
+            }
             slot.req = nullptr;
+            slot.in_flight = false;
         }
         if (slot.prep_local_dlist) {
             agent->releasedDlistH(slot.prep_local_dlist);
