@@ -980,6 +980,11 @@ xferBenchConfig::loadParams(void) {
         // isValidStorageInitiatorSeg will report the error message.
         return -1;
     }
+    if (posix_uring_dmabuf && initiator_seg_type != XFERBENCH_SEG_TYPE_VRAM) {
+        std::cerr << "--posix_uring_dmabuf needs --initiator_seg_type=" << XFERBENCH_SEG_TYPE_VRAM
+                  << std::endl;
+        return -1;
+    }
     target_seg_type = NB_ARG(target_seg_type);
     if (use_localized >= 0 && initiator_seg_type != XFERBENCH_SEG_TYPE_VRAM &&
         target_seg_type != XFERBENCH_SEG_TYPE_VRAM) {
