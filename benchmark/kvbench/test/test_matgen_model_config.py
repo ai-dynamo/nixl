@@ -43,6 +43,18 @@ def test_non_positive_head_dim_is_rejected(head_dim):
         )
 
 
+def test_derived_head_dim_of_zero_is_rejected():
+    # More heads than hidden units would floor the derived head_dim to 0 and
+    # silently zero the KV size and the attention term of the compute estimate.
+    with pytest.raises(ValueError, match=r"hidden_size // num_heads \(16 // 32\)"):
+        matgen.ModelConfig(hidden_size=16, num_layers=2, num_heads=32)
+
+
+def test_explicit_head_dim_is_kept_when_the_derived_one_would_be_zero():
+    model = matgen.ModelConfig(hidden_size=16, num_layers=2, num_heads=32, head_dim=128)
+    assert model.resolved_head_dim == 128
+
+
 def test_resolved_head_dim_matches_the_default():
     model = matgen.ModelConfig(hidden_size=4096, num_layers=2, num_heads=32)
     assert model.resolved_head_dim == model.head_dim == 128

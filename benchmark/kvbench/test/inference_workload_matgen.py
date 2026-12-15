@@ -84,11 +84,17 @@ class ModelConfig:
     head_dim: Optional[int] = None
 
     def __post_init__(self):
+        explicit = self.head_dim is not None
         if self.head_dim is None:
             self.head_dim = self.hidden_size // self.num_heads
-        elif self.head_dim < 1:
+        if self.head_dim < 1:
+            source = (
+                "head_dim"
+                if explicit
+                else f"hidden_size // num_heads ({self.hidden_size} // {self.num_heads})"
+            )
             raise ValueError(
-                f"head_dim must be a positive integer, got {self.head_dim}"
+                f"{source} must be a positive integer, got {self.head_dim}"
             )
 
     @property
