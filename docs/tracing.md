@@ -500,21 +500,23 @@ UCX is the first such carrier. For a sampled request `addTraceTags()` appends th
 26-byte record as a `tctx` tag after the notification's `name` and `msg`, then, when the
 request has an id, a 16-byte `treq` tag: the request id and the post's execution
 number, each 8 bytes little-endian, and, when the post or notification carries baggage,
-a `tbag` tag with it. An older receiver stops reading after the tags it
-knows, so it is unaffected; unsampled requests add nothing, and `genNotif` adds only
-`tctx`, for a sampled context the application supplied (see "Joining an application's
-trace"). When the
-notification arrives at an agent with tracing on, UCX records `nixl::notif.received`
+a `tbag` tag with it. An older receiver stops reading after the tags it knows, so it is
+unaffected; unsampled requests add nothing, and `genNotif`, for a sampled context the
+application supplied, adds `tctx` and, with baggage, `tbag`, but no `treq`, since it has
+no request (see "Joining an application's trace"). When the notification arrives at an
+agent with tracing on, UCX records `nixl::notif.received`
 under the sender's context, with `nixl.remote_agent` naming the sender, from `treq` the
 sender's `nixl.xfer_request_id` and `nixl.xfer_execution`, and from `tbag` its
 `nixl.baggage`; a missing or malformed `treq` costs the event only the pair, and a
 `tbag` NIXL would not accept only the baggage. UCX records it inside the active-message
 callback that receives the notification, so that it precedes the notification's
 delivery through `getNotifs`; recording there allocates nothing. An agent with tracing off
-skips the tags without reading them. The event's context thus holds the request's trace id
-and the span id of the sender's `nixl::postXferReq.write` or `.read` span, the event's
-remote parent, and the event carries the same request id and execution number as the
-sender's records of that post, so its correlation id is that span's.
+skips the tags without reading them. The event's context thus holds the trace id and the
+span id of the sender's span, the event's remote parent: its `nixl::postXferReq.write` or
+`.read` for a transfer's notification, its `nixl::genNotif` for a `genNotif`'s. With an
+intact `treq` the event also carries the same request id and execution number as the
+sender's records of that post, so its correlation id is that span's; a `genNotif`'s event
+has no request id.
 Writes and reads without a notification give the receiver nothing to observe, so
 they are traced on the sender only.
 

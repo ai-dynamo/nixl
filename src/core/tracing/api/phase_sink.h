@@ -292,15 +292,26 @@ public:
     [[nodiscard]] virtual std::string_view
     currentBaggage() const noexcept = 0;
 
+    /**
+     * @brief Append the trace tags of @p identity to @p ser_des: `tctx`, then `treq` when
+     * it has a request id, and `tbag` when @p baggage is not empty. Appends nothing unless
+     * @p identity is sampled.
+     */
     virtual void
     writeTraceTags(nixlSerDes &ser_des,
                    const nixl::trace::TraceIdentity &identity,
                    std::string_view baggage) const = 0;
 
+    /** @brief The number of bytes writeTraceTags() appends for the same arguments. */
     [[nodiscard]] virtual std::size_t
     traceTagsSize(const nixl::trace::TraceIdentity &identity,
                   std::string_view baggage) const noexcept = 0;
 
+    /**
+     * @brief Read the trace tags at the read position of @p ser_des and, when they hold a
+     * sampled context, record nixl::notif.received under it, naming @p remote_agent.
+     * Unreadable tags record nothing.
+     */
     virtual void
     recordNotifReceived(nixlSerDes &ser_des, std::string_view remote_agent) noexcept = 0;
 
