@@ -72,7 +72,7 @@ def detect_cuda_major() -> int | None:
     version = major(_torch_cuda_version_from_disk())
     if version is not None:
         return version
-    if _torch_rocm_version_from_disk() is not None:
+    if _torch_on_disk_is_rocm():
         return None
 
     # Last resort: import torch and use its official API. Slow.
@@ -95,7 +95,7 @@ def detect_rocm() -> bool:
     if torch is not None:
         if getattr(getattr(torch, "version", None), "hip", None) is not None:
             return True
-    elif _torch_rocm_version_from_disk() is not None:
+    elif _torch_on_disk_is_rocm():
         return True
 
     # hip-python already imported: use it.
@@ -141,11 +141,7 @@ def find_rocm() -> RocmInstall | None:
     importing it is what loads that HIP runtime (1 and 2 then apply).
     """
     install = _find_rocm()
-    if (
-        install is None
-        and "torch" not in sys.modules
-        and _torch_rocm_version_from_disk() is not None
-    ):
+    if install is None and "torch" not in sys.modules and _torch_on_disk_is_rocm():
         try:
             importlib.import_module("torch")
         except ImportError:
@@ -337,17 +333,16 @@ def _torch_cuda_version_from_disk() -> str | None:
     return getattr(_torch_version_module_from_disk(), "cuda", None)
 
 
-def _torch_rocm_version_from_disk() -> str | None:
-    """Return torch's version if it is a ROCm build (e.g. "2.15.0+rocm10.2.0").
+def _torch_on_disk_is_rocm() -> bool:
+    """Whether the installed torch is a ROCm build, by its "+rocm" tag or HIP version.
 
     Without full torch import, as _torch_cuda_version_from_disk().
     """
     module = _torch_version_module_from_disk()
-    version = _rocm_tag(getattr(module, "__version__", None))
-    if version is None and getattr(module, "hip", None) is not None:
-        # A ROCm build without the tag: report what version there is.
-        version = str(getattr(module, "__version__", None) or "unknown")
-    return version
+    return (
+        _rocm_tag(getattr(module, "__version__", None)) is not None
+        or getattr(module, "hip", None) is not None
+    )
 
 
 def _torch_version_module_from_disk() -> types.ModuleType | None:
