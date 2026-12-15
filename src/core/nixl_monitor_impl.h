@@ -26,9 +26,9 @@
 #include "nixl_monitor.h"
 #include "common/nixl_log.h"
 
-class nixlCompletionMonitorImpl final : public nixlCompletionMonitor, public nixlXferCallback {
+class nixlCompletionMonitor::impl final : public nixlXferCallback {
 public:
-    explicit nixlCompletionMonitorImpl(const nixlAgent &agent)
+    explicit impl(const nixlAgent &agent)
         : agent_(agent),
           fd_(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {
         if (fd_ < 0) {
@@ -36,29 +36,20 @@ public:
         }
     }
 
-    ~nixlCompletionMonitorImpl() override;
+    ~impl() override;
 
     [[nodiscard]] int
-    fd() const noexcept override {
+    fd() const noexcept {
         return fd_;
     }
 
     [[nodiscard]] size_t
-    size() const noexcept override {
+    size() const noexcept {
         return handles_.size();
     }
 
     nixl_status_t
-    waitAny(std::vector<nixlXferCompletion> &completions,
-            std::chrono::milliseconds timeout) override {
-        return wait(completions, timeout, true);
-    }
-
-    nixl_status_t
-    waitAll(std::vector<nixlXferCompletion> &completions,
-            std::chrono::milliseconds timeout) override {
-        return wait(completions, timeout, false);
-    }
+    wait(std::vector<nixlXferCompletion> &completions, std::chrono::milliseconds timeout, bool any);
 
     void
     attach(nixlXferReqH *req) {
@@ -78,9 +69,6 @@ public:
     }
 
 private:
-    nixl_status_t
-    wait(std::vector<nixlXferCompletion> &completions, std::chrono::milliseconds timeout, bool any);
-
     const nixlAgent &agent_;
     const int fd_;
     std::vector<nixlXferReqH *> handles_;

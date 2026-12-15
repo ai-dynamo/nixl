@@ -91,12 +91,12 @@ public:
     }
 
     friend class nixlAgent;
-    friend class nixlCompletionMonitorImpl;
+    friend class nixlCompletionMonitor::impl;
 
 private:
     void
     completed(nixl_status_t status) override {
-        nixlCompletionMonitorImpl *const monitor = monitor_.load();
+        nixlCompletionMonitor::impl *const monitor = monitor_.load();
         if (monitor != nullptr) {
             monitor->completed({this, status});
         }
@@ -127,7 +127,7 @@ private:
 
     const nixl_xfer_op_t backendOp;
     nixl_status_t status = NIXL_ERR_NOT_POSTED;
-    std::atomic<nixlCompletionMonitorImpl *> monitor_ = nullptr;
+    std::atomic<nixlCompletionMonitor::impl *> monitor_ = nullptr;
 
     nixl_xfer_telem_t telemetry;
     nixlTime::nixlDuration timer;

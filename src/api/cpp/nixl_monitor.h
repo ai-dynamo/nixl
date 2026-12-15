@@ -39,31 +39,28 @@ class nixlAgent;
  *
  *        A monitor must not be used concurrently: one thread posts, waits for and releases
  *        its requests. It must outlive the requests posted with it until they are released.
- *
- *        Monitors are created by create() only, other implementations are not supported.
  */
 class nixlCompletionMonitor {
 public:
     /**
      * @param  agent         Agent that posts the requests attached to this monitor
      */
-    [[nodiscard]] static std::unique_ptr<nixlCompletionMonitor>
-    create(const nixlAgent &agent);
+    explicit nixlCompletionMonitor(const nixlAgent &agent);
 
-    virtual ~nixlCompletionMonitor() = default;
+    ~nixlCompletionMonitor();
 
     /**
      * @brief  Event file descriptor for poll, epoll or an event loop. It becomes readable
      *         when an attached request completes, and the waits reset it.
      */
-    [[nodiscard]] virtual int
-    fd() const noexcept = 0;
+    [[nodiscard]] int
+    fd() const noexcept;
 
     /**
      * @brief  Number of attached requests, which no wait has returned yet
      */
-    [[nodiscard]] virtual size_t
-    size() const noexcept = 0;
+    [[nodiscard]] size_t
+    size() const noexcept;
 
     /**
      * @brief  Wait until at least one attached request completes, successfully or not
@@ -76,9 +73,9 @@ public:
      *                       NIXL_IN_PROG if the time limit expired or a signal interrupted the
      *                       wait, or an error code
      */
-    virtual nixl_status_t
+    nixl_status_t
     waitAny(std::vector<nixlXferCompletion> &completions,
-            std::chrono::milliseconds timeout = std::chrono::milliseconds::max()) = 0;
+            std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
 
     /**
      * @brief  Wait until all attached requests complete, successfully or not
@@ -91,9 +88,17 @@ public:
      * @return nixl_status_t NIXL_SUCCESS if no request remains attached, NIXL_IN_PROG if the
      *                       time limit expired or a signal interrupted the wait, or an error code
      */
-    virtual nixl_status_t
+    nixl_status_t
     waitAll(std::vector<nixlXferCompletion> &completions,
-            std::chrono::milliseconds timeout = std::chrono::milliseconds::max()) = 0;
+            std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
+
+private:
+    friend class nixlAgent;
+    friend class nixlXferReqH;
+
+    class impl;
+
+    const std::unique_ptr<impl> impl_;
 };
 
 #endif // NIXL_SRC_API_CPP_NIXL_MONITOR_H

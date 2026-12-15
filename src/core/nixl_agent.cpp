@@ -1280,8 +1280,8 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
         req_hndl->hasNotif = opt_args.hasNotif;
     }
 
-    auto *const monitor =
-        static_cast<nixlCompletionMonitorImpl *>(extra_params ? extra_params->monitor : nullptr);
+    nixlCompletionMonitor::impl *const monitor =
+        (extra_params && extra_params->monitor) ? extra_params->monitor->impl_.get() : nullptr;
     if (monitor != nullptr) {
         // TODO: for such a backend the monitor wait could poll getXferStatus instead of failing
         if (!req_hndl->engine->supportsCapability(nixl_backend_capability_t::COMPLETION)) {
@@ -1293,7 +1293,7 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
         opt_args.callback = req_hndl;
     }
     // Set before the post, because the backend can report the completion during the post
-    nixlCompletionMonitorImpl *const prev_monitor = req_hndl->monitor_.exchange(monitor);
+    nixlCompletionMonitor::impl *const prev_monitor = req_hndl->monitor_.exchange(monitor);
 
     NIXL_TRACE_POST_SPAN(span,
                          req_hndl->traceable_,
@@ -1485,7 +1485,7 @@ nixlAgent::releaseXferReq(nixlXferReqH *req_hndl) const {
         // Prevent a second release in the destructor.
         req_hndl->backendHandle = nullptr;
     }
-    nixlCompletionMonitorImpl *const monitor = req_hndl->monitor_;
+    nixlCompletionMonitor::impl *const monitor = req_hndl->monitor_;
     if (monitor != nullptr) {
         monitor->detach(req_hndl);
     }

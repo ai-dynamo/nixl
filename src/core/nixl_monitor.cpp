@@ -28,12 +28,34 @@
 #include "transfer_request.h"
 #include "common/nixl_log.h"
 
-std::unique_ptr<nixlCompletionMonitor>
-nixlCompletionMonitor::create(const nixlAgent &agent) {
-    return std::make_unique<nixlCompletionMonitorImpl>(agent);
+nixlCompletionMonitor::nixlCompletionMonitor(const nixlAgent &agent)
+    : impl_(std::make_unique<impl>(agent)) {}
+
+nixlCompletionMonitor::~nixlCompletionMonitor() = default;
+
+int
+nixlCompletionMonitor::fd() const noexcept {
+    return impl_->fd();
 }
 
-nixlCompletionMonitorImpl::~nixlCompletionMonitorImpl() {
+size_t
+nixlCompletionMonitor::size() const noexcept {
+    return impl_->size();
+}
+
+nixl_status_t
+nixlCompletionMonitor::waitAny(std::vector<nixlXferCompletion> &completions,
+                               std::chrono::milliseconds timeout) {
+    return impl_->wait(completions, timeout, true);
+}
+
+nixl_status_t
+nixlCompletionMonitor::waitAll(std::vector<nixlXferCompletion> &completions,
+                               std::chrono::milliseconds timeout) {
+    return impl_->wait(completions, timeout, false);
+}
+
+nixlCompletionMonitor::impl::~impl() {
     for (nixlXferReqH *req : handles_) {
         req->monitor_ = nullptr;
     }
@@ -41,9 +63,9 @@ nixlCompletionMonitorImpl::~nixlCompletionMonitorImpl() {
 }
 
 nixl_status_t
-nixlCompletionMonitorImpl::wait(std::vector<nixlXferCompletion> &completions,
-                                std::chrono::milliseconds timeout,
-                                bool any) {
+nixlCompletionMonitor::impl::wait(std::vector<nixlXferCompletion> &completions,
+                                  std::chrono::milliseconds timeout,
+                                  bool any) {
     constexpr std::chrono::milliseconds max_timeout(std::numeric_limits<int>::max());
     timeout = std::clamp(timeout, std::chrono::milliseconds::zero(), max_timeout);
     const auto deadline = std::chrono::steady_clock::now() + timeout;
