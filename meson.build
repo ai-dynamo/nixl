@@ -546,8 +546,8 @@ endif
 # ---- Tracing (nixl::trace) -------------------------------------------------
 # Two gates: build/packaging (which backend plugins are built, as separate .so
 # modules under src/plugins/tracing) and runtime (which built plugins the caller
-# activates via NIXL_TRACE_BACKENDS / nsys auto-load). The facade itself is
-# always compiled into libnixl.
+# activates via NIXL_TRACE_BACKENDS / nsys auto-load). With with_trace=false the
+# facade is not compiled at all.
 nixl_trace_enabled = get_option('with_trace')
 nixl_trace_nvtx_enabled = false
 
@@ -710,7 +710,9 @@ if get_option('install_headers')
   install_headers('src/api/cpp/nixl.h', install_dir: prefix_inc)
   install_headers('src/api/cpp/nixl_types.h', install_dir: prefix_inc)
   install_headers('src/api/cpp/nixl_params.h', install_dir: prefix_inc)
+  install_headers('src/api/cpp/nixl_notif.h', install_dir: prefix_inc)
   install_headers('src/api/cpp/nixl_descriptors.h', install_dir: prefix_inc)
+  install_headers('src/api/cpp/nixl_monitor.h', install_dir: prefix_inc)
   install_headers('src/utils/serdes/serdes.h', install_dir: prefix_inc + '/utils/serdes')
   install_headers('src/utils/common/nixl_time.h', install_dir: prefix_inc + '/utils/common')
   install_headers('src/utils/common/nixl_log.h', install_dir: prefix_inc + '/utils/common')
