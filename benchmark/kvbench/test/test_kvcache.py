@@ -194,3 +194,47 @@ def test_io_size_does_not_split_kv_heads(
     model.set_model_config(ModelConfig.from_yaml(examples_dir / model_config))
 
     assert model.get_io_size() == expected_io_size
+
+
+@pytest.mark.parametrize(
+    "model_arch, model_config",
+    [
+        # 4 KV heads at TP8: each head is replicated on two ranks.
+        ("model_qwen3_235b_a22b.yaml", "layer-tp8-pp8.yaml"),
+        ("model_qwen3_235b_a22b.yaml", "layer-tp1-pp1.yaml"),
+        # 8 KV heads at TP8: evenly sharded, no replication.
+        ("model_llama_3_1_70b.yaml", "layer-tp8-pp8.yaml"),
+        # The MLA latent is replicated on every TP rank.
+        ("model_deepseek_r1.yaml", "layer-tp8-pp8.yaml"),
+        ("model_deepseek_r1.yaml", "layer-tp1-pp1.yaml"),
+    ],
+)
+def test_batch_size_counts_ios_of_every_tp_rank(examples_dir, model_arch, model_config):
+    """With the layer pattern every TP rank issues one IO per layer and token,
+    so the batch covers the physical bytes all ranks move, replicas included."""
+    from models.models import BaseModelArch, ModelConfig
+    from models.utils import get_batch_size
+
+    model = BaseModelArch.from_yaml(examples_dir / model_arch)
+    config = ModelConfig.from_yaml(examples_dir / model_config)
+    model.set_model_config(config)
+
+    io_size = model.get_io_size()
+    batch_size = get_batch_size(model, config, io_size)
+
+    tp = config.model.tp_size
+    isl = int(config.runtime.isl)
+    assert batch_size == tp * model.num_layers * isl * config.runtime.num_requests
+    assert batch_size * io_size == (
+        model.get_kv_size_per_token_across_tp(isl) * config.runtime.num_requests
+    )
+
+
+@pytest.mark.parametrize(
+    "num_kv_heads, tp_size, expected",
+    [(8, 1, 800), (8, 8, 800), (4, 8, 1600), (1, 8, 6400)],
+)
+def test_kv_size_across_tp_ranks(num_kv_heads, tp_size, expected):
+    from models.utils import kv_size_across_tp_ranks
+
+    assert kv_size_across_tp_ranks(800, num_kv_heads, tp_size) == expected

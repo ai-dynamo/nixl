@@ -18,7 +18,11 @@ from typing import Any, Dict, Optional
 import yaml  # type: ignore
 from models.model_config import ModelConfig
 from models.models import BaseModelArch
-from models.utils import get_precision_size, kv_heads_per_rank
+from models.utils import (
+    get_precision_size,
+    kv_heads_per_rank,
+    kv_size_across_tp_ranks,
+)
 
 
 class GptOss(BaseModelArch):
@@ -82,6 +86,14 @@ class GptOss(BaseModelArch):
             * 2  # key and value
             * get_precision_size(self.model_config.model.kvcache_quant_mode)
             * token_count
+        )
+
+    def get_kv_size_per_token_across_tp(self, token_count: int = 1) -> int:
+        """KV bytes per token over all TP ranks, counting replicated heads."""
+        return kv_size_across_tp_ranks(
+            self.get_kv_size_per_token(token_count),
+            self.num_kv_heads,
+            self.model_config.model.tp_size,
         )
 
     def get_io_size(self, page_size: int = 1) -> int:

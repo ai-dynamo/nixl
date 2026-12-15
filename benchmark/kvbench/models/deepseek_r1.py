@@ -85,6 +85,12 @@ class DeepSeekR1(BaseModelArch):
             * token_count
         )
 
+    def get_kv_size_per_token_across_tp(self, token_count: int = 1) -> int:
+        """KV bytes per token over all TP ranks; each rank keeps the full latent."""
+        return self.get_kv_size_per_token(token_count) * max(
+            self.model_config.model.tp_size, 1
+        )
+
     def get_io_size(self, page_size: int = 1) -> int:
         """
         Calculates the size (bytes) of an IO request for the DeepSeek-R1 model.
