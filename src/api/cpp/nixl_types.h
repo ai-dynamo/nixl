@@ -93,6 +93,8 @@ enum class nixl_backend_capability_t : uint64_t {
     TRACE_CONTEXT = 1ULL << 3, ///< Carries the trace context to the peer, in-tree plugins only
     XFER_CANCEL = 1ULL << 4, ///< Implements cancelXfer()
     TRANSFORM = 1ULL << 5, ///< Changes the data representation and requires explicit selection
+    STRIDED_LOCAL_WRITE = 1ULL << 6, ///< Accepts strided local meta descriptors on WRITE
+    STRIDED_REMOTE_READ = 1ULL << 7, ///< Accepts strided remote meta descriptors on READ
 };
 
 /**
@@ -150,6 +152,10 @@ backendCapabilityStr(const nixl_backend_capability_t cap) noexcept {
         return "XFER_CANCEL";
     case nixl_backend_capability_t::TRANSFORM:
         return "TRANSFORM";
+    case nixl_backend_capability_t::STRIDED_LOCAL_WRITE:
+        return "STRIDED_LOCAL_WRITE";
+    case nixl_backend_capability_t::STRIDED_REMOTE_READ:
+        return "STRIDED_REMOTE_READ";
     }
     return "UNKNOWN";
 }

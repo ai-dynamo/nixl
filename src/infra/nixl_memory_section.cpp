@@ -241,7 +241,7 @@ nixlMemSection::populate(const nixl_stride_dlist_t &query,
         if (run.count == 0 || run.len == 0 || run.stride < run.len ||
             run.len > UINTPTR_MAX - run.addr ||
             run.count - 1 > (UINTPTR_MAX - run.addr - run.len) / run.stride ||
-            run.count > SIZE_MAX - start_idx) [[unlikely]] {
+            run.count > size_t{std::numeric_limits<int>::max()} + 1 - start_idx) [[unlikely]] {
             resp.clear();
             return NIXL_ERR_INVALID_PARAM;
         }
