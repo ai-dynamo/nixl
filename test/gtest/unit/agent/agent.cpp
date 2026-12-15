@@ -2848,6 +2848,7 @@ namespace agent {
             std::vector<int> local, remote;
             std::vector<piece> pieces;
             bool skipMerge = false;
+            nixl_xfer_track_flags_t trackFlags = 0;
         };
 
         std::vector<int> all(blocks);
@@ -2857,6 +2858,7 @@ namespace agent {
             {{0, 1, 5, 6, 7}, {0, 1, 2, 3, 4}, {{0, 0, 2}, {5, 2, 3}}},
             {{0, 1, 2}, {0, 1, 7}, {{0, 0, 2}, {2, 7, 1}}},
             {{0, 1, 2}, {0, 1, 2}, {{0, 0, 1}, {1, 1, 1}, {2, 2, 1}}, true},
+            {{0, 1}, {4, 5}, {{0, 4, 1}, {1, 5, 1}}, false, NIXL_XFER_TRACK_SUCCESSES},
             {all, all, {{0, 0, static_cast<int>(blocks)}}},
         };
         for (const auto &c : cases) {
@@ -2866,6 +2868,7 @@ namespace agent {
                                          testing::SaveArg<2>(&dst),
                                          testing::Return(NIXL_SUCCESS)));
             extra_params.skipDescMerge = c.skipMerge;
+            extra_params.trackFlags = c.trackFlags;
             nixlXferReqH *req = nullptr;
             ASSERT_EQ(
                 agent->makeXferReq(

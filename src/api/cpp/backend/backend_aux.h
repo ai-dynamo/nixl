@@ -48,6 +48,11 @@ struct nixlBackendOptionalArgs {
     const nixl::trace::TraceContext *traceContext = nullptr;
     std::uint64_t traceRequestId = 0;
     std::uint64_t traceExecution = 0;
+
+    /** Per-entry tracking mode for this transfer. Default 0 = no per-entry events.
+     *  Set NIXL_XFER_TRACK_ERRORS to collect errors and NIXL_XFER_TRACK_SUCCESSES
+     *  to collect successes. The agent supplies these flags during prepXfer and postXfer. */
+    nixl_xfer_track_flags_t trackFlags = 0;
 };
 
 using nixl_opt_b_args_t = nixlBackendOptionalArgs;
