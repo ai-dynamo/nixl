@@ -989,8 +989,14 @@ class nixl_agent:
         return self.agent.getLocalPartialMD(descs, inc_conn_info, handle_list)
 
     def add_remote_agent(self, metadata: bytes) -> str:
-        """Add a remote agent using its metadata. After this call, current agent can
-        initiate transfers towards the remote agent.
+        """Add or update a remote agent using its metadata. After this call, current
+        agent can initiate transfers towards the remote agent.
+
+        Repeated loads skip identical descriptors and replace idle overlapping
+        registrations from earlier loads. If the metadata blob has internal
+        descriptor conflicts, overlaps a descriptor referenced by an unreleased
+        handle, or changes connection info for an already-connected agent,
+        raises nixlNotAllowedError without modifying cached registrations.
 
         Args:
             metadata: Metadata of the remote agent, received out-of-band in bytes.

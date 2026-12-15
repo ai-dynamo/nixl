@@ -537,6 +537,28 @@ nixlSecDescList::findSlot(const nixlBasicDesc &query) const noexcept {
     return {index, slot::FREE};
 }
 
+std::pair<size_t, size_t>
+nixlSecDescList::findOverlappingRange(const nixlBasicDesc &query) const noexcept {
+    const auto key = normalizeQuery(query);
+    auto pos = descs.end();
+    if (!descs.empty() && !(descs.back() < key)) {
+        pos = std::lower_bound(descs.begin(), descs.end(), key);
+    }
+
+    auto first = pos;
+    while (first != descs.begin() && std::prev(first)->overlaps(key)) {
+        --first;
+    }
+
+    auto last = pos;
+    while (last != descs.end() &&
+           (static_cast<const nixlBasicDesc &>(*last) == key || last->overlaps(key))) {
+        ++last;
+    }
+
+    return {static_cast<size_t>(first - descs.begin()), static_cast<size_t>(last - descs.begin())};
+}
+
 void
 nixlSecDescList::addDescAt(size_t index, nixlSectionDesc &&desc) {
     warnIfZeroLength(type, desc);

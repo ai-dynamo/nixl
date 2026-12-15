@@ -500,4 +500,66 @@ TEST_F(secDescListTest, OverlapsAnyDetectsNeighborOverlaps) {
     EXPECT_FALSE(file_list.overlapsAny(nixlBasicDesc(0, 4096, 1)));
 }
 
+TEST_F(secDescListTest, FindOverlappingRangeAndDescRefs) {
+    nixlSecDescList list(DRAM_SEG);
+    EXPECT_EQ(list.findOverlappingRange(nixlBasicDesc(100, 64, 0)), std::make_pair(0UL, 0UL));
+
+    for (uintptr_t addr : {100UL, 200UL, 300UL}) {
+        nixlSectionDesc desc(addr, 64, 0);
+        desc.initRemoteRef();
+        const auto [first, last] = list.findOverlappingRange(desc);
+        ASSERT_EQ(first, last);
+        list.addDescAt(first, std::move(desc));
+    }
+
+    EXPECT_EQ(list.findOverlappingRange(nixlBasicDesc(0, 100, 0)), std::make_pair(0UL, 0UL));
+    EXPECT_EQ(list.findOverlappingRange(nixlBasicDesc(164, 36, 0)), std::make_pair(1UL, 1UL));
+    EXPECT_EQ(list.findOverlappingRange(nixlBasicDesc(364, 64, 0)), std::make_pair(3UL, 3UL));
+    EXPECT_EQ(list.findOverlappingRange(nixlBasicDesc(200, 64, 0)), std::make_pair(1UL, 2UL));
+    EXPECT_EQ(list.findOverlappingRange(nixlBasicDesc(200, 32, 0)), std::make_pair(1UL, 2UL));
+    EXPECT_EQ(list.findOverlappingRange(nixlBasicDesc(100, 128, 0)), std::make_pair(0UL, 2UL));
+    EXPECT_EQ(list.findOverlappingRange(nixlBasicDesc(150, 200, 0)), std::make_pair(0UL, 3UL));
+
+    for (const auto mem : {BLK_SEG, OBJ_SEG, FILE_SEG}) {
+        nixlSecDescList unbounded(mem);
+        unbounded.addDescAt(0, nixlSectionDesc(4096, 0, 1));
+        EXPECT_EQ(unbounded.findOverlappingRange(nixlBasicDesc(4096, 0, 1)),
+                  std::make_pair(0UL, 1UL));
+        EXPECT_EQ(unbounded.findOverlappingRange(nixlBasicDesc(8192, 64, 1)),
+                  std::make_pair(0UL, 1UL));
+        EXPECT_EQ(unbounded.findOverlappingRange(nixlBasicDesc(0, 4096, 1)),
+                  std::make_pair(0UL, 0UL));
+    }
+
+    // Verify populate and addElement hold descriptor refs while handles are live and clear on error
+    testMemSection section;
+    section.addDescs(std::move(list));
+
+    nixl_xfer_dlist_t query(DRAM_SEG);
+    query.addDesc(nixlBasicDesc(100, 16, 0));
+    query.addDesc(nixlBasicDesc(116, 16, 0));
+    query.addDesc(nixlBasicDesc(200, 16, 0));
+
+    nixl_meta_dlist_t meta_resp(DRAM_SEG);
+    nixlDescRefVec refs;
+    ASSERT_EQ(section.populate(query, nullptr, meta_resp, &refs), NIXL_SUCCESS);
+    ASSERT_EQ(refs.size(), 2UL);
+    EXPECT_FALSE(refs[0].isIdle());
+    EXPECT_FALSE(refs[1].isIdle());
+
+    nixl_xfer_dlist_t bad_query(DRAM_SEG);
+    bad_query.addDesc(nixlBasicDesc(100, 16, 0));
+    bad_query.addDesc(nixlBasicDesc(900, 16, 0));
+    EXPECT_EQ(section.populate(bad_query, nullptr, meta_resp, &refs), NIXL_ERR_UNKNOWN);
+    EXPECT_TRUE(refs.empty());
+
+    nixl_meta_stride_dlist_t stride_resp(DRAM_SEG);
+    std::vector<nixlDescRefPtr> stride_refs;
+    ASSERT_EQ(section.populate(query, nullptr, stride_resp, &stride_refs), NIXL_SUCCESS);
+    ASSERT_EQ(stride_refs.size(), static_cast<size_t>(stride_resp.descCount()));
+    for (const auto &r : stride_refs) {
+        EXPECT_FALSE(r.isIdle());
+    }
+}
+
 } // namespace descriptors

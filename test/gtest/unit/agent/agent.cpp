@@ -116,6 +116,11 @@ namespace agent {
             return gmock_engine_;
         }
 
+        mocks::GMockBackendEngine &
+        getGMockEngine() {
+            return gmock_engine_;
+        }
+
         nixl_status_t
         createBackendWithGMock(nixl_b_params_t &params, nixlBackendH *&backend) {
             gmock_engine_.SetToParams(params);
@@ -2105,6 +2110,313 @@ namespace agent {
             local_agent_->cancelXferReq(*req);
         }
         EXPECT_EQ(local_agent_->releaseXferReq(req), NIXL_SUCCESS);
+    }
+
+    TEST_F(dualAgentBridgeFixture, ReplacesIdleRemoteDescriptorsWithSyncUnloadBeforeLoad) {
+        nixl_b_params_t local_params, remote_params;
+        nixlBackendH *local_backend = nullptr, *remote_backend = nullptr;
+        ASSERT_EQ(local_agent_helper_->createBackendWithGMock(local_params, local_backend),
+                  NIXL_SUCCESS);
+        ASSERT_EQ(remote_agent_helper_->createBackendWithGMock(remote_params, remote_backend),
+                  NIXL_SUCCESS);
+
+        auto &local_engine = local_agent_helper_->getGMockEngine();
+        auto &remote_engine = remote_agent_helper_->getGMockEngine();
+
+        int rkey_epoch = 0;
+        ON_CALL(remote_engine, getPublicData(testing::_, testing::_))
+            .WillByDefault([&](const nixlBackendMD *, std::string &str) {
+                str = "rkey_v" + std::to_string(++rkey_epoch);
+                return NIXL_SUCCESS;
+            });
+
+        nixlBackendMD md_v1(false), md_v2(false), md_v3(false);
+        EXPECT_CALL(local_engine, disconnect(testing::_)).Times(0);
+
+        constexpr uintptr_t base = 0x100000;
+        constexpr size_t chunk = 4096;
+        nixl_opt_args_t local_opts, remote_opts;
+        local_opts.backends.push_back(local_backend);
+        remote_opts.backends.push_back(remote_backend);
+        remote_opts.includeConnInfo = true;
+
+        blob local_blob;
+        nixl_reg_dlist_t local_reg(DRAM_SEG);
+        local_reg.addDesc(local_blob.getDesc());
+        ASSERT_EQ(local_agent_->registerMem(local_reg, &local_opts), NIXL_SUCCESS);
+
+        // Step 1: Load initial [base, base + chunk) with md_v1.
+        nixl_reg_dlist_t reg_v1(DRAM_SEG);
+        reg_v1.addDesc(nixlBlobDesc(base, chunk, 0));
+        ASSERT_EQ(remote_agent_->registerMem(reg_v1, &remote_opts), NIXL_SUCCESS);
+        std::string md_blob, peer;
+        ASSERT_EQ(remote_agent_->getLocalPartialMD(reg_v1, md_blob, &remote_opts), NIXL_SUCCESS);
+        EXPECT_CALL(local_engine, loadRemoteMD(testing::_, DRAM_SEG, remote_agent_name, testing::_))
+            .WillOnce(
+                testing::DoAll(testing::SetArgReferee<3>(&md_v1), testing::Return(NIXL_SUCCESS)));
+        ASSERT_EQ(local_agent_->loadRemoteMD(md_blob, peer), NIXL_SUCCESS);
+
+        // Step 2: Same (addr, len) VA reuse with a new rkey: unloadMD(md_v1) MUST run
+        // synchronously BEFORE loadRemoteMD(..., md_v2) (required for UCX cuda_ipc cache).
+        ASSERT_EQ(remote_agent_->deregisterMem(reg_v1, &remote_opts), NIXL_SUCCESS);
+        ASSERT_EQ(remote_agent_->registerMem(reg_v1, &remote_opts), NIXL_SUCCESS);
+        ASSERT_EQ(remote_agent_->getLocalPartialMD(reg_v1, md_blob), NIXL_SUCCESS);
+        {
+            testing::InSequence seq;
+            EXPECT_CALL(local_engine, unloadMD(&md_v1)).WillOnce(testing::Return(NIXL_SUCCESS));
+            EXPECT_CALL(local_engine,
+                        loadRemoteMD(testing::_, DRAM_SEG, remote_agent_name, testing::_))
+                .WillOnce(testing::DoAll(testing::SetArgReferee<3>(&md_v2),
+                                         testing::Return(NIXL_SUCCESS)));
+        }
+        ASSERT_EQ(local_agent_->loadRemoteMD(md_blob, peer), NIXL_SUCCESS);
+
+        // Step 3: Larger registration [base, base + 2 * chunk) replaces [base, base + chunk)
+        // cleanly without invalidating the peer.
+        ASSERT_EQ(remote_agent_->deregisterMem(reg_v1, &remote_opts), NIXL_SUCCESS);
+        nixl_reg_dlist_t reg_wide(DRAM_SEG);
+        reg_wide.addDesc(nixlBlobDesc(base, 2 * chunk, 0));
+        ASSERT_EQ(remote_agent_->registerMem(reg_wide, &remote_opts), NIXL_SUCCESS);
+        ASSERT_EQ(remote_agent_->getLocalPartialMD(reg_wide, md_blob), NIXL_SUCCESS);
+        {
+            testing::InSequence seq;
+            EXPECT_CALL(local_engine, unloadMD(&md_v2)).WillOnce(testing::Return(NIXL_SUCCESS));
+            EXPECT_CALL(local_engine,
+                        loadRemoteMD(testing::_, DRAM_SEG, remote_agent_name, testing::_))
+                .WillOnce(testing::DoAll(testing::SetArgReferee<3>(&md_v3),
+                                         testing::Return(NIXL_SUCCESS)));
+        }
+        ASSERT_EQ(local_agent_->loadRemoteMD(md_blob, peer), NIXL_SUCCESS);
+
+        nixl_xfer_dlist_t check_wide(DRAM_SEG);
+        check_wide.addDesc(nixlBasicDesc(base, 2 * chunk, 0));
+        EXPECT_EQ(local_agent_->checkRemoteMD(remote_agent_name, check_wide), NIXL_SUCCESS);
+
+        EXPECT_CALL(local_engine, unloadMD(&md_v3)).WillOnce(testing::Return(NIXL_SUCCESS));
+        EXPECT_CALL(local_engine, disconnect(remote_agent_name))
+            .WillOnce(testing::Return(NIXL_SUCCESS));
+        EXPECT_EQ(local_agent_->invalidateRemoteMD(remote_agent_name), NIXL_SUCCESS);
+        ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(&local_engine));
+        EXPECT_EQ(remote_agent_->deregisterMem(reg_wide, &remote_opts), NIXL_SUCCESS);
+        EXPECT_EQ(local_agent_->deregisterMem(local_reg, &local_opts), NIXL_SUCCESS);
+    }
+
+    TEST_F(dualAgentBridgeFixture, ActiveHandlesPinOnlyReferencedRemoteDescriptors) {
+        nixl_b_params_t local_params, remote_params;
+        nixlBackendH *local_backend = nullptr, *remote_backend = nullptr;
+        ASSERT_EQ(local_agent_helper_->createBackendWithGMock(local_params, local_backend),
+                  NIXL_SUCCESS);
+        ASSERT_EQ(remote_agent_helper_->createBackendWithGMock(remote_params, remote_backend),
+                  NIXL_SUCCESS);
+
+        auto &remote_engine = remote_agent_helper_->getGMockEngine();
+
+        int rkey_epoch = 0;
+        ON_CALL(remote_engine, getPublicData(testing::_, testing::_))
+            .WillByDefault([&](const nixlBackendMD *, std::string &str) {
+                str = "rkey_pin_" + std::to_string(++rkey_epoch);
+                return NIXL_SUCCESS;
+            });
+
+        constexpr size_t len = 256;
+        constexpr uintptr_t addr_a = 0x200000;
+        constexpr uintptr_t addr_b = 0x300000;
+
+        nixl_opt_args_t local_opts, remote_opts;
+        local_opts.backends.push_back(local_backend);
+        remote_opts.backends.push_back(remote_backend);
+        remote_opts.includeConnInfo = true;
+
+        blob local_blob;
+        nixl_reg_dlist_t local_reg(DRAM_SEG);
+        local_reg.addDesc(local_blob.getDesc());
+        ASSERT_EQ(local_agent_->registerMem(local_reg, &local_opts), NIXL_SUCCESS);
+
+        nixl_reg_dlist_t reg_a(DRAM_SEG), reg_b(DRAM_SEG);
+        reg_a.addDesc(nixlBlobDesc(addr_a, len, 0));
+        reg_b.addDesc(nixlBlobDesc(addr_b, len, 0));
+        ASSERT_EQ(remote_agent_->registerMem(reg_a, &remote_opts), NIXL_SUCCESS);
+        ASSERT_EQ(remote_agent_->registerMem(reg_b, &remote_opts), NIXL_SUCCESS);
+
+        std::string md_init, md_b_exact, peer;
+        ASSERT_EQ(remote_agent_->getLocalMD(md_init), NIXL_SUCCESS);
+        ASSERT_EQ(remote_agent_->getLocalPartialMD(reg_b, md_b_exact), NIXL_SUCCESS);
+        ASSERT_EQ(local_agent_->loadRemoteMD(md_init, peer), NIXL_SUCCESS);
+
+        auto makeReplacementBlob = [&](nixl_reg_dlist_t &reg) {
+            EXPECT_EQ(remote_agent_->deregisterMem(reg, &remote_opts), NIXL_SUCCESS);
+            EXPECT_EQ(remote_agent_->registerMem(reg, &remote_opts), NIXL_SUCCESS);
+            std::string out;
+            EXPECT_EQ(remote_agent_->getLocalPartialMD(reg, out), NIXL_SUCCESS);
+            return out;
+        };
+
+        nixl_xfer_dlist_t local_xfer(DRAM_SEG), xfer_a(DRAM_SEG), xfer_b(DRAM_SEG),
+            xfer_ab(DRAM_SEG);
+        local_xfer.addDesc(local_blob.getDesc());
+        xfer_a.addDesc(nixlBasicDesc(addr_a, len, 0));
+        xfer_b.addDesc(nixlBasicDesc(addr_b, len, 0));
+        xfer_ab.addDesc(nixlBasicDesc(addr_a, len, 0));
+        xfer_ab.addDesc(nixlBasicDesc(addr_b, len, 0));
+
+        // 1. Active nixlXferReqH on B blocks replacing B, allows exact replay of B,
+        //    allows replacing sibling A, and keeps req_b repostable!
+        nixlXferReqH *req_b = nullptr;
+        ASSERT_EQ(
+            local_agent_->createXferReq(NIXL_READ, local_xfer, xfer_b, peer, req_b, &local_opts),
+            NIXL_SUCCESS);
+        ASSERT_EQ(local_agent_->postXferReq(req_b), NIXL_SUCCESS);
+
+        // Exact replay while req_b is live must succeed as a no-op.
+        EXPECT_EQ(local_agent_->loadRemoteMD(md_b_exact, peer), NIXL_SUCCESS);
+
+        std::string md_b_new = makeReplacementBlob(reg_b);
+        {
+            const LogIgnoreGuard lig1("remote descriptor overlaps active descriptor");
+            const LogIgnoreGuard lig2("with status NIXL_ERR_NOT_ALLOWED");
+            EXPECT_EQ(local_agent_->loadRemoteMD(md_b_new, peer), NIXL_ERR_NOT_ALLOWED);
+        }
+
+        // Replacing idle buffer A on the same peer succeeds while req_b stays valid & repostable!
+        std::string md_a_new = makeReplacementBlob(reg_a);
+        EXPECT_EQ(local_agent_->loadRemoteMD(md_a_new, peer), NIXL_SUCCESS);
+        EXPECT_EQ(local_agent_->postXferReq(req_b), NIXL_SUCCESS);
+
+        // Once req_b is released, md_b_new loads cleanly.
+        EXPECT_EQ(local_agent_->releaseXferReq(req_b), NIXL_SUCCESS);
+        EXPECT_EQ(local_agent_->loadRemoteMD(md_b_new, peer), NIXL_SUCCESS);
+
+        // 2. nixlDlistH pins A and B; releasing dlist while makeXferReq(B) stays alive
+        //    unpins A immediately while keeping B pinned until releaseXferReq!
+        nixlDlistH *local_dlist = nullptr, *remote_dlist = nullptr;
+        ASSERT_EQ(local_agent_->prepXferDlist(local_xfer, local_dlist, &local_opts), NIXL_SUCCESS);
+        ASSERT_EQ(local_agent_->prepXferDlist(peer, xfer_ab, remote_dlist, &local_opts),
+                  NIXL_SUCCESS);
+
+        md_a_new = makeReplacementBlob(reg_a);
+        md_b_new = makeReplacementBlob(reg_b);
+        {
+            const LogIgnoreGuard lig1("remote descriptor overlaps active descriptor");
+            const LogIgnoreGuard lig2("with status NIXL_ERR_NOT_ALLOWED");
+            EXPECT_EQ(local_agent_->loadRemoteMD(md_a_new, peer), NIXL_ERR_NOT_ALLOWED);
+        }
+
+        nixlXferReqH *prepped_req_b = nullptr;
+        const std::vector<int> local_idx{0}, remote_idx_b{1};
+        ASSERT_EQ(local_agent_->makeXferReq(NIXL_READ,
+                                            *local_dlist,
+                                            local_idx,
+                                            *remote_dlist,
+                                            remote_idx_b,
+                                            prepped_req_b,
+                                            &local_opts),
+                  NIXL_SUCCESS);
+        ASSERT_EQ(local_agent_->releasedDlistH(remote_dlist), NIXL_SUCCESS);
+        ASSERT_EQ(local_agent_->releasedDlistH(local_dlist), NIXL_SUCCESS);
+
+        // A was only in remote_dlist, so A is now idle and replaceable; B is still pinned!
+        EXPECT_EQ(local_agent_->loadRemoteMD(md_a_new, peer), NIXL_SUCCESS);
+        {
+            const LogIgnoreGuard lig1("remote descriptor overlaps active descriptor");
+            const LogIgnoreGuard lig2("with status NIXL_ERR_NOT_ALLOWED");
+            EXPECT_EQ(local_agent_->loadRemoteMD(md_b_new, peer), NIXL_ERR_NOT_ALLOWED);
+        }
+        EXPECT_EQ(local_agent_->releaseXferReq(prepped_req_b), NIXL_SUCCESS);
+        EXPECT_EQ(local_agent_->loadRemoteMD(md_b_new, peer), NIXL_SUCCESS);
+
+        // 3. nixlMemViewH pins B until releaseMemView!
+        nixl_remote_dlist_t mvh_dlist(DRAM_SEG);
+        mvh_dlist.addDesc(nixlRemoteDesc(addr_b, len, 0, peer));
+        nixlMemViewH mvh = nullptr;
+        ASSERT_EQ(local_agent_->prepMemView(mvh_dlist, mvh, &local_opts), NIXL_SUCCESS);
+
+        md_a_new = makeReplacementBlob(reg_a);
+        md_b_new = makeReplacementBlob(reg_b);
+        EXPECT_EQ(local_agent_->loadRemoteMD(md_a_new, peer), NIXL_SUCCESS);
+        {
+            const LogIgnoreGuard lig1("remote descriptor overlaps active descriptor");
+            const LogIgnoreGuard lig2("with status NIXL_ERR_NOT_ALLOWED");
+            EXPECT_EQ(local_agent_->loadRemoteMD(md_b_new, peer), NIXL_ERR_NOT_ALLOWED);
+        }
+        local_agent_->releaseMemView(mvh);
+        EXPECT_EQ(local_agent_->loadRemoteMD(md_b_new, peer), NIXL_SUCCESS);
+
+        EXPECT_EQ(remote_agent_->deregisterMem(reg_a, &remote_opts), NIXL_SUCCESS);
+        EXPECT_EQ(remote_agent_->deregisterMem(reg_b, &remote_opts), NIXL_SUCCESS);
+        EXPECT_EQ(local_agent_->deregisterMem(local_reg, &local_opts), NIXL_SUCCESS);
+    }
+
+    TEST_F(dualAgentBridgeFixture, RollbackRestoresEvictedDescriptorWhenBackendLoadFails) {
+        nixl_b_params_t local_params, remote_params;
+        nixlBackendH *local_backend = nullptr, *remote_backend = nullptr;
+        ASSERT_EQ(local_agent_helper_->createBackendWithGMock(local_params, local_backend),
+                  NIXL_SUCCESS);
+        ASSERT_EQ(remote_agent_helper_->createBackendWithGMock(remote_params, remote_backend),
+                  NIXL_SUCCESS);
+
+        auto &local_engine = local_agent_helper_->getGMockEngine();
+        auto &remote_engine = remote_agent_helper_->getGMockEngine();
+
+        int rkey_epoch = 0;
+        ON_CALL(remote_engine, getPublicData(testing::_, testing::_))
+            .WillByDefault([&](const nixlBackendMD *, std::string &str) {
+                str = "rkey_rb_" + std::to_string(++rkey_epoch);
+                return NIXL_SUCCESS;
+            });
+
+        constexpr uintptr_t base = 0x400000;
+        constexpr size_t len = 1024;
+        nixl_opt_args_t remote_opts;
+        remote_opts.backends.push_back(remote_backend);
+        remote_opts.includeConnInfo = true;
+
+        nixl_reg_dlist_t reg(DRAM_SEG);
+        reg.addDesc(nixlBlobDesc(base, len, 0));
+        ASSERT_EQ(remote_agent_->registerMem(reg, &remote_opts), NIXL_SUCCESS);
+
+        std::string md_v1, md_v2, peer;
+        ASSERT_EQ(remote_agent_->getLocalPartialMD(reg, md_v1, &remote_opts), NIXL_SUCCESS);
+
+        nixlBackendMD md_old(false), md_restored(false);
+        EXPECT_CALL(local_engine, loadRemoteMD(testing::_, DRAM_SEG, remote_agent_name, testing::_))
+            .WillOnce(
+                testing::DoAll(testing::SetArgReferee<3>(&md_old), testing::Return(NIXL_SUCCESS)));
+        ASSERT_EQ(local_agent_->loadRemoteMD(md_v1, peer), NIXL_SUCCESS);
+
+        ASSERT_EQ(remote_agent_->deregisterMem(reg, &remote_opts), NIXL_SUCCESS);
+        ASSERT_EQ(remote_agent_->registerMem(reg, &remote_opts), NIXL_SUCCESS);
+        ASSERT_EQ(remote_agent_->getLocalPartialMD(reg, md_v2), NIXL_SUCCESS);
+
+        // Replacement unloads md_old, fails unpacking v2, and rolls back by restoring v1!
+        {
+            testing::InSequence seq;
+            EXPECT_CALL(local_engine, unloadMD(&md_old)).WillOnce(testing::Return(NIXL_SUCCESS));
+            EXPECT_CALL(local_engine,
+                        loadRemoteMD(testing::Field(&nixlBlobDesc::metaInfo, "rkey_rb_2"),
+                                     DRAM_SEG,
+                                     remote_agent_name,
+                                     testing::_))
+                .WillOnce(testing::Return(NIXL_ERR_BACKEND));
+            EXPECT_CALL(local_engine,
+                        loadRemoteMD(testing::Field(&nixlBlobDesc::metaInfo, "rkey_rb_1"),
+                                     DRAM_SEG,
+                                     remote_agent_name,
+                                     testing::_))
+                .WillOnce(testing::DoAll(testing::SetArgReferee<3>(&md_restored),
+                                         testing::Return(NIXL_SUCCESS)));
+        }
+        {
+            const LogIgnoreGuard lig("with status NIXL_ERR_BACKEND");
+            EXPECT_EQ(local_agent_->loadRemoteMD(md_v2, peer), NIXL_ERR_BACKEND);
+        }
+
+        nixl_xfer_dlist_t query(DRAM_SEG);
+        query.addDesc(nixlBasicDesc(base, len, 0));
+        EXPECT_EQ(local_agent_->checkRemoteMD(remote_agent_name, query), NIXL_SUCCESS);
+
+        EXPECT_CALL(local_engine, unloadMD(&md_restored)).WillOnce(testing::Return(NIXL_SUCCESS));
+        EXPECT_EQ(local_agent_->invalidateRemoteMD(remote_agent_name), NIXL_SUCCESS);
+        EXPECT_EQ(remote_agent_->deregisterMem(reg, &remote_opts), NIXL_SUCCESS);
     }
 
 } // namespace agent

@@ -968,3 +968,91 @@ def test_cancel_xfer_handle_returns_nothing(backend_name):
         agent.release_xfer_handle(handle)
         with pytest.raises(bindings.nixlInvalidParamError):
             agent.cancel_xfer_handle(handle)
+
+
+def test_add_remote_agent_replaces_idle_and_pins_active_handles(
+    monkeypatch, backend_name
+):
+    monkeypatch.setenv("UCX_RCACHE_ENABLE", "n")
+    owner = nixl_agent(
+        str(uuid.uuid4()), nixl_conf=nixl_agent_config(backends=[backend_name])
+    )
+    reader = nixl_agent(
+        str(uuid.uuid4()), nixl_conf=nixl_agent_config(backends=[backend_name])
+    )
+
+    arena = bytearray(8192)
+    sibling = bytearray(b"S" * 4096)
+    dst = bytearray(8192)
+    arena_t = torch.frombuffer(memoryview(arena), dtype=torch.uint8)
+    sibling_t = torch.frombuffer(memoryview(sibling), dtype=torch.uint8)
+    dst_t = torch.frombuffer(memoryview(dst), dtype=torch.uint8)
+    arena_addr = arena_t.data_ptr()
+    sibling_addr = sibling_t.data_ptr()
+    dst_addr = dst_t.data_ptr()
+
+    sibling_reg = owner.register_memory([(sibling_addr, 4096, 0, "sib")], "DRAM")
+    reg1 = owner.register_memory([(arena_addr, 4096, 0, "v1")], "DRAM")
+    dst_reg = reader.register_memory([(dst_addr, 8192, 0, "dst")], "DRAM")
+    arena[:4096] = b"A" * 4096
+
+    try:
+        reader.add_remote_agent(
+            owner.get_partial_agent_metadata(sibling_reg, inc_conn_info=True)
+        )
+        md1 = owner.get_partial_agent_metadata(reg1, inc_conn_info=False)
+        reader.add_remote_agent(md1)
+
+        l_half = reader.get_xfer_descs([(dst_addr, 4096, 0)], "DRAM")
+        r_half = reader.get_xfer_descs([(arena_addr, 4096, 0)], "DRAM")
+        active_req = reader.initialize_xfer("READ", l_half, r_half, owner.name)
+        _post_to_done(reader, active_req)
+        assert bytes(dst[:4096]) == b"A" * 4096
+
+        # Exact replay succeeds even while active_req still holds a ref.
+        reader.add_remote_agent(md1)
+
+        # Re-registering an overlapping 8 KiB range at the same base VA gets a fresh rkey.
+        owner.deregister_memory(reg1)
+        arena[:] = b"B" * 8192
+        reg2 = owner.register_memory([(arena_addr, 8192, 0, "v2")], "DRAM")
+        try:
+            md2 = owner.get_partial_agent_metadata(reg2, inc_conn_info=False)
+
+            # Busy handle pins reg1; overlapping replacement is rejected
+            # without dropping owner.
+            with pytest.raises(bindings.nixlNotAllowedError):
+                reader.add_remote_agent(md2)
+
+            reader.release_xfer_handle(active_req)
+
+            # A prepped remote dlist handle also pins reg1 until released.
+            prepped_remote = reader.prep_xfer_dlist(owner.name, r_half)
+            with pytest.raises(bindings.nixlNotAllowedError):
+                reader.add_remote_agent(md2)
+            reader.release_dlist_handle(prepped_remote)
+
+            # Once idle, add_remote_agent transparently unloads reg1 and loads reg2.
+            assert reader.add_remote_agent(md2) == owner.name.encode()
+
+            dst[:] = b"\x00" * 8192
+            l_full = reader.get_xfer_descs([(dst_addr, 8192, 0)], "DRAM")
+            r_full = reader.get_xfer_descs([(arena_addr, 8192, 0)], "DRAM")
+            req2 = reader.initialize_xfer("READ", l_full, r_full, owner.name)
+            _post_to_done(reader, req2)
+            reader.release_xfer_handle(req2)
+            assert bytes(dst) == b"B" * 8192
+
+            # Sibling registration was never re-sent and remains readable.
+            dst[:4096] = b"\x00" * 4096
+            r_sib = reader.get_xfer_descs([(sibling_addr, 4096, 0)], "DRAM")
+            req_sib = reader.initialize_xfer("READ", l_half, r_sib, owner.name)
+            _post_to_done(reader, req_sib)
+            reader.release_xfer_handle(req_sib)
+            assert bytes(dst[:4096]) == b"S" * 4096
+        finally:
+            owner.deregister_memory(reg2)
+    finally:
+        reader.remove_remote_agent(owner.name)
+        reader.deregister_memory(dst_reg)
+        owner.deregister_memory(sibling_reg)

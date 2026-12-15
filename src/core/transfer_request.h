@@ -26,6 +26,7 @@
 
 #include "nixl_types.h"
 #include "backend_engine.h"
+#include "mem_section.h"
 #include "telemetry.h"
 #include "common/nixl_duration.h"
 #include "tracing/trace_context.h"
@@ -35,8 +36,6 @@ enum nixl_telemetry_stat_status_t {
     NIXL_TELEMETRY_POST_AND_FINISH = 1,
     NIXL_TELEMETRY_FINISH = 2
 };
-
-class nixlRemoteSection;
 
 // Weak ref to the owning remote section: expires when that registration generation is
 // invalidated or replaced, which is the staleness signal for handles created against it.
@@ -105,6 +104,7 @@ private:
 
     const std::string remoteAgent;
     const std::shared_ptr<nixlRemoteSection> remoteSection;
+    nixlDescRefVec descRefs_;
     const nixl::trace::TraceContext traceContext_;
     nixl::trace::TraceContext tracePostContext_;
     bool traceRequestSpanIdUsed_ = false;
@@ -123,13 +123,17 @@ private:
 struct nixlDlistH {
     using descs_t =
         std::unordered_map<nixlBackendEngine *, std::unique_ptr<nixl_meta_stride_dlist_t>>;
+    using stride_refs_t = std::unordered_map<nixlBackendEngine *, std::vector<nixlDescRefPtr>>;
 
     nixlDlistH(const std::string &remote_agent,
                descs_t &&descs,
+               stride_refs_t &&stride_refs,
                const nixl_remote_section_weak_t &remote_section_ref);
 
     const std::string remoteAgent; // Empty means "local".
     const descs_t descs;
+    // Empty for local descriptor lists; 1-to-1 with *descs.at(backend) on the remote side.
+    const stride_refs_t strideRefs;
     // Empty for local descriptor lists.
     const nixl_remote_section_weak_t remoteSectionRef;
 };

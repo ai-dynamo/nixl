@@ -152,11 +152,13 @@ private:
 [[gnu::noinline, gnu::noclone]] nixl_status_t
 mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
              const nixl_meta_stride_dlist_t &remote_descs,
+             const std::vector<nixlDescRefPtr> *remote_stride_refs,
              std::span<const int> local_indices,
              std::span<const int> remote_indices,
              bool skip_desc_merge,
              nixl_meta_dlist_t &initiator_descs,
              nixl_meta_dlist_t &target_descs,
+             nixlDescRefVec &target_desc_refs,
              size_t &total_bytes) {
     const size_t desc_count = local_indices.size();
     // Compared as unsigned, so that the difference of two indices wraps instead of overflowing.
@@ -203,6 +205,14 @@ mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
                 NIXL_ERROR_FUNC << "length mismatch at index " << i << " with local index "
                                 << local_indices[i] << " and remote index " << remote_indices[i];
                 return NIXL_ERR_INVALID_PARAM;
+            }
+            if (remote_stride_refs != nullptr) {
+                const auto &ref =
+                    (*remote_stride_refs)[static_cast<size_t>(remote_run - &remote_descs[0])];
+                if (ref &&
+                    (target_desc_refs.empty() || target_desc_refs.back().get() != ref.get())) {
+                    target_desc_refs.push_back(ref);
+                }
             }
             // Merge only dense strides
             dense = !skip_desc_merge && local_run->stride == local_run->len &&
@@ -288,9 +298,11 @@ nixlXferReqH::updateRequestStats(nixlTelemetry *telemetry_pub,
 
 nixlDlistH::nixlDlistH(const std::string &remote_agent,
                        descs_t &&descs,
+                       stride_refs_t &&stride_refs,
                        const nixl_remote_section_weak_t &remote_section_ref)
     : remoteAgent(remote_agent),
       descs(std::move(descs)),
+      strideRefs(std::move(stride_refs)),
       remoteSectionRef(remote_section_ref) {}
 
 /*** nixlAgentData constructor/destructor, as part of nixlAgent's ***/
@@ -938,15 +950,21 @@ nixlAgentData::prepXferDlist(const std::string &agent_name,
     // TODO [Perf]: Avoid heap allocation on the datapath, maybe use a mem pool
 
     nixlDlistH::descs_t dlists;
+    nixlDlistH::stride_refs_t stride_refs;
 
     for (const auto &backend : *backend_set) {
         nixl_meta_stride_dlist_t dlist(descs.getType());
-        if (section.populate(descs, backend, dlist) == NIXL_SUCCESS) {
+        std::vector<nixlDescRefPtr> backend_refs;
+        if (section.populate(descs, backend, dlist, init_side ? nullptr : &backend_refs) ==
+            NIXL_SUCCESS) {
             NIXL_DEBUG << "backend " << backend->getType() << ": prepared " << descs.descCount()
                        << " descriptors into " << dlist.descCount() << " strides";
 
             dlists.try_emplace(backend,
                                std::make_unique<nixl_meta_stride_dlist_t>(std::move(dlist)));
+            if (!init_side) {
+                stride_refs.try_emplace(backend, std::move(backend_refs));
+            }
         }
     }
 
@@ -966,6 +984,7 @@ nixlAgentData::prepXferDlist(const std::string &agent_name,
     dlist_hndl =
         new nixlDlistH(agent_name,
                        std::move(dlists),
+                       std::move(stride_refs),
                        init_side ? std::weak_ptr<nixlRemoteSection>() : rem_sec_it->second);
     return NIXL_SUCCESS;
 }
@@ -1102,13 +1121,18 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
 
     size_t total_bytes = 0;
     const bool skip_desc_merge = extra_params && extra_params->skipDescMerge;
+    const auto refs_it = remote_side.strideRefs.find(backend);
+    const std::vector<nixlDescRefPtr> *remote_stride_refs =
+        (refs_it != remote_side.strideRefs.end()) ? &refs_it->second : nullptr;
     ret = mergeIndices(local_descs,
                        remote_descs,
+                       remote_stride_refs,
                        local_indices,
                        remote_indices,
                        skip_desc_merge,
                        handle->initiatorDescs,
                        handle->targetDescs,
+                       handle->descRefs_,
                        total_bytes);
     if (ret != NIXL_SUCCESS) {
         return ret;
@@ -1233,7 +1257,8 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
                                                          remote_descs,
                                                          *rem_sec_it->second,
                                                          handle->initiatorDescs,
-                                                         handle->targetDescs);
+                                                         handle->targetDescs,
+                                                         handle->descRefs_);
     if (!handle->engine) {
         NIXL_ERROR_FUNC << "no specified or potential backend had the required "
                            "registrations to be able to do the transfer";
@@ -2233,21 +2258,26 @@ nixlAgentData::selectBackendAndPopulateDescs(backend_mask_t backends,
                                              const nixl_xfer_dlist_t &remote_descs,
                                              const nixlRemoteSection &remote_section,
                                              nixl_meta_dlist_t &initiator_descs,
-                                             nixl_meta_dlist_t &target_descs) const {
+                                             nixl_meta_dlist_t &target_descs,
+                                             nixlDescRefVec &target_desc_refs) const {
     // Currently we loop through and find first local match. Can use a
     // preference list or more exhaustive search.
     while (backends != 0) {
         nixlBackendEngine *backend = backendIds_.popFirstFrom(backends);
         // If populate fails, it clears the resp before return
         const auto ret1 = localSection_.populate(local_descs, backend, initiator_descs);
-        const auto ret2 = remote_section.populate(remote_descs, backend, target_descs);
-
-        if ((ret1 == NIXL_SUCCESS) && (ret2 == NIXL_SUCCESS)) {
+        if (ret1 != NIXL_SUCCESS) {
+            continue;
+        }
+        const auto ret2 =
+            remote_section.populate(remote_descs, backend, target_descs, &target_desc_refs);
+        if (ret2 == NIXL_SUCCESS) {
             NIXL_DEBUG << "Selected backend: " << backend->getType();
             return backend;
         }
     }
 
+    target_desc_refs.clear();
     return nullptr;
 }
 
@@ -2269,6 +2299,7 @@ nixlAgent::prepMemView(const nixl_remote_dlist_t &dlist,
         opt_args.customParam = extra_params->customParam;
     }
 
+    nixlDescRefVec desc_refs;
     const std::lock_guard lock_guard(data->lock);
     for (size_t i = 0; i < desc_count; ++i) {
         const auto &desc = dlist[i];
@@ -2285,7 +2316,7 @@ nixlAgent::prepMemView(const nixl_remote_dlist_t &dlist,
 
         if (engine) {
             // Engine has already been selected, add element to the remote metadata
-            const auto status = it->second->addElement(desc, engine, remote_meta_dlist);
+            const auto status = it->second->addElement(desc, engine, remote_meta_dlist, &desc_refs);
             if (status != NIXL_SUCCESS) {
                 return status;
             }
@@ -2298,7 +2329,8 @@ nixlAgent::prepMemView(const nixl_remote_dlist_t &dlist,
         auto backends = data->getBackends(extra_params, *it->second, mem_type);
         while (backends != 0) {
             nixlBackendEngine *backend = data->backendIds_.popFirstFrom(backends);
-            const auto status = it->second->addElement(desc, backend, remote_meta_dlist);
+            const auto status =
+                it->second->addElement(desc, backend, remote_meta_dlist, &desc_refs);
             if (status == NIXL_SUCCESS) {
                 NIXL_DEBUG << "Selected backend: " << backend->getType();
                 engine = backend;
@@ -2320,7 +2352,7 @@ nixlAgent::prepMemView(const nixl_remote_dlist_t &dlist,
 
     const auto status = engine->prepMemView(remote_meta_dlist, mvh, &opt_args);
     if (status == NIXL_SUCCESS) {
-        data->mvhToEngine.emplace(mvh, *engine);
+        data->mvhToEngine.emplace(mvh, nixlMemViewEntry{*engine, std::move(desc_refs)});
     }
 
     return status;
@@ -2363,7 +2395,7 @@ nixlAgent::prepMemView(const nixl_local_dlist_t &dlist,
 
     const auto status = engine->prepMemView(meta_dlist, mvh, &opt_args);
     if (status == NIXL_SUCCESS) {
-        data->mvhToEngine.emplace(mvh, *engine);
+        data->mvhToEngine.emplace(mvh, nixlMemViewEntry{*engine, {}});
     }
 
     return status;
@@ -2381,6 +2413,6 @@ nixlAgent::releaseMemView(nixlMemViewH mvh) const {
         return;
     }
 
-    it->second.releaseMemView(mvh);
+    it->second.engine.releaseMemView(mvh);
     data->mvhToEngine.erase(it);
 }

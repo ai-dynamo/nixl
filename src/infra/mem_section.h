@@ -21,8 +21,10 @@
 #include <unordered_map>
 #include <map>
 #include <array>
+#include <atomic>
 #include <string>
 #include <set>
+#include <utility>
 #include <cassert>
 
 #include "absl/container/inlined_vector.h"
@@ -32,6 +34,99 @@
 
 using section_key_t = std::pair<nixl_mem_t, nixlBackendEngine*>;
 using backend_set_t = std::set<nixlBackendEngine*>;
+
+struct nixlRemoteDescRef {
+    std::atomic<size_t> refs{1};
+
+    void
+    acquire() noexcept {
+        refs.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void
+    release() noexcept {
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            delete this;
+        }
+    }
+
+    // Checked under exclusive data->lock: true iff only nixlSectionDesc owns a ref.
+    [[nodiscard]] bool
+    isIdle() const noexcept {
+        return refs.load(std::memory_order_acquire) == 1;
+    }
+};
+
+class nixlDescRefPtr {
+public:
+    nixlDescRefPtr() noexcept = default;
+
+    [[nodiscard]] static nixlDescRefPtr
+    make() {
+        return nixlDescRefPtr(new nixlRemoteDescRef());
+    }
+
+    nixlDescRefPtr(const nixlDescRefPtr &other) noexcept : ptr_(other.ptr_) {
+        if (ptr_ != nullptr) {
+            ptr_->acquire();
+        }
+    }
+
+    nixlDescRefPtr(nixlDescRefPtr &&other) noexcept : ptr_(std::exchange(other.ptr_, nullptr)) {}
+
+    nixlDescRefPtr &
+    operator=(const nixlDescRefPtr &other) noexcept {
+        if (this != &other) {
+            if (other.ptr_ != nullptr) {
+                other.ptr_->acquire();
+            }
+            if (ptr_ != nullptr) {
+                ptr_->release();
+            }
+            ptr_ = other.ptr_;
+        }
+        return *this;
+    }
+
+    nixlDescRefPtr &
+    operator=(nixlDescRefPtr &&other) noexcept {
+        if (this != &other) {
+            if (ptr_ != nullptr) {
+                ptr_->release();
+            }
+            ptr_ = std::exchange(other.ptr_, nullptr);
+        }
+        return *this;
+    }
+
+    ~nixlDescRefPtr() {
+        if (ptr_ != nullptr) {
+            ptr_->release();
+        }
+    }
+
+    [[nodiscard]] explicit
+    operator bool() const noexcept {
+        return ptr_ != nullptr;
+    }
+
+    [[nodiscard]] const nixlRemoteDescRef *
+    get() const noexcept {
+        return ptr_;
+    }
+
+    [[nodiscard]] bool
+    isIdle() const noexcept {
+        return ptr_ == nullptr || ptr_->isIdle();
+    }
+
+private:
+    explicit nixlDescRefPtr(nixlRemoteDescRef *ptr) noexcept : ptr_(ptr) {}
+
+    nixlRemoteDescRef *ptr_ = nullptr;
+};
+
+using nixlDescRefVec = absl::InlinedVector<nixlDescRefPtr, 4>;
 
 struct nixlEngineDeleter {
     void
@@ -48,10 +143,27 @@ using backend_map_t = std::unordered_map<nixl_backend_t, backend_ptr_t>;
  * It is derived from nixlMetaDesc and contains the meta blob for the section.
  */
 class nixlSectionDesc : public nixlMetaDesc {
+    nixlDescRefPtr ref_;
+
 public:
     nixl_blob_t metaBlob;
 
     using nixlMetaDesc::nixlMetaDesc;
+
+    void
+    initRemoteRef() {
+        ref_ = nixlDescRefPtr::make();
+    }
+
+    [[nodiscard]] const nixlDescRefPtr &
+    ref() const noexcept {
+        return ref_;
+    }
+
+    [[nodiscard]] bool
+    isIdle() const noexcept {
+        return ref_.isIdle();
+    }
 
     nixl_blob_t serialize() const {
         // Serialize only the meta blob. metadataP is private so we don't include it.
@@ -116,6 +228,24 @@ public:
     [[nodiscard]] std::pair<size_t, slot>
     findSlot(const nixlBasicDesc &query) const noexcept;
 
+    // Returns [first, last) of existing descriptors overlapping (or equal to) query;
+    // when first == last, first is the sorted insertion index for query.
+    [[nodiscard]] std::pair<size_t, size_t>
+    findOverlappingRange(const nixlBasicDesc &query) const noexcept;
+
+    [[nodiscard]] static nixlBasicDesc
+    normalizeForMem(nixl_mem_t mem, const nixlBasicDesc &query) noexcept {
+        if (!usesUnboundedLen(mem) || query.len != 0) {
+            return query;
+        }
+        return nixlBasicDesc(query.addr, SIZE_MAX, query.devId);
+    }
+
+    [[nodiscard]] nixlBasicDesc
+    normalizeDescQuery(const nixlBasicDesc &query) const noexcept {
+        return normalizeQuery(query);
+    }
+
     // Insert at the free position returned by findSlot for this descriptor.
     void
     addDescAt(size_t index, nixlSectionDesc &&desc);
@@ -128,6 +258,13 @@ public:
     void
     eraseDescAt(size_t index) {
         descs.erase(descs.begin() + index);
+    }
+
+    void
+    eraseRange(size_t first, size_t last) {
+        if (first < last) {
+            descs.erase(descs.begin() + first, descs.begin() + last);
+        }
     }
 
     void
@@ -145,9 +282,14 @@ private:
     void
     addSortedDescs(std::vector<nixlSectionDesc> batch);
 
+    static bool
+    usesUnboundedLen(nixl_mem_t mem) noexcept {
+        return mem == BLK_SEG || mem == OBJ_SEG || mem == FILE_SEG;
+    }
+
     bool
     usesUnboundedLen() const noexcept {
-        return type == BLK_SEG || type == OBJ_SEG || type == FILE_SEG;
+        return usesUnboundedLen(type);
     }
 
     void
@@ -199,24 +341,29 @@ class nixlMemSection {
         const backend_set_t *
         queryBackends(nixl_mem_t mem) const noexcept;
 
-        nixl_status_t populate (const nixl_xfer_dlist_t &query,
-                                nixlBackendEngine* backend,
-                                nixl_meta_dlist_t &resp) const;
+        nixl_status_t
+        populate(const nixl_xfer_dlist_t &query,
+                 nixlBackendEngine *backend,
+                 nixl_meta_dlist_t &resp,
+                 nixlDescRefVec *refs = nullptr) const;
 
         nixl_status_t
         populate(const nixl_xfer_dlist_t &query,
                  nixlBackendEngine *backend,
-                 nixl_meta_stride_dlist_t &resp) const;
+                 nixl_meta_stride_dlist_t &resp,
+                 std::vector<nixlDescRefPtr> *stride_refs = nullptr) const;
 
         nixl_status_t
         populate(const nixl_stride_dlist_t &query,
                  nixlBackendEngine *backend,
-                 nixl_meta_stride_dlist_t &resp) const;
+                 nixl_meta_stride_dlist_t &resp,
+                 std::vector<nixlDescRefPtr> *stride_refs = nullptr) const;
 
         [[nodiscard]] nixl_status_t
         addElement(const nixlRemoteDesc &query,
                    nixlBackendEngine *backend,
-                   nixl_remote_meta_dlist_t &resp) const;
+                   nixl_remote_meta_dlist_t &resp,
+                   nixlDescRefVec *refs = nullptr) const;
 };
 
 
@@ -242,19 +389,25 @@ class nixlLocalSection : public nixlMemSection {
 
 
 class nixlRemoteSection : public nixlMemSection {
-    // A tail append needs only the original size. Interior insertions also record
-    // their position so rollback can remove them in reverse insertion order.
+    // Pure tail appends track only pureTailStart (zero heap allocations).
+    // Interior insertions or evictions switch pureTail to false and record exact
+    // inserted keys plus any evicted descriptors so rollback can restore the section.
     struct Change {
         section_map_t::iterator section;
-        size_t oldSize;
+        size_t pureTailStart;
         bool created;
-        std::vector<size_t> middle;
+        bool pureTail{true};
+        std::vector<nixlBasicDesc> insertedKeys;
+        std::vector<nixlBlobDesc> evicted;
     };
 
     using changes_t = absl::InlinedVector<Change, 1>;
 
     nixl_status_t
-    addDescList(const nixl_reg_dlist_t &descs, nixlBackendEngine *backend, changes_t &changes);
+    applySortedDescs(nixl_mem_t mem,
+                     nixlBackendEngine *backend,
+                     const std::vector<const nixlBlobDesc *> &sorted_descs,
+                     changes_t &changes);
 
     void
     undo(const changes_t &changes) noexcept;

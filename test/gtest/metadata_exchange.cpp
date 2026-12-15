@@ -580,8 +580,15 @@ TEST_F(MetadataExchangeTestFixture, RejectOverlappingRemoteDescriptor) {
 
     constexpr size_t half_size = 1 << 16;
     std::vector<uint8_t> buffer(3 * half_size, 0x5a);
+    std::vector<uint8_t> recv_buf(3 * half_size, 0);
     const auto prefix_addr = reinterpret_cast<uintptr_t>(buffer.data());
     const auto base_addr = prefix_addr + half_size;
+    const auto recv_addr = reinterpret_cast<uintptr_t>(recv_buf.data());
+
+    nixl_reg_dlist_t dst_reg(DRAM_SEG);
+    dst_reg.addDesc(nixlBlobDesc(recv_addr, recv_buf.size(), 0));
+    ASSERT_EQ(dst.agent->registerMem(dst_reg), NIXL_SUCCESS);
+    absl::Cleanup dereg_dst = [&] { EXPECT_EQ(dst.agent->deregisterMem(dst_reg), NIXL_SUCCESS); };
 
     nixl_opt_args_t partial_args;
     partial_args.includeConnInfo = true;
@@ -597,10 +604,22 @@ TEST_F(MetadataExchangeTestFixture, RejectOverlappingRemoteDescriptor) {
     ASSERT_EQ(dst.agent->loadRemoteMD(md_half, remote_name), NIXL_SUCCESS);
     ASSERT_EQ(remote_name, src.name);
 
+    // Keep an unreleased transfer handle referencing reg_half on dst.
+    nixl_xfer_dlist_t local_half(DRAM_SEG), remote_half(DRAM_SEG);
+    local_half.addDesc(nixlBasicDesc(recv_addr, half_size, 0));
+    remote_half.addDesc(nixlBasicDesc(base_addr, half_size, 0));
+    nixlXferReqH *active_req = nullptr;
+    ASSERT_EQ(dst.agent->createXferReq(NIXL_READ, local_half, remote_half, src.name, active_req),
+              NIXL_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(postReadAndWait(*dst.agent, *src.agent, active_req));
+    EXPECT_EQ(recv_buf[0], 0x5a);
+
     ASSERT_EQ(src.agent->deregisterMem(reg_half), NIXL_SUCCESS);
+    fillPayload(buffer.data(), buffer.size(), 1, 77);
 
     nixl_reg_dlist_t reg_full(DRAM_SEG);
-    // This lower-addressed descriptor will be unpacked before the overlap is detected.
+    // While active_req still pins reg_half, neither prefix_addr nor the wider base_addr
+    // replacement may be committed.
     reg_full.addDesc(nixlBlobDesc(prefix_addr, half_size, 0));
     reg_full.addDesc(nixlBlobDesc(base_addr, 2 * half_size, 0));
     ASSERT_EQ(src.agent->registerMem(reg_full), NIXL_SUCCESS);
@@ -609,7 +628,7 @@ TEST_F(MetadataExchangeTestFixture, RejectOverlappingRemoteDescriptor) {
     ASSERT_EQ(src.agent->getLocalPartialMD(reg_full, md_full, &partial_args), NIXL_SUCCESS);
 
     {
-        const LogIgnoreGuard lig1("remote descriptor overlaps existing descriptor");
+        const LogIgnoreGuard lig1("remote descriptor overlaps active descriptor");
         const LogIgnoreGuard lig2("loadRemoteMD: error loading remote metadata for agent 'agent_0' "
                                   "with status NIXL_ERR_NOT_ALLOWED");
 
@@ -623,15 +642,111 @@ TEST_F(MetadataExchangeTestFixture, RejectOverlappingRemoteDescriptor) {
     prefix.addDesc(nixlBasicDesc(prefix_addr, half_size, 0));
     ASSERT_EQ(dst.agent->checkRemoteMD(src.name, prefix), NIXL_ERR_NOT_FOUND);
 
-    // Replacing the original registration requires explicit invalidation.
-    ASSERT_EQ(dst.agent->invalidateRemoteMD(src.name), NIXL_SUCCESS);
+    // Once the handle referencing reg_half is released, loadRemoteMD replaces the idle
+    // descriptor in place without requiring invalidateRemoteMD.
+    ASSERT_EQ(dst.agent->releaseXferReq(active_req), NIXL_SUCCESS);
     ASSERT_EQ(dst.agent->loadRemoteMD(md_full, remote_name), NIXL_SUCCESS);
     ASSERT_EQ(remote_name, src.name);
-
     ASSERT_EQ(dst.agent->checkRemoteMD(src.name, reg_full.trim()), NIXL_SUCCESS);
+
+    nixl_xfer_dlist_t local_full(DRAM_SEG);
+    local_full.addDesc(nixlBasicDesc(recv_addr, half_size, 0));
+    local_full.addDesc(nixlBasicDesc(recv_addr + half_size, 2 * half_size, 0));
+    nixlXferReqH *full_req = nullptr;
+    ASSERT_EQ(dst.agent->createXferReq(NIXL_READ, local_full, reg_full.trim(), src.name, full_req),
+              NIXL_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(postReadAndWait(*dst.agent, *src.agent, full_req));
+    EXPECT_TRUE(checkPayload(recv_buf.data(), recv_buf.size(), 1, 77));
+    ASSERT_EQ(dst.agent->releaseXferReq(full_req), NIXL_SUCCESS);
 
     ASSERT_EQ(dst.agent->invalidateRemoteMD(src.name), NIXL_SUCCESS);
     ASSERT_EQ(src.agent->deregisterMem(reg_full), NIXL_SUCCESS);
+}
+
+TEST_F(MetadataExchangeTestFixture, RepeatedSameAddressReregistrationKeepsSiblingHandleRepostable) {
+    initAgentsDefault();
+
+    auto &src = agents_[0];
+    auto &dst = agents_[1];
+
+    constexpr size_t buf_size = 1 << 16;
+    std::vector<uint8_t> src_a(buf_size, 0), src_b(buf_size, 0);
+    std::vector<uint8_t> dst_a(buf_size, 0), dst_b(buf_size, 0);
+    const auto addr_src_a = reinterpret_cast<uintptr_t>(src_a.data());
+    const auto addr_src_b = reinterpret_cast<uintptr_t>(src_b.data());
+    const auto addr_dst_a = reinterpret_cast<uintptr_t>(dst_a.data());
+    const auto addr_dst_b = reinterpret_cast<uintptr_t>(dst_b.data());
+
+    nixl_reg_dlist_t dst_reg(DRAM_SEG);
+    dst_reg.addDesc(nixlBlobDesc(addr_dst_a, buf_size, 0));
+    dst_reg.addDesc(nixlBlobDesc(addr_dst_b, buf_size, 0));
+    ASSERT_EQ(dst.agent->registerMem(dst_reg), NIXL_SUCCESS);
+    absl::Cleanup dereg_dst = [&] { EXPECT_EQ(dst.agent->deregisterMem(dst_reg), NIXL_SUCCESS); };
+
+    nixl_reg_dlist_t reg_a(DRAM_SEG), reg_b(DRAM_SEG);
+    reg_a.addDesc(nixlBlobDesc(addr_src_a, buf_size, 0));
+    reg_b.addDesc(nixlBlobDesc(addr_src_b, buf_size, 0));
+    ASSERT_EQ(src.agent->registerMem(reg_a), NIXL_SUCCESS);
+    ASSERT_EQ(src.agent->registerMem(reg_b), NIXL_SUCCESS);
+
+    nixl_opt_args_t conn_opts;
+    conn_opts.includeConnInfo = true;
+    nixl_blob_t md_init;
+    std::string peer;
+    ASSERT_EQ(src.agent->getLocalMD(md_init), NIXL_SUCCESS);
+    ASSERT_EQ(dst.agent->loadRemoteMD(md_init, peer), NIXL_SUCCESS);
+
+    // Persistent repostable handle on sibling buffer B stays live across all updates to A.
+    nixl_xfer_dlist_t local_b(DRAM_SEG), remote_b(DRAM_SEG);
+    local_b.addDesc(nixlBasicDesc(addr_dst_b, buf_size, 0));
+    remote_b.addDesc(nixlBasicDesc(addr_src_b, buf_size, 0));
+    nixlXferReqH *req_b = nullptr;
+    ASSERT_EQ(dst.agent->createXferReq(NIXL_READ, local_b, remote_b, src.name, req_b),
+              NIXL_SUCCESS);
+
+    nixl_reg_dlist_t active_reg_a = reg_a;
+    for (int round = 1; round <= 8; ++round) {
+        ASSERT_EQ(src.agent->deregisterMem(active_reg_a), NIXL_SUCCESS);
+        fillPayload(src_a.data(), buf_size, round, 31 + round);
+        fillPayload(src_b.data(), buf_size, round, 91 + round);
+
+        // Alternate between 1 full-buffer registration and 2 split half-buffer registrations
+        // at the exact same virtual address range!
+        active_reg_a.clear();
+        if (round % 2 == 1) {
+            active_reg_a.addDesc(nixlBlobDesc(addr_src_a, buf_size / 2, 0));
+            active_reg_a.addDesc(nixlBlobDesc(addr_src_a + buf_size / 2, buf_size / 2, 0));
+        } else {
+            active_reg_a.addDesc(nixlBlobDesc(addr_src_a, buf_size, 0));
+        }
+        ASSERT_EQ(src.agent->registerMem(active_reg_a), NIXL_SUCCESS);
+
+        nixl_blob_t md_a;
+        ASSERT_EQ(src.agent->getLocalPartialMD(active_reg_a, md_a, &conn_opts), NIXL_SUCCESS);
+        ASSERT_EQ(dst.agent->loadRemoteMD(md_a, peer), NIXL_SUCCESS);
+
+        nixl_xfer_dlist_t local_a(DRAM_SEG), remote_a(DRAM_SEG);
+        local_a.addDesc(nixlBasicDesc(addr_dst_a, buf_size / 2, 0));
+        local_a.addDesc(nixlBasicDesc(addr_dst_a + buf_size / 2, buf_size / 2, 0));
+        remote_a.addDesc(nixlBasicDesc(addr_src_a, buf_size / 2, 0));
+        remote_a.addDesc(nixlBasicDesc(addr_src_a + buf_size / 2, buf_size / 2, 0));
+
+        nixlXferReqH *req_a = nullptr;
+        ASSERT_EQ(dst.agent->createXferReq(NIXL_READ, local_a, remote_a, src.name, req_a),
+                  NIXL_SUCCESS);
+        ASSERT_NO_FATAL_FAILURE(postReadAndWait(*dst.agent, *src.agent, req_a));
+        EXPECT_TRUE(checkPayload(dst_a.data(), buf_size, round, 31 + round));
+        ASSERT_EQ(dst.agent->releaseXferReq(req_a), NIXL_SUCCESS);
+
+        // Sibling persistent request req_b must remain repostable without re-creation!
+        ASSERT_NO_FATAL_FAILURE(postReadAndWait(*dst.agent, *src.agent, req_b));
+        EXPECT_TRUE(checkPayload(dst_b.data(), buf_size, round, 91 + round));
+    }
+
+    ASSERT_EQ(dst.agent->releaseXferReq(req_b), NIXL_SUCCESS);
+    ASSERT_EQ(dst.agent->invalidateRemoteMD(src.name), NIXL_SUCCESS);
+    ASSERT_EQ(src.agent->deregisterMem(active_reg_a), NIXL_SUCCESS);
+    ASSERT_EQ(src.agent->deregisterMem(reg_b), NIXL_SUCCESS);
 }
 
 TEST_F(MetadataExchangeTestFixture, SocketSendLocalAndInvalidateLocal) {

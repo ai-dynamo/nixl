@@ -32,6 +32,11 @@
 
 using backend_list_t = std::vector<nixlBackendEngine*>;
 
+struct nixlMemViewEntry {
+    nixlBackendEngine &engine;
+    nixlDescRefVec descRefs;
+};
+
 // Implements nixlMetadataContext, which is the whole surface a metadata backend
 // sees of the agent: serialization, cache load and invalidation, nothing else.
 // Preserve the grandfathered 8-space class layout below.
@@ -57,7 +62,7 @@ class nixlAgentData final : public nixlMetadataContext {
         std::array<backend_list_t, FILE_SEG+1> memToBackend;
 
         // Bookkeeping from memory view handles to backend engines
-        std::unordered_map<nixlMemViewH, nixlBackendEngine &> mvhToEngine;
+        std::unordered_map<nixlMemViewH, nixlMemViewEntry> mvhToEngine;
 
         std::unordered_map<std::string, std::unordered_map<nixl_backend_t, nixl_blob_t>>
             remoteBackends_;
@@ -114,7 +119,8 @@ class nixlAgentData final : public nixlMetadataContext {
                                       const nixl_xfer_dlist_t &remote_descs,
                                       const nixlRemoteSection &remote_section,
                                       nixl_meta_dlist_t &initiator_descs,
-                                      nixl_meta_dlist_t &target_descs) const;
+                                      nixl_meta_dlist_t &target_descs,
+                                      nixlDescRefVec &target_desc_refs) const;
         void
         warnAboutEfaHardwareMismatch();
         void
