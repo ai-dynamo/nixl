@@ -53,8 +53,9 @@ Requirements:
 - Files opened with `O_DIRECT`: the `direct` flag in path-mode, or an fd opened with it in
   fd-mode. Offsets and lengths have to be aligned as `O_DIRECT` asks for.
 - A file whose storage supports I/O to a dma-buf. In Linux 7.4 that is an NVMe block device
-  that is neither a multipath nor a stacked device. Creating the transfer request fails
-  with `NIXL_ERR_NOT_SUPPORTED` for anything else.
+  that is neither a multipath nor a stacked device. For anything else, creating the
+  transfer request fails: with `NIXL_ERR_NOT_SUPPORTED` when the kernel refuses the file
+  with `EOPNOTSUPP`, and with `NIXL_ERR_BACKEND` for any other error from the kernel.
 
 The kernel maps a dma-buf for one file at a time, so the backend maps each pair of a
 registered memory region and a registered file when a transfer request first uses it, in
