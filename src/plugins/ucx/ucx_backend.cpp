@@ -71,6 +71,16 @@ errHandlingModeFromParams(const nixl_b_params_t *custom_params) {
         custom_params, std::string(nixl_ucx_err_handling_param_name));
     return opt ? ucx_err_mode(ucx_err_mode_from_string(*opt)) : ucx_err_mode();
 }
+
+[[nodiscard]] nixl_backend_capability_t
+stridedCapabilities([[maybe_unused]] const nixlBackendInitParams &init_params) {
+#ifdef HAVE_UCX_SGL_API
+    if (sglEnabledFromConfig(errHandlingModeFromParams(init_params.customParams))) {
+        return nixl_backend_capability_t::STRIDED_LOCAL_WRITE;
+    }
+#endif
+    return nixl_backend_capability_t::NONE;
+}
 } // namespace
 
 /****************************************
@@ -108,7 +118,8 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params, size_t nu
     : nixlBackendEngine(&init_params,
                         nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::LOCAL |
                             nixl_backend_capability_t::NOTIF |
-                            nixl_backend_capability_t::TRACE_CONTEXT),
+                            nixl_backend_capability_t::TRACE_CONTEXT |
+                            stridedCapabilities(init_params)),
       errHandlingMode_(errHandlingModeFromParams(init_params.customParams)),
       sharedWorkerIndex_(1),
       sglEnabled_(sglEnabledFromConfig(errHandlingMode_)),
@@ -482,8 +493,17 @@ nixl_status_t nixlUcxEngine::estimateXferCost (const nixl_xfer_op_t &operation,
         return NIXL_SUCCESS;
     }
 
+    const auto strides = local.strides();
+    auto next_stride = strides.begin();
     for (int i = 0; i < local.descCount(); i++) {
-        const size_t lsize = local[i].len;
+        size_t lsize = local[i].len;
+        if (next_stride != strides.end() && next_stride->descIdx == static_cast<size_t>(i)) {
+            if (__builtin_mul_overflow(lsize, next_stride->count, &lsize)) {
+                NIXL_ERROR << "Strided descriptor " << i << " length overflows";
+                return NIXL_ERR_INVALID_PARAM;
+            }
+            ++next_stride;
+        }
         const size_t rsize = remote[i].len;
 
         const auto lmd = static_cast<nixlUcxPrivateMetadata *>(local[i].metadataP);
