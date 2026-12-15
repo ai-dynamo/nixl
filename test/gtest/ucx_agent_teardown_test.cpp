@@ -18,6 +18,7 @@
 
 #include "common.h"
 #include "nixl.h"
+#include "ucx_utils.h"
 
 #include <gtest/gtest.h>
 #include <ucp/api/ucp.h>
@@ -29,6 +30,7 @@
 #include <dlfcn.h>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <unistd.h>
@@ -52,6 +54,7 @@ struct ObservedRegion {
 
 std::array<ObservedRegion, 2> regions;
 std::atomic<size_t> destroyed_workers{0};
+std::atomic<size_t> cleaned_contexts{0};
 std::atomic<ucp_ep_h> last_read_ep{nullptr};
 std::atomic<bool> multiple_read_eps{false};
 std::atomic<bool> posted_sgl{false};
@@ -100,6 +103,17 @@ ucp_get_nbx(ucp_ep_h ep,
 }
 
 extern "C" void
+ucp_cleanup(ucp_context_h context) {
+    static const auto real_cleanup =
+        reinterpret_cast<decltype(&ucp_cleanup)>(dlsym(RTLD_NEXT, "ucp_cleanup"));
+    if (real_cleanup == nullptr) {
+        std::abort();
+    }
+    ++cleaned_contexts;
+    real_cleanup(context);
+}
+
+extern "C" void
 ucp_worker_destroy(ucp_worker_h worker) {
     static const auto real_destroy =
         reinterpret_cast<decltype(&ucp_worker_destroy)>(dlsym(RTLD_NEXT, "ucp_worker_destroy"));
@@ -126,6 +140,7 @@ ucp_mem_unmap(ucp_context_h context, ucp_mem_h memh) {
         for (auto &region : regions) {
             if (attr.address == region.address.load()) {
                 EXPECT_EQ(status, UCS_OK);
+                EXPECT_EQ(cleaned_contexts.load(), 0);
                 region.workers_at_unmap = workers;
                 ++region.unmaps;
             }
@@ -152,6 +167,7 @@ configureTcp(gtest::ScopedEnv &env) {
 void
 addRegions(std::vector<char> &buffer, nixl_reg_dlist_t &regs) {
     destroyed_workers = 0;
+    cleaned_contexts = 0;
     const auto size = buffer.size() / regions.size();
     for (size_t i = 0; i < regions.size(); ++i) {
         auto *base = buffer.data() + i * size;
@@ -167,6 +183,47 @@ checkUnmaps(size_t expected_workers) {
         EXPECT_EQ(region.workers_at_unmap.load(), expected_workers) << region.address.load();
         region.address = nullptr;
     }
+}
+
+TEST(UcxRegistration, ContextOwnsRemainingMappingsWithoutAnEngine) {
+    gtest::ScopedEnv env;
+    configureTcp(env);
+    std::vector<char> buffer(8192);
+    nixl_reg_dlist_t regs(DRAM_SEG);
+    addRegions(buffer, regs);
+    {
+        nixlUcxContext context({}, false, 1, nixl_thread_sync_t::NIXL_THREAD_SYNC_NONE, 0);
+        const auto first = context.memReg(buffer.data(), regs[0].len, DRAM_SEG);
+        auto *other = buffer.data() + regs[0].len;
+        const auto second = context.memReg(other, regs[1].len, DRAM_SEG);
+        context.memDereg(first);
+        EXPECT_EQ(second->getBase(), other);
+        EXPECT_EQ(regions[0].unmaps.load(), 1);
+        EXPECT_EQ(regions[1].unmaps.load(), 0);
+    }
+    EXPECT_EQ(cleaned_contexts.load(), 1);
+    checkUnmaps(0);
+}
+
+TEST(UcxRegistration, RejectedHostMemoryUnmapsBeforeContextCleanup) {
+    gtest::ScopedEnv env;
+    configureTcp(env);
+    std::vector<char> buffer(8192);
+    nixl_reg_dlist_t regs(VRAM_SEG);
+    addRegions(buffer, regs);
+    nixlUcxContext context({},
+                           false,
+                           1,
+                           nixl_thread_sync_t::NIXL_THREAD_SYNC_NONE,
+                           0,
+                           "",
+                           "",
+                           nixl_ucx_vram_memtype_hint_t::NONE);
+    for (const auto &reg : regs) {
+        EXPECT_THROW((void)context.memReg(reinterpret_cast<void *>(reg.addr), reg.len, VRAM_SEG),
+                     std::runtime_error);
+    }
+    checkUnmaps(0);
 }
 
 TEST(UcxRegistration, FailedRkeyPackRollsBackBothRegions) {
@@ -185,7 +242,7 @@ TEST(UcxRegistration, FailedRkeyPackRollsBackBothRegions) {
     {
         const gtest::LogIgnoreGuard pack_error("failed to ucp_rkey_pack");
         const gtest::LogIgnoreGuard registration_error("registration failed for the specified");
-        // The first mapping is already in the batch. The second is still owned by UCX.
+        // The second mapping must unwind before it can enter the batch rollback list.
         packs_until_failure = 2;
         EXPECT_EQ(agent.registerMem(regs), NIXL_ERR_BACKEND);
         EXPECT_EQ(packs_until_failure, 0);
@@ -285,6 +342,7 @@ protected:
             initiator.reset();
         }
         EXPECT_EQ(destroyed_workers.load(), threads + 1);
+        EXPECT_EQ(cleaned_contexts.load(), 1);
         checkUnmaps(pending ? threads + 1 : 0);
         // An unreleased request is invalid after its Agent dies. The child process
         // exits below without touching that handle or progressing its former peer.

@@ -372,10 +372,10 @@ nixl_status_t
 nixlUcxEp::read(uint64_t raddr,
                 const nixl::ucx::rkey &rkey,
                 void *laddr,
-                nixlUcxMem &mem,
+                const nixlUcxMem &mem,
                 size_t size,
                 nixlUcxReq &req) {
-    return post<NIXL_READ>(laddr, size, raddr, rkey.get(), makeContigParam(mem.memh), req);
+    return post<NIXL_READ>(laddr, size, raddr, rkey.get(), makeContigParam(mem.getMemh()), req);
 }
 
 nixl_status_t
@@ -385,7 +385,7 @@ nixlUcxEp::write(void *laddr,
                  const nixl::ucx::rkey &rkey,
                  size_t size,
                  nixlUcxReq &req) {
-    return post<NIXL_WRITE>(laddr, size, raddr, rkey.get(), makeContigParam(mem.memh), req);
+    return post<NIXL_WRITE>(laddr, size, raddr, rkey.get(), makeContigParam(mem.getMemh()), req);
 }
 
 nixl_status_t
@@ -828,78 +828,75 @@ nixlUcxWorker::connect(void *addr) {
  * Memory management
  * =========================================== */
 
-
-int
-nixlUcxContext::memReg(void *addr, size_t size, nixlUcxMem &mem, nixl_mem_t nixl_mem_type) {
-    mem.base = addr;
-    mem.size = size;
-
+nixlUcxMem::nixlUcxMem(const nixlUcxContext &context, void *addr, size_t size, nixl_mem_t mem_type)
+    : base_(addr),
+      size_(size),
+      memh_(nullptr, Unmap{context.ctx.get()}) {
     ucp_mem_map_params_t mem_params = {
         .field_mask = UCP_MEM_MAP_PARAM_FIELD_FLAGS | UCP_MEM_MAP_PARAM_FIELD_LENGTH |
             UCP_MEM_MAP_PARAM_FIELD_ADDRESS,
-        .address = mem.base,
-        .length = mem.size,
+        .address = addr,
+        .length = size,
     };
 
-    if (nixl_mem_type == nixl_mem_t::VRAM_SEG && vramMemTypeHint_ != UCS_MEMORY_TYPE_UNKNOWN) {
+    if (mem_type == VRAM_SEG && context.vramMemTypeHint_ != UCS_MEMORY_TYPE_UNKNOWN) {
         mem_params.field_mask |= UCP_MEM_MAP_PARAM_FIELD_MEMORY_TYPE;
-        mem_params.memory_type = vramMemTypeHint_;
+        mem_params.memory_type = context.vramMemTypeHint_;
         NIXL_DEBUG << "memReg: hinting " << ucx_memory_type_to_string(mem_params.memory_type)
                    << " for VRAM_SEG";
     }
 
-    ucs_status_t status = ucp_mem_map(ctx.get(), &mem_params, &mem.memh);
+    ucp_mem_h memh;
+    ucs_status_t status = ucp_mem_map(context.ctx.get(), &mem_params, &memh);
     if (status != UCS_OK) {
-        NIXL_ERROR << *this << ": failed to ucp_mem_map: " << ucs_status_string(status);
-        return -1;
+        throw std::runtime_error(std::string("failed to ucp_mem_map: ") +
+                                 ucs_status_string(status));
     }
+    // Own the mapping before validation or key packing can fail.
+    memh_.reset(memh);
 
-    if (nixl_mem_type == nixl_mem_t::VRAM_SEG) {
+    if (mem_type == VRAM_SEG) {
         ucp_mem_attr_t attr;
         attr.field_mask = UCP_MEM_ATTR_FIELD_MEM_TYPE;
-        status = ucp_mem_query(mem.memh, &attr);
+        status = ucp_mem_query(memh, &attr);
         if (status != UCS_OK) {
-            NIXL_ERROR << *this << ": failed to ucp_mem_query: " << ucs_status_string(status);
-            ucp_mem_unmap(ctx.get(), mem.memh);
-            return -1;
+            throw std::runtime_error(std::string("failed to ucp_mem_query: ") +
+                                     ucs_status_string(status));
         }
 
         if (attr.mem_type == UCS_MEMORY_TYPE_HOST) {
-            NIXL_ERROR << *this
-                       << ": VRAM memory is detected as host by UCX. "
-                          "UCX memory type detection/configuration is likely mismatched. "
-                          "VRAM registration cannot proceed.";
-            ucp_mem_unmap(ctx.get(), mem.memh);
-            return -1;
+            throw std::runtime_error(
+                "VRAM memory is detected as host by UCX. "
+                "UCX memory type detection/configuration is likely mismatched. "
+                "VRAM registration cannot proceed.");
         }
     }
 
-    NIXL_DEBUG << *this << ": registered " << mem.size << " bytes at " << mem.base << ", memh "
-               << mem.memh;
-    return 0;
+    void *rkey_buf;
+    size_t rkey_size;
+    status = ucp_rkey_pack(context.ctx.get(), memh, &rkey_buf, &rkey_size);
+    if (status != UCS_OK) {
+        throw std::runtime_error(std::string("failed to ucp_rkey_pack: ") +
+                                 ucs_status_string(status));
+    }
+    const std::unique_ptr<void, decltype(&ucp_rkey_buffer_release)> key(rkey_buf,
+                                                                        &ucp_rkey_buffer_release);
+    packedRkey_ = nixlSerDes::_bytesToString(key.get(), rkey_size);
+    if (packedRkey_.empty()) {
+        throw std::runtime_error("ucp_rkey_pack returned an empty key");
+    }
+    NIXL_DEBUG << context << ": registered " << size << " bytes at " << addr << ", memh " << memh
+               << ", packed rkey of " << rkey_size << " bytes";
 }
 
-std::string
-nixlUcxContext::packRkey(nixlUcxMem &mem) {
-    void *rkey_buf;
-    std::size_t size;
-
-    const ucs_status_t status = ucp_rkey_pack(ctx.get(), mem.memh, &rkey_buf, &size);
-    if (status != UCS_OK) {
-        NIXL_ERROR << *this << ": failed to ucp_rkey_pack: " << ucs_status_string(status);
-        return {};
-    }
-    const std::string result = nixlSerDes::_bytesToString(rkey_buf, size);
-    ucp_rkey_buffer_release(rkey_buf);
-    NIXL_DEBUG << *this << ": packed rkey of " << size << " bytes for memh " << mem.memh;
-    return result;
+nixlUcxContext::mem_handle_t
+nixlUcxContext::memReg(void *addr, size_t size, nixl_mem_t mem_type) {
+    return registrations_.emplace(registrations_.end(), *this, addr, size, mem_type);
 }
 
 void
-nixlUcxContext::memDereg(nixlUcxMem &mem) {
-    NIXL_DEBUG << *this << ": deregistering " << mem.size << " bytes at " << mem.base << ", memh "
-               << mem.memh;
-    ucp_mem_unmap(ctx.get(), mem.memh);
+nixlUcxContext::memDereg(mem_handle_t mem) {
+    registrations_.erase(mem);
 }
 
 void

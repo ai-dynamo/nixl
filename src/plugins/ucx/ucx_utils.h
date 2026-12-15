@@ -18,7 +18,9 @@
 #define NIXL_SRC_UTILS_UCX_UCX_UTILS_H
 
 #include <atomic>
+#include <list>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <type_traits>
 
@@ -56,6 +58,7 @@ namespace nixl::ucx {
 using amSendStatus = std::atomic<nixl_status_t>;
 } // namespace nixl::ucx
 
+class nixlUcxContext;
 class nixlUcxMem;
 
 class nixlUcxEp {
@@ -113,7 +116,7 @@ public:
     read(uint64_t raddr,
          const nixl::ucx::rkey &rkey,
          void *laddr,
-         nixlUcxMem &mem,
+         const nixlUcxMem &mem,
          size_t size,
          nixlUcxReq &req);
     [[nodiscard]] nixl_status_t
@@ -157,35 +160,53 @@ public:
 
 class nixlUcxMem {
 private:
-    void *base;
-    size_t size;
-    ucp_mem_h memh;
+    struct Unmap {
+        ucp_context_h context;
+
+        void
+        operator()(ucp_mem_h memh) const noexcept {
+            ucp_mem_unmap(context, memh);
+        }
+    };
+
+    void *const base_;
+    const size_t size_;
+    std::unique_ptr<ucp_mem, Unmap> memh_;
+    std::string packedRkey_;
 
 public:
+    nixlUcxMem(const nixlUcxContext &context, void *addr, size_t size, nixl_mem_t mem_type);
+    nixlUcxMem(const nixlUcxMem &) = delete;
+    nixlUcxMem &
+    operator=(const nixlUcxMem &) = delete;
+
     [[nodiscard]] ucp_mem_h
     getMemh() const noexcept {
-        return memh;
+        return memh_.get();
     }
 
     [[nodiscard]] void *
     getBase() const noexcept {
-        return base;
+        return base_;
     }
 
     [[nodiscard]] size_t
     getSize() const noexcept {
-        return size;
+        return size_;
     }
 
-    friend class nixlUcxWorker;
-    friend class nixlUcxContext;
-    friend class nixlUcxEp;
+    [[nodiscard]] const std::string &
+    getPackedRkey() const noexcept {
+        return packedRkey_;
+    }
 };
 
 class nixlUcxContext {
 private:
     /* Local UCX stuff */
     std::unique_ptr<ucp_context, void (*)(ucp_context_h)> ctx{nullptr, &ucp_cleanup};
+    // Stable handles for backend metadata. Destroy all mappings before ucp_cleanup.
+    std::list<nixlUcxMem> registrations_;
     const nixl::ucx::mt_mode_t mtType_;
     const unsigned ucpVersion_;
     const std::string name_;
@@ -224,16 +245,17 @@ public:
     }
 
     /* Memory management */
-    int
-    memReg(void *addr, size_t size, nixlUcxMem &mem, nixl_mem_t nixl_mem_type);
-    [[nodiscard]] std::string
-    packRkey(nixlUcxMem &mem);
+    using mem_handle_t = std::list<nixlUcxMem>::const_iterator;
+
+    [[nodiscard]] mem_handle_t
+    memReg(void *addr, size_t size, nixl_mem_t mem_type);
     void
-    memDereg(nixlUcxMem &mem);
+    memDereg(mem_handle_t mem);
 
     void
     warnAboutHardwareSupportMismatch() const;
 
+    friend class nixlUcxMem;
     friend class nixlUcxWorker;
 };
 

@@ -184,17 +184,6 @@ tlsSharedWorkerMap() {
 
 nixlUcxEngine::~nixlUcxEngine() {
     tlsSharedWorkerMap().erase(this);
-    // Derived engines have stopped their progress threads. Close idle connections
-    // while their workers still exist, then purge outstanding UCX operations before
-    // unmapping local memory that their completion callbacks may still reference.
-    remoteConnMap.clear();
-    workers_.clear();
-    while (deferredMem_ != nullptr) {
-        auto *priv = deferredMem_;
-        deferredMem_ = priv->nextDeferred_;
-        uc->memDereg(priv->mem);
-        delete priv;
-    }
 }
 
 void
@@ -260,38 +249,27 @@ nixl_status_t nixlUcxEngine::loadRemoteConnInfo (const std::string &remote_agent
 /****************************************
  * Memory management
 *****************************************/
-nixl_status_t nixlUcxEngine::registerMem (const nixlBlobDesc &mem,
-                                          const nixl_mem_t &nixl_mem,
-                                          nixlBackendMD* &out)
-{
-    auto priv = std::make_unique<nixlUcxPrivateMetadata>();
-
-    // TODO: Add nixl_mem check?
-    const int ret = uc->memReg((void*) mem.addr, mem.len, priv->mem, nixl_mem);
-    if (ret) {
-        return NIXL_ERR_BACKEND;
-    }
-    priv->rkeyStr = uc->packRkey(priv->mem);
-
-    if (priv->rkeyStr.empty()) {
-        // This mapping has not reached the local section's rollback list yet.
-        uc->memDereg(priv->mem);
-        return NIXL_ERR_BACKEND;
-    }
-    out = priv.release();
-    return NIXL_SUCCESS;
-}
-
-nixl_status_t nixlUcxEngine::deregisterMem (nixlBackendMD* meta)
-{
-    nixlUcxPrivateMetadata *priv = (nixlUcxPrivateMetadata*) meta;
-    if (shuttingDown_) {
-        // Reuse metadata storage so exceptional teardown needs no allocations.
-        priv->nextDeferred_ = deferredMem_;
-        deferredMem_ = priv;
+nixl_status_t
+nixlUcxEngine::registerMem(const nixlBlobDesc &mem,
+                           const nixl_mem_t &nixl_mem,
+                           nixlBackendMD *&out) {
+    try {
+        out = new nixlUcxPrivateMetadata(*uc, mem, nixl_mem);
         return NIXL_SUCCESS;
     }
-    uc->memDereg(priv->mem);
+    catch (const std::exception &e) {
+        NIXL_ERROR << *uc << ": " << e.what();
+        return NIXL_ERR_BACKEND;
+    }
+}
+
+nixl_status_t
+nixlUcxEngine::deregisterMem(nixlBackendMD *meta) {
+    auto *priv = static_cast<nixlUcxPrivateMetadata *>(meta);
+    // During teardown, worker callbacks can still use the mapping after metadata cleanup.
+    if (!shuttingDown_) {
+        uc->memDereg(priv->registration_);
+    }
     delete priv;
     return NIXL_SUCCESS;
 }
@@ -357,7 +335,7 @@ nixlUcxEngine::loadLocalMD (nixlBackendMD* input,
                             nixlBackendMD* &output)
 {
     nixlUcxPrivateMetadata* input_md = (nixlUcxPrivateMetadata*) input;
-    return internalMDHelper(input_md->rkeyStr, localAgent, output);
+    return internalMDHelper(input_md->get(), localAgent, output);
 }
 
 // To be cleaned up
@@ -612,8 +590,8 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
 
         nixlUcxReq req;
         const nixl_status_t ret = operation == NIXL_READ ?
-            ep->read(raddr, rmd->getRkey(worker_id), laddr, lmd->mem, lsize, req) :
-            ep->write(laddr, lmd->mem, raddr, rmd->getRkey(worker_id), lsize, req);
+            ep->read(raddr, rmd->getRkey(worker_id), laddr, lmd->getMem(), lsize, req) :
+            ep->write(laddr, lmd->getMem(), raddr, rmd->getRkey(worker_id), lsize, req);
 
         if (ret == NIXL_IN_PROG) {
             if (pending_req != nullptr) [[likely]] {

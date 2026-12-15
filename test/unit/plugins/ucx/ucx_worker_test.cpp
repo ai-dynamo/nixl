@@ -64,7 +64,7 @@ main() {
 
     nixlUcxWorker w[2] = {nixlUcxWorker(c[0]), nixlUcxWorker(c[1])};
     std::unique_ptr<nixlUcxEp> ep[2];
-    nixlUcxMem mem[2];
+    nixlUcxContext::mem_handle_t mem[2];
     std::unique_ptr<nixl::ucx::rkey> rkey[2];
     nixlUcxReq req;
     uint8_t *buffer[2];
@@ -96,8 +96,8 @@ main() {
         auto result = w[!i].connect((void *)addr.data());
         assert(result);
         ep[!i] = std::move(result);
-        assert(0 == c[i].memReg(buffer[i], buf_size, mem[i], nixl_mem_type));
-        std::string rkey_tmp = c[i].packRkey(mem[i]);
+        mem[i] = c[i].memReg(buffer[i], buf_size, nixl_mem_type);
+        const auto &rkey_tmp = mem[i]->getPackedRkey();
         assert(!rkey_tmp.empty());
         rkey[!i] = std::make_unique<nixl::ucx::rkey>(*ep[!i], rkey_tmp.data());
     }
@@ -115,7 +115,7 @@ main() {
 #endif
 
     // Write request
-    ret = ep[0]->write(buffer[0], mem[0], (uint64_t)buffer[1], *rkey[0], buf_size / 2, req);
+    ret = ep[0]->write(buffer[0], *mem[0], (uint64_t)buffer[1], *rkey[0], buf_size / 2, req);
     completeRequest(w, std::string("WRITE"), false, ret, req);
 
     // Flush to ensure that all data is in-place
@@ -150,7 +150,7 @@ main() {
 #endif
 
     // Read request
-    ret = ep[0]->read((uint64_t)buffer[1], *rkey[0], buffer[0], mem[0], buf_size, req);
+    ret = ep[0]->read((uint64_t)buffer[1], *rkey[0], buffer[0], *mem[0], buf_size, req);
     completeRequest(w, std::string("READ"), false, ret, req);
 
     // Flush to ensure that all data is in-place

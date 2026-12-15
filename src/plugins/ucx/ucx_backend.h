@@ -69,26 +69,25 @@ class nixlUcxConnection : public nixlBackendConnMD {
 
 using ucx_connection_ptr_t = std::shared_ptr<nixlUcxConnection>;
 
-// A private metadata has to implement get, and has all the metadata
+// Metadata borrows a stable registration from the UCX context.
 class nixlUcxPrivateMetadata : public nixlBackendMD {
-    private:
-        nixlUcxMem mem;
-        nixl_blob_t rkeyStr;
-        nixlUcxPrivateMetadata *nextDeferred_ = nullptr;
+public:
+    nixlUcxPrivateMetadata(nixlUcxContext &context, const nixlBlobDesc &mem, nixl_mem_t type)
+        : nixlBackendMD(true),
+          registration_(context.memReg(reinterpret_cast<void *>(mem.addr), mem.len, type)) {}
 
-    public:
-        nixlUcxPrivateMetadata() : nixlBackendMD(true) {
-        }
+    [[nodiscard]] const std::string &
+    get() const noexcept {
+        return registration_->getPackedRkey();
+    }
 
-        [[nodiscard]] const std::string& get() const noexcept {
-            return rkeyStr;
-        }
+    [[nodiscard]] const nixlUcxMem &
+    getMem() const noexcept {
+        return *registration_;
+    }
 
-        [[nodiscard]] const nixlUcxMem &
-        getMem() const noexcept {
-            return mem;
-        }
-
+private:
+    const nixlUcxContext::mem_handle_t registration_;
     friend class nixlUcxEngine;
 };
 
@@ -318,7 +317,8 @@ private:
     [[nodiscard]] std::optional<size_t>
     getWorkerIdFromOptArgs(const nixl_opt_b_args_t &opt_args) const noexcept;
 
-    /* UCX data */
+    // Reverse destruction order closes connections, destroys workers, then
+    // releases the context's registrations and finally the UCP context itself.
     std::unique_ptr<nixlUcxContext> uc;
     std::vector<std::unique_ptr<nixlUcxWorker>> workers_;
     size_t numSharedWorkers_;
@@ -328,7 +328,6 @@ private:
     const bool sglEnabled_;
     nixlBackendTraceSink *const traceSink_;
     bool shuttingDown_ = false;
-    nixlUcxPrivateMetadata *deferredMem_ = nullptr;
 
     // Map of agent name to saved nixlUcxConnection info
     std::unordered_map<std::string, ucx_connection_ptr_t> remoteConnMap;

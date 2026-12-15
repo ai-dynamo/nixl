@@ -296,10 +296,11 @@ and **disconnect()** afterward; it can defer resource release until its destruct
 Backends without this capability keep their existing cleanup sequence.
 
 The agent deregisters remaining local memory and releases its remote-metadata references before destroying
-the backend engines. During this cleanup, UCX retains local registrations until its progress
-threads have stopped and its workers have been destroyed, since outstanding completion
-callbacks may still reference those registrations. Explicit deregistration during normal
-operation remains immediate.
+the backend engines. Each UCX context owns its local registrations. During shutdown,
+releasing local metadata leaves the mappings in the context so worker completion callbacks
+can still use them. After the progress threads stop and the workers are destroyed, the
+context destroys its registrations before calling `ucp_cleanup`. Explicit deregistration
+during normal operation removes the registration immediately.
 
 Applications should complete and release requests before destroying an agent. During
 exceptional teardown, keep their buffers alive through agent destruction and do not use
