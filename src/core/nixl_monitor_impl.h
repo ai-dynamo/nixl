@@ -25,13 +25,14 @@
 
 #include "nixl_monitor.h"
 #include "common/nixl_log.h"
+#include "common/scoped_fd.h"
 
 class nixlCompletionMonitor::impl final : public nixlXferCallback {
 public:
     explicit impl(const nixlAgent &agent)
         : agent_(agent),
           fd_(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {
-        if (fd_ < 0) {
+        if (!fd_.valid()) {
             throw std::runtime_error("Failed to create monitor eventfd");
         }
     }
@@ -45,7 +46,7 @@ public:
 
     [[nodiscard]] int
     fd() const noexcept {
-        return fd_;
+        return fd_.get();
     }
 
     [[nodiscard]] size_t
@@ -68,14 +69,14 @@ public:
 
     void
     completed(const nixlXferCompletion &) override {
-        if (eventfd_write(fd_, 1) < 0) {
+        if (eventfd_write(fd(), 1) < 0) {
             NIXL_PERROR << "Failed to write to monitor eventfd";
         }
     }
 
 private:
     const nixlAgent &agent_;
-    const int fd_;
+    const nixl::scopedFd fd_;
     std::vector<nixlXferReqH *> handles_;
 };
 

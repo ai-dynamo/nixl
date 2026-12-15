@@ -22,7 +22,6 @@
 #include <memory>
 #include <poll.h>
 #include <sys/eventfd.h>
-#include <unistd.h>
 
 #include "nixl.h"
 #include "transfer_request.h"
@@ -59,7 +58,6 @@ nixlCompletionMonitor::impl::~impl() {
     for (nixlXferReqH *req : handles_) {
         req->monitor_ = nullptr;
     }
-    close(fd_);
 }
 
 nixl_status_t
@@ -73,7 +71,7 @@ nixlCompletionMonitor::impl::wait(std::vector<nixlXferCompletion> &completions,
 
     completions.clear();
     do {
-        pollfd pfd = {fd_, POLLIN, 0};
+        pollfd pfd = {fd(), POLLIN, 0};
         const int ret = poll(&pfd, 1, static_cast<int>(remaining.count()));
         if (ret < 0) {
             if (errno == EINTR) {
@@ -87,7 +85,7 @@ nixlCompletionMonitor::impl::wait(std::vector<nixlXferCompletion> &completions,
             // Reset the eventfd before the scan: a completion signaled during the scan
             // keeps it readable, so the next poll returns at once
             eventfd_t value;
-            (void)eventfd_read(fd_, &value);
+            (void)eventfd_read(fd(), &value);
         }
 
         std::erase_if(handles_, [&](nixlXferReqH *req) {
