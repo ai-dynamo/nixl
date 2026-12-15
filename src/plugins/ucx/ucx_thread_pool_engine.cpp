@@ -180,15 +180,15 @@ nixlUcxChunkBackendReqH::complete(const nixl_status_t status) {
         nixlUcxBackendReqH::release();
         sharedState_->status.store(status);
     }
-    if (sharedState_->pendingReqs.fetch_sub(1) == 1) {
-        const std::lock_guard lock(sharedState_->callbackMutex);
-        if (sharedState_->callback != nullptr) {
-            sharedState_->callback->completed(sharedState_->status.load());
-        }
-    }
     NIXL_TRACE << *this << " completed with status: " << status << ", " << *sharedState_;
     setWorker(nullptr);
-    sharedState_.reset();
+    const auto state = std::move(sharedState_);
+    if (state->pendingReqs.fetch_sub(1, std::memory_order_release) == 1) {
+        const std::lock_guard lock(state->callbackMutex);
+        if (state->callback != nullptr) {
+            state->callback->completed(state->status.load());
+        }
+    }
 }
 
 nixl_status_t
@@ -281,7 +281,7 @@ public:
     status() override {
         getWorker()->progressLoop();
 
-        if (sharedState_->pendingReqs.load()) {
+        if (sharedState_->pendingReqs.load(std::memory_order_acquire)) {
             return NIXL_IN_PROG;
         }
 

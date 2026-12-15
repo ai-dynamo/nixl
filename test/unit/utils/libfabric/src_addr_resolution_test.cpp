@@ -313,7 +313,7 @@ testRemoteWriteCompletionAttribution(nixlLibfabricRailManager &mgr) {
         FakeCompletion fc{};
         fc.entry.flags = FI_REMOTE_WRITE | FI_REMOTE_CQ_DATA | FI_RMA;
         fc.entry.len = 4096;
-        fc.entry.data = NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id, 0);
+        fc.entry.data = NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id);
         fc.src_addr = src;
         return fc;
     };
@@ -377,7 +377,7 @@ testRecvCompletionAttribution(nixlLibfabricRailManager &mgr) {
         fc.entry.flags = FI_RECV | FI_MSG;
         fc.entry.len = payload.size();
         fc.entry.op_context = &req->ctx;
-        fc.entry.data = NIXL_MAKE_IMM_DATA(msg_type, /*xfer_id=*/5, 0);
+        fc.entry.data = NIXL_MAKE_IMM_DATA(msg_type, /*xfer_id=*/5);
         fc.src_addr = src;
         return fc;
     };
