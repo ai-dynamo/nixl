@@ -626,7 +626,13 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
         config.modifyAlways("NET_DEVICES", devs_str.c_str());
     }
 
-    config.modify("RNDV_THRESH", "inf");
+    /* Pre-1.22 UCX needs rndv disabled to create rma_bw lanes with error
+     * handling; newer UCX supports rndv with error handling instead. */
+    if (ucpVersion_ < UCP_VERSION(1, 22)) {
+        config.modify("RNDV_THRESH", "inf");
+    } else {
+        config.modify("RNDV_PIPELINE_ERROR_HANDLING", "y");
+    }
     config.modify("MAX_RMA_RAILS", (ucpVersion_ >= UCP_VERSION(1, 24)) ? "2,assigned:auto" : "2");
     config.modify("IB_PCI_RELAXED_ORDERING", "try");
     config.modify("CUDA_IPC_ENABLE_GET_ZCOPY", "on");
@@ -644,10 +650,6 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
     if (ucpVersion_ >= UCP_VERSION(1, 21)) {
         config.modify("RC_GDA_NUM_CHANNELS", std::to_string(num_device_channels));
         config.modify("MAX_HCA_PER_GPU", "auto");
-    }
-
-    if (ucpVersion_ >= UCP_VERSION(1, 22)) {
-        config.modify("RNDV_PIPELINE_ERROR_HANDLING", "y");
     }
 
     if (ucpVersion_ >= UCP_VERSION(1, 23)) {
