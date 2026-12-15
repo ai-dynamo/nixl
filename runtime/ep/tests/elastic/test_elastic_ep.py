@@ -1474,7 +1474,7 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--emulate-nvlink-domains",
         action="store_true",
-        help="testing only: emulate --max-scaleout-ranks NVLink domains on one node; "
+        help="emulate --max-scaleout-ranks NVLink domains on one node; "
         "rank r is in domain r // --max-scaleup-ranks, and domains talk over RDMA",
     )
     parser.add_argument(
