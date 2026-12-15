@@ -48,10 +48,15 @@ class _HideInstalledBackends:
         return None
 
 
+# What the detection reads from sys.modules. An earlier test that imported the
+# real torch leaves cuda-python behind, which would answer for the CUDA stack.
+_DETECTED_MODULES = ("torch", "cuda", "cupy", "hip", "rocm")
+
+
 def _drop_nixl_and_torch_modules():
     for name in list(sys.modules):
         top = name.split(".")[0]
-        if top.startswith("nixl") or top == "torch":
+        if top.startswith("nixl") or top in _DETECTED_MODULES:
             del sys.modules[name]
 
 
