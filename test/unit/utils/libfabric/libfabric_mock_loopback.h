@@ -32,6 +32,7 @@
  *  - fi_cq_readfrom / fi_cq_readerr return the queued entries; an error entry
  *    makes readfrom return -FI_EAVAIL until readerr consumes it, as libfabric
  *    does.
+ *  - mock_loopback_lose_write() loses a chosen write, or only its remote completion.
  *
  * Call mock_loopback_install() before creating any rail. Include this header
  * in exactly one translation unit per test executable.
@@ -91,6 +92,8 @@ struct State {
     long fail_write_index = -1;
     long writes_seen = 0;
     long writes_failed = 0;
+    long lose_write_index = -1;
+    bool lose_whole_write = false;
 
     // When set, fi_senddata returns -FI_EAGAIN for the next NOTIFICATION message until
     // hold_writes writes were posted (the progress thread may post them from its queue) and every
@@ -366,9 +369,14 @@ epWritemsg(struct fid_ep *ep, const struct fi_msg_rma *msg, uint64_t flags) {
     const bool remote_cq_data = flags & FI_REMOTE_CQ_DATA;
 
     bool fail = false;
+    bool lose = false;
     if (remote_cq_data) {
         fail = (s.writes_seen == s.fail_write_index);
+        lose = (s.writes_seen == s.lose_write_index);
         ++s.writes_seen;
+    }
+    if (lose && s.lose_whole_write) {
+        return 0;
     }
 
     CqEntry local;
@@ -388,7 +396,7 @@ epWritemsg(struct fid_ep *ep, const struct fi_msg_rma *msg, uint64_t flags) {
     }
 
     memcpy(reinterpret_cast<void *>(msg->rma_iov[0].addr), msg->msg_iov[0].iov_base, len);
-    if (remote_cq_data) {
+    if (remote_cq_data && !lose) {
         CqEntry remote;
         remote.entry.flags = FI_RMA | FI_REMOTE_WRITE | FI_REMOTE_CQ_DATA;
         remote.entry.len = len;
@@ -452,6 +460,18 @@ mock_loopback_arm(long fail_write_index, long hold_writes) {
     s.notifications_held = 0;
     s.hold_timed_out = false;
     s.holding = false;
+    s.lose_write_index = -1;
+    s.lose_whole_write = false;
+}
+
+// Make the k-th write with remote CQ data since mock_loopback_arm() (0-based) lose its remote
+// completion and, with whole_write, its local one too; -1 for none.
+[[maybe_unused]] static void
+mock_loopback_lose_write(long lose_write_index, bool whole_write) {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.lose_write_index = lose_write_index;
+    s.lose_whole_write = whole_write;
 }
 
 // True when every CQ is drained and was read empty since its last entry: the progress thread has
