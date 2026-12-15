@@ -82,6 +82,96 @@ put(const memViewElem &src,
 }
 
 /**
+ * @brief Post a single-region memory transfer from local to remote GPU.
+ *
+ * This function creates and posts a transfer request using memory view
+ * elements @a src and @a dst.
+ * The write carries @a notif, a 32-bit value that the receiver can read
+ * with @ref nixl::gpu::readNotif on the same channel.
+ *
+ * @tparam mode     Execution mode; DYNAMIC (default) reads it from the memory view at run
+ *                  time, a fixed mode must match the view.
+ *
+ * @param src         [in]  Source memory view element
+ * @param dst         [in]  Destination memory view element
+ * @param size        [in]  Size in bytes to transfer
+ * @param notif       [in]  32-bit notification value
+ * @param channel_id  [in]  Channel ID to use for the transfer
+ * @param flags       [in]  Transfer flags
+ * @param xfer_status [in,out] Optional status handle
+ *                            (use @ref nixl::gpu::getXferStatus)
+ *
+ * @return NIXL_IN_PROG     Transfer posted successfully.
+ * @return NIXL_ERR_BACKEND An error occurred in the backend.
+ * @return NIXL_ERR_INVALID_PARAM Either memory view handle is null or the destination
+ *                                mode is neither UCX_DIRECT nor PROXY.
+ * @return NIXL_ERR_NOT_SUPPORTED The destination uses PROXY, a UCX_DIRECT destination
+ *                                is paired with a non-UCX_DIRECT source, or the backend
+ *                                does not support notifications.
+ */
+template<level_t level = level_t::THREAD, exec_mode_t mode = exec_mode_t::DYNAMIC>
+__device__ nixl_status_t
+putWithNotif(const memViewElem &src,
+             const memViewElem &dst,
+             size_t size,
+             uint32_t notif,
+             unsigned channel_id = 0,
+             uint64_t flags = 0,
+             xferStatusH *xfer_status = nullptr) {
+    return impl::putWithNotif<level, mode>(src, dst, size, notif, channel_id, flags, xfer_status);
+}
+
+/**
+ * @brief Attempt to read a notification from a peer on a channel using a single thread.
+ *
+ * Each reader maintains its own absolute notification index for that peer and channel.
+ * If the notification is pending, NIXL returns NIXL_IN_PROG and leaves @a notif
+ * unchanged. The application retries with the same @a notif_index.
+ * When the notification is ready, NIXL writes its value to @a notif and returns
+ * NIXL_SUCCESS. The application increments its index by one to read the next
+ * notification.
+ *
+ * On NIXL_SUCCESS, the data written by the corresponding putWithNotif
+ * and all preceding puts to the same peer on the same channel is visible
+ * to the calling thread. Other threads must synchronize with the calling
+ * thread before accessing that data.
+ *
+ * The receiver must successfully read each notification at least once to make
+ * room for new notifications.
+ *
+ * A notification remains available for repeated reads until any reader
+ * successfully reads a notification more than configured maximum notifications per channel
+ * indices ahead on the same peer and channel. Beyond that point, availability
+ * is no longer guaranteed.
+ *
+ * @tparam mode  DYNAMIC selects the execution mode from the peer's memory view.
+ *               A fixed mode must match the view.
+ *
+ * @param mvh         [in]  Receiver's remote memory view handle
+ * @param index       [in]  Index of the sender's entry in the memory view
+ * @param channel_id  [in]  Channel the sender used for @ref nixl::gpu::putWithNotif
+ * @param notif_index [in]  Absolute index of the notification to read
+ * @param notif       [out] 32-bit value supplied by the sender, written only on success
+ *
+ * @return NIXL_SUCCESS The notification was read.
+ * @return NIXL_IN_PROG The notification is pending.
+ * @return NIXL_ERR_INVALID_PARAM @a mvh is null, the view's mode is neither UCX_DIRECT
+ *                                nor PROXY, or the backend reports an invalid parameter.
+ * @return NIXL_ERR_NOT_SUPPORTED The view uses PROXY or the backend does not support
+ *                                notifications.
+ * @return NIXL_ERR_BACKEND An error occurred in the backend.
+ */
+template<exec_mode_t mode = exec_mode_t::DYNAMIC>
+__device__ nixl_status_t
+readNotif(nixlMemViewH mvh,
+          size_t index,
+          unsigned channel_id,
+          uint64_t notif_index,
+          uint32_t &notif) {
+    return impl::readNotif<mode>(mvh, index, channel_id, notif_index, notif);
+}
+
+/**
  * @brief Post a single-region memory transfer from remote to local GPU.
  *
  * @tparam mode     Execution mode; DYNAMIC (default) reads it from the memory view at run

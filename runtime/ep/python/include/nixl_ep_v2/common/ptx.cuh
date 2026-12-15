@@ -97,6 +97,10 @@ __forceinline__ __device__ void st_bulk(void* smem_ptr) {
     __syncwarp();
 }
 
+__forceinline__ __device__ void fence_proxy_async_global() {
+    asm volatile("fence.proxy.async.global;" ::: "memory");
+}
+
 __forceinline__ __device__ void tma_store_fence() {
     asm volatile("fence.proxy.async.shared::cta;");
 }
@@ -280,6 +284,10 @@ __forceinline__ __device__ unsigned atom_add_acq_rel_gpu(unsigned* ptr, unsigned
     unsigned old;
     asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(ptr), "r"(value) : "memory");
     return old;
+}
+
+__forceinline__ __device__ void st_release_gpu(void* ptr, const int64_t value) {
+    asm volatile("st.release.gpu.global.u64 [%0], %1;" :: "l"(ptr), "l"(value) : "memory");
 }
 
 __forceinline__ __device__ void st_relaxed_gpu(unsigned* ptr, unsigned value) {
