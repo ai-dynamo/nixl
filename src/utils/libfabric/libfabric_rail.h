@@ -27,6 +27,8 @@
 #include <mutex>
 #include <shared_mutex>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <thread>
 #include <ostream>
 #include <stack>
@@ -97,6 +99,59 @@ static_assert(offsetof(nixlLibfabricReq, ctx) == 0,
               "back to the request");
 #pragma GCC diagnostic pop
 
+/**
+ * @brief Lets the progress thread sleep while it waits for nothing, and wakes it on a post.
+ *
+ * Outstanding work is a data request from allocation to release, or a notification whose
+ * message arrived before its data. Used only with the progress thread on and pthrDelay > 0.
+ */
+class alignas(64) nixlLibfabricProgressSignal {
+public:
+    void
+    addOutstanding() noexcept {
+        outstanding_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void
+    removeOutstanding() noexcept {
+        outstanding_.fetch_sub(1, std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] size_t
+    outstanding() const noexcept {
+        return outstanding_.load(std::memory_order_relaxed);
+    }
+
+    /** Changes on every wake() */
+    [[nodiscard]] uint64_t
+    wakeEpoch() const noexcept {
+        return state_.load(std::memory_order_acquire) & ~kSleeping;
+    }
+
+    /** End the progress thread's current or next waitIdle() */
+    void
+    wake();
+
+    /** Progress thread only: wait up to @p timeout while wakeEpoch() still returns @p epoch */
+    void
+    waitIdle(std::chrono::microseconds timeout, uint64_t epoch);
+
+private:
+    static constexpr uint64_t kSleeping = 1;
+    static constexpr uint64_t kWake = 2;
+
+    // Bit 0 is set while the progress thread waits, bits 1-63 count wakes. Every change is a
+    // read-modify-write of this word, so for each wake either its add comes first and the
+    // thread's check sees it, or the add returns kSleeping and the waker notifies: no seq_cst.
+    // outstanding_ can be relaxed: a request is counted before the wake that posts it, and the
+    // thread reads the count after acquiring that wake. Posting threads write both on every
+    // post, so they share a line; the mutex is on the next.
+    std::atomic<uint64_t> state_{0};
+    std::atomic<size_t> outstanding_{0};
+    alignas(64) std::mutex mutex_;
+    std::condition_variable cv_;
+};
+
 /** Thread-safe request pool with O(1) allocation/release */
 class RequestPool {
 public:
@@ -122,6 +177,12 @@ public:
     virtual nixl_status_t
     expandPool() = 0;
 
+    /** Count every request from allocation to release in @p signal */
+    void
+    setProgressSignal(nixlLibfabricProgressSignal *signal) {
+        progressSignal_ = signal;
+    }
+
 protected:
     /** Common allocation logic shared by both pool types */
     nixlLibfabricReq *
@@ -146,6 +207,7 @@ protected:
     size_t rail_id_; ///< Rail ID for this pool
     size_t initial_pool_size_; ///< Original pool size for expansion calculations
     mutable std::mutex pool_mutex_; ///< Thread safety protection
+    nixlLibfabricProgressSignal *progressSignal_ = nullptr;
 };
 
 /** Buffer chunk structure for control request pool */
@@ -581,6 +643,11 @@ public:
         return progress_thread_enabled_;
     }
 
+    /** Count this rail's data requests in @p signal and wake the progress thread through it on
+     *  every enqueuePost() and postSend(). Set before the first transfer. */
+    void
+    setProgressSignal(nixlLibfabricProgressSignal *signal);
+
     /** No VRAM is registered on this rail */
     static constexpr int VRAM_DEVICE_NONE = -1;
 
@@ -693,6 +760,15 @@ private:
 
     // Whether a progress thread is handling CQ draining
     bool progress_thread_enabled_ = false;
+
+    nixlLibfabricProgressSignal *progressSignal_ = nullptr;
+
+    void
+    wakeProgressThread() const {
+        if (progressSignal_ != nullptr) {
+            progressSignal_->wake();
+        }
+    }
 
     // Live VRAM registrations on this rail per CUDA device (see addVramDevice()). Written on the
     // registration path under vram_devices_mutex_; the progress path only reads vram_device_id_,

@@ -26,6 +26,7 @@
 #include <cuda_runtime.h>
 #endif
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 #include <stack>
@@ -60,6 +61,32 @@ shmProviderSupportsRuntime(enum fi_hmem_iface runtime) {
 }
 
 } // namespace
+
+void
+nixlLibfabricProgressSignal::wake() {
+    if ((state_.fetch_add(kWake, std::memory_order_release) & kSleeping) == 0) {
+        return;
+    }
+    {
+        // The thread sets and clears kSleeping with the mutex held and releases it only inside
+        // the wait, so under the mutex kSleeping means it waits and will see this wake
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if ((state_.load(std::memory_order_relaxed) & kSleeping) == 0) {
+            return;
+        }
+    }
+    cv_.notify_one();
+}
+
+void
+nixlLibfabricProgressSignal::waitIdle(std::chrono::microseconds timeout, uint64_t epoch) {
+    // wait_for() adds the timeout to steady_clock::now() in int64 nanoseconds
+    timeout = std::min<std::chrono::microseconds>(timeout, std::chrono::hours(1));
+    std::unique_lock<std::mutex> lock(mutex_);
+    state_.fetch_or(kSleeping, std::memory_order_relaxed);
+    cv_.wait_for(lock, timeout, [this, epoch] { return wakeEpoch() != epoch; });
+    state_.fetch_and(~kSleeping, std::memory_order_relaxed);
+}
 
 // RequestPool Base Class Implementation
 
@@ -106,6 +133,9 @@ RequestPool::release(nixlLibfabricReq *req) const {
                << " pool_index=" << req->pool_index;
 
     req->in_use = false;
+    if (progressSignal_ != nullptr) {
+        progressSignal_->removeOutstanding();
+    }
     req->xfer_id = 0;
     req->chunk_offset = 0;
     req->chunk_size = 0;
@@ -169,6 +199,9 @@ RequestPool::allocateReq(uint32_t req_id) {
     nixlLibfabricReq *req = &requests_[idx];
     req->in_use = true;
     req->xfer_id = req_id;
+    if (progressSignal_ != nullptr) {
+        progressSignal_->addOutstanding();
+    }
 
     return req;
 }
@@ -789,6 +822,12 @@ nixlLibfabricRail::setProgressThreadEnabled(bool enabled) {
 }
 
 void
+nixlLibfabricRail::setProgressSignal(nixlLibfabricProgressSignal *signal) {
+    progressSignal_ = signal;
+    data_request_pool_.setProgressSignal(signal);
+}
+
+void
 nixlLibfabricRail::addVramDevice(int device_id) {
     if (device_id < 0) {
         return;
@@ -1320,12 +1359,16 @@ nixlLibfabricRail::postSend(uint64_t immediate_data, fi_addr_t dest_addr, nixlLi
             NIXL_TRACE << "Send posted successfully"
                        << (attempt > 0 ? " after " + std::to_string(attempt + 1) + " attempts" :
                                          "");
+            wakeProgressThread();
             return NIXL_SUCCESS;
         }
 
         if (ret == -FI_EAGAIN) {
             // Resource temporarily unavailable - retry indefinitely for all providers
             attempt++;
+            // With the progress thread on, only it reaps the completions this retry waits for, and
+            // send requests do not keep it awake: wake it on every retry
+            wakeProgressThread();
 
             // Log every N attempts to avoid log spam
             if (attempt % NIXL_LIBFABRIC_LOG_INTERVAL_ATTEMPTS == 0) {
@@ -1367,6 +1410,7 @@ nixlLibfabricRail::postSend(uint64_t immediate_data, fi_addr_t dest_addr, nixlLi
 void
 nixlLibfabricRail::enqueuePost(const nixlLibfabricPostRequest &req) {
     post_ring_.push(req);
+    wakeProgressThread();
 }
 
 nixl_status_t
