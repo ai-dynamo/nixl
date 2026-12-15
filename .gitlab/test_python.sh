@@ -89,6 +89,13 @@ python3 partial_md_example.py --init-port "$(get_next_tcp_port)" --target-port "
 python3 partial_md_example.py --etcd
 python3 query_mem_example.py
 
+# Operations-agent examples need a CUDA device. The file storage mode needs GDS, which CI lacks.
+if $HAS_GPU ; then
+    python3 ../../runtime/ops/examples/operations_two_peers.py
+    python3 ../../runtime/ops/examples/service_storage_example.py --memory-type dram
+    python3 ../../runtime/ops/examples/service_storage_example.py --memory-type vram
+fi
+
 # Run a two-peers example: starts a target on an OS-assigned port,
 # reads the port from the target's NIXL_INFO log line on stderr,
 # then launches the initiator against it.
