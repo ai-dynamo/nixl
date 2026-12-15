@@ -24,6 +24,8 @@
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
+#include <algorithm>
+
 #include "posix_backend.h"
 #include <absl/log/log.h>
 #include <absl/strings/str_format.h>
@@ -126,11 +128,13 @@ logOnPercentStep(unsigned int completed, unsigned int total) {
 nixlPosixBackendReqH::nixlPosixBackendReqH(const nixl_xfer_op_t &op,
                                            const nixl_meta_dlist_t &loc,
                                            const nixl_meta_dlist_t &rem,
-                                           std::unique_ptr<nixlPosixIOQueue> &io_queue)
+                                           std::unique_ptr<nixlPosixIOQueue> &io_queue,
+                                           nixlLock &io_queue_lock)
     : operation(op),
       local(loc),
       remote(rem),
-      io_queue_(io_queue) {
+      io_queue_(io_queue),
+      io_queue_lock_(io_queue_lock) {
     NIXL_ASSERT(local.descCount());
     NIXL_ASSERT(remote.descCount());
 }
@@ -254,11 +258,16 @@ nixlPosixBackendReqH::postXfer() {
 // POSIX Engine Implementation
 // -----------------------------------------------------------------------------
 
+// Upper bound on num_queues: each queue costs a kernel I/O context and an
+// entry pool, so an unbounded value would be a resource trap.
+static constexpr size_t MAX_IO_QUEUES = 64;
+
 nixl_b_params_t
 nixlPosixEngine::getPluginParams() {
     nixl_b_params_t params = {
         {"ios_pool_size", std::to_string(nixlPosixIOQueue::DEF_IOS_POOL_SIZE)},
-        {"kernel_queue_size", std::to_string(nixlPosixIOQueue::DEF_KERNEL_QUEUE_SIZE)}};
+        {"kernel_queue_size", std::to_string(nixlPosixIOQueue::DEF_KERNEL_QUEUE_SIZE)},
+        {"num_queues", "1"}};
 #ifdef HAVE_LINUXAIO
     params["use_aio"] = "false";
 #endif
@@ -273,25 +282,46 @@ nixlPosixEngine::getPluginParams() {
 
 nixlPosixEngine::nixlPosixEngine(const nixlBackendInitParams *init_params)
     : nixlBackendEngine(init_params, nixl_backend_capability_t::LOCAL),
-      io_queue_type_(getIoQueueType(init_params->customParams)),
-      io_queue_(nixlPosixIOQueue::instantiate(
-          io_queue_type_,
-          nixl::getBackendParamDefaulted(init_params->customParams, "ios_pool_size", 0u),
-          nixl::getBackendParamDefaulted(init_params->customParams, "kernel_queue_size", 0u))),
-      io_queue_lock_(init_params->syncMode) {
+      io_queue_type_(getIoQueueType(init_params->customParams)) {
     if (io_queue_type_.empty()) {
         initErr = true;
         NIXL_ERROR << "Failed to initialize POSIX backend - no supported io queue type found";
         return;
     }
-    if (!io_queue_) {
-        initErr = true;
-        NIXL_ERROR << "Failed to initialize POSIX backend - unavailable io queue type requested: "
-                   << io_queue_type_;
-        return;
+
+    const unsigned requested =
+        nixl::getBackendParamDefaulted(init_params->customParams, "num_queues", 1u);
+    const size_t num_queues = std::clamp<size_t>(requested, 1, MAX_IO_QUEUES);
+    if (requested != num_queues) {
+        NIXL_WARN << "POSIX num_queues " << requested << " clamped to " << num_queues;
     }
-    NIXL_INFO << absl::StrFormat("POSIX backend initialized using io queue type: %s",
-                                 io_queue_type_);
+
+    const auto ios_pool_size =
+        nixl::getBackendParamDefaulted(init_params->customParams, "ios_pool_size", 0u);
+    const auto kernel_queue_size =
+        nixl::getBackendParamDefaulted(init_params->customParams, "kernel_queue_size", 0u);
+
+    io_queues_.reserve(num_queues);
+    io_queue_locks_.reserve(num_queues);
+    for (size_t i = 0; i < num_queues; ++i) {
+        auto queue =
+            nixlPosixIOQueue::instantiate(io_queue_type_, ios_pool_size, kernel_queue_size);
+        if (!queue) {
+            initErr = true;
+            io_queues_.clear();
+            io_queue_locks_.clear();
+            NIXL_ERROR
+                << "Failed to initialize POSIX backend - unavailable io queue type requested: "
+                << io_queue_type_;
+            return;
+        }
+        io_queues_.push_back(std::move(queue));
+        io_queue_locks_.push_back(std::make_unique<nixlLock>(init_params->syncMode));
+    }
+
+    NIXL_INFO << absl::StrFormat("POSIX backend initialized using io queue type: %s, %zu queue(s)",
+                                 io_queue_type_,
+                                 num_queues);
 }
 
 nixl_status_t
@@ -349,9 +379,13 @@ nixlPosixEngine::prepXfer(const nixl_xfer_op_t &operation,
     }
 
     try {
-        auto posix_handle =
-            std::make_unique<nixlPosixBackendReqH>(operation, local, remote, io_queue_);
-        NIXL_LOCK_GUARD(io_queue_lock_);
+        // Round-robin across the queues. The choice is pinned in the handle, so
+        // every later call for this request uses the same queue and lock.
+        const size_t index =
+            next_queue_.fetch_add(1, std::memory_order_relaxed) % io_queues_.size();
+        auto posix_handle = std::make_unique<nixlPosixBackendReqH>(
+            operation, local, remote, io_queues_[index], *io_queue_locks_[index]);
+        NIXL_LOCK_GUARD(posix_handle->queueLock());
         nixl_status_t status = posix_handle->prepXfer();
         if (status != NIXL_SUCCESS) {
             return status;
@@ -379,7 +413,7 @@ nixlPosixEngine::postXfer(const nixl_xfer_op_t &operation,
                           const nixl_opt_b_args_t *opt_args) const {
     try {
         auto &posix_handle = castPosixHandle(handle);
-        NIXL_LOCK_GUARD(io_queue_lock_);
+        NIXL_LOCK_GUARD(posix_handle.queueLock());
         nixl_status_t status = posix_handle.postXfer();
         if (status != NIXL_IN_PROG) {
             NIXL_ERROR << "Error in submitting queue";
@@ -397,7 +431,7 @@ nixl_status_t
 nixlPosixEngine::checkXfer(nixlBackendReqH *handle) const {
     try {
         auto &posix_handle = castPosixHandle(handle);
-        NIXL_LOCK_GUARD(io_queue_lock_);
+        NIXL_LOCK_GUARD(posix_handle.queueLock());
         return posix_handle.checkXfer();
     }
     catch (const nixlPosixBackendReqH::exception &e) {
@@ -414,7 +448,7 @@ nixl_status_t
 nixlPosixEngine::releaseReqH(nixlBackendReqH *handle) const {
     try {
         auto &posix_handle = castPosixHandle(handle);
-        NIXL_LOCK_GUARD(io_queue_lock_);
+        NIXL_LOCK_GUARD(posix_handle.queueLock());
         if (!posix_handle.isComplete()) {
             posix_handle.requestCancellation();
             NIXL_DEBUG << "POSIX request has outstanding completions; "

@@ -18,6 +18,7 @@
 #ifndef NIXL_SRC_PLUGINS_POSIX_POSIX_BACKEND_H
 #define NIXL_SRC_PLUGINS_POSIX_POSIX_BACKEND_H
 
+#include <atomic>
 #include <exception>
 #include <memory>
 #include <string>
@@ -37,7 +38,8 @@ public:
     nixlPosixBackendReqH(const nixl_xfer_op_t &operation,
                          const nixl_meta_dlist_t &local,
                          const nixl_meta_dlist_t &remote,
-                         std::unique_ptr<nixlPosixIOQueue> &io_queue);
+                         std::unique_ptr<nixlPosixIOQueue> &io_queue,
+                         nixlLock &io_queue_lock);
     ~nixlPosixBackendReqH() {};
 
     nixl_status_t
@@ -46,6 +48,13 @@ public:
     prepXfer();
     nixl_status_t
     checkXfer();
+
+    // The lock protecting this request's queue. A backend may hold several
+    // queues, so the engine must lock the one this request was placed on.
+    nixlLock &
+    queueLock() const {
+        return io_queue_lock_;
+    }
 
     // True once every completion (confirmed I/Os and expected cancellations) has been reaped.
     bool
@@ -95,13 +104,19 @@ private:
     unsigned cancels_expected_ = 0; // Cancellations expected for this request
     unsigned cancels_seen_ = 0; // Cancellations completed for this request
     std::unique_ptr<nixlPosixIOQueue> &io_queue_; // Async I/O queue instance
+    nixlLock &io_queue_lock_; // The lock protecting that queue
 };
 
 class nixlPosixEngine : public nixlBackendEngine {
 private:
     std::string_view io_queue_type_;
-    mutable std::unique_ptr<nixlPosixIOQueue> io_queue_;
-    mutable nixlLock io_queue_lock_;
+    // Several independent queues, each with its own lock and its own kernel
+    // I/O context. Transfers placed on different queues neither share a mutex
+    // nor contend for one ring, so a single agent can keep several transfers
+    // moving data at once. num_queues == 1 is the previous behaviour.
+    mutable std::vector<std::unique_ptr<nixlPosixIOQueue>> io_queues_;
+    mutable std::vector<std::unique_ptr<nixlLock>> io_queue_locks_;
+    mutable std::atomic<size_t> next_queue_{0};
     nixl::PathModeDevIdRegistry path_mode_devids_;
 
 public:
