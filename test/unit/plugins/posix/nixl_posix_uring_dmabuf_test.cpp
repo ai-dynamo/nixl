@@ -113,10 +113,10 @@ testUdmabuf(const char *path) {
     TEST_CHECK(fd >= 0, "open " << path << ": " << strerror(errno));
 
     std::vector<char> pattern(total_size);
-    fillPattern(pattern.data(), total_size, 0x75646d6100000000ULL);
 
     // Twice, the second time with a mapping that reuses what the first one released.
     for (int round = 0; round < 2; round++) {
+        fillPattern(pattern.data(), total_size, freshSeed());
         uint32_t buf_index = 0;
         TEST_CHECK(queue->registerDmabuf(dmabuf_fd, fd, buf_index) == NIXL_SUCCESS,
                    "registering the udmabuf for " << path);
@@ -145,7 +145,7 @@ testUdmabuf(const char *path) {
     const int other_dmabuf_fd = ioctl(dev_fd, UDMABUF_CREATE, &create);
     TEST_CHECK(other_dmabuf_fd >= 0, "UDMABUF_CREATE: " << strerror(errno));
 
-    fillPattern(pattern.data(), total_size, 0x7265757300000000ULL);
+    fillPattern(pattern.data(), total_size, freshSeed());
     memcpy(mem, pattern.data(), total_size);
     uint32_t buf_index = 0;
     uint32_t other_index = 0;
@@ -184,7 +184,7 @@ testUdmabuf(const char *path) {
     TEST_CHECK(queue->registerDmabuf(other_dmabuf_fd, fd, other_index) == NIXL_SUCCESS,
                "registering the other udmabuf for " << path);
     TEST_CHECK(other_index != buf_index, "two registered dma-bufs share an index");
-    fillPattern(pattern.data(), total_size, 0x7477696365000000ULL);
+    fillPattern(pattern.data(), total_size, freshSeed());
     memcpy(mem, pattern.data(), total_size);
     TEST_CHECK(queueTransfer(*queue, fd, buf_index, false),
                "write from the udmabuf registered first");

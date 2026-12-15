@@ -19,11 +19,13 @@
 // through a NIXL agent with the POSIX backend, the storage device doing DMA straight to/from
 // a dma-buf of the GPU memory. See dmabuf_test_common.h for what it needs.
 
+#include <cstdio>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <hip/hip_runtime.h>
+#include <sys/utsname.h>
 
 #include "dmabuf_test_common.h"
 #include "nixl.h"
@@ -54,6 +56,26 @@ agentTransfer(nixlAgent &agent,
     return status;
 }
 
+// Linux 7.4 is the first release with dma-buf registered buffers.
+bool
+kernelHasDmabufIo() {
+    struct utsname name;
+    int major = 0;
+    int minor = 0;
+    if (uname(&name) != 0 || sscanf(name.release, "%d.%d", &major, &minor) != 2) {
+        return false;
+    }
+    return major > 7 || (major == 7 && minor >= 4);
+}
+
+bool
+posixComesUp(const nixl_b_params_t &params) {
+    nixlAgentConfig cfg(false);
+    nixlAgent agent(agent_name + "Probe", cfg);
+    nixlBackendH *posix = nullptr;
+    return agent.createBackend("POSIX", params, posix) == NIXL_SUCCESS;
+}
+
 result_t
 testGpu(const char *path) {
     void *gpu_src = nullptr;
@@ -64,13 +86,24 @@ testGpu(const char *path) {
         return result_t::SKIPPED;
     }
 
+    // Skipped for what the system lacks only: with io_uring and a kernel that has dma-buf
+    // I/O, a backend that does not come up is a failure.
+    if (!posixComesUp({{"use_uring", "true"}})) {
+        std::cout << "gpu: SKIPPED, the POSIX backend has no io_uring queue here\n";
+        return result_t::SKIPPED;
+    }
+
     nixlAgentConfig cfg(false);
     nixlAgent agent(agent_name, cfg);
     nixl_b_params_t params = {{"use_uring", "true"}, {"uring_dmabuf", "true"}};
     nixlBackendH *posix = nullptr;
     if (agent.createBackend("POSIX", params, posix) != NIXL_SUCCESS) {
-        std::cout << "gpu: SKIPPED, the POSIX backend does not come up with uring_dmabuf\n";
-        return result_t::SKIPPED;
+        if (!kernelHasDmabufIo()) {
+            std::cout << "gpu: SKIPPED, the kernel is older than Linux 7.4 and the POSIX "
+                         "backend does not come up with uring_dmabuf\n";
+            return result_t::SKIPPED;
+        }
+        TEST_CHECK(false, "the POSIX backend does not come up with uring_dmabuf");
     }
 
     TEST_CHECK(hipMalloc(&gpu_src, total_size) == hipSuccess, "hipMalloc");
@@ -78,7 +111,7 @@ testGpu(const char *path) {
 
     std::vector<char> pattern(total_size);
     std::vector<char> host(total_size);
-    fillPattern(pattern.data(), total_size, 0x4e49584c00000000ULL);
+    fillPattern(pattern.data(), total_size, freshSeed());
     TEST_CHECK(hipMemcpy(gpu_src, pattern.data(), total_size, hipMemcpyHostToDevice) == hipSuccess,
                "hipMemcpy to the GPU");
     TEST_CHECK(hipMemcpy(gpu_dst, host.data(), total_size, hipMemcpyHostToDevice) == hipSuccess,

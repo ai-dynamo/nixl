@@ -15,8 +15,8 @@
  * limitations under the License.
  */
 
-#ifndef POSIX_DMABUF_TEST_COMMON_H
-#define POSIX_DMABUF_TEST_COMMON_H
+#ifndef NIXL_TEST_UNIT_PLUGINS_POSIX_DMABUF_TEST_COMMON_H
+#define NIXL_TEST_UNIT_PLUGINS_POSIX_DMABUF_TEST_COMMON_H
 
 // Shared by the tests of I/O between a dma-buf and a file or block device. They need Linux
 // 7.4 or later and a target that supports dma-buf I/O, such as an NVMe block device, and
@@ -28,6 +28,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
+#include <random>
 #include <unistd.h>
 
 constexpr int exit_skip = 77; // what meson takes for a skipped test
@@ -70,6 +71,16 @@ targetPath(int argc, char *argv[]) {
     return path;
 }
 
+// A seed no earlier run or round had, so that a target still holding what an earlier one
+// wrote does not pass for one that was written to.
+inline uint64_t
+freshSeed() {
+    static std::mt19937_64 gen(
+        std::random_device{}() ^
+        static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
+    return gen();
+}
+
 inline void
 fillPattern(char *buf, size_t len, uint64_t seed) {
     for (size_t i = 0; i < len; i += sizeof(uint64_t)) {
@@ -95,4 +106,4 @@ targetHolds(const char *path, const char *expected) {
     return ok;
 }
 
-#endif // POSIX_DMABUF_TEST_COMMON_H
+#endif // NIXL_TEST_UNIT_PLUGINS_POSIX_DMABUF_TEST_COMMON_H
