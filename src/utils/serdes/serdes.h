@@ -58,6 +58,14 @@ public:
     // Failed reads leave the cursor and output buffer unchanged.
     nixl_status_t getBuf(const std::string &tag, void *buf, ssize_t len);
 
+    [[nodiscard]] std::optional<std::string_view>
+    getBufView(std::string_view tag) noexcept;
+
+    [[nodiscard]] static constexpr size_t
+    fieldSize(std::string_view tag, size_t value_size) noexcept {
+        return tag.size() + sizeof(size_t) + value_size + 1;
+    }
+
     /* Ser/Des buffer management */
     void
     reserve(size_t size);

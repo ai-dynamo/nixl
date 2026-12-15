@@ -154,6 +154,7 @@ public:
     [[nodiscard]] Scope(Tracer *tracer,
                         const TraceIdentity &identity,
                         std::string_view baggage = {});
+    [[nodiscard]] explicit Scope(Tracer *tracer);
     ~Scope();
 
     Scope(const Scope &) = delete;
@@ -173,8 +174,7 @@ public:
 private:
     Tracer *const tracer_;
     const TraceIdentity identity_;
-    const TraceIdentity *const previous_;
-    const std::string_view previousBaggage_;
+    const CurrentScope previous_;
     const bool pushed_;
 };
 

@@ -830,7 +830,7 @@ nixl::ucx::serializeNotif(const std::string &agent,
     constexpr size_t notif_overhead = 128;
     nixlSerDes ser_des;
 
-    ser_des.reserve(agent.size() + msg.size() + trace.baggage().size() + notif_overhead);
+    ser_des.reserve(agent.size() + msg.size() + trace.encodedSize() + notif_overhead);
     ser_des.addStr("name", agent);
     ser_des.addStr("msg", msg);
     nixl::trace::addTraceTags(ser_des, trace);
@@ -845,7 +845,7 @@ nixl::ucx::deserializeNotif(const std::string &buffer, nixlBackendTraceSink *sin
     notifMessage notif;
     notif.agent = ser_des.getStr("name");
     notif.msg = ser_des.getStr("msg");
-    notif.trace = nixlBackendNotifTrace{ser_des, sink};
+    nixl::trace::recordNotifReceived(ser_des, sink, notif.agent);
     return notif;
 }
 
@@ -890,7 +890,6 @@ nixlUcxEngine::notifAmCb(void *arg, const void *header,
     NIXL_ASSERT(header_length == 0) << "header_length " << header_length;
 
     nixl::ucx::notifMessage notif = nixl::ucx::deserializeNotif(ser_str, engine->traceSink_);
-    notif.trace.recordReceived(notif.agent);
 
     if (!engine->deliverNotif(notif.agent, notif.msg)) {
         engine->appendNotif(std::move(notif.agent), std::move(notif.msg));

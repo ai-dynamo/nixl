@@ -65,5 +65,4 @@ TEST(UcxTraceCompiledOut, TracingSendersNotificationKeepsItsMessage) {
 
     EXPECT_EQ(notif.agent, sender_name);
     EXPECT_EQ(notif.msg, "msg");
-    EXPECT_FALSE(notif.trace.active());
 }

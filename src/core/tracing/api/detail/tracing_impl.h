@@ -176,6 +176,8 @@ detail::requestStart(const Tracer *tracer, const TraceContext &context) noexcept
             }                                                                          \
             span##_scope.emplace(                                                      \
                 nixl_trace_scope_tracer_, nixl_trace_scope_identity_, span##_baggage); \
+        } else {                                                                       \
+            span##_scope.emplace(nixl_trace_scope_tracer_);                            \
         }                                                                              \
     }
 
