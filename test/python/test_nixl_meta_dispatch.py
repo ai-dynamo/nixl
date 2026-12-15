@@ -78,8 +78,8 @@ def env(monkeypatch, tmp_path):
     real_detect_cuda_major = utils.detect_cuda_major
     monkeypatch.setattr(utils, "detect_cuda_major", lambda: None)
     monkeypatch.setattr(utils, "_torch_cuda_version_from_disk", lambda: None)
-    real_torch_rocm_version_from_disk = utils._torch_rocm_version_from_disk
-    monkeypatch.setattr(utils, "_torch_rocm_version_from_disk", lambda: None)
+    real_torch_on_disk_is_rocm = utils._torch_on_disk_is_rocm
+    monkeypatch.setattr(utils, "_torch_on_disk_is_rocm", lambda: False)
     # No ROCm of the machine running the tests: not loaded, not from pip, and
     # not under the default root.
     real_loaded_library = utils._loaded_library
@@ -110,7 +110,7 @@ def env(monkeypatch, tmp_path):
         rocm=rocm,
         loaded=loaded,
         real_detect_cuda_major=real_detect_cuda_major,
-        real_torch_rocm_version_from_disk=real_torch_rocm_version_from_disk,
+        real_torch_on_disk_is_rocm=real_torch_on_disk_is_rocm,
         real_loaded_library=real_loaded_library,
         real_pip_rocm_root=real_pip_rocm_root,
     )
@@ -202,8 +202,8 @@ def install_torch(env, monkeypatch, version, hip=None, importable=True):
     monkeypatch.setattr(env.utils, "detect_cuda_major", env.real_detect_cuda_major)
     monkeypatch.setattr(
         env.utils,
-        "_torch_rocm_version_from_disk",
-        env.real_torch_rocm_version_from_disk,
+        "_torch_on_disk_is_rocm",
+        env.real_torch_on_disk_is_rocm,
     )
     monkeypatch.setattr(
         env.utils,
@@ -770,6 +770,18 @@ def test_rocm_path_beats_an_installed_rocm_torch(env, monkeypatch):
     assert selected_backend() == "nixl_rocm10_1"
     assert "torch" not in sys.modules
     assert all(str(install) in path for path, _ in env.loaded)
+
+
+def test_default_root_beats_an_installed_rocm_torch(env, monkeypatch):
+    # As with $ROCM_PATH: the system's ROCm under the default root is selected
+    # without importing a PyTorch that would load another one.
+    install_torch(env, monkeypatch, "2.15.0+rocm10.2.0", hip="10.2", importable=False)
+    add_backend(env, "nixl_rocm10_1")
+    add_backend(env, "nixl_rocm10_2")
+    make_rocm(pathlib.Path(env.utils._DEFAULT_ROCM_ROOT), "10.1.0")
+    monkeypatch.delenv("ROCM_PATH")
+    assert selected_backend() == "nixl_rocm10_1"
+    assert "torch" not in sys.modules
 
 
 def test_installed_rocm_torch_without_rocm_install_is_imported(env, monkeypatch):
