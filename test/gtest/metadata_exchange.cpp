@@ -16,9 +16,12 @@
  */
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <arpa/inet.h>
 #include <cerrno>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <thread>
 #include <random>
@@ -742,6 +745,175 @@ TEST_F(MetadataExchangeTestFixture, SocketClosesOnPeerEOF) {
     dst.agent.reset();
     EXPECT_TRUE(wait_for([&] { return disconnects.count() == 1; }))
         << "The listener did not close the disconnected peer's socket";
+}
+
+namespace {
+    bool
+    readExactFd(int fd, void *buf, size_t len) {
+        auto *p = static_cast<uint8_t *>(buf);
+        size_t done = 0;
+        while (done < len) {
+            const ssize_t n = ::recv(fd, p + done, len - done, 0);
+            if (n > 0) {
+                done += static_cast<size_t>(n);
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Reads one length-prefixed P2P metadata frame. Returns false on EOF, error, or a
+    // length outside (0, 1 MiB], which would mean the stream is not frame-aligned.
+    bool
+    readFrameFd(int fd, std::string &frame) {
+        uint64_t len = 0;
+        if (!readExactFd(fd, &len, sizeof(len)) || len == 0 || len > 1024 * 1024) {
+            return false;
+        }
+        frame.assign(len, '\0');
+        return readExactFd(fd, frame.data(), len);
+    }
+
+    // Waits until the unread byte count on fd stops growing, i.e. the sender has filled
+    // our receive window and its own send buffer and is parked waiting for EPOLLOUT.
+    // Returns the stable byte count, or 0 if it never stabilized before the deadline.
+    int
+    waitForStalledSender(int fd, std::chrono::milliseconds deadline) {
+        using clock = std::chrono::steady_clock;
+        constexpr auto settle = std::chrono::milliseconds(100);
+        const auto end = clock::now() + deadline;
+        int last = -1;
+        auto last_change = clock::now();
+        while (clock::now() < end) {
+            int queued = 0;
+            if (::ioctl(fd, FIONREAD, &queued) != 0) {
+                return 0;
+            }
+            if (queued != last) {
+                last = queued;
+                last_change = clock::now();
+            } else if (queued > 0 && clock::now() - last_change >= settle) {
+                return queued;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return 0;
+    }
+} // namespace
+
+// Regression test for #2871. A CONNECTED outbound peer keeps socket_.async_wait(wait_read)
+// armed next to an in-flight async_write, both tagged with the same generation_. When the
+// remote side resets the connection, both operations complete with an error. Without the
+// generation_++ in onError(), the second completion re-enters onError(), sees the retry
+// timer already armed, and falls into cleanup(): the session dies after 0 retries and the
+// queued metadata is silently dropped. With the fix, the second completion is dropped as
+// stale, the peer reconnects after connection_retry_interval (1 s), and resends the queue.
+TEST_F(MetadataExchangeTestFixture, SocketRetrySurvivesDisconnectDuringSend) {
+    auto &src = agents_[0];
+    src.createAgentBackend();
+    src.initAndRegisterBuffers(1000, 64);
+
+    nixl::scopedFd listen_fd(::socket(AF_INET, SOCK_STREAM, 0));
+    ASSERT_TRUE(listen_fd.valid());
+    const int reuse = 1;
+    ASSERT_EQ(::setsockopt(listen_fd.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)), 0);
+    // A small receive window (inherited by accepted sockets) makes the sender stall quickly.
+    const int rcvbuf = 4096;
+    ASSERT_EQ(::setsockopt(listen_fd.get(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)), 0);
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    ASSERT_EQ(::bind(listen_fd.get(), reinterpret_cast<sockaddr *>(&addr), sizeof(addr)), 0);
+    ASSERT_EQ(::listen(listen_fd.get(), 4), 0);
+
+    socklen_t addr_len = sizeof(addr);
+    ASSERT_EQ(::getsockname(listen_fd.get(), reinterpret_cast<sockaddr *>(&addr), &addr_len), 0);
+    const uint16_t port = ntohs(addr.sin_port);
+
+    nixl_opt_args_t send_args;
+    send_args.ipAddr = "127.0.0.1";
+    send_args.port = port;
+    ASSERT_EQ(src.agent->sendLocalMD(&send_args), NIXL_SUCCESS);
+
+    pollfd pfd{listen_fd.get(), POLLIN, 0};
+    ASSERT_GT(::poll(&pfd, 1, 3000), 0) << "Peer never made the initial connection";
+    nixl::scopedFd conn1(::accept(listen_fd.get(), nullptr, nullptr));
+    ASSERT_TRUE(conn1.valid());
+
+    // Drain the initial frame so the outbound session is CONNECTED with wait_read armed.
+    std::string frame;
+    ASSERT_TRUE(readFrameFd(conn1.get(), frame)) << "Initial metadata frame was not received";
+    ASSERT_TRUE(frame.starts_with("NIXLCOMM:LOAD"));
+    const size_t frame_len = frame.size();
+
+    // Queue more than 8 MiB, above the default Linux tcp_wmem max of 4 MiB, so the sender's
+    // async_write cannot finish and stays parked on EPOLLOUT.
+    constexpr size_t target_bytes = 8ULL * 1024 * 1024;
+    const size_t burst_count = std::max<size_t>(20, (target_bytes / frame_len) + 20);
+    for (size_t i = 0; i < burst_count; ++i) {
+        ASSERT_EQ(src.agent->sendLocalMD(&send_args), NIXL_SUCCESS);
+    }
+    // Instead of a fixed sleep, wait until the bytes queued to us stop growing.
+    ASSERT_GT(waitForStalledSender(conn1.get(), std::chrono::milliseconds(3000)), 0)
+        << "Sender never stalled, so the disconnect would not hit an in-flight async_write";
+
+    const LogIgnoreGuard lig(
+        std::regex("\\[Peer: 127\\.0\\.0\\.1:" + std::to_string(port) +
+                   "\\] (send message|receive message size) failed with error: "));
+    const LogMessageCounter died("Peer session died. Cleaning up.");
+    const LogMessageCounter stale("Connection has been reset. Drop stale");
+
+    // Abort with RST (linger 0) so the read and the write both fail at once.
+    const linger abort_linger{1, 0};
+    ASSERT_EQ(::setsockopt(conn1.get(), SOL_SOCKET, SO_LINGER, &abort_linger, sizeof(abort_linger)),
+              0);
+    conn1.reset();
+
+    // Retry interval is 1 s; allow 2.5 s. If both completions reach onError(), the session is
+    // cleaned up and no reconnect ever arrives.
+    pfd.revents = 0;
+    ASSERT_GT(::poll(&pfd, 1, 2500), 0)
+        << "Peer never reconnected after the reset. The sibling operation re-entered onError() "
+           "and killed the session (died count="
+        << died.count() << ", stale drops=" << stale.count() << ")";
+    EXPECT_EQ(died.count(), 0u) << "onError() fell into cleanup() instead of retrying";
+    EXPECT_GE(stale.count(), 1u)
+        << "The sibling completion of the reset connection was not dropped as stale";
+
+    nixl::scopedFd conn2(::accept(listen_fd.get(), nullptr, nullptr));
+    ASSERT_TRUE(conn2.valid());
+    pollfd pfd2{conn2.get(), POLLIN, 0};
+    ASSERT_GT(::poll(&pfd2, 1, 2000), 0) << "Reconnected peer sent nothing";
+
+    // Everything after the reconnect must be whole, frame-aligned LOAD frames. A short read or a
+    // bad length means the queue was cleared or a partial frame was resent mid-stream.
+    // Reading concurrently with the agent's graceful shutdown lets it flush the whole queue
+    // before closing, so the stream must end with a clean EOF on a frame boundary.
+    size_t resent = 0;
+    bool malformed = false;
+    std::thread drainer([fd = conn2.get(), &resent, &malformed]() {
+        std::string f;
+        char probe;
+        while (::recv(fd, &probe, 1, MSG_PEEK) > 0) {
+            if (!readFrameFd(fd, f) || !f.starts_with("NIXLCOMM:LOAD")) {
+                malformed = true;
+                return;
+            }
+            ++resent;
+        }
+    });
+    src.agent.reset();
+    drainer.join();
+    conn2.reset();
+    EXPECT_GT(resent, 0u) << "The queued metadata was dropped instead of resent after reconnect";
+    EXPECT_FALSE(malformed) << "Frame " << resent
+                            << " after reconnect was truncated, had a bad length, or was not a "
+                               "LOAD frame";
 }
 
 TEST_F(MetadataExchangeTestFixture, SocketExchangeIPv6) {
