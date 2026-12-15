@@ -54,6 +54,22 @@ See [UCX backend initialization options](BackendGuide.md#ucx-backend-initializat
 for the supported UCX keys and their semantics. Note that `ucx_error_handling_mode` influences
 UCP transport lane selection in addition to error reporting.
 
+To keep one agent's transport selection unchanged and create another with explicit TCP
+transport selection in the same process:
+
+```python
+primary = nixl_agent("primary")
+tcp_agent = nixl_agent("tcp_agent", nixl_agent_config(backends=[]))
+params = tcp_agent.get_plugin_params("UCX")
+params["ucx_tls"] = "tcp,cuda_copy"
+params["ucx_net_devices"] = "all"
+tcp_agent.create_backend("UCX", params)
+```
+
+These nonempty values override the corresponding `NIXL_UCX_*` and `UCX_*` environment
+defaults only for `tcp_agent`; the process environment and `primary` are unchanged. Empty
+values preserve the existing defaults. The application chooses which agent and peer to use.
+
 For `ucx_vram_memtype_hint`:
 
 - `auto` is the recommended default. It hints `ze-device` when the UCX context supports `ze-device` and none of `cuda`, `cuda-managed` or `rocm`, and otherwise leaves detection to UCX.
