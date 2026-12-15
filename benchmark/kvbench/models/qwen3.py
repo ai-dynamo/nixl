@@ -18,11 +18,7 @@ from typing import Any, Dict, Optional
 import yaml  # type: ignore
 from models.model_config import ModelConfig
 from models.models import BaseModelArch
-from models.utils import (
-    get_precision_size,
-    kv_heads_per_rank,
-    kv_size_across_tp_ranks,
-)
+from models.utils import get_precision_size, kv_heads_per_rank, kv_size_across_tp_ranks
 
 
 class Qwen3(BaseModelArch):
