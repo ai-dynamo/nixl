@@ -1532,6 +1532,7 @@ fn test_get_xfer_telemetry_success() {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                     continue;
                 }
+                Ok(XferStatus::InProgressWithErr) => panic!("A transfer entry failed"),
                 Err(e) => panic!("Failed to get transfer status: {:?}", e),
             }
         }
@@ -1604,6 +1605,7 @@ fn test_get_xfer_telemetry_from_request() {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                     continue;
                 }
+                Ok(XferStatus::InProgressWithErr) => panic!("A transfer entry failed"),
                 Err(e) => panic!("Failed to get transfer status: {:?}", e),
             }
         }
@@ -1658,6 +1660,7 @@ fn test_get_xfer_telemetry_without_telemetry_enabled() {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                     continue;
                 }
+                Ok(XferStatus::InProgressWithErr) => panic!("A transfer entry failed"),
                 Err(e) => panic!("Failed to get transfer status: {:?}", e),
             }
         }
