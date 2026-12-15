@@ -32,9 +32,9 @@ Backend creation checks these conditions in order.
 
 With `device_proxy=true`, disable the agent progress thread
 (`enable_prog_thread=False` in Python, `useProgThread=false` in C++) and leave
-`num_threads` at `0`. Omit `ucx_error_handling_mode` to use `none`, or set it
-to `none` explicitly. The proxy constructor throws if you pass the plugin's
-advertised default of `peer`.
+`num_threads` at `0`. The proxy requires the effective error handling mode to
+be `none`. Omit `ucx_error_handling_mode` or set it to `none`. If you set
+`NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE`, use `none` for the proxy.
 
 ## Dependencies
 
@@ -48,7 +48,7 @@ advertised default of `peer`.
 
 `get_plugin_params("UCX")` in Python and `getPluginParams("UCX", ...)` in C++
 advertise defaults for `ucx_devices`, `num_workers`, `ucx_error_handling_mode`,
-and `ucx_vram_memtype_hint`. The engine ignores
+`ucx_vram_memtype_hint`, and `ucx_num_device_channels`. The engine ignores
 `ucx_devices`. Pass `device_list` to `create_backend` or `createBackend` to
 select network devices.
 
@@ -57,11 +57,12 @@ select network devices.
 | `num_workers` | `1` | Total shared and dedicated workers. The engine keeps at least one shared worker and assigns shared workers to calling threads round-robin by default. |
 | `device_list` | unset (UCX device selection) | Separate bare device names with the exact delimiter `", "` (comma and space). NIXL appends `:1` to each item when setting `NET_DEVICES`. |
 | `engine_config` | *(empty)* | Comma-separated UCX `KEY=VALUE` settings, such as `MAX_RMA_RAILS=1`. Values cannot contain commas. For multiple network devices, use `device_list` or `NIXL_UCX_NET_DEVICES`. |
-| `ucx_num_device_channels` | `4` | Sets the default for `RC_GDA_NUM_CHANNELS` with UCX 1.21 or newer. |
+| `ucx_num_device_channels` | `4` | Sets the default for `RC_GDA_NUM_CHANNELS` with UCX 1.21 or newer. Must be at least `1`. |
 | `num_threads` | `0` | Number of dedicated transfer threads (enables the thread pool engine). |
 | `split_batch_size` | `4096` with SGL enabled, otherwise `1024` | Minimum descriptor count for splitting a transfer across dedicated workers. The effective threshold is at least `num_threads`. |
-| `ucx_error_handling_mode` | `peer` (proxy uses `none`) | `peer` requests endpoint failure reporting. `none` permits transports that lack peer failure reporting. See the [backend guide](../../../docs/BackendGuide.md#ucx-backend-initialization-options). |
+| `ucx_error_handling_mode` | `peer` (proxy uses `none`) | `peer` requests endpoint failure reporting. `none` permits transports that lack peer failure reporting. `failover` requires UCX 1.24 or newer and retries over another channel. See the [backend guide](../../../docs/BackendGuide.md#ucx-backend-initialization-options). |
 | `ucx_vram_memtype_hint` | `auto` | VRAM registration hint policy. Accepted values are `auto`, `none`, `cuda`, `cuda-managed`, `rocm`, and `ze-device`. Matching is case-sensitive. |
+| `device_api` | unset (enabled on supported builds) | The only accepted value is the case-sensitive `none`, which disables the UCX device API and device lanes. Preparing a memory view then returns `NIXL_ERR_NOT_SUPPORTED`. This option cannot be combined with `device_proxy=true`. |
 | `device_proxy` | `false` | Enables the `proxy_*` options. The proxy uses one worker per ring (`proxy_channel_count * proxy_max_peers`) and rejects larger `num_workers` values. |
 | `proxy_channel_count` | `4` | Positive number of proxy channels. |
 | `proxy_thread_count` | `proxy_channel_count` | Positive number of CPU progress threads. It must divide the channel count or be a multiple of the channel count that divides the total ring count. |
@@ -80,13 +81,14 @@ skips that entry and an explicit `device_list` overrides the environment.
 
 ## Environment Variables
 
-The four plugin settings below also accept their former `NIXL_UCX_` names
-when the corresponding `NIXL_PLUGIN_UCX_` setting is absent. Using a former
-name as a fallback logs a deprecation warning.
+The SGL, warning timeout, expected SONAME, and deepbind settings also accept
+their former `NIXL_UCX_` names when the corresponding `NIXL_PLUGIN_UCX_`
+setting is absent. Using a former name as a fallback logs a deprecation warning.
 
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
-| `NIXL_PLUGIN_UCX_SGL_ENABLE` | `true` with UCX SGL support, otherwise `false` | Enables scatter-gather list (SGL) offload for writes on builds with SGL support. |
+| `NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE` | unset | Overrides `ucx_error_handling_mode` when set to a supported mode. Invalid values are ignored with a warning. |
+| `NIXL_PLUGIN_UCX_SGL_ENABLE` | `true` with UCX SGL support, otherwise `false` | Enables scatter-gather list (SGL) offload for reads and writes on supported builds. Failover disables SGL offload. |
 | `NIXL_PLUGIN_UCX_WARNING_TIMEOUT` | `5000` ms | Warning interval while NIXL retries remote device memory-list creation on `UCS_ERR_NOT_CONNECTED`. Use integer milliseconds, such as `10000`. |
 | `NIXL_PLUGIN_UCX_EXPECTED_SONAME` | unset | A nonempty value must appear in the library path for `ucp_get_version_string` or plugin initialization fails. |
 | `NIXL_PLUGIN_UCX_DEEPBIND` | `false` | Requests `RTLD_DEEPBIND` for the dynamic UCX plugin on platforms that support it. An invalid boolean value logs a warning and enables the flag. |
@@ -103,9 +105,8 @@ With the default plugin selection, Meson builds the plugin when it finds UCX.
 Point the build at a custom UCX installation with
 `meson setup <build_dir> -Ducx_path=/path/to/ucx`. See the
 [UCX build options](../../../fern/docs/pages/user-guide/backends/ucx.md#build-options).
-UCX SGL support is detected at compile time (it requires the
-`ucp_dt_local_sgl_t` type) and enables the write-path SGL offload by default
-(`NIXL_PLUGIN_UCX_SGL_ENABLE`).
+Meson checks for the `ucp_dt_local_sgl_t` type to detect UCX SGL support at
+build time.
 
 ## Example Usage
 
