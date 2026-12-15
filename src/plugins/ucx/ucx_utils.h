@@ -44,6 +44,10 @@ inline constexpr std::string_view nixl_ucx_err_handling_param_name = "ucx_error_
 inline constexpr ucp_err_handling_mode_t nixl_ucx_default_err_handling_mode =
     UCP_ERR_HANDLING_MODE_PEER;
 inline constexpr std::string_view nixl_ucx_vram_memtype_hint_param_name = "ucx_vram_memtype_hint";
+inline constexpr std::string_view nixl_ucx_num_device_channels_param_name =
+    "ucx_num_device_channels";
+inline constexpr unsigned nixl_ucx_default_num_device_channels = 4;
+inline constexpr std::string_view nixl_ucx_device_api_param_name = "device_api";
 
 // The API `ucp_context_query(ctx, &attr)` sets `UCS_MEMORY_TYPE_RDMA` in `attr.memory_types`
 // field only from UCX 1.22
@@ -209,7 +213,8 @@ public:
         const std::string &engine_conf = "",
         const std::string &name = "",
         nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy = nixl_ucx_vram_memtype_hint_t::AUTO,
-        ucp_err_handling_mode_t err_handling_mode = UCP_ERR_HANDLING_MODE_PEER);
+        ucp_err_handling_mode_t err_handling_mode = UCP_ERR_HANDLING_MODE_PEER,
+        bool device_api = true);
     nixlUcxContext(nixlUcxContext &&) = delete;
     nixlUcxContext(const nixlUcxContext &) = delete;
 
@@ -330,6 +335,14 @@ get_ucx_backend_common_options();
  */
 [[nodiscard]] bool
 isFailoverErrHandlingMode(ucp_err_handling_mode_t mode) noexcept;
+
+/**
+ * @brief Error-handling mode from the NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE config option
+ *
+ * Returns @a mode when the option is not set or invalid.
+ */
+[[nodiscard]] ucp_err_handling_mode_t
+ucx_err_mode(ucp_err_handling_mode_t mode = nixl_ucx_default_err_handling_mode);
 
 [[nodiscard]] std::string_view
 ucx_err_mode_to_string(ucp_err_handling_mode_t t);

@@ -93,3 +93,18 @@ def test_compute_time_uses_attention_width_for_explicit_head_dim():
     S, H, L = 1000, 2048, 48
     attn_width = 32 * 128
     assert _compute_time(model, isl=S) == 4 * S**2 * attn_width * L + 16 * S * H**2 * L
+
+
+def test_batched_compute_time_squares_each_sequence_over_attention_width():
+    # Attention is per request: two requests cost isl_1² + isl_2², not (sum)².
+    model = matgen.PREDEFINED_MODELS["qwen3-30B"]
+    H, L, attn_width = 2048, 48, 32 * 128
+    batch = matgen.Batch(
+        user_requests=[matgen.UserRequest(isl=1000), matgen.UserRequest(isl=3000)]
+    )
+    got = matgen.estimate_compute_time(
+        batch, model, matgen.WorkerConfig(tp=1), flops_per_gpu=1.0
+    )
+    attn = 4 * (1000**2 + 3000**2) * attn_width * L
+    mlp = 16 * 4000 * H**2 * L
+    assert got == attn + mlp

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import pickle
 import sys
+import threading
 from enum import Enum
 from typing import TYPE_CHECKING, Optional, Union
 
@@ -144,6 +145,92 @@ class nixl_xfer_handle:
 
 # Opaque handle for backend can be just int, as it's not passed to the user
 nixl_backend_handle = int
+
+
+class nixl_notification_monitor:
+    """Wait on notifications that agents route to it by byte prefix.
+
+    Subscribe with nixl_agent.add_notif_monitor(), then drain with wait_any().
+    The queue is unbounded, like the agent's own notification queue. The
+    monitor keeps each subscribed agent alive until its subscriptions are
+    removed or the monitor is closed.
+    """
+
+    __slots__ = ("_monitor", "_lock", "_subscribed")
+
+    def __init__(self) -> None:
+        self._monitor = nixlBind._NotificationMonitor()
+        # The native subscriptions refer to these agents. The lock pairs each
+        # native subscription change with its update here, since the native
+        # calls release the GIL.
+        self._lock = threading.Lock()
+        self._subscribed: dict[tuple[int, bytes], nixl_agent] = {}
+
+    def __enter__(self) -> nixl_notification_monitor:
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        # Deregister while the subscribed agents are still referenced.
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def fd(self) -> int:
+        """Borrow the eventfd for poll or an event loop.
+
+        When it becomes readable, drain the monitor with wait_any(timeout_ms=0)
+        instead of reading it. Raises RuntimeError after close().
+        """
+        return self._monitor.fd()
+
+    def fileno(self) -> int:
+        """Same as fd(), for select and asyncio."""
+        return self._monitor.fd()
+
+    def wait_any(self, timeout_ms: int = -1) -> list[tuple[str, str, bytes]]:
+        """Return all queued (local_agent, remote_agent, message) tuples.
+
+        Waits until at least one notification is queued. timeout_ms=0 drains
+        without blocking, -1 waits indefinitely, and a timeout returns an empty
+        list. Raises RuntimeError when the monitor is closed. Use one consumer
+        per monitor.
+        """
+        return self._monitor.wait_any(timeout_ms)
+
+    def close(self) -> None:
+        """Remove all subscriptions and discard queued notifications.
+
+        Wakes a blocked wait_any() with RuntimeError and releases the eventfd.
+        Closing twice is allowed.
+        """
+        with self._lock:
+            self._monitor.close()
+            self._subscribed.clear()
+
+    def _subscribe(self, agent: nixl_agent, prefix: bytes) -> None:
+        key = (id(agent), bytes(prefix))
+        with self._lock:
+            # Keep the agent alive before the native subscription refers to it.
+            # A rejected duplicate keeps the existing subscription's entry.
+            tracked = key in self._subscribed
+            self._subscribed[key] = agent
+            try:
+                agent.agent.addNotifMonitor(self._monitor, agent.name, prefix)
+            except BaseException:
+                if not tracked:
+                    del self._subscribed[key]
+                raise
+
+    def _unsubscribe(self, agent: nixl_agent, prefix: bytes) -> bool:
+        with self._lock:
+            removed = agent.agent.removeNotifMonitor(self._monitor, prefix)
+            if removed:
+                self._subscribed.pop((id(agent), bytes(prefix)), None)
+            return removed
 
 
 class nixl_thread_sync_t(Enum):
@@ -413,6 +500,28 @@ class nixl_agent:
             )
             return {}
 
+    def get_backend_capabilities(self, backend: str) -> list[str]:
+        """Get the capabilities of a backend.
+        Here, a backend means an initialized plugin. Capabilities belong to the
+        initialized backend and can depend on its initialization parameters.
+
+        Args:
+            backend: Name of the backend.
+
+        Returns:
+            List of capability names, such as "REMOTE" for operations with other
+            agents, "LOCAL" for operations within this agent, "NOTIF" for
+            notifications, "TRACE_CONTEXT" for carrying trace context,
+            "XFER_CANCEL" for canceling in-flight transfers, and
+            "NOTIF_CALLBACK" for delivering notifications to monitors.
+        """
+        if backend not in self.backends:
+            logger.warning(
+                "Backend %s not instantiated to get its capabilities.", backend
+            )
+            return []
+        return self.agent.getBackendCapabilities(self.backends[backend])
+
     def create_backend(self, backend: str, initParams: dict[str, str] = {}):
         """Initialize a backend with the specified initialization parameters, described above.
 
@@ -493,7 +602,9 @@ class nixl_agent:
 
         return self.agent.queryMem(reg_descs, self.backends[backend])
 
-    def make_connection(self, remote_agent: str, backends: list[str] = []):
+    def make_connection(
+        self, remote_agent: Union[str, bytes], backends: list[str] = []
+    ):
         """Proactively establish a connection with a remote agent,
         which will reduce the time spent in the first transfer between the two agents.
         NIXL will establish the connection for all the backends that talk to that remote
@@ -639,7 +750,7 @@ class nixl_agent:
         operation: str,
         local_descs: nixlBind.nixlXferDList,
         remote_descs: nixlBind.nixlXferDList,
-        remote_agent: str,
+        remote_agent: Union[str, bytes],
         notif_msg: bytes = b"",
         backends: list[str] = [],
     ) -> nixl_xfer_handle:
@@ -742,7 +853,8 @@ class nixl_agent:
 
         Returns:
             nixlXferTraceInfo object, or None if the request has no trace identity, such as
-            when no tracing backend was active at its creation, or if the handle was released.
+            when no tracing backend was active at its creation, if its latest post was not
+            recorded, or if the handle was released.
         """
         if handle._released:
             return None
@@ -851,6 +963,33 @@ class nixl_agent:
     def release_mem_view(self, mvh: int) -> None:
         self.agent.releaseMemView(mvh)
 
+    def add_notif_monitor(
+        self, monitor: nixl_notification_monitor, prefix: bytes
+    ) -> None:
+        """Route notifications matching a byte prefix to the given monitor.
+
+        Registration can happen before backend creation. Delivery depends on
+        the receiving backend's callback support and progress.
+
+        Prefixes of an agent must be disjoint, and b"" adds the default route for
+        messages with no matching prefix. A prefix that overlaps an existing one,
+        or a second default, raises nixlInvalidParamError. Remove the existing
+        subscription first to replace it.
+        The monitor keeps this agent alive until the subscription is removed.
+        Closing or dropping the monitor removes all its subscriptions.
+        """
+        monitor._subscribe(self, prefix)
+
+    def remove_notif_monitor(
+        self, monitor: nixl_notification_monitor, prefix: bytes
+    ) -> bool:
+        """Remove this agent's subscription of the monitor to exactly this prefix.
+
+        Return False if the monitor has no such subscription. Already queued
+        notifications remain available on the monitor.
+        """
+        return monitor._unsubscribe(self, prefix)
+
     def get_new_notifs(self, backends: list[str] = []) -> dict[str, list[bytes]]:
         """Get new notifications that have come to the agent.
 
@@ -884,7 +1023,7 @@ class nixl_agent:
 
     def check_remote_xfer_done(
         self,
-        remote_agent_name: str,
+        remote_agent_name: Union[str, bytes],
         lookup_tag: bytes,
         backends: list[str] = [],
         tag_is_prefix=True,
@@ -893,7 +1032,7 @@ class nixl_agent:
         Will only remove the notification that is found.
 
         Args:
-            remote_agent_name: Name of the remote agent.
+            remote_agent_name: Text name or UTF-8 bytes returned by add_remote_agent.
             lookup_tag: A tag to match against available messages in the notification map.
                 The tag Can be the same as the entire expected message.
             backends: Optional list of backend names to limit which backends are checked for notifications.
@@ -906,6 +1045,12 @@ class nixl_agent:
         for backend_string in backends:
             handle_list.append(self.backends[backend_string])
         self.notifs = self.agent.getNotifs(self.notifs, handle_list)  # Adds new notifs
+        if isinstance(remote_agent_name, bytes):
+            try:
+                remote_agent_name = remote_agent_name.decode("utf-8")
+            except UnicodeDecodeError:
+                # Notification keys from the binding are UTF-8 text.
+                return False
         found = False
         message = None
 
@@ -922,7 +1067,10 @@ class nixl_agent:
         return found
 
     def send_notif(
-        self, remote_agent_name: str, notif_msg: bytes, backend: Optional[str] = None
+        self,
+        remote_agent_name: Union[str, bytes],
+        notif_msg: bytes,
+        backend: Optional[str] = None,
     ):
         """Send a standalone notification to a remote agent, not bound to a transfer.
 
@@ -967,7 +1115,7 @@ class nixl_agent:
             handle_list.append(self.backends[backend_string])
         return self.agent.getLocalPartialMD(descs, inc_conn_info, handle_list)
 
-    def add_remote_agent(self, metadata: bytes) -> str:
+    def add_remote_agent(self, metadata: bytes) -> bytes:
         """Add a remote agent using its metadata. After this call, current agent can
         initiate transfers towards the remote agent.
 
@@ -975,12 +1123,12 @@ class nixl_agent:
             metadata: Metadata of the remote agent, received out-of-band in bytes.
 
         Returns:
-            Name of the added remote agent.
+            Name of the added remote agent as bytes.
         """
         agent_name = self.agent.loadRemoteMD(metadata)
         return agent_name
 
-    def remove_remote_agent(self, agent: str) -> bool:
+    def remove_remote_agent(self, agent: Union[str, bytes]) -> bool:
         """Remove a remote agent. After this call, current agent cannot initiate
         transfers towards the remote agent specified in the call anymore.
         This call will also result in a disconnect between the two agents.
@@ -1043,7 +1191,7 @@ class nixl_agent:
 
     def fetch_remote_metadata(
         self,
-        remote_agent: str,
+        remote_agent: Union[str, bytes],
         ip_addr: str = "",
         port: int = DEFAULT_COMM_PORT,
         label: str = "",
@@ -1068,7 +1216,7 @@ class nixl_agent:
         self.agent.invalidateLocalMD(ip_addr, port)
 
     def check_remote_metadata(
-        self, agent: str, descs: nixlBind.nixlXferDList = None
+        self, agent: Union[str, bytes], descs: nixlBind.nixlXferDList = None
     ) -> bool:
         """Check if the remote metadata for a specific agent is available.
         When partial metadata methods are used, the descriptor list in question can be specified.

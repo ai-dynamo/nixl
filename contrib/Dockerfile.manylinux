@@ -91,6 +91,7 @@ ARG ABSL_TAG="20260526.0"
 ARG GRPC_TAG="v1.85.0"
 ARG HIREDIS_VERSION="1.4.0"
 ARG LIBURING_VERSION="2.14"
+ARG WQS_MOCK_REF="9c7b464a8e2c0ba9f333846cb57b578cad9294b8"
 ARG WGET_RETRY_OPTS="--tries=10 --waitretry=15 --retry-connrefused --retry-on-http-error=429,500,502,503,504 --no-http-keep-alive --timeout=30 --read-timeout=60"
 ARG NPROC
 
@@ -195,6 +196,25 @@ RUN cd /tmp && \
     ldconfig && \
     PKG_CONFIG_PATH=/usr/local/lib/pkgconfig pkg-config --atleast-version=1.0.1 hiredis && \
     rm -rf "/tmp/hiredis-${HIREDIS_VERSION}" "/tmp/hiredis-${HIREDIS_VERSION}.tar.gz"
+
+# Build the WQS plugin into the wheel: install the public WQS mock SDK (shared_client.h + libwqs_store.so), whose
+# headers are layout-identical to the production SDK's, so meson finds them in /usr/local and builds
+# libplugin_WQS.so. libwqs_store is excluded from the wheel (build-wheel.sh AUDITWHEEL_EXCLUDES); at runtime the
+# plugin loads the production libwqs_store.so from the user's WQS SDK installation.
+RUN wget -q ${WGET_RETRY_OPTS} "https://github.com/expontech/wqs_mock/archive/${WQS_MOCK_REF}.tar.gz" \
+        -O "/tmp/wqs_mock-${WQS_MOCK_REF}.tar.gz" && \
+    tar -xzf "/tmp/wqs_mock-${WQS_MOCK_REF}.tar.gz" -C /tmp && \
+    cd "/tmp/wqs_mock-${WQS_MOCK_REF}" && \
+    cmake -S . -B build \
+        -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DWQS_MOCK_BUILD_LEGACY=OFF && \
+    cmake --build build -j"${NPROC:-$(nproc)}" && \
+    ctest --test-dir build --output-on-failure && \
+    cmake --install build && \
+    ldconfig && \
+    rm -rf "/tmp/wqs_mock-${WQS_MOCK_REF}" "/tmp/wqs_mock-${WQS_MOCK_REF}.tar.gz"
 
 # Build Abseil from source (required for absl/log).
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone https://github.com/abseil/abseil-cpp.git && \
@@ -333,12 +353,15 @@ RUN cd /tmp && \
     ldconfig && \
     rm -rf "/tmp/liburing-liburing-${LIBURING_VERSION}" "/tmp/liburing-${LIBURING_VERSION}.tar.gz"
 
-# DOCA 3.6.0 SDK packages (compile/link-time only; libdoca* is excluded by auditwheel).
+# DOCA SDK packages of the release pinned in contrib/doca.env (compile/link-time only;
+# libdoca* is excluded by auditwheel).
 # doca-sdk-kv is only published in the rhel9 repo (requires glibc <= 2.14, compatible with EL8).
-RUN dnf install -y libnl3-devel && \
+COPY contrib/doca.env /tmp/doca.env
+RUN . /tmp/doca.env && \
+    dnf install -y libnl3-devel && \
     DOCA_ARCH=$([ "$ARCH" = "aarch64" ] && echo arm64-sbsa || echo x86_64) && \
-    DOCA_BASE="https://linux.mellanox.com/public/repo/doca/3.6.0" && \
-    DOCA_VER="3.6.0084-1" && \
+    DOCA_BASE="https://linux.mellanox.com/public/repo/doca/${DOCA_RELEASE}" && \
+    DOCA_VER="${DOCA_SDK_VERSION}" && \
     mkdir -p /tmp/doca-rpms && cd /tmp/doca-rpms && \
     for pkg in \
         doca-sdk-common-${DOCA_VER}.el8.${ARCH}.rpm \
@@ -351,8 +374,8 @@ RUN dnf install -y libnl3-devel && \
         doca-sdk-gpunetio-devel-${DOCA_VER}.el9.${ARCH}.rpm \
         doca-sdk-telemetry-exporter-${DOCA_VER}.el8.${ARCH}.rpm \
         doca-sdk-telemetry-exporter-devel-${DOCA_VER}.el8.${ARCH}.rpm \
-        collectx-clxapi-1.27.4-1.${ARCH}.rpm \
-        collectx-clxapidev-1.27.4-1.${ARCH}.rpm; do \
+        collectx-clxapi-${DOCA_COLLECTX_VERSION}.${ARCH}.rpm \
+        collectx-clxapidev-${DOCA_COLLECTX_VERSION}.${ARCH}.rpm; do \
         wget -q ${WGET_RETRY_OPTS} "${DOCA_BASE}/rhel8/${DOCA_ARCH}/Packages/${pkg}" || exit 1; \
     done && \
     for pkg in \
@@ -363,11 +386,11 @@ RUN dnf install -y libnl3-devel && \
     rpm -ivh --nodeps /tmp/doca-rpms/*.rpm && \
     rm -rf /tmp/doca-rpms && \
     # Stage FlexIO SDK and dpacc RPMs where nixl-ci-compile-ucx-plugin expects them.
-    mkdir -p /usr/share/doca-host-3.6.0/repo/Packages && \
+    mkdir -p /usr/share/doca-host-${DOCA_RELEASE}/repo/Packages && \
     for pkg in \
-        flexio-sdk-26.10.3392-1.el8.${ARCH}.rpm \
-        dpacc-3.0.0.521-1.el8.${ARCH}.rpm; do \
-        wget -q ${WGET_RETRY_OPTS} -P /usr/share/doca-host-3.6.0/repo/Packages "${DOCA_BASE}/rhel8/${DOCA_ARCH}/Packages/${pkg}" || exit 1; \
+        flexio-sdk-${DOCA_FLEXIO_SDK_VERSION}.el8.${ARCH}.rpm \
+        dpacc-${DOCA_DPACC_VERSION}.el8.${ARCH}.rpm; do \
+        wget -q ${WGET_RETRY_OPTS} -P /usr/share/doca-host-${DOCA_RELEASE}/repo/Packages "${DOCA_BASE}/rhel8/${DOCA_ARCH}/Packages/${pkg}" || exit 1; \
     done && \
     pkg-config --cflags --libs doca-gpunetio && \
     pkg-config --cflags --libs doca-telemetry-exporter && \
