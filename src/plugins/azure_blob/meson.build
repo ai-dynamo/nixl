@@ -36,14 +36,13 @@ else
     warning('Azure SDK dependencies not found, skipping AZURE_BLOB plugin build')
     subdir_done()
 endif
-azure_deps += [dependency('asio', required: true)]
+azure_deps += [dependency('asio', version: '>=1.38.2', required: true, fallback: ['asio'])]
 
 if 'AZURE_BLOB' in static_plugins
     azure_blob_backend_lib = static_library(
         'AZURE_BLOB',
         azure_sources,
         dependencies: azure_deps,
-        cpp_args: compile_defs + compile_flags,
         include_directories: [nixl_inc_dirs, utils_inc_dirs],
         install: false,
         name_prefix: 'libplugin_')  # Custom prefix for plugin libraries
@@ -52,7 +51,7 @@ else
         'AZURE_BLOB',
         azure_sources,
         dependencies: azure_deps,
-        cpp_args: compile_defs + ['-fPIC'],
+        cpp_args: ['-fPIC'],
         include_directories: [nixl_inc_dirs, utils_inc_dirs],
         install: true,
         name_prefix: 'libplugin_',  # Custom prefix for plugin libraries
@@ -66,4 +65,6 @@ else
     endif
 endif
 
-azure_blob_backend_interface = declare_dependency(link_with: azure_blob_backend_lib)
+azure_blob_backend_interface = declare_dependency(
+    link_with: azure_blob_backend_lib,
+    dependencies: dependency('asio', version: '>=1.38.2', required: true, fallback: ['asio']))

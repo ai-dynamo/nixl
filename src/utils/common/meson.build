@@ -18,6 +18,7 @@ tomlplusplus_dep = dependency('tomlplusplus', required: true, default_options: [
 nixl_common_inc = include_directories('.')
 
 nixl_common_deps = [
+    thread_dep,
     absl_log_dep,
     absl_log_initialize_dep,
     absl_flat_hash_map_dep,
@@ -26,7 +27,7 @@ nixl_common_deps = [
     absl_statusor_dep,
     absl_synchronization_dep,
     tomlplusplus_dep,
-    dependency('asio', required: true),
+    dependency('asio', version: '>=1.38.2', required: true, fallback: ['asio']),
 ]
 
 # Get git commit hash

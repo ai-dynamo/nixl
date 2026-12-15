@@ -44,24 +44,17 @@ namespace {
     }
 
     void
-    setCorrelation(nvtxEventAttributes_t &ev, const std::uint64_t correlation_id) noexcept {
-        ev.payloadType = NVTX_PAYLOAD_TYPE_UNSIGNED_INT64;
-        ev.payload.ullValue = correlation_id;
+    setCorrelation(nvtxEventAttributes_t &ev, const std::uint64_t request_id) noexcept {
+        if (request_id != 0) {
+            ev.payloadType = NVTX_PAYLOAD_TYPE_UNSIGNED_INT64;
+            ev.payload.ullValue = request_id;
+        }
     }
 
     void
     applyCorrelation(nvtxEventAttributes_t &ev) noexcept {
         const correlation_stack_t &stack = correlationStack();
-        if (!stack.empty()) {
-            setCorrelation(ev, stack.top());
-        }
-    }
-
-    void
-    applyContext(nvtxEventAttributes_t &ev, const TraceContext &context) noexcept {
-        if (context.valid()) {
-            setCorrelation(ev, context.correlationId64());
-        }
+        setCorrelation(ev, stack.empty() ? 0 : stack.top());
     }
 
     void
@@ -73,64 +66,84 @@ namespace {
 
 } // namespace
 
-NvtxTraceBackend::NvtxTraceBackend(const std::string_view domain)
+NvtxTraceBackend::NvtxTraceBackend(const std::string_view domain,
+                                   const bool record_without_profiler)
     : domainName_(domain),
       domain_(nvtxDomainCreateA(domainName_.c_str())),
       schemaIds_(registerPayloadSchemas(domain_)),
-      registeredHandles_(registerSpanNames(domain_)) {}
+      registeredHandles_(registerSpanNames(domain_)),
+      recordWithoutProfiler_(record_without_profiler) {}
 
 NvtxTraceBackend::~NvtxTraceBackend() {
     nvtxDomainDestroy(domain_);
 }
 
 std::unique_ptr<SpanBackend>
-NvtxTraceBackend::beginSpan(const std::string_view name, const Kind kind) {
-    nvtxEventAttributes_t ev = eventForName(name, kind, domain_, registeredHandles_);
-    applyCorrelation(ev);
+NvtxTraceBackend::beginSpan(const Name name, const Kind kind) {
+    NvtxEvent ev;
+    eventForName(ev, name, kind, domain_, registeredHandles_);
+    applyCorrelation(ev.attributes);
     auto span = std::make_unique<NvtxSpan>(domain_, schemaIds_);
-    nvtxDomainRangePushEx(domain_, &ev);
+    nvtxDomainRangePushEx(domain_, &ev.attributes);
+    return span;
+}
+
+std::unique_ptr<SpanBackend>
+NvtxTraceBackend::beginContextSpan(const Name name,
+                                   const Kind kind,
+                                   const TraceIdentity &identity) {
+    NvtxEvent ev;
+    eventForName(ev, name, kind, domain_, registeredHandles_);
+    setCorrelation(ev.attributes, *identity.requestId);
+    auto span = std::make_unique<NvtxSpan>(domain_, schemaIds_);
+    nvtxDomainRangePushEx(domain_, &ev.attributes);
     return span;
 }
 
 void
-NvtxTraceBackend::mark(const std::string_view name, const Kind kind) {
-    nvtxEventAttributes_t ev = eventForName(name, kind, domain_, registeredHandles_);
-    applyCorrelation(ev);
-    nvtxDomainMarkEx(domain_, &ev);
-}
-
-void
-NvtxTraceBackend::emitSpan(const std::string_view name,
+NvtxTraceBackend::emitSpan(const Name name,
                            const Kind kind,
-                           const TraceContext &context,
+                           const TraceIdentity &identity,
                            const nixlTime::us_t start,
                            const nixlTime::us_t end,
                            const std::span<const Attribute> attrs) {
-    nvtxEventAttributes_t ev = eventForName(name, kind, domain_, registeredHandles_);
-    applyContext(ev, context);
+    NvtxEvent ev;
+    eventForName(ev, name, kind, domain_, registeredHandles_);
+    setCorrelation(ev.attributes, *identity.requestId);
     NvtxSpan range(domain_, schemaIds_);
-    nvtxDomainRangePushEx(domain_, &ev);
-    range.addAttribute("nixl.start_us", static_cast<std::int64_t>(start));
-    range.addAttribute("nixl.end_us", static_cast<std::int64_t>(end));
+    nvtxDomainRangePushEx(domain_, &ev.attributes);
+    range.addAttribute(AttributeKey::NixlStartUs, static_cast<std::int64_t>(start));
+    range.addAttribute(AttributeKey::NixlEndUs, static_cast<std::int64_t>(end));
     addAttributes(range, attrs);
 }
 
 void
-NvtxTraceBackend::emitEvent(const std::string_view name,
+NvtxTraceBackend::emitContextSpan(const Name name,
+                                  const Kind kind,
+                                  const TraceIdentity &identity,
+                                  const nixlTime::us_t start,
+                                  const nixlTime::us_t end,
+                                  const std::span<const Attribute> attrs) {
+    emitSpan(name, kind, identity, start, end, attrs);
+}
+
+void
+NvtxTraceBackend::emitEvent(const Name name,
                             const Kind kind,
-                            const TraceContext &context,
+                            const TraceIdentity &identity,
                             nixlTime::us_t,
                             const std::span<const Attribute> attrs) {
-    nvtxEventAttributes_t ev = eventForName(name, kind, domain_, registeredHandles_);
-    applyContext(ev, context);
+    NvtxEvent ev;
+    eventForName(ev, name, kind, domain_, registeredHandles_);
+    setCorrelation(ev.attributes, *identity.requestId);
     NvtxSpan range(domain_, schemaIds_);
-    nvtxDomainRangePushEx(domain_, &ev);
+    nvtxDomainRangePushEx(domain_, &ev.attributes);
     addAttributes(range, attrs);
 }
 
 void
-NvtxTraceBackend::pushContext(const TraceContext &context) {
-    correlationStack().push(context.correlationId64());
+NvtxTraceBackend::pushContext(const TraceIdentity &identity) {
+    correlationStack().push(*identity.requestId);
 }
 
 void

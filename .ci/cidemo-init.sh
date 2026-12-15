@@ -11,6 +11,7 @@ CI_FILES=(
     ".gitlab/build.sh"
     ".ci/scripts/common.sh"
     "contrib/Dockerfile.manylinux"
+    "contrib/doca.env"
 )
 
 # Matrix YAML files that contain the CI_MANAGED placeholder.
@@ -19,9 +20,11 @@ CI_FILES=(
 YAML_FILES=(
     ".ci/jenkins/lib/build-matrix.yaml"
     ".ci/jenkins/lib/test-matrix.yaml"
+    ".ci/jenkins/lib/test-cmx-matrix.yaml"
     ".ci/jenkins/lib/test-dl-matrix.yaml"
     ".ci/jenkins/lib/test-vr-matrix.yaml"
     ".ci/jenkins/lib/test-dl-ep-matrix.yaml"
+    ".ci/jenkins/lib/test-vr-ep-matrix.yaml"
     ".ci/jenkins/lib/test-sanitizer-matrix.yaml"
     ".ci/jenkins/lib/build-wheel-matrix.yaml"
 )
@@ -44,16 +47,17 @@ for yaml in "${YAML_FILES[@]}"; do
     echo "Patched: $yaml"
 done
 
-# --- nixl-ci-build-wheel-nightly -------------------------------------------
+# --- nixl-build-wheel -------------------------------------------
 # The nightly builds its wheel_base images through runs_on_dockers so the deps
-# compile once per arch and CUDA major instead of once per matrix cell. Those
+# compile once per arch instead of once per matrix cell. Those
 # images are built before any step runs, so their tag cannot be set by a step -
 # and it has to be unique per run, both because the nightly rebuilds them every
 # time and so they cannot collide with the CI_IMAGE_TAG-keyed image that per-PR
 # builds cache on.
-NIGHTLY_YAML=".ci/jenkins/lib/build-wheel-nightly-matrix.yaml"
+NIGHTLY_YAML=".ci/jenkins/lib/build-wheel-publish-matrix.yaml"
 if grep -q 'NIGHTLY_MANAGED_WHEEL_BASE_TAG' "$NIGHTLY_YAML" 2>/dev/null; then
-    WHEEL_BASE_TAG="nightly-${BUILD_NUMBER:-0}"
+    TAG_PREFIX="$([ "${PUBLISH_DIR:-}" = staging ] && echo staging || echo nightly)"
+    WHEEL_BASE_TAG="$TAG_PREFIX-${BUILD_NUMBER:-0}"
     sed -i "s|NIGHTLY_MANAGED_WHEEL_BASE_TAG|${WHEEL_BASE_TAG}|" "$NIGHTLY_YAML"
     echo "Patched: $NIGHTLY_YAML (wheel_base tag ${WHEEL_BASE_TAG})"
 fi
