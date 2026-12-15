@@ -35,6 +35,19 @@ def test_explicit_head_dim_sizes_the_kv_cache():
     assert model.bytes_per_token() == 2 * 128 * 4 * 48 * 2
 
 
+@pytest.mark.parametrize("head_dim", [0, -128])
+def test_non_positive_head_dim_is_rejected(head_dim):
+    with pytest.raises(ValueError, match="head_dim must be a positive integer"):
+        matgen.ModelConfig(
+            hidden_size=2048, num_layers=2, num_heads=8, head_dim=head_dim
+        )
+
+
+def test_resolved_head_dim_matches_the_default():
+    model = matgen.ModelConfig(hidden_size=4096, num_layers=2, num_heads=32)
+    assert model.resolved_head_dim == model.head_dim == 128
+
+
 def test_explicit_head_dim_without_gqa():
     model = matgen.ModelConfig(
         hidden_size=2048, num_layers=2, num_heads=8, head_dim=128, dtype_size=1

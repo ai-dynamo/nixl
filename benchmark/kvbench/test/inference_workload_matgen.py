@@ -86,12 +86,15 @@ class ModelConfig:
     def __post_init__(self):
         if self.head_dim is None:
             self.head_dim = self.hidden_size // self.num_heads
+        elif self.head_dim < 1:
+            raise ValueError(
+                f"head_dim must be a positive integer, got {self.head_dim}"
+            )
 
     @property
     def resolved_head_dim(self) -> int:
-        """head_dim as a plain int (explicit value or hidden_size // num_heads)."""
-        if self.head_dim is None:
-            return self.hidden_size // self.num_heads
+        """head_dim as a plain int; __post_init__ already filled in the default."""
+        assert self.head_dim is not None
         return self.head_dim
 
     def bytes_per_token(self):
@@ -832,7 +835,7 @@ if __name__ == "__main__":
     )
     @click.option(
         "--head-dim",
-        type=int,
+        type=click.IntRange(min=1),
         default=None,
         help="Attention head size (for custom model); defaults to hidden_size // num_heads",
     )
