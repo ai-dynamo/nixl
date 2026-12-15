@@ -38,6 +38,11 @@ public:
 
     ~impl() override;
 
+    [[nodiscard]] const nixlAgent &
+    agent() const noexcept {
+        return agent_;
+    }
+
     [[nodiscard]] int
     fd() const noexcept {
         return fd_;

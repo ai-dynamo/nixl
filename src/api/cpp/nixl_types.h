@@ -349,7 +349,8 @@ struct [[gnu::abi_tag("v2")]] nixlAgentOptionalArgs {
 
     /**
      * @var monitor Completion monitor to attach the transfer posted by postXferReq to.
-     *              It must outlive the transfer request until that request is released.
+     *              It must be constructed with the posting agent and stay alive until
+     *              the transfer request is released.
      */
     nixlCompletionMonitor *monitor = nullptr;
 };

@@ -1269,6 +1269,24 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
         }
     }
 
+    nixlCompletionMonitor::impl *const monitor =
+        (extra_params && extra_params->monitor) ? extra_params->monitor->impl_.get() : nullptr;
+    if (monitor != nullptr) {
+        if (&monitor->agent() != this) {
+            NIXL_ERROR_FUNC << "completion monitor belongs to a different agent";
+            data->addErrorTelemetry(NIXL_ERR_INVALID_PARAM);
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        // TODO: for such a backend the monitor wait could poll getXferStatus instead of failing
+        if (!req_hndl->engine->supportsCapability(nixl_backend_capability_t::COMPLETION)) {
+            NIXL_ERROR_FUNC << "the selected backend '" << req_hndl->engine->getType()
+                            << "' does not support completion monitors";
+            data->addErrorTelemetry(NIXL_ERR_NOT_SUPPORTED);
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
+        opt_args.callback = req_hndl;
+    }
+
     // Carrying over notification from xfer handle creation time
     if (req_hndl->hasNotif) {
         opt_args.notifMsg = req_hndl->notifMsg;
@@ -1291,21 +1309,6 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
         req_hndl->hasNotif = opt_args.hasNotif;
     }
 
-    nixlCompletionMonitor::impl *const monitor =
-        (extra_params && extra_params->monitor) ? extra_params->monitor->impl_.get() : nullptr;
-    if (monitor != nullptr) {
-        // TODO: for such a backend the monitor wait could poll getXferStatus instead of failing
-        if (!req_hndl->engine->supportsCapability(nixl_backend_capability_t::COMPLETION)) {
-            NIXL_ERROR_FUNC << "the selected backend '" << req_hndl->engine->getType()
-                            << "' does not support completion monitors";
-            data->addErrorTelemetry(NIXL_ERR_NOT_SUPPORTED);
-            return NIXL_ERR_NOT_SUPPORTED;
-        }
-        opt_args.callback = req_hndl;
-    }
-    // Set before the post, because the backend can report the completion during the post
-    nixlCompletionMonitor::impl *const prev_monitor = req_hndl->monitor_.exchange(monitor);
-
     NIXL_TRACE_POST_SPAN(span,
                          req_hndl->traceable_,
                          extra_params,
@@ -1320,7 +1323,11 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
         req_hndl->timer = *timer;
     }
 
-    // If status is not NIXL_IN_PROG we can repost,
+    // The backend can report completion during postXfer.
+    if (auto *const prev_monitor = req_hndl->monitor_.exchange(monitor)) {
+        prev_monitor->detach(req_hndl);
+    }
+
     req_hndl->setStatus(req_hndl->engine->postXfer(req_hndl->backendOp,
                                                    req_hndl->initiatorDescs,
                                                    req_hndl->targetDescs,
@@ -1328,19 +1335,8 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
                                                    req_hndl->backendHandle,
                                                    &opt_args));
 
-    // A successful post attaches the request to its monitor and detaches it from a previous one
-    if (req_hndl->status >= 0) {
-        if (prev_monitor != nullptr) {
-            prev_monitor->detach(req_hndl);
-        }
-        if (monitor != nullptr) {
-            monitor->attach(req_hndl);
-        }
-    } else {
-        req_hndl->monitor_ = prev_monitor;
-    }
-
     if (req_hndl->status < 0) {
+        req_hndl->monitor_ = nullptr;
         if (req_hndl->status == NIXL_ERR_REMOTE_DISCONNECT) {
             NIXL_ERROR_FUNC << "remote agent '" << req_hndl->remoteAgent
                             << "' was disconnected after transfer request creation";
@@ -1351,6 +1347,8 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
                             << "' failed to post the transfer request with status "
                             << req_hndl->status;
         }
+    } else if (monitor != nullptr) {
+        monitor->attach(req_hndl);
     }
 
     if (data->telemetry_) {

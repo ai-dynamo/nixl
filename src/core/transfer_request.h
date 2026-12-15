@@ -17,6 +17,7 @@
 #ifndef NIXL_SRC_CORE_TRANSFER_REQUEST_H
 #define NIXL_SRC_CORE_TRANSFER_REQUEST_H
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
