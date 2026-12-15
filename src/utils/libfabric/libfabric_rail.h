@@ -643,6 +643,9 @@ private:
     struct fid_cq *cq; // from rail_cqs[rail_id]
     struct fid_av *av; // from rail_avs[rail_id]
     struct fid_eq *eq; // nullptr if the provider refused it
+    // EFA (fabric "efa" or "efa-direct", provider "efa") writes the EQ only for errors it can't
+    // report on the CQ, so any EQ entry is fatal. Other providers' entries are logged only.
+    bool abort_on_eq_event_;
 
     // Serializes every libfabric call on this rail's endpoint, CQ, AV and EQ. The rail opens its
     // domain with FI_THREAD_COMPLETION, under which the provider takes no locks for these
@@ -701,6 +704,10 @@ private:
 
     void
     pollForCompletions();
+
+    /** Read and log the EQ; aborts on any entry if abort_on_eq_event_. Caller holds ep_mutex_. */
+    void
+    progressEventQueue();
 
     /** Record that fi_addr belongs to agent_idx. Called from insertAddress(). */
     void

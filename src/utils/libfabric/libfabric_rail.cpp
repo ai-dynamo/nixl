@@ -439,6 +439,7 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
     cq = nullptr;
     av = nullptr;
     eq = nullptr;
+    abort_on_eq_event_ = (provider_name == "efa");
     memset(ep_name, 0, sizeof(ep_name));
 
     // Initialize all Libfabric resources for this rail
@@ -939,45 +940,8 @@ nixlLibfabricRail::progressCompletionAndEventQueues() {
             err_ret = fi_cq_readerr(cq, &err_entry, 0);
         }
 
-        // EFA writes EQ events during fi_cq_readfrom(); anything on the EQ is unrecoverable
-        if (eq) {
-            int eq_events = 0;
-            for (int i = 0; i < NIXL_LIBFABRIC_EQ_BATCH_SIZE; ++i) {
-                uint32_t event;
-                struct fi_eq_entry entry;
-                ssize_t rd = fi_eq_read(eq, &event, &entry, sizeof(entry), 0);
-                if (rd == -FI_EAGAIN) {
-                    break; // EQ is empty
-                }
-                ++eq_events;
-                if (rd == -FI_EAVAIL) {
-                    struct fi_eq_err_entry eq_err = {};
-                    ssize_t er = fi_eq_readerr(eq, &eq_err, 0);
-                    if (er < 0) {
-                        NIXL_FATAL << "EQ on rail " << rail_id << " has an error, but "
-                                   << "fi_eq_readerr failed: " << fi_strerror(-er) << ", aborting";
-                    }
-                    const char *prov_str =
-                        fi_eq_strerror(eq, eq_err.prov_errno, eq_err.err_data, nullptr, 0);
-                    NIXL_ERROR << "EQ error on rail " << rail_id << " (" << provider_name << ", "
-                               << device_name << "): " << (prov_str ? prov_str : "unknown")
-                               << " (err " << eq_err.err << ", prov_errno "
-                               << eq_err.prov_errno << ")";
-                } else if (rd >= 0) {
-                    NIXL_ERROR << "EQ event " << event << " on rail " << rail_id << " ("
-                               << provider_name << ", " << device_name << ")";
-                } else {
-                    // e.g. -FI_EOVERRUN; the EQ can't be read further
-                    NIXL_ERROR << "fi_eq_read failed on rail " << rail_id << ": "
-                               << fi_strerror(-rd);
-                    break;
-                }
-            }
-            if (eq_events > 0) {
-                NIXL_FATAL << "Unrecoverable libfabric event on rail " << rail_id << " ("
-                           << eq_events << " EQ event(s)), aborting";
-            }
-        }
+        // EFA writes EQ entries during fi_cq_readfrom(), so read the EQ right after it
+        progressEventQueue();
     }
     // CQ lock released here - completion is now local data
 
@@ -1046,6 +1010,52 @@ nixlLibfabricRail::progressCompletionAndEventQueues() {
 }
 
 void
+nixlLibfabricRail::progressEventQueue() {
+    if (!eq) {
+        return;
+    }
+    int eq_events = 0;
+    for (int i = 0; i < NIXL_LIBFABRIC_EQ_BATCH_SIZE; ++i) {
+        uint32_t event;
+        struct fi_eq_entry entry;
+        ssize_t rd = fi_eq_read(eq, &event, &entry, sizeof(entry), 0);
+        if (rd == -FI_EAGAIN) {
+            break; // EQ is empty
+        }
+        ++eq_events;
+        if (rd == -FI_EAVAIL) {
+            struct fi_eq_err_entry eq_err = {};
+            ssize_t er = fi_eq_readerr(eq, &eq_err, 0);
+            if (er < 0) {
+                if (abort_on_eq_event_) {
+                    NIXL_FATAL << "EQ on rail " << rail_id << " has an error, but "
+                               << "fi_eq_readerr failed: " << fi_strerror(-er) << ", aborting";
+                }
+                NIXL_ERROR << "EQ on rail " << rail_id << " has an error, but "
+                           << "fi_eq_readerr failed: " << fi_strerror(-er);
+                break;
+            }
+            const char *prov_str =
+                fi_eq_strerror(eq, eq_err.prov_errno, eq_err.err_data, nullptr, 0);
+            NIXL_ERROR << "EQ error on rail " << rail_id << " (" << provider_name << ", "
+                       << device_name << "): " << (prov_str ? prov_str : "unknown") << " (err "
+                       << eq_err.err << ", prov_errno " << eq_err.prov_errno << ")";
+        } else if (rd >= 0) {
+            NIXL_ERROR << "EQ event " << event << " on rail " << rail_id << " (" << provider_name
+                       << ", " << device_name << ")";
+        } else {
+            // e.g. -FI_EOVERRUN; the EQ can't be read further
+            NIXL_ERROR << "fi_eq_read failed on rail " << rail_id << ": " << fi_strerror(-rd);
+            break;
+        }
+    }
+    if (eq_events > 0 && abort_on_eq_event_) {
+        NIXL_FATAL << "Unrecoverable libfabric event on rail " << rail_id << " (" << eq_events
+                   << " EQ event(s)), aborting";
+    }
+}
+
+void
 nixlLibfabricRail::pollForCompletions() {
     struct fi_cq_data_entry cq_buf[NIXL_LIBFABRIC_CQ_BATCH_SIZE];
     fi_addr_t src_addrs[NIXL_LIBFABRIC_CQ_BATCH_SIZE];
@@ -1057,6 +1067,7 @@ nixlLibfabricRail::pollForCompletions() {
         if (cq_ret < 0 && cq_ret != -FI_EAGAIN) {
             fi_cq_readerr(cq, &err_entry, 0);
         }
+        progressEventQueue();
     }
     if (cq_ret > 0) {
         for (int c = 0; c < cq_ret; c++) {
