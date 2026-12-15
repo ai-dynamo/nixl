@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -190,32 +190,23 @@ get(const memViewElem &dst,
     const auto *remote = detail::asDeviceMemView(src.mvh);
     const auto *local = detail::asDeviceMemView(dst.mvh);
     const auto execution_mode = detail::executionMode<mode>(*remote);
-    if (execution_mode == exec_mode_t::PROXY) {
-        if (local->execution_mode != execution_mode) {
-            return NIXL_ERR_INVALID_PARAM;
-        }
-        const nixl_status_t submission_status =
-            proxy::get<level>({local->backend_memview, dst.index, dst.offset},
-                              {remote->backend_memview, src.index, src.offset},
-                              size,
-                              channel_id,
-                              flags,
-                              status);
-        detail::writeExecutionMode<level, mode>(status, submission_status, execution_mode);
-        return submission_status;
-    }
-    if (execution_mode != exec_mode_t::GPUNETIO_DIRECT) {
+    if (execution_mode != exec_mode_t::PROXY && execution_mode != exec_mode_t::GPUNETIO_DIRECT) {
         return NIXL_ERR_NOT_SUPPORTED;
     }
     if (local->execution_mode != execution_mode) {
         return NIXL_ERR_INVALID_PARAM;
     }
-    return gpunetio::get<level>({local->backend_memview, dst.index, dst.offset},
-                                {remote->backend_memview, src.index, src.offset},
-                                size,
-                                channel_id,
-                                flags,
-                                status);
+
+    const memViewElem backend_dst{local->backend_memview, dst.index, dst.offset};
+    const memViewElem backend_src{remote->backend_memview, src.index, src.offset};
+    if (execution_mode == exec_mode_t::PROXY) {
+        const nixl_status_t submission_status =
+            proxy::get<level>(backend_dst, backend_src, size, channel_id, flags, status);
+        detail::writeExecutionMode<level, mode>(status, submission_status, execution_mode);
+        return submission_status;
+    } else {
+        return gpunetio::get<level>(backend_dst, backend_src, size, channel_id, flags, status);
+    }
 }
 
 template<level_t level, exec_mode_t mode>

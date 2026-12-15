@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -64,10 +64,53 @@ namespace detail {
     }
 
     __device__ __forceinline__ void
-    putDirect(const void *src, void *dst, size_t size, xferStatusH *xfer_status) {
+    copyDirect(const void *src, void *dst, size_t size, xferStatusH *xfer_status) {
         memcpy(dst, src, size);
         __threadfence_system();
         completeDirect(xfer_status);
+    }
+
+    /**
+     * Post one transfer from `src` to `dst`, copying directly when both sides are mapped and
+     * otherwise enqueuing `opcode` for the proxy. `remote` is whichever of the two names the peer:
+     * the destination for a PUT, the source for a GET.
+     */
+    template<level_t level>
+    __device__ __forceinline__ nixl_status_t
+    postTransfer(nixl_proxy_opcode_t opcode,
+                 const memViewElem &src,
+                 const memViewElem &dst,
+                 const memViewElem &remote,
+                 size_t size,
+                 unsigned channel_id,
+                 xferStatusH *xfer_status) {
+        nixl_status_t status = NIXL_IN_PROG;
+        if (isLeader<level>()) {
+            const void *src_ptr = elemPtr(src);
+            void *dst_ptr = elemPtr(dst);
+            if (src_ptr != nullptr && dst_ptr != nullptr) {
+                copyDirect(src_ptr, dst_ptr, size, xfer_status);
+            } else {
+                auto src_memview = static_cast<const nixlProxyDeviceMemView *>(src.mvh);
+                auto dst_memview = static_cast<const nixlProxyDeviceMemView *>(dst.mvh);
+                auto remote_memview = static_cast<const nixlProxyDeviceMemView *>(remote.mvh);
+                auto ctx = proxyContextFromMemView(remote_memview);
+                assert(src_memview->context == dst_memview->context);
+                status =
+                    ctx->enqueue(nixlProxyCommand{.operand = static_cast<uint64_t>(src.offset),
+                                                  .dst_offset = static_cast<uint64_t>(dst.offset),
+                                                  .size = static_cast<uint64_t>(size),
+                                                  .src_view = proxyHostViewFromHandle(src.mvh),
+                                                  .dst_view = proxyHostViewFromHandle(dst.mvh),
+                                                  .src_index = static_cast<uint32_t>(src.index),
+                                                  .dst_index = static_cast<uint32_t>(dst.index),
+                                                  .opcode = opcode},
+                                 nixlProxyDeviceMemViewPeer(remote_memview, remote.index),
+                                 channel_id,
+                                 xfer_status);
+            }
+        }
+        return broadcastStatus<level>(status);
     }
 } // namespace detail
 
@@ -79,31 +122,8 @@ put(const memViewElem &src,
     unsigned channel_id,
     uint64_t,
     xferStatusH *xfer_status) {
-    nixl_status_t status = NIXL_IN_PROG;
-    if (isLeader<level>()) {
-        const void *src_ptr = detail::elemPtr(src);
-        void *dst_ptr = detail::elemPtr(dst);
-        if (src_ptr != nullptr && dst_ptr != nullptr) {
-            detail::putDirect(src_ptr, dst_ptr, size, xfer_status);
-        } else {
-            auto src_memview = static_cast<const nixlProxyDeviceMemView *>(src.mvh);
-            auto dst_memview = static_cast<const nixlProxyDeviceMemView *>(dst.mvh);
-            auto ctx = proxyContextFromMemView(dst_memview);
-            assert(src_memview->context == dst_memview->context);
-            status = ctx->enqueue(nixlProxyCommand{.operand = static_cast<uint64_t>(src.offset),
-                                                   .dst_offset = static_cast<uint64_t>(dst.offset),
-                                                   .size = static_cast<uint64_t>(size),
-                                                   .src_view = proxyHostViewFromHandle(src.mvh),
-                                                   .dst_view = proxyHostViewFromHandle(dst.mvh),
-                                                   .src_index = static_cast<uint32_t>(src.index),
-                                                   .dst_index = static_cast<uint32_t>(dst.index),
-                                                   .opcode = nixl_proxy_opcode_t::PUT},
-                                  nixlProxyDeviceMemViewPeer(dst_memview, dst.index),
-                                  channel_id,
-                                  xfer_status);
-        }
-    }
-    return broadcastStatus<level>(status);
+    return detail::postTransfer<level>(
+        nixl_proxy_opcode_t::PUT, src, dst, dst, size, channel_id, xfer_status);
 }
 
 template<level_t level>
@@ -114,31 +134,8 @@ get(const memViewElem &dst,
     unsigned channel_id,
     uint64_t,
     xferStatusH *xfer_status) {
-    nixl_status_t status = NIXL_IN_PROG;
-    if (isLeader<level>()) {
-        const void *src_ptr = detail::elemPtr(src);
-        void *dst_ptr = detail::elemPtr(dst);
-        if (src_ptr != nullptr && dst_ptr != nullptr) {
-            detail::putDirect(src_ptr, dst_ptr, size, xfer_status);
-        } else {
-            auto src_memview = static_cast<const nixlProxyDeviceMemView *>(src.mvh);
-            auto dst_memview = static_cast<const nixlProxyDeviceMemView *>(dst.mvh);
-            auto ctx = proxyContextFromMemView(src_memview);
-            assert(src_memview->context == dst_memview->context);
-            status = ctx->enqueue(nixlProxyCommand{.operand = static_cast<uint64_t>(src.offset),
-                                                   .dst_offset = static_cast<uint64_t>(dst.offset),
-                                                   .size = static_cast<uint64_t>(size),
-                                                   .src_view = proxyHostViewFromHandle(src.mvh),
-                                                   .dst_view = proxyHostViewFromHandle(dst.mvh),
-                                                   .src_index = static_cast<uint32_t>(src.index),
-                                                   .dst_index = static_cast<uint32_t>(dst.index),
-                                                   .opcode = nixl_proxy_opcode_t::GET},
-                                  nixlProxyDeviceMemViewPeer(src_memview, src.index),
-                                  channel_id,
-                                  xfer_status);
-        }
-    }
-    return broadcastStatus<level>(status);
+    return detail::postTransfer<level>(
+        nixl_proxy_opcode_t::GET, src, dst, src, size, channel_id, xfer_status);
 }
 
 template<level_t level>

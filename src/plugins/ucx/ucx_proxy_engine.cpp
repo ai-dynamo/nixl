@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -70,15 +70,24 @@ public:
         if (status == NIXL_IN_PROG) {
             request = nixl::proxyBackendRequest{tokenFrom(req)};
         }
-        if (submission.opcode == nixl_proxy_opcode_t::PUT) {
+        switch (submission.opcode) {
+        case nixl_proxy_opcode_t::PUT:
             NIXL_DEBUG << "device proxy submit: PUT src_addr=" << std::hex << submission.local.addr
                        << " dst_addr=" << submission.remote.addr << std::dec
                        << " size=" << submission.size << " token=" << request.token
                        << " status=" << status;
-        } else {
+            break;
+        case nixl_proxy_opcode_t::GET:
+            NIXL_DEBUG << "device proxy submit: GET src_addr=" << std::hex << submission.remote.addr
+                       << " dst_addr=" << submission.local.addr << std::dec
+                       << " size=" << submission.size << " token=" << request.token
+                       << " status=" << status;
+            break;
+        case nixl_proxy_opcode_t::ATOMIC_ADD:
             NIXL_DEBUG << "device proxy submit: ATOMIC_ADD dst_addr=" << std::hex
                        << submission.remote.addr << std::dec << " value=" << submission.value
                        << " token=" << request.token << " status=" << status;
+            break;
         }
         return status;
     }
@@ -162,11 +171,16 @@ private:
         return static_cast<size_t>(channel) * max_peers_ + peer;
     }
 
-    /** Post one put on the endpoint that reaches the submission's peer. */
+    /**
+     * Check a put or get submission and hand the endpoint that reaches its peer, with the local and
+     * remote metadata, to `post`.
+     */
+    template<typename Post>
     nixl_status_t
-    postPut(const nixl::proxyBackendSubmission &submission,
-            size_t worker_id,
-            nixlUcxReq &req) const {
+    postTransfer(const nixl::proxyBackendSubmission &submission,
+                 size_t worker_id,
+                 nixlUcxReq &req,
+                 Post &&post) const {
         req = nullptr;
         const nixlMetaDesc &local = submission.local;
         const nixlMetaDesc &remote = submission.remote;
@@ -185,13 +199,22 @@ private:
             return NIXL_ERR_INVALID_PARAM;
         }
 
-        auto &ep = rmd->conn->getEp(worker_id);
-        return ep->write(reinterpret_cast<void *>(local.addr),
-                         lmd->getMem(),
-                         static_cast<uint64_t>(remote.addr),
-                         rmd->getRkey(worker_id),
-                         submission.size,
-                         req);
+        return post(*rmd->conn->getEp(worker_id), *lmd, *rmd);
+    }
+
+    /** Post one put on the endpoint that reaches the submission's peer. */
+    nixl_status_t
+    postPut(const nixl::proxyBackendSubmission &submission,
+            size_t worker_id,
+            nixlUcxReq &req) const {
+        return postTransfer(submission, worker_id, req, [&](nixlUcxEp &ep, auto &lmd, auto &rmd) {
+            return ep.write(reinterpret_cast<void *>(submission.local.addr),
+                            lmd.getMem(),
+                            static_cast<uint64_t>(submission.remote.addr),
+                            rmd.getRkey(worker_id),
+                            submission.size,
+                            req);
+        });
     }
 
     /** Post one get on the endpoint that reaches the submission's peer. */
@@ -199,32 +222,14 @@ private:
     postGet(const nixl::proxyBackendSubmission &submission,
             size_t worker_id,
             nixlUcxReq &req) const {
-        req = nullptr;
-        const nixlMetaDesc &local = submission.local;
-        const nixlMetaDesc &remote = submission.remote;
-
-        if (local.len != submission.size || remote.len != submission.size) {
-            return NIXL_ERR_INVALID_PARAM;
-        }
-
-        if (worker_id >= workers_.size()) {
-            return NIXL_ERR_INVALID_PARAM;
-        }
-
-        auto *lmd = static_cast<nixlUcxPrivateMetadata *>(local.metadataP);
-        auto *rmd = static_cast<nixlUcxPublicMetadata *>(remote.metadataP);
-        if (lmd == nullptr || rmd == nullptr || rmd->conn == nullptr) {
-            return NIXL_ERR_INVALID_PARAM;
-        }
-
-        auto &ep = rmd->conn->getEp(worker_id);
-        return ep->read(static_cast<uint64_t>(remote.addr),
-                        rmd->getRkey(worker_id),
-                        reinterpret_cast<void *>(local.addr),
-                        // nixlUcxEp::read takes a non-const nixlUcxMem but only reads it.
-                        const_cast<nixlUcxMem &>(lmd->getMem()),
-                        submission.size,
-                        req);
+        return postTransfer(submission, worker_id, req, [&](nixlUcxEp &ep, auto &lmd, auto &rmd) {
+            return ep.read(static_cast<uint64_t>(submission.remote.addr),
+                           rmd.getRkey(worker_id),
+                           reinterpret_cast<void *>(submission.local.addr),
+                           lmd.getMem(),
+                           submission.size,
+                           req);
+        });
     }
 
     nixl_status_t

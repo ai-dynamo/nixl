@@ -64,6 +64,9 @@ __device__ __forceinline__ nixl_status_t
 broadcastStatus(nixl_status_t status) {
     if constexpr (level == level_t::WARP) {
         status = static_cast<nixl_status_t>(__shfl_sync(0xffffffff, static_cast<int>(status), 0));
+        // A shuffle does not order memory: make what the leader acquired while polling visible to
+        // the other lanes.
+        __syncwarp();
     } else if constexpr (level == level_t::BLOCK) {
         __shared__ nixl_status_t s_status;
         if (threadIdx.x == 0) {

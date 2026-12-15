@@ -372,7 +372,7 @@ nixl_status_t
 nixlUcxEp::read(uint64_t raddr,
                 const nixl::ucx::rkey &rkey,
                 void *laddr,
-                nixlUcxMem &mem,
+                const nixlUcxMem &mem,
                 size_t size,
                 nixlUcxReq &req) {
     return post<NIXL_READ>(laddr, size, raddr, rkey.get(), makeContigParam(mem.memh), req);

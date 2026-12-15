@@ -113,7 +113,7 @@ public:
     read(uint64_t raddr,
          const nixl::ucx::rkey &rkey,
          void *laddr,
-         nixlUcxMem &mem,
+         const nixlUcxMem &mem,
          size_t size,
          nixlUcxReq &req);
     [[nodiscard]] nixl_status_t
