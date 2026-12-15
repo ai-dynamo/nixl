@@ -62,16 +62,33 @@ def benchmark_child(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("backend", ["GDS", "GDS_MT"])
-@pytest.mark.parametrize("source,operation", [("gpu", "WRITE"), ("file", "READ")])
+@pytest.mark.parametrize(
+    "source,destination,operation,segment",
+    [
+        ("gpu", None, "WRITE", "VRAM"),
+        ("file", None, "READ", "DRAM"),
+        ("file", "memory", "READ", "DRAM"),
+        ("file", "gpu", "READ", "VRAM"),
+    ],
+)
 @pytest.mark.parametrize("explicit_conflict", [False, True])
 def test_gds_plan_and_profile(
-    model_args, benchmark_child, backend, source, operation, explicit_conflict
+    model_args,
+    benchmark_child,
+    backend,
+    source,
+    destination,
+    operation,
+    segment,
+    explicit_conflict,
 ):
     args = model_args + ["--backend", backend, "--source", source]
+    if destination is not None:
+        args += ["--destination", destination]
     if explicit_conflict:
         args += [
             "--initiator_seg_type",
-            "DRAM",
+            "DRAM" if segment == "VRAM" else "VRAM",
             "--target_seg_type",
             "FILE",
             "--op_type",
@@ -83,7 +100,7 @@ def test_gds_plan_and_profile(
     assert plan.exit_code == 0, plan.output
     params = json.loads(plan.output)[0]
     assert params["op_type"] == operation
-    assert params["initiator_seg_type"] == "VRAM"
+    assert params["initiator_seg_type"] == segment
     assert params["target_seg_type"] == "DRAM"
     assert params["max_block_size"] == 1048576
     assert params["max_batch_size"] == 1
@@ -93,7 +110,7 @@ def test_gds_plan_and_profile(
     argv = benchmark_child.read_text().splitlines()
     dispatched = dict(zip(argv[::2], argv[1::2]))
     assert dispatched["--backend"] == backend
-    assert dispatched["--initiator_seg_type"] == "VRAM"
+    assert dispatched.get("--initiator_seg_type", "DRAM") == segment
     # Default WRITE/DRAM values may be omitted. FILE is native-derived, not
     # accepted by nixlbench's target memory-type parser.
     assert dispatched.get("--target_seg_type", "DRAM") == params["target_seg_type"]
@@ -102,19 +119,31 @@ def test_gds_plan_and_profile(
 
     text = runner.invoke(cli, ["plan", *args])
     assert text.exit_code == 0, text.output
-    assert "--initiator_seg_type VRAM" in text.output
+    assert ("--initiator_seg_type VRAM" in text.output) == (segment == "VRAM")
     assert "--target_seg_type FILE" not in text.output
 
 
 @pytest.mark.parametrize("command", ["plan", "profile"])
 @pytest.mark.parametrize("backend", ["GDS", "GDS_MT"])
-def test_gds_invalid_source(model_args, benchmark_child, command, backend):
+@pytest.mark.parametrize(
+    "options,error",
+    [
+        (["--source", "memory"], "Invalid source for GDS/GDS_MT: memory"),
+        (
+            ["--source", "file", "--destination", "file"],
+            "Invalid destination for GDS/GDS_MT: file",
+        ),
+    ],
+)
+def test_gds_invalid_endpoint(
+    model_args, benchmark_child, command, backend, options, error
+):
     result = CliRunner().invoke(
-        cli, [command, *model_args, "--backend", backend, "--source", "memory"]
+        cli, [command, *model_args, "--backend", backend, *options]
     )
     assert result.exit_code != 0
     diagnostic = result.output + str(result.exception)
-    assert "Invalid source for GDS/GDS_MT: memory" in diagnostic
+    assert error in diagnostic
     assert not benchmark_child.exists()
 
 

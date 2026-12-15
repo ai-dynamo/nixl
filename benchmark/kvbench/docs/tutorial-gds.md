@@ -44,7 +44,7 @@ python main.py profile \
   --model ./examples/model_llama_3_1_8b.yaml \
   --model_config ./examples/block-tp1-pp1.yaml \
   --backend GDS \
-  --source file \
+  --source file --destination gpu \
   --isl 16 --page_size 16 --num_requests 1 \
   --num_iter 16 --warmup_iter 4 \
   --check_consistency \
@@ -63,18 +63,17 @@ the results.
 
 ## Configuration semantics
 
-For GDS and GDS_MT, `--source gpu` selects WRITE and `--source file` selects READ.
-Both use `initiator_seg_type=VRAM`. These high-level choices override explicit
-`--op_type`, `--initiator_seg_type`, and `--target_seg_type` settings; use
-`nixlbench` directly to benchmark a DRAM buffer with GDS.
+GDS and GDS_MT use the local buffer as the initiator in both directions.
 
-The remote file descriptor is selected by the native storage backend.
-`target_seg_type=DRAM` is a parseable placeholder, not the file's memory type.
-The GDS configurator does not use `--destination`.
+| KVBench options | Operation | Local buffer |
+| --- | --- | --- |
+| `--source gpu` | WRITE to file | VRAM |
+| `--source file` with the default `--destination memory` | READ from file | DRAM |
+| `--source file --destination gpu` | READ from file | VRAM |
 
-This corrects earlier KVBench behavior: file-source runs could use DRAM, while
-GPU-source runs selected an invalid FILE memory parameter. Results from those
-older configurations are not comparable to GPU-buffer profiling.
+These choices override explicit `--op_type`, `--initiator_seg_type`, and
+`--target_seg_type` settings. The native storage backend selects the file
+descriptor. KVBench leaves `target_seg_type` at the parseable default `DRAM`.
 
 Block size, batch size, and total buffer size are derived from the model/config
 and override the corresponding low-level flags. To preview the effective values,
@@ -98,4 +97,4 @@ selected mode. See the [cuFile configuration documentation](https://docs.nvidia.
 - For file creation errors, verify the directory exists and is writable.
 - For cuFile errors, verify the plugin, CUDA/cuFile library paths and mode.
 - For consistency errors, retry with an empty directory and inspect the printed
-  operation, VRAM segment and workload sizes.
+  operation, initiator segment and workload sizes.

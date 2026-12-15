@@ -192,12 +192,15 @@ class NIXLBench:
     def _configure_gds(self, source: str, destination: str):
         """Configure GDS and GDS_MT plugins (same logic for both)"""
         if source == "file":
+            if destination not in ("memory", "gpu"):
+                raise ValueError(f"Invalid destination for GDS/GDS_MT: {destination}")
             self.op_type = "READ"
+            self.initiator_seg_type = "VRAM" if destination == "gpu" else "DRAM"
         elif source == "gpu":
             self.op_type = "WRITE"
+            self.initiator_seg_type = "VRAM"
         else:
             raise ValueError(f"Invalid source for GDS/GDS_MT: {source}")
-        self.initiator_seg_type = "VRAM"
         # nixlbench derives FILE_SEG from the storage backend, but still parses
         # target_seg_type as a memory type before constructing its descriptors.
         self.target_seg_type = "DRAM"
