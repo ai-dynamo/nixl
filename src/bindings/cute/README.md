@@ -67,6 +67,8 @@ reader requires LLVM 21-compatible assembly; set `-Dcute_llvm_as=...` if the
 LLVM 21 assembler is outside `/usr/lib/llvm-21/bin/llvm-as`. These defaults
 follow Debian-style paths. Check the configured assembler version with `/path/to/llvm-as --version`
 and set both options to the installed paths when they differ.
+Reconfigure and rebuild from a clean build directory after changing LLVM tools
+or the DOCA installation so the bitcode uses the current toolchain and headers.
 For a backend wheel, pass the same setup options to `python -m build --wheel`
 using `-Csetup-args=-D...`; the bitcode is included in its installation manifest.
 
