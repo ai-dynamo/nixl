@@ -33,6 +33,26 @@ To build from source, follow the main build instructions in the README.md, then 
 pip install .
 ```
 
+## Waiting for transfers
+
+Use a backend with `COMPLETION` support, such as UCX with the progress thread enabled.
+Post, wait and release on the same thread.
+
+```python
+from nixl import nixl_completion_monitor
+
+monitor = nixl_completion_monitor(agent)
+for handle in handles:
+    agent.transfer(handle, monitor=monitor)
+while monitor.size():
+    for handle, state in monitor.wait_any():
+        print(handle, state)  # "DONE" or "ERR"
+```
+
+`wait_any()` returns all ready handles as soon as one completes. `wait_all()` waits
+for all handles. Both detach the handles they return, even on timeout. When
+`monitor.fd()` becomes readable, call `monitor.wait_any(timeout_ms=0)` to collect results.
+
 ## Waiting for notifications
 
 On Linux, notification monitors expose a pollable file descriptor. You can
@@ -119,7 +139,7 @@ parameters:
 - `TRACE_CONTEXT`: carrying a request's trace context to the peer.
 - `XFER_CANCEL`: canceling an in-flight transfer with `cancel_xfer_handle()`.
 - `NOTIF_CALLBACK`: delivering received notifications to notification monitors.
-- `COMPLETION`: reporting transfer completions, required to post with a completion monitor.
+- `COMPLETION`: [waiting for transfers](#waiting-for-transfers) with a completion monitor.
 
 ```python
 agent.create_backend("POSIX")
