@@ -149,6 +149,59 @@ def test_mark_recv_bufs_unwritten():
         )
 
 
+def test_mark_all_recv_bufs_unwritten_marks_before_the_barrier(monkeypatch):
+    # Receive descriptors are shared before marking, so every rank has to
+    # finish marking before any sender may write; otherwise the marker could
+    # overwrite delivered data.
+    bufs = [
+        [torch.zeros(16, dtype=torch.uint8), None],
+        [None, torch.zeros(16, dtype=torch.uint8)],
+    ]
+    seen = []
+
+    def barrier(*args, **kwargs):
+        seen.append([b.clone() for tp in bufs for b in tp if b is not None])
+
+    monkeypatch.setattr(
+        ctp, "dist_rt", types.SimpleNamespace(get_rank=lambda: 0, barrier=barrier)
+    )
+    _perftest(1)._mark_all_recv_bufs_unwritten(bufs)
+    assert len(seen) == 1
+    assert torch.all(seen[0][0] == ctp.recv_unwritten_byte(0))
+    assert torch.all(seen[0][1] == ctp.recv_unwritten_byte(1))
+
+
+@pytest.mark.parametrize("verify", [True, False])
+def test_ct_run_syncs_ranks_after_marking_and_before_transfers(monkeypatch, verify):
+    events = []
+    recv_bufs = [torch.zeros(16, dtype=torch.uint8), None]
+    monkeypatch.setattr(
+        ctp,
+        "dist_rt",
+        types.SimpleNamespace(
+            get_rank=lambda: 1,
+            barrier=lambda *a, **k: events.append("barrier"),
+            allgather_obj=lambda x: [x],
+        ),
+    )
+    perftest = _perftest(1)
+    perftest.warmup_iters = 1
+    perftest.iters = 1
+    perftest.traffic_pattern = _pattern([[0, 16], [0, 0]])
+    perftest._share_md = lambda: None
+    perftest._prepare_tp = lambda tp: ([], [None, None], recv_bufs)
+    perftest._mark_recv_bufs_unwritten = lambda bufs: events.append("mark")
+    perftest._run_tp = lambda handles: events.append("xfer") or []
+    perftest._wait = lambda handles: None
+    perftest._verify_tp = lambda *a, **k: None
+    perftest._destroy = lambda handles: None
+    perftest.run(verify_buffers=verify)
+    if verify:
+        assert events[:3] == ["mark", "barrier", "xfer"]
+    else:
+        assert "mark" not in events and events[0] == "xfer"
+
+
 def test_verify_rejects_a_chunk_rank_0_never_wrote():
     # Before receive chunks were marked, rank 0's untouched (zeroed) chunk
     # matched its fill byte 0 and passed.

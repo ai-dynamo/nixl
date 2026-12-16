@@ -1252,8 +1252,9 @@ class SequentialCTPerftest(CTPerftest):
 
         if verify_buffers:
             # Outside prepare_tp_time: only verify runs pay for the markers.
-            for _, recv_bufs in state.tp_bufs:
-                self._mark_recv_bufs_unwritten(recv_bufs)
+            self._mark_all_recv_bufs_unwritten(
+                [recv_bufs for _, recv_bufs in state.tp_bufs]
+            )
 
         state.storage_read_handles = [
             self._prepare_storage_read(i) for i in range(len(self.traffic_patterns))
