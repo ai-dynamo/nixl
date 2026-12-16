@@ -1300,8 +1300,7 @@ PYBIND11_MODULE(_bindings, m) {
             py::call_guard<py::gil_scoped_release>());
 
     // The monitor keeps a reference to its agent, so the agent must outlive it
-    completion_monitor
-        .def(py::init<const nixlAgent &>(), py::keep_alive<1, 2>())
+    completion_monitor.def(py::init<const nixlAgent &>(), py::keep_alive<1, 2>())
         .def("fd", [](const nixlCompletionMonitor &monitor) { return monitor.fd(); })
         .def("size", [](const nixlCompletionMonitor &monitor) { return monitor.size(); })
         .def(
