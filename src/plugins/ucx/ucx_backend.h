@@ -34,6 +34,7 @@
 #include "mem_list.h"
 #include "rkey.h"
 #include "ucx_utils.h"
+#include "memory_policy.h"
 
 namespace nixl::ucx {
 struct notifMessage {
@@ -110,8 +111,11 @@ private:
 
 class nixlUcxEngine : public nixlBackendEngine {
 public:
+    // nullopt keeps stock UCX. A value requires that UCX memory type and enables the
+    // strict descriptor checks. The caller passes the ucs_memory_type_t directly.
     static std::unique_ptr<nixlUcxEngine>
-    create(const nixlBackendInitParams &init_params);
+    create(const nixlBackendInitParams &init_params,
+           std::optional<ucs_memory_type_t> required_device_type = std::nullopt);
 
     ~nixlUcxEngine();
 
@@ -259,7 +263,8 @@ protected:
 
     nixlUcxEngine(const nixlBackendInitParams &init_params,
                   size_t num_dedicated_workers = 0,
-                  nixl_backend_capability_t extra_capabilities = nixl_backend_capability_t::NONE);
+                  nixl_backend_capability_t extra_capabilities = nixl_backend_capability_t::NONE,
+                  std::optional<ucs_memory_type_t> required_device_type = std::nullopt);
 
     notif_list_t notifList_;
 
@@ -317,6 +322,7 @@ private:
     getWorkerIdFromOptArgs(const nixl_opt_b_args_t &opt_args) const noexcept;
 
     /* UCX data */
+    const std::optional<ucs_memory_type_t> requiredDeviceType_;
     std::unique_ptr<nixlUcxContext> uc;
     std::vector<std::unique_ptr<nixlUcxWorker>> workers_;
     size_t numSharedWorkers_;

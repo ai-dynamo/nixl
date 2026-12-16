@@ -112,7 +112,7 @@ Details form one code space shared by the per-status enums `RefusalDetail`,
 requires detail 0.
 
 The remaining 56 bytes contain seven u64 fields for successful put/upsert:
-slot peer, slot index, pool epoch, slot generation, segment, offset, logical length.
+slot peer, allocation serial, pool epoch, reserved zero, segment, offset, logical length.
 Segment bit 63 preserves Manager allocation authority; remaining bits are its ID.
 Successful get/size query uses a u64 length followed by 48 zero bytes.
 Clear and failures use all-zero metadata. Success requires detail None.

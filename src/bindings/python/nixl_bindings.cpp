@@ -844,9 +844,11 @@ PYBIND11_MODULE(_bindings, m) {
                py::object remote_indices,
                const std::string &notif_msg,
                const std::vector<uintptr_t> &backends,
-               bool skip_desc_merge) -> uintptr_t {
+               bool skip_desc_merge,
+               const py::bytes &custom_param) -> uintptr_t {
                 nixlXferReqH *handle = nullptr;
                 nixl_opt_args_t extra_params;
+                extra_params.customParam = static_cast<std::string>(custom_param);
 
                 if (!local_side || !remote_side) {
                     throw nixlInvalidParamError(
@@ -914,7 +916,9 @@ PYBIND11_MODULE(_bindings, m) {
             py::arg("remote_indices"),
             py::arg("notif_msg") = std::string(""),
             py::arg("backend") = std::vector<uintptr_t>({}),
-            py::arg("skip_desc_merg") = false)
+            py::arg("skip_desc_merg") = false,
+            py::kw_only(),
+            py::arg("custom_param") = py::bytes())
         .def(
             "createXferReq",
             [](nixlAgent &agent,
@@ -923,9 +927,11 @@ PYBIND11_MODULE(_bindings, m) {
                const nixl_xfer_dlist_t &remote_descs,
                const std::string &remote_agent,
                const std::string &notif_msg,
-               const std::vector<uintptr_t> &backends) -> uintptr_t {
+               const std::vector<uintptr_t> &backends,
+               const py::bytes &custom_param) -> uintptr_t {
                 nixlXferReqH *handle = nullptr;
                 nixl_opt_args_t extra_params;
+                extra_params.customParam = static_cast<std::string>(custom_param);
 
                 for (uintptr_t backend : backends)
                     extra_params.backends.push_back((nixlBackendH *)backend);
@@ -933,10 +939,9 @@ PYBIND11_MODULE(_bindings, m) {
                 if (notif_msg.size() > 0) {
                     extra_params.notif = notif_msg;
                 }
-                nixl_status_t ret = agent.createXferReq(
-                    operation, local_descs, remote_descs, remote_agent, handle, &extra_params);
-
-                throw_nixl_exception(ret);
+                py::gil_scoped_release release;
+                throw_nixl_exception(agent.createXferReq(
+                    operation, local_descs, remote_descs, remote_agent, handle, &extra_params));
                 return (uintptr_t)handle;
             },
             py::arg("operation"),
@@ -945,7 +950,8 @@ PYBIND11_MODULE(_bindings, m) {
             py::arg("remote_agent"),
             py::arg("notif_msg") = std::string(""),
             py::arg("backend") = std::vector<uintptr_t>({}),
-            py::call_guard<py::gil_scoped_release>())
+            py::kw_only(),
+            py::arg("custom_param") = py::bytes())
         .def(
             "estimateXferCost",
             [](nixlAgent &agent, uintptr_t reqh) -> std::tuple<int64_t, int64_t, int> {
