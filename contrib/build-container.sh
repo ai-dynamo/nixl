@@ -53,7 +53,7 @@ GRPC_NPROC=${GRPC_NPROC:-$(nproc)}
 BUILD_TYPE="release"
 BUILD_INFINIA="false"
 INFINIA_LIBS_IMAGE="il.artifactory.nvidia.com/sw-nbu-swx-nixl-docker-local/static/infinia-libs:v2.5.0-rcx.1"
-APT_MIRROR=""
+APT_MIRROR="${APT_MIRROR:-}"
 BUILD_UCX_SPCX_PLUGIN="false"
 UCX_SPCX_PLUGIN_REF="v0.4.x"
 UCX_SPCX_PLUGIN_INSTALL=""
@@ -398,6 +398,7 @@ show_help() {
     echo "  [--build-infinia build and bundle the Infinia DDN plugin (requires --dockerfile contrib/Dockerfile.manylinux; il.artifactory.nvidia.com must be reachable)]"
     echo "  [--infinia-image full image reference for infinia-libs (default: ${INFINIA_LIBS_IMAGE})]"
     echo "  [--apt-mirror base URL of an apt mirror to use instead of the public Ubuntu archive]"
+    echo '    Defaults to the APT_MIRROR environment variable if set.'
     echo "  [--build-options-file path to write the resolved build options as KEY=VALUE lines]"
     echo "  [DOCKER_BUILD_EXTRA_ARGS env var: extra arguments passed through to docker build, e.g. --secret id=ghconfig,src=<file>; word-split, so paths with spaces are not supported]"
     exit 0
@@ -437,8 +438,12 @@ BUILD_ARGS+=" --build-arg GRPC_NPROC=$GRPC_NPROC"
 BUILD_ARGS+=" --build-arg OS=$OS"
 BUILD_ARGS+=" --build-arg BUILD_TYPE=$BUILD_TYPE"
 BUILD_ARGS+=" --build-arg BUILD_INFINIA=$BUILD_INFINIA"
-BUILD_ARGS+="${APT_MIRROR:+ --build-arg APT_MIRROR=$APT_MIRROR}"
 BUILD_ARGS+=" --build-arg BUILD_UCX_SPCX_PLUGIN=$BUILD_UCX_SPCX_PLUGIN"
+
+APT_MIRROR_ARGS=()
+if [ -n "$APT_MIRROR" ]; then
+    APT_MIRROR_ARGS=(--build-arg "APT_MIRROR=$APT_MIRROR")
+fi
 
 # The plugin source is fetched on the host and placed inside the build
 # context (ucx-spcx-plugin-src/), where the Dockerfile's plugin RUN builds
@@ -563,4 +568,4 @@ show_build_options
 # The Dockerfiles use RUN --mount, which the legacy builder rejects. Default to
 # BuildKit for Docker releases that do not already (pre-23); podman ignores this.
 export DOCKER_BUILDKIT=${DOCKER_BUILDKIT:-1}
-docker build --platform linux/$ARCH -f $DOCKER_FILE $BUILD_ARGS ${DOCKER_BUILD_EXTRA_ARGS:-} $TAG $NO_CACHE ${DOCKER_BUILD_TARGET:-} $BUILD_CONTEXT
+docker build --platform linux/$ARCH -f $DOCKER_FILE $BUILD_ARGS "${APT_MIRROR_ARGS[@]}" ${DOCKER_BUILD_EXTRA_ARGS:-} $TAG $NO_CACHE ${DOCKER_BUILD_TARGET:-} $BUILD_CONTEXT
