@@ -18,6 +18,7 @@ import contextlib
 import gc
 import os
 import re
+import signal
 import tempfile
 import time
 import uuid
@@ -1035,6 +1036,49 @@ def test_completion_monitor_wait(backend_name, prepped, wait):
             assert completions[0][0] is handle
             assert completions[0][1] == "DONE"
             assert monitor.size() == 0
+
+
+@pytest.mark.timeout(10, method="thread")
+def test_completion_monitor_interrupted_wait_all(backend_name, monkeypatch):
+    if backend_name != "UCX":
+        pytest.skip("completion monitors are supported by UCX only")
+
+    # TCP reads stay pending until we progress the target.
+    monkeypatch.setenv("NIXL_UCX_TLS", "tcp,cuda_copy")
+    agent = nixl_agent(str(uuid.uuid4()))
+    target = nixl_agent(str(uuid.uuid4()), nixl_agent_config(enable_prog_thread=False))
+    src, dst = torch.ones(1), torch.zeros(1)
+    target.register_memory(src)
+    agent.register_memory(dst)
+    agent.add_remote_agent(target.get_agent_metadata())
+    monitor = nixl_completion_monitor(agent)
+    read = ("READ", agent.get_xfer_descs(dst), agent.get_xfer_descs(src), target.name)
+    first, second = (agent.initialize_xfer(*read) for _ in range(2))
+
+    def finish(handle):
+        while agent.check_xfer_state(handle) == "PROC":
+            target.get_new_notifs()
+
+    agent.transfer(first, monitor=monitor)
+    finish(first)
+    assert agent.transfer(second, monitor=monitor) == "PROC"
+
+    ticks = []
+    handler = signal.signal(signal.SIGALRM, lambda *_: ticks.append(True))
+    start = time.monotonic()
+    timer = signal.setitimer(signal.ITIMER_REAL, 0.02, 0.02)
+    try:
+        assert monitor.wait_all(timeout_ms=100) == [(first, "DONE")]
+        assert ticks and time.monotonic() - start >= 0.1
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, handler)
+        signal.setitimer(signal.ITIMER_REAL, *timer)
+        finish(second)
+    assert monitor.wait_all(timeout_ms=0) == [(second, "DONE")]
+    first.release()
+    second.release()
+    agent.remove_remote_agent(target.name)
 
 
 @pytest.mark.timeout(10)

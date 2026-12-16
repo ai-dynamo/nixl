@@ -20,6 +20,7 @@
 #include <pybind11/numpy.h>
 #include <pybind11/chrono.h>
 
+#include <chrono>
 #include <tuple>
 #include <iostream>
 #include <optional>
@@ -248,17 +249,32 @@ using nixl_py_completions_t = std::vector<std::pair<uintptr_t, nixl_status_t>>;
 
 nixl_py_completions_t
 wait_completions(nixlCompletionMonitor &monitor, int timeout_ms, bool any) {
-    const auto timeout =
-        (timeout_ms < 0) ? std::chrono::milliseconds::max() : std::chrono::milliseconds(timeout_ms);
+    using Clock = std::chrono::steady_clock;
+    using std::chrono::milliseconds;
+    auto timeout = timeout_ms < 0 ? milliseconds::max() : milliseconds(timeout_ms);
+    const auto deadline = timeout_ms < 0 ? Clock::time_point::max() : Clock::now() + timeout;
     std::vector<nixlXferCompletion> completions;
-    throw_nixl_exception(any ? monitor.waitAny(completions, timeout) :
-                               monitor.waitAll(completions, timeout));
-
     nixl_py_completions_t result;
-    result.reserve(completions.size());
-    for (const nixlXferCompletion &completion : completions) {
-        result.emplace_back(reinterpret_cast<uintptr_t>(completion.req), completion.status);
-    }
+    do {
+        const auto status =
+            any ? monitor.waitAny(completions, timeout) : monitor.waitAll(completions, timeout);
+        throw_nixl_exception(status);
+
+        // An interrupted waitAll has already detached the requests it returns.
+        result.reserve(result.size() + completions.size());
+        for (const auto &completion : completions) {
+            result.emplace_back(reinterpret_cast<uintptr_t>(completion.req), completion.status);
+        }
+        if (status == NIXL_SUCCESS || timeout_ms == 0) {
+            break;
+        }
+
+        const py::gil_scoped_acquire acquire;
+        if (PyErr_CheckSignals() != 0) {
+            throw py::error_already_set();
+        }
+        timeout = std::chrono::ceil<milliseconds>(deadline - Clock::now());
+    } while (timeout > milliseconds::zero());
     return result;
 }
 } // namespace
