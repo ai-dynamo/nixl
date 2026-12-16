@@ -863,8 +863,8 @@ def _xfer_handle(backend_name, prepped=False):
         agent.remove_remote_agent(target.name)
 
 
-def _post_to_done(agent, handle):
-    state = agent.transfer(handle)
+def _post_to_done(agent, handle, monitor=None):
+    state = agent.transfer(handle, monitor=monitor)
     deadline = time.monotonic() + 5
     while state == "PROC" and time.monotonic() < deadline:
         state = agent.check_xfer_state(handle)
@@ -1039,6 +1039,26 @@ def test_completion_monitor_wait(backend_name, prepped, wait):
 
 
 @pytest.mark.timeout(10)
+@pytest.mark.parametrize("action", ["release", "switch"])
+def test_completion_monitor_detach_before_wait(backend_name, action):
+    if backend_name != "UCX":
+        pytest.skip("completion monitors are supported by UCX only")
+    with _xfer_handle(backend_name) as (agent, handle):
+        monitor = nixl_completion_monitor(agent)
+        _post_to_done(agent, handle, monitor)
+        assert monitor.size() == 1
+        if action == "release":
+            handle.release()
+        else:
+            other = nixl_completion_monitor(agent)
+            agent.transfer(handle, monitor=other)
+            assert other.wait_all(timeout_ms=5000) == [(handle, "DONE")]
+        assert monitor.size() == 0
+        assert not monitor._handles
+        assert monitor.wait_any(timeout_ms=0) == []
+
+
+@pytest.mark.timeout(10)
 @pytest.mark.parametrize("detached", [False, True])
 def test_completion_monitor_failed_repost(backend_name, monkeypatch, detached):
     if backend_name != "UCX":
@@ -1071,13 +1091,16 @@ def test_completion_monitor_interrupted_wait_all(backend_name, monkeypatch):
     monkeypatch.setenv("NIXL_UCX_TLS", "tcp,cuda_copy")
     agent = nixl_agent(str(uuid.uuid4()))
     target = nixl_agent(str(uuid.uuid4()), nixl_agent_config(enable_prog_thread=False))
-    src, dst = torch.ones(1), torch.zeros(1)
+    src, dst = torch.ones(1), torch.zeros(3, 1)
     target.register_memory(src)
     agent.register_memory(dst)
     agent.add_remote_agent(target.get_agent_metadata())
     monitor = nixl_completion_monitor(agent)
-    read = ("READ", agent.get_xfer_descs(dst), agent.get_xfer_descs(src), target.name)
-    first, second = (agent.initialize_xfer(*read) for _ in range(2))
+    remote = agent.get_xfer_descs(src)
+    first, second, third = (
+        agent.initialize_xfer("READ", agent.get_xfer_descs(buf), remote, target.name)
+        for buf in dst
+    )
 
     def finish(handle):
         while agent.check_xfer_state(handle) == "PROC":
@@ -1085,7 +1108,9 @@ def test_completion_monitor_interrupted_wait_all(backend_name, monkeypatch):
 
     agent.transfer(first, monitor=monitor)
     finish(first)
-    assert agent.transfer(second, monitor=monitor) == "PROC"
+    for handle in (second, third):
+        assert agent.transfer(handle, monitor=monitor) == "PROC"
+    assert monitor.size() == 3
 
     ticks = []
     handler = signal.signal(signal.SIGALRM, lambda *_: ticks.append(True))
@@ -1094,14 +1119,18 @@ def test_completion_monitor_interrupted_wait_all(backend_name, monkeypatch):
     try:
         assert monitor.wait_all(timeout_ms=100) == [(first, "DONE")]
         assert ticks and time.monotonic() - start >= 0.1
+        assert monitor.size() == 2
+        assert monitor.wait_any(timeout_ms=0) == []
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, handler)
         signal.setitimer(signal.ITIMER_REAL, *timer)
         finish(second)
-    assert monitor.wait_all(timeout_ms=0) == [(second, "DONE")]
-    first.release()
-    second.release()
+        finish(third)
+    assert set(monitor.wait_any(timeout_ms=0)) == {(second, "DONE"), (third, "DONE")}
+    assert monitor.size() == 0
+    for handle in (first, second, third):
+        handle.release()
     agent.remove_remote_agent(target.name)
 
 
