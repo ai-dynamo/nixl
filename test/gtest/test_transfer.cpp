@@ -552,12 +552,12 @@ protected:
         return absl::StrFormat("agent_%d", idx);
     }
 
+    static constexpr uint64_t DEV_ID = 0;
     bool m_gpu_device = false;
     gtest::ScopedEnv env;
     std::vector<nixlBackendH *> backend_handles;
 
 private:
-    static constexpr uint64_t DEV_ID = 0;
     static const std::string NOTIF_MSG;
     // TODO: with error handling enabled by default we get poor performance with UCX1.18.
     // Before we upgrade to UCX1.19, we need to temporarily increase the retry count,
@@ -670,12 +670,13 @@ TEST_P(TestTransfer, ZeroLengthDramSegKeepsNonemptyTransfer) {
     alignas(64) char zero_anchor = 0;
     nixl_reg_dlist_t zero_length(DRAM_SEG);
     {
-        const LogIgnoreGuard lig("zero-length descriptor");
+        // Registration and metadata exchange also copy the descriptor via addDesc().
+        const LogIgnoreGuard lig("addDesc: zero-length descriptor detected");
         zero_length.addDesc(nixlBlobDesc(reinterpret_cast<uintptr_t>(&zero_anchor), 0, DEV_ID, ""));
+        ASSERT_EQ(getAgent(1).registerMem(zero_length), NIXL_SUCCESS);
+        exchangeMD(0, 1);
     }
-    ASSERT_EQ(getAgent(1).registerMem(zero_length), NIXL_SUCCESS);
 
-    exchangeMD(0, 1);
     doTransfer(getAgent(0),
                getAgentName(0),
                getAgent(1),
