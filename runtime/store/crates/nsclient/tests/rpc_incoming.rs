@@ -31,9 +31,12 @@ fn install(session: u64, sequence: u64) -> wire::Message {
                 }),
                 old_slot_ref: Some(wire::SlotRef {
                     peer_id: 11,
-                    slot_index: sequence,
+                    allocation_serial: sequence,
                     pool_epoch: 7,
-                    slot_generation: 8,
+                    segment_id: Some(wire::SegmentId {
+                        id: 1,
+                        allocation_authority: wire::AllocationAuthority::Nsclient as i32,
+                    }),
                 }),
                 kind: wire::ReadFenceKind::Remove as i32,
             },
@@ -102,7 +105,7 @@ fn all_manager_request_types_have_business_controlled_responses() {
             namespace: b"incoming-test".to_vec(),
             key: b"resolved".to_vec(),
         }),
-        old_slot_ref: fenced.old_slot_ref,
+        old_slot_ref: fenced.old_slot_ref.map(Box::new),
         resolution: Some(wire::resolve_read_fence::Resolution::RemoveOld(
             wire::RemoveOldBinding {},
         )),
@@ -136,7 +139,7 @@ fn all_manager_request_types_have_business_controlled_responses() {
     let release = wire::ReleaseAuthorization {
         slot_ref: Some(wire::SlotRef {
             peer_id: 11,
-            slot_index: 9,
+            allocation_serial: 9,
             ..Default::default()
         }),
     };

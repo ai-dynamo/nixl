@@ -49,25 +49,29 @@ fn object_id_from_wire(
 }
 
 pub fn slot_ref_to_wire(slot: d::SlotRef) -> wire::SlotRef {
+    let segment = slot.segment_ref();
     wire::SlotRef {
-        peer_id: slot.slot_id().peer_id().get(),
-        slot_index: slot.slot_id().slot_index().get(),
+        peer_id: segment.peer_id().get(),
         pool_epoch: slot.pool_epoch().get(),
-        slot_generation: slot.slot_generation().get(),
+        segment_id: Some(segment_id_to_wire(segment.segment_id())),
+        allocation_serial: slot.allocation_serial().get(),
     }
 }
 
 pub fn slot_ref_from_wire(slot: wire::SlotRef) -> Result<d::SlotRef, WireToDomainError> {
+    let segment_id = segment_id_from_wire(required(slot.segment_id, "slot_ref.segment_id")?)?;
+    let peer = d::PeerId::new(nonzero(slot.peer_id, "slot_ref.peer_id")?);
+    let epoch = d::PoolEpoch::new(nonzero(slot.pool_epoch, "slot_ref.pool_epoch")?);
+    let serial = d::AllocationSerial::new(nonzero(
+        slot.allocation_serial,
+        "slot_ref.allocation_serial",
+    )?);
     Ok(d::SlotRef::new(
-        d::SlotId::new(
-            d::PeerId::new(nonzero(slot.peer_id, "slot_ref.peer_id")?),
-            d::SlotIndex::new(slot.slot_index),
-        ),
-        d::PoolEpoch::new(nonzero(slot.pool_epoch, "slot_ref.pool_epoch")?),
-        d::SlotGeneration::new(nonzero(slot.slot_generation, "slot_ref.slot_generation")?),
+        d::SegmentRef::new(peer, segment_id),
+        epoch,
+        serial,
     ))
 }
-
 fn segment_id_to_wire(segment: d::SegmentId) -> wire::SegmentId {
     wire::SegmentId {
         id: segment.get(),
@@ -99,7 +103,6 @@ fn segment_id_from_wire(segment: wire::SegmentId) -> Result<d::SegmentId, WireTo
 fn slot_buffer_to_wire(buffer: d::SlotBufferRef) -> wire::SlotBufferRef {
     wire::SlotBufferRef {
         slot_ref: Some(slot_ref_to_wire(buffer.slot_ref())),
-        segment_id: Some(segment_id_to_wire(buffer.segment_id())),
         offset: buffer.offset(),
         length: buffer.length(),
     }
@@ -117,7 +120,6 @@ fn slot_buffer_from_wire(
         })?;
     Ok(d::SlotBufferRef::new(
         slot_ref_from_wire(required(buffer.slot_ref, "slot_buffer.slot_ref")?)?,
-        segment_id_from_wire(required(buffer.segment_id, "slot_buffer.segment_id")?)?,
         buffer.offset,
         buffer.length,
     ))
@@ -693,13 +695,6 @@ pub fn clear_response_to_wire(response: d::ClearResponse) -> wire::ClearResponse
     wire::ClearResponse {
         outcome: Some(match response {
             d::ClearResponse::Completed => Outcome::Completed(wire::ClearCompleted {}),
-            d::ClearResponse::InvalidateLocally {
-                object_id,
-                slot_ref,
-            } => Outcome::InvalidateLocally(wire::InvalidateLocally {
-                object_id: Some(object_id_to_wire(&object_id)),
-                slot_ref: Some(slot_ref_to_wire(slot_ref)),
-            }),
             d::ClearResponse::Rejected { error } => Outcome::Rejected(wire::ClearRejected {
                 code: match error {
                     d::ClearRpcError::MissingKey => wire::ClearRejectionCode::MissingKey,
@@ -713,20 +708,11 @@ pub fn clear_response_to_wire(response: d::ClearResponse) -> wire::ClearResponse
 
 pub fn clear_response_from_wire(
     response: wire::ClearResponse,
-    limits: d::IdentifierLimits,
 ) -> Result<d::ClearResponse, WireToDomainError> {
     use wire::clear_response::Outcome;
     Ok(
         match required(response.outcome, "clear_response.outcome")? {
             Outcome::Completed(_) => d::ClearResponse::Completed,
-            Outcome::InvalidateLocally(local) => d::ClearResponse::InvalidateLocally {
-                object_id: object_id_from_wire(
-                    local.object_id,
-                    limits,
-                    "clear_response.object_id",
-                )?,
-                slot_ref: slot_ref_from_wire(required(local.slot_ref, "clear_response.slot_ref")?)?,
-            },
             Outcome::Rejected(rejected) => d::ClearResponse::Rejected {
                 error: match wire::ClearRejectionCode::try_from(rejected.code) {
                     Ok(wire::ClearRejectionCode::MissingKey) => d::ClearRpcError::MissingKey,
@@ -975,7 +961,7 @@ pub fn resolve_read_fence_to_wire(request: &d::ResolveReadFence) -> wire::Resolv
     wire::ResolveReadFence {
         fence_owner: Some(fence_owner_to_wire(request.fence_owner())),
         object_id: Some(object_id_to_wire(request.object_id())),
-        old_slot_ref: Some(slot_ref_to_wire(request.slot_ref())),
+        old_slot_ref: Some(Box::new(slot_ref_to_wire(request.slot_ref()))),
         resolution: Some(match request.resolution() {
             d::FenceResolution::RestoreOld => Resolution::RestoreOld(wire::RestoreOldBinding {}),
             d::FenceResolution::RemoveOld => Resolution::RemoveOld(wire::RemoveOldBinding {}),
@@ -993,14 +979,29 @@ pub fn resolve_read_fence_from_wire(
     use wire::resolve_read_fence::Resolution;
     let fence_owner = fence_owner_from_wire(request.fence_owner, "resolve_read_fence.fence_owner")?;
     let object_id = object_id_from_wire(request.object_id, limits, "resolve_read_fence.object_id")?;
-    let slot_ref = slot_ref_from_wire(required(
+    let slot_ref = slot_ref_from_wire(*required(
         request.old_slot_ref,
         "resolve_read_fence.old_slot_ref",
     )?)?;
     let resolution = match required(request.resolution, "resolve_read_fence.resolution")? {
         Resolution::RestoreOld(_) => d::FenceResolution::RestoreOld,
         Resolution::RemoveOld(_) => d::FenceResolution::RemoveOld,
-        Resolution::ReplaceWith(slot) => d::FenceResolution::ReplaceWith(slot_ref_from_wire(slot)?),
+        Resolution::ReplaceWith(slot) => {
+            let new_slot = slot_ref_from_wire(slot)?;
+            if new_slot.segment_ref().segment_id().allocation_authority()
+                != d::AllocationAuthority::NsClient
+            {
+                return Err(WireToDomainError::OutOfRange {
+                    field: "resolve_read_fence.replace_with.segment_id",
+                });
+            }
+            if new_slot.slot_id().peer_id() != slot_ref.slot_id().peer_id() {
+                return Err(WireToDomainError::OutOfRange {
+                    field: "resolve_read_fence.replace_with.peer_id",
+                });
+            }
+            d::FenceResolution::ReplaceWith(new_slot)
+        }
     };
     Ok(d::ResolveReadFence::new(
         fence_owner,
@@ -1063,19 +1064,18 @@ mod tests {
     fn slot() -> wire::SlotRef {
         wire::SlotRef {
             peer_id: 3,
-            slot_index: 0,
             pool_epoch: 7,
-            slot_generation: 11,
+            segment_id: Some(wire::SegmentId {
+                id: 5,
+                allocation_authority: wire::AllocationAuthority::Manager as i32,
+            }),
+            allocation_serial: 11,
         }
     }
 
     fn global_buffer() -> wire::SlotBufferRef {
         wire::SlotBufferRef {
             slot_ref: Some(slot()),
-            segment_id: Some(wire::SegmentId {
-                id: 5,
-                allocation_authority: wire::AllocationAuthority::Manager as i32,
-            }),
             offset: 1024,
             length: 37,
         }
@@ -1084,12 +1084,11 @@ mod tests {
     fn local_buffer() -> wire::SlotBufferRef {
         wire::SlotBufferRef {
             slot_ref: Some(wire::SlotRef {
-                slot_index: 1 << 63,
+                segment_id: Some(wire::SegmentId {
+                    id: 5,
+                    allocation_authority: wire::AllocationAuthority::Nsclient as i32,
+                }),
                 ..slot()
-            }),
-            segment_id: Some(wire::SegmentId {
-                id: 5,
-                allocation_authority: wire::AllocationAuthority::Nsclient as i32,
             }),
             offset: 0,
             length: 64,
@@ -1104,6 +1103,30 @@ mod tests {
             local_proposal: Some(Box::new(buffer)),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn v2_slot_ref_round_trips_both_authorities_and_rejects_legacy_identity() {
+        for current in [slot(), local_buffer().slot_ref.unwrap()] {
+            assert_eq!(
+                slot_ref_to_wire(slot_ref_from_wire(current).unwrap()),
+                current
+            );
+            let missing_serial = wire::SlotRef {
+                allocation_serial: 0,
+                ..current
+            };
+            assert!(slot_ref_from_wire(missing_serial).is_err());
+            let missing_segment = wire::SlotRef {
+                segment_id: None,
+                ..current
+            };
+            assert!(slot_ref_from_wire(missing_segment).is_err());
+        }
+
+        // v1 encoded peer=3, index=1, epoch=7, generation=11.
+        let legacy = wire::SlotRef::decode(&[8, 3, 16, 1, 24, 7, 32, 11][..]).unwrap();
+        assert!(slot_ref_from_wire(legacy).is_err());
     }
 
     #[test]
@@ -1126,29 +1149,13 @@ mod tests {
     }
 
     #[test]
-    fn start_put_proposal_checks_authority_index_and_range() {
-        let manager_segment = wire::SlotBufferRef {
-            segment_id: Some(wire::SegmentId {
-                id: 5,
-                allocation_authority: wire::AllocationAuthority::Manager as i32,
-            }),
-            ..local_buffer()
-        };
-        let global_index = wire::SlotBufferRef {
-            slot_ref: Some(wire::SlotRef {
-                slot_index: (1 << 63) - 1,
-                ..slot()
-            }),
-            ..local_buffer()
-        };
-        for buffer in [manager_segment, global_index] {
-            assert_eq!(
-                start_put_request_from_wire(proposed_put(37, buffer), LIMITS).unwrap_err(),
-                WireToDomainError::OutOfRange {
-                    field: "start_put.local_proposal"
-                }
-            );
-        }
+    fn start_put_proposal_checks_authority_and_range() {
+        assert_eq!(
+            start_put_request_from_wire(proposed_put(37, global_buffer()), LIMITS).unwrap_err(),
+            WireToDomainError::OutOfRange {
+                field: "start_put.local_proposal"
+            }
+        );
         let overflow = wire::SlotBufferRef {
             offset: u64::MAX,
             ..local_buffer()
@@ -1244,12 +1251,11 @@ mod tests {
             d::RpcSessionId::new(4),
             d::RequestSeq::new(5),
         );
-        let slot = slot_ref_from_wire(slot()).unwrap();
+        let wire_slot = local_buffer().slot_ref.unwrap();
+        let slot = slot_ref_from_wire(wire_slot).unwrap();
         let replacement = slot_ref_from_wire(wire::SlotRef {
-            peer_id: 9,
-            slot_index: 1,
-            pool_epoch: 8,
-            slot_generation: 12,
+            allocation_serial: 12,
+            ..wire_slot
         })
         .unwrap();
 
@@ -1287,6 +1293,50 @@ mod tests {
             release_authorization_from_wire(release_authorization_to_wire(&release), LIMITS)
                 .unwrap(),
             release
+        );
+    }
+
+    #[test]
+    fn resolve_read_fence_replace_with_requires_same_peer_local_slot() {
+        let owner = d::FenceOwner::new(
+            d::PeerId::new(11),
+            d::RpcSessionId::new(4),
+            d::RequestSeq::new(5),
+        );
+        let local = local_buffer().slot_ref.unwrap();
+        let old_slot = slot_ref_from_wire(local).unwrap();
+        let global_replacement = slot_ref_from_wire(slot()).unwrap();
+        let foreign_replacement = slot_ref_from_wire(wire::SlotRef {
+            peer_id: 9,
+            allocation_serial: 12,
+            ..local
+        })
+        .unwrap();
+
+        let bad_global = resolve_read_fence_to_wire(&d::ResolveReadFence::new(
+            owner,
+            domain_object(),
+            old_slot,
+            d::FenceResolution::ReplaceWith(global_replacement),
+        ));
+        assert_eq!(
+            resolve_read_fence_from_wire(bad_global, LIMITS),
+            Err(WireToDomainError::OutOfRange {
+                field: "resolve_read_fence.replace_with.segment_id",
+            })
+        );
+
+        let bad_peer = resolve_read_fence_to_wire(&d::ResolveReadFence::new(
+            owner,
+            domain_object(),
+            old_slot,
+            d::FenceResolution::ReplaceWith(foreign_replacement),
+        ));
+        assert_eq!(
+            resolve_read_fence_from_wire(bad_peer, LIMITS),
+            Err(WireToDomainError::OutOfRange {
+                field: "resolve_read_fence.replace_with.peer_id",
+            })
         );
     }
 
@@ -1339,7 +1389,7 @@ mod tests {
                 wire::ResolveReadFence {
                     fence_owner: None,
                     object_id: Some(object()),
-                    old_slot_ref: Some(slot()),
+                    old_slot_ref: Some(Box::new(slot())),
                     resolution: Some(wire::resolve_read_fence::Resolution::RemoveOld(
                         wire::RemoveOldBinding {}
                     )),
@@ -1381,7 +1431,7 @@ mod tests {
                 wire::ResolveReadFence {
                     fence_owner: Some(fence_owner()),
                     object_id: Some(object()),
-                    old_slot_ref: Some(slot()),
+                    old_slot_ref: Some(Box::new(slot())),
                     resolution: None,
                 },
                 LIMITS
@@ -1434,13 +1484,13 @@ mod tests {
             slot_ref: Some(slot()),
             mutation_request_seq: u64::MAX,
             base_version: Some(wire::SlotRef {
-                slot_generation: 10,
+                allocation_serial: 10,
                 ..slot()
             }),
         };
         let domain = commit_request_from_wire(commit.clone(), LIMITS).unwrap();
         assert_eq!(domain.mutation_request_seq().get(), u64::MAX);
-        assert_eq!(domain.base_version().unwrap().slot_generation().get(), 10);
+        assert_eq!(domain.base_version().unwrap().allocation_serial().get(), 10);
         assert_eq!(commit_request_to_wire(&domain), commit);
     }
 
@@ -1457,7 +1507,7 @@ mod tests {
         );
         let metadata = wire::StableMetadataQueryRequest {
             peer_id: 3,
-            segment_id: global_buffer().segment_id,
+            segment_id: slot().segment_id,
         };
         assert_eq!(
             stable_metadata_query_request_to_wire(
@@ -1637,7 +1687,7 @@ mod tests {
             commit_response_from_wire(wire::CommitResponse::default(), LIMITS).map(|_| ()),
             abort_put_response_from_wire(wire::AbortPutResponse::default(), LIMITS).map(|_| ()),
             start_get_response_from_wire(wire::StartGetResponse::default(), LIMITS).map(|_| ()),
-            clear_response_from_wire(wire::ClearResponse::default(), LIMITS).map(|_| ()),
+            clear_response_from_wire(wire::ClearResponse::default()).map(|_| ()),
             size_query_response_from_wire(wire::SizeQueryResponse::default(), LIMITS).map(|_| ()),
             stable_metadata_query_response_from_wire(
                 wire::StableMetadataQueryResponse::default(),
@@ -1671,16 +1721,13 @@ mod tests {
             })
         ));
         assert!(
-            clear_response_from_wire(
-                wire::ClearResponse {
-                    outcome: Some(wire::clear_response::Outcome::Rejected(
-                        wire::ClearRejected {
-                            code: wire::ClearRejectionCode::AlreadyClearing as i32
-                        }
-                    ))
-                },
-                LIMITS
-            )
+            clear_response_from_wire(wire::ClearResponse {
+                outcome: Some(wire::clear_response::Outcome::Rejected(
+                    wire::ClearRejected {
+                        code: wire::ClearRejectionCode::AlreadyClearing as i32
+                    }
+                ))
+            },)
             .is_err()
         );
     }
@@ -1712,8 +1759,14 @@ mod tests {
                 .is_err()
             );
         }
-        buffer.segment_id.as_mut().unwrap().allocation_authority =
-            wire::AllocationAuthority::Nsclient as i32;
+        buffer
+            .slot_ref
+            .as_mut()
+            .unwrap()
+            .segment_id
+            .as_mut()
+            .unwrap()
+            .allocation_authority = wire::AllocationAuthority::Nsclient as i32;
         let wrong_authority = wire::StartPutResponse {
             outcome: Some(wire::start_put_response::Outcome::Put(wire::PutPlacement {
                 placement: Some(wire::put_placement::Placement::GlobalBuffer(buffer)),

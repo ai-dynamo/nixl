@@ -6,7 +6,7 @@
 #   docker build -f .ci/dockerfiles/Dockerfile.ci -t nixl-ci .
 #
 
-ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.08-py3
+ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.11-py3
 ARG INFINIA_LIBS_IMAGE=il.artifactory.nvidia.com/sw-nbu-swx-nixl-docker-local/static/infinia-libs:v2.5.0-rcx.1
 
 # Stage that just holds the pre-fetched DDN Infinia libraries.
@@ -101,6 +101,8 @@ RUN sudo rm -rf /.gitlab/build.sh /.ci/scripts/ /contrib/doca.env
 
 # Install editable vLLM source with matching CUDA 13 precompiled binaries.
 # VLLM_REF must name the release; never query GitHub for "latest".
+# huggingface_hub is pinned: 2.7.0 gets HTTP 406 from the Artifactory HF mirror
+# (huggingface/huggingface_hub#5590).
 RUN --mount=type=secret,id=ghconfig,target=${_HOME}/.gitconfig,mode=0444 if [ "${BUILD_VLLM_ELASTIC_TEST}" = "true" ]; then \
         UV="${HOME}/.local/bin/uv"; \
         VENV_PY="${VLLM_ELASTIC_TEST_DIR}/.venv/bin/python"; \
@@ -117,7 +119,8 @@ RUN --mount=type=secret,id=ghconfig,target=${_HOME}/.gitconfig,mode=0444 if [ "$
         VLLM_PRECOMPILED_WHEEL_VARIANT="${CUDA_VARIANT}" \
         VLLM_PRECOMPILED_WHEEL_COMMIT="$(git -C "${VLLM_ELASTIC_TEST_DIR}" rev-parse HEAD)" \
         "${UV}" pip install --python "${VENV_PY}" \
-            --editable "${VLLM_ELASTIC_TEST_DIR}" --torch-backend="${CUDA_VARIANT}" && \
+            --editable "${VLLM_ELASTIC_TEST_DIR}" --torch-backend="${CUDA_VARIANT}" \
+            "huggingface_hub==2.6.0" && \
         FLASHINFER_VERSION="$("${VENV_PY}" -c 'from importlib.metadata import version; print(version("flashinfer-python"))')" && \
         "${UV}" pip install --python "${VENV_PY}" --no-deps \
             --index-url https://flashinfer.ai/whl/ \
