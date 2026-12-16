@@ -1283,6 +1283,28 @@ class nixl_agent:
     def _tensor_mem_type(tensor: torch.Tensor) -> str:
         return "DRAM" if tensor.get_device() == -1 else "VRAM"
 
+    def _tensor_list_descs(self, tensors, desc_type):
+        first = tensors[0]
+        device = first.device
+        device_id = first.get_device()
+        if device_id == -1:  # DRAM
+            device_id = 0
+
+        # Fill the binding's Nx3 buffer without a NumPy slice assignment per tensor.
+        rows = np.empty((len(tensors), 3), dtype=np.uint64)
+        view = memoryview(rows)
+        for i in range(len(rows)):
+            tensor = tensors[i]
+            if tensor.device != device:
+                return None
+            if not tensor.is_contiguous():
+                logger.error("Please use a list of contiguous Tensors")
+                return None
+            view[i, 0] = tensor.data_ptr()
+            view[i, 1] = tensor.nbytes
+            view[i, 2] = device_id
+        return desc_type(self.nixl_mems[self._tensor_mem_type(first)], rows)
+
     def get_xfer_descs(
         self,
         descs,
@@ -1351,23 +1373,7 @@ class nixl_agent:
                 logger.error("3-tuple list needed for transfer")
                 new_descs = None
         elif _is_torch_tensor(descs[0]):  # List[torch.Tensor]:
-            tensor_type = descs[0].device
-            dlist = np.zeros((len(descs), 3), dtype=np.uint64)
-
-            for i in range(len(descs)):
-                if descs[i].device != tensor_type:
-                    return None
-                if not descs[i].is_contiguous():
-                    logger.error("Please use a list of contiguous Tensors")
-                    return None
-                base_addr = descs[i].data_ptr()
-                region_len = descs[i].numel() * descs[i].element_size()
-                gpu_id = descs[i].get_device()
-                if gpu_id == -1:  # DRAM
-                    gpu_id = 0
-                dlist[i, :] = (base_addr, region_len, gpu_id)
-            mem_type = self._tensor_mem_type(descs[0])
-            new_descs = nixlBind.nixlXferDList(self.nixl_mems[mem_type], dlist)
+            return self._tensor_list_descs(descs, nixlBind.nixlXferDList)
         else:
             new_descs = None
 
@@ -1481,23 +1487,7 @@ class nixl_agent:
                 logger.error("4-tuple list needed for registration")
                 new_descs = None
         elif _is_torch_tensor(descs[0]):  # List[torch.Tensor]:
-            tensor_type = descs[0].device
-            dlist = np.zeros((len(descs), 3), dtype=np.uint64)
-
-            for i in range(len(descs)):
-                if descs[i].device != tensor_type:
-                    return None
-                if not descs[i].is_contiguous():
-                    logger.error("Please use a list of contiguous Tensors")
-                    return None
-                base_addr = descs[i].data_ptr()
-                region_len = descs[i].numel() * descs[i].element_size()
-                gpu_id = descs[i].get_device()
-                if gpu_id == -1:  # DRAM
-                    gpu_id = 0
-                dlist[i, :] = (base_addr, region_len, gpu_id)
-            mem_type = self._tensor_mem_type(descs[0])
-            new_descs = nixlBind.nixlRegDList(self.nixl_mems[mem_type], dlist)
+            return self._tensor_list_descs(descs, nixlBind.nixlRegDList)
         else:
             new_descs = None
 
