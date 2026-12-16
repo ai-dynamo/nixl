@@ -127,7 +127,8 @@ adaptive_combine_impl(nv_bfloat16* x,
     const int nixl_channel_idx = is_direct ? 0 :
         comm::get_nixl_channel_idx(sm_idx, channel_in_sm_idx, kNumLaunchSMs, ctx.num_channels);
     const auto transport = nixl::NIXLTransport(ctx, nixl_channel_idx);
-    const bool separate_buffer = not isAfd and scaleup_buffer.base == buffer.separate;
+    // Direct AFD dispatch writes only to FFNs, so Attention's combine rows are always separate.
+    const bool separate_buffer = isAfd or scaleup_buffer.base == buffer.separate;
 
     if (is_direct) {
         if constexpr (kDirection != kSend) {
