@@ -542,8 +542,9 @@ class nixl_agent:
             List of capability names, such as "REMOTE" for operations with other
             agents, "LOCAL" for operations within this agent, "NOTIF" for
             notifications, "TRACE_CONTEXT" for carrying trace context,
-            "XFER_CANCEL" for canceling in-flight transfers, and
-            "NOTIF_CALLBACK" for delivering notifications to monitors.
+            "XFER_CANCEL" for canceling in-flight transfers,
+            "NOTIF_CALLBACK" for delivering notifications to monitors, and
+            "COMPLETION" for reporting transfer completions.
         """
         if backend not in self.backends:
             logger.warning(

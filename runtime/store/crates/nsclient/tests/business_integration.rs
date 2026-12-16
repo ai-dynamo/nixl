@@ -172,7 +172,12 @@ fn global_puts_reuse_operation_credits_through_real_business_adapters() {
             move || Ok(Transfers(recorded)),
         )
         .unwrap();
-        connection.attach_router(orchestrator.router()).unwrap();
+        connection
+            .attach_router(
+                orchestrator.router(),
+                Arc::clone(orchestrator.local_slots()),
+            )
+            .unwrap();
         let session = IpcSessionId::new(1);
         let namespace = Namespace::try_new(b"adapter-integration", LIMITS).unwrap();
         orchestrator
@@ -319,7 +324,12 @@ fn failed_put_quarantines_memory_and_reuses_credits_without_losing_manager() {
                 move || Ok(FailingWrite(fence_record)),
             )
             .unwrap();
-            connection.attach_router(orchestrator.router()).unwrap();
+            connection
+                .attach_router(
+                    orchestrator.router(),
+                    Arc::clone(orchestrator.local_slots()),
+                )
+                .unwrap();
             let session = IpcSessionId::new(1);
             let namespace = Namespace::try_new(b"failed-write", LIMITS).unwrap();
             orchestrator
@@ -485,7 +495,12 @@ fn clear_and_size_query_reuse_credits_and_global_capacity() {
                 move || Ok(Transfers(recorded)),
             )
             .unwrap();
-            connection.attach_router(orchestrator.router()).unwrap();
+            connection
+                .attach_router(
+                    orchestrator.router(),
+                    Arc::clone(orchestrator.local_slots()),
+                )
+                .unwrap();
             let session = IpcSessionId::new(1);
             let namespace = Namespace::try_new(b"clear-size-query", LIMITS).unwrap();
             orchestrator
@@ -596,7 +611,12 @@ fn undersized_get_reports_required_length_without_retaining_a_reader() {
                 move || Ok(Transfers(recorded)),
             )
             .unwrap();
-            connection.attach_router(orchestrator.router()).unwrap();
+            connection
+                .attach_router(
+                    orchestrator.router(),
+                    Arc::clone(orchestrator.local_slots()),
+                )
+                .unwrap();
             let session = IpcSessionId::new(1);
             let namespace = Namespace::try_new(b"get-capacity", LIMITS).unwrap();
             orchestrator
@@ -726,7 +746,7 @@ fn negotiated_frame_limit_refuses_oversized_operations_before_admission() {
             binding.session_id,
             move || Ok(Transfers(recorded)),
         ).unwrap();
-        connection.attach_router(orchestrator.router()).unwrap();
+        connection.attach_router(orchestrator.router(), Arc::clone(orchestrator.local_slots())).unwrap();
         let session = IpcSessionId::new(1);
         let namespace = Namespace::try_new(b"frame", limits).unwrap();
         orchestrator.open_session(session, namespace.clone(), limits).unwrap();
@@ -898,7 +918,12 @@ fn disconnect_ends_an_admitted_operation_waiting_for_a_manager_reply() {
                 move || Ok(Transfers(recorded)),
             )
             .unwrap();
-            connection.attach_router(orchestrator.router()).unwrap();
+            connection
+                .attach_router(
+                    orchestrator.router(),
+                    Arc::clone(orchestrator.local_slots()),
+                )
+                .unwrap();
             let session = IpcSessionId::new(1);
             let namespace = Namespace::try_new(b"adapter-integration", LIMITS).unwrap();
             orchestrator
@@ -976,7 +1001,7 @@ fn local_proposal_accepted_and_committed_over_wire_binds_slot_and_reports_value_
     let local_region = RegionId::new(3);
     let local_segment = SegmentId::try_new(10, AllocationAuthority::NsClient).unwrap();
     let layout = BuddyLayout::try_new(128, 64, 128).unwrap();
-    let arena = BuddyArena::try_new(local_region, SlotIndex::FIRST_LOCAL, layout).unwrap();
+    let arena = BuddyArena::try_new(local_region, SlotIndex::new(0), layout).unwrap();
     let local_slots = Arc::new(LocalSlots::new(vec![(
         LocalSegmentAllocator::new(local_segment, arena),
         PoolEpoch::new(5),
@@ -1008,7 +1033,12 @@ fn local_proposal_accepted_and_committed_over_wire_binds_slot_and_reports_value_
                 move || Ok(Transfers(recorded)),
             )
             .unwrap();
-            connection.attach_router(orchestrator.router()).unwrap();
+            connection
+                .attach_router(
+                    orchestrator.router(),
+                    Arc::clone(orchestrator.local_slots()),
+                )
+                .unwrap();
             let session = IpcSessionId::new(1);
             let namespace = Namespace::try_new(b"adapter-integration", LIMITS).unwrap();
             orchestrator
@@ -1126,4 +1156,1309 @@ fn local_proposal_accepted_and_committed_over_wire_binds_slot_and_reports_value_
         )]
     );
     connection.shutdown().unwrap();
+}
+
+mod local_fence_wire_helpers {
+    use std::net::TcpStream;
+    use std::sync::Arc;
+
+    use nixl_store_allocator::{BuddyArena, BuddyLayout, LocalSegmentAllocator};
+    use nixl_store_nsclient::LocalSlots;
+    use nixl_store_nsclient::orchestration::{
+        ConnectorReply, CopyOutcome, OperationRef, Orchestrator, Outcome,
+    };
+    use nixl_store_types::api::{CopySpec, MemoryType};
+    use nixl_store_types::internal::{
+        AllocationAuthority, AllocationConstraints, CommitResponse, IpcOperationId, IpcSessionId,
+        LocalPublish, ObjectId, Placement, PoolEpoch, PutIpcRequest, PutRequestKind, RegionId,
+        RpcSessionId, SegmentId, SlotIndex, SlotRef, StartPutResponse,
+    };
+    use nixl_store_types::manager_rpc::{self as convert, wire};
+    use tokio::sync::mpsc;
+
+    use super::{LIMITS, TEST_TIMEOUT, common};
+
+    pub(super) fn local_slots() -> (SegmentId, Arc<LocalSlots>) {
+        let segment = SegmentId::try_new(10, AllocationAuthority::NsClient).unwrap();
+        let layout = BuddyLayout::try_new(128, 64, 128).unwrap();
+
+        let arena = BuddyArena::try_new(RegionId::new(3), SlotIndex::new(0), layout).unwrap();
+        let slots = Arc::new(LocalSlots::new(vec![(
+            LocalSegmentAllocator::new(segment, arena),
+            PoolEpoch::new(5),
+            AllocationConstraints::new(1, 128, 64),
+        )]));
+        (segment, slots)
+    }
+
+    pub(super) async fn commit_local_put(
+        orchestrator: &Orchestrator,
+        replies: &mut mpsc::UnboundedReceiver<(OperationRef, ConnectorReply)>,
+        mut stream: TcpStream,
+        session: IpcSessionId,
+        operation_id: IpcOperationId,
+        object: &ObjectId,
+        kind: PutRequestKind,
+    ) -> (TcpStream, SlotRef) {
+        let operation = OperationRef::new(session, operation_id);
+        orchestrator
+            .put(
+                session,
+                operation_id,
+                PutIpcRequest::new(object.clone(), 10, CopySpec::Auto),
+                kind,
+                MemoryType::CpuDram,
+            )
+            .unwrap();
+        let (owner, reply) = tokio::time::timeout(TEST_TIMEOUT, replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner, operation);
+        assert!(matches!(reply, ConnectorReply::ToStore(_)));
+        orchestrator.copy_done(operation, CopyOutcome::Success);
+
+        let object_for_peer = object.clone();
+        let (stream, slot_ref) = tokio::task::spawn_blocking(move || {
+            let start_msg = common::receive(&mut stream);
+            let Some(wire::message::Payload::StartPutRequest(wire_put)) = start_msg.payload.clone()
+            else {
+                panic!("expected StartPutRequest, got {start_msg:?}");
+            };
+            let start = convert::start_put_request_from_wire(wire_put, LIMITS).unwrap();
+            let proposal = start
+                .local_proposal()
+                .expect("wire StartPutRequest must carry local_proposal")
+                .buffer();
+            common::send(
+                &mut stream,
+                &wire::Message {
+                    session_id: start_msg.session_id,
+                    sequence: start_msg.sequence,
+                    payload: Some(wire::message::Payload::StartPutResponse(
+                        convert::start_put_response_to_wire(StartPutResponse::Put {
+                            placement: Placement::LocalAccepted { buffer: proposal },
+                        }),
+                    )),
+                },
+            );
+
+            let commit_msg = common::receive(&mut stream);
+            let Some(wire::message::Payload::CommitRequest(wire_commit)) =
+                commit_msg.payload.clone()
+            else {
+                panic!("expected CommitRequest, got {commit_msg:?}");
+            };
+            let commit = convert::commit_request_from_wire(wire_commit, LIMITS).unwrap();
+            assert_eq!(commit.slot_ref(), proposal.slot_ref());
+            common::send(
+                &mut stream,
+                &wire::Message {
+                    session_id: commit_msg.session_id,
+                    sequence: commit_msg.sequence,
+                    payload: Some(wire::message::Payload::CommitResponse(
+                        convert::commit_response_to_wire(CommitResponse::Committed {
+                            publish: Some(LocalPublish::new(
+                                object_for_peer,
+                                proposal.slot_ref(),
+                                10,
+                            )),
+                        }),
+                    )),
+                },
+            );
+            (stream, proposal.slot_ref())
+        })
+        .await
+        .unwrap();
+
+        let (owner, reply) = tokio::time::timeout(TEST_TIMEOUT, replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner, operation);
+        let ConnectorReply::Completed(Outcome::Stored(stored)) = reply else {
+            panic!("expected Stored, got {reply:?}");
+        };
+        assert_eq!(stored.slot_ref(), slot_ref);
+        (stream, slot_ref)
+    }
+
+    pub(super) async fn manager_call(
+        mut stream: TcpStream,
+        rpc_session: RpcSessionId,
+        sequence: u64,
+        payload: wire::message::Payload,
+    ) -> (TcpStream, wire::message::Payload) {
+        tokio::task::spawn_blocking(move || {
+            common::send(
+                &mut stream,
+                &wire::Message {
+                    session_id: rpc_session.get(),
+                    sequence,
+                    payload: Some(payload),
+                },
+            );
+            let reply = common::receive(&mut stream);
+            assert_eq!(
+                (reply.session_id, reply.sequence),
+                (rpc_session.get(), sequence)
+            );
+            let payload = reply
+                .payload
+                .expect("Manager request reply must have a payload");
+            (stream, payload)
+        })
+        .await
+        .unwrap()
+    }
+}
+
+#[test]
+fn wire_local_put_fence_and_release_reclaim_slot() {
+    use local_fence_wire_helpers::{commit_local_put, local_slots, manager_call};
+    use nixl_store_nsclient::SlotCounts;
+    use nixl_store_types::internal::{
+        FenceOwner, FenceResolution, InstallReadFence, PeerId, ReadFenceInstalled, ReadFenceKind,
+        ReadFenceResolved, ReleaseAuthorization, RequestSeq, ResolveReadFence, RpcSessionId,
+    };
+    use nixl_store_types::manager_rpc as convert;
+
+    let peer = common::Manager::new();
+    let mut connection =
+        ManagerConnection::start(peer.config(), common::registration(), LIMITS).unwrap();
+    let mut stream = peer.accept_registration();
+    common::send(&mut stream, &common::registered(11, 17));
+    let binding = connection.wait_registered().unwrap();
+    let transfers = Arc::new(Mutex::new(Vec::new()));
+    let recorded = transfers.clone();
+    let (connector, mut replies) = mpsc::unbounded_channel();
+    let (local_segment, local_slots) = local_slots();
+    let slots_for_orchestrator = Arc::clone(&local_slots);
+
+    let stream = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let orchestrator = Orchestrator::start(
+                &OrchestrationConfig {
+                    local_proposals: true,
+                    ..OrchestrationConfig::default()
+                },
+                SharedServices {
+                    staging: staging(),
+                    local_slots: slots_for_orchestrator,
+                    peers: PeerMetadataCache::new(4),
+                    peer_id: binding.peer_id,
+                    acquire_seq: AcquireSeqGenerator::new(),
+                },
+                Arc::new(Connector(connector)),
+                connection.client(),
+                binding.session_id,
+                move || Ok(Transfers(recorded)),
+            )
+            .unwrap();
+            connection
+                .attach_router(
+                    orchestrator.router(),
+                    Arc::clone(orchestrator.local_slots()),
+                )
+                .unwrap();
+            let session = IpcSessionId::new(1);
+            let namespace = Namespace::try_new(b"adapter-integration", LIMITS).unwrap();
+            orchestrator
+                .open_session(session, namespace.clone(), LIMITS)
+                .unwrap();
+            let object = ObjectId::new(namespace, Key::try_new(b"fenced-key", LIMITS).unwrap());
+
+            let (next_stream, s1) = commit_local_put(
+                &orchestrator,
+                &mut replies,
+                stream,
+                session,
+                IpcOperationId::new(1),
+                &object,
+                PutRequestKind::Put,
+            )
+            .await;
+            stream = next_stream;
+            assert_eq!(local_slots.counts()[0].1.bound, 1);
+
+            let owner = FenceOwner::new(PeerId::new(29), RpcSessionId::new(3), RequestSeq::new(1));
+            let other_owner =
+                FenceOwner::new(PeerId::new(30), RpcSessionId::new(4), RequestSeq::new(2));
+
+            let (next_stream, reply) = manager_call(
+                stream,
+                binding.session_id,
+                101,
+                wire::message::Payload::InstallReadFence(convert::install_read_fence_to_wire(
+                    &InstallReadFence::new(owner, object.clone(), s1, ReadFenceKind::Hold),
+                )),
+            )
+            .await;
+            stream = next_stream;
+            let wire::message::Payload::ReadFenceInstalled(installed) = reply else {
+                panic!("expected ReadFenceInstalled, got {reply:?}");
+            };
+            assert_eq!(
+                convert::read_fence_installed_from_wire(installed, LIMITS).unwrap(),
+                ReadFenceInstalled::new(owner, object.clone(), s1)
+            );
+
+            let (next_stream, reply) = manager_call(
+                stream,
+                binding.session_id,
+                102,
+                wire::message::Payload::InstallReadFence(convert::install_read_fence_to_wire(
+                    &InstallReadFence::new(other_owner, object.clone(), s1, ReadFenceKind::Hold),
+                )),
+            )
+            .await;
+            stream = next_stream;
+            assert!(matches!(
+                reply,
+                wire::message::Payload::GenericResponse(wire::GenericResponse { code, .. })
+                    if code == wire::GenericResponseCode::Failure as i32
+            ));
+
+            let (next_stream, reply) = manager_call(
+                stream,
+                binding.session_id,
+                103,
+                wire::message::Payload::ResolveReadFence(convert::resolve_read_fence_to_wire(
+                    &ResolveReadFence::new(owner, object.clone(), s1, FenceResolution::RemoveOld),
+                )),
+            )
+            .await;
+            stream = next_stream;
+            let wire::message::Payload::ReadFenceResolved(resolved) = reply else {
+                panic!("expected ReadFenceResolved, got {reply:?}");
+            };
+            assert_eq!(
+                convert::read_fence_resolved_from_wire(resolved, LIMITS).unwrap(),
+                ReadFenceResolved::new(owner, object)
+            );
+
+            let (next_stream, reply) = manager_call(
+                stream,
+                binding.session_id,
+                104,
+                wire::message::Payload::ReleaseAuthorization(
+                    convert::release_authorization_to_wire(&ReleaseAuthorization::new(s1)),
+                ),
+            )
+            .await;
+            assert_eq!(
+                reply,
+                wire::message::Payload::GenericResponse(wire::GenericResponse {
+                    code: wire::GenericResponseCode::Success as i32,
+                    reason: String::new(),
+                })
+            );
+
+            orchestrator.close_session(session);
+            tokio::time::timeout(TEST_TIMEOUT, orchestrator.shutdown())
+                .await
+                .unwrap();
+            next_stream
+        });
+
+    assert!(transfers.lock().unwrap().is_empty());
+    assert_eq!(
+        local_slots.counts(),
+        vec![(
+            local_segment,
+            SlotCounts {
+                proposed: 0,
+                bound: 0,
+                orphaned: 0,
+                quarantined: 0,
+                allocated_bytes: 0,
+            },
+        )]
+    );
+    assert!(connection.failure().borrow().is_none());
+    connection.shutdown().unwrap();
+    drop(stream);
+}
+
+#[test]
+fn overtaken_resolve_read_fence_preserves_newer_publication() {
+    use local_fence_wire_helpers::{commit_local_put, local_slots, manager_call};
+    use nixl_store_types::internal::{
+        FenceOwner, FenceResolution, InstallReadFence, PeerId, ReadFenceInstalled, ReadFenceKind,
+        ReadFenceResolved, RequestSeq, ResolveReadFence, RpcSessionId,
+    };
+    use nixl_store_types::manager_rpc as convert;
+
+    let peer = common::Manager::new();
+    let mut connection =
+        ManagerConnection::start(peer.config(), common::registration(), LIMITS).unwrap();
+    let mut stream = peer.accept_registration();
+    common::send(&mut stream, &common::registered(11, 17));
+    let binding = connection.wait_registered().unwrap();
+    let transfers = Arc::new(Mutex::new(Vec::new()));
+    let recorded = transfers.clone();
+    let (connector, mut replies) = mpsc::unbounded_channel();
+    let (_local_segment, local_slots) = local_slots();
+
+    let stream = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let orchestrator = Orchestrator::start(
+                &OrchestrationConfig {
+                    local_proposals: true,
+                    ..OrchestrationConfig::default()
+                },
+                SharedServices {
+                    staging: staging(),
+                    local_slots,
+                    peers: PeerMetadataCache::new(4),
+                    peer_id: binding.peer_id,
+                    acquire_seq: AcquireSeqGenerator::new(),
+                },
+                Arc::new(Connector(connector)),
+                connection.client(),
+                binding.session_id,
+                move || Ok(Transfers(recorded)),
+            )
+            .unwrap();
+            connection
+                .attach_router(
+                    orchestrator.router(),
+                    Arc::clone(orchestrator.local_slots()),
+                )
+                .unwrap();
+            let session = IpcSessionId::new(1);
+            let namespace = Namespace::try_new(b"adapter-integration", LIMITS).unwrap();
+            orchestrator
+                .open_session(session, namespace.clone(), LIMITS)
+                .unwrap();
+            let object = ObjectId::new(namespace, Key::try_new(b"overtaken-key", LIMITS).unwrap());
+
+            let (next_stream, s1) = commit_local_put(
+                &orchestrator,
+                &mut replies,
+                stream,
+                session,
+                IpcOperationId::new(1),
+                &object,
+                PutRequestKind::Put,
+            )
+            .await;
+            stream = next_stream;
+
+            let owner = FenceOwner::new(PeerId::new(29), RpcSessionId::new(3), RequestSeq::new(1));
+            let (next_stream, reply) = manager_call(
+                stream,
+                binding.session_id,
+                201,
+                wire::message::Payload::InstallReadFence(convert::install_read_fence_to_wire(
+                    &InstallReadFence::new(owner, object.clone(), s1, ReadFenceKind::Hold),
+                )),
+            )
+            .await;
+            stream = next_stream;
+            let wire::message::Payload::ReadFenceInstalled(installed) = reply else {
+                panic!("expected ReadFenceInstalled, got {reply:?}");
+            };
+            assert_eq!(
+                convert::read_fence_installed_from_wire(installed, LIMITS).unwrap(),
+                ReadFenceInstalled::new(owner, object.clone(), s1)
+            );
+
+            let (next_stream, s2) = commit_local_put(
+                &orchestrator,
+                &mut replies,
+                stream,
+                session,
+                IpcOperationId::new(2),
+                &object,
+                PutRequestKind::Upsert,
+            )
+            .await;
+            stream = next_stream;
+            assert_ne!(s2, s1);
+
+            let (next_stream, reply) = manager_call(
+                stream,
+                binding.session_id,
+                202,
+                wire::message::Payload::ResolveReadFence(convert::resolve_read_fence_to_wire(
+                    &ResolveReadFence::new(owner, object.clone(), s1, FenceResolution::RemoveOld),
+                )),
+            )
+            .await;
+            stream = next_stream;
+            let wire::message::Payload::ReadFenceResolved(resolved) = reply else {
+                panic!("expected ReadFenceResolved, got {reply:?}");
+            };
+            assert_eq!(
+                convert::read_fence_resolved_from_wire(resolved, LIMITS).unwrap(),
+                ReadFenceResolved::new(owner, object.clone())
+            );
+
+            let owner2 = FenceOwner::new(PeerId::new(31), RpcSessionId::new(5), RequestSeq::new(9));
+            let (next_stream, reply) = manager_call(
+                stream,
+                binding.session_id,
+                203,
+                wire::message::Payload::InstallReadFence(convert::install_read_fence_to_wire(
+                    &InstallReadFence::new(owner2, object.clone(), s2, ReadFenceKind::Remove),
+                )),
+            )
+            .await;
+            let wire::message::Payload::ReadFenceInstalled(installed2) = reply else {
+                panic!("expected ReadFenceInstalled for s2, got {reply:?}");
+            };
+            assert_eq!(
+                convert::read_fence_installed_from_wire(installed2, LIMITS).unwrap(),
+                ReadFenceInstalled::new(owner2, object, s2)
+            );
+
+            orchestrator.close_session(session);
+            tokio::time::timeout(TEST_TIMEOUT, orchestrator.shutdown())
+                .await
+                .unwrap();
+            next_stream
+        });
+
+    assert!(transfers.lock().unwrap().is_empty());
+    assert!(connection.failure().borrow().is_none());
+    connection.shutdown().unwrap();
+    drop(stream);
+}
+
+#[test]
+fn wire_contradictory_local_commit_fails_connection_and_orphans_slot() {
+    use local_fence_wire_helpers::local_slots;
+    use nixl_store_types::internal::{CommitResponse, LocalPublish, Placement, StartPutResponse};
+    use nixl_store_types::manager_rpc as convert;
+
+    let peer = common::Manager::new();
+    let mut connection =
+        ManagerConnection::start(peer.config(), common::registration(), LIMITS).unwrap();
+    let mut stream = peer.accept_registration();
+    common::send(&mut stream, &common::registered(11, 17));
+    let binding = connection.wait_registered().unwrap();
+    let transfers = Arc::new(Mutex::new(Vec::new()));
+    let recorded = transfers.clone();
+    let (connector, mut replies) = mpsc::unbounded_channel();
+    let (segment, local_slots) = local_slots();
+    let mut failure = connection.failure();
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let orchestrator = Orchestrator::start(
+                &OrchestrationConfig {
+                    local_proposals: true,
+                    ..OrchestrationConfig::default()
+                },
+                SharedServices {
+                    staging: staging(),
+                    local_slots: Arc::clone(&local_slots),
+                    peers: PeerMetadataCache::new(4),
+                    peer_id: binding.peer_id,
+                    acquire_seq: AcquireSeqGenerator::new(),
+                },
+                Arc::new(Connector(connector)),
+                connection.client(),
+                binding.session_id,
+                move || Ok(Transfers(recorded)),
+            )
+            .unwrap();
+            connection
+                .attach_router(
+                    orchestrator.router(),
+                    Arc::clone(orchestrator.local_slots()),
+                )
+                .unwrap();
+
+            let session = IpcSessionId::new(1);
+            let namespace = Namespace::try_new(b"adapter-integration", LIMITS).unwrap();
+            orchestrator
+                .open_session(session, namespace.clone(), LIMITS)
+                .unwrap();
+            let object = ObjectId::new(
+                namespace,
+                Key::try_new(b"contradictory-commit", LIMITS).unwrap(),
+            );
+
+            let operation = OperationRef::new(session, IpcOperationId::new(1));
+            orchestrator
+                .put(
+                    session,
+                    IpcOperationId::new(1),
+                    PutIpcRequest::new(object.clone(), 10, CopySpec::Auto),
+                    PutRequestKind::Put,
+                    MemoryType::CpuDram,
+                )
+                .unwrap();
+
+            let (_, reply) = tokio::time::timeout(TEST_TIMEOUT, replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(reply, ConnectorReply::ToStore(_)));
+
+            let (stream, proposal) = tokio::task::spawn_blocking(move || {
+                let start_msg = common::receive(&mut stream);
+                let Some(wire::message::Payload::StartPutRequest(wire_put)) =
+                    start_msg.payload.clone()
+                else {
+                    panic!("expected StartPutRequest");
+                };
+                let start_put = convert::start_put_request_from_wire(wire_put, LIMITS).unwrap();
+                let proposal = start_put.local_proposal().unwrap().buffer();
+                common::send(
+                    &mut stream,
+                    &wire::Message {
+                        session_id: start_msg.session_id,
+                        sequence: start_msg.sequence,
+                        payload: Some(wire::message::Payload::StartPutResponse(
+                            convert::start_put_response_to_wire(StartPutResponse::Put {
+                                placement: Placement::LocalAccepted { buffer: proposal },
+                            }),
+                        )),
+                    },
+                );
+                (stream, proposal)
+            })
+            .await
+            .unwrap();
+            assert_eq!(proposal.segment_id(), segment);
+
+            orchestrator.copy_done(operation, CopyOutcome::Success);
+
+            let stream = tokio::task::spawn_blocking(move || {
+                let mut stream = stream;
+                let commit_msg = common::receive(&mut stream);
+                // Contradictory value_length (11 instead of 10).
+                common::send(
+                    &mut stream,
+                    &wire::Message {
+                        session_id: commit_msg.session_id,
+                        sequence: commit_msg.sequence,
+                        payload: Some(wire::message::Payload::CommitResponse(
+                            convert::commit_response_to_wire(CommitResponse::Committed {
+                                publish: Some(LocalPublish::new(object, proposal.slot_ref(), 11)),
+                            }),
+                        )),
+                    },
+                );
+                stream
+            })
+            .await
+            .unwrap();
+
+            tokio::time::timeout(TEST_TIMEOUT, failure.wait_for(|reason| reason.is_some()))
+                .await
+                .unwrap()
+                .unwrap();
+
+            let (owner, reply) = tokio::time::timeout(TEST_TIMEOUT, replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(owner, operation);
+            assert_eq!(
+                reply,
+                ConnectorReply::Completed(Outcome::ManagerSessionLost)
+            );
+
+            let counts = local_slots.counts()[0].1;
+            assert_eq!((counts.proposed, counts.bound, counts.orphaned), (0, 0, 1));
+
+            orchestrator.close_session(session);
+            tokio::time::timeout(TEST_TIMEOUT, orchestrator.shutdown())
+                .await
+                .unwrap();
+            drop(stream);
+        });
+
+    assert!(transfers.lock().unwrap().is_empty());
+    connection.shutdown().unwrap();
+}
+
+#[test]
+fn wire_same_owner_local_update_replaces_binding_and_reclaims_old_slot() {
+    use local_fence_wire_helpers::{commit_local_put, local_slots, manager_call};
+    use nixl_store_types::internal::{
+        CommitResponse, FenceOwner, FenceResolution, InstallReadFence, LocalPublish, Placement,
+        ReadFenceInstalled, ReadFenceKind, ReadFenceResolved, ReleaseAuthorization, RequestSeq,
+        ResolveReadFence, SlotBufferRef, StartPutResponse,
+    };
+    use nixl_store_types::manager_rpc as convert;
+
+    let peer = common::Manager::new();
+    let mut connection =
+        ManagerConnection::start(peer.config(), common::registration(), LIMITS).unwrap();
+    let mut stream = peer.accept_registration();
+    common::send(&mut stream, &common::registered(11, 17));
+    let binding = connection.wait_registered().unwrap();
+    let transfers = Arc::new(Mutex::new(Vec::new()));
+    let recorded = transfers.clone();
+    let (connector, mut replies) = mpsc::unbounded_channel();
+    let (_segment, local_slots) = local_slots();
+
+    let stream = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let orchestrator = Orchestrator::start(
+                &OrchestrationConfig {
+                    local_proposals: true,
+                    ..OrchestrationConfig::default()
+                },
+                SharedServices {
+                    staging: staging(),
+                    local_slots: Arc::clone(&local_slots),
+                    peers: PeerMetadataCache::new(4),
+                    peer_id: binding.peer_id,
+                    acquire_seq: AcquireSeqGenerator::new(),
+                },
+                Arc::new(Connector(connector)),
+                connection.client(),
+                binding.session_id,
+                move || Ok(Transfers(recorded)),
+            )
+            .unwrap();
+            connection
+                .attach_router(
+                    orchestrator.router(),
+                    Arc::clone(orchestrator.local_slots()),
+                )
+                .unwrap();
+
+            let session = IpcSessionId::new(1);
+            let namespace = Namespace::try_new(b"adapter-integration", LIMITS).unwrap();
+            orchestrator
+                .open_session(session, namespace.clone(), LIMITS)
+                .unwrap();
+            let object = ObjectId::new(
+                namespace,
+                Key::try_new(b"same-owner-update", LIMITS).unwrap(),
+            );
+
+            // 1. Initial PUT binds s1 (64 B of the 128 B arena).
+            let (stream, s1) = commit_local_put(
+                &orchestrator,
+                &mut replies,
+                stream,
+                session,
+                IpcOperationId::new(1),
+                &object,
+                PutRequestKind::Put,
+            )
+            .await;
+
+            // 2. Same-client Upsert proposes s2 (the remaining 64 B). Manager fences s1
+            // under this StartPutRequest's real FenceOwner, then answers Update(s2, base=s1).
+            const REPLACEMENT_LEN: u64 = 10;
+            let op2 = OperationRef::new(session, IpcOperationId::new(2));
+            orchestrator
+                .put(
+                    session,
+                    IpcOperationId::new(2),
+                    PutIpcRequest::new(object.clone(), REPLACEMENT_LEN, CopySpec::Auto),
+                    PutRequestKind::Upsert,
+                    MemoryType::CpuDram,
+                )
+                .unwrap();
+            let (owner_op, reply) = tokio::time::timeout(TEST_TIMEOUT, replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(owner_op, op2);
+            let ConnectorReply::ToStore(s2_put_range) = reply else {
+                panic!("expected ToStore for Upsert, got {reply:?}");
+            };
+            assert_eq!(
+                (
+                    s2_put_range.region_id(),
+                    s2_put_range.pool_epoch(),
+                    s2_put_range.offset(),
+                    s2_put_range.length(),
+                ),
+                (RegionId::new(3), PoolEpoch::new(5), 64, REPLACEMENT_LEN)
+            );
+
+            let (mut stream, start_msg, s2_buf) = tokio::task::spawn_blocking(move || {
+                let mut stream = stream;
+                let start_msg = common::receive(&mut stream);
+                let Some(wire::message::Payload::StartPutRequest(wire_put)) =
+                    start_msg.payload.clone()
+                else {
+                    panic!("expected StartPutRequest");
+                };
+                let start_put = convert::start_put_request_from_wire(wire_put, LIMITS).unwrap();
+                let proposal = start_put.local_proposal().unwrap().buffer();
+                (stream, start_msg, proposal)
+            })
+            .await
+            .unwrap();
+            let s2 = s2_buf.slot_ref();
+            assert_ne!(s2, s1);
+
+            let owner = FenceOwner::new(
+                binding.peer_id,
+                binding.session_id,
+                RequestSeq::new(start_msg.sequence),
+            );
+            let (next_stream, fence_reply) = manager_call(
+                stream,
+                binding.session_id,
+                301,
+                wire::message::Payload::InstallReadFence(convert::install_read_fence_to_wire(
+                    &InstallReadFence::new(owner, object.clone(), s1, ReadFenceKind::Hold),
+                )),
+            )
+            .await;
+            stream = next_stream;
+            let wire::message::Payload::ReadFenceInstalled(installed) = fence_reply else {
+                panic!("expected ReadFenceInstalled, got {fence_reply:?}");
+            };
+            assert_eq!(
+                convert::read_fence_installed_from_wire(installed, LIMITS).unwrap(),
+                ReadFenceInstalled::new(owner, object.clone(), s1)
+            );
+
+            // Answer StartPut with Update(LocalAccepted(s2), base_version = s1).
+            stream = tokio::task::spawn_blocking(move || {
+                common::send(
+                    &mut stream,
+                    &wire::Message {
+                        session_id: start_msg.session_id,
+                        sequence: start_msg.sequence,
+                        payload: Some(wire::message::Payload::StartPutResponse(
+                            convert::start_put_response_to_wire(StartPutResponse::Update {
+                                placement: Placement::LocalAccepted { buffer: s2_buf },
+                                base_version: s1,
+                            }),
+                        )),
+                    },
+                );
+                stream
+            })
+            .await
+            .unwrap();
+
+            orchestrator.copy_done(op2, CopyOutcome::Success);
+
+            let object_for_commit = object.clone();
+            stream = tokio::task::spawn_blocking(move || {
+                let commit_msg = common::receive(&mut stream);
+                let Some(wire::message::Payload::CommitRequest(wire_commit)) =
+                    commit_msg.payload.clone()
+                else {
+                    panic!("expected CommitRequest");
+                };
+                let commit = convert::commit_request_from_wire(wire_commit, LIMITS).unwrap();
+                assert_eq!(commit.slot_ref(), s2);
+                assert_eq!(commit.base_version(), Some(s1));
+                common::send(
+                    &mut stream,
+                    &wire::Message {
+                        session_id: commit_msg.session_id,
+                        sequence: commit_msg.sequence,
+                        payload: Some(wire::message::Payload::CommitResponse(
+                            convert::commit_response_to_wire(CommitResponse::Committed {
+                                publish: Some(LocalPublish::new(object_for_commit, s2, 10)),
+                            }),
+                        )),
+                    },
+                );
+                stream
+            })
+            .await
+            .unwrap();
+
+            let (done_op, reply) = tokio::time::timeout(TEST_TIMEOUT, replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(done_op, op2);
+            let expected_stored = SlotBufferRef::new(s2, s2_buf.offset(), 10);
+            assert_eq!(
+                reply,
+                ConnectorReply::Completed(Outcome::Stored(expected_stored))
+            );
+
+            // 3. Manager resolves the fence with ReplaceWith(s2) and authorizes s1 release.
+            let (next_stream, resolve_reply) = manager_call(
+                stream,
+                binding.session_id,
+                302,
+                wire::message::Payload::ResolveReadFence(convert::resolve_read_fence_to_wire(
+                    &ResolveReadFence::new(
+                        owner,
+                        object.clone(),
+                        s1,
+                        FenceResolution::ReplaceWith(s2),
+                    ),
+                )),
+            )
+            .await;
+            stream = next_stream;
+            let wire::message::Payload::ReadFenceResolved(resolved) = resolve_reply else {
+                panic!("expected ReadFenceResolved, got {resolve_reply:?}");
+            };
+            assert_eq!(
+                convert::read_fence_resolved_from_wire(resolved, LIMITS).unwrap(),
+                ReadFenceResolved::new(owner, object.clone())
+            );
+
+            let (next_stream, rel1_reply) = manager_call(
+                stream,
+                binding.session_id,
+                303,
+                wire::message::Payload::ReleaseAuthorization(
+                    convert::release_authorization_to_wire(&ReleaseAuthorization::new(s1)),
+                ),
+            )
+            .await;
+            stream = next_stream;
+            assert_eq!(
+                rel1_reply,
+                wire::message::Payload::GenericResponse(wire::GenericResponse {
+                    code: wire::GenericResponseCode::Success as i32,
+                    reason: String::new(),
+                })
+            );
+
+            let counts = local_slots.counts()[0].1;
+            assert_eq!(
+                (counts.bound, counts.allocated_bytes),
+                (1, 64),
+                "s1 must be reclaimed while s2 stays bound"
+            );
+
+            // 4. Replacement GET hits CopyingLocal(s2) directly with zero Manager frames.
+            let get_op = OperationRef::new(session, IpcOperationId::new(3));
+            orchestrator
+                .get(
+                    session,
+                    get_op.operation_id(),
+                    GetIpcRequest::new(object.clone(), 64, CopySpec::Auto),
+                    MemoryType::CpuDram,
+                )
+                .unwrap();
+            let (owner_op, reply) = tokio::time::timeout(TEST_TIMEOUT, replies.recv())
+                .await
+                .expect("replacement GET did not publish FromStore")
+                .unwrap();
+            assert_eq!(owner_op, get_op);
+            let ConnectorReply::FromStore(get_range) = reply else {
+                panic!("expected FromStore from s2, got {reply:?}");
+            };
+            assert_eq!(get_range, s2_put_range);
+            orchestrator.copy_done(get_op, CopyOutcome::Success);
+            let (owner_op, reply) = tokio::time::timeout(TEST_TIMEOUT, replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(owner_op, get_op);
+            assert_eq!(
+                reply,
+                ConnectorReply::Completed(Outcome::Read(REPLACEMENT_LEN))
+            );
+
+            // 5. Fence and reclaim s2 cleanly.
+            let owner2 = FenceOwner::new(
+                binding.peer_id,
+                binding.session_id,
+                RequestSeq::new(start_msg.sequence + 100),
+            );
+            let (next_stream, fence2_reply) = manager_call(
+                stream,
+                binding.session_id,
+                304,
+                wire::message::Payload::InstallReadFence(convert::install_read_fence_to_wire(
+                    &InstallReadFence::new(owner2, object.clone(), s2, ReadFenceKind::Remove),
+                )),
+            )
+            .await;
+            stream = next_stream;
+            let wire::message::Payload::ReadFenceInstalled(installed2) = fence2_reply else {
+                panic!("expected ReadFenceInstalled for s2, got {fence2_reply:?}");
+            };
+            assert_eq!(
+                convert::read_fence_installed_from_wire(installed2, LIMITS).unwrap(),
+                ReadFenceInstalled::new(owner2, object, s2)
+            );
+
+            let (next_stream, rel2_reply) = manager_call(
+                stream,
+                binding.session_id,
+                305,
+                wire::message::Payload::ReleaseAuthorization(
+                    convert::release_authorization_to_wire(&ReleaseAuthorization::new(s2)),
+                ),
+            )
+            .await;
+            assert_eq!(
+                rel2_reply,
+                wire::message::Payload::GenericResponse(wire::GenericResponse {
+                    code: wire::GenericResponseCode::Success as i32,
+                    reason: String::new(),
+                })
+            );
+            let counts = local_slots.counts()[0].1;
+            assert_eq!((counts.bound, counts.allocated_bytes), (0, 0));
+
+            orchestrator.close_session(session);
+            tokio::time::timeout(TEST_TIMEOUT, orchestrator.shutdown())
+                .await
+                .unwrap();
+            next_stream
+        });
+
+    assert!(transfers.lock().unwrap().is_empty());
+    assert!(connection.failure().borrow().is_none());
+    connection.shutdown().unwrap();
+    drop(stream);
+}
+
+#[test]
+fn local_get_skips_manager_socket_and_drains_across_clear_fence() {
+    use local_fence_wire_helpers::{local_slots, manager_call};
+    use nixl_store_nsclient::SlotCounts;
+    use nixl_store_types::internal::{
+        ClearResponse, CommitResponse, FenceOwner, InstallReadFence, LocalPublish, PeerId,
+        Placement, ReadFenceInstalled, ReadFenceKind, ReleaseAuthorization, RequestSeq,
+        RpcSessionId, StartPutResponse,
+    };
+    use nixl_store_types::manager_rpc as convert;
+
+    const PAYLOAD_LEN: u64 = 10;
+
+    let peer = common::Manager::new();
+    let mut connection =
+        ManagerConnection::start(peer.config(), common::registration(), LIMITS).unwrap();
+    let mut stream = peer.accept_registration();
+    common::send(&mut stream, &common::registered(11, 17));
+    let binding = connection.wait_registered().unwrap();
+    let transfers = Arc::new(Mutex::new(Vec::new()));
+    let recorded = transfers.clone();
+    let (connector, mut replies) = mpsc::unbounded_channel();
+    let (local_segment, local_slots) = local_slots();
+    let slots_for_orchestrator = Arc::clone(&local_slots);
+
+    let stream = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let orchestrator = Orchestrator::start(
+                &OrchestrationConfig {
+                    local_proposals: true,
+                    ..OrchestrationConfig::default()
+                },
+                SharedServices {
+                    staging: staging(),
+                    local_slots: slots_for_orchestrator,
+                    peers: PeerMetadataCache::new(4),
+                    peer_id: binding.peer_id,
+                    acquire_seq: AcquireSeqGenerator::new(),
+                },
+                Arc::new(Connector(connector)),
+                connection.client(),
+                binding.session_id,
+                move || Ok(Transfers(recorded)),
+            )
+            .unwrap();
+            connection
+                .attach_router(
+                    orchestrator.router(),
+                    Arc::clone(orchestrator.local_slots()),
+                )
+                .unwrap();
+            let session = IpcSessionId::new(1);
+            let namespace = Namespace::try_new(b"adapter-integration", LIMITS).unwrap();
+            orchestrator
+                .open_session(session, namespace.clone(), LIMITS)
+                .unwrap();
+            let object = ObjectId::new(namespace, Key::try_new(b"local-get-key", LIMITS).unwrap());
+
+            // 1. Write a Local PUT slot and commit with LocalPublish.
+            let put_op = OperationRef::new(session, IpcOperationId::new(1));
+            orchestrator
+                .put(
+                    session,
+                    put_op.operation_id(),
+                    PutIpcRequest::new(object.clone(), PAYLOAD_LEN, CopySpec::Auto),
+                    PutRequestKind::Put,
+                    MemoryType::CpuDram,
+                )
+                .unwrap();
+            let (owner, reply) = tokio::time::timeout(TEST_TIMEOUT, replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(owner, put_op);
+            let ConnectorReply::ToStore(put_range) = reply else {
+                panic!("expected ToStore, got {reply:?}");
+            };
+            assert_eq!(put_range.region_id(), RegionId::new(3));
+            assert_eq!(put_range.pool_epoch(), PoolEpoch::new(5));
+            assert_eq!(put_range.length(), PAYLOAD_LEN);
+            orchestrator.copy_done(put_op, CopyOutcome::Success);
+
+            let object_for_put = object.clone();
+            let (mut stream, s1) = tokio::task::spawn_blocking(move || {
+                let start_msg = common::receive(&mut stream);
+                let Some(wire::message::Payload::StartPutRequest(wire_put)) =
+                    start_msg.payload.clone()
+                else {
+                    panic!("expected StartPutRequest, got {start_msg:?}");
+                };
+                let start = convert::start_put_request_from_wire(wire_put, LIMITS).unwrap();
+                let proposal = start
+                    .local_proposal()
+                    .expect("wire StartPutRequest must carry local_proposal")
+                    .buffer();
+                common::send(
+                    &mut stream,
+                    &wire::Message {
+                        session_id: start_msg.session_id,
+                        sequence: start_msg.sequence,
+                        payload: Some(wire::message::Payload::StartPutResponse(
+                            convert::start_put_response_to_wire(StartPutResponse::Put {
+                                placement: Placement::LocalAccepted { buffer: proposal },
+                            }),
+                        )),
+                    },
+                );
+
+                let commit_msg = common::receive(&mut stream);
+                let Some(wire::message::Payload::CommitRequest(wire_commit)) =
+                    commit_msg.payload.clone()
+                else {
+                    panic!("expected CommitRequest, got {commit_msg:?}");
+                };
+                let commit = convert::commit_request_from_wire(wire_commit, LIMITS).unwrap();
+                assert_eq!(commit.slot_ref(), proposal.slot_ref());
+                common::send(
+                    &mut stream,
+                    &wire::Message {
+                        session_id: commit_msg.session_id,
+                        sequence: commit_msg.sequence,
+                        payload: Some(wire::message::Payload::CommitResponse(
+                            convert::commit_response_to_wire(CommitResponse::Committed {
+                                publish: Some(LocalPublish::new(
+                                    object_for_put,
+                                    proposal.slot_ref(),
+                                    PAYLOAD_LEN,
+                                )),
+                            }),
+                        )),
+                    },
+                );
+                (stream, proposal.slot_ref())
+            })
+            .await
+            .unwrap();
+
+            let (owner, reply) = tokio::time::timeout(TEST_TIMEOUT, replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(owner, put_op);
+            let ConnectorReply::Completed(Outcome::Stored(stored)) = reply else {
+                panic!("expected Stored, got {reply:?}");
+            };
+            assert_eq!(stored.slot_ref(), s1);
+
+            // 2. First GET hits CopyingLocal directly without any Manager frame.
+            let get1_op = OperationRef::new(session, IpcOperationId::new(2));
+            orchestrator
+                .get(
+                    session,
+                    get1_op.operation_id(),
+                    GetIpcRequest::new(object.clone(), 64, CopySpec::Auto),
+                    MemoryType::CpuDram,
+                )
+                .unwrap();
+            let (owner, reply) = tokio::time::timeout(TEST_TIMEOUT, replies.recv())
+                .await
+                .expect("local GET did not publish FromStore")
+                .unwrap();
+            assert_eq!(owner, get1_op);
+            let ConnectorReply::FromStore(get1_range) = reply else {
+                panic!("expected FromStore, got {reply:?}");
+            };
+            assert_eq!(get1_range, put_range);
+            assert_eq!(get1_range.offset(), stored.offset());
+            orchestrator.copy_done(get1_op, CopyOutcome::Success);
+            let (owner, reply) = tokio::time::timeout(TEST_TIMEOUT, replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(owner, get1_op);
+            assert_eq!(
+                reply,
+                ConnectorReply::Completed(Outcome::Read(PAYLOAD_LEN))
+            );
+
+            // 3. Start a second GET and hold CopyDone while Clear fences and authorizes release.
+            let get2_op = OperationRef::new(session, IpcOperationId::new(3));
+            orchestrator
+                .get(
+                    session,
+                    get2_op.operation_id(),
+                    GetIpcRequest::new(object.clone(), 64, CopySpec::Auto),
+                    MemoryType::CpuDram,
+                )
+                .unwrap();
+            let (owner, reply) = tokio::time::timeout(TEST_TIMEOUT, replies.recv())
+                .await
+                .expect("second local GET did not publish FromStore")
+                .unwrap();
+            assert_eq!(owner, get2_op);
+            let ConnectorReply::FromStore(get2_range) = reply else {
+                panic!("expected FromStore, got {reply:?}");
+            };
+            assert_eq!(get2_range, get1_range);
+
+            let clear_op = OperationRef::new(session, IpcOperationId::new(4));
+            orchestrator
+                .clear(session, clear_op.operation_id(), object.clone())
+                .unwrap();
+
+            let fence_owner =
+                FenceOwner::new(PeerId::new(29), RpcSessionId::new(3), RequestSeq::new(1));
+            let object_for_clear = object.clone();
+            let (next_stream, clear_msg) = tokio::task::spawn_blocking(move || {
+                // Zero StartGet frames crossed the wire: the next frame after Commit is Clear.
+                let clear_msg = common::receive(&mut stream);
+                let Some(wire::message::Payload::ClearRequest(wire_clear)) =
+                    clear_msg.payload.clone()
+                else {
+                    panic!(
+                        "expected ClearRequest with zero StartGet frames before it, got {clear_msg:?}"
+                    );
+                };
+                assert_eq!(
+                    convert::clear_request_from_wire(wire_clear, LIMITS)
+                        .unwrap()
+                        .object_id(),
+                    &object_for_clear
+                );
+                (stream, clear_msg)
+            })
+            .await
+            .unwrap();
+            stream = next_stream;
+
+            let (next_stream, fence_reply) = manager_call(
+                stream,
+                binding.session_id,
+                301,
+                wire::message::Payload::InstallReadFence(convert::install_read_fence_to_wire(
+                    &InstallReadFence::new(
+                        fence_owner,
+                        object.clone(),
+                        s1,
+                        ReadFenceKind::Remove,
+                    ),
+                )),
+            )
+            .await;
+            stream = next_stream;
+            let wire::message::Payload::ReadFenceInstalled(installed) = fence_reply else {
+                panic!("expected ReadFenceInstalled, got {fence_reply:?}");
+            };
+            assert_eq!(
+                convert::read_fence_installed_from_wire(installed, LIMITS).unwrap(),
+                ReadFenceInstalled::new(fence_owner, object.clone(), s1)
+            );
+
+            let (next_stream, release_reply) = manager_call(
+                stream,
+                binding.session_id,
+                302,
+                wire::message::Payload::ReleaseAuthorization(
+                    convert::release_authorization_to_wire(&ReleaseAuthorization::new(s1)),
+                ),
+            )
+            .await;
+            stream = next_stream;
+            assert_eq!(
+                release_reply,
+                wire::message::Payload::GenericResponse(wire::GenericResponse {
+                    code: wire::GenericResponseCode::Success as i32,
+                    reason: String::new(),
+                })
+            );
+
+            stream = tokio::task::spawn_blocking(move || {
+                common::send(
+                    &mut stream,
+                    &wire::Message {
+                        session_id: clear_msg.session_id,
+                        sequence: clear_msg.sequence,
+                        payload: Some(wire::message::Payload::ClearResponse(
+                            convert::clear_response_to_wire(ClearResponse::Completed),
+                        )),
+                    },
+                );
+                stream
+            })
+            .await
+            .unwrap();
+
+            let (owner, reply) = tokio::time::timeout(TEST_TIMEOUT, replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(owner, clear_op);
+            assert_eq!(reply, ConnectorReply::Completed(Outcome::Cleared));
+
+            // Slot stays allocated while the pinned local reader copies.
+            assert!(local_slots.counts()[0].1.allocated_bytes > 0);
+
+            // Finishing the reader's copy reports Read and reclaims the slot.
+            orchestrator.copy_done(get2_op, CopyOutcome::Success);
+            let (owner, reply) = tokio::time::timeout(TEST_TIMEOUT, replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(owner, get2_op);
+            assert_eq!(
+                reply,
+                ConnectorReply::Completed(Outcome::Read(PAYLOAD_LEN))
+            );
+            assert_eq!(local_slots.counts()[0].1.allocated_bytes, 0);
+
+            orchestrator.close_session(session);
+            tokio::time::timeout(TEST_TIMEOUT, orchestrator.shutdown())
+                .await
+                .unwrap();
+            stream
+        });
+
+    assert!(transfers.lock().unwrap().is_empty());
+    assert_eq!(
+        local_slots.counts(),
+        vec![(local_segment, SlotCounts::default())]
+    );
+    stream.set_nonblocking(true).unwrap();
+    assert_eq!(
+        std::io::Read::read(&mut &stream, &mut [0u8; 1])
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock,
+        "no Manager frames should remain unread on the socket"
+    );
+    assert!(connection.failure().borrow().is_none());
+    connection.shutdown().unwrap();
+    drop(stream);
 }

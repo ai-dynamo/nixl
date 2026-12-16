@@ -119,6 +119,7 @@ parameters:
 - `TRACE_CONTEXT`: carrying a request's trace context to the peer.
 - `XFER_CANCEL`: canceling an in-flight transfer with `cancel_xfer_handle()`.
 - `NOTIF_CALLBACK`: delivering received notifications to notification monitors.
+- `COMPLETION`: reporting transfer completions, required to post with a completion monitor.
 
 ```python
 agent.create_backend("POSIX")

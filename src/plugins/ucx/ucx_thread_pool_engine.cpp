@@ -26,6 +26,7 @@
 #include <atomic>
 #include <exception>
 #include <latch>
+#include <mutex>
 #include <ostream>
 #include <utility>
 
@@ -156,6 +157,9 @@ struct nixlUcxBackendSharedState {
     std::atomic<nixl_status_t> status;
     std::atomic<size_t> pendingReqs;
     std::string notif;
+    std::mutex callbackMutex;
+    nixlBackendReqCallback *callback = nullptr;
+    bool finalized = true;
     std::vector<nixlUcxChunkBackendReqH> chunks;
 
     explicit nixlUcxBackendSharedState(size_t num_chunks)
@@ -181,7 +185,13 @@ nixlUcxChunkBackendReqH::complete(const nixl_status_t status) {
     NIXL_TRACE << *this << " completed with status: " << status << ", " << *sharedState_;
     setWorker(nullptr);
     const auto state = std::move(sharedState_);
-    state->pendingReqs.fetch_sub(1, std::memory_order_release);
+    if (state->pendingReqs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        const std::lock_guard lock(state->callbackMutex);
+        if (state->callback != nullptr) {
+            state->callback->completed(state->status.load());
+        }
+        state->finalized = true;
+    }
 }
 
 nixl_status_t
@@ -227,7 +237,10 @@ public:
 
     void
     startXfer() {
+        const std::lock_guard lock(sharedState_->callbackMutex);
         NIXL_ASSERT(sharedState_->pendingReqs.load() == 0);
+        NIXL_ASSERT(sharedState_->finalized);
+        sharedState_->finalized = false;
         sharedState_->status.store(NIXL_SUCCESS);
         sharedState_->pendingReqs.store(getNumChunks());
     }
@@ -251,10 +264,17 @@ public:
     }
 
     void
+    setCallback(nixlBackendReqCallback *callback) override {
+        const std::lock_guard lock(sharedState_->callbackMutex);
+        sharedState_->callback = callback;
+    }
+
+    void
     release() override {
         NIXL_TRACE << *this << " releasing";
         nixlUcxBackendReqH::release();
         if (sharedState_) {
+            setCallback(nullptr);
             // Set failed status to stop progress chunks
             sharedState_->status.store(NIXL_ERR_NOT_FOUND);
             // Reset shared state - it will be effectively released when the last chunk
@@ -271,7 +291,8 @@ public:
             return NIXL_IN_PROG;
         }
 
-        return sharedState_->status.load();
+        const std::lock_guard lock(sharedState_->callbackMutex);
+        return sharedState_->finalized ? sharedState_->status.load() : NIXL_IN_PROG;
     }
 
     friend std::ostream &
