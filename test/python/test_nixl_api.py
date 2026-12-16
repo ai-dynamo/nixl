@@ -1083,6 +1083,25 @@ def test_completion_monitor_failed_repost(backend_name, monkeypatch, detached):
             assert monitor.wait_all(timeout_ms=5000) == [(handle, "DONE")]
 
 
+@pytest.mark.timeout(10)
+def test_completion_monitor_interrupted_post(backend_name, monkeypatch):
+    """A signal handler that raises right after the post does not lose the transfer."""
+    if backend_name != "UCX":
+        pytest.skip("completion monitors are supported by UCX only")
+    with _xfer_handle(backend_name) as (agent, handle):
+        monitor = nixl_completion_monitor(agent)
+        post = bindings.nixlAgent.postXferReq
+
+        def interrupted_post(*args):
+            post(*args)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(bindings.nixlAgent, "postXferReq", interrupted_post)
+        with pytest.raises(KeyboardInterrupt):
+            agent.transfer(handle, monitor=monitor)
+        assert monitor.wait_all(timeout_ms=5000) == [(handle, "DONE")]
+
+
 @pytest.mark.timeout(10, method="thread")
 def test_completion_monitor_interrupted_wait_all(backend_name, monkeypatch):
     if backend_name != "UCX":

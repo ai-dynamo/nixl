@@ -177,8 +177,8 @@ class nixl_completion_monitor:
 
     A transfer is attached to a monitor by nixl_agent.transfer(handle, monitor=monitor).
     A wait returns the completed handles and detaches them. The monitor never releases
-    a handle. A signal interrupts a wait only if its handler raises an exception.
-    In that case, all handles stay attached.
+    a handle. If a signal interrupts the underlying wait, the wait resumes unless
+    the signal handler raises an exception.
 
     A monitor must be used by one thread only, which posts, waits for and releases
     its transfers. It must stay alive until all its transfers are released.
@@ -933,10 +933,12 @@ class nixl_agent:
         native_monitor = monitor._monitor if monitor is not None else None
         try:
             status = self.agent.postXferReq(handle._handle, notif_msg, native_monitor)
-        except Exception:
-            # C++ detaches the old request before submitting to the backend.
+        except BaseException:
+            # The post failed, or a signal handler raised after it: follow the C++ state
             prev = handle._monitor
-            if prev is not None and not prev._monitor._contains(handle._handle):
+            if monitor is not None and monitor._monitor._contains(handle._handle):
+                handle._set_monitor(monitor)
+            elif prev is not None and not prev._monitor._contains(handle._handle):
                 prev._handles.pop(handle._handle, None)
             raise
         handle._set_monitor(monitor)
