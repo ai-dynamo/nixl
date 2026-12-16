@@ -349,6 +349,13 @@ buffer::peer_info_t buffer::get_local_peer_info() const {
     return {info.region_base, info.device_id, info.world_rank, info.num_region_bytes};
 }
 
+int buffer::get_afd_dispatch_channels(int num_hidden_bytes, int num_sf_packs) const {
+    EP_HOST_ASSERT(role != BufferRole::Regular);
+    return num_launch_sms * get_num_channels_per_sm(
+        configured_hidden, num_hidden_bytes, num_sf_packs, configured_topk, max_num_ranks * num_experts_per_rank,
+        max_num_ranks, jit::device_runtime->get_num_smem_bytes(), prefer_overlap_with_compute);
+}
+
 void buffer::connect_ranks(const std::vector<int>& world_ranks, const std::vector<std::string>& remote_agent_names,
                            const std::vector<peer_info_t>& peer_infos, const std::vector<int>& world_to_slot,
                            const std::vector<std::string>& remote_metadata, const std::string& connection_id,
@@ -1265,6 +1272,7 @@ void register_apis(pybind11::module_& m) {
         .def("get_local_agent_name", &buffer::get_local_agent_name)
         .def("get_local_metadata", [](const buffer& self) { return pybind11::bytes(self.get_local_metadata()); })
         .def("get_local_peer_info", &buffer::get_local_peer_info)
+        .def("get_afd_dispatch_channels", &buffer::get_afd_dispatch_channels)
         .def("connect_ranks", &buffer::connect_ranks)
         .def("get_connected_ranks", &buffer::get_connected_ranks)
         .def("read_profile", &buffer::read_profile)

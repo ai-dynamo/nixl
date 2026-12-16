@@ -16,6 +16,7 @@ import torch
 import torch.distributed as dist
 
 from nixl.runtime import ep  # type: ignore[attr-defined]
+from nixl.runtime.ep.buffers.elastic import _validate_afd_records
 from nixl.runtime.ep.utils.nixl_bootstrap import NixlBootstrap
 
 HIDDEN = 7168
@@ -153,6 +154,28 @@ def check_fused_parity(rank, cohort, attention, ffn, directional_result):
     fused.barrier(with_cpu_sync=True)
     cohort.barrier("fused done")
     fused.destroy()
+
+
+def check_connection_records():
+    mapping = {0: 0, 1: 1}
+    attention = (ep.AFDRole.ATTENTION.value, "bf16", 192, 24)
+    ffn = (ep.AFDRole.FFN.value, "bf16", 192, 24)
+    assert _validate_afd_records({0: (), 1: ()}, mapping, 1) == {}
+    for pair in ((attention, ()), ((), ffn)):
+        with TestCase().assertRaisesRegex(ValueError, "Cannot mix"):
+            _validate_afd_records(dict(enumerate(pair)), mapping, 1)
+    roles = {0: ep.AFDRole.ATTENTION, 1: ep.AFDRole.FFN}
+    assert _validate_afd_records({0: attention, 1: ffn}, mapping, 1) == roles
+    for width in (1, 2):
+        with TestCase().assertRaisesRegex(ValueError, "same dispatch format"):
+            _validate_afd_records(
+                {0: attention, 1: (ffn[0], "fp8", 192, 24)}, mapping, width
+            )
+    for channels, sms in ((144, 24), (192, 32)):
+        records = {0: attention, 1: (*ffn[:2], channels, sms)}
+        with TestCase().assertRaisesRegex(ValueError, "Incompatible hybrid AFD"):
+            _validate_afd_records(records, mapping, 1)
+        assert _validate_afd_records(records, mapping, 2) == roles
 
 
 def wrong_role(fn, *args):
@@ -341,6 +364,7 @@ def run(rank, layout, weighted):
 
 
 if __name__ == "__main__":
+    check_connection_records()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--layouts", default="AF,FAF,AFA,FAFA")
     args = parser.parse_args()
