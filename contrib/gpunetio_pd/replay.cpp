@@ -361,25 +361,28 @@ main(int argc, char **argv) {
                            valid,
                            NIXL_READ,
                            NIXL_ERR_INVALID_PARAM);
+                    // One row has no stride gap, so the logical and expanded spans coincide.
+                    if (transferredRows > 1) {
+                        auto badSource = local[0];
+                        badSource[0].addr = uintptr_t(agents[0].data) + bytes - transferredRows * W;
+                        reject("expanded-source-span",
+                               badSource,
+                               remote[0],
+                               valid,
+                               NIXL_WRITE,
+                               NIXL_ERR_INVALID_PARAM);
+                        auto badTarget = remote[0];
+                        badTarget[0].addr = remoteData[0] + L * S * R * W - transferredRows * W;
+                        reject("expanded-target-span",
+                               local[0],
+                               badTarget,
+                               "gpunetio_strided_write_v1=" + std::to_string(transferredRows) +
+                                   ",576,4,4",
+                               NIXL_WRITE,
+                               NIXL_ERR_INVALID_PARAM);
+                    }
                     auto badSource = local[0];
-                    badSource[0].addr = uintptr_t(agents[0].data) + bytes - transferredRows * W;
-                    reject("expanded-source-span",
-                           badSource,
-                           remote[0],
-                           valid,
-                           NIXL_WRITE,
-                           NIXL_ERR_INVALID_PARAM);
                     auto badTarget = remote[0];
-                    badTarget[0].addr = remoteData[0] + L * S * R * W - transferredRows * W;
-                    reject("expanded-target-span",
-                           local[0],
-                           badTarget,
-                           "gpunetio_strided_write_v1=" + std::to_string(transferredRows) +
-                               ",576,4,4",
-                           NIXL_WRITE,
-                           NIXL_ERR_INVALID_PARAM);
-                    badSource = local[0];
-                    badTarget = remote[0];
                     --badSource[0].len;
                     --badTarget[0].len;
                     reject("logical-length",

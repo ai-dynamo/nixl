@@ -797,9 +797,7 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                     nixl_gpunetio_dev_poll_one_cq_at<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
                                                      DOCA_GPUNETIO_VERBS_QP_SQ>(
                         doca_gpu_dev_verbs_qp_get_cq_sq(request->qp_data), data_cqe, &data_cqe64);
-                // With sparse CQEs this slot's data poll carries the CQE of its last data WQE.
-                // A different or missing CQE means the ordinal moved after a failure, and this
-                // slot's notification ordinal can no longer be trusted.
+                // A retry after a busy SEND can find the data CQE already consumed.
                 const bool own_data_cqe = data_cqe64 != nullptr &&
                     nixl_gpunetio_dev_cqe_wqe_counter(data_cqe64) ==
                         static_cast<uint16_t>(data_last);
@@ -839,16 +837,18 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                         // skipped slots from reporting success.
                         nixl_gpunetio_dev_fail_request(gpu_state, host_state, pos, blockIdx.x);
                     } else if (poll_status != EBUSY) {
+                        doca_gpu_dev_verbs_cqe64 *send_cqe64 = nullptr;
                         const int send_status = nixl_gpunetio_dev_poll_one_cq_at<
                             DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
                             DOCA_GPUNETIO_VERBS_QP_SQ>(
-                            doca_gpu_dev_verbs_qp_get_cq_sq(request->qp_notif), request->notifCqe);
+                            doca_gpu_dev_verbs_qp_get_cq_sq(request->qp_notif),
+                            request->notifCqe,
+                            &send_cqe64);
                         if (send_status != EBUSY) {
-                            // The SDK leaves cqe_ci in place on error. Consume the SEND CQE only
-                            // when this slot owns its data CQE, so a shifted ordinal cannot take
-                            // another slot's completion.
+                            // The ordered SEND is at data_end. Check its own counter before
+                            // consuming an error, since a prior failure can shift CQ ordinals.
                             if (nixl_gpunetio_dev_sparse_cqes() && send_status != 0 &&
-                                own_data_cqe) {
+                                nixl_gpunetio_dev_cqe_in_slot(send_cqe64, data_end, data_end)) {
                                 nixl_gpunetio_dev_mark_failed(gpu_state, host_state);
 #if GPUNETIO_DRAIN_LOG == 1
                                 printf("GPUNETIO_NOTIF_CONSUME pos=%u index=%llu\n",
