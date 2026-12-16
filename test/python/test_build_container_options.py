@@ -36,7 +36,11 @@ pytestmark = pytest.mark.skipif(
     reason="needs bash and the contrib/ directory of the source tree",
 )
 
+# The architecture is x86_64 unless a test says otherwise, so that the tests do
+# not depend on the host: ROCm builds are x86_64 only.
 MANYLINUX = [
+    "--arch",
+    "x86_64",
     "--dockerfile",
     "contrib/Dockerfile.manylinux",
     "--python-versions",
