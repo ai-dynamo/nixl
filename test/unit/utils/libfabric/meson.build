@@ -48,6 +48,11 @@ if get_option('buildtype') != 'release'
                link_args: libfabric_test_link_args,
                install: true)
 
+    test('libfabric_topology_test', libfabric_topology_test_bin,
+         workdir: meson.current_source_dir() / 'topo',
+         timeout: 120,
+         suite: ['cpu-fast', 'libfabric'])
+
     # install topology test files
     install_subdir('topo', strip_directory : true, install_dir : get_option('bindir'))
 
@@ -66,7 +71,8 @@ if get_option('buildtype') != 'release'
                link_args: rail_active_refcount_test_link_args,
                install: true)
 
-    test('rail_active_refcount_test', rail_active_refcount_test_bin)
+    test('rail_active_refcount_test', rail_active_refcount_test_bin,
+         suite: ['cpu-fast', 'libfabric'])
 
     src_addr_resolution_test_link_args = [
         '-Wl,--wrap=fi_getinfo',
@@ -83,7 +89,8 @@ if get_option('buildtype') != 'release'
                link_args: src_addr_resolution_test_link_args,
                install: true)
 
-    test('src_addr_resolution_test', src_addr_resolution_test_bin)
+    test('src_addr_resolution_test', src_addr_resolution_test_bin,
+         suite: ['cpu-fast', 'libfabric'])
 
     # Alignment arithmetic of the CUDA dmabuf export. The helper under test is
     # header-inline and free of CUDA types, so the test runs on any host.
@@ -95,6 +102,25 @@ if get_option('buildtype') != 'release'
                cpp_args: libfabric_test_cpp_args,
                install: true)
 
-    test('libfabric_dmabuf_test', libfabric_dmabuf_test_bin)
+    test('libfabric_dmabuf_test', libfabric_dmabuf_test_bin,
+         suite: ['cpu-fast', 'libfabric'])
+
+    libfabric_loopback_ctrl_test_link_args = [
+        '-Wl,--wrap=fi_getinfo',
+        '-Wl,--wrap=numa_max_node',
+        '-Wl,--wrap=numa_num_configured_nodes',
+        '-Wl,--wrap=fi_fabric' ]
+
+    libfabric_loopback_ctrl_test_bin = executable('libfabric_loopback_ctrl_test',
+               'libfabric_loopback_ctrl_test.cpp',
+               dependencies: libfabric_unit_test_deps,
+               include_directories: [nixl_inc_dirs, utils_inc_dirs],
+               link_with: libfabric_utils_lib,
+               cpp_args: libfabric_test_cpp_args,
+               link_args: libfabric_loopback_ctrl_test_link_args,
+               install: true)
+
+    test('libfabric_loopback_ctrl_test', libfabric_loopback_ctrl_test_bin,
+         suite: ['cpu-fast', 'libfabric'])
 
 endif

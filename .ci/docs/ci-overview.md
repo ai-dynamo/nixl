@@ -16,7 +16,9 @@ runs on-demand (`workflow_dispatch`, a PR comment, or a cron schedule).
 | [Copyright Checks](#copyright-checks-copyright-checksyml) | GitHub Actions | `pull_request` | Yes |
 | [PR Size Check](#pr-size-check-pr-size-checkyml) | GitHub Actions | `pull_request` | Yes |
 | [Python Checks](#python-checks-python-checksyml) | GitHub Actions | `pull_request` | Yes |
-| [NIXL Store Checks](#nixl-store-checks-store-checksyml) | GitHub Actions | `pull_request` / `push` to `main`, path-filtered | Only for changes to `runtime/store/**`, `src/bindings/rust/**`, or the workflow itself |
+| [CPU Fast Tests](#cpu-fast-tests-cpu-testsyml) | GitHub Actions | `push` to `main`, `pull_request` (ignores `**.md`, `docs/**`), `workflow_dispatch` | Yes (non-doc PRs) |
+| [CPU Code Coverage](#cpu-code-coverage-cpu-coverageyml) | GitHub Actions | `pull_request` (ignores `**.md`, `docs/**`), nightly cron (04:00 UTC), `workflow_dispatch` | Yes (non-doc PRs; advisory) |
+| [NIXL Store Checks](#nixl-store-checks-store-checksyml) | GitHub Actions | `pull_request` / `push` to `main` (path-filtered), nightly cron (04:30 UTC), `workflow_dispatch` | Only for changes to `runtime/store/**`, `src/bindings/rust/**`, or the workflow itself (`store-coverage` runs nightly/manual) |
 | [Run Pre-Commit Hooks](#run-pre-commit-hooks-pre-commityml) | GitHub Actions | `push`, `pull_request` | Yes |
 | [Claude Code Review](#claude-code-review-claude-reviewyml) | GitHub Actions | `pull_request` (opened/synchronize/reopened) | Yes |
 | [External Contributor](#external-contributor-external_contributoryaml) | GitHub Actions | `pull_request_target` (opened, fork only) | Yes (fork PRs only) |
@@ -74,10 +76,27 @@ All files below live in `.github/workflows/`.
 - **What it does:** Runs `.ci/scripts/check_prints.sh` against `./src`, `./test`, `./benchmark`, `./examples/python` to flag stray `print()` calls.
 - **Automatic on every PR:** Yes.
 
+### CPU Fast Tests (`cpu-tests.yml`)
+- **Trigger:** `push` to `main`, `pull_request` (ignoring `**.md` and `docs/**`), and `workflow_dispatch`.
+- **What it does:** Fast Tier-0 pure-CPU PR gate (target `< 5 min` warm with `ccache` and Cargo cache, zero GPU or Slurm dependency) running 3 parallel jobs on `ubuntu-24.04`:
+  - `cpp-cpu-fast`: Configures a CPU-only debug Meson build (`-Ddisable_cuda=true -Dbuild_tests=true -Dbuild_examples=false`) with `ccache` and `UCX_TLS=tcp,self`, builds with Ninja, and runs `meson test -C build-cpu --suite cpu-fast --print-errorlogs --num-processes "$(nproc)"`. Uploads `build-cpu/meson-logs/testlog.txt` on failure.
+  - `python-cpu-fast`: Runs `pytest -m cpu_fast -n auto --strict-markers -W error` across the pure-CPU Python test files (`test_logging.py`, `test_nixl_api_cpu_mock.py`, `test_cute_packaging.py`, `test_nixl_meta_dispatch.py`) without needing CUDA, `torch`, or compiled `nixl._bindings`.
+  - `rust-cpu-fast`: Runs `cargo fmt --check`, `cargo clippy --features stub-api --all-targets -- -D warnings`, `cargo test --features stub-api`, and `nm` symbol-parity checks between `wrapper.cpp` and `stubs.cpp` in `src/bindings/rust`.
+- **Automatic on every PR:** Yes (for non-doc PRs).
+
+### CPU Code Coverage (`cpu-coverage.yml`)
+- **Trigger:** `pull_request` (ignoring `**.md` and `docs/**`), nightly cron at 04:00 UTC on `main`, and `workflow_dispatch`.
+- **What it does:** Runs 3 parallel coverage jobs on `ubuntu-24.04`, writes coverage summaries to `$GITHUB_STEP_SUMMARY`, and uploads artifacts (14-day retention):
+  - `cpp-coverage`: Builds with `-Ddisable_cuda=true -Db_coverage=true -Dbuild_tests=true -Dbuild_examples=false` (`ccache`), runs `meson test -C build-cov --suite cpu-fast --num-processes "$(nproc)"`, generates Cobertura XML/HTML/Markdown reports via `gcovr` (filtering `^src/`, excluding `^src/api/device/gpu/` and `.*_test\.cpp$`), and posts an advisory 80% `diff-cover` report on PRs.
+  - `python-coverage`: Runs `pytest -m cpu_fast -n auto --cov=src/api/python` with `pytest-cov` and posts an advisory 80% `diff-cover` report on PRs.
+  - `rust-bindings-coverage`: Runs `cargo llvm-cov --features stub-api --lcov` in `src/bindings/rust` and posts a summary table.
+- **Automatic on every PR:** Yes (for non-doc PRs; `diff-cover` is advisory and does not block PRs).
+
 ### NIXL Store Checks (`store-checks.yml`)
-- **Trigger:** `pull_request` and `push` to `main`, only when `runtime/store/**`, `src/bindings/rust/**` (the Store builds `nixl-sys` from it) or the workflow file itself change.
-- **Rust workspace:** Checks formatting and runs locked Clippy, build and tests on GitHub-hosted Ubuntu 24.04. The toolchain comes from `runtime/store/rust-toolchain.toml`. With no native NIXL installation, `nixl-sys` builds its stub API and tests that require real NIXL skip themselves.
-- **Python bindings:** Builds a fresh CPython 3.12 wheel, installs it in a clean environment, runs `python/tests` against the test peer, and checks types with strict mypy. The job also runs Clippy and Rust tests with the binding's `python` feature enabled.
+- **Trigger:** `pull_request` and `push` to `main`, only when `runtime/store/**`, `src/bindings/rust/**` (the Store builds `nixl-sys` from it) or the workflow file itself change; also runs on a nightly schedule (04:30 UTC) and `workflow_dispatch`.
+- **Rust workspace:** Checks formatting and runs locked Clippy, build and tests on GitHub-hosted Ubuntu 24.04 (skipped on `schedule` runs). The toolchain comes from `runtime/store/rust-toolchain.toml`. With no native NIXL installation, `nixl-sys` builds its stub API and tests that require real NIXL skip themselves.
+- **Python bindings:** Builds a fresh CPython 3.12 wheel, installs it in a clean environment, runs `python/tests` against the test peer, and checks types with strict mypy (skipped on `schedule` runs). The job also runs Clippy and Rust tests with the binding's `python` feature enabled.
+- **Store coverage (`store-coverage`):** Runs only on `schedule` (nightly at 04:30 UTC) and `workflow_dispatch` (`continue-on-error: true`). Executes `cargo llvm-cov --workspace --locked --ignore-filename-regex 'tests?/' --lcov --output-path coverage-store.lcov` in `runtime/store`, posts the summary to `$GITHUB_STEP_SUMMARY`, and uploads `coverage-store` (14-day retention).
 - **Native coverage:** On `/build`, the non-GPU job builds Store against the checkout's NIXL and UCX install and tests an installed Python wheel on one node. A Manager and NSClient round-trip a payload, verify its bytes, clear the key and confirm that a subsequent read returns `MISSING_KEY`. Two-host native CI is planned separately.
 - To run the same smoke locally on Linux, use `runtime/store/scripts/test-native-smoke.sh <install-prefix>` with Rust 1.95, libclang and uv. The prefix must contain NIXL with the UCX plugin. Set `UCX_INSTALL_DIR` if UCX uses a separate prefix. uv selects CPython 3.12 for the wheel and test.
 
@@ -270,6 +289,16 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
 - **What it does:** Fans out to `nixl-ci-gpu`, `nixl-ci-dl-gpu`, `nixl-ci-dl-gpu-ep`, `nixl-ci-gpu-vr`, `nixl-ci-gpu-vr-ep` with `UCX_VER=${UCX_REF}` (default `master`), waits for all five, and emails one consolidated report to `MAIL_TO` (default `nixl-ci-alerts@exchange.nvidia.com`) **only when a leg fails** — a green night is silent. This is the single place nightly UCX-`master` results are collected and sent from; per-PR runs of the GPU jobs cover only the release UCX version.
 - **Matrix:** `.ci/jenkins/lib/nightly-matrix.yaml` — a lightweight ci-demo orchestrator (one groovy step: fan out, wait, mail), no GPU of its own.
 - **Automatic on every PR:** No — standalone/scheduled + manual only.
+
+### Parallel CPU test scripts and readiness polling
+
+The `.gitlab/test_{cpp,python,rust,azure}.sh` scripts run CPU suites in parallel and rely on active readiness polling from `.ci/scripts/common.sh` (with zero multi-second `sleep` calls in these four scripts and `.ci/scripts/common.sh`):
+
+- **`.ci/scripts/common.sh`**: Provides non-colliding dynamic port allocation (`get_next_tcp_port`), clean teardown (`stop_process`), and short-interval polling helpers (`wait_for_tcp_port`, `wait_for_etcd`, `wait_for_redis_server`, `wait_for_telemetry_event`).
+- **`.gitlab/test_cpp.sh`**: Runs Meson `--suite cpu-fast --no-suite core`, explicit `mt_test`, and `--suite cpu-service` excluding `sanitizer`, `azure_blob`, and `posix` (`--no-suite sanitizer --no-suite azure_blob --no-suite posix`) in parallel (`--num-processes "${NPROC}"`); runs isolated `gtest` cases in parallel via `gtest-parallel --workers="${NPROC}"` on CPU nodes (keeping shared-state suites serialized, and defaulting to `workers=1` on GPU nodes); polls telemetry and `nixl_test` readiness via `wait_for_telemetry_event` and `wait_for_tcp_port`; and calls `test_azure.sh`.
+- **`.gitlab/test_python.sh`**: Supports CPU-only installs without `nvcc` (requiring CUDA 13 only when `nvcc` is present or `HAS_GPU=true`), runs `pytest -s -n "${NPROC}" test/python` with `pytest-xdist`, uses OS-assigned ports (`--port=0`) + `wait_for_tcp_port` for two-peer examples, and polls telemetry output with `wait_for_telemetry_event`.
+- **`.gitlab/test_rust.sh`**: Runs native Rust tests in parallel (`cargo test --jobs "$NPROC"`), checks `wrapper.cpp`/`stubs.cpp` symbol parity, and runs Tier-0 `cargo test --jobs "$NPROC" --features stub-api` plus `cargo clippy --features stub-api --all-targets -- -D warnings`.
+- **`.gitlab/test_azure.sh`**: Starts an ephemeral `azurite-blob` service on a dynamic port (`get_next_tcp_port`), waits with `wait_for_tcp_port`, and executes the real `azure_blob_gtest` binary against it.
 
 ## Path filtering
 

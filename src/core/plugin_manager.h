@@ -133,6 +133,29 @@ public:
     void
     unloadBackendPluginForUnitTest(const nixl_backend_t &plugin_name);
 
+    // RAII guard that snapshots and restores mutable singleton state for unit tests.
+    class unitTestStateGuard {
+    public:
+        explicit unitTestStateGuard(nixlPluginManager &manager);
+        ~unitTestStateGuard();
+
+        unitTestStateGuard(const unitTestStateGuard &) = delete;
+        unitTestStateGuard &
+        operator=(const unitTestStateGuard &) = delete;
+
+    private:
+        nixlPluginManager &manager_;
+        std::map<nixl_backend_t, std::shared_ptr<const nixlBackendPluginHandle>>
+            loaded_backend_plugins_;
+        std::map<nixl_telemetry_plugin_t, std::shared_ptr<const nixlTelemetryPluginHandle>>
+            loaded_telemetry_plugins_;
+        std::map<std::pair<std::string, std::string>, std::shared_ptr<const nixlPluginHandle>>
+            loaded_plugins_;
+        std::set<nixl_backend_t> discovered_backend_plugins_;
+        std::map<nixl_backend_t, std::string> explicit_plugin_paths_;
+        std::vector<std::string> plugin_dirs_;
+    };
+
     [[nodiscard]] nixl_status_t
     getBackendParams(const nixl_backend_t &type,
                      nixl_mem_list_t &mems,

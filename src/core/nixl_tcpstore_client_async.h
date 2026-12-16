@@ -216,6 +216,7 @@ private:
     const std::string portStr_;
     const std::chrono::milliseconds connectTimeout_;
     const std::chrono::milliseconds opTimeout_;
+    const std::chrono::milliseconds connectionRetryInterval_;
 
     // The execution context for I/O operations and completion handlers.
     asio::io_context &ioContext_;

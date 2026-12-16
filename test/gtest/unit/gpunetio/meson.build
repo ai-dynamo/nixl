@@ -10,4 +10,5 @@ netif_discovery_test = executable(
                    dependency('gtest', main: true)] + plugin_gpunetio_deps,
     install: true,
 )
-test('gpunetio_netif_discovery', netif_discovery_test)
+test('gpunetio_netif_discovery', netif_discovery_test,
+     suite: ['cpu-fast', 'gpunetio'])

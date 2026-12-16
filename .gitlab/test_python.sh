@@ -48,25 +48,57 @@ then
     # [build-system].requires itself.
     # --ignore-installed: the distro-packaged copies have no pip RECORD and cannot be uninstalled.
     $pip3 install --break-system-packages --upgrade --ignore-installed meson meson-python pybind11 patchelf pyYAML click tabulate auditwheel tomlkit 'setuptools>=80.9.0'
-    cuda_major=$(nvcc --version | grep -oP 'release \K[0-9]+')
-    if [ "$cuda_major" != "13" ]; then
-        echo "Error: NIXL requires CUDA 13, found CUDA $cuda_major"; exit 1
+    if command -v nvcc >/dev/null 2>&1; then
+        cuda_major=$(nvcc --version | grep -oP 'release \K[0-9]+')
+        if [ "$cuda_major" != "13" ]; then
+            echo "Error: NIXL requires CUDA 13, found CUDA $cuda_major"; exit 1
+        fi
+        ./contrib/tomlutil.py --wheel-name nixl-cu13 pyproject.toml
+    elif [ "${HAS_GPU}" = "true" ]; then
+        echo "Error: HAS_GPU=true but nvcc not found in PATH" >&2
+        exit 1
     fi
-    ./contrib/tomlutil.py --wheel-name nixl-cu13 pyproject.toml
     # Control ninja parallelism during pip build to prevent OOM (NPROC from common.sh)
     $pip3 install --break-system-packages --no-build-isolation --config-settings=compile-args="-j${NPROC}" .
-    $pip3 install --break-system-packages dist/nixl-*none-any.whl
+    if compgen -G "dist/nixl-*none-any.whl" >/dev/null; then
+        $pip3 install --break-system-packages dist/nixl-*none-any.whl
+    fi
 fi
 
 # Install test dependencies
-$pip3 install --break-system-packages pytest
-$pip3 install --break-system-packages pytest-timeout
-$pip3 install --break-system-packages zmq
+$pip3 install --break-system-packages pytest pytest-timeout zmq
+
+PYTEST_PARALLEL_ARGS=()
+if python3 -c "import xdist" 2>/dev/null || \
+    $pip3 install --break-system-packages pytest-xdist; then
+    PYTEST_PARALLEL_ARGS=(-n "${NPROC}")
+else
+    echo "WARNING: pytest-xdist unavailable; falling back to serial pytest"
+fi
+
+ETCD_PID=""
+TARGET_PID=""
+TARGET_LOG=""
+TELEMETRY_READER_PID=""
+TELEMETRY_DIR=""
+
+cleanup() {
+    stop_process "${TELEMETRY_READER_PID}"
+    stop_process "${TARGET_PID}"
+    stop_process "${ETCD_PID}"
+    if [ -n "${TARGET_LOG}" ]; then
+        rm -f "${TARGET_LOG}"
+    fi
+    if [ -n "${TELEMETRY_DIR}" ]; then
+        rm -rf "${TELEMETRY_DIR}"
+    fi
+}
+trap cleanup EXIT
 
 start_etcd_server "/nixl/python_ci"
 
 echo "==== Running python tests ===="
-pytest -s test/python
+pytest -s "${PYTEST_PARALLEL_ARGS[@]}" test/python
 
 if $TEST_LIBFABRIC ; then
     cat /sys/devices/virtual/dmi/id/product_name
@@ -76,7 +108,7 @@ if $TEST_LIBFABRIC ; then
     #export FI_LOG_LEVEL=debug
     #export FI_LOG_PROV=efa
     #export NIXL_LOG_LEVEL=TRACE
-    pytest -s test/python --backend LIBFABRIC
+    pytest -s "${PYTEST_PARALLEL_ARGS[@]}" test/python --backend LIBFABRIC
 fi
 
 python3 test/python/prep_xfer_perf.py list
@@ -90,52 +122,66 @@ python3 query_mem_example.py
 
 # Run a two-peers example: starts a target on an OS-assigned port,
 # reads the port from the target's NIXL_INFO log line on stderr,
-# then launches the initiator against it.
+# waits until the TCP port accepts connections, then launches the initiator.
 # Extra arguments are passed as env vars to the initiator.
 # Usage: run_two_peers <script> [ENV=val ...]
 run_two_peers() {
     local script=$1
     shift
 
-    local target_log
-    target_log=$(mktemp)
-    trap "rm -f '$target_log'" EXIT
+    TARGET_LOG=$(mktemp /tmp/nixl-two-peers-XXXXXX.log)
 
     NIXL_LOG_LEVEL=INFO \
         python3 "$script" --mode="target" --ip=127.0.0.1 --port=0 \
-        2> "$target_log" &
-    local target_pid=$!
+        2> "${TARGET_LOG}" &
+    TARGET_PID=$!
 
-    # Look for the listening port in the target's log
+    # Poll for the listening port in the target's log
     local port=""
-    for _ in $(seq 30); do
-        port=$(awk '/MD listener is listening on port/ { print $NF; exit }' "$target_log")
-        [[ -n "$port" ]] && break
-        sleep 1
+    local timeout_sec=30
+    local deadline=$((SECONDS + timeout_sec))
+    while true; do
+        port=$(awk '/MD listener is listening on port/ { print $NF; exit }' "${TARGET_LOG}")
+        if [ -n "${port}" ]; then
+            break
+        fi
+        if ! kill -0 "${TARGET_PID}" 2>/dev/null; then
+            echo "ERROR: Target (pid=${TARGET_PID}) exited before reporting port" >&2
+            cat "${TARGET_LOG}" >&2 || true
+            return 1
+        fi
+        if [ "${SECONDS}" -ge "${deadline}" ]; then
+            echo "ERROR: Target (pid=${TARGET_PID}) failed to report port within ${timeout_sec}s" >&2
+            cat "${TARGET_LOG}" >&2 || true
+            return 1
+        fi
+        sleep 0.1
     done
 
-    if [[ -z "$port" ]]; then
-        echo "Target (pid=$target_pid) failed to report port within 30s"
-        kill "$target_pid" 2>/dev/null
-        exit 1
-    fi
+    wait_for_tcp_port 127.0.0.1 "${port}" 30
 
-    env "$@" python3 "$script" --mode="initiator" --ip=127.0.0.1 --port="$port"
+    env "$@" python3 "$script" --mode="initiator" --ip=127.0.0.1 --port="${port}"
+    wait "${TARGET_PID}"
+    TARGET_PID=""
+    rm -f "${TARGET_LOG}"
+    TARGET_LOG=""
 }
 
 run_two_peers basic_two_peers.py
 
 # Running telemetry for the last test
-mkdir -p /tmp/telemetry_test
+TELEMETRY_DIR=$(mktemp -d /tmp/nixl-py-telemetry-XXXXXX)
+telemetry_log="${TELEMETRY_DIR}/reader.log"
 
 run_two_peers expanded_two_peers.py \
-    NIXL_TELEMETRY_ENABLE=y NIXL_TELEMETRY_DIR=/tmp/telemetry_test
+    NIXL_TELEMETRY_ENABLE=y NIXL_TELEMETRY_DIR="${TELEMETRY_DIR}" NIXL_TELEMETRY_RUN_INTERVAL=10
 
-python3 telemetry_reader.py --telemetry_path /tmp/telemetry_test/initiator &
-telePID=$!
-sleep 15
-kill -s INT $telePID
-
-kill -9 $ETCD_PID 2>/dev/null || true
+python3 telemetry_reader.py --telemetry_path "${TELEMETRY_DIR}/initiator" >"${telemetry_log}" 2>&1 &
+TELEMETRY_READER_PID=$!
+wait_for_telemetry_event "${TELEMETRY_READER_PID}" "${telemetry_log}" 15
+kill -s INT "${TELEMETRY_READER_PID}"
+wait "${TELEMETRY_READER_PID}" || true
+TELEMETRY_READER_PID=""
+cat "${telemetry_log}"
 
 echo "==== Python tests done ===="

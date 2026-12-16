@@ -13,10 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
 import pickle
-import shutil
-import tempfile
+import uuid
 
 import numpy as np
 import pytest
@@ -24,6 +22,8 @@ import pytest
 import nixl._bindings as nixl
 import nixl._utils as nixl_utils
 from nixl.logging import get_logger
+
+pytestmark = pytest.mark.cpu_service
 
 logger = get_logger(__name__)
 
@@ -91,15 +91,18 @@ def test_list_indexing(dlist_cls, descs):
     assert test_list.descCount() == count
 
 
-def test_agent():
-    os.environ["NIXL_TELEMETRY_ENABLE"] = "y"
+def test_agent(monkeypatch, tmp_path):
+    monkeypatch.setenv("NIXL_TELEMETRY_ENABLE", "y")
     # getXferTelemetry() needs an active telemetry sink; without one, telemetry
     # is disabled and the call returns NIXL_ERR_NO_TELEMETRY. Point telemetry at
-    # a temporary directory so the buffer exporter is created.
-    telemetry_dir = tempfile.mkdtemp(prefix="nixl-telemetry-test-")
-    os.environ["NIXL_TELEMETRY_DIR"] = telemetry_dir
-    name1 = "Agent1"
-    name2 = "Agent2"
+    # an isolated per-test directory so the buffer exporter is created safely
+    # under parallel xdist workers.
+    telemetry_dir = tmp_path / "nixl-telemetry-test"
+    telemetry_dir.mkdir()
+    monkeypatch.setenv("NIXL_TELEMETRY_DIR", str(telemetry_dir))
+    suffix = uuid.uuid4().hex
+    name1 = f"Agent1_{suffix}"
+    name2 = f"Agent2_{suffix}"
 
     devices = nixl.nixlAgentConfig()
     devices.useProgThread = False
@@ -114,179 +117,166 @@ def test_agent():
     addr1 = nixl_utils.malloc_passthru(size)
     addr2 = nixl_utils.malloc_passthru(size)
 
-    nixl_utils.ba_buf(addr1, size)
+    try:
+        nixl_utils.ba_buf(addr1, size)
 
-    reg_list1 = nixl.nixlRegDList(nixl.DRAM_SEG)
-    reg_list1.addDesc((addr1, size, 0, "dead"))
+        reg_list1 = nixl.nixlRegDList(nixl.DRAM_SEG)
+        reg_list1.addDesc((addr1, size, 0, "dead"))
 
-    reg_list2 = nixl.nixlRegDList(nixl.DRAM_SEG)
-    reg_list2.addDesc((addr2, size, 0, "dead"))
+        reg_list2 = nixl.nixlRegDList(nixl.DRAM_SEG)
+        reg_list2.addDesc((addr2, size, 0, "dead"))
 
-    ret = agent1.registerMem(reg_list1, [ucx1])
-    assert ret == nixl.NIXL_SUCCESS
+        ret = agent1.registerMem(reg_list1, [ucx1])
+        assert ret == nixl.NIXL_SUCCESS
 
-    ret = agent2.registerMem(reg_list2, [ucx2])
-    assert ret == nixl.NIXL_SUCCESS
+        ret = agent2.registerMem(reg_list2, [ucx2])
+        assert ret == nixl.NIXL_SUCCESS
 
-    meta1 = agent1.getLocalMD()
-    meta2 = agent2.getLocalMD()
+        meta1 = agent1.getLocalMD()
+        meta2 = agent2.getLocalMD()
 
-    ret_name = agent1.loadRemoteMD(meta2)
-    assert ret_name.decode(encoding="UTF-8") == name2
-    ret_name = agent2.loadRemoteMD(meta1)
-    assert ret_name.decode(encoding="UTF-8") == name1
+        ret_name = agent1.loadRemoteMD(meta2)
+        assert ret_name.decode(encoding="UTF-8") == name2
+        ret_name = agent2.loadRemoteMD(meta1)
+        assert ret_name.decode(encoding="UTF-8") == name1
 
-    offset = 8
-    req_size = 8
+        offset = 8
+        req_size = 8
 
-    src_list = nixl.nixlXferDList(nixl.DRAM_SEG)
-    src_list.addDesc((addr1 + offset, req_size, 0))
+        src_list = nixl.nixlXferDList(nixl.DRAM_SEG)
+        src_list.addDesc((addr1 + offset, req_size, 0))
 
-    dst_list = nixl.nixlXferDList(nixl.DRAM_SEG)
-    dst_list.addDesc((addr2 + offset, req_size, 0))
+        dst_list = nixl.nixlXferDList(nixl.DRAM_SEG)
+        dst_list.addDesc((addr2 + offset, req_size, 0))
 
-    logger.info("Transfer from %s to %s", str(addr1 + offset), str(addr2 + offset))
+        logger.info("Transfer from %s to %s", str(addr1 + offset), str(addr2 + offset))
 
-    noti_str = "n\0tification"
-    logger.info("Notification string: %s", noti_str)
+        noti_str = "n\0tification"
+        logger.info("Notification string: %s", noti_str)
 
-    logger.info("Source list: %s", src_list)
-    logger.info("Destination list: %s", dst_list)
+        logger.info("Source list: %s", src_list)
+        logger.info("Destination list: %s", dst_list)
 
-    handle = agent1.createXferReq(nixl.NIXL_WRITE, src_list, dst_list, name2, noti_str)
-    assert handle != 0
+        handle = agent1.createXferReq(
+            nixl.NIXL_WRITE, src_list, dst_list, name2, noti_str
+        )
+        assert handle != 0
 
-    logger.info("Transfer handle: %s", handle)
+        logger.info("Transfer handle: %s", handle)
 
-    status = agent1.postXferReq(handle)
-    assert status == nixl.NIXL_SUCCESS or status == nixl.NIXL_IN_PROG
-
-    logger.info("Transfer posted")
-
-    notifMap = {}
-
-    while status != nixl.NIXL_SUCCESS or len(notifMap) == 0:
-        if status != nixl.NIXL_SUCCESS:
-            status = agent1.getXferStatus(handle)
-
-        if len(notifMap) == 0:
-            notifMap = agent2.getNotifs(notifMap)
-
+        status = agent1.postXferReq(handle)
         assert status == nixl.NIXL_SUCCESS or status == nixl.NIXL_IN_PROG
 
-    nixl_utils.verify_transfer(addr1 + offset, addr2 + offset, req_size)
-    assert len(notifMap[name1]) == 1
-    logger.info("Received notification: %s", notifMap[name1][0])
-    assert notifMap[name1][0] == noti_str.encode()
+        logger.info("Transfer posted")
 
-    logger.info("Transfer verified")
+        notifMap = {}
 
-    # Verify transfer telemetry
-    telem = agent1.getXferTelemetry(handle)
-    assert telem.descCount == 1
-    assert telem.totalBytes == req_size
-    assert telem.startTime > 0
-    assert telem.postDuration > 0
-    assert telem.xferDuration > 0
-    assert telem.xferDuration >= telem.postDuration
+        while status != nixl.NIXL_SUCCESS or len(notifMap) == 0:
+            if status != nixl.NIXL_SUCCESS:
+                status = agent1.getXferStatus(handle)
 
-    agent1.releaseXferReq(handle)
+            if len(notifMap) == 0:
+                notifMap = agent2.getNotifs(notifMap)
 
-    ret = agent1.deregisterMem(reg_list1, [ucx1])
-    assert ret == nixl.NIXL_SUCCESS
+            assert status == nixl.NIXL_SUCCESS or status == nixl.NIXL_IN_PROG
 
-    ret = agent2.deregisterMem(reg_list2, [ucx2])
-    assert ret == nixl.NIXL_SUCCESS
+        nixl_utils.verify_transfer(addr1 + offset, addr2 + offset, req_size)
+        assert len(notifMap[name1]) == 1
+        logger.info("Received notification: %s", notifMap[name1][0])
+        assert notifMap[name1][0] == noti_str.encode()
 
-    # Only initiator should call invalidate
-    agent1.invalidateRemoteMD(name2)
-    # agent2.invalidateRemoteMD(name1)
+        logger.info("Transfer verified")
 
-    nixl_utils.free_passthru(addr1)
-    nixl_utils.free_passthru(addr2)
+        # Verify transfer telemetry
+        telem = agent1.getXferTelemetry(handle)
+        assert telem.descCount == 1
+        assert telem.totalBytes == req_size
+        assert telem.startTime > 0
+        assert telem.postDuration > 0
+        assert telem.xferDuration > 0
+        assert telem.xferDuration >= telem.postDuration
 
-    # Restore the no-sink default so telemetry stays inactive for later tests.
-    os.environ.pop("NIXL_TELEMETRY_DIR", None)
-    shutil.rmtree(telemetry_dir, ignore_errors=True)
+        agent1.releaseXferReq(handle)
+
+        ret = agent1.deregisterMem(reg_list1, [ucx1])
+        assert ret == nixl.NIXL_SUCCESS
+
+        ret = agent2.deregisterMem(reg_list2, [ucx2])
+        assert ret == nixl.NIXL_SUCCESS
+
+        # Only initiator should call invalidate
+        agent1.invalidateRemoteMD(name2)
+        # agent2.invalidateRemoteMD(name1)
+    finally:
+        nixl_utils.free_passthru(addr1)
+        nixl_utils.free_passthru(addr2)
 
 
-def test_query_mem():
+def test_query_mem(tmp_path):
     """Test basic queryMem functionality"""
 
-    os.makedirs("files_for_query", exist_ok=True)
-    # Create temporary test files
-    temp_file1 = tempfile.NamedTemporaryFile(dir="files_for_query", delete=False)
-    temp_file1.write(b"Test content for queryMem file 1")
-    temp_file1.close()
+    query_dir = tmp_path / "files_for_query"
+    query_dir.mkdir()
+    temp_file1 = query_dir / "file1.txt"
+    temp_file1.write_bytes(b"Test content for queryMem file 1")
 
-    temp_file2 = tempfile.NamedTemporaryFile(dir="files_for_query", delete=False)
-    temp_file2.write(b"Test content for queryMem file 2")
-    temp_file2.close()
+    temp_file2 = query_dir / "file2.txt"
+    temp_file2.write_bytes(b"Test content for queryMem file 2")
 
-    # Create a non-existent file path
-    non_existent_file = "./nixl_test_nonexistent_file_12345.txt"
+    # Create a non-existent file path isolated to tmp_path
+    non_existent_file = query_dir / "nixl_test_nonexistent_file_12345.txt"
+
+    # Create an agent
+    config = nixl.nixlAgentConfig()
+    config.useProgThread = False
+    config.useListenThread = False
+    agent = nixl.nixlAgent(f"test_agent_{uuid.uuid4().hex}", config)
 
     try:
-        # Create an agent
-        config = nixl.nixlAgentConfig()
-        config.useProgThread = False
-        config.useListenThread = False
-        agent = nixl.nixlAgent("test_agent", config)
-
+        params, mems = agent.getPluginParams("POSIX")
+        backend = agent.createBackend("POSIX", params)
+    except Exception as e:
+        logger.exception("POSIX backend creation failed: %s", e)
         try:
-            params, mems = agent.getPluginParams("POSIX")
-            backend = agent.createBackend("POSIX", params)
-        except Exception as e:
-            logger.exception("POSIX backend creation failed: %s", e)
-            try:
-                params, mems = agent.getPluginParams("MOCK_DRAM")
-                backend = agent.createBackend("MOCK_DRAM", params)
-                logger.info("Using MOCK_DRAM backend as fallback")
-            except Exception as e2:
-                pytest.skip(
-                    f"No working backends available (POSIX: {e}, MOCK_DRAM: {e2})"
-                )
+            params, mems = agent.getPluginParams("MOCK_DRAM")
+            backend = agent.createBackend("MOCK_DRAM", params)
+            logger.info("Using MOCK_DRAM backend as fallback")
+        except Exception as e2:
+            pytest.skip(f"No working backends available (POSIX: {e}, MOCK_DRAM: {e2})")
 
-        descs = nixl.nixlRegDList(nixl.FILE_SEG)
+    descs = nixl.nixlRegDList(nixl.FILE_SEG)
 
-        # Test 1: Query with empty descriptor list
-        resp = agent.queryMem(descs, backend)
-        assert len(resp) == 0
+    # Test 1: Query with empty descriptor list
+    resp = agent.queryMem(descs, backend)
+    assert len(resp) == 0
 
-        # Test 2: Query with actual file descriptors
-        # Existing file 1
-        descs.addDesc((0, 0, 0, temp_file1.name))
-        # Non-existent file
-        descs.addDesc((0, 0, 0, non_existent_file))
-        # Existing file 2
-        descs.addDesc((0, 0, 0, temp_file2.name))
+    # Test 2: Query with actual file descriptors
+    # Existing file 1
+    descs.addDesc((0, 0, 0, str(temp_file1)))
+    # Non-existent file
+    descs.addDesc((0, 0, 0, str(non_existent_file)))
+    # Existing file 2
+    descs.addDesc((0, 0, 0, str(temp_file2)))
 
-        resp = agent.queryMem(descs, backend)
+    resp = agent.queryMem(descs, backend)
 
-        # Verify results
-        assert len(resp) == 3
+    # Verify results
+    assert len(resp) == 3
 
-        # First file should be accessible (returns dict with info)
-        assert resp[0] is not None
-        assert isinstance(resp[0], dict)
-        assert "size" in resp[0]
-        assert "mode" in resp[0]
+    # First file should be accessible (returns dict with info)
+    assert resp[0] is not None
+    assert isinstance(resp[0], dict)
+    assert "size" in resp[0]
+    assert "mode" in resp[0]
 
-        # Second file should not be accessible (returns None)
-        assert resp[1] is None
+    # Second file should not be accessible (returns None)
+    assert resp[1] is None
 
-        # Third file should be accessible (returns dict with info)
-        assert resp[2] is not None
-        assert isinstance(resp[2], dict)
-        assert "size" in resp[2]
-        assert "mode" in resp[2]
-
-    finally:
-        # Clean up temporary files
-        if os.path.exists(temp_file1.name):
-            os.unlink(temp_file1.name)
-        if os.path.exists(temp_file2.name):
-            os.unlink(temp_file2.name)
+    # Third file should be accessible (returns dict with info)
+    assert resp[2] is not None
+    assert isinstance(resp[2], dict)
+    assert "size" in resp[2]
+    assert "mode" in resp[2]
 
 
 @pytest.mark.parametrize("dtype", [np.uint64, np.int64])

@@ -15,7 +15,6 @@
 
 agent_unit_test_dep = declare_dependency(
     sources: [
-        '../../mocks/gmock_engine.cpp',
         'agent.cpp',
     ],
     include_directories: [nixl_inc_dirs, gtest_inc_dirs],

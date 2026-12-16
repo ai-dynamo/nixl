@@ -33,7 +33,16 @@ if has_posix_plugin
                                                       include_directories('..')],
                                 cpp_args: posix_test_compile_defs,
                                 install: true)
-    test('posix_plugin_test', nixl_posix_app)
+    posix_plugin_test_suites = ['posix']
+    if has_linux_aio
+        posix_plugin_test_suites += ['cpu-fast']
+    elif has_io_uring
+        posix_plugin_test_suites += ['cpu-service']
+    endif
+    test('posix_plugin_test', nixl_posix_app,
+         args: ['-n', '16', '-s', '65536'],
+         depends: [posix_backend_lib],
+         suite: posix_plugin_test_suites)
 
     if has_linux_aio
         nixl_posix_aio_app = executable(
@@ -45,7 +54,8 @@ if has_posix_plugin
                                   include_directories('../../../../src/plugins/posix')],
             link_args: ['-Wl,--export-dynamic'],
             install: true)
-        test('posix_aio_backend_test', nixl_posix_aio_app)
+        test('posix_aio_backend_test', nixl_posix_aio_app,
+             suite: ['cpu-fast', 'posix'])
     endif
 
     if has_io_uring
@@ -58,6 +68,7 @@ if has_posix_plugin
                                   include_directories('../../../../src/plugins/posix')],
             link_args: ['-Wl,--export-dynamic'],
             install: true)
-        test('posix_uring_backend_test', nixl_posix_uring_app)
+        test('posix_uring_backend_test', nixl_posix_uring_app,
+             suite: ['cpu-service', 'posix'])
     endif
 endif

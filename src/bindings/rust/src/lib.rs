@@ -156,26 +156,29 @@ impl RegistrationHandle {
     }
 
     pub fn deregister(&mut self) -> Result<(), NixlError> {
+        if self.agent.is_none() {
+            return Ok(());
+        }
+        tracing::trace!(
+            ptr = self.ptr,
+            size = self.size,
+            dev_id = self.dev_id,
+            mem_type = ?self.mem_type,
+            "Deregistering memory"
+        );
+        let mut reg_dlist = RegDescList::new(self.mem_type)?;
+        reg_dlist.add_desc(self.ptr, self.size, self.dev_id);
+        let opt_args = OptArgs::new()?;
         if let Some(agent) = self.agent.take() {
-            tracing::trace!(
-                ptr = self.ptr,
-                size = self.size,
-                dev_id = self.dev_id,
-                mem_type = ?self.mem_type,
-                "Deregistering memory"
-            );
-            let mut reg_dlist = RegDescList::new(self.mem_type)?;
             unsafe {
-                reg_dlist.add_desc(self.ptr, self.size, self.dev_id);
-                let _opt_args = OptArgs::new().unwrap();
                 nixl_capi_deregister_mem(
                     agent.write().unwrap().handle.as_ptr(),
                     reg_dlist.handle(),
-                    _opt_args.inner.as_ptr(),
+                    opt_args.inner.as_ptr(),
                 );
             }
-            tracing::trace!("Memory deregistered successfully");
         }
+        tracing::trace!("Memory deregistered successfully");
         Ok(())
     }
 }
@@ -638,4 +641,378 @@ impl NixlRegistration for SystemStorage {
 
 pub fn is_stub() -> bool {
     unsafe { nixl_capi_is_stub() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+    use std::time::Duration;
+
+    #[test]
+    fn test_capi_status_constants() {
+        assert_eq!(NIXL_CAPI_SUCCESS, 0);
+        assert_eq!(NIXL_CAPI_IN_PROG, 1);
+        assert_eq!(NIXL_CAPI_ERROR_INVALID_PARAM, -1);
+        assert_eq!(NIXL_CAPI_ERROR_BACKEND, -2);
+        assert_eq!(bindings::nixl_capi_status_t_NIXL_CAPI_ERROR_INVALID_STATE, -3);
+        assert_eq!(bindings::nixl_capi_status_t_NIXL_CAPI_ERROR_EXCEPTION, -4);
+        assert_eq!(NIXL_CAPI_ERROR_NO_TELEMETRY, -5);
+        assert_eq!(NIXL_CAPI_ERROR_NOT_FOUND, -6);
+    }
+
+    #[test]
+    fn test_nixl_error_display_and_source() {
+        let cases: [(NixlError, &str); 11] = [
+            (NixlError::InvalidParam, "Invalid parameter provided to NIXL"),
+            (NixlError::BackendError, "Backend error occurred"),
+            (NixlError::IndexOutOfBounds, "Index out of bounds"),
+            (NixlError::InvalidDataPointer, "Invalid data pointer"),
+            (NixlError::FailedToCreateXferRequest, "Failed to create XferRequest"),
+            (NixlError::RegDescListCreationFailed, "Failed to create registration descriptor list"),
+            (NixlError::RegDescAddFailed, "Failed to add registration descriptor"),
+            (NixlError::FailedToCreateXferDlistHandle, "Failed to create XferDlistHandle"),
+            (NixlError::FailedToCreateBackend, "Failed to create backend"),
+            (NixlError::NoTelemetry, "Telemetry is not enabled or transfer is not complete"),
+            (NixlError::NotFound, "Not found"),
+        ];
+
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), expected);
+            assert!(err.source().is_none());
+            assert!(!format!("{err:?}").is_empty());
+        }
+
+        let nul_err = CString::new("bad\0name").unwrap_err();
+        let conv_err: NixlError = nul_err.into();
+        assert!(matches!(conv_err, NixlError::StringConversionError(_)));
+        assert!(conv_err.to_string().starts_with("Failed to create CString from input: "));
+        assert!(conv_err.source().is_some());
+    }
+
+    #[test]
+    fn test_mem_type_from_capi_and_serde() {
+        assert_eq!(
+            MemType::from(bindings::nixl_capi_mem_type_t_NIXL_CAPI_MEM_DRAM),
+            MemType::Dram
+        );
+        assert_eq!(
+            MemType::from(bindings::nixl_capi_mem_type_t_NIXL_CAPI_MEM_VRAM),
+            MemType::Vram
+        );
+        assert_eq!(
+            MemType::from(bindings::nixl_capi_mem_type_t_NIXL_CAPI_MEM_BLOCK),
+            MemType::Block
+        );
+        assert_eq!(
+            MemType::from(bindings::nixl_capi_mem_type_t_NIXL_CAPI_MEM_OBJECT),
+            MemType::Object
+        );
+        assert_eq!(
+            MemType::from(bindings::nixl_capi_mem_type_t_NIXL_CAPI_MEM_FILE),
+            MemType::File
+        );
+        assert_eq!(
+            MemType::from(bindings::nixl_capi_mem_type_t_NIXL_CAPI_MEM_UNKNOWN),
+            MemType::Unknown
+        );
+
+        let out_of_range: nixl_capi_mem_type_t = 99;
+        assert_eq!(MemType::from(out_of_range), MemType::Unknown);
+
+        let all_variants = [
+            MemType::Dram,
+            MemType::Vram,
+            MemType::Block,
+            MemType::Object,
+            MemType::File,
+            MemType::Unknown,
+        ];
+        for mem_type in all_variants {
+            let encoded = bincode::serialize(&mem_type).unwrap();
+            let decoded: MemType = bincode::deserialize(&encoded).unwrap();
+            assert_eq!(decoded, mem_type);
+        }
+    }
+
+    #[test]
+    fn test_thread_sync_to_capi() {
+        assert_eq!(
+            bindings::nixl_capi_thread_sync_t::from(ThreadSync::None),
+            bindings::nixl_capi_thread_sync_t_NIXL_CAPI_THREAD_SYNC_NONE
+        );
+        assert_eq!(
+            bindings::nixl_capi_thread_sync_t::from(ThreadSync::Strict),
+            bindings::nixl_capi_thread_sync_t_NIXL_CAPI_THREAD_SYNC_STRICT
+        );
+        assert_eq!(
+            bindings::nixl_capi_thread_sync_t::from(ThreadSync::Rw),
+            bindings::nixl_capi_thread_sync_t_NIXL_CAPI_THREAD_SYNC_RW
+        );
+        assert_eq!(
+            bindings::nixl_capi_thread_sync_t::from(ThreadSync::Default),
+            bindings::nixl_capi_thread_sync_t_NIXL_CAPI_THREAD_SYNC_DEFAULT
+        );
+        assert_eq!(
+            bindings::nixl_capi_thread_sync_t::from(ThreadSync::Default),
+            bindings::nixl_capi_thread_sync_t::from(ThreadSync::None)
+        );
+    }
+
+    #[test]
+    fn test_agent_config_default_and_custom() {
+        assert_eq!(DEFAULT_COMM_PORT, 8888);
+
+        let cfg = AgentConfig::default();
+        assert!(cfg.enable_prog_thread);
+        assert!(!cfg.enable_listen_thread);
+        assert_eq!(cfg.listen_port, DEFAULT_COMM_PORT);
+        assert!(matches!(cfg.thread_sync, ThreadSync::None));
+        assert_eq!(cfg.num_workers, 1);
+        assert_eq!(cfg.pthr_delay_us, 0);
+        assert_eq!(cfg.lthr_delay_us, 100_000);
+        assert!(!cfg.capture_telemetry);
+
+        let custom = AgentConfig {
+            enable_listen_thread: true,
+            listen_port: 0,
+            thread_sync: ThreadSync::Strict,
+            num_workers: 4,
+            pthr_delay_us: 50,
+            lthr_delay_us: 250,
+            capture_telemetry: true,
+            ..Default::default()
+        };
+        let cloned = custom.clone();
+        assert!(cloned.enable_prog_thread);
+        assert!(cloned.enable_listen_thread);
+        assert_eq!(cloned.listen_port, 0);
+        assert!(matches!(cloned.thread_sync, ThreadSync::Strict));
+        assert_eq!(cloned.num_workers, 4);
+        assert_eq!(cloned.pthr_delay_us, 50);
+        assert_eq!(cloned.lthr_delay_us, 250);
+        assert!(cloned.capture_telemetry);
+        assert!(!format!("{cloned:?}").is_empty());
+    }
+
+    #[test]
+    fn test_xfer_op_status_and_cost_method() {
+        assert_eq!(
+            XferOp::Read as bindings::nixl_capi_xfer_op_t,
+            bindings::nixl_capi_xfer_op_t_NIXL_CAPI_XFER_OP_READ
+        );
+        assert_eq!(
+            XferOp::Write as bindings::nixl_capi_xfer_op_t,
+            bindings::nixl_capi_xfer_op_t_NIXL_CAPI_XFER_OP_WRITE
+        );
+        assert_ne!(XferOp::Read, XferOp::Write);
+
+        assert!(XferStatus::Success.is_success());
+        assert!(!XferStatus::InProgress.is_success());
+        assert_ne!(XferStatus::Success, XferStatus::InProgress);
+
+        assert_eq!(
+            CostMethod::from(bindings::nixl_capi_cost_t_NIXL_CAPI_COST_ANALYTICAL_BACKEND),
+            CostMethod::AnalyticalBackend
+        );
+        assert_eq!(CostMethod::from(1), CostMethod::Unknown);
+        assert_eq!(CostMethod::from(u32::MAX), CostMethod::Unknown);
+    }
+
+    #[test]
+    fn test_xfer_telemetry_durations_and_rate() {
+        let telemetry = XferTelemetry {
+            start_time_us: 1_700_000_000_000_000,
+            post_duration_us: 250,
+            xfer_duration_us: 500_000,
+            total_bytes: 1_000_000,
+            desc_count: 4,
+        };
+
+        assert_eq!(
+            telemetry.start_time(),
+            Duration::from_micros(1_700_000_000_000_000)
+        );
+        assert_eq!(telemetry.post_duration(), Duration::from_micros(250));
+        assert_eq!(telemetry.xfer_duration(), Duration::from_micros(500_000));
+        assert_eq!(telemetry.total_duration(), Duration::from_micros(500_250));
+        assert!((telemetry.transfer_rate_bps() - 2_000_000.0).abs() < 1e-6);
+
+        let zero_duration = XferTelemetry {
+            start_time_us: 0,
+            post_duration_us: 10,
+            xfer_duration_us: 0,
+            total_bytes: 4096,
+            desc_count: 1,
+        };
+        assert!(zero_duration.transfer_rate_bps().abs() < f64::EPSILON);
+
+        let zero_bytes = XferTelemetry {
+            start_time_us: 0,
+            post_duration_us: 0,
+            xfer_duration_us: 100,
+            total_bytes: 0,
+            desc_count: 0,
+        };
+        assert!(zero_bytes.transfer_rate_bps().abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_system_storage_traits_and_operations() {
+        fn assert_send<T: Send>() {}
+        fn assert_send_sync<T: Send + Sync>() {}
+
+        assert_send_sync::<Agent>();
+        assert_send_sync::<Backend>();
+        assert_send_sync::<SystemStorage>();
+        assert_send_sync::<XferRequest>();
+        assert_send::<MemView>();
+
+        let empty = SystemStorage::new(0).unwrap();
+        assert_eq!(empty.size(), 0);
+        assert!(empty.as_slice().is_empty());
+        assert_eq!(empty.mem_type(), MemType::Dram);
+        assert_eq!(empty.device_id(), 0);
+
+        let mut storage = SystemStorage::new(256).unwrap();
+        assert_eq!(storage.size(), 256);
+        assert_eq!(storage.as_slice().len(), 256);
+        assert!(storage.as_slice().iter().all(|&b| b == 0));
+        assert_eq!(unsafe { storage.as_ptr() }, storage.as_slice().as_ptr());
+        assert_eq!(storage.mem_type(), MemType::Dram);
+        assert_eq!(storage.device_id(), 0);
+
+        storage.memset(0x5A);
+        assert!(storage.as_slice().iter().all(|&b| b == 0x5A));
+
+        storage.memset(0xA5);
+        assert!(storage.as_slice().iter().all(|&b| b == 0xA5));
+    }
+
+    #[test]
+    fn test_descriptor_structs_and_bincode_roundtrip() {
+        let reg = RegDescriptor {
+            addr: 0x1000,
+            len: 4096,
+            dev_id: 2,
+            metadata: vec![0x01, 0x00, 0xFF],
+        };
+        let reg_bytes = bincode::serialize(&reg).unwrap();
+        let reg_decoded: RegDescriptor = bincode::deserialize(&reg_bytes).unwrap();
+        let reg_clone = reg.clone();
+        assert_eq!(reg_decoded, reg);
+        assert_eq!(reg_clone, reg);
+
+        let xfer = XferDescriptor {
+            addr: 0x2000,
+            len: 8192,
+            dev_id: 3,
+        };
+        let xfer_bytes = bincode::serialize(&xfer).unwrap();
+        let xfer_decoded: XferDescriptor = bincode::deserialize(&xfer_bytes).unwrap();
+        let xfer_clone = xfer.clone();
+        assert_eq!(xfer_decoded, xfer);
+        assert_eq!(xfer_clone, xfer);
+
+        let remote_named = RemoteDescriptor {
+            addr: 0x3000,
+            len: 512,
+            dev_id: 1,
+            remote_agent: Some("peer_agent"),
+        };
+        assert_eq!(remote_named.remote_agent, Some("peer_agent"));
+        assert!(!format!("{remote_named:?}").is_empty());
+
+        let remote_null = RemoteDescriptor {
+            addr: 0,
+            len: 0,
+            dev_id: 0,
+            remote_agent: None,
+        };
+        assert_eq!(remote_null.remote_agent, None);
+
+        assert!(matches!(
+            RegDescList::deserialize(&[]),
+            Err(NixlError::RegDescListCreationFailed)
+        ));
+        assert!(matches!(
+            RegDescList::deserialize(&[0xFF, 0xFF, 0xFF]),
+            Err(NixlError::RegDescListCreationFailed)
+        ));
+        assert!(matches!(
+            XferDescList::deserialize(&[]),
+            Err(NixlError::FailedToCreateXferDlistHandle)
+        ));
+        assert!(matches!(
+            XferDescList::deserialize(&[0xFF, 0xFF, 0xFF]),
+            Err(NixlError::FailedToCreateXferDlistHandle)
+        ));
+    }
+
+    #[test]
+    fn test_agent_new_rejects_interior_nul_before_ffi() {
+        assert!(matches!(
+            Agent::new("invalid\0agent"),
+            Err(NixlError::StringConversionError(_))
+        ));
+        assert!(matches!(
+            Agent::new_configured("invalid\0agent", &AgentConfig::default()),
+            Err(NixlError::StringConversionError(_))
+        ));
+    }
+
+    #[test]
+    fn test_take_capi_blob_handling() {
+        assert!(
+            take_capi_blob(NIXL_CAPI_SUCCESS, ptr::null_mut(), 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            take_capi_blob(NIXL_CAPI_ERROR_INVALID_PARAM, ptr::null_mut(), 0),
+            Err(NixlError::InvalidParam)
+        ));
+        assert!(matches!(
+            take_capi_blob(NIXL_CAPI_ERROR_BACKEND, ptr::null_mut(), 0),
+            Err(NixlError::BackendError)
+        ));
+        assert!(matches!(
+            take_capi_blob(NIXL_CAPI_ERROR_NOT_FOUND, ptr::null_mut(), 0),
+            Err(NixlError::BackendError)
+        ));
+
+        let payload = [0x01u8, 0x00, 0x02, 0xFF];
+        // SAFETY: libc::malloc allocates payload.len() bytes, we initialize all bytes,
+        // and take_capi_blob takes ownership and frees the allocation via libc::free.
+        let raw = unsafe { libc::malloc(payload.len()) };
+        assert!(!raw.is_null(), "libc::malloc failed");
+        unsafe {
+            ptr::copy_nonoverlapping(payload.as_ptr(), raw.cast::<u8>(), payload.len());
+        }
+        let taken = take_capi_blob(NIXL_CAPI_SUCCESS, raw, payload.len()).unwrap();
+        assert_eq!(taken, payload);
+    }
+
+    #[test]
+    fn test_empty_registration_handle_deregister_is_noop() {
+        let mut handle = RegistrationHandle {
+            agent: None,
+            ptr: 0x1000,
+            size: 64,
+            dev_id: 0,
+            mem_type: MemType::Dram,
+        };
+        assert_eq!(handle.agent_name(), None);
+        assert!(handle.deregister().is_ok());
+    }
+
+    // `stubs.cpp` resolves `libnixl_capi.so` lazily via `dlopen`: `is_stub()`
+    // returns `true` only when `libnixl_capi.so` cannot be loaded (and calling
+    // any other native C API function without it calls `std::abort()`).
+    #[test]
+    fn test_is_stub_ffi_callable() {
+        let first = is_stub();
+        let second = is_stub();
+        assert_eq!(first, second);
+    }
 }

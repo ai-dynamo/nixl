@@ -83,13 +83,34 @@ else
     echo "/sys/module/nv_peer_mem/version not found"
 fi
 
-start_etcd_server "/nixl/cpp_ci"
+ETCD_PID=""
+REDIS_PID=""
+TELEMETRY_READER_PID=""
+TELEMETRY_DIR=""
+NIXL_TEST_TARGET_PID=""
 
-trap 'kill -9 ${REDIS_PID:-} 2>/dev/null || true' EXIT
+cleanup() {
+    stop_process "${TELEMETRY_READER_PID}"
+    stop_process "${NIXL_TEST_TARGET_PID}"
+    stop_process "${REDIS_PID}"
+    stop_process "${ETCD_PID}"
+    if [ -n "${TELEMETRY_DIR}" ]; then
+        rm -rf "${TELEMETRY_DIR}"
+    fi
+}
+trap cleanup EXIT
+
+start_etcd_server "/nixl/cpp_ci"
 start_redis_server
 
+nixl_build_dir="${NIXL_BUILD_DIR:-nixl_build}"
+case "${nixl_build_dir}" in
+    /*) ;;
+    *) nixl_build_dir="${WORKSPACE_DIR}/${nixl_build_dir}" ;;
+esac
+
 echo "==== Running C++ tests ===="
-cd ${INSTALL_DIR}
+cd "${INSTALL_DIR}"
 ./bin/desc_example
 ./bin/agent_example
 ./bin/nixl_example
@@ -99,13 +120,19 @@ if $TEST_LIBFABRIC ; then
 fi
 ./bin/nixl_etcd_example
 ./bin/ucx_backend_test
-mkdir -p /tmp/telemetry_test
-NIXL_TELEMETRY_ENABLE=y NIXL_TELEMETRY_DIR=/tmp/telemetry_test ./bin/agent_example &
-sleep 5
-./bin/telemetry_reader /tmp/telemetry_test/Agent001 &
-telePID=$!
-sleep 15
-kill -s INT $telePID
+
+TELEMETRY_DIR=$(mktemp -d /tmp/nixl-telemetry-test-XXXXXX)
+telemetry_log="${TELEMETRY_DIR}/reader.log"
+NIXL_TELEMETRY_ENABLE=y NIXL_TELEMETRY_DIR="${TELEMETRY_DIR}" NIXL_TELEMETRY_RUN_INTERVAL=10 ./bin/agent_example
+./bin/telemetry_reader "${TELEMETRY_DIR}/Agent001" >"${telemetry_log}" 2>&1 &
+TELEMETRY_READER_PID=$!
+wait_for_telemetry_event "${TELEMETRY_READER_PID}" "${telemetry_log}" 15
+kill -s INT "${TELEMETRY_READER_PID}"
+wait "${TELEMETRY_READER_PID}" || true
+TELEMETRY_READER_PID=""
+cat "${telemetry_log}"
+rm -rf "${TELEMETRY_DIR}"
+TELEMETRY_DIR=""
 
 # Run the default POSIX queue and its focused Linux AIO tests, then add the io_uring mode
 # when requested by CI.
@@ -124,30 +151,72 @@ done
 # build.sh builds Mooncake without GPU support, so only the DRAM cases run.
 MC_FORCE_TCP=1 NIXL_MOONCAKE_IP_ADDR=127.0.0.1 ./bin/mooncake_backend_test --skip-vram
 
-# shellcheck disable=SC2154
-env -u UCX_NET_DEVICES gtest-parallel --workers=1 --serialize_test_cases ./bin/gtest -- --min-tcp-port="$min_gtest_port" --max-tcp-port="$max_gtest_port"
-./bin/test_plugin
-
-# Redis unit tests
-./bin/unit --gtest_filter='redis*:redisPool*'
-
-# WQS plugin unit tests (injected client; need neither hugepages nor a WQS service). The test
-# binary is not installed, so run it from the build tree; libwqs_store.so (wqs_mock) is
-# resolved through ${INSTALL_DIR}/lib. Skipped when the WQS plugin was not built.
-nixl_build_dir="${NIXL_BUILD_DIR:-nixl_build}"
-case "${nixl_build_dir}" in
-    /*) ;;
-    *) nixl_build_dir="${WORKSPACE_DIR}/${nixl_build_dir}" ;;
-esac
+# Run the full Meson CPU test suites in parallel when the build directory is present;
+# otherwise fall back to running installed unit binaries directly.
 wqs_unit="${nixl_build_dir}/test/gtest/unit/plugins/wqs/wqs_unit"
-if [ -x "${wqs_unit}" ]; then
-    "${wqs_unit}"
-elif [ -f "${NIXL_PLUGIN_DIR}/libplugin_WQS.so" ]; then
+if [ -f "${NIXL_PLUGIN_DIR}/libplugin_WQS.so" ] && [ ! -x "${wqs_unit}" ]; then
     echo "ERROR: WQS plugin is built but ${wqs_unit} is missing" >&2
     exit 1
-else
-    echo "WQS plugin not built; skipping WQS unit tests"
 fi
+if [ -d "${nixl_build_dir}" ] && command -v meson >/dev/null 2>&1; then
+    echo "==== Running Meson cpu-fast and cpu-service test suites ===="
+    # Exclude the 'core' suite here so gtest_cpu_fast does not duplicate the gtest-parallel
+    # run below; run mt_test explicitly so it is still covered once.
+    env -u UCX_NET_DEVICES -u NIXL_ETCD_ENDPOINTS -u NIXL_ETCD_NAMESPACE -u NIXL_ETCD_PEER_URLS \
+        meson test -C "${nixl_build_dir}" \
+        --suite cpu-fast \
+        --no-suite core \
+        --no-rebuild \
+        --print-errorlogs \
+        --num-processes "${NPROC}"
+    env -u UCX_NET_DEVICES -u NIXL_ETCD_ENDPOINTS -u NIXL_ETCD_NAMESPACE -u NIXL_ETCD_PEER_URLS \
+        meson test -C "${nixl_build_dir}" \
+        mt_test \
+        --no-rebuild \
+        --print-errorlogs
+    # azure_blob_gtest runs via test_azure.sh (which manages Azurite), posix_uring runs
+    # only when run_uring is requested, and the unfiltered gtest target (tagged 'sanitizer')
+    # runs via gtest-parallel below.
+    env -u UCX_NET_DEVICES meson test -C "${nixl_build_dir}" \
+        --suite cpu-service \
+        --no-suite sanitizer \
+        --no-suite azure_blob \
+        --no-suite posix \
+        --no-rebuild \
+        --print-errorlogs \
+        --num-processes "${NPROC}"
+else
+    ./bin/unit
+    if [ -x "${wqs_unit}" ]; then
+        "${wqs_unit}"
+    fi
+fi
+
+# Run gtest via gtest-parallel. Parallelize isolated suites across NPROC workers on CPU
+# nodes while keeping suites that share PortAllocator, etcd agent names, /tmp telemetry,
+# or GPU devices serialized.
+if [ -n "${GTEST_WORKERS:-}" ]; then
+    gtest_workers="${GTEST_WORKERS}"
+elif [ "${HAS_GPU}" = "true" ]; then
+    gtest_workers=1
+else
+    gtest_workers="${NPROC}"
+fi
+
+# shellcheck disable=SC2154
+if [ "${gtest_workers}" -le 1 ]; then
+    env -u UCX_NET_DEVICES gtest-parallel --workers=1 --serialize_test_cases ./bin/gtest -- \
+        --min-tcp-port="$min_gtest_port" --max-tcp-port="$max_gtest_port"
+else
+    gtest_shared_filter="*/TestTransfer.*:*/TestTransferTcp.*:*/TestListener.*:*/TestTransferTelemetry.*:*/TestTransferTracing*.*:MetadataExchangeTestFixture.*:MDManager*.*:MpExporterTest.*:MpE2ETest.*:deviceGpu/*"
+    env -u UCX_NET_DEVICES gtest-parallel --workers="${gtest_workers}" --serialize_test_cases \
+        --gtest_filter="-${gtest_shared_filter}" ./bin/gtest -- \
+        --min-tcp-port="$min_gtest_port" --max-tcp-port="$max_gtest_port"
+    env -u UCX_NET_DEVICES gtest-parallel --workers="${GTEST_SHARED_WORKERS:-1}" --serialize_test_cases \
+        --gtest_filter="${gtest_shared_filter}" ./bin/gtest -- \
+        --min-tcp-port="$min_gtest_port" --max-tcp-port="$max_gtest_port"
+fi
+./bin/test_plugin
 
 # DOCA telemetry exporter tests: present only when built with the DOCA SDK
 # (TELEMETRY_DOCA). Self-contained - each binds a free loopback port via
@@ -157,20 +226,24 @@ if [ -x ./bin/doca_nixl_test ]; then ./bin/doca_nixl_test; fi
 
 # Run NIXL client-server test
 nixl_test_port=$(get_next_tcp_port)
-parallel --line-buffer --halt now,fail=1 ::: "./bin/nixl_test target" "sleep 3 ; ./bin/nixl_test initiator" ::: "127.0.0.1 $nixl_test_port"
+./bin/nixl_test target 127.0.0.1 "${nixl_test_port}" &
+NIXL_TEST_TARGET_PID=$!
+wait_for_tcp_port 127.0.0.1 "${nixl_test_port}" 30
+./bin/nixl_test initiator 127.0.0.1 "${nixl_test_port}"
+wait "${NIXL_TEST_TARGET_PID}"
+NIXL_TEST_TARGET_PID=""
 
 echo "${TEXT_YELLOW}==== Disabled tests==="
 echo "./bin/md_streamer disabled"
 echo "./bin/p2p_test disabled"
-echo "./bin/ucx_worker_test disabled"
 echo "${TEXT_CLEAR}"
 
-kill -9 $ETCD_PID 2>/dev/null || true
+stop_process "${ETCD_PID}"
+ETCD_PID=""
 
-kill -9 $REDIS_PID 2>/dev/null || true
-
-sleep 5
+stop_process "${REDIS_PID}"
+REDIS_PID=""
 
 # Sample test for Azure Blob Plugin - should be changed to their gtest
-cd $PREVDIR
+cd "${PREVDIR}"
 ./test_azure.sh

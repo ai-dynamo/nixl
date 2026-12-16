@@ -6,7 +6,7 @@ memos_key_tests = executable(
   'memos_key_test.cpp',
   include_directories: inc_dir,
 )
-test('memos_key_tests', memos_key_tests, suite: 'nixlbench')
+test('memos_key_tests', memos_key_tests, suite: ['cpu-fast', 'nixlbench'])
 
 gtest_dep = dependency('gtest',
                        main: true,
@@ -33,7 +33,7 @@ if gtest_dep.found()
   test('nixlbench_tests', nixlbench_tests,
        env: nixlbench_test_env,
        timeout: 180,
-       suite: 'nixlbench')
+       suite: ['cpu-service', 'nixlbench'])
 else
   message('GoogleTest not found. Skipping NIXLBench tests.')
 endif

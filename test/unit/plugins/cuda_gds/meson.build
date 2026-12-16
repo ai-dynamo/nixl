@@ -54,7 +54,11 @@ if is_variable('gds_backend_interface')
             '-Wl,--wrap=cuFileBatchIODestroy',
         ],
     )
-    test('gds_batch_short_completion', nixl_gds_batch_mock_test)
+    test(
+        'gds_batch_short_completion',
+        nixl_gds_batch_mock_test,
+        suite: ['cpu-fast', 'gds'],
+    )
 endif
 
 if is_variable('gds_mt_backend_interface')

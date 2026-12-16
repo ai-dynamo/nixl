@@ -15,7 +15,6 @@
 
 use std::env;
 use std::path::PathBuf;
-use os_info;
 
 fn get_lib_path(nixl_root_path: &str, arch: &str) -> String {
     let os_info = os_info::get();
@@ -58,9 +57,9 @@ fn get_lib_path(nixl_root_path: &str, arch: &str) -> String {
 
 fn get_arch() -> String {
     let os_info = os_info::get();
-    match os_info.architecture().unwrap_or("x86_64").to_string() {
-        arch if arch == "x86_64" => "x86_64".to_string(),
-        arch if arch == "aarch64" || arch == "arm64" => "aarch64".to_string(),
+    match os_info.architecture().unwrap_or("x86_64") {
+        "x86_64" => "x86_64".to_string(),
+        "aarch64" | "arm64" => "aarch64".to_string(),
         other => panic!("Unsupported architecture: {}", other),
     }
 }
@@ -148,7 +147,7 @@ fn build_nixl(cc_builder: &mut cc::Build) -> anyhow::Result<()> {
         .file("wrapper.cpp")
         .includes(nixl_include_paths);
 
-    let etcd_enabled = env::var("HAVE_ETCD").map(|v| v != "0").unwrap_or(false);
+    let etcd_enabled = env::var("HAVE_ETCD").is_ok_and(|v| v != "0");
 
     if etcd_enabled {
         cc_builder.define("HAVE_ETCD", "1");
@@ -250,9 +249,7 @@ fn run_build(use_stub_api: bool) {
     let mut cc_builder = create_builder();
 
     if !use_stub_api {
-        let no_fallback = env::var("NIXL_NO_STUBS_FALLBACK")
-            .map(|v| v == "1")
-            .unwrap_or(false);
+        let no_fallback = env::var("NIXL_NO_STUBS_FALLBACK").is_ok_and(|v| v == "1");
 
         if let Err(e) = build_nixl(&mut cc_builder) {
             if !no_fallback {

@@ -28,6 +28,7 @@
 #include "asio/error.hpp"
 #include "asio/error_code.hpp"
 #include "byte_buffer.h"
+#include "common/configuration.h"
 #include "common/nixl_log.h"
 
 // Implementation notes on threading model:
@@ -74,7 +75,18 @@
 // - The send queue and the receive queue can be processed concurrently.
 
 constexpr std::int32_t max_connection_retry_count = 10;
-constexpr std::chrono::milliseconds connection_retry_interval = std::chrono::seconds(1);
+constexpr long default_connection_retry_interval_ms = 1000;
+
+[[nodiscard]] std::chrono::milliseconds
+connectionRetryInterval() noexcept {
+    long ms = default_connection_retry_interval_ms;
+    if (nixl::config::getValueWithStatus(ms, "NIXL_TCPSTORE_RECONNECT_INTERVAL_MS") !=
+            NIXL_SUCCESS ||
+        ms <= 0) {
+        ms = default_connection_retry_interval_ms;
+    }
+    return std::chrono::milliseconds(ms);
+}
 
 namespace tcpstore {
 // c10d TCPStore wire constants (torch 2.x). Keys carry the same "/" prefix the
@@ -201,6 +213,7 @@ nixlTcpStoreClientAsync::nixlTcpStoreClientAsync(std::string host,
       portStr_(std::to_string(port)),
       connectTimeout_(connect_timeout),
       opTimeout_(op_timeout),
+      connectionRetryInterval_(connectionRetryInterval()),
       ioContext_(io_context),
       socket_(ioContext_),
       connectionRetryTimer_(ioContext_) {
@@ -822,7 +835,7 @@ nixlTcpStoreClientAsync::onError(std::string what,
             connectionState_ == connection_state_t::CONNECTED) {
             connectionState_ = connection_state_t::CLOSED;
             if (connectionRetryCount_ < max_connection_retry_count) {
-                connectionRetryTimer_.expires_after(connection_retry_interval);
+                connectionRetryTimer_.expires_after(connectionRetryInterval_);
                 connectionRetryTimer_.async_wait([this](asio::error_code error) {
                     if (!error) {
                         doResolve(opTimeout_);

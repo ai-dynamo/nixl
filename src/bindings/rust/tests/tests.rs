@@ -19,19 +19,33 @@
 //! It is not meant to be used directly, but rather through the higher-level
 //! `nixl` crate.
 
+#![cfg(not(feature = "stub-api"))]
+
 use nixl_sys::*;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use std::{env, thread};
-use std::collections::HashMap;
 
 mod env_guard;
-use env_guard::EnvGuard;
+use env_guard::{EnvGuard, EnvReadGuard};
 
 mod common;
 use common::*;
-// Helper function to create an agent with error handling
-fn create_test_agent(name: &str) -> Result<Agent, NixlError> {
-    Agent::new(name)
+
+/// Creates a uniquely named agent while the caller holds [`EnvReadGuard`],
+/// keeping C++ `getenv()` inside `Agent::new`, plugin discovery, and backend
+/// creation synchronized against [`EnvGuard`] env-mutating tests without
+/// acquiring `ENV_LOCK` re-entrantly on the same thread.
+fn create_test_agent(prefix: &str, _env_read: &EnvReadGuard) -> Result<Agent, NixlError> {
+    Agent::new(&unique_agent_name(prefix))
+}
+
+/// Creates a uniquely named agent with its default UCX backend while holding
+/// the shared env read lock. Callers that already hold [`EnvGuard`] (write
+/// lock) must call [`create_agent_with_backend`] directly instead.
+fn create_isolated_agent_with_backend(prefix: &str) -> Result<(Agent, OptArgs), NixlError> {
+    let _env_read = EnvGuard::read_lock();
+    create_agent_with_backend(&unique_agent_name(prefix))
 }
 
 fn setup_agent_with_backend(agent: &Agent) -> Result<OptArgs, NixlError> {
@@ -114,10 +128,12 @@ fn create_storage_list(agent: &Agent, opt_args: &OptArgs, size: usize) -> Vec<Sy
     storage_list
 }
 
-fn create_dlist<'a>(storage_list: &'a mut Vec<SystemStorage>) -> Result<XferDescList<'a>, NixlError> {
+fn create_dlist(storage_list: &[SystemStorage]) -> Result<XferDescList<'_>, NixlError> {
     let mut dlist = XferDescList::new(MemType::Dram).expect("Failed to create XferDescList");
-    for storage in storage_list.iter_mut() {
-        dlist.add_storage_desc(storage).expect(&format!("Failed to add storage descriptor for storage"));
+    for storage in storage_list {
+        dlist
+            .add_storage_desc(storage)
+            .expect("Failed to add storage descriptor for storage");
     }
     Ok(dlist)
 }
@@ -131,10 +147,7 @@ fn create_posix_backend(agent: &Agent) -> Option<(Backend, OptArgs)> {
         .get_available_plugins()
         .expect("Failed to get plugins");
 
-    if !plugins
-        .iter()
-        .any(|p| p.as_ref().map(|s| *s == "POSIX").unwrap_or(false))
-    {
+    if !plugins.iter().any(|p| matches!(p, Ok("POSIX"))) {
         println!("POSIX plugin not available, skipping test");
         return None;
     }
@@ -159,6 +172,7 @@ fn create_posix_backend(agent: &Agent) -> Option<(Backend, OptArgs)> {
 
 #[test]
 fn create_agent_with_custom_config() {
+    let _env_read = EnvGuard::read_lock();
     // Ensure we can construct with non-default config
     let cfg = AgentConfig {
         enable_listen_thread: true,
@@ -167,7 +181,7 @@ fn create_agent_with_custom_config() {
         ..Default::default()
     };
 
-    let agent = Agent::new_configured("cfg_agent", &cfg)
+    let agent = Agent::new_configured(&unique_agent_name("cfg_agent"), &cfg)
         .expect("Failed to create configured agent");
 
     // basic sanity: can query available plugins
@@ -176,7 +190,8 @@ fn create_agent_with_custom_config() {
 
 #[test]
 fn test_agent_creation() {
-    let agent = Agent::new("test_agent").expect("Failed to create agent");
+    let env_read = EnvGuard::read_lock();
+    let agent = create_test_agent("test_agent", &env_read).expect("Failed to create agent");
     drop(agent);
 }
 
@@ -188,7 +203,8 @@ fn test_agent_invalid_name() {
 
 #[test]
 fn test_get_available_plugins() {
-    let agent = Agent::new("test_agent").expect("Failed to create agent");
+    let env_read = EnvGuard::read_lock();
+    let agent = create_test_agent("test_agent", &env_read).expect("Failed to create agent");
     let plugins = agent
         .get_available_plugins()
         .expect("Failed to get plugins");
@@ -201,7 +217,8 @@ fn test_get_available_plugins() {
 
 #[test]
 fn test_get_plugin_params() {
-    let agent = Agent::new("test_agent").expect("Failed to create agent");
+    let env_read = EnvGuard::read_lock();
+    let agent = create_test_agent("test_agent", &env_read).expect("Failed to create agent");
     let (_mems, _params) = agent
         .get_plugin_params("UCX")
         .expect("Failed to get plugin params");
@@ -210,7 +227,8 @@ fn test_get_plugin_params() {
 
 #[test]
 fn test_backend_creation() {
-    let agent = Agent::new("test_agent").expect("Failed to create agent");
+    let env_read = EnvGuard::read_lock();
+    let agent = create_test_agent("test_agent", &env_read).expect("Failed to create agent");
     let (_mems, params) = agent
         .get_plugin_params("UCX")
         .expect("Failed to get plugin params");
@@ -226,7 +244,8 @@ fn test_backend_creation() {
 
 #[test]
 fn test_params_iteration() {
-    let agent = Agent::new("test_agent").expect("Failed to create agent");
+    let env_read = EnvGuard::read_lock();
+    let agent = create_test_agent("test_agent", &env_read).expect("Failed to create agent");
     let (mems, params) = agent
         .get_plugin_params("UCX")
         .expect("Failed to get plugin params");
@@ -279,7 +298,8 @@ fn test_params_from_iter() {
 
 #[test]
 fn test_params_clone() {
-    let agent = Agent::new("test_agent").expect("Failed to create agent");
+    let env_read = EnvGuard::read_lock();
+    let agent = create_test_agent("test_agent", &env_read).expect("Failed to create agent");
     let (_mems, original_params) = agent
         .get_plugin_params("UCX")
         .expect("Failed to get plugin params");
@@ -331,7 +351,8 @@ fn test_params_clone() {
 
 #[test]
 fn test_get_backend_params() -> Result<(), NixlError> {
-    let agent = create_test_agent("test_agent")?;
+    let env_read = EnvGuard::read_lock();
+    let agent = create_test_agent("test_agent", &env_read)?;
     let plugins = agent.get_available_plugins()?;
 
     // Ensure we have at least one plugin
@@ -430,7 +451,7 @@ fn test_multiple_storage_descriptors() {
 
 #[test]
 fn test_memory_registration() {
-    let (agent, opt_args) = create_agent_with_backend("test_agent").unwrap();
+    let (agent, opt_args) = create_isolated_agent_with_backend("test_agent").unwrap();
     let mut storage = SystemStorage::new(1024).unwrap();
 
     // Register memory
@@ -443,7 +464,7 @@ fn test_memory_registration() {
 
 #[test]
 fn test_registration_handle_drop() {
-    let (agent, opt_args) = create_agent_with_backend("test_agent").unwrap();
+    let (agent, opt_args) = create_isolated_agent_with_backend("test_agent").unwrap();
     let mut storage = SystemStorage::new(1024).unwrap();
 
     // Register memory
@@ -459,7 +480,7 @@ fn test_registration_handle_drop() {
 
 #[test]
 fn test_multiple_registrations() {
-    let (agent, opt_args) = create_agent_with_backend("test_agent").unwrap();
+    let (agent, opt_args) = create_isolated_agent_with_backend("test_agent").unwrap();
     let mut storage1 = SystemStorage::new(1024).unwrap();
     let mut storage2 = SystemStorage::new(2048).unwrap();
 
@@ -476,8 +497,10 @@ fn test_multiple_registrations() {
 
 #[test]
 fn test_make_connection_success() {
-    let agent = Agent::new("test_agent").expect("Failed to create agent");
-    let remote_agent = Agent::new("remote_agent").expect("Failed to create remote agent");
+    let env_read = EnvGuard::read_lock();
+    let agent = create_test_agent("test_agent", &env_read).expect("Failed to create agent");
+    let remote_agent =
+        create_test_agent("remote_agent", &env_read).expect("Failed to create remote agent");
     let opt_args = setup_agent_with_backend(&agent).expect("Failed to setup agent");
     let _opt_args_remote = setup_agent_with_backend(&remote_agent).expect("Failed to setup agent");
 
@@ -509,12 +532,15 @@ fn test_opt_args_custom_param_round_trip() {
 
 #[test]
 fn test_make_connection_invalid_param() {
-    let agent = Agent::new("test_agent").expect("Failed to create agent");
+    let env_read = EnvGuard::read_lock();
+    let agent = create_test_agent("test_agent", &env_read).expect("Failed to create agent");
     // Null bytes in the name should trigger InvalidParam or StringConversionError
     let result = agent.make_connection("remote\0agent", None);
     assert!(
-        matches!(result, Err(NixlError::StringConversionError(_))) ||
-        matches!(result, Err(NixlError::InvalidParam)),
+        matches!(
+            result,
+            Err(NixlError::StringConversionError(_) | NixlError::InvalidParam)
+        ),
         "Expected StringConversionError or InvalidParam, got: {:?}",
         result
     );
@@ -522,7 +548,8 @@ fn test_make_connection_invalid_param() {
 
 #[test]
 fn test_get_local_md() {
-    let agent = Agent::new("test_agent").unwrap();
+    let env_read = EnvGuard::read_lock();
+    let agent = create_test_agent("test_agent", &env_read).unwrap();
 
     // Get available plugins and print their names
     let plugins = agent.get_available_plugins().unwrap();
@@ -566,9 +593,10 @@ fn test_get_local_md() {
 
 #[test]
 fn test_metadata_exchange() {
+    let env_read = EnvGuard::read_lock();
     // Create two agents
-    let agent2 = Agent::new("agent2").unwrap();
-    let agent1 = Agent::new("agent1").unwrap();
+    let agent2 = create_test_agent("agent2", &env_read).unwrap();
+    let agent1 = create_test_agent("agent1", &env_read).unwrap();
 
     // Get plugin parameters for both agents
     let (_mem_list, params) = agent1.get_plugin_params("UCX").unwrap();
@@ -582,14 +610,15 @@ fn test_metadata_exchange() {
 
     // Load metadata into agent2
     let remote_name = agent2.load_remote_md(&md).unwrap();
-    assert_eq!(remote_name, "agent1");
+    assert_eq!(remote_name, agent1.name());
 }
 
 #[test]
 fn test_basic_agent_lifecycle() {
+    let env_read = EnvGuard::read_lock();
     // Create two agents
-    let agent2 = Agent::new("A2").unwrap();
-    let agent1 = Agent::new("A1").unwrap();
+    let agent2 = create_test_agent("A2", &env_read).unwrap();
+    let agent1 = create_test_agent("A1", &env_read).unwrap();
 
     // Get available plugins and print their names
     let plugins = agent1.get_available_plugins().unwrap();
@@ -629,7 +658,7 @@ fn test_basic_agent_lifecycle() {
     // Mimic transferring metadata from agent2 to agent1
     let metadata = agent2.get_local_md().unwrap();
     let remote_name = agent1.load_remote_md(&metadata).unwrap();
-    assert_eq!(remote_name, "A2");
+    assert_eq!(remote_name, agent2.name());
 
     let mut local_xfer_dlist = XferDescList::new(MemType::Dram).unwrap();
     local_xfer_dlist.add_storage_desc(&storage1).unwrap();
@@ -686,7 +715,7 @@ fn test_basic_agent_lifecycle() {
     println!("Got notifications");
 
     // Get first notification from first agent
-    let vals = notify_map.get("A1").unwrap();
+    let vals = notify_map.get(&agent1.name()).unwrap();
     assert_eq!(vals.len(), 1);
     assert_eq!(vals[0], "notification");
 
@@ -697,15 +726,17 @@ fn test_basic_agent_lifecycle() {
 
 #[test]
 fn test_etcd_metadata_exchange() -> Result<(), NixlError> {
+    let env_read = EnvGuard::read_lock();
     // Check if NIXL_ETCD_ENDPOINTS env var is set to skip test if not
     if env::var("NIXL_ETCD_ENDPOINTS").is_err() {
         println!("Skipping etcd test - NIXL_ETCD_ENDPOINTS not set");
         return Ok(());
     }
 
-    // Create two agents for metadata exchange
-    let agent1 = Agent::new("EtcdAgent1")?;
-    let agent2 = Agent::new("EtcdAgent2")?;
+    // Create two uniquely named agents so parallel runs never collide in etcd
+    let agent1 = create_test_agent("etcd_agent1", &env_read)?;
+    let agent2 = create_test_agent("etcd_agent2", &env_read)?;
+    let agent1_name = agent1.name();
 
     // Get UCX backend to add to optional arguments
     let plugins = agent1.get_available_plugins()?;
@@ -729,18 +760,18 @@ fn test_etcd_metadata_exchange() -> Result<(), NixlError> {
     println!("Successfully sent agent1 metadata to etcd");
 
     // Fetch agent1's metadata from etcd with agent2
-    agent2.fetch_remote_md("EtcdAgent1", Some(&opt_args2))?;
+    agent2.fetch_remote_md(&agent1_name, Some(&opt_args2))?;
     println!("Successfully fetched agent1 metadata from etcd");
 
     let poll_timeout = Duration::from_secs(10);
     let poll_interval = Duration::from_millis(100);
     let metadata_visible_start = Instant::now();
     loop {
-        if agent2.check_remote_metadata("EtcdAgent1", None) {
+        if agent2.check_remote_metadata(&agent1_name, None) {
             break;
         }
         if metadata_visible_start.elapsed() >= poll_timeout {
-            panic!("Timed out waiting for EtcdAgent1 metadata to become visible");
+            panic!("Timed out waiting for {agent1_name} metadata to become visible");
         }
         thread::sleep(poll_interval);
     }
@@ -751,16 +782,16 @@ fn test_etcd_metadata_exchange() -> Result<(), NixlError> {
 
     let local_invalidate_start = Instant::now();
     loop {
-        if !agent2.check_remote_metadata("EtcdAgent1", None) {
+        if !agent2.check_remote_metadata(&agent1_name, None) {
             break;
         }
         if local_invalidate_start.elapsed() >= poll_timeout {
-            panic!("Timed out waiting for EtcdAgent1 metadata invalidation in etcd");
+            panic!("Timed out waiting for {agent1_name} metadata invalidation in etcd");
         }
         thread::sleep(poll_interval);
     }
 
-    agent2.invalidate_remote_md("EtcdAgent1")?;
+    agent2.invalidate_remote_md(&agent1_name)?;
     println!("Successfully invalidated agent2 cached remote metadata");
 
     Ok(())
@@ -768,9 +799,12 @@ fn test_etcd_metadata_exchange() -> Result<(), NixlError> {
 
 #[test]
 fn test_send_notification() -> Result<(), NixlError> {
+    let env_read = EnvGuard::read_lock();
     // Create two agents for notification exchange
-    let agent1 = Agent::new("NotifSender")?;
-    let agent2 = Agent::new("NotifReceiver")?;
+    let agent1 = create_test_agent("notif_sender", &env_read)?;
+    let agent2 = create_test_agent("notif_receiver", &env_read)?;
+    let agent1_name = agent1.name();
+    let agent2_name = agent2.name();
 
     // Set up backends for both agents
     let (_mem_list, params) = agent1.get_plugin_params("UCX")?;
@@ -785,10 +819,10 @@ fn test_send_notification() -> Result<(), NixlError> {
     let message = b"Test notification message";
 
     // Send notification with no backend specified
-    agent1.send_notification("NotifReceiver", message, None)?;
+    agent1.send_notification(&agent2_name, message, None)?;
 
     // Send notification with specific backend
-    agent1.send_notification("NotifReceiver", message, Some(&backend1))?;
+    agent1.send_notification(&agent2_name, message, Some(&backend1))?;
 
     // Create a notification map to receive notifications
     let mut notifs = NotificationMap::new()?;
@@ -805,9 +839,9 @@ fn test_send_notification() -> Result<(), NixlError> {
     if !notifs.is_empty()? {
         let mut agents = notifs.agents();
 
-        // Should have notifications from NotifSender
+        // Should have notifications from sender
         if let Some(Ok(agent_name)) = agents.next() {
-            assert_eq!(agent_name, "NotifSender");
+            assert_eq!(agent_name, agent1_name);
 
             // Verify notification content
             let notifications = notifs.get_notifications(agent_name)?;
@@ -828,9 +862,11 @@ fn test_send_notification() -> Result<(), NixlError> {
 
 #[test]
 fn test_check_remote_metadata() {
+    let env_read = EnvGuard::read_lock();
     // Create two agents
-    let agent1 = Agent::new("agent1").expect("Failed to create agent1");
-    let agent2 = Agent::new("agent2").expect("Failed to create agent2");
+    let agent1 = create_test_agent("agent1", &env_read).expect("Failed to create agent1");
+    let agent2 = create_test_agent("agent2", &env_read).expect("Failed to create agent2");
+    let agent2_name = agent2.name();
 
     // Set up backends for both agents (required before metadata operations)
     let (_mem_list, params) = agent1
@@ -844,7 +880,7 @@ fn test_check_remote_metadata() {
         .expect("Failed to create backend for agent2");
 
     // Initially, agent1 should not have metadata for agent2
-    assert!(!agent1.check_remote_metadata("agent2", None));
+    assert!(!agent1.check_remote_metadata(&agent2_name, None));
 
     // Get and share metadata
     let metadata = agent2.get_local_md().expect("Failed to get local metadata");
@@ -853,7 +889,7 @@ fn test_check_remote_metadata() {
         .expect("Failed to load remote metadata");
 
     // Now agent1 should have metadata for agent2
-    assert!(agent1.check_remote_metadata("agent2", None));
+    assert!(agent1.check_remote_metadata(&agent2_name, None));
 
     // Test with a descriptor list
     let mut storage = SystemStorage::new(1024).expect("Failed to create storage");
@@ -882,7 +918,7 @@ fn test_check_remote_metadata() {
         .expect("Failed to reload remote metadata");
 
     // Check with descriptor list - should return true for valid descriptors
-    assert!(agent1.check_remote_metadata("agent2", Some(&xfer_desc_list)));
+    assert!(agent1.check_remote_metadata(&agent2_name, Some(&xfer_desc_list)));
 
     // Create a descriptor list with invalid memory address
     let mut invalid_desc_list =
@@ -891,7 +927,7 @@ fn test_check_remote_metadata() {
         .add_desc(0xdeadbeef, 1024, 0);
 
     // Check with invalid descriptor list - should return false
-    assert!(!agent1.check_remote_metadata("agent2", Some(&invalid_desc_list)));
+    assert!(!agent1.check_remote_metadata(&agent2_name, Some(&invalid_desc_list)));
 
     // Check with non-existent agent name
     assert!(!agent1.check_remote_metadata("non_existent_agent", None));
@@ -1143,9 +1179,10 @@ fn test_query_mem_with_files() {
         .take(NUM_FILES_TO_CREATE) // Only create the first two files
         .map(|(filename, content)| {
             let file_path = temp_dir_path.join(filename);
-            let mut file =
-                File::create(&file_path).expect(&format!("Failed to create {}", filename));
-            writeln!(file, "{}", content).expect(&format!("Failed to write to {}", filename));
+            let mut file = File::create(&file_path)
+                .unwrap_or_else(|e| panic!("Failed to create {filename}: {e}"));
+            writeln!(file, "{content}")
+                .unwrap_or_else(|e| panic!("Failed to write to {filename}: {e}"));
             file_path
         })
         .collect();
@@ -1154,7 +1191,8 @@ fn test_query_mem_with_files() {
     file_paths.push(temp_dir_path.join(test_files[2].0));
 
     // Create agent
-    let agent = Agent::new("test_agent").expect("Failed to create agent");
+    let env_read = EnvGuard::read_lock();
+    let agent = create_test_agent("query_mem_files", &env_read).expect("Failed to create agent");
 
     // Create POSIX backend
     let (_backend, opt_args) = match create_posix_backend(&agent) {
@@ -1228,7 +1266,8 @@ fn test_query_mem_empty_list() {
     const EXPECTED_EMPTY_RESPONSES: usize = 0;
 
     // Create agent
-    let agent = Agent::new("test_agent").expect("Failed to create agent");
+    let env_read = EnvGuard::read_lock();
+    let agent = create_test_agent("query_mem_empty", &env_read).expect("Failed to create agent");
 
     // Create POSIX backend
     let (_backend, opt_args) = match create_posix_backend(&agent) {
@@ -1258,15 +1297,17 @@ fn test_prep_xfer_dlist_success() {
     const DLIST_SIZE: usize = 10;
 
     // 1. Create agents and backends
-    let (local_agent, opt_args) = create_agent_with_backend("local_agent").expect("Failed to create agent");
-    let (remote_agent, _opt_args_remote) = create_agent_with_backend("remote_agent").expect("Failed to create agent");
+    let (local_agent, opt_args) =
+        create_isolated_agent_with_backend("local_agent").expect("Failed to create agent");
+    let (remote_agent, _opt_args_remote) =
+        create_isolated_agent_with_backend("remote_agent").expect("Failed to create agent");
 
     // 2. Create memory regions and register them
-    let mut storage_list = create_storage_list(&local_agent, &opt_args, DLIST_SIZE);
+    let storage_list = create_storage_list(&local_agent, &opt_args, DLIST_SIZE);
 
     {
         // 3. Create transfer descriptor list
-        let dlist = create_dlist(&mut storage_list).expect("Failed to create XferDescList");
+        let dlist = create_dlist(&storage_list).expect("Failed to create XferDescList");
 
         // 4. Exchange metadata
         exchange_metadata(&local_agent, &remote_agent).expect("Failed to exchange metadata");
@@ -1281,11 +1322,12 @@ fn test_prep_xfer_dlist_success() {
 fn test_prep_xfer_dlist_invalid_agent() {
     const DLIST_SIZE: usize = 10;
 
-    let agent = Agent::new("test_agent").expect("Failed to create agent");
+    let env_read = EnvGuard::read_lock();
+    let agent = create_test_agent("prep_xfer_invalid", &env_read).expect("Failed to create agent");
     let opt_args = setup_agent_with_backend(&agent).expect("Failed to setup agent");
-    let mut storage_list = create_storage_list(&agent, &opt_args, DLIST_SIZE);
+    let storage_list = create_storage_list(&agent, &opt_args, DLIST_SIZE);
     {
-        let dlist = create_dlist(&mut storage_list).expect("Failed to create XferDescList");
+        let dlist = create_dlist(&storage_list).expect("Failed to create XferDescList");
 
         // Try with invalid agent name
         let result = agent.prepare_xfer_dlist("invalid_agent", &dlist, None);
@@ -1303,16 +1345,19 @@ fn test_prep_xfer_dlist_invalid_agent() {
 fn test_make_xfer_req_success() {
     const DLIST_SIZE: usize = 10;
 
-    let (local_agent, opt_args) = create_agent_with_backend("local_agent").expect("Failed to create agent");
-    let (remote_agent, opt_args_remote) = create_agent_with_backend("remote_agent").expect("Failed to create agent");
+    let (local_agent, opt_args) =
+        create_isolated_agent_with_backend("local_agent").expect("Failed to create agent");
+    let (remote_agent, opt_args_remote) =
+        create_isolated_agent_with_backend("remote_agent").expect("Failed to create agent");
 
     // 2. Create memory regions and register them
-    let mut storage_list = create_storage_list(&local_agent, &opt_args, DLIST_SIZE);
-    let mut remote_storage_list = create_storage_list(&remote_agent, &opt_args_remote, DLIST_SIZE);
+    let storage_list = create_storage_list(&local_agent, &opt_args, DLIST_SIZE);
+    let remote_storage_list = create_storage_list(&remote_agent, &opt_args_remote, DLIST_SIZE);
 
     {
-        let dlist = create_dlist(&mut storage_list).expect("Failed to create XferDescList");
-        let remote_dlist = create_dlist(&mut remote_storage_list).expect("Failed to create XferDescList");
+        let dlist = create_dlist(&storage_list).expect("Failed to create XferDescList");
+        let remote_dlist =
+            create_dlist(&remote_storage_list).expect("Failed to create XferDescList");
 
         // 4. Exchange metadata
         exchange_metadata(&local_agent, &remote_agent).expect("Failed to exchange metadata");
@@ -1346,15 +1391,18 @@ fn test_make_xfer_req_success() {
 #[test]
 fn test_make_xfer_req_invalid_indices() {
     const DLIST_SIZE: usize = 10;
-    let (agent1, opt_args) = create_agent_with_backend("agent1").expect("Failed to create agent");
-    let (agent2, opt_args_remote) = create_agent_with_backend("agent2").expect("Failed to create agent");
+    let (agent1, opt_args) =
+        create_isolated_agent_with_backend("agent1").expect("Failed to create agent");
+    let (agent2, opt_args_remote) =
+        create_isolated_agent_with_backend("agent2").expect("Failed to create agent");
 
-    let mut storage_list = create_storage_list(&agent1, &opt_args, DLIST_SIZE);
-    let mut remote_storage_list = create_storage_list(&agent2, &opt_args_remote, DLIST_SIZE);
+    let storage_list = create_storage_list(&agent1, &opt_args, DLIST_SIZE);
+    let remote_storage_list = create_storage_list(&agent2, &opt_args_remote, DLIST_SIZE);
 
     {
-        let local_dlist = create_dlist(&mut storage_list).expect("Failed to create descriptor list");
-        let remote_dlist = create_dlist(&mut remote_storage_list).expect("Failed to create descriptor list");
+        let local_dlist = create_dlist(&storage_list).expect("Failed to create descriptor list");
+        let remote_dlist =
+            create_dlist(&remote_storage_list).expect("Failed to create descriptor list");
 
         exchange_metadata(&agent1, &agent2).expect("Failed to exchange metadata");
 
@@ -1381,7 +1429,7 @@ fn test_make_xfer_req_invalid_indices() {
 // Tests for get_local_partial_md API
 #[test]
 fn test_get_local_partial_md_success() {
-    let (agent, opt_args) = create_agent_with_backend("test_agent")
+    let (agent, opt_args) = create_isolated_agent_with_backend("partial_md")
         .expect("Failed to setup agent with backend");
     let _storage_list = create_storage_list(&agent, &opt_args, 10);
     // Create a registration descriptor list
@@ -1407,7 +1455,7 @@ fn test_get_local_partial_md_success() {
 
 #[test]
 fn test_get_local_partial_md_empty_descs() {
-    let (agent, _) = create_agent_with_backend("test_agent")
+    let (agent, _) = create_isolated_agent_with_backend("partial_md_empty")
         .expect("Failed to setup agent with backend");
     // Create empty registration descriptor list
     let reg_descs = RegDescList::new(MemType::Dram)
@@ -1423,17 +1471,17 @@ fn test_get_local_partial_md_empty_descs() {
 // Tests for send_local_partial_md API
 #[test]
 fn test_send_local_partial_md_success() {
-    let (agent, opt_args) = create_agent_with_backend("test_agent")
+    let (agent, opt_args) = create_isolated_agent_with_backend("send_partial_md_1")
         .expect("Failed to setup agent with backend");
-    let (agent2, opt_args2) = create_agent_with_backend("test_agent2")
+    let (agent2, opt_args2) = create_isolated_agent_with_backend("send_partial_md_2")
         .expect("Failed to setup agent with backend");
-    let _storage_list = create_storage_list(&agent, &opt_args, 10);
+    let storage_list = create_storage_list(&agent, &opt_args, 10);
     let _remote_storage_list = create_storage_list(&agent2, &opt_args2, 10);
 
     // Create a registration descriptor list
     let mut reg_descs = RegDescList::new(MemType::Dram)
         .expect("Failed to create registration descriptor list");
-    reg_descs.add_storage_desc(&_storage_list[0]).expect("Failed to add storage descriptor");
+    reg_descs.add_storage_desc(&storage_list[0]).expect("Failed to add storage descriptor");
 
     // Send local partial metadata
     let mut opt_args_temp = OptArgs::new().expect("Failed to create opt args");
@@ -1449,40 +1497,48 @@ fn test_send_local_partial_md_success() {
 // Tests for query_xfer_backend API
 #[test]
 fn test_query_xfer_backend_success() {
-    let (agent1, opt_args) = create_agent_with_backend("agent1").expect("Failed to create agent");
-    let (agent2, opt_args_remote) = create_agent_with_backend("agent2").expect("Failed to create agent");
+    let (agent1, opt_args) =
+        create_isolated_agent_with_backend("agent1").expect("Failed to create agent");
+    let (agent2, opt_args_remote) =
+        create_isolated_agent_with_backend("agent2").expect("Failed to create agent");
     // Create descriptor lists
-    let mut storage_list = create_storage_list(&agent1, &opt_args, 1);
-    let mut remote_storage_list = create_storage_list(&agent2, &opt_args_remote, 1);
+    let storage_list = create_storage_list(&agent1, &opt_args, 1);
+    let remote_storage_list = create_storage_list(&agent2, &opt_args_remote, 1);
     {
-        let local_dlist = create_dlist(&mut storage_list).expect("Failed to create descriptor list");
-        let remote_dlist = create_dlist(&mut remote_storage_list).expect("Failed to create descriptor list");
+        let local_dlist = create_dlist(&storage_list).expect("Failed to create descriptor list");
+        let remote_dlist =
+            create_dlist(&remote_storage_list).expect("Failed to create descriptor list");
         exchange_metadata(&agent1, &agent2).expect("Failed to exchange metadata");
         // Create transfer request
-        let xfer_req = agent1.create_xfer_req(
-            XferOp::Write,
-            &local_dlist,
-            &remote_dlist,
-            "agent2",
-            None
-        ).expect("Failed to create transfer request");
+        let xfer_req = agent1
+            .create_xfer_req(
+                XferOp::Write,
+                &local_dlist,
+                &remote_dlist,
+                &agent2.name(),
+                None,
+            )
+            .expect("Failed to create transfer request");
         // Query which backend will be used for this transfer
         let result: Result<Backend, NixlError> = agent1.query_xfer_backend(&xfer_req);
         assert!(result.is_ok(), "query_xfer_backend failed with error: {:?}", result.err());
         let backend = result.unwrap();
         println!("Transfer will use backend: {:?}", backend);
-   }
+    }
 }
 #[test]
 fn test_query_xfer_backend_invalid_request() {
-    let (agent1, opt_args) = create_agent_with_backend("agent1").expect("Failed to create agent");
-    let (agent2, opt_args_remote) = create_agent_with_backend("agent2").expect("Failed to create agent");
+    let (agent1, opt_args) =
+        create_isolated_agent_with_backend("agent1").expect("Failed to create agent");
+    let (agent2, opt_args_remote) =
+        create_isolated_agent_with_backend("agent2").expect("Failed to create agent");
     // Create descriptor lists
-    let mut storage_list = create_storage_list(&agent1, &opt_args, 1);
-    let mut remote_storage_list = create_storage_list(&agent2, &opt_args_remote, 1);
+    let storage_list = create_storage_list(&agent1, &opt_args, 1);
+    let remote_storage_list = create_storage_list(&agent2, &opt_args_remote, 1);
     {
-        let local_dlist = create_dlist(&mut storage_list).expect("Failed to create descriptor list");
-        let remote_dlist = create_dlist(&mut remote_storage_list).expect("Failed to create descriptor list");
+        let local_dlist = create_dlist(&storage_list).expect("Failed to create descriptor list");
+        let remote_dlist =
+            create_dlist(&remote_storage_list).expect("Failed to create descriptor list");
         // Create transfer request with non-existent remote agent (should fail or succeed)
         let xfer_req_result = agent1.create_xfer_req(
             XferOp::Write,
@@ -1492,7 +1548,7 @@ fn test_query_xfer_backend_invalid_request() {
             None
         );
         assert!(xfer_req_result.is_err(), "Transfer request creation should fail for non-existent agent");
- }
+    }
 }
 
 // Tests for get_xfer_telemetry API
@@ -1501,25 +1557,32 @@ fn test_get_xfer_telemetry_success() {
     let env_guard = EnvGuard::new(["NIXL_TELEMETRY_ENABLE", "NIXL_TELEMETRY_DIR"]);
     let _telemetry_dir = enable_telemetry_with_temp_dir(&env_guard, "success");
 
-    let (agent1, opt_args) = create_agent_with_backend("agent1").expect("Failed to create agent");
-    let (agent2, opt_args_remote) = create_agent_with_backend("agent2").expect("Failed to create agent");
+    let (agent1, opt_args) =
+        create_agent_with_backend(&unique_agent_name("telemetry_success_1"))
+            .expect("Failed to create agent");
+    let (agent2, opt_args_remote) =
+        create_agent_with_backend(&unique_agent_name("telemetry_success_2"))
+            .expect("Failed to create agent");
 
-    let mut storage_list = create_storage_list(&agent1, &opt_args, 1);
-    let mut remote_storage_list = create_storage_list(&agent2, &opt_args_remote, 1);
+    let storage_list = create_storage_list(&agent1, &opt_args, 1);
+    let remote_storage_list = create_storage_list(&agent2, &opt_args_remote, 1);
 
     {
-        let local_dlist = create_dlist(&mut storage_list).expect("Failed to create descriptor list");
-        let remote_dlist = create_dlist(&mut remote_storage_list).expect("Failed to create descriptor list");
+        let local_dlist = create_dlist(&storage_list).expect("Failed to create descriptor list");
+        let remote_dlist =
+            create_dlist(&remote_storage_list).expect("Failed to create descriptor list");
 
         exchange_metadata(&agent1, &agent2).expect("Failed to exchange metadata");
 
-        let xfer_req = agent1.create_xfer_req(
-            XferOp::Write,
-            &local_dlist,
-            &remote_dlist,
-            "agent2",
-            None
-        ).expect("Failed to create transfer request");
+        let xfer_req = agent1
+            .create_xfer_req(
+                XferOp::Write,
+                &local_dlist,
+                &remote_dlist,
+                &agent2.name(),
+                None,
+            )
+            .expect("Failed to create transfer request");
 
         let result = agent1.post_xfer_req(&xfer_req, Some(&opt_args));
         assert!(result.is_ok(), "post_xfer_req failed with error: {:?}", result.err());
@@ -1573,25 +1636,32 @@ fn test_get_xfer_telemetry_from_request() {
     let env_guard = EnvGuard::new(["NIXL_TELEMETRY_ENABLE", "NIXL_TELEMETRY_DIR"]);
     let _telemetry_dir = enable_telemetry_with_temp_dir(&env_guard, "from-request");
 
-    let (agent1, opt_args) = create_agent_with_backend("agent1").expect("Failed to create agent");
-    let (agent2, opt_args_remote) = create_agent_with_backend("agent2").expect("Failed to create agent");
+    let (agent1, opt_args) =
+        create_agent_with_backend(&unique_agent_name("telemetry_req_1"))
+            .expect("Failed to create agent");
+    let (agent2, opt_args_remote) =
+        create_agent_with_backend(&unique_agent_name("telemetry_req_2"))
+            .expect("Failed to create agent");
 
-    let mut storage_list = create_storage_list(&agent1, &opt_args, 1);
-    let mut remote_storage_list = create_storage_list(&agent2, &opt_args_remote, 1);
+    let storage_list = create_storage_list(&agent1, &opt_args, 1);
+    let remote_storage_list = create_storage_list(&agent2, &opt_args_remote, 1);
 
     {
-        let local_dlist = create_dlist(&mut storage_list).expect("Failed to create descriptor list");
-        let remote_dlist = create_dlist(&mut remote_storage_list).expect("Failed to create descriptor list");
+        let local_dlist = create_dlist(&storage_list).expect("Failed to create descriptor list");
+        let remote_dlist =
+            create_dlist(&remote_storage_list).expect("Failed to create descriptor list");
 
         exchange_metadata(&agent1, &agent2).expect("Failed to exchange metadata");
 
-        let xfer_req = agent1.create_xfer_req(
-            XferOp::Write,
-            &local_dlist,
-            &remote_dlist,
-            "agent2",
-            None
-        ).expect("Failed to create transfer request");
+        let xfer_req = agent1
+            .create_xfer_req(
+                XferOp::Write,
+                &local_dlist,
+                &remote_dlist,
+                &agent2.name(),
+                None,
+            )
+            .expect("Failed to create transfer request");
 
         let result = agent1.post_xfer_req(&xfer_req, Some(&opt_args));
         assert!(result.is_ok(), "post_xfer_req failed with error: {:?}", result.err());
@@ -1626,26 +1696,33 @@ fn test_get_xfer_telemetry_without_telemetry_enabled() {
     env_guard.remove("NIXL_TELEMETRY_ENABLE");
     env_guard.remove("NIXL_TELEMETRY_DIR");
 
-    let (agent1, opt_args) = create_agent_with_backend("agent1").expect("Failed to create agent");
-    let (agent2, opt_args_remote) = create_agent_with_backend("agent2").expect("Failed to create agent");
+    let (agent1, opt_args) =
+        create_agent_with_backend(&unique_agent_name("telemetry_off_1"))
+            .expect("Failed to create agent");
+    let (agent2, opt_args_remote) =
+        create_agent_with_backend(&unique_agent_name("telemetry_off_2"))
+            .expect("Failed to create agent");
 
     // Create descriptor lists
-    let mut storage_list = create_storage_list(&agent1, &opt_args, 1);
-    let mut remote_storage_list = create_storage_list(&agent2, &opt_args_remote, 1);
+    let storage_list = create_storage_list(&agent1, &opt_args, 1);
+    let remote_storage_list = create_storage_list(&agent2, &opt_args_remote, 1);
 
     {
-        let local_dlist = create_dlist(&mut storage_list).expect("Failed to create descriptor list");
-        let remote_dlist = create_dlist(&mut remote_storage_list).expect("Failed to create descriptor list");
+        let local_dlist = create_dlist(&storage_list).expect("Failed to create descriptor list");
+        let remote_dlist =
+            create_dlist(&remote_storage_list).expect("Failed to create descriptor list");
 
         exchange_metadata(&agent1, &agent2).expect("Failed to exchange metadata");
 
-        let xfer_req = agent1.create_xfer_req(
-            XferOp::Write,
-            &local_dlist,
-            &remote_dlist,
-            "agent2",
-            None
-        ).expect("Failed to create transfer request");
+        let xfer_req = agent1
+            .create_xfer_req(
+                XferOp::Write,
+                &local_dlist,
+                &remote_dlist,
+                &agent2.name(),
+                None,
+            )
+            .expect("Failed to create transfer request");
 
         let result = agent1.post_xfer_req(&xfer_req, Some(&opt_args));
         assert!(result.is_ok(), "post_xfer_req failed with error: {:?}", result.err());
@@ -1682,27 +1759,34 @@ fn test_get_xfer_telemetry_before_posting() {
     let env_guard = EnvGuard::new(["NIXL_TELEMETRY_ENABLE", "NIXL_TELEMETRY_DIR"]);
     let _telemetry_dir = enable_telemetry_with_temp_dir(&env_guard, "before-posting");
 
-    let (agent1, opt_args) = create_agent_with_backend("agent1").expect("Failed to create agent");
-    let (agent2, opt_args_remote) = create_agent_with_backend("agent2").expect("Failed to create agent");
+    let (agent1, opt_args) =
+        create_agent_with_backend(&unique_agent_name("telemetry_pre_1"))
+            .expect("Failed to create agent");
+    let (agent2, opt_args_remote) =
+        create_agent_with_backend(&unique_agent_name("telemetry_pre_2"))
+            .expect("Failed to create agent");
 
     // Create descriptor lists
-    let mut storage_list = create_storage_list(&agent1, &opt_args, 1);
-    let mut remote_storage_list = create_storage_list(&agent2, &opt_args_remote, 1);
+    let storage_list = create_storage_list(&agent1, &opt_args, 1);
+    let remote_storage_list = create_storage_list(&agent2, &opt_args_remote, 1);
 
     {
-        let local_dlist = create_dlist(&mut storage_list).expect("Failed to create descriptor list");
-        let remote_dlist = create_dlist(&mut remote_storage_list).expect("Failed to create descriptor list");
+        let local_dlist = create_dlist(&storage_list).expect("Failed to create descriptor list");
+        let remote_dlist =
+            create_dlist(&remote_storage_list).expect("Failed to create descriptor list");
 
         exchange_metadata(&agent1, &agent2).expect("Failed to exchange metadata");
 
         // Create transfer request
-        let xfer_req = agent1.create_xfer_req(
-            XferOp::Write,
-            &local_dlist,
-            &remote_dlist,
-            "agent2",
-            None
-        ).expect("Failed to create transfer request");
+        let xfer_req = agent1
+            .create_xfer_req(
+                XferOp::Write,
+                &local_dlist,
+                &remote_dlist,
+                &agent2.name(),
+                None,
+            )
+            .expect("Failed to create transfer request");
 
         // Telemetry is active, so this must fail for the "not posted" reason:
         // getXferTelemetry returns NIXL_ERR_NOT_POSTED, which the binding
@@ -1729,7 +1813,8 @@ fn test_desc_list_equality_empty() {
         let list1 = T::new(MemType::Dram).unwrap();
         let list2 = T::new(MemType::Dram).unwrap();
         assert_eq!(list1, list2);
-        assert!(!(list1 != list2));
+        let is_ne = list1 != list2;
+        assert!(!is_ne);
     }
 
     test_impl::<RegDescList>();
@@ -1742,7 +1827,8 @@ fn test_desc_list_equality_memory_types() {
         let list_dram = T::new(MemType::Dram).unwrap();
         let list_vram = T::new(MemType::Vram).unwrap();
         assert_ne!(list_dram, list_vram);
-        assert!(!(list_dram == list_vram));
+        let is_eq = list_dram == list_vram;
+        assert!(!is_eq);
     }
 
     test_impl::<RegDescList>();
@@ -1762,7 +1848,8 @@ fn test_desc_list_equality_same_descriptors() {
         list2.add_desc(0x2000, 0x200, 1);
 
         assert_eq!(list1, list2);
-        assert!(!(list1 != list2));
+        let is_ne = list1 != list2;
+        assert!(!is_ne);
     }
 
     test_impl::<RegDescList>();
@@ -1779,7 +1866,8 @@ fn test_desc_list_equality_different_descriptors() {
         list2.add_desc(0x2000, 0x200, 1);
 
         assert_ne!(list1, list2);
-        assert!(!(list1 == list2));
+        let is_eq = list1 == list2;
+        assert!(!is_eq);
     }
 
     test_impl::<RegDescList>();
@@ -1795,7 +1883,8 @@ fn test_desc_list_equality_different_lengths() {
         list1.add_desc(0x1000, 0x100, 0);
 
         assert_ne!(list1, list2);
-        assert!(!(list1 == list2));
+        let is_eq = list1 == list2;
+        assert!(!is_eq);
     }
 
     test_impl::<RegDescList>();
@@ -1815,7 +1904,8 @@ fn test_desc_list_equality_order_matters() {
         list2.add_desc(0x1000, 0x100, 0);
 
         assert_ne!(list1, list2);
-        assert!(!(list1 == list2));
+        let is_eq = list1 == list2;
+        assert!(!is_eq);
     }
 
     test_impl::<RegDescList>();
@@ -1832,7 +1922,8 @@ fn test_reg_desc_list_equality_metadata() {
     list2.add_desc_with_meta(0x1000, 0x100, 0, b"metadata2");
 
     assert_ne!(list1, list2);
-    assert!(!(list1 == list2));
+    let is_eq = list1 == list2;
+    assert!(!is_eq);
 }
 
 // Tests for Index trait (immutable indexing)
@@ -2202,8 +2293,8 @@ fn test_desc_list_serialize_with_real_storage() {
     const SERIALIZATION_ITERATIONS: usize = 3;
 
     // Create agent and backend
-    let (agent, opt_args) =
-        create_agent_with_backend("test_agent").expect("Failed to create agent with backend");
+    let (agent, opt_args) = create_isolated_agent_with_backend("serialize_storage")
+        .expect("Failed to create agent with backend");
 
     // Create real storage using helper function
     let storage_list = create_storage_list(&agent, &opt_args, STORAGE_COUNT);
@@ -2220,9 +2311,12 @@ fn test_desc_list_serialize_with_real_storage() {
             }
 
             // Initial serialization
-            let mut current_serialized = original_list
-                .serialize()
-                .expect(&format!("Failed to serialize {}", std::any::type_name::<$list_type>()));
+            let mut current_serialized = original_list.serialize().unwrap_or_else(|e| {
+                panic!(
+                    "Failed to serialize {}: {e:?}",
+                    std::any::type_name::<$list_type>()
+                )
+            });
             println!(
                 "{} with {} storage objects serialized to {} bytes",
                 std::any::type_name::<$list_type>(),
@@ -2236,13 +2330,14 @@ fn test_desc_list_serialize_with_real_storage() {
             // Perform multiple serialization/deserialization iterations
             for iteration in 0..SERIALIZATION_ITERATIONS {
                 // Deserialize
-                let deserialized = <$list_type>::deserialize(&current_serialized).expect(
-                    &format!(
-                        "Failed to deserialize {} at iteration {}",
-                        std::any::type_name::<$list_type>(),
-                        iteration
-                    ),
-                );
+                let deserialized =
+                    <$list_type>::deserialize(&current_serialized).unwrap_or_else(|e| {
+                        panic!(
+                            "Failed to deserialize {} at iteration {}: {e:?}",
+                            std::any::type_name::<$list_type>(),
+                            iteration
+                        )
+                    });
 
                 // Verify deserialized list equals current list
                 assert_eq!(
@@ -2260,9 +2355,9 @@ fn test_desc_list_serialize_with_real_storage() {
                 }
 
                 // Serialize again
-                let reserialized = deserialized
-                    .serialize()
-                    .expect(&format!("Failed to reserialize at iteration {}", iteration));
+                let reserialized = deserialized.serialize().unwrap_or_else(|e| {
+                    panic!("Failed to reserialize at iteration {iteration}: {e:?}")
+                });
 
                 // Verify deterministic serialization (same bytes across iterations)
                 assert_eq!(

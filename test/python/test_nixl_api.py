@@ -17,6 +17,8 @@ import contextlib
 import gc
 import os
 import re
+import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -97,21 +99,45 @@ def two_xfer_lists():
     )
 
 
+@pytest.mark.cpu_service
 def test_empty_agent_name():
     # pybind11 std::invalid_argument translates to python ValueError
     with pytest.raises(ValueError):
         nixl_agent("")
 
 
-# This test passses locally, but fails in CI because GDS is confused about CUDA installation.
-# Skipping until we have a CI that is compatible with GDS.
-@pytest.mark.skip
-def test_instantiate_all():
-    agent1 = nixl_agent("test", nixl_conf=None, instantiate_all=True)
+@pytest.mark.cpu_service
+def test_instantiate_all(monkeypatch, backend_name):
+    # Restrict plugin discovery to CPU-safe plugins available on this host so
+    # instantiate_all=True exercises real backend creation without attempting
+    # hardware/service plugins (e.g. GDS/CUDA, S3/OBJ, RDMA) that may not exist.
+    cpu_safe_plugins = {backend_name, "POSIX"}
+    real_ctor = bindings.nixlAgent
 
+    class _FilteredPluginAgent:
+        def __init__(self, real_agent):
+            self._real = real_agent
+
+        def getAvailPlugins(self):
+            return [p for p in self._real.getAvailPlugins() if p in cpu_safe_plugins]
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    monkeypatch.setattr(
+        bindings,
+        "nixlAgent",
+        lambda name, cfg: _FilteredPluginAgent(real_ctor(name, cfg)),
+    )
+
+    agent1 = nixl_agent(str(uuid.uuid4()), nixl_conf=None, instantiate_all=True)
+
+    assert len(agent1.plugin_list) > 0
     assert len(agent1.plugin_list) == len(agent1.backends)
+    assert set(agent1.plugin_list) == set(agent1.backends)
 
 
+@pytest.mark.cpu_service
 @pytest.mark.parametrize("sync_mode", [None] + list(nixl_thread_sync_t))
 @pytest.mark.parametrize("enable_listen", [True, False])
 def test_sync_mode_agent(monkeypatch, sync_mode, enable_listen):
@@ -137,11 +163,13 @@ def test_sync_mode_agent(monkeypatch, sync_mode, enable_listen):
         assert captured["syncMode"] == nixl_thread_sync_t.NIXL_THREAD_SYNC_NONE.value
 
 
+@pytest.mark.cpu_service
 def test_nixl_conf_bad_sync_mode():
     with pytest.raises(TypeError, match="sync_mode must be a nixl_thread_sync_t"):
         nixl_agent_config(sync_mode=1)
 
 
+@pytest.mark.cpu_service
 @pytest.mark.parametrize("delay_us", [None, 0, 50])
 def test_prog_thread_delay_agent(monkeypatch, delay_us):
     captured = {}
@@ -157,12 +185,14 @@ def test_prog_thread_delay_agent(monkeypatch, delay_us):
     assert captured["pthrDelay"] == (delay_us or 0)
 
 
+@pytest.mark.cpu_service
 @pytest.mark.parametrize("delay_us", [-1, 1.5])
 def test_nixl_conf_bad_prog_thread_delay(delay_us):
     with pytest.raises(ValueError, match="prog_thread_delay_us must be"):
         nixl_agent_config(prog_thread_delay_us=delay_us)
 
 
+@pytest.mark.cpu_service
 def test_default_backend_configs_are_independent():
     """Keep each configuration's default backend list independent."""
     first_config = nixl_agent_config()
@@ -176,6 +206,7 @@ def test_default_backend_configs_are_independent():
         first_config.backends[:] = original_backends
 
 
+@pytest.mark.cpu_service
 def test_default_agent_keeps_ucx_after_another_config_is_cleared():
     """Retain UCX for a default agent after clearing another configuration."""
     config = nixl_agent_config()
@@ -188,12 +219,14 @@ def test_default_agent_keeps_ucx_after_another_config_is_cleared():
         config.backends[:] = original_backends
 
 
+@pytest.mark.cpu_service
 @pytest.mark.parametrize("backends", [[], ["UCX"], ["POSIX", "UCX"]])
 def test_explicit_backend_config_preserves_selection(backends):
     """Preserve an explicitly supplied backend selection, including an empty list."""
     assert nixl_agent_config(backends=backends).backends == backends
 
 
+@pytest.mark.cpu_service
 def test_make_invalid_op(one_empty_agent, two_xfer_lists):
     # Only READ/WRITE are supported
     with pytest.raises(KeyError):
@@ -204,13 +237,14 @@ def test_make_invalid_op(one_empty_agent, two_xfer_lists):
         one_empty_agent.initialize_xfer("WR", list1, list2, "nobody")
 
 
+@pytest.mark.cpu_service
 def test_invalid_plugin_name(one_agent):
     # "UVX" is a typo for "UCX"
     plugin_mems = one_agent.get_plugin_mem_types("UVX")
     plugin_params = one_agent.get_plugin_params("UVX")
 
     backend_mems = one_agent.get_backend_mem_types("UVX")
-    backend_params = one_agent.get_backend_mem_types("UVX")
+    backend_params = one_agent.get_backend_params("UVX")
     backend_capabilities = one_agent.get_backend_capabilities("UVX")
 
     assert len(plugin_mems) == 0 and len(plugin_params) == 0
@@ -218,6 +252,7 @@ def test_invalid_plugin_name(one_agent):
     assert len(backend_capabilities) == 0
 
 
+@pytest.mark.cpu_service
 def test_backend_capabilities(one_agent, backend_name):
     expected = {
         "UCX": ["REMOTE", "LOCAL", "NOTIF", "TRACE_CONTEXT"],
@@ -231,12 +266,14 @@ def test_backend_capabilities(one_agent, backend_name):
     assert set(expected.get(backend_name, [])) <= set(capabilities)
 
 
+@pytest.mark.cpu_service
 def test_invalid_backend_name_creation(one_agent):
     # "UVX" is a typo for "UCX"
     with pytest.raises(bindings.nixlNotFoundError):
         one_agent.create_backend("UVX")
 
 
+@pytest.mark.cpu_service
 def test_metadata_pass(two_agents):
     agent1, agent2 = two_agents
 
@@ -251,6 +288,7 @@ def test_metadata_pass(two_agents):
     utils.free_passthru(addr)
 
 
+@pytest.mark.cpu_service
 def test_remove_remote_agent_status(two_agents):
     agent1, agent2 = two_agents
 
@@ -267,6 +305,7 @@ def test_remove_remote_agent_status(two_agents):
         agent1.remove_remote_agent(agent1.name)
 
 
+@pytest.mark.cpu_service
 @pytest.mark.timeout(5, func_only=True)
 def test_empty_notif_tag(two_connected_agents):
     agent1, agent2 = two_connected_agents
@@ -279,6 +318,7 @@ def test_empty_notif_tag(two_connected_agents):
         found = agent2.check_remote_xfer_done(agent1.name, b"")
 
 
+@pytest.mark.cpu_service
 @pytest.mark.timeout(5, func_only=True)
 @pytest.mark.parametrize(
     "message, lookup_tag, tag_is_prefix",
@@ -306,6 +346,7 @@ def test_notification_is_consumed_once(
     )
 
 
+@pytest.mark.cpu_service
 @pytest.mark.timeout(5, func_only=True)
 def test_notification_from_loaded_remote_agent(two_agents):
     sender, receiver = two_agents
@@ -326,6 +367,7 @@ def test_notification_from_loaded_remote_agent(two_agents):
         sender.remove_remote_agent(receiver_id)
 
 
+@pytest.mark.cpu_service
 def test_improper_get_xfer_descs(one_empty_agent, one_reg_list):
     # xfer list should be 3-tuple, not 4-tuple
     bad_list = [(1, 2, 3, 4)]
@@ -347,6 +389,7 @@ def test_improper_get_xfer_descs(one_empty_agent, one_reg_list):
     assert ret is None
 
 
+@pytest.mark.cpu_service
 def test_improper_get_reg_descs(one_empty_agent, one_xfer_list):
     # reg list should be 4-tuple, not 3-tuple
     bad_list = [(1, 2, 3)]
@@ -375,6 +418,7 @@ _DESC_METHODS = {
 }
 
 
+@pytest.mark.cpu_service
 @pytest.mark.parametrize("container", [[], ()])
 @pytest.mark.parametrize("mem_type", ["DRAM", "FILE"])
 @pytest.mark.parametrize("method", list(_DESC_METHODS))
@@ -388,6 +432,7 @@ def test_empty_descriptor_containers(one_empty_agent, container, mem_type, metho
     assert descs.isEmpty()
 
 
+@pytest.mark.cpu_service
 @pytest.mark.parametrize("container", [[], ()])
 @pytest.mark.parametrize("method", list(_DESC_METHODS))
 def test_empty_descriptor_containers_without_mem_type(
@@ -398,6 +443,7 @@ def test_empty_descriptor_containers_without_mem_type(
     assert descs is None
 
 
+@pytest.mark.cpu_service
 @pytest.mark.parametrize("container", [[], ()])
 @pytest.mark.parametrize("method", list(_DESC_METHODS))
 def test_empty_descriptor_containers_invalid_mem_type(
@@ -408,6 +454,7 @@ def test_empty_descriptor_containers_invalid_mem_type(
         getattr(one_empty_agent, method)(container, "V-RAM")
 
 
+@pytest.mark.cpu_service
 @pytest.mark.parametrize("dtype", [np.uint64, np.int64])
 @pytest.mark.parametrize("method", ["get_reg_descs", "get_xfer_descs"])
 def test_empty_descriptor_numpy_arrays(one_empty_agent, dtype, method):
@@ -420,6 +467,7 @@ def test_empty_descriptor_numpy_arrays(one_empty_agent, dtype, method):
     assert descs.isEmpty()
 
 
+@pytest.mark.cpu_service
 @pytest.mark.parametrize("method", ["get_reg_descs", "get_xfer_descs"])
 def test_empty_descriptor_numpy_validation(one_empty_agent, method):
     """Emptiness does not bypass numpy array shape, dtype, and mem-type validation."""
@@ -438,6 +486,7 @@ def test_empty_descriptor_numpy_validation(one_empty_agent, method):
     assert descs is None
 
 
+@pytest.mark.cpu_service
 @pytest.mark.parametrize("method", list(_DESC_METHODS))
 def test_empty_descriptor_typed_list_passthrough(one_empty_agent, method):
     """An already-typed empty list is returned as the same object, mem_type or not."""
@@ -446,6 +495,7 @@ def test_empty_descriptor_typed_list_passthrough(one_empty_agent, method):
     assert getattr(one_empty_agent, method)(typed, "DRAM") is typed
 
 
+@pytest.mark.cpu_service
 def test_empty_descriptor_callers(one_empty_agent):
     """Higher-level APIs accept empty inputs like their typed-empty equivalents."""
     if "POSIX" not in one_empty_agent.plugin_list:
@@ -599,6 +649,7 @@ def test_prep_mem_view(backend_name, capfd):
             )
 
 
+@pytest.mark.cpu_service
 @pytest.mark.parametrize("shape", [(), (0,), (1,), (2, 4)])
 @pytest.mark.parametrize("as_list", [False, True])
 @pytest.mark.parametrize("method", ["get_reg_descs", "get_xfer_descs"])
@@ -614,6 +665,7 @@ def test_tensor_descriptors(one_empty_agent, shape, as_list, method):
     assert descs[0][:3] == expected
 
 
+@pytest.mark.cpu_service
 @pytest.mark.timeout(10)
 def test_scalar_tensor_transfer(two_agents):
     """The tensor API can register and transfer a scalar without reshaping it."""
@@ -658,6 +710,7 @@ def test_scalar_tensor_transfer(two_agents):
             target.deregister_memory(target_reg)
 
 
+@pytest.mark.cpu_service
 def test_noncontiguous_tensor(one_empty_agent):
     cont_tensor = torch.arange(8).reshape(2, 4)
     non_cont_tensor = torch.transpose(cont_tensor, 0, 1)
@@ -670,15 +723,41 @@ def test_noncontiguous_tensor(one_empty_agent):
     assert xfer_descs is None
 
 
-# monkeypatch limits scope of env change to this test
-# skipping because plugin manager is only created one time statically
-# (changing env here does nothing)
-@pytest.mark.skip
-def test_incorrect_plugin_env(monkeypatch):
-    monkeypatch.setenv("NIXL_PLUGIN_DIR", "some/incorrect/path")
+@pytest.mark.cpu_service
+@pytest.mark.timeout(30)
+def test_incorrect_plugin_env(tmp_path):
+    # nixlPluginManager is a process-wide Meyers singleton, so changing
+    # NIXL_PLUGIN_DIR must be tested in a fresh subprocess.
+    env = dict(os.environ)
+    env["NIXL_PLUGIN_DIR"] = str(tmp_path / "nonexistent_plugin_dir")
+    env.pop("NIXL_ETCD_ENDPOINTS", None)
+    env.pop("NIXL_TCPSTORE_ENDPOINT", None)
 
-    with pytest.raises(RuntimeError):
-        nixl_agent("bad env agent")
+    code = (
+        "import sys, uuid\n"
+        "from nixl._api import nixl_agent, nixl_agent_config\n"
+        "try:\n"
+        "    agent = nixl_agent(\n"
+        "        f'bad_env_agent_{uuid.uuid4().hex}',\n"
+        "        nixl_conf=nixl_agent_config(backends=[]),\n"
+        "    )\n"
+        "except RuntimeError as exc:\n"
+        "    assert 'No plugins available' in str(exc), repr(exc)\n"
+        "else:\n"
+        "    if agent.get_plugin_list():\n"
+        "        sys.exit(77)\n"
+        "    raise AssertionError('Expected RuntimeError when NIXL_PLUGIN_DIR is invalid')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if result.returncode == 77:
+        pytest.skip("Built with static plugins or NIXL_USE_PLUGIN_FILE")
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def _run_xfer_telemetry_check(agent1, agent2, expect_telemetry: bool = True) -> None:
@@ -735,66 +814,50 @@ def _run_xfer_telemetry_check(agent1, agent2, expect_telemetry: bool = True) -> 
         utils.free_passthru(addr2)
 
 
-def test_get_xfer_telemetry_without_sink(backend_name):
+@pytest.mark.cpu_service
+def test_get_xfer_telemetry_without_sink(monkeypatch, backend_name):
     # Telemetry enabled with no sink still collects in-process via the NOP
     # fallback, so get_xfer_telemetry() works. Clear any inherited sink vars so
     # the sinkless path is exercised.
-    prev_enable = os.environ.get("NIXL_TELEMETRY_ENABLE")
-    os.environ["NIXL_TELEMETRY_ENABLE"] = "y"
-    prev_dir = os.environ.pop("NIXL_TELEMETRY_DIR", None)
-    prev_exporter = os.environ.pop("NIXL_TELEMETRY_EXPORTER", None)
-    try:
-        agent1 = nixl_agent(
-            str(uuid.uuid4()), nixl_conf=nixl_agent_config(backends=[backend_name])
-        )
-        agent2 = nixl_agent(
-            str(uuid.uuid4()), nixl_conf=nixl_agent_config(backends=[backend_name])
-        )
-        _run_xfer_telemetry_check(agent1, agent2, expect_telemetry=True)
-    finally:
-        os.environ.pop("NIXL_TELEMETRY_ENABLE", None)
-        if prev_enable is not None:
-            os.environ["NIXL_TELEMETRY_ENABLE"] = prev_enable
-        if prev_dir is not None:
-            os.environ["NIXL_TELEMETRY_DIR"] = prev_dir
-        if prev_exporter is not None:
-            os.environ["NIXL_TELEMETRY_EXPORTER"] = prev_exporter
+    monkeypatch.setenv("NIXL_TELEMETRY_ENABLE", "y")
+    monkeypatch.delenv("NIXL_TELEMETRY_DIR", raising=False)
+    monkeypatch.delenv("NIXL_TELEMETRY_EXPORTER", raising=False)
+    agent1 = nixl_agent(
+        str(uuid.uuid4()), nixl_conf=nixl_agent_config(backends=[backend_name])
+    )
+    agent2 = nixl_agent(
+        str(uuid.uuid4()), nixl_conf=nixl_agent_config(backends=[backend_name])
+    )
+    _run_xfer_telemetry_check(agent1, agent2, expect_telemetry=True)
 
 
-def test_get_xfer_telemetry_with_buffer(backend_name):
-    os.environ["NIXL_TELEMETRY_ENABLE"] = "y"
-    with tempfile.TemporaryDirectory() as telemetry_dir:
-        os.environ["NIXL_TELEMETRY_DIR"] = telemetry_dir
-        try:
-            agent1 = nixl_agent(
-                str(uuid.uuid4()), nixl_conf=nixl_agent_config(backends=[backend_name])
-            )
-            agent2 = nixl_agent(
-                str(uuid.uuid4()), nixl_conf=nixl_agent_config(backends=[backend_name])
-            )
-            _run_xfer_telemetry_check(agent1, agent2)
-        finally:
-            os.environ.pop("NIXL_TELEMETRY_ENABLE")
-            os.environ.pop("NIXL_TELEMETRY_DIR")
+@pytest.mark.cpu_service
+def test_get_xfer_telemetry_with_buffer(monkeypatch, tmp_path, backend_name):
+    monkeypatch.setenv("NIXL_TELEMETRY_ENABLE", "y")
+    monkeypatch.setenv("NIXL_TELEMETRY_DIR", str(tmp_path))
+    agent1 = nixl_agent(
+        str(uuid.uuid4()), nixl_conf=nixl_agent_config(backends=[backend_name])
+    )
+    agent2 = nixl_agent(
+        str(uuid.uuid4()), nixl_conf=nixl_agent_config(backends=[backend_name])
+    )
+    _run_xfer_telemetry_check(agent1, agent2)
 
 
-def test_get_xfer_telemetry_cfg(backend_name):
-    os.environ["NIXL_TELEMETRY_ENABLE"] = "no"
-    os.environ["NIXL_TELEMETRY_DIR"] = "/tmp/dummy"  # to be ignored
-    try:
-        agent1 = nixl_agent(
-            str(uuid.uuid4()),
-            nixl_conf=nixl_agent_config(
-                capture_telemetry=True, backends=[backend_name]
-            ),
-        )
-        agent2 = nixl_agent(
-            str(uuid.uuid4()), nixl_conf=nixl_agent_config(backends=[backend_name])
-        )
-        _run_xfer_telemetry_check(agent1, agent2, expect_telemetry=False)
-    finally:
-        os.environ.pop("NIXL_TELEMETRY_ENABLE")
-        os.environ.pop("NIXL_TELEMETRY_DIR")
+@pytest.mark.cpu_service
+def test_get_xfer_telemetry_cfg(monkeypatch, tmp_path, backend_name):
+    monkeypatch.setenv("NIXL_TELEMETRY_ENABLE", "no")
+    monkeypatch.setenv("NIXL_TELEMETRY_DIR", str(tmp_path / "ignored"))
+    agent1 = nixl_agent(
+        str(uuid.uuid4()),
+        nixl_conf=nixl_agent_config(
+            capture_telemetry=True, backends=[backend_name]
+        ),
+    )
+    agent2 = nixl_agent(
+        str(uuid.uuid4()), nixl_conf=nixl_agent_config(backends=[backend_name])
+    )
+    _run_xfer_telemetry_check(agent1, agent2, expect_telemetry=False)
 
 
 _TRACEPARENT = re.compile(
@@ -864,6 +927,7 @@ def _trace_info(agent, handle):
     return info.requestId, info.execution, info.traceparent
 
 
+@pytest.mark.cpu_service
 def test_xfer_trace_info_without_tracing(monkeypatch, backend_name):
     monkeypatch.setenv("NIXL_TRACE_BACKENDS", "")
     with _xfer_handle(backend_name) as (agent, handle):
@@ -872,6 +936,7 @@ def test_xfer_trace_info_without_tracing(monkeypatch, backend_name):
         assert agent.get_xfer_trace_info(handle) is None
 
 
+@pytest.mark.cpu_service
 @requires_nvtx_plugin
 def test_xfer_trace_info_counts_posts(monkeypatch, backend_name):
     monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
@@ -885,6 +950,7 @@ def test_xfer_trace_info_counts_posts(monkeypatch, backend_name):
             assert _trace_info(agent, handle)[:2] == (request_id, expected)
 
 
+@pytest.mark.cpu_service
 @requires_nvtx_plugin
 def test_xfer_trace_info_unsampled_request_has_none(monkeypatch, backend_name):
     monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
@@ -896,6 +962,7 @@ def test_xfer_trace_info_unsampled_request_has_none(monkeypatch, backend_name):
         assert agent.get_xfer_trace_info(handle) is None
 
 
+@pytest.mark.cpu_service
 @requires_nvtx_plugin
 def test_xfer_trace_info_prepped_handle(monkeypatch, backend_name):
     monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
@@ -907,6 +974,7 @@ def test_xfer_trace_info_prepped_handle(monkeypatch, backend_name):
         assert _trace_info(agent, handle)[:2] == (request_id, 1)
 
 
+@pytest.mark.cpu_service
 @requires_nvtx_plugin
 def test_xfer_trace_info_sampled_posts_differ(monkeypatch, backend_name):
     monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
@@ -923,6 +991,7 @@ def test_xfer_trace_info_sampled_posts_differ(monkeypatch, backend_name):
         assert first["span_id"] != second["span_id"]
 
 
+@pytest.mark.cpu_service
 @requires_nvtx_plugin
 def test_xfer_trace_info_after_release(monkeypatch, backend_name):
     monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
@@ -933,6 +1002,7 @@ def test_xfer_trace_info_after_release(monkeypatch, backend_name):
         assert agent.get_xfer_trace_info(handle) is None
 
 
+@pytest.mark.cpu_service
 @requires_nvtx_plugin
 def test_xfer_trace_info_is_a_read_only_snapshot(monkeypatch, backend_name):
     monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
@@ -950,17 +1020,20 @@ def test_xfer_trace_info_is_a_read_only_snapshot(monkeypatch, backend_name):
             setattr(info, field, getattr(info, field))
 
 
+@pytest.mark.cpu_service
 def test_xfer_trace_info_binding_rejects_a_null_handle(one_empty_agent):
     with pytest.raises(bindings.nixlInvalidParamError):
         one_empty_agent.agent.getXferTraceInfo(0)
 
 
+@pytest.mark.cpu_service
 def test_xfer_trace_info_released_handle_skips_the_binding(one_empty_agent):
     handle = nixl_xfer_handle(one_empty_agent, 0)
     handle._released = True
     assert one_empty_agent.get_xfer_trace_info(handle) is None
 
 
+@pytest.mark.cpu_service
 def test_leaked_xfer_handle_is_queued_on_the_agent(one_empty_agent, monkeypatch):
     """A release that fails in the finalizer defers to the nixl_agent's leak list.
 
@@ -989,6 +1062,7 @@ def test_leaked_xfer_handle_is_queued_on_the_agent(one_empty_agent, monkeypatch)
         one_empty_agent._leaked_xfer_handles.clear()
 
 
+@pytest.mark.cpu_service
 def test_cancel_xfer_handle_returns_nothing(backend_name):
     with _xfer_handle(backend_name) as (agent, handle):
         state = agent.transfer(handle)

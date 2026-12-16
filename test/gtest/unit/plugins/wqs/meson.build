@@ -7,4 +7,4 @@ wqs_unit_test = executable(
     dependencies: [wqs_backend_interface, nixl_dep, gtest_dep],
 )
 
-test('wqs_unit', wqs_unit_test, env: sanitizer_env, suite: ['wqs', 'sanitizer'])
+test('wqs_unit', wqs_unit_test, env: sanitizer_env, suite: ['wqs', 'sanitizer', 'cpu-fast'])

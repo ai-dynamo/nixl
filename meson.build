@@ -236,7 +236,10 @@ cuda_inc_path = get_option('cudapath_inc')
 cuda_lib_path = get_option('cudapath_lib')
 cuda_stub_path = get_option('cudapath_stub')
 
-if cuda_lib_path == ''
+if get_option('disable_cuda')
+    cuda_dep = dependency('', required: false)
+    message('CUDA disabled via -Ddisable_cuda=true')
+elif cuda_lib_path == ''
     cuda_dep = dependency('cuda', required : false, modules : [ 'cudart', 'cuda' ])
     if not cuda_dep.found()
         # Meson is not detecting CUDA reliably on ARM, fallback to default
@@ -349,7 +352,9 @@ if cuda_dep.found()
         error('Unsupported CUDA version: ' + cuda_version_major + ' (NIXL requires CUDA 13)')
     endif
 else
-    warning('CUDA not found. UCX backend will be built without CUDA support, and some plugins will be disabled.')
+    if not get_option('disable_cuda')
+        warning('CUDA not found. UCX backend will be built without CUDA support, and some plugins will be disabled.')
+    endif
     doca_gpunetio_dep = disabler()
     cuda_wheel_dir = 'nixl_cu13'
 endif
@@ -530,32 +535,34 @@ if not libb2_dep.found()
 endif
 
 # UCX GPU device API detection
-nvcc_prog = find_program('nvcc', required: false)
 ucx_gpu_device_api_available = false
-if ucx_dep.found() and cuda_dep.found() and nvcc_prog.found()
-    cuda = meson.get_compiler('cuda')
-    # TODO: Expose doca_gpunetio_dep through UCX
-    have_gpu_side = cuda.compiles('''
+if ucx_dep.found() and cuda_dep.found()
+    nvcc_prog = find_program('nvcc', required: false)
+    if nvcc_prog.found()
+        cuda = meson.get_compiler('cuda')
+        # TODO: Expose doca_gpunetio_dep through UCX
+        have_gpu_side = cuda.compiles('''
             #include <ucp/api/device/ucp_device_impl.h>
             int main() { return 0; }
         ''', dependencies : [ucx_dep, doca_gpunetio_dep], args: nvcc_flags)
 
-    have_host_side = cpp.has_function('ucp_device_remote_mem_list_create',
-        prefix: '#include <ucp/api/device/ucp_host.h>',
-        dependencies: ucx_dep)
+        have_host_side = cpp.has_function('ucp_device_remote_mem_list_create',
+            prefix: '#include <ucp/api/device/ucp_host.h>',
+            dependencies: ucx_dep)
 
-    if have_gpu_side and have_host_side
-        ucx_gpu_device_api_available = true
-        add_project_arguments('-DHAVE_UCX_GPU_DEVICE_API', language: ['cpp', 'cuda'])
+        if have_gpu_side and have_host_side
+            ucx_gpu_device_api_available = true
+            add_project_arguments('-DHAVE_UCX_GPU_DEVICE_API', language: ['cpp', 'cuda'])
+        endif
+
+        summary({
+        'UCX GPU Device API'    : ucx_gpu_device_api_available,
+        'GPU-side compile'      : have_gpu_side,
+        'Host-side compile'     : have_host_side,
+        'nvcc available'        : nvcc_prog.found(),
+        'DOCA GPUNETIO found'   : doca_gpunetio_dep.found(),
+      }, section: 'UCX GPU Device API', bool_yn: true)
     endif
-
-    summary({
-    'UCX GPU Device API'    : ucx_gpu_device_api_available,
-    'GPU-side compile'      : have_gpu_side,
-    'Host-side compile'     : have_host_side,
-    'nvcc available'        : nvcc_prog.found(),
-    'DOCA GPUNETIO found'   : doca_gpunetio_dep.found(),
-  }, section: 'UCX GPU Device API', bool_yn: true)
 endif
 
 # UCX SGL (scatter-gather list) API detection

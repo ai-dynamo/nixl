@@ -176,9 +176,19 @@ test_exe = executable('gtest',
     install : true
 )
 
-gtest_depends = []
+gtest_depends = [
+    mock_backend_plugin,
+    mock_stale_plugin,
+    mock_stale_telemetry_plugin,
+    mock_bind_failed_telemetry_plugin,
+]
 if nixl_trace_enabled
-    gtest_depends += [trace_recorder_plugin, trace_core_test_plugin]
+    gtest_depends += [
+        trace_recorder_plugin,
+        trace_core_test_plugin,
+        mock_stale_trace_plugin,
+        mock_stale_trace_core_plugin,
+    ]
 endif
 if nixl_trace_enabled and ucx_dep.found() and is_variable('ucx_backend_interface')
     ucx_trace_receiver = executable('ucx_trace_receiver',
@@ -201,8 +211,68 @@ gtest_args = [plugin_dirs_arg]
 if get_option('sanitizer') != 'none'
     gtest_args += '--gtest_filter=-MetadataExchangeTestFixture.*'
 endif
-test('gtest', test_exe, args: gtest_args, env: sanitizer_env, suite: 'sanitizer',
+test('gtest', test_exe, args: gtest_args, env: sanitizer_env,
+     is_parallel: false,
+     suite: ['sanitizer', 'cpu-service'],
      depends: gtest_depends)
+
+# Pure-CPU domain-grouped subset of gtest (excludes UCX, Mooncake, etcd, TCPStore, and GPU tests).
+# Each group runs via TAP so `meson test --suite cpu-fast` reports per-domain subtest counts.
+gtest_cpu_fast_groups = [
+    ['core_plugins_and_transfer', ':'.join([
+        'LoadedPluginTestFixture.*',
+        'InvalidatedTransferMock.*',
+        '*LoadSinglePluginTestFixture.*',
+        '*LoadMultiplePluginsTestFixture.*',
+    ])],
+    ['core_serdes_and_infra', ':'.join([
+        'ByteBuffer.*',
+        'MetadataWorker.*',
+        'QueryMemTest.*',
+        'SerDesTest.*',
+        'nixlDurationTest.*',
+        'blockingQueueTest.*',
+        'SerDesProbe.*',
+    ])],
+    ['core_logging_and_config', ':'.join([
+        'nixlLogFileHelper.*',
+        'nixlLogFileTest.*',
+        'Config.*',
+    ]) + '-Config.UcxVramMemtypeHint*'],
+    ['core_telemetry', ':'.join([
+        'telemetryTest.*',
+        'telemetryMetricContract.*',
+        'telemetryXferTest.*',
+        'histogramBucketsTest.*',
+        'telemetryStressTest.*',
+        'MpStoreTest.*',
+    ])],
+]
+if nixl_trace_enabled
+    gtest_cpu_fast_groups += [
+        ['core_tracing_wire', 'traceRecorder.*:UcxTraceContextWire.*'],
+    ]
+endif
+if is_variable('nixl_telemetry_mp_collector_dep') or is_variable('nixl_telemetry_mp_exporter_dep')
+    gtest_cpu_fast_groups += [
+        ['core_telemetry_mp', ':'.join([
+            'MpCollectorTest.*',
+            'MpCollectorFileTest.*',
+            'MpExporterTest.*',
+            'MpE2ETest.*',
+        ])],
+    ]
+endif
+
+foreach grp : gtest_cpu_fast_groups
+    test(grp[0], test_exe,
+         args: [plugin_dirs_arg, '--tap', '--gtest_filter=' + grp[1]],
+         protocol: 'tap',
+         env: sanitizer_env,
+         is_parallel: not (grp[0] == 'core_telemetry' or grp[0] == 'core_telemetry_mp'),
+         suite: ['cpu-fast', 'core'],
+         depends: gtest_depends)
+endforeach
 
 # Telemetry hot-path microbenchmark (NVBug 5876558). The cases are DISABLED_ so
 # they never run in the normal 'gtest' suite; this dedicated entry opts them in.
@@ -233,18 +303,21 @@ if nixl_trace_nvtx_enabled
     endif
 endif
 
-if get_option('b_sanitize').split(',').contains('thread')
-    test_env = environment()
-    test_env.set('TSAN_OPTIONS', 'halt_on_error=1')
-    test_env.set('NIXL_PLUGIN_DIR', mocks_dep.get_variable('path'))
+mt_test_exe = executable('mt_test',
+    sources : ['main.cpp', 'common.cpp', 'mocks/gmock_engine.cpp', 'multi_threading.cpp'],
+    include_directories: [nixl_inc_dirs, utils_inc_dirs],
+    cpp_args : cpp_flags,
+    dependencies : [nixl_dep, nixl_common_dep, nixl_infra, gpu_dependencies, gtest_dep, gmock_dep],
+    link_with: [nixl_build_lib],
+)
 
-    mt_test_exe = executable('mt_test',
-        sources : ['main.cpp', 'mocks/gmock_engine.cpp', 'multi_threading.cpp'],
-        include_directories: [nixl_inc_dirs, utils_inc_dirs],
-        cpp_args : cpp_flags,
-        dependencies : [nixl_dep, nixl_infra, gpu_dependencies, gtest_dep, gmock_dep],
-        link_with: [nixl_build_lib],
-    )
-
-    test('mt_test', mt_test_exe, is_parallel: false, env: test_env)
+mt_test_suites = ['cpu-fast', 'core']
+if sanitizer_opts.contains('thread')
+    mt_test_suites += ['sanitizer']
 endif
+test('mt_test', mt_test_exe,
+     args: [plugin_dirs_arg, '--tap'],
+     protocol: 'tap',
+     env: sanitizer_env,
+     suite: mt_test_suites,
+     depends: [mock_backend_plugin])

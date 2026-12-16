@@ -117,25 +117,98 @@ if [ -z "$NPROC" ]; then
     export NPROC=$nproc
 fi
 
+# Stop a background process if running and wait for it to exit.
+stop_process() {
+    local pid=${1:-}
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+        kill "${pid}" 2>/dev/null || true
+        wait "${pid}" 2>/dev/null || true
+    fi
+}
+
+# Poll a telemetry reader log until at least one event is printed or timeout_sec elapses.
+# Usage: wait_for_telemetry_event <reader_pid> <log_file> [timeout_sec]
+wait_for_telemetry_event() {
+    local reader_pid=$1
+    local log_file=$2
+    local timeout_sec=${3:-15}
+    local deadline=$((SECONDS + timeout_sec))
+
+    while ! grep -q "=== NIXL Telemetry Event ===" "${log_file}" 2>/dev/null; do
+        if ! kill -0 "${reader_pid}" 2>/dev/null; then
+            echo "ERROR: telemetry reader (pid=${reader_pid}) exited before reading events" >&2
+            cat "${log_file}" >&2 || true
+            return 1
+        fi
+        if [ "${SECONDS}" -ge "${deadline}" ]; then
+            echo "ERROR: Timed out waiting for telemetry events after ${timeout_sec}s" >&2
+            cat "${log_file}" >&2 || true
+            return 1
+        fi
+        sleep 0.1
+    done
+}
+
+# Poll a TCP endpoint until it accepts connections or timeout_sec elapses.
+# Usage: wait_for_tcp_port <host> <port> [timeout_sec]
+wait_for_tcp_port() {
+    local host=${1:-}
+    local port=${2:-}
+    local timeout_sec=${3:-30}
+    if [ -z "${host}" ] || [ -z "${port}" ]; then
+        echo "Usage: wait_for_tcp_port <host> <port> [timeout_sec]" >&2
+        return 1
+    fi
+    case "${timeout_sec}" in
+        ''|*[!0-9]*)
+            echo "ERROR: timeout_sec must be a non-negative integer, got '${timeout_sec}'" >&2
+            return 1
+            ;;
+    esac
+    timeout_sec=$((10#${timeout_sec}))
+
+    local poll_interval="0.1"
+    local max_attempts=$((timeout_sec * 10))
+    local start_sec=${SECONDS:-0}
+    local attempt=0
+
+    while true; do
+        if timeout 1 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "${host}" "${port}" >/dev/null 2>&1; then
+            return 0
+        fi
+
+        if [ "${attempt}" -ge "${max_attempts}" ] || [ $(( ${SECONDS:-0} - start_sec )) -gt "${timeout_sec}" ]; then
+            echo "ERROR: Timed out waiting for ${host}:${port} after ${timeout_sec}s" >&2
+            return 1
+        fi
+        attempt=$((attempt + 1))
+        sleep "${poll_interval}"
+    done
+}
+
 wait_for_etcd() {
     local timeout=30
+    local retries=$((timeout * 5))
+    local start_sec=${SECONDS:-0}
     echo "Waiting for etcd to be ready (timeout: ${timeout}s)..."
-    while ! curl -s "${NIXL_ETCD_ENDPOINTS}/health" | grep -q 'true'; do
-        timeout=$((timeout - 1))
-        if [ $timeout -eq 0 ]; then
+    while ! curl -s --max-time 1 "${NIXL_ETCD_ENDPOINTS}/health" | grep -q 'true'; do
+        retries=$((retries - 1))
+        if [ "${retries}" -eq 0 ] || [ $(( ${SECONDS:-0} - start_sec )) -gt "${timeout}" ]; then
             echo "Etcd failed to start"
             exit 1
         fi
-        sleep 1
+        sleep 0.2
     done
     echo "Etcd is ready"
 }
 
 wait_for_redis_server() {
     local port=$1
-    local retries=30
+    local timeout=30
+    local retries=$((timeout * 5))
+    local start_sec=${SECONDS:-0}
     command -v redis-cli >/dev/null 2>&1 || { echo "ERROR: redis-cli not found — install redis-tools" >&2; exit 1; }
-    echo "Waiting for Redis to be ready on port ${port} (timeout: ${retries}s)..."
+    echo "Waiting for Redis to be ready on port ${port} (timeout: ${timeout}s)..."
     while ! timeout 1 redis-cli -p "${port}" ping 2>&1 | grep -q 'PONG'; do
         if ! kill -0 "${REDIS_PID:-}" 2>/dev/null; then
             echo "Redis process (pid=${REDIS_PID}) exited before becoming ready" >&2
@@ -143,7 +216,7 @@ wait_for_redis_server() {
             exit 1
         fi
         retries=$((retries - 1))
-        if [ $retries -eq 0 ]; then
+        if [ "${retries}" -eq 0 ] || [ $(( ${SECONDS:-0} - start_sec )) -gt "${timeout}" ]; then
             echo "Redis failed to start on port ${port}" >&2
             ss -tulnp 2>/dev/null | grep ":${port}" || echo "(no socket found on port ${port})" >&2
             kill -0 "${REDIS_PID:-}" 2>/dev/null && echo "redis-server pid=${REDIS_PID} is alive" >&2 || echo "redis-server pid=${REDIS_PID} is dead" >&2
@@ -151,7 +224,7 @@ wait_for_redis_server() {
             kill -9 "${REDIS_PID:-}" 2>/dev/null || true
             exit 1
         fi
-        sleep 1
+        sleep 0.2
     done
     echo "Redis is ready"
 }

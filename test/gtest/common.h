@@ -210,6 +210,9 @@ fillPayload(void *addr, size_t size, uint32_t index, uint32_t seed);
 [[nodiscard]] bool
 checkPayload(const void *addr, size_t size, uint32_t index, uint32_t seed);
 
+void
+maybeEnableTapOutput(int &argc, char **argv);
+
 } // namespace gtest
 
 #define NIXL_INSTANTIATE_TEST(_test_name,               \

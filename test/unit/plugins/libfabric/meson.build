@@ -63,5 +63,7 @@ if get_option('buildtype') != 'release'
                 '-Wl,--wrap=fi_fabric' ],
             install: true)
 
-    test('libfabric_cq_error_test', libfabric_cq_error_test, timeout: 120)
+    test('libfabric_cq_error_test', libfabric_cq_error_test,
+         timeout: 120,
+         suite: ['cpu-fast', 'libfabric'])
 endif

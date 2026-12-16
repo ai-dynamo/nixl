@@ -12,6 +12,8 @@ from textwrap import dedent
 
 import pytest
 
+pytestmark = pytest.mark.cpu_fast
+
 ROOT = Path(__file__).resolve().parents[2]
 
 

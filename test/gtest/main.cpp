@@ -99,6 +99,7 @@ RunAllTests() {
 
 int RunTests(int argc, char **argv) {
     testing::InitGoogleTest(&argc, argv);
+    maybeEnableTapOutput(argc, argv);
     ParseArguments(argc, argv);
     const int result = RunAllTests();
 

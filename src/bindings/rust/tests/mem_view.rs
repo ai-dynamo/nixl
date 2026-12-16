@@ -17,7 +17,7 @@
 // Tests for the memory view API. Memory views are consumed device-side, so
 // these allocate VRAM, mirroring test/gtest/device_api/single_write_test.cu.
 // Compiled only where build.rs found a CUDA toolkit.
-#![cfg(has_cuda)]
+#![cfg(all(has_cuda, not(feature = "stub-api")))]
 
 use nixl_sys::*;
 use std::time::{Duration, Instant};
@@ -137,7 +137,9 @@ fn test_prep_mem_view_local() {
     }
     select_gpu();
 
-    let (agent, opt_args) = create_agent_with_backend("mem_view_local").expect("Failed to create agent");
+    let (agent, opt_args) =
+        create_agent_with_backend(&unique_agent_name("mem_view_local"))
+            .expect("Failed to create agent");
     let (storage, _handle) = vram_buffer(&agent, &opt_args).expect("Failed to allocate VRAM");
 
     // SAFETY: storage outlives the view
@@ -154,7 +156,9 @@ fn test_prep_mem_view_local_with_custom_param() {
     }
     select_gpu();
 
-    let (agent, mut opt_args) = create_agent_with_backend("mem_view_custom_param").expect("Failed to create agent");
+    let (agent, mut opt_args) =
+        create_agent_with_backend(&unique_agent_name("mem_view_custom_param"))
+            .expect("Failed to create agent");
     let (storage, _handle) = vram_buffer(&agent, &opt_args).expect("Failed to allocate VRAM");
 
     opt_args
@@ -205,21 +209,25 @@ fn test_prep_mem_view_remote() {
     }
     select_gpu();
 
-    let (agent1, opt_args1) = create_agent_with_backend("mem_view_initiator").expect("Failed to create agent");
-    let (agent2, opt_args2) = create_agent_with_backend("mem_view_target").expect("Failed to create agent");
+    let initiator_name = unique_agent_name("mem_view_initiator");
+    let target_name = unique_agent_name("mem_view_target");
+    let (agent1, opt_args1) =
+        create_agent_with_backend(&initiator_name).expect("Failed to create agent");
+    let (agent2, opt_args2) =
+        create_agent_with_backend(&target_name).expect("Failed to create agent");
 
     let (local, _local_handle) = vram_buffer(&agent1, &opt_args1).expect("Failed to allocate VRAM");
     let (remote, _remote_handle) = vram_buffer(&agent2, &opt_args2).expect("Failed to allocate VRAM");
 
     exchange_metadata(&agent1, &agent2).expect("Failed to exchange metadata");
-    complete_wireup(&agent1, &agent2, "mem_view_target");
+    complete_wireup(&agent1, &agent2, &target_name);
 
     // SAFETY: local and remote outlive the views
     let _local_view =
         unsafe { agent1.prep_mem_view_local(&vram_dlist(&local), Some(&opt_args1)) }
             .expect("prep_mem_view_local failed");
 
-    let remote_desc = vram_remote_desc(&remote, Some("mem_view_target"));
+    let remote_desc = vram_remote_desc(&remote, Some(&target_name));
     let view = unsafe {
         agent1.prep_mem_view_remote(&vram_remote_dlist(&remote_desc), Some(&opt_args1))
     }
@@ -235,7 +243,9 @@ fn test_prep_mem_view_remote_unknown_agent() {
     }
     select_gpu();
 
-    let (agent, opt_args) = create_agent_with_backend("mem_view_unknown").expect("Failed to create agent");
+    let (agent, opt_args) =
+        create_agent_with_backend(&unique_agent_name("mem_view_unknown"))
+            .expect("Failed to create agent");
     let (storage, _handle) = vram_buffer(&agent, &opt_args).expect("Failed to allocate VRAM");
 
     // SAFETY: storage outlives the call
@@ -259,7 +269,9 @@ fn test_prep_mem_view_remote_null_agent_only() {
     }
     select_gpu();
 
-    let (agent, opt_args) = create_agent_with_backend("mem_view_null_agent").expect("Failed to create agent");
+    let (agent, opt_args) =
+        create_agent_with_backend(&unique_agent_name("mem_view_null_agent"))
+            .expect("Failed to create agent");
     let (storage, _handle) = vram_buffer(&agent, &opt_args).expect("Failed to allocate VRAM");
 
     // SAFETY: storage outlives the call

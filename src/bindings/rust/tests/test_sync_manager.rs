@@ -5,6 +5,10 @@ use nixl_sys::{BackendSyncable, SyncManager};
 use std::cell::Cell;
 use std::rc::Rc;
 
+// Include env_guard so its pure-Rust unit tests run when tests.rs is gated out under stub-api.
+#[cfg(feature = "stub-api")]
+mod env_guard;
+
 #[derive(Debug, PartialEq, Eq)]
 enum TestError {
     SyncFailed,
@@ -22,7 +26,7 @@ struct DummyData {
     should_fail: Cell<bool>,
 }
 
-impl DummyBackend {
+impl Default for DummyBackend {
     fn default() -> Self {
         Self {
             sync_calls: Rc::new(Cell::new(0)),
@@ -30,7 +34,7 @@ impl DummyBackend {
     }
 }
 
-impl DummyData {
+impl Default for DummyData {
     fn default() -> Self {
         Self {
             value: Cell::new(0),

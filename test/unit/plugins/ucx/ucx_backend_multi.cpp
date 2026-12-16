@@ -25,6 +25,7 @@
 std::atomic<bool> ready[2];
 std::atomic<bool> done[2];
 std::atomic<bool> disconnect[2];
+std::atomic<bool> teardown[2];
 
 std::string conn_info[2];
 
@@ -37,6 +38,7 @@ test_thread(const unsigned id, const bool progress_thread) {
     nixlBackendInitParams init_params;
     init_params.localAgent = my_name;
     init_params.enableProgTh = progress_thread;
+    init_params.syncMode = nixl_thread_sync_t::NIXL_THREAD_SYNC_STRICT;
     init_params.customParams = &custom_params;
     init_params.type = "UCX";
 
@@ -46,19 +48,20 @@ test_thread(const unsigned id, const bool progress_thread) {
     nixl_exit_on_failure(ucx && !ucx->getInitErr(), "Failed to initialize engine", my_name);
 
     if (!progress_thread) {
-        ucx->progress();
+        ucx->progressLoop();
     }
 
     ucx->getConnInfo(conn_info[id]);
 
     ready[id].store(true);
-    while (!ready[!id].load())
-        ;
+    while (!ready[!id].load()) {
+        std::this_thread::yield();
+    }
 
     const auto ret = ucx->loadRemoteConnInfo(other, conn_info[!id]);
     nixl_exit_on_failure((ret == NIXL_SUCCESS), "Failed to load remote conn info", my_name);
 
-    //one-sided connect
+    // one-sided connect
     if (!id) {
         const auto ret = ucx->connect(other);
         nixl_exit_on_failure((ret == NIXL_SUCCESS), "Failed to connect", my_name);
@@ -67,24 +70,41 @@ test_thread(const unsigned id, const bool progress_thread) {
     done[id].store(true);
     while (!done[!id].load()) {
         if (id && !progress_thread) {
-            ucx->progress();
+            ucx->progressLoop();
         }
+        std::this_thread::yield();
     }
 
     std::cout << "Thread passed with id " << id << "\n";
 
-    //test one-sided disconnect
+    // Test one-sided disconnect while the peer engine is still alive.
     if (!id) {
         ucx->disconnect(other);
     }
+    ucx->progressLoop();
 
     disconnect[id].store(true);
-    //wait for other
-    while (!disconnect[!id].load())
-        ;
+    // Wait for the peer before tearing down the remaining endpoint and worker.
+    while (!disconnect[!id].load()) {
+        if (!progress_thread) {
+            ucx->progressLoop();
+        }
+        std::this_thread::yield();
+    }
 
-    if (!progress_thread) {
-        ucx->progress();
+    // Disconnect the peer's endpoint and drain both workers while both engines
+    // are still alive so neither worker closes its listener under an active EP.
+    if (id) {
+        ucx->disconnect(other);
+    }
+    ucx->progressLoop();
+
+    teardown[id].store(true);
+    while (!teardown[!id].load()) {
+        if (!progress_thread) {
+            ucx->progressLoop();
+        }
+        std::this_thread::yield();
     }
 
     std::cout << "Thread disconnected with id " << id << "\n";
@@ -100,6 +120,8 @@ test_perform(const unsigned first, const bool progress_thread) {
     done[1].store(false);
     disconnect[0].store(false);
     disconnect[1].store(false);
+    teardown[0].store(false);
+    teardown[1].store(false);
 
     std::cout << "Multithread test start\n";
     std::cout << "Progress thread " << progress_thread << "\n";

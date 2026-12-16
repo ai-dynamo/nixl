@@ -444,7 +444,7 @@ TEST_F(secDescListTest, AddDescDoesNotNormalizeDramSeg) {
     nixlSectionDesc desc(0, 0, 0);
     list.addDesc(desc);
 
-    EXPECT_EQ(list[0].len, 0);
+    EXPECT_EQ(list[0].len, size_t{0});
 }
 
 TEST_F(secDescListTest, AddDescsDoesNotNormalizeDramSeg) {
@@ -454,8 +454,8 @@ TEST_F(secDescListTest, AddDescsDoesNotNormalizeDramSeg) {
     batch.emplace_back(64, 0, 1);
     list.addDescs(std::move(batch));
 
-    EXPECT_EQ(list[0].len, 0);
-    EXPECT_EQ(list[1].len, 0);
+    EXPECT_EQ(list[0].len, size_t{0});
+    EXPECT_EQ(list[1].len, size_t{0});
 }
 
 TEST_F(secDescListTest, OverlapsHandlesUnboundedAndOverflowingRanges) {

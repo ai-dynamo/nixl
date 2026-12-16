@@ -29,6 +29,8 @@ import types
 
 import pytest
 
+pytestmark = pytest.mark.cpu_fast
+
 META_DIR = pathlib.Path(__file__).resolve().parents[2] / "src/bindings/python/nixl-meta"
 BACKEND_SUBMODULES = ("_bindings", "_utils", "logging", "_api")
 

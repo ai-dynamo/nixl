@@ -54,14 +54,19 @@ if get_option('buildtype') != 'release'
 
     ucx_worker_bin = executable('ucx_worker_test',
                'ucx_worker_test.cpp',
-               dependencies: ucx_test_dep,
+               dependencies: ucx_test_dep + [nixl_test_utils_dep],
                include_directories: ucx_test_include_directories,
+               cpp_args : ucx_test_cpp_args,
                install: true)
+
+    test('ucx_worker_test', ucx_worker_bin,
+         timeout: 60,
+         suite: ['cpu-fast', 'ucx'])
 
     if cuda_dep.found() or rocm_dep.found()
         ucx_worker_gpu_bin = executable('ucx_worker_test_gpu',
                        'ucx_worker_test.cpp',
-                       dependencies: ucx_test_dep,
+                       dependencies: ucx_test_dep + [nixl_test_utils_dep],
                        include_directories: ucx_test_include_directories,
                        cpp_args : ['-DUSE_VRAM'] + ucx_test_cpp_args,
                        install: true)

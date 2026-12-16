@@ -16,6 +16,7 @@
  */
 
 #include "common.h"
+#include <cstdio>
 #include <iostream>
 #include <iomanip>
 #include <cassert>
@@ -267,6 +268,109 @@ bool
 checkPayload(const void *addr, size_t size, uint32_t index, uint32_t seed) {
     const auto bytes = payloadBytes(size, index, seed);
     return std::memcmp(addr, bytes.data(), bytes.size()) == 0;
+}
+
+namespace {
+
+class TapTestEventListener final : public testing::EmptyTestEventListener {
+public:
+    explicit TapTestEventListener(FILE *out) : out_(out) {}
+
+    ~TapTestEventListener() override {
+        if (out_ != nullptr) {
+            std::fflush(out_);
+            std::fclose(out_);
+        }
+    }
+
+    void
+    OnTestProgramStart(const testing::UnitTest &unit_test) override {
+        std::fprintf(out_, "TAP version 13\n1..%d\n", unit_test.test_to_run_count());
+        std::fflush(out_);
+    }
+
+    void
+    OnTestPartResult(const testing::TestPartResult &result) override {
+        if (!result.failed()) {
+            return;
+        }
+        const char *file = result.file_name() ? result.file_name() : "<unknown>";
+        std::fprintf(out_, "# %s:%d:\n", file, result.line_number());
+        std::string_view summary = result.summary() ? result.summary() : "";
+        while (!summary.empty()) {
+            const size_t nl = summary.find('\n');
+            const std::string_view line = summary.substr(0, nl);
+            std::fprintf(out_, "# %.*s\n", static_cast<int>(line.size()), line.data());
+            if (nl == std::string_view::npos) {
+                break;
+            }
+            summary.remove_prefix(nl + 1);
+        }
+        std::fflush(out_);
+    }
+
+    void
+    OnTestEnd(const testing::TestInfo &test_info) override {
+        ++index_;
+        const auto *res = test_info.result();
+        if (res->Failed()) {
+            std::fprintf(out_,
+                         "not ok %d - %s.%s\n",
+                         index_,
+                         test_info.test_suite_name(),
+                         test_info.name());
+        } else if (res->Skipped()) {
+            std::fprintf(out_,
+                         "ok %d - %s.%s # SKIP\n",
+                         index_,
+                         test_info.test_suite_name(),
+                         test_info.name());
+        } else {
+            std::fprintf(
+                out_, "ok %d - %s.%s\n", index_, test_info.test_suite_name(), test_info.name());
+        }
+        std::fflush(out_);
+    }
+
+private:
+    FILE *out_;
+    int index_ = 0;
+};
+
+} // namespace
+
+void
+maybeEnableTapOutput(int &argc, char **argv) {
+    bool enable_tap = false;
+    int write_idx = 1;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--tap") {
+            enable_tap = true;
+            continue;
+        }
+        argv[write_idx++] = argv[i];
+    }
+    argc = write_idx;
+    if (!enable_tap) {
+        return;
+    }
+
+    std::cout.flush();
+    std::fflush(stdout);
+    const int saved_stdout = dup(STDOUT_FILENO);
+    if (saved_stdout < 0) {
+        return;
+    }
+    FILE *tap_out = fdopen(saved_stdout, "w");
+    if (tap_out == nullptr) {
+        close(saved_stdout);
+        return;
+    }
+    dup2(STDERR_FILENO, STDOUT_FILENO);
+
+    auto &listeners = testing::UnitTest::GetInstance()->listeners();
+    delete listeners.Release(listeners.default_result_printer());
+    listeners.Append(new TapTestEventListener(tap_out));
 }
 
 } // namespace gtest

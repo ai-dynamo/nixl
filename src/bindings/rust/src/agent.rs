@@ -44,7 +44,7 @@ pub enum XferStatus {
 
 impl XferStatus {
     pub fn is_success(&self) -> bool {
-        return *self == XferStatus::Success;
+        *self == XferStatus::Success
     }
 }
 
@@ -82,7 +82,7 @@ impl Agent {
         let c_name = CString::new(name)?;
 
         // Prepare C ABI config
-        let mut c_cfg = nixl_capi_agent_config_t {
+        let c_cfg = nixl_capi_agent_config_t {
             enable_prog_thread: cfg.enable_prog_thread,
             enable_listen_thread: cfg.enable_listen_thread,
             listen_port: cfg.listen_port,
@@ -95,7 +95,7 @@ impl Agent {
 
         let mut agent = ptr::null_mut();
         let status = unsafe {
-            nixl_capi_create_configured_agent(c_name.as_ptr(), &mut c_cfg, &mut agent)
+            nixl_capi_create_configured_agent(c_name.as_ptr(), &c_cfg, &mut agent)
         };
 
         match status {
@@ -225,7 +225,7 @@ impl Agent {
                     .write()
                     .unwrap()
                     .backends
-                    .insert(name.clone(), backend_handle);
+                    .insert(name, backend_handle);
                 tracing::trace!(plugin.name = %plugin, "Successfully created NIXL backend");
                 Ok(Backend {
                     inner: backend_handle,
@@ -628,12 +628,12 @@ impl Agent {
                 operation as bindings::nixl_capi_xfer_op_t,
                 local_descs.handle(),
                 local_indices.as_ptr(),
-                local_indices.len() as usize,
+                local_indices.len(),
                 remote_descs.handle(),
                 remote_indices.as_ptr(),
-                remote_indices.len() as usize,
+                remote_indices.len(),
                 &mut req,
-                opt_args.map_or(std::ptr::null_mut(), |args| args.inner.as_ptr())
+                opt_args.map_or(std::ptr::null_mut(), |args| args.inner.as_ptr()),
             )
         };
 
@@ -895,11 +895,9 @@ impl Agent {
         let c_remote_name = CString::new(remote_agent)?;
         let inner_guard = self.inner.write().unwrap();
 
-        let opt_args = if backend.is_some() {
+        let opt_args = if let Some(b) = backend {
             let mut args = OptArgs::new()?;
-            if let Some(b) = backend {
-                args.add_backend(b)?;
-            }
+            args.add_backend(b)?;
             Some(args)
         } else {
             None
@@ -1004,7 +1002,7 @@ impl Agent {
     ) -> Result<(i64, i64, CostMethod), NixlError> {
         let mut duration_us: i64 = 0;
         let mut err_margin_us: i64 = 0;
-        let mut method: u32 = 0;
+        let mut method: bindings::nixl_capi_cost_t = 0;
 
         let status = unsafe {
             nixl_capi_estimate_xfer_cost(
@@ -1013,7 +1011,7 @@ impl Agent {
                 opt_args.map_or(ptr::null_mut(), |args| args.inner.as_ptr()),
                 &mut duration_us,
                 &mut err_margin_us,
-                &mut method as *mut u32 as *mut bindings::nixl_capi_cost_t,
+                &mut method,
             )
         };
 
@@ -1256,7 +1254,7 @@ impl AgentInner {
     }
 
     fn get_backend(&self, name: &str) -> Option<NonNull<bindings::nixl_capi_backend_s>> {
-        self.backends.get(name).cloned()
+        self.backends.get(name).copied()
     }
 
     fn invalidate_remote_md(&mut self, remote_agent: &str) -> Result<(), NixlError> {

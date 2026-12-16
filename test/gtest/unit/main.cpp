@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,12 +15,42 @@
  * limitations under the License.
  */
 #include <gtest/gtest.h>
+#include <sstream>
+#include <string>
+#include <string_view>
+
+#include "common.h"
+#include "plugin_manager.h"
 
 namespace gtest {
+
+namespace {
+
+    void
+    ParseArguments(int argc, char **argv) {
+        constexpr std::string_view kPluginDirsPrefix = "--tests_plugin_dirs=";
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view arg(argv[i]);
+            if (arg.rfind(kPluginDirsPrefix, 0) != 0) {
+                continue;
+            }
+            std::istringstream stream(std::string(arg.substr(kPluginDirsPrefix.size())));
+            std::string dir;
+            while (std::getline(stream, dir, ',')) {
+                if (!dir.empty()) {
+                    nixlPluginManager::getInstance().addPluginDirectory(dir);
+                }
+            }
+        }
+    }
+
+} // namespace
 
 int
 RunTests(int argc, char **argv) {
     testing::InitGoogleTest(&argc, argv);
+    maybeEnableTapOutput(argc, argv);
+    ParseArguments(argc, argv);
     return RUN_ALL_TESTS();
 }
 

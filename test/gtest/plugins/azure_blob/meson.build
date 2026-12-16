@@ -47,4 +47,4 @@ azure_blob_test_exe = executable('azure_blob_gtest',
     install : true
 )
 
-test('azure_blob_gtest', azure_blob_test_exe)
+test('azure_blob_gtest', azure_blob_test_exe, suite: ['cpu-service', 'azure_blob'])

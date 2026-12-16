@@ -1,0 +1,281 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: CPU Code Coverage
+
+on:
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  schedule:
+    # Nightly full CPU coverage report on main at 04:00 UTC.
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Group updates to one PR; give each scheduled/manual run its own group.
+  group: cpu-coverage-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  cpp-coverage:
+    name: C++ CPU Coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CC: "ccache gcc"
+      CXX: "ccache g++"
+      CCACHE_DIR: ${{ runner.temp }}/ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_MAXSIZE: 2G
+      CCACHE_COMPRESS: "1"
+      CCACHE_COMPILERCHECK: content
+      UCX_TLS: tcp,self
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            build-essential \
+            ccache \
+            cmake \
+            libaio-dev \
+            libevent-dev \
+            libgmock-dev \
+            libgtest-dev \
+            libhiredis-dev \
+            libucx-dev \
+            liburing-dev \
+            meson \
+            ninja-build \
+            pkg-config
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install gcovr and diff-cover
+        run: python -m pip install "gcovr>=8.9" diff-cover
+
+      - name: Cache ccache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-cpu-cov-${{ runner.os }}-ubuntu-24.04-${{ hashFiles('meson.build', 'meson_options.txt', 'subprojects/*.wrap', '**/meson.build') }}
+          restore-keys: |
+            ccache-cpu-cov-${{ runner.os }}-ubuntu-24.04-
+
+      - name: Configure and build with coverage
+        run: |
+          ccache --zero-stats
+          # Debug buildtype is required so meson.build enters subdir('test')
+          # and gcovr line attribution stays accurate without -O2 inlining.
+          meson setup build-cov \
+            --buildtype=debug \
+            -Ddisable_cuda=true \
+            -Db_coverage=true \
+            -Dbuild_tests=true \
+            -Dbuild_examples=false
+          ninja -C build-cov
+          ccache --show-stats
+
+      - name: Run C++ cpu-fast tests
+        run: |
+          meson test -C build-cov \
+            --suite cpu-fast \
+            --print-errorlogs \
+            --num-processes "$(nproc)"
+
+      - name: Generate C++ coverage reports
+        run: |
+          mkdir -p coverage-cpp
+          gcovr -r . build-cov \
+            --filter '^src/' \
+            --exclude '^src/api/device/gpu/' \
+            --exclude '.*_test\.cpp$' \
+            --xml coverage-cpp.xml --xml-pretty \
+            --html-details coverage-cpp/index.html \
+            --markdown-summary coverage-cpp-summary.md \
+            --markdown-title "C++ CPU Coverage Summary" \
+            --markdown-heading-level 2 \
+            --txt - --txt-metric line
+          cat coverage-cpp-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run diff-cover (C++, advisory)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          rc=0
+          diff-cover coverage-cpp.xml \
+            --compare-branch="origin/${BASE_REF}" \
+            --fail-under=80 \
+            --markdown-report diff-cover-cpp.md || rc=$?
+          {
+            echo ""
+            echo "## C++ Changed-Line Coverage (advisory, target >= 80%)"
+            echo ""
+            if [ "$rc" -ne 0 ] && [ "$rc" -ne 100 ]; then
+              echo "> **Warning:** \`diff-cover\` exited unexpectedly with status ${rc}; inspect the step log."
+            fi
+            if [ -s diff-cover-cpp.md ]; then
+              cat diff-cover-cpp.md
+            elif [ "$rc" -eq 0 ]; then
+              echo "_No C++ coverage changes detected in this PR._"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload C++ coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-cpp
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            coverage-cpp.xml
+            coverage-cpp/
+            diff-cover-cpp.md
+
+  python-coverage:
+    name: Python CPU Coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test and coverage tools
+        run: python -m pip install pytest pytest-xdist pytest-cov diff-cover
+
+      - name: Run Python cpu_fast tests with coverage
+        run: |
+          set -o pipefail
+          pytest -m cpu_fast -n auto --strict-markers \
+            --cov=src/api/python \
+            --cov-report=xml:coverage-py.xml \
+            --cov-report=term-missing \
+            test/python/test_logging.py \
+            test/python/test_nixl_api_cpu_mock.py \
+            test/python/test_cute_packaging.py \
+            test/python/test_nixl_meta_dispatch.py | tee coverage-py-term.txt
+          {
+            echo "## Python CPU Coverage Summary"
+            echo ""
+            echo '```text'
+            sed -n '/^Name[[:space:]]\+Stmts/,/^TOTAL[[:space:]]/p' coverage-py-term.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run diff-cover (Python, advisory)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          rc=0
+          diff-cover coverage-py.xml \
+            --compare-branch="origin/${BASE_REF}" \
+            --fail-under=80 \
+            --markdown-report diff-cover-py.md || rc=$?
+          {
+            echo ""
+            echo "## Python Changed-Line Coverage (advisory, target >= 80%)"
+            echo ""
+            if [ "$rc" -ne 0 ] && [ "$rc" -ne 100 ]; then
+              echo "> **Warning:** \`diff-cover\` exited unexpectedly with status ${rc}; inspect the step log."
+            fi
+            if [ -s diff-cover-py.md ]; then
+              cat diff-cover-py.md
+            elif [ "$rc" -eq 0 ]; then
+              echo "_No Python coverage changes detected in this PR._"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Python coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-python
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            coverage-py.xml
+            diff-cover-py.md
+
+  rust-bindings-coverage:
+    name: Rust Bindings CPU Coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: src/bindings/rust
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends clang libclang-dev
+
+      # Version comes from src/bindings/rust/rust-toolchain.toml.
+      - name: Install Rust toolchain and llvm-tools
+        run: |
+          rustup toolchain install
+          rustup component add llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: "src/bindings/rust -> target"
+
+      - name: Run Rust bindings coverage (stub-api)
+        run: |
+          set -o pipefail
+          cargo llvm-cov --features stub-api --lcov --output-path coverage-rust-bindings.lcov
+          cargo llvm-cov report --summary-only | tee coverage-rust-bindings-summary.txt
+          {
+            echo "## Rust Bindings CPU Coverage Summary (stub-api)"
+            echo ""
+            echo '```text'
+            cat coverage-rust-bindings-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Rust bindings coverage artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-rust-bindings
+          retention-days: 14
+          if-no-files-found: ignore
+          path: src/bindings/rust/coverage-rust-bindings.lcov

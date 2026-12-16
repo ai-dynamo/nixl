@@ -50,32 +50,48 @@ export NIXL_PLUGIN_DIR=${INSTALL_DIR}/lib/$ARCH-linux-gnu/plugins
 export NIXL_PREFIX=${INSTALL_DIR}
 export NIXL_NO_STUBS_FALLBACK=1
 
+ETCD_PID=""
+RUST_TMPDIR=""
+
+cleanup() {
+    stop_process "${ETCD_PID}"
+    if [ -n "${RUST_TMPDIR}" ]; then
+        rm -rf "${RUST_TMPDIR}"
+    fi
+}
+trap cleanup EXIT
+
 start_etcd_server "/nixl/rust_ci"
-trap 'kill -9 $ETCD_PID 2>/dev/null || true' EXIT
 
-cargo test --jobs "$NPROC" -- --test-threads=1
+# Run native Rust unit and integration tests in parallel
+cargo test --jobs "$NPROC"
 
-# test that stubs and real wrapper defined APIs / symbols match
-g++ -std=c++20 -c ./src/bindings/rust/wrapper.cpp -o wrapper.o -I ./src/api/cpp/
-g++ -std=c++20 -c ./src/bindings/rust/stubs.cpp -o stubs.o
+# Test that stubs and real wrapper defined APIs / symbols match
+RUST_TMPDIR=$(mktemp -d /tmp/nixl-rust-symbols-XXXXXX)
+g++ -std=c++20 -c ./src/bindings/rust/wrapper.cpp -o "${RUST_TMPDIR}/wrapper.o" -I ./src/api/cpp/
+g++ -std=c++20 -c ./src/bindings/rust/stubs.cpp -o "${RUST_TMPDIR}/stubs.o"
 
-nm -C --defined-only wrapper.o | awk '$2 ~ /^T$/ {print $3}' | sort > wrapper_symbols.txt
-nm -C --defined-only stubs.o | awk '$2 ~ /^T$/ {print $3}' | grep -v nixl_capi_stub_abort | sort > stubs_symbols.txt
-diff wrapper_symbols.txt stubs_symbols.txt
-diff_status=$?
-rm wrapper_symbols.txt stubs_symbols.txt
-
+nm -C --defined-only "${RUST_TMPDIR}/wrapper.o" | awk '$2 ~ /^T$/ {print $3}' | sort > "${RUST_TMPDIR}/wrapper_symbols.txt"
+nm -C --defined-only "${RUST_TMPDIR}/stubs.o" | awk '$2 ~ /^T$/ {print $3}' | grep -v nixl_capi_stub_abort | sort > "${RUST_TMPDIR}/stubs_symbols.txt"
+diff_status=0
+diff "${RUST_TMPDIR}/wrapper_symbols.txt" "${RUST_TMPDIR}/stubs_symbols.txt" || diff_status=$?
+rm -rf "${RUST_TMPDIR}"
+RUST_TMPDIR=""
 
 if [ "$diff_status" -ne 0 ]; then
-    echo "Stubs API and wrapper API differ"
+    echo "Stubs API and wrapper API differ" >&2
     exit 1
 else
     echo "Stubs API and wrapper API match"
 fi
 
-
-# test stubs build
-cargo build --jobs "$NPROC" --features stub-api
+# Run Tier-0 pure-CPU stub-api tests and clippy lints
+cargo test --jobs "$NPROC" --features stub-api
+if cargo clippy --version >/dev/null 2>&1; then
+    cargo clippy --jobs "$NPROC" --features stub-api --all-targets -- -D warnings
+else
+    echo "WARNING: cargo clippy not installed; skipping clippy check" >&2
+fi
 
 cargo package
 

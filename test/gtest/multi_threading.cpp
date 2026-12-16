@@ -108,6 +108,8 @@ TEST_F(MultiThreadingTestFixture, ConcurrentTransfersWithPerThreadAgent) {
 }
 
 TEST_F(MultiThreadingTestFixture, ConcurrentAddPlugingDirWithPerThreadAgent) {
+    const LogIgnoreGuard ignore_dup_dir(
+        "Plugin directory already registered: .*nixl_mt_test_plugin_dir");
     auto transfer_sequence = [&]() {
         nixlAgent agent = createAgent(local_agent_name);
         nixlBackendH *backend = verifyMockBackendCreation(agent);

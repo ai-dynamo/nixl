@@ -60,4 +60,4 @@ doca_memos_backend_test = executable(
 # Register the test with meson
 test('doca_memos_backend_unit_test', doca_memos_backend_test,
      timeout: 60,
-     suite: ['unit', 'plugins', 'doca_memos'])
+     suite: ['unit', 'plugins', 'doca_memos', 'cpu-fast'])

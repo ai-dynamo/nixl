@@ -54,3 +54,9 @@ setup = ["-Dinstall_headers=false"]
 [tool.meson-python.wheel]
 # The wheel already carries these files in its CUDA backend package.
 exclude = ["{libdir}/libnixl_device_sm_*.bc"]
+
+[tool.pytest.ini_options]
+markers = [
+  "cpu_fast: Pure CPU hermetic tests requiring no GPU, network hardware, or background services",
+  "cpu_service: CPU tests using loopback networking or local ephemeral services like etcd/TCPStore",
+]

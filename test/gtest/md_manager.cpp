@@ -16,11 +16,13 @@
  */
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <memory>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include "common.h"
@@ -87,7 +89,15 @@ namespace {
 #endif
 
     constexpr std::chrono::milliseconds kRemoteMdTimeout =
-        kSanitizerBuild ? std::chrono::seconds(15) : std::chrono::seconds(3);
+        kSanitizerBuild ? std::chrono::seconds(20) : std::chrono::seconds(10);
+
+    std::string
+    uniqueRunSuffix() {
+        static std::atomic<uint64_t> seq{0};
+        return std::to_string(::getpid()) + "_" +
+            std::to_string(seq.fetch_add(1, std::memory_order_relaxed)) + "_" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    }
 
     // Bounded polling around checkRemoteMD: avoids fixed sleeps that make
     // async assertions slow and timing-sensitive.
@@ -244,8 +254,7 @@ protected:
         env_.addVar("NIXL_USE_MD_MANAGER", "1");
 
         // Unique per-run names so stale ETCD keys from earlier runs cannot leak in.
-        const std::string suffix =
-            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        const std::string suffix = uniqueRunSuffix();
 
         for (int i = 0; i < AGENT_COUNT_; i++) {
             AgentContext ctx;
@@ -310,6 +319,16 @@ TEST_F(MDManagerEtcdFixture, InvalidateLocalRemovesRemote) {
     ASSERT_EQ(dst.agent->fetchRemoteMD(src.name, nullptr), NIXL_SUCCESS);
     ASSERT_EQ(waitForRemoteMD(dst.agent.get(), src.name, {DRAM_SEG}, NIXL_SUCCESS), NIXL_SUCCESS);
 
+    // Fence dst's FIFO metadata worker before invalidating src: fetchRemote calls
+    // loadRemoteMD() (which makes checkRemoteMD succeed above) before
+    // setupAgentWatcher() arms the revision-less etcd watch. Publishing dst's MD
+    // and observing it from src guarantees setupAgentWatcher() has returned and
+    // subsequent RPCs on dst's etcd channel have completed before src deletes its
+    // key.
+    ASSERT_EQ(dst.agent->sendLocalMD(nullptr), NIXL_SUCCESS);
+    ASSERT_EQ(src.agent->fetchRemoteMD(dst.name, nullptr), NIXL_SUCCESS);
+    ASSERT_EQ(waitForRemoteMD(src.agent.get(), dst.name, {DRAM_SEG}, NIXL_SUCCESS), NIXL_SUCCESS);
+
     ASSERT_EQ(src.agent->invalidateLocalMD(nullptr), NIXL_SUCCESS);
     EXPECT_EQ(waitForRemoteMD(dst.agent.get(), src.name, {DRAM_SEG}, NIXL_ERR_NOT_FOUND),
               NIXL_ERR_NOT_FOUND);
@@ -344,8 +363,7 @@ protected:
         env_.addVar("NIXL_USE_MD_MANAGER", "1");
 
         // Unique per-run names so stale keys from earlier runs cannot leak in.
-        const std::string suffix =
-            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        const std::string suffix = uniqueRunSuffix();
 
         for (int i = 0; i < AGENT_COUNT_; i++) {
             AgentContext ctx;

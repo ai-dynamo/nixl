@@ -18,6 +18,16 @@
 #![allow(dead_code)]
 
 use nixl_sys::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static AGENT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Returns a process- and test-unique agent name so parallel tests never
+/// collide on etcd keys, telemetry files, or endpoint names.
+pub fn unique_agent_name(prefix: &str) -> String {
+    let id = AGENT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}_{}_{id}", std::process::id())
+}
 
 pub fn create_agent_with_backend(name: &str) -> Result<(Agent, OptArgs), NixlError> {
     let agent = Agent::new(name).expect("Failed to create agent");

@@ -30,6 +30,7 @@
 #include <gtest/gtest.h>
 #include <cstdlib>
 #include <filesystem>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -371,6 +372,16 @@ protected:
         agent.deregisterMem(desc_list);
     }
 
+    static void
+    mergeNotifs(nixl_notifs_t &dst, nixl_notifs_t &&src) {
+        for (auto &[agent_name, msgs] : src) {
+            auto &target = dst[agent_name];
+            target.insert(target.end(),
+                          std::make_move_iterator(msgs.begin()),
+                          std::make_move_iterator(msgs.end()));
+        }
+    }
+
     void
     verifyNotifs(nixlAgent &agent,
                  const std::string &from_name,
@@ -382,7 +393,10 @@ protected:
         // so its queued notifications would never be flushed to the receiver.
         // When the sender is the receiver, polling it below already does that.
         nixl_notifs_t sender_notifs;
-        for (int i = 0; i < retry_count; i++) {
+        const auto deadline = std::chrono::steady_clock::now() + retry_count * retry_timeout;
+        const auto poll_interval =
+            isProgressThreadEnabled() ? retry_timeout : std::chrono::milliseconds(1);
+        while (true) {
             if (sender != nullptr && sender != &agent && !isProgressThreadEnabled()) {
                 ASSERT_EQ(NIXL_SUCCESS, sender->getNotifs(sender_notifs));
             }
@@ -390,16 +404,17 @@ protected:
             nixl_status_t status = agent.getNotifs(notif_map);
             ASSERT_EQ(status, NIXL_SUCCESS);
 
-            if (notif_map[from_name].size() >= expected_count) {
+            if (notif_map[from_name].size() >= expected_count ||
+                std::chrono::steady_clock::now() >= deadline) {
                 break;
             }
-            std::this_thread::sleep_for(retry_timeout);
+            std::this_thread::sleep_for(poll_interval);
         }
 
-        auto& notif_list = notif_map[from_name];
+        auto &notif_list = notif_map[from_name];
         EXPECT_EQ(notif_list.size(), expected_count);
 
-        for (const auto& notif : notif_list) {
+        for (const auto &notif : notif_list) {
             EXPECT_EQ(notif, expected_notif);
         }
     }
@@ -417,16 +432,19 @@ protected:
         exchangeMD(0, 1);
 
         std::vector<std::thread> threads;
-        nixl_notifs_t notif_map;
+        std::vector<nixl_notifs_t> thread_notifs(num_threads);
         for (size_t thread = 0; thread < num_threads; ++thread) {
-            threads.emplace_back([&]() {
+            threads.emplace_back([&, thread]() {
                 for (size_t i = 0; i < repeat; ++i) {
                     nixl_status_t status = from.genNotif(to_name, notif_msg);
                     ASSERT_EQ(status, NIXL_SUCCESS);
 
                     if (!isProgressThreadEnabled()) {
-                        ASSERT_EQ(NIXL_SUCCESS, from.getNotifs(notif_map));
-                        ASSERT_EQ(NIXL_SUCCESS, to.getNotifs(notif_map));
+                        if (&from != &to) {
+                            nixl_notifs_t sender_notifs;
+                            ASSERT_EQ(NIXL_SUCCESS, from.getNotifs(sender_notifs));
+                        }
+                        ASSERT_EQ(NIXL_SUCCESS, to.getNotifs(thread_notifs[thread]));
                     }
                 }
             });
@@ -434,6 +452,11 @@ protected:
 
         for (auto &thread : threads) {
             thread.join();
+        }
+
+        nixl_notifs_t notif_map;
+        for (auto &per_thread : thread_notifs) {
+            mergeNotifs(notif_map, std::move(per_thread));
         }
 
         verifyNotifs(to, from_name, total_notifs, notif_msg, std::move(notif_map), &from);
@@ -459,7 +482,7 @@ protected:
                bool expect_trace_context = false) {
         std::mutex logger_mutex;
         std::vector<std::thread> threads;
-        nixl_notifs_t notif_map;
+        std::vector<nixl_notifs_t> thread_notifs(num_threads);
         for (size_t thread = 0; thread < num_threads; ++thread) {
             threads.emplace_back([&, thread]() {
                 nixl_opt_args_t extra_params;
@@ -481,26 +504,36 @@ protected:
                 }
 
                 auto start_time = absl::Now();
+                const auto poll_interval =
+                    isProgressThreadEnabled() ? retry_timeout : std::chrono::milliseconds(1);
 
                 for (size_t i = 0; i < repeat; i++) {
                     status = from.postXferReq(xfer_req);
                     ASSERT_TRUE((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG));
                     EXPECT_EQ(*xfer_req->traceable().postIdentity().requestId, trace_request_id);
 
-                    for (int i = 0; i < retry_count; i++) {
+                    const auto deadline =
+                        std::chrono::steady_clock::now() + retry_count * retry_timeout;
+                    do {
                         status = from.getXferStatus(xfer_req);
                         EXPECT_TRUE((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG));
                         EXPECT_EQ(*xfer_req->traceable().postIdentity().requestId,
                                   trace_request_id);
-                        if (status == NIXL_SUCCESS) {
+                        if (status != NIXL_IN_PROG) {
                             break;
                         }
                         if (!isProgressThreadEnabled()) {
-                            ASSERT_EQ(NIXL_SUCCESS, to.getNotifs(notif_map));
+                            ASSERT_EQ(NIXL_SUCCESS, to.getNotifs(thread_notifs[thread]));
                         }
-                        std::this_thread::sleep_for(retry_timeout);
+                        std::this_thread::sleep_for(poll_interval);
+                    } while (std::chrono::steady_clock::now() < deadline);
+
+                    if (status != NIXL_SUCCESS) {
+                        if (status != NIXL_IN_PROG) {
+                            (void)from.releaseXferReq(xfer_req);
+                        }
+                        FAIL() << "Transfer did not complete cleanly, status=" << status;
                     }
-                    EXPECT_TRUE(status == NIXL_SUCCESS);
                 }
 
                 auto total_time = absl::ToDoubleSeconds(absl::Now() - start_time);
@@ -535,8 +568,17 @@ protected:
             });
         }
 
-        for (auto& thread : threads) {
+        for (auto &thread : threads) {
             thread.join();
+        }
+
+        if (::testing::Test::HasFailure()) {
+            return;
+        }
+
+        nixl_notifs_t notif_map;
+        for (auto &per_thread : thread_notifs) {
+            mergeNotifs(notif_map, std::move(per_thread));
         }
 
         verifyNotifs(to, from_name, repeat * num_threads, notif_msg, std::move(notif_map), &from);

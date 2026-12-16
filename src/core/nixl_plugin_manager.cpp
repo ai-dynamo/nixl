@@ -598,6 +598,28 @@ nixlPluginManager::unloadBackendPluginForUnitTest(const nixl_backend_t &plugin_n
     loaded_backend_plugins_.erase(plugin_name);
 }
 
+nixlPluginManager::unitTestStateGuard::unitTestStateGuard(nixlPluginManager &manager)
+    : manager_(manager) {
+    const std::lock_guard lock(manager_.mutex_);
+    loaded_backend_plugins_ = manager_.loaded_backend_plugins_;
+    loaded_telemetry_plugins_ = manager_.loaded_telemetry_plugins_;
+    loaded_plugins_ = manager_.loaded_plugins_;
+    discovered_backend_plugins_ = manager_.discovered_backend_plugins_;
+    explicit_plugin_paths_ = manager_.explicit_plugin_paths_;
+    plugin_dirs_ = manager_.plugin_dirs_;
+}
+
+nixlPluginManager::unitTestStateGuard::~unitTestStateGuard() {
+    // Swap under lock so any temporary handles are destroyed after releasing mutex_.
+    const std::lock_guard lock(manager_.mutex_);
+    manager_.loaded_backend_plugins_.swap(loaded_backend_plugins_);
+    manager_.loaded_telemetry_plugins_.swap(loaded_telemetry_plugins_);
+    manager_.loaded_plugins_.swap(loaded_plugins_);
+    manager_.discovered_backend_plugins_.swap(discovered_backend_plugins_);
+    manager_.explicit_plugin_paths_.swap(explicit_plugin_paths_);
+    manager_.plugin_dirs_.swap(plugin_dirs_);
+}
+
 nixl_status_t
 nixlPluginManager::getBackendParams(const nixl_backend_t &type,
                                     nixl_mem_list_t &mems,
