@@ -160,6 +160,7 @@ def run(rank):
                 num_max_tokens_per_rank=bucket,
                 expert_alignment=alignment,
             )
+            assert handle.channel_linked_list.shape[0] == buf._afd_dispatch_channels()
             combined, _, _ = buf.combine_recv(handle)
             torch.testing.assert_close(
                 combined, reference(rows, scales, ids, weights), rtol=0, atol=0
@@ -241,6 +242,7 @@ def run_packed(rank, wire):
             handle, _ = buf.dispatch_send(
                 codes if scales is None else (codes, scales), routes
             )
+            assert handle.channel_linked_list.shape[0] == buf._afd_dispatch_channels()
             combined, _, _ = buf.combine_recv(handle)
             expected = codes.view(torch.uint8)[:, :1].bfloat16()
             torch.testing.assert_close(
