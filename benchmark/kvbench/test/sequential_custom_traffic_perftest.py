@@ -30,10 +30,8 @@ from test.custom_traffic_perftest import (
     CTPerftest,
     NixlBuffer,
     StorageXferHandle,
-    fill_tensor_bytes,
     notif_tag,
     rank_fill_byte,
-    recv_unwritten_byte,
     workload_round,
 )
 from test.storage_backend import FilesystemBackend, StorageBackend, StorageHandle
@@ -704,7 +702,6 @@ class SequentialCTPerftest(CTPerftest):
                 recv_buf = self.recv_buf_by_mem_type[tp.mem_type].get_chunk(
                     recv_size, recv_offset_by_memtype[tp.mem_type]
                 )
-                fill_tensor_bytes(recv_buf, recv_unwritten_byte(other_rank))
                 recv_offset_by_memtype[tp.mem_type] += recv_size
 
             send_bufs[other_rank] = send_buf
@@ -1193,14 +1190,14 @@ class SequentialCTPerftest(CTPerftest):
         state = RunState()
 
         try:
-            self._setup(state)
+            self._setup(state, verify_buffers)
             self._run_isolated_phase(state)
             self._run_workload_phase(state, verify_buffers, print_recv_buffers)
             self._postprocess(state, json_output_path)
         finally:
             self._teardown(state)
 
-    def _setup(self, state: RunState) -> None:
+    def _setup(self, state: RunState, verify_buffers: bool = False) -> None:
         """Check that all ranks are alive, then allocate buffers and handles."""
         # Health check: fail fast (30s) if any ranks crashed at startup
         logger.info(
@@ -1229,6 +1226,10 @@ class SequentialCTPerftest(CTPerftest):
         # Only exchange metadata if we have RDMA traffic patterns
         if self._has_rdma:
             self._share_md()
+        if isinstance(self._storage_backend, FilesystemBackend):
+            # Reused storage files only need their read region prefilled
+            # again when the data is going to be checked.
+            self._storage_backend.refresh_reused_read_region = verify_buffers
         self._prepare_storage()
 
         state.results = {
@@ -1248,6 +1249,11 @@ class SequentialCTPerftest(CTPerftest):
             state.tp_handles.append(handles)
 
         state.results["metadata"]["prepare_tp_time"] = time.time() - s
+
+        if verify_buffers:
+            # Outside prepare_tp_time: only verify runs pay for the markers.
+            for _, recv_bufs in state.tp_bufs:
+                self._mark_recv_bufs_unwritten(recv_bufs)
 
         state.storage_read_handles = [
             self._prepare_storage_read(i) for i in range(len(self.traffic_patterns))

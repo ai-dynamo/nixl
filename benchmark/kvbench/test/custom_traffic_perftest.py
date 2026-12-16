@@ -525,13 +525,23 @@ class CTPerftest:
                 # Align offset before getting chunk
                 recv_offset = NixlBuffer.align_up(recv_offset)
                 recv_buf = self.recv_buf.get_chunk(recv_size, recv_offset)
-                fill_tensor_bytes(recv_buf, recv_unwritten_byte(other_rank))
                 recv_offset += recv_size
 
             send_bufs[other_rank] = send_buf
             recv_bufs[other_rank] = recv_buf
 
         return send_bufs, recv_bufs
+
+    @staticmethod
+    def _mark_recv_bufs_unwritten(recv_bufs: list[Optional[torch.Tensor]]) -> None:
+        """Fill each receive chunk with a byte its sender never writes.
+
+        Only needed for --verify-buffers, so a chunk no transfer wrote fails
+        the check. Callers run it outside the timed setup and transfer loops.
+        """
+        for src_rank, recv_buf in enumerate(recv_bufs):
+            if recv_buf is not None:
+                fill_tensor_bytes(recv_buf, recv_unwritten_byte(src_rank))
 
     def _prepare_tp(
         self, tp: TrafficPattern
@@ -743,6 +753,8 @@ class CTPerftest:
         self._share_md()
 
         handles, send_bufs, recv_bufs = self._prepare_tp(self.traffic_pattern)
+        if verify_buffers:
+            self._mark_recv_bufs_unwritten(recv_bufs)
 
         for _ in range(self.warmup_iters):
             pending_handles = self._run_tp(handles)

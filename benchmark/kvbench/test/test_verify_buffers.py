@@ -126,7 +126,7 @@ def test_recv_unwritten_byte_differs_from_the_sender_byte(rank):
     assert ctp.recv_unwritten_byte(rank) != ctp.rank_fill_byte(rank)
 
 
-def test_get_bufs_marks_recv_chunks_unwritten():
+def test_mark_recv_bufs_unwritten():
     # Rank 1 receives from ranks 0 and 2; each chunk starts with a byte that
     # is not its sender's, including rank 0 whose fill byte is 0.
     matrix = [[0, 4096, 0], [0, 0, 0], [0, 8192, 0]]
@@ -139,6 +139,10 @@ def test_get_bufs_marks_recv_chunks_unwritten():
         nixl_agent=_FakeAgent(),
     )
     _, recv_bufs = perftest._get_bufs(_pattern(matrix))
+    # _get_bufs itself leaves the chunks alone (non-verify runs skip the fill).
+    for src in (0, 2):
+        assert torch.all(recv_bufs[src].view(torch.uint8) == 0)
+    perftest._mark_recv_bufs_unwritten(recv_bufs)
     for src in (0, 2):
         assert torch.all(
             recv_bufs[src].view(torch.uint8) == ctp.recv_unwritten_byte(src)
@@ -155,14 +159,16 @@ def test_verify_rejects_a_chunk_rank_0_never_wrote():
     perftest.recv_buf = ctp.NixlBuffer(4096, mem_type="cpu", nixl_agent=_FakeAgent())
     pattern = _pattern(matrix)
     _, recv_bufs = perftest._get_bufs(pattern)
+    perftest._mark_recv_bufs_unwritten(recv_bufs)
     with pytest.raises(AssertionError, match="not all 0"):
         perftest._verify_tp(pattern, recv_bufs)
 
 
-def test_reused_storage_file_read_region_is_prefilled_again(tmp_path):
+def _reuse_with_larger_read_region(tmp_path, refresh):
     from test.storage_backend import FilesystemBackend
 
     backend = FilesystemBackend.__new__(FilesystemBackend)
+    backend.refresh_reused_read_region = refresh
     path = tmp_path / "rank_1.bin"
     # First run: 4 KiB read region, 4 KiB write region, then rank 1 stores
     # rank 7's data in its write region.
@@ -173,4 +179,14 @@ def test_reused_storage_file_read_region_is_prefilled_again(tmp_path):
     # Second run, same total size, larger read region: reads must not see
     # rank 7's bytes.
     backend._ensure_file(path, 8192, 8192, 1)
-    assert path.read_bytes() == bytes([1]) * 8192
+    return path.read_bytes()
+
+
+def test_reused_storage_file_read_region_is_prefilled_again_for_verify(tmp_path):
+    assert _reuse_with_larger_read_region(tmp_path, refresh=True) == bytes([1]) * 8192
+
+
+def test_reused_storage_file_is_left_alone_without_verify(tmp_path):
+    # Non-verify reruns skip the prefill, as on main.
+    data = _reuse_with_larger_read_region(tmp_path, refresh=False)
+    assert data == bytes([1]) * 4096 + bytes([7]) * 4096
