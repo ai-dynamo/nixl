@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::{
     buffer::{BufferRole, DataBuffer},
-    callback,
-    process::{ProcessOwned, after_hook},
-    results,
+    callback, results,
     wait::wait,
 };
 use nixl_store_nsconnector::{
@@ -19,7 +17,8 @@ use std::sync::Arc;
 
 #[pyclass(frozen, module = "nixl_store._native")]
 pub struct Connector {
-    native: ProcessOwned<Native>,
+    pid: u32,
+    native: Native,
 }
 #[pymethods]
 impl Connector {
@@ -36,7 +35,8 @@ impl Connector {
             .detach(|| Native::connect(options))
             .map_err(|e| PyOSError::new_err(e.to_string()))?;
         Ok(Self {
-            native: ProcessOwned::new(native),
+            pid: std::process::id(),
+            native,
         })
     }
     fn register_copy_fn(
@@ -45,15 +45,18 @@ impl Connector {
         dst_device: crate::buffer::MemoryType,
         r#fn: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let native = self.native.get()?;
+        let native = self.native()?;
         if src_device != crate::buffer::MemoryType::CpuDram
             || dst_device != crate::buffer::MemoryType::CpuDram
         {
             return Err(PyValueError::new_err("only CPU_DRAM copies are supported"));
         }
         let selected = crate::callback::function(r#fn, "fn")?;
-        let result = native.register_auto_copy(selected);
-        self.native.check()?;
+        let result = native.register_copy_fn(
+            nixl_store_types::api::MemoryType::CpuDram,
+            nixl_store_types::api::MemoryType::CpuDram,
+            selected,
+        );
         result.map_err(|error| PyRuntimeError::new_err(error.to_string()))
     }
     #[pyo3(signature = (key, value, /, *, copy=None))]
@@ -86,10 +89,9 @@ impl Connector {
         dest: &Bound<'_, PyAny>,
         copy: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<results::GetResult> {
-        let native = self.native.get()?;
-        let pid = self.native.pid;
+        let native = self.native()?;
         let mode = callback::mode(copy)?;
-        let destination = after_hook(pid, DataBuffer::new(dest, BufferRole::Destination))?;
+        let destination = DataBuffer::new(dest, BufferRole::Destination)?;
         // SAFETY: the argument and any direct export pin storage through readiness,
         // including deferred signals. The caller keeps destination access exclusive.
         let handle = unsafe {
@@ -97,34 +99,35 @@ impl Connector {
                 key.as_bytes(),
                 destination.address as *mut u8,
                 destination.length,
+                nixl_store_types::api::MemoryType::CpuDram,
                 Arc::new(()),
                 mode,
             )
         };
-        let result = ProcessOwned::at(pid, wait(py, handle));
+        let result = wait(py, handle);
         drop(destination);
-        results::get(result.into_inner()??)
+        results::get(result?)
     }
 
     fn size_query(&self, py: Python<'_>, key: &Bound<'_, PyBytes>) -> PyResult<u64> {
-        let handle = self.native.get()?.submit_size_query(key.as_bytes());
+        let handle = self.native()?.submit_size_query(key.as_bytes());
         results::size(py, wait(py, handle)?)
     }
     fn clear(&self, key: &Bound<'_, PyBytes>) -> PyResult<crate::future::Future> {
         Ok(crate::future::Future::new(
-            self.native.get()?.clear(key.as_bytes()),
+            self.native()?.clear(key.as_bytes()),
         ))
     }
     fn size_query_many(&self, py: Python<'_>, keys: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let native = self.native.get()?;
-        let keys = crate::batch::keys(self.native.pid, keys)?;
+        let native = self.native()?;
+        let keys = crate::batch::keys(keys)?;
         let keys = keys.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let value = wait(py, native.submit_size_query_many(&keys))?;
-        crate::process::after_hook(self.native.pid, results::sizes(py, value))
+        results::sizes(py, value)
     }
     fn clear_many(&self, keys: &Bound<'_, PyAny>) -> PyResult<crate::future::Future> {
-        let native = self.native.get()?;
-        let keys = crate::batch::keys(self.native.pid, keys)?;
+        let native = self.native()?;
+        let keys = crate::batch::keys(keys)?;
         let keys = keys.iter().map(Vec::as_slice).collect::<Vec<_>>();
         Ok(crate::future::Future::many(native.clear_many(&keys)))
     }
@@ -155,23 +158,33 @@ impl Connector {
         items: &Bound<'_, PyAny>,
         copy: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let native = self.native.get()?;
+        let native = self.native()?;
         let mode = callback::mode(copy)?;
-        let result = crate::batch::data(py, native, self.native.pid, items, BatchKind::Get, mode)?;
-        crate::process::after_hook(self.native.pid, results::gets(py, result))
+        let result = crate::batch::data(py, native, items, BatchKind::Get, mode)?;
+        results::gets(py, result)
     }
     fn close(&self, py: Python<'_>) -> PyResult<()> {
-        let native = self.native.get()?;
+        let native = self.native()?;
         let result = py.detach(|| {
             native.shutdown()?;
             // Release Python registration ownership only after actual native drain.
-            native.register_auto_copy(None)
+            native.clear_copy_fns()
         });
-        self.native.check()?;
         result.map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 }
 impl Connector {
+    /// Inherited use after fork raises; the native Connector also rejects it and
+    /// leaks its inherited state on drop in the child.
+    fn native(&self) -> PyResult<&Native> {
+        if self.pid != std::process::id() {
+            return Err(PyRuntimeError::new_err(
+                nixl_store_nsconnector::LocalFailure::PostFork.to_string(),
+            ));
+        }
+        Ok(&self.native)
+    }
+
     fn write_many(
         &self,
         py: Python<'_>,
@@ -179,10 +192,10 @@ impl Connector {
         kind: BatchKind,
         copy: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let native = self.native.get()?;
+        let native = self.native()?;
         let mode = callback::mode(copy)?;
-        let result = crate::batch::data(py, native, self.native.pid, items, kind, mode)?;
-        after_hook(self.native.pid, results::puts(py, result))
+        let result = crate::batch::data(py, native, items, kind, mode)?;
+        results::puts(py, result)
     }
 
     fn write(
@@ -193,11 +206,9 @@ impl Connector {
         copy: Option<&Bound<'_, PyAny>>,
         upsert: bool,
     ) -> PyResult<results::PutResult> {
-        self.native.check()?;
-        let pid = self.native.pid;
+        let native = self.native()?;
         let mode = callback::mode(copy)?;
-        let source = after_hook(pid, DataBuffer::new(value, BufferRole::Source))?;
-        let native = self.native.get()?;
+        let source = DataBuffer::new(value, BufferRole::Source)?;
         let address = source.address as *const u8;
         // SAFETY: value and the source export stay rooted through native readiness.
         // The caller keeps the source immutable and any raw allocation alive.
@@ -207,15 +218,23 @@ impl Connector {
                     key.as_bytes(),
                     address,
                     source.length,
+                    nixl_store_types::api::MemoryType::CpuDram,
                     Arc::new(()),
                     mode,
                 )
             } else {
-                native.submit_put_with(key.as_bytes(), address, source.length, Arc::new(()), mode)
+                native.submit_put_with(
+                    key.as_bytes(),
+                    address,
+                    source.length,
+                    nixl_store_types::api::MemoryType::CpuDram,
+                    Arc::new(()),
+                    mode,
+                )
             }
         };
-        let result = ProcessOwned::at(pid, wait(py, handle));
+        let result = wait(py, handle);
         drop(source);
-        results::put(result.into_inner()??)
+        results::put(result?)
     }
 }
