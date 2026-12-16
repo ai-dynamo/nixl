@@ -814,6 +814,25 @@ def test_installed_rocm_torch_that_does_not_import_is_ignored(env, monkeypatch):
         assert selected_backend() == "nixl_rocm10_2"
 
 
+def test_runtime_loaded_by_a_failed_torch_import_is_used(env, monkeypatch):
+    # torch maps its HIP runtime and then fails to import: that runtime is the
+    # process's ROCm now, whatever the newest backend is.
+    install_torch(env, monkeypatch, "2.14.0+rocm10.1.0", hip="10.1")
+    (env.backends / "torch" / "__init__.py").write_text("import _no_such_module\n")
+    add_backend(env, "nixl_rocm10_1")
+    add_backend(env, "nixl_rocm10_2")
+    prefix = make_rocm(env.backends / "bundled-rocm", "10.1.0")
+    runtime = prefix / "lib" / "libamdhip64.so.7"
+    searches = []
+
+    def loaded_hip_runtime():
+        searches.append(None)
+        return None if len(searches) == 1 else runtime
+
+    monkeypatch.setattr(env.utils, "_loaded_hip_runtime", loaded_hip_runtime)
+    assert selected_backend() == "nixl_rocm10_1"
+
+
 def test_installed_rocm_torch_with_cuda_backend_is_not_imported(env, monkeypatch):
     install_torch(env, monkeypatch, "2.15.0+rocm10.2.0", hip="10.2", importable=False)
     add_backend(env, "nixl_cu13")
