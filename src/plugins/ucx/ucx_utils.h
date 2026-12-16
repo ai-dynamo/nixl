@@ -46,6 +46,10 @@ inline constexpr std::string_view nixl_ucx_err_handling_param_name = "ucx_error_
 inline constexpr ucp_err_handling_mode_t nixl_ucx_default_err_handling_mode =
     UCP_ERR_HANDLING_MODE_PEER;
 inline constexpr std::string_view nixl_ucx_vram_memtype_hint_param_name = "ucx_vram_memtype_hint";
+inline constexpr std::string_view nixl_ucx_num_device_channels_param_name =
+    "ucx_num_device_channels";
+inline constexpr unsigned nixl_ucx_default_num_device_channels = 4;
+inline constexpr std::string_view nixl_ucx_device_api_param_name = "device_api";
 
 namespace nixl::ucx {
 [[nodiscard]] bool
@@ -63,6 +67,7 @@ namespace nixl::ucx {
 using amSendStatus = std::atomic<nixl_status_t>;
 } // namespace nixl::ucx
 
+class nixlBackendReqCallback;
 class nixlUcxMem;
 
 class nixlUcxEp {
@@ -105,15 +110,18 @@ public:
      * @brief Send an active message that owns its payload
      * @param payload Data released once the send completes
      * @param send_status If not null, receives the final status of an in-progress send
+     * @param callback If not null, called with the final status of an in-progress send.
+     *                 It is not called if the send completes or fails at once.
      *
-     * Only the callback of an in-progress send releases it: the request and the payload, and
-     * then it sets @p send_status.
+     * Only the UCX callback of an in-progress send releases it: the request and the payload,
+     * and then it calls @p callback and sets @p send_status last.
      */
     nixl_status_t
     sendAm(nixl::ucx::am_cb_op_t msg_id,
            std::string &&payload,
            uint32_t flags,
-           std::shared_ptr<nixl::ucx::amSendStatus> send_status = nullptr) const;
+           std::shared_ptr<nixl::ucx::amSendStatus> send_status = nullptr,
+           nixlBackendReqCallback *callback = nullptr) const;
 
     /* Data access */
     [[nodiscard]] nixl_status_t
@@ -218,6 +226,7 @@ public:
         const std::string &name = "",
         nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy = nixl_ucx_vram_memtype_hint_t::AUTO,
         ucp_err_handling_mode_t err_handling_mode = UCP_ERR_HANDLING_MODE_PEER,
+        bool device_api = true,
         std::optional<ucs_memory_type_t> required_device_type = std::nullopt);
     nixlUcxContext(nixlUcxContext &&) = delete;
     nixlUcxContext(const nixlUcxContext &) = delete;

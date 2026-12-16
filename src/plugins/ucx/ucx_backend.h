@@ -263,6 +263,7 @@ protected:
 
     nixlUcxEngine(const nixlBackendInitParams &init_params,
                   size_t num_dedicated_workers = 0,
+                  nixl_backend_capability_t extra_capabilities = nixl_backend_capability_t::NONE,
                   std::optional<ucs_memory_type_t> required_device_type = std::nullopt);
 
     notif_list_t notifList_;
@@ -329,6 +330,7 @@ private:
     std::string workerAddr;
     mutable std::atomic<size_t> sharedWorkerIndex_;
     const bool sglEnabled_;
+    const bool deviceApiEnabled_;
     nixlBackendTraceSink *const traceSink_;
 
     // Map of agent name to saved nixlUcxConnection info
