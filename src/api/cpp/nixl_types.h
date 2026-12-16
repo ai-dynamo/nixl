@@ -18,6 +18,7 @@
 #define _NIXL_TYPES_H
 #include <vector>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <optional>
 #include <chrono>
@@ -30,6 +31,7 @@ class nixlDlistH;
 class nixlBackendH;
 class nixlXferReqH;
 class nixlAgentData;
+class nixlCompletionMonitor;
 
 /*** NIXL memory type, operation and status enums ***/
 
@@ -79,6 +81,43 @@ enum class nixl_thread_sync_t {
 };
 
 /**
+ * @enum  nixl_backend_capability_t
+ * @brief Bit flags for what a backend supports. Backends pass a combination of them, with |,
+ *        to the nixlBackendEngine constructor, and nixlAgent::getBackendCapabilities()
+ *        reports them for a created backend.
+ */
+enum class nixl_backend_capability_t : uint64_t {
+    NONE = 0, ///< No capabilities
+    REMOTE = 1ULL << 0, ///< Transfers with other agents, requires NOTIF
+    LOCAL = 1ULL << 1, ///< Transfers within the same agent
+    NOTIF = 1ULL << 2, ///< Transfer notifications, getNotifs() and genNotif()
+    TRACE_CONTEXT = 1ULL << 3, ///< Carries the trace context to the peer, in-tree plugins only
+    XFER_CANCEL = 1ULL << 4, ///< Implements cancelXfer()
+    TRANSFORM = 1ULL << 5, ///< Changes the data representation and requires explicit selection
+    NOTIF_CALLBACK = 1ULL << 6, ///< Passes received notifications to deliverNotif(), requires NOTIF
+    COMPLETION = 1ULL << 7, ///< Calls nixl_opt_b_args_t::callback when a posted request completes
+};
+
+/**
+ * @brief  Combine capability flags.
+ */
+[[nodiscard]] constexpr nixl_backend_capability_t
+operator|(nixl_backend_capability_t a, nixl_backend_capability_t b) noexcept {
+    return static_cast<nixl_backend_capability_t>(static_cast<uint64_t>(a) |
+                                                  static_cast<uint64_t>(b));
+}
+
+/**
+ * @brief  Keep only the capability flags set in both operands, for example to test for one:
+ *         (capabilities & nixl_backend_capability_t::NOTIF) != nixl_backend_capability_t::NONE
+ */
+[[nodiscard]] constexpr nixl_backend_capability_t
+operator&(nixl_backend_capability_t a, nixl_backend_capability_t b) noexcept {
+    return static_cast<nixl_backend_capability_t>(static_cast<uint64_t>(a) &
+                                                  static_cast<uint64_t>(b));
+}
+
+/**
  * @namespace nixlEnumStrings
  * @brief     This namespace to get string representation
  *            of different enums
@@ -90,6 +129,37 @@ std::string
 xferOpStr(const nixl_xfer_op_t &op);
 std::string
 statusStr(const nixl_status_t &status);
+
+/**
+ * @brief  Get the name of a single capability flag, without the type prefix, such as "REMOTE".
+ *
+ * @param  cap  One capability flag, or NONE
+ * @return The flag's name, or "UNKNOWN" for a combination of flags or an unknown value
+ */
+[[nodiscard]] constexpr std::string_view
+backendCapabilityStr(const nixl_backend_capability_t cap) noexcept {
+    switch (cap) {
+    case nixl_backend_capability_t::NONE:
+        return "NONE";
+    case nixl_backend_capability_t::REMOTE:
+        return "REMOTE";
+    case nixl_backend_capability_t::LOCAL:
+        return "LOCAL";
+    case nixl_backend_capability_t::NOTIF:
+        return "NOTIF";
+    case nixl_backend_capability_t::TRACE_CONTEXT:
+        return "TRACE_CONTEXT";
+    case nixl_backend_capability_t::XFER_CANCEL:
+        return "XFER_CANCEL";
+    case nixl_backend_capability_t::TRANSFORM:
+        return "TRANSFORM";
+    case nixl_backend_capability_t::NOTIF_CALLBACK:
+        return "NOTIF_CALLBACK";
+    case nixl_backend_capability_t::COMPLETION:
+        return "COMPLETION";
+    }
+    return "UNKNOWN";
+}
 } // namespace nixlEnumStrings
 
 /*** NIXL typedefs and defines used in the API ***/
@@ -163,10 +233,40 @@ enum class nixl_cost_t {
 using nixl_query_resp_t = std::optional<nixl_b_params_t>;
 
 /**
+ * @struct nixlXferCompletion
+ * @brief A completed transfer request and its status
+ */
+struct nixlXferCompletion {
+    nixlXferReqH *req;
+    nixl_status_t status;
+};
+
+/**
+ * @class nixlXferCallback
+ * @brief Receiver of transfer completions. completed() is called when a posted transfer
+ *        request may have completed. The call can come from a backend thread: it must
+ *        not block and must not call the agent or the backend.
+ */
+class nixlXferCallback {
+public:
+    virtual ~nixlXferCallback() = default;
+
+    /**
+     * @param  completion    The request, and NIXL_SUCCESS or the error code that the backend
+     *                       saw. The status returned by getXferStatus remains the reference.
+     */
+    virtual void
+    completed(const nixlXferCompletion &completion) = 0;
+};
+
+/**
  * @struct nixlAgentOptionalArgs
  * @brief A structure for optional argument that can be provided to relevant agent methods.
+ *        The ABI tag is part of the symbol name of every function that takes this structure.
+ *        Change it whenever the layout changes, so that an application built with another
+ *        layout fails to load instead of passing a structure of a different size.
  */
-struct nixlAgentOptionalArgs {
+struct [[gnu::abi_tag("v2")]] nixlAgentOptionalArgs {
     /**
      * @var backends vector to specify a list of backend handles, to limit the list
      *      of backends to be considered. Used in registerMem / deregisterMem
@@ -240,6 +340,19 @@ struct nixlAgentOptionalArgs {
      *      stages, and any state retained in its prepared request.
      */
     nixl_blob_t customParam;
+
+    /**
+     * @var traceContext The trace context of the application's span, as a W3C
+     *      `traceparent` or NIXL's 26-byte trace context record.
+     */
+    nixl_blob_t traceContext;
+
+    /**
+     * @var monitor Completion monitor to attach the transfer posted by postXferReq to.
+     *              It must be constructed with the posting agent and stay alive until
+     *              the transfer request is released.
+     */
+    nixlCompletionMonitor *monitor = nullptr;
 };
 
 /**

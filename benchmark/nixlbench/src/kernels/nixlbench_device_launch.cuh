@@ -50,6 +50,20 @@ struct nixlbenchDeviceXferParams {
 };
 
 /**
+ * @brief Loads the kernels and device variables of @ref nixlbenchLaunchDevicePut into the current
+ * device's context.
+ *
+ * With lazy module loading (CUDA_MODULE_LOADING=LAZY, the CUDA default), CUDA loads a module when
+ * one of its kernels or variables is first used, and the load waits for the kernels running on
+ * the device. A GPUNETIO backend keeps a progress kernel running while it exists, so call this
+ * before creating the backend.
+ *
+ * @return NIXL_SUCCESS, or NIXL_ERR_BACKEND if CUDA cannot load them.
+ */
+nixl_status_t
+nixlbenchLoadDeviceKernels();
+
+/**
  * @brief Launches @ref nixlbenchPutKernel with a 1-D block of @a block_threads threads.
  *
  * If @a block_threads is less than or equal to the GPU warp size (32),
