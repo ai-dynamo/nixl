@@ -4,39 +4,30 @@
 use std::collections::HashMap;
 
 use nixl_store_allocator::SlotClassLayout;
-use nixl_store_types::internal::{AllocationAuthority, SegmentId, SizeClassId, SlotIndex};
+use nixl_store_types::internal::{AllocationAuthority, SegmentId, SizeClassId};
 
-use crate::{CoreError, SlotIndexRange};
+use crate::CoreError;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SegmentSlotLayout {
     segment_id: SegmentId,
-    range: SlotIndexRange,
     classes: Vec<(SizeClassId, SlotClassLayout)>,
 }
 
 impl SegmentSlotLayout {
     /// Describes one Local segment before configuration validation.
     ///
-    /// `ClientSlotLayout::try_new` checks the segment authority and assigned range.
+    /// `ClientSlotLayout::try_new` checks the segment authority and uniqueness.
     /// `NsClientConfig::try_new` checks class geometry and segment bounds.
-    pub fn new(
-        segment_id: SegmentId,
-        range: SlotIndexRange,
-        classes: Vec<(SizeClassId, SlotClassLayout)>,
-    ) -> Self {
+    pub fn new(segment_id: SegmentId, classes: Vec<(SizeClassId, SlotClassLayout)>) -> Self {
         Self {
             segment_id,
-            range,
             classes,
         }
     }
 
     pub const fn segment_id(&self) -> SegmentId {
         self.segment_id
-    }
-    pub const fn range(&self) -> SlotIndexRange {
-        self.range
     }
     pub fn classes(&self) -> &[(SizeClassId, SlotClassLayout)] {
         &self.classes
@@ -50,11 +41,8 @@ pub struct ClientSlotLayout {
 }
 
 impl ClientSlotLayout {
-    /// Validates Local segment IDs and their assigned slot ranges.
-    ///
-    /// IDs must be nonzero and unique. Ranges must start at or above
-    /// `SlotIndex::FIRST_LOCAL` and must not overlap. Empty input is valid.
-    /// Configuration admission checks Local segment coverage and class geometry.
+    /// Validates that Local segment IDs are nonzero and unique. Empty input
+    /// is valid. Configuration admission checks coverage and class geometry.
     pub fn try_new(layouts: Vec<SegmentSlotLayout>) -> Result<Self, CoreError> {
         let mut segments: HashMap<SegmentId, SegmentSlotLayout> =
             HashMap::with_capacity(layouts.len());
@@ -64,15 +52,6 @@ impl ClientSlotLayout {
             }
             if layout.segment_id().allocation_authority() != AllocationAuthority::NsClient {
                 return Err(CoreError::GlobalSegmentLayout(layout.segment_id()));
-            }
-            if layout.range().first().get() < SlotIndex::FIRST_LOCAL.get() {
-                return Err(CoreError::LocalSlotRangeTooLow(layout.segment_id()));
-            }
-            if segments
-                .values()
-                .any(|other| other.range().overlaps(layout.range()))
-            {
-                return Err(CoreError::OverlappingSlotRanges);
             }
             segments.insert(layout.segment_id(), layout);
         }

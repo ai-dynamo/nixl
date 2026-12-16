@@ -11,7 +11,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     prost_build::Config::new()
         // Boxed so that an optional proposal does not grow every `Message`.
-        .boxed(".nixl.store.manager.v1.StartPutRequest.local_proposal")
+        .boxed(".nixl.store.manager.v2.StartPutRequest.local_proposal")
+        // A replacement can carry two references. Box one reference in the
+        // uncommon Local fence so it does not inflate every decoded frame.
+        .boxed(".nixl.store.manager.v2.ResolveReadFence.old_slot_ref")
         .compile_protos(&["proto/manager.proto"], &["proto"])?;
 
     println!("cargo:rerun-if-changed=proto/manager.proto");

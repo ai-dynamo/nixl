@@ -260,12 +260,13 @@ fn batch_tail_deadline_preserves_completed_and_started_items() {
         connector: connector.clone(),
     };
     let resumed = Mutex::new(resumed);
-    let function: Arc<CopyFunction> = Arc::new(move |source, destination| {
+    let function: Arc<CopyFunction> = Arc::new(move |source, mut destination| {
+        let source = source.as_slice().unwrap();
         if source[0] == 2 {
             entered.send(()).unwrap();
             resumed.lock().unwrap().recv().unwrap();
         }
-        destination.copy_from_slice(source);
+        destination.as_mut_slice().unwrap().copy_from_slice(source);
         Ok(())
     });
     let sources: Vec<_> = (1..=4)
@@ -282,6 +283,7 @@ fn batch_tail_deadline_preserves_completed_and_started_items() {
         .map(|source| BatchBuffer {
             address: source.bytes.as_ptr().cast_mut(),
             length: source.bytes.len(),
+            device: MemoryType::CpuDram,
             context: source.clone(),
         })
         .collect();
@@ -394,6 +396,7 @@ fn failed_sessions_keep_started_data_and_report_excluded_queue_entries() {
                 b"held",
                 source.bytes.as_ptr(),
                 source.bytes.len(),
+                MemoryType::CpuDram,
                 source.clone(),
             )
         };
@@ -413,6 +416,7 @@ fn failed_sessions_keep_started_data_and_report_excluded_queue_entries() {
                 b"queued",
                 source.bytes.as_ptr(),
                 source.bytes.len(),
+                MemoryType::CpuDram,
                 source.clone(),
             )
         };
@@ -626,7 +630,7 @@ fn test_peer_rejects_detach_while_a_copied_result_is_held() {
                 operation: assignment.operation,
                 record: assignment.index,
                 key: b"seed".to_vec(),
-                request: Request::Get(copy_args(4)),
+                request: Request::Get(copy_args(4, WireCopy::Auto, WireDevice::CpuDram)),
             }],
         }))
         .unwrap();
@@ -731,14 +735,17 @@ fn callback_failure_and_timeout_retain_access_until_actual_return() {
         let function: Arc<CopyFunction> = {
             let calls = calls.clone();
             let released = released.clone();
-            Arc::new(move |source, destination| {
+            Arc::new(move |source, mut destination| {
                 calls.fetch_add(1, Ordering::Relaxed);
                 let _ = running.send(());
                 let gate = released.lock().unwrap().take();
                 if let Some(gate) = gate {
                     let _ = gate.recv();
                 }
-                destination.copy_from_slice(source);
+                destination
+                    .as_mut_slice()
+                    .unwrap()
+                    .copy_from_slice(source.as_slice().unwrap());
                 Ok(())
             })
         };
@@ -749,6 +756,7 @@ fn callback_failure_and_timeout_retain_access_until_actual_return() {
                 b"held",
                 first_bytes.as_ptr(),
                 first_bytes.len(),
+                MemoryType::CpuDram,
                 first_bytes.clone(),
                 CopyMode::Callback(function.clone()),
             )
@@ -765,6 +773,7 @@ fn callback_failure_and_timeout_retain_access_until_actual_return() {
                     b"queued",
                     second_bytes.as_ptr(),
                     second_bytes.len(),
+                    MemoryType::CpuDram,
                     second_bytes.clone(),
                     CopyMode::Callback(function),
                 )
@@ -891,13 +900,20 @@ fn replacing_a_registered_function_destroys_it_outside_internal_locks() {
         shared: Arc::downgrade(&connector.shared),
         unlocked: unlocked.clone(),
     };
-    let function: Arc<CopyFunction> = Arc::new(move |source, destination| {
+    let function: Arc<CopyFunction> = Arc::new(move |source, mut destination| {
         let _keep = &marker;
-        destination.copy_from_slice(source);
+        destination
+            .as_mut_slice()
+            .unwrap()
+            .copy_from_slice(source.as_slice().unwrap());
         Ok(())
     });
-    connector.register_auto_copy(Some(function)).unwrap();
-    connector.register_auto_copy(None).unwrap();
+    connector
+        .register_copy_fn(MemoryType::CpuDram, MemoryType::CpuDram, Some(function))
+        .unwrap();
+    connector
+        .register_copy_fn(MemoryType::CpuDram, MemoryType::CpuDram, None)
+        .unwrap();
     assert!(unlocked.load(Ordering::Acquire));
     connector.shutdown().unwrap();
     peer.finish();
@@ -946,6 +962,7 @@ fn worker_exit_before_start_wakes_progress_and_reports_real_exclusion() {
             b"unstarted",
             bytes.as_ptr(),
             bytes.len(),
+            MemoryType::CpuDram,
             bytes.clone(),
             CopyMode::Callback(function),
         )
@@ -1021,6 +1038,7 @@ fn worker_exit_after_start_keeps_missing_ended_evidence_quarantined() {
             b"lost",
             bytes.as_ptr(),
             bytes.len(),
+            MemoryType::CpuDram,
             bytes.clone(),
             CopyMode::Callback(function),
         )
@@ -1095,9 +1113,12 @@ fn an_ended_callback_does_not_expire_while_its_report_waits_for_the_coordinator(
         connector: connector.clone(),
     };
     let released = Mutex::new(released);
-    let function: Arc<CopyFunction> = Arc::new(move |source, destination| {
+    let function: Arc<CopyFunction> = Arc::new(move |source, mut destination| {
         let _ = released.lock().unwrap().recv();
-        destination.copy_from_slice(source);
+        destination
+            .as_mut_slice()
+            .unwrap()
+            .copy_from_slice(source.as_slice().unwrap());
         Ok(())
     });
     let bytes = Arc::new(vec![1, 0, 255]);
@@ -1107,6 +1128,7 @@ fn an_ended_callback_does_not_expire_while_its_report_waits_for_the_coordinator(
             b"clock",
             bytes.as_ptr(),
             bytes.len(),
+            MemoryType::CpuDram,
             bytes.clone(),
             CopyMode::Callback(function),
         )
@@ -1129,4 +1151,142 @@ fn an_ended_callback_does_not_expire_while_its_report_waits_for_the_coordinator(
     );
     connector.shutdown().unwrap();
     peer.finish();
+}
+
+#[test]
+fn vram_without_registered_copy_fn_reports_copy_function_missing_after_peer_refusals() {
+    use crate::{CopyDetail, RefusalDetail};
+
+    let mut peer = Peer::start("values", 4);
+    let connector = Connector::connect_with(peer.options(), TestHooks::default()).unwrap();
+
+    // Put with Vram and no registered copy fn -> CopyFailed(CopyFunctionMissing)
+    let src = Arc::new(vec![1_u8, 2, 3]);
+    // SAFETY: `src` stays owned and immutable until handle readiness.
+    let put = unsafe {
+        connector.submit_put(
+            b"vram-put",
+            src.as_ptr(),
+            src.len(),
+            MemoryType::Vram,
+            src.clone(),
+        )
+    };
+    assert_eq!(
+        put.wait().unwrap().into_result().unwrap().status,
+        CompletionStatus::CopyFailed(CopyDetail::CopyFunctionMissing)
+    );
+
+    // Get on existing key with Vram and no registered copy fn -> CopyFailed(CopyFunctionMissing) + Unchanged
+    let mut dst = [0xa5_u8; 8];
+    // SAFETY: `dst` stays exclusive and live until handle readiness.
+    let get = unsafe {
+        connector.submit_get(
+            b"seed",
+            dst.as_mut_ptr(),
+            dst.len(),
+            MemoryType::Vram,
+            Arc::new(()),
+        )
+    };
+    let get_result = get.wait().unwrap();
+    assert_eq!(
+        get_result.into_result().unwrap().status,
+        CompletionStatus::CopyFailed(CopyDetail::CopyFunctionMissing)
+    );
+    assert_eq!(
+        get_result.get_disposition(),
+        Some(GetDisposition::Unchanged)
+    );
+    assert_eq!(dst, [0xa5; 8]);
+
+    // MissingKey takes precedence over NoCopyFnRegistered
+    // SAFETY: `dst` stays exclusive and live until handle readiness.
+    let missing = unsafe {
+        connector.submit_get(
+            b"absent",
+            dst.as_mut_ptr(),
+            dst.len(),
+            MemoryType::Vram,
+            Arc::new(()),
+        )
+    };
+    let missing_result = missing.wait().unwrap();
+    assert_eq!(
+        missing_result.into_result().unwrap().status,
+        CompletionStatus::ResolveRefusal(RefusalDetail::MissingKey)
+    );
+    assert_eq!(
+        missing_result.get_disposition(),
+        Some(GetDisposition::Unchanged)
+    );
+
+    // BufferTooSmall takes precedence over NoCopyFnRegistered
+    let mut small = [0x44_u8; 2];
+    // SAFETY: `small` stays exclusive and live until handle readiness.
+    let too_small = unsafe {
+        connector.submit_get(
+            b"seed",
+            small.as_mut_ptr(),
+            small.len(),
+            MemoryType::Vram,
+            Arc::new(()),
+        )
+    };
+    let too_small_result = too_small.wait().unwrap();
+    assert_eq!(
+        too_small_result.into_result().unwrap().status,
+        CompletionStatus::ResolveRefusal(RefusalDetail::BufferTooSmall)
+    );
+    assert_eq!(
+        too_small_result.get_disposition(),
+        Some(GetDisposition::Unchanged)
+    );
+
+    connector.shutdown().unwrap();
+    peer.finish();
+}
+
+#[test]
+fn vram_missing_copy_fn_handles_teardown_and_deadline_after_copy_done() {
+    for deadline in [false, true] {
+        let mut peer = Peer::start("hold-failed-copy", 2);
+        let mut options = peer.options();
+        if deadline {
+            options.operation_timeout = Duration::from_millis(200);
+        }
+        let connector = Connector::connect_with(options, TestHooks::default()).unwrap();
+        let mut dst = [0x66_u8; 8];
+        // SAFETY: `dst` stays exclusive and live until handle readiness and shutdown.
+        let get = unsafe {
+            connector.submit_get(
+                b"seed",
+                dst.as_mut_ptr(),
+                dst.len(),
+                MemoryType::Vram,
+                Arc::new(()),
+            )
+        };
+        event_until(&peer, "COPY 1 Failed(NoCopyFnRegistered)");
+        if !deadline {
+            peer.command("break");
+            event_until(&peer, "BROKEN");
+        }
+        let res = get.wait_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        assert_eq!(res.get_disposition(), Some(GetDisposition::Unchanged));
+        assert_eq!(
+            res.into_result(),
+            Err(if deadline {
+                LocalFailure::Deadline
+            } else {
+                LocalFailure::OutcomeUnknown
+            })
+        );
+        assert_eq!(dst, [0x66; 8]);
+        connector.shutdown().unwrap();
+        if !deadline {
+            peer.command("close");
+        }
+        peer.finish();
+    }
 }
