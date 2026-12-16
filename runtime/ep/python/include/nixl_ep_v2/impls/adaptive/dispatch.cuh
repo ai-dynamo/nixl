@@ -700,9 +700,7 @@ adaptive_dispatch_impl(
         // tokens straight into the destination peers' scale-up buffers over NVLink; linked-list slots stay unused.
         constexpr int kNumDataWarps = kNumScaleoutWarps + kNumForwardWarps;
         const int data_warp_idx = warp_idx - kNumNotifyWarps;
-        // Warp-major channel numbering sends consecutive tokens to different SMs, so a
-        // small batch uses every SM's write bandwidth instead of piling onto SM 0 (the hybrid roles number
-        // channels SM-major because their per-channel buffers and tails are laid out that way)
+        // Warp-major channel numbering spreads consecutive tokens across blocks even for small batches.
         constexpr int num_data_channels = kNumDataWarps * kNumLaunchSMs;
         const int channel_idx = data_warp_idx * kNumLaunchSMs + sm_idx;
 
