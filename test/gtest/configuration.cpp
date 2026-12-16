@@ -19,10 +19,16 @@
 #include "common/configuration.h"
 #include "gtest/gtest.h"
 #include "common.h"
+#include "nixl.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdlib.h>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -60,6 +66,29 @@ TEST(Config, Undefined) {
     ASSERT_EQ(getValueWithStatus(c, undefined), NIXL_ERR_NOT_FOUND);
     std::string s;
     ASSERT_EQ(getValueWithStatus(s, undefined), NIXL_ERR_NOT_FOUND);
+}
+
+TEST(Config, DeprecatedName) {
+    const std::string deprecated = "NIXL_CONFIG_TEST_DEPRECATED";
+    gtest::ScopedEnv env;
+    env.unsetVar(variable);
+    env.unsetVar(deprecated);
+
+    EXPECT_EQ(getValueOptional<short>(variable, deprecated), std::nullopt);
+    EXPECT_EQ(getValueDefaulted<short>(variable, deprecated, 1), 1);
+
+    env.addVar(deprecated, "2");
+    {
+        const gtest::LogIgnoreGuard lig("'" + deprecated + "' is deprecated, use '" + variable +
+                                        "' instead");
+        EXPECT_EQ(getValueOptional<short>(variable, deprecated), 2);
+        EXPECT_EQ(getValueDefaulted<short>(variable, deprecated, 1), 2);
+        EXPECT_EQ(lig.getIgnoredCount(), 1);
+    }
+
+    env.addVar(variable, "3");
+    EXPECT_EQ(getValueOptional<short>(variable, deprecated), 3);
+    EXPECT_EQ(getValueDefaulted<short>(variable, deprecated, 1), 3);
 }
 
 namespace {
@@ -328,6 +357,170 @@ TEST(Config, ReadConfigFile) {
     {
         // Check that conversion failure on env var does not trigger lookup in config file.
         EXPECT_THROW((void)nixl::config::getValue<int>(env2name), std::runtime_error);
+    }
+}
+
+namespace {
+
+    const std::string ucx_vram_memtype_hint_key = "ucx_vram_memtype_hint";
+
+    // Creates a UCX backend with the given VRAM memtype hint in a fresh agent, since an agent holds
+    // at most one backend per type. Returns std::nullopt when the UCX plugin is not built.
+    [[nodiscard]] std::optional<nixl_status_t>
+    createUcxBackendWithHint(const std::string &hint) {
+        gtest::ScopedEnv env;
+        env.addVar("NIXL_PLUGIN_DIR", std::string(BUILD_DIR) + "/src/plugins/ucx");
+
+        nixlAgentConfig cfg;
+        nixlAgent agent("ucx_vram_memtype_hint_" + hint, cfg);
+
+        std::vector<nixl_backend_t> plugins;
+        EXPECT_EQ(agent.getAvailPlugins(plugins), NIXL_SUCCESS);
+        if (std::find(plugins.begin(), plugins.end(), "UCX") == plugins.end()) {
+            return std::nullopt;
+        }
+
+        nixl_mem_list_t mems;
+        nixl_b_params_t params;
+        EXPECT_EQ(agent.getPluginParams("UCX", mems, params), NIXL_SUCCESS);
+        EXPECT_EQ(params[ucx_vram_memtype_hint_key], "auto");
+        params[ucx_vram_memtype_hint_key] = hint;
+
+        nixlBackendH *backend = nullptr;
+        const auto status = agent.createBackend("UCX", params, backend);
+        EXPECT_EQ(status == NIXL_SUCCESS, backend != nullptr) << "hint '" << hint << "'";
+        return status;
+    }
+
+    // Creates a UCX backend in @a agent with @a overrides applied to the plugin defaults.
+    // Returns std::nullopt when the UCX plugin is not built.
+    [[nodiscard]] std::optional<nixl_status_t>
+    createUcxBackend(nixlAgent &agent, const nixl_b_params_t &overrides) {
+        std::vector<nixl_backend_t> plugins;
+        EXPECT_EQ(agent.getAvailPlugins(plugins), NIXL_SUCCESS);
+        if (std::find(plugins.begin(), plugins.end(), "UCX") == plugins.end()) {
+            return std::nullopt;
+        }
+
+        nixl_mem_list_t mems;
+        nixl_b_params_t params;
+        EXPECT_EQ(agent.getPluginParams("UCX", mems, params), NIXL_SUCCESS);
+        for (const auto &[key, value] : overrides) {
+            params[key] = value;
+        }
+
+        nixlBackendH *backend = nullptr;
+        const auto status = agent.createBackend("UCX", params, backend);
+        EXPECT_EQ(status == NIXL_SUCCESS, backend != nullptr);
+        return status;
+    }
+
+} // namespace
+
+TEST(Config, UcxVramMemtypeHint) {
+    // auto and none never require a memory type from the UCX context.
+    for (const std::string hint : {"auto", "none"}) {
+        const auto status = createUcxBackendWithHint(hint);
+        if (!status) {
+            GTEST_SKIP() << "UCX plugin not available";
+        }
+        EXPECT_EQ(*status, NIXL_SUCCESS) << "hint '" << hint << "'";
+    }
+
+    // Matching is case-sensitive.
+    const gtest::LogIgnoreGuard lig_invalid(
+        "Failed to create engine: Invalid VRAM memtype hint mode: .*");
+    const gtest::LogIgnoreGuard lig_backend(
+        "backend (creation failed|initialization error) for 'UCX'");
+    const auto status = createUcxBackendWithHint("CUDA");
+    ASSERT_TRUE(status.has_value());
+    EXPECT_NE(*status, NIXL_SUCCESS);
+    EXPECT_EQ(lig_invalid.getIgnoredCount(), 1u);
+}
+
+TEST(Config, UcxVramMemtypeHintUnsupportedByContext) {
+    const gtest::LogIgnoreGuard lig_unsupported(
+        "Failed to create engine: Configured VRAM memtype hint '.*' is not supported by "
+        "current UCX context");
+    const gtest::LogIgnoreGuard lig_backend(
+        "backend (creation failed|initialization error) for 'UCX'");
+
+    // An explicit hint either succeeds or is rejected as unsupported by the UCX context.
+    size_t rejected = 0;
+    for (const std::string hint : {"cuda", "cuda-managed", "rocm", "ze-device"}) {
+        const auto status = createUcxBackendWithHint(hint);
+        if (!status) {
+            GTEST_SKIP() << "UCX plugin not available";
+        }
+        if (*status != NIXL_SUCCESS) {
+            ++rejected;
+        }
+    }
+
+    EXPECT_EQ(lig_unsupported.getIgnoredCount(), rejected);
+    if (rejected == 0) {
+        GTEST_SKIP() << "UCX context supports every explicit hint, no rejection exercised";
+    }
+}
+
+TEST(Config, UcxDeviceApiNone) {
+    gtest::ScopedEnv env;
+    env.addVar("NIXL_PLUGIN_DIR", std::string(BUILD_DIR) + "/src/plugins/ucx");
+    nixlAgent agent("ucx_device_api_none", nixlAgentConfig{});
+
+    const auto status = createUcxBackend(agent, {{"device_api", "none"}});
+    if (!status) {
+        GTEST_SKIP() << "UCX plugin not available";
+    }
+    ASSERT_EQ(*status, NIXL_SUCCESS);
+
+    std::vector<char> buffer(4096);
+    const auto addr = reinterpret_cast<uintptr_t>(buffer.data());
+    nixl_reg_dlist_t reg_dlist{DRAM_SEG};
+    reg_dlist.addDesc(nixlBlobDesc{addr, buffer.size(), 0});
+    {
+        // Logged on the first registration on hosts with EFA devices.
+        const gtest::LogIgnoreGuard lig_efa(
+            "Amazon EFA\\(s\\) were detected, but the UCX backend was configured");
+        ASSERT_EQ(agent.registerMem(reg_dlist), NIXL_SUCCESS);
+    }
+
+    nixl_local_dlist_t dlist{DRAM_SEG};
+    dlist.addDesc(nixlBasicDesc{addr, buffer.size(), 0});
+    const gtest::LogIgnoreGuard lig("Cannot prepare local memory view: UCX device API is disabled");
+    nixlMemViewH mvh = nullptr;
+    EXPECT_EQ(agent.prepMemView(dlist, mvh), NIXL_ERR_NOT_SUPPORTED);
+    EXPECT_EQ(lig.getIgnoredCount(), 1u);
+
+    EXPECT_EQ(agent.deregisterMem(reg_dlist), NIXL_SUCCESS);
+}
+
+TEST(Config, UcxDeviceApiInvalidParams) {
+    const gtest::LogIgnoreGuard lig_backend(
+        "backend (creation failed|initialization error) for 'UCX'");
+
+    const std::vector<std::pair<nixl_b_params_t, std::string>> cases = {
+        {{{"device_api", "direct"}}, "unsupported device_api value 'direct'"},
+        {{{"ucx_num_device_channels", "0"}}, "ucx_num_device_channels must be at least 1"},
+        {{{"device_api", "none"}, {"ucx_num_device_channels", "0"}},
+         "ucx_num_device_channels must be at least 1"},
+        {{{"device_api", "none"}, {"device_proxy", "true"}},
+         "device_api=none is not supported with device_proxy=true"},
+    };
+
+    size_t index = 0;
+    for (const auto &[overrides, error] : cases) {
+        gtest::ScopedEnv env;
+        env.addVar("NIXL_PLUGIN_DIR", std::string(BUILD_DIR) + "/src/plugins/ucx");
+        nixlAgent agent("ucx_device_api_invalid_" + std::to_string(index++), nixlAgentConfig{});
+
+        const gtest::LogIgnoreGuard lig("Failed to create engine: " + error);
+        const auto status = createUcxBackend(agent, overrides);
+        if (!status) {
+            GTEST_SKIP() << "UCX plugin not available";
+        }
+        EXPECT_NE(*status, NIXL_SUCCESS) << error;
+        EXPECT_EQ(lig.getIgnoredCount(), 1u) << error;
     }
 }
 

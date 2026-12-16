@@ -10,6 +10,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct nixlbenchDeviceCounters {
+    uint64_t done;
+    uint64_t error;
+};
+
 /**
  * @brief Parameters for @ref nixlbenchPutKernel (passed by value to the device).
  *
@@ -19,16 +24,17 @@
  *
  * @a numRegions is data region count: group @c g owns indices @c g*numRegions .. @c
  * (g+1)*numRegions-1. The host must append a counter buffer after all data descriptors, at index @a
- * counterIndex. The counter buffer stores:
- * - done counter at byte offset @a completionCounterOffsetBytes
- * - error counter at byte offset @a errorCounterOffsetBytes
+ * counterIndex. The counter buffer contains one @ref nixlbenchDeviceCounters slot per channel.
+ * Each slot contains a done counter and an error counter.
  *
  * Every group in the launched block transfers @a numIterations times.
  * The block as a whole performs @c numIterations * num_groups list transfers.
  *
- * Each group signals independently using @c nixlAtomicAdd on @c { remoteMvh, counterIndex, offset }
- * over channel @c group_id%channelNum to add @a numIterations to the done counter.
+ * Each group signals independently using @c nixlAtomicAdd over channel @c group_id%channelNum.
  * Duration outputs contain @c numIterations * num_groups entries in iteration-major order.
+ *
+ * With @a read set, groups GET their regions instead (GPUNETIO). GET is one-sided: the counter is
+ * not signaled, and the launcher returns the first device failure.
  */
 struct nixlbenchDeviceXferParams {
     nixlMemViewH localMvh; ///< Local memory view from prepMemView
@@ -40,9 +46,22 @@ struct nixlbenchDeviceXferParams {
     unsigned channelNum; ///< Logical channels shared by groups using group_id % channelNum
     uint64_t *postDurationNs; ///< Per-iteration, per-group PUT posting duration output
     uint64_t *xferDurationNs; ///< Per-iteration, per-group completion polling duration output
-    size_t completionCounterOffsetBytes; ///< Done counter offset in the counter region
-    size_t errorCounterOffsetBytes; ///< Error counter offset in the counter region
+    bool read = false; ///< GET the regions instead of PUT
 };
+
+/**
+ * @brief Loads the kernels and device variables of @ref nixlbenchLaunchDevicePut into the current
+ * device's context.
+ *
+ * With lazy module loading (CUDA_MODULE_LOADING=LAZY, the CUDA default), CUDA loads a module when
+ * one of its kernels or variables is first used, and the load waits for the kernels running on
+ * the device. A GPUNETIO backend keeps a progress kernel running while it exists, so call this
+ * before creating the backend.
+ *
+ * @return NIXL_SUCCESS, or NIXL_ERR_BACKEND if CUDA cannot load them.
+ */
+nixl_status_t
+nixlbenchLoadDeviceKernels();
 
 /**
  * @brief Launches @ref nixlbenchPutKernel with a 1-D block of @a block_threads threads.
@@ -63,7 +82,8 @@ struct nixlbenchDeviceXferParams {
  * @return NIXL_SUCCESS if the kernel launches and synchronizes without CUDA runtime errors;
  *         NIXL_ERR_INVALID_PARAM for invalid parameters;
  *         NIXL_ERR_BACKEND for CUDA launch or synchronization failures.
- *         Device transfer failures are reported separately through the remote error counter.
+ *         PUT failures are reported separately through the remote error counter; with
+ *         @a params.read, the first failing GET status is returned instead.
  */
 nixl_status_t
 nixlbenchLaunchDevicePut(const nixlbenchDeviceXferParams &params, unsigned block_threads);

@@ -26,7 +26,9 @@
 #include <atomic>
 #include <exception>
 #include <latch>
+#include <mutex>
 #include <ostream>
+#include <utility>
 
 #include "absl/container/inlined_vector.h"
 
@@ -154,9 +156,16 @@ private:
 struct nixlUcxBackendSharedState {
     std::atomic<nixl_status_t> status;
     std::atomic<size_t> pendingReqs;
+    std::string notif;
+    std::mutex callbackMutex;
+    nixlBackendReqCallback *callback = nullptr;
+    bool finalized = true;
     std::vector<nixlUcxChunkBackendReqH> chunks;
 
-    nixlUcxBackendSharedState() : status(NIXL_SUCCESS), pendingReqs(0) {}
+    explicit nixlUcxBackendSharedState(size_t num_chunks)
+        : status(NIXL_SUCCESS),
+          pendingReqs(0),
+          chunks(num_chunks) {}
 
     friend std::ostream &
     operator<<(std::ostream &os, const nixlUcxBackendSharedState &state) {
@@ -169,23 +178,44 @@ void
 nixlUcxChunkBackendReqH::complete(const nixl_status_t status) {
     NIXL_ASSERT(sharedState_.get() != nullptr);
     if (status != NIXL_SUCCESS) {
+        nixl_status_t expected = NIXL_SUCCESS;
+        sharedState_->status.compare_exchange_strong(expected, status);
         nixlUcxBackendReqH::release();
-        sharedState_->status.store(status);
     }
-    sharedState_->pendingReqs.fetch_sub(1);
     NIXL_TRACE << *this << " completed with status: " << status << ", " << *sharedState_;
     setWorker(nullptr);
-    sharedState_.reset();
+    const auto state = std::move(sharedState_);
+    if (state->pendingReqs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        const std::lock_guard lock(state->callbackMutex);
+        if (state->callback != nullptr) {
+            state->callback->completed(state->status.load());
+        }
+        state->finalized = true;
+    }
 }
 
 nixl_status_t
 nixlUcxChunkBackendReqH::status() {
+    // Read before the shared status: a failed chunk stores its status before it decrements
+    const bool last = sharedState_->pendingReqs.load() == 1;
     // First check if entire request was cancelled or failed
     const nixl_status_t status = sharedState_->status.load();
     if (status != NIXL_SUCCESS) {
         return status;
     }
-    return nixlUcxBackendReqH::status();
+
+    const nixl_status_t ret = nixlUcxBackendReqH::status();
+    if ((ret != NIXL_SUCCESS) || (this != &sharedState_->chunks.front()) ||
+        sharedState_->notif.empty()) {
+        return ret;
+    }
+
+    if (last) {
+        setNotif(std::exchange(sharedState_->notif, {}));
+        sendNotif();
+    }
+
+    return NIXL_IN_PROG;
 }
 
 /*
@@ -198,9 +228,7 @@ class nixlUcxCompositeBackendReqH : public nixlUcxBackendReqH {
 public:
     nixlUcxCompositeBackendReqH(nixlUcxWorker *worker, size_t num_chunks)
         : nixlUcxBackendReqH(worker),
-          sharedState_(std::make_shared<nixlUcxBackendSharedState>()) {
-        sharedState_->chunks.resize(num_chunks);
-    }
+          sharedState_(std::make_shared<nixlUcxBackendSharedState>(num_chunks)) {}
 
     [[nodiscard]] size_t
     getNumChunks() const noexcept {
@@ -209,7 +237,10 @@ public:
 
     void
     startXfer() {
+        const std::lock_guard lock(sharedState_->callbackMutex);
         NIXL_ASSERT(sharedState_->pendingReqs.load() == 0);
+        NIXL_ASSERT(sharedState_->finalized);
+        sharedState_->finalized = false;
         sharedState_->status.store(NIXL_SUCCESS);
         sharedState_->pendingReqs.store(getNumChunks());
     }
@@ -228,10 +259,22 @@ public:
     }
 
     void
+    setNotif(std::string &&notif) override {
+        sharedState_->notif = std::move(notif);
+    }
+
+    void
+    setCallback(nixlBackendReqCallback *callback) override {
+        const std::lock_guard lock(sharedState_->callbackMutex);
+        sharedState_->callback = callback;
+    }
+
+    void
     release() override {
         NIXL_TRACE << *this << " releasing";
         nixlUcxBackendReqH::release();
         if (sharedState_) {
+            setCallback(nullptr);
             // Set failed status to stop progress chunks
             sharedState_->status.store(NIXL_ERR_NOT_FOUND);
             // Reset shared state - it will be effectively released when the last chunk
@@ -244,16 +287,12 @@ public:
     status() override {
         getWorker()->progressLoop();
 
-        if (sharedState_->pendingReqs.load()) {
+        if (sharedState_->pendingReqs.load(std::memory_order_acquire)) {
             return NIXL_IN_PROG;
         }
 
-        const nixl_status_t status = nixlUcxBackendReqH::status();
-        if (status != NIXL_SUCCESS) {
-            return status;
-        }
-
-        return sharedState_->status.load();
+        const std::lock_guard lock(sharedState_->callbackMutex);
+        return sharedState_->finalized ? sharedState_->status.load() : NIXL_IN_PROG;
     }
 
     friend std::ostream &
@@ -429,10 +468,10 @@ nixlUcxThreadPoolEngine::prepXfer(const nixl_xfer_op_t &operation,
     }
 
     const size_t num_chunks = getDedicatedWorkers().size();
-    const auto comp_handle =
-        new nixlUcxCompositeBackendReqH(getSharedWorker(getSharedWorkerId()).get(), num_chunks);
+    auto comp_handle = std::make_unique<nixlUcxCompositeBackendReqH>(
+        getSharedWorker(getSharedWorkerId(opt_args)).get(), num_chunks);
     NIXL_TRACE << "created " << *comp_handle;
-    handle = comp_handle;
+    handle = comp_handle.release();
     return NIXL_SUCCESS;
 }
 
@@ -485,5 +524,6 @@ nixlUcxThreadPoolEngine::sendXferRange(const nixl_xfer_op_t &operation,
     });
 
     NIXL_TRACE << "sent " << *comp_handle << " with status: " << status;
-    return status;
+    // A failed submission can leave other chunks in progress.
+    return status == NIXL_SUCCESS ? NIXL_SUCCESS : comp_handle->status();
 }

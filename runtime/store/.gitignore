@@ -1,0 +1,10 @@
+/target
+.cargo-home/
+.nixl/
+test-logs/
+
+.venv/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.so

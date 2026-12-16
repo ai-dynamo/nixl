@@ -19,6 +19,7 @@
 #define GPUNETIO_BACKEND_H
 
 #include "gpunetio_backend_aux.h"
+#include "gpunetio_device_memview.h"
 
 class nixlDocaEngine : public nixlBackendEngine {
 public:
@@ -54,20 +55,27 @@ public:
     nixlDocaEngine(const nixlBackendInitParams *init_params);
     ~nixlDocaEngine();
 
-    bool
-    supportsRemote() const {
-        return true;
-    }
-
-    bool
-    supportsLocal() const {
-        return false;
-    }
-
-    bool
-    supportsNotif() const {
-        return true;
-    }
+    /**
+     * Prepare a device GET view while the engine GPU is active on the calling thread.
+     * Requires native_qp_count > 0. Select the same native_channel for matching local and
+     * remote views; remote descriptors require a completed connection, and every remote
+     * view must name the same peer while device channels are bound to it.
+     * Keep registrations, buffers and views alive through kernels and NIC work.
+     */
+    nixl_status_t
+    prepMemView(const nixl_meta_dlist_t &,
+                nixlMemViewH &,
+                const nixl_opt_b_args_t *) const override;
+    nixl_status_t
+    prepMemView(const nixl_remote_meta_dlist_t &,
+                nixlMemViewH &,
+                const nixl_opt_b_args_t *) const override;
+    /**
+     * Release a view after its kernels and accepted NIC work finish.
+     * Active or failed lanes retain the view and MR pins; their buffers must
+     * remain allocated until safe teardown. Release does not cancel GPU work.
+     */
+    void releaseMemView(nixlMemViewH) const override;
 
     bool
     supportsProgTh() const {
@@ -146,11 +154,25 @@ public:
     recvRemoteAgentName(int oob_sock_client, std::string &remote_agent);
 
 private:
+    // Device GET QPs per peer, next to the host transfer and notification QPs.
+    uint32_t nativeQpCount_ = 0;
+    // Device GET channels; null when nativeQpCount_ is 0.
+    mutable std::unique_ptr<nixlGpunetioNativeState> nativeState_;
+    void
+    initializeNativeState();
+    nixl_status_t
+    prepareNativeView(const nixl_meta_dlist_t *,
+                      const nixl_remote_meta_dlist_t *,
+                      nixlMemViewH &,
+                      const nixl_opt_b_args_t *) const;
     struct doca_log_backend *sdk_log;
     std::string msg_tag_start = "DOCAS";
     std::string msg_tag_end = "DOCAE";
     std::vector<struct nixlDocaRdmaQp> rdma_qp_v;
     int nstreams;
+    uint32_t dataQpCount_ = 1;
+    bool writeStripeBytes_ = false;
+    size_t writeStripeMinBytes_ = 4 * 1024 * 1024;
 
     uint16_t local_port;
     int noSyncIters;
@@ -158,23 +180,25 @@ private:
     struct sockaddr oob_saddr;
     struct sockaddr oob_netmask;
     std::thread pthr;
-    uint64_t *last_rsvd_flags;
-    uint64_t *last_posted_flags;
     cudaStream_t post_stream[DOCA_POST_STREAM_NUM]{};
     cudaStream_t wait_stream;
     mutable std::atomic<uint32_t> xferStream;
-    mutable std::atomic<uint32_t> lastPostedReq;
     mutable std::mutex postLock_;
+    // postXfer and genNotif hand work to the GPU under a shared lock; holdPosts() takes it
+    // exclusively, with a deadline.
+    mutable std::shared_timed_mutex postGate_;
+    // Ring slots with a launched post kernel; holdPosts() waits until each slot completes.
+    mutable std::atomic<uint32_t> launchedSlots_{0};
 
-    struct docaXferReqGpu *xferReqRingGpu;
-    struct docaXferReqGpu *xferReqRingCpu;
+    struct docaSlotDesc *xferReqRingGpu;
+    struct docaSlotDesc *xferReqRingCpu;
     mutable std::atomic<uint32_t> xferRingPos;
     mutable std::array<std::atomic_bool, DOCA_XFER_REQ_MAX> xferReqReserved_;
+    docaHostState *host_state_cpu_ = nullptr;
+    docaHostState *host_state_gpu_ = nullptr;
 
-    struct docaXferCompletion *completion_list_gpu;
-    struct docaXferCompletion *completion_list_cpu;
-    uint32_t *wait_exit_gpu;
-    uint32_t *wait_exit_cpu;
+    struct docaGpuState *gpu_state_gpu = nullptr;
+    struct docaGpuState *gpu_state_cpu = nullptr;
     struct docaNotif *notif_fill_gpu;
     struct docaNotif *notif_fill_cpu;
     struct docaNotif *notif_progress_gpu;
@@ -187,6 +211,7 @@ private:
     std::unordered_map<std::string, nixlDocaConnection> remoteConnMap;
     std::unordered_map<std::string, struct nixlDocaRdmaQp *> qpMap;
     std::unique_ptr<nixlDocaRdmaQp> retainedQp_;
+    bool qpRollbackFailed_ = false;
     std::unordered_map<std::string, int> connMap;
     std::unordered_map<std::string, struct nixlDocaNotif *> notifMap;
 
@@ -199,25 +224,56 @@ private:
         enum class completion_state : uint8_t { IN_PROGRESS, COMPLETING, COMPLETE };
 
         cudaStream_t stream;
+        bool attachedStream = false;
         uint32_t devId;
         std::vector<uint32_t> positions;
+        std::vector<uint32_t> qpOwners;
+        doca_gpu_dev_verbs_qp *qpData = nullptr;
         uintptr_t backendHandleGpu;
         size_t postedCount = 0;
         nixl_status_t postStatus = NIXL_SUCCESS;
         std::atomic<completion_state> completionState{completion_state::IN_PROGRESS};
+        nixlDocaNotif *notif = nullptr;
+        uint32_t notifSlot = 0;
 
         nixlDocaBckndReq() : nixlBackendReqH() {}
 
-        ~nixlDocaBckndReq() {}
+        ~nixlDocaBckndReq() {
+            if (notif != nullptr) {
+                notif->releaseSendSlot(notifSlot);
+            }
+        }
     };
 
     void
     retireRequest(nixlDocaBckndReq *request) const;
 
+    void
+    markFailed() const;
+    nixl_status_t
+    postStripedWrite(nixlDocaBckndReq *request, const std::string &remote_agent) const;
+
     nixl_status_t
     progressThreadStart();
     void
     progressThreadStop();
+
+    // Freeing CUDA memory or unregistering host memory waits for every kernel in the process, and
+    // a progress kernel runs until its engine is destroyed. Another engine's teardown calls
+    // holdPosts() on every engine, then pauseProgress(), and finally resumeProgress(). When
+    // holdPosts() misses the deadline or pauseProgress() fails, both return false and the
+    // teardown releases the engines it holds instead. launchProgress() returns false, and marks
+    // the engine failed, when the kernel does not start.
+    bool
+    launchProgress();
+    bool
+    holdPosts(std::chrono::steady_clock::time_point deadline);
+    void
+    releasePosts();
+    bool
+    pauseProgress();
+    void
+    resumeProgress();
 
 
     nixl_status_t
