@@ -30,6 +30,7 @@
 #include <thread>
 #include <ostream>
 #include <stack>
+#include <unordered_map>
 #include <cstddef>
 
 #include "nixl.h"
@@ -39,6 +40,45 @@
 
 // Forward declarations
 class nixlLibfabricConnection;
+
+/**
+ * @brief Tracked live memory registration of a rail
+ *
+ * Ref-counted de-duplication of concurrent registrations: while a buffer is registered,
+ * a registerMemory() call with the same address, length, memory type and device reuses
+ * its MR and increments ref_count instead of calling fi_mr_regattr again. The last
+ * deregisterMemory() closes the MR and erases the entry, so a rail never holds an idle
+ * registration. A registration whose parameters differ from the tracked one is made on
+ * its own and handed out untracked, as at the bound. Log lines tagged "MR dedup" come from here.
+ */
+struct MRDedupEntry {
+    struct fid_mr *mr; ///< Libfabric memory registration handle
+    uint64_t key; ///< Remote access key
+    uint32_t ref_count; ///< Reference count for safe deregistration; guarded by mr_dedup_mutex_
+    size_t length; ///< Buffer length for validation
+    nixl_mem_t mem_type; ///< Memory type (DRAM_SEG or VRAM_SEG)
+    int gpu_id; ///< GPU ID for VRAM validation (-1 for DRAM)
+
+    MRDedupEntry() : mr(nullptr), key(0), ref_count(0), length(0), mem_type(DRAM_SEG), gpu_id(-1) {}
+
+    MRDedupEntry(struct fid_mr *mr_, uint64_t key_, size_t len_, nixl_mem_t type_, int gpu_)
+        : mr(mr_),
+          key(key_),
+          ref_count(1),
+          length(len_),
+          mem_type(type_),
+          gpu_id(gpu_) {}
+};
+
+/**
+ * @brief Default bound on the registrations a rail tracks for de-duplication
+ *
+ * Set with the "mr_dedup_max_entries" backend parameter or the NIXL_LIBFABRIC_MR_DEDUP_MAX_ENTRIES
+ * environment variable. It bounds the tracking map only: past it a registration is still made and
+ * returned untracked. 1024 is a round default, not a measured value; exceeding it costs
+ * de-duplication, not a registration.
+ */
+constexpr size_t NIXL_LIBFABRIC_MR_DEDUP_MAX_ENTRIES_DEFAULT = 1024;
 
 /**
  * @brief Request structure for libfabric operations
@@ -464,6 +504,10 @@ public:
     nixl_status_t
     deregisterMemory(struct fid_mr *mr) const;
 
+    /** Set the bound on the registrations this rail tracks for de-duplication */
+    void
+    setMRDedupMaxEntries(size_t max_entries);
+
     /** Sentinel for "no agent is mapped to this fi_addr". */
     static constexpr uint32_t kUnknownAgentIdx = std::numeric_limits<uint32_t>::max();
 
@@ -724,6 +768,16 @@ private:
     // Provider capability flags
     bool provider_supports_hmem_;
 
+    // Ref-counted de-duplication of concurrent memory registrations (see MRDedupEntry)
+    mutable std::unordered_map<uintptr_t, MRDedupEntry> mr_dedup_;
+    // Reverse index (fid_mr* -> buffer address) for O(1) lookup in deregisterMemory().
+    // Maintained in lockstep with mr_dedup_ under mr_dedup_mutex_.
+    mutable std::unordered_map<struct fid_mr *, uintptr_t> mr_dedup_by_mr_;
+    mutable std::mutex mr_dedup_mutex_;
+    // Bound on tracked registrations; registrations past it are returned untracked
+    size_t mr_dedup_max_entries_ = NIXL_LIBFABRIC_MR_DEDUP_MAX_ENTRIES_DEFAULT;
+    // Set once the at-bound warning was logged on this rail; guarded by mr_dedup_mutex_
+    mutable bool mr_dedup_bound_warned_ = false;
     // System runtime type (CUDA, NEURON, or SYSTEM) this rail was created for
     enum fi_hmem_iface runtime_;
 

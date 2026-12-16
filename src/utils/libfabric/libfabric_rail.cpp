@@ -711,6 +711,30 @@ void
 nixlLibfabricRail::cleanup() {
     NIXL_TRACE << "Starting cleanup for rail " << rail_id;
 
+    // STEP 0: Close the tracked MRs a consumer never deregistered, before the endpoint:
+    // an endpoint-bound MR (FI_MR_ENDPOINT) must close first, under the same EP-lock rule
+    // as deregisterMemory(). Every entry still in the map is referenced; leaving it open
+    // leaks the handle and pinned (GDR) memory. Untracked MRs reach the domain close, as on main.
+    {
+        const std::lock_guard<std::mutex> lock(mr_dedup_mutex_);
+        std::unique_lock<std::mutex> ep_lock(ep_mutex_, std::defer_lock);
+        if (info && (info->domain_attr->mr_mode & FI_MR_ENDPOINT)) {
+            ep_lock.lock();
+        }
+        for (auto &entry : mr_dedup_) {
+            NIXL_WARN << "MR dedup: tracked MR never deregistered, closing it at cleanup on rail "
+                      << rail_id << " buffer=" << (void *)entry.first
+                      << " ref_count=" << entry.second.ref_count;
+            const int ret = fi_close(&entry.second.mr->fid);
+            if (ret) {
+                NIXL_WARN << "MR dedup: fi_close failed at cleanup on rail " << rail_id << ": "
+                          << fi_strerror(-ret);
+            }
+        }
+        mr_dedup_.clear();
+        mr_dedup_by_mr_.clear();
+    }
+
     // STEP 1: Close endpoint first to stop any new operations
     if (endpoint) {
         NIXL_TRACE << "Closing endpoint for rail " << rail_id;
@@ -745,6 +769,7 @@ nixlLibfabricRail::cleanup() {
     // This ensures all memory registrations (MRs) are properly deregistered before domain closure
     NIXL_TRACE << "Cleaning up request pools for rail " << rail_id;
     control_request_pool_.cleanup();
+
     // STEP 4: Close domain AFTER all MRs, endpoint, CQ, AV are closed
     if (domain) {
         NIXL_TRACE << "Closing domain for rail " << rail_id;
@@ -1813,6 +1838,12 @@ nixlLibfabricRail::canRegisterWithDmabuf(nixl_mem_t mem_type, enum fi_hmem_iface
 #endif
 }
 
+void
+nixlLibfabricRail::setMRDedupMaxEntries(size_t max_entries) {
+    const std::lock_guard<std::mutex> lock(mr_dedup_mutex_);
+    mr_dedup_max_entries_ = max_entries;
+}
+
 nixl_status_t
 nixlLibfabricRail::registerMemory(void *buffer,
                                   size_t length,
@@ -1830,6 +1861,38 @@ nixlLibfabricRail::registerMemory(void *buffer,
         NIXL_ERROR << "Domain not initialized on rail " << rail_id;
         return NIXL_ERR_BACKEND;
     }
+
+    // MR dedup: Look for an existing tracked registration first
+    uintptr_t buf_addr = reinterpret_cast<uintptr_t>(buffer);
+    bool track = true;
+    {
+        const std::lock_guard<std::mutex> lock(mr_dedup_mutex_);
+        auto it = mr_dedup_.find(buf_addr);
+        if (it != mr_dedup_.end()) {
+            MRDedupEntry &entry = it->second;
+            // Validate that the tracked entry matches requested parameters
+            if (entry.length == length && entry.mem_type == mem_type && entry.gpu_id == device_id) {
+                // Dedup hit - increment reference count and return the tracked MR
+                ++entry.ref_count;
+                *mr_out = entry.mr;
+                *key_out = entry.key;
+
+                NIXL_DEBUG << "MR dedup hit: rail=" << rail_id << " buffer=" << buffer
+                           << " ref_count=" << entry.ref_count << " key=" << entry.key;
+                return NIXL_SUCCESS;
+            }
+            // Parameters differ from the tracked registration: register this request on
+            // its own and hand it out untracked, as at the bound.
+            NIXL_DEBUG << "MR dedup: parameters differ from the tracked registration on rail "
+                       << rail_id << " buffer=" << buffer << " tracked_len=" << entry.length
+                       << " requested_len=" << length << " tracked_mem_type=" << entry.mem_type
+                       << " requested_mem_type=" << mem_type << " tracked_device=" << entry.gpu_id
+                       << " requested_device=" << device_id << "; registering untracked";
+            track = false;
+        }
+    }
+
+    // Not tracked yet, or tracked with different parameters (track == false): register it
 
     // Determine access flags based on provider capabilities
     uint64_t provider_access_flags;
@@ -1990,16 +2053,92 @@ nixlLibfabricRail::registerMemory(void *buffer,
         }
     }
 
-    uint64_t key = fi_mr_key(mr);
-    if (key == FI_KEY_NOTAVAIL) {
+    uint64_t actual_key = fi_mr_key(mr);
+    if (actual_key == FI_KEY_NOTAVAIL) {
         NIXL_ERROR << "fi_mr_key returned FI_KEY_NOTAVAIL on rail " << rail_id;
         deregisterMemory(mr);
         return NIXL_ERR_BACKEND;
     } else {
-        NIXL_TRACE << "MR key obtained: " << key << " (" << std::hex << key << std::dec << ")";
+        NIXL_TRACE << "MR key obtained: " << actual_key << " (" << std::hex << actual_key
+                   << std::dec << ")";
     }
+
+    if (!track) {
+        *mr_out = mr;
+        *key_out = actual_key;
+        return NIXL_SUCCESS;
+    }
+
+    // MR dedup: Track the new registration with ref_count=1
+    {
+        const std::lock_guard<std::mutex> lock(mr_dedup_mutex_);
+
+        // At the bound, hand the caller the freshly registered MR untracked: the
+        // registration itself succeeded, and deregisterMemory() closes it directly.
+        if (mr_dedup_.size() >= mr_dedup_max_entries_) {
+            if (!mr_dedup_bound_warned_) {
+                mr_dedup_bound_warned_ = true;
+                NIXL_WARN << "MR dedup: rail " << rail_id << " already tracks " << mr_dedup_.size()
+                          << " registrations (mr_dedup_max_entries); returning this MR "
+                             "untracked, so it is not de-duplicated. Further registrations "
+                             "past the bound on this rail are logged at DEBUG";
+            } else {
+                NIXL_DEBUG << "MR dedup: rail " << rail_id << " at the bound (" << mr_dedup_.size()
+                           << " tracked); returning this MR untracked";
+            }
+            *mr_out = mr;
+            *key_out = actual_key;
+            return NIXL_SUCCESS;
+        }
+
+        auto [dedup_it, inserted] =
+            mr_dedup_.try_emplace(buf_addr, mr, actual_key, length, mem_type, device_id);
+        if (!inserted) {
+            const MRDedupEntry &raced = dedup_it->second;
+            if (raced.length != length || raced.mem_type != mem_type || raced.gpu_id != device_id) {
+                // A concurrent call tracked different parameters at this address after the
+                // first check. That MR does not describe this request: keep ours, untracked.
+                NIXL_DEBUG << "MR dedup: concurrent registration with different parameters on rail "
+                           << rail_id << " buffer=" << buffer << " tracked_len=" << raced.length
+                           << " requested_len=" << length << " tracked_mem_type=" << raced.mem_type
+                           << " requested_mem_type=" << mem_type
+                           << " tracked_device=" << raced.gpu_id
+                           << " requested_device=" << device_id << "; returning MR untracked";
+                *mr_out = mr;
+                *key_out = actual_key;
+                return NIXL_SUCCESS;
+            }
+            // A concurrent call with the same parameters won the race between the first
+            // check and this insert. Our MR is redundant: close it (handle and pinned GDR
+            // memory) and hand the caller the tracked registration instead.
+            int close_ret;
+            {
+                // Same rule as deregisterMemory: only an MR bound to the endpoint needs
+                // the EP lock.
+                std::unique_lock<std::mutex> ep_lock(ep_mutex_, std::defer_lock);
+                if (info->domain_attr->mr_mode & FI_MR_ENDPOINT) {
+                    ep_lock.lock();
+                }
+                close_ret = fi_close(&mr->fid);
+            }
+            if (close_ret != 0) {
+                NIXL_ERROR << "MR dedup: fi_close failed on redundant MR for buf=" << buffer
+                           << " rail=" << rail_id << ": " << fi_strerror(-close_ret);
+            }
+            ++dedup_it->second.ref_count;
+            *mr_out = dedup_it->second.mr;
+            *key_out = dedup_it->second.key;
+            NIXL_DEBUG << "MR dedup late-hit (concurrent race): rail=" << rail_id
+                       << " buffer=" << buffer << " key=" << dedup_it->second.key;
+            return NIXL_SUCCESS;
+        }
+        mr_dedup_by_mr_[mr] = buf_addr;
+        NIXL_DEBUG << "MR dedup track: rail=" << rail_id << " buffer=" << buffer
+                   << " key=" << actual_key << " tracked=" << mr_dedup_.size();
+    }
+
     *mr_out = mr;
-    *key_out = key;
+    *key_out = actual_key;
 
     NIXL_TRACE << "Memory Registration SUCCESS: rail=" << rail_id << " provider=" << provider_name
                << " buffer=" << buffer << " length=" << length << " mr=" << mr
@@ -2016,6 +2155,41 @@ nixlLibfabricRail::deregisterMemory(struct fid_mr *mr) const {
         return NIXL_ERR_INVALID_PARAM;
     }
 
+    // MR dedup: resolve the entry via the reverse index (O(1)) and drop one reference.
+    bool found_tracked = false;
+    {
+        const std::lock_guard<std::mutex> lock(mr_dedup_mutex_);
+        auto rev_it = mr_dedup_by_mr_.find(mr);
+        if (rev_it != mr_dedup_by_mr_.end()) {
+            auto it = mr_dedup_.find(rev_it->second);
+            if (it != mr_dedup_.end() && it->second.mr == mr) {
+                found_tracked = true;
+                const uint32_t prev_count = it->second.ref_count--;
+                if (prev_count == 1) {
+                    // Last reference - actually deregister and stop tracking it
+                    NIXL_DEBUG << "MR dedup release: rail=" << rail_id
+                               << " buffer=" << (void *)it->first << " key=" << it->second.key;
+                    mr_dedup_.erase(it);
+                    mr_dedup_by_mr_.erase(rev_it);
+                } else {
+                    // Still has references - don't deregister
+                    NIXL_DEBUG << "MR dedup ref decrement: rail=" << rail_id
+                               << " buffer=" << (void *)it->first
+                               << " ref_count=" << (prev_count - 1);
+                    return NIXL_SUCCESS;
+                }
+            }
+        }
+    }
+
+    if (!found_tracked) {
+        // Untracked MR: handed out past the bound or with parameters that differed
+        // from the tracked registration, or one that predates the tracking. The
+        // caller is releasing its handle, so close it here; nothing else can.
+        NIXL_DEBUG << "MR dedup: deregistering untracked MR on rail " << rail_id;
+    }
+
+    // Close the MR: last reference from the tracking map, or an untracked MR.
     // Same rule as registerMemory: only an MR bound to the endpoint needs the EP lock.
     std::unique_lock<std::mutex> ep_lock(ep_mutex_, std::defer_lock);
     if (info->domain_attr->mr_mode & FI_MR_ENDPOINT) {
