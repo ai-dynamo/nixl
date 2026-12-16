@@ -1114,7 +1114,7 @@ def test_completion_monitor_asyncio(backend_name):
     async def post_and_wait(agent, handle, monitor):
         readable = asyncio.Event()
         loop = asyncio.get_running_loop()
-        loop.add_reader(monitor.fd(), readable.set)
+        loop.add_reader(monitor, readable.set)
         try:
             agent.transfer(handle, monitor=monitor)
             completions = []
@@ -1124,7 +1124,7 @@ def test_completion_monitor_asyncio(backend_name):
                 completions = monitor.wait_any(timeout_ms=0)
             return completions
         finally:
-            loop.remove_reader(monitor.fd())
+            loop.remove_reader(monitor)
 
     with _xfer_handle(backend_name) as (agent, handle):
         monitor = nixl_completion_monitor(agent)

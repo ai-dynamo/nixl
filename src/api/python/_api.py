@@ -200,6 +200,8 @@ class nixl_completion_monitor:
         """
         return self._monitor.fd()
 
+    fileno = fd
+
     def size(self) -> int:
         """Number of attached transfers, which no wait has returned yet."""
         return self._monitor.size()
