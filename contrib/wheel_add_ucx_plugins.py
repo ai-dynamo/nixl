@@ -289,11 +289,17 @@ def add_plugins(wheel_path, sys_plugins_dir, install_dirname):
         fpath = os.path.join(pkg_plugins_dir, fname)
         if not os.path.isfile(fpath) or not _is_shared_lib(fname):
             continue
-        rpath = os.popen(f"patchelf --print-rpath {fpath}").read().strip()
-        if not rpath:
-            rpath = "$ORIGIN/..:$ORIGIN"
-        else:
-            rpath = "$ORIGIN/..:$ORIGIN:" + rpath
+        nvcomp = (
+            install_dirname == "nixl"
+            and os.path.basename(fpath) == "libplugin_NVCOMP.so"
+        )
+        rpath = "$ORIGIN/..:$ORIGIN"
+        # The native NVCOMP install can use an absolute development prefix.
+        # The wheel copy uses its own paths and the user's external nvCOMP runtime.
+        if not nvcomp:
+            original_rpath = os.popen(f"patchelf --print-rpath {fpath}").read().strip()
+            if original_rpath:
+                rpath += ":" + original_rpath
         logger.debug("Setting rpath for %s to %s", fpath, rpath)
         ret = os.system(f"patchelf --set-rpath '{rpath}' {fpath}")
         if ret != 0:
@@ -319,6 +325,8 @@ def add_plugins(wheel_path, sys_plugins_dir, install_dirname):
         original_deps = get_lib_deps(os.path.join(sys_plugins_dir, fname))
         for libname, libpath in get_lib_deps(fpath).items():
             if libpath is None:
+                if nvcomp and libname == "libnvcomp.so.6":
+                    continue  # The finished wheel checks that this dependency stays external.
                 if libname not in original_deps or original_deps[libname] is not None:
                     raise RuntimeError(f"Library {libname} not loaded by {fpath}")
 

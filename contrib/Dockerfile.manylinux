@@ -23,10 +23,10 @@ ARG ARCH="x86_64"
 ARG MANYLINUX_IMAGE="quay.io/pypa/manylinux_2_28"
 ARG MANYLINUX_IMAGE_TAG="2026.06.06-1"
 # CUDA toolkit provider: a public NGC CUDA *devel* image, el8/ubi8 to match
-# the AlmaLinux-8 manylinux base. 13.4 matches the CUDA 13 container images;
+# the AlmaLinux-8 manylinux base. 13.5 matches the CUDA 13 container images;
 # 13.2 is the minimum for cuObject support.
 ARG BASE_IMAGE="nvcr.io/nvidia/cuda"
-ARG BASE_IMAGE_TAG="13.4.2-devel-ubi8"
+ARG BASE_IMAGE_TAG="13.5.1-devel-ubi8"
 # When overridden to an Artifactory URL, the wheel stage pulls the pre-built deps
 # image instead of building wheel_base locally (CI caching). Default builds wheel_base here.
 ARG wheel_base=wheel_base
@@ -130,7 +130,24 @@ RUN yum groupinstall -y 'Development Tools' &&  \
     librdmacm-devel \
     pciutils-devel \
     wget \
+    xz \
     zlib
+
+# CUDA 13 nvCOMP developer files, pinned to NVIDIA's redistrib manifest.
+ENV NVCOMP_HOME=/opt/nvcomp
+RUN set -eu; \
+    case "$ARCH" in \
+        x86_64) nvcomp_arch=linux-x86_64; sha256=6ae05e27ccab303fdb29009605a6ddf5abfc64be7fd95ae43c5e615bf69d3376 ;; \
+        aarch64|arm64) nvcomp_arch=linux-sbsa; sha256=ffb28bb76a1524f86de44bb2ed16b45841677d925326cd9199e3a017dacdd324 ;; \
+        *) echo "Unsupported nvCOMP architecture: $ARCH" >&2; exit 1 ;; \
+    esac; \
+    archive="$(mktemp)"; \
+    wget -q ${WGET_RETRY_OPTS} -O "$archive" \
+        "https://developer.download.nvidia.com/compute/nvcomp/redist/nvcomp/$nvcomp_arch/nvcomp-$nvcomp_arch-6.1.0.15_cuda13-archive.tar.xz"; \
+    printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c -; \
+    mkdir -p "$NVCOMP_HOME"; \
+    tar -xJf "$archive" --strip-components=1 -C "$NVCOMP_HOME"; \
+    rm -f "$archive"
 
 # Build latest hwloc from source to avoid older RHEL8 API limitations.
 RUN cd /tmp && \
@@ -353,12 +370,15 @@ RUN cd /tmp && \
     ldconfig && \
     rm -rf "/tmp/liburing-liburing-${LIBURING_VERSION}" "/tmp/liburing-${LIBURING_VERSION}.tar.gz"
 
-# DOCA 3.6.0 SDK packages (compile/link-time only; libdoca* is excluded by auditwheel).
+# DOCA SDK packages of the release pinned in contrib/doca.env (compile/link-time only;
+# libdoca* is excluded by auditwheel).
 # doca-sdk-kv is only published in the rhel9 repo (requires glibc <= 2.14, compatible with EL8).
-RUN dnf install -y libnl3-devel && \
+COPY contrib/doca.env /tmp/doca.env
+RUN . /tmp/doca.env && \
+    dnf install -y libnl3-devel && \
     DOCA_ARCH=$([ "$ARCH" = "aarch64" ] && echo arm64-sbsa || echo x86_64) && \
-    DOCA_BASE="https://linux.mellanox.com/public/repo/doca/3.6.0" && \
-    DOCA_VER="3.6.0084-1" && \
+    DOCA_BASE="https://linux.mellanox.com/public/repo/doca/${DOCA_RELEASE}" && \
+    DOCA_VER="${DOCA_SDK_VERSION}" && \
     mkdir -p /tmp/doca-rpms && cd /tmp/doca-rpms && \
     for pkg in \
         doca-sdk-common-${DOCA_VER}.el8.${ARCH}.rpm \
@@ -371,8 +391,8 @@ RUN dnf install -y libnl3-devel && \
         doca-sdk-gpunetio-devel-${DOCA_VER}.el9.${ARCH}.rpm \
         doca-sdk-telemetry-exporter-${DOCA_VER}.el8.${ARCH}.rpm \
         doca-sdk-telemetry-exporter-devel-${DOCA_VER}.el8.${ARCH}.rpm \
-        collectx-clxapi-1.27.4-1.${ARCH}.rpm \
-        collectx-clxapidev-1.27.4-1.${ARCH}.rpm; do \
+        collectx-clxapi-${DOCA_COLLECTX_VERSION}.${ARCH}.rpm \
+        collectx-clxapidev-${DOCA_COLLECTX_VERSION}.${ARCH}.rpm; do \
         wget -q ${WGET_RETRY_OPTS} "${DOCA_BASE}/rhel8/${DOCA_ARCH}/Packages/${pkg}" || exit 1; \
     done && \
     for pkg in \
@@ -383,11 +403,11 @@ RUN dnf install -y libnl3-devel && \
     rpm -ivh --nodeps /tmp/doca-rpms/*.rpm && \
     rm -rf /tmp/doca-rpms && \
     # Stage FlexIO SDK and dpacc RPMs where nixl-ci-compile-ucx-plugin expects them.
-    mkdir -p /usr/share/doca-host-3.6.0/repo/Packages && \
+    mkdir -p /usr/share/doca-host-${DOCA_RELEASE}/repo/Packages && \
     for pkg in \
-        flexio-sdk-26.10.3392-1.el8.${ARCH}.rpm \
-        dpacc-3.0.0.521-1.el8.${ARCH}.rpm; do \
-        wget -q ${WGET_RETRY_OPTS} -P /usr/share/doca-host-3.6.0/repo/Packages "${DOCA_BASE}/rhel8/${DOCA_ARCH}/Packages/${pkg}" || exit 1; \
+        flexio-sdk-${DOCA_FLEXIO_SDK_VERSION}.el8.${ARCH}.rpm \
+        dpacc-${DOCA_DPACC_VERSION}.el8.${ARCH}.rpm; do \
+        wget -q ${WGET_RETRY_OPTS} -P /usr/share/doca-host-${DOCA_RELEASE}/repo/Packages "${DOCA_BASE}/rhel8/${DOCA_ARCH}/Packages/${pkg}" || exit 1; \
     done && \
     pkg-config --cflags --libs doca-gpunetio && \
     pkg-config --cflags --libs doca-telemetry-exporter && \
@@ -595,6 +615,7 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     mkdir build && \
     meson setup build/ --prefix=/usr/local/nixl --buildtype=$BUILD_TYPE -Dbuild_nixl_ep="$BUILD_NIXL_EP" \
         -Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" -Ducx_path=/usr/local \
+    -Dnvcomp_path="$NVCOMP_HOME" \
     -Dcudapath_lib="/usr/local/cuda/lib64" \
     -Dcudapath_inc="/usr/local/cuda/include" \
     -Drelease_wheel=true && \
@@ -613,6 +634,12 @@ RUN echo "/usr/local/nixl/lib/$ARCH-linux-gnu" > /etc/ld.so.conf.d/nixl.conf && 
     test -n "$OBJ_PLUGIN" || { echo "ERROR: libplugin_OBJ.so not found" >&2; exit 1; } && \
     readelf -d "$OBJ_PLUGIN" | grep 'libcuobjclient' && \
     { test -n "$(find /usr/local/nixl -name libplugin_DOCA_MEMOS.so -print -quit)" || { echo "ERROR: libplugin_DOCA_MEMOS.so not found" >&2; exit 1; }; }
+
+# Require the dynamically linked NVCOMP plugin in the native installation.
+RUN set -e; \
+    plugin="$(find /usr/local/nixl -name libplugin_NVCOMP.so -print -quit)"; \
+    test -n "$plugin" || { echo "ERROR: libplugin_NVCOMP.so not found" >&2; exit 1; }; \
+    LC_ALL=C readelf -d "$plugin" | grep -F 'Shared library: [libnvcomp.so.6]'
 
 # Create the wheel
 # No need to specifically add path to libcuda.so here, meson finds the stubs and links them
