@@ -1073,6 +1073,13 @@ impl Agent {
                 tracing::error!(error = "not_found", "Failed to post transfer request");
                 Err(NixlError::NotFound)
             }
+            NIXL_CAPI_ERROR_REMOTE_DISCONNECT => {
+                tracing::error!(
+                    error = "remote_disconnect",
+                    "Failed to post transfer request"
+                );
+                Err(NixlError::RemoteDisconnect)
+            }
             _ => {
                 tracing::error!(error = "backend_error", "Failed to post transfer request");
                 Err(NixlError::BackendError)
@@ -1096,6 +1103,7 @@ impl Agent {
             NIXL_CAPI_IN_PROG => Ok(XferStatus::InProgress),  // Transfer in progress
             NIXL_CAPI_ERROR_INVALID_PARAM => Err(NixlError::InvalidParam),
             NIXL_CAPI_ERROR_NOT_FOUND => Err(NixlError::NotFound),
+            NIXL_CAPI_ERROR_REMOTE_DISCONNECT => Err(NixlError::RemoteDisconnect),
             _ => Err(NixlError::BackendError),
         }
     }
