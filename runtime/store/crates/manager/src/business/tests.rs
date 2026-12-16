@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 use nixl_store_rpc::{FrameReader, OutgoingFrame, ReadProgress};
 use nixl_store_types::api::{IdentifierLimits, Key, Namespace};
 use nixl_store_types::internal::{
-    ClearResponse, CommitResponse, FenceOwner, FenceResolution, InstallReadFence, ObjectId, PeerId,
-    PoolEpoch, ReadFenceInstalled, ReadFenceKind, ReadFenceResolved, ReleaseAuthorization,
-    RequestSeq, ResolveReadFence, RpcSessionId, SlotGeneration, SlotId, SlotIndex, SlotRef,
+    AllocationAuthority, AllocationSerial, ClearResponse, CommitResponse, FenceOwner,
+    FenceResolution, InstallReadFence, ObjectId, PeerId, PoolEpoch, ReadFenceInstalled,
+    ReadFenceKind, ReadFenceResolved, ReleaseAuthorization, RequestSeq, ResolveReadFence,
+    RpcSessionId, SegmentId, SegmentRef, SlotRef,
 };
 use nixl_store_types::manager_rpc::{PROTOCOL_VERSION, wire};
 use wire::GenericResponseCode as Code;
@@ -22,6 +23,7 @@ use wire::message::Payload;
 use super::*;
 use crate::outbound::ManagerOutbound as Out;
 use crate::rpc::tcp::IncomingQueue;
+use crate::slot_table::{CommitSource, MutationId, ResolvedSlot};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const LIMITS: IdentifierLimits = IdentifierLimits::new(256, 256);
@@ -46,9 +48,12 @@ fn owner_id(seq: u64) -> FenceOwner {
 
 fn local_slot(peer_id: PeerId, idx: u64) -> SlotRef {
     SlotRef::new(
-        SlotId::new(peer_id, SlotIndex::new(idx)),
+        SegmentRef::new(
+            peer_id,
+            SegmentId::try_new(1, AllocationAuthority::NsClient).unwrap(),
+        ),
         PoolEpoch::INITIAL,
-        SlotGeneration::INITIAL,
+        AllocationSerial::new(idx + 1),
     )
 }
 
@@ -181,6 +186,17 @@ impl FakePeer {
                 code: code as i32,
                 reason: String::new(),
             }),
+        );
+    }
+
+    /// Round-trips an empty `Completion` through `OutboundActor` as a FIFO barrier.
+    fn sync_actor(&mut self) {
+        let barrier = self.send_req(Payload::Completion(wire::CompletionNotif::default()));
+        let response = self.recv();
+        assert_eq!(response.sequence, barrier);
+        assert_eq!(
+            response.payload,
+            Some(Payload::GenericResponse(success_response()))
         );
     }
 }
@@ -471,33 +487,31 @@ fn actor_routes_sync_and_deferred_clear_and_commit_replies_in_order() {
         .handle_event(OutboundEvent::RegisterPeer(peer.peer_id, peer.session_id))
         .unwrap();
 
-    // 2. Direct sync reply (SizeQuery) passes through the actor.
-    let size_seq = peer.send_req(Payload::SizeQueryRequest(wire::SizeQueryRequest {
+    // 2. The actor queues a synchronous typed reply.
+    let get_seq = peer.send_req(Payload::StartGetRequest(wire::StartGetRequest {
         object_id: Some(wire_obj(b"s")),
+        ..Default::default()
     }));
-    let IncomingMessage::SizeQuery(size_req) = h.recv_req("SizeQuery") else {
-        panic!("expected SizeQuery");
+    let IncomingMessage::StartGet(get_req) = h.recv_req("StartGet") else {
+        panic!("expected StartGet");
     };
+    let rejected = wire::StartGetRejectionCode::MissingKey as i32;
     h.actor
-        .handle_event(OutboundEvent::Reply(PendingReply::SizeQuery(
-            size_req.responder,
-            Ok(wire::SizeQueryResponse {
-                outcome: Some(wire::size_query_response::Outcome::Size(wire::ObjectSize {
-                    value_length: 42,
-                })),
+        .handle_event(OutboundEvent::Reply(PendingReply::StartGet(
+            get_req.responder,
+            Ok(wire::StartGetResponse {
+                outcome: Some(wire::start_get_response::Outcome::Rejected(rejected)),
             }),
         )))
         .unwrap();
     let msg = peer.recv();
-    assert_eq!(msg.sequence, size_seq);
-    assert!(matches!(
+    assert_eq!(msg.sequence, get_seq);
+    assert_eq!(
         msg.payload,
-        Some(Payload::SizeQueryResponse(wire::SizeQueryResponse {
-            outcome: Some(wire::size_query_response::Outcome::Size(wire::ObjectSize {
-                value_length: 42,
-            })),
+        Some(Payload::StartGetResponse(wire::StartGetResponse {
+            outcome: Some(wire::start_get_response::Outcome::Rejected(rejected)),
         }))
-    ));
+    );
 
     // 3. Parked Clear delivers its answer before follow-up ReleaseAuthorization.
     let clear_seq = peer.send_req(Payload::ClearRequest(wire::ClearRequest {
@@ -611,6 +625,71 @@ fn actor_dispatches_one_wire_credit_at_a_time_and_flushes_round_robin() {
 }
 
 #[test]
+fn query_replies_overtake_a_held_actor_reply() {
+    let mut harness = ActorHarness::new(1);
+    let mut peer = harness.peer(1);
+    let ActorHarness {
+        rpc,
+        mut reqs,
+        mut actor,
+        ..
+    } = harness;
+    // Drive the actor manually so its reply stays pending until both queries reply.
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
+    let config = ManagerConfig::default();
+    let shared = Shared::new(
+        ManagerService::from_config(config).unwrap(),
+        config.identifier_limits,
+        rpc,
+        outbound_tx,
+    );
+    let completion_seq = peer.send_req(Payload::Completion(wire::CompletionNotif::default()));
+    let size_seq = peer.send_req(Payload::SizeQueryRequest(wire::SizeQueryRequest {
+        object_id: Some(wire_obj(b"missing")),
+    }));
+    let metadata_seq = peer.send_req(Payload::StableMetadataQueryRequest(
+        wire::StableMetadataQueryRequest {
+            peer_id: peer.peer_id.get(),
+            segment_id: Some(wire::SegmentId {
+                id: 1,
+                allocation_authority: wire::AllocationAuthority::Manager as i32,
+            }),
+        },
+    ));
+
+    for name in ["Completion", "SizeQuery", "StableMetadataQuery"] {
+        let request = recv_with_deadline(|| reqs.try_recv(), name);
+        shared.handle(request).unwrap();
+    }
+    let held_reply = outbound_rx
+        .try_recv()
+        .expect("completion reply must go through the actor");
+    assert!(matches!(
+        outbound_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    let size = peer.recv();
+    assert_eq!(size.sequence, size_seq);
+    assert!(matches!(size.payload,
+        Some(Payload::SizeQueryResponse(wire::SizeQueryResponse {
+            outcome: Some(wire::size_query_response::Outcome::Rejected(rejected)),
+        })) if rejected.code == wire::SizeQueryRejectionCode::MissingKey as i32));
+    let metadata = peer.recv();
+    assert_eq!(metadata.sequence, metadata_seq);
+    assert!(matches!(metadata.payload,
+        Some(Payload::StableMetadataQueryResponse(wire::StableMetadataQueryResponse {
+            outcome: Some(wire::stable_metadata_query_response::Outcome::Rejected(rejected)),
+        })) if rejected.code == wire::StableMetadataQueryRejectionCode::UnknownSegment as i32));
+    actor.handle_event(held_reply).unwrap();
+    let completion = peer.recv();
+    assert_eq!(completion.sequence, completion_seq);
+    assert_eq!(
+        completion.payload,
+        Some(Payload::GenericResponse(success_response()))
+    );
+}
+
+#[test]
 fn manager_end_to_end_mpsc_outbound_single_credit_and_fatal_mismatch() {
     let mut rpc_cfg = RpcConfig::new("127.0.0.1:0".parse().unwrap());
     rpc_cfg.incoming_response_queue_capacity = 1;
@@ -620,15 +699,8 @@ fn manager_end_to_end_mpsc_outbound_single_credit_and_fatal_mismatch() {
 
     let mut owner = FakePeer::connect(manager.local_addr(), "owner");
     owner.finish_register();
-    // Round-trip one SizeQuery so IncomingMessage::Registered -> RegisterPeer has been
-    // processed by OutboundActor before manually injecting outbound actions.
-    owner.send_req(Payload::SizeQueryRequest(wire::SizeQueryRequest {
-        object_id: Some(wire_obj(b"sync")),
-    }));
-    assert!(matches!(
-        owner.recv().payload,
-        Some(Payload::SizeQueryResponse(_))
-    ));
+    // A round trip through the actor proves it has processed RegisterPeer.
+    owner.sync_actor();
 
     let slot = local_slot(owner.peer_id, 1);
     let key = domain_obj(b"k");
@@ -704,5 +776,162 @@ fn manager_end_to_end_mpsc_outbound_single_credit_and_fatal_mismatch() {
             .unwrap()
             .contains("mismatched ReadFenceInstalled")
     );
+    manager.shutdown().unwrap();
+}
+
+#[test]
+fn local_clear_waits_for_read_fence_and_handles_rejection_and_completion() {
+    let mut manager = Manager::start(
+        RpcConfig::new("127.0.0.1:0".parse().unwrap()),
+        ManagerConfig::default(),
+    )
+    .unwrap();
+    let failure = manager.failure();
+
+    let mut owner = FakePeer::connect(manager.local_addr(), "owner");
+    owner.finish_register();
+    let mut requester = FakePeer::connect(manager.local_addr(), "requester");
+    requester.finish_register();
+
+    // Sync both peers through OutboundActor so RegisterPeer has been processed
+    // and SlotTable has activated both peers before provisioning a Local slot.
+    owner.sync_actor();
+    requester.sync_actor();
+
+    // Provision a published Local binding hosted by `owner`.
+    const KEY: &[u8] = b"local-clear-key";
+    let key = domain_obj(KEY);
+    let resolved = ResolvedSlot::new(
+        SlotRef::new(
+            SegmentRef::new(
+                owner.peer_id,
+                SegmentId::try_new(1, AllocationAuthority::NsClient).unwrap(),
+            ),
+            PoolEpoch::INITIAL,
+            AllocationSerial::new(1),
+        ),
+        0,
+        64,
+    );
+    let put_id = MutationId::new(owner.peer_id, owner.session_id, RequestSeq::new(1));
+    let slot_ref = manager
+        .shared
+        .service
+        .slot_table()
+        .begin_put_with_slot(key.clone(), put_id, resolved, 16)
+        .unwrap();
+    manager
+        .shared
+        .service
+        .slot_table()
+        .commit_mutation(
+            &key,
+            put_id,
+            slot_ref,
+            None,
+            None,
+            CommitSource::Request,
+            |_| {},
+        )
+        .unwrap();
+
+    // 1. Clear stays pending while owner withholds InstallReadFence, and a
+    //    rejected fence returns a typed ClearResponse::Rejected.
+    let clear1_seq = requester.send_req(Payload::ClearRequest(wire::ClearRequest {
+        object_id: Some(wire_obj(KEY)),
+    }));
+    let (fence1_seq, fence1) = owner.recv_install();
+    assert_eq!(fence1.kind, wire::ReadFenceKind::Remove as i32);
+    assert_eq!(
+        fence1.old_slot_ref,
+        Some(convert::slot_ref_to_wire(slot_ref))
+    );
+
+    // An actor-routed Completion proves Clear is still parked, and SizeQuery
+    // confirms the binding is still live while owner withholds InstallReadFence.
+    requester.sync_actor();
+    let sq1_seq = requester.send_req(Payload::SizeQueryRequest(wire::SizeQueryRequest {
+        object_id: Some(wire_obj(KEY)),
+    }));
+    let sq1 = requester.recv();
+    assert_eq!(sq1.sequence, sq1_seq);
+    assert!(matches!(
+        sq1.payload,
+        Some(Payload::SizeQueryResponse(wire::SizeQueryResponse {
+            outcome: Some(wire::size_query_response::Outcome::Size(wire::ObjectSize {
+                value_length: 16,
+            })),
+        }))
+    ));
+
+    owner.ack(fence1_seq, Code::Failure);
+    let clear1_resp = requester.recv();
+    assert_eq!(clear1_resp.sequence, clear1_seq);
+    assert!(matches!(
+        clear1_resp.payload,
+        Some(Payload::ClearResponse(wire::ClearResponse {
+            outcome: Some(wire::clear_response::Outcome::Rejected(wire::ClearRejected {
+                code,
+            })),
+        })) if code == wire::ClearRejectionCode::Internal as i32
+    ));
+
+    // 2. A retry stays pending until ReadFenceInstalled, then answers
+    //    ClearResponse::Completed and authorizes releasing the Local slot.
+    let clear2_seq = requester.send_req(Payload::ClearRequest(wire::ClearRequest {
+        object_id: Some(wire_obj(KEY)),
+    }));
+    let (fence2_seq, fence2) = owner.recv_install();
+    assert_eq!(fence2.kind, wire::ReadFenceKind::Remove as i32);
+
+    requester.sync_actor();
+    let sq2_seq = requester.send_req(Payload::SizeQueryRequest(wire::SizeQueryRequest {
+        object_id: Some(wire_obj(KEY)),
+    }));
+    let sq2 = requester.recv();
+    assert_eq!(sq2.sequence, sq2_seq);
+    assert!(matches!(
+        sq2.payload,
+        Some(Payload::SizeQueryResponse(wire::SizeQueryResponse {
+            outcome: Some(wire::size_query_response::Outcome::Size(wire::ObjectSize {
+                value_length: 16,
+            })),
+        }))
+    ));
+
+    owner.reply_installed(fence2_seq, fence2);
+    let clear2_resp = requester.recv();
+    assert_eq!(clear2_resp.sequence, clear2_seq);
+    assert!(matches!(
+        clear2_resp.payload,
+        Some(Payload::ClearResponse(wire::ClearResponse {
+            outcome: Some(wire::clear_response::Outcome::Completed(_)),
+        }))
+    ));
+
+    let rel = owner.recv();
+    assert!(matches!(
+        rel.payload,
+        Some(Payload::ReleaseAuthorization(wire::ReleaseAuthorization { slot_ref: Some(s) }))
+            if s == convert::slot_ref_to_wire(slot_ref)
+    ));
+    owner.ack(rel.sequence, Code::Success);
+
+    // The binding is now gone.
+    let sq3_seq = requester.send_req(Payload::SizeQueryRequest(wire::SizeQueryRequest {
+        object_id: Some(wire_obj(KEY)),
+    }));
+    let sq3 = requester.recv();
+    assert_eq!(sq3.sequence, sq3_seq);
+    assert!(matches!(
+        sq3.payload,
+        Some(Payload::SizeQueryResponse(wire::SizeQueryResponse {
+            outcome: Some(wire::size_query_response::Outcome::Rejected(
+                wire::SizeQueryRejected { code },
+            )),
+        })) if code == wire::SizeQueryRejectionCode::MissingKey as i32
+    ));
+
+    assert!(failure.borrow().is_none());
     manager.shutdown().unwrap();
 }

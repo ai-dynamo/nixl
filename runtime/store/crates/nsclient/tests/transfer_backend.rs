@@ -12,9 +12,9 @@ use nixl_store_nsclient::orchestration::{
 };
 use nixl_store_nsclient::{NixlAgent, PrivateMemory, RegionConfig, SharedMemory};
 use nixl_store_types::internal::{
-    AllocationAuthority, IpcBufferRef, MemoryType, NixlRemoteDescriptor, PeerId, PoolEpoch,
-    RegionId, SegmentId, SegmentRef, SlotBufferRef, SlotGeneration, SlotId, SlotIndex, SlotRef,
-    StableSegmentMetadata, TransferError,
+    AllocationAuthority, AllocationSerial, IpcBufferRef, MemoryType, NixlRemoteDescriptor, PeerId,
+    PoolEpoch, RegionId, SegmentId, SegmentRef, SlotBufferRef, SlotRef, StableSegmentMetadata,
+    TransferError,
 };
 
 const LENGTH: usize = 4096;
@@ -79,11 +79,10 @@ fn real_nixl_reads_and_writes_a_remote_segment() {
     let segment_id = SegmentId::try_new(1, AllocationAuthority::Manager).unwrap();
     let slot = SlotBufferRef::new(
         SlotRef::new(
-            SlotId::new(PeerId::new(9), SlotIndex::new(0)),
+            SegmentRef::new(PeerId::new(9), segment_id),
             PoolEpoch::INITIAL,
-            SlotGeneration::INITIAL,
+            AllocationSerial::new(1),
         ),
-        segment_id,
         0,
         VALUE.len() as u64,
     );
@@ -157,7 +156,7 @@ fn real_nixl_reads_and_writes_a_remote_segment() {
             replacement.len(),
         );
     }
-    let slot = SlotBufferRef::new(slot.slot_ref(), segment_id, 0, replacement.len() as u64);
+    let slot = SlotBufferRef::new(slot.slot_ref(), 0, replacement.len() as u64);
     finish(
         &mut backend,
         &TransferPlan::Write(RemoteTransfer {

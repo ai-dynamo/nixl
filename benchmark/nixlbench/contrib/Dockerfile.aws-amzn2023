@@ -16,7 +16,7 @@
 ARG BASE_IMAGE="nvidia/cuda"
 # CUDA 13.1+ devel images ship libcuobjclient-devel, which the OBJ plugin needs
 # for its S3 accelerated engines; CUDA 13.0 has no cuObject package at all.
-ARG BASE_IMAGE_TAG="13.4.2-devel-amzn2023"
+ARG BASE_IMAGE_TAG="13.5.1-devel-amzn2023"
 
 FROM ${BASE_IMAGE}:${BASE_IMAGE_TAG}
 

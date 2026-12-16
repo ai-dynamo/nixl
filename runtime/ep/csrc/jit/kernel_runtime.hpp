@@ -14,6 +14,7 @@
 #include "nixl_log.h"
 #include "../utils/system.hpp"
 #include "handle.hpp"
+#include "kernel_symbol_parser.hpp"
 
 namespace nixl::runtime::ep::jit {
 
@@ -39,19 +40,9 @@ public:
 
         // Find the only symbol
         // TODO: use kernel enumeration for newer drivers
-        const std::vector<std::string> illegal_names = {"vprintf", "__instantiate_kernel", "__internal", "__assertfail"};
         const auto [exit_code, symbols] = call_external_command(absl::StrFormat("%s -symbols %s", quote_path(cuobjdump_path), quote_path(cubin_path)));
         EP_HOST_ASSERT(exit_code == 0);
-        std::istringstream iss(symbols);
-        std::vector<std::string> symbol_names;
-        for (std::string line; std::getline(iss, line); ) {
-            if (line.find("STT_FUNC") == 0 and line.find("STO_ENTRY") != std::string::npos and
-                std::none_of(illegal_names.begin(), illegal_names.end(),
-                [&](const auto name) { return line.find(name) != std::string::npos; })) {
-                const auto last_space = line.rfind(' ');
-                symbol_names.push_back(line.substr(last_space + 1));
-            }
-        }
+        const auto symbol_names = parse_kernel_symbols(symbols);
 
         if (symbol_names.size() != 1) {
             NIXL_ERROR << "Expected 1 kernel entry in compiled CUBIN " << cubin_path.string()
