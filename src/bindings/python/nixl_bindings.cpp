@@ -28,7 +28,7 @@
 #include <vector>
 
 #include "nixl.h"
-#include "nixl_monitor.h"
+#include "nixl_monitor_impl.h"
 #include "gpu/device_types.cuh"
 #include "monitors.h"
 #include "serdes/serdes.h"
@@ -250,17 +250,22 @@ using nixl_py_completions_t = std::vector<std::pair<uintptr_t, nixl_status_t>>;
 
 nixl_py_completions_t
 wait_completions(nixlCompletionMonitor &monitor, int timeout_ms, bool any) {
+    using Impl = nixlCompletionMonitor::impl;
     using std::chrono::milliseconds;
     const auto timeout = timeout_ms < 0 ? milliseconds::max() : milliseconds(timeout_ms);
+    const auto deadline = Impl::makeDeadline(timeout);
+    auto *const impl = Impl::get(&monitor);
     std::vector<nixlXferCompletion> completions;
-    const auto status =
-        any ? monitor.waitAny(completions, timeout) : monitor.waitAll(completions, timeout);
-    if (status < 0) {
+    for (;;) {
+        const auto status = impl->waitUntil(completions, deadline, any);
+        if (status != NIXL_ERR_CANCELED) {
+            throw_nixl_exception(status);
+            break;
+        }
         const py::gil_scoped_acquire acquire;
         if (PyErr_CheckSignals() != 0) {
             throw py::error_already_set();
         }
-        throw_nixl_exception(status);
     }
 
     nixl_py_completions_t result;

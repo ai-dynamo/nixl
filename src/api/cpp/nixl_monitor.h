@@ -76,8 +76,8 @@ public:
      * @param  timeout       Time limit: the default waits without a limit, and zero or less
      *                       returns what is available without blocking
      * @return nixl_status_t NIXL_SUCCESS if a request completed or no request is attached,
-     *                       NIXL_IN_PROG on timeout, or NIXL_ERR_UNKNOWN if the wait fails
-     *                       or is interrupted
+     *                       NIXL_IN_PROG on timeout, NIXL_ERR_CANCELED if a signal interrupted
+     *                       the wait, or NIXL_ERR_UNKNOWN on failure
      */
     [[nodiscard]] nixl_status_t
     waitAny(std::vector<nixlXferCompletion> &completions,
@@ -92,7 +92,8 @@ public:
      * @param  timeout       Time limit: the default waits without a limit, and zero or less
      *                       returns what is available without blocking
      * @return nixl_status_t NIXL_SUCCESS if no request remains attached, NIXL_IN_PROG on timeout,
-     *                       or NIXL_ERR_UNKNOWN if the wait fails or is interrupted
+     *                       NIXL_ERR_CANCELED if a signal interrupted the wait, or
+     *                       NIXL_ERR_UNKNOWN on failure
      */
     [[nodiscard]] nixl_status_t
     waitAll(std::vector<nixlXferCompletion> &completions,

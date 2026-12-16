@@ -25,7 +25,6 @@
 #include <sys/eventfd.h>
 
 #include "nixl_monitor.h"
-#include "common/nixl_log.h"
 #include "common/scoped_fd.h"
 
 class nixlCompletionMonitor::impl final : public nixlXferCallback {
@@ -65,8 +64,13 @@ public:
         return std::ranges::find(handles_, req) != handles_.end();
     }
 
-    nixl_status_t
-    wait(std::vector<nixlXferCompletion> &completions, std::chrono::milliseconds timeout, bool any);
+    using Deadline = std::chrono::steady_clock::time_point;
+
+    [[nodiscard]] static Deadline
+    makeDeadline(std::chrono::milliseconds timeout);
+
+    [[nodiscard]] nixl_status_t
+    waitUntil(std::vector<nixlXferCompletion> &completions, Deadline deadline, bool any);
 
     void
     attach(nixlXferReqH *req) {
@@ -85,11 +89,7 @@ public:
 
 private:
     void
-    signal() const {
-        if (eventfd_write(fd(), 1) < 0) {
-            NIXL_PERROR << "Failed to write to monitor eventfd";
-        }
-    }
+    signal() const;
 
     const nixlAgent &agent_;
     const nixl::scopedFd fd_;

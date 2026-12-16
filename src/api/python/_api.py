@@ -177,8 +177,8 @@ class nixl_completion_monitor:
 
     A transfer is attached to a monitor by nixl_agent.transfer(handle, monitor=monitor).
     A wait returns the completed handles and detaches them. The monitor never releases
-    a handle. If a signal interrupts a wait, all handles stay attached and the wait
-    raises the signal handler's exception or nixlUnknownError.
+    a handle. A signal interrupts a wait only if its handler raises an exception.
+    In that case, all handles stay attached.
 
     A monitor must be used by one thread only, which posts, waits for and releases
     its transfers. It must stay alive until all its transfers are released.

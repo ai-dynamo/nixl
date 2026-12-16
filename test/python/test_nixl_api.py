@@ -1084,16 +1084,7 @@ def test_completion_monitor_failed_repost(backend_name, monkeypatch, detached):
 
 
 @pytest.mark.timeout(10, method="thread")
-@pytest.mark.parametrize(
-    "handler, error",
-    [
-        (signal.default_int_handler, KeyboardInterrupt),
-        (lambda *_: None, bindings.nixlUnknownError),
-    ],
-)
-def test_completion_monitor_interrupted_wait_all(
-    backend_name, monkeypatch, handler, error
-):
+def test_completion_monitor_interrupted_wait_all(backend_name, monkeypatch):
     if backend_name != "UCX":
         pytest.skip("completion monitors are supported by UCX only")
 
@@ -1122,14 +1113,20 @@ def test_completion_monitor_interrupted_wait_all(
         assert agent.transfer(handle, monitor=monitor) == "PROC"
     assert monitor.size() == 3
 
-    previous = signal.signal(signal.SIGALRM, handler)
+    previous = signal.signal(signal.SIGALRM, signal.default_int_handler)
     timer = signal.setitimer(signal.ITIMER_REAL, 0.02)
     try:
-        with pytest.raises(error):
+        with pytest.raises(KeyboardInterrupt):
             monitor.wait_all(timeout_ms=1000)
         assert monitor.size() == 3
         assert select.select([monitor], [], [], 0)[0] == [monitor]
-        assert monitor.wait_all(timeout_ms=10) == [(first, "DONE")]
+
+        ticks = []
+        signal.signal(signal.SIGALRM, lambda *_: ticks.append(True))
+        start = time.monotonic()
+        signal.setitimer(signal.ITIMER_REAL, 0.02, 0.02)
+        assert monitor.wait_all(timeout_ms=100) == [(first, "DONE")]
+        assert ticks and time.monotonic() - start >= 0.1
         assert monitor.size() == 2
         assert monitor.wait_any(timeout_ms=0) == []
     finally:
