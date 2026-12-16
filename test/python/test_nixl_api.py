@@ -980,7 +980,7 @@ def test_leaked_xfer_handle_is_queued_on_the_agent(one_empty_agent, monkeypatch)
     """
 
     class FailingNative:
-        def createXferReq(self, *args):
+        def createXferReq(self, *args, **kwargs):
             return 0xDEAD
 
         def releaseXferReq(self, handle):
