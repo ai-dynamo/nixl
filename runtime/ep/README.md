@@ -118,6 +118,10 @@ Attention ranks call `dispatch_send` with tokens and routes and use its handle
 with `combine_recv`. FFN ranks call `dispatch_recv`, apply routing weights to
 their expert outputs, and return BF16 replies with `combine_send`.
 
+In direct AFD, dispatch writes to FFNs and combine writes to Attention ranks.
+The first combine immediately following dispatch can skip READY at any batch
+size. Consecutive combines and intervening barriers restore the handshake.
+
 The directional calls support the same stream and event controls as regular EP.
 Use `previous_event_before_epilogue` on receive calls. FFNs can accumulate
 per-expert counts and zero expanded padding through `dispatch_recv`.
