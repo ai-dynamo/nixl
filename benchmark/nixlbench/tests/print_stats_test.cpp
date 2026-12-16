@@ -120,4 +120,45 @@ TEST(PrintStatsTest, MultiRankSgPairwiseIsNotScaled) {
     EXPECT_DOUBLE_EQ(reportedBandwidth("SG", "pairwise", 2, 4), 1.0);
 }
 
+xferMetricStats
+latencies(int n) {
+    xferMetricStats stats;
+    // Added in reverse so the percentile methods have to sort.
+    for (int i = n; i >= 1; --i) {
+        stats.add(i);
+    }
+    return stats;
+}
+
+// pXX is the sorted sample at index ceil(XX * n / 100) - 1 (nearest rank), as in kvbench.
+TEST(XferMetricStatsTest, PercentilesUseNearestRank) {
+    auto s10 = latencies(10);
+    EXPECT_DOUBLE_EQ(s10.p90(), 9);
+    EXPECT_DOUBLE_EQ(s10.p95(), 10);
+    EXPECT_DOUBLE_EQ(s10.p99(), 10);
+
+    auto s20 = latencies(20);
+    EXPECT_DOUBLE_EQ(s20.p90(), 18);
+    EXPECT_DOUBLE_EQ(s20.p95(), 19);
+    EXPECT_DOUBLE_EQ(s20.p99(), 20);
+
+    auto s100 = latencies(100);
+    EXPECT_DOUBLE_EQ(s100.p90(), 90);
+    EXPECT_DOUBLE_EQ(s100.p95(), 95);
+    EXPECT_DOUBLE_EQ(s100.p99(), 99);
+
+    auto s1000 = latencies(1000);
+    EXPECT_DOUBLE_EQ(s1000.p99(), 990);
+}
+
+TEST(XferMetricStatsTest, PercentilesOfOneOrNoSamples) {
+    auto one = latencies(1);
+    EXPECT_DOUBLE_EQ(one.p90(), 1);
+    EXPECT_DOUBLE_EQ(one.p99(), 1);
+
+    xferMetricStats empty;
+    EXPECT_DOUBLE_EQ(empty.p90(), 0);
+    EXPECT_DOUBLE_EQ(empty.p99(), 0);
+}
+
 } // namespace
