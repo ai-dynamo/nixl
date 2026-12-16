@@ -186,3 +186,18 @@ def test_libnvvm_keeps_pointer_alignment():
     )
     body = "  %v = load i32, ptr %p, align 16\n  ret ptr %p\n}\n"
     assert clean_ir(signature + " align 2 {\n" + body) == signature + " {\n" + body
+
+
+def test_libnvvm_removes_only_bare_llvm22_optimization_attribute():
+    clean_ir = runpy.run_path(str(ROOT / "src/bindings/cute/build.py"))["clean_ir"]
+    text = (
+        'attributes #8 = { nocreateundeforpoison nounwind "message"="keep nocreateundeforpoison text" }\n'
+        "attributes #9 = { nocreateundeforpoison_extra nounwind }\n"
+        "@nocreateundeforpoison = external global i8\n"
+    )
+    expected = (
+        'attributes #8 = {  nounwind "message"="keep nocreateundeforpoison text" }\n'
+        "attributes #9 = { nocreateundeforpoison_extra nounwind }\n"
+        "@nocreateundeforpoison = external global i8\n"
+    )
+    assert clean_ir(text) == expected

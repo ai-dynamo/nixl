@@ -60,8 +60,10 @@ CuTe selects bitcode for the kernel's compile target, including an explicit
 If the wheel lacks that target, compilation reports which targets it contains.
 
 Meson uses `build.py` to prepare bitcode for libNVVM and tracks included headers.
-The default LLVM 22 tool directory is `/usr/lib/llvm-22/bin`. Use
-`-Dcute_llvm_path=...` for another installation that supports the requested targets.
+The default LLVM 22 compiler and optimizer directory is `/usr/lib/llvm-22/bin`.
+Set `-Dcute_llvm_path=...` to use another matching installation. CuTe's bitcode
+reader requires LLVM 21-compatible assembly; set `-Dcute_llvm_as=...` if the
+LLVM 21 assembler is outside `/usr/lib/llvm-21/bin/llvm-as`.
 For a backend wheel, pass the same setup options to `python -m build --wheel`
 using `-Csetup-args=-D...`; the bitcode is included in its installation manifest.
 
