@@ -55,6 +55,11 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--depfile", type=Path)
     args = parser.parse_args()
+    version = subprocess.run(
+        [str(args.llvm_as), "--version"], check=True, text=True, capture_output=True
+    ).stdout
+    if not re.search(r"\bLLVM version 21\.", version):
+        parser.error(f"--llvm-as requires LLVM 21; got: {version.strip()}")
     here = Path(__file__).resolve().parent
     root = here.parents[2]
     output = args.output or here / f"libnixl_device_{args.arch}.bc"
