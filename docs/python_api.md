@@ -35,23 +35,15 @@ pip install .
 
 ## Waiting for transfers
 
-Use a backend with `COMPLETION` support, such as UCX with the progress thread enabled.
-Post, wait and release on the same thread.
-
-```python
-from nixl import nixl_completion_monitor
-
-monitor = nixl_completion_monitor(agent)
-for handle in handles:
-    agent.transfer(handle, monitor=monitor)
-while monitor.size():
-    for handle, state in monitor.wait_any():
-        print(handle, state)  # "DONE" or "ERR"
-```
+Use `nixl_completion_monitor` with a backend that supports `COMPLETION`, such as
+UCX with the progress thread enabled. Post, wait and release on the same thread.
 
 `wait_any()` returns all ready handles as soon as one completes. `wait_all()` waits
 for all handles. Both detach the handles they return, even on timeout. When
 `monitor.fd()` becomes readable, call `monitor.wait_any(timeout_ms=0)` to collect results.
+
+See [expanded_two_peers.py](../examples/python/expanded_two_peers.py) for an example
+that uses one monitor for several batches of transfers.
 
 ## Waiting for notifications
 
