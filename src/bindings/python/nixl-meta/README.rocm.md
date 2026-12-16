@@ -77,8 +77,8 @@ The wheel holds one build of NIXL, called a backend, for each supported ROCm
 version. `import nixl` uses the backend for the first ROCm it finds, in this
 order:
 
-1. The ROCm already loaded in the process. AMD's PyTorch loads its pip ROCm,
-   and `import nixl` imports PyTorch when it is installed.
+1. The ROCm already loaded in the process, for example by an earlier
+   `import torch` of AMD's PyTorch, which loads its pip ROCm.
 2. The ROCm version an imported PyTorch was built for (the `+rocm<X.Y.Z>` in
    its version), for a PyTorch that bundles its own ROCm.
 3. `$ROCM_PATH`.
@@ -92,15 +92,22 @@ one.
 `import nixl` also loads the HIP runtime of the ROCm it found, so
 `LD_LIBRARY_PATH` does not have to name it.
 
+`import nixl` does not import PyTorch to find ROCm. A ROCm PyTorch that is
+installed but not imported is imported only when none of the places above has a
+ROCm: such a PyTorch bundles its own ROCm, and importing it loads that ROCm,
+which `import nixl` then uses.
+
 With several ROCm versions installed, set `ROCM_PATH` to the one to use:
 
 ```bash
 export ROCM_PATH=/opt/rocm/core-<X.Y>
 ```
 
-`ROCM_PATH` only takes effect when no ROCm is loaded yet. With AMD's PyTorch
-installed, `import nixl` uses the ROCm of that PyTorch: to change the ROCm
-version, install the PyTorch for that version.
+`ROCM_PATH` only takes effect when no ROCm is loaded yet and PyTorch has not
+been imported. If your program imports AMD's PyTorch before `nixl`, `import
+nixl` uses the ROCm that PyTorch loaded: to change the ROCm version, install the
+PyTorch for that version. A PyTorch that is installed and not imported does not
+override `ROCM_PATH`.
 
 ## Troubleshooting
 
@@ -111,9 +118,9 @@ version, install the PyTorch for that version.
 - **An error that there is no backend for the detected ROCm version.** That
   ROCm version is not supported. The message says where the version was read
   from:
-  - PyTorch, or a loaded HIP runtime: the process already uses that ROCm, and
-    `ROCM_PATH` does not change it. Install the PyTorch for a supported ROCm
-    version.
+  - An imported PyTorch, or a loaded HIP runtime: the process already uses that
+    ROCm, and `ROCM_PATH` does not change it. Install the PyTorch for a
+    supported ROCm version.
   - A directory: if it is not the ROCm you meant to use, set `ROCM_PATH`.
 - **An error that a CUDA build of PyTorch was found.** `torch` was installed
   from PyPI. Run `pip uninstall torch`, then the command for your ROCm version

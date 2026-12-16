@@ -107,7 +107,7 @@ pip install nixl-rocm
 If `import nixl` then fails, or warns that it could not tell which ROCm install to use, the usual causes are:
 
 - No ROCm install was found, or several versions are installed side by side: set `ROCM_PATH` to your ROCm install.
-- The ROCm version found is not supported. The error says where the version was read from. If that is PyTorch, install AMD's PyTorch for a supported ROCm version; `ROCM_PATH` does not change it.
+- The ROCm version found is not supported. The error says where the version was read from. If that is an imported PyTorch or a loaded HIP runtime, the process already uses that ROCm and `ROCM_PATH` does not change it: install AMD's PyTorch for a supported ROCm version.
 - A CUDA build of PyTorch was found: `torch` was installed from PyPI. Replace it with AMD's ROCm build; the error lists the command for each ROCm version.
 - `nixl` and `nixl-rocm` are both installed: they cannot share an environment.
 
