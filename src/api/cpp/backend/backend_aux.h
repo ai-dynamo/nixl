@@ -209,10 +209,15 @@ public:
         : nixlStrideDesc(addr, len, dev_id, stride, count),
           metadataP(metadata) {}
 
+    [[nodiscard]] uintptr_t
+    addrAt(size_t idx) const noexcept {
+        return addr + static_cast<uintptr_t>(idx - start_idx) * stride;
+    }
+
     void
     getMetaDesc(nixlMetaDesc &desc, size_t idx, size_t size) const noexcept {
         // TODO: Use nixlMetaDesc once it's inlined (API breaking release)
-        desc.addr = addr + static_cast<uintptr_t>(idx - start_idx) * stride;
+        desc.addr = addrAt(idx);
         desc.len = len * size;
         desc.devId = devId;
         desc.metadataP = metadataP;

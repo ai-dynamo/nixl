@@ -182,6 +182,7 @@ public:
     }
 
     // Input ranges are in pairs. Output indices and statistics start at zero for each traversal.
+    // The callback receives the output index, each run with its flat index, and the block count.
     template<typename impl>
     [[nodiscard]] nixlXferPrepResult
     forEach(impl &&desc_impl, size_t offset = 0, size_t count = std::dynamic_extent) const {
@@ -221,8 +222,6 @@ nixlIndexDescs::mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
     const nixlMetaStrideDesc *remote_run = nullptr;
     bool dense = false;
     nixlContinuationBitmap bitmap(local, remote, desc_count);
-    nixlMetaDesc local_desc;
-    nixlMetaDesc remote_desc;
 
     nixlXferPrepResult result{NIXL_SUCCESS};
     size_t seq_count = 1;
@@ -265,10 +264,8 @@ nixlIndexDescs::mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
             seq_count = bitmap.countSequence(i, cap);
         }
 
-        local_run->getMetaDesc(local_desc, local_idx, seq_count);
-        remote_run->getMetaDesc(remote_desc, remote_idx, seq_count);
         result.totalBytes += local_run->len * seq_count;
-        desc_impl(result.descCount++, local_desc, remote_desc);
+        desc_impl(result.descCount++, *local_run, local_idx, *remote_run, remote_idx, seq_count);
     }
     return result;
 }

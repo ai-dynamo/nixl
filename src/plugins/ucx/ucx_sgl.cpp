@@ -28,7 +28,14 @@ namespace {
 // the rkey are looked up only when the metadata changes.
 struct sglDescImpl {
     void
-    operator()(size_t entry, const nixlMetaDesc &local, const nixlMetaDesc &remote) {
+    operator()(size_t entry,
+               const nixlMetaStrideDesc &local,
+               size_t local_idx,
+               const nixlMetaStrideDesc &remote,
+               size_t remote_idx,
+               size_t count) {
+        const size_t length = local.len * count;
+
         if (local.metadataP != localMd) [[unlikely]] {
             localMd = local.metadataP;
             memh = static_cast<nixlUcxPrivateMetadata *>(localMd)->getMem().getMemh();
@@ -40,9 +47,9 @@ struct sglDescImpl {
             rkey = md->getRkey(workerId).get();
         }
 
-        localAddrs[entry] = reinterpret_cast<void *>(local.addr);
-        remoteAddrs[entry] = remote.addr;
-        lengths[entry] = local.len;
+        localAddrs[entry] = reinterpret_cast<void *>(local.addrAt(local_idx));
+        remoteAddrs[entry] = remote.addrAt(remote_idx);
+        lengths[entry] = length;
         memhs[entry] = memh;
         rkeys[entry] = rkey;
     }
