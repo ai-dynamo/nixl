@@ -145,7 +145,8 @@ def find_rocm() -> RocmInstall | None:
         try:
             importlib.import_module("torch")
         except ImportError:
-            return None
+            # It may have loaded its HIP runtime before it failed.
+            pass
         install = _find_rocm()
     return install
 
