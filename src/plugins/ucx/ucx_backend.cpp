@@ -30,10 +30,12 @@
 #include "tracing/backend_trace.h"
 
 #include <array>
+#include <absl/cleanup/cleanup.h>
 #include <bit>
 #include <cstdint>
 #include <optional>
 #include <string.h>
+#include <utility>
 #include "absl/strings/str_split.h"
 
 #include "device/device_memview.h"
@@ -75,7 +77,11 @@ errHandlingModeFromParams(const nixl_b_params_t *custom_params) {
 
 // The descriptors go straight to the SGL, so the capability follows the SGL offload
 [[nodiscard]] nixl_backend_capability_t
-rawDescsCapability(const nixl_b_params_t *custom_params) {
+rawDescsCapability(const nixl_b_params_t *custom_params,
+                   std::optional<ucs_memory_type_t> required_device_type) {
+    if (required_device_type) {
+        return nixl_backend_capability_t::NONE;
+    }
     return sglEnabledFromConfig(errHandlingModeFromParams(custom_params)) ?
         nixl_backend_capability_t::PREP_RAW_DESCS :
         nixl_backend_capability_t::NONE;
@@ -108,7 +114,8 @@ deviceApiEnabledFromParams(const nixl_b_params_t *custom_params) {
  *****************************************/
 
 std::unique_ptr<nixlUcxEngine>
-nixlUcxEngine::create(const nixlBackendInitParams &init_params) {
+nixlUcxEngine::create(const nixlBackendInitParams &init_params,
+                      std::optional<ucs_memory_type_t> required_device_type) {
     nixlUcxEngine *engine;
     const size_t num_threads =
         nixl::getBackendParamDefaulted(init_params.customParams, "num_threads", 0u);
@@ -123,30 +130,38 @@ nixlUcxEngine::create(const nixlBackendInitParams &init_params) {
             nixl::throwRuntimeError(
                 "num_threads is not supported with device_proxy=true; use proxy_thread_count");
         }
+        if (required_device_type) {
+            nixl::throwRuntimeError(
+                "A required device memory type is not supported with device_proxy=true");
+        }
         if (!deviceApiEnabledFromParams(init_params.customParams)) {
             nixl::throwRuntimeError(nixl_ucx_device_api_param_name,
                                     "=none is not supported with device_proxy=true");
         }
         engine = new nixl::ucx::proxyEngine(init_params, proxy_config);
     } else if (num_threads > 0) {
-        engine = new nixlUcxThreadPoolEngine(init_params, num_threads);
+        engine = new nixlUcxThreadPoolEngine(init_params, num_threads, required_device_type);
     } else if (init_params.enableProgTh) {
-        engine = new nixlUcxThreadEngine(init_params);
+        engine = new nixlUcxThreadEngine(init_params, 0, required_device_type);
     } else {
-        engine = new nixlUcxEngine(init_params);
+        engine = new nixlUcxEngine(
+            init_params, 0, nixl_backend_capability_t::NONE, required_device_type);
     }
     return std::unique_ptr<nixlUcxEngine>(engine);
 }
 
 nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
                              size_t num_dedicated_workers,
-                             nixl_backend_capability_t extra_capabilities)
+                             nixl_backend_capability_t extra_capabilities,
+                             std::optional<ucs_memory_type_t> required_device_type)
     : nixlBackendEngine(&init_params,
                         nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::LOCAL |
                             nixl_backend_capability_t::NOTIF |
                             nixl_backend_capability_t::TRACE_CONTEXT |
                             nixl_backend_capability_t::NOTIF_CALLBACK |
-                            rawDescsCapability(init_params.customParams) | extra_capabilities),
+                            rawDescsCapability(init_params.customParams, required_device_type) |
+                            extra_capabilities),
+      requiredDeviceType_(required_device_type),
       errHandlingMode_(errHandlingModeFromParams(init_params.customParams)),
       sharedWorkerIndex_(1),
       sglEnabled_(supportsCapability(nixl_backend_capability_t::PREP_RAW_DESCS)),
@@ -156,7 +171,8 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
     std::vector<std::string> devs; /* Empty vector */
     nixl_b_params_t *custom_params = init_params.customParams;
 
-    if (const auto opt = nixl::getBackendParamOptional<std::string>(custom_params, "device_list")) {
+    if (const auto opt = nixl::getBackendParamOptional<std::string>(custom_params, "device_list");
+        opt && !opt->empty()) {
         devs = absl::StrSplit(*opt, ", ");
     }
 
@@ -199,9 +215,12 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
                                           localAgent,
                                           vram_memtype_hint_policy,
                                           errHandlingMode_,
-                                          deviceApiEnabled_);
+                                          deviceApiEnabled_,
+                                          requiredDeviceType_);
 
-    uc->warnAboutHardwareSupportMismatch();
+    if (!requiredDeviceType_) {
+        uc->warnAboutHardwareSupportMismatch();
+    }
 
     workers_.reserve(num_workers);
     for (size_t i = 0; i < numSharedWorkers_; i++) {
@@ -289,24 +308,35 @@ nixl_status_t nixlUcxEngine::loadRemoteConnInfo (const std::string &remote_agent
 /****************************************
  * Memory management
 *****************************************/
-nixl_status_t nixlUcxEngine::registerMem (const nixlBlobDesc &mem,
-                                          const nixl_mem_t &nixl_mem,
-                                          nixlBackendMD* &out)
-{
-    auto priv = std::make_unique<nixlUcxPrivateMetadata>();
-
-    // TODO: Add nixl_mem check?
-    const int ret = uc->memReg((void*) mem.addr, mem.len, priv->mem, nixl_mem);
-    if (ret) {
+nixl_status_t
+nixlUcxEngine::registerMem(const nixlBlobDesc &mem,
+                           const nixl_mem_t &nixl_mem,
+                           nixlBackendMD *&out) {
+    out = nullptr;
+    try {
+        if (requiredDeviceType_) {
+            const auto status = nixl::ucx::validateMemoryDescriptor(mem, nixl_mem);
+            if (status != NIXL_SUCCESS) {
+                return status;
+            }
+        }
+        auto priv = std::make_unique<nixlUcxPrivateMetadata>();
+        if (uc->memReg(reinterpret_cast<void *>(mem.addr), mem.len, priv->mem, nixl_mem) != 0) {
+            return NIXL_ERR_BACKEND;
+        }
+        auto rollback = absl::MakeCleanup([&]() noexcept { uc->memDereg(priv->mem); });
+        priv->rkeyStr = uc->packRkey(priv->mem);
+        if (priv->rkeyStr.empty()) {
+            return NIXL_ERR_BACKEND;
+        }
+        std::move(rollback).Cancel();
+        out = priv.release();
+        return NIXL_SUCCESS;
+    }
+    catch (const std::exception &error) {
+        NIXL_ERROR << "Memory registration failed: " << error.what();
         return NIXL_ERR_BACKEND;
     }
-    priv->rkeyStr = uc->packRkey(priv->mem);
-
-    if (priv->rkeyStr.empty()) {
-        return NIXL_ERR_BACKEND;
-    }
-    out = priv.release();
-    return NIXL_SUCCESS;
 }
 
 nixl_status_t nixlUcxEngine::deregisterMem (nixlBackendMD* meta)
@@ -349,6 +379,10 @@ nixl_status_t
 nixlUcxEngine::internalMDHelper (const nixl_blob_t &blob,
                                  const std::string &agent,
                                  nixlBackendMD* &output) {
+    output = nullptr;
+    if (blob.empty()) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
     try {
         const auto it = remoteConnMap.find(agent);
 
@@ -367,7 +401,7 @@ nixlUcxEngine::internalMDHelper (const nixl_blob_t &blob,
             it->second, makePublicMetadataRkeys(it->second, workers_.size(), blob.data()));
         return NIXL_SUCCESS;
     }
-    catch (const std::runtime_error &e) {
+    catch (const std::exception &e) {
         NIXL_ERROR << e.what();
         return NIXL_ERR_BACKEND;
     }
@@ -387,6 +421,17 @@ nixl_status_t nixlUcxEngine::loadRemoteMD (const nixlBlobDesc &input,
                                            const std::string &remote_agent,
                                            nixlBackendMD* &output)
 {
+    output = nullptr;
+    // Stock UCX registers a zero-length DRAM_SEG and packs a key for it. Rejecting
+    // that descriptor here fails the whole metadata import, including real buffers.
+    if (requiredDeviceType_) {
+        if (!nixl::ucx::validMemoryRange(input.addr, input.len)) {
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        if (nixl_mem != DRAM_SEG && nixl_mem != VRAM_SEG) {
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
+    }
     return internalMDHelper(input.metaInfo, remote_agent, output);
 }
 
@@ -935,6 +980,9 @@ nixl_status_t
 nixlUcxEngine::prepMemView(const nixl_remote_meta_dlist_t &dlist,
                            nixlMemViewH &mvh,
                            const nixl_opt_b_args_t *opt_args) const {
+    if (requiredDeviceType_) {
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
     return prepMemViewImpl(dlist, mvh, opt_args, "remote");
 }
 
@@ -942,6 +990,9 @@ nixl_status_t
 nixlUcxEngine::prepMemView(const nixl_meta_dlist_t &dlist,
                            nixlMemViewH &mvh,
                            const nixl_opt_b_args_t *opt_args) const {
+    if (requiredDeviceType_) {
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
     return prepMemViewImpl(dlist, mvh, opt_args, "local");
 }
 
