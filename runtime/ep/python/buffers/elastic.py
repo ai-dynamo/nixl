@@ -56,7 +56,8 @@ class EPHandle:
         num_unaligned_recv_tokens_per_expert: the actual (unaligned) number of tokens received per local
             expert, shape `[num_experts_per_rank]` with `torch.int`, in both compact and expanded layouts.
         recv_src_metadata: source token indices and buffer slot indices.
-        token_metadata_at_forward: per-channel hybrid forwarding metadata; empty when `max_num_scaleout_ranks` is one.
+        token_metadata_at_forward: hybrid forwarding metadata. Single-domain buffers use one device integer
+            for the collective batch-size decision when the per-rank token capacity exceeds 256, otherwise empty.
         channel_linked_list: per-channel hybrid linked list over scaleup peers; empty when `max_num_scaleout_ranks` is one.
         num_recv_tokens: the actual receive count with CPU synchronization; otherwise the declared maximum world's capacity.
         num_recv_tokens_device: 0-d `torch.int` device view of the real count, valid without a CPU sync and in graphs.
@@ -227,6 +228,13 @@ class EPHandle:
             ]
 
 
+def _validate_buffer_size_options(num_topk: int, num_zero_copy_slots: int) -> None:
+    if type(num_topk) is not int or not 1 <= num_topk <= 32:
+        raise ValueError("num_topk must be an integer between 1 and 32")
+    if type(num_zero_copy_slots) is not int or num_zero_copy_slots < 0:
+        raise ValueError("num_zero_copy_slots must be a nonnegative integer")
+
+
 class ElasticBuffer:
     """
     The elastic communication buffer, which supports:
@@ -283,6 +291,7 @@ class ElasticBuffer:
         num_gpu_timeout_secs: int = 100,
         explicitly_destroy: bool = False,
         num_launch_sms: int = 24,
+        num_zero_copy_slots: int = 1,
     ):
         """
         Initialize this rank's buffer without accessing a Store or waiting for peers.
@@ -311,6 +320,9 @@ class ElasticBuffer:
             deterministic: whether to sort received tokens deterministically (eager execution only).
             allow_multiple_reduction: whether to allow multiple reductions in combine.
             prefer_overlap_with_compute: whether to prefer overlapping communication with compute.
+            num_zero_copy_slots: registered output slots for automatic zero-copy dispatch (default 1; 0 disables it).
+                Use 2 for double buffering and select a slot with `dispatch(zero_copy_slot=...)`.
+                Must match across peers. Slots are reserved only when capacity exceeds 1024 tokens per rank.
             store: required Store used by default for `connect_ranks`; not accessed during construction.
             num_cpu_timeout_secs: timeout for CPU synchronization, in seconds.
             num_gpu_timeout_secs: timeout for GPU operations, in seconds.
@@ -338,6 +350,7 @@ class ElasticBuffer:
             or num_launch_sms % 2
         ):
             raise ValueError("num_launch_sms must be an even integer between 2 and 64")
+        _validate_buffer_size_options(num_topk, num_zero_copy_slots)
         self._num_launch_sms = num_launch_sms
         self.num_experts_per_rank = num_experts_per_rank
         self.world_rank = world_rank
@@ -351,22 +364,11 @@ class ElasticBuffer:
         self.deterministic = deterministic
         self.store = store
 
-        num_bytes = self.get_buffer_size_hint(
-            max_num_scaleout_ranks,
-            max_num_scaleup_ranks,
-            num_max_tokens_per_rank,
-            hidden,
-            num_topk,
-            use_fp8_dispatch,
-            allow_multiple_reduction,
-        )
-        self.num_bytes = num_bytes
         self.num_max_tokens_per_rank = num_max_tokens_per_rank
 
         num_nixl_channels = int(os.getenv("NIXL_EP_NIXL_NUM_CHANNELS", 64))
         self.explicitly_destroy = explicitly_destroy
         self.runtime = _C.ElasticBuffer(
-            num_bytes,
             allow_multiple_reduction,
             use_fp8_dispatch,
             prefer_overlap_with_compute,
@@ -380,7 +382,12 @@ class ElasticBuffer:
             uuid.uuid4().hex,
             num_experts_per_rank,
             num_launch_sms,
+            num_max_tokens_per_rank,
+            hidden,
+            num_topk,
+            num_zero_copy_slots,
         )
+        self.num_bytes = self.runtime.num_bytes
         # Complete local initialization before callers use the buffer on another stream.
         torch.cuda.synchronize()
 
@@ -411,9 +418,11 @@ class ElasticBuffer:
         num_topk: int,
         use_fp8_dispatch: bool = False,
         allow_multiple_reduction: bool = True,
+        *,
+        num_zero_copy_slots: int = 1,
     ) -> int:
         """
-        Query the communication buffer size (excluding workspace) for the declared maximum world, without constructing a buffer.
+        Query the communication buffer and output-slot size (excluding workspace) without constructing a buffer.
 
         Arguments:
             max_num_scaleout_ranks: the maximum number of NVLink domains.
@@ -423,12 +432,12 @@ class ElasticBuffer:
             num_topk: required integer from 1 through 32; top-k capacity used for buffer sizing.
             use_fp8_dispatch: size dispatch arenas for FP8/NVFP4 inputs; pass the same value to the constructor.
             allow_multiple_reduction: whether to allow multiple reductions in combine.
+            num_zero_copy_slots: output-slot reservation; pass the constructor's value (default 1).
 
         Returns:
-            size: the communication buffer size in bytes (2 MB-aligned).
+            size: the total buffer size in bytes (2 MB-aligned, excluding workspace).
         """
-        if type(num_topk) is not int or not 1 <= num_topk <= 32:
-            raise ValueError("num_topk must be an integer between 1 and 32")
+        _validate_buffer_size_options(num_topk, num_zero_copy_slots)
         return _C.calculate_elastic_buffer_size(
             max_num_scaleout_ranks,
             max_num_scaleup_ranks,
@@ -437,6 +446,7 @@ class ElasticBuffer:
             num_topk,
             use_fp8_dispatch,
             allow_multiple_reduction,
+            num_zero_copy_slots,
         )
 
     def read_profile(self) -> Dict[str, torch.Tensor]:
@@ -677,6 +687,8 @@ class ElasticBuffer:
         do_expand: bool = False,
         do_zero_padding: bool = False,
         use_tma_aligned_col_major_sf: bool = False,
+        *,
+        zero_copy_slot: int = 0,
     ) -> Tuple[
         Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
         Optional[torch.Tensor],
@@ -708,7 +720,8 @@ class ElasticBuffer:
             cumulative_local_expert_recv_stats: `[num_experts_per_rank]` with `torch.int`, cumulative physical-slot
                 receive counts. The local slot count and required allocation stay fixed across topology changes,
                 including graph replay; unused slots receive no tokens.
-            num_max_tokens_per_rank: the maximum number of tokens per rank (the constructor's value if not given).
+            num_max_tokens_per_rank: common per-rank capacity for this dispatch (defaults to the constructor value).
+                Actual input lengths may differ across ranks.
             expert_alignment: align the number of tokens received by each local expert to this variable.
             previous_event: the event to wait before actually executing the kernel.
                 If set, `allocate_on_comm_stream` must also be `True`.
@@ -723,6 +736,13 @@ class ElasticBuffer:
             do_zero_padding: whether to zero out the alignment padding slots in the expanded output.
                 Only valid when `do_expand` is True. Ensures alignment gaps between experts are zeroed.
             use_tma_aligned_col_major_sf: whether to use TMA-aligned column-major layout for scale factors (FP8 only).
+            zero_copy_slot: output slot for automatic zero-copy dispatch; all peers select the same slot.
+                Eligible calls have more than 1024 local tokens, compact output with `expert_alignment=1`, row-major scales and
+                deterministic sorting disabled. Outputs and handle source metadata borrow this slot: finish all
+                readers, including combine, before reusing it or destroying the buffer; clone values to retain them.
+                Direct mode skips the copy only when every peer is eligible. Otherwise the copy epilogue fills the
+                same slot, including hybrid replays, so captured graphs can switch modes without changing addresses.
+                Direct zero-copy writes to the slot can begin before `previous_event_before_epilogue` completes.
 
         Returns:
             recv_x: received tokens, the same type and tuple as the input `x`. NVFP4 returns uint8 codes and
@@ -784,6 +804,8 @@ class ElasticBuffer:
             do_expand,
             do_zero_padding,
             use_tma_aligned_col_major_sf,
+            not self.deterministic,
+            zero_copy_slot,
         )
 
         handle = EPHandle(

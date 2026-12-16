@@ -80,6 +80,29 @@ done
 
 kill -9 $REDIS_PID 2>/dev/null || true
 
+# WQS storage backend against the wqs_mock SDK (process-local store, single process, no service).
+# Only when the plugin links the mock: a real SDK (WQS_INC_PATH/WQS_LIB_PATH) needs a live wqsd.
+wqs_store_lib=$(ldd "${NIXL_PLUGIN_DIR}/libplugin_WQS.so" 2>/dev/null | awk '/libwqs_store/ {print $3}')
+if [ -f "${NIXL_PLUGIN_DIR}/libplugin_WQS.so" ] && [ -n "${wqs_store_lib}" ] && grep -q shared_client_mock "${wqs_store_lib}"; then
+    for op_type in READ WRITE; do
+        run_nixlbench_one_worker --backend WQS --op_type $op_type --check_consistency \
+            --wqs_unix_path /unused/wqs_mock --wqs_staging_pool_bytes 8388608
+    done
+    # The plugin's own nixlbench integration test (threads, batches, odd sizes, re-register, hugepage
+    # cases that skip themselves without hugepages), run against the mock.
+    # The test binary is only built when the tree has tests/wqs_integration_test.cpp. gtest exits 0
+    # when the filter matches nothing, so also require that it selects at least one test.
+    wqs_filter='*wqsIntegrationTest*'
+    if [ -x ./bin/nixlbench_tests ] && grep -q '^  ' <<< "$(./bin/nixlbench_tests --gtest_filter="${wqs_filter}" --gtest_list_tests)"; then
+        NIXLBENCH_WQS_MOCK_TEST=1 NIXLBENCH_BINARY=${INSTALL_DIR}/bin/nixlbench \
+            timeout 600 ./bin/nixlbench_tests --gtest_filter="${wqs_filter}"
+    else
+        echo "ERROR: nixlbench_tests is missing or no tests match ${wqs_filter}; skipping WQS integration test" >&2
+    fi
+else
+    echo "WQS plugin not built or not linked to wqs_mock; skipping WQS nixlbench tests"
+fi
+
 if $HAS_GPU ; then
     seg_types="VRAM DRAM"
 else
@@ -236,6 +259,11 @@ run_nixlbench_two_workers_gpunetio() {
 }
 
 if $HAS_GPU ; then
+    # GPUNETIO backends sharing a GPU in one process: destroy one while the others run and transfer.
+    if [ -x ./bin/nixl_gpunetio_teardown_test ]; then
+        timeout --signal=INT --kill-after=15s 180s ./bin/nixl_gpunetio_teardown_test \
+            --ports "$(for _ in 1 2 3 4 5; do get_next_tcp_port; done | paste -sd, -)"
+    fi
     # WRITE first: so far every hang was READ, and CI stops at the first failure
     for op_type in WRITE READ; do
         for initiator in $seg_types; do

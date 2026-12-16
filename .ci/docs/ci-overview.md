@@ -16,6 +16,7 @@ runs on-demand (`workflow_dispatch`, a PR comment, or a cron schedule).
 | [Copyright Checks](#copyright-checks-copyright-checksyml) | GitHub Actions | `pull_request` | Yes |
 | [PR Size Check](#pr-size-check-pr-size-checkyml) | GitHub Actions | `pull_request` | Yes |
 | [Python Checks](#python-checks-python-checksyml) | GitHub Actions | `pull_request` | Yes |
+| [NIXL Store Checks](#nixl-store-checks-store-checksyml) | GitHub Actions | `pull_request` / `push` to `main`, path-filtered | Only for changes to `runtime/store/**`, `src/bindings/rust/**`, or the workflow itself |
 | [Run Pre-Commit Hooks](#run-pre-commit-hooks-pre-commityml) | GitHub Actions | `push`, `pull_request` | Yes |
 | [Claude Code Review](#claude-code-review-claude-reviewyml) | GitHub Actions | `pull_request` (opened/synchronize/reopened) | Yes |
 | [External Contributor](#external-contributor-external_contributoryaml) | GitHub Actions | `pull_request_target` (opened, fork only) | Yes (fork PRs only) |
@@ -72,6 +73,13 @@ All files below live in `.github/workflows/`.
 - **Trigger:** `pull_request`.
 - **What it does:** Runs `.ci/scripts/check_prints.sh` against `./src`, `./test`, `./benchmark`, `./examples/python` to flag stray `print()` calls.
 - **Automatic on every PR:** Yes.
+
+### NIXL Store Checks (`store-checks.yml`)
+- **Trigger:** `pull_request` and `push` to `main`, only when `runtime/store/**`, `src/bindings/rust/**` (the Store builds `nixl-sys` from it) or the workflow file itself change.
+- **Rust workspace:** Checks formatting and runs locked Clippy, build and tests on GitHub-hosted Ubuntu 24.04. It builds the documentation with warnings as errors, checks dependency licenses and crate bans against `runtime/store/deny.toml`, and checks for unused dependencies. The toolchain comes from `runtime/store/rust-toolchain.toml`. With no native NIXL installation, `nixl-sys` builds its stub API and tests that require real NIXL skip themselves.
+- **Python bindings:** Builds a fresh CPython 3.12 wheel, installs it in a clean environment, runs `python/tests` against the test peer, and checks types with strict mypy. The job also runs Clippy and Rust tests with the binding's `python` feature enabled.
+- **Native coverage:** On `/build`, the non-GPU job builds Store against the checkout's NIXL and UCX install and tests an installed Python wheel on one node. A Manager and NSClient round-trip a payload, verify its bytes, clear the key and confirm that a subsequent read returns `MISSING_KEY`. Two-host native CI is planned separately.
+- To run the same smoke locally on Linux, use `runtime/store/scripts/test-native-smoke.sh <install-prefix>` with Rust 1.95, libclang and uv. The prefix must contain NIXL with the UCX plugin. Set `UCX_INSTALL_DIR` if UCX uses a separate prefix. uv selects CPython 3.12 for the wheel and test.
 
 ### Run Pre-Commit Hooks (`pre-commit.yml`)
 - **Trigger:** `push`, `pull_request`.
@@ -210,7 +218,7 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
 - **`CI_IMAGE_TAG`:** Same convention as the other five matrix files (also tags `build_helper_*` and the sanity `*-nixl-base` images). `contrib/Dockerfile.manylinux` is part of the `CI_FILES` list in `cidemo-init.sh`, so changing it (or any other CI file) automatically derives a new `CI_IMAGE_TAG` and rebuilds the cached `wheel_base` image (see [CI_IMAGE_TAG management](#ci_image_tag-management)).
 
 ### `nixl-ci-build-container` (standalone)
-- **Trigger:** Triggered by [`nixl-verification-launcher`](#nixl-verification-launcher-standalone) (builds `nixlbench` and `nixl` targets, on both the default CUDA base image and the PyTorch release image `nvcr.io/nvidia/pytorch:26.09-py3`, ~22:00), or manual run with parameters (`BUILD_TARGET`, `NIXL_VERSION`, `UCX_VERSION`, base image overrides, etc.).
+- **Trigger:** Triggered by [`nixl-verification-launcher`](#nixl-verification-launcher-standalone) (builds `nixlbench` and `nixl` targets, on both the default CUDA base image and the PyTorch release image `nvcr.io/nvidia/pytorch:26.11-py3`, ~22:00), or manual run with parameters (`BUILD_TARGET`, `NIXL_VERSION`, `UCX_VERSION`, base image overrides, etc.).
 - **What it does:** Builds and pushes x86_64/aarch64 NIXL/NIXLBench container images to Artifactory, then sets build metadata properties on each image via the Artifactory REST API. The Push step runs with `set -eo pipefail` so auth or API failures abort the build immediately. `BUILD_UCX_SPCX_PLUGIN` (default on, `nixl` target only) builds the internal UCX spcx plugin against the image's UCX and installs it into the UCX plugin dir; it needs the `svc-nixl-gitlab-token` + `ucx-plugin-gitlab-url` credentials, bound on the Build NIXL step. `BUILD_NIXL_EP` enables EP v1 by default. `BUILD_INFINIA` (default off, `nixl` target only) stages the DDN libs from the `static/infinia-libs` image in Artifactory and builds `libplugin_INFINIA.so` into the image; it is off by default because `build-container.sh` only consumes `--build-infinia` on the manylinux (wheel) path.
 - **Image tag:** `pipeline_start` resolves the NIXL and UCX commits once (`NIXL_SHA`, `UCX_SHA`) and exports `IMAGE_TAG_BASE`; both arches build from those exact commits and tag from that base, and `pipeline_stop` reuses it to name the images. Previously each arch re-resolved UCX independently, so a branch moving mid-build could ship two arches from different UCX commits under one tag.
 - **Completion mail:** When `MAIL_TO` is set, `pipeline_stop` mails the build result, listing the pushed image URLs (and the `-latest` tags when `UPDATE_LATEST`) so the verification team can pull them directly. The list is included only on `SUCCESS` — a failed run may not have pushed, and a link to a missing image is worse than no link.
@@ -229,7 +237,7 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
 
 ### `nixl-verification-launcher` (standalone)
 - **Trigger:** Two cron entries (`parameterized-timer`) or manual run: `H 0 * * * %LAUNCH_TARGET=wheels` and `H 22 * * * %LAUNCH_TARGET=containers`. The pipeline and matrix config (`.ci/jenkins/lib/verification-launcher-matrix.yaml`) run from `ci_refspec` (default `main`).
-- **What it does:** Single scheduler for the unattended verification builds — both build jobs it fires carry no cron of their own. `LAUNCH_TARGET=wheels` fires [`nixl-build-wheel`](#nixl-build-wheel-standalone) once with `NIXL_VERSION=main`. `ci_refspec` is forwarded so a pre-merge test run drives the whole chain from one PR ref; `PUBLISH_DIR` is not passed, so a test run publishes to `verification/` like a scheduled one — pass `PUBLISH_DIR=staging` on a direct `nixl-build-wheel` run instead when that matters. `LAUNCH_TARGET=containers` fires [`nixl-ci-build-container`](#nixl-ci-build-container-standalone) four times — `BUILD_TARGET=nixlbench` and `BUILD_TARGET=nixl`, each on the job's default base image and on the PyTorch release image (`nvcr.io/nvidia/pytorch:26.09-py3`), all with `UPDATE_LATEST=true` (a test run moves the shared `latest` tags too); `ci_refspec` is not forwarded (`build-container` has no such param — it checks out `NIXL_VERSION`). The launcher waits for all the builds it triggers (`wait:true, propagate:false`, in parallel, bounded by a 270-min timeout) and ends `FAILURE` when any of them is not green, sending one consolidated mail with a result table to `MAIL_TO` only on failure; a timeout or manual abort ends `ABORTED` and is reported the same way, with the unfinished builds marked `NO RESULT`. A wheels run is a single build, so the launcher forwards `MAIL_TO` to it and leaves the failure mail (with its reason) to `nixl-build-wheel`, reporting itself only when that build never started (trigger error, still queued at timeout or abort, launcher failure); container builds still send their own result mail. The job is `concurrent: true` so the midnight wheels run is not queued behind a containers run that is still waiting on its builds.
+- **What it does:** Single scheduler for the unattended verification builds — both build jobs it fires carry no cron of their own. `LAUNCH_TARGET=wheels` fires [`nixl-build-wheel`](#nixl-build-wheel-standalone) once with `NIXL_VERSION=main`. `ci_refspec` is forwarded so a pre-merge test run drives the whole chain from one PR ref; `PUBLISH_DIR` is not passed, so a test run publishes to `verification/` like a scheduled one — pass `PUBLISH_DIR=staging` on a direct `nixl-build-wheel` run instead when that matters. `LAUNCH_TARGET=containers` fires [`nixl-ci-build-container`](#nixl-ci-build-container-standalone) four times — `BUILD_TARGET=nixlbench` and `BUILD_TARGET=nixl`, each on the job's default base image and on the PyTorch release image (`nvcr.io/nvidia/pytorch:26.11-py3`), all with `UPDATE_LATEST=true` (a test run moves the shared `latest` tags too); `ci_refspec` is not forwarded (`build-container` has no such param — it checks out `NIXL_VERSION`). The launcher waits for all the builds it triggers (`wait:true, propagate:false`, in parallel, bounded by a 270-min timeout) and ends `FAILURE` when any of them is not green, sending one consolidated mail with a result table to `MAIL_TO` only on failure; a timeout or manual abort ends `ABORTED` and is reported the same way, with the unfinished builds marked `NO RESULT`. A wheels run is a single build, so the launcher forwards `MAIL_TO` to it and leaves the failure mail (with its reason) to `nixl-build-wheel`, reporting itself only when that build never started (trigger error, still queued at timeout or abort, launcher failure); container builds still send their own result mail. The job is `concurrent: true` so the midnight wheels run is not queued behind a containers run that is still waiting on its builds.
 - **Automatic on every PR:** No — cron + manual only.
 
 ### `nixl-build-wheel-release-poller` (standalone)
@@ -303,15 +311,10 @@ always means "run every job".
 
 ### Components
 
-Step one defines a single filtered component, agreed with the developers so
-the skip path is proven on docs-only PRs before any product component is
-wired in. `nixl_ep` and, when it lands, `nixl_store` (which brings its own
-GitHub Actions workflow and should skip most or all Jenkins jobs) are each
-added later as a YAML block here plus a line in the dispatcher's job table.
-
 | Component | Covers | Why |
 |---|---|---|
 | `docs` | `docs/**`, `fern/**`, `.ci/docs/**` (this file), and `*.md` anywhere a more specific entry does not claim it, i.e. the root-level `ATTRIBUTIONS-*.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `SECURITY.md` | a docs-only PR runs no Jenkins job; Markdown inside `src/`, `examples/` etc. stays with `all` because those entries are more specific |
+| `nixl_store` | `runtime/store/**`, `.github/workflows/store-checks.yml`, `.gitlab/test_store_smoke.sh` | runs the non-GPU job, including its Store smoke step |
 | `all` | one entry per top-level directory and root file, plus `/README.md` | runs every job; the root README is pulled back out of `docs` because `pyproject.toml` embeds it in the wheel, so renaming or deleting it must build on main |
 
 `CODEOWNERS` routes `.ci/path-filters.yaml` to `@ai-dynamo/nixl-devops` on
@@ -338,12 +341,11 @@ duplicate component key, unsupported glob) with exit code 2 and the reason.
 
 The dispatcher's `leafJobs` map carries the components each job cares about.
 A job runs when the PR's component set contains `all` or any of the job's
-components; `[]` means a core job that runs only on `all`. In step one every
-job is core, so `docs` maps to nothing:
+components; `[]` means a core job that runs only on `all`. The `docs` component selects no leaf job.
 
 | Branch | Job | Components |
 |---|---|---|
-| `non-gpu` | `nixl-ci-non-gpu` | `[]` |
+| `non-gpu` | `nixl-ci-non-gpu` | `[nixl_store]` |
 | `gpu` | `nixl-ci-gpu` | `[]` |
 | `cmx` | `nixl-ci-cmx` | `[]` |
 | `dl-gpu` | `nixl-ci-dl-gpu` | `[]` |
@@ -376,6 +378,8 @@ run.
 | PR touches | Component set | Runs | Statuses |
 |---|---|---|---|
 | `docs/...` or `CONTRIBUTING.md` only | `docs` | nothing | 10 green "Skipped by path filter: PR touches docs", `blossom-ci` green `NIXL CI ended: ran 0/10 jobs (docs)` |
+| `runtime/store/...` only | `nixl_store` | non-GPU job, including Store smoke | other 9 jobs skipped |
+| `runtime/store/...` + core code | `nixl_store`, `all` | all 10, including Store smoke | as before |
 | root `README.md` only | `all` (`/README.md`) | all 10 | as before |
 | `docs/...` + `src/core/...` | `docs`, `all` | all 10 | as before |
 | `.ci/path-filters.yaml` only | `all` (`.ci/**`) | all 10 | as before |

@@ -150,7 +150,8 @@ impl NsClientRuntime {
             local_allocators
                 .into_iter()
                 .map(|segment| {
-                    let registered = &local_segments[&segment.segment_id()];
+                    let id = segment.segment_id();
+                    let registered = &local_segments[&id];
                     (
                         segment,
                         registered.region().pool_epoch(),
@@ -402,12 +403,9 @@ fn build_local_allocator(
 /// Builds the slot arena of region `region_id` from its slot geometry.
 fn region_arena(region_id: RegionId, geometry: &SlotGeometry) -> Result<RegionArena, CoreError> {
     match geometry {
-        SlotGeometry::Buddy {
-            first_slot_index,
-            layout,
-        } => Ok(RegionArena::Buddy(buddy_arena(
+        SlotGeometry::Buddy { layout } => Ok(RegionArena::Buddy(buddy_arena(
             region_id,
-            *first_slot_index,
+            SlotIndex::new(0),
             layout,
         )?)),
         SlotGeometry::SizeClasses(classes) => Ok(RegionArena::SizeClasses(size_class_arena(
@@ -782,7 +780,6 @@ mod tests {
     #[test]
     fn local_allocator_covers_only_live_segments() {
         let local = |id| SegmentId::try_new(id, AllocationAuthority::NsClient).unwrap();
-        let first = SlotIndex::FIRST_LOCAL.get();
         let classes = |first_index: u64, count| {
             vec![(
                 SizeClassId::new(1),
@@ -804,16 +801,8 @@ mod tests {
             AllocatorConfig::SizeClasses {
                 staging_classes: classes(0, 1),
                 client_slot_layout: ClientSlotLayout::try_new(vec![
-                    crate::SegmentSlotLayout::new(
-                        local(10),
-                        crate::SlotIndexRange::try_new(SlotIndex::new(first), 2).unwrap(),
-                        classes(first, 2),
-                    ),
-                    crate::SegmentSlotLayout::new(
-                        local(20),
-                        crate::SlotIndexRange::try_new(SlotIndex::new(first + 2), 2).unwrap(),
-                        classes(first + 2, 2),
-                    ),
+                    crate::SegmentSlotLayout::new(local(10), classes(0, 2)),
+                    crate::SegmentSlotLayout::new(local(20), classes(0, 2)),
                 ])
                 .unwrap(),
             },
@@ -872,11 +861,7 @@ mod tests {
         assert_eq!(counts[0].0, local(20));
         let slot = slots.propose(PeerId::new(1), 100).unwrap();
         assert_eq!(slot.range().region_id(), RegionId::new(3));
-        // Segment 10 has three blocks: its 128-byte block and the halves.
-        assert_eq!(
-            slot.slot_ref().slot_id().slot_index(),
-            SlotIndex::new(SlotIndex::FIRST_LOCAL.get() + 3)
-        );
+        assert_eq!(slot.slot_ref().allocation_serial().get(), 1);
         assert_eq!(slots.counts()[0].1.allocated_bytes, 128);
         slots.release_unpublished(slot);
         assert_eq!(slots.counts()[0].1.allocated_bytes, 0);
@@ -939,7 +924,6 @@ mod tests {
     #[test]
     fn buddy_local_allocator_covers_only_live_segments() {
         let local = |id| SegmentId::try_new(id, AllocationAuthority::NsClient).unwrap();
-        let first = SlotIndex::FIRST_LOCAL.get();
         let segment = |id, region| {
             SegmentConfig::try_new(
                 local(id),
@@ -967,8 +951,7 @@ mod tests {
         );
         let allocation = allocator.allocate_local(local(20), 1).unwrap();
         assert_eq!(allocation.region_id(), RegionId::new(3));
-        // Segment 10 comes first in ID order and has 128 one-byte blocks.
-        assert_eq!(allocation.slot_index(), SlotIndex::new(first + 128));
+        assert_eq!(allocation.slot_index(), SlotIndex::new(0));
         allocator.release_local(allocation).unwrap();
         assert_eq!(
             allocator.local_segment_ids().collect::<Vec<_>>(),

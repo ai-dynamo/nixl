@@ -7,7 +7,8 @@
 use super::{NsClientProcess, assert_reads, status};
 use nixl_store_nsconnector::{
     CompletionStatus, Connector, CopyDetail, CopyError, CopyFunction, CopyMode, GetDisposition,
-    IdentifierLimits, ItemResult, LocalFailure, Namespace, OperationHandle, Options, RefusalDetail,
+    IdentifierLimits, ItemResult, LocalFailure, MemoryType, Namespace, OperationHandle, Options,
+    RefusalDetail,
 };
 use std::{
     path::Path,
@@ -75,7 +76,7 @@ fn explicit_callbacks(socket: &Path, nsclient: &NsClientProcess) {
         let own = connector.clone();
         let other = other.clone();
         let calls = calls.clone();
-        Arc::new(move |source, destination| {
+        Arc::new(move |source, mut destination| {
             assert_ne!(std::thread::current().id(), caller);
             assert_eq!(own.size_query(b"seed"), Err(LocalFailure::Reentry));
             assert_eq!(
@@ -83,7 +84,10 @@ fn explicit_callbacks(socket: &Path, nsclient: &NsClientProcess) {
                 CompletionStatus::Success
             );
             calls.fetch_add(1, Ordering::Relaxed);
-            destination.copy_from_slice(source);
+            destination
+                .as_mut_slice()
+                .unwrap()
+                .copy_from_slice(source.as_slice().unwrap());
             Ok(())
         })
     };
@@ -138,8 +142,8 @@ fn explicit_callbacks(socket: &Path, nsclient: &NsClientProcess) {
         2,
         "failed copy was retried"
     );
-    let function: Arc<CopyFunction> = Arc::new(|_, destination| {
-        destination[0] = 0x99;
+    let function: Arc<CopyFunction> = Arc::new(|_, mut destination| {
+        destination.as_mut_slice().unwrap()[0] = 0x99;
         Err(CopyError::CallbackFailed)
     });
     let mut destination = [0x77; 8];
@@ -172,7 +176,7 @@ fn pending_handle_waits(socket: &Path, nsclient: &NsClientProcess) {
     let function: Arc<CopyFunction> = {
         let gate = gate.clone();
         let handles = handles.clone();
-        Arc::new(move |source, destination| {
+        Arc::new(move |source, mut destination| {
             entered.send(()).unwrap();
             wait(&gate);
             let pending = std::mem::take(&mut *handles.lock().unwrap());
@@ -185,7 +189,10 @@ fn pending_handle_waits(socket: &Path, nsclient: &NsClientProcess) {
                     );
                 }
             }
-            destination.copy_from_slice(source);
+            destination
+                .as_mut_slice()
+                .unwrap()
+                .copy_from_slice(source.as_slice().unwrap());
             Ok(())
         })
     };
@@ -195,14 +202,22 @@ fn pending_handle_waits(socket: &Path, nsclient: &NsClientProcess) {
             b"self",
             bytes.as_ptr(),
             bytes.len(),
+            MemoryType::CpuDram,
             bytes.clone(),
             CopyMode::Callback(function),
         )
     };
     starts.recv_timeout(WAIT).unwrap();
     // SAFETY: `bytes` keeps the immutable source alive through both operations and drain.
-    let queued =
-        unsafe { connector.submit_put(b"queued", bytes.as_ptr(), bytes.len(), bytes.clone()) };
+    let queued = unsafe {
+        connector.submit_put(
+            b"queued",
+            bytes.as_ptr(),
+            bytes.len(),
+            MemoryType::CpuDram,
+            bytes.clone(),
+        )
+    };
     *handles.lock().unwrap() = vec![first.clone(), queued.clone()];
     release(&gate);
     for handle in [first, queued] {
@@ -237,7 +252,8 @@ fn registered_snapshots(socket: &Path, nsclient: &NsClientProcess) {
     let old: Arc<CopyFunction> = {
         let gate = gate.clone();
         let calls = calls.clone();
-        Arc::new(move |source, destination| {
+        Arc::new(move |source, mut destination| {
+            let source = source.as_slice().unwrap();
             calls
                 .lock()
                 .unwrap()
@@ -246,31 +262,60 @@ fn registered_snapshots(socket: &Path, nsclient: &NsClientProcess) {
                 entered.send(()).unwrap();
                 wait(&gate);
             }
-            destination.copy_from_slice(source);
+            destination.as_mut_slice().unwrap().copy_from_slice(source);
             Ok(())
         })
     };
     let retained = Arc::downgrade(&old);
-    connector.register_auto_copy(Some(old)).unwrap();
+    connector
+        .register_copy_fn(MemoryType::CpuDram, MemoryType::CpuDram, Some(old))
+        .unwrap();
     // SAFETY: these immutable source allocations remain owned through drain.
-    let first = unsafe { connector.submit_put(b"one", bytes[0].as_ptr(), 1, bytes[0].clone()) };
+    let first = unsafe {
+        connector.submit_put(
+            b"one",
+            bytes[0].as_ptr(),
+            1,
+            MemoryType::CpuDram,
+            bytes[0].clone(),
+        )
+    };
     starts.recv_timeout(WAIT).unwrap();
     // SAFETY: `bytes` keeps these immutable one-byte allocations alive through drain.
-    let second = unsafe { connector.submit_put(b"two", bytes[1].as_ptr(), 1, bytes[1].clone()) };
+    let second = unsafe {
+        connector.submit_put(
+            b"two",
+            bytes[1].as_ptr(),
+            1,
+            MemoryType::CpuDram,
+            bytes[1].clone(),
+        )
+    };
     let new: Arc<CopyFunction> = {
         let calls = calls.clone();
-        Arc::new(move |source, destination| {
+        Arc::new(move |source, mut destination| {
+            let source = source.as_slice().unwrap();
             calls
                 .lock()
                 .unwrap()
                 .push((1, source[0], std::thread::current().id()));
-            destination.copy_from_slice(source);
+            destination.as_mut_slice().unwrap().copy_from_slice(source);
             Ok(())
         })
     };
-    connector.register_auto_copy(Some(new)).unwrap();
+    connector
+        .register_copy_fn(MemoryType::CpuDram, MemoryType::CpuDram, Some(new))
+        .unwrap();
     // SAFETY: `bytes` keeps these immutable one-byte allocations alive through drain.
-    let third = unsafe { connector.submit_put(b"three", bytes[2].as_ptr(), 1, bytes[2].clone()) };
+    let third = unsafe {
+        connector.submit_put(
+            b"three",
+            bytes[2].as_ptr(),
+            1,
+            MemoryType::CpuDram,
+            bytes[2].clone(),
+        )
+    };
     drop(first);
     assert!(retained.upgrade().is_some());
     assert_eq!(
@@ -292,7 +337,9 @@ fn registered_snapshots(socket: &Path, nsclient: &NsClientProcess) {
             CompletionStatus::Success
         );
     }
-    connector.register_auto_copy(None).unwrap();
+    connector
+        .register_copy_fn(MemoryType::CpuDram, MemoryType::CpuDram, None)
+        .unwrap();
     // Drain also settles the first write whose observer was deliberately dropped.
     connector.shutdown().unwrap();
     assert!(retained.upgrade().is_none());
@@ -324,18 +371,39 @@ fn independent_connections(socket: &Path, nsclient: &NsClientProcess) {
     for (label, connector) in [(0, &a), (1, &b)] {
         let gate = gate.clone();
         let entered = entered.clone();
-        let function: Arc<CopyFunction> = Arc::new(move |source, destination| {
+        let function: Arc<CopyFunction> = Arc::new(move |source, mut destination| {
             entered.send((label, std::thread::current().id())).unwrap();
             wait(&gate);
-            destination.copy_from_slice(source);
+            destination
+                .as_mut_slice()
+                .unwrap()
+                .copy_from_slice(source.as_slice().unwrap());
             Ok(())
         });
-        connector.register_auto_copy(Some(function)).unwrap();
+        connector
+            .register_copy_fn(MemoryType::CpuDram, MemoryType::CpuDram, Some(function))
+            .unwrap();
     }
     // SAFETY: immutable source backing remains owned through both drains.
-    let first = unsafe { a.submit_put(b"a", bytes.as_ptr(), bytes.len(), bytes.clone()) };
+    let first = unsafe {
+        a.submit_put(
+            b"a",
+            bytes.as_ptr(),
+            bytes.len(),
+            MemoryType::CpuDram,
+            bytes.clone(),
+        )
+    };
     // SAFETY: `bytes` backs this immutable source through both connection drains.
-    let second = unsafe { b.submit_put(b"b", bytes.as_ptr(), bytes.len(), bytes.clone()) };
+    let second = unsafe {
+        b.submit_put(
+            b"b",
+            bytes.as_ptr(),
+            bytes.len(),
+            MemoryType::CpuDram,
+            bytes.clone(),
+        )
+    };
     let first_call = starts.recv_timeout(WAIT).unwrap();
     let second_call = starts.recv_timeout(WAIT).unwrap();
     assert_ne!(first_call.1, second_call.1);
@@ -360,8 +428,10 @@ fn independent_connections(socket: &Path, nsclient: &NsClientProcess) {
             CompletionStatus::Success
         );
     }
-    a.register_auto_copy(None).unwrap();
-    b.register_auto_copy(None).unwrap();
+    a.register_copy_fn(MemoryType::CpuDram, MemoryType::CpuDram, None)
+        .unwrap();
+    b.register_copy_fn(MemoryType::CpuDram, MemoryType::CpuDram, None)
+        .unwrap();
     assert_reads(&a, b"a", &bytes, nsclient);
     assert_reads(&b, b"b", &bytes, nsclient);
     a.shutdown().unwrap();
@@ -385,10 +455,13 @@ fn clear_during_read(socket: &Path, nsclient: &NsClientProcess) {
     let (entered, starts) = mpsc::channel();
     let function: Arc<CopyFunction> = {
         let gate = gate.clone();
-        Arc::new(move |source, destination| {
+        Arc::new(move |source, mut destination| {
             entered.send(()).unwrap();
             wait(&gate);
-            destination.copy_from_slice(source);
+            destination
+                .as_mut_slice()
+                .unwrap()
+                .copy_from_slice(source.as_slice().unwrap());
             Ok(())
         })
     };
@@ -398,6 +471,7 @@ fn clear_during_read(socket: &Path, nsclient: &NsClientProcess) {
             b"key",
             destination.as_mut_ptr(),
             destination.len(),
+            MemoryType::CpuDram,
             Arc::new(()),
             CopyMode::Callback(function),
         )
@@ -453,10 +527,13 @@ fn timeout_retains_access(socket: &Path, nsclient: &NsClientProcess) {
     let (entered, starts) = mpsc::channel();
     let function: Arc<CopyFunction> = {
         let gate = gate.clone();
-        Arc::new(move |source, destination| {
+        Arc::new(move |source, mut destination| {
             entered.send(()).unwrap();
             wait(&gate);
-            destination.copy_from_slice(source);
+            destination
+                .as_mut_slice()
+                .unwrap()
+                .copy_from_slice(source.as_slice().unwrap());
             Ok(())
         })
     };
@@ -467,6 +544,7 @@ fn timeout_retains_access(socket: &Path, nsclient: &NsClientProcess) {
             b"held",
             bytes.as_ptr(),
             bytes.len(),
+            MemoryType::CpuDram,
             bytes.clone(),
             CopyMode::Callback(function),
         )

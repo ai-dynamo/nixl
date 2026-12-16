@@ -30,7 +30,7 @@ creates no allocator or slot state.
 
 ### Registration
 
-1. Service validates the protocol and rejects Local segments.
+1. Service validates the protocol version.
 2. It calls `register(&RegisterRequest)`.
 3. The catalog validates segment IDs, constraints, reports, and class layouts.
    It preserves each unique reported `slot_size` as the shared class identity.
@@ -75,12 +75,11 @@ not.
 
 ### Capacity reports
 
-Catalog registration can normalize initial reports for NSClient-owned
-segments. Operational Local reports use
-`apply_capacity_report(segment_ref, expected_epoch, report)`. These are
-lower-level capabilities: the current service rejects Local registration and
-does not apply operational reports. Rejoin reports are planned. Manager-owned
-capacity comes only from `GlobalAllocator`.
+Catalog registration normalizes initial reports for NSClient-owned segments.
+Operational Local reports use
+`apply_capacity_report(segment_ref, expected_epoch, report)`, which is a
+lower-level capability that the current service does not call yet. Rejoin
+reports are planned. Manager-owned capacity comes only from `GlobalAllocator`.
 
 The method ignores stale sequences, rejects changed layouts or invalid report
 data, rejects reports from another pool epoch, and updates advisory free
