@@ -196,7 +196,8 @@ def gen_batches(
         if req_mem > task_config.max_batch_mem:
             raise ValueError(
                 f"Request with {req.isl} tokens needs {req_mem} bytes of KV, "
-                f"which exceeds the batch memory budget of {task_config.max_batch_mem} bytes"
+                f"which exceeds the batch memory budget of {task_config.max_batch_mem} bytes. "
+                "Increase --max-batch-mem or lower --max-isl."
             )
         if curr and (
             len(curr) >= task_config.batch_size
