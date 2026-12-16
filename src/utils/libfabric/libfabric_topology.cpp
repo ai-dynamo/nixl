@@ -26,7 +26,9 @@
 #include <cctype>
 #include <set>
 #include <map>
+#include <climits>
 #include <cmath>
+#include <tuple>
 
 #include <rdma/fabric.h>
 #include <rdma/fi_domain.h>
@@ -861,6 +863,7 @@ nixlLibfabricTopology::buildNicInfoMap() {
         }
     }
 
+    groupPhysicalNics();
     selectNics();
 
     // now compute the capacity limit of each NUMA node and some other topology metrics
@@ -1094,6 +1097,8 @@ nixlLibfabricTopology::collectNicInfo(NicInfo &nic,
     nic.accel_via_pcie_switch = false;
     // Cleared by markNumaNearestNics() once NUMA node distances are known.
     nic.numa_nearest = true;
+    // Set by groupPhysicalNics() once every device is known.
+    nic.physical_nic = name;
     if (!getPcieDevParentSwitchData(hwloc_node,
                                     pcie_addr,
                                     nic.parent_switch_domain,
@@ -1373,6 +1378,42 @@ countsTowardDistance(hwloc_obj_t obj) {
         return false;
     }
 }
+
+// Speed in GB/s of the PCIe link above obj, 0 when obj is not on one or the speed is unknown.
+float
+linkSpeed(hwloc_obj_t obj) {
+    if (obj->type == HWLOC_OBJ_PCI_DEVICE && obj->attr != nullptr) {
+        return obj->attr->pcidev.linkspeed;
+    }
+    if (obj->type == HWLOC_OBJ_BRIDGE && obj->attr != nullptr &&
+        obj->attr->bridge.upstream_type == HWLOC_OBJ_BRIDGE_PCI) {
+        return obj->attr->bridge.upstream.pci.linkspeed;
+    }
+    return 0.0f;
+}
+
+// NodeGUID that hwloc reports on an OS device of a PCI device, 0 when there is none.
+uint64_t
+nodeGuid(hwloc_obj_t pci) {
+    for (hwloc_obj_t child = pci->io_first_child; child != nullptr; child = child->next_sibling) {
+        const char *value = child->type == HWLOC_OBJ_OS_DEVICE ?
+            hwloc_obj_get_info_by_name(child, "NodeGUID") :
+            nullptr;
+        unsigned int part[4];
+        if (value != nullptr &&
+            sscanf(value, "%4x:%4x:%4x:%4x", &part[0], &part[1], &part[2], &part[3]) == 4) {
+            return (uint64_t(part[0]) << 48) | (uint64_t(part[1]) << 32) |
+                (uint64_t(part[2]) << 16) | uint64_t(part[3]);
+        }
+    }
+    return 0;
+}
+
+// PCIe bus order of two NICs.
+const auto bus_order = [](const auto *a, const auto *b) {
+    return std::tie(a->domain_id, a->bus_id, a->device_id, a->function_id) <
+        std::tie(b->domain_id, b->bus_id, b->device_id, b->function_id);
+};
 } // namespace
 
 int
@@ -1403,6 +1444,76 @@ nixlLibfabricTopology::pathDistance(hwloc_obj_t from, hwloc_obj_t to, hwloc_obj_
     return -1;
 }
 
+float
+nixlLibfabricTopology::pathBottleneck(hwloc_obj_t from, hwloc_obj_t to) {
+    hwloc_obj_t meeting = nullptr;
+    if (pathDistance(from, to, &meeting) < 0) {
+        return 0.0f;
+    }
+    float slowest = 0.0f;
+    for (hwloc_obj_t end : {from, to}) {
+        for (hwloc_obj_t obj = end; obj != meeting; obj = obj->parent) {
+            const float speed = linkSpeed(obj);
+            if (speed > 0.0f && (slowest == 0.0f || speed < slowest)) {
+                slowest = speed;
+            }
+        }
+    }
+    return slowest;
+}
+
+const nixlLibfabricTopology::NicInfo *
+nixlLibfabricTopology::fastestFunction(hwloc_obj_t source,
+                                       const std::vector<const NicInfo *> &functions) {
+    const NicInfo *fastest = nullptr;
+    float fastest_speed = 0.0f;
+    int fastest_distance = 0;
+    for (const NicInfo *nic : functions) {
+        const float speed = pathBottleneck(source, nic->hwloc_node);
+        const int found = pathDistance(source, nic->hwloc_node);
+        const int distance = found < 0 ? INT_MAX : found;
+        if (fastest == nullptr || speed > fastest_speed ||
+            (speed == fastest_speed &&
+             (distance < fastest_distance ||
+              (distance == fastest_distance && bus_order(nic, fastest))))) {
+            fastest = nic;
+            fastest_speed = speed;
+            fastest_distance = distance;
+        }
+    }
+    return fastest;
+}
+
+void
+nixlLibfabricTopology::groupPhysicalNics() {
+    // EFA devices by NodeGUID low 32 bits with bit 0 cleared
+    std::map<uint32_t, std::vector<std::pair<NicInfo *, uint64_t>>> by_key;
+    for (auto &entry : nic_info_map) {
+        NicInfo &nic = entry.second;
+        if (nic.hwloc_node->attr->pcidev.vendor_id != 0x1d0f) {
+            continue;
+        }
+        const uint64_t guid = nodeGuid(nic.hwloc_node);
+        if (guid != 0) {
+            by_key[static_cast<uint32_t>(guid) & ~1u].emplace_back(&nic, guid);
+        }
+    }
+    for (auto &[key, functions] : by_key) {
+        if (functions.size() != 2 ||
+            ((functions[0].second ^ functions[1].second) & 0xffffffff) != 1) {
+            continue;
+        }
+        NicInfo *first = functions[0].first;
+        NicInfo *second = functions[1].first;
+        if (bus_order(second, first)) {
+            std::swap(first, second);
+        }
+        second->physical_nic = first->libfabric_name;
+        NIXL_INFO << "EFA devices " << first->libfabric_name << " and " << second->libfabric_name
+                  << " are PCI functions of one NIC";
+    }
+}
+
 void
 nixlLibfabricTopology::selectNics() {
     const bool set_by_user = nics_set_;
@@ -1431,15 +1542,18 @@ nixlLibfabricTopology::selectNics() {
         }
         return;
     }
+    // the NICs, by NicInfo::physical_nic, with a function grouping maps to an accelerator
     std::set<std::string> rdma_nics;
     for (const auto &entry : pci_to_efa_devices) {
-        rdma_nics.insert(entry.second.begin(), entry.second.end());
+        for (const auto &name : entry.second) {
+            rdma_nics.insert(nic_info_map.at(name).physical_nic);
+        }
     }
     const bool keep_rdma = nics_ == "rdma";
     // A device without NIC info (no hwloc object) cannot be classified, and stays.
     std::vector<std::string> left_out;
     for (const auto &entry : nic_info_map) {
-        if ((rdma_nics.count(entry.first) != 0) != keep_rdma) {
+        if ((rdma_nics.count(entry.second.physical_nic) != 0) != keep_rdma) {
             left_out.push_back(entry.first);
         }
     }
@@ -1465,8 +1579,15 @@ nixlLibfabricTopology::selectNics() {
 
 void
 nixlLibfabricTopology::markNumaNearestNics() {
+    // The functions of each NIC on each NUMA node, and the distance of the NIC: that of its
+    // nearest function
+    struct NumaNic {
+        int distance;
+        std::vector<NicInfo *> functions;
+    };
+
+    std::map<std::pair<uint16_t, std::string>, NumaNic> numa_nics;
     std::unordered_map<uint16_t, int> shortest;
-    std::vector<std::pair<NicInfo *, int>> distances;
     for (auto &entry : nic_info_map) {
         NicInfo &nic = entry.second;
         if (nic.numa_node_id == INVALID_NUMA_NODE_ID) {
@@ -1477,18 +1598,41 @@ nixlLibfabricTopology::markNumaNearestNics() {
         if (distance < 0) {
             continue;
         }
-        distances.emplace_back(&nic, distance);
+        NumaNic &numa_nic =
+            numa_nics.try_emplace({nic.numa_node_id, nic.physical_nic}, NumaNic{distance, {}})
+                .first->second;
+        numa_nic.distance = std::min(numa_nic.distance, distance);
+        numa_nic.functions.push_back(&nic);
         auto itr = shortest.emplace(nic.numa_node_id, distance).first;
         itr->second = std::min(itr->second, distance);
     }
-    for (const auto &[nic, distance] : distances) {
-        const int nearest = shortest[nic->numa_node_id];
-        if (distance > nearest) {
-            nic->numa_nearest = false;
-            NIXL_INFO << "EFA device " << nic->libfabric_name << " is at distance " << distance
-                      << " from NUMA node " << nic->numa_node_id << ", farther than its nearest "
-                      << "device(s) at distance " << nearest << ", and carries no NUMA-aware "
-                      << "DRAM_SEG rails";
+    for (const auto &[key, numa_nic] : numa_nics) {
+        const uint16_t numa_node_id = key.first;
+        const int nearest = shortest[numa_node_id];
+        if (numa_nic.distance > nearest) {
+            for (NicInfo *nic : numa_nic.functions) {
+                nic->numa_nearest = false;
+                NIXL_INFO << "EFA device " << nic->libfabric_name << " is at distance "
+                          << numa_nic.distance << " from NUMA node " << numa_node_id
+                          << ", farther than its nearest device(s) at distance " << nearest
+                          << ", and carries no NUMA-aware DRAM_SEG rails";
+            }
+            continue;
+        }
+        if (numa_nic.functions.size() < 2) {
+            continue;
+        }
+        const NicInfo *fastest = fastestFunction(
+            hwloc_get_numanode_obj_by_os_index(hwloc_topology, numa_node_id),
+            std::vector<const NicInfo *>(numa_nic.functions.begin(), numa_nic.functions.end()));
+        for (NicInfo *nic : numa_nic.functions) {
+            if (nic != fastest) {
+                nic->numa_nearest = false;
+                NIXL_INFO << "EFA device " << nic->libfabric_name << " reaches NUMA node "
+                          << numa_node_id << " slower than " << fastest->libfabric_name
+                          << ", another function of its NIC, and carries no NUMA-aware "
+                          << "DRAM_SEG rails";
+            }
         }
     }
 }
@@ -1534,15 +1678,33 @@ nixlLibfabricTopology::groupNicsWithAccel(const std::vector<NicInfo> &discovered
         return a.device_id < b.device_id;
     });
 
+    // The PCI functions of each NIC, by index into nics
+    std::vector<std::vector<size_t>> functions;
+    std::map<std::string, size_t> nic_index;
+    for (size_t i = 0; i < nics.size(); ++i) {
+        const auto itr = nic_index.emplace(nics[i].physical_nic, functions.size()).first;
+        if (itr->second == functions.size()) {
+            functions.emplace_back();
+        }
+        functions[itr->second].push_back(i);
+    }
+
     // Step 1: Find the nearest NICs of each accelerator by pathDistance(), keyed by NIC index so
-    // that accelerators with the same nearest NICs share an entry
+    // that accelerators with the same nearest NICs share an entry. A NIC is as near as its
+    // nearest function.
     std::map<std::vector<size_t>, std::vector<size_t>> accel_by_nearest;
     for (size_t accel_idx = 0; accel_idx < discovered_accel.size(); ++accel_idx) {
         int shortest = -1;
         std::vector<size_t> nearest;
-        for (size_t nic_idx = 0; nic_idx < nics.size(); ++nic_idx) {
-            const int distance =
-                pathDistance(discovered_accel[accel_idx].hwloc_node, nics[nic_idx].hwloc_node);
+        for (size_t nic_idx = 0; nic_idx < functions.size(); ++nic_idx) {
+            int distance = -1;
+            for (size_t function : functions[nic_idx]) {
+                const int found =
+                    pathDistance(discovered_accel[accel_idx].hwloc_node, nics[function].hwloc_node);
+                if (found >= 0 && (distance < 0 || found < distance)) {
+                    distance = found;
+                }
+            }
             if (distance < 0 || (shortest >= 0 && distance > shortest)) {
                 continue;
             }
@@ -1558,7 +1720,8 @@ nixlLibfabricTopology::groupNicsWithAccel(const std::vector<NicInfo> &discovered
     }
 
     // Step 2: Split each set of nearest NICs among its accelerators in bus order, or share it
-    // when there are fewer NICs than accelerators
+    // when there are fewer NICs than accelerators. An accelerator takes the function of each
+    // of its NICs that it reaches fastest.
     std::vector<bool> paired(nics.size(), false);
     for (const auto &[nearest, accels] : accel_by_nearest) {
         const bool share = nearest.size() < accels.size();
@@ -1577,15 +1740,25 @@ nixlLibfabricTopology::groupNicsWithAccel(const std::vector<NicInfo> &discovered
             const size_t first = share ? 0 : next;
             const size_t count = share ? nearest.size() : per_accel + (i < extra ? 1 : 0);
             for (size_t k = first; k < first + count; ++k) {
-                group.nics.push_back(nics[nearest[k]]);
-                paired[nearest[k]] = true;
+                const std::vector<size_t> &members = functions[nearest[k]];
+                size_t function = members.front();
+                if (members.size() > 1) {
+                    std::vector<const NicInfo *> candidates;
+                    for (size_t member : members) {
+                        candidates.push_back(&nics[member]);
+                    }
+                    function = static_cast<size_t>(
+                        fastestFunction(group.closest_accel.hwloc_node, candidates) - nics.data());
+                }
+                group.nics.push_back(nics[function]);
+                paired[function] = true;
             }
             next = first + count;
             nic_groups.push_back(group);
         }
     }
 
-    // A NIC nearest to no accelerator stays in a group of its own
+    // A NIC function no accelerator takes stays in a group of its own
     for (size_t nic_idx = 0; nic_idx < nics.size(); ++nic_idx) {
         if (!paired[nic_idx]) {
             NicGroup group{};
