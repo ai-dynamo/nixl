@@ -28,6 +28,28 @@ If DAOS is installed under a nonstandard prefix, set `PKG_CONFIG_PATH`,
 `CPLUS_INCLUDE_PATH`, and `LIBRARY_PATH` as appropriate before running Meson.
 The resulting dynamic plugin is `libplugin_DAOS.so`.
 
+### Release wheels
+
+The manylinux wheel build compiles a pinned DAOS 2.8.1 client SDK from source
+on the same manylinux_2_28 base as NIXL. Meson uses its headers and libraries to
+build `libplugin_DAOS.so`; the DAOS runtime libraries are excluded from the wheel.
+Install a compatible DAOS client on the runtime host and make `libdfs.so`,
+`libdaos.so`, and their dependencies visible through `ldconfig` or
+`LD_LIBRARY_PATH`. A working DAOS agent and access to a DAOS system are required
+for storage operations.
+
+The SDK stage can also be built as a standalone build container, for example
+on an aarch64 host:
+
+```bash
+docker build -f contrib/Dockerfile.manylinux --target daos_sdk \
+    --build-arg ARCH=aarch64 -t nixl-daos-sdk .
+```
+
+Use `ARCH=x86_64` on x86_64. This is a build SDK, not a DAOS server image.
+The normal manylinux wheel build consumes this SDK in its `wheel_base` stage,
+alongside the other NIXL build dependencies.
+
 ## Backend parameters
 
 | Parameter | Default | Description |

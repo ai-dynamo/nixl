@@ -102,7 +102,7 @@ if [ "$CUDA_MAJOR" != "13" ]; then
     echo "ERROR: NIXL requires CUDA 13, found CUDA '${CUDA_MAJOR}'" >&2
     exit 1
 fi
-AUDITWHEEL_EXCLUDES="--exclude libcuda* --exclude libcufile* --exclude libcuobjclient* --exclude libssl* --exclude libcrypto* --exclude libefa* --exclude libhwloc* --exclude libfabric* --exclude libtorch* --exclude libc10* --exclude libdoca* --exclude libred_client* --exclude libred_async* --exclude liblz4* --exclude libwqs_store*"
+AUDITWHEEL_EXCLUDES="--exclude libcuda* --exclude libcufile* --exclude libcuobjclient* --exclude libssl* --exclude libcrypto* --exclude libefa* --exclude libhwloc* --exclude libfabric* --exclude libtorch* --exclude libc10* --exclude libdoca* --exclude libred_client* --exclude libred_async* --exclude liblz4* --exclude libwqs_store* --exclude libdfs.so* --exclude libdaos.so*"
 
 PKG_NAME="nixl-cu13"
 # torch wheel index, pinned in Dockerfile.manylinux.
@@ -294,6 +294,22 @@ repair_wheel() {
     mkdir -p "$OUT_DIR"
     auditwheel repair $AUDITWHEEL_EXCLUDES "$IN_DIR"/nixl*.whl --plat "$WHL_PLATFORM" --wheel-dir "$OUT_DIR"
     ./contrib/wheel_add_ucx_plugins.py --ucx-plugins-dir "$UCX_PLUGINS_DIR" --nixl-plugins-dir "$NIXL_PLUGINS_DIR" "$OUT_DIR"/*.whl
+    if [ -f "$NIXL_PLUGINS_DIR/libplugin_DAOS.so" ]; then
+        python - "$OUT_DIR" <<'PY'
+import pathlib
+import sys
+import zipfile
+
+for path in pathlib.Path(sys.argv[1]).glob("*.whl"):
+    with zipfile.ZipFile(path) as wheel:
+        names = {pathlib.PurePosixPath(name).name for name in wheel.namelist()}
+    if "libplugin_DAOS.so" not in names:
+        raise RuntimeError(f"DAOS plugin missing from {path}")
+    sdk = sorted(name for name in names if name.startswith(("libdfs", "libdaos")))
+    if sdk:
+        raise RuntimeError(f"DAOS runtime libraries must remain external: {sdk}")
+PY
+    fi
 }
 
 # Echo the path of the single .whl in $1, or exit if the count is not 1.
