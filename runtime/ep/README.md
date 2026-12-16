@@ -146,7 +146,10 @@ For hybrid AFD, size the buffer for all participating NVLink domains and
 connect and activate the complete role roster. AFD uses the same-position
 RDMA forwarding path from hybrid EP. All ranks use the same token bucket per
 exchange and share the dispatch format. The four directional calls use the same
-API as direct AFD.
+API as direct AFD. Before native connection, hybrid AFD checks that all ranks
+use the same launch SM count and derive the same dispatch channel count.
+Different GPUs can satisfy this requirement. The channel count depends on
+the wire format, available shared memory and compute overlap preference.
 
 Both hybrid roles reserve space for forwarding over RDMA and NVLink. FFNs also
 reserve the dispatch token inbox. Attention ranks reserve dispatch send staging

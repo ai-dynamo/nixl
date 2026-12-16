@@ -38,6 +38,31 @@ class AFDRole(str, Enum):
     FFN = "ffn"
 
 
+def _validate_afd_records(peers, mapping, max_positions):
+    # Regular EP has no AFD fields after the common connection metadata.
+    if not any(peers.values()):
+        return {}
+    if not all(peers.values()):
+        raise ValueError(
+            "Cannot mix regular EP and AFD endpoints in a connection round"
+        )
+    if any(len(info) != 4 for info in peers.values()):
+        raise ValueError("Invalid AFD connection record")
+    roles = {rank: AFDRole(info[0]) for rank, info in peers.items()}
+    if set(roles.values()) != set(AFDRole):
+        raise ValueError("AFD requires both attention and FFN endpoints")
+    if len({info[1] for info in peers.values()}) != 1:
+        raise ValueError("AFD endpoints must use the same dispatch format")
+    # Only hybrid dispatch indexes the remote relay inbox by channel.
+    if len({mapping[rank] // max_positions for rank in peers}) > 1:
+        layouts = {rank: info[2:] for rank, info in peers.items()}
+        if len(set(layouts.values())) != 1:
+            raise ValueError(
+                f"Incompatible hybrid AFD (dispatch channels, launch SMs) by rank: {layouts}"
+            )
+    return roles
+
+
 class EPHandle:
     """
     Communication handle returned by `ElasticBuffer.dispatch`.
@@ -585,6 +610,11 @@ class ElasticBuffer:
             device_type=ts.device_type,
         )
 
+    def _afd_dispatch_channels(self):
+        return self.runtime.get_afd_dispatch_channels(
+            self._afd_cols * self._afd_dtype.itemsize, self._afd_scale_cols
+        )
+
     def connect_ranks(
         self,
         world_ranks: List[int],
@@ -653,6 +683,14 @@ class ElasticBuffer:
             if connected and rank in known
         }
         connection_id = uuid.uuid4().hex
+        afd: Tuple = ()
+        if self.role is not None:
+            afd = (
+                self.role.value,
+                self._afd_dispatch_format,
+                self._afd_dispatch_channels(),
+                self.num_launch_sms,
+            )
         with exchange_records(
             store,
             self.world_rank,
@@ -665,16 +703,10 @@ class ElasticBuffer:
                 self.runtime.get_local_metadata(),
                 connection_id,
             )
-            + ((self.role.value,) if self.role is not None else ()),
+            + afd,
             key_prefix=key_prefix,
             timeout_seconds=timeout_secs,
         ) as records:
-            roles = {}
-            if self.role is not None:
-                roles = {rank: AFDRole(record[6]) for rank, record in records.items()}
-                roles[self.world_rank] = self.role
-                if set(roles.values()) != set(AFDRole):
-                    raise ValueError("AFD requires both attention and FFN endpoints")
             snapshots = [snapshot]
             for record in records.values():
                 peer_mapping, peer_records = record[2:4]
@@ -690,6 +722,11 @@ class ElasticBuffer:
                 snapshots,
                 self.max_num_scaleout_ranks,
                 self.max_num_scaleup_ranks,
+            )
+            afd_records = {rank: record[6:] for rank, record in records.items()}
+            afd_records[self.world_rank] = afd
+            roles = _validate_afd_records(
+                afd_records, mapping, self.max_num_scaleup_ranks
             )
             world_to_slot = [-1] * (
                 self.max_num_scaleout_ranks * self.max_num_scaleup_ranks
