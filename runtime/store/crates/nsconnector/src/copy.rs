@@ -5,23 +5,171 @@ use nixl_store_ipc::{
     attach::MappedRegion,
     completion::{CopyReport, CopyWork},
 };
-use nixl_store_types::internal::{Assignment, BufferGrant, CompletionKind, CopyError};
+use nixl_store_types::{
+    api::MemoryType,
+    internal::{Assignment, BufferGrant, CompletionKind, CopyError},
+};
 use std::{
     cell::RefCell,
+    marker::PhantomData,
     os::fd::OwnedFd,
+    ptr::NonNull,
     sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
     time::Instant,
 };
-/// A worker-safe copy function. Views cannot be retained after it returns.
-/// Ok means all logical bytes were copied and every actual access ended.
-pub type CopyFunction = dyn Fn(&[u8], &mut [u8]) -> Result<(), CopyError> + Send + Sync;
+
+/// Lifetime-scoped descriptor for the source range of a copy operation.
+///
+/// The underlying memory stays valid and immutable only until the copy function
+/// returns. Call [`CopySource::as_slice`] for safe host access when the source
+/// resides in [`MemoryType::CpuDram`].
+#[derive(Clone, Copy, Debug)]
+pub struct CopySource<'a> {
+    ptr: NonNull<u8>,
+    len: usize,
+    device: MemoryType,
+    _lifetime: PhantomData<&'a [u8]>,
+}
+
+impl<'a> CopySource<'a> {
+    /// Construct a source descriptor valid for lifetime `'a`.
+    ///
+    /// # Safety
+    /// For `MemoryType::CpuDram`, `ptr` must point to `len` initialized bytes
+    /// within a single allocated object valid for immutable reads for all of `'a`
+    /// (so [`CopySource::as_slice`] may safely call `slice::from_raw_parts`).
+    /// For other devices, `ptr` must identify `len` readable bytes on `device`
+    /// for all of `'a`.
+    pub(crate) unsafe fn new(ptr: NonNull<u8>, len: usize, device: MemoryType) -> Self {
+        Self {
+            ptr,
+            len,
+            device,
+            _lifetime: PhantomData,
+        }
+    }
+
+    /// Return the raw starting address of the source range.
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr.as_ptr()
+    }
+
+    /// Return the byte length of the source range.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Return true if the source range has zero length.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Return the memory class where the source range resides.
+    pub fn device(&self) -> MemoryType {
+        self.device
+    }
+
+    /// Return a shared byte slice if this source resides in [`MemoryType::CpuDram`].
+    ///
+    /// Returns `None` for non-CPU memory such as [`MemoryType::Vram`].
+    pub fn as_slice(&self) -> Option<&'a [u8]> {
+        if self.device == MemoryType::CpuDram {
+            // SAFETY: Only `copy` constructs `CopySource`, guaranteeing valid
+            // immutable host memory for `'a` when `device == CpuDram`.
+            Some(unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) })
+        } else {
+            None
+        }
+    }
+}
+
+/// Lifetime-scoped descriptor for the destination range of a copy operation.
+///
+/// The underlying memory stays valid and exclusive only until the copy function
+/// returns. Call [`CopyDestination::as_mut_slice`] for safe host access when
+/// the destination resides in [`MemoryType::CpuDram`].
+#[derive(Debug)]
+pub struct CopyDestination<'a> {
+    ptr: NonNull<u8>,
+    len: usize,
+    device: MemoryType,
+    _lifetime: PhantomData<&'a mut [u8]>,
+}
+
+impl<'a> CopyDestination<'a> {
+    /// Construct a destination descriptor valid for lifetime `'a`.
+    ///
+    /// # Safety
+    /// For `MemoryType::CpuDram`, `ptr` must point to `len` initialized bytes
+    /// within a single allocated object valid for exclusive reads and writes for
+    /// all of `'a` (so [`CopyDestination::as_mut_slice`] may safely call
+    /// `slice::from_raw_parts_mut`). For other devices, `ptr` must identify `len`
+    /// writable, exclusive bytes on `device` for all of `'a`.
+    pub(crate) unsafe fn new(ptr: NonNull<u8>, len: usize, device: MemoryType) -> Self {
+        Self {
+            ptr,
+            len,
+            device,
+            _lifetime: PhantomData,
+        }
+    }
+
+    /// Return the raw starting address of the destination range.
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    /// Return the byte length of the destination range.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Return true if the destination range has zero length.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Return the memory class where the destination range resides.
+    pub fn device(&self) -> MemoryType {
+        self.device
+    }
+
+    /// Return a mutable byte slice if this destination resides in [`MemoryType::CpuDram`].
+    ///
+    /// Returns `None` for non-CPU memory such as [`MemoryType::Vram`]. The returned
+    /// borrow is tied to `&mut self` to prevent aliasing mutable slices.
+    pub fn as_mut_slice(&mut self) -> Option<&mut [u8]> {
+        if self.device == MemoryType::CpuDram {
+            // SAFETY: Only `copy` constructs `CopyDestination`, guaranteeing valid
+            // exclusive host memory for `'a` when `device == CpuDram`. Tying the
+            // slice lifetime to `&mut self` prevents creating aliased slices.
+            Some(unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) })
+        } else {
+            None
+        }
+    }
+}
+
+/// A worker-safe copy function. Descriptors cannot be retained after it exits.
+/// All host or device work accessing either range must finish before returning
+/// `Ok`, returning `Err`, or unwinding. `Ok(())` means all logical bytes were copied.
+pub type CopyFunction =
+    dyn for<'a> Fn(CopySource<'a>, CopyDestination<'a>) -> Result<(), CopyError> + Send + Sync;
+
 #[derive(Clone, Default)]
 pub enum CopyMode {
     #[default]
     Auto,
     Callback(Arc<CopyFunction>),
 }
+
+/// Executable copy implementation chosen for one operation at submission time.
+pub(crate) enum CopyAction {
+    BuiltinCpu,
+    Function(Arc<CopyFunction>),
+}
+
 thread_local! { static EXECUTING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) }; }
 pub(crate) fn in_session(owner: usize) -> bool {
     EXECUTING.with(|current| current.borrow().contains(&owner))
@@ -75,7 +223,7 @@ impl CallbackClock {
     }
 }
 pub(crate) struct CopyData {
-    pub memory: CallerMemory,
+    pub memory: CallerMemory<CopyAction>,
     pub mapping: Arc<MappedRegion>,
     pub grant: BufferGrant,
     pub kind: CompletionKind,
@@ -175,7 +323,8 @@ impl CopyWorker {
                         drop(scope);
                         break;
                     }
-                    let callback_start = data.memory.function.as_ref().map(|_| job.clock.start());
+                    let callback_start = matches!(data.memory.action, CopyAction::Function(_))
+                        .then(|| job.clock.start());
                     if let Some(at) = callback_start
                         && !reporter.send(Event::Started {
                             assignment: job.assignment,
@@ -234,27 +383,52 @@ impl Drop for CopyWorker {
         }
     }
 }
+/// Execute one copy job on the copy worker thread.
 unsafe fn copy_bytes(data: &CopyData) -> Result<(), CopyError> {
     let reference = data.grant.reference;
     let length = usize::try_from(reference.length()).expect("validated mapped length");
     let offset = usize::try_from(reference.offset()).expect("validated mapped offset");
     // SAFETY: validated mapped and caller ranges, retained backing and caller
     // lifetime promise; source and destination are disjoint and access is exclusive.
-    unsafe {
-        let mapped = data.mapping.mapping().as_ptr().add(offset);
-        let (source, destination) = match data.kind {
-            CompletionKind::Put | CompletionKind::Upsert => (data.memory.address.as_ptr(), mapped),
-            CompletionKind::Get => (mapped, data.memory.address.as_ptr()),
-            _ => unreachable!("only copy operations receive jobs"),
-        };
-        if let Some(function) = &data.memory.function {
-            function(
-                std::slice::from_raw_parts(source, length),
-                std::slice::from_raw_parts_mut(destination, length),
-            )
-        } else {
-            std::ptr::copy_nonoverlapping(source, destination, length);
+    let mapped = NonNull::new(unsafe { data.mapping.mapping().as_ptr().add(offset) })
+        .expect("mapped region pointer is non-null");
+    let (src_ptr, src_device, dst_ptr, dst_device) = match data.kind {
+        CompletionKind::Put | CompletionKind::Upsert => (
+            data.memory.address,
+            data.memory.device,
+            mapped,
+            MemoryType::CpuDram,
+        ),
+        CompletionKind::Get => (
+            mapped,
+            MemoryType::CpuDram,
+            data.memory.address,
+            data.memory.device,
+        ),
+        _ => unreachable!("only copy operations receive jobs"),
+    };
+    match &data.memory.action {
+        CopyAction::BuiltinCpu => {
+            debug_assert_eq!(
+                (src_device, dst_device),
+                (MemoryType::CpuDram, MemoryType::CpuDram)
+            );
+            // SAFETY: Both ranges are validated disjoint CpuDram ranges of `length` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src_ptr.as_ptr(), dst_ptr.as_ptr(), length);
+            }
             Ok(())
+        }
+        CopyAction::Function(function) => {
+            // SAFETY: `src_ptr` is either the caller's validated immutable source range
+            // (initialized when CpuDram per submit_put/submit_upsert/submit_many) or the
+            // granted shared-memory mapping (initialized host memory), valid for this call.
+            let source = unsafe { CopySource::new(src_ptr, length, src_device) };
+            // SAFETY: `dst_ptr` is either the caller's validated exclusive destination
+            // range (initialized when CpuDram per submit_get/submit_many) or the granted
+            // shared-memory mapping (initialized host memory), valid for this call.
+            let destination = unsafe { CopyDestination::new(dst_ptr, length, dst_device) };
+            function(source, destination)
         }
     }
 }

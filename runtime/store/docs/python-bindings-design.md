@@ -625,9 +625,11 @@ not. Session failure preserves definitive observed results and reports unresolve
 dispatched work with its known uncertainty. Memory release still waits for ended
 access. Failed operations are not automatically retried through a new attachment.
 
-Every Connector and Future entry point rejects inherited post-fork use
-before locking or touching native session state. This includes `done()`,
-`wait()` and awaiting an already-completed handle. A child creates
+Python argument conversion and validation can run first and raise their own errors.
+For valid arguments, the Connector binding checks its creating PID before using
+the native session. Future observation delegates that check to the native
+operation handle before it locks any state, including for completed handles.
+This applies to `done()`, `wait()` and the first step of an await. A child creates
 a new connector. The immutable result snapshot previously returned by a handle
 is an ordinary value and does not acquire session resources.
 

@@ -49,39 +49,30 @@ pub struct ObjectId {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct PeerId(u64);
 
-/// Allocator-assigned index, unique within a peer (disjoint across that peer's segments).
+/// Allocator-private physical block index.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct SlotIndex(u64);
 
-/// Global physical slot identity: `(peer_id, slot_index)`.
+/// Lookup identity of a reservation within its segment epoch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct SlotId {
-    peer_id: PeerId,
-    slot_index: SlotIndex,
+    segment: SegmentRef,
+    serial: AllocationSerial,
 }
 
 /// Registered-memory incarnation of a segment. Monotonic; never reused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct PoolEpoch(u64);
 
-/// Occupancy counter of a slot. Advances on physical free.
+/// Identity issued once for a reservation within a segment and pool epoch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
-pub struct SlotGeneration(u64);
+pub struct AllocationSerial(u64);
 
-/// Pinned occupancy: `(SlotId, pool_epoch, slot_generation)`. Never reused.
+/// Complete reservation identity including the segment incarnation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct SlotRef {
-    slot_id: SlotId,
+    id: SlotId,
     pool_epoch: PoolEpoch,
-    slot_generation: SlotGeneration,
-}
-
-/// Generation-fenced reference to a slot in the NSClient local segment.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub struct LocalSlotRef {
-    slot_index: SlotIndex,
-    pool_epoch: PoolEpoch,
-    slot_generation: SlotGeneration,
 }
 
 /// Stable identifier for one configured size class.
@@ -116,10 +107,6 @@ pub struct IpcSessionId(u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct IpcOperationId(u64);
-
-/// NSClient-local identity for one live staging allocation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub struct StagingAllocationId(u64);
 
 /// Registered region within a node's pool slab.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -271,16 +258,8 @@ impl_u64_id!(
     RequestSeq,
     IpcSessionId,
     IpcOperationId,
-    StagingAllocationId,
     RegionId,
 );
-
-impl SlotIndex {
-    /// The first slot index of NSClient-owned segments. The Manager numbers the
-    /// slots of a peer's Manager-owned segments below it, so the two never
-    /// collide.
-    pub const FIRST_LOCAL: Self = Self(1 << 63);
-}
 
 impl SegmentId {
     const AUTHORITY_BIT: u64 = 1 << 63;
@@ -339,8 +318,9 @@ impl PoolEpoch {
     }
 }
 
-impl SlotGeneration {
-    pub const INITIAL: Self = Self(1);
+impl AllocationSerial {
+    /// Counter state before the first reservation. Never issued.
+    pub const UNISSUED: Self = Self(0);
 
     pub const fn new(value: u64) -> Self {
         Self(value)
@@ -359,71 +339,41 @@ impl SlotGeneration {
 }
 
 impl SlotId {
-    pub const fn new(peer_id: PeerId, slot_index: SlotIndex) -> Self {
-        Self {
-            peer_id,
-            slot_index,
-        }
+    pub const fn new(segment: SegmentRef, serial: AllocationSerial) -> Self {
+        Self { segment, serial }
     }
 
     pub const fn peer_id(self) -> PeerId {
-        self.peer_id
+        self.segment.peer_id()
     }
 
-    pub const fn slot_index(self) -> SlotIndex {
-        self.slot_index
+    pub const fn segment_ref(self) -> SegmentRef {
+        self.segment
     }
 }
 
 impl SlotRef {
-    pub const fn new(
-        slot_id: SlotId,
-        pool_epoch: PoolEpoch,
-        slot_generation: SlotGeneration,
-    ) -> Self {
+    pub const fn new(segment: SegmentRef, pool_epoch: PoolEpoch, serial: AllocationSerial) -> Self {
         Self {
-            slot_id,
+            id: SlotId::new(segment, serial),
             pool_epoch,
-            slot_generation,
         }
     }
 
     pub const fn slot_id(self) -> SlotId {
-        self.slot_id
+        self.id
+    }
+
+    pub const fn segment_ref(self) -> SegmentRef {
+        self.id.segment_ref()
     }
 
     pub const fn pool_epoch(self) -> PoolEpoch {
         self.pool_epoch
     }
 
-    pub const fn slot_generation(self) -> SlotGeneration {
-        self.slot_generation
-    }
-}
-
-impl LocalSlotRef {
-    pub const fn new(
-        slot_index: SlotIndex,
-        pool_epoch: PoolEpoch,
-        slot_generation: SlotGeneration,
-    ) -> Self {
-        Self {
-            slot_index,
-            pool_epoch,
-            slot_generation,
-        }
-    }
-
-    pub const fn slot_index(self) -> SlotIndex {
-        self.slot_index
-    }
-
-    pub const fn pool_epoch(self) -> PoolEpoch {
-        self.pool_epoch
-    }
-
-    pub const fn slot_generation(self) -> SlotGeneration {
-        self.slot_generation
+    pub const fn allocation_serial(self) -> AllocationSerial {
+        self.id.serial
     }
 }
 

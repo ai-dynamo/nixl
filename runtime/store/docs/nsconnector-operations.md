@@ -84,11 +84,18 @@ selected error cannot release those borrows while a copy remains active.
 
 | Mode | Selection | Execution |
 | --- | --- | --- |
-| AUTO | Built-in CPU byte copy, or a registered function selected for the required memory pair | Attachment's copy worker, under the scoped lease |
-| CALLBACK | Caller-supplied callback with context valid through completion and compatible with worker execution | Attachment's copy worker, under the scoped lease |
+| AUTO | Registered `(src_device, dst_device)` override, otherwise built-in CPU byte copy (`CpuDram <-> CpuDram`) | Attachment's copy worker, under the scoped lease |
+| CALLBACK | Caller-supplied `CopyFunction` with context valid through completion and compatible with worker execution | Attachment's copy worker, under the scoped lease |
+
+`Connector::register_copy_fn(src_device, dst_device, function)` sets or clears
+(`None`) the `AUTO` override for `(CpuDram, CpuDram)`, `(Vram, CpuDram)`, or
+`(CpuDram, Vram)`. `(Vram, Vram)` is rejected with `LocalFailure::InvalidInput`
+until GPU-backed store pools exist. `Connector::clear_copy_fns()` clears all
+overrides.
 
 The call takes a strong snapshot of its selected registered function before
-admission. One logical batch retains that function across all its slices.
+admission. One logical batch retains that function across all its slices, while
+each item retains only the selection for its own `(src_device, dst_device)` pair.
 Registry changes affect later calls, including when an earlier call waits in the
 queue. Registered functions must support simultaneous calls from
 independent attachments. All copies within one attachment execute serially,
@@ -107,7 +114,8 @@ Rejected waits do not cancel the operation or end its memory obligations.
 
 A copy function returns only after its actual memory access has ended. It cannot
 retain the scoped buffers for later background access or report success merely
-because it scheduled a copy.
+because it scheduled a copy (custom GPU callbacks must synchronize their stream
+before returning `Ok(())`).
 
 ### MVP execution policy
 
@@ -378,7 +386,7 @@ item. Exact enum names and record encoding belong in the IPC specification.
 | Outcome | Meaning |
 | --- | --- |
 | Mutation contention | Store mutation admission was refused because another writer owns conflicting work |
-| Copy failure | The required copy ran and failed; a get destination may be partially modified |
+| Copy failure | The required copy failed (`CallbackFailed` / `CopyFunctionMissing`, etc.); a get destination may be modified if a copy ran, or stays `Unchanged` when `CopyFunctionMissing` fails at grant time before any copy runs |
 | Copy non-execution | The required copy never started and cannot start; preserve the NotStarted fact |
 | Transfer failure | NSClient's required byte movement failed |
 | Commit/replacement rejection | Required copy/transfer succeeded, but publishing or replacing the binding was rejected |
@@ -430,10 +438,10 @@ For a batch handle, `wait()` adds the observation layer:
 The low-level `unsafe submit_many(kind, keys, buffers, mode)` returns an
 `OperationHandle<BatchResult>`. `BatchKind` selects Put, Upsert, Get, SizeQuery
 or Clear. Copying calls require one `BatchBuffer` per key; metadata calls require
-an empty buffer vector. Each raw buffer includes its address, length and retained
-context. All ranges must remain valid through whole-batch readiness or proven
-drain and must not alias a granted mapping. Sources stay immutable and GET
-destinations stay exclusive and disjoint.
+an empty buffer vector. Each raw buffer includes its address, length, `device`
+(`MemoryType`), and retained context. All ranges must remain valid through
+whole-batch readiness or proven drain and must not alias a granted mapping.
+Sources stay immutable and GET destinations stay exclusive and disjoint.
 Dropping the observer does not cancel the call or end these promises, and a context
 does not extend borrowed storage's lifetime. Prefer the safe blocking wrappers for
 borrowed buffers.

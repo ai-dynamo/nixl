@@ -43,8 +43,11 @@ holds an RPC credit until the reply arrives or the connection stops.
 Earlier retirement or arbitrary cancellation must preserve this ownership or carry
 cleanup context and capacity through response delivery. A weak-owner check in the
 adapter alone cannot guarantee cleanup after the response has been routed.
-Future completion batching must retain each completion's business credit through
-acknowledgement or definitive cleanup.
+A GET completion can join the preceding completion while its frame is still at
+the tail of the TCP send queue. Each frame carries up to 32 records and fits the
+negotiated frame limit. The worker sends available completions without waiting
+for a larger group. Each record keeps its business and RPC credits through the
+shared acknowledgement or session teardown.
 
 ## Errors and temporary failure policy
 

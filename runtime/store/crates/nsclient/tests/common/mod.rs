@@ -6,13 +6,13 @@
 use nixl_store_allocator::SlotClassLayout;
 use nixl_store_nsclient::{
     AllocatorConfig, ClientSlotLayout, CoreError, NsClientConfig, PageSize, RegionConfig,
-    SegmentConfig, SegmentSlotLayout, SlotIndexRange,
+    SegmentConfig, SegmentSlotLayout,
 };
 use nixl_store_types::internal::{
     AllocationAuthority, AllocationConstraints, RegionId, SegmentId, SizeClassId, SlotIndex,
 };
 
-const LOCAL_FIRST: u64 = SlotIndex::FIRST_LOCAL.get();
+const LOCAL_FIRST: u64 = 0;
 
 /// Admits a configuration that lays out staging and the Local segments as
 /// size classes.
@@ -58,7 +58,6 @@ pub fn mixed_config_with_huge_last_local() -> NsClientConfig {
     let mut layouts = vec![mixed_local_layout()];
     layouts.push(SegmentSlotLayout::new(
         huge.id(),
-        SlotIndexRange::try_new(SlotIndex::new(LOCAL_FIRST + 8), 1).unwrap(),
         vec![(
             SizeClassId::new(1),
             layout(LOCAL_FIRST + 8, 1, 1024, 0, 1024, 2 << 20),
@@ -83,7 +82,6 @@ fn mixed_staging_classes() -> Vec<(SizeClassId, SlotClassLayout)> {
 fn mixed_local_layout() -> SegmentSlotLayout {
     SegmentSlotLayout::new(
         SegmentId::try_new(10, AllocationAuthority::NsClient).unwrap(),
-        SlotIndexRange::try_new(SlotIndex::new(LOCAL_FIRST), 8).unwrap(),
         vec![
             (
                 SizeClassId::new(1),
@@ -167,12 +165,10 @@ pub fn multiple_local_config() -> NsClientConfig {
         ClientSlotLayout::try_new(vec![
             SegmentSlotLayout::new(
                 SegmentId::try_new(10, AllocationAuthority::NsClient).unwrap(),
-                SlotIndexRange::try_new(SlotIndex::new(LOCAL_FIRST), 2).unwrap(),
                 first_classes,
             ),
             SegmentSlotLayout::new(
                 SegmentId::try_new(20, AllocationAuthority::NsClient).unwrap(),
-                SlotIndexRange::try_new(SlotIndex::new(LOCAL_FIRST + 2), 3).unwrap(),
                 second_classes,
             ),
         ])
