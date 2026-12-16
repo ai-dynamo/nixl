@@ -496,6 +496,134 @@ mod tests {
     }
 
     #[test]
+    fn coalesced_extent_handoff_wakes_both_fitting_waiters() {
+        use nixl_store_allocator::SegmentAllocator;
+
+        const KIB: u64 = 1024;
+        const MAX_EXTENT: u64 = 128 * KIB;
+
+        // The fixed layout models a 32 KiB block at a 48 KiB offset.
+        // After its release a buddy arena splits and merges the whole extent.
+        #[derive(Debug)]
+        struct CoalescingArena {
+            slots: Box<dyn SegmentAllocator>,
+            coalesced: Option<Box<dyn SegmentAllocator>>,
+        }
+
+        impl SegmentAllocator for CoalescingArena {
+            fn allocate(&mut self, size: u64) -> Result<SlotAllocation, AllocatorError> {
+                if size > MAX_EXTENT {
+                    return Err(AllocatorError::ValueTooLarge);
+                }
+                match self.slots.allocate(size) {
+                    // The fixed layout only models the fragmented state.
+                    Err(AllocatorError::ValueTooLarge) if self.coalesced.is_some() => {
+                        Err(AllocatorError::InsufficientCapacity)
+                    }
+                    result => result,
+                }
+            }
+
+            fn release(&mut self, slot: SlotIndex) -> Result<(), AllocatorError> {
+                self.slots.release(slot)?;
+                if let Some(coalesced) = self.coalesced.take() {
+                    self.slots = coalesced;
+                }
+                Ok(())
+            }
+
+            fn region_id(&self) -> RegionId {
+                self.slots.region_id()
+            }
+
+            fn is_allocated(&self, slot: SlotIndex) -> Result<bool, AllocatorError> {
+                self.slots.is_allocated(slot)
+            }
+
+            fn capacity_snapshot(&self) -> CapacitySnapshot {
+                self.slots.capacity_snapshot()
+            }
+
+            fn largest_allocatable_extent(&self) -> Option<u64> {
+                self.slots.largest_allocatable_extent()
+            }
+        }
+
+        let class = |id, index, count, size, offset| {
+            let layout = SlotClassLayout::try_new(
+                SlotIndex::new(index),
+                count,
+                size * KIB,
+                offset * KIB,
+                size * KIB,
+                MAX_EXTENT,
+            )
+            .unwrap();
+            SlotClass::new(SizeClassId::new(id), layout)
+        };
+        let region = RegionId::new(1);
+        let slots = SlotArena::try_new(
+            region,
+            vec![
+                class(1, 0, 1, 32, 48),
+                class(2, 1, 1, 48, 0),
+                class(3, 2, 1, 48, 80),
+            ],
+        )
+        .unwrap();
+        let layout = BuddyLayout::try_new(MAX_EXTENT, 64 * KIB, MAX_EXTENT).unwrap();
+        let coalesced = BuddyArena::try_new(region, SlotIndex::new(0), layout).unwrap();
+        let pool = StagingPool::new(
+            Arc::new(LocalAllocator::staging_only(CoalescingArena {
+                slots: Box::new(slots),
+                coalesced: Some(Box::new(coalesced)),
+            })),
+            PoolEpoch::INITIAL,
+            MAX_EXTENT,
+        );
+        let middle = pool.acquire(operation(1), 32 * KIB).unwrap().unwrap();
+        assert_eq!(middle.range().offset(), 48 * KIB);
+        assert_eq!(pool.capacity().largest_allocatable_extent(), Some(48 * KIB));
+        assert_eq!(
+            pool.acquire(operation(6), MAX_EXTENT + 1).unwrap_err(),
+            StagingError::ValueTooLarge
+        );
+        assert_eq!(pool.waiting(), 0);
+
+        for (id, length) in [(2, 64), (3, 96), (4, 64), (5, 96)] {
+            assert!(pool.acquire(operation(id), length * KIB).unwrap().is_none());
+        }
+
+        assert_eq!(pool.release(middle), [operation(2), operation(4)]);
+        let left = pool.retry(operation(2)).unwrap();
+        let right = pool.retry(operation(4)).unwrap();
+        assert_eq!(left.range().length(), 64 * KIB);
+        assert_eq!(right.range().length(), 64 * KIB);
+        assert_eq!(left.range().offset(), 0);
+        assert_eq!(right.range().offset(), 64 * KIB);
+        assert_eq!(
+            lock(&pool.inner)
+                .waiters
+                .iter()
+                .map(|waiter| waiter.operation)
+                .collect::<Vec<_>>(),
+            [operation(3), operation(5)]
+        );
+        assert!(pool.release(left).is_empty());
+        assert_eq!(pool.release(right), [operation(3)]);
+        let first_large = pool.retry(operation(3)).unwrap();
+        assert_eq!(first_large.range().length(), 96 * KIB);
+        assert_eq!(pool.waiting(), 1);
+
+        assert_eq!(pool.release(first_large), [operation(5)]);
+        let second_large = pool.retry(operation(5)).unwrap();
+        assert_eq!(second_large.range().length(), 96 * KIB);
+        assert!(pool.release(second_large).is_empty());
+        assert_eq!(pool.capacity().allocated_slots(), 0);
+        assert_eq!(pool.waiting(), 0);
+    }
+
+    #[test]
     fn a_released_large_buffer_is_split_among_small_waiters() {
         let pool = buddy_pool(256, 64, 256);
         let large = pool.acquire(operation(1), 200).unwrap().unwrap();

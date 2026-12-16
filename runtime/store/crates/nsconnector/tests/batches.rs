@@ -5,7 +5,7 @@ mod common;
 use common::Peer;
 use nixl_store_nsconnector::{
     BatchBuffer, BatchKind, BatchResult, CompletionMetadata, CompletionStatus, Connector, CopyMode,
-    ItemResult, LocalFailure, OperationHandle,
+    ItemResult, LocalFailure, MemoryType, OperationHandle,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -37,6 +37,7 @@ fn bytes(value: Arc<Vec<u8>>) -> BatchBuffer {
     BatchBuffer {
         address: value.as_ptr().cast_mut(),
         length: value.len(),
+        device: MemoryType::CpuDram,
         context: value,
     }
 }
