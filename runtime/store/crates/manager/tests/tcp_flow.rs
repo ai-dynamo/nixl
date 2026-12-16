@@ -61,6 +61,15 @@ fn take_clear(
     request
 }
 
+/// A generic failure of about `bytes` bytes. A typed Clear answer has no
+/// variable-size field, so large answers to a Clear use this.
+fn large_failure(bytes: usize) -> wire::GenericResponse {
+    wire::GenericResponse {
+        code: wire::GenericResponseCode::Failure as i32,
+        reason: "x".repeat(bytes),
+    }
+}
+
 fn completed() -> wire::ClearResponse {
     wire::ClearResponse {
         outcome: Some(wire::clear_response::Outcome::Completed(
@@ -134,7 +143,7 @@ fn answer_default(message: IncomingMessage) -> wire::message::Payload {
         }
         IncomingMessage::Clear(request) => {
             let response = completed();
-            request.responder.respond(response.clone()).unwrap();
+            request.responder.respond(response).unwrap();
             Payload::ClearResponse(response)
         }
         IncomingMessage::SizeQuery(request) => {
@@ -239,9 +248,12 @@ fn all_nine_incoming_requests_preserve_payloads_identity_and_wire_order() {
         Payload::WriteFailed(wire::WriteFailed {
             slot_ref: Some(wire::SlotRef {
                 peer_id: 11,
-                slot_index: 19,
                 pool_epoch: 1,
-                slot_generation: 2,
+                segment_id: Some(wire::SegmentId {
+                    id: 1,
+                    allocation_authority: wire::AllocationAuthority::Nsclient as i32,
+                }),
+                allocation_serial: 2,
             }),
             reason: wire::WriteFailureReason::BackendFailure as i32,
         }),
@@ -585,16 +597,9 @@ fn a_peer_exceeding_its_window_cannot_overrun_the_outgoing_response_queue() {
     let buffers = small_buffers(&client.stream);
     client.send(&clear(peer.session_id, 601));
     let first = take_clear(next(&mut manager.incoming));
-    let response = wire::ClearResponse {
-        outcome: Some(wire::clear_response::Outcome::InvalidateLocally(
-            wire::InvalidateLocally {
-                object_id: Some(object(&vec![0x71; 4 * 1024 * 1024])),
-                slot_ref: Some(wire::SlotRef::default()),
-            },
-        )),
-    };
+    let response = large_failure(4 * 1024 * 1024);
     assert!(response.encoded_len() > buffers);
-    first.responder.respond(response).unwrap();
+    first.responder.reject(response).unwrap();
     let mut prefix = [0; 4];
     client.stream.read_exact(&mut prefix).unwrap();
     assert!(u32::from_be_bytes(prefix) as usize > 4 * 1024 * 1024);
@@ -1350,27 +1355,15 @@ fn four_megabyte_request_and_response_exceed_socket_buffers_and_remain_framed() 
     client.send(&request);
     let incoming = take_clear(next(&mut manager.incoming));
     assert_eq!(incoming.payload.object_id, Some(identity.clone()));
-    let response = wire::ClearResponse {
-        outcome: Some(wire::clear_response::Outcome::InvalidateLocally(
-            wire::InvalidateLocally {
-                object_id: Some(identity),
-                slot_ref: Some(wire::SlotRef {
-                    peer_id: peer.peer_id.get(),
-                    slot_index: 9,
-                    pool_epoch: 1,
-                    slot_generation: 1,
-                }),
-            },
-        )),
-    };
+    let response = large_failure(4 * 1024 * 1024);
     assert!(response.encoded_len() > buffers);
-    incoming.responder.respond(response.clone()).unwrap();
+    incoming.responder.reject(response.clone()).unwrap();
     assert_eq!(
         client.receive(),
         envelope(
             peer.session_id,
             91,
-            wire::message::Payload::ClearResponse(response)
+            wire::message::Payload::GenericResponse(response)
         )
     );
     client.send(&clear(peer.session_id, 92));

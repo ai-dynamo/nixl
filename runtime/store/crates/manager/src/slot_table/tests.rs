@@ -1,18 +1,24 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::ops::Deref;
 use std::sync::{Arc, Barrier, Mutex};
 
+use nixl_store_allocator::{
+    GlobalAllocator, GlobalSegmentAllocator, SlotArena, SlotClass, SlotClassLayout,
+};
 use nixl_store_types::api::{IdentifierLimits, Key, Namespace};
 use nixl_store_types::internal::{
-    AcquireSeqNum, FenceOwner, ObjectId, PeerId, PoolEpoch, RequestSeq, RpcSessionId, SegmentId,
-    SegmentRef, SlotGeneration, SlotIndex,
+    AcquireSeqNum, AllocationSerial, FenceOwner, ObjectId, PeerId, PoolEpoch, RegionId, RequestSeq,
+    RpcSessionId, SegmentId, SegmentRef, SizeClassId, SlotIndex,
 };
 
 use super::*;
 
 const METADATA_CAPACITY: usize = 8;
 const RETAINED_GENERATION_LIMIT: usize = 2;
+const GLOBAL_SLOT_COUNT: u64 = 32;
+const SLOT_CAPACITY: u64 = 1024;
 
 fn object(name: &[u8]) -> ObjectId {
     let limits = IdentifierLimits::new(64, 64);
@@ -38,35 +44,131 @@ fn segment(peer: u64, authority: AllocationAuthority) -> SegmentRef {
     SegmentRef::new(PeerId::new(peer), segment_id(peer, authority))
 }
 
-fn slot_with_authority(peer: u64, index: u64, authority: AllocationAuthority) -> ResolvedSlot {
+fn slot(peer: u64, index: u64) -> ResolvedSlot {
     ResolvedSlot::new(
-        segment(peer, authority),
-        PoolEpoch::INITIAL,
-        SlotIndex::new(index),
-        SlotGeneration::INITIAL,
-        index * 1024,
-        1024,
+        SlotRef::new(
+            segment(peer, AllocationAuthority::NsClient),
+            PoolEpoch::INITIAL,
+            AllocationSerial::new(index + 1),
+        ),
+        index * SLOT_CAPACITY,
+        SLOT_CAPACITY,
     )
 }
 
-fn slot(peer: u64, index: u64) -> ResolvedSlot {
-    slot_with_authority(peer, index, AllocationAuthority::NsClient)
+struct Fixture {
+    table: SlotTable<METADATA_CAPACITY>,
+    allocator: GlobalAllocator,
+    pending_reservations: Mutex<HashMap<SlotRef, GlobalReservation>>,
 }
 
-fn global_slot(peer: u64, index: u64) -> ResolvedSlot {
-    slot_with_authority(peer, index, AllocationAuthority::Manager)
+impl Deref for Fixture {
+    type Target = SlotTable<METADATA_CAPACITY>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.table
+    }
 }
 
-fn table() -> SlotTable<METADATA_CAPACITY> {
+impl Fixture {
+    fn reserve_global(&self, peer: u64) -> ResolvedSlot {
+        let reservation = self
+            .allocator
+            .reserve(segment(peer, AllocationAuthority::Manager), SLOT_CAPACITY)
+            .unwrap();
+        let slot = ResolvedSlot::from_global_reservation(&reservation);
+        self.pending_reservations
+            .lock()
+            .unwrap()
+            .insert(slot.slot_ref(), reservation);
+        slot
+    }
+
+    fn install_slot(
+        &self,
+        object_id: &ObjectId,
+        mutation: MutationId,
+        slot: ResolvedSlot,
+    ) -> Result<SlotRef, SlotTableError> {
+        if slot.segment_ref().segment_id().allocation_authority() == AllocationAuthority::NsClient {
+            return self.install_local_writing_slot(object_id, mutation, slot);
+        }
+        let reservation = self
+            .pending_reservations
+            .lock()
+            .unwrap()
+            .remove(&slot.slot_ref())
+            .unwrap();
+        match self.install_global_reservation(object_id, mutation, reservation) {
+            Ok(installed) => Ok(installed.slot_ref()),
+            Err((error, reservation)) => {
+                self.pending_reservations
+                    .lock()
+                    .unwrap()
+                    .insert(slot.slot_ref(), reservation);
+                Err(error)
+            }
+        }
+    }
+
+    fn begin_global_put(
+        &self,
+        object_id: &ObjectId,
+        mutation: MutationId,
+        slot: ResolvedSlot,
+        value_length: u64,
+    ) {
+        self.begin_put(
+            object_id.clone(),
+            mutation,
+            slot.segment_ref(),
+            value_length,
+        )
+        .unwrap();
+        self.install_slot(object_id, mutation, slot).unwrap();
+    }
+}
+
+fn register_global_segment(allocator: &GlobalAllocator, segment: SegmentRef, epoch: PoolEpoch) {
+    let layout = SlotClassLayout::try_new(
+        SlotIndex::new(0),
+        GLOBAL_SLOT_COUNT,
+        SLOT_CAPACITY,
+        0,
+        SLOT_CAPACITY,
+        GLOBAL_SLOT_COUNT * SLOT_CAPACITY,
+    )
+    .unwrap();
+    let arena = SlotArena::try_new(
+        RegionId::new(segment.peer_id().get()),
+        vec![SlotClass::new(SizeClassId::new(1), layout)],
+    )
+    .unwrap();
+    allocator
+        .register_segment(segment, GlobalSegmentAllocator::new(arena, epoch))
+        .unwrap();
+}
+
+fn table() -> Fixture {
     table_with_retained_limit(RETAINED_GENERATION_LIMIT)
 }
 
-fn table_with_retained_limit(limit: usize) -> SlotTable<METADATA_CAPACITY> {
+fn table_with_retained_limit(limit: usize) -> Fixture {
     let table = SlotTable::new(4, 4, 4, limit).unwrap();
+    let allocator = GlobalAllocator::new();
     for peer in 1..=3 {
         table.register_peer(PeerId::new(peer)).unwrap();
+        register_global_segment(
+            &allocator,
+            segment(peer, AllocationAuthority::Manager),
+            PoolEpoch::INITIAL,
+        );
     }
-    table
+    Fixture {
+        table,
+        allocator,
+        pending_reservations: Mutex::default(),
+    }
 }
 
 fn clear_owner(seq: u64) -> FenceOwner {
@@ -115,6 +217,16 @@ fn clear_fenced(table: &SlotTable<METADATA_CAPACITY>, object_id: &ObjectId) {
     );
 }
 
+fn release_global(
+    table: &Fixture,
+    slot_ref: SlotRef,
+) -> Result<GlobalReleaseOutcome, SlotTableError> {
+    table.finalize_global_release(slot_ref, |reservation| {
+        table.allocator.release_reservation(reservation).unwrap();
+        Ok(())
+    })
+}
+
 // Returns the slot's state, reference count, and object ID.
 fn slot_state(
     table: &SlotTable<METADATA_CAPACITY>,
@@ -160,45 +272,51 @@ fn commit_put_outcome(
     metadata: Option<&[u8]>,
     publish_callback: impl FnOnce(LocalPublish),
 ) -> Result<CommitOutcome, SlotTableError> {
-    table.commit_mutation(object_id, mutation, slot_ref, None, metadata, |action| {
-        let CommitAction::LocalPublish(publish) = action else {
-            unreachable!("PUT commit cannot produce an Update action")
-        };
-        publish_callback(publish);
-    })
+    table.commit_mutation(
+        object_id,
+        mutation,
+        slot_ref,
+        None,
+        metadata,
+        CommitSource::Request,
+        |action| {
+            let CommitAction::LocalPublish(publish) = action else {
+                unreachable!("PUT commit cannot produce an Update action")
+            };
+            publish_callback(publish);
+        },
+    )
 }
 
 fn commit_object(
-    table: &SlotTable<METADATA_CAPACITY>,
+    table: &Fixture,
     object_id: &ObjectId,
     mutation: MutationId,
     resolved: ResolvedSlot,
     value_length: u64,
 ) {
-    if resolved.segment_ref.segment_id().allocation_authority() == AllocationAuthority::Manager {
-        table
-            .begin_put(
-                object_id.clone(),
-                mutation,
-                resolved.segment_ref,
-                value_length,
-            )
-            .unwrap();
-        table
-            .install_writing_slot(object_id, mutation, resolved)
-            .unwrap();
+    if resolved.segment_ref().segment_id().allocation_authority() == AllocationAuthority::Manager {
+        table.begin_global_put(object_id, mutation, resolved, value_length);
     } else {
         table
             .begin_put_with_slot(object_id.clone(), mutation, resolved, value_length)
             .unwrap();
     }
     table
-        .commit_mutation(object_id, mutation, resolved.slot_ref(), None, None, |_| {})
+        .commit_mutation(
+            object_id,
+            mutation,
+            resolved.slot_ref(),
+            None,
+            None,
+            CommitSource::Request,
+            |_| {},
+        )
         .unwrap();
 }
 
 fn install_upsert_generation(
-    table: &SlotTable<METADATA_CAPACITY>,
+    table: &Fixture,
     object_id: &ObjectId,
     mutation: MutationId,
     resolved: ResolvedSlot,
@@ -207,14 +325,12 @@ fn install_upsert_generation(
     let admission = table
         .begin_upsert(object_id.clone(), mutation, value_length, |_| {})
         .unwrap();
-    table
-        .install_writing_slot(object_id, mutation, resolved)
-        .unwrap();
+    table.install_slot(object_id, mutation, resolved).unwrap();
     admission
 }
 
 fn clear_installed_update(
-    table: &SlotTable<METADATA_CAPACITY>,
+    table: &Fixture,
     object_id: &ObjectId,
     old: ResolvedSlot,
     hidden: ResolvedSlot,
@@ -247,6 +363,7 @@ fn commit_update_outcome(
             new_slot.slot_ref(),
             Some(base_version),
             metadata,
+            CommitSource::Request,
             |_| {},
         )
         .unwrap()
@@ -266,21 +383,34 @@ fn peer_has_binding(
         .contains(object_id)
 }
 
-fn slot_matching_shard(
-    table: &SlotTable<METADATA_CAPACITY>,
+fn reserve_global_matching_shard(
+    table: &Fixture,
     reference: ResolvedSlot,
     peer: u64,
-    authority: AllocationAuthority,
     same_shard: bool,
 ) -> ResolvedSlot {
     let reference_shard = table.slot_shard_index(reference.slot_ref().slot_id());
-    (200..1000)
-        .map(|index| slot_with_authority(peer, index, authority))
-        .find(|candidate| {
-            (table.slot_shard_index(candidate.slot_ref().slot_id()) == reference_shard)
-                == same_shard
-        })
-        .expect("test slot shard candidate")
+    // Hold skipped reservations until a match is found so the allocator tries
+    // a different physical slot each time.
+    let mut skipped = Vec::new();
+    let selected = loop {
+        let candidate = table.reserve_global(peer);
+        if (table.slot_shard_index(candidate.slot_ref().slot_id()) == reference_shard) == same_shard
+        {
+            break candidate;
+        }
+        skipped.push(candidate.slot_ref());
+    };
+    for slot_ref in skipped {
+        let reservation = table
+            .pending_reservations
+            .lock()
+            .unwrap()
+            .remove(&slot_ref)
+            .unwrap();
+        table.allocator.release_reservation(reservation).unwrap();
+    }
+    selected
 }
 
 // Verifies constructor validation, idempotent peer registration, and rejection
@@ -319,8 +449,8 @@ fn mutation_id_and_resolved_slot_preserve_exact_identity() {
     let resolved = slot(2, 3);
     assert_eq!(resolved.slot_ref().slot_id().peer_id(), PeerId::new(2));
     assert_eq!(
-        resolved.slot_ref().slot_id().slot_index(),
-        SlotIndex::new(3)
+        resolved.slot_ref().allocation_serial(),
+        AllocationSerial::new(4)
     );
 }
 
@@ -331,17 +461,12 @@ fn local_and_preinstalled_puts_commit_the_same_canonical_data() {
     let table = table();
     for (name, resolved, preinstall) in [
         (b"local".as_slice(), slot(1, 1), false),
-        (b"global".as_slice(), global_slot(2, 2), true),
+        (b"global".as_slice(), table.reserve_global(2), true),
     ] {
         let object_id = object(name);
-        let put_owner = owner(1, resolved.slot_index.get());
+        let put_owner = owner(1, if preinstall { 2 } else { 1 });
         if preinstall {
-            table
-                .begin_put(object_id.clone(), put_owner, resolved.segment_ref, 32)
-                .unwrap();
-            table
-                .install_writing_slot(&object_id, put_owner, resolved)
-                .unwrap();
+            table.begin_global_put(&object_id, put_owner, resolved, 32);
         } else {
             table
                 .begin_put_with_slot(object_id.clone(), put_owner, resolved, 32)
@@ -473,13 +598,11 @@ fn destination_capacity_is_checked_before_get_acquires_a_reader() {
     for capacity in [0, 63, 64, 65, u64::MAX] {
         let table = table();
         let object_id = object(b"get-capacity");
-        let resolved = global_slot(2, 6);
+        let resolved = table.reserve_global(2);
         let put_owner = owner(1, 1);
         let reader = PeerId::new(3);
         let sequence = AcquireSeqNum::new(1);
-        table
-            .begin_put_with_slot(object_id.clone(), put_owner, resolved, 64)
-            .unwrap();
+        table.begin_global_put(&object_id, put_owner, resolved, 64);
         commit_put_outcome(
             &table,
             &object_id,
@@ -587,7 +710,11 @@ fn commit_failures_are_atomic_and_recoverable() {
         (
             valid_owner,
             ResolvedSlot {
-                slot_index: SlotIndex::new(21),
+                slot_ref: SlotRef::new(
+                    resolved.segment_ref(),
+                    resolved.slot_ref().pool_epoch(),
+                    AllocationSerial::new(22),
+                ),
                 ..resolved
             },
             1,
@@ -597,7 +724,11 @@ fn commit_failures_are_atomic_and_recoverable() {
         (
             valid_owner,
             ResolvedSlot {
-                slot_generation: SlotGeneration::new(2),
+                slot_ref: SlotRef::new(
+                    resolved.segment_ref(),
+                    resolved.slot_ref().pool_epoch(),
+                    AllocationSerial::new(2),
+                ),
                 ..resolved
             },
             1,
@@ -607,7 +738,11 @@ fn commit_failures_are_atomic_and_recoverable() {
         (
             valid_owner,
             ResolvedSlot {
-                pool_epoch: PoolEpoch::new(2),
+                slot_ref: SlotRef::new(
+                    resolved.segment_ref(),
+                    PoolEpoch::new(2),
+                    resolved.slot_ref().allocation_serial(),
+                ),
                 ..resolved
             },
             1,
@@ -672,56 +807,54 @@ fn installation_rejections_leave_reservations_recoverable() {
     let table = table();
     let object_id = object(b"install");
     let put_owner = owner(1, 1);
-    let occupied_object = object(b"occupied");
-    let occupied = global_slot(2, 30);
-    let usable = global_slot(2, 31);
+    let usable = table.reserve_global(2);
 
     assert_eq!(
-        table.install_writing_slot(&object_id, put_owner, usable),
+        table.install_slot(&object_id, put_owner, usable),
         Err(SlotTableError::PutNotFound)
     );
     table
-        .begin_put(object_id.clone(), put_owner, usable.segment_ref, 1)
+        .begin_put(object_id.clone(), put_owner, usable.segment_ref(), 1)
         .unwrap();
     assert_eq!(
-        table.install_writing_slot(&object_id, owner(1, 2), usable),
+        table.install_slot(&object_id, owner(1, 2), usable),
         Err(SlotTableError::MutationIdMismatch)
     );
     assert_eq!(
-        table.install_writing_slot(
-            &object_id,
-            put_owner,
-            ResolvedSlot {
-                segment_ref: segment(3, AllocationAuthority::Manager),
-                ..usable
-            },
-        ),
+        table.install_slot(&object_id, put_owner, table.reserve_global(3)),
         Err(SlotTableError::SegmentMismatch)
     );
 
-    table
-        .begin_put(
-            occupied_object.clone(),
-            owner(1, 3),
-            occupied.segment_ref,
-            1,
-        )
-        .unwrap();
-    table
-        .install_writing_slot(&occupied_object, owner(1, 3), occupied)
-        .unwrap();
-    assert_eq!(
-        table.install_writing_slot(&object_id, put_owner, occupied),
-        Err(SlotTableError::SlotUnavailable)
-    );
     assert_eq!(object_state(&table, &object_id), (false, true, Some(1)));
 
+    table.install_slot(&object_id, put_owner, usable).unwrap();
+    assert_eq!(
+        table.install_slot(&object_id, put_owner, table.reserve_global(2)),
+        Err(SlotTableError::SlotAlreadyAssigned)
+    );
+}
+
+#[test]
+fn local_admission_and_installation_reject_global_slots_without_a_handle() {
+    let table = table();
+    let object_id = object(b"local-install-global");
+    let mutation = owner(1, 1);
+    let global = table.reserve_global(2);
+    assert_eq!(
+        table.begin_put_with_slot(object_id.clone(), mutation, global, 1),
+        Err(SlotTableError::SlotUnavailable)
+    );
+    assert_eq!(object_state(&table, &object_id), (false, false, None));
     table
-        .install_writing_slot(&object_id, put_owner, usable)
+        .begin_put(object_id.clone(), mutation, global.segment_ref(), 1)
         .unwrap();
     assert_eq!(
-        table.install_writing_slot(&object_id, put_owner, usable),
-        Err(SlotTableError::SlotAlreadyAssigned)
+        table.install_local_writing_slot(&object_id, mutation, global),
+        Err(SlotTableError::SlotUnavailable)
+    );
+    assert_eq!(
+        table.install_slot(&object_id, mutation, global),
+        Ok(global.slot_ref())
     );
 }
 
@@ -770,7 +903,7 @@ fn objects_become_visible_only_after_commit() {
         .acquire(&object_id, PeerId::new(3), AcquireSeqNum::new(3), u64::MAX)
         .unwrap();
     assert_eq!(acquired.slot_ref(), resolved.slot_ref());
-    assert_eq!(acquired.segment_id(), resolved.segment_ref.segment_id());
+    assert_eq!(acquired.segment_id(), resolved.segment_ref().segment_id());
     assert_eq!(acquired.offset(), resolved.offset);
     assert_eq!(acquired.length(), 64);
 }
@@ -1140,14 +1273,14 @@ fn admission_and_commit_boundaries_are_enforced() {
     )
     .unwrap();
     assert_eq!(
-        table.begin_put(object_id.clone(), owner(1, 5), resolved.segment_ref, 1),
+        table.begin_put(object_id.clone(), owner(1, 5), resolved.segment_ref(), 1),
         Err(SlotTableError::KeyAlreadyBound)
     );
     assert_eq!(
         table.begin_put(
             object(b"unknown-writer"),
             owner(4, 1),
-            resolved.segment_ref,
+            resolved.segment_ref(),
             1,
         ),
         Err(SlotTableError::UnknownPeer)
@@ -1352,12 +1485,12 @@ fn abort_put_restores_installed_local_update_fence_under_lock() {
         let old = if local_base {
             slot(2, 304)
         } else {
-            global_slot(2, 304)
+            table.reserve_global(2)
         };
         let hidden = if local_new {
             slot(3, 305)
         } else {
-            global_slot(3, 305)
+            table.reserve_global(3)
         };
         commit_object(&table, &object_id, owner(1, 304), old, 1);
         let mutation = owner(1, 305);
@@ -1369,14 +1502,15 @@ fn abort_put_restores_installed_local_update_fence_under_lock() {
         if local_base && allocated {
             assert_eq!(
                 table.acknowledge_read_fence(&object_id, fence_owner, old.slot_ref(), |_| {}),
-                Ok(ReadFenceAck::Update(mutation))
+                Ok(ReadFenceAck::Update {
+                    mutation,
+                    commit_parked: false,
+                })
             );
         }
         let reference = allocated.then_some(hidden.slot_ref());
         if allocated {
-            table
-                .install_writing_slot(&object_id, mutation, hidden)
-                .unwrap();
+            table.install_slot(&object_id, mutation, hidden).unwrap();
         }
         let mut restored = None;
         assert_eq!(
@@ -1469,7 +1603,7 @@ fn clear_cancels_unpublished_reservations() {
     // Slotless cancellation has no writer guard to retain.
     assert_eq!(object_state(&table, &slotless), (false, false, None));
     assert_eq!(
-        table.install_writing_slot(&slotless, owner(1, 1), slot(2, 102)),
+        table.install_slot(&slotless, owner(1, 1), slot(2, 102)),
         Err(SlotTableError::PutNotFound)
     );
     assert_eq!(
@@ -1506,6 +1640,7 @@ fn clear_cancels_unpublished_reservations() {
             resolved.slot_ref(),
             None,
             Some(&[0; METADATA_CAPACITY + 1]),
+            CommitSource::Request,
             |_| {},
         ),
         Ok(CommitOutcome::Cancelled { releasable_slot })
@@ -1516,7 +1651,7 @@ fn clear_cancels_unpublished_reservations() {
         slot_state(&table, resolved),
         (ManagerSlotState::Draining, 0, Some(slotted.clone()))
     );
-    table.finalize_global_release(resolved.slot_ref()).unwrap();
+    table.authorize_local_release(resolved.slot_ref()).unwrap();
     assert_eq!(object_state(&table, &slotted), (false, false, None));
 }
 
@@ -1623,20 +1758,15 @@ fn clear_invalidates_published_binding_and_drains_readers() {
     );
 }
 
-// Verifies Global release waits for readers, advances generation exactly once,
-// clears retention, and exposes the reusable generation.
+// Verifies Global release waits for readers, reclaims the physical range once,
+// and permits reuse only with a fresh allocation serial.
 #[test]
-fn global_release_advances_generation_after_drain() {
+fn global_release_reclaims_the_range_after_drain() {
     let table = table();
     let object_id = object(b"global-release");
-    let resolved = global_slot(2, 105);
+    let resolved = table.reserve_global(2);
     let put_owner = owner(1, 1);
-    table
-        .begin_put(object_id.clone(), put_owner, resolved.segment_ref, 1)
-        .unwrap();
-    table
-        .install_writing_slot(&object_id, put_owner, resolved)
-        .unwrap();
+    table.begin_global_put(&object_id, put_owner, resolved, 1);
     commit_put_outcome(
         &table,
         &object_id,
@@ -1650,32 +1780,132 @@ fn global_release_advances_generation_after_drain() {
         .acquire(&object_id, PeerId::new(3), AcquireSeqNum::new(1), u64::MAX)
         .unwrap();
     table.clear(&object_id, clear_owner(9003), |_| {}).unwrap();
+    let mut releases = 0;
+    let mut release = |reservation| {
+        releases += 1;
+        table.allocator.release_reservation(reservation).unwrap();
+        Ok::<(), SlotTableError>(())
+    };
     assert_eq!(
-        table.finalize_global_release(resolved.slot_ref()),
+        table.finalize_global_release(resolved.slot_ref(), &mut release),
         Err(SlotTableError::SlotUnavailable)
     );
     table
         .complete(PeerId::new(3), AcquireSeqNum::new(1))
         .unwrap();
 
-    let next = SlotGeneration::new(2);
     assert_eq!(
-        table.finalize_global_release(resolved.slot_ref()),
+        table.finalize_global_release(resolved.slot_ref(), &mut release),
         Ok(GlobalReleaseOutcome::Released {
             slot_ref: resolved.slot_ref(),
-            segment_id: resolved.segment_ref.segment_id(),
-            next_generation: next,
         })
     );
     assert_eq!(object_state(&table, &object_id), (false, false, None));
     assert_eq!(
-        table.current_global_generation(resolved.slot_ref().slot_id()),
-        Ok(next)
-    );
-    assert_eq!(
-        table.finalize_global_release(resolved.slot_ref()),
+        table.slot_identity(resolved.slot_ref()),
         Err(SlotTableError::StaleReference)
     );
+    assert_eq!(
+        table.finalize_global_release(resolved.slot_ref(), &mut release),
+        Err(SlotTableError::StaleReference)
+    );
+    assert_eq!(releases, 1);
+    assert_eq!(
+        table
+            .allocator
+            .capacity_snapshot(resolved.segment_ref())
+            .unwrap()
+            .allocated_slots(),
+        0
+    );
+    {
+        let slots = table.slot_shards[table.slot_shard_index(resolved.slot_ref().slot_id())]
+            .lock()
+            .unwrap();
+        assert!(slots.is_empty());
+    }
+    let reused = table.reserve_global(2);
+    assert_eq!(
+        (reused.offset, reused.capacity),
+        (resolved.offset, resolved.capacity)
+    );
+    assert!(reused.slot_ref().allocation_serial() > resolved.slot_ref().allocation_serial());
+}
+
+#[test]
+fn global_release_rejects_local_backing_before_accounting() {
+    let table = table();
+    let object_id = object(b"global-release-local-backing");
+    let resolved = table.reserve_global(2);
+    let slot_ref = resolved.slot_ref();
+    let put_owner = owner(1, 1);
+    table.begin_global_put(&object_id, put_owner, resolved, 1);
+    let shard = &table.slot_shards[table.slot_shard_index(slot_ref.slot_id())];
+    let _original_backing = {
+        let mut slots = shard.lock().unwrap();
+        let entry = slots.get_mut(&slot_ref.slot_id()).unwrap();
+        std::mem::replace(&mut entry.backing, SlotBacking::Local)
+    };
+    assert_eq!(
+        table.write_failed(
+            &object_id,
+            put_owner.peer_id(),
+            put_owner.session_id,
+            slot_ref
+        ),
+        Err(SlotTableError::SlotUnavailable)
+    );
+    table
+        .abort_put(&object_id, put_owner, Some(slot_ref), |_| {})
+        .unwrap();
+    shard
+        .lock()
+        .unwrap()
+        .get_mut(&slot_ref.slot_id())
+        .unwrap()
+        .quarantined = true;
+    let capacity_before = table
+        .allocator
+        .capacity_snapshot(resolved.segment_ref())
+        .unwrap();
+    assert_eq!(capacity_before.allocated_slots(), 1);
+
+    for retained_count in [Some(1), None] {
+        if retained_count.is_none() {
+            table.object_shards[table.object_shard_index(&object_id)]
+                .lock()
+                .unwrap()
+                .retained_counts
+                .remove(&object_id);
+        }
+        assert_eq!(
+            table.finalize_global_release(slot_ref, |_| -> Result<(), SlotTableError> {
+                panic!("invalid backing must never reach the allocator")
+            }),
+            Err(SlotTableError::SlotUnavailable)
+        );
+        assert_eq!(
+            slot_state(&table, resolved),
+            (ManagerSlotState::Draining, 0, Some(object_id.clone()))
+        );
+        assert_eq!(
+            object_state(&table, &object_id),
+            (false, false, retained_count)
+        );
+        {
+            let slots = shard.lock().unwrap();
+            let entry = slots.get(&slot_ref.slot_id()).unwrap();
+            assert!(entry.quarantined);
+            assert!(matches!(entry.backing, SlotBacking::Local));
+        }
+        assert_eq!(
+            table
+                .allocator
+                .capacity_snapshot(resolved.segment_ref())
+                .unwrap(),
+            capacity_before
+        );
+    }
 }
 
 #[test]
@@ -1684,11 +1914,18 @@ fn release_rejects_invalid_retained_accounting_without_changing_the_slot() {
         for retained_count in [None, Some(0)] {
             let table = table();
             let object_id = object(b"release-invalid-retention");
-            let resolved = slot_with_authority(2, 105, authority);
             let put_owner = owner(1, 1);
-            table
-                .begin_put_with_slot(object_id.clone(), put_owner, resolved, 1)
-                .unwrap();
+            let resolved = if authority == AllocationAuthority::Manager {
+                let resolved = table.reserve_global(2);
+                table.begin_global_put(&object_id, put_owner, resolved, 1);
+                resolved
+            } else {
+                let resolved = slot(2, 105);
+                table
+                    .begin_put_with_slot(object_id.clone(), put_owner, resolved, 1)
+                    .unwrap();
+                resolved
+            };
             table
                 .abort_put(&object_id, put_owner, Some(resolved.slot_ref()), |_| {})
                 .unwrap();
@@ -1707,9 +1944,9 @@ fn release_rejects_invalid_retained_accounting_without_changing_the_slot() {
             }
 
             let result = match authority {
-                AllocationAuthority::Manager => table
-                    .finalize_global_release(resolved.slot_ref())
-                    .map(|_| ()),
+                AllocationAuthority::Manager => {
+                    release_global(&table, resolved.slot_ref()).map(|_| ())
+                }
                 AllocationAuthority::NsClient => table
                     .authorize_local_release(resolved.slot_ref())
                     .map(|_| ()),
@@ -1734,75 +1971,53 @@ fn release_rejects_invalid_retained_accounting_without_changing_the_slot() {
     }
 }
 
-// Verifies exhausted Global generations retire permanently while unseen slots
-// report the initial generation. Admission goes through the Manager path so the
-// pre-seeded generation is matched exactly rather than having to advance.
 #[test]
-fn global_generation_exhaustion_retires_slot() {
+fn old_epoch_cannot_release_a_replacement_with_the_same_serial() {
     let table = table();
-    let resolved = ResolvedSlot {
-        slot_generation: SlotGeneration::new(u64::MAX),
-        ..global_slot(2, 106)
-    };
-    {
-        let mut slots = table.slot_shards[table.slot_shard_index(resolved.slot_ref().slot_id())]
-            .lock()
-            .unwrap();
-        slots.insert(
-            resolved.slot_ref().slot_id(),
-            SlotEntry {
-                object_id: None,
-                slot_generation: resolved.slot_generation,
-                segment_id: resolved.segment_ref.segment_id(),
-                offset: resolved.offset,
-                capacity: resolved.capacity,
-                state: ManagerSlotState::Free,
-                quarantined: false,
-                global_ref_count: 0,
-                last_access: 0,
-            },
-        );
-    }
-    let object_id = object(b"retire");
-    let put_owner = owner(1, 1);
-    table
-        .begin_put(object_id.clone(), put_owner, resolved.segment_ref, 1)
-        .unwrap();
-    table
-        .install_writing_slot(&object_id, put_owner, resolved)
-        .unwrap();
-    commit_put_outcome(
-        &table,
-        &object_id,
-        put_owner,
-        resolved.slot_ref(),
-        None,
-        |_| {},
-    )
-    .unwrap();
+    let old = table.reserve_global(2);
+    let object_id = object(b"epoch-reuse");
+    commit_object(&table, &object_id, owner(1, 1), old, 1);
     table.clear(&object_id, clear_owner(9003), |_| {}).unwrap();
+    release_global(&table, old.slot_ref()).unwrap();
+
+    let segment = old.segment_ref();
+    table.allocator.unregister_segment(segment).unwrap();
+    register_global_segment(&table.allocator, segment, PoolEpoch::new(2));
+    let current = table.reserve_global(2);
+    assert_eq!(old.slot_ref().slot_id(), current.slot_ref().slot_id());
+    assert_eq!(old.offset, current.offset);
+    commit_object(&table, &object_id, owner(1, 2), current, 1);
+    table.clear(&object_id, clear_owner(9004), |_| {}).unwrap();
+
     assert_eq!(
-        table.finalize_global_release(resolved.slot_ref()),
-        Ok(GlobalReleaseOutcome::Retired {
-            slot_ref: resolved.slot_ref(),
-        })
+        table.finalize_global_release(old.slot_ref(), |_| -> Result<(), SlotTableError> {
+            panic!("an old epoch cannot authorize a physical release")
+        }),
+        Err(SlotTableError::StaleReference)
     );
     assert_eq!(
-        table.current_global_generation(resolved.slot_ref().slot_id()),
-        Err(SlotTableError::SlotUnavailable)
+        table
+            .allocator
+            .capacity_snapshot(segment)
+            .unwrap()
+            .allocated_slots(),
+        1
     );
+    release_global(&table, current.slot_ref()).unwrap();
     assert_eq!(
-        table.current_global_generation(slot(2, 107).slot_ref().slot_id()),
-        Ok(SlotGeneration::INITIAL)
+        table
+            .allocator
+            .capacity_snapshot(segment)
+            .unwrap()
+            .allocated_slots(),
+        0
     );
 }
 
-// A manager-authorized local fallback reserves through `begin_put`, but the
-// NSClient is the one that allocates, so installation has to apply the local
-// rule. Reuse of a released local slot arrives with an advanced generation,
-// which the Manager rule would reject as stale.
+// The owner can reuse a released range with a fresh serial through the
+// Manager-authorized Local fallback.
 #[test]
-fn manager_authorized_local_fallback_installs_under_the_local_generation_rule() {
+fn manager_authorized_local_fallback_accepts_a_new_serial_for_reused_bytes() {
     let table = table();
     let resolved = slot(2, 112);
     let put_owner = owner(2, 1);
@@ -1816,27 +2031,27 @@ fn manager_authorized_local_fallback_installs_under_the_local_generation_rule() 
 
     let fallback = object(b"fallback-reuse");
     table
-        .begin_put(fallback.clone(), put_owner, resolved.segment_ref, 1)
+        .begin_put(fallback.clone(), put_owner, resolved.segment_ref(), 1)
         .unwrap();
-    // The retained generation is the pre-release one, so an equal generation is
-    // a replay and only a strictly greater one is a genuine reallocation.
-    assert_eq!(
-        table.install_writing_slot(&fallback, put_owner, resolved),
-        Err(SlotTableError::StaleReference)
-    );
     let reallocated = ResolvedSlot {
-        slot_generation: SlotGeneration::new(2),
+        slot_ref: SlotRef::new(
+            resolved.segment_ref(),
+            resolved.slot_ref().pool_epoch(),
+            resolved
+                .slot_ref()
+                .allocation_serial()
+                .checked_next()
+                .unwrap(),
+        ),
         ..resolved
     };
     assert_eq!(
-        table.install_writing_slot(&fallback, put_owner, reallocated),
+        table.install_slot(&fallback, put_owner, reallocated),
         Ok(reallocated.slot_ref())
     );
 }
 
-// Verifies Local authorization frees Manager slot bookkeeping in place, rejects
-// a replay of the released allocation, and lets the owner report the generation
-// it advanced after physical release.
+// Authorization removes the retired record and refunds the retention charge.
 #[test]
 fn local_release_authorization_frees_manager_bookkeeping() {
     let table = table();
@@ -1861,18 +2076,20 @@ fn local_release_authorization_frees_manager_bookkeeping() {
         Ok(ReleaseAuthorization::new(resolved.slot_ref()))
     );
     assert_eq!(object_state(&table, &object_id), (false, false, None));
-    // The entry stays Free at the pre-release generation, which is what lets
-    // the admission gate reject a delayed duplicate of the original admission.
     assert_eq!(
-        slot_state(&table, resolved),
-        (ManagerSlotState::Free, 0, None)
-    );
-    assert_eq!(
-        table.begin_put_with_slot(object_id.clone(), put_owner, resolved, 1),
+        table.slot_identity(resolved.slot_ref()),
         Err(SlotTableError::StaleReference)
     );
     let next = ResolvedSlot {
-        slot_generation: SlotGeneration::new(2),
+        slot_ref: SlotRef::new(
+            resolved.segment_ref(),
+            resolved.slot_ref().pool_epoch(),
+            resolved
+                .slot_ref()
+                .allocation_serial()
+                .checked_next()
+                .unwrap(),
+        ),
         ..resolved
     };
     let next_object = object(b"local-next");
@@ -1883,6 +2100,26 @@ fn local_release_authorization_frees_manager_bookkeeping() {
         slot_state(&table, next),
         (ManagerSlotState::Writing, 1, Some(next_object))
     );
+    assert_eq!(
+        table.authorize_local_release(resolved.slot_ref()),
+        Err(SlotTableError::StaleReference)
+    );
+}
+
+#[test]
+fn local_admission_accepts_distinct_serials_reported_out_of_order() {
+    let table = table();
+    let lower = slot(2, 40);
+    let higher = slot(2, 41);
+    table
+        .begin_put_with_slot(object(b"first-reported"), owner(2, 1), higher, 1)
+        .unwrap();
+    table
+        .begin_put_with_slot(object(b"second-reported"), owner(2, 2), lower, 1)
+        .unwrap();
+    for allocation in [lower, higher] {
+        assert_eq!(slot_state(&table, allocation).0, ManagerSlotState::Writing);
+    }
 }
 
 // Verifies a cleared generation keeps its retention charge, a replacement is
@@ -1924,10 +2161,11 @@ fn retained_generations_bound_concurrent_draining_occupancies() {
     );
     assert_eq!(object_state(&table, &object_id), at_limit);
     assert!(
-        !table.slot_shards[table.slot_shard_index(third.slot_ref().slot_id())]
+        table.slot_shards[table.slot_shard_index(third.slot_ref().slot_id())]
             .lock()
             .unwrap()
-            .contains_key(&third.slot_ref().slot_id())
+            .get(&third.slot_ref().slot_id())
+            .is_none()
     );
 
     table.authorize_local_release(first.slot_ref()).unwrap();
@@ -1946,7 +2184,7 @@ fn upsert_admission_fixes_and_replays_the_absent_put_branch() {
     let table = table();
     let object_id = object(b"upsert-put");
     let mutation = owner(1, 200);
-    let resolved = global_slot(2, 200);
+    let resolved = table.reserve_global(2);
 
     let admitted = table
         .begin_upsert(object_id.clone(), mutation, 17, |_| {})
@@ -1970,9 +2208,7 @@ fn upsert_admission_fixes_and_replays_the_absent_put_branch() {
         Err(SlotTableError::MutationContention)
     );
 
-    table
-        .install_writing_slot(&object_id, mutation, resolved)
-        .unwrap();
+    table.install_slot(&object_id, mutation, resolved).unwrap();
     assert!(matches!(
         table
             .commit_mutation(
@@ -1981,6 +2217,7 @@ fn upsert_admission_fixes_and_replays_the_absent_put_branch() {
                 resolved.slot_ref(),
                 None,
                 None,
+                CommitSource::Request,
                 |_| {},
             )
             .unwrap(),
@@ -1996,7 +2233,7 @@ fn upsert_admission_fixes_and_replays_the_absent_put_branch() {
 fn failed_upsert_installation_keeps_placement_retryable() {
     let table = table();
     let occupied_id = object(b"occupied-upsert-slot");
-    let occupied = global_slot(2, 205);
+    let occupied = slot(2, 205);
     commit_object(&table, &occupied_id, owner(1, 205), occupied, 1);
 
     let object_id = object(b"retry-upsert-placement");
@@ -2005,13 +2242,13 @@ fn failed_upsert_installation_keeps_placement_retryable() {
         .begin_upsert(object_id.clone(), mutation, 1, |_| {})
         .unwrap();
     assert_eq!(
-        table.install_writing_slot(&object_id, mutation, occupied),
+        table.install_slot(&object_id, mutation, occupied),
         Err(SlotTableError::SlotUnavailable)
     );
 
-    let replacement = global_slot(3, 206);
+    let replacement = table.reserve_global(3);
     assert_eq!(
-        table.install_writing_slot(&object_id, mutation, replacement),
+        table.install_slot(&object_id, mutation, replacement),
         Ok(replacement.slot_ref())
     );
 }
@@ -2020,8 +2257,8 @@ fn failed_upsert_installation_keeps_placement_retryable() {
 fn writing_upsert_replay_returns_original_buffer() {
     let table = table();
     let object_id = object(b"upsert-writing-replay");
-    let old = global_slot(2, 207);
-    let hidden = global_slot(3, 208);
+    let old = table.reserve_global(2);
+    let hidden = table.reserve_global(3);
     commit_object(&table, &object_id, owner(1, 207), old, 1);
     let mutation = owner(1, 208);
     install_upsert_generation(&table, &object_id, mutation, hidden, 23);
@@ -2040,8 +2277,8 @@ fn writing_upsert_replay_returns_original_buffer() {
 fn upsert_update_keeps_old_visible_until_atomic_global_swap() {
     let table = table();
     let object_id = object(b"upsert-global");
-    let old = global_slot(2, 210);
-    let new = global_slot(3, 211);
+    let old = table.reserve_global(2);
+    let new = table.reserve_global(3);
     commit_object(&table, &object_id, owner(1, 210), old, 11);
     table
         .acquire(&object_id, PeerId::new(1), AcquireSeqNum::new(1), u64::MAX)
@@ -2068,6 +2305,7 @@ fn upsert_update_keeps_old_visible_until_atomic_global_swap() {
             new.slot_ref(),
             Some(old.slot_ref()),
             Some(b"new"),
+            CommitSource::Request,
             |event| *action.lock().unwrap() = Some(event),
         )
         .unwrap();
@@ -2119,7 +2357,7 @@ fn upsert_update_keeps_old_visible_until_atomic_global_swap() {
         Ok(Some(old.slot_ref()))
     );
     assert_eq!(object_state(&table, &object_id), (true, false, Some(2)));
-    table.finalize_global_release(old.slot_ref()).unwrap();
+    release_global(&table, old.slot_ref()).unwrap();
     assert_eq!(object_state(&table, &object_id), (true, false, Some(1)));
 }
 
@@ -2137,9 +2375,7 @@ fn local_update_waits_for_the_exact_old_read_fence() {
             fences.lock().unwrap().push(fence)
         })
         .unwrap();
-    table
-        .install_writing_slot(&object_id, mutation, new)
-        .unwrap();
+    table.install_slot(&object_id, mutation, new).unwrap();
     assert!(admission.fence_required);
     assert_eq!(admission.base_version, Some(old.slot_ref()));
     assert_eq!(fences.lock().unwrap().len(), 1);
@@ -2157,6 +2393,7 @@ fn local_update_waits_for_the_exact_old_read_fence() {
             new.slot_ref(),
             Some(old.slot_ref()),
             None,
+            CommitSource::Request,
             |_| {},
         )
     };
@@ -2166,13 +2403,35 @@ fn local_update_waits_for_the_exact_old_read_fence() {
         table.acknowledge_read_fence(&object_id, fence_owner, new.slot_ref(), |_| {}),
         Err(SlotTableError::StaleReference)
     );
-    assert!(matches!(commit(), Ok(CommitOutcome::FencePending)));
+    assert_eq!(commit(), Err(SlotTableError::MutationContention));
+    assert_eq!(
+        table.abort_put(&object_id, mutation, Some(new.slot_ref()), |_| {}),
+        Err(SlotTableError::SlotUnavailable)
+    );
     assert_eq!(
         table.acknowledge_read_fence(&object_id, fence_owner, old.slot_ref(), |_| {}),
-        Ok(ReadFenceAck::Update(mutation))
+        Ok(ReadFenceAck::Update {
+            mutation,
+            commit_parked: true,
+        })
+    );
+    assert_eq!(
+        table.acknowledge_read_fence(&object_id, fence_owner, old.slot_ref(), |_| {}),
+        Ok(ReadFenceAck::Update {
+            mutation,
+            commit_parked: false,
+        })
     );
     assert!(matches!(
-        commit(),
+        table.commit_mutation(
+            &object_id,
+            mutation,
+            new.slot_ref(),
+            Some(old.slot_ref()),
+            None,
+            CommitSource::Parked,
+            |_| {},
+        ),
         Ok(CommitOutcome::UpdateCommitted { .. })
     ));
 }
@@ -2189,7 +2448,10 @@ fn local_update_publishes_new_binding_and_moves_reverse_binding() {
     let fence_owner = FenceOwner::new(mutation.peer_id, mutation.session_id, mutation.request_seq);
     assert_eq!(
         table.acknowledge_read_fence(&object_id, fence_owner, old.slot_ref(), |_| {}),
-        Ok(ReadFenceAck::Update(mutation))
+        Ok(ReadFenceAck::Update {
+            mutation,
+            commit_parked: false,
+        })
     );
 
     let action = Mutex::new(None);
@@ -2203,6 +2465,7 @@ fn local_update_publishes_new_binding_and_moves_reverse_binding() {
             new.slot_ref(),
             Some(old.slot_ref()),
             None,
+            CommitSource::Request,
             |event| *action.lock().unwrap() = Some(event),
         )
         .unwrap()
@@ -2256,8 +2519,8 @@ fn local_update_publishes_new_binding_and_moves_reverse_binding() {
 fn clear_before_update_swap_cancels_new_and_invalidates_old() {
     let table = table();
     let object_id = object(b"upsert-clear-before");
-    let old = global_slot(2, 230);
-    let new = global_slot(3, 231);
+    let old = table.reserve_global(2);
+    let new = table.reserve_global(3);
     commit_object(&table, &object_id, owner(1, 230), old, 1);
     let mutation = owner(1, 231);
     install_upsert_generation(&table, &object_id, mutation, new, 2);
@@ -2282,6 +2545,7 @@ fn clear_before_update_swap_cancels_new_and_invalidates_old() {
                 release_ready: true,
                 resolve_fence_owner: None,
             },
+            ..
         }) if new_slot_ref == new.slot_ref() && old_slot_ref == old.slot_ref()
     ));
     assert_eq!(events.lock().unwrap()[0], old.slot_ref());
@@ -2295,8 +2559,8 @@ fn clear_before_update_swap_cancels_new_and_invalidates_old() {
         slot_state(&table, new),
         (ManagerSlotState::Draining, 0, Some(object_id.clone()))
     );
-    table.finalize_global_release(old.slot_ref()).unwrap();
-    table.finalize_global_release(new.slot_ref()).unwrap();
+    release_global(&table, old.slot_ref()).unwrap();
+    release_global(&table, new.slot_ref()).unwrap();
     assert_eq!(object_state(&table, &object_id), (false, false, None));
 }
 
@@ -2304,8 +2568,8 @@ fn clear_before_update_swap_cancels_new_and_invalidates_old() {
 fn clear_releases_key_ownership_before_writer_acknowledges_cancellation() {
     let table = table_with_retained_limit(3);
     let object_id = object(b"upsert-clear-unblocks-key");
-    let old = global_slot(2, 233);
-    let hidden = global_slot(3, 234);
+    let old = table.reserve_global(2);
+    let hidden = table.reserve_global(3);
     let cancelled = clear_installed_update(&table, &object_id, old, hidden, 233);
 
     // Retained occupancies still consume two units, but mutation ownership no
@@ -2331,14 +2595,15 @@ fn clear_releases_key_ownership_before_writer_acknowledges_cancellation() {
                 hidden.slot_ref(),
                 Some(old.slot_ref()),
                 None,
+                CommitSource::Request,
                 |_| {},
             )
             .unwrap(),
         CommitOutcome::Cancelled { releasable_slot }
             if releasable_slot == hidden.slot_ref()
     ));
-    table.finalize_global_release(old.slot_ref()).unwrap();
-    table.finalize_global_release(hidden.slot_ref()).unwrap();
+    release_global(&table, old.slot_ref()).unwrap();
+    release_global(&table, hidden.slot_ref()).unwrap();
     assert_eq!(object_state(&table, &object_id), (false, false, None));
 }
 
@@ -2346,29 +2611,37 @@ fn clear_releases_key_ownership_before_writer_acknowledges_cancellation() {
 fn cancelled_commit_precedes_payload_shape_validation() {
     let table = table();
     let object_id = object(b"upsert-cancelled-commit-precedence");
-    let old = global_slot(2, 235);
-    let hidden = global_slot(3, 236);
+    let old = table.reserve_global(2);
+    let hidden = table.reserve_global(3);
     let cancelled = clear_installed_update(&table, &object_id, old, hidden, 235);
 
     // An Update normally requires base_version, but cancellation must consume
     // the retained writer guard before validating that payload shape.
     assert!(matches!(
         table
-            .commit_mutation(&object_id, cancelled, hidden.slot_ref(), None, None, |_| {})
+            .commit_mutation(
+                &object_id,
+                cancelled,
+                hidden.slot_ref(),
+                None,
+                None,
+                CommitSource::Request,
+                |_| {},
+            )
             .unwrap(),
         CommitOutcome::Cancelled { releasable_slot }
             if releasable_slot == hidden.slot_ref()
     ));
-    table.finalize_global_release(old.slot_ref()).unwrap();
-    table.finalize_global_release(hidden.slot_ref()).unwrap();
+    release_global(&table, old.slot_ref()).unwrap();
+    release_global(&table, hidden.slot_ref()).unwrap();
 }
 
 #[test]
 fn rejected_update_clear_rolls_back_hidden_cancellation() {
     let table = table();
     let object_id = object(b"upsert-clear-rollback");
-    let old = global_slot(2, 237);
-    let hidden = global_slot(3, 238);
+    let old = table.reserve_global(2);
+    let hidden = table.reserve_global(3);
     commit_object(&table, &object_id, owner(1, 237), old, 1);
     let mutation = owner(1, 238);
     install_upsert_generation(&table, &object_id, mutation, hidden, 2);
@@ -2401,7 +2674,7 @@ fn clear_takes_over_an_updates_old_local_fence() {
     let table = table();
     let object_id = object(b"upsert-local-clear");
     let old = slot(2, 235);
-    let new = global_slot(3, 236);
+    let new = table.reserve_global(3);
     commit_object(&table, &object_id, owner(1, 235), old, 1);
     let mutation = owner(1, 236);
     let update_owner = FenceOwner::new(mutation.peer_id, mutation.session_id, mutation.request_seq);
@@ -2420,6 +2693,7 @@ fn clear_takes_over_an_updates_old_local_fence() {
                 slot_ref: old_slot_ref,
                 fence_owner,
             },
+            ..
         } if new_slot_ref == new.slot_ref()
             && old_slot_ref == old.slot_ref()
             && fence_owner == update_owner
@@ -2455,7 +2729,7 @@ fn clear_takes_over_an_updates_old_local_fence() {
         } if releasable_slot == new.slot_ref()
     ));
     table.authorize_local_release(old.slot_ref()).unwrap();
-    table.finalize_global_release(new.slot_ref()).unwrap();
+    release_global(&table, new.slot_ref()).unwrap();
     assert_eq!(object_state(&table, &object_id), (false, false, None));
 }
 
@@ -2463,7 +2737,7 @@ fn clear_takes_over_an_updates_old_local_fence() {
 fn slotless_update_clear_releases_charge_and_key_ownership() {
     let table = table();
     let object_id = object(b"upsert-slotless-clear");
-    let old = global_slot(2, 240);
+    let old = table.reserve_global(2);
     commit_object(&table, &object_id, owner(1, 240), old, 1);
     let mutation = owner(1, 241);
     let admission = table
@@ -2477,6 +2751,7 @@ fn slotless_update_clear_releases_charge_and_key_ownership() {
         ClearOutcome::UpdateCancelled {
             slot_ref: None,
             binding: BindingClearOutcome::BindingInvalidated { .. },
+            ..
         }
     ));
     assert_eq!(object_state(&table, &object_id), (false, false, Some(1)));
@@ -2488,7 +2763,7 @@ fn slotless_update_clear_releases_charge_and_key_ownership() {
     table
         .abort_put(&object_id, replacement, None, |_| {})
         .unwrap();
-    table.finalize_global_release(old.slot_ref()).unwrap();
+    release_global(&table, old.slot_ref()).unwrap();
     assert_eq!(object_state(&table, &object_id), (false, false, None));
 }
 
@@ -2496,8 +2771,8 @@ fn slotless_update_clear_releases_charge_and_key_ownership() {
 fn clear_after_update_swap_targets_the_new_binding() {
     let table = table();
     let object_id = object(b"upsert-clear-after");
-    let old = global_slot(2, 250);
-    let new = global_slot(3, 251);
+    let old = table.reserve_global(2);
+    let new = table.reserve_global(3);
     commit_object(&table, &object_id, owner(1, 250), old, 1);
     let mutation = owner(1, 251);
     install_upsert_generation(&table, &object_id, mutation, new, 2);
@@ -2510,6 +2785,7 @@ fn clear_after_update_swap_targets_the_new_binding() {
                 new.slot_ref(),
                 Some(old.slot_ref()),
                 None,
+                CommitSource::Request,
                 |action| {
                     assert!(matches!(action, CommitAction::UpdateVisibility { .. }));
                     order.lock().unwrap().push("visibility");
@@ -2537,8 +2813,8 @@ fn clear_after_update_swap_targets_the_new_binding() {
         }
     );
     assert_eq!(order.lock().unwrap().as_slice(), &["visibility", "clear"]);
-    table.finalize_global_release(old.slot_ref()).unwrap();
-    table.finalize_global_release(new.slot_ref()).unwrap();
+    release_global(&table, old.slot_ref()).unwrap();
+    release_global(&table, new.slot_ref()).unwrap();
     assert_eq!(object_state(&table, &object_id), (false, false, None));
 }
 
@@ -2554,9 +2830,9 @@ fn update_base_mismatch_retires_new_without_touching_old() {
         let old = if local_base {
             slot(2, 260)
         } else {
-            global_slot(2, 260)
+            table.reserve_global(2)
         };
-        let new = global_slot(3, 261);
+        let new = table.reserve_global(3);
         commit_object(&table, &object_id, owner(1, 260), old, 7);
         let mutation = owner(1, 261);
         install_upsert_generation(&table, &object_id, mutation, new, 9);
@@ -2565,12 +2841,15 @@ fn update_base_mismatch_retires_new_without_touching_old() {
         if local_base {
             assert_eq!(
                 table.acknowledge_read_fence(&object_id, fence_owner, old.slot_ref(), |_| {}),
-                Ok(ReadFenceAck::Update(mutation))
+                Ok(ReadFenceAck::Update {
+                    mutation,
+                    commit_parked: false,
+                })
             );
         }
 
         // An installed Local fence emits RestoreOld under the shard lock on mismatch.
-        let wrong_base = global_slot(2, 999).slot_ref();
+        let wrong_base = table.reserve_global(2).slot_ref();
         let mut restored = None;
         let outcome = table
             .commit_mutation(
@@ -2579,6 +2858,7 @@ fn update_base_mismatch_retires_new_without_touching_old() {
                 new.slot_ref(),
                 Some(wrong_base),
                 None,
+                CommitSource::Request,
                 |action| {
                     let CommitAction::RestoreOldFence(request) = action else {
                         panic!("mismatch may only emit RestoreOldFence");
@@ -2611,7 +2891,7 @@ fn update_base_mismatch_retires_new_without_touching_old() {
             slot_state(&table, new),
             (ManagerSlotState::Draining, 0, Some(object_id.clone()))
         );
-        table.finalize_global_release(new.slot_ref()).unwrap();
+        release_global(&table, new.slot_ref()).unwrap();
         assert_eq!(object_state(&table, &object_id), (true, false, Some(1)));
     }
 }
@@ -2621,7 +2901,7 @@ fn local_update_abort_resolves_only_after_fence_install_is_queued() {
     let table = table();
     let object_id = object(b"upsert-local-fence-order");
     let old = slot(2, 268);
-    let hidden = global_slot(3, 269);
+    let hidden = table.reserve_global(3);
     commit_object(&table, &object_id, owner(1, 268), old, 1);
     let mutation = owner(1, 269);
     let update_owner = FenceOwner::new(mutation.peer_id, mutation.session_id, mutation.request_seq);
@@ -2631,9 +2911,7 @@ fn local_update_abort_resolves_only_after_fence_install_is_queued() {
             order.lock().unwrap().push("install")
         })
         .unwrap();
-    table
-        .install_writing_slot(&object_id, mutation, hidden)
-        .unwrap();
+    table.install_slot(&object_id, mutation, hidden).unwrap();
 
     // Aborting while InstallReadFence is still in flight defers RestoreOld until ReadFenceInstalled.
     assert_eq!(
@@ -2684,9 +2962,9 @@ fn update_abort_retires_only_the_hidden_generation() {
         let old = if local_base {
             slot(2, 270)
         } else {
-            global_slot(2, 270)
+            table.reserve_global(2)
         };
-        let new = global_slot(3, 271);
+        let new = table.reserve_global(3);
         commit_object(&table, &object_id, owner(1, 270), old, 5);
         let mutation = owner(1, 271);
         install_upsert_generation(&table, &object_id, mutation, new, 6);
@@ -2695,7 +2973,10 @@ fn update_abort_retires_only_the_hidden_generation() {
         if local_base {
             assert_eq!(
                 table.acknowledge_read_fence(&object_id, fence_owner, old.slot_ref(), |_| {}),
-                Ok(ReadFenceAck::Update(mutation))
+                Ok(ReadFenceAck::Update {
+                    mutation,
+                    commit_parked: false,
+                })
             );
         }
 
@@ -2720,7 +3001,7 @@ fn update_abort_retires_only_the_hidden_generation() {
         });
         assert_eq!(restored, expected_restore);
         assert_eq!(table.size_query(&object_id), Ok(5));
-        table.finalize_global_release(new.slot_ref()).unwrap();
+        release_global(&table, new.slot_ref()).unwrap();
         assert_eq!(object_state(&table, &object_id), (true, false, Some(1)));
     }
 }
@@ -2730,16 +3011,18 @@ fn write_failed_validates_writer_and_exact_global_destination_before_quarantine(
     let table = table();
     let object_id = object(b"failed-validation");
     let mutation = owner(1, 1);
-    let destination = global_slot(2, 300);
+    let destination = table.reserve_global(2);
     install_upsert_generation(&table, &object_id, mutation, destination, 1);
-    let stale_generation = ResolvedSlot {
-        slot_generation: SlotGeneration::new(2),
-        ..destination
-    };
-    let stale_epoch = ResolvedSlot {
-        pool_epoch: PoolEpoch::new(2),
-        ..destination
-    };
+    let stale_serial = SlotRef::new(
+        destination.segment_ref(),
+        destination.slot_ref().pool_epoch(),
+        AllocationSerial::new(2),
+    );
+    let stale_epoch = SlotRef::new(
+        destination.segment_ref(),
+        PoolEpoch::new(2),
+        destination.slot_ref().allocation_serial(),
+    );
     for (peer, session, slot_ref, expected) in [
         (
             2,
@@ -2753,17 +3036,12 @@ fn write_failed_validates_writer_and_exact_global_destination_before_quarantine(
             destination.slot_ref(),
             SlotTableError::MutationIdMismatch,
         ),
+        (1, 1, stale_serial, SlotTableError::StaleReference),
+        (1, 1, stale_epoch, SlotTableError::StaleReference),
         (
             1,
             1,
-            stale_generation.slot_ref(),
-            SlotTableError::StaleReference,
-        ),
-        (1, 1, stale_epoch.slot_ref(), SlotTableError::StaleReference),
-        (
-            1,
-            1,
-            global_slot(2, 301).slot_ref(),
+            table.reserve_global(2).slot_ref(),
             SlotTableError::StaleReference,
         ),
     ] {
@@ -2773,7 +3051,6 @@ fn write_failed_validates_writer_and_exact_global_destination_before_quarantine(
                 PeerId::new(peer),
                 RpcSessionId::new(session),
                 slot_ref,
-                |_| { panic!("an invalid failure report must not quarantine memory") }
             ),
             Err(expected)
         );
@@ -2794,7 +3071,6 @@ fn write_failed_validates_writer_and_exact_global_destination_before_quarantine(
             PeerId::new(1),
             RpcSessionId::new(1),
             local.slot_ref(),
-            |_| { panic!("a Local write must not enter Global quarantine") }
         ),
         Err(SlotTableError::SlotUnavailable)
     );
@@ -2808,28 +3084,27 @@ fn write_failed_validates_writer_and_exact_global_destination_before_quarantine(
 fn write_failed_revalidates_a_snapshot_after_slot_reuse() {
     let table = table();
     let old_object = object(b"failed-snapshot-old");
-    let destination = global_slot(2, 313);
+    let destination = table.reserve_global(2);
     let mutation = owner(1, 1);
     install_upsert_generation(&table, &old_object, mutation, destination, 1);
     let (segment_ref, snapshot_object) = table.slot_identity(destination.slot_ref()).unwrap();
-    assert_eq!(segment_ref, destination.segment_ref);
+    assert_eq!(segment_ref, destination.segment_ref());
     assert_eq!(snapshot_object, old_object);
 
     table
         .abort_put(&old_object, mutation, Some(destination.slot_ref()), |_| {})
         .unwrap();
-    let GlobalReleaseOutcome::Released {
-        next_generation, ..
-    } = table
-        .finalize_global_release(destination.slot_ref())
-        .unwrap()
-    else {
-        panic!("a healthy slot must be reusable");
-    };
-    let replacement = ResolvedSlot {
-        slot_generation: next_generation,
-        ..destination
-    };
+    assert_eq!(
+        release_global(&table, destination.slot_ref()),
+        Ok(GlobalReleaseOutcome::Released {
+            slot_ref: destination.slot_ref()
+        })
+    );
+    let replacement = table.reserve_global(2);
+    assert_eq!(replacement.offset, destination.offset);
+    assert!(
+        replacement.slot_ref().allocation_serial() > destination.slot_ref().allocation_serial()
+    );
     let new_object = object(b"failed-snapshot-new");
     install_upsert_generation(&table, &new_object, owner(1, 2), replacement, 1);
 
@@ -2840,7 +3115,6 @@ fn write_failed_revalidates_a_snapshot_after_slot_reuse() {
                 PeerId::new(1),
                 RpcSessionId::new(1),
                 slot_ref,
-                |_| panic!("a stale object snapshot must not quarantine a new writer"),
             ),
             Err(SlotTableError::StaleReference)
         );
@@ -2859,10 +3133,9 @@ fn write_failed_revalidates_a_snapshot_after_slot_reuse() {
 fn failed_write_waits_for_abort_then_retires_without_reusing_the_slot() {
     let table = table_with_retained_limit(1);
     let object_id = object(b"failed-abort");
-    let destination = global_slot(2, 303);
+    let destination = table.reserve_global(2);
     let mutation = owner(1, 1);
     install_upsert_generation(&table, &object_id, mutation, destination, 1);
-    let mut quarantined_segment = None;
     assert!(
         table
             .write_failed(
@@ -2870,14 +3143,9 @@ fn failed_write_waits_for_abort_then_retires_without_reusing_the_slot() {
                 PeerId::new(1),
                 RpcSessionId::new(1),
                 destination.slot_ref(),
-                |segment| {
-                    quarantined_segment = Some(segment);
-                    Ok(())
-                },
             )
             .unwrap()
     );
-    assert_eq!(quarantined_segment, Some(destination.segment_ref));
     assert!(
         !table
             .write_failed(
@@ -2885,7 +3153,6 @@ fn failed_write_waits_for_abort_then_retires_without_reusing_the_slot() {
                 PeerId::new(1),
                 RpcSessionId::new(1),
                 destination.slot_ref(),
-                |_| panic!("a repeated failure report must not quarantine twice"),
             )
             .unwrap()
     );
@@ -2894,7 +3161,7 @@ fn failed_write_waits_for_abort_then_retires_without_reusing_the_slot() {
         (ManagerSlotState::Draining, 1, Some(object_id.clone()))
     );
     assert_eq!(
-        table.finalize_global_release(destination.slot_ref()),
+        release_global(&table, destination.slot_ref()),
         Err(SlotTableError::SlotUnavailable)
     );
     assert!(matches!(
@@ -2904,6 +3171,7 @@ fn failed_write_waits_for_abort_then_retires_without_reusing_the_slot() {
             destination.slot_ref(),
             None,
             None,
+            CommitSource::Request,
             |_| {}
         ),
         Err(SlotTableError::SlotUnavailable)
@@ -2912,7 +3180,7 @@ fn failed_write_waits_for_abort_then_retires_without_reusing_the_slot() {
         .abort_put(&object_id, mutation, Some(destination.slot_ref()), |_| {})
         .unwrap();
     assert_eq!(
-        table.finalize_global_release(destination.slot_ref()),
+        release_global(&table, destination.slot_ref()),
         Ok(GlobalReleaseOutcome::Retired {
             slot_ref: destination.slot_ref()
         })
@@ -2928,28 +3196,23 @@ fn failed_write_waits_for_abort_then_retires_without_reusing_the_slot() {
                 PeerId::new(1),
                 RpcSessionId::new(1),
                 destination.slot_ref(),
-                |_| panic!("a retired writer must not quarantine again"),
             )
             .is_err()
     );
     assert_eq!(object_state(&table, &object_id), (false, false, None));
-    assert_eq!(
-        table.current_global_generation(destination.slot_ref().slot_id()),
-        Err(SlotTableError::SlotUnavailable)
-    );
     // The per-key admission can be reused even though its old physical slot cannot.
-    install_upsert_generation(&table, &object_id, owner(1, 2), global_slot(2, 304), 1);
+    install_upsert_generation(&table, &object_id, owner(1, 2), table.reserve_global(2), 1);
 }
 
 #[test]
 fn write_failed_accepts_cleared_writer_without_touching_new_mutation() {
     let table = table();
     let object_id = object(b"failed-cleared-writer");
-    let old = global_slot(2, 305);
+    let old = table.reserve_global(2);
     let old_mutation = owner(1, 1);
     install_upsert_generation(&table, &object_id, old_mutation, old, 1);
     table.clear(&object_id, clear_owner(9003), |_| {}).unwrap();
-    let new = global_slot(3, 306);
+    let new = table.reserve_global(3);
     install_upsert_generation(&table, &object_id, owner(3, 2), new, 2);
 
     table
@@ -2958,14 +3221,13 @@ fn write_failed_accepts_cleared_writer_without_touching_new_mutation() {
             PeerId::new(1),
             RpcSessionId::new(1),
             old.slot_ref(),
-            |_| Ok(()),
         )
         .unwrap();
     table
         .abort_put(&object_id, old_mutation, Some(old.slot_ref()), |_| {})
         .unwrap();
     assert_eq!(
-        table.finalize_global_release(old.slot_ref()),
+        release_global(&table, old.slot_ref()),
         Ok(GlobalReleaseOutcome::Retired {
             slot_ref: old.slot_ref()
         })
@@ -2981,8 +3243,8 @@ fn write_failed_accepts_cleared_writer_without_touching_new_mutation() {
 fn failed_upsert_keeps_old_value_visible_after_abort() {
     let table = table();
     let object_id = object(b"failed-upsert");
-    let old = global_slot(2, 307);
-    let hidden = global_slot(3, 308);
+    let old = table.reserve_global(2);
+    let hidden = table.reserve_global(3);
     commit_object(&table, &object_id, owner(1, 1), old, 5);
     let mutation = owner(1, 2);
     install_upsert_generation(&table, &object_id, mutation, hidden, 6);
@@ -2992,7 +3254,6 @@ fn failed_upsert_keeps_old_value_visible_after_abort() {
             PeerId::new(1),
             RpcSessionId::new(1),
             hidden.slot_ref(),
-            |_| Ok(()),
         )
         .unwrap();
     assert!(matches!(
@@ -3002,6 +3263,7 @@ fn failed_upsert_keeps_old_value_visible_after_abort() {
             hidden.slot_ref(),
             Some(old.slot_ref()),
             None,
+            CommitSource::Request,
             |_| {}
         ),
         Err(SlotTableError::SlotUnavailable)
@@ -3011,7 +3273,7 @@ fn failed_upsert_keeps_old_value_visible_after_abort() {
         .abort_put(&object_id, mutation, Some(hidden.slot_ref()), |_| {})
         .unwrap();
     assert_eq!(
-        table.finalize_global_release(hidden.slot_ref()),
+        release_global(&table, hidden.slot_ref()),
         Ok(GlobalReleaseOutcome::Retired {
             slot_ref: hidden.slot_ref()
         })
@@ -3025,39 +3287,11 @@ fn failed_upsert_keeps_old_value_visible_after_abort() {
 }
 
 #[test]
-fn quarantine_failure_still_prevents_later_release() {
-    let table = table();
-    let object_id = object(b"failed-quarantine");
-    let destination = global_slot(2, 309);
-    let mutation = owner(1, 1);
-    install_upsert_generation(&table, &object_id, mutation, destination, 1);
-    assert_eq!(
-        table.write_failed(
-            &object_id,
-            PeerId::new(1),
-            RpcSessionId::new(1),
-            destination.slot_ref(),
-            |_| { Err(SlotTableError::QuarantineFailed) }
-        ),
-        Err(SlotTableError::QuarantineFailed)
-    );
-    table
-        .abort_put(&object_id, mutation, Some(destination.slot_ref()), |_| {})
-        .unwrap();
-    assert_eq!(
-        table.finalize_global_release(destination.slot_ref()),
-        Ok(GlobalReleaseOutcome::Retired {
-            slot_ref: destination.slot_ref()
-        })
-    );
-}
-
-#[test]
 fn rejected_clear_does_not_restore_a_quarantined_writer() {
     let table = table();
     let object_id = object(b"failed-clear-rollback");
-    let old = global_slot(2, 311);
-    let hidden = global_slot(3, 312);
+    let old = table.reserve_global(2);
+    let hidden = table.reserve_global(3);
     commit_object(&table, &object_id, owner(1, 1), old, 1);
     let mutation = owner(1, 2);
     install_upsert_generation(&table, &object_id, mutation, hidden, 2);
@@ -3067,7 +3301,6 @@ fn rejected_clear_does_not_restore_a_quarantined_writer() {
             PeerId::new(1),
             RpcSessionId::new(1),
             hidden.slot_ref(),
-            |_| Ok(()),
         )
         .unwrap();
     table
@@ -3092,7 +3325,7 @@ fn rejected_clear_does_not_restore_a_quarantined_writer() {
 fn write_failed_racing_clear_keeps_writer_until_cancellation_acknowledgement() {
     let table = table();
     let object_id = object(b"failed-clear-race");
-    let destination = global_slot(2, 310);
+    let destination = table.reserve_global(2);
     let mutation = owner(1, 1);
     install_upsert_generation(&table, &object_id, mutation, destination, 1);
     let barrier = Barrier::new(2);
@@ -3108,7 +3341,6 @@ fn write_failed_racing_clear_keeps_writer_until_cancellation_acknowledgement() {
                 PeerId::new(1),
                 RpcSessionId::new(1),
                 destination.slot_ref(),
-                |_| Ok(()),
             )
             .unwrap();
         clear.join().unwrap();
@@ -3124,12 +3356,13 @@ fn write_failed_racing_clear_keeps_writer_until_cancellation_acknowledgement() {
             destination.slot_ref(),
             None,
             None,
+            CommitSource::Request,
             |_| {}
         ),
         Ok(CommitOutcome::Cancelled { .. })
     ));
     assert_eq!(
-        table.finalize_global_release(destination.slot_ref()),
+        release_global(&table, destination.slot_ref()),
         Ok(GlobalReleaseOutcome::Retired {
             slot_ref: destination.slot_ref()
         })
@@ -3145,8 +3378,8 @@ fn update_swap_handles_same_and_different_slot_shards() {
         } else {
             b"upsert-cross-shard"
         });
-        let old = global_slot(2, 280);
-        let new = slot_matching_shard(&table, old, 3, AllocationAuthority::Manager, same_shard);
+        let old = table.reserve_global(2);
+        let new = reserve_global_matching_shard(&table, old, 3, same_shard);
         assert_eq!(
             table.slot_shard_index(old.slot_ref().slot_id())
                 == table.slot_shard_index(new.slot_ref().slot_id()),
@@ -3176,8 +3409,8 @@ fn update_swap_handles_same_and_different_slot_shards() {
 fn update_swap_keeps_binding_index_for_same_slot_owner() {
     let table = table();
     let object_id = object(b"upsert-same-owner");
-    let old = global_slot(2, 285);
-    let new = global_slot(2, 286);
+    let old = table.reserve_global(2);
+    let new = table.reserve_global(2);
     commit_object(&table, &object_id, owner(1, 285), old, 1);
     let mutation = owner(1, 286);
     install_upsert_generation(&table, &object_id, mutation, new, 2);
@@ -3195,8 +3428,8 @@ fn update_swap_keeps_binding_index_for_same_slot_owner() {
 fn update_admission_respects_retained_generation_limit() {
     let table = table();
     let object_id = object(b"upsert-retention");
-    let draining = global_slot(2, 290);
-    let current = global_slot(2, 291);
+    let draining = table.reserve_global(2);
+    let current = table.reserve_global(2);
     commit_object(&table, &object_id, owner(1, 290), draining, 1);
     assert!(matches!(
         table.clear(&object_id, clear_owner(302), |_| {}).unwrap(),
@@ -3215,17 +3448,17 @@ fn update_admission_respects_retained_generation_limit() {
 fn update_swap_error_precedence_is_old_then_new() {
     let table = table();
     let object_id = object(b"upsert-swap-precedence");
-    let old = global_slot(2, 295);
-    let new = global_slot(3, 296);
+    let old = table.reserve_global(2);
+    let new = table.reserve_global(3);
     commit_object(&table, &object_id, owner(1, 295), old, 1);
     install_upsert_generation(&table, &object_id, owner(1, 296), new, 2);
 
     let stale = |resolved: ResolvedSlot| {
         let slot_ref = resolved.slot_ref();
         SlotRef::new(
-            slot_ref.slot_id(),
+            slot_ref.segment_ref(),
             slot_ref.pool_epoch(),
-            slot_ref.slot_generation().checked_next().unwrap(),
+            slot_ref.allocation_serial().checked_next().unwrap(),
         )
     };
     let swap = |old_slot_ref, new_slot_ref| {
@@ -3237,7 +3470,7 @@ fn update_swap_error_precedence_is_old_then_new() {
                 UpdateSwap {
                     old_slot_ref,
                     new_slot_ref,
-                    reserved_segment: new.segment_ref,
+                    reserved_segment: new.segment_ref(),
                     value_length: 2,
                 },
                 &old_indexes,
@@ -3276,14 +3509,17 @@ fn clear_takes_over_installed_update_fence_and_invalidates_immediately() {
     let table = table();
     let object_id = object(b"clear-takeover-installed");
     let old = slot(2, 400);
-    let new = global_slot(3, 401);
+    let new = table.reserve_global(3);
     commit_object(&table, &object_id, owner(1, 400), old, 1);
     let mutation = owner(1, 401);
     let update_owner = FenceOwner::new(mutation.peer_id, mutation.session_id, mutation.request_seq);
     install_upsert_generation(&table, &object_id, mutation, new, 2);
     assert_eq!(
         table.acknowledge_read_fence(&object_id, update_owner, old.slot_ref(), |_| {}),
-        Ok(ReadFenceAck::Update(mutation))
+        Ok(ReadFenceAck::Update {
+            mutation,
+            commit_parked: false,
+        })
     );
 
     let mut observed = None;
@@ -3295,6 +3531,8 @@ fn clear_takes_over_installed_update_fence_and_invalidates_immediately() {
     assert_eq!(
         outcome,
         ClearOutcome::UpdateCancelled {
+            mutation,
+            commit_parked: false,
             slot_ref: Some(new.slot_ref()),
             binding: BindingClearOutcome::BindingInvalidated {
                 slot_ref: old.slot_ref(),
@@ -3319,7 +3557,7 @@ fn abort_and_fence_failure_clear_fence_so_next_operation_orders_cleanly() {
     let table = table();
     let object_id = object(b"fence-restore-and-fail");
     let old = slot(2, 410);
-    let hidden = global_slot(3, 411);
+    let hidden = table.reserve_global(3);
     commit_object(&table, &object_id, owner(1, 410), old, 1);
 
     // 1. Update installs fence, then aborts -> RestoreOld is emitted under the
@@ -3332,10 +3570,13 @@ fn abort_and_fence_failure_clear_fence_so_next_operation_orders_cleanly() {
             events.lock().unwrap().push(("install", f.fence_owner()));
         })
         .unwrap();
-    table.install_writing_slot(&object_id, m1, hidden).unwrap();
+    table.install_slot(&object_id, m1, hidden).unwrap();
     assert_eq!(
         table.acknowledge_read_fence(&object_id, o1, old.slot_ref(), |_| {}),
-        Ok(ReadFenceAck::Update(m1))
+        Ok(ReadFenceAck::Update {
+            mutation: m1,
+            commit_parked: false,
+        })
     );
     // Installed fences reject a contradictory `fail_read_fence` call.
     assert_eq!(
@@ -3362,7 +3603,7 @@ fn abort_and_fence_failure_clear_fence_so_next_operation_orders_cleanly() {
             release_ready: true,
         }
     );
-    table.finalize_global_release(hidden.slot_ref()).unwrap();
+    release_global(&table, hidden.slot_ref()).unwrap();
 
     // 2. A subsequent Update immediately claims a fresh fence behind RestoreOld;
     //    if it aborts while Installing and InstallReadFence fails, `fail_read_fence`
@@ -3392,7 +3633,8 @@ fn abort_and_fence_failure_clear_fence_so_next_operation_orders_cleanly() {
         Ok(FailedReadFence::AbortedUpdate)
     );
 
-    // 3. A live Update whose InstallReadFence fails reports `LiveUpdate(m3)`.
+    // 3. A live Update whose InstallReadFence fails cancels the Update and
+    //    reports `LiveUpdate(m3)`.
     let m3 = owner(1, 415);
     let o3 = FenceOwner::new(m3.peer_id, m3.session_id, m3.request_seq);
     table
@@ -3402,14 +3644,14 @@ fn abort_and_fence_failure_clear_fence_so_next_operation_orders_cleanly() {
         table.fail_read_fence(&object_id, o3, old.slot_ref(), || {
             panic!("Update fence failure must not invoke on_clear_failed");
         }),
-        Ok(FailedReadFence::LiveUpdate(m3))
+        Ok(FailedReadFence::LiveUpdate {
+            mutation: m3,
+            commit_parked: false,
+        })
     );
     assert_eq!(
-        table.abort_put(&object_id, m3, None, |_| {}).unwrap(),
-        ClearOutcome::UpdateAborted {
-            slot_ref: None,
-            release_ready: false,
-        }
+        table.abort_put(&object_id, m3, None, |_| {}),
+        Err(SlotTableError::PutNotFound)
     );
 
     // 4. Clear fence failure runs `on_clear_failed` under lock and resets the

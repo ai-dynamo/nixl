@@ -552,12 +552,12 @@ protected:
         return absl::StrFormat("agent_%d", idx);
     }
 
+    static constexpr uint64_t DEV_ID = 0;
     bool m_gpu_device = false;
     gtest::ScopedEnv env;
     std::vector<nixlBackendH *> backend_handles;
 
 private:
-    static constexpr uint64_t DEV_ID = 0;
     static const std::string NOTIF_MSG;
     // TODO: with error handling enabled by default we get poor performance with UCX1.18.
     // Before we upgrade to UCX1.19, we need to temporarily increase the retry count,
@@ -653,6 +653,48 @@ TEST_P(TestTransfer, RandomSizes)
         deregisterMem(getAgent(0), src_buffers, mem_type);
         deregisterMem(getAgent(1), dst_buffers, mem_type);
     }
+}
+
+// A zero-length DRAM_SEG is kept by addDesc() and UCX packs a key for it. Importing
+// that metadata must still leave the nonempty buffer usable.
+TEST_P(TestTransfer, ZeroLengthDramSegKeepsNonemptyTransfer) {
+    if (getBackendName() != "UCX") {
+        GTEST_SKIP() << "Zero-length DRAM_SEG export is a UCX metadata case";
+    }
+
+    constexpr size_t size = 64;
+    std::vector<MemBuffer> src_buffers, dst_buffers;
+    createRegisteredMem(getAgent(0), size, 1, DRAM_SEG, src_buffers);
+    createRegisteredMem(getAgent(1), size, 1, DRAM_SEG, dst_buffers);
+
+    alignas(64) char zero_anchor = 0;
+    nixl_reg_dlist_t zero_length(DRAM_SEG);
+    {
+        // Registration and metadata exchange also copy the descriptor via addDesc().
+        const LogIgnoreGuard lig("addDesc: zero-length descriptor detected");
+        zero_length.addDesc(nixlBlobDesc(reinterpret_cast<uintptr_t>(&zero_anchor), 0, DEV_ID, ""));
+        ASSERT_EQ(getAgent(1).registerMem(zero_length), NIXL_SUCCESS);
+        exchangeMD(0, 1);
+    }
+
+    doTransfer(getAgent(0),
+               getAgentName(0),
+               getAgent(1),
+               getAgentName(1),
+               NIXL_WRITE,
+               size,
+               1,
+               1,
+               1,
+               DRAM_SEG,
+               src_buffers,
+               DRAM_SEG,
+               dst_buffers);
+
+    invalidateMD(0, 1);
+    deregisterMem(getAgent(0), src_buffers, DRAM_SEG);
+    deregisterMem(getAgent(1), dst_buffers, DRAM_SEG);
+    ASSERT_EQ(getAgent(1).deregisterMem(zero_length), NIXL_SUCCESS);
 }
 
 // Checks the bytes of every post of a transfer with more descriptors than a

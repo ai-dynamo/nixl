@@ -80,6 +80,14 @@ impl Peer {
     }
 
     fn request(&mut self, payload: wire::message::Payload) -> wire::Message {
+        let sequence = self.send_request(payload);
+        let response = self.receive();
+        assert_eq!(response.session_id, self.binding.session_id);
+        assert_eq!(response.sequence, sequence);
+        response
+    }
+
+    fn send_request(&mut self, payload: wire::message::Payload) -> u64 {
         let sequence = self.next;
         self.next += 1;
         send(
@@ -90,10 +98,22 @@ impl Peer {
                 payload: Some(payload),
             },
         );
-        let response = receive(&mut self.stream);
-        assert_eq!(response.session_id, self.binding.session_id);
-        assert_eq!(response.sequence, sequence);
-        response
+        sequence
+    }
+
+    fn send_response(&mut self, sequence: u64, payload: wire::message::Payload) {
+        send(
+            &mut self.stream,
+            &wire::Message {
+                session_id: self.binding.session_id,
+                sequence,
+                payload: Some(payload),
+            },
+        );
+    }
+
+    fn receive(&mut self) -> wire::Message {
+        receive(&mut self.stream)
     }
 }
 
@@ -627,6 +647,24 @@ fn failed_wire_acceptance_rolls_back_provisional_domain_registration() {
 }
 
 #[test]
+fn manager_rejects_v1_registration_before_admitting_a_peer() {
+    let mut manager = start();
+    let mut old_peer = connect(&manager);
+    let mut message = global_registration();
+    let Some(wire::message::Payload::RegisterRequest(request)) = &mut message.payload else {
+        unreachable!()
+    };
+    request.protocol_version = 1;
+    send(&mut old_peer, &message);
+    // The transport rejects version mismatches before sending to the
+    // business registration queue.
+    expect_closed(&mut old_peer);
+    let v2 = Peer::register(&manager, global_registration());
+    assert_eq!(v2.binding.peer_id, 1);
+    manager.shutdown().unwrap();
+}
+
+#[test]
 fn an_unsendable_invalid_registration_rejection_does_not_stop_the_service() {
     let mut manager = start();
     let mut invalid = connect(&manager);
@@ -750,7 +788,7 @@ fn invalid_write_failures_do_not_quarantine_the_pending_slot() {
         ),
         (
             Some(wire::SlotRef {
-                slot_generation: slot.slot_generation + 1,
+                allocation_serial: slot.allocation_serial + 1,
                 ..slot
             }),
             wire::WriteFailureReason::BackendFailure as i32,
@@ -783,10 +821,10 @@ fn invalid_write_failures_do_not_quarantine_the_pending_slot() {
     ));
     let next = placement(peer.request(start_put(b"after-invalid-failures")));
     assert_eq!(
-        (next.peer_id, next.slot_index),
-        (slot.peer_id, slot.slot_index)
+        (next.peer_id, next.segment_id),
+        (slot.peer_id, slot.segment_id)
     );
-    assert_eq!(next.slot_generation, slot.slot_generation + 1);
+    assert_eq!(next.allocation_serial, slot.allocation_serial + 1);
     assert!(manager.failure().borrow().is_none());
     manager.shutdown().unwrap();
 }
@@ -857,22 +895,21 @@ fn registered_global_layouts_support_remote_put_get_clear_and_reuse_through_tcp(
     assert_ne!(requester.binding.session_id, owner.binding.session_id);
 
     let mut values = Vec::new();
-    // Each segment's slots are four 256-byte blocks, then their eight 128-byte
-    // halves. Segment numbering follows ID order, even though registration
-    // advertised 2 first.
-    for (index, (segment_id, slot_index, offset, length)) in [
-        (1, 4, 0, 100),
-        (1, 5, 128, 100),
-        (1, 6, 256, 100),
-        (1, 7, 384, 100),
-        (1, 2, 512, 200),
-        (1, 3, 768, 200),
-        (2, 16, 0, 100),
-        (2, 17, 128, 100),
-        (2, 18, 256, 100),
-        (2, 19, 384, 100),
-        (2, 14, 512, 200),
-        (2, 15, 768, 200),
+    // Each segment has four 256-byte blocks and can split them into 128-byte
+    // halves. Allocation serials start at one independently in each segment.
+    for (index, (segment_id, offset, length)) in [
+        (1, 0, 100),
+        (1, 128, 100),
+        (1, 256, 100),
+        (1, 384, 100),
+        (1, 512, 200),
+        (1, 768, 200),
+        (2, 0, 100),
+        (2, 128, 100),
+        (2, 256, 100),
+        (2, 384, 100),
+        (2, 512, 200),
+        (2, 768, 200),
     ]
     .into_iter()
     .enumerate()
@@ -881,10 +918,10 @@ fn registered_global_layouts_support_remote_put_get_clear_and_reuse_through_tcp(
         let buffer = put_and_commit(&mut requester, &key, length);
         let slot = buffer.slot_ref.unwrap();
         assert_eq!(slot.peer_id, owner.binding.peer_id);
-        assert_eq!(slot.slot_index, slot_index);
+        assert_eq!(slot.allocation_serial, (index % 6 + 1) as u64);
         assert_eq!(slot.pool_epoch, 1);
         assert_eq!(
-            buffer.segment_id,
+            slot.segment_id,
             Some(wire::SegmentId {
                 id: segment_id,
                 allocation_authority: wire::AllocationAuthority::Manager as i32,
@@ -950,10 +987,9 @@ fn registered_global_layouts_support_remote_put_get_clear_and_reuse_through_tcp(
         let slot = buffer.slot_ref.unwrap();
         let old_slot = old.slot_ref.unwrap();
         assert_eq!(slot.peer_id, old_slot.peer_id);
-        assert_eq!(slot.slot_index, old_slot.slot_index);
-        assert!(slot.slot_generation > old_slot.slot_generation);
+        assert!(slot.allocation_serial > old_slot.allocation_serial);
         assert_eq!(slot.pool_epoch, old_slot.pool_epoch);
-        assert_eq!(buffer.segment_id, old.segment_id);
+        assert_eq!(slot.segment_id, old_slot.segment_id);
         assert_eq!(buffer.offset, old.offset);
         assert_eq!(buffer.length, old.length);
         clear(&mut requester, &key);
@@ -963,6 +999,476 @@ fn registered_global_layouts_support_remote_put_get_clear_and_reuse_through_tcp(
             complete(&mut requester, *acquisition);
         }
     }
+    assert!(manager.failure().borrow().is_none());
+    manager.shutdown().unwrap();
+}
+
+fn local_and_global_registration() -> wire::Message {
+    let mut message = global_registration();
+    let Some(wire::message::Payload::RegisterRequest(request)) = &mut message.payload else {
+        unreachable!()
+    };
+    request.segments.push(wire::SegmentInfo {
+        segment_id: 2,
+        region_id: 10,
+        pool_epoch: 1,
+        memory_type: wire::MemoryType::CpuDram as i32,
+        allocation_authority: wire::AllocationAuthority::Nsclient as i32,
+        allocation_constraints: Some(wire::AllocationConstraints {
+            minimum_object_size_bytes: 1,
+            maximum_object_size_bytes: 64,
+            alignment_bytes: 64,
+        }),
+        total_capacity_bytes: 256,
+        transport_metadata: vec![4, 5],
+        base_address: 0x2000,
+        device_id: 0,
+        remote_agent: "local-test".into(),
+        capacity_report: Some(wire::CapacityReport {
+            report_seq: 1,
+            by_size_class: vec![wire::SizeClassCapacity {
+                slot_size_bytes: 64,
+                total_count: 4,
+                free_count: 4,
+                free_capacity_bytes: 256,
+            }],
+            largest_allocatable_extent_bytes: Some(64),
+        }),
+    });
+    message
+}
+
+fn local_proposal(peer_id: u64, slot_ordinal: u32) -> wire::SlotBufferRef {
+    local_proposal_with_gen(peer_id, slot_ordinal, 1)
+}
+
+fn local_proposal_with_gen(
+    peer_id: u64,
+    slot_ordinal: u32,
+    slot_generation: u64,
+) -> wire::SlotBufferRef {
+    wire::SlotBufferRef {
+        slot_ref: Some(wire::SlotRef {
+            peer_id,
+            pool_epoch: 1,
+            segment_id: Some(wire::SegmentId {
+                id: 2,
+                allocation_authority: wire::AllocationAuthority::Nsclient as i32,
+            }),
+            allocation_serial: u64::from(slot_ordinal) + slot_generation,
+        }),
+        offset: u64::from(slot_ordinal) * 64,
+        length: 64,
+    }
+}
+
+#[test]
+fn local_registration_supports_put_get_update_fence_pending_and_clear_through_tcp() {
+    use wire::message::Payload;
+    let mut manager = start();
+    let mut owner = Peer::register(&manager, local_and_global_registration());
+    let mut reader = Peer::register(&manager, registration());
+
+    // 1. Local Put + Commit returns LocalPublish.
+    let first = local_proposal(owner.binding.peer_id, 0);
+    let first_slot = first.slot_ref.unwrap();
+    let put_seq = owner.next;
+    assert!(matches!(
+        owner.request(Payload::StartPutRequest(wire::StartPutRequest {
+            object_id: object(b"local-key"),
+            value_length: 16,
+            request_kind: wire::PutRequestKind::Put as i32,
+            local_proposal: Some(Box::new(first)),
+            capacity_report: None,
+        })).payload,
+        Some(Payload::StartPutResponse(wire::StartPutResponse {
+            outcome: Some(wire::start_put_response::Outcome::Put(wire::PutPlacement {
+                placement: Some(wire::put_placement::Placement::LocalAccepted(buf)),
+            })),
+        })) if buf == first
+    ));
+    assert!(matches!(
+        owner.request(Payload::CommitRequest(wire::CommitRequest {
+            object_id: object(b"local-key"),
+            slot_ref: Some(first_slot),
+            mutation_request_seq: put_seq,
+            base_version: None,
+        })).payload,
+        Some(Payload::CommitResponse(wire::CommitResponse {
+            outcome: Some(wire::commit_response::Outcome::Committed(wire::Committed {
+                publish: Some(wire::LocalPublish { slot_ref, value_length: 16, .. }),
+            })),
+        })) if slot_ref == Some(first_slot)
+    ));
+
+    // 2. Remote peer acquires the Local slot and holds an active lease.
+    assert!(matches!(
+        reader.request(Payload::StartGetRequest(wire::StartGetRequest {
+            object_id: object(b"local-key"),
+            acquire_seq_num: 1,
+            destination_capacity: 16,
+        })).payload,
+        Some(Payload::StartGetResponse(wire::StartGetResponse {
+            outcome: Some(wire::start_get_response::Outcome::Acquired(buf)),
+        })) if buf.slot_ref == Some(first_slot) && buf.length == 16
+    ));
+
+    // 3. Local->Local Upsert emits InstallReadFence(Hold); park Commit before
+    //    acknowledging ReadFenceInstalled to exercise FencePending end-to-end.
+    let second = local_proposal(owner.binding.peer_id, 1);
+    let second_slot = second.slot_ref.unwrap();
+    let upsert_seq = owner.send_request(Payload::StartPutRequest(wire::StartPutRequest {
+        object_id: object(b"local-key"),
+        value_length: 24,
+        request_kind: wire::PutRequestKind::Upsert as i32,
+        local_proposal: Some(Box::new(second)),
+        capacity_report: None,
+    }));
+    let (fence_seq, install_fence, start_put_resp) = match (owner.receive(), owner.receive()) {
+        (
+            wire::Message {
+                sequence,
+                payload: Some(Payload::InstallReadFence(f)),
+                ..
+            },
+            wire::Message {
+                sequence: rseq,
+                payload: Some(Payload::StartPutResponse(resp)),
+                ..
+            },
+        )
+        | (
+            wire::Message {
+                sequence: rseq,
+                payload: Some(Payload::StartPutResponse(resp)),
+                ..
+            },
+            wire::Message {
+                sequence,
+                payload: Some(Payload::InstallReadFence(f)),
+                ..
+            },
+        ) if rseq == upsert_seq => (sequence, f, resp),
+        other => panic!("expected InstallReadFence and StartPutResponse, got {other:?}"),
+    };
+    let Some(wire::start_put_response::Outcome::Update(wire::UpdatePlacement {
+        base_version,
+        placement: Some(wire::update_placement::Placement::LocalAccepted(accepted_buf)),
+    })) = start_put_resp.outcome
+    else {
+        panic!("expected Update with LocalAccepted, got {start_put_resp:?}");
+    };
+    assert_eq!(base_version, Some(first_slot));
+    assert_eq!(accepted_buf, second);
+    assert_eq!(install_fence.old_slot_ref, Some(first_slot));
+    assert_eq!(install_fence.kind, wire::ReadFenceKind::Hold as i32);
+
+    let commit_seq = owner.send_request(Payload::CommitRequest(wire::CommitRequest {
+        object_id: object(b"local-key"),
+        slot_ref: accepted_buf.slot_ref,
+        mutation_request_seq: upsert_seq,
+        base_version,
+    }));
+    // Round-trip SizeQuery so Commit is processed and parked before the ack.
+    assert!(matches!(
+        owner
+            .request(Payload::SizeQueryRequest(wire::SizeQueryRequest {
+                object_id: object(b"local-key"),
+            }))
+            .payload,
+        Some(Payload::SizeQueryResponse(wire::SizeQueryResponse {
+            outcome: Some(wire::size_query_response::Outcome::Size(wire::ObjectSize {
+                value_length: 16,
+            })),
+        }))
+    ));
+
+    owner.send_response(
+        fence_seq,
+        Payload::ReadFenceInstalled(wire::ReadFenceInstalled {
+            fence_owner: install_fence.fence_owner,
+            object_id: install_fence.object_id,
+            old_slot_ref: Some(first_slot),
+        }),
+    );
+    let commit_msg = owner.receive();
+    assert_eq!(commit_msg.sequence, commit_seq);
+    assert!(matches!(
+        commit_msg.payload,
+        Some(Payload::CommitResponse(wire::CommitResponse {
+            outcome: Some(wire::commit_response::Outcome::Committed(wire::Committed {
+                publish: Some(wire::LocalPublish { slot_ref, value_length: 24, .. }),
+            })),
+        })) if slot_ref == Some(second_slot)
+    ));
+    let resolve_msg = owner.receive();
+    let Some(Payload::ResolveReadFence(resolve)) = resolve_msg.payload else {
+        panic!("expected ResolveReadFence");
+    };
+    assert_eq!(
+        resolve.resolution,
+        Some(wire::resolve_read_fence::Resolution::ReplaceWith(
+            second_slot
+        ))
+    );
+    owner.send_response(
+        resolve_msg.sequence,
+        Payload::ReadFenceResolved(wire::ReadFenceResolved {
+            fence_owner: resolve.fence_owner,
+            object_id: resolve.object_id,
+        }),
+    );
+
+    // 4. Reader Completion authorizes releasing `first_slot`.
+    let _ = reader.request(Payload::Completion(wire::CompletionNotif {
+        completions: vec![wire::CompletionRecord {
+            peer_id: reader.binding.peer_id,
+            acquire_seq_num: 1,
+        }],
+    }));
+    let release_msg = owner.receive();
+    assert!(matches!(
+        release_msg.payload,
+        Some(Payload::ReleaseAuthorization(wire::ReleaseAuthorization { slot_ref }))
+            if slot_ref == Some(first_slot)
+    ));
+    owner.send_response(
+        release_msg.sequence,
+        Payload::GenericResponse(wire::GenericResponse {
+            code: wire::GenericResponseCode::Success as i32,
+            reason: String::new(),
+        }),
+    );
+
+    // 5. Clear removes `second_slot` via InstallReadFence(Remove) and releases it.
+    let clear_seq = reader.send_request(Payload::ClearRequest(wire::ClearRequest {
+        object_id: object(b"local-key"),
+    }));
+    let clear_fence_msg = owner.receive();
+    let Some(Payload::InstallReadFence(clear_fence)) = clear_fence_msg.payload else {
+        panic!("expected InstallReadFence(Remove)");
+    };
+    assert_eq!(clear_fence.kind, wire::ReadFenceKind::Remove as i32);
+    owner.send_response(
+        clear_fence_msg.sequence,
+        Payload::ReadFenceInstalled(wire::ReadFenceInstalled {
+            fence_owner: clear_fence.fence_owner,
+            object_id: clear_fence.object_id,
+            old_slot_ref: Some(second_slot),
+        }),
+    );
+    let clear_resp = reader.receive();
+    assert_eq!(clear_resp.sequence, clear_seq);
+    assert!(matches!(
+        clear_resp.payload,
+        Some(Payload::ClearResponse(wire::ClearResponse {
+            outcome: Some(wire::clear_response::Outcome::Completed(_)),
+        }))
+    ));
+    let release2_msg = owner.receive();
+    assert!(matches!(
+        release2_msg.payload,
+        Some(Payload::ReleaseAuthorization(wire::ReleaseAuthorization { slot_ref }))
+            if slot_ref == Some(second_slot)
+    ));
+    owner.send_response(
+        release2_msg.sequence,
+        Payload::GenericResponse(wire::GenericResponse {
+            code: wire::GenericResponseCode::Success as i32,
+            reason: String::new(),
+        }),
+    );
+
+    assert!(manager.failure().borrow().is_none());
+    manager.shutdown().unwrap();
+}
+
+#[test]
+fn cross_peer_fence_rejection_rejects_parked_commit_preserves_old_and_reuses_slot() {
+    use wire::message::Payload;
+    let mut manager = start();
+    let mut owner = Peer::register(&manager, local_and_global_registration());
+    let mut writer = Peer::register(&manager, local_and_global_registration());
+
+    // 1. Owner publishes a Local binding on slot 0.
+    let old = local_proposal(owner.binding.peer_id, 0);
+    let old_slot = old.slot_ref.unwrap();
+    let put_seq = owner.next;
+    assert!(matches!(
+        owner
+            .request(Payload::StartPutRequest(wire::StartPutRequest {
+                object_id: object(b"cross-peer-key"),
+                value_length: 16,
+                request_kind: wire::PutRequestKind::Put as i32,
+                local_proposal: Some(Box::new(old)),
+                capacity_report: None,
+            }))
+            .payload,
+        Some(Payload::StartPutResponse(wire::StartPutResponse {
+            outcome: Some(wire::start_put_response::Outcome::Put(wire::PutPlacement {
+                placement: Some(wire::put_placement::Placement::LocalAccepted(buf)),
+            })),
+        })) if buf == old
+    ));
+    assert!(matches!(
+        owner
+            .request(Payload::CommitRequest(wire::CommitRequest {
+                object_id: object(b"cross-peer-key"),
+                slot_ref: Some(old_slot),
+                mutation_request_seq: put_seq,
+                base_version: None,
+            }))
+            .payload,
+        Some(Payload::CommitResponse(wire::CommitResponse {
+            outcome: Some(wire::commit_response::Outcome::Committed(wire::Committed {
+                publish: Some(wire::LocalPublish { slot_ref, value_length: 16, .. }),
+            })),
+        })) if slot_ref == Some(old_slot)
+    ));
+
+    // 2. Writer starts an Upsert with its own Local slot and parks its Commit
+    //    before owner responds to InstallReadFence(Hold).
+    let candidate = local_proposal_with_gen(writer.binding.peer_id, 0, 1);
+    let upsert_seq = writer.next;
+    let start_resp = writer.request(Payload::StartPutRequest(wire::StartPutRequest {
+        object_id: object(b"cross-peer-key"),
+        value_length: 24,
+        request_kind: wire::PutRequestKind::Upsert as i32,
+        local_proposal: Some(Box::new(candidate)),
+        capacity_report: None,
+    }));
+    let Some(Payload::StartPutResponse(wire::StartPutResponse {
+        outcome:
+            Some(wire::start_put_response::Outcome::Update(wire::UpdatePlacement {
+                base_version,
+                placement: Some(wire::update_placement::Placement::LocalAccepted(accepted_buf)),
+            })),
+    })) = start_resp.payload
+    else {
+        panic!("expected Update with LocalAccepted, got {start_resp:?}");
+    };
+    assert_eq!(base_version, Some(old_slot));
+    assert_eq!(accepted_buf, candidate);
+
+    let fence_msg = owner.receive();
+    let Some(Payload::InstallReadFence(install_fence)) = fence_msg.payload else {
+        panic!("expected InstallReadFence(Hold), got {fence_msg:?}");
+    };
+    assert_eq!(install_fence.old_slot_ref, Some(old_slot));
+    assert_eq!(install_fence.kind, wire::ReadFenceKind::Hold as i32);
+
+    let commit_seq = writer.send_request(Payload::CommitRequest(wire::CommitRequest {
+        object_id: object(b"cross-peer-key"),
+        slot_ref: accepted_buf.slot_ref,
+        mutation_request_seq: upsert_seq,
+        base_version,
+    }));
+    // Round-trip SizeQuery so Commit is parked before owner rejects the fence.
+    assert!(matches!(
+        writer
+            .request(Payload::SizeQueryRequest(wire::SizeQueryRequest {
+                object_id: object(b"cross-peer-key"),
+            }))
+            .payload,
+        Some(Payload::SizeQueryResponse(wire::SizeQueryResponse {
+            outcome: Some(wire::size_query_response::Outcome::Size(wire::ObjectSize {
+                value_length: 16,
+            })),
+        }))
+    ));
+
+    // 3. Owner rejects InstallReadFence with GenericResponse(Failure).
+    owner.send_response(
+        fence_msg.sequence,
+        Payload::GenericResponse(wire::GenericResponse {
+            code: wire::GenericResponseCode::Failure as i32,
+            reason: "fence rejected".into(),
+        }),
+    );
+
+    // Exactly one rejection reaches writer with the original Commit sequence.
+    let commit_resp = writer.receive();
+    assert_eq!(commit_resp.sequence, commit_seq);
+    assert!(matches!(
+        commit_resp.payload,
+        Some(Payload::CommitResponse(wire::CommitResponse {
+            outcome: Some(wire::commit_response::Outcome::Rejected(wire::CommitRejected { code })),
+        })) if code == wire::CommitRejectionCode::Internal as i32
+    ));
+
+    // 4. GET still returns the old slot (and confirms no duplicate Commit reply
+    //    was queued on writer's stream).
+    assert!(matches!(
+        writer
+            .request(Payload::StartGetRequest(wire::StartGetRequest {
+                object_id: object(b"cross-peer-key"),
+                acquire_seq_num: 1,
+                destination_capacity: 16,
+            }))
+            .payload,
+        Some(Payload::StartGetResponse(wire::StartGetResponse {
+            outcome: Some(wire::start_get_response::Outcome::Acquired(buf)),
+        })) if buf.slot_ref == Some(old_slot) && buf.length == 16
+    ));
+    let _ = writer.request(Payload::Completion(wire::CompletionNotif {
+        completions: vec![wire::CompletionRecord {
+            peer_id: writer.binding.peer_id,
+            acquire_seq_num: 1,
+        }],
+    }));
+
+    // 5. A retry reuses writer's unpublished Local slot at its next generation.
+    let retry = local_proposal_with_gen(writer.binding.peer_id, 0, 2);
+    let retry_slot = retry.slot_ref.unwrap();
+    let retry_seq = writer.next;
+    let retry_resp = writer.request(Payload::StartPutRequest(wire::StartPutRequest {
+        object_id: object(b"cross-peer-key"),
+        value_length: 24,
+        request_kind: wire::PutRequestKind::Upsert as i32,
+        local_proposal: Some(Box::new(retry)),
+        capacity_report: None,
+    }));
+    let Some(Payload::StartPutResponse(wire::StartPutResponse {
+        outcome:
+            Some(wire::start_put_response::Outcome::Update(wire::UpdatePlacement {
+                base_version: retry_base,
+                placement: Some(wire::update_placement::Placement::LocalAccepted(retry_buf)),
+            })),
+    })) = retry_resp.payload
+    else {
+        panic!("expected retry Update with LocalAccepted, got {retry_resp:?}");
+    };
+    assert_eq!(retry_base, Some(old_slot));
+    assert_eq!(retry_buf, retry);
+
+    let retry_fence_msg = owner.receive();
+    let Some(Payload::InstallReadFence(retry_fence)) = retry_fence_msg.payload else {
+        panic!("expected retry InstallReadFence(Hold), got {retry_fence_msg:?}");
+    };
+    owner.send_response(
+        retry_fence_msg.sequence,
+        Payload::ReadFenceInstalled(wire::ReadFenceInstalled {
+            fence_owner: retry_fence.fence_owner,
+            object_id: retry_fence.object_id,
+            old_slot_ref: Some(old_slot),
+        }),
+    );
+    assert!(matches!(
+        writer
+            .request(Payload::CommitRequest(wire::CommitRequest {
+                object_id: object(b"cross-peer-key"),
+                slot_ref: retry_buf.slot_ref,
+                mutation_request_seq: retry_seq,
+                base_version: retry_base,
+            }))
+            .payload,
+        Some(Payload::CommitResponse(wire::CommitResponse {
+            outcome: Some(wire::commit_response::Outcome::Committed(wire::Committed {
+                publish: Some(wire::LocalPublish { slot_ref, value_length: 24, .. }),
+            })),
+        })) if slot_ref == Some(retry_slot)
+    ));
+
     assert!(manager.failure().borrow().is_none());
     manager.shutdown().unwrap();
 }

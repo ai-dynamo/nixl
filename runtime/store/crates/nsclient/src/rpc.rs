@@ -317,6 +317,39 @@ struct OutgoingMessage {
     credit: Option<RequestCredit>,
 }
 
+/// Limits the work in one GET completion request.
+const MAX_COMPLETION_RECORDS: usize = 32;
+
+impl OutgoingMessage {
+    fn append_completion(&mut self, record: wire::CompletionRecord, maximum: usize) -> bool {
+        let Some(wire::message::Payload::Completion(batch)) = &mut self.message.payload else {
+            unreachable!("only a queued GET completion can accept another record");
+        };
+        if batch.completions.len() == MAX_COMPLETION_RECORDS {
+            return false;
+        }
+        batch.completions.push(record);
+        let size = self.message.encoded_len();
+        if size > maximum {
+            let Some(wire::message::Payload::Completion(batch)) = &mut self.message.payload else {
+                unreachable!();
+            };
+            batch.completions.pop();
+            return false;
+        }
+        self.payload_bytes = size;
+        true
+    }
+}
+
+pub(crate) enum CompletionSubmission {
+    Queued(RequestSeq),
+    Appended {
+        sequence: RequestSeq,
+        credit: RequestCredit,
+    },
+}
+
 #[derive(Debug)]
 struct SentRequest {
     kind: RequestKind,
@@ -502,24 +535,37 @@ impl Shared {
         Ok(credits)
     }
 
+    fn check_credit(&self, state: &QueueState, credit: &RequestCredit) -> Result<(), RpcError> {
+        if !credit.permit.belongs_to(&self.credit_pool) {
+            return Err(RpcError::InvalidCredit);
+        }
+        let session = Self::check_session(state, credit.session_id())?;
+        if !Arc::ptr_eq(session, &credit.session) {
+            return Err(RpcError::StaleSession {
+                expected: session.id,
+                actual: credit.session_id(),
+            });
+        }
+        Ok(())
+    }
+
     fn submit(
         &self,
         credit: RequestCredit,
         payload: wire::message::Payload,
     ) -> Result<RequestSeq, SubmitError> {
-        let mut state = self.lock();
+        self.submit_locked(self.lock(), credit, payload)
+    }
+
+    fn submit_locked(
+        &self,
+        mut state: MutexGuard<'_, QueueState>,
+        credit: RequestCredit,
+        payload: wire::message::Payload,
+    ) -> Result<RequestSeq, SubmitError> {
         let session_id = credit.session_id();
         let prepare = || -> Result<(wire::Message, usize), RpcError> {
-            if !credit.permit.belongs_to(&self.credit_pool) {
-                return Err(RpcError::InvalidCredit);
-            }
-            let session = Self::check_session(&state, session_id)?;
-            if !Arc::ptr_eq(session, &credit.session) {
-                return Err(RpcError::StaleSession {
-                    expected: session.id,
-                    actual: session_id,
-                });
-            }
+            self.check_credit(&state, &credit)?;
             // A valid credit and compliant peer cannot exhaust the derived bound.
             if state.outgoing.len() >= self.outgoing_queue_capacity {
                 state.disconnect_reason = Some(DisconnectReason::OutgoingOverflow);
@@ -771,6 +817,34 @@ impl RpcClient {
         self.shared
             .submit(credit, wire::message::Payload::Completion(request))
     }
+    /// Append to the previous GET completion only while it is still the last
+    /// queued frame. Its original enqueue already woke the worker.
+    pub(crate) fn queue_completion_record(
+        &self,
+        credit: RequestCredit,
+        record: wire::CompletionRecord,
+        previous: Option<RequestSeq>,
+    ) -> Result<CompletionSubmission, SubmitError> {
+        let mut state = self.shared.lock();
+        let maximum = state.max_send_frame_bytes;
+        if let Some(sequence) = previous
+            && self.shared.check_credit(&state, &credit).is_ok()
+            && let Some(message) = state.outgoing.back_mut()
+            && message.credit.is_some()
+            && message.message.sequence == sequence.get()
+            && message.append_completion(record, maximum)
+        {
+            return Ok(CompletionSubmission::Appended { sequence, credit });
+        }
+
+        let request = wire::CompletionNotif {
+            completions: vec![record],
+        };
+        self.shared
+            .submit_locked(state, credit, wire::message::Payload::Completion(request))
+            .map(CompletionSubmission::Queued)
+    }
+
     pub fn write_failed(
         &self,
         credit: RequestCredit,
