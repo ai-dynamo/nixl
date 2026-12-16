@@ -1269,7 +1269,8 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
         }
     }
 
-    auto *const monitor = extra_params ? getMonitorImpl(extra_params->monitor) : nullptr;
+    auto *const monitor =
+        extra_params ? nixlCompletionMonitor::impl::get(extra_params->monitor) : nullptr;
     if (monitor != nullptr) {
         if (&monitor->agent() != this) {
             NIXL_ERROR_FUNC << "completion monitor belongs to a different agent";

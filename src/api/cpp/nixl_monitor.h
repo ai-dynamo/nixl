@@ -95,9 +95,6 @@ public:
     class impl;
 
 private:
-    friend impl *
-    getMonitorImpl(nixlCompletionMonitor *monitor) noexcept;
-
     const std::unique_ptr<impl> impl_;
 };
 

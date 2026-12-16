@@ -39,6 +39,11 @@ public:
 
     ~impl() override;
 
+    [[nodiscard]] static impl *
+    get(nixlCompletionMonitor *monitor) noexcept {
+        return monitor ? monitor->impl_.get() : nullptr;
+    }
+
     [[nodiscard]] const nixlAgent &
     agent() const noexcept {
         return agent_;
@@ -79,10 +84,5 @@ private:
     const nixl::scopedFd fd_;
     std::vector<nixlXferReqH *> handles_;
 };
-
-inline nixlCompletionMonitor::impl *
-getMonitorImpl(nixlCompletionMonitor *monitor) noexcept {
-    return monitor ? monitor->impl_.get() : nullptr;
-}
 
 #endif // NIXL_SRC_CORE_NIXL_MONITOR_IMPL_H
