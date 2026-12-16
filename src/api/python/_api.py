@@ -927,9 +927,15 @@ class nixl_agent:
         Returns:
             Status of the transfer operation ("DONE", "PROC", or "ERR").
         """
-        status = self.agent.postXferReq(
-            handle._handle, notif_msg, monitor._monitor if monitor is not None else None
-        )
+        native_monitor = monitor._monitor if monitor is not None else None
+        try:
+            status = self.agent.postXferReq(handle._handle, notif_msg, native_monitor)
+        except Exception:
+            # C++ detaches the old request before submitting to the backend.
+            prev = handle._monitor
+            if prev is not None and not prev._monitor._contains(handle._handle):
+                prev._handles.pop(handle._handle, None)
+            raise
         handle._set_monitor(monitor)
         if status == nixlBind.NIXL_SUCCESS:
             return "DONE"

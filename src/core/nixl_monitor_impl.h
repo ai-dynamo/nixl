@@ -17,6 +17,7 @@
 #ifndef NIXL_SRC_CORE_NIXL_MONITOR_IMPL_H
 #define NIXL_SRC_CORE_NIXL_MONITOR_IMPL_H
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <stdexcept>
@@ -24,7 +25,6 @@
 #include <sys/eventfd.h>
 
 #include "nixl_monitor.h"
-#include "common/nixl_log.h"
 #include "common/scoped_fd.h"
 
 class nixlCompletionMonitor::impl final : public nixlXferCallback {
@@ -59,6 +59,11 @@ public:
         return handles_.size();
     }
 
+    [[nodiscard]] bool
+    contains(const nixlXferReqH *req) const noexcept {
+        return std::ranges::find(handles_, req) != handles_.end();
+    }
+
     nixl_status_t
     wait(std::vector<nixlXferCompletion> &completions, std::chrono::milliseconds timeout, bool any);
 
@@ -73,11 +78,7 @@ public:
     }
 
     void
-    completed(const nixlXferCompletion &) override {
-        if (eventfd_write(fd(), 1) < 0) {
-            NIXL_PERROR << "Failed to write to monitor eventfd";
-        }
-    }
+    completed(const nixlXferCompletion &) override;
 
 private:
     const nixlAgent &agent_;

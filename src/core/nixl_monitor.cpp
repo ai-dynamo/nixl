@@ -60,6 +60,13 @@ nixlCompletionMonitor::impl::~impl() {
     }
 }
 
+void
+nixlCompletionMonitor::impl::completed(const nixlXferCompletion &) {
+    if (eventfd_write(fd(), 1) < 0) {
+        NIXL_PERROR << "Failed to write to monitor eventfd";
+    }
+}
+
 nixl_status_t
 nixlCompletionMonitor::impl::wait(std::vector<nixlXferCompletion> &completions,
                                   std::chrono::milliseconds timeout,

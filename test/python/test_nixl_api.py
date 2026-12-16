@@ -1038,6 +1038,30 @@ def test_completion_monitor_wait(backend_name, prepped, wait):
             assert monitor.size() == 0
 
 
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("detached", [False, True])
+def test_completion_monitor_failed_repost(backend_name, monkeypatch, detached):
+    if backend_name != "UCX":
+        pytest.skip("completion monitors are supported by UCX only")
+    with _xfer_handle(backend_name) as (agent, handle):
+        monitor = nixl_completion_monitor(agent)
+        agent.transfer(handle, monitor=monitor)
+
+        def fail_post(*args):
+            if detached:
+                # Simulate a backend failure after C++ detached the old request.
+                assert monitor._monitor.waitAll(5000)
+            raise bindings.nixlBackendError("repost failed")
+
+        monkeypatch.setattr(bindings.nixlAgent, "postXferReq", fail_post)
+        with pytest.raises(bindings.nixlBackendError, match="repost failed"):
+            agent.transfer(handle)
+        if detached:
+            assert not monitor._handles
+        else:
+            assert monitor.wait_all(timeout_ms=5000) == [(handle, "DONE")]
+
+
 @pytest.mark.timeout(10, method="thread")
 def test_completion_monitor_interrupted_wait_all(backend_name, monkeypatch):
     if backend_name != "UCX":

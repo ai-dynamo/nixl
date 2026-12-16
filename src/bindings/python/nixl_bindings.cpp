@@ -27,7 +27,7 @@
 #include <span>
 
 #include "nixl.h"
-#include "nixl_monitor.h"
+#include "nixl_monitor_impl.h"
 #include "gpu/device_types.cuh"
 #include "monitors.h"
 #include "serdes/serdes.h"
@@ -1319,6 +1319,11 @@ PYBIND11_MODULE(_bindings, m) {
     completion_monitor.def(py::init<const nixlAgent &>(), py::keep_alive<1, 2>())
         .def("fd", [](const nixlCompletionMonitor &monitor) { return monitor.fd(); })
         .def("size", [](const nixlCompletionMonitor &monitor) { return monitor.size(); })
+        .def("_contains",
+             [](nixlCompletionMonitor &monitor, uintptr_t reqh) {
+                 return nixlCompletionMonitor::impl::get(&monitor)->contains(
+                     reinterpret_cast<const nixlXferReqH *>(reqh));
+             })
         .def(
             "waitAny",
             [](nixlCompletionMonitor &monitor, int timeout_ms) {
