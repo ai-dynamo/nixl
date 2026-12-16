@@ -25,6 +25,7 @@
 #include <sys/eventfd.h>
 
 #include "nixl_monitor.h"
+#include "common/nixl_log.h"
 #include "common/scoped_fd.h"
 
 class nixlCompletionMonitor::impl final : public nixlXferCallback {
@@ -78,7 +79,11 @@ public:
     }
 
     void
-    completed(const nixlXferCompletion &) override;
+    completed(const nixlXferCompletion &) override {
+        if (eventfd_write(fd(), 1) < 0) {
+            NIXL_PERROR << "Failed to write to monitor eventfd";
+        }
+    }
 
 private:
     const nixlAgent &agent_;

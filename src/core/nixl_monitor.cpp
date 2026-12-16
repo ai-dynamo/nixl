@@ -42,6 +42,11 @@ nixlCompletionMonitor::size() const noexcept {
     return impl_->size();
 }
 
+bool
+nixlCompletionMonitor::contains(const nixlXferReqH *req) const noexcept {
+    return impl_->contains(req);
+}
+
 nixl_status_t
 nixlCompletionMonitor::waitAny(std::vector<nixlXferCompletion> &completions,
                                std::chrono::milliseconds timeout) {
@@ -57,13 +62,6 @@ nixlCompletionMonitor::waitAll(std::vector<nixlXferCompletion> &completions,
 nixlCompletionMonitor::impl::~impl() {
     for (nixlXferReqH *req : handles_) {
         req->clearMonitor();
-    }
-}
-
-void
-nixlCompletionMonitor::impl::completed(const nixlXferCompletion &) {
-    if (eventfd_write(fd(), 1) < 0) {
-        NIXL_PERROR << "Failed to write to monitor eventfd";
     }
 }
 

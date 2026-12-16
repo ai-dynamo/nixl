@@ -63,6 +63,12 @@ public:
     size() const noexcept;
 
     /**
+     * @brief  Whether the request is attached to this monitor
+     */
+    [[nodiscard]] bool
+    contains(const nixlXferReqH *req) const noexcept;
+
+    /**
      * @brief  Wait until at least one attached request completes, successfully or not
      *
      * @param  completions   [out] Cleared and then filled with the requests completed so far
