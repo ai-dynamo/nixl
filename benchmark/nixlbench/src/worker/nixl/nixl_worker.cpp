@@ -209,6 +209,8 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
             if (xferBenchConfig::use_device_api) {
                 backend_params["ucx_num_device_channels"] =
                     std::to_string(xferBenchConfig::device_channel_num);
+            } else {
+                backend_params["device_api"] = "none";
             }
         }
 
@@ -2113,13 +2115,26 @@ recycleSlot(nixlAgent *agent, nixlBackendH *backend_engine, slotState &slot) {
     return NIXL_SUCCESS;
 }
 
-// Best-effort teardown for early-exit / error paths.
+static constexpr nixlTime::us_t cleanup_drain_timeout_us = 10'000'000;
+
+// Teardown for early-exit / error paths. Waits a bounded time for in-flight
+// requests, and leaves a slot untouched if the agent refuses to release its
+// request, so nothing an active transfer still uses is freed.
 static void
 cleanupSlots(nixlAgent *agent, nixlBackendH *backend_engine, std::vector<slotState> &slots) {
+    const nixlTime::us_t deadline = nixlTime::getUs() + cleanup_drain_timeout_us;
     for (auto &slot : slots) {
         if (slot.req) {
-            agent->releaseXferReq(slot.req);
+            while (slot.in_flight && agent->getXferStatus(slot.req) == NIXL_IN_PROG &&
+                   nixlTime::getUs() < deadline) {}
+            nixl_status_t rc = agent->releaseXferReq(slot.req);
+            if (rc != NIXL_SUCCESS) {
+                std::cerr << "Could not release a transfer request, leaving it and its memory: "
+                          << nixlEnumStrings::statusStr(rc) << std::endl;
+                continue;
+            }
             slot.req = nullptr;
+            slot.in_flight = false;
         }
         if (slot.prep_local_dlist) {
             agent->releasedDlistH(slot.prep_local_dlist);
@@ -2280,7 +2295,7 @@ execTransfer(nixlAgent *agent,
              const int num_threads,
              const int descriptor_depth,
              xferBenchStats &stats,
-             const std::atomic<int> *terminate_ptr = nullptr) {
+             std::atomic<int> *terminate_ptr = nullptr) {
     int ret = 0;
     stats.clear();
 
@@ -2312,12 +2327,18 @@ execTransfer(nixlAgent *agent,
                                       remote_iov,
                                       terminate_ptr);
 
-        if (result != 0) [[unlikely]] {
-            ret = result;
+        // Stop the other threads instead of letting each report the same fault.
+        if (result != 0 && terminate_ptr) [[unlikely]] {
+            terminate_ptr->store(1);
         }
 
 #pragma omp critical
-        { stats.add(thread_stats); }
+        {
+            if (result != 0) {
+                ret = result;
+            }
+            stats.add(thread_stats);
+        }
     }
 
     const nixlTime::us_t total_duration = total_timer.lap();
@@ -2630,7 +2651,8 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            1,
                            xferBenchConfig::num_threads,
                            1,
-                           prepop_stats);
+                           prepop_stats,
+                           &terminate);
         if (ret < 0) {
             std::cerr << "Failed to pre-populate for QUERY (block_size=" << block_size << ")"
                       << std::endl;
@@ -2694,7 +2716,8 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            plan.descriptor_depth,
                            xferBenchConfig::num_threads,
                            plan.descriptor_depth,
-                           prepop_stats);
+                           prepop_stats,
+                           &terminate);
         if (ret < 0) {
             std::cerr << "DOCA_MEMOS: Failed to pre-populate keys for READ (block_size="
                       << block_size << ")" << std::endl;
@@ -2713,7 +2736,8 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            plan.descriptor_depth,
                            xferBenchConfig::num_threads,
                            plan.descriptor_depth,
-                           verify_stats);
+                           verify_stats,
+                           &terminate);
         if (ret < 0) {
             std::cerr << "DOCA_MEMOS: Verification failed - retrieve operations failed after "
                          "pre-population (block_size="

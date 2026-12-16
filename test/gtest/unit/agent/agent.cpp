@@ -1779,6 +1779,12 @@ namespace agent {
     }
 #endif
 
+    class ignoreNotifs final : public nixlNotifCallback {
+    public:
+        void
+        received(std::string_view, std::string_view) override {}
+    };
+
     class singleAgentSessionFixture : public testing::Test {
     protected:
         std::unique_ptr<agentHelper> agent_helper_;
@@ -1790,6 +1796,54 @@ namespace agent {
             agent_ = agent_helper_->getAgent();
         }
     };
+
+    TEST_F(singleAgentSessionFixture, NotifCallbacksWarnAboutUnsupportedBackends) {
+        const auto ignore = std::make_shared<ignoreNotifs>();
+        // Registration before any backend is loaded is silent.
+        ASSERT_EQ(agent_->registerNotifCallback("early:", ignore), NIXL_SUCCESS);
+        {
+            const gtest::LogMessageCounter warning("does not support notification callbacks");
+            nixl_b_params_t params;
+            nixlBackendH *backend = nullptr;
+            ASSERT_EQ(agent_helper_->createBackendWithGMock(params, backend), NIXL_SUCCESS);
+            EXPECT_EQ(warning.count(), 1u);
+        }
+
+        const gtest::LogMessageCounter warning("no loaded backend supports it");
+        ASSERT_EQ(agent_->registerNotifCallback("late:", ignore), NIXL_SUCCESS);
+        EXPECT_EQ(warning.count(), 1u);
+    }
+
+    TEST_F(singleAgentSessionFixture, NotifCallbacksDoNotWarnAboutSupportingBackend) {
+        ON_CALL(agent_helper_->getGMockEngine(), capabilities())
+            .WillByDefault(testing::Return(nixl_backend_capability_t::NOTIF |
+                                           nixl_backend_capability_t::NOTIF_CALLBACK));
+        nixl_b_params_t params;
+        nixlBackendH *backend = nullptr;
+        ASSERT_EQ(agent_helper_->createBackendWithGMock(params, backend), NIXL_SUCCESS);
+
+        const gtest::LogMessageCounter warning("no loaded backend supports it");
+        ASSERT_EQ(agent_->registerNotifCallback("prefix:", std::make_shared<ignoreNotifs>()),
+                  NIXL_SUCCESS);
+        EXPECT_EQ(warning.count(), 0u);
+    }
+
+    TEST_F(singleAgentSessionFixture, NotifCallbacksIgnoreBackendsWithoutNotifications) {
+        auto &engine = agent_helper_->getGMockEngine();
+        ON_CALL(engine, supportsRemote()).WillByDefault(testing::Return(false));
+        ON_CALL(engine, capabilities())
+            .WillByDefault(testing::Return(nixl_backend_capability_t::NONE));
+        nixl_b_params_t params;
+        nixlBackendH *backend = nullptr;
+        ASSERT_EQ(agent_helper_->createBackendWithGMock(params, backend), NIXL_SUCCESS);
+
+        // A storage-like backend cannot deliver notifications, so a callback backend
+        // may still be added later.
+        const gtest::LogMessageCounter warning("no loaded backend supports it");
+        ASSERT_EQ(agent_->registerNotifCallback("prefix:", std::make_shared<ignoreNotifs>()),
+                  NIXL_SUCCESS);
+        EXPECT_EQ(warning.count(), 0u);
+    }
 
     TEST_F(singleAgentSessionFixture, BackendCapabilitiesCombineFlagsAndSupportQueries) {
         // The mock reports REMOTE and LOCAL through its supportsRemote() and supportsLocal()
@@ -1822,7 +1876,9 @@ namespace agent {
     TEST_F(singleAgentSessionFixture, PrepareShutdownRequiresCapability) {
         auto &engine = agent_helper_->getGMockEngine();
         ON_CALL(engine, capabilities())
-            .WillByDefault(testing::Return(nixl_backend_capability_t::NOTIF));
+            .WillByDefault(testing::Return(nixl_backend_capability_t::NOTIF |
+                                           nixl_backend_capability_t::NOTIF_CALLBACK |
+                                           nixl_backend_capability_t::COMPLETION));
         selfXferSetup setup;
         agent_helper_->setupSelfXfer(setup);
         EXPECT_CALL(engine, prepareShutdown()).Times(0);
@@ -1858,6 +1914,9 @@ namespace agent {
         EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::NOTIF), "NOTIF");
         EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::TRACE_CONTEXT), "TRACE_CONTEXT");
         EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::XFER_CANCEL), "XFER_CANCEL");
+        EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::NOTIF_CALLBACK),
+                  "NOTIF_CALLBACK");
+        EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::COMPLETION), "COMPLETION");
         EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::PREPARE_SHUTDOWN),
                   "PREPARE_SHUTDOWN");
         EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::REMOTE |
@@ -2806,7 +2865,8 @@ namespace agent {
         auto &agent = *helper_.getAgent();
         const auto &descs = setup_.xferDlist;
         nixlXferReqH *request = nullptr;
-        const LogIgnoreGuard no_backend(std::string("no backend has the required registrations"));
+        const LogIgnoreGuard no_backend(
+            std::string("no backend found to be able to do the transfer"));
         EXPECT_CALL(helper_.getGMockEngine(), prepXfer).Times(1);
         ASSERT_EQ(agent.createXferReq(NIXL_WRITE, descs, descs, local_agent_name, request),
                   NIXL_ERR_NOT_FOUND);
@@ -2839,6 +2899,38 @@ namespace agent {
         EXPECT_EQ(agent.releaseXferReq(request), NIXL_SUCCESS);
         EXPECT_EQ(agent.releasedDlistH(local), NIXL_SUCCESS);
         EXPECT_EQ(agent.releasedDlistH(remote), NIXL_SUCCESS);
+    }
+
+    TEST_F(transformingBackendSelectionTest, MemoryViewsRequireExplicitBackend) {
+        using testing::_;
+        using testing::A;
+
+        auto &agent = *helper_.getAgent();
+        auto &engine = helper_.getGMockEngine();
+        nixl_remote_dlist_t remote_view(DRAM_SEG);
+        remote_view.addDesc(nixlRemoteDesc(setup_.localBlob.getDesc(), local_agent_name));
+
+        char token = 0;
+        const auto prepare = [&](const auto &, nixlMemViewH &view, const auto *) {
+            view = &token;
+            return NIXL_SUCCESS;
+        };
+        EXPECT_CALL(engine, prepMemView(A<const nixl_meta_dlist_t &>(), _, _)).WillOnce(prepare);
+        EXPECT_CALL(engine, prepMemView(A<const nixl_remote_meta_dlist_t &>(), _, _))
+            .WillOnce(prepare);
+        EXPECT_CALL(engine, releaseMemView(&token)).Times(2);
+
+        const LogIgnoreGuard no_backend(std::string("A backend capable of creating a list of"));
+        const auto check_view = [&](const auto &descs) {
+            nixlMemViewH view = nullptr;
+            ASSERT_EQ(agent.prepMemView(descs, view), NIXL_ERR_NOT_FOUND);
+            ASSERT_EQ(view, nullptr);
+            ASSERT_EQ(agent.prepMemView(descs, view, &setup_.extraParams), NIXL_SUCCESS);
+            ASSERT_EQ(view, &token);
+            agent.releaseMemView(view);
+        };
+        check_view(setup_.xferDlist);
+        check_view(remote_view);
     }
 
     TEST(agentMakeXferReq, MergeIndices) {

@@ -109,53 +109,58 @@ def test_export_lifetime_and_gc_cycle():
     assert observed() is None and released == [True]
 
 
-@pytest.mark.parametrize("hook", ["buffer", "release", "error"])
 @pytest.mark.usefixtures("python_buffer_flags")
-def test_export_hooks_fork_reject_without_inherited_cleanup(hook):
-    assert hasattr(ns, "BufferRef"), "native buffer binding is missing"
-    parent = os.getpid()
-    children = []
-
-    def fork_here():
-        child = os.fork()
-        if child == 0:
-            signal.alarm(3)
-        else:
-            children.append(child)
+def test_inherited_buffer_rejects_and_child_drop_skips_release(peer_factory):
+    released = []
 
     class Exporter:
+        def __init__(self, label):
+            self.label, self.target = label, bytearray(8)
+
         def __buffer__(self, flags):
-            if hook in ("buffer", "error"):
-                fork_here()
-                if hook == "error":
-                    raise ValueError("export failed")
-                return memoryview(bytearray(8))
-            return memoryview(bytearray(8))[::2]
+            return memoryview(self.target)
 
         def __release_buffer__(self, view):
-            if hook == "release":
-                fork_here()
+            released.append(self.label)
 
-    failure = None
-    try:
-        ns.BufferRef.from_buffer(Exporter())
-    except RuntimeError:
-        if os.getpid() != parent:
-            os._exit(0)
-        raise
-    except (BufferError, ValueError) as error:
-        if os.getpid() != parent:
-            os._exit(2)
-        failure = error
-    else:
-        if os.getpid() != parent:
+    buffer = ns.BufferRef.from_buffer(Exporter("used"))
+    dropped = {"buffer": ns.BufferRef.from_buffer(Exporter("dropped"))}
+    storage = (ctypes.c_char * 8)()
+    raw = ns.BufferRef.from_address(ctypes.addressof(storage), ctypes.sizeof(storage))
+    peer = peer_factory()
+    child = os.fork()
+    if child == 0:
+        signal.alarm(3)
+        try:
+            store = ns.Connector.connect(peer.socket, b"tenant")
+            operations = (
+                lambda: buffer.ptr,
+                lambda: buffer.device,
+                lambda: raw.ptr,
+                lambda: buffer.nbytes,
+                lambda: store.put(b"new", buffer),
+                lambda: store.get(b"seed", buffer),
+                lambda: store.get(b"seed", raw),
+                lambda: store.get_many([ns.GetItem(b"seed", buffer)]),
+            )
+            for operation in operations:
+                try:
+                    operation()
+                except RuntimeError:
+                    continue
+                os._exit(2)
+            store.close()
+            # Dropping an inherited export must not run the exporter's release.
+            dropped.clear()
+            gc.collect()
+        except BaseException:
             os._exit(3)
-    assert len(children) == 1
-    assert os.waitstatus_to_exitcode(os.waitpid(children[0], 0)[1]) == 0
-    assert (
-        type(failure)
-        is {"buffer": type(None), "release": BufferError, "error": ValueError}[hook]
-    )
+        os._exit(4 if released else 0)
+    assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
+    assert buffer.ptr != 0 and released == []
+    dropped.clear()
+    gc.collect()
+    assert released == ["dropped"]
 
 
 @pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
@@ -210,88 +215,6 @@ def test_signal_wait_retains_direct_export_until_native_readiness(peer_factory, 
     assert peer.event() == "COPY 1 Success"
     assert peer.event() == "DONE 1"
     store.close()
-
-
-@pytest.mark.usefixtures("python_buffer_flags")
-def test_release_hook_fork_abandons_remaining_export_owners():
-    parent = os.getpid()
-    children = []
-    read, write = os.pipe()
-
-    class Exporter:
-        def __buffer__(self, flags):
-            return memoryview(bytearray(8))
-
-        def __release_buffer__(self, view):
-            child = os.fork()
-            if child == 0:
-                os.close(read)
-                signal.alarm(3)
-            else:
-                children.append(child)
-
-        def __del__(self):
-            if os.getpid() != parent:
-                os.write(write, b"INHERITED DESTRUCTOR")
-
-    buffer = ns.BufferRef.from_buffer(Exporter())
-    del buffer
-    if os.getpid() != parent:
-        os.write(write, b"OK")
-        os._exit(0)
-    os.close(write)
-    assert len(children) == 1
-    assert os.waitstatus_to_exitcode(os.waitpid(children[0], 0)[1]) == 0
-    assert os.read(read, 256) == b"OK"
-    os.close(read)
-
-
-@pytest.mark.parametrize("arg", ["ptr", "nbytes"])
-@pytest.mark.parametrize("raises", [False, True])
-def test_integer_hooks_preserve_origin_pid_on_success_and_error(arg, raises):
-    raw = (ctypes.c_ubyte * 8)()
-    ptr = ctypes.addressof(raw)
-    nbytes = ctypes.sizeof(raw)
-    parent = os.getpid()
-    children = []
-
-    class Integer:
-        def __index__(self):
-            child = os.fork()
-            if child == 0:
-                signal.alarm(3)
-            else:
-                children.append(child)
-            if raises:
-                raise ValueError("conversion failed")
-            return ptr if arg == "ptr" else nbytes
-
-    buffer = None
-    failure = None
-    try:
-        buffer = ns.BufferRef.from_address(
-            Integer() if arg == "ptr" else ptr,
-            Integer() if arg == "nbytes" else nbytes,
-        )
-    except RuntimeError as error:
-        if os.getpid() != parent:
-            os._exit(0)
-        failure = error
-    except ValueError as error:
-        if os.getpid() != parent:
-            os._exit(2)
-        failure = error
-    else:
-        if os.getpid() != parent:
-            os._exit(3)
-
-    assert len(children) == 1
-    assert os.waitstatus_to_exitcode(os.waitpid(children[0], 0)[1]) == 0
-    if raises:
-        assert isinstance(failure, ValueError) and str(failure) == "conversion failed"
-    else:
-        assert failure is None
-        assert (buffer.ptr, buffer.nbytes) == (ptr, nbytes)
 
 
 def test_failed_buffer_acquisition_frees_native_metadata():

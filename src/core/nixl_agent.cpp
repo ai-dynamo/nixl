@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <chrono>
@@ -27,12 +28,14 @@
 #include <utility>
 
 #include "nixl.h"
+#include "nixl_monitor_impl.h"
 #include "serdes/serdes.h"
 #include "backend/backend_engine.h"
 #include "transfer_request.h"
 #include "agent_data.h"
 #include "nixl_md_manager.h"
 #include "plugin_manager.h"
+#include "notif_dispatcher.h"
 #include "common/configuration.h"
 #include "common/nixl_log.h"
 #include "common/operators.h"
@@ -541,6 +544,7 @@ nixlAgent::createBackend(const nixl_backend_t &type,
     init_params.pthrDelay = data->config_.pthrDelay;
     init_params.syncMode = data->config_.syncMode;
     init_params.enableTelemetry_ = (data->telemetry_ != nullptr);
+    init_params.notifSink = &data->notifDispatcher_;
 
     auto trace_sink =
         data->backendTraceSinks_.makeSink(data->tracer(), type, data->telemetry_.get());
@@ -599,6 +603,14 @@ nixlAgent::createBackend(const nixl_backend_t &type,
         // First time creating this backend handle, so unique
         // The order of creation sets the preference order
         data->memToBackend[elm].push_back(backend.get());
+    }
+
+    if (backend->supportsNotif() &&
+        !backend->supportsCapability(nixl_backend_capability_t::NOTIF_CALLBACK) &&
+        data->notifDispatcher_.hasRegistrations()) {
+        NIXL_WARN << "Backend '" << type << "' of agent '" << data->name_
+                  << "' does not support notification callbacks; its notifications are "
+                     "only available through getNotifs()";
     }
 
     if (backend->supportsRemote()) {
@@ -1262,6 +1274,24 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
         }
     }
 
+    nixlCompletionMonitor::impl *const monitor =
+        (extra_params && extra_params->monitor) ? extra_params->monitor->impl_.get() : nullptr;
+    if (monitor != nullptr) {
+        if (&monitor->agent() != this) {
+            NIXL_ERROR_FUNC << "completion monitor belongs to a different agent";
+            data->addErrorTelemetry(NIXL_ERR_INVALID_PARAM);
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        // TODO: for such a backend the monitor wait could poll getXferStatus instead of failing
+        if (!req_hndl->engine->supportsCapability(nixl_backend_capability_t::COMPLETION)) {
+            NIXL_ERROR_FUNC << "the selected backend '" << req_hndl->engine->getType()
+                            << "' does not support completion monitors";
+            data->addErrorTelemetry(NIXL_ERR_NOT_SUPPORTED);
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
+        opt_args.callback = req_hndl;
+    }
+
     // Carrying over notification from xfer handle creation time
     if (req_hndl->hasNotif) {
         opt_args.notifMsg = req_hndl->notifMsg;
@@ -1298,7 +1328,11 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
         req_hndl->timer = *timer;
     }
 
-    // If status is not NIXL_IN_PROG we can repost,
+    // The backend can report completion during postXfer.
+    if (auto *const prev_monitor = req_hndl->monitor_.exchange(monitor)) {
+        prev_monitor->detach(req_hndl);
+    }
+
     req_hndl->setStatus(req_hndl->engine->postXfer(req_hndl->backendOp,
                                                    req_hndl->initiatorDescs,
                                                    req_hndl->targetDescs,
@@ -1307,6 +1341,7 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
                                                    &opt_args));
 
     if (req_hndl->status < 0) {
+        req_hndl->monitor_ = nullptr;
         if (req_hndl->status == NIXL_ERR_REMOTE_DISCONNECT) {
             NIXL_ERROR_FUNC << "remote agent '" << req_hndl->remoteAgent
                             << "' was disconnected after transfer request creation";
@@ -1317,6 +1352,8 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
                             << "' failed to post the transfer request with status "
                             << req_hndl->status;
         }
+    } else if (monitor != nullptr) {
+        monitor->attach(req_hndl);
     }
 
     if (data->telemetry_) {
@@ -1462,6 +1499,10 @@ nixlAgent::releaseXferReq(nixlXferReqH *req_hndl) const {
         // Prevent a second release in the destructor.
         req_hndl->backendHandle = nullptr;
     }
+    nixlCompletionMonitor::impl *const monitor = req_hndl->monitor_;
+    if (monitor != nullptr) {
+        monitor->detach(req_hndl);
+    }
     const nixl_status_t status = NIXL_TRACE_END(span, NIXL_SUCCESS);
     delete req_hndl;
     return status;
@@ -1472,6 +1513,37 @@ nixlAgent::releasedDlistH (nixlDlistH* dlist_hndl) const {
     NIXL_LOCK_GUARD(data->lock);
     delete dlist_hndl;
     return NIXL_SUCCESS;
+}
+
+nixl_status_t
+nixlAgent::registerNotifCallback(std::string_view prefix,
+                                 std::shared_ptr<nixlNotifCallback> callback) {
+    const auto status = data->notifDispatcher_.add(prefix, std::move(callback));
+    if (status != NIXL_SUCCESS) {
+        return status;
+    }
+
+    // Registration stays silent until a backend that receives notifications is loaded,
+    // since the backend that will deliver them may be created later.
+    NIXL_SHARED_LOCK_GUARD(data->lock);
+    const auto &backends = data->backendEngines_;
+    const auto receives_notifs = [](const auto &backend) {
+        return backend.second->supportsNotif();
+    };
+    const auto supports_callback = [](const auto &backend) {
+        return backend.second->supportsCapability(nixl_backend_capability_t::NOTIF_CALLBACK);
+    };
+    if (std::any_of(backends.begin(), backends.end(), receives_notifs) &&
+        std::none_of(backends.begin(), backends.end(), supports_callback)) {
+        NIXL_WARN << "Agent '" << data->name_
+                  << "' registered a notification callback, but no loaded backend supports it";
+    }
+    return status;
+}
+
+nixl_status_t
+nixlAgent::deregisterNotifCallback(std::string_view prefix) noexcept {
+    return data->notifDispatcher_.remove(prefix);
 }
 
 nixl_status_t
@@ -2043,7 +2115,9 @@ nixlAgentData::getBackends(const nixl_opt_args_t *opt_args,
     const auto mem_type_backends = section.queryBackends(mem_type);
     if (mem_type_backends) {
         for (const auto &backend : *mem_type_backends) {
-            backends |= backendIds_.mask(backend);
+            if (!backend->supportsCapability(nixl_backend_capability_t::TRANSFORM)) {
+                backends |= backendIds_.mask(backend);
+            }
         }
     }
 
@@ -2075,9 +2149,6 @@ nixlAgentData::selectBackendAndPopulateDescs(const nixl_opt_args_t *extra_params
     // preference list or more exhaustive search.
     while (backends != 0) {
         nixlBackendEngine *backend = backendIds_.popFirstFrom(backends);
-        if (!requested && backend->supportsCapability(nixl_backend_capability_t::TRANSFORM)) {
-            continue;
-        }
         // If populate fails, it clears the resp before return
         const auto ret1 = localSection_.populate(local_descs, backend, initiator_descs);
         const auto ret2 = remote_section.populate(remote_descs, backend, target_descs);

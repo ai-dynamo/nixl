@@ -107,6 +107,12 @@ Release does not cancel or wait for an active transfer. Core returns `NIXL_ERR_R
 * getNotifs(): Gets notifications received from remote agents (or local in case of loopback). The output is a map from remote agent name to a list (vector) of notifications, in the form of byte array.
 * genNotif(): Generates a notification to a remote agent, used for control or dummy notifications.
 
+Backends that advertise `NOTIF_CALLBACK` call `deliverNotif(remote_agent, message)` when
+they receive a notification. If it returns false, the backend queues the original notification
+for `getNotifs()`. The base engine uses the agent's `notifSink` from the initialization
+parameters. The sink stays valid for the backend's lifetime and sees callbacks registered after
+backend creation. The `notifSink` initialization parameter is part of backend plugin API version 5.
+
 Note that getNotifs does not know which agent it should look for to receive the notification. So there should be a method to extract the agent name from the notification received, corresponding to a transfer. genNotif generates a notification which is not bound to any transfers, and does not provide any ordering guarantees. If a backend does not have the `NOTIF` capability, these two methods are not needed.
 
 ## Descriptor List Abstraction
@@ -186,8 +192,10 @@ overridden before passing it to `createBackend` in C++ or `create_backend` in Py
 | ---------- | ------- | ----------- |
 | `ucx_error_handling_mode` | `peer` | UCX endpoint error handling policy. `peer` requests peer failure reporting; `failover` (UCX 1.24 or newer) retries on another channel; `none` disables reporting. `failover` is used only when set explicitly, by this option or by `NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE`. It does not support SGL offload, so setting it disables SGL offload. |
 | `ucx_vram_memtype_hint` | `auto` | Controls how NIXL hints the UCX memory type during VRAM registration. Supported values are exactly: `auto`, `none`, `cuda`, `cuda-managed`, `rocm`, `ze-device`. |
+| `ucx_num_device_channels` | `4` | Number of UCX device API (GDA) channels, passed to UCX as `RC_GDA_NUM_CHANNELS` with UCX 1.21 or newer. Must be at least 1. |
+| `device_api` | not set | `none` disables the device API for this backend: NIXL does not request `UCP_FEATURE_DEVICE`, so endpoints get no device lanes, and preparing a memory view fails with `NIXL_ERR_NOT_SUPPORTED`. It cannot be combined with `device_proxy=true`. No other value is supported yet. Not returned by `getPluginParams`. |
 
-The two options are independent; you do not need to set one to use the other.
+The options are independent; you do not need to set one to use another.
 
 The config option `NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE` accepts the same values as
 `ucx_error_handling_mode` and takes precedence over it, including a value set explicitly in the

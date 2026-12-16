@@ -16,7 +16,11 @@ replay, and heartbeat messages are not implemented.
 - The first exchange is RegisterRequest/RegisterResponse, with envelope session
   and sequence zero. Registered carries nonzero peer and session IDs. Normal
   messages must match the active session and use a nonzero sequence. Both sides
-  check the registration protocol version before activation.
+  check protocol version 2 before activation.
+- A `SlotRef` carries the peer, segment, pool epoch, and allocation serial for
+  either allocation authority. A `SlotBufferRef` adds the offset and payload
+  length. Connector IPC version 2 carries the same identity in PUT and UPSERT
+  completion records.
 - Both Register messages advertise `incoming_request_queue_capacity` for this
   connection. RegisterRequest and successful RegisterResponse require a nonzero
   value. The RPC layer fills it from configuration, independently of business data.
@@ -141,8 +145,11 @@ the handler before starting the socket worker. That worker calls the handler
 serially and without transport locks. Submission takes the adapter lock before
 the RPC lock whenever both are needed. The handler may enqueue a reply or submit
 cleanup for a late placement or acquisition. Waiting for network progress on the
-same connection would block the worker that must make that progress. The handler
-rejects unsupported Local requests through their responders. This inline delivery
+same connection would block the worker that must make that progress. Once the
+router and `LocalSlots` are attached, the handler applies `ReleaseAuthorization`
+inline on `LocalSlots` and routes `InstallReadFence` and `ResolveReadFence` to
+key shards; before attach, the handler rejects incoming requests through their
+responders. This inline delivery
 replaces the two `nsclient-manager-*` threads. When the worker exits, `stopped()`
 calls `fail()` to signal unexpected termination. TRACE logging on this path also
 runs on the socket thread. Disable TRACE when measuring latency and throughput.
@@ -157,10 +164,14 @@ reservations, frame-size checks, cleanup ownership, and admission errors.
 Manager's `business::Manager` connects one worker per request queue to the shared
 `ManagerService`, plus one single-threaded outbound/response actor on
 `nixl-store-manager-responses`. Request workers run `ManagerService` concurrently
-through its shard locks. All post-registration client replies (including parked
-`Clear` and `Commit` responders) and all Manager-initiated Local requests
-(`InstallReadFence`, `ResolveReadFence`, `ReleaseAuthorization`) flow through an
-unbounded business MPSC into that actor. `SlotTable` and `ClearHandler` emit
+through its shard locks. Request workers queue `SizeQuery` and
+`StableMetadataQuery` replies directly on the TCP responder. Those replies can
+overtake earlier replies or Manager-initiated requests waiting in the actor
+because those actions cannot change how the same peer interprets or acts on
+the query reply. Other post-registration replies (including parked `Clear` and
+`Commit` responders) and Manager-initiated Local requests (`InstallReadFence`,
+`ResolveReadFence`, `ReleaseAuthorization`) flow through an unbounded business
+MPSC into the actor. `SlotTable` and `ClearHandler` emit
 `ManagerOutbound` actions via callback while holding their locks, so causal
 ordering is preserved without mutexes on outbound state: for example, a plain
 Local Clear using `InstallReadFence(Remove)` queues `ClearResponse` before
@@ -317,39 +328,56 @@ trip. The Manager answers in one of two ways:
   Manager may refuse any proposal. A refused slot was never bound, so the
   writer frees it itself.
 
-Decoding rejects a proposal whose segment is not NSClient-allocated, whose slot
-index is below `SlotIndex::FIRST_LOCAL`, whose range overflows, or whose length
-is below `value_length`; such a StartPut fails to decode. The Manager checks
-the rest against its state: the slot belongs to the sending peer, its segment
-is active at the proposed pool epoch and admits the value, the slot is aligned
-and lies inside the segment, and its generation is valid for the slot. It does
-not yet check that the slot index names exactly that offset and capacity. The
-Manager accepts every proposal that passes. A Put whose key is already bound,
+Decoding requires a Local segment, a nonzero serial, and a representable range
+large enough for the value. The Manager validates the sender, registered
+epoch, allowed value size, alignment, and segment bounds. The Local owner
+guarantees that active allocations are disjoint. The Manager rejects a
+reference that already names a live slot. The Manager accepts every proposal that passes. A Put whose key is already bound,
 contended or at its retained-generation limit is rejected as without a
-proposal; any other refusal gets a Global placement.
+proposal. For an Upsert whose admission ends before the Local slot is installed
+(for example, due to a concurrent Clear or read-fence failure), StartPut is
+rejected immediately without Global fallback. For any other proposal refusal
+while admission remains live, the Manager attempts Global placement (rejecting
+if no eligible Global slot is available).
 
-The intended protocol for a bound slot, which nothing sends yet: a Local slot
-is freed only when both hold: the Manager has sent `ReleaseAuthorization` for
-it, and no local reader on the owner still uses it. Before a binding changes,
-the Manager is to fence the owner's local reads with `InstallReadFence`. A
-Clear's fence (`kind: Remove`) also removes the owner's entry for the key, so
-the Clear completes when the owner acknowledges it, with no further message.
-An Update's fence (`kind: Hold`) keeps the entry until `ResolveReadFence`
-(restore, remove, or replace) ends it, which applies only while the owner's
-entry still names the fenced slot. A Clear that takes over an Update's fence
-ends it with `RemoveOld`. Each fence message names its `FenceOwner`, the client
-request that caused it.
+When a Local slot commits, `CommitResponse` carries `LocalPublish`, and the
+owning NSClient validates `(object_id, slot_ref, value_length)` against the
+committed Local PUT before recording `Published(slot_ref)` in the key's shard.
+An unfenced GET on the owner pins the slot (`local_ref_count`) in `LocalSlots`
+and serves `CopyingLocal` without contacting the Manager. `LocalSlots`
+physically frees a bound slot once both `ReleaseAuthorization` and
+`local_ref_count == 0` hold, returning the block to its segment allocator and removing the serial record. An orphaned PUT slot has `local_ref_count == 0`
+and frees immediately on a matching `ReleaseAuthorization`. Before a Local
+binding changes, the Manager fences the owner's local reads with
+`InstallReadFence`. Each fence message names its `FenceOwner`, the client
+request that caused it. A Clear's fence (`kind: Remove`) deletes the shard's
+binding and replies `ReadFenceInstalled`, completing the Clear without another
+message. An Update's fence (`kind: Hold`) marks the binding `Fenced` and
+replies `ReadFenceInstalled`; a session or binding mismatch rejects with
+`GenericResponse` `FAILURE`. `ResolveReadFence` mutates the binding only while `Fenced` matches
+`(slot_ref, fence_owner)` — `RestoreOld` restores `Published(slot_ref)`, while
+`RemoveOld` and an unconfirmed `ReplaceWith` delete the fenced binding (a
+same-owner Update's replacement becomes readable through its prior validated
+`LocalPublish` commit, which `ResolveReadFence` preserves) — and always replies
+`ReadFenceResolved`. A
+Clear that takes over an Update's fence resolves the fence with `RemoveOld`.
 
-Current state: the Manager binds accepted proposals, but NSClient leaves Local
-segments out of registration and the Manager rejects them, so Local acceptance
-does not happen outside tests: the Manager refuses a proposal for a segment it
-does not know and places the value globally. NSClient
-sends a proposal when its `local_proposals` setting is on and a Local slot fits
-the value. It fails its Manager connection on a `local_accepted` that differs
-from the proposal it sent, or that answers a StartPut without one. NSClient's
-Local read side comes in a later change. `local_segment` grants a Local segment
-without a slot, the requester allocating it afterwards; the current Manager does
-not send it.
+Current state: `ManagerService` registers Local segments, binds accepted
+proposals, returns `LocalPublish` on commit, and sends `InstallReadFence`,
+`ResolveReadFence`, and `ReleaseAuthorization` through `business::Manager`'s
+outbound actor, while NSClient still leaves Local segments out of
+`RegisterRequest`. From the NSClient binary, the Manager therefore refuses a
+proposal for an unknown segment and attempts Global placement (rejecting if no
+Global slot is available). NSClient sends a proposal when `local_proposals` is
+on and a Local slot fits the value. NSClient fails its Manager connection on a
+mismatched or unsolicited `local_accepted`, on a `CommitResponse` whose
+`LocalPublish` contradicts the committed Local or Global PUT, or on a
+`ResolveReadFence(ReplaceWith)` naming a non-Local or foreign slot. NSClient
+publishes `LocalPublish` into its key shard, serves `CopyingLocal` GETs, routes
+`InstallReadFence` and `ResolveReadFence` by key, and applies
+`ReleaseAuthorization` on `LocalSlots`. `local_segment`
+grants a Local segment without a slot for caller allocation; the current
+Manager does not send it.
 
 ## Flow control and limits
 
@@ -450,10 +478,11 @@ receive limit. The registration payload must fit both; an oversized initial fram
 closes the connection. Manager already knows NSClient's receive limit when sending
 RegisterResponse, so it applies the negotiated send limit, including on rejection.
 
-The effective limit separately bounds I. Batch selection follows queue order
-and can pass requests waiting for in-flight slots to reach a response. Request
-order and response order are each preserved. The limit need not cover all admitted
-business operations. Reads and writes remain independent under TCP backpressure.
+The effective limit separately bounds I. Batch selection follows TCP outgoing
+queue order and can pass requests waiting for in-flight slots to reach a
+response. It preserves enqueue order among requests and among responses.
+The limit need not cover all admitted business operations. Reads and writes
+remain independent under TCP backpressure.
 Reads continue when business queues are full.
 
 | Limit | NSClient | Manager |
@@ -524,13 +553,12 @@ separately from logical session identity.
 
 Manager business registration assigns a catalog PeerId, creates provisional slot
 and allocator state, activates only after Registered, and rolls back failed
-handshakes. Registration currently accepts only Global segments.
+handshakes. Registration accepts both Global and Local segments.
 `ManagerService::handle_register` checks the protocol version and registers the peer
 in the catalog, which validates the request, and in the slot table. It builds an
 allocator for every Manager-owned segment from the capacity and allocation
-constraints the segment advertises, then activates every segment.
-The peer is not a placement candidate until `activate_peer` activates it.
-Local registration remains disabled until its service flows are implemented.
+constraints the segment advertises, then activates every segment (Global and
+Local). The peer is not a placement candidate until `activate_peer` activates it.
 
 The slot sizes of a Manager-owned segment are the powers of two from the
 smallest that holds the minimum object, rounded to the alignment, to the
@@ -540,17 +568,12 @@ come and go; every block that can exist has a fixed slot index, larger sizes
 first. With `GlobalSlotLayout::SizeClasses`, each size gets an equal share of the
 capacity, rounded down to a multiple of the largest slot size. When a share
 cannot hold one slot of the largest size, the smallest classes are left out; a
-segment that cannot hold one such slot rejects the registration. Slot indices
-are unique within a peer: the Manager numbers the slots of a peer's
-Manager-owned segments from zero, in segment ID order, and below
-`SlotIndex::FIRST_LOCAL`, which is reserved for NSClient-owned slots. NSClient
-configuration accepts caller-supplied layouts only for Local segments, with
-disjoint ranges at or above that boundary. Global-only configurations need no
-client slot layout.
+segment that cannot hold one such slot rejects the registration. Each Global
+arena numbers its private allocation tokens starting at zero. Local allocators also keep their private indices within the segment.
 
 `max_global_slots_per_peer` (the Manager's `--max-global-slots-per-peer`, default
 2^20) bounds the total across all Global segments of each peer; with the buddy
-layout it counts every possible block. The running total, slot-index range, and free-list byte size
+layout it counts every possible block. The running total and free-list byte size
 are checked before allocating each class's bookkeeping. Unrepresentable free lists
 or an exceeded budget log an error, reject registration with `RegistrationFailed`,
 and roll back provisional state. The selected size classes remain unchanged.
@@ -560,7 +583,7 @@ its allocators and slot-table indexes; it leaves an active peer untouched. A
 failure during setup uses the same rollback. NSClient publishes the
 initial peer/session pair before operation admission. Its binary registers its
 Global pools with `--manager`, waits for registration, starts the orchestrator
-with a NIXL transfer backend built on the engine thread, attaches its router
+with a NIXL transfer backend built on the engine thread, attaches its router and `LocalSlots`
 to ManagerConnection, and binds its IPC socket path. It serves until a shutdown
 signal, a connection failure or a listener failure, then stops the IPC
 listener, the orchestrator, RPC, and memory registration in that order.
@@ -571,8 +594,8 @@ allocations. NSClient's adapter disables reconnect after registration, refuses n
 reservations, and notifies its Router of session loss. Both runtimes expose failure
 observers. Restart the deployment; do not register the old live pools again.
 Initial registration failures may retry normally. A valid Global WriteFailed
-quarantines the destination and lets service continue. An allocator quarantine
-failure stops Manager; the slot remains protected from release.
+quarantines the destination in the Manager slot table and lets service
+continue. The retained reservation keeps the bytes unavailable for reuse.
 
 The table below describes the raw transport's default reconnect policy.
 `reconnect_after_registration = false` instead stops NSClient RPC after its first
@@ -601,16 +624,19 @@ Wire/domain converters cover the Global request and response set, the Local
 slot proposal and `local_accepted` placement, and the fence and release messages
 (`InstallReadFence`, `ReadFenceInstalled`, `ResolveReadFence`,
 `ReadFenceResolved`, `ReleaseAuthorization`), whose domain types carry the
-wire's `FenceOwner`. Manager
-dispatches those requests to ManagerService. NSClient's adapter connects
-PUT/upsert, GET, Clear, and SizeQuery orchestration to RPC.
+wire's `FenceOwner`. Manager dispatches client requests to ManagerService and
+sends outbound Local fence and release requests through its response actor.
+NSClient's adapter connects PUT/upsert, GET, Clear, and SizeQuery orchestration
+to RPC, routes inbound `InstallReadFence` and `ResolveReadFence` requests to
+key shards, and applies `ReleaseAuthorization` on `LocalSlots`.
 
 | Handler | Current behavior |
 | --- | --- |
-| Register | Global-only catalog, slot-table, and allocator admission, activation and rollback. Manager-owned segments get power-of-two slots built from their capacity and constraints. |
-| StartPut/Commit/StartGet/Clear/Completion | Global handlers and NSClient orchestration are connected. A valid Local slot proposal on StartPut is accepted (see [Local slot proposal](#local-slot-proposal)). Manager validates completion ownership and acknowledges processing. NSClient sends one completion per request and retains its business and RPC credits through acknowledgement; batching remains open. |
+| Register | Global and Local catalog, slot-table, and Global allocator admission, activation, and rollback (NSClient still leaves Local segments out of `RegisterRequest`). Manager-owned segments get power-of-two slots built from their capacity and constraints; NSClient-owned segments are activated in the catalog without a Manager allocator. |
+| StartPut/Commit/StartGet/Clear/Completion | Global handlers and NSClient orchestration are connected. A valid Local slot proposal on StartPut is accepted, Commit returns `LocalPublish` so NSClient publishes the binding in its key shard, and NSClient serves unfenced Local bindings via `CopyingLocal` GETs without contacting Manager (see [Local slot proposal](#local-slot-proposal)). Manager clears Local bindings via `InstallReadFence` (`Remove`) before `ClearResponse::Completed`. Manager validates completion ownership and acknowledges processing. For Global GET, NSClient can append completion records to the last queued completion frame, up to 32 records and the negotiated frame limit. Each record retains its business and RPC credits through acknowledgement of the frame. |
+| InstallReadFence / ResolveReadFence / ReleaseAuthorization | Manager's response actor sends these outbound requests; NSClient's `ManagerConnection` applies `ReleaseAuthorization` inline on `LocalSlots` (acknowledging `GenericResponse` `SUCCESS`; `BOUND` slots free once `local_ref_count == 0`, matching `ORPHANED` PUT slots free immediately) and routes `InstallReadFence` (`Hold` or `Remove`, replying `ReadFenceInstalled` or `GenericResponse` `FAILURE`) and `ResolveReadFence` (preserving an already-published replacement, restoring `Published` on `RestoreOld`, or deleting a still-fenced binding on `RemoveOld` or unconfirmed `ReplaceWith`, always replying `ReadFenceResolved`) by key to the owning shard. |
 | WriteFailed | Validates the reporting writer/session, exact destination SlotRef, and registered epoch. Quarantines an unpublished Global slot before acknowledging SUCCESS, including a writer cancelled by Clear. The slot cannot be committed or reused. AbortPut cancels the mutation separately. Local handling and physical reclamation remain open. |
-| AbortPut | Distinguishes a slotless reservation from an exact allocated SlotRef; validates identifiers and the original StartPut sequence. Cancels supported Global Put/Upsert mutations, preserving an Update's base. Healthy Global slots are released; quarantined slots stay unavailable. Exact late aborts can retire cancelled writers; committed values survive. A Local slot leaves Manager bookkeeping, and its writer frees it. Aborting an Update of a Local value is rejected before mutation. Internal can mean cancellation failed with the mutation still live, or cancellation succeeded but slot release failed; it guarantees neither cancellation nor reclamation. |
+| AbortPut | Distinguishes a slotless reservation from an exact allocated SlotRef; validates identifiers and the original StartPut sequence. Cancels Put/Upsert mutations, preserving an Update's base and restoring any Local Update read fence (immediately if installed, or on install if still in flight). Rejected while a Commit is parked awaiting its Update read fence. Healthy Global slots are released; quarantined slots stay unavailable. Exact late aborts can retire cancelled writers; committed values survive. A Local slot leaves Manager bookkeeping, and its writer frees it. Internal can mean cancellation failed with the mutation still live, or cancellation succeeded but slot release failed; it guarantees neither cancellation nor reclamation. |
 | SizeQuery | Reads committed value length from SlotTable without reader acquisition, catalog/allocator lookup, or a live-peer requirement. Missing/non-readable gives MissingKey; other failures give Internal. SessionExpired is reserved. Results are hints; later GET may see a different value. |
 | StableMetadataQuery | Reads a segment's descriptor, transport metadata, and pool epoch, plus agent-wide connection metadata. Load connection metadata first; segment metadata is epoch-bound. UnknownSegment covers missing peers/segments; active membership is not required. |
 
