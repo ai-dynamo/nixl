@@ -313,7 +313,8 @@ always means "run every job".
 
 | Component | Covers | Why |
 |---|---|---|
-| `docs` | `docs/**`, `fern/**`, `.ci/docs/**` (this file), and `*.md` anywhere a more specific entry does not claim it, i.e. the root-level `ATTRIBUTIONS-*.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `SECURITY.md` | a docs-only PR runs no Jenkins job; Markdown inside `src/`, `examples/` etc. stays with `all` because those entries are more specific |
+| `docs` | `docs/**`, `fern/**`, `.ci/docs/**` (this file), `skills/**` and its `.agents/skills` and `.claude/skills` symlinks, and `*.md` anywhere a more specific entry does not claim it, i.e. the root-level `ATTRIBUTIONS-*.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `SECURITY.md` | a docs-only PR runs no Jenkins job; Markdown inside `src/`, `examples/` etc. stays with `all` because those entries are more specific |
+| `ci` | `.github/**`, `.ci/path-filters.yaml`, the pre-commit/GitHub-Actions-only scripts `check_path_filters.py` and `check_prints.sh`, and the root repo, lint and review configs (`.clang-format`, `.clang-tidy`, `.coderabbit.yaml`, `.codespellrc`, `.gitignore`, `.pre-commit-config.yaml`, `CODEOWNERS`) | no Jenkins job reads these files, so a Jenkins run tests nothing they change; GitHub Actions run them. The rest of `.ci/` stays in `all` (PR jobs use it), and so do files only nightly jobs read, and `.gitlab/**` (the build and test scripts the Jenkins matrices run) |
 | `nixl_store` | `runtime/store/**`, `.github/workflows/store-checks.yml`, `.gitlab/test_store_smoke.sh` | runs the non-GPU job, including its Store smoke step |
 | `all` | one entry per top-level directory and root file, plus `/README.md` | runs every job; the root README is pulled back out of `docs` because `pyproject.toml` embeds it in the wheel, so renaming or deleting it must build on main |
 
@@ -341,7 +342,7 @@ duplicate component key, unsupported glob) with exit code 2 and the reason.
 
 The dispatcher's `leafJobs` map carries the components each job cares about.
 A job runs when the PR's component set contains `all` or any of the job's
-components; `[]` means a core job that runs only on `all`. The `docs` component selects no leaf job.
+components; `[]` means a core job that runs only on `all`. The `docs` and `ci` components select no leaf job.
 
 | Branch | Job | Components |
 |---|---|---|
@@ -382,7 +383,8 @@ run.
 | `runtime/store/...` + core code | `nixl_store`, `all` | all 10, including Store smoke | as before |
 | root `README.md` only | `all` (`/README.md`) | all 10 | as before |
 | `docs/...` + `src/core/...` | `docs`, `all` | all 10 | as before |
-| `.ci/path-filters.yaml` only | `all` (`.ci/**`) | all 10 | as before |
+| `.github/...`, a lint config or `.ci/path-filters.yaml` only | `ci` | nothing | 10 green "Skipped by path filter: PR touches ci", `blossom-ci` green `NIXL CI ended: ran 0/10 jobs (ci)` |
+| any other file under `.ci/`, e.g. `.ci/scripts/common.sh` | `all` (`.ci/**`) | all 10 | as before |
 | adds `tools/new.sh` without registering it | `pre-commit` fails on the PR; if merged anyway, `all` (unmatched) | all 10 | as before |
 | any PR with label `ci:full` | `all` | all 10 | as before |
 | manual run, no PR | `all` | all 10 | as before |
