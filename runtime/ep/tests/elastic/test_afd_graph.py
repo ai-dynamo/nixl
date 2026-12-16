@@ -236,6 +236,9 @@ def run_shared_bucket(rank):
                 handle, _ = buf.dispatch_send(
                     payload, routes, num_max_tokens_per_rank=bucket, **options
                 )
+                assert (
+                    handle.channel_linked_list.shape[0] == buf._afd_dispatch_channels()
+                )
                 return buf.combine_recv(handle)[0]
             rows, _, _, handle, _ = buf.dispatch_recv(
                 do_cpu_sync=False, num_max_tokens_per_rank=bucket, **options

@@ -73,6 +73,8 @@ public:
 
     peer_info_t get_local_peer_info() const;
 
+    int get_afd_dispatch_channels(int num_hidden_bytes, int num_sf_packs) const;
+
     void connect_ranks(const std::vector<int>& world_ranks, const std::vector<std::string>& remote_agent_names,
                        const std::vector<peer_info_t>& peer_infos, const std::vector<int>& world_to_slot,
                        const std::vector<std::string>& remote_metadata, const std::string& connection_id,
