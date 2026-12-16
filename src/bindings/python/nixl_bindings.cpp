@@ -250,32 +250,24 @@ using nixl_py_completions_t = std::vector<std::pair<uintptr_t, nixl_status_t>>;
 
 nixl_py_completions_t
 wait_completions(nixlCompletionMonitor &monitor, int timeout_ms, bool any) {
-    using Clock = std::chrono::steady_clock;
     using std::chrono::milliseconds;
-    auto timeout = timeout_ms < 0 ? milliseconds::max() : milliseconds(timeout_ms);
-    const auto deadline = timeout_ms < 0 ? Clock::time_point::max() : Clock::now() + timeout;
+    const auto timeout = timeout_ms < 0 ? milliseconds::max() : milliseconds(timeout_ms);
     std::vector<nixlXferCompletion> completions;
-    nixl_py_completions_t result;
-    do {
-        const auto status =
-            any ? monitor.waitAny(completions, timeout) : monitor.waitAll(completions, timeout);
-        throw_nixl_exception(status);
-
-        // An interrupted waitAll has already detached the requests it returns.
-        result.reserve(result.size() + completions.size());
-        for (const auto &completion : completions) {
-            result.emplace_back(reinterpret_cast<uintptr_t>(completion.req), completion.status);
-        }
-        if (status == NIXL_SUCCESS || timeout_ms == 0) {
-            break;
-        }
-
+    const auto status =
+        any ? monitor.waitAny(completions, timeout) : monitor.waitAll(completions, timeout);
+    if (status < 0) {
         const py::gil_scoped_acquire acquire;
         if (PyErr_CheckSignals() != 0) {
             throw py::error_already_set();
         }
-        timeout = std::chrono::ceil<milliseconds>(deadline - Clock::now());
-    } while (timeout > milliseconds::zero());
+        throw_nixl_exception(status);
+    }
+
+    nixl_py_completions_t result;
+    result.reserve(completions.size());
+    for (const auto &completion : completions) {
+        result.emplace_back(reinterpret_cast<uintptr_t>(completion.req), completion.status);
+    }
     return result;
 }
 } // namespace

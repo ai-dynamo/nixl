@@ -76,10 +76,10 @@ public:
      * @param  timeout       Time limit: the default waits without a limit, and zero or less
      *                       returns what is available without blocking
      * @return nixl_status_t NIXL_SUCCESS if a request completed or no request is attached,
-     *                       NIXL_IN_PROG if the time limit expired or a signal interrupted the
-     *                       wait, or an error code
+     *                       NIXL_IN_PROG on timeout, or NIXL_ERR_UNKNOWN if the wait fails
+     *                       or is interrupted
      */
-    nixl_status_t
+    [[nodiscard]] nixl_status_t
     waitAny(std::vector<nixlXferCompletion> &completions,
             std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
 
@@ -91,10 +91,10 @@ public:
      *                       detached from the monitor
      * @param  timeout       Time limit: the default waits without a limit, and zero or less
      *                       returns what is available without blocking
-     * @return nixl_status_t NIXL_SUCCESS if no request remains attached, NIXL_IN_PROG if the
-     *                       time limit expired or a signal interrupted the wait, or an error code
+     * @return nixl_status_t NIXL_SUCCESS if no request remains attached, NIXL_IN_PROG on timeout,
+     *                       or NIXL_ERR_UNKNOWN if the wait fails or is interrupted
      */
-    nixl_status_t
+    [[nodiscard]] nixl_status_t
     waitAll(std::vector<nixlXferCompletion> &completions,
             std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
 

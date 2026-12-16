@@ -17,7 +17,6 @@
 #include "nixl_monitor_impl.h"
 
 #include <algorithm>
-#include <cerrno>
 #include <limits>
 #include <memory>
 #include <poll.h>
@@ -79,10 +78,15 @@ nixlCompletionMonitor::impl::wait(std::vector<nixlXferCompletion> &completions,
         pollfd pfd = {fd(), POLLIN, 0};
         const int ret = poll(&pfd, 1, static_cast<int>(remaining.count()));
         if (ret < 0) {
-            if (errno == EINTR) {
-                return NIXL_IN_PROG;
-            }
             NIXL_PERROR << "Failed to poll monitor eventfd";
+            // Keep partial waitAll results available to the next wait or event loop.
+            if (!completions.empty()) {
+                for (const auto &completion : completions) {
+                    completion.req->setMonitor(this);
+                }
+                completions.clear();
+                signal();
+            }
             return NIXL_ERR_UNKNOWN;
         }
 

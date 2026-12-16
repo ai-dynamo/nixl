@@ -18,6 +18,7 @@ import contextlib
 import gc
 import os
 import re
+import select
 import signal
 import tempfile
 import time
@@ -1083,7 +1084,16 @@ def test_completion_monitor_failed_repost(backend_name, monkeypatch, detached):
 
 
 @pytest.mark.timeout(10, method="thread")
-def test_completion_monitor_interrupted_wait_all(backend_name, monkeypatch):
+@pytest.mark.parametrize(
+    "handler, error",
+    [
+        (signal.default_int_handler, KeyboardInterrupt),
+        (lambda *_: None, bindings.nixlUnknownError),
+    ],
+)
+def test_completion_monitor_interrupted_wait_all(
+    backend_name, monkeypatch, handler, error
+):
     if backend_name != "UCX":
         pytest.skip("completion monitors are supported by UCX only")
 
@@ -1112,18 +1122,19 @@ def test_completion_monitor_interrupted_wait_all(backend_name, monkeypatch):
         assert agent.transfer(handle, monitor=monitor) == "PROC"
     assert monitor.size() == 3
 
-    ticks = []
-    handler = signal.signal(signal.SIGALRM, lambda *_: ticks.append(True))
-    start = time.monotonic()
-    timer = signal.setitimer(signal.ITIMER_REAL, 0.02, 0.02)
+    previous = signal.signal(signal.SIGALRM, handler)
+    timer = signal.setitimer(signal.ITIMER_REAL, 0.02)
     try:
-        assert monitor.wait_all(timeout_ms=100) == [(first, "DONE")]
-        assert ticks and time.monotonic() - start >= 0.1
+        with pytest.raises(error):
+            monitor.wait_all(timeout_ms=1000)
+        assert monitor.size() == 3
+        assert select.select([monitor], [], [], 0)[0] == [monitor]
+        assert monitor.wait_all(timeout_ms=10) == [(first, "DONE")]
         assert monitor.size() == 2
         assert monitor.wait_any(timeout_ms=0) == []
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, handler)
+        signal.signal(signal.SIGALRM, previous)
         signal.setitimer(signal.ITIMER_REAL, *timer)
         finish(second)
         finish(third)

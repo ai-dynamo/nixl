@@ -80,12 +80,17 @@ public:
 
     void
     completed(const nixlXferCompletion &) override {
+        signal();
+    }
+
+private:
+    void
+    signal() const {
         if (eventfd_write(fd(), 1) < 0) {
             NIXL_PERROR << "Failed to write to monitor eventfd";
         }
     }
 
-private:
     const nixlAgent &agent_;
     const nixl::scopedFd fd_;
     std::vector<nixlXferReqH *> handles_;
