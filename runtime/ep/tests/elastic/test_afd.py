@@ -230,7 +230,8 @@ def run(rank, layout, weighted):
             buf.disconnect_ranks(list(cohort.peers))
     streams = [torch.cuda.current_stream(), torch.cuda.Stream()]
     directional_result = None
-    for r in range(7):
+    # Round 7 reuses the asymmetric counters after the repeated combine in round 6.
+    for r in range(8):
         bucket = 4 if r in (1, 4) else BUCKET
         bounded = r in (3, 4, 6)
         stream = streams[r % 2]
@@ -259,7 +260,15 @@ def run(rank, layout, weighted):
                 if r == 4 and rank == attention[-1]:
                     time.sleep(0.1)
                 assert handle.num_max_tokens_per_rank == bucket
+                if r == 5:
+                    buf.barrier()
+                if r == 6:
+                    # FFNs must finish the first combine before Attention enters it.
+                    cohort.barrier("replies sent")
                 result, _, _ = buf.combine_recv(handle)
+                if r == 6:
+                    repeated, _, _ = buf.combine_recv(handle)
+                    assert torch.equal(repeated, -result)
                 assert (
                     handle.num_recv_tokens == handle.num_recv_tokens_device.item() == 0
                 )
@@ -283,7 +292,7 @@ def run(rank, layout, weighted):
                         buf.dispatch_recv(num_max_tokens_per_rank=BUCKET + 1)
                     with TestCase().assertRaises(ValueError):
                         buf.dispatch_recv(do_expand=True, expert_alignment=0)
-                buf.deterministic = r in (3, 6)
+                buf.deterministic = r in (3, 6, 7)
                 overlap = buf.deterministic and bounded
                 received, ids, weights, handle, event = buf.dispatch_recv(
                     with_weights=weighted or r == 5,
@@ -311,9 +320,15 @@ def run(rank, layout, weighted):
                     bounded_bucket=bucket if bounded else None,
                     deterministic_handle=handle if buf.deterministic else None,
                 )
-                if r == 5 and rank == ffn[0]:
-                    time.sleep(0.1)
+                if r == 5:
+                    buf.barrier()
+                    if rank == ffn[0]:
+                        time.sleep(0.1)
                 buf.combine_send(replies, handle)
+                if r == 6:
+                    torch.cuda.synchronize()
+                    cohort.barrier("replies sent")
+                    buf.combine_send(-replies, handle)
                 assert handle.num_recv_tokens_device.item() == count
     torch.cuda.synchronize()
     buf.barrier(with_cpu_sync=True)

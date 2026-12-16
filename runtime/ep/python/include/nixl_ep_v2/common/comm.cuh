@@ -147,7 +147,8 @@ __device__ __forceinline__ void peer_barrier_leg_rt(const nixl::NIXLTransport& t
 
 // Direct peers exchange READY (+1) at entry and ARRIVED (+1) after outgoing stores. A combine into separate rows
 // skips READY for a peer whose previous direct dispatch ARRIVED proves that its preceding reduction finished.
-// Hybrid barriers advance by one. Only reconnect resets the pair's signal, expectation and dispatch marker.
+// Hybrid barriers advance by one. Reconnect resets both counters and the dispatch marker.
+// Direct AFD combine also clears the FFN marker when it consumes the dispatch handshake.
 template <int64_t kNumTimeoutCycles, int kTag>
 __device__ __forceinline__ void peer_signal_wait_rt(const layout::WorkspaceLayout& workspace, const topology::EPTopology& topo,
                                                      int pos, int world_rank, int64_t threshold,
@@ -254,8 +255,7 @@ __device__ __forceinline__ void peer_arrived_exchange_rt(const nixl::NIXLTranspo
             if ((not isAfd and pos == topo.scaleup_rank_idx) or not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, pos))
                 continue;
             const int peer = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, pos);
-            const bool expect_ready = isAfd ? kDirection == adaptive::kSend
-                                            : not skip_combine_ready(workspace, peer, separate_buffer);
+            const bool expect_ready = kDirection != adaptive::kRecv and not skip_combine_ready(workspace, peer, separate_buffer);
             visit(pos, peer, *workspace.get_peer_barrier_expected_ptr(peer), expect_ready);
         }
     };
@@ -269,15 +269,23 @@ __device__ __forceinline__ void peer_arrived_exchange_rt(const nixl::NIXLTranspo
             if constexpr (not isAfd and not std::is_same_v<OnPeerReady, decltype(nullptr)>)
                 on_peer_ready(peer);
             transport.red_add_rel(workspace.get_peer_barrier_signal_ptr(transport.ctx.world_rank), int64_t{1}, peer);
-            if constexpr (kDirection == adaptive::kSend)
-                expected = ready;
+            if constexpr (kDirection == adaptive::kSend) {
+                if (expect_ready)
+                    expected = ready;
+                if constexpr (kTag == kDirectDispatchTag)
+                    *workspace.get_dispatch_arrived_epoch_ptr(peer) = ready + 1;
+                else
+                    // Skipping READY leaves the FFN's incoming counter unchanged. Consume the
+                    // dispatch marker explicitly so a second combine waits for Attention.
+                    *workspace.get_dispatch_arrived_epoch_ptr(peer) = 0;
+            }
         });
     }
     if constexpr (kDirection != adaptive::kSend) {
         for_each_peer([&](int pos, int peer, int64_t& expected, bool expect_ready) {
             const int64_t arrived = expected + (expect_ready ? 2 : 1);
             peer_signal_wait_rt<kNumTimeoutCycles, kTag>(workspace, topo, pos, peer, arrived, true);
-            if constexpr (not isAfd and kTag == kDirectDispatchTag)
+            if constexpr (kTag == kDirectDispatchTag)
                 *workspace.get_dispatch_arrived_epoch_ptr(peer) = arrived + 1;
             expected = arrived;
         });
