@@ -90,6 +90,8 @@ ARG BUILD_TYPE="release"
 ARG ABSL_TAG="20260526.0"
 ARG GRPC_TAG="v1.85.0"
 ARG HIREDIS_VERSION="1.4.0"
+ARG LIBURING_VERSION="2.14"
+ARG WQS_MOCK_REF="9c7b464a8e2c0ba9f333846cb57b578cad9294b8"
 ARG WGET_RETRY_OPTS="--tries=10 --waitretry=15 --retry-connrefused --retry-on-http-error=429,500,502,503,504 --no-http-keep-alive --timeout=30 --read-timeout=60"
 ARG NPROC
 
@@ -110,6 +112,7 @@ RUN yum groupinstall -y 'Development Tools' &&  \
     gcc-toolset-14 \
     libaio \
     libaio-devel \
+    libb2-devel \
     libtool-ltdl \
     ninja-build \
     openssl \
@@ -193,6 +196,25 @@ RUN cd /tmp && \
     ldconfig && \
     PKG_CONFIG_PATH=/usr/local/lib/pkgconfig pkg-config --atleast-version=1.0.1 hiredis && \
     rm -rf "/tmp/hiredis-${HIREDIS_VERSION}" "/tmp/hiredis-${HIREDIS_VERSION}.tar.gz"
+
+# Build the WQS plugin into the wheel: install the public WQS mock SDK (shared_client.h + libwqs_store.so), whose
+# headers are layout-identical to the production SDK's, so meson finds them in /usr/local and builds
+# libplugin_WQS.so. libwqs_store is excluded from the wheel (build-wheel.sh AUDITWHEEL_EXCLUDES); at runtime the
+# plugin loads the production libwqs_store.so from the user's WQS SDK installation.
+RUN wget -q ${WGET_RETRY_OPTS} "https://github.com/expontech/wqs_mock/archive/${WQS_MOCK_REF}.tar.gz" \
+        -O "/tmp/wqs_mock-${WQS_MOCK_REF}.tar.gz" && \
+    tar -xzf "/tmp/wqs_mock-${WQS_MOCK_REF}.tar.gz" -C /tmp && \
+    cd "/tmp/wqs_mock-${WQS_MOCK_REF}" && \
+    cmake -S . -B build \
+        -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DWQS_MOCK_BUILD_LEGACY=OFF && \
+    cmake --build build -j"${NPROC:-$(nproc)}" && \
+    ctest --test-dir build --output-on-failure && \
+    cmake --install build && \
+    ldconfig && \
+    rm -rf "/tmp/wqs_mock-${WQS_MOCK_REF}" "/tmp/wqs_mock-${WQS_MOCK_REF}.tar.gz"
 
 # Build Abseil from source (required for absl/log).
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone https://github.com/abseil/abseil-cpp.git && \
@@ -318,22 +340,61 @@ RUN wget ${WGET_RETRY_OPTS} "https://static.rust-lang.org/rustup/archive/1.28.1/
     rm rustup-init && \
     chmod -R a+w $RUSTUP_HOME $CARGO_HOME
 
-RUN wget ${WGET_RETRY_OPTS} https://www.mellanox.com/downloads/DOCA/DOCA_v3.5.0/host/doca-host-3.5.0-082000_26.07_rhel8.${ARCH}.rpm -O doca-host.rpm && \
-    rpm -i doca-host.rpm && \
+# Build liburing from source (matching subprojects/liburing.wrap) so doca-kv.pc
+# (Requires.private: liburing >= 2.5) resolves without downgrading POSIX io_uring
+# to the older EL8 liburing package.
+RUN cd /tmp && \
+    wget -q ${WGET_RETRY_OPTS} "https://github.com/axboe/liburing/archive/refs/tags/liburing-${LIBURING_VERSION}.tar.gz" && \
+    tar -xzf "liburing-${LIBURING_VERSION}.tar.gz" && \
+    cd "liburing-liburing-${LIBURING_VERSION}" && \
+    ./configure --prefix=/usr/local && \
+    make -C src -j"${NPROC:-$(nproc)}" && \
+    make install && \
+    ldconfig && \
+    rm -rf "/tmp/liburing-liburing-${LIBURING_VERSION}" "/tmp/liburing-${LIBURING_VERSION}.tar.gz"
+
+# DOCA SDK packages of the release pinned in contrib/doca.env (compile/link-time only;
+# libdoca* is excluded by auditwheel).
+# doca-sdk-kv is only published in the rhel9 repo (requires glibc <= 2.14, compatible with EL8).
+COPY contrib/doca.env /tmp/doca.env
+RUN . /tmp/doca.env && \
     dnf install -y libnl3-devel && \
-    cd /usr/share/doca-host-3.5.0/repo/Packages/ && \
-    rpm -ivh --nodeps doca-sdk-common-*rpm && \
-    rpm -ivh --nodeps doca-sdk-rdma-*rpm && \
-    rpm -ivh --nodeps doca-sdk-verbs-*rpm && \
-    rpm -ivh --nodeps doca-sdk-gpunetio-*rpm && \
-    rpm -ivh --nodeps doca-sdk-telemetry-exporter-*rpm && \
-    # CollectX provides libclx-api.pc, required (Requires.private) by
-    # doca-telemetry-exporter.pc and needed to link the telemetry exporter plugin.
-    # Pulls both collectx-clxapi and collectx-clxapidev.
-    rpm -ivh --nodeps collectx-clxapi*rpm && \
-    # Check that gpunetio and telemetry-exporter development packages are installed correctly
+    DOCA_ARCH=$([ "$ARCH" = "aarch64" ] && echo arm64-sbsa || echo x86_64) && \
+    DOCA_BASE="https://linux.mellanox.com/public/repo/doca/${DOCA_RELEASE}" && \
+    DOCA_VER="${DOCA_SDK_VERSION}" && \
+    mkdir -p /tmp/doca-rpms && cd /tmp/doca-rpms && \
+    for pkg in \
+        doca-sdk-common-${DOCA_VER}.el8.${ARCH}.rpm \
+        doca-sdk-common-devel-${DOCA_VER}.el8.${ARCH}.rpm \
+        doca-sdk-rdma-${DOCA_VER}.el8.${ARCH}.rpm \
+        doca-sdk-rdma-devel-${DOCA_VER}.el8.${ARCH}.rpm \
+        doca-sdk-verbs-${DOCA_VER}.el8.${ARCH}.rpm \
+        doca-sdk-verbs-devel-${DOCA_VER}.el8.${ARCH}.rpm \
+        doca-sdk-gpunetio-${DOCA_VER}.el9.${ARCH}.rpm \
+        doca-sdk-gpunetio-devel-${DOCA_VER}.el9.${ARCH}.rpm \
+        doca-sdk-telemetry-exporter-${DOCA_VER}.el8.${ARCH}.rpm \
+        doca-sdk-telemetry-exporter-devel-${DOCA_VER}.el8.${ARCH}.rpm \
+        collectx-clxapi-${DOCA_COLLECTX_VERSION}.${ARCH}.rpm \
+        collectx-clxapidev-${DOCA_COLLECTX_VERSION}.${ARCH}.rpm; do \
+        wget -q ${WGET_RETRY_OPTS} "${DOCA_BASE}/rhel8/${DOCA_ARCH}/Packages/${pkg}" || exit 1; \
+    done && \
+    for pkg in \
+        doca-sdk-kv-${DOCA_VER}.el9.${ARCH}.rpm \
+        doca-sdk-kv-devel-${DOCA_VER}.el9.${ARCH}.rpm; do \
+        wget -q ${WGET_RETRY_OPTS} "${DOCA_BASE}/rhel9/${DOCA_ARCH}/Packages/${pkg}" || exit 1; \
+    done && \
+    rpm -ivh --nodeps /tmp/doca-rpms/*.rpm && \
+    rm -rf /tmp/doca-rpms && \
+    # Stage FlexIO SDK and dpacc RPMs where nixl-ci-compile-ucx-plugin expects them.
+    mkdir -p /usr/share/doca-host-${DOCA_RELEASE}/repo/Packages && \
+    for pkg in \
+        flexio-sdk-${DOCA_FLEXIO_SDK_VERSION}.el8.${ARCH}.rpm \
+        dpacc-${DOCA_DPACC_VERSION}.el8.${ARCH}.rpm; do \
+        wget -q ${WGET_RETRY_OPTS} -P /usr/share/doca-host-${DOCA_RELEASE}/repo/Packages "${DOCA_BASE}/rhel8/${DOCA_ARCH}/Packages/${pkg}" || exit 1; \
+    done && \
     pkg-config --cflags --libs doca-gpunetio && \
-    pkg-config --cflags --libs doca-telemetry-exporter
+    pkg-config --cflags --libs doca-telemetry-exporter && \
+    pkg-config --cflags --libs doca-kv
 
 ENV LD_LIBRARY_PATH=/usr/lib:/usr/local/lib:$LD_LIBRARY_PATH
 
@@ -553,7 +614,8 @@ RUN echo "/usr/local/nixl/lib/$ARCH-linux-gnu" > /etc/ld.so.conf.d/nixl.conf && 
     ldconfig && \
     OBJ_PLUGIN="$(find /usr/local/nixl -name libplugin_OBJ.so -print -quit)" && \
     test -n "$OBJ_PLUGIN" || { echo "ERROR: libplugin_OBJ.so not found" >&2; exit 1; } && \
-    readelf -d "$OBJ_PLUGIN" | grep 'libcuobjclient'
+    readelf -d "$OBJ_PLUGIN" | grep 'libcuobjclient' && \
+    { test -n "$(find /usr/local/nixl -name libplugin_DOCA_MEMOS.so -print -quit)" || { echo "ERROR: libplugin_DOCA_MEMOS.so not found" >&2; exit 1; }; }
 
 # Create the wheel
 # No need to specifically add path to libcuda.so here, meson finds the stubs and links them
