@@ -46,22 +46,15 @@ public:
         return localIndices_.size();
     }
 
-    // Visit a nonempty range of index pairs. std::dynamic_extent selects all pairs from offset.
-    // Returns NIXL_ERR_INVALID_PARAM for unequal index counts or an invalid range.
+    // Returns NIXL_ERR_INVALID_PARAM for empty or unequal index lists.
     template<typename impl>
     [[nodiscard]] nixlXferPrepResult
-    forEach(impl &desc_impl, size_t offset, size_t count) const {
-        const size_t size = maxCount();
-        if (size != remoteIndices_.size() || offset >= size || count == 0 ||
-            (count != std::dynamic_extent && count > size - offset)) {
+    forEach(impl &desc_impl) const {
+        if (localIndices_.empty() || localIndices_.size() != remoteIndices_.size()) {
             return {NIXL_ERR_INVALID_PARAM};
         }
-        return mergeIndices(localRuns_,
-                            remoteRuns_,
-                            localIndices_.subspan(offset, count),
-                            remoteIndices_.subspan(offset, count),
-                            skipDescMerge_,
-                            desc_impl);
+        return mergeIndices(
+            localRuns_, remoteRuns_, localIndices_, remoteIndices_, skipDescMerge_, desc_impl);
     }
 
 private:
@@ -107,7 +100,7 @@ public:
             const size_t ones = std::countr_one(words_[bit / wordBits] >> offset);
             next += ones;
             // Only a run that reaches the word boundary can continue in the next word.
-            if (offset + ones < wordBits) {
+            if (offset + ones < wordBits) [[likely]] {
                 break;
             }
         }
@@ -181,12 +174,11 @@ public:
         return source_.maxCount();
     }
 
-    // Input ranges are in pairs. Output indices and statistics start at zero for each traversal.
     // The callback receives the output index, each run with its flat index, and the block count.
     template<typename impl>
     [[nodiscard]] nixlXferPrepResult
-    forEach(impl &&desc_impl, size_t offset = 0, size_t count = std::dynamic_extent) const {
-        return source_.forEach(desc_impl, offset, count);
+    forEach(impl &&desc_impl) const {
+        return source_.forEach(desc_impl);
     }
 
 private:

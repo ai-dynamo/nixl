@@ -570,7 +570,7 @@ nixl_status_t nixlUcxEngine::estimateXferCost (const nixl_xfer_op_t &operation,
 #ifdef HAVE_UCX_SGL_API
         if (sglEnabled_) {
             // A request prepared from an index merge has its blocks only in the SGL
-            return int_handle->estimateCost(duration, err_margin, method);
+            return int_handle->getSgl()->estimateCost(worker_id, duration, err_margin, method);
         }
 #endif
         // Nothing to do, use a default value
@@ -615,7 +615,7 @@ nixlUcxEngine::prepXferSgl(const nixl_meta_dlist_t &local,
     NIXL_ASSERT(local.descCount() == remote.descCount());
 
     const auto int_handle = static_cast<nixlUcxBackendReqH *>(handle);
-    int_handle->sgl.emplace(local, remote, int_handle->getWorkerId(), 0, local.descCount());
+    int_handle->getSgl().emplace(local, remote, int_handle->getWorkerId());
     return NIXL_SUCCESS;
 }
 
@@ -627,8 +627,8 @@ nixlUcxEngine::prepXfer(nixl_xfer_op_t operation,
                         const nixl_opt_b_args_t *opt_args) const {
     const size_t worker_id = getSharedWorkerId(opt_args);
     auto int_handle = std::make_unique<nixlUcxBackendReqH>(getSharedWorker(worker_id).get());
-    auto &sgl = int_handle->sgl.emplace(descs.maxCount());
-    const auto result = sgl.fill(descs, worker_id, 0, descs.maxCount());
+    auto &sgl = int_handle->getSgl().emplace(descs.maxCount());
+    const auto result = sgl.fill(descs, worker_id);
     if (result.status == NIXL_SUCCESS) {
         handle = int_handle.release();
     }
@@ -636,18 +636,21 @@ nixlUcxEngine::prepXfer(nixl_xfer_op_t operation,
 }
 
 nixl_status_t
-nixlUcxEngine::sendXferSgl(nixl_xfer_op_t operation, nixlBackendReqH *handle) const {
+nixlUcxEngine::sendXferSgl(nixl_xfer_op_t operation,
+                           nixlBackendReqH *handle,
+                           size_t offset,
+                           size_t count) const {
     const auto int_handle = static_cast<nixlUcxBackendReqH *>(handle);
-    NIXL_ASSERT(int_handle->sgl);
-    auto &sgl = *int_handle->sgl;
+    const auto &sgl = int_handle->getSgl();
+    NIXL_ASSERT(sgl);
 
-    const ucx_connection_ptr_t &conn = sgl.conn();
+    const ucx_connection_ptr_t &conn = sgl->conn();
 
     auto &ep = conn->getEp(int_handle->getWorkerId());
     int_handle->init(conn, *ep);
 
     nixlUcxReq req;
-    const nixl_status_t post_ret = sgl.post(operation, *ep, req);
+    const nixl_status_t post_ret = sgl->post(operation, *ep, req, offset, count);
     if (int_handle->append(post_ret, req) != NIXL_SUCCESS) {
         return post_ret;
     }
@@ -673,7 +676,7 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
 
 #ifdef HAVE_UCX_SGL_API
     if (sglEnabled_) {
-        return sendXferSgl(operation, handle);
+        return sendXferSgl(operation, handle, start_idx, end_idx - start_idx);
     }
 #endif
 
@@ -767,7 +770,13 @@ nixlUcxEngine::postXfer(const nixl_xfer_op_t &operation,
     int_handle->setNotif(std::move(notif));
     int_handle->setCallback(opt_args ? opt_args->callback : nullptr);
 
-    ret = sendXferRange(operation, local, remote, remote_agent, handle, 0, lcnt);
+    size_t count = lcnt;
+#ifdef HAVE_UCX_SGL_API
+    if (sglEnabled_) {
+        count = int_handle->getSgl()->size();
+    }
+#endif
+    ret = sendXferRange(operation, local, remote, remote_agent, handle, 0, count);
     if (ret == NIXL_SUCCESS) {
         recordPhase(traceSink_, nixl_trace_phase_t::WIRE_SUBMITTED, *int_handle);
         ret = int_handle->hasPendingRequests() ? NIXL_IN_PROG : int_handle->status();

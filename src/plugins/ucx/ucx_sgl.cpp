@@ -74,39 +74,39 @@ namespace nixl::ucx {
 sglXfer::sglXfer(const nixl_meta_dlist_t &local,
                  const nixl_meta_dlist_t &remote,
                  size_t worker_id,
-                 size_t start_idx,
-                 size_t end_idx) {
-    NIXL_ASSERT(end_idx > start_idx);
-    size_ = end_idx - start_idx;
-    conn_ = static_cast<nixlUcxPublicMetadata *>(remote[start_idx].metadataP)->conn;
-    allocate(size_);
+                 bool save_remote_md)
+    : sglXfer(local.descCount(), save_remote_md) {
+    size_ = local.descCount();
+    NIXL_ASSERT(size_ > 0);
+    conn_ = static_cast<nixlUcxPublicMetadata *>(remote[0].metadataP)->conn;
 
-    for (size_t i = start_idx; i < end_idx; ++i) {
-        const size_t out = i - start_idx;
+    for (size_t i = 0; i < size_; ++i) {
         const auto lmd = static_cast<nixlUcxPrivateMetadata *>(local[i].metadataP);
         const auto rmd = static_cast<nixlUcxPublicMetadata *>(remote[i].metadataP);
         NIXL_ASSERT(local[i].len == remote[i].len);
         NIXL_ASSERT(rmd->conn == conn_);
 
-        localAddrs_[out] = reinterpret_cast<void *>(local[i].addr);
-        remoteAddrs_[out] = static_cast<uint64_t>(remote[i].addr);
-        lengths_[out] = local[i].len;
-        memhs_[out] = lmd->getMem().getMemh();
-        rkeys_[out] = rmd->getRkey(worker_id).get();
+        localAddrs_[i] = reinterpret_cast<void *>(local[i].addr);
+        remoteAddrs_[i] = remote[i].addr;
+        lengths_[i] = local[i].len;
+        memhs_[i] = lmd->getMem().getMemh();
+        rkeys_[i] = rmd->getRkey(worker_id).get();
+        if (remoteMds_) {
+            remoteMds_[i] = rmd;
+        }
     }
 }
 
-sglXfer::sglXfer(size_t capacity) {
-    allocate(capacity);
-}
-
 nixlXferPrepResult
-sglXfer::fill(const nixlXferDescs &descs, size_t worker_id, size_t offset, size_t count) {
+sglXfer::fill(const nixlXferDescs &descs, size_t worker_id) {
     nixlUcxPublicMetadata *remote_md = nullptr;
-    const auto result = descs.forEach(
-        sglDescImpl{remote_md, worker_id, localAddrs_, remoteAddrs_, lengths_, memhs_, rkeys_},
-        offset,
-        count);
+    sglDescImpl impl{remote_md, worker_id, localAddrs_, remoteAddrs_, lengths_, memhs_, rkeys_};
+    // Only requests large enough to split need metadata for the dedicated workers.
+    auto save_md = [impl, mds = remoteMds_](size_t entry, const auto &...args) mutable {
+        impl(entry, args...);
+        mds[entry] = impl.remoteMd;
+    };
+    const auto result = remoteMds_ ? descs.forEach(save_md) : descs.forEach(impl);
     if (result.status != NIXL_SUCCESS) {
         return result;
     }
@@ -119,28 +119,47 @@ sglXfer::fill(const nixlXferDescs &descs, size_t worker_id, size_t offset, size_
     return result;
 }
 
-void
-sglXfer::allocate(size_t capacity) {
+sglXfer::sglXfer(size_t capacity, bool save_remote_md) {
     static_assert(sizeof(void *) == sizeof(uint64_t) && sizeof(size_t) == sizeof(uint64_t) &&
+                      sizeof(nixlUcxPublicMetadata *) == sizeof(uint64_t) &&
                       sizeof(ucp_mem_h) == sizeof(uint64_t) &&
                       sizeof(ucp_rkey_h) == sizeof(uint64_t),
                   "sglXfer assumes all field types are 8 bytes wide");
     constexpr size_t field_bytes = sizeof(uint64_t);
     const size_t array_bytes = capacity * field_bytes;
 
-    storage_ = std::make_unique_for_overwrite<std::byte[]>(num_fields * array_bytes);
+    storage_ =
+        std::make_unique_for_overwrite<std::byte[]>((num_fields + save_remote_md) * array_bytes);
     std::byte *const base = storage_.get();
     localAddrs_ = reinterpret_cast<void **>(base + 0 * array_bytes);
     remoteAddrs_ = reinterpret_cast<uint64_t *>(base + 1 * array_bytes);
     lengths_ = reinterpret_cast<size_t *>(base + 2 * array_bytes);
     memhs_ = reinterpret_cast<ucp_mem_h *>(base + 3 * array_bytes);
     rkeys_ = reinterpret_cast<ucp_rkey_h *>(base + 4 * array_bytes);
+    if (save_remote_md) {
+        remoteMds_ = reinterpret_cast<nixlUcxPublicMetadata **>(base + num_fields * array_bytes);
+    }
+}
+
+void
+sglXfer::bindRkeys(size_t worker_id, size_t offset, size_t count) {
+    NIXL_ASSERT(remoteMds_ && offset < size_ && count <= size_ - offset);
+    // A range is always bound as a whole, so its first entry tells if an earlier post did it
+    if (rkeys_[offset] == remoteMds_[offset]->getRkey(worker_id).get()) {
+        return;
+    }
+    for (size_t i = offset; i < offset + count; ++i) {
+        rkeys_[i] = remoteMds_[i]->getRkey(worker_id).get();
+    }
 }
 
 nixl_status_t
-sglXfer::post(nixl_xfer_op_t operation, nixlUcxEp &ep, nixlUcxReq &req) const {
-    return operation == NIXL_WRITE ? ep.writeSgl(localView(), remoteView(), size_, req) :
-                                     ep.readSgl(localView(), remoteView(), size_, req);
+sglXfer::post(nixl_xfer_op_t operation, nixlUcxEp &ep, nixlUcxReq &req, size_t offset, size_t count)
+    const {
+    NIXL_ASSERT(offset < size_ && count <= size_ - offset);
+    return operation == NIXL_WRITE ?
+        ep.writeSgl(localView(offset), remoteView(offset), count, req) :
+        ep.readSgl(localView(offset), remoteView(offset), count, req);
 }
 
 nixl_status_t

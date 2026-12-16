@@ -320,7 +320,10 @@ private:
                 nixlBackendReqH *handle) const;
 
     nixl_status_t
-    sendXferSgl(nixl_xfer_op_t operation, nixlBackendReqH *handle) const;
+    sendXferSgl(nixl_xfer_op_t operation,
+                nixlBackendReqH *handle,
+                size_t offset,
+                size_t count) const;
 #endif
 
     /**

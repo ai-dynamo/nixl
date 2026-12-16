@@ -28,6 +28,7 @@
 #include <exception>
 #include <latch>
 #include <mutex>
+#include <optional>
 #include <ostream>
 #include <utility>
 
@@ -137,6 +138,11 @@ public:
     [[nodiscard]] nixl_status_t
     status() override;
 
+#ifdef HAVE_UCX_SGL_API
+    [[nodiscard]] std::optional<nixl::ucx::sglXfer> &
+    getSgl() noexcept override;
+#endif
+
     friend std::ostream &
     operator<<(std::ostream &os, const nixlUcxChunkBackendReqH &chunk) {
         std::string id = chunk.getWorker() ? std::to_string(chunk.getWorkerId()) : "none";
@@ -161,6 +167,9 @@ struct nixlUcxBackendSharedState {
     std::mutex callbackMutex;
     nixlBackendReqCallback *callback = nullptr;
     bool finalized = true;
+#ifdef HAVE_UCX_SGL_API
+    std::optional<nixl::ucx::sglXfer> sgl;
+#endif
     std::vector<nixlUcxChunkBackendReqH> chunks;
 
     explicit nixlUcxBackendSharedState(size_t num_chunks)
@@ -174,6 +183,13 @@ struct nixlUcxBackendSharedState {
                   << ", pending=" << state.pendingReqs.load() << "}";
     }
 };
+
+#ifdef HAVE_UCX_SGL_API
+std::optional<nixl::ucx::sglXfer> &
+nixlUcxChunkBackendReqH::getSgl() noexcept {
+    return sharedState_->sgl;
+}
+#endif
 
 void
 nixlUcxChunkBackendReqH::complete(const nixl_status_t status) {
@@ -246,11 +262,6 @@ public:
         sharedState_->pendingReqs.store(getNumChunks());
     }
 
-    [[nodiscard]] nixlUcxChunkBackendReqH &
-    getChunk(size_t idx) noexcept {
-        return sharedState_->chunks[idx];
-    }
-
     [[nodiscard]] nixlUcxChunkBackendReqH *
     startChunk(size_t idx, nixlUcxWorker *worker) {
         nixlUcxChunkBackendReqH *chunk = &sharedState_->chunks[idx];
@@ -265,19 +276,9 @@ public:
     }
 
 #ifdef HAVE_UCX_SGL_API
-    [[nodiscard]] nixl_status_t
-    estimateCost(std::chrono::microseconds &duration,
-                 std::chrono::microseconds &err_margin,
-                 nixl_cost_t &method) const override {
-        for (const auto &chunk : sharedState_->chunks) {
-            const nixl_status_t status =
-                chunk.sgl->estimateCost(getWorkerId(), duration, err_margin, method);
-            if (status != NIXL_SUCCESS) {
-                return status;
-            }
-        }
-
-        return NIXL_SUCCESS;
+    [[nodiscard]] std::optional<nixl::ucx::sglXfer> &
+    getSgl() noexcept override {
+        return sharedState_->sgl;
     }
 #endif
 
@@ -500,13 +501,8 @@ nixlUcxThreadPoolEngine::prepXfer(const nixl_xfer_op_t &operation,
     comp_handle->init(conn, *conn->getEp(comp_handle->getWorkerId()));
 #ifdef HAVE_UCX_SGL_API
     if (isSglEnabled()) {
-        for (size_t i = 0; i < num_chunks; ++i) {
-            comp_handle->getChunk(i).sgl.emplace(local,
-                                                 remote,
-                                                 getSharedWorkersSize() + i,
-                                                 i * batch_size / num_chunks,
-                                                 (i + 1) * batch_size / num_chunks);
-        }
+        // TODO: remove the list path with SGL once createXferReq passes raw descriptors too.
+        comp_handle->getSgl().emplace(local, remote, comp_handle->getWorkerId(), true);
     }
 #endif
     NIXL_TRACE << "created " << *comp_handle;
@@ -521,32 +517,30 @@ nixlUcxThreadPoolEngine::prepXfer(nixl_xfer_op_t operation,
                                   const std::string &remote_agent,
                                   nixlBackendReqH *&handle,
                                   const nixl_opt_b_args_t *opt_args) const {
-    // The final number of descriptors is not known yet, so the split is by the upper bound
-    const size_t max_count = descs.maxCount();
-    if (max_count < splitBatchSize_) {
+    if (descs.maxCount() < splitBatchSize_) {
         return nixlUcxEngine::prepXfer(operation, descs, remote_agent, handle, opt_args);
     }
 
-    const size_t num_chunks = getDedicatedWorkers().size();
-    auto comp_handle = std::make_unique<nixlUcxCompositeBackendReqH>(
-        getSharedWorker(getSharedWorkerId(opt_args)).get(), num_chunks);
-    nixlXferPrepResult result{NIXL_SUCCESS};
-    for (size_t i = 0; i < num_chunks; ++i) {
-        const size_t offset = i * max_count / num_chunks;
-        const size_t count = (i + 1) * max_count / num_chunks - offset;
-        auto &sgl = comp_handle->getChunk(i).sgl.emplace(count);
-        const auto part = sgl.fill(descs, getSharedWorkersSize() + i, offset, count);
-        if (part.status != NIXL_SUCCESS) {
-            return part;
-        }
-        result.descCount += part.descCount;
-        result.totalBytes += part.totalBytes;
+    // Merge across the entire request before deciding whether to dispatch workers.
+    auto *worker = getSharedWorker(getSharedWorkerId(opt_args)).get();
+    nixl::ucx::sglXfer sgl(descs.maxCount(), true);
+    const auto result = sgl.fill(descs, worker->getId());
+    if (result.status != NIXL_SUCCESS) {
+        return result;
     }
 
-    const ucx_connection_ptr_t &conn = comp_handle->getChunk(0).sgl->conn();
-    comp_handle->init(conn, *conn->getEp(comp_handle->getWorkerId()));
-    NIXL_TRACE << "created " << *comp_handle;
-    handle = comp_handle.release();
+    std::unique_ptr<nixlUcxBackendReqH> request;
+    if (result.descCount < splitBatchSize_) {
+        request = std::make_unique<nixlUcxBackendReqH>(worker);
+    } else {
+        auto comp_handle =
+            std::make_unique<nixlUcxCompositeBackendReqH>(worker, getDedicatedWorkers().size());
+        comp_handle->init(sgl.conn(), *sgl.conn()->getEp(worker->getId()));
+        NIXL_TRACE << "created " << *comp_handle;
+        request = std::move(comp_handle);
+    }
+    request->getSgl().emplace(std::move(sgl));
+    handle = request.release();
     return result;
 }
 #endif
@@ -568,7 +562,7 @@ nixlUcxThreadPoolEngine::sendXferRange(const nixl_xfer_op_t &operation,
     const auto comp_handle = static_cast<nixlUcxCompositeBackendReqH *>(int_handle);
     comp_handle->startXfer();
 
-    const size_t batch_size = local.descCount();
+    const size_t batch_size = end_idx - start_idx;
     const size_t num_chunks = comp_handle->getNumChunks();
     NIXL_TRACE << "sending " << *comp_handle;
 
@@ -576,9 +570,15 @@ nixlUcxThreadPoolEngine::sendXferRange(const nixl_xfer_op_t &operation,
         const size_t i = worker.getId() - getSharedWorkersSize();
         nixlUcxChunkBackendReqH *chunk_handle = comp_handle->startChunk(i, &worker);
 
-        const size_t chunk_start = i * batch_size / num_chunks;
-        const size_t chunk_end = (i + 1) * batch_size / num_chunks;
+        const size_t chunk_start = start_idx + i * batch_size / num_chunks;
+        const size_t chunk_end = start_idx + (i + 1) * batch_size / num_chunks;
         try {
+#ifdef HAVE_UCX_SGL_API
+            if (isSglEnabled()) {
+                chunk_handle->getSgl()->bindRkeys(
+                    worker.getId(), chunk_start, chunk_end - chunk_start);
+            }
+#endif
             const nixl_status_t ret = nixlUcxEngine::sendXferRange(
                 operation, local, remote, remote_agent, chunk_handle, chunk_start, chunk_end);
             if (ret != NIXL_SUCCESS) {
