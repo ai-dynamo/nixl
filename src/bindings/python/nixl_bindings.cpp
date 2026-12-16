@@ -25,6 +25,7 @@
 #include <iostream>
 #include <optional>
 #include <span>
+#include <vector>
 
 #include "nixl.h"
 #include "nixl_monitor.h"
