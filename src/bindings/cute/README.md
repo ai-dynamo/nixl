@@ -30,7 +30,8 @@ preloads UCX 1.21, which conflicts with this UCX 1.23 build.
 
 Requires UCX device support and UCX development headers
 (`--enable-devel-headers`). Use the same NIXL/UCX sources for the host library and
-bitcode. The example uses CUDA 13.3, CuTe DSL 4.5.1, PyTorch and cuda-python.
+bitcode. The tested build uses LLVM 22 clang and opt, LLVM 21 llvm-as,
+CUDA 13.3, CuTe DSL 4.5.1, PyTorch and cuda-python.
 
 In an activated virtual environment, from the repository root
 (`CUDA_HOME` is the toolkit root; `UCX_PREFIX` is that UCX installation):
@@ -63,7 +64,9 @@ Meson uses `build.py` to prepare bitcode for libNVVM and tracks included headers
 The default LLVM 22 compiler and optimizer directory is `/usr/lib/llvm-22/bin`.
 Set `-Dcute_llvm_path=...` to use another matching installation. CuTe's bitcode
 reader requires LLVM 21-compatible assembly; set `-Dcute_llvm_as=...` if the
-LLVM 21 assembler is outside `/usr/lib/llvm-21/bin/llvm-as`.
+LLVM 21 assembler is outside `/usr/lib/llvm-21/bin/llvm-as`. These defaults
+follow Debian-style paths. Check the assembler version with `llvm-as --version`
+and set both options to the installed paths when they differ.
 For a backend wheel, pass the same setup options to `python -m build --wheel`
 using `-Csetup-args=-D...`; the bitcode is included in its installation manifest.
 
