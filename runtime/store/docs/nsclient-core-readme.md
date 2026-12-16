@@ -8,17 +8,16 @@ The following compilable-style example uses a mixed-authority configuration: a 1
 
 ```rust,no_run
 use nixl_store_allocator::SlotClassLayout;
-use nixl_store_nsclient::{AllocatorConfig, NsClientConfig, ClientSlotLayout, RegionConfig, SegmentConfig, SegmentSlotLayout, SlotIndexRange};
+use nixl_store_nsclient::{AllocatorConfig, NsClientConfig, ClientSlotLayout, RegionConfig, SegmentConfig, SegmentSlotLayout};
 use nixl_store_types::internal::{AllocationAuthority, AllocationConstraints, RegionId, SegmentId, SizeClassId, SlotIndex};
 
 let class = |first, count, capacity, offset, length| SlotClassLayout::try_new(SlotIndex::new(first), count, capacity, offset, capacity, length).unwrap();
-let first_local = SlotIndex::FIRST_LOCAL.get();
 let config = NsClientConfig::try_new(
     RegionConfig::try_new(RegionId::new(1), 1024)?,
     AllocatorConfig::SizeClasses {
         staging_classes: vec![(SizeClassId::new(1), class(0, 8, 128, 0, 1024))],
         client_slot_layout: ClientSlotLayout::try_new(vec![
-            SegmentSlotLayout::new(SegmentId::try_new(10, AllocationAuthority::NsClient).unwrap(), SlotIndexRange::try_new(SlotIndex::FIRST_LOCAL, 8)?, vec![(SizeClassId::new(1), class(first_local, 4, 128, 0, 1024)), (SizeClassId::new(2), class(first_local + 4, 4, 64, 512, 1024))]),
+            SegmentSlotLayout::new(SegmentId::try_new(10, AllocationAuthority::NsClient).unwrap(), vec![(SizeClassId::new(1), class(0, 4, 128, 0, 1024)), (SizeClassId::new(2), class(4, 4, 64, 512, 1024))]),
         ])?,
     },
     vec![
@@ -36,7 +35,15 @@ Global-only size-class configurations pass `ClientSlotLayout::default()`. Mixed 
 
 Admission requires unique segment IDs, a distinct region ID for staging and each segment, and a total memory size that fits in `u64`. For either authority, segment constraints must satisfy Manager admission rules and capacity must fit the region. Global segments and buddy Local segments must hold one slot of the largest power-of-two size (at or above the maximum object size and alignment); size-class Local segments need only the maximum object size rounded up to the alignment. A standalone `SegmentConfig` may carry zero total capacity; a complete configuration rejects it.
 
-`AllocatorConfig` picks the allocator of staging and every Local segment: `SizeClasses`, described next, or `Buddy`, the default of the config file, which splits staging and each Local segment into buddy blocks and numbers Local slots from `SlotIndex::FIRST_LOCAL` in segment ID order. With size classes, local slot ranges start at or above `SlotIndex::FIRST_LOCAL` and are pairwise disjoint. Staging and Local classes must fit their actual regions, have unique class IDs and slot capacities, and have representable allocator bookkeeping: one `usize` free-list entry per slot. Local classes must also fit their assigned index range and segment capacity. Their offsets and strides are aligned relative to the region start; each slot holds the rounded minimum object, and the largest holds the rounded maximum object. Staging indices do not participate in peer identity and are not restricted by `FIRST_LOCAL`. Global layouts are built by the Manager from the advertised capacity and allocation constraints.
+`AllocatorConfig` picks size classes or a buddy allocator for staging and each
+Local segment. The configuration file defaults to buddy blocks. Each
+size-class layout must fit its region, use unique class IDs and capacities,
+and have representable allocator bookkeeping. Local classes must also fit
+their segment capacity. Their offsets and strides are region-relative and
+aligned. Each slot holds the rounded minimum object, and the largest holds
+the rounded maximum object. Slot indices are private to each allocator.
+The Manager builds Global layouts from advertised capacity and allocation
+constraints.
 
 Run focused checks with:
 
@@ -119,7 +126,13 @@ The binary generates a distinct agent name from creation time, process ID, and
 hostname. Endpoint names must differ across nodes because NIXL metadata loading
 and the transfer backend's connection cache use them as identities.
 
-`NsClientRuntime::start` creates staging and each NSClient-authority (Local) segment in its own shared memory and each Manager-authority segment in private memory, registers them through the agent in stable ID order, and owns the resulting regions and segments. Staging failure is fatal, and segment failures follow `SegmentRegistrationFailurePolicy`. The shared `LocalAllocator` allocates staging, while the allocators of the Local segments whose registration succeeded are moved into `LocalSlots`. `local_slots()` returns the shared `LocalSlots`, through which every Local allocation goes. `LocalSlots` owns every Local slot: its segment allocator, its state (FREE, PROPOSED, BOUND, ORPHANED or QUARANTINED) and its generation, which advances when the slot is freed. One mutex per segment guards both the allocator and the slot records, so a state change and its allocation change are atomic. A PUT with Local proposals on takes its slot from `LocalSlots` (see [PUT and upsert](nsclient-transfer-orchestration.md#put-and-upsert)). At stop, NSClient logs each Local segment's PROPOSED, BOUND, ORPHANED and QUARANTINED counts and allocated bytes beside the staging counts. `manager_registration` builds, but does not send, the `RegisterRequest`: each registered global segment becomes a `SegmentInfo` with its region's base address and the agent name, and without a capacity report. Local segments are left out of the request, because the Local capacity report is not defined. Staging is never advertised. Without a config file, the binary starts from a small built-in configuration with one staging allocation and one global segment and no Local segment; the file's `[staging]`, `[[global_segment]]` and `[[local_segment]]` tables replace it.
+`NsClientRuntime::start` creates staging and each NSClient-authority (Local) segment in its own shared memory and each Manager-authority segment in private memory, registers them through the agent in stable ID order, and owns the resulting regions and segments. Staging failure is fatal, and segment failures follow `SegmentRegistrationFailurePolicy`. The shared `LocalAllocator` allocates staging, while the allocators of the Local segments whose registration succeeded are moved into `LocalSlots`. `local_slots()` returns the shared `LocalSlots`, through which every Local allocation goes. `LocalSlots` owns each Local segment's allocator, serial counter, and records
+for PROPOSED, BOUND, ORPHANED, and QUARANTINED reservations. A segment mutex
+guards allocation, serial issuance, and record updates. Local proposals carry
+the serial and reserved capacity. Local readers pin BOUND allocations with
+move-only `LocalPin` handles. The owner removes the record and reclaims the
+range once the Manager has authorized release and the local reader count
+reaches zero. At stop, NSClient logs each Local segment's PROPOSED, BOUND, ORPHANED and QUARANTINED counts and allocated bytes beside the staging counts. `manager_registration` builds, but does not send, the `RegisterRequest`: each registered global segment becomes a `SegmentInfo` with its region's base address and the agent name, and without a capacity report. Local segments are left out of the request, because the Local capacity report is not defined. Staging is never advertised. Without a config file, the binary starts from a small built-in configuration with one staging allocation and one global segment and no Local segment; the file's `[staging]`, `[[global_segment]]` and `[[local_segment]]` tables replace it.
 
 ## Manager RPC
 
