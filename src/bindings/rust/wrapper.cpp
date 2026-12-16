@@ -2094,6 +2094,8 @@ nixl_capi_status_from_nixl_status(nixl_status_t status) {
         return NIXL_CAPI_ERROR_INVALID_PARAM;
     case NIXL_ERR_NOT_FOUND:
         return NIXL_CAPI_ERROR_NOT_FOUND;
+    case NIXL_ERR_REMOTE_DISCONNECT:
+        return NIXL_CAPI_ERROR_REMOTE_DISCONNECT;
     case NIXL_ERR_NOT_POSTED:
     case NIXL_ERR_BACKEND:
     case NIXL_ERR_MISMATCH:
@@ -2101,7 +2103,6 @@ nixl_capi_status_from_nixl_status(nixl_status_t status) {
     case NIXL_ERR_REPOST_ACTIVE:
     case NIXL_ERR_UNKNOWN:
     case NIXL_ERR_NOT_SUPPORTED:
-    case NIXL_ERR_REMOTE_DISCONNECT:
     case NIXL_ERR_CANCELED:
         return NIXL_CAPI_ERROR_BACKEND;
     }
