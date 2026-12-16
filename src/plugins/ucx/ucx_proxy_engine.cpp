@@ -264,13 +264,16 @@ proxyInitParams(const nixlBackendInitParams &init_params,
             "num_workers=", *num_workers, " exceeds the device proxy's ", ring_workers, " rings");
     }
 
-    // Under peer, UCX disables every AMO protocol and cancels the proxy's atomics.
+    // Under peer or failover, UCX disables every AMO protocol and cancels the proxy's atomics.
+    // An omitted parameter means none, which is stored below. ucx_err_mode applies
+    // NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE, which takes precedence over the parameter.
     const auto err_mode = nixl::getBackendParamOptional<std::string>(
         init_params.customParams, std::string(nixl_ucx_err_handling_param_name));
-    if (err_mode.has_value() && ucx_err_mode_from_string(*err_mode) != UCP_ERR_HANDLING_MODE_NONE) {
-        nixl::throwRuntimeError(nixl_ucx_err_handling_param_name,
-                                "=",
-                                *err_mode,
+    const auto requested =
+        err_mode ? ucx_err_mode_from_string(*err_mode) : UCP_ERR_HANDLING_MODE_NONE;
+    if (const auto effective = ucx_err_mode(requested); effective != UCP_ERR_HANDLING_MODE_NONE) {
+        nixl::throwRuntimeError("error handling mode ",
+                                ucx_err_mode_to_string(effective),
                                 " is not supported with device_proxy=true; use none");
     }
 

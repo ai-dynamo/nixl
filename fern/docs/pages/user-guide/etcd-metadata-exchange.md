@@ -233,8 +233,8 @@ The watcher component provides automatic metadata invalidation across agents. Wh
 
 **How it works:**
 
-1. After a successful `fetchRemoteMD`, the etcd client calls `setupAgentWatcher(remote_agent)` to create a persistent watcher on the remote agent's prefix key
-2. The watcher callback monitors for `DELETE` events. When a delete is detected, the remote agent's name is added to an invalidation queue
+1. After a successful `fetchRemoteMD`, the etcd client calls `setupAgentWatcher(remote_agent, revision)` to create a persistent watcher on the remote agent's prefix key. The watcher starts at the revision right after the one the metadata was read at, so etcd replays a `DELETE` that happened between the read and the watcher's registration
+2. The watcher callback monitors for `DELETE` events, including several batched in one replayed response. When a delete is detected, the remote agent's name is added to an invalidation queue
 3. The agent's communication worker thread periodically processes the invalidation queue, calling `invalidateRemoteMD()` for each agent in the queue
 4. This removes the cached metadata and disconnects from that remote agent's backends
 
@@ -247,7 +247,8 @@ The watcher mechanism means you don't need to poll for metadata changes. When a 
 **Watcher lifecycle:**
 
 - A watcher is created per remote agent when its metadata is first fetched
-- Only one watcher exists per remote agent (duplicate calls to `setupAgentWatcher` are no-ops)
+- Only one watcher exists per remote agent. Duplicate calls to `setupAgentWatcher` are no-ops: the existing watcher started at an earlier revision and already covers the new fetch, so the new revision is only used when no watcher exists (the first fetch, or a fetch after an invalidation removed the watcher)
+- If the watch fails or etcd cancels it (for example, because its start revision was compacted), the error is logged and the agent is not invalidated. The failed watcher stays registered, so later fetches do not replace it
 - When an invalidation event fires, the watcher for that agent is removed along with the cached metadata
 - If the same remote agent's metadata is fetched again later, a new watcher is created
 

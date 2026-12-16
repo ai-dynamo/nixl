@@ -18,6 +18,8 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
+#include <poll.h>
+
 #include <algorithm>
 #include <chrono>
 #include <limits>
@@ -29,6 +31,7 @@
 #include "common.h"
 #include "mocks/gmock_engine.h"
 #include "nixl.h"
+#include "nixl_monitor.h"
 
 namespace gtest {
 namespace agent {
@@ -190,6 +193,9 @@ namespace agent {
             EXPECT_CALL(h->mock(), releaseReqH).Times(0);
         }
 
+        ON_CALL(local_helper.mock(), capabilities())
+            .WillByDefault(testing::Return(nixl_backend_capability_t::NOTIF |
+                                           nixl_backend_capability_t::COMPLETION));
         nixlBackendH *local_bknd = nullptr;
         nixlBackendH *remote_bknd = nullptr;
         ASSERT_EQ(local_helper.createMockBackend(local_bknd), NIXL_SUCCESS);
@@ -251,7 +257,18 @@ namespace agent {
             ASSERT_EQ(local_agent->prepXferDlist(target_name, zero_xfer, rd), NIXL_SUCCESS);
             const std::vector<int> idx{0};
             ASSERT_EQ(local_agent->makeXferReq(NIXL_WRITE, *ld, idx, *rd, idx, req), NIXL_SUCCESS);
-            EXPECT_EQ(local_agent->postXferReq(req), NIXL_SUCCESS);
+            // A no-op has no backend callback, so the agent must signal the monitor itself.
+            nixlCompletionMonitor monitor(*local_agent);
+            nixl_opt_args_t post_args;
+            post_args.monitor = &monitor;
+            ASSERT_EQ(local_agent->postXferReq(req, &post_args), NIXL_SUCCESS);
+            pollfd event{monitor.fd(), POLLIN, 0};
+            EXPECT_EQ(poll(&event, 1, 0), 1);
+            std::vector<nixlXferCompletion> completions;
+            ASSERT_EQ(monitor.waitAny(completions, std::chrono::milliseconds(0)), NIXL_SUCCESS);
+            ASSERT_EQ(completions.size(), 1u);
+            EXPECT_EQ(completions[0].req, req);
+            EXPECT_EQ(completions[0].status, NIXL_SUCCESS);
             EXPECT_EQ(local_agent->getXferStatus(req), NIXL_SUCCESS);
             EXPECT_EQ(local_agent->releaseXferReq(req), NIXL_SUCCESS);
             EXPECT_EQ(local_agent->releasedDlistH(ld), NIXL_SUCCESS);
@@ -383,9 +400,8 @@ namespace agent {
 
         // Verify both createXferReq and makeXferReq when the default (no-notification) selection
         // picks the notification-incapable mock backend first, ensuring the fallback branch is
-        // genuinely exercised. Because backend_set_t (std::set) and nixlDlistH::descs_t
-        // (std::unordered_map) order entries by engine pointer, alternate backend creation order
-        // until both default-mock-first cases are observed (typically 2 attempts).
+        // genuinely exercised. Direct requests use backend creation order, while prepared
+        // requests iterate an unordered map. Exercise both creation orders.
         bool saw_create_fallback = false;
         bool saw_make_fallback = false;
         std::vector<std::unique_ptr<ZeroLenAgentHelper>> kept_helpers;

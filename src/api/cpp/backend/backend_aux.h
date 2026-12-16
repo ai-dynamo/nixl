@@ -20,12 +20,23 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include "common/nixl_log.h"
 #include "nixl_types.h"
 #include "nixl_descriptors.h"
 #include "common/nixl_time.h"
 
 class nixlBackendTraceSink;
+
+// Receive-only interface to the agent's notification callback registry.
+class nixlBackendNotifSink {
+public:
+    virtual ~nixlBackendNotifSink() = default;
+
+    // False means the plugin should queue the unchanged notification for getNotifs().
+    [[nodiscard]] virtual bool
+    dispatch(std::string_view remote_agent, std::string_view message) const noexcept = 0;
+};
 
 namespace nixl::trace {
 struct TraceContext;
@@ -35,12 +46,25 @@ struct TraceContext;
 // level direction or so.
 typedef std::vector<std::pair<std::string, std::string>> notif_list_t;
 
+/**
+ * @brief Callback of a request posted with nixl_opt_b_args_t::callback. The backend calls
+ *        completed() from any thread when the request completes, and never after the
+ *        request is released.
+ */
+class nixlBackendReqCallback {
+public:
+    virtual ~nixlBackendReqCallback() = default;
+
+    virtual void
+    completed(nixl_status_t status) = 0;
+};
 
 struct nixlBackendOptionalArgs {
     // During postXfer, user might ask for a notification if supported
     nixl_blob_t notifMsg;
     bool        hasNotif = false;
     nixl_blob_t customParam;
+    nixlBackendReqCallback *callback = nullptr;
     // The request's trace context in prepXfer and the post's in postXfer: the trace
     // id and flags are the request's, and each post of a sampled request has a span
     // id of its own. Valid for the call only, so copy it at each post to keep it.
@@ -69,6 +93,7 @@ class nixlBackendInitParams {
         nixl_thread_sync_t syncMode;
         bool enableTelemetry_ = false;
         nixlBackendTraceSink *traceSink = nullptr;
+        const nixlBackendNotifSink *notifSink = nullptr;
 };
 
 // Pure virtual class to have a common pointer type

@@ -475,7 +475,7 @@ protected:
                                        &extra_params);
                 ASSERT_EQ(status, NIXL_SUCCESS);
                 EXPECT_NE(xfer_req, nullptr);
-                const auto trace_request_id = xfer_req->traceRequestId();
+                const auto trace_request_id = *xfer_req->traceable().requestIdentity().requestId;
                 if (expect_trace_context) {
                     EXPECT_NE(trace_request_id, 0u);
                 }
@@ -485,12 +485,13 @@ protected:
                 for (size_t i = 0; i < repeat; i++) {
                     status = from.postXferReq(xfer_req);
                     ASSERT_TRUE((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG));
-                    EXPECT_EQ(xfer_req->traceRequestId(), trace_request_id);
+                    EXPECT_EQ(*xfer_req->traceable().postIdentity().requestId, trace_request_id);
 
                     for (int i = 0; i < retry_count; i++) {
                         status = from.getXferStatus(xfer_req);
                         EXPECT_TRUE((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG));
-                        EXPECT_EQ(xfer_req->traceRequestId(), trace_request_id);
+                        EXPECT_EQ(*xfer_req->traceable().postIdentity().requestId,
+                                  trace_request_id);
                         if (status == NIXL_SUCCESS) {
                             break;
                         }
@@ -551,12 +552,12 @@ protected:
         return absl::StrFormat("agent_%d", idx);
     }
 
+    static constexpr uint64_t DEV_ID = 0;
     bool m_gpu_device = false;
     gtest::ScopedEnv env;
     std::vector<nixlBackendH *> backend_handles;
 
 private:
-    static constexpr uint64_t DEV_ID = 0;
     static const std::string NOTIF_MSG;
     // TODO: with error handling enabled by default we get poor performance with UCX1.18.
     // Before we upgrade to UCX1.19, we need to temporarily increase the retry count,
@@ -652,6 +653,48 @@ TEST_P(TestTransfer, RandomSizes)
         deregisterMem(getAgent(0), src_buffers, mem_type);
         deregisterMem(getAgent(1), dst_buffers, mem_type);
     }
+}
+
+// A zero-length DRAM_SEG is kept by addDesc() and UCX packs a key for it. Importing
+// that metadata must still leave the nonempty buffer usable.
+TEST_P(TestTransfer, ZeroLengthDramSegKeepsNonemptyTransfer) {
+    if (getBackendName() != "UCX") {
+        GTEST_SKIP() << "Zero-length DRAM_SEG export is a UCX metadata case";
+    }
+
+    constexpr size_t size = 64;
+    std::vector<MemBuffer> src_buffers, dst_buffers;
+    createRegisteredMem(getAgent(0), size, 1, DRAM_SEG, src_buffers);
+    createRegisteredMem(getAgent(1), size, 1, DRAM_SEG, dst_buffers);
+
+    alignas(64) char zero_anchor = 0;
+    nixl_reg_dlist_t zero_length(DRAM_SEG);
+    {
+        // Registration and metadata exchange also copy the descriptor via addDesc().
+        const LogIgnoreGuard lig("addDesc: zero-length descriptor detected");
+        zero_length.addDesc(nixlBlobDesc(reinterpret_cast<uintptr_t>(&zero_anchor), 0, DEV_ID, ""));
+        ASSERT_EQ(getAgent(1).registerMem(zero_length), NIXL_SUCCESS);
+        exchangeMD(0, 1);
+    }
+
+    doTransfer(getAgent(0),
+               getAgentName(0),
+               getAgent(1),
+               getAgentName(1),
+               NIXL_WRITE,
+               size,
+               1,
+               1,
+               1,
+               DRAM_SEG,
+               src_buffers,
+               DRAM_SEG,
+               dst_buffers);
+
+    invalidateMD(0, 1);
+    deregisterMem(getAgent(0), src_buffers, DRAM_SEG);
+    deregisterMem(getAgent(1), dst_buffers, DRAM_SEG);
+    ASSERT_EQ(getAgent(1).deregisterMem(zero_length), NIXL_SUCCESS);
 }
 
 // Checks the bytes of every post of a transfer with more descriptors than a
@@ -1010,6 +1053,7 @@ NIXL_INSTANTIATE_TEST(ucx_telemetry_threadpool_no_pt,
                       4,
                       "");
 
+#if defined(NIXL_TRACE_ENABLED)
 // End-to-end test with real agents and the NVTX trace backend active. It passes
 // standalone (NVTX ranges are no-op stubs with no profiler attached) and is also
 // the binary profiled under nsys to capture the NVTX timeline as an artifact.
@@ -1032,6 +1076,7 @@ protected:
         }
         const std::string nvtx_plugin_dir = std::string(BUILD_DIR) + "/src/plugins/tracing/nvtx";
         if (std::filesystem::exists(nvtx_plugin_dir)) {
+            const LogIgnoreGuard registered("Plugin directory already registered");
             nixlPluginManager::getInstance().addPluginDirectory(nvtx_plugin_dir);
             added = true;
             nvtxPluginAvailable_ = true;
@@ -1050,6 +1095,9 @@ protected:
         // reads NIXL_TRACE_BACKENDS). Keep telemetry off.
         env.addVar("NIXL_TELEMETRY_ENABLE", "n");
         env.addVar("NIXL_TRACE_BACKENDS", "nvtx");
+        if (std::getenv("NVTX_INJECTION64_PATH") == nullptr) {
+            env.addVar("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1");
+        }
         for (size_t i = 0; i < 2; i++) {
             addAgent(i);
         }
@@ -1198,6 +1246,7 @@ protected:
         // no-op ranges when injection is absent.
         if (std::getenv("NVTX_INJECTION64_PATH") == nullptr) {
             env.addVar("NVTX_INJECTION64_PATH", "/nonexistent/libInjectionNvtx64.so");
+            env.addVar("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1");
         }
         for (size_t i = 0; i < 2; i++) {
             addAgent(i);
@@ -1240,9 +1289,10 @@ TEST_P(TestTransferTracingSampled, NotifyingWritePostedTwice) {
                                         xfer_req,
                                         &extra_params),
               NIXL_SUCCESS);
-    ASSERT_TRUE(xfer_req->traceContext().sampled());
-    ASSERT_NE(xfer_req->traceRequestId(), 0u);
-    RecordProperty("xfer_request_id", std::to_string(xfer_req->traceRequestId()));
+    ASSERT_TRUE(xfer_req->traceable().requestIdentity().context.sampled());
+    ASSERT_NE(*xfer_req->traceable().requestIdentity().requestId, 0u);
+    RecordProperty("xfer_request_id",
+                   std::to_string(*xfer_req->traceable().requestIdentity().requestId));
 
     for (size_t post = 0; post < posts; ++post) {
         nixl_status_t status = getAgent(0).postXferReq(xfer_req);
@@ -1263,6 +1313,7 @@ TEST_P(TestTransferTracingSampled, NotifyingWritePostedTwice) {
 }
 
 NIXL_INSTANTIATE_TEST(ucx_tracing_sampled, TestTransferTracingSampled, "UCX", true, 2, 0, "");
+#endif
 
 TEST(InvalidatedTransferMock, KeepsMetadataUntilRelease) {
     using testing::_;
