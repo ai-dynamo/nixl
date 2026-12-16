@@ -14,10 +14,11 @@
 # limitations under the License.
 
 
-# Two-stage build: wheel_base uses the public PyPA manylinux_2_28 image; the
+# wheel_base uses the public PyPA manylinux_2_28 image; the
 # CUDA toolkit + cuObject client pkg-config files are copied in from a public
 # NGC CUDA *devel* image (el8/ubi8, which matches the AlmaLinux-8 manylinux
-# base). All four ARGs must be declared before the FROM lines that use them.
+# base). The DAOS SDK is built separately on the same manylinux baseline.
+# Image ARGs must be declared before the FROM lines that use them.
 ARG ARCH="x86_64"
 # Pinned PyPA manylinux release — fully-qualified image name prefix + tag.
 ARG MANYLINUX_IMAGE="quay.io/pypa/manylinux_2_28"
@@ -30,6 +31,55 @@ ARG BASE_IMAGE_TAG="13.5.1-devel-ubi8"
 # When overridden to an Artifactory URL, the wheel stage pulls the pre-built deps
 # image instead of building wheel_base locally (CI caching). Default builds wheel_base here.
 ARG wheel_base=wheel_base
+
+# DAOS's client build also produces its Go tools. Keep their compiler in the
+# SDK stage; neither Go nor the DAOS tools are copied into wheel_base.
+FROM golang:1.23.12 AS daos_go
+
+# Build the DAOS client SDK against the same glibc baseline as the wheel.
+# This target can also be built on its own with --target daos_sdk.
+FROM ${MANYLINUX_IMAGE}_${ARCH}:${MANYLINUX_IMAGE_TAG} AS daos_sdk
+ARG NPROC
+# DAOS v2.8.1, pinned to its release commit.
+ARG DAOS_REF="933c60759f23caed9bbabe7ec7bba1c43b4de1c1"
+COPY --from=daos_go /usr/local/go /usr/local/go
+ENV PATH=/opt/python/cp311-cp311/bin:/opt/rh/gcc-toolset-12/root/usr/bin:/usr/local/go/bin:${PATH} \
+    CMAKE_POLICY_VERSION_MINIMUM=3.5
+RUN dnf install -y epel-release && \
+    dnf config-manager --set-enabled powertools && \
+    dnf install -y autoconf automake boost-devel capstone-devel cmake flex \
+        gcc-toolset-12 gcc-toolset-12-gcc-c++ git glibc-langpack-en hwloc-devel json-c-devel libaio-devel \
+        libevent-devel libibverbs-devel libtool libtool-ltdl-devel libunwind-devel \
+        libuuid-devel libyaml-devel lz4-devel nasm numactl-devel openssl-devel \
+        patch patchelf protobuf-c-devel which && \
+    python -m pip install --no-cache-dir scons==4.9.0 distro==1.9.0 \
+        pyelftools==0.32 meson==1.7.2 ninja==1.11.1.4
+RUN git init /tmp/daos && \
+    git -C /tmp/daos remote add origin https://github.com/daos-stack/daos.git && \
+    git -C /tmp/daos fetch --depth 1 origin "${DAOS_REF}" && \
+    git -C /tmp/daos checkout --detach FETCH_HEAD
+WORKDIR /tmp/daos
+# The SDK is used only for linking. DAOS's default dependency recipe forces
+# Omni-Path providers that are unavailable on aarch64; keep TCP/verbs instead.
+RUN sed -i "s/'--enable-psm2'/'--disable-psm2'/; s/'--enable-opx'/'--disable-opx'/" \
+        site_scons/components/__init__.py
+# DAOS's dependencies use CMake's FindBoost module, removed in CMake 4.
+# Select EL8's CMake 3 while retaining the pinned compiler and Python tools.
+ENV PATH=/opt/python/cp311-cp311/bin:/opt/rh/gcc-toolset-12/root/usr/bin:/usr/local/go/bin:/usr/bin:${PATH}
+RUN scons -j"${NPROC:-$(nproc)}" --build-deps=only SCONS_ENV=full \
+        BUILD_TYPE=release TARGET_TYPE=release PREFIX=/opt/daos client
+ENV PKG_CONFIG_PATH=/opt/python/cp311-cp311/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}
+RUN scons -j"${NPROC:-$(nproc)}" SCONS_ENV=full \
+        BUILD_TYPE=release TARGET_TYPE=release PREFIX=/opt/daos client install && \
+    test -f /opt/daos/include/daos_fs.h && \
+    test -f /opt/daos/include/daos_obj_class.h && \
+    test -f /opt/daos/lib64/libdfs.so && \
+    test -f /opt/daos/lib64/libdaos.so && \
+    rm -rf /tmp/daos
+ENV CPLUS_INCLUDE_PATH=/opt/daos/include${CPLUS_INCLUDE_PATH:+:${CPLUS_INCLUDE_PATH}} \
+    LIBRARY_PATH=/opt/daos/lib64${LIBRARY_PATH:+:${LIBRARY_PATH}} \
+    LD_LIBRARY_PATH=/opt/daos/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
+WORKDIR /workspace
 
 # CUDA donor stage — copies the toolkit and cuObject client pkg-config files
 # onto the manylinux base. The cuobjclient*.pc files are staged in a separate
@@ -45,6 +95,16 @@ FROM ${MANYLINUX_IMAGE}_${ARCH}:${MANYLINUX_IMAGE_TAG} AS wheel_base
 # Re-declare args needed inside this stage (pre-FROM args are only visible to FROM lines).
 ARG ARCH="x86_64"
 ARG DEFAULT_PYTHON_VERSION="3.14"
+
+# DAOS remains a host-provided runtime dependency. The SDK and its prerequisites
+# are available here only to compile/link the plugin; build-wheel.sh excludes
+# libdfs and libdaos from the repaired wheel.
+COPY --from=daos_sdk /opt/daos/include/ /opt/daos/include/
+COPY --from=daos_sdk /opt/daos/lib64/ /opt/daos/lib64/
+COPY --from=daos_sdk /opt/daos/prereq/ /opt/daos/prereq/
+ENV CPLUS_INCLUDE_PATH=/opt/daos/include${CPLUS_INCLUDE_PATH:+:${CPLUS_INCLUDE_PATH}} \
+    LIBRARY_PATH=/opt/daos/lib64${LIBRARY_PATH:+:${LIBRARY_PATH}} \
+    LD_LIBRARY_PATH=/opt/daos/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
 
 # torch wheel index. Decoupled from the toolkit version: PyTorch does not
 # publish wheels for every CUDA minor.
@@ -126,6 +186,9 @@ RUN yum groupinstall -y 'Development Tools' &&  \
     rdma-core-devel \
     libibumad \
     libibumad-devel \
+    libunwind \
+    libuuid-devel \
+    libyaml \
     numactl-devel \
     librdmacm-devel \
     pciutils-devel \
@@ -615,6 +678,7 @@ RUN echo "/usr/local/nixl/lib/$ARCH-linux-gnu" > /etc/ld.so.conf.d/nixl.conf && 
     OBJ_PLUGIN="$(find /usr/local/nixl -name libplugin_OBJ.so -print -quit)" && \
     test -n "$OBJ_PLUGIN" || { echo "ERROR: libplugin_OBJ.so not found" >&2; exit 1; } && \
     readelf -d "$OBJ_PLUGIN" | grep 'libcuobjclient' && \
+    { test -n "$(find /usr/local/nixl -name libplugin_DAOS.so -print -quit)" || { echo "ERROR: libplugin_DAOS.so not found" >&2; exit 1; }; } && \
     { test -n "$(find /usr/local/nixl -name libplugin_DOCA_MEMOS.so -print -quit)" || { echo "ERROR: libplugin_DOCA_MEMOS.so not found" >&2; exit 1; }; }
 
 # Create the wheel
