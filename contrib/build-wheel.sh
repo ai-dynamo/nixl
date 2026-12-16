@@ -271,6 +271,14 @@ build_wheel() {
         --python "$VENV_PATH/bin/python"
         -Ccompile-args=-j"${NPROC:-$(nproc)}"
     )
+    # Meson accepts case-insensitive booleans in the matching meta-wheel build.
+    local build_cute=${BUILD_CUTE:-false}
+    if [[ ${build_cute,,} != false ]]; then
+        BUILD_ARGS+=(
+            -Csetup-args="-Dbuild_cute=$build_cute" -Csetup-args=-Dcute_llvm_path=/usr/bin
+            -Csetup-args="-Dcudapath_inc=$CUDA_HOME/include"
+        )
+    fi
     if [ "$BUILD_NIXL_EP" = "true" ]; then
         BUILD_ARGS+=(
             -Csetup-args=-Dbuild_nixl_ep=true

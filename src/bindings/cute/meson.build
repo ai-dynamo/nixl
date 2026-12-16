@@ -4,11 +4,16 @@
 if not ucx_gpu_device_api_available
   error('CuTe bindings require UCX GPU device API support')
 endif
-if ucx_path == '' or cuda_inc_path == ''
-  error('CuTe bindings require explicit ucx_path and cudapath_inc')
+if ucx_path != ''
+  cute_ucx_include = meson.project_source_root() / ucx_inc_path
+else
+  cute_ucx_include = ucx_dep.get_variable(pkgconfig: 'includedir', default_value: '')
+endif
+if cute_ucx_include == ''
+  error('Cannot locate UCX headers for CuTe. Set -Ducx_path to the UCX installation prefix.')
 endif
 cute_cuda_path = fs.parent(cuda_inc_path)
-if not fs.is_dir(cute_cuda_path / 'nvvm/libdevice')
+if cuda_inc_path == '' or not fs.is_dir(cute_cuda_path / 'nvvm/libdevice')
   error('CuTe bindings require cudapath_inc=<CUDA toolkit>/include')
 endif
 cute_llvm_path = get_option('cute_llvm_path')
@@ -27,7 +32,7 @@ foreach arch : selected_cuda_archs
     output: 'libnixl_device_' + arch + '.bc',
     depfile: 'device_' + arch + '.d',
     command: [py, files('build.py'),
-              '--ucx', ucx_path, '--cuda', cute_cuda_path,
+              '--ucx-include', cute_ucx_include, '--cuda', cute_cuda_path,
               '--arch', arch, '--llvm', cute_llvm_path,
               '--output', '@OUTPUT@', '--depfile', '@DEPFILE@'],
     depend_files: files('build.py'),

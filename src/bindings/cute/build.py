@@ -39,7 +39,9 @@ def clean_ir(text):
 def main():
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ucx", required=True, type=Path)
+    ucx = parser.add_mutually_exclusive_group(required=True)
+    ucx.add_argument("--ucx-include", type=Path, help="UCX header directory")
+    ucx.add_argument("--ucx", type=Path, help="UCX installation prefix")
     parser.add_argument("--arch", required=True, help="e.g. sm_90 or sm_100")
     parser.add_argument("--cuda", type=Path, default=Path("/usr/local/cuda"))
     parser.add_argument("--llvm", type=Path, default=Path("/usr/lib/llvm-22/bin"))
@@ -50,14 +52,17 @@ def main():
     root = here.parents[2]
     output = args.output or here / f"libnixl_device_{args.arch}.bc"
     dependencies = ["-MD", "-MF", args.depfile, "-MQ", output] if args.depfile else []
-    if not (args.ucx / "include/ucp/api/device/ucp_device_impl.h").is_file():
-        parser.error("UCX device development headers are required")
+    ucx_include = (
+        args.ucx_include if args.ucx_include is not None else args.ucx / "include"
+    )
+    if not (ucx_include / "ucp/api/device/ucp_device_impl.h").is_file():
+        parser.error(f"UCX device development headers are required in {ucx_include}")
     includes = [
         here / "compat",
         root / "src/api/device",
         root / "src/api/cpp",
         root / "src/utils",
-        args.ucx / "include",
+        ucx_include,
         args.cuda / "include/cccl",
     ]
     doca = subprocess.run(
