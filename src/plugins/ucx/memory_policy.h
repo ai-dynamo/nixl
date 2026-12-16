@@ -7,12 +7,9 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <limits>
 
 namespace nixl::ucx {
-
-using DeviceValidator = std::function<nixl_status_t(const nixlBlobDesc &)>;
 
 // Stock UCX accepts a zero-length DRAM_SEG. These checks apply only when an engine
 // requires a specific device memory type.
@@ -22,16 +19,11 @@ validMemoryRange(uintptr_t address, size_t length) noexcept {
 }
 
 [[nodiscard]] inline nixl_status_t
-validateMemoryDescriptor(const nixlBlobDesc &desc,
-                         nixl_mem_t type,
-                         const DeviceValidator &validate_device = {}) {
+validateMemoryDescriptor(const nixlBlobDesc &desc, nixl_mem_t type) noexcept {
     if (type != DRAM_SEG && type != VRAM_SEG) {
         return NIXL_ERR_NOT_SUPPORTED;
     }
-    if (!validMemoryRange(desc.addr, desc.len)) {
-        return NIXL_ERR_INVALID_PARAM;
-    }
-    return type == VRAM_SEG && validate_device ? validate_device(desc) : NIXL_SUCCESS;
+    return validMemoryRange(desc.addr, desc.len) ? NIXL_SUCCESS : NIXL_ERR_INVALID_PARAM;
 }
 
 [[nodiscard]] inline bool

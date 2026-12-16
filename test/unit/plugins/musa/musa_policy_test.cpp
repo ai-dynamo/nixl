@@ -39,11 +39,10 @@ main() {
     NIXL_TEST_CHECK(!findMusaMemoryType(too_many, 0));
 
     auto runtime = std::make_shared<FakeRuntime>();
-    auto validator = nixl::musa::makeDeviceValidator(runtime);
+    using nixl::musa::DeviceValidator;
+    const DeviceValidator validator(runtime);
     nixlBlobDesc desc;
-    const auto validate = [&](nixl_mem_t type) {
-        return nixl::ucx::validateMemoryDescriptor(desc, type, validator);
-    };
+    const auto validate = [&](nixl_mem_t type) { return validator.validate(desc, type); };
     desc.addr = 4096;
     desc.len = 64;
     desc.devId = 1;
@@ -74,14 +73,12 @@ main() {
     desc.addr = 0;
     NIXL_TEST_CHECK(validate(DRAM_SEG) == NIXL_ERR_INVALID_PARAM);
     runtime->count = 0;
-    checkThrows([&] { (void)nixl::musa::makeDeviceValidator(runtime); });
-    checkThrows([] { (void)nixl::musa::makeDeviceValidator(nullptr); });
+    checkThrows([&] { (void)DeviceValidator(runtime); });
+    checkThrows([] { (void)DeviceValidator(nullptr); });
     std::weak_ptr<const nixl::musa::Runtime> lifetime = runtime;
     runtime.reset();
     NIXL_TEST_CHECK(!lifetime.expired());
     desc.addr = 4096;
     NIXL_TEST_CHECK(validate(VRAM_SEG) == NIXL_SUCCESS);
-    validator = {};
-    NIXL_TEST_CHECK(lifetime.expired());
     std::cout << "MUSA policy checks passed\n";
 }

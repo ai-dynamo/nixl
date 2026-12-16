@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 MTHREADS CORPORATION. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-#include "musa_policy.h"
-#include "../ucx/ucx_backend.h"
+#include "musa_engine.h"
 #include "backend/backend_plugin.h"
 #include "common/nixl_log.h"
 
@@ -20,9 +19,9 @@ createEngine(const nixlBackendInitParams *params) {
             NIXL_ERROR << "UCX provider has no MUSA memory type";
             return nullptr;
         }
-        return nixlUcxEngine::create(*params,
-                                     static_cast<ucs_memory_type_t>(*type),
-                                     nixl::musa::makeDeviceValidator(nixl::musa::makeRuntime()))
+        return nixl::musa::createEngine(*params,
+                                        static_cast<ucs_memory_type_t>(*type),
+                                        nixl::musa::DeviceValidator(nixl::musa::makeRuntime()))
             .release();
     }
     catch (const std::exception &error) {

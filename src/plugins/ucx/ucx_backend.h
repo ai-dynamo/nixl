@@ -115,8 +115,7 @@ public:
     // strict descriptor checks. The caller passes the ucs_memory_type_t directly.
     static std::unique_ptr<nixlUcxEngine>
     create(const nixlBackendInitParams &init_params,
-           std::optional<ucs_memory_type_t> required_device_type = std::nullopt,
-           nixl::ucx::DeviceValidator validate_device = {});
+           std::optional<ucs_memory_type_t> required_device_type = std::nullopt);
 
     ~nixlUcxEngine();
 
@@ -336,7 +335,6 @@ private:
 
     /* UCX data */
     const std::optional<ucs_memory_type_t> requiredDeviceType_;
-    nixl::ucx::DeviceValidator validateDevice_;
     std::unique_ptr<nixlUcxContext> uc;
     std::vector<std::unique_ptr<nixlUcxWorker>> workers_;
     size_t numSharedWorkers_;

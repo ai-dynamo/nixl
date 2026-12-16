@@ -24,7 +24,7 @@ if get_option('ucx_path') != ''
     musa_runtime_rpath += ':' + (get_option('ucx_path') / 'lib')
 endif
 musa_backend_lib = shared_library('MUSA_UCX',
-    ['musa_plugin.cpp', 'musa_policy.cpp', 'musa_runtime.cpp'],
+    ['musa_plugin.cpp', 'musa_engine.cpp', 'musa_policy.cpp', 'musa_runtime.cpp'],
     dependencies: [ucx_impl_interface, musa_dep],
     include_directories: [nixl_inc_dirs, utils_inc_dirs],
     name_prefix: 'libplugin_',

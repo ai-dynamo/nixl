@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 MTHREADS CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 musa_test_includes = include_directories('../../../../src/api/cpp', '../../../../src/plugins')
+musa_fake_sources = files('fake_sdk/runtime.cpp',
+                          '../../../../src/plugins/musa/musa_runtime.cpp',
+                          '../../../../src/plugins/musa/musa_policy.cpp')
 musa_cpu_cases = {
     'memory_policy': files('memory_policy_test.cpp'),
     'musa_policy': files('musa_policy_test.cpp', '../../../../src/plugins/musa/musa_policy.cpp'),
-    'musa_runtime_fake': files('musa_runtime_test.cpp', 'fake_sdk/runtime.cpp',
-                              '../../../../src/plugins/musa/musa_runtime.cpp',
-                              '../../../../src/plugins/musa/musa_policy.cpp'),
+    'musa_runtime_fake': files('musa_runtime_test.cpp') + musa_fake_sources,
 }
 foreach name, sources : musa_cpu_cases
     extra_includes = name == 'musa_runtime_fake' ? [include_directories('fake_sdk')] : []
@@ -27,8 +28,10 @@ endif
 if ucx_dep.found() and (enabled_plugins.get('UCX') or
                        (enabled_plugins.get('MUSA_UCX') and musa_dep.found()))
     musa_factory_test = executable('test_ucx_policy_factory', 'ucx_policy_factory_test.cpp',
+        '../../../../src/plugins/musa/musa_engine.cpp', musa_fake_sources,
         dependencies: [ucx_impl_interface],
-        include_directories: [musa_test_includes, nixl_inc_dirs, utils_inc_dirs])
+        include_directories: [include_directories('fake_sdk'), musa_test_includes,
+                              nixl_inc_dirs, utils_inc_dirs])
     test('ucx_policy_factory', musa_factory_test, suite: 'musa-ucx', timeout: 60)
     test('ucx_policy_with_sgl_requested', musa_factory_test,
         args: ['--strict-only'], env: ['NIXL_UCX_SGL_ENABLE=1'], suite: 'musa-ucx', timeout: 60)

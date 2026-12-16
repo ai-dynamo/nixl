@@ -13,8 +13,17 @@ namespace nixl::musa {
 [[nodiscard]] std::optional<unsigned>
 findMusaMemoryType(std::span<const char *const> names, unsigned host_type) noexcept;
 
-[[nodiscard]] nixl::ucx::DeviceValidator
-makeDeviceValidator(std::shared_ptr<const Runtime> runtime);
+class DeviceValidator {
+public:
+    explicit DeviceValidator(std::shared_ptr<const Runtime> runtime);
+
+    [[nodiscard]] nixl_status_t
+    validate(const nixlBlobDesc &desc, nixl_mem_t type) const;
+
+private:
+    std::shared_ptr<const Runtime> runtime_;
+    uint64_t deviceCount_;
+};
 } // namespace nixl::musa
 
 #endif

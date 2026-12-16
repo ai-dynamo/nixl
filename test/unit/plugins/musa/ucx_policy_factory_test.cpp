@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 MTHREADS CORPORATION. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 #include "test_support.h"
-#include "ucx/ucx_backend.h"
+#include "musa/musa_engine.h"
+#include "musa_runtime_api.h"
 #include "ucx/ucx_thread_pool_engine.h"
 
 #include <array>
@@ -10,7 +11,10 @@
 
 int
 main(int argc, char **) {
-    const auto reject_device = [](const nixlBlobDesc &) { return NIXL_ERR_INVALID_PARAM; };
+    const auto create_musa = [](const nixlBackendInitParams &params, ucs_memory_type_t type) {
+        return nixl::musa::createEngine(
+            params, type, nixl::musa::DeviceValidator(nixl::musa::makeRuntime()));
+    };
     for (int mode = 0; mode < 3; ++mode) {
         nixlBackendInitParams init{};
         nixl_b_params_t params{{"num_threads", mode == 2 ? "2" : "0"}};
@@ -18,11 +22,10 @@ main(int argc, char **) {
         init.pthrDelay = 100;
         init.localAgent = "policy-test-" + std::to_string(mode);
         init.customParams = &params;
-        init.type = "UCX";
-        checkThrows([&] { (void)nixlUcxEngine::create(init, std::nullopt, reject_device); });
+        init.type = "MUSA_UCX";
         bool rejected = false;
         try {
-            auto engine = nixlUcxEngine::create(init, UCS_MEMORY_TYPE_LAST);
+            auto engine = create_musa(init, UCS_MEMORY_TYPE_LAST);
         }
         catch (const std::exception &error) {
             const std::string message = error.what();
@@ -38,12 +41,25 @@ main(int argc, char **) {
         desc.devId = 0;
         nixlBackendMD *metadata = nullptr;
         // HOST is always advertised, so the strict path can run on CPU-only CI.
-        auto strict = nixlUcxEngine::create(init, UCS_MEMORY_TYPE_HOST, reject_device);
+        auto strict = create_musa(init, UCS_MEMORY_TYPE_HOST);
+        NIXL_TEST_CHECK((dynamic_cast<nixlUcxThreadPoolEngine *>(strict.get()) != nullptr) ==
+                        (mode == 2));
+        NIXL_TEST_CHECK((dynamic_cast<nixlUcxThreadEngine *>(strict.get()) != nullptr) ==
+                        (mode != 0));
+        // The fake SDK reports device 1, but the descriptor claims device 0.
         NIXL_TEST_CHECK(strict->registerMem(desc, VRAM_SEG, metadata) == NIXL_ERR_INVALID_PARAM);
         NIXL_TEST_CHECK(metadata == nullptr);
+        fake_status = musaErrorUnknown;
+        NIXL_TEST_CHECK(strict->registerMem(desc, VRAM_SEG, metadata) == NIXL_ERR_BACKEND);
+        NIXL_TEST_CHECK(metadata == nullptr);
+        NIXL_TEST_CHECK(strict->registerMem(desc, DRAM_SEG, metadata) == NIXL_SUCCESS);
+        NIXL_TEST_CHECK(strict->deregisterMem(metadata) == NIXL_SUCCESS);
+        metadata = nullptr;
+        fake_status = musaSuccess;
         if (argc > 1) {
             continue;
         }
+        init.type = "UCX";
         auto engine = nixlUcxEngine::create(init);
         NIXL_TEST_CHECK(!engine->getInitErr());
         NIXL_TEST_CHECK(engine->supportsLocal() && engine->supportsRemote() &&
@@ -77,17 +93,7 @@ main(int argc, char **) {
     nixl_b_params_t proxy_params{{"device_proxy", "true"}};
     proxy_init.customParams = &proxy_params;
     proxy_init.localAgent = "policy-proxy-test";
-    proxy_init.type = "UCX";
-    bool proxy_rejected = false;
-    try {
-        (void)nixlUcxEngine::create(proxy_init, UCS_MEMORY_TYPE_HOST);
-    }
-    catch (const std::exception &error) {
-        NIXL_TEST_CHECK(std::string(error.what())
-                            .find("device memory type is not supported with device_proxy=true") !=
-                        std::string::npos);
-        proxy_rejected = true;
-    }
-    NIXL_TEST_CHECK(proxy_rejected);
+    proxy_init.type = "MUSA_UCX";
+    checkThrows([&] { (void)create_musa(proxy_init, UCS_MEMORY_TYPE_HOST); });
     std::cout << "real UCX factory modes and policy rejection passed\n";
 }

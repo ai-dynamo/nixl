@@ -8,7 +8,7 @@
 int
 main() {
     auto runtime = nixl::musa::makeRuntime();
-    auto validator = nixl::musa::makeDeviceValidator(runtime);
+    const nixl::musa::DeviceValidator validator(runtime);
     NIXL_TEST_CHECK(runtime->deviceCount() == 2);
     auto attributes = runtime->pointerAttributes(4096);
     NIXL_TEST_CHECK(attributes && attributes->device_memory && attributes->device == 1);
@@ -22,7 +22,7 @@ main() {
     invalid.addr = 4096;
     invalid.len = 64;
     invalid.devId = 1;
-    NIXL_TEST_CHECK(validator(invalid) == NIXL_ERR_INVALID_PARAM);
+    NIXL_TEST_CHECK(validator.validate(invalid, VRAM_SEG) == NIXL_ERR_INVALID_PARAM);
     fake_status = musaSuccess;
     fake_device_count = 0;
     NIXL_TEST_CHECK(runtime->deviceCount() == 0);
