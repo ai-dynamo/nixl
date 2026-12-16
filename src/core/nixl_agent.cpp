@@ -1324,9 +1324,7 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
     }
 
     // The backend can report completion during postXfer.
-    if (auto *const prev_monitor = req_hndl->monitor_.exchange(monitor)) {
-        prev_monitor->detach(req_hndl);
-    }
+    req_hndl->setMonitor(monitor);
 
     req_hndl->setStatus(req_hndl->engine->postXfer(req_hndl->backendOp,
                                                    req_hndl->initiatorDescs,
@@ -1336,7 +1334,7 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
                                                    &opt_args));
 
     if (req_hndl->status < 0) {
-        req_hndl->clearMonitor();
+        req_hndl->setMonitor(nullptr);
         if (req_hndl->status == NIXL_ERR_REMOTE_DISCONNECT) {
             NIXL_ERROR_FUNC << "remote agent '" << req_hndl->remoteAgent
                             << "' was disconnected after transfer request creation";
@@ -1347,8 +1345,6 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
                             << "' failed to post the transfer request with status "
                             << req_hndl->status;
         }
-    } else if (monitor != nullptr) {
-        monitor->attach(req_hndl);
     }
 
     if (data->telemetry_) {
@@ -1494,10 +1490,7 @@ nixlAgent::releaseXferReq(nixlXferReqH *req_hndl) const {
         // Prevent a second release in the destructor.
         req_hndl->backendHandle = nullptr;
     }
-    nixlCompletionMonitor::impl *const monitor = req_hndl->monitor_;
-    if (monitor != nullptr) {
-        monitor->detach(req_hndl);
-    }
+    req_hndl->setMonitor(nullptr);
     const nixl_status_t status = NIXL_TRACE_END(span, NIXL_SUCCESS);
     delete req_hndl;
     return status;

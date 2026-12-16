@@ -92,6 +92,16 @@ public:
     }
 
     void
+    setMonitor(nixlCompletionMonitor::impl *monitor) {
+        if (auto *const prev = monitor_.exchange(monitor)) {
+            prev->detach(this);
+        }
+        if (monitor != nullptr) {
+            monitor->attach(this);
+        }
+    }
+
+    void
     clearMonitor() noexcept {
         monitor_ = nullptr;
     }
