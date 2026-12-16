@@ -56,7 +56,7 @@ nixlCompletionMonitor::waitAll(std::vector<nixlXferCompletion> &completions,
 
 nixlCompletionMonitor::impl::~impl() {
     for (nixlXferReqH *req : handles_) {
-        req->monitor_ = nullptr;
+        req->clearMonitor();
     }
 }
 
@@ -93,7 +93,7 @@ nixlCompletionMonitor::impl::wait(std::vector<nixlXferCompletion> &completions,
             if (status == NIXL_IN_PROG) {
                 return false;
             }
-            req->monitor_ = nullptr;
+            req->clearMonitor();
             completions.push_back({req, status});
             return true;
         });

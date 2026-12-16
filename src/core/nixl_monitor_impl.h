@@ -80,4 +80,9 @@ private:
     std::vector<nixlXferReqH *> handles_;
 };
 
+inline nixlCompletionMonitor::impl *
+getMonitorImpl(nixlCompletionMonitor *monitor) noexcept {
+    return monitor ? monitor->impl_.get() : nullptr;
+}
+
 #endif // NIXL_SRC_CORE_NIXL_MONITOR_IMPL_H

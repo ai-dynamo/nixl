@@ -92,11 +92,11 @@ public:
     waitAll(std::vector<nixlXferCompletion> &completions,
             std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
 
-private:
-    friend class nixlAgent;
-    friend class nixlXferReqH;
-
     class impl;
+
+private:
+    friend impl *
+    getMonitorImpl(nixlCompletionMonitor *monitor) noexcept;
 
     const std::unique_ptr<impl> impl_;
 };

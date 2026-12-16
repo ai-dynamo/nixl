@@ -91,8 +91,12 @@ public:
         return *traceable_.requestIdentity().requestId;
     }
 
+    void
+    clearMonitor() noexcept {
+        monitor_ = nullptr;
+    }
+
     friend class nixlAgent;
-    friend class nixlCompletionMonitor::impl;
 
 private:
     void
