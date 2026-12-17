@@ -70,6 +70,11 @@ Each operation is timed independently.
 
 Five steps: start etcd, export the etcd variables, generate a workload, launch the ranks, read the table.
 
+Run the Python commands below from the KVBench directory in the
+[Docker container](#docker) or in the [host Python environment](#python).
+For Docker, start etcd on the host and set the etcd variables in the container
+shell before launching the ranks.
+
 #### Step 1 — Start an etcd server
 
 `sequential-ct-perftest` uses etcd to coordinate the ranks (barrier, allgather, allgather of results). It does **not** use the `--etcd-endpoints` flag from [Shared Benchmark Arguments](#shared-benchmark-arguments) — that flag belongs to the `plan` and `profile` commands, which drive `nixlbench`. The CTP commands read environment variables instead.
@@ -204,14 +209,45 @@ Add `--json-output-path ./results.json` for machine-readable output (rank 0 writ
 ## Building
 
 ### Docker
+
+Build the image from a NIXL checkout on the host:
+
 ```bash
 git clone https://github.com/ai-dynamo/nixl.git
-export NIXL_SRC=/path/to/nixl/
-cd nixl/benchmark/nixlbench/contrib
-./build.sh --nixl $NIXL_SRC
+cd nixl
+./benchmark/nixlbench/contrib/build.sh --tag nixlbench:kvbench
 ```
 
+The image already includes the KVBench Python dependencies and `nixlbench`.
+Its working directory is `/workspace/nixl/benchmark/kvbench`. Check that the
+CLI starts before running a benchmark:
+
+```bash
+docker run --rm nixlbench:kvbench python3 main.py --help
+```
+
+To run the examples for GPU workloads, open a shell in the container on the
+Linux benchmark host. The bind mount keeps generated workloads and results
+available on the host after the container exits:
+
+```bash
+mkdir -p kvbench-output
+docker run --rm -it --gpus all --network host \
+    --mount "type=bind,source=$PWD/kvbench-output,target=/output" \
+    nixlbench:kvbench bash
+```
+
+Run the Python examples in that shell. Use `/output/workload` for
+`--results-dir`, pass `/output/workload/metadata.yaml` to the runner, and set
+`--json-output-path /output/results.json` to save the results. For multi-node
+runs, make the generated workload files available at the same path on every
+rank and use an etcd address reachable from every node.
+
 ### Python
+
+To run KVBench directly on the host, create and activate a Python environment
+from the KVBench directory:
+
 ```bash
 git clone https://github.com/ai-dynamo/nixl.git
 cd nixl/benchmark/kvbench
@@ -220,6 +256,11 @@ source venv/bin/activate
 pip install uv
 uv sync --active
 ```
+
+Run the Python examples from this directory in the activated environment.
+The `profile` command calls the native `nixlbench` executable, so install it
+using the [NIXLBench native instructions](../nixlbench/README.md#native-installation)
+and make it available on `PATH` before running `profile`.
 
 ## Usage
 
