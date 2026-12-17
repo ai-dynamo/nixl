@@ -439,9 +439,13 @@ Use `squeue --name <pattern>` or `squeue -u <user>` to identify which pipeline o
 
 ## Slurm allocation wait
 
-Every Slurm pipeline's allocation step waits up to 4h for resources (`SLURM_IMMEDIATE_TIMEOUT: 14400`, passed to `salloc --immediate`) before failing, so a busy partition queues the build instead of failing the PR. The allocation step has no step timeout of its own, so each job's `timeout_minutes` is sized to cover the full 4h wait plus the job's build and test runtime, and `nixl-ci-nightly`'s fan-out timeout exceeds the longest leaf job's. `SLURM_JOB_TIMEOUT` (`salloc --time`) counts from when the allocation is granted, so the wait does not shorten it.
+Every Slurm pipeline's allocation step waits for resources (`SLURM_IMMEDIATE_TIMEOUT`, passed to `salloc --immediate`) before failing, so a busy partition queues the build instead of failing the PR. The allocation step has no step timeout of its own, so each job's `timeout_minutes` covers the full wait plus the job's build and test runtime. `SLURM_JOB_TIMEOUT` (`salloc --time`) counts from when the allocation is granted, so the wait does not shorten it.
 
-When changing `SLURM_IMMEDIATE_TIMEOUT`, change `timeout_minutes` (and the nightly fan-out timeout) by the same amount.
+The dlcluster jobs (`nixl-ci-dl-gpu`, `nixl-ci-dl-gpu-ep`, `nixl-ci-gpu-vr`, `nixl-ci-gpu-vr-ep` and the aarch64 sanity of `nixl-ci-build-wheel`) wait up to 115h (114h for the EP jobs) with `timeout_minutes: 7080` (118h). Blossom kills a pod after 120h, and ci-demo sets each pod's `activeDeadlineSeconds` to `timeout_minutes` plus 10 minutes, so `timeout_minutes` must stay below 7190. A node maintenance can still kill a pod earlier. The scctl jobs (`nixl-ci-gpu`, `nixl-ci-test-llm-container`) wait up to 4h (`14400`).
+
+`nixl-ci-nightly` does not wait that long: a leg still queued at its 540-min fan-out timeout is aborted, so nightly runs do not pile up across days.
+
+When changing `SLURM_IMMEDIATE_TIMEOUT`, change `timeout_minutes` by the same amount.
 
 ## Slurm container image sync
 
