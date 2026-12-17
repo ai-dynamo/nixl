@@ -125,6 +125,7 @@ private:
     nixl::trace::Traceable traceable_;
     nixl_blob_t notifMsg;
     bool hasNotif = false;
+    bool isNoOp_ = false;
 
     const nixl_xfer_op_t backendOp;
     nixl_status_t status = NIXL_ERR_NOT_POSTED;

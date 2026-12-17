@@ -119,6 +119,8 @@ class nixlAgentData final : public nixlMetadataContext {
                                       nixlBackendEngine *&engine,
                                       nixl_meta_dlist_t &initiator_descs,
                                       nixl_meta_dlist_t &target_descs) const;
+        [[nodiscard]] backend_mask_t
+        zeroLengthBackends(const std::string &agent_name, nixl_mem_t mem_type) const;
         void
         warnAboutEfaHardwareMismatch();
         [[nodiscard]] nixl::trace::Tracer *
