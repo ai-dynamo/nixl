@@ -59,6 +59,12 @@ def _spelling_hint(name: str, known: Iterable[str]) -> str:
     return " Did you mean " + " or ".join(f"'{m}'" for m in matches) + "?"
 
 
+def _trace_headers(trace: Optional[dict[str, str]]) -> tuple[str, str]:
+    if not trace:
+        return "", ""
+    return trace.get("traceparent", ""), trace.get("baggage", "")
+
+
 class _UnknownBackendError(KeyError):
     """KeyError for a backend name that was not created, with a readable message."""
 
@@ -836,8 +842,7 @@ class nixl_agent:
         notif_msg: bytes = b"",
         backends: list[str] = [],
         skip_desc_merge: bool = False,
-        trace_context: Union[str, bytes] = "",
-        trace_baggage: str = "",
+        trace: Optional[dict[str, str]] = None,
         *,
         custom_param: bytes = b"",
     ) -> nixl_xfer_handle:
@@ -855,9 +860,9 @@ class nixl_agent:
                 notif_msg should be bytes, as that is what will be returned to the target, but will work with str too.
             backends: Optional list of backend names to limit which backends NIXL can use.
             skip_desc_merge: Whether to skip descriptor merging optimization.
-            trace_context: Optional trace context of the caller's span, a W3C traceparent str or NIXL's 26-byte trace context record as bytes.
-                The request's span becomes its child, in its trace, and its sampled flag decides whether the request is traced.
-            trace_baggage: Optional W3C baggage of the caller, up to 8192 printable ASCII characters, recorded with the request's trace and carried to the peer.
+            trace: Optional W3C trace headers of the caller's span, as OpenTelemetry's inject() writes them into a dict.
+                "traceparent" makes the request's span its child, in its trace, and its sampled flag decides whether the request is traced;
+                "baggage", up to 8192 printable ASCII characters, is recorded with the request's trace and carried to the peer. Other keys are ignored.
             custom_param: Opaque bytes passed to the selected backend at request creation.
 
         Returns:
@@ -866,6 +871,7 @@ class nixl_agent:
         """
         op = self.nixl_ops[operation]
         handle_list = self._backend_handles(backends)
+        trace_context, trace_baggage = _trace_headers(trace)
 
         handle = self.agent.makeXferReq(
             op,
@@ -891,8 +897,7 @@ class nixl_agent:
         remote_agent: Union[str, bytes],
         notif_msg: bytes = b"",
         backends: list[str] = [],
-        trace_context: Union[str, bytes] = "",
-        trace_baggage: str = "",
+        trace: Optional[dict[str, str]] = None,
         *,
         custom_param: bytes = b"",
     ) -> nixl_xfer_handle:
@@ -910,9 +915,9 @@ class nixl_agent:
             notif_msg: Optional notification message.
                 notif_msg should be bytes, as that is what will be returned to the target, but will work with str too.
             backends: Optional list of backend names to limit which backends NIXL can use.
-            trace_context: Optional trace context of the caller's span, a W3C traceparent str or NIXL's 26-byte trace context record as bytes.
-                The request's span becomes its child, in its trace, and its sampled flag decides whether the request is traced.
-            trace_baggage: Optional W3C baggage of the caller, up to 8192 printable ASCII characters, recorded with the request's trace and carried to the peer.
+            trace: Optional W3C trace headers of the caller's span, as OpenTelemetry's inject() writes them into a dict.
+                "traceparent" makes the request's span its child, in its trace, and its sampled flag decides whether the request is traced;
+                "baggage", up to 8192 printable ASCII characters, is recorded with the request's trace and carried to the peer. Other keys are ignored.
             custom_param: Opaque bytes passed to the selected backend at request creation.
 
         Returns:
@@ -921,6 +926,7 @@ class nixl_agent:
         """
         op = self.nixl_ops[operation]
         handle_list = self._backend_handles(backends)
+        trace_context, trace_baggage = _trace_headers(trace)
 
         handle = self.agent.createXferReq(
             op,
@@ -941,8 +947,7 @@ class nixl_agent:
         handle: nixl_xfer_handle,
         notif_msg: bytes = b"",
         monitor: Optional[nixl_completion_monitor] = None,
-        trace_context: Union[str, bytes] = "",
-        trace_baggage: str = "",
+        trace: Optional[dict[str, str]] = None,
     ) -> str:
         """Initiate a data transfer operation.
         After calling this, the transfer state can be checked asynchronously till completion.
@@ -955,13 +960,14 @@ class nixl_agent:
                 notif_msg should be bytes, as that is what will be returned to the target, but will work with str too.
             monitor: Optional completion monitor to attach the transfer to, also when it is
                 completed as part of the call itself.
-            trace_context: Optional trace context of the caller's span, for this post alone, as a traceparent str or the 26-byte record as bytes.
+            trace: Optional W3C trace headers of the caller's span for this post alone, as OpenTelemetry's inject() writes them into a dict.
+                "traceparent" makes the post's span its child; without "baggage" the post takes the request's. Other keys are ignored.
                 It does not change which notification is sent.
-            trace_baggage: Optional W3C baggage of the caller for this post alone; without it the post takes the request's.
 
         Returns:
             Status of the transfer operation ("DONE", "PROC", or "ERR").
         """
+        trace_context, trace_baggage = _trace_headers(trace)
         native_monitor = monitor._monitor if monitor is not None else None
         try:
             status = self.agent.postXferReq(
@@ -1240,8 +1246,7 @@ class nixl_agent:
         remote_agent_name: Union[str, bytes],
         notif_msg: bytes,
         backend: Optional[str] = None,
-        trace_context: Union[str, bytes] = "",
-        trace_baggage: str = "",
+        trace: Optional[dict[str, str]] = None,
     ):
         """Send a standalone notification to a remote agent, not bound to a transfer.
 
@@ -1250,10 +1255,11 @@ class nixl_agent:
             notif_msg: Message to send, it will be received as bytes.
                 notif_msg should be bytes, as that is what will be returned to the target, but will work with str too.
             backends: Optional a backend name to use to send the notifications.
-            trace_context: Optional trace context of the caller's span, as a traceparent str or the 26-byte record as bytes.
-                The notification's span becomes its child, and the receiver records the notification under it.
-            trace_baggage: Optional W3C baggage of the caller, recorded with the notification's trace and carried to the receiver.
+            trace: Optional W3C trace headers of the caller's span, as OpenTelemetry's inject() writes them into a dict.
+                "traceparent" makes the notification's span its child, and the receiver records the notification under it;
+                "baggage" is recorded with the notification's trace and carried to the receiver. Other keys are ignored.
         """
+        trace_context, trace_baggage = _trace_headers(trace)
         if backend is None:
             self.agent.genNotif(
                 remote_agent_name, notif_msg, [], trace_context, trace_baggage

@@ -54,10 +54,10 @@ public:
     beginContextSpan(Name name, Kind kind, const TraceIdentity &identity) = 0;
 
     virtual void
-    pushContext(const TraceIdentity &identity) = 0;
+    pushContext(const TraceIdentity &identity) noexcept = 0;
 
     virtual void
-    popContext() = 0;
+    popContext() noexcept = 0;
 
     virtual void
     emitEvent(Name name,

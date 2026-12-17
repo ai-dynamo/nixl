@@ -263,6 +263,24 @@ public:
 };
 
 /**
+ * @struct nixlTraceParams
+ * @brief The application's trace for a request, a post or a notification.
+ */
+struct nixlTraceParams {
+    /**
+     * @var context The trace context of the application's span, as a W3C
+     *      `traceparent` or NIXL's 26-byte trace context record.
+     */
+    nixl_blob_t context;
+
+    /**
+     * @var baggage The application's W3C `baggage`, up to 8192 bytes of printable
+     *      ASCII, recorded with its trace.
+     */
+    nixl_blob_t baggage;
+};
+
+/**
  * @struct nixlAgentOptionalArgs
  * @brief A structure for optional argument that can be provided to relevant agent methods.
  *        The ABI tag is part of the symbol name of every function that takes this structure.
@@ -344,16 +362,9 @@ struct [[gnu::abi_tag("v2")]] nixlAgentOptionalArgs {
     nixl_blob_t customParam;
 
     /**
-     * @var traceContext The trace context of the application's span, as a W3C
-     *      `traceparent` or NIXL's 26-byte trace context record.
+     * @var trace The application's trace context and baggage for this call.
      */
-    nixl_blob_t traceContext;
-
-    /**
-     * @var traceBaggage The application's W3C `baggage`, up to 8192 bytes of printable
-     *      ASCII, recorded with its trace.
-     */
-    nixl_blob_t traceBaggage;
+    nixlTraceParams trace;
 
     /**
      * @var monitor Completion monitor to attach the transfer posted by postXferReq to.

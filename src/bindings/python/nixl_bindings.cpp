@@ -900,8 +900,8 @@ PYBIND11_MODULE(_bindings, m) {
                     extra_params.notif = notif_msg;
                 }
                 extra_params.skipDescMerge = skip_desc_merge;
-                extra_params.traceContext = trace_context;
-                extra_params.traceBaggage = trace_baggage;
+                extra_params.trace.context = trace_context;
+                extra_params.trace.baggage = trace_baggage;
                 std::vector<int> local_indices_vec;
                 std::vector<int> remote_indices_vec;
 
@@ -983,8 +983,8 @@ PYBIND11_MODULE(_bindings, m) {
                 if (notif_msg.size() > 0) {
                     extra_params.notif = notif_msg;
                 }
-                extra_params.traceContext = trace_context;
-                extra_params.traceBaggage = trace_baggage;
+                extra_params.trace.context = trace_context;
+                extra_params.trace.baggage = trace_baggage;
                 py::gil_scoped_release release;
                 throw_nixl_exception(agent.createXferReq(
                     operation, local_descs, remote_descs, remote_agent, handle, &extra_params));
@@ -1027,8 +1027,8 @@ PYBIND11_MODULE(_bindings, m) {
                 if (notif_msg.size() > 0) {
                     extra_params.notif = notif_msg;
                 }
-                extra_params.traceContext = trace_context;
-                extra_params.traceBaggage = trace_baggage;
+                extra_params.trace.context = trace_context;
+                extra_params.trace.baggage = trace_baggage;
                 if ((notif_msg.size() > 0) || (monitor != nullptr) || (trace_context.size() > 0) ||
                     (trace_baggage.size() > 0)) {
                     ret = agent.postXferReq((nixlXferReqH *)reqh, &extra_params);
@@ -1170,8 +1170,8 @@ PYBIND11_MODULE(_bindings, m) {
 
                 for (uintptr_t backend : backends)
                     extra_params.backends.push_back((nixlBackendH *)backend);
-                extra_params.traceContext = trace_context;
-                extra_params.traceBaggage = trace_baggage;
+                extra_params.trace.context = trace_context;
+                extra_params.trace.baggage = trace_baggage;
 
 
                 ret = agent.genNotif(remote_agent, msg, &extra_params);

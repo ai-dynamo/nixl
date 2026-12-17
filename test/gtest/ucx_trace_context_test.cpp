@@ -251,7 +251,7 @@ writeToSelf(const std::string &name,
     for (const auto &notif : post_notifs) {
         nixl_opt_args_t params;
         params.notif = notif;
-        params.traceBaggage = baggage;
+        params.trace.baggage = baggage;
         ASSERT_EQ(awaitCompletion(agent, req, agent.postXferReq(req, &params), poll), NIXL_SUCCESS);
         contexts.push_back(req->traceable().postIdentity().context);
     }
@@ -282,7 +282,7 @@ allocationsPerNotifications(
     nixlBackendH *backend = nullptr;
     EXPECT_EQ(agent.createBackend("UCX", {}, backend), NIXL_SUCCESS);
     nixl_opt_args_t params;
-    params.traceContext = trace_parent;
+    params.trace.context = trace_parent;
     nixl_notifs_t notifs;
     const auto run = [&](size_t notifications) {
         for (size_t i = 0; i < notifications; ++i) {
@@ -795,7 +795,7 @@ TEST_F(ucxTraceContextPropagation, OneTraceIdIsObservedOnBothAgents) {
             .value();
     nixl_opt_args_t extra_params;
     extra_params.notif = tagged_msg;
-    extra_params.traceContext = nixl::trace::formatTraceparent(application);
+    extra_params.trace.context = nixl::trace::formatTraceparent(application);
     nixlXferReqH *req = nullptr;
     ASSERT_EQ(sender.createXferReq(NIXL_WRITE, src, dst, receiver_name, req, &extra_params),
               NIXL_SUCCESS);
@@ -812,7 +812,7 @@ TEST_F(ucxTraceContextPropagation, OneTraceIdIsObservedOnBothAgents) {
     EXPECT_EQ(post.parentSpanId, context.spanId);
     ASSERT_EQ(sender.releaseXferReq(req), NIXL_SUCCESS);
     nixl_opt_args_t notif_params;
-    notif_params.traceContext = nixl::trace::formatTraceparent(application);
+    notif_params.trace.context = nixl::trace::formatTraceparent(application);
     ASSERT_EQ(sender.genNotif(receiver_name, untagged_msg, &notif_params), NIXL_SUCCESS);
 
     char ack = 0;

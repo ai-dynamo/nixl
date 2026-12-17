@@ -264,12 +264,12 @@ traceInfo(const Traceable &, nixl_xfer_trace_info_t &) noexcept {
 
 [[nodiscard]] inline const nixl_blob_t &
 suppliedContext(const nixl_opt_args_t *extra_params) noexcept {
-    return (extra_params != nullptr) ? extra_params->traceContext : noSuppliedContext;
+    return (extra_params != nullptr) ? extra_params->trace.context : noSuppliedContext;
 }
 
 [[nodiscard]] inline const nixl_blob_t &
 suppliedBaggage(const nixl_opt_args_t *extra_params) noexcept {
-    return (extra_params != nullptr) ? extra_params->traceBaggage : noSuppliedBaggage;
+    return (extra_params != nullptr) ? extra_params->trace.baggage : noSuppliedBaggage;
 }
 
 } // namespace nixl::trace
