@@ -3,23 +3,10 @@
 #include "musa_policy.h"
 
 #include <cstdint>
-#include <limits>
 #include <stdexcept>
-#include <string_view>
 #include <utility>
 
 namespace nixl::musa {
-std::optional<unsigned>
-findMusaMemoryType(std::span<const char *const> names, unsigned host_type) noexcept {
-    // UCX checks support in the context's 64-bit memory_types mask.
-    for (unsigned i = 0; i < names.size() && i < std::numeric_limits<uint64_t>::digits; ++i) {
-        if (i != host_type && names[i] && std::string_view(names[i]) == "musa") {
-            return i;
-        }
-    }
-    return std::nullopt;
-}
-
 DeviceValidator::DeviceValidator(std::shared_ptr<const Runtime> runtime)
     : runtime_(std::move(runtime)) {
     if (!runtime_) {

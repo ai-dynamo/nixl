@@ -17,7 +17,9 @@ MESON = os.environ.get("MESON_EXE") or shutil.which("meson")
 
 
 class UcxBuildSplitTests(unittest.TestCase):
-    def configure(self, *, public_plugin, static=False):
+    def configure(
+        self, *, public_plugin, static=False, musa_headers=None, explicit=False
+    ):
         self.assertIsNotNone(
             MESON, "meson is required; this test must not silently skip"
         )
@@ -26,6 +28,17 @@ class UcxBuildSplitTests(unittest.TestCase):
             (project / "ucx").symlink_to(
                 ROOT / "src/plugins/ucx", target_is_directory=True
             )
+            if musa_headers is not None:
+                (project / "musa").symlink_to(
+                    ROOT / "src/plugins/musa", target_is_directory=True
+                )
+                header = project / "ucs/memory/memory_type.h"
+                header.parent.mkdir(parents=True)
+                header.write_text(
+                    "enum { UCS_MEMORY_TYPE_MUSA };\n"
+                    if musa_headers
+                    else "enum { UCS_MEMORY_TYPE_HOST };\n"
+                )
             (project / "meson_options.txt").write_text(
                 "option('ucx_path', type: 'string', value: '')\n"
             )
@@ -38,7 +51,7 @@ class UcxBuildSplitTests(unittest.TestCase):
                 "device_proxy_interface = declare_dependency()\n"
                 "meson.override_dependency('absl_cleanup', declare_dependency())\n"
                 "thread_dep = dependency('threads')\n"
-                "ucx_dep = declare_dependency()\n"
+                "ucx_dep = declare_dependency(include_directories: include_directories('.'))\n"
                 "nixl_inc_dirs = include_directories('.')\n"
                 "utils_inc_dirs = include_directories('.')\n"
                 "plugin_install_dir = get_option('libdir')\n"
@@ -46,6 +59,15 @@ class UcxBuildSplitTests(unittest.TestCase):
                 f"static_plugins = {['UCX'] if static else []!r}\n"
                 f"enabled_plugins = {{'UCX': {'true' if public_plugin else 'false'}}}\n"
                 "subdir('ucx')\n"
+                + (
+                    "cpp = meson.get_compiler('cpp')\n"
+                    "musa_dep = declare_dependency()\n"
+                    "musa_libdir = meson.current_source_dir()\n"
+                    f"is_explicit_enable = {'true' if explicit else 'false'}\n"
+                    "subdir('musa')\n"
+                    if musa_headers is not None
+                    else ""
+                )
             )
             env = os.environ.copy()
             # Configure tests do not link against this declaration. No real UCX is substituted.
@@ -66,6 +88,12 @@ class UcxBuildSplitTests(unittest.TestCase):
                 stderr=subprocess.STDOUT,
                 timeout=60,
             )
+            if explicit and musa_headers is False:
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(
+                    "requires UCX headers with UCS_MEMORY_TYPE_MUSA", result.stdout
+                )
+                return
             self.assertEqual(result.returncode, 0, result.stdout)
             targets = json.loads(
                 subprocess.check_output(
@@ -94,6 +122,23 @@ class UcxBuildSplitTests(unittest.TestCase):
                 )
                 link_command = shlex.split(commands.splitlines()[-1])
             return targets, link_command
+
+    def test_explicit_musa_requires_provider_headers(self):
+        self.configure(public_plugin=False, musa_headers=False, explicit=True)
+
+    def test_implicit_musa_skips_stock_headers(self):
+        targets, _ = self.configure(public_plugin=True, musa_headers=False)
+        names = {target["name"] for target in targets}
+        self.assertIn("UCX", names)
+        self.assertNotIn("MUSA_UCX", names)
+
+    def test_musa_provider_headers_enable_plugin(self):
+        targets, _ = self.configure(
+            public_plugin=False, musa_headers=True, explicit=True
+        )
+        names = {target["name"] for target in targets}
+        self.assertIn("MUSA_UCX", names)
+        self.assertNotIn("UCX", names)
 
     def test_public_ucx_links_private_implementation(self):
         targets, link_command = self.configure(public_plugin=True)
@@ -143,8 +188,8 @@ class MusaDependencyTests(unittest.TestCase):
 
     def sdk(self, complete=True, static=False):
         prefix = self.work / "sdk"
-        (prefix / "include").mkdir(parents=True)
-        (prefix / "lib").mkdir()
+        (prefix / "include").mkdir(parents=True, exist_ok=True)
+        (prefix / "lib").mkdir(exist_ok=True)
         shutil.copy(
             ROOT / "test/unit/plugins/musa/fake_sdk/musa_runtime_api.h",
             prefix / "include",
@@ -195,7 +240,7 @@ class MusaDependencyTests(unittest.TestCase):
         )
         return prefix
 
-    def configure(self, prefix="", static="", enabled=True):
+    def configure(self, prefix="", static="", enabled=True, prefer_static=False):
         self.assertTrue(
             self.fragment.is_dir(), "production MUSA dependency fragment missing"
         )
@@ -220,6 +265,7 @@ class MusaDependencyTests(unittest.TestCase):
                 str(self.project),
                 "-Dmusa_path=" + str(prefix),
                 "-Dstatic_plugins=" + static,
+                "-Dprefer_static=" + str(prefer_static).lower(),
             ],
             text=True,
             stdout=subprocess.PIPE,
@@ -260,6 +306,13 @@ class MusaDependencyTests(unittest.TestCase):
         result = self.configure(self.sdk(static=True))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("static", result.stdout)
+
+    def test_mixed_sdk_requires_shared_runtime_even_when_static_preferred(self):
+        # Selecting this archive instead of the shared runtime must fail the link probe.
+        self.sdk(complete=False, static=True)
+        result = self.configure(self.sdk(), prefer_static=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("musa-found=true", result.stdout)
 
 
 if __name__ == "__main__":

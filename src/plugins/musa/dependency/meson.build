@@ -9,7 +9,7 @@ foreach plugin : get_option('static_plugins').split(',')
     endif
 endforeach
 
-if musa_prefix != ''
+if enabled_plugins.get('MUSA_UCX') and musa_prefix != ''
     if not fs.is_file(musa_prefix / 'include/musa_runtime_api.h')
         error('MUSA runtime header not found under musa_path: ' + musa_prefix)
     endif
@@ -31,7 +31,7 @@ if musa_prefix != ''
         endif
         error('MUSA runtime library musart not found under musa_path (the driver library is not sufficient)')
     endif
-    musa_runtime_lib = cpp.find_library('musart', dirs: [musa_libdir], required: true)
+    musa_runtime_lib = cpp.find_library('musart', dirs: [musa_libdir], static: false, required: true)
     musa_dep = declare_dependency(
         dependencies: musa_runtime_lib,
         include_directories: include_directories(musa_prefix / 'include', is_system: true))

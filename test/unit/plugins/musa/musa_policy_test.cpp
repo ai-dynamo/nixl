@@ -3,7 +3,6 @@
 #include "test_support.h"
 #include "musa/musa_policy.h"
 
-#include <array>
 #include <limits>
 
 class FakeRuntime final : public nixl::musa::Runtime {
@@ -30,14 +29,6 @@ public:
 
 int
 main() {
-    using nixl::musa::findMusaMemoryType;
-    const std::array<const char *, 5> names = {"host", nullptr, "rocm", "musa", "unknown"};
-    NIXL_TEST_CHECK(findMusaMemoryType(names, 0) == 3);
-    NIXL_TEST_CHECK(!findMusaMemoryType(names, 3));
-    std::array<const char *, 65> too_many{};
-    too_many[64] = "musa";
-    NIXL_TEST_CHECK(!findMusaMemoryType(too_many, 0));
-
     auto runtime = std::make_shared<FakeRuntime>();
     using nixl::musa::DeviceValidator;
     const DeviceValidator validator(runtime);

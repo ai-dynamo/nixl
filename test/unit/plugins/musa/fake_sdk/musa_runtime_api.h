@@ -20,20 +20,6 @@ musaGetDeviceCount(int *);
 musaError_t
 musaPointerGetAttributes(musaPointerAttributes *, const void *);
 const char *musaGetErrorString(musaError_t);
-
-// Declarations used only to syntax-check the hardware harness, not to emulate GPU transfers.
-enum musaMemcpyKind { musaMemcpyHostToDevice, musaMemcpyDeviceToHost };
-
-musaError_t
-musaSetDevice(int);
-musaError_t
-musaDeviceSynchronize();
-musaError_t
-musaMalloc(void **, size_t);
-musaError_t
-musaFree(void *);
-musaError_t
-musaMemcpy(void *, const void *, size_t, musaMemcpyKind);
 }
 
 extern int fake_device_count;

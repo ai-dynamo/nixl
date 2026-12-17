@@ -1,22 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 MTHREADS CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-if not cpp.links('''
-    #include <ucp/api/ucp.h>
-    #include <ucs/memory/memory_type.h>
-    int main() {
-        ucp_context_attr_t context{};
-        context.field_mask = UCP_ATTR_FIELD_MEMORY_TYPES;
-        ucp_mem_attr_t memory{};
-        memory.field_mask = UCP_MEM_ATTR_FIELD_MEM_TYPE;
-        void *packed = nullptr;
-        size_t size = 0;
-        (void)ucp_context_query(nullptr, &context);
-        (void)ucp_mem_query(nullptr, &memory);
-        (void)ucp_rkey_pack(nullptr, nullptr, &packed, &size);
-        return ucs_memory_type_names[UCS_MEMORY_TYPE_HOST] == nullptr;
-    }
-    ''', dependencies: ucx_dep, name: 'MUSA_UCX provider API contract')
-    error('MUSA_UCX requires UCX memory query, rkey and memory-type name APIs')
+if not cpp.has_header_symbol('ucs/memory/memory_type.h', 'UCS_MEMORY_TYPE_MUSA',
+                             dependencies: ucx_dep)
+    if is_explicit_enable
+        error('MUSA_UCX requires UCX headers with UCS_MEMORY_TYPE_MUSA')
+    endif
+    message('Skipping MUSA_UCX: UCX headers lack UCS_MEMORY_TYPE_MUSA')
+    subdir_done()
 endif
 
 musa_runtime_rpath = musa_libdir

@@ -13,14 +13,8 @@ createEngine(const nixlBackendInitParams *params) {
         return nullptr;
     }
     try {
-        const auto type = nixl::musa::findMusaMemoryType(
-            {ucs_memory_type_names, UCS_MEMORY_TYPE_LAST}, UCS_MEMORY_TYPE_HOST);
-        if (!type) {
-            NIXL_ERROR << "UCX provider has no MUSA memory type";
-            return nullptr;
-        }
         return nixl::musa::createEngine(*params,
-                                        static_cast<ucs_memory_type_t>(*type),
+                                        UCS_MEMORY_TYPE_MUSA,
                                         nixl::musa::DeviceValidator(nixl::musa::makeRuntime()))
             .release();
     }

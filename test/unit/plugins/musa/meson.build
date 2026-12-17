@@ -25,8 +25,7 @@ if musa_test_meson.found() and musa_test_python.found()
         suite: 'musa-configure', timeout: 180)
 endif
 
-if ucx_dep.found() and (enabled_plugins.get('UCX') or
-                       (enabled_plugins.get('MUSA_UCX') and musa_dep.found()))
+if is_variable('ucx_impl_interface')
     musa_factory_test = executable('test_ucx_policy_factory', 'ucx_policy_factory_test.cpp',
         '../../../../src/plugins/musa/musa_engine.cpp', musa_fake_sources,
         dependencies: [ucx_impl_interface],
@@ -47,7 +46,7 @@ if ucx_dep.found() and (enabled_plugins.get('UCX') or
     endif
 endif
 
-if enabled_plugins.get('MUSA_UCX') and musa_dep.found() and ucx_dep.found()
+if is_variable('musa_backend_lib')
     musa_plugin_test = executable('test_musa_plugin', 'musa_plugin_test.cpp',
         dependencies: [dependency('dl'), nixl_common_dep],
         include_directories: [nixl_inc_dirs, utils_inc_dirs])

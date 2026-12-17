@@ -53,6 +53,17 @@ main(int argc, char **) {
         NIXL_TEST_CHECK(strict->registerMem(desc, VRAM_SEG, metadata) == NIXL_ERR_BACKEND);
         NIXL_TEST_CHECK(metadata == nullptr);
         NIXL_TEST_CHECK(strict->registerMem(desc, DRAM_SEG, metadata) == NIXL_SUCCESS);
+        nixlBlobDesc remote = desc;
+        NIXL_TEST_CHECK(strict->getPublicData(metadata, remote.metaInfo) == NIXL_SUCCESS);
+        NIXL_TEST_CHECK(!remote.metaInfo.empty());
+        nixlBackendMD *remote_metadata = metadata;
+        remote.addr = 0;
+        NIXL_TEST_CHECK(strict->loadRemoteMD(remote, DRAM_SEG, "not-connected", remote_metadata) ==
+                        NIXL_ERR_INVALID_PARAM);
+        NIXL_TEST_CHECK(remote_metadata == nullptr);
+        remote.addr = desc.addr;
+        NIXL_TEST_CHECK(strict->loadRemoteMD(remote, DRAM_SEG, "not-connected", remote_metadata) ==
+                        NIXL_ERR_NOT_FOUND);
         NIXL_TEST_CHECK(strict->deregisterMem(metadata) == NIXL_SUCCESS);
         metadata = nullptr;
         fake_status = musaSuccess;
@@ -70,17 +81,12 @@ main(int argc, char **) {
                         (mode != 0));
         NIXL_TEST_CHECK(engine->registerMem(desc, DRAM_SEG, metadata) == NIXL_SUCCESS);
         NIXL_TEST_CHECK(metadata != nullptr);
-        nixlBackendMD *remote_metadata = metadata;
+        remote_metadata = metadata;
         desc.metaInfo = "not-a-real-rkey";
         NIXL_TEST_CHECK(engine->loadRemoteMD(desc, FILE_SEG, "not-connected", remote_metadata) ==
                         NIXL_ERR_NOT_FOUND);
         NIXL_TEST_CHECK(remote_metadata == nullptr);
         desc.metaInfo.clear();
-        desc.addr = 0;
-        NIXL_TEST_CHECK(engine->loadRemoteMD(desc, DRAM_SEG, "not-connected", remote_metadata) ==
-                        NIXL_ERR_INVALID_PARAM);
-        NIXL_TEST_CHECK(remote_metadata == nullptr);
-        desc.addr = reinterpret_cast<uintptr_t>(buffer.data());
         std::string connection;
         NIXL_TEST_CHECK(engine->getConnInfo(connection) == NIXL_SUCCESS);
         NIXL_TEST_CHECK(engine->loadRemoteConnInfo(init.localAgent, connection) == NIXL_SUCCESS);

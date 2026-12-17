@@ -7,12 +7,8 @@
 #include "../ucx/memory_policy.h"
 
 #include <memory>
-#include <span>
 
 namespace nixl::musa {
-[[nodiscard]] std::optional<unsigned>
-findMusaMemoryType(std::span<const char *const> names, unsigned host_type) noexcept;
-
 class DeviceValidator {
 public:
     explicit DeviceValidator(std::shared_ptr<const Runtime> runtime);
