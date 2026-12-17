@@ -423,19 +423,19 @@ without opening the console.
 
 ## Slurm job naming
 
-Jobs submitted via the `slurmCI` module are named `${JOB_BASE_NAME}-${BUILD_NUMBER}`; jobs that run multiple parallel allocations within a build insert a `<variant>` before the build number to disambiguate:
+Jobs submitted via the `slurmCI` module are named `${JOB_BASE_NAME}-${BUILD_NUMBER}`; jobs that run multiple parallel allocations within a build insert a `<variant>` before the build number to disambiguate. swx-jenkins-lib appends a random `-<hex>` suffix (8 hex digits) to every name, so a build aborted while its allocation is still pending can cancel it by name:
 
 | Pipeline | Slurm job name pattern |
 |---|---|
-| `nixl-ci-gpu` | `nixl-ci-gpu-<build>` |
-| `nixl-ci-dl-gpu` | `nixl-ci-dl-gpu-<build>` |
-| `nixl-ci-dl-gpu-ep` | `nixl-ci-dl-gpu-ep-<build>` |
-| `nixl-ci-gpu-vr` | `nixl-ci-gpu-vr-<build>` |
-| `nixl-ci-gpu-vr-ep` | `nixl-ci-gpu-vr-ep-<build>` |
-| `nixl-ci-build-wheel` | `nixl-ci-build-wheel-<fw>-<build>` (`fw`: `vllm` or `sglang`) |
-| `nixl-ci-test-llm-container` | `nixl-ci-test-llm-container-<build>` |
+| `nixl-ci-gpu` | `nixl-ci-gpu-<build>-<hex>` |
+| `nixl-ci-dl-gpu` | `nixl-ci-dl-gpu-<build>-<hex>` |
+| `nixl-ci-dl-gpu-ep` | `nixl-ci-dl-gpu-ep-<build>-<hex>` |
+| `nixl-ci-gpu-vr` | `nixl-ci-gpu-vr-<build>-<hex>` |
+| `nixl-ci-gpu-vr-ep` | `nixl-ci-gpu-vr-ep-<build>-<hex>` |
+| `nixl-ci-build-wheel` | `nixl-ci-build-wheel-<fw>-<build>-<hex>` (`fw`: `vllm` or `sglang`) |
+| `nixl-ci-test-llm-container` | `nixl-ci-test-llm-container-<build>-<hex>` |
 
-Use `squeue --name <pattern>` or `squeue -u <user>` to identify which pipeline owns a running job.
+`squeue --name` matches whole names only, so use `squeue -u <user>` and look for the pipeline prefix to identify which pipeline owns a running job.
 
 ## Slurm allocation wait
 
