@@ -291,6 +291,10 @@ nixl_gpunetio_dev_reserve_sq(doca_gpu_dev_verbs_qp *qp,
                              docaGpuState *gpu_state,
                              uint64_t *base_wqe_idx,
                              uint64_t *base_cqe) {
+    // A reservation larger than the exported queue can never gain enough credit.
+    if (count > __ldg(&qp->sq_wqe_num)) {
+        return false;
+    }
     while (true) {
         doca_gpu_dev_verbs_lock<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(
             &progress->data_producer_lock);

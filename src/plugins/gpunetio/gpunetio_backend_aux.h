@@ -210,6 +210,10 @@ constexpr uint32_t DOCA_STRIDED_MAX_ROWS_PER_WQE = 14;
 // Without one CQE per slot (GPUNETIO kernels built below SM90) a WQE must fit one 64-byte BB: two
 // rows.
 constexpr uint32_t DOCA_STRIDED_ONE_BB_ROWS_PER_WQE = 2;
+// A slot reserves at most 511 payload WQEs, a tail and an ordered SEND.
+static_assert(uint64_t{DOCA_XFER_REQ_SIZE - 1} *
+                      ((2 + DOCA_STRIDED_MAX_ROWS_PER_WQE + 3) / 4) +
+                  2 <= RDMA_SEND_QUEUE_SIZE);
 constexpr uint32_t DOCA_ENG_MAX_CONN = 20;
 constexpr uint32_t VERBS_TEST_HOP_LIMIT = 255;
 
