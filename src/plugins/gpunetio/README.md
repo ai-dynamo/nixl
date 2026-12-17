@@ -61,7 +61,9 @@ or `auto`. The default is 2, the rows one basic block holds, both through the
 plugin option defaults and when a caller creates the backend directly without
 the key. `auto` (14, the most one WQE holds, limited by the maximum transfer
 size) opts into the larger gather. The NIC splits each WRITE into MTU-size
-packets. Set it at backend creation.
+packets. Set it at backend creation. Values above 2 use manually built WQEs
+with more segments than the QP's configured send SGE count. Their support
+depends on the SDK and device; validate this configuration on the target system.
 
 On SM90 and newer builds, the last data WQE in each slot requests a completion.
 An ordered SEND requests its own completion. When the GPU runs kernels built for an older
