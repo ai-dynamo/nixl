@@ -173,6 +173,8 @@ protected:
     void
     testMetadataReloadKeepsHandlesValid();
     void
+    testStaleXferAfterLocalDeregister();
+    void
     excludeEfaTransports();
 
 private:
@@ -748,6 +750,66 @@ TEST_P(TestErrorHandling, ErrorCallbackMarksEndpointFailedWithoutClosingIt) {
     EXPECT_EQ(endpoint->getEp(), native_endpoint);
 }
 #endif
+
+void
+TestErrorHandling::testStaleXferAfterLocalDeregister() {
+    m_Initiator.init(
+        "initiator", m_backend_name, progThread_, numWorkers_, numThreads_, errHandlingMode_);
+    m_Target.init(
+        "target", m_backend_name, progThread_, numWorkers_, numThreads_, errHandlingMode_);
+    exchangeMetaData();
+
+    nixl_xfer_dlist_t init_xfer(DRAM_SEG), target_xfer(DRAM_SEG);
+    nixlBasicDesc init_desc, target_desc;
+    m_Initiator.fillRegList(init_xfer, init_desc);
+    m_Target.fillRegList(target_xfer, target_desc);
+
+    nixl_reg_dlist_t init_reg(DRAM_SEG);
+    init_reg.addDesc(nixlBlobDesc(init_desc.addr, init_desc.len, init_desc.devId));
+
+    nixlDlistH *local_dlist = nullptr, *remote_dlist = nullptr;
+    ASSERT_EQ(NIXL_SUCCESS, m_Initiator.getAgent()->prepXferDlist(init_xfer, local_dlist));
+    ASSERT_EQ(NIXL_SUCCESS,
+              m_Initiator.getAgent()->prepXferDlist("target", target_xfer, remote_dlist));
+
+    nixlXferReqH *req = nullptr;
+    ASSERT_EQ(NIXL_SUCCESS, m_Initiator.createXferReq(NIXL_WRITE, init_xfer, target_xfer, req));
+
+    ASSERT_EQ(NIXL_SUCCESS, m_Initiator.getAgent()->deregisterMem(init_reg));
+
+    {
+        const LogIgnoreGuard lig_post("local memory was deregistered after");
+        const LogIgnoreGuard lig_prepped("local memory was deregistered after prepped");
+
+        std::chrono::microseconds duration{}, err_margin{};
+        nixl_cost_t method = nixl_cost_t::ANALYTICAL_BACKEND;
+        EXPECT_EQ(NIXL_ERR_NOT_FOUND,
+                  m_Initiator.getAgent()->estimateXferCost(req, duration, err_margin, method));
+        EXPECT_EQ(NIXL_ERR_NOT_FOUND, m_Initiator.postXferReq(req));
+
+        nixlXferReqH *stale_from_prepped = nullptr;
+        const std::vector<int> indices{0};
+        EXPECT_EQ(
+            NIXL_ERR_NOT_FOUND,
+            m_Initiator.getAgent()->makeXferReq(
+                NIXL_WRITE, *local_dlist, indices, *remote_dlist, indices, stale_from_prepped));
+
+        // Re-registering the same buffer must not revive handles created before deregistration,
+        // and keeps Agent::destroy() cleanly balanced.
+        ASSERT_EQ(NIXL_SUCCESS, m_Initiator.getAgent()->registerMem(init_reg));
+        EXPECT_EQ(NIXL_ERR_NOT_FOUND, m_Initiator.postXferReq(req));
+    }
+
+    EXPECT_EQ(NIXL_SUCCESS, m_Initiator.releaseXferReq(req));
+    EXPECT_EQ(NIXL_SUCCESS, m_Initiator.getAgent()->releasedDlistH(local_dlist));
+    EXPECT_EQ(NIXL_SUCCESS, m_Initiator.getAgent()->releasedDlistH(remote_dlist));
+    m_Target.destroy();
+    m_Initiator.destroy();
+}
+
+TEST_P(TestErrorHandling, StaleXferRejectedAfterLocalDeregister) {
+    testStaleXferAfterLocalDeregister();
+}
 
 NIXL_INSTANTIATE_TEST(ucx, TestErrorHandling, "UCX", true, 1, 0, "");
 NIXL_INSTANTIATE_TEST(ucx_no_pt, TestErrorHandling, "UCX", false, 1, 0, "");
