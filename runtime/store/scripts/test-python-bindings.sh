@@ -12,7 +12,7 @@ export CARGO_TARGET_DIR="$(realpath -m "${CARGO_TARGET_DIR:-$PWD/target}")" CARG
 mkdir -p "$CARGO_TARGET_DIR/verification/python-bindings"
 binding_run=$(mktemp -d "$CARGO_TARGET_DIR/verification/python-bindings/run.XXXXXX")
 bash scripts/test-python-msrv.sh "$@" "$binding_run"
-binding_tools="$CARGO_TARGET_DIR/python312-build-venv/bin"
+binding_tools="${NIXL_STORE_BUILD_VENV:-$CARGO_TARGET_DIR/python312-build-venv}/bin"
 if [ "$#" -eq 0 ]; then
     cargo fmt -- --check
 fi

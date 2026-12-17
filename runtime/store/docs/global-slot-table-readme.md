@@ -5,12 +5,13 @@
 ### `SlotTable`
 
 `SlotTable` is the Manager's authority for object bindings, semantic slot
-state, Global Segment slot generations, Manager-mediated reader references,
+state, reservation lookup, Manager-mediated reader references,
 and peer cleanup indexes.
 
 - `object_shards` contain published `ObjectBinding` records,
   `PendingMutation` records, and per-key retained-generation counts.
-- `slot_shards` contain `SlotEntry` records keyed by stable `SlotId`.
+- `slot_shards` key Global and Local records by segment and allocation serial.
+  Each lookup validates the registered pool epoch stored with the record.
 - `peer_shards` contain `PeerIndexes` used to release a departed peer's
   readers and invalidate objects hosted by that peer.
 - `retained_generation_limit` is one Manager configuration value enforced
@@ -18,9 +19,9 @@ and peer cleanup indexes.
 
 The shard vectors are immutable after construction.
 
-ManagerService currently supports Global placement. SlotTable also contains
-Local transition primitives described below; the Local service flows are not
-integrated. Global write failures are quarantined; physical reclamation and peer
+ManagerService supports Global and Local placement (Local slot proposals,
+read-fence coordination, and Local release authorization). Global write
+failures are quarantined; physical reclamation, Local write failure, and peer
 cleanup remain open.
 
 ### Retained-generation accounting
@@ -56,47 +57,35 @@ transfers an installed writer to cancellation bookkeeping.
 - `resolved_mode` fixes an upsert as Put or Update at admission.
 - `base_version` is the old `SlotRef` captured for Update.
 - `stage` is `AwaitingPlacement`, `AwaitingAllocation`, or `Writing`.
-- `update_fence` records whether an old-Local fence install was queued or
-  acknowledged.
+- `update_fence_required` records whether an Update must install and hold a
+  Local read fence on the old binding before committing.
+- `commit_parked` records whether a client `Commit` is parked awaiting that
+  read fence; while set, duplicate external `Commit` and `AbortPut` requests
+  are rejected so the parked request remains the sole owner.
 - `value_length` retains the length validated at mutation admission; Commit
   does not supply or redefine it.
 
 ### `ResolvedSlot`
 
-`ResolvedSlot` carries the physical allocation information needed when a slot
-first enters SlotTable: `SegmentRef`, `PoolEpoch`, `SlotIndex`,
-`SlotGeneration`, offset, and capacity. `begin_put_with_slot` consumes it for
-allocate-first Local PUT, while `install_writing_slot` consumes it after
-manager-mediated placement resolves an allocation.
-
-Its caller constructs it from authoritative segment layout and allocation
-information. `ResolvedSlot::slot_ref` derives the generation-fenced `SlotRef`
-that SlotTable stores and returns. Commit does not reconstruct this data:
-`commit_mutation` accepts the installed `SlotRef` and reads canonical geometry from
-the matching `SlotEntry`.
+`ResolvedSlot` carries the exact allocation reference, offset, and capacity. `begin_put_with_slot` and
+`install_local_writing_slot` use it for Local proposals. For Global placement,
+`install_global_reservation` derives it from the allocator's reservation and
+keeps the reservation handle in the Global record. Commit checks the
+installed reference and reads the matching record.
 
 ### `SlotEntry` and `ManagerSlotState`
 
-`SlotEntry` stores the current object, generation, segment, offset, capacity,
-state, Manager reference count, and reserved last-access value for one
-`SlotId`. The catalog remains the source of allocation authority;
-`PendingMutation` and `ObjectBinding` cache it. Pool epoch remains a property of the
-segment registration rather than being copied into every slot entry.
+The slot entry stores the object, epoch, geometry, reference count, and
+backing, which determines the allocation authority. The key holds the segment
+and serial. The stored epoch validates the segment incarnation, and the state
+determines which operations are allowed.
 
-The normal state path is:
-
-```text
-Free -> Writing -> Readable -> Draining -> Free
-            \-----------> Draining
-                               \-------> Retired
-```
-
-- `Writing` is allocated but unpublished.
+- `Writing` is allocated and unpublished.
 - `Readable` can be resolved by `acquire` and `size_query`.
-- `Draining` cannot receive new readers but may retain existing references.
-- `Free` has no live Manager occupancy.
-- `Retired` is a Global Segment slot that cannot be reused because its
-  generation was exhausted or its memory is quarantined.
+- `Draining` retains existing references while the binding closes to new readers.
+- Global release removes a drained record. A quarantined Global record
+  becomes `Retired` and keeps its reservation.
+- Local release removes the drained record when it issues authorization.
 
 ### `ObjectBinding` and `OpaqueMetadata`
 
@@ -142,15 +131,12 @@ Commit callbacks use the shared `LocalPublish` RPC type and pass the draining
 `UpdateCancelled` reports both a cancelled hidden update and its independently
 invalidated or fenced visible base.
 
-`GlobalReleaseOutcome` tells the global release caller whether the
-Manager-owned slot became reusable at `next_generation` or was permanently
-retired. A reusable result also carries its canonical `SegmentId`;
-ManagerService combines it with the slot owner when returning the physical slot
-to `GlobalAllocator`.
+`GlobalReleaseOutcome` reports either a successful release or a retired
+quarantined record. A failed physical release returns an error and
+ManagerService retains the reservation handle.
 
 `ReleaseAuthorization` identifies a Local slot whose Manager references have
-drained. It carries no next generation because the NSClient advances
-generation only when it physically frees the slot.
+drained. It carries the exact reservation reference that the owner can release.
 
 `PeerCleanup`, `LostBinding`, `CleanupFailure`, and `CleanupTarget` define the
 planned `detach_peer` result: changes made and exact records that could not be
@@ -227,7 +213,7 @@ SlotTable::begin_put_with_slot(object_id, owner, resolved_slot, value_length)
 
 This atomically admits the key, activates the supplied occupancy as `Writing`,
 and records its `SlotRef` in `PendingMutation`. This path does not call `begin_put`
-or `install_writing_slot`; it records `NsClient` authority directly.
+or `install_local_writing_slot`. It records `NsClient` authority directly.
 
 If admission fails for the key, the Put is rejected; if it fails for the slot,
 ManagerService places the value Global instead. Either way NSClient frees the
@@ -235,23 +221,24 @@ allocation. If admission succeeds but the copy later fails, the abort and
 local-release flow retires the recorded occupancy.
 
 An Upsert with a proposal is admitted first, like any Upsert. ManagerService
-then installs the proposed slot with `install_writing_slot` (below) and falls
+then installs the proposed slot with `install_local_writing_slot` and falls
 back to Global candidates if the slot is refused.
 
 ## Installing a global slot
 
-After a global allocation is resolved, ManagerService calls:
+After reserving a Global allocation, ManagerService calls:
 
 ```text
-SlotTable::install_writing_slot(object_id, owner, resolved_slot)
+SlotTable::install_global_reservation(object_id, owner, reservation)
 ```
 
 The method validates the same PUT owner and reserved segment, activates the
 matching `SlotEntry` as `Writing`, and stores the resulting `SlotRef` in
-`PendingMutation`. It returns that canonical reference to ManagerService.
+`PendingMutation`. It returns the resolved slot to ManagerService.
 
-If installation fails, ManagerService releases the allocation and rolls back
-PUT admission. Upsert may retain its admission to try another candidate.
+If installation fails, the slot table returns the reservation to ManagerService
+for release. ManagerService rolls back PUT admission. Upsert may retain its
+admission to try another candidate.
 
 ## Installing a manager-authorized local fallback (planned service flow)
 
@@ -261,12 +248,11 @@ has a slotless Put-mode `PendingMutation`. When NSClient reports its local alloc
 ManagerService resolves it into `ResolvedSlot` and calls:
 
 ```text
-SlotTable::install_writing_slot(object_id, owner, resolved_slot)
+SlotTable::install_local_writing_slot(object_id, owner, resolved_slot)
 ```
 
-`install_writing_slot` is therefore shared by global allocation and this
-manager-authorized local fallback. `commit_mutation` requires the slot to have
-already been installed.
+`install_local_writing_slot` accepts only `NsClient`-owned slots.
+`commit_mutation` requires the slot to have already been installed.
 
 ## Start UPSERT
 
@@ -286,8 +272,9 @@ mutations cancelled by CLEAR: that layer must treat their `MutationId` as
 terminal rather than submitting them again. RPC replay is not implemented.
 
 Admission reserves the incoming retained generation. Each catalog-validated
-candidate is installed directly with `install_writing_slot`; a failed
-candidate leaves the branch in `AwaitingPlacement` for retry. For Update, the
+candidate is installed with `install_global_reservation` for Global or
+`install_local_writing_slot` for Local. A failed candidate leaves the branch in
+`AwaitingPlacement` for retry. For Update, the
 new slot stays hidden in `Writing` while GET sees the old binding.
 
 For a Local old binding, `begin_upsert` invokes `fence_callback` with
@@ -309,9 +296,21 @@ that an acknowledgement is still outstanding.
 
 The Update branch of `commit_mutation` requires the admitted mutation, hidden writing slot, exact
 `base_version`, and any Local fence acknowledgement. A valid commit received
-before that acknowledgement returns `CommitOutcome::FencePending` without
-changing the mutation or writer. Under the object shard, ordered slot shards,
-and ordered peer binding indexes, a ready commit:
+before that acknowledgement invokes `CommitAction::FencePending` under the
+object-shard lock (so the caller parks the request before any concurrent
+fence ack, fence failure, or Clear can run) and returns
+`CommitOutcome::FencePending` without changing the writer. When
+`acknowledge_read_fence` or `fail_read_fence` later finishes the fence, or when
+`Clear` cancels the pending Update (taking over the installing `Hold` fence so
+`Clear` waits for its installation and resolution while the parked `Commit`
+resumes immediately with `CommitResponse::Cancelled`), `ManagerService` pops
+the parked commit and resumes it through `commit_mutation` with
+`CommitSource::Parked`. If `fail_read_fence` hits a live
+Update, it removes `PendingMutation` immediately and retains any slotted writer
+in `cancelled_writes` so the parked or late commit returns
+`CommitOutcome::FenceFailed`. Under
+the object shard, ordered slot shards, and ordered peer binding indexes, a
+ready commit:
 
 1. requires the published binding still to equal `base_version`;
 2. changes the new slot from `Writing` to `Readable`;
@@ -337,6 +336,7 @@ SlotTable::commit_mutation(
     slot_ref,
     None,
     metadata,
+    CommitSource::Request,
     publish_callback,
 )
 ```
@@ -345,7 +345,7 @@ The Put branch:
 
 1. validates the mutation identity and requires `PendingMutation` to contain that exact
    `SlotRef`;
-2. validates the reference generation and reads segment identity, offset, and
+2. validates the reference epoch and reads segment identity, offset, and
    capacity from the canonical `SlotEntry`;
 3. requires the entry to be the reservation's `Writing` slot and validates the
    retained `StartPut` length against its capacity plus the Commit metadata;
@@ -394,8 +394,9 @@ be restored (or deferring `RestoreOld` until `acknowledge_read_fence` if
   reports whether SlotTable reference accounting allows release processing.
 
 ManagerService uses these results to start release processing (see Global
-release and Local release below). Fence restoration still needs service
-integration.
+release and Local release below) and emits `ResolveReadFence(RestoreOld)` when
+aborting an Update whose Local read fence was already installed (or marks an
+in-flight fence to restore on install).
 
 ## Global write failure
 
@@ -405,17 +406,15 @@ must own either the pending mutation or a write cancelled by Clear. The
 destination owner can be a different NSClient.
 
 Under the object and slot locks, the slot is marked quarantined and moved to
-`Draining`, and its allocator occupancy is quarantined. Only then is WriteFailed
-acknowledged with SUCCESS. The writer guard and mutation remain until AbortPut
-or cancellation acknowledgement; the failed value cannot be published. A failed
-Upsert leaves its old binding unchanged unless Clear independently removes it.
-A repeated report for a still-tracked writer is acknowledged without changing
-capacity and logs at debug; a new quarantine logs the capacity loss at error.
+`Draining`. The slot table keeps the reservation handle, so its bytes
+remain allocated. WriteFailed returns SUCCESS after this transition. The
+writer guard and mutation remain until AbortPut or cancellation
+acknowledgement. The failed value cannot be published. A failed Upsert leaves
+its old binding unchanged unless Clear independently removes it.
 
-Release processing removes mutation/retention bookkeeping and retires the
-quarantined slot without advancing its generation or returning its physical
-memory to the allocator. Quarantine state is bounded by the physical slot count.
-If allocator quarantine fails, Manager stops and the slot stays protected.
+When the writer guard drains, release processing removes the retention
+charge and retires the slot while keeping the record and its reservation.
+Quarantine state is bounded by the number of physical slots.
 
 Quarantine is permanent for now. TCP closure, an acknowledgement, and endpoint
 fencing do not prove a late transfer has stopped. Physical reclamation requires
@@ -432,7 +431,7 @@ SlotTable::acquire(object_id, reader_peer, acquire_seq, destination_capacity)
 `acquire`:
 
 1. finds the published `ObjectBinding`;
-2. validates the referenced slot's generation, object, and `Readable` state;
+2. validates the referenced slot's epoch, object, and `Readable` state;
 3. checks the value length against `destination_capacity` under the same locks;
 4. records `(reader_peer, acquire_seq) -> slot_ref`;
 5. increments `global_ref_count` exactly once;
@@ -483,10 +482,7 @@ the length of the generation it acquires.
 
 SlotTable supports CLEAR for both placement types, and ManagerService wires
 both Global and Local Clear handlers (including takeover of an in-flight or
-installed Update fence). Note that `ManagerService::register` still rejects
-Local segments until Local registration is enabled; Local paths are currently
-exercised by provisioning Local segments directly through `ClientCatalog` in
-tests. It uses:
+installed Update fence). It uses:
 
 ```text
 SlotTable::clear(object_id, clear_owner, action_callback)
@@ -532,8 +528,11 @@ For a pre-swap Update, `clear` cancels the hidden generation and also
 processes the still-visible base binding in one operation. It returns
 `ClearOutcome::UpdateCancelled` with both the hidden mutation disposition and
 either immediate Global invalidation or a required Local fence. An installed
-hidden writer is recorded in `cancelled_writes` exactly as for a Put, so a late
-update commit or abort consumes it and removes the hidden writer guard. If the
+hidden writer is recorded in `cancelled_writes` exactly as for a Put: for an
+unparked writer, an exact late update commit or abort consumes it and removes
+the hidden writer guard. If `clear` cancels a parked Commit, external Commit
+and AbortPut requests are rejected even after the resumer pops the request from
+`ParkedCommits`; only `CommitSource::Parked` can consume that record. If the
 base-binding step is rejected, for example because its owner is detached, the
 cancellation is rolled back: the mutation and its writer are left as they were
 and `clear` returns the error.
@@ -546,23 +545,16 @@ returned slot and `release_ready` state to `ClearHandler`.
 
 ## Global release
 
-Once a Global slot's Manager references drain, ManagerService calls:
+Once a Global slot's Manager references drain, ManagerService calls
+`SlotTable::finalize_global_release` with the exact slot reference and a
+callback that consumes the reservation. The slot table validates that the
+record is `Draining` with zero references. For a reusable slot it removes
+the serial-keyed record before the callback returns the bytes
+to the allocator. The retention refund is serialized with release under
+the object shard lock. If physical release fails, ManagerService keeps the
+handle and the allocator keeps the bytes unavailable.
 
-```text
-SlotTable::finalize_global_release(slot_ref)
-```
-
-The method validates that the exact slot is `Draining` with zero global
-references. It removes retained-generation occupancy and either:
-
-- advances the generation, changes the slot to `Free`, and returns
-  `GlobalReleaseOutcome::Released`; or
-- changes the slot to `Retired` and returns `GlobalReleaseOutcome::Retired`
-  when it is quarantined or its generation cannot advance. Its generation and
-  physical memory remain unchanged.
-
-ManagerService combines `segment_id` from `Released` with the owner in
-`slot_ref` when returning the Global Segment slot to its allocator.
+Quarantined slots become `Retired` and retain their exact reservation.
 
 ## Local release
 
@@ -574,36 +566,20 @@ ManagerService calls:
 SlotTable::authorize_local_release(slot_ref)
 ```
 
-This releases the completed occupancy from Manager retained-generation
-accounting, changes the slot entry to `Free`, and returns
-`ReleaseAuthorization`. It retains the pre-release generation so a delayed
-duplicate allocation is rejected. It does not advance `slot_generation`.
+This removes the record from the slot table, refunds its retention charge, and
+returns `ReleaseAuthorization`. For a drained binding, the owning NSClient
+waits for its local references before releasing the range. An unpublished
+Local writer frees its range once it receives a terminal outcome and the copy
+has stopped. Any later allocation of those bytes receives a new serial.
 
-For a drained binding, the authorization is sent to the owning NSClient. The
-NSClient waits for its local references, physically frees the allocation, and
-advances generation at that point. A Local writer whose mutation ended without
-publishing frees its own slot on the answer it receives, so no authorization is
-sent for it. A later Local PUT reports the client's current generation in a new
-slot entry; allocation authority and generation validity are enforced by the
-catalog and Local owner rather than duplicated in SlotTable.
+The Manager can discard a Local record because the NSClient transport does
+not replay the admission on the same session or after reconnect.
 
-## Global generation lookup
+## Wire slot references
 
-When ManagerService needs the authoritative generation for a concrete global
-allocation, it calls:
-
-```text
-SlotTable::current_global_generation(slot_id)
-```
-
-The method returns the current generation, the initial generation for an
-unseen slot, or an error when the slot is busy or retired.
-
-The returned generation is used to construct `ResolvedSlot`.
-
-There is no corresponding local-generation lookup: the allocating NSClient is
-the authority for local physical reuse and reports the generation with its
-allocation.
+For either authority, a `SlotRef` identifies a reservation by segment, epoch,
+and allocation serial. The Manager derives the lookup key from the segment
+and serial and validates the epoch against the record.
 
 ## Peer cleanup (planned)
 
@@ -679,9 +655,16 @@ The Update branch invokes the same callback boundary after atomically updating
 object, slot, and peer indexes and releasing slot and peer locks, but before
 releasing the object lock.
 
+Global release drops the slot shard before calling the allocator and keeps the
+object shard locked through the retention refund. The acquisition order on a
+failed release is object shard → allocator segment → failed-release mutex.
+The allocator releases its locks before the failed-release mutex is acquired.
+Drop allocator and failed-release guards before entering the slot table, and
+drop the failed-release guard before calling the allocator.
+
 Catalog eligibility and segment removal are synchronized by the catalog, not
 by SlotTable. ManagerService holds the validated catalog guard through Global
 mutation admission, allocation, and SlotTable installation. SlotTable provides
-the additional peer-detachment, generation, owner, and state checks needed to
+the additional peer-detachment, identity, owner, and state checks needed to
 reject a stale installation. ManagerService validates pool epoch against the
 authoritative segment registration before calling SlotTable.

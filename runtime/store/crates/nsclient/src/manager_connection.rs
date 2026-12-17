@@ -11,19 +11,22 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
 use nixl_store_types::api::IdentifierLimits;
 use nixl_store_types::internal::{
-    AbortPutError, AbortPutRequest, AbortPutResponse, AcquireSeqNum, CompletionKind,
-    CompletionRecord, LocalSlotProposal, ObjectId, PeerId, Placement, RequestSeq, RpcSessionId,
-    SlotBufferRef, StartPutResponse, WriteFailed,
+    AbortPutError, AbortPutRequest, AbortPutResponse, AcquireSeqNum, AllocationAuthority,
+    CommitResponse, CompletionKind, CompletionRecord, FenceResolution, LocalSlotProposal, ObjectId,
+    PeerId, Placement, ReadFenceInstalled, ReadFenceResolved, RequestSeq, RpcSessionId,
+    SlotBufferRef, SlotRef, StartPutResponse, WriteFailed,
 };
 use nixl_store_types::manager_rpc::{self as convert, wire};
 use prost::Message as _;
 use tokio::sync::watch;
 
+use crate::LocalSlots;
 use crate::orchestration::{
-    CompletionCredit, EnqueueError, ManagerPort, ManagerReplyRoute, ManagerRequest,
-    ManagerReservation, ManagerResponse, PendingCompletion, Router,
+    CompletionCredit, EnqueueError, InstallFenceResponder, ManagerPort, ManagerReplyRoute,
+    ManagerRequest, ManagerReservation, ManagerResponse, PendingCompletion, ResolveFenceResponder,
+    Router,
 };
-use crate::rpc::{self, RequestCredit, Rpc, RpcClient, RpcConfig, RpcError};
+use crate::rpc::{self, CompletionSubmission, RequestCredit, Rpc, RpcClient, RpcConfig, RpcError};
 
 type Credits = Mutex<Vec<RequestCredit>>;
 
@@ -52,7 +55,12 @@ enum PendingKind {
         /// The Local slot proposed with the request, if any.
         proposal: Option<SlotBufferRef>,
     },
-    Commit,
+    Commit {
+        object_id: ObjectId,
+        slot_ref: SlotRef,
+        is_local: bool,
+        expected_local_value_length: Option<u64>,
+    },
     AbortPut,
     StartGet {
         acquire_seq_num: AcquireSeqNum,
@@ -61,12 +69,26 @@ enum PendingKind {
     Clear,
     SizeQuery,
     WriteFailed,
-    /// A live GET's completion, holding its credit until the acknowledgement.
+    /// Holds the cleanup credits for all GETs in the frame until acknowledgement.
     Completion {
         _credit: CompletionCredit,
+        appended: Vec<AppendedCompletion>,
     },
     CleanupAbort,
     CleanupCompletion,
+}
+
+/// Each appended record keeps its own reserved credit and its original owner.
+#[derive(Debug)]
+struct AppendedCompletion {
+    owner: Weak<Credits>,
+    rpc_credit: RequestCredit,
+    _credit: CompletionCredit,
+}
+
+enum SubmissionPayload {
+    Request(wire::message::Payload),
+    Completion(wire::CompletionRecord),
 }
 
 #[derive(Debug)]
@@ -81,8 +103,10 @@ struct State {
     binding: Option<ManagerBinding>,
     max_send_frame_bytes: usize,
     router: Option<Arc<Router>>,
+    local_slots: Option<Arc<LocalSlots>>,
     // Bounded by the RPC instance's request-credit budget.
     pending: HashMap<(RpcSessionId, RequestSeq), Pending>,
+    last_completion: Option<RequestSeq>,
     failure: Option<String>,
     stopping: bool,
 }
@@ -101,7 +125,86 @@ struct Shared {
 
 impl rpc::InboundHandler for Shared {
     fn request(&self, message: rpc::IncomingMessage) {
-        reject_local_request(message);
+        let state = self.lock();
+        if state.stopping || state.failure.is_some() {
+            drop(state);
+            return;
+        }
+        let Some(binding) = state.binding else {
+            drop(state);
+            self.fail("incoming Manager request session mismatch");
+            return;
+        };
+        if binding.session_id != incoming_request_id(&message).session_id() {
+            drop(state);
+            self.fail("incoming Manager request session mismatch");
+            return;
+        }
+        let (Some(router), Some(local_slots)) = (&state.router, &state.local_slots) else {
+            drop(state);
+            reject_unattached(message);
+            return;
+        };
+        match message {
+            rpc::IncomingMessage::ReleaseAuthorization(req) => {
+                let local_slots = Arc::clone(local_slots);
+                drop(state);
+                match convert::release_authorization_from_wire(req.payload, self.limits) {
+                    Ok(auth) => {
+                        local_slots.authorize_release(auth.slot_ref());
+                        let _ = req.responder.respond(wire::GenericResponse {
+                            code: wire::GenericResponseCode::Success as i32,
+                            reason: String::new(),
+                        });
+                    }
+                    Err(error) => {
+                        self.fail(format!(
+                            "invalid ReleaseAuthorization from Manager: {error}"
+                        ));
+                    }
+                }
+            }
+            rpc::IncomingMessage::InstallReadFence(req) => {
+                let router = Arc::clone(router);
+                drop(state);
+                match convert::install_read_fence_from_wire(req.payload, self.limits) {
+                    Ok(fence) => {
+                        router.install_read_fence(
+                            binding.session_id,
+                            fence,
+                            Box::new(InstallFenceReply(req.responder)),
+                        );
+                    }
+                    Err(error) => {
+                        self.fail(format!("invalid InstallReadFence from Manager: {error}"));
+                    }
+                }
+            }
+            rpc::IncomingMessage::ResolveReadFence(req) => {
+                let router = Arc::clone(router);
+                drop(state);
+                match convert::resolve_read_fence_from_wire(req.payload, self.limits) {
+                    Ok(resolve) => {
+                        if let FenceResolution::ReplaceWith(new_slot) = resolve.resolution()
+                            && new_slot.slot_id().peer_id() != binding.peer_id
+                        {
+                            self.fail(
+                                "invalid ResolveReadFence from Manager: replacement slot is not a Local slot of this peer",
+                            );
+                            return;
+                        }
+                        router.resolve_read_fence(
+                            binding.session_id,
+                            resolve,
+                            Box::new(ResolveFenceReply(req.responder)),
+                        );
+                    }
+                    Err(error) => {
+                        self.fail(format!("invalid ResolveReadFence from Manager: {error}"));
+                    }
+                }
+            }
+        }
     }
 
     fn response(&self, response: rpc::IncomingResponse) {
@@ -169,7 +272,7 @@ impl Shared {
         &self,
         session: RpcSessionId,
         credits: &Arc<Credits>,
-        payload: wire::message::Payload,
+        payload: SubmissionPayload,
         kind: PendingKind,
         reply_to: Option<&ManagerReplyRoute>,
     ) -> Result<RequestSeq, EnqueueError> {
@@ -185,9 +288,19 @@ impl Shared {
             .expect("Manager reservation poisoned")
             .pop()
             .ok_or(EnqueueError::QueueFull)?;
-        let result = self.send(credit, payload);
+        let result = match payload {
+            SubmissionPayload::Request(payload) => {
+                self.send(credit, payload).map(CompletionSubmission::Queued)
+            }
+            SubmissionPayload::Completion(record) => {
+                self.rpc
+                    .queue_completion_record(credit, record, state.last_completion)
+            }
+        };
         match result {
-            Ok(sequence) => {
+            Ok(CompletionSubmission::Queued(sequence)) => {
+                state.last_completion =
+                    matches!(kind, PendingKind::Completion { .. }).then_some(sequence);
                 let old = state.pending.insert(
                     (session, sequence),
                     Pending {
@@ -197,6 +310,24 @@ impl Shared {
                     },
                 );
                 debug_assert!(old.is_none());
+                Ok(sequence)
+            }
+            Ok(CompletionSubmission::Appended { sequence, credit }) => {
+                let PendingKind::Completion { _credit, .. } = kind else {
+                    unreachable!("only a completion record can be appended");
+                };
+                let Some(Pending {
+                    kind: PendingKind::Completion { appended, .. },
+                    ..
+                }) = state.pending.get_mut(&(session, sequence))
+                else {
+                    unreachable!("the queued completion has a pending entry");
+                };
+                appended.push(AppendedCompletion {
+                    owner: Arc::downgrade(credits),
+                    rpc_credit: credit,
+                    _credit,
+                });
                 Ok(sequence)
             }
             Err(error) => {
@@ -361,9 +492,12 @@ fn operation_frame_size(
         CompletionKind::Put | CompletionKind::Upsert => {
             let slot = wire::SlotRef {
                 peer_id: u64::MAX,
-                slot_index: u64::MAX,
                 pool_epoch: u64::MAX,
-                slot_generation: u64::MAX,
+                segment_id: Some(wire::SegmentId {
+                    id: (1 << 63) - 1,
+                    allocation_authority: wire::AllocationAuthority::Nsclient as i32,
+                }),
+                allocation_serial: u64::MAX,
             };
             let commit = full_width_frame_size(P::CommitRequest(wire::CommitRequest {
                 object_id: object_id.clone(),
@@ -378,10 +512,6 @@ fn operation_frame_size(
                 request_kind: wire::PutRequestKind::Upsert as i32,
                 local_proposal: Some(Box::new(wire::SlotBufferRef {
                     slot_ref: Some(slot),
-                    segment_id: Some(wire::SegmentId {
-                        id: u64::MAX,
-                        allocation_authority: wire::AllocationAuthority::Nsclient as i32,
-                    }),
                     offset: u64::MAX,
                     length: u64::MAX,
                 })),
@@ -413,6 +543,7 @@ struct Reservation {
     shared: Arc<Shared>,
     session: RpcSessionId,
     credits: Arc<Credits>,
+    local_put_value_length: Mutex<Option<u64>>,
 }
 
 impl ManagerReservation for Reservation {
@@ -456,17 +587,46 @@ impl ManagerReservation for Reservation {
     ) -> Result<RequestSeq, EnqueueError> {
         use wire::message::Payload as P;
         let (payload, kind) = match request {
-            ManagerRequest::StartPut(request) => (
-                P::StartPutRequest(convert::start_put_request_to_wire(&request)),
-                PendingKind::StartPut {
-                    object_id: request.object_id().clone(),
-                    proposal: request.local_proposal().map(LocalSlotProposal::buffer),
-                },
-            ),
-            ManagerRequest::Commit(request) => (
-                P::CommitRequest(convert::commit_request_to_wire(&request)),
-                PendingKind::Commit,
-            ),
+            ManagerRequest::StartPut(request) => {
+                if request.local_proposal().is_some() {
+                    *self
+                        .local_put_value_length
+                        .lock()
+                        .expect("Manager reservation poisoned") = Some(request.value_length());
+                }
+                (
+                    P::StartPutRequest(convert::start_put_request_to_wire(&request)),
+                    PendingKind::StartPut {
+                        object_id: request.object_id().clone(),
+                        proposal: request.local_proposal().map(LocalSlotProposal::buffer),
+                    },
+                )
+            }
+            ManagerRequest::Commit(request) => {
+                let is_local = request
+                    .slot_ref()
+                    .segment_ref()
+                    .segment_id()
+                    .allocation_authority()
+                    == AllocationAuthority::NsClient;
+                let expected_local_value_length = if is_local {
+                    *self
+                        .local_put_value_length
+                        .lock()
+                        .expect("Manager reservation poisoned")
+                } else {
+                    None
+                };
+                (
+                    P::CommitRequest(convert::commit_request_to_wire(&request)),
+                    PendingKind::Commit {
+                        object_id: request.object_id().clone(),
+                        slot_ref: request.slot_ref(),
+                        is_local,
+                        expected_local_value_length,
+                    },
+                )
+            }
             ManagerRequest::AbortPut(request) => (
                 P::AbortPutRequest(convert::abort_put_request_to_wire(&request)),
                 PendingKind::AbortPut,
@@ -492,8 +652,13 @@ impl ManagerReservation for Reservation {
                 PendingKind::SizeQuery,
             ),
         };
-        self.shared
-            .submit(self.session, &self.credits, payload, kind, Some(reply_to))
+        self.shared.submit(
+            self.session,
+            &self.credits,
+            SubmissionPayload::Request(payload),
+            kind,
+            Some(reply_to),
+        )
     }
 
     fn write_failed(&self, failure: WriteFailed) -> Result<(), EnqueueError> {
@@ -501,7 +666,9 @@ impl ManagerReservation for Reservation {
             .submit(
                 self.session,
                 &self.credits,
-                wire::message::Payload::WriteFailed(convert::write_failed_to_wire(&failure)),
+                SubmissionPayload::Request(wire::message::Payload::WriteFailed(
+                    convert::write_failed_to_wire(&failure),
+                )),
                 PendingKind::WriteFailed,
                 None,
             )
@@ -514,8 +681,14 @@ impl ManagerReservation for Reservation {
             .submit(
                 self.session,
                 &self.credits,
-                wire::message::Payload::Completion(convert::completion_notif_to_wire(&[record])),
-                PendingKind::Completion { _credit: credit },
+                SubmissionPayload::Completion(wire::CompletionRecord {
+                    peer_id: record.peer_id().get(),
+                    acquire_seq_num: record.acquire_seq_num().get(),
+                }),
+                PendingKind::Completion {
+                    _credit: credit,
+                    appended: Vec::new(),
+                },
                 None,
             )
             .map(|_| ())
@@ -549,6 +722,7 @@ impl ManagerPort for Port {
             shared: self.shared.clone(),
             session,
             credits: Arc::new(Mutex::new(credits)),
+            local_put_value_length: Mutex::new(None),
         }))
     }
 }
@@ -645,7 +819,11 @@ impl ManagerConnection {
         }
     }
 
-    pub fn attach_router(&self, router: Arc<Router>) -> Result<(), ManagerConnectionError> {
+    pub fn attach_router(
+        &self,
+        router: Arc<Router>,
+        local_slots: Arc<LocalSlots>,
+    ) -> Result<(), ManagerConnectionError> {
         let mut state = self.shared.lock();
         if state.stopping || state.failure.is_some() {
             return Err(ManagerConnectionError::Stopped(
@@ -655,10 +833,11 @@ impl ManagerConnection {
                     .unwrap_or_else(|| "shutdown requested".into()),
             ));
         }
-        if state.router.is_some() {
+        if state.router.is_some() || state.local_slots.is_some() {
             return Err(ManagerConnectionError::RouterAlreadyAttached);
         }
         state.router = Some(router);
+        state.local_slots = Some(local_slots);
         tracing::debug!("business router attached");
         Ok(())
     }
@@ -694,19 +873,66 @@ impl Drop for ManagerConnection {
     }
 }
 
-fn reject_local_request(request: rpc::IncomingMessage) {
-    // TODO: Dispatch Local fence/release requests into the owning key shard.
-    // This integration advertises only Global segments and has no Local index.
-    let failure = || wire::GenericResponse {
+#[derive(Debug)]
+struct InstallFenceReply(rpc::Responder<wire::ReadFenceInstalled>);
+
+impl InstallFenceResponder for InstallFenceReply {
+    fn respond(self: Box<Self>, response: ReadFenceInstalled) {
+        let _ = self
+            .0
+            .respond(convert::read_fence_installed_to_wire(&response));
+    }
+
+    fn reject(self: Box<Self>, reason: &str) {
+        let _ = self.0.reject(wire::GenericResponse {
+            code: wire::GenericResponseCode::Failure as i32,
+            reason: reason.into(),
+        });
+    }
+}
+
+#[derive(Debug)]
+struct ResolveFenceReply(rpc::Responder<wire::ReadFenceResolved>);
+
+impl ResolveFenceResponder for ResolveFenceReply {
+    fn respond(self: Box<Self>, response: ReadFenceResolved) {
+        let _ = self
+            .0
+            .respond(convert::read_fence_resolved_to_wire(&response));
+    }
+}
+
+fn incoming_request_id(message: &rpc::IncomingMessage) -> rpc::RequestId {
+    match message {
+        rpc::IncomingMessage::InstallReadFence(request) => request.request_id,
+        rpc::IncomingMessage::ResolveReadFence(request) => request.request_id,
+        rpc::IncomingMessage::ReleaseAuthorization(request) => request.request_id,
+    }
+}
+
+fn reject_unattached(request: rpc::IncomingMessage) {
+    let failure = wire::GenericResponse {
         code: wire::GenericResponseCode::Failure as i32,
-        reason: "Local storage is not implemented by this NSClient".into(),
+        reason: "NSClient orchestration is not attached".into(),
     };
     let result = match request {
-        rpc::IncomingMessage::InstallReadFence(request) => request.responder.reject(failure()),
-        rpc::IncomingMessage::ResolveReadFence(request) => request.responder.reject(failure()),
-        rpc::IncomingMessage::ReleaseAuthorization(request) => request.responder.reject(failure()),
+        rpc::IncomingMessage::InstallReadFence(request) => request.responder.reject(failure),
+        rpc::IncomingMessage::ResolveReadFence(request) => request.responder.reject(failure),
+        rpc::IncomingMessage::ReleaseAuthorization(request) => request.responder.reject(failure),
     };
-    tracing::error!(?result, "Manager requested an unsupported Local operation");
+    tracing::debug!(
+        ?result,
+        "rejected Manager request before orchestration attach"
+    );
+}
+
+fn return_credit(owner: &Weak<Credits>, credit: RequestCredit) {
+    if let Some(owner) = owner.upgrade() {
+        owner
+            .lock()
+            .expect("Manager reservation poisoned")
+            .push(credit);
+    }
 }
 
 fn receive_response(shared: &Shared, response: rpc::IncomingResponse) {
@@ -773,11 +999,11 @@ fn receive_response(shared: &Shared, response: rpc::IncomingResponse) {
                     | PendingKind::CleanupCompletion
             )
         {
-            if let Some(owner) = pending.owner.upgrade() {
-                owner
-                    .lock()
-                    .expect("Manager reservation poisoned")
-                    .push(credit);
+            return_credit(&pending.owner, credit);
+            if let PendingKind::Completion { appended, .. } = pending.kind {
+                for member in appended {
+                    return_credit(&member.owner, member.rpc_credit);
+                }
             }
             return;
         }
@@ -840,6 +1066,38 @@ fn receive_response(shared: &Shared, response: rpc::IncomingResponse) {
             }
             _ => {
                 shared.fail("Manager accepted a Local proposal that was never sent");
+                return;
+            }
+        }
+    }
+    if let ManagerResponse::Commit(CommitResponse::Committed { publish }) = &response {
+        match &pending.kind {
+            PendingKind::Commit {
+                object_id,
+                slot_ref,
+                is_local: true,
+                expected_local_value_length,
+            } => match publish {
+                Some(publish)
+                    if publish.object_id() == object_id
+                        && publish.slot_ref() == *slot_ref
+                        && expected_local_value_length
+                            .is_none_or(|len| publish.value_length() == len) => {}
+                _ => {
+                    shared.fail("CommitResponse LocalPublish contradicts the committed Local PUT");
+                    return;
+                }
+            },
+            PendingKind::Commit {
+                is_local: false, ..
+            } => {
+                if publish.is_some() {
+                    shared.fail("CommitResponse carried LocalPublish for a Global commit");
+                    return;
+                }
+            }
+            _ => {
+                shared.fail("CommitResponse arrived for a non-commit request");
                 return;
             }
         }
@@ -939,7 +1197,7 @@ fn decode_response(
             convert::stable_metadata_query_response_from_wire(reply, limits)?,
         ),
         P::ClearResponse(reply) => {
-            ManagerResponse::Clear(convert::clear_response_from_wire(reply, limits)?)
+            ManagerResponse::Clear(convert::clear_response_from_wire(reply)?)
         }
         P::SizeQueryResponse(reply) => {
             ManagerResponse::SizeQuery(convert::size_query_response_from_wire(reply, limits)?)

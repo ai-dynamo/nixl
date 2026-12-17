@@ -11,7 +11,7 @@ mod waits;
 use common::Peer;
 use nixl_store_nsconnector::{
     CompletionStatus, Connector, CopyFunction, CopyMode, GetDisposition, ItemResult, LocalFailure,
-    RefusalDetail,
+    MemoryType, RefusalDetail,
 };
 use std::{
     sync::{
@@ -74,7 +74,7 @@ fn callback_and_context_destruction_cannot_reenter_their_own_attachment() {
         let own = a.clone();
         let other = b.clone();
         let nested = nested.clone();
-        Arc::new(move |source, destination| {
+        Arc::new(move |source, mut destination| {
             assert_eq!(
                 own.clear(b"recursive").wait().unwrap(),
                 ItemResult::Local(LocalFailure::Reentry)
@@ -88,14 +88,24 @@ fn callback_and_context_destruction_cannot_reenter_their_own_attachment() {
                 outcome: nested.clone(),
             });
             // SAFETY: closed attachment cannot dispatch; source remains valid here.
-            let refused =
-                unsafe { closed.submit_put(b"nested", source.as_ptr(), source.len(), context) };
+            let refused = unsafe {
+                closed.submit_put(
+                    b"nested",
+                    source.as_ptr(),
+                    source.len(),
+                    MemoryType::CpuDram,
+                    context,
+                )
+            };
             assert_eq!(
                 refused.wait().unwrap(),
                 ItemResult::Local(LocalFailure::Closed)
             );
             assert_eq!(*nested.lock().unwrap(), Some(Err(LocalFailure::Reentry)));
-            destination.copy_from_slice(source);
+            destination
+                .as_mut_slice()
+                .unwrap()
+                .copy_from_slice(source.as_slice().unwrap());
             Ok(())
         })
     };
@@ -136,10 +146,13 @@ fn clear_keeps_started_callback_grants_and_prevents_late_write_publication() {
         let (entered, starts) = mpsc::channel();
         let function: Arc<CopyFunction> = {
             let gate = gate.clone();
-            Arc::new(move |source, destination| {
+            Arc::new(move |source, mut destination| {
                 entered.send(()).unwrap();
                 wait(&gate);
-                destination.copy_from_slice(source);
+                destination
+                    .as_mut_slice()
+                    .unwrap()
+                    .copy_from_slice(source.as_slice().unwrap());
                 Ok(())
             })
         };
@@ -150,6 +163,7 @@ fn clear_keeps_started_callback_grants_and_prevents_late_write_publication() {
                     b"key",
                     source.as_ptr(),
                     source.len(),
+                    MemoryType::CpuDram,
                     source.clone(),
                     CopyMode::Callback(function),
                 ),
@@ -157,6 +171,7 @@ fn clear_keeps_started_callback_grants_and_prevents_late_write_publication() {
                     b"key",
                     source.as_ptr(),
                     source.len(),
+                    MemoryType::CpuDram,
                     source.clone(),
                     CopyMode::Callback(function),
                 ),
@@ -164,6 +179,7 @@ fn clear_keeps_started_callback_grants_and_prevents_late_write_publication() {
                     b"key",
                     destination.as_mut_ptr(),
                     destination.len(),
+                    MemoryType::CpuDram,
                     Arc::new(()),
                     CopyMode::Callback(function),
                 ),
@@ -235,11 +251,16 @@ fn callback_timeout_stops_at_ended_access_even_if_the_store_terminal_is_delayed(
     options.callback_timeout = Duration::from_millis(500);
     options.operation_timeout = Duration::from_secs(3);
     let connector = Connector::connect(options).unwrap();
-    let function: Arc<CopyFunction> = Arc::new(|source, destination| {
-        destination.copy_from_slice(source);
+    let function: Arc<CopyFunction> = Arc::new(|source, mut destination| {
+        destination
+            .as_mut_slice()
+            .unwrap()
+            .copy_from_slice(source.as_slice().unwrap());
         Ok(())
     });
-    connector.register_auto_copy(Some(function)).unwrap();
+    connector
+        .register_copy_fn(MemoryType::CpuDram, MemoryType::CpuDram, Some(function))
+        .unwrap();
     let mut destination = [0xa5; 12];
     struct Drain(Connector);
     impl Drop for Drain {
@@ -255,6 +276,7 @@ fn callback_timeout_stops_at_ended_access_even_if_the_store_terminal_is_delayed(
             b"seed",
             destination.as_mut_ptr(),
             destination.len(),
+            MemoryType::CpuDram,
             Arc::new(()),
         )
     };
@@ -301,8 +323,9 @@ fn registered_function_snapshots_use_one_worker_and_survive_dropped_observers() 
     let old: Arc<CopyFunction> = {
         let calls = calls.clone();
         let gate = gate.clone();
-        Arc::new(move |source, destination| {
+        Arc::new(move |source, mut destination| {
             let _keep = &alive;
+            let source = source.as_slice().unwrap();
             calls
                 .lock()
                 .unwrap()
@@ -311,30 +334,59 @@ fn registered_function_snapshots_use_one_worker_and_survive_dropped_observers() 
                 entered.send(()).unwrap();
                 wait(&gate);
             }
-            destination.copy_from_slice(source);
+            destination.as_mut_slice().unwrap().copy_from_slice(source);
             Ok(())
         })
     };
-    connector.register_auto_copy(Some(old)).unwrap();
+    connector
+        .register_copy_fn(MemoryType::CpuDram, MemoryType::CpuDram, Some(old))
+        .unwrap();
     // SAFETY: all source allocations remain owned through drain below.
-    let first = unsafe { connector.submit_put(b"one", bytes[0].as_ptr(), 1, bytes[0].clone()) };
+    let first = unsafe {
+        connector.submit_put(
+            b"one",
+            bytes[0].as_ptr(),
+            1,
+            MemoryType::CpuDram,
+            bytes[0].clone(),
+        )
+    };
     starts.recv_timeout(Duration::from_secs(3)).unwrap();
     // SAFETY: `bytes` keeps these immutable one-byte allocations alive through drain.
-    let second = unsafe { connector.submit_put(b"two", bytes[1].as_ptr(), 1, bytes[1].clone()) };
+    let second = unsafe {
+        connector.submit_put(
+            b"two",
+            bytes[1].as_ptr(),
+            1,
+            MemoryType::CpuDram,
+            bytes[1].clone(),
+        )
+    };
     let new: Arc<CopyFunction> = {
         let calls = calls.clone();
-        Arc::new(move |source, destination| {
+        Arc::new(move |source, mut destination| {
+            let source = source.as_slice().unwrap();
             calls
                 .lock()
                 .unwrap()
                 .push((1, source[0], std::thread::current().id()));
-            destination.copy_from_slice(source);
+            destination.as_mut_slice().unwrap().copy_from_slice(source);
             Ok(())
         })
     };
-    connector.register_auto_copy(Some(new)).unwrap();
+    connector
+        .register_copy_fn(MemoryType::CpuDram, MemoryType::CpuDram, Some(new))
+        .unwrap();
     // SAFETY: `bytes` keeps these immutable one-byte allocations alive through drain.
-    let third = unsafe { connector.submit_put(b"three", bytes[2].as_ptr(), 1, bytes[2].clone()) };
+    let third = unsafe {
+        connector.submit_put(
+            b"three",
+            bytes[2].as_ptr(),
+            1,
+            MemoryType::CpuDram,
+            bytes[2].clone(),
+        )
+    };
     drop(first);
     assert!(retained.upgrade().is_some());
     assert!(!destroyed.load(Ordering::Acquire));
@@ -366,7 +418,9 @@ fn registered_function_snapshots_use_one_worker_and_survive_dropped_observers() 
     assert!(calls.iter().all(|call| call.2 == calls[0].2));
     assert_ne!(calls[0].2, std::thread::current().id());
     drop(calls);
-    connector.register_auto_copy(None).unwrap();
+    connector
+        .register_copy_fn(MemoryType::CpuDram, MemoryType::CpuDram, None)
+        .unwrap();
     for (key, expected) in [(b"one".as_slice(), 1), (b"two", 2), (b"three", 3)] {
         let mut value = [0];
         connector.get(key, &mut value).outcome.unwrap();

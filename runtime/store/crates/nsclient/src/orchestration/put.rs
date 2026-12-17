@@ -242,7 +242,7 @@ impl PutOperation {
         let slot = ctx.propose_local(request.value_length());
         if let Some(slot) = &slot {
             // `LocalSlots` hands out only NsClient-authority slots at or
-            // above `SlotIndex::FIRST_LOCAL`, at least as long as the value.
+            // with a capacity at least as large as the value.
             let proposal = LocalSlotProposal::new(slot.proposal())
                 .expect("LocalSlots hands out only valid Local slot proposals");
             start = start
@@ -445,28 +445,58 @@ impl PutOperation {
                 Event::ManagerResponse(_, ManagerResponse::Commit(response)),
             ) => {
                 let outcome = match response {
-                    CommitResponse::Committed { publish } => {
-                        if let Some(publish) = publish {
-                            // Sending Local publications is not implemented.
-                            debug!(?operation, ?publish, "Local publication not sent");
+                    CommitResponse::Committed { publish } => match slot {
+                        // The accepted proposal covers the whole slot; the
+                        // connector is told the value's bytes, as for a Global
+                        // placement.
+                        Some(slot) => {
+                            let slot_ref = slot.slot_ref();
+                            let buffer = slot.proposal();
+                            let valid = publish.as_ref().is_some_and(|publish| {
+                                publish.object_id() == &self.object_id
+                                    && publish.slot_ref() == slot_ref
+                                    && publish.value_length() == self.value_length
+                            });
+                            let Some(publish) = publish.filter(|_| valid) else {
+                                error!(
+                                    ipc_session = operation.session_id().get(),
+                                    operation = operation.operation_id().get(),
+                                    expected_slot_ref = ?slot_ref,
+                                    expected_value_length = self.value_length,
+                                    "Local PUT CommitResponse lacked a matching LocalPublish"
+                                );
+                                return self.on_manager_lost(
+                                    ctx,
+                                    PutState::Committing {
+                                        placed,
+                                        slot: Some(slot),
+                                    },
+                                );
+                            };
+                            ctx.local_slots().bind(slot);
+                            ctx.publish_local(publish);
+                            Outcome::Stored(SlotBufferRef::new(
+                                slot_ref,
+                                buffer.offset(),
+                                self.value_length,
+                            ))
                         }
-                        match slot {
-                            // The accepted proposal covers the whole slot;
-                            // the connector is told the value's bytes, as
-                            // for a Global placement.
-                            Some(slot) => {
-                                let buffer = slot.proposal();
-                                ctx.local_slots().bind(slot);
-                                Outcome::Stored(SlotBufferRef::new(
-                                    buffer.slot_ref(),
-                                    buffer.segment_id(),
-                                    buffer.offset(),
-                                    self.value_length,
-                                ))
+                        None => {
+                            if let Some(publish) = publish {
+                                error!(
+                                    ipc_session = operation.session_id().get(),
+                                    operation = operation.operation_id().get(),
+                                    ?publish,
+                                    "Global PUT CommitResponse carried unexpected LocalPublish"
+                                );
+                                return self.on_manager_lost(
+                                    ctx,
+                                    PutState::Committing { placed, slot: None },
+                                );
                             }
-                            None => Outcome::Stored(placed.buffer),
+                            Outcome::Stored(placed.buffer)
                         }
-                    }
+                    },
                     CommitResponse::Cancelled => {
                         if let Some(slot) = slot {
                             ctx.local_slots().release_unpublished(slot);
@@ -1032,7 +1062,7 @@ impl PutOperation {
 mod tests {
     use nixl_store_types::api::CopySpec;
     use nixl_store_types::internal::{
-        AllocationAuthority, CommitError, CopyError, SegmentId, SlotIndex,
+        AllocationAuthority, CommitError, CopyError, LocalPublish, SegmentId,
         StableMetadataQueryRpcError, TransferError,
     };
 
@@ -1738,7 +1768,7 @@ mod tests {
             AllocationAuthority::NsClient
         );
         assert_eq!(proposal.slot_ref().slot_id().peer_id(), LOCAL_PEER);
-        assert!(proposal.slot_ref().slot_id().slot_index().get() >= SlotIndex::FIRST_LOCAL.get());
+        assert_eq!(proposal.slot_ref().allocation_serial().get(), 1);
         assert_eq!(slots(&rig), (1, 0, 0));
         assert!(staging_is_free(&rig.services.staging));
     }
@@ -1928,13 +1958,14 @@ mod tests {
             assert_commit(&effects, proposal.slot_ref());
             assert_eq!(slots(&rig), (1, 0, 0));
 
-            let effects = rig.retired(commit_answer(CommitResponse::Committed { publish: None }));
-            let stored = SlotBufferRef::new(
-                proposal.slot_ref(),
-                proposal.segment_id(),
-                proposal.offset(),
-                10,
-            );
+            let effects = rig.retired(commit_answer(CommitResponse::Committed {
+                publish: Some(LocalPublish::new(
+                    object_id(b"key"),
+                    proposal.slot_ref(),
+                    10,
+                )),
+            }));
+            let stored = SlotBufferRef::new(proposal.slot_ref(), proposal.offset(), 10);
             assert_completed(&effects, Outcome::Stored(stored));
             assert_eq!(slots(&rig), (0, 1, 0));
         }
@@ -1949,7 +1980,13 @@ mod tests {
             panic!("expected a commit, got {effects:?}");
         };
         assert_eq!(commit.base_version(), Some(base));
-        upsert.retired(commit_answer(CommitResponse::Committed { publish: None }));
+        upsert.retired(commit_answer(CommitResponse::Committed {
+            publish: Some(LocalPublish::new(
+                object_id(b"key"),
+                proposal.slot_ref(),
+                10,
+            )),
+        }));
         assert_eq!(slots(&upsert), (0, 1, 0));
     }
 
@@ -2329,5 +2366,91 @@ mod tests {
             assert!(manager_requests(&effects).is_empty());
             assert_local_free(&rig);
         }
+    }
+
+    #[test]
+    fn committed_local_put_emits_publish_local() {
+        for kind in [PutRequestKind::Put, PutRequestKind::Upsert] {
+            let mut rig = local_rig(kind);
+            let proposal = proposal(&rig);
+            let admission = match kind {
+                PutRequestKind::Put => accepted(proposal),
+                PutRequestKind::Upsert => accepted_update(proposal, remote_slot(20).slot_ref()),
+            };
+            rig.steps([admission, copied()]);
+
+            let publish = LocalPublish::new(object_id(b"key"), proposal.slot_ref(), 10);
+            let effects = rig.retired(commit_answer(CommitResponse::Committed {
+                publish: Some(publish.clone()),
+            }));
+            let stored = SlotBufferRef::new(proposal.slot_ref(), proposal.offset(), 10);
+            assert!(
+                matches!(
+                    &effects[..],
+                    [
+                        Effect::PublishLocal(emitted),
+                        Effect::Reply(ConnectorReply::Completed(Outcome::Stored(reported))),
+                    ] if *emitted == publish && *reported == stored
+                ),
+                "expected PublishLocal before Completed(Stored), got {effects:?}"
+            );
+            assert_eq!(slots(&rig), (0, 1, 0));
+        }
+    }
+
+    #[test]
+    fn contradictory_commit_response_orphans_local_slot_and_fails_session() {
+        // (a) Accepted Local PUT with absent LocalPublish or mismatched
+        // SlotRef, ObjectId, or value_length orphans the uncertain slot and
+        // reports ManagerSessionLost without emitting PublishLocal or Stored.
+        let bad_publications: [fn(SlotRef) -> Option<LocalPublish>; 4] = [
+            |_| None,
+            |_| {
+                Some(LocalPublish::new(
+                    object_id(b"key"),
+                    remote_slot(10).slot_ref(),
+                    10,
+                ))
+            },
+            |slot_ref| Some(LocalPublish::new(object_id(b"other"), slot_ref, 10)),
+            |slot_ref| Some(LocalPublish::new(object_id(b"key"), slot_ref, 11)),
+        ];
+        for bad_publish in bad_publications {
+            let mut rig = local_rig(PutRequestKind::Put);
+            let proposal = proposal(&rig);
+            rig.steps([accepted(proposal), copied()]);
+
+            let effects = rig.retired(commit_answer(CommitResponse::Committed {
+                publish: bad_publish(proposal.slot_ref()),
+            }));
+            assert!(
+                matches!(
+                    &effects[..],
+                    [Effect::Reply(ConnectorReply::Completed(
+                        Outcome::ManagerSessionLost
+                    ))]
+                ),
+                "expected only Completed(ManagerSessionLost), got {effects:?}"
+            );
+            assert_eq!(slots(&rig), (0, 0, 1));
+        }
+
+        // (b) Global PUT receiving Some(publish) reports ManagerSessionLost
+        // instead of Stored.
+        let slot = remote_slot(10);
+        let mut global = published(slot);
+        global.steps([copied(), transferred()]);
+        let effects = global.retired(commit_answer(CommitResponse::Committed {
+            publish: Some(LocalPublish::new(object_id(b"key"), slot.slot_ref(), 10)),
+        }));
+        assert!(
+            matches!(
+                &effects[..],
+                [Effect::Reply(ConnectorReply::Completed(
+                    Outcome::ManagerSessionLost
+                ))]
+            ),
+            "expected only Completed(ManagerSessionLost), got {effects:?}"
+        );
     }
 }
