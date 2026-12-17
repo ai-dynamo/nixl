@@ -290,7 +290,8 @@ NB_ARG_INT32(posix_kernel_queue_size, 256, "Kernel queue size for AIO and URING 
 NB_ARG_BOOL(posix_uring_dmabuf,
             false,
             "Do I/O straight to and from GPU memory with io_uring and dma-bufs (needs "
-            "--posix_api_type=URING, VRAM as the initiator segment, Linux 7.4 and ROCm)");
+            "--posix_api_type=URING, VRAM as the initiator segment, Linux 7.4 and a nixlbench "
+            "built with ROCm, which exports the GPU memory as a dma-buf)");
 
 // DOCA GPUNetIO options - only used when backend is DOCA GPUNetIO
 NB_ARG_STRING(
@@ -862,6 +863,14 @@ xferBenchConfig::loadParams(void) {
                           << XFERBENCH_POSIX_API_URING << std::endl;
                 return -1;
             }
+#if !HAVE_ROCM_DMABUF
+            if (posix_uring_dmabuf) {
+                std::cerr << "--posix_uring_dmabuf needs a nixlbench built with ROCm, which "
+                             "exports the GPU memory as a dma-buf"
+                          << std::endl;
+                return -1;
+            }
+#endif
         }
 
         // Load DOCA-specific configurations if backend is DOCA
