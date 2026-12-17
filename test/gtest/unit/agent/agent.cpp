@@ -25,6 +25,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -1892,6 +1893,17 @@ namespace agent {
             .WillOnce(testing::Return(NIXL_ERR_REMOTE_DISCONNECT));
         EXPECT_EQ(send("msg"), NIXL_ERR_REMOTE_DISCONNECT);
         EXPECT_EQ(monitor_->size(), 0u);
+    }
+
+    TEST_F(notifMonitorFixture, SendThatThrowsDoesNotHoldBackLaterOnes) {
+        EXPECT_CALL(engine(), genNotifWithCallback)
+            .WillOnce(testing::Throw(std::bad_alloc()))
+            .WillOnce(testing::Return(NIXL_SUCCESS));
+        EXPECT_THROW((void)send("thrown"), std::bad_alloc);
+        EXPECT_EQ(monitor_->size(), 0u);
+        ASSERT_EQ(send("sent"), NIXL_SUCCESS);
+        EXPECT_EQ(monitor_->waitAll(completions_, std::chrono::milliseconds::zero()), NIXL_SUCCESS);
+        EXPECT_THAT(completions_, testing::ElementsAre(notifCompletion(NIXL_SUCCESS)));
     }
 
     TEST_F(notifMonitorFixture, SendWithoutMonitorKeepsThePlainPath) {

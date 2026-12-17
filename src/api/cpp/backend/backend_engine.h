@@ -293,6 +293,7 @@ class nixlBackendEngine {
         // its send to callback, which must stay valid until then.
         // Returns NIXL_IN_PROG if the callback reports the status later, from any thread.
         // Any other return is the final status, and the callback is then never called.
+        // It may throw only before it starts the send.
         // Needed by backends with the NOTIF and COMPLETION capabilities.
         virtual nixl_status_t
         genNotifWithCallback(const std::string &remote_agent,

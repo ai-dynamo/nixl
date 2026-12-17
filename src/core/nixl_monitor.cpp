@@ -73,7 +73,17 @@ nixlCompletionMonitor::impl::genNotif(const nixlBackendEngine &engine,
     notifs_.push_back(notif);
     // The backend can report the send before genNotifWithCallback returns
     notif->hold(notif);
-    const nixl_status_t status = engine.genNotifWithCallback(remote_agent, msg, *notif);
+    nixl_status_t status;
+    try {
+        status = engine.genNotifWithCallback(remote_agent, msg, *notif);
+    }
+    catch (...) {
+        // A backend throws only before it starts the send, so nothing will call back
+        notif->hold(nullptr);
+        notifs_.pop_back();
+        throw;
+    }
+
     if (status < 0) {
         // Nothing to report: the caller gets the error from genNotif
         notif->hold(nullptr);
