@@ -16,9 +16,10 @@
  * limitations under the License.
  */
 
-// LibfabricUtils::getNextXferId() from several threads across wraparound: each thread draws one
-// cycle of NIXL_XFER_ID_MASK ids, so every id of 1..NIXL_XFER_ID_MASK must be drawn exactly
-// kThreads times and 0 never.
+// LibfabricUtils::getNextXferId() across wraparound. Drawn in sequence over two cycles, each id
+// must follow the previous one (65535 is followed by 1). Then kThreads threads each draw one cycle
+// of NIXL_XFER_ID_MASK ids, so every id of 1..NIXL_XFER_ID_MASK must be drawn exactly kThreads
+// times and 0 never.
 
 #include "libfabric/libfabric_common.h"
 #include "common/nixl_log.h"
@@ -32,10 +33,24 @@
 namespace {
 constexpr uint32_t kThreads = 8;
 constexpr uint32_t kIdsPerCycle = NIXL_XFER_ID_MASK;
-} // namespace
 
 int
-main() {
+checkSequence() {
+    uint16_t prev = LibfabricUtils::getNextXferId();
+    for (uint32_t i = 0; i < 2 * kIdsPerCycle; ++i) {
+        const uint16_t id = LibfabricUtils::getNextXferId();
+        if (id != prev % kIdsPerCycle + 1) {
+            NIXL_ERROR << "XFER_ID " << id << " followed " << prev << ", expected "
+                       << prev % kIdsPerCycle + 1;
+            return 1;
+        }
+        prev = id;
+    }
+    return 0;
+}
+
+int
+checkConcurrent() {
     std::vector<std::atomic<uint32_t>> draws(kIdsPerCycle + 1);
     std::latch start(kThreads);
     std::vector<std::thread> threads;
@@ -64,6 +79,13 @@ main() {
             break;
         }
     }
+    return rc;
+}
+} // namespace
+
+int
+main() {
+    const int rc = checkSequence() | checkConcurrent();
     if (rc == 0) {
         NIXL_INFO << "xfer_id_test OK";
     }
