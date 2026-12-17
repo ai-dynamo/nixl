@@ -70,10 +70,10 @@ Each operation is timed independently.
 
 Five steps: start etcd, export the etcd variables, generate a workload, launch the ranks, read the table.
 
-Run the Python commands below from the KVBench directory in the
-[Docker container](#docker) or in the [host Python environment](#python).
-For Docker, start etcd on the host and set the etcd variables in the container
-shell before launching the ranks.
+For the single-node example, run the Python commands from the KVBench directory
+in the [Docker container](#docker) or in the [host Python environment](#python).
+With Docker, start etcd on the host and export the etcd variables inside the
+container before launching the ranks.
 
 #### Step 1 — Start an etcd server
 
@@ -146,7 +146,11 @@ done
 wait
 ```
 
-**Multi-node with Slurm**, 2 nodes x 8 ranks = the 16 ranks of step 3:
+**Multi-node with Slurm on the host.** Run this example from the
+[host Python environment](#python) in the KVBench directory. Make the KVBench
+checkout, Python environment, and generated workload available at the same
+paths on each node. Launch the 16 ranks from step 3 across two nodes with eight
+GPUs each.
 
 ```bash
 export NIXL_ETCD_ENDPOINTS="http://<etcd-host>:2379"
@@ -228,7 +232,7 @@ docker run --rm nixlbench:kvbench python3 main.py --help
 
 To run the examples for GPU workloads, open a shell in the container on the
 Linux benchmark host. The bind mount keeps generated workloads and results
-available on the host after the container exits:
+available on the host after the container exits.
 
 ```bash
 mkdir -p kvbench-output
@@ -237,11 +241,19 @@ docker run --rm -it --gpus all --network host \
     nixlbench:kvbench bash
 ```
 
-Run the Python examples in that shell. Use `/output/workload` for
-`--results-dir`, pass `/output/workload/metadata.yaml` to the runner, and set
-`--json-output-path /output/results.json` to save the results. For multi-node
-runs, make the generated workload files available at the same path on every
-rank and use an etcd address reachable from every node.
+For the single-node quickstart, run the Python commands in that shell. Use
+`/output/workload` for `--results-dir`, pass `/output/workload/metadata.yaml` to
+the runner, and set `--json-output-path /output/results.json` to save the results.
+
+For InfiniBand or RoCE transfers, add `--device=/dev/infiniband` and
+`--ulimit memlock=-1` to the Docker command on each node. Run `ibv_devinfo -l`
+inside the container to confirm that it can see the expected RDMA adapter.
+
+For containerized Slurm jobs, use the cluster's
+[container integration](https://slurm.schedmd.com/containers.html) to launch
+the image on every rank and mount the workload and output paths consistently.
+Pass through the RDMA devices for RDMA jobs. Use an etcd address reachable from
+all nodes.
 
 ### Python
 
