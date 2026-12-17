@@ -696,7 +696,7 @@ nixl_capi_opt_args_set_trace_context(nixl_capi_opt_args_t args, const void *data
     }
 
     try {
-        args->args.traceContext.assign((const char *)data, len);
+        args->args.trace.context.assign((const char *)data, len);
         return NIXL_CAPI_SUCCESS;
     }
     catch (...) {
@@ -711,7 +711,7 @@ nixl_capi_opt_args_get_trace_context(nixl_capi_opt_args_t args, void **data, siz
     }
 
     try {
-        return nixl_capi_blob_to_buffer(args->args.traceContext, data, len);
+        return nixl_capi_blob_to_buffer(args->args.trace.context, data, len);
     }
     catch (...) {
         return NIXL_CAPI_ERROR_BACKEND;
@@ -725,7 +725,7 @@ nixl_capi_opt_args_set_trace_baggage(nixl_capi_opt_args_t args, const void *data
     }
 
     try {
-        args->args.traceBaggage.assign((const char *)data, len);
+        args->args.trace.baggage.assign((const char *)data, len);
         return NIXL_CAPI_SUCCESS;
     }
     catch (...) {
@@ -740,7 +740,7 @@ nixl_capi_opt_args_get_trace_baggage(nixl_capi_opt_args_t args, void **data, siz
     }
 
     try {
-        return nixl_capi_blob_to_buffer(args->args.traceBaggage, data, len);
+        return nixl_capi_blob_to_buffer(args->args.trace.baggage, data, len);
     }
     catch (...) {
         return NIXL_CAPI_ERROR_BACKEND;

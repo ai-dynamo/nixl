@@ -98,11 +98,11 @@ runtime**.
 - With `-Dwith_trace=false` no tracing is compiled: the facade's sources leave `libnixl` and
   `libnixl_build`, and every hook the agent and the data plugins call is an empty inline
   stub, so a request holds no trace state and UCX records no phase. The API stays and does
-  nothing: `getXferTraceInfo()` returns `NIXL_ERR_NOT_FOUND`, and a supplied `traceContext`
-  is ignored, though a post given only one still keeps its notification. An agent asked to
-  trace, by `NIXL_TRACE_BACKENDS` naming a backend or by running under Nsight Systems, logs
-  one warning that nothing is traced. UCX notifications go out in the older format, and a
-  peer's trace tags are skipped.
+  nothing: `getXferTraceInfo()` returns `NIXL_ERR_NOT_FOUND`, and a supplied
+  `trace.context` is ignored, though a post given only one still keeps its notification.
+  An agent asked to trace, by `NIXL_TRACE_BACKENDS` naming a backend or by running under
+  Nsight Systems, logs one warning that nothing is traced. UCX notifications go out in the
+  older format, and a peer's trace tags are skipped.
 - The tracing core builds as `libtrace_core.so` under `src/plugins/tracing/core/`,
   installed alongside the other NIXL plugins; a package that ships tracing ships it too.
   An agent asked to trace without it logs one warning and traces nothing.
@@ -338,7 +338,7 @@ identity.
 ### Joining an application's trace
 
 An application joins a request to its own trace by passing its span's trace context to
-`createXferReq` or `makeXferReq` in `nixl_opt_args_t::traceContext`, either as a W3C
+`createXferReq` or `makeXferReq` in `nixl_opt_args_t::trace.context`, either as a W3C
 `traceparent` or as the 26-byte record UCX carries: byte 0 the version (1), byte 1 the
 flags, bytes 2–17 the trace id and bytes 18–25 the span id. The request's span,
 `nixl::xferReq`, then takes that trace id and flags, a span id of its own and the
@@ -363,25 +363,25 @@ nothing; without one, `genNotif` records its span as before, and the notificatio
 carries no context.
 
 From Python, `initialize_xfer`, `make_prepped_xfer`, `transfer` and `send_notif` take it
-as `trace_context`, a `traceparent` string or the record as bytes; from Rust,
-`OptArgs::set_trace_context` sets it for any of the four calls. A post whose options
-carry only a context or baggage keeps the request's notification, as any options do that
-carry no notification of their own; one they carry replaces it, for that post and every
-later one.
+as the `traceparent` entry of their `trace` dict, the W3C headers as OpenTelemetry's
+`inject()` writes them, ignoring any other entry; from Rust, `OptArgs::set_trace_context`
+sets it for any of the four calls. A post whose options carry only a context or baggage
+keeps the request's notification, as any options do that carry no notification of their
+own; one they carry replaces it, for that post and every later one.
 
 ### An application's baggage
 
 An application can pass its W3C `baggage`, the key/value pairs it propagates with its
-trace, in `nixl_opt_args_t::traceBaggage` to the same four calls. NIXL records it
+trace, in `nixl_opt_args_t::trace.baggage` to the same four calls. NIXL records it
 verbatim as the `nixl.baggage` attribute of the request's spans, of each post's
 `nixl::postXferReq.write` or `.read` and of `nixl::genNotif`; a post without baggage of
 its own takes the request's. UCX sends a post's or notification's baggage in a `tbag`
 tag (see "Backend phases"), and the receiver records it on `nixl::notif.received`.
 Only a sampled request, post or notification records or sends it, and `genNotif` only
 under a sampled context of its own. NIXL accepts up to 8192 bytes of printable ASCII;
-anything else is ignored, and the agent logs the first such value at WARN. From Python
-the four calls take it as `trace_baggage`; from Rust, `OptArgs::set_trace_baggage` sets
-it.
+anything else is ignored, and the agent logs the first such value at WARN. From Python the
+four calls take it as the `baggage` entry of their `trace` dict; from Rust,
+`OptArgs::set_trace_baggage` sets it.
 
 ### Where a backend's trace state comes from
 
@@ -396,9 +396,9 @@ identity current on that thread, and a backend reads it from its sink:
   context, runs on the calling thread, so a backend that needs it later, at completion
   or on another thread, copies it during the call.
 - Outside those calls, on any other thread, or during another agent's call, it returns
-  null, as it does inside a `genNotif` without a context, even one made during another
-  call of its own agent. Reading it at the wrong time is not an error, so a mistake shows
-  only as a call that is not traced.
+  null, as it does inside a `genNotif` without a context or an unsampled request's call,
+  even one made during another call of its own agent. Reading it at the wrong time is not
+  an error, so a mistake shows only as a call that is not traced.
 - The current identity lives with the tracer, and the notification's trace tags also
   go through the sink, so a plugin holds no tracing state of its own and traces in a
   build with `-Ddefault_library=static` too.
@@ -500,21 +500,23 @@ UCX is the first such carrier. For a sampled request `addTraceTags()` appends th
 26-byte record as a `tctx` tag after the notification's `name` and `msg`, then, when the
 request has an id, a 16-byte `treq` tag: the request id and the post's execution
 number, each 8 bytes little-endian, and, when the post or notification carries baggage,
-a `tbag` tag with it. An older receiver stops reading after the tags it
-knows, so it is unaffected; unsampled requests add nothing, and `genNotif` adds only
-`tctx`, for a sampled context the application supplied (see "Joining an application's
-trace"). When the
-notification arrives at an agent with tracing on, UCX records `nixl::notif.received`
+a `tbag` tag with it. An older receiver stops reading after the tags it knows, so it is
+unaffected; unsampled requests add nothing, and `genNotif`, for a sampled context the
+application supplied, adds `tctx` and, with baggage, `tbag`, but no `treq`, since it has
+no request (see "Joining an application's trace"). When the notification arrives at an
+agent with tracing on, UCX records `nixl::notif.received`
 under the sender's context, with `nixl.remote_agent` naming the sender, from `treq` the
 sender's `nixl.xfer_request_id` and `nixl.xfer_execution`, and from `tbag` its
 `nixl.baggage`; a missing or malformed `treq` costs the event only the pair, and a
 `tbag` NIXL would not accept only the baggage. UCX records it inside the active-message
 callback that receives the notification, so that it precedes the notification's
 delivery through `getNotifs`; recording there allocates nothing. An agent with tracing off
-skips the tags without reading them. The event's context thus holds the request's trace id
-and the span id of the sender's `nixl::postXferReq.write` or `.read` span, the event's
-remote parent, and the event carries the same request id and execution number as the
-sender's records of that post, so its correlation id is that span's.
+skips the tags without reading them. The event's context thus holds the trace id and the
+span id of the sender's span, the event's remote parent: its `nixl::postXferReq.write` or
+`.read` for a transfer's notification, its `nixl::genNotif` for a `genNotif`'s. With an
+intact `treq` the event also carries the same request id and execution number as the
+sender's records of that post, so its correlation id is that span's; a `genNotif`'s event
+has no request id.
 Writes and reads without a notification give the receiver nothing to observe, so
 they are traced on the sender only.
 

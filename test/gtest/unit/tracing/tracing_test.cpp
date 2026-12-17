@@ -210,14 +210,14 @@ public:
     }
 
     void
-    pushContext(const nixl::trace::TraceIdentity &identity) override {
+    pushContext(const nixl::trace::TraceIdentity &identity) noexcept override {
         log_->pushedContexts.push_back(identity.context);
         log_->pushedRequestIds.push_back(*identity.requestId);
         log_->activeContexts.push_back(identity.context);
     }
 
     void
-    popContext() override {
+    popContext() noexcept override {
         ASSERT_FALSE(log_->activeContexts.empty());
         log_->poppedContexts.push_back(log_->activeContexts.back());
         log_->activeContexts.pop_back();
@@ -349,10 +349,10 @@ public:
     }
 
     void
-    pushContext(const nixl::trace::TraceIdentity &) override {}
+    pushContext(const nixl::trace::TraceIdentity &) noexcept override {}
 
     void
-    popContext() override {}
+    popContext() noexcept override {}
 
     [[nodiscard]] std::string_view
     name() const noexcept override {
@@ -406,10 +406,10 @@ public:
     }
 
     void
-    pushContext(const nixl::trace::TraceIdentity &) override {}
+    pushContext(const nixl::trace::TraceIdentity &) noexcept override {}
 
     void
-    popContext() override {}
+    popContext() noexcept override {}
 
     [[nodiscard]] std::string_view
     name() const noexcept override {
@@ -853,7 +853,7 @@ TEST(Tracing, ScopeUnderMacroRecordsTheSuppliedContextsChild) {
 
     {
         nixl_opt_args_t options;
-        options.traceContext = supplied;
+        options.trace.context = supplied;
         NIXL_TRACE_SCOPE_UNDER(notif,
                                tracer.get(),
                                &options,
@@ -882,9 +882,9 @@ TEST(Tracing, ScopeUnderMacroIsAPlainSpanWithoutAUsableContext) {
     CallLog a, b;
     auto tracer = makeMockTracer(a, b);
     nixl_opt_args_t unsampled;
-    unsampled.traceContext = nixl::trace::formatTraceparent(testContext(0x62, 0x00));
+    unsampled.trace.context = nixl::trace::formatTraceparent(testContext(0x62, 0x00));
     nixl_opt_args_t neither;
-    neither.traceContext = "neither";
+    neither.trace.context = "neither";
     int evaluations = 0;
 
     {
@@ -936,7 +936,7 @@ TEST(Tracing, ScopeUnderMacroEvaluatesItsTracerAndOptionsOnce) {
     CallLog a, b;
     auto tracer = makeMockTracer(a, b);
     nixl_opt_args_t sampled;
-    sampled.traceContext = nixl::trace::formatTraceparent(testContext(0x63));
+    sampled.trace.context = nixl::trace::formatTraceparent(testContext(0x63));
     int tracers = 0;
     int options = 0;
     const auto tracerOf = [&tracers](nixl::trace::Tracer *chosen) {
@@ -1165,6 +1165,13 @@ TEST(Tracing, RequestedBackendWithoutPluginIsInert) {
 
 // Cross-thread correlation: push/pop must fan out to every backend, so a
 // context set at the request boundary reaches all active backends.
+static_assert(noexcept(std::declval<nixl::trace::Tracer &>().pushContext(
+    std::declval<const nixl::trace::TraceIdentity &>())));
+static_assert(noexcept(std::declval<nixl::trace::Tracer &>().popContext()));
+static_assert(noexcept(std::declval<nixl::trace::TraceBackend &>().pushContext(
+    std::declval<const nixl::trace::TraceIdentity &>())));
+static_assert(noexcept(std::declval<nixl::trace::TraceBackend &>().popContext()));
+
 TEST(Tracing, ContextFansOutToAllBackends) {
     CallLog a, b;
     auto tracer = makeMockTracer(a, b);
@@ -1389,7 +1396,7 @@ TEST(Tracing, RequestJoinsTheCallScopesContext) {
     const auto tracer = makeMockTracer(a, b, 0.0);
     const auto parent = testContext(0x3f, 0x01);
     nixl_opt_args_t options;
-    options.traceContext = nixl::trace::formatTraceparent(parent);
+    options.trace.context = nixl::trace::formatTraceparent(parent);
 
     const nixl::trace::CallScope call(tracer.get(), &options);
     const nixlXferReqH request("remote", NIXL_WRITE, DRAM_SEG, DRAM_SEG, 0, nullptr);
@@ -1403,7 +1410,7 @@ TEST(Tracing, SampledRequestTakesTheCallsBaggageAndItsPostsInheritIt) {
     CallLog a, b;
     const auto tracer = makeMockTracer(a, b, 1.0);
     nixl_opt_args_t options;
-    options.traceBaggage = "tenant=a,job=7";
+    options.trace.baggage = "tenant=a,job=7";
     const nixl::trace::CallScope call(tracer.get(), &options);
     nixl::trace::Traceable traced;
 
@@ -1420,7 +1427,7 @@ TEST(Tracing, UnsampledRequestKeepsNoBaggage) {
     CallLog a, b;
     const auto tracer = makeMockTracer(a, b, 0.0);
     nixl_opt_args_t options;
-    options.traceBaggage = "tenant=a";
+    options.trace.baggage = "tenant=a";
     const nixl::trace::CallScope call(tracer.get(), &options);
     nixl::trace::Traceable traced;
 
@@ -1434,7 +1441,7 @@ TEST(Tracing, BaggageNixlCannotCarryIsIgnoredOnce) {
     CallLog a, b;
     const auto tracer = makeMockTracer(a, b, 1.0);
     nixl_opt_args_t options;
-    options.traceBaggage = std::string(nixl::trace::maxBaggageSize + 1, 'k');
+    options.trace.baggage = std::string(nixl::trace::maxBaggageSize + 1, 'k');
     const nixl::trace::CallScope call(tracer.get(), &options);
     nixl::trace::Traceable traced;
 
@@ -1451,14 +1458,14 @@ TEST(Tracing, RequestPostAndNotificationSpansRecordTheirBaggage) {
     CallLog a, b;
     const auto tracer = makeMockTracer(a, b, 1.0);
     nixl_opt_args_t options;
-    options.traceBaggage = "tenant=a";
+    options.trace.baggage = "tenant=a";
     const nixl::trace::CallScope call(tracer.get(), &options);
     nixl::trace::Traceable traced;
     nixl_opt_args_t post_args;
-    post_args.traceBaggage = "step=2";
+    post_args.trace.baggage = "step=2";
     nixl_opt_args_t notif_options;
-    notif_options.traceContext = nixl::trace::formatTraceparent(testContext(0x64));
-    notif_options.traceBaggage = "notif=1";
+    notif_options.trace.context = nixl::trace::formatTraceparent(testContext(0x64));
+    notif_options.trace.baggage = "notif=1";
 
     {
         NIXL_TRACE_REQUEST_SPAN(request, traced, nixl::trace::Record::CreateXferReq);
@@ -1486,7 +1493,7 @@ TEST(Tracing, ScopesMakeTheirBaggageCurrentForTheBackend) {
     const auto tracer = makeMockTracer(a, b, 1.0);
     const auto sink = tracer->makeSink("test", {});
     nixl_opt_args_t options;
-    options.traceBaggage = "tenant=a";
+    options.trace.baggage = "tenant=a";
     const nixl::trace::CallScope call(tracer.get(), &options);
     nixl::trace::Traceable traced;
 
@@ -1544,6 +1551,30 @@ TEST(Tracing, ScopeUnderWithoutAContextHidesTheOuterScope) {
         NIXL_TRACE_SCOPE_UNDER(notif, tracer.get(), nullptr, nixl::trace::Record::GenNotif);
         EXPECT_EQ(sink->currentIdentity(), nullptr);
         EXPECT_FALSE(nixlBackendPostTrace{sink.get()}.active());
+        EXPECT_TRUE(sink->currentBaggage().empty());
+    }
+    EXPECT_TRUE(nixlBackendPostTrace{sink.get()}.active());
+    EXPECT_EQ(sink->currentBaggage(), "tenant=a");
+}
+
+TEST(Tracing, UnsampledRequestCallsHideTheOuterScope) {
+    CallLog a, b;
+    const auto tracer = makeMockTracer(a, b, 1.0);
+    const auto sink = tracer->makeSink("test", {});
+    const nixl::trace::TraceIdentity outer{testContext(0x34), nixl::trace::RequestId{0x3434}, 1};
+    const nixl::trace::Scope scope(tracer.get(), outer, "tenant=a");
+    nixl::trace::Traceable unsampled{tracer.get(),
+                                     {testContext(0x35, 0x00), nixl::trace::RequestId{0x35}}};
+    ASSERT_TRUE(nixlBackendPostTrace{sink.get()}.active());
+
+    {
+        NIXL_TRACE_REQUEST_SPAN(release, unsampled, nixl::trace::Record::ReleaseXferReq);
+        EXPECT_EQ(sink->currentIdentity(), nullptr);
+        EXPECT_TRUE(sink->currentBaggage().empty());
+    }
+    {
+        NIXL_TRACE_POST_SPAN(post, unsampled, nullptr, nixl::trace::Record::PostXferReqWrite);
+        EXPECT_EQ(sink->currentIdentity(), nullptr);
         EXPECT_TRUE(sink->currentBaggage().empty());
     }
     EXPECT_TRUE(nixlBackendPostTrace{sink.get()}.active());

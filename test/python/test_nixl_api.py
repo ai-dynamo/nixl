@@ -803,7 +803,7 @@ requires_nvtx_plugin = pytest.mark.skipif(
 
 
 @contextlib.contextmanager
-def _xfer_handle(backend_name, prepped=False, trace_context="", trace_baggage=""):
+def _xfer_handle(backend_name, prepped=False, trace=None):
     agent, target = (
         nixl_agent(
             str(uuid.uuid4()), nixl_conf=nixl_agent_config(backends=[backend_name])
@@ -824,8 +824,7 @@ def _xfer_handle(backend_name, prepped=False, trace_context="", trace_baggage=""
             [0],
             remote,
             [0],
-            trace_context=trace_context,
-            trace_baggage=trace_baggage,
+            trace=trace,
         )
     else:
         handle = agent.initialize_xfer(
@@ -833,8 +832,7 @@ def _xfer_handle(backend_name, prepped=False, trace_context="", trace_baggage=""
             agent.get_xfer_descs(src),
             agent.get_xfer_descs(dst),
             target.name,
-            trace_context=trace_context,
-            trace_baggage=trace_baggage,
+            trace=trace,
         )
     try:
         yield agent, handle
@@ -843,10 +841,8 @@ def _xfer_handle(backend_name, prepped=False, trace_context="", trace_baggage=""
         agent.remove_remote_agent(target.name)
 
 
-def _post_to_done(agent, handle, trace_context="", trace_baggage=""):
-    state = agent.transfer(
-        handle, trace_context=trace_context, trace_baggage=trace_baggage
-    )
+def _post_to_done(agent, handle, trace=None):
+    state = agent.transfer(handle, trace=trace)
     deadline = time.monotonic() + 5
     while state == "PROC" and time.monotonic() < deadline:
         state = agent.check_xfer_state(handle)
@@ -948,25 +944,15 @@ def test_xfer_trace_info_is_a_read_only_snapshot(monkeypatch, backend_name):
 _APPLICATION = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
 
 
-def _application_record():
-    match = _TRACEPARENT.fullmatch(_APPLICATION)
-    return (
-        bytes([1, 1])
-        + bytes.fromhex(match["trace_id"])
-        + bytes.fromhex(match["span_id"])
-    )
-
-
 @requires_nvtx_plugin
 @pytest.mark.parametrize("prepped", [False, True])
-@pytest.mark.parametrize("form", ["traceparent", "record"])
-def test_xfer_joins_a_supplied_trace_context(monkeypatch, backend_name, prepped, form):
+def test_xfer_joins_a_supplied_trace_context(monkeypatch, backend_name, prepped):
     monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
     monkeypatch.setenv("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1")
     monkeypatch.setenv("NIXL_TRACE_SAMPLE_RATIO", "0")
-    supplied = _APPLICATION if form == "traceparent" else _application_record()
+    carrier = {"traceparent": _APPLICATION, "tracestate": "congo=t61rcWkgMzE"}
     application = _TRACEPARENT.fullmatch(_APPLICATION)
-    with _xfer_handle(backend_name, prepped, supplied) as (agent, handle):
+    with _xfer_handle(backend_name, prepped, carrier) as (agent, handle):
         created = _TRACEPARENT.fullmatch(_trace_info(agent, handle)[2])
     assert created and created["trace_id"] == application["trace_id"]
     assert created["span_id"] != application["span_id"]
@@ -981,7 +967,7 @@ def test_transfer_joins_a_supplied_trace_context(monkeypatch, backend_name):
     application = _TRACEPARENT.fullmatch(_APPLICATION)
     with _xfer_handle(backend_name) as (agent, handle):
         request = _TRACEPARENT.fullmatch(_trace_info(agent, handle)[2])
-        _post_to_done(agent, handle, _APPLICATION)
+        _post_to_done(agent, handle, {"traceparent": _APPLICATION})
         joined = _TRACEPARENT.fullmatch(_trace_info(agent, handle)[2])
         _post_to_done(agent, handle)
         own = _TRACEPARENT.fullmatch(_trace_info(agent, handle)[2])
@@ -1009,8 +995,7 @@ def test_send_notif_takes_a_trace_context(monkeypatch, backend_name, named_backe
             target.name,
             b"traced",
             backend=backend_name if named_backend else None,
-            trace_context=_APPLICATION,
-            trace_baggage="tenant=a",
+            trace={"traceparent": _APPLICATION, "baggage": "tenant=a"},
         )
         while not target.check_remote_xfer_done(agent.name, b"traced"):
             pass
@@ -1025,12 +1010,12 @@ def test_xfer_takes_a_trace_baggage(monkeypatch, backend_name, prepped):
     monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
     monkeypatch.setenv("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1")
     monkeypatch.setenv("NIXL_TRACE_SAMPLE_RATIO", "1")
-    with _xfer_handle(backend_name, prepped, trace_baggage="tenant=a") as (
+    with _xfer_handle(backend_name, prepped, {"baggage": "tenant=a"}) as (
         agent,
         handle,
     ):
         _post_to_done(agent, handle)
-        _post_to_done(agent, handle, trace_baggage="step=2")
+        _post_to_done(agent, handle, {"baggage": "step=2"})
 
 
 def test_xfer_trace_info_binding_rejects_a_null_handle(one_empty_agent):

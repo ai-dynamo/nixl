@@ -113,10 +113,10 @@ public:
     beginContextSpan(Name name, Kind kind, const TraceIdentity &identity) override;
 
     void
-    pushContext(const TraceIdentity &identity) override;
+    pushContext(const TraceIdentity &identity) noexcept override;
 
     void
-    popContext() override;
+    popContext() noexcept override;
 
     void
     emitSpan(Name name, Kind kind, nixlTime::us_t start) override;
