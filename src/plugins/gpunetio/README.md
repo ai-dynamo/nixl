@@ -61,7 +61,7 @@ or `auto`. The default is 2, the rows one basic block holds, both through the
 plugin option defaults and when a caller creates the backend directly without
 the key. `auto` (14, the most one WQE holds, limited by the maximum transfer
 size) opts into the larger gather. The NIC splits each WRITE into MTU-size
-packets. Set it at backend creation. Values above 2 use manually built WQEs
+packets. Set it at backend creation. An effective gather of more than two rows uses manually built WQEs
 with more segments than the QP's configured send SGE count. Their support
 depends on the SDK and device; validate this configuration on the target system.
 
