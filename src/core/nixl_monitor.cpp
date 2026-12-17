@@ -69,12 +69,15 @@ nixlCompletionMonitor::impl::genNotif(const nixlBackendEngine &engine,
                                       const std::string &remote_agent,
                                       const nixl_blob_t &msg) {
     auto notif = std::make_shared<nixlNotifReqH>(*this);
+    // Attached before the send starts, so that the destructor can always detach it
+    notifs_.push_back(notif);
     // The backend can report the send before genNotifWithCallback returns
     notif->hold(notif);
     const nixl_status_t status = engine.genNotifWithCallback(remote_agent, msg, *notif);
     if (status < 0) {
         // Nothing to report: the caller gets the error from genNotif
         notif->hold(nullptr);
+        notifs_.pop_back();
         return status;
     }
 
@@ -82,7 +85,6 @@ nixlCompletionMonitor::impl::genNotif(const nixlBackendEngine &engine,
         // The backend does not call back after a final status
         notif->completed(status);
     }
-    notifs_.push_back(std::move(notif));
     return NIXL_SUCCESS;
 }
 
