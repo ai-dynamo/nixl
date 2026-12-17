@@ -15,8 +15,7 @@ cute_llvm_path = get_option('cute_llvm_path')
 foreach tool : ['clang++', 'opt']
   find_program(cute_llvm_path / tool)
 endforeach
-cute_llvm_as = get_option('cute_llvm_as')
-find_program(cute_llvm_as)
+cute_llvm_as = find_program(get_option('cute_llvm_as')).full_path()
 
 # Keep the LLVM/libNVVM normalization in Python; Meson owns outputs and dependencies.
 cute_bitcodes = {}
