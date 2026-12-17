@@ -59,8 +59,9 @@ job: nixl-ci-build-wheel
 # Set to false to allow matrix builds to continue even if some combinations fail
 failFast: false
 
-# Build timeout - multi-architecture builds plus up to 4h SLURM allocation wait
-timeout_minutes: 420
+# Build timeout - multi-architecture builds plus up to 115h SLURM allocation wait,
+# kept under the 120h Blossom pod lifetime
+timeout_minutes: 7080
 
 # =============================================================================
 # Container Registry Configuration
@@ -217,7 +218,7 @@ env:
   SLURM_MEM: 128G
   SLURM_MINCPUS: 24
   SLURM_JOB_TIMEOUT: '02:00:00'
-  SLURM_IMMEDIATE_TIMEOUT: "14400"
+  SLURM_IMMEDIATE_TIMEOUT: "414000"
   SSH_CREDENTIALS_ID: 'svc-nixl-ssh_key'
   JOB_ID_FILE_ROOT: "/mnt/pvc/${JOB_BASE_NAME}"
   STORAGE_DRIVER: overlay

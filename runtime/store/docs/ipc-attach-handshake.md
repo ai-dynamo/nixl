@@ -48,7 +48,7 @@ Rationale:
 ## Payload encoding
 
 A payload is the protocol version, then one message, both encoded with
-`postcard`. The protocol version is a `u16` and is 1. The receiver MUST decode
+`postcard`. The protocol version is a `u16` and is 2. The receiver MUST decode
 the protocol version before the message. The receiver MUST reject a payload
 with another protocol version. The receiver MUST reject a payload with bytes
 after the message.

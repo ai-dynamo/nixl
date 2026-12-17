@@ -185,6 +185,7 @@ pub enum WireCopy {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum WireDevice {
     CpuDram,
+    Vram,
 }
 
 impl From<WireCopy> for CopySpec {
@@ -218,6 +219,7 @@ impl From<WireDevice> for MemoryType {
     fn from(device: WireDevice) -> Self {
         match device {
             WireDevice::CpuDram => Self::CpuDram,
+            WireDevice::Vram => Self::Vram,
         }
     }
 }
@@ -228,6 +230,7 @@ impl TryFrom<MemoryType> for WireDevice {
     fn try_from(device: MemoryType) -> Result<Self, NoWireEncoding> {
         match device {
             MemoryType::CpuDram => Ok(Self::CpuDram),
+            MemoryType::Vram => Ok(Self::Vram),
             _ => Err(NoWireEncoding("memory type")),
         }
     }
@@ -254,12 +257,23 @@ mod tests {
         }
     }
 
+    fn vram_args(length: u64, copy: WireCopy) -> CopyArgs {
+        CopyArgs {
+            length,
+            copy,
+            device: WireDevice::Vram,
+        }
+    }
+
     #[test]
     fn every_message_round_trips() {
         for request in [
             Request::Put(args(7, WireCopy::Auto)),
+            Request::Put(vram_args(7, WireCopy::Auto)),
             Request::Upsert(args(7, WireCopy::Callback)),
+            Request::Upsert(vram_args(7, WireCopy::Callback)),
             Request::Get(args(9, WireCopy::Auto)),
+            Request::Get(vram_args(9, WireCopy::Auto)),
             Request::SizeQuery,
             Request::Clear,
         ] {
@@ -314,12 +328,24 @@ mod tests {
             item(&[0, 7, 1, 0])
         );
         assert_eq!(
+            encode(Request::Put(vram_args(7, WireCopy::Callback))),
+            item(&[0, 7, 1, 1])
+        );
+        assert_eq!(
             encode(Request::Upsert(args(7, WireCopy::Auto))),
             item(&[1, 7, 0, 0])
         );
         assert_eq!(
+            encode(Request::Upsert(vram_args(7, WireCopy::Auto))),
+            item(&[1, 7, 0, 1])
+        );
+        assert_eq!(
             encode(Request::Get(args(9, WireCopy::Auto))),
             item(&[2, 9, 0, 0])
+        );
+        assert_eq!(
+            encode(Request::Get(vram_args(9, WireCopy::Auto))),
+            item(&[2, 9, 0, 1])
         );
         assert_eq!(encode(Request::SizeQuery), item(&[3]));
         assert_eq!(encode(Request::Clear), item(&[4]));
@@ -333,8 +359,10 @@ mod tests {
                 Request::Clear,
                 Request::SizeQuery,
                 Request::Put(args(u64::MAX, WireCopy::Auto)),
+                Request::Put(vram_args(u64::MAX, WireCopy::Auto)),
                 Request::Upsert(args(128, WireCopy::Callback)),
                 Request::Get(args(127, WireCopy::Auto)),
+                Request::Get(vram_args(127, WireCopy::Callback)),
             ] {
                 let items: Vec<RequestItem> = (0..count)
                     .map(|_| RequestItem {
@@ -375,6 +403,10 @@ mod tests {
     #[test]
     fn known_modes_and_devices_have_wire_encodings() {
         assert_eq!(
+            WireCopy::try_from(CopySpec::Auto),
+            Ok::<_, NoWireEncoding>(WireCopy::Auto)
+        );
+        assert_eq!(
             WireCopy::try_from(CopySpec::Callback),
             Ok::<_, NoWireEncoding>(WireCopy::Callback)
         );
@@ -382,6 +414,12 @@ mod tests {
             WireDevice::try_from(MemoryType::CpuDram),
             Ok::<_, NoWireEncoding>(WireDevice::CpuDram)
         );
+        assert_eq!(
+            WireDevice::try_from(MemoryType::Vram),
+            Ok::<_, NoWireEncoding>(WireDevice::Vram)
+        );
+        assert_eq!(MemoryType::from(WireDevice::CpuDram), MemoryType::CpuDram);
+        assert_eq!(MemoryType::from(WireDevice::Vram), MemoryType::Vram);
     }
 
     #[test]

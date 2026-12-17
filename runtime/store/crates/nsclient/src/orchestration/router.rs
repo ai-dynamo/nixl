@@ -14,15 +14,15 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use nixl_store_types::internal::{
-    ClearRequest, GetIpcRequest, IpcSessionId, ObjectId, PutIpcRequest, PutRequestKind, RequestSeq,
-    RpcSessionId, SizeQueryRequest,
+    ClearRequest, GetIpcRequest, InstallReadFence, IpcSessionId, ObjectId, PutIpcRequest,
+    PutRequestKind, RequestSeq, ResolveReadFence, RpcSessionId, SizeQueryRequest,
 };
 use thiserror::Error;
 use tokio::sync::mpsc;
 
 use super::{
-    CompletionCredit, Event, ManagerReservation, ManagerResponse, OperationPermit, OperationRef,
-    lock,
+    CompletionCredit, Event, InstallFenceResponder, ManagerReservation, ManagerResponse,
+    OperationPermit, OperationRef, ResolveFenceResponder, lock,
 };
 
 /// A message in a shard's mailbox.
@@ -103,6 +103,24 @@ pub enum ShardMessage {
         operation: OperationRef,
         /// The event.
         event: Event,
+    },
+    /// Manager request to install or remove a Local read fence on a key.
+    InstallReadFence {
+        /// The Manager RPC session the request arrived on.
+        session: RpcSessionId,
+        /// The fence installation request.
+        request: InstallReadFence,
+        /// Where to send the installation reply or rejection.
+        responder: Box<dyn InstallFenceResponder>,
+    },
+    /// Manager request to resolve a previously installed Local read fence.
+    ResolveReadFence {
+        /// The Manager RPC session the request arrived on.
+        session: RpcSessionId,
+        /// The fence resolution request.
+        request: ResolveReadFence,
+        /// Where to send the resolution acknowledgement.
+        responder: Box<dyn ResolveFenceResponder>,
     },
 }
 
@@ -198,7 +216,12 @@ impl Router {
     }
 
     /// Pushes one event into a known shard.
-    fn send_to(&self, shard: usize, operation: OperationRef, event: Event) -> Result<(), Event> {
+    pub(super) fn send_to(
+        &self,
+        shard: usize,
+        operation: OperationRef,
+        event: Event,
+    ) -> Result<(), Event> {
         self.shards[shard]
             .send(ShardMessage::Event { operation, event })
             .map_err(|error| match error.0 {
@@ -210,6 +233,40 @@ impl Router {
     /// Returns the mailbox route for replies to requests submitted by `shard`.
     pub fn manager_reply_route(&self, shard: usize) -> ManagerReplyRoute {
         ManagerReplyRoute(self.shards[shard].clone())
+    }
+
+    /// Routes a Manager `InstallReadFence` request to the shard that owns
+    /// `request.object_id()`.
+    pub fn install_read_fence(
+        &self,
+        session: RpcSessionId,
+        request: InstallReadFence,
+        responder: Box<dyn InstallFenceResponder>,
+    ) {
+        let shard = self.shard_for(request.object_id());
+        // A closed mailbox means the shards have stopped.
+        let _ = self.shards[shard].send(ShardMessage::InstallReadFence {
+            session,
+            request,
+            responder,
+        });
+    }
+
+    /// Routes a Manager `ResolveReadFence` request to the shard that owns
+    /// `request.object_id()`.
+    pub fn resolve_read_fence(
+        &self,
+        session: RpcSessionId,
+        request: ResolveReadFence,
+        responder: Box<dyn ResolveFenceResponder>,
+    ) {
+        let shard = self.shard_for(request.object_id());
+        // A closed mailbox means the shards have stopped.
+        let _ = self.shards[shard].send(ShardMessage::ResolveReadFence {
+            session,
+            request,
+            responder,
+        });
     }
 
     /// Tells every shard that IPC session `session` ended.
@@ -371,5 +428,60 @@ mod tests {
                     if ended == old_session
             ));
         }
+    }
+
+    #[test]
+    fn read_fences_route_to_the_keys_shard() {
+        use crate::orchestration::test_support::{MANAGER_SESSION, remote_slot};
+        use nixl_store_types::internal::{
+            FenceOwner, FenceResolution, PeerId, ReadFenceInstalled, ReadFenceKind,
+            ReadFenceResolved,
+        };
+
+        #[derive(Debug)]
+        struct DummyInstall;
+        impl InstallFenceResponder for DummyInstall {
+            fn respond(self: Box<Self>, _: ReadFenceInstalled) {}
+            fn reject(self: Box<Self>, _: &str) {}
+        }
+
+        #[derive(Debug)]
+        struct DummyResolve;
+        impl ResolveFenceResponder for DummyResolve {
+            fn respond(self: Box<Self>, _: ReadFenceResolved) {}
+        }
+
+        let (router, mut receivers) = router(4);
+        let key = object_id(b"fenced-key");
+        let target = router.shard_for(&key);
+        let owner = FenceOwner::new(PeerId::new(1), MANAGER_SESSION, RequestSeq::new(9));
+        let slot_ref = remote_slot(10).slot_ref();
+        let install = InstallReadFence::new(owner, key.clone(), slot_ref, ReadFenceKind::Hold);
+        let resolve =
+            ResolveReadFence::new(owner, key.clone(), slot_ref, FenceResolution::RestoreOld);
+
+        router.install_read_fence(MANAGER_SESSION, install.clone(), Box::new(DummyInstall));
+        router.resolve_read_fence(MANAGER_SESSION, resolve.clone(), Box::new(DummyResolve));
+
+        assert!(matches!(
+            receivers[target].try_recv(),
+            Ok(ShardMessage::InstallReadFence { session, request, .. })
+                if session == MANAGER_SESSION && request == install
+        ));
+        assert!(matches!(
+            receivers[target].try_recv(),
+            Ok(ShardMessage::ResolveReadFence { session, request, .. })
+                if session == MANAGER_SESSION && request == resolve
+        ));
+        for (index, receiver) in receivers.iter_mut().enumerate() {
+            assert!(
+                receiver.try_recv().is_err(),
+                "unexpected message in shard {index}"
+            );
+        }
+
+        drop(receivers);
+        router.install_read_fence(MANAGER_SESSION, install, Box::new(DummyInstall));
+        router.resolve_read_fence(MANAGER_SESSION, resolve, Box::new(DummyResolve));
     }
 }

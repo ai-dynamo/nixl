@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <type_traits>
 
@@ -30,6 +31,7 @@ extern "C" {
 
 #include "rkey.h"
 #include "ucx_enums.h"
+#include "memory_policy.h"
 
 enum class nixl_ucx_vram_memtype_hint_t {
     AUTO,
@@ -48,6 +50,11 @@ inline constexpr std::string_view nixl_ucx_num_device_channels_param_name =
     "ucx_num_device_channels";
 inline constexpr unsigned nixl_ucx_default_num_device_channels = 4;
 inline constexpr std::string_view nixl_ucx_device_api_param_name = "device_api";
+
+namespace nixl::ucx {
+[[nodiscard]] bool
+validateBinding();
+}
 
 // The API `ucp_context_query(ctx, &attr)` sets `UCS_MEMORY_TYPE_RDMA` in `attr.memory_types`
 // field only from UCX 1.22
@@ -165,9 +172,9 @@ public:
 
 class nixlUcxMem {
 private:
-    void *base;
-    size_t size;
-    ucp_mem_h memh;
+    void *base = nullptr;
+    size_t size = 0;
+    ucp_mem_h memh = nullptr;
 
 public:
     [[nodiscard]] ucp_mem_h
@@ -194,6 +201,7 @@ class nixlUcxContext {
 private:
     /* Local UCX stuff */
     std::unique_ptr<ucp_context, void (*)(ucp_context_h)> ctx{nullptr, &ucp_cleanup};
+    std::optional<ucs_memory_type_t> requiredDeviceMemoryType_;
     const nixl::ucx::mt_mode_t mtType_;
     const unsigned ucpVersion_;
     const std::string name_;
@@ -218,7 +226,8 @@ public:
         const std::string &name = "",
         nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy = nixl_ucx_vram_memtype_hint_t::AUTO,
         ucp_err_handling_mode_t err_handling_mode = UCP_ERR_HANDLING_MODE_PEER,
-        bool device_api = true);
+        bool device_api = true,
+        std::optional<ucs_memory_type_t> required_device_type = std::nullopt);
     nixlUcxContext(nixlUcxContext &&) = delete;
     nixlUcxContext(const nixlUcxContext &) = delete;
 

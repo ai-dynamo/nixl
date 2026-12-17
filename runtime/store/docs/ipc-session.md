@@ -67,7 +67,7 @@ Copy arguments have these fields:
 | --- | --- | --- |
 | `length` | `u64` | Put and Upsert: length of the value to store, in bytes. Get: length of the destination buffer of the connector, in bytes |
 | `copy` | enum: Auto (index 0), Callback (index 1) | Copy mode of the connector |
-| `device` | enum: CpuDram (index 0) | Memory type of the connector buffer |
+| `device` | enum: CpuDram (index 0), Vram (index 1) | Memory type of the connector buffer |
 
 The connector MUST publish Assigned in the record of an item before it sends
 the item. The connector MUST send items in increasing `operation` order,
