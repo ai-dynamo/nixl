@@ -59,6 +59,9 @@ public:
         case nixl_proxy_opcode_t::PUT:
             status = postPut(submission, worker_id, req);
             break;
+        case nixl_proxy_opcode_t::GET:
+            status = postGet(submission, worker_id, req);
+            break;
         case nixl_proxy_opcode_t::ATOMIC_ADD:
             status = postAtomicAdd(submission, worker_id, req);
             break;
@@ -67,15 +70,24 @@ public:
         if (status == NIXL_IN_PROG) {
             request = nixl::proxyBackendRequest{tokenFrom(req)};
         }
-        if (submission.opcode == nixl_proxy_opcode_t::PUT) {
+        switch (submission.opcode) {
+        case nixl_proxy_opcode_t::PUT:
             NIXL_DEBUG << "device proxy submit: PUT src_addr=" << std::hex << submission.local.addr
                        << " dst_addr=" << submission.remote.addr << std::dec
                        << " size=" << submission.size << " token=" << request.token
                        << " status=" << status;
-        } else {
+            break;
+        case nixl_proxy_opcode_t::GET:
+            NIXL_DEBUG << "device proxy submit: GET src_addr=" << std::hex << submission.remote.addr
+                       << " dst_addr=" << submission.local.addr << std::dec
+                       << " size=" << submission.size << " token=" << request.token
+                       << " status=" << status;
+            break;
+        case nixl_proxy_opcode_t::ATOMIC_ADD:
             NIXL_DEBUG << "device proxy submit: ATOMIC_ADD dst_addr=" << std::hex
                        << submission.remote.addr << std::dec << " value=" << submission.value
                        << " token=" << request.token << " status=" << status;
+            break;
         }
         return status;
     }
@@ -159,11 +171,16 @@ private:
         return static_cast<size_t>(channel) * max_peers_ + peer;
     }
 
-    /** Post one put on the endpoint that reaches the submission's peer. */
+    /**
+     * Check a put or get submission and hand the endpoint that reaches its peer, with the local and
+     * remote metadata, to `post`.
+     */
+    template<typename Post>
     nixl_status_t
-    postPut(const nixl::proxyBackendSubmission &submission,
-            size_t worker_id,
-            nixlUcxReq &req) const {
+    postTransfer(const nixl::proxyBackendSubmission &submission,
+                 size_t worker_id,
+                 nixlUcxReq &req,
+                 Post &&post) const {
         req = nullptr;
         const nixlMetaDesc &local = submission.local;
         const nixlMetaDesc &remote = submission.remote;
@@ -182,13 +199,37 @@ private:
             return NIXL_ERR_INVALID_PARAM;
         }
 
-        auto &ep = rmd->conn->getEp(worker_id);
-        return ep->write(reinterpret_cast<void *>(local.addr),
-                         lmd->getMem(),
-                         static_cast<uint64_t>(remote.addr),
-                         rmd->getRkey(worker_id),
-                         submission.size,
-                         req);
+        return post(*rmd->conn->getEp(worker_id), *lmd, *rmd);
+    }
+
+    /** Post one put on the endpoint that reaches the submission's peer. */
+    nixl_status_t
+    postPut(const nixl::proxyBackendSubmission &submission,
+            size_t worker_id,
+            nixlUcxReq &req) const {
+        return postTransfer(submission, worker_id, req, [&](nixlUcxEp &ep, auto &lmd, auto &rmd) {
+            return ep.write(reinterpret_cast<void *>(submission.local.addr),
+                            lmd.getMem(),
+                            static_cast<uint64_t>(submission.remote.addr),
+                            rmd.getRkey(worker_id),
+                            submission.size,
+                            req);
+        });
+    }
+
+    /** Post one get on the endpoint that reaches the submission's peer. */
+    nixl_status_t
+    postGet(const nixl::proxyBackendSubmission &submission,
+            size_t worker_id,
+            nixlUcxReq &req) const {
+        return postTransfer(submission, worker_id, req, [&](nixlUcxEp &ep, auto &lmd, auto &rmd) {
+            return ep.read(static_cast<uint64_t>(submission.remote.addr),
+                           rmd.getRkey(worker_id),
+                           reinterpret_cast<void *>(submission.local.addr),
+                           lmd.getMem(),
+                           submission.size,
+                           req);
+        });
     }
 
     nixl_status_t

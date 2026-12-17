@@ -1,0 +1,264 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <nixl.h>
+#include <gpu/nixl_device.cuh>
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+namespace nixl::gpu {
+
+// Flush against fake rings: the test plays the host proxy, so it needs no UCX or IB. This covers
+// what the loopback tests cannot: several groups of rings, partial completion, a latched error and
+// shutdown. All control words live in mapped host memory (unified addressing is assumed).
+namespace {
+    template<typename T>
+    T *
+    hostMapped(size_t count) {
+        void *p = nullptr;
+        EXPECT_EQ(cudaHostAlloc(&p, count * sizeof(T), cudaHostAllocMapped), cudaSuccess);
+        std::memset(p, 0, count * sizeof(T));
+        return static_cast<T *>(p);
+    }
+
+    // What the host proxy does when it retires ops up to `last` on one ring.
+    void
+    retire(nixlProxyCompletionSlot &slot, uint64_t &consumer, uint64_t last, nixl_status_t status) {
+        slot.completion_status = status;
+        if (status < 0) {
+            __atomic_store_n(&slot.failed_idx, last, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&slot.completed_idx, last, __ATOMIC_RELEASE);
+        __atomic_store_n(&consumer, last, __ATOMIC_RELEASE);
+    }
+} // namespace
+
+__global__ void
+flushFakeKernel(void *view, int *result) {
+    xferStatusH flush_status;
+    nixl_status_t status = impl::proxy::flush<level_t::THREAD>(view, 0, &flush_status);
+    while (status == NIXL_IN_PROG) {
+        status = impl::proxy::getXferStatus<level_t::THREAD>(flush_status);
+    }
+    *result = static_cast<int>(status);
+}
+
+class proxyFlushRings : public testing::Test {
+protected:
+    static constexpr uint32_t peers = 9; // three groups: 4 + 4 + 1 rings
+
+    void
+    SetUp() override {
+        int count = 0;
+        if ((cudaGetDeviceCount(&count) != cudaSuccess) || (count < 1)) {
+            GTEST_SKIP() << "No CUDA-capable GPU is available";
+        }
+        if (cudaSetDevice(0) != cudaSuccess) {
+            FAIL() << "Failed to set CUDA device 0";
+        }
+        producer_ = hostMapped<uint64_t>(peers);
+        consumer_ = hostMapped<uint64_t>(peers);
+        shutdown_ = hostMapped<uint64_t>(1);
+        slots_ = hostMapped<nixlProxyCompletionSlot>(peers);
+        work_rings_ = hostMapped<nixlProxyWorkRing>(peers);
+        rings_ = hostMapped<nixlProxyRingDesc>(peers);
+        ctx_ = hostMapped<nixlProxyDeviceContextData>(1);
+        result_ = hostMapped<int>(1);
+        for (uint32_t i = 0; i < peers; ++i) {
+            work_rings_[i].producer_idx = &producer_[i];
+            work_rings_[i].consumer_idx = &consumer_[i];
+            rings_[i].work_ring = &work_rings_[i];
+            rings_[i].completion_slot = &slots_[i];
+        }
+        ctx_->rings = rings_;
+        ctx_->max_peers = peers;
+        ctx_->num_channels = 1;
+        ctx_->shutdown_word = shutdown_;
+
+        view_ = reinterpret_cast<nixlProxyDeviceMemView *>(
+            hostMapped<char>(nixlProxyDeviceMemViewBytes(0, peers, peers)));
+        view_->context = ctx_;
+        view_->direct_ptr_count = 0;
+        // By default every ring is one descriptor's peer, with no repeats.
+        std::vector<uint32_t> all(peers);
+        for (uint32_t i = 0; i < peers; ++i) {
+            all[i] = i;
+        }
+        setPeers(all, all);
+        ASSERT_EQ(cudaStreamCreate(&stream_), cudaSuccess);
+    }
+
+    // What the host stores in a view: `entries` has one peer per descriptor (so it can repeat, and
+    // a hole shows as peer 0), `distinct` is each usable descriptor's peer once.
+    void
+    setPeers(const std::vector<uint32_t> &entries, const std::vector<uint32_t> &distinct) {
+        ASSERT_LE(entries.size(), peers);
+        ASSERT_LE(distinct.size(), peers);
+        view_->peer_count = entries.size();
+        view_->unique_peer_count = distinct.size();
+        auto *ids = reinterpret_cast<uint32_t *>(view_ + 1);
+        std::copy(entries.begin(), entries.end(), ids);
+        std::copy(distinct.begin(), distinct.end(), ids + entries.size());
+    }
+
+    void
+    TearDown() override {
+        if (stream_ != nullptr) {
+            // Release a kernel that is still waiting before synchronizing.
+            __atomic_store_n(shutdown_,
+                             static_cast<uint64_t>(nixl_proxy_control_state_t::SHUTDOWN),
+                             __ATOMIC_RELEASE);
+            cudaStreamSynchronize(stream_);
+            cudaStreamDestroy(stream_);
+        }
+    }
+
+    void
+    launch() {
+        *result_ = -12345;
+        flushFakeKernel<<<1, 1, 0, stream_>>>(view_, result_);
+        ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+    }
+
+    [[nodiscard]] bool
+    kernelRunning() const {
+        return cudaStreamQuery(stream_) == cudaErrorNotReady;
+    }
+
+    void
+    finish() {
+        ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
+    }
+
+    uint64_t *producer_ = nullptr;
+    uint64_t *consumer_ = nullptr;
+    uint64_t *shutdown_ = nullptr;
+    nixlProxyCompletionSlot *slots_ = nullptr;
+    nixlProxyWorkRing *work_rings_ = nullptr;
+    nixlProxyRingDesc *rings_ = nullptr;
+    nixlProxyDeviceContextData *ctx_ = nullptr;
+    nixlProxyDeviceMemView *view_ = nullptr;
+    int *result_ = nullptr;
+    cudaStream_t stream_ = nullptr;
+};
+
+TEST_F(proxyFlushRings, nothingPostedReturnsAtOnce) {
+    launch();
+    finish();
+    EXPECT_EQ(*result_, static_cast<int>(NIXL_SUCCESS));
+}
+
+TEST_F(proxyFlushRings, noPeersCompletesAtOnce) {
+    setPeers({}, {});
+    launch();
+    finish();
+    EXPECT_EQ(*result_, static_cast<int>(NIXL_SUCCESS));
+}
+
+TEST_F(proxyFlushRings, waitsForEveryGroup) {
+    for (uint32_t i = 0; i < peers; ++i) {
+        producer_[i] = 5;
+    }
+    launch();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(kernelRunning());
+    // The first two groups complete, so the flush moves on to the third and still has to wait.
+    for (uint32_t i = 0; i < peers - 1; ++i) {
+        retire(slots_[i], consumer_[i], 5, NIXL_SUCCESS);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(kernelRunning()); // the last ring is still pending
+    retire(slots_[peers - 1], consumer_[peers - 1], 5, NIXL_SUCCESS);
+    finish();
+    EXPECT_EQ(*result_, static_cast<int>(NIXL_SUCCESS));
+}
+
+TEST_F(proxyFlushRings, laterGroupWaitsEvenIfEarlierRingsAreIdle) {
+    // Only the ring of the last group has work. The flush must still reach it, group by group.
+    producer_[8] = 3;
+    launch();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(kernelRunning());
+    retire(slots_[8], consumer_[8], 3, NIXL_SUCCESS);
+    finish();
+    EXPECT_EQ(*result_, static_cast<int>(NIXL_SUCCESS));
+}
+
+TEST_F(proxyFlushRings, reportsLatchedError) {
+    for (uint32_t i = 0; i < peers; ++i) {
+        producer_[i] = 5;
+    }
+    for (uint32_t i = 0; i < peers; ++i) {
+        const bool fails = (i == 5);
+        retire(slots_[i], consumer_[i], fails ? 2 : 5, fails ? NIXL_ERR_BACKEND : NIXL_SUCCESS);
+        // The host advances consumer_idx past failed ops as well.
+        __atomic_store_n(&consumer_[i], uint64_t{5}, __ATOMIC_RELEASE);
+    }
+    launch();
+    finish();
+    EXPECT_EQ(*result_, static_cast<int>(NIXL_ERR_BACKEND));
+}
+
+TEST_F(proxyFlushRings, repeatedPeersAreWaitedOnce) {
+    // Six descriptors on two peers (A A A B B B): the flush covers exactly rings 0 and 1, and
+    // ignores a ring the view does not use, even one with work that never retires.
+    setPeers({0, 0, 0, 1, 1, 1}, {0, 1});
+    producer_[0] = 4;
+    producer_[1] = 7;
+    producer_[2] = 9; // another view's peer: not part of this flush
+    launch();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(kernelRunning());
+    retire(slots_[0], consumer_[0], 4, NIXL_SUCCESS);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(kernelRunning()); // ring 1 is still pending
+    retire(slots_[1], consumer_[1], 7, NIXL_SUCCESS);
+    finish();
+    EXPECT_EQ(*result_, static_cast<int>(NIXL_SUCCESS));
+}
+
+TEST_F(proxyFlushRings, holeDoesNotWaitOnRingZero) {
+    // A hole is stored as peer 0 but is not a distinct peer, so ring 0, which has work that never
+    // retires, must not hold the flush back.
+    setPeers({3, 3, 0}, {3});
+    producer_[0] = 5;
+    producer_[3] = 2;
+    launch();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(kernelRunning());
+    retire(slots_[3], consumer_[3], 2, NIXL_SUCCESS);
+    finish();
+    EXPECT_EQ(*result_, static_cast<int>(NIXL_SUCCESS));
+}
+
+TEST_F(proxyFlushRings, shutdownEndsTheWait) {
+    producer_[0] = 5;
+    launch();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    __atomic_store_n(
+        shutdown_, static_cast<uint64_t>(nixl_proxy_control_state_t::SHUTDOWN), __ATOMIC_RELEASE);
+    finish();
+    EXPECT_EQ(*result_, static_cast<int>(NIXL_ERR_BACKEND));
+}
+
+} // namespace nixl::gpu

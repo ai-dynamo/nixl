@@ -56,6 +56,34 @@ struct proxyDeviceContext : nixlProxyDeviceContextData {
         return static_cast<size_t>(channel_id) * max_peers + peer_index;
     }
 
+    __device__ __forceinline__ bool
+    shuttingDown() const {
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_system> shut(*shutdown_word);
+        return shut.load(cuda::memory_order_relaxed) ==
+            static_cast<uint64_t>(nixl_proxy_control_state_t::SHUTDOWN);
+    }
+
+    // The op index of the newest op posted to a ring (producer_idx).
+    __device__ __forceinline__ uint64_t
+    postedOpIdx(uint32_t peer, uint32_t channel_id) const {
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_device> posted(
+            *rings[ringIndex(peer, channel_id)].work_ring->producer_idx);
+        return posted.load(cuda::memory_order_relaxed);
+    }
+
+    // The op index up to which the host has retired a ring's ops (consumer_idx).
+    __device__ __forceinline__ uint64_t
+    retiredOpIdx(uint32_t peer, uint32_t channel_id) const {
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_system> retired(
+            *rings[ringIndex(peer, channel_id)].work_ring->consumer_idx);
+        return retired.load(cuda::memory_order_relaxed);
+    }
+
+    __device__ __forceinline__ nixlProxyCompletionSlot *
+    completionSlot(uint32_t peer, uint32_t channel_id) const {
+        return rings[ringIndex(peer, channel_id)].completion_slot;
+    }
+
     __device__ inline nixl_status_t
     enqueue(nixlProxyCommand command,
             uint32_t peer,
@@ -64,9 +92,7 @@ struct proxyDeviceContext : nixlProxyDeviceContextData {
         assert(peer < max_peers && num_channels != 0);
         channel_id %= num_channels;
 
-        cuda::atomic_ref<uint64_t, cuda::thread_scope_system> shut(*shutdown_word);
-        if (shut.load(cuda::memory_order_relaxed) ==
-            static_cast<uint64_t>(nixl_proxy_control_state_t::SHUTDOWN)) {
+        if (shuttingDown()) {
             return NIXL_ERR_BACKEND;
         }
 
@@ -87,8 +113,7 @@ struct proxyDeviceContext : nixlProxyDeviceContextData {
             cached_consumer_idx = cons.load(cuda::memory_order_acquire);
             *ring->consumer_idx_cache = cached_consumer_idx;
 
-            if (shut.load(cuda::memory_order_relaxed) ==
-                static_cast<uint64_t>(nixl_proxy_control_state_t::SHUTDOWN)) {
+            if (shuttingDown()) {
                 return NIXL_ERR_BACKEND;
             }
         }
@@ -121,19 +146,23 @@ struct proxyDeviceContext : nixlProxyDeviceContextData {
     // - completed_idx >= op_idx   => this op completed, so it succeeded
     // - otherwise                 => this op is still pending
     __device__ inline static nixl_status_t
-    pollXferStatus(const xferStatusH &xfer_status) {
-        const proxyXferStatus *pxs = reinterpret_cast<const proxyXferStatus *>(xfer_status.storage);
-        assert(pxs->slot != nullptr);
-
-        cuda::atomic_ref<uint64_t, cuda::thread_scope_system> comp_idx(pxs->slot->completed_idx);
-        cuda::atomic_ref<uint64_t, cuda::thread_scope_system> fail_idx(pxs->slot->failed_idx);
+    pollSlot(nixlProxyCompletionSlot *slot, uint64_t op_idx) {
+        assert(slot != nullptr);
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_system> comp_idx(slot->completed_idx);
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_system> fail_idx(slot->failed_idx);
         const uint64_t completed_idx = comp_idx.load(cuda::memory_order_acquire);
         const uint64_t failed_idx = fail_idx.load(cuda::memory_order_acquire);
 
-        if (failed_idx != 0 && pxs->opIdx >= failed_idx) {
-            return pxs->slot->completion_status;
+        if (failed_idx != 0 && op_idx >= failed_idx) {
+            return slot->completion_status;
         }
-        return completed_idx >= pxs->opIdx ? NIXL_SUCCESS : NIXL_IN_PROG;
+        return completed_idx >= op_idx ? NIXL_SUCCESS : NIXL_IN_PROG;
+    }
+
+    __device__ inline static nixl_status_t
+    pollXferStatus(const xferStatusH &xfer_status) {
+        const proxyXferStatus *pxs = reinterpret_cast<const proxyXferStatus *>(xfer_status.storage);
+        return pollSlot(pxs->slot, pxs->opIdx);
     }
 };
 

@@ -35,6 +35,7 @@
 enum class nixl_proxy_opcode_t : uint8_t {
     PUT = 0,
     ATOMIC_ADD = 1,
+    GET = 2,
 };
 
 enum class nixl_proxy_control_state_t : uint32_t {
@@ -46,13 +47,14 @@ struct nixlProxyDeviceContextData;
 
 /**
  * A prepared memory view as device code sees it; `direct_ptr_count` pointers follow it,
- * then one peer per remote descriptor.
+ * then one peer per remote descriptor, then the view's distinct peers (`unique_peer_count`).
  */
 struct nixlProxyDeviceMemView {
     uint64_t host_view = 0;
     const nixlProxyDeviceContextData *context = nullptr;
     uint32_t direct_ptr_count = 0;
     uint32_t peer_count = 0;
+    uint32_t unique_peer_count = 0;
 };
 
 NIXL_PROXY_PROTO_FN void **
@@ -72,34 +74,50 @@ nixlProxyDeviceMemViewPeer(const nixlProxyDeviceMemView *view, size_t index) {
                                               view->direct_ptr_count)[index];
 }
 
-/** Bytes to allocate for a view carrying `ptr_count` direct pointers and `peer_count` peers. */
-NIXL_PROXY_PROTO_FN size_t
-nixlProxyDeviceMemViewBytes(size_t ptr_count, size_t peer_count) {
-    return sizeof(nixlProxyDeviceMemView) + ptr_count * sizeof(void *) +
-        peer_count * sizeof(uint32_t);
+/**
+ * The index-th distinct peer of the view, among the peers of its usable descriptors. Unlike
+ * nixlProxyDeviceMemViewPeer, a peer appears once however many descriptors it has, and a
+ * descriptor without metadata (a hole) adds none.
+ */
+NIXL_PROXY_PROTO_FN uint32_t
+nixlProxyDeviceMemViewUniquePeer(const nixlProxyDeviceMemView *view, size_t index) {
+    assert(index < view->unique_peer_count);
+    return reinterpret_cast<const uint32_t *>(nixlProxyDeviceMemViewDirectPtrs(view) +
+                                              view->direct_ptr_count)[view->peer_count + index];
 }
 
 /**
- * A GPU-submitted PUT or atomic-add operation for the CPU proxy to execute.
+ * Bytes to allocate for a view carrying `ptr_count` direct pointers, `peer_count` peers and
+ * `unique_peer_count` distinct peers.
+ */
+NIXL_PROXY_PROTO_FN size_t
+nixlProxyDeviceMemViewBytes(size_t ptr_count, size_t peer_count, size_t unique_peer_count) {
+    return sizeof(nixlProxyDeviceMemView) + ptr_count * sizeof(void *) +
+        (peer_count + unique_peer_count) * sizeof(uint32_t);
+}
+
+/**
+ * A GPU-submitted PUT, GET, or atomic-add operation for the CPU proxy to execute.
  *
  * What each field means, by opcode:
  *
- *   | field      | PUT                     | ATOMIC_ADD          |
- *   |------------|-------------------------|---------------------|
- *   | operand    | source offset           | value to add        |
- *   | dst_offset | destination offset      | counter offset      |
- *   | size       | bytes                   | unused              |
- *   | src_view   | source view token       | unused              |
- *   | src_index  | source descriptor       | unused              |
- *   | dst_view   | destination view token  | counter view token  |
- *   | dst_index  | destination descriptor  | counter descriptor  |
+ *   | field      | PUT                     | GET                      | ATOMIC_ADD         |
+ *   |------------|-------------------------|--------------------------|--------------------|
+ *   | operand    | local source offset     | remote source offset     | value to add       |
+ *   | dst_offset | remote dest offset      | local dest offset        | counter offset     |
+ *   | size       | bytes                   | bytes                    | unused             |
+ *   | src_view   | local source view token | remote source view token | unused             |
+ *   | src_index  | local source descriptor | remote source descriptor | unused             |
+ *   | dst_view   | remote dest view token  | local dest view token    | counter view token |
+ *   | dst_index  | remote dest descriptor  | local dest descriptor    | counter descriptor |
  *
- * The ring the command is written into implies its channel and peer.
+ * The ring the command is written into implies its channel and peer. For PUT, the peer is the
+ * remote destination; for GET, the peer is the remote source.
  * For ATOMIC_ADD the size field is unused and the host uses 8 bytes.
  */
 struct alignas(64) nixlProxyCommand {
     uint64_t op_idx = 0;
-    uint64_t operand = 0; // PUT: source offset; ATOMIC_ADD: value.
+    uint64_t operand = 0; // PUT: local source offset; GET: remote source offset; ATOMIC_ADD: value.
     uint64_t dst_offset = 0;
     uint64_t size = 0;
     uint64_t src_view = 0;
@@ -110,7 +128,9 @@ struct alignas(64) nixlProxyCommand {
     /** Reserved. Keeps the command 64 bytes. */
     uint8_t reserved[7] = {};
 
-    /** PUT: byte offset into the source descriptor. */
+    /** PUT: byte offset into the local source descriptor; GET: byte offset into the remote source
+     *  descriptor.
+     */
     NIXL_PROXY_PROTO_FN uint64_t
     sourceOffset() const {
         return operand;
@@ -166,7 +186,7 @@ static_assert(offsetof(nixlProxyCommand, op_idx) == 0,
               "op_idx must be the first word because it publishes command readiness");
 static_assert(alignof(nixlProxyCommand) == 64, "nixlProxyCommand must be cache-line aligned");
 
-static_assert(sizeof(nixlProxyDeviceMemView) == 24, "nixlProxyDeviceMemView layout changed");
+static_assert(sizeof(nixlProxyDeviceMemView) == 32, "nixlProxyDeviceMemView layout changed");
 static_assert(offsetof(nixlProxyDeviceMemView, host_view) == 0,
               "nixlProxyDeviceMemView layout changed");
 static_assert(sizeof(nixlProxyDeviceMemView) % alignof(void *) == 0,
