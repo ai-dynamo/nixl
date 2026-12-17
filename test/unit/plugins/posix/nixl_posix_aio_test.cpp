@@ -82,13 +82,15 @@ cancelCompletionCallback(void *ctx) {
 struct aioTest {
     int fd = -1;
     std::vector<std::array<char, block_size>> buffers;
-    std::unique_ptr<nixlPosixIOQueue> queue;
+    nixlPosixIOQueueShard shard;
+    std::unique_ptr<nixlPosixIOQueue> &queue = shard.queue;
 
     explicit aioTest(size_t buffer_count = request_count,
                      uint32_t ios_pool_size = 128,
                      std::string_view queue_type = "AIO")
         : buffers(buffer_count),
-          queue(nixlPosixIOQueue::instantiate(queue_type, ios_pool_size, 16)) {
+          shard(nixlPosixIOQueue::instantiate(queue_type, ios_pool_size, 16),
+                nixl_thread_sync_t::NIXL_THREAD_SYNC_NONE) {
         char path[] = "/tmp/nixl_linux_aio_test_XXXXXX";
         if ((fd = mkstemp(path)) < 0) {
             throw std::runtime_error("mkstemp failed");
@@ -161,7 +163,7 @@ struct aioRequest {
               return list;
           }()),
           operation(op),
-          request(operation, local, remote, test.queue) {}
+          request(operation, local, remote, test.shard) {}
 };
 
 nixl_status_t
