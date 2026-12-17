@@ -14,13 +14,13 @@
 # limitations under the License.
 
 ARG BASE_IMAGE="nvcr.io/nvidia/cuda-dl-base"
-ARG BASE_IMAGE_TAG="26.08-cuda13.4-devel-ubuntu24.04"
+ARG BASE_IMAGE_TAG="26.11-cuda13.5-devel-ubuntu24.04"
 ARG OS
 ARG APT_MIRROR=""
 # 3FS revision to build the client library from.
 ARG HF3FS_REF="22fca04564c7cc230fd8b9523b8b92864e1dad47"
 # libcuobjclient dev image used by the cuobj_dev stage below.
-ARG CUOBJ_DEV_IMAGE="nvcr.io/nvidia/cuda-dl-base:26.08-cuda13.4-inference-devel-ubuntu24.04"
+ARG CUOBJ_DEV_IMAGE="nvcr.io/nvidia/cuda-dl-base:26.11-cuda13.5-inference-devel-ubuntu24.04"
 
 # Builder stage: build the 3FS client library (libhf3fs_api_shared.so + hf3fs_usrbio.h)
 # from source. The artifacts are copied into the final stage so the HF3FS plugin
@@ -198,11 +198,28 @@ RUN apt-get update -y && \
     libhwloc-dev \
     pkg-config \
     wget \
+    xz-utils \
     git \
     # aws-sdk-cpp dependencies
     libcurl4-openssl-dev libssl-dev uuid-dev zlib1g-dev \
     # azure-sdk-for-cpp dependencies
     libxml2-dev
+
+# CUDA 13 nvCOMP developer files, pinned to NVIDIA's redistrib manifest.
+ENV NVCOMP_HOME=/opt/nvcomp
+RUN set -eu; \
+    case "$ARCH" in \
+        x86_64) nvcomp_arch=linux-x86_64; sha256=6ae05e27ccab303fdb29009605a6ddf5abfc64be7fd95ae43c5e615bf69d3376 ;; \
+        aarch64|arm64) nvcomp_arch=linux-sbsa; sha256=ffb28bb76a1524f86de44bb2ed16b45841677d925326cd9199e3a017dacdd324 ;; \
+        *) echo "Unsupported nvCOMP architecture: $ARCH" >&2; exit 1 ;; \
+    esac; \
+    archive="$(mktemp)"; \
+    wget -q ${WGET_RETRY_OPTS} -O "$archive" \
+        "https://developer.download.nvidia.com/compute/nvcomp/redist/nvcomp/$nvcomp_arch/nvcomp-$nvcomp_arch-6.1.0.15_cuda13-archive.tar.xz"; \
+    printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c -; \
+    mkdir -p "$NVCOMP_HOME"; \
+    tar -xJf "$archive" --strip-components=1 -C "$NVCOMP_HOME"; \
+    rm -f "$archive"
 
 # Add DOCA repo + upgrade always so the RDMA reinstall below resolves MLNX/DOCA versions.
 # Skip only the DOCA SDK install when the base image already ships it.
@@ -577,7 +594,8 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     if [ -n "$WQS_SDK_DIR" ]; then \
         WQS_FLAGS="-Dwqs_inc_path=/opt/wqs/include -Dwqs_lib_path=/opt/wqs/lib"; \
     fi && \
-    meson setup -Ducx_path=$UCX_PREFIX -Dlibfabric_path=$LIBFABRIC_INSTALL_PATH -Dbuild_nixl_ep="$BUILD_NIXL_EP" \
+    meson setup -Ducx_path=$UCX_PREFIX -Dlibfabric_path=$LIBFABRIC_INSTALL_PATH -Dnvcomp_path="$NVCOMP_HOME" \
+        -Dbuild_nixl_ep="$BUILD_NIXL_EP" \
         -Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" $GPUNETIO_DEVICE_API_FLAG $WQS_FLAGS build/ --prefix=$NIXL_PREFIX --buildtype=$BUILD_TYPE && \
     cd build && \
     ninja -j${NPROC:-$(nproc)} && \
@@ -596,6 +614,12 @@ RUN set -e; \
             exit 1; }; \
         echo "cuObject: libplugin_OBJ.so links libcuobjclient"; \
     fi
+
+# Require the dynamically linked NVCOMP plugin in the native installation.
+RUN set -e; \
+    plugin="$(find "$NIXL_PREFIX" -name libplugin_NVCOMP.so -print -quit)"; \
+    test -n "$plugin" || { echo "ERROR: libplugin_NVCOMP.so not found" >&2; exit 1; }; \
+    LC_ALL=C readelf -d "$plugin" | grep -F 'Shared library: [libnvcomp.so.6]'
 
 RUN echo "$NIXL_PREFIX/lib/$ARCH-linux-gnu" > /etc/ld.so.conf.d/nixl.conf && \
     echo "$NIXL_PLUGIN_DIR" >> /etc/ld.so.conf.d/nixl.conf && \
@@ -618,5 +642,6 @@ RUN ./contrib/tomlutil.py --wheel-name nixl-cu13 --build-nixl-ep-runtime "$BUILD
         WQS_SETUP_ARGS="-Csetup-args=-Dwqs_inc_path=/opt/wqs/include -Csetup-args=-Dwqs_lib_path=/opt/wqs/lib"; \
     fi && \
     uv pip install --system --no-build-isolation -Csetup-args=-Dbuild_nixl_ep="$BUILD_NIXL_EP" \
-        -Csetup-args=-Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" $WQS_SETUP_ARGS . && \
+        -Csetup-args=-Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" \
+        -Csetup-args=-Dnvcomp_path="$NVCOMP_HOME" $WQS_SETUP_ARGS . && \
     uv pip install --system build/src/bindings/python/nixl-meta/nixl-*.whl

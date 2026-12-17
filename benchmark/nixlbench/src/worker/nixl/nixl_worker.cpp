@@ -209,6 +209,8 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
             if (xferBenchConfig::use_device_api) {
                 backend_params["ucx_num_device_channels"] =
                     std::to_string(xferBenchConfig::device_channel_num);
+            } else {
+                backend_params["device_api"] = "none";
             }
         }
 
@@ -1288,24 +1290,47 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
         struct timeval tv;
         gettimeofday(&tv, nullptr);
         uint64_t timestamp = tv.tv_sec * 1000000ULL + tv.tv_usec;
+        auto obj_name = [timestamp](int list_idx, int dev) {
+            return "nixlbench_obj" + std::to_string(list_idx) + "_" + std::to_string(dev) + "_" +
+                std::to_string(timestamp);
+        };
 
         std::cout << "Using " << num_threads * num_devices << " objects of " << buffer_size
                   << " bytes" << std::endl;
 
+        // A READ first needs its objects created. Each put is a network round
+        // trip, so they are issued concurrently.
+        if (xferBenchConfig::op_type == XFERBENCH_OP_READ) {
+            constexpr int max_concurrent_puts = 16;
+            const int num_objs = num_threads * num_devices;
+            std::vector<char> obj_ok(num_objs, 0);
+#pragma omp parallel for num_threads(std::min(num_objs, max_concurrent_puts))
+            for (int n = 0; n < num_objs; n++) {
+                const std::string name = obj_name(n / num_devices, n % num_devices);
+                if (xferBenchUtils::putObj(buffer_size, name)) {
+                    obj_ok[n] = 1;
+                } else {
+#pragma omp critical
+                    std::cerr << "Failed to put object: " << name << std::endl;
+                }
+            }
+
+            if (std::find(obj_ok.begin(), obj_ok.end(), 0) != obj_ok.end()) {
+                for (int n = 0; n < num_objs; n++) {
+                    if (obj_ok[n]) {
+                        xferBenchUtils::rmObj(obj_name(n / num_devices, n % num_devices));
+                    }
+                }
+                std::cerr << "Failed to create the objects of the READ run" << std::endl;
+                exit(EXIT_FAILURE);
+            }
+        }
+
         for (int list_idx = 0; list_idx < num_threads; list_idx++) {
             std::vector<xferBenchIOV> iov_list;
             for (i = 0; i < num_devices; i++) {
-                std::string unique_name = "nixlbench_obj" + std::to_string(list_idx) + "_" +
-                    std::to_string(i) + "_" + std::to_string(timestamp);
-
-                if (xferBenchConfig::op_type == XFERBENCH_OP_READ) {
-                    if (!xferBenchUtils::putObj(buffer_size, unique_name)) {
-                        std::cerr << "Failed to put object: " << unique_name << std::endl;
-                        continue;
-                    }
-                }
-
                 int obj_dev_id = list_idx * num_devices + i;
+                std::string unique_name = obj_name(list_idx, i);
                 auto basic_desc = initBasicDescObj(buffer_size, obj_dev_id, unique_name);
                 if (basic_desc) {
                     if (xferBenchUtils::debugEnabled()) {
@@ -2113,13 +2138,26 @@ recycleSlot(nixlAgent *agent, nixlBackendH *backend_engine, slotState &slot) {
     return NIXL_SUCCESS;
 }
 
-// Best-effort teardown for early-exit / error paths.
+static constexpr nixlTime::us_t cleanup_drain_timeout_us = 10'000'000;
+
+// Teardown for early-exit / error paths. Waits a bounded time for in-flight
+// requests, and leaves a slot untouched if the agent refuses to release its
+// request, so nothing an active transfer still uses is freed.
 static void
 cleanupSlots(nixlAgent *agent, nixlBackendH *backend_engine, std::vector<slotState> &slots) {
+    const nixlTime::us_t deadline = nixlTime::getUs() + cleanup_drain_timeout_us;
     for (auto &slot : slots) {
         if (slot.req) {
-            agent->releaseXferReq(slot.req);
+            while (slot.in_flight && agent->getXferStatus(slot.req) == NIXL_IN_PROG &&
+                   nixlTime::getUs() < deadline) {}
+            nixl_status_t rc = agent->releaseXferReq(slot.req);
+            if (rc != NIXL_SUCCESS) {
+                std::cerr << "Could not release a transfer request, leaving it and its memory: "
+                          << nixlEnumStrings::statusStr(rc) << std::endl;
+                continue;
+            }
             slot.req = nullptr;
+            slot.in_flight = false;
         }
         if (slot.prep_local_dlist) {
             agent->releasedDlistH(slot.prep_local_dlist);
@@ -2280,7 +2318,7 @@ execTransfer(nixlAgent *agent,
              const int num_threads,
              const int descriptor_depth,
              xferBenchStats &stats,
-             const std::atomic<int> *terminate_ptr = nullptr) {
+             std::atomic<int> *terminate_ptr = nullptr) {
     int ret = 0;
     stats.clear();
 
@@ -2312,12 +2350,18 @@ execTransfer(nixlAgent *agent,
                                       remote_iov,
                                       terminate_ptr);
 
-        if (result != 0) [[unlikely]] {
-            ret = result;
+        // Stop the other threads instead of letting each report the same fault.
+        if (result != 0 && terminate_ptr) [[unlikely]] {
+            terminate_ptr->store(1);
         }
 
 #pragma omp critical
-        { stats.add(thread_stats); }
+        {
+            if (result != 0) {
+                ret = result;
+            }
+            stats.add(thread_stats);
+        }
     }
 
     const nixlTime::us_t total_duration = total_timer.lap();
@@ -2630,7 +2674,8 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            1,
                            xferBenchConfig::num_threads,
                            1,
-                           prepop_stats);
+                           prepop_stats,
+                           &terminate);
         if (ret < 0) {
             std::cerr << "Failed to pre-populate for QUERY (block_size=" << block_size << ")"
                       << std::endl;
@@ -2694,7 +2739,8 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            plan.descriptor_depth,
                            xferBenchConfig::num_threads,
                            plan.descriptor_depth,
-                           prepop_stats);
+                           prepop_stats,
+                           &terminate);
         if (ret < 0) {
             std::cerr << "DOCA_MEMOS: Failed to pre-populate keys for READ (block_size="
                       << block_size << ")" << std::endl;
@@ -2713,7 +2759,8 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            plan.descriptor_depth,
                            xferBenchConfig::num_threads,
                            plan.descriptor_depth,
-                           verify_stats);
+                           verify_stats,
+                           &terminate);
         if (ret < 0) {
             std::cerr << "DOCA_MEMOS: Verification failed - retrieve operations failed after "
                          "pre-population (block_size="

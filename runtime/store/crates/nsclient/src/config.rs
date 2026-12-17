@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 
 use nixl_store_allocator::{BuddyLayout, SlotClassLayout, validate_slot_class_layouts};
-use nixl_store_types::internal::{AllocationAuthority, SegmentId, SizeClassId, SlotIndex};
+use nixl_store_types::internal::{AllocationAuthority, SegmentId, SizeClassId};
 
 use crate::{
     ClientSlotLayout, CoreError, RegionConfig, SegmentConfig, SegmentRegistrationFailurePolicy,
@@ -17,9 +17,7 @@ use crate::{
 pub enum AllocatorConfig {
     /// Buddy blocks. Staging buffers are the powers of two in
     /// `staging_buffers`. A Local segment's blocks are the powers of two that
-    /// hold its minimum to its maximum object, with one slot index per
-    /// possible block, numbered from `SlotIndex::FIRST_LOCAL` in segment ID
-    /// order.
+    /// hold its minimum to its maximum object.
     Buddy {
         staging_buffers: RangeInclusive<u64>,
     },
@@ -34,9 +32,8 @@ pub enum AllocatorConfig {
 /// The checked slot geometry of staging or a Local segment.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SlotGeometry {
-    /// Buddy blocks, with the slot index of the first possible block.
+    /// Buddy blocks.
     Buddy {
-        first_slot_index: SlotIndex,
         layout: BuddyLayout,
     },
     SizeClasses(Vec<(SizeClassId, SlotClassLayout)>),
@@ -202,8 +199,7 @@ impl NsClientConfig {
 
 type Layouts = (SlotGeometry, HashMap<SegmentId, SlotGeometry>);
 
-/// Returns the buddy layouts of staging and of the Local segments, which are
-/// numbered from `SlotIndex::FIRST_LOCAL` in segment ID order.
+/// Returns the buddy layouts of staging and of the Local segments.
 fn buddy_layouts(
     staging_region: &RegionConfig,
     staging_buffers: RangeInclusive<u64>,
@@ -213,32 +209,15 @@ fn buddy_layouts(
     let staging = BuddyLayout::try_new(staging_region.length(), min, max)
         .map_err(|_| CoreError::InvalidStagingBuffers(staging_region.id()))?;
 
-    let mut local_ids: Vec<_> = segments
+    let local_layouts = segments
         .values()
         .filter(|segment| segment.allocation_authority() == AllocationAuthority::NsClient)
-        .map(|segment| segment.id())
-        .collect();
-    local_ids.sort_unstable_by_key(|id| id.get());
-    let mut local_layouts = HashMap::with_capacity(local_ids.len());
-    let mut next_slot_index = SlotIndex::FIRST_LOCAL.get();
-    for id in local_ids {
-        let layout = local_buddy_layout(&segments[&id])?;
-        let first = SlotIndex::new(next_slot_index);
-        next_slot_index = next_slot_index
-            .checked_add(layout.slot_count())
-            .ok_or(CoreError::LocalSlotIndicesExhausted)?;
-        local_layouts.insert(
-            id,
-            SlotGeometry::Buddy {
-                first_slot_index: first,
-                layout,
-            },
-        );
-    }
-    let staging = SlotGeometry::Buddy {
-        first_slot_index: SlotIndex::new(0),
-        layout: staging,
-    };
+        .map(|segment| {
+            let layout = local_buddy_layout(segment)?;
+            Ok((segment.id(), SlotGeometry::Buddy { layout }))
+        })
+        .collect::<Result<_, CoreError>>()?;
+    let staging = SlotGeometry::Buddy { layout: staging };
     Ok((staging, local_layouts))
 }
 
@@ -264,17 +243,6 @@ fn size_class_layouts(
 
         let mut packed_capacity = 0_u64;
         for (_, class) in layout.classes() {
-            if !layout.range().contains(class.first_slot_index())
-                || !layout.range().contains(SlotIndex::new(
-                    class
-                        .first_slot_index()
-                        .get()
-                        .checked_add(class.slot_count() - 1)
-                        .expect("slot class layout was validated at construction"),
-                ))
-            {
-                return Err(CoreError::ClassOutsideAssignedRange(segment.id()));
-            }
             packed_capacity = packed_capacity
                 .checked_add(
                     class
@@ -333,7 +301,7 @@ fn local_buddy_layout(segment: &SegmentConfig) -> Result<BuddyLayout, CoreError>
         slot_size(constraints.minimum_object_size_bytes()),
         slot_size(constraints.maximum_object_size_bytes()),
     )
-    .map_err(|_| CoreError::LocalSlotIndicesExhausted)
+    .map_err(|_| CoreError::InvalidLocalBuddyLayout(segment.id()))
 }
 
 /// Rounds an object size of an admitted segment up to its alignment.

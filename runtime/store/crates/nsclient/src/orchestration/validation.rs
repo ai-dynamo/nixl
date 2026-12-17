@@ -108,7 +108,7 @@ impl RequestValidator {
             _ => return Err(RequestRefusal::UnsupportedCopySpec),
         }
         match device {
-            MemoryType::CpuDram => {}
+            MemoryType::CpuDram | MemoryType::Vram => {}
             _ => return Err(RequestRefusal::UnsupportedDevice),
         }
         Ok(())
@@ -191,6 +191,19 @@ mod tests {
             validator().validate_put(&put(object(b"other", b"k"), 0), MemoryType::CpuDram),
             Err(RequestRefusal::NamespaceMismatch)
         );
+    }
+
+    #[test]
+    fn validation_accepts_cpu_dram_and_vram_for_auto_and_callback() {
+        let valid = validator();
+        for device in [MemoryType::CpuDram, MemoryType::Vram] {
+            for copy_spec in [CopySpec::Auto, CopySpec::Callback] {
+                let put_req = PutIpcRequest::new(object(b"ns", b"key"), 1, copy_spec);
+                valid.validate_put(&put_req, device).unwrap();
+                let get_req = get(object(b"ns", b"key"), 1, copy_spec);
+                valid.validate_get(&get_req, device).unwrap();
+            }
+        }
     }
 
     #[test]

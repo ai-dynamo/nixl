@@ -17,6 +17,7 @@
 #ifndef NIXL_SRC_CORE_TRANSFER_REQUEST_H
 #define NIXL_SRC_CORE_TRANSFER_REQUEST_H
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -26,6 +27,7 @@
 
 #include "absl/container/inlined_vector.h"
 #include "nixl_types.h"
+#include "nixl_monitor_impl.h"
 #include "backend_engine.h"
 #include "telemetry.h"
 #include "common/nixl_duration.h"
@@ -46,7 +48,7 @@ using nixl_remote_section_weak_t = std::weak_ptr<nixlRemoteSection>;
 
 // Contains pointers to corresponding backend engine and its handler, and populated
 // and verified DescLists, and other state and metadata needed for a NIXL transfer
-class nixlXferReqH {
+class nixlXferReqH : private nixlBackendReqCallback {
 public:
     nixlXferReqH(const std::string &remote_agent,
                  const nixl_xfer_op_t backend_op,
@@ -89,6 +91,7 @@ public:
     }
 
     friend class nixlAgent;
+    friend class nixlCompletionMonitor::impl;
 
 private:
     void
@@ -96,6 +99,14 @@ private:
 
     [[nodiscard]] bool
     hasInvalidLocalReg(uint64_t current_epoch) const noexcept;
+
+    void
+    completed(nixl_status_t status) override {
+        nixlCompletionMonitor::impl *const monitor = monitor_.load();
+        if (monitor != nullptr) {
+            monitor->completed({this, status});
+        }
+    }
 
     void
     setStatus(nixl_status_t new_status) {
@@ -123,6 +134,7 @@ private:
 
     const nixl_xfer_op_t backendOp;
     nixl_status_t status = NIXL_ERR_NOT_POSTED;
+    std::atomic<nixlCompletionMonitor::impl *> monitor_ = nullptr;
 
     nixl_xfer_telem_t telemetry;
     nixlTime::nixlDuration timer;
