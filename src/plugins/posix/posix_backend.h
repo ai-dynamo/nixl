@@ -26,7 +26,6 @@
 #include <vector>
 
 #include "backend/backend_engine.h"
-#include "dmabuf_export.h"
 #include "file/file_path_mode.h"
 #include "io_queue.h"
 #include "sync.h"
@@ -34,32 +33,38 @@
 // POSIX reuses the shared owned-fd base (path-mode devId stored for dereg).
 using nixlPosixFileMD = nixlFilePathMD;
 
-// Device memory registered for I/O through a dma-buf.
+// Memory registered for I/O through a dma-buf that the application exported. The
+// registration starts @p offset bytes into the dma-buf. Owns @p fd, a duplicate of the
+// application's.
 class nixlPosixDmabufMD : public nixlBackendMD {
 public:
-    nixlPosixDmabufMD(uintptr_t addr, const nixlPosixDmabufExport &exp)
+    nixlPosixDmabufMD(uintptr_t addr, int fd, uint64_t offset)
         : nixlBackendMD(true /*isPrivate*/),
           addr_(addr),
-          exp_(exp) {}
+          fd_(fd),
+          offset_(offset) {}
 
-    ~nixlPosixDmabufMD() override {
-        nixlPosixDmabufExportClose(exp_);
-    }
+    ~nixlPosixDmabufMD() override;
+
+    nixlPosixDmabufMD(const nixlPosixDmabufMD &) = delete;
+    nixlPosixDmabufMD &
+    operator=(const nixlPosixDmabufMD &) = delete;
 
     int
     fd() const {
-        return exp_.fd;
+        return fd_;
     }
 
     // Where @p addr, an address within the registration, is in the dma-buf.
     uint64_t
     dmabufOffset(uintptr_t addr) const {
-        return exp_.offset + (addr - addr_);
+        return offset_ + (addr - addr_);
     }
 
 private:
     const uintptr_t addr_;
-    nixlPosixDmabufExport exp_;
+    const int fd_;
+    const uint64_t offset_;
 };
 
 // A dma-buf mapped for I/O on one file. Requests share the mapping and keep it alive.
@@ -176,13 +181,15 @@ private:
                      nixlPosixDmabufBindingPtr &binding) const;
     bool
     evictIdleDmabufBindings() const;
+    nixl_status_t
+    registerDmabuf(const nixlBlobDesc &mem, nixlBackendMD *&out) const;
 
 public:
     static nixl_b_params_t
     getPluginParams();
 
-    // What a backend can support. VRAM_SEG is there if the build can do dma-buf I/O, a
-    // backend only takes it if created with uring_dmabuf.
+    // What a backend can support. VRAM_SEG is there if the build has io_uring, a backend
+    // only takes it if created with uring_dmabuf.
     static nixl_mem_list_t
     getPluginMems();
 

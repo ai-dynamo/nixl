@@ -15,10 +15,12 @@
  * limitations under the License.
  */
 
+#include <charconv>
 #include <iostream>
 #include <cmath>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -78,6 +80,34 @@ castPosixHandle(nixlBackendReqH *handle) {
         throw nixlPosixBackendReqH::exception("received null handle", NIXL_ERR_INVALID_PARAM);
     }
     return static_cast<nixlPosixBackendReqH &>(*handle);
+}
+
+// What metaInfo says of a VRAM_SEG: "dmabuf:<fd>[:<offset>]", both in decimal.
+constexpr std::string_view dmabuf_meta_prefix = "dmabuf:";
+
+bool
+parseNumber(std::string_view text, uint64_t &value) {
+    const char *end = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), end, value);
+    return !text.empty() && ec == std::errc() && ptr == end;
+}
+
+bool
+parseDmabufMeta(std::string_view meta, int &fd, uint64_t &offset) {
+    if (meta.substr(0, dmabuf_meta_prefix.size()) != dmabuf_meta_prefix) {
+        return false;
+    }
+    meta.remove_prefix(dmabuf_meta_prefix.size());
+
+    const size_t colon = meta.find(':');
+    uint64_t fd_value = 0;
+    if (!parseNumber(meta.substr(0, colon), fd_value) ||
+        fd_value > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+        return false;
+    }
+    fd = static_cast<int>(fd_value);
+    offset = 0;
+    return colon == std::string_view::npos || parseNumber(meta.substr(colon + 1), offset);
 }
 
 static std::string_view
@@ -285,9 +315,7 @@ nixlPosixEngine::getPluginParams() {
 #endif
 #ifdef HAVE_LIBURING
     params["use_uring"] = "false";
-    if (nixlPosixDmabufExportAvailable()) {
-        params["uring_dmabuf"] = "false";
-    }
+    params["uring_dmabuf"] = "false";
 #endif
 #ifdef HAVE_POSIXAIO
     params["use_posix_aio"] = "false";
@@ -299,9 +327,7 @@ nixl_mem_list_t
 nixlPosixEngine::getPluginMems() {
     nixl_mem_list_t mems = {DRAM_SEG, FILE_SEG};
 #ifdef HAVE_LIBURING
-    if (nixlPosixDmabufExportAvailable()) {
-        mems.push_back(VRAM_SEG);
-    }
+    mems.push_back(VRAM_SEG);
 #endif
     return mems;
 }
@@ -329,8 +355,6 @@ nixlPosixEngine::nixlPosixEngine(const nixlBackendInitParams *init_params)
         const char *reason = nullptr;
         if (io_queue_type_ != "URING") {
             reason = "it needs the io_uring queue";
-        } else if (!nixlPosixDmabufExportAvailable()) {
-            reason = "NIXL was built without ROCm";
         } else if (!io_queue_->supportsDmabuf()) {
             reason = "the kernel has no dma-buf registered buffers (Linux 7.4 or later)";
         }
@@ -345,6 +369,10 @@ nixlPosixEngine::nixlPosixEngine(const nixlBackendInitParams *init_params)
     NIXL_INFO << absl::StrFormat("POSIX backend initialized using io queue type: %s%s",
                                  io_queue_type_,
                                  dmabuf_enabled_ ? ", with dma-buf I/O for VRAM_SEG" : "");
+}
+
+nixlPosixDmabufMD::~nixlPosixDmabufMD() {
+    close(fd_);
 }
 
 bool
@@ -419,17 +447,48 @@ nixlPosixEngine::registerMem(const nixlBlobDesc &mem,
             resv.commit();
         }
         if (nixl_mem == VRAM_SEG) {
-            nixlPosixDmabufExport exp;
-            nixl_status_t status = nixlPosixDmabufExportVram(mem.addr, mem.len, exp);
-            if (status != NIXL_SUCCESS) {
-                return status;
-            }
-            out = new nixlPosixDmabufMD(mem.addr, exp);
+            return registerDmabuf(mem, out);
         }
         return NIXL_SUCCESS;
     }
 
     return NIXL_ERR_NOT_SUPPORTED;
+}
+
+// The application exports the memory as a dma-buf and says where the registration is in
+// it. The backend does not export device memory itself, which would tie it to one vendor's
+// runtime.
+nixl_status_t
+nixlPosixEngine::registerDmabuf(const nixlBlobDesc &mem, nixlBackendMD *&out) const {
+    int fd = -1;
+    uint64_t offset = 0;
+    if (!parseDmabufMeta(mem.metaInfo, fd, offset)) {
+        NIXL_ERROR << "POSIX takes VRAM_SEG as a dma-buf: metaInfo has to be \""
+                   << dmabuf_meta_prefix << "<fd>[:<offset>]\", got \"" << mem.metaInfo << "\"";
+        return NIXL_ERR_INVALID_PARAM;
+    }
+
+    // A dma-buf gives its size to lseek(), and has no file position to disturb.
+    const off_t size = lseek(fd, 0, SEEK_END);
+    if (size < 0) {
+        NIXL_ERROR << "fd " << fd << " of a VRAM_SEG is not a dma-buf: " << nixl_strerror(errno);
+        return NIXL_ERR_INVALID_PARAM;
+    }
+    if (offset > static_cast<uint64_t>(size) || mem.len > static_cast<uint64_t>(size) - offset) {
+        NIXL_ERROR << "VRAM_SEG of " << mem.len << " bytes at offset " << offset
+                   << " does not fit the dma-buf of " << size << " bytes (fd " << fd << ")";
+        return NIXL_ERR_INVALID_PARAM;
+    }
+
+    // The registration outlives what the application does with its descriptor.
+    const int own_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (own_fd < 0) {
+        NIXL_ERROR << "Failed to duplicate dma-buf fd " << fd << ": " << nixl_strerror(errno);
+        return NIXL_ERR_BACKEND;
+    }
+
+    out = new nixlPosixDmabufMD(mem.addr, own_fd, offset);
+    return NIXL_SUCCESS;
 }
 
 nixl_status_t

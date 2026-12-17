@@ -15,17 +15,21 @@
  * limitations under the License.
  */
 
-// GPU memory registered as VRAM_SEG, written to and read from a file or block device
-// through a NIXL agent with the POSIX backend, the storage device doing DMA straight to/from
-// a dma-buf of the GPU memory. See dmabuf_test_common.h for what it needs.
+// Memory registered as VRAM_SEG by its dma-buf, written to and read from a file or block
+// device through a NIXL agent with the POSIX backend, the storage device doing DMA straight
+// to/from the dma-buf. The dma-buf is system memory (udmabuf), which takes the same path
+// through the backend as GPU memory an application exported, and needs no GPU. See
+// dmabuf_test_common.h for what the test needs.
 
 #include <cstdio>
 #include <string>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/utsname.h>
 #include <thread>
 #include <vector>
 
-#include <hip/hip_runtime.h>
-#include <sys/utsname.h>
+#include <linux/udmabuf.h>
 
 #include "dmabuf_test_common.h"
 #include "nixl.h"
@@ -76,20 +80,25 @@ posixComesUp(const nixl_b_params_t &params) {
     return agent.createBackend("POSIX", params, posix) == NIXL_SUCCESS;
 }
 
-result_t
-testGpu(const char *path) {
-    void *gpu_src = nullptr;
-    void *gpu_dst = nullptr;
-    int num_gpus = 0;
-    if (hipInit(0) != hipSuccess || hipGetDeviceCount(&num_gpus) != hipSuccess || num_gpus == 0) {
-        std::cout << "gpu: SKIPPED, no GPU\n";
-        return result_t::SKIPPED;
-    }
+// One VRAM_SEG of @p len bytes at @p addr, with what @p meta says of its dma-buf.
+nixl_reg_dlist_t
+vramReg(const char *addr, size_t len, const std::string &meta) {
+    nixl_reg_dlist_t reg(VRAM_SEG);
+    nixlBlobDesc desc;
+    desc.addr = reinterpret_cast<uintptr_t>(addr);
+    desc.len = len;
+    desc.devId = 0;
+    desc.metaInfo = meta;
+    reg.addDesc(desc);
+    return reg;
+}
 
+result_t
+testVram(const char *path) {
     // Skipped for what the system lacks only: with io_uring and a kernel that has dma-buf
     // I/O, a backend that does not come up is a failure.
     if (!posixComesUp({{"use_uring", "true"}})) {
-        std::cout << "gpu: SKIPPED, the POSIX backend has no io_uring queue here\n";
+        std::cout << "vram: SKIPPED, the POSIX backend has no io_uring queue here\n";
         return result_t::SKIPPED;
     }
 
@@ -99,36 +108,70 @@ testGpu(const char *path) {
     nixlBackendH *posix = nullptr;
     if (agent.createBackend("POSIX", params, posix) != NIXL_SUCCESS) {
         if (!kernelHasDmabufIo()) {
-            std::cout << "gpu: SKIPPED, the kernel is older than Linux 7.4 and the POSIX "
+            std::cout << "vram: SKIPPED, the kernel is older than Linux 7.4 and the POSIX "
                          "backend does not come up with uring_dmabuf\n";
             return result_t::SKIPPED;
         }
         TEST_CHECK(false, "the POSIX backend does not come up with uring_dmabuf");
     }
 
-    TEST_CHECK(hipMalloc(&gpu_src, total_size) == hipSuccess, "hipMalloc");
-    TEST_CHECK(hipMalloc(&gpu_dst, total_size) == hipSuccess, "hipMalloc");
+    const int dev_fd = open("/dev/udmabuf", O_RDWR);
+    if (dev_fd < 0) {
+        std::cout << "vram: SKIPPED, cannot open /dev/udmabuf: " << strerror(errno) << "\n";
+        return result_t::SKIPPED;
+    }
 
-    std::vector<char> pattern(total_size);
-    std::vector<char> host(total_size);
-    fillPattern(pattern.data(), total_size, freshSeed());
-    TEST_CHECK(hipMemcpy(gpu_src, pattern.data(), total_size, hipMemcpyHostToDevice) == hipSuccess,
-               "hipMemcpy to the GPU");
-    TEST_CHECK(hipMemcpy(gpu_dst, host.data(), total_size, hipMemcpyHostToDevice) == hipSuccess,
-               "hipMemcpy to the GPU");
+    // One dma-buf with the memory to write from in its first half and the memory to read
+    // to in its second, so that a registration which starts within the dma-buf is tested.
+    const size_t dmabuf_size = 2 * total_size;
+    const int mem_fd = memfd_create("nixl-posix-vram-dmabuf-test", MFD_ALLOW_SEALING);
+    TEST_CHECK(mem_fd >= 0, "memfd_create: " << strerror(errno));
+    TEST_CHECK(ftruncate(mem_fd, dmabuf_size) == 0, "ftruncate: " << strerror(errno));
+    TEST_CHECK(fcntl(mem_fd, F_ADD_SEALS, F_SEAL_SHRINK) == 0,
+               "F_SEAL_SHRINK: " << strerror(errno));
+
+    struct udmabuf_create create = {};
+    create.memfd = mem_fd;
+    create.size = dmabuf_size;
+    const int dmabuf_fd = ioctl(dev_fd, UDMABUF_CREATE, &create);
+    TEST_CHECK(dmabuf_fd >= 0, "UDMABUF_CREATE: " << strerror(errno));
+
+    char *mem = static_cast<char *>(
+        mmap(nullptr, dmabuf_size, PROT_READ | PROT_WRITE, MAP_SHARED, mem_fd, 0));
+    TEST_CHECK(mem != MAP_FAILED, "mmap: " << strerror(errno));
+    char *src = mem;
+    char *dst = mem + total_size;
 
     nixl_opt_args_t opt_args;
     opt_args.backends.push_back(posix);
+    const std::string meta = "dmabuf:" + std::to_string(dmabuf_fd);
 
-    nixl_reg_dlist_t mem_reg(VRAM_SEG);
-    for (void *buf : {gpu_src, gpu_dst}) {
-        nixlBlobDesc desc;
-        desc.addr = reinterpret_cast<uintptr_t>(buf);
-        desc.len = total_size;
-        desc.devId = 0;
-        mem_reg.addDesc(desc);
+    // What the backend has to refuse: memory with no dma-buf, a descriptor that is not one,
+    // and memory that does not fit the dma-buf.
+    int pipe_fds[2];
+    TEST_CHECK(pipe(pipe_fds) == 0, "pipe: " << strerror(errno));
+    for (const std::string &bad : {std::string(),
+                                   std::string("dmabuf:"),
+                                   meta + ":x",
+                                   "dmabuf:" + std::to_string(pipe_fds[0]),
+                                   meta + ":" + std::to_string(total_size + host_align)}) {
+        nixl_reg_dlist_t bad_reg = vramReg(src, total_size, bad);
+        TEST_CHECK(agent.registerMem(bad_reg, &opt_args) != NIXL_SUCCESS,
+                   "VRAM_SEG was registered with metaInfo \"" << bad << "\"");
     }
-    TEST_CHECK(agent.registerMem(mem_reg, &opt_args) == NIXL_SUCCESS, "registering VRAM_SEG");
+    close(pipe_fds[0]);
+    close(pipe_fds[1]);
+
+    // No offset is offset 0.
+    nixl_reg_dlist_t src_reg = vramReg(src, total_size, meta);
+    nixl_reg_dlist_t dst_reg = vramReg(dst, total_size, meta + ":" + std::to_string(total_size));
+    TEST_CHECK(agent.registerMem(src_reg, &opt_args) == NIXL_SUCCESS,
+               "registering VRAM_SEG at the start of the dma-buf");
+    TEST_CHECK(agent.registerMem(dst_reg, &opt_args) == NIXL_SUCCESS,
+               "registering VRAM_SEG within the dma-buf");
+
+    // The backend keeps a descriptor of its own: the application may close its one.
+    close(dmabuf_fd);
 
     nixl_reg_dlist_t file_reg(FILE_SEG);
     nixlBlobDesc file_desc;
@@ -145,29 +188,36 @@ testGpu(const char *path) {
     nixl_xfer_dlist_t file_list(FILE_SEG);
     for (size_t i = 0; i < num_blocks; i++) {
         const size_t off = i * block_size;
-        src_list.addDesc(nixlBasicDesc(reinterpret_cast<uintptr_t>(gpu_src) + off, block_size, 0));
-        dst_list.addDesc(nixlBasicDesc(reinterpret_cast<uintptr_t>(gpu_dst) + off, block_size, 0));
+        src_list.addDesc(nixlBasicDesc(reinterpret_cast<uintptr_t>(src) + off, block_size, 0));
+        dst_list.addDesc(nixlBasicDesc(reinterpret_cast<uintptr_t>(dst) + off, block_size, 0));
         file_list.addDesc(nixlBasicDesc(off, block_size, 1));
     }
 
+    std::vector<char> pattern(total_size);
+    fillPattern(pattern.data(), total_size, freshSeed());
+    memcpy(src, pattern.data(), total_size);
+    memset(dst, 0, total_size);
+
     nixl_status_t status = agentTransfer(agent, NIXL_WRITE, src_list, file_list);
     TEST_CHECK(status == NIXL_SUCCESS,
-               "write from the GPU: " << nixlEnumStrings::statusStr(status));
+               "write from the dma-buf: " << nixlEnumStrings::statusStr(status));
     TEST_CHECK(targetHolds(path, pattern.data()),
-               "the target does not hold what was written from the GPU");
+               "the target does not hold what was written from the dma-buf");
 
     status = agentTransfer(agent, NIXL_READ, dst_list, file_list);
-    TEST_CHECK(status == NIXL_SUCCESS, "read to the GPU: " << nixlEnumStrings::statusStr(status));
-    TEST_CHECK(hipMemcpy(host.data(), gpu_dst, total_size, hipMemcpyDeviceToHost) == hipSuccess,
-               "hipMemcpy from the GPU");
-    TEST_CHECK(host == pattern, "the GPU does not hold what was read from the target");
+    TEST_CHECK(status == NIXL_SUCCESS,
+               "read to the dma-buf: " << nixlEnumStrings::statusStr(status));
+    TEST_CHECK(memcmp(dst, pattern.data(), total_size) == 0,
+               "the dma-buf does not hold what was read from the target");
 
     TEST_CHECK(agent.deregisterMem(file_reg, &opt_args) == NIXL_SUCCESS, "deregistering the file");
-    TEST_CHECK(agent.deregisterMem(mem_reg, &opt_args) == NIXL_SUCCESS, "deregistering VRAM_SEG");
-    TEST_CHECK(hipFree(gpu_src) == hipSuccess, "hipFree");
-    TEST_CHECK(hipFree(gpu_dst) == hipSuccess, "hipFree");
+    TEST_CHECK(agent.deregisterMem(src_reg, &opt_args) == NIXL_SUCCESS, "deregistering VRAM_SEG");
+    TEST_CHECK(agent.deregisterMem(dst_reg, &opt_args) == NIXL_SUCCESS, "deregistering VRAM_SEG");
 
-    std::cout << "gpu: PASSED\n";
+    munmap(mem, dmabuf_size);
+    close(mem_fd);
+    close(dev_fd);
+    std::cout << "vram: PASSED\n";
     return result_t::PASSED;
 }
 } // namespace
@@ -175,5 +225,5 @@ testGpu(const char *path) {
 int
 main(int argc, char *argv[]) {
     const char *path = targetPath(argc, argv);
-    return path ? exitCode(testGpu(path)) : exit_skip;
+    return path ? exitCode(testVram(path)) : exit_skip;
 }
