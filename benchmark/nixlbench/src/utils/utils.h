@@ -235,6 +235,8 @@ public:
     static std::string gpunetio_gid_index;
     static std::string gpunetio_oob_port;
     static int gpunetio_data_qp_count;
+    static int gpunetio_progress_owners;
+    static bool gpunetio_ordered_notifications;
     static std::string gpunetio_write_stripe;
     static uint64_t gpunetio_write_stripe_min_bytes;
     static long page_size;

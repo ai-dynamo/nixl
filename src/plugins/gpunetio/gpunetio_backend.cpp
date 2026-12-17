@@ -1430,7 +1430,8 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
     assert(inserted);
     rdma_qp.release();
 
-    NIXL_DEBUG << "DOCA addRdmaQp new QP added for " << remote_agent;
+    NIXL_DEBUG << "DOCA addRdmaQp new QP added for " << remote_agent << " progress owner "
+               << states.front().owner;
 
     return NIXL_SUCCESS;
 }
