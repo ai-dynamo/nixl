@@ -59,7 +59,7 @@ these boundaries and is rejected during backend preparation. For earlier builds
 that support compact requests, set `nixl_opt_args_t::skipDescMerge = true` when
 using `makeXferReq`. `createXferReq` already preserves the supplied descriptor
 boundaries. Expanded spans must fit their registered MRs. See the manual
-[PD replay](../../../contrib/gpunetio_pd/README.md).
+[PD replay](https://github.com/foraxe/nixl/tree/ace61d9a59be1519c2c31dea0eacb51215ea91a1/contrib/gpunetio_pd).
 
 `strided_rows_per_wqe` sets how many rows a compact WRITE gathers into one WQE
 when the remote rows are contiguous (`remote_stride` 1): an integer in [1, 14]
