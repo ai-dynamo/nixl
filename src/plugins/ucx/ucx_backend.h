@@ -19,6 +19,7 @@
 
 #include <vector>
 #include <span>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <atomic>
@@ -33,18 +34,23 @@
 #include "mem_list.h"
 #include "rkey.h"
 #include "ucx_utils.h"
+#include "memory_policy.h"
 
 namespace nixl::ucx {
 struct notifMessage {
     std::string agent;
     std::string msg;
     std::optional<nixl::trace::TraceContext> traceContext;
+    std::uint64_t traceRequestId = 0;
+    std::uint64_t traceExecution = 0;
 };
 
 [[nodiscard]] std::string
 serializeNotif(const std::string &agent,
                const std::string &msg,
-               const nixl::trace::TraceContext *trace_context);
+               const nixl::trace::TraceContext *trace_context,
+               std::uint64_t request_id = 0,
+               std::uint64_t execution = 0);
 
 [[nodiscard]] notifMessage
 deserializeNotif(const std::string &buffer, bool with_trace_context);
@@ -105,30 +111,13 @@ private:
 
 class nixlUcxEngine : public nixlBackendEngine {
 public:
+    // nullopt keeps stock UCX. A value requires that UCX memory type and enables the
+    // strict descriptor checks. The caller passes the ucs_memory_type_t directly.
     static std::unique_ptr<nixlUcxEngine>
-    create(const nixlBackendInitParams &init_params);
+    create(const nixlBackendInitParams &init_params,
+           std::optional<ucs_memory_type_t> required_device_type = std::nullopt);
 
     ~nixlUcxEngine();
-
-    bool
-    supportsRemote() const override {
-        return true;
-    }
-
-    bool
-    supportsLocal() const override {
-        return true;
-    }
-
-    bool
-    supportsNotif() const override {
-        return true;
-    }
-
-    [[nodiscard]] bool
-    supportsTraceContext() const noexcept override {
-        return true;
-    }
 
     nixl_mem_list_t
     getSupportedMems() const override;
@@ -272,7 +261,10 @@ protected:
                   size_t start_idx,
                   size_t end_idx) const;
 
-    nixlUcxEngine(const nixlBackendInitParams &init_params, size_t num_dedicated_workers = 0);
+    nixlUcxEngine(const nixlBackendInitParams &init_params,
+                  size_t num_dedicated_workers = 0,
+                  nixl_backend_capability_t extra_capabilities = nixl_backend_capability_t::NONE,
+                  std::optional<ucs_memory_type_t> required_device_type = std::nullopt);
 
     notif_list_t notifList_;
 
@@ -299,13 +291,15 @@ private:
               const ucp_am_recv_param_t *param);
 
     [[nodiscard]] std::string
-    buildNotif(const std::string &msg, const nixl::trace::TraceContext *trace_context) const;
+    buildNotif(const std::string &msg,
+               const nixl::trace::TraceContext *trace_context,
+               std::uint64_t request_id = 0,
+               std::uint64_t execution = 0) const;
 
     nixl_status_t
     notifSendPriv(const std::string &remote_agent,
                   const std::string &msg,
-                  const nixlUcxEp &ep,
-                  nixlUcxReq *req = nullptr) const;
+                  const nixlUcxEp &ep) const;
 
     ucx_connection_ptr_t
     getConnection(const std::string &remote_agent) const;
@@ -317,7 +311,7 @@ private:
                 nixlBackendReqH *handle) const;
 
     nixl_status_t
-    sendXferSgl(nixlBackendReqH *handle) const;
+    sendXferSgl(nixl_xfer_op_t operation, nixlBackendReqH *handle) const;
 #endif
 
     /**
@@ -328,6 +322,7 @@ private:
     getWorkerIdFromOptArgs(const nixl_opt_b_args_t &opt_args) const noexcept;
 
     /* UCX data */
+    const std::optional<ucs_memory_type_t> requiredDeviceType_;
     std::unique_ptr<nixlUcxContext> uc;
     std::vector<std::unique_ptr<nixlUcxWorker>> workers_;
     size_t numSharedWorkers_;
@@ -335,6 +330,7 @@ private:
     std::string workerAddr;
     mutable std::atomic<size_t> sharedWorkerIndex_;
     const bool sglEnabled_;
+    const bool deviceApiEnabled_;
     nixlBackendTraceSink *const traceSink_;
 
     // Map of agent name to saved nixlUcxConnection info

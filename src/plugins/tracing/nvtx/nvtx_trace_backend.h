@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -26,23 +27,46 @@
 #include <nvtx3/nvToolsExt.h>
 
 #include "nvtx_payload_schemas.h"
-#include "tracing/trace.h"
+#include "tracing/api/trace_backend.h"
 
 namespace nixl::trace::nvtx_internal {
 
 class NvtxTraceBackend final : public TraceBackend {
 public:
-    explicit NvtxTraceBackend(std::string_view domain);
+    explicit NvtxTraceBackend(std::string_view domain, bool record_without_profiler = false);
     ~NvtxTraceBackend() override;
 
     [[nodiscard]] std::unique_ptr<SpanBackend>
-    beginSpan(std::string_view name, Kind kind) override;
+    beginSpan(Name name, Kind kind) override;
+
+    [[nodiscard]] std::unique_ptr<SpanBackend>
+    beginContextSpan(Name name, Kind kind, const TraceIdentity &identity) override;
 
     void
-    mark(std::string_view name, Kind kind) override;
+    emitSpan(Name name,
+             Kind kind,
+             const TraceIdentity &identity,
+             nixlTime::us_t start,
+             nixlTime::us_t end,
+             std::span<const Attribute> attrs) override;
 
     void
-    pushContext(const TraceContext &context) override;
+    emitContextSpan(Name name,
+                    Kind kind,
+                    const TraceIdentity &identity,
+                    nixlTime::us_t start,
+                    nixlTime::us_t end,
+                    std::span<const Attribute> attrs) override;
+
+    void
+    emitEvent(Name name,
+              Kind kind,
+              const TraceIdentity &identity,
+              nixlTime::us_t at,
+              std::span<const Attribute> attrs) override;
+
+    void
+    pushContext(const TraceIdentity &identity) override;
 
     void
     popContext() override;
@@ -52,11 +76,22 @@ public:
         return "nvtx";
     }
 
+    [[nodiscard]] bool
+    ownsTimestamps() const noexcept override {
+        return true;
+    }
+
+    [[nodiscard]] bool
+    recording() const noexcept override {
+        return (domain_ != nullptr) || recordWithoutProfiler_;
+    }
+
 private:
     const std::string domainName_;
     nvtxDomainHandle_t domain_;
     PayloadSchemaIds schemaIds_;
     std::vector<nvtxStringHandle_t> registeredHandles_;
+    const bool recordWithoutProfiler_;
 };
 
 } // namespace nixl::trace::nvtx_internal

@@ -17,14 +17,26 @@
 #ifndef __BACKEND_AUX_H_
 #define __BACKEND_AUX_H_
 
+#include <cstdint>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include "common/nixl_log.h"
 #include "nixl_types.h"
 #include "nixl_descriptors.h"
 #include "common/nixl_time.h"
 
 class nixlBackendTraceSink;
+
+// Receive-only interface to the agent's notification callback registry.
+class nixlBackendNotifSink {
+public:
+    virtual ~nixlBackendNotifSink() = default;
+
+    // False means the plugin should queue the unchanged notification for getNotifs().
+    [[nodiscard]] virtual bool
+    dispatch(std::string_view remote_agent, std::string_view message) const noexcept = 0;
+};
 
 namespace nixl::trace {
 struct TraceContext;
@@ -34,16 +46,32 @@ struct TraceContext;
 // level direction or so.
 typedef std::vector<std::pair<std::string, std::string>> notif_list_t;
 
+/**
+ * @brief Callback of a request posted with nixl_opt_b_args_t::callback. The backend calls
+ *        completed() from any thread when the request completes, and never after the
+ *        request is released.
+ */
+class nixlBackendReqCallback {
+public:
+    virtual ~nixlBackendReqCallback() = default;
+
+    virtual void
+    completed(nixl_status_t status) = 0;
+};
 
 struct nixlBackendOptionalArgs {
     // During postXfer, user might ask for a notification if supported
     nixl_blob_t notifMsg;
     bool        hasNotif = false;
     nixl_blob_t customParam;
-    // The request's trace context, the same in prepXfer and in every postXfer of
-    // that request: valid for the call only, so copy it once at prep to keep it.
+    nixlBackendReqCallback *callback = nullptr;
+    // The request's trace context in prepXfer and the post's in postXfer: the trace
+    // id and flags are the request's, and each post of a sampled request has a span
+    // id of its own. Valid for the call only, so copy it at each post to keep it.
     // Null when no request is involved (prepMemView).
     const nixl::trace::TraceContext *traceContext = nullptr;
+    std::uint64_t traceRequestId = 0;
+    std::uint64_t traceExecution = 0;
 };
 
 using nixl_opt_b_args_t = nixlBackendOptionalArgs;
@@ -65,6 +93,7 @@ class nixlBackendInitParams {
         nixl_thread_sync_t syncMode;
         bool enableTelemetry_ = false;
         nixlBackendTraceSink *traceSink = nullptr;
+        const nixlBackendNotifSink *notifSink = nullptr;
 };
 
 // Pure virtual class to have a common pointer type
@@ -130,7 +159,15 @@ class nixlMetaDesc : public nixlBasicDesc {
 struct nixlRemoteMetaDesc : public nixlMetaDesc {
     std::string remoteAgent;
 
-    using nixlMetaDesc::nixlMetaDesc;
+    nixlRemoteMetaDesc() = default;
+
+    nixlRemoteMetaDesc(uintptr_t addr,
+                       size_t len,
+                       uint64_t dev_id,
+                       nixlBackendMD *metadata,
+                       const std::string &remote_agent)
+        : nixlMetaDesc(addr, len, dev_id, metadata),
+          remoteAgent(remote_agent) {}
 
     explicit nixlRemoteMetaDesc(const std::string &remote_agent)
         : nixlMetaDesc(),
@@ -166,10 +203,13 @@ public:
         : nixlStrideDesc(addr, len, dev_id, stride, count),
           metadataP(metadata) {}
 
-    [[nodiscard]] nixlMetaDesc
-    getMetaDesc(size_t idx, size_t size) const noexcept {
-        return nixlMetaDesc(
-            addr + static_cast<uintptr_t>(idx - start_idx) * stride, len * size, devId, metadataP);
+    void
+    getMetaDesc(nixlMetaDesc &desc, size_t idx, size_t size) const noexcept {
+        // TODO: Use nixlMetaDesc once it's inlined (API breaking release)
+        desc.addr = addr + static_cast<uintptr_t>(idx - start_idx) * stride;
+        desc.len = len * size;
+        desc.devId = devId;
+        desc.metadataP = metadataP;
     }
 };
 
