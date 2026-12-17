@@ -261,6 +261,16 @@ if (currentPrNumber) {
     // stuck after the stop (e.g. a Slurm srun) but still lets the build's cleanup run.
     def runOf = { t -> Jenkins.instance.getItemByFullName(t[0])?.getBuildByNumber(t[1]) }
     def isAlive = { t -> runOf(t)?.isBuilding() }
+    targets.findAll(isAlive).each { t ->
+      try {
+        runOf(t)?.addAction(new jenkins.model.InterruptedBuildAction([
+          new jenkins.model.CauseOfInterruption.UserInterruption("${env.JOB_NAME} #${env.BUILD_NUMBER} (superseded)".toString())
+        ]))
+      } catch (Exception e) {
+        if (e instanceof InterruptedException) throw e
+        echo "Could not mark ${t[0]} #${t[1]} as superseded: ${e.message}"
+      }
+    }
     for (String action in ['Stopping', 'Terminating']) {
       targets.findAll(isAlive).each { t ->
         echo "${action} ${t[0]} #${t[1]}"
