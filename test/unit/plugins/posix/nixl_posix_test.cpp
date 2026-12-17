@@ -89,12 +89,6 @@ namespace {
                       << std::endl;
         } else {
             std::cerr << "this build does not include Linux AIO or io_uring support." << std::endl;
-#ifdef HAVE_POSIXAIO
-            std::cerr
-                << "POSIX AIO may be available in the plugin, but this test requires Linux AIO "
-                   "or io_uring."
-                << std::endl;
-#endif
         }
     }
 
@@ -255,8 +249,7 @@ read_write_test (int num_transfers,
         params["use_uring"] = "true";
         params["use_aio"] = "false";
     } else {
-        // Use the backend's compiled default queue. Startup validation rejects POSIX AIO-only
-        // builds.
+        // Use the backend's compiled default queue.
         params["use_uring"] = "false";
     }
 
@@ -543,8 +536,7 @@ test_posix_repost (std::string test_files_dir_path_abs_path, bool use_uring) {
         params["use_uring"] = "true";
         params["use_aio"] = "false";
     } else {
-        // Use the backend's compiled default queue. Startup validation rejects POSIX AIO-only
-        // builds.
+        // Use the backend's compiled default queue.
         params["use_uring"] = "false";
     }
 

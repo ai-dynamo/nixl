@@ -50,15 +50,6 @@ else
     warning('liburing not found')
 endif
 
-if has_posix_aio
-    posix_compile_flags += ['-DHAVE_POSIXAIO']
-    posix_sources += ['posix_aio_io_queue.cpp']
-    posix_plugin_deps += [ rt_dep ]
-    message('POSIX AIO found, adding POSIX AIO support')
-else
-    message('POSIX AIO not found')
-endif
-
 if 'POSIX' in static_plugins
     posix_backend_lib = static_library('POSIX',
         posix_sources,
