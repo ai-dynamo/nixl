@@ -183,6 +183,12 @@ operator==(const nixlRemoteMetaDesc &lhs, const nixlRemoteMetaDesc &rhs) {
 typedef nixlDescList<nixlMetaDesc> nixl_meta_dlist_t;
 using nixl_remote_meta_dlist_t = nixlDescList<nixlRemoteMetaDesc>;
 
+struct nixlXferPrepResult {
+    nixl_status_t status;
+    size_t descCount = 0;
+    size_t totalBytes = 0;
+};
+
 // Internal compressed descriptor: extends the public nixlStrideDesc geometry with
 // the backend metadata pointer.
 class nixlMetaStrideDesc : public nixlStrideDesc {
@@ -203,10 +209,15 @@ public:
         : nixlStrideDesc(addr, len, dev_id, stride, count),
           metadataP(metadata) {}
 
+    [[nodiscard]] uintptr_t
+    addrAt(size_t idx) const noexcept {
+        return addr + static_cast<uintptr_t>(idx - start_idx) * stride;
+    }
+
     void
     getMetaDesc(nixlMetaDesc &desc, size_t idx, size_t size) const noexcept {
         // TODO: Use nixlMetaDesc once it's inlined (API breaking release)
-        desc.addr = addr + static_cast<uintptr_t>(idx - start_idx) * stride;
+        desc.addr = addrAt(idx);
         desc.len = len * size;
         desc.devId = devId;
         desc.metadataP = metadataP;
@@ -228,10 +239,20 @@ public:
     }
 
     // Returns the run covering the given flat block index, using an educated probe
-    // with a binary-search fallback.
+    // with a binary-search fallback. The run after `prev` is tried first: the indices
+    // of a request mostly grow.
     [[nodiscard]] const nixlMetaStrideDesc &
-    find(size_t flat_idx, size_t run_size) const noexcept {
+    find(size_t flat_idx,
+         size_t run_size,
+         const nixlMetaStrideDesc *prev = nullptr) const noexcept {
         NIXL_ASSERT(run_size > 0);
+        if (prev != nullptr && prev != &descs.back()) {
+            const nixlMetaStrideDesc &next = prev[1];
+            if (flat_idx - next.start_idx < next.count) [[likely]] {
+                return next;
+            }
+        }
+
         // Educated first probe: assume uniform runs
         size_t mid = flat_idx / run_size;
         if (flat_idx - descs[mid].start_idx < descs[mid].count) [[likely]] {
