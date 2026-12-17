@@ -1095,8 +1095,8 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
         }
     }
 
-    nixlCompletionMonitor::impl *const monitor =
-        (extra_params && extra_params->monitor) ? extra_params->monitor->impl_.get() : nullptr;
+    auto *const monitor =
+        extra_params ? nixlCompletionMonitor::impl::get(extra_params->monitor) : nullptr;
     if (monitor != nullptr) {
         if (&monitor->agent() != this) {
             NIXL_ERROR_FUNC << "completion monitor belongs to a different agent";
@@ -1150,9 +1150,7 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
     }
 
     // The backend can report completion during postXfer.
-    if (auto *const prev_monitor = req_hndl->monitor_.exchange(monitor)) {
-        prev_monitor->detach(req_hndl);
-    }
+    req_hndl->setMonitor(monitor);
 
     req_hndl->setStatus(req_hndl->engine->postXfer(req_hndl->backendOp,
                                                    req_hndl->initiatorDescs,
@@ -1162,7 +1160,7 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
                                                    &opt_args));
 
     if (req_hndl->status < 0) {
-        req_hndl->monitor_ = nullptr;
+        req_hndl->setMonitor(nullptr);
         if (req_hndl->status == NIXL_ERR_REMOTE_DISCONNECT) {
             NIXL_ERROR_FUNC << "remote agent '" << req_hndl->remoteAgent
                             << "' was disconnected after transfer request creation";
@@ -1173,8 +1171,6 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
                             << "' failed to post the transfer request with status "
                             << req_hndl->status;
         }
-    } else if (monitor != nullptr) {
-        monitor->attach(req_hndl);
     }
 
     if (data->telemetry_) {
@@ -1320,10 +1316,7 @@ nixlAgent::releaseXferReq(nixlXferReqH *req_hndl) const {
         // Prevent a second release in the destructor.
         req_hndl->backendHandle = nullptr;
     }
-    nixlCompletionMonitor::impl *const monitor = req_hndl->monitor_;
-    if (monitor != nullptr) {
-        monitor->detach(req_hndl);
-    }
+    req_hndl->setMonitor(nullptr);
     const nixl_status_t status = NIXL_TRACE_END(span, NIXL_SUCCESS);
     delete req_hndl;
     return status;
