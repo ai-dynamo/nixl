@@ -136,7 +136,7 @@ nixlPosixBackendReqH::nixlPosixBackendReqH(const nixl_xfer_op_t &op,
 }
 
 void
-nixlPosixBackendReqH::ioDone(uint32_t data_size, int error) {
+nixlPosixBackendReqH::ioDone(size_t data_size, int error) {
     num_confirmed_ios_++;
     if (error && !transfer_failed_) {
         NIXL_ERROR << "POSIX transfer failed: an io completed short or with an error";
@@ -146,7 +146,7 @@ nixlPosixBackendReqH::ioDone(uint32_t data_size, int error) {
 }
 
 void
-nixlPosixBackendReqH::ioDoneClb(void *ctx, uint32_t data_size, int error) {
+nixlPosixBackendReqH::ioDoneClb(void *ctx, size_t data_size, int error) {
     nixlPosixBackendReqH *self = static_cast<nixlPosixBackendReqH *>(ctx);
     self->ioDone(data_size, error);
 }

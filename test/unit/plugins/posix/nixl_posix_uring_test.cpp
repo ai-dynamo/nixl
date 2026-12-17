@@ -12,6 +12,7 @@
 #include <iostream>
 #include <liburing.h>
 #include <stdexcept>
+#include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -233,6 +234,34 @@ main() {
     }
     io_uring_queue_exit(&probe_ring);
 
+    if (sizeof(size_t) > sizeof(uint32_t)) {
+        // A 4 GiB request used to become a zero-length SQE. /dev/null keeps
+        // the mapping virtual and avoids allocating a large file.
+        constexpr size_t length = 1ULL << 32;
+        auto unmap = [](void *p) { munmap(p, length); };
+        std::unique_ptr<void, decltype(unmap)> buffer(
+            mmap(nullptr, length, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), unmap);
+        size_t completed = 0;
+        int callbacks = 0;
+        uringTest test(submit_mode_t::PASS_THROUGH);
+        close(test.fd);
+        test.fd = open("/dev/null", O_WRONLY);
+        if (buffer.get() == MAP_FAILED || test.fd < 0) {
+            std::cerr << "Failed to prepare large io_uring write\n";
+            return 1;
+        }
+        auto done = [&](void *, size_t bytes, int error) {
+            ++callbacks;
+            completed = error ? 0 : bytes;
+        };
+        if (test.queue->enqueue(test.fd, buffer.get(), length, 0, false, done, &test) !=
+                NIXL_SUCCESS ||
+            test.queue->post() != NIXL_IN_PROG || test.drain() != NIXL_SUCCESS || callbacks != 1 ||
+            completed != length) {
+            std::cerr << "Expected one completion for the full 4 GiB write\n";
+            return 1;
+        }
+    }
     {
         uringTest test(submit_mode_t::PARTIAL_ONLY);
         completionState state;
