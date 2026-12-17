@@ -105,11 +105,12 @@ Release does not cancel or wait for an active transfer. Core returns `NIXL_ERR_R
 
 #### Transfer completion callbacks
 
-Backends with `COMPLETION` must wake the application without requiring it to poll. If
-`nixl_opt_b_args_t::callback` is set, call `completed(status)` once per accepted
-post, including immediate completions and errors. Wait for any notification send
-to finish. Synchronize with `checkXfer()` so a waiter sees the final status after
-waking and the request cannot be reused during the callback.
+Backends that advertise `COMPLETION` must wake the application without requiring it to poll. If
+`nixl_opt_b_args_t::callback` is set, the backend must call `completed(status)` exactly once for
+each accepted post, including when the transfer completes immediately or fails. The backend must
+finish sending any notification before making the call. The backend must synchronize the callback
+with `checkXfer()` so that the waiting thread sees the final status when it wakes. The backend
+must prevent reuse of the request until the callback returns.
 
 ### Notification Handling:
 
@@ -295,9 +296,9 @@ The agent will call the backend specific transfer handle that is stored within t
 ### Waiting for transfer completion
 
 Set `nixl_opt_args_t::monitor` to a [`nixlCompletionMonitor`](../src/api/cpp/nixl_monitor.h)
-for the posting agent. `postXferReq()` attaches the request even on immediate success.
-`waitAny()` and `waitAll()` detach the requests they return. Check each result's
-`status`, including partial results on timeout.
+that was created for the posting agent. `postXferReq()` attaches the request even on immediate success.
+`waitAny()` and `waitAll()` detach the requests they return. Check each returned request's
+`status`. On timeout only completed requests with a final status will be returned.
 
 ### Invalidate transfer request:
 

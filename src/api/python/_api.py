@@ -180,11 +180,11 @@ class nixl_completion_monitor:
     a handle. If a signal interrupts the underlying wait, the wait resumes unless
     the signal handler raises an exception.
 
-    A monitor must be used by one thread only, which posts, waits for and releases
-    its transfers. It must stay alive until all its transfers are released.
+    A monitor must be used by one thread only, which posts, waits for, and releases
+    its transfers. It must stay alive until all attached transfers are released.
 
     Args:
-        agent: Agent that posts the transfers attached to this monitor.
+        agent: Agent on which the transfers attached to this monitor will be posted.
     """
 
     __slots__ = ("_monitor", "_handles")
@@ -196,7 +196,7 @@ class nixl_completion_monitor:
 
     def fd(self) -> int:
         """Event file descriptor for poll, epoll or an event loop.
-        It becomes readable when an attached transfer completes. Do not read it,
+        It becomes readable when an attached transfer completes. Do not actually read from it,
         call wait_any(timeout_ms=0) instead.
         """
         return self._monitor.fd()
@@ -212,11 +212,11 @@ class nixl_completion_monitor:
 
         Args:
             timeout_ms: Time limit in milliseconds. Negative waits without a limit,
-                0 returns what is available without blocking.
+                0 returns all currently completed requests without waiting.
 
         Returns:
             List of (handle, state) of all transfers completed so far, where state is
-                "DONE" or "ERR". It is empty if the time limit expired.
+                "DONE" or "ERR". Empty if the timeout is reached without any transfer completing.
         """
         return self._to_handles(self._monitor.waitAny(timeout_ms))
 
@@ -229,7 +229,7 @@ class nixl_completion_monitor:
 
         Returns:
             List of (handle, state) of the completed transfers, where state is "DONE"
-                or "ERR". If the time limit expired, the rest stay attached.
+                or "ERR". Empty or partial list of completed transfers if the timeout expires without all transfers completing. Transfers not in the result list stay attached to the monitor.
         """
         return self._to_handles(self._monitor.waitAll(timeout_ms))
 

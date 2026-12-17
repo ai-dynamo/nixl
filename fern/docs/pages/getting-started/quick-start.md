@@ -438,7 +438,7 @@ Always use the language-appropriate status check.
 
 ### Waiting for Transfer Completion
 
-With the UCX progress thread enabled, you can attach a monitor when posting and skip the polling loop.
+With the UCX progress thread enabled, you can attach a monitor when posting, and skip the polling loop.
 
 - **Python** — Import `nixl_completion_monitor` from `nixl`, create `monitor = nixl_completion_monitor(agent)`
   and call `agent.transfer(xfer_handle, monitor=monitor)`. `monitor.wait_all()` returns `(handle, state)` pairs.
