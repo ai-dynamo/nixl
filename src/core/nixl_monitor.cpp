@@ -24,6 +24,7 @@
 #include <sys/eventfd.h>
 
 #include "nixl.h"
+#include "backend/backend_engine.h"
 #include "transfer_request.h"
 #include "common/nixl_log.h"
 
@@ -58,6 +59,31 @@ nixlCompletionMonitor::impl::~impl() {
     for (nixlXferReqH *req : handles_) {
         req->monitor_ = nullptr;
     }
+    for (const auto &notif : notifs_) {
+        notif->detach();
+    }
+}
+
+nixl_status_t
+nixlCompletionMonitor::impl::genNotif(const nixlBackendEngine &engine,
+                                      const std::string &remote_agent,
+                                      const nixl_blob_t &msg) {
+    auto notif = std::make_shared<nixlNotifReqH>(*this);
+    // The backend can report the send before genNotifWithCallback returns
+    notif->hold(notif);
+    const nixl_status_t status = engine.genNotifWithCallback(remote_agent, msg, *notif);
+    if (status < 0) {
+        // Nothing to report: the caller gets the error from genNotif
+        notif->hold(nullptr);
+        return status;
+    }
+
+    if (status != NIXL_IN_PROG) {
+        // The backend does not call back after a final status
+        notif->completed(status);
+    }
+    notifs_.push_back(std::move(notif));
+    return NIXL_SUCCESS;
 }
 
 nixl_status_t
@@ -98,7 +124,17 @@ nixlCompletionMonitor::impl::wait(std::vector<nixlXferCompletion> &completions,
             return true;
         });
 
-        if (handles_.empty() || (any && !completions.empty())) {
+        // A notification still being sent holds back the ones sent after it
+        while (!notifs_.empty()) {
+            const nixl_status_t status = notifs_.front()->status();
+            if (status == NIXL_IN_PROG) {
+                break;
+            }
+            completions.push_back({nullptr, status});
+            notifs_.pop_front();
+        }
+
+        if ((handles_.empty() && notifs_.empty()) || (any && !completions.empty())) {
             return NIXL_SUCCESS;
         }
 

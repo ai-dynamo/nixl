@@ -195,6 +195,10 @@ public:
     getNotifs(notif_list_t &notif_list) override;
     nixl_status_t
     genNotif(const std::string &remote_agent, const std::string &msg) const override;
+    nixl_status_t
+    genNotifWithCallback(const std::string &remote_agent,
+                         const std::string &msg,
+                         nixlBackendReqCallback &callback) const override;
 
     nixl_status_t
     prepMemView(const nixl_remote_meta_dlist_t &,
@@ -299,7 +303,7 @@ private:
     nixl_status_t
     notifSendPriv(const std::string &remote_agent,
                   const std::string &msg,
-                  const nixlUcxEp &ep) const;
+                  nixlBackendReqCallback *callback) const;
 
     ucx_connection_ptr_t
     getConnection(const std::string &remote_agent) const;
