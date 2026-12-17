@@ -852,7 +852,7 @@ class nixl_agent:
             notif_msg: Optional notification message to send after transfer is done.
                 notif_msg should be bytes, as that is what will be returned to the target, but will work with str too.
             backends: Optional list of backend names to limit which backends NIXL can use.
-            skip_desc_merge: Deprecated: Whether to skip descriptor merging optimization.
+            skip_desc_merge: Whether to skip descriptor merging optimization.
             custom_param: Opaque bytes passed to the selected backend at request creation.
 
         Returns:
