@@ -443,6 +443,12 @@ Every Slurm pipeline's allocation step waits up to 4h for resources (`SLURM_IMME
 
 When changing `SLURM_IMMEDIATE_TIMEOUT`, change `timeout_minutes` (and the nightly fan-out timeout) by the same amount.
 
+### Queue delay comment
+
+The dlcluster pipelines (`nixl-ci-build-wheel`, `nixl-ci-dl-gpu`, `nixl-ci-dl-gpu-ep`, `nixl-ci-gpu-vr`, `nixl-ci-gpu-vr-ep`) pass `queueAlertAfter` (`SLURM_QUEUE_ALERT_AFTER`, seconds) to the allocation step. When an allocation has waited that long, `svc-nixl` posts one comment per build on the pull request listing the waiting allocations, and updates it when the wait ends. A build without a pull request posts nothing, and a failed comment never fails the allocation.
+
+The four-hour alert stays inactive while `SLURM_IMMEDIATE_TIMEOUT` is also four hours. Once the allocation timeout exceeds the alert threshold, the library watches for pending jobs and posts while they are still waiting.
+
 ## Slurm container image sync
 
 Every Slurm pipeline has a `Sync Container Image` step right after its allocation step. The first `srun --container-image=...` on a node makes pyxis pull and unpack the whole CI image, which can take many minutes on a slow registry or node. Doing that inside the first test stage would spend that stage's timeout before any test runs.

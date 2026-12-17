@@ -218,6 +218,8 @@ env:
   SLURM_MINCPUS: 24
   SLURM_JOB_TIMEOUT: '02:00:00'
   SLURM_IMMEDIATE_TIMEOUT: "14400"
+  # Seconds in the queue after which the pull request gets a comment about the wait
+  SLURM_QUEUE_ALERT_AFTER: "14400"
   SSH_CREDENTIALS_ID: 'svc-nixl-ssh_key'
   JOB_ID_FILE_ROOT: "/mnt/pvc/${JOB_BASE_NAME}"
   STORAGE_DRIVER: overlay
@@ -376,6 +378,8 @@ steps:
       nodes: "${SLURM_NODES}"
       jobTimeout: "${SLURM_JOB_TIMEOUT}"
       immediateTimeout: "${SLURM_IMMEDIATE_TIMEOUT}"
+      queueAlertAfter: "${SLURM_QUEUE_ALERT_AFTER}"
+      queueAlertGithubCredentialsId: 'svc-nixl-github-token'
       jobName: "${JOB_BASE_NAME}-vllm-${BUILD_NUMBER}"
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_vllm_${BUILD_NUMBER}.txt"
       credentialsId: "${SSH_CREDENTIALS_ID}"
@@ -399,6 +403,8 @@ steps:
       nodes: "${SLURM_NODES}"
       jobTimeout: "${SLURM_JOB_TIMEOUT}"
       immediateTimeout: "${SLURM_IMMEDIATE_TIMEOUT}"
+      queueAlertAfter: "${SLURM_QUEUE_ALERT_AFTER}"
+      queueAlertGithubCredentialsId: 'svc-nixl-github-token'
       jobName: "${JOB_BASE_NAME}-sglang-${BUILD_NUMBER}"
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_sglang_${BUILD_NUMBER}.txt"
       credentialsId: "${SSH_CREDENTIALS_ID}"
