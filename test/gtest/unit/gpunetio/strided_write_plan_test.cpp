@@ -1,0 +1,108 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "gpunetio_backend_aux.h"
+
+#include <gtest/gtest.h>
+
+using nixl::gpunetio::parseStridedWritePlan;
+using nixl::gpunetio::stridedSpanCovered;
+
+TEST(GpunetioStridedWritePlan, IgnoresOtherCustomParameters) {
+    for (const auto text : {"",
+                            "native_channel=1",
+                            "gpunetio_strided_write_v2=1,2,3,4",
+                            "gpunetio_strided_write_v1",
+                            " gpunetio_strided_write_v1=1,2,3,4"}) {
+        SCOPED_TRACE(text);
+        EXPECT_FALSE(parseStridedWritePlan(text).has_value());
+    }
+}
+
+TEST(GpunetioStridedWritePlan, ParsesDecimalGeometry) {
+    const auto plan = parseStridedWritePlan("gpunetio_strided_write_v1=17,32,64,128");
+    ASSERT_TRUE(plan.has_value());
+    EXPECT_EQ(plan->rows, 17u);
+    EXPECT_EQ(plan->itemSize, 32u);
+    EXPECT_EQ(plan->localStride, 64u);
+    EXPECT_EQ(plan->remoteStride, 128u);
+}
+
+TEST(GpunetioStridedWritePlan, AcceptsLeadingZerosAndUint32Maximum) {
+    const auto plan = parseStridedWritePlan("gpunetio_strided_write_v1=0001,0008,4294967295,08");
+    ASSERT_TRUE(plan.has_value());
+    EXPECT_EQ(plan->rows, 1u);
+    EXPECT_EQ(plan->itemSize, 8u);
+    EXPECT_EQ(plan->localStride, std::numeric_limits<uint32_t>::max());
+    EXPECT_EQ(plan->remoteStride, 8u);
+}
+
+TEST(GpunetioStridedWritePlan, RejectsInvalidFieldInEveryPosition) {
+    for (const auto invalid : {"",
+                               "0",
+                               "000",
+                               "-1",
+                               "+1",
+                               "0x10",
+                               " 1",
+                               "1 ",
+                               "1\t",
+                               "1\n",
+                               "1x",
+                               "4294967296",
+                               "18446744073709551616"}) {
+        for (size_t field = 0; field < 4; ++field) {
+            std::string text = "gpunetio_strided_write_v1=";
+            for (size_t i = 0; i < 4; ++i) {
+                if (i != 0) {
+                    text += ',';
+                }
+                text += i == field ? invalid : "1";
+            }
+            SCOPED_TRACE(text);
+            EXPECT_THROW(parseStridedWritePlan(text), std::invalid_argument);
+        }
+    }
+}
+
+TEST(GpunetioStridedWritePlan, RequiresExactlyFourFields) {
+    for (const auto fields : {"", "1", "1,2", "1,2,3", "1,2,3,4,", "1,2,3,4,5"}) {
+        const std::string text = std::string("gpunetio_strided_write_v1=") + fields;
+        SCOPED_TRACE(text);
+        EXPECT_THROW(parseStridedWritePlan(text), std::invalid_argument);
+    }
+}
+
+TEST(GpunetioStridedSpan, CoversExactStridedSpanIncludingGaps) {
+    // Three four-byte rows occupy [104, 124), including the gaps between rows.
+    EXPECT_TRUE(stridedSpanCovered(104, 3, 4, 8, 100, 24));
+    EXPECT_FALSE(stridedSpanCovered(104, 3, 4, 8, 100, 23));
+    EXPECT_TRUE(stridedSpanCovered(100, 3, 4, 4, 100, 12));
+    EXPECT_TRUE(stridedSpanCovered(104, 1, 4, 1024, 100, 8));
+}
+
+TEST(GpunetioStridedSpan, RejectsEmptyOrOverlappingGeometry) {
+    EXPECT_FALSE(stridedSpanCovered(100, 0, 4, 8, 100, 32));
+    EXPECT_FALSE(stridedSpanCovered(100, 1, 0, 0, 100, 32));
+    EXPECT_FALSE(stridedSpanCovered(100, 2, 4, 3, 100, 32));
+    EXPECT_FALSE(stridedSpanCovered(100, 1, 4, 0, 100, 32));
+}
+
+TEST(GpunetioStridedSpan, RejectsAddressesOutsideRegistration) {
+    EXPECT_FALSE(stridedSpanCovered(99, 1, 4, 4, 100, 8));
+    EXPECT_FALSE(stridedSpanCovered(108, 1, 4, 4, 100, 8));
+    EXPECT_FALSE(stridedSpanCovered(109, 1, 4, 4, 100, 8));
+    EXPECT_FALSE(stridedSpanCovered(100, 1, 4, 4, 100, 0));
+}
+
+TEST(GpunetioStridedSpan, ChecksSpanAndAddressOverflow) {
+    const auto maxSize = std::numeric_limits<size_t>::max();
+    const auto maxAddress = std::numeric_limits<uintptr_t>::max();
+    EXPECT_TRUE(stridedSpanCovered(0, 2, 1, maxSize - 1, 0, maxSize));
+    EXPECT_FALSE(stridedSpanCovered(0, 2, 1, maxSize, 0, maxSize));
+    EXPECT_FALSE(stridedSpanCovered(0, maxSize, 1, 2, 0, maxSize));
+    EXPECT_TRUE(stridedSpanCovered(maxAddress - 4, 1, 4, 4, maxAddress - 4, 4));
+    EXPECT_FALSE(stridedSpanCovered(maxAddress - 3, 1, 4, 4, maxAddress - 3, 4));
+}

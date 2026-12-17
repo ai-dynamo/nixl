@@ -229,7 +229,7 @@ constexpr uint32_t data_qp_protocol_magic = 0x4e585150;
 constexpr uint32_t data_qp_protocol_version = 2;
 
 uint32_t
-parseDataQpCount(const std::string &value) {
+parseDataQpCount(const std::string &value, const char *name) {
     if (value.empty()) {
         return 1;
     }
@@ -237,7 +237,7 @@ parseDataQpCount(const std::string &value) {
     const auto parsed = std::from_chars(value.data(), value.data() + value.size(), count);
     if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || count < 1 ||
         count > 4) {
-        throw std::invalid_argument("data_qp_count must be an integer in [1, 4]");
+        throw std::invalid_argument(std::string(name) + " must be an integer in [1, 4]");
     }
     return count;
 }
@@ -445,8 +445,8 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
         (!parseUnsigned(min_bytes->second, writeStripeMinBytes_) || writeStripeMinBytes_ == 0)) {
         throw std::invalid_argument("write_stripe_min_bytes must be a positive integer");
     }
-    dataQpCount_ = parseDataQpCount((*custom_params)["data_qp_count"]);
-    progressOwnerCount_ = parseDataQpCount((*custom_params)["progress_owners"]);
+    dataQpCount_ = parseDataQpCount((*custom_params)["data_qp_count"], "data_qp_count");
+    progressOwnerCount_ = parseDataQpCount((*custom_params)["progress_owners"], "progress_owners");
     const std::string &ordered = (*custom_params)["ordered_notifications"];
     if (!ordered.empty() && ordered != "0" && ordered != "1") {
         throw std::invalid_argument("ordered_notifications must be 0 or 1");

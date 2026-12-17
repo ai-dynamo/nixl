@@ -43,9 +43,11 @@ prevent a stale cross-owner slot snapshot from being treated as a new request.
 and may prepost a fenced SEND behind the data prefix. It still waits for both
 data and SEND completion before reporting success and drains a preposted SEND
 before releasing an errored request. The default is 0; this option currently
-requires `data_qp_count=1`. Set both options at backend creation.
+requires `data_qp_count=1`. Set both options at backend creation. The receiver
+must call `getNotifs` regularly to replenish receive slots; if it stops, the
+notification QP can exhaust its RNR retries and the sender reports an error.
 
-Compact affine WRITE uses the opt-in request parameter
+Compact affine WRITE requires `data_qp_count=1` and uses the opt-in request parameter
 `gpunetio_strided_write_v1=rows,item_size,local_stride,remote_stride`.
 Strides are in items. Each payload descriptor represents one affine run; the
 last descriptor is an ordinary ordering marker. When using `makeXferReq`, set

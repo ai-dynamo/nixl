@@ -1001,7 +1001,7 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                 }
                 // Each peer's notification QP has its own RQ CQ: poll that CQ's next CQE.
                 doca_gpu_dev_verbs_cq *const cq_rq =
-                    doca_gpu_dev_verbs_qp_get_cq_rq(notif_progress->qp_gpu);
+                    doca_gpu_dev_verbs_qp_get_cq_rq(qp);
                 const uint64_t msg_last =
                     doca_gpu_dev_verbs_atomic_read<uint64_t,
                                                    DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(
