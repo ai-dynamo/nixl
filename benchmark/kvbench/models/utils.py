@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -33,9 +33,38 @@ def get_precision_size(precision: str) -> int:
         raise ValueError(f"Unsupported precision: {precision}")
 
 
+def kv_heads_per_rank(num_kv_heads: int, tp_size: int) -> int:
+    """Number of KV heads each tensor parallel rank stores.
+
+    Tensor parallelism shards the KV cache by head, so a rank never holds a
+    fraction of a head. When tp_size is larger than the number of KV heads,
+    the engines (vLLM, SGLang, TensorRT-LLM) replicate the heads and every
+    rank still keeps one full head.
+    """
+    return max(1, math.ceil(num_kv_heads / max(tp_size, 1)))
+
+
+def kv_size_across_tp_ranks(kv_size: int, num_kv_heads: int, tp_size: int) -> int:
+    """KV bytes summed over all TP ranks for a head-sharded cache of kv_size bytes.
+
+    Equals kv_size when tp_size divides the KV heads; when tp_size is larger,
+    each rank keeps a replicated head, so the ranks hold more than kv_size.
+    """
+    tp_size = max(tp_size, 1)
+    return kv_size // num_kv_heads * kv_heads_per_rank(num_kv_heads, tp_size) * tp_size
+
+
 def get_batch_size(model: BaseModelArch, model_config: ModelConfig, io_size: int):
+    """Number of IOs of io_size bytes needed to move the requests' KV cache.
+
+    io_size is what one TP rank moves per IO, so the batch covers the physical
+    bytes all TP ranks move, including replicated KV heads or MLA latents
+    (get_kv_size_per_token_across_tp), not only the unique KV bytes. With
+    replication this keeps the IO count the same as for an evenly sharded
+    cache: tp_size ranks each issue their own IOs.
+    """
     return math.ceil(
-        (model.get_kv_size_per_token(int(model_config.runtime.isl)) / io_size)
+        (model.get_kv_size_per_token_across_tp(int(model_config.runtime.isl)) / io_size)
         * model_config.runtime.num_requests
     )
 

@@ -39,10 +39,6 @@ public:
     std::uint64_t traceRequestId = 0;
     std::uint64_t traceExecution = 0;
 
-#ifdef HAVE_UCX_SGL_API
-    std::optional<nixl::ucx::sglXfer> sgl;
-#endif
-
     explicit nixlUcxBackendReqH(nixlUcxWorker *worker) {
         setWorker(worker);
     }
@@ -111,6 +107,13 @@ public:
     isComposite() const noexcept {
         return false;
     }
+
+#ifdef HAVE_UCX_SGL_API
+    [[nodiscard]] virtual std::optional<nixl::ucx::sglXfer> &
+    getSgl() noexcept {
+        return sgl_;
+    }
+#endif
 
     virtual void
     release() {
@@ -269,6 +272,10 @@ private:
         const nixl_status_t conn_status = ep_->checkTxState();
         return (conn_status != NIXL_SUCCESS) ? conn_status : status;
     }
+
+#ifdef HAVE_UCX_SGL_API
+    std::optional<nixl::ucx::sglXfer> sgl_;
+#endif
 
     // Keeps the connection (which owns the endpoint) alive for the lifetime
     // of the request handle.

@@ -21,6 +21,7 @@
 #include "ucx_thread_pool_engine.h"
 #include "ucx_backend_req.h"
 #include "ucx_sgl.h"
+#include "backend/backend_xfer_descs.h"
 #include "common/nixl_log.h"
 #include "serdes/serdes.h"
 #include "common/backend.h"
@@ -72,6 +73,18 @@ errHandlingModeFromParams(const nixl_b_params_t *custom_params) {
     const auto opt = nixl::getBackendParamOptional<std::string>(
         custom_params, std::string(nixl_ucx_err_handling_param_name));
     return opt ? ucx_err_mode(ucx_err_mode_from_string(*opt)) : ucx_err_mode();
+}
+
+// The descriptors go straight to the SGL, so the capability follows the SGL offload
+[[nodiscard]] nixl_backend_capability_t
+rawDescsCapability(const nixl_b_params_t *custom_params,
+                   std::optional<ucs_memory_type_t> required_device_type) {
+    if (required_device_type) {
+        return nixl_backend_capability_t::NONE;
+    }
+    return sglEnabledFromConfig(errHandlingModeFromParams(custom_params)) ?
+        nixl_backend_capability_t::PREP_RAW_DESCS :
+        nixl_backend_capability_t::NONE;
 }
 
 /**
@@ -145,11 +158,13 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
                         nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::LOCAL |
                             nixl_backend_capability_t::NOTIF |
                             nixl_backend_capability_t::TRACE_CONTEXT |
-                            nixl_backend_capability_t::NOTIF_CALLBACK | extra_capabilities),
+                            nixl_backend_capability_t::NOTIF_CALLBACK |
+                            rawDescsCapability(init_params.customParams, required_device_type) |
+                            extra_capabilities),
       requiredDeviceType_(required_device_type),
       errHandlingMode_(errHandlingModeFromParams(init_params.customParams)),
       sharedWorkerIndex_(1),
-      sglEnabled_(!requiredDeviceType_ && sglEnabledFromConfig(errHandlingMode_)),
+      sglEnabled_(supportsCapability(nixl_backend_capability_t::PREP_RAW_DESCS)),
       deviceApiEnabled_(deviceApiEnabledFromParams(init_params.customParams)),
       traceSink_(init_params.traceSink) {
     NIXL_DEBUG << "UCX error handling mode " << ucx_err_mode_to_string(errHandlingMode_);
@@ -552,6 +567,12 @@ nixl_status_t nixlUcxEngine::estimateXferCost (const nixl_xfer_op_t &operation,
     err_margin = std::chrono::microseconds(0);
 
     if (local.descCount() == 0) {
+#ifdef HAVE_UCX_SGL_API
+        if (sglEnabled_) {
+            // A request prepared from an index merge has its blocks only in the SGL
+            return int_handle->getSgl()->estimateCost(worker_id, duration, err_margin, method);
+        }
+#endif
         // Nothing to do, use a default value
         method = nixl_cost_t::ANALYTICAL_BACKEND;
         return NIXL_SUCCESS;
@@ -594,23 +615,42 @@ nixlUcxEngine::prepXferSgl(const nixl_meta_dlist_t &local,
     NIXL_ASSERT(local.descCount() == remote.descCount());
 
     const auto int_handle = static_cast<nixlUcxBackendReqH *>(handle);
-    int_handle->sgl.emplace(local, remote, int_handle->getWorkerId(), 0, local.descCount());
+    int_handle->getSgl().emplace(local, remote, int_handle->getWorkerId());
     return NIXL_SUCCESS;
 }
 
-nixl_status_t
-nixlUcxEngine::sendXferSgl(nixl_xfer_op_t operation, nixlBackendReqH *handle) const {
-    const auto int_handle = static_cast<nixlUcxBackendReqH *>(handle);
-    NIXL_ASSERT(int_handle->sgl);
-    auto &sgl = *int_handle->sgl;
+nixlXferPrepResult
+nixlUcxEngine::prepXfer(nixl_xfer_op_t operation,
+                        const nixlXferDescs &descs,
+                        const std::string &remote_agent,
+                        nixlBackendReqH *&handle,
+                        const nixl_opt_b_args_t *opt_args) const {
+    const size_t worker_id = getSharedWorkerId(opt_args);
+    auto int_handle = std::make_unique<nixlUcxBackendReqH>(getSharedWorker(worker_id).get());
+    auto &sgl = int_handle->getSgl().emplace(descs.maxCount());
+    const auto result = sgl.fill(descs, worker_id);
+    if (result.status == NIXL_SUCCESS) {
+        handle = int_handle.release();
+    }
+    return result;
+}
 
-    const ucx_connection_ptr_t &conn = sgl.conn();
+nixl_status_t
+nixlUcxEngine::sendXferSgl(nixl_xfer_op_t operation,
+                           nixlBackendReqH *handle,
+                           size_t offset,
+                           size_t count) const {
+    const auto int_handle = static_cast<nixlUcxBackendReqH *>(handle);
+    const auto &sgl = int_handle->getSgl();
+    NIXL_ASSERT(sgl);
+
+    const ucx_connection_ptr_t &conn = sgl->conn();
 
     auto &ep = conn->getEp(int_handle->getWorkerId());
     int_handle->init(conn, *ep);
 
     nixlUcxReq req;
-    const nixl_status_t post_ret = sgl.post(operation, *ep, req);
+    const nixl_status_t post_ret = sgl->post(operation, *ep, req, offset, count);
     if (int_handle->append(post_ret, req) != NIXL_SUCCESS) {
         return post_ret;
     }
@@ -636,10 +676,7 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
 
 #ifdef HAVE_UCX_SGL_API
     if (sglEnabled_) {
-        if (!int_handle->sgl) {
-            int_handle->sgl.emplace(local, remote, worker_id, start_idx, end_idx);
-        }
-        return sendXferSgl(operation, handle);
+        return sendXferSgl(operation, handle, start_idx, end_idx - start_idx);
     }
 #endif
 
@@ -733,7 +770,13 @@ nixlUcxEngine::postXfer(const nixl_xfer_op_t &operation,
     int_handle->setNotif(std::move(notif));
     int_handle->setCallback(opt_args ? opt_args->callback : nullptr);
 
-    ret = sendXferRange(operation, local, remote, remote_agent, handle, 0, lcnt);
+    size_t count = lcnt;
+#ifdef HAVE_UCX_SGL_API
+    if (sglEnabled_) {
+        count = int_handle->getSgl()->size();
+    }
+#endif
+    ret = sendXferRange(operation, local, remote, remote_agent, handle, 0, count);
     if (ret == NIXL_SUCCESS) {
         recordPhase(traceSink_, nixl_trace_phase_t::WIRE_SUBMITTED, *int_handle);
         ret = int_handle->hasPendingRequests() ? NIXL_IN_PROG : int_handle->status();
@@ -993,7 +1036,7 @@ nixlUcxEngine::prepMemViewImpl(const DlistT &dlist,
     // Device code takes the backend handle out of a tagged wrapper: the tag picks the
     // implementation at run time, or checks a mode a caller fixed at compile time.
     const nixl_status_t status =
-        nixl::deviceMemViewAllocate(*ops, nixl_device_exec_mode_t::UCX_DIRECT, backend_mvh, mvh);
+        nixl::deviceMemViewAllocate(*ops, nixl::gpu::exec_mode_t::UCX_DIRECT, backend_mvh, mvh);
     if (status != NIXL_SUCCESS) {
         nixl::ucx::releaseMemList(backend_mvh);
     }
