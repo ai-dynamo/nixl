@@ -78,11 +78,24 @@ if enabled_plugins.get('AZURE_BLOB') and azure_storage_blobs.found()
     unit_test_deps += [azure_blob_unit_test_dep]
 endif
 
+# The RTTI regression loads this DSO at runtime; keep it out of link_with so
+# the test exercises RTLD_LOCAL. A generated header supplies its actual path
+# and makes a standalone unit build depend on the mock plugin.
+mock_backend_path = custom_target('mock_backend_path',
+    output: 'mock_backend_path.h',
+    command: [find_program('python3'), '-c',
+              'import json, sys; print("#define NIXL_TEST_MOCK_BACKEND_PATH " + json.dumps(sys.argv[1]))',
+              mock_backend_plugin.full_path()],
+    depends: mock_backend_plugin,
+    capture: true,
+)
+
 unit_test_exe = executable('unit',
     sources : [
         'main.cpp',
         'allocation_counter.cpp',
         '../common.cpp',
+        mock_backend_path,
     ],
     cpp_args : cpp_flags,
     dependencies : unit_test_deps,

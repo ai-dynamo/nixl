@@ -147,13 +147,14 @@ struct stridedWritePlan {
     uint32_t remoteStride;
 };
 
+inline constexpr std::string_view stridedWriteParamPrefix = "gpunetio_strided_write_v1=";
+
 inline std::optional<stridedWritePlan>
 parseStridedWritePlan(std::string_view text) {
-    constexpr std::string_view prefix = "gpunetio_strided_write_v1=";
-    if (!text.starts_with(prefix)) {
+    if (!text.starts_with(stridedWriteParamPrefix)) {
         return std::nullopt;
     }
-    text.remove_prefix(prefix.size());
+    text.remove_prefix(stridedWriteParamPrefix.size());
     std::array<uint32_t, 4> values{};
     for (size_t i = 0; i < values.size(); ++i) {
         const size_t comma = text.find(',');

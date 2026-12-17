@@ -20,9 +20,16 @@
 
 #include "gpunetio_backend_aux.h"
 #include "gpunetio_device_memview.h"
+#include "backend/backend_descriptor_policy.h"
 
-class nixlDocaEngine : public nixlBackendEngine {
+class nixlDocaEngine : public nixlBackendEngine, public nixlBackendDescriptorPolicy {
 public:
+    bool
+    preserveDescriptorBoundaries(nixl_xfer_op_t,
+                                 std::string_view custom_param) const noexcept override {
+        return custom_param.starts_with(nixl::gpunetio::stridedWriteParamPrefix);
+    }
+
     CUcontext main_cuda_ctx;
     int oob_sock_server;
     std::atomic<int> activeOobSocket{-1};

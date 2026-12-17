@@ -49,11 +49,17 @@ notification QP can exhaust its RNR retries and the sender reports an error.
 
 Compact affine WRITE requires `data_qp_count=1` and uses the opt-in request parameter
 `gpunetio_strided_write_v1=rows,item_size,local_stride,remote_stride`.
+The compact request examples use the C++ `customParam` argument. The high-level
+Python prepared-transfer API currently has no `customParam` argument.
 Strides are in items. Each payload descriptor represents one affine run; the
-last descriptor is an ordinary ordering marker. When using `makeXferReq`, set
-`nixl_opt_args_t::skipDescMerge = true` to keep adjacent runs and the marker
-separate. `createXferReq` preserves these boundaries by default. Expanded spans
-must fit their registered MRs. See the manual [PD replay](../../../contrib/gpunetio_pd/README.md).
+last descriptor is an ordinary ordering marker. With the core and plugin from
+this revision, `makeXferReq` automatically preserves adjacent runs and the marker
+as separate descriptors for compact requests. Malformed compact geometry keeps
+these boundaries and is rejected during backend preparation. For earlier builds
+that support compact requests, set `nixl_opt_args_t::skipDescMerge = true` when
+using `makeXferReq`. `createXferReq` already preserves the supplied descriptor
+boundaries. Expanded spans must fit their registered MRs. See the manual
+[PD replay](../../../contrib/gpunetio_pd/README.md).
 
 `strided_rows_per_wqe` sets how many rows a compact WRITE gathers into one WQE
 when the remote rows are contiguous (`remote_stride` 1): an integer in [1, 14]

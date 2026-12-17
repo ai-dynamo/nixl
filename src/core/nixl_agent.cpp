@@ -28,6 +28,7 @@
 #include <utility>
 
 #include "nixl.h"
+#include "backend/backend_descriptor_policy.h"
 #include "nixl_monitor_impl.h"
 #include "serdes/serdes.h"
 #include "backend/backend_engine.h"
@@ -1022,7 +1023,10 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
                             {AttributeKey::DescCount, local_indices.size()});
 
     size_t total_bytes = 0;
-    const bool skip_desc_merge = extra_params && extra_params->skipDescMerge;
+    const auto *descriptor_policy = dynamic_cast<const nixlBackendDescriptorPolicy *>(backend);
+    const bool skip_desc_merge = (extra_params && extra_params->skipDescMerge) ||
+        (descriptor_policy &&
+         descriptor_policy->preserveDescriptorBoundaries(operation, opt_args.customParam));
     ret = mergeIndices(local_descs,
                        remote_descs,
                        local_indices,
