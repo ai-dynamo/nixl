@@ -15,7 +15,7 @@
 
 # Add dependency on the common utility library which brings in logging deps
 
-nixl_lib_deps = [nixl_infra, serdes_interface, stream_interface, dl_dep, nixl_common_dep, thread_dep]
+nixl_lib_deps = [nixl_infra, serdes_interface, dl_dep, nixl_common_dep, thread_dep]
 
 if etcd_dep.found()
     nixl_lib_deps += [ etcd_dep ]
@@ -89,14 +89,13 @@ if libtransfer_engine.found() and not disable_mooncake_backend and 'MOONCAKE' in
     nixl_lib_deps += [ mooncake_backend_interface ]
 endif
 
-# Tracing (nixl::trace). Only the facade (tracer.cpp) and the plugin loader are
-# compiled into libnixl; each backend ships as a separate .so plugin under
-# src/plugins/tracing, loaded on demand by nixlPluginManager.
 nixl_lib_sources = [
     'nixl_agent.cpp',
+    'notif_dispatcher.cpp',
     'nixl_enum_strings.cpp',
     'nixl_md_manager.cpp',
     'nixl_metadata_worker.cpp',
+    'nixl_monitor.cpp',
     'nixl_p2p_metadata_backend.cpp',
     'nixl_etcd_metadata_backend.cpp',
     'nixl_tcpstore_metadata_backend.cpp',
@@ -107,9 +106,20 @@ nixl_lib_sources = [
     'telemetry/buffer_exporter.cpp',
     'telemetry/buffer_plugin.cpp',
     'telemetry/nop_plugin.cpp',
-    'tracing/trace_sink.cpp',
-    'tracing/tracer.cpp',
 ]
+
+# Tracing (nixl::trace), only with with_trace. The agent's glue is compiled into
+# libnixl; the tracing core and each backend ship as separate .so plugins under
+# src/plugins/tracing, loaded on demand by nixlPluginManager.
+if nixl_trace_enabled
+    nixl_lib_sources += [
+        'tracing/core/backend_trace_sinks.cpp',
+        'tracing/core/trace_plugin_loader.cpp',
+        'tracing/core/tracing.cpp',
+    ]
+else
+    nixl_lib_sources += ['tracing/core/compiled_out.cpp']
+endif
 
 nixl_lib = library('nixl',
                    nixl_lib_sources,

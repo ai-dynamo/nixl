@@ -31,6 +31,7 @@ from test.custom_traffic_perftest import (
     NixlBuffer,
     StorageXferHandle,
     notif_tag,
+    rank_fill_byte,
     workload_round,
 )
 from test.storage_backend import FilesystemBackend, StorageBackend, StorageHandle
@@ -644,6 +645,7 @@ class SequentialCTPerftest(CTPerftest):
                 nixl_agent=self.nixl_agent,
                 backends=storage_backends,
             )
+            self.send_buf_by_mem_type[mem_type].fill_bytes(rank_fill_byte(self.my_rank))
 
         for mem_type, size in max_dst_by_mem_type.items():
             if not size:
@@ -813,14 +815,25 @@ class SequentialCTPerftest(CTPerftest):
 
     @staticmethod
     def _percentile_stats(iter_latencies) -> Dict[str, float]:
-        """fio-style latency stats in seconds: avg, p50, p90, p99, min, max."""
+        """fio-style latency stats in seconds: avg, p50, p90, p99, min, max.
+
+        Percentiles use the nearest-rank definition: pXX is the smallest
+        sample with at least XX% of the samples at or below it, i.e. index
+        ceil(XX * n / 100) - 1 of the sorted list. Integer math keeps the
+        index exact (int(n * 0.9) picks one rank too high whenever 0.9 * n
+        is a whole number, so p90 of 10 samples was the max).
+        """
         sorted_lats = sorted(iter_latencies)
         n = len(sorted_lats)
+
+        def nearest_rank(pct: int) -> float:
+            return sorted_lats[max(-(-pct * n // 100) - 1, 0)]
+
         return {
             "avg": sum(iter_latencies) / n,
-            "p50": sorted_lats[n // 2],
-            "p90": sorted_lats[int(n * 0.9)],
-            "p99": sorted_lats[int(n * 0.99)] if n >= 100 else sorted_lats[-1],
+            "p50": nearest_rank(50),
+            "p90": nearest_rank(90),
+            "p99": nearest_rank(99),
             "min": sorted_lats[0],
             "max": sorted_lats[-1],
         }
@@ -1188,14 +1201,14 @@ class SequentialCTPerftest(CTPerftest):
         state = RunState()
 
         try:
-            self._setup(state)
+            self._setup(state, verify_buffers)
             self._run_isolated_phase(state)
             self._run_workload_phase(state, verify_buffers, print_recv_buffers)
             self._postprocess(state, json_output_path)
         finally:
             self._teardown(state)
 
-    def _setup(self, state: RunState) -> None:
+    def _setup(self, state: RunState, verify_buffers: bool = False) -> None:
         """Check that all ranks are alive, then allocate buffers and handles."""
         # Health check: fail fast (30s) if any ranks crashed at startup
         logger.info(
@@ -1224,6 +1237,10 @@ class SequentialCTPerftest(CTPerftest):
         # Only exchange metadata if we have RDMA traffic patterns
         if self._has_rdma:
             self._share_md()
+        if isinstance(self._storage_backend, FilesystemBackend):
+            # Reused storage files only need their read region prefilled
+            # again when the data is going to be checked.
+            self._storage_backend.refresh_reused_read_region = verify_buffers
         self._prepare_storage()
 
         state.results = {
@@ -1243,6 +1260,12 @@ class SequentialCTPerftest(CTPerftest):
             state.tp_handles.append(handles)
 
         state.results["metadata"]["prepare_tp_time"] = time.time() - s
+
+        if verify_buffers:
+            # Outside prepare_tp_time: only verify runs pay for the markers.
+            self._mark_all_recv_bufs_unwritten(
+                [recv_bufs for _, recv_bufs in state.tp_bufs]
+            )
 
         state.storage_read_handles = [
             self._prepare_storage_read(i) for i in range(len(self.traffic_patterns))

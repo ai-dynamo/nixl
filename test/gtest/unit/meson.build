@@ -41,6 +41,10 @@ if is_variable('daos_backend_interface')
     unit_test_deps += [daos_unit_test_dep]
 endif
 
+if enabled_plugins.get('NVCOMP')
+    subdir('nvcomp')
+endif
+
 subdir('agent')
 unit_test_deps += [agent_unit_test_dep]
 
@@ -56,8 +60,10 @@ unit_test_deps += [cute_unit_test_dep]
 subdir('util')
 unit_test_deps += [util_unit_test_dep]
 
-subdir('tracing')
-unit_test_deps += [tracing_unit_test_dep]
+if nixl_trace_enabled
+    subdir('tracing')
+    unit_test_deps += [tracing_unit_test_dep]
+endif
 
 subdir('telemetry')
 unit_test_deps += [telemetry_unit_test_dep]
@@ -80,6 +86,7 @@ unit_test_exe = executable('unit',
     sources : [
         'main.cpp',
         'allocation_counter.cpp',
+        'ucx_memory_policy.cpp',
         '../common.cpp',
     ],
     cpp_args : cpp_flags,
@@ -93,3 +100,6 @@ unit_test_exe = executable('unit',
 )
 
 test('unit', unit_test_exe)
+test('unit_tracing', unit_test_exe,
+     args: ['--gtest_filter=Tracing.*:TracePhaseSink.*:TraceContext.*:NvtxEvents.*:NvtxSpan.*:*TracingAgentFixture.*:tracingEnabledAgentFixture.*'],
+     env: sanitizer_env, suite: 'sanitizer')

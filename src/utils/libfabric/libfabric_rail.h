@@ -460,6 +460,14 @@ public:
     bool
     canRegisterWithDmabuf(nixl_mem_t mem_type, enum fi_hmem_iface iface) const;
 
+    /** Check if this rail copies CUDA memory through host bounce buffers.
+     *  True when the EFA provider reports FI_HMEM_P2P_DISABLED for the endpoint, which it
+     *  does when its device cannot reach CUDA memory (no GPU P2P, e.g. g6). */
+    [[nodiscard]] bool
+    copiesCudaThroughHost() const {
+        return cuda_copies_through_host_;
+    }
+
     /** Deregister memory from libfabric */
     nixl_status_t
     deregisterMemory(struct fid_mr *mr) const;
@@ -510,6 +518,25 @@ public:
               uint64_t remote_key,
               nixlLibfabricReq *req,
               uint64_t fi_flags = 0);
+
+    /** Post a group of RDMA writes with immediate data, holding the endpoint lock once.
+     *
+     * Each fi_writemsg copies its WQE to the device's write-combined BAR, and the next locked
+     * instruction on this core stalls until that copy has drained over PCIe. Releasing ep_mutex_
+     * after every write therefore puts one drain on the critical path of every post; holding it
+     * across the group puts one there per group. On -FI_EAGAIN the lock is dropped while the
+     * completion queue is progressed, as postWrite() does, so completion handlers that post
+     * (receive reposts, notifications) can take it.
+     *
+     * Only for the progress-thread-off path, where the caller's thread posts directly.
+     *
+     * @param writes     WRITE requests, all for this rail
+     * @param count      Number of entries in @p writes
+     * @param posted_out Number of leading entries that were posted. On failure the remaining
+     *                   entries were not posted and their requests are still owned by the caller.
+     */
+    nixl_status_t
+    postWriteBatch(const nixlLibfabricPostRequest *writes, size_t count, size_t &posted_out);
 
     /** Post RDMA read operation */
     nixl_status_t
@@ -704,6 +731,7 @@ private:
 
     // Provider capability flags
     bool provider_supports_hmem_;
+    bool cuda_copies_through_host_ = false;
 
     // System runtime type (CUDA, NEURON, or SYSTEM) this rail was created for
     enum fi_hmem_iface runtime_;
