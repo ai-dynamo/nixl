@@ -294,8 +294,7 @@ struct [[gnu::abi_tag("v2")]] nixlAgentOptionalArgs {
     bool hasNotif = false;
 
     /**
-     * @var skipDescMerge Legacy flag to skip merging consecutive descriptors.
-     *      Deprecated. Kept for backward compatibility.
+     * @var skipDescMerge Skip merging consecutive descriptors in makeXferReq.
      */
     bool skipDescMerge = false;
 
