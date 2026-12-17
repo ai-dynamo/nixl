@@ -278,7 +278,7 @@ impl TransferBackend for NixlTransferBackend {
         }
         match self.agent.get_xfer_status(&request.request) {
             Ok(XferStatus::Success) => Some(Ok(())),
-            Ok(XferStatus::InProgress) => None,
+            Ok(XferStatus::InProgress | XferStatus::InProgressWithErr) => None,
             Err(error) => Some(Err(map_error("poll transfer", &error))),
         }
     }

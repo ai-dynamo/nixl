@@ -45,6 +45,7 @@ Architecture, backend plugin API, C++ style, Python API, telemetry, and tracing.
 - [NIXL Telemetry System](../../docs/telemetry.md): Telemetry events, metrics, shared-memory buffer, Prometheus, prometheus_mp, DOCA exporters, and readers.
 - [NIXL Tracing System](../../docs/tracing.md): Span tracing with NVTX, Nsight Systems, sampling, backend plugins, and correlation.
 - [NIXL Usage Examples](../../docs/uses.md): Designs and frameworks that use NIXL to move model weights during RL post-training.
+- [NIXL operations runtime](../../runtime/ops/docs/README.md): Build, attach, and drive progress on the C++ operations agent.
 
 ## Getting Started (Fern)
 NIXL overview, component architecture, and install-to-transfer quick start.

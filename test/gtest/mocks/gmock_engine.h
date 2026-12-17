@@ -121,6 +121,10 @@ public:
                  const nixl_opt_b_args_t *extra_args),
                 (const, override));
     MOCK_METHOD(nixl_status_t, checkXfer, (nixlBackendReqH * req), (const, override));
+    MOCK_METHOD(nixl_status_t,
+                checkXferEvents,
+                (nixlBackendReqH * req, nixl_xfer_entry_events_t &events),
+                (const, override));
     MOCK_METHOD(nixl_status_t, releaseReqH, (nixlBackendReqH * req), (const, override));
     MOCK_METHOD(void, cancelXfer, (nixlBackendReqH * req), (const, override));
     MOCK_METHOD(nixl_status_t,

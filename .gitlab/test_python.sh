@@ -54,7 +54,7 @@ then
     fi
     ./contrib/tomlutil.py --wheel-name nixl-cu13 pyproject.toml
     # Control ninja parallelism during pip build to prevent OOM (NPROC from common.sh)
-    $pip3 install --break-system-packages --no-build-isolation --config-settings=compile-args="-j${NPROC}" .
+    $pip3 install --break-system-packages --no-build-isolation --config-settings=compile-args="-j${NPROC}" --config-settings=setup-args=-Dbuild_nixl_operations=true .
     $pip3 install --break-system-packages dist/nixl-*none-any.whl
 fi
 
@@ -67,6 +67,7 @@ start_etcd_server "/nixl/python_ci"
 
 echo "==== Running python tests ===="
 pytest -s test/python
+pytest -s runtime/ops/test/python
 
 if $TEST_LIBFABRIC ; then
     cat /sys/devices/virtual/dmi/id/product_name
@@ -87,6 +88,13 @@ cd examples/python
 python3 partial_md_example.py --init-port "$(get_next_tcp_port)" --target-port "$(get_next_tcp_port)"
 python3 partial_md_example.py --etcd
 python3 query_mem_example.py
+
+# Operations-agent examples need a CUDA device. The file storage mode needs GDS, which CI lacks.
+if $HAS_GPU ; then
+    python3 ../../runtime/ops/examples/operations_two_peers.py
+    python3 ../../runtime/ops/examples/service_storage_example.py --memory-type dram
+    python3 ../../runtime/ops/examples/service_storage_example.py --memory-type vram
+fi
 
 # Run a two-peers example: starts a target on an OS-assigned port,
 # reads the port from the target's NIXL_INFO log line on stderr,

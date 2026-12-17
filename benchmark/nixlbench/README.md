@@ -497,6 +497,50 @@ parameter being advertised by the installed POSIX plugin.
 The existing flags-only interface remains available for all other commands.
 
 
+### Operations agent transfers
+
+Build NIXL with `-Dbuild_nixl_operations=true` and point NIXLBench at
+that installation. The benchmark detects the installed operations headers
+and library. With no `--operations` option, it uses the ordinary NIXL
+worker. Set `--operations=xfer` to use the operations wrapper for a plain
+copy, or `--operations=compress,xfer,decompress` to run a symmetric
+compressed transfer. The same options are supported in TOML.
+
+Compressed runs use UCX and NVCOMP on both peers with FLOAT16/ANS. Use one
+CUDA device and a VRAM buffer per peer. Start both peers with the same
+operation list. `--enable_pt=1` enables transport and operations progress
+threads. With manual progress, the initiator polls transfer status. For
+compression, it also polls notifications. The responder polls notifications
+in both modes.
+
+Both operation lists create a fresh request every iteration. With
+`--prepared_xfer=1`, each used slot prepares its lists and indices once per
+warmup or timed phase and reuses them for fresh requests. The timed phase
+includes initial list preparation. Set `--recreate_xfer=1` to rebuild the
+lists and indices on every iteration, including in the timed phase. For a
+matched native direct baseline, use `--recreate_xfer=1 --telemetry=1` and
+leave `--prepared_xfer` disabled.
+
+Each worker on both peers needs at least
+`max_block_size * max_batch_size * pipeline_depth` bytes for compressed
+transfers so concurrent operations use disjoint buffers.
+
+For the synthetic VRAM input, the initiator fills its buffers with `0xbb`
+and the target with `0xaa`. These repeated bytes compress well, so logical
+throughput can exceed link bandwidth. Use representative data to assess
+compression for a specific workload.
+
+The bandwidth column uses logical bytes. Timed payload and logical bytes
+exclude warmup iterations. For pairwise SG with multiple initiators, the
+printed byte totals and compression ratio are for rank 0. The bandwidth
+columns retain their local and aggregate meanings.
+
+Compression enables telemetry automatically. It obtains encoded sizes
+from per-descriptor completion events and collects aggregate telemetry in
+the operations agent. This accounting works with `NIXL_TELEMETRY_ENABLE=0`.
+That setting disables the core telemetry requested by `--telemetry=1` for
+native transfers and `--operations=xfer`.
+
 ### ASIO Runtime Setup (Recommended - No External Dependencies)
 
 NIXLBench supports ASIO runtime using TCP sockets for metadata exchange. For two-instance UCX runs this removes the need to run an ETCD service or provide `--etcd_endpoints`.
@@ -616,7 +660,9 @@ boundaries, large blocks with multiple workers, and phase warning behavior.
 --start_batch_size SIZE    # Starting batch size (default: 1)
 --max_batch_size SIZE      # Maximum batch size (default: 1)
 --batch_repeat NUM         # Number of times to repeat each batch size (default: 1)
---recreate_xfer            # Recreate xfer for every iteration
+--recreate_xfer            # Recreate the request and prepared lists per iteration (default: off)
+--operations LIST         # xfer or compress,xfer,decompress (default: empty, native)
+--telemetry                # Report timed payload and logical bytes (default: off, automatic for compression)
 ```
 
 #### Performance and Threading

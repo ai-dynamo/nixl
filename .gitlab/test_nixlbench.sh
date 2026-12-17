@@ -135,6 +135,28 @@ for op_type in READ WRITE; do
     done
 done
 
+# Operations-agent unit tests: request cleanup and --operations validation. build.sh always
+# builds the operations agent, so a binary without them means a broken build, not a skip.
+operations_filter='Operations*'
+if ! grep -q '^  ' <<< "$(./bin/nixlbench_tests --gtest_filter="${operations_filter}" --gtest_list_tests)"; then
+    echo "ERROR: nixlbench_tests has no tests matching ${operations_filter}" >&2
+    exit 1
+fi
+timeout 600 ./bin/nixlbench_tests --gtest_filter="${operations_filter}"
+
+# Operations-agent transfers, plain and compressed, with and without the progress thread.
+# Compression needs VRAM on both peers.
+if $HAS_GPU ; then
+    for op_type in READ WRITE; do
+        for operations in xfer compress,xfer,decompress; do
+            for enable_pt in false true; do
+                run_nixlbench_two_workers_asio --backend UCX --op_type $op_type --initiator_seg_type VRAM --target_seg_type VRAM \
+                    --check_consistency --operations=$operations --enable_pt=$enable_pt
+            done
+        done
+    done
+fi
+
 # UCX failover error handling needs an active RDMA port.
 if ls /dev/infiniband/uverbs* >/dev/null 2>&1 && ibv_devinfo 2>/dev/null | grep -q PORT_ACTIVE; then
     failover_log=$(mktemp)

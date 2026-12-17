@@ -28,11 +28,18 @@
 #include "nixl.h"
 #include "gpu/device_types.cuh"
 #include "monitors.h"
+#include "transfer_bindings.h"
 #include "serdes/serdes.h"
 
 namespace py = pybind11;
 
+using nixlPython::indices_to_span;
+using nixlPython::make_opt_args;
+using nixlPython::to_stride_dlist;
+
 typedef std::map<std::string, std::vector<py::bytes>> nixl_py_notifs_t;
+
+PYBIND11_MAKE_OPAQUE(nixl_xfer_entry_events_t);
 
 class nixlNotPostedError : public std::runtime_error {
 public:
@@ -98,7 +105,8 @@ void
 throw_nixl_exception(const nixl_status_t &status) {
     switch (status) {
     case NIXL_IN_PROG:
-        return; // not an error
+    case NIXL_IN_PROG_WITH_ERR:
+        return; // not an error (in progress)
     case NIXL_SUCCESS:
         return; // not an error
     case NIXL_ERR_NOT_POSTED:
@@ -170,34 +178,6 @@ waitForNotifications(nixl::python::NotificationInbox &inbox, int timeout_ms) {
     }
 }
 
-// Builds a compressed (strided) descriptor list from an Nx5 numpy array, where each row is a run
-// of `count` blocks of `len` bytes with consecutive block starts spaced `stride` bytes apart:
-// (addr, len, dev_id, stride, count). A dense run has stride == len.
-nixl_stride_dlist_t
-to_stride_dlist(nixl_mem_t mem, const py::array &descs) {
-    static_assert(sizeof(nixlStrideDesc) == 5 * sizeof(uint64_t), "nixlStrideDesc size mismatch");
-
-    if (descs.ndim() != 2 || descs.shape(1) != 5) {
-        throw std::invalid_argument("descs must be a Nx5 numpy array");
-    }
-    if (!py::dtype::of<uint64_t>().equal(descs.dtype()) &&
-        !py::dtype::of<int64_t>().equal(descs.dtype())) {
-        throw std::invalid_argument("descs must be a Nx5 numpy array of uint64 or int64");
-    }
-    if (!(descs.flags() & py::array::c_style)) {
-        throw std::invalid_argument("descs must be a C-contiguous numpy array");
-    }
-
-    size_t n = descs.shape(0);
-    nixl_stride_dlist_t new_list(mem, n);
-    if (n > 0) {
-        // The Nx5 array matches the nixlStrideDesc layout so we can simply memcpy
-        std::memcpy(&new_list[0], descs.data(), descs.size() * sizeof(uint64_t));
-    }
-
-    return new_list;
-}
-
 // Resolves a Python index into a descriptor list. Negative indices count from the end, and an
 // index outside the list raises IndexError, which is also what stops Python's iteration over it.
 template<typename dlistT>
@@ -211,15 +191,6 @@ checkedIndex(const dlistT &list, py::ssize_t i) {
         throw py::index_error("descriptor list index out of range");
     }
     return static_cast<size_t>(i);
-}
-
-nixl_opt_args_t
-make_opt_args(const std::vector<uintptr_t> &backends) {
-    nixl_opt_args_t extra_params;
-    for (uintptr_t backend : backends) {
-        extra_params.backends.push_back(reinterpret_cast<nixlBackendH *>(backend));
-    }
-    return extra_params;
 }
 
 template<typename DlistT>
@@ -341,7 +312,15 @@ PYBIND11_MODULE(_bindings, m) {
         .value("NIXL_ERR_REPOST_ACTIVE", NIXL_ERR_REPOST_ACTIVE)
         .value("NIXL_ERR_UNKNOWN", NIXL_ERR_UNKNOWN)
         .value("NIXL_ERR_NOT_SUPPORTED", NIXL_ERR_NOT_SUPPORTED)
+        .value("NIXL_ERR_REMOTE_DISCONNECT", NIXL_ERR_REMOTE_DISCONNECT)
+        .value("NIXL_ERR_CANCELED", NIXL_ERR_CANCELED)
+        .value("NIXL_ERR_NO_TELEMETRY", NIXL_ERR_NO_TELEMETRY)
+        .value("NIXL_IN_PROG_WITH_ERR", NIXL_IN_PROG_WITH_ERR)
         .export_values();
+
+    m.attr("NIXL_XFER_TRACK_ERRORS") = py::int_(static_cast<uint32_t>(NIXL_XFER_TRACK_ERRORS));
+    m.attr("NIXL_XFER_TRACK_SUCCESSES") =
+        py::int_(static_cast<uint32_t>(NIXL_XFER_TRACK_SUCCESSES));
 
     py::class_<nixl_xfer_telem_t>(m, "nixlXferTelemetry")
         .def(py::init<>())
@@ -364,6 +343,36 @@ PYBIND11_MODULE(_bindings, m) {
         .def_readonly("execution", &nixl_xfer_trace_info_t::execution)
         .def_readonly("traceparent", &nixl_xfer_trace_info_t::traceparent);
 
+    py::class_<nixl_xfer_entry_events_t>(
+        m,
+        "nixlXferEntryEvents",
+        "Reusable container for per-entry transfer events. "
+        "Create once, pass to getXferStatus each poll to avoid allocation.")
+        .def(py::init<>())
+        .def("__len__", &nixl_xfer_entry_events_t::size)
+        .def("__getitem__",
+             [](const nixl_xfer_entry_events_t &v, size_t i) {
+                 const auto &e = v.at(i);
+                 return py::make_tuple(e.index, static_cast<int>(e.status));
+             })
+        .def("__iter__",
+             [](const nixl_xfer_entry_events_t &v) -> py::iterator {
+                 py::list result;
+                 for (const auto &e : v) {
+                     result.append(py::make_tuple(e.index, static_cast<int>(e.status)));
+                 }
+                 return py::iter(result);
+             })
+        .def(
+            "to_list",
+            [](const nixl_xfer_entry_events_t &v) {
+                py::list result;
+                for (const auto &e : v) {
+                    result.append(py::make_tuple(e.index, static_cast<int>(e.status)));
+                }
+                return result;
+            },
+            "Convert to a Python list of (index, status) tuples");
 
     py::register_exception<nixlNotPostedError>(m, "nixlNotPostedError");
     py::register_exception<nixlInvalidParamError>(m, "nixlInvalidParamError");
@@ -845,6 +854,7 @@ PYBIND11_MODULE(_bindings, m) {
                const std::string &notif_msg,
                const std::vector<uintptr_t> &backends,
                bool skip_desc_merge,
+               uint32_t track_flags,
                const py::bytes &custom_param) -> uintptr_t {
                 nixlXferReqH *handle = nullptr;
                 nixl_opt_args_t extra_params;
@@ -862,33 +872,9 @@ PYBIND11_MODULE(_bindings, m) {
                     extra_params.notif = notif_msg;
                 }
                 extra_params.skipDescMerge = skip_desc_merge;
+                extra_params.trackFlags = track_flags;
                 std::vector<int> local_indices_vec;
                 std::vector<int> remote_indices_vec;
-
-                auto indices_to_span = [](const py::object &indices,
-                                          std::vector<int> &backing) -> std::span<const int> {
-                    if (py::isinstance<py::array>(indices)) {
-                        const auto indices_array = indices.cast<py::array>();
-                        if (indices_array.ndim() != 1)
-                            throw std::invalid_argument("indices numpy array must be 1D");
-
-                        if (py::dtype::of<int>().equal(indices_array.dtype()) &&
-                            (indices_array.flags() & py::array::c_style)) {
-                            return std::span<const int>(
-                                static_cast<const int *>(indices_array.data()),
-                                static_cast<size_t>(indices_array.size()));
-                        }
-
-                        // TODO: compatibility with previous version, to be removed
-                        using int_array_t =
-                            py::array_t<int, py::array::c_style | py::array::forcecast>;
-                        const auto converted = indices.cast<int_array_t>();
-                        backing.assign(converted.data(), converted.data() + converted.size());
-                        return std::span<const int>(backing);
-                    }
-                    backing = indices.cast<std::vector<int>>();
-                    return std::span<const int>(backing);
-                };
 
                 const auto local_span = indices_to_span(local_indices, local_indices_vec);
                 const auto remote_span = indices_to_span(remote_indices, remote_indices_vec);
@@ -916,7 +902,8 @@ PYBIND11_MODULE(_bindings, m) {
             py::arg("remote_indices"),
             py::arg("notif_msg") = std::string(""),
             py::arg("backend") = std::vector<uintptr_t>({}),
-            py::arg("skip_desc_merg") = false,
+            py::arg("skip_desc_merge") = false,
+            py::arg("track_flags") = 0,
             py::kw_only(),
             py::arg("custom_param") = py::bytes())
         .def(
@@ -928,6 +915,7 @@ PYBIND11_MODULE(_bindings, m) {
                const std::string &remote_agent,
                const std::string &notif_msg,
                const std::vector<uintptr_t> &backends,
+               uint32_t track_flags,
                const py::bytes &custom_param) -> uintptr_t {
                 nixlXferReqH *handle = nullptr;
                 nixl_opt_args_t extra_params;
@@ -939,6 +927,7 @@ PYBIND11_MODULE(_bindings, m) {
                 if (notif_msg.size() > 0) {
                     extra_params.notif = notif_msg;
                 }
+                extra_params.trackFlags = track_flags;
                 py::gil_scoped_release release;
                 throw_nixl_exception(agent.createXferReq(
                     operation, local_descs, remote_descs, remote_agent, handle, &extra_params));
@@ -950,6 +939,7 @@ PYBIND11_MODULE(_bindings, m) {
             py::arg("remote_agent"),
             py::arg("notif_msg") = std::string(""),
             py::arg("backend") = std::vector<uintptr_t>({}),
+            py::arg("track_flags") = 0,
             py::kw_only(),
             py::arg("custom_param") = py::bytes())
         .def(
@@ -985,15 +975,43 @@ PYBIND11_MODULE(_bindings, m) {
         .def(
             "getXferStatus",
             [](nixlAgent &agent, uintptr_t reqh) -> nixl_status_t {
-                nixl_status_t ret = agent.getXferStatus((nixlXferReqH *)reqh);
+                nixl_status_t ret;
+                {
+                    py::gil_scoped_release release;
+                    ret = agent.getXferStatus((nixlXferReqH *)reqh);
+                }
                 throw_nixl_exception(ret);
                 return ret;
             },
-            py::call_guard<py::gil_scoped_release>())
+            py::arg("reqh"),
+            R"pbdoc(
+                Get aggregate transfer status. Raises an exception on error.
+                Returns NIXL_SUCCESS when complete or NIXL_IN_PROG while running.
+            )pbdoc")
+        .def(
+            "getXferStatus",
+            [](nixlAgent &agent,
+               uintptr_t reqh,
+               nixl_xfer_entry_events_t &events) -> nixl_status_t {
+                // Hold the GIL while appending events that Python can read.
+                return agent.getXferStatus((nixlXferReqH *)reqh, events);
+            },
+            py::arg("reqh"),
+            py::arg("events"),
+            R"pbdoc(
+                Get transfer status with per-entry events. Returns
+                a nixl_status_t so the caller can inspect per-entry (index, status) pairs
+                even when the overall status indicates partial failure.
+                NIXL_SUCCESS: complete, no errors.
+                NIXL_IN_PROG: still running, no errors observed yet; poll again.
+                NIXL_IN_PROG_WITH_ERR: still running, but at least one entry has errored; poll again.
+                Other negative values indicate a transfer or polling error.
+                Requires trackFlags != 0.
+            )pbdoc")
         .def(
             "getXferTelemetry",
             [](nixlAgent &agent, uintptr_t reqh) -> nixl_xfer_telem_t {
-                nixl_xfer_telem_t telemetry;
+                nixl_xfer_telem_t telemetry{};
                 nixl_status_t ret = agent.getXferTelemetry((nixlXferReqH *)reqh, telemetry);
                 throw_nixl_exception(ret);
                 return telemetry;
@@ -1275,4 +1293,9 @@ PYBIND11_MODULE(_bindings, m) {
             },
             py::arg("mvh"),
             py::call_guard<py::gil_scoped_release>());
+
+#ifdef HAVE_NIXL_OPERATIONS
+    auto operations = m.def_submodule("_operations_bindings");
+    nixlPython::bindOperations(operations);
+#endif
 }
