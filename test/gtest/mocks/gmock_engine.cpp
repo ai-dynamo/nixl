@@ -65,6 +65,7 @@ GMockBackendEngine::setDefaults() {
     ON_CALL(*this, loadLocalMD(_, _)).WillByDefault(Return(NIXL_SUCCESS));
     ON_CALL(*this, getNotifs(_)).WillByDefault(Return(NIXL_SUCCESS));
     ON_CALL(*this, genNotif(_, _)).WillByDefault(Return(NIXL_SUCCESS));
+    ON_CALL(*this, genNotifWithCallback(_, _, _)).WillByDefault(Return(NIXL_SUCCESS));
     setOptionalDefaults();
 }
 

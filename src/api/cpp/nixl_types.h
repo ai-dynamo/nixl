@@ -95,7 +95,7 @@ enum class nixl_backend_capability_t : uint64_t {
     XFER_CANCEL = 1ULL << 4, ///< Implements cancelXfer()
     TRANSFORM = 1ULL << 5, ///< Changes the data representation and requires explicit selection
     NOTIF_CALLBACK = 1ULL << 6, ///< Passes received notifications to deliverNotif(), requires NOTIF
-    COMPLETION = 1ULL << 7, ///< Calls nixl_opt_b_args_t::callback when a posted request completes
+    COMPLETION = 1ULL << 7, ///< Reports completions of posted requests and genNotif() sends
 };
 
 /**
@@ -234,7 +234,8 @@ using nixl_query_resp_t = std::optional<nixl_b_params_t>;
 
 /**
  * @struct nixlXferCompletion
- * @brief A completed transfer request and its status
+ * @brief A completed transfer request and its status.
+ *        req is null for a notification sent by genNotif with a monitor.
  */
 struct nixlXferCompletion {
     nixlXferReqH *req;
@@ -351,6 +352,8 @@ struct [[gnu::abi_tag("v2")]] nixlAgentOptionalArgs {
      * @var monitor Completion monitor to attach the transfer posted by postXferReq to.
      *              It must be constructed with the posting agent and stay alive until
      *              the transfer request is released.
+     *              genNotif also reports the final send status of the notification to it.
+     *              See nixlCompletionMonitor for what that status means.
      */
     nixlCompletionMonitor *monitor = nullptr;
 };

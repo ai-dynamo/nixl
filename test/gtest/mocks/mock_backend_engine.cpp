@@ -145,6 +145,14 @@ MockBackendEngine::genNotif(const std::string &remote_agent, const std::string &
 }
 
 nixl_status_t
+MockBackendEngine::genNotifWithCallback(const std::string &remote_agent,
+                                        const std::string &msg,
+                                        nixlBackendReqCallback &callback) const {
+    assert(sharedState > 0);
+    return gmock_backend_engine->genNotifWithCallback(remote_agent, msg, callback);
+}
+
+nixl_status_t
 MockBackendEngine::queryMem(const nixl_reg_dlist_t &descs,
                             std::vector<nixl_query_resp_t> &resp) const {
     assert(sharedState > 0);

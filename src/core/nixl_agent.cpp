@@ -1637,12 +1637,31 @@ nixlAgent::genNotif(const std::string &remote_agent,
         return NIXL_ERR_BACKEND;
     }
 
+    nixlCompletionMonitor::impl *const monitor =
+        (extra_params && extra_params->monitor) ? extra_params->monitor->impl_.get() : nullptr;
+    if ((monitor != nullptr) && (&monitor->agent() != this)) {
+        NIXL_ERROR_FUNC << "completion monitor belongs to a different agent";
+        return NIXL_ERR_INVALID_PARAM;
+    }
+
+    const auto send = [&](const nixlBackendEngine &eng) {
+        if (monitor == nullptr) {
+            return eng.genNotif(remote_agent, msg);
+        }
+        if (!eng.supportsCapability(nixl_backend_capability_t::COMPLETION)) {
+            NIXL_ERROR_FUNC << "the selected backend '" << eng.getType()
+                            << "' does not support completion monitors";
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
+        return monitor->genNotif(eng, remote_agent, msg);
+    };
+
     NIXL_SHARED_LOCK_GUARD(data->lock);
 
     if (data->name_ == remote_agent) {
         for (const auto &eng : *backend_list) {
             if (eng->supportsLocal()) {
-                ret = eng->genNotif(remote_agent, msg);
+                ret = send(*eng);
                 if (ret < 0) {
                     NIXL_ERROR_FUNC << "backend '" << eng->getType() << "' returned error status "
                                     << ret << " while sending intra-agent notifications";
@@ -1658,7 +1677,7 @@ nixlAgent::genNotif(const std::string &remote_agent,
     if (iter != data->remoteBackends_.end()) {
         for (const auto &eng : *backend_list) {
             if (iter->second.count(eng->getType()) != 0) {
-                ret = eng->genNotif(remote_agent, msg);
+                ret = send(*eng);
                 if (ret < 0) {
                     NIXL_ERROR_FUNC << "backend '" << eng->getType() << "' returned error status "
                                     << ret << " while sending notification to agent '"
