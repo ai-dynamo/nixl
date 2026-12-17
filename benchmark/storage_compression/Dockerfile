@@ -41,6 +41,7 @@ RUN set -eux; \
         libaio-dev \
         libibverbs-dev \
         "libcufile-dev-${cuda_major_minor}" \
+        "gds-tools-${cuda_major_minor}" \
         "libcudss1-dev-cuda-${cuda_major}" \
         "libcusolver-dev-${cuda_major_minor}" \
         "libcusparse-dev-${cuda_major_minor}" \

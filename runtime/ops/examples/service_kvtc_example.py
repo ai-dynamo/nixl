@@ -33,7 +33,9 @@ from nixl import (
     nixl_operations_agent,
     nixl_operations_agent_config,
     nixl_thread_sync_t,
+    opCompressLossless,
     opCompressLossy,
+    opDecompressLossless,
     opDecompressLossy,
     opElement,
     opXfer,
@@ -101,7 +103,11 @@ def parse_args():
     parser.add_argument(
         "--compare",
         action="store_true",
-        help="also benchmark retrieval without KVTC compression",
+        help=(
+            "also benchmark retrieval without compression; GPU mode additionally "
+            "benchmarks lossless NVCOMP and the FAKE identity codec, which isolates "
+            "operations-agent overhead from codec cost"
+        ),
     )
     parser.add_argument(
         "--single-desc",
@@ -154,6 +160,12 @@ def make_runtime(args):
     storage_backend = "GDS_MT" if args.compressor == "gpu" else "POSIX"
     if storage_backend != "GDS_MT":
         agent.create_backend(storage_backend)
+    codec_backends = ["KVTC"]
+    if args.compare and args.compressor == "gpu":
+        agent.create_backend("NVCOMP")
+        codec_backends.append("NVCOMP")
+        agent.create_backend("FAKE")
+        codec_backends.append("FAKE")
     agent.create_backend(
         "KVTC",
         {
@@ -169,7 +181,7 @@ def make_runtime(args):
         nixl_operations_agent_config(
             agent=agent,
             enable_prog_thread=True,
-            backends=["KVTC"],
+            backends=codec_backends,
             capture_telemetry=True,
         )
     )
@@ -198,18 +210,22 @@ def run_check(args, file_directory):
         tensor = torch.empty(elements, dtype=torch.bfloat16, pin_memory=True)
     # base_addr locates each chunk, so a block larger than a runtime slot works.
     codec = backendSpecificCfg(
+        agent.backends["KVTC"],
         params={
             "batch_seq_offset": str(args.batch_seq_offset),
             "base_addr": str(tensor.data_ptr()),
             "base_len": str(decoded_bytes),
-        }
+        },
     )
     write = [opElement(opCompressLossy(), codec), opXfer()]
     read = [opXfer(), opElement(opDecompressLossy(), codec)]
 
     with ExitStack() as cleanup:
-        tensor_reg = agent.register_memory(tensor, backends=["KVTC"])
-        cleanup.callback(agent.deregister_memory, tensor_reg, backends=["KVTC"])
+        # Storage reads may target the plain buffer directly, so register it with
+        # the storage backend as well as the codec.
+        tensor_backends = ["KVTC", storage_backend]
+        tensor_reg = agent.register_memory(tensor, backends=tensor_backends)
+        cleanup.callback(agent.deregister_memory, tensor_reg, backends=tensor_backends)
 
         temporary_fd, stored_path = tempfile.mkstemp(dir=file_directory)
         os.close(temporary_fd)
@@ -276,19 +292,38 @@ def run_check(args, file_directory):
         )
 
 
-def transfer_steps(args, direction, use_kvtc, base_addr, base_len):
-    if not use_kvtc:
+def transfer_steps(agent, args, direction, codec_name, base_addr, base_len):
+    if codec_name == "raw":
         return [opXfer()]
-    codec = backendSpecificCfg(
-        params={
-            "batch_seq_offset": str(args.batch_seq_offset),
-            "base_addr": str(base_addr),
-            "base_len": str(base_len),
-        }
-    )
-    if direction == "WRITE":
-        return [opElement(opCompressLossy(), codec), opXfer()]
-    return [opXfer(), opElement(opDecompressLossy(), codec)]
+    if codec_name == "kvtc":
+        codec = backendSpecificCfg(
+            agent.backends["KVTC"],
+            params={
+                "batch_seq_offset": str(args.batch_seq_offset),
+                "base_addr": str(base_addr),
+                "base_len": str(base_len),
+            },
+        )
+        if direction == "WRITE":
+            return [opElement(opCompressLossy(), codec), opXfer()]
+        return [opXfer(), opElement(opDecompressLossy(), codec)]
+    if codec_name == "nvcomp":
+        codec = backendSpecificCfg(
+            agent.backends["NVCOMP"],
+            params={
+                "data_type": "FLOAT16",
+                "compression_algorithm": "ANS",
+            },
+        )
+        if direction == "WRITE":
+            return [opElement(opCompressLossless(), codec), opXfer()]
+        return [opXfer(), opElement(opDecompressLossless(), codec)]
+    if codec_name == "fake":
+        codec = backendSpecificCfg(agent.backends["FAKE"])
+        if direction == "WRITE":
+            return [opElement(opCompressLossless(), codec), opXfer()]
+        return [opXfer(), opElement(opDecompressLossless(), codec)]
+    raise ValueError(f"Unknown codec {codec_name!r}")
 
 
 def memory_descriptors(address, block_bytes, num_blocks, device_id, single_desc):
@@ -305,9 +340,9 @@ def file_descriptors(
     num_blocks,
     file_descriptor,
     single_desc,
-    use_kvtc,
+    compressed,
 ):
-    overhead = STORAGE_OVERHEAD if use_kvtc else 0
+    overhead = STORAGE_OVERHEAD if compressed else 0
     if single_desc:
         return [
             (
@@ -341,9 +376,10 @@ def benchmark_case(
     file_directory,
     block_bytes,
     num_blocks,
-    use_kvtc,
+    codec_name,
 ):
-    label = "kvtc" if use_kvtc else "raw"
+    compressed = codec_name != "raw"
+    label = codec_name
     elements = block_bytes * num_blocks // torch.bfloat16.itemsize
     torch.manual_seed(args.seed)
     if args.compressor == "gpu":
@@ -360,7 +396,7 @@ def benchmark_case(
         destination = torch.empty(
             elements,
             dtype=torch.bfloat16,
-            pin_memory=use_kvtc,
+            pin_memory=compressed,
         )
         memory_type = "DRAM"
         device_id = 0
@@ -370,15 +406,20 @@ def benchmark_case(
 
     decoded_bytes = block_bytes * num_blocks
     with ExitStack() as cleanup:
-        memory_backend = "KVTC" if use_kvtc else storage_backend
+        memory_backend = {"kvtc": "KVTC", "nvcomp": "NVCOMP", "fake": "FAKE"}.get(
+            codec_name, storage_backend
+        )
+        # Storage reads may target the destination directly, so it must also be
+        # registered with the storage backend.
+        memory_backends = list(dict.fromkeys([memory_backend, storage_backend]))
         memory_reg = agent.register_memory(
             [source, destination],
-            backends=[memory_backend],
+            backends=memory_backends,
         )
         cleanup.callback(
             agent.deregister_memory,
             memory_reg,
-            backends=[memory_backend],
+            backends=memory_backends,
         )
 
         temporary_fd, stored_path = tempfile.mkstemp(
@@ -390,7 +431,7 @@ def benchmark_case(
         flags = os.O_RDWR | (os.O_DIRECT if storage_backend == "GDS_MT" else 0)
         stored_fd = os.open(stored_path, flags)
         cleanup.callback(os.close, stored_fd)
-        overhead = STORAGE_OVERHEAD if use_kvtc else 0
+        overhead = STORAGE_OVERHEAD if compressed else 0
         stored_capacity = (
             decoded_bytes + overhead
             if args.single_desc
@@ -434,7 +475,7 @@ def benchmark_case(
                 num_blocks,
                 stored_fd,
                 args.single_desc,
-                use_kvtc,
+                compressed,
             ),
             "FILE",
         )
@@ -446,9 +487,10 @@ def benchmark_case(
             stored_descs,
             agent.name,
             transfer_steps(
+                agent,
                 args,
                 "WRITE",
-                use_kvtc,
+                codec_name,
                 source.data_ptr(),
                 decoded_bytes,
             ),
@@ -462,9 +504,10 @@ def benchmark_case(
                 stored_descs,
                 agent.name,
                 transfer_steps(
+                    agent,
                     args,
                     "READ",
-                    use_kvtc,
+                    codec_name,
                     destination.data_ptr(),
                     decoded_bytes,
                 ),
@@ -484,7 +527,7 @@ def benchmark_case(
     }
 
 
-def print_benchmark(results, raw_results, block_size):
+def print_benchmark(results, raw_results, extra_results, block_size):
     print("\nRetrieval latency (microseconds, transfer start -> DONE)")
     if not raw_results:
         print(
@@ -502,18 +545,29 @@ def print_benchmark(results, raw_results, block_size):
             )
         return
 
-    print(
-        f"{'blocks':>8} {'tokens':>10} {'ratio':>8} "
-        f"{'kvtc_mean':>12} {'raw_mean':>12} {'kvtc/raw':>10}"
-    )
-    for blocks, result in results.items():
+    # extra_results maps a codec name (nvcomp, fake) to its per-block results.
+    codecs = {"kvtc": results, **{k: v for k, v in extra_results.items() if v}}
+    header = f"{'blocks':>8} {'tokens':>10}"
+    for name in codecs:
+        header += f" {name + '_ratio':>12}"
+    for name in codecs:
+        header += f" {name + '_mean':>12}"
+    header += f" {'raw_mean':>12}"
+    for name in codecs:
+        header += f" {name + '/raw':>12}"
+    print(header)
+    for blocks in results:
         raw = raw_results[blocks]
-        ratio = result["decoded_bytes"] / result["stored_bytes"]
-        print(
-            f"{blocks:>8} {blocks * block_size:>10} {ratio:>8.2f} "
-            f"{result['mean']:>12.1f} {raw['mean']:>12.1f} "
-            f"{result['mean'] / raw['mean']:>10.2f}"
-        )
+        row = f"{blocks:>8} {blocks * block_size:>10}"
+        for per_block in codecs.values():
+            result = per_block[blocks]
+            row += f" {result['decoded_bytes'] / result['stored_bytes']:>12.2f}"
+        for per_block in codecs.values():
+            row += f" {per_block[blocks]['mean']:>12.1f}"
+        row += f" {raw['mean']:>12.1f}"
+        for per_block in codecs.values():
+            row += f" {per_block[blocks]['mean'] / raw['mean']:>12.2f}"
+        print(row)
 
 
 def run_benchmark(args, file_directory):
@@ -522,6 +576,7 @@ def run_benchmark(args, file_directory):
     block_bytes = int(backend_params["decoded_block_bytes"])
     results = {}
     raw_results = {}
+    extra_results = {"nvcomp": {}, "fake": {}}
     for num_blocks in args.blocks:
         results[num_blocks] = benchmark_case(
             agent,
@@ -531,9 +586,21 @@ def run_benchmark(args, file_directory):
             file_directory,
             block_bytes,
             num_blocks,
-            use_kvtc=True,
+            codec_name="kvtc",
         )
         if args.compare:
+            if args.compressor == "gpu":
+                for codec_name in extra_results:
+                    extra_results[codec_name][num_blocks] = benchmark_case(
+                        agent,
+                        operations,
+                        args,
+                        storage_backend,
+                        file_directory,
+                        block_bytes,
+                        num_blocks,
+                        codec_name=codec_name,
+                    )
             raw_results[num_blocks] = benchmark_case(
                 agent,
                 operations,
@@ -542,9 +609,9 @@ def run_benchmark(args, file_directory):
                 file_directory,
                 block_bytes,
                 num_blocks,
-                use_kvtc=False,
+                codec_name="raw",
             )
-    print_benchmark(results, raw_results, args.block_size)
+    print_benchmark(results, raw_results, extra_results, args.block_size)
 
 
 def main():

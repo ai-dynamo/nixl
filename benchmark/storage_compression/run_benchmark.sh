@@ -7,9 +7,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 MODE=""
 DRY_RUN="${DRY_RUN:-0}"
+COUNTERS="${COUNTERS:-0}"
 for arg in "$@"; do
     case "${arg}" in
-        vanilla|nvcomp|kvtc|vanilla-posix|kvtc-posix|gds|posix|all)
+        vanilla|nvcomp|fake|kvtc|vanilla-posix|kvtc-posix|gds|posix|overhead|all)
             [[ -z "${MODE}" ]] || {
                 echo "ERROR: specify exactly one mode" >&2
                 exit 2
@@ -19,8 +20,11 @@ for arg in "$@"; do
         --dry-run)
             DRY_RUN=1
             ;;
+        --counters)
+            COUNTERS=1
+            ;;
         -h|--help)
-            echo "Usage: $0 {gds|posix|all|vanilla|nvcomp|kvtc|vanilla-posix|kvtc-posix} [--dry-run]"
+            echo "Usage: $0 {gds|posix|overhead|all|vanilla|nvcomp|fake|kvtc|vanilla-posix|kvtc-posix} [--dry-run] [--counters]"
             exit 0
             ;;
         *)
@@ -30,7 +34,7 @@ for arg in "$@"; do
     esac
 done
 [[ -n "${MODE}" ]] || {
-    echo "Usage: $0 {gds|posix|all|vanilla|nvcomp|kvtc|vanilla-posix|kvtc-posix} [--dry-run]" >&2
+    echo "Usage: $0 {gds|posix|overhead|all|vanilla|nvcomp|fake|kvtc|vanilla-posix|kvtc-posix} [--dry-run] [--counters]" >&2
     exit 2
 }
 
@@ -71,6 +75,10 @@ HEALTH_INTERVAL="${HEALTH_INTERVAL:-5}"
 VLLM_EXTRA_ARGS="${VLLM_EXTRA_ARGS:-}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 VLLM_PID=""
+COUNTERS_INTERVAL="${COUNTERS_INTERVAL:-5}"
+GDS_STATS_BIN="${GDS_STATS_BIN:-}"
+COUNTERS_PID=""
+COUNTERS_CUFILE_JSON=""
 
 if [[ "${DRY_RUN}" != "1" \
     && ( "${MODE}" == "kvtc" || "${MODE}" == "kvtc-posix" \
@@ -84,6 +92,157 @@ print_command() {
     printf '  '
     printf '%q ' "$@"
     printf '\n'
+}
+
+# --- GDS user-space counters (--counters) -------------------------------------------
+# Needs gds_stats from the gds-tools package that matches libcufile, a cufile.json with
+# profile.cufile_stats=3 and CUFILE_STATS_LEVEL=3 in the vLLM environment. gds_stats must
+# run as the same user as the process it inspects.
+find_gds_stats() {
+    local candidate
+    if [[ -n "${GDS_STATS_BIN}" ]]; then
+        [[ -x "${GDS_STATS_BIN}" ]] && return 0
+        return 1
+    fi
+    for candidate in /usr/local/cuda*/gds/tools/gds_stats "$(command -v gds_stats || true)"; do
+        if [[ -n "${candidate}" && -x "${candidate}" ]]; then
+            GDS_STATS_BIN="${candidate}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+prepare_counters() {
+    [[ "${COUNTERS}" == "1" ]] || return 0
+    local source="${CUFILE_ENV_PATH_JSON:-/etc/cufile.json}"
+    COUNTERS_CUFILE_JSON="${RESULTS_PATH}/configs/cufile_stats.json"
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        echo "  --counters: would write ${COUNTERS_CUFILE_JSON} from ${source} with cufile_stats=3"
+        return 0
+    fi
+    if ! find_gds_stats; then
+        echo "WARNING: --counters needs gds_stats (package gds-tools-<cuda>); not found," \
+            "counters disabled. Set GDS_STATS_BIN to override." >&2
+        COUNTERS=0
+        return 0
+    fi
+    if [[ ! -r "${source}" ]]; then
+        echo "WARNING: --counters: cannot read ${source}; counters disabled" >&2
+        COUNTERS=0
+        return 0
+    fi
+    mkdir -p "$(dirname "${COUNTERS_CUFILE_JSON}")"
+    sed -E 's/("cufile_stats"[[:space:]]*:[[:space:]]*)[0-9]+/\13/' "${source}" \
+        >"${COUNTERS_CUFILE_JSON}"
+    if ! grep -qE '"cufile_stats"[[:space:]]*:[[:space:]]*3' "${COUNTERS_CUFILE_JSON}"; then
+        echo "WARNING: --counters: no \"cufile_stats\" key in ${source}; counters disabled" >&2
+        COUNTERS=0
+    fi
+}
+
+# libcufile keeps its stats in SysV shared memory keyed by PID, and the segments outlive the
+# process. With --ipc=host, leftovers from earlier runs collide with new processes that get the
+# same (container) PID, and gds_stats then reports "version found: 0". Remove this user's idle
+# stats segments before each cell; segments owned by other users can only be reported.
+clear_stale_stats_segments() {
+    command -v ipcs >/dev/null 2>&1 || return 0
+    local me_name me_id shmid owner nattch bytes others=0
+    me_name="$(id -un 2>/dev/null || true)"
+    me_id="$(id -u)"
+    while read -r _ shmid owner _ bytes nattch _; do
+        [[ "${bytes}" == "${GDS_STATS_SHM_BYTES:-31888}" && "${nattch}" == "0" ]] || continue
+        if [[ "${owner}" == "${me_id}" || ( -n "${me_name}" && "${owner}" == "${me_name}" ) ]]; then
+            ipcrm -m "${shmid}" 2>/dev/null || true
+        else
+            others=$((others + 1))
+        fi
+    done < <(ipcs -m | awk 'NR > 3 && NF >= 6')
+    if ((others > 0)); then
+        echo "WARNING: ${others} idle cuFile stats segment(s) owned by another user remain;" \
+            "a new process with a colliding PID would get no counters (ipcrm -m as that user)" >&2
+    fi
+}
+
+# Direct and indirect children of vLLM that have libcufile mapped (the processes doing GDS I/O).
+counter_pids() {
+    local root="$1" pid
+    local -a queue=("${root}") found=()
+    while ((${#queue[@]})); do
+        pid="${queue[0]}"
+        queue=("${queue[@]:1}")
+        if grep -q libcufile "/proc/${pid}/maps" 2>/dev/null; then
+            found+=("${pid}")
+        fi
+        queue+=($(pgrep -P "${pid}" 2>/dev/null || true))
+    done
+    echo "${found[@]:-}"
+}
+
+sample_counters() {
+    local out_dir="$1" pid tmp
+    [[ -n "${VLLM_PID}" ]] || return 0
+    for pid in $(counter_pids "${VLLM_PID}"); do
+        tmp="${out_dir}/.gds_stats_pid${pid}.tmp"
+        if timeout 20 "${GDS_STATS_BIN}" -p "${pid}" -l 3 >"${tmp}" 2>&1 \
+            && grep -q "STATS VERSION" "${tmp}"; then
+            mv -f "${tmp}" "${out_dir}/gds_stats_pid${pid}.txt"
+        else
+            rm -f "${tmp}"
+        fi
+    done
+}
+
+start_counters() {
+    local out_dir="$1"
+    [[ "${COUNTERS}" == "1" && "${DRY_RUN}" != "1" ]] || return 0
+    (
+        while sleep "${COUNTERS_INTERVAL}"; do
+            sample_counters "${out_dir}" || true
+        done
+    ) &
+    COUNTERS_PID=$!
+}
+
+stop_counters() {
+    local out_dir="$1"
+    [[ "${COUNTERS}" == "1" && "${DRY_RUN}" != "1" ]] || return 0
+    if [[ -n "${COUNTERS_PID}" ]]; then
+        kill "${COUNTERS_PID}" 2>/dev/null || true
+        wait "${COUNTERS_PID}" 2>/dev/null || true
+        COUNTERS_PID=""
+    fi
+    sample_counters "${out_dir}" || true
+    summarize_counters "${out_dir}"
+}
+
+# One line per GPU: Read.*/Write.* counters from the per-GPU lines of gds_stats.
+summarize_counters() {
+    local out_dir="$1" file summary="${out_dir}/gds_counters.txt"
+    : >"${summary}"
+    for file in "${out_dir}"/gds_stats_pid*.txt; do
+        [[ -f "${file}" ]] || continue
+        awk -v src="$(basename "${file}")" '
+            /^GPU [0-9]+\(UUID/ {
+                gpu = $2
+                sub(/\(.*/, "", gpu)
+                split($0, halves, " Write:")
+                sub(/ BufRegister:.*/, "", halves[2])
+                n = split(halves[1], r, " ")
+                m = split(halves[2], w, " ")
+                line = src " GPU" gpu
+                for (i = 1; i <= n; i++) if (r[i] ~ /^(posix|unalign|nvfs|p2pdma|dr|err|MiB|n)=/) line = line " Read." r[i]
+                for (i = 1; i <= m; i++) if (w[i] ~ /^(posix|unalign|nvfs|p2pdma|dr|err|MiB|n)=/) line = line " Write." w[i]
+                print line
+            }' "${file}" >>"${summary}"
+    done
+    if [[ -s "${summary}" ]]; then
+        echo "GDS counters (${summary}):"
+        sed 's/^/  /' "${summary}"
+    else
+        echo "WARNING: no GDS counters captured for this cell (no process with libcufile," \
+            "stats not enabled, or gds_stats failed)" >&2
+    fi
 }
 
 stop_server() {
@@ -179,8 +338,14 @@ start_server() {
         exit 1
     fi
 
-    LMCACHE_CONFIG_FILE="${config_path}" \
-        "${command[@]}" >"${log_path}" 2>&1 &
+    if [[ "${COUNTERS}" == "1" ]]; then
+        CUFILE_ENV_PATH_JSON="${COUNTERS_CUFILE_JSON}" CUFILE_STATS_LEVEL=3 \
+            LMCACHE_CONFIG_FILE="${config_path}" \
+            "${command[@]}" >"${log_path}" 2>&1 &
+    else
+        LMCACHE_CONFIG_FILE="${config_path}" \
+            "${command[@]}" >"${log_path}" 2>&1 &
+    fi
     VLLM_PID=$!
 
     local deadline=$((SECONDS + HEALTH_TIMEOUT))
@@ -237,10 +402,17 @@ run_cell() {
     else
         clear_storage
     fi
+    if [[ "${COUNTERS}" == "1" && "${mode}" != *-posix && "${DRY_RUN}" != "1" ]]; then
+        clear_stale_stats_segments
+    fi
     start_server "${config_path}" "${context_length}" "${log_path}"
     print_command "${workload[@]}"
     if [[ "${DRY_RUN}" != "1" ]]; then
+        local cell_counters=0
+        [[ "${COUNTERS}" == "1" && "${mode}" != *-posix ]] && cell_counters=1
+        [[ "${cell_counters}" == "0" ]] || start_counters "${artifact_dir}"
         "${workload[@]}"
+        [[ "${cell_counters}" == "0" ]] || stop_counters "${artifact_dir}"
         stop_server
     fi
 }
@@ -281,10 +453,25 @@ case "${MODE}" in
     posix)
         modes=(vanilla-posix kvtc-posix)
         ;;
+    overhead)
+        modes=(vanilla fake nvcomp)
+        ;;
     *)
         modes=("${MODE}")
         ;;
 esac
+
+if [[ "${COUNTERS}" == "1" ]]; then
+    case "${MODE}" in
+        posix|vanilla-posix|kvtc-posix)
+            echo "NOTE: --counters ignored: POSIX arms do not use cuFile"
+            COUNTERS=0
+            ;;
+        *)
+            prepare_counters
+            ;;
+    esac
+fi
 
 IFS=',' read -r -a context_values <<< "${CONTEXT_LENGTHS}"
 IFS=',' read -r -a concurrency_values <<< "${CONCURRENCY}"

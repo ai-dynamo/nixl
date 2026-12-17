@@ -90,12 +90,24 @@ class ConfigTests(unittest.TestCase):
         )
         for config in (direct, kvtc):
             self.assertEqual(config["extra_config"]["nixl_backend"], "POSIX")
+            self.assertFalse(config["extra_config"]["use_direct_io"])
             self.assertEqual(config["nixl_buffer_device"], "cpu")
             self.assertNotIn("nixl_buffer_size", config)
             self.assertEqual(config["max_local_cpu_size"], 3.0)
             self.assertEqual(config["store_location"], "NixlStorageBackend")
             self.assertEqual(config["retrieve_locations"], ["NixlStorageBackend"])
         self.assertEqual(kvtc["extra_config"]["nixl_kvtc_compressor"], "cpu")
+
+    def test_gds_modes_keep_direct_io_enabled(self) -> None:
+        common = {
+            "storage_path": "/storage",
+            "pool_size": 0,
+            "buffer_size": 1024,
+            "chunk_size": 256,
+        }
+        for mode in ("vanilla", "nvcomp"):
+            config = build_config(mode, **common)
+            self.assertTrue(config["extra_config"]["use_direct_io"])
 
     def test_shell_dry_run_generates_all_configs_without_gpu(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -129,6 +141,40 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(
                     config["extra_config"]["nixl_marshal_mode"], marshal_mode
                 )
+
+
+    def test_shell_dry_run_counters_flag_is_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            environment = {
+                **os.environ,
+                "RESULTS_PATH": str(root / "results"),
+                "STORAGE_PATH": str(root / "storage"),
+                "CONTEXT_LENGTHS": "64",
+                "CONCURRENCY": "1",
+                "CONVERSATION_CLIENTS": "1",
+                "CONVERSATION_TURNS": "1",
+            }
+            completed = subprocess.run(
+                [str(BENCHMARK_DIR / "run_benchmark.sh"), "gds", "--dry-run", "--counters"],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=environment,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertIn("--counters: would write", completed.stdout)
+            self.assertIn("cufile_stats.json", completed.stdout)
+
+            posix = subprocess.run(
+                [str(BENCHMARK_DIR / "run_benchmark.sh"), "posix", "--dry-run", "--counters"],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=environment,
+            )
+            self.assertEqual(posix.returncode, 0, posix.stderr)
+            self.assertIn("POSIX arms do not use cuFile", posix.stdout)
 
 
 class ParetoTests(unittest.TestCase):

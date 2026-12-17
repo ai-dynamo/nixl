@@ -11,6 +11,7 @@ from typing import Any
 MODES = {
     "vanilla": ("direct", "GDS_MT", "cuda", None),
     "nvcomp": ("nvcomp", "GDS_MT", "cuda", None),
+    "fake": ("fake", "GDS_MT", "cuda", None),
     "kvtc": ("kvtc", "GDS_MT", "cuda", "gpu"),
     "vanilla-posix": ("direct", "POSIX", "cpu", None),
     "kvtc-posix": ("kvtc", "POSIX", "cpu", "cpu"),
@@ -40,6 +41,7 @@ def build_config(
         raise ValueError("cpu_buffer_size_gb must be positive")
 
     marshal_mode, backend, buffer_device, compressor = MODES[mode]
+    use_direct_io = backend != "POSIX"
     extra_config: dict[str, Any] = {
         "enable_nixl_storage": True,
         "nixl_backend": backend,
@@ -48,7 +50,7 @@ def build_config(
         "nixl_marshal_mode": marshal_mode,
         "nixl_async_put": False,
         "nixl_presence_cache": True,
-        "use_direct_io": True,
+        "use_direct_io": use_direct_io,
     }
     if marshal_mode == "kvtc":
         if not kvtc_config_path:

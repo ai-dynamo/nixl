@@ -207,3 +207,25 @@ python3 -m unittest discover -s tests -v
 python3 -m compileall -q .
 bash -n run_benchmark.sh
 ```
+
+## GDS counters
+
+`./run_benchmark.sh gds --counters` records cuFile user-space counters for every GDS cell
+(`vanilla`, `nvcomp`, `kvtc`; POSIX cells are skipped). It sets `CUFILE_STATS_LEVEL=3` and a
+copy of `cufile.json` with `profile.cufile_stats=3` for vLLM, then samples `gds_stats -p <pid>`
+every `COUNTERS_INTERVAL` seconds (default 5) for each vLLM process that has `libcufile` mapped,
+plus once more right before the server stops. Per cell it writes:
+
+- `gds_stats_pid<pid>.txt`: the last complete `gds_stats` output of that process;
+- `gds_counters.txt`: one line per GPU with `Read.posix`, `Read.unalign`, `Write.posix`,
+  `Write.unalign` and the related `nvfs`, `p2pdma`, `dr`, `err`, `MiB`, `n` counters.
+
+`Read.posix`/`Write.posix` count `cuFileRead`/`cuFileWrite` calls served through POSIX (compat
+mode); a native-GDS run should show zero. `Read.unalign`/`Write.unalign` count calls with at least
+one parameter that is not 4 KiB aligned.
+
+Requirements: `gds_stats` from the `gds-tools-<cuda>` package matching the image's `libcufile`
+(the Dockerfile installs it; override the path with `GDS_STATS_BIN`), and the benchmark must run
+as the same user as vLLM so `gds_stats` can open the process's stats. The flag is a no-op with a
+warning when the tool is missing.
+
