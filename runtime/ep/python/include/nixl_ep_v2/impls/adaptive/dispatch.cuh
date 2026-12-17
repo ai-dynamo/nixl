@@ -862,8 +862,9 @@ adaptive_dispatch_impl(
         scaleout_recv_buffer = scaleout_recv_buffer.get_channel_buffer(channel_idx, num_max_tokens_per_channel);
 
         // Ring on each interval and on the final write to each domain, including partial intervals.
-        int stored_num_records_to_domain = 0;
-        for (int token_idx = channel_idx; token_idx < num_tokens; token_idx += num_channels) {
+        const bool at_most_one_token = channel_idx + num_channels >= num_tokens;
+        int stored_num_records_to_domain = at_most_one_token ? 1 : 0;
+        for (int token_idx = channel_idx; not at_most_one_token and token_idx < num_tokens; token_idx += num_channels) {
             const int expert = lane_idx < kNumTopk ? topology::world_expert_to_extent<kNumMaxScaleupRanks, kNumExpertsPerRank>(
                 topo, static_cast<int>(__ldg(topk_idx + token_idx * kNumTopk + lane_idx))) : -1;
             const auto domain_mask = ptx::reduce_or(expert >= 0 ? (1u << (expert / num_experts_per_scaleout)) : 0u);
