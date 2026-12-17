@@ -65,6 +65,10 @@ public:
      *         it genuinely unset rather than set to an empty value. */
     void
     unsetVar(const std::string &name);
+    /** @brief Unset external metadata/telemetry service variables so hermetic
+     *         tests do not inherit host endpoints. */
+    void
+    unsetExternalServiceVars();
     void
     popVar();
 

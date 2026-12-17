@@ -160,40 +160,45 @@ has_posix_plugin = has_linux_aio or has_io_uring or has_posix_aio
 # stale with every CUDA release. The static list below is the fallback for
 # environments where pkg-config cannot be invoked directly.
 cuobj_dep = dependency('', required: false)
-_cuobj_modules = []
-_cuobj_probe = run_command('sh', '-c',
-    'pkg-config --list-all 2>/dev/null | cut -d" " -f1 | grep "^cuobjclient-" | sort -V -r',
-    check: false)
-if _cuobj_probe.returncode() == 0
-    foreach _line : _cuobj_probe.stdout().strip().split('\n')
-        if _line != ''
-            _cuobj_modules += _line
+if not get_option('disable_cuda')
+    _cuobj_modules = []
+    _cuobj_probe = run_command('sh', '-c',
+        'pkg-config --list-all 2>/dev/null | cut -d" " -f1 | grep "^cuobjclient-" | sort -V -r',
+        check: false)
+    if _cuobj_probe.returncode() == 0
+        foreach _line : _cuobj_probe.stdout().strip().split('\n')
+            if _line != ''
+                _cuobj_modules += _line
+            endif
+        endforeach
+    endif
+    foreach _fallback : ['cuobjclient-13.4', 'cuobjclient-13.3', 'cuobjclient-13.2', 'cuobjclient-13.1']
+        if _fallback not in _cuobj_modules
+            _cuobj_modules += _fallback
         endif
     endforeach
-endif
-foreach _fallback : ['cuobjclient-13.4', 'cuobjclient-13.3', 'cuobjclient-13.2', 'cuobjclient-13.1']
-    if _fallback not in _cuobj_modules
-        _cuobj_modules += _fallback
+    foreach _cuobj_pkg : _cuobj_modules
+        _candidate = dependency(_cuobj_pkg, required: false)
+        if _candidate.found()
+            cuobj_dep = _candidate
+            message('Found CUObjClient pkg-config module: ' + _cuobj_pkg)
+            break
+        endif
+    endforeach
+    if cuobj_dep.found()
+        add_project_arguments('-DHAVE_CUOBJ_CLIENT', language: ['cpp'])
+        summary({'cuObject (OBJ plugin RDMA)': 'enabled'}, section: 'Dependencies')
+    else
+        warning('cuObjClient not found: the OBJ plugin will be built WITHOUT cuObject ' +
+                'RDMA acceleration. Searched pkg-config modules: ' +
+                ', '.join(_cuobj_modules) + '. Install the libcuobjclient development ' +
+                'package, which provides cuobjclient-<version>.pc, and make sure ' +
+                'pkg-config can find it (PKG_CONFIG_PATH).')
+        summary({'cuObject (OBJ plugin RDMA)': 'DISABLED - cuobjclient not found'},
+                section: 'Dependencies')
     endif
-endforeach
-foreach _cuobj_pkg : _cuobj_modules
-    _candidate = dependency(_cuobj_pkg, required: false)
-    if _candidate.found()
-        cuobj_dep = _candidate
-        message('Found CUObjClient pkg-config module: ' + _cuobj_pkg)
-        break
-    endif
-endforeach
-if cuobj_dep.found()
-    add_project_arguments('-DHAVE_CUOBJ_CLIENT', language: ['cpp'])
-    summary({'cuObject (OBJ plugin RDMA)': 'enabled'}, section: 'Dependencies')
 else
-    warning('cuObjClient not found: the OBJ plugin will be built WITHOUT cuObject ' +
-            'RDMA acceleration. Searched pkg-config modules: ' +
-            ', '.join(_cuobj_modules) + '. Install the libcuobjclient development ' +
-            'package, which provides cuobjclient-<version>.pc, and make sure ' +
-            'pkg-config can find it (PKG_CONFIG_PATH).')
-    summary({'cuObject (OBJ plugin RDMA)': 'DISABLED - cuobjclient not found'},
+    summary({'cuObject (OBJ plugin RDMA)': 'DISABLED - CUDA disabled'},
             section: 'Dependencies')
 endif
 
@@ -203,7 +208,10 @@ cuda_inc_path = get_option('cudapath_inc')
 cuda_lib_path = get_option('cudapath_lib')
 cuda_stub_path = get_option('cudapath_stub')
 
-if cuda_lib_path == ''
+if get_option('disable_cuda')
+    cuda_dep = dependency('', required: false)
+    message('CUDA disabled via -Ddisable_cuda=true')
+elif cuda_lib_path == ''
     cuda_dep = dependency('cuda', required : false, modules : [ 'cudart', 'cuda' ])
     if not cuda_dep.found()
         # Meson is not detecting CUDA reliably on ARM, fallback to default
@@ -316,7 +324,9 @@ if cuda_dep.found()
         error('Unsupported CUDA version: ' + cuda_version_major + ' (NIXL requires CUDA 13)')
     endif
 else
-    warning('CUDA not found. UCX backend will be built without CUDA support, and some plugins will be disabled.')
+    if not get_option('disable_cuda')
+        warning('CUDA not found. UCX backend will be built without CUDA support, and some plugins will be disabled.')
+    endif
     doca_gpunetio_dep = disabler()
     cuda_wheel_dir = 'nixl_cu13'
 endif
@@ -497,12 +507,10 @@ if not libb2_dep.found()
 endif
 
 # UCX GPU device API detection
-nvcc_prog = find_program('nvcc', required: false)
 ucx_gpu_device_api_available = false
-if ucx_dep.found() and cuda_dep.found() and nvcc_prog.found()
-    cuda = meson.get_compiler('cuda')
+if ucx_dep.found() and cuda_dep.found()
     # TODO: Expose doca_gpunetio_dep through UCX
-    have_gpu_side = cuda.compiles('''
+    have_gpu_side = nvcc.compiles('''
             #include <ucp/api/device/ucp_device_impl.h>
             int main() { return 0; }
         ''', dependencies : [ucx_dep, doca_gpunetio_dep], args: nvcc_flags)
@@ -520,7 +528,6 @@ if ucx_dep.found() and cuda_dep.found() and nvcc_prog.found()
     'UCX GPU Device API'    : ucx_gpu_device_api_available,
     'GPU-side compile'      : have_gpu_side,
     'Host-side compile'     : have_host_side,
-    'nvcc available'        : nvcc_prog.found(),
     'DOCA GPUNETIO found'   : doca_gpunetio_dep.found(),
   }, section: 'UCX GPU Device API', bool_yn: true)
 endif

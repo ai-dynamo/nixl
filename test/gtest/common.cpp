@@ -54,6 +54,13 @@ ScopedEnv::unsetVar(const std::string &name) {
 }
 
 void
+ScopedEnv::unsetExternalServiceVars() {
+    unsetVar("NIXL_ETCD_ENDPOINTS");
+    unsetVar("NIXL_TCPSTORE_ENDPOINT");
+    unsetVar("NIXL_TELEMETRY_ENABLE");
+}
+
+void
 ScopedEnv::popVar() {
     m_vars.pop();
 }
