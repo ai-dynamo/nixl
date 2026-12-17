@@ -1301,7 +1301,7 @@ class nixl_agent:
                 logger.error("Please use a list of contiguous Tensors")
                 return None
             view[i, 0] = tensor.data_ptr()
-            view[i, 1] = tensor.nbytes
+            view[i, 1] = tensor.numel() * tensor.element_size()
             view[i, 2] = device_id
         return desc_type(self.nixl_mems[self._tensor_mem_type(first)], rows)
 
