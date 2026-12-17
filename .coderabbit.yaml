@@ -1,6 +1,13 @@
 # Repository-specific override
+knowledge_base:
+  code_guidelines:
+    filePatterns:
+      - "REVIEW.md"
+      - "docs/CodeStyle.md"
+      - files: "docs/BackendGuide.md"
+        applyTo: "src/plugins/**,src/api/cpp/backend/**"
 reviews:
-  profile: assertive
+  profile: chill
   in_progress_fortune: false
   review_status: false
   auto_review:
@@ -12,10 +19,16 @@ reviews:
   path_filters:
     - "!subprojects/**"
   path_instructions:
-    - path: "src/**/*.cpp"
-      instructions: "Follow docs/CodeStyle.md. C++20."
-    - path: "src/**/*.h"
-      instructions: "Follow docs/CodeStyle.md. C++20."
+    - path: "**"
+      instructions: |
+        Review as a NIXL maintainer, following REVIEW.md, including its
+        "CI Gates" and "Do Not Post" sections. Post at most 6 comments,
+        highest risk first. A PR that changes code usually warrants 3 to 6;
+        if you have fewer than 3, review the diff again before finishing.
+        Go through every REVIEW.md check before choosing what to post; after
+        the correctness and API checks, check that the PR description,
+        changed comments, docs, and names match the code, and that new code
+        reuses existing helpers.
     - path: "skills/nixl-docs/SKILL.md"
       instructions: |
         Check every index entry for these 3 rules:
