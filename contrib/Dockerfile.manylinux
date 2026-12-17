@@ -40,8 +40,8 @@ FROM golang:1.23.12 AS daos_go
 # This target can also be built on its own with --target daos_sdk.
 FROM ${MANYLINUX_IMAGE}_${ARCH}:${MANYLINUX_IMAGE_TAG} AS daos_sdk
 ARG NPROC
-# DAOS v2.8.1, pinned to its release commit.
-ARG DAOS_REF="933c60759f23caed9bbabe7ec7bba1c43b4de1c1"
+# Build the DAOS client SDK from its release tag.
+ARG DAOS_REF="v2.8.1"
 COPY --from=daos_go /usr/local/go /usr/local/go
 ENV PATH=/opt/python/cp311-cp311/bin:/opt/rh/gcc-toolset-12/root/usr/bin:/usr/local/go/bin:${PATH} \
     CMAKE_POLICY_VERSION_MINIMUM=3.5
