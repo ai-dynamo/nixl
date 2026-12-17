@@ -836,6 +836,8 @@ class nixl_agent:
         notif_msg: bytes = b"",
         backends: list[str] = [],
         skip_desc_merge: bool = False,
+        *,
+        custom_param: bytes = b"",
     ) -> nixl_xfer_handle:
         """Prepare a transfer operation using prep_xfer_dlist handles.
 
@@ -851,6 +853,7 @@ class nixl_agent:
                 notif_msg should be bytes, as that is what will be returned to the target, but will work with str too.
             backends: Optional list of backend names to limit which backends NIXL can use.
             skip_desc_merge: Deprecated: Whether to skip descriptor merging optimization.
+            custom_param: Opaque bytes passed to the selected backend at request creation.
 
         Returns:
             Opaque handle for posting/checking transfer.
@@ -868,6 +871,7 @@ class nixl_agent:
             notif_msg,
             handle_list,
             skip_desc_merge,
+            custom_param=custom_param,
         )
 
         return nixl_xfer_handle(self, handle)
@@ -880,6 +884,8 @@ class nixl_agent:
         remote_agent: Union[str, bytes],
         notif_msg: bytes = b"",
         backends: list[str] = [],
+        *,
+        custom_param: bytes = b"",
     ) -> nixl_xfer_handle:
         """Initialize a transfer operation. This is a combined API, to create a transfer request
         from two descriptor lists, where NIXL prepares the descriptor lists and then the transfer.
@@ -895,6 +901,7 @@ class nixl_agent:
             notif_msg: Optional notification message.
                 notif_msg should be bytes, as that is what will be returned to the target, but will work with str too.
             backends: Optional list of backend names to limit which backends NIXL can use.
+            custom_param: Opaque bytes passed to the selected backend at request creation.
 
         Returns:
             Opaque handle for posting/checking transfer.
@@ -904,7 +911,13 @@ class nixl_agent:
         handle_list = self._backend_handles(backends)
 
         handle = self.agent.createXferReq(
-            op, local_descs, remote_descs, remote_agent, notif_msg, handle_list
+            op,
+            local_descs,
+            remote_descs,
+            remote_agent,
+            notif_msg,
+            handle_list,
+            custom_param=custom_param,
         )
 
         return nixl_xfer_handle(self, handle)
