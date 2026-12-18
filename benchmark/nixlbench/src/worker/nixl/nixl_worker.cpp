@@ -2107,14 +2107,26 @@ prepareSlot(nixlAgent *agent,
 // Post the slot's request and record post_duration. Marks the slot
 // in-flight; the caller drives completion via getXferStatus.
 static nixl_status_t
-postSlot(nixlAgent *agent, xferBenchStats &thread_stats, slotState &slot) {
+postSlot(nixlAgent *agent,
+         xferBenchStats &thread_stats,
+         slotState &slot,
+         bool collect = true,
+         uint64_t collect_before_us = 0,
+         size_t sample_limit = 0) {
     const nixlTime::us_t post_start = nixlTime::getUs();
     nixl_status_t rc = agent->postXferReq(slot.req);
     if (rc != NIXL_SUCCESS && rc != NIXL_IN_PROG) {
         return rc;
     }
     slot.post_ts = nixlTime::getUs();
-    thread_stats.post_duration.add(slot.post_ts - post_start);
+    if (collect && (collect_before_us == 0 || slot.post_ts < collect_before_us)) {
+        if (collect_before_us != 0) {
+            ++thread_stats.duration.post_eligible_batches;
+        }
+        if (sample_limit == 0 || thread_stats.post_duration.count() < sample_limit) {
+            thread_stats.post_duration.add(slot.post_ts - post_start);
+        }
+    }
     slot.in_flight = true;
     return NIXL_SUCCESS;
 }
@@ -2166,6 +2178,13 @@ cleanupSlots(nixlAgent *agent, nixlBackendH *backend_engine, std::vector<slotSta
 }
 
 // Cycle through the configured key banks with the usual transfer timing and stop flag.
+struct DurationControl {
+    uint64_t start_us = 0;
+    uint64_t warmup_us = 0;
+    uint64_t duration_us = 0;
+    std::atomic<bool> preparation_failed{false};
+};
+
 static int
 execMemosKeyPoolLoop(nixlAgent *agent,
                      nixlBackendH *backend_engine,
@@ -2177,11 +2196,13 @@ execMemosKeyPoolLoop(nixlAgent *agent,
                      xferBenchStats &thread_stats,
                      const std::vector<xferBenchIOV> &local_iov,
                      const std::vector<xferBenchIOV> &remote_iov,
-                     const std::atomic<int> *terminate_ptr) {
+                     const std::atomic<int> *terminate_ptr,
+                     DurationControl *duration,
+                     bool setup_ready) {
     const size_t batch = xferBenchConfig::max_batch_size;
     const size_t keys = xferBenchConfig::memos_keys_per_thread;
-    bool prepared = local_iov.size() == keys && remote_iov.size() == keys;
-    if (!prepared) {
+    bool prepared = setup_ready && local_iov.size() == keys && remote_iov.size() == keys;
+    if (setup_ready && !prepared) {
         std::cerr << "DOCA_MEMOS: key-pool descriptor count mismatch" << std::endl;
     }
 
@@ -2189,6 +2210,7 @@ execMemosKeyPoolLoop(nixlAgent *agent,
     // the number of batches in flight are configured independently.
     std::vector<slotState> banks;
     auto cleanup = make_scope_guard([&] { cleanupSlots(agent, backend_engine, banks); });
+    std::optional<nixlbench::MemosDurationWorkspace> workspace;
     try {
         prepared = prepared && !(terminate_ptr && terminate_ptr->load());
         banks.resize(prepared ? keys / batch : 0);
@@ -2209,10 +2231,81 @@ execMemosKeyPoolLoop(nixlAgent *agent,
                 break;
             }
         }
+        if (terminate_ptr && terminate_ptr->load()) {
+            prepared = false;
+        }
+        if (duration != nullptr && prepared) {
+            workspace.emplace(banks.size(), xferBenchConfig::pipeline_depth);
+        }
     }
     catch (const std::exception &error) {
         std::cerr << "MEMOS worker preparation failed: " << error.what() << std::endl;
         prepared = false;
+    }
+    if (duration != nullptr) {
+        if (!prepared) {
+            duration->preparation_failed.store(true);
+        }
+        // Every worker participates even if its preparation failed, so no
+        // peer can wait forever at the common-start barrier.
+#pragma omp barrier
+#pragma omp single
+        { duration->start_us = nixlbench::steadyTimeUs(); }
+        if (duration->preparation_failed.load()) {
+            return -1;
+        }
+        thread_stats.clear(); // Request preparation is outside the measurement window.
+        const uint64_t begin = duration->start_us + duration->warmup_us;
+        const uint64_t end = begin + duration->duration_us;
+        const bool success = nixlbench::runMemosDurationPipeline(
+            banks.size(),
+            xferBenchConfig::pipeline_depth,
+            xferBenchConfig::memos_reuse_local,
+            duration->start_us,
+            duration->warmup_us,
+            duration->duration_us,
+            [&](size_t bank) {
+                // The cutoff applies to this dispatch check. Descheduling
+                // before postSlot can delay the post into the drain period.
+                const uint64_t dispatch = nixlbench::steadyTimeUs();
+                if (dispatch >= end) {
+                    return nixlbench::MemosPostResult{nixlbench::MemosPostStatus::skipped,
+                                                      dispatch};
+                }
+                const auto status = postSlot(agent,
+                                             thread_stats,
+                                             banks[bank],
+                                             dispatch >= begin,
+                                             end,
+                                             xferBenchConfig::duration_latency_samples);
+                return nixlbench::MemosPostResult{status == NIXL_SUCCESS ?
+                                                      nixlbench::MemosPostStatus::posted :
+                                                      nixlbench::MemosPostStatus::error,
+                                                  dispatch};
+            },
+            [&](size_t bank) {
+                const auto rc = agent->getXferStatus(banks[bank].req);
+                if (rc == NIXL_IN_PROG) {
+                    return nixlbench::MemosBatchStatus::pending;
+                }
+                return rc == NIXL_SUCCESS ? nixlbench::MemosBatchStatus::complete :
+                                            nixlbench::MemosBatchStatus::error;
+            },
+            [&](size_t bank, bool latency_sample, uint64_t completion_us) {
+                if (latency_sample &&
+                    thread_stats.transfer_duration.count() <
+                        static_cast<size_t>(xferBenchConfig::duration_latency_samples)) {
+                    thread_stats.transfer_duration.add(completion_us - banks[bank].post_ts);
+                }
+                banks[bank].in_flight = false;
+            },
+            [] { return nixlbench::steadyTimeUs(); },
+            [&] { return terminate_ptr && terminate_ptr->load(); },
+            thread_stats.duration,
+            &*workspace);
+        thread_stats.duration.latency_samples = thread_stats.transfer_duration.count();
+        thread_stats.duration.post_samples = thread_stats.post_duration.count();
+        return success ? 0 : -1;
     }
     if (!prepared) {
         return -1;
@@ -2408,7 +2501,8 @@ execTransfer(nixlAgent *agent,
              const int num_threads,
              const int descriptor_depth,
              xferBenchStats &stats,
-             std::atomic<int> *terminate_ptr = nullptr) {
+             std::atomic<int> *terminate_ptr = nullptr,
+             bool duration_mode = false) {
     if (xferBenchConfig::backend == XFERBENCH_BACKEND_DOCA_MEMOS &&
         (num_threads <= 0 || local_iovs.size() != static_cast<size_t>(num_threads) ||
          remote_iovs.size() != static_cast<size_t>(num_threads))) {
@@ -2418,6 +2512,10 @@ execTransfer(nixlAgent *agent,
     }
     int ret = 0;
     stats.clear();
+    DurationControl duration;
+    duration.warmup_us = static_cast<uint64_t>(xferBenchConfig::warmup_seconds) * 1000000;
+    duration.duration_us = static_cast<uint64_t>(xferBenchConfig::duration_seconds) * 1000000;
+
     xferBenchTimer total_timer;
 #pragma omp parallel num_threads(num_threads)
     {
@@ -2436,7 +2534,13 @@ execTransfer(nixlAgent *agent,
         std::string target;
         bool setup_ready = true;
         try {
-            thread_stats.reserve(num_iter);
+            if (duration_mode) {
+                thread_stats.post_duration.preallocate(xferBenchConfig::duration_latency_samples);
+                thread_stats.transfer_duration.preallocate(
+                    xferBenchConfig::duration_latency_samples);
+            } else {
+                thread_stats.reserve(num_iter);
+            }
             target = xferBenchConfig::isStorageBackend() ? "initiator" : "target";
             if (!xferBenchConfig::isStorageBackend()) {
                 params.notif = "0xBEEF";
@@ -2445,23 +2549,38 @@ execTransfer(nixlAgent *agent,
         catch (const std::exception &error) {
             std::cerr << "MEMOS worker setup failed: " << error.what() << std::endl;
             setup_ready = false;
+            duration.preparation_failed.store(true);
         }
 
         int result = -1;
-        if (team_matches && setup_ready) {
-            const auto loop = xferBenchConfig::memos_keys_per_thread != 0 ? execMemosKeyPoolLoop :
-                                                                            execTransferLoop;
-            result = loop(agent,
-                          backend_engine,
-                          op,
-                          target,
-                          params,
-                          num_iter,
-                          descriptor_depth,
-                          thread_stats,
-                          local_iov,
-                          remote_iov,
-                          terminate_ptr);
+        if (team_matches && (setup_ready || duration_mode)) {
+            if (xferBenchConfig::memos_keys_per_thread != 0) {
+                result = execMemosKeyPoolLoop(agent,
+                                              backend_engine,
+                                              op,
+                                              target,
+                                              params,
+                                              num_iter,
+                                              descriptor_depth,
+                                              thread_stats,
+                                              local_iov,
+                                              remote_iov,
+                                              terminate_ptr,
+                                              duration_mode ? &duration : nullptr,
+                                              setup_ready);
+            } else {
+                result = execTransferLoop(agent,
+                                          backend_engine,
+                                          op,
+                                          target,
+                                          params,
+                                          num_iter,
+                                          descriptor_depth,
+                                          thread_stats,
+                                          local_iov,
+                                          remote_iov,
+                                          terminate_ptr);
+            }
         }
 
         // Stop the other threads instead of letting each report the same fault.
@@ -2479,7 +2598,11 @@ execTransfer(nixlAgent *agent,
     }
 
     const nixlTime::us_t total_duration = total_timer.lap();
-    stats.total_duration.add(total_duration);
+    stats.total_duration.add(duration_mode ? duration.duration_us : total_duration);
+    if (duration_mode && !nixlbench::validDurationStats(stats.duration, num_threads)) {
+        std::cerr << "Duration window/counter/worker accounting is invalid" << std::endl;
+        return -1;
+    }
     return ret;
 }
 
@@ -2762,6 +2885,10 @@ std::variant<xferBenchStats, int>
 xferBenchNixlWorker::transfer(size_t block_size,
                               const std::vector<std::vector<xferBenchIOV>> &local_iovs,
                               const std::vector<std::vector<xferBenchIOV>> &remote_iovs) {
+    if (xferBenchConfig::duration_seconds > 0 && rt->getSize() != 1) {
+        std::cerr << "Duration mode currently requires a single process" << std::endl;
+        return std::variant<xferBenchStats, int>(-1);
+    }
     const auto plan = xferBenchConfig::iterationPlan(block_size);
     const int num_iter = plan.num_iter;
     const int skip = plan.warmup_iter;
@@ -2789,7 +2916,8 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            xferBenchConfig::num_threads,
                            1,
                            prepop_stats,
-                           &terminate);
+                           &terminate,
+                           false);
         if (ret < 0) {
             std::cerr << "Failed to pre-populate for QUERY (block_size=" << block_size << ")"
                       << std::endl;
@@ -2857,7 +2985,8 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            xferBenchConfig::num_threads,
                            plan.descriptor_depth,
                            prepop_stats,
-                           &terminate);
+                           &terminate,
+                           false);
         if (ret < 0) {
             std::cerr << "DOCA_MEMOS: Failed to pre-populate keys for READ (block_size="
                       << block_size << ")" << std::endl;
@@ -2880,7 +3009,8 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            xferBenchConfig::num_threads,
                            plan.descriptor_depth,
                            verify_stats,
-                           &terminate);
+                           &terminate,
+                           false);
         if (ret < 0) {
             std::cerr << "DOCA_MEMOS: Verification failed - retrieve operations failed after "
                          "pre-population (block_size="
@@ -2981,6 +3111,25 @@ xferBenchNixlWorker::transfer(size_t block_size,
         return 0;
     };
 
+    if (xferBenchConfig::duration_seconds > 0) {
+        // Prepopulation/verification above remain complete iteration-based passes.
+        // Timed warmup and measurement share the same prepared pipeline below.
+        synchronize();
+        ret = execTransfer(agent,
+                           backend_engine,
+                           local_iovs,
+                           remote_iovs,
+                           xfer_op,
+                           num_iter,
+                           xferBenchConfig::num_threads,
+                           plan.descriptor_depth,
+                           stats,
+                           &terminate,
+                           true);
+        synchronize();
+        return ret < 0 ? std::variant<xferBenchStats, int>(ret) :
+                         std::variant<xferBenchStats, int>(stats);
+    }
     if (skip > 0) {
         if (xferBenchConfig::use_device_api) {
             ret = exec_device(skip, false);
@@ -2994,7 +3143,8 @@ xferBenchNixlWorker::transfer(size_t block_size,
                                xferBenchConfig::num_threads,
                                plan.descriptor_depth,
                                stats,
-                               &terminate);
+                               &terminate,
+                               false);
         }
         if (ret < 0) {
             return std::variant<xferBenchStats, int>(ret);
@@ -3016,7 +3166,8 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            xferBenchConfig::num_threads,
                            plan.descriptor_depth,
                            stats,
-                           &terminate);
+                           &terminate,
+                           false);
     }
     if (ret < 0) {
         return std::variant<xferBenchStats, int>(ret);
