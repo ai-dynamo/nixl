@@ -41,7 +41,8 @@ option('release_wheel', type: 'boolean', value: false, description: 'Pin the CUD
 option('log_level', type: 'combo', choices: ['trace', 'debug', 'info', 'warning', 'error', 'fatal', 'auto'], value: 'auto', description: 'Log Level (auto: auto-detect based on build type: trace for debug builds, info for release builds)')
 option('rust', type: 'boolean', value: false, description: 'Build Rust bindings')
 option('build_cute', type: 'boolean', value: false, description: 'Build and install CuTe device bitcode')
-option('cute_llvm_path', type: 'string', value: '/usr/lib/llvm-22/bin', description: 'LLVM tool directory for CuTe device bitcode')
+option('cute_llvm_path', type: 'string', value: '/usr/lib/llvm-22/bin', description: 'LLVM clang and opt directory for CuTe device bitcode')
+option('cute_llvm_as', type: 'string', value: '/usr/lib/llvm-21/bin/llvm-as', description: 'LLVM 21 assembler for CuTe device bitcode')
 option('sanitizer', type: 'combo',
        choices: ['none', 'address', 'undefined', 'thread', 'address,undefined'],
        value: 'none',
