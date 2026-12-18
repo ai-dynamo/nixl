@@ -317,6 +317,17 @@ if $HAS_GPU ; then
             --ports "$(for _ in 1 2 3 4 5; do get_next_tcp_port; done | paste -sd, -)"
         run_gpunetio_ordered_owners
     fi
+    if [ -x ./bin/nixl_gpunetio_write_test ]; then
+        timeout --signal=INT --kill-after=15s 180s ./bin/nixl_gpunetio_write_test \
+            --mode compact-write --gpu 0 \
+            --ports "$(for _ in 1 2; do get_next_tcp_port; done | paste -sd, -)"
+        timeout --signal=INT --kill-after=15s 180s ./bin/nixl_gpunetio_write_test \
+            --mode error-injection --gpu 0 \
+            --ports "$(for _ in 1 2; do get_next_tcp_port; done | paste -sd, -)"
+        timeout --signal=INT --kill-after=15s 180s ./bin/nixl_gpunetio_write_test \
+            --mode compact-error-injection --gpu 0 \
+            --ports "$(for _ in 1 2; do get_next_tcp_port; done | paste -sd, -)"
+    fi
     # WRITE first: so far every hang was READ, and CI stops at the first failure
     for op_type in WRITE READ; do
         for initiator in $seg_types; do
