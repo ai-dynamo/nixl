@@ -708,12 +708,15 @@ nixlDocaEngine::acquireResources(bool explicit_oob) {
     allocateMailbox(notif_send_gpu, notif_send_cpu, "notification send mailbox");
 
     // We may need a GPU warmup with relevant DOCA engine kernels
-    if (doca_kernel_write(0, nullptr, nullptr, nullptr, nullptr, 0) != DOCA_SUCCESS ||
-        (dataQpCount_ > 1 &&
-         doca_kernel_write_striped(0, nullptr, nullptr, nullptr, {}, dataQpCount_) !=
-             DOCA_SUCCESS) ||
-        doca_kernel_read(0, nullptr, nullptr, nullptr, nullptr, 0, false) != DOCA_SUCCESS) {
-        throw std::runtime_error("Failed to launch the GPUNETIO transfer kernels");
+    if (doca_kernel_write(0, nullptr, nullptr, nullptr, nullptr, 0) != DOCA_SUCCESS) {
+        throw std::runtime_error("Failed to launch the GPUNETIO write kernel");
+    }
+    if (dataQpCount_ > 1 &&
+        doca_kernel_write_striped(0, nullptr, nullptr, nullptr, {}, dataQpCount_) != DOCA_SUCCESS) {
+        throw std::runtime_error("Failed to launch the GPUNETIO striped write kernel");
+    }
+    if (doca_kernel_read(0, nullptr, nullptr, nullptr, nullptr, 0, false) != DOCA_SUCCESS) {
+        throw std::runtime_error("Failed to launch the GPUNETIO read kernel");
     }
     nixlDocaEngineCheckCudaError(cudaStreamSynchronize(0), "stream synchronize");
 
