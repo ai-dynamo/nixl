@@ -5,12 +5,34 @@
 
 import json
 import multiprocessing
+import os
 import time
 from datetime import timedelta
 from uuid import uuid4
 
 import torch
 import torch.distributed as dist
+
+
+def start_gpu_process(process, local_rank):
+    """Give a spawned process its GPU before it imports CUDA-dependent modules."""
+    key = "CUDA_VISIBLE_DEVICES"
+    mask = os.environ.get(key)
+    devices = mask.split(",")[: local_rank + 1] if mask is not None else None
+    if devices is not None and (
+        len(devices) <= local_rank
+        or any(not device or device.startswith("-") for device in devices)
+    ):
+        raise ValueError(f"GPU index {local_rank} is outside {key}={mask!r}")
+
+    os.environ[key] = str(local_rank) if devices is None else devices[local_rank]
+    try:
+        process.start()
+    finally:
+        if mask is None:
+            del os.environ[key]
+        else:
+            os.environ[key] = mask
 
 
 def process_store(args, *, server=False):
@@ -130,9 +152,9 @@ def run_process_plan(
                 last_phase += 1
             process = spawn.Process(
                 target=worker,
-                args=(local_rank, rank, first_phase, plan, max_so, max_su, args),
+                args=(rank, first_phase, plan, max_so, max_su, args),
             )
-            process.start()
+            start_gpu_process(process, local_rank)
             children[process] = (rank, last_phase)
             print(
                 f"[runtime ep] Started rank {rank} (PID {process.pid}) for phase {first_phase}",

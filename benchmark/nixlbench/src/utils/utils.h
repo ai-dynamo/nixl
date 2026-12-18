@@ -393,6 +393,9 @@ public:
     clear();
 
 private:
+    double
+    nearestRank(size_t pct);
+
     std::vector<double> samples;
 };
 

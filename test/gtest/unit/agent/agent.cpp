@@ -35,6 +35,7 @@
 
 #include "common.h"
 #include "nixl.h"
+#include "nixl_monitor.h"
 #include "plugin_manager.h"
 #include "transfer_request.h"
 #include "tracing/api/backend_trace_sinks.h"
@@ -1802,6 +1803,30 @@ namespace agent {
             agent_ = agent_helper_->getAgent();
         }
     };
+
+    TEST_F(singleAgentSessionFixture, FailedRepostDetachesFromBothMonitors) {
+        auto &engine = agent_helper_->getGMockEngine();
+        ON_CALL(engine, capabilities())
+            .WillByDefault(testing::Return(nixl_backend_capability_t::NOTIF |
+                                           nixl_backend_capability_t::COMPLETION));
+        selfXferSetup setup;
+        agent_helper_->setupSelfXfer(setup);
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(agent_helper_->createSelfXferReq(setup, req), NIXL_SUCCESS);
+        EXPECT_CALL(engine, postXfer)
+            .WillOnce(testing::Return(NIXL_SUCCESS))
+            .WillOnce(testing::Return(NIXL_ERR_BACKEND));
+
+        nixlCompletionMonitor first(*agent_), second(*agent_);
+        setup.extraParams.monitor = &first;
+        EXPECT_EQ(agent_->postXferReq(req, &setup.extraParams), NIXL_SUCCESS);
+        EXPECT_TRUE(first.contains(req));
+        setup.extraParams.monitor = &second;
+        EXPECT_EQ(agent_->postXferReq(req, &setup.extraParams), NIXL_ERR_BACKEND);
+        EXPECT_FALSE(first.contains(req));
+        EXPECT_FALSE(second.contains(req));
+        EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
+    }
 
     TEST_F(singleAgentSessionFixture, NotifCallbacksWarnAboutUnsupportedBackends) {
         const auto ignore = std::make_shared<ignoreNotifs>();

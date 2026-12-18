@@ -24,6 +24,8 @@
 
 class nixlDocaEngine : public nixlBackendEngine, public nixlBackendDescriptorPolicy {
 public:
+    using nixlBackendEngine::prepXfer;
+
     bool
     preserveDescriptorBoundaries(nixl_xfer_op_t,
                                  std::string_view custom_param) const noexcept override {
