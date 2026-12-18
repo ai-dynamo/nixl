@@ -44,6 +44,7 @@ using testing::UnorderedElementsAre;
 // A backend request that completes when the test says so
 struct mockRequest : public nixlBackendReqH {
     std::atomic<nixl_status_t> status = NIXL_IN_PROG;
+    std::atomic<size_t> checks = 0;
     nixlBackendReqCallback *callback = nullptr;
 
     void
@@ -74,10 +75,17 @@ protected:
                 testing::WithArgs<4, 5>([](nixlBackendReqH *&req, const nixl_opt_b_args_t *args) {
                     auto *const backend = static_cast<mockRequest *>(req);
                     backend->callback = args->callback;
-                    return backend->status.load();
+                    const nixl_status_t status = backend->status;
+                    // Like a real backend, report a completion inside the post
+                    if ((status == NIXL_SUCCESS) && (args->callback != nullptr)) {
+                        args->callback->completed(status);
+                    }
+                    return status;
                 }));
         ON_CALL(engine_, checkXfer).WillByDefault([](nixlBackendReqH *req) {
-            return static_cast<mockRequest *>(req)->status.load();
+            auto *const backend = static_cast<mockRequest *>(req);
+            ++backend->checks;
+            return backend->status.load();
         });
 
         agent_ = std::make_unique<nixlAgent>(name_, nixlAgentConfig());
@@ -177,6 +185,7 @@ TEST_F(completionMonitor, RequestCompletedInPostIsReturned) {
     req.backend->status = NIXL_SUCCESS;
     ASSERT_EQ(post(req), NIXL_SUCCESS);
     EXPECT_EQ(monitor_->size(), 1u);
+    EXPECT_TRUE(readable());
     EXPECT_EQ(monitor_->waitAll(done_), NIXL_SUCCESS);
     EXPECT_THAT(done_, ElementsAre(completed(req)));
 }
@@ -210,8 +219,11 @@ TEST_F(completionMonitor, WaitBlocksUntilCallbackOrTimeout) {
     EXPECT_EQ(monitor_->waitAny(done_, 20ms), NIXL_IN_PROG);
     EXPECT_GE(std::chrono::steady_clock::now() - start, 20ms);
 
-    const std::jthread backend([&] {
-        std::this_thread::sleep_for(10ms);
+    // Complete only after the wait has seen the request in progress, so that it must block
+    const std::jthread backend([&, checks = req.backend->checks.load()] {
+        while (req.backend->checks == checks) {
+            std::this_thread::yield();
+        }
         req.backend->complete();
     });
     start = std::chrono::steady_clock::now();
