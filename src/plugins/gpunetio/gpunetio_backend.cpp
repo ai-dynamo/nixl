@@ -200,6 +200,25 @@ pathMtu(ibv_mtu active_mtu) {
     return DOCA_MTU_SIZE_4K_BYTES;
 }
 
+// The size in bytes of a DOCA path MTU that pathMtu() returns, or 0 for any other value.
+uint32_t
+mtuBytes(doca_mtu_size mtu) {
+    switch (mtu) {
+    case DOCA_MTU_SIZE_256_BYTES:
+        return 256;
+    case DOCA_MTU_SIZE_512_BYTES:
+        return 512;
+    case DOCA_MTU_SIZE_1K_BYTES:
+        return 1024;
+    case DOCA_MTU_SIZE_2K_BYTES:
+        return 2048;
+    case DOCA_MTU_SIZE_4K_BYTES:
+        return 4096;
+    default:
+        return 0;
+    }
+}
+
 uint32_t
 parseCudaStreams(std::string_view value) {
     if (value.empty()) {
@@ -572,7 +591,7 @@ nixlDocaEngine::acquireResources(bool explicit_oob) {
         throw std::invalid_argument("Failed to query ibv port attributes");
     }
     path_mtu = pathMtu(port_attr.active_mtu);
-    NIXL_DEBUG << "GPUNETIO QP path MTU " << (256 << path_mtu) << " bytes";
+    NIXL_DEBUG << "GPUNETIO QP path MTU " << mtuBytes(path_mtu) << " bytes";
 
     union ibv_gid rgid;
     if (ibv_query_gid(pd->context, 1, gid_index, &rgid)) {
