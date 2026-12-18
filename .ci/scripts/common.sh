@@ -29,7 +29,7 @@ max_port_number=32500
 # Stay below the ephemeral ports, which any process can get
 read -r ephemeral_port_min _ < /proc/sys/net/ipv4/ip_local_port_range
 if [ "$ephemeral_port_min" -lt "$max_port_number" ] &&
-   [ "$ephemeral_port_min" -gt $((min_port_number + tcp_port_range)) ]; then
+   [ "$ephemeral_port_min" -ge $((min_port_number + tcp_port_range)) ]; then
     max_port_number=$ephemeral_port_min
 fi
 
@@ -79,16 +79,18 @@ get_next_tcp_port() {
 
     # Scripts that do not reserve a slot can still use its ports
     if [ -n "${port_fd:-}" ]; then
-        while read -r -u "$port_fd" next_port && tcp_port_in_use "$next_port"; do
-            :
+        # The helper cycles through the ports forever, so give up after one pass
+        local tries=$((tcp_port_range / 2))
+        while [ "$tries" -gt 0 ] && read -r -u "$port_fd" next_port; do
+            if ! tcp_port_in_use "$next_port"; then
+                echo "TCP port $next_port of slot $nixl_concurrent_id" >&2
+                echo "$next_port"
+                return
+            fi
+            tries=$((tries - 1))
         done
-        if [ -z "$next_port" ]; then
-            echo "ERROR: no TCP port from slot $nixl_concurrent_id" >&2
-            return 1
-        fi
-        echo "TCP port $next_port of slot $nixl_concurrent_id" >&2
-        echo "$next_port"
-        return
+        echo "ERROR: no free TCP port in slot $nixl_concurrent_id" >&2
+        return 1
     fi
 
     local port_file="/tmp/nixl_tcp_port_${nixl_concurrent_id}"
