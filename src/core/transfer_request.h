@@ -106,6 +106,14 @@ public:
         monitor_ = nullptr;
     }
 
+    [[nodiscard]] nixl_status_t
+    tryBackendPrep(nixlBackendEngine &backend,
+                   const nixlXferDescs &descs,
+                   const nixl_opt_b_args_t &opt_args);
+
+    [[nodiscard]] nixl_status_t
+    finalizePrep(nixl_opt_b_args_t &opt_args);
+
     friend class nixlAgent;
 
 private:
