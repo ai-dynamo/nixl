@@ -65,6 +65,10 @@ Some backends require a self connection for loopback, so connect and disconnect 
 
 Note that loadRemoteConnInfo does not initiate the connection, if the user wants to pre-establish the connection before the first transfer, there will be a call to the connect method. Another option when connect is called is when the backend has the `LOCAL` capability and a connection to the agent itself is called right after instantiation. During the time of the first transfer to an agent, if the connection was not pre-established, the backend should make the connection, either in prepXfer() or postXfer().
 
+An application can create a backend without some of its capabilities with the `createBackend` overload that takes `exclude_caps` (Python: `create_backend(..., exclude_capabilities=[...])`). The agent passes them in `nixlBackendInitParams::excludeCaps`, and the `nixlBackendEngine` constructor removes them. `createBackend` fails with `NIXL_ERR_NOT_SUPPORTED` if the backend still reports an excluded capability, and with `NIXL_ERR_INVALID_PARAM` if it has neither `REMOTE` nor `LOCAL` left.
+
+With `LOCAL` excluded, the agent does not connect the backend to itself or use it within the agent. A loopback that the backend sets up on its own does not change. A backend that overrides `supportsLocal()` to return true cannot exclude `LOCAL`.
+
 ### Memory Management:
 
 * registerMem(): Registers memory regions with the backend. Only a single contiguous memory descriptor, alongside the type of memory space is passed.
