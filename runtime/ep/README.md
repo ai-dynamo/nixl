@@ -272,6 +272,12 @@ completion materially improved batches 1 and 16, while larger batches had
 small gains or regressions. Other configurations have not been performance
 validated.
 
+Direct-only buffers size the Combine epilogue grid from the Dispatch handle's
+token capacity, capped at the device's SM count.
+`NIXL_EP_COMBINE_EPILOGUE_AUTO_SMS` defaults to `1`. Set it to `0` before the
+first direct Combine launch to use the full device grid. Buffers that can
+use hybrid transport always use the full grid.
+
 ## Tests
 
 Run `tests/elastic/test_elastic_ep.py` from `runtime/ep` after installing the

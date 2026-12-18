@@ -12,6 +12,7 @@
 
 #include "../../../jit/compiler.hpp"
 #include "../../../jit/launch_runtime.hpp"
+#include "../../../utils/system.hpp"
 #include "dispatch.hpp"
 
 namespace nixl::runtime::ep::elastic::adaptive {
@@ -185,6 +186,28 @@ static void __instantiate_kernel() {
     }
 };
 
+static int select_combine_epilogue_sms(int num_max_tokens_per_rank, int num_sms) {
+    static const bool auto_sms = get_env("NIXL_EP_COMBINE_EPILOGUE_AUTO_SMS", 1) != 0;
+    // The Dispatch handle owns the capacity used across graph captures and replays.
+    if (not auto_sms or num_max_tokens_per_rank <= 0)
+        return num_sms;
+    if (num_max_tokens_per_rank == 1)
+        return 4;
+    if (num_max_tokens_per_rank == 2)
+        return 8;
+    if (num_max_tokens_per_rank <= 4)
+        return 16;
+    if (num_max_tokens_per_rank <= 8)
+        return 32;
+    if (num_max_tokens_per_rank <= 16)
+        return 64;
+    if (num_max_tokens_per_rank < 64)
+        return 96;
+    if (num_max_tokens_per_rank <= 128)
+        return 124;
+    return num_sms;
+}
+
 static void launch_combine_reduce_epilogue(void* combined_x,
                                            topk_idx_t* combined_topk_idx,
                                            int num_combined_tokens, int num_max_tokens_per_rank,
@@ -204,6 +227,10 @@ static void launch_combine_reduce_epilogue(void* combined_x,
     const auto token_layout = get_combine_token_layout(hidden);
     const auto num_warps = std::min<int>(num_smem_bytes / token_layout.get_num_bytes<false>(), 32);
     const auto num_threads = num_warps * 32;
+    // A captured launch retains its grid if an elastic buffer switches modes on replay.
+    const int epilogue_sms = direct_only
+        ? std::min(num_sms, select_combine_epilogue_sms(num_max_tokens_per_rank, num_sms))
+        : num_sms;
 
     // Generate, build and launch
     const CombineReduceEpilogueRuntime::Args args = {
@@ -222,7 +249,7 @@ static void launch_combine_reduce_epilogue(void* combined_x,
         .num_combined_tokens = num_combined_tokens,
         .topology = topology,
         .num_max_tokens_per_rank = num_max_tokens_per_rank,
-        .launch_args = jit::LaunchArgs(num_sms, num_threads, num_smem_bytes, 1, false, true)
+        .launch_args = jit::LaunchArgs(epilogue_sms, num_threads, num_smem_bytes, 1, false, true)
     };
     const auto code = CombineReduceEpilogueRuntime::generate(args);
     const auto runtime = jit::compiler->build("adaptive_combine_reduce_epilogue", code);
