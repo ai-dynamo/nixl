@@ -116,6 +116,8 @@ constexpr const char *NIXL_HANDSHAKE_TAG_CONN = "conn";
 
 #define NIXL_LIBFABRIC_CQ_BATCH_SIZE 16
 #define NIXL_LIBFABRIC_EQ_BATCH_SIZE 16
+// How often the rail manager's EQ poller reads every EQ
+#define NIXL_LIBFABRIC_EQ_POLL_INTERVAL_MS 50
 
 // Giga (decimal) constant
 constexpr inline uint64_t NIXL_LIBFABRIC_GIGA = 1000ull * 1000ull * 1000ull;

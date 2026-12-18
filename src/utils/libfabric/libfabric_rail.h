@@ -403,11 +403,16 @@ public:
     char ep_name[LF_EP_NAME_MAX_LEN]; ///< Endpoint name for connection setup
     struct fid_ep *endpoint; ///< Libfabric endpoint handle
 
+    /** Returns the EQ to bind this rail's endpoint to, or nullptr for none. The EQ is owned by
+     *  the caller and must outlive the rail. */
+    using GetEqFn = std::function<struct fid_eq *(const struct fi_info &)>;
+
     /** Initialize libfabric rail with all resources */
     nixlLibfabricRail(const std::string &device,
                       const std::string &provider,
                       uint16_t id,
-                      enum fi_hmem_iface runtime);
+                      enum fi_hmem_iface runtime,
+                      const GetEqFn &get_eq = {});
 
     /** Destroy rail and cleanup all libfabric resources */
     ~nixlLibfabricRail();
@@ -511,9 +516,9 @@ public:
              uint64_t remote_key,
              nixlLibfabricReq *req);
 
-    /** Process the completion queue in batches, and abort on any event queue event */
+    /** Process completion queue with batching support */
     nixl_status_t
-    progressCompletionAndEventQueues();
+    progressCompletionQueue();
 
     /** Enqueue a post request for the progress thread to execute */
     void
@@ -642,12 +647,8 @@ private:
     struct fid_domain *domain; // from rail_domains[rail_id]
     struct fid_cq *cq; // from rail_cqs[rail_id]
     struct fid_av *av; // from rail_avs[rail_id]
-    struct fid_eq *eq; // nullptr if the provider refused it
-    // EFA (fabric "efa" or "efa-direct", provider "efa") writes the EQ only for errors it can't
-    // report on the CQ, so any EQ entry is fatal. Other providers' entries are logged only.
-    bool abort_on_eq_event_;
 
-    // Serializes every libfabric call on this rail's endpoint, CQ, AV and EQ. The rail opens its
+    // Serializes every libfabric call on this rail's endpoint, CQ and AV. The rail opens its
     // domain with FI_THREAD_COMPLETION, under which the provider takes no locks for these
     // objects and the application must serialize them. With the progress thread enabled the
     // PT posts data transfers and reads the CQ while the caller's thread still posts control
@@ -704,10 +705,6 @@ private:
 
     void
     pollForCompletions();
-
-    /** Read and log the EQ; aborts on any entry if abort_on_eq_event_. Caller holds ep_mutex_. */
-    void
-    progressEventQueue();
 
     /** Record that fi_addr belongs to agent_idx. Called from insertAddress(). */
     void
