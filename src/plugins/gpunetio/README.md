@@ -63,8 +63,8 @@ boundaries. Expanded spans must fit their registered MRs. See the manual
 
 `strided_rows_per_wqe` sets how many rows a compact WRITE gathers into one WQE
 when the remote rows are contiguous (`remote_stride` 1): an integer in [1, 14]
-or `auto`. An omitted or empty value selects 14 when sparse completions are
-available and the device reports at least 14 send SGEs; otherwise it selects 2.
+or `auto`. An omitted or empty value selects 14 when kernels are built for SM90 or
+newer and the device reports at least 14 send SGEs; otherwise it selects 2.
 Plugin defaults and direct backend creation use this same selection. An explicit
 `2` keeps two rows. `auto` selects up to 14 rows, capped by the device's reported send SGE
 limit; each transfer also respects the maximum transfer size. Set this option
@@ -82,19 +82,12 @@ failures also propagate. This setup has passed compilation with DOCA 3.5.0098
 and 3.6.1007. Device validation used DOCA 3.6.1007. The NIC splits each WRITE
 into MTU-size packets.
 
-On SM90 and newer builds, the last data WQE in each slot requests a completion.
-An ordered SEND requests its own completion. When the GPU runs kernels built for an older
-architecture (A100, L40, or a build without SM90 code), every WQE asks for one and
-compact WRITEs gather at most 2 rows; larger `strided_rows_per_wqe` values are
-reduced to 2.
-
-`lag_tx_policy=spread` requires DOCA 3.6.1007 or newer, LAG and INIT2 affinity
-capabilities and at least two ports. It assigns peer base ports round-robin;
-data/notification QPs use that base and striped WRITE QPs rotate across ports.
-The public SDK setter and QP query run in INIT before traffic; failure or a
-readback mismatch rejects setup. The default policy preserves SDK routing.
-Native device GET QPs retain their current policy. Historical balanced-LAG
-measurements remain tied to their recorded implementation and SDK version.
+Ordinary READ and WRITE transfers request a completion for every WQE. On SM90 and
+newer builds, compact WRITE plans that gather more than 2 rows per WQE request one
+completion for the slot's last data WQE; an ordered SEND requests its own completion.
+When the GPU runs kernels built for an older architecture (A100, L40, or a build
+without SM90 code), every WQE asks for one and compact WRITEs gather at most 2 rows;
+larger `strided_rows_per_wqe` values are reduced to 2.
 
 `data_qp_count` optionally selects 1–4 WRITE QPs per peer (default 1). Both peers
 must use the same count. Counts above 1 retain a dedicated READ QP, stripe WRITE
