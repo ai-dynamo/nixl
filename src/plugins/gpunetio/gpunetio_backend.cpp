@@ -456,18 +456,6 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
         nixl::gpunetio::parseCompactRows((*custom_params)["strided_rows_per_wqe"]);
     stridedRowsPerWqe_ = rows_option.rows;
     stridedRowsDefault_ = rows_option.useDefault;
-    const std::string &lag_policy = (*custom_params)["lag_tx_policy"];
-    if (!lag_policy.empty() && lag_policy != "default" && lag_policy != "spread") {
-        throw std::invalid_argument("lag_tx_policy must be default or spread");
-    }
-    const bool spread_lag = lag_policy == "spread";
-#if DOCA_VERSION_MAJOR < 3 ||   \
-    (DOCA_VERSION_MAJOR == 3 && \
-     (DOCA_VERSION_MINOR < 6 || (DOCA_VERSION_MINOR == 6 && DOCA_VERSION_PATCH < 1007)))
-    if (spread_lag) {
-        throw std::invalid_argument("lag_tx_policy=spread requires DOCA 3.6.1007 or newer");
-    }
-#endif
     if (orderedNotifications_ && dataQpCount_ > 1) {
         throw std::invalid_argument("ordered_notifications requires data_qp_count=1");
     }
@@ -521,27 +509,6 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
         NIXL_ERROR << "Failed to create doca verbs pd: %s", doca_error_get_descr(result);
         throw std::invalid_argument("Failed to create doca verbs pd");
     }
-
-#if DOCA_VERSION_MAJOR > 3 ||   \
-    (DOCA_VERSION_MAJOR == 3 && \
-     (DOCA_VERSION_MINOR > 6 || (DOCA_VERSION_MINOR == 6 && DOCA_VERSION_PATCH >= 1007)))
-    if (spread_lag) {
-        doca_verbs_device_attr *attrs = nullptr;
-        result = doca_verbs_query_device(verbs_context, &attrs);
-        if (result == DOCA_SUCCESS) {
-            if (doca_verbs_device_attr_get_is_lag_tx_port_affinity_supported(attrs) &&
-                doca_verbs_device_attr_get_is_init2_lag_tx_port_affinity_supported(attrs)) {
-                lagPortCount_ = doca_verbs_device_attr_get_num_lag_ports(attrs);
-            }
-            doca_verbs_device_attr_free(attrs);
-        }
-        if (result != DOCA_SUCCESS || lagPortCount_ < 2) {
-            rollbackOobDevice(ddev, verbs_pd, verbs_context);
-            throw std::invalid_argument(
-                "lag_tx_policy=spread requires supported INIT2 affinity and multiple LAG ports");
-        }
-    }
-#endif
 
     // Query the device once during backend setup. QP creation remains the final
     // validation of the device's maximum send-WQE size.
@@ -760,11 +727,13 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
                          host_state_gpu_,
                          progressOwnerCount_);
     nixlDocaEngineCheckCudaError(cudaStreamSynchronize(wait_stream), "stream synchronize");
-    // The warmup reported whether the device code signals one CQE per slot. Built below SM90,
-    // DOCA's CQ poll needs a CQE for every WQE, so compact WRITEs then keep to one BB.
-    sparseCqes_ = host_state_cpu_->sparseCqes != 0;
-    NIXL_INFO << "GPUNETIO warmup sparseCqes=" << (sparseCqes_ ? 1 : 0) << std::endl;
-    if (!sparseCqes_) {
+    // The warmup reported whether the device code supports one CQE per slot. Built below SM90,
+    // DOCA's CQ poll needs a CQE for every WQE, so compact WRITEs gather one BB per WQE instead.
+    // Ordinary transfers always request one CQE per WQE.
+    sparseCqesCapability_ = host_state_cpu_->sparseCqes != 0;
+    NIXL_INFO << "GPUNETIO warmup sparseCqesCapability=" << (sparseCqesCapability_ ? 1 : 0)
+              << std::endl;
+    if (!sparseCqesCapability_) {
         NIXL_INFO
             << "GPUNETIO kernels are built for an architecture below SM90: every WQE asks for "
                "a CQE and compact WRITEs gather at most "
@@ -779,7 +748,7 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
     // Dense completion mode emits at most two data segments per WQE. Preserve
     // that existing clamp before validating the device and configuring its QPs.
     compactSendMaxSges_ =
-        nixl::gpunetio::resolveCompactSendSges(rows_option, sparseCqes_, max_sges);
+        nixl::gpunetio::resolveCompactSendSges(rows_option, sparseCqesCapability_, max_sges);
     if (compactSendMaxSges_ == 0) {
         NIXL_ERROR << "strided_rows_per_wqe exceeds device SGE capacity";
         // Finish construction so the owning agent can release allocated resources.
@@ -1316,9 +1285,6 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
     }
 
     auto rdma_qp = std::make_unique<nixlDocaRdmaQp>();
-    if (lagPortCount_ != 0) {
-        rdma_qp->lagTxPort = 1 + qpMap.size() % lagPortCount_;
-    }
     auto close_or_retain = [&]() {
         const bool data_closed = rdma_qp->closeDataQps();
         const bool notif_closed = rdma_qp->qp_notif == nullptr || rdma_qp->qp_notif->close();
@@ -1611,14 +1577,12 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
 
     for (size_t index = 0; index < rdma_qp->qp_write.size(); ++index) {
         if (!rdma_qp->writeProgrammed[index]) {
-            const uint8_t write_port =
-                lagPortCount_ == 0 ? 0 : 1 + (rdma_qp->lagTxPort - 1 + index) % lagPortCount_;
             result = connect_verbs_qp(this,
                                       rdma_qp->qp_write[index]->get_qp(),
                                       remote_write_qpns[index],
                                       remote_gid,
                                       remote_lid,
-                                      write_port);
+                                      rdma_qp->lagTxPort);
             if (result != DOCA_SUCCESS) {
                 NIXL_ERROR << "Failed to connect striped WRITE QP " << index;
                 return NIXL_ERR_BACKEND;
@@ -1869,14 +1833,12 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
 
     for (size_t index = 0; index < rdma_qp->qp_write.size(); ++index) {
         if (!rdma_qp->writeProgrammed[index]) {
-            const uint8_t write_port =
-                lagPortCount_ == 0 ? 0 : 1 + (rdma_qp->lagTxPort - 1 + index) % lagPortCount_;
             result = connect_verbs_qp(this,
                                       rdma_qp->qp_write[index]->get_qp(),
                                       remote_write_qpns[index],
                                       remote_gid,
                                       remote_lid,
-                                      write_port);
+                                      rdma_qp->lagTxPort);
             if (result != DOCA_SUCCESS) {
                 NIXL_ERROR << "Failed to connect striped WRITE QP " << index;
                 return NIXL_ERR_BACKEND;
@@ -2256,10 +2218,11 @@ nixlDocaEngine::prepXferImpl(const nixl_xfer_op_t &operation,
         remote_stride_bytes = size_t(plan.itemSize) * plan.remoteStride;
         if (plan.remoteStride == 1) {
             // Contiguous remote rows: one WRITE gathers several, by default as many as a WQE
-            // holds (one BB without one CQE per slot). The NIC cuts each WRITE into MTU-size
-            // packets, so larger WRITEs keep packets full and take fewer WQEs and ACKs.
-            const uint32_t most =
-                sparseCqes_ ? DOCA_STRIDED_MAX_ROWS_PER_WQE : DOCA_STRIDED_ONE_BB_ROWS_PER_WQE;
+            // holds. Plans gathering more than two rows per WQE use one CQE per slot; the NIC
+            // cuts each WRITE into MTU-size packets, so larger WRITEs keep packets full and take
+            // fewer WQEs and ACKs.
+            const uint32_t most = sparseCqesCapability_ ? DOCA_STRIDED_MAX_ROWS_PER_WQE :
+                                                          DOCA_STRIDED_ONE_BB_ROWS_PER_WQE;
             const uint32_t wanted = std::min(compact_rows != 0 ? compact_rows : most, most);
             strided_group = static_cast<uint32_t>(std::max<uint64_t>(
                 1,
@@ -2369,11 +2332,15 @@ nixlDocaEngine::prepXferImpl(const nixl_xfer_op_t &operation,
     uint32_t desc_offset = 0;
     if constexpr (Strided) {
         const auto &plan = *strided_plan;
+        const bool slot_sparse = strided_group > DOCA_STRIDED_ONE_BB_ROWS_PER_WQE;
+        NIXL_INFO << "GPUNETIO compact WRITE rowsPerWqe=" << strided_group
+                  << " sparseCqes=" << (slot_sparse ? 1 : 0) << std::endl;
         while (desc_offset + 1 < lcnt) {
             docaStridedWriteLaunch launch{};
             launch.rows = plan.rows;
             launch.itemSize = plan.itemSize;
             launch.rowsPerWqe = strided_group;
+            launch.sparseCqes = slot_sparse;
             launch.localStrideBytes = local_stride_bytes;
             launch.remoteStrideBytes = remote_stride_bytes;
             while (desc_offset + 1 < lcnt && launch.count < strided_runs_per_entry) {
@@ -2398,6 +2365,7 @@ nixlDocaEngine::prepXferImpl(const nixl_xfer_op_t &operation,
                 (launch.tailSize != 0);
             staged.has_notif_msg_idx = DOCA_NOTIF_NULL;
             staged.orderedNotif = orderedNotifications_;
+            staged.sparseCqes = slot_sparse;
             staged.qp_data = treq->qpData;
             staged.qp_notif = rdma_qp->qp_notif->get_qp_gpu_dev();
             staged.qp_progress = rdma_qp->progress_gpu;

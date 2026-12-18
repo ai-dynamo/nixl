@@ -60,7 +60,6 @@ get_backend_options() {
     params["cuda_streams"] = "";
     params["gid_index"] = "";
     params["data_qp_count"] = "";
-    params["lag_tx_policy"] = "default";
     params["progress_owners"] = "1";
     params["ordered_notifications"] = "0";
     params["strided_rows_per_wqe"] = "";

@@ -186,9 +186,9 @@ private:
     uint32_t stridedRowsPerWqe_ = DOCA_STRIDED_ONE_BB_ROWS_PER_WQE;
     uint32_t compactSendMaxSges_ = DOCA_STRIDED_ONE_BB_ROWS_PER_WQE;
     bool stridedRowsDefault_ = true;
-    // Device code signals one CQE per slot; else every WQE, and compact WRITEs keep to one BB.
-    bool sparseCqes_ = false;
-    uint8_t lagPortCount_ = 0;
+    // Device code can signal one CQE per slot, which compact WRITEs use above two rows per WQE.
+    // Ordinary transfers always signal every WQE.
+    bool sparseCqesCapability_ = false;
     bool writeStripeBytes_ = false;
     size_t writeStripeMinBytes_ = 4 * 1024 * 1024;
 

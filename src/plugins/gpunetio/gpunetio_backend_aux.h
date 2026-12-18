@@ -209,8 +209,8 @@ constexpr uint32_t DOCA_STRIDED_WRITE_RUNS = 16;
 // A compact WRITE with contiguous remote rows gathers up to this many rows into one WQE: 14 data
 // segments plus the control and remote-address segments fill four 64-byte WQE basic blocks.
 constexpr uint32_t DOCA_STRIDED_MAX_ROWS_PER_WQE = 14;
-// Without one CQE per slot (GPUNETIO kernels built below SM90) a WQE must fit one 64-byte BB: two
-// rows.
+// Without one CQE per slot (GPUNETIO kernels built below SM90) a compact WQE must fit one 64-byte
+// BB so its CQE ordinal matches its BB index: two rows.
 constexpr uint32_t DOCA_STRIDED_ONE_BB_ROWS_PER_WQE = 2;
 
 namespace nixl::gpunetio {
@@ -318,15 +318,17 @@ struct docaSlotDesc {
     uint32_t conn_idx;
     uint32_t has_notif_msg_idx;
     uint32_t msg_sz;
-    // Only the last data WQE and the ordered notification SEND produce a CQE. dataCqe and notifCqe
-    // number those CQEs in the order the SQ produces them; dataEnd and notifEnd are the SQ indexes
-    // just past each WQE, up to which the SQ is free once its CQE arrives.
+    // Ordinary slots signal every WQE; compact slots with sparseCqes signal only the last data WQE
+    // and the ordered notification SEND. dataCqe and notifCqe number those CQEs in the order the SQ
+    // produces them; dataEnd and notifEnd are the SQ indexes just past each WQE, up to which the SQ
+    // is free once its CQE arrives.
     uint64_t dataCqe;
     uint64_t dataEnd;
-    // SQ indexes of the slot's first and last data WQEs, in 64-byte basic blocks. A failed WQE
-    // makes the NIC emit an error or flush CQE for every later WQE, including ones without
+    // SQ indexes of the slot's first and last data WQEs, in 64-byte basic blocks. A failed sparse
+    // slot makes the NIC emit an error or flush CQE for every later WQE, including ones without
     // CQ_UPDATE; the progress kernel drains that range through dataLast (and the ordered SEND at
-    // dataEnd) before another slot is polled.
+    // dataEnd) before another slot is polled. Ordinary dense slots keep one CQE per WQE and do not
+    // drain.
     uint64_t dataStart;
     uint64_t dataLast;
     uint64_t notifCqe;
@@ -342,6 +344,8 @@ struct docaSlotDesc {
     uint32_t wait_completion_mask;
     uint32_t posting_ctas_done;
     uint8_t has_two_sge;
+    // Set only for compact WRITE slots gathering more than DOCA_STRIDED_ONE_BB_ROWS_PER_WQE rows.
+    uint8_t sparseCqes;
     // Keep optional fields last so one-SGE requests need not publish them.
     uintptr_t lbuf2[DOCA_XFER_REQ_SIZE];
     size_t size2[DOCA_XFER_REQ_SIZE];
@@ -369,6 +373,8 @@ struct docaStridedWriteLaunch {
     uint32_t itemSize;
     // Rows gathered into one WQE; above 1 only when the remote rows are contiguous.
     uint32_t rowsPerWqe;
+    // One CQE per slot is used when rowsPerWqe exceeds DOCA_STRIDED_ONE_BB_ROWS_PER_WQE.
+    uint8_t sparseCqes;
     size_t localStrideBytes;
     size_t remoteStrideBytes;
     uintptr_t tailLocal;
@@ -397,7 +403,7 @@ struct docaQpProgress {
 struct docaHostState {
     uint32_t failed;
     uint32_t slot[DOCA_XFER_REQ_MAX];
-    // Set by kernel_progress's warmup: 1 if the device code signals one CQE per slot (SM90+).
+    // Set by kernel_progress's warmup: 1 if the device code supports one CQE per slot (SM90+).
     uint32_t sparseCqes;
 };
 
