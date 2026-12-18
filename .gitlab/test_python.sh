@@ -25,9 +25,12 @@ ulimit -c unlimited
 INSTALL_DIR=$1
 
 if [ -n "$VIRTUAL_ENV" ] && grep -q '^uv =' "$VIRTUAL_ENV/pyvenv.cfg" 2>/dev/null; then
-    pip3="uv pip"
+    pip3=(uv pip)
+    bootstrap_flags=(--upgrade)
 else
-    pip3="python3 -m pip"
+    pip3=(python3 -m pip)
+    # Distro packages may have no RECORD for pip to uninstall.
+    bootstrap_flags=(--upgrade --ignore-installed)
 fi
 
 if [ -n "$INSTALL_DIR" ]
@@ -46,22 +49,25 @@ then
 
     # The install below uses --no-build-isolation, so pip does not provision
     # [build-system].requires itself.
-    # --ignore-installed: the distro-packaged copies have no pip RECORD and cannot be uninstalled.
-    $pip3 install --break-system-packages --upgrade --ignore-installed meson meson-python pybind11 patchelf pyYAML click tabulate auditwheel tomlkit 'setuptools>=80.9.0'
+    "${pip3[@]}" install --break-system-packages "${bootstrap_flags[@]}" meson meson-python pybind11 patchelf pyYAML click tabulate auditwheel tomlkit 'setuptools>=80.9.0'
     cuda_major=$(nvcc --version | grep -oP 'release \K[0-9]+')
     if [ "$cuda_major" != "13" ]; then
         echo "Error: NIXL requires CUDA 13, found CUDA $cuda_major"; exit 1
     fi
     ./contrib/tomlutil.py --wheel-name nixl-cu13 pyproject.toml
     # Control ninja parallelism during pip build to prevent OOM (NPROC from common.sh)
-    $pip3 install --break-system-packages --no-build-isolation --config-settings=compile-args="-j${NPROC}" .
-    $pip3 install --break-system-packages dist/nixl-*none-any.whl
+    if [[ ${2:-} == --cute ]]; then
+        .gitlab/test_cute.sh "$INSTALL_DIR" "${pip3[@]}"
+    else
+        "${pip3[@]}" install --break-system-packages --no-build-isolation --config-settings=compile-args="-j${NPROC}" .
+        "${pip3[@]}" install --break-system-packages dist/nixl-*none-any.whl
+    fi
 fi
 
 # Install test dependencies
-$pip3 install --break-system-packages pytest
-$pip3 install --break-system-packages pytest-timeout
-$pip3 install --break-system-packages zmq
+"${pip3[@]}" install --break-system-packages pytest
+"${pip3[@]}" install --break-system-packages pytest-timeout
+"${pip3[@]}" install --break-system-packages zmq
 
 start_etcd_server "/nixl/python_ci"
 
