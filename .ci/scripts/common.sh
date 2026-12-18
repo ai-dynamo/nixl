@@ -36,10 +36,14 @@ fi
 tcp_port_slots=$(((max_port_number - min_port_number) / tcp_port_range))
 nixl_concurrent_id=$(( ${CI_CONCURRENT_ID:-${EXECUTOR_NUMBER:-$RANDOM}} % tcp_port_slots ))
 
+# Scripts started by a script that holds a slot share its ports
+if [ -n "${NIXL_CI_PORT_FD:-}" ] && [ -e "/proc/self/fd/$NIXL_CI_PORT_FD" ]; then
+    port_fd=$NIXL_CI_PORT_FD
+    nixl_concurrent_id=$NIXL_CI_PORT_SLOT
 # If the job sets NIXL_CI_RESERVE_TCP_PORTS=1, reserve a slot from runs sharing
 # the node by listening on its first port. The helper then prints the slot and
 # its ports for get_next_tcp_port. It dies with this shell, leaving nothing behind.
-if [ "${NIXL_CI_RESERVE_TCP_PORTS:-}" = 1 ]; then
+elif [ "${NIXL_CI_RESERVE_TCP_PORTS:-}" = 1 ]; then
     exec {port_fd}< <(exec setpriv --pdeathsig KILL python3 -c '
 import socket, sys
 first, slots, base, size = map(int, sys.argv[1:])
@@ -62,6 +66,7 @@ for i in range(slots):
         echo "ERROR: could not claim a TCP port slot" >&2
         exit 1
     fi
+    export NIXL_CI_PORT_FD=$port_fd NIXL_CI_PORT_SLOT=$nixl_concurrent_id
 fi
 
 echo nixl_concurrent_id="$nixl_concurrent_id"
