@@ -249,6 +249,11 @@ nixlUcxEngine::~nixlUcxEngine() {
     tlsSharedWorkerMap().erase(this);
 }
 
+void
+nixlUcxEngine::prepareShutdown() noexcept {
+    shuttingDown_ = true;
+}
+
 /****************************************
  * Connection management
 *****************************************/
@@ -331,7 +336,10 @@ nixlUcxEngine::registerMem(const nixlBlobDesc &mem,
 nixl_status_t
 nixlUcxEngine::deregisterMem(nixlBackendMD *meta) {
     auto *priv = static_cast<nixlUcxPrivateMetadata *>(meta);
-    uc->memDereg(priv->registration_);
+    // Worker cleanup can still use the mapping. The context outlives all workers.
+    if (!shuttingDown_) {
+        uc->memDereg(priv->registration_);
+    }
     delete priv;
     return NIXL_SUCCESS;
 }

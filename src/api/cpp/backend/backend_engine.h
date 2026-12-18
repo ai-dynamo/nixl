@@ -338,5 +338,14 @@ class nixlBackendEngine {
                  const nixl_opt_b_args_t *opt_args = nullptr) const {
             return {notImplemented(nixl_backend_capability_t::PREP_RAW_DESCS, __func__)};
         }
+
+        /**
+         * @brief Prepare for metadata cleanup during agent destruction.
+         *
+         * Called once after metadata activity stops. The backend must still accept
+         * deregisterMem(), unloadMD() and disconnect() until it is destroyed.
+         */
+        virtual void
+        prepareShutdown() noexcept {}
 };
 #endif

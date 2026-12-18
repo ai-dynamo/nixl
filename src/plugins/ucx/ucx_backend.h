@@ -128,6 +128,9 @@ public:
 
     ~nixlUcxEngine();
 
+    void
+    prepareShutdown() noexcept override;
+
     nixl_mem_list_t
     getSupportedMems() const override;
 
@@ -353,6 +356,7 @@ private:
     const bool sglEnabled_;
     const bool deviceApiEnabled_;
     nixlBackendTraceSink *const traceSink_;
+    bool shuttingDown_ = false;
 
     // Map of agent name to saved nixlUcxConnection info
     std::unordered_map<std::string, ucx_connection_ptr_t> remoteConnMap;
