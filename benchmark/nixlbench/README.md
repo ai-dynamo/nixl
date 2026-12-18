@@ -736,7 +736,7 @@ Both plugins use a `thread_count` init parameter; nixlbench forwards your CLI
 --daos_pool NAME                       # DAOS pool label or UUID (required)
 --daos_container NAME                  # DAOS POSIX container label or UUID (required)
 --daos_system NAME                     # Optional DAOS system name
---daos_mount_path PATH                 # dfuse mount used for setup, validation, and cleanup
+--daos_mount_path PATH                 # dfuse mount used to remove benchmark objects
 --daos_object_class NAME               # DAOS object class for newly created files
 --daos_object_class_hint HINT           # DAOS DFS object-class hint
 --daos_chunk_size BYTES                # DFS chunk size for newly created files (default: 0)
@@ -1184,10 +1184,10 @@ workers to CPUs 4 through 7:
   --daos_progress_cpu_affinity 4,5,6,7
 ```
 
-For a READ benchmark, use the same command with `--op_type READ`. NIXLBench creates the source
-objects through the supplied dfuse mount before starting the timed reads. A WRITE run without
-`--check_consistency` may omit `--daos_mount_path`, but NIXLBench then cannot remove the generated
-objects and prints their names so they can be cleaned up separately.
+For a READ benchmark, use the same command with `--op_type READ`. NIXLBench writes the source
+objects through the DAOS plugin before starting the timed reads. `--daos_mount_path` is only used
+to remove the generated objects afterwards; without it, NIXLBench prints their names so they can be
+cleaned up separately.
 
 ### S3 Object Storage Backend
 

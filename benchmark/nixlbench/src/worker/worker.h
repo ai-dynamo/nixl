@@ -21,6 +21,7 @@
 #include "runtime/runtime.h"
 #include "utils/utils.h"
 #include <atomic>
+#include <iostream>
 #include <string>
 #include <vector>
 #include <variant>
@@ -70,7 +71,19 @@ class xferBenchWorker {
                          std::vector<std::vector<xferBenchIOV>> &local_iov_lists,
                          std::vector<std::vector<xferBenchIOV>> &remote_iov_lists) {
             return xferBenchUtils::validateTransfer(
-                is_initiator, local_iov_lists, remote_iov_lists);
+                *this, is_initiator, local_iov_lists, remote_iov_lists);
+        }
+
+        // Read a remote buffer back into dst for the consistency check. Workers
+        // that can't read remote memory through their own transport leave this
+        // unimplemented.
+        virtual bool
+        readRemoteForVerify(const xferBenchIOV &iov, void *dst, size_t len) {
+            (void)iov;
+            (void)dst;
+            (void)len;
+            std::cerr << "readRemoteForVerify: not implemented for this worker" << std::endl;
+            return false;
         }
 };
 
