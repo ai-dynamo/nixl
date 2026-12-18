@@ -1,14 +1,32 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-use crate::{
-    buffer::{BufferRef, BufferRole, DataBuffer},
-    process::ProcessOwned,
+use crate::buffer::{BufferRef, BufferRole, DataBuffer};
+use pyo3::{
+    PyTraverseError, PyVisit,
+    exceptions::{PyRuntimeError, PyTypeError},
+    ffi,
+    prelude::*,
+    types::PyBytes,
 };
-use pyo3::{PyTraverseError, PyVisit, exceptions::PyTypeError, ffi, prelude::*, types::PyBytes};
+use std::mem::ManuallyDrop;
 
 pub(crate) struct BufferItem {
-    key: ProcessOwned<Py<PyBytes>>,
-    buffer: ProcessOwned<Py<PyAny>>,
+    pid: u32,
+    key: ManuallyDrop<Py<PyBytes>>,
+    buffer: ManuallyDrop<Py<PyAny>>,
+}
+
+impl Drop for BufferItem {
+    fn drop(&mut self) {
+        // A last decref of either input can run a Python finalizer after fork.
+        if self.pid == std::process::id() {
+            // SAFETY: both references are initialized in new and dropped only here.
+            unsafe {
+                ManuallyDrop::drop(&mut self.key);
+                ManuallyDrop::drop(&mut self.buffer);
+            }
+        }
+    }
 }
 
 impl BufferItem {
@@ -26,8 +44,9 @@ impl BufferItem {
             ));
         }
         Ok(Self {
-            key: ProcessOwned::new(key.clone().unbind()),
-            buffer: ProcessOwned::new(buffer.clone().unbind()),
+            pid: std::process::id(),
+            key: ManuallyDrop::new(key.clone().unbind()),
+            buffer: ManuallyDrop::new(buffer.clone().unbind()),
         })
     }
 
@@ -36,19 +55,20 @@ impl BufferItem {
         py: Python<'_>,
         role: BufferRole,
     ) -> PyResult<(Vec<u8>, DataBuffer)> {
-        let key = self.key.get()?.bind(py).as_bytes().to_vec();
-        let buffer = DataBuffer::new(self.buffer.get()?.bind(py), role)?;
+        if self.pid != std::process::id() {
+            return Err(PyRuntimeError::new_err(
+                nixl_store_nsconnector::LocalFailure::PostFork.to_string(),
+            ));
+        }
+        let key = self.key.bind(py).as_bytes().to_vec();
+        let buffer = DataBuffer::new(self.buffer.bind(py), role)?;
         Ok((key, buffer))
     }
 
     fn traverse(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        if self.key.pid == std::process::id() {
-            if let Ok(value) = self.key.get() {
-                visit.call(value)?;
-            }
-            if let Ok(value) = self.buffer.get() {
-                visit.call(value)?;
-            }
+        if self.pid == std::process::id() {
+            visit.call(&*self.key)?;
+            visit.call(&*self.buffer)?;
         }
         Ok(())
     }

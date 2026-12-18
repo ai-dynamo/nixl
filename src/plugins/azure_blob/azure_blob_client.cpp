@@ -210,6 +210,16 @@ azureBlobClient::checkBlobExistsAsync(std::string_view blob_name, check_blob_cal
         }
         catch (const Azure::Core::RequestFailedException &e) {
             if (e.StatusCode == Azure::Core::Http::HttpStatusCode::NotFound) {
+                // GetProperties is a HEAD request, so a missing blob and a
+                // missing container both come back as 404. The service tells
+                // them apart only via x-ms-error-code, which StorageException
+                // exposes as ErrorCode. A missing container is a configuration
+                // error, not a cache miss (mirrors NO_SUCH_BUCKET in the S3 client).
+                if (e.ErrorCode == "ContainerNotFound") {
+                    NIXL_ERROR << "checkBlobExistsAsync container error: " << e.what();
+                    callback(std::nullopt);
+                    return;
+                }
                 callback(false);
                 return;
             }

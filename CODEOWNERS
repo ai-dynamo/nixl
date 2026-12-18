@@ -38,6 +38,11 @@ CODEOWNERS @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/nixl-maintainers
 # UCX Plugin
 /src/plugins/ucx @brminich @iyastreb @rakhmets @yosefe @gleon99 @ai-dynamo/nixl-maintainers
 
+# NVCOMP Plugin
+/src/plugins/nvcomp/ @etoledano @arel64 @alex-mikheev @shai-malin @ai-dynamo/nixl-maintainers
+/test/gtest/unit/nvcomp/ @etoledano @arel64 @alex-mikheev @shai-malin @ai-dynamo/nixl-maintainers
+/fern/docs/pages/user-guide/backends/nvcomp.md @etoledano @arel64 @alex-mikheev @shai-malin @lluki @ai-dynamo/nixl-maintainers
+
 # Mooncake Plugin
 /src/plugins/mooncake @tvegas1 @ai-dynamo/nixl-maintainers
 /test/unit/plugins/mooncake @tvegas1 @ai-dynamo/nixl-maintainers
@@ -73,3 +78,9 @@ CODEOWNERS @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/nixl-maintainers
 # GPUDirect-TCPXO Plugins
 /src/plugins/gpudirect_tcpxo @kugurst @mathurvedant @weichic-tw
 /test/unit/plugins/gpudirect_tcpxo @kugurst @mathurvedant @weichic-tw
+
+# NIXL Operations
+/runtime/ops/ @etoledano @arel64 @alex-mikheev @shai-malin @ai-dynamo/nixl-maintainers
+
+# NIXL SSD Pooling
+/runtime/ssd_pooling/ @lluki @vvenkates27 @ofer @ai-dynamo/nixl-maintainers
