@@ -39,3 +39,4 @@ nixl_runtime_init_copy = []
 if get_option('build_nixl_ep_runtime')
   subdir('runtime')
 endif
+subdir('ssd_pooling')

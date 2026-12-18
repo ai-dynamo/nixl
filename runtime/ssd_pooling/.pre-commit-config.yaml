@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+repos:
+  - repo: https://github.com/psf/black
+    rev: 24.10.0
+    hooks:
+      - id: black
+  - repo: https://github.com/pre-commit/mirrors-mypy
+    rev: v1.18.2
+    hooks:
+      - id: mypy
+        args: [--strict]
+        additional_dependencies: [typing_extensions>=4.6]
+        pass_filenames: false
+  - repo: local
+    hooks:
+      # Needs the pinned toolchain of rust-toolchain.toml (rustup installs it on first use).
+      - id: cargo-fmt
+        name: cargo fmt --check
+        entry: cargo fmt --all --check
+        language: system
+        types: [rust]
+        pass_filenames: false
+      - id: cargo-clippy
+        name: cargo clippy -D warnings
+        entry: cargo clippy --workspace --all-targets -- -D warnings
+        language: system
+        types: [rust]
+        pass_filenames: false
+        stages: [pre-push]
+      # SPDX headers and shellcheck over every tracked file of runtime/ssd_pooling
+      # (tools/check_format.sh).
+      - id: check-format
+        name: tools/check_format.sh
+        entry: runtime/ssd_pooling/tools/check_format.sh
+        language: python
+        additional_dependencies: [shellcheck-py==0.10.0.1]
+        pass_filenames: false
+        always_run: true

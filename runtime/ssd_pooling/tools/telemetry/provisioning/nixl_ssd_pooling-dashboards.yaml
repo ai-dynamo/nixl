@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: 1
+
+providers:
+  - name: NIXL SSD Pooling
+    type: file
+    updateIntervalSeconds: 30
+    options:
+      # The directory compose.yaml mounts tools/telemetry/dashboards on.
+      path: /otel-lgtm/grafana/conf/provisioning/dashboards/nixl_ssd_pooling
+      foldersFromFilesStructure: false

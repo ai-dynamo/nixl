@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# NIXL SSD Pooling telemetry UI: Grafana, Tempo (traces), Prometheus (metrics) and an OpenTelemetry
+# Collector in one container (grafana/otel-lgtm). Run it on one host:
+#
+#   docker compose -f tools/telemetry/compose.yaml up -d
+#   ssh -L 3000:localhost:3000 <collector-host>        # then open http://localhost:3000/d/nixl_ssd_pooling
+#
+# Point the Agents at it with OTEL_EXPORTER_OTLP_ENDPOINT=http://<this host>:4318 (docs/telemetry.md).
+# Grafana's login is admin/admin; it is only published on localhost, the OTLP ports on all
+# interfaces so that Agents on other hosts can export. The dashboard is provisioned from
+# tools/telemetry/dashboards; edits made in the UI are not written back.
+services:
+  lgtm:
+    # Pinned: the dashboard's queries use the Prometheus names of this version's pipeline.
+    image: grafana/otel-lgtm:0.38.1
+    container_name: nixl_ssd_pooling-lgtm
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000" # Grafana
+      - "4317:4317" # OTLP/gRPC
+      - "4318:4318" # OTLP/HTTP
+    environment:
+      # The dashboard is the landing page.
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /otel-lgtm/grafana/conf/provisioning/dashboards/nixl_ssd_pooling/nixl.ssd_pooling.json
+    volumes:
+      # Metrics, traces and Grafana's database survive `docker compose down`.
+      - lgtm-data:/data
+      - ./provisioning/nixl_ssd_pooling-dashboards.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/nixl.ssd_pooling.yaml:ro
+      - ./dashboards:/otel-lgtm/grafana/conf/provisioning/dashboards/nixl_ssd_pooling:ro
+volumes:
+  lgtm-data:

@@ -1,0 +1,51 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "ssd_pooling"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "NIXL SSD Pooling: Rust runtime that pools local and remote SSD storage behind a NIXL Agent"
+
+[lints]
+workspace = true
+
+[dependencies]
+# NIXL Rust bindings, taken from this checkout. The wheel build (contrib/build-wheel.sh --build-ssd-pooling)
+# builds the extension against an install of the NIXL built in the same build tree
+# (NIXL_PREFIX).
+nixl-sys = { path = "../../../../src/bindings/rust" }
+# AsyncFd::register (nixl_rt/timerfd.rs) needs tokio >= 1.54.
+tokio = { version = "1.54", features = ["rt", "sync", "time", "macros", "net", "io-util"] }
+thiserror = "2"
+tracing = "0.1"
+libc = "0.2"
+rustc-hash = "2"
+crc32c = "0.6"
+zstd = { version = "0.13", default-features = false }
+getrandom = "0.4"
+serde_json = "1"
+futures-core = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "async-await"] }
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
+http-body-util = "0.1"
+base64 = "0.23"
+opentelemetry = { version = "0.33", optional = true }
+opentelemetry_sdk = { version = "0.33", optional = true, features = ["trace", "metrics"] }
+opentelemetry-otlp = { version = "0.33", optional = true, default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace", "metrics"] }
+
+[dev-dependencies]
+futures = "0.3"
+
+[features]
+# OpenTelemetry traces and metrics over OTLP/HTTP. Without it every
+# instrumentation site is a no-op.
+otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
+# `otel` plus the in-memory exporters of `telemetry::testing`; for the tests only (never in the
+# wheel or a release build).
+otel-testing = ["otel", "opentelemetry_sdk/testing"]
