@@ -133,8 +133,8 @@ parameters:
 - `TRANSFORM` changes the data representation. Select the backend explicitly with `backends`.
 - `NOTIF_CALLBACK`: delivering received notifications to notification monitors.
 - `COMPLETION`: [waiting for transfers](#waiting-for-transfers) with a completion monitor.
-- `PREP_RAW_DESCS` lets the backend prepare requests directly from the indices passed to
-  `make_prepped_xfer()`, without building intermediate descriptor lists.
+- `PREP_RAW_DESCS`: zero-copy `make_prepped_xfer()`. The backend builds the request directly
+  from the selected indices, and no intermediate descriptor lists are created.
 
 ```python
 agent.create_backend("POSIX")

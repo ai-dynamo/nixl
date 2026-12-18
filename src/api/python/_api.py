@@ -627,7 +627,8 @@ class nixl_agent:
             "TRANSFORM" for data transformations that require explicit backend selection,
             "NOTIF_CALLBACK" for delivering notifications to monitors,
             "COMPLETION" for reporting transfer completions, and
-            "PREP_RAW_DESCS" for preparing requests directly from indexed descriptors.
+            "PREP_RAW_DESCS" for zero-copy request preparation, without intermediate
+            descriptor lists.
         """
         if backend not in self.backends:
             logger.warning(

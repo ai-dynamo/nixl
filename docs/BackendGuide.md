@@ -93,11 +93,12 @@ getPublicData and loadRemoteMD are required if the backend has the `REMOTE` capa
 ### Transfer Operations:
 
 * prepXfer(): Given a descriptor list on each side, read or write operation, and remote agent name (can be loopback to itself if supported), any preparation for a transfer can be performed here, generating a pointer nixlBackendReqH that is a base class to be inherited by the backend for storing state of transfer request.
-  With `PREP_RAW_DESCS`, `makeXferReq()` calls the `prepXfer()` overload that takes `nixlXferDescs`.
-  Use `nixlXferDescs::forEach()` to fill the request handle directly and return its `nixlXferPrepResult`.
-  UCX uses this overload to build the scatter-gather list (SGL) when SGL offload is enabled.
-  For these requests, `postXfer()` and `estimateXferCost()` receive empty descriptor lists and use the handle.
-  `createXferReq()` still calls the list-based overload.
+  With `PREP_RAW_DESCS`, `makeXferReq()` is zero-copy: the agent does not build the intermediate
+  descriptor lists. Instead, the backend receives a `nixlXferDescs` view of the prepared lists and
+  the selected indices. `nixlXferDescs::forEach()` gives it each merged descriptor pair once, and
+  the backend writes it straight into its own request representation, such as a scatter-gather list.
+  These requests have no descriptor lists, so `postXfer()` and `estimateXferCost()` receive empty
+  lists and use the handle. `createXferReq()` still builds the lists.
 * estimateXferCost: Given the same info as prepXfer, as well as the transfer request output from prepXfer, the backend can estimate the time of transfer, with noise margin and method of estimation. This is optional.
 * postXfer(): Posts a transfer request, meaning the backend should start the transfer. This call is asynchronous, meaning it should not wait to finish the transfer. If the transfer is really small, it’s fine to return DONE right after this call.
   If the agent supplies a callback in `nixl_opt_b_args_t`, backends that advertise `COMPLETION`
@@ -106,7 +107,7 @@ getPublicData and loadRemoteMD are required if the backend has the `REMOTE` capa
 * releaseReqH(): Releases a transfer request handle, which should be an extension of the nixlBackendReqH. Core refuses release while `checkXfer()` reports `NIXL_IN_PROG`; release does not cancel transfers. A non-success return keeps the handle owned by the caller. Error-state cleanup remains the backend's responsibility; an error status alone does not prove that its operations have stopped.
 * cancelXfer(): Optional. A backend that can cancel reports the `XFER_CANCEL` capability and overrides cancelXfer(). cancelXfer() only initiates the cancellation. It does not block, poll or free the handle. It returns nothing. The backend logs its own errors. The handle stays in use until checkXfer() returns a terminal status. Cancellation does not change the meaning of the checkXfer() return codes. It only makes NIXL_ERR_CANCELED more likely: the transfer can still finish with NIXL_SUCCESS or another error. The default logs at debug level and does nothing. The agent calls cancelXfer() only if the backend reports `XFER_CANCEL`, and may call it repeatedly for the same handle.
 
-A backend can transfer descriptors within a request in parallel, for example across multiple GPUs. Optionally the user might ask for a notification, which should be sent after all the descriptors within a transfer request are sent. If a backend does not have the `NOTIF` capability, no such notification will be asked.
+Within each transfer request, a descriptor list is passed, if there is room for parallelization across different contiguous memory locations, such as across different GPUs (one transfer can expand multiple GPUs). Optionally the user might ask for a notification, which should be sent after all the descriptors within a transfer request are sent. If a backend does not have the `NOTIF` capability, no such notification will be asked.
 
 Note that any transfer request will be prepped only once, but can be posted multiple times, as long as it gets to DONE state before getting reposted. There is no ordering guarantee across transfer requests, and no locking mechanism for any specific memory region; the user is in charge of not corrupting the memory by having two simultaneous transfers to the same location.
 
