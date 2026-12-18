@@ -2608,7 +2608,8 @@ namespace agent {
         auto &engine = local_agent_helper_->getGMockEngine();
         nixlBackendMD local_md(true), remote_md(false);
         ON_CALL(engine, capabilities())
-            .WillByDefault(testing::Return(nixl_backend_capability_t::PREP_RAW_DESCS));
+            .WillByDefault(testing::Return(nixl_backend_capability_t::NOTIF |
+                                           nixl_backend_capability_t::PREP_RAW_DESCS));
         EXPECT_CALL(engine, registerMem)
             .WillOnce(testing::DoAll(testing::SetArgReferee<2>(&local_md),
                                      testing::Return(NIXL_SUCCESS)));
@@ -2689,7 +2690,8 @@ namespace agent {
     TEST_F(singleAgentSessionFixture, MissingRemoteRegistrationReleasesPartialRawRequest) {
         auto &engine = agent_helper_->getGMockEngine();
         ON_CALL(engine, capabilities())
-            .WillByDefault(testing::Return(nixl_backend_capability_t::PREP_RAW_DESCS));
+            .WillByDefault(testing::Return(nixl_backend_capability_t::NOTIF |
+                                           nixl_backend_capability_t::PREP_RAW_DESCS));
         selfXferSetup setup;
         agent_helper_->setupSelfXfer(setup);
         const auto mem = setup.localBlob.getDesc();
