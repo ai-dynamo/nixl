@@ -1,7 +1,7 @@
 # NIXL Store benchmark
 
-Measures the latency of single operations and the bandwidth of runs of them, through
-`NSConnector`. It needs two nodes:
+Measures call latency, item throughput, and bandwidth through the scalar and
+batch `NSConnector` APIs. It needs two nodes:
 
 - the **target** runs the Manager and an NSClient that stores the data;
 - the **initiator** runs an NSClient without storage and the benchmark, so all
@@ -21,20 +21,24 @@ key, and clears the keys. Only the tested operation is timed.
 | `size-query` | put | size query | clear |
 
 The first `--warmup` iterations of each test are not counted. With `--threads N`,
-N threads share one connector and run the operations of an iteration at the
-same time. Each operation is a blocking call that returns when the operation is
-complete.
+up to N threads share one connector, with one active call per worker. By
+default each call handles one key. With `--batch-size N`, workers share batches
+of up to N keys. Only the last batch can be shorter. The flag selects the
+`*_many` API even with `--batch-size 1` and applies to the selected test and its
+warmup. Untimed setup and cleanup always use the scalar API. The connector
+accepts up to 4,096 items in one call with its default options.
 
 Each test prints one line:
 
 ```
-test=Put threads=1 keys=64 value_size=4096 iterations=1000 latency_us_mean=... latency_us_p50=... latency_us_p99=... latency_us_max=... ops_per_s=... bandwidth_mib_per_s=...
+test=Put threads=1 keys=64 value_size=4096 iterations=1000 batch_size=scalar calls=64000 latency_us_mean=... latency_us_p50=... latency_us_p99=... latency_us_max=... calls_per_s=... ops_per_s=... bandwidth_mib_per_s=...
 ```
 
-- Latency is the time of one call, over every operation of the measured
-  iterations.
-- `ops_per_s` and bandwidth use the time of whole iterations, so they include the
-  start and end of each one. Use many more keys than `--threads`.
+- Each latency sample covers one public call, including the completion of every
+  item in a batch. Percentiles use the nearest-rank method.
+- `calls_per_s`, `ops_per_s` (completed items per second), and bandwidth use the
+  wall time of the tested phase across all workers. Use more calls than workers
+  for sustained throughput measurements.
 - Bandwidth is shown for put, upsert and get only, and counts the value bytes.
 
 ## Running
@@ -57,6 +61,13 @@ Run the initiator with the same options:
 bench/initiator.sh --target <target-ip> --value-size 65536 --keys 256 --threads 8 --test put
 ```
 
+To measure one 1,024-item `get_many` call per iteration:
+
+```sh
+bench/target.sh --keys 1024
+bench/initiator.sh --target <target-ip> --keys 1024 --batch-size 1024 --test get
+```
+
 Options (both scripts accept all of them and ignore those that do not apply):
 
 | Option | Default | Meaning |
@@ -64,8 +75,9 @@ Options (both scripts accept all of them and ignore those that do not apply):
 | `--target IP` | - | Address of the target; required for the initiator. An IP, not a host name. |
 | `--port N` | 50051 | Manager port. |
 | `--value-size N` | 4096 | Bytes of every value. |
-| `--keys N` | 64 | Keys, and so operations, in one iteration. |
-| `--threads N` | 1 | Concurrent operations, at most 64: the connector's active-call limit. |
+| `--keys N` | 64 | Keys in one iteration. |
+| `--threads N` | 1 | Concurrent calls, up to the connector's limit of 64. |
+| `--batch-size N` | scalar | Maximum keys in each timed call. |
 | `--warmup N` | 100 | Iterations that are not counted. |
 | `--iterations N` | 1000 | Measured iterations. |
 | `--test NAME` | all | `put`, `upsert`, `get`, `clear` or `size-query`. |
@@ -80,11 +92,17 @@ long the scripts wait for a process to become ready (default 120).
 
 - A run starts by clearing its keys, in case an earlier run stopped before it
   could.
+- Restart the target between initiator runs. The Manager currently stops
+  when a registered NSClient disconnects at the end of a run.
 - Slots hold a power of two of at least 64 bytes, so a value size that is not a
   power of two uses more memory than its size. Bandwidth counts the real size.
 - The target's storage holds four times the keys. An upsert needs the old and
   the new value of a key for a moment, and cleared slots are freed shortly after
   the clear completes.
+- In batch mode the initiator sizes staging for up to 64 live connector records,
+  bounded by the key count, with at least one slot per worker for scalar setup.
+  When running the binary directly, configure the local NSClient's staging
+  for the expected number of live items.
 - The scripts do not set UCX devices or CPU pinning. Set them in the environment
   of both scripts if you need them.
 

@@ -26,6 +26,8 @@
 #include "backend_aux.h"
 #include "telemetry_event.h"
 
+class nixlXferDescs;
+
 constexpr size_t MAX_TELEMETRY_QUEUE_SIZE = 1000;
 
 // Base backend engine class for different backend implementations
@@ -37,6 +39,7 @@ class nixlBackendEngine {
         std::vector<nixlTelemetryEvent> telemetryEvents_;
         std::mutex telemetryEventsMutex_;
         const nixl_backend_capability_t capabilities_;
+        const nixlBackendNotifSink *const notifSink_;
 
         [[nodiscard]] nixl_status_t
         notImplemented(nixl_backend_capability_t cap, const char *func) const {
@@ -56,6 +59,12 @@ class nixlBackendEngine {
         bool              initErr = false;
         const std::string localAgent;
         const bool enableTelemetry_;
+
+        // False leaves the notification for the backend to queue for getNotifs().
+        [[nodiscard]] bool
+        deliverNotif(std::string_view remote_agent, std::string_view message) const noexcept {
+            return notifSink_ && notifSink_->dispatch(remote_agent, message);
+        }
 
         [[nodiscard]] nixl_status_t
         setInitParam(const std::string &key, const std::string &value) {
@@ -94,6 +103,7 @@ class nixlBackendEngine {
               customParams(init_params->customParams ? *init_params->customParams :
                                                        nixl_b_params_t{}),
               capabilities_(capabilities),
+              notifSink_(init_params->notifSink),
               localAgent(init_params->localAgent),
               enableTelemetry_(init_params->enableTelemetry_) {}
 
@@ -316,6 +326,17 @@ class nixlBackendEngine {
         cancelXfer(nixlBackendReqH *handle) const {
             NIXL_DEBUG << "backend '" << backendType
                        << "' does not support canceling transfer requests";
+        }
+
+        // postXfer() and estimateXferCost() receive empty lists and use the prepared handle.
+        // Return NIXL_ERR_NOT_FOUND only for missing registrations.
+        [[nodiscard]] virtual nixlXferPrepResult
+        prepXfer(nixl_xfer_op_t operation,
+                 const nixlXferDescs &descs,
+                 const std::string &remote_agent,
+                 nixlBackendReqH *&handle,
+                 const nixl_opt_b_args_t *opt_args = nullptr) const {
+            return {notImplemented(nixl_backend_capability_t::PREP_RAW_DESCS, __func__)};
         }
 };
 #endif
