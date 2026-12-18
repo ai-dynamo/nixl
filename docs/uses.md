@@ -9,43 +9,39 @@ The purpose of this document is to provide references to NIXL usage examples in 
 ### Weight transfers
 
 In reinforcement learning (RL) post-training, weight transfer refers to copying the trainer’s updated model parameters to the inference workers used in the rollout process.
-The model weights are typically sharded on both the training workers and inference workers and an efficient weight transfer implementation should be built around the following principles:
-- Parallelize the transfers across all the training workers to maximize available NIC BW.
-- Avoid gathering the full model onto any training worker, focus on transferring shards that are available locally.
-- Take into account what shards each inference worker owns to avoid transferring unused model weights to these workers.
+
+Model weights are typically sharded across both training and inference workers. An efficient transfer design should:
+
+- Parallelize transfers across all training workers to use as much of the available network bandwidth as possible.
+- Transfer locally available shards without gathering the full model onto a training worker.
+- Account for the shards each inference worker owns to avoid transferring unused model weights to these workers.
 
 There are multiple designs to achieve these goals with different trade-offs:
-1. `Pull Mode`: training workers prepare the model weights and broadcast readiness to inference workers, the inference workers initiate pull transfers and install the weights.
-    - Maximum elasticity and fault tolerance:
-       - The trainer doesn't need to be aware of the inference setup.
-       - Multiple inference engines can operate in parallel with no knowledge of each other.
-    - There is a variant `Async Pull Mode` where the inference workers execute the update completely asynchronously from the training workers and even relative to each other.
-    - There is a variant `Pull Mode with Storage` where the training workers publish the model weights to some storage workers, from which they are pulled onto the inference workers.
-2. `Push Mode`: training workers prepare the model weights to match the inference engine requirements and push them to the inference workers.
-    - Simplicity:
-      - Outside of pausing/resuming the inference engines, this is fully one-sided.
-    - Reduced elasticity and fault tolerance:
-      - The training workers need to be aware of the complete inference setup.
-3. `Collective Mode`: training workers prepare the model weights, all workers collaboratively execute the transfers, inference workers install the weights.
-    - Most opportunity for transfer optimization:
-      - Full collaboration between all the workers can expose opportunities from awareness of the full system topology to maximize system BW utilization.
-    - Limited elasticity and fault tolerance:
-      - Need to maintain a collective group including both the training and inference workers.
+1. `Pull Mode`: Training workers prepare the weights and announce readiness. Inference workers initiate pull transfers and install the weights.
+    - The trainer does not need to know the inference setup, and multiple inference engines can operate independently.
+    - In the `Async Pull Mode` variant, each inference worker pulls published weights from a staging buffer independently of the trainer and the other inference workers.
+    - In the `Async Pull Mode with Storage` variant, training workers publish model weights to storage workers. Inference workers then pull the weights from those storage workers.
+2. `Push Mode`: Training workers prepare the weights to match inference engine requirements and push them to inference workers.
+    - **Simplicity:** Apart from pausing and resuming the inference engines, the update is one-sided.
+    - **Reduced elasticity and fault tolerance:** Training workers must know the complete inference setup.
+3. `Collective Mode`: Training workers prepare the weights, all workers participate in the transfer, and inference workers install the weights.
+    - **Most opportunity for transfer optimization:** Because all workers participate, they can coordinate transfers across the full system topology to use as much of the available bandwidth as possible.
+    - **Limited elasticity and fault tolerance:** Training and inference workers must maintain a shared collective group.
 
 NIXL's unique combination of performance, flexibility, and easy-to-use APIs makes it a great backend for implementing any of these strategies, allowing the user to select a design based on their needs.
 
-#### Framework-agnostic libraries/backends
+#### Framework-agnostic libraries
 
 1. [ModelExpress RL](https://github.com/ai-dynamo/modelexpress/tree/main/docs/rl)
     - Implements an `Async Pull Mode` design.
-    - Integration example in [Prime-RL](https://github.com/PrimeIntellect-ai/prime-rl).
+    - [Prime-RL](https://github.com/PrimeIntellect-ai/prime-rl) provides an integration example.
 2. [vLLM](https://github.com/vllm-project/vllm) Weight Transfer API [sharded_rdt](https://docs.vllm.ai/en/stable/training/weight_transfer/sharded_rdt/) backend
     - Implements a `Pull Mode` design.
+    - [SkyRL](https://github.com/novasky-ai/skyrl) provides an integration example with a Megatron trainer.
     - Discussed in [Large-Scale Sharded Weight Transfer with Ray Direct Transport (RDT) in vLLM](https://vllm.ai/blog/2026-08-22-rdt-weight-transfer).
-    - Integration example in [SkyRL](https://github.com/novasky-ai/skyrl), including usage with Megatron trainer.
 3. [TorchStore](https://github.com/meta-pytorch/torchstore)
-    - Implements a `Pull Mode with/without Storage` design.
-    - Integration example in [TitanRL](https://github.com/pytorch/torchtitan/blob/main/torchtitan/rl/README.md).
+    - TorchStore supports `Pull Mode` for direct transfers and `Async Pull Mode with Storage` when using storage workers.
+    - [TitanRL](https://github.com/pytorch/torchtitan/blob/main/torchtitan/rl/README.md) provides an integration example.
 
 #### RL frameworks
 
@@ -55,7 +51,7 @@ NIXL's unique combination of performance, flexibility, and easy-to-use APIs make
 2. [Miles](https://github.com/radixark/miles)
     - The [P2P protocol](https://github.com/radixark/miles/blob/main/docs/advanced/p2p-weight-transfer.md) implements a `Push Mode` design with NIXL as an optional backend.
 3. [verl](https://github.com/verl-project/verl)
-    - The [WIP sharded_nixl backend](https://github.com/verl-project/verl/pull/8395) implements a `Push Mode` design.
+    - The [sharded_nixl backend](https://github.com/verl-project/verl/pull/8395) implements a `Collective Mode` design.
 4. [SkyRL](https://github.com/novasky-ai/skyrl)
     - Integrates the vLLM `sharded_rdt` Weight Transfer backend.
 5. [TitanRL](https://github.com/pytorch/torchtitan/blob/main/torchtitan/rl/README.md)
