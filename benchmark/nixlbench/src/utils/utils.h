@@ -230,6 +230,7 @@ public:
     static int gds_batch_pool_size;
     static int gds_batch_limit;
     static int gds_mt_num_threads;
+    static int ais_mt_num_threads;
     static std::string gpunetio_device_list;
     static std::string gpunetio_oob_list;
     static std::string gpunetio_gid_index;

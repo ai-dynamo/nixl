@@ -685,11 +685,15 @@ interval (see [Using ETCD for Coordination](#using-etcd-for-coordination)).
 
 **GDS_MT / AIS `mt` mode (multi-threaded file backends):**
 ```
---gds_mt_num_threads NUM   # Taskflow worker threads for GDS_MT and AIS (default: 1)
+--gds_mt_num_threads NUM   # Taskflow worker threads for GDS_MT (default: 1)
+--ais_mt_num_threads NUM   # Taskflow worker threads for AIS (default: 1)
 ```
 
-Both plugins use a `thread_count` init parameter; nixlbench forwards your CLI
-`--gds_mt_num_threads` flag unchanged. Paths start at `src/plugins/cuda_gds/`,
+Both plugins use a `thread_count` init parameter; nixlbench forwards the
+backend-specific option. AIS commands and TOML configurations using
+`gds_mt_num_threads` must switch to `ais_mt_num_threads`; nixlbench reports
+an error rather than silently changing their thread count. A shared TOML
+configuration can contain both keys. Paths start at `src/plugins/cuda_gds/`,
 `src/plugins/rocm_ais/`, `src/utils/file/` (shared file helpers).
 
 
@@ -958,7 +962,7 @@ counters when measuring a distributed deployment; random keys alone do not verif
 ```bash
 # Requires NIXL built with AIS; --filepath is a directory prefix (test files
 # are created under it). Use a hipFile-capable path (see plugin docs).
-./nixlbench --backend AIS --filepath /mnt/storage/ais-dir --initiator_seg_type VRAM --gds_mt_num_threads 8
+./nixlbench --backend AIS --filepath /mnt/storage/ais-dir --initiator_seg_type VRAM --ais_mt_num_threads 8
 ```
 
 For a containerized AMD GPU + NVMe directory + `ais-stats` workflow, see
