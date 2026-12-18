@@ -632,7 +632,8 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     fi && \
     meson setup -Ducx_path=$UCX_PREFIX -Dlibfabric_path=$LIBFABRIC_INSTALL_PATH -Dnvcomp_path="$NVCOMP_HOME" \
         -Dbuild_nixl_ep="$BUILD_NIXL_EP" \
-        -Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" $GPUNETIO_DEVICE_API_FLAG $WQS_FLAGS build/ --prefix=$NIXL_PREFIX --buildtype=$BUILD_TYPE && \
+        -Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" $GPUNETIO_DEVICE_API_FLAG $WQS_FLAGS build/ --prefix=$NIXL_PREFIX \
+        --buildtype=$BUILD_TYPE -Denable_gpudirect_tcpxo_hw=$ENABLE_GPUDIRECT_TCPXO_HW && \
     cd build && \
     ninja -j${NPROC:-$(nproc)} && \
     ninja install || { cat /workspace/nixl/build/meson-logs/meson-log.txt || true; exit 1; }
@@ -679,5 +680,6 @@ RUN ./contrib/tomlutil.py --wheel-name nixl-cu13 --build-nixl-ep-runtime "$BUILD
     fi && \
     uv pip install --system --no-build-isolation -Csetup-args=-Dbuild_nixl_ep="$BUILD_NIXL_EP" \
         -Csetup-args=-Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" \
-        -Csetup-args=-Dnvcomp_path="$NVCOMP_HOME" $WQS_SETUP_ARGS . && \
+        -Csetup-args=-Dnvcomp_path="$NVCOMP_HOME" \
+        -Csetup-args=-Denable_gpudirect_tcpxo_hw="$ENABLE_GPUDIRECT_TCPXO_HW" $WQS_SETUP_ARGS . && \
     uv pip install --system build/src/bindings/python/nixl-meta/nixl-*.whl

@@ -428,7 +428,7 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     if [ -n "$WQS_SDK_DIR" ]; then \
         WQS_FLAGS="-Dwqs_inc_path=/opt/wqs/include -Dwqs_lib_path=/opt/wqs/lib"; \
     fi && \
-    meson setup build --prefix=/usr/local/nixl --buildtype=$BUILD_TYPE $WQS_FLAGS && \
+    meson setup build --prefix=/usr/local/nixl --buildtype=$BUILD_TYPE $WQS_FLAGS -Denable_gpudirect_tcpxo_hw=$ENABLE_GPUDIRECT_TCPXO_HW && \
     cd build && \
     ninja -j${NPROC:-$(nproc)} && \
     ninja install || { cat /workspace/nixl/build/meson-logs/meson-log.txt || true; exit 1; }
@@ -458,7 +458,8 @@ RUN ./contrib/tomlutil.py --wheel-name nixl-cu13 pyproject.toml && \
     if [ -n "$WQS_SDK_DIR" ]; then \
         WQS_SETUP_ARGS="-Csetup-args=-Dwqs_inc_path=/opt/wqs/include -Csetup-args=-Dwqs_lib_path=/opt/wqs/lib"; \
     fi && \
-    uv pip install --system $WQS_SETUP_ARGS . && \
+    uv pip install --system \
+        -Csetup-args=-Denable_gpudirect_tcpxo_hw="$ENABLE_GPUDIRECT_TCPXO_HW" $WQS_SETUP_ARGS . && \
     uv pip install --system \
         build/src/bindings/python/nixl-meta/nixl-*.whl
 
