@@ -36,6 +36,9 @@
 #include <getopt.h>
 #include <csignal>
 #include <sys/resource.h>
+#include <atomic>
+#include <thread>
+#include <vector>
 
 namespace {
     const size_t page_size = sysconf(_SC_PAGESIZE);
@@ -1074,6 +1077,179 @@ test_posix_release_active(const std::string &test_files_dir_path_abs_path, bool 
     return 0;
 }
 
+// Concurrent transfers on one NIXL_THREAD_SYNC_RW backend with several io queues: requests
+// from different threads land on different queues, and a request may be checked and released
+// by a thread other than the one that posted it. Each (thread, iteration) writes distinct
+// bytes, so a completion delivered to the wrong request or buffer fails validation.
+int
+test_posix_multithread(const std::string &test_files_dir_path_abs_path, bool use_uring) {
+    constexpr int num_threads = 8;
+    constexpr int num_iterations = 16;
+    constexpr int descs_per_thread = 4;
+    constexpr size_t transfer_size = 64 * 1024; // 64KB
+    const std::string agent_name = "POSIXMultiThreadTester";
+
+    nixl_b_params_t params;
+    if (use_uring) {
+        params["use_uring"] = "true";
+        params["use_aio"] = "false";
+    } else {
+        params["use_uring"] = "false";
+    }
+    params["num_io_queues"] = "4";
+
+    print_segment_title("NIXL STORAGE MULTI-THREAD TEST STARTING (POSIX PLUGIN)");
+
+    print_segment_title(phase_title("Allocating and registering buffers"));
+
+    std::vector<releaseTestBuffers> bufs(num_threads);
+    for (int t = 0; t < num_threads; ++t) {
+        if (setup_release_test_buffers(test_files_dir_path_abs_path,
+                                       "_mt" + std::to_string(t) + "_",
+                                       descs_per_thread,
+                                       transfer_size,
+                                       bufs[t]) != 0) {
+            return 1;
+        }
+    }
+
+    nixlAgentConfig cfg;
+    cfg.syncMode = nixl_thread_sync_t::NIXL_THREAD_SYNC_RW;
+    nixlAgent agent(agent_name, cfg);
+    nixlBackendH *posix = nullptr;
+    if (agent.createBackend("POSIX", params, posix) != NIXL_SUCCESS) {
+        std::cerr << "Failed to create POSIX backend" << std::endl;
+        return 1;
+    }
+    for (auto &b : bufs) {
+        if (agent.registerMem(b.dram_for_posix) != NIXL_SUCCESS ||
+            agent.registerMem(b.file_for_posix) != NIXL_SUCCESS) {
+            std::cerr << "Failed to register memory with NIXL" << std::endl;
+            return 1;
+        }
+    }
+
+    auto phrase = [](int t, int it, int d) {
+        return absl::StrFormat("POSIX MT thread=%d iteration=%d desc=%d ", t, it, d);
+    };
+    auto fill = [&](int t, int it) {
+        for (int d = 0; d < descs_per_thread; ++d) {
+            fill_test_pattern(bufs[t].dram_addr[d].get(), phrase(t, it, d).c_str(), transfer_size);
+        }
+    };
+    auto clear = [&](int t) {
+        for (int d = 0; d < descs_per_thread; ++d) {
+            clear_buffer(bufs[t].dram_addr[d].get(), transfer_size);
+        }
+    };
+    auto verify = [&](int t, int it) {
+        auto expected = std::make_unique<char[]>(transfer_size);
+        for (int d = 0; d < descs_per_thread; ++d) {
+            fill_test_pattern(expected.get(), phrase(t, it, d).c_str(), transfer_size);
+            if (memcmp(bufs[t].dram_addr[d].get(), expected.get(), transfer_size) != 0) {
+                std::cerr << absl::StrFormat(
+                    "Validation failed: thread %d iteration %d desc %d\n", t, it, d);
+                return false;
+            }
+        }
+        return true;
+    };
+    auto post = [&](nixl_xfer_op_t op, int t, nixlXferReqH *&req) {
+        nixl_status_t status = agent.createXferReq(
+            op, bufs[t].dram_for_posix_xfer, bufs[t].file_for_posix_xfer, agent_name, req);
+        if (status != NIXL_SUCCESS) {
+            return status;
+        }
+        status = agent.postXferReq(req);
+        if (status < 0) {
+            agent.releaseXferReq(req);
+        }
+        return status;
+    };
+    auto wait_and_release = [&](nixlXferReqH *req) {
+        nixl_status_t status;
+        do {
+            status = agent.getXferStatus(req);
+        } while (status == NIXL_IN_PROG);
+        nixl_status_t release_status = agent.releaseXferReq(req);
+        return status != NIXL_SUCCESS ? status : release_status;
+    };
+
+    print_segment_title(phase_title("Concurrent write, read and validation"));
+
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < num_threads; ++t) {
+        threads.emplace_back([&, t] {
+            for (int it = 0; it < num_iterations; ++it) {
+                nixlXferReqH *req = nullptr;
+                fill(t, it);
+                if (post(NIXL_WRITE, t, req) < 0 || wait_and_release(req) != NIXL_SUCCESS) {
+                    failures++;
+                    return;
+                }
+                clear(t);
+                if (post(NIXL_READ, t, req) < 0 || wait_and_release(req) != NIXL_SUCCESS ||
+                    !verify(t, it)) {
+                    failures++;
+                    return;
+                }
+            }
+        });
+    }
+    for (auto &thread : threads) {
+        thread.join();
+    }
+    if (failures != 0) {
+        std::cerr << failures << " of " << num_threads << " threads failed" << std::endl;
+        return 1;
+    }
+    std::cout << absl::StrFormat("%d threads x %d iterations: OK\n", num_threads, num_iterations);
+
+    print_segment_title(phase_title("Cross-thread check and release"));
+
+    // Each thread posts a read; the next thread polls it to completion, validates and releases.
+    std::vector<nixlXferReqH *> reqs(num_threads, nullptr);
+    threads.clear();
+    for (int t = 0; t < num_threads; ++t) {
+        clear(t);
+        threads.emplace_back([&, t] {
+            if (post(NIXL_READ, t, reqs[t]) < 0) {
+                reqs[t] = nullptr;
+                failures++;
+            }
+        });
+    }
+    for (auto &thread : threads) {
+        thread.join();
+    }
+    threads.clear();
+    for (int t = 0; t < num_threads; ++t) {
+        threads.emplace_back([&, t] {
+            const int owner = (t + 1) % num_threads;
+            if (reqs[owner] == nullptr || wait_and_release(reqs[owner]) != NIXL_SUCCESS ||
+                !verify(owner, num_iterations - 1)) {
+                failures++;
+            }
+        });
+    }
+    for (auto &thread : threads) {
+        thread.join();
+    }
+    if (failures != 0) {
+        std::cerr << failures << " cross-thread transfers failed" << std::endl;
+        return 1;
+    }
+    std::cout << "Cross-thread check and release: OK" << std::endl;
+
+    for (auto &b : bufs) {
+        agent.deregisterMem(b.file_for_posix);
+        agent.deregisterMem(b.dram_for_posix);
+    }
+
+    return 0;
+}
+
 // Path-mode parser unit checks (POSIX-only since it owns parsePathMeta tests).
 static void
 checkPathModeParser() {
@@ -1403,6 +1579,15 @@ main (int argc, char *argv[]) {
     ret = test_posix_release_active(test_files_dir_path_abs_path, use_uring);
     if (ret != 0) {
         std::cerr << "Release-Active Test failed" << std::endl;
+        return 1;
+    }
+
+    // Reset phase number for multi-thread test
+    phase_num = 1;
+
+    ret = test_posix_multithread(test_files_dir_path_abs_path, use_uring);
+    if (ret != 0) {
+        std::cerr << "Multi-Thread Test failed" << std::endl;
         return 1;
     }
 
