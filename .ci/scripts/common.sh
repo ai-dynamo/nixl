@@ -43,6 +43,7 @@ if [ -n "${NIXL_CI_PORT_FD:-}" ] && [ -e "/proc/self/fd/$NIXL_CI_PORT_FD" ]; the
 # If the job sets NIXL_CI_RESERVE_TCP_PORTS=1, reserve a slot from runs sharing
 # the node by listening on its first port. The helper then prints the slot and
 # its ports for get_next_tcp_port. It dies with this shell, leaving nothing behind.
+# The helper needs python3, and the script fails when every slot is taken.
 elif [ "${NIXL_CI_RESERVE_TCP_PORTS:-}" = 1 ]; then
     exec {port_fd}< <(exec setpriv --pdeathsig KILL python3 -c '
 import socket, sys
@@ -85,7 +86,7 @@ get_next_tcp_port() {
     # Scripts that do not reserve a slot can still use its ports
     if [ -n "${port_fd:-}" ]; then
         # The helper cycles through the ports forever, so give up after one pass
-        local tries=$((tcp_port_range / 2))
+        local tries=$((tcp_port_range / 2 - 1))
         while [ "$tries" -gt 0 ] && read -r -u "$port_fd" next_port; do
             if ! tcp_port_in_use "$next_port"; then
                 echo "TCP port $next_port of slot $nixl_concurrent_id" >&2
