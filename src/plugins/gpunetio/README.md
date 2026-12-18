@@ -65,11 +65,16 @@ boundaries. Expanded spans must fit their registered MRs. See the manual
 when the remote rows are contiguous (`remote_stride` 1): an integer in [1, 14]
 or `auto`. The default is 2, the rows one basic block holds, both through the
 plugin option defaults and when a caller creates the backend directly without
-the key. `auto` (14, the most one WQE holds, limited by the maximum transfer
-size) opts into the larger gather. The NIC splits each WRITE into MTU-size
-packets. Set it at backend creation. An effective gather of more than two rows uses manually built WQEs
-with more segments than the QP's configured send SGE count. Their support
-depends on the SDK and device; validate this configuration on the target system.
+the key. `auto` selects up to 14 rows, capped by the device's reported send SGE
+limit; each transfer also respects the maximum transfer size. Set this option
+at backend creation. The compact WRITE QP is configured for the effective
+maximum SGE count, with its WR capacity adjusted to preserve the existing SQ
+basic-block and CQ budgets. QP query and queue readback verify the configuration
+and backing-memory capacity. An explicit value above the device SGE limit fails
+initialization. QP creation provides the final maximum-WQE-size check and rejects
+unsupported configurations, including `auto`. This setup has passed compilation
+with DOCA 3.6.1007; DOCA 3.5 validation remains pending. The NIC splits each WRITE
+into MTU-size packets.
 
 On SM90 and newer builds, the last data WQE in each slot requests a completion.
 An ordered SEND requests its own completion. When the GPU runs kernels built for an older

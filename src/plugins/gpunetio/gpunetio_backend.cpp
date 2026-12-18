@@ -548,6 +548,21 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
     }
 #endif
 
+    // Query the device once during backend setup. QP creation remains the final
+    // validation of the device's maximum send-WQE size.
+    doca_verbs_device_attr *sge_attrs = nullptr;
+    result = doca_verbs_query_device(verbs_context, &sge_attrs);
+    if (result != DOCA_SUCCESS) {
+        rollbackOobDevice(ddev, verbs_pd, verbs_context);
+        throw std::invalid_argument("Failed to query device SGE capacity");
+    }
+    const uint32_t max_sges = doca_verbs_device_attr_get_max_sge(sge_attrs);
+    doca_verbs_device_attr_free(sge_attrs);
+    if (max_sges < DOCA_STRIDED_ONE_BB_ROWS_PER_WQE) {
+        rollbackOobDevice(ddev, verbs_pd, verbs_context);
+        throw std::invalid_argument("Device SGE capacity is below the required two segments");
+    }
+
     if (!explicit_oob) {
         result = doca_devinfo_get_ipv4_addr(
             doca_dev_as_devinfo(ddev), ipv4_addr, DOCA_DEVINFO_IPV4_ADDR_SIZE);
@@ -764,6 +779,21 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
                       << " needs GPUNETIO kernels built for SM90 or newer; using "
                       << DOCA_STRIDED_ONE_BB_ROWS_PER_WQE;
         }
+    }
+
+    // Dense completion mode emits at most two data segments per WQE. Preserve
+    // that existing clamp before validating the device and configuring its QPs.
+    const uint32_t effective_rows = sparseCqes_ ? stridedRowsPerWqe_ :
+                                                DOCA_STRIDED_ONE_BB_ROWS_PER_WQE;
+    compactSendMaxSges_ = nixl::gpunetio::compactSendSges(effective_rows, max_sges);
+    if (compactSendMaxSges_ == 0) {
+        NIXL_ERROR << "strided_rows_per_wqe exceeds device SGE capacity";
+        // Finish construction so the owning agent can release allocated resources.
+        initErr = true;
+        return;
+    }
+    if (stridedRowsPerWqe_ == 0) {
+        stridedRowsPerWqe_ = compactSendMaxSges_;
     }
 
     xferRingPos = 0;
@@ -1310,7 +1340,9 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
                                                     verbs_pd,
                                                     RDMA_SEND_QUEUE_SIZE,
                                                     RDMA_RECV_QUEUE_SIZE,
-                                                    DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB);
+                                                    DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB,
+                                                    !orderedNotifications_ && dataQpCount_ == 1 ?
+                                                        compactSendMaxSges_ : 2);
         if (dataQpCount_ > 1) {
             for (uint32_t index = 0; index < dataQpCount_; ++index) {
                 auto qp = std::make_unique<nixl::doca::verbs::qp>(
@@ -1365,7 +1397,8 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
                                                     verbs_pd,
                                                     RDMA_SEND_QUEUE_SIZE,
                                                     RDMA_RECV_QUEUE_SIZE,
-                                                    DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB);
+                                                    DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB,
+                                                    orderedNotifications_ ? compactSendMaxSges_ : 2);
     }
     catch (const nixl::doca::verbs::teardown_error &e) {
         NIXL_ERROR << e.what();

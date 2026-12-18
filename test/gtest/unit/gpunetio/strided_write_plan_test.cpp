@@ -106,3 +106,42 @@ TEST(GpunetioStridedSpan, ChecksSpanAndAddressOverflow) {
     EXPECT_TRUE(stridedSpanCovered(maxAddress - 4, 1, 4, 4, maxAddress - 4, 4));
     EXPECT_FALSE(stridedSpanCovered(maxAddress - 3, 1, 4, 4, maxAddress - 3, 4));
 }
+
+TEST(GpunetioStridedWritePlan, CompactSgePolicyChecksExplicitAndClampsAuto) {
+    using nixl::gpunetio::compactSendSges;
+    for (uint32_t device_max = 0; device_max <= 32; ++device_max) {
+        SCOPED_TRACE(device_max);
+        EXPECT_EQ(compactSendSges(0, device_max),
+                  device_max < 2 ? 0u : std::min(14u, device_max));
+        for (uint32_t rows = 1; rows <= 14; ++rows) {
+            SCOPED_TRACE(rows);
+            const uint32_t expected = device_max < 2 || rows > device_max ?
+                                          0 : std::max(2u, rows);
+            EXPECT_EQ(compactSendSges(rows, device_max), expected);
+        }
+        EXPECT_EQ(compactSendSges(15, device_max), 0u);
+    }
+}
+
+TEST(GpunetioStridedWritePlan, EveryCompactWidthPreservesSqAndCqBasicBlockBudget) {
+    using nixl::gpunetio::sendWqeBbs;
+    using nixl::gpunetio::sendWrCapacity;
+    EXPECT_EQ(sendWrCapacity(2048, 2), 2048u);
+    EXPECT_EQ(sendWrCapacity(2048, 14), 512u);
+    EXPECT_EQ(sendWrCapacity(2048, 10), 682u);
+    EXPECT_EQ(sendWrCapacity(2048, 0), 0u);
+    for (uint32_t rows = 1; rows <= 14; ++rows) {
+        SCOPED_TRACE(rows);
+        const uint32_t bbs = sendWqeBbs(rows);
+        const uint32_t wrs = sendWrCapacity(RDMA_SEND_QUEUE_SIZE, rows);
+        // Independently model the SDK's byte alignment and whole-ring rounding.
+        const uint32_t stride_bytes = ((32 + rows * 16 + 63) / 64) * 64;
+        uint32_t ring_bytes = 1;
+        while (ring_bytes < stride_bytes * wrs) {
+            ring_bytes *= 2;
+        }
+        EXPECT_EQ(ring_bytes, RDMA_SEND_QUEUE_SIZE * 64);
+        EXPECT_EQ(ring_bytes / stride_bytes, wrs);
+        EXPECT_LE((DOCA_XFER_REQ_SIZE - 1) * bbs + 2, RDMA_SEND_QUEUE_SIZE);
+    }
+}

@@ -99,7 +99,8 @@ public:
        doca_verbs_pd *verbs_pd,
        uint16_t sq_nwqe,
        uint16_t rq_nwqe,
-       doca_gpu_dev_verbs_nic_handler nic_handler);
+       doca_gpu_dev_verbs_nic_handler nic_handler,
+       uint32_t send_max_sges = 2);
 
     ~qp();
 
@@ -138,6 +139,7 @@ private:
     doca_verbs_pd *verbs_pd;
     uint16_t sq_nwqe;
     uint16_t rq_nwqe;
+    uint32_t send_max_sges;
     doca_gpu_dev_verbs_nic_handler nic_handler;
 
     doca_verbs_qp *qp_verbs = nullptr;

@@ -18,6 +18,7 @@
 #ifndef GPUNETIO_BACKEND_AUX_H
 #define GPUNETIO_BACKEND_AUX_H
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -211,6 +212,36 @@ constexpr uint32_t DOCA_STRIDED_MAX_ROWS_PER_WQE = 14;
 // Without one CQE per slot (GPUNETIO kernels built below SM90) a WQE must fit one 64-byte BB: two
 // rows.
 constexpr uint32_t DOCA_STRIDED_ONE_BB_ROWS_PER_WQE = 2;
+namespace nixl::gpunetio {
+
+// Zero reports an unsupported device or an unsupported explicit request.
+constexpr uint32_t
+compactSendSges(uint32_t requested_rows, uint32_t device_max_sges) {
+    if (device_max_sges < DOCA_STRIDED_ONE_BB_ROWS_PER_WQE ||
+        requested_rows > DOCA_STRIDED_MAX_ROWS_PER_WQE ||
+        (requested_rows != 0 && requested_rows > device_max_sges)) {
+        return 0;
+    }
+    const uint32_t rows = requested_rows == 0 ?
+                              std::min(DOCA_STRIDED_MAX_ROWS_PER_WQE, device_max_sges) :
+                              requested_rows;
+    return std::max(DOCA_STRIDED_ONE_BB_ROWS_PER_WQE, rows);
+}
+
+constexpr uint32_t
+sendWqeBbs(uint32_t send_sges) {
+    return (2 + send_sges + 3) / 4;
+}
+
+// DOCA aligns each maximum-size WQE to 64 bytes, then rounds the whole SQ
+// allocation to a power of two. A power-of-two BB budget stays fixed for 1–4 BB WQEs.
+constexpr uint32_t
+sendWrCapacity(uint32_t sq_bbs, uint32_t send_sges) {
+    return send_sges == 0 ? 0 : sq_bbs / sendWqeBbs(send_sges);
+}
+
+} // namespace nixl::gpunetio
+
 // A slot reserves at most 511 payload WQEs, a tail and an ordered SEND.
 static_assert(uint64_t{DOCA_XFER_REQ_SIZE - 1} * ((2 + DOCA_STRIDED_MAX_ROWS_PER_WQE + 3) / 4) +
                   2 <=
