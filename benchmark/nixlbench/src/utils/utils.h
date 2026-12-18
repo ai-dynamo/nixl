@@ -60,6 +60,10 @@
 
 #elif HAVE_ROCM
 #include <hip/hip_runtime.h>
+#if HAVE_ROCM_DMABUF
+#include <hsa/hsa.h>
+#include <hsa/hsa_ext_amd.h>
+#endif
 
 #define CHECK_HIP_ERROR(result, message)                                       \
     do {                                                                       \
@@ -223,6 +227,7 @@ public:
     static std::string posix_api_type;
     static int posix_ios_pool_size;
     static int posix_kernel_queue_size;
+    static bool posix_uring_dmabuf;
     static bool storage_enable_direct;
     static bool reregister_mem;
     static bool prepared_xfer;
@@ -421,6 +426,8 @@ public:
     size_t padded_size;
     unsigned long long handle;
     std::string metaInfo;
+    // The dma-buf GPU memory was exported as, for a backend that takes it that way.
+    int dmabuf_fd = -1;
 
     xferBenchIOV(uintptr_t a, size_t l, int d)
         : addr(a),
