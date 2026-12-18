@@ -53,6 +53,23 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+// Construction propagates this only after its rollback has completed successfully.
+class qp_create_error : public std::runtime_error {
+public:
+    qp_create_error(doca_error_t status, uint32_t sges)
+        : std::runtime_error(std::string("Failed to create doca verbs QP with send_max_sges=") +
+                             std::to_string(sges) + ": " + doca_error_get_descr(status)),
+          status_(status) {}
+
+    [[nodiscard]] doca_error_t
+    status() const noexcept {
+        return status_;
+    }
+
+private:
+    doca_error_t status_;
+};
+
 class cq {
 public:
     cq(doca_gpu *gpu_dev,

@@ -542,8 +542,7 @@ qp::createQp() {
         throw std::runtime_error("Failed to set doca verbs CQ");
     }
 
-    status = doca_verbs_qp_init_attr_set_send_max_sges(verbs_qp_init_attr.value,
-                                                       send_max_sges);
+    status = doca_verbs_qp_init_attr_set_send_max_sges(verbs_qp_init_attr.value, send_max_sges);
     if (status != DOCA_SUCCESS) {
         throw std::runtime_error("Failed to set send_max_sges");
     }
@@ -561,9 +560,7 @@ qp::createQp() {
 
     status = doca_verbs_qp_create(verbs_ctx, verbs_qp_init_attr.value, &new_qp);
     if (status != DOCA_SUCCESS) {
-        throw std::runtime_error(std::string("Failed to create doca verbs QP with send_max_sges=") +
-                                 std::to_string(send_max_sges) + ": " +
-                                 doca_error_get_descr(status));
+        throw qp_create_error(status, send_max_sges);
     }
     // Publish ownership before any validation can throw, so rollback destroys the QP
     // before freeing its external UMEM and CQs.
@@ -585,13 +582,12 @@ qp::createQp() {
     // this check covers queue capacities and backing bytes. GPU external-UMEM
     // address interpretation remains with the GPUNETIO exporter.
     doca_verbs_qp_get_wq(qp_verbs, &sq_buf, &sq_bbs, &rq_buf, &rq_entries, &rq_stride);
-    const uint64_t queue_bytes = uint64_t(sq_bbs) * sizeof(doca_gpu_dev_verbs_wqe) +
-                                 uint64_t(rq_entries) * rq_stride;
+    const uint64_t queue_bytes =
+        uint64_t(sq_bbs) * sizeof(doca_gpu_dev_verbs_wqe) + uint64_t(rq_entries) * rq_stride;
     const uint32_t actual_sges =
         doca_verbs_qp_init_attr_get_send_max_sges(verbs_qp_init_attr.value);
     const uint32_t actual_sq_wr = doca_verbs_qp_init_attr_get_sq_wr(verbs_qp_init_attr.value);
-    if (actual_sges < send_max_sges || actual_sq_wr != sq_wr ||
-        sq_bbs != sq_nwqe ||
+    if (actual_sges < send_max_sges || actual_sq_wr != sq_wr || sq_bbs != sq_nwqe ||
         uint64_t(DOCA_XFER_REQ_SIZE - 1) * wqe_bbs + 2 > sq_bbs ||
         queue_bytes > external_umem_size) {
         throw std::runtime_error("Created QP exceeds the external SQ/CQ or UMEM budget");

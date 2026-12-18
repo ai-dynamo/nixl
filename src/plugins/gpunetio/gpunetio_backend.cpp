@@ -452,15 +452,10 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
         throw std::invalid_argument("ordered_notifications must be 0 or 1");
     }
     orderedNotifications_ = ordered == "1";
-    const std::string &rows_per_wqe = (*custom_params)["strided_rows_per_wqe"];
-    if (rows_per_wqe == "auto") {
-        stridedRowsPerWqe_ = 0;
-    } else if (!rows_per_wqe.empty() &&
-               (!parseUnsigned(rows_per_wqe, stridedRowsPerWqe_) || stridedRowsPerWqe_ == 0 ||
-                stridedRowsPerWqe_ > DOCA_STRIDED_MAX_ROWS_PER_WQE)) {
-        throw std::invalid_argument("strided_rows_per_wqe must be auto or an integer in [1, " +
-                                    std::to_string(DOCA_STRIDED_MAX_ROWS_PER_WQE) + "]");
-    }
+    const auto rows_option =
+        nixl::gpunetio::parseCompactRows((*custom_params)["strided_rows_per_wqe"]);
+    stridedRowsPerWqe_ = rows_option.rows;
+    stridedRowsDefault_ = rows_option.useDefault;
     const std::string &lag_policy = (*custom_params)["lag_tx_policy"];
     if (!lag_policy.empty() && lag_policy != "default" && lag_policy != "spread") {
         throw std::invalid_argument("lag_tx_policy must be default or spread");
@@ -783,16 +778,15 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
 
     // Dense completion mode emits at most two data segments per WQE. Preserve
     // that existing clamp before validating the device and configuring its QPs.
-    const uint32_t effective_rows = sparseCqes_ ? stridedRowsPerWqe_ :
-                                                DOCA_STRIDED_ONE_BB_ROWS_PER_WQE;
-    compactSendMaxSges_ = nixl::gpunetio::compactSendSges(effective_rows, max_sges);
+    compactSendMaxSges_ =
+        nixl::gpunetio::resolveCompactSendSges(rows_option, sparseCqes_, max_sges);
     if (compactSendMaxSges_ == 0) {
         NIXL_ERROR << "strided_rows_per_wqe exceeds device SGE capacity";
         // Finish construction so the owning agent can release allocated resources.
         initErr = true;
         return;
     }
-    if (stridedRowsPerWqe_ == 0) {
+    if (rows_option.useDefault || stridedRowsPerWqe_ == 0) {
         stridedRowsPerWqe_ = compactSendMaxSges_;
     }
 
@@ -1332,17 +1326,50 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
             retainedQp_ = std::move(rdma_qp);
         }
     };
+    auto create_qp = [&](bool compact_owner) {
+        auto create = [&](uint32_t sges) {
+            return std::make_unique<nixl::doca::verbs::qp>(
+                gdevs[0].second,
+                ddev,
+                verbs_context,
+                verbs_pd,
+                RDMA_SEND_QUEUE_SIZE,
+                RDMA_RECV_QUEUE_SIZE,
+                DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB,
+                sges);
+        };
+        const uint32_t sges = compact_owner ? compactSendMaxSges_ : 2;
+        try {
+            return create(sges);
+        }
+        catch (const nixl::doca::verbs::qp_create_error &error) {
+            // The constructor propagates qp_create_error only after full rollback;
+            // teardown failures propagate as teardown_error and bypass this handler.
+            if (!compact_owner ||
+                !nixl::gpunetio::canRetryDefaultCompactQp(
+                    stridedRowsDefault_, qpMap.empty(), sges, error.status(), true)) {
+                throw;
+            }
+            NIXL_INFO << error.what() << "; retrying the default compact QP with two SGEs";
+            std::unique_ptr<nixl::doca::verbs::qp> fallback;
+            try {
+                fallback = create(DOCA_STRIDED_ONE_BB_ROWS_PER_WQE);
+            }
+            catch (...) {
+                // Preserve both errors even when INFO logging is disabled. The
+                // outer handler retains the retry's original error and cleanup state.
+                NIXL_ERROR << "Default compact QP creation before retry: " << error.what();
+                throw;
+            }
+            // qpLock also protects prepare's width snapshot. No peer has been
+            // published, and all later peers use this fixed effective width.
+            compactSendMaxSges_ = DOCA_STRIDED_ONE_BB_ROWS_PER_WQE;
+            stridedRowsPerWqe_ = DOCA_STRIDED_ONE_BB_ROWS_PER_WQE;
+            return fallback;
+        }
+    };
     try {
-        rdma_qp->qp_data =
-            std::make_unique<nixl::doca::verbs::qp>(gdevs[0].second,
-                                                    ddev,
-                                                    verbs_context,
-                                                    verbs_pd,
-                                                    RDMA_SEND_QUEUE_SIZE,
-                                                    RDMA_RECV_QUEUE_SIZE,
-                                                    DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB,
-                                                    !orderedNotifications_ && dataQpCount_ == 1 ?
-                                                        compactSendMaxSges_ : 2);
+        rdma_qp->qp_data = create_qp(!orderedNotifications_ && dataQpCount_ == 1);
         if (dataQpCount_ > 1) {
             for (uint32_t index = 0; index < dataQpCount_; ++index) {
                 auto qp = std::make_unique<nixl::doca::verbs::qp>(
@@ -1390,15 +1417,7 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
 
     /* NOTIF QP */
     try {
-        rdma_qp->qp_notif =
-            std::make_unique<nixl::doca::verbs::qp>(gdevs[0].second,
-                                                    ddev,
-                                                    verbs_context,
-                                                    verbs_pd,
-                                                    RDMA_SEND_QUEUE_SIZE,
-                                                    RDMA_RECV_QUEUE_SIZE,
-                                                    DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB,
-                                                    orderedNotifications_ ? compactSendMaxSges_ : 2);
+        rdma_qp->qp_notif = create_qp(orderedNotifications_);
     }
     catch (const nixl::doca::verbs::teardown_error &e) {
         NIXL_ERROR << e.what();
@@ -2211,6 +2230,14 @@ nixlDocaEngine::prepXferImpl(const nixl_xfer_op_t &operation,
         return NIXL_ERR_NOT_SUPPORTED;
     }
 
+    // Hold the existing QP lookup lock through compact-width selection and the
+    // original validation sequence, so first-peer fallback cannot race preparation.
+    std::unique_lock<std::mutex> qp_lock(qpLock, std::defer_lock);
+    uint32_t compact_rows = DOCA_STRIDED_ONE_BB_ROWS_PER_WQE;
+    if constexpr (Strided) {
+        qp_lock.lock();
+        compact_rows = stridedRowsPerWqe_;
+    }
     uint32_t strided_group = 1;
     uint32_t strided_runs_per_entry = 0;
     size_t local_stride_bytes = 0;
@@ -2233,8 +2260,7 @@ nixlDocaEngine::prepXferImpl(const nixl_xfer_op_t &operation,
             // packets, so larger WRITEs keep packets full and take fewer WQEs and ACKs.
             const uint32_t most =
                 sparseCqes_ ? DOCA_STRIDED_MAX_ROWS_PER_WQE : DOCA_STRIDED_ONE_BB_ROWS_PER_WQE;
-            const uint32_t wanted =
-                std::min(stridedRowsPerWqe_ != 0 ? stridedRowsPerWqe_ : most, most);
+            const uint32_t wanted = std::min(compact_rows != 0 ? compact_rows : most, most);
             strided_group = static_cast<uint32_t>(std::max<uint64_t>(
                 1,
                 std::min<uint64_t>(wanted, DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE / plan.itemSize)));
@@ -2278,7 +2304,9 @@ nixlDocaEngine::prepXferImpl(const nixl_xfer_op_t &operation,
     }
 
     {
-        std::lock_guard<std::mutex> lock(qpLock);
+        if (!qp_lock.owns_lock()) {
+            qp_lock.lock();
+        }
         auto search = qpMap.find(remote_agent);
         if (search == qpMap.end()) {
             NIXL_ERROR << "Can't find remote_agent " << remote_agent;
@@ -2286,6 +2314,7 @@ nixlDocaEngine::prepXferImpl(const nixl_xfer_op_t &operation,
         }
         rdma_qp = search->second;
     }
+    qp_lock.unlock();
 
     treq = new nixlDocaBckndReq;
     auto abandon_request = [&]() {

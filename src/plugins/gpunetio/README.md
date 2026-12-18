@@ -63,17 +63,23 @@ boundaries. Expanded spans must fit their registered MRs. See the manual
 
 `strided_rows_per_wqe` sets how many rows a compact WRITE gathers into one WQE
 when the remote rows are contiguous (`remote_stride` 1): an integer in [1, 14]
-or `auto`. The default is 2, the rows one basic block holds, both through the
-plugin option defaults and when a caller creates the backend directly without
-the key. `auto` selects up to 14 rows, capped by the device's reported send SGE
+or `auto`. An omitted or empty value selects 14 when sparse completions are
+available and the device reports at least 14 send SGEs; otherwise it selects 2.
+Plugin defaults and direct backend creation use this same selection. An explicit
+`2` keeps two rows. `auto` selects up to 14 rows, capped by the device's reported send SGE
 limit; each transfer also respects the maximum transfer size. Set this option
 at backend creation. The compact WRITE QP is configured for the effective
 maximum SGE count, with its WR capacity adjusted to preserve the existing SQ
 basic-block and CQ budgets. QP query and queue readback verify the configuration
 and backing-memory capacity. An explicit value above the device SGE limit fails
-initialization. QP creation provides the final maximum-WQE-size check and rejects
-unsupported configurations, including `auto`. This setup has passed compilation
-with DOCA 3.6.1007; DOCA 3.5 validation remains pending. The NIC splits each WRITE
+initialization in sparse completion mode. The reported SGE limit screens the
+default selection. QP creation provides the final maximum-WQE-size check. For
+the default selection, an `INVALID_VALUE` result from the first peer's compact
+QP creation triggers a two-row retry after successful cleanup of that QP.
+The selected width is fixed before publishing the first peer. Explicit values
+and `auto` report the original DOCA creation error; other errors and cleanup
+failures also propagate. This setup has passed compilation with DOCA 3.5.0098
+and 3.6.1007. Device validation used DOCA 3.6.1007. The NIC splits each WRITE
 into MTU-size packets.
 
 On SM90 and newer builds, the last data WQE in each slot requests a completion.

@@ -212,7 +212,30 @@ constexpr uint32_t DOCA_STRIDED_MAX_ROWS_PER_WQE = 14;
 // Without one CQE per slot (GPUNETIO kernels built below SM90) a WQE must fit one 64-byte BB: two
 // rows.
 constexpr uint32_t DOCA_STRIDED_ONE_BB_ROWS_PER_WQE = 2;
+
 namespace nixl::gpunetio {
+
+struct compactRowsOption {
+    uint32_t rows = DOCA_STRIDED_ONE_BB_ROWS_PER_WQE;
+    bool useDefault = true;
+};
+
+inline compactRowsOption
+parseCompactRows(std::string_view value) {
+    if (value.empty()) {
+        return {};
+    }
+    if (value == "auto") {
+        return {0, false};
+    }
+    uint32_t rows = 0;
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), rows);
+    if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || rows == 0 ||
+        rows > DOCA_STRIDED_MAX_ROWS_PER_WQE) {
+        throw std::invalid_argument("strided_rows_per_wqe must be auto or an integer in [1, 14]");
+    }
+    return {rows, false};
+}
 
 // Zero reports an unsupported device or an unsupported explicit request.
 constexpr uint32_t
@@ -223,9 +246,32 @@ compactSendSges(uint32_t requested_rows, uint32_t device_max_sges) {
         return 0;
     }
     const uint32_t rows = requested_rows == 0 ?
-                              std::min(DOCA_STRIDED_MAX_ROWS_PER_WQE, device_max_sges) :
-                              requested_rows;
+        std::min(DOCA_STRIDED_MAX_ROWS_PER_WQE, device_max_sges) :
+        requested_rows;
     return std::max(DOCA_STRIDED_ONE_BB_ROWS_PER_WQE, rows);
+}
+
+// Device SGE capacity screens the default; QP creation validates maximum WQE bytes.
+constexpr uint32_t
+resolveCompactSendSges(compactRowsOption option, bool sparse, uint32_t device_max_sges) {
+    uint32_t rows = DOCA_STRIDED_ONE_BB_ROWS_PER_WQE;
+    if (sparse) {
+        rows = option.useDefault ?
+            (device_max_sges >= DOCA_STRIDED_MAX_ROWS_PER_WQE ? DOCA_STRIDED_MAX_ROWS_PER_WQE :
+                                                                DOCA_STRIDED_ONE_BB_ROWS_PER_WQE) :
+            option.rows;
+    }
+    return compactSendSges(rows, device_max_sges);
+}
+
+constexpr bool
+canRetryDefaultCompactQp(bool use_default,
+                         bool first_peer,
+                         uint32_t sges,
+                         doca_error_t status,
+                         bool rollback_complete) {
+    return use_default && first_peer && sges == DOCA_STRIDED_MAX_ROWS_PER_WQE &&
+        status == DOCA_ERROR_INVALID_VALUE && rollback_complete;
 }
 
 constexpr uint32_t
