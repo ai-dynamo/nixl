@@ -1559,3 +1559,21 @@ team smaller than requested, preventing a partial key-pool check from being
 reported as complete. On exit from the transfer loop, cleanup allows up to
 10 seconds for request release. If release is refused, the benchmark exits
 before deregistering or freeing the buffers.
+
+### Experimental agent ownership
+
+With the expanded DOCA_MEMOS key pool, `--agent_per_thread=true` creates one
+independent NIXL agent/backend and registration set per benchmark worker. It
+supports host DRAM READ/WRITE, SG/pairwise, one device, manual progress, and stable
+registrations only. The default remains a shared agent. Each context retains
+RW synchronization and the configured per-backend task count: this multiplies
+backend resources, and does not isolate the physical device or DPU.
+
+The existing key-pool rotation, reused-buffer geometry, full-key population and
+retrieval checks, common duration window and completion accounting are unchanged.
+Context initialization and destruction occur outside the measured window.
+
+Per-worker setup publishes its complete key list at the path printed as
+`DOCA_MEMOS_KEY_MANIFEST`. Each allocation uses a unique `memos-keys-*` directory;
+failed registration removes only that run's temporary manifest. Successful
+manifests and previous runs' files are retained. Manifest I/O is outside timing.
