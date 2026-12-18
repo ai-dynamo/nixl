@@ -12,6 +12,7 @@
 #include <future>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -71,4 +72,23 @@ TEST(AsioRuntimeTest, LongerWaitOutlastsASlowInstance) {
     });
     EXPECT_EQ(first.barrier("sync", false), 0);
     EXPECT_EQ(other.get(), 0);
+}
+
+TEST(AsioRuntimeTest, PeerLivenessDetectsDisconnect) {
+    const std::uint16_t port = freePort();
+    xferBenchAsioRT first(loopback, port, 10s);
+    {
+        xferBenchAsioRT second(loopback, port, 10s);
+        auto other =
+            std::async(std::launch::async, [&]() { return second.barrier("sync", false); });
+        ASSERT_EQ(first.barrier("sync", false), 0);
+        ASSERT_EQ(other.get(), 0);
+        EXPECT_TRUE(first.areAllPeersAlive());
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (first.areAllPeersAlive() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    EXPECT_FALSE(first.areAllPeersAlive());
 }
