@@ -113,6 +113,11 @@ inline constexpr char kNumGpusPerNode[] = "NUM_GPUS_PER_NODE";
 /* Minimum delay (in microseconds) between loops of the progress thread. */
 inline constexpr char kFastrakMinProgressThreadDelayParamName[] =
     "FASTRAK_MIN_PROGRESS_THREAD_DELAY_US";
+/*
+ * If enabled, track completion statuses of ControlChannel sends. Disabled by default because
+ * current callers do not reap tracked send statuses.
+ */
+inline constexpr char kFastrakTrackSendStatusParamName[] = "FASTRAK_TRACK_SEND_STATUS";
 
 struct IntegerParamDef {
     const absl::string_view env_var_name;
@@ -157,6 +162,7 @@ struct Params {
     BoolParamDef fastrak_close_send_on_done;
     IntegerParamDef fastrak_num_gpus_per_node;
     IntegerParamDef fastrak_min_progress_thread_delay_us;
+    BoolParamDef fastrak_track_send_status;
 };
 
 inline Params
@@ -217,6 +223,7 @@ GetUnsetParams() {
                                                  50, // 50 us
                                                  0,
                                                  1000 * 1000}, // 1 second
+        .fastrak_track_send_status = {kFastrakTrackSendStatusParamName, false},
     };
 }
 
