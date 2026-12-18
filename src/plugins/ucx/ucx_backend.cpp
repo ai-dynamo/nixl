@@ -16,6 +16,7 @@
  */
 
 #include "ucx_backend.h"
+#include "ucx_target_addresses.h"
 #include "ucx_proxy_engine.h"
 #include "ucx_thread_engine.h"
 #include "ucx_thread_pool_engine.h"
@@ -119,6 +120,14 @@ nixlUcxEngine::create(const nixlBackendInitParams &init_params,
     nixlUcxEngine *engine;
     const size_t num_threads =
         nixl::getBackendParamDefaulted(init_params.customParams, "num_threads", 0u);
+
+    const auto advertise =
+        nixl::getBackendParamDefaulted(init_params.customParams, "advertise_dedicated_workers", 0u);
+    if (advertise > 1 || (advertise && (!num_threads || !init_params.enableProgTh))) {
+        nixl::throwRuntimeError(
+            "advertise_dedicated_workers must be 0 or 1 and requires num_threads > 0 "
+            "and progress enabled when set");
+    }
 
     nixl::proxyConfig proxy_config;
     if (nixl::parseProxyConfig(init_params, proxy_config) != NIXL_SUCCESS) {
@@ -254,6 +263,16 @@ nixlUcxEngine::~nixlUcxEngine() {
  * Connection management
 *****************************************/
 
+void
+nixlUcxEngine::advertiseDedicatedWorkers() {
+    std::string info(nixl::ucx::targetPrefix);
+    nixl::ucx::appendTarget(info, workerAddr);
+    for (const auto &worker : getDedicatedWorkers()) {
+        nixl::ucx::appendTarget(info, worker->epAddr());
+    }
+    workerAddr = std::move(info);
+}
+
 nixl_status_t nixlUcxEngine::getConnInfo(std::string &str) const {
     str = workerAddr;
     return NIXL_SUCCESS;
@@ -283,17 +302,23 @@ nixl_status_t nixlUcxEngine::disconnect(const std::string &remote_agent) {
 nixl_status_t nixlUcxEngine::loadRemoteConnInfo (const std::string &remote_agent,
                                                  const std::string &remote_conn_info)
 {
-    size_t size = remote_conn_info.size();
-    std::vector<char> addr(size);
+    auto addresses = nixl::ucx::targetAddresses(remote_conn_info);
+    if (addresses.empty()) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
 
     if(remoteConnMap.count(remote_agent)) {
         return NIXL_ERR_INVALID_PARAM;
     }
 
-    nixlSerDes::_stringToBytes(addr.data(), remote_conn_info, size);
     std::shared_ptr<nixlUcxConnection> conn = std::make_shared<nixlUcxConnection>();
     for (const auto &uw : workers_) {
-        std::unique_ptr<nixlUcxEp> ep = uw->connect(addr.data());
+        // Shared endpoints carry notifications to the handler on remote worker zero.
+        size_t target = 0;
+        if (addresses.size() > 1 && uw->getId() >= numSharedWorkers_) {
+            target = 1 + (uw->getId() - numSharedWorkers_) % (addresses.size() - 1);
+        }
+        std::unique_ptr<nixlUcxEp> ep = uw->connect(addresses[target].data());
         if (!ep) {
             return NIXL_ERR_BACKEND;
         }

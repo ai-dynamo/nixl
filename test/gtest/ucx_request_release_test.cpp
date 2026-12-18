@@ -116,6 +116,53 @@ TEST_P(UcxRequestRelease, ActiveReadRemainsPollableAfterRefusedRelease) {
     }
 }
 
+TEST(UcxDedicatedTarget, PassiveTcpWriteWithUnequalWorkerCounts) {
+    gtest::ScopedEnv env;
+    env.addVar("UCX_TLS", "tcp,cuda_copy");
+    env.addVar("NIXL_PLUGIN_DIR", std::string(BUILD_DIR) + "/src/plugins/ucx");
+    constexpr size_t chunk = 65536;
+    std::vector<char> source(8 * chunk, 0), destination(source.size(), 0);
+    nixlAgentConfig cfg;
+    cfg.useProgThread = true;
+    nixlAgent target("passive_target", cfg);
+    nixlAgent initiator("active_sender", cfg);
+    nixlBackendH *backend = nullptr;
+    const nixl_b_params_t receiver{{"num_threads", "2"}, {"advertise_dedicated_workers", "1"}};
+    const nixl_b_params_t sender{{"num_threads", "4"}, {"split_batch_size", "4"}};
+    ASSERT_EQ(target.createBackend("UCX", receiver, backend), NIXL_SUCCESS);
+    ASSERT_EQ(initiator.createBackend("UCX", sender, backend), NIXL_SUCCESS);
+    const auto src = reinterpret_cast<uintptr_t>(source.data());
+    const auto dst = reinterpret_cast<uintptr_t>(destination.data());
+    nixl_reg_dlist_t a(DRAM_SEG), b(DRAM_SEG);
+    a.addDesc(nixlBlobDesc(src, source.size(), 0));
+    b.addDesc(nixlBlobDesc(dst, destination.size(), 0));
+    ASSERT_EQ(initiator.registerMem(a), NIXL_SUCCESS);
+    ASSERT_EQ(target.registerMem(b), NIXL_SUCCESS);
+    std::string metadata, name;
+    ASSERT_EQ(target.getLocalMD(metadata), NIXL_SUCCESS);
+    ASSERT_EQ(initiator.loadRemoteMD(metadata, name), NIXL_SUCCESS);
+    nixl_xfer_dlist_t local(DRAM_SEG), remote(DRAM_SEG);
+    for (size_t i = 0; i < 8; ++i) {
+        source[i * chunk] = static_cast<char>(i + 1);
+        local.addDesc(nixlBasicDesc(src + i * chunk, chunk, 0));
+        remote.addDesc(nixlBasicDesc(dst + (7 - i) * chunk, chunk, 0));
+    }
+    nixlXferReqH *request = nullptr;
+    ASSERT_EQ(initiator.createXferReq(NIXL_WRITE, local, remote, name, request), NIXL_SUCCESS);
+    auto status = initiator.postXferReq(request);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (status == NIXL_IN_PROG && std::chrono::steady_clock::now() < deadline) {
+        status = initiator.getXferStatus(request);
+    }
+    ASSERT_EQ(status, NIXL_SUCCESS);
+    for (size_t i = 0; i < 8; ++i) {
+        EXPECT_EQ(destination[i * chunk], 8 - i);
+    }
+    ASSERT_EQ(initiator.releaseXferReq(request), NIXL_SUCCESS);
+    EXPECT_EQ(initiator.deregisterMem(a), NIXL_SUCCESS);
+    EXPECT_EQ(target.deregisterMem(b), NIXL_SUCCESS);
+}
+
 INSTANTIATE_TEST_SUITE_P(SingleAndComposite, UcxRequestRelease, testing::Values(0, 2));
 
 } // namespace
