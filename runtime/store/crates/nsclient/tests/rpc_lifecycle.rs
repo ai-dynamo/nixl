@@ -105,13 +105,13 @@ fn invalid_local_registration_does_not_start_the_worker() {
     let manager = Manager::new();
     let mut rpc = Rpc::new(manager.config()).unwrap();
     let mut invalid = registration();
-    invalid.protocol_version = 99;
+    invalid.protocol_version = 1;
     assert!(matches!(
         rpc.start(invalid),
         Err(RpcLifecycleError::RegistrationVersion {
-            actual: 99,
-            expected: 1,
-        })
+            actual: 1,
+            expected,
+        }) if expected == u32::from(PROTOCOL_VERSION.get())
     ));
     assert_eq!(rpc.connection_state(), ConnectionState::NotStarted);
 

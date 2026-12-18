@@ -13,12 +13,21 @@ parse_args "$@"
 logs=${LOG_DIR:-$(mktemp -d)}
 mkdir -p "$logs"
 socket=${TMPDIR:-/tmp}/nixl-store-initiator-$$.sock
-# Staging for one value per thread, and no Global segment.
+# Scalar mode allows one staging slot per worker. In batch mode the
+# connector can have up to 64 live records with its default options.
+staging_slots=$THREADS
+if [[ -n $BATCH_SIZE ]]; then
+    batch_slots=$((KEYS < 64 ? KEYS : 64))
+    if (( batch_slots > staging_slots )); then
+        staging_slots=$batch_slots
+    fi
+fi
+# Initiators do not store Global objects.
 cat > "$logs/initiator.toml" <<TOML
 global_segment = []
 
 [staging.buddy]
-length = $((THREADS * SLOT_SIZE))
+length = $((staging_slots * SLOT_SIZE))
 min_buffer = $SLOT_SIZE
 max_buffer = $SLOT_SIZE
 TOML
@@ -37,4 +46,4 @@ done
 
 "$BIN_DIR/nixl-store-bench" --socket "$socket" --value-size "$VALUE_SIZE" \
     --keys "$KEYS" --threads "$THREADS" --warmup "$WARMUP" \
-    --iterations "$ITERATIONS" ${TEST:+--test "$TEST"}
+    --iterations "$ITERATIONS" ${TEST:+--test "$TEST"} ${BATCH_SIZE:+--batch-size "$BATCH_SIZE"}

@@ -428,9 +428,12 @@ fn abort_put_request_roundtrips_reservations_and_allocated_placements() {
         None,
         Some(wire::SlotRef {
             peer_id: 7,
-            slot_index: 11,
+            allocation_serial: 11,
             pool_epoch: 3,
-            slot_generation: 5,
+            segment_id: Some(wire::SegmentId {
+                id: 1,
+                allocation_authority: wire::AllocationAuthority::Nsclient as i32,
+            }),
         }),
     ] {
         let original = wire::Message {
@@ -511,9 +514,12 @@ fn write_failed_roundtrips_the_slot_and_failure_reason() {
             Payload::WriteFailed(wire::WriteFailed {
                 slot_ref: Some(wire::SlotRef {
                     peer_id: 7,
-                    slot_index: 11,
+                    allocation_serial: 11,
                     pool_epoch: 3,
-                    slot_generation: 5,
+                    segment_id: Some(wire::SegmentId {
+                        id: 1,
+                        allocation_authority: wire::AllocationAuthority::Nsclient as i32,
+                    }),
                 }),
                 reason,
             }),
