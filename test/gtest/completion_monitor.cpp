@@ -25,6 +25,7 @@
 #include <csignal>
 #include <deque>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -108,8 +109,10 @@ protected:
     [[nodiscard]] request
     createRequest() {
         nixlXferReqH *handle = nullptr;
-        EXPECT_EQ(agent_->createXferReq(NIXL_WRITE, descs_, descs_, name_, handle, &opts_),
-                  NIXL_SUCCESS);
+        if (agent_->createXferReq(NIXL_WRITE, descs_, descs_, name_, handle, &opts_) !=
+            NIXL_SUCCESS) {
+            throw std::runtime_error("Failed to create a transfer request");
+        }
         handles_.push_back(handle);
         return {handle, &backendRequests_.back()};
     }
@@ -203,7 +206,7 @@ TEST_F(completionMonitor, WaitBlocksUntilCallbackOrTimeout) {
     const request req = createRequest();
     ASSERT_EQ(post(req), NIXL_IN_PROG);
 
-    const auto start = std::chrono::steady_clock::now();
+    auto start = std::chrono::steady_clock::now();
     EXPECT_EQ(monitor_->waitAny(done_, 20ms), NIXL_IN_PROG);
     EXPECT_GE(std::chrono::steady_clock::now() - start, 20ms);
 
@@ -211,7 +214,10 @@ TEST_F(completionMonitor, WaitBlocksUntilCallbackOrTimeout) {
         std::this_thread::sleep_for(10ms);
         req.backend->complete();
     });
+    start = std::chrono::steady_clock::now();
     EXPECT_EQ(monitor_->waitAny(done_, 10s), NIXL_SUCCESS);
+    // A wait that misses the wake-up also succeeds, but only at its time limit
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
     EXPECT_THAT(done_, ElementsAre(completed(req)));
 }
 
@@ -234,6 +240,20 @@ TEST_F(completionMonitor, ReleaseAndRepostDetach) {
 
     EXPECT_EQ(post(plain, nullptr), NIXL_SUCCESS);
     EXPECT_EQ(monitor_->size(), 0u);
+}
+
+TEST_F(completionMonitor, FailedRepostDetachesFromBothMonitors) {
+    const gtest::LogIgnoreGuard guard("failed to post the transfer request");
+    nixlCompletionMonitor other(*agent_);
+    const request req = createRequest();
+    req.backend->status = NIXL_SUCCESS;
+    ASSERT_EQ(post(req), NIXL_SUCCESS);
+    EXPECT_TRUE(monitor_->contains(req.handle));
+
+    req.backend->status = NIXL_ERR_BACKEND;
+    EXPECT_EQ(post(req, &other), NIXL_ERR_BACKEND);
+    EXPECT_FALSE(monitor_->contains(req.handle));
+    EXPECT_FALSE(other.contains(req.handle));
 }
 
 TEST_F(completionMonitor, PostRejectsMonitorOfAnotherAgent) {

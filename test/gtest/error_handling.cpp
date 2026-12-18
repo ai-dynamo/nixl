@@ -19,6 +19,7 @@
 #include <chrono>
 #include <gtest/gtest.h>
 #include <nixl_types.h>
+#include <poll.h>
 #include "common.h"
 #include "common/hw_info.h"
 #include "nixl.h"
@@ -298,12 +299,17 @@ TestErrorHandling::Agent::waitForCompletion(nixlXferReqH *req_handle,
                                             Agent &peer,
                                             nixl_notifs_t &peer_notifs) {
     if (m_monitor) {
-        // A peer failure must wake the wait up, which does not poll the request
+        // A peer failure must signal the monitor, because the wait scans also on a timeout
+        pollfd pfd = {m_monitor->fd(), POLLIN, 0};
+        EXPECT_EQ(1, poll(&pfd, 1, std::chrono::milliseconds(wait_timeout).count()));
         std::vector<nixlXferCompletion> done;
         EXPECT_EQ(NIXL_SUCCESS, m_monitor->waitAll(done, wait_timeout));
-        EXPECT_EQ(1u, done.size());
-        m_priv->releaseXferReq(req_handle);
-        return done.empty() ? NIXL_IN_PROG : done.front().status;
+        if (done.size() == 1) {
+            EXPECT_EQ(NIXL_SUCCESS, m_priv->releaseXferReq(req_handle));
+            return done.front().status;
+        }
+        // Poll below until the transfer finishes, so that the request can be released
+        ADD_FAILURE() << "the monitor returned " << done.size() << " requests";
     }
 
     const auto deadline = std::chrono::steady_clock::now() + wait_timeout;

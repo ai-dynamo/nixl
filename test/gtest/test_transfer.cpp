@@ -923,17 +923,20 @@ TEST_P(TestTransfer, CompletionMonitorWaitAll) {
     } else {
         std::vector<nixlXferCompletion> done;
         for (uint32_t seed = 1; seed <= posts; ++seed) {
+            std::vector<nixlXferReqH *> posted, returned;
             for (const auto &xfer : transfers) {
                 fillPayloads(xfer.local, seed);
                 const nixl_status_t status = getAgent(0).postXferReq(xfer.req, &opts);
                 ASSERT_TRUE((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG));
+                posted.push_back(xfer.req);
             }
             EXPECT_EQ(transfers.size(), monitor.size());
             ASSERT_EQ(NIXL_SUCCESS, monitor.waitAll(done, std::chrono::seconds(30)));
-            EXPECT_EQ(transfers.size(), done.size());
             for (const auto &completion : done) {
                 EXPECT_EQ(NIXL_SUCCESS, completion.status);
+                returned.push_back(completion.req);
             }
+            EXPECT_THAT(returned, testing::UnorderedElementsAreArray(posted));
             for (const auto &xfer : transfers) {
                 checkPayloads(xfer.remote, seed);
             }
@@ -990,8 +993,11 @@ TEST_P(TestTransfer, CompletionMonitorDescriptor) {
         ASSERT_TRUE((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG));
         for (const auto &completion : done) {
             EXPECT_EQ(NIXL_SUCCESS, completion.status);
-            EXPECT_EQ(1u, pending.erase(completion.req));
-            EXPECT_EQ(NIXL_SUCCESS, getAgent(0).releaseXferReq(completion.req));
+            if (pending.erase(completion.req) == 1) {
+                EXPECT_EQ(NIXL_SUCCESS, getAgent(0).releaseXferReq(completion.req));
+            } else {
+                ADD_FAILURE() << "the monitor returned a request twice";
+            }
         }
     }
     EXPECT_EQ(0u, monitor.size());
