@@ -114,19 +114,24 @@ progress(GpunetioDeviceLane *lane, uint64_t target) {
     return result;
 }
 
-template<bool mcst>
+enum class operation { get, put };
+
+template<operation op, bool append_dump>
 __device__ inline nixl_status_t
-submitGetLockedImpl(GpunetioDeviceLane *lane,
-                    uint32_t capacity,
-                    uint64_t local_address,
-                    uint32_t local_key,
-                    uint64_t remote_address,
-                    uint32_t remote_key,
-                    size_t bytes,
-                    uint64_t flags,
-                    xferStatusH *status) {
+submitLockedImpl(GpunetioDeviceLane *lane,
+                 uint32_t capacity,
+                 uint64_t local_address,
+                 uint32_t local_key,
+                 uint64_t remote_address,
+                 uint32_t remote_key,
+                 size_t bytes,
+                 uint64_t flags,
+                 xferStatusH *status) {
+    static_assert(op == operation::get || op == operation::put,
+                  "Unsupported native data operation");
+    static_assert(!append_dump || op == operation::get, "DUMP is only valid for GET");
     const uint64_t chunks = 1 + (bytes - 1) / DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE;
-    constexpr uint64_t consistency_wqes = mcst ? 1 : 0;
+    constexpr uint64_t consistency_wqes = append_dump ? 1 : 0;
     if (chunks + consistency_wqes > ~uint64_t{0} - lane->active_ticket) {
         return NIXL_ERR_BACKEND;
     }
@@ -153,22 +158,36 @@ submitGetLockedImpl(GpunetioDeviceLane *lane,
             DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE;
         ticket = doca_gpu_dev_verbs_reserve_wq_slots<owned_qp_mode>(lane->qp, 1);
         auto *wqe = doca_gpu_dev_verbs_get_wqe_ptr(lane->qp, ticket);
-        // Signal each READ; completion is checked in FIFO order.
+        // Signal each transfer; completion is checked in FIFO order.
         constexpr auto ctrl = DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE;
-        doca_gpu_dev_verbs_wqe_prepare_read(lane->qp,
-                                            wqe,
-                                            ticket,
-                                            ctrl,
-                                            remote_address + offset,
-                                            remote_key,
-                                            local_address + offset,
-                                            local_key,
-                                            chunk);
+        if constexpr (op == operation::get) {
+            doca_gpu_dev_verbs_wqe_prepare_read(lane->qp,
+                                                wqe,
+                                                ticket,
+                                                ctrl,
+                                                remote_address + offset,
+                                                remote_key,
+                                                local_address + offset,
+                                                local_key,
+                                                chunk);
+        } else if constexpr (op == operation::put) {
+            doca_gpu_dev_verbs_wqe_prepare_write(lane->qp,
+                                                 wqe,
+                                                 ticket,
+                                                 DOCA_GPUNETIO_MLX5_OPCODE_RDMA_WRITE,
+                                                 ctrl,
+                                                 0,
+                                                 remote_address + offset,
+                                                 remote_key,
+                                                 local_address + offset,
+                                                 local_key,
+                                                 chunk);
+        }
         doca_gpu_dev_verbs_mark_wqes_ready<owned_qp_mode>(lane->qp, ticket, ticket);
         lane->active_ticket = ticket + 1;
         offset += chunk;
     } while (offset < bytes);
-    if constexpr (mcst) {
+    if constexpr (append_dump) {
         // DUMP reads and discards one local byte; the GET destination stays registered
         // until this final CQE completes. Check READ and DUMP errors in the same FIFO.
         if (lane->active_ticket - lane->next_retire >= capacity - 1) {
@@ -201,17 +220,18 @@ submitGetLockedImpl(GpunetioDeviceLane *lane,
     return NIXL_IN_PROG;
 }
 
+template<operation op>
 __device__ inline nixl_status_t
-submitGetLocked(GpunetioDeviceLane *lane,
-                uint64_t local_address,
-                uint32_t local_key,
-                uint64_t remote_address,
-                uint32_t remote_key,
-                size_t bytes,
-                uint64_t flags,
-                xferStatusH *status) {
+submitLocked(GpunetioDeviceLane *lane,
+             uint64_t local_address,
+             uint32_t local_key,
+             uint64_t remote_address,
+             uint32_t remote_key,
+             size_t bytes,
+             uint64_t flags,
+             xferStatusH *status) {
     // A bound lane keeps its QP, and a rebind writes a fresh lane, so the QP is checked
-    // only until a GET stores its capacity. Later GETs read just the lane under the lock.
+    // only until a GET or PUT on a need_mcst=false QP stores its capacity.
     uint32_t capacity = lane->capacity;
     if (lane->failed || !lane->qp || (!capacity && !compat::usesGpuSmDoorbell(lane->qp))) {
         failLane(lane);
@@ -225,29 +245,31 @@ submitGetLocked(GpunetioDeviceLane *lane,
         }
         if (compat::needsDump(lane->qp)) {
             // Leave capacity uncached: older ABI-3 consumers must still check MCST.
-            return submitGetLockedImpl<true>(lane,
-                                             capacity,
-                                             local_address,
-                                             local_key,
-                                             remote_address,
-                                             remote_key,
-                                             bytes,
-                                             flags,
-                                             status);
+            constexpr bool append_dump = op == operation::get;
+            return submitLockedImpl<op, append_dump>(lane,
+                                                     capacity,
+                                                     local_address,
+                                                     local_key,
+                                                     remote_address,
+                                                     remote_key,
+                                                     bytes,
+                                                     flags,
+                                                     status);
         }
         lane->capacity = capacity;
     }
-    return submitGetLockedImpl<false>(
+    return submitLockedImpl<op, false>(
         lane, capacity, local_address, local_key, remote_address, remote_key, bytes, flags, status);
 }
 
+template<operation op>
 __device__ inline nixl_status_t
-submitGet(const memViewElem &local,
-          const memViewElem &remote,
-          size_t bytes,
-          unsigned channel,
-          uint64_t flags,
-          xferStatusH *status) {
+submit(const memViewElem &local,
+       const memViewElem &remote,
+       size_t bytes,
+       unsigned channel,
+       uint64_t flags,
+       xferStatusH *status) {
     if (flags & ~nixl::gpu::flags::defer) {
         return NIXL_ERR_INVALID_PARAM;
     }
@@ -307,7 +329,8 @@ submitGet(const memViewElem &local,
                                         cuda::memory_order_acquire,
                                         cuda::memory_order_acquire)) {
             // Unlock inside this branch before leaving the loop: same-warp callers may contend.
-            const auto result = submitGetLocked(lane, la, le.key, ra, re.key, bytes, flags, status);
+            const auto result =
+                submitLocked<op>(lane, la, le.key, ra, re.key, bytes, flags, status);
             unlockLane(lane);
             return result;
         }
@@ -395,7 +418,34 @@ get(const memViewElem &dst,
         sync<level>();
         nixl_status_t result = NIXL_IN_PROG;
         if (isLeader<level>()) {
-            result = submitGet(dst, src, bytes, channel, flags, status);
+            result = submit<operation::get>(dst, src, bytes, channel, flags, status);
+        }
+        result = broadcastStatus<level>(result);
+        if constexpr (level == level_t::WARP) {
+            sync<level>();
+        }
+        return result;
+    }
+#endif
+    return NIXL_ERR_NOT_SUPPORTED;
+}
+
+template<level_t level>
+__device__ nixl_status_t
+put(const memViewElem &src,
+    const memViewElem &dst,
+    size_t bytes,
+    unsigned channel,
+    uint64_t flags,
+    xferStatusH *status) {
+#if NIXL_GPUNETIO_DEVICE_API_HAS_SDK_PROFILE
+    if constexpr (level != level_t::GRID) {
+        // Every participating producer publishes its own source stores before the leader posts.
+        __threadfence_system();
+        sync<level>();
+        nixl_status_t result = NIXL_IN_PROG;
+        if (isLeader<level>()) {
+            result = submit<operation::put>(src, dst, bytes, channel, flags, status);
         }
         result = broadcastStatus<level>(result);
         if constexpr (level == level_t::WARP) {

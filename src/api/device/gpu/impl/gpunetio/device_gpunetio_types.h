@@ -38,8 +38,8 @@ struct alignas(16) GpunetioDeviceLane {
     alignas(8) uint64_t next_retire;
     alignas(4) uint32_t phase;
     alignas(4) uint32_t failed;
-    // Standard GET queue capacity, stored by the first GET whose QP checks pass and 0 until
-    // then. The host never sets it. It takes what was tail padding, which hosts zero.
+    // Standard GET/PUT queue capacity, cached only for a need_mcst=false QP.
+    // MCST QPs keep it zero so later GETs recheck consistency. The host initializes it to zero.
     alignas(4) uint32_t capacity;
 };
 
