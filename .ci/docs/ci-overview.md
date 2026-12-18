@@ -423,25 +423,29 @@ without opening the console.
 
 ## Slurm job naming
 
-Jobs submitted via the `slurmCI` module are named `${JOB_BASE_NAME}-${BUILD_NUMBER}`; jobs that run multiple parallel allocations within a build insert a `<variant>` before the build number to disambiguate:
+Jobs submitted via the `slurmCI` module are named `${JOB_BASE_NAME}-${BUILD_NUMBER}`; jobs that run multiple parallel allocations within a build insert a `<variant>` before the build number to disambiguate. swx-jenkins-lib appends a random `-<hex>` suffix (8 hex digits) to every name, so a build aborted while its allocation is still pending can cancel it by name:
 
 | Pipeline | Slurm job name pattern |
 |---|---|
-| `nixl-ci-gpu` | `nixl-ci-gpu-<build>` |
-| `nixl-ci-dl-gpu` | `nixl-ci-dl-gpu-<build>` |
-| `nixl-ci-dl-gpu-ep` | `nixl-ci-dl-gpu-ep-<build>` |
-| `nixl-ci-gpu-vr` | `nixl-ci-gpu-vr-<build>` |
-| `nixl-ci-gpu-vr-ep` | `nixl-ci-gpu-vr-ep-<build>` |
-| `nixl-ci-build-wheel` | `nixl-ci-build-wheel-<fw>-<build>` (`fw`: `vllm` or `sglang`) |
-| `nixl-ci-test-llm-container` | `nixl-ci-test-llm-container-<build>` |
+| `nixl-ci-gpu` | `nixl-ci-gpu-<build>-<hex>` |
+| `nixl-ci-dl-gpu` | `nixl-ci-dl-gpu-<build>-<hex>` |
+| `nixl-ci-dl-gpu-ep` | `nixl-ci-dl-gpu-ep-<build>-<hex>` |
+| `nixl-ci-gpu-vr` | `nixl-ci-gpu-vr-<build>-<hex>` |
+| `nixl-ci-gpu-vr-ep` | `nixl-ci-gpu-vr-ep-<build>-<hex>` |
+| `nixl-ci-build-wheel` | `nixl-ci-build-wheel-<fw>-<build>-<hex>` (`fw`: `vllm` or `sglang`) |
+| `nixl-ci-test-llm-container` | `nixl-ci-test-llm-container-<build>-<hex>` |
 
-Use `squeue --name <pattern>` or `squeue -u <user>` to identify which pipeline owns a running job.
+`squeue --name` matches whole names only, so use `squeue -u <user>` and look for the pipeline prefix to identify which pipeline owns a running job.
 
 ## Slurm allocation wait
 
-Every Slurm pipeline's allocation step waits up to 4h for resources (`SLURM_IMMEDIATE_TIMEOUT: 14400`, passed to `salloc --immediate`) before failing, so a busy partition queues the build instead of failing the PR. The allocation step has no step timeout of its own, so each job's `timeout_minutes` is sized to cover the full 4h wait plus the job's build and test runtime, and `nixl-ci-nightly`'s fan-out timeout exceeds the longest leaf job's. `SLURM_JOB_TIMEOUT` (`salloc --time`) counts from when the allocation is granted, so the wait does not shorten it.
+Every Slurm pipeline's allocation step waits for resources (`SLURM_IMMEDIATE_TIMEOUT`, passed to `salloc --immediate`) before failing, so a busy partition queues the build instead of failing the PR. The allocation step has no step timeout of its own, so each job's `timeout_minutes` covers the full wait plus the job's build and test runtime. `SLURM_JOB_TIMEOUT` (`salloc --time`) counts from when the allocation is granted, so the wait does not shorten it.
 
-When changing `SLURM_IMMEDIATE_TIMEOUT`, change `timeout_minutes` (and the nightly fan-out timeout) by the same amount.
+The dlcluster jobs (`nixl-ci-dl-gpu`, `nixl-ci-dl-gpu-ep`, `nixl-ci-gpu-vr`, `nixl-ci-gpu-vr-ep` and the aarch64 sanity of `nixl-ci-build-wheel`) wait up to 115h (114h for the EP jobs) with `timeout_minutes: 7080` (118h). Blossom kills a pod after 120h, and ci-demo sets each pod's `activeDeadlineSeconds` to `timeout_minutes` plus 10 minutes, so `timeout_minutes` must stay below 7190. A node maintenance can still kill a pod earlier. The scctl jobs (`nixl-ci-gpu`, `nixl-ci-test-llm-container`) wait up to 4h (`14400`).
+
+`nixl-ci-nightly` does not wait that long: a leg still queued at its 540-min fan-out timeout is aborted, so nightly runs do not pile up across days.
+
+When changing `SLURM_IMMEDIATE_TIMEOUT`, change `timeout_minutes` by the same amount.
 
 ## Slurm container image sync
 

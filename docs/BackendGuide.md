@@ -102,6 +102,16 @@ Within each transfer request, a descriptor list is passed, if there is room for 
 Note that any transfer request will be prepped only once, but can be posted multiple times, as long as it gets to DONE state before getting reposted. There is no ordering guarantee across transfer requests, and no locking mechanism for any specific memory region; the user is in charge of not corrupting the memory by having two simultaneous transfers to the same location.
 
 Release does not cancel or wait for an active transfer. Core returns `NIXL_ERR_REPOST_ACTIVE` while it remains in progress, preserving the handle. The application must keep buffers and registrations alive, poll to completion, then retry release. To stop a transfer, cancel it with cancelXferReq(), poll to a terminal status, then release.
+
+#### Transfer completion callbacks
+
+Backends that advertise `COMPLETION` must wake the application without requiring it to poll. If
+`nixl_opt_b_args_t::callback` is set, the backend must call `completed(status)` exactly once for
+each accepted post, including when the transfer completes immediately or fails. The backend must
+finish sending any notification before making the call. The backend must synchronize the callback
+with `checkXfer()` so that the waiting thread sees the final status when it wakes. The backend
+must prevent reuse of the request until the callback returns.
+
 ### Notification Handling:
 
 * getNotifs(): Gets notifications received from remote agents (or local in case of loopback). The output is a map from remote agent name to a list (vector) of notifications, in the form of byte array.
@@ -282,6 +292,13 @@ Note that inside a transfer, a backend might provide methods for network resilie
 ### Get transfer status:
 
 The agent will call the backend specific transfer handle that is stored within the agent transfer handle, and check the status of the transfer. This is achieved through a call to **checkXfer** in the SB API. Internal to the backend, they can call their internal progress method, if that’s necessary to get the latest status of the transfers.
+
+### Waiting for transfer completion
+
+Set `nixl_opt_args_t::monitor` to a [`nixlCompletionMonitor`](../src/api/cpp/nixl_monitor.h)
+that was created for the posting agent. `postXferReq()` attaches the request even on immediate success.
+`waitAny()` and `waitAll()` detach the requests they return. Check each returned request's
+`status`. On timeout only completed requests with a final status will be returned.
 
 ### Invalidate transfer request:
 
