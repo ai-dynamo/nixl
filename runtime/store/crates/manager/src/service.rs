@@ -13,9 +13,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use nixl_store_allocator::{
-    AllocatorError, BuddyArena, BuddyLayout, GlobalAllocator, GlobalSegmentAllocator, SlotArena,
-    SlotClass, SlotClassLayout,
+    AllocatorError, BuddyArena, BuddyLayout, GlobalAllocator, GlobalReservation,
+    GlobalSegmentAllocator, SlotArena, SlotClass, SlotClassLayout,
 };
 use nixl_store_types::internal::{
     AbortPutError, AbortPutRequest, AbortPutResponse, AcquireSeqNum, AllocationAuthority,
@@ -23,7 +26,7 @@ use nixl_store_types::internal::{
     CompletionNotif, IdentifierLimits, InstallReadFence, LocalSlotProposal, ObjectId, PeerId,
     Placement, PutRequestKind, ReadFenceInstalled, ReadFenceResolved, RegisterError,
     RegisterRequest, RegisterResponse, RpcSessionId, SegmentInfo, SegmentRef, SizeClassId,
-    SizeQueryRequest, SizeQueryResponse, SizeQueryRpcError, SlotId, SlotIndex, SlotRef,
+    SizeQueryRequest, SizeQueryResponse, SizeQueryRpcError, SlotIndex, SlotRef,
     StableMetadataQueryRequest, StableMetadataQueryResponse, StableMetadataQueryRpcError,
     StartGetError, StartGetRequest, StartGetResponse, StartPutError, StartPutRequest,
     StartPutResponse, WriteFailed,
@@ -38,8 +41,8 @@ use crate::outbound::ManagerOutbound;
 use crate::placement::{PlacementCandidate, PlacementPolicy};
 use crate::rpc::{ActivationError, ClientMessageHandler, RequestContext};
 use crate::slot_table::{
-    BindingClearOutcome, ClearAction, ClearOutcome, CommitAction, CommitOutcome, FailedReadFence,
-    GlobalReleaseOutcome, MutationId, ReadFenceAck, ReadFenceAction, ResolvedMode, ResolvedSlot,
+    BindingClearOutcome, ClearAction, ClearOutcome, CommitAction, CommitOutcome, CommitSource,
+    FailedReadFence, MutationId, ReadFenceAck, ReadFenceAction, ResolvedMode, ResolvedSlot,
     SlotTable, SlotTableError,
 };
 
@@ -92,15 +95,50 @@ pub enum GlobalSlotLayout {
     Buddy,
 }
 
+/// Validated Update `Commit` requests waiting for their old Local read fence
+/// to install. Its mutex is a leaf lock ordered behind `SlotTable`'s object
+/// shards (`object_shard -> ParkedCommits`).
+#[derive(Default)]
+struct ParkedCommits {
+    entries: Mutex<HashMap<MutationId, (RequestContext, CommitRequest)>>,
+}
+
+impl ParkedCommits {
+    /// Records a parked Update `Commit` under `SlotTable`'s object-shard lock.
+    fn insert(&self, mutation: MutationId, context: RequestContext, request: CommitRequest) {
+        let previous = self
+            .entries
+            .lock()
+            .unwrap()
+            .insert(mutation, (context, request));
+        debug_assert!(previous.is_none(), "a mutation has one parked commit");
+    }
+
+    /// Removes and returns the parked Update `Commit` for `mutation`, if any.
+    fn take(&self, mutation: MutationId) -> Option<(RequestContext, CommitRequest)> {
+        self.entries.lock().unwrap().remove(&mutation)
+    }
+}
+
 /// Control-plane entry: coordinates Catalog, Slot Table, Clear Handler, and allocators.
 pub(crate) struct ManagerService<const METADATA_CAPACITY: usize> {
     catalog: ClientCatalog,
     slot_table: SlotTable<METADATA_CAPACITY>,
     clear_handler: ClearHandler,
+    parked_commits: ParkedCommits,
     allocator: GlobalAllocator,
+    failed_global_releases: Mutex<FailedGlobalReleases>,
     placement: PlacementPolicy,
     max_global_slots_per_peer: u64,
     global_slot_layout: GlobalSlotLayout,
+}
+
+/// Handles for unavailable capacity whose physical release failed. Drop the
+/// mutex guard before entering the slot table or the allocator.
+#[derive(Default)]
+struct FailedGlobalReleases {
+    reservations: Vec<GlobalReservation>,
+    capacity_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -117,8 +155,6 @@ pub(crate) enum ManagerError {
     RollbackFailed,
     #[error("a Manager-owned segment is too small for a slot of its largest size class")]
     SegmentTooSmall,
-    #[error("the slot indices of Manager-owned segments are exhausted")]
-    SlotIndicesExhausted,
     #[error("too many Global slots for one peer (limit {limit})")]
     TooManyGlobalSlots { limit: u64 },
     #[error("a Local slot proposal does not name a slot in one of the writer's segments")]
@@ -135,40 +171,18 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
     ) -> Result<(), ManagerError> {
         let slot_ref = request.slot_ref();
         let (segment_ref, object_id) = self.slot_table.slot_identity(slot_ref)?;
-        let mut allocator_error = None;
-        let outcome = self
-            .catalog
-            .with_active_segment(segment_ref, slot_ref.pool_epoch(), |_| {
-                self.slot_table
-                    .write_failed(
-                        &object_id,
-                        context.peer_id(),
-                        context.session_id(),
-                        slot_ref,
-                        |segment_ref| {
-                            self.allocator
-                                .quarantine(segment_ref, slot_ref)
-                                .map_err(|error| {
-                                    allocator_error = Some(error);
-                                    SlotTableError::QuarantineFailed
-                                })
-                        },
-                    )
-                    .map_err(ManagerError::from)
-            });
-        if let Some(error) = allocator_error {
-            error!(
-                peer_id = context.peer_id().get(),
-                rpc_session = context.session_id().get(),
-                request_seq = context.request_seq().get(),
-                ?slot_ref,
-                ?segment_ref,
-                write_failure = ?request.reason(),
-                %error,
-                "Global write quarantine failed"
-            );
-        }
-        let newly_quarantined = outcome?;
+        let newly_quarantined =
+            self.catalog
+                .with_active_segment(segment_ref, slot_ref.pool_epoch(), |_| {
+                    self.slot_table
+                        .write_failed(
+                            &object_id,
+                            context.peer_id(),
+                            context.session_id(),
+                            slot_ref,
+                        )
+                        .map_err(ManagerError::from)
+                })?;
         if newly_quarantined {
             error!(
                 peer_id = context.peer_id().get(),
@@ -203,11 +217,19 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
             catalog,
             slot_table,
             clear_handler: ClearHandler::default(),
+            parked_commits: ParkedCommits::default(),
             allocator,
+            failed_global_releases: Mutex::default(),
             placement,
             max_global_slots_per_peer,
             global_slot_layout,
         }
+    }
+
+    #[cfg(test)]
+    /// Exposes the SlotTable for unit tests provisioning Local bindings directly.
+    pub(crate) fn slot_table(&self) -> &SlotTable<METADATA_CAPACITY> {
+        &self.slot_table
     }
 }
 
@@ -359,145 +381,7 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
         request: CommitRequest,
         emit: &mut dyn FnMut(ManagerOutbound),
     ) {
-        trace!(
-            object_id = ?request.object_id(),
-            slot_ref = ?request.slot_ref(),
-            base_version = ?request.base_version(),
-            "handling Commit"
-        );
-        let mutation_id = MutationId::new(
-            context.peer_id(),
-            context.session_id(),
-            request.mutation_request_seq(),
-        );
-        let mut emitted_response = false;
-        let mut update_drain: Option<(SlotRef, Option<ReadyRelease>, bool)> = None;
-        let outcome = self.slot_table.commit_mutation(
-            request.object_id(),
-            mutation_id,
-            request.slot_ref(),
-            request.base_version(),
-            None,
-            |event| match event {
-                CommitAction::LocalPublish(publish) => {
-                    emitted_response = true;
-                    emit(ManagerOutbound::CommitResponse {
-                        context,
-                        response: CommitResponse::Committed {
-                            publish: Some(publish),
-                        },
-                    });
-                }
-                CommitAction::UpdateVisibility {
-                    publish,
-                    old_slot_ref,
-                    old_authority,
-                    old_fence_owner,
-                    old_release_ready,
-                } => {
-                    let new_local_slot = publish.as_ref().map(|p| p.slot_ref());
-                    emitted_response = true;
-                    emit(ManagerOutbound::CommitResponse {
-                        context,
-                        response: CommitResponse::Committed { publish },
-                    });
-                    let kind = match old_fence_owner {
-                        None => {
-                            debug_assert_eq!(old_authority, AllocationAuthority::Manager);
-                            DrainKind::Global
-                        }
-                        Some(owner) => match new_local_slot {
-                            Some(new_slot)
-                                if new_slot.slot_id().peer_id()
-                                    == old_slot_ref.slot_id().peer_id() =>
-                            {
-                                DrainKind::LocalReplace { owner, new_slot }
-                            }
-                            _ => DrainKind::LocalRemove {
-                                owner,
-                                takeover_requester: None,
-                            },
-                        },
-                    };
-                    let ready = self.clear_handler.begin_drain(
-                        DrainStarted {
-                            object_id: request.object_id(),
-                            slot_ref: old_slot_ref,
-                            kind,
-                        },
-                        emit,
-                    );
-                    update_drain = Some((old_slot_ref, ready, old_release_ready));
-                }
-                CommitAction::RestoreOldFence(request) => {
-                    emit(ManagerOutbound::ResolveReadFence(request));
-                }
-            },
-        );
-        match outcome {
-            Ok(CommitOutcome::Committed { slot_ref, .. }) => {
-                trace!(
-                    object_id = ?request.object_id(),
-                    ?slot_ref,
-                    local = emitted_response,
-                    "Commit published object"
-                );
-                if !emitted_response {
-                    emit(ManagerOutbound::CommitResponse {
-                        context,
-                        response: CommitResponse::Committed { publish: None },
-                    });
-                }
-            }
-            Ok(CommitOutcome::UpdateCommitted { slot_ref, .. }) => {
-                let Some((old_slot_ref, ready, old_release_ready)) = update_drain else {
-                    unreachable!("Update commit must enqueue visibility work");
-                };
-                self.finish_drain(old_slot_ref, ready, old_release_ready, emit);
-                debug!(
-                    object_id = ?request.object_id(),
-                    ?slot_ref,
-                    ?old_slot_ref,
-                    "Commit published Update"
-                );
-            }
-            Ok(CommitOutcome::FencePending) => todo!("Local Upsert service flow"),
-            Ok(CommitOutcome::Cancelled { releasable_slot }) => {
-                if let Err(error) = self.release_writer_slot(releasable_slot) {
-                    error!(
-                        peer_id = context.peer_id().get(),
-                        rpc_session = context.session_id().get(),
-                        request_seq = context.request_seq().get(),
-                        ?releasable_slot,
-                        %error,
-                        "cancelled Commit could not release its slot"
-                    );
-                }
-                debug!(?releasable_slot, "Commit acknowledged cancellation");
-                emit(ManagerOutbound::CommitResponse {
-                    context,
-                    response: CommitResponse::Cancelled,
-                });
-            }
-            Ok(CommitOutcome::BaseVersionMismatch { releasable_slot }) => {
-                let response = self.reject_base_version_mismatch(&context, releasable_slot);
-                emit(ManagerOutbound::CommitResponse { context, response });
-            }
-            Err(error) => {
-                debug!(
-                    object_id = ?request.object_id(),
-                    slot_ref = ?request.slot_ref(),
-                    %error,
-                    "Commit rejected"
-                );
-                emit(ManagerOutbound::CommitResponse {
-                    context,
-                    response: CommitResponse::Rejected {
-                        error: Self::commit_error(error),
-                    },
-                });
-            }
-        }
+        self.commit(context, request, CommitSource::Request, emit);
     }
 
     fn handle_abort_put(
@@ -793,7 +677,15 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
             Ok(ReadFenceAck::ClearFailed(error)) => {
                 warn!(?object_id, ?slot_ref, %error, "fenced Local binding was not removed");
             }
-            Ok(ReadFenceAck::Update(_) | ReadFenceAck::Restored) => {}
+            Ok(ReadFenceAck::Update {
+                mutation,
+                commit_parked,
+            }) => {
+                if commit_parked {
+                    self.resume_parked_commit(mutation, emit);
+                }
+            }
+            Ok(ReadFenceAck::Restored) => {}
             Err(error) => {
                 debug!(
                     object_id = ?installed.object_id(),
@@ -822,7 +714,19 @@ impl<const METADATA_CAPACITY: usize> ClientMessageHandler for ManagerService<MET
             },
         ) {
             Ok(FailedReadFence::Clear | FailedReadFence::AbortedUpdate) => {}
-            Ok(FailedReadFence::LiveUpdate(_)) => todo!("Local Upsert fence failure"),
+            Ok(FailedReadFence::LiveUpdate {
+                mutation,
+                commit_parked,
+            }) => {
+                debug!(
+                    object_id = ?fence.object_id(),
+                    fence_owner = ?fence.fence_owner(),
+                    "live Update cancelled after read-fence install failed"
+                );
+                if commit_parked {
+                    self.resume_parked_commit(mutation, emit);
+                }
+            }
             Err(slot_error) => {
                 debug!(
                     object_id = ?fence.object_id(),
@@ -939,36 +843,39 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
 
 impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
     /// Admits a peer provisionally: sets up its slot-table indexes, builds the
-    /// allocators of its Manager-owned segments, and activates its segments.
+    /// allocators of its Manager-owned segments, and activates all segments.
     /// The peer stays out of placement until `activate_peer`.
     fn register(&self, request: &RegisterRequest) -> Result<PeerId, ManagerError> {
-        if request
-            .segments()
-            .iter()
-            .any(|segment| segment.allocation_authority() != AllocationAuthority::Manager)
-        {
-            // TODO: Local registration needs the matching Local service paths.
-            return Err(CatalogError::InvalidAllocationAuthority.into());
-        }
-        // The catalog validates the request, including the allocation
-        // constraints the size classes are built from.
+        // The catalog validates the request, including Local capacity reports
+        // and the allocation constraints the size classes are built from.
         let peer_id = self.catalog.register(request)?;
         let set_up = || -> Result<(), ManagerError> {
             self.slot_table.register_peer(peer_id)?;
-            let mut segments: Vec<_> = request.segments().iter().collect();
-            // Slot indices are unique within a peer, so each segment's slots
-            // follow those of the segment before it.
-            segments.sort_unstable_by_key(|segment| segment.segment_id().get());
-            let mut next_slot_index = 0;
-            for segment in segments {
-                let (first, limit) = (next_slot_index, self.max_global_slots_per_peer);
-                let allocator;
-                (allocator, next_slot_index) = match self.global_slot_layout {
-                    GlobalSlotLayout::SizeClasses => global_slot_arena(segment, first, limit)
-                        .map(|(arena, end)| (GlobalSegmentAllocator::new(arena), end))?,
-                    GlobalSlotLayout::Buddy => buddy_slot_arena(segment, first, limit)
-                        .map(|(arena, end)| (GlobalSegmentAllocator::new(arena), end))?,
+            let mut slots_used = 0;
+            for segment in request
+                .segments()
+                .iter()
+                .filter(|segment| segment.allocation_authority() == AllocationAuthority::Manager)
+            {
+                let limit = self.max_global_slots_per_peer;
+                let (allocator, total) = match self.global_slot_layout {
+                    GlobalSlotLayout::SizeClasses => global_slot_arena(segment, slots_used, limit)
+                        .map(|(arena, total)| {
+                            (
+                                GlobalSegmentAllocator::new(arena, segment.pool_epoch()),
+                                total,
+                            )
+                        })?,
+                    GlobalSlotLayout::Buddy => {
+                        buddy_slot_arena(segment, slots_used, limit).map(|(arena, total)| {
+                            (
+                                GlobalSegmentAllocator::new(arena, segment.pool_epoch()),
+                                total,
+                            )
+                        })?
+                    }
                 };
+                slots_used = total;
                 self.allocator
                     .register_segment(SegmentRef::new(peer_id, segment.segment_id()), allocator)?;
             }
@@ -998,12 +905,21 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
         };
         // A failed registration may not have reached every step, so missing
         // state is expected here.
+        let mut all_segments_removed = true;
         for segment_id in segment_ids {
             if segment_id.allocation_authority() == AllocationAuthority::Manager {
-                let _ = self
-                    .allocator
-                    .unregister_segment(SegmentRef::new(peer_id, segment_id));
+                let segment_ref = SegmentRef::new(peer_id, segment_id);
+                match self.allocator.unregister_segment(segment_ref) {
+                    Ok(()) | Err(AllocatorError::InvalidSegment) => {}
+                    Err(error) => {
+                        all_segments_removed = false;
+                        warn!(?segment_ref, %error, "Global allocator could not be removed");
+                    }
+                }
             }
+        }
+        if all_segments_removed {
+            self.allocator.forget_retired_peer(peer_id);
         }
         if let Err(error) = self.slot_table.abort_registration(peer_id) {
             warn!(peer_id = peer_id.get(), %error, "peer indexes could not be removed");
@@ -1063,7 +979,7 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
         if let Some(proposal) = request.local_proposal() {
             match self.with_local_proposal(context.peer_id(), request, proposal, |slot| {
                 self.slot_table
-                    .install_writing_slot(request.object_id(), mutation_id, slot)
+                    .install_local_writing_slot(request.object_id(), mutation_id, slot)
             }) {
                 Ok(_) => {
                     return Self::upsert_response(
@@ -1073,6 +989,22 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
                         admission.resolved_mode,
                         admission.base_version,
                     );
+                }
+                // A concurrent Clear or read-fence failure already removed our
+                // admission, so Global placement cannot succeed either.
+                Err(
+                    error @ ManagerError::SlotTable(
+                        SlotTableError::PutNotFound | SlotTableError::MutationIdMismatch,
+                    ),
+                ) => {
+                    debug!(
+                        object_id = ?request.object_id(),
+                        ?error,
+                        "Upsert admission ended before Local placement"
+                    );
+                    return StartPutResponse::Rejected {
+                        error: Self::start_put_error(error),
+                    };
                 }
                 Err(error) => debug!(
                     object_id = ?request.object_id(),
@@ -1103,9 +1035,8 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
                     candidate,
                     request.value_length(),
                     |allocation| {
-                        allocation.map_or(Ok(()), |(segment_ref, index)| {
-                            self.allocator
-                                .release(segment_ref, index)
+                        allocation.map_or(Ok(()), |reservation| {
+                            self.release_global_reservation(reservation)
                                 .map_err(|_| ManagerError::RollbackFailed)
                         })
                     },
@@ -1142,7 +1073,7 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
         if slot_ref.slot_id().peer_id() != writer {
             return Err(ManagerError::InvalidLocalProposal);
         }
-        let segment_ref = SegmentRef::new(writer, buffer.segment_id());
+        let segment_ref = slot_ref.segment_ref();
         self.catalog.with_validated_local_allocation(
             segment_ref,
             slot_ref.pool_epoch(),
@@ -1158,14 +1089,7 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
                 if !inside || !buffer.offset().is_multiple_of(alignment) {
                     return Err(ManagerError::InvalidLocalProposal);
                 }
-                let slot = ResolvedSlot::new(
-                    segment_ref,
-                    slot_ref.pool_epoch(),
-                    slot_ref.slot_id().slot_index(),
-                    slot_ref.slot_generation(),
-                    buffer.offset(),
-                    buffer.length(),
-                );
+                let slot = ResolvedSlot::new(slot_ref, buffer.offset(), buffer.length());
                 admit(slot).map_err(ManagerError::from)
             },
         )
@@ -1187,29 +1111,6 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
         }
     }
 
-    /// Releases the new generation of an Update whose base version no longer
-    /// matches, and rejects the commit.
-    fn reject_base_version_mismatch(
-        &self,
-        context: &RequestContext,
-        releasable_slot: SlotRef,
-    ) -> CommitResponse {
-        if let Err(error) = self.release_writer_slot(releasable_slot) {
-            error!(
-                peer_id = context.peer_id().get(),
-                rpc_session = context.session_id().get(),
-                request_seq = context.request_seq().get(),
-                ?releasable_slot,
-                %error,
-                "rejected Upsert could not release its new slot"
-            );
-        }
-        trace!(?releasable_slot, "Commit rejected a base version mismatch");
-        CommitResponse::Rejected {
-            error: CommitError::BaseVersionMismatch,
-        }
-    }
-
     /// Removes a failed slotless Upsert admission idempotently.
     fn rollback_upsert_start(
         &self,
@@ -1225,7 +1126,7 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
         match outcome {
             Ok(ClearOutcome::ReservationCancelled { slot_ref: None, .. })
             | Ok(ClearOutcome::UpdateAborted { slot_ref: None, .. })
-            | Err(SlotTableError::PutNotFound) => Ok(()),
+            | Err(SlotTableError::PutNotFound | SlotTableError::MutationIdMismatch) => Ok(()),
             outcome => {
                 warn!(
                     ?object_id,
@@ -1333,11 +1234,230 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
             });
         }
 
+        if let ClearOutcome::UpdateCancelled {
+            mutation,
+            commit_parked: true,
+            ..
+        } = outcome
+        {
+            self.resume_parked_commit(mutation, emit);
+        }
+
         // Release any already-drained slot after invalidation has been emitted.
         // Release failures never withhold an earned response.
         if let Some((slot_ref, release_ready)) = Self::invalidated_binding(&outcome) {
             self.finish_drain(slot_ref, drained, release_ready, emit);
         }
+    }
+
+    /// Executes a client (`CommitSource::Request`) or resumed
+    /// (`CommitSource::Parked`) `Commit` against `SlotTable` and dispatches its
+    /// outbound work.
+    fn commit(
+        &self,
+        context: RequestContext,
+        request: CommitRequest,
+        source: CommitSource,
+        emit: &mut dyn FnMut(ManagerOutbound),
+    ) {
+        trace!(
+            object_id = ?request.object_id(),
+            slot_ref = ?request.slot_ref(),
+            base_version = ?request.base_version(),
+            ?source,
+            "handling Commit"
+        );
+        let mutation_id = MutationId::new(
+            context.peer_id(),
+            context.session_id(),
+            request.mutation_request_seq(),
+        );
+        let mut emitted_response = false;
+        let mut update_drain: Option<(SlotRef, Option<ReadyRelease>, bool)> = None;
+        let outcome = self.slot_table.commit_mutation(
+            request.object_id(),
+            mutation_id,
+            request.slot_ref(),
+            request.base_version(),
+            None,
+            source,
+            |event| match event {
+                CommitAction::LocalPublish(publish) => {
+                    emit(ManagerOutbound::CommitResponse {
+                        context,
+                        response: CommitResponse::Committed {
+                            publish: Some(publish),
+                        },
+                    });
+                    emitted_response = true;
+                }
+                CommitAction::UpdateVisibility {
+                    publish,
+                    old_slot_ref,
+                    old_authority,
+                    old_fence_owner,
+                    old_release_ready,
+                } => {
+                    let new_local_slot = publish.as_ref().map(|p| p.slot_ref());
+                    emit(ManagerOutbound::CommitResponse {
+                        context,
+                        response: CommitResponse::Committed { publish },
+                    });
+                    let kind = match old_fence_owner {
+                        None => {
+                            debug_assert_eq!(old_authority, AllocationAuthority::Manager);
+                            DrainKind::Global
+                        }
+                        Some(owner) => match new_local_slot {
+                            Some(new_slot)
+                                if new_slot.slot_id().peer_id()
+                                    == old_slot_ref.slot_id().peer_id() =>
+                            {
+                                DrainKind::LocalReplace { owner, new_slot }
+                            }
+                            _ => DrainKind::LocalRemove {
+                                owner,
+                                takeover_requester: None,
+                            },
+                        },
+                    };
+                    let ready = self.clear_handler.begin_drain(
+                        DrainStarted {
+                            object_id: request.object_id(),
+                            slot_ref: old_slot_ref,
+                            kind,
+                        },
+                        emit,
+                    );
+                    update_drain = Some((old_slot_ref, ready, old_release_ready));
+                    emitted_response = true;
+                }
+                CommitAction::RestoreOldFence(resolve) => {
+                    emit(ManagerOutbound::ResolveReadFence(resolve));
+                }
+                CommitAction::FencePending => {
+                    // Waiting ends when the fence reply arrives, a Clear
+                    // cancels the Update, or the owner disconnects and is
+                    // declared failed.
+                    self.parked_commits
+                        .insert(mutation_id, context, request.clone());
+                }
+            },
+        );
+        match outcome {
+            Ok(CommitOutcome::Committed { slot_ref, .. }) => {
+                trace!(
+                    object_id = ?request.object_id(),
+                    ?slot_ref,
+                    local = emitted_response,
+                    "Commit published object"
+                );
+                if !emitted_response {
+                    emit(ManagerOutbound::CommitResponse {
+                        context,
+                        response: CommitResponse::Committed { publish: None },
+                    });
+                }
+            }
+            Ok(CommitOutcome::UpdateCommitted { slot_ref, .. }) => {
+                let Some((old_slot_ref, ready, old_release_ready)) = update_drain else {
+                    unreachable!("Update commit must enqueue visibility work");
+                };
+                self.finish_drain(old_slot_ref, ready, old_release_ready, emit);
+                debug!(
+                    object_id = ?request.object_id(),
+                    ?slot_ref,
+                    ?old_slot_ref,
+                    "Commit published Update"
+                );
+            }
+            Ok(CommitOutcome::FencePending) => {
+                trace!(
+                    object_id = ?request.object_id(),
+                    slot_ref = ?request.slot_ref(),
+                    "Commit parked awaiting Local read fence"
+                );
+            }
+            Ok(CommitOutcome::Cancelled { releasable_slot }) => {
+                self.finish_uncommitted_slot(
+                    context,
+                    releasable_slot,
+                    CommitResponse::Cancelled,
+                    "cancelled Commit could not release its slot",
+                    emit,
+                );
+                debug!(?releasable_slot, "Commit acknowledged cancellation");
+            }
+            Ok(CommitOutcome::FenceFailed { releasable_slot }) => {
+                self.finish_uncommitted_slot(
+                    context,
+                    releasable_slot,
+                    CommitResponse::Rejected {
+                        error: CommitError::Internal,
+                    },
+                    "fence-failed Commit could not release its slot",
+                    emit,
+                );
+                debug!(?releasable_slot, "Commit rejected after read-fence failure");
+            }
+            Ok(CommitOutcome::BaseVersionMismatch { releasable_slot }) => {
+                self.finish_uncommitted_slot(
+                    context,
+                    releasable_slot,
+                    CommitResponse::Rejected {
+                        error: CommitError::BaseVersionMismatch,
+                    },
+                    "rejected Upsert could not release its new slot",
+                    emit,
+                );
+                trace!(?releasable_slot, "Commit rejected a base version mismatch");
+            }
+            Err(error) => {
+                debug!(
+                    object_id = ?request.object_id(),
+                    slot_ref = ?request.slot_ref(),
+                    %error,
+                    "Commit rejected"
+                );
+                emit(ManagerOutbound::CommitResponse {
+                    context,
+                    response: CommitResponse::Rejected {
+                        error: Self::commit_error(error),
+                    },
+                });
+            }
+        }
+    }
+
+    /// Resumes a parked Update `Commit` after its read fence installed, failed,
+    /// or was cancelled by `Clear`.
+    fn resume_parked_commit(&self, mutation: MutationId, emit: &mut dyn FnMut(ManagerOutbound)) {
+        if let Some((context, request)) = self.parked_commits.take(mutation) {
+            self.commit(context, request, CommitSource::Parked, emit);
+        }
+    }
+
+    /// Releases an uncommitted writer slot before emitting its `CommitResponse`
+    /// so a Local writer cannot reuse the slot ahead of Manager bookkeeping.
+    fn finish_uncommitted_slot(
+        &self,
+        context: RequestContext,
+        slot_ref: SlotRef,
+        response: CommitResponse,
+        failure_message: &'static str,
+        emit: &mut dyn FnMut(ManagerOutbound),
+    ) {
+        if let Err(error) = self.release_writer_slot(slot_ref) {
+            error!(
+                peer_id = context.peer_id().get(),
+                rpc_session = context.session_id().get(),
+                request_seq = context.request_seq().get(),
+                ?slot_ref,
+                %error,
+                "{failure_message}"
+            );
+        }
+        emit(ManagerOutbound::CommitResponse { context, response });
     }
 
     /// Returns the removed slot and immediate drain status when `outcome`
@@ -1423,8 +1543,7 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
     /// slot on the answer it receives, so the Manager only drops its
     /// bookkeeping and authorizes nothing.
     fn release_writer_slot(&self, slot_ref: SlotRef) -> Result<(), ManagerError> {
-        let (segment_ref, _) = self.slot_table.slot_identity(slot_ref)?;
-        match segment_ref.segment_id().allocation_authority() {
+        match slot_ref.segment_ref().segment_id().allocation_authority() {
             AllocationAuthority::Manager => self.finish_global_release(slot_ref),
             AllocationAuthority::NsClient => {
                 self.slot_table.authorize_local_release(slot_ref)?;
@@ -1434,22 +1553,44 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
     }
 
     fn finish_global_release(&self, slot_ref: SlotRef) -> Result<(), ManagerError> {
-        match self.slot_table.finalize_global_release(slot_ref)? {
-            GlobalReleaseOutcome::Released {
-                slot_ref: released_slot,
-                segment_id,
-                ..
-            } => {
-                // The slot is already reusable in the Slot Table, so a failure
-                // here strands its capacity in the allocator. Every caller
-                // logs the propagated error with its own request context.
-                let segment_ref = SegmentRef::new(released_slot.slot_id().peer_id(), segment_id);
-                self.allocator
-                    .release(segment_ref, released_slot.slot_id().slot_index())?;
-            }
-            GlobalReleaseOutcome::Retired { .. } => {}
-        }
+        self.slot_table
+            .finalize_global_release(slot_ref, |reservation| {
+                self.release_global_reservation(reservation)
+                    .map_err(ManagerError::from)
+            })?;
         Ok(())
+    }
+
+    fn release_global_reservation(
+        &self,
+        reservation: GlobalReservation,
+    ) -> Result<(), AllocatorError> {
+        self.allocator
+            .release_reservation(reservation)
+            .map_err(|(error, reservation)| {
+                let segment_ref = reservation.segment_ref();
+                let pool_epoch = reservation.pool_epoch();
+                let serial = reservation.serial();
+                let capacity_bytes = reservation.capacity();
+                // The allocator has dropped its locks before we park the handle.
+                let (held_reservations, held_capacity_bytes) = {
+                    let mut failed = self.failed_global_releases.lock().unwrap();
+                    failed.reservations.push(reservation);
+                    failed.capacity_bytes = failed.capacity_bytes.saturating_add(capacity_bytes);
+                    (failed.reservations.len(), failed.capacity_bytes)
+                };
+                warn!(
+                    ?segment_ref,
+                    ?pool_epoch,
+                    ?serial,
+                    capacity_bytes,
+                    held_reservations,
+                    held_capacity_bytes,
+                    %error,
+                    "Global allocator release failed; the held reservation blocks segment unregistration"
+                );
+                error
+            })
     }
 
     /// Tries the candidates in order and returns the first slot `attempt`
@@ -1474,6 +1615,7 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
                 .with_validated_global_placement(candidate, value_length, |_| attempt(candidate))
             {
                 Ok(slot) => return Ok(slot),
+                Err(ManagerError::Allocator(AllocatorError::SerialExhausted)) => continue,
                 Err(ManagerError::Allocator(AllocatorError::InsufficientCapacity))
                 | Err(ManagerError::Catalog(CatalogError::SegmentUnavailable)) => {
                     debug!(
@@ -1626,50 +1768,43 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
         mutation_id: MutationId,
         candidate: PlacementCandidate,
         value_length: u64,
-        rollback: impl FnOnce(Option<(SegmentRef, SlotIndex)>) -> Result<(), ManagerError>,
+        rollback: impl FnOnce(Option<GlobalReservation>) -> Result<(), ManagerError>,
     ) -> Result<ResolvedSlot, ManagerError> {
-        let segment_ref = candidate.segment_ref();
-        let allocation = match self.allocator.allocate(segment_ref, value_length) {
-            Ok(allocation) => allocation,
+        let reservation = match self
+            .allocator
+            .reserve(candidate.segment_ref(), value_length)
+        {
+            Ok(reservation) => reservation,
             Err(error) => {
                 rollback(None)?;
                 return Err(error.into());
             }
         };
-        let slot_id = SlotId::new(segment_ref.peer_id(), allocation.slot_index());
-        let generation = match self.slot_table.current_global_generation(slot_id) {
-            Ok(generation) => generation,
-            Err(error) => {
-                rollback(Some((segment_ref, allocation.slot_index())))?;
-                return Err(error.into());
-            }
-        };
-        let slot = ResolvedSlot::new(
-            segment_ref,
-            candidate.pool_epoch(),
-            allocation.slot_index(),
-            generation,
-            allocation.offset(),
-            allocation.capacity(),
-        );
-        if let Err(error) = self
-            .slot_table
-            .install_writing_slot(object_id, mutation_id, slot)
-        {
-            rollback(Some((segment_ref, allocation.slot_index())))?;
-            return Err(error.into());
+        if reservation.pool_epoch() != candidate.pool_epoch() {
+            rollback(Some(reservation))?;
+            return Err(CatalogError::InvalidPoolEpoch.into());
         }
-        Ok(slot)
+
+        match self
+            .slot_table
+            .install_global_reservation(object_id, mutation_id, reservation)
+        {
+            Ok(slot) => Ok(slot),
+            Err((error, reservation)) => {
+                rollback(Some(reservation))?;
+                Err(error.into())
+            }
+        }
     }
 
     fn rollback_reservation(
         &self,
         object_id: &ObjectId,
         mutation_id: MutationId,
-        allocation: Option<(SegmentRef, SlotIndex)>,
+        reservation: Option<GlobalReservation>,
     ) -> Result<(), ManagerError> {
-        let allocation_result = allocation
-            .map(|(segment_ref, index)| self.allocator.release(segment_ref, index))
+        let allocation_result = reservation
+            .map(|reservation| self.release_global_reservation(reservation))
             .transpose();
         let slot_result = self
             .slot_table
@@ -1694,8 +1829,8 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
     }
 }
 
-/// Builds the arena of a Manager-owned segment, with slots numbered from
-/// `first_slot_index`. Returns it with the index after its last slot.
+/// Builds a Global fixed-size arena with segment-private indices. Returns
+/// the running peer total for the registration budget.
 ///
 /// Slot sizes are the powers of two from the smallest that holds the minimum
 /// object to the smallest that holds the maximum one, and each size class gets
@@ -1704,7 +1839,7 @@ impl<const METADATA_CAPACITY: usize> ManagerService<METADATA_CAPACITY> {
 /// earlier segments of the same peer.
 fn global_slot_arena(
     segment: &SegmentInfo,
-    first_slot_index: u64,
+    slots_used: u64,
     max_global_slots_per_peer: u64,
 ) -> Result<(SlotArena, u64), ManagerError> {
     let capacity = segment.total_capacity_bytes();
@@ -1720,19 +1855,19 @@ fn global_slot_arena(
     // A multiple of the largest slot size, so every class starts aligned to
     // its own slot size.
     let share = (capacity / u64::from(class_count)) & !(largest - 1);
-    let mut next_slot_index = first_slot_index;
+    let mut total = slots_used;
     let mut classes = Vec::with_capacity(class_count as usize);
     for class in 0..class_count {
         let slot_size = smallest << class;
         let slot_count = share / slot_size;
-        let end = slot_range_end(next_slot_index, slot_count, max_global_slots_per_peer)?;
+        let end = checked_slot_total(total, slot_count, max_global_slots_per_peer)?;
         // Each slot needs one usize in the class's free list.
         let free_list_bytes = slot_count.checked_mul(std::mem::size_of::<usize>() as u64);
         if free_list_bytes.is_none_or(|bytes| bytes > isize::MAX as u64) {
             return Err(AllocatorError::InvalidLayout.into());
         }
         let layout = SlotClassLayout::try_new(
-            SlotIndex::new(next_slot_index),
+            SlotIndex::new(total - slots_used),
             slot_count,
             slot_size,
             u64::from(class) * share,
@@ -1740,19 +1875,16 @@ fn global_slot_arena(
             capacity,
         )?;
         classes.push(SlotClass::new(SizeClassId::new(class + 1), layout));
-        next_slot_index = end;
+        total = end;
     }
-    Ok((
-        SlotArena::try_new(segment.region_id(), classes)?,
-        next_slot_index,
-    ))
+    Ok((SlotArena::try_new(segment.region_id(), classes)?, total))
 }
 
-/// Builds the buddy arena of a Manager-owned segment, with slots numbered from
-/// `first_slot_index`. Returns it with the index after its last slot.
+/// Builds a Global buddy arena with segment-private indices and returns the
+/// running peer total for the registration budget.
 fn buddy_slot_arena(
     segment: &SegmentInfo,
-    first_slot_index: u64,
+    slots_used: u64,
     max_global_slots_per_peer: u64,
 ) -> Result<(BuddyArena, u64), ManagerError> {
     let (smallest, largest) = slot_size_range(segment)?;
@@ -1760,16 +1892,8 @@ fn buddy_slot_arena(
         return Err(ManagerError::SegmentTooSmall);
     }
     let layout = BuddyLayout::try_new(segment.total_capacity_bytes(), smallest, largest)?;
-    let end = slot_range_end(
-        first_slot_index,
-        layout.slot_count(),
-        max_global_slots_per_peer,
-    )?;
-    let arena = BuddyArena::try_new(
-        segment.region_id(),
-        SlotIndex::new(first_slot_index),
-        layout,
-    )?;
+    let end = checked_slot_total(slots_used, layout.slot_count(), max_global_slots_per_peer)?;
+    let arena = BuddyArena::try_new(segment.region_id(), SlotIndex::new(0), layout)?;
     Ok((arena, end))
 }
 
@@ -1792,23 +1916,10 @@ fn slot_size_range(segment: &SegmentInfo) -> Result<(u64, u64), ManagerError> {
     Ok((smallest, largest))
 }
 
-/// Returns the index after `slot_count` slots from `first_slot_index`, if
-/// they stay below the Local range and within the per-peer slot limit.
-fn slot_range_end(
-    first_slot_index: u64,
-    slot_count: u64,
-    max_global_slots_per_peer: u64,
-) -> Result<u64, ManagerError> {
-    let end = first_slot_index
-        .checked_add(slot_count)
-        .filter(|&end| end <= SlotIndex::FIRST_LOCAL.get())
-        .ok_or(ManagerError::SlotIndicesExhausted)?;
-    if end > max_global_slots_per_peer {
-        return Err(ManagerError::TooManyGlobalSlots {
-            limit: max_global_slots_per_peer,
-        });
-    }
-    Ok(end)
+fn checked_slot_total(used: u64, slots: u64, limit: u64) -> Result<u64, ManagerError> {
+    used.checked_add(slots)
+        .filter(|&total| total <= limit)
+        .ok_or(ManagerError::TooManyGlobalSlots { limit })
 }
 
 #[cfg(test)]

@@ -10,7 +10,23 @@ components:
     - .ci/docs/**
     - .github/workflows/fern-check.yml
     - skills/**
+    - .agents/**   # skills symlink
+    - .claude/**   # skills symlink
     - "*.md"
+  # Read by no Jenkins job: GitHub workflows, repo, lint and review config, and
+  # the path filter itself. Files only nightly jobs read stay in `all`.
+  ci:
+    - .github/**
+    - .ci/path-filters.yaml
+    - .ci/scripts/check_path_filters.py
+    - .ci/scripts/check_prints.sh
+    - /.clang-format
+    - /.clang-tidy
+    - /.coderabbit.yaml
+    - /.codespellrc
+    - /.gitignore
+    - /.pre-commit-config.yaml
+    - /CODEOWNERS
   nixl_store:
     - runtime/store/**
     - .github/workflows/store-checks.yml
@@ -19,10 +35,7 @@ components:
   # has to be classified here explicitly.
   all:
     - /README.md   # pyproject.toml embeds it in the wheel
-    - .agents/**
     - .ci/**
-    - .claude/**
-    - .github/**
     - .gitlab/**
     - benchmark/**
     - contrib/**
@@ -32,13 +45,6 @@ components:
     - src/**
     - subprojects/**
     - test/**
-    - /.clang-format
-    - /.clang-tidy
-    - /.coderabbit.yaml
-    - /.codespellrc
-    - /.gitignore
-    - /.pre-commit-config.yaml
-    - /CODEOWNERS
     - /Cargo.lock
     - /Cargo.toml
     - /Doxyfile

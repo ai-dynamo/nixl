@@ -12,10 +12,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use bitvec::vec::BitVec;
 use nixl_store_types::internal::{
-    PeerId, RegionId, SegmentId, SegmentRef, SizeClassId, SlotIndex, SlotRef, StagingAllocationId,
+    AllocationSerial, PeerId, PoolEpoch, RegionId, SegmentId, SegmentRef, SizeClassId, SlotIndex,
 };
 use thiserror::Error;
-use tracing::{info, instrument, trace};
+use tracing::{info, instrument, trace, warn};
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum AllocatorError {
@@ -35,12 +35,14 @@ pub enum AllocatorError {
     LocalRegionConflict(RegionId),
     #[error("invalid segment")]
     InvalidSegment,
+    #[error("segment still has allocated slots")]
+    SegmentBusy,
     #[error("invalid slot")]
     InvalidSlot,
-    #[error("slot is quarantined")]
-    Quarantined,
     #[error("slot reference is stale or belongs to another peer")]
     StaleReference,
+    #[error("allocation serials are exhausted for this segment epoch")]
+    SerialExhausted,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -444,6 +446,11 @@ fn index_ranges_overlap(a: &SlotClassLayout, b: &SlotClassLayout) -> bool {
 /// maps each live index to its offset and length.
 pub trait SegmentAllocator: Send + fmt::Debug {
     /// Allocates at least `size` bytes, choosing the smallest fitting space.
+    ///
+    /// Returns [`AllocatorError::ValueTooLarge`] when the allocator's layout or
+    /// limits could never satisfy `size`, even when empty. Returns
+    /// [`AllocatorError::InsufficientCapacity`] when `size` is supported but
+    /// the currently available space cannot fit it.
     fn allocate(&mut self, size: u64) -> Result<SlotAllocation, AllocatorError>;
 
     /// Frees the allocated slot `slot`.
@@ -463,6 +470,11 @@ pub trait SegmentAllocator: Send + fmt::Debug {
 
     /// Returns the segment's current capacity.
     fn capacity_snapshot(&self) -> CapacitySnapshot;
+
+    /// Returns the number of live allocations.
+    fn allocated_slots(&self) -> u64 {
+        self.capacity_snapshot().allocated_slots()
+    }
 
     /// Returns the largest free slot capacity, or `None` when no slot is free.
     fn largest_allocatable_extent(&self) -> Option<u64> {
@@ -489,6 +501,10 @@ impl SegmentAllocator for SlotArena {
 
     fn capacity_snapshot(&self) -> CapacitySnapshot {
         SlotArena::capacity_snapshot(self)
+    }
+
+    fn allocated_slots(&self) -> u64 {
+        SlotArena::allocated_slots(self)
     }
 
     fn largest_allocatable_extent(&self) -> Option<u64> {
@@ -984,6 +1000,10 @@ impl SegmentAllocator for BuddyArena {
         }
     }
 
+    fn allocated_slots(&self) -> u64 {
+        self.allocated_per_level.iter().sum()
+    }
+
     fn largest_allocatable_extent(&self) -> Option<u64> {
         if self.nonempty_levels == 0 {
             return None;
@@ -999,65 +1019,112 @@ pub enum SegmentAllocatorState {
     Retired,
 }
 
-/// One Global segment's allocator, with the Manager's quarantine and
-/// retirement state around it.
+/// One Global reservation, including the private token needed to release it.
+#[derive(Debug)]
+#[must_use]
+pub struct GlobalReservation {
+    segment_ref: SegmentRef,
+    pool_epoch: PoolEpoch,
+    serial: AllocationSerial,
+    allocation: SlotAllocation,
+}
+
+impl GlobalReservation {
+    pub const fn segment_ref(&self) -> SegmentRef {
+        self.segment_ref
+    }
+
+    pub const fn pool_epoch(&self) -> PoolEpoch {
+        self.pool_epoch
+    }
+
+    pub const fn serial(&self) -> AllocationSerial {
+        self.serial
+    }
+
+    pub const fn region_id(&self) -> RegionId {
+        self.allocation.region_id()
+    }
+
+    pub const fn offset(&self) -> u64 {
+        self.allocation.offset()
+    }
+
+    pub const fn capacity(&self) -> u64 {
+        self.allocation.capacity()
+    }
+}
+
+/// One Global segment's physical allocator and live reservations.
 #[derive(Debug)]
 pub struct GlobalSegmentAllocator {
     state: SegmentAllocatorState,
     slots: Box<dyn SegmentAllocator>,
-    quarantined: HashMap<SlotIndex, SlotRef>,
+    pool_epoch: PoolEpoch,
+    last_serial: AllocationSerial,
+    reservations: HashMap<SlotIndex, AllocationSerial>,
 }
 
 impl GlobalSegmentAllocator {
-    pub fn new(slots: impl SegmentAllocator + 'static) -> Self {
+    pub fn new(slots: impl SegmentAllocator + 'static, pool_epoch: PoolEpoch) -> Self {
         Self {
             state: SegmentAllocatorState::Active,
             slots: Box::new(slots),
-            quarantined: HashMap::new(),
+            pool_epoch,
+            last_serial: AllocationSerial::UNISSUED,
+            reservations: HashMap::new(),
         }
     }
 
-    fn allocate(&mut self, size: u64) -> Result<SlotAllocation, AllocatorError> {
+    fn reserve(
+        &mut self,
+        segment_ref: SegmentRef,
+        size: u64,
+    ) -> Result<GlobalReservation, AllocatorError> {
         if matches!(self.state, SegmentAllocatorState::Retired) {
             return Err(AllocatorError::InvalidSegment);
         }
-        self.slots.allocate(size)
-    }
-
-    fn release(&mut self, index: SlotIndex) -> Result<(), AllocatorError> {
-        if self.quarantined.contains_key(&index) {
-            return Err(AllocatorError::Quarantined);
+        let serial = self
+            .last_serial
+            .checked_next()
+            .ok_or(AllocatorError::SerialExhausted)?;
+        let allocation = self.slots.allocate(size)?;
+        self.last_serial = serial;
+        // Warn on the transition so later placement attempts cannot repeat it.
+        if serial.get() == u64::MAX {
+            warn!(
+                ?segment_ref,
+                pool_epoch = self.pool_epoch.get(),
+                "Global allocation serials exhausted for this segment epoch"
+            );
         }
-        self.slots.release(index)
+        self.reservations.insert(allocation.slot_index(), serial);
+        Ok(GlobalReservation {
+            segment_ref,
+            pool_epoch: self.pool_epoch,
+            serial,
+            allocation,
+        })
     }
 
-    fn quarantine(
+    fn release_reservation(
         &mut self,
-        expected_peer: PeerId,
-        slot_ref: SlotRef,
+        reservation: &GlobalReservation,
     ) -> Result<(), AllocatorError> {
-        let index = validate_slot_owner(expected_peer, slot_ref)?;
-        if !self.slots.is_allocated(index)? {
-            return Err(AllocatorError::InvalidSlot);
+        if self.pool_epoch != reservation.pool_epoch {
+            return Err(AllocatorError::StaleReference);
         }
-        if self.quarantined.contains_key(&index) {
-            return Err(AllocatorError::InvalidSlot);
-        }
-        self.quarantined.insert(index, slot_ref);
-        Ok(())
-    }
 
-    fn reconcile_quarantined(
-        &mut self,
-        expected_peer: PeerId,
-        slot_ref: SlotRef,
-    ) -> Result<(), AllocatorError> {
-        let index = validate_slot_owner(expected_peer, slot_ref)?;
-        if self.quarantined.get(&index) != Some(&slot_ref) {
-            return Err(AllocatorError::InvalidSlot);
+        let index = reservation.allocation.slot_index();
+        let Entry::Occupied(entry) = self.reservations.entry(index) else {
+            return Err(AllocatorError::StaleReference);
+        };
+        if *entry.get() != reservation.serial {
+            return Err(AllocatorError::StaleReference);
         }
+
         self.slots.release(index)?;
-        self.quarantined.remove(&index);
+        entry.remove();
         Ok(())
     }
 
@@ -1069,16 +1136,23 @@ impl GlobalSegmentAllocator {
 /// Manager-owned physical allocation over global segments.
 #[derive(Debug)]
 pub struct GlobalAllocator {
-    segments: RwLock<HashMap<SegmentRef, Arc<Mutex<GlobalSegmentAllocator>>>>,
+    segments: RwLock<SegmentRegistry>,
+}
+
+#[derive(Debug, Default)]
+struct SegmentRegistry {
+    active: HashMap<SegmentRef, Arc<Mutex<GlobalSegmentAllocator>>>,
+    retired_epochs: HashMap<SegmentRef, PoolEpoch>,
 }
 
 impl GlobalAllocator {
     pub fn new() -> Self {
         Self {
-            segments: RwLock::new(HashMap::new()),
+            segments: RwLock::new(SegmentRegistry::default()),
         }
     }
 
+    /// Registers a segment. A previously retired segment must use a newer epoch.
     #[instrument(
         level = "debug",
         skip(self, allocator),
@@ -1094,12 +1168,20 @@ impl GlobalAllocator {
         allocator: GlobalSegmentAllocator,
     ) -> Result<(), AllocatorError> {
         let mut segments = self.segments.write().unwrap();
-        match segments.entry(segment_ref) {
-            Entry::Vacant(entry) => {
-                entry.insert(Arc::new(Mutex::new(allocator)));
-            }
-            Entry::Occupied(_) => return Err(AllocatorError::InvalidSegment),
+        if segments.active.contains_key(&segment_ref) {
+            return Err(AllocatorError::InvalidSegment);
         }
+        if segments
+            .retired_epochs
+            .get(&segment_ref)
+            .is_some_and(|epoch| allocator.pool_epoch <= *epoch)
+        {
+            return Err(AllocatorError::StaleReference);
+        }
+        segments
+            .active
+            .insert(segment_ref, Arc::new(Mutex::new(allocator)));
+        segments.retired_epochs.remove(&segment_ref);
         drop(segments);
         info!(
             peer_id = segment_ref.peer_id().get(),
@@ -1109,6 +1191,8 @@ impl GlobalAllocator {
         Ok(())
     }
 
+    /// Removes a segment after all reservations are freed.
+    /// A busy segment stays registered and may continue serving operations.
     #[instrument(
         level = "debug",
         skip(self),
@@ -1120,10 +1204,21 @@ impl GlobalAllocator {
     )]
     pub fn unregister_segment(&self, segment_ref: SegmentRef) -> Result<(), AllocatorError> {
         let mut segments = self.segments.write().unwrap();
-        let allocator = segments
-            .remove(&segment_ref)
-            .ok_or(AllocatorError::InvalidSegment)?;
-        allocator.lock().unwrap().state = SegmentAllocatorState::Retired;
+        let Entry::Occupied(entry) = segments.active.entry(segment_ref) else {
+            return Err(AllocatorError::InvalidSegment);
+        };
+        let retired_epoch = {
+            let mut allocator = entry.get().lock().unwrap();
+            if !allocator.reservations.is_empty() || allocator.slots.allocated_slots() != 0 {
+                return Err(AllocatorError::SegmentBusy);
+            }
+            // An allocation that already found this entry will see it retired.
+            allocator.state = SegmentAllocatorState::Retired;
+            allocator.pool_epoch
+        };
+        entry.remove();
+        // A descriptor can outlive the reservation and the allocator.
+        segments.retired_epochs.insert(segment_ref, retired_epoch);
         drop(segments);
         info!(
             peer_id = segment_ref.peer_id().get(),
@@ -1133,9 +1228,21 @@ impl GlobalAllocator {
         Ok(())
     }
 
+    /// Discards a permanently retired peer's epoch history.
+    /// Call after unregistering its segments, once the catalog guarantees
+    /// that the peer ID will never be used for another registration.
+    pub fn forget_retired_peer(&self, peer_id: PeerId) {
+        self.segments
+            .write()
+            .unwrap()
+            .retired_epochs
+            .retain(|segment_ref, _| segment_ref.peer_id() != peer_id);
+    }
+
+    /// Reserves a range and issues its identity under the segment lock.
     #[instrument(
         level = "debug",
-        skip(self),
+        skip_all,
         fields(
             peer_id = segment_ref.peer_id().get(),
             segment_id = segment_ref.segment_id().get(),
@@ -1143,88 +1250,58 @@ impl GlobalAllocator {
         ),
         err(level = "debug")
     )]
-    pub fn allocate(
+    pub fn reserve(
         &self,
         segment_ref: SegmentRef,
         size: u64,
-    ) -> Result<SlotAllocation, AllocatorError> {
-        let allocation = self
+    ) -> Result<GlobalReservation, AllocatorError> {
+        let reservation = self
             .segment_allocator(segment_ref)?
             .lock()
             .unwrap()
-            .allocate(size)?;
+            .reserve(segment_ref, size)?;
         trace!(
-            region_id = allocation.region_id().get(),
-            size_class_id = allocation.size_class_id().get(),
-            slot_index = allocation.slot_index().get(),
-            offset = allocation.offset(),
-            capacity = allocation.capacity(),
+            peer_id = segment_ref.peer_id().get(),
+            segment_id = segment_ref.segment_id().get(),
+            pool_epoch = reservation.pool_epoch().get(),
+            serial = reservation.serial().get(),
+            offset = reservation.offset(),
+            capacity = reservation.capacity(),
             "global slot allocated"
         );
-        Ok(allocation)
+        Ok(reservation)
     }
 
+    /// Consumes the exact reservation. An error returns the handle alongside
+    /// the cause. A handle rejected as stale cannot be used again.
     #[instrument(
         level = "debug",
-        skip(self),
+        skip_all,
         fields(
-            peer_id = segment_ref.peer_id().get(),
-            segment_id = segment_ref.segment_id().get(),
-            slot_index = index.get()
-        ),
-        err
+            peer_id = reservation.segment_ref().peer_id().get(),
+            segment_id = reservation.segment_ref().segment_id().get(),
+            pool_epoch = reservation.pool_epoch().get(),
+            serial = reservation.serial().get()
+        )
     )]
-    pub fn release(&self, segment_ref: SegmentRef, index: SlotIndex) -> Result<(), AllocatorError> {
-        self.segment_allocator(segment_ref)?
-            .lock()
-            .unwrap()
-            .release(index)?;
-        trace!("global slot released");
-        Ok(())
-    }
-
-    /// Marks an allocation unsafe for reuse. The caller reports the outcome
-    /// after releasing any coordination locks; this method does not log.
-    pub fn quarantine(
+    pub fn release_reservation(
         &self,
-        segment_ref: SegmentRef,
-        slot_ref: SlotRef,
-    ) -> Result<(), AllocatorError> {
-        self.segment_allocator(segment_ref)?
-            .lock()
-            .unwrap()
-            .quarantine(segment_ref.peer_id(), slot_ref)?;
-        Ok(())
-    }
-
-    #[instrument(
-        level = "debug",
-        skip(self),
-        fields(
-            peer_id = segment_ref.peer_id().get(),
-            segment_id = segment_ref.segment_id().get(),
-            slot_index = slot_ref.slot_id().slot_index().get(),
-            pool_epoch = slot_ref.pool_epoch().get(),
-            slot_generation = slot_ref.slot_generation().get()
-        ),
-        err
-    )]
-    pub fn reconcile_quarantined(
-        &self,
-        segment_ref: SegmentRef,
-        slot_ref: SlotRef,
-    ) -> Result<(), AllocatorError> {
-        self.segment_allocator(segment_ref)?
-            .lock()
-            .unwrap()
-            .reconcile_quarantined(segment_ref.peer_id(), slot_ref)?;
-        info!(
-            peer_id = segment_ref.peer_id().get(),
-            segment_id = segment_ref.segment_id().get(),
-            slot_index = slot_ref.slot_id().slot_index().get(),
-            pool_epoch = slot_ref.pool_epoch().get(),
-            slot_generation = slot_ref.slot_generation().get(),
-            "quarantined slot reconciled"
+        reservation: GlobalReservation,
+    ) -> Result<(), (AllocatorError, GlobalReservation)> {
+        let result = self
+            .segment_allocator(reservation.segment_ref)
+            .and_then(|allocator| allocator.lock().unwrap().release_reservation(&reservation));
+        if let Err(error) = result {
+            return Err((error, reservation));
+        }
+        trace!(
+            peer_id = reservation.segment_ref().peer_id().get(),
+            segment_id = reservation.segment_ref().segment_id().get(),
+            pool_epoch = reservation.pool_epoch().get(),
+            serial = reservation.serial().get(),
+            offset = reservation.offset(),
+            capacity = reservation.capacity(),
+            "global slot released"
         );
         Ok(())
     }
@@ -1251,6 +1328,7 @@ impl GlobalAllocator {
         self.segments
             .read()
             .unwrap()
+            .active
             .get(&segment_ref)
             .cloned()
             .ok_or(AllocatorError::InvalidSegment)
@@ -1260,32 +1338,6 @@ impl GlobalAllocator {
 impl Default for GlobalAllocator {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-fn validate_slot_owner(
-    expected_peer: PeerId,
-    slot_ref: SlotRef,
-) -> Result<SlotIndex, AllocatorError> {
-    if slot_ref.slot_id().peer_id() != expected_peer {
-        return Err(AllocatorError::StaleReference);
-    }
-    Ok(slot_ref.slot_id().slot_index())
-}
-
-/// Staging allocation: caller-bound lifetime, not a slot.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StagingHandle {
-    allocation_id: StagingAllocationId,
-}
-
-impl StagingHandle {
-    pub const fn new(allocation_id: StagingAllocationId) -> Self {
-        Self { allocation_id }
-    }
-
-    pub const fn allocation_id(&self) -> StagingAllocationId {
-        self.allocation_id
     }
 }
 
@@ -1490,5 +1542,128 @@ impl LocalAllocator {
         self.segments
             .get(&segment)
             .ok_or(AllocatorError::UnknownLocalSegment(segment))
+    }
+}
+
+#[cfg(test)]
+mod serial_tests {
+    use super::*;
+    use nixl_store_types::internal::AllocationAuthority;
+
+    #[test]
+    fn exhausted_serials_never_wrap_or_reserve_free_capacity() {
+        let layout = BuddyLayout::try_new(64, 64, 64).unwrap();
+        let arena = BuddyArena::try_new(RegionId::new(1), SlotIndex::new(0), layout).unwrap();
+        let segment = SegmentRef::new(
+            PeerId::new(1),
+            SegmentId::try_new(1, AllocationAuthority::Manager).unwrap(),
+        );
+        let mut allocator = GlobalSegmentAllocator::new(arena, PoolEpoch::INITIAL);
+        allocator.last_serial = AllocationSerial::new(u64::MAX - 1);
+
+        let last = allocator.reserve(segment, 64).unwrap();
+        assert_eq!(last.serial().get(), u64::MAX);
+        allocator.release_reservation(&last).unwrap();
+        assert!(matches!(
+            allocator.reserve(segment, 64),
+            Err(AllocatorError::SerialExhausted)
+        ));
+        assert_eq!(allocator.capacity_snapshot().allocated_slots(), 0);
+        assert!(allocator.reservations.is_empty());
+    }
+
+    #[test]
+    fn permanent_peer_retirement_discards_only_that_peers_epochs() {
+        let allocator = GlobalAllocator::new();
+        let retired_peer = PeerId::new(1);
+        let reusable_peer = PeerId::new(2);
+        let new_allocator = || {
+            let layout = BuddyLayout::try_new(64, 64, 64).unwrap();
+            let arena = BuddyArena::try_new(RegionId::new(1), SlotIndex::new(0), layout).unwrap();
+            GlobalSegmentAllocator::new(arena, PoolEpoch::INITIAL)
+        };
+        let segment = |peer, id| {
+            SegmentRef::new(
+                peer,
+                SegmentId::try_new(id, AllocationAuthority::Manager).unwrap(),
+            )
+        };
+        let reusable_segment = segment(reusable_peer, 1);
+        for segment_ref in [
+            segment(retired_peer, 1),
+            segment(retired_peer, 2),
+            reusable_segment,
+        ] {
+            allocator
+                .register_segment(segment_ref, new_allocator())
+                .unwrap();
+            allocator.unregister_segment(segment_ref).unwrap();
+        }
+
+        allocator.forget_retired_peer(retired_peer);
+
+        let epochs = &allocator.segments.read().unwrap().retired_epochs;
+        assert_eq!(
+            epochs,
+            &HashMap::from([(reusable_segment, PoolEpoch::INITIAL)])
+        );
+    }
+}
+
+#[cfg(test)]
+mod arena_tests {
+    use super::*;
+
+    #[test]
+    fn allocated_slots_matches_the_snapshot_across_allocations_and_releases() {
+        fn check(mut arena: impl SegmentAllocator) {
+            let assert_count = |arena: &dyn SegmentAllocator, expected| {
+                assert_eq!(arena.allocated_slots(), expected);
+                assert_eq!(
+                    arena.allocated_slots(),
+                    arena.capacity_snapshot().allocated_slots()
+                );
+            };
+
+            assert_count(&arena, 0);
+            let whole = arena.allocate(256).unwrap();
+            assert_count(&arena, 1);
+            arena.release(whole.slot_index()).unwrap();
+            assert_count(&arena, 0);
+
+            // The small allocations split the buddy root across multiple levels.
+            let small = arena.allocate(64).unwrap();
+            let sibling = arena.allocate(64).unwrap();
+            assert_count(&arena, 2);
+            let half = arena.allocate(128).unwrap();
+            assert_count(&arena, 3);
+            for (allocation, remaining) in [(sibling, 2), (half, 1), (small, 0)] {
+                arena.release(allocation.slot_index()).unwrap();
+                assert_count(&arena, remaining);
+            }
+
+            // In the buddy arena the released blocks have merged back into a root.
+            let whole = arena.allocate(256).unwrap();
+            assert_count(&arena, 1);
+            arena.release(whole.slot_index()).unwrap();
+            assert_count(&arena, 0);
+        }
+
+        let region = RegionId::new(1);
+        let class = |id, index, count, size, offset| {
+            let layout =
+                SlotClassLayout::try_new(SlotIndex::new(index), count, size, offset, size, 512)
+                    .unwrap();
+            SlotClass::new(SizeClassId::new(id), layout)
+        };
+        let classes = vec![
+            class(1, 0, 2, 64, 0),
+            class(2, 2, 1, 128, 128),
+            class(3, 3, 1, 256, 256),
+        ];
+        check(SlotArena::try_new(region, classes).unwrap());
+
+        let layout = BuddyLayout::try_new(256, 64, 256).unwrap();
+        check(BuddyArena::try_new(region, SlotIndex::new(0), layout).unwrap());
     }
 }

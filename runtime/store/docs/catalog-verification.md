@@ -31,7 +31,7 @@ The tests currently cover:
 - deterministic proof that guarded callbacks hold the peer lifecycle lock.
 
 Same-epoch cross-segment `SlotRef` rejection remains deferred until
-registration represents authoritative slot-index ranges.
+registration represents authoritative segment geometry.
 
 Run the catalog tests with:
 

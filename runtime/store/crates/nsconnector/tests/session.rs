@@ -229,7 +229,7 @@ fn inherited_session_entry_and_drop_reject_use_in_a_disposable_child() {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
-            use nixl_store_nsconnector::{BatchBuffer, BatchKind};
+            use nixl_store_nsconnector::{BatchBuffer, BatchKind, MemoryType};
             use std::{
                 panic::{AssertUnwindSafe, catch_unwind},
                 sync::{
@@ -270,16 +270,26 @@ fn inherited_session_entry_and_drop_reject_use_in_a_disposable_child() {
                 };
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     let capture = probe(1, case == "mode");
-                    let mode = CopyMode::Callback(Arc::new(move |source, destination| {
+                    let mode = CopyMode::Callback(Arc::new(move |source, mut destination| {
                         let _keep = &capture;
-                        destination.copy_from_slice(source);
+                        destination
+                            .as_mut_slice()
+                            .unwrap()
+                            .copy_from_slice(source.as_slice().unwrap());
                         Ok(())
                     }));
                     // SAFETY: inherited APIs reject by PID before buffer access.
                     unsafe {
                         match case {
                             "single" => connector
-                                .submit_put_with(b"child", b"v".as_ptr(), 1, probe(2, true), mode)
+                                .submit_put_with(
+                                    b"child",
+                                    b"v".as_ptr(),
+                                    1,
+                                    MemoryType::CpuDram,
+                                    probe(2, true),
+                                    mode,
+                                )
                                 .wait()
                                 .unwrap()
                                 .into_result()
@@ -293,6 +303,7 @@ fn inherited_session_entry_and_drop_reject_use_in_a_disposable_child() {
                                         .map(|context| BatchBuffer {
                                             address: b"v".as_ptr().cast_mut(),
                                             length: 1,
+                                            device: MemoryType::CpuDram,
                                             context,
                                         })
                                         .collect(),
@@ -349,6 +360,9 @@ fn inherited_session_entry_and_drop_reject_use_in_a_disposable_child() {
                     Pin::new(&mut inherited).poll(&mut Context::from_waker(Waker::noop()))
                         == Poll::Ready(Err(LocalFailure::PostFork))
                 }
+                && connector.register_copy_fn(MemoryType::CpuDram, MemoryType::CpuDram, None)
+                    == Err(LocalFailure::PostFork)
+                && connector.clear_copy_fns() == Err(LocalFailure::PostFork)
                 && connector.shutdown() == Err(LocalFailure::PostFork);
             drop(pending);
             drop(connector);

@@ -15,11 +15,11 @@ use nixl_store_allocator::{
 };
 use nixl_store_types::api::{CopySpec, IdentifierLimits, Key, Namespace};
 use nixl_store_types::internal::{
-    AllocationAuthority, AllocationConstraints, IpcOperationId, IpcSessionId, MemoryType,
-    NixlRemoteDescriptor, ObjectId, PeerId, Placement, PoolEpoch, PutIpcRequest, PutRequestKind,
-    RegionId, RequestSeq, RpcSessionId, SegmentId, SegmentRef, SizeClassId, SlotBufferRef,
-    SlotGeneration, SlotId, SlotIndex, SlotRef, StableMetadataQueryResponse,
-    StableMetadataQueryRpcError, StableSegmentMetadata, StartPutResponse, WriteFailed,
+    AllocationAuthority, AllocationConstraints, AllocationSerial, IpcOperationId, IpcSessionId,
+    MemoryType, NixlRemoteDescriptor, ObjectId, PeerId, Placement, PoolEpoch, PutIpcRequest,
+    PutRequestKind, RegionId, RequestSeq, RpcSessionId, SegmentId, SegmentRef, SizeClassId,
+    SlotBufferRef, SlotIndex, SlotRef, StableMetadataQueryResponse, StableMetadataQueryRpcError,
+    StableSegmentMetadata, StartPutResponse, WriteFailed,
 };
 
 use super::{
@@ -27,7 +27,7 @@ use super::{
     EnqueueError, Event, ManagerPort, ManagerReplyRoute, ManagerRequest, ManagerReservation,
     ManagerResponse, OperationRef, OrchestrationConfig, Outcome, PeerMetadataCache,
     PendingCompletion, ResolvedPeer, RouteError, Router, ShardMessage, SharedServices,
-    StagingBuffer, StagingPool, StepContext, TransferPlan, TransferPort, lock,
+    StagingBuffer, StagingPool, StepContext, TransferPlan, TransferPort, TransferResultRoute, lock,
 };
 use crate::{LocalSlots, SlotCounts};
 
@@ -441,12 +441,12 @@ pub fn test_reservation(session: RpcSessionId) -> Arc<dyn ManagerReservation> {
 }
 
 impl TransferPort for Recorder {
-    fn submit(&self, operation: OperationRef, plan: TransferPlan) {
-        self.record(Sent::Transfer(operation, plan));
+    fn submit(&self, route: TransferResultRoute, plan: TransferPlan) {
+        self.record(Sent::Transfer(route.operation, plan));
     }
 
-    fn fence(&self, operation: OperationRef, peer: ResolvedPeer) {
-        self.record(Sent::Fence(operation, peer));
+    fn fence(&self, route: TransferResultRoute, peer: ResolvedPeer) {
+        self.record(Sent::Fence(route.operation, peer));
     }
 }
 
@@ -470,10 +470,11 @@ pub fn staging_pool(slots: u64) -> StagingPool {
 pub const LOCAL_REGION: RegionId = RegionId::new(2);
 
 /// One Local segment (ID 10, region [`LOCAL_REGION`]) of 128 bytes in
-/// blocks of 64 and 128 bytes, numbered from `SlotIndex::FIRST_LOCAL`.
+/// blocks of 64 and 128 bytes, numbered from `SlotIndex::new(0)`.
 pub fn local_slots() -> LocalSlots {
     let layout = BuddyLayout::try_new(128, 64, 128).unwrap();
-    let arena = BuddyArena::try_new(LOCAL_REGION, SlotIndex::FIRST_LOCAL, layout).unwrap();
+
+    let arena = BuddyArena::try_new(LOCAL_REGION, SlotIndex::new(0), layout).unwrap();
     let segment_id = SegmentId::try_new(10, AllocationAuthority::NsClient).unwrap();
     LocalSlots::new(vec![(
         LocalSegmentAllocator::new(segment_id, arena),
@@ -583,14 +584,12 @@ pub fn object_id(key: &[u8]) -> ObjectId {
 /// Describes a Manager-placed slot of `length` bytes on a remote peer.
 pub fn remote_slot(length: u64) -> SlotBufferRef {
     let slot_ref = SlotRef::new(
-        SlotId::new(PeerId::new(9), SlotIndex::new(3)),
+        SegmentRef::new(
+            PeerId::new(9),
+            SegmentId::try_new(1, AllocationAuthority::Manager).unwrap(),
+        ),
         PoolEpoch::INITIAL,
-        SlotGeneration::INITIAL,
+        AllocationSerial::new(1),
     );
-    SlotBufferRef::new(
-        slot_ref,
-        SegmentId::try_new(1, AllocationAuthority::Manager).unwrap(),
-        0,
-        length,
-    )
+    SlotBufferRef::new(slot_ref, 0, length)
 }

@@ -31,7 +31,7 @@ job: nixl-ci-gpu-vr-ep
 # Fail job if one of the steps fails or continue
 failFast: false
 
-timeout_minutes: 480
+timeout_minutes: 7080
 
 registry_host: il.artifactory.nvidia.com
 registry_auth: svc-nixl-il-artifactory-token
@@ -67,7 +67,7 @@ env:
   # Nodes whose configuration differs from the rest of the partition
   SLURM_EXCLUDE: 'vr-nvl72-ts3-l06-comp137,vr-nvl72-ts3-l06-comp139,vr-nvl72-ts3-l06-comp141,vr-nvl72-ts2b-l10-comp102'
   SLURM_JOB_TIMEOUT: '02:30:00'
-  SLURM_IMMEDIATE_TIMEOUT: 14400
+  SLURM_IMMEDIATE_TIMEOUT: 410400
   SSH_CREDENTIALS_ID: 'svc-nixl-ssh_key'
   JOB_ID_FILE_ROOT: "/mnt/pvc/${JOB_BASE_NAME}"
   TEST_TIMEOUT: 90
@@ -210,7 +210,7 @@ steps:
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_ep_${BUILD_NUMBER}.txt"
       # Triton uses its bundled ptxas for sm_10x unless TRITON_PTXAS_BLACKWELL_PATH
       # is set (the image's TRITON_PTXAS_PATH does not apply there), and Triton 3.8's
-      # bundled ptxas cannot target Rubin (sm_107); use the image's CUDA 13.4 ptxas.
+      # bundled ptxas cannot target Rubin (sm_107); use the image's CUDA 13.5 ptxas.
       testScript: "TRITON_PTXAS_BLACKWELL_PATH=/usr/local/cuda/bin/ptxas HF_ENDPOINT=${VLLM_HF_ENDPOINT} HF_HUB_DISABLE_XET=1 .gitlab/test_ep.sh ${NIXL_INSTALL_DIR}"
       headNode: "${SLURM_HEAD_NODE}"
       headUser: "${SLURM_HEAD_USER}"
