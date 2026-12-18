@@ -26,9 +26,11 @@
 #include "backend_aux.h"
 #include "telemetry_event.h"
 
+class nixlXferDescs;
+
 constexpr size_t MAX_TELEMETRY_QUEUE_SIZE = 1000;
 
-/** @brief Base class for NIXL transfer backends. */
+// Base backend engine class for different backend implementations
 class nixlBackendEngine {
     private:
         // Members that cannot be modified by a child backend and parent bookkeep
@@ -326,20 +328,15 @@ class nixlBackendEngine {
                        << "' does not support canceling transfer requests";
         }
 
-        /**
-         * @brief Prepare the backend for metadata cleanup during agent destruction.
-         *
-         * The agent calls this hook once, only for backends that advertise
-         * `PREPARE_SHUTDOWN`, before calling deregisterMem(), unloadMD(), or disconnect().
-         * These operations must remain valid until the engine is destroyed. The backend
-         * may defer resource release until its workers have stopped.
-         *
-         * This hook must not throw. It neither cancels transfers nor guarantees completion.
-         *
-         * @note Keep this optional virtual method last to preserve the vtable layout
-         *       for plugins built without it.
-         */
-        virtual void
-        prepareShutdown() noexcept {}
+        // postXfer() and estimateXferCost() receive empty lists and use the prepared handle.
+        // Return NIXL_ERR_NOT_FOUND only for missing registrations.
+        [[nodiscard]] virtual nixlXferPrepResult
+        prepXfer(nixl_xfer_op_t operation,
+                 const nixlXferDescs &descs,
+                 const std::string &remote_agent,
+                 nixlBackendReqH *&handle,
+                 const nixl_opt_b_args_t *opt_args = nullptr) const {
+            return {notImplemented(nixl_backend_capability_t::PREP_RAW_DESCS, __func__)};
+        }
 };
 #endif

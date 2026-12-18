@@ -29,7 +29,7 @@ if enable_plugins_opt != '' and disable_plugins_opt != ''
     error('Cannot specify both enable_plugins and disable_plugins options')
 endif
 
-all_plugins = ['UCX', 'LIBFABRIC', 'POSIX', 'OBJ', 'REDIS', 'WQS', 'DAOS', 'GDS', 'GDS_MT', 'AIS', 'MOONCAKE', 'HF3FS', 'GUSLI', 'GPUNETIO', 'UCCL', 'AZURE_BLOB', 'INFINIA', 'TELEMETRY_DOCA', 'DOCA_MEMOS']
+all_plugins = ['UCX', 'LIBFABRIC', 'POSIX', 'OBJ', 'REDIS', 'WQS', 'DAOS', 'GDS', 'GDS_MT', 'AIS', 'MOONCAKE', 'HF3FS', 'GUSLI', 'GPUNETIO', 'UCCL', 'AZURE_BLOB', 'INFINIA', 'TELEMETRY_DOCA', 'DOCA_MEMOS', 'NVCOMP']
 
 enabled_plugins = {}
 
@@ -718,6 +718,7 @@ if get_option('install_headers')
   install_headers('src/utils/common/nixl_log.h', install_dir: prefix_inc + '/utils/common')
   install_headers('src/api/cpp/backend/backend_engine.h', install_dir: prefix_inc + '/backend')
   install_headers('src/api/cpp/backend/backend_aux.h', install_dir: prefix_inc + '/backend')
+  install_headers('src/api/cpp/backend/backend_xfer_descs.h', install_dir: prefix_inc + '/backend')
   install_headers('src/api/cpp/backend/backend_plugin.h', install_dir: prefix_inc + '/backend')
   install_headers('src/infra/mem_section.h', install_dir: prefix_inc)
   install_headers('src/core/telemetry/telemetry_event.h', install_dir: prefix_inc)
@@ -749,9 +750,7 @@ if get_option('build_docs')
 
   custom_target('docs',
     output: 'docs',
-    # Doxyfile input paths are relative to the source tree.
-    command: ['env', '-C', meson.current_source_dir(), doxygen,
-              join_paths(meson.current_build_dir(), 'Doxyfile.configured')],
+    command: [doxygen, join_paths(meson.current_build_dir(), 'Doxyfile.configured')],
     install: true,
     install_dir: join_paths(prefix_path),
     build_by_default: true

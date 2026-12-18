@@ -997,7 +997,6 @@ WARN_LOGFILE           =
 # Note: If this tag is empty the current directory is searched.
 
 INPUT                  = docs/doxygen/nixl_doxygen.md README.md LICENSE ATTRIBUTIONS.md CONTRIBUTING.md src/api/cpp src/api/python/ src/api/device/gpu
-INPUT                 += src/api/cpp/backend/backend_engine.h
 
 # This tag can be used to specify the character encoding of the source files
 # that Doxygen parses. Internally Doxygen uses the UTF-8 encoding. Doxygen uses

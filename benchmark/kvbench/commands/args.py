@@ -51,7 +51,10 @@ def cli_args(func):
         "--destination",
         default="memory",
         type=str,
-        help="Destination of the nixl descriptors [file, memory, gpu] (default: memory)",
+        help=(
+            "Destination of the nixl descriptors [file, memory, gpu] (default: memory). "
+            "GDS and GDS_MT reads use memory (DRAM) or gpu (VRAM)."
+        ),
     )(func)
     return func
 

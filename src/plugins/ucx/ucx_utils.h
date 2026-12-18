@@ -18,8 +18,10 @@
 #define NIXL_SRC_UTILS_UCX_UCX_UTILS_H
 
 #include <atomic>
+#include <functional>
 #include <list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -32,6 +34,7 @@ extern "C" {
 
 #include "rkey.h"
 #include "ucx_enums.h"
+#include "memory_policy.h"
 
 enum class nixl_ucx_vram_memtype_hint_t {
     AUTO,
@@ -51,6 +54,11 @@ inline constexpr std::string_view nixl_ucx_num_device_channels_param_name =
 inline constexpr unsigned nixl_ucx_default_num_device_channels = 4;
 inline constexpr std::string_view nixl_ucx_device_api_param_name = "device_api";
 
+namespace nixl::ucx {
+[[nodiscard]] bool
+validateBinding();
+}
+
 // The API `ucp_context_query(ctx, &attr)` sets `UCS_MEMORY_TYPE_RDMA` in `attr.memory_types`
 // field only from UCX 1.22
 inline constexpr unsigned ucp_version_mem_type_rdma = UCP_VERSION(1, 22);
@@ -63,8 +71,6 @@ using amSendStatus = std::atomic<nixl_status_t>;
 } // namespace nixl::ucx
 
 class nixlBackendReqCallback;
-class nixlUcxContext;
-class nixlUcxMem;
 
 class nixlUcxEp {
 private:
@@ -124,12 +130,12 @@ public:
     read(uint64_t raddr,
          const nixl::ucx::rkey &rkey,
          void *laddr,
-         const nixlUcxMem &mem,
+         ucp_mem_h memh,
          size_t size,
          nixlUcxReq &req);
     [[nodiscard]] nixl_status_t
     write(void *laddr,
-          const nixlUcxMem &mem,
+          ucp_mem_h memh,
           uint64_t raddr,
           const nixl::ucx::rkey &rkey,
           size_t size,
@@ -167,54 +173,36 @@ public:
 };
 
 class nixlUcxMem {
-private:
-    struct Unmap {
-        ucp_context_h context;
-
-        void
-        operator()(ucp_mem_h memh) const noexcept {
-            ucp_mem_unmap(context, memh);
-        }
-    };
-
-    void *const base_;
-    const size_t size_;
-    std::unique_ptr<ucp_mem, Unmap> memh_;
-    std::string packedRkey_;
-
 public:
-    nixlUcxMem(const nixlUcxContext &context, void *addr, size_t size, nixl_mem_t mem_type);
-    nixlUcxMem(const nixlUcxMem &) = delete;
-    nixlUcxMem &
-    operator=(const nixlUcxMem &) = delete;
+    nixlUcxMem(ucp_context_h context,
+               const ucp_mem_map_params_t &params,
+               nixl_mem_t type,
+               std::optional<ucs_memory_type_t> required_device_type);
 
     [[nodiscard]] ucp_mem_h
     getMemh() const noexcept {
         return memh_.get();
     }
 
-    [[nodiscard]] void *
-    getBase() const noexcept {
-        return base_;
-    }
-
-    [[nodiscard]] size_t
-    getSize() const noexcept {
-        return size_;
-    }
-
     [[nodiscard]] const std::string &
     getPackedRkey() const noexcept {
         return packedRkey_;
     }
+
+private:
+    using unmap_t = decltype(std::bind_front(&ucp_mem_unmap, ucp_context_h{}));
+
+    std::unique_ptr<ucp_mem, unmap_t> memh_;
+    std::string packedRkey_;
 };
 
 class nixlUcxContext {
 private:
     /* Local UCX stuff */
     std::unique_ptr<ucp_context, void (*)(ucp_context_h)> ctx{nullptr, &ucp_cleanup};
-    // Stable handles for backend metadata. Destroy all mappings before ucp_cleanup.
+    // Iterators stay valid until deregistration. Destroy all mappings before ucp_cleanup.
     std::list<nixlUcxMem> registrations_;
+    std::optional<ucs_memory_type_t> requiredDeviceMemoryType_;
     const nixl::ucx::mt_mode_t mtType_;
     const unsigned ucpVersion_;
     const std::string name_;
@@ -239,7 +227,8 @@ public:
         const std::string &name = "",
         nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy = nixl_ucx_vram_memtype_hint_t::AUTO,
         ucp_err_handling_mode_t err_handling_mode = UCP_ERR_HANDLING_MODE_PEER,
-        bool device_api = true);
+        bool device_api = true,
+        std::optional<ucs_memory_type_t> required_device_type = std::nullopt);
     nixlUcxContext(nixlUcxContext &&) = delete;
     nixlUcxContext(const nixlUcxContext &) = delete;
 
@@ -257,14 +246,13 @@ public:
     using mem_handle_t = std::list<nixlUcxMem>::const_iterator;
 
     [[nodiscard]] mem_handle_t
-    memReg(void *addr, size_t size, nixl_mem_t mem_type);
+    memReg(void *addr, size_t size, nixl_mem_t nixl_mem_type);
     void
     memDereg(mem_handle_t mem);
 
     void
     warnAboutHardwareSupportMismatch() const;
 
-    friend class nixlUcxMem;
     friend class nixlUcxWorker;
 };
 

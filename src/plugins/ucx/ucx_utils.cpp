@@ -16,14 +16,18 @@
  */
 
 #include "ucx_utils.h"
+#include <ucs/memory/memory_type.h>
 
 #include <algorithm>
 #include <array>
+#include <dlfcn.h>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <nixl_types.h>
@@ -34,6 +38,31 @@
 #include "common/nixl_log.h"
 #include "config.h"
 #include "serdes/serdes.h"
+
+namespace nixl::ucx {
+
+bool
+validateBinding() {
+    constexpr const char *expected_var = "NIXL_PLUGIN_UCX_EXPECTED_SONAME";
+    constexpr const char *deprecated_expected_var = "NIXL_UCX_EXPECTED_SONAME";
+    Dl_info info{};
+    const std::string symbol_path =
+        (dladdr(reinterpret_cast<void *>(ucp_get_version_string), &info) && info.dli_fname) ?
+        info.dli_fname :
+        "<unknown>";
+    NIXL_INFO << "NIXL UCX backend bound to UCX " << ucp_get_version_string() << " at "
+              << symbol_path;
+    const auto expected =
+        nixl::config::getValueOptional<std::string>(expected_var, deprecated_expected_var);
+    if (!expected || expected->empty() || symbol_path.find(*expected) != std::string::npos) {
+        return true;
+    }
+    NIXL_ERROR << expected_var << "=" << *expected << " but NIXL UCX backend bound to "
+               << symbol_path;
+    return false;
+}
+
+} // namespace nixl::ucx
 
 bool
 isFailoverErrHandlingMode(ucp_err_handling_mode_t mode) noexcept {
@@ -384,20 +413,20 @@ nixl_status_t
 nixlUcxEp::read(uint64_t raddr,
                 const nixl::ucx::rkey &rkey,
                 void *laddr,
-                const nixlUcxMem &mem,
+                ucp_mem_h memh,
                 size_t size,
                 nixlUcxReq &req) {
-    return post<NIXL_READ>(laddr, size, raddr, rkey.get(), makeContigParam(mem.getMemh()), req);
+    return post<NIXL_READ>(laddr, size, raddr, rkey.get(), makeContigParam(memh), req);
 }
 
 nixl_status_t
 nixlUcxEp::write(void *laddr,
-                 const nixlUcxMem &mem,
+                 ucp_mem_h memh,
                  uint64_t raddr,
                  const nixl::ucx::rkey &rkey,
                  size_t size,
                  nixlUcxReq &req) {
-    return post<NIXL_WRITE>(laddr, size, raddr, rkey.get(), makeContigParam(mem.getMemh()), req);
+    return post<NIXL_WRITE>(laddr, size, raddr, rkey.get(), makeContigParam(memh), req);
 }
 
 nixl_status_t
@@ -588,7 +617,8 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
                                const std::string &name,
                                nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy,
                                ucp_err_handling_mode_t err_handling_mode,
-                               [[maybe_unused]] bool device_api)
+                               [[maybe_unused]] bool device_api,
+                               std::optional<ucs_memory_type_t> required_device_type)
     : mtType_(makeMtType(prog_thread, sync_mode)),
       ucpVersion_(makeUcpVersion()),
       name_(name),
@@ -605,7 +635,7 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
 #ifdef HAVE_UCX_GPU_DEVICE_API
     // UCP_FEATURE_DEVICE adds device lanes to every endpoint, so request it only when
     // the device API is enabled.
-    if (device_api) {
+    if (device_api && !required_device_type) {
         ucp_params.features |= UCP_FEATURE_DEVICE;
     }
 #endif
@@ -629,19 +659,23 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
     config.modify("RNDV_THRESH", "inf");
     config.modify("MAX_RMA_RAILS", (ucpVersion_ >= UCP_VERSION(1, 24)) ? "2,assigned:auto" : "2");
     config.modify("IB_PCI_RELAXED_ORDERING", "try");
-    config.modify("CUDA_IPC_ENABLE_GET_ZCOPY", "on");
+    if (!required_device_type) {
+        config.modify("CUDA_IPC_ENABLE_GET_ZCOPY", "on");
+    }
 
-    // rocm_ipc reports a 128-byte minimum zero-copy size by default, and UCP's
-    // put/get zero-copy protocols only accept lanes whose minimum is 0. Without
-    // this, GPU-to-GPU RMA on AMD never uses rocm_ipc (XGMI) and is staged
-    // through host memory instead.
-    config.modify("ROCM_IPC_MIN_ZCOPY", "0");
+    if (!required_device_type || *required_device_type == UCS_MEMORY_TYPE_ROCM) {
+        // rocm_ipc reports a 128-byte minimum zero-copy size by default, and
+        // UCP's put/get zero-copy protocols only accept lanes whose minimum is
+        // 0. Without this, GPU-to-GPU RMA on AMD never uses rocm_ipc (XGMI)
+        // and is staged through host memory instead.
+        config.modify("ROCM_IPC_MIN_ZCOPY", "0");
+    }
 
     // NIXL only needs AMs to be visible after previous PUTs which RC already
     // provides without the need of strict order key.
     config.modify("RC_FENCE", "none");
 
-    if (ucpVersion_ >= UCP_VERSION(1, 21)) {
+    if (!required_device_type && ucpVersion_ >= UCP_VERSION(1, 21)) {
         config.modify("RC_GDA_NUM_CHANNELS", std::to_string(num_device_channels));
         config.modify("MAX_HCA_PER_GPU", "auto");
     }
@@ -689,7 +723,27 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
     }
 
     ctx.reset(new_ctx);
-    resolveMemoryTypeConfig();
+    if (required_device_type) {
+        ucp_context_attr_t attr{};
+        attr.field_mask = UCP_ATTR_FIELD_MEMORY_TYPES;
+        const auto query_status = ucp_context_query(ctx.get(), &attr);
+        if (query_status != UCS_OK) {
+            throw std::runtime_error("Failed to query UCX memory capabilities: " +
+                                     std::string(ucs_status_string(query_status)));
+        }
+        if (!UCS_BIT_GET(attr.memory_types, *required_device_type)) {
+            const auto type_index = static_cast<unsigned>(*required_device_type);
+            const bool named =
+                type_index < UCS_MEMORY_TYPE_LAST && ucs_memory_type_names[type_index] != nullptr;
+            const char *type_name = named ? ucs_memory_type_names[type_index] : "unknown";
+            throw std::runtime_error("UCX does not advertise required device memory type '" +
+                                     std::string(type_name) +
+                                     "'. Install and enable a matching UCX provider.");
+        }
+        requiredDeviceMemoryType_ = required_device_type;
+    } else {
+        resolveMemoryTypeConfig();
+    }
 }
 
 std::ostream &
@@ -845,10 +899,8 @@ nixlUcxWorker::connect(void *addr) {
  * Memory management
  * =========================================== */
 
-nixlUcxMem::nixlUcxMem(const nixlUcxContext &context, void *addr, size_t size, nixl_mem_t mem_type)
-    : base_(addr),
-      size_(size),
-      memh_(nullptr, Unmap{context.ctx.get()}) {
+nixlUcxContext::mem_handle_t
+nixlUcxContext::memReg(void *addr, size_t size, nixl_mem_t nixl_mem_type) {
     ucp_mem_map_params_t mem_params = {
         .field_mask = UCP_MEM_MAP_PARAM_FIELD_FLAGS | UCP_MEM_MAP_PARAM_FIELD_LENGTH |
             UCP_MEM_MAP_PARAM_FIELD_ADDRESS,
@@ -856,32 +908,52 @@ nixlUcxMem::nixlUcxMem(const nixlUcxContext &context, void *addr, size_t size, n
         .length = size,
     };
 
-    if (mem_type == VRAM_SEG && context.vramMemTypeHint_ != UCS_MEMORY_TYPE_UNKNOWN) {
+    if (!requiredDeviceMemoryType_ && nixl_mem_type == nixl_mem_t::VRAM_SEG &&
+        vramMemTypeHint_ != UCS_MEMORY_TYPE_UNKNOWN) {
         mem_params.field_mask |= UCP_MEM_MAP_PARAM_FIELD_MEMORY_TYPE;
-        mem_params.memory_type = context.vramMemTypeHint_;
+        mem_params.memory_type = vramMemTypeHint_;
         NIXL_DEBUG << "memReg: hinting " << ucx_memory_type_to_string(mem_params.memory_type)
                    << " for VRAM_SEG";
     }
 
+    return registrations_.emplace(
+        registrations_.end(), ctx.get(), mem_params, nixl_mem_type, requiredDeviceMemoryType_);
+}
+
+void
+nixlUcxContext::memDereg(mem_handle_t mem) {
+    registrations_.erase(mem);
+}
+
+nixlUcxMem::nixlUcxMem(ucp_context_h context,
+                       const ucp_mem_map_params_t &params,
+                       nixl_mem_t type,
+                       std::optional<ucs_memory_type_t> required_device_type)
+    : memh_(nullptr, std::bind_front(&ucp_mem_unmap, context)) {
     ucp_mem_h memh;
-    ucs_status_t status = ucp_mem_map(context.ctx.get(), &mem_params, &memh);
-    if (status != UCS_OK) {
+    const auto map_status = ucp_mem_map(context, &params, &memh);
+    if (map_status != UCS_OK) {
         throw std::runtime_error(std::string("failed to ucp_mem_map: ") +
-                                 ucs_status_string(status));
+                                 ucs_status_string(map_status));
     }
     // Own the mapping before validation or key packing can fail.
     memh_.reset(memh);
 
-    if (mem_type == VRAM_SEG) {
-        ucp_mem_attr_t attr;
+    if (required_device_type || type == VRAM_SEG) {
+        ucp_mem_attr_t attr{};
         attr.field_mask = UCP_MEM_ATTR_FIELD_MEM_TYPE;
-        status = ucp_mem_query(memh, &attr);
-        if (status != UCS_OK) {
+        const auto query_status = ucp_mem_query(memh, &attr);
+        if (query_status != UCS_OK) {
             throw std::runtime_error(std::string("failed to ucp_mem_query: ") +
-                                     ucs_status_string(status));
+                                     ucs_status_string(query_status));
         }
-
-        if (attr.mem_type == UCS_MEMORY_TYPE_HOST) {
+        if (required_device_type &&
+            !nixl::ucx::registeredMemoryTypeMatches(
+                type, attr.mem_type, UCS_MEMORY_TYPE_HOST, *required_device_type)) {
+            throw std::runtime_error("detected UCX memory type " + std::to_string(attr.mem_type) +
+                                     " does not match the registered memory contract");
+        }
+        if (!required_device_type && attr.mem_type == UCS_MEMORY_TYPE_HOST) {
             throw std::runtime_error(
                 "VRAM memory is detected as host by UCX. "
                 "UCX memory type detection/configuration is likely mismatched. "
@@ -890,30 +962,20 @@ nixlUcxMem::nixlUcxMem(const nixlUcxContext &context, void *addr, size_t size, n
     }
 
     void *rkey_buf;
-    size_t rkey_size;
-    status = ucp_rkey_pack(context.ctx.get(), memh, &rkey_buf, &rkey_size);
+    std::size_t size;
+    const ucs_status_t status = ucp_rkey_pack(context, memh, &rkey_buf, &size);
     if (status != UCS_OK) {
         throw std::runtime_error(std::string("failed to ucp_rkey_pack: ") +
                                  ucs_status_string(status));
     }
-    const std::unique_ptr<void, decltype(&ucp_rkey_buffer_release)> key(rkey_buf,
-                                                                        &ucp_rkey_buffer_release);
-    packedRkey_ = nixlSerDes::_bytesToString(key.get(), rkey_size);
+    const std::unique_ptr<void, decltype(&ucp_rkey_buffer_release)> packed(
+        rkey_buf, &ucp_rkey_buffer_release);
+    packedRkey_ = nixlSerDes::_bytesToString(packed.get(), size);
     if (packedRkey_.empty()) {
         throw std::runtime_error("ucp_rkey_pack returned an empty key");
     }
-    NIXL_DEBUG << context << ": registered " << size << " bytes at " << addr << ", memh " << memh
-               << ", packed rkey of " << rkey_size << " bytes";
-}
-
-nixlUcxContext::mem_handle_t
-nixlUcxContext::memReg(void *addr, size_t size, nixl_mem_t mem_type) {
-    return registrations_.emplace(registrations_.end(), *this, addr, size, mem_type);
-}
-
-void
-nixlUcxContext::memDereg(mem_handle_t mem) {
-    registrations_.erase(mem);
+    NIXL_DEBUG << "registered " << params.length << " bytes at " << params.address << ", memh "
+               << memh << ", packed rkey of " << size << " bytes";
 }
 
 void

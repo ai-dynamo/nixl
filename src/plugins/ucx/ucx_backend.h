@@ -34,6 +34,7 @@
 #include "mem_list.h"
 #include "rkey.h"
 #include "ucx_utils.h"
+#include "memory_policy.h"
 
 namespace nixl::ucx {
 struct notifMessage {
@@ -69,25 +70,34 @@ class nixlUcxConnection : public nixlBackendConnMD {
 
 using ucx_connection_ptr_t = std::shared_ptr<nixlUcxConnection>;
 
-// Metadata borrows a stable registration from the UCX context.
 class nixlUcxPrivateMetadata : public nixlBackendMD {
 public:
     nixlUcxPrivateMetadata(nixlUcxContext &context, const nixlBlobDesc &mem, nixl_mem_t type)
         : nixlBackendMD(true),
-          registration_(context.memReg(reinterpret_cast<void *>(mem.addr), mem.len, type)) {}
+          base_(reinterpret_cast<void *>(mem.addr)),
+          registration_(context.memReg(base_, mem.len, type)),
+          memh_(registration_->getMemh()) {}
 
     [[nodiscard]] const std::string &
     get() const noexcept {
         return registration_->getPackedRkey();
     }
 
-    [[nodiscard]] const nixlUcxMem &
-    getMem() const noexcept {
-        return *registration_;
+    [[nodiscard]] void *
+    getBase() const noexcept {
+        return base_;
+    }
+
+    [[nodiscard]] ucp_mem_h
+    getMemh() const noexcept {
+        return memh_;
     }
 
 private:
+    void *const base_;
     const nixlUcxContext::mem_handle_t registration_;
+    // Keep descriptor processing independent of the context's registration list.
+    const ucp_mem_h memh_;
     friend class nixlUcxEngine;
 };
 
@@ -110,13 +120,13 @@ private:
 
 class nixlUcxEngine : public nixlBackendEngine {
 public:
+    // nullopt keeps stock UCX. A value requires that UCX memory type and enables the
+    // strict descriptor checks. The caller passes the ucs_memory_type_t directly.
     static std::unique_ptr<nixlUcxEngine>
-    create(const nixlBackendInitParams &init_params);
+    create(const nixlBackendInitParams &init_params,
+           std::optional<ucs_memory_type_t> required_device_type = std::nullopt);
 
     ~nixlUcxEngine();
-
-    void
-    prepareShutdown() noexcept override;
 
     nixl_mem_list_t
     getSupportedMems() const override;
@@ -159,6 +169,15 @@ public:
              const std::string &remote_agent,
              nixlBackendReqH *&handle,
              const nixl_opt_b_args_t *opt_args = nullptr) const override;
+
+#ifdef HAVE_UCX_SGL_API
+    [[nodiscard]] nixlXferPrepResult
+    prepXfer(nixl_xfer_op_t operation,
+             const nixlXferDescs &descs,
+             const std::string &remote_agent,
+             nixlBackendReqH *&handle,
+             const nixl_opt_b_args_t *opt_args = nullptr) const override;
+#endif
 
     nixl_status_t
     estimateXferCost(const nixl_xfer_op_t &operation,
@@ -262,7 +281,8 @@ protected:
 
     nixlUcxEngine(const nixlBackendInitParams &init_params,
                   size_t num_dedicated_workers = 0,
-                  nixl_backend_capability_t extra_capabilities = nixl_backend_capability_t::NONE);
+                  nixl_backend_capability_t extra_capabilities = nixl_backend_capability_t::NONE,
+                  std::optional<ucs_memory_type_t> required_device_type = std::nullopt);
 
     notif_list_t notifList_;
 
@@ -309,7 +329,10 @@ private:
                 nixlBackendReqH *handle) const;
 
     nixl_status_t
-    sendXferSgl(nixl_xfer_op_t operation, nixlBackendReqH *handle) const;
+    sendXferSgl(nixl_xfer_op_t operation,
+                nixlBackendReqH *handle,
+                size_t offset,
+                size_t count) const;
 #endif
 
     /**
@@ -319,8 +342,8 @@ private:
     [[nodiscard]] std::optional<size_t>
     getWorkerIdFromOptArgs(const nixl_opt_b_args_t &opt_args) const noexcept;
 
-    // Reverse destruction order closes connections, destroys workers, then
-    // releases the context's registrations and finally the UCP context itself.
+    /* UCX data */
+    const std::optional<ucs_memory_type_t> requiredDeviceType_;
     std::unique_ptr<nixlUcxContext> uc;
     std::vector<std::unique_ptr<nixlUcxWorker>> workers_;
     size_t numSharedWorkers_;
@@ -330,7 +353,6 @@ private:
     const bool sglEnabled_;
     const bool deviceApiEnabled_;
     nixlBackendTraceSink *const traceSink_;
-    bool shuttingDown_ = false;
 
     // Map of agent name to saved nixlUcxConnection info
     std::unordered_map<std::string, ucx_connection_ptr_t> remoteConnMap;
