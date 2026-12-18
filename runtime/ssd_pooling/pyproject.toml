@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# The maturin build of the Python package `ssd_pooling` (extension `ssd_pooling._native`, crate
+# crates/ssd_pooling_py), as runtime/store/pyproject.toml does for NIXL Store. The package ships
+# inside the NIXL backend wheel (nixl_cu<N>/ssd_pooling, which is also `nixl.ssd_pooling`):
+# contrib/build-wheel.sh --build-ssd-pooling builds this project with maturin (tools/add_ssd_pooling.py) and moves it
+# there, so this file is not published as a wheel of its own.
+#
+# NIXL is found as for every nixl-sys build: NIXL_PREFIX (and NIXL_NO_STUBS_FALLBACK=1 to fail
+# rather than build the stub API). `maturin build` / `maturin develop` work in this directory.
+[build-system]
+requires = ["maturin==1.9.6"]
+build-backend = "maturin"
+
+[project]
+name = "nixl-ssd-pooling"
+version = "0.0.6"
+description = "NIXL SSD Pooling: a pool of SSD-backed KV-cache storage on NIXL"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+classifiers = ["Operating System :: POSIX :: Linux"]
+
+[tool.maturin]
+manifest-path = "crates/ssd_pooling_py/Cargo.toml"
+python-source = "python"
+module-name = "ssd_pooling._native"
+features = ["otel", "extension-module"]
+locked = true
+profile = "release"
+# The extension links libnixl, which the NIXL wheel provides: no manylinux repair of this wheel.
+compatibility = "linux"

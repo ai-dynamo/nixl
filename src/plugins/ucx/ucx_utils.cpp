@@ -210,6 +210,20 @@ nixlUcxEp::err_cb(ucp_ep_h ucp_ep, ucs_status_t status) {
 }
 
 namespace {
+// With peer error handling an endpoint is closed forcibly, which does not tell the remote side:
+// the remote endpoint stays connected to the closed one and drops everything it sends until it is
+// recreated as well. A user that recreates connections to peers that may still be alive can set
+// NIXL_PLUGIN_UCX_FORCE_CLOSE=0 to close gracefully instead.
+[[nodiscard]] uint32_t
+epCloseFlags(ucp_err_handling_mode_t err_handling_mode) {
+    if (err_handling_mode == UCP_ERR_HANDLING_MODE_NONE) {
+        return 0;
+    }
+    return nixl::config::getValueDefaulted<bool>("NIXL_PLUGIN_UCX_FORCE_CLOSE", true) ?
+        UCP_EP_CLOSE_FLAG_FORCE :
+        0;
+}
+
 [[nodiscard]] ucs_status_ptr_t
 ucpEpClose(ucp_ep_h ep, uint32_t flags) {
     const ucp_request_param_t req_param = {.op_attr_mask = UCP_OP_ATTR_FIELD_FLAGS, .flags = flags};
@@ -250,7 +264,7 @@ nixlUcxEp::disconnect() {
 }
 
 nixlUcxEp::nixlUcxEp(ucp_worker_h worker, void *addr, ucp_err_handling_mode_t err_handling_mode)
-    : closeFlags_(err_handling_mode != UCP_ERR_HANDLING_MODE_NONE ? UCP_EP_CLOSE_FLAG_FORCE : 0) {
+    : closeFlags_(epCloseFlags(err_handling_mode)) {
     ucp_ep_params_t ep_params;
 
     ep_params.field_mask = UCP_EP_PARAM_FIELD_REMOTE_ADDRESS | UCP_EP_PARAM_FIELD_ERR_HANDLING_MODE;

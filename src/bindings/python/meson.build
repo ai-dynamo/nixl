@@ -13,7 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-pybind_dep = dependency('pybind11')
+# pybind11 2.12 makes lazy NumPy C API initialization safe when
+# multiple Python threads construct NIXL descriptors concurrently.
+pybind_dep = dependency('pybind11', version: '>=2.12.0')
 
 nixl_dep = declare_dependency(link_with: nixl_lib, include_directories: nixl_inc_dirs)
 

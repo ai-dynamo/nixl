@@ -23,6 +23,7 @@ NIXL_PLUGINS_DIR="/usr/local/nixl/lib/$ARCH-linux-gnu/plugins"
 OUTPUT_DIR="dist"
 BUILD_NIXL_EP="false"
 BUILD_NIXL_EP_RUNTIME="false"
+BUILD_SSD_POOLING="false"
 TORCH_VERSIONS=""
 
 while [[ $# -gt 0 ]]; do
@@ -61,6 +62,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --nixl-plugins-dir: Directory to find NIXL plugins in (default: $NIXL_PLUGINS_DIR)"
             echo "  --build-nixl-ep: Include the NIXL EP example (sm_90 or newer)"
             echo "  --build-nixl-ep-runtime: Include the experimental topology-aware EP runtime (CUDA 13, sm_90 or newer)"
+            echo "  --build-ssd-pooling: Include NIXL SSD Pooling (needs cargo and maturin; installs the NIXL of the build in build/nixl-prefix)"
             echo "  --torch-versions: Comma-separated list of torch versions to build the wheel for (default: $TORCH_VERSIONS)"
             echo "  --help: Show this help message"
             echo ""
@@ -73,6 +75,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --build-nixl-ep-runtime)
             BUILD_NIXL_EP_RUNTIME="true"
+            shift
+            ;;
+        --build-ssd-pooling)
+            BUILD_SSD_POOLING="true"
             shift
             ;;
         --torch-versions)
@@ -123,12 +129,16 @@ TORCH_NIGHTLY_INDEX="https://download.pytorch.org/whl/nightly/${CU_TAG}"
 BUILD_DEPS=(
     "meson"
     "meson-python"
-    "pybind11"
+    "pybind11>=2.12.0"
     "patchelf"
     "pyyaml"
     "types-PyYAML"
     "setuptools>=80.9.0"
 )
+
+if [ "$BUILD_SSD_POOLING" = "true" ]; then
+    BUILD_DEPS+=("maturin==1.9.6" "wheel")
+fi
 
 # Slugify a dotted version (e.g. "2.13" -> "213", "3.10" -> "310") so it can
 # be used unambiguously as a path component.
@@ -283,7 +293,25 @@ build_wheel() {
     if [ -n "${NVCOMP_HOME:-}" ]; then
         BUILD_ARGS+=("-Csetup-args=-Dnvcomp_path=$NVCOMP_HOME")
     fi
+    if [ "$BUILD_SSD_POOLING" = "true" ]; then
+        # SSD Pooling links the libnixl of an install of this very build tree.
+        BUILD_ARGS+=(-Cbuild-dir=build)
+    fi
     uv build "${BUILD_ARGS[@]}"
+    if [ "$BUILD_SSD_POOLING" = "true" ]; then
+        # Install the build tree to build/nixl-prefix, whatever prefix it was configured with.
+        local STAGE="$PWD/build/nixl-stage"
+        local PREFIX
+        PREFIX=$(meson introspect build --buildoptions | python3 -c \
+            'import json, sys; print(next(o["value"] for o in json.load(sys.stdin) if o["name"] == "prefix"))')
+        rm -rf "$STAGE"
+        DESTDIR="$STAGE" meson install -C build --no-rebuild --quiet
+        rm -rf build/nixl-prefix
+        mv "$STAGE$PREFIX" build/nixl-prefix
+        rm -rf "$STAGE"
+        NIXL_PREFIX="$PWD/build/nixl-prefix" CARGO_TARGET_DIR="$PWD/build/ssd_pooling-cargo" \
+            python3 runtime/ssd_pooling/tools/add_ssd_pooling.py "$OUT_DIR"
+    fi
 
     deactivate
     # torch + nvidia-* in each venv is several GB; tear down so the docker

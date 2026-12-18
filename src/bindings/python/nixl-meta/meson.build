@@ -19,6 +19,7 @@ packages = ['"nixl"']
 if get_option('build_nixl_ep_runtime')
   packages += '"nixl.runtime"'
 endif
+packages += '"nixl.ssd_pooling"'
 if get_option('build_nixl_ep')
   packages += '"nixl_ep"'
 endif
@@ -68,6 +69,7 @@ if uv.found()
       nixl_logging_copy,
       nixl_runtime_init_copy,
       nixl_cute_copy,
+      nixl_ssd_pooling_init_copy,
       nixl_ep_init_copy,
     ],
     output: [wheel_name],

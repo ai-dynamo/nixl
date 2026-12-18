@@ -116,6 +116,49 @@ navigation:
             path: ./docs/pages/user-guide/nixl-store/architecture.md
           - page: Quick Start
             path: ./docs/pages/user-guide/nixl-store/quick-start.md
+      - section: NIXL SSD Pooling
+        slug: nixl-ssd-pooling
+        collapsed: open-by-default
+        path: ./docs/pages/user-guide/nixl-ssd-pooling/index.md
+        contents:
+          - page: Agent Initialization
+            slug: agent-initialization
+            path: ./docs/pages/user-guide/nixl-ssd-pooling/agent-initialization.md
+          - page: Stores and Loads
+            slug: store
+            path: ./docs/pages/user-guide/nixl-ssd-pooling/store.md
+          - page: Delete and Eviction
+            slug: delete
+            path: ./docs/pages/user-guide/nixl-ssd-pooling/delete.md
+          - page: Discovery and Key Lookup
+            slug: discovery-key-lookup
+            path: ./docs/pages/user-guide/nixl-ssd-pooling/discovery-key-lookup.md
+          - page: Key Location
+            slug: key-location
+            path: ./docs/pages/user-guide/nixl-ssd-pooling/key-location.md
+          - page: Metadata Providers
+            slug: metadata-providers
+            path: ./docs/pages/user-guide/nixl-ssd-pooling/metadata-providers.md
+          - section: Recipes
+            slug: recipes
+            collapsed: open-by-default
+            path: ./docs/pages/user-guide/nixl-ssd-pooling/recipes/index.md
+            contents:
+              - page: Blackbox
+                slug: blackbox
+                path: ./docs/pages/user-guide/nixl-ssd-pooling/recipes/blackbox.md
+              - page: Indexed
+                slug: indexed
+                path: ./docs/pages/user-guide/nixl-ssd-pooling/recipes/indexed.md
+              - page: KVCR
+                slug: kvcr
+                path: ./docs/pages/user-guide/nixl-ssd-pooling/recipes/kvcr.md
+          - page: Telemetry
+            slug: telemetry
+            path: ./docs/pages/user-guide/nixl-ssd-pooling/telemetry.md
+          - page: Benchmarking
+            slug: benchmarking
+            path: ./docs/pages/user-guide/nixl-ssd-pooling/benchmarking.md
       - page: "Metadata Exchange with etcd"
         path: ./docs/pages/user-guide/etcd-metadata-exchange.md
       - page: Telemetry Guide
