@@ -306,7 +306,7 @@ namespace {
         ASSERT_TRUE(metadata) << error;
 
         std::vector<std::string> selectors;
-        for (const char *key : {"use_aio", "use_uring", "use_posix_aio"}) {
+        for (const char *key : {"use_aio", "use_uring"}) {
             if (metadata->parameters.find(key) != metadata->parameters.end()) {
                 selectors.emplace_back(key);
             }

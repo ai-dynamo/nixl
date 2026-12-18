@@ -82,7 +82,7 @@ NIXL loads each backend as a plug-in, and each plug-in supports specific memory 
     <tr>
       <td><a href="/nixl/user-guide/backend-selection/posix">POSIX</a></td>
       <td rowspan="2" style="border-left: 1px solid var(--border, var(--grayscale-a5)); border-top: 1px solid var(--border, var(--grayscale-a5));">DRAM ↔ File</td>
-      <td style="border-left: 1px solid var(--border, var(--grayscale-a5));">io_uring / linux_aio / posix_aio</td>
+      <td style="border-left: 1px solid var(--border, var(--grayscale-a5));">io_uring / linux_aio</td>
     </tr>
     <tr>
       <td><a href="/nixl/user-guide/backend-selection/hf3fs">HF3FS</a></td>

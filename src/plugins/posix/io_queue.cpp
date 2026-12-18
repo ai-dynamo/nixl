@@ -19,10 +19,6 @@
 #include "common/nixl_log.h"
 #include <absl/strings/str_format.h>
 
-#ifdef HAVE_POSIXAIO
-std::unique_ptr<nixlPosixIOQueue>
-nixlPosixIOQueueAIOCreate(uint32_t ios_pool_size, uint32_t kernel_queue_size);
-#endif
 #ifdef HAVE_LIBURING
 std::unique_ptr<nixlPosixIOQueue>
 nixlPosixIOQueueUringCreate(uint32_t ios_pool_size, uint32_t kernel_queue_size);
@@ -36,9 +32,6 @@ static const struct {
     const char *name;
     nixlPosixIOQueue::nixlPosixIOQueueCreateFn createFn;
 } factories[] = {
-#ifdef HAVE_POSIXAIO
-    {"POSIXAIO", nixlPosixIOQueueAIOCreate},
-#endif
 #ifdef HAVE_LIBURING
     {"URING", nixlPosixIOQueueUringCreate},
 #endif
@@ -73,8 +66,6 @@ nixlPosixIOQueue::getDefaultIoQueueType(void) {
     return "AIO";
 #elif defined(HAVE_LIBURING)
     return "URING";
-#elif defined(HAVE_POSIXAIO)
-    return "POSIXAIO";
 #else
     // Should never reach here. At least one of the queues should be available.
     NIXL_ASSERT(false);

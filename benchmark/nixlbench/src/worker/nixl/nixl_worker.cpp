@@ -275,8 +275,6 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
                 backend_params["use_aio"] = "true";
             } else if (xferBenchConfig::posix_api_type == XFERBENCH_POSIX_API_URING) {
                 backend_params["use_uring"] = "true";
-            } else if (xferBenchConfig::posix_api_type == XFERBENCH_POSIX_API_POSIXAIO) {
-                backend_params["use_posix_aio"] = "true";
             }
             std::cout << "POSIX backend with API type: " << xferBenchConfig::posix_api_type
                       << std::endl;
