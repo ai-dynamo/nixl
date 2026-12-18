@@ -84,8 +84,9 @@ protected:
                 }));
         ON_CALL(engine_, checkXfer).WillByDefault([](nixlBackendReqH *req) {
             auto *const backend = static_cast<mockRequest *>(req);
+            const auto status = backend->status.load();
             ++backend->checks;
-            return backend->status.load();
+            return status;
         });
 
         agent_ = std::make_unique<nixlAgent>(name_, nixlAgentConfig());
@@ -220,8 +221,11 @@ TEST_F(completionMonitor, WaitBlocksUntilCallbackOrTimeout) {
     EXPECT_GE(std::chrono::steady_clock::now() - start, 20ms);
 
     // Complete only after the wait has seen the request in progress, so that it must block
-    const std::jthread backend([&, checks = req.backend->checks.load()] {
+    const std::jthread backend([&, checks = req.backend->checks.load()](std::stop_token stop) {
         while (req.backend->checks == checks) {
+            if (stop.stop_requested()) {
+                return;
+            }
             std::this_thread::yield();
         }
         req.backend->complete();

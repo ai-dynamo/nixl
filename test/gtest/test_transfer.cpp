@@ -28,6 +28,7 @@
 
 #include <absl/strings/str_format.h>
 #include <absl/time/clock.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <cstdlib>
 #include <filesystem>
