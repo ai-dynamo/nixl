@@ -94,7 +94,7 @@ public:
         const size_t end = pair + limit;
         size_t next = pair + 1;
         while (next < end) {
-            if (next >= chunkEnd_) {
+            if (next >= chunkEnd_) [[unlikely]] {
                 fillChunk(next);
             }
             const size_t bit = next - chunkFirst_;
