@@ -1296,6 +1296,9 @@ class nixl_agent:
         for i in range(len(rows)):
             tensor = tensors[i]
             if tensor.device != device:
+                logger.error(
+                    "Tensor %d is on %s, expected device %s", i, tensor.device, device
+                )
                 return None
             if not tensor.is_contiguous():
                 logger.error("Please use a list of contiguous Tensors")
@@ -1373,7 +1376,7 @@ class nixl_agent:
                 logger.error("3-tuple list needed for transfer")
                 new_descs = None
         elif _is_torch_tensor(descs[0]):  # List[torch.Tensor]:
-            return self._tensor_list_descs(descs, nixlBind.nixlXferDList)
+            new_descs = self._tensor_list_descs(descs, nixlBind.nixlXferDList)
         else:
             new_descs = None
 
@@ -1487,7 +1490,7 @@ class nixl_agent:
                 logger.error("4-tuple list needed for registration")
                 new_descs = None
         elif _is_torch_tensor(descs[0]):  # List[torch.Tensor]:
-            return self._tensor_list_descs(descs, nixlBind.nixlRegDList)
+            new_descs = self._tensor_list_descs(descs, nixlBind.nixlRegDList)
         else:
             new_descs = None
 
