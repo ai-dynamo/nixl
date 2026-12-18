@@ -446,8 +446,8 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
     if (blockIdx.x == 1) {
         while (nixl_gpunetio_dev_keep_progressing(gpu_state)) {
             // Check received notifications
-            if (DOCA_GPUNETIO_VOLATILE(notif_progress->qp_gpu) != nullptr) {
-                doca_gpu_dev_verbs_qp *const qp = DOCA_GPUNETIO_VOLATILE(notif_progress->qp_gpu);
+            doca_gpu_dev_verbs_qp *const qp = DOCA_GPUNETIO_VOLATILE(notif_progress->qp_gpu);
+            if (qp != nullptr) {
                 // Each peer's notification QP has its own RQ CQ: take its next CQEs in order.
                 doca_gpu_dev_verbs_cq *const cq_rq = doca_gpu_dev_verbs_qp_get_cq_rq(qp);
                 const uint64_t first =
@@ -485,12 +485,13 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                 DOCA_GPUNETIO_VOLATILE(notif_progress->qp_gpu) = nullptr;
             }
 
-            if (DOCA_GPUNETIO_VOLATILE(notif_fill->qp_gpu) != nullptr) {
+            doca_gpu_dev_verbs_qp *const fill_qp = DOCA_GPUNETIO_VOLATILE(notif_fill->qp_gpu);
+            if (fill_qp != nullptr) {
                 for (int idx = 0; idx < DOCA_MAX_NOTIF_INFLIGHT; idx++) {
                     struct mlx5_wqe_data_seg *rwqe_ptr =
-                        doca_gpu_dev_verbs_get_rwqe_ptr(notif_fill->qp_gpu, idx);
+                        doca_gpu_dev_verbs_get_rwqe_ptr(fill_qp, idx);
                     doca_gpu_dev_verbs_wqe_prepare_recv(
-                        notif_fill->qp_gpu,
+                        fill_qp,
                         rwqe_ptr,
                         (uint64_t)(notif_fill->msg_buf + (notif_fill->msg_size * idx)),
                         notif_fill->msg_lkey,
@@ -502,7 +503,7 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                                           DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU,
                                           DOCA_GPUNETIO_VERBS_NIC_HANDLER_AUTO,
                                           DOCA_GPUNETIO_VERBS_QP_RQ>(
-                    notif_fill->qp_gpu, DOCA_MAX_NOTIF_INFLIGHT - DOCA_NOTIF_RECV_BATCH);
+                    fill_qp, DOCA_MAX_NOTIF_INFLIGHT - DOCA_NOTIF_RECV_BATCH);
 
                 DOCA_GPUNETIO_VOLATILE(notif_fill->qp_gpu) = nullptr;
             }
@@ -512,9 +513,10 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
     // Send standalone notifications
     if (blockIdx.x == 2) {
         while (nixl_gpunetio_dev_keep_progressing(gpu_state)) {
-            if (DOCA_GPUNETIO_VOLATILE(notif_send_gpu->qp_gpu) != nullptr) {
+            doca_gpu_dev_verbs_qp *const qp = DOCA_GPUNETIO_VOLATILE(notif_send_gpu->qp_gpu);
+            if (qp != nullptr) {
                 doca_gpu_dev_verbs_send(
-                    notif_send_gpu->qp_gpu,
+                    qp,
                     doca_gpu_dev_verbs_addr{.addr = (uint64_t)notif_send_gpu->msg_buf,
                                             .key = notif_send_gpu->msg_lkey},
                     notif_send_gpu->msg_size,
@@ -523,8 +525,7 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                 do {
                     notif_status = nixl_gpunetio_dev_poll_one_cq_at<
                         DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
-                        DOCA_GPUNETIO_VERBS_QP_SQ>(
-                        doca_gpu_dev_verbs_qp_get_cq_sq(notif_send_gpu->qp_gpu), out_ticket);
+                        DOCA_GPUNETIO_VERBS_QP_SQ>(doca_gpu_dev_verbs_qp_get_cq_sq(qp), out_ticket);
                 } while (notif_status == EBUSY &&
                          nixl_gpunetio_dev_load_host_state(gpu_state->control) == 0U);
                 if (notif_status != 0) {
@@ -539,7 +540,7 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                            out_ticket,
                            notif_send_gpu->msg_buf,
                            notif_send_gpu->msg_lkey,
-                           (void *)notif_send_gpu->qp_gpu,
+                           (void *)qp,
                            (int)notif_send_gpu->msg_size);
                 }
 #endif
