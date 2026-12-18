@@ -151,6 +151,12 @@ public:
         return 0;
     }
 
+    [[nodiscard]] bool
+    areAllPeersAlive() override {
+        const std::lock_guard lock(mutex_);
+        return !exception_ && !closed_;
+    }
+
 private:
     static constexpr std::size_t typeShift_ = 24;
     static constexpr std::uint32_t sizeMask_ = 0x00ffffff;
