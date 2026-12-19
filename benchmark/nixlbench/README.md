@@ -1510,3 +1510,61 @@ sizes; they are not rounded to 512 or 1024 KiB. Larger buffers and block-size
 sweeps use the same logical slot mapping.
 
 Random 128-bit object keys remain independent across threads and runs.
+
+### Timed steady-state MEMOS measurements
+
+Use `--warmup_seconds=1 --duration_seconds=30` with the host MEMOS key-pool
+path to replace the iteration-based warmup and measurement with a continuous
+pipeline. Both flags accept whole seconds from 0 through 86,400. Duration 0
+retains the existing iteration mode; positive timed warmup requires positive
+duration. To return to the default transfer path, omit the two timing flags and
+the key-pool and reuse flags, or set `--duration_seconds=0`, `--warmup_seconds=0`,
+`--memos_keys_per_thread=0`, and `--memos_reuse_local=false`. The first
+implementation supports one process, host NIXL/DOCA_MEMOS,
+DRAM, SG/pairwise, a fixed batch, one device per side, and the key-pool option.
+Unsupported worker/backend/device/multi-process combinations are rejected.
+
+Key prepopulation and the retrieval-success check still traverse the entire
+key pool using iteration counts. Each worker then prepares its requests before
+a common process-wide monotonic start. All workers use the same warmup and
+measurement deadlines. Warmup flows directly into measurement without a drain,
+request recreation, or equal iteration quotas: faster lanes may complete more
+batches. `num_iter`, `warmup_iter`, and `large_blk_iter_ftr` do not determine the
+duration-mode measurement budget.
+
+Throughput counts batches whose successful completions are **observed** within
+`[measurement_start, measurement_end)`, including warmup-issued batches that
+complete inside the measurement window. Workers stop accepting new dispatches
+when their dispatch check reaches the deadline, then drain outstanding requests.
+A worker descheduled between that check and posting can post an accepted request
+after the deadline. Later completions count only as drain work;
+their bytes and drain/cleanup time are excluded from steady-state throughput.
+Transfer latency samples require an in-window dispatch check and an in-window
+completion observation. Post latency samples require an in-window dispatch check
+and a return from the posting call before the deadline. The transfer may complete
+during drain and still contribute a post latency sample. Request preparation is
+outside the window and is displayed as `n/a`.
+Native `Avg Lat.` remains amortized worker time per I/O, not hardware queue
+latency. Completions are timed at polling observation, not by device timestamps.
+
+The `STEADY_STATE` record reports actual measured batches, I/Os and bytes,
+window timestamps, warmup and drain completions, drain time, issued/completed
+counts, worker coverage, and the sum of per-worker API batch peaks. That peak
+is not an NVMe hardware queue-depth measurement. Duration mode bounds latency sample storage with
+`--duration_latency_samples=65536` (per worker, separately for post and transfer
+latencies; valid range 1–1,000,000). Storage and pipeline bookkeeping are
+allocated and touched before the common timer starts. Every in-window
+completion still counts toward throughput, even after the latency sample limit
+is reached. Means and percentiles pool the first N eligible samples from each
+worker; they are not a weighted or uniform sample of a longer complete window.
+The `latency_samples`, `post_samples`, `latency_sample_limit`, and
+`latency_samples_truncated` fields disclose this policy and any truncation.
+`post_eligible_batches`, `post_samples_truncated`, and
+`transfer_samples_truncated` distinguish the two latency sample streams.
+Increase the limit when a longer/high-rate run needs more latency samples.
+No result is emitted if the window has no completions or its worker/window/
+counter accounting is inconsistent. MEMOS prepopulation also rejects an OpenMP
+team smaller than requested, preventing a partial key-pool check from being
+reported as complete. On exit from the transfer loop, cleanup allows up to
+10 seconds for request release. If release is refused, the benchmark exits
+before deregistering or freeing the buffers.
