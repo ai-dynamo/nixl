@@ -30,6 +30,7 @@
 #include <thread>
 #include <ostream>
 #include <stack>
+#include <cstddef>
 
 #include "nixl.h"
 #include "backend/backend_aux.h"
@@ -42,9 +43,12 @@ class nixlLibfabricConnection;
 /**
  * @brief Request structure for libfabric operations
  *
+ * Every operation passes &ctx as its libfabric context, and a completion maps op_context back to
+ * the request with a plain cast (nixlLibfabricRail::findRequestFromContext()). ctx must therefore
+ * stay the first member; the static_assert after the struct enforces it.
  */
 struct nixlLibfabricReq {
-    fi_context ctx; ///< Libfabric context for operation tracking
+    fi_context ctx; ///< Libfabric context for operation tracking; must stay the first member
     size_t rail_id; ///< Rail ID that owns this request
     size_t pool_index; ///< Index in the pool for deque compatibility
     uint32_t xfer_id; ///< Pre-assigned globally unique transfer ID
@@ -83,6 +87,16 @@ struct nixlLibfabricReq {
     }
 };
 
+// The std::function member makes nixlLibfabricReq non-standard-layout, where offsetof is only
+// conditionally supported. GCC and Clang support it for classes without virtual bases but warn,
+// so the warning is suppressed for this check alone.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+static_assert(offsetof(nixlLibfabricReq, ctx) == 0,
+              "ctx must be the first member of nixlLibfabricReq: completions cast op_context "
+              "back to the request");
+#pragma GCC diagnostic pop
+
 /** Thread-safe request pool with O(1) allocation/release */
 class RequestPool {
 public:
@@ -95,10 +109,6 @@ public:
     /** Release request back to the pool */
     virtual void
     release(nixlLibfabricReq *req) const;
-
-    /** Find request by libfabric context pointer */
-    nixlLibfabricReq *
-    findByContext(void *context) const;
 
     /** Get count of currently active requests */
     size_t
@@ -450,6 +460,14 @@ public:
     bool
     canRegisterWithDmabuf(nixl_mem_t mem_type, enum fi_hmem_iface iface) const;
 
+    /** Check if this rail copies CUDA memory through host bounce buffers.
+     *  True when the EFA provider reports FI_HMEM_P2P_DISABLED for the endpoint, which it
+     *  does when its device cannot reach CUDA memory (no GPU P2P, e.g. g6). */
+    [[nodiscard]] bool
+    copiesCudaThroughHost() const {
+        return cuda_copies_through_host_;
+    }
+
     /** Deregister memory from libfabric */
     nixl_status_t
     deregisterMemory(struct fid_mr *mr) const;
@@ -500,6 +518,25 @@ public:
               uint64_t remote_key,
               nixlLibfabricReq *req,
               uint64_t fi_flags = 0);
+
+    /** Post a group of RDMA writes with immediate data, holding the endpoint lock once.
+     *
+     * Each fi_writemsg copies its WQE to the device's write-combined BAR, and the next locked
+     * instruction on this core stalls until that copy has drained over PCIe. Releasing ep_mutex_
+     * after every write therefore puts one drain on the critical path of every post; holding it
+     * across the group puts one there per group. On -FI_EAGAIN the lock is dropped while the
+     * completion queue is progressed, as postWrite() does, so completion handlers that post
+     * (receive reposts, notifications) can take it.
+     *
+     * Only for the progress-thread-off path, where the caller's thread posts directly.
+     *
+     * @param writes     WRITE requests, all for this rail
+     * @param count      Number of entries in @p writes
+     * @param posted_out Number of leading entries that were posted. On failure the remaining
+     *                   entries were not posted and their requests are still owned by the caller.
+     */
+    nixl_status_t
+    postWriteBatch(const nixlLibfabricPostRequest *writes, size_t count, size_t &posted_out);
 
     /** Post RDMA read operation */
     nixl_status_t
@@ -699,6 +736,7 @@ private:
 
     // Provider capability flags
     bool provider_supports_hmem_;
+    bool cuda_copies_through_host_ = false;
 
     // System runtime type (CUDA, NEURON, or SYSTEM) this rail was created for
     enum fi_hmem_iface runtime_;

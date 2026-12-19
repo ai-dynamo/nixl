@@ -16,18 +16,8 @@
  */
 #include <algorithm>
 #include <cmath>
-#include <stdexcept>
 
-#include <pthread.h>
-
-#include <absl/strings/numbers.h>
-
-#include "common/configuration.h"
-#include "common/nixl_log.h"
 #include "common/uuid_v4.h"
-#include "log_once.h"
-#include "random_buffer.h"
-#include "trace.h"
 #include "trace_context.h"
 
 namespace {
@@ -37,7 +27,6 @@ constexpr std::size_t wire_trace_id_offset = 2;
 constexpr std::size_t wire_span_id_offset = 18;
 constexpr std::size_t trace_id_randomness_bytes = 7;
 constexpr double two_pow_56 = 0x1p56;
-constexpr double min_sample_ratio = 0x1p-56;
 
 template<std::size_t Size>
 [[nodiscard]] bool
@@ -45,60 +34,13 @@ isAllZero(const std::array<std::uint8_t, Size> &bytes) noexcept {
     return std::all_of(bytes.begin(), bytes.end(), [](std::uint8_t byte) { return byte == 0; });
 }
 
-[[nodiscard]] int
-hexValue(char value) noexcept {
-    if (value >= '0' && value <= '9') {
-        return value - '0';
-    }
-    if (value >= 'a' && value <= 'f') {
-        return value - 'a' + 10;
-    }
-    return -1;
-}
-
-[[nodiscard]] bool
-parseByte(std::string_view value, std::size_t offset, std::uint8_t &result) noexcept {
-    const int high = hexValue(value[offset]);
-    const int low = hexValue(value[offset + 1]);
-    if (high < 0 || low < 0) {
-        return false;
-    }
-    result = static_cast<std::uint8_t>((high << 4) | low);
-    return true;
-}
-
-template<std::size_t Size>
-[[nodiscard]] bool
-parseBytes(std::string_view value,
-           std::size_t offset,
-           std::array<std::uint8_t, Size> &result) noexcept {
-    for (std::size_t index = 0; index < Size; ++index) {
-        if (!parseByte(value, offset + index * 2, result[index])) {
-            return false;
-        }
-    }
-    return true;
-}
-
-[[nodiscard]] std::optional<double>
-parseSampleRatio(const std::string &value) {
-    double ratio = 0.0;
-    if (!absl::SimpleAtod(value, &ratio) || !std::isfinite(ratio) || ratio < 0.0 || ratio > 1.0) {
-        return std::nullopt;
-    }
-    if (ratio > 0.0 && ratio < min_sample_ratio) {
-        return std::nullopt;
-    }
-    return ratio;
-}
-
 [[nodiscard]] std::uint64_t
 traceIdRandomness(const nixl::trace::TraceContext &context) noexcept {
     std::uint64_t result = 0;
-    for (auto index = context.traceId.size() - trace_id_randomness_bytes;
-         index < context.traceId.size();
+    for (auto index = context.traceId->size() - trace_id_randomness_bytes;
+         index < context.traceId->size();
          ++index) {
-        result = (result << 8) | context.traceId[index];
+        result = (result << 8) | (*context.traceId)[index];
     }
     return result;
 }
@@ -108,40 +50,19 @@ systemRandomBytes(std::span<std::uint8_t> output) {
     nixl::generateRandomBytes(output.data(), output.size());
 }
 
-constinit thread_local nixl::trace::RandomBuffer random_buffer{systemRandomBytes};
-
 void
-clearRandomBuffer() noexcept {
-    random_buffer.clear();
-}
-
-void
-bufferedRandomBytes(std::span<std::uint8_t> output) {
-    // A forked child must not hand out the bytes its parent still holds.
-    static const bool fork_safe = (pthread_atfork(nullptr, nullptr, clearRandomBuffer) == 0);
-    if (!fork_safe) {
-        systemRandomBytes(output);
-        return;
-    }
-    random_buffer.fill(output);
-}
-
-void
-generateInto(nixl::trace::TraceContext &context,
-             double sample_ratio,
-             nixl::trace::random_bytes_fn_t random_bytes) {
-    const auto fill = (random_bytes != nullptr) ? random_bytes : bufferedRandomBytes;
+generateInto(nixl::trace::TraceContext &context, double sample_ratio) {
     do {
-        fill(context.traceId);
-    } while (isAllZero(context.traceId));
+        systemRandomBytes(*context.traceId);
+    } while (isAllZero(*context.traceId));
 
     do {
-        fill(context.spanId);
-    } while (isAllZero(context.spanId));
+        systemRandomBytes(*context.spanId);
+    } while (isAllZero(*context.spanId));
 
     context.flags = 0x02;
     if (nixl::trace::sampledByRatio(context, sample_ratio)) {
-        context.flags |= 0x01;
+        context.flags |= nixl::trace::sampledTraceFlag;
     }
 }
 
@@ -154,53 +75,6 @@ appendByte(std::string &result, std::uint8_t value) {
 }
 } // namespace
 
-nixl::trace::TraceContext::TraceContext(const nixl::trace::Tracer *tracer) {
-    if (tracer == nullptr) {
-        return;
-    }
-    try {
-        generateInto(*this, tracer->sampleRatio(), tracer->randomBytes());
-    }
-    catch (const std::exception &e) {
-        *this = TraceContext{};
-        tracer->reportContextFailure(e.what());
-    }
-}
-
-void
-nixl::trace::Tracer::reportContextFailure(std::string_view reason) const noexcept {
-    logOnce(contextFailureLogged_, [reason] {
-        NIXL_ERROR << "nixl::trace: could not generate a trace context (" << reason
-                   << "); the request or post continues without it and further failures "
-                      "are not logged";
-    });
-}
-
-bool
-nixl::trace::TraceContext::valid() const noexcept {
-    return !isAllZero(traceId) && !isAllZero(spanId);
-}
-
-bool
-nixl::trace::TraceContext::sampled() const noexcept {
-    return (flags & 0x01) != 0;
-}
-
-std::optional<nixl::trace::TraceContext>
-nixl::trace::parseTraceparent(std::string_view value) {
-    if (value.size() != 55 || value[0] != '0' || value[1] != '0' || value[2] != '-' ||
-        value[35] != '-' || value[52] != '-') {
-        return std::nullopt;
-    }
-
-    nixl::trace::TraceContext context;
-    if (!parseBytes(value, 3, context.traceId) || !parseBytes(value, 36, context.spanId) ||
-        !parseByte(value, 53, context.flags) || !context.valid()) {
-        return std::nullopt;
-    }
-    return context;
-}
-
 std::string
 nixl::trace::formatTraceparent(const nixl::trace::TraceContext &context) {
     if (!context.valid()) {
@@ -210,11 +84,11 @@ nixl::trace::formatTraceparent(const nixl::trace::TraceContext &context) {
     std::string result;
     result.reserve(55);
     result.append("00-");
-    for (const auto byte : context.traceId) {
+    for (const auto byte : *context.traceId) {
         appendByte(result, byte);
     }
     result.push_back('-');
-    for (const auto byte : context.spanId) {
+    for (const auto byte : *context.spanId) {
         appendByte(result, byte);
     }
     result.push_back('-');
@@ -231,11 +105,11 @@ nixl::trace::encodeTraceContext(const nixl::trace::TraceContext &context,
 
     buffer[0] = nixl::trace::traceContextWireVersion;
     buffer[wire_flags_offset] = context.flags & supported_trace_flags;
-    std::copy(context.traceId.begin(),
-              context.traceId.end(),
+    std::copy(context.traceId->begin(),
+              context.traceId->end(),
               buffer.begin() + static_cast<std::ptrdiff_t>(wire_trace_id_offset));
-    std::copy(context.spanId.begin(),
-              context.spanId.end(),
+    std::copy(context.spanId->begin(),
+              context.spanId->end(),
               buffer.begin() + static_cast<std::ptrdiff_t>(wire_span_id_offset));
     return nixl::trace::traceContextWireSize;
 }
@@ -255,15 +129,16 @@ nixl::trace::decodeTraceContext(std::span<const std::uint8_t> buffer,
 
     context.flags = buffer[wire_flags_offset] & supported_trace_flags;
     std::copy_n(buffer.begin() + static_cast<std::ptrdiff_t>(wire_trace_id_offset),
-                context.traceId.size(),
-                context.traceId.begin());
+                context.traceId->size(),
+                context.traceId->begin());
     std::copy_n(buffer.begin() + static_cast<std::ptrdiff_t>(wire_span_id_offset),
-                context.spanId.size(),
-                context.spanId.begin());
+                context.spanId->size(),
+                context.spanId->begin());
     if (!context.valid()) {
         return nixl::trace::WireDecodeResult::Malformed;
     }
 
+    context.parentSpanId = nixl::trace::SpanId{};
     return nixl::trace::WireDecodeResult::Ok;
 }
 
@@ -285,82 +160,9 @@ nixl::trace::sampledByRatio(const nixl::trace::TraceContext &context, double rat
     return traceIdRandomness(context) >= threshold;
 }
 
-double
-nixl::trace::resolveTraceSampleRatio() {
-    const auto spec =
-        nixl::config::getValueOptional<std::string>(std::string(nixl::trace::traceSampleRatioVar));
-    if (spec) {
-        if (spec->empty()) {
-            return 0.0;
-        }
-
-        const auto ratio = parseSampleRatio(*spec);
-        if (!ratio) {
-            throw std::invalid_argument(std::string(nixl::trace::traceSampleRatioVar) + "='" +
-                                        *spec + "' must be 0 or a number in [2^-56, 1]");
-        }
-        return *ratio;
-    }
-
-    const auto otel_spec = nixl::config::getValueOptional<std::string>(
-        std::string(nixl::trace::otelTracesSampleRatioVar));
-    if (!otel_spec || otel_spec->empty()) {
-        return 0.0;
-    }
-
-    const auto ratio = parseSampleRatio(*otel_spec);
-    if (!ratio) {
-        NIXL_WARN << "nixl::trace: ignoring " << nixl::trace::otelTracesSampleRatioVar << "='"
-                  << *otel_spec << "': not 0 or a number in [2^-56, 1]";
-        return 0.0;
-    }
-    return *ratio;
-}
-
 nixl::trace::TraceContext
 nixl::trace::generateTraceContext(double sample_ratio) {
     nixl::trace::TraceContext context;
-    generateInto(context, sample_ratio, nullptr);
-    return context;
-}
-
-std::uint64_t
-nixl::trace::generateRequestId(const nixl::trace::Tracer *tracer) {
-    if (tracer == nullptr) {
-        return 0;
-    }
-    const auto fill =
-        (tracer->randomBytes() != nullptr) ? tracer->randomBytes() : bufferedRandomBytes;
-    std::uint64_t id = 0;
-    try {
-        do {
-            fill({reinterpret_cast<std::uint8_t *>(&id), sizeof(id)});
-        } while (id == 0);
-    }
-    catch (const std::exception &e) {
-        tracer->reportContextFailure(e.what());
-        return 0;
-    }
-    return id;
-}
-
-nixl::trace::TraceContext
-nixl::trace::generatePostContext(const nixl::trace::TraceContext &request,
-                                 const nixl::trace::Tracer *tracer) {
-    if (tracer == nullptr) {
-        return request;
-    }
-    const auto fill =
-        (tracer->randomBytes() != nullptr) ? tracer->randomBytes() : bufferedRandomBytes;
-    nixl::trace::TraceContext context = request;
-    try {
-        do {
-            fill(context.spanId);
-        } while (isAllZero(context.spanId));
-    }
-    catch (const std::exception &e) {
-        tracer->reportContextFailure(e.what());
-        return request;
-    }
+    generateInto(context, sample_ratio);
     return context;
 }
