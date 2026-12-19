@@ -347,8 +347,8 @@ adaptive_dispatch_impl(
                                 *scaleout_count_ptr(expert / num_experts_per_scaleout, expert % num_experts_per_scaleout) = encoded;
                             } else {
                                 const int slot = i - num_ranks - num_experts;
-                                *scaleout_count_ptr(slot % num_scaleout_ranks,
-                                    num_experts_per_scaleout + num_scaleup_ranks + slot / num_scaleout_ranks) = encoded;
+                                ptx::st_relaxed_sys(scaleout_count_ptr(slot % num_scaleout_ranks,
+                                    num_experts_per_scaleout + num_scaleup_ranks + slot / num_scaleout_ranks), encoded);
                             }
                         }
 
