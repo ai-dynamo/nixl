@@ -455,6 +455,16 @@ The sync step runs a cheap environment check (`hostname`, `nvidia-smi -L`, `df -
 
 When adding a Slurm pipeline, add this step after the allocation and keep its `dockerImage`/`containerName` identical to the test steps'.
 
+## Slurm step pod size
+
+In the GPU test pipelines (`test-matrix.yaml`, `test-dl-matrix.yaml`, `test-dl-ep-matrix.yaml`, `test-vr-matrix.yaml`, `test-vr-ep-matrix.yaml`) only the image compile step needs the full pod (8 CPU / 8Gi requested, 16 CPU / 16Gi limit). The `slurmCI` steps only submit work to the Slurm node and wait, so they run on a separate `slurm_helper` image entry limited to 1 CPU / 2Gi.
+
+The steps are split with ci-demo's `stage` key: the compile step is in stage `build` on the `build_helper*` image, and the allocation, sync and test steps are in stage `test` on `slurm_helper`. ci-demo runs the stages one after the other and gives each stage its own pod, so the large pod is released when the compile finishes. `pipeline_stop` also runs on `slurm_helper`.
+
+`slurm_helper` sets `uri` to the pipeline's `build_helper*` image, so it is the same image under the same `CI_IMAGE_TAG`, only with smaller `limits`/`requests`. A new stage starts from a clean workspace; nothing is passed between the two stages except the test image in Artifactory and the Slurm job id file on the PVC.
+
+When adding a step to one of these pipelines, set `stage` on it: a step without `stage` goes to a separate `default` stage.
+
 ## How to trigger CI manually
 
 - **Full Jenkins pipeline for a PR:** comment `/build` on the PR (requires authorization — see `Authorization` step in `blossom-ci.yml`).
