@@ -54,6 +54,7 @@
 
 namespace tcpxo {
 namespace {
+    using ::dxs::SendOpInterface;
     using ::testing::Return;
     using ::testing::UnorderedElementsAre;
 
@@ -61,6 +62,22 @@ namespace {
 
     static constexpr absl::Duration kConnectionReadyTimeout = absl::Seconds(5);
     static constexpr absl::Duration kPollInterval = absl::Milliseconds(10);
+
+    class MockSendOp : public SendOpInterface {
+    public:
+        MOCK_METHOD(std::optional<absl::Status>, Test, (), (override));
+#ifndef TCPXO_STUB_RXDM_DXS
+        dxs::OpId
+        GetOpId() const override {
+            return 0;
+        }
+
+        dxs::MonotonicTs
+        GetCompletionTime() const override {
+            return {};
+        }
+#endif
+    };
 
     class MockHostConnection : public HostConnection {
     public:
@@ -240,6 +257,26 @@ namespace {
         nixlTcpxoInitiatorReqH dummy_handle(NIXL_WRITE, *initiator_, {});
         EXPECT_EQ(initiator_->PostXfer(dummy_handle).code(), absl::StatusCode::kNotFound);
         EXPECT_EQ(initiator_->CheckXfer(dummy_handle), NIXL_ERR_BACKEND);
+    }
+
+    // Verifies Reset() clears completion status, timestamps, and the underlying dxs_op handle so
+    // stale state is not observed on a subsequent repost.
+    TEST(NixlTcpxoDxsOpTest, ResetClearsState) {
+        const DxsOpParams params = {{0, 0}, {0x1000, 128}, {0x2000, 128}, 1, 2, 0};
+        auto mock_send = std::make_unique<MockSendOp>();
+        EXPECT_CALL(*mock_send, Test()).WillOnce(Return(absl::OkStatus()));
+
+        nixlTcpxoDxsOp send_op(NIXL_WRITE, std::move(mock_send), params, 0);
+        send_op.MarkStarted();
+        EXPECT_EQ(send_op.checkXfer(absl::ZeroDuration(), absl::ZeroDuration()), NIXL_SUCCESS);
+        ASSERT_NE(send_op.dxs_op(), nullptr);
+
+        send_op.Reset();
+        EXPECT_EQ(send_op.dxs_op(), nullptr);
+        EXPECT_EQ(send_op.start_time(), absl::InfinitePast());
+        EXPECT_EQ(send_op.end_time(), absl::InfinitePast());
+        EXPECT_EQ(send_op.checkXfer(absl::ZeroDuration(), absl::ZeroDuration()),
+                  NIXL_ERR_NOT_POSTED);
     }
 
     TEST_F(HostConnectionTest, PostXferTriggersEstablishEndpointConnections) {

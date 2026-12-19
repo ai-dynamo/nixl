@@ -115,7 +115,8 @@ nixlTcpxoEngine::nixlTcpxoEngine(const nixlBackendInitParams *init_params)
       control_channel_(params_.fastrak_ctrl_dev.value,
                        absl::Seconds(params_.fastrak_heartbeat_send_period_sec.value),
                        absl::Seconds(params_.fastrak_heartbeat_timeout_sec.value),
-                       absl::bind_front(&nixlTcpxoEngine::HandlePeerEvent, this)) {
+                       absl::bind_front(&nixlTcpxoEngine::HandlePeerEvent, this),
+                       params_.fastrak_track_send_status.value) {
     NIXL_DEBUG << "Initializing GPUDirect TCPXO Backend";
 
     // Explicitly initialize CUDA before anything else
@@ -1135,6 +1136,7 @@ nixlTcpxoEngine::InitializeParams() {
 
     LoadIntegerParam(params.fastrak_num_gpus_per_node);
     LoadIntegerParam(params.fastrak_min_progress_thread_delay_us);
+    LoadBoolParam(params.fastrak_track_send_status);
 
     return params;
 }

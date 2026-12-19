@@ -63,6 +63,17 @@ fi
 } > cell.env
 
 cd nixl-src
+# Older release branches predate --enable-gpudirect-tcpxo-hw and --apt-mirror,
+# and build-container.sh rejects unknown options, so only pass them when the
+# checked-out script supports them.
+TCPXO_FLAGS=()
+if grep -q -- '--enable-gpudirect-tcpxo-hw' contrib/build-container.sh; then
+  TCPXO_FLAGS=(--enable-gpudirect-tcpxo-hw)
+fi
+APT_MIRROR_FLAGS=()
+if [ -n "${APT_MIRROR:-}" ] && grep -q -- '--apt-mirror' contrib/build-container.sh; then
+  APT_MIRROR_FLAGS=(--apt-mirror "${APT_MIRROR}")
+fi
 BUILD_NIXL_EP_RUNTIME=true ./contrib/build-container.sh \
   --wheel-base "manylinux_${manylinux}" \
   --python-versions "${python_version}" \
@@ -73,4 +84,6 @@ BUILD_NIXL_EP_RUNTIME=true ./contrib/build-container.sh \
   --ucx-spcx-plugin-install "${SPCX_STAGING_ROOT}/${BUILD_NUMBER}/cu13/${arch}" \
   ${SPCX_FLAGS} \
   --build-infinia \
+  "${TCPXO_FLAGS[@]}" \
+  "${APT_MIRROR_FLAGS[@]}" \
   --build-options-file ../build_options.env
