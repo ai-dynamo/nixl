@@ -292,7 +292,9 @@ class nixlBackendEngine {
         }
 
         // Like genNotif, and reports the final status of the send to callback.
-        // NIXL_IN_PROG means callback reports it later from any thread, other returns are final.
+        // The callback must stay valid until it is called.
+        // NIXL_IN_PROG means callback reports it later from any thread.
+        // Any other return is final, and the callback is then never called.
         // It may throw only before the send starts.
         // Needed by backends with the NOTIF and COMPLETION capabilities.
         virtual nixl_status_t
