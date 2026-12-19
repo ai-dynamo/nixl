@@ -117,6 +117,28 @@ if [ -z "$NPROC" ]; then
     export NPROC=$nproc
 fi
 
+# Succeed when the node has ConnectX ports and every one of them is active
+# (BlueField front-end ports and smi devices don't count).
+rdma_supported() {
+    local dev port total=0 down=""
+    for dev in /sys/class/infiniband/*; do
+        case "${dev##*/}" in smi*) continue ;; esac
+        # Keep only NVIDIA (PCI vendor 0x15b3) ConnectX-7/8/9/10 adapters (PCI device
+        # 0x1021/0x1023/0x1025/0x1027); all of their ports must be active.
+        [ "$(cat "$dev/device/vendor" 2>/dev/null)" = 0x15b3 ] || continue
+        case "$(cat "$dev/device/device" 2>/dev/null)" in
+            0x1021|0x1023|0x1025|0x1027) ;;
+            *) continue ;;
+        esac
+        for port in "$dev"/ports/*; do
+            total=$((total + 1))
+            [ "$(cat "$port/state" 2>/dev/null)" = "4: ACTIVE" ] || down+=" ${dev##*/}:${port##*/}"
+        done
+    done
+    echo "RDMA check on $(hostname): ${total} ConnectX port(s), not active:${down:- none}"
+    [ "$total" -gt 0 ] && [ -z "$down" ]
+}
+
 wait_for_etcd() {
     local timeout=30
     echo "Waiting for etcd to be ready (timeout: ${timeout}s)..."
