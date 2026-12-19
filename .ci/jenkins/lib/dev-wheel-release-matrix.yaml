@@ -1,0 +1,136 @@
+# NIXL dev wheel release. Nightly: builds main's wheels as a dev version and
+# hands the set to Dynamo's GitLab release pipeline, which scans it and
+# releases the dev packages.
+#
+# How it works:
+# - Build: nixl-build-wheel with PUBLISH_DIR=dev, which stamps the version
+#   <ver>.dev<its build number> and publishes to dev/<its build number>/.
+# - Hand-off: .ci/scripts/wheel-nightly/trigger-gitlab-dev-release.sh reads
+#   commit and version from that folder's build-manifest.json and triggers the
+#   GitLab pipeline once.
+# - Retry: WHEEL_BUILD_NUMBER names a set already under dev/ and skips the
+#   build, so the GitLab side can be re-run without rebuilding the wheels.
+# - Separate from nixl-verification-launcher on purpose: verification builds
+#   serve a different purpose and are not touched by this job.
+
+---
+job: nixl-dev-wheel-release
+
+# nixl-build-wheel is bounded at 180 min; the rest covers its queue time.
+timeout_minutes: 300
+
+registry_host: artifactory.nvidia.com
+
+credentials:
+  - credentialsId: 'svc-nixl-new-artifactory-token'
+    usernameVariable: 'ARTIFACTORY_USER'
+    passwordVariable: 'ARTIFACTORY_TOKEN'
+  - credentialsId: 'svc-nixl-gitlab-trigger-token'
+    type: 'string'
+    variable: 'GITLAB_TRIGGER_TOKEN'
+  # Full pipeline-trigger endpoint. A secret so the internal GitLab project
+  # is not spelled out in this public repo.
+  - credentialsId: 'nixl-dev-release-gitlab-trigger-url'
+    type: 'string'
+    variable: 'GITLAB_TRIGGER_URL'
+
+kubernetes:
+  cloud: il-ipp-blossom-prod
+  namespace: nbu-swx-nixl
+  imagePullSecrets: "['artifactory-pull-secret']"
+  limits: '{memory: 2Gi, cpu: 1000m}'
+  requests: '{memory: 1Gi, cpu: 500m}'
+
+# Only curl is needed; same image as the release poller.
+runs_on_dockers:
+  - { name: "release", url: "quay.io/podman/stable:v5.7.1", arch: "x86_64" }
+
+env:
+  WHEEL_REPO_URL: "https://artifactory.nvidia.com/artifactory/sw-nbu-swx-nixl-pypi-local"
+  # Index the GitLab pipeline resolves the dev version from.
+  ARTIFACTORY_PYPI_URL: "https://artifactory.nvidia.com/artifactory/api/pypi/sw-nbu-swx-nixl-pypi-local/simple"
+  # Branch of the GitLab release project to run, and the NIXL branch its scan
+  # reports under.
+  GITLAB_REF: "main"
+  SONAR_BRANCH: "main"
+  MAIL_FROM: "jenkins@nvidia.com"
+
+steps:
+  - name: Build Dev Wheels
+    shell: action
+    module: groovy
+    parallel: false
+    run: |
+      def wheelBuild = (params.WHEEL_BUILD_NUMBER ?: '').trim()
+      if (wheelBuild) {
+          if (!(wheelBuild ==~ /[0-9]+/)) {
+              error("WHEEL_BUILD_NUMBER '${wheelBuild}' is not a nixl-build-wheel build number")
+          }
+          echo "Reusing the dev wheel set of nixl-build-wheel #${wheelBuild} - no build"
+      } else {
+          // ci_refspec is forwarded so a pre-merge test run drives the wheel
+          // build with the same pipeline + config revision.
+          def r = build(job: 'nixl-build-wheel',
+                        parameters: [
+                            string(name: 'NIXL_VERSION', value: 'main'),
+                            string(name: 'PUBLISH_DIR', value: 'dev'),
+                            string(name: 'MAIL_TO', value: params.MAIL_TO ?: ''),
+                            string(name: 'ci_refspec', value: params.ci_refspec ?: 'main'),
+                        ],
+                        wait: true, propagate: false)
+          echo "nixl-build-wheel #${r.number}: ${r.result} (${r.absoluteUrl})"
+          // Anything but SUCCESS has no complete, manifested wheel set.
+          if (r.result != 'SUCCESS') {
+              error("nixl-build-wheel #${r.number} ended ${r.result} - nothing to release, see ${r.absoluteUrl}")
+          }
+          wheelBuild = "${r.number}"
+      }
+      writeFile(file: 'wheel_build_number.txt', text: wheelBuild)
+      currentBuild.description = "dev/${wheelBuild}"
+
+  - name: Trigger GitLab Dev Release
+    credentialsId:
+      - 'svc-nixl-new-artifactory-token'
+      - 'svc-nixl-gitlab-trigger-token'
+      - 'nixl-dev-release-gitlab-trigger-url'
+    parallel: false
+    run: |
+      .ci/scripts/wheel-nightly/trigger-gitlab-dev-release.sh "$(cat wheel_build_number.txt)"
+
+  # The link stays out of the console log; the description is only on Jenkins.
+  - name: Link GitLab Pipeline
+    shell: action
+    module: groovy
+    parallel: false
+    run: |
+      def url = fileExists('gitlab-pipeline-url.txt') ? readFile('gitlab-pipeline-url.txt').trim() : ''
+      if (url) {
+          currentBuild.description += " &rarr; <a href='${url}'>GitLab pipeline</a>"
+      }
+
+taskName: '${name}'
+
+# Mail the unattended job only when it fails, mirroring the release poller.
+pipeline_stop:
+  shell: action
+  module: groovy
+  containerSelector: "{name: 'release'}"
+  run: |
+    def jobStatus = currentBuild.result ?: 'SUCCESS'
+    if (jobStatus != 'SUCCESS' && params.MAIL_TO) {
+        def userName = currentBuild.rawBuild.getCause(hudson.model.Cause.UserIdCause)?.userName ?: 'schedule'
+        mail(
+            from: env.MAIL_FROM,
+            to: params.MAIL_TO,
+            subject: "Job '${env.JOB_NAME} [${env.BUILD_NUMBER}]' - ${jobStatus}",
+            mimeType: 'text/html',
+            body: """
+                <p>Started by: <b>${userName}</b></p>
+                <p>Status: <span style="color: red;"><b>${jobStatus}</b></span></p>
+                <p>Job: <a href='${env.JOB_URL}'>${env.JOB_NAME}</a></p>
+                <p>Build: <a href='${env.BUILD_URL}'>#${env.BUILD_NUMBER}</a></p>
+                <p>Console Output: <a href='${env.BUILD_URL}console'>Full Log</a></p>
+                <p>Wheel set: <b>${currentBuild.description ?: 'not built'}</b></p>
+            """
+        )
+    }
