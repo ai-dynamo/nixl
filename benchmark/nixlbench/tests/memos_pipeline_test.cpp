@@ -132,36 +132,27 @@ main() {
         MockTransfers nondivisible(6);
         check(!nondivisible.run(4, 20, -1, true));
         check(nondivisible.issued == 0);
-        for (int fail_at : {0, 1, 5}) {
-            MockTransfers post_error(8);
-            post_error.fail_post = fail_at;
-            check(!post_error.run(2, 20, -1, true));
-            check(post_error.issued == fail_at);
-            MockTransfers poll_error(8);
-            poll_error.fail_poll = fail_at;
-            check(!poll_error.run(2, 20, -1, true));
-            check(poll_error.completed == fail_at);
-            MockTransfers cancelled(8);
-            check(!cancelled.run(2, 20, fail_at, true));
-            check(cancelled.completed == fail_at);
+        for (int depth : {1, 2}) {
+            for (bool reuse_local : {false, true}) {
+                for (int fail_at : {0, 1, 5}) {
+                    MockTransfers post_error(8);
+                    post_error.fail_post = fail_at;
+                    check(!post_error.run(depth, 20, -1, reuse_local));
+                    check(post_error.issued == fail_at);
+                    MockTransfers poll_error(8);
+                    poll_error.fail_poll = fail_at;
+                    check(!poll_error.run(depth, 20, -1, reuse_local));
+                    check(poll_error.completed == fail_at);
+                    MockTransfers cancelled(8);
+                    check(!cancelled.run(depth, 20, fail_at, reuse_local));
+                    check(cancelled.completed == fail_at);
+                }
+            }
         }
         MockTransfers independent(8);
         check(independent.run(2, 80));
         check(independent.refilled_before_first_completion);
 
-        for (int fail_at : {0, 1, 5}) {
-            MockTransfers post_error(8);
-            post_error.fail_post = fail_at;
-            check(!post_error.run(2, 20));
-            check(post_error.issued == fail_at);
-            MockTransfers poll_error(8);
-            poll_error.fail_poll = fail_at;
-            check(!poll_error.run(2, 20));
-            check(poll_error.completed == fail_at);
-            MockTransfers cancelled(8);
-            check(!cancelled.run(2, 20, fail_at));
-            check(cancelled.completed == fail_at);
-        }
         for (int depth : {-1, 0, 9}) {
             MockTransfers invalid(8);
             check(!invalid.run(depth, 20));

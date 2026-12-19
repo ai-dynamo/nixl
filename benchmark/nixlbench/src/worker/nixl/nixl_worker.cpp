@@ -2180,9 +2180,13 @@ execMemosKeyPoolLoop(nixlAgent *agent,
                      const std::atomic<int> *terminate_ptr) {
     const size_t batch = xferBenchConfig::max_batch_size;
     const size_t keys = xferBenchConfig::memos_keys_per_thread;
-    bool prepared = local_iov.size() == keys && remote_iov.size() == keys;
-    if (!prepared) {
+    if (local_iov.size() != keys || remote_iov.size() != keys) {
         std::cerr << "DOCA_MEMOS: key-pool descriptor count mismatch" << std::endl;
+        return -1;
+    }
+    const auto cancelled = [&] { return terminate_ptr && terminate_ptr->load(); };
+    if (cancelled()) {
+        return -1;
     }
 
     // Prepare one request per disjoint batch of keys. Working-set size and
@@ -2190,34 +2194,24 @@ execMemosKeyPoolLoop(nixlAgent *agent,
     std::vector<slotState> banks;
     auto cleanup = make_scope_guard([&] { cleanupSlots(agent, backend_engine, banks); });
     try {
-        prepared = prepared && !(terminate_ptr && terminate_ptr->load());
-        banks.resize(prepared ? keys / batch : 0);
-        for (size_t bank = 0; prepared && bank < banks.size(); ++bank) {
-            if (terminate_ptr && terminate_ptr->load()) {
-                prepared = false;
-                break;
+        banks.resize(keys / batch);
+        for (size_t bank = 0; bank < banks.size(); ++bank) {
+            if (cancelled()) {
+                return -1;
             }
             auto &slot = banks[bank];
             const size_t offset = bank * batch;
             slot.local_iov.assign(local_iov.begin() + offset, local_iov.begin() + offset + batch);
             slot.remote_iov.assign(remote_iov.begin() + offset,
                                    remote_iov.begin() + offset + batch);
-            const auto rc =
-                prepareSlot(agent, backend_engine, op, target, params, thread_stats, slot);
-            if (rc != NIXL_SUCCESS) {
-                prepared = false;
-                break;
+            if (prepareSlot(agent, backend_engine, op, target, params, thread_stats, slot) !=
+                NIXL_SUCCESS) {
+                return -1;
             }
         }
-    }
-    catch (const std::exception &error) {
-        std::cerr << "MEMOS worker preparation failed: " << error.what() << std::endl;
-        prepared = false;
-    }
-    if (!prepared) {
-        return -1;
-    }
-    if (xferBenchConfig::pipeline_depth > 1) {
+        if (cancelled()) {
+            return -1;
+        }
         const bool success = nixlbench::runMemosPipeline(
             banks.size(),
             xferBenchConfig::pipeline_depth,
@@ -2236,32 +2230,14 @@ execMemosKeyPoolLoop(nixlAgent *agent,
                 slot.in_flight = false;
                 return nixlbench::MemosBatchStatus::complete;
             },
-            [&] { return terminate_ptr && terminate_ptr->load(); },
+            cancelled,
             xferBenchConfig::memos_reuse_local);
         return success ? 0 : -1;
     }
-    for (int iteration = 0; iteration < num_iter; ++iteration) {
-        if (terminate_ptr && terminate_ptr->load()) {
-            return -1;
-        }
-        auto &slot = banks[static_cast<size_t>(iteration) % banks.size()];
-        auto rc = postSlot(agent, thread_stats, slot);
-        if (rc != NIXL_SUCCESS) {
-            return -1;
-        }
-        do {
-            if (terminate_ptr && terminate_ptr->load()) {
-                return -1;
-            }
-            rc = agent->getXferStatus(slot.req);
-        } while (rc == NIXL_IN_PROG);
-        if (rc != NIXL_SUCCESS) {
-            return -1;
-        }
-        thread_stats.transfer_duration.add(nixlTime::getUs() - slot.post_ts);
-        slot.in_flight = false;
+    catch (const std::exception &error) {
+        std::cerr << "MEMOS worker transfer failed: " << error.what() << std::endl;
+        return -1;
     }
-    return 0;
 }
 
 // Run num_iter transfers using a sliding window of pipeline_depth in-flight
