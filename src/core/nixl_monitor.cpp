@@ -96,8 +96,16 @@ nixlCompletionMonitor::impl::waitUntil(std::vector<nixlXferCompletion> &completi
                                        Deadline deadline,
                                        bool any) {
     std::chrono::milliseconds remaining = std::chrono::milliseconds::zero();
-    // The notifications this wait returns, so that a failed wait can put them back.
-    std::vector<std::shared_ptr<nixlNotifReqH>> returned_notifs;
+    // Completed notifications stay at the front of notifs_ until the wait returns them.
+    // So a failed wait leaves them attached without allocating.
+    size_t taken = 0;
+    const auto take = [&] {
+        for (; taken > 0; --taken) {
+            // Waits for a completion that is still signaling, so the monitor can go away next.
+            notifs_.front()->setMonitor(nullptr);
+            notifs_.pop_front();
+        }
+    };
 
     completions.clear();
     do {
@@ -116,11 +124,6 @@ nixlCompletionMonitor::impl::waitUntil(std::vector<nixlXferCompletion> &completi
                     if (completion.req != nullptr) {
                         completion.req->setMonitor(this);
                     }
-                }
-                // They go back ahead of the notifications sent after them, in send order.
-                for (auto it = returned_notifs.rbegin(); it != returned_notifs.rend(); ++it) {
-                    (*it)->setMonitor(this);
-                    notifs_.push_front(std::move(*it));
                 }
                 completions.clear();
                 if (ret < 0) {
@@ -148,19 +151,17 @@ nixlCompletionMonitor::impl::waitUntil(std::vector<nixlXferCompletion> &completi
         });
 
         // A notification still being sent holds back the ones sent after it
-        while (!notifs_.empty()) {
-            const nixl_status_t status = notifs_.front()->status();
+        while (taken < notifs_.size()) {
+            const nixl_status_t status = notifs_[taken]->status();
             if (status == NIXL_IN_PROG) {
                 break;
             }
-            // Waits for a completion that is still signaling, so the monitor can go away next.
-            notifs_.front()->setMonitor(nullptr);
             completions.push_back({nullptr, status});
-            returned_notifs.push_back(std::move(notifs_.front()));
-            notifs_.pop_front();
+            ++taken;
         }
 
-        if ((handles_.empty() && notifs_.empty()) || (any && !completions.empty())) {
+        if ((handles_.empty() && taken == notifs_.size()) || (any && !completions.empty())) {
+            take();
             return NIXL_SUCCESS;
         }
 
@@ -168,5 +169,6 @@ nixlCompletionMonitor::impl::waitUntil(std::vector<nixlXferCompletion> &completi
         remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
     } while (remaining > std::chrono::milliseconds::zero());
 
+    take();
     return NIXL_IN_PROG;
 }
