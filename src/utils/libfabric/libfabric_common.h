@@ -63,6 +63,8 @@ constexpr const char *NIXL_HANDSHAKE_TAG_VER = "ver";
 // Sent by protocol-version-1 peers in place of "ver"; only read to recognise such a peer.
 constexpr const char *NIXL_HANDSHAKE_TAG_V1_IDX = "idx";
 constexpr const char *NIXL_HANDSHAKE_TAG_NAME = "name";
+// Only present on providers that stamp the sender index into imm_data
+constexpr const char *NIXL_HANDSHAKE_TAG_PEER_IDX = "peer_idx";
 constexpr const char *NIXL_HANDSHAKE_TAG_HAS_CONN = "has_conn";
 constexpr const char *NIXL_HANDSHAKE_TAG_CONN = "conn";
 
@@ -73,7 +75,8 @@ constexpr const char *NIXL_HANDSHAKE_TAG_CONN = "conn";
 
 // The immediate data associated with an RDMA operation is 32 bits and is divided as follows:
 // | 4-bit MSG TYPE flag | 8-bit RESERVED | 16-bit XFER_ID | 4-bit RESERVED |
-// The 8-bit RESERVED held the peer agent index in protocol version 1; it must now be zero.
+// RESERVED held the 8-bit peer agent index in protocol version 1, must be zero on providers
+// that report a source address. Providers that do not report the sender's index put it here.
 // The 4-bit RESERVED held a write sequence id that no receiver read; it must now be zero, and
 // receivers ignore it because earlier protocol version 2 senders still set it.
 
@@ -106,10 +109,22 @@ constexpr const char *NIXL_HANDSHAKE_TAG_CONN = "conn";
 #define NIXL_GET_IMM_RESERVED(data) (((data) >> NIXL_IMM_RESERVED_SHIFT) & NIXL_IMM_RESERVED_MASK)
 #define NIXL_GET_XFER_ID_FROM_IMM(data) (((data) >> NIXL_XFER_ID_SHIFT) & NIXL_XFER_ID_MASK)
 
+// Value of the RESERVED field when the sender did not stamp its index, or is unused.
+constexpr uint8_t NIXL_IMM_PEER_IDX_UNKNOWN = static_cast<uint8_t>(NIXL_IMM_RESERVED_MASK);
+
+// Highest peer index that fits in the RESERVED field, one below the sentinel.
+constexpr uint8_t NIXL_IMM_PEER_IDX_MAX = NIXL_IMM_PEER_IDX_UNKNOWN - 1U;
+
 // Single-operation immediate data creation (minimal bit operations)
 #define NIXL_MAKE_IMM_DATA(msg_type, xfer_id)      \
     (((uint64_t)(msg_type) & NIXL_MSG_TYPE_MASK) | \
      (((uint64_t)(xfer_id) & NIXL_XFER_ID_MASK) << NIXL_XFER_ID_SHIFT))
+
+// As NIXL_MAKE_IMM_DATA, with the sender's index in the RESERVED field. Only senders on a
+// provider that needs it use this; everyone else keeps RESERVED zero via NIXL_MAKE_IMM_DATA.
+#define NIXL_MAKE_IMM_DATA_WITH_PEER(msg_type, xfer_id, peer_idx) \
+    (NIXL_MAKE_IMM_DATA(msg_type, xfer_id) |                      \
+     (((uint64_t)(peer_idx) & NIXL_IMM_RESERVED_MASK) << NIXL_IMM_RESERVED_SHIFT))
 
 #define NIXL_LIBFABRIC_CQ_BATCH_SIZE 16
 

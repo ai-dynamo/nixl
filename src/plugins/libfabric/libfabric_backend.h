@@ -278,7 +278,8 @@ private:
 
     // Agents whose handshake arrived before the local createAgentConnection had registered
     // them in connections_. Drained inside createAgentConnection.
-    std::unordered_set<std::string> pending_inbound_handshakes_;
+    // The value is the index the peer gave us.
+    std::unordered_map<std::string, uint8_t> pending_inbound_handshakes_;
     // Same, for handshakes rejected for their protocol version: agent name -> peer's version.
     std::unordered_map<std::string, uint16_t> pending_rejected_handshakes_;
     std::mutex pending_handshake_mutex_;

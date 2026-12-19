@@ -423,6 +423,7 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
     endpoint = nullptr;
     cq = nullptr;
     av = nullptr;
+    ep_name_len = 0;
     memset(ep_name, 0, sizeof(ep_name));
 
     // Initialize all Libfabric resources for this rail
@@ -657,12 +658,25 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
         }
 
         // Get endpoint name for this rail
-        size_t ep_name_len = sizeof(ep_name);
-        ret = fi_getname(&endpoint->fid, ep_name, &ep_name_len);
+        size_t name_len = sizeof(ep_name);
+        ret = fi_getname(&endpoint->fid, ep_name, &name_len);
         if (ret) {
+            if (ret == -FI_ETOOSMALL) {
+                NIXL_ERROR << "fi_getname needs " << name_len << " bytes for rail " << rail_id
+                           << " (provider " << provider_name << ", addr_format "
+                           << info->addr_format << ") but LF_EP_NAME_MAX_LEN is "
+                           << LF_EP_NAME_MAX_LEN;
+            }
             NIXL_ERROR << "fi_getname failed for rail " << rail_id << ": " << fi_strerror(-ret);
             throw std::runtime_error("fi_getname failed for rail " + std::to_string(rail_id));
         }
+        ep_name_len = name_len;
+
+        NIXL_INFO << "Rail " << rail_id << " endpoint address: device=" << device_name
+                  << " provider=" << provider_name << " addr_format=" << info->addr_format
+                  << " src_addrlen=" << info->src_addrlen << " fi_getname_len=" << ep_name_len
+                  << " capacity=" << sizeof(ep_name) << " bytes=["
+                  << LibfabricUtils::hexdump(ep_name, ep_name_len) << "]";
 
         // Initialize control request pool with buffers
         nixl_status_t status = control_request_pool_.initialize(domain);
@@ -1231,7 +1245,15 @@ nixlLibfabricRail::processRemoteWriteCompletion(struct fi_cq_data_entry *comp,
     // For remote write completions, we don't need to post a new receive
     // The write operation doesn't consume a receive buffer
     if (msg_type == NIXL_LIBFABRIC_MSG_TRANSFER) {
-        const uint32_t agent_idx = resolveSourceAddress(src_addr);
+        uint32_t agent_idx = resolveSourceAddress(src_addr);
+        if (agent_idx == kUnknownAgentIdx && stampsSenderIndex()) {
+            // The provider reports no source address for a remote write.
+            // The sender put its index in the immediate data instead.
+            const uint8_t stamped = static_cast<uint8_t>(NIXL_GET_IMM_RESERVED(comp->data));
+            if (stamped != NIXL_IMM_PEER_IDX_UNKNOWN) {
+                agent_idx = stamped;
+            }
+        }
         if (agent_idx == kUnknownAgentIdx) {
             NIXL_ERROR << "Remote write completion on rail " << rail_id
                        << " from unknown src_addr=" << src_addr << " XFER_ID=" << xfer_id
@@ -2066,7 +2088,10 @@ nixlLibfabricRail::insertAddress(const void *addr,
         ret = fi_av_insert(av, addr, 1, fi_addr_out, 0, NULL);
     }
     if (ret != 1) {
-        NIXL_ERROR << "fi_av_insert failed on rail " << rail_id << ": " << fi_strerror(-ret);
+        NIXL_ERROR << "fi_av_insert failed on rail " << rail_id << ": " << fi_strerror(-ret)
+                   << " provider=" << provider_name << " addr_format=" << info->addr_format
+                   << " local_ep_name_len=" << ep_name_len << " rejected_bytes=["
+                   << LibfabricUtils::hexdump(addr, LF_EP_NAME_MAX_LEN) << "]";
         return NIXL_ERR_BACKEND;
     }
 
