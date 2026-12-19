@@ -413,11 +413,16 @@ public:
     char ep_name[LF_EP_NAME_MAX_LEN]; ///< Endpoint name for connection setup
     struct fid_ep *endpoint; ///< Libfabric endpoint handle
 
+    /** Returns the EQ to bind this rail's endpoint to, or nullptr for none. The EQ is owned by
+     *  the caller and must outlive the rail. */
+    using GetEqFn = std::function<struct fid_eq *(const struct fi_info &)>;
+
     /** Initialize libfabric rail with all resources */
     nixlLibfabricRail(const std::string &device,
                       const std::string &provider,
                       uint16_t id,
-                      enum fi_hmem_iface runtime);
+                      enum fi_hmem_iface runtime,
+                      const GetEqFn &get_eq = {});
 
     /** Destroy rail and cleanup all libfabric resources */
     ~nixlLibfabricRail();

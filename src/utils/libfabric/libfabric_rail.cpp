@@ -408,7 +408,8 @@ DataRequestPool::allocate(nixlLibfabricReq::OpType op_type, uint32_t req_id) {
 nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
                                      const std::string &provider,
                                      uint16_t id,
-                                     enum fi_hmem_iface runtime)
+                                     enum fi_hmem_iface runtime,
+                                     const GetEqFn &get_eq)
     : rail_id(id),
       device_name(device),
       provider_name(provider),
@@ -581,6 +582,15 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
             throw std::runtime_error("fi_ep_bind av failed for rail " + std::to_string(rail_id));
         }
 
+        // The EQ is owned by the rail manager and shared by every rail on this fabric
+        if (fid_eq *eq = get_eq ? get_eq(*info) : nullptr) {
+            ret = fi_ep_bind(endpoint, &eq->fid, 0);
+            if (ret) {
+                NIXL_WARN << "fi_ep_bind eq failed for rail " << rail_id << ": "
+                          << fi_strerror(-ret) << "; running without an EQ";
+            }
+        }
+
         // On runtimes the shm provider cannot serve, disable it so that intra-node
         // transfers stay on the EFA path.
         if (!shmProviderSupportsRuntime(runtime_)) {
@@ -707,6 +717,8 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
         NIXL_TRACE << "Successfully initialized rail " << rail_id;
     }
     catch (...) {
+        // Close what was opened: a leaked endpoint would keep the manager's shared EQ busy
+        cleanup();
         fi_freeinfo(hints);
         throw;
     }
