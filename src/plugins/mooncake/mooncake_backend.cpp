@@ -19,18 +19,16 @@
 #include "common/backend.h"
 #include "common/configuration.h"
 #include "common/nixl_log.h"
+#include "common/thread_pool.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
 #include <bits/stdint-uintn.h>
-#include <condition_variable>
-#include <functional>
-#include <future>
 #include <ifaddrs.h>
+#include <latch>
 #include <net/if.h>
 #include <netdb.h>
 #include <optional>
-#include <queue>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <utility>
@@ -161,86 +159,6 @@ getSizeParam(const nixl_b_params_t *params,
 
 } // namespace
 
-// Runs the submits of a split postXfer in parallel, and frees finished batches
-// in the background. Tasks queued before destruction still run.
-class nixlMooncakeThreadPool {
-public:
-    explicit nixlMooncakeThreadPool(size_t num_threads) {
-        threads_.reserve(num_threads);
-        try {
-            for (size_t i = 0; i < num_threads; ++i) {
-                threads_.emplace_back([this] { worker(); });
-            }
-        }
-        catch (...) {
-            // The destructor doesn't run, so join the threads that did start.
-            stop();
-            throw;
-        }
-    }
-
-    nixlMooncakeThreadPool(const nixlMooncakeThreadPool &) = delete;
-    nixlMooncakeThreadPool &
-    operator=(const nixlMooncakeThreadPool &) = delete;
-
-    ~nixlMooncakeThreadPool() {
-        stop();
-    }
-
-    [[nodiscard]] size_t
-    size() const {
-        return threads_.size();
-    }
-
-    [[nodiscard]] std::future<int>
-    submit(std::function<int()> fn) {
-        std::packaged_task<int()> task(std::move(fn));
-        std::future<int> result = task.get_future();
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            tasks_.push(std::move(task));
-        }
-        cv_.notify_one();
-        return result;
-    }
-
-private:
-    void
-    stop() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stop_ = true;
-        }
-        cv_.notify_all();
-        for (auto &thread : threads_) {
-            thread.join();
-        }
-    }
-
-    void
-    worker() {
-        for (;;) {
-            std::packaged_task<int()> task;
-            {
-                std::unique_lock<std::mutex> lock(mutex_);
-                cv_.wait(lock, [this] { return stop_ || !tasks_.empty(); });
-                if (stop_ && tasks_.empty()) {
-                    return;
-                }
-                task = std::move(tasks_.front());
-                tasks_.pop();
-            }
-            task();
-        }
-    }
-
-    std::mutex mutex_;
-    std::condition_variable cv_;
-    std::queue<std::packaged_task<int()>> tasks_;
-    std::vector<std::thread> threads_;
-    bool stop_ = false;
-};
-
 nixlMooncakeEngine::nixlMooncakeEngine(const nixlBackendInitParams *init_params)
     : nixlBackendEngine(init_params,
                         nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::LOCAL |
@@ -257,7 +175,7 @@ nixlMooncakeEngine::nixlMooncakeEngine(const nixlBackendInitParams *init_params)
     }
     if (num_threads > 1) {
 #ifdef HAVE_MOONCAKE_BATCH_STATUS
-        submit_pool_ = std::make_unique<nixlMooncakeThreadPool>(num_threads);
+        submit_pool_ = std::make_unique<nixl::threadPool>("Mooncake submit", num_threads);
 #else
         // Released engines without it don't get the speedup and lack
         // kvcache-ai/Mooncake#3198, so a failed submit may never finish. Before
@@ -267,7 +185,7 @@ nixlMooncakeEngine::nixlMooncakeEngine(const nixlBackendInitParams *init_params)
                   << "num_threads=" << num_threads;
 #endif
     }
-    free_pool_ = std::make_unique<nixlMooncakeThreadPool>(1);
+    free_pool_ = std::make_unique<nixl::threadPool>("Mooncake free", 1);
     NIXL_INFO << "Mooncake submit threads=" << num_threads
               << " split_batch_size=" << split_batch_size_;
     const std::string segment_name = chooseIpAddress();
@@ -437,9 +355,7 @@ namespace {
 // batch of 200,000 requests takes tens of milliseconds, and callers such as
 // vLLM poll and release on the thread that runs their model step.
 void
-freeBatches(nixlMooncakeThreadPool &free_pool,
-            transfer_engine_t engine,
-            nixlMooncakeBackendReqH *priv) {
+freeBatches(nixl::threadPool &free_pool, transfer_engine_t engine, nixlMooncakeBackendReqH *priv) {
     if (priv->batches.empty()) {
         return;
     }
@@ -459,7 +375,7 @@ freeBatches(nixlMooncakeThreadPool &free_pool,
 }
 
 void
-releaseBatches(nixlMooncakeThreadPool &free_pool,
+releaseBatches(nixl::threadPool &free_pool,
                transfer_engine_t engine,
                nixlMooncakeBackendReqH *priv) {
     freeBatches(free_pool, engine, priv);
@@ -470,7 +386,7 @@ releaseBatches(nixlMooncakeThreadPool &free_pool,
 // checkXfer frees the batches once it sees the transfer finish. A transfer it
 // has not seen finish still owns them, so a repost waits for its requests.
 nixl_status_t
-recycleBatches(nixlMooncakeThreadPool &free_pool,
+recycleBatches(nixl::threadPool &free_pool,
                transfer_engine_t engine,
                nixlMooncakeBackendReqH *priv) {
     for (const auto &batch : priv->batches) {
@@ -555,27 +471,26 @@ nixlMooncakeEngine::postXfer(const nixl_xfer_op_t &operation,
         // Each chunk is an independent batch submitted by a pool thread. Wait
         // for all of them: they read from the request array.
         priv->batches.resize(num_chunks);
-        std::vector<std::future<int>> results;
-        results.reserve(num_chunks);
+        std::vector<int> rcs(num_chunks, -1);
+        std::latch submitted(static_cast<std::ptrdiff_t>(num_chunks));
         for (size_t chunk = 0; chunk < num_chunks; ++chunk) {
             const size_t begin = chunk * chunk_size;
             const size_t count = std::min(chunk_size, request_count - begin);
             auto *batch = &priv->batches[chunk];
             auto *entries = request.data() + begin;
-            results.push_back(submit_pool_->submit([engine = engine_, batch, entries, count] {
-                batch->id = allocateBatchID(engine, count);
-                if (batch->id == INVALID_BATCH) {
-                    return -1;
-                }
-                batch->request_count = count;
-                return submitTransfer(engine, batch->id, entries, count);
-            }));
+            auto *rc = &rcs[chunk];
+            if (!submit_pool_->submit([engine = engine_, batch, entries, count, rc, &submitted] {
+                    batch->id = allocateBatchID(engine, count);
+                    if (batch->id != INVALID_BATCH) {
+                        batch->request_count = count;
+                        *rc = submitTransfer(engine, batch->id, entries, count);
+                    }
+                    submitted.count_down();
+                })) {
+                submitted.count_down();
+            }
         }
-        std::vector<int> rcs;
-        rcs.reserve(num_chunks);
-        for (auto &result : results) {
-            rcs.push_back(result.get());
-        }
+        submitted.wait();
         bool failed = false;
         for (size_t chunk = 0; chunk < num_chunks; ++chunk) {
             auto &batch = priv->batches[chunk];
