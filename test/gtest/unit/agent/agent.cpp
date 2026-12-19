@@ -1860,6 +1860,16 @@ namespace agent {
                       nixl_backend_capability_t::NOTIF | nixl_backend_capability_t::TRACE_CONTEXT);
     }
 
+    TEST_F(singleAgentSessionFixture, PrepareShutdownPrecedesMemoryCleanup) {
+        auto &engine = agent_helper_->getGMockEngine();
+        selfXferSetup setup;
+        agent_helper_->setupSelfXfer(setup);
+        testing::InSequence order;
+        EXPECT_CALL(engine, prepareShutdown()).Times(1);
+        EXPECT_CALL(engine, deregisterMem(testing::_)).Times(1);
+        agent_helper_.reset();
+    }
+
     TEST_F(singleAgentSessionFixture, BackendCapabilitiesFollowSupportOverrides) {
         auto &engine = agent_helper_->getGMockEngine();
         // The overrides win over flags passed to the base engine: REMOTE is dropped, and

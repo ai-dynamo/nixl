@@ -74,6 +74,11 @@ public:
       gmock_backend_engine->cancelXfer(handle);
   }
 
+  void
+  prepareShutdown() noexcept override {
+      gmock_backend_engine->prepareShutdown();
+  }
+
   nixl_status_t
   prepMemView(const nixl_remote_meta_dlist_t &dlist,
               nixlMemViewH &mvh,

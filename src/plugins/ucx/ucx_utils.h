@@ -18,8 +18,11 @@
 #define NIXL_SRC_UTILS_UCX_UCX_UTILS_H
 
 #include <atomic>
+#include <functional>
+#include <list>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <type_traits>
 
@@ -68,7 +71,6 @@ using amSendStatus = std::atomic<nixl_status_t>;
 } // namespace nixl::ucx
 
 class nixlBackendReqCallback;
-class nixlUcxMem;
 
 class nixlUcxEp {
 private:
@@ -128,12 +130,12 @@ public:
     read(uint64_t raddr,
          const nixl::ucx::rkey &rkey,
          void *laddr,
-         nixlUcxMem &mem,
+         ucp_mem_h memh,
          size_t size,
          nixlUcxReq &req);
     [[nodiscard]] nixl_status_t
     write(void *laddr,
-          const nixlUcxMem &mem,
+          ucp_mem_h memh,
           uint64_t raddr,
           const nixl::ucx::rkey &rkey,
           size_t size,
@@ -171,36 +173,35 @@ public:
 };
 
 class nixlUcxMem {
-private:
-    void *base = nullptr;
-    size_t size = 0;
-    ucp_mem_h memh = nullptr;
-
 public:
+    nixlUcxMem(ucp_context_h context,
+               const ucp_mem_map_params_t &params,
+               nixl_mem_t type,
+               std::optional<ucs_memory_type_t> required_device_type);
+
     [[nodiscard]] ucp_mem_h
     getMemh() const noexcept {
-        return memh;
+        return memh_.get();
     }
 
-    [[nodiscard]] void *
-    getBase() const noexcept {
-        return base;
+    [[nodiscard]] const std::string &
+    getPackedRkey() const noexcept {
+        return packedRkey_;
     }
 
-    [[nodiscard]] size_t
-    getSize() const noexcept {
-        return size;
-    }
+private:
+    using unmap_t = decltype(std::bind_front(&ucp_mem_unmap, ucp_context_h{}));
 
-    friend class nixlUcxWorker;
-    friend class nixlUcxContext;
-    friend class nixlUcxEp;
+    std::unique_ptr<ucp_mem, unmap_t> memh_;
+    std::string packedRkey_;
 };
 
 class nixlUcxContext {
 private:
     /* Local UCX stuff */
     std::unique_ptr<ucp_context, void (*)(ucp_context_h)> ctx{nullptr, &ucp_cleanup};
+    // Iterators stay valid until deregistration. Destroy all mappings before ucp_cleanup.
+    std::list<nixlUcxMem> registrations_;
     std::optional<ucs_memory_type_t> requiredDeviceMemoryType_;
     const nixl::ucx::mt_mode_t mtType_;
     const unsigned ucpVersion_;
@@ -242,12 +243,12 @@ public:
     }
 
     /* Memory management */
-    int
-    memReg(void *addr, size_t size, nixlUcxMem &mem, nixl_mem_t nixl_mem_type);
-    [[nodiscard]] std::string
-    packRkey(nixlUcxMem &mem);
+    using mem_handle_t = std::list<nixlUcxMem>::const_iterator;
+
+    [[nodiscard]] mem_handle_t
+    memReg(void *addr, size_t size, nixl_mem_t nixl_mem_type);
     void
-    memDereg(nixlUcxMem &mem);
+    memDereg(mem_handle_t mem);
 
     void
     warnAboutHardwareSupportMismatch() const;
