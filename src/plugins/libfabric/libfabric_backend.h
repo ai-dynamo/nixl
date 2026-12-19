@@ -195,6 +195,15 @@ private:
     // Progress thread delay in microseconds
     std::chrono::microseconds progress_thread_delay_;
 
+    // Progress thread on with pthrDelay > 0: it sleeps when idle (see progressThread())
+    bool progressThreadSleeps_;
+
+    // How long the progress thread keeps polling after its last work before it may sleep
+    std::chrono::microseconds progressThreadSpin_;
+
+    // Declared before rail_manager_, whose request pools count into it
+    nixlLibfabricProgressSignal progressSignal_;
+
     // Rail Manager - Stack allocated for better performance (mutable for const methods)
     mutable nixlLibfabricRailManager rail_manager_;
 
@@ -253,6 +262,7 @@ private:
         uint32_t total_message_length; // Total length of complete message (all fragments)
         uint16_t agent_name_length; // Length of agent_name in combined payload
         bool xfer_failed; // Initiator reported the transfer failed; stop waiting for its writes
+        bool awaited = false; // Counted in progressSignal_: message in, data not yet
 
         PendingNotification(uint16_t xfer_id)
             : notif_xfer_id(xfer_id),
@@ -336,6 +346,9 @@ private:
     // Progress thread for rail CQs
     nixl_status_t
     progressThread();
+    // One pass over the rails; true if it processed completions
+    bool
+    progressRails();
 
 
     // Engine message processing methods.
