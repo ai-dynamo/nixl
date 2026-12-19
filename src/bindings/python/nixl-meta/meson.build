@@ -15,15 +15,23 @@
 
 fs = import('fs')
 
-build_dir = meson.current_build_dir()
+packages = ['"nixl"']
+if get_option('build_nixl_ep_runtime')
+  packages += '"nixl.runtime"'
+endif
+if get_option('build_nixl_ep')
+  packages += '"nixl_ep"'
+endif
 
 pyproject_toml = configure_file(
   input: 'pyproject.toml.in',
   output: 'pyproject.toml',
   configuration: {
     'VERSION': meson.project_version(),
+    'PACKAGES': ', '.join(packages),
+    'CUTE_EXTRA': get_option('build_cute') ? 'cute = ["nvidia-cutlass-dsl[cu13]==4.5.1"]' : '',
     'WHEEL_DEPS': get_option('release_wheel') \
-      ? '"nixl-cu12==' + meson.project_version() + '", "nixl-cu13==' + meson.project_version() + '"' \
+      ? '"nixl-cu13==' + meson.project_version() + '"' \
       : '"' + cuda_wheel_dir.replace('_', '-') + '==' + meson.project_version() + '"',
   }
 )
@@ -36,7 +44,10 @@ root_license_path = join_paths(source_root, 'LICENSE')
 license_path = fs.copyfile(root_license_path)
 
 subdir('nixl')
-subdir('nixl_ep')
+nixl_ep_init_copy = []
+if get_option('build_nixl_ep')
+  subdir('nixl_ep')
+endif
 
 uv = find_program('uv', required: false)
 if uv.found()
@@ -55,10 +66,12 @@ if uv.found()
       nixl_init_copy,
       nixl_api_copy,
       nixl_logging_copy,
+      nixl_runtime_init_copy,
+      nixl_cute_copy,
       nixl_ep_init_copy,
     ],
     output: [wheel_name],
-    command: [uv, 'build', '--wheel', '--out-dir', build_dir, build_dir],
+    command: [py, files('build_wheel.py'), uv, '@OUTPUT@', '@INPUT@'],
     install: false,
     build_by_default: true
   )
