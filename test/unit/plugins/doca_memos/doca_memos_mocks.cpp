@@ -607,8 +607,15 @@ doca_pe_progress(struct doca_pe *pe) {
                 std::vector<uint8_t> value(task->buffer_size);
                 std::memcpy(value.data(), task->buffer, task->buffer_size);
                 mock.kv_store[task->key] = std::move(value);
-                mock.store_completion_cb(
-                    static_cast<doca_kv_io_task_store *>(task), task->user_data, ctx_user_data);
+                auto complete = [&] {
+                    mock.store_completion_cb(
+                        static_cast<doca_kv_io_task_store *>(task), task->user_data, ctx_user_data);
+                };
+                if (mock.store_completion_hook) {
+                    mock.store_completion_hook(complete);
+                } else {
+                    complete();
+                }
             }
             break;
         case doca_task::RETRIEVE:
