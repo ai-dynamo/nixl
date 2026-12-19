@@ -267,7 +267,12 @@ python3 -m venv venv
 source venv/bin/activate
 pip install uv
 uv sync --active
+export PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python
 ```
+
+The export matches the Docker image's configuration and allows the `etcd3`
+client used by `sequential-ct-perftest` to work with newer protobuf releases.
+Set it in the environment before launching the benchmark ranks.
 
 Run the Python examples from this directory in the activated environment.
 The `profile` command calls the native `nixlbench` executable, so install it
