@@ -36,6 +36,7 @@
 #include <type_traits>
 
 #include "common.h"
+#include "../allocation_counter.h"
 #include "nixl.h"
 #include "plugin_manager.h"
 #include "transfer_request.h"
@@ -1939,7 +1940,13 @@ namespace agent {
                 pthread_kill(waiter, SIGUSR1);
             }
         });
-        EXPECT_EQ(monitor_->waitAll(completions_, std::chrono::seconds(10)), NIXL_ERR_CANCELED);
+        // A failed wait must not allocate, since it could then throw instead of returning
+        completions_.reserve(2);
+        {
+            const gtest::AllocationCounter allocations;
+            EXPECT_EQ(monitor_->waitAll(completions_, std::chrono::seconds(10)), NIXL_ERR_CANCELED);
+            EXPECT_EQ(allocations.count(), 0u);
+        }
         sender.request_stop();
         sender.join();
         ASSERT_EQ(sigaction(SIGUSR1, &previous, nullptr), 0);
