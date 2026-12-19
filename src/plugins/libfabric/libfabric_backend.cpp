@@ -400,6 +400,7 @@ nixlLibfabricBackendH::nixlLibfabricBackendH(nixl_xfer_op_t op, const std::strin
       xfer_error_sent_(false),
       operation_(op),
       remote_agent_(remote_agent),
+      has_notif(false),
       total_notif_msg_len(0) {
     // Initialize BinaryNotification vector
     binary_notifs.clear();
@@ -1448,6 +1449,7 @@ nixlLibfabricEngine::postXferDescriptors(nixlLibfabricReq::OpType op_type,
             remote_md->remote_selected_endpoints_,
             conn->rail_remote_addr_list_,
             backend_handle->post_xfer_id,
+            /*remote_cq_data=*/backend_handle->has_notif,
             [backend_handle](nixl_status_t status) {
                 backend_handle->complete_request(status);
             }, // Completion callback
