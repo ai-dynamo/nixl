@@ -111,6 +111,14 @@ public:
                  nixlBackendReqH *&req,
                  const nixl_opt_b_args_t *extra_args),
                 (const, override));
+    MOCK_METHOD(nixlXferPrepResult,
+                prepRawXfer,
+                (nixl_xfer_op_t op,
+                 const nixlXferDescs &descs,
+                 const std::string &remote_agent,
+                 nixlBackendReqH *&req,
+                 const nixl_opt_b_args_t *extra_args),
+                (const));
     MOCK_METHOD(nixl_status_t,
                 postXfer,
                 (const nixl_xfer_op_t &op,

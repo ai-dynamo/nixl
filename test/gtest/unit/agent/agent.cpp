@@ -30,6 +30,7 @@
 #include <sstream>
 #include <type_traits>
 
+#include "backend/backend_xfer_descs.h"
 #include "common.h"
 #include "nixl.h"
 #include "plugin_manager.h"
@@ -2573,6 +2574,120 @@ namespace agent {
         EXPECT_NE(mvh, nullptr);
 
         local_agent_->releaseMemView(mvh);
+    }
+
+    TEST_F(dualAgentBridgeFixture, CreateAndMakeUseRawDescriptors) {
+        using testing::_;
+        constexpr size_t block = 64;
+        DualAgentSetup s(DRAM_SEG);
+        auto &engine = local_agent_helper_->getGMockEngine();
+        nixlBackendMD local_md(true), remote_md(false);
+        ON_CALL(engine, capabilities())
+            .WillByDefault(testing::Return(nixl_backend_capability_t::NOTIF |
+                                           nixl_backend_capability_t::PREP_RAW_DESCS));
+        EXPECT_CALL(engine, registerMem)
+            .WillOnce(testing::DoAll(testing::SetArgReferee<2>(&local_md),
+                                     testing::Return(NIXL_SUCCESS)));
+        EXPECT_CALL(engine, loadRemoteMD)
+            .WillOnce(testing::DoAll(testing::SetArgReferee<3>(&remote_md),
+                                     testing::Return(NIXL_SUCCESS)));
+        setupDualAgent(s);
+
+        const std::vector<int> local_indices{0, 1, 3}, remote_indices{1, 2, 0};
+        const auto local_base = s.local_blob.getDesc().addr;
+        const auto remote_base = s.remote_blob.getDesc().addr;
+        nixl_xfer_dlist_t local(DRAM_SEG), remote(DRAM_SEG);
+        for (size_t i = 0; i < local_indices.size(); ++i) {
+            local.emplace(local_base + local_indices[i] * block, block, 0);
+            remote.emplace(remote_base + remote_indices[i] * block, block, 0);
+        }
+
+        nixl_stride_dlist_t src(DRAM_SEG), dst(DRAM_SEG);
+        src.emplace(local_base, block, 0, block, 4);
+        dst.emplace(remote_base, block, 0, block, 4);
+        nixlDlistH *local_side = nullptr, *remote_side = nullptr;
+        ASSERT_EQ(local_agent_->prepXferDlist(src, local_side), NIXL_SUCCESS);
+        ASSERT_EQ(local_agent_->prepXferDlist(s.remote_agent_name, dst, remote_side), NIXL_SUCCESS);
+
+        nixlBackendReqH backend_req;
+        EXPECT_CALL(engine, prepXfer).Times(0);
+        const auto empty = testing::Property(&nixl_meta_dlist_t::isEmpty, true);
+        EXPECT_CALL(engine, postXfer(NIXL_WRITE, empty, empty, _, testing::Eq(&backend_req), _))
+            .Times(2);
+        EXPECT_CALL(engine, releaseReqH(&backend_req)).Times(2);
+        for (bool prepared : {false, true}) {
+            SCOPED_TRACE(prepared ? "makeXferReq" : "createXferReq");
+            size_t offset = 0;
+            auto check_pair = [&](size_t i,
+                                  const auto &src,
+                                  size_t src_idx,
+                                  const auto &dst,
+                                  size_t dst_idx,
+                                  size_t count) {
+                ASSERT_LT(offset, local_indices.size());
+                EXPECT_EQ(src.addrAt(src_idx), local[offset].addr);
+                EXPECT_EQ(dst.addrAt(dst_idx), remote[offset].addr);
+                EXPECT_EQ(src.metadataP, &local_md);
+                EXPECT_EQ(dst.metadataP, &remote_md);
+                EXPECT_EQ(src.len, block);
+                EXPECT_EQ(dst.len, block);
+                EXPECT_EQ(count, prepared && i == 0 ? 2u : 1u);
+                offset += count;
+            };
+            EXPECT_CALL(engine, prepRawXfer)
+                .WillOnce([&](auto, const auto &descs, const auto &, auto &handle, const auto *) {
+                    handle = &backend_req;
+                    const auto result = descs.forEach(check_pair);
+                    EXPECT_EQ(offset, local_indices.size());
+                    EXPECT_EQ(result.descCount, prepared ? 2u : 3u);
+                    EXPECT_EQ(result.totalBytes, 3 * block);
+                    return result;
+                });
+            nixlXferReqH *req = nullptr;
+            if (prepared) {
+                ASSERT_EQ(
+                    local_agent_->makeXferReq(
+                        NIXL_WRITE, *local_side, local_indices, *remote_side, remote_indices, req),
+                    NIXL_SUCCESS);
+            } else {
+                ASSERT_EQ(local_agent_->createXferReq(
+                              NIXL_WRITE, local, remote, s.remote_agent_name, req),
+                          NIXL_SUCCESS);
+            }
+            ASSERT_NE(req, nullptr);
+            EXPECT_EQ(local_agent_->postXferReq(req), NIXL_SUCCESS);
+            EXPECT_EQ(local_agent_->releaseXferReq(req), NIXL_SUCCESS);
+        }
+        EXPECT_EQ(local_agent_->releasedDlistH(local_side), NIXL_SUCCESS);
+        EXPECT_EQ(local_agent_->releasedDlistH(remote_side), NIXL_SUCCESS);
+    }
+
+    TEST_F(singleAgentSessionFixture, MissingRemoteRegistrationReleasesPartialRawRequest) {
+        auto &engine = agent_helper_->getGMockEngine();
+        ON_CALL(engine, capabilities())
+            .WillByDefault(testing::Return(nixl_backend_capability_t::NOTIF |
+                                           nixl_backend_capability_t::PREP_RAW_DESCS));
+        selfXferSetup setup;
+        agent_helper_->setupSelfXfer(setup);
+        const auto mem = setup.localBlob.getDesc();
+        nixl_xfer_dlist_t remote = setup.xferDlist;
+        setup.xferDlist.emplace(mem.addr, mem.len, mem.devId);
+        remote.emplace(mem.addr + 1, mem.len, mem.devId);
+
+        nixlBackendReqH partial;
+        EXPECT_CALL(engine, prepXfer).Times(0);
+        EXPECT_CALL(engine, prepRawXfer)
+            .WillOnce([&](auto, const auto &descs, const auto &, auto &handle, const auto *) {
+                return descs.forEach([&](size_t i, const auto &...) {
+                    EXPECT_EQ(i, 0u);
+                    handle = &partial;
+                });
+            });
+        EXPECT_CALL(engine, releaseReqH(&partial)).Times(1);
+        nixlXferReqH *req = nullptr;
+        EXPECT_EQ(agent_->createXferReq(NIXL_WRITE, setup.xferDlist, remote, local_agent_name, req),
+                  NIXL_ERR_NOT_FOUND);
+        EXPECT_EQ(req, nullptr);
     }
 
     TEST_F(dualAgentBridgeFixture, PreparedTransfersPreserveBinaryBackendParameters) {

@@ -24,6 +24,7 @@
 #include <string>
 #include <set>
 #include <cassert>
+#include <cstdint>
 
 #include "absl/container/inlined_vector.h"
 #include "nixl_descriptors.h"
@@ -217,6 +218,50 @@ class nixlMemSection {
         addElement(const nixlRemoteDesc &query,
                    nixlBackendEngine *backend,
                    nixl_remote_meta_dlist_t &resp) const;
+
+        [[nodiscard]] const nixlSecDescList *
+        queryDescList(nixl_mem_t mem, nixlBackendEngine *backend) const;
+};
+
+// Finds the registration that covers a descriptor. The registration found last is tried
+// first, then the one after it, then a logN search.
+class nixlSecLookup {
+public:
+    explicit nixlSecLookup(const nixlSecDescList &base) noexcept : base_(base) {}
+
+    // Returns nullptr when no registration covers the descriptor
+    [[nodiscard]] const nixlSectionDesc *
+    find(const nixlBasicDesc &desc) {
+        if (covering_ != nullptr && coversWithEnd(desc)) [[likely]] {
+            return covering_;
+        }
+
+        const int next = index_ + 1;
+        if (covering_ != nullptr && next < base_.descCount() && base_[next].covers(desc)) {
+            index_ = next;
+        } else {
+            index_ = base_.getCoveringIndex(desc);
+        }
+        if (index_ < 0) [[unlikely]] {
+            return nullptr;
+        }
+        covering_ = &base_[index_];
+        coveringEnd_ = covering_->rangeEnd();
+        return covering_;
+    }
+
+private:
+    [[nodiscard]] bool
+    coversWithEnd(const nixlBasicDesc &query) const noexcept {
+        const uintptr_t query_end = query.addr + query.len;
+        return covering_->devId == query.devId && covering_->addr <= query.addr &&
+            query_end >= query.addr && query_end <= coveringEnd_;
+    }
+
+    const nixlSecDescList &base_;
+    const nixlSectionDesc *covering_ = nullptr;
+    uintptr_t coveringEnd_ = 0;
+    int index_ = -1;
 };
 
 
