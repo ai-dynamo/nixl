@@ -619,13 +619,15 @@ def test_prep_mem_view(backend_name, capfd):
 def test_tensor_descriptors(one_empty_agent, shape, as_list, method):
     """Single tensors and tensor lists describe their entire contiguous buffer."""
     tensor = torch.ones(shape, dtype=torch.float32)
-    tensor_input = [tensor] if as_list else tensor
-    expected = (tensor.data_ptr(), tensor.numel() * tensor.element_size(), 0)
+    tensors = [tensor]
+    if as_list:
+        tensors.append(torch.arange(7, dtype=torch.uint8)[2:])
+    expected = [(t.data_ptr(), t.numel() * t.element_size(), 0) for t in tensors]
 
-    descs = getattr(one_empty_agent, method)(tensor_input)
+    descs = getattr(one_empty_agent, method)(tensors if as_list else tensor)
     assert descs.getType() == bindings.DRAM_SEG
-    assert descs.descCount() == 1
-    assert descs[0][:3] == expected
+    assert descs.descCount() == len(tensors)
+    assert [descs[i][:3] for i in range(len(tensors))] == expected
 
 
 @pytest.mark.timeout(10)
