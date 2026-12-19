@@ -45,7 +45,7 @@ WHL_BASE=manylinux_2_39
 WHL_PLATFORM=${WHL_BASE}_${ARCH}
 WHL_PYTHON_VERSIONS="3.12"
 NPROC=${NPROC:-$(nproc)}
-APT_MIRROR=""
+APT_MIRROR="${APT_MIRROR:-}"
 
 get_options() {
     while :; do
@@ -217,6 +217,7 @@ show_help() {
     echo "  [--tag tag for image]"
     echo "  [--arch [x86_64|aarch64] to select target architecture]"
     echo "  [--apt-mirror base URL of an apt mirror to use instead of the public Ubuntu archive]"
+    echo '    Defaults to the APT_MIRROR environment variable if set.'
     echo "  [DOCKER_BUILD_EXTRA_ARGS env var: extra arguments passed through to docker build, e.g. --secret id=ghconfig,src=<file>; word-split, so paths with spaces are not supported]"
     exit 0
 }
@@ -242,8 +243,11 @@ BUILD_ARGS+=" --build-arg NPROC=$NPROC"
 if [ -n "$EFA_VERSION" ]; then
     BUILD_ARGS+=" --build-arg EFA_VERSION=$EFA_VERSION"
 fi
-BUILD_ARGS+="${APT_MIRROR:+ --build-arg APT_MIRROR=$APT_MIRROR}"
+APT_MIRROR_ARGS=()
+if [ -n "$APT_MIRROR" ]; then
+    APT_MIRROR_ARGS=(--build-arg "APT_MIRROR=$APT_MIRROR")
+fi
 
 show_build_options
 
-docker build --platform linux/$ARCH -f $DOCKER_FILE $BUILD_ARGS ${DOCKER_BUILD_EXTRA_ARGS:-} $TAG $NO_CACHE $BUILD_CONTEXT_ARGS $BUILD_CONTEXT --progress plain
+docker build --platform linux/$ARCH -f $DOCKER_FILE $BUILD_ARGS "${APT_MIRROR_ARGS[@]}" ${DOCKER_BUILD_EXTRA_ARGS:-} $TAG $NO_CACHE $BUILD_CONTEXT_ARGS $BUILD_CONTEXT --progress plain
