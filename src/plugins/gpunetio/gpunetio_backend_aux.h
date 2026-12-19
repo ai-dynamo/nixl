@@ -590,21 +590,24 @@ doca_kernel_write(cudaStream_t stream,
                   struct docaSlotDesc *xferReqRing,
                   struct docaGpuState *gpu_state,
                   docaHostState *host_state,
-                  uint32_t pos);
+                  uint32_t pos,
+                  uint32_t progress_owners);
 doca_error_t
 doca_kernel_write_striped(cudaStream_t stream,
                           struct docaSlotDesc *xferReqRing,
                           struct docaGpuState *gpu_state,
                           docaHostState *host_state,
                           docaStripedWriteLaunch launch,
-                          uint32_t qp_count);
+                          uint32_t qp_count,
+                          uint32_t progress_owners);
 doca_error_t
 doca_kernel_write_strided(cudaStream_t stream,
                           struct docaSlotDesc *requests,
                           struct docaGpuState *gpu_state,
                           struct docaHostState *host_state,
                           uint32_t pos,
-                          docaStridedWriteLaunch launch);
+                          docaStridedWriteLaunch launch,
+                          uint32_t progress_owners);
 doca_error_t
 doca_kernel_read(cudaStream_t stream,
                  doca_gpu_dev_verbs_qp *qp_gpu,
@@ -612,7 +615,8 @@ doca_kernel_read(cudaStream_t stream,
                  struct docaGpuState *gpu_state,
                  docaHostState *host_state,
                  uint32_t pos,
-                 bool wait_for_completion);
+                 bool wait_for_completion,
+                 uint32_t progress_owners);
 doca_error_t
 doca_kernel_progress(cudaStream_t stream,
                      struct docaSlotDesc *xfer_req_ring,

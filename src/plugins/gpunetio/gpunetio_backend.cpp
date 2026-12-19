@@ -709,12 +709,13 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
     memset(notif_send_cpu, 0, sizeof(struct docaNotif));
 
     // We may need a GPU warmup with relevant DOCA engine kernels
-    doca_kernel_write(0, nullptr, nullptr, nullptr, nullptr, 0);
+    doca_kernel_write(0, nullptr, nullptr, nullptr, nullptr, 0, progressOwnerCount_);
     if (dataQpCount_ > 1) {
-        doca_kernel_write_striped(0, nullptr, nullptr, nullptr, {}, dataQpCount_);
+        doca_kernel_write_striped(
+            0, nullptr, nullptr, nullptr, {}, dataQpCount_, progressOwnerCount_);
     }
-    doca_kernel_read(0, nullptr, nullptr, nullptr, nullptr, 0, false);
-    doca_kernel_write_strided(0, nullptr, nullptr, nullptr, 0, {});
+    doca_kernel_read(0, nullptr, nullptr, nullptr, nullptr, 0, false, progressOwnerCount_);
+    doca_kernel_write_strided(0, nullptr, nullptr, nullptr, 0, {}, progressOwnerCount_);
     nixlDocaEngineCheckCudaError(cudaStreamSynchronize(0), "stream synchronize");
 
     // Warmup
@@ -2643,17 +2644,23 @@ nixlDocaEngine::postXfer(const nixl_xfer_op_t &operation,
                                       gpu_state_gpu,
                                       host_state_gpu_,
                                       idx,
-                                      treq->stridedLaunches[ordinal]) :
-            operation == NIXL_READ ?
-            doca_kernel_read(treq->stream,
-                             treq->qpData,
-                             xferReqRingGpu,
-                             gpu_state_gpu,
-                             host_state_gpu_,
-                             idx,
-                             treq->attachedStream) :
-            doca_kernel_write(
-                treq->stream, treq->qpData, xferReqRingGpu, gpu_state_gpu, host_state_gpu_, idx);
+                                      treq->stridedLaunches[ordinal],
+                                      progressOwnerCount_) :
+            operation == NIXL_READ ? doca_kernel_read(treq->stream,
+                                                      treq->qpData,
+                                                      xferReqRingGpu,
+                                                      gpu_state_gpu,
+                                                      host_state_gpu_,
+                                                      idx,
+                                                      treq->attachedStream,
+                                                      progressOwnerCount_) :
+                                     doca_kernel_write(treq->stream,
+                                                       treq->qpData,
+                                                       xferReqRingGpu,
+                                                       gpu_state_gpu,
+                                                       host_state_gpu_,
+                                                       idx,
+                                                       progressOwnerCount_);
         if (result != DOCA_SUCCESS) {
             treq->postStatus = NIXL_ERR_BACKEND;
             break;
@@ -2714,8 +2721,13 @@ nixlDocaEngine::postStripedWrite(nixlDocaBckndReq *request, const std::string &r
     last.wait_completion_mask = wait_completion_mask;
     std::atomic_thread_fence(std::memory_order_release);
 
-    const auto result = doca_kernel_write_striped(
-        post_stream[0], xferReqRingGpu, gpu_state_gpu, host_state_gpu_, launch, dataQpCount_);
+    const auto result = doca_kernel_write_striped(post_stream[0],
+                                                  xferReqRingGpu,
+                                                  gpu_state_gpu,
+                                                  host_state_gpu_,
+                                                  launch,
+                                                  dataQpCount_,
+                                                  progressOwnerCount_);
     if (result != DOCA_SUCCESS) {
         request->postStatus = NIXL_ERR_BACKEND;
         markFailed();
