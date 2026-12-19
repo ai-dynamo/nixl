@@ -68,6 +68,7 @@ init_jit()
 from ._C import topk_idx_t as topk_idx_t  # noqa: E402,F401
 
 # Import APIs after initialization
+from .buffers.elastic import AFDRole as AFDRole  # noqa: E402,F401
 from .buffers.elastic import ElasticBuffer as ElasticBuffer  # noqa: E402,F401
 from .buffers.elastic import EPHandle as EPHandle  # noqa: E402,F401
 
@@ -76,6 +77,7 @@ from .utils.event import EventHandle as EventHandle  # noqa: E402,F401
 from .utils.event import EventOverlap as EventOverlap  # noqa: E402,F401
 
 __all__ = [
+    "AFDRole",
     "ElasticBuffer",
     "EPHandle",
     "EventHandle",

@@ -1,0 +1,332 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Hybrid AFD compact BF16 smoke on two or three NVLink domains.
+
+On one node per domain, with four visible GPUs on each node, run:
+    torchrun --nnodes=DOMAINS --nproc-per-node=4 --node-rank=NODE_RANK \
+        --master-addr=HOST --master-port=8361 tests/elastic/test_afd_hybrid.py
+"""
+
+import os
+
+import torch
+import torch.distributed as dist
+from test_afd_fp8 import HIDDEN as PACKED_HIDDEN
+from test_afd_fp8 import packed_inputs
+
+from nixl.runtime import ep  # type: ignore[attr-defined]
+
+HIDDEN = 7168
+TOPK = 3
+EXPERTS_PER_FFN = 4
+BUCKET = 8
+
+
+def source_inputs(source, targets, cpu_sync, device):
+    count = min(2 + source, BUCKET) if cpu_sync or source == 0 else 0
+    channels = torch.arange(HIDDEN, dtype=torch.int32, device=device) % 4
+    rows = torch.arange(count, dtype=torch.int32, device=device)
+    x = (1 + 8 * source + rows[:, None] + channels).bfloat16()
+    first, second = (index * EXPERTS_PER_FFN for index in targets)
+    ids = torch.stack(
+        (first + rows % 2, second + (rows + 1) % 2, first + rows % 2 + 2), dim=1
+    )
+    return x, ids.to(ep.topk_idx_t)
+
+
+def worker_targets(source, ffn, width):
+    local = [i for i, worker in enumerate(ffn) if worker // width == source // width]
+    remote = [i for i, worker in enumerate(ffn) if worker // width != source // width]
+    if not remote:
+        return local[0], local[-1]
+    if local:
+        return local[source % len(local)], remote[source % len(remote)]
+    # If two remote domains own experts, each token reaches both domains.
+    first_domain = ffn[remote[0]] // width
+    first = [i for i in remote if ffn[i] // width == first_domain]
+    second = [i for i in remote if ffn[i] // width != first_domain]
+    if second:
+        return first[source % len(first)], second[source % len(second)]
+    return remote[source % len(remote)], remote[(source + 1) % len(remote)]
+
+
+def check_exchange(buf, rank, attention, ffn, width, cpu_sync, device):
+    inputs = [
+        source_inputs(i, worker_targets(source, ffn, width), cpu_sync, device)
+        for i, source in enumerate(attention)
+    ]
+    alignment = 4 if cpu_sync else 1
+    if rank in attention:
+        x, routes = inputs[attention.index(rank)]
+        handle, event = buf.dispatch_send(
+            x,
+            routes,
+            expert_alignment=alignment,
+            async_with_compute_stream=not cpu_sync,
+        )
+        if not cpu_sync:
+            event.current_stream_wait()
+        torch.testing.assert_close(handle.topk_idx, routes)
+        actual, _, event = buf.combine_recv(
+            handle, async_with_compute_stream=not cpu_sync
+        )
+        if event.event is not None:
+            event.current_stream_wait()
+        # Each FFN rounds its subtotal before sending it back to Attention.
+        expected = torch.zeros_like(x, dtype=torch.float32)
+        for worker in sorted(set(worker_targets(rank, ffn, width))):
+            local = routes // EXPERTS_PER_FFN == worker
+            subtotal = x.float() * local.sum(dim=1, keepdim=True)
+            subtotal += routes.masked_fill(~local, 0).sum(dim=1, keepdim=True)
+            expected += subtotal.bfloat16()
+        expected = expected.bfloat16()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        return
+
+    expected_rows, expected_ids = [], []
+    for x, routes in inputs:
+        local = routes // EXPERTS_PER_FFN == ffn.index(rank)
+        keep = local.any(dim=1)
+        expected_rows.append(x[keep])
+        expected_ids.append((routes % EXPERTS_PER_FFN).masked_fill(~local, -1)[keep])
+    expected_x = torch.cat(expected_rows)
+    expected_idx = torch.cat(expected_ids)
+    count = len(expected_x)
+
+    stats = torch.zeros(EXPERTS_PER_FFN, dtype=torch.int32, device=device)
+    received, ids, weights, handle, event = buf.dispatch_recv(
+        with_weights=True,
+        do_cpu_sync=cpu_sync,
+        expert_alignment=alignment,
+        cumulative_local_expert_recv_stats=stats,
+        async_with_compute_stream=not cpu_sync,
+    )
+    if event.event is not None:
+        event.current_stream_wait()
+    if buf.deterministic:
+        sources = handle.recv_src_metadata[:count, 0]
+        assert torch.equal(sources, sources.sort().values)
+    assert handle._recv_count_is_exact == cpu_sync
+    assert received.shape == (count if cpu_sync else len(attention) * BUCKET, HIDDEN)
+    assert ids.shape == (len(received), TOPK)
+
+    torch.testing.assert_close(weights[:count], torch.ones_like(weights[:count]))
+
+    # Per-worker BF16 reduction, with a poisoned tail for the device-count path.
+    valid = ids[:count] >= 0
+    local_ids = ids[:count] + ffn.index(rank) * EXPERTS_PER_FFN
+    replies = torch.full_like(received, float("nan"))
+    replies[:count] = (
+        received[:count].float() * valid.sum(dim=1, keepdim=True)
+        + local_ids.masked_fill(~valid, 0).sum(dim=1, keepdim=True)
+    ).bfloat16()
+    event = buf.combine_send(replies, handle, async_with_compute_stream=not cpu_sync)
+    if not cpu_sync:
+        event.current_stream_wait()
+
+    # Arrival order may vary across sources and across the NVLink and RDMA paths.
+    order = received[:count, 0].argsort()
+    torch.testing.assert_close(received[:count][order], expected_x, rtol=0, atol=0)
+    torch.testing.assert_close(ids[:count][order], expected_idx, rtol=0, atol=0)
+    assert handle.num_recv_tokens_device.item() == count
+    assert torch.equal(stats, handle.num_unaligned_recv_tokens_per_expert)
+    if cpu_sync:
+        assert handle.num_recv_tokens_per_expert_list == [
+            ((expected_idx == i).sum().item() + alignment - 1) // alignment * alignment
+            for i in range(EXPERTS_PER_FFN)
+        ]
+    else:
+        assert not handle.num_recv_tokens_per_expert_list
+
+
+def check_packed_hybrid(rank, world, width, store, group, device, wire):
+    attention = tuple(range(0, world, width))
+    ffn = tuple(rank for rank in range(world) if rank not in attention)
+    # Send each Attention rank's rows over a rail to the next domain.
+    targets = {source: (source + width) % world + 1 for source in attention}
+    sources = {target: source for source, target in targets.items()}
+    buf = ep.ElasticBuffer(
+        world_rank=rank,
+        store=store,
+        max_num_scaleout_ranks=world // width,
+        max_num_scaleup_ranks=width,
+        role=ep.AFDRole.ATTENTION if rank in attention else ep.AFDRole.FFN,
+        use_fp8_dispatch=True,
+        afd_dispatch_format=wire,
+        hidden=PACKED_HIDDEN,
+        num_topk=1,
+        num_experts_per_rank=1,
+        num_max_tokens_per_rank=8,
+        explicitly_destroy=True,
+    )
+    buf.connect_ranks([peer for peer in range(world) if peer != rank])
+    dist.barrier(group=group)
+    buf.set_active_ranks(list(range(world)))
+    with torch.device(device):
+        for round_idx, sync in enumerate((True, False)):
+            if rank in attention:
+                codes, scales = packed_inputs(rank, wire, round_idx)
+                routes = torch.full(
+                    (2, 1), ffn.index(targets[rank]), dtype=ep.topk_idx_t
+                )
+                handle, _ = buf.dispatch_send(
+                    codes if scales is None else (codes, scales),
+                    routes,
+                    num_max_tokens_per_rank=4,
+                )
+                combined, _, _ = buf.combine_recv(handle)
+                expected = codes.view(torch.uint8)[:, :1].bfloat16()
+                torch.testing.assert_close(
+                    combined, expected.expand(len(codes), PACKED_HIDDEN), rtol=0, atol=0
+                )
+            else:
+                payload, _, _, handle, _ = buf.dispatch_recv(
+                    do_cpu_sync=sync, num_max_tokens_per_rank=4
+                )
+                codes, scales = (
+                    payload if isinstance(payload, tuple) else (payload, None)
+                )
+                source = sources.get(rank)
+                assert handle.num_recv_tokens_device.item() == (
+                    2 if source is not None else 0
+                )
+                if source is not None:
+                    expected_codes, expected_scales = packed_inputs(
+                        source, wire, round_idx
+                    )
+                    bits = codes[:2].view(torch.uint8)
+                    order = bits[:, 0].argsort()
+                    assert torch.equal(bits[order], expected_codes.view(torch.uint8))
+                    if expected_scales is not None:
+                        assert torch.equal(
+                            scales[:2].view(torch.uint8)[order],
+                            expected_scales.view(torch.uint8),
+                        )
+                    else:
+                        assert scales is None
+                replies = codes.view(torch.uint8)[:, :1].bfloat16()
+                buf.combine_send(replies.expand(-1, PACKED_HIDDEN).contiguous(), handle)
+    torch.cuda.synchronize()
+    buf.barrier(with_cpu_sync=True)
+    dist.barrier(group=group)
+    buf.destroy()
+
+
+@torch.inference_mode()
+def main():
+    width = int(os.environ["LOCAL_WORLD_SIZE"])
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    dist.init_process_group(backend="nccl", device_id=device)
+    rank, world = dist.get_rank(), dist.get_world_size()
+    assert (width >= 2 and world == 2 * width) or (width, world) == (4, 12), (
+        world,
+        width,
+    )
+    domains = world // width
+    group = dist.new_group(list(range(world)))
+    store = dist.TCPStore(
+        os.environ["MASTER_ADDR"], int(os.environ["MASTER_PORT"]) + 1, world, rank == 0
+    )
+    config = dict(
+        world_rank=rank,
+        store=store,
+        max_num_scaleout_ranks=domains,
+        max_num_scaleup_ranks=width,
+        num_max_tokens_per_rank=BUCKET,
+        hidden=HIDDEN,
+        num_topk=TOPK,
+        num_experts_per_rank=EXPERTS_PER_FFN,
+        explicitly_destroy=True,
+    )
+    role = ep.AFDRole.ATTENTION if rank % width == 0 else ep.AFDRole.FFN
+    # A buffer sized for several domains uses direct routing with a single active domain.
+    local_ranks = tuple(range(rank // width * width, (rank // width + 1) * width))
+    buf = ep.ElasticBuffer(**config, role=role, deterministic=True)
+    buf.connect_ranks([peer for peer in local_ranks if peer != rank])
+    dist.barrier(group=group)
+    buf.set_active_ranks(local_ranks)
+    assert buf._get_mode() == "direct"
+    assert buf.get_active_ranks() == list(local_ranks)
+    assert buf.runtime.get_rank_mapping() == [
+        r % width if r in local_ranks else -1 for r in range(world)
+    ]
+    for cpu_sync in (True, False):
+        check_exchange(
+            buf, rank, local_ranks[:1], local_ranks[1:], width, cpu_sync, device
+        )
+        torch.cuda.synchronize()
+        dist.barrier(group=group)
+    buf.barrier(with_cpu_sync=True)
+    dist.barrier(group=group)
+    buf.destroy()
+
+    sizing = dict(
+        max_num_scaleout_ranks=domains,
+        max_num_scaleup_ranks=width,
+        num_max_tokens_per_rank=BUCKET,
+        hidden=HIDDEN,
+        num_topk=TOPK,
+    )
+    # At this capacity the FFN dispatch arena exceeds Attention BF16 combine even with FP8.
+    for fp8 in (False, True):
+        probe = dict(
+            sizing,
+            max_num_scaleup_ranks=4,
+            num_max_tokens_per_rank=2048,
+            num_topk=1,
+            use_fp8_dispatch=fp8,
+            num_zero_copy_slots=0,
+        )
+        size = ep.ElasticBuffer.get_buffer_size_hint
+        assert (
+            size(**probe, role=ep.AFDRole.ATTENTION)
+            < size(**probe, role=ep.AFDRole.FFN)
+            < size(**probe)
+        )
+    placements = [("dedicated", tuple(range(width)))]
+    if domains == 3:
+        placements = [
+            ("AAAA|AAAF|FFFF", tuple(range(7))),
+            ("AAAA|AAAA|FFFF", tuple(range(8))),
+        ]
+    elif width == 4:
+        placements = [
+            ("AAAF|AAFF", (0, 1, 2, 4, 5)),
+            ("AAAF|AAAF", (0, 1, 2, 4, 5, 6)),
+            *placements,
+        ]
+    else:
+        placements.insert(0, ("mixed", (0, width)))
+    # Attention position zero in the second domain relays even when it sends no local tokens.
+    for placement, attention in placements:
+        ffn = tuple(peer for peer in range(world) if peer not in attention)
+        role = ep.AFDRole.ATTENTION if rank in attention else ep.AFDRole.FFN
+        buf = ep.ElasticBuffer(**config, role=role, deterministic=True)
+        assert buf.num_bytes == ep.ElasticBuffer.get_buffer_size_hint(
+            **sizing, role=role
+        )
+        buf.connect_ranks([peer for peer in range(world) if peer != rank])
+        dist.barrier(group=group)
+        buf.set_active_ranks(list(range(world)))
+        assert buf._get_mode() == "hybrid"
+        for cpu_sync in (True, False):
+            check_exchange(buf, rank, attention, ffn, width, cpu_sync, device)
+            torch.cuda.synchronize()
+            dist.barrier(group=group)
+            if rank == 0:
+                print(
+                    f"AFD hybrid {domains}x{width} compact BF16 {placement} {cpu_sync=} passed",
+                    flush=True,
+                )
+        buf.barrier(with_cpu_sync=True)
+        dist.barrier(group=group)
+        buf.destroy()
+    for wire in ("nvfp4", "fp8_ue8m0", "fp8_unscaled"):
+        check_packed_hybrid(rank, world, width, store, group, device, wire)
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()
