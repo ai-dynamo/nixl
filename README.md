@@ -18,6 +18,8 @@ NVIDIA Inference Xfer Library (NIXL) is targeted for accelerating point to point
 
 * [NIXL Store](docs/nixl_store.md) - Distributed key-value store using NIXL for data transfers (`runtime/store`)
 
+* [NIXL operations runtime](runtime/ops/docs/README.md) - Build and use the C++ operations agent
+
 * [Python API](https://github.com/ai-dynamo/nixl/blob/main/docs/python_api.md) - Python API usage and examples (`docs/python_api.md`)
 
 * [Backend guide](https://github.com/ai-dynamo/nixl/blob/main/docs/BackendGuide.md) - Backend/plugin development guide (`docs/BackendGuide.md`)
@@ -221,6 +223,11 @@ meson setup build -Drocm_path=/custom/path/to/rocm
 
 There are a few environment variables that can be set to configure the build:
 - `NIXL_NO_STUBS_FALLBACK`: If not set or 0, build NIXL stub library if the library build fails
+
+### C++ operations agent
+
+Build the optional CUDA-enabled operations library with
+`-Dbuild_nixl_operations=true`. See the [operations runtime guide](runtime/ops/docs/README.md).
 
 ### Building Documentation
 

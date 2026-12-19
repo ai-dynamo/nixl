@@ -143,6 +143,7 @@ private:
     const nixl_xfer_op_t backendOp;
     nixl_status_t status = NIXL_ERR_NOT_POSTED;
     std::atomic<nixlCompletionMonitor::impl *> monitor_ = nullptr;
+    nixl_xfer_track_flags_t trackFlags = 0;
 
     nixl_xfer_telem_t telemetry;
     nixlTime::nixlDuration timer;
