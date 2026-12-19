@@ -352,8 +352,7 @@ struct [[gnu::abi_tag("v2")]] nixlAgentOptionalArgs {
      * @var monitor Completion monitor to attach the transfer posted by postXferReq to.
      *              It must be constructed with the posting agent and stay alive until
      *              the transfer request is released.
-     *              genNotif also reports the final send status of the notification to it.
-     *              See nixlCompletionMonitor for what that status means.
+     *              genNotif also attaches the notification it sends.
      */
     nixlCompletionMonitor *monitor = nullptr;
 };

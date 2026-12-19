@@ -289,11 +289,9 @@ class nixlBackendEngine {
             return notImplemented(nixl_backend_capability_t::NOTIF, __func__);
         }
 
-        // Generates a standalone notification like genNotif, and reports the final status of
-        // its send to callback, which must stay valid until then.
-        // Returns NIXL_IN_PROG if the callback reports the status later, from any thread.
-        // Any other return is the final status, and the callback is then never called.
-        // It may throw only before it starts the send.
+        // Like genNotif, and reports the final status of the send to callback.
+        // NIXL_IN_PROG means callback reports it later from any thread, other returns are final.
+        // It may throw only before the send starts.
         // Needed by backends with the NOTIF and COMPLETION capabilities.
         virtual nixl_status_t
         genNotifWithCallback(const std::string &remote_agent,

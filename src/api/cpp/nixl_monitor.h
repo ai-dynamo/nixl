@@ -40,14 +40,9 @@ class nixlAgent;
  *        A monitor must not be used concurrently: one thread posts, waits for and releases
  *        its requests. It must outlive the requests posted with it until they are released.
  *
- *        genNotif with nixl_opt_args_t::monitor attaches the notification it sends when it
- *        returns NIXL_SUCCESS, and a wait returns it as a completion whose req is null.
- *        Notifications are returned in the order genNotif sent them.
- *        NIXL_SUCCESS means the send completed locally, so the backend no longer holds the
- *        message and invalidateRemoteMD can no longer cancel it.
- *        It does not mean that the remote agent received the notification.
- *        An error means the send failed, for example NIXL_ERR_REMOTE_DISCONNECT when
- *        invalidateRemoteMD closed the connection first.
+ *        genNotif with nixl_opt_args_t::monitor attaches the notification if it returns
+ *        NIXL_SUCCESS, and waits return notifications in send order with a null req.
+ *        Their status is that of the local send, which does not confirm remote delivery.
  *        A monitor may be destroyed while its notifications are still being sent.
  */
 class nixlCompletionMonitor {
