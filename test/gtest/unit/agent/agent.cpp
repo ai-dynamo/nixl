@@ -17,9 +17,12 @@
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
+#include <dlfcn.h>
 #include <unistd.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -39,6 +42,9 @@
 #include "tracing/core/trace_context.h"
 #endif
 #include "mocks/gmock_engine.h"
+#include "backend/backend_descriptor_policy.h"
+#include "backend/backend_plugin.h"
+#include "mock_backend_path.h"
 
 namespace gtest {
 namespace agent {
@@ -2903,6 +2909,175 @@ namespace agent {
         };
         check_view(setup_.xferDlist);
         check_view(remote_view);
+    }
+
+    class boundarySensitiveMockEngine : public mocks::GMockBackendEngine,
+                                        public nixlBackendDescriptorPolicy {
+    public:
+        bool
+        preserveDescriptorBoundaries(nixl_xfer_op_t,
+                                     std::string_view custom_param) const noexcept override {
+            return custom_param.starts_with("gpunetio_strided_write_v1=");
+        }
+    };
+
+    class agentDescriptorBoundaryTest : public testing::TestWithParam<bool> {
+    protected:
+        void
+        SetUp() override {
+            if (GetParam()) {
+                engine_ = std::make_unique<testing::NiceMock<boundarySensitiveMockEngine>>();
+            } else {
+                engine_ = std::make_unique<testing::NiceMock<mocks::GMockBackendEngine>>();
+            }
+            agent_ = std::make_unique<nixlAgent>(local_agent_name, nixlAgentConfig{});
+            nixl_b_params_t params;
+            engine_->SetToParams(params);
+            nixlBackendH *backend = nullptr;
+            ASSERT_EQ(agent_->createBackend(GetMockBackendName(), params, backend), NIXL_SUCCESS);
+            args_.backends.push_back(backend);
+            reg_.addDesc(nixlBlobDesc(base(), memory_.size(), 0));
+            ASSERT_EQ(agent_->registerMem(reg_, &args_), NIXL_SUCCESS);
+
+            nixl_stride_dlist_t strides(DRAM_SEG);
+            strides.emplace(base(), 64, 0, 64, 4);
+            ASSERT_EQ(agent_->prepXferDlist(strides, local_, &args_), NIXL_SUCCESS);
+            ASSERT_EQ(agent_->prepXferDlist(local_agent_name, strides, remote_, &args_),
+                      NIXL_SUCCESS);
+        }
+
+        void
+        TearDown() override {
+            if (local_) {
+                EXPECT_EQ(agent_->releasedDlistH(local_), NIXL_SUCCESS);
+            }
+            if (remote_) {
+                EXPECT_EQ(agent_->releasedDlistH(remote_), NIXL_SUCCESS);
+            }
+            EXPECT_EQ(agent_->deregisterMem(reg_, &args_), NIXL_SUCCESS);
+        }
+
+        uintptr_t
+        base() const {
+            return reinterpret_cast<uintptr_t>(memory_.data());
+        }
+
+        std::array<char, 512> memory_{};
+        std::unique_ptr<mocks::GMockBackendEngine> engine_;
+        std::unique_ptr<nixlAgent> agent_;
+        nixl_opt_args_t args_;
+        nixl_reg_dlist_t reg_{DRAM_SEG};
+        nixlDlistH *local_ = nullptr;
+        nixlDlistH *remote_ = nullptr;
+    };
+
+    TEST_P(agentDescriptorBoundaryTest, AdjacentMarkerThroughPublicApi) {
+        struct testCase {
+            std::string parameter;
+            bool skipMerge = false;
+            bool passArgs = true;
+        };
+
+        const std::vector<testCase> cases{
+            {"gpunetio_strided_write_v1=2,32,8,8"},
+            {"gpunetio_strided_write_v1=malformed"},
+            {"gpunetio_strided_write_v2=2,32,8,8"},
+            {std::string(sizeof(uintptr_t), '\0')},
+            {""},
+            {"", true},
+            {"", false, false},
+        };
+        // The second payload and marker are adjacent. Merging them leaves two
+        // descriptors, so a backend that treats the last one as a marker can
+        // accept the request while losing the second payload's affine rows.
+        const std::vector<int> indices{0, 2, 3};
+        for (const auto &c : cases) {
+            SCOPED_TRACE(c.parameter);
+            args_.customParam = c.parameter;
+            args_.skipDescMerge = c.skipMerge;
+            const bool preserve = c.skipMerge ||
+                (GetParam() && c.parameter.starts_with("gpunetio_strided_write_v1="));
+            nixl_meta_dlist_t src(DRAM_SEG), dst(DRAM_SEG);
+            EXPECT_CALL(*engine_, prepXfer)
+                .WillOnce(testing::DoAll(testing::SaveArg<1>(&src),
+                                         testing::SaveArg<2>(&dst),
+                                         testing::Return(NIXL_SUCCESS)));
+            nixlXferReqH *request = nullptr;
+            ASSERT_EQ(agent_->makeXferReq(NIXL_WRITE,
+                                          *local_,
+                                          indices,
+                                          *remote_,
+                                          indices,
+                                          request,
+                                          c.passArgs ? &args_ : nullptr),
+                      NIXL_SUCCESS);
+            EXPECT_EQ(agent_->releaseXferReq(request), NIXL_SUCCESS);
+            ASSERT_EQ(src.descCount(), preserve ? 3 : 2);
+            ASSERT_EQ(dst.descCount(), src.descCount());
+            for (int i = 0; i < src.descCount(); ++i) {
+                const uintptr_t offset = i == 0 ? 0 : (i == 1 ? 128 : 192);
+                const size_t length = !preserve && i == 1 ? 128 : 64;
+                EXPECT_EQ(src[i].addr, base() + offset);
+                EXPECT_EQ(dst[i].addr, base() + offset);
+                EXPECT_EQ(src[i].len, length);
+                EXPECT_EQ(dst[i].len, length);
+            }
+        }
+    }
+
+    TEST_P(agentDescriptorBoundaryTest, InvalidIndexRejectsBeforeBackendPreparation) {
+        args_.customParam = "gpunetio_strided_write_v1=2,32,8,8";
+        const std::vector<int> valid{0, 2, 3}, invalid{0, 2, 4};
+        EXPECT_CALL(*engine_, prepXfer).Times(0);
+        nixlXferReqH *request = nullptr;
+        EXPECT_EQ(
+            agent_->makeXferReq(NIXL_WRITE, *local_, invalid, *remote_, valid, request, &args_),
+            NIXL_ERR_INVALID_PARAM);
+        EXPECT_EQ(request, nullptr);
+    }
+
+    INSTANTIATE_TEST_SUITE_P(LegacyAndOptionalPolicy, agentDescriptorBoundaryTest, testing::Bool());
+
+    TEST(agentDescriptorPolicy, CrossCastAcrossLocalPluginDso) {
+        std::filesystem::path path(NIXL_TEST_MOCK_BACKEND_PATH);
+        if (const char *plugin_dir = std::getenv("NIXL_PLUGIN_DIR"); plugin_dir && *plugin_dir) {
+            path = std::filesystem::path(plugin_dir) / path.filename();
+        }
+        const auto close_library = [](void *handle) { dlclose(handle); };
+        std::unique_ptr<void, decltype(close_library)> library(
+            dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL), close_library);
+        ASSERT_NE(library, nullptr) << dlerror();
+        using initFunction = nixlBackendPlugin *(*)();
+        const auto initialize =
+            reinterpret_cast<initFunction>(dlsym(library.get(), "nixl_plugin_init"));
+        ASSERT_NE(initialize, nullptr) << dlerror();
+        const auto *plugin = initialize();
+        for (const bool with_policy : {false, true}) {
+            std::unique_ptr<mocks::GMockBackendEngine> mock;
+            if (with_policy) {
+                mock = std::make_unique<testing::NiceMock<boundarySensitiveMockEngine>>();
+            } else {
+                mock = std::make_unique<testing::NiceMock<mocks::GMockBackendEngine>>();
+            }
+            nixl_b_params_t params;
+            mock->SetToParams(params);
+            nixlBackendInitParams init{};
+            init.localAgent = local_agent_name;
+            init.type = GetMockBackendName();
+            init.customParams = &params;
+            std::unique_ptr<nixlBackendEngine, decltype(plugin->destroy_engine)> engine(
+                plugin->create_engine(&init), plugin->destroy_engine);
+            ASSERT_NE(engine, nullptr);
+            const auto *policy = dynamic_cast<const nixlBackendDescriptorPolicy *>(engine.get());
+            ASSERT_EQ(policy != nullptr, with_policy);
+            if (policy) {
+                EXPECT_TRUE(policy->preserveDescriptorBoundaries(
+                    NIXL_WRITE, "gpunetio_strided_write_v1=2,32,8,8"));
+                EXPECT_TRUE(policy->preserveDescriptorBoundaries(
+                    NIXL_WRITE, "gpunetio_strided_write_v1=malformed"));
+                EXPECT_FALSE(policy->preserveDescriptorBoundaries(NIXL_WRITE, ""));
+            }
+        }
     }
 
     TEST(agentMakeXferReq, MergeIndices) {

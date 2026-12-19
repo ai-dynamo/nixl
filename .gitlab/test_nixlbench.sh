@@ -258,11 +258,75 @@ run_nixlbench_two_workers_gpunetio() {
     return "$status"
 }
 
+
+# Short normal-path cases use their own runner without diagnostic attachment.
+run_nixlbench_two_workers_gpunetio_normal() {
+    local benchmark_group port0 port1 command_line
+    port0=$(get_next_tcp_port)
+    port1=$(get_next_tcp_port)
+    benchmark_group=${port0}-$$
+    command_line="timeout --signal=INT --kill-after=15s 120s ./bin/nixlbench --etcd_endpoints ${NIXL_ETCD_ENDPOINTS} $DEFAULT_NB_PARAMS --benchmark_group gpunetio-normal-$benchmark_group $*"
+    local gpus gpu0 gpu1
+    IFS=, read -ra gpus <<< "${CUDA_VISIBLE_DEVICES:-$(nvidia-smi --query-gpu=index --format=csv,noheader | paste -sd, -)}"
+    gpu0=${gpus[0]:-0}
+    gpu1=${gpus[1]:-$gpu0}
+    parallel --line-buffer --halt now,fail=1 ::: \
+        "CUDA_VISIBLE_DEVICES=$gpu0 $command_line --gpunetio_oob_port=$port0" \
+        "sleep 4 ; CUDA_VISIBLE_DEVICES=$gpu1 $command_line --gpunetio_oob_port=$port1"
+}
+
+
+run_gpunetio_ordered_owners() {
+    local gpus gpu0 gpu1 log status=0
+    IFS=, read -ra gpus <<< "${CUDA_VISIBLE_DEVICES:-$(nvidia-smi --query-gpu=index --format=csv,noheader | paste -sd, -)}"
+    if [ "${#gpus[@]}" -lt 2 ]; then
+        echo "SKIP ordered owners: two allocated GPUs required"
+        return 0
+    fi
+    gpu0=${gpus[0]}
+    gpu1=${gpus[1]}
+    log=$(mktemp /tmp/nixl-ordered-owners.XXXXXX)
+    CUDA_VISIBLE_DEVICES="$gpu0,$gpu1" NIXL_LOG_LEVEL=DEBUG \
+        timeout --signal=INT --kill-after=15s 180s ./bin/nixl_gpunetio_teardown_test \
+        --mode ordered-owners --gpu 0 --target-gpu 1 \
+        --ports "$(for _ in 1 2 3 4 5; do get_next_tcp_port; done | paste -sd, -)" \
+        >"$log" 2>&1 || status=$?
+    # Print only the synthetic peer's checked owner/count fields, excluding raw debug logs.
+    python3 - "$log" "$status" <<'PYCODE'
+import re
+import sys
+text = open(sys.argv[1]).read()
+rows = re.findall(r"peer=(owner-[0-9]+-[0-9]+-[BC]) configured_owner=([01]) completed=128 notifications=128 data_checks=128", text)
+valid = int(sys.argv[2]) == 0 and len(rows) == 2 and "PASS ordered two-owner WRITE" in text
+valid = valid and {owner for _, owner in rows} == {"0", "1"}
+for peer, owner in rows:
+    matches = re.findall(r"DOCA addRdmaQp new QP added for " + re.escape(peer) + r" progress owner ([0-3])(?:\s|$)", text)
+    valid = valid and matches == [owner]
+if not valid:
+    print("FAIL ordered owners: exit, actual owner mapping, or completion checks")
+    sys.exit(1)
+for _, owner in rows:
+    print(f"ordered WRITE: actual_owner={owner} completed=128 notifications=128 data_checks=128")
+PYCODE
+}
+
 if $HAS_GPU ; then
     # GPUNETIO backends sharing a GPU in one process: destroy one while the others run and transfer.
     if [ -x ./bin/nixl_gpunetio_teardown_test ]; then
         timeout --signal=INT --kill-after=15s 180s ./bin/nixl_gpunetio_teardown_test \
             --ports "$(for _ in 1 2 3 4 5; do get_next_tcp_port; done | paste -sd, -)"
+        run_gpunetio_ordered_owners
+    fi
+    if [ -x ./bin/nixl_gpunetio_write_test ]; then
+        timeout --signal=INT --kill-after=15s 180s ./bin/nixl_gpunetio_write_test \
+            --mode compact-write --gpu 0 \
+            --ports "$(for _ in 1 2; do get_next_tcp_port; done | paste -sd, -)"
+        timeout --signal=INT --kill-after=15s 180s ./bin/nixl_gpunetio_write_test \
+            --mode error-injection --gpu 0 \
+            --ports "$(for _ in 1 2; do get_next_tcp_port; done | paste -sd, -)"
+        timeout --signal=INT --kill-after=15s 180s ./bin/nixl_gpunetio_write_test \
+            --mode compact-error-injection --gpu 0 \
+            --ports "$(for _ in 1 2; do get_next_tcp_port; done | paste -sd, -)"
     fi
     # WRITE first: so far every hang was READ, and CI stops at the first failure
     for op_type in WRITE READ; do
@@ -273,6 +337,15 @@ if $HAS_GPU ; then
                 done
             done
         done
+    done
+    # Two agents cover ordered completion, data consistency and notification counts.
+    # With two owners only one has a peer; concurrent owners require three agents.
+    for owners in 1 2; do
+        run_nixlbench_two_workers_gpunetio_normal \
+            --backend GPUNETIO --op_type WRITE \
+            --initiator_seg_type VRAM --target_seg_type VRAM --check_consistency \
+            --gpunetio_data_qp_count=1 --gpunetio_progress_owners=$owners \
+            --gpunetio_ordered_notifications --warmup_iter=8 --num_iter=128
     done
     # Device API GET on the device GET QPs (build.sh enables it with DOCA 3.5+):
     # 4 THREAD-level groups and 2 WARP-level groups, sharing 2 channels.

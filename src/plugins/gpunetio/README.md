@@ -34,6 +34,61 @@ Stream pool mode instead is when applications mostly wants to process data on th
 
 ## Input parameters
 
+`progress_owners` selects 1–4 independent GPU progress owners (default 1).
+A peer's data QPs and notification CQ remain with one owner, including striped
+WRITE, while different peers can progress concurrently. Separate active masks
+prevent a stale cross-owner slot snapshot from being treated as a new request.
+
+`ordered_notifications=1` routes data through the existing notification RC QP
+and may prepost a fenced SEND behind the data prefix. It still waits for both
+data and SEND completion before reporting success and drains a preposted SEND
+before releasing an errored request. The default is 0; this option currently
+requires `data_qp_count=1`. Set both options at backend creation. The receiver
+must call `getNotifs` regularly to replenish receive slots; if it stops, the
+notification QP can exhaust its RNR retries and the sender reports an error.
+
+Compact affine WRITE requires `data_qp_count=1` and uses the opt-in request parameter
+`gpunetio_strided_write_v1=rows,item_size,local_stride,remote_stride`.
+The compact request examples use the C++ `customParam` argument. The high-level
+Python prepared-transfer API currently has no `customParam` argument.
+Strides are in items. Each payload descriptor represents one affine run; the
+last descriptor is an ordinary ordering marker. With the core and plugin from
+this revision, `makeXferReq` automatically preserves adjacent runs and the marker
+as separate descriptors for compact requests. Malformed compact geometry keeps
+these boundaries and is rejected during backend preparation. For earlier builds
+that support compact requests, set `nixl_opt_args_t::skipDescMerge = true` when
+using `makeXferReq`. `createXferReq` already preserves the supplied descriptor
+boundaries. Expanded spans must fit their registered MRs. See the manual
+[PD replay](https://github.com/foraxe/nixl/tree/ace61d9a59be1519c2c31dea0eacb51215ea91a1/contrib/gpunetio_pd).
+
+`strided_rows_per_wqe` sets how many rows a compact WRITE gathers into one WQE
+when the remote rows are contiguous (`remote_stride` 1): an integer in [1, 14]
+or `auto`. An omitted or empty value selects 14 when kernels are built for SM90 or
+newer and the device reports at least 14 send SGEs; otherwise it selects 2.
+Plugin defaults and direct backend creation use this same selection. An explicit
+`2` keeps two rows. `auto` selects up to 14 rows, capped by the device's reported send SGE
+limit; each transfer also respects the maximum transfer size. Set this option
+at backend creation. The compact WRITE QP is configured for the effective
+maximum SGE count, with its WR capacity adjusted to preserve the existing SQ
+basic-block and CQ budgets. QP query and queue readback verify the configuration
+and backing-memory capacity. An explicit value above the device SGE limit fails
+initialization in sparse completion mode. The reported SGE limit screens the
+default selection. QP creation provides the final maximum-WQE-size check. For
+the default selection, an `INVALID_VALUE` result from the first peer's compact
+QP creation triggers a two-row retry after successful cleanup of that QP.
+The selected width is fixed before publishing the first peer. Explicit values
+and `auto` report the original DOCA creation error; other errors and cleanup
+failures also propagate. This setup has passed compilation with DOCA 3.5.0098
+and 3.6.1007. Device validation used DOCA 3.6.1007. The NIC splits each WRITE
+into MTU-size packets.
+
+Ordinary READ and WRITE transfers request a completion for every WQE. On SM90 and
+newer builds, compact WRITE plans that gather more than 2 rows per WQE request one
+completion for the slot's last data WQE; an ordered SEND requests its own completion.
+When the GPU runs kernels built for an older architecture (A100, L40, or a build
+without SM90 code), every WQE asks for one and compact WRITEs gather at most 2 rows;
+larger `strided_rows_per_wqe` values are reduced to 2.
+
 `data_qp_count` optionally selects 1–4 WRITE QPs per peer (default 1). Both peers
 must use the same count. Counts above 1 retain a dedicated READ QP, stripe WRITE
 chunks over one block per QP in a single kernel launch and require
