@@ -624,8 +624,11 @@ class nixl_agent:
             agents, "LOCAL" for operations within this agent, "NOTIF" for
             notifications, "TRACE_CONTEXT" for carrying trace context,
             "XFER_CANCEL" for canceling in-flight transfers,
-            "NOTIF_CALLBACK" for delivering notifications to monitors, and
-            "COMPLETION" for reporting transfer completions.
+            "TRANSFORM" for data transformations that require explicit backend selection,
+            "NOTIF_CALLBACK" for delivering notifications to monitors,
+            "COMPLETION" for reporting transfer completions, and
+            "PREP_RAW_DESCS" for zero-copy request preparation, without intermediate
+            descriptor lists.
         """
         if backend not in self.backends:
             logger.warning(
