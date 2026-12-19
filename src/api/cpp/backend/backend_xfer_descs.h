@@ -27,6 +27,9 @@
 #include "common/nixl_log.h"
 #include "backend_aux.h"
 
+// The side whose blocks forEach() may pass as one strided entry
+enum class nixl_strided_side_t { NONE, LOCAL, REMOTE };
+
 // The pairs that the indices select from two prepared lists, merged inside dense runs
 class nixlIndexDescs {
 public:
@@ -57,11 +60,28 @@ public:
             localRuns_, remoteRuns_, localIndices_, remoteIndices_, skipDescMerge_, desc_impl);
     }
 
+    template<typename impl>
+    [[nodiscard]] nixlXferPrepResult
+    forEach(impl &desc_impl, nixl_strided_side_t side) const {
+        if (side == nixl_strided_side_t::NONE || skipDescMerge_) {
+            return forEach(desc_impl);
+        }
+        if (localIndices_.empty() || localIndices_.size() != remoteIndices_.size()) {
+            return {NIXL_ERR_INVALID_PARAM};
+        }
+        if (side == nixl_strided_side_t::LOCAL) {
+            return mergeIndices<nixl_strided_side_t::LOCAL>(
+                localRuns_, remoteRuns_, localIndices_, remoteIndices_, false, desc_impl);
+        }
+        return mergeIndices<nixl_strided_side_t::REMOTE>(
+            localRuns_, remoteRuns_, localIndices_, remoteIndices_, false, desc_impl);
+    }
+
 private:
     class nixlContinuationBitmap;
 
     // Inlined or IPA-cloned into its caller, the merge loop gets slower code.
-    template<typename impl>
+    template<nixl_strided_side_t side = nixl_strided_side_t::NONE, typename impl>
     [[gnu::noinline, gnu::noclone]] static nixlXferPrepResult
     mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
                  const nixl_meta_stride_dlist_t &remote_descs,
@@ -69,6 +89,52 @@ private:
                  std::span<const int> remote_indices,
                  bool skip_desc_merge,
                  impl desc_impl);
+
+    // Whether the next pair can continue a strided sequence from `pair`: the other index plus one,
+    // and a forward step inside the strided run. A negative next index fails these checks.
+    [[nodiscard]] static bool
+    canStartStridedSequence(const int *strided,
+                            const int *other,
+                            size_t pair,
+                            size_t desc_count,
+                            const nixlMetaStrideDesc &strided_run) noexcept {
+        return pair + 1 < desc_count &&
+            static_cast<size_t>(other[pair + 1]) == static_cast<size_t>(other[pair]) + 1 &&
+            strided[pair + 1] > strided[pair] &&
+            static_cast<size_t>(strided[pair + 1]) < strided_run.start_idx + strided_run.count;
+    }
+
+    // Length of the strided sequence from `pair`, e.g. 1, 3, 5 with 8, 9, 10, within both stride
+    // runs, or 1 if their blocks do not allow one. Requires canStartStridedSequence().
+    [[nodiscard, gnu::noinline]] static size_t
+    countStridedSequence(const int *strided,
+                         const int *other,
+                         size_t pair,
+                         size_t desc_count,
+                         const nixlMetaStrideDesc &strided_run,
+                         const nixlMetaStrideDesc &other_run) noexcept {
+        if (strided_run.stride < strided_run.len || other_run.stride != other_run.len) {
+            return 1;
+        }
+
+        const size_t strided_idx = strided[pair];
+        const size_t other_idx = other[pair];
+        const size_t step = strided[pair + 1] - strided[pair];
+        const size_t strided_left = strided_run.start_idx + strided_run.count - strided_idx;
+        const size_t other_left = other_run.start_idx + other_run.count - other_idx;
+        const size_t cap = std::min({(strided_left - 1) / step + 1, other_left, desc_count - pair});
+
+        size_t count = 1;
+        size_t next_strided = strided_idx + step;
+        size_t next_other = other_idx + 1;
+        while (count < cap && static_cast<size_t>(strided[pair + count]) == next_strided &&
+               static_cast<size_t>(other[pair + count]) == next_other) {
+            ++count;
+            next_strided += step;
+            ++next_other;
+        }
+        return count;
+    }
 
     const nixl_meta_stride_dlist_t &localRuns_;
     const nixl_meta_stride_dlist_t &remoteRuns_;
@@ -181,11 +247,21 @@ public:
         return source_.forEach(desc_impl);
     }
 
+    // Like forEach(), but may pass blocks on `side` that are a constant stride apart as one entry.
+    // The entry's blocks on the other side are contiguous, and the callback receives it with a
+    // seventh argument: the stride in bytes from the start of one `side` block to the next.
+    // Other entries get the usual six arguments. With NONE or skipped merging, it is forEach().
+    template<typename impl>
+    [[nodiscard]] nixlXferPrepResult
+    forEach(impl &&desc_impl, nixl_strided_side_t side) const {
+        return source_.forEach(desc_impl, side);
+    }
+
 private:
     const nixlIndexDescs source_;
 };
 
-template<typename impl>
+template<nixl_strided_side_t side, typename impl>
 nixlXferPrepResult
 nixlIndexDescs::mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
                              const nixl_meta_stride_dlist_t &remote_descs,
@@ -254,6 +330,32 @@ nixlIndexDescs::mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
                                   remote_run->start_idx + remote_run->count - remote_idx),
                          desc_count - i);
             seq_count = bitmap.countSequence(i, cap);
+        }
+
+        if constexpr (side != nixl_strided_side_t::NONE) {
+            // A strided sequence starts at a pair that the dense merge leaves alone.
+            constexpr bool local_strided = side == nixl_strided_side_t::LOCAL;
+            const int *strided = local_strided ? local_indices.data() : remote_indices.data();
+            const int *other = local_strided ? remote_indices.data() : local_indices.data();
+            const nixlMetaStrideDesc &strided_run = local_strided ? *local_run : *remote_run;
+            const nixlMetaStrideDesc &other_run = local_strided ? *remote_run : *local_run;
+            if (seq_count == 1 &&
+                canStartStridedSequence(strided, other, i, desc_count, strided_run)) [[unlikely]] {
+                seq_count =
+                    countStridedSequence(strided, other, i, desc_count, strided_run, other_run);
+                if (seq_count > 1) {
+                    const size_t stride = strided_run.stride * (strided[i + 1] - strided[i]);
+                    result.totalBytes += local_run->len * seq_count;
+                    desc_impl(result.descCount++,
+                              *local_run,
+                              local_idx,
+                              *remote_run,
+                              remote_idx,
+                              seq_count,
+                              stride);
+                    continue;
+                }
+            }
         }
 
         result.totalBytes += local_run->len * seq_count;

@@ -17,10 +17,12 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <random>
 #include <vector>
 
+#include "backend/backend_xfer_descs.h"
 #include "mem_section.h"
 
 namespace descriptors {
@@ -498,6 +500,189 @@ TEST_F(secDescListTest, OverlapsAnyDetectsNeighborOverlaps) {
     EXPECT_TRUE(file_list.overlapsAny(nixlBasicDesc(4096, 0, 1)));
     EXPECT_TRUE(file_list.overlapsAny(nixlBasicDesc(8192, 64, 1)));
     EXPECT_FALSE(file_list.overlapsAny(nixlBasicDesc(0, 4096, 1)));
+}
+
+TEST_F(secDescListTest, ForEachJoinsStridedSequences) {
+    constexpr size_t block = 64;
+    constexpr int int_max = std::numeric_limits<int>::max();
+    constexpr int int_min = std::numeric_limits<int>::min();
+    constexpr auto no_side = nixl_strided_side_t::NONE;
+    constexpr auto local_side = nixl_strided_side_t::LOCAL;
+    constexpr auto remote_side = nixl_strided_side_t::REMOTE;
+
+    struct run {
+        size_t stride;
+        size_t count;
+    };
+
+    // {local index, remote index, block count, stride in bytes or 0}
+    using entry = std::array<size_t, 4>;
+
+    struct testCase {
+        const char *name;
+        nixl_strided_side_t side;
+        std::vector<int> local, remote;
+        std::vector<entry> expected;
+        std::vector<run> localRuns = {{block, 16}};
+        std::vector<run> remoteRuns = {{block, 16}};
+        bool skipMerge = false;
+        nixl_status_t status = NIXL_SUCCESS;
+    };
+
+    const auto singles = [](const std::vector<int> &local_idx, const std::vector<int> &remote_idx) {
+        std::vector<entry> out;
+        for (size_t i = 0; i < local_idx.size(); ++i) {
+            out.push_back(
+                {static_cast<size_t>(local_idx[i]), static_cast<size_t>(remote_idx[i]), 1, 0});
+        }
+        return out;
+    };
+
+    const std::vector<int> strided{1, 3, 5, 7};
+    const std::vector<int> dense{8, 9, 10, 11};
+    const std::vector<testCase> cases = {
+        {"local side", local_side, strided, dense, {{1, 8, 4, 2 * block}}},
+        {"remote side", remote_side, dense, strided, {{8, 1, 4, 2 * block}}},
+        {"strided on the other side", local_side, dense, strided, singles(dense, strided)},
+        {"no side", no_side, strided, dense, singles(strided, dense)},
+        {"skipped merging",
+         local_side,
+         strided,
+         dense,
+         singles(strided, dense),
+         {{block, 16}},
+         {{block, 16}},
+         true},
+        {"dense pairs stay dense", local_side, {0, 1, 2, 3}, dense, {{0, 8, 4, 0}}},
+        {"dense, then strided",
+         local_side,
+         {0, 1, 2, 3, 5, 7, 9},
+         {0, 1, 2, 3, 4, 5, 6},
+         {{0, 0, 4, 0}, {5, 4, 3, 2 * block}}},
+        {"step changes",
+         local_side,
+         {0, 3, 6, 7, 9, 11, 15},
+         {0, 1, 2, 3, 4, 5, 6},
+         {{0, 0, 3, 3 * block}, {7, 3, 3, 2 * block}, {15, 6, 1, 0}}},
+        {"repeated and backward steps",
+         local_side,
+         {6, 6, 8, 10, 3},
+         {0, 1, 2, 3, 4},
+         {{6, 0, 1, 0}, {6, 1, 3, 2 * block}, {3, 4, 1, 0}}},
+        {"other index stops growing by one",
+         local_side,
+         strided,
+         {0, 1, 2, 9},
+         {{1, 0, 3, 2 * block}, {7, 9, 1, 0}}},
+        {"other side in a sparse run",
+         local_side,
+         strided,
+         {0, 1, 2, 3},
+         singles(strided, {0, 1, 2, 3}),
+         {{block, 16}},
+         {{2 * block, 16}}},
+        {"unit step in a sparse run",
+         local_side,
+         {0, 1, 2, 3},
+         {0, 1, 2, 3},
+         {{0, 0, 4, 3 * block}},
+         {{3 * block, 8}}},
+        {"overlapping blocks",
+         local_side,
+         {0, 2, 4, 6},
+         {0, 1, 2, 3},
+         singles({0, 2, 4, 6}, {0, 1, 2, 3}),
+         {{block / 2, 8}}},
+        {"strided side crosses runs",
+         local_side,
+         {1, 3, 5, 7, 9, 11},
+         {0, 1, 2, 3, 4, 5},
+         {{1, 0, 4, 2 * block}, {9, 4, 2, 2 * block}},
+         {{block, 8}, {block, 8}}},
+        {"other side crosses runs",
+         local_side,
+         {0, 2, 4, 6},
+         {6, 7, 8, 9},
+         {{0, 6, 2, 2 * block}, {4, 8, 2, 2 * block}},
+         {{block, 16}},
+         {{block, 8}, {block, 8}}},
+        {"blocks 2^40 bytes apart",
+         local_side,
+         {0, 3},
+         {0, 1},
+         {{0, 0, 2, size_t{3} << 40}},
+         {{size_t{1} << 40, 4}},
+         {{block, 4}}},
+        {"negative index",
+         local_side,
+         {0, 2, -2},
+         {0, 1, 2},
+         {{0, 0, 2, 2 * block}},
+         {{block, 16}},
+         {{block, 16}},
+         false,
+         NIXL_ERR_INVALID_PARAM},
+        // Runs longer than INT_MAX + 1 blocks, where INT_MIN as unsigned would continue INT_MAX
+        {"INT_MIN after INT_MAX",
+         local_side,
+         {int_max - 2, int_max - 1, int_max, int_min},
+         {0, 1, 2, 3},
+         {{int_max - 2, 0, 3, 2 * block}},
+         {{2 * block, size_t{int_max} + 9}},
+         {{block, 8}},
+         false,
+         NIXL_ERR_INVALID_PARAM},
+        {"INT_MIN after INT_MAX on the other side",
+         local_side,
+         strided,
+         {int_max - 2, int_max - 1, int_max, int_min},
+         {{1, int_max - 2, 3, 2 * block}},
+         {{block, 16}},
+         {{block, size_t{int_max} + 9}},
+         false,
+         NIXL_ERR_INVALID_PARAM},
+    };
+
+    const auto make_runs = [block](const std::vector<run> &runs) {
+        nixl_meta_stride_dlist_t list(DRAM_SEG);
+        uintptr_t addr = 0x100000;
+        size_t start_idx = 0;
+        for (const run &r : runs) {
+            list.emplace(addr, block, 0, nullptr, r.stride, r.count).start_idx = start_idx;
+            start_idx += r.count;
+            addr += r.stride * r.count + 0x100000;
+        }
+        return list;
+    };
+
+    for (const testCase &c : cases) {
+        SCOPED_TRACE(c.name);
+        const auto local_runs = make_runs(c.localRuns);
+        const auto remote_runs = make_runs(c.remoteRuns);
+        const nixlXferDescs descs(
+            nixlIndexDescs(local_runs, remote_runs, c.local, c.remote, c.skipMerge));
+        std::vector<entry> entries;
+        const auto result = descs.forEach(
+            [&](size_t idx,
+                const nixlMetaStrideDesc &local_run,
+                size_t local_idx,
+                const nixlMetaStrideDesc &remote_run,
+                size_t remote_idx,
+                size_t count,
+                size_t stride = 0) {
+                EXPECT_EQ(idx, entries.size());
+                EXPECT_LT(local_idx - local_run.start_idx, local_run.count);
+                EXPECT_LT(remote_idx - remote_run.start_idx, remote_run.count);
+                entries.push_back({local_idx, remote_idx, count, stride});
+            },
+            c.side);
+        EXPECT_EQ(result.status, c.status);
+        EXPECT_EQ(entries, c.expected);
+        if (c.status == NIXL_SUCCESS) {
+            EXPECT_EQ(result.descCount, entries.size());
+            EXPECT_EQ(result.totalBytes, c.local.size() * block);
+        }
+    }
 }
 
 } // namespace descriptors
