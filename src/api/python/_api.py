@@ -442,6 +442,9 @@ class nixl_agent:
 
         self.name = agent_name
         self._leaked_xfer_handles: list[int] = []
+        # getNotifs releases the GIL between copying the pending map and
+        # returning its replacement. Keep that round trip and consumption atomic.
+        self._notifs_lock = threading.Lock()
         self.notifs: dict[str, list[bytes]] = {}
         self.backends: dict[str, nixl_backend_handle] = {}
         self.backend_mems: dict[str, list[str]] = {}
@@ -651,7 +654,7 @@ class nixl_agent:
 
     def _backend_handles(self, backends: list[str]) -> list[nixl_backend_handle]:
         """Each named backend's handle once, in first-occurrence order."""
-        return list(dict.fromkeys(self._backend_handle(name) for name in backends))
+        return list({self._backend_handle(name): None for name in backends})
 
     def create_backend(self, backend: str, initParams: dict[str, str] = {}):
         """Initialize a backend with the specified initialization parameters, described above.
@@ -1161,8 +1164,11 @@ class nixl_agent:
         return self.agent.getNotifs({}, handle_list)
 
     def update_notifs(self, backends: list[str] = []) -> dict[str, list[bytes]]:
-        """Update notifications in a map
-        Same as get_new_notifs, but returns all unhandled notifications in agent.
+        """Poll for new notifications and return all pending messages.
+
+        Each call to this method or check_remote_xfer_done() replaces the map.
+        To edit the returned map, synchronize the poll and edit together with
+        all other calls to these two methods.
 
         Args:
             backends: Optional list of backend names to limit which backends are checked for notifications.
@@ -1171,8 +1177,9 @@ class nixl_agent:
             Dictionary of updated notifications.
         """
         handle_list = self._backend_handles(backends)
-        self.notifs = self.agent.getNotifs(self.notifs, handle_list)  # Adds new notifs
-        return self.notifs
+        with self._notifs_lock:
+            self.notifs = self.agent.getNotifs(self.notifs, handle_list)
+            return self.notifs
 
     def check_remote_xfer_done(
         self,
@@ -1181,41 +1188,41 @@ class nixl_agent:
         backends: list[str] = [],
         tag_is_prefix=True,
     ) -> bool:
-        """Check if a remote transfer is done with a specific notification.
-        Will only remove the notification that is found.
+        """Poll for notifications and consume the first match for the peer.
+
+        Concurrent checks on the same agent cannot consume the same message twice.
+        Use a thread-safe sync mode when sharing the agent across threads.
 
         Args:
             remote_agent_name: Text name or UTF-8 bytes returned by add_remote_agent.
             lookup_tag: A tag to match against available messages in the notification map.
-                The tag Can be the same as the entire expected message.
+                The tag can be the entire expected message.
             backends: Optional list of backend names to limit which backends are checked for notifications.
-            tag_is_prefix: Optionally specify that the tag you want to search with is just a prefix, or can be search as a substring of the full message.
+            tag_is_prefix: Match a prefix if true, or a substring otherwise.
 
         Returns:
             True if the notification is found, False otherwise.
         """
         handle_list = self._backend_handles(backends)
-        self.notifs = self.agent.getNotifs(self.notifs, handle_list)  # Adds new notifs
-        if isinstance(remote_agent_name, bytes):
-            try:
-                remote_agent_name = remote_agent_name.decode("utf-8")
-            except UnicodeDecodeError:
-                # Notification keys from the binding are UTF-8 text.
-                return False
-        found = False
-        message = None
+        with self._notifs_lock:
+            self.notifs = self.agent.getNotifs(self.notifs, handle_list)
+            if isinstance(remote_agent_name, bytes):
+                try:
+                    remote_agent_name = remote_agent_name.decode("utf-8")
+                except UnicodeDecodeError:
+                    # Notification keys from the binding are UTF-8 text.
+                    return False
 
-        if remote_agent_name in self.notifs:
-            for msg in self.notifs[remote_agent_name]:
+            pending = self.notifs.get(remote_agent_name)
+            if not pending:
+                return False
+            for msg in pending:
                 if (tag_is_prefix and msg.startswith(lookup_tag)) or (
                     not tag_is_prefix and lookup_tag in msg
                 ):
-                    message = msg
-                    found = True
-                    break
-        if message is not None:
-            self.notifs[remote_agent_name].remove(message)
-        return found
+                    pending.remove(msg)
+                    return True
+            return False
 
     def send_notif(
         self,
