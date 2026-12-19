@@ -26,6 +26,8 @@
 #include "backend_aux.h"
 #include "telemetry_event.h"
 
+class nixlXferDescs;
+
 constexpr size_t MAX_TELEMETRY_QUEUE_SIZE = 1000;
 
 // Base backend engine class for different backend implementations
@@ -335,6 +337,17 @@ class nixlBackendEngine {
         cancelXfer(nixlBackendReqH *handle) const {
             NIXL_DEBUG << "backend '" << backendType
                        << "' does not support canceling transfer requests";
+        }
+
+        // postXfer() and estimateXferCost() receive empty lists and use the prepared handle.
+        // Return NIXL_ERR_NOT_FOUND only for missing registrations.
+        [[nodiscard]] virtual nixlXferPrepResult
+        prepXfer(nixl_xfer_op_t operation,
+                 const nixlXferDescs &descs,
+                 const std::string &remote_agent,
+                 nixlBackendReqH *&handle,
+                 const nixl_opt_b_args_t *opt_args = nullptr) const {
+            return {notImplemented(nixl_backend_capability_t::PREP_RAW_DESCS, __func__)};
         }
 };
 #endif

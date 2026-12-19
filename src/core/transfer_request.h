@@ -92,8 +92,24 @@ public:
         return *traceable_.requestIdentity().requestId;
     }
 
+    // Moves the request from its previous monitor, if any, to monitor, or to none with null.
+    void
+    setMonitor(nixlCompletionMonitor::impl *monitor) {
+        if (auto *const prev = nixlMonitoredReqH::setMonitor(monitor)) {
+            prev->detach(this);
+        }
+        if (monitor != nullptr) {
+            monitor->attach(this);
+        }
+    }
+
+    // For the monitor itself, which already dropped the request from its list.
+    void
+    clearMonitor() {
+        (void)nixlMonitoredReqH::setMonitor(nullptr);
+    }
+
     friend class nixlAgent;
-    friend class nixlCompletionMonitor::impl;
 
 private:
     void

@@ -44,6 +44,9 @@ class nixlAgent;
  *        NIXL_SUCCESS, and waits return notifications in send order with a null req.
  *        Their status is that of the local send, which does not confirm remote delivery.
  *        A monitor may be destroyed while its notifications are still being sent.
+ *
+ *        A wait that returns an error, also when a signal interrupts it, leaves completions
+ *        empty and all its requests attached.
  */
 class nixlCompletionMonitor {
 public:
@@ -68,6 +71,12 @@ public:
     size() const noexcept;
 
     /**
+     * @brief  Whether the request is attached to this monitor
+     */
+    [[nodiscard]] bool
+    contains(const nixlXferReqH *req) const noexcept;
+
+    /**
      * @brief  Wait until at least one attached request completes, successfully or not
      *
      * @param  completions   [out] Cleared and then filled with the requests completed so far
@@ -75,10 +84,10 @@ public:
      * @param  timeout       Time limit: the default waits without a limit, and zero or less
      *                       returns what is available without blocking
      * @return nixl_status_t NIXL_SUCCESS if a request completed or no request is attached,
-     *                       NIXL_IN_PROG if the time limit expired or a signal interrupted the
-     *                       wait, or an error code
+     *                       NIXL_IN_PROG on timeout, NIXL_ERR_CANCELED if a signal interrupted
+     *                       the wait, or NIXL_ERR_UNKNOWN on failure
      */
-    nixl_status_t
+    [[nodiscard]] nixl_status_t
     waitAny(std::vector<nixlXferCompletion> &completions,
             std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
 
@@ -90,20 +99,17 @@ public:
      *                       detached from the monitor
      * @param  timeout       Time limit: the default waits without a limit, and zero or less
      *                       returns what is available without blocking
-     * @return nixl_status_t NIXL_SUCCESS if no request remains attached, NIXL_IN_PROG if the
-     *                       time limit expired or a signal interrupted the wait, or an error code
+     * @return nixl_status_t NIXL_SUCCESS if no request remains attached, NIXL_IN_PROG on timeout,
+     *                       NIXL_ERR_CANCELED if a signal interrupted the wait, or
+     *                       NIXL_ERR_UNKNOWN on failure
      */
-    nixl_status_t
+    [[nodiscard]] nixl_status_t
     waitAll(std::vector<nixlXferCompletion> &completions,
             std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
 
-private:
-    friend class nixlAgent;
-    friend class nixlXferReqH;
-    friend class nixlMonitoredReqH;
-
     class impl;
 
+private:
     const std::unique_ptr<impl> impl_;
 };
 

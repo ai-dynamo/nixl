@@ -18,6 +18,8 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include <poll.h>
+#include <pthread.h>
+#include <csignal>
 #include <unistd.h>
 #include <algorithm>
 #include <chrono>
@@ -30,6 +32,7 @@
 #include <optional>
 #include <random>
 #include <sstream>
+#include <thread>
 #include <type_traits>
 
 #include "common.h"
@@ -1919,6 +1922,37 @@ namespace agent {
         monitor_.reset();
         // The backend still holds the callback, which must stay valid
         callbacks_[0]->completed(NIXL_SUCCESS);
+    }
+
+    TEST_F(notifMonitorFixture, InterruptedWaitKeepsTheNotificationsAttached) {
+        holdSends();
+        ASSERT_EQ(send("first"), NIXL_SUCCESS);
+        ASSERT_EQ(send("second"), NIXL_SUCCESS);
+        callbacks_[0]->completed(NIXL_SUCCESS);
+
+        struct sigaction action = {}, previous = {};
+        action.sa_handler = [](int) {};
+        ASSERT_EQ(sigaction(SIGUSR1, &action, &previous), 0);
+        std::jthread sender([waiter = pthread_self()](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                pthread_kill(waiter, SIGUSR1);
+            }
+        });
+        EXPECT_EQ(monitor_->waitAll(completions_, std::chrono::seconds(10)), NIXL_ERR_CANCELED);
+        sender.request_stop();
+        sender.join();
+        ASSERT_EQ(sigaction(SIGUSR1, &previous, nullptr), 0);
+
+        // The send that completed before the signal is put back ahead of the later one
+        EXPECT_TRUE(completions_.empty());
+        EXPECT_EQ(monitor_->size(), 2u);
+
+        callbacks_[1]->completed(NIXL_ERR_REMOTE_DISCONNECT);
+        EXPECT_EQ(monitor_->waitAll(completions_, std::chrono::seconds(10)), NIXL_SUCCESS);
+        EXPECT_THAT(completions_,
+                    testing::ElementsAre(notifCompletion(NIXL_SUCCESS),
+                                         notifCompletion(NIXL_ERR_REMOTE_DISCONNECT)));
     }
 
     TEST_F(notifMonitorFixture, TransferAndNotificationShareTheMonitor) {
