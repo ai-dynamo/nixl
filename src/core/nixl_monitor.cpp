@@ -24,7 +24,7 @@
 #include <sys/eventfd.h>
 
 #include "nixl.h"
-#include "backend/backend_engine.h"
+#include "monitored_request.h"
 #include "transfer_request.h"
 #include "common/nixl_log.h"
 
@@ -57,45 +57,19 @@ nixlCompletionMonitor::waitAll(std::vector<nixlXferCompletion> &completions,
 
 nixlCompletionMonitor::impl::~impl() {
     for (nixlXferReqH *req : handles_) {
-        req->monitor_ = nullptr;
+        req->setMonitor(nullptr);
     }
     for (const auto &notif : notifs_) {
-        notif->detach();
+        notif->setMonitor(nullptr);
     }
 }
 
-nixl_status_t
-nixlCompletionMonitor::impl::genNotif(const nixlBackendEngine &engine,
-                                      const std::string &remote_agent,
-                                      const nixl_blob_t &msg) {
-    auto notif = std::make_shared<nixlNotifReqH>(*this);
-    // Attached before the send starts, so that the destructor can always detach it
-    notifs_.push_back(notif);
-    // The backend can report the send before genNotifWithCallback returns
-    notif->hold(notif);
-    nixl_status_t status;
-    try {
-        status = engine.genNotifWithCallback(remote_agent, msg, *notif);
+void
+nixlMonitoredReqH::completed(nixl_status_t) {
+    const std::lock_guard lock(mutex_);
+    if (monitor_ != nullptr) {
+        monitor_->signal();
     }
-    catch (...) {
-        // A backend throws only before it starts the send, so nothing will call back
-        notif->hold(nullptr);
-        notifs_.pop_back();
-        throw;
-    }
-
-    if (status < 0) {
-        // Nothing to report: the caller gets the error from genNotif
-        notif->hold(nullptr);
-        notifs_.pop_back();
-        return status;
-    }
-
-    if (status != NIXL_IN_PROG) {
-        // The backend does not call back after a final status
-        notif->completed(status);
-    }
-    return NIXL_SUCCESS;
 }
 
 nixl_status_t
@@ -131,7 +105,7 @@ nixlCompletionMonitor::impl::wait(std::vector<nixlXferCompletion> &completions,
             if (status == NIXL_IN_PROG) {
                 return false;
             }
-            req->monitor_ = nullptr;
+            req->setMonitor(nullptr);
             completions.push_back({req, status});
             return true;
         });
@@ -142,6 +116,8 @@ nixlCompletionMonitor::impl::wait(std::vector<nixlXferCompletion> &completions,
             if (status == NIXL_IN_PROG) {
                 break;
             }
+            // Waits for a completion that is still signaling, so the monitor can go away next.
+            notifs_.front()->setMonitor(nullptr);
             completions.push_back({nullptr, status});
             notifs_.pop_front();
         }

@@ -1812,8 +1812,7 @@ namespace agent {
         createBackend(nixl_backend_capability_t capabilities) {
             ON_CALL(engine(), capabilities()).WillByDefault(testing::Return(capabilities));
             nixl_b_params_t params;
-            nixlBackendH *backend = nullptr;
-            ASSERT_EQ(agent_helper_->createBackendWithGMock(params, backend), NIXL_SUCCESS);
+            ASSERT_EQ(agent_helper_->createBackendWithGMock(params, backend_), NIXL_SUCCESS);
             monitor_ = std::make_unique<nixlCompletionMonitor>(*agent_);
             monitored_.monitor = monitor_.get();
         }
@@ -1839,6 +1838,7 @@ namespace agent {
             return agent_->genNotif(local_agent_name, msg, &monitored_);
         }
 
+        nixlBackendH *backend_ = nullptr;
         std::unique_ptr<nixlCompletionMonitor> monitor_;
         nixl_opt_args_t monitored_;
         std::vector<nixlBackendReqCallback *> callbacks_;
@@ -1919,6 +1919,53 @@ namespace agent {
         monitor_.reset();
         // The backend still holds the callback, which must stay valid
         callbacks_[0]->completed(NIXL_SUCCESS);
+    }
+
+    TEST_F(notifMonitorFixture, TransferAndNotificationShareTheMonitor) {
+        selfXferSetup setup;
+        ASSERT_EQ(agent_helper_->initAndRegisterMemory(
+                      setup.localBlob, setup.regDlist, setup.extraParams, backend_),
+                  NIXL_SUCCESS);
+        setup.xferDlist.addDesc(setup.localBlob.getDesc());
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(agent_helper_->createSelfXferReq(setup, req), NIXL_SUCCESS);
+
+        nixlBackendReqCallback *xfer_callback = nullptr;
+        nixl_status_t xfer_status = NIXL_IN_PROG;
+        EXPECT_CALL(engine(), postXfer)
+            .WillOnce([&](const nixl_xfer_op_t &,
+                          const nixl_meta_dlist_t &,
+                          const nixl_meta_dlist_t &,
+                          const std::string &,
+                          nixlBackendReqH *&,
+                          const nixl_opt_b_args_t *args) {
+                xfer_callback = args->callback;
+                return NIXL_IN_PROG;
+            });
+        ON_CALL(engine(), checkXfer).WillByDefault([&](nixlBackendReqH *) { return xfer_status; });
+        ASSERT_EQ(agent_->postXferReq(req, &monitored_), NIXL_IN_PROG);
+        ASSERT_NE(xfer_callback, nullptr);
+        holdSends();
+        ASSERT_EQ(send("msg"), NIXL_SUCCESS);
+        EXPECT_EQ(monitor_->size(), 2u);
+
+        // Both kinds of request wake the monitor through their common base
+        pollfd pfd = {monitor_->fd(), POLLIN, 0};
+        xfer_status = NIXL_SUCCESS;
+        xfer_callback->completed(NIXL_SUCCESS);
+        EXPECT_EQ(poll(&pfd, 1, 0), 1);
+        EXPECT_EQ(monitor_->waitAny(completions_, std::chrono::milliseconds::zero()), NIXL_SUCCESS);
+        EXPECT_THAT(completions_,
+                    testing::ElementsAre(testing::AllOf(
+                        testing::Field(&nixlXferCompletion::req, req),
+                        testing::Field(&nixlXferCompletion::status, NIXL_SUCCESS))));
+
+        callbacks_[0]->completed(NIXL_SUCCESS);
+        EXPECT_EQ(poll(&pfd, 1, 0), 1);
+        EXPECT_EQ(monitor_->waitAll(completions_, std::chrono::milliseconds::zero()), NIXL_SUCCESS);
+        EXPECT_THAT(completions_, testing::ElementsAre(notifCompletion(NIXL_SUCCESS)));
+        EXPECT_EQ(monitor_->size(), 0u);
+        EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
     }
 
     TEST_F(notifMonitorFixture, MonitorOfAnotherAgentIsRejected) {

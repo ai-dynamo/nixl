@@ -105,7 +105,7 @@ public:
 private:
     friend class nixlAgent;
     friend class nixlXferReqH;
-    friend class nixlNotifReqH;
+    friend class nixlMonitoredReqH;
 
     class impl;
 
