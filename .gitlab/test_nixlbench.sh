@@ -110,19 +110,12 @@ else
     echo "Worker without GPU, skipping VRAM tests"
 fi
 
-get_random_tcp_port() {
-    python3 -c "
-import socket
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.bind((\"\", 0))
-print(s.getsockname()[1])
-s.close()
-"
-}
-
 run_nixlbench_two_workers_asio() {
     args="$@"
-    asio_port=$(get_random_tcp_port)
+    # Take the port from the range reserved for this run: an ephemeral port can be
+    # held by another run on the same host, and a worker that fails to bind
+    # connects to it instead, pairing with a worker of the other run
+    asio_port=$(get_next_tcp_port)
     command_line="timeout --signal=INT --kill-after=15s 360s ./bin/nixlbench --runtime_type=ASIO --asio_port=$asio_port $DEFAULT_NB_PARAMS $args"
     parallel --line-buffer --halt now,fail=1 ::: "$command_line" "sleep 4 ; $command_line"
 }
@@ -234,8 +227,8 @@ capture_gpunetio_hang() {
 
 run_nixlbench_two_workers_gpunetio() {
     local benchmark_group port0 port1 command_line
-    # Take the OOB ports from the reserved range: ephemeral ports (get_random_tcp_port) can be
-    # grabbed by lingering sockets of earlier cases before the worker binds, failing with EADDRINUSE.
+    # Take the OOB ports from the reserved range: ephemeral ports can be grabbed by
+    # lingering sockets of earlier cases before the worker binds, failing with EADDRINUSE.
     port0=$(get_next_tcp_port)
     port1=$(get_next_tcp_port)
     benchmark_group=${port0}-$$
