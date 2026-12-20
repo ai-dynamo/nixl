@@ -3,6 +3,10 @@
 # the nightly nixl-ci-build-container job. One matrix cell per target/arch so all images
 # build in parallel with independent status.
 #
+# The nixl cells start from the cached nixl_base image (contrib/Dockerfile's dependency
+# stage), so they only compile NIXL. ci-demo builds and pushes it per arch when the CI
+# files change; the steps themselves push nothing.
+#
 # No base image is passed: both builds use the tag pinned in their own Dockerfile, so the
 # gate exercises the base we actually ship. Overriding it here (it used to pin a DLFW
 # PyTorch image) skipped the torch and DOCA SDK installs that the pinned cuda-dl-base
@@ -20,8 +24,30 @@ kubernetes:
   limits: "{memory: 24Gi, cpu: 12000m}"
   requests: "{memory: 24Gi, cpu: 12000m}"
 
+registry_host: il.artifactory.nvidia.com
+registry_auth: svc-nixl-il-artifactory-token
+registry_path: /sw-nbu-swx-nixl-docker-local/ci
+
+# ci-demo builds the images below outside any step; an entry's credentialsId binds
+# the token around its build, and this hook writes the git config the Dockerfile
+# mounts as the "ghconfig" secret. Left empty when nothing is bound.
+pipeline_on_image_build:
+  run: |
+    #!/bin/bash -e
+    . .ci/scripts/common.sh
+    write_github_gitconfig /tmp/ghconfig
+
 runs_on_dockers:
   - { name: "podman", url: "quay.io/podman/stable:v5.7.1", privileged: true }
+  # nixl_base: cached deps image, never a runner. Built per arch by ci-demo with the
+  # same args the nixl cell passes to build-container.sh for those stages.
+  - {
+      file: 'contrib/Dockerfile',
+      name: "${NIXL_BASE_IMAGE_NAME}",
+      tag: "${CI_IMAGE_TAG}",
+      build_args: '--build-arg ARCH=${arch} --build-arg NPROC=${NPROC} --build-arg UCX_REF=${UCX_VERSION} --build-arg APT_MIRROR=${APT_MIRROR} --target nixl_base --secret id=ghconfig,src=/tmp/ghconfig',
+      credentialsId: 'svc-nixl-github-read-only-token'
+    }
 
 matrix:
   axes:
@@ -37,6 +63,10 @@ env:
   UCX_VERSION: "v1.24.x"
   LOCAL_TAG_BASE: "nixl-ci-pr:build-"
   APT_MIRROR: "https://artifactory.nvidia.com/artifactory/ubuntu-public"
+  # Auto-derived and patched by cidemo-init.sh at CI time from the CI source files;
+  # the "CI_MANAGED" placeholder must not be hand-edited.
+  CI_IMAGE_TAG: "CI_MANAGED"
+  NIXL_BASE_IMAGE_NAME: "nixl-container-pr-base"
 
 taskName: "container-build/${target}/${arch}"
 
@@ -91,6 +121,7 @@ steps:
           # debug + EP exercises the EP device link and the torch-version wheel
           # packaging - the parts most sensitive to build/packaging changes.
           export UCX_REF="$UCX_VERSION"
+          DOCKER_BUILD_EXTRA_ARGS="$DOCKER_BUILD_EXTRA_ARGS --build-arg nixl_base=${registry_host}${registry_path}/${arch}/${NIXL_BASE_IMAGE_NAME}:${CI_IMAGE_TAG}"
           contrib/build-container.sh \
             --tag "${LOCAL_TAG_BASE}${target}-${arch}" --arch "$arch" \
             --build-type debug --no-cache --apt-mirror "$APT_MIRROR"

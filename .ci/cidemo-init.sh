@@ -10,6 +10,7 @@ CI_FILES=(
     ".ci/dockerfiles/Dockerfile.build_helper"
     ".gitlab/build.sh"
     ".ci/scripts/common.sh"
+    "contrib/Dockerfile"
     "contrib/Dockerfile.manylinux"
     "contrib/doca.env"
 )
@@ -27,6 +28,7 @@ YAML_FILES=(
     ".ci/jenkins/lib/test-vr-ep-matrix.yaml"
     ".ci/jenkins/lib/test-sanitizer-matrix.yaml"
     ".ci/jenkins/lib/build-wheel-matrix.yaml"
+    ".ci/jenkins/lib/build-container-pr-matrix.yaml"
 )
 
 # Derive the tag from the most recent commit that touched any CI file.
