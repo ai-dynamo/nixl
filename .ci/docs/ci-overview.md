@@ -443,6 +443,8 @@ Every Slurm pipeline's allocation step waits for resources (`SLURM_IMMEDIATE_TIM
 
 The dlcluster jobs (`nixl-ci-dl-gpu`, `nixl-ci-dl-gpu-ep`, `nixl-ci-gpu-vr`, `nixl-ci-gpu-vr-ep` and the aarch64 sanity of `nixl-ci-build-wheel`) wait up to 115h (114h for the EP jobs) with `timeout_minutes: 7080` (118h). Blossom kills a pod after 120h, and ci-demo sets each pod's `activeDeadlineSeconds` to `timeout_minutes` plus 10 minutes, so `timeout_minutes` must stay below 7190. A node maintenance can still kill a pod earlier. The scctl jobs (`nixl-ci-gpu`, `nixl-ci-test-llm-container`) wait up to 4h (`14400`).
 
+While a dlcluster allocation waits, it reports to the PR every hour (`queueReportEvery: "3600"`, swx-jenkins-lib `slurm.allocation()`): one PR comment, posted as `svc-nixl-github-token` and updated in place, has a row per queued allocation with its pipeline link, queue position (its place among the partition's pending jobs that wait for a slot, in Slurm priority order, from `squeue`), time waited and Slurm pending reason. A row turns to "got a slot" or "ended without a slot" when the wait is over, and a newer build of a job replaces the rows of its older builds. Builds without a PR (nightly, manual runs) post nothing. The scctl jobs do not report: the library reads the queue over SSH only.
+
 `nixl-ci-nightly` does not wait that long: a leg still queued at its 540-min fan-out timeout is aborted, so nightly runs do not pile up across days.
 
 When changing `SLURM_IMMEDIATE_TIMEOUT`, change `timeout_minutes` by the same amount.
