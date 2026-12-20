@@ -102,7 +102,8 @@ Example:
 scripts/scrape.sh capture.prom 0.5 init=127.0.0.1:19090 tgt=<target-ip>:19091 &
 # ... run the workload ...
 kill %1
-python3 scripts/nixl_telemetry.py capture.prom --agent initiator
+python3 scripts/nixl_telemetry.py capture.prom    # every active agent, headed `## <label>/<agent_name>`
+python3 scripts/nixl_telemetry.py capture.prom --agent <initiator agent_name>   # nixlbench: initiator
 ```
 
 If nothing is running, do the static checks first (`UCX_*`/`NIXL_*` env, UCX
@@ -141,7 +142,7 @@ times, and the confirming fact.
 | Script | Inputs and output |
 |---|---|
 | `scripts/scrape.sh` | Interval and `label=host:port` exporters; appends timestamped Prometheus scrapes to a capture file. |
-| `scripts/nixl_telemetry.py` | Capture file plus optional `--agent`, `--block`; prints initiator medians (GB/s, xfer/post times, drops, `zero_progress_windows`). Run with `python3 scripts/nixl_telemetry.py <capture.prom> --agent initiator`. |
+| `scripts/nixl_telemetry.py` | Capture file plus optional `--agent`, `--block`; prints initiator medians (GB/s, xfer/post times, drops, `zero_progress_windows`). Run without `--agent` to list agents, then `--agent <initiator agent_name>` (nixlbench names it `initiator`; match is exact). |
 
 ## Examples
 

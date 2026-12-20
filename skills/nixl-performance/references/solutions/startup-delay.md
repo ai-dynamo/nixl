@@ -20,9 +20,11 @@
 ## Checks
 
 1. Lifecycle fields from telemetry: `seen_s`, `registered_s`, `first_tx_s` (first
-   TX or RX). They count from the first scrape, not process start: if scraping
-   began after the agents were up, they read ~0 and cannot rule out a delay.
-   Start the scraper before the workload, or use application log timestamps.
+   TX or RX). They count from the first scrape, not process start. Events
+   already past at the first scrape read ~0; later events read their offset
+   from that scrape, but the time before it is never measured, so a late
+   capture cannot rule out a delay. Start the scraper before the workload, or
+   use application log timestamps.
 2. `AnonHugePages` / `Rss` in smaps_rollup; THP sysfs ([collection](../shared/collection.md) §5).
 
 ## Fix / next

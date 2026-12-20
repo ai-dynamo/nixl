@@ -4,7 +4,7 @@ Hang/fail / zero-byte examples belong in nixl-install transfer-path, not here.
 
 ## 1. "Bandwidth halves for a while, then recovers"
 
-`nixl_telemetry.py capture.prom --agent initiator` (1 MiB, batch 1):
+`nixl_telemetry.py capture.prom --agent initiator` (nixlbench's initiator agent name; 1 MiB, batch 1):
 
 ```
 GBps_median = 10.508
