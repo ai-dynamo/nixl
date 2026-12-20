@@ -21,6 +21,7 @@ public:
     struct Args {
         // Templated arguments
         bool use_expanded_layout, allow_multiple_reduction, direct_only;
+        bool cache_peer_bases;
         int num_channels_per_sm;
         int num_max_scaleup_ranks;
         int hidden;
@@ -41,9 +42,6 @@ public:
     };
 
     static std::string generate_impl(const Args& args) {
-        // Specialize on the dispatch handle's token capacity, which is fixed during graph replay.
-        constexpr int kSmallHybridCapacity = 512;
-        const bool use_small_hybrid_capacity = not args.direct_only and args.num_max_tokens_per_rank <= kSmallHybridCapacity;
         return absl::StrFormat(R"(
 #include <nixl_ep_v2/impls/adaptive/combine.cuh>
 
@@ -62,7 +60,7 @@ static void __instantiate_kernel() {
                            args.num_topk,
                            args.num_timeout_cycles,
                            args.launch_args.num_threads / 32,
-                           use_small_hybrid_capacity ? "true" : "false");
+                           args.cache_peer_bases ? "true" : "false");
     }
 
     static void launch_impl(jit::KernelHandle kernel, const jit::LaunchConfigHandle& config, Args args) {
@@ -84,7 +82,7 @@ static void launch_combine(void* x,
                            int* channel_linked_list,
                            layout::CombineRecvBuffers buffer, void* send_buffer,
                            const topology::EPTopology* topology,
-                           int num_reduced_tokens, int num_max_tokens_per_rank,
+                           int num_reduced_tokens, int num_combined_tokens, int num_max_tokens_per_rank,
                            int hidden,
                            int num_topk,
                            int64_t num_timeout_cycles,
@@ -105,10 +103,12 @@ static void launch_combine(void* x,
 
     // Generate, build and launch
     const auto num_threads = num_warps * 32;
+    constexpr int kPeerCacheThreshold = 512;
     const CombineRuntime::Args args = {
         .use_expanded_layout = use_expanded_layout,
         .allow_multiple_reduction = allow_multiple_reduction,
         .direct_only = direct_only,
+        .cache_peer_bases = not direct_only and num_combined_tokens <= kPeerCacheThreshold,
         .num_channels_per_sm = num_channels_per_sm,
         .num_max_scaleup_ranks = num_max_scaleup_ranks,
         .hidden = hidden,

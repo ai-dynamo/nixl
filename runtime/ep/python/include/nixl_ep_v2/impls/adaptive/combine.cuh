@@ -24,7 +24,7 @@ template <bool kUseExpandedLayout, bool kAllowMultipleReduction, bool kDirectOnl
           int kNumTopk,
           int64_t kNumTimeoutCycles,
           int kNumWarps,
-          bool kUseSmallHybridCapacity = false,
+          bool kCachePeerBases = false,
           int kNumScaleupRanksPerLane = math::constexpr_ceil_div(kNumMaxScaleupRanks, 32),
           int kNumScaleupUpdateInterval = 3,
           int kNumScaleupWarps = kNumChannelsPerSM,
@@ -328,9 +328,9 @@ adaptive_combine_impl(nv_bfloat16* x,
         if (use_scaleup_rank_layout)
             scaleup_buffer = scaleup_buffer.get_rank_buffer(scaleup_rank_idx);
 
-        // Cache the committed peer bases in lane registers for the small-capacity path.
+        // Cache the committed peer bases in lane registers for small batches.
         unsigned long long scaleup_peer_bases[kNumScaleupRanksPerLane] = {};
-        if constexpr (kUseSmallHybridCapacity) {
+        if constexpr (kCachePeerBases) {
             #pragma unroll
             for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
                 const int peer = j * 32 + lane_idx;
@@ -465,7 +465,7 @@ adaptive_combine_impl(nv_bfloat16* x,
                             .get_token_buffer(src_scaleout_rank_idx * num_max_tokens_per_rank + src_token_idx);
                     }
                 }();
-                if constexpr (kUseSmallHybridCapacity) {
+                if constexpr (kCachePeerBases) {
                     token_buffer.set_base_ptr(scaleup_row_ptr(token_buffer.get_base_ptr(), dst_scaleup_rank_idx));
                 } else {
                     token_buffer.set_base_ptr(transport.get_p2p_ptr(
@@ -512,7 +512,7 @@ adaptive_combine_impl(nv_bfloat16* x,
 
                         // The cached lookup uses warp shuffles, so every lane must reach it.
                         uint8_t* dst_ptr = nullptr;
-                        if constexpr (kUseSmallHybridCapacity) {
+                        if constexpr (kCachePeerBases) {
                             const auto dst_token_buffer = scaleup_buffer
                                 .get_rank_buffer(k)
                                 .get_token_buffer(src_scaleout_rank_idx * num_max_tokens_per_rank + src_token_idx);
@@ -527,7 +527,7 @@ adaptive_combine_impl(nv_bfloat16* x,
                             ptx::mbarrier_wait_and_flip_phase(mbarrier_ptr, phase);
 
                             // Store
-                            if constexpr (kUseSmallHybridCapacity) {
+                            if constexpr (kCachePeerBases) {
                                 ptx::tma_store_1d(dst_ptr, tma_buffer.get_base_ptr(), token_layout.get_num_bytes<false>());
                             } else {
                                 const auto dst_token_buffer = scaleup_buffer
