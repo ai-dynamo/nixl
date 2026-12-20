@@ -89,6 +89,22 @@
       }
     },
     {
+      "//": "Dev PyPI wheels — older than 1 week",
+      "aql": {
+        "items.find": {
+          "$and": [
+            { "repo": "sw-nbu-swx-nixl-pypi-local" },
+            { "path": { "$match": "dev/**" } },
+            { "$or": [
+              { "name": { "$match": "*.whl" } },
+              { "name": "build-manifest.json" }
+            ]},
+            { "modified": { "$before": "1w" } }
+          ]
+        }
+      }
+    },
+    {
       "//": "Staging PyPI wheels — older than 2 days",
       "aql": {
         "items.find": {

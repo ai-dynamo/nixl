@@ -62,6 +62,23 @@ fi
   echo "BASE_IMAGE_TAG_DEFAULT=$(dockerfile_arg_default BASE_IMAGE_TAG)"
 } > cell.env
 
+# PUBLISH_DIR=dev: stamp a PEP 440 dev version, unique per build, into the
+# clone. pyproject.toml versions the backend wheel; meson.build versions
+# the meta wheel and its pin on the backend, so both must match.
+if [ "${PUBLISH_DIR:-}" = "dev" ]; then
+  BASE_VERSION="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' nixl-src/pyproject.toml | head -1)"
+  [[ "${BASE_VERSION}" =~ ^[0-9]+(\.[0-9]+)*$ ]] \
+    || { echo "ERROR: cannot read a release version from pyproject.toml (got '${BASE_VERSION}')"; exit 1; }
+  DEV_VERSION="${BASE_VERSION}.dev${BUILD_NUMBER}"
+  BASE_RE="${BASE_VERSION//./\\.}"
+  sed -i "s/^version = \"${BASE_RE}\"\$/version = \"${DEV_VERSION}\"/" nixl-src/pyproject.toml
+  sed -i "s/^\(project('nixl',.*version: '\)${BASE_RE}'/\1${DEV_VERSION}'/" nixl-src/meson.build
+  grep -q "^version = \"${DEV_VERSION}\"\$" nixl-src/pyproject.toml \
+    && grep -q "^project('nixl',.*version: '${DEV_VERSION}'" nixl-src/meson.build \
+    || { echo "ERROR: could not stamp ${DEV_VERSION} into pyproject.toml and meson.build"; exit 1; }
+  echo "Dev build: NIXL version ${DEV_VERSION}"
+fi
+
 cd nixl-src
 BUILD_NIXL_EP_RUNTIME=true ./contrib/build-container.sh \
   --wheel-base "manylinux_${manylinux}" \
