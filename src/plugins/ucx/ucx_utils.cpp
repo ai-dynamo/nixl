@@ -1049,7 +1049,56 @@ nixlUcxWorker::regAmCallback(nixl::ucx::am_cb_op_t msg_id, ucp_am_recv_callback_
 
 unsigned
 nixlUcxWorker::progress() {
-    return ucp_worker_progress(worker.get());
+    const unsigned count = ucp_worker_progress(worker.get());
+    if (hasPending_.load(std::memory_order_acquire)) [[unlikely]] {
+        completePending();
+    }
+    return count;
+}
+
+void
+nixlUcxWorker::addPending(nixlUcxPendingCompletion &completion) {
+    const std::lock_guard lock(pendingMutex_);
+    completion.nextPending_ = pending_;
+    pending_ = &completion;
+    hasPending_.store(true, std::memory_order_release);
+}
+
+void
+nixlUcxWorker::removePending(nixlUcxPendingCompletion &completion) {
+    const std::lock_guard lock(pendingMutex_);
+    for (nixlUcxPendingCompletion **link = &pending_; *link != nullptr;
+         link = &(*link)->nextPending_) {
+        if (*link == &completion) {
+            *link = completion.nextPending_;
+            break;
+        }
+    }
+    hasPending_.store(pending_ != nullptr, std::memory_order_release);
+}
+
+void
+nixlUcxWorker::completePending() {
+    for (;;) {
+        nixlUcxPendingCompletion *ready = nullptr;
+        {
+            const std::lock_guard lock(pendingMutex_);
+            for (nixlUcxPendingCompletion **link = &pending_; *link != nullptr;
+                 link = &(*link)->nextPending_) {
+                if ((*link)->ready()) {
+                    ready = *link;
+                    *link = ready->nextPending_;
+                    break;
+                }
+            }
+            hasPending_.store(pending_ != nullptr, std::memory_order_release);
+        }
+        if (ready == nullptr) {
+            return;
+        }
+        // Without the lock: complete() may post a notification
+        ready->complete();
+    }
 }
 
 void
