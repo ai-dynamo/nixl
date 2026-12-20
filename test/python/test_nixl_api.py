@@ -13,10 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import contextlib
 import gc
 import os
 import re
+import select
+import signal
 import tempfile
 import time
 import uuid
@@ -30,6 +33,7 @@ import nixl._utils as utils
 from nixl._api import (
     nixl_agent,
     nixl_agent_config,
+    nixl_completion_monitor,
     nixl_thread_sync_t,
     nixl_xfer_handle,
 )
@@ -211,9 +215,24 @@ def test_invalid_plugin_name(one_agent):
 
     backend_mems = one_agent.get_backend_mem_types("UVX")
     backend_params = one_agent.get_backend_mem_types("UVX")
+    backend_capabilities = one_agent.get_backend_capabilities("UVX")
 
     assert len(plugin_mems) == 0 and len(plugin_params) == 0
     assert len(backend_mems) == 0 and len(backend_params) == 0
+    assert len(backend_capabilities) == 0
+
+
+def test_backend_capabilities(one_agent, backend_name):
+    expected = {
+        "UCX": ["REMOTE", "LOCAL", "NOTIF", "TRACE_CONTEXT"],
+        "LIBFABRIC": ["REMOTE", "LOCAL", "NOTIF"],
+        "POSIX": ["LOCAL"],
+    }
+    capabilities = one_agent.get_backend_capabilities(backend_name)
+
+    # Every backend supports operations within or across agents.
+    assert capabilities
+    assert set(expected.get(backend_name, [])) <= set(capabilities)
 
 
 def test_invalid_backend_name_creation(one_agent):
@@ -250,6 +269,16 @@ def test_remove_remote_agent_status(two_agents):
     # Other failures raise
     with pytest.raises(bindings.nixlInvalidParamError):
         agent1.remove_remote_agent(agent1.name)
+
+
+def test_notification_backend_suggests_advertised_name(one_agent, backend_name):
+    with pytest.raises(KeyError, match="Did you mean"):
+        one_agent.get_new_notifs(backends=[f" {backend_name.lower()} "])
+
+
+def test_backend_handles_deduplicate_repeated_name(one_agent, backend_name):
+    handle = one_agent.backends[backend_name]
+    assert one_agent._backend_handles([backend_name, backend_name]) == [handle]
 
 
 @pytest.mark.timeout(5, func_only=True)
@@ -289,6 +318,26 @@ def test_notification_is_consumed_once(
     assert not agent2.check_remote_xfer_done(
         agent1.name, lookup_tag, tag_is_prefix=tag_is_prefix
     )
+
+
+@pytest.mark.timeout(5, func_only=True)
+def test_notification_from_loaded_remote_agent(two_agents):
+    sender, receiver = two_agents
+    receiver_id = sender.add_remote_agent(receiver.get_agent_metadata())
+    sender_id = receiver.add_remote_agent(sender.get_agent_metadata())
+    try:
+        tag = b"done"
+        sender.send_notif(receiver_id, tag)
+        deadline = time.monotonic() + 4
+        while tag not in receiver.update_notifs().get(sender.name, []):
+            assert time.monotonic() < deadline, "notification did not arrive"
+            time.sleep(0.001)
+        assert not receiver.check_remote_xfer_done(b"\xff", tag)
+        assert receiver.check_remote_xfer_done(sender_id, tag)
+        assert not receiver.check_remote_xfer_done(sender.name, tag)
+    finally:
+        receiver.remove_remote_agent(sender_id)
+        sender.remove_remote_agent(receiver_id)
 
 
 def test_improper_get_xfer_descs(one_empty_agent, one_reg_list):
@@ -815,8 +864,8 @@ def _xfer_handle(backend_name, prepped=False):
         agent.remove_remote_agent(target.name)
 
 
-def _post_to_done(agent, handle):
-    state = agent.transfer(handle)
+def _post_to_done(agent, handle, monitor=None):
+    state = agent.transfer(handle, monitor=monitor)
     deadline = time.monotonic() + 5
     while state == "PROC" and time.monotonic() < deadline:
         state = agent.check_xfer_state(handle)
@@ -840,20 +889,31 @@ def test_xfer_trace_info_without_tracing(monkeypatch, backend_name):
 @requires_nvtx_plugin
 def test_xfer_trace_info_counts_posts(monkeypatch, backend_name):
     monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
-    monkeypatch.setenv("NIXL_TRACE_SAMPLE_RATIO", "0")
+    monkeypatch.setenv("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1")
+    monkeypatch.setenv("NIXL_TRACE_SAMPLE_RATIO", "1")
     with _xfer_handle(backend_name) as (agent, handle):
-        request_id, execution, traceparent = _trace_info(agent, handle)
+        request_id, execution, _ = _trace_info(agent, handle)
         assert request_id != 0 and execution == 0
-        match = _TRACEPARENT.fullmatch(traceparent)
-        assert match and match["flags"] == "02"
         for expected in (1, 2):
             _post_to_done(agent, handle)
-            assert _trace_info(agent, handle) == (request_id, expected, traceparent)
+            assert _trace_info(agent, handle)[:2] == (request_id, expected)
+
+
+@requires_nvtx_plugin
+def test_xfer_trace_info_unsampled_request_has_none(monkeypatch, backend_name):
+    monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
+    monkeypatch.setenv("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1")
+    monkeypatch.setenv("NIXL_TRACE_SAMPLE_RATIO", "0")
+    with _xfer_handle(backend_name) as (agent, handle):
+        assert agent.get_xfer_trace_info(handle) is None
+        _post_to_done(agent, handle)
+        assert agent.get_xfer_trace_info(handle) is None
 
 
 @requires_nvtx_plugin
 def test_xfer_trace_info_prepped_handle(monkeypatch, backend_name):
     monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
+    monkeypatch.setenv("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1")
     with _xfer_handle(backend_name, prepped=True) as (agent, handle):
         request_id, execution, _ = _trace_info(agent, handle)
         assert request_id != 0 and execution == 0
@@ -864,6 +924,7 @@ def test_xfer_trace_info_prepped_handle(monkeypatch, backend_name):
 @requires_nvtx_plugin
 def test_xfer_trace_info_sampled_posts_differ(monkeypatch, backend_name):
     monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
+    monkeypatch.setenv("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1")
     monkeypatch.setenv("NIXL_TRACE_SAMPLE_RATIO", "1")
     with _xfer_handle(backend_name) as (agent, handle):
         posts = []
@@ -879,6 +940,7 @@ def test_xfer_trace_info_sampled_posts_differ(monkeypatch, backend_name):
 @requires_nvtx_plugin
 def test_xfer_trace_info_after_release(monkeypatch, backend_name):
     monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
+    monkeypatch.setenv("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1")
     with _xfer_handle(backend_name) as (agent, handle):
         assert agent.get_xfer_trace_info(handle) is not None
         agent.release_xfer_handle(handle)
@@ -888,6 +950,7 @@ def test_xfer_trace_info_after_release(monkeypatch, backend_name):
 @requires_nvtx_plugin
 def test_xfer_trace_info_is_a_read_only_snapshot(monkeypatch, backend_name):
     monkeypatch.setenv("NIXL_TRACE_BACKENDS", "nvtx")
+    monkeypatch.setenv("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1")
     with _xfer_handle(backend_name) as (agent, handle):
         _post_to_done(agent, handle)
         info = agent.get_xfer_trace_info(handle)
@@ -921,7 +984,7 @@ def test_leaked_xfer_handle_is_queued_on_the_agent(one_empty_agent, monkeypatch)
     """
 
     class FailingNative:
-        def createXferReq(self, *args):
+        def createXferReq(self, *args, **kwargs):
             return 0xDEAD
 
         def releaseXferReq(self, handle):
@@ -938,3 +1001,188 @@ def test_leaked_xfer_handle_is_queued_on_the_agent(one_empty_agent, monkeypatch)
         # 0xDEAD is not a real request, so the agent's destructor must not
         # hand it to the native release once the real agent is back.
         one_empty_agent._leaked_xfer_handles.clear()
+
+
+def test_cancel_xfer_handle_returns_nothing(backend_name):
+    with _xfer_handle(backend_name) as (agent, handle):
+        state = agent.transfer(handle)
+        if state == "PROC":
+            # No plugin cancels yet, so the transfer still completes.
+            assert agent.cancel_xfer_handle(handle) is None
+        deadline = time.monotonic() + 5
+        while state == "PROC" and time.monotonic() < deadline:
+            state = agent.check_xfer_state(handle)
+        assert state == "DONE"
+        agent.release_xfer_handle(handle)
+        with pytest.raises(bindings.nixlInvalidParamError):
+            agent.cancel_xfer_handle(handle)
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("prepped", [False, True])
+@pytest.mark.parametrize("wait", ["wait_any", "wait_all"])
+def test_completion_monitor_wait(backend_name, prepped, wait):
+    """A wait returns the posted handle once, also when it is posted again."""
+    if backend_name != "UCX":
+        pytest.skip("completion monitors are supported by UCX only")
+    with _xfer_handle(backend_name, prepped) as (agent, handle):
+        monitor = nixl_completion_monitor(agent)
+        assert monitor.fd() >= 0
+        assert getattr(monitor, wait)(timeout_ms=0) == []
+        for _ in range(2):
+            agent.transfer(handle, monitor=monitor)
+            assert monitor.size() == 1
+            completions = getattr(monitor, wait)(timeout_ms=5000)
+            assert len(completions) == 1
+            assert completions[0][0] is handle
+            assert completions[0][1] == "DONE"
+            assert monitor.size() == 0
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("action", ["release", "switch"])
+def test_completion_monitor_detach_before_wait(backend_name, action):
+    if backend_name != "UCX":
+        pytest.skip("completion monitors are supported by UCX only")
+    with _xfer_handle(backend_name) as (agent, handle):
+        monitor = nixl_completion_monitor(agent)
+        _post_to_done(agent, handle, monitor)
+        assert monitor.size() == 1
+        if action == "release":
+            handle.release()
+        else:
+            other = nixl_completion_monitor(agent)
+            agent.transfer(handle, monitor=other)
+            assert other.wait_all(timeout_ms=5000) == [(handle, "DONE")]
+        assert monitor.size() == 0
+        assert not monitor._handles
+        assert monitor.wait_any(timeout_ms=0) == []
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("detached", [False, True])
+def test_completion_monitor_failed_repost(backend_name, monkeypatch, detached):
+    if backend_name != "UCX":
+        pytest.skip("completion monitors are supported by UCX only")
+    with _xfer_handle(backend_name) as (agent, handle):
+        monitor = nixl_completion_monitor(agent)
+        agent.transfer(handle, monitor=monitor)
+
+        def fail_post(*args):
+            if detached:
+                # Simulate a backend failure after C++ detached the old request.
+                assert monitor._monitor.waitAll(5000)
+            raise bindings.nixlBackendError("repost failed")
+
+        monkeypatch.setattr(bindings.nixlAgent, "postXferReq", fail_post)
+        with pytest.raises(bindings.nixlBackendError, match="repost failed"):
+            agent.transfer(handle)
+        if detached:
+            assert not monitor._handles
+        else:
+            assert monitor.wait_all(timeout_ms=5000) == [(handle, "DONE")]
+
+
+@pytest.mark.timeout(10)
+def test_completion_monitor_interrupted_post(backend_name, monkeypatch):
+    """A signal handler that raises right after the post does not lose the transfer."""
+    if backend_name != "UCX":
+        pytest.skip("completion monitors are supported by UCX only")
+    with _xfer_handle(backend_name) as (agent, handle):
+        monitor = nixl_completion_monitor(agent)
+        post = bindings.nixlAgent.postXferReq
+
+        def interrupted_post(*args):
+            post(*args)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(bindings.nixlAgent, "postXferReq", interrupted_post)
+        with pytest.raises(KeyboardInterrupt):
+            agent.transfer(handle, monitor=monitor)
+        assert monitor.wait_all(timeout_ms=5000) == [(handle, "DONE")]
+
+
+@pytest.mark.timeout(10, method="thread")
+def test_completion_monitor_interrupted_wait_all(backend_name, monkeypatch):
+    if backend_name != "UCX":
+        pytest.skip("completion monitors are supported by UCX only")
+
+    # TCP reads stay pending until we progress the target.
+    monkeypatch.setenv("NIXL_UCX_TLS", "tcp,cuda_copy")
+    agent = nixl_agent(str(uuid.uuid4()))
+    target = nixl_agent(str(uuid.uuid4()), nixl_agent_config(enable_prog_thread=False))
+    src, dst = torch.ones(1), torch.zeros(3, 1)
+    target.register_memory(src)
+    agent.register_memory(dst)
+    agent.add_remote_agent(target.get_agent_metadata())
+    monitor = nixl_completion_monitor(agent)
+    remote = agent.get_xfer_descs(src)
+    first, second, third = (
+        agent.initialize_xfer("READ", agent.get_xfer_descs(buf), remote, target.name)
+        for buf in dst
+    )
+
+    def finish(handle):
+        while agent.check_xfer_state(handle) == "PROC":
+            target.get_new_notifs()
+
+    agent.transfer(first, monitor=monitor)
+    finish(first)
+    for handle in (second, third):
+        assert agent.transfer(handle, monitor=monitor) == "PROC"
+    assert monitor.size() == 3
+
+    previous = signal.signal(signal.SIGALRM, signal.default_int_handler)
+    timer = signal.setitimer(signal.ITIMER_REAL, 0.02)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            monitor.wait_all(timeout_ms=1000)
+        assert monitor.size() == 3
+        assert select.select([monitor], [], [], 0)[0] == [monitor]
+
+        ticks = []
+        signal.signal(signal.SIGALRM, lambda *_: ticks.append(True))
+        start = time.monotonic()
+        signal.setitimer(signal.ITIMER_REAL, 0.02, 0.02)
+        assert monitor.wait_all(timeout_ms=100) == [(first, "DONE")]
+        assert ticks and time.monotonic() - start >= 0.1
+        assert monitor.size() == 2
+        assert monitor.wait_any(timeout_ms=0) == []
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        signal.setitimer(signal.ITIMER_REAL, *timer)
+        finish(second)
+        finish(third)
+    assert set(monitor.wait_any(timeout_ms=0)) == {(second, "DONE"), (third, "DONE")}
+    assert monitor.size() == 0
+    for handle in (first, second, third):
+        handle.release()
+    agent.remove_remote_agent(target.name)
+
+
+@pytest.mark.timeout(10)
+def test_completion_monitor_asyncio(backend_name):
+    """An event loop waits on the monitor fd and collects without blocking."""
+    if backend_name != "UCX":
+        pytest.skip("completion monitors are supported by UCX only")
+
+    async def post_and_wait(agent, handle, monitor):
+        readable = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        loop.add_reader(monitor, readable.set)
+        try:
+            agent.transfer(handle, monitor=monitor)
+            completions = []
+            while not completions:
+                await asyncio.wait_for(readable.wait(), timeout=5)
+                readable.clear()
+                completions = monitor.wait_any(timeout_ms=0)
+            return completions
+        finally:
+            loop.remove_reader(monitor)
+
+    with _xfer_handle(backend_name) as (agent, handle):
+        monitor = nixl_completion_monitor(agent)
+        assert asyncio.run(post_and_wait(agent, handle, monitor)) == [(handle, "DONE")]
+        assert monitor.size() == 0

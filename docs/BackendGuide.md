@@ -31,8 +31,6 @@ Note that plugin implementation is in C++ to achieve SOL, and the header files f
 
 NIXL implements a modular plugin architecture where each backend is encapsulated within a library that exposes its features through the SB API, such as [UCX](https://github.com/ai-dynamo/nixl/tree/main/src/plugins/ucx), [GPUDirect Storage (GDS)](https://github.com/ai-dynamo/nixl/tree/main/src/plugins/cuda_gds), or any other custom implementation. The Plugin Manager component within NIXL handles discovery, loading, and instantiation of backend plugins, whether they are dynamically loaded or statically built into the NIXL library. Each plugin needs to implement the SB API, as well as a few methods for the plugin manager, which are discussed in the following sections.
 
-Note that some of the methods in the SB API are not necessary to be implemented, for instance if a backend does not support notifications, it can indicate it through supportsNotif() method, and if it returns false, the agent will not send requests with notifications to this backend. There are 5 such capability indicators, which are detailed further and which APIs are required to be implemented for each of them.
-
 ![NIXL SB API](figures/nixl_sb_api.png)
 
 ## The South Bound API
@@ -48,15 +46,15 @@ The key/value parameters are a map of strings to byte arrays that are passed fro
 
 ### Capability Indicators:
 
-* supportsLocal(): Indicates if the backend supports transfers within a node
-* supportsRemote(): Indicates if the backend supports transfers across nodes
-* supportsNotif(): Indicates if the backend supports notifications
-* getSupportedMems(): Indicates memory types supported by the backend
-* supportsCapability(): Indicates if the backend has a capability from `nixl_backend_capability_t`. A backend passes its capabilities, combined with `|`, to the `nixlBackendEngine` constructor; none are set by default
-  * `LOCAL`, `REMOTE`, `NOTIF`: the values that supportsLocal(), supportsRemote() and supportsNotif() return by default, so a backend does not need to override these methods
-  * `TRACE_CONTEXT`: the backend carries a request's trace context to its peer. Only in-tree plugins can implement it, since the trace context type is internal
+A backend passes its capabilities from `nixl_backend_capability_t`, combined with `|`, to the `nixlBackendEngine` constructor; none are set by default. Their meaning is described in `src/api/cpp/nixl_types.h`. Applications read them through `nixlAgent::getBackendCapabilities()`, which returns the backend's getCapabilities(), so they should describe the backend's current configuration.
 
-Based on the first 3 methods (supports*), the required methods to be implemented change. For instance, UCX backend implements all as it supports all scenarios, while GDS backend only has supportsLocal, detailed more in Example implementations. Note that a network backend must have supportsRemote and supportsNotif to be set to true, and preferably supportsLocal also to true, so another backend doesn't need to be involved for local transfers. For a storage backend, it should have supportsLocal and supportsNotif is optional.
+In addition, `getSupportedMems()` indicates the memory types supported by the backend.
+Set `TRANSFORM` in the engine's capability mask if its transfers change the data representation.
+NIXL only selects these engines when the caller provides an explicit backend hint.
+
+In-tree plugins that pass the request's [trace context](tracing.md#backend-phases) to the peer set `TRACE_CONTEXT`.
+
+Based on the `LOCAL`, `REMOTE` and `NOTIF` capabilities, the required methods to be implemented change. Note that a network backend must have the `REMOTE` and `NOTIF` capabilities, and preferably `LOCAL` as well, so another backend doesn't need to be involved for local transfers. For a storage backend, it should have `LOCAL`, and `NOTIF` is optional.
 
 ### Connection Management:
 
@@ -65,9 +63,9 @@ Based on the first 3 methods (supports*), the required methods to be implemented
 * getConnInfo(): Provides connection information in form of a serialized byte array for remote agents
 * loadRemoteConnInfo(): Loads connection information (byte array) received from a remote agent
 
-Some backends require a self connection for loopback, so connect and disconnect is always required, as a backend either supports local or remote communication, or both. However, getConnInfo and loadRemoteConnInfo are required only if supportsRemote is set.
+Some backends require a self connection for loopback, so connect and disconnect is always required, as a backend either supports local or remote communication, or both. However, getConnInfo and loadRemoteConnInfo are required only if the backend has the `REMOTE` capability.
 
-Note that loadRemoteConnInfo does not initiate the connection, if the user wants to pre-establish the connection before the first transfer, there will be a call to the connect method. Another option when connect is called is when the backend has supportsLocal and a connection to the agent itself is called right after instantiation. During the time of the first transfer to an agent, if the connection was not pre-established, the backend should make the connection, either in prepXfer() or postXfer().
+Note that loadRemoteConnInfo does not initiate the connection, if the user wants to pre-establish the connection before the first transfer, there will be a call to the connect method. Another option when connect is called is when the backend has the `LOCAL` capability and a connection to the agent itself is called right after instantiation. During the time of the first transfer to an agent, if the connection was not pre-established, the backend should make the connection, either in prepXfer() or postXfer().
 
 ### Memory Management:
 
@@ -90,27 +88,53 @@ pre-opened fd; see [`src/utils/file/README.md`](../src/utils/file/README.md#path
 
 Similar to registration, each backend can make a class that inherits from nixlBackendMD to store remote identifiers in a deserialized form from the byte array, achieved by loadRemoteMD. For case of local transfers, the serialization/deserialization part is skipped, so loadLocalMD generates a pointer to an object for the remote identifier, or can output the input pointer for the registered memory.
 
-getPublicData and loadRemoteMD are required if backend supportsRemote, and loadLocalMD is required if backend supportsLocal, and unloadMD is required in all cases to release the deserialized remote identifier object.
+getPublicData and loadRemoteMD are required if the backend has the `REMOTE` capability, and loadLocalMD is required if it has the `LOCAL` capability, and unloadMD is required in all cases to release the deserialized remote identifier object.
 
 ### Transfer Operations:
 
 * prepXfer(): Given a descriptor list on each side, read or write operation, and remote agent name (can be loopback to itself if supported), any preparation for a transfer can be performed here, generating a pointer nixlBackendReqH that is a base class to be inherited by the backend for storing state of transfer request.
+  With `PREP_RAW_DESCS`, `makeXferReq()` is zero-copy: the agent does not build the intermediate
+  descriptor lists. Instead, the backend receives a `nixlXferDescs` view of the prepared lists and
+  the selected indices. `nixlXferDescs::forEach()` gives it each merged descriptor pair once, and
+  the backend writes it straight into its own request representation, such as a scatter-gather list.
+  These requests have no descriptor lists, so `postXfer()` and `estimateXferCost()` receive empty
+  lists and use the handle. `createXferReq()` still builds the lists.
 * estimateXferCost: Given the same info as prepXfer, as well as the transfer request output from prepXfer, the backend can estimate the time of transfer, with noise margin and method of estimation. This is optional.
 * postXfer(): Posts a transfer request, meaning the backend should start the transfer. This call is asynchronous, meaning it should not wait to finish the transfer. If the transfer is really small, it’s fine to return DONE right after this call.
+  If the agent supplies a callback in `nixl_opt_b_args_t`, backends that advertise `COMPLETION`
+  call `callback->completed(status)` when the request completes. The backend may call it from any
+  thread, also inside `postXfer()`, and must not call it after the request is released.
 * checkXfer(): Checks the status of a transfer request.
 * releaseReqH(): Releases a transfer request handle, which should be an extension of the nixlBackendReqH. Core refuses release while `checkXfer()` reports `NIXL_IN_PROG`; release does not cancel transfers. A non-success return keeps the handle owned by the caller. Error-state cleanup remains the backend's responsibility; an error status alone does not prove that its operations have stopped.
+* cancelXfer(): Optional. A backend that can cancel reports the `XFER_CANCEL` capability and overrides cancelXfer(). cancelXfer() only initiates the cancellation. It does not block, poll or free the handle. It returns nothing. The backend logs its own errors. The handle stays in use until checkXfer() returns a terminal status. Cancellation does not change the meaning of the checkXfer() return codes. It only makes NIXL_ERR_CANCELED more likely: the transfer can still finish with NIXL_SUCCESS or another error. The default logs at debug level and does nothing. The agent calls cancelXfer() only if the backend reports `XFER_CANCEL`, and may call it repeatedly for the same handle.
 
-Within each transfer request, a descriptor list is passed, if there is room for parallelization across different contiguous memory locations, such as across different GPUs (one transfer can expand multiple GPUs). Optionally the user might ask for a notification, which should be sent after all the descriptors within a transfer request are sent. If a backend does not set supportsNotifications, no such notification will be asked.
+Within each transfer request, a descriptor list is passed, if there is room for parallelization across different contiguous memory locations, such as across different GPUs (one transfer can expand multiple GPUs). Optionally the user might ask for a notification, which should be sent after all the descriptors within a transfer request are sent. If a backend does not have the `NOTIF` capability, no such notification will be asked.
 
 Note that any transfer request will be prepped only once, but can be posted multiple times, as long as it gets to DONE state before getting reposted. There is no ordering guarantee across transfer requests, and no locking mechanism for any specific memory region; the user is in charge of not corrupting the memory by having two simultaneous transfers to the same location.
 
-Release does not cancel or wait for an active transfer. Core returns `NIXL_ERR_REPOST_ACTIVE` while it remains in progress, preserving the handle. The application must keep buffers and registrations alive, poll to completion, then retry release. Explicit cancellation is a separate future API, not part of release.
+Release does not cancel or wait for an active transfer. Core returns `NIXL_ERR_REPOST_ACTIVE` while it remains in progress, preserving the handle. The application must keep buffers and registrations alive, poll to completion, then retry release. To stop a transfer, cancel it with cancelXferReq(), poll to a terminal status, then release.
+
+#### Transfer completion callbacks
+
+Backends that advertise `COMPLETION` must wake the application without requiring it to poll. If
+`nixl_opt_b_args_t::callback` is set, the backend must call `completed(status)` exactly once for
+each accepted post, including when the transfer completes immediately or fails. The backend must
+finish sending any notification before making the call. The backend must synchronize the callback
+with `checkXfer()` so that the waiting thread sees the final status when it wakes. The backend
+must prevent reuse of the request until the callback returns.
+
 ### Notification Handling:
 
 * getNotifs(): Gets notifications received from remote agents (or local in case of loopback). The output is a map from remote agent name to a list (vector) of notifications, in the form of byte array.
 * genNotif(): Generates a notification to a remote agent, used for control or dummy notifications.
 
-Note that getNotifs does not know which agent it should look for to receive the notification. So there should be a method to extract the agent name from the notification received, corresponding to a transfer. genNotif generates a notification which is not bound to any transfers, and does not provide any ordering guarantees. If a backend does not set supportsNotifications, these two methods are not needed.
+Backends that advertise `NOTIF_CALLBACK` call `deliverNotif(remote_agent, message)` when
+they receive a notification. If it returns false, the backend queues the original notification
+for `getNotifs()`. The base engine uses the agent's `notifSink` from the initialization
+parameters. The sink stays valid for the backend's lifetime and sees callbacks registered after
+backend creation. The `notifSink` initialization parameter is part of backend plugin API version 5.
+
+Note that getNotifs does not know which agent it should look for to receive the notification. So there should be a method to extract the agent name from the notification received, corresponding to a transfer. genNotif generates a notification which is not bound to any transfers, and does not provide any ordering guarantees. If a backend does not have the `NOTIF` capability, these two methods are not needed.
 
 ## Descriptor List Abstraction
 
@@ -140,9 +164,19 @@ From a user perspective talking to the NIXL agent, the type of backend transport
 
 The plugin manager maintains API versioning of these above APIs. The check is strict equality against `NIXL_PLUGIN_API_VERSION`: a plugin reporting any other version is refused at load rather than being run against an incompatible core. There is no backward- or forward-compatibility range, so a bump requires rebuilding out-of-tree plugins. Furthermore, there can be both static and dynamic plugins, meaning being auto-loaded and/or built-in into the NIXL library directly or being loaded from disk on-demand respectively. Static plugins can provide slightly better performance at the expense of a larger application size. The API for both options are the same.
 
+## Plugin Documentation
+
+Each new backend plugin must include a `README.md` with these sections:
+
+* **Overview**: Basic functionality description
+* **Dependencies**: List all external requirements
+* **Build Instructions**: How to build with/without the plugin
+* **API Reference**: Key classes and functions
+* **Example Usage**: Simple, working example
+
 ## Comparing two plugins as an example
 
-NIXL UCX plugin provides networking across different nodes, while GDS plugin provides storage access. UCX plugin sets all of the “supports” flags, while GDS only has the supportsLocal flag set. The reason being UCX is a network plugin that should support inter-agent communication and notifications, and it also supports intra-agent transfers, for instance from GPU to CPU.
+NIXL UCX plugin provides networking across different nodes, while GDS plugin provides storage access. UCX plugin declares the `LOCAL`, `REMOTE` and `NOTIF` capabilities, while GDS only declares `LOCAL`. The reason being UCX is a network plugin that should support inter-agent communication and notifications, and it also supports intra-agent transfers, for instance from GPU to CPU.
 
 However, for NIXL storage backends, there is no need to run a NIXL agent on a remote storage node. Instead, a distributed storage client on the local agent talks to the remote distributed storage, and therefore from NIXL agent point of view for all storage, whether local or remote, it has to talk to this local storage client. In other words, all the transfers are loopback to the agent itself. For the current use case, there is no need for notifications within the same agent.
 
@@ -177,10 +211,20 @@ overridden before passing it to `createBackend` in C++ or `create_backend` in Py
 
 | Option key | Default | Description |
 | ---------- | ------- | ----------- |
-| `ucx_error_handling_mode` | `peer` | UCX endpoint error handling policy. `peer` requests peer failure reporting; `none` disables it. |
+| `ucx_error_handling_mode` | `peer` | UCX endpoint error handling policy. `peer` requests peer failure reporting; `failover` (UCX 1.24 or newer) retries on another channel; `none` disables reporting. `failover` is used only when set explicitly, by this option or by `NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE`. It does not support SGL offload, so setting it disables SGL offload. |
 | `ucx_vram_memtype_hint` | `auto` | Controls how NIXL hints the UCX memory type during VRAM registration. Supported values are exactly: `auto`, `none`, `cuda`, `cuda-managed`, `rocm`, `ze-device`. |
+| `ucx_num_device_channels` | `4` | Number of UCX device API (GDA) channels, passed to UCX as `RC_GDA_NUM_CHANNELS` with UCX 1.21 or newer. Must be at least 1. |
+| `device_api` | not set | `none` disables the device API for this backend: NIXL does not request `UCP_FEATURE_DEVICE`, so endpoints get no device lanes, and preparing a memory view fails with `NIXL_ERR_NOT_SUPPORTED`. It cannot be combined with `device_proxy=true`. No other value is supported yet. Not returned by `getPluginParams`. |
 
-The two options are independent; you do not need to set one to use the other.
+The options are independent; you do not need to set one to use another.
+
+The config option `NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE` accepts the same values as
+`ucx_error_handling_mode` and takes precedence over it, including a value set explicitly in the
+backend parameters and the default returned by `getPluginParams`, which is read when the UCX
+plugin is loaded. An invalid value is logged and ignored.
+
+Agents that connect to each other must use the same `ucx_error_handling_mode`. UCX rejects
+endpoints whose error handling modes differ, so set `failover` on all of them.
 
 `ucx_error_handling_mode` affects UCP transport lane selection, not only error reporting.
 NIXL creates endpoints with `err_mode` set from this option, and UCP only selects lanes whose
@@ -234,7 +278,7 @@ Note that after this step, if there was at least one backend in common between t
 
 ### Invalidate remote agent metadata
 
-Agent will determine which backends were common during the time of loading remote metadata of that specific agent, and call **disconnect** in SB API to that agent for such backends. Also, for each of the remote identifiers stored for that remote agent for the corresponding common backends, it will call the **unloadMD** in SB API to release the resources.
+Agent will determine which backends were common during the time of loading remote metadata of that specific agent, and call **disconnect** in SB API to that agent for such backends. Also, for each of the remote identifiers stored for that remote agent for the corresponding common backends, it will call the **unloadMD** in SB API to release the resources. If transfer requests created against that metadata are still alive, **unloadMD** is deferred until the last of them is released, so it can run after **disconnect** and after the same remote agent's metadata has been loaded again. Until then the agent keeps calling **checkXfer** and **releaseReqH** on those requests, so a backend must keep whatever they use valid across **disconnect**.
 
 Note that after this step, the local agent cannot initiate transfers to the remote agent anymore, until its metadata is reloaded again. Through these two methods the dynamicity requirement of NIXL agents are achieved.
 
@@ -246,6 +290,10 @@ This API does the preparations on the agent side and does not call the backend S
 
 In addition to finding the best backend, this API does several checks, such as the request being proper in size, or the memory regions being available in the optional passed backend. Then it will populate each descriptor within the list on each side with the relevant metadata object key received from the backend, which can be different whether the element is on the initiator side of the transfer, or the target side, even for the within-agent transfers. After all the checks and preparations are done, a handle is returned to the user, which has all the required information for the backend engine to perform the transfer. Note that at this stage a transfer is not initiated.
 
+For both direct and prepared request creation, NIXL excludes transforming backends from automatic
+selection. An explicit backend hint can select a transforming backend. Preparing descriptor lists
+without a backend hint can still retain their metadata for a later explicitly hinted request.
+
 ### Post transfer request:
 
 A post transfer is called on a prepared transfer handle. Already the transfer backend is determined, and all the required metadata keys (pointers) are attached to the request. So a single call to **postXferReq** in SB API for the corresponding backend is the main goal of this function. This call will result in a backend engine specific transfer handle, which later the agent can use to ask for the transfer status. Note that this method can be called on the same agent transfer handle after the transfer is done, and it is up to the backend to create a new transfer handle each time a new transfer is started, or reuse the old one. Also if there is a transfer in progress, and a post is submitted for that, it will cause an error and potentially abort the transfer.
@@ -255,6 +303,13 @@ Note that inside a transfer, a backend might provide methods for network resilie
 ### Get transfer status:
 
 The agent will call the backend specific transfer handle that is stored within the agent transfer handle, and check the status of the transfer. This is achieved through a call to **checkXfer** in the SB API. Internal to the backend, they can call their internal progress method, if that’s necessary to get the latest status of the transfers.
+
+### Waiting for transfer completion
+
+Set `nixl_opt_args_t::monitor` to a [`nixlCompletionMonitor`](../src/api/cpp/nixl_monitor.h)
+that was created for the posting agent. `postXferReq()` attaches the request even on immediate success.
+`waitAny()` and `waitAll()` detach the requests they return. Check each returned request's
+`status`. On timeout only completed requests with a final status will be returned.
 
 ### Invalidate transfer request:
 
