@@ -195,7 +195,8 @@ private:
     // Progress thread delay in microseconds
     std::chrono::microseconds progress_thread_delay_;
 
-    // Progress thread on with pthrDelay > 0: it sleeps when idle (see progressThread())
+    // Progress thread on, pthrDelay > 0 and progress_fixed_delay unset: it sleeps when idle (see
+    // progressThread())
     bool progressThreadSleeps_;
 
     // How long the progress thread keeps polling after its last work before it may sleep

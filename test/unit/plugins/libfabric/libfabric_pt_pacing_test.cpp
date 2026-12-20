@@ -29,6 +29,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "../../utils/libfabric/libfabric_mock_loopback.h"
@@ -114,11 +115,9 @@ using handle_ptr_t = unique_ptr<nixlBackendReqH, handleReleaser>;
 // An engine with the progress thread on, writing the first half of a buffer to the second half
 class fixture {
 public:
-    fixture(uint64_t pthr_delay_us, const char *spin_us, size_t descs, size_t desc_size)
-        : bytes_(descs * desc_size) {
-        if (spin_us != nullptr) {
-            params_["progress_spin_us"] = spin_us;
-        }
+    fixture(uint64_t pthr_delay_us, nixl_b_params_t params, size_t descs, size_t desc_size)
+        : bytes_(descs * desc_size),
+          params_(std::move(params)) {
         nixlBackendInitParams init;
         init.localAgent = kAgent;
         init.type = "LIBFABRIC";
@@ -249,7 +248,7 @@ int
 testPostWakesIdleThread() {
     const string name = "post_wakes_idle_thread";
     cout << "--- " << name << endl;
-    fixture f(kLongDelayUs, "0", 1, 4096);
+    fixture f(kLongDelayUs, {{"progress_spin_us", "0"}}, 1, 4096);
     mock_loopback_arm(-1, 0);
     for (int i = 0; i < 5; i++) {
         this_thread::sleep_for(milliseconds(20));
@@ -271,7 +270,7 @@ int
 testNotificationWithoutSleep() {
     const string name = "notification_without_sleep";
     cout << "--- " << name << endl;
-    fixture f(kLongDelayUs, nullptr, 16, 4096);
+    fixture f(kLongDelayUs, {}, 16, 4096);
     mock_loopback_arm(-1, 0);
     for (int i = 0; i < 5; i++) {
         this_thread::sleep_for(milliseconds(20));
@@ -297,7 +296,7 @@ testNotificationWithoutSleep() {
 int
 testIdleCpu(const string &name, long fail_write_index) {
     cout << "--- " << name << endl;
-    fixture f(1000, nullptr, 8, 4096);
+    fixture f(1000, {}, 8, 4096);
     mock_loopback_arm(fail_write_index, 0);
     microseconds xfer_time, notif_time;
     const nixl_status_t status = f.write("idle-" + name, xfer_time, notif_time);
@@ -321,7 +320,7 @@ testIdleCpu(const string &name, long fail_write_index) {
 int
 testStalled(const string &name, uint64_t pthr_delay_us, bool whole_write) {
     cout << "--- " << name << endl;
-    fixture f(pthr_delay_us, nullptr, 1, 4096);
+    fixture f(pthr_delay_us, {}, 1, 4096);
     mock_loopback_arm(-1, 0);
     mock_loopback_lose_write(0, whole_write);
     const auto start = steady_clock::now();
@@ -363,6 +362,29 @@ testStalled(const string &name, uint64_t pthr_delay_us, bool whole_write) {
     return 0;
 }
 
+// progress_fixed_delay=1 brings back the fixed sleep after every pass without completions, so
+// each write waits for it
+int
+testFixedDelayOptOut() {
+    const string name = "fixed_delay_opt_out";
+    cout << "--- " << name << endl;
+    fixture f(kLongDelayUs, {{"progress_fixed_delay", "1"}}, 1, 4096);
+    mock_loopback_arm(-1, 0);
+    for (int i = 0; i < 2; i++) {
+        this_thread::sleep_for(milliseconds(20));
+        microseconds xfer_time, notif_time;
+        const nixl_status_t status = f.write("", xfer_time, notif_time);
+        cout << "iter=" << i << " status=" << status << " xfer_us=" << xfer_time.count() << endl;
+        if (status != NIXL_SUCCESS) {
+            return fail(name, "write failed");
+        }
+        if (xfer_time <= kMaxLatency) {
+            return fail(name, "write did not wait for the progress thread's fixed sleep");
+        }
+    }
+    cout << "PASS " << name << endl;
+    return 0;
+}
 } // namespace
 
 int
@@ -378,6 +400,7 @@ main() {
     failures += testStalled("stalled_write", 1000, true);
     // Target side: the notification arrives, its data never does
     failures += testStalled("awaited_notification", kLongDelayUs, false);
+    failures += testFixedDelayOptOut();
     if (failures) {
         cerr << failures << " case(s) failed" << endl;
         return 1;

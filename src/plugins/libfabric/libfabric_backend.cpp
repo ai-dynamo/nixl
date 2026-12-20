@@ -47,6 +47,7 @@ constexpr const char *NIXL_LIBFABRIC_POST_THREADS_PARAM = "num_threads";
 constexpr const char *NIXL_LIBFABRIC_POST_SPLIT_BATCH_SIZE_PARAM = "split_batch_size";
 constexpr size_t NIXL_LIBFABRIC_POST_THREAD_HW_MULTIPLIER = 4;
 constexpr const char *NIXL_LIBFABRIC_PROGRESS_SPIN_PARAM = "progress_spin_us";
+constexpr const char *NIXL_LIBFABRIC_PROGRESS_FIXED_DELAY_PARAM = "progress_fixed_delay";
 // Covers the gaps within a burst (a 4 KiB write over EFA completes in about 20 us on trn2), and
 // is short next to an inference step (several ms)
 constexpr std::chrono::microseconds NIXL_LIBFABRIC_DEFAULT_PROGRESS_SPIN{50};
@@ -598,6 +599,13 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
             LibfabricUtils::getCustomIntParam(
                 getCustomParams(), "post_queue_size", post_queue_size);
 
+            if (progressThreadSleeps_) {
+                size_t fixed_delay = 0;
+                LibfabricUtils::getCustomIntParam(
+                    getCustomParams(), NIXL_LIBFABRIC_PROGRESS_FIXED_DELAY_PARAM, fixed_delay);
+                progressThreadSleeps_ = fixed_delay == 0;
+            }
+
             for (size_t i = 0; i < rail_manager_.getNumRails(); ++i) {
                 rail_manager_.getRail(i).setProgressThreadEnabled(true);
                 if (progressThreadSleeps_) {
@@ -622,7 +630,8 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
             }
 
             NIXL_INFO << "Starting Progress thread for rails with delay: "
-                      << progress_thread_delay_.count() << " microseconds";
+                      << progress_thread_delay_.count() << " microseconds"
+                      << (progressThreadSleeps_ ? ", sleeping only when idle" : "");
             progress_thread_stop_ = false;
             progress_thread_ = std::thread(&nixlLibfabricEngine::progressThread, this);
 
@@ -2147,7 +2156,9 @@ nixlLibfabricEngine::progressThread() {
     NIXL_DEBUG << "PT: Thread started successfully for rails only";
     if (!progressThreadSleeps_) {
         while (!progress_thread_stop_.load()) {
-            progressRails();
+            if (!progressRails()) {
+                std::this_thread::sleep_for(progress_thread_delay_);
+            }
         }
         NIXL_DEBUG << "PT: Thread exiting cleanly";
         return NIXL_SUCCESS;
