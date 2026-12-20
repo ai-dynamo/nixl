@@ -55,7 +55,9 @@ resolveVramSegment() {
 #if HAVE_CUDA || HAVE_ROCM
     return VRAM_SEG;
 #else
-    if (neuronCoreCount() > 0) return VRAM_SEG;
+    if (neuronCoreCount() > 0) {
+        return VRAM_SEG;
+    }
     std::cerr << "VRAM not supported without CUDA, ROCm or Neuron" << std::endl;
     std::exit(EXIT_FAILURE);
 #endif
@@ -1290,24 +1292,47 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
         struct timeval tv;
         gettimeofday(&tv, nullptr);
         uint64_t timestamp = tv.tv_sec * 1000000ULL + tv.tv_usec;
+        auto obj_name = [timestamp](int list_idx, int dev) {
+            return "nixlbench_obj" + std::to_string(list_idx) + "_" + std::to_string(dev) + "_" +
+                std::to_string(timestamp);
+        };
 
         std::cout << "Using " << num_threads * num_devices << " objects of " << buffer_size
                   << " bytes" << std::endl;
 
+        // A READ first needs its objects created. Each put is a network round
+        // trip, so they are issued concurrently.
+        if (xferBenchConfig::op_type == XFERBENCH_OP_READ) {
+            constexpr int max_concurrent_puts = 16;
+            const int num_objs = num_threads * num_devices;
+            std::vector<char> obj_ok(num_objs, 0);
+#pragma omp parallel for num_threads(std::min(num_objs, max_concurrent_puts))
+            for (int n = 0; n < num_objs; n++) {
+                const std::string name = obj_name(n / num_devices, n % num_devices);
+                if (xferBenchUtils::putObj(buffer_size, name)) {
+                    obj_ok[n] = 1;
+                } else {
+#pragma omp critical
+                    std::cerr << "Failed to put object: " << name << std::endl;
+                }
+            }
+
+            if (std::find(obj_ok.begin(), obj_ok.end(), 0) != obj_ok.end()) {
+                for (int n = 0; n < num_objs; n++) {
+                    if (obj_ok[n]) {
+                        xferBenchUtils::rmObj(obj_name(n / num_devices, n % num_devices));
+                    }
+                }
+                std::cerr << "Failed to create the objects of the READ run" << std::endl;
+                exit(EXIT_FAILURE);
+            }
+        }
+
         for (int list_idx = 0; list_idx < num_threads; list_idx++) {
             std::vector<xferBenchIOV> iov_list;
             for (i = 0; i < num_devices; i++) {
-                std::string unique_name = "nixlbench_obj" + std::to_string(list_idx) + "_" +
-                    std::to_string(i) + "_" + std::to_string(timestamp);
-
-                if (xferBenchConfig::op_type == XFERBENCH_OP_READ) {
-                    if (!xferBenchUtils::putObj(buffer_size, unique_name)) {
-                        std::cerr << "Failed to put object: " << unique_name << std::endl;
-                        continue;
-                    }
-                }
-
                 int obj_dev_id = list_idx * num_devices + i;
+                std::string unique_name = obj_name(list_idx, i);
                 auto basic_desc = initBasicDescObj(buffer_size, obj_dev_id, unique_name);
                 if (basic_desc) {
                     if (xferBenchUtils::debugEnabled()) {
@@ -2899,7 +2924,7 @@ xferBenchNixlWorker::poll(size_t block_size) {
     // saturating etcd with get() calls during tight polling loops.
     using namespace std::chrono_literals;
     constexpr auto liveness_check_interval = 5s;
-    auto last_liveness_check = std::chrono::steady_clock::time_point::min(); // never done before.
+    auto last_liveness_check = std::chrono::steady_clock::now() - liveness_check_interval;
     auto checkLiveness = [&]() {
         const auto now = std::chrono::steady_clock::now();
         if (now - last_liveness_check >= liveness_check_interval) {
