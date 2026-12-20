@@ -41,7 +41,8 @@ dlopen_libnrt() {
 #define TRY_DLOPEN(path)                       \
     do {                                       \
         void *handle = dlopen(path, RTLD_NOW); \
-        if (handle) return handle;             \
+        if (handle)                            \
+            return handle;                     \
     } while (0)
 
     static void *const libnrt_handle = []() -> void * {
@@ -70,7 +71,9 @@ _load_nrt_symbol(const char *fn_name, Fn *) {
 int
 nrt_init(int framework, const char *fw_version, const char *fal_version) {
     static const auto fn = LOAD_NRT_SYMBOL(nrt_init);
-    if (!fn) return -1;
+    if (!fn) {
+        return -1;
+    }
     return fn(framework, fw_version, fal_version);
 }
 
@@ -83,7 +86,9 @@ nrt_tensor_allocate(int tensor_placement,
                     const char *name,
                     nrt_tensor **tensor) {
     static const auto fn = LOAD_NRT_SYMBOL(nrt_tensor_allocate);
-    if (!fn) return -1;
+    if (!fn) {
+        return -1;
+    }
     return fn(tensor_placement, vnc, size, name, tensor);
 }
 
@@ -96,28 +101,36 @@ nrt_tensor_free(nrt_tensor **tensor) {
 int
 nrt_tensor_read(const nrt_tensor *tensor, void *buf, size_t offset, size_t size) {
     static const auto fn = LOAD_NRT_SYMBOL(nrt_tensor_read);
-    if (!fn) return -1;
+    if (!fn) {
+        return -1;
+    }
     return fn(tensor, buf, offset, size);
 }
 
 int
 nrt_tensor_write(nrt_tensor *tensor, const void *buf, size_t offset, size_t size) {
     static const auto fn = LOAD_NRT_SYMBOL(nrt_tensor_write);
-    if (!fn) return -1;
+    if (!fn) {
+        return -1;
+    }
     return fn(tensor, buf, offset, size);
 }
 
 void *
 nrt_tensor_get_va(const nrt_tensor *tensor) {
     static const auto fn = LOAD_NRT_SYMBOL(nrt_tensor_get_va);
-    if (!fn) return nullptr;
+    if (!fn) {
+        return nullptr;
+    }
     return fn(tensor);
 }
 
 int
 nrt_get_visible_vnc_count(uint32_t *vnc_count) {
     static const auto fn = LOAD_NRT_SYMBOL(nrt_get_visible_vnc_count);
-    if (!fn) return -1;
+    if (!fn) {
+        return -1;
+    }
     return fn(vnc_count);
 }
 
