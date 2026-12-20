@@ -24,7 +24,7 @@ report (or “healthy / baseline” on a clean maintenance pass).
 | GBps_median | |
 | avg_xfer_us_median | |
 | avg_post_us_median | |
-| post_share | |
+| post_share_median | |
 | errors (if any) | |
 
 If zero bytes or a run-ending error: report handoff to nixl-install instead of a pattern. A late error after healthy transfer: hand it off and still report the healthy part.

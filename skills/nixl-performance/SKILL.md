@@ -63,7 +63,11 @@ slowness, finish the install/path route first, then return here.
 - **transfer time**: `postXferReq` until completion is seen.
 - **post_share** = post / transfer.
 - **in flight** ≈ requests/s × transfer time (nixlbench keeps 1 per thread).
-- Byte counters are initiator-side for one-sided ops.
+- Byte counters are initiator-side for one-sided ops; READ counts as RX. Rates
+  use TX+RX.
+- Post times under ~1 µs read ≈ 0 in telemetry (0.6 µs per nixlbench reads
+  0.004 µs). There, flat post time does not clear the sender; confirm with
+  nonvoluntary context switches.
 
 ## Instructions
 
@@ -137,7 +141,7 @@ times, and the confirming fact.
 | Script | Inputs and output |
 |---|---|
 | `scripts/scrape.sh` | Interval and `label=host:port` exporters; appends timestamped Prometheus scrapes to a capture file. |
-| `scripts/nixl_telemetry.py` | Capture file plus optional `--agent`, `--block`; prints initiator medians (GB/s, xfer/post times, drops). Run with `python3 scripts/nixl_telemetry.py <capture.prom> --agent initiator`. |
+| `scripts/nixl_telemetry.py` | Capture file plus optional `--agent`, `--block`; prints initiator medians (GB/s, xfer/post times, drops, `zero_progress_windows`). Run with `python3 scripts/nixl_telemetry.py <capture.prom> --agent initiator`. |
 
 ## Examples
 
@@ -159,6 +163,7 @@ leftover `UCX_ZCOPY_THRESH=inf`.
 | Thin or missing telemetry | Exporter not enabled or scrape too short | Follow [collection](references/shared/collection.md); raise `NIXL_TELEMETRY_BUFFER_SIZE` |
 | “Slower than perftest” at small messages | Queue-depth mismatch (latency-bound) | Compare at matched depth; see rate-vs-fabric |
 | High `post_share` with one descriptor | Leftover UCX copy setting | Diff env; unset leftovers; confirm `UCX_PROTO_INFO` |
+| Non-empty `zero_progress_windows` | No completions for ≥ 2 scrapes mid-run: idle app or stall | Check errors and whether the app should have been sending; a stall with errors → nixl-install |
 
 ## Layout
 

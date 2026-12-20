@@ -4,6 +4,8 @@
 
 - **Use** when time-to-first-transfer is dominated by memory registration: large
   `seen_s` → `registered_s` or `registered_s` → first TX, growing with buffer size.
+  Target GPU-memory (VRAM) registration takes 0.2-0.7 s regardless of size
+  ([measured-evidence](../shared/measured-evidence.md)); that is normal, not this pattern.
 - **Not** when the initiator never sends bytes, errors, or the peer never appears →
   nixl-install. Waiting for a peer is not slow startup; measure from the peer's
   `seen_s`. Steady-state GB/s problems → other routes.
@@ -17,7 +19,10 @@
 
 ## Checks
 
-1. Lifecycle fields from telemetry: `seen_s`, `registered_s`, first TX time.
+1. Lifecycle fields from telemetry: `seen_s`, `registered_s`, `first_tx_s` (first
+   TX or RX). They count from the first scrape, not process start: if scraping
+   began after the agents were up, they read ~0 and cannot rule out a delay.
+   Start the scraper before the workload, or use application log timestamps.
 2. `AnonHugePages` / `Rss` in smaps_rollup; THP sysfs ([collection](../shared/collection.md) §5).
 
 ## Fix / next

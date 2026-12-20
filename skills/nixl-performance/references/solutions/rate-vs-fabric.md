@@ -26,7 +26,9 @@
 3. For "slower than perftest": match **queue depth / outstanding ops**, message
    size, and HCA (nixl#1021, #1598).
 4. Windows where GB/s falls below ~70% of the run median with flat post time
-   (`drops_below_70pct`) → pattern 4.
+   (`drops_below_70pct`) → pattern 4. If post time is sub-µs it reads ≈ 0 either
+   way; confirm the sender with nonvoluntary context switches. In a size sweep,
+   the slower small-size phase also lands in this list; judge each size alone.
 
 ## Fix / next
 
