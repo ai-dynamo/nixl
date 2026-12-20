@@ -128,6 +128,8 @@ adaptive_combine_impl(nv_bfloat16* x,
                 return not comm::skip_combine_ready(workspace_layout, peer, separate_buffer);
             });
     } else {
+        comm::advance_signal_cursors<0, kNumScaleupWarps, kNumMaxScaleupRanks>(
+            transport, topo, sm_idx, warp_idx, lane_idx, kNumLaunchSMs);
         comm::gpu_barrier_rt<kNumThreads, kNumTimeoutCycles, comm::kHybridCombineTag0, kNumMaxScaleupRanks, false, true, true>(
             ctx, workspace_layout, topo, sm_idx, thread_idx);
     }

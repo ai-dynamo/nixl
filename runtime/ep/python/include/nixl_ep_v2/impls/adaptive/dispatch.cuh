@@ -988,7 +988,7 @@ adaptive_dispatch_impl(
         int ready_token_slot = -1;
         if (lane_tracks_active_domain and lane_idx != scaleout_rank_idx) {
             const auto& usage = topo.completion_usage[scaleout_peer_id(lane_idx) * ctx.num_channels + transport.channel];
-            private_ci = usage.dispatch_start_ci;
+            private_ci = usage.start_ci;
         }
         auto* local_ready = workspace_layout.get_dispatch_local_ready_ptr(channel_idx);
         int recv_scaleout_rank_idx = channel_idx % num_scaleout_ranks;
@@ -1141,7 +1141,7 @@ adaptive_dispatch_impl(
         if (lane_idx == scaleout_rank_idx)
             ptx::st_relaxed_sys(local_ready, int64_t(0));
         if (lane_tracks_active_domain and lane_idx != scaleout_rank_idx and stored_num_consumed != 0)
-            atomicAdd(&topo.completion_usage[scaleout_peer_id(lane_idx) * ctx.num_channels + transport.channel].dispatch_consumed,
+            atomicAdd(&topo.completion_usage[scaleout_peer_id(lane_idx) * ctx.num_channels + transport.channel].consumed,
                       static_cast<unsigned long long>(stored_num_consumed));
         if (ptx::elect_one_sync()) {
             token_metadata_at_forward[num_tokens_processed * kNumForwardMetadataDims] = -1;

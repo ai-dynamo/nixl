@@ -66,12 +66,10 @@ enum Mode : int {
     kModeHybrid = 1,  // RDMA between NVLink domains, NVLink inside them
 };
 
-// Dispatch starting CI and per-cycle CQE counts for each peer/QP.
-// dispatch_start_ci stays fixed during dispatch; dispatch_consumed stays fixed during combine.
+// Per peer and QP, readers share a fixed starting index and count only the entries they own.
 struct CompletionUsageState {
-    unsigned long long dispatch_start_ci;
-    unsigned long long dispatch_consumed;
-    unsigned long long combined_consumed;
+    unsigned long long start_ci;
+    unsigned long long consumed;
 };
 
 // Device-resident topology descriptor (`EPTopology`): written by the host between launches, read by every adaptive kernel block at entry

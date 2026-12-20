@@ -271,8 +271,8 @@ RDMA write's 32-bit immediate value. Combine attaches the original token index t
 the last write from each contributing domain. Each receiver warp scans its peer's
 shared completion queue with a private absolute cursor and consumes only its own
 entries. Reading the last entry in either half of the queue returns credits to the NIC.
-After combine finishes, the next dispatch advances its starting index by the number of
-dispatch and combine completions consumed on that peer and channel.
+At the start of each hybrid dispatch or combine, one warp per channel advances the
+starting index past the completions already consumed on each peer's queue.
 
 `max_notif_per_channel` bounds those completions across one dispatch/combine pair.
 The default of 4,096 requests 8,192 receive entries per peer and channel for hybrid-capable

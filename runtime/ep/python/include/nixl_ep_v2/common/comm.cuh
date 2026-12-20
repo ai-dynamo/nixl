@@ -77,8 +77,7 @@ __device__ __forceinline__ void red_add_rel_and_wait(const nixl::NIXLTransport& 
         }, start_clock);
 }
 
-// One warp per QP advances the absolute polling indices after the preceding combine epilogue.
-// Dispatch's entry barrier publishes them before the forward warps begin polling.
+// One warp per QP advances the polling indices before the dispatch or combine entry barrier.
 template <int kNumNotifyWarps, int kNumScaleoutWarps, int kNumMaxScaleupRanks>
 __device__ __forceinline__ void advance_signal_cursors(const nixl::NIXLTransport& transport,
                                                        const topology::EPTopology& topo,
@@ -90,11 +89,9 @@ __device__ __forceinline__ void advance_signal_cursors(const nixl::NIXLTransport
             if (lane_idx != topo.scaleout_rank_idx and topo.is_scaleout_active(lane_idx)) {
                 const int peer_id = topology::scaleout_peer<kNumMaxScaleupRanks>(topo, lane_idx);
                 auto* state = &topo.completion_usage[peer_id * ctx.num_channels + transport.channel];
-                const auto consumed = state->dispatch_consumed + state->combined_consumed;
-                if (consumed != 0) {
-                    state->dispatch_start_ci += consumed;
-                    state->dispatch_consumed = 0;
-                    state->combined_consumed = 0;
+                if (state->consumed != 0) {
+                    state->start_ci += state->consumed;
+                    state->consumed = 0;
                 }
             }
         }

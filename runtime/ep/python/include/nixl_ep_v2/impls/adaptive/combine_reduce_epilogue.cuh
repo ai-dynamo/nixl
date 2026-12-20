@@ -243,7 +243,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
         if ((remote_domains & (1u << lane_idx)) != 0) {
             if (not lane_has_remote_tokens) {
                 const auto& usage = topo.completion_usage[peer_id * ctx.num_channels + rx_nixl_channel];
-                local_ci_per_peer = usage.dispatch_start_ci + usage.dispatch_consumed;
+                local_ci_per_peer = usage.start_ci;
             }
             lane_has_remote_tokens = true;
         }
@@ -298,9 +298,9 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
 
     // Record this warp's consumed completions with one relaxed GPU atomic per used
     // peer/NIXL channel. CQEs belonging to other warps are not counted.
-    // The next dispatch adds both counts to its starting index.
+    // The next dispatch or combine advances past these completions.
     if (completions_per_peer != 0)
-        atomicAdd(&topo.completion_usage[peer_id * ctx.num_channels + rx_nixl_channel].combined_consumed,
+        atomicAdd(&topo.completion_usage[peer_id * ctx.num_channels + rx_nixl_channel].consumed,
                   static_cast<unsigned long long>(completions_per_peer));
     EP_PROFILE_STAMP(profile_workspace, CombineReduceSubmitted);
     ptx::tma_store_wait();
