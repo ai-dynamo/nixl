@@ -118,6 +118,14 @@ Attention ranks call `dispatch_send` with tokens and routes and use its handle
 with `combine_recv`. FFN ranks call `dispatch_recv`, apply routing weights to
 their expert outputs, and return BF16 replies with `combine_send`.
 
+In direct AFD, dispatch writes to FFNs and combine writes to Attention ranks.
+The first combine immediately following dispatch can skip READY at any batch
+size. Consecutive combines and intervening barriers restore the handshake.
+
+The directional calls support the same stream and event controls as regular EP.
+Use `previous_event_before_epilogue` on receive calls. FFNs can accumulate
+per-expert counts and zero expanded padding through `dispatch_recv`.
+
 Keep one exchange outstanding per buffer in both direct and hybrid modes.
 Submit the current exchange's combine before the next dispatch on each rank.
 Reversing this order can stall the communication stream until timeout.
@@ -138,7 +146,10 @@ For hybrid AFD, size the buffer for all participating NVLink domains and
 connect and activate the complete role roster. AFD uses the same-position
 RDMA forwarding path from hybrid EP. All ranks use the same token bucket per
 exchange and share the dispatch format. The four directional calls use the same
-API as direct AFD.
+API as direct AFD. Before native connection, hybrid AFD checks that all ranks
+use the same launch SM count and derive the same dispatch channel count.
+Different GPUs can satisfy this requirement. The channel count depends on
+the wire format, available shared memory and compute overlap preference.
 
 Both hybrid roles reserve space for forwarding over RDMA and NVLink. FFNs also
 reserve the dispatch token inbox. Attention ranks reserve dispatch send staging

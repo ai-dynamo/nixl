@@ -16,6 +16,7 @@ import torch
 import torch.distributed as dist
 
 from nixl.runtime import ep  # type: ignore[attr-defined]
+from nixl.runtime.ep.buffers.elastic import _validate_afd_records
 from nixl.runtime.ep.utils.nixl_bootstrap import NixlBootstrap
 
 HIDDEN = 7168
@@ -68,13 +69,17 @@ def check_worker(
     weighted,
     *,
     bounded_bucket=None,
+    deterministic_handle=None,
 ):
     ordinal = ffn.index(me)
-    rows, indices, coeffs = [], [], []
+    rows, indices, coeffs, sources = [], [], [], []
     for source in attention:
         x, ids, w = inputs(source, round_idx, attention, ffn, weighted)
         local = ids // EXPERTS_PER_FFN == ordinal
         keep = local.any(dim=1)
+        if deterministic_handle is not None:
+            bucket = deterministic_handle.num_max_tokens_per_rank
+            sources.append(source * bucket + torch.where(keep)[0])
         rows.append(x[keep])
         indices.append((ids % EXPERTS_PER_FFN).masked_fill(~local, -1)[keep])
         coeffs.append(w[keep])
@@ -90,9 +95,14 @@ def check_worker(
     received, local_ids = received[: len(x)], local_ids[: len(x)]
     if weights is not None:
         weights = weights[: len(x)]
-    # Compact receive coalesces multiple experts on one FFN. Wire arrival order is free.
-    order = received[:, 0].argsort()
-    expected_order = x[:, 0].argsort()
+    if deterministic_handle is not None:
+        metadata = deterministic_handle.recv_src_metadata[: len(x)]
+        assert torch.equal(metadata[:, 0], torch.cat(sources))
+        order = expected_order = slice(None)
+    else:
+        # Without deterministic sorting, wire arrival order is free.
+        order = received[:, 0].argsort()
+        expected_order = x[:, 0].argsort()
     assert received.dtype == torch.bfloat16
     assert torch.equal(received[order], x[expected_order]), (
         me,
@@ -141,8 +151,31 @@ def check_fused_parity(rank, cohort, attention, ffn, directional_result):
     if rank in attention:
         assert torch.equal(result, directional_result)
     torch.cuda.synchronize()
+    fused.barrier(with_cpu_sync=True)
     cohort.barrier("fused done")
     fused.destroy()
+
+
+def check_connection_records():
+    mapping = {0: 0, 1: 1}
+    attention = (ep.AFDRole.ATTENTION.value, "bf16", 192, 24)
+    ffn = (ep.AFDRole.FFN.value, "bf16", 192, 24)
+    assert _validate_afd_records({0: (), 1: ()}, mapping, 1) == {}
+    for pair in ((attention, ()), ((), ffn)):
+        with TestCase().assertRaisesRegex(ValueError, "Cannot mix"):
+            _validate_afd_records(dict(enumerate(pair)), mapping, 1)
+    roles = {0: ep.AFDRole.ATTENTION, 1: ep.AFDRole.FFN}
+    assert _validate_afd_records({0: attention, 1: ffn}, mapping, 1) == roles
+    for width in (1, 2):
+        with TestCase().assertRaisesRegex(ValueError, "same dispatch format"):
+            _validate_afd_records(
+                {0: attention, 1: (ffn[0], "fp8", 192, 24)}, mapping, width
+            )
+    for channels, sms in ((144, 24), (192, 32)):
+        records = {0: attention, 1: (*ffn[:2], channels, sms)}
+        with TestCase().assertRaisesRegex(ValueError, "Incompatible hybrid AFD"):
+            _validate_afd_records(records, mapping, 1)
+        assert _validate_afd_records(records, mapping, 2) == roles
 
 
 def wrong_role(fn, *args):
@@ -168,16 +201,22 @@ def make_buffer(rank, cohort, size, role=None, *, reconnect_before_activation=Fa
     peers = list(cohort.peers)
     buf.connect_ranks(peers)
     cohort.barrier("connected")
+    # Prepared peer slots must not replace the committed singleton until activation.
+    assert buf.get_active_ranks() == [rank]
+    assert buf.runtime.get_rank_mapping() == [
+        0 if r == rank else -1 for r in range(size)
+    ]
     if reconnect_before_activation:
-        assert not buf.get_active_ranks()
         buf.disconnect_ranks(peers)
         assert not buf.get_connected_ranks()
-        assert not buf.get_active_ranks()
+        assert buf.get_active_ranks() == [rank]
         cohort.barrier("retired before activation")
         buf.connect_ranks(peers)
         assert set(buf.get_connected_ranks()) == set(peers)
         cohort.barrier("reconnected before activation")
     buf.set_active_ranks(list(cohort.world_ranks))
+    assert buf.get_active_ranks() == list(range(size))
+    assert buf.runtime.get_rank_mapping() == list(range(size))
     return buf
 
 
@@ -207,15 +246,15 @@ def run(rank, layout, weighted):
     )
     cohort.barrier("roles configured")
     if layout == "AF" and weighted:
+        buf.set_active_ranks(list(cohort.world_ranks))
         with TestCase().assertRaisesRegex(ValueError, "fixed"):
             buf.set_active_ranks([rank])
-    print(
-        f"AFD-ARENA layout={layout} rank={rank} role={role} token_bytes={buf.num_bytes}",
-        flush=True,
-    )
+        with TestCase().assertRaisesRegex(ValueError, "fixed"):
+            buf.disconnect_ranks(list(cohort.peers))
     streams = [torch.cuda.current_stream(), torch.cuda.Stream()]
     directional_result = None
-    for r in range(7):
+    # Round 7 reuses the asymmetric counters after the repeated combine in round 6.
+    for r in range(8):
         bucket = 4 if r in (1, 4) else BUCKET
         bounded = r in (3, 4, 6)
         stream = streams[r % 2]
@@ -244,7 +283,15 @@ def run(rank, layout, weighted):
                 if r == 4 and rank == attention[-1]:
                     time.sleep(0.1)
                 assert handle.num_max_tokens_per_rank == bucket
+                if r == 5:
+                    buf.barrier()
+                if r == 6:
+                    # FFNs must finish the first combine before Attention enters it.
+                    cohort.barrier("replies sent")
                 result, _, _ = buf.combine_recv(handle)
+                if r == 6:
+                    repeated, _, _ = buf.combine_recv(handle)
+                    assert torch.equal(repeated, -result)
                 assert (
                     handle.num_recv_tokens == handle.num_recv_tokens_device.item() == 0
                 )
@@ -268,12 +315,17 @@ def run(rank, layout, weighted):
                         buf.dispatch_recv(num_max_tokens_per_rank=BUCKET + 1)
                     with TestCase().assertRaises(ValueError):
                         buf.dispatch_recv(do_expand=True, expert_alignment=0)
-                received, ids, weights, handle, _ = buf.dispatch_recv(
+                buf.deterministic = r in (3, 6, 7)
+                overlap = buf.deterministic and bounded
+                received, ids, weights, handle, event = buf.dispatch_recv(
                     with_weights=weighted or r == 5,
                     do_cpu_sync=not bounded,
+                    async_with_compute_stream=overlap,
                     num_max_tokens_per_rank=bucket,
                 )
                 assert handle.num_max_tokens_per_rank == bucket
+                if overlap:
+                    event.current_stream_wait()
                 assert handle._recv_count_is_exact == (not bounded)
                 if bounded:
                     assert not handle.num_recv_tokens_per_expert_list
@@ -289,12 +341,20 @@ def run(rank, layout, weighted):
                     weights,
                     weighted or r == 5,
                     bounded_bucket=bucket if bounded else None,
+                    deterministic_handle=handle if buf.deterministic else None,
                 )
-                if r == 5 and rank == ffn[0]:
-                    time.sleep(0.1)
+                if r == 5:
+                    buf.barrier()
+                    if rank == ffn[0]:
+                        time.sleep(0.1)
                 buf.combine_send(replies, handle)
+                if r == 6:
+                    torch.cuda.synchronize()
+                    cohort.barrier("replies sent")
+                    buf.combine_send(-replies, handle)
                 assert handle.num_recv_tokens_device.item() == count
     torch.cuda.synchronize()
+    buf.barrier(with_cpu_sync=True)
     cohort.barrier("directional done")
     buf.destroy()
     if layout == "FAFA":
@@ -304,6 +364,7 @@ def run(rank, layout, weighted):
 
 
 if __name__ == "__main__":
+    check_connection_records()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--layouts", default="AF,FAF,AFA,FAFA")
     args = parser.parse_args()

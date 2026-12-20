@@ -35,7 +35,8 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
                              const topology::EPTopology* topology_ptr,
                              const int num_max_tokens_per_rank) {
     // Topology
-    const auto topo = topology::load(topology_ptr);
+    const bool isAfd = kDirection != kFused;
+    const auto topo = topology::load<isAfd>(topology_ptr);
 #if defined(EP_ADAPTIVE_PROFILE) && EP_ADAPTIVE_PROFILE
     const auto profile_workspace = nixl::load_context(topo.transport).local_base;
 #endif
@@ -44,7 +45,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     constexpr int num_channels = kNumChannelsPerSM * kNumLaunchSMs;
     const int num_experts_per_rank = kNumExpertsPerRank;
     const bool is_direct = kDirectOnly or topo.mode == topology::kModeDirect;
-    const int reply_ranks = is_direct and kDirection != kFused ? topo.afd->num_ffn_ranks : num_scaleup_ranks;
+    const int reply_ranks = is_direct and isAfd ? topo.num_ffn_ranks() : num_scaleup_ranks;
     const int num_tokens_in_scaleup_layout =
         get_num_tokens_in_layout(kAllowMultipleReduction, reply_ranks, kNumTopk);
 
@@ -52,7 +53,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     //   hybrid: the scale-out receive rows, indexed by the scale-out rank (domain) owning the expert
     //   direct: the scale-up rows (the direct receive buffer), indexed by the position of the rank owning the expert
     //           (see the direct-mode note in `dispatch.cuh`)
-    const bool use_incremental_combine = kDirection == kFused and not kDirectOnly and
+    const bool use_incremental_combine = not isAfd and not kDirectOnly and
         combine_policy::use_incremental(topo, num_combined_tokens);
     const int num_reduce_ranks = is_direct ? reply_ranks : num_scaleout_ranks;
     const bool use_rank_layout = elastic::use_rank_layout(kAllowMultipleReduction, num_reduce_ranks, kNumTopk);
@@ -93,18 +94,22 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
         int stored_dst_rank_idx = -1, owner = -1;
         EP_STATIC_ASSERT(kNumTopk <= 32, "Too many top-k selections");
         if (lane_idx < kNumTopk) {
-            const auto expert = combined_topk_idx[token_idx * kNumTopk + lane_idx];
-            const int extent_expert =
-                topology::world_expert_to_extent<kNumMaxScaleupRanks, kNumExpertsPerRank, kDirection == kRecv>(topo, static_cast<int>(expert));
-            owner = extent_expert >= 0 ? extent_expert / num_experts_per_rank : -1;
-            if (owner >= 0) {
-                if (is_direct and kDirection == kRecv) {
-                    // AFD expert IDs index the dense FFN roster used for reply rows.
-                    stored_dst_rank_idx = expert / num_experts_per_rank;
-                } else {
-                    stored_dst_rank_idx =
-                        is_direct ? owner % num_scaleup_ranks : owner / num_scaleup_ranks;
-                }
+            const int dst_expert_idx = static_cast<int>(combined_topk_idx[token_idx * kNumTopk + lane_idx]);
+            owner = dst_expert_idx >= 0 ? dst_expert_idx / num_experts_per_rank : -1;
+            if constexpr (kDirection == kRecv) {
+                // Direct AFD replies use FFN roster order. Hybrid replies use the FFN's domain.
+                const int extent = topology::ffn_extent_rank(topo, owner);
+                if (extent < 0)
+                    owner = -1;
+                else
+                    stored_dst_rank_idx = is_direct ? owner : extent / num_scaleup_ranks;
+            } else {
+                const int owner_slot = topology::rank_slot(topo, owner);
+                const int owner_domain = owner_slot / kNumMaxScaleupRanks, owner_position = owner_slot % kNumMaxScaleupRanks;
+                // A selection of a masked rank's expert was dropped at dispatch: no row to reduce, weight zero
+                if (owner >= 0 and (owner_slot < 0 or not topo.is_active(owner_domain, owner_position)))
+                    owner = -1;
+                stored_dst_rank_idx = owner >= 0 ? (is_direct ? owner_position : owner_domain) : -1;
             }
         }
         __syncwarp();

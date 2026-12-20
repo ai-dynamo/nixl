@@ -6,8 +6,6 @@
 Run with python tests/elastic/test_afd_sizing.py from runtime/ep.
 """
 
-import json
-
 import torch
 from test_afd import make_cohort
 
@@ -121,6 +119,10 @@ def prepare_replies(worker, attention, ffn_count, received, do_cpu_sync, fp8, sk
         )
         host_counts.append(align_rows(count))
         start = align_rows(end)
+        assert rows[end:start].view(torch.uint8).count_nonzero().item() == 0
+        assert weights[end:start].count_nonzero().item() == 0
+        if fp8:
+            assert scales[end:start].count_nonzero().item() == 0
 
     if do_cpu_sync:
         assert len(rows) == start
@@ -133,13 +135,7 @@ def prepare_replies(worker, attention, ffn_count, received, do_cpu_sync, fp8, sk
         assert len(rows) == expected_allocation
         assert not handle.num_recv_tokens_per_expert_list
 
-    return replies, {
-        "expanded_activation_bytes": rows.nbytes,
-        "expanded_scale_bytes": scales.nbytes if scales is not None else 0,
-        "expanded_weight_bytes": weights.nbytes,
-        "expanded_reply_bytes": replies.nbytes,
-        "compact_reverse_metadata_bytes": handle.recv_src_metadata.nbytes,
-    }
+    return replies
 
 
 def run(rank, layout, fp8):
@@ -148,7 +144,6 @@ def run(rank, layout, fp8):
     attention = [peer for peer, role in enumerate(layout) if role == "A"]
     ffn = [peer for peer, role in enumerate(layout) if role == "F"]
     role = ep.AFDRole.ATTENTION if rank in attention else ep.AFDRole.FFN
-    wire_format = "fp8" if fp8 else "bf16"
     maxima = {"max_num_scaleout_ranks": 1, "max_num_scaleup_ranks": world}
     for multiple in (False, True):
         sizing = {
@@ -175,7 +170,7 @@ def run(rank, layout, fp8):
             "store": cohort.store,
             "explicitly_destroy": True,
         }
-        buf = ep.ElasticBuffer(**construction)
+        buf = ep.ElasticBuffer(**construction, deterministic=multiple)
         buf.connect_ranks(list(cohort.peers))
         cohort.barrier("connected")
         buf.set_active_ranks(list(cohort.world_ranks))
@@ -184,18 +179,67 @@ def run(rank, layout, fp8):
         workspace_bytes = registered_bytes - token_bytes
         assert workspace_bytes > 0 and workspace_bytes % ARENA_ALIGNMENT == 0
         assert buf.num_bytes == token_bytes
-        allocation_metrics = {}
         rounds = [(True, True), (False, True)]
         if len(ffn) > 1:
             rounds.append((False, False))
+        if rank in ffn:
+            stats = torch.zeros(EXPERTS_PER_FFN, dtype=torch.int32)
+            expected_stats = torch.zeros_like(stats)
+        producer = torch.cuda.Stream()
+        ready = torch.cuda.Event(enable_timing=True)
+        done = torch.cuda.Event(enable_timing=True)
         for do_cpu_sync, skew in rounds:
+            overlap = not do_cpu_sync
+
+            def stream_options(*, receive=False):
+                if not overlap:
+                    return {}
+                producer.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(producer):
+                    # Delay only the dependency under test on an independent stream.
+                    options = dict(
+                        allocate_on_comm_stream=True, async_with_compute_stream=True
+                    )
+                    if receive:
+                        options["previous_event"] = buf.capture()
+                    torch.cuda._sleep(40_000_000 if receive else 10_000_000)
+                    ready.record()
+                    key = (
+                        "previous_event_before_epilogue"
+                        if receive
+                        else "previous_event"
+                    )
+                    options[key] = buf.capture()
+                    return options
+
+            def wait(event):
+                if overlap:
+                    done.record(buf.get_comm_stream())
+                    event.current_stream_wait()
+                    done.synchronize()
+                    ready.synchronize()
+                    assert ready.elapsed_time(done) >= 0
+
             if rank in attention:
                 rows, scales, ids, weights = inputs(rank, len(ffn), fp8, skew)
                 payload = (rows, scales) if fp8 else rows
-                receipt, _ = buf.dispatch_send(
-                    payload, ids, weights, do_expand=True, expert_alignment=ALIGNMENT
+                receipt, event = buf.dispatch_send(
+                    payload,
+                    ids,
+                    weights,
+                    do_expand=True,
+                    expert_alignment=ALIGNMENT,
+                    do_handle_copy=not overlap,
+                    **stream_options(),
                 )
-                result, _, _ = buf.combine_recv(receipt)
+                wait(event)
+                assert (receipt.topk_idx.data_ptr() == ids.data_ptr()) == overlap
+                assert torch.equal(receipt.topk_idx, ids)
+                result, _, event = buf.combine_recv(
+                    receipt,
+                    **stream_options(receive=True),
+                )
+                wait(event)
                 expected = reference(rows, scales, ids, weights, len(ffn), multiple)
                 if fp8 and not skew and not multiple:
                     rounded = reference(rows, scales, ids, weights, len(ffn), True)
@@ -207,8 +251,28 @@ def run(rank, layout, fp8):
                     do_expand=True,
                     expert_alignment=ALIGNMENT,
                     do_cpu_sync=do_cpu_sync,
+                    cumulative_local_expert_recv_stats=stats,
+                    do_zero_padding=True,
+                    **stream_options(receive=True),
                 )
-                replies, metrics = prepare_replies(
+                wait(received[-1])
+                handle = received[-2]
+                if buf.deterministic:
+                    # Expanded rows are ordered by source within each expert.
+                    metadata = handle.recv_src_metadata[
+                        : int(handle.num_recv_tokens_device.item())
+                    ]
+                    slots = metadata[:, 2:]
+                    sources = metadata[:, :1].expand_as(slots)
+                    valid = slots >= 0
+                    ordered = sources[valid][slots[valid].argsort()]
+                    for group in ordered.split(
+                        handle.num_unaligned_recv_tokens_per_expert.tolist()
+                    ):
+                        assert torch.equal(group, group.sort().values)
+                expected_stats += handle.num_unaligned_recv_tokens_per_expert
+                assert torch.equal(stats, expected_stats)
+                replies = prepare_replies(
                     ffn.index(rank),
                     attention,
                     len(ffn),
@@ -217,29 +281,10 @@ def run(rank, layout, fp8):
                     fp8,
                     skew,
                 )
-                buf.combine_send(replies, received[-2])
-                allocation_metrics[
-                    f"{'host' if do_cpu_sync else 'device'}_{'skew' if skew else 'fanout'}"
-                ] = metrics
-        print(
-            json.dumps(
-                {
-                    "layout": layout,
-                    "wire_format": wire_format,
-                    "allow_multiple_reduction": multiple,
-                    "rank": rank,
-                    "role": role.value,
-                    "control_workspace_bytes": workspace_bytes,
-                    "registered_token_bytes": token_bytes,
-                    "registered_bytes": registered_bytes,
-                    "union_token_bytes": union,
-                    "token_savings_bytes": union - token_bytes,
-                    "ffn_tensors": allocation_metrics,
-                }
-            ),
-            flush=True,
-        )
+                event = buf.combine_send(replies, received[-2], **stream_options())
+                wait(event)
         torch.cuda.synchronize()
+        buf.barrier(with_cpu_sync=True)
         cohort.barrier("sizing done")
         buf.destroy()
 

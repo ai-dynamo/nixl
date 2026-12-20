@@ -3,11 +3,11 @@
 """Replay a fixed ordinary-copy AFD decode graph with changing contents and routes."""
 
 import argparse
-import statistics
 from unittest import TestCase
 
 import torch
 import torch.distributed as dist
+from afd_modes import check_afd_modes
 from test_afd import make_cohort
 
 from nixl.runtime import ep  # type: ignore[attr-defined]
@@ -121,7 +121,6 @@ def run_case(buf, rank, fp8, expand, bucket):
     with torch.cuda.graph(graph):
         output = forward()
     dist.barrier()
-    samples = {"eager": [], "graph": []}
     for phase in range(5):
         ids.copy_(routes)
         if phase in (0, 3):
@@ -133,28 +132,13 @@ def run_case(buf, rank, fp8, expand, bucket):
         weights.copy_(base_weights.roll(phase, 1))
         if fp8:
             scale.copy_(base_sf + phase)
-        for mode, durations in samples.items():
-            start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
-            dist.barrier()
-            start.record()
-            if mode == "eager":
-                actual = forward()
-            else:
-                graph.replay()
-                actual = output
-            end.record()
-            end.synchronize()
-            check(actual)
-            elapsed = torch.tensor(start.elapsed_time(end) * 1000, dtype=torch.float32)
-            dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
-            durations.append(elapsed.item())
-    if source:
-        print(
-            f"AFD graph fp8={fp8} expanded={expand} bucket={bucket} rank-max median us "
-            f"eager={statistics.median(samples['eager']):.2f} "
-            f"replay={statistics.median(samples['graph']):.2f}",
-            flush=True,
-        )
+        dist.barrier()
+        check(forward())
+        # Preserve the captured address while making stale eager replies observable.
+        x.copy_(-x.float())
+        dist.barrier()
+        graph.replay()
+        check(output)
 
 
 def run(rank):
@@ -187,12 +171,15 @@ def run(rank):
         for expand in (False, True):
             for bucket in (1, CAPACITY):
                 run_case(buf, rank, fp8, expand, bucket)
+        check_afd_modes(buf, rank, (0, 2), HIDDEN, EXPERTS_PER_FFN, fp8)
+        torch.cuda.synchronize()
+        buf.barrier(with_cpu_sync=True)
         dist.barrier()
         buf.destroy()
     dist.destroy_process_group()
 
 
-def run_shared_bucket(rank, check_overflow):
+def run_shared_bucket(rank):
     size = 3
     cohort = make_cohort(rank, size)
     dist.init_process_group(
@@ -238,7 +225,7 @@ def run_shared_bucket(rank, check_overflow):
             else x
         )
 
-        if check_overflow and rank == 2:
+        if rank == 2:
             with TestCase().assertRaisesRegex(ValueError, "bucket"):
                 buf.dispatch_send(
                     payload, routes, num_max_tokens_per_rank=bucket - 1, **options
@@ -248,6 +235,9 @@ def run_shared_bucket(rank, check_overflow):
             if source:
                 handle, _ = buf.dispatch_send(
                     payload, routes, num_max_tokens_per_rank=bucket, **options
+                )
+                assert (
+                    handle.channel_linked_list.shape[0] == buf._afd_dispatch_channels()
                 )
                 return buf.combine_recv(handle)[0]
             rows, _, _, handle, _ = buf.dispatch_recv(
@@ -288,6 +278,8 @@ def run_shared_bucket(rank, check_overflow):
         dist.barrier()
         graph.replay()
         check(result, (1, 2))
+        torch.cuda.synchronize()
+        buf.barrier(with_cpu_sync=True)
         dist.barrier()
         # Reset before destroying the buffer whose allocations the graph references.
         graph.reset()
@@ -306,6 +298,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not args.check_overflow:
         torch.multiprocessing.spawn(run, nprocs=3)
-    torch.multiprocessing.spawn(
-        run_shared_bucket, args=(args.check_overflow,), nprocs=3
-    )
+    torch.multiprocessing.spawn(run_shared_bucket, nprocs=3)

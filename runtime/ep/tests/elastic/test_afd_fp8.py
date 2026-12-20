@@ -94,7 +94,6 @@ def worker_reply(rank, round_idx, rows, scales, ids, weights, count):
     assert count == len(expected_bits)
     assert rows.dtype == torch.float8_e4m3fn and scales.dtype == torch.float32
     assert scales.shape == (len(rows), HIDDEN // SCALE_BLOCK)
-    assert scales.is_contiguous()
     bits = rows[:count].view(torch.uint8)
     received_order = bits[:, 0].argsort()
     expected_order = expected_bits[:, 0].argsort()
@@ -145,6 +144,7 @@ def run(rank):
     cohort.barrier("roles configured")
     bucket = 3
     for round_idx, do_cpu_sync in enumerate((True, False)):
+        alignment = 4 if not do_cpu_sync else 1
         if rank in ATTENTION:
             rows, scales, ids, weights = inputs(rank, round_idx)
             if round_idx == 0:
@@ -154,8 +154,13 @@ def run(rank):
                     with TestCase().assertRaisesRegex(ValueError, "scales"):
                         buf.dispatch_send((rows, invalid_scales), ids, weights)
             handle, _ = buf.dispatch_send(
-                (rows, scales), ids, weights, num_max_tokens_per_rank=bucket
+                (rows, scales),
+                ids,
+                weights,
+                num_max_tokens_per_rank=bucket,
+                expert_alignment=alignment,
             )
+            assert handle.channel_linked_list.shape[0] == buf._afd_dispatch_channels()
             combined, _, _ = buf.combine_recv(handle)
             torch.testing.assert_close(
                 combined, reference(rows, scales, ids, weights), rtol=0, atol=0
@@ -165,31 +170,49 @@ def run(rank):
                 with_weights=True,
                 do_cpu_sync=do_cpu_sync,
                 num_max_tokens_per_rank=bucket,
+                expert_alignment=alignment,
+                use_tma_aligned_col_major_sf=not do_cpu_sync,
             )
+            if do_cpu_sync:
+                assert scales.is_contiguous()
+            else:
+                assert scales.stride(0) == 1 and scales.stride(1) >= len(rows)
+                assert scales.stride(1) * scales.element_size() % 16 == 0
             count = int(handle.num_recv_tokens_device.item())
             assert len(rows) == (count if do_cpu_sync else len(ATTENTION) * bucket)
+            counts = torch.stack(
+                [(ids[:count] == i).sum() for i in range(EXPERTS_PER_FFN)]
+            )
+            aligned = (counts + alignment - 1) // alignment * alignment
+            assert torch.equal(handle.num_unaligned_recv_tokens_per_expert, counts)
+            assert torch.equal(
+                handle.psum_num_recv_tokens_per_expert, aligned.cumsum(0)
+            )
             buf.combine_send(
                 worker_reply(rank, round_idx, rows, scales, ids, weights, count), handle
             )
     torch.cuda.synchronize()
+    buf.barrier(with_cpu_sync=True)
     cohort.barrier("FP8 done")
     buf.destroy()
     if rank == 0:
         print("Compact FP8 AFD with BF16 replies passed", flush=True)
 
 
-def packed_inputs(rank, wire):
+def packed_inputs(rank, wire, round_idx):
     code_cols = HIDDEN // 2 if wire == "nvfp4" else HIDDEN
     scale_cols = HIDDEN // 16 if wire == "nvfp4" else HIDDEN // 512
     codes = (torch.arange(2 * code_cols).reshape(2, code_cols) + rank).to(torch.uint8)
     codes[:, 0] = torch.arange(len(codes)) + 2 * rank
+    # Flip the high bit each round, preserving the order of the two token IDs.
+    codes.bitwise_xor_(round_idx << 7)
     if wire != "nvfp4":
         codes = codes.view(torch.float8_e4m3fn)
     if wire == "fp8_unscaled":
         return codes, None
     scales = torch.arange(2 * scale_cols).reshape(2, scale_cols) + rank
     dtype = torch.uint8 if wire == "nvfp4" else torch.int32
-    return codes, scales.to(dtype)
+    return codes, (scales + round_idx).to(dtype)
 
 
 def run_packed(rank, wire):
@@ -212,40 +235,52 @@ def run_packed(rank, wire):
     buf.connect_ranks(list(cohort.peers))
     cohort.barrier("connected")
     buf.set_active_ranks(list(cohort.world_ranks))
-    for sync in (True, False):
+    for round_idx, sync in enumerate((True, False)):
         if rank in attention:
-            codes, scales = packed_inputs(rank, wire)
+            codes, scales = packed_inputs(rank, wire, round_idx)
             routes = torch.full((2, 1), attention.index(rank), dtype=ep.topk_idx_t)
             handle, _ = buf.dispatch_send(
                 codes if scales is None else (codes, scales), routes
             )
+            assert handle.channel_linked_list.shape[0] == buf._afd_dispatch_channels()
             combined, _, _ = buf.combine_recv(handle)
             expected = codes.view(torch.uint8)[:, :1].bfloat16()
             torch.testing.assert_close(
-                combined, expected.expand_as(combined), rtol=0, atol=0
+                combined, expected.expand(len(codes), HIDDEN), rtol=0, atol=0
             )
         else:
-            payload, _, _, handle, _ = buf.dispatch_recv(do_cpu_sync=sync)
+            column_major = wire != "nvfp4" and not sync
+            if wire == "nvfp4" and sync:
+                with TestCase().assertRaisesRegex(
+                    RuntimeError, "NVFP4 scales must use row-major layout"
+                ):
+                    buf.dispatch_recv(use_tma_aligned_col_major_sf=True)
+            payload, _, _, handle, _ = buf.dispatch_recv(
+                do_cpu_sync=sync, use_tma_aligned_col_major_sf=column_major
+            )
             source = attention[ffn.index(rank)]
-            expected_codes, expected_scales = packed_inputs(source, wire)
+            expected_codes, expected_scales = packed_inputs(source, wire, round_idx)
             codes, scales = payload if isinstance(payload, tuple) else (payload, None)
             received = codes[:2].view(torch.uint8)
             expected = expected_codes.view(torch.uint8)
             order, expected_order = received[:, 0].argsort(), expected[:, 0].argsort()
             assert torch.equal(received[order], expected[expected_order])
             if expected_scales is not None:
+                if column_major:
+                    assert scales.stride(0) == 1 and scales.stride(1) >= len(codes)
+                    assert scales.stride(1) * scales.element_size() % 16 == 0
                 assert scales.dtype == (
                     torch.float8_e4m3fn if wire == "nvfp4" else torch.int32
                 )
-                assert torch.equal(
-                    scales[:2].view(torch.uint8)[order],
-                    expected_scales.view(torch.uint8)[expected_order],
-                )
+                if wire == "nvfp4":
+                    scales = scales.view(torch.uint8)
+                assert torch.equal(scales[:2][order], expected_scales[expected_order])
             else:
                 assert scales is None
             replies = codes.view(torch.uint8)[:, :1].bfloat16()
             buf.combine_send(replies.expand(-1, HIDDEN).contiguous(), handle)
     torch.cuda.synchronize()
+    buf.barrier(with_cpu_sync=True)
     cohort.barrier("packed done")
     buf.destroy()
 

@@ -12,6 +12,7 @@ import os
 
 import torch
 import torch.distributed as dist
+from test_afd_fp8 import HIDDEN as PACKED_HIDDEN
 from test_afd_fp8 import packed_inputs
 
 from nixl.runtime import ep  # type: ignore[attr-defined]
@@ -55,15 +56,31 @@ def check_exchange(buf, rank, attention, ffn, width, cpu_sync, device):
         source_inputs(i, worker_targets(source, ffn, width), cpu_sync, device)
         for i, source in enumerate(attention)
     ]
+    alignment = 4 if cpu_sync else 1
     if rank in attention:
         x, routes = inputs[attention.index(rank)]
-        handle, _ = buf.dispatch_send(x, routes)
+        handle, event = buf.dispatch_send(
+            x,
+            routes,
+            expert_alignment=alignment,
+            async_with_compute_stream=not cpu_sync,
+        )
+        if not cpu_sync:
+            event.current_stream_wait()
         torch.testing.assert_close(handle.topk_idx, routes)
-        actual, _, event = buf.combine_recv(handle)
+        actual, _, event = buf.combine_recv(
+            handle, async_with_compute_stream=not cpu_sync
+        )
         if event.event is not None:
             event.current_stream_wait()
-        # Each expert contributes its source activation plus its logical expert ID.
-        expected = (TOPK * x.float() + routes.sum(dim=1, keepdim=True)).bfloat16()
+        # Each FFN rounds its subtotal before sending it back to Attention.
+        expected = torch.zeros_like(x, dtype=torch.float32)
+        for worker in sorted(set(worker_targets(rank, ffn, width))):
+            local = routes // EXPERTS_PER_FFN == worker
+            subtotal = x.float() * local.sum(dim=1, keepdim=True)
+            subtotal += routes.masked_fill(~local, 0).sum(dim=1, keepdim=True)
+            expected += subtotal.bfloat16()
+        expected = expected.bfloat16()
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         return
 
@@ -77,11 +94,19 @@ def check_exchange(buf, rank, attention, ffn, width, cpu_sync, device):
     expected_idx = torch.cat(expected_ids)
     count = len(expected_x)
 
+    stats = torch.zeros(EXPERTS_PER_FFN, dtype=torch.int32, device=device)
     received, ids, weights, handle, event = buf.dispatch_recv(
-        with_weights=True, do_cpu_sync=cpu_sync
+        with_weights=True,
+        do_cpu_sync=cpu_sync,
+        expert_alignment=alignment,
+        cumulative_local_expert_recv_stats=stats,
+        async_with_compute_stream=not cpu_sync,
     )
     if event.event is not None:
         event.current_stream_wait()
+    if buf.deterministic:
+        sources = handle.recv_src_metadata[:count, 0]
+        assert torch.equal(sources, sources.sort().values)
     assert handle._recv_count_is_exact == cpu_sync
     assert received.shape == (count if cpu_sync else len(attention) * BUCKET, HIDDEN)
     assert ids.shape == (len(received), TOPK)
@@ -96,16 +121,20 @@ def check_exchange(buf, rank, attention, ffn, width, cpu_sync, device):
         received[:count].float() * valid.sum(dim=1, keepdim=True)
         + local_ids.masked_fill(~valid, 0).sum(dim=1, keepdim=True)
     ).bfloat16()
-    buf.combine_send(replies, handle)
+    event = buf.combine_send(replies, handle, async_with_compute_stream=not cpu_sync)
+    if not cpu_sync:
+        event.current_stream_wait()
 
     # Arrival order may vary across sources and across the NVLink and RDMA paths.
     order = received[:count, 0].argsort()
     torch.testing.assert_close(received[:count][order], expected_x, rtol=0, atol=0)
     torch.testing.assert_close(ids[:count][order], expected_idx, rtol=0, atol=0)
     assert handle.num_recv_tokens_device.item() == count
+    assert torch.equal(stats, handle.num_unaligned_recv_tokens_per_expert)
     if cpu_sync:
         assert handle.num_recv_tokens_per_expert_list == [
-            (expected_idx == i).sum().item() for i in range(EXPERTS_PER_FFN)
+            ((expected_idx == i).sum().item() + alignment - 1) // alignment * alignment
+            for i in range(EXPERTS_PER_FFN)
         ]
     else:
         assert not handle.num_recv_tokens_per_expert_list
@@ -125,7 +154,7 @@ def check_packed_hybrid(rank, world, width, store, group, device, wire):
         role=ep.AFDRole.ATTENTION if rank in attention else ep.AFDRole.FFN,
         use_fp8_dispatch=True,
         afd_dispatch_format=wire,
-        hidden=512,
+        hidden=PACKED_HIDDEN,
         num_topk=1,
         num_experts_per_rank=1,
         num_max_tokens_per_rank=8,
@@ -135,9 +164,9 @@ def check_packed_hybrid(rank, world, width, store, group, device, wire):
     dist.barrier(group=group)
     buf.set_active_ranks(list(range(world)))
     with torch.device(device):
-        for sync in (True, False):
+        for round_idx, sync in enumerate((True, False)):
             if rank in attention:
-                codes, scales = packed_inputs(rank, wire)
+                codes, scales = packed_inputs(rank, wire, round_idx)
                 routes = torch.full(
                     (2, 1), ffn.index(targets[rank]), dtype=ep.topk_idx_t
                 )
@@ -149,7 +178,7 @@ def check_packed_hybrid(rank, world, width, store, group, device, wire):
                 combined, _, _ = buf.combine_recv(handle)
                 expected = codes.view(torch.uint8)[:, :1].bfloat16()
                 torch.testing.assert_close(
-                    combined, expected.expand_as(combined), rtol=0, atol=0
+                    combined, expected.expand(len(codes), PACKED_HIDDEN), rtol=0, atol=0
                 )
             else:
                 payload, _, _, handle, _ = buf.dispatch_recv(
@@ -163,7 +192,9 @@ def check_packed_hybrid(rank, world, width, store, group, device, wire):
                     2 if source is not None else 0
                 )
                 if source is not None:
-                    expected_codes, expected_scales = packed_inputs(source, wire)
+                    expected_codes, expected_scales = packed_inputs(
+                        source, wire, round_idx
+                    )
                     bits = codes[:2].view(torch.uint8)
                     order = bits[:, 0].argsort()
                     assert torch.equal(bits[order], expected_codes.view(torch.uint8))
@@ -175,7 +206,7 @@ def check_packed_hybrid(rank, world, width, store, group, device, wire):
                     else:
                         assert scales is None
                 replies = codes.view(torch.uint8)[:, :1].bfloat16()
-                buf.combine_send(replies.expand(-1, 512).contiguous(), handle)
+                buf.combine_send(replies.expand(-1, PACKED_HIDDEN).contiguous(), handle)
     torch.cuda.synchronize()
     buf.barrier(with_cpu_sync=True)
     dist.barrier(group=group)
@@ -212,11 +243,15 @@ def main():
     role = ep.AFDRole.ATTENTION if rank % width == 0 else ep.AFDRole.FFN
     # A buffer sized for several domains uses direct routing with a single active domain.
     local_ranks = tuple(range(rank // width * width, (rank // width + 1) * width))
-    buf = ep.ElasticBuffer(**config, role=role)
+    buf = ep.ElasticBuffer(**config, role=role, deterministic=True)
     buf.connect_ranks([peer for peer in local_ranks if peer != rank])
     dist.barrier(group=group)
     buf.set_active_ranks(local_ranks)
     assert buf._get_mode() == "direct"
+    assert buf.get_active_ranks() == list(local_ranks)
+    assert buf.runtime.get_rank_mapping() == [
+        r % width if r in local_ranks else -1 for r in range(world)
+    ]
     for cpu_sync in (True, False):
         check_exchange(
             buf, rank, local_ranks[:1], local_ranks[1:], width, cpu_sync, device
@@ -234,12 +269,12 @@ def main():
         hidden=HIDDEN,
         num_topk=TOPK,
     )
-    # Use a bucket large enough that 2 MiB registration alignment cannot hide differences.
+    # At this capacity the FFN dispatch arena exceeds Attention BF16 combine even with FP8.
     for fp8 in (False, True):
         probe = dict(
             sizing,
             max_num_scaleup_ranks=4,
-            num_max_tokens_per_rank=1025,
+            num_max_tokens_per_rank=2048,
             num_topk=1,
             use_fp8_dispatch=fp8,
             num_zero_copy_slots=0,
@@ -268,7 +303,7 @@ def main():
     for placement, attention in placements:
         ffn = tuple(peer for peer in range(world) if peer not in attention)
         role = ep.AFDRole.ATTENTION if rank in attention else ep.AFDRole.FFN
-        buf = ep.ElasticBuffer(**config, role=role)
+        buf = ep.ElasticBuffer(**config, role=role, deterministic=True)
         assert buf.num_bytes == ep.ElasticBuffer.get_buffer_size_hint(
             **sizing, role=role
         )

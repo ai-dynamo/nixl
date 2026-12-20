@@ -22,6 +22,7 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
+from afd_modes import check_afd_modes
 
 from nixl.runtime import ep  # type: ignore[attr-defined]
 
@@ -384,6 +385,7 @@ def main():
                     records[key] = run_case(
                         buf, rank, fp8, device, group, empty, expanded
                     )
+            check_afd_modes(buf, rank, WORKERS, HIDDEN, EXPERTS_PER_FFN, fp8)
             buf.barrier(with_cpu_sync=True)
             dist.barrier(group=group)
             buf.destroy()

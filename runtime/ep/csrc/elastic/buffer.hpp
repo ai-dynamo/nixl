@@ -50,9 +50,9 @@ public:
 
     // Python-facing: the position mask as 64-bit words, least significant first (missing words are zero)
     void update_topology_masks(int mode, uint32_t scaleout_mask, const std::vector<uint64_t>& scaleup_mask_words,
-                               const std::vector<int> &disconnect_ranks,
-                               const std::vector<int> &attention_ranks,
-                               const std::vector<int> &ffn_ranks);
+                               const std::vector<int>& disconnect_ranks,
+                               const std::vector<int>& attention_ranks,
+                               const std::vector<int>& ffn_ranks);
 
     int get_mode() const;
 
@@ -72,6 +72,8 @@ public:
     std::string get_local_metadata() const;
 
     peer_info_t get_local_peer_info() const;
+
+    int get_afd_dispatch_channels(int num_hidden_bytes, int num_sf_packs) const;
 
     void connect_ranks(const std::vector<int>& world_ranks, const std::vector<std::string>& remote_agent_names,
                        const std::vector<peer_info_t>& peer_infos, const std::vector<int>& world_to_slot,
@@ -98,7 +100,7 @@ public:
 
     static std::tuple<int64_t, int64_t> get_dispatch_buffer_size(int num_max_tokens_per_rank,
                                             int num_hidden_bytes, int num_sf_packs, int num_topk,
-                                            int num_scaleout_ranks, int num_scaleup_ranks, BufferRole role = BufferRole::Regular);
+                                            int num_scaleout_ranks, int num_scaleup_ranks, BufferRole role);
 
     static std::tuple<int64_t, int64_t> get_combine_buffer_size(int num_max_tokens_per_rank, int hidden, int num_topk,
                                            int num_scaleout_ranks, int num_scaleup_ranks,
@@ -118,12 +120,12 @@ public:
 
     static int64_t get_direct_combine_bytes(int num_max_tokens_per_rank, int hidden, int num_topk,
                                             int max_num_scaleout_ranks, int max_num_scaleup_ranks,
-                                            bool allow_multiple_reduction, BufferRole role);
+                                            bool allow_multiple_reduction);
     void* get_small_combine_buffer(int num_max_tokens_per_rank, int hidden, int num_topk) const;
 
     static int64_t get_zero_copy_slot_bytes(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                                            int num_max_tokens_per_rank, int hidden, int num_topk,
-                                           bool use_fp8_dispatch, BufferRole role);
+                                           bool use_fp8_dispatch);
 
     // Includes the output slots; the committed extent's communication sub-layouts are prefixes of the maximum ones.
     static int64_t calculate_buffer_size(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
@@ -131,9 +133,7 @@ public:
                                          int num_topk,
                                          bool use_fp8_dispatch,
                                          bool allow_multiple_reduction, int num_zero_copy_slots,
-                                         BufferRole role = BufferRole::Regular,
-                                         std::optional<int> max_attention_ranks = std::nullopt,
-                                         std::optional<int> max_ffn_ranks = std::nullopt);
+                                         BufferRole role, int max_attention_ranks, int max_ffn_ranks);
 
     int64_t get_num_bytes() const;
 
@@ -160,8 +160,7 @@ public:
              bool do_handle_copy, bool do_cpu_sync,
              bool do_expand, bool do_zero_padding,
              bool use_tma_aligned_col_major_sf,
-             bool allow_zero_copy,
-             int zero_copy_slot) const;
+             bool allow_zero_copy, int zero_copy_slot) const;
 
     std::tuple<torch::Tensor, std::optional<EventHandle>>
     combine(const torch::Tensor& x,
@@ -199,17 +198,12 @@ private:
     static BufferSizes calculate_buffer_sizes(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                                                int num_max_tokens_per_rank, int hidden, int num_topk,
                                                bool use_fp8_dispatch, bool allow_multiple_reduction,
-                                               int num_zero_copy_slots, BufferRole role = BufferRole::Regular,
-                                               std::optional<int> max_attention_ranks = std::nullopt,
-                                               std::optional<int> max_ffn_ranks = std::nullopt);
+                                               int num_zero_copy_slots, BufferRole role,
+                                               int max_attention_ranks, int max_ffn_ranks);
 
-    topology::EPTopology make_topology(int mode, uint32_t scaleout_mask, const topology::ScaleupMask& scaleup_mask) const;
-
-    topology::AFDTopology
-    make_afd_topology(const topology::EPTopology &next,
-                      const std::vector<int> &attention_ranks,
-                      const std::vector<int> &ffn_ranks) const;
-
+    topology::EPTopology make_topology(int mode, uint32_t scaleout_mask, const topology::ScaleupMask& scaleup_mask,
+                                       const std::vector<int>& attention_ranks = {},
+                                       const std::vector<int>& ffn_ranks = {});
     void publish_topology(const topology::EPTopology& next, const at::cuda::CUDAStream& stream);
 
     // The committed topology descriptor of an active rank: `dispatch` / `combine` refuse a rank outside the committed world
@@ -259,11 +253,9 @@ private:
     const int configured_hidden, configured_topk;
     const BufferRole role;
     const int max_attention_ranks, max_ffn_ranks;
-    torch::Tensor afd_topology_tensor;
-    topology::AFDTopology afd_topology_host{};
     // Adaptive kernels: device-side topology descriptor (+ host mirror)
     torch::Tensor topology_tensor, rank_mapping_tensor;
-    std::vector<int> committed_rank_maps;  // world-to-slot followed by slot-to-world
+    std::vector<int> prepared_rank_maps, committed_rank_maps;  // EP or AFD routing followed by slot-to-world
     topology::EPTopology topology_host;
 };
 

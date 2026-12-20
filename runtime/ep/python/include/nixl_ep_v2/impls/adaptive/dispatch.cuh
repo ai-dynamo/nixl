@@ -6,7 +6,7 @@
 
 #include <utility>
 
-#include <nixl_ep_v2/impls/adaptive/afd.cuh>
+#include <nixl_ep_v2/common/comm.cuh>
 #include <nixl_ep_v2/common/compiled.cuh>
 #include <nixl_ep_v2/common/exception.cuh>
 #include <nixl_ep_v2/common/layout.cuh>
@@ -27,8 +27,7 @@ template <bool kDoCPUSync, bool kZeroCopy,
           int kNumMaxScaleoutRanks, int kNumMaxScaleupRanks,
           int kNumHiddenBytes, int kNumSFPacks,
           int kNumExpertsPerRank, int kNumTopk, int kExpertAlignment,
-          int64_t kNumTimeoutCycles,
-          bool kEnableBlockLocalCounts = false,
+          int64_t kNumTimeoutCycles, bool kEnableBlockLocalCounts = false,
           int kDirection = kFused,
           int kNumScaleupRanksPerLane = math::constexpr_ceil_div(kNumMaxScaleupRanks, 32),
           int kNumScaleoutWarps = kNumChannelsPerSM,
@@ -67,14 +66,18 @@ adaptive_dispatch_impl(
     EP_STATIC_ASSERT(kNumTopk <= 32, "Insufficient lanes for top-k selections");
 
     // Topology: uniform per block, read once
-    auto topo = topology::load(topology_ptr);
+    const bool isAfd = kDirection != kFused;
+    auto topo = topology::load<isAfd>(topology_ptr);
     const auto sm_idx = static_cast<int>(blockIdx.x), thread_idx = static_cast<int>(threadIdx.x);
 
     topo.check_launch();
+
+    // Direct mode: one active NVLink domain, including a nonzero domain index.
+    // Data warps write to each peer's position without scale-out staging or forwarding.
     const bool is_direct = kNumMaxScaleoutRanks == 1 or topo.mode == topology::kModeDirect;
-    if (is_direct and kDirection != kFused) {
-        topo.scaleup_mask = kDirection == kSend ? topo.afd->ffn_mask : topo.afd->attention_mask;
-    }
+
+    if (isAfd and is_direct)
+        topo.scaleup_mask = topo.afd_peer_mask();
 
     // The transport context comes from the topology descriptor (`EPTopology`), not from the launch
     const auto ctx = nixl::load_context(topo.transport);
@@ -127,20 +130,13 @@ adaptive_dispatch_impl(
     const bool small_capacity = num_max_tokens_per_rank <= kNumMaxSeparateCombineTokens;
     const bool small_batch = num_tokens <= kNumMaxSeparateCombineTokens;
     if (is_direct) {
-        if constexpr (kDirection == kRecv) {
-            comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(
-                transport, workspace_layout, topo, sm_idx, thread_idx, [](int) { return true; });
-        } else if constexpr (kDirection == kFused) {
-            // With a small declared capacity every rank's batch is small and none can take zero
-            // copy.
-            const int flags = (kZeroCopy ? comm::kZeroCopyEligible : 0) |
-                (small_batch ? comm::kSmallCombineEligible : 0);
+        if constexpr (kDirection != kSend) {
+            // With a small declared capacity every rank's batch is small and none can take zero copy.
+            const int flags = (kZeroCopy ? comm::kZeroCopyEligible : 0) | (small_batch ? comm::kSmallCombineEligible : 0);
             comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(
                 transport, workspace_layout, topo, sm_idx, thread_idx, [&](int peer) {
-                    if (not small_capacity) {
-                        transport.put_value<int>(
-                            workspace_layout.get_dispatch_flags_ptr(ctx.world_rank), flags, peer);
-                    }
+                    if (not isAfd and not small_capacity)
+                        transport.put_value<int>(workspace_layout.get_dispatch_flags_ptr(ctx.world_rank), flags, peer);
                     return true;
                 });
         }
@@ -184,7 +180,7 @@ adaptive_dispatch_impl(
         token_layout, 1, num_max_tokens_per_rank, send_buffer);
     auto scaleout_recv_buffer = layout::dispatch_relay_layout(
         token_layout, num_scaleout_ranks, num_channels, num_max_tokens_per_rank,
-        kDirection != kFused and not is_direct ? buffer : scaleup_buffer.get_buffer_end_ptr());
+        isAfd and not is_direct ? buffer : scaleup_buffer.get_buffer_end_ptr());
 
     // Init TMA for scale-out and forward warps
     ptx::arrival_phase phase = 0;
@@ -251,35 +247,20 @@ adaptive_dispatch_impl(
                 if constexpr (kZeroCopy)
                     *workspace_layout.get_zero_copy_base_ptr(pos) = 0;
             }
-            if constexpr (kDirection == kFused) {
-                bool all_small = small_batch;
-                const auto read_peer_flags = [&](int peer) {
-                    // Read this dispatch's vote before ARRIVED lets the peer publish its next one.
-                    if (not small_capacity) {
-                        const int flags =
-                            ptx::ld_volatile<int>(workspace_layout.get_dispatch_flags_ptr(peer));
-                        all_small &= (flags & comm::kSmallCombineEligible) != 0;
-                    }
-                };
-                comm::peer_arrived_exchange_rt<kNumTimeoutCycles,
-                                               comm::kDirectDispatchTag,
-                                               kNumMaxScaleupRanks>(
-                    transport, workspace_layout, topo, lane_idx, false, read_peer_flags);
+            bool all_small = small_batch;
+            const auto read_peer_flags = [&](int peer) {
+                // Read this dispatch's vote before ARRIVED lets the peer publish its next one.
                 if (not small_capacity) {
-                    const bool use_separate = ptx::all(all_small);
-                    if (lane_idx == 0) {
-                        *token_metadata_at_forward =
-                            use_separate ? layout::CombineRecvBuffers::kAllSmall : 0;
-                    }
+                    const int flags = ptx::ld_volatile<int>(workspace_layout.get_dispatch_flags_ptr(peer));
+                    all_small &= (flags & comm::kSmallCombineEligible) != 0;
                 }
-            }
-            if constexpr (kDirection == kSend or kDirection == kRecv) {
-                finish_afd_exchange<kDirection,
-                                    true,
-                                    kNumTimeoutCycles,
-                                    comm::kDirectDispatchTag,
-                                    kNumMaxScaleupRanks>(
-                    transport, workspace_layout, topo, lane_idx);
+            };
+            comm::peer_arrived_exchange_rt<kNumTimeoutCycles, comm::kDirectDispatchTag, kNumMaxScaleupRanks, kDirection>(
+                transport, workspace_layout, topo, lane_idx, false, read_peer_flags);
+            if (not isAfd and not small_capacity) {
+                const bool use_separate = ptx::all(all_small);
+                if (lane_idx == 0)
+                    *token_metadata_at_forward = use_separate ? layout::CombineRecvBuffers::kAllSmall : 0;
             }
             cudaTriggerProgrammaticLaunchCompletion();
         }
@@ -330,7 +311,8 @@ adaptive_dispatch_impl(
 
         // The launcher selects this specialization only when block 0 counts every local token.
         const bool counts_are_local = kEnableBlockLocalCounts and is_direct;
-        if ((not is_direct or kDirection != kRecv) and not counts_are_local) {
+        const bool publish_counts = not is_direct or kDirection != kRecv;
+        if (publish_counts and not counts_are_local) {
             for (int i = thread_idx; i < num_ranks + num_experts; i += kNumNotifyThreads) {
                 const int64_t counter = (1ll << 32ll) | rank_expert_count[i];
                 ptx::red_add(workspace_layout.get_notify_reduction_workspace_ptr() + i, counter);
@@ -338,107 +320,107 @@ adaptive_dispatch_impl(
         }
 
         // Do the remaining work by SM 0
-        if (sm_idx == 0) {
-            if (not is_direct or kDirection != kRecv) {
-                for (int i = thread_idx; i < num_ranks + num_experts; i += kNumNotifyThreads) {
-                    if (counts_are_local) {
-                        rank_expert_count[i] = math::encode_decode_positive<int>(rank_expert_count[i]);
-                        continue;
-                    }
-                    // Wait for every block to publish its partial counts.
-                    comm::timeout_while<kNumTimeoutCycles>([=](bool is_last_check) {
-                        const auto status = ptx::ld_volatile<int64_t>(workspace_layout.get_notify_reduction_workspace_ptr() + i);
-                        if ((status >> 32) == kNumLaunchSMs) {
-                            // Encode and write into the send buffer (hybrid) or shared memory (direct)
-                            const auto encoded = math::encode_decode_positive<int>(status & 0xffffffffll);
-                            if (is_direct) {
-                                rank_expert_count[i] = encoded;
+        if (sm_idx == 0 and publish_counts) {
+            for (int i = thread_idx; i < num_ranks + num_experts; i += kNumNotifyThreads) {
+                if (counts_are_local) {
+                    rank_expert_count[i] = math::encode_decode_positive<int>(rank_expert_count[i]);
+                    continue;
+                }
+                // Wait for every block to publish its partial counts.
+                comm::timeout_while<kNumTimeoutCycles>([=](bool is_last_check) {
+                    const auto status = ptx::ld_volatile<int64_t>(workspace_layout.get_notify_reduction_workspace_ptr() + i);
+                    if ((status >> 32) == kNumLaunchSMs) {
+                        // Encode and write into the send buffer (hybrid) or shared memory (direct)
+                        const auto encoded = math::encode_decode_positive<int>(status & 0xffffffffll);
+                        if (is_direct) {
+                            rank_expert_count[i] = encoded;
+                        } else {
+                            int* dst_ptr;
+                            if (i < num_ranks) {
+                                dst_ptr = workspace_layout.get_scaleout_rank_count_ptr<true>(
+                                    i / num_scaleup_ranks, i % num_scaleup_ranks);
                             } else {
-                                int* dst_ptr;
-                                if (i < num_ranks) {
-                                    dst_ptr = workspace_layout.get_scaleout_rank_count_ptr<true>(
-                                        i / num_scaleup_ranks, i % num_scaleup_ranks);
-                                } else {
-                                    const int expert_idx = i - num_ranks;
-                                    dst_ptr = workspace_layout.get_scaleout_expert_count_ptr<true>(
-                                        expert_idx / num_experts_per_scaleout, expert_idx % num_experts_per_scaleout);
-                                }
-                                *dst_ptr = encoded;
+                                const int expert_idx = i - num_ranks;
+                                dst_ptr = workspace_layout.get_scaleout_expert_count_ptr<true>(
+                                    expert_idx / num_experts_per_scaleout, expert_idx % num_experts_per_scaleout);
                             }
-
-                            // Clear the counter before the next dispatch.
-                            workspace_layout.get_notify_reduction_workspace_ptr()[i] = 0;
-                            return true;
+                            *dst_ptr = encoded;
                         }
 
-                        if (is_last_check) {
-                            printf("NIXL EP adaptive notify (GPU reduction) timeout, scale-out: %d/%d, scale-up: %d/%d, "
-                                   "slot: %d, status: %d | %d, expected: %d\n",
-                                   scaleout_rank_idx, num_scaleout_ranks, scaleup_rank_idx, num_scaleup_ranks, i,
-                                   static_cast<int>(status >> 32), static_cast<int>(status & 0xffffffff), kNumLaunchSMs);
-                        }
-                        return false;
-                    });
-                }
-                ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+                        // Clean for the next usage
+                        workspace_layout.get_notify_reduction_workspace_ptr()[i] = 0;
+                        return true;
+                    }
+
+                    if (is_last_check) {
+                        printf("NIXL EP adaptive notify (GPU reduction) timeout, scale-out: %d/%d, scale-up: %d/%d, "
+                               "slot: %d, status: %d | %d, expected: %d\n",
+                               scaleout_rank_idx, num_scaleout_ranks, scaleup_rank_idx, num_scaleup_ranks, i,
+                               static_cast<int>(status >> 32), static_cast<int>(status & 0xffffffff), kNumLaunchSMs);
+                    }
+                    return false;
+                });
             }
+            ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+        }
 
+        if (sm_idx == 0) {
             EP_PROFILE_STAMP(ctx.local_base, DispatchCountReduction);
-            if (is_direct) {
-                if constexpr (kDirection != kRecv) {
-                    // Direct mode uses a single-stage exchange over the flat NVLink team. Every
-                    // rank writes its (encoded) per-rank and per-expert counts into its own slots of every peer,
-                    // waits for all peers' slots, and reduces the expert counts locally. No release atomics.
-                    // Rank counts travel in position space (the slot is the writer's position; the value is the count
-                    // destined to our domain's rank at position `i`), expert counts in global space (the slot is the
-                    // writer's rank index times the slots per rank plus the expert): the one active domain need not be domain 0
-                    // Zero copy allgathers rank counts; adjacent lanes write adjacent columns of a peer's row.
-                    if (use_zero_copy) {
-                        for (int i = thread_idx; i < num_scaleup_ranks * num_scaleup_ranks; i += kNumNotifyThreads) {
-                            const int peer_pos = i / num_scaleup_ranks, dst = i % num_scaleup_ranks;
-                            if (not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, peer_pos) or
-                                not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, dst))
-                                continue;
-                            acquire_ready(peer_pos);
-                            transport.put_value<int64_t>(workspace_layout.get_zero_copy_count_ptr(scaleup_rank_idx, dst),
-                                static_cast<int64_t>(rank_count[scaleout_rank_idx * num_scaleup_ranks + dst]),
-                                topology::scaleup_peer<kNumMaxScaleupRanks>(topo, peer_pos));
-                        }
-                    } else {
-                        for (int i = thread_idx; i < num_scaleup_ranks; i += kNumNotifyThreads) {
-                            if (not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, i))
-                                continue;
-                            acquire_ready(i);
-                            transport.put_value<int64_t>(workspace_layout.get_scaleup_rank_count_ptr<false>() + scaleup_rank_idx,
-                                static_cast<int64_t>(rank_count[scaleout_rank_idx * num_scaleup_ranks + i]),
-                                topology::scaleup_peer<kNumMaxScaleupRanks>(topo, i));
-                        }
+            if (is_direct and kDirection != kRecv) {
+                // Direct mode uses a single-stage exchange over the flat NVLink team. Every
+                // rank writes its (encoded) per-rank and per-expert counts into its own slots of every peer,
+                // waits for all peers' slots, and reduces the expert counts locally. No release atomics.
+                // Rank counts travel in position space (the slot is the writer's position; the value is the count
+                // destined to our domain's rank at position `i`), expert counts in global space (the slot is the
+                // writer's rank index times the slots per rank plus the expert): the one active domain need not be domain 0
+                // Zero copy allgathers rank counts; adjacent lanes write adjacent columns of a peer's row.
+                if (use_zero_copy) {
+                    for (int i = thread_idx; i < num_scaleup_ranks * num_scaleup_ranks; i += kNumNotifyThreads) {
+                        const int peer_pos = i / num_scaleup_ranks, dst = i % num_scaleup_ranks;
+                        if (not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, peer_pos) or
+                            not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, dst))
+                            continue;
+                        acquire_ready(peer_pos);
+                        transport.put_value<int64_t>(workspace_layout.get_zero_copy_count_ptr(scaleup_rank_idx, dst),
+                            static_cast<int64_t>(rank_count[scaleout_rank_idx * num_scaleup_ranks + dst]),
+                            topology::scaleup_peer<kNumMaxScaleupRanks>(topo, peer_pos));
                     }
-                    __syncwarp();
-
-                    const auto acquire_expert_count_destination = [&](int i) -> std::pair<int64_t*, int> {
-                        const int dst_rank = i / num_experts_per_rank;
-                        if (not topology::is_rank_active<kNumMaxScaleupRanks>(topo, dst_rank))
-                            return {nullptr, -1};
-                        const int dst_pos = position_of(dst_rank);
-                        acquire_ready(dst_pos);
-                        const int idx = num_experts_per_rank * rank_idx + i % num_experts_per_rank;
-                        auto* dst = workspace_layout.get_scaleup_expert_count_ptr<false>() + idx;
-                        return {dst, topology::scaleup_peer<kNumMaxScaleupRanks>(topo, dst_pos)};
-                    };
-                    // Even slots keep each 16-byte pair aligned and within one destination rank.
-                    if (num_tokens > 0 and not use_zero_copy and kNumExpertsPerRank % 2 == 0) {
-                        for (int i = 2 * thread_idx; i < num_experts; i += 2 * kNumNotifyThreads) {
-                            if (const auto [dst, peer] = acquire_expert_count_destination(i); dst != nullptr)
-                                transport.put_value(reinterpret_cast<longlong2*>(dst), make_longlong2(expert_count[i], expert_count[i + 1]), peer);
-                        }
-                    } else {
-                        for (int i = thread_idx; i < num_experts; i += kNumNotifyThreads) {
-                            if (const auto [dst, peer] = acquire_expert_count_destination(i); dst != nullptr)
-                                transport.put_value(dst, static_cast<int64_t>(expert_count[i]), peer);
-                        }
+                } else {
+                    for (int i = thread_idx; i < num_scaleup_ranks; i += kNumNotifyThreads) {
+                        if (not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, i))
+                            continue;
+                        acquire_ready(i);
+                        transport.put_value<int64_t>(workspace_layout.get_scaleup_rank_count_ptr<false>() + scaleup_rank_idx,
+                            static_cast<int64_t>(rank_count[scaleout_rank_idx * num_scaleup_ranks + i]),
+                            topology::scaleup_peer<kNumMaxScaleupRanks>(topo, i));
                     }
                 }
+                __syncwarp();
+
+                const auto acquire_expert_count_destination = [&](int i) -> std::pair<int64_t*, int> {
+                    const int dst_rank = i / num_experts_per_rank;
+                    if (not topology::is_rank_active<kNumMaxScaleupRanks>(topo, dst_rank))
+                        return {nullptr, -1};
+                    const int dst_pos = position_of(dst_rank);
+                    acquire_ready(dst_pos);
+                    const int idx = num_experts_per_rank * rank_idx + i % num_experts_per_rank;
+                    auto* dst = workspace_layout.get_scaleup_expert_count_ptr<false>() + idx;
+                    return {dst, topology::scaleup_peer<kNumMaxScaleupRanks>(topo, dst_pos)};
+                };
+                // Even slots keep each 16-byte pair aligned and within one destination rank.
+                if (num_tokens > 0 and not use_zero_copy and kNumExpertsPerRank % 2 == 0) {
+                    for (int i = 2 * thread_idx; i < num_experts; i += 2 * kNumNotifyThreads) {
+                        if (const auto [dst, peer] = acquire_expert_count_destination(i); dst != nullptr)
+                            transport.put_value(reinterpret_cast<longlong2*>(dst), make_longlong2(expert_count[i], expert_count[i + 1]), peer);
+                    }
+                } else {
+                    for (int i = thread_idx; i < num_experts; i += kNumNotifyThreads) {
+                        if (const auto [dst, peer] = acquire_expert_count_destination(i); dst != nullptr)
+                            transport.put_value(dst, static_cast<int64_t>(expert_count[i]), peer);
+                    }
+                }
+            }
+            if (is_direct) {
                 // Zero-copy data waits for these bases, so notify must finish before joining the block's arrival.
                 if (not use_zero_copy)
                     end_sequence();
@@ -738,7 +720,7 @@ adaptive_dispatch_impl(
         const int channel_idx = data_warp_idx * kNumLaunchSMs + sm_idx;
 
         // AFD inboxes reserve rows only for Attention sources.
-        const int source_index = kDirection == kSend ? topo.afd->role_index[scaleup_rank_idx] : scaleup_rank_idx;
+        const int source_index = kDirection == kSend ? topo.afd_role_index() : scaleup_rank_idx;
         const int64_t source_offset = source_index * scaleup_buffer.get_num_bytes_per_rank();
 
         // Keep the first wave static; faster warps claim subsequent tokens while their previous stores drain.
@@ -798,17 +780,15 @@ adaptive_dispatch_impl(
                     topology::world_expert_to_extent<kNumMaxScaleupRanks, kNumExpertsPerRank, kDirection == kSend>(
                         topo, static_cast<int>(uncasted_dst_expert_idx));
                 // The destination rank uses the current extent; its NVLink peer is its position.
-                stored_dst_rank_idx =
-                    dst_expert_idx >= 0 ? dst_expert_idx / kNumExpertsPerRank : -1;
+                stored_dst_rank_idx = dst_expert_idx >= 0 ? dst_expert_idx / num_experts_per_rank : -1;
                 tma_buffer.get_topk_idx_ptr()[lane_idx] = dst_expert_idx;
                 if (topk_weights != nullptr) {
                     tma_buffer.get_topk_weights_ptr()[lane_idx] = __ldg(topk_weights + token_idx * kNumTopk + lane_idx);
                 } else if constexpr (kDirection == kSend) {
                     tma_buffer.get_topk_weights_ptr()[lane_idx] = 1.0f;
                 }
-                if (copied_topk_idx != nullptr) {
+                if (copied_topk_idx != nullptr)
                     copied_topk_idx[token_idx * kNumTopk + lane_idx] = uncasted_dst_expert_idx;
-                }
             }
             __syncwarp();
 
@@ -894,7 +874,6 @@ adaptive_dispatch_impl(
                     topo, position_of(stored_dst_rank_idx));
                 const auto dst_ptr = transport.get_p2p_ptr(
                     scaleup_buffer.base, peer, source_offset + stored_dst_slot_idx * scaleup_buffer.get_num_bytes_per_token());
-                EP_DEVICE_ASSERT(dst_ptr != nullptr);
                 ptx::tma_store_1d(dst_ptr, tma_buffer.get_base_ptr(), tma_buffer.get_num_bytes<false>());
             }
             ptx::tma_store_commit();
@@ -907,7 +886,7 @@ adaptive_dispatch_impl(
 
         // One packed word per channel/source domain: finish flag and cumulative ready count.
         int stored_scaleout_tail = 0, stored_old_scaleout_tail = 0;
-        const bool use_incremental_combine = kDirection == kFused and combine_policy::use_incremental(topo, num_tokens);
+        const bool use_incremental_combine = not isAfd and combine_policy::use_incremental(topo, num_tokens);
         auto* channel_ready_atomic_buff = ready_atomic_buff +
             channel_idx * topology::kNumMaxScaleoutRanksCap + scaleout_rank_idx;
         const auto update_scaleout_tail = [&](bool finish_flag = false) {
@@ -1015,8 +994,8 @@ adaptive_dispatch_impl(
         // Publish the last partial batch and finish even when this channel sent no records to a domain.
         update_scaleout_tail(true);
         EP_PROFILE_STAMP(ctx.local_base, DispatchSendSubmitted);
-    } else if (warp_idx >= kNumNotifyWarps + kNumScaleoutWarps) {
-        const auto inbox_offset = (kDirection != kFused ? scaleout_recv_buffer.get_num_bytes() : 0) +
+    } else {
+        const auto inbox_offset = (isAfd ? scaleout_recv_buffer.get_num_bytes() : 0) +
                                   scaleup_rank_idx * scaleup_buffer.get_num_bytes_per_rank();
         scaleout_recv_buffer = scaleout_recv_buffer.get_channel_buffer(channel_idx, num_max_tokens_per_channel);
 
