@@ -61,7 +61,13 @@ private:
     nixl_status_t
     execute(callbackType &&callback) const;
 
+    [[nodiscard]] size_t
+    splitBatchSize(nixl_xfer_op_t operation) const noexcept {
+        return isSglEnabled(operation) ? splitSglBatchSize_ : splitBatchSize_;
+    }
+
     const size_t splitBatchSize_;
+    const size_t splitSglBatchSize_;
 };
 
 #endif // NIXL_SRC_PLUGINS_UCX_UCX_THREAD_POOL_ENGINE_H

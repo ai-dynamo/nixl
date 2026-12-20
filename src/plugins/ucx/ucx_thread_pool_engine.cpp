@@ -450,11 +450,12 @@ nixlUcxThreadPoolEngine::nixlUcxThreadPoolEngine(
     size_t num_threads,
     std::optional<ucs_memory_type_t> required_device_type)
     : nixlUcxThreadEngine(init_params, num_threads, required_device_type),
-      splitBatchSize_(
-          std::max<size_t>(num_threads,
-                           nixl::getBackendParamDefaulted(init_params.customParams,
-                                                          "split_batch_size",
-                                                          isSglEnabled() ? 4096u : 1024u))) {
+      splitBatchSize_(std::max<size_t>(
+          num_threads,
+          nixl::getBackendParamDefaulted(init_params.customParams, "split_batch_size", 1024u))),
+      splitSglBatchSize_(std::max<size_t>(
+          num_threads,
+          nixl::getBackendParamDefaulted(init_params.customParams, "split_batch_size", 4096u))) {
 
     for (size_t i = 0; i < num_threads; ++i) {
         addWorker<nixlUcxDedicatedWorker>(this);
@@ -489,7 +490,7 @@ nixlUcxThreadPoolEngine::prepXfer(const nixl_xfer_op_t &operation,
                                   nixlBackendReqH *&handle,
                                   const nixl_opt_b_args_t *opt_args) const {
     size_t batch_size = local.descCount();
-    if (batch_size < splitBatchSize_) {
+    if (batch_size < splitBatchSize(operation)) {
         return nixlUcxEngine::prepXfer(operation, local, remote, remote_agent, handle, opt_args);
     }
 
@@ -500,7 +501,7 @@ nixlUcxThreadPoolEngine::prepXfer(const nixl_xfer_op_t &operation,
         static_cast<nixlUcxPublicMetadata *>(remote[0].metadataP)->conn;
     comp_handle->init(conn, *conn->getEp(comp_handle->getWorkerId()));
 #ifdef HAVE_UCX_SGL_API
-    if (isSglEnabled()) {
+    if (isSglEnabled(operation)) {
         // TODO: remove the list path with SGL once createXferReq passes raw descriptors too.
         comp_handle->getSgl().emplace(local, remote, comp_handle->getWorkerId(), true);
     }
@@ -517,7 +518,10 @@ nixlUcxThreadPoolEngine::prepXfer(nixl_xfer_op_t operation,
                                   const std::string &remote_agent,
                                   nixlBackendReqH *&handle,
                                   const nixl_opt_b_args_t *opt_args) const {
-    if (descs.maxCount() < splitBatchSize_) {
+    if (!isSglEnabled(operation)) {
+        return {NIXL_ERR_NOT_SUPPORTED};
+    }
+    if (descs.maxCount() < splitSglBatchSize_) {
         return nixlUcxEngine::prepXfer(operation, descs, remote_agent, handle, opt_args);
     }
 
@@ -530,7 +534,7 @@ nixlUcxThreadPoolEngine::prepXfer(nixl_xfer_op_t operation,
     }
 
     std::unique_ptr<nixlUcxBackendReqH> request;
-    if (result.descCount < splitBatchSize_) {
+    if (result.descCount < splitSglBatchSize_) {
         request = std::make_unique<nixlUcxBackendReqH>(worker);
     } else {
         auto comp_handle =
@@ -574,7 +578,7 @@ nixlUcxThreadPoolEngine::sendXferRange(const nixl_xfer_op_t &operation,
         const size_t chunk_end = start_idx + (i + 1) * batch_size / num_chunks;
         try {
 #ifdef HAVE_UCX_SGL_API
-            if (isSglEnabled()) {
+            if (isSglEnabled(operation)) {
                 chunk_handle->getSgl()->bindRkeys(
                     worker.getId(), chunk_start, chunk_end - chunk_start);
             }

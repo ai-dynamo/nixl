@@ -847,11 +847,12 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
                                              remote_indices,
                                              extra_params && extra_params->skipDescMerge));
     handle->engine = backend;
-    nixlXferPrepResult result{NIXL_SUCCESS};
+    nixlXferPrepResult result{NIXL_ERR_NOT_SUPPORTED};
     if (backend->supportsCapability(nixl_backend_capability_t::PREP_RAW_DESCS)) {
         result = backend->prepXfer(
             operation, descs, handle->remoteAgent, handle->backendHandle, &opt_args);
-    } else {
+    }
+    if (result.status == NIXL_ERR_NOT_SUPPORTED) {
         auto &local = handle->initiatorDescs;
         auto &remote = handle->targetDescs;
         local.reserve(descs.maxCount());
