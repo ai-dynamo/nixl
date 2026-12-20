@@ -13,6 +13,10 @@ usage: nixl_telemetry.py <capture> [--agent NAME] [--block BYTES] [--series N] [
 --block:  descriptor size in bytes; adds descriptors per request and post time
           per descriptor.
 --series: also print every Nth per-interval row.
+
+Rates and bytes_per_request count TX+RX bytes over the captured intervals (one-sided
+READ is counted as RX on the initiator). zero_progress_windows lists >= 2 consecutive
+intervals with no completions between active ones: idle or stall, not decided here.
 """
 import json
 import re
@@ -149,6 +153,35 @@ def counter(a, k):
     return a.get(k, 0.0)
 
 
+def moved(a):
+    """Bytes in both directions: one-sided READ is counted as RX on the initiator."""
+    return counter(a, "tx") + counter(a, "rx")
+
+
+def find_stalls(intervals):
+    """Windows of >= 2 consecutive no-completion intervals between progress."""
+    done = [i for i, (_, _, p) in enumerate(intervals) if p]
+    if not done:
+        return []
+    out, start = [], None
+    for i in range(done[0], done[-1] + 1):
+        ta, tb, progressed = intervals[i]
+        if progressed is False and start is None:
+            start = i
+        if progressed is not False and start is not None:
+            if i - start >= 2:
+                a, b = intervals[start][0], intervals[i - 1][1]
+                out.append(
+                    {
+                        "from_s": round(a, 1),
+                        "to_s": round(b, 1),
+                        "duration_s": round(b - a, 1),
+                    }
+                )
+            start = None
+    return out
+
+
 def analyze(scrapes, key, block):
     rows = [(t, s[key]) for t, s in scrapes if key in s]
     t0 = scrapes[0][0]
@@ -156,25 +189,36 @@ def analyze(scrapes, key, block):
     def first(pred):
         return next((t - t0 for t, a in rows if pred(a)), None)
 
-    series = []
+    series, intervals = [], []
+    win_bytes = win_n = 0.0
     for (ta, a), (tb, b) in zip(rows, rows[1:]):
         dt = tb - ta
-        dn = counter(b, "n") - counter(a, "n")
-        dtx = counter(b, "tx") - counter(a, "tx")
-        if dt <= 0 or dn <= 0 or dtx <= 0:
+        if dt <= 0:
             continue
+        dn = counter(b, "n") - counter(a, "n")
+        dbytes = moved(b) - moved(a)
+        if dn <= 0 or dbytes <= 0:
+            intervals.append((ta - t0, tb - t0, False if dn == 0 else None))
+            continue
+        intervals.append((ta - t0, tb - t0, True))
+        win_bytes += dbytes
+        win_n += dn
         dpn = counter(b, "pn") - counter(a, "pn")
         ax = (counter(b, "xs") - counter(a, "xs")) / dn
         ap = (counter(b, "ps") - counter(a, "ps")) / dpn if dpn > 0 else 0.0
-        series.append((tb - t0, dtx / dt / 1e9, dn / dt, ax, ap))
+        series.append((tb - t0, dbytes / dt / 1e9, dn / dt, ax, ap))
     a0, last = rows[0][1], rows[-1][1]
     n, tx = counter(last, "n"), counter(last, "tx")
+    if win_n:
+        per_request = round(win_bytes / win_n)
+    else:
+        per_request = round(moved(last) / n) if n else None
 
     def has_registered(a):
         return counter(a, "reg") > 0
 
     def has_tx_or_xfer(a):
-        return counter(a, "tx") > 0 or counter(a, "n") > 0
+        return moved(a) > 0 or counter(a, "n") > 0
 
     def has_deregistered(a):
         return counter(a, "dereg") > 0
@@ -193,9 +237,10 @@ def analyze(scrapes, key, block):
         "tx_GB": round(tx / 1e9, 3),
         "rx_GB": round(counter(last, "rx") / 1e9, 3),
         "requests": int(n),
-        "bytes_per_request": round(tx / n) if n else None,
+        "bytes_per_request": per_request,
         "errors": {k: int(v) for k, v in last["err"].items() if v},
         "dropped_events": int(counter(last, "drop")),
+        "zero_progress_windows": find_stalls(intervals),
     }
     if series:
         rates = [s[1] for s in series]
