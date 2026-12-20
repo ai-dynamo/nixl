@@ -3,7 +3,9 @@
 # nixl-src. Wheels publish to
 # WHEEL_REPO_URL/verification/g<nixl-sha>.ucx<ucx-sha> (default), or
 # WHEEL_REPO_URL/staging/g<nixl-sha>.ucx<ucx-sha> for manual staging runs, or
-# WHEEL_REPO_URL/<PUBLISH_DIR>/<build-number> for manual release runs.
+# WHEEL_REPO_URL/<PUBLISH_DIR>/<build-number> for release runs and for dev
+# runs (PUBLISH_DIR=dev, from nixl-dev-wheel-release), whose wheels are
+# versioned <ver>.dev<build-number>.
 #
 # A release folder holds a complete wheel set and is owned by this build alone -
 # which is what lets pipeline_stop delete it on failure and mark it, only on
