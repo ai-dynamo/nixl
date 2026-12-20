@@ -14,8 +14,8 @@ usage: nixl_telemetry.py <capture> [--agent NAME] [--block BYTES] [--series N] [
           per descriptor.
 --series: also print every Nth per-interval row.
 
-Rates and bytes_per_request count TX+RX bytes over the captured intervals (one-sided
-READ is counted as RX on the initiator). zero_progress_windows lists >= 2 consecutive
+Rates and bytes_per_request count TX+RX bytes (one-sided READ is counted as RX on the
+initiator); bytes_per_request uses the same intervals as the medians. zero_progress_windows lists >= 2 consecutive
 intervals with no completions between active ones: idle or stall, not decided here.
 """
 import json
@@ -189,8 +189,7 @@ def analyze(scrapes, key, block):
     def first(pred):
         return next((t - t0 for t, a in rows if pred(a)), None)
 
-    series, intervals = [], []
-    win_bytes = win_n = 0.0
+    series, intervals, moved_n = [], [], []
     for (ta, a), (tb, b) in zip(rows, rows[1:]):
         dt = tb - ta
         if dt <= 0:
@@ -201,16 +200,17 @@ def analyze(scrapes, key, block):
             intervals.append((ta - t0, tb - t0, False if dn == 0 else None))
             continue
         intervals.append((ta - t0, tb - t0, True))
-        win_bytes += dbytes
-        win_n += dn
+        moved_n.append((dbytes, dn))
         dpn = counter(b, "pn") - counter(a, "pn")
         ax = (counter(b, "xs") - counter(a, "xs")) / dn
         ap = (counter(b, "ps") - counter(a, "ps")) / dpn if dpn > 0 else 0.0
         series.append((tb - t0, dbytes / dt / 1e9, dn / dt, ax, ap))
     a0, last = rows[0][1], rows[-1][1]
     n, tx = counter(last, "n"), counter(last, "tx")
-    if win_n:
-        per_request = round(win_bytes / win_n)
+    core = moved_n[1:-1] if len(moved_n) > 4 else moved_n
+    core_n = sum(c[1] for c in core)
+    if core_n:
+        per_request = round(sum(c[0] for c in core) / core_n)
     else:
         per_request = round(moved(last) / n) if n else None
 
