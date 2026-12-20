@@ -46,7 +46,7 @@ runs_on_dockers:
       file: 'contrib/Dockerfile',
       name: "${NIXL_BASE_IMAGE_NAME}",
       tag: "${CI_IMAGE_TAG}",
-      build_args: '--build-arg ARCH=${arch} --build-arg NPROC=${NPROC} --build-arg UCX_REF=${UCX_VERSION} --build-arg APT_MIRROR=${APT_MIRROR} --target nixl_base --secret id=ghconfig,src=/tmp/ghconfig',
+      build_args: '--build-arg ARCH=${arch} --build-arg NPROC=${NPROC} --build-arg APT_MIRROR=${APT_MIRROR} --target nixl_base --secret id=ghconfig,src=/tmp/ghconfig',
       credentialsId: 'svc-nixl-github-read-only-token'
     }
   - {
@@ -68,7 +68,6 @@ matrix:
 
 env:
   NPROC: 24
-  UCX_VERSION: "v1.24.x"
   LOCAL_TAG_BASE: "nixl-ci-pr:build-"
   APT_MIRROR: "https://artifactory.nvidia.com/artifactory/ubuntu-public"
   # Auto-derived and patched by cidemo-init.sh at CI time from the CI source files;
@@ -100,23 +99,11 @@ steps:
       rm -f /etc/containers/storage.conf /usr/share/containers/storage.conf
       podman system reset -f || true
       ln -sfT "$(type -p podman)" /usr/bin/docker
-      # github.com credential, used as the "ghconfig" build secret and by the
-      # agent-side clones below.
+      # github.com credential, used as the "ghconfig" build secret.
       . .ci/scripts/common.sh
       write_github_gitconfig /tmp/ghconfig
       if [ -n "${GITLAB_REGISTRY_TOKEN:-}" ]; then
         echo "$GITLAB_REGISTRY_TOKEN" | .ci/scripts/registry-login.sh gitlab-master.nvidia.com:5005 nixl-ci
-      fi
-
-  - name: Prepare environment
-    containerSelector: "{name: 'podman'}"
-    run: |
-      set -e
-      # nixlbench builds against a UCX source tree; nixl consumes UCX_VERSION directly.
-      if [ "$target" = "nixlbench" ]; then
-        rm -rf ucx-src
-        git -c include.path=/tmp/ghconfig clone https://github.com/openucx/ucx.git ucx-src
-        git -C ucx-src checkout "$UCX_VERSION"
       fi
 
   - name: Build image
@@ -129,18 +116,18 @@ steps:
           # nixl container, debug build. build-container.sh enables EP by default.
           # debug + EP exercises the EP device link and the torch-version wheel
           # packaging - the parts most sensitive to build/packaging changes.
-          export UCX_REF="$UCX_VERSION"
           DOCKER_BUILD_EXTRA_ARGS="$DOCKER_BUILD_EXTRA_ARGS --build-arg nixl_base=${registry_host}${registry_path}/${arch}/${NIXL_BASE_IMAGE_NAME}:${CI_IMAGE_TAG}"
           contrib/build-container.sh \
             --tag "${LOCAL_TAG_BASE}${target}-${arch}" --arch "$arch" \
             --build-type debug --no-cache --apt-mirror "$APT_MIRROR"
           ;;
         nixlbench)
-          DOCKER_BUILD_EXTRA_ARGS="$DOCKER_BUILD_EXTRA_ARGS --build-arg nixlbench_base=${registry_host}${registry_path}/${arch}/${NIXLBENCH_BASE_IMAGE_NAME}:${CI_IMAGE_TAG}"
+          # UCX=custom builds the UCX_REF pinned in the nixlbench Dockerfile.
+          DOCKER_BUILD_EXTRA_ARGS="$DOCKER_BUILD_EXTRA_ARGS --build-arg UCX=custom --build-arg nixlbench_base=${registry_host}${registry_path}/${arch}/${NIXLBENCH_BASE_IMAGE_NAME}:${CI_IMAGE_TAG}"
           benchmark/nixlbench/contrib/build.sh \
             --tag "${LOCAL_TAG_BASE}${target}-${arch}" --arch "$arch" \
             --no-cache --apt-mirror "$APT_MIRROR" \
-            --nixl "$WORKSPACE" --ucx "$WORKSPACE/ucx-src"
+            --nixl "$WORKSPACE"
           ;;
       esac
       echo "Container build verification passed ($target) on ${arch}. No images pushed."

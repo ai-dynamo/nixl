@@ -23,6 +23,9 @@ ARG CUOBJ_DEV_IMAGE="nvcr.io/nvidia/cuda-dl-base:26.11-cuda13.5-inference-devel-
 
 # UCX argument is either "upstream" (default installed in base image) or "custom" (build from source)
 ARG UCX="upstream"
+# UCX source for UCX=custom: cloned at UCX_REF unless build.sh --ucx passes a local tree.
+ARG UCX_REPO="https://github.com/openucx/ucx.git"
+ARG UCX_REF="v1.24.x"
 # When overridden to a registry image, the UCX stages start from that pre-built deps
 # image instead of building nixlbench_base here (CI caching). Default builds it here.
 ARG nixlbench_base=nixlbench_base
@@ -332,6 +335,17 @@ RUN if TORCH_CHECK_ERR=$(/usr/bin/python${DEFAULT_PYTHON_VERSION} -c "import tor
     fi
 # setuptools for PEP 639 license metadata
 RUN uv pip install --system --upgrade 'setuptools>=80.9.0'
+
+# --- UCX source: a "ucx" build context (build.sh --ucx) replaces this stage ---
+FROM $nixlbench_base AS ucx_clone
+ARG UCX_REPO
+ARG UCX_REF
+ARG GIT_TERMINAL_PROMPT=0
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone "$UCX_REPO" /ucx && \
+    git -C /ucx checkout "$UCX_REF"
+
+FROM scratch AS ucx
+COPY --from=ucx_clone /ucx /
 
 # --- Stage 3a: Represents using UCX from the base image ---
 FROM $nixlbench_base AS ucx_upstream_image
