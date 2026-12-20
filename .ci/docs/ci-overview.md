@@ -29,13 +29,14 @@ runs on-demand (`workflow_dispatch`, a PR comment, or a cron schedule).
 | `nixl-ci-build-llm-container` | Jenkins (standalone) | Manual only | No — never runs as part of PR CI |
 | `nixl-ci-test-llm-container` | Jenkins (standalone) | Manual, or chained from `build-llm-container` via `RUN_TEST` | No — never runs as part of PR CI |
 | `nixl-ci-cleanup-artifacts` | Jenkins (standalone) | Daily cron (6 AM) + manual | No — never runs as part of PR CI |
+| `nixl-ci-queue-monitor` | Jenkins (standalone) | Hourly cron + manual | No — never runs as part of PR CI |
 | `nixl-ci-nightly` | Jenkins (standalone) | Nightly cron (`H 0`) + manual | No — orchestrates the nightly UCX-`master` run of the 5 GPU jobs |
 
-> **Note on Jenkins jobs:** `proj-jjb.yaml` defines 19 Jenkins jobs: the
-> dispatcher, the 10 jobs it fans out to (the PR CI flow), and 8 standalone jobs
+> **Note on Jenkins jobs:** `proj-jjb.yaml` defines 20 Jenkins jobs: the
+> dispatcher, the 10 jobs it fans out to (the PR CI flow), and 9 standalone jobs
 > (`build-container`, `build-wheel`, `verification-launcher`,
 > `build-wheel-release-poller`, `build-llm-container`, `test-llm-container`,
-> `cleanup-artifacts`, `nightly`). The standalone ones run only on their own
+> `cleanup-artifacts`, `queue-monitor`, `nightly`). The standalone ones run only on their own
 > cron, when someone triggers them manually from the Jenkins UI, or when
 > chained from another standalone job, and are never invoked by the dispatcher
 > or by a PR event.
@@ -154,7 +155,7 @@ Step by step, matching the jobs in `blossom-ci.yml`:
 
 ## Jenkins jobs
 
-All 19 Jenkins jobs are defined in `.ci/jenkins/pipeline/proj-jjb.yaml`
+All 20 Jenkins jobs are defined in `.ci/jenkins/pipeline/proj-jjb.yaml`
 (Jenkins Job Builder config). The dispatcher runs its own pipeline,
 `.ci/jenkins/pipeline/Jenkinsfile.dispatcher`, checked out from the PR merge
 ref (`refs/pull/<n>/merge`) on webhook runs, or from any branch/commit passed
@@ -170,7 +171,7 @@ their own nightly/manual trigger. They split into two groups:
   `nixl-build-wheel`, `nixl-verification-launcher`,
   `nixl-build-wheel-release-poller`,
   `nixl-ci-build-llm-container`, `nixl-ci-test-llm-container`,
-  `nixl-ci-cleanup-artifacts`, `nixl-ci-nightly` — each has its own cron, manual
+  `nixl-ci-cleanup-artifacts`, `nixl-ci-queue-monitor`, `nixl-ci-nightly` — each has its own cron, manual
   trigger, and/or upstream standalone job, and is invoked independently of PRs
   and of the dispatcher.
 
@@ -259,6 +260,15 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
 - **Matrix:** `.ci/jenkins/lib/cleanup-matrix.yaml`. Runs on an Ubuntu 24.04 container with `jf` and `jq` installed at runtime. `jf` is configured with `--basic-auth-only`: the IL credential is a reference token, and jf's default token auto-refresh (`api/security/token`) rejects reference tokens.
 - **Automatic on every PR:** No — standalone/scheduled + manual only.
 
+### `nixl-ci-queue-monitor` (standalone)
+- **Trigger:** Hourly (`H * * * *`), or manual run.
+- **What it does:** Reads the dlcluster queue (`squeue` over SSH as `svc-nixl`) and mails the Teams channel about CI builds whose allocation has been pending for 3 hours or more (`QUEUE_ALERT_AFTER`, in seconds). Only the oldest pending allocation per build is shown. The mail lists the pull request, the build, the partition, the wait, the pending reason and the queue position (place among the pending jobs of the partition, by Slurm priority).
+- **Build and pull request:** The build comes from the Slurm job name (see [Slurm job naming](#slurm-job-naming); the `<variant>` values are listed in `ALLOCATION_LABELS`). The pull request comes from the `githubData` parameter of that Jenkins build, so a non-PR build is listed without one.
+- **Once per build:** The last 1000 reported builds are kept in `/mnt/pvc/<job>/reported-builds.txt`. The file is updated only after the mail went out, so a failed mail is retried on the next run.
+- **Recipient:** The Jenkins secret text `nixl-queue-alert-mail-to` holds the Teams channel address; the channel's email settings must accept the `nvidia.com` domain, not only team members. `ALERT_MAIL_TO` replaces it for a test run, which records nothing. A failure of the monitor itself is mailed to `MAIL_TO`.
+- **Matrix:** `.ci/jenkins/lib/slurm-queue-monitor-matrix.yaml` renders the mail; the scan is `.ci/scripts/slurm-queue-monitor.py` (`--dry-run` prints the late builds only).
+- **Automatic on every PR:** No — standalone/scheduled + manual only.
+
 ### `nixl-ci-test-llm-container` (standalone)
 - **Trigger:** Manual, or chained asynchronously from `nixl-ci-build-llm-container` when `RUN_TEST` is enabled.
 - **What it does:** Runs smoke/perf/accuracy tests for one published LLM inference container image on the `mizu` SLURM partition (2-GPU node); framework (vllm/sglang) is auto-detected from the image URL.
@@ -314,7 +324,7 @@ always means "run every job".
 | Component | Covers | Why |
 |---|---|---|
 | `docs` | `docs/**`, `fern/**`, `.ci/docs/**` (this file), `skills/**` and its `.agents/skills` and `.claude/skills` symlinks, and `*.md` anywhere a more specific entry does not claim it, i.e. the root-level `ATTRIBUTIONS-*.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `SECURITY.md` | a docs-only PR runs no Jenkins job; Markdown inside `src/`, `examples/` etc. stays with `all` because those entries are more specific |
-| `ci` | `.github/**`, `.ci/path-filters.yaml`, the pre-commit/GitHub-Actions-only scripts `check_path_filters.py` and `check_prints.sh`, and the root repo, lint and review configs (`.clang-format`, `.clang-tidy`, `.coderabbit.yaml`, `.codespellrc`, `.gitignore`, `.pre-commit-config.yaml`, `CODEOWNERS`) | no Jenkins job reads these files, so a Jenkins run tests nothing they change; GitHub Actions run them. The rest of `.ci/` stays in `all` (PR jobs use it), and so do files only nightly jobs read, and `.gitlab/**` (the build and test scripts the Jenkins matrices run) |
+| `ci` | `.github/**`, `.ci/path-filters.yaml`, the pre-commit/GitHub-Actions-only scripts `check_path_filters.py` and `check_prints.sh`, the queue monitor's `slurm-queue-monitor-matrix.yaml` and `slurm-queue-monitor.py`, and the root repo, lint and review configs (`.clang-format`, `.clang-tidy`, `.coderabbit.yaml`, `.codespellrc`, `.gitignore`, `.pre-commit-config.yaml`, `CODEOWNERS`) | no Jenkins PR job reads these files, so a Jenkins run tests nothing they change; GitHub Actions run them, and only the standalone `nixl-ci-queue-monitor` reads its two files. The rest of `.ci/` stays in `all` (PR jobs use it), and so do files only nightly jobs read, and `.gitlab/**` (the build and test scripts the Jenkins matrices run) |
 | `nixl_store` | `runtime/store/**`, `.github/workflows/store-checks.yml`, `.gitlab/test_store_smoke.sh` | runs the non-GPU job, including its Store smoke step |
 | `all` | one entry per top-level directory and root file, plus `/README.md` | runs every job; the root README is pulled back out of `docs` because `pyproject.toml` embeds it in the wheel, so renaming or deleting it must build on main |
 
@@ -446,6 +456,8 @@ The dlcluster jobs (`nixl-ci-dl-gpu`, `nixl-ci-dl-gpu-ep`, `nixl-ci-gpu-vr`, `ni
 `nixl-ci-nightly` does not wait that long: a leg still queued at its 540-min fan-out timeout is aborted, so nightly runs do not pile up across days.
 
 When changing `SLURM_IMMEDIATE_TIMEOUT`, change `timeout_minutes` by the same amount.
+
+[`nixl-ci-queue-monitor`](#nixl-ci-queue-monitor-standalone) reports dlcluster allocations pending for 3 hours or more.
 
 ## Slurm container image sync
 
