@@ -13,6 +13,7 @@ CI_FILES=(
     "contrib/Dockerfile"
     "contrib/Dockerfile.manylinux"
     "contrib/doca.env"
+    "benchmark/nixlbench/contrib/Dockerfile"
 )
 
 # Matrix YAML files that contain the CI_MANAGED placeholder.

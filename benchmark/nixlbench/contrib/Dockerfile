@@ -23,6 +23,9 @@ ARG CUOBJ_DEV_IMAGE="nvcr.io/nvidia/cuda-dl-base:26.11-cuda13.5-inference-devel-
 
 # UCX argument is either "upstream" (default installed in base image) or "custom" (build from source)
 ARG UCX="upstream"
+# When overridden to a registry image, the UCX stages start from that pre-built deps
+# image instead of building nixlbench_base here (CI caching). Default builds it here.
+ARG nixlbench_base=nixlbench_base
 ARG DEFAULT_PYTHON_VERSION="3.12"
 ARG WGET_RETRY_OPTS="--tries=10 --waitretry=15 --retry-connrefused --retry-on-http-error=429,500,502,503,504 --no-http-keep-alive --timeout=30 --read-timeout=60"
 
@@ -136,54 +139,13 @@ RUN curl -fL --retry 9 --retry-delay 5 --retry-connrefused --connect-timeout 30 
 # Install Azure CLI
 RUN curl -sL https://aka.ms/InstallAzureCLIDeb | bash
 
-# --- Stage 2a: Represents using UCX from the base image ---
-FROM os_setup_stage AS ucx_upstream_image
-RUN echo "INFO: Using UCX from base image (UCX=${UCX})."
-
-# --- Stage 2b: Represents building UCX from source ---
-FROM os_setup_stage AS ucx_custom_image
-ARG BUILD_TYPE="release"
-ARG NPROC
-RUN mkdir -p /workspace/ucx
-COPY --from=ucx . /workspace/ucx
-
-RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig echo "INFO: Starting custom UCX build..." && \
-    apt-get update -y && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        --reinstall autoconf automake libtool pkg-config make g++ \
-        libnuma-dev librdmacm-dev ibverbs-providers libibverbs-dev rdma-core \
-        ibverbs-utils libibumad-dev && \
-    echo "INFO: Removing pre-existing UCX installations..." && \
-    rm -rf /usr/lib/ucx /opt/hpcx/ucx && \
-    cd /workspace/ucx && \
-    ./autogen.sh && \
-    # autogen.sh only warns if the gpunetio submodule fetch fails; gda then fails in make
-    if [ -d external/gpunetio ] && [ -z "$(ls -A external/gpunetio)" ]; then \
-        echo "ERROR: UCX submodule external/gpunetio could not be fetched (needed by the gda module)" >&2; \
-        exit 1; \
-    fi && \
-    echo "INFO: Building UCX..." && \
-    ./contrib/configure-release --with-cuda=/usr/local/cuda \
-                                $(if [ "$BUILD_TYPE" = "debug" ]; then echo "--enable-debug"; fi) \
-                                --enable-mt \
-                                --without-gdrcopy \
-                                --without-go && \
-    make -j${NPROC:-$(nproc)} && \
-    make install && \
-    cd / && \
-    echo "INFO: Finished building and installing UCX."
-
-# --- Stage 3: UCX Image Selection ---
-# This stage selects the correct UCX image based on the UCX argument
-FROM ucx_${UCX}_image AS ucx_image
-
-# --- Stage 4: Final Image Assembly ---
-# Re-declare ARGs needed in this final stage
+# --- Stage 2: Dependencies (CI caches this stage as a pre-built image) ---
+FROM os_setup_stage AS nixlbench_base
+# Re-declare ARGs needed in this stage
 ARG ARCH="x86_64"
 ARG DEFAULT_PYTHON_VERSION
 ARG WHL_PYTHON_VERSIONS="3.12"
 ARG WHL_PLATFORM="manylinux_2_39_$ARCH"
-ARG BUILD_TYPE="release"
 ARG LIBFABRIC_VERSION="v1.21.0"
 ARG WGET_RETRY_OPTS
 ARG NPROC
@@ -370,6 +332,56 @@ RUN if TORCH_CHECK_ERR=$(/usr/bin/python${DEFAULT_PYTHON_VERSION} -c "import tor
     fi
 # setuptools for PEP 639 license metadata
 RUN uv pip install --system --upgrade 'setuptools>=80.9.0'
+
+# --- Stage 3a: Represents using UCX from the base image ---
+FROM $nixlbench_base AS ucx_upstream_image
+RUN echo "INFO: Using UCX from base image (UCX=${UCX})."
+
+# --- Stage 3b: Represents building UCX from source ---
+FROM $nixlbench_base AS ucx_custom_image
+ARG BUILD_TYPE="release"
+ARG NPROC
+RUN mkdir -p /workspace/ucx
+COPY --from=ucx . /workspace/ucx
+
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig echo "INFO: Starting custom UCX build..." && \
+    apt-get update -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        --reinstall autoconf automake libtool pkg-config make g++ \
+        libnuma-dev librdmacm-dev ibverbs-providers libibverbs-dev rdma-core \
+        ibverbs-utils libibumad-dev && \
+    echo "INFO: Removing pre-existing UCX installations..." && \
+    rm -rf /usr/lib/ucx /opt/hpcx/ucx && \
+    cd /workspace/ucx && \
+    ./autogen.sh && \
+    # autogen.sh only warns if the gpunetio submodule fetch fails; gda then fails in make
+    if [ -d external/gpunetio ] && [ -z "$(ls -A external/gpunetio)" ]; then \
+        echo "ERROR: UCX submodule external/gpunetio could not be fetched (needed by the gda module)" >&2; \
+        exit 1; \
+    fi && \
+    echo "INFO: Building UCX..." && \
+    ./contrib/configure-release --with-cuda=/usr/local/cuda \
+                                $(if [ "$BUILD_TYPE" = "debug" ]; then echo "--enable-debug"; fi) \
+                                --enable-mt \
+                                --without-gdrcopy \
+                                --without-go && \
+    make -j${NPROC:-$(nproc)} && \
+    make install && \
+    ldconfig && \
+    cd / && \
+    echo "INFO: Finished building and installing UCX."
+
+# --- Stage 4: UCX Image Selection ---
+# This stage selects the correct UCX image based on the UCX argument
+FROM ucx_${UCX}_image AS ucx_image
+
+# --- Stage 5: NIXL + nixlbench ---
+# Re-declare ARGs needed in this final stage
+ARG ARCH="x86_64"
+ARG BUILD_TYPE="release"
+ARG NPROC
+ARG WQS_SDK_DIR=""
+ARG GIT_TERMINAL_PROMPT=0
 
 COPY --from=nixl . /workspace/nixl
 COPY --from=nixlbench . /workspace/nixlbench

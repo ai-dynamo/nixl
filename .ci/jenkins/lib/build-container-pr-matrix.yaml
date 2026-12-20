@@ -3,9 +3,10 @@
 # the nightly nixl-ci-build-container job. One matrix cell per target/arch so all images
 # build in parallel with independent status.
 #
-# The nixl cells start from the cached nixl_base image (contrib/Dockerfile's dependency
-# stage), so they only compile NIXL. ci-demo builds and pushes it per arch when the CI
-# files change; the steps themselves push nothing.
+# Each cell starts from a cached dependency image (nixl_base from contrib/Dockerfile,
+# nixlbench_base from benchmark/nixlbench/contrib/Dockerfile), so it only compiles
+# NIXL (and UCX + nixlbench). ci-demo builds and pushes them per arch when the CI files
+# change; the steps themselves push nothing.
 #
 # No base image is passed: both builds use the tag pinned in their own Dockerfile, so the
 # gate exercises the base we actually ship. Overriding it here (it used to pin a DLFW
@@ -39,13 +40,20 @@ pipeline_on_image_build:
 
 runs_on_dockers:
   - { name: "podman", url: "quay.io/podman/stable:v5.7.1", privileged: true }
-  # nixl_base: cached deps image, never a runner. Built per arch by ci-demo with the
-  # same args the nixl cell passes to build-container.sh for those stages.
+  # Cached deps images, never runners. Built per arch by ci-demo with the same args
+  # the cells pass to build-container.sh / build.sh for those stages.
   - {
       file: 'contrib/Dockerfile',
       name: "${NIXL_BASE_IMAGE_NAME}",
       tag: "${CI_IMAGE_TAG}",
       build_args: '--build-arg ARCH=${arch} --build-arg NPROC=${NPROC} --build-arg UCX_REF=${UCX_VERSION} --build-arg APT_MIRROR=${APT_MIRROR} --target nixl_base --secret id=ghconfig,src=/tmp/ghconfig',
+      credentialsId: 'svc-nixl-github-read-only-token'
+    }
+  - {
+      file: 'benchmark/nixlbench/contrib/Dockerfile',
+      name: "${NIXLBENCH_BASE_IMAGE_NAME}",
+      tag: "${CI_IMAGE_TAG}",
+      build_args: '--build-arg ARCH=${arch} --build-arg NPROC=${NPROC} --build-arg APT_MIRROR=${APT_MIRROR} --build-context nixl=. --target nixlbench_base --secret id=ghconfig,src=/tmp/ghconfig',
       credentialsId: 'svc-nixl-github-read-only-token'
     }
 
@@ -67,6 +75,7 @@ env:
   # the "CI_MANAGED" placeholder must not be hand-edited.
   CI_IMAGE_TAG: "CI_MANAGED"
   NIXL_BASE_IMAGE_NAME: "nixl-container-pr-base"
+  NIXLBENCH_BASE_IMAGE_NAME: "nixlbench-container-pr-base"
 
 taskName: "container-build/${target}/${arch}"
 
@@ -127,6 +136,7 @@ steps:
             --build-type debug --no-cache --apt-mirror "$APT_MIRROR"
           ;;
         nixlbench)
+          DOCKER_BUILD_EXTRA_ARGS="$DOCKER_BUILD_EXTRA_ARGS --build-arg nixlbench_base=${registry_host}${registry_path}/${arch}/${NIXLBENCH_BASE_IMAGE_NAME}:${CI_IMAGE_TAG}"
           benchmark/nixlbench/contrib/build.sh \
             --tag "${LOCAL_TAG_BASE}${target}-${arch}" --arch "$arch" \
             --no-cache --apt-mirror "$APT_MIRROR" \
