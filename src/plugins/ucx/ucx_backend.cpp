@@ -191,8 +191,8 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
             nixl::throwRuntimeError(nixl_ucx_num_device_channels_param_name, " must be at least 1");
         }
     }
-    const uint32_t max_notif_per_channel =
-        nixl::getBackendParamDefaulted(custom_params, "ucx_max_notif_per_channel", 0u);
+    const auto max_notif_per_channel =
+        nixl::getBackendParamOptional<uint32_t>(custom_params, "ucx_max_notif_per_channel");
 
     nixl_ucx_vram_memtype_hint_t vram_memtype_hint_policy = nixl_ucx_vram_memtype_hint_t::AUTO;
     if (const auto opt = nixl::getBackendParamOptional<std::string>(

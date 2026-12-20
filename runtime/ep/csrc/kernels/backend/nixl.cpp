@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
-#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <thread>
@@ -78,25 +77,22 @@ static void set_direct_transport_default(std::string& engine_config) {
         engine_config.append(",TLS=").append(default_tls);
 }
 
-static void check_hybrid_queue_config(int max_notif_per_channel) {
-    if (max_notif_per_channel < 2 or max_notif_per_channel > 16384)
-        throw EPException("NIXL", __FILE__, __LINE__, "Hybrid max_notif_per_channel must be between 2 and 16384");
+static int hybrid_queue_capacity(int64_t required_notifs) {
+    if (required_notifs < 2 or required_notifs > 16384)
+        throw EPException("NIXL", __FILE__, __LINE__, "Hybrid buffer requires " + std::to_string(required_notifs) +
+                          " notifications per channel, outside the supported range of 2 to 16384");
 
-    for (const char* name : {"NIXL_UCX_RC_GDA_RX_QUEUE_LEN", "UCX_RC_GDA_RX_QUEUE_LEN"}) {
-        const char* value = std::getenv(name);
-        if (value == nullptr)
-            continue;
-        unsigned depth;
-        if (ucs_config_sscanf_uint(value, &depth, nullptr) != 1 or depth < 4 or depth > 32768)
-            throw EPException("UCX", __FILE__, __LINE__, std::string(name) + "=" + value + " must be an integer between 4 and 32768 for hybrid queues");
-        // UCX rounds the ring up to a power of two. EP can use half per dispatch/combine cycle.
-        const unsigned capacity = std::bit_ceil(depth) / 2;
-        if (capacity < static_cast<unsigned>(max_notif_per_channel))
-            throw EPException("UCX", __FILE__, __LINE__, std::string(name) + "=" + value + " allows " +
-                              std::to_string(capacity) + " notifications per channel, fewer than max_notif_per_channel=" +
-                              std::to_string(max_notif_per_channel));
-        return;
-    }
+    const int depth = get_env<int>("NIXL_UCX_RC_GDA_RX_QUEUE_LEN", static_cast<int>(2 * required_notifs));
+    if (depth < 4 or depth > 32768)
+        throw EPException("UCX", __FILE__, __LINE__, "NIXL_UCX_RC_GDA_RX_QUEUE_LEN=" + std::to_string(depth) +
+                          " must be between 4 and 32768 for hybrid queues");
+    // Match UCX's power-of-two ring size. One dispatch/combine pair can use half.
+    const int capacity = std::bit_ceil(static_cast<unsigned>(depth)) / 2;
+    if (capacity < required_notifs)
+        throw EPException("UCX", __FILE__, __LINE__, "NIXL_UCX_RC_GDA_RX_QUEUE_LEN=" + std::to_string(depth) +
+                          " allows " + std::to_string(capacity) + " notifications per channel, but the buffer requires " +
+                          std::to_string(required_notifs));
+    return capacity;
 }
 
 // Kernel edges stay within a domain or join the same internal position across domains.
@@ -174,15 +170,15 @@ static nixl_status_t invalidate_remote_md(nixlAgent& agent, const std::string& n
 }
 
 NIXLEPContext::NIXLEPContext(const std::string& agent_name, int world_rank, int num_world_ranks,
-                             int max_num_scaleup_ranks, int64_t num_region_bytes, int num_channels, int max_notif_per_channel):
+                             int max_num_scaleup_ranks, int64_t num_region_bytes, int num_channels, int64_t required_notifs):
     world_rank(world_rank), num_world_ranks(num_world_ranks), max_num_scaleup_ranks(max_num_scaleup_ranks),
-    max_notif_per_channel(max_notif_per_channel), num_region_bytes(num_region_bytes), peers(num_world_ranks), connected(num_world_ranks, 0),
+    num_region_bytes(num_region_bytes), peers(num_world_ranks), connected(num_world_ranks, 0),
     world_to_slot(num_world_ranks, -1), endpoint_connected(num_world_ranks, 0),
     known_agent_names(num_world_ranks), p2p_ptrs_host(num_world_ranks, nullptr) {
     world_to_slot[world_rank] = 0;
     const bool direct_only = num_world_ranks == max_num_scaleup_ranks;
     if (not direct_only)
-        check_hybrid_queue_config(max_notif_per_channel);
+        max_notif_per_channel = hybrid_queue_capacity(required_notifs);
     const int min_channels = direct_only ? 1 : 2;  // Hybrid reserves channel zero for metadata.
     if (num_channels < min_channels or num_channels > kNumMaxUCXDeviceChannels)
         throw EPException("NIXL", __FILE__, __LINE__, "num_channels must be between " + std::to_string(min_channels) +
@@ -244,7 +240,6 @@ NIXLEPContext::NIXLEPContext(const std::string& agent_name, int world_rank, int 
     nixl_b_params_t init_params;
     NIXL_CHECK(state->agent->getPluginParams("UCX", mems, init_params));
     init_params["ucx_num_device_channels"] = std::to_string(num_channels);
-    init_params["ucx_max_notif_per_channel"] = std::to_string(max_notif_per_channel);
     init_params["ucx_error_handling_mode"] = "none";
     init_params["num_workers"] = "1";
     init_params["engine_config"] = "UD_LINGER_TIMEOUT=1s";
@@ -252,6 +247,7 @@ NIXLEPContext::NIXLEPContext(const std::string& agent_name, int world_rank, int 
         init_params["engine_config"] += ",RC_GDA_NUM_PRE_ALLOC_EPS=1";
         set_direct_transport_default(init_params["engine_config"]);
     } else {
+        init_params["ucx_max_notif_per_channel"] = std::to_string(max_notif_per_channel);
         // Allow one slot for the self-connection alongside the remote rail peers.
         init_params["engine_config"] += ",RC_GDA_NUM_PRE_ALLOC_EPS=" + std::to_string(num_world_ranks / max_num_scaleup_ranks);
     }

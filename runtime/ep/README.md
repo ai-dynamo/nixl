@@ -274,11 +274,20 @@ entries. Reading the last entry in either half of the queue returns credits to t
 At the start of each hybrid dispatch or combine, one warp per channel advances the
 starting index past the completions already consumed on each peer's queue.
 
-`max_notif_per_channel` bounds those completions across one dispatch/combine pair.
-The default of 4,096 requests 8,192 receive entries per peer and channel for hybrid-capable
-buffers. An explicit `UCX_RC_GDA_RX_QUEUE_LEN` overrides the requested depth.
-When validating `max_notif_per_channel`, EP gives `NIXL_UCX_RC_GDA_RX_QUEUE_LEN`
-precedence over `UCX_RC_GDA_RX_QUEUE_LEN` if both are set.
+For hybrid-capable buffers, EP sizes each peer's receive queues at construction from
+`num_max_tokens_per_rank`, `num_launch_sms` and `num_channels`. Channel 0 is reserved
+for control traffic. EP bounds the busiest data channel across all kernel layouts,
+allowing one dispatch and one combine notification per token from that peer.
+
+EP doubles this notification count and rounds up to a power of two.
+For example, 8,192 tokens per rank, 26 SMs and 64 channels require at most 632
+notifications per channel, so EP rounds 1,264 entries up to 2,048.
+`NIXL_UCX_RC_GDA_RX_QUEUE_LEN` overrides the calculated depth before rounding
+(4 to 32,768 entries). Hybrid EP always applies the resulting depth, overriding
+the global `UCX_RC_GDA_RX_QUEUE_LEN` setting.
+Construction rejects an insufficient queue. Hybrid dispatch and graph capture on
+hybrid-capable buffers check that the per-call token capacity fits half the rounded
+queue, even when the caller overrides `num_max_tokens_per_rank`.
 
 ## Tests
 

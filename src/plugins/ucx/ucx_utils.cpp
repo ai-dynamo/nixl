@@ -613,7 +613,7 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
                                unsigned long num_workers,
                                nixl_thread_sync_t sync_mode,
                                std::optional<size_t> num_device_channels,
-                               uint32_t max_notif_per_channel,
+                               std::optional<uint32_t> max_notif_per_channel,
                                const std::string &engine_config,
                                const std::string &name,
                                nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy,
@@ -687,7 +687,12 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
     }
 
     if (!required_device_type && ucpVersion_ >= UCP_VERSION(1, 24)) {
-        config.modify("RC_GDA_RX_QUEUE_LEN", std::to_string(2ULL * max_notif_per_channel));
+        if (max_notif_per_channel) {
+            config.modifyAlways("RC_GDA_RX_QUEUE_LEN",
+                                std::to_string(2ULL * *max_notif_per_channel));
+        } else {
+            config.modify("RC_GDA_RX_QUEUE_LEN", std::to_string(nixl_ucx_default_max_notif));
+        }
     }
 
     if (ucpVersion_ >= UCP_VERSION(1, 22)) {

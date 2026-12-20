@@ -292,7 +292,6 @@ class ElasticBuffer:
         num_launch_sms: int = 24,
         num_zero_copy_slots: int = 1,
         num_channels: int = 64,
-        max_notif_per_channel: int = 4096,
     ):
         """
         Initialize this rank's buffer without accessing a Store or waiting for peers.
@@ -305,7 +304,8 @@ class ElasticBuffer:
             max_num_scaleout_ranks: positive maximum number of NVLink domains, shared by all peers.
             max_num_scaleup_ranks: positive maximum positions per domain, at most 128, shared by all peers.
                 These maxima size the buffer, handles and kernels; they do not describe current membership.
-            num_max_tokens_per_rank: required positive maximum tokens per rank used for buffer sizing.
+            num_max_tokens_per_rank: positive per-rank token capacity used to size the buffer and, for hybrid-capable
+                buffers, the receive queues. Dispatch uses this capacity by default.
             hidden: required positive hidden dimension of each token.
             num_topk: required integer from 1 through 32; top-k capacity used for buffer sizing.
             use_fp8_dispatch: reserve smaller dispatch arenas for FP8/NVFP4 inputs; False reserves BF16 capacity and also
@@ -327,10 +327,6 @@ class ElasticBuffer:
             num_channels: GPU RDMA channels per peer (default 64). Direct-only buffers accept 1–64.
                 Hybrid-capable buffers accept 2–64 and reserve channel 0 for control traffic.
                 Must match across peers, including joiners. Overrides UCX channel settings.
-            max_notif_per_channel: maximum combined dispatch and combine notifications from one peer on one UCX channel
-                per cycle. Multi-domain buffers accept 2–16,384 and request a receive queue twice that size.
-                NIXL_UCX_RC_GDA_RX_QUEUE_LEN or UCX_RC_GDA_RX_QUEUE_LEN can override the depth. Each cycle
-                may use at most half the resulting queue.
             store: required Store used by default for `connect_ranks`; not accessed during construction.
             num_cpu_timeout_secs: timeout for CPU synchronization, in seconds.
             num_gpu_timeout_secs: timeout for GPU operations, in seconds.
@@ -391,7 +387,6 @@ class ElasticBuffer:
             max_num_scaleup_ranks,
             world_rank,
             num_channels,
-            max_notif_per_channel,
             uuid.uuid4().hex,
             num_experts_per_rank,
             num_launch_sms,
@@ -734,7 +729,8 @@ class ElasticBuffer:
                 receive counts. The local slot count and required allocation stay fixed across topology changes,
                 including graph replay; unused slots receive no tokens.
             num_max_tokens_per_rank: common per-rank capacity for this dispatch (defaults to the constructor value).
-                Actual input lengths may differ across ranks.
+                Overrides must fit the allocated buffer and, for hybrid dispatch or graph capture on a hybrid-capable
+                buffer, the receive queues. Actual input lengths may differ across ranks.
             expert_alignment: align the number of tokens received by each local expert to this variable.
             previous_event: the event to wait before actually executing the kernel.
                 If set, `allocate_on_comm_stream` must also be `True`.

@@ -49,6 +49,7 @@ inline constexpr std::string_view nixl_ucx_vram_memtype_hint_param_name = "ucx_v
 inline constexpr std::string_view nixl_ucx_num_device_channels_param_name =
     "ucx_num_device_channels";
 inline constexpr unsigned nixl_ucx_default_num_device_channels = 4;
+inline constexpr unsigned nixl_ucx_default_max_notif = 0;
 inline constexpr std::string_view nixl_ucx_device_api_param_name = "device_api";
 
 namespace nixl::ucx {
@@ -222,7 +223,7 @@ public:
         unsigned long num_workers,
         nixl_thread_sync_t sync_mode,
         std::optional<size_t> num_device_channels,
-        uint32_t max_notif_per_channel = 0,
+        std::optional<uint32_t> max_notif_per_channel = std::nullopt,
         const std::string &engine_conf = "",
         const std::string &name = "",
         nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy = nixl_ucx_vram_memtype_hint_t::AUTO,

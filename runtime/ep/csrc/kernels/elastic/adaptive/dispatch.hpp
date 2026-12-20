@@ -5,12 +5,10 @@
 #pragma once
 
 #include <absl/strings/str_format.h>
-#include <vector>
 
 #include <nixl_ep_v2/common/compiled.cuh>
 #include <nixl_ep_v2/common/exception.cuh>
 #include <nixl_ep_v2/common/layout.cuh>
-#include <nixl_ep_v2/common/nixl_channels.cuh>
 #include <nixl_ep_v2/common/topology.cuh>
 
 #include "../../../jit/compiler.hpp"
@@ -121,21 +119,26 @@ static int get_num_channels_per_sm(int hidden, int num_hidden_bytes, int num_sf_
     return num_channels_per_sm;
 }
 
-// Each token can generate one dispatch and one combine CQE from a given peer on the same QP.
-static void check_hybrid_queue_capacity(int max_tokens_per_rank, int num_launch_sms, int channels_per_sm,
+// Each group of num_launch_sms tokens assigns one token to each SM. get_nixl_channel_idx
+// either gives each SM its own data QPs or stripes the group across shared QPs in order.
+// A group of n tokens thus puts at most ceil(n / data_qps) on any QP, including the tail.
+// One logical channel per SM attains this bound. Each token can notify the same peer
+// once in dispatch and once in combine.
+static int64_t required_notif_per_channel(int64_t max_tokens_per_rank, int64_t num_launch_sms, int64_t num_nixl_channels) {
+    EP_HOST_ASSERT(num_nixl_channels >= 2 and "Hybrid mode reserves channel 0 for control traffic");
+    const auto data_qps = num_nixl_channels - 1;
+    const auto full_groups = max_tokens_per_rank / num_launch_sms;
+    const auto tail = max_tokens_per_rank % num_launch_sms;
+    return 2 * (full_groups * math::ceil_div(num_launch_sms, data_qps) + math::ceil_div(tail, data_qps));
+}
+
+static void check_hybrid_queue_capacity(int max_tokens_per_rank, int num_launch_sms,
                                         int num_nixl_channels, int max_notif_per_channel) {
-    if (max_tokens_per_rank <= max_notif_per_channel / 2)
-        return;
-    const int logical_channels = num_launch_sms * channels_per_sm;
-    std::vector<int> rows_per_qp(num_nixl_channels);
-    for (int c = 0; c < logical_channels; ++c) {
-        const int qp = comm::get_nixl_channel_idx(c % num_launch_sms, c / num_launch_sms, num_launch_sms, num_nixl_channels);
-        rows_per_qp[qp] += max_tokens_per_rank / logical_channels + (c < max_tokens_per_rank % logical_channels);
-        if (rows_per_qp[qp] > max_notif_per_channel / 2)
-            EP_HOST_UNREACHABLE(absl::StrFormat(
-                "Hybrid token capacity %d exceeds the budget of %d notifications on NIXL channel %d: reduce num_max_tokens_per_rank or increase the notification budget or channel count",
-                max_tokens_per_rank, max_notif_per_channel, qp));
-    }
+    const auto required = required_notif_per_channel(max_tokens_per_rank, num_launch_sms, num_nixl_channels);
+    if (required > max_notif_per_channel)
+        EP_HOST_UNREACHABLE(absl::StrFormat(
+            "Hybrid token capacity %d requires up to %d notifications per channel, but the receive queue allows %d",
+            max_tokens_per_rank, required, max_notif_per_channel));
 }
 
 static void launch_dispatch(void* x, void* sf,
