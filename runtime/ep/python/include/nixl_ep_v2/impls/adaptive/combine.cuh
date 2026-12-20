@@ -383,7 +383,7 @@ adaptive_combine_impl(nv_bfloat16* x,
             __syncwarp();
         };
 
-        // Start at each active peer's last populated list row. The footer is -(length + 1).
+        // Remote tokens tend to arrive last. Walk backwards to start RDMA returns sooner. The footer is -(length + 1).
         const auto channel_list = channel_linked_list + channel_idx * num_tokens_in_linked_list * num_scaleup_ranks;
         int dst_scaleup_rank_idx = channel_idx;
         int stored_ll_idx[kNumScaleupRanksPerLane], stored_token_idx[kNumScaleupRanksPerLane];
