@@ -864,6 +864,46 @@ def _xfer_handle(backend_name, prepped=False):
         agent.remove_remote_agent(target.name)
 
 
+def test_prepped_xfer_numpy_index_range(two_agents):
+    agent, target = two_agents
+    src = torch.ones(64, dtype=torch.uint8)
+    dst = torch.zeros_like(src)
+    agent.register_memory(src)
+    target.register_memory(dst)
+    agent.add_remote_agent(target.get_agent_metadata())
+    local = agent.prep_xfer_dlist("NIXL_INIT_AGENT", src)
+    remote = agent.prep_xfer_dlist(target.name, dst)
+    try:
+        # These would all select descriptor zero after an unchecked int32 cast.
+        for bad in (
+            np.array([2**32], dtype=np.int64),
+            np.array([-(2**32)], dtype=np.int64),
+            np.array([2**63], dtype=np.uint64),
+            np.array([0, 0, 2**32], dtype=">i8")[::2],
+        ):
+            valid = [0] * len(bad)
+            for left, right in [(bad, valid), (valid, bad)]:
+                with pytest.raises(ValueError, match="index"):
+                    agent.make_prepped_xfer("WRITE", local, left, remote, right)
+
+        handle = agent.make_prepped_xfer(
+            "WRITE",
+            local,
+            np.array([0], dtype=np.int64),
+            remote,
+            np.zeros(1, np.uint64),
+        )
+        try:
+            _post_to_done(agent, handle)
+            assert torch.equal(dst, src)
+        finally:
+            agent.release_xfer_handle(handle)
+    finally:
+        agent.release_dlist_handle(local)
+        agent.release_dlist_handle(remote)
+        agent.remove_remote_agent(target.name)
+
+
 def _post_to_done(agent, handle, monitor=None):
     state = agent.transfer(handle, monitor=monitor)
     deadline = time.monotonic() + 5
