@@ -656,7 +656,7 @@ adaptive_combine_impl(nv_bfloat16* x,
             return ptx::any(changed);
         };
 
-        while (window_size != 0 or admit_row()) {
+        const auto take_ready_row = [&]() {
             // Prefer the first pending row and reload the tails before scanning ahead.
             int ready_offset = 0;
             if (not is_ready(1u)) {
@@ -697,8 +697,8 @@ adaptive_combine_impl(nv_bfloat16* x,
                 });
             }
 
-            // Keep the original row index for send staging. Retire contiguous rows from the high end.
-            const int i = first_pending_row - ready_offset;
+            // Save the row index before retiring consecutive rows at the front of the window.
+            const int row_idx = first_pending_row - ready_offset;
             forwarded_rows |= 1u << ready_offset;
             while (forwarded_rows & 1u) {
                 #pragma unroll
@@ -710,8 +710,12 @@ adaptive_combine_impl(nv_bfloat16* x,
                 -- first_pending_row;
                 -- window_size;
             }
+            return row_idx;
+        };
 
-            const auto row = token_metadata_at_forward + i * kNumForwardMetadataDims;
+        while (window_size != 0 or admit_row()) {
+            const int row_idx = take_ready_row();
+            const auto row = token_metadata_at_forward + row_idx * kNumForwardMetadataDims;
             const auto src_token_global_idx = __ldg(row);
             const auto src_rank_idx = src_token_global_idx / num_max_tokens_per_rank;
             const auto src_scaleout_rank_idx = src_rank_idx / num_scaleup_ranks;
@@ -742,7 +746,7 @@ adaptive_combine_impl(nv_bfloat16* x,
                         // The send buffer for RDMA, else our receive buffer
                         const auto recv_buffer_ptr = scaleout_recv_buffer.get_rank_buffer(k).get_token_buffer(src_token_idx).get_base_ptr();
                         const auto send_buffer_ptr = src_scaleout_rank_idx == scaleout_rank_idx ?
-                            recv_buffer_ptr : scaleout_send_buffer.get_rank_buffer(k).get_token_buffer(i).get_base_ptr();
+                            recv_buffer_ptr : scaleout_send_buffer.get_rank_buffer(k).get_token_buffer(row_idx).get_base_ptr();
                         ptx::tma_store_1d(send_buffer_ptr, tma_buffer.get_base_ptr(), token_layout.get_num_bytes<false>());
                         ptx::tma_store_commit();
                         ptx::tma_store_wait();
@@ -812,7 +816,7 @@ adaptive_combine_impl(nv_bfloat16* x,
                 const auto recv_token_buffer = scaleout_recv_buffer.get_rank_buffer(scaleout_recv_buffer_rank_idx).get_token_buffer(src_token_idx);
                 const auto send_token_buffer = src_scaleout_rank_idx == scaleout_rank_idx ?
                     recv_token_buffer :
-                    scaleout_send_buffer.get_token_buffer(i);
+                    scaleout_send_buffer.get_token_buffer(row_idx);
 
                 if (ptx::elect_one_sync()) {
                     ptx::tma_store_1d(send_token_buffer.get_base_ptr(), tma_buffer.get_base_ptr(), token_layout.get_num_bytes<false>());
