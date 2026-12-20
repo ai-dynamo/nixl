@@ -32,7 +32,8 @@
  *  - fi_cq_readfrom / fi_cq_readerr return the queued entries; an error entry
  *    makes readfrom return -FI_EAVAIL until readerr consumes it, as libfabric
  *    does.
- *  - mock_loopback_lose_write() loses a chosen write, or only its remote completion.
+ *  - mock_loopback_lose_write() loses a chosen write, or only its remote completion, which
+ *    mock_loopback_deliver_lost() can then deliver late.
  *
  * Call mock_loopback_install() before creating any rail. Include this header
  * in exactly one translation unit per test executable.
@@ -48,6 +49,7 @@
 #include <deque>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 
 #include <rdma/fi_errno.h>
 
@@ -94,6 +96,7 @@ struct State {
     long writes_failed = 0;
     long lose_write_index = -1;
     bool lose_whole_write = false;
+    std::deque<std::pair<fid_cq *, CqEntry>> lost_remote; // oldest first
 
     // When set, fi_senddata returns -FI_EAGAIN for the next NOTIFICATION message until
     // hold_writes writes were posted (the progress thread may post them from its queue) and every
@@ -396,13 +399,17 @@ epWritemsg(struct fid_ep *ep, const struct fi_msg_rma *msg, uint64_t flags) {
     }
 
     memcpy(reinterpret_cast<void *>(msg->rma_iov[0].addr), msg->msg_iov[0].iov_base, len);
-    if (remote_cq_data && !lose) {
+    if (remote_cq_data) {
         CqEntry remote;
         remote.entry.flags = FI_RMA | FI_REMOTE_WRITE | FI_REMOTE_CQ_DATA;
         remote.entry.len = len;
         remote.entry.data = msg->data;
         remote.src_addr = addrOfName(src.name);
-        push(s, dst->cq, remote);
+        if (lose) {
+            s.lost_remote.emplace_back(dst->cq, remote);
+        } else {
+            push(s, dst->cq, remote);
+        }
     }
     push(s, src.cq, local);
     return 0;
@@ -462,6 +469,7 @@ mock_loopback_arm(long fail_write_index, long hold_writes) {
     s.holding = false;
     s.lose_write_index = -1;
     s.lose_whole_write = false;
+    s.lost_remote.clear();
 }
 
 // Make the k-th write with remote CQ data since mock_loopback_arm() (0-based) lose its remote
@@ -472,6 +480,26 @@ mock_loopback_lose_write(long lose_write_index, bool whole_write) {
     std::lock_guard<std::mutex> lock(s.mutex);
     s.lose_write_index = lose_write_index;
     s.lose_whole_write = whole_write;
+}
+
+// Deliver the oldest @p count remote completions lost with whole_write false
+[[maybe_unused]] static void
+mock_loopback_deliver_lost(size_t count) {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    for (; count > 0 && !s.lost_remote.empty(); --count) {
+        const auto [cq, entry] = s.lost_remote.front();
+        s.lost_remote.pop_front();
+        mock_loopback::push(s, cq, entry);
+    }
+}
+
+// Writes with remote CQ data posted since mock_loopback_arm()
+[[maybe_unused]] static long
+mock_loopback_writes_seen() {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return s.writes_seen;
 }
 
 // True when every CQ is drained and was read empty since its last entry: the progress thread has

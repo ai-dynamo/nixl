@@ -19,6 +19,8 @@
 // Progress-thread pacing on a mocked loopback fabric (see libfabric_mock_loopback.h): pthrDelay
 // bounds how long an idle progress thread sleeps, and must not delay a transfer or its
 // notification. With pthrDelay 200 ms, anything that waits out a sleep fails the 50 ms limit.
+// Each case waits for the thread to reach the phase it measures (asleep, polling, stalled)
+// through nixlLibfabricEngineTestPeer, and fails if it does not get there.
 
 #include <time.h>
 
@@ -44,8 +46,7 @@ static const string kAgent("PtPacingAgent");
 static const uint64_t kLongDelayUs = 200000;
 static const milliseconds kMaxLatency(50);
 static const seconds kDeadline(10);
-// Past NIXL_LIBFABRIC_PROGRESS_STALL_LIMIT (100 ms) in libfabric_backend.cpp
-static const milliseconds kPastStallLimit(150);
+static const seconds kPhaseTimeout(2);
 
 extern "C" int
 __wrap_numa_max_node() {
@@ -78,7 +79,28 @@ __wrap_fi_fabric(struct fi_fabric_attr * /*attr*/, struct fid_fabric **fabric, v
     return 0;
 }
 
+class nixlLibfabricEngineTestPeer {
+public:
+    static const nixlLibfabricProgressSignal &
+    signal(const nixlLibfabricEngine &engine) {
+        return engine.progressSignal_;
+    }
+};
+
 namespace {
+
+template<typename Pred>
+bool
+waitUntil(Pred pred, milliseconds timeout) {
+    const auto deadline = steady_clock::now() + timeout;
+    while (!pred()) {
+        if (steady_clock::now() >= deadline) {
+            return false;
+        }
+        this_thread::sleep_for(microseconds(100));
+    }
+    return true;
+}
 
 double
 processCpuSeconds() {
@@ -188,6 +210,47 @@ public:
         return notifs.size();
     }
 
+    // True if @p notif is delivered within kPhaseTimeout
+    bool
+    waitNotif(const string &notif) {
+        notif_list_t notifs;
+        const bool got = waitUntil(
+            [&] {
+                engine_->getNotifs(notifs);
+                return !notifs.empty();
+            },
+            kPhaseTimeout);
+        return got && notifs.size() == 1 && notifs[0].second == notif;
+    }
+
+    // Outstanding work the progress thread polls for: counted and not presumed lost
+    uint32_t
+    live() const {
+        return nixlLibfabricProgressSignal::liveOf(
+            nixlLibfabricEngineTestPeer::signal(*engine_).outstanding());
+    }
+
+    bool
+    sleeping() const {
+        return nixlLibfabricEngineTestPeer::signal(*engine_).sleeping();
+    }
+
+    bool
+    waitSleeping() const {
+        return waitUntil([this] { return sleeping(); }, kPhaseTimeout);
+    }
+
+    bool
+    waitPolling() const {
+        return waitUntil([this] { return live() > 0; }, kPhaseTimeout);
+    }
+
+    // The thread presumed the outstanding work lost and went back to sleeping between polls
+    bool
+    waitStalled() const {
+        return waitUntil([this] { return live() == 0 && sleeping(); }, kPhaseTimeout);
+    }
+
     // Writes and waits for completion and, with a notification, its delivery. Returns the time
     // from postXfer to each.
     nixl_status_t
@@ -234,15 +297,12 @@ private:
     nixl_opt_b_args_t opt_;
 };
 
-void
+bool
 waitSettled() {
-    const auto deadline = steady_clock::now() + kDeadline;
-    while (!mock_loopback_settled() && steady_clock::now() < deadline) {
-        this_thread::sleep_for(milliseconds(1));
-    }
+    return waitUntil([] { return mock_loopback_settled(); }, kDeadline);
 }
 
-// Posts 20 ms apart with no spin window find the thread asleep: a post that does not wake it
+// With no spin window the thread is asleep before every post: a post that does not wake it
 // waits out the 200 ms sleep
 int
 testPostWakesIdleThread() {
@@ -251,7 +311,9 @@ testPostWakesIdleThread() {
     fixture f(kLongDelayUs, {{"progress_spin_us", "0"}}, 1, 4096);
     mock_loopback_arm(-1, 0);
     for (int i = 0; i < 5; i++) {
-        this_thread::sleep_for(milliseconds(20));
+        if (!f.waitSleeping()) {
+            return fail(name, "the progress thread did not go to sleep");
+        }
         microseconds xfer_time, notif_time;
         const nixl_status_t status = f.write("", xfer_time, notif_time);
         cout << "iter=" << i << " status=" << status << " xfer_us=" << xfer_time.count() << endl;
@@ -273,7 +335,9 @@ testNotificationWithoutSleep() {
     fixture f(kLongDelayUs, {}, 16, 4096);
     mock_loopback_arm(-1, 0);
     for (int i = 0; i < 5; i++) {
-        this_thread::sleep_for(milliseconds(20));
+        if (!f.waitSleeping()) {
+            return fail(name, "the progress thread did not go to sleep");
+        }
         microseconds xfer_time, notif_time;
         const string notif = "pacing-" + to_string(i);
         const nixl_status_t status = f.write(notif, xfer_time, notif_time);
@@ -305,7 +369,9 @@ testIdleCpu(const string &name, long fail_write_index) {
     if (status != expected) {
         return fail(name, "unexpected transfer status");
     }
-    waitSettled();
+    if (!waitSettled() || !f.waitSleeping()) {
+        return fail(name, "the progress thread did not settle and sleep");
+    }
     const double idle = cpuShareOver(milliseconds(80));
     cout << "idle CPU " << idle * 100 << "% of a core" << endl;
     if (idle > 0.2) {
@@ -336,16 +402,22 @@ testStalled(const string &name, uint64_t pthr_delay_us, bool whole_write) {
     if (status != lost_status) {
         return fail(name, "unexpected transfer status " + to_string(status));
     }
-    this_thread::sleep_for(milliseconds(5));
+    if (!f.waitPolling()) {
+        return fail(name, "the lost work was not counted as outstanding");
+    }
     const double polling = cpuShareOver(milliseconds(50));
-    this_thread::sleep_until(start + kPastStallLimit);
+    if (!f.waitStalled()) {
+        return fail(name, "the progress thread did not stop polling for the lost work");
+    }
+    const auto stalled_after = duration_cast<milliseconds>(steady_clock::now() - start);
     const double stalled = cpuShareOver(milliseconds(300));
     microseconds xfer_time, notif_time;
     status = f.write("after-" + name, xfer_time, notif_time);
     const double after = cpuShareOver(milliseconds(50));
-    cout << "CPU " << polling * 100 << "% polling, " << stalled * 100 << "% past the stall limit, "
-         << after * 100 << "% after the next write (status=" << status
-         << " xfer_us=" << xfer_time.count() << " notif_us=" << notif_time.count() << ")" << endl;
+    cout << "CPU " << polling * 100 << "% polling, stalled after " << stalled_after.count()
+         << " ms, " << stalled * 100 << "% past the stall limit, " << after * 100
+         << "% after the next write (status=" << status << " xfer_us=" << xfer_time.count()
+         << " notif_us=" << notif_time.count() << ")" << endl;
     if (polling < 0.5) {
         return fail(name, "the progress thread does not poll for outstanding work");
     }
@@ -362,8 +434,49 @@ testStalled(const string &name, uint64_t pthr_delay_us, bool whole_write) {
     return 0;
 }
 
-// progress_fixed_delay=1 brings back the fixed sleep after every pass without completions, so
-// each write waits for it
+// Work counted after a stall is polled for, also when stalled work completes while it is
+// outstanding: the first notification's data is lost until the thread has stalled, a second
+// notification then waits for its data, and the first completes.
+int
+testStallThenNewNotification() {
+    const string name = "stall_then_new_notification";
+    cout << "--- " << name << endl;
+    fixture f(kLongDelayUs, {}, 1, 4096);
+    mock_loopback_arm(-1, 0);
+    mock_loopback_lose_write(0, false);
+    handle_ptr_t first;
+    nixl_status_t status = f.post("first", first);
+    if (!waitUntil([&] { return (status = f.check(first)) != NIXL_IN_PROG; }, kPhaseTimeout) ||
+        status != NIXL_SUCCESS || !f.waitPolling() || !f.waitStalled()) {
+        return fail(name, "the first notification did not stall");
+    }
+    mock_loopback_lose_write(1, false);
+    handle_ptr_t second;
+    status = f.post("second", second);
+    if (!waitUntil([&] { return (status = f.check(second)) != NIXL_IN_PROG; }, kPhaseTimeout) ||
+        status != NIXL_SUCCESS || !f.waitPolling()) {
+        return fail(name, "the second notification was not counted as outstanding");
+    }
+    mock_loopback_deliver_lost(1);
+    if (!f.waitNotif("first")) {
+        return fail(name, "the first notification was not delivered");
+    }
+    const double polling = cpuShareOver(milliseconds(50));
+    mock_loopback_deliver_lost(1);
+    const bool second_delivered = f.waitNotif("second");
+    cout << "CPU " << polling * 100 << "% while the second notification waits for its data" << endl;
+    if (polling < 0.5) {
+        return fail(name, "the progress thread does not poll for work counted after a stall");
+    }
+    if (!second_delivered) {
+        return fail(name, "the second notification was not delivered");
+    }
+    cout << "PASS " << name << endl;
+    return 0;
+}
+
+// progress_fixed_delay=1 brings back the fixed sleep after every pass without completions. A
+// write posted in any phase of that loop waits for at least one whole sleep before it completes.
 int
 testFixedDelayOptOut() {
     const string name = "fixed_delay_opt_out";
@@ -371,14 +484,13 @@ testFixedDelayOptOut() {
     fixture f(kLongDelayUs, {{"progress_fixed_delay", "1"}}, 1, 4096);
     mock_loopback_arm(-1, 0);
     for (int i = 0; i < 2; i++) {
-        this_thread::sleep_for(milliseconds(20));
         microseconds xfer_time, notif_time;
         const nixl_status_t status = f.write("", xfer_time, notif_time);
         cout << "iter=" << i << " status=" << status << " xfer_us=" << xfer_time.count() << endl;
         if (status != NIXL_SUCCESS) {
             return fail(name, "write failed");
         }
-        if (xfer_time <= kMaxLatency) {
+        if (xfer_time < microseconds(kLongDelayUs)) {
             return fail(name, "write did not wait for the progress thread's fixed sleep");
         }
     }
@@ -400,6 +512,7 @@ main() {
     failures += testStalled("stalled_write", 1000, true);
     // Target side: the notification arrives, its data never does
     failures += testStalled("awaited_notification", kLongDelayUs, false);
+    failures += testStallThenNewNotification();
     failures += testFixedDelayOptOut();
     if (failures) {
         cerr << failures << " case(s) failed" << endl;

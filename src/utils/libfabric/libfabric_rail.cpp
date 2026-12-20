@@ -88,6 +88,19 @@ nixlLibfabricProgressSignal::waitIdle(std::chrono::microseconds timeout, uint64_
     state_.fetch_and(~kSleeping, std::memory_order_relaxed);
 }
 
+void
+nixlLibfabricProgressSignal::removeOutstanding(uint32_t tag) noexcept {
+    uint64_t work = work_.load(std::memory_order_relaxed);
+    while ((work >> 32) == tag &&
+           !work_.compare_exchange_weak(work, work - 1, std::memory_order_relaxed)) {}
+}
+
+bool
+nixlLibfabricProgressSignal::markStalled(uint64_t outstanding) noexcept {
+    return work_.compare_exchange_strong(
+        outstanding, ((outstanding >> 32) + 1) << 32, std::memory_order_relaxed);
+}
+
 // RequestPool Base Class Implementation
 
 RequestPool::RequestPool(size_t pool_size, size_t rail_id)
@@ -134,7 +147,7 @@ RequestPool::release(nixlLibfabricReq *req) const {
 
     req->in_use = false;
     if (progressSignal_ != nullptr) {
-        progressSignal_->removeOutstanding();
+        progressSignal_->removeOutstanding(req->progress_tag);
     }
     req->xfer_id = 0;
     req->chunk_offset = 0;
@@ -200,7 +213,7 @@ RequestPool::allocateReq(uint32_t req_id) {
     req->in_use = true;
     req->xfer_id = req_id;
     if (progressSignal_ != nullptr) {
-        progressSignal_->addOutstanding();
+        req->progress_tag = progressSignal_->addOutstanding();
     }
 
     return req;

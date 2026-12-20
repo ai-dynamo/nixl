@@ -2166,8 +2166,6 @@ nixlLibfabricEngine::progressThread() {
 
     auto last_work = std::chrono::steady_clock::now();
     uint64_t last_epoch = progressSignal_.wakeEpoch();
-    // Outstanding work presumed lost: it made no progress within the stall limit
-    size_t stalled = 0;
     while (!progress_thread_stop_.load()) {
         // Read before the pass, so that a post during the pass ends the wait below at once
         const uint64_t epoch = progressSignal_.wakeEpoch();
@@ -2182,16 +2180,14 @@ nixlLibfabricEngine::progressThread() {
         if (idle < progressThreadSpin_) {
             continue;
         }
-        const size_t outstanding = progressSignal_.outstanding();
-        stalled = std::min(stalled, outstanding);
-        if (outstanding > stalled) {
-            if (idle < NIXL_LIBFABRIC_PROGRESS_STALL_LIMIT) {
+        const uint64_t outstanding = progressSignal_.outstanding();
+        if (const uint32_t live = nixlLibfabricProgressSignal::liveOf(outstanding); live > 0) {
+            if (idle < NIXL_LIBFABRIC_PROGRESS_STALL_LIMIT ||
+                !progressSignal_.markStalled(outstanding)) {
                 continue;
             }
-            NIXL_DEBUG << "PT: " << outstanding - stalled << " outstanding requests or"
-                       << " notifications made no progress for " << idle.count()
-                       << " us, sleeping between polls";
-            stalled = outstanding;
+            NIXL_DEBUG << "PT: " << live << " outstanding requests or notifications made no"
+                       << " progress for " << idle.count() << " us, sleeping between polls";
         }
         progressSignal_.waitIdle(progress_thread_delay_, epoch);
     }
@@ -2372,14 +2368,13 @@ nixlLibfabricEngine::completePendingIfReadyLocked(pending_map_t::iterator it) {
         pending.received_completions < pending.expected_completions) {
         // Writes ahead of their message are not counted: a write without a notification leaves
         // the same entry, and it never completes
-        if (progressThreadSleeps_ && !pending.awaited && pending.received_msg_fragments > 0) {
-            pending.awaited = true;
-            progressSignal_.addOutstanding();
+        if (progressThreadSleeps_ && !pending.awaited_tag && pending.received_msg_fragments > 0) {
+            pending.awaited_tag = progressSignal_.addOutstanding();
         }
         return;
     }
-    if (pending.awaited) {
-        progressSignal_.removeOutstanding();
+    if (pending.awaited_tag) {
+        progressSignal_.removeOutstanding(*pending.awaited_tag);
     }
 
     NIXL_TRACE << "Notification complete: fragments=" << pending.received_msg_fragments << "/"

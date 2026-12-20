@@ -61,6 +61,7 @@ struct nixlLibfabricReq {
     enum OpType { WRITE, READ, SEND, RECV } operation_type; ///< Operation type (pre-assigned)
 
     bool in_use; ///< Pool management flag
+    uint32_t progress_tag; ///< Tag from nixlLibfabricProgressSignal::addOutstanding()
     size_t chunk_offset; ///< Chunk offset for DATA requests
     size_t chunk_size; ///< Chunk size for DATA requests
     std::function<void(nixl_status_t)> completion_callback; ///< Completion callback function
@@ -79,6 +80,7 @@ struct nixlLibfabricReq {
           buffer_size(0),
           operation_type(SEND),
           in_use(false),
+          progress_tag(0),
           chunk_offset(0),
           chunk_size(0),
           local_addr(nullptr),
@@ -107,25 +109,42 @@ static_assert(offsetof(nixlLibfabricReq, ctx) == 0,
  */
 class alignas(64) nixlLibfabricProgressSignal {
 public:
-    void
+    /** Count one item of work; pass the returned tag to removeOutstanding() */
+    [[nodiscard]] uint32_t
     addOutstanding() noexcept {
-        outstanding_.fetch_add(1, std::memory_order_relaxed);
+        return static_cast<uint32_t>(work_.fetch_add(1, std::memory_order_relaxed) >> 32);
     }
 
     void
-    removeOutstanding() noexcept {
-        outstanding_.fetch_sub(1, std::memory_order_relaxed);
+    removeOutstanding(uint32_t tag) noexcept;
+
+    /** Snapshot for liveOf() and markStalled() */
+    [[nodiscard]] uint64_t
+    outstanding() const noexcept {
+        return work_.load(std::memory_order_relaxed);
     }
 
-    [[nodiscard]] size_t
-    outstanding() const noexcept {
-        return outstanding_.load(std::memory_order_relaxed);
+    /** Work in @p outstanding counted since the last markStalled() */
+    [[nodiscard]] static uint32_t
+    liveOf(uint64_t outstanding) noexcept {
+        return static_cast<uint32_t>(outstanding);
     }
+
+    /** Progress thread only: presume the live work in @p outstanding lost. Returns false and
+     *  changes nothing if work was counted or removed since that snapshot. */
+    [[nodiscard]] bool
+    markStalled(uint64_t outstanding) noexcept;
 
     /** Changes on every wake() */
     [[nodiscard]] uint64_t
     wakeEpoch() const noexcept {
         return state_.load(std::memory_order_acquire) & ~kSleeping;
+    }
+
+    /** True while the progress thread waits in waitIdle() */
+    [[nodiscard]] bool
+    sleeping() const noexcept {
+        return (state_.load(std::memory_order_relaxed) & kSleeping) != 0;
     }
 
     /** End the progress thread's current or next waitIdle() */
@@ -143,11 +162,13 @@ private:
     // Bit 0 is set while the progress thread waits, bits 1-63 count wakes. Every change is a
     // read-modify-write of this word, so for each wake either its add comes first and the
     // thread's check sees it, or the add returns kSleeping and the waker notifies: no seq_cst.
-    // outstanding_ can be relaxed: a request is counted before the wake that posts it, and the
-    // thread reads the count after acquiring that wake. Posting threads write both on every
-    // post, so they share a line; the mutex is on the next.
+    // work_ can be relaxed: work is counted before the wake that posts it, and the thread reads
+    // the count after acquiring that wake. Posting threads write both on every post, so they
+    // share a line; the mutex is on the next.
     std::atomic<uint64_t> state_{0};
-    std::atomic<size_t> outstanding_{0};
+    // Bits 32-63 tag the work counted in bits 0-31 and advance on markStalled(). Work tagged
+    // before the last markStalled() is presumed lost, so removing it changes no count.
+    std::atomic<uint64_t> work_{0};
     alignas(64) std::mutex mutex_;
     std::condition_variable cv_;
 };
