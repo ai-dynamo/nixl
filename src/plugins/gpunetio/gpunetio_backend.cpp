@@ -242,6 +242,9 @@ discoverRoceV2GidIndex(struct ibv_context *ctx,
         dev_name / "ports" / std::to_string(port_num) / "gid_attrs";
     const std::filesystem::path type_dir = attrs_dir / "types";
     const std::filesystem::path ndev_dir = attrs_dir / "ndevs";
+    std::optional<int> ipv4_match_idx;
+    std::string ipv4_match_ndev;
+    bool ambiguous_ipv4_ndev = false;
     std::optional<int> ndev_v4_fallback;
     std::optional<int> ndev_v6_fallback;
     std::optional<int> unique_v6_fallback;
@@ -262,7 +265,16 @@ discoverRoceV2GidIndex(struct ibv_context *ctx,
         if (isIpv4MappedGid(candidate.raw)) {
             if (memcmp(candidate.raw + 12, local_ipv4, 4) == 0 &&
                 (expected_ndev.empty() || gid_ndev.empty() || ndev_matches)) {
-                return idx;
+                if (!ipv4_match_idx.has_value()) {
+                    ipv4_match_idx = idx;
+                    ipv4_match_ndev = gid_ndev;
+                } else if (expected_ndev.empty() && !gid_ndev.empty()) {
+                    if (ipv4_match_ndev.empty()) {
+                        ipv4_match_ndev = gid_ndev;
+                    } else if (gid_ndev != ipv4_match_ndev) {
+                        ambiguous_ipv4_ndev = true;
+                    }
+                }
             }
             if (ndev_matches && !ndev_v4_fallback.has_value()) {
                 ndev_v4_fallback = idx;
@@ -275,6 +287,14 @@ discoverRoceV2GidIndex(struct ibv_context *ctx,
             unique_v6_fallback = idx;
             ++unique_v6_count;
         }
+    }
+
+    if (ipv4_match_idx.has_value()) {
+        if (ambiguous_ipv4_ndev) {
+            throw std::invalid_argument(
+                "No unambiguous routable RoCE v2 GID found; set gid_index explicitly");
+        }
+        return *ipv4_match_idx;
     }
 
     if (ndev_v4_fallback.has_value()) {
