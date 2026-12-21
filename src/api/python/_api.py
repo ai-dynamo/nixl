@@ -17,8 +17,9 @@ from __future__ import annotations
 
 import pickle
 import sys
+import threading
 from enum import Enum
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING, Iterable, Optional, Union
 
 import numpy as np
 
@@ -46,6 +47,31 @@ def _is_torch_tensor(obj: object) -> bool:
 DEFAULT_COMM_PORT = nixlBind.DEFAULT_COMM_PORT
 
 
+def _spelling_hint(name: str, known: Iterable[str]) -> str:
+    """Suggest the known names that differ from name only in case or padding.
+
+    Backend names stay exact; this only makes a near miss easier to spot.
+    """
+    folded = name.strip().upper()
+    matches = sorted({k for k in known if k != name and k.upper() == folded})
+    if not matches:
+        return ""
+    return " Did you mean " + " or ".join(f"'{m}'" for m in matches) + "?"
+
+
+def _trace_headers(trace: Optional[dict[str, str]]) -> tuple[str, str]:
+    if not trace:
+        return "", ""
+    return trace.get("traceparent", ""), trace.get("baggage", "")
+
+
+class _UnknownBackendError(KeyError):
+    """KeyError for a backend name that was not created, with a readable message."""
+
+    def __str__(self) -> str:
+        return str(self.args[0])
+
+
 class nixl_prepped_dlist_handle:
     """Opaque handle wrapper for a prepared transfer descriptor list.
     Use release() to explicitly free resources; __del__ performs best-effort cleanup.
@@ -69,13 +95,13 @@ class nixl_prepped_dlist_handle:
 
     def release(self):
         if not self._released:
-            self._agent.releasedDlistH(self._handle)
+            self._agent.agent.releasedDlistH(self._handle)
             self._released = True
 
     def __del__(self):
         if not self._released:
             try:
-                self._agent.releasedDlistH(self._handle)
+                self._agent.agent.releasedDlistH(self._handle)
             except Exception:
                 try:
                     logger.error(
@@ -88,35 +114,55 @@ class nixl_prepped_dlist_handle:
 
 class nixl_xfer_handle:
     """Opaque handle wrapper for a transfer request.
-    Use release() to explicitly free resources. If transfer was not complete, this will initiate
-    the abort process (if available) and will raise an exception.
-    __del__ calls release() and if it fails, it logs the failure and defers release by queuing
-    the handle in leaked xfer handles list, which will be re-released during agent destruction
+
+    Use release() explicitly. If a backend cannot release the transfer, it raises
+    nixlRepostActiveError and the handle remains valid. Keep the agents, buffers,
+    and registrations alive; poll a pending transfer and retry after completion.
+    Finalization makes a best-effort release attempt, not a completion guarantee.
+    To cancel an in-flight request, call cancel_xfer_handle() and poll check_xfer_state()
+    until it completes.
 
     Args:
         agent: Owning nixl_agent used to perform release operations.
         value: Internal handle
     """
 
-    __slots__ = ("_handle", "_agent", "_released")
+    __slots__ = ("_handle", "_agent", "_released", "_monitor")
 
     def __init__(self, agent, value: int):
         self._handle = int(value)
         self._agent = agent
         self._released = False
+        self._monitor: Optional[nixl_completion_monitor] = None
 
     def __repr__(self) -> str:
         return f"nixl_xfer_handle(0x{self._handle:x}, released={self._released})"
 
+    def _set_monitor(self, monitor: Optional[nixl_completion_monitor]) -> None:
+        # A handle keeps its last monitor alive until the release or the next transfer
+        if self._monitor is not None:
+            self._monitor._handles.pop(self._handle, None)
+        self._monitor = monitor
+        if monitor is not None:
+            monitor._handles[self._handle] = self
+
     def release(self):
+        """Release the request; on refusal retain it for explicit polling and retry.
+
+        Raises:
+            nixlRepostActiveError: The backend refused release. This may mean the
+                transfer is pending or the backend failed; retry is not guaranteed
+                to succeed. See nixl_agent.release_xfer_handle for lifetime rules.
+        """
         if not self._released:
-            self._agent.releaseXferReq(self._handle)
+            self._agent.agent.releaseXferReq(self._handle)
             self._released = True
+            self._set_monitor(None)
 
     def __del__(self):
         if not self._released:
             try:
-                self._agent.releaseXferReq(self._handle)
+                self._agent.agent.releaseXferReq(self._handle)
             except Exception:
                 try:
                     logger.error(
@@ -132,8 +178,165 @@ class nixl_xfer_handle:
                 return
 
 
+class nixl_completion_monitor:
+    """Waits for the completion of transfers without polling each handle.
+
+    A transfer is attached to a monitor by nixl_agent.transfer(handle, monitor=monitor).
+    A wait returns the completed handles and detaches them. The monitor never releases
+    a handle. If a signal interrupts the underlying wait, the wait resumes unless
+    the signal handler raises an exception.
+
+    A monitor must be used by one thread only, which posts, waits for, and releases
+    its transfers. It must stay alive until all attached transfers are released.
+
+    Args:
+        agent: Agent on which the transfers attached to this monitor will be posted.
+    """
+
+    __slots__ = ("_monitor", "_handles")
+
+    def __init__(self, agent: nixl_agent):
+        self._monitor = nixlBind.nixlCompletionMonitor(agent.agent)
+        # Attached handles: they stay alive until a wait returns them
+        self._handles: dict[int, nixl_xfer_handle] = {}
+
+    def fd(self) -> int:
+        """Event file descriptor for poll, epoll or an event loop.
+        It becomes readable when an attached transfer completes. Do not actually read from it,
+        call wait_any(timeout_ms=0) instead.
+        """
+        return self._monitor.fd()
+
+    fileno = fd
+
+    def size(self) -> int:
+        """Number of attached transfers, which no wait has returned yet."""
+        return self._monitor.size()
+
+    def wait_any(self, timeout_ms: int = -1) -> list[tuple[nixl_xfer_handle, str]]:
+        """Wait until at least one attached transfer completes.
+
+        Args:
+            timeout_ms: Time limit in milliseconds. Negative waits without a limit,
+                0 returns all currently completed requests without waiting.
+
+        Returns:
+            List of (handle, state) of all transfers completed so far, where state is
+                "DONE" or "ERR". Empty if the timeout is reached without any transfer completing.
+        """
+        return self._to_handles(self._monitor.waitAny(timeout_ms))
+
+    def wait_all(self, timeout_ms: int = -1) -> list[tuple[nixl_xfer_handle, str]]:
+        """Wait until all attached transfers complete.
+
+        Args:
+            timeout_ms: Time limit in milliseconds. Negative waits without a limit,
+                0 returns what is available without blocking.
+
+        Returns:
+            List of (handle, state) of the completed transfers, where state is "DONE"
+                or "ERR". Empty or partial list of completed transfers if the timeout expires without all transfers completing. Transfers not in the result list stay attached to the monitor.
+        """
+        return self._to_handles(self._monitor.waitAll(timeout_ms))
+
+    def _to_handles(self, completions) -> list[tuple[nixl_xfer_handle, str]]:
+        result = []
+        for value, status in completions:
+            # The handle keeps its monitor: a late completion callback can still signal it
+            handle = self._handles.pop(value)
+            state = "DONE" if status == nixlBind.NIXL_SUCCESS else "ERR"
+            result.append((handle, state))
+        return result
+
+
 # Opaque handle for backend can be just int, as it's not passed to the user
 nixl_backend_handle = int
+
+
+class nixl_notification_monitor:
+    """Wait on notifications that agents route to it by byte prefix.
+
+    Subscribe with nixl_agent.add_notif_monitor(), then drain with wait_any().
+    The queue is unbounded, like the agent's own notification queue. The
+    monitor keeps each subscribed agent alive until its subscriptions are
+    removed or the monitor is closed.
+    """
+
+    __slots__ = ("_monitor", "_lock", "_subscribed")
+
+    def __init__(self) -> None:
+        self._monitor = nixlBind._NotificationMonitor()
+        # The native subscriptions refer to these agents. The lock pairs each
+        # native subscription change with its update here, since the native
+        # calls release the GIL.
+        self._lock = threading.Lock()
+        self._subscribed: dict[tuple[int, bytes], nixl_agent] = {}
+
+    def __enter__(self) -> nixl_notification_monitor:
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        # Deregister while the subscribed agents are still referenced.
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def fd(self) -> int:
+        """Borrow the eventfd for poll or an event loop.
+
+        When it becomes readable, drain the monitor with wait_any(timeout_ms=0)
+        instead of reading it. Raises RuntimeError after close().
+        """
+        return self._monitor.fd()
+
+    def fileno(self) -> int:
+        """Same as fd(), for select and asyncio."""
+        return self._monitor.fd()
+
+    def wait_any(self, timeout_ms: int = -1) -> list[tuple[str, str, bytes]]:
+        """Return all queued (local_agent, remote_agent, message) tuples.
+
+        Waits until at least one notification is queued. timeout_ms=0 drains
+        without blocking, -1 waits indefinitely, and a timeout returns an empty
+        list. Raises RuntimeError when the monitor is closed. Use one consumer
+        per monitor.
+        """
+        return self._monitor.wait_any(timeout_ms)
+
+    def close(self) -> None:
+        """Remove all subscriptions and discard queued notifications.
+
+        Wakes a blocked wait_any() with RuntimeError and releases the eventfd.
+        Closing twice is allowed.
+        """
+        with self._lock:
+            self._monitor.close()
+            self._subscribed.clear()
+
+    def _subscribe(self, agent: nixl_agent, prefix: bytes) -> None:
+        key = (id(agent), bytes(prefix))
+        with self._lock:
+            # Keep the agent alive before the native subscription refers to it.
+            # A rejected duplicate keeps the existing subscription's entry.
+            tracked = key in self._subscribed
+            self._subscribed[key] = agent
+            try:
+                agent.agent.addNotifMonitor(self._monitor, agent.name, prefix)
+            except BaseException:
+                if not tracked:
+                    del self._subscribed[key]
+                raise
+
+    def _unsubscribe(self, agent: nixl_agent, prefix: bytes) -> bool:
+        with self._lock:
+            removed = agent.agent.removeNotifMonitor(self._monitor, prefix)
+            if removed:
+                self._subscribed.pop((id(agent), bytes(prefix)), None)
+            return removed
 
 
 class nixl_thread_sync_t(Enum):
@@ -160,6 +363,12 @@ class nixl_agent_config:
             configuration has its own default backend list.
         sync_mode: Thread synchronization mode to use for the agent.
             If None, sync_mode is set based on the enable_listen flag.
+        prog_thread_delay_us: Delay in microseconds between progress thread
+            iterations, for backends that run one. 0 polls continuously.
+            LIBFABRIC sleeps for exactly this long when no completions are
+            pending. UCX rounds the delay up to whole milliseconds for its
+            poll() timeout (so 50 and 250 both become 1ms) and wakes earlier
+            on pending events.
     """
 
     def __init__(
@@ -171,6 +380,7 @@ class nixl_agent_config:
         num_threads: int = 0,
         backends: Optional[list[str]] = None,
         sync_mode: Optional[nixl_thread_sync_t] = None,
+        prog_thread_delay_us: int = 0,
     ):
         """Initialize the configuration, creating a fresh default backend list."""
         # TODO: add backend init parameters
@@ -186,6 +396,12 @@ class nixl_agent_config:
             )
 
         self.sync_mode = sync_mode
+        if not isinstance(prog_thread_delay_us, int) or prog_thread_delay_us < 0:
+            raise ValueError(
+                "prog_thread_delay_us must be a non-negative int "
+                f"(got {prog_thread_delay_us!r})"
+            )
+        self.prog_thread_delay_us = prog_thread_delay_us
 
 
 class nixl_agent:
@@ -225,7 +441,7 @@ class nixl_agent:
         agent_config.useListenThread = nixl_conf.enable_listen
         agent_config.listenPort = nixl_conf.port
         agent_config.syncMode = (nixl_conf.sync_mode or default_sync_mode).value
-        agent_config.pthrDelay = 0
+        agent_config.pthrDelay = nixl_conf.prog_thread_delay_us
         agent_config.lthrDelay = 100000
         agent_config.captureTelemetry = nixl_conf.capture_telemetry
         self.agent = nixlBind.nixlAgent(agent_name, agent_config)
@@ -251,14 +467,15 @@ class nixl_agent:
         for bknd in nixl_conf.backends:
             if bknd not in self.plugin_list:
                 logger.warning(
-                    "Skipping backend registration %s due to the missing plugin.",
+                    "Skipping backend registration %s due to the missing plugin.%s",
                     bknd,
+                    _spelling_hint(bknd, self.plugin_list),
                 )
             else:
                 # TODO: improve population of init from nixl_conf
                 init: dict[str, str] = {}
                 if nixl_conf.num_threads > 0:
-                    if bknd == "UCX" or bknd == "OBJ" or bknd == "LIBFABRIC":
+                    if bknd in ("UCX", "OBJ", "LIBFABRIC", "MOONCAKE"):
                         init["num_threads"] = str(nixl_conf.num_threads)
                     elif bknd == "GDS_MT":
                         init["thread_count"] = str(nixl_conf.num_threads)
@@ -328,7 +545,9 @@ class nixl_agent:
             self._load_plugin_params(backend)
         if backend not in self.plugin_mem_types:
             logger.warning(
-                "Plugin %s is not available to get its supported mem types.", backend
+                "Plugin %s is not available to get its supported mem types.%s",
+                backend,
+                _spelling_hint(backend, self.plugin_list),
             )
             return []
         return self.plugin_mem_types[backend]
@@ -346,7 +565,11 @@ class nixl_agent:
         if backend not in self.plugin_b_options:
             self._load_plugin_params(backend)
         if backend not in self.plugin_b_options:
-            logger.warning("Plugin %s is not available to get its parameters.", backend)
+            logger.warning(
+                "Plugin %s is not available to get its parameters.%s",
+                backend,
+                _spelling_hint(backend, self.plugin_list),
+            )
             return {}
         return self.plugin_b_options[backend]
 
@@ -366,7 +589,9 @@ class nixl_agent:
             return self.backend_mems[backend]
         else:
             logger.warning(
-                "Backend %s not instantiated to get its supported mem types.", backend
+                "Backend %s not instantiated to get its supported mem types.%s",
+                backend,
+                _spelling_hint(backend, self.backends),
             )
             return []
 
@@ -386,9 +611,53 @@ class nixl_agent:
             return self.backend_options[backend]
         else:
             logger.warning(
-                "Backend %s not instantiated to get its parameters.", backend
+                "Backend %s not instantiated to get its parameters.%s",
+                backend,
+                _spelling_hint(backend, self.backends),
             )
             return {}
+
+    def get_backend_capabilities(self, backend: str) -> list[str]:
+        """Get the capabilities of a backend.
+        Here, a backend means an initialized plugin. Capabilities belong to the
+        initialized backend and can depend on its initialization parameters.
+
+        Args:
+            backend: Name of the backend.
+
+        Returns:
+            List of capability names, such as "REMOTE" for operations with other
+            agents, "LOCAL" for operations within this agent, "NOTIF" for
+            notifications, "TRACE_CONTEXT" for carrying trace context,
+            "XFER_CANCEL" for canceling in-flight transfers,
+            "TRANSFORM" for data transformations that require explicit backend selection,
+            "NOTIF_CALLBACK" for delivering notifications to monitors,
+            "COMPLETION" for reporting transfer completions, and
+            "PREP_RAW_DESCS" for zero-copy request preparation, without intermediate
+            descriptor lists.
+        """
+        if backend not in self.backends:
+            logger.warning(
+                "Backend %s not instantiated to get its capabilities.%s",
+                backend,
+                _spelling_hint(backend, self.backends),
+            )
+            return []
+        return self.agent.getBackendCapabilities(self.backends[backend])
+
+    def _backend_handle(self, backend: str) -> nixl_backend_handle:
+        """The handle of a created backend; the error suggests a near-miss name."""
+        try:
+            return self.backends[backend]
+        except KeyError:
+            raise _UnknownBackendError(
+                f"Backend '{backend}' not found. Available backends: "
+                f"{list(self.backends)}.{_spelling_hint(backend, self.backends)}"
+            ) from None
+
+    def _backend_handles(self, backends: list[str]) -> list[nixl_backend_handle]:
+        """Each named backend's handle once, in first-occurrence order."""
+        return list(dict.fromkeys(self._backend_handle(name) for name in backends))
 
     def create_backend(self, backend: str, initParams: dict[str, str] = {}):
         """Initialize a backend with the specified initialization parameters, described above.
@@ -397,7 +666,14 @@ class nixl_agent:
             backend: Name of the backend.
             initParams: Dictionary of initialization parameters.
         """
-        self.backends[backend] = self.agent.createBackend(backend, initParams)
+        try:
+            handle = self.agent.createBackend(backend, initParams)
+        except nixlBind.nixlNotFoundError:
+            hint = _spelling_hint(backend, self.agent.getAvailPlugins())
+            if hint:
+                logger.warning("Backend plugin %s not found.%s", backend, hint)
+            raise
+        self.backends[backend] = handle
 
         (backend_options, mem_types) = self.agent.getBackendParams(
             self.backends[backend]
@@ -418,16 +694,15 @@ class nixl_agent:
             reg_list: List of either memory regions, tensors, or nixlRegDList to register.
             mem_type: Optional memory type, necessary if specifying a list of memory regions.
             backends: Optional list of backend names for registration, otherwise NIXL will try to
-                register with all backends that support this memory type.
+                register with all backends that support this memory type. Each backend is used
+                once, in first-occurrence order.
 
         Returns:
             nixlRegDList for the registered memory, can be used with deregister_memory.
         """
         reg_descs = self.get_reg_descs(reg_list, mem_type)
 
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
         self.agent.registerMem(reg_descs, handle_list)
 
         return reg_descs
@@ -442,9 +717,7 @@ class nixl_agent:
             backends: Optional list of backend names for deregistration, otherwise NIXL will deregister
                 with all the backends that have these memory regions registered.
         """
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
         self.agent.deregisterMem(dereg_list, handle_list)
 
     def query_memory(
@@ -465,12 +738,15 @@ class nixl_agent:
         # Get the backend handle
         if backend not in self.backends:
             raise ValueError(
-                f"Backend '{backend}' not found. Available backends: {list(self.backends.keys())}"
+                f"Backend '{backend}' not found. Available backends: "
+                f"{list(self.backends)}.{_spelling_hint(backend, self.backends)}"
             )
 
         return self.agent.queryMem(reg_descs, self.backends[backend])
 
-    def make_connection(self, remote_agent: str, backends: list[str] = []):
+    def make_connection(
+        self, remote_agent: Union[str, bytes], backends: list[str] = []
+    ):
         """Proactively establish a connection with a remote agent,
         which will reduce the time spent in the first transfer between the two agents.
         NIXL will establish the connection for all the backends that talk to that remote
@@ -481,9 +757,7 @@ class nixl_agent:
             backends: Optional list of backend names to limit the connections to specific backends
             remote_agent: Name of the remote agent.
         """
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
 
         self.agent.makeConnection(remote_agent, handle_list)
 
@@ -530,9 +804,7 @@ class nixl_agent:
         if is_local:
             agent_name = nixlBind.NIXL_INIT_AGENT
 
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
 
         if is_strided:
             if mem_type is None:
@@ -544,7 +816,7 @@ class nixl_agent:
         else:
             descs = self.get_xfer_descs(xfer_list, mem_type)
             handle = self.agent.prepXferDlist(agent_name, descs, handle_list)
-        return nixl_prepped_dlist_handle(self.agent, handle)
+        return nixl_prepped_dlist_handle(self, handle)
 
     def estimate_xfer_cost(self, req_handle: nixl_xfer_handle) -> tuple[int, int, int]:
         """Estimate the cost of a transfer operation.
@@ -573,6 +845,9 @@ class nixl_agent:
         notif_msg: bytes = b"",
         backends: list[str] = [],
         skip_desc_merge: bool = False,
+        trace: Optional[dict[str, str]] = None,
+        *,
+        custom_param: bytes = b"",
     ) -> nixl_xfer_handle:
         """Prepare a transfer operation using prep_xfer_dlist handles.
 
@@ -587,16 +862,19 @@ class nixl_agent:
             notif_msg: Optional notification message to send after transfer is done.
                 notif_msg should be bytes, as that is what will be returned to the target, but will work with str too.
             backends: Optional list of backend names to limit which backends NIXL can use.
-            skip_desc_merge: Deprecated: Whether to skip descriptor merging optimization.
+            skip_desc_merge: Whether to skip descriptor merging optimization.
+            trace: Optional W3C trace headers of the caller's span, as OpenTelemetry's inject() writes them into a dict.
+                "traceparent" makes the request's span its child, in its trace, and its sampled flag decides whether the request is traced;
+                "baggage", up to 8192 printable ASCII characters, is recorded with the request's trace and carried to the peer. Other keys are ignored.
+            custom_param: Opaque bytes passed to the selected backend at request creation.
 
         Returns:
             Opaque handle for posting/checking transfer.
                 The handle can be released by calling release_xfer_handle from agent, or release() method on itself.
         """
         op = self.nixl_ops[operation]
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
+        trace_context, trace_baggage = _trace_headers(trace)
 
         handle = self.agent.makeXferReq(
             op,
@@ -607,18 +885,24 @@ class nixl_agent:
             notif_msg,
             handle_list,
             skip_desc_merge,
+            trace_context,
+            trace_baggage,
+            custom_param=custom_param,
         )
 
-        return nixl_xfer_handle(self.agent, handle)
+        return nixl_xfer_handle(self, handle)
 
     def initialize_xfer(
         self,
         operation: str,
         local_descs: nixlBind.nixlXferDList,
         remote_descs: nixlBind.nixlXferDList,
-        remote_agent: str,
+        remote_agent: Union[str, bytes],
         notif_msg: bytes = b"",
         backends: list[str] = [],
+        trace: Optional[dict[str, str]] = None,
+        *,
+        custom_param: bytes = b"",
     ) -> nixl_xfer_handle:
         """Initialize a transfer operation. This is a combined API, to create a transfer request
         from two descriptor lists, where NIXL prepares the descriptor lists and then the transfer.
@@ -634,23 +918,40 @@ class nixl_agent:
             notif_msg: Optional notification message.
                 notif_msg should be bytes, as that is what will be returned to the target, but will work with str too.
             backends: Optional list of backend names to limit which backends NIXL can use.
+            trace: Optional W3C trace headers of the caller's span, as OpenTelemetry's inject() writes them into a dict.
+                "traceparent" makes the request's span its child, in its trace, and its sampled flag decides whether the request is traced;
+                "baggage", up to 8192 printable ASCII characters, is recorded with the request's trace and carried to the peer. Other keys are ignored.
+            custom_param: Opaque bytes passed to the selected backend at request creation.
 
         Returns:
             Opaque handle for posting/checking transfer.
                 The handle can be released by calling release_xfer_handle from agent, or release() method on itself.
         """
         op = self.nixl_ops[operation]
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
+        trace_context, trace_baggage = _trace_headers(trace)
 
         handle = self.agent.createXferReq(
-            op, local_descs, remote_descs, remote_agent, notif_msg, handle_list
+            op,
+            local_descs,
+            remote_descs,
+            remote_agent,
+            notif_msg,
+            handle_list,
+            trace_context,
+            trace_baggage,
+            custom_param=custom_param,
         )
 
-        return nixl_xfer_handle(self.agent, handle)
+        return nixl_xfer_handle(self, handle)
 
-    def transfer(self, handle: nixl_xfer_handle, notif_msg: bytes = b"") -> str:
+    def transfer(
+        self,
+        handle: nixl_xfer_handle,
+        notif_msg: bytes = b"",
+        monitor: Optional[nixl_completion_monitor] = None,
+        trace: Optional[dict[str, str]] = None,
+    ) -> str:
         """Initiate a data transfer operation.
         After calling this, the transfer state can be checked asynchronously till completion.
         In case of small transfers that are completed as part of the call itself, return value
@@ -660,11 +961,30 @@ class nixl_agent:
             handle: Handle to the transfer operation, from make_prepped_xfer, or initialize_xfer.
             notif_msg: Optional notification message can be specified or updated per transfer call.
                 notif_msg should be bytes, as that is what will be returned to the target, but will work with str too.
+            monitor: Optional completion monitor to attach the transfer to, also when it is
+                completed as part of the call itself.
+            trace: Optional W3C trace headers of the caller's span for this post alone, as OpenTelemetry's inject() writes them into a dict.
+                "traceparent" makes the post's span its child; without "baggage" the post takes the request's. Other keys are ignored.
+                It does not change which notification is sent.
 
         Returns:
             Status of the transfer operation ("DONE", "PROC", or "ERR").
         """
-        status = self.agent.postXferReq(handle._handle, notif_msg)
+        trace_context, trace_baggage = _trace_headers(trace)
+        native_monitor = monitor._monitor if monitor is not None else None
+        try:
+            status = self.agent.postXferReq(
+                handle._handle, notif_msg, native_monitor, trace_context, trace_baggage
+            )
+        except BaseException:
+            # The post failed, or a signal handler raised after it: follow the C++ state
+            prev = handle._monitor
+            if monitor is not None and monitor._monitor._contains(handle._handle):
+                handle._set_monitor(monitor)
+            elif prev is not None and not prev._monitor._contains(handle._handle):
+                prev._handles.pop(handle._handle, None)
+            raise
+        handle._set_monitor(monitor)
         if status == nixlBind.NIXL_SUCCESS:
             return "DONE"
         elif status == nixlBind.NIXL_IN_PROG:
@@ -706,6 +1026,26 @@ class nixl_agent:
         """
         return self.agent.getXferTelemetry(handle._handle)
 
+    def get_xfer_trace_info(
+        self, handle: nixl_xfer_handle
+    ) -> Optional[nixlBind.nixlXferTraceInfo]:
+        """Get the trace identity of a transfer request, as its trace records carry it.
+        The output object has the integer requestId (the NVTX payload and
+        nixl.xfer_request_id), the integer execution number of the latest accepted post
+        (0 before any), and that post's W3C traceparent string (the request's before any post).
+
+        Args:
+            handle: Handle to the transfer operation, from make_prepped_xfer or initialize_xfer.
+
+        Returns:
+            nixlXferTraceInfo object, or None if the request has no trace identity, such as
+            when no tracing backend was active at its creation or the request is unsampled,
+            if its latest post was not recorded, or if the handle was released.
+        """
+        if handle._released:
+            return None
+        return self.agent.getXferTraceInfo(handle._handle)
+
     def query_xfer_backend(self, handle: nixl_xfer_handle) -> str:
         """Query the backend that was chosen for a transfer operation.
 
@@ -723,13 +1063,40 @@ class nixl_agent:
             if backendH == b_handle
         )
 
+    def cancel_xfer_handle(self, handle: nixl_xfer_handle) -> None:
+        """Ask the backend to cancel an in-flight transfer.
+        If the backend cannot cancel, nothing happens and the transfer runs to completion.
+        After the call, poll check_xfer_state() until it is not "PROC", then release the
+        handle. The transfer owns the buffers until then. Cancellation only makes "ERR"
+        more likely.
+
+        Args:
+            handle: Handle to a posted transfer operation from initialize_xfer or make_xfer.
+
+        Raises:
+            nixlInvalidParamError: the handle was released.
+        """
+        if handle._released:
+            raise nixlBind.nixlInvalidParamError("transfer handle was released")
+        self.agent.cancelXferReq(handle._handle)
+
     def release_xfer_handle(self, handle: nixl_xfer_handle):
-        """Releases a transfer handle, which internally frees the memory used for the handle.
-        If the transfer is active, NIXL will attempt to cancel it.
-        If it cannot be canceled, an error will be returned and the handle will not be freed.
+        """Release a transfer handle without canceling an active transfer.
+
+        On refusal, the handle remains valid. Keep the agents, buffers, and memory
+        registrations alive. Poll a pending transfer with check_xfer_state() and
+        retry after completion. A transfer still reported in progress, including
+        an in-flight notification, cannot be released. Backend failures may prevent release
+        indefinitely; agent destruction is not a completion barrier for
+        outstanding handles.
 
         Args:
             handle: Handle to the transfer operation from initialize_xfer or make_xfer.
+
+        Raises:
+            nixlRepostActiveError: The transfer is still active, or the backend
+                refused release. Only
+                successful release invalidates the handle.
         """
         handle.release()
 
@@ -768,9 +1135,7 @@ class nixl_agent:
         *,
         backends: Optional[list[str]] = None,
     ) -> int:
-        handle_list = []
-        for backend_string in backends or []:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends or [])
         return self.agent.prepMemView(dlist, handle_list)
 
     """
@@ -782,6 +1147,33 @@ class nixl_agent:
     def release_mem_view(self, mvh: int) -> None:
         self.agent.releaseMemView(mvh)
 
+    def add_notif_monitor(
+        self, monitor: nixl_notification_monitor, prefix: bytes
+    ) -> None:
+        """Route notifications matching a byte prefix to the given monitor.
+
+        Registration can happen before backend creation. Delivery depends on
+        the receiving backend's callback support and progress.
+
+        Prefixes of an agent must be disjoint, and b"" adds the default route for
+        messages with no matching prefix. A prefix that overlaps an existing one,
+        or a second default, raises nixlInvalidParamError. Remove the existing
+        subscription first to replace it.
+        The monitor keeps this agent alive until the subscription is removed.
+        Closing or dropping the monitor removes all its subscriptions.
+        """
+        monitor._subscribe(self, prefix)
+
+    def remove_notif_monitor(
+        self, monitor: nixl_notification_monitor, prefix: bytes
+    ) -> bool:
+        """Remove this agent's subscription of the monitor to exactly this prefix.
+
+        Return False if the monitor has no such subscription. Already queued
+        notifications remain available on the monitor.
+        """
+        return monitor._unsubscribe(self, prefix)
+
     def get_new_notifs(self, backends: list[str] = []) -> dict[str, list[bytes]]:
         """Get new notifications that have come to the agent.
 
@@ -792,9 +1184,7 @@ class nixl_agent:
             Dictionary of new notifications.
                 Return Dict is a map of remote agent names to a list of notification messages from that agent.
         """
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
         return self.agent.getNotifs({}, handle_list)
 
     def update_notifs(self, backends: list[str] = []) -> dict[str, list[bytes]]:
@@ -807,15 +1197,13 @@ class nixl_agent:
         Returns:
             Dictionary of updated notifications.
         """
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
         self.notifs = self.agent.getNotifs(self.notifs, handle_list)  # Adds new notifs
         return self.notifs
 
     def check_remote_xfer_done(
         self,
-        remote_agent_name: str,
+        remote_agent_name: Union[str, bytes],
         lookup_tag: bytes,
         backends: list[str] = [],
         tag_is_prefix=True,
@@ -824,7 +1212,7 @@ class nixl_agent:
         Will only remove the notification that is found.
 
         Args:
-            remote_agent_name: Name of the remote agent.
+            remote_agent_name: Text name or UTF-8 bytes returned by add_remote_agent.
             lookup_tag: A tag to match against available messages in the notification map.
                 The tag Can be the same as the entire expected message.
             backends: Optional list of backend names to limit which backends are checked for notifications.
@@ -833,10 +1221,14 @@ class nixl_agent:
         Returns:
             True if the notification is found, False otherwise.
         """
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
         self.notifs = self.agent.getNotifs(self.notifs, handle_list)  # Adds new notifs
+        if isinstance(remote_agent_name, bytes):
+            try:
+                remote_agent_name = remote_agent_name.decode("utf-8")
+            except UnicodeDecodeError:
+                # Notification keys from the binding are UTF-8 text.
+                return False
         found = False
         message = None
 
@@ -853,7 +1245,11 @@ class nixl_agent:
         return found
 
     def send_notif(
-        self, remote_agent_name: str, notif_msg: bytes, backend: Optional[str] = None
+        self,
+        remote_agent_name: Union[str, bytes],
+        notif_msg: bytes,
+        backend: Optional[str] = None,
+        trace: Optional[dict[str, str]] = None,
     ):
         """Send a standalone notification to a remote agent, not bound to a transfer.
 
@@ -862,11 +1258,23 @@ class nixl_agent:
             notif_msg: Message to send, it will be received as bytes.
                 notif_msg should be bytes, as that is what will be returned to the target, but will work with str too.
             backends: Optional a backend name to use to send the notifications.
+            trace: Optional W3C trace headers of the caller's span, as OpenTelemetry's inject() writes them into a dict.
+                "traceparent" makes the notification's span its child, and the receiver records the notification under it;
+                "baggage" is recorded with the notification's trace and carried to the receiver. Other keys are ignored.
         """
+        trace_context, trace_baggage = _trace_headers(trace)
         if backend is None:
-            self.agent.genNotif(remote_agent_name, notif_msg)
+            self.agent.genNotif(
+                remote_agent_name, notif_msg, [], trace_context, trace_baggage
+            )
         else:
-            self.agent.genNotif(remote_agent_name, notif_msg, self.backends[backend])
+            self.agent.genNotif(
+                remote_agent_name,
+                notif_msg,
+                [self.backends[backend]],
+                trace_context,
+                trace_baggage,
+            )
 
     def get_agent_metadata(self) -> bytes:
         """Get the full metadata of the local agent.
@@ -893,12 +1301,10 @@ class nixl_agent:
         Returns:
             Metadata of the local agent, in bytes.
         """
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
         return self.agent.getLocalPartialMD(descs, inc_conn_info, handle_list)
 
-    def add_remote_agent(self, metadata: bytes) -> str:
+    def add_remote_agent(self, metadata: bytes) -> bytes:
         """Add a remote agent using its metadata. After this call, current agent can
         initiate transfers towards the remote agent.
 
@@ -906,20 +1312,30 @@ class nixl_agent:
             metadata: Metadata of the remote agent, received out-of-band in bytes.
 
         Returns:
-            Name of the added remote agent.
+            Name of the added remote agent as bytes.
         """
         agent_name = self.agent.loadRemoteMD(metadata)
         return agent_name
 
-    def remove_remote_agent(self, agent: str):
+    def remove_remote_agent(self, agent: Union[str, bytes]) -> bool:
         """Remove a remote agent. After this call, current agent cannot initiate
         transfers towards the remote agent specified in the call anymore.
         This call will also result in a disconnect between the two agents.
 
         Args:
             agent: Name of the remote agent.
+
+        Returns:
+            True if the remote agent was removed, False if no metadata was loaded
+            for it, for example because it was already removed or the peer
+            invalidated it.
+
+        Raises:
+            nixlInvalidParamError: If agent is this agent's own name.
+            nixlBackendError: If a backend fails to disconnect from the agent. Other
+                backend failures raise their matching nixl error.
         """
-        self.agent.invalidateRemoteMD(agent)
+        return self.agent.invalidateRemoteMD(agent) == nixlBind.NIXL_SUCCESS
 
     def send_local_metadata(self, ip_addr: str = "", port: int = DEFAULT_COMM_PORT):
         """Send all of your metadata to a peer or central metadata server.
@@ -955,16 +1371,14 @@ class nixl_agent:
             label: Label to use for the metadata when sending to central metadata server.
                 Ignored when sending to a peer.
         """
-        handle_list = []
-        for backend_string in backends:
-            handle_list.append(self.backends[backend_string])
+        handle_list = self._backend_handles(backends)
         self.agent.sendLocalPartialMD(
             descs, inc_conn_info, handle_list, ip_addr, port, label
         )
 
     def fetch_remote_metadata(
         self,
-        remote_agent: str,
+        remote_agent: Union[str, bytes],
         ip_addr: str = "",
         port: int = DEFAULT_COMM_PORT,
         label: str = "",
@@ -989,7 +1403,7 @@ class nixl_agent:
         self.agent.invalidateLocalMD(ip_addr, port)
 
     def check_remote_metadata(
-        self, agent: str, descs: nixlBind.nixlXferDList = None
+        self, agent: Union[str, bytes], descs: nixlBind.nixlXferDList = None
     ) -> bool:
         """Check if the remote metadata for a specific agent is available.
         When partial metadata methods are used, the descriptor list in question can be specified.
@@ -1052,15 +1466,6 @@ class nixl_agent:
             else:
                 logger.error("Please use a list of contiguous Tensors")
                 new_descs = None
-        elif isinstance(descs[0], tuple):
-            if mem_type is not None and len(descs[0]) == 3:
-                new_descs = nixlBind.nixlXferDList(self.nixl_mems[mem_type], descs)
-            elif mem_type is None:
-                logger.error("Please specify a mem type if not using Tensors")
-                new_descs = None
-            else:
-                logger.error("3-tuple list needed for transfer")
-                new_descs = None
         elif isinstance(descs, np.ndarray):
             if mem_type is not None and descs.ndim == 2 and descs.shape[1] == 3:
                 new_descs = nixlBind.nixlXferDList(self.nixl_mems[mem_type], descs)
@@ -1071,6 +1476,21 @@ class nixl_agent:
                 logger.error(
                     "Nx3 shape required for transfer descriptor list from numpy array"
                 )
+                new_descs = None
+        elif isinstance(descs, (list, tuple)) and len(descs) == 0:
+            if mem_type is not None:
+                new_descs = nixlBind.nixlXferDList(self.nixl_mems[mem_type])
+            else:
+                logger.error("Please specify a mem type if not using Tensors")
+                new_descs = None
+        elif isinstance(descs[0], tuple):
+            if mem_type is not None and len(descs[0]) == 3:
+                new_descs = nixlBind.nixlXferDList(self.nixl_mems[mem_type], descs)
+            elif mem_type is None:
+                logger.error("Please specify a mem type if not using Tensors")
+                new_descs = None
+            else:
+                logger.error("3-tuple list needed for transfer")
                 new_descs = None
         elif _is_torch_tensor(descs[0]):  # List[torch.Tensor]:
             tensor_type = descs[0].device
@@ -1113,6 +1533,12 @@ class nixl_agent:
     ) -> nixlBind.nixlRemoteDList:
         if isinstance(descs, nixlBind.nixlRemoteDList):
             return descs
+        elif isinstance(descs, (list, tuple)) and len(descs) == 0:
+            if mem_type is not None:
+                new_descs = nixlBind.nixlRemoteDList(self.nixl_mems[mem_type])
+            else:
+                logger.error("Please specify a mem type")
+                new_descs = None
         elif isinstance(descs[0], tuple):
             if (mem_type is not None) and (len(descs[0]) == 4):
                 new_descs = nixlBind.nixlRemoteDList(self.nixl_mems[mem_type], descs)
@@ -1170,15 +1596,6 @@ class nixl_agent:
             else:
                 logger.error("Please use a list of contiguous Tensors")
                 new_descs = None
-        elif isinstance(descs[0], tuple):
-            if mem_type is not None and len(descs[0]) == 4:
-                new_descs = nixlBind.nixlRegDList(self.nixl_mems[mem_type], descs)
-            elif mem_type is None:
-                logger.error("Please specify a mem type if not using Tensors")
-                new_descs = None
-            else:
-                logger.error("4-tuple list needed for registration")
-                new_descs = None
         elif isinstance(descs, np.ndarray):
             if mem_type is not None and descs.ndim == 2 and descs.shape[1] == 3:
                 new_descs = nixlBind.nixlRegDList(self.nixl_mems[mem_type], descs)
@@ -1189,6 +1606,21 @@ class nixl_agent:
                 logger.error(
                     "Nx3 shape required for transfer descriptor list from numpy array"
                 )
+                new_descs = None
+        elif isinstance(descs, (list, tuple)) and len(descs) == 0:
+            if mem_type is not None:
+                new_descs = nixlBind.nixlRegDList(self.nixl_mems[mem_type])
+            else:
+                logger.error("Please specify a mem type if not using Tensors")
+                new_descs = None
+        elif isinstance(descs[0], tuple):
+            if mem_type is not None and len(descs[0]) == 4:
+                new_descs = nixlBind.nixlRegDList(self.nixl_mems[mem_type], descs)
+            elif mem_type is None:
+                logger.error("Please specify a mem type if not using Tensors")
+                new_descs = None
+            else:
+                logger.error("4-tuple list needed for registration")
                 new_descs = None
         elif _is_torch_tensor(descs[0]):  # List[torch.Tensor]:
             tensor_type = descs[0].device

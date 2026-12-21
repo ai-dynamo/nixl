@@ -20,12 +20,23 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include "common/nixl_log.h"
 #include "nixl_types.h"
 #include "nixl_descriptors.h"
 #include "common/nixl_time.h"
 
 class nixlBackendTraceSink;
+
+// Receive-only interface to the agent's notification callback registry.
+class nixlBackendNotifSink {
+public:
+    virtual ~nixlBackendNotifSink() = default;
+
+    // False means the plugin should queue the unchanged notification for getNotifs().
+    [[nodiscard]] virtual bool
+    dispatch(std::string_view remote_agent, std::string_view message) const noexcept = 0;
+};
 
 namespace nixl::trace {
 struct TraceContext;
@@ -35,12 +46,25 @@ struct TraceContext;
 // level direction or so.
 typedef std::vector<std::pair<std::string, std::string>> notif_list_t;
 
+/**
+ * @brief Callback of a request posted with nixl_opt_b_args_t::callback. The backend calls
+ *        completed() from any thread when the request completes, and never after the
+ *        request is released.
+ */
+class nixlBackendReqCallback {
+public:
+    virtual ~nixlBackendReqCallback() = default;
+
+    virtual void
+    completed(nixl_status_t status) = 0;
+};
 
 struct nixlBackendOptionalArgs {
     // During postXfer, user might ask for a notification if supported
     nixl_blob_t notifMsg;
     bool        hasNotif = false;
     nixl_blob_t customParam;
+    nixlBackendReqCallback *callback = nullptr;
     // The request's trace context in prepXfer and the post's in postXfer: the trace
     // id and flags are the request's, and each post of a sampled request has a span
     // id of its own. Valid for the call only, so copy it at each post to keep it.
@@ -69,6 +93,7 @@ class nixlBackendInitParams {
         nixl_thread_sync_t syncMode;
         bool enableTelemetry_ = false;
         nixlBackendTraceSink *traceSink = nullptr;
+        const nixlBackendNotifSink *notifSink = nullptr;
 };
 
 // Pure virtual class to have a common pointer type
@@ -134,7 +159,15 @@ class nixlMetaDesc : public nixlBasicDesc {
 struct nixlRemoteMetaDesc : public nixlMetaDesc {
     std::string remoteAgent;
 
-    using nixlMetaDesc::nixlMetaDesc;
+    nixlRemoteMetaDesc() = default;
+
+    nixlRemoteMetaDesc(uintptr_t addr,
+                       size_t len,
+                       uint64_t dev_id,
+                       nixlBackendMD *metadata,
+                       const std::string &remote_agent)
+        : nixlMetaDesc(addr, len, dev_id, metadata),
+          remoteAgent(remote_agent) {}
 
     explicit nixlRemoteMetaDesc(const std::string &remote_agent)
         : nixlMetaDesc(),
@@ -149,6 +182,12 @@ operator==(const nixlRemoteMetaDesc &lhs, const nixlRemoteMetaDesc &rhs) {
 
 typedef nixlDescList<nixlMetaDesc> nixl_meta_dlist_t;
 using nixl_remote_meta_dlist_t = nixlDescList<nixlRemoteMetaDesc>;
+
+struct nixlXferPrepResult {
+    nixl_status_t status;
+    size_t descCount = 0;
+    size_t totalBytes = 0;
+};
 
 // Internal compressed descriptor: extends the public nixlStrideDesc geometry with
 // the backend metadata pointer.
@@ -170,10 +209,18 @@ public:
         : nixlStrideDesc(addr, len, dev_id, stride, count),
           metadataP(metadata) {}
 
-    [[nodiscard]] nixlMetaDesc
-    getMetaDesc(size_t idx, size_t size) const noexcept {
-        return nixlMetaDesc(
-            addr + static_cast<uintptr_t>(idx - start_idx) * stride, len * size, devId, metadataP);
+    [[nodiscard]] uintptr_t
+    addrAt(size_t idx) const noexcept {
+        return addr + static_cast<uintptr_t>(idx - start_idx) * stride;
+    }
+
+    void
+    getMetaDesc(nixlMetaDesc &desc, size_t idx, size_t size) const noexcept {
+        // TODO: Use nixlMetaDesc once it's inlined (API breaking release)
+        desc.addr = addrAt(idx);
+        desc.len = len * size;
+        desc.devId = devId;
+        desc.metadataP = metadataP;
     }
 };
 
@@ -192,10 +239,20 @@ public:
     }
 
     // Returns the run covering the given flat block index, using an educated probe
-    // with a binary-search fallback.
+    // with a binary-search fallback. The run after `prev` is tried first: the indices
+    // of a request mostly grow.
     [[nodiscard]] const nixlMetaStrideDesc &
-    find(size_t flat_idx, size_t run_size) const noexcept {
+    find(size_t flat_idx,
+         size_t run_size,
+         const nixlMetaStrideDesc *prev = nullptr) const noexcept {
         NIXL_ASSERT(run_size > 0);
+        if (prev != nullptr && prev != &descs.back()) {
+            const nixlMetaStrideDesc &next = prev[1];
+            if (flat_idx - next.start_idx < next.count) [[likely]] {
+                return next;
+            }
+        }
+
         // Educated first probe: assume uniform runs
         size_t mid = flat_idx / run_size;
         if (flat_idx - descs[mid].start_idx < descs[mid].count) [[likely]] {

@@ -51,7 +51,10 @@ def cli_args(func):
         "--destination",
         default="memory",
         type=str,
-        help="Destination of the nixl descriptors [file, memory, gpu] (default: memory)",
+        help=(
+            "Destination of the nixl descriptors [file, memory, gpu] (default: memory). "
+            "GDS and GDS_MT reads use memory (DRAM) or gpu (VRAM)."
+        ),
     )(func)
     return func
 
@@ -72,7 +75,7 @@ def nixl_bench_args(func):
     func = click.option(
         "--backend",
         type=str,
-        help="Communication backend [UCX, GDS, GDS_MT, POSIX, GPUNETIO, Mooncake, HF3FS, OBJ] (default: UCX)",
+        help="Communication backend [UCX, GDS, GDS_MT, POSIX, GPUNETIO, MOONCAKE, LIBFABRIC, HF3FS, OBJ] (default: UCX)",
     )(func)
     func = click.option(
         "--worker_type",

@@ -52,7 +52,7 @@ public:
         // This will ensure that the resulting delay is at least 1ms and fits into int in order for
         // it to be compatible with poll()
         const int delay_us =
-            static_cast<int>(std::min<nixlTime::us_t>(delay, std::numeric_limits<int>::max()));
+            static_cast<int>(std::clamp<nixlTime::us_t>(delay, 1, std::numeric_limits<int>::max()));
         delay_ = std::chrono::ceil<std::chrono::milliseconds>(std::chrono::microseconds(delay_us));
 
         pollFds_.reserve(getWorkers().size() + 1);
@@ -119,8 +119,13 @@ private:
 } // namespace
 
 nixlUcxThreadEngine::nixlUcxThreadEngine(const nixlBackendInitParams &init_params,
-                                         size_t num_dedicated_workers)
-    : nixlUcxEngine(init_params, num_dedicated_workers) {
+                                         size_t num_dedicated_workers,
+                                         std::optional<ucs_memory_type_t> required_device_type)
+    : nixlUcxEngine(init_params,
+                    num_dedicated_workers,
+                    init_params.enableProgTh ? nixl_backend_capability_t::COMPLETION :
+                                               nixl_backend_capability_t::NONE,
+                    required_device_type) {
     if (!init_params.enableProgTh) {
         return;
     }

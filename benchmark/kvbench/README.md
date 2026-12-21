@@ -70,6 +70,11 @@ Each operation is timed independently.
 
 Five steps: start etcd, export the etcd variables, generate a workload, launch the ranks, read the table.
 
+For the single-node example, run the Python commands from the KVBench directory
+in the [Docker container](#docker) or in the [host Python environment](#python).
+With Docker, start etcd on the host and export the etcd variables inside the
+container before launching the ranks.
+
 #### Step 1 — Start an etcd server
 
 `sequential-ct-perftest` uses etcd to coordinate the ranks (barrier, allgather, allgather of results). It does **not** use the `--etcd-endpoints` flag from [Shared Benchmark Arguments](#shared-benchmark-arguments) — that flag belongs to the `plan` and `profile` commands, which drive `nixlbench`. The CTP commands read environment variables instead.
@@ -141,7 +146,11 @@ done
 wait
 ```
 
-**Multi-node with Slurm**, 2 nodes x 8 ranks = the 16 ranks of step 3:
+**Multi-node with Slurm on the host.** Run this example from the
+[host Python environment](#python) in the KVBench directory. Make the KVBench
+checkout, Python environment, and generated workload available at the same
+paths on each node. Launch the 16 ranks from step 3 across two nodes with eight
+GPUs each.
 
 ```bash
 export NIXL_ETCD_ENDPOINTS="http://<etcd-host>:2379"
@@ -204,14 +213,53 @@ Add `--json-output-path ./results.json` for machine-readable output (rank 0 writ
 ## Building
 
 ### Docker
+
+Build the image from a NIXL checkout on the host:
+
 ```bash
 git clone https://github.com/ai-dynamo/nixl.git
-export NIXL_SRC=/path/to/nixl/
-cd nixl/benchmark/nixlbench/contrib
-./build.sh --nixl $NIXL_SRC
+cd nixl
+./benchmark/nixlbench/contrib/build.sh --tag nixlbench:kvbench
 ```
 
+The image already includes the KVBench Python dependencies and `nixlbench`.
+Its working directory is `/workspace/nixl/benchmark/kvbench`. Check that the
+CLI starts before running a benchmark:
+
+```bash
+docker run --rm nixlbench:kvbench python3 main.py --help
+```
+
+To run the examples for GPU workloads, open a shell in the container on the
+Linux benchmark host. The bind mount keeps generated workloads and results
+available on the host after the container exits.
+
+```bash
+mkdir -p kvbench-output
+docker run --rm -it --gpus all --network host \
+    --mount "type=bind,source=$PWD/kvbench-output,target=/output" \
+    nixlbench:kvbench bash
+```
+
+For the single-node quickstart, run the Python commands in that shell. Use
+`/output/workload` for `--results-dir`, pass `/output/workload/metadata.yaml` to
+the runner, and set `--json-output-path /output/results.json` to save the results.
+
+For InfiniBand or RoCE transfers, add `--device=/dev/infiniband` and
+`--ulimit memlock=-1` to the Docker command on each node. Run `ibv_devinfo -l`
+inside the container to confirm that it can see the expected RDMA adapter.
+
+For containerized Slurm jobs, use the cluster's
+[container integration](https://slurm.schedmd.com/containers.html) to launch
+the image on every rank and mount the workload and output paths consistently.
+Pass through the RDMA devices for RDMA jobs. Use an etcd address reachable from
+all nodes.
+
 ### Python
+
+To run KVBench directly on the host, create and activate a Python environment
+from the KVBench directory:
+
 ```bash
 git clone https://github.com/ai-dynamo/nixl.git
 cd nixl/benchmark/kvbench
@@ -219,7 +267,17 @@ python3 -m venv venv
 source venv/bin/activate
 pip install uv
 uv sync --active
+export PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python
 ```
+
+The export matches the Docker image's configuration and allows the `etcd3`
+client used by `sequential-ct-perftest` to work with newer protobuf releases.
+Set it in the environment before launching the benchmark ranks.
+
+Run the Python examples from this directory in the activated environment.
+The `profile` command calls the native `nixlbench` executable, so install it
+using the [NIXLBench native instructions](../nixlbench/README.md#native-installation)
+and make it available on `PATH` before running `profile`.
 
 ## Usage
 
@@ -284,7 +342,7 @@ These arguments are used by both `plan` and `profile` commands:
 | -------- | ----------- |
 | `--source` | Source of the nixl descriptors [file, memory, gpu] (default: file) |
 | `--destination` | Destination of the nixl descriptors [file, memory, gpu] (default: memory) |
-| `--backend` | Communication backend [UCX, GDS, GDS_MT, POSIX, GPUNETIO, Mooncake, HF3FS, OBJ] (default: UCX) |
+| `--backend` | Communication backend [UCX, GDS, GDS_MT, POSIX, GPUNETIO, MOONCAKE, HF3FS, OBJ] (default: UCX) |
 | `--worker_type` | Worker to use to transfer data [nixl, nvshmem] (default: nixl) |
 | `--initiator_seg_type` | Memory segment type for initiator [DRAM, VRAM] (default: DRAM) |
 | `--target_seg_type` | Memory segment type for target [DRAM, VRAM] (default: DRAM) |

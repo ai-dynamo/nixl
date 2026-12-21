@@ -29,7 +29,7 @@ if enable_plugins_opt != '' and disable_plugins_opt != ''
     error('Cannot specify both enable_plugins and disable_plugins options')
 endif
 
-all_plugins = ['UCX', 'LIBFABRIC', 'POSIX', 'OBJ', 'REDIS', 'GDS', 'GDS_MT', 'MOONCAKE', 'HF3FS', 'GUSLI', 'GPUNETIO', 'UCCL', 'AZURE_BLOB', 'INFINIA', 'TELEMETRY_DOCA']
+all_plugins = ['UCX', 'LIBFABRIC', 'POSIX', 'OBJ', 'REDIS', 'WQS', 'DAOS', 'GDS', 'GDS_MT', 'AIS', 'MOONCAKE', 'HF3FS', 'GUSLI', 'GPUNETIO', 'UCCL', 'AZURE_BLOB', 'INFINIA', 'TELEMETRY_DOCA', 'DOCA_MEMOS', 'NVCOMP']
 
 enabled_plugins = {}
 
@@ -88,6 +88,13 @@ thread_dep = dependency('threads')
 if get_option('buildtype') == 'release'
   abseil_flags = cpp.get_supported_arguments('-Wno-error=maybe-uninitialized', '-Wno-maybe-uninitialized')
   add_global_arguments(abseil_flags, language: 'cpp')
+endif
+
+# Configure NDEBUG for release builds. Used by Abseil to strip DCHECK assertions,
+# DVLOG and the Mutex deadlock detector at compile time. Global so that the
+# Abseil subproject fallback is built with the same setting as NIXL itself.
+if get_option('buildtype') == 'release'
+  add_global_arguments('-DNDEBUG', language: 'cpp')
 endif
 
 # Sanitizer build, selected with -Dsanitizer=. Maps to -fsanitize and folds in
@@ -190,46 +197,6 @@ else
             section: 'Dependencies')
 endif
 
-# Search for Abseil dependencies in the system first
-absl_base_dep = dependency('absl_base', required: false)
-absl_log_dep = dependency('absl_log', required: false)
-absl_log_initialize_dep = dependency('absl_log_initialize', required: false)
-absl_flat_hash_map_dep = dependency('absl_flat_hash_map', required: false)
-absl_status_dep = dependency('absl_status', required: false)
-absl_statusor_dep = dependency('absl_statusor', required: false)
-absl_strings_dep = dependency('absl_strings', required: false)
-absl_synchronization_dep = dependency('absl_synchronization', required: false)
-absl_time_dep = dependency('absl_time', required: false)
-
-if absl_base_dep.found() and not absl_log_dep.found()
-  error('Your Abseil version is too old: found absl_base but missing support for absl_log. ' +
-        'Cannot fallback to subproject because that would result in a mix of Abseil versions at runtime. ' +
-        'Please install a recent Abseil from source on your system and remove old libabsl & libabsl-dev packages.')
-endif
-
-if not (absl_log_dep.found() and
-        absl_log_initialize_dep.found() and
-        absl_flat_hash_map_dep.found() and
-        absl_status_dep.found() and
-        absl_statusor_dep.found() and
-        absl_strings_dep.found() and
-        absl_synchronization_dep.found() and
-        absl_time_dep.found())
-  message('System Abseil missing required components; using subproject fallback')
-  abseil_proj = subproject('abseil-cpp')
-  absl_log_dep = abseil_proj.get_variable('absl_log_dep')
-  absl_log_initialize_dep = absl_log_dep
-  absl_flat_hash_map_dep = abseil_proj.get_variable('absl_container_dep')
-  absl_status_dep = abseil_proj.get_variable('absl_status_dep')
-  absl_statusor_dep = absl_status_dep
-  absl_strings_dep = abseil_proj.get_variable('absl_strings_dep')
-  absl_synchronization_dep = abseil_proj.get_variable('absl_synchronization_dep')
-  absl_time_dep = abseil_proj.get_variable('absl_time_dep')
-  summary({'Abseil source': 'subproject'}, section: 'Dependencies')
-else
-  message('Using system Abseil dependencies')
-  summary({'Abseil source': 'system'}, section: 'Dependencies')
-endif
 taskflow_proj = dependency('taskflow', fallback: ['taskflow', 'taskflow_dep'])
 
 cuda_inc_path = get_option('cudapath_inc')
@@ -273,7 +240,7 @@ if cuda_dep.found()
 
     cuda_arch_list = get_option('nixl_cuda_arch_list').strip()
     if cuda_arch_list == 'auto'
-        if get_option('build_nixl_ep')
+        if get_option('build_nixl_ep') or get_option('build_nixl_ep_runtime')
             cuda_arch_list = '90,100,103,120'
         else
             cuda_arch_list = '80,86,89,90,100,103,120'
@@ -339,26 +306,19 @@ if cuda_dep.found()
     endif
     message('nvcc version: ' + nvcc.version())
     message('CUDA targets: ' + ', '.join(selected_cuda_archs) + ' + ' + nvcc_ptx_arch)
-    if nvcc.version().version_compare('>=12.8')
-        doca_gpunetio_dep = dependency('doca-gpunetio', version : '>=3.5', required : false)
-    else
-        warning('GPUNETIO plugin not supported in CUDA version: ' + nvcc.version())
-        doca_gpunetio_dep = disabler()
-    endif
+    doca_gpunetio_dep = dependency('doca-gpunetio', version : '>=3.5', required : get_option('gpunetio_device_api').enabled())
 
     # Set the Python CUDA-specific wheel directory
     cuda_version_major = nvcc.version().split('.')[0]
-    if cuda_version_major == '12'
-        cuda_wheel_dir = 'nixl_cu12'
-    elif cuda_version_major == '13'
+    if cuda_version_major == '13'
         cuda_wheel_dir = 'nixl_cu13'
     else
-        error('Unsupported CUDA version: ' + cuda_version_major)
+        error('Unsupported CUDA version: ' + cuda_version_major + ' (NIXL requires CUDA 13)')
     endif
 else
     warning('CUDA not found. UCX backend will be built without CUDA support, and some plugins will be disabled.')
     doca_gpunetio_dep = disabler()
-    cuda_wheel_dir = 'nixl_cu12'
+    cuda_wheel_dir = 'nixl_cu13'
 endif
 
 # Allow callers (e.g. ROCm CI/Dockerfile) to override the wheel variant suffix
@@ -369,49 +329,85 @@ if wheel_variant != ''
     cuda_wheel_dir = 'nixl_' + wheel_variant
 endif
 
-# AMD ROCm/HIP support for the libfabric plugin (mutually exclusive with CUDA;
-# default off). ROCm is requested by setting -Drocm_path=<prefix>; if rocm_path
-# is empty, ROCm support is not requested (there is no default path). Defined
-# here in the root meson.build -- ahead of subdir('src') and subdir('test') --
-# so every libfabric subdir (src/utils, src/plugins, test/unit/utils) consumes a
-# single rocm_dep and hipify_src, with no ordering dependency between them. The
-# plugin's CUDA sources are translated to HIP at build time via hipify-perl;
-# rocm_dep supplies the HIP headers and runtime those translated sources compile
-# and link against. __HIP_PLATFORM_AMD__ lets the HIP headers work under a
-# non-hipcc host compiler. Kept separate from cuda_dep.
-#
-# hipify injects <hip/hip_runtime.h> at the top of each translated source, ahead
-# of the nixl/toml++ headers. HIP defines __noinline__ as a macro, which breaks
-# toml++'s TOML_HAS_ATTR(__noinline__) preprocessor check; TOML_CUDA=1 routes
-# toml++ around that line. HIP also maps some CUDA driver calls onto deprecated
-# HIP APIs, so deprecation is downgraded from error (the tree builds with
-# werror=true) to a warning.
-#
-# hipify-perl ships only with the ROCm/HIP toolchain, so it is required when
-# ROCm is requested and unused (absent) on CUDA-only builds.
+# AMD ROCm/HIP support for NIXL (default off).
+# ROCm is requested by setting -Drocm_path=<prefix>; if rocm_path is empty,
+# ROCm support is disabled. All modules/plugins/tests using ROCm should use
+# the rocm_dep (and if needed, hipify_src) declared here. rocm_dep supplies
+# the HIP runtime and headers, hipify_src uses hipify-perl to translate
+# libfabric's CUDA sources into HIP at build time.
 rocm_path = get_option('rocm_path')
 if rocm_path != ''
-    if not fs.exists(rocm_path)
-        error('rocm_path set but ROCm install root not found at ' + rocm_path +
+    rocm_inc = include_directories(rocm_path + '/include')
+    rocm_lib_path = rocm_path + '/lib'
+    amdhip64_lib = cpp.find_library('amdhip64', dirs : [rocm_lib_path], required : true)
+    if not cpp.has_header('hip/hip_runtime.h', include_directories : rocm_inc)
+        error('rocm_path set but hip/hip_runtime.h not found under ' + rocm_path +
               '. Set -Drocm_path=<prefix> to the correct ROCm install root.')
     endif
     rocm_dep = declare_dependency(
+        dependencies : amdhip64_lib,
         compile_args : [
-            '-I' + rocm_path + '/include',
+            # Lets the HIP headers work under a non-hipcc host compiler.
             '-D__HIP_PLATFORM_AMD__',
+
+            # HIP defines __noinline__, breaking toml++'s TOML_HAS_ATTR check.
+            # TOML_CUDA=1 routes around that line.
             '-DTOML_CUDA=1',
+
+            # hipify maps some CUDA driver calls to deprecated HIP APIs, and builds
+            # with error=true. Drop the errors to warnings.
             '-Wno-error=deprecated-declarations',
         ],
-        link_args : ['-L' + rocm_path + '/lib', '-lamdhip64', '-lhiprtc'],
+        # find_library resolves the libraries; the rpath keeps them reachable at
+        # runtime from a non-default prefix.
+        link_args : ['-Wl,-rpath,' + rocm_lib_path],
+        include_directories : rocm_inc,
     )
     message('ROCm/HIP enabled; toolchain path: ' + rocm_path)
 
+    # A ROCm-only build names its Python package after the ROCm release
+    # (nixl_rocm<X>_<Y>) so that wheels for different ROCm versions can coexist.
+    if wheel_variant == '' and not cuda_dep.found()
+        rocm_version = ''
+        foreach rocm_version_file : [rocm_path / '.info' / 'version',
+                                     rocm_path / 'core' / '.info' / 'version']
+            if rocm_version == '' and fs.is_file(rocm_version_file)
+                # Format is X.Y.Z, optionally followed by -<build>.
+                rocm_version = fs.read(rocm_version_file).strip().split('-')[0]
+            endif
+        endforeach
+        if rocm_version == '' and cpp.has_header('rocm-core/rocm_version.h', include_directories : rocm_inc)
+            rocm_version = '.'.join([
+                cpp.get_define('ROCM_VERSION_MAJOR',
+                               prefix : '#include <rocm-core/rocm_version.h>',
+                               include_directories : rocm_inc),
+                cpp.get_define('ROCM_VERSION_MINOR',
+                               prefix : '#include <rocm-core/rocm_version.h>',
+                               include_directories : rocm_inc),
+            ])
+        endif
+        rocm_version_parts = rocm_version.split('.')
+        if rocm_version_parts.length() < 2 or rocm_version_parts[0] == '' or rocm_version_parts[1] == ''
+            error('Could not determine the ROCm version under ' + rocm_path +
+                  ' (tried .info/version, core/.info/version and include/rocm-core/rocm_version.h).' +
+                  ' Pass -Dwheel_variant=rocm<X>_<Y>, e.g. -Dwheel_variant=rocm10_2.')
+        endif
+        wheel_variant = 'rocm' + rocm_version_parts[0] + '_' + rocm_version_parts[1]
+        cuda_wheel_dir = 'nixl_' + wheel_variant
+        message('ROCm version ' + rocm_version + '; Python package: ' + cuda_wheel_dir)
+    endif
+
+    # hipify-perl is shipped with ROCm and is required for all ROCm builds.
     hipify_cmd = find_program('hipify-perl')
     hipify_src = generator(hipify_cmd,
                            output : ['@BASENAME@_hip.cpp'],
                            arguments : ['@INPUT@', '@EXTRA_ARGS@', '@OUTPUT@'])
 else
     rocm_dep = disabler()
+endif
+
+if cuda_dep.found() and rocm_dep.found()
+    message('CUDA and ROCm/HIP are both available; NVIDIA and AMD plugin stacks may be built together when enabled.')
 endif
 
 # Check for etcd-cpp-api - use multiple methods for discovery
@@ -457,6 +453,17 @@ else
   ucx_dep = dependency('ucx', modules: ['ucx::ucs', 'ucx::ucp', 'ucx::uct'], required: false)
 endif
 
+have_ucx_err_handling_failover = false
+if ucx_dep.found()
+  have_ucx_err_handling_failover = cpp.has_header_symbol(
+    'ucp/api/ucp.h', 'UCP_ERR_HANDLING_MODE_FAILOVER',
+    dependencies: ucx_dep)
+  if have_ucx_err_handling_failover
+    add_project_arguments('-DHAVE_UCX_ERR_HANDLING_FAILOVER', language: 'cpp')
+  endif
+endif
+message('UCX error-handling failover:', have_ucx_err_handling_failover)
+
 libfabric_path = get_option('libfabric_path')
 if libfabric_path != ''
   libfabric_lib_path = libfabric_path + '/lib'
@@ -473,6 +480,20 @@ if libfabric_path != ''
   endif
 else
   libfabric_dep = dependency('libfabric', required: false)
+endif
+
+# DOCA KV (used by the DOCA_MEMOS plugin). These pkg-config files live in
+# /opt/mellanox/doca/lib64/pkgconfig, which is normally added to PKG_CONFIG_PATH
+# by /etc/profile.d when the DOCA SDK is installed.
+doca_kv_dep = dependency('doca-kv', required: false)
+doca_common_dep = dependency('doca-common', required: false)
+
+# libb2 provides Blake2 for the DOCA_MEMOS optional string-to-128-bit key mode.
+# Prefer pkg-config when present, but accept environments that only provide
+# libb2 as a linkable system library.
+libb2_dep = dependency('libb2', required: false)
+if not libb2_dep.found()
+    libb2_dep = cpp.find_library('b2', required: false)
 endif
 
 # UCX GPU device API detection
@@ -518,17 +539,15 @@ if get_option('disable_gds_backend')
     add_project_arguments('-DDISABLE_GDS_BACKEND', language: 'cpp')
 endif
 
-# Configure NDEBUG for release builds
-if get_option('buildtype') == 'release'
-    # Used by Abseil to strip DCHECK assertions and DVLOG at compile time
-    add_project_arguments('-DNDEBUG', language: 'cpp')
+if get_option('disable_rocm_ais_backend')
+    add_project_arguments('-DDISABLE_AIS_BACKEND', language: 'cpp')
 endif
 
 # ---- Tracing (nixl::trace) -------------------------------------------------
 # Two gates: build/packaging (which backend plugins are built, as separate .so
 # modules under src/plugins/tracing) and runtime (which built plugins the caller
-# activates via NIXL_TRACE_BACKENDS / nsys auto-load). The facade itself is
-# always compiled into libnixl.
+# activates via NIXL_TRACE_BACKENDS / nsys auto-load). With with_trace=false the
+# facade is not compiled at all.
 nixl_trace_enabled = get_option('with_trace')
 nixl_trace_nvtx_enabled = false
 
@@ -600,6 +619,70 @@ if get_option('buildtype') == 'debug'
     run_command('truncate', '-s 0', plugfile, check: true)
 endif
 
+# Search for Abseil dependencies in the system first.
+# NOTE: Must stay after all add_project_arguments() calls, because the subproject
+# fallback declares a build target and Meson forbids project arguments after that.
+absl_base_dep = dependency('absl_base', required: false)
+absl_log_dep = dependency('absl_log', required: false)
+absl_log_initialize_dep = dependency('absl_log_initialize', required: false)
+absl_flat_hash_map_dep = dependency('absl_flat_hash_map', required: false)
+absl_status_dep = dependency('absl_status', required: false)
+absl_statusor_dep = dependency('absl_statusor', required: false)
+absl_strings_dep = dependency('absl_strings', required: false)
+absl_synchronization_dep = dependency('absl_synchronization', required: false)
+absl_time_dep = dependency('absl_time', required: false)
+
+# A lookup can also resolve to the subproject's static archives, e.g. with
+# --force-fallback-for=absl_base, so those must take the bundling path below too.
+absl_use_subproject = absl_base_dep.type_name() == 'internal'
+foreach dep : [absl_log_dep, absl_log_initialize_dep, absl_flat_hash_map_dep, absl_status_dep,
+               absl_statusor_dep, absl_strings_dep, absl_synchronization_dep, absl_time_dep]
+  absl_use_subproject = absl_use_subproject or not dep.found() or dep.type_name() == 'internal'
+endforeach
+
+if absl_use_subproject and absl_base_dep.found() and absl_base_dep.type_name() != 'internal'
+  error('Your system Abseil is too old or incomplete: found absl_base but not all the components NIXL needs. ' +
+        'Cannot fallback to subproject because that would result in a mix of Abseil versions at runtime. ' +
+        'Please install a recent Abseil from source on your system and remove old libabsl & libabsl-dev packages, ' +
+        'or use --force-fallback-for=absl_base to build with the bundled Abseil only.')
+endif
+
+if absl_use_subproject
+  message('System Abseil missing required components or fallback forced; using subproject')
+  abseil_proj = subproject('abseil-cpp')
+  # The subproject only builds static archives. Each NIXL shared library linking
+  # them would carry its own copy of Abseil's global state (e.g. the Mutex
+  # deadlock detection graph), and the copies corrupt each other at runtime.
+  # Bundle the archives into one shared library that all NIXL targets link.
+  # absl_synchronization is not linked whole: the wrap does not build
+  # absl/base/internal/tracing.cc, which absl::Notification and
+  # absl::BlockingCounter need, so only take what the other components use.
+  absl_static_libs = []
+  foreach component : ['base', 'container', 'crc', 'debugging', 'flags', 'hash', 'log',
+                       'numeric', 'profiling', 'status', 'strings', 'time']
+    absl_static_libs += abseil_proj.get_variable('absl_' + component + '_lib')
+  endforeach
+  nixl_absl_lib = shared_library('nixl_absl',
+      link_whole: absl_static_libs,
+      link_with: abseil_proj.get_variable('absl_synchronization_lib'),
+      install: true)
+  absl_dep = declare_dependency(
+      include_directories: abseil_proj.get_variable('absl_include_dir'),
+      link_with: nixl_absl_lib)
+  absl_log_dep = absl_dep
+  absl_log_initialize_dep = absl_dep
+  absl_flat_hash_map_dep = absl_dep
+  absl_status_dep = absl_dep
+  absl_statusor_dep = absl_dep
+  absl_strings_dep = absl_dep
+  absl_synchronization_dep = absl_dep
+  absl_time_dep = absl_dep
+  summary({'Abseil source': 'subproject'}, section: 'Dependencies')
+else
+  message('Using system Abseil dependencies')
+  summary({'Abseil source': 'system'}, section: 'Dependencies')
+endif
+
 nixl_inc_dirs = include_directories('src/api/cpp', 'src/api/cpp/backend', 'src/infra', 'src/core', 'src/core/telemetry')
 nixl_device_inc_dirs = include_directories('src/api/device')
 plugins_inc_dirs = include_directories('src/plugins')
@@ -610,6 +693,9 @@ utils_inc_dirs = include_directories('src/utils')
 nixl_device_api_inc_dirs = [nixl_device_inc_dirs, utils_inc_dirs]
 
 subdir('src')
+if get_option('build_nixl_ep_runtime')
+  subdir('runtime/ep')
+endif
 if get_option('build_tests') and get_option('buildtype') != 'release'
   subdir('test')
 endif
@@ -624,15 +710,16 @@ if get_option('install_headers')
   install_headers('src/api/cpp/nixl.h', install_dir: prefix_inc)
   install_headers('src/api/cpp/nixl_types.h', install_dir: prefix_inc)
   install_headers('src/api/cpp/nixl_params.h', install_dir: prefix_inc)
+  install_headers('src/api/cpp/nixl_notif.h', install_dir: prefix_inc)
   install_headers('src/api/cpp/nixl_descriptors.h', install_dir: prefix_inc)
+  install_headers('src/api/cpp/nixl_monitor.h', install_dir: prefix_inc)
   install_headers('src/utils/serdes/serdes.h', install_dir: prefix_inc + '/utils/serdes')
   install_headers('src/utils/common/nixl_time.h', install_dir: prefix_inc + '/utils/common')
   install_headers('src/utils/common/nixl_log.h', install_dir: prefix_inc + '/utils/common')
   install_headers('src/api/cpp/backend/backend_engine.h', install_dir: prefix_inc + '/backend')
   install_headers('src/api/cpp/backend/backend_aux.h', install_dir: prefix_inc + '/backend')
+  install_headers('src/api/cpp/backend/backend_xfer_descs.h', install_dir: prefix_inc + '/backend')
   install_headers('src/api/cpp/backend/backend_plugin.h', install_dir: prefix_inc + '/backend')
-  install_headers('src/core/transfer_request.h', install_dir: prefix_inc)
-  install_headers('src/core/agent_data.h', install_dir: prefix_inc)
   install_headers('src/infra/mem_section.h', install_dir: prefix_inc)
   install_headers('src/core/telemetry/telemetry_event.h', install_dir: prefix_inc)
 
