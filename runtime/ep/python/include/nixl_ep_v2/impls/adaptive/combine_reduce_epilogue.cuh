@@ -225,10 +225,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     const nixl::NIXLTransport completion_transport(ctx, rx_nixl_channel);
     const int peer_id = topo.is_scaleout_active(lane_idx) ? topology::scaleout_peer<kNumMaxScaleupRanks>(topo, lane_idx) : -1;
 
-    // Lane d polls one CQ for domain d, with its own cursor and consumed-completion count.
-    uint64_t local_ci_per_peer = 0;
-    unsigned int completions_per_peer = 0;
-    bool lane_has_remote_tokens = false;
+    unsigned domains_to_poll = 0;
     int pending_tokens = 0;
 
     // Every token's state is initialized before this warp starts consuming CQEs.
@@ -237,40 +234,40 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
         const unsigned domains = ptx::reduce_or(indices.stored_dst_rank_idx >= 0 ?
                                                 1u << indices.stored_dst_rank_idx : 0u);
         const unsigned remote_domains = domains & ~(1u << topo.scaleout_rank_idx);
+        domains_to_poll |= remote_domains;
         const int remaining = __popc(remote_domains);
         if (lane_idx == 0)
             token_result_imm_completions[token_idx] = remaining;
-        if ((remote_domains & (1u << lane_idx)) != 0) {
-            if (not lane_has_remote_tokens) {
-                const auto& usage = topo.completion_usage[peer_id * ctx.num_channels + rx_nixl_channel];
-                local_ci_per_peer = usage.start_ci;
-            }
-            lane_has_remote_tokens = true;
-        }
         if (remaining == 0)
             finish_token.template operator()<true>(token_idx, 0, indices);
         else
             ++ pending_tokens;
     }
 
-    int pending_token = -1;
+    // Lane d polls one CQ for domain d, with its own cursor and consumed-completion count.
+    const bool lane_has_remote_tokens = (domains_to_poll & (1u << lane_idx)) != 0;
+    uint64_t local_ci_per_peer = 0;
+    if (lane_has_remote_tokens)
+        local_ci_per_peer = topo.completion_usage[peer_id * ctx.num_channels + rx_nixl_channel].start_ci;
+    unsigned int completions_per_peer = 0;
     while (pending_tokens > 0) {
+        int polled_token = -1;
         unsigned ready = 0;
         comm::timeout_while<kNumTimeoutCycles>([&](bool is_last_check) {
-            if (lane_has_remote_tokens and pending_token < 0) {
+            if (lane_has_remote_tokens) {
                 uint32_t immediate;
                 while (completion_transport.poll_signal(
                            peer_id, local_ci_per_peer, immediate)) {
                     EP_DEVICE_ASSERT(immediate < static_cast<uint32_t>(num_combined_tokens));
                     const int received_token = static_cast<int>(immediate);
                     if (received_token % token_stride == global_warp_idx) {
-                        pending_token = received_token;
+                        polled_token = received_token;
                         ++ completions_per_peer;
                         break;
                     }
                 }
             }
-            ready = ptx::gather(pending_token >= 0);
+            ready = ptx::gather(polled_token >= 0);
             if (is_last_check and not ready and lane_idx == 0)
                 printf("NIXL EP V2 shared combine CQ timeout, domain: %d, position: %d, warp: %d, pending tokens: %d\n",
                        topo.scaleout_rank_idx, topo.scaleup_rank_idx, global_warp_idx, pending_tokens);
@@ -280,7 +277,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
         __syncwarp();
         while (ready != 0) {
             const int domain = __ffs(ready) - 1;
-            const int token_idx = ptx::exchange(pending_token, domain);
+            const int token_idx = ptx::exchange(polled_token, domain);
             int remaining = 0;
             if (lane_idx == 0)
                 remaining = -- token_result_imm_completions[token_idx];
@@ -290,8 +287,6 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
                 finish_token.template operator()<true>(token_idx, 0, indices);
                 -- pending_tokens;
             }
-            if (lane_idx == domain)
-                pending_token = -1;
             ready &= ready - 1;
         }
     }
