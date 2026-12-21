@@ -18,7 +18,6 @@
 #define NIXL_SRC_UTILS_UCX_UCX_UTILS_H
 
 #include <atomic>
-#include <functional>
 #include <list>
 #include <memory>
 #include <optional>
@@ -34,7 +33,7 @@ extern "C" {
 
 #include "rkey.h"
 #include "ucx_enums.h"
-#include "memory_policy.h"
+#include "ucx_mem.h"
 
 enum class nixl_ucx_vram_memtype_hint_t {
     AUTO,
@@ -172,36 +171,12 @@ public:
     }
 };
 
-class nixlUcxMem {
-public:
-    nixlUcxMem(ucp_context_h context,
-               const ucp_mem_map_params_t &params,
-               nixl_mem_t type,
-               std::optional<ucs_memory_type_t> required_device_type);
-
-    [[nodiscard]] ucp_mem_h
-    getMemh() const noexcept {
-        return memh_.get();
-    }
-
-    [[nodiscard]] const std::string &
-    getPackedRkey() const noexcept {
-        return packedRkey_;
-    }
-
-private:
-    using unmap_t = decltype(std::bind_front(&ucp_mem_unmap, ucp_context_h{}));
-
-    std::unique_ptr<ucp_mem, unmap_t> memh_;
-    std::string packedRkey_;
-};
-
 class nixlUcxContext {
 private:
     /* Local UCX stuff */
     std::unique_ptr<ucp_context, void (*)(ucp_context_h)> ctx{nullptr, &ucp_cleanup};
     // Iterators stay valid until deregistration. Destroy all mappings before ucp_cleanup.
-    std::list<nixlUcxMem> registrations_;
+    std::list<nixl::ucx::mem> registrations_;
     std::optional<ucs_memory_type_t> requiredDeviceMemoryType_;
     const nixl::ucx::mt_mode_t mtType_;
     const unsigned ucpVersion_;
@@ -243,8 +218,11 @@ public:
     }
 
     /* Memory management */
-    using mem_handle_t = std::list<nixlUcxMem>::const_iterator;
+    using mem_handle_t = std::list<nixl::ucx::mem>::const_iterator;
 
+    // Serialize memReg() and memDereg() on the same context. The agent holds its
+    // write lock in STRICT and RW modes. Direct callers and applications using
+    // NIXL_THREAD_SYNC_NONE must provide their own synchronization.
     [[nodiscard]] mem_handle_t
     memReg(void *addr, size_t size, nixl_mem_t nixl_mem_type);
     void
@@ -311,7 +289,7 @@ public:
 
     /* GPU signal management */
     void
-    prepGpuSignal(const nixlUcxMem &mem, void *signal) const;
+    prepGpuSignal(const nixl::ucx::mem &mem, void *signal) const;
 
     [[nodiscard]] ucp_worker_h
     get() const noexcept {
