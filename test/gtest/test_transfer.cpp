@@ -381,12 +381,13 @@ protected:
                  size_t expected_count,
                  const std::string &expected_notif,
                  nixl_notifs_t notif_map = {},
-                 nixlAgent *sender = nullptr) {
+                 nixlAgent *sender = nullptr,
+                 int retries = retry_count) {
         // Without a progress thread nothing else advances the sender's worker,
         // so its queued notifications would never be flushed to the receiver.
         // When the sender is the receiver, polling it below already does that.
         nixl_notifs_t sender_notifs;
-        for (int i = 0; i < retry_count; i++) {
+        for (int i = 0; i < retries; i++) {
             if (sender != nullptr && sender != &agent && !isProgressThreadEnabled()) {
                 ASSERT_EQ(NIXL_SUCCESS, sender->getNotifs(sender_notifs));
             }
@@ -546,13 +547,15 @@ protected:
             thread.join();
         }
 
-        // After a stalled transfer, the missing notifications would only burn another full
-        // retry period before failing.
-        if (HasFailure()) {
-            return;
-        }
-
-        verifyNotifs(to, from_name, repeat * num_threads, notif_msg, std::move(notif_map), &from);
+        // After a stalled transfer, waiting for its notifications would only burn another full
+        // retry period: poll once to report how many arrived.
+        verifyNotifs(to,
+                     from_name,
+                     repeat * num_threads,
+                     notif_msg,
+                     std::move(notif_map),
+                     &from,
+                     HasFailure() ? 1 : retry_count);
     }
 
     nixlAgent &getAgent(size_t idx)
