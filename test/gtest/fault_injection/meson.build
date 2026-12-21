@@ -21,3 +21,38 @@ fault_config_test = executable('fault_config_test',
 
 test('fault_config', fault_config_test,
      env: sanitizer_env, suite: ['resiliency', 'sanitizer'])
+
+# Share one Google Mock runtime between the fixture libraries and the host.
+loader_fixture_mocks = shared_library('loader_fixture_mocks',
+    '../mocks/gmock_engine.cpp',
+    include_directories: [nixl_inc_dirs, utils_inc_dirs],
+    dependencies: [nixl_infra, nixl_common_dep, gmock_dep])
+
+loader_fixture = shared_library('loader_fixture',
+    'plugin_loader_fixture.cpp',
+    include_directories: [nixl_inc_dirs, utils_inc_dirs],
+    dependencies: [nixl_plugin_loader_dep, gmock_dep],
+    link_with: loader_fixture_mocks)
+
+loader_fixture_no_fini = shared_library('loader_fixture_no_fini',
+    'plugin_loader_fixture.cpp',
+    cpp_args: ['-DLOADER_FIXTURE_NO_FINI'],
+    include_directories: [nixl_inc_dirs, utils_inc_dirs],
+    dependencies: [nixl_plugin_loader_dep, gmock_dep],
+    link_with: loader_fixture_mocks)
+
+loader_test_sanitized = get_option('sanitizer') != 'none' or get_option('b_sanitize') != 'none'
+plugin_loader_test = executable('plugin_loader_test',
+    'plugin_loader_test.cpp',
+    link_args: ['-Wl,--wrap=dlerror'],
+    cpp_args: [
+        '-DLOADER_FIXTURE_PATH="' + loader_fixture.full_path() + '"',
+        '-DLOADER_NO_FINI_PATH="' + loader_fixture_no_fini.full_path() + '"',
+        '-DLOADER_TEST_SANITIZED=' + (loader_test_sanitized ? '1' : '0'),
+    ],
+    dependencies: [nixl_plugin_loader_dep,
+                   dependency('gtest', version: '>=1.11.0', main: true)])
+
+test('plugin_loader', plugin_loader_test,
+     depends: [loader_fixture, loader_fixture_no_fini],
+     env: sanitizer_env, suite: ['resiliency', 'sanitizer'])
