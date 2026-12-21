@@ -30,6 +30,8 @@ Then start initiator:
 ```bash
 python3 examples/python/basic_two_peers.py --mode initiator --ip 127.0.0.1 --port 5555
 ```
+To exchange metadata through etcd instead of direct TCP, set `NIXL_ETCD_ENDPOINTS` (for example `http://localhost:2379`) and omit `--ip` on both commands. `--ip` is required for direct P2P mode.
+
 Note: `127.0.0.1` refers to localhost for same-machine testing. Replace it with the actual IP addresses of two machines to run across hosts.
 Options:
 - `--use_cuda True` to use GPU tensors if supported by the backend and the system.

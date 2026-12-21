@@ -17,14 +17,15 @@
 
 #include "nvtx_trace_backend.h"
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
-#include <stack>
 #include <string>
 #include <utility>
 #include <variant>
-#include <vector>
 
 #include "nvtx_events.h"
 #include "nvtx_span.h"
@@ -32,7 +33,37 @@
 namespace nixl::trace::nvtx_internal {
 namespace {
 
-    using correlation_stack_t = std::stack<std::uint64_t, std::vector<std::uint64_t>>;
+    class correlation_stack_t {
+    public:
+        void
+        push(std::uint64_t request_id) noexcept {
+            if (depth_ < ids_.size()) {
+                ids_[depth_] = request_id;
+            }
+            ++depth_;
+        }
+
+        void
+        pop() noexcept {
+            if (depth_ > 0) {
+                --depth_;
+            }
+        }
+
+        [[nodiscard]] bool
+        empty() const noexcept {
+            return depth_ == 0;
+        }
+
+        [[nodiscard]] std::uint64_t
+        top() const noexcept {
+            return ids_[std::min(depth_, ids_.size()) - 1];
+        }
+
+    private:
+        std::array<std::uint64_t, 16> ids_{};
+        std::size_t depth_ = 0;
+    };
 
     // static thread_local is shared across backend instances on a thread, which
     // is safe here: push/pop are balanced within a single agent call, so the
@@ -66,18 +97,20 @@ namespace {
 
 } // namespace
 
-NvtxTraceBackend::NvtxTraceBackend(const std::string_view domain)
+NvtxTraceBackend::NvtxTraceBackend(const std::string_view domain,
+                                   const bool record_without_profiler)
     : domainName_(domain),
       domain_(nvtxDomainCreateA(domainName_.c_str())),
       schemaIds_(registerPayloadSchemas(domain_)),
-      registeredHandles_(registerSpanNames(domain_)) {}
+      registeredHandles_(registerSpanNames(domain_)),
+      recordWithoutProfiler_(record_without_profiler) {}
 
 NvtxTraceBackend::~NvtxTraceBackend() {
     nvtxDomainDestroy(domain_);
 }
 
 std::unique_ptr<SpanBackend>
-NvtxTraceBackend::beginSpan(const std::string_view name, const Kind kind) {
+NvtxTraceBackend::beginSpan(const Name name, const Kind kind) {
     NvtxEvent ev;
     eventForName(ev, name, kind, domain_, registeredHandles_);
     applyCorrelation(ev.attributes);
@@ -87,66 +120,65 @@ NvtxTraceBackend::beginSpan(const std::string_view name, const Kind kind) {
 }
 
 std::unique_ptr<SpanBackend>
-NvtxTraceBackend::beginContextSpan(const std::string_view name,
+NvtxTraceBackend::beginContextSpan(const Name name,
                                    const Kind kind,
-                                   const TraceContext &,
-                                   const std::uint64_t request_id) {
+                                   const TraceIdentity &identity) {
     NvtxEvent ev;
     eventForName(ev, name, kind, domain_, registeredHandles_);
-    setCorrelation(ev.attributes, request_id);
+    setCorrelation(ev.attributes, *identity.requestId);
     auto span = std::make_unique<NvtxSpan>(domain_, schemaIds_);
     nvtxDomainRangePushEx(domain_, &ev.attributes);
     return span;
 }
 
 void
-NvtxTraceBackend::mark(const std::string_view name, const Kind kind) {
-    NvtxEvent ev;
-    eventForName(ev, name, kind, domain_, registeredHandles_);
-    applyCorrelation(ev.attributes);
-    nvtxDomainMarkEx(domain_, &ev.attributes);
-}
-
-void
-NvtxTraceBackend::emitSpan(const std::string_view name,
+NvtxTraceBackend::emitSpan(const Name name,
                            const Kind kind,
-                           const TraceContext &,
-                           const std::uint64_t request_id,
+                           const TraceIdentity &identity,
                            const nixlTime::us_t start,
                            const nixlTime::us_t end,
                            const std::span<const Attribute> attrs) {
     NvtxEvent ev;
     eventForName(ev, name, kind, domain_, registeredHandles_);
-    setCorrelation(ev.attributes, request_id);
+    setCorrelation(ev.attributes, *identity.requestId);
     NvtxSpan range(domain_, schemaIds_);
     nvtxDomainRangePushEx(domain_, &ev.attributes);
-    range.addAttribute("nixl.start_us", static_cast<std::int64_t>(start));
-    range.addAttribute("nixl.end_us", static_cast<std::int64_t>(end));
+    range.addAttribute(AttributeKey::NixlStartUs, static_cast<std::int64_t>(start));
+    range.addAttribute(AttributeKey::NixlEndUs, static_cast<std::int64_t>(end));
     addAttributes(range, attrs);
 }
 
 void
-NvtxTraceBackend::emitEvent(const std::string_view name,
+NvtxTraceBackend::emitContextSpan(const Name name,
+                                  const Kind kind,
+                                  const TraceIdentity &identity,
+                                  const nixlTime::us_t start,
+                                  const nixlTime::us_t end,
+                                  const std::span<const Attribute> attrs) {
+    emitSpan(name, kind, identity, start, end, attrs);
+}
+
+void
+NvtxTraceBackend::emitEvent(const Name name,
                             const Kind kind,
-                            const TraceContext &,
-                            const std::uint64_t request_id,
+                            const TraceIdentity &identity,
                             nixlTime::us_t,
                             const std::span<const Attribute> attrs) {
     NvtxEvent ev;
     eventForName(ev, name, kind, domain_, registeredHandles_);
-    setCorrelation(ev.attributes, request_id);
+    setCorrelation(ev.attributes, *identity.requestId);
     NvtxSpan range(domain_, schemaIds_);
     nvtxDomainRangePushEx(domain_, &ev.attributes);
     addAttributes(range, attrs);
 }
 
 void
-NvtxTraceBackend::pushContext(const TraceContext &, const std::uint64_t request_id) {
-    correlationStack().push(request_id);
+NvtxTraceBackend::pushContext(const TraceIdentity &identity) noexcept {
+    correlationStack().push(*identity.requestId);
 }
 
 void
-NvtxTraceBackend::popContext() {
+NvtxTraceBackend::popContext() noexcept {
     correlation_stack_t &stack = correlationStack();
     if (!stack.empty()) {
         stack.pop();
