@@ -26,6 +26,7 @@
 #include "plugin_manager.h"
 #include "transfer_request.h"
 
+#include <absl/cleanup/cleanup.h>
 #include <absl/strings/str_format.h>
 #include <absl/time/clock.h>
 #include <gmock/gmock.h>
@@ -714,11 +715,21 @@ TEST_P(TestTransfer, MooncakeSameBaseReregistrationLengthGuard) {
     constexpr size_t shorter_size = 2048;
     constexpr uint32_t seed = 0x42c9;
 
-    MemBuffer src_buf(full_size, DRAM_SEG);
-    std::vector<MemBuffer> dst_buffers;
-    createRegisteredMem(getAgent(1), reg_size, 1, DRAM_SEG, dst_buffers);
+    nixlXferReqH *req = nullptr;
+    auto src_buf = std::make_unique<MemBuffer>(full_size, DRAM_SEG);
+    auto dst_buffers = std::make_unique<std::vector<MemBuffer>>();
+    dst_buffers->emplace_back(reg_size, DRAM_SEG);
+    absl::Cleanup leak_active_buffers = [&] {
+        if (req != nullptr) {
+            // Keep backing storage alive if the transfer could not be released;
+            // the request cleanup guard has already recorded the failure.
+            (void)dst_buffers.release();
+            (void)src_buf.release();
+        }
+    };
 
-    const uintptr_t base = static_cast<uintptr_t>(src_buf);
+    const uintptr_t base = static_cast<uintptr_t>(*src_buf);
+    const auto dst_reg = makeDescList<nixlBlobDesc>(*dst_buffers, DRAM_SEG);
     nixl_reg_dlist_t reg_4k(DRAM_SEG);
     reg_4k.addDesc(nixlBlobDesc(base, reg_size, DEV_ID, ""));
     nixl_reg_dlist_t reg_2k(DRAM_SEG);
@@ -726,59 +737,153 @@ TEST_P(TestTransfer, MooncakeSameBaseReregistrationLengthGuard) {
     nixl_reg_dlist_t reg_8k(DRAM_SEG);
     reg_8k.addDesc(nixlBlobDesc(base, full_size, DEV_ID, ""));
 
-    ASSERT_EQ(getAgent(0).registerMem(reg_4k), NIXL_SUCCESS);
-    ASSERT_EQ(getAgent(0).registerMem(reg_4k), NIXL_SUCCESS);
-    ASSERT_EQ(getAgent(0).registerMem(reg_2k), NIXL_SUCCESS);
-
     {
-        // nixlMooncakeEngine::registerMem returns NIXL_ERR_INVALID_PARAM, which
-        // nixlAgent::registerMem reports as NIXL_ERR_BACKEND; match the backend
-        // log line to confirm the length guard rejected the call.
-        const LogIgnoreGuard lig_backend("exceeds it");
-        const LogIgnoreGuard lig_agent(
-            "registration failed for the specified or all potential backends");
-        EXPECT_EQ(getAgent(0).registerMem(reg_8k), NIXL_ERR_BACKEND);
-        EXPECT_EQ(lig_backend.getIgnoredCount(), 1u);
+        size_t reg_4k_count = 0;
+        bool reg_2k_registered = false;
+        bool reg_8k_registered = false;
+        bool dst_registered = false;
+        bool md_attempted = false;
+        bool md_exchanged = false;
+        nixl_status_t status = NIXL_SUCCESS;
+
+        // Tear down in reverse dependency order before the final 8 KiB check.
+        // Skip invalidation and deregistration if req could not be released.
+        absl::Cleanup deregister_src = [&] {
+            if (req != nullptr) {
+                return;
+            }
+            if (reg_8k_registered) {
+                EXPECT_EQ(getAgent(0).deregisterMem(reg_8k), NIXL_SUCCESS);
+            }
+            if (reg_2k_registered) {
+                EXPECT_EQ(getAgent(0).deregisterMem(reg_2k), NIXL_SUCCESS);
+            }
+            while (reg_4k_count > 0) {
+                --reg_4k_count;
+                EXPECT_EQ(getAgent(0).deregisterMem(reg_4k), NIXL_SUCCESS);
+            }
+        };
+        absl::Cleanup deregister_dst = [&] {
+            if ((req != nullptr) || !dst_registered) {
+                return;
+            }
+            EXPECT_EQ(getAgent(1).deregisterMem(dst_reg), NIXL_SUCCESS);
+        };
+        absl::Cleanup invalidate_md = [&] {
+            if ((req != nullptr) || !md_attempted) {
+                return;
+            }
+            const auto invalidate_peer = [&](size_t local, size_t remote) {
+                const nixl_status_t inv_status =
+                    getAgent(local).invalidateRemoteMD(getAgentName(remote));
+                if (md_exchanged) {
+                    EXPECT_EQ(inv_status, NIXL_SUCCESS);
+                } else {
+                    EXPECT_TRUE((inv_status == NIXL_SUCCESS) || (inv_status == NIXL_ERR_NOT_FOUND))
+                        << "invalidateRemoteMD returned " << inv_status;
+                }
+            };
+            invalidate_peer(1, 0);
+            invalidate_peer(0, 1);
+        };
+        absl::Cleanup release_req = [&] {
+            if (req == nullptr) {
+                return;
+            }
+            nixl_status_t release_status = getAgent(0).releaseXferReq(req);
+            if (status == NIXL_SUCCESS) {
+                EXPECT_EQ(NIXL_SUCCESS, release_status);
+            }
+            if (release_status == NIXL_ERR_REPOST_ACTIVE) {
+                constexpr int drain_retries = 200;
+                wait_until_true(
+                    [&]() {
+                        if (!isProgressThreadEnabled()) {
+                            nixl_notifs_t notifs;
+                            getAgent(1).getNotifs(notifs);
+                        }
+                        if (status == NIXL_IN_PROG) {
+                            status = getAgent(0).getXferStatus(req);
+                        }
+                        release_status = getAgent(0).releaseXferReq(req);
+                        return release_status != NIXL_ERR_REPOST_ACTIVE;
+                    },
+                    drain_retries);
+            }
+            if (release_status != NIXL_SUCCESS) {
+                EXPECT_EQ(NIXL_SUCCESS, release_status);
+            } else {
+                req = nullptr;
+            }
+        };
+
+        ASSERT_EQ(getAgent(1).registerMem(dst_reg), NIXL_SUCCESS);
+        dst_registered = true;
+        ASSERT_EQ(getAgent(0).registerMem(reg_4k), NIXL_SUCCESS);
+        ++reg_4k_count;
+        ASSERT_EQ(getAgent(0).registerMem(reg_4k), NIXL_SUCCESS);
+        ++reg_4k_count;
+        ASSERT_EQ(getAgent(0).registerMem(reg_2k), NIXL_SUCCESS);
+        reg_2k_registered = true;
+
+        {
+            // nixlMooncakeEngine::registerMem returns NIXL_ERR_INVALID_PARAM, which
+            // nixlAgent::registerMem reports as NIXL_ERR_BACKEND; match the backend
+            // log line to confirm the length guard rejected the call.
+            const LogIgnoreGuard lig_backend("exceeds it");
+            const LogIgnoreGuard lig_agent(
+                "registration failed for the specified or all potential backends");
+            const nixl_status_t oversized_status = getAgent(0).registerMem(reg_8k);
+            reg_8k_registered = (oversized_status == NIXL_SUCCESS);
+            EXPECT_EQ(oversized_status, NIXL_ERR_BACKEND);
+            EXPECT_EQ(lig_backend.getIgnoredCount(), 1u);
+            ASSERT_FALSE(reg_8k_registered);
+        }
+
+        // Remove the overlapping shorter descriptor before exporting metadata.
+        // Both 4 KiB registrations still hold the underlying Mooncake MR.
+        ASSERT_EQ(getAgent(0).deregisterMem(reg_2k), NIXL_SUCCESS);
+        reg_2k_registered = false;
+
+        md_attempted = true;
+        ASSERT_NO_FATAL_FAILURE(exchangeMD(0, 1));
+        md_exchanged = true;
+        fillPayload(reinterpret_cast<void *>(base), reg_size, 0, seed);
+        fillPayloads(*dst_buffers, 0);
+
+        nixl_xfer_dlist_t src_xfer(DRAM_SEG);
+        src_xfer.addDesc(nixlBasicDesc(base, reg_size, DEV_ID));
+        ASSERT_EQ(NIXL_SUCCESS,
+                  getAgent(0).createXferReq(NIXL_WRITE,
+                                            src_xfer,
+                                            makeDescList<nixlBasicDesc>(*dst_buffers, DRAM_SEG),
+                                            getAgentName(1),
+                                            req));
+        status = getAgent(0).postXferReq(req);
+        ASSERT_TRUE((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG));
+        ASSERT_TRUE(wait_until_true([&]() {
+            if (status == NIXL_IN_PROG) {
+                status = getAgent(0).getXferStatus(req);
+                if (!isProgressThreadEnabled()) {
+                    nixl_notifs_t notifs;
+                    getAgent(1).getNotifs(notifs);
+                }
+            }
+            return status != NIXL_IN_PROG;
+        }));
+        ASSERT_EQ(NIXL_SUCCESS, status);
+        checkPayloads(*dst_buffers, seed);
     }
 
-    exchangeMD(0, 1);
-    fillPayload(reinterpret_cast<void *>(base), reg_size, 0, seed);
-    fillPayloads(dst_buffers, 0);
-
-    nixl_xfer_dlist_t src_xfer(DRAM_SEG);
-    src_xfer.addDesc(nixlBasicDesc(base, reg_size, DEV_ID));
-    nixlXferReqH *req = nullptr;
-    ASSERT_EQ(NIXL_SUCCESS,
-              getAgent(0).createXferReq(NIXL_WRITE,
-                                        src_xfer,
-                                        makeDescList<nixlBasicDesc>(dst_buffers, DRAM_SEG),
-                                        getAgentName(1),
-                                        req));
-    nixl_status_t status = getAgent(0).postXferReq(req);
-    ASSERT_TRUE((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG));
-    ASSERT_TRUE(wait_until_true([&]() {
-        if (status == NIXL_IN_PROG) {
-            status = getAgent(0).getXferStatus(req);
-            if (!isProgressThreadEnabled()) {
-                nixl_notifs_t notifs;
-                getAgent(1).getNotifs(notifs);
-            }
-        }
-        return status != NIXL_IN_PROG;
-    }));
-    ASSERT_EQ(NIXL_SUCCESS, status);
-    checkPayloads(dst_buffers, seed);
-    EXPECT_EQ(NIXL_SUCCESS, getAgent(0).releaseXferReq(req));
-
-    invalidateMD(0, 1);
-    deregisterMem(getAgent(1), dst_buffers, DRAM_SEG);
-    EXPECT_EQ(getAgent(0).deregisterMem(reg_2k), NIXL_SUCCESS);
-    EXPECT_EQ(getAgent(0).deregisterMem(reg_4k), NIXL_SUCCESS);
-    EXPECT_EQ(getAgent(0).deregisterMem(reg_4k), NIXL_SUCCESS);
+    if (req != nullptr) {
+        return;
+    }
 
     // After all references are released, registering the full length succeeds.
     ASSERT_EQ(getAgent(0).registerMem(reg_8k), NIXL_SUCCESS);
-    EXPECT_EQ(getAgent(0).deregisterMem(reg_8k), NIXL_SUCCESS);
+    absl::Cleanup deregister_8k = [&] {
+        EXPECT_EQ(getAgent(0).deregisterMem(reg_8k), NIXL_SUCCESS);
+    };
 }
 
 // Checks the bytes of every post of a transfer with more descriptors than a
