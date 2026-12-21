@@ -7,7 +7,16 @@ on:
     - "pull-request/[0-9]+"
 
 jobs:
+  changes:
+    uses: ./.github/workflows/changes.yml
+    permissions:
+      contents: read
+      pull-requests: read
+
   run_aws_tests:
+    needs: changes
+    if: >
+      contains(fromJSON(needs.changes.outputs.components), 'all')
     name: Run AWS Tests
     environment: SWX_AWS
     runs-on: ubuntu-24.04

@@ -3,7 +3,18 @@ name: Clang Format Check
 on: [pull_request]
 
 jobs:
+  changes:
+    uses: ./.github/workflows/changes.yml
+    permissions:
+      contents: read
+      pull-requests: read
+
   clang-format:
+    needs: changes
+    if: >
+      contains(fromJSON(needs.changes.outputs.components), 'all') ||
+      contains(fromJSON(needs.changes.outputs.components), 'ci') ||
+      contains(fromJSON(needs.changes.outputs.components), 'nixl_store')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
