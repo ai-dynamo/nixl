@@ -701,6 +701,86 @@ TEST_P(TestTransfer, ZeroLengthDramSegKeepsNonemptyTransfer) {
     ASSERT_EQ(getAgent(1).deregisterMem(zero_length), NIXL_SUCCESS);
 }
 
+// Mooncake's unregisterLocalMemory() is address-only, so registering a larger
+// length at an already-registered base address must fail while equal/shorter
+// registrations continue to reuse the existing MR.
+TEST_P(TestTransfer, MooncakeSameBaseReregistrationLengthGuard) {
+    if (getBackendName() != "MOONCAKE") {
+        GTEST_SKIP() << "Mooncake-specific registration length guard test";
+    }
+
+    constexpr size_t full_size = 8192;
+    constexpr size_t reg_size = 4096;
+    constexpr size_t shorter_size = 2048;
+    constexpr uint32_t seed = 0x42c9;
+
+    MemBuffer src_buf(full_size, DRAM_SEG);
+    std::vector<MemBuffer> dst_buffers;
+    createRegisteredMem(getAgent(1), reg_size, 1, DRAM_SEG, dst_buffers);
+
+    const uintptr_t base = static_cast<uintptr_t>(src_buf);
+    nixl_reg_dlist_t reg_4k(DRAM_SEG);
+    reg_4k.addDesc(nixlBlobDesc(base, reg_size, DEV_ID, ""));
+    nixl_reg_dlist_t reg_2k(DRAM_SEG);
+    reg_2k.addDesc(nixlBlobDesc(base, shorter_size, DEV_ID, ""));
+    nixl_reg_dlist_t reg_8k(DRAM_SEG);
+    reg_8k.addDesc(nixlBlobDesc(base, full_size, DEV_ID, ""));
+
+    ASSERT_EQ(getAgent(0).registerMem(reg_4k), NIXL_SUCCESS);
+    ASSERT_EQ(getAgent(0).registerMem(reg_4k), NIXL_SUCCESS);
+    ASSERT_EQ(getAgent(0).registerMem(reg_2k), NIXL_SUCCESS);
+
+    {
+        // nixlMooncakeEngine::registerMem returns NIXL_ERR_INVALID_PARAM, which
+        // nixlAgent::registerMem reports as NIXL_ERR_BACKEND; match the backend
+        // log line to confirm the length guard rejected the call.
+        const LogIgnoreGuard lig_backend("exceeds it");
+        const LogIgnoreGuard lig_agent(
+            "registration failed for the specified or all potential backends");
+        EXPECT_EQ(getAgent(0).registerMem(reg_8k), NIXL_ERR_BACKEND);
+        EXPECT_EQ(lig_backend.getIgnoredCount(), 1u);
+    }
+
+    exchangeMD(0, 1);
+    fillPayload(reinterpret_cast<void *>(base), reg_size, 0, seed);
+    fillPayloads(dst_buffers, 0);
+
+    nixl_xfer_dlist_t src_xfer(DRAM_SEG);
+    src_xfer.addDesc(nixlBasicDesc(base, reg_size, DEV_ID));
+    nixlXferReqH *req = nullptr;
+    ASSERT_EQ(NIXL_SUCCESS,
+              getAgent(0).createXferReq(NIXL_WRITE,
+                                        src_xfer,
+                                        makeDescList<nixlBasicDesc>(dst_buffers, DRAM_SEG),
+                                        getAgentName(1),
+                                        req));
+    nixl_status_t status = getAgent(0).postXferReq(req);
+    ASSERT_TRUE((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG));
+    ASSERT_TRUE(wait_until_true([&]() {
+        if (status == NIXL_IN_PROG) {
+            status = getAgent(0).getXferStatus(req);
+            if (!isProgressThreadEnabled()) {
+                nixl_notifs_t notifs;
+                getAgent(1).getNotifs(notifs);
+            }
+        }
+        return status != NIXL_IN_PROG;
+    }));
+    ASSERT_EQ(NIXL_SUCCESS, status);
+    checkPayloads(dst_buffers, seed);
+    EXPECT_EQ(NIXL_SUCCESS, getAgent(0).releaseXferReq(req));
+
+    invalidateMD(0, 1);
+    deregisterMem(getAgent(1), dst_buffers, DRAM_SEG);
+    EXPECT_EQ(getAgent(0).deregisterMem(reg_2k), NIXL_SUCCESS);
+    EXPECT_EQ(getAgent(0).deregisterMem(reg_4k), NIXL_SUCCESS);
+    EXPECT_EQ(getAgent(0).deregisterMem(reg_4k), NIXL_SUCCESS);
+
+    // After all references are released, registering the full length succeeds.
+    ASSERT_EQ(getAgent(0).registerMem(reg_8k), NIXL_SUCCESS);
+    EXPECT_EQ(getAgent(0).deregisterMem(reg_8k), NIXL_SUCCESS);
+}
+
 // Checks the bytes of every post of a transfer with more descriptors than a
 // Mooncake batch used to hold (1024). Reposts the same request, without a
 // notification, with a fresh payload each time.
