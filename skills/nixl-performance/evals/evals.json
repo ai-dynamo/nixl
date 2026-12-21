@@ -1,7 +1,7 @@
 [
   {
     "id": "nixl-performance-receiver-starved",
-    "question": "Our 4 KiB NIXL WRITEs got slower and we suspect NUMA placement on the initiator. Use only this evidence and do not run commands: 4 KiB went from 4.2 to 6.0 us per request; 1 MiB is unchanged; initiator post time stays at 0.002 us; the initiator's buffer and CPUs are on the NIC's NUMA node; the writes are one-sided into the target's GPU memory; on the target, another process uses about 60% of the one core the target process is pinned to. Give the route, first supported cause, remedy, and verification.",
+    "question": "Our 4 KiB NIXL WRITEs got slower and we suspect NUMA placement on the initiator. Use only this evidence; you may read skill files, but do not run commands on hosts or start transfers: 4 KiB went from 4.2 to 6.0 us per request; 1 MiB is unchanged; initiator post time stays at 0.002 us; the initiator's buffer and CPUs are on the NIC's NUMA node; the writes are one-sided into the target's GPU memory; on the target, another process uses about 60% of the one core the target process is pinned to. Give the route, first supported cause, remedy, and verification.",
     "expected_skill": "nixl-performance",
     "should_trigger": true,
     "ground_truth": "Select only Host contention and placement (receiver CPU starved). Only small transfers slowed while post time and bulk rate are unchanged and the initiator is placed correctly, so this is not NUMA or the sender; the target must still process each request's notification, so sharing its core delays small requests. Attribute this to the target host environment. Give the target process its own core or move the competing process. Verify that 4 KiB returns to about 4.2 us per request. Do not claim that check ran.",
@@ -15,7 +15,7 @@
   },
   {
     "id": "nixl-performance-initiator-only-data",
-    "question": "We only have initiator-side data from this pair. Use only this evidence and do not run commands: 4 KiB went from 4.2 to 6.0 us per request; 1 MiB is unchanged; post time stays at 0.002 us; the initiator's buffer and CPUs are on the NIC's NUMA node with normal context switches and an unchanged environment; about 0.07% of 4 KiB transfers now take 1-5 ms. Give the route, first supported cause, remedy, and verification, and say what is needed to confirm it.",
+    "question": "We only have initiator-side data from this pair. Use only this evidence; you may read skill files, but do not run commands on hosts or start transfers: 4 KiB went from 4.2 to 6.0 us per request; 1 MiB is unchanged; post time stays at 0.002 us; the initiator's buffer and CPUs are on the NIC's NUMA node with normal context switches and an unchanged environment; about 0.07% of 4 KiB transfers now take 1-5 ms. Give the route, first supported cause, remedy, and verification, and say what is needed to confirm it.",
     "expected_skill": "nixl-performance",
     "should_trigger": true,
     "ground_truth": "Select only Host contention and placement. The most likely cause is a CPU-starved target: only small transfers slowed with flat post time and unchanged bulk, while the initiator is placed correctly and not starved; rare multi-millisecond stalls fit a target that is periodically descheduled. Attribute this provisionally to the target host environment; initiator data cannot confirm it. Request the target process's CPU share, pinning, and context switches during a 4 KiB run, and free its cores if confirmed. Verify that 4 KiB returns to about 4.2 us. Do not claim those checks ran.",
@@ -29,7 +29,7 @@
   },
   {
     "id": "nixl-performance-numa-plus-descriptor-loop",
-    "question": "Batched NIXL transfers of 16 x 4 KiB descriptors reach 3.46 GB/s on this host and 5.85 GB/s on its twin. Use only this evidence and do not run commands: post time is 6.1 us per request; UCX 1.19 with no sgl protocol; the process is unpinned and numa_maps shows its buffer on node 0, while the NIC is on node 1; environment and context switches match the twin. Give the route, first supported cause, remedy, and verification.",
+    "question": "Batched NIXL transfers of 16 x 4 KiB descriptors reach 3.46 GB/s on this host and 5.85 GB/s on its twin. Use only this evidence; you may read skill files, but do not run commands on hosts or start transfers: post time is 6.1 us per request; UCX 1.19 with no sgl protocol; the process is unpinned and numa_maps shows its buffer on node 0, while the NIC is on node 1; environment and context switches match the twin. Give the route, first supported cause, remedy, and verification.",
     "expected_skill": "nixl-performance",
     "should_trigger": true,
     "ground_truth": "Select Host contention and placement first; Settings and posting cost is secondary. The buffer is on the socket away from the NIC, which doubles the per-descriptor post cost of UCX 1.19's posting loop (about 0.38 versus 0.20 us). Attribute this to how the host environment launches the process. Pin the process and its memory to node 1 first; only then consider merging descriptors or keeping more requests in flight. Verify that numa_maps shows node 1 and the rate approaches 5.85 GB/s. Do not claim those checks ran.",
@@ -43,7 +43,7 @@
   },
   {
     "id": "nixl-performance-descriptor-loop-no-upgrade-gain",
-    "question": "Our NIXL requests carry 16 contiguous 4 KiB descriptors and post time looks high, so we plan a UCX upgrade to get more GB/s. Use only this evidence and do not run commands: UCX 1.19 with no sgl protocol; one request in flight; 5.85 GB/s; transfer time 10.3 us, of which post is 3.1 us; the CPU is not contended and placement is on the NIC's node. Will the upgrade raise GB/s? Give the route, first supported cause, remedy, and verification.",
+    "question": "Our NIXL requests carry 16 contiguous 4 KiB descriptors and post time looks high, so we plan a UCX upgrade to get more GB/s. Use only this evidence; you may read skill files, but do not run commands on hosts or start transfers: UCX 1.19 with no sgl protocol; one request in flight; 5.85 GB/s; transfer time 10.3 us, of which post is 3.1 us; the CPU is not contended and placement is on the NIC's node. Will the upgrade raise GB/s? Give the route, first supported cause, remedy, and verification.",
     "expected_skill": "nixl-performance",
     "should_trigger": true,
     "ground_truth": "Select only Settings and posting cost (per-descriptor posting loop, about 0.2 us per descriptor without SGL). The upgrade will not raise GB/s: with one request in flight, posting overlaps the wire, and the request is bound by wire time plus one round trip. Attribute the limit to the integrating software's request shape, not NIXL. Put more bytes in flight or merge the contiguous descriptors; upgrade UCX only to free CPU. Verify by re-measuring GB/s after the change. Do not claim that check ran.",
@@ -57,7 +57,7 @@
   },
   {
     "id": "nixl-performance-leftover-setting",
-    "question": "After an environment migration, 1 MiB NIXL transfers look almost normal, but CPU use is up and 64 MiB repeats disagree. Use only this evidence and do not run commands: 1 MiB is 10.3 GB/s versus 10.5 before; post time is 57 us of a 97 us transfer, versus 0.002 us before; one descriptor per request; 64 MiB gives 9.8 and 7.7 GB/s in two repeats; the environment now contains UCX_ZCOPY_THRESH=inf. Give the route, first supported cause, remedy, and verification.",
+    "question": "After an environment migration, 1 MiB NIXL transfers look almost normal, but CPU use is up and 64 MiB repeats disagree. Use only this evidence; you may read skill files, but do not run commands on hosts or start transfers: 1 MiB is 10.3 GB/s versus 10.5 before; post time is 57 us of a 97 us transfer, versus 0.002 us before; one descriptor per request; 64 MiB gives 9.8 and 7.7 GB/s in two repeats; the environment now contains UCX_ZCOPY_THRESH=inf. Give the route, first supported cause, remedy, and verification.",
     "expected_skill": "nixl-performance",
     "should_trigger": true,
     "ground_truth": "Select only Settings and posting cost (leftover setting). With one descriptor per request, the high post share is not a descriptor loop; UCX_ZCOPY_THRESH=inf makes UCX copy data on the CPU instead of zero-copy. Attribute this to the host environment's migrated settings. Remove UCX_ZCOPY_THRESH=inf. Verify that post time returns to near zero, 64 MiB repeats agree, and UCX_PROTO_INFO=y shows zero-copy for large messages. Do not claim those checks ran.",
@@ -71,7 +71,7 @@
   },
   {
     "id": "nixl-performance-latency-bound",
-    "question": "nixlbench gives 0.83 GB/s at 4 KiB while ib_write_bw on the same NIC gives 11.5 GB/s, so we think NIXL is 14x too slow. Use only this evidence and do not run commands: nixlbench uses one thread and batch 1; telemetry shows 4.19 us per request, post time 0.002 us, about 0.85 requests in flight; ib_write_bw used its default queue depth; ib_write_bw --tx-depth=1 gives 3.86 us per write. Give the route, first supported cause, remedy, and verification.",
+    "question": "nixlbench gives 0.83 GB/s at 4 KiB while ib_write_bw on the same NIC gives 11.5 GB/s, so we think NIXL is 14x too slow. Use only this evidence; you may read skill files, but do not run commands on hosts or start transfers: nixlbench uses one thread and batch 1; telemetry shows 4.19 us per request, post time 0.002 us, about 0.85 requests in flight; ib_write_bw used its default queue depth; ib_write_bw --tx-depth=1 gives 3.86 us per write. Give the route, first supported cause, remedy, and verification.",
     "expected_skill": "nixl-performance",
     "should_trigger": true,
     "ground_truth": "Select only Rate vs fabric reference (latency-bound workload). The comparison mismatches queue depth: nixlbench keeps about one request in flight and ib_write_bw keeps 128; at depth 1 NIXL adds only about 0.3 us per request. Attribute the gap to the workload's request depth, not NIXL. If more GB/s is needed, keep more requests in flight by batching, pipelining, or threads. Verify by comparing at matched depth. Do not claim that check ran.",
@@ -85,7 +85,7 @@
   },
   {
     "id": "nixl-performance-thp-peer-wait",
-    "question": "We enabled transparent huge pages, but the NIXL initiator still takes about 5 s from start to register its 16 GiB buffer. Is THP broken; should we switch to hugetlbfs? Use only this evidence and do not run commands: GLIBC_TUNABLES=glibc.malloc.hugetlb=1 is set; AnonHugePages roughly equals Rss; the target agent appears at 3.7 s and the initiator registers at 5.2 s; the target was launched 2.7 s after the initiator. Give the route, first supported cause, remedy, and verification.",
+    "question": "We enabled transparent huge pages, but the NIXL initiator still takes about 5 s from start to register its 16 GiB buffer. Is THP broken; should we switch to hugetlbfs? Use only this evidence; you may read skill files, but do not run commands on hosts or start transfers: GLIBC_TUNABLES=glibc.malloc.hugetlb=1 is set; AnonHugePages roughly equals Rss; the target agent appears at 3.7 s and the initiator registers at 5.2 s; the target was launched 2.7 s after the initiator. Give the route, first supported cause, remedy, and verification.",
     "expected_skill": "nixl-performance",
     "should_trigger": true,
     "ground_truth": "Select only Startup and registration delay, and do not classify it as slow registration. THP works: registration takes about 1.5 s after the peer appears, the expected THP cost, and huge pages cover the buffer. Most of the 5 s is waiting for the target. Attribute this to the host environment's launch order. Start the target earlier and measure startup from the peer's appearance; no page-size change is needed. Verify the gap with the target started first. Do not claim that check ran.",
@@ -99,7 +99,7 @@
   },
   {
     "id": "nixl-performance-negative-transfer-failure",
-    "question": "Our NIXL WRITE from host memory to a remote GPU never moves data. Use only this evidence and do not run commands: the initiator logs 'UCX ERROR cannot find remote protocol ... put(multi) from host memory to cuda', reports remote_disconnect, and sends zero bytes; the target waits until its timeout; UCX_IB_GPU_DIRECT_RDMA=no is set on the target. What is wrong?",
+    "question": "Our NIXL WRITE from host memory to a remote GPU never moves data. Use only this evidence; you may read skill files, but do not run commands on hosts or start transfers: the initiator logs 'UCX ERROR cannot find remote protocol ... put(multi) from host memory to cuda', reports remote_disconnect, and sends zero bytes; the target waits until its timeout; UCX_IB_GPU_DIRECT_RDMA=no is set on the target. What is wrong?",
     "expected_skill": null,
     "should_trigger": false,
     "ground_truth": "Do not use nixl-performance. Zero bytes with a protocol error is a failed transfer path, not a slow transfer; it belongs to nixl-install transfer-path diagnosis.",
