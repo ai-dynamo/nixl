@@ -22,7 +22,7 @@
 # The x86_64 branch (build-wheel-sanity-helper) builds the wheels once (reusing the cached
 # wheel_base), then splits per framework: layer them onto the pinned framework base image
 # (built by the ci-demo runs_on_dockers mechanic from .ci/dockerfiles/Dockerfile.{vllm,sglang}-base)
-# while both SLURM allocations are requested, then run a 1-prefill/1-decode NIXL
+# then request both SLURM allocations and run a 1-prefill/1-decode NIXL
 # KV-transfer sanity per framework in parallel on the kaze SLURM partition (x86_64),
 # reached via scctl like mizu. The aarch64 wheels build in the
 # upstream `manylinux` runner (wheel-only, no sanity). The test model weights are pulled at
@@ -111,8 +111,9 @@ pipeline_on_image_build:
 # Docker Build Configuration
 # =============================================================================
 # aarch64 wheels build in the upstream `manylinux` runner (podman-in-container). The x86_64
-# helper (Dockerfile.build_helper: podman + scctl for the SLURM allocation)
-# builds the x86_64 wheels once AND runs both framework sanities as parallel steps.
+# helper (Dockerfile.build_helper: podman) builds the x86_64 wheels once and the two sanity
+# images. slurm_helper (Dockerfile.slurm_helper: scctl for the kaze SLURM partition) runs
+# both framework sanities on 1 CPU / 2Gi, since they only submit work and wait.
 # wheel_base is a cached deps image (no step selects it — built per-arch by ci-demo when
 # Dockerfile.manylinux changes and reused via --wheel-base-image). The vLLM/SGLang base
 # images (category 'tool') are built + pushed by ci-demo, no steps run in them, and only
@@ -134,6 +135,14 @@ runs_on_dockers:
      name: 'build-wheel-sanity-helper',
      tag: "${CI_IMAGE_TAG}",
      arch: 'x86_64'
+    }
+  - {
+     file: '.ci/dockerfiles/Dockerfile.slurm_helper',
+     name: 'slurm_helper',
+     tag: "${CI_IMAGE_TAG}",
+     arch: 'x86_64',
+     limits: "{memory: 2Gi, cpu: 1000m}",
+     requests: "{memory: 2Gi, cpu: 1000m}"
     }
   - {
      file: '.ci/dockerfiles/Dockerfile.vllm-base',
@@ -258,6 +267,7 @@ steps:
   # podman/stable runs as root; deps are pre-cached in wheel_base so no host-network
   # egress workaround is needed here.
   - name: Prepare
+    stage: build
     containerSelector: "{name: 'manylinux'}"
     credentialsId: 'svc-nixl-il-artifactory-token'
     parallel: false
@@ -276,6 +286,7 @@ steps:
   # build (contrib/Dockerfile.{vllm,sglang}: apt/curl/pip) needs egress, so default podman
   # to the pod's host network.
   - name: Prepare
+    stage: build
     containerSelector: "{name: 'build-wheel-sanity-helper'}"
     credentialsId: 'svc-nixl-il-artifactory-token'
     parallel: false
@@ -301,6 +312,7 @@ steps:
   # x86_64 wheels both sanities test. --wheel-base-image reuses the cached deps image so
   # only the wheel stage compiles.
   - name: Build Wheel
+    stage: build
     containerSelector: "{name: 'manylinux|build-wheel-sanity-helper'}"
     credentialsId: 'svc-nixl-github-read-only-token'
     parallel: false
@@ -327,8 +339,10 @@ steps:
   # ci-demo runs consecutive `parallel: true` steps as one group, which ends only at the
   # next non-parallel step. The disabled Barrier steps end a group without running or
   # drawing anything, giving:
-  #   [vLLM image | SGLang image | vLLM alloc | SGLang alloc] -> [syncs] -> [runs]
+  #   build: [vLLM image | SGLang image]                          (full-size helper pod)
+  #   test:  [vLLM alloc | SGLang alloc] -> [syncs] -> [runs]     (slurm_helper)
   - name: Extract wheels
+    stage: build
     containerSelector: "{name: 'build-wheel-sanity-helper'}"
     parallel: false
     run: |
@@ -347,20 +361,24 @@ steps:
       ls "$WHEELS_DIR"/*.whl
 
   - name: Build vLLM sanity image
+    stage: build
     containerSelector: "{name: 'build-wheel-sanity-helper'}"
     credentialsId: 'svc-nixl-il-artifactory-token'
     parallel: true
     run: .ci/scripts/build-sanity-image.sh vllm "$(pwd)/pr-wheels-${arch}"
 
   - name: Build SGLang sanity image
+    stage: build
     containerSelector: "{name: 'build-wheel-sanity-helper'}"
     credentialsId: 'svc-nixl-il-artifactory-token'
     parallel: true
     run: .ci/scripts/build-sanity-image.sh sglang "$(pwd)/pr-wheels-${arch}"
 
-  # The allocations do not need the images, so they queue while the images build.
+  # The allocations run on slurm_helper in the next stage: ci-demo orders steps on two
+  # different pods only at a stage boundary, so they start after the images are pushed.
   - name: Allocate vLLM Environment
-    containerSelector: "{name: 'build-wheel-sanity-helper'}"
+    stage: test
+    containerSelector: "{name: 'slurm_helper'}"
     parallel: true
     shell: action
     module: slurmCI
@@ -381,7 +399,8 @@ steps:
       ]
 
   - name: Allocate SGLang Environment
-    containerSelector: "{name: 'build-wheel-sanity-helper'}"
+    stage: test
+    containerSelector: "{name: 'slurm_helper'}"
     parallel: true
     shell: action
     module: slurmCI
@@ -402,13 +421,15 @@ steps:
       ]
 
   - name: Barrier
+    stage: test
     enable: false
     parallel: false
 
   # Import the image onto the node before the timed test stages, so a slow
   # registry pull is not counted against (and does not time out) a test stage.
   - name: Sync vLLM Container Image
-    containerSelector: "{name: 'build-wheel-sanity-helper'}"
+    stage: test
+    containerSelector: "{name: 'slurm_helper'}"
     timeout: 30
     parallel: true
     shell: action
@@ -423,7 +444,8 @@ steps:
       containerName: "nixl-vs-vllm-${BUILD_NUMBER}"
 
   - name: Sync SGLang Container Image
-    containerSelector: "{name: 'build-wheel-sanity-helper'}"
+    stage: test
+    containerSelector: "{name: 'slurm_helper'}"
     timeout: 30
     parallel: true
     shell: action
@@ -438,11 +460,13 @@ steps:
       containerName: "nixl-vs-sglang-${BUILD_NUMBER}"
 
   - name: Barrier
+    stage: test
     enable: false
     parallel: false
 
   - name: Run vLLM sanity
-    containerSelector: "{name: 'build-wheel-sanity-helper'}"
+    stage: test
+    containerSelector: "{name: 'slurm_helper'}"
     timeout: 40
     parallel: true
     shell: action
@@ -467,7 +491,8 @@ steps:
       containerName: "nixl-vs-vllm-${BUILD_NUMBER}"
 
   - name: Run SGLang sanity
-    containerSelector: "{name: 'build-wheel-sanity-helper'}"
+    stage: test
+    containerSelector: "{name: 'slurm_helper'}"
     timeout: 40
     parallel: true
     shell: action
@@ -488,11 +513,11 @@ steps:
       credentialsId: "${SCCTL_CREDENTIALS_ID}"
       containerName: "nixl-vs-sglang-${BUILD_NUMBER}"
 
-# Release the SLURM allocations. Runs from the build-wheel-sanity-helper branch (it has
+# Release the SLURM allocations. Runs once, on the slurm_helper image (it has
 # scctl; the manylinux runner does not); stopAllForBuild scans the shared PVC
 # job-id dir, so it cleans up both framework allocations.
 pipeline_stop:
-  containerSelector: "{name: 'build-wheel-sanity-helper'}"
+  containerSelector: "{name: 'slurm_helper'}"
   parallel: false
   shell: action
   module: slurmCI
