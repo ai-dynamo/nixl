@@ -206,7 +206,9 @@ capture_gpunetio_hang() {
     # Keep the watcher and its timer/debugger from surviving a completed case.
     trap 'if [[ -n "${child:-}" ]]; then kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi' EXIT
     trap 'exit 0' TERM INT
-    sleep "${2:-30}" & child=$!
+    # gdb stops the workers, etcd keepalive thread included (30 s lease), and a healthy
+    # case can run over 30 s: capture only shortly before the 360 s case timeout.
+    sleep "${2:-300}" & child=$!
     wait "$child" || exit 0
     child=
     echo "GPUNETIO diagnostic: workers still running after the capture delay"
