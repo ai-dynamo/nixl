@@ -35,10 +35,6 @@
 
 class nixlUcxBackendReqH : public nixlBackendReqH {
 public:
-    std::optional<nixl::trace::TraceContext> traceContext;
-    std::uint64_t traceRequestId = 0;
-    std::uint64_t traceExecution = 0;
-
     explicit nixlUcxBackendReqH(nixlUcxWorker *worker) {
         setWorker(worker);
     }
@@ -51,6 +47,12 @@ public:
         if (notif_.empty()) {
             notifStatus_.reset();
         }
+        backendStatus.reset();
+    }
+
+    [[nodiscard]] ucs_status_t
+    failure() const noexcept {
+        return backendStatus ? static_cast<ucs_status_t>(backendStatus->code) : UCS_OK;
     }
 
     [[nodiscard]] const nixlUcxEp &
@@ -60,10 +62,11 @@ public:
     }
 
     [[nodiscard]] nixl_status_t
-    append(nixl_status_t status, nixlUcxReq req) {
+    append(nixl_status_t status, nixlUcxReq req, ucs_status_t failure = UCS_OK) {
         if (status == NIXL_IN_PROG) [[likely]] {
             requests_.push_back(req);
         } else if (status != NIXL_SUCCESS) {
+            noteFailure(failure);
             // Error. Release all previously initiated ops and exit:
             release();
             return status;
@@ -78,15 +81,24 @@ public:
     [[nodiscard]] nixl_status_t
     flush() {
         nixlUcxReq req = nullptr;
+        ucs_status_t failure = UCS_OK;
         const bool has_notif = !notif_.empty();
         NIXL_ASSERT(has_notif == (notifStatus_ != nullptr));
         const bool need_cb = has_notif || (callback_ != nullptr);
-        const nixl_status_t status = ep_->flushEp(req, need_cb ? flushCb : nullptr, this);
+        reportPhase(nixl_trace_phase_t::WIRE_SUBMITTED);
+        const nixl_status_t status = ep_->flushEp(req, need_cb ? flushCb : nullptr, this, &failure);
         if (need_cb && (status == NIXL_SUCCESS)) {
             flushCb(nullptr, UCS_OK, this);
         }
 
-        return append(status, req);
+        return append(status, req, failure);
+    }
+
+    virtual void
+    reportPhase(nixl_trace_phase_t phase, nixl_status_t status = NIXL_SUCCESS) noexcept {
+        if (callback_ != nullptr) {
+            callback_->phaseChanged(phase, status);
+        }
     }
 
     virtual void
@@ -147,6 +159,7 @@ public:
         if (ret == NIXL_IN_PROG) {
             return NIXL_IN_PROG;
         } else if (ret != NIXL_SUCCESS) {
+            noteFailure(ucp_request_check_status(req));
             return checkConnection(ret);
         }
 
@@ -165,6 +178,7 @@ public:
                 requests_[incomplete_reqs++] = req;
             } else {
                 // Any other ret value is ERR and will be returned
+                noteFailure(ucp_request_check_status(req));
                 out_ret = checkConnection(ret);
             }
         }
@@ -195,15 +209,37 @@ protected:
         worker_ = worker;
     }
 
+    [[nodiscard]] ucs_status_t
+    takeFailure() noexcept {
+        const ucs_status_t taken = failure();
+        backendStatus.reset();
+        return taken;
+    }
+
+    void
+    noteFailure(ucs_status_t failure) noexcept {
+        if ((failure != UCS_OK) && !backendStatus) {
+            backendStatus = nixlBackendStatus{failure, ucs_status_string(failure)};
+        }
+    }
+
     nixl_status_t
     sendNotif() {
         NIXL_ASSERT(!notif_.empty());
+        ucs_status_t failure = UCS_OK;
         const nixl_status_t status = getEp().sendAm(nixl::ucx::am_cb_op_t::NOTIF_STR,
                                                     std::exchange(notif_, {}),
                                                     UCP_AM_SEND_FLAG_EAGER,
                                                     notifStatus_,
-                                                    callback_);
+                                                    callback_,
+                                                    &failure);
+        if ((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG)) {
+            reportPhase(nixl_trace_phase_t::NOTIF_SENT);
+        }
         if (status != NIXL_IN_PROG) {
+            if (status != NIXL_SUCCESS) {
+                noteFailure(failure);
+            }
             notifStatus_->store(status);
         }
         return status;
@@ -218,6 +254,7 @@ private:
     flushCb(void *, ucs_status_t status, void *user_data) {
         const auto handle = static_cast<nixlUcxBackendReqH *>(user_data);
         nixl_status_t result = nixl::ucx::ucsToNixlStatus(status);
+        handle->reportPhase(nixl_trace_phase_t::WIRE_COMPLETED, result);
         if ((status == UCS_OK) && !handle->notif_.empty()) {
             result = handle->sendNotif();
             if (result == NIXL_IN_PROG) {

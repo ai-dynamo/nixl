@@ -138,6 +138,9 @@ public:
     [[nodiscard]] nixl_status_t
     status() override;
 
+    void
+    reportPhase(nixl_trace_phase_t phase, nixl_status_t status) noexcept override;
+
 #ifdef HAVE_UCX_SGL_API
     [[nodiscard]] std::optional<nixl::ucx::sglXfer> &
     getSgl() noexcept override;
@@ -162,11 +165,15 @@ private:
  */
 struct nixlUcxBackendSharedState {
     std::atomic<nixl_status_t> status;
+    std::atomic<ucs_status_t> failure;
     std::atomic<size_t> pendingReqs;
+    std::atomic<size_t> unsubmittedChunks;
     std::string notif;
     std::mutex callbackMutex;
     nixlBackendReqCallback *callback = nullptr;
+    std::atomic<bool> hasCallback;
     bool finalized = true;
+    bool wireCompleted = false;
 #ifdef HAVE_UCX_SGL_API
     std::optional<nixl::ucx::sglXfer> sgl;
 #endif
@@ -174,8 +181,31 @@ struct nixlUcxBackendSharedState {
 
     explicit nixlUcxBackendSharedState(size_t num_chunks)
         : status(NIXL_SUCCESS),
+          failure(UCS_OK),
           pendingReqs(0),
+          unsubmittedChunks(0),
+          hasCallback(false),
           chunks(num_chunks) {}
+
+    void
+    reportPhase(nixl_trace_phase_t phase, nixl_status_t phase_status) noexcept {
+        if (!hasCallback.load(std::memory_order_relaxed)) {
+            return;
+        }
+        const std::lock_guard lock(callbackMutex);
+        if (callback != nullptr) {
+            callback->phaseChanged(phase, phase_status);
+        }
+    }
+
+    void
+    reportWireCompletedLocked(nixl_status_t phase_status) noexcept {
+        if ((callback != nullptr) && !wireCompleted &&
+            (unsubmittedChunks.load(std::memory_order_acquire) == 0)) {
+            wireCompleted = true;
+            callback->phaseChanged(nixl_trace_phase_t::WIRE_COMPLETED, phase_status);
+        }
+    }
 
     friend std::ostream &
     operator<<(std::ostream &os, const nixlUcxBackendSharedState &state) {
@@ -195,8 +225,11 @@ void
 nixlUcxChunkBackendReqH::complete(const nixl_status_t status) {
     NIXL_ASSERT(sharedState_.get() != nullptr);
     if (status != NIXL_SUCCESS) {
+        const ucs_status_t failure = takeFailure();
         nixl_status_t expected = NIXL_SUCCESS;
-        sharedState_->status.compare_exchange_strong(expected, status);
+        if (sharedState_->status.compare_exchange_strong(expected, status)) {
+            sharedState_->failure.store(failure, std::memory_order_relaxed);
+        }
         nixlUcxBackendReqH::release();
     }
     NIXL_TRACE << *this << " completed with status: " << status << ", " << *sharedState_;
@@ -205,7 +238,9 @@ nixlUcxChunkBackendReqH::complete(const nixl_status_t status) {
     if (state->pendingReqs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         const std::lock_guard lock(state->callbackMutex);
         if (state->callback != nullptr) {
-            state->callback->completed(state->status.load());
+            const nixl_status_t final_status = state->status.load();
+            state->reportWireCompletedLocked(final_status);
+            state->callback->completed(final_status);
         }
         state->finalized = true;
     }
@@ -228,11 +263,27 @@ nixlUcxChunkBackendReqH::status() {
     }
 
     if (last) {
+        if (sharedState_->hasCallback.load(std::memory_order_relaxed)) {
+            const std::lock_guard lock(sharedState_->callbackMutex);
+            sharedState_->reportWireCompletedLocked(NIXL_SUCCESS);
+        }
         setNotif(std::exchange(sharedState_->notif, {}));
         sendNotif();
     }
 
     return NIXL_IN_PROG;
+}
+
+void
+nixlUcxChunkBackendReqH::reportPhase(nixl_trace_phase_t phase, nixl_status_t status) noexcept {
+    if (!sharedState_->hasCallback.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if ((phase == nixl_trace_phase_t::WIRE_SUBMITTED) &&
+        (sharedState_->unsubmittedChunks.fetch_sub(1, std::memory_order_acq_rel) != 1)) {
+        return;
+    }
+    sharedState_->reportPhase(phase, status);
 }
 
 /*
@@ -258,8 +309,12 @@ public:
         NIXL_ASSERT(sharedState_->pendingReqs.load() == 0);
         NIXL_ASSERT(sharedState_->finalized);
         sharedState_->finalized = false;
+        sharedState_->wireCompleted = false;
         sharedState_->status.store(NIXL_SUCCESS);
+        sharedState_->failure.store(UCS_OK, std::memory_order_relaxed);
+        sharedState_->unsubmittedChunks.store(getNumChunks(), std::memory_order_relaxed);
         sharedState_->pendingReqs.store(getNumChunks());
+        backendStatus.reset();
     }
 
     [[nodiscard]] nixlUcxChunkBackendReqH *
@@ -291,6 +346,12 @@ public:
     setCallback(nixlBackendReqCallback *callback) override {
         const std::lock_guard lock(sharedState_->callbackMutex);
         sharedState_->callback = callback;
+        sharedState_->hasCallback.store(callback != nullptr, std::memory_order_relaxed);
+    }
+
+    void
+    reportPhase(nixl_trace_phase_t phase, nixl_status_t status) noexcept override {
+        sharedState_->reportPhase(phase, status);
     }
 
     void
@@ -316,7 +377,14 @@ public:
         }
 
         const std::lock_guard lock(sharedState_->callbackMutex);
-        return sharedState_->finalized ? sharedState_->status.load() : NIXL_IN_PROG;
+        if (!sharedState_->finalized) {
+            return NIXL_IN_PROG;
+        }
+        const nixl_status_t ret = sharedState_->status.load();
+        if (ret != NIXL_SUCCESS) {
+            noteFailure(sharedState_->failure.load(std::memory_order_relaxed));
+        }
+        return ret;
     }
 
     friend std::ostream &

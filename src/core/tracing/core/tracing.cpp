@@ -285,6 +285,32 @@ Traceable::emitEvent(Record record, std::span<const Attribute> attrs) const {
     tracer_->emitEvent(record, kindOf(record), postIdentity_, event_attrs);
 }
 
+void
+PostPhases::record(const Traceable &traceable,
+                   nixl_xfer_op_t operation,
+                   nixl_trace_phase_t phase,
+                   nixl_status_t status) noexcept {
+    if ((sink_ == nullptr) || !traceable.recording()) {
+        return;
+    }
+    const TraceIdentity &identity = traceable.postIdentity();
+    const nixlTime::us_t at = sink_->needsTimestamps() ? nixlTime::getUs() : nixlTime::us_t{0};
+    if (status == NIXL_SUCCESS) {
+        sink_->recordPhase(phase, at, identity);
+    } else {
+        sink_->recordFailedPhase(phase, at, identity, status);
+    }
+    if (phase == nixl_trace_phase_t::SUBMIT) {
+        inflightSince_.store((at != 0) ? at : nixlTime::getUs(), std::memory_order_release);
+    } else if (phase == nixl_trace_phase_t::WIRE_COMPLETED) {
+        sink_->recordSpan(nixl_trace_span_t::WIRE_INFLIGHT,
+                          operation,
+                          inflightSince_.load(std::memory_order_acquire),
+                          (at != 0) ? at : nixlTime::getUs(),
+                          identity);
+    }
+}
+
 TraceIdentity
 detail::suppliedIdentity(const Tracer *tracer, const nixl_blob_t &parent) {
     const std::optional<TraceContext> supplied = parseParentContext(tracer, parent);

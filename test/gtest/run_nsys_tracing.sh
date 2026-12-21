@@ -115,7 +115,7 @@ placed = [(name, domain, None if payload is None else payload % 2**64)
           for name, payload, domain in rows]
 for name, domain in (("nixl::postXferReq.write", "agent_0"), ("nixl::xfer.complete", "agent_0"),
                      ("nixl::submit", "agent_0"), ("nixl::wire.submitted", "agent_0"),
-                     ("nixl::notif.received", "agent_1")):
+                     ("nixl::notif.sent", "agent_0"), ("nixl::notif.received", "agent_1")):
     if placed.count((name, domain, request_id)) != 2:
         raise SystemExit(f"tracing_nsys: {domain}'s {name} does not carry the sampled request id")
 for name in ("nixl::createXferReq", "nixl::releaseXferReq", "nixl::xferReq"):

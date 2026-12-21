@@ -76,21 +76,6 @@ public:
         return traceable_;
     }
 
-    [[nodiscard]] nixl::trace::TraceContext
-    traceContext() const noexcept {
-        return traceable_.requestIdentity().context;
-    }
-
-    [[nodiscard]] nixl::trace::TraceContext
-    tracePostContext() const noexcept {
-        return traceable_.postIdentity().context;
-    }
-
-    [[nodiscard]] std::uint64_t
-    traceRequestId() const noexcept {
-        return *traceable_.requestIdentity().requestId;
-    }
-
     void
     setMonitor(nixlCompletionMonitor::impl *monitor) {
         if (auto *const prev = monitor_.exchange(monitor)) {
@@ -118,15 +103,22 @@ private:
     }
 
     void
+    phaseChanged(nixl_trace_phase_t phase, nixl_status_t status) noexcept override {
+        phases_.record(traceable_, backendOp, phase, status);
+    }
+
+    void
     setStatus(nixl_status_t new_status) {
         status = new_status;
         if (status == NIXL_SUCCESS) {
             traceable_.trace(nixl::trace::Record::XferComplete);
         } else if (status < 0) {
-            traceable_.trace(nixl::trace::Record::XferError,
-                             nixl::trace::Attribute{nixl::trace::AttributeKey::NixlStatus, status});
+            traceFailure();
         }
     }
+
+    [[gnu::cold, gnu::noinline]] void
+    traceFailure() const;
 
     nixlBackendEngine *engine = nullptr;
     nixlBackendReqH *backendHandle = nullptr;
@@ -137,6 +129,7 @@ private:
     const std::string remoteAgent;
     const std::shared_ptr<nixlRemoteSection> remoteSection;
     nixl::trace::Traceable traceable_;
+    nixl::trace::PostPhases phases_;
     nixl_blob_t notifMsg;
     bool hasNotif = false;
 

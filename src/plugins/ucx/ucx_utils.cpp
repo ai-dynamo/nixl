@@ -197,6 +197,24 @@ err_cb_wrapper(void *arg, ucp_ep_h ucp_ep, ucs_status_t status) {
     ep->err_cb(ucp_ep, status);
 }
 
+namespace {
+[[nodiscard]] nixl_status_t
+failedImmediately(ucs_status_t status, ucs_status_t *failure) noexcept {
+    if (failure != nullptr) {
+        *failure = status;
+    }
+    return nixl::ucx::ucsToNixlStatus(status);
+}
+} // namespace
+
+nixl_status_t
+nixlUcxEp::refused(nixl_status_t status, ucs_status_t *failure) const noexcept {
+    if (failure != nullptr) {
+        *failure = failure_.load(std::memory_order_relaxed);
+    }
+    return status;
+}
+
 void
 nixlUcxEp::err_cb(ucp_ep_h ucp_ep, ucs_status_t status) {
     const auto current_state = state_.load(std::memory_order_relaxed);
@@ -206,6 +224,7 @@ nixlUcxEp::err_cb(ucp_ep_h ucp_ep, ucs_status_t status) {
                << ucs_status_string(status) << ")";
 
     NIXL_ASSERT(eph_ == ucp_ep);
+    failure_.store(status, std::memory_order_relaxed);
     state_ = nixl::ucx::ep_state_t::FAILED;
 }
 
@@ -316,12 +335,13 @@ nixlUcxEp::sendAm(nixl::ucx::am_cb_op_t msg_id,
                   std::string &&payload,
                   uint32_t flags,
                   std::shared_ptr<nixl::ucx::amSendStatus> send_status,
-                  nixlBackendReqCallback *callback) const {
+                  nixlBackendReqCallback *callback,
+                  ucs_status_t *failure) const {
     const nixl_status_t status = checkTxState();
     if (status != NIXL_SUCCESS) {
         // The endpoint is already in a failed state (e.g. the peer disconnected),
         // so no request will be issued.
-        return status;
+        return refused(status, failure);
     }
 
     auto ctx = std::make_unique<amSendCtx>(
@@ -343,7 +363,8 @@ nixlUcxEp::sendAm(nixl::ucx::am_cb_op_t msg_id,
         return NIXL_IN_PROG;
     }
 
-    return nixl::ucx::ucsToNixlStatus(UCS_PTR_STATUS(request));
+    return UCS_PTR_IS_ERR(request) ? failedImmediately(UCS_PTR_STATUS(request), failure) :
+                                     NIXL_SUCCESS;
 }
 
 /* ===========================================
@@ -353,13 +374,16 @@ nixlUcxEp::sendAm(nixl::ucx::am_cb_op_t msg_id,
 namespace {
 
 [[nodiscard]] nixl_status_t
-completeRequest(const ucs_status_ptr_t request, nixlUcxReq &req) noexcept {
+completeRequest(const ucs_status_ptr_t request,
+                nixlUcxReq &req,
+                ucs_status_t *failure = nullptr) noexcept {
     if (UCS_PTR_IS_PTR(request)) {
         req = static_cast<nixlUcxReq>(request);
         return NIXL_IN_PROG;
     }
 
-    return nixl::ucx::ucsToNixlStatus(UCS_PTR_STATUS(request));
+    return UCS_PTR_IS_ERR(request) ? failedImmediately(UCS_PTR_STATUS(request), failure) :
+                                     NIXL_SUCCESS;
 }
 
 [[nodiscard]] ucp_request_param_t
@@ -393,20 +417,23 @@ nixlUcxEp::post(const void *buffer,
                 const uint64_t raddr,
                 const ucp_rkey_h rkey,
                 const ucp_request_param_t &param,
-                nixlUcxReq &req) {
+                nixlUcxReq &req,
+                ucs_status_t *failure) {
     req = nullptr;
 
     const nixl_status_t status = checkTxState();
     if (status != NIXL_SUCCESS) [[unlikely]] {
-        return status;
+        return refused(status, failure);
     }
 
     if constexpr (Op == NIXL_READ) {
         // ucp_get_nbx() takes a non-const buffer pointer, but never modifies an SGL descriptor.
         return completeRequest(
-            ucp_get_nbx(eph_, const_cast<void *>(buffer), count, raddr, rkey, &param), req);
+            ucp_get_nbx(eph_, const_cast<void *>(buffer), count, raddr, rkey, &param),
+            req,
+            failure);
     } else {
-        return completeRequest(ucp_put_nbx(eph_, buffer, count, raddr, rkey, &param), req);
+        return completeRequest(ucp_put_nbx(eph_, buffer, count, raddr, rkey, &param), req, failure);
     }
 }
 
@@ -416,8 +443,9 @@ nixlUcxEp::read(uint64_t raddr,
                 void *laddr,
                 nixlUcxMem &mem,
                 size_t size,
-                nixlUcxReq &req) {
-    return post<NIXL_READ>(laddr, size, raddr, rkey.get(), makeContigParam(mem.memh), req);
+                nixlUcxReq &req,
+                ucs_status_t *failure) {
+    return post<NIXL_READ>(laddr, size, raddr, rkey.get(), makeContigParam(mem.memh), req, failure);
 }
 
 nixl_status_t
@@ -426,8 +454,10 @@ nixlUcxEp::write(void *laddr,
                  uint64_t raddr,
                  const nixl::ucx::rkey &rkey,
                  size_t size,
-                 nixlUcxReq &req) {
-    return post<NIXL_WRITE>(laddr, size, raddr, rkey.get(), makeContigParam(mem.memh), req);
+                 nixlUcxReq &req,
+                 ucs_status_t *failure) {
+    return post<NIXL_WRITE>(
+        laddr, size, raddr, rkey.get(), makeContigParam(mem.memh), req, failure);
 }
 
 nixl_status_t
@@ -478,7 +508,10 @@ nixlUcxEp::estimateCost(size_t size,
 }
 
 nixl_status_t
-nixlUcxEp::flushEp(nixlUcxReq &req, ucp_send_nbx_callback_t cb, void *user_data) const noexcept {
+nixlUcxEp::flushEp(nixlUcxReq &req,
+                   ucp_send_nbx_callback_t cb,
+                   void *user_data,
+                   ucs_status_t *failure) const noexcept {
     ucp_request_param_t param;
 
     param.op_attr_mask = 0;
@@ -488,7 +521,7 @@ nixlUcxEp::flushEp(nixlUcxReq &req, ucp_send_nbx_callback_t cb, void *user_data)
         param.user_data = user_data;
     }
 
-    return completeRequest(ucp_ep_flush_nbx(eph_, &param), req);
+    return completeRequest(ucp_ep_flush_nbx(eph_, &param), req, failure);
 }
 
 #ifdef HAVE_UCX_SGL_API
@@ -496,18 +529,30 @@ nixl_status_t
 nixlUcxEp::readSgl(const ucp_dt_local_sgl_t &local,
                    const ucp_dt_remote_sgl_t &remote,
                    const size_t count,
-                   nixlUcxReq &req) {
-    return post<NIXL_READ>(
-        &local, count, UCP_REMOTE_ADDR_INVALID, UCP_RKEY_INVALID, makeSglParam(remote, count), req);
+                   nixlUcxReq &req,
+                   ucs_status_t *failure) {
+    return post<NIXL_READ>(&local,
+                           count,
+                           UCP_REMOTE_ADDR_INVALID,
+                           UCP_RKEY_INVALID,
+                           makeSglParam(remote, count),
+                           req,
+                           failure);
 }
 
 nixl_status_t
 nixlUcxEp::writeSgl(const ucp_dt_local_sgl_t &local,
                     const ucp_dt_remote_sgl_t &remote,
                     const size_t count,
-                    nixlUcxReq &req) {
-    return post<NIXL_WRITE>(
-        &local, count, UCP_REMOTE_ADDR_INVALID, UCP_RKEY_INVALID, makeSglParam(remote, count), req);
+                    nixlUcxReq &req,
+                    ucs_status_t *failure) {
+    return post<NIXL_WRITE>(&local,
+                            count,
+                            UCP_REMOTE_ADDR_INVALID,
+                            UCP_RKEY_INVALID,
+                            makeSglParam(remote, count),
+                            req,
+                            failure);
 }
 #endif
 

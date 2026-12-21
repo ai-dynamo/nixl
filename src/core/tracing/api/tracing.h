@@ -36,6 +36,7 @@
  * tracing/api/detail/ holds only what the macros and Traceable expand into.
  */
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -58,6 +59,8 @@
 
 class nixlBackendTraceSink;
 class nixlTelemetry;
+
+enum class nixl_trace_phase_t : std::uint8_t;
 
 namespace nixl::trace {
 
@@ -139,6 +142,29 @@ private:
     const nixlTime::us_t createdAt_;
     std::string requestBaggage_;
     std::string postBaggage_;
+};
+
+/**
+ * @brief Records the phases a backend reports for a request's latest post through the
+ *        backend's trace sink, and the post's in-flight span from its `submit` to its
+ *        `wire.completed`.
+ */
+class PostPhases {
+public:
+    void
+    attach(nixlBackendTraceSink *sink) noexcept {
+        sink_ = sink;
+    }
+
+    void
+    record(const Traceable &traceable,
+           nixl_xfer_op_t operation,
+           nixl_trace_phase_t phase,
+           nixl_status_t status) noexcept;
+
+private:
+    nixlBackendTraceSink *sink_ = nullptr;
+    std::atomic<nixlTime::us_t> inflightSince_ = 0;
 };
 
 /**
@@ -248,6 +274,15 @@ public:
 
     void
     trace(Record, std::span<const Attribute>) const noexcept {}
+};
+
+class PostPhases {
+public:
+    void
+    attach(nixlBackendTraceSink *) noexcept {}
+
+    void
+    record(const Traceable &, nixl_xfer_op_t, nixl_trace_phase_t, nixl_status_t) const noexcept {}
 };
 
 class CallScope {

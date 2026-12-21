@@ -228,7 +228,7 @@ backends/PRs):
 | `nixl::postXferReq.write` | `CommSend` | `remote_agent`, `bytes`, `nixl.xfer_request_id`, `nixl.xfer_execution`, `nixl.status` |
 | `nixl::postXferReq.read` | `CommRecv` | `remote_agent`, `bytes`, `nixl.xfer_request_id`, `nixl.xfer_execution`, `nixl.status` |
 | `nixl::xfer.complete` | `Metadata` (event) | `nixl.xfer_request_id`, `nixl.xfer_execution` |
-| `nixl::xfer.error` | `Metadata` (event) | `nixl.xfer_request_id`, `nixl.xfer_execution`, `nixl.status` |
+| `nixl::xfer.error` | `Metadata` (event) | `nixl.xfer_request_id`, `nixl.xfer_execution`, `nixl.status`; `nixl.backend_status_code`, `nixl.backend_status_name` when the backend reports them |
 | `nixl::releaseXferReq` | `Generic` | `nixl.xfer_request_id`, `nixl.xfer_execution`, `nixl.status` |
 | `nixl::cancelXferReq` | `Generic` | `nixl.xfer_request_id`, `nixl.xfer_execution` |
 | `nixl::xferReq` | `Generic` | `nixl.xfer_request_id`, `nixl.xfer_execution` |
@@ -272,7 +272,11 @@ sees the failure: `postXferReq` when the backend fails it at once, and otherwise
 `getXferStatus`, a repost of the same request, or `releaseXferReq`. Once its end is
 seen, each post that took an execution number has exactly one of the two.
 `nixl.status` is the native `nixl_status_t`: on a `postXferReq` span the call's return;
-on `nixl::xfer.error` the failure; on `nixl::releaseXferReq` the call's return. Each
+on `nixl::xfer.error` the failure; on `nixl::releaseXferReq` the call's return. When the
+backend reports its own status for the failure (in its request handle's
+`nixlBackendReqH::backendStatus`; UCX does, with the `ucs_status_t` and its
+`ucs_status_string()`), `nixl::xfer.error` also carries it, as `nixl.backend_status_code` and
+`nixl.backend_status_name`; the agent reads it only for a sampled post. Each
 release attempt is a span of its own, inside the request's
 context and carrying its latest post's execution number, so a release refused with
 `NIXL_ERR_REPOST_ACTIVE` and its retry are two records.
@@ -310,10 +314,10 @@ and carries no context, rather than reuse its parent's span id. Both are
 attributes, which UCX also carries to the receiver (see "Backend phases"), and the
 request id is also the NVTX payload on both sides (see "Correlation").
 
-Backend phases carry the pair too: a plugin receives it with the request's trace
-context and passes it back when it records a phase (see "Backend phases"). UCX's
-sender phases carry it, and so does the receiver's `nixl::notif.received`, which
-reads it from the notification, so the records of both sides join on the pair.
+Backend phases carry the pair too: the agent records the phases a backend reports for a
+post under that post's identity (see "Backend phases"). UCX's sender phases carry it,
+and so does the receiver's `nixl::notif.received`, which reads it from the notification,
+so the records of both sides join on the pair.
 
 An application reads a request's identity with `nixlAgent::getXferTraceInfo()` from
 creation until `releaseXferReq`, for a request from `createXferReq` or `makeXferReq`,
@@ -400,22 +404,28 @@ identity current on that thread, and a backend reads it from its sink:
 
 ### Backend phases
 
-A backend plugin can record a phase of its own work through its
+A backend reports the phases of a post through the post's request callback: the agent
+passes it as `nixl_opt_b_args_t::callback` for every sampled post, as it does for a post
+given a completion monitor, and the backend calls
+`nixlBackendReqCallback::phaseChanged(phase, status)` as the post reaches each phase,
+from any thread, before the post's `completed()`. The agent records each reported phase
+under the post's identity through the backend's trace sink, so the backend keeps no trace
+state for the post; a phase reported with a status other than `NIXL_SUCCESS` also carries
+it as `nixl.status`. A backend can also record a phase of its own work through its
 `nixlBackendTraceSink`, which it takes from `nixlBackendInitParams::traceSink` when
-`createBackend` constructs it. Core records
-each phase as a point event through `emitEvent()`, at the plugin's timestamp and
-under the context the plugin passed, so the event keeps its time whichever thread
-reports it. The event carries `nixl.backend` (the recording backend's type),
-`nixl.phase.timestamp_us` (the plugin's `nixlTime` reading),
+`createBackend` constructs it, as UCX does for `nixl::notif.received`. Core records
+each phase as a point event through `emitEvent()`, at the time it is reported or the
+plugin's timestamp, under the post's context or the one the plugin passed, so the event
+keeps its time whichever thread reports it. The event carries `nixl.backend` (the
+recording backend's type), `nixl.phase.timestamp_us` (the `nixlTime` reading),
 `nixl.phase.label` when the plugin supplied one, and any plugin-supplied
 attributes. A phase recorded for a request also carries the request's
 `nixl.xfer_request_id`, which correlates it like the agent's own spans, and, when
 it belongs to a post, that post's `nixl.xfer_execution`; either is left out when
 the plugin passes 0. When every active tracing backend times its records itself,
-as NVTX does, no clock is read for an agent event or for a phase a plugin records
-through `nixlBackendPostTrace::record()`: its timestamp is 0 and the event carries no
-`nixl.phase.timestamp_us`. UCX still passes its own `nixlTime::getUs()` reading for its
-sender phases, so they carry one. Spans keep the times the plugin passes. The phase
+as NVTX does, no clock is read for an agent event, a reported phase or a phase a plugin
+records through `nixlBackendPostTrace::record()`: its timestamp is 0 and the event
+carries no `nixl.phase.timestamp_us`. Spans keep their times. The phase
 vocabulary is closed so that timelines stay comparable across backends,
 and each phase has a fixed kind. A notification's two ends are `CommSend` and
 `CommRecv`, so a backend that builds a graph can pair them; the other phases are
@@ -426,7 +436,7 @@ operation:
 | ---- | ---------------- | ---- | ------- |
 | `nixl::submit` | `SUBMIT` | `Metadata` | the backend accepted the operation |
 | `nixl::wire.submitted` | `WIRE_SUBMITTED` | `Metadata` | handed to the transport |
-| `nixl::wire.completed` | `WIRE_COMPLETED` | `Metadata` | transport signalled completion |
+| `nixl::wire.completed` | `WIRE_COMPLETED` | `Metadata` | transport signalled completion, or a failure with its `nixl.status` |
 | `nixl::notif.sent` | `NOTIF_SENT` | `CommSend` | notification posted to the wire |
 | `nixl::notif.received` | `NOTIF_RECEIVED` | `CommRecv` | notification observed locally |
 | `nixl::remote.observed` | `REMOTE_OBSERVED` | `Metadata` | the peer's side was observed |
@@ -452,9 +462,11 @@ become the span's start and end times (in NVTX, `nixl.start_us` and
 | `nixl::span` | `OTHER` | escape hatch; the plugin's label becomes the span name |
 
 The sink interface is internal (`src/core/tracing/api/phase_sink.h`, not an
-installed header), so only in-tree plugins can emit phases. UCX emits
-`nixl::submit`, `nixl::wire.submitted`, `nixl::notif.sent` and
-`nixl::notif.received`, described below; libfabric's phases come in later PRs.
+installed header), and so is the phase vocabulary: the installed `backend_aux.h` only
+declares `nixl_trace_phase_t` for `phaseChanged()`, so only in-tree plugins can report or
+record phases. UCX reports `nixl::submit`, `nixl::wire.submitted`, `nixl::wire.completed`
+and `nixl::notif.sent` and records `nixl::notif.received`, described below; libfabric's
+phases come in later PRs.
 
 Recording a phase never fails the transfer: if the trace backend throws, the
 phase is dropped and the first drop per backend is logged. With telemetry
@@ -489,13 +501,6 @@ sink and a sampled post, `record(phase)` stamps the phase with `nixlTime::getUs(
 itself when a backend needs the time, `recordAt(phase, timestamp)` records a time the
 plugin took earlier, and `now()` reads the clock under the same condition.
 
-UCX still reads the identity for its sender phases from its call arguments instead:
-`traceContext`, `traceRequestId` and `traceExecution` in the `nixl_opt_b_args_t` that
-`prepXfer` and `postXfer` receive, which the agent sets from the request's or the post's
-identity when it is sampled, and leaves null and 0 otherwise. A plugin that reads them
-copies them onto its own request handle at each post and passes all three back to the
-sink's `recordPhase` overload that takes them.
-
 UCX is the first such carrier. For a sampled request `addTraceTags()` appends the
 26-byte record as a `tctx` tag after the notification's `name` and `msg`, then, when the
 request has an id, a 16-byte `treq` tag: the request id and the post's execution
@@ -520,20 +525,34 @@ has no request id.
 Writes and reads without a notification give the receiver nothing to observe, so
 they are traced on the sender only.
 
-On the sender, UCX records up to three phases for every post of a sampled request,
-each under that post's context: `nixl::submit` when `postXfer` accepts the
-post, `nixl::wire.submitted` once all of its puts or gets and the flushes behind
-them are posted to UCX, and `nixl::notif.sent` when the notification is posted.
-If handing a validated post to UCX fails, at a put, a get or the flush, for
-example because the peer disconnected, only `nixl::submit` is recorded.
-The notification goes out from `postXfer` if the transfer has already completed,
-and otherwise from the first status check that finds it complete, so
-`notif.sent` appears once per notifying post, from either call, with that post's
-execution number. UCX records no
-`nixl::wire.completed`: a transfer as a whole is seen to complete only when the
-application checks its status, even on the thread-pool engine, whose dedicated
-threads see each chunk finish, so the stamp would time the poll rather than the
-transport.
+On the sender, UCX reports up to four phases for every post through its callback, and
+the agent records them under that post's context when it is sampled: `nixl::submit` when
+`postXfer` accepts the post, `nixl::wire.submitted` once its puts or gets are posted to
+UCX, before the flush behind them, `nixl::wire.completed` when that flush completes, and
+`nixl::notif.sent` when the notification is posted. If handing a validated post to UCX
+fails at a put or a get, for example because the peer disconnected, only
+`nixl::submit` is recorded. UCX reports `nixl::wire.completed` from the flush's
+completion callback, on the thread that sees the flush complete: in `postXfer` if it
+completes at once, on the progress thread while it runs (`useProgThread`), and otherwise
+in the first call that progresses UCX after it completes, usually the application's
+status check, so without the progress thread its stamp includes that call's delay.
+A post split across the thread-pool engine's dedicated workers (at least
+`split_batch_size` descriptors, and at least `num_threads`) reports each phase once:
+`nixl::wire.submitted` once every part is posted, and `nixl::wire.completed` once every
+part's data has completed, from the dedicated thread that sees the last of them. A
+transfer that fails reports `nixl::wire.completed` with the failure as `nixl.status`,
+unless handing it to UCX failed. The notification goes out once the transfer completes:
+from the flush's completion callback, and for a split post from its first part's
+dedicated thread once the other parts are done; its `notif.sent` is recorded when the
+notification is posted, once per notifying post, with that post's execution number.
+A post's phases are reported in this order, before the post can be seen to complete,
+so they precede its `nixl::xfer.complete`; `nixl::wire.completed` marks the data's
+completion only, so a post whose notification fails afterwards keeps it. With each
+`nixl::wire.completed`, the agent records the span `nixl::wire.inflight.write` or
+`.read`, by the post's direction, from that post's `nixl::submit` to its
+`nixl::wire.completed`, at their times. A span's times are its payload, so when every
+backend times its own records, as NVTX does, the agent still reads the clock at submit
+and at completion for a post that records the span.
 
 A backend that carries the context to its peer says so by passing the
 `TRACE_CONTEXT` capability to the `nixlBackendEngine` constructor; it is not
@@ -613,13 +632,24 @@ ninja -C build test/gtest/unit/unit test/gtest/gtest test/gtest/ucx_trace_receiv
 
 The two-process test starts its receiver agent as a separate executable,
 `ucx_trace_receiver`, which is built and installed next to `gtest`, and checks the
-spans both agents record against the sender's request. Six single-process tests in the
-same suite check the phases. Transfers to the agent itself, on the default and the
-thread-pool engine, record `nixl::submit` and `nixl::wire.submitted` once per post
-and `nixl::notif.sent` once per notifying post. A transfer to a second agent that
-nothing progresses cannot finish inside `postXfer`, so its `notif.sent` must come
-from the status check. An unsampled request, or an agent with tracing off, records
-none of them. An agent that sends itself two notifications records
+spans both agents record against the sender's request. Seventeen single-process tests
+in the same suite check the phases. Transfers to the agent itself, on the default and the
+thread-pool engine, record `nixl::submit` and `nixl::wire.submitted` once per post and
+`nixl::notif.sent` once per notifying post. A transfer split across the thread-pool
+engine's dedicated workers also records one `nixl::wire.completed` and one
+`nixl::wire.inflight.write` per post, before a late status check, and also when a release
+is refused while the post is in flight; both its `nixl::wire.completed` and its
+`nixl::notif.sent` precede the post's `nixl::xfer.complete`. Without the progress thread,
+an unsplit one and one on the default engine record one of each per post, before the post's
+`nixl::xfer.complete`; while it runs, both do too, the default engine's before a late
+status check and also when a release is refused while the post is in flight. A transfer
+to a second agent that only the test progresses cannot finish inside `postXfer`; the
+sender's progress thread then sends its notification and records `notif.sent` without a
+status check. A post that fails after it was handed to UCX, on the default and the
+thread-pool engine, records `nixl::wire.completed` with its `nixl.status` and
+`nixl::xfer.error` with UCX's native status, and a post refused because its peer
+disconnected records only the latter. An unsampled request, or an agent with tracing off,
+records none of them. An agent that sends itself two notifications records
 `nixl::notif.received` for each, with that post's execution number, and a post with
 baggage, on the default and the thread-pool engine, records it on both sides. The agents
 trace through `recorder`, a test-only backend (`libtrace_backend_recorder.so` in
@@ -676,8 +706,7 @@ In NIXL tracing, "correlation" can mean two different things:
   separate NIXL-architecture effort). UCX carries it in notifications (see "Backend
   phases"); the libfabric, gpunetio, mooncake and uccl carriers come next.
 
-- **Backend phase emission** — UCX records `nixl::submit`, `nixl::wire.submitted`,
-  `nixl::notif.sent` and `nixl::notif.received` through the sink described under
-  "Backend phases". Not recorded yet: an accurate `nixl::wire.completed`,
-  which needs a completion point that does not depend on how often the
-  application polls, and the other backends' phases.
+- **Backend phase emission** — UCX reports `nixl::submit`, `nixl::wire.submitted`,
+  `nixl::wire.completed` and `nixl::notif.sent` through its request callback and records
+  `nixl::notif.received` through its sink, as described under "Backend phases"; the
+  other backends report no phases yet.
