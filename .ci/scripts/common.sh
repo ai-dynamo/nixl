@@ -26,13 +26,6 @@ tcp_port_range=300
 min_port_number=10500
 max_port_number=32500
 
-# Stay below the ephemeral ports, which any process can get
-read -r ephemeral_port_min _ < /proc/sys/net/ipv4/ip_local_port_range
-if [ "$ephemeral_port_min" -lt "$max_port_number" ] &&
-   [ "$ephemeral_port_min" -ge $((min_port_number + tcp_port_range)) ]; then
-    max_port_number=$ephemeral_port_min
-fi
-
 tcp_port_slots=$(((max_port_number - min_port_number) / tcp_port_range))
 nixl_concurrent_id=$(( ${CI_CONCURRENT_ID:-${EXECUTOR_NUMBER:-$RANDOM}} % tcp_port_slots ))
 
