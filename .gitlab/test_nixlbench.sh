@@ -50,8 +50,8 @@ echo "==== Running Nixlbench tests ===="
 cd ${INSTALL_DIR}
 
 DEFAULT_NB_PARAMS="--filepath /tmp --total_buffer_size 80000000 --start_block_size 16384 --max_block_size 16384 --start_batch_size 4 --max_batch_size 4"
-# Two ranks put no real load on etcd, so poll barriers often instead of every 3 s
-ETCD_NB_PARAMS="--etcd_barrier_poll_ms 100"
+# Two ranks put no real load on etcd, so poll barriers and messages often instead of every 3 s
+ETCD_NB_PARAMS="--etcd_barrier_poll_ms 100 --etcd_msg_poll_ms 100"
 
 run_nixlbench_one_worker() {
     ./bin/nixlbench $DEFAULT_NB_PARAMS "$@"
