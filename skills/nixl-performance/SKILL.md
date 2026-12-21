@@ -1,11 +1,9 @@
 ---
 name: nixl-performance
 description: >-
-  Use when running NIXL transfers are slow, or to health-check a running job.
-  Scripts capture NIXL Prometheus telemetry from exporters you name and
-  summarize it; the guides then attribute the cause (fabric, CPU/NUMA, UCX
-  settings, posting, startup), with ib_write_bw and nixlbench as baselines.
-  Not for install or hang/fail (nixl-install).
+  Use when NIXL is slow or for periodic health checks. Inspect telemetry first;
+  classify fabric, CPU/NUMA, UCX knobs, posting, or startup. Do not use for
+  install or path hang/fail (nixl-install).
 license: Apache-2.0
 metadata:
   author: NVIDIA NIXL Team <aglick@nvidia.com>
@@ -15,7 +13,7 @@ metadata:
     - performance
     - telemetry
     - troubleshooting
-  license_source: https://github.com/ai-dynamo/nixl/blob/main/LICENSE
+  license-source: https://github.com/ai-dynamo/nixl/blob/main/LICENSE
 ---
 
 # NIXL Performance
@@ -131,7 +129,8 @@ More than one is fine; order by strongest signal.
 1. Re-check medians against [measured-evidence](references/shared/measured-evidence.md)
    (or the user's matched-depth perftest).
 2. Confirm the pattern with one targeted host/env fact if telemetry is ambiguous.
-3. Apply the smallest change (or record "healthy" on a maintenance pass).
+3. Propose the smallest change for user approval (or record "healthy" on a
+   maintenance pass). Do not change host/config without confirmation.
 4. Re-measure the same size/batch when a fix was applied.
 
 ### 5. Report

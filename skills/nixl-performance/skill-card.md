@@ -1,5 +1,5 @@
 ## Description: <br>
-Diagnose slow running NIXL transfers, or health-check a running job. Bundled scripts capture NIXL Prometheus telemetry from exporters the user names (`scrape.sh`) and summarize a capture (`nixl_telemetry.py`); the agent then attributes the cause (fabric, CPU/NUMA, leftover UCX settings, posting cost, slow registration) from the reference guides, using `ib_write_bw` and nixlbench as baselines. Not for install or transfer-path hang/fail. <br>
+Diagnose slow running NIXL transfers, or health-check a running job. Inspect telemetry and host facts first, then follow the solution guides (fabric, CPU/NUMA, leftover UCX settings, posting cost, slow registration). Not for install or transfer-path hang/fail. <br>
 
 This skill is ready for commercial/non-commercial use. <br>
 
@@ -9,7 +9,7 @@ NVIDIA <br>
 ### License/Terms of Use: <br>
 Apache 2.0 <br>
 ## Use Case: <br>
-Developers and engineers running software that uses NIXL use this skill to have an AI agent inspect telemetry first, collect missing evidence, classify performance bottlenecks on an executing transfer path, apply a minimal fix, and verify. <br>
+Developers and engineers running software that uses NIXL use this skill to have an AI agent inspect telemetry first, collect missing evidence, and classify performance bottlenecks on an executing transfer path. Default to read-only diagnostics; propose host/config changes for user approval before running them, then re-measure. <br>
 
 ### Deployment Geography for Use: <br>
 Global <br>
@@ -22,7 +22,7 @@ Do not include secrets in prompts/logs/output; use least-privilege credentials; 
 
 ## Known Risks and Mitigations: <br>
 Risk: Mis-routing a hang/fail or wrong-path transfer into performance analysis, or applying UCX/host changes from incomplete telemetry. <br>
-Mitigation: Require minimum telemetry evidence before routing; hand zero-byte / run-ending errors to nixl-install transfer-path; prefer smallest reversible change and re-measure. <br>
+Mitigation: Require minimum telemetry evidence before routing; hand zero-byte / run-ending errors to nixl-install transfer-path; require user confirmation before shell commands that change host/config (UCX env, sysctl, pinning); prefer smallest reversible change and re-measure. <br>
 
 ## Reference(s): <br>
 - [Rate vs fabric (solution)](references/solutions/rate-vs-fabric.md) <br>

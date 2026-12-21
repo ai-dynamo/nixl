@@ -7,6 +7,10 @@ build a baseline. Collect on both initiator and target. Steady runs of about
 ending the run, or hang before first TX, stop and use nixl-install transfer-path
 instead of these performance routes.
 
+Privacy: scrapes, `env` dumps, and stderr can include hostnames, IPs, and
+workload identifiers — keep captures off shared logs unless the user agrees,
+and redact before pasting into tickets.
+
 ## 1. NIXL telemetry (both processes)
 
 ```bash
@@ -20,8 +24,9 @@ Scrape both exporters every 0.5-1 s from one host, and keep scraping until both 
 
 ```bash
 scripts/scrape.sh capture.prom 0.5 init=127.0.0.1:19090 tgt=<target-ip>:19091 &
+SCRAPE_PID=$!
 # ... run the workload ...
-kill %1
+kill "$SCRAPE_PID"   # stops only this scrape loop, not the NIXL processes
 python3 scripts/nixl_telemetry.py capture.prom --block <descriptor bytes>
 ```
 
