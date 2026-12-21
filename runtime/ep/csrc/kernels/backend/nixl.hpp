@@ -61,7 +61,6 @@ public:
     int num_world_ranks;
     int max_num_scaleup_ranks;          // Stride of the internal domain/position slots, independent of world-rank numbering
     int device_id;
-    int max_notif_per_channel = 0;  // Half the rounded receive queue depth per peer and channel.
 
     // The region: `[workspace][buffer]`, `num_region_bytes` long (the allocation may be a little larger)
     void* region_base() const { return reinterpret_cast<void*>(static_cast<uintptr_t>(region.ptr)); }

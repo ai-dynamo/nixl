@@ -132,15 +132,6 @@ static int64_t required_notif_per_channel(int64_t max_tokens_per_rank, int64_t n
     return 2 * (full_groups * math::ceil_div(num_launch_sms, data_qps) + math::ceil_div(tail, data_qps));
 }
 
-static void check_hybrid_queue_capacity(int max_tokens_per_rank, int num_launch_sms,
-                                        int num_nixl_channels, int max_notif_per_channel) {
-    const auto required = required_notif_per_channel(max_tokens_per_rank, num_launch_sms, num_nixl_channels);
-    if (required > max_notif_per_channel)
-        EP_HOST_UNREACHABLE(absl::StrFormat(
-            "Hybrid token capacity %d requires up to %d notifications per channel, but the receive queue allows %d",
-            max_tokens_per_rank, required, max_notif_per_channel));
-}
-
 static void launch_dispatch(void* x, void* sf,
                             topk_idx_t* topk_idx, float* topk_weights,
                             topk_idx_t* copied_topk_idx,

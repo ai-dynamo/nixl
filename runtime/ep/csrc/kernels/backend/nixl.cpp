@@ -177,8 +177,7 @@ NIXLEPContext::NIXLEPContext(const std::string& agent_name, int world_rank, int 
     known_agent_names(num_world_ranks), p2p_ptrs_host(num_world_ranks, nullptr) {
     world_to_slot[world_rank] = 0;
     const bool direct_only = num_world_ranks == max_num_scaleup_ranks;
-    if (not direct_only)
-        max_notif_per_channel = hybrid_queue_capacity(required_notifs);
+    const int max_notif_per_channel = direct_only ? 0 : hybrid_queue_capacity(required_notifs);
     const int min_channels = direct_only ? 1 : 2;  // Hybrid reserves channel zero for metadata.
     if (num_channels < min_channels or num_channels > kNumMaxUCXDeviceChannels)
         throw EPException("NIXL", __FILE__, __LINE__, "num_channels must be between " + std::to_string(min_channels) +

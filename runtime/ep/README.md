@@ -285,9 +285,9 @@ notifications per channel, so EP rounds 1,264 entries up to 2,048.
 `NIXL_UCX_RC_GDA_RX_QUEUE_LEN` overrides the calculated depth before rounding
 (4 to 32,768 entries). Hybrid EP always applies the resulting depth, overriding
 the global `UCX_RC_GDA_RX_QUEUE_LEN` setting.
-Construction rejects an insufficient queue. Hybrid dispatch and graph capture on
-hybrid-capable buffers check that the per-call token capacity fits half the rounded
-queue, even when the caller overrides `num_max_tokens_per_rank`.
+Construction rejects an insufficient queue. In both direct and hybrid modes,
+`dispatch` can lower `num_max_tokens_per_rank` for a call but cannot exceed
+the constructor value.
 
 ## Tests
 

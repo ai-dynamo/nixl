@@ -39,7 +39,7 @@ buffer::buffer(bool allow_multiple_reduction,
                int num_experts_per_rank, int num_launch_sms,
                int num_max_tokens_per_rank, int hidden, int num_topk,
                int num_zero_copy_slots):
-    zero_copy_num_max_tokens(num_max_tokens_per_rank),
+    token_capacity_per_rank(num_max_tokens_per_rank),
     explicitly_destroy(explicitly_destroy),
     comm_stream(get_global_comm_stream()),
     allow_multiple_reduction(allow_multiple_reduction),
@@ -613,6 +613,8 @@ buffer::dispatch(const torch::Tensor& x,
                    "An FP8-capacity buffer requires one-byte dispatch activations; construct with use_fp8_dispatch=False for BF16");
     EP_HOST_ASSERT((x.size(1) * x.element_size()) % sizeof(int4) == 0);
     EP_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
+    EP_HOST_ASSERT(num_max_tokens_per_rank <= token_capacity_per_rank and
+                   "Dispatch `num_max_tokens_per_rank` exceeds the constructor limit");
 
     // Check SF stuffs
     int num_sf_packs = 0;
@@ -681,8 +683,7 @@ buffer::dispatch(const torch::Tensor& x,
         zero_copy_rows, num_hidden_bytes, num_sf_packs, num_topk,
         zero_copy_base + zero_copy_slot * buffer_sizes.zero_copy_slot_bytes);
     const bool use_zero_copy_slot = allow_zero_copy and buffer_sizes.num_zero_copy_slots > 0 and
-        num_tokens > kNumZeroCopyThreshold and num_max_tokens_per_rank <= zero_copy_num_max_tokens and
-        not do_expand and expert_alignment == 1 and not use_tma_aligned_col_major_sf and
+        num_tokens > kNumZeroCopyThreshold and not do_expand and expert_alignment == 1 and not use_tma_aligned_col_major_sf and
         zero_copy_layout.get_num_bytes() <= buffer_sizes.zero_copy_slot_bytes;
     auto zero_copy_enabled = std::optional<torch::Tensor>();
     layout::ZeroCopyDispatch zero_copy;
@@ -713,9 +714,6 @@ buffer::dispatch(const torch::Tensor& x,
     const int num_channels_per_sm = get_num_channels_per_sm(
         hidden, num_hidden_bytes, num_sf_packs, num_topk, max_num_ranks * num_experts_per_rank,
         max_num_ranks, num_smem_bytes, prefer_overlap_with_compute, max_num_scaleout_ranks, num_launch_sms);
-    if (completion_usage_tensor.defined() and (is_capturing or topo.mode == topology::kModeHybrid))
-        check_hybrid_queue_capacity(num_max_tokens_per_rank, num_launch_sms,
-                                    completion_usage_tensor.size(1), nixl_context->max_notif_per_channel);
     NIXL_DEBUG << "NIXL runtime ep buffer uses " << num_channels_per_sm << " channels per SM";
     const int num_channels = num_launch_sms * num_channels_per_sm;
 

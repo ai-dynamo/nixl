@@ -202,7 +202,7 @@ private:
     BufferSizes buffer_sizes{};
     void* buffer_ptr;
     uint8_t* zero_copy_base = nullptr;
-    const int zero_copy_num_max_tokens;
+    const int token_capacity_per_rank;
 
     // Destructor settings
     bool explicitly_destroy;

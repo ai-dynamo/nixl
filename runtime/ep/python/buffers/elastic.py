@@ -247,7 +247,7 @@ class ElasticBuffer:
         prefer_overlap_with_compute: whether to prefer overlapping communication with compute.
             Selects the kernel configuration for overlap without changing the launch grid.
         num_bytes: the allocated communication buffer size in bytes, excluding workspace.
-        num_max_tokens_per_rank: the default maximum tokens per rank.
+        num_max_tokens_per_rank: the maximum tokens per rank for any dispatch.
         max_num_scaleout_ranks: the declared maximum number of scaleout ranks (NVLink domains) the buffer is sized for.
         max_num_scaleup_ranks: the declared maximum number of scaleup ranks (positions per domain).
         world_rank: this rank's caller-assigned ID within the maximum world's capacity; independent of physical topology.
@@ -729,8 +729,8 @@ class ElasticBuffer:
                 receive counts. The local slot count and required allocation stay fixed across topology changes,
                 including graph replay; unused slots receive no tokens.
             num_max_tokens_per_rank: common per-rank capacity for this dispatch (defaults to the constructor value).
-                Overrides must fit the allocated buffer and, for hybrid dispatch or graph capture on a hybrid-capable
-                buffer, the receive queues. Actual input lengths may differ across ranks.
+                This may be smaller than the constructor value but cannot exceed it.
+                Actual input lengths may differ across ranks.
             expert_alignment: align the number of tokens received by each local expert to this variable.
             previous_event: the event to wait before actually executing the kernel.
                 If set, `allocate_on_comm_stream` must also be `True`.
