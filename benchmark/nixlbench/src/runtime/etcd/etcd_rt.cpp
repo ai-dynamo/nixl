@@ -48,19 +48,15 @@ xferBenchEtcdRT::xferBenchEtcdRT(const std::string &benchmark_group,
                                  const int size,
                                  std::atomic<int> *terminate_input,
                                  std::chrono::milliseconds barrier_poll_input,
-                                 std::chrono::milliseconds msg_poll_input) {
-    // Store parameters for later use in setup
-    stored_etcd_endpoints = etcd_endpoints.empty() ? ETCD_EP_DEFAULT : etcd_endpoints;
-    global_size = size;
-    terminate = terminate_input;
-    barrier_poll = barrier_poll_input;
-    msg_poll = msg_poll_input;
-
-    // Initialize other members
-    namespace_prefix = "xferbench/" + benchmark_group + "/"; // Namespace for XFER benchmark
-    barrier_gen = 0;
-    my_rank = -1; // Will be set in setup()
-
+                                 std::chrono::milliseconds msg_poll_input)
+    : stored_etcd_endpoints(etcd_endpoints.empty() ? ETCD_EP_DEFAULT : etcd_endpoints),
+      namespace_prefix("xferbench/" + benchmark_group + "/"), // Namespace for XFER benchmark
+      my_rank(-1), // Will be set in setup()
+      global_size(size),
+      barrier_gen(0),
+      barrier_poll(barrier_poll_input),
+      msg_poll(msg_poll_input),
+      terminate(terminate_input) {
     // Client will be initialized in setup()
 }
 

@@ -44,9 +44,8 @@ enum xferBenchEtcdMsgType { XFER_BENCH_ETCD_MSG_TYPE_INT = 1, XFER_BENCH_ETCD_MS
 class xferBenchEtcdRT : public xferBenchRT {
 private:
     // ETCD connection settings
-    std::string stored_etcd_endpoints;
-    std::string namespace_prefix;
-    std::string benchmark_group;
+    const std::string stored_etcd_endpoints;
+    const std::string namespace_prefix;
     std::unique_ptr<etcd::SyncClient> client;
 
     // Lease-based peer liveness: each rank's key is attached to a lease that
@@ -55,14 +54,14 @@ private:
     std::unique_ptr<etcd::KeepAlive> keepalive;
 
     int my_rank; // Rank information
-    int global_size;
+    const int global_size;
     uint64_t barrier_gen;
     // How often barrier() polls for the other ranks. A rank leaves the barrier at its first
     // poll after the last rank arrives, so ranks leave up to one interval apart.
-    std::chrono::milliseconds barrier_poll;
+    const std::chrono::milliseconds barrier_poll;
     // How often a point-to-point message, its acknowledgment or a reduction is polled for
-    std::chrono::milliseconds msg_poll;
-    std::atomic<int> *terminate;
+    const std::chrono::milliseconds msg_poll;
+    std::atomic<int> *const terminate;
 
     bool
     error() const {
