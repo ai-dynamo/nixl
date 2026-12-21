@@ -63,7 +63,7 @@ env:
   SLURM_GRES: gpu:2
   SLURM_MEM: 128G
   SLURM_MINCPUS: 24
-  # Nodes without the IMEX feature have no NVLink fabric, which the UCX device API needs
+  # IMEX feature as a proxy for a working NVLink fabric, which the UCX device API tests need
   SLURM_CONSTRAINT: 'IMEX'
   SLURM_JOB_TIMEOUT: '02:00:00'
   SLURM_IMMEDIATE_TIMEOUT: 414000
