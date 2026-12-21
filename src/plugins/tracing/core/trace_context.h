@@ -27,6 +27,8 @@
 
 #include "tracing/api/trace_identity.h"
 
+class nixlSerDes;
+
 namespace nixl::trace {
 
 /**
@@ -96,8 +98,25 @@ sampledByRatio(const TraceContext &context, double ratio) noexcept;
 [[nodiscard]] std::optional<TraceContext>
 parseTraceparent(std::string_view value);
 
+[[nodiscard]] bool
+isBaggage(std::string_view value) noexcept;
+
 [[nodiscard]] std::string
 formatTraceparent(const TraceContext &context);
+
+struct TraceTags {
+    TraceIdentity identity;
+    std::string_view baggage;
+};
+
+void
+encodeTraceTags(nixlSerDes &ser_des, const TraceIdentity &identity, std::string_view baggage = {});
+
+[[nodiscard]] std::size_t
+encodedTraceTagsSize(const TraceIdentity &identity, std::string_view baggage) noexcept;
+
+[[nodiscard]] std::optional<TraceTags>
+decodeTraceTags(nixlSerDes &ser_des) noexcept;
 
 class TraceparentText {
 public:

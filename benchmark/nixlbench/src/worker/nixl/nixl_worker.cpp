@@ -55,7 +55,9 @@ resolveVramSegment() {
 #if HAVE_CUDA || HAVE_ROCM
     return VRAM_SEG;
 #else
-    if (neuronCoreCount() > 0) return VRAM_SEG;
+    if (neuronCoreCount() > 0) {
+        return VRAM_SEG;
+    }
     std::cerr << "VRAM not supported without CUDA, ROCm or Neuron" << std::endl;
     std::exit(EXIT_FAILURE);
 #endif
@@ -2922,7 +2924,7 @@ xferBenchNixlWorker::poll(size_t block_size) {
     // saturating etcd with get() calls during tight polling loops.
     using namespace std::chrono_literals;
     constexpr auto liveness_check_interval = 5s;
-    auto last_liveness_check = std::chrono::steady_clock::time_point::min(); // never done before.
+    auto last_liveness_check = std::chrono::steady_clock::now() - liveness_check_interval;
     auto checkLiveness = [&]() {
         const auto now = std::chrono::steady_clock::now();
         if (now - last_liveness_check >= liveness_check_interval) {
