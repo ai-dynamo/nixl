@@ -50,6 +50,8 @@ echo "==== Running Nixlbench tests ===="
 cd ${INSTALL_DIR}
 
 DEFAULT_NB_PARAMS="--filepath /tmp --total_buffer_size 80000000 --start_block_size 16384 --max_block_size 16384 --start_batch_size 4 --max_batch_size 4"
+# Two ranks put no real load on etcd, so poll barriers often instead of every 3 s
+ETCD_NB_PARAMS="--etcd_barrier_poll_ms 100"
 
 run_nixlbench_one_worker() {
     ./bin/nixlbench $DEFAULT_NB_PARAMS "$@"
@@ -175,7 +177,7 @@ run_nixlbench_two_workers_etcd() {
     args="$@"
     # Bounded group name: an unbounded /dev/urandom pipeline can hang forever if SIGPIPE is ignored
     benchmark_group="etcd-$$-$(date +%s)-${RANDOM}${RANDOM}"
-    command_line="timeout --signal=INT --kill-after=15s 360s ./bin/nixlbench --etcd_endpoints ${NIXL_ETCD_ENDPOINTS} $DEFAULT_NB_PARAMS --benchmark_group $benchmark_group $args"
+    command_line="timeout --signal=INT --kill-after=15s 360s ./bin/nixlbench --etcd_endpoints ${NIXL_ETCD_ENDPOINTS} $ETCD_NB_PARAMS $DEFAULT_NB_PARAMS --benchmark_group $benchmark_group $args"
     parallel --line-buffer --halt now,fail=1 ::: "$command_line" "sleep 4 ; $command_line"
 }
 
@@ -241,7 +243,7 @@ run_nixlbench_two_workers_gpunetio() {
     port0=$(get_next_tcp_port)
     port1=$(get_next_tcp_port)
     benchmark_group=${port0}-$$
-    command_line="timeout --signal=INT --kill-after=15s 360s ./bin/nixlbench --etcd_endpoints ${NIXL_ETCD_ENDPOINTS} $DEFAULT_NB_PARAMS --benchmark_group gpunetio-$benchmark_group $*"
+    command_line="timeout --signal=INT --kill-after=15s 360s ./bin/nixlbench --etcd_endpoints ${NIXL_ETCD_ENDPOINTS} $ETCD_NB_PARAMS $DEFAULT_NB_PARAMS --benchmark_group gpunetio-$benchmark_group $*"
     # Each worker keeps a GPUNetIO progress kernel running, and two processes on
     # one GPU get time-sliced: give each worker its own GPU when there are two.
     local gpus gpu0 gpu1
