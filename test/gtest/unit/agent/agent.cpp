@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
+#include <poll.h>
 #include <unistd.h>
 #include <algorithm>
 #include <chrono>
@@ -1070,6 +1071,12 @@ namespace agent {
         };
     }
 
+    [[nodiscard]] bool
+    readable(int fd) {
+        pollfd pfd = {fd, POLLIN, 0};
+        return poll(&pfd, 1, 0) == 1;
+    }
+
     TEST_F(recorderTracingAgentFixture, BackendPhasesAreRecordedUnderEachPost) {
         nixlAgent *agent = agent_helper_->getAgent();
         const auto &engine = agent_helper_->getGMockEngine();
@@ -1156,7 +1163,9 @@ namespace agent {
         EXPECT_EQ(agent->postXferReq(req, &params), NIXL_IN_PROG);
         ASSERT_NE(callback, nullptr);
         callback->phaseChanged(nixl_trace_phase_t::WIRE_COMPLETED, NIXL_SUCCESS);
+        EXPECT_FALSE(readable(monitor.fd()));
         callback->completed(NIXL_SUCCESS);
+        EXPECT_TRUE(readable(monitor.fd()));
         std::vector<nixlXferCompletion> completions;
         EXPECT_EQ(monitor.waitAny(completions, std::chrono::milliseconds(0)), NIXL_SUCCESS);
         EXPECT_THAT(completions, testing::ElementsAre(testing::FieldsAre(req, NIXL_SUCCESS)));

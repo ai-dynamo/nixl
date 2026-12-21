@@ -320,15 +320,25 @@ nixlUcxEp::sendAmCallback(void *request, ucs_status_t status, void *user_data) {
     // payload are already released and the callback has returned
     ucp_request_free(request);
     ctx.reset();
-    const nixl_status_t result = nixl::ucx::ucsToNixlStatus(status);
-    const nixl_status_t final_status = (result == NIXL_IN_PROG) ? NIXL_ERR_BACKEND : result;
+    if (send_status) {
+        send_status->failure.store(status, std::memory_order_relaxed);
+        if (send_status->unfinished.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+            return;
+        }
+    }
+    const nixl_status_t final_status = nixl::ucx::amSendResult(status);
     if (callback != nullptr) {
         callback->completed(final_status);
     }
     if (send_status) {
-        send_status->failure.store(status, std::memory_order_relaxed);
         send_status->status.store(final_status);
     }
+}
+
+nixl_status_t
+nixl::ucx::amSendResult(ucs_status_t status) {
+    const nixl_status_t result = ucsToNixlStatus(status);
+    return (result == NIXL_IN_PROG) ? NIXL_ERR_BACKEND : result;
 }
 
 nixl_status_t

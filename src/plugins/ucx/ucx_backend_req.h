@@ -86,10 +86,12 @@ public:
         NIXL_ASSERT(has_notif == (notifStatus_ != nullptr));
         const bool need_cb = has_notif || (callback_ != nullptr);
         reportPhase(nixl_trace_phase_t::WIRE_SUBMITTED);
+        flushing_.store(callback_ != nullptr, std::memory_order_relaxed);
         const nixl_status_t status = ep_->flushEp(req, need_cb ? flushCb : nullptr, this, &failure);
         if (need_cb && (status == NIXL_SUCCESS)) {
             flushCb(nullptr, UCS_OK, this);
         } else if (status < 0) {
+            flushing_.store(false, std::memory_order_relaxed);
             reportPhase(nixl_trace_phase_t::WIRE_COMPLETED, status);
         }
 
@@ -154,6 +156,9 @@ public:
         }
 
         worker_->progressLoop();
+        if (callbacksPending()) {
+            return NIXL_IN_PROG;
+        }
 
         /* If last request is incomplete, return NIXL_IN_PROG early without
          * checking other requests */
@@ -230,19 +235,24 @@ protected:
     sendNotif() {
         NIXL_ASSERT(!notif_.empty());
         ucs_status_t failure = UCS_OK;
-        const nixl_status_t status = getEp().sendAm(nixl::ucx::am_cb_op_t::NOTIF_STR,
-                                                    std::exchange(notif_, {}),
-                                                    UCP_AM_SEND_FLAG_EAGER,
-                                                    notifStatus_,
-                                                    callback_,
-                                                    &failure);
+        nixl_status_t status = getEp().sendAm(nixl::ucx::am_cb_op_t::NOTIF_STR,
+                                              std::exchange(notif_, {}),
+                                              UCP_AM_SEND_FLAG_EAGER,
+                                              notifStatus_,
+                                              callback_,
+                                              &failure);
         if ((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG)) {
             reportPhase(nixl_trace_phase_t::NOTIF_SENT);
         }
-        if (status != NIXL_IN_PROG) {
-            notifStatus_->failure.store(failure, std::memory_order_relaxed);
-            notifStatus_->status.store(status);
+        if (status == NIXL_IN_PROG) {
+            if (notifStatus_->unfinished.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+                return NIXL_IN_PROG;
+            }
+            failure = notifStatus_->failure.load(std::memory_order_relaxed);
+            status = nixl::ucx::amSendResult(failure);
         }
+        notifStatus_->failure.store(failure, std::memory_order_relaxed);
+        notifStatus_->status.store(status);
         return status;
     }
 
@@ -260,12 +270,21 @@ private:
             result = handle->sendNotif();
             if (result == NIXL_IN_PROG) {
                 // The send callback calls the request callback
+                handle->flushing_.store(false, std::memory_order_release);
                 return;
             }
         }
         if (handle->callback_ != nullptr) {
             handle->callback_->completed(result);
         }
+        handle->flushing_.store(false, std::memory_order_release);
+    }
+
+    [[nodiscard]] bool
+    callbacksPending() const noexcept {
+        return flushing_.load(std::memory_order_acquire) ||
+            ((callback_ != nullptr) && notif_.empty() && notifStatus_ &&
+             (notifStatus_->status.load(std::memory_order_acquire) == NIXL_IN_PROG));
     }
 
     [[nodiscard]] nixl_status_t
@@ -327,6 +346,7 @@ private:
     // Status of the notification send, shared with that send; null without a notification.
     std::shared_ptr<nixl::ucx::amSendStatus> notifStatus_;
     nixlBackendReqCallback *callback_ = nullptr;
+    std::atomic<bool> flushing_ = false;
 };
 
 #endif // NIXL_SRC_PLUGINS_UCX_UCX_BACKEND_REQ_H

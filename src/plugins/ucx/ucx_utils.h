@@ -18,6 +18,7 @@
 #define NIXL_SRC_UTILS_UCX_UCX_UTILS_H
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -69,7 +70,11 @@ struct amSendStatus {
 
     std::atomic<nixl_status_t> status;
     std::atomic<ucs_status_t> failure = UCS_OK;
+    std::atomic<std::uint8_t> unfinished = 2;
 };
+
+[[nodiscard]] nixl_status_t
+amSendResult(ucs_status_t status);
 } // namespace nixl::ucx
 
 class nixlBackendReqCallback;
@@ -125,8 +130,11 @@ public:
      * @param failure If not null, receives UCX's status when the send is refused or fails
      *                at once.
      *
-     * Only the UCX callback of an in-progress send releases it: the request and the payload,
-     * and then it calls @p callback and sets @p send_status last.
+     * Only the UCX callback of an in-progress send releases it: the request and the payload.
+     * With @p send_status, the caller and that callback each decrement its `unfinished`: the
+     * caller once this returns NIXL_IN_PROG, the callback once the send completes. The callback,
+     * if last, calls @p callback and sets @p send_status last; the caller, if last, completes
+     * the send as one that completes at once.
      */
     nixl_status_t
     sendAm(nixl::ucx::am_cb_op_t msg_id,

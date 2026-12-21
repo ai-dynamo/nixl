@@ -3047,6 +3047,22 @@ TEST(Tracing, SpanWithoutBackendSpansAllocatesNothing) {
     EXPECT_EQ(allocations.count(), 0u);
 }
 
+TEST(Tracing, EventWithSeveralAttributesAllocatesNothing) {
+    std::size_t attrs_seen = 0;
+    const auto tracer = makeDiscardingTracer(attrs_seen);
+    const nixl::trace::Traceable traced(tracer.get(),
+                                        {testContext(0x4b), nixl::trace::RequestId{0x4b4b}});
+    const nixl::trace::Attribute attrs[] = {
+        {nixl::trace::AttributeKey::NixlStatus, NIXL_ERR_REMOTE_DISCONNECT},
+        {nixl::trace::AttributeKey::NixlBackendStatusCode, std::int64_t{-25}},
+        {nixl::trace::AttributeKey::NixlBackendStatusName, std::string_view{"reset"}}};
+
+    const gtest::AllocationCounter allocations;
+    traced.trace(nixl::trace::Record::XferError, attrs);
+    EXPECT_EQ(allocations.count(), 0u);
+    EXPECT_EQ(attrs_seen, 5u);
+}
+
 TEST(Tracing, MovedSpanKeepsItsBackendSpans) {
     CallLog a, b;
     const auto tracer = makeMockTracer(a, b);
