@@ -96,7 +96,11 @@ jobs:
 
           echo "PR #$n changed paths:"
           sed 's/^/  /' <<<"$files"
-          emit "$(python .ci/scripts/check_path_filters.py --components <<<"$files")"
+          # A failed script or non-array output exits here (set -e), and the
+          # Fail open step turns the missing output into ["all"].
+          out=$(python .ci/scripts/check_path_filters.py --components <<<"$files")
+          jq -e 'type == "array"' <<<"$out" >/dev/null
+          emit "$out"
 
       - name: Fail open
         id: final

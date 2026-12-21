@@ -53,12 +53,12 @@ All files below live in `.github/workflows/`.
 ### AWS NIXL Validation (`aws_efa_validation.yml`)
 - **Trigger:** same as above — `push` to `main` / `pull-request/<n>`.
 - **What it does:** Runs the AWS EFA validation test suite (`run_aws_tests`) against AWS infrastructure.
-- **Automatic on every PR:** Yes.
+- **Automatic on every PR:** Only when the PR's components include `all`, so a docs-only PR skips it (see [GitHub Actions path filtering](#github-actions-workflows-1)). Every push to `main` runs it.
 
 ### Clang Format Check (`clang-format.yml`)
 - **Trigger:** `pull_request`.
 - **What it does:** Runs `clang-format-19` over the C/C++ lines changed in the PR (excluding `examples/device/ep` and `runtime/ep`) and fails on formatting violations.
-- **Automatic on every PR:** Yes.
+- **Automatic on every PR:** Only when the PR touches `all`, `ci` or `nixl_store`, so a docs-only PR skips it (see [GitHub Actions path filtering](#github-actions-workflows-1)).
 
 ### Copyright Checks (`copyright-checks.yml`)
 - **Trigger:** `pull_request`.
@@ -73,7 +73,7 @@ All files below live in `.github/workflows/`.
 ### Python Checks (`python-checks.yml`)
 - **Trigger:** `pull_request`.
 - **What it does:** Runs `.ci/scripts/check_prints.sh` against `./src`, `./test`, `./benchmark`, `./examples/python` to flag stray `print()` calls.
-- **Automatic on every PR:** Yes.
+- **Automatic on every PR:** Only when the PR touches `all`, `ci` or `nixl_store`, so a docs-only PR skips it (see [GitHub Actions path filtering](#github-actions-workflows-1)).
 
 ### NIXL Store Checks (`store-checks.yml`)
 - **Trigger:** `pull_request` and `push` to `main`, only when `runtime/store/**`, `src/bindings/rust/**` (the Store builds `nixl-sys` from it) or the workflow file itself change.
