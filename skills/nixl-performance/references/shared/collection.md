@@ -41,7 +41,9 @@ python3 scripts/nixl_telemetry.py capture.prom --block <descriptor bytes>
 
 ## 3. Raw fabric reference (same NIC, GID, direction)
 
-Manual baselines to compare NIXL rates against the raw link (host or GPU memory, matching the workload); run them only with the user's agreement.
+Optional external baselines (`ib_write_bw` / `ucx_perftest`) — not part of the
+bundled scrape/summarize scripts. Compare NIXL rates against the raw link (host
+or GPU memory, matching the workload); run them only with the user's agreement.
 
 ```bash
 # target side

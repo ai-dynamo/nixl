@@ -1,9 +1,8 @@
 ---
 name: nixl-performance
 description: >-
-  Use when NIXL is slow or for periodic health checks. Inspect telemetry first;
-  classify fabric, CPU/NUMA, UCX knobs, posting, or startup. Do not use for
-  install or path hang/fail (nixl-install).
+  Use when NIXL is slow or for periodic health checks. Do not use for install or
+  path hang/fail (nixl-install).
 license: Apache-2.0
 metadata:
   author: NVIDIA NIXL Team <aglick@nvidia.com>
