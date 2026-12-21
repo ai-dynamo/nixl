@@ -244,6 +244,7 @@ TEST_F(LoadedPluginTestFixture, StalePluginApiVersionIsRejected) {
 
     const auto loaded = plugin_manager_.getLoadedBackendPluginNames();
     EXPECT_EQ(std::find(loaded.begin(), loaded.end(), "MOCK_STALE_BACKEND"), loaded.end());
+    EXPECT_GE(lig_mismatch.getIgnoredCount(), 1u);
 }
 
 TEST_F(LoadedPluginTestFixture, CurrentPluginApiVersionIsAccepted) {
