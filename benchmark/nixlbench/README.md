@@ -663,10 +663,11 @@ over the same window, much longer than the interval. Smaller values (e.g. 10) na
 but increase load on the etcd server while ranks wait. The barrier timeout does not depend on the
 interval (see [Using ETCD for Coordination](#using-etcd-for-coordination)).
 
-Setup exchanges metadata and descriptors as point-to-point messages, and each one waits up to one
-`--etcd_msg_poll_ms` for the message and again for its acknowledgment. Smaller values shorten
-setup but increase load on the etcd server while ranks wait. The 180 s message timeout does not
-depend on the interval.
+Setup exchanges metadata and descriptors as point-to-point messages. A rank sees a message, or the
+acknowledgment of its own, at its first poll after the other rank wrote it, so polling adds up to one
+`--etcd_msg_poll_ms` to each, on top of the time the other rank takes to write it. Smaller values
+shorten setup but increase load on the etcd server while ranks wait. The 180 s message timeout does
+not depend on the interval.
 
 #### Storage Backend Options (GDS, GDS_MT, AIS, POSIX, HF3FS, OBJ, AZURE_BLOB, DAOS)
 ```
