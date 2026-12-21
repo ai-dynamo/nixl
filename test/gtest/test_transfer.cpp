@@ -505,6 +505,9 @@ protected:
                         std::this_thread::sleep_for(retry_timeout);
                     }
                     EXPECT_TRUE(status == NIXL_SUCCESS);
+                    if (status != NIXL_SUCCESS) {
+                        break;
+                    }
                 }
 
                 auto total_time = absl::ToDoubleSeconds(absl::Now() - start_time);
@@ -541,6 +544,12 @@ protected:
 
         for (auto& thread : threads) {
             thread.join();
+        }
+
+        // After a stalled transfer, the missing notifications would only burn another full
+        // retry period before failing.
+        if (HasFailure()) {
+            return;
         }
 
         verifyNotifs(to, from_name, repeat * num_threads, notif_msg, std::move(notif_map), &from);
