@@ -36,6 +36,8 @@ python3 scripts/nixl_telemetry.py capture.prom --block <descriptor bytes>
 
 ## 3. Raw fabric reference (same NIC, GID, direction)
 
+Manual baselines to compare NIXL rates against the raw link (host or GPU memory, matching the workload); run them only with the user's agreement.
+
 ```bash
 # target side
 ib_write_bw -d <dev> -x <gid> -s <size> -D 15 [--use_cuda=<gpu>]

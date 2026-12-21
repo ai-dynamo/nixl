@@ -1,5 +1,5 @@
 ## Description: <br>
-Maintain and diagnose running NIXL transfers from telemetry for incidents and periodic health checks (rates vs fabric refs, fabric/CPU/NUMA, leftover UCX knobs, posting cost, slow registration); not for install or transfer-path hang/fail. <br>
+Diagnose slow running NIXL transfers, or health-check a running job. Bundled scripts capture NIXL Prometheus telemetry from exporters the user names (`scrape.sh`) and summarize a capture (`nixl_telemetry.py`); the agent then attributes the cause (fabric, CPU/NUMA, leftover UCX settings, posting cost, slow registration) from the reference guides, using `ib_write_bw` and nixlbench as baselines. Not for install or transfer-path hang/fail. <br>
 
 This skill is ready for commercial/non-commercial use. <br>
 

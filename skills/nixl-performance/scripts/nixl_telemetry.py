@@ -3,8 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Summarize NIXL Prometheus telemetry captured as a series of timestamped scrapes.
 
-usage: nixl_telemetry.py <capture> [--agent NAME] [--block BYTES] [--series N] [--json]
+Reads a capture file and prints numbers only (rates, per-request times, stalls,
+drops). It does not collect data or classify causes; SKILL.md routes from its output.
 
+Usage: nixl_telemetry.py <capture> [--agent NAME] [--block BYTES] [--series N] [--json]
+
+Arguments:
 <capture>: text file of repeated Prometheus scrapes. Each scrape starts with a line
   '=== scrape [N] <ISO-8601 time> ===' and may contain sections
   '--- <label> [anything] ---' (one per host). scripts/scrape.sh writes this format.
@@ -13,6 +17,10 @@ usage: nixl_telemetry.py <capture> [--agent NAME] [--block BYTES] [--series N] [
 --block:  descriptor size in bytes; adds descriptors per request and post time
           per descriptor.
 --series: also print every Nth per-interval row.
+--json:   print the summaries as JSON instead of text.
+
+Output: one block per agent ('## <label>/<agent_name>' then 'key = value' lines).
+Exit codes: 0 on success; 1 for usage errors, no scrapes, or no matching agent.
 
 Rates and bytes_per_request count TX+RX bytes (one-sided READ is counted as RX on the
 initiator); bytes_per_request uses the same intervals as the medians. zero_progress_windows lists >= 2 consecutive

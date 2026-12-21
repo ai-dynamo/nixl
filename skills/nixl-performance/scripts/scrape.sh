@@ -4,8 +4,10 @@
 # usage: scrape.sh <out-file> <interval-s> <label>=<host:port> [<label>=<host:port> ...]
 # Scrapes each NIXL Prometheus exporter every <interval-s> seconds until killed.
 # Output format is what nixl_telemetry.py reads.
+# Network: HTTP GET http://<host:port>/metrics only for the exporters listed, 2 s timeout.
+# Appends to <out-file> until stopped; stop it by its PID when the run ends.
 out=$1 iv=$2; shift 2
-[ -n "$out" ] && [ -n "$iv" ] && [ $# -gt 0 ] || { sed -n '4,6p' "$0"; exit 1; }
+[ -n "$out" ] && [ -n "$iv" ] && [ $# -gt 0 ] || { sed -n '4,8p' "$0"; exit 1; }
 n=0
 while :; do
   n=$((n + 1))

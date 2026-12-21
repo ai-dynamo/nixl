@@ -1,9 +1,11 @@
 ---
 name: nixl-performance
 description: >-
-  Use when NIXL is slow or for periodic health checks. Inspect telemetry first;
-  classify fabric, CPU/NUMA, UCX knobs, posting, or startup. Do not use for
-  install or path hang/fail (nixl-install).
+  Use when running NIXL transfers are slow, or to health-check a running job.
+  Scripts capture NIXL Prometheus telemetry from exporters you name and
+  summarize it; the guides then attribute the cause (fabric, CPU/NUMA, UCX
+  settings, posting, startup), with ib_write_bw and nixlbench as baselines.
+  Not for install or hang/fail (nixl-install).
 license: Apache-2.0
 metadata:
   author: NVIDIA NIXL Team <aglick@nvidia.com>
@@ -100,8 +102,9 @@ Example:
 
 ```bash
 scripts/scrape.sh capture.prom 0.5 init=127.0.0.1:19090 tgt=<target-ip>:19091 &
+SCRAPE_PID=$!
 # ... run the workload ...
-kill %1
+kill "$SCRAPE_PID"
 python3 scripts/nixl_telemetry.py capture.prom    # every active agent, headed `## <label>/<agent_name>`
 python3 scripts/nixl_telemetry.py capture.prom --agent <initiator agent_name>   # nixlbench: initiator
 ```
@@ -164,7 +167,7 @@ leftover `UCX_ZCOPY_THRESH=inf`.
 | Thin or missing telemetry | Exporter not enabled or scrape too short | Follow [collection](references/shared/collection.md); raise `NIXL_TELEMETRY_BUFFER_SIZE` |
 | “Slower than perftest” at small messages | Queue-depth mismatch (latency-bound) | Compare at matched depth; see rate-vs-fabric |
 | High `post_share` with one descriptor | Leftover UCX copy setting | Diff env; unset leftovers; confirm `UCX_PROTO_INFO` |
-| Non-empty `zero_progress_windows` | No completions for ≥ 2 scrapes mid-run: idle app or stall | Check errors and whether the app should have been sending; a stall with errors → nixl-install |
+| Non-empty `zero_progress_windows` | No completions for ≥ 2 scrapes mid-run: idle app, stalled initiator, or fabric hang. The exporter answering scrapes does not show the app thread was running, and one transfer in the window's time bucket is just the request in flight when progress stopped | Check errors and whether the app should have been sending; then initiator process state and nonvoluntary context switches for that window vs NIC retransmit/timeout counters and `dmesg`; a stall with errors → nixl-install |
 
 ## Layout
 
