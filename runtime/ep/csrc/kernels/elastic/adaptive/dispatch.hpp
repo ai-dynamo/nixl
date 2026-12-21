@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <algorithm>
+
 #include <absl/strings/str_format.h>
 
 #include <nixl_ep_v2/common/compiled.cuh>
@@ -122,14 +124,16 @@ static int get_num_channels_per_sm(int hidden, int num_hidden_bytes, int num_sf_
 // Each group of num_launch_sms tokens assigns one token to each SM. get_nixl_channel_idx
 // either gives each SM its own data QPs or stripes the group across shared QPs in order.
 // A group of n tokens thus puts at most ceil(n / data_qps) on any QP, including the tail.
-// One logical channel per SM attains this bound. Each token can notify the same peer
-// once in dispatch and once in combine.
+// One logical channel per SM attains this bound. Dispatch and combine each send at most
+// one notification per token to a given peer. Their entry barriers ensure that peers
+// have consumed the previous kernel's notifications before new sends begin.
 static int64_t required_notif_per_channel(int64_t max_tokens_per_rank, int64_t num_launch_sms, int64_t num_nixl_channels) {
     EP_HOST_ASSERT(num_nixl_channels >= 2 and "Hybrid mode reserves channel 0 for control traffic");
     const auto data_qps = num_nixl_channels - 1;
     const auto full_groups = max_tokens_per_rank / num_launch_sms;
     const auto tail = max_tokens_per_rank % num_launch_sms;
-    return 2 * (full_groups * math::ceil_div(num_launch_sms, data_qps) + math::ceil_div(tail, data_qps));
+    const auto tokens_per_qp = full_groups * math::ceil_div(num_launch_sms, data_qps) + math::ceil_div(tail, data_qps);
+    return std::max<int64_t>(2, tokens_per_qp);  // UCX requires at least two when notifications are enabled.
 }
 
 static void launch_dispatch(void* x, void* sf,

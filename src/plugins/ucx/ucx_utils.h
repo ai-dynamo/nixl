@@ -49,6 +49,8 @@ inline constexpr std::string_view nixl_ucx_vram_memtype_hint_param_name = "ucx_v
 inline constexpr std::string_view nixl_ucx_num_device_channels_param_name =
     "ucx_num_device_channels";
 inline constexpr unsigned nixl_ucx_default_num_device_channels = 4;
+inline constexpr std::string_view nixl_ucx_max_notif_per_channel_param_name =
+    "ucx_max_notif_per_channel";
 inline constexpr unsigned nixl_ucx_default_max_notif = 0;
 inline constexpr std::string_view nixl_ucx_device_api_param_name = "device_api";
 

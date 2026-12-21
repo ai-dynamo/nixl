@@ -276,18 +276,19 @@ starting index past the completions already consumed on each peer's queue.
 
 For hybrid-capable buffers, EP sizes each peer's receive queues at construction from
 `num_max_tokens_per_rank`, `num_launch_sms` and `num_channels`. Channel 0 is reserved
-for control traffic. EP bounds the busiest data channel across all kernel layouts,
-allowing one dispatch and one combine notification per token from that peer.
+for control traffic. EP uses the maximum number of notifications any data channel
+can receive from a peer in a single dispatch or combine. Each kernel sends at most
+one notification per token to that peer. The entry barrier ensures that peers have
+consumed the previous kernel's notifications before new sends begin.
 
-EP doubles this notification count and rounds up to a power of two.
-For example, 8,192 tokens per rank, 26 SMs and 64 channels require at most 632
-notifications per channel, so EP rounds 1,264 entries up to 2,048.
-`NIXL_UCX_RC_GDA_RX_QUEUE_LEN` overrides the calculated depth before rounding
-(4 to 32,768 entries). Hybrid EP always applies the resulting depth, overriding
-the global `UCX_RC_GDA_RX_QUEUE_LEN` setting.
-Construction rejects an insufficient queue. In both direct and hybrid modes,
-`dispatch` can lower `num_max_tokens_per_rank` for a call but cannot exceed
-the constructor value.
+UCX rounds the notification budget up to a power of two and allocates twice
+that many entries in each receive queue and its completion queue. For example,
+8,192 tokens per rank, 26 SMs and 64 channels require at most 316 notifications
+per channel. EP requests 316 notifications and UCX allocates 1,024 entries
+in each queue.
+
+In both direct and hybrid modes, `dispatch` can lower `num_max_tokens_per_rank`
+for a call but cannot exceed the constructor value.
 
 ## Tests
 

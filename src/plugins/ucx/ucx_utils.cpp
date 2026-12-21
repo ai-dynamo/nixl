@@ -82,6 +82,7 @@ get_ucx_backend_common_options() {
     params.emplace(nixl_ucx_vram_memtype_hint_param_name,
                    ucx_vram_memtype_hint_to_string(nixl_ucx_vram_memtype_hint_t::AUTO));
     params.emplace(nixl_ucx_num_device_channels_param_name, "");
+    params.emplace(nixl_ucx_max_notif_per_channel_param_name, "");
     return params;
 }
 
@@ -688,10 +689,11 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
 
     if (!required_device_type && ucpVersion_ >= UCP_VERSION(1, 24)) {
         if (max_notif_per_channel) {
-            config.modifyAlways("RC_GDA_RX_QUEUE_LEN",
-                                std::to_string(2ULL * *max_notif_per_channel));
+            config.modifyAlways("RC_GDA_MAX_NOTIF_PER_CHANNEL",
+                                std::to_string(*max_notif_per_channel));
         } else {
-            config.modify("RC_GDA_RX_QUEUE_LEN", std::to_string(nixl_ucx_default_max_notif));
+            config.modify("RC_GDA_MAX_NOTIF_PER_CHANNEL",
+                          std::to_string(nixl_ucx_default_max_notif));
         }
     }
 

@@ -87,10 +87,16 @@ put(const memViewElem &src,
  * This function creates and posts a transfer request using memory view
  * elements @a src and @a dst.
  * The write carries @a notif, a 32-bit value that the receiver can read
- * with @ref nixl::gpu::readNotif on the same channel.
+ * with readNotif() on the same channel.
  *
- * @tparam mode     Execution mode; DYNAMIC (default) reads it from the memory view at run
- *                  time, a fixed mode must match the view.
+ * For each peer and channel, the sender must not exceed the receiver's
+ * configured notification limit. Once the limit is reached, the sender
+ * must wait for the receiver to finish reading those notifications before
+ * sending more on that channel.
+ *
+ * @tparam level    Level of cooperation of the transfer.
+ * @tparam mode     Execution mode. DYNAMIC (default) reads it from the memory view at
+ *                  run time. A fixed mode must match the view.
  *
  * @param src         [in]  Source memory view element
  * @param dst         [in]  Destination memory view element
@@ -98,8 +104,7 @@ put(const memViewElem &src,
  * @param notif       [in]  32-bit notification value
  * @param channel_id  [in]  Channel ID to use for the transfer
  * @param flags       [in]  Transfer flags
- * @param xfer_status [in,out] Optional status handle
- *                            (use @ref nixl::gpu::getXferStatus)
+ * @param xfer_status [in,out] Optional status handle for getXferStatus()
  *
  * @return NIXL_IN_PROG     Transfer posted successfully.
  * @return NIXL_ERR_BACKEND An error occurred in the backend.
@@ -131,25 +136,25 @@ putWithNotif(const memViewElem &src,
  * NIXL_SUCCESS. The application increments its index by one to read the next
  * notification.
  *
- * On NIXL_SUCCESS, the data written by the corresponding putWithNotif
+ * On NIXL_SUCCESS, the data written by the corresponding putWithNotif()
  * and all preceding puts to the same peer on the same channel is visible
  * to the calling thread. Other threads must synchronize with the calling
  * thread before accessing that data.
  *
- * The receiver must successfully read each notification at least once to make
- * room for new notifications.
- *
- * A notification remains available for repeated reads until any reader
- * successfully reads a notification more than configured maximum notifications per channel
- * indices ahead on the same peer and channel. Beyond that point, availability
- * is no longer guaranteed.
+ * The receiver must successfully read each notification at least once
+ * to make room for new notifications.
+ * A notification remains outstanding and available for repeated reads
+ * until all intended readers have finished reading it, provided the
+ * sender respects the configured limit of outstanding notifications.
+ * If the sender exceeds this limit for a peer and channel, unread
+ * notifications may be lost.
  *
  * @tparam mode  DYNAMIC selects the execution mode from the peer's memory view.
  *               A fixed mode must match the view.
  *
  * @param mvh         [in]  Receiver's remote memory view handle
  * @param index       [in]  Index of the sender's entry in the memory view
- * @param channel_id  [in]  Channel the sender used for @ref nixl::gpu::putWithNotif
+ * @param channel_id  [in]  Channel the sender used for putWithNotif()
  * @param notif_index [in]  Absolute index of the notification to read
  * @param notif       [out] 32-bit value supplied by the sender, written only on success
  *
