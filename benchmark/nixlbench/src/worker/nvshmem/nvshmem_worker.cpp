@@ -22,26 +22,25 @@
 #include <cstring>
 
 #if HAVE_NVSHMEM && HAVE_CUDA
-#define CHECK_NVSHMEM_ERROR(result, message)                                    \
-    do {                                                                        \
-        if (0 != result) {                                                      \
-            std::cerr << "NVSHMEM: " << message << " (Error code: " << result   \
-                      << ")" << std::endl;                                      \
-            exit(EXIT_FAILURE);                                                 \
-        }                                                                       \
-    } while(0)
+#define CHECK_NVSHMEM_ERROR(result, message)                                                       \
+    do {                                                                                           \
+        if (0 != result) {                                                                         \
+            std::cerr << "NVSHMEM: " << message << " (Error code: " << result << ")" << std::endl; \
+            exit(EXIT_FAILURE);                                                                    \
+        }                                                                                          \
+    } while (0)
 
 xferBenchNvshmemWorker::xferBenchNvshmemWorker() : xferBenchWorker() {
     // Initialize NVSHMEM
     if (XFERBENCH_RT_ETCD == xferBenchConfig::runtime_type) {
-	    rank = rt->getRank();
-	    size = rt->getSize();
+        rank = rt->getRank();
+        size = rt->getSize();
 
-        return;        //NVSHMEM not yet initialized
+        return; // NVSHMEM not yet initialized
     }
 
-    std::cout << "Runtime " << xferBenchConfig::runtime_type
-		      << " not supported for NVSHMEM worker" << std::endl;
+    std::cout << "Runtime " << xferBenchConfig::runtime_type << " not supported for NVSHMEM worker"
+              << std::endl;
     exit(EXIT_FAILURE);
 }
 
@@ -50,12 +49,14 @@ xferBenchNvshmemWorker::~xferBenchNvshmemWorker() {
     nvshmem_finalize();
 }
 
-std::optional<xferBenchIOV> xferBenchNvshmemWorker::initBasicDescNvshmem(size_t buffer_size, int mem_dev_id) {
+std::optional<xferBenchIOV>
+xferBenchNvshmemWorker::initBasicDescNvshmem(size_t buffer_size, int mem_dev_id) {
     void *addr;
 
     addr = nvshmem_malloc(buffer_size);
     if (!addr) {
-        std::cerr << "Failed to allocate " << buffer_size << " bytes of NVSHMEM memory" << std::endl;
+        std::cerr << "Failed to allocate " << buffer_size << " bytes of NVSHMEM memory"
+                  << std::endl;
         return std::nullopt;
     }
 
@@ -68,11 +69,13 @@ std::optional<xferBenchIOV> xferBenchNvshmemWorker::initBasicDescNvshmem(size_t 
     return std::optional<xferBenchIOV>(std::in_place, (uintptr_t)addr, buffer_size, mem_dev_id);
 }
 
-void xferBenchNvshmemWorker::cleanupBasicDescNvshmem(xferBenchIOV &iov) {
+void
+xferBenchNvshmemWorker::cleanupBasicDescNvshmem(xferBenchIOV &iov) {
     nvshmem_free((void *)iov.addr);
 }
 
-std::vector<std::vector<xferBenchIOV>> xferBenchNvshmemWorker::allocateMemory(int num_threads) {
+std::vector<std::vector<xferBenchIOV>>
+xferBenchNvshmemWorker::allocateMemory(int num_threads) {
     std::vector<std::vector<xferBenchIOV>> iov_lists;
     size_t i, buffer_size, num_devices = 0;
 
@@ -102,16 +105,18 @@ std::vector<std::vector<xferBenchIOV>> xferBenchNvshmemWorker::allocateMemory(in
     return iov_lists;
 }
 
-void xferBenchNvshmemWorker::deallocateMemory(std::vector<std::vector<xferBenchIOV>> &iov_lists) {
+void
+xferBenchNvshmemWorker::deallocateMemory(std::vector<std::vector<xferBenchIOV>> &iov_lists) {
     nvshmem_barrier_all();
-    for (auto &iov_list: iov_lists) {
-        for (auto &iov: iov_list) {
+    for (auto &iov_list : iov_lists) {
+        for (auto &iov : iov_list) {
             cleanupBasicDescNvshmem(iov);
         }
     }
 }
 
-int xferBenchNvshmemWorker::exchangeMetadata() {
+int
+xferBenchNvshmemWorker::exchangeMetadata() {
     // No metadata exchange needed for NVSHMEM
     return 0;
 }
@@ -220,7 +225,8 @@ xferBenchNvshmemWorker::poll(size_t block_size) {
     CHECK_CUDA_ERROR(cudaStreamSynchronize(stream), "Failed to synchronize CUDA stream");
 }
 
-int xferBenchNvshmemWorker::synchronizeStart() {
+int
+xferBenchNvshmemWorker::synchronizeStart() {
     nvshmemx_init_attr_t attr = NVSHMEMX_INIT_ATTR_INITIALIZER;
     group_id = NVSHMEMX_UNIQUEID_INITIALIZER;
 

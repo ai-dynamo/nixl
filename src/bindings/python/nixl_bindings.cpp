@@ -20,12 +20,15 @@
 #include <pybind11/numpy.h>
 #include <pybind11/chrono.h>
 
+#include <chrono>
 #include <tuple>
 #include <iostream>
 #include <optional>
 #include <span>
+#include <vector>
 
 #include "nixl.h"
+#include "nixl_monitor_impl.h"
 #include "gpu/device_types.cuh"
 #include "monitors.h"
 #include "serdes/serdes.h"
@@ -241,6 +244,36 @@ prep_mem_view(const nixlAgent &agent, const DlistT &dlist, const std::vector<uin
     nixlMemViewH mvh;
     throw_nixl_exception(agent.prepMemView(dlist, mvh, &extra_params));
     return reinterpret_cast<uintptr_t>(mvh);
+}
+
+using nixl_py_completions_t = std::vector<std::pair<uintptr_t, nixl_status_t>>;
+
+nixl_py_completions_t
+wait_completions(nixlCompletionMonitor &monitor, int timeout_ms, bool any) {
+    using Impl = nixlCompletionMonitor::impl;
+    using std::chrono::milliseconds;
+    const auto timeout = timeout_ms < 0 ? milliseconds::max() : milliseconds(timeout_ms);
+    const auto deadline = Impl::makeDeadline(timeout);
+    auto *const impl = Impl::get(&monitor);
+    std::vector<nixlXferCompletion> completions;
+    for (;;) {
+        const auto status = impl->waitUntil(completions, deadline, any);
+        if (status != NIXL_ERR_CANCELED) {
+            throw_nixl_exception(status);
+            break;
+        }
+        const py::gil_scoped_acquire acquire;
+        if (PyErr_CheckSignals() != 0) {
+            throw py::error_already_set();
+        }
+    }
+
+    nixl_py_completions_t result;
+    result.reserve(completions.size());
+    for (const auto &completion : completions) {
+        result.emplace_back(reinterpret_cast<uintptr_t>(completion.req), completion.status);
+    }
+    return result;
 }
 } // namespace
 
@@ -666,6 +699,9 @@ PYBIND11_MODULE(_bindings, m) {
     // note: pybind will automatically convert notif_map to python types:
     // so, a Dictionary of string: List<string>
 
+    // Registered before nixlAgent, whose postXferReq takes it as an argument
+    py::class_<nixlCompletionMonitor> completion_monitor(m, "nixlCompletionMonitor");
+
     py::class_<nixlAgent>(m, "nixlAgent")
         .def(py::init<std::string, nixlAgentConfig>())
         .def(
@@ -844,9 +880,13 @@ PYBIND11_MODULE(_bindings, m) {
                py::object remote_indices,
                const std::string &notif_msg,
                const std::vector<uintptr_t> &backends,
-               bool skip_desc_merge) -> uintptr_t {
+               bool skip_desc_merge,
+               const std::string &trace_context,
+               const std::string &trace_baggage,
+               const py::bytes &custom_param) -> uintptr_t {
                 nixlXferReqH *handle = nullptr;
                 nixl_opt_args_t extra_params;
+                extra_params.customParam = static_cast<std::string>(custom_param);
 
                 if (!local_side || !remote_side) {
                     throw nixlInvalidParamError(
@@ -860,6 +900,8 @@ PYBIND11_MODULE(_bindings, m) {
                     extra_params.notif = notif_msg;
                 }
                 extra_params.skipDescMerge = skip_desc_merge;
+                extra_params.trace.context = trace_context;
+                extra_params.trace.baggage = trace_baggage;
                 std::vector<int> local_indices_vec;
                 std::vector<int> remote_indices_vec;
 
@@ -914,7 +956,11 @@ PYBIND11_MODULE(_bindings, m) {
             py::arg("remote_indices"),
             py::arg("notif_msg") = std::string(""),
             py::arg("backend") = std::vector<uintptr_t>({}),
-            py::arg("skip_desc_merg") = false)
+            py::arg("skip_desc_merg") = false,
+            py::arg("trace_context") = std::string(""),
+            py::arg("trace_baggage") = std::string(""),
+            py::kw_only(),
+            py::arg("custom_param") = py::bytes())
         .def(
             "createXferReq",
             [](nixlAgent &agent,
@@ -923,9 +969,13 @@ PYBIND11_MODULE(_bindings, m) {
                const nixl_xfer_dlist_t &remote_descs,
                const std::string &remote_agent,
                const std::string &notif_msg,
-               const std::vector<uintptr_t> &backends) -> uintptr_t {
+               const std::vector<uintptr_t> &backends,
+               const std::string &trace_context,
+               const std::string &trace_baggage,
+               const py::bytes &custom_param) -> uintptr_t {
                 nixlXferReqH *handle = nullptr;
                 nixl_opt_args_t extra_params;
+                extra_params.customParam = static_cast<std::string>(custom_param);
 
                 for (uintptr_t backend : backends)
                     extra_params.backends.push_back((nixlBackendH *)backend);
@@ -933,10 +983,11 @@ PYBIND11_MODULE(_bindings, m) {
                 if (notif_msg.size() > 0) {
                     extra_params.notif = notif_msg;
                 }
-                nixl_status_t ret = agent.createXferReq(
-                    operation, local_descs, remote_descs, remote_agent, handle, &extra_params);
-
-                throw_nixl_exception(ret);
+                extra_params.trace.context = trace_context;
+                extra_params.trace.baggage = trace_baggage;
+                py::gil_scoped_release release;
+                throw_nixl_exception(agent.createXferReq(
+                    operation, local_descs, remote_descs, remote_agent, handle, &extra_params));
                 return (uintptr_t)handle;
             },
             py::arg("operation"),
@@ -945,7 +996,10 @@ PYBIND11_MODULE(_bindings, m) {
             py::arg("remote_agent"),
             py::arg("notif_msg") = std::string(""),
             py::arg("backend") = std::vector<uintptr_t>({}),
-            py::call_guard<py::gil_scoped_release>())
+            py::arg("trace_context") = std::string(""),
+            py::arg("trace_baggage") = std::string(""),
+            py::kw_only(),
+            py::arg("custom_param") = py::bytes())
         .def(
             "estimateXferCost",
             [](nixlAgent &agent, uintptr_t reqh) -> std::tuple<int64_t, int64_t, int> {
@@ -961,11 +1015,22 @@ PYBIND11_MODULE(_bindings, m) {
             py::call_guard<py::gil_scoped_release>())
         .def(
             "postXferReq",
-            [](nixlAgent &agent, uintptr_t reqh, std::string notif_msg) -> nixl_status_t {
+            [](nixlAgent &agent,
+               uintptr_t reqh,
+               std::string notif_msg,
+               nixlCompletionMonitor *monitor,
+               const std::string &trace_context,
+               const std::string &trace_baggage) -> nixl_status_t {
                 nixl_opt_args_t extra_params;
                 nixl_status_t ret;
+                extra_params.monitor = monitor;
                 if (notif_msg.size() > 0) {
                     extra_params.notif = notif_msg;
+                }
+                extra_params.trace.context = trace_context;
+                extra_params.trace.baggage = trace_baggage;
+                if ((notif_msg.size() > 0) || (monitor != nullptr) || (trace_context.size() > 0) ||
+                    (trace_baggage.size() > 0)) {
                     ret = agent.postXferReq((nixlXferReqH *)reqh, &extra_params);
                 } else {
                     ret = agent.postXferReq((nixlXferReqH *)reqh);
@@ -975,6 +1040,9 @@ PYBIND11_MODULE(_bindings, m) {
             },
             py::arg("reqh"),
             py::arg("notif_msg") = std::string(""),
+            py::arg("monitor") = py::none(),
+            py::arg("trace_context") = std::string(""),
+            py::arg("trace_baggage") = std::string(""),
             py::call_guard<py::gil_scoped_release>())
         .def(
             "getXferStatus",
@@ -1094,12 +1162,16 @@ PYBIND11_MODULE(_bindings, m) {
             [](nixlAgent &agent,
                const std::string &remote_agent,
                const std::string &msg,
-               const std::vector<uintptr_t> &backends) {
+               const std::vector<uintptr_t> &backends,
+               const std::string &trace_context,
+               const std::string &trace_baggage) {
                 nixl_opt_args_t extra_params;
                 nixl_status_t ret;
 
                 for (uintptr_t backend : backends)
                     extra_params.backends.push_back((nixlBackendH *)backend);
+                extra_params.trace.context = trace_context;
+                extra_params.trace.baggage = trace_baggage;
 
 
                 ret = agent.genNotif(remote_agent, msg, &extra_params);
@@ -1110,6 +1182,8 @@ PYBIND11_MODULE(_bindings, m) {
             py::arg("remote_agent"),
             py::arg("msg"),
             py::arg("backends") = std::vector<uintptr_t>({}),
+            py::arg("trace_context") = std::string(""),
+            py::arg("trace_baggage") = std::string(""),
             py::call_guard<py::gil_scoped_release>())
         .def("getLocalMD",
              [](nixlAgent &agent) -> py::bytes {
@@ -1268,5 +1342,28 @@ PYBIND11_MODULE(_bindings, m) {
                 agent.releaseMemView(reinterpret_cast<nixlMemViewH>(mvh));
             },
             py::arg("mvh"),
+            py::call_guard<py::gil_scoped_release>());
+
+    // The monitor keeps a reference to its agent, so the agent must outlive it
+    completion_monitor.def(py::init<const nixlAgent &>(), py::keep_alive<1, 2>())
+        .def("fd", [](const nixlCompletionMonitor &monitor) { return monitor.fd(); })
+        .def("size", [](const nixlCompletionMonitor &monitor) { return monitor.size(); })
+        .def("_contains",
+             [](const nixlCompletionMonitor &monitor, uintptr_t reqh) {
+                 return monitor.contains(reinterpret_cast<const nixlXferReqH *>(reqh));
+             })
+        .def(
+            "waitAny",
+            [](nixlCompletionMonitor &monitor, int timeout_ms) {
+                return wait_completions(monitor, timeout_ms, true);
+            },
+            py::arg("timeout_ms") = -1,
+            py::call_guard<py::gil_scoped_release>())
+        .def(
+            "waitAll",
+            [](nixlCompletionMonitor &monitor, int timeout_ms) {
+                return wait_completions(monitor, timeout_ms, false);
+            },
+            py::arg("timeout_ms") = -1,
             py::call_guard<py::gil_scoped_release>());
 }

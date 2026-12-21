@@ -59,6 +59,12 @@ def _spelling_hint(name: str, known: Iterable[str]) -> str:
     return " Did you mean " + " or ".join(f"'{m}'" for m in matches) + "?"
 
 
+def _trace_headers(trace: Optional[dict[str, str]]) -> tuple[str, str]:
+    if not trace:
+        return "", ""
+    return trace.get("traceparent", ""), trace.get("baggage", "")
+
+
 class _UnknownBackendError(KeyError):
     """KeyError for a backend name that was not created, with a readable message."""
 
@@ -121,15 +127,24 @@ class nixl_xfer_handle:
         value: Internal handle
     """
 
-    __slots__ = ("_handle", "_agent", "_released")
+    __slots__ = ("_handle", "_agent", "_released", "_monitor")
 
     def __init__(self, agent, value: int):
         self._handle = int(value)
         self._agent = agent
         self._released = False
+        self._monitor: Optional[nixl_completion_monitor] = None
 
     def __repr__(self) -> str:
         return f"nixl_xfer_handle(0x{self._handle:x}, released={self._released})"
+
+    def _set_monitor(self, monitor: Optional[nixl_completion_monitor]) -> None:
+        # A handle keeps its last monitor alive until the release or the next transfer
+        if self._monitor is not None:
+            self._monitor._handles.pop(self._handle, None)
+        self._monitor = monitor
+        if monitor is not None:
+            monitor._handles[self._handle] = self
 
     def release(self):
         """Release the request; on refusal retain it for explicit polling and retry.
@@ -142,6 +157,7 @@ class nixl_xfer_handle:
         if not self._released:
             self._agent.agent.releaseXferReq(self._handle)
             self._released = True
+            self._set_monitor(None)
 
     def __del__(self):
         if not self._released:
@@ -160,6 +176,77 @@ class nixl_xfer_handle:
                 except Exception:
                     pass
                 return
+
+
+class nixl_completion_monitor:
+    """Waits for the completion of transfers without polling each handle.
+
+    A transfer is attached to a monitor by nixl_agent.transfer(handle, monitor=monitor).
+    A wait returns the completed handles and detaches them. The monitor never releases
+    a handle. If a signal interrupts the underlying wait, the wait resumes unless
+    the signal handler raises an exception.
+
+    A monitor must be used by one thread only, which posts, waits for, and releases
+    its transfers. It must stay alive until all attached transfers are released.
+
+    Args:
+        agent: Agent on which the transfers attached to this monitor will be posted.
+    """
+
+    __slots__ = ("_monitor", "_handles")
+
+    def __init__(self, agent: nixl_agent):
+        self._monitor = nixlBind.nixlCompletionMonitor(agent.agent)
+        # Attached handles: they stay alive until a wait returns them
+        self._handles: dict[int, nixl_xfer_handle] = {}
+
+    def fd(self) -> int:
+        """Event file descriptor for poll, epoll or an event loop.
+        It becomes readable when an attached transfer completes. Do not actually read from it,
+        call wait_any(timeout_ms=0) instead.
+        """
+        return self._monitor.fd()
+
+    fileno = fd
+
+    def size(self) -> int:
+        """Number of attached transfers, which no wait has returned yet."""
+        return self._monitor.size()
+
+    def wait_any(self, timeout_ms: int = -1) -> list[tuple[nixl_xfer_handle, str]]:
+        """Wait until at least one attached transfer completes.
+
+        Args:
+            timeout_ms: Time limit in milliseconds. Negative waits without a limit,
+                0 returns all currently completed requests without waiting.
+
+        Returns:
+            List of (handle, state) of all transfers completed so far, where state is
+                "DONE" or "ERR". Empty if the timeout is reached without any transfer completing.
+        """
+        return self._to_handles(self._monitor.waitAny(timeout_ms))
+
+    def wait_all(self, timeout_ms: int = -1) -> list[tuple[nixl_xfer_handle, str]]:
+        """Wait until all attached transfers complete.
+
+        Args:
+            timeout_ms: Time limit in milliseconds. Negative waits without a limit,
+                0 returns what is available without blocking.
+
+        Returns:
+            List of (handle, state) of the completed transfers, where state is "DONE"
+                or "ERR". Empty or partial list of completed transfers if the timeout expires without all transfers completing. Transfers not in the result list stay attached to the monitor.
+        """
+        return self._to_handles(self._monitor.waitAll(timeout_ms))
+
+    def _to_handles(self, completions) -> list[tuple[nixl_xfer_handle, str]]:
+        result = []
+        for value, status in completions:
+            # The handle keeps its monitor: a late completion callback can still signal it
+            handle = self._handles.pop(value)
+            state = "DONE" if status == nixlBind.NIXL_SUCCESS else "ERR"
+            result.append((handle, state))
+        return result
 
 
 # Opaque handle for backend can be just int, as it's not passed to the user
@@ -543,8 +630,11 @@ class nixl_agent:
             agents, "LOCAL" for operations within this agent, "NOTIF" for
             notifications, "TRACE_CONTEXT" for carrying trace context,
             "XFER_CANCEL" for canceling in-flight transfers,
-            "NOTIF_CALLBACK" for delivering notifications to monitors, and
-            "COMPLETION" for reporting transfer completions.
+            "TRANSFORM" for data transformations that require explicit backend selection,
+            "NOTIF_CALLBACK" for delivering notifications to monitors,
+            "COMPLETION" for reporting transfer completions, and
+            "PREP_RAW_DESCS" for zero-copy request preparation, without intermediate
+            descriptor lists.
         """
         if backend not in self.backends:
             logger.warning(
@@ -755,6 +845,9 @@ class nixl_agent:
         notif_msg: bytes = b"",
         backends: list[str] = [],
         skip_desc_merge: bool = False,
+        trace: Optional[dict[str, str]] = None,
+        *,
+        custom_param: bytes = b"",
     ) -> nixl_xfer_handle:
         """Prepare a transfer operation using prep_xfer_dlist handles.
 
@@ -769,7 +862,11 @@ class nixl_agent:
             notif_msg: Optional notification message to send after transfer is done.
                 notif_msg should be bytes, as that is what will be returned to the target, but will work with str too.
             backends: Optional list of backend names to limit which backends NIXL can use.
-            skip_desc_merge: Deprecated: Whether to skip descriptor merging optimization.
+            skip_desc_merge: Whether to skip descriptor merging optimization.
+            trace: Optional W3C trace headers of the caller's span, as OpenTelemetry's inject() writes them into a dict.
+                "traceparent" makes the request's span its child, in its trace, and its sampled flag decides whether the request is traced;
+                "baggage", up to 8192 printable ASCII characters, is recorded with the request's trace and carried to the peer. Other keys are ignored.
+            custom_param: Opaque bytes passed to the selected backend at request creation.
 
         Returns:
             Opaque handle for posting/checking transfer.
@@ -777,6 +874,7 @@ class nixl_agent:
         """
         op = self.nixl_ops[operation]
         handle_list = self._backend_handles(backends)
+        trace_context, trace_baggage = _trace_headers(trace)
 
         handle = self.agent.makeXferReq(
             op,
@@ -787,6 +885,9 @@ class nixl_agent:
             notif_msg,
             handle_list,
             skip_desc_merge,
+            trace_context,
+            trace_baggage,
+            custom_param=custom_param,
         )
 
         return nixl_xfer_handle(self, handle)
@@ -799,6 +900,9 @@ class nixl_agent:
         remote_agent: Union[str, bytes],
         notif_msg: bytes = b"",
         backends: list[str] = [],
+        trace: Optional[dict[str, str]] = None,
+        *,
+        custom_param: bytes = b"",
     ) -> nixl_xfer_handle:
         """Initialize a transfer operation. This is a combined API, to create a transfer request
         from two descriptor lists, where NIXL prepares the descriptor lists and then the transfer.
@@ -814,6 +918,10 @@ class nixl_agent:
             notif_msg: Optional notification message.
                 notif_msg should be bytes, as that is what will be returned to the target, but will work with str too.
             backends: Optional list of backend names to limit which backends NIXL can use.
+            trace: Optional W3C trace headers of the caller's span, as OpenTelemetry's inject() writes them into a dict.
+                "traceparent" makes the request's span its child, in its trace, and its sampled flag decides whether the request is traced;
+                "baggage", up to 8192 printable ASCII characters, is recorded with the request's trace and carried to the peer. Other keys are ignored.
+            custom_param: Opaque bytes passed to the selected backend at request creation.
 
         Returns:
             Opaque handle for posting/checking transfer.
@@ -821,14 +929,29 @@ class nixl_agent:
         """
         op = self.nixl_ops[operation]
         handle_list = self._backend_handles(backends)
+        trace_context, trace_baggage = _trace_headers(trace)
 
         handle = self.agent.createXferReq(
-            op, local_descs, remote_descs, remote_agent, notif_msg, handle_list
+            op,
+            local_descs,
+            remote_descs,
+            remote_agent,
+            notif_msg,
+            handle_list,
+            trace_context,
+            trace_baggage,
+            custom_param=custom_param,
         )
 
         return nixl_xfer_handle(self, handle)
 
-    def transfer(self, handle: nixl_xfer_handle, notif_msg: bytes = b"") -> str:
+    def transfer(
+        self,
+        handle: nixl_xfer_handle,
+        notif_msg: bytes = b"",
+        monitor: Optional[nixl_completion_monitor] = None,
+        trace: Optional[dict[str, str]] = None,
+    ) -> str:
         """Initiate a data transfer operation.
         After calling this, the transfer state can be checked asynchronously till completion.
         In case of small transfers that are completed as part of the call itself, return value
@@ -838,11 +961,30 @@ class nixl_agent:
             handle: Handle to the transfer operation, from make_prepped_xfer, or initialize_xfer.
             notif_msg: Optional notification message can be specified or updated per transfer call.
                 notif_msg should be bytes, as that is what will be returned to the target, but will work with str too.
+            monitor: Optional completion monitor to attach the transfer to, also when it is
+                completed as part of the call itself.
+            trace: Optional W3C trace headers of the caller's span for this post alone, as OpenTelemetry's inject() writes them into a dict.
+                "traceparent" makes the post's span its child; without "baggage" the post takes the request's. Other keys are ignored.
+                It does not change which notification is sent.
 
         Returns:
             Status of the transfer operation ("DONE", "PROC", or "ERR").
         """
-        status = self.agent.postXferReq(handle._handle, notif_msg)
+        trace_context, trace_baggage = _trace_headers(trace)
+        native_monitor = monitor._monitor if monitor is not None else None
+        try:
+            status = self.agent.postXferReq(
+                handle._handle, notif_msg, native_monitor, trace_context, trace_baggage
+            )
+        except BaseException:
+            # The post failed, or a signal handler raised after it: follow the C++ state
+            prev = handle._monitor
+            if monitor is not None and monitor._monitor._contains(handle._handle):
+                handle._set_monitor(monitor)
+            elif prev is not None and not prev._monitor._contains(handle._handle):
+                prev._handles.pop(handle._handle, None)
+            raise
+        handle._set_monitor(monitor)
         if status == nixlBind.NIXL_SUCCESS:
             return "DONE"
         elif status == nixlBind.NIXL_IN_PROG:
@@ -897,8 +1039,8 @@ class nixl_agent:
 
         Returns:
             nixlXferTraceInfo object, or None if the request has no trace identity, such as
-            when no tracing backend was active at its creation, if its latest post was not
-            recorded, or if the handle was released.
+            when no tracing backend was active at its creation or the request is unsampled,
+            if its latest post was not recorded, or if the handle was released.
         """
         if handle._released:
             return None
@@ -1107,6 +1249,7 @@ class nixl_agent:
         remote_agent_name: Union[str, bytes],
         notif_msg: bytes,
         backend: Optional[str] = None,
+        trace: Optional[dict[str, str]] = None,
     ):
         """Send a standalone notification to a remote agent, not bound to a transfer.
 
@@ -1115,11 +1258,23 @@ class nixl_agent:
             notif_msg: Message to send, it will be received as bytes.
                 notif_msg should be bytes, as that is what will be returned to the target, but will work with str too.
             backends: Optional a backend name to use to send the notifications.
+            trace: Optional W3C trace headers of the caller's span, as OpenTelemetry's inject() writes them into a dict.
+                "traceparent" makes the notification's span its child, and the receiver records the notification under it;
+                "baggage" is recorded with the notification's trace and carried to the receiver. Other keys are ignored.
         """
+        trace_context, trace_baggage = _trace_headers(trace)
         if backend is None:
-            self.agent.genNotif(remote_agent_name, notif_msg)
+            self.agent.genNotif(
+                remote_agent_name, notif_msg, [], trace_context, trace_baggage
+            )
         else:
-            self.agent.genNotif(remote_agent_name, notif_msg, self.backends[backend])
+            self.agent.genNotif(
+                remote_agent_name,
+                notif_msg,
+                [self.backends[backend]],
+                trace_context,
+                trace_baggage,
+            )
 
     def get_agent_metadata(self) -> bytes:
         """Get the full metadata of the local agent.

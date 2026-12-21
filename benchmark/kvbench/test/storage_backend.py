@@ -208,6 +208,7 @@ class FilesystemBackend(StorageBackend):
         use_direct_io: bool = False,
         block_size: int = 0,
         backend_params: Optional[Dict[str, str]] = None,
+        refresh_reused_read_region: bool = False,
     ):
         """Initialize filesystem backend.
 
@@ -222,7 +223,12 @@ class FilesystemBackend(StorageBackend):
                         I/O concurrency across nconnect sessions.
             backend_params: Optional dict of backend-specific params (e.g.,
                            {"use_uring": "true"} for io_uring).
+            refresh_reused_read_region: Rewrite the read region of a reused
+                        file of the right size with the rank's prefill byte.
+                        Only --verify-buffers needs it; off, reruns skip the
+                        prefill as before.
         """
+        self.refresh_reused_read_region = refresh_reused_read_region
         self._agent = agent
         self._base_path = Path(base_path)
         self._nixl_backend = nixl_backend
@@ -268,14 +274,7 @@ class FilesystemBackend(StorageBackend):
         )
 
         with open(file_path, "wb") as f:
-            if read_size > 0:
-                chunk_size = min(8 * 1024 * 1024, read_size)
-                chunk = bytes([rank % 256]) * chunk_size
-                written = 0
-                while written < read_size:
-                    to_write = min(chunk_size, read_size - written)
-                    f.write(chunk[:to_write])
-                    written += to_write
+            self._write_read_region(f, read_size, rank)
 
             if file_size > read_size:
                 try:
@@ -286,6 +285,20 @@ class FilesystemBackend(StorageBackend):
             f.flush()
             os.fsync(f.fileno())
 
+    @staticmethod
+    def _write_read_region(f, read_size: int, rank: int) -> None:
+        """Fill the first read_size bytes of open file f with the rank's byte."""
+        if read_size <= 0:
+            return
+        f.seek(0)
+        chunk_size = min(8 * 1024 * 1024, read_size)
+        chunk = bytes([rank % 256]) * chunk_size
+        written = 0
+        while written < read_size:
+            to_write = min(chunk_size, read_size - written)
+            f.write(chunk[:to_write])
+            written += to_write
+
     def _ensure_file(
         self, file_path: Path, file_size: int, read_size: int, rank: int
     ) -> None:
@@ -294,11 +307,24 @@ class FilesystemBackend(StorageBackend):
         prepare() may be re-run with the same storage_path but different
         read_size/write_size. Reusing a file whose on-disk size no longer
         matches the region we are about to register would register the wrong
-        size/layout, so recreate it when the size differs.
+        size/layout, so recreate it when the size differs. With
+        refresh_reused_read_region, a reused file of the right size gets its
+        read region prefilled again.
         """
         if file_path.exists():
             existing_size = file_path.stat().st_size
             if existing_size == file_size:
+                if not self.refresh_reused_read_region:
+                    return
+                # Same size does not mean same read/write split: an earlier
+                # run with a smaller read_size wrote other ranks' data past its
+                # own read region, which may now fall inside ours. Rewrite the
+                # read region so reads return this rank's prefill byte, as on a
+                # fresh file (and as --verify-buffers expects).
+                with open(file_path, "r+b") as f:
+                    self._write_read_region(f, read_size, rank)
+                    f.flush()
+                    os.fsync(f.fileno())
                 return
             logger.warning(
                 "Recreating storage file %s: existing size %d != expected %d",
