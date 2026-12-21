@@ -215,9 +215,13 @@ nixl_status_t
 nixlUcxChunkBackendReqH::status() {
     // Read before the shared status: a failed chunk stores its status before it decrements
     const bool last = sharedState_->pendingReqs.load() == 1;
-    // First check if entire request was cancelled or failed
+    // Stop only if the entire request was released. Do not stop on a failure of
+    // another chunk: UCX can't cancel RMA operations, so keep progressing until
+    // this chunk's operations (including the ones still in the UCX pending
+    // queue) are completed or failed by UCX, otherwise they may access user
+    // buffers after the request is reported failed.
     const nixl_status_t status = sharedState_->status.load();
-    if (status != NIXL_SUCCESS) {
+    if (status == NIXL_ERR_NOT_FOUND) {
         return status;
     }
 
@@ -228,8 +232,13 @@ nixlUcxChunkBackendReqH::status() {
     }
 
     if (last) {
-        setNotif(std::exchange(sharedState_->notif, {}));
-        sendNotif();
+        if (sharedState_->status.load() == NIXL_SUCCESS) {
+            setNotif(std::exchange(sharedState_->notif, {}));
+            sendNotif();
+            return NIXL_IN_PROG;
+        }
+        // Don't notify the remote side of a failed transfer
+        return ret;
     }
 
     return NIXL_IN_PROG;
