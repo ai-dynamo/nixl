@@ -1190,6 +1190,30 @@ def expected_mode(
     return "direct" if one_domain else "hybrid"
 
 
+def check_consecutive_dispatches_and_combines(case: Case, phase: List[int]) -> None:
+    buffer = case.buffer
+    # Keep both batches live without reusing the zero-copy slot.
+    n = min(case.num_max_tokens_per_rank, 1024)
+    # Round-robin from the next domain so even one token per rank exercises RDMA.
+    ranks = sorted(phase, key=rank_mapping(buffer).__getitem__)
+    _, scaleup_mask = buffer._get_topology_masks()
+    start = ranks.index(buffer.world_rank) + scaleup_mask.bit_count()
+    dst = torch.tensor(ranks)[(start + torch.arange(n)) % len(ranks)]
+    topk_idx = torch.full((n, case.num_topk), -1, dtype=runtime_ep.topk_idx_t)
+    topk_idx[:, 0] = dst * buffer.num_experts_per_rank
+
+    batches = []
+    for value in (1, 2):
+        x = torch.full((n, case.hidden), value, dtype=torch.bfloat16)
+        recv, _, _, handle, _ = buffer.dispatch(x, topk_idx, num_max_tokens_per_rank=n)
+        assert torch.equal(recv, x), f"Consecutive dispatch {value} returned wrong data"
+        batches.append((x, recv, handle))
+
+    for i, (x, recv, handle) in enumerate(batches, 1):
+        combined, _ = buffer.combine(recv, handle)
+        assert torch.equal(combined, x), f"Consecutive combine {i} returned wrong data"
+
+
 def run_api_cases(case: Case, phase_idx: int, phase: List[int], phase_tag: str) -> None:
     buffer = case.buffer
     me = buffer.world_rank
@@ -1225,6 +1249,8 @@ def run_api_cases(case: Case, phase_idx: int, phase: List[int], phase_tag: str) 
     )
 
     buffer.deterministic = False
+    if case.dtype == "bf16" and buffer._get_mode() == "hybrid":
+        check_consecutive_dispatches_and_combines(case, phase)
     run_eager(
         small,
         phase_idx,
