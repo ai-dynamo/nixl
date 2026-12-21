@@ -96,6 +96,7 @@ gtest_sources = [
     'md_manager.cpp',
     'metadata_worker.cpp',
     'notif_callbacks.cpp',
+    'completion_monitor.cpp',
     'common.cpp',
     'query_mem.cpp',
     'serdes_test.cpp',

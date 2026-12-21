@@ -21,44 +21,61 @@
 #include <string>
 
 class xferBenchRT {
-    private:
-        int size;
-        int rank;
-    protected:
-        void setSize(int s) { size = s; };
-        void setRank(int r) { rank = r; };
-    public:
-        virtual ~xferBenchRT() = default;
+private:
+    int size;
+    int rank;
 
-        int getSize() const;
-        int getRank() const;
-        virtual int sendInt(int *buffer, int dest_rank) = 0;
-        virtual int recvInt(int *buffer, int src_rank) = 0;
-        virtual int broadcastInt(int *buffer, size_t count, int root_rank) = 0;
-        virtual int sendChar(char *buffer, size_t count, int dest_rank) = 0;
-        virtual int recvChar(char *buffer, size_t count, int src_rank) = 0;
-        virtual int reduceSumDouble(double *local_value, double *global_value, int dest_rank) = 0;
+protected:
+    void
+    setSize(int s) {
+        size = s;
+    };
 
-        // Add a barrier function to synchronize all processes
-        virtual int
-        barrier(const std::string &barrier_id, const bool finishing = false) = 0;
+    void
+    setRank(int r) {
+        rank = r;
+    };
 
-        // Check if all peer processes are still alive; returns true by default
-        [[nodiscard]] virtual bool
-        areAllPeersAlive() {
-            return true;
-        }
+public:
+    virtual ~xferBenchRT() = default;
 
-        // Check if the keepalive lease is still valid; returns true by default
-        [[nodiscard]] virtual bool
-        checkKeepAlive() {
-            return true;
-        }
+    int
+    getSize() const;
+    int
+    getRank() const;
+    virtual int
+    sendInt(int *buffer, int dest_rank) = 0;
+    virtual int
+    recvInt(int *buffer, int src_rank) = 0;
+    virtual int
+    broadcastInt(int *buffer, size_t count, int root_rank) = 0;
+    virtual int
+    sendChar(char *buffer, size_t count, int dest_rank) = 0;
+    virtual int
+    recvChar(char *buffer, size_t count, int src_rank) = 0;
+    virtual int
+    reduceSumDouble(double *local_value, double *global_value, int dest_rank) = 0;
 
-        // Best-effort cleanup of runtime state (e.g. etcd keys) before a
-        // forced exit that bypasses normal destructors.
-        virtual void
-        cleanupForExit() {}
+    // Add a barrier function to synchronize all processes
+    virtual int
+    barrier(const std::string &barrier_id, const bool finishing = false) = 0;
+
+    // Check if all peer processes are still alive; returns true by default
+    [[nodiscard]] virtual bool
+    areAllPeersAlive() {
+        return true;
+    }
+
+    // Check if the keepalive lease is still valid; returns true by default
+    [[nodiscard]] virtual bool
+    checkKeepAlive() {
+        return true;
+    }
+
+    // Best-effort cleanup of runtime state (e.g. etcd keys) before a
+    // forced exit that bypasses normal destructors.
+    virtual void
+    cleanupForExit() {}
 };
 
 #endif // NIXL_BENCHMARK_NIXLBENCH_SRC_RUNTIME_RUNTIME_H

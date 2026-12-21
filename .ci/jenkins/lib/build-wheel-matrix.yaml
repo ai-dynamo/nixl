@@ -17,14 +17,14 @@
 # User Usage: Full image build via build-container.sh (same script, different invocation)
 #
 # =============================================================================
-# vLLM/SGLang NIXL disaggregation sanity (aarch64 only)
+# vLLM/SGLang NIXL disaggregation sanity (x86_64 only)
 # =============================================================================
-# The aarch64 branch (build-wheel-sanity-helper) builds the wheels once (reusing the cached
+# The x86_64 branch (build-wheel-sanity-helper) builds the wheels once (reusing the cached
 # wheel_base), then splits per framework: layer them onto the pinned framework base image
 # (built by the ci-demo runs_on_dockers mechanic from .ci/dockerfiles/Dockerfile.{vllm,sglang}-base)
 # while both SLURM allocations are requested, then run a 1-prefill/1-decode NIXL
-# KV-transfer sanity per framework in parallel on the gb200nvl72_ci partition of the
-# dlcluster SLURM cluster (Grace-Blackwell GB200 = aarch64). The x86_64 wheels build in the
+# KV-transfer sanity per framework in parallel on the kaze SLURM partition (x86_64),
+# reached via scctl like mizu. The aarch64 wheels build in the
 # upstream `manylinux` runner (wheel-only, no sanity). The test model weights are pulled at
 # runtime (not baked into the base image) to keep image pulls fast.
 #
@@ -110,15 +110,15 @@ pipeline_on_image_build:
 # =============================================================================
 # Docker Build Configuration
 # =============================================================================
-# x86_64 wheels build in the upstream `manylinux` runner (podman-in-container). The aarch64
-# helper (Dockerfile.build_helper: podman + openssh-client for the SSH SLURM allocation)
-# builds the aarch64 wheels once AND runs both framework sanities as parallel steps.
+# aarch64 wheels build in the upstream `manylinux` runner (podman-in-container). The x86_64
+# helper (Dockerfile.build_helper: podman + scctl for the SLURM allocation)
+# builds the x86_64 wheels once AND runs both framework sanities as parallel steps.
 # wheel_base is a cached deps image (no step selects it — built per-arch by ci-demo when
 # Dockerfile.manylinux changes and reused via --wheel-base-image). The vLLM/SGLang base
 # images (category 'tool') are built + pushed by ci-demo, no steps run in them, and only
 # rebuilt when their Dockerfile changes or CI_IMAGE_TAG is bumped.
 runs_on_dockers:
-  - { name: "manylinux", url: "quay.io/podman/stable:v5.7.1", privileged: true, arch: 'x86_64' }
+  - { name: "manylinux", url: "quay.io/podman/stable:v5.7.1", privileged: true, arch: 'aarch64' }
   # wheel_base: built and pushed by CI-demo when Dockerfile.manylinux changes.
   # No step selects this container, so it is never used as a runner — only as a cached deps image.
   # name/tag cannot use matrix axes (${arch}); arch is handled by ci-demo per node.
@@ -133,13 +133,13 @@ runs_on_dockers:
      file: '.ci/dockerfiles/Dockerfile.build_helper',
      name: 'build-wheel-sanity-helper',
      tag: "${CI_IMAGE_TAG}",
-     arch: 'aarch64'
+     arch: 'x86_64'
     }
   - {
      file: '.ci/dockerfiles/Dockerfile.vllm-base',
      name: 'vllm-nixl-base',
      tag: "${CI_IMAGE_TAG}",
-     arch: 'aarch64',
+     arch: 'x86_64',
      category: 'tool',
      build_args: '--build-arg MODEL_ID=${SANITY_MODEL_ID}'
     }
@@ -147,7 +147,7 @@ runs_on_dockers:
      file: '.ci/dockerfiles/Dockerfile.sglang-base',
      name: 'sglang-nixl-base',
      tag: "${CI_IMAGE_TAG}",
-     arch: 'aarch64',
+     arch: 'x86_64',
      category: 'tool',
      build_args: '--build-arg MODEL_ID=${SANITY_MODEL_ID}'
     }
@@ -193,7 +193,7 @@ env:
   # Per-PR sanity images: <registry_host><registry_path>/pr/<arch>/<fw>-nixl:<BUILD_NUMBER>
   PR_REGISTRY: "${registry_host}${registry_path}"
   # Test model: pulled at runtime by the sanity script (not baked) and the gsm8k accuracy floor model.
-  # Qwen3-8B clears gsm8k >0.9 with margin (1.7B hovers near the old 0.55 gate); on GB200 the
+  # Qwen3-8B clears gsm8k >0.9 with margin (1.7B hovers near the old 0.55 gate); the
   # extra ~12GB download/load costs only a few minutes and buys a much cleaner accuracy signal.
   SANITY_MODEL_ID: "Qwen/Qwen3-8B"
   # Internal HuggingFace mirror the sanity script prefetches the model through. Pulling from
@@ -204,21 +204,17 @@ env:
   # .ci/dockerfiles/Dockerfile.{vllm,sglang}-base and not restated here: an
   # override at this level silently won over the Dockerfile, so the upgrade in
   # #2073 never reached CI.
-  # SLURM (dlcluster gb200nvl72_ci) — sanity test only, aarch64. Accessed over SSH to the
-  # dlcluster head node (svc-nixl-ssh_key), same partition/account/mechanism as the
-  # nixl-ci-dl-gpu job. (gb300nvl72_ci works too but its queue is much busier.)
+  # SLURM (kaze) — sanity test only, x86_64. Accessed via scctl (svc-nixl-scctl),
+  # same mechanism as the nixl-ci-gpu job on mizu.
   SLURM_NODES: 1
-  SLURM_PARTITION: gb200nvl72_ci
-  SLURM_HEAD_NODE: dlcluster.nvidia.com
-  SLURM_HEAD_USER: svc-nixl
-  SLURM_ACCOUNT: oberon-gb-ci
-  # Without a GPU count the site plugin forces exclusive mode (whole idle node)
+  SLURM_PARTITION: kaze
+  SLURM_HEAD_NODE: scctl
   SLURM_GRES: gpu:2
   SLURM_MEM: 128G
   SLURM_MINCPUS: 24
   SLURM_JOB_TIMEOUT: '02:00:00'
   SLURM_IMMEDIATE_TIMEOUT: "14400"
-  SSH_CREDENTIALS_ID: 'svc-nixl-ssh_key'
+  SCCTL_CREDENTIALS_ID: 'svc-nixl-scctl'
   JOB_ID_FILE_ROOT: "/mnt/pvc/${JOB_BASE_NAME}"
   STORAGE_DRIVER: overlay
   # UCX spcx plugin: compiled by nixl-ci-compile-ucx-plugin (which owns the build
@@ -257,7 +253,7 @@ pipeline_start:
 
 steps:
   # =============================================================================
-  # Step 1a: Environment Preparation — wheel builder (x86_64 manylinux runner)
+  # Step 1a: Environment Preparation — wheel builder (aarch64 manylinux runner)
   # =============================================================================
   # podman/stable runs as root; deps are pre-cached in wheel_base so no host-network
   # egress workaround is needed here.
@@ -274,7 +270,7 @@ steps:
       echo "$ARTIFACTORY_TOKEN" | .ci/scripts/registry-login.sh "https://${registry_host}" "$ARTIFACTORY_USER"
 
   # =============================================================================
-  # Step 1b: Environment Preparation — sanity helpers (aarch64 build_helper)
+  # Step 1b: Environment Preparation — sanity helpers (x86_64 build_helper)
   # =============================================================================
   # build_helper runs as the svc-nixl user (with NOPASSWD sudo); the per-PR sanity image
   # build (contrib/Dockerfile.{vllm,sglang}: apt/curl/pip) needs egress, so default podman
@@ -301,8 +297,8 @@ steps:
   # Step 2: Python Wheel Generation
   # =============================================================================
   # Create distributable Python wheels that bundle native libraries. Runs in both branches:
-  # the x86_64 manylinux runner produces the x86_64 wheels, and the aarch64 helper the
-  # aarch64 wheels both sanities test. --wheel-base-image reuses the cached deps image so
+  # the aarch64 manylinux runner produces the aarch64 wheels, and the x86_64 helper the
+  # x86_64 wheels both sanities test. --wheel-base-image reuses the cached deps image so
   # only the wheel stage compiles.
   - name: Build Wheel
     containerSelector: "{name: 'manylinux|build-wheel-sanity-helper'}"
@@ -326,7 +322,7 @@ steps:
         --ucx-spcx-plugin-install "${SPCX_STAGING_DIR}/${arch}"
 
   # =============================================================================
-  # vLLM/SGLang sanity (aarch64 helper)
+  # vLLM/SGLang sanity (x86_64 helper)
   # =============================================================================
   # ci-demo runs consecutive `parallel: true` steps as one group, which ends only at the
   # next non-parallel step. The disabled Barrier steps end a group without running or
@@ -372,15 +368,13 @@ steps:
     args:
       partition: "${SLURM_PARTITION}"
       headNode: "${SLURM_HEAD_NODE}"
-      headUser: "${SLURM_HEAD_USER}"
       nodes: "${SLURM_NODES}"
       jobTimeout: "${SLURM_JOB_TIMEOUT}"
       immediateTimeout: "${SLURM_IMMEDIATE_TIMEOUT}"
       jobName: "${JOB_BASE_NAME}-vllm-${BUILD_NUMBER}"
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_vllm_${BUILD_NUMBER}.txt"
-      credentialsId: "${SSH_CREDENTIALS_ID}"
+      credentialsId: "${SCCTL_CREDENTIALS_ID}"
       extraArgs: [
-        "--account=${SLURM_ACCOUNT}",
         "--gres=${SLURM_GRES}",
         "--mem=${SLURM_MEM}",
         "--mincpus=${SLURM_MINCPUS}"
@@ -395,15 +389,13 @@ steps:
     args:
       partition: "${SLURM_PARTITION}"
       headNode: "${SLURM_HEAD_NODE}"
-      headUser: "${SLURM_HEAD_USER}"
       nodes: "${SLURM_NODES}"
       jobTimeout: "${SLURM_JOB_TIMEOUT}"
       immediateTimeout: "${SLURM_IMMEDIATE_TIMEOUT}"
       jobName: "${JOB_BASE_NAME}-sglang-${BUILD_NUMBER}"
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_sglang_${BUILD_NUMBER}.txt"
-      credentialsId: "${SSH_CREDENTIALS_ID}"
+      credentialsId: "${SCCTL_CREDENTIALS_ID}"
       extraArgs: [
-        "--account=${SLURM_ACCOUNT}",
         "--gres=${SLURM_GRES}",
         "--mem=${SLURM_MEM}",
         "--mincpus=${SLURM_MINCPUS}"
@@ -426,9 +418,8 @@ steps:
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_vllm_${BUILD_NUMBER}.txt"
       testScript: "hostname; nvidia-smi -L || echo no-gpu-visible; df -h /"
       headNode: "${SLURM_HEAD_NODE}"
-      headUser: "${SLURM_HEAD_USER}"
       dockerImage: "${registry_host}#${registry_path}/pr/${arch}/vllm-nixl:${BUILD_NUMBER}"
-      credentialsId: "${SSH_CREDENTIALS_ID}"
+      credentialsId: "${SCCTL_CREDENTIALS_ID}"
       containerName: "nixl-vs-vllm-${BUILD_NUMBER}"
 
   - name: Sync SGLang Container Image
@@ -442,9 +433,8 @@ steps:
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_sglang_${BUILD_NUMBER}.txt"
       testScript: "hostname; nvidia-smi -L || echo no-gpu-visible; df -h /"
       headNode: "${SLURM_HEAD_NODE}"
-      headUser: "${SLURM_HEAD_USER}"
       dockerImage: "${registry_host}#${registry_path}/pr/${arch}/sglang-nixl:${BUILD_NUMBER}"
-      credentialsId: "${SSH_CREDENTIALS_ID}"
+      credentialsId: "${SCCTL_CREDENTIALS_ID}"
       containerName: "nixl-vs-sglang-${BUILD_NUMBER}"
 
   - name: Barrier
@@ -462,7 +452,7 @@ steps:
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_vllm_${BUILD_NUMBER}.txt"
       # Seed the port block per build and framework so the two sanity jobs of a build never
       # share one, and rerun on a server port collision (a probed port is not held until the
-      # server binds it, minutes later). Kept on one line: the head node's shell is tcsh.
+      # server binds it, minutes later). Kept on one line: the remote login shell may be tcsh.
       testScript: >-
         set -o pipefail;
         export CI_CONCURRENT_ID=$((2 * ${BUILD_NUMBER}));
@@ -472,9 +462,8 @@ steps:
         echo "[sanity] port collision, retrying on new ports";
         done; exit 1
       headNode: "${SLURM_HEAD_NODE}"
-      headUser: "${SLURM_HEAD_USER}"
       dockerImage: "${registry_host}#${registry_path}/pr/${arch}/vllm-nixl:${BUILD_NUMBER}"
-      credentialsId: "${SSH_CREDENTIALS_ID}"
+      credentialsId: "${SCCTL_CREDENTIALS_ID}"
       containerName: "nixl-vs-vllm-${BUILD_NUMBER}"
 
   - name: Run SGLang sanity
@@ -495,13 +484,12 @@ steps:
         echo "[sanity] port collision, retrying on new ports";
         done; exit 1
       headNode: "${SLURM_HEAD_NODE}"
-      headUser: "${SLURM_HEAD_USER}"
       dockerImage: "${registry_host}#${registry_path}/pr/${arch}/sglang-nixl:${BUILD_NUMBER}"
-      credentialsId: "${SSH_CREDENTIALS_ID}"
+      credentialsId: "${SCCTL_CREDENTIALS_ID}"
       containerName: "nixl-vs-sglang-${BUILD_NUMBER}"
 
-# Release the SLURM allocations. Runs from the build-wheel-sanity-helper branch (it has the
-# SSH client + key; the manylinux runner does not); stopAllForBuild scans the shared PVC
+# Release the SLURM allocations. Runs from the build-wheel-sanity-helper branch (it has
+# scctl; the manylinux runner does not); stopAllForBuild scans the shared PVC
 # job-id dir, so it cleans up both framework allocations.
 pipeline_stop:
   containerSelector: "{name: 'build-wheel-sanity-helper'}"
@@ -510,9 +498,8 @@ pipeline_stop:
   module: slurmCI
   run: stopAllForBuild
   args:
-    credentialsId: "${SSH_CREDENTIALS_ID}"
+    credentialsId: "${SCCTL_CREDENTIALS_ID}"
     headNode: "${SLURM_HEAD_NODE}"
-    headUser: "${SLURM_HEAD_USER}"
     jobIdDir: "${JOB_ID_FILE_ROOT}"
 
 # =============================================================================

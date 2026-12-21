@@ -2596,34 +2596,32 @@ xferMetricStats::avg() const {
     return std::accumulate(samples.begin(), samples.end(), 0.0) / samples.size();
 }
 
+// Nearest-rank percentile: the sorted sample at index ceil(pct * n / 100) - 1, in integer math so
+// that e.g. p90 of 10 samples is the 9th, not the max (same definition as kvbench).
 double
-xferMetricStats::p90() {
+xferMetricStats::nearestRank(size_t pct) {
     if (samples.empty()) {
         return 0;
     }
     std::sort(samples.begin(), samples.end());
-    size_t index = samples.size() * 0.9;
-    return samples[std::min(index, samples.size() - 1)];
+    const size_t n = samples.size();
+    const size_t rank = (pct * n + 99) / 100;
+    return samples[std::min(std::max<size_t>(rank, 1), n) - 1];
+}
+
+double
+xferMetricStats::p90() {
+    return nearestRank(90);
 }
 
 double
 xferMetricStats::p95() {
-    if (samples.empty()) {
-        return 0;
-    }
-    std::sort(samples.begin(), samples.end());
-    size_t index = samples.size() * 0.95;
-    return samples[std::min(index, samples.size() - 1)];
+    return nearestRank(95);
 }
 
 double
 xferMetricStats::p99() {
-    if (samples.empty()) {
-        return 0;
-    }
-    std::sort(samples.begin(), samples.end());
-    size_t index = samples.size() * 0.99;
-    return samples[std::min(index, samples.size() - 1)];
+    return nearestRank(99);
 }
 
 void
