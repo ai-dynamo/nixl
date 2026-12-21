@@ -468,6 +468,21 @@ namespace agent {
         }
 
         [[nodiscard]] std::vector<std::string>
+        recordLines(std::string_view name) const {
+            std::vector<std::string> lines;
+            std::ifstream file(trace_file_);
+            for (std::string line; std::getline(file, line);) {
+                std::istringstream fields(line);
+                std::string agent;
+                std::string record;
+                if ((fields >> agent >> record) && (record == name)) {
+                    lines.push_back(std::move(line));
+                }
+            }
+            return lines;
+        }
+
+        [[nodiscard]] std::vector<std::string>
         recordNames() const {
             std::vector<std::string> names;
             std::ifstream file(trace_file_);
@@ -874,8 +889,10 @@ namespace agent {
                     testing::ElementsAre(
                         testing::AllOf(postedAs(req, 1),
                                        withStatus(NIXL_ERR_REMOTE_DISCONNECT),
-                                       testing::Contains("nixl.backend_status_code=-25"),
-                                       testing::Contains("nixl.backend_status_name=Connection"))));
+                                       testing::Contains("nixl.backend_status_code=-25"))));
+        EXPECT_THAT(recordLines("nixl::xfer.error"),
+                    testing::ElementsAre(testing::ContainsRegex(
+                        " nixl\\.backend_status_name=Connection reset( |$)")));
         EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
     }
 

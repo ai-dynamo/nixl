@@ -632,7 +632,7 @@ ninja -C build test/gtest/unit/unit test/gtest/gtest test/gtest/ucx_trace_receiv
 
 The two-process test starts its receiver agent as a separate executable,
 `ucx_trace_receiver`, which is built and installed next to `gtest`, and checks the
-spans both agents record against the sender's request. Seventeen single-process tests
+spans both agents record against the sender's request. Eighteen single-process tests
 in the same suite check the phases. Transfers to the agent itself, on the default and the
 thread-pool engine, record `nixl::submit` and `nixl::wire.submitted` once per post and
 `nixl::notif.sent` once per notifying post. A transfer split across the thread-pool

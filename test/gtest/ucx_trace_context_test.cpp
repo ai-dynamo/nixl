@@ -80,9 +80,11 @@ constexpr const char *untraced_name = "untraced";
 constexpr const char *unsplit_name = "unsplit";
 constexpr const char *default_engine_name = "default_engine";
 constexpr size_t split_desc_count = 2;
-constexpr std::array<const char *, 3> sender_phases{"nixl::submit",
+constexpr std::array<const char *, 5> sender_phases{"nixl::submit",
                                                     "nixl::wire.submitted",
-                                                    "nixl::notif.sent"};
+                                                    "nixl::wire.completed",
+                                                    "nixl::notif.sent",
+                                                    "nixl::wire.inflight.write"};
 constexpr std::uint64_t tagged_request_id = 0x8090a0b0c0d0e0f0;
 constexpr std::uint64_t tagged_execution = 0x0102030405060708;
 constexpr std::string_view tagged_request_bytes =

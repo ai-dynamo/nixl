@@ -89,6 +89,8 @@ public:
         const nixl_status_t status = ep_->flushEp(req, need_cb ? flushCb : nullptr, this, &failure);
         if (need_cb && (status == NIXL_SUCCESS)) {
             flushCb(nullptr, UCS_OK, this);
+        } else if (status < 0) {
+            reportPhase(nixl_trace_phase_t::WIRE_COMPLETED, status);
         }
 
         return append(status, req, failure);
@@ -144,7 +146,8 @@ public:
     status() {
         if (requests_.empty()) {
             /* No pending transmissions */
-            if (notifStatus_ && (notifStatus_->load(std::memory_order_relaxed) == NIXL_IN_PROG)) {
+            if (notifStatus_ &&
+                (notifStatus_->status.load(std::memory_order_relaxed) == NIXL_IN_PROG)) {
                 worker_->progressLoop();
             }
             return notifStatus();
@@ -237,10 +240,8 @@ protected:
             reportPhase(nixl_trace_phase_t::NOTIF_SENT);
         }
         if (status != NIXL_IN_PROG) {
-            if (status != NIXL_SUCCESS) {
-                noteFailure(failure);
-            }
-            notifStatus_->store(status);
+            notifStatus_->failure.store(failure, std::memory_order_relaxed);
+            notifStatus_->status.store(status);
         }
         return status;
     }
@@ -273,11 +274,12 @@ private:
             return NIXL_SUCCESS;
         }
 
-        const nixl_status_t status = notifStatus_->load(std::memory_order_acquire);
+        const nixl_status_t status = notifStatus_->status.load(std::memory_order_acquire);
         if ((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG)) {
             return status;
         }
 
+        noteFailure(notifStatus_->failure.load(std::memory_order_relaxed));
         return checkConnection(status);
     }
 

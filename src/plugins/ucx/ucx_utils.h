@@ -64,7 +64,12 @@ using nixlUcxReq = void *;
 
 namespace nixl::ucx {
 // Final status of an AM send, in progress until the send completes
-using amSendStatus = std::atomic<nixl_status_t>;
+struct amSendStatus {
+    explicit amSendStatus(nixl_status_t initial) noexcept : status(initial) {}
+
+    std::atomic<nixl_status_t> status;
+    std::atomic<ucs_status_t> failure = UCS_OK;
+};
 } // namespace nixl::ucx
 
 class nixlBackendReqCallback;

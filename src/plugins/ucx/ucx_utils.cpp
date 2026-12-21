@@ -326,7 +326,8 @@ nixlUcxEp::sendAmCallback(void *request, ucs_status_t status, void *user_data) {
         callback->completed(final_status);
     }
     if (send_status) {
-        send_status->store(final_status);
+        send_status->failure.store(status, std::memory_order_relaxed);
+        send_status->status.store(final_status);
     }
 }
 

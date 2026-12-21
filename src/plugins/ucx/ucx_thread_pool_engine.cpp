@@ -276,7 +276,8 @@ nixlUcxChunkBackendReqH::status() {
 
 void
 nixlUcxChunkBackendReqH::reportPhase(nixl_trace_phase_t phase, nixl_status_t status) noexcept {
-    if (!sharedState_->hasCallback.load(std::memory_order_relaxed)) {
+    if ((phase == nixl_trace_phase_t::WIRE_COMPLETED) ||
+        !sharedState_->hasCallback.load(std::memory_order_relaxed)) {
         return;
     }
     if ((phase == nixl_trace_phase_t::WIRE_SUBMITTED) &&
