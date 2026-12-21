@@ -475,3 +475,5 @@ Use the NIXL logging macros at the level that matches the event:
 * `NIXL_INFO`: informational messages about normal operation (initialization complete, configuration loaded, major state changes, connections established/closed, module lifecycle events)
 * `NIXL_DEBUG`: detailed debugging information for development (function entry/exit, intermediate values, algorithm decisions, variable states, decision branches)
 * `NIXL_TRACE`: very detailed trace information for deep debugging (per-packet processing, memory allocations, lock acquisitions, low-level operations, fine-grained timing); stripped from release builds
+
+<!-- path-filter test: docs-only change, do not merge -->
