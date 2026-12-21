@@ -213,6 +213,7 @@ private:
     void *workspace;
     void* host_workspace;
     torch::Tensor profile_storage;
+    torch::Tensor token_result_imm_completions;
 
     // CUDA streams
     at::cuda::CUDAStream comm_stream;

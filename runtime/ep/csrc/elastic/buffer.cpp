@@ -89,9 +89,11 @@ buffer::buffer(bool allow_multiple_reduction,
     topology_tensor = torch::empty({static_cast<int64_t>(sizeof(topology::EPTopology))},
                                    torch::TensorOptions().dtype(torch::kByte).device(torch::kCUDA));
 
-    if (max_num_scaleout_ranks > 1)
+    if (max_num_scaleout_ranks > 1) {
         completion_usage_tensor = torch::empty({max_num_ranks, num_nixl_channels, static_cast<int64_t>(sizeof(topology::CompletionUsageState))},
                                                topology_tensor.options());
+        token_result_imm_completions = torch::empty({token_capacity_per_rank}, topology_tensor.options());
+    }
 
     // Fixed device addresses let captured kernels use a newly activated rank mapping.
     rank_mapping_tensor = torch::empty({2, max_num_ranks}, torch::TensorOptions().dtype(torch::kInt).device(torch::kCUDA));
@@ -157,6 +159,7 @@ void buffer::destroy() noexcept {
     host_workspace = nullptr;
     profile_storage = torch::Tensor();
     completion_usage_tensor = torch::Tensor();
+    token_result_imm_completions = torch::Tensor();
 
     // Cannot use anymore
     destroyed = true;
@@ -1001,7 +1004,7 @@ buffer::combine(const torch::Tensor& x,
     EP_HOST_ASSERT(num_psum_slots == max_num_scaleup_ranks + 1);
     EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank.is_cuda() and psum_num_recv_tokens_per_scaleup_rank.is_contiguous());
     EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank.scalar_type() == torch::kInt);
-    EP_HOST_ASSERT(num_combined_tokens <= num_max_tokens_per_rank);
+    EP_HOST_ASSERT(num_combined_tokens <= num_max_tokens_per_rank and num_max_tokens_per_rank <= token_capacity_per_rank);
 
     // Check metadata
     // For reduction mode, `num_reduced_tokens` means the number of unexpanded tokens
@@ -1056,7 +1059,6 @@ buffer::combine(const torch::Tensor& x,
     EP_HOST_ASSERT(channel_linked_list.is_cuda() and channel_linked_list.is_contiguous());
 
     torch::Tensor combined_x;
-    std::optional<torch::Tensor> token_result_imm_completions;
     // Protect queued reads and writes through epilogue setup and return-value construction.
     const int exceptions_on_entry = std::uncaught_exceptions();
     auto preserve_combine_on_failure = c10::make_scope_exit([&] {
@@ -1068,8 +1070,6 @@ buffer::combine(const torch::Tensor& x,
             for (const auto* tensor : {&bias_0, &bias_1})
                 if (tensor->has_value())
                     tensor->value().record_stream(comm_stream);
-            if (token_result_imm_completions)
-                token_result_imm_completions->record_stream(comm_stream);
             if (combined_x.defined())
                 combined_x.record_stream(comm_stream);
         }
@@ -1098,14 +1098,12 @@ buffer::combine(const torch::Tensor& x,
 
     // Allocate output tensors
     combined_x = torch::empty({num_combined_tokens, hidden}, x.options());
-    if (max_num_scaleout_ranks > 1)
-        token_result_imm_completions = torch::empty({num_combined_tokens}, x.options().dtype(torch::kByte));
 
     // Combine pushed data
     stream_control_before_epilogue(previous_event_before_epilogue);
     launch_combine_reduce_epilogue(combined_x.data_ptr(),
                                    combined_topk_idx.data_ptr<topk_idx_t>(),
-                                   token_result_imm_completions ? token_result_imm_completions->data_ptr<uint8_t>() : nullptr,
+                                   token_result_imm_completions.defined() ? token_result_imm_completions.data_ptr<uint8_t>() : nullptr,
                                    num_combined_tokens, num_max_tokens_per_rank,
                                    hidden,
                                    num_experts_per_rank, num_topk,
@@ -1125,7 +1123,7 @@ buffer::combine(const torch::Tensor& x,
         {x, bias_0, bias_1,
          src_metadata,
          combined_topk_idx,
-         combined_x, token_result_imm_completions,
+         combined_x,
          psum_num_recv_tokens_per_scaleup_rank,
          token_metadata_at_forward,
          channel_linked_list},
