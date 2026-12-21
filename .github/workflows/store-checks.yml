@@ -30,6 +30,42 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  ucx-posix-probe:
+    name: UCX POSIX shared-memory probe
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'nbarzilie/nixl' && github.head_ref == 'diagnostics/store-ucx-posix-shm'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install the GitLab CI NIXL wheel
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends python3.12-venv
+          python3.12 -m venv "$RUNNER_TEMP/ucx-probe"
+          wheel="$RUNNER_TEMP/nixl_cu13-1.5.0-cp312-cp312-manylinux_2_28_x86_64.whl"
+          curl --fail --silent --show-error --retry 3 -o "$wheel" \
+            https://files.pythonhosted.org/packages/1d/6f/0d2920d5e138ce94ba9106f97e82555d43f4c89cef9ca77fec2e9ef08cb7/nixl_cu13-1.5.0-cp312-cp312-manylinux_2_28_x86_64.whl
+          echo "5d8d2d56439bdc91ed415098c05a74e4f577621104f940269bdcbf5411690d2b  $wheel" | sha256sum --check
+          "$RUNNER_TEMP/ucx-probe/bin/python" -m pip install --no-deps 'numpy==2.2.6' "$wheel"
+
+      - name: Start five NIXL agents with four UCX workers each
+        env:
+          NIXL_LOG_LEVEL: DEBUG
+          UCX_LOG_LEVEL: debug
+          UCX_TLS: "tcp,posix,self"
+        run: |
+          findmnt --target /dev/shm
+          df -h /dev/shm
+          ulimit -c 0
+          site_packages=$("$RUNNER_TEMP/ucx-probe/bin/python" -c 'import sysconfig; print(sysconfig.get_path("platlib"))')
+          export NIXL_PLUGIN_DIR="$site_packages/.nixl_cu13.mesonpy.libs/plugins"
+          "$RUNNER_TEMP/ucx-probe/bin/python" runtime/store/scripts/probe-ucx-posix.py
+
   fmt:
     name: Rustfmt
     runs-on: ubuntu-24.04
