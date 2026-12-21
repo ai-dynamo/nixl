@@ -17,14 +17,15 @@
 
 #include "nvtx_trace_backend.h"
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
-#include <stack>
 #include <string>
 #include <utility>
 #include <variant>
-#include <vector>
 
 #include "nvtx_events.h"
 #include "nvtx_span.h"
@@ -32,7 +33,37 @@
 namespace nixl::trace::nvtx_internal {
 namespace {
 
-    using correlation_stack_t = std::stack<std::uint64_t, std::vector<std::uint64_t>>;
+    class correlation_stack_t {
+    public:
+        void
+        push(std::uint64_t request_id) noexcept {
+            if (depth_ < ids_.size()) {
+                ids_[depth_] = request_id;
+            }
+            ++depth_;
+        }
+
+        void
+        pop() noexcept {
+            if (depth_ > 0) {
+                --depth_;
+            }
+        }
+
+        [[nodiscard]] bool
+        empty() const noexcept {
+            return depth_ == 0;
+        }
+
+        [[nodiscard]] std::uint64_t
+        top() const noexcept {
+            return ids_[std::min(depth_, ids_.size()) - 1];
+        }
+
+    private:
+        std::array<std::uint64_t, 16> ids_{};
+        std::size_t depth_ = 0;
+    };
 
     // static thread_local is shared across backend instances on a thread, which
     // is safe here: push/pop are balanced within a single agent call, so the
@@ -142,12 +173,12 @@ NvtxTraceBackend::emitEvent(const Name name,
 }
 
 void
-NvtxTraceBackend::pushContext(const TraceIdentity &identity) {
+NvtxTraceBackend::pushContext(const TraceIdentity &identity) noexcept {
     correlationStack().push(*identity.requestId);
 }
 
 void
-NvtxTraceBackend::popContext() {
+NvtxTraceBackend::popContext() noexcept {
     correlation_stack_t &stack = correlationStack();
     if (!stack.empty()) {
         stack.pop();
