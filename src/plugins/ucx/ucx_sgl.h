@@ -62,7 +62,8 @@ public:
          nixlUcxReq &req,
          size_t offset,
          size_t count,
-         ucs_status_t *failure) const;
+         ucs_status_t *failure,
+         const sendCallback &callback = {}) const;
 
     // Adds the cost of every entry to `duration` and `err_margin`
     [[nodiscard]] nixl_status_t

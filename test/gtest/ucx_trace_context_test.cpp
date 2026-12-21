@@ -1455,7 +1455,13 @@ TEST_F(ucxTraceContextPropagation, PostToAFailedEndpointCarriesUcxsNativeStatus)
         nixlXferReqH *refused = nullptr;
         ASSERT_EQ(sender.createXferReq(NIXL_WRITE, src, dst, target_name, refused), NIXL_SUCCESS);
         const std::uint64_t refused_id = *refused->traceable().requestIdentity().requestId;
-        EXPECT_EQ(sender.postXferReq(refused), NIXL_ERR_REMOTE_DISCONNECT) << engine;
+        const nixl_status_t posted = sender.postXferReq(refused);
+        if (desc_count == split_desc_count) {
+            EXPECT_EQ(awaitCompletion(sender, refused, posted), NIXL_ERR_REMOTE_DISCONNECT)
+                << engine;
+        } else {
+            EXPECT_EQ(posted, NIXL_ERR_REMOTE_DISCONNECT) << engine;
+        }
         ASSERT_EQ(sender.releaseXferReq(refused), NIXL_SUCCESS) << engine;
         ASSERT_EQ(sender.invalidateRemoteMD(target_name), NIXL_SUCCESS) << engine;
         ASSERT_EQ(sender.deregisterMem(sender_regs), NIXL_SUCCESS) << engine;

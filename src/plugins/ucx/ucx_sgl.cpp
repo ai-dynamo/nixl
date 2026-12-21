@@ -159,11 +159,12 @@ sglXfer::post(nixl_xfer_op_t operation,
               nixlUcxReq &req,
               size_t offset,
               size_t count,
-              ucs_status_t *failure) const {
+              ucs_status_t *failure,
+              const sendCallback &callback) const {
     NIXL_ASSERT(offset < size_ && count <= size_ - offset);
     return operation == NIXL_WRITE ?
-        ep.writeSgl(localView(offset), remoteView(offset), count, req, failure) :
-        ep.readSgl(localView(offset), remoteView(offset), count, req, failure);
+        ep.writeSgl(localView(offset), remoteView(offset), count, req, failure, callback) :
+        ep.readSgl(localView(offset), remoteView(offset), count, req, failure, callback);
 }
 
 nixl_status_t
