@@ -65,6 +65,20 @@ public:
     [[nodiscard]] const TraceIdentity *
     currentIdentity() const noexcept override;
 
+    [[nodiscard]] std::string_view
+    currentBaggage() const noexcept override;
+
+    void
+    writeTraceTags(nixlSerDes &ser_des,
+                   const TraceIdentity &identity,
+                   std::string_view baggage) const override;
+
+    [[nodiscard]] std::size_t
+    traceTagsSize(const TraceIdentity &identity, std::string_view baggage) const noexcept override;
+
+    void
+    recordNotifReceived(nixlSerDes &ser_des, std::string_view remote_agent) noexcept override;
+
 private:
     template<typename Emit>
     void
