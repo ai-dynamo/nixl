@@ -106,6 +106,15 @@ TEST(AsioRuntimeTest, WaitFailsPromptlyWhenTheOtherInstanceLeft) {
 
     sendAndExit(port, "");
     const auto start = std::chrono::steady_clock::now();
-    EXPECT_THROW(first.barrier("sync", false), std::runtime_error);
+    try {
+        int value;
+        first.recvInt(&value, 1);
+        FAIL() << "the receive returned though the other instance left without sending";
+    }
+    catch (const std::runtime_error &error) {
+        EXPECT_NE(std::string(error.what()).find("ASIO peer closed the connection"),
+                  std::string::npos)
+            << error.what();
+    }
     EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
 }
