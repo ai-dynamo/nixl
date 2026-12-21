@@ -6,12 +6,12 @@
 # (vrnvl72 / account rubin) partition. This job is split out from
 # nixl-ci-gpu-vr so the EP-specific image build (BUILD_NIXL_EP=true) and the
 # 4-GPU EP Slurm reservation do not affect the existing VR test flow. It is the
-# Vera Rubin twin of nixl-ci-dl-gpu-ep and shares its EP base and build_helper
-# images (identical build args, so they reuse the same CI_IMAGE_TAG cache).
+# Vera Rubin twin of nixl-ci-dl-gpu-ep and uses the same EP base and build_helper
+# image names and build args, built here for aarch64 (nixl-ci-dl-gpu-ep is x86_64).
 #
 # Key Components:
 # - Job Configuration: Defines timeout, failure behavior, and server resources
-# - Docker Images: Shared EP base + build_helper (nixl-ci-dl-gpu-ep-base and
+# - Docker Images: EP base + build_helper (nixl-ci-dl-gpu-ep-base and
 #                  build_helper_dl_ep)
 # - Matrix Axes: aarch64 (UCX version from the UCX_VER job parameter)
 # - Run Steps: build PR image with BUILD_NIXL_EP=true, allocate Slurm, run
@@ -93,8 +93,8 @@ pipeline_on_image_build:
     write_github_gitconfig /tmp/ghconfig
 
 # Docker images for EP testing.
-# Shared with nixl-ci-dl-gpu-ep: identical names and build args, so both jobs
-# reuse the same CI_IMAGE_TAG-keyed base and build_helper images.
+# Same names and build args as nixl-ci-dl-gpu-ep, which builds them for x86_64;
+# the CI_IMAGE_TAG-keyed base and build_helper images are stored per arch.
 runs_on_dockers:
   - {
      file: '.ci/dockerfiles/Dockerfile.base',

@@ -1,16 +1,17 @@
 ---
 #
-# DLCluster GPU EP Test Matrix Configuration for dlcluster.nvidia.com
+# GPU EP Test Matrix Configuration for the kaze SLURM partition
 #
-# Runs NIXL EP tests on the DL cluster. This job is split out from
-# nixl-ci-dl-gpu so the EP-specific image build (BUILD_NIXL_EP=true) and EP
-# Slurm reservation do not affect the existing DL test flow.
+# Runs NIXL EP tests on the kaze partition (x86_64), reached via scctl like
+# mizu. This job is split out from nixl-ci-dl-gpu so the EP-specific image
+# build (BUILD_NIXL_EP=true) and EP Slurm reservation do not affect the
+# existing DL test flow.
 #
 # Key Components:
 # - Job Configuration: Defines timeout, failure behavior, and server resources
 # - Docker Images: Dedicated EP base + build_helper (nixl-ci-dl-gpu-ep-base and
 #                  build_helper_dl_ep)
-# - Matrix Axes: aarch64 (UCX version from the UCX_VER job parameter)
+# - Matrix Axes: x86_64 (UCX version from the UCX_VER job parameter)
 # - Run Steps: build PR image with BUILD_NIXL_EP=true, allocate Slurm, run
 #              NIXL EP tests (on 4 GPUs)
 #
@@ -28,7 +29,7 @@ job: nixl-ci-dl-gpu-ep
 # Fail job if one of the steps fails or continue
 failFast: false
 
-timeout_minutes: 7080
+timeout_minutes: 480
 
 registry_host: il.artifactory.nvidia.com
 registry_auth: svc-nixl-il-artifactory-token
@@ -53,13 +54,15 @@ env:
   NIXL_EP_PYTHON: /home/svc-nixl/vllm/.venv/bin/python
   NIXL_BUILD_DIR: nixl_build
   SLURM_NODES: 1
-  SLURM_PARTITION: gb300nvl72_xdr
-  SLURM_HEAD_NODE: dlcluster.nvidia.com
-  SLURM_HEAD_USER: svc-nixl
-  SLURM_ACCOUNT: 'blackwell'
+  SLURM_PARTITION: kaze
+  SLURM_HEAD_NODE: scctl
+  # nixl_ep and its vLLM test use four local ranks.
+  SLURM_GRES: gpu:4
+  SLURM_MEM: 256G
+  SLURM_MINCPUS: 48
   SLURM_JOB_TIMEOUT: '03:00:00'
-  SLURM_IMMEDIATE_TIMEOUT: 410400
-  SSH_CREDENTIALS_ID: 'svc-nixl-ssh_key'
+  SLURM_IMMEDIATE_TIMEOUT: 14400
+  SCCTL_CREDENTIALS_ID: 'svc-nixl-scctl'
   JOB_ID_FILE_ROOT: "/mnt/pvc/${JOB_BASE_NAME}"
   TEST_TIMEOUT: 90
   TEST_RUNTIME_EP_TIMEOUT: 45
@@ -70,6 +73,7 @@ env:
   CI_IMAGE_TAG: "CI_MANAGED"
 
 empty_volumes:
+  - {mountPath: /root, memory: false}
   - {mountPath: /var/lib/containers/storage, memory: false}
 
 pvc_volumes:
@@ -92,7 +96,7 @@ runs_on_dockers:
      file: '.ci/dockerfiles/Dockerfile.base',
      name: 'nixl-ci-dl-gpu-ep-base',
      tag: "${CI_IMAGE_TAG}",
-     arch: "aarch64",
+     arch: "x86_64",
      build_args: '--build-arg NIXL_INSTALL_DIR=${NIXL_INSTALL_DIR} --build-arg PRE_INSTALLED_UCX_ENV=true --build-arg PRE_INSTALLED_NIXL_ENV=true --build-arg BUILD_VLLM_ELASTIC_TEST=true --build-arg VLLM_REF=v0.33.0 --build-arg ARCH=${arch} --pull --no-cache --secret id=ghconfig,src=/tmp/ghconfig',
      credentialsId: 'svc-nixl-github-read-only-token'
     }
@@ -100,7 +104,7 @@ runs_on_dockers:
   - {
      file: '.ci/dockerfiles/Dockerfile.build_helper',
      name: 'build_helper_dl_ep',
-     arch: "aarch64",
+     arch: "x86_64",
      tag: "${CI_IMAGE_TAG}",
      build_args: '--build-arg ARCH=${arch}'
     }
@@ -108,7 +112,7 @@ runs_on_dockers:
 matrix:
   axes:
     arch:
-      - aarch64
+      - x86_64
 
 taskName: "${name}/${arch}/${axis_index}"
 
@@ -159,17 +163,16 @@ steps:
     args:
       partition: "${SLURM_PARTITION}"
       headNode: "${SLURM_HEAD_NODE}"
-      headUser: "${SLURM_HEAD_USER}"
       nodes: "${SLURM_NODES}"
       jobTimeout: "${SLURM_JOB_TIMEOUT}"
       immediateTimeout: "${SLURM_IMMEDIATE_TIMEOUT}"
-      queueReportEvery: "3600"
-      queueAlertGithubCredentialsId: "svc-nixl-github-token"
       jobName: "${JOB_BASE_NAME}-${BUILD_NUMBER}"
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_ep_${BUILD_NUMBER}.txt"
-      credentialsId: "${SSH_CREDENTIALS_ID}"
+      credentialsId: "${SCCTL_CREDENTIALS_ID}"
       extraArgs: [
-        "--account=${SLURM_ACCOUNT}"
+        "--gres=${SLURM_GRES}",
+        "--mem=${SLURM_MEM}",
+        "--mincpus=${SLURM_MINCPUS}"
       ]
 
   - name: Sync Container Image
@@ -185,9 +188,8 @@ steps:
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_ep_${BUILD_NUMBER}.txt"
       testScript: "hostname; nvidia-smi -L || echo no-gpu-visible; df -h /"
       headNode: "${SLURM_HEAD_NODE}"
-      headUser: "${SLURM_HEAD_USER}"
       dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-dl-gpu-ep-test:${BUILD_NUMBER}"
-      credentialsId: "${SSH_CREDENTIALS_ID}"
+      credentialsId: "${SCCTL_CREDENTIALS_ID}"
       containerName: "nixl-ci-ep-${BUILD_NUMBER}"
 
   - name: Run DL NIXL EP tests
@@ -201,9 +203,8 @@ steps:
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_ep_${BUILD_NUMBER}.txt"
       testScript: "NIXL_EP_REQUIRE_RDMA=true HF_ENDPOINT=${VLLM_HF_ENDPOINT} HF_HUB_DISABLE_XET=1 .gitlab/test_ep.sh ${NIXL_INSTALL_DIR}"
       headNode: "${SLURM_HEAD_NODE}"
-      headUser: "${SLURM_HEAD_USER}"
       dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-dl-gpu-ep-test:${BUILD_NUMBER}"
-      credentialsId: "${SSH_CREDENTIALS_ID}"
+      credentialsId: "${SCCTL_CREDENTIALS_ID}"
       containerName: "nixl-ci-ep-${BUILD_NUMBER}"
 
   - name: Run DL NIXL runtime/ep tests
@@ -217,9 +218,8 @@ steps:
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_ep_${BUILD_NUMBER}.txt"
       testScript: ".gitlab/test_runtime_ep.sh ${NIXL_INSTALL_DIR}"
       headNode: "${SLURM_HEAD_NODE}"
-      headUser: "${SLURM_HEAD_USER}"
       dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-dl-gpu-ep-test:${BUILD_NUMBER}"
-      credentialsId: "${SSH_CREDENTIALS_ID}"
+      credentialsId: "${SCCTL_CREDENTIALS_ID}"
       containerName: "nixl-ci-ep-${BUILD_NUMBER}"
 
 pipeline_stop:
@@ -229,7 +229,6 @@ pipeline_stop:
   module: slurmCI
   run: stopAllForBuild
   args:
-    credentialsId: "${SSH_CREDENTIALS_ID}"
+    credentialsId: "${SCCTL_CREDENTIALS_ID}"
     headNode: "${SLURM_HEAD_NODE}"
-    headUser: "${SLURM_HEAD_USER}"
     jobIdDir: "${JOB_ID_FILE_ROOT}"
