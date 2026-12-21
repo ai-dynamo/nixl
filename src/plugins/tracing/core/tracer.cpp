@@ -112,14 +112,14 @@ CompositeTracer::beginContextSpan(Name name, Kind kind, const TraceIdentity &ide
 }
 
 void
-CompositeTracer::pushContext(const TraceIdentity &identity) {
+CompositeTracer::pushContext(const TraceIdentity &identity) noexcept {
     for (const auto &backend : backends_) {
         backend->pushContext(identity);
     }
 }
 
 void
-CompositeTracer::popContext() {
+CompositeTracer::popContext() noexcept {
     for (const auto &backend : backends_) {
         backend->popContext();
     }
