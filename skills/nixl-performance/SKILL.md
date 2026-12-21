@@ -1,8 +1,13 @@
 ---
 name: nixl-performance
 description: >-
-  Use when NIXL is slow or for periodic health checks. Do not use for install or
-  path hang/fail (nixl-install).
+  Diagnose slow but running NIXL transfers, or health-check a running job, from
+  NIXL telemetry. Contents: scripts/scrape.sh polls named NIXL Prometheus
+  exporters over HTTP into a capture file; scripts/nixl_telemetry.py summarizes
+  a capture (rates, per-request times, stalls, drops); reference guides
+  attribute the cause (fabric, CPU/NUMA, UCX settings, posting, startup) and
+  give operator commands for telemetry setup, nixlbench probes, ib_write_bw
+  baselines and host facts. Not for install or hang/fail (nixl-install).
 license: Apache-2.0
 metadata:
   author: NVIDIA NIXL Team <aglick@nvidia.com>

@@ -60,21 +60,23 @@ ib_write_bw -d <dev> -x <gid> -s 4096 -D 15 --tx-depth=1 <target-ip>
 
 The [measured-evidence](measured-evidence.md) numbers come from this run. Change only one thing between A and B.
 
-```bash
-# on BOTH sides, before launching
-ulimit -c 0                                   # a crash otherwise writes a multi-GB core
-for v in $(env | sed -n 's/^\(UCX_[A-Z_0-9]*\)=.*/\1/p'); do unset $v; done   # drop inherited UCX settings
-export UCX_NET_DEVICES=<dev>:1 UCX_IB_GID_INDEX=<gid> UCX_PROTO_INFO=y        # this host's NIC and GID
-export NIXL_TELEMETRY_ENABLE=y NIXL_TELEMETRY_EXPORTER=prometheus \
-       NIXL_TELEMETRY_PROMETHEUS_PORT=<19090 or 19091> NIXL_TELEMETRY_BUFFER_SIZE=1048576
-# identical command on both sides; --asio_address is the INITIATOR's IP, the side that starts first
-timeout 400 taskset -c <CPUs of the NIC's NUMA node> nixlbench --runtime_type=ASIO \
-  --asio_address=<initiator-ip> --asio_port=<free port> --asio_recv_timeout_s=300 \
-  --backend=UCX --op_type=WRITE --scheme=pairwise \
-  --initiator_seg_type=DRAM --target_seg_type=VRAM \
-  --start_block_size=<B> --max_block_size=<B> [--start_batch_size=<K> --max_batch_size=<K>] [--num_threads=<T>] \
-  --num_iter=<N> --warmup_iter=1000 --large_blk_iter_ftr=1 2>&1 | tee nixlbench.log
-```
+On both sides, before launching:
+
+- `ulimit -c 0`, since a crash otherwise writes a multi-GB core.
+- Unset every inherited `UCX_*` variable, then set this host's NIC and GID:
+  `UCX_NET_DEVICES=<dev>:1 UCX_IB_GID_INDEX=<gid> UCX_PROTO_INFO=y`.
+- Enable telemetry as in §1, with port 19090 or 19091.
+
+Then run the identical command on both sides; `--asio_address` is the
+INITIATOR's IP, the side that starts first:
+
+`timeout 400 taskset -c <CPUs of the NIC's NUMA node> nixlbench
+--runtime_type=ASIO --asio_address=<initiator-ip> --asio_port=<free port>
+--asio_recv_timeout_s=300 --backend=UCX --op_type=WRITE --scheme=pairwise
+--initiator_seg_type=DRAM --target_seg_type=VRAM --start_block_size=<B>
+--max_block_size=<B> [--start_batch_size=<K> --max_batch_size=<K>]
+[--num_threads=<T>] --num_iter=<N> --warmup_iter=1000 --large_blk_iter_ftr=1`,
+keeping its output in `nixlbench.log`.
 
 | Probe | B | K | T | N (about 60 s at 100 Gb/s) |
 |---|---|---|---|---|
