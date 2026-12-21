@@ -1997,9 +1997,9 @@ namespace agent {
         EXPECT_EQ(poll(&pfd, 1, 0), 1);
         EXPECT_EQ(monitor_->waitAny(completions_, std::chrono::milliseconds::zero()), NIXL_SUCCESS);
         EXPECT_THAT(completions_,
-                    testing::ElementsAre(testing::AllOf(
-                        testing::Field(&nixlXferCompletion::req, req),
-                        testing::Field(&nixlXferCompletion::status, NIXL_SUCCESS))));
+                    testing::ElementsAre(
+                        testing::AllOf(testing::Field(&nixlXferCompletion::req, req),
+                                       testing::Field(&nixlXferCompletion::status, NIXL_SUCCESS))));
 
         callbacks_[0]->completed(NIXL_SUCCESS);
         EXPECT_EQ(poll(&pfd, 1, 0), 1);
