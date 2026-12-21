@@ -14,7 +14,7 @@
 # limitations under the License.
 
 trace_core_inc_dirs = [nixl_inc_dirs, utils_inc_dirs, plugins_inc_dirs]
-trace_core_deps = [nixl_common_dep, absl_log_dep]
+trace_core_deps = [serdes_interface, nixl_common_dep, absl_log_dep]
 
 trace_core_lib = static_library('trace_core',
     'scope.cpp',
