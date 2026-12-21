@@ -47,6 +47,7 @@ struct observedRegion {
 std::array<observedRegion, 2> regions;
 std::atomic<size_t> cleaned_contexts{0};
 thread_local size_t packs_until_failure = 0;
+thread_local bool fail_next_unmap = false;
 } // namespace
 
 extern "C" ucs_status_t
@@ -90,6 +91,11 @@ ucp_mem_unmap(ucp_context_h context, ucp_mem_h memh) {
                 EXPECT_EQ(status, UCS_OK);
                 EXPECT_EQ(cleaned_contexts.load(), 0);
                 ++region.unmaps;
+                // Report an error only after releasing the real mapping.
+                if (fail_next_unmap && status == UCS_OK) {
+                    fail_next_unmap = false;
+                    return UCS_ERR_IO_ERROR;
+                }
             }
         }
     }
@@ -148,6 +154,26 @@ TEST(UcxRegistration, ContextOwnsRemainingMappingsWithoutAnEngine) {
         EXPECT_EQ(regions[1].unmaps.load(), 0);
     }
     EXPECT_EQ(cleaned_contexts.load(), 1);
+    checkUnmaps();
+}
+
+TEST(UcxRegistration, UnmapFailureWarnsAndCleanupContinues) {
+    gtest::ScopedEnv env;
+    configureTcp(env);
+    std::vector<char> buffer(8192);
+    nixl_reg_dlist_t regs(DRAM_SEG);
+    addRegions(buffer, regs);
+    const gtest::LogIgnoreGuard warning("ucp_mem_unmap failed");
+    {
+        nixlUcxContext context({}, false, 1, nixl_thread_sync_t::NIXL_THREAD_SYNC_NONE, 0);
+        for (const auto &reg : regs) {
+            (void)context.memReg(reinterpret_cast<void *>(reg.addr), reg.len, DRAM_SEG);
+        }
+        fail_next_unmap = true;
+    }
+    EXPECT_FALSE(fail_next_unmap);
+    fail_next_unmap = false;
+    EXPECT_EQ(warning.getIgnoredCount(), 1u);
     checkUnmaps();
 }
 
