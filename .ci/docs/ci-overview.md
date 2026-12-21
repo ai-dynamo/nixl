@@ -432,6 +432,48 @@ the `run = ...; skip = []` line. The reason also reaches the PR: the final
 `| components: <components>[; <reason>]`, so a silent fallback is visible
 without opening the console.
 
+### GitHub Actions workflows
+
+The same map gates GitHub Actions jobs. The reusable workflow
+`.github/workflows/changes.yml` (`workflow_call`, output `components`, a JSON
+array) lists the PR's files through the GitHub API (`pulls/<n>/files`, old and
+new names of renames both counted), pipes them to
+`check_path_filters.py --components` and prints each decision in its log.
+`pull_request` events use the PR number from the event; a `push` to
+`pull-request/<n>` takes `<n>` from the branch name. A gated workflow calls it
+and puts an `if:` on its jobs, the Actions counterpart of the dispatcher's
+`leafJobs` table:
+
+```yaml
+jobs:
+  changes:
+    uses: ./.github/workflows/changes.yml
+  my-job:
+    needs: changes
+    if: >
+      contains(fromJSON(needs.changes.outputs.components), 'all') ||
+      contains(fromJSON(needs.changes.outputs.components), 'docs')
+```
+
+| Workflow | Runs on components |
+|---|---|
+| `clang-format`, `python-checks` | `all`, `ci`, `nixl_store` |
+| `aws_efa_validation` | `all` |
+
+A job skipped by `if:` reports as skipped, which satisfies a required check.
+`pre-commit`, `copyright-checks` and `pr-size-check` always run, as they cover
+every file type. `fern-check`, `fern-preview` and `store-checks` keep their
+native `paths:` lists, and `build_validation`, `blossom-ci`,
+`external_contributor` and `request-nvskills-ci` are not filtered.
+
+`changes.yml` never fails, because a failed `needs` job would make its
+dependents skip, which looks green. It outputs `["all"]` for the PR label
+`ci:full`, a push to `main` or to a branch that is not `pull-request/<n>`,
+any other event (manual, scheduled), an empty file list, and any error
+(GitHub API, checkout, Python, malformed YAML). Unlike the dispatcher it does
+not read the YAML at a pinned ref: it reads the copy in the checked-out
+commit, so a PR that edits `path-filters.yaml` is filtered by its own edit.
+
 ## Slurm job naming
 
 Jobs submitted via the `slurmCI` module are named `${JOB_BASE_NAME}-${BUILD_NUMBER}`; jobs that run multiple parallel allocations within a build insert a `<variant>` before the build number to disambiguate. swx-jenkins-lib appends a random `-<hex>` suffix (8 hex digits) to every name, so a build aborted while its allocation is still pending can cancel it by name:
