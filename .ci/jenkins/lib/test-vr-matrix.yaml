@@ -108,6 +108,15 @@ runs_on_dockers:
      build_args: '--build-arg ARCH=${arch}'
     }
 
+  - {
+     file: '.ci/dockerfiles/Dockerfile.slurm_helper',
+     name: 'slurm_helper',
+     arch: "aarch64",
+     tag: "${CI_IMAGE_TAG}",
+     limits: "{memory: 2Gi, cpu: 1000m}",
+     requests: "{memory: 2Gi, cpu: 1000m}"
+    }
+
 matrix:
   axes:
     arch:
@@ -118,6 +127,7 @@ taskName: "${name}/${arch}/${axis_index}"
 steps:
   - name: Compiling NIXL Docker Image
     containerSelector: "{name: 'build_helper_dl'}"
+    stage: build
     credentialsId:
       - 'svc-nixl-il-artifactory-token'
       - 'svc-nixl-github-read-only-token'
@@ -151,7 +161,8 @@ steps:
       done
 
   - name: Allocate Environment
-    containerSelector: "{name: 'build_helper_dl'}"
+    containerSelector: "{name: 'slurm_helper'}"
+    stage: test
     parallel: false
     shell: action
     module: slurmCI
@@ -180,7 +191,8 @@ steps:
     # Import the image onto the node before the timed test stages, so a slow
     # registry pull is not counted against (and does not time out) a test stage.
     # An import that stalls on a node is ended by srun --time and run once more.
-    containerSelector: "{name: 'build_helper_dl'}"
+    containerSelector: "{name: 'slurm_helper'}"
+    stage: test
     timeout: 55
     parallel: false
     shell: action
@@ -198,7 +210,8 @@ steps:
       attempts: "2"
 
   - name: Run Python tests
-    containerSelector: "{name: 'build_helper_dl'}"
+    containerSelector: "{name: 'slurm_helper'}"
+    stage: test
     timeout: 15
     parallel: false
     shell: action
@@ -214,7 +227,8 @@ steps:
       containerName: "nixl-ci-vr-${BUILD_NUMBER}"
 
   - name: Run Rust tests
-    containerSelector: "{name: 'build_helper_dl'}"
+    containerSelector: "{name: 'slurm_helper'}"
+    stage: test
     timeout: 10
     parallel: false
     shell: action
@@ -230,7 +244,8 @@ steps:
       containerName: "nixl-ci-vr-${BUILD_NUMBER}"
 
   - name: Run CPP tests
-    containerSelector: "{name: 'build_helper_dl'}"
+    containerSelector: "{name: 'slurm_helper'}"
+    stage: test
     timeout: 45
     parallel: false
     shell: action
@@ -249,7 +264,8 @@ steps:
       ]
 
   - name: Run Nixlbench tests
-    containerSelector: "{name: 'build_helper_dl'}"
+    containerSelector: "{name: 'slurm_helper'}"
+    stage: test
     timeout: 10
     parallel: false
     shell: action
@@ -268,7 +284,7 @@ steps:
       ]
 
 pipeline_stop:
-  containerSelector: "{name: 'build_helper_dl'}"
+  containerSelector: "{name: 'slurm_helper'}"
   parallel: false
   shell: action
   module: slurmCI
