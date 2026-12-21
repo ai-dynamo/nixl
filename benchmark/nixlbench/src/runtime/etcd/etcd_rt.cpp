@@ -40,6 +40,9 @@ constexpr auto msg_timeout = std::chrono::seconds(180);
 
 // Total wait for the reduction contributions, whatever the message poll interval.
 constexpr auto reduce_timeout = std::chrono::seconds(90);
+
+// Total wait for a broadcast value, which the root writes before the barrier that precedes it.
+constexpr auto bcast_timeout = std::chrono::seconds(10);
 } // namespace
 
 // ETCD Runtime implementation
@@ -558,10 +561,10 @@ xferBenchEtcdRT::broadcastInt(int *buffer, size_t count, int root_rank) {
 
         // Second phase: non-root processes read the value
         if (my_rank != root_rank) {
-            int retries = 0;
+            const auto deadline = std::chrono::steady_clock::now() + bcast_timeout;
             bool data_received = false;
 
-            while (!data_received && should_retry(retries, 10)) {
+            while (!data_received) {
                 auto response = client->get(bcast_key);
                 if (response.error_code() == 0) {
                     std::string value_str = response.value().as_string();
@@ -574,7 +577,6 @@ xferBenchEtcdRT::broadcastInt(int *buffer, size_t count, int root_rank) {
                             std::cerr << "Received data size (" << value_str.size()
                                       << ") is smaller than expected (" << count * sizeof(int)
                                       << ")" << std::endl;
-                            retries++;
                         }
                     }
                     catch (const std::exception &e) {
@@ -582,9 +584,9 @@ xferBenchEtcdRT::broadcastInt(int *buffer, size_t count, int root_rank) {
                                   << std::endl;
                         return -1;
                     }
-                } else {
-                    std::this_thread::sleep_for(std::chrono::seconds(1));
-                    retries++;
+                }
+                if (!data_received && !waitMsgPoll(deadline)) {
+                    break;
                 }
             }
 

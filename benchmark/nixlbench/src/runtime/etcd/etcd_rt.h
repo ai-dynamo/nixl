@@ -72,11 +72,6 @@ private:
     bool
     waitMsgPoll(std::chrono::steady_clock::time_point deadline) const;
 
-    bool
-    should_retry(int value, int max = 60) const {
-        return !error() && value < max;
-    }
-
     std::string
     makeTypedKey(const std::string &operation,
                  int src,
