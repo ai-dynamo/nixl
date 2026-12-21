@@ -100,6 +100,23 @@ TEST(AsioRuntimeTest, BarrierCompletesWhenTheOtherInstanceLeftAfterReachingIt) {
     EXPECT_EQ(first.barrier("sync", false), 0);
 }
 
+TEST(AsioRuntimeTest, SendFailsWhenTheOtherInstanceLeft) {
+    const std::uint16_t port = freePort();
+    xferBenchAsioRT first(loopback, port, 10s);
+
+    sendAndExit(port, "");
+    try {
+        int value = 1;
+        first.sendInt(&value, 1);
+        FAIL() << "the send succeeded though the other instance left";
+    }
+    catch (const std::runtime_error &error) {
+        EXPECT_NE(std::string(error.what()).find("ASIO peer closed the connection"),
+                  std::string::npos)
+            << error.what();
+    }
+}
+
 TEST(AsioRuntimeTest, WaitFailsPromptlyWhenTheOtherInstanceLeft) {
     const std::uint16_t port = freePort();
     xferBenchAsioRT first(loopback, port, 10s);

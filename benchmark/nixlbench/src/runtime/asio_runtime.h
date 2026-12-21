@@ -142,7 +142,11 @@ public:
     int
     barrier(const std::string &barrier_id, const bool finishing) override {
         const std::string barrier_name = barrier_id + "/" + std::to_string(++barrier_);
-        postSend(asio_msg_type_t::BARRIER, barrier_name.data(), barrier_name.size(), finishing);
+        // A peer that reached this barrier and left has nothing more to receive; its
+        // barrier message, already received, still completes the barrier
+        if (!peerClosed()) {
+            postSend(asio_msg_type_t::BARRIER, barrier_name.data(), barrier_name.size(), finishing);
+        }
         recvWait(asio_msg_type_t::BARRIER,
                  [&](const std::string &data) { return data == barrier_name; });
         return 0;
@@ -236,6 +240,10 @@ private:
             if (exception_) {
                 std::rethrow_exception(exception_);
             }
+            // The event loop has stopped, so a queued send would never run
+            if (closed_) {
+                throw std::runtime_error("ASIO peer closed the connection");
+            }
             finishing_ = finishing;
         }
         asio::post(context_, [this, buffer]() {
@@ -310,6 +318,12 @@ private:
                                  recvHead();
                              }
                          });
+    }
+
+    [[nodiscard]] bool
+    peerClosed() {
+        const std::unique_lock lock(mutex_);
+        return closed_;
     }
 
     template<typename F>
