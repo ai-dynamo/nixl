@@ -78,3 +78,20 @@ def test_cli_bad_config_exit_2(tmp_path, capsys):
     bad = tmp_path / "bad.yaml"
     bad.write_text("nope: 1\n")
     assert cpf.main(["--config", str(bad), "--components", "docs/a.md"]) == 2
+
+
+def test_empty_list_is_all(compiled):
+    assert cpf.component_set([], compiled) == ["all"]
+
+
+def test_cli_blank_only_stdin_is_all(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", io.StringIO("   \n\n"))
+    assert cpf.main(["--config", CONFIG, "--components"]) == 0
+    assert json.loads(capsys.readouterr().out) == ["all"]
+
+
+def test_cli_stdin_keeps_surrounding_spaces(monkeypatch, capsys):
+    # " docs/a.txt" is a different (unmatched) path from "docs/a.txt".
+    monkeypatch.setattr(sys, "stdin", io.StringIO(" docs/a.txt\n"))
+    assert cpf.main(["--config", CONFIG, "--components"]) == 0
+    assert json.loads(capsys.readouterr().out) == ["all"]

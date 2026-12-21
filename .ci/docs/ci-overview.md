@@ -450,9 +450,9 @@ jobs:
     uses: ./.github/workflows/changes.yml
   my-job:
     needs: changes
-    if: >
-      contains(fromJSON(needs.changes.outputs.components), 'all') ||
-      contains(fromJSON(needs.changes.outputs.components), 'docs')
+    if: ${{ !cancelled() && (needs.changes.result != 'success' ||
+        contains(fromJSON(needs.changes.outputs.components), 'all') ||
+        contains(fromJSON(needs.changes.outputs.components), 'docs')) }}
 ```
 
 | Workflow | Runs on components |
@@ -466,13 +466,19 @@ every file type. `fern-check`, `fern-preview` and `store-checks` keep their
 native `paths:` lists, and `build_validation`, `blossom-ci`,
 `external_contributor` and `request-nvskills-ci` are not filtered.
 
-`changes.yml` never fails, because a failed `needs` job would make its
-dependents skip, which looks green. It outputs `["all"]` for the PR label
-`ci:full`, a push to `main` or to a branch that is not `pull-request/<n>`,
-any other event (manual, scheduled), an empty file list, and any error
-(GitHub API, checkout, Python, malformed YAML). Unlike the dispatcher it does
-not read the YAML at a pinned ref: it reads the copy in the checked-out
-commit, so a PR that edits `path-filters.yaml` is filtered by its own edit.
+`changes.yml` is built to fail open. Every step in it is `continue-on-error`
+and a final step turns an empty result into `["all"]`, because a failed
+`needs` job would make its dependents skip, and a skipped job satisfies a
+required check. The `needs.changes.result != 'success'` term in each caller's
+`if:` covers what a step cannot: a timeout, a cancelled run or a lost runner
+of `changes` itself still runs the job. The output is `["all"]` for the PR
+label `ci:full` (it counts from the next push or re-run, as the label alone
+triggers no workflow), a PR of 3000 or more changed files (the API's listing
+cap), a push to `main` or to a branch that is not `pull-request/<n>`, any
+other event (manual, scheduled), an empty file list, and any error (GitHub
+API, checkout, Python, malformed YAML). Unlike the dispatcher it does not read
+the YAML at a pinned ref: it reads the copy in the checked-out commit, so a PR
+that edits `path-filters.yaml` is filtered by its own edit.
 
 ## Slurm job naming
 

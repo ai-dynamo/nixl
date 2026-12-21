@@ -71,9 +71,16 @@ jobs:
               ;;
           esac
 
-          labels=$(gh api "repos/$REPO/pulls/$n" --jq '.labels[].name')
-          if grep -qx 'ci:full' <<<"$labels"; then
+          # First line: changed file count; the rest: label names.
+          info=$(gh api "repos/$REPO/pulls/$n" --jq '.changed_files, (.labels[].name)')
+          if grep -qx 'ci:full' <<<"$info"; then
             echo "label ci:full: full run"
+            emit '["all"]'
+            exit 0
+          fi
+          # The files API lists at most 3000 files, so a larger PR is cut short.
+          if [ "$(head -n1 <<<"$info")" -ge 3000 ]; then
+            echo "3000 or more changed files: full run"
             emit '["all"]'
             exit 0
           fi

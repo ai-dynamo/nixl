@@ -147,9 +147,9 @@ def component_set(
     """Sorted components touched by paths; unmatched paths count as 'all'.
 
     'all' absorbs every other component, so the result is ['all'] whenever it
-    is present.
+    is present. No paths at all also means ['all']: fail open.
     """
-    result: set[str] = set()
+    result: set[str] = {"all"} if not paths else set()
     for path in paths:
         result |= components_for(path, compiled) or {"all"}
     return ["all"] if "all" in result else sorted(result)
@@ -172,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{args.config}: {e}", file=sys.stderr)
         return 2
     if args.components:
-        paths = args.files or [line.strip() for line in sys.stdin if line.strip()]
+        paths = args.files or [line.rstrip("\n") for line in sys.stdin if line != "\n"]
         print(json.dumps(component_set(paths, compiled)))
         return 0
     rc = 0

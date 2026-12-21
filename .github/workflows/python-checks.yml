@@ -11,10 +11,12 @@ jobs:
 
   python-checks:
     needs: changes
-    if: >
-      contains(fromJSON(needs.changes.outputs.components), 'all') ||
-      contains(fromJSON(needs.changes.outputs.components), 'ci') ||
-      contains(fromJSON(needs.changes.outputs.components), 'nixl_store')
+    # A failed or cancelled `changes` job must run this job: success() is implicit
+    # otherwise and a skipped job satisfies required checks.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' ||
+        contains(fromJSON(needs.changes.outputs.components), 'all') ||
+        contains(fromJSON(needs.changes.outputs.components), 'ci') ||
+        contains(fromJSON(needs.changes.outputs.components), 'nixl_store')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     strategy:

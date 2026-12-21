@@ -15,8 +15,10 @@ jobs:
 
   run_aws_tests:
     needs: changes
-    if: >
-      contains(fromJSON(needs.changes.outputs.components), 'all')
+    # A failed or cancelled `changes` job must run this job: success() is implicit
+    # otherwise and a skipped job satisfies required checks.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' ||
+        contains(fromJSON(needs.changes.outputs.components), 'all')) }}
     name: Run AWS Tests
     environment: SWX_AWS
     runs-on: ubuntu-24.04
