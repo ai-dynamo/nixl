@@ -22,6 +22,7 @@ filtering".
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 
@@ -140,9 +141,29 @@ def components_for(path: str, compiled: dict[str, list[tuple[str, int]]]) -> set
     return result
 
 
+def component_set(
+    paths: list[str], compiled: dict[str, list[tuple[str, int]]]
+) -> list[str]:
+    """Sorted components touched by paths; unmatched paths count as 'all'.
+
+    'all' absorbs every other component, so the result is ['all'] whenever it
+    is present.
+    """
+    result: set[str] = set()
+    for path in paths:
+        result |= components_for(path, compiled) or {"all"}
+    return ["all"] if "all" in result else sorted(result)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", default=DEFAULT_CONFIG)
+    parser.add_argument(
+        "--components",
+        action="store_true",
+        help="print the JSON array of components the files touch (paths from "
+        "arguments, or one per line on stdin when none are given)",
+    )
     parser.add_argument("files", nargs="*")
     args = parser.parse_args(argv)
     try:
@@ -150,6 +171,10 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as e:
         print(f"{args.config}: {e}", file=sys.stderr)
         return 2
+    if args.components:
+        paths = args.files or [line.strip() for line in sys.stdin if line.strip()]
+        print(json.dumps(component_set(paths, compiled)))
+        return 0
     rc = 0
     for path in args.files:
         if not components_for(path, compiled):
