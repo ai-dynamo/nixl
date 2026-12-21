@@ -95,6 +95,12 @@ public:
     void
     reportUnparsableParent(std::size_t size) const noexcept;
 
+    /** @brief Logs this tracer's first supplied baggage that is longer than
+     *         maxBaggageSize or not printable ASCII at WARN; later ones are not
+     *         logged. */
+    void
+    reportUnparsableBaggage(std::size_t size) const noexcept;
+
     [[nodiscard]] std::span<const std::unique_ptr<TraceBackend>>
     backends() const noexcept {
         return backends_;
@@ -107,10 +113,10 @@ public:
     beginContextSpan(Name name, Kind kind, const TraceIdentity &identity) override;
 
     void
-    pushContext(const TraceIdentity &identity) override;
+    pushContext(const TraceIdentity &identity) noexcept override;
 
     void
-    popContext() override;
+    popContext() noexcept override;
 
     void
     emitSpan(Name name, Kind kind, nixlTime::us_t start) override;
@@ -153,14 +159,17 @@ public:
     [[nodiscard]] std::optional<TraceContext>
     parseParentContext(const nixl_blob_t &value) const override;
 
+    [[nodiscard]] std::string_view
+    parseBaggage(const nixl_blob_t &value) const override;
+
     [[nodiscard]] std::string
     traceparent(const TraceContext &context) const override;
 
     [[nodiscard]] std::unique_ptr<nixlBackendTraceSink>
     makeSink(std::string backend, std::function<void(std::uint64_t)> on_dropped) override;
 
-    const TraceIdentity *
-    swapCurrentIdentity(const TraceIdentity *identity) noexcept override;
+    CurrentScope
+    swapCurrentScope(const CurrentScope &scope) noexcept override;
 
 private:
     std::vector<std::unique_ptr<TraceBackend>> backends_;
@@ -169,6 +178,7 @@ private:
     const bool needsTimestamps_;
     mutable std::atomic<bool> contextFailureLogged_ = false;
     mutable std::atomic<bool> unparsableParentLogged_ = false;
+    mutable std::atomic<bool> unparsableBaggageLogged_ = false;
 };
 
 } // namespace nixl::trace
