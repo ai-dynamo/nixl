@@ -1,0 +1,2106 @@
+{
+  "uid": "nixl_ssd_pooling",
+  "title": "NIXL SSD Pooling",
+  "description": "NIXL SSD Pooling Agents: staging pool, NIXL requests, load/store volume, latency and traces.",
+  "tags": [
+    "nixl_ssd_pooling"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "graphTooltip": 1,
+  "refresh": "10s",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "links": [
+    {
+      "title": "Explore traces",
+      "type": "link",
+      "icon": "external link",
+      "url": "/explore?left=%7B%22datasource%22:%22tempo%22,%22queries%22:%5B%7B%22refId%22:%22A%22,%22datasource%22:%7B%22type%22:%22tempo%22,%22uid%22:%22tempo%22%7D,%22queryType%22:%22traceql%22,%22query%22:%22%7Bname%3D%5C%22nixl.ssd_pooling.batch_load%5C%22%20%26%26%20duration%20%3E%205ms%7D%22%7D%5D%7D"
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "host_name",
+        "label": "Host",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(nixl_ssd_pooling_staging_slots, host_name)",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(nixl_ssd_pooling_staging_slots, host_name)",
+          "refId": "var-host_name"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        }
+      },
+      {
+        "name": "nixl_ssd_pooling_agent",
+        "label": "Agent",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(nixl_ssd_pooling_staging_slots{host_name=~\"$host_name\"}, nixl_ssd_pooling_agent)",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(nixl_ssd_pooling_staging_slots{host_name=~\"$host_name\"}, nixl_ssd_pooling_agent)",
+          "refId": "var-nixl_ssd_pooling_agent"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        }
+      },
+      {
+        "name": "op",
+        "label": "Batch op (heatmaps)",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(nixl_ssd_pooling_batch_duration_microseconds_count, op)",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(nixl_ssd_pooling_batch_duration_microseconds_count, op)",
+          "refId": "var-op"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        }
+      },
+      {
+        "name": "rate",
+        "label": "Rate window",
+        "type": "custom",
+        "query": "30s,1m,5m",
+        "current": {
+          "selected": true,
+          "text": "1m",
+          "value": "1m"
+        },
+        "options": [
+          {
+            "selected": false,
+            "text": "30s",
+            "value": "30s"
+          },
+          {
+            "selected": true,
+            "text": "1m",
+            "value": "1m"
+          },
+          {
+            "selected": false,
+            "text": "5m",
+            "value": "5m"
+          }
+        ]
+      },
+      {
+        "name": "slow_ms",
+        "label": "Slow threshold (ms)",
+        "type": "textbox",
+        "query": "5",
+        "current": {
+          "text": "5",
+          "value": "5"
+        },
+        "options": [
+          {
+            "selected": true,
+            "text": "5",
+            "value": "5"
+          }
+        ]
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "Staging",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": []
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Staging occupancy across agents",
+      "description": "Share of staging slots in use per Agent, 100 * (1 - free / pool size); quarantined slots count as used. max (red) is the fullest Agent and avg the mean over Agents, both from the lowest free count seen in each $rate window; the series named after an Agent is the fullest one (topk 1). Right axis: waiting acquires, the maximum over Agents, by use.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 0,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "max"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "avg"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "waiters.*"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "min",
+                "value": 0
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(100 * (1 - sum by (host_name, nixl_ssd_pooling_agent) (min_over_time(nixl_ssd_pooling_staging_slots{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\", state=\"free\"}[$rate])) / sum by (host_name, nixl_ssd_pooling_agent) (nixl_ssd_pooling_staging_slots{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"})))",
+          "legendFormat": "max",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "avg(100 * (1 - sum by (host_name, nixl_ssd_pooling_agent) (avg_over_time(nixl_ssd_pooling_staging_slots{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\", state=\"free\"}[$rate])) / sum by (host_name, nixl_ssd_pooling_agent) (nixl_ssd_pooling_staging_slots{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"})))",
+          "legendFormat": "avg",
+          "refId": "B",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "topk(1, 100 * (1 - sum by (host_name, nixl_ssd_pooling_agent) (min_over_time(nixl_ssd_pooling_staging_slots{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\", state=\"free\"}[$rate])) / sum by (host_name, nixl_ssd_pooling_agent) (nixl_ssd_pooling_staging_slots{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"})))",
+          "legendFormat": "{{nixl_ssd_pooling_agent}}",
+          "refId": "C",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (use) (nixl_ssd_pooling_staging_waiters{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"})",
+          "legendFormat": "waiters {{use}}",
+          "refId": "D",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 31,
+      "type": "timeseries",
+      "title": "Staging exhaustion",
+      "description": "Acquires that found no slot for their use and had to wait, per second by Agent and use (RECEIVE also counts waits held back by the slot reserved for serving). Right axis: fraction of time the pool had no free slot at all (updated when an empty period ends).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 6,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "empty.*"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (nixl_ssd_pooling_agent, use) (rate(nixl_ssd_pooling_staging_exhausted_total{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate]))",
+          "legendFormat": "{{nixl_ssd_pooling_agent}} {{use}}",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (nixl_ssd_pooling_agent) (rate(nixl_ssd_pooling_staging_empty_duration_microseconds_total{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate])) / 1e6",
+          "legendFormat": "empty {{nixl_ssd_pooling_agent}}",
+          "refId": "B",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Staging waiters",
+      "description": "Acquires suspended for a staging slot. Anything above zero for long means the pool is the bottleneck.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 12,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (nixl_ssd_pooling_agent, use) (nixl_ssd_pooling_staging_waiters{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"})",
+          "legendFormat": "{{nixl_ssd_pooling_agent}} {{use}}",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Staging acquire latency and timeouts",
+      "description": "Wait for a staging slot by use (SERVE on the owner, RECEIVE on the requester); timeouts per second on the right axis.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 18,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "\u00b5s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "timeouts.*"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ops"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, use) (rate(nixl_ssd_pooling_staging_acquire_duration_microseconds_bucket{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate])))",
+          "legendFormat": "p50 {{use}}",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, use) (rate(nixl_ssd_pooling_staging_acquire_duration_microseconds_bucket{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate])))",
+          "legendFormat": "p99 {{use}}",
+          "refId": "B",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(nixl_ssd_pooling_staging_acquire_duration_microseconds_count{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\", outcome=\"timeout\"}[$rate])) or vector(0)",
+          "legendFormat": "timeouts/s",
+          "refId": "C",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 32,
+      "type": "row",
+      "title": "Staging per agent",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 9
+      },
+      "panels": [
+        {
+          "id": 33,
+          "type": "timeseries",
+          "title": "Staging slots by state: $nixl_ssd_pooling_agent",
+          "description": "Slots of this Agent's staging pool, stacked by state: free, leased to receive (its own remote loads), serve (peer requests it answers) or quarantined (retired for good). The sum is the pool size.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 0,
+            "y": 10
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 60,
+                "showPoints": "never",
+                "spanNulls": true,
+                "stacking": {
+                  "mode": "normal",
+                  "group": "A"
+                }
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "sum by (state) (nixl_ssd_pooling_staging_slots{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"})",
+              "legendFormat": "{{state}}",
+              "refId": "A",
+              "editorMode": "code",
+              "range": true,
+              "instant": false
+            }
+          ],
+          "repeat": "nixl_ssd_pooling_agent",
+          "repeatDirection": "h",
+          "maxPerRow": 3
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "row",
+      "title": "NIXL requests",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 10
+      },
+      "panels": []
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "NIXL requests in flight",
+      "description": "Requests posted to a NIXL agent (g3, g3-lane-N, ucx, ucx-group-N) and not yet in a terminal status.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 11
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (nixl_agent, backend, op) (nixl_ssd_pooling_nixl_requests_inflight{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"})",
+          "legendFormat": "{{nixl_agent}} {{backend}} {{op}}",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Posted requests per second",
+      "description": "NIXL requests posted per second, per NIXL agent and direction.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 11
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (nixl_agent, op) (rate(nixl_ssd_pooling_nixl_requests_posted_total{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate]))",
+          "legendFormat": "{{nixl_agent}} {{op}}",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "NIXL bytes per second",
+      "description": "Bytes posted to NIXL per second, per NIXL agent and direction.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 11
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (nixl_agent, op) (rate(nixl_ssd_pooling_nixl_bytes_total{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate]))",
+          "legendFormat": "{{nixl_agent}} {{op}}",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "NIXL request duration (post to terminal status)",
+      "description": "p50 and p99 of the time from posting a NIXL request to its terminal status.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 19
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "\u00b5s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, nixl_agent, op) (rate(nixl_ssd_pooling_nixl_request_duration_microseconds_bucket{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate])))",
+          "legendFormat": "p50 {{nixl_agent}} {{op}}",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, nixl_agent, op) (rate(nixl_ssd_pooling_nixl_request_duration_microseconds_bucket{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate])))",
+          "legendFormat": "p99 {{nixl_agent}} {{op}}",
+          "refId": "B",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Pipeline stage duration p99",
+      "description": "p99 of each stage of the load and store pipeline: owner_slot_wait, owner_read_await, owner_write_await, requester_owner_window_wait, ucx_metadata_prepare, ucx_payload_await, disk_worker_queue, disk_payload_await.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 19
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "\u00b5s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, stage) (rate(nixl_ssd_pooling_stage_duration_microseconds_bucket{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate])))",
+          "legendFormat": "{{stage}}",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "row",
+      "title": "Load and store volume",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 27
+      },
+      "panels": []
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Loaded bytes per second: local vs remote",
+      "description": "Value bytes of successfully loaded objects: from this Agent's own disks, or from a peer (by owner).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 28
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 40,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(nixl_ssd_pooling_load_local_bytes_total{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate]))",
+          "legendFormat": "local",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (owner) (rate(nixl_ssd_pooling_load_remote_bytes_total{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate]))",
+          "legendFormat": "remote from {{owner}}",
+          "refId": "B",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Loaded keys per second: local vs remote",
+      "description": "Successfully loaded objects per second, local and remote.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 28
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 40,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(nixl_ssd_pooling_load_local_keys_total{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate]))",
+          "legendFormat": "local keys",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (owner) (rate(nixl_ssd_pooling_load_remote_objects_total{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate]))",
+          "legendFormat": "remote objects from {{owner}}",
+          "refId": "B",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Served bytes and objects per second, by requester",
+      "description": "Objects (and their value bytes) this Agent delivered to peers' loads, per requester.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 28
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (requester) (rate(nixl_ssd_pooling_serve_load_bytes_total{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate]))",
+          "legendFormat": "load bytes/s to {{requester}}",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (requester) (rate(nixl_ssd_pooling_serve_load_objects_total{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate]))",
+          "legendFormat": "load objects/s to {{requester}}",
+          "refId": "B",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Stored bytes per second: local vs remote",
+      "description": "Value bytes of successfully stored objects: on this Agent's own disks, pushed to a peer (by owner), or committed here for a peer's store (by requester).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 36
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(nixl_ssd_pooling_store_local_bytes_total{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate]))",
+          "legendFormat": "local",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (owner) (rate(nixl_ssd_pooling_store_remote_bytes_total{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate]))",
+          "legendFormat": "remote to {{owner}}",
+          "refId": "B",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (requester) (rate(nixl_ssd_pooling_serve_store_bytes_total{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate]))",
+          "legendFormat": "served for {{requester}}",
+          "refId": "C",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Stored keys per second: local vs remote",
+      "description": "Successfully stored objects per second.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 36
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(nixl_ssd_pooling_store_local_keys_total{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate]))",
+          "legendFormat": "local keys",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (owner) (rate(nixl_ssd_pooling_store_remote_keys_total{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate]))",
+          "legendFormat": "remote keys to {{owner}}",
+          "refId": "B",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (requester) (rate(nixl_ssd_pooling_serve_store_objects_total{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate]))",
+          "legendFormat": "served objects for {{requester}}",
+          "refId": "C",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "type": "row",
+      "title": "Latency",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 44
+      },
+      "panels": []
+    },
+    {
+      "id": 18,
+      "type": "timeseries",
+      "title": "Batch latency (p50 / p99) by operation",
+      "description": "Admission to published result of load, store and exists batches.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 45
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "\u00b5s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, op) (rate(nixl_ssd_pooling_batch_duration_microseconds_bucket{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate])))",
+          "legendFormat": "p50 {{op}}",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, op) (rate(nixl_ssd_pooling_batch_duration_microseconds_bucket{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate])))",
+          "legendFormat": "p99 {{op}}",
+          "refId": "B",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "type": "timeseries",
+      "title": "Batches per second by operation and status",
+      "description": "Completed batches per second; NOT_FOUND and ERROR are visible here.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 45
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (op, status) (rate(nixl_ssd_pooling_batch_duration_microseconds_count{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate]))",
+          "legendFormat": "{{op}} {{status}}",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "type": "heatmap",
+      "title": "Batch latency heatmap: $op",
+      "description": "Distribution of batch durations, one panel per operation (variable op).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 53
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "hideFrom": {
+              "legend": false
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "calculate": false,
+        "yAxis": {
+          "axisPlacement": "left",
+          "unit": "\u00b5s"
+        },
+        "color": {
+          "mode": "scheme",
+          "scheme": "Spectral",
+          "fill": "dark-orange",
+          "scale": "exponential",
+          "exponent": 0.5,
+          "steps": 64
+        },
+        "cellGap": 1,
+        "legend": {
+          "show": true
+        },
+        "tooltip": {
+          "mode": "single",
+          "yHistogram": false,
+          "showColorScale": false
+        },
+        "rowsFrame": {
+          "layout": "auto"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (le) (rate(nixl_ssd_pooling_batch_duration_microseconds_bucket{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\", op=\"$op\"}[$rate]))",
+          "legendFormat": "{{le}}",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false,
+          "format": "heatmap"
+        }
+      ],
+      "repeat": "op",
+      "repeatDirection": "h",
+      "maxPerRow": 3
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "Metadata lookup latency by provider",
+      "description": "Remote key lookups of loads and exists (etcd, tcpstore or the application callback).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 61
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "\u00b5s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, provider) (rate(nixl_ssd_pooling_metadata_lookup_duration_microseconds_bucket{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate])))",
+          "legendFormat": "p50 {{provider}}",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, provider) (rate(nixl_ssd_pooling_metadata_lookup_duration_microseconds_bucket{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate])))",
+          "legendFormat": "p99 {{provider}}",
+          "refId": "B",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "Key announce latency by observer",
+      "description": "Reporting stored and removed keys to each observer (etcd, tcpstore, client callback).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 61
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "\u00b5s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, observer) (rate(nixl_ssd_pooling_key_announce_duration_microseconds_bucket{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate])))",
+          "legendFormat": "p50 {{observer}}",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, observer) (rate(nixl_ssd_pooling_key_announce_duration_microseconds_bucket{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"}[$rate])))",
+          "legendFormat": "p99 {{observer}}",
+          "refId": "B",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "type": "row",
+      "title": "Agent stats",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 69
+      },
+      "panels": []
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "Agent stats: handles and batches",
+      "description": "The fields of Agent.stats() as gauges.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 70
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (nixl_ssd_pooling_agent) (nixl_ssd_pooling_agent_retained_handles{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"})",
+          "legendFormat": "{{nixl_ssd_pooling_agent}} retained handles",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (nixl_ssd_pooling_agent) (nixl_ssd_pooling_agent_in_progress_batches{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"})",
+          "legendFormat": "{{nixl_ssd_pooling_agent}} in-progress batches",
+          "refId": "B",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (nixl_ssd_pooling_agent) (nixl_ssd_pooling_agent_direct_quarantined_handles{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"})",
+          "legendFormat": "{{nixl_ssd_pooling_agent}} quarantined handles",
+          "refId": "C",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (nixl_ssd_pooling_agent) (nixl_ssd_pooling_agent_key_change_callback_errors{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"})",
+          "legendFormat": "{{nixl_ssd_pooling_agent}} key-change callback errors",
+          "refId": "D",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 25,
+      "type": "timeseries",
+      "title": "Agent stats: regions, work and staging",
+      "description": "The fields of Agent.stats() as gauges; outstanding work keeps the event loop awake.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 70
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (nixl_ssd_pooling_agent) (nixl_ssd_pooling_agent_registered_regions{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"})",
+          "legendFormat": "{{nixl_ssd_pooling_agent}} registered regions",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (nixl_ssd_pooling_agent) (nixl_ssd_pooling_agent_outstanding_work{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"})",
+          "legendFormat": "{{nixl_ssd_pooling_agent}} outstanding work",
+          "refId": "B",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (nixl_ssd_pooling_agent) (nixl_ssd_pooling_agent_staging_free_slots{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"})",
+          "legendFormat": "{{nixl_ssd_pooling_agent}} free staging slots",
+          "refId": "C",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (nixl_ssd_pooling_agent) (nixl_ssd_pooling_agent_staging_quarantined_slots{host_name=~\"$host_name\", nixl_ssd_pooling_agent=~\"$nixl_ssd_pooling_agent\"})",
+          "legendFormat": "{{nixl_ssd_pooling_agent}} quarantined staging slots",
+          "refId": "D",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 26,
+      "type": "row",
+      "title": "Traces (Tempo)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 78
+      },
+      "panels": []
+    },
+    {
+      "id": 27,
+      "type": "table",
+      "title": "Slow batch_load traces",
+      "description": "TraceQL search; click a trace id to open the waterfall. Threshold: variable slow_ms.",
+      "datasource": {
+        "type": "tempo",
+        "uid": "tempo"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 79
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "tempo",
+            "uid": "tempo"
+          },
+          "refId": "A",
+          "queryType": "traceql",
+          "query": "{name=\"nixl.ssd_pooling.batch_load\" && duration > ${slow_ms}ms}",
+          "limit": 20,
+          "tableType": "traces"
+        }
+      ]
+    },
+    {
+      "id": 28,
+      "type": "table",
+      "title": "Slow staging_to_network spans (owner side)",
+      "description": "Owner-side network writes slower than slow_ms.",
+      "datasource": {
+        "type": "tempo",
+        "uid": "tempo"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 79
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "tempo",
+            "uid": "tempo"
+          },
+          "refId": "A",
+          "queryType": "traceql",
+          "query": "{name=\"staging_to_network\" && duration > ${slow_ms}ms}",
+          "limit": 20,
+          "tableType": "spans"
+        }
+      ]
+    },
+    {
+      "id": 29,
+      "type": "table",
+      "title": "Slow metadata lookups",
+      "description": "Key lookups slower than slow_ms.",
+      "datasource": {
+        "type": "tempo",
+        "uid": "tempo"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 88
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "tempo",
+            "uid": "tempo"
+          },
+          "refId": "A",
+          "queryType": "traceql",
+          "query": "{name=\"metadata.lookup\" && duration > ${slow_ms}ms}",
+          "limit": 20,
+          "tableType": "spans"
+        }
+      ]
+    },
+    {
+      "id": 30,
+      "type": "text",
+      "title": "TraceQL cheat sheet",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 88
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "Open **Explore** with the **Tempo** data source and paste:\n\n* one request's tree: open a trace id from the tables, or `{ trace:id = \"<trace id>\" }`\n* slow loads: `{ name = \"nixl.ssd_pooling.batch_load\" && duration > 5ms }`\n* loads that touched a peer: `{ name = \"nixl.ssd_pooling.batch_load\" } >> { name = \"rpc LOAD_BATCH\" }`\n* slow owner network writes: `{ name = \"staging_to_network\" && duration > 2ms }`\n* slow metadata lookups: `{ name = \"metadata.lookup\" && duration > 5ms }`\n* one Agent: add `&& span.nixl.ssd_pooling.agent = \"<name>\"`\n\nMetrics are exported every 5 s; traces are sampled (`OTEL_TRACES_SAMPLER_ARG`)."
+      }
+    }
+  ]
+}

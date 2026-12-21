@@ -6,3 +6,4 @@
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `NIXL_PLUGIN_UCX_WARNING_TIMEOUT` | Integer (ms) | `5000` | Timeout in milliseconds for UCX memory registration warning. If a memory registration takes longer than this threshold, a warning is logged. Replaces the deprecated `NIXL_UCX_WARNING_TIMEOUT`. |
+| `NIXL_PLUGIN_UCX_FORCE_CLOSE` | Boolean | `true` | Close UCX endpoints forcibly when peer error handling is on. A forced close does not tell the remote side, whose endpoint then keeps the closed one and drops what it sends until it is recreated. Set to `0` to close gracefully, for applications that reconnect to peers that may still be alive. |

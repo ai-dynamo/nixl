@@ -32,3 +32,11 @@ ucx-spcx-plugin-install/
 /fern/snippets/generated/*
 /fern/docs/assets/figures/generated/
 /.cache/fern-docs-tools/
+
+# Local build products of runtime/ssd_pooling (runtime/ssd_pooling/tools)
+/nixl-install/
+/build-nixl/
+/build-wheel/
+/dist/
+/build/
+/perf-out/

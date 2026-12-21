@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[workspace]
+resolver = "2"
+members = ["crates/ssd_pooling", "crates/ssd_pooling_py"]
+
+[workspace.package]
+version = "0.0.6"
+edition = "2021"
+# `u64::is_multiple_of` (stable since 1.88). The toolchain is pinned in
+# rust-toolchain.toml.
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/ai-dynamo/nixl"
+publish = false
+
+# `clippy -D warnings` turns these into errors. AGENTS.md requires a doc comment on every
+# public item and a SAFETY comment on every unsafe block.
+[workspace.lints.rust]
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = 1
+# pyo3 turns panics into Python exceptions: keep unwinding.
+panic = "unwind"

@@ -29,6 +29,30 @@ reviews:
         the correctness and API checks, check that the PR description,
         changed comments, docs, and names match the code, and that new code
         reuses existing helpers.
+    - path: "runtime/ssd_pooling/**"
+      instructions: |
+        NIXL SSD Pooling Rust workspace (runtime/ssd_pooling): crates/ssd_pooling (library) and crates/ssd_pooling_py (PyO3 module).
+        Module state lives on the single agent thread (Rc/RefCell, no locks); only
+        the facade SsdPoolingAgent is Send + Sync. Every module has a README.md; items
+        used only by tests are pub with #[doc(hidden)] // test support; configuration
+        types are named *Config. Do not define types inside functions. unsafe needs
+        a // SAFETY: comment.
+        Ensure that the public Rust (SsdPoolingAgent) and Python APIs are aligned: they
+        must expose the same methods, with the same behavior and the same method
+        documentation (Rust doc comments and Python docstrings). Check defaults,
+        inputs, results, errors, state transitions, ownership and lifetime guarantees.
+        Well-reasoned exceptions are permitted only when documented in code
+        comments next to the affected API or binding, with the reason stated.
+        Flag undocumented or unjustified differences. The PyO3 binding should
+        convert and forward; shared behavior belongs in SsdPoolingAgent. Review the
+        Rust facade, the binding, the Python methods and the native stubs together.
+        Naming of task components: {Local,Remote}{Storer,Loader} are long-lived
+        per-Agent components, created by the task factory; they take vectors of
+        {Local,Remote}{Store,Load}Item. Reserve the postfix Request/Reply for peer
+        RPC messages (e.g. RemoteStoreRequest). *Task types are one-shot.
+        NIXL SSD Pooling should be built like NIXL Store (runtime/store), with
+        maturin. Flag build changes that diverge from it. Its packaging differs
+        on purpose: it ships inside the NIXL wheel; do not flag that.
   pre_merge_checks:
     custom_checks:
       - name: "nixl-install guidance sync"

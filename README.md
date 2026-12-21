@@ -65,7 +65,10 @@ NIXL requires a C++20 compatible compiler (GCC >= 11 or Clang >= 14).
 
 ### Python
 
-`pip3 install meson ninja pybind11 tomlkit`
+`pip3 install meson ninja 'pybind11>=2.12.0' tomlkit`
+
+If the system package is older, ensure `pybind11-config` from the active
+Python environment is on `PATH` so Meson can find the newer headers.
 
 ### UCX
 

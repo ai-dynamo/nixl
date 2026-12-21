@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "ssd_pooling_py"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Python extension module (nixl.ssd_pooling._native) of NIXL SSD Pooling"
+
+[lints]
+workspace = true
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+ssd_pooling = { path = "../ssd_pooling" }
+libc = "0.2"
+pyo3 = { version = "=0.27.2", features = ["abi3-py310"] }
+# Rust log records -> Python `logging` (see src/logging.rs). The `log` feature of `tracing` makes
+# the crate's `tracing` events log records while no tracing subscriber is installed (feature
+# unification: the ssd_pooling crate itself stays free of it).
+pyo3-log = "0.13"
+log = "0.4"
+tracing = { version = "0.1", features = ["log"] }
+
+[features]
+# Needed to build the Python extension module (not to link it into a test binary); maturin
+# enables it (pyproject.toml, as in NIXL Store).
+extension-module = ["pyo3/extension-module"]
+# Forwards to `ssd_pooling/otel` (OpenTelemetry export).
+otel = ["ssd_pooling/otel"]
