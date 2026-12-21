@@ -17,7 +17,7 @@ if 'UCX' in static_plugins and not enabled_plugins.get('UCX')
     error('UCX cannot be listed in static_plugins when UCX is disabled')
 endif
 
-if build_tests
+if build_fault_config
     subdir('fault_injection')
 endif
 

@@ -635,7 +635,8 @@ absl_time_dep = dependency('absl_time', required: false)
 absl_deps = [absl_log_dep, absl_log_initialize_dep, absl_flat_hash_map_dep, absl_status_dep,
              absl_statusor_dep, absl_strings_dep, absl_synchronization_dep, absl_time_dep]
 build_tests = get_option('build_tests') and get_option('buildtype') != 'release'
-if build_tests
+build_fault_config = get_option('build_fault_injection') or build_tests
+if build_fault_config
   absl_crc32c_dep = dependency('absl_crc32c', required: false)
   absl_deps += absl_crc32c_dep
 endif

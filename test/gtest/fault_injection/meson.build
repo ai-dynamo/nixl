@@ -56,3 +56,60 @@ plugin_loader_test = executable('plugin_loader_test',
 test('plugin_loader', plugin_loader_test,
      depends: [loader_fixture, loader_fixture_no_fini],
      env: sanitizer_env, suite: ['resiliency', 'sanitizer'])
+
+test('forwarding_interface', find_program('python3'),
+     args: files('check_forwarding_interface.py',
+                 '../../../src/api/cpp/backend/backend_engine.h',
+                 '../../../src/plugins/fault_injection/forwarding_engine.h'),
+     suite: ['resiliency', 'sanitizer'])
+
+forwarding_test = executable('forwarding_engine_test',
+    ['../forwarding_engine.cpp', '../mocks/gmock_engine.cpp'],
+    include_directories: [nixl_inc_dirs, utils_inc_dirs],
+    dependencies: [nixl_infra, nixl_common_dep, nixl_fault_config_dep, dl_dep, gmock_dep,
+                   dependency('gtest', version: '>=1.11.0', main: true)])
+test('forwarding_engine', forwarding_test,
+     env: sanitizer_env, suite: ['resiliency', 'sanitizer'])
+
+proxy_plugin_test = executable('proxy_plugin_test',
+    'proxy_plugin_test.cpp',
+    '../common.cpp',
+    cpp_args: [
+        '-DLOADER_FIXTURE_PATH="' + loader_fixture.full_path() + '"',
+        '-DPROXY_PLUGIN_PATH="' + fault_proxy.full_path() + '"',
+    ],
+    include_directories: [nixl_inc_dirs, utils_inc_dirs],
+    link_with: loader_fixture_mocks,
+    dependencies: [nixl_dep, nixl_infra, nixl_common_dep, dl_dep, gmock_dep,
+                   dependency('gtest', version: '>=1.11.0', main: true)])
+
+test('proxy_plugin', proxy_plugin_test,
+     args: ['--gtest_filter=-proxyPluginTest.CoreDiscovery'],
+     depends: [fault_proxy, loader_fixture],
+     env: sanitizer_env, suite: ['resiliency', 'sanitizer'])
+test('proxy_discovery', proxy_plugin_test,
+     args: ['--gtest_filter=proxyPluginTest.CoreDiscovery'],
+     depends: [fault_proxy, loader_fixture],
+     env: sanitizer_env, suite: ['resiliency', 'sanitizer'])
+
+if is_variable('ucx_backend_lib') and 'UCX' not in static_plugins and get_option('buildtype') != 'debug'
+    proxy_ucx_test = executable('proxy_ucx_test',
+        'proxy_ucx_test.cpp',
+        '../common.cpp',
+        cpp_args: [
+            '-DPROXY_PLUGIN_PATH="' + fault_proxy.full_path() + '"',
+            '-DREAL_UCX_PLUGIN_PATH="' + ucx_backend_lib.full_path() + '"',
+        ],
+        include_directories: [nixl_inc_dirs, utils_inc_dirs],
+        dependencies: [nixl_dep, nixl_infra, nixl_common_dep,
+                       dependency('gtest', version: '>=1.11.0', main: true)])
+    test('proxy_ucx', proxy_ucx_test,
+         args: ['--gtest_filter=proxyModes/proxyUcxTest.TransfersDramBetweenAgents/Forwarding'],
+         depends: [fault_proxy, ucx_backend_lib],
+         env: sanitizer_env, suite: ['resiliency', 'sanitizer'], timeout: 30)
+    # The plugin manager caches the configuration for the life of the process.
+    test('proxy_ucx_injection', proxy_ucx_test,
+         args: ['--gtest_filter=proxyModes/proxyUcxTest.TransfersDramBetweenAgents/Injecting'],
+         depends: [fault_proxy, ucx_backend_lib],
+         env: sanitizer_env, suite: ['resiliency', 'sanitizer'], timeout: 30)
+endif
