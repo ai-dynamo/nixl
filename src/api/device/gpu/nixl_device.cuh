@@ -81,6 +81,58 @@ put(const memViewElem &src,
     return impl::put<level, mode>(src, dst, size, channel_id, flags, xfer_status);
 }
 
+#if defined(NIXL_HAVE_UCX_PUT_CTX_API)
+using putCtx = impl::ucx::putCtx;
+
+/**
+ * @brief Resolve a fixed UCX_DIRECT source entry and channel for PUTs to varying peers.
+ *
+ * The UCX_DIRECT specialization requires both views to come from the UCX backend.
+ * Both views must remain valid until all submitted transfers complete.
+ */
+template<exec_mode_t mode = exec_mode_t::DYNAMIC>
+__device__ inline nixl_status_t
+preparePutCtx(nixlMemViewH src,
+              unsigned src_index,
+              nixlMemViewH dst,
+              unsigned channel_id,
+              putCtx &put_ctx) {
+    static_assert(mode == exec_mode_t::DYNAMIC || mode == exec_mode_t::UCX_DIRECT);
+    if (src == nullptr || dst == nullptr) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
+    const auto *src_view = impl::detail::asDeviceMemView(src);
+    const auto *dst_view = impl::detail::asDeviceMemView(dst);
+    if constexpr (mode == exec_mode_t::DYNAMIC) {
+        if (src_view->execution_mode != exec_mode_t::UCX_DIRECT ||
+            dst_view->execution_mode != exec_mode_t::UCX_DIRECT) {
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
+    }
+    return impl::ucx::preparePutCtx(
+        src_view->backend_memview, src_index, dst_view->backend_memview, channel_id, put_ctx);
+}
+
+/**
+ * @brief Submit a PUT to a remote entry using a PUT context.
+ *
+ * Offsets and size must fit the entries. Query requested completions with
+ * getXferStatus<level, exec_mode_t::UCX_DIRECT>.
+ */
+template<level_t level = level_t::THREAD>
+__device__ inline nixl_status_t
+putWithCtx(const putCtx &put_ctx,
+           unsigned dst_index,
+           size_t src_offset,
+           size_t dst_offset,
+           size_t size,
+           uint64_t flags = 0,
+           xferStatusH *xfer_status = nullptr) {
+    return impl::ucx::putWithCtx<level>(
+        put_ctx, dst_index, src_offset, dst_offset, size, flags, xfer_status);
+}
+#endif
+
 /**
  * @brief Post a single-region memory transfer from remote to local GPU.
  *

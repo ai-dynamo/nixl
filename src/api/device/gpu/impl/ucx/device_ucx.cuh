@@ -21,6 +21,11 @@
 
 #include <ucp/api/device/ucp_device_impl.h>
 
+#if __has_include(<ucp/api/device/ucp_device_put_ctx.h>)
+#include <ucp/api/device/ucp_device_put_ctx.h>
+#define NIXL_HAVE_UCX_PUT_CTX_API 1
+#endif
+
 #include <cassert>
 #include <cstring>
 
@@ -88,6 +93,40 @@ __device__ inline ucp_device_remote_mem_list_h
 remoteMemList(nixlMemViewH mvh) {
     return static_cast<ucp_device_remote_mem_list_h>(mvh);
 }
+
+#if defined(NIXL_HAVE_UCX_PUT_CTX_API)
+using putCtx = ucp_device_put_ctx_t;
+
+__device__ inline nixl_status_t
+preparePutCtx(nixlMemViewH src,
+              unsigned src_index,
+              nixlMemViewH dst,
+              unsigned channel_id,
+              putCtx &put_ctx) {
+    const auto status = ucp_device_prepare_put_ctx(
+        localMemList(src), src_index, remoteMemList(dst), channel_id, put_ctx);
+    return status == UCS_OK ? NIXL_SUCCESS : NIXL_ERR_INVALID_PARAM;
+}
+
+template<level_t level>
+__device__ inline nixl_status_t
+putWithCtx(const putCtx &put_ctx,
+           unsigned dst_index,
+           size_t src_offset,
+           size_t dst_offset,
+           size_t size,
+           uint64_t flags,
+           xferStatusH *xfer_status) {
+    return convertSubmitStatus(
+        ucp_device_put_with_ctx<ucsDeviceLevel<level>::value>(put_ctx,
+                                                              dst_index,
+                                                              src_offset,
+                                                              dst_offset,
+                                                              size,
+                                                              toUcpFlags(flags),
+                                                              requestPtr(xfer_status)));
+}
+#endif
 
 template<level_t level>
 __device__ nixl_status_t
