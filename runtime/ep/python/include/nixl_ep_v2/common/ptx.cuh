@@ -185,16 +185,18 @@ __forceinline__ __device__ bool cta_barrier_or(int idx, bool pred) {
 }
 
 /// LD/ST instructions
+template <bool kNonCoherent>
 __forceinline__ __device__ int4 ldg_with_gez_pred(const int4* ptr, int value, TMACacheHint cache_hint = TMACacheHint::kEvictFirst) {
+    static constexpr char kNC[] = ".nc", kDefault[] = "";
     int4 ret = make_int4(0, 0, 0, 0);
     asm volatile(
         "{\n\t"
         "  .reg .pred p;\n\t"
         "  setp.ge.s32 p, %5, 0;\n\t"
-        "  @p ld.L1::no_allocate.L2::cache_hint.global.nc.v4.s32 {%0, %1, %2, %3}, [%4], %6;\n\t"
+        "  @p ld.L1::no_allocate.L2::cache_hint.global%7.v4.s32 {%0, %1, %2, %3}, [%4], %6;\n\t"
         "}"
         : "+r"(ret.x), "+r"(ret.y), "+r"(ret.z), "+r"(ret.w)
-        : "l"(ptr), "r"(value), "l"(cache_hint)
+        : "l"(ptr), "r"(value), "l"(cache_hint), "C"(kNonCoherent ? kNC : kDefault)
         : "memory");
     return ret;
 }

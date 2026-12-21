@@ -142,7 +142,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     cudaGridDependencySynchronize();
     EP_PROFILE_STAMP(profile_workspace, CombineReduceReady);
 
-    const auto finish_token = [&](const int token_idx, const int chunk_idx, const TokenIndices& indices) {
+    const auto finish_token = [&]<bool kHybridReceive = false>(const int token_idx, const int chunk_idx, const TokenIndices& indices) {
         const int stored_dst_rank_idx = indices.stored_dst_rank_idx;
         const auto reduce_valid_mask = indices.reduce_valid_mask;
 
@@ -157,7 +157,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
                 }
             );
             const auto reduce_chunk = [&]<int kChunkHiddenVec, int kChunkUnroll, bool kBatchRowLoads = false>(int vec_offset) {
-                combine_reduce<kChunkHiddenVec, kChunkUnroll, kNumTokensInLayout, kBatchRowLoads>(
+                combine_reduce<kChunkHiddenVec, kChunkUnroll, kNumTokensInLayout, kBatchRowLoads, not kHybridReceive>(
                     lane_idx, topk_slot_idx, static_cast<combine_vec_t*>(tma_buffer.get_base_ptr()) + vec_offset,
                     [=](int slot_idx) {
                         return static_cast<combine_vec_t*>(
@@ -248,7 +248,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
             lane_has_remote_tokens = true;
         }
         if (remaining == 0)
-            finish_token(token_idx, 0, indices);
+            finish_token.template operator()<true>(token_idx, 0, indices);
         else
             ++ pending_tokens;
     }
@@ -287,7 +287,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
             remaining = ptx::exchange(remaining, 0);
             if (remaining == 0) {
                 const auto indices = token_idx == cached_token_idx ? token_indices : preprocess_token(token_idx);
-                finish_token(token_idx, 0, indices);
+                finish_token.template operator()<true>(token_idx, 0, indices);
                 -- pending_tokens;
             }
             if (lane_idx == domain)
