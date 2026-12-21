@@ -643,7 +643,11 @@ TEST_P(TestTransfer, RandomSizes)
          {40, 2048, 2, 1}}};
     constexpr nixl_mem_t mem_type = DRAM_SEG;
 
+    // After a stalled transfer, every later one would wait out its full retry period too
     for (const auto &[size, count, repeat, num_threads] : test_cases) {
+        if (HasFailure()) {
+            break;
+        }
         std::vector<MemBuffer> src_buffers, dst_buffers;
 
         createRegisteredMem(getAgent(0), size, count, mem_type, src_buffers);
@@ -651,6 +655,9 @@ TEST_P(TestTransfer, RandomSizes)
 
         exchangeMD(0, 1);
         for (const auto op : {NIXL_WRITE, NIXL_READ}) {
+            if (HasFailure()) {
+                break;
+            }
             doTransfer(getAgent(0),
                        getAgentName(0),
                        getAgent(1),
