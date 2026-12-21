@@ -144,9 +144,8 @@ public:
         const std::string barrier_name = barrier_id + "/" + std::to_string(++barrier_);
         // A peer that reached this barrier and left has nothing more to receive; its
         // barrier message, already received, still completes the barrier
-        if (!peerClosed()) {
-            postSend(asio_msg_type_t::BARRIER, barrier_name.data(), barrier_name.size(), finishing);
-        }
+        (void)trySend(
+            asio_msg_type_t::BARRIER, barrier_name.data(), barrier_name.size(), finishing);
         recvWait(asio_msg_type_t::BARRIER,
                  [&](const std::string &data) { return data == barrier_name; });
         return 0;
@@ -225,6 +224,18 @@ private:
              const void *data,
              const std::size_t size,
              const bool finishing = false) {
+        if (!trySend(type, data, size, finishing)) {
+            throw std::runtime_error("ASIO peer closed the connection");
+        }
+    }
+
+    // Queues the message; false, with nothing queued, once the peer closed the connection:
+    // the event loop has then stopped, so a queued send would never run
+    [[nodiscard]] bool
+    trySend(const asio_msg_type_t type,
+            const void *data,
+            const std::size_t size,
+            const bool finishing = false) {
         if (size > sizeMask_) {
             throw std::runtime_error("Runtime message size " + std::to_string(size) +
                                      " exceeds 16MB-1 limit");
@@ -240,9 +251,8 @@ private:
             if (exception_) {
                 std::rethrow_exception(exception_);
             }
-            // The event loop has stopped, so a queued send would never run
             if (closed_) {
-                throw std::runtime_error("ASIO peer closed the connection");
+                return false;
             }
             finishing_ = finishing;
         }
@@ -254,6 +264,7 @@ private:
                 sendImpl();
             }
         });
+        return true;
     }
 
     void
@@ -318,12 +329,6 @@ private:
                                  recvHead();
                              }
                          });
-    }
-
-    [[nodiscard]] bool
-    peerClosed() {
-        const std::unique_lock lock(mutex_);
-        return closed_;
     }
 
     template<typename F>
