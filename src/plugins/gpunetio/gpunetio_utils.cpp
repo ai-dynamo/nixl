@@ -257,7 +257,7 @@ connect_verbs_qp(nixlDocaEngine *eng,
         goto destroy_verbs_qp_attr;
     }
 
-    status = doca_verbs_qp_attr_set_port_num(verbs_qp_attr, 1);
+    status = doca_verbs_qp_attr_set_port_num(verbs_qp_attr, eng->port_num);
     if (status != DOCA_SUCCESS) {
         NIXL_ERROR << "Failed to set port number " << doca_error_get_descr(status);
         goto destroy_verbs_qp_attr;
