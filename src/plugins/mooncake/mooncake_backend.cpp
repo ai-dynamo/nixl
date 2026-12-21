@@ -345,8 +345,16 @@ nixlMooncakeEngine::registerMem(const nixlBlobDesc &mem,
                                 const nixl_mem_t &nixl_mem,
                                 nixlBackendMD *&out) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (mem_reg_info_.count(mem.addr)) {
-        auto priv = mem_reg_info_[mem.addr];
+    if (auto it = mem_reg_info_.find(mem.addr); it != mem_reg_info_.end()) {
+        auto priv = it->second;
+        // unregisterLocalMemory() is address-only, so refuse registrations that
+        // exceed the existing MR length; shorter subranges remain covered.
+        if (mem.len > priv->length) {
+            NIXL_ERROR << "Memory at " << std::hex << mem.addr << " already registered with "
+                       << std::dec << priv->length << " bytes; requested length " << mem.len
+                       << " exceeds it";
+            return NIXL_ERR_INVALID_PARAM;
+        }
         priv->ref_cnt++;
         out = priv;
         return NIXL_SUCCESS;
