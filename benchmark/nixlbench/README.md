@@ -976,7 +976,7 @@ For a containerized AMD GPU + NVMe directory + `ais-stats` workflow, see
 
 For a raw block device, pass the device path directly with `--filenames`.
 Replace `/dev/nvmeXnY` with an **unmounted device dedicated to testing**.
-NIXLBench can overwrite data during setup even with `--op_type=READ`.
+NIXLBench overwrites data during setup even with `--op_type=READ`.
 Ensure the device can accommodate `--total_buffer_size` (default 8 GiB).
 
 ```bash
