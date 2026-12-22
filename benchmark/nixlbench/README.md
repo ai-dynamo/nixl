@@ -1539,11 +1539,14 @@ when their dispatch check reaches the deadline, then drain outstanding requests.
 A worker descheduled between that check and posting can post an accepted request
 after the deadline. Later completions count only as drain work;
 their bytes and drain/cleanup time are excluded from steady-state throughput.
+If requests are still outstanding 10 seconds after the measurement window, the
+run fails and hands those requests to the bounded cleanup path.
 Transfer latency samples require an in-window dispatch check and an in-window
 completion observation. Post latency samples require an in-window dispatch check
 and a return from the posting call before the deadline. The transfer may complete
 during drain and still contribute a post latency sample. Request preparation is
-outside the window and is displayed as `n/a`.
+outside the window and is displayed as `n/a`. Post and transfer latency also
+display `n/a` when their respective sample sets are empty.
 Native `Avg Lat.` remains amortized worker time per I/O, not hardware queue
 latency. Completions are timed at polling observation, not by device timestamps.
 

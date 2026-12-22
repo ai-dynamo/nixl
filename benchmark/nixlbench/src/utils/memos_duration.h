@@ -16,6 +16,8 @@
 
 namespace nixlbench {
 
+inline constexpr auto memos_duration_drain_timeout = std::chrono::seconds(10);
+
 inline uint64_t
 steadyTimeUs() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -49,6 +51,7 @@ struct MemosDurationStats {
     uint64_t workers = 0, workers_with_completions = 0, workers_with_warmup = 0;
 
     bool valid = true;
+    bool drain_timed_out = false;
     uint64_t latency_samples = 0, post_samples = 0, post_eligible_batches = 0;
 
     void
@@ -231,9 +234,18 @@ runMemosDurationPipeline(size_t banks,
             return false;
         }
     }
+    constexpr auto drain_timeout_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(memos_duration_drain_timeout)
+            .count());
     while (inflight != 0) {
         if (cancelled()) {
             return false;
+        }
+        const uint64_t poll_start_us = now();
+        if (poll_start_us >= stats.window_end_us &&
+            poll_start_us - stats.window_end_us >= drain_timeout_us) {
+            stats.drain_timed_out = true;
+            return false; // Leave outstanding requests for the caller's cleanup.
         }
         for (size_t lane = 0; lane < depth; ++lane) {
             const size_t bank = active[lane];

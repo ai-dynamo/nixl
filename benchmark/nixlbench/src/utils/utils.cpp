@@ -2114,20 +2114,22 @@ xferBenchUtils::printStats(bool is_target,
         return;
     }
 
-    auto preparationText = [&](double value) {
-        if (duration_mode) {
+    auto metricText = [](double value, bool available) {
+        if (!available) {
             return std::string("n/a");
         }
         std::ostringstream text;
         text << std::fixed << std::setprecision(1) << value;
         return text.str();
     };
-    double prepare_duration = stats.prepare_duration.avg();
-    double prepare_p99_duration = stats.prepare_duration.p99();
-    double post_duration = stats.post_duration.avg();
-    double post_p99_duration = stats.post_duration.p99();
-    double transfer_duration = stats.transfer_duration.avg();
-    double transfer_p99_duration = stats.transfer_duration.p99();
+    const bool post_available = !duration_mode || stats.post_duration.count() != 0;
+    const bool transfer_available = !duration_mode || stats.transfer_duration.count() != 0;
+    const auto prepare_avg = metricText(stats.prepare_duration.avg(), !duration_mode);
+    const auto prepare_p99 = metricText(stats.prepare_duration.p99(), !duration_mode);
+    const auto post_avg = metricText(stats.post_duration.avg(), post_available);
+    const auto post_p99 = metricText(stats.post_duration.p99(), post_available);
+    const auto transfer_avg = metricText(stats.transfer_duration.avg(), transfer_available);
+    const auto transfer_p99 = metricText(stats.transfer_duration.p99(), transfer_available);
 
     // Tabulate print with fixed width for each string
     if (IS_PAIRWISE_AND_SG() && rt->getSize() > 2) {
@@ -2140,12 +2142,12 @@ xferBenchUtils::printStats(bool is_target,
                   << std::setw(20) << (totalbw / (rt->getSize() / 2 * MAXBW)) * 100
                   << std::setprecision(1)
                   << std::setw(15) << avg_latency
-                  << std::setw(15) << preparationText(prepare_duration)
-                  << std::setw(15) << preparationText(prepare_p99_duration)
-                  << std::setw(15) << post_duration
-                  << std::setw(15) << post_p99_duration
-                  << std::setw(15) << transfer_duration
-                  << std::setw(15) << transfer_p99_duration
+                  << std::setw(15) << prepare_avg
+                  << std::setw(15) << prepare_p99
+                  << std::setw(15) << post_avg
+                  << std::setw(15) << post_p99
+                  << std::setw(15) << transfer_avg
+                  << std::setw(15) << transfer_p99
                   << std::endl;
         // clang-format on
     } else {
@@ -2156,12 +2158,12 @@ xferBenchUtils::printStats(bool is_target,
                   << std::setw(15) << throughput_gb
                   << std::setprecision(1)
                   << std::setw(15) << avg_latency
-                  << std::setw(15) << preparationText(prepare_duration)
-                  << std::setw(15) << preparationText(prepare_p99_duration)
-                  << std::setw(15) << post_duration
-                  << std::setw(15) << post_p99_duration
-                  << std::setw(15) << transfer_duration
-                  << std::setw(15) << transfer_p99_duration
+                  << std::setw(15) << prepare_avg
+                  << std::setw(15) << prepare_p99
+                  << std::setw(15) << post_avg
+                  << std::setw(15) << post_p99
+                  << std::setw(15) << transfer_avg
+                  << std::setw(15) << transfer_p99
                   << std::endl;
         // clang-format on
     }

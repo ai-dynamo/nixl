@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "utils/utils.h"
+#include <array>
 #include <cmath>
 #include <sstream>
 #include <stdexcept>
@@ -147,6 +148,35 @@ main() {
         row >> block >> batch >> bandwidth >> amortized >> prep;
         check(block == 2097152 && batch == 16 && prep == "n/a");
         check(std::abs(bandwidth - 0.033554432) < 0.00000051);
+        for (bool samples_post : {false, true}) {
+            for (bool samples_transfer : {false, true}) {
+                auto sparse = timed;
+                sparse.duration.latency_samples = samples_transfer;
+                sparse.duration.post_samples = samples_post;
+                sparse.transfer_duration.clear();
+                sparse.post_duration.clear();
+                if (samples_transfer) {
+                    sparse.transfer_duration.add(0);
+                }
+                if (samples_post) {
+                    sparse.post_duration.add(0);
+                }
+                std::istringstream rendered(render(2097152, 16, sparse));
+                std::getline(rendered, line);
+                std::getline(rendered, line);
+                std::istringstream fields(line);
+                std::array<std::string, 6> latencies;
+                fields >> block >> batch >> bandwidth >> amortized;
+                for (auto &value : latencies) {
+                    fields >> value;
+                }
+                check(latencies[0] == "n/a" && latencies[1] == "n/a");
+                const std::string post = samples_post ? "0.0" : "n/a";
+                const std::string transfer = samples_transfer ? "0.0" : "n/a";
+                check(latencies[2] == post && latencies[3] == post);
+                check(latencies[4] == transfer && latencies[5] == transfer);
+            }
+        }
         xferBenchConfig::duration_seconds = 31;
         try {
             render(2097152, 16, timed);

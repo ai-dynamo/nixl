@@ -198,15 +198,10 @@ main() {
                     return nixlbench::MemosBatchStatus::complete;
                 },
                 [&](size_t, bool latency, uint64_t completion_us) {
-                    if (posts == 1) {
-                        check(!latency && completion_us == t);
-                    }
-                },
-                [&] {
-                    const auto v = next;
+                    check(!latency && completion_us == t);
                     next = 40;
-                    return v;
                 },
+                [&] { return next; },
                 [] { return false; },
                 stats));
             check(posts == 1);
@@ -275,6 +270,51 @@ main() {
             check(stats.measured_batches == 1 && stats.completed_batches == 1);
             check(sampled == (dispatch >= 10));
             check(stats.latency_batches == (dispatch >= 10 ? 1 : 0));
+        }
+        // A pending request at the drain deadline remains owned by the caller.
+        // A request completing just before the deadline is still counted.
+        for (bool stalled : {false, true}) {
+            constexpr uint64_t end = 10;
+            constexpr uint64_t deadline = end +
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    nixlbench::memos_duration_drain_timeout)
+                    .count();
+            uint64_t clock = 0;
+            int polls = 0;
+            nixlbench::MemosDurationStats stats;
+            nixlbench::MemosDurationWorkspace workspace(1, 1);
+            const bool ok = nixlbench::runMemosDurationPipeline(
+                1,
+                1,
+                false,
+                0,
+                0,
+                end,
+                [](size_t) {
+                    return nixlbench::MemosPostResult{nixlbench::MemosPostStatus::posted, 0};
+                },
+                [&](size_t) {
+                    ++polls;
+                    if (polls == 1) {
+                        clock = deadline - 1;
+                        return nixlbench::MemosBatchStatus::pending;
+                    }
+                    check(polls == 2);
+                    if (stalled) {
+                        clock = deadline;
+                        return nixlbench::MemosBatchStatus::pending;
+                    }
+                    return nixlbench::MemosBatchStatus::complete;
+                },
+                [](size_t, bool sampled, uint64_t) { check(!sampled); },
+                [&] { return clock; },
+                [] { return false; },
+                stats,
+                &workspace);
+            check(ok == !stalled && stats.drain_timed_out == stalled);
+            check(polls == 2 && stats.issued_batches == 1);
+            check(stats.completed_batches == (stalled ? 0 : 1));
+            check(workspace.busy[0] == stalled);
         }
         nixlbench::MemosDurationStats aggregate;
         Simulation a(8, 2, true), b(8, 2, true);

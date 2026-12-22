@@ -2313,6 +2313,10 @@ execMemosKeyPoolLoop(nixlAgent *agent,
             cancelled,
             thread_stats.duration,
             &*workspace);
+        if (thread_stats.duration.drain_timed_out) {
+            std::cerr << "DOCA_MEMOS: timed drain timed out with outstanding transfers"
+                      << std::endl;
+        }
         thread_stats.duration.latency_samples = thread_stats.transfer_duration.count();
         thread_stats.duration.post_samples = thread_stats.post_duration.count();
         return success ? 0 : -1;
