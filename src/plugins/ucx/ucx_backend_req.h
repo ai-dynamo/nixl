@@ -17,10 +17,13 @@
 #ifndef NIXL_SRC_PLUGINS_UCX_UCX_BACKEND_REQ_H
 #define NIXL_SRC_PLUGINS_UCX_UCX_BACKEND_REQ_H
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -87,29 +90,20 @@ public:
         const bool need_cb = has_notif || (callback_ != nullptr);
         reportPhase(nixl_trace_phase_t::WIRE_SUBMITTED);
         flushing_.store(need_cb, std::memory_order_relaxed);
+        wireFailure_ = UCS_OK;
         if (need_cb) {
-            wireState_.store(0, std::memory_order_relaxed);
-            dataReq_.store(requests_.empty() ? nullptr : requests_.back(),
-                           std::memory_order_release);
+            requests_.reserve(requests_.size() + 1);
+            dataRequests_ = {requests_.data(), requests_.size()};
         }
         const nixl_status_t status = ep_->flushEp(req, need_cb ? flushCb : nullptr, this, &failure);
         if (need_cb && (status == NIXL_SUCCESS)) {
-            flushCb(nullptr, UCS_OK, this);
+            flushedAtOnce();
         } else if (status < 0) {
-            dataReq_.store(nullptr, std::memory_order_relaxed);
             flushing_.store(false, std::memory_order_relaxed);
             reportPhase(nixl_trace_phase_t::WIRE_COMPLETED, status);
         }
 
         return append(status, req, failure);
-    }
-
-    [[nodiscard]] nixl::ucx::sendCallback
-    dataCallback() noexcept {
-        if (notif_.empty() && (callback_ == nullptr)) {
-            return {};
-        }
-        return {dataCb, this};
     }
 
     virtual void
@@ -147,6 +141,13 @@ public:
 
     virtual void
     release() {
+        if (recheck_) {
+            {
+                const std::lock_guard lock(recheck_->mutex);
+                recheck_->handle = nullptr;
+            }
+            recheck_.reset();
+        }
         size_t incomplete_reqs = 0;
         for (nixlUcxReq req : requests_) {
             incomplete_reqs += releaseRequest(req);
@@ -172,6 +173,10 @@ public:
         worker_->progressLoop();
         if (callbacksPending()) {
             return NIXL_IN_PROG;
+        }
+        if (wireFailure_ != UCS_OK) {
+            noteFailure(wireFailure_);
+            return checkConnection(nixl::ucx::ucsToNixlStatus(wireFailure_));
         }
 
         /* If last request is incomplete, return NIXL_IN_PROG early without
@@ -201,6 +206,7 @@ public:
             } else {
                 // Any other ret value is ERR and will be returned
                 noteFailure(ucp_request_check_status(req));
+                worker_->reqRelease(req);
                 out_ret = checkConnection(ret);
             }
         }
@@ -271,46 +277,106 @@ protected:
     }
 
 private:
-    // A post to a single endpoint issues at most two requests:
-    // one data request and one flush request.
-    static constexpr size_t max_requests = 2;
-
-    static constexpr std::uint8_t flush_done = 1;
-    static constexpr std::uint8_t data_done = 2;
+    // A post keeps its flush request and each put or get that UCX did not complete at
+    // once; this many fit without allocating.
+    static constexpr size_t inline_requests = 16;
 
     static void
     flushCb(void *, ucs_status_t status, void *user_data) {
         const auto handle = static_cast<nixlUcxBackendReqH *>(user_data);
-        handle->flushStatus_ = status;
-        if ((status == UCS_OK) && handle->dataPending() &&
-            !(handle->wireState_.fetch_or(flush_done, std::memory_order_acq_rel) & data_done)) {
-            return;
+        if (status == UCS_OK) {
+            handle->checkData(false);
+        } else {
+            handle->completeWire(status);
         }
-        handle->completeWire();
     }
+
+    struct recheckState {
+        std::mutex mutex;
+        nixlUcxBackendReqH *handle;
+    };
 
     static void
-    dataCb(void *request, ucs_status_t, void *user_data) {
-        const auto handle = static_cast<nixlUcxBackendReqH *>(user_data);
-        if ((request == handle->dataReq_.load(std::memory_order_acquire)) &&
-            (handle->wireState_.fetch_or(data_done, std::memory_order_acq_rel) & flush_done)) {
-            handle->completeWire();
+    recheckCb(void *request, ucs_status_t, void *user_data) {
+        const std::unique_ptr<std::shared_ptr<recheckState>> state(
+            static_cast<std::shared_ptr<recheckState> *>(user_data));
+        ucp_request_free(request);
+        const std::lock_guard lock((*state)->mutex);
+        if ((*state)->handle != nullptr) {
+            (*state)->handle->checkData(true);
         }
-    }
-
-    [[nodiscard]] bool
-    dataPending() const noexcept {
-        const nixlUcxReq data = dataReq_.load(std::memory_order_relaxed);
-        return (data != nullptr) && (ucp_request_check_status(data) == UCS_INPROGRESS);
     }
 
     void
-    completeWire() {
-        const nixlUcxReq data = dataReq_.exchange(nullptr, std::memory_order_relaxed);
-        nixl_status_t result = nixl::ucx::ucsToNixlStatus(flushStatus_);
-        if ((result == NIXL_SUCCESS) && (data != nullptr)) {
-            result = nixl::ucx::ucsToNixlStatus(ucp_request_check_status(data));
+    flushedAtOnce() {
+        const auto pending = std::ranges::partition(dataRequests_, [](nixlUcxReq req) {
+            return ucp_request_check_status(req) != UCS_INPROGRESS;
+        });
+        const std::span<nixlUcxReq> completed(dataRequests_.begin(), pending.begin());
+        if (!completed.empty()) {
+            worker_->progress();
         }
+        const ucs_status_t failure = scanData(completed).failure;
+        if ((failure == UCS_OK) && !pending.empty()) {
+            recheckData();
+            return;
+        }
+        completeWire(failure);
+    }
+
+    void
+    recheckData() {
+        if (!recheck_) {
+            recheck_ = std::make_shared<recheckState>();
+            recheck_->handle = this;
+        }
+        auto state = std::make_unique<std::shared_ptr<recheckState>>(recheck_);
+        ucp_request_param_t param;
+        param.op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK | UCP_OP_ATTR_FIELD_USER_DATA;
+        param.cb.send = recheckCb;
+        param.user_data = state.get();
+        if (UCS_PTR_IS_PTR(ucp_worker_flush_nbx(worker_->get(), &param))) {
+            static_cast<void>(state.release());
+        } else {
+            checkData(true);
+        }
+    }
+
+    struct dataState {
+        ucs_status_t failure = UCS_OK;
+        bool pending = false;
+    };
+
+    [[nodiscard]] static dataState
+    scanData(std::span<const nixlUcxReq> requests) noexcept {
+        dataState state;
+        for (const nixlUcxReq req : requests) {
+            const ucs_status_t status = ucp_request_check_status(req);
+            if (status == UCS_INPROGRESS) {
+                state.pending = true;
+            } else if (status != UCS_OK) {
+                state.failure = status;
+                break;
+            }
+        }
+        return state;
+    }
+
+    void
+    checkData(bool rechecked) {
+        const auto [failure, pending] = scanData(dataRequests_);
+        if ((failure == UCS_OK) && pending && !rechecked) {
+            recheckData();
+            return;
+        }
+        completeWire(failure);
+    }
+
+    void
+    completeWire(ucs_status_t failure) {
+        wireFailure_ = failure;
+        nixl_status_t result =
+            (failure == UCS_OK) ? NIXL_SUCCESS : nixl::ucx::ucsToNixlStatus(failure);
         reportPhase(nixl_trace_phase_t::WIRE_COMPLETED, result);
         if ((result == NIXL_SUCCESS) && !notif_.empty()) {
             result = sendNotif();
@@ -386,16 +452,16 @@ private:
     ucx_connection_ptr_t conn_;
     // Resolved endpoint over which data and notifications are sent.
     const nixlUcxEp *ep_ = nullptr;
-    absl::InlinedVector<nixlUcxReq, max_requests> requests_;
+    absl::InlinedVector<nixlUcxReq, inline_requests> requests_;
     nixlUcxWorker *worker_ = nullptr;
     std::string notif_;
     // Status of the notification send, shared with that send; null without a notification.
     std::shared_ptr<nixl::ucx::amSendStatus> notifStatus_;
     nixlBackendReqCallback *callback_ = nullptr;
     std::atomic<bool> flushing_ = false;
-    std::atomic<nixlUcxReq> dataReq_ = nullptr;
-    std::atomic<std::uint8_t> wireState_ = 0;
-    ucs_status_t flushStatus_ = UCS_OK;
+    std::span<nixlUcxReq> dataRequests_;
+    std::shared_ptr<recheckState> recheck_;
+    ucs_status_t wireFailure_ = UCS_OK;
 };
 
 #endif // NIXL_SRC_PLUGINS_UCX_UCX_BACKEND_REQ_H

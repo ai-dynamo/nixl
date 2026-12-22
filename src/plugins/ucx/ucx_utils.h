@@ -75,11 +75,6 @@ struct amSendStatus {
 
 [[nodiscard]] nixl_status_t
 amSendResult(ucs_status_t status);
-
-struct sendCallback {
-    ucp_send_nbx_callback_t function = nullptr;
-    void *data = nullptr;
-};
 } // namespace nixl::ucx
 
 class nixlBackendReqCallback;
@@ -157,8 +152,7 @@ public:
          nixlUcxMem &mem,
          size_t size,
          nixlUcxReq &req,
-         ucs_status_t *failure = nullptr,
-         const nixl::ucx::sendCallback &callback = {});
+         ucs_status_t *failure = nullptr);
     [[nodiscard]] nixl_status_t
     write(void *laddr,
           const nixlUcxMem &mem,
@@ -166,8 +160,7 @@ public:
           const nixl::ucx::rkey &rkey,
           size_t size,
           nixlUcxReq &req,
-          ucs_status_t *failure = nullptr,
-          const nixl::ucx::sendCallback &callback = {});
+          ucs_status_t *failure = nullptr);
     [[nodiscard]] nixl_status_t
     atomicAdd(uint64_t value, uint64_t raddr, const nixl::ucx::rkey &rkey, nixlUcxReq &req) const;
     nixl_status_t
@@ -188,15 +181,13 @@ public:
             const ucp_dt_remote_sgl_t &remote,
             size_t count,
             nixlUcxReq &req,
-            ucs_status_t *failure = nullptr,
-            const nixl::ucx::sendCallback &callback = {});
+            ucs_status_t *failure = nullptr);
     [[nodiscard]] nixl_status_t
     writeSgl(const ucp_dt_local_sgl_t &local,
              const ucp_dt_remote_sgl_t &remote,
              size_t count,
              nixlUcxReq &req,
-             ucs_status_t *failure = nullptr,
-             const nixl::ucx::sendCallback &callback = {});
+             ucs_status_t *failure = nullptr);
 #endif
 
     [[nodiscard]] ucp_ep_h

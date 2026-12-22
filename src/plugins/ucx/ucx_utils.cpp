@@ -398,40 +398,24 @@ completeRequest(const ucs_status_ptr_t request,
 }
 
 [[nodiscard]] ucp_request_param_t
-withCallback(ucp_request_param_t param, const nixl::ucx::sendCallback &callback) noexcept {
-    if (callback.function != nullptr) {
-        param.op_attr_mask |= UCP_OP_ATTR_FIELD_CALLBACK | UCP_OP_ATTR_FIELD_USER_DATA;
-        param.cb.send = callback.function;
-        param.user_data = callback.data;
-    }
-    return param;
-}
-
-[[nodiscard]] ucp_request_param_t
-makeContigParam(const ucp_mem_h memh, const nixl::ucx::sendCallback &callback) noexcept {
-    return withCallback(
-        {
-            .op_attr_mask = UCP_OP_ATTR_FIELD_MEMH | UCP_OP_ATTR_FLAG_MULTI_SEND,
-            .memh = memh,
-        },
-        callback);
+makeContigParam(const ucp_mem_h memh) noexcept {
+    return {
+        .op_attr_mask = UCP_OP_ATTR_FIELD_MEMH | UCP_OP_ATTR_FLAG_MULTI_SEND,
+        .memh = memh,
+    };
 }
 
 #ifdef HAVE_UCX_SGL_API
 [[nodiscard]] ucp_request_param_t
-makeSglParam(const ucp_dt_remote_sgl_t &remote,
-             const size_t count,
-             const nixl::ucx::sendCallback &callback) noexcept {
-    return withCallback(
-        {
-            .op_attr_mask = UCP_OP_ATTR_FIELD_DATATYPE | UCP_OP_ATTR_FIELD_REMOTE_DATATYPE |
-                UCP_OP_ATTR_FIELD_REMOTE | UCP_OP_ATTR_FIELD_REMOTE_COUNT,
-            .datatype = ucp_dt_make_sgl(),
-            .remote_datatype = ucp_dt_make_sgl(),
-            .remote = &remote,
-            .remote_count = count,
-        },
-        callback);
+makeSglParam(const ucp_dt_remote_sgl_t &remote, const size_t count) noexcept {
+    return {
+        .op_attr_mask = UCP_OP_ATTR_FIELD_DATATYPE | UCP_OP_ATTR_FIELD_REMOTE_DATATYPE |
+            UCP_OP_ATTR_FIELD_REMOTE | UCP_OP_ATTR_FIELD_REMOTE_COUNT,
+        .datatype = ucp_dt_make_sgl(),
+        .remote_datatype = ucp_dt_make_sgl(),
+        .remote = &remote,
+        .remote_count = count,
+    };
 }
 #endif
 
@@ -471,10 +455,8 @@ nixlUcxEp::read(uint64_t raddr,
                 nixlUcxMem &mem,
                 size_t size,
                 nixlUcxReq &req,
-                ucs_status_t *failure,
-                const nixl::ucx::sendCallback &callback) {
-    return post<NIXL_READ>(
-        laddr, size, raddr, rkey.get(), makeContigParam(mem.memh, callback), req, failure);
+                ucs_status_t *failure) {
+    return post<NIXL_READ>(laddr, size, raddr, rkey.get(), makeContigParam(mem.memh), req, failure);
 }
 
 nixl_status_t
@@ -484,10 +466,9 @@ nixlUcxEp::write(void *laddr,
                  const nixl::ucx::rkey &rkey,
                  size_t size,
                  nixlUcxReq &req,
-                 ucs_status_t *failure,
-                 const nixl::ucx::sendCallback &callback) {
+                 ucs_status_t *failure) {
     return post<NIXL_WRITE>(
-        laddr, size, raddr, rkey.get(), makeContigParam(mem.memh, callback), req, failure);
+        laddr, size, raddr, rkey.get(), makeContigParam(mem.memh), req, failure);
 }
 
 nixl_status_t
@@ -560,13 +541,12 @@ nixlUcxEp::readSgl(const ucp_dt_local_sgl_t &local,
                    const ucp_dt_remote_sgl_t &remote,
                    const size_t count,
                    nixlUcxReq &req,
-                   ucs_status_t *failure,
-                   const nixl::ucx::sendCallback &callback) {
+                   ucs_status_t *failure) {
     return post<NIXL_READ>(&local,
                            count,
                            UCP_REMOTE_ADDR_INVALID,
                            UCP_RKEY_INVALID,
-                           makeSglParam(remote, count, callback),
+                           makeSglParam(remote, count),
                            req,
                            failure);
 }
@@ -576,13 +556,12 @@ nixlUcxEp::writeSgl(const ucp_dt_local_sgl_t &local,
                     const ucp_dt_remote_sgl_t &remote,
                     const size_t count,
                     nixlUcxReq &req,
-                    ucs_status_t *failure,
-                    const nixl::ucx::sendCallback &callback) {
+                    ucs_status_t *failure) {
     return post<NIXL_WRITE>(&local,
                             count,
                             UCP_REMOTE_ADDR_INVALID,
                             UCP_RKEY_INVALID,
-                            makeSglParam(remote, count, callback),
+                            makeSglParam(remote, count),
                             req,
                             failure);
 }
