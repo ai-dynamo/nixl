@@ -879,12 +879,17 @@ def test_prepped_xfer_numpy_index_range(two_agents):
     agent, target = two_agents
     src = torch.ones(64, dtype=torch.uint8)
     dst = torch.zeros_like(src)
-    agent.register_memory(src)
-    target.register_memory(dst)
-    agent.add_remote_agent(target.get_agent_metadata())
-    local = agent.prep_xfer_dlist("NIXL_INIT_AGENT", src)
-    remote = agent.prep_xfer_dlist(target.name, dst)
-    try:
+    with contextlib.ExitStack() as cleanup:
+        for owner, buffer in ((agent, src), (target, dst)):
+            reg = owner.register_memory(buffer)
+            cleanup.callback(owner.deregister_memory, reg)
+        agent.add_remote_agent(target.get_agent_metadata())
+        cleanup.callback(agent.remove_remote_agent, target.name)
+        local = agent.prep_xfer_dlist("NIXL_INIT_AGENT", src)
+        cleanup.callback(local.release)
+        remote = agent.prep_xfer_dlist(target.name, dst)
+        cleanup.callback(remote.release)
+
         # These would all select descriptor zero after an unchecked int32 cast.
         for bad in (
             np.array([2**32], dtype=np.int64),
@@ -895,7 +900,10 @@ def test_prepped_xfer_numpy_index_range(two_agents):
             valid = [0] * len(bad)
             for left, right in [(bad, valid), (valid, bad)]:
                 with pytest.raises(ValueError, match="index"):
-                    agent.make_prepped_xfer("WRITE", local, left, remote, right)
+                    unexpected = agent.make_prepped_xfer(
+                        "WRITE", local, left, remote, right
+                    )
+                    cleanup.callback(unexpected.release)
 
         handle = agent.make_prepped_xfer(
             "WRITE",
@@ -904,15 +912,9 @@ def test_prepped_xfer_numpy_index_range(two_agents):
             remote,
             np.zeros(1, np.uint64),
         )
-        try:
-            _post_to_done(agent, handle)
-            assert torch.equal(dst, src)
-        finally:
-            agent.release_xfer_handle(handle)
-    finally:
-        agent.release_dlist_handle(local)
-        agent.release_dlist_handle(remote)
-        agent.remove_remote_agent(target.name)
+        cleanup.callback(handle.release)
+        _post_to_done(agent, handle)
+        assert torch.equal(dst, src)
 
 
 def _post_to_done(agent, handle, monitor=None, trace=None):
