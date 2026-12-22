@@ -21,6 +21,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -44,6 +45,9 @@ public:
     void
     completed(nixl_status_t status) override {
         events.emplace_back("completed", status);
+        if (onCompleted) {
+            onCompleted();
+        }
     }
 
     void
@@ -55,6 +59,7 @@ public:
     }
 
     std::function<void(nixl_trace_phase_t)> onPhase;
+    std::function<void()> onCompleted;
     std::vector<event_t> events;
 };
 
@@ -113,7 +118,7 @@ protected:
         env_.addVar("UCX_TCP_SNDBUF", "65536");
         env_.addVar("UCX_TCP_RCVBUF", "65536");
         context_ = std::make_unique<nixlUcxContext>(
-            std::vector<std::string>{}, false, 2, nixl_thread_sync_t::NIXL_THREAD_SYNC_NONE, 0, "");
+            std::vector<std::string>{}, false, 2, syncMode(), 0, "");
         receiver_ = std::make_unique<nixlUcxWorker>(*context_);
         ASSERT_EQ(UCS_OK,
                   receiver_->regAmCallback(nixl::ucx::am_cb_op_t::NOTIF_STR, receive, &received_));
@@ -127,6 +132,7 @@ protected:
     void
     TearDown() override {
         callback_.onPhase = nullptr;
+        callback_.onCompleted = nullptr;
         if (UCS_PTR_IS_PTR(heldSend_)) {
             static_cast<void>(waitUntil([&] {
                 sender_->progress();
@@ -151,6 +157,11 @@ protected:
     [[nodiscard]] virtual std::string
     zcopyThresh() const {
         return "0";
+    }
+
+    [[nodiscard]] virtual nixl_thread_sync_t
+    syncMode() const {
+        return nixl_thread_sync_t::NIXL_THREAD_SYNC_NONE;
     }
 
     template<typename Predicate>
@@ -1117,6 +1128,45 @@ TEST_F(ucxNotificationBcopy, FlushFailingAfterTheDataKeepsTheDataFailure) {
               (std::vector<event_t>{{"nixl::wire.submitted", NIXL_SUCCESS},
                                     {"nixl::wire.completed", NIXL_ERR_REMOTE_DISCONNECT},
                                     {"completed", NIXL_ERR_REMOTE_DISCONNECT}}));
+}
+
+class ucxNotificationMt : public ucxNotification {
+protected:
+    [[nodiscard]] nixl_thread_sync_t
+    syncMode() const override {
+        return nixl_thread_sync_t::NIXL_THREAD_SYNC_RW;
+    }
+};
+
+TEST_F(ucxNotificationMt, TransferCompletedByAFlushRetryIsDoneOnceItsCallbackReturns) {
+    ASSERT_NO_FATAL_FAILURE(createTransferWithoutNotification(&callback_));
+    if (IsSkipped()) {
+        return;
+    }
+
+    std::atomic<bool> completing = false;
+    callback_.onCompleted = [&] {
+        completing = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    };
+    refuseFlushForMemory();
+    ASSERT_NO_FATAL_FAILURE(flushTransfer());
+    std::atomic<bool> stop = false;
+    std::thread progress([&] {
+        while (!completing && !stop) {
+            progressWorkers();
+        }
+    });
+    const bool completed = waitUntil([&] { return completing.load(); });
+    const nixl_status_t status = completed ? transferStatus() : NIXL_IN_PROG;
+    stop = true;
+    progress.join();
+    ASSERT_TRUE(completed);
+    EXPECT_EQ(NIXL_SUCCESS, status);
+    EXPECT_EQ(callback_.events,
+              (std::vector<event_t>{{"nixl::wire.submitted", NIXL_SUCCESS},
+                                    {"nixl::wire.completed", NIXL_SUCCESS},
+                                    {"completed", NIXL_SUCCESS}}));
 }
 
 } // namespace

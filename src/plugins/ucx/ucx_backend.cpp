@@ -33,6 +33,7 @@
 #include <absl/cleanup/cleanup.h>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <optional>
 #include <string.h>
 #include <utility>
@@ -723,11 +724,18 @@ nixlUcxEngine::postXfer(const nixl_xfer_op_t &operation,
 
     // TODO: build the notification lazily, after the data is posted (slightly faster).
     // Revisit with the serdes optimization and UCX memory pool for notifications.
-    std::string notif;
-    if (opt_args && opt_args->hasNotif) {
-        notif = buildNotif(opt_args->notifMsg, nixlBackendPostTrace{traceSink_});
+    try {
+        std::string notif;
+        if (opt_args && opt_args->hasNotif) {
+            notif = buildNotif(opt_args->notifMsg, nixlBackendPostTrace{traceSink_});
+        }
+        int_handle->setNotif(std::move(notif));
     }
-    int_handle->setNotif(std::move(notif));
+    catch (const std::bad_alloc &) {
+        NIXL_ERROR << "no memory to prepare the notification of a transfer";
+        int_handle->setCallback(nullptr);
+        return NIXL_ERR_BACKEND;
+    }
 
     size_t count = lcnt;
 #ifdef HAVE_UCX_SGL_API

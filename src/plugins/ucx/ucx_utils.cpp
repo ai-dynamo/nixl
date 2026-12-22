@@ -1147,7 +1147,7 @@ nixlUcxWorker::regAmCallback(nixl::ucx::am_cb_op_t msg_id, ucp_am_recv_callback_
 unsigned
 nixlUcxWorker::progress() {
     const unsigned events = ucp_worker_progress(worker.get());
-    if (flushRetryPending_.load(std::memory_order_acquire)) [[unlikely]] {
+    if (flushDeferred()) [[unlikely]] {
         retryFlushes();
     }
     return events;
@@ -1195,8 +1195,8 @@ nixlUcxFlushRequest *
 nixlUcxWorker::acquireFlushRequest(nixlUcxBackendReqH *owner) {
     const std::lock_guard lock(flushRequestsMutex_);
     if (freeFlushRequests_.empty()) {
+        freeFlushRequests_.reserve(flushRequests_.size() + 1);
         flushRequests_.push_back(std::make_unique<nixlUcxFlushRequest>(*this, requestSize_));
-        freeFlushRequests_.reserve(flushRequests_.size());
         nixlUcxFlushRequest *const created = flushRequests_.back().get();
         created->nextInPool = flushRequestsHead_.load(std::memory_order_relaxed);
         flushRequestsHead_.store(created, std::memory_order_release);

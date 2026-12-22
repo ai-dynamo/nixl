@@ -389,6 +389,11 @@ public:
         flushRetryPending_.exchange(true, std::memory_order_release);
     }
 
+    [[nodiscard]] bool
+    flushDeferred() const noexcept {
+        return flushRetryPending_.load(std::memory_order_acquire);
+    }
+
     [[nodiscard]] nixl_status_t
     arm() const noexcept;
 

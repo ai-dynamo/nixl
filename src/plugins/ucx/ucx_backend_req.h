@@ -199,6 +199,7 @@ public:
         }
 
         worker_->progressLoop();
+        waitForFlushCallback();
         if (callbacksPending() || flushInFlight()) {
             return NIXL_IN_PROG;
         }
@@ -415,6 +416,15 @@ private:
         flushRequest_->state.store(nixl::ucx::flush_state_t::IDLE, std::memory_order_relaxed);
         *failure = status;
         return nixl::ucx::ucsToNixlStatus(status);
+    }
+
+    void
+    waitForFlushCallback() const noexcept {
+        while ((flushRequest_ != nullptr) &&
+               (flushRequest_->state.load(std::memory_order_acquire) ==
+                nixl::ucx::flush_state_t::COMPLETING)) {
+            std::this_thread::yield();
+        }
     }
 
     [[nodiscard]] bool

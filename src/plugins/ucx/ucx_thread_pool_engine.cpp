@@ -28,6 +28,7 @@
 #include <exception>
 #include <latch>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <ostream>
 #include <utility>
@@ -280,7 +281,13 @@ nixlUcxChunkBackendReqH::status() {
             const std::lock_guard lock(sharedState_->callbackMutex);
             sharedState_->reportWireCompletedLocked(NIXL_SUCCESS);
         }
-        setNotif(std::exchange(sharedState_->notif, {}));
+        try {
+            setNotif(std::exchange(sharedState_->notif, {}));
+        }
+        catch (const std::bad_alloc &) {
+            noteFailure(UCS_ERR_NO_MEMORY);
+            return NIXL_ERR_BACKEND;
+        }
         sendNotif();
     }
 
