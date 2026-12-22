@@ -7,7 +7,18 @@ on:
     - "pull-request/[0-9]+"
 
 jobs:
+  changes:
+    uses: ./.github/workflows/changes.yml
+    permissions:
+      contents: read
+      pull-requests: read
+
   run_aws_tests:
+    needs: changes
+    # A failed or cancelled `changes` job must run this job: success() is implicit
+    # otherwise and a skipped job satisfies required checks.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' ||
+        contains(fromJSON(needs.changes.outputs.components), 'all')) }}
     name: Run AWS Tests
     environment: SWX_AWS
     runs-on: ubuntu-24.04

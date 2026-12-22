@@ -50,6 +50,8 @@ echo "==== Running Nixlbench tests ===="
 cd ${INSTALL_DIR}
 
 DEFAULT_NB_PARAMS="--filepath /tmp --total_buffer_size 80000000 --start_block_size 16384 --max_block_size 16384 --start_batch_size 4 --max_batch_size 4"
+# Two ranks put no real load on etcd, so poll barriers and messages often instead of every 3 s
+ETCD_NB_PARAMS="--etcd_barrier_poll_ms 100 --etcd_msg_poll_ms 100"
 
 run_nixlbench_one_worker() {
     ./bin/nixlbench $DEFAULT_NB_PARAMS "$@"
@@ -110,19 +112,12 @@ else
     echo "Worker without GPU, skipping VRAM tests"
 fi
 
-get_random_tcp_port() {
-    python3 -c "
-import socket
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.bind((\"\", 0))
-print(s.getsockname()[1])
-s.close()
-"
-}
-
 run_nixlbench_two_workers_asio() {
     args="$@"
-    asio_port=$(get_random_tcp_port)
+    # Take the port from the range reserved for this run: an ephemeral port can be
+    # held by another run on the same host, and a worker that fails to bind
+    # connects to it instead, pairing with a worker of the other run
+    asio_port=$(get_next_tcp_port)
     command_line="timeout --signal=INT --kill-after=15s 360s ./bin/nixlbench --runtime_type=ASIO --asio_port=$asio_port $DEFAULT_NB_PARAMS $args"
     parallel --line-buffer --halt now,fail=1 ::: "$command_line" "sleep 4 ; $command_line"
 }
@@ -175,7 +170,7 @@ run_nixlbench_two_workers_etcd() {
     args="$@"
     # Bounded group name: an unbounded /dev/urandom pipeline can hang forever if SIGPIPE is ignored
     benchmark_group="etcd-$$-$(date +%s)-${RANDOM}${RANDOM}"
-    command_line="timeout --signal=INT --kill-after=15s 360s ./bin/nixlbench --etcd_endpoints ${NIXL_ETCD_ENDPOINTS} $DEFAULT_NB_PARAMS --benchmark_group $benchmark_group $args"
+    command_line="timeout --signal=INT --kill-after=15s 360s ./bin/nixlbench --etcd_endpoints ${NIXL_ETCD_ENDPOINTS} $ETCD_NB_PARAMS $DEFAULT_NB_PARAMS --benchmark_group $benchmark_group $args"
     parallel --line-buffer --halt now,fail=1 ::: "$command_line" "sleep 4 ; $command_line"
 }
 
@@ -206,7 +201,9 @@ capture_gpunetio_hang() {
     # Keep the watcher and its timer/debugger from surviving a completed case.
     trap 'if [[ -n "${child:-}" ]]; then kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi' EXIT
     trap 'exit 0' TERM INT
-    sleep "${2:-30}" & child=$!
+    # gdb stops the workers, etcd keepalive thread included (30 s lease), and a healthy
+    # case can run over 30 s: capture only shortly before the 360 s case timeout.
+    sleep "${2:-300}" & child=$!
     wait "$child" || exit 0
     child=
     echo "GPUNETIO diagnostic: workers still running after the capture delay"
@@ -234,12 +231,12 @@ capture_gpunetio_hang() {
 
 run_nixlbench_two_workers_gpunetio() {
     local benchmark_group port0 port1 command_line
-    # Take the OOB ports from the reserved range: ephemeral ports (get_random_tcp_port) can be
-    # grabbed by lingering sockets of earlier cases before the worker binds, failing with EADDRINUSE.
+    # Take the OOB ports from the reserved range: ephemeral ports can be grabbed by
+    # lingering sockets of earlier cases before the worker binds, failing with EADDRINUSE.
     port0=$(get_next_tcp_port)
     port1=$(get_next_tcp_port)
     benchmark_group=${port0}-$$
-    command_line="timeout --signal=INT --kill-after=15s 360s ./bin/nixlbench --etcd_endpoints ${NIXL_ETCD_ENDPOINTS} $DEFAULT_NB_PARAMS --benchmark_group gpunetio-$benchmark_group $*"
+    command_line="timeout --signal=INT --kill-after=15s 360s ./bin/nixlbench --etcd_endpoints ${NIXL_ETCD_ENDPOINTS} $ETCD_NB_PARAMS $DEFAULT_NB_PARAMS --benchmark_group gpunetio-$benchmark_group $*"
     # Each worker keeps a GPUNetIO progress kernel running, and two processes on
     # one GPU get time-sliced: give each worker its own GPU when there are two.
     local gpus gpu0 gpu1
