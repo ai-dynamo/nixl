@@ -175,7 +175,9 @@ xferBenchEtcdRT::checkKeepAlive() {
 bool
 xferBenchEtcdRT::areAllPeersAlive() {
     for (int r = 0; r < global_size; r++) {
-        if (r == my_rank) continue;
+        if (r == my_rank) {
+            continue;
+        }
         auto resp = client->get(makeKey("rank", r));
         // For a single-key get(), is_ok() reflects gRPC success, NOT key existence:
         // a missing key returns is_ok()=true with an empty value().key().
@@ -194,12 +196,16 @@ xferBenchEtcdRT::getRank() const {
     return my_rank;
 }
 
-int xferBenchEtcdRT::getSize() const {
+int
+xferBenchEtcdRT::getSize() const {
     return global_size;
 }
 
-std::string xferBenchEtcdRT::makeTypedKey(const std::string& operation, int src,
-                                          int dst, xferBenchEtcdMsgType type) {
+std::string
+xferBenchEtcdRT::makeTypedKey(const std::string &operation,
+                              int src,
+                              int dst,
+                              xferBenchEtcdMsgType type) {
     std::stringstream ss;
     ss << namespace_prefix << operation << "+"
        << (type == XFER_BENCH_ETCD_MSG_TYPE_INT ? "int_data" : "char_data") << "/"
@@ -208,7 +214,8 @@ std::string xferBenchEtcdRT::makeTypedKey(const std::string& operation, int src,
     return ss.str();
 }
 
-int xferBenchEtcdRT::sendInt(int* buffer, int dest_rank) {
+int
+xferBenchEtcdRT::sendInt(int *buffer, int dest_rank) {
     try {
         // Create the message key
         std::string msg_key = makeTypedKey("msg", my_rank, dest_rank, XFER_BENCH_ETCD_MSG_TYPE_INT);
@@ -235,18 +242,21 @@ int xferBenchEtcdRT::sendInt(int* buffer, int dest_rank) {
         }
 
         if (!ack_received) {
-            std::cerr << "Timeout waiting for int data acknowledgment from rank " << dest_rank << std::endl;
+            std::cerr << "Timeout waiting for int data acknowledgment from rank " << dest_rank
+                      << std::endl;
             return -1;
         }
 
         return 0;
-    } catch (const std::exception& e) {
+    }
+    catch (const std::exception &e) {
         std::cerr << "Error sending int data: " << e.what() << std::endl;
         return -1;
     }
 }
 
-int xferBenchEtcdRT::recvInt(int* buffer, int src_rank) {
+int
+xferBenchEtcdRT::recvInt(int *buffer, int src_rank) {
     // Create the message key
     std::string msg_key = makeTypedKey("msg", src_rank, my_rank, XFER_BENCH_ETCD_MSG_TYPE_INT);
     std::string ack_key = msg_key + "/ack";
@@ -294,11 +304,12 @@ int xferBenchEtcdRT::recvInt(int* buffer, int src_rank) {
     return 0;
 }
 
-
-int xferBenchEtcdRT::sendChar(char* buffer, size_t count, int dest_rank) {
+int
+xferBenchEtcdRT::sendChar(char *buffer, size_t count, int dest_rank) {
     try {
         // Create the message key and data key
-        std::string msg_key = makeTypedKey("msg", my_rank, dest_rank, XFER_BENCH_ETCD_MSG_TYPE_CHAR);
+        std::string msg_key =
+            makeTypedKey("msg", my_rank, dest_rank, XFER_BENCH_ETCD_MSG_TYPE_CHAR);
         std::string data_key = msg_key + "/data";
         std::string ack_key = msg_key + "/ack";
 
@@ -328,18 +339,21 @@ int xferBenchEtcdRT::sendChar(char* buffer, size_t count, int dest_rank) {
         }
 
         if (!ack_received) {
-            std::cerr << "Timeout waiting for char data acknowledgment from rank " << dest_rank << std::endl;
+            std::cerr << "Timeout waiting for char data acknowledgment from rank " << dest_rank
+                      << std::endl;
             return -1;
         }
 
         return 0;
-    } catch (const std::exception& e) {
+    }
+    catch (const std::exception &e) {
         std::cerr << "Error sending char data: " << e.what() << std::endl;
         return -1;
     }
 }
 
-int xferBenchEtcdRT::recvChar(char* buffer, size_t count, int src_rank) {
+int
+xferBenchEtcdRT::recvChar(char *buffer, size_t count, int src_rank) {
     // Create the message keys
     std::string msg_key = makeTypedKey("msg", src_rank, my_rank, XFER_BENCH_ETCD_MSG_TYPE_CHAR);
     std::string data_key = msg_key + "/data";
@@ -389,7 +403,8 @@ int xferBenchEtcdRT::recvChar(char* buffer, size_t count, int src_rank) {
     return 0;
 }
 
-int xferBenchEtcdRT::reduceSumDouble(double *local_value, double *global_value, int dest_rank) {
+int
+xferBenchEtcdRT::reduceSumDouble(double *local_value, double *global_value, int dest_rank) {
     try {
         // Use a deterministic key based on dest_rank to avoid collisions
         std::string reduce_key = makeKey("reduce/dest-" + std::to_string(dest_rank));
@@ -467,7 +482,8 @@ int xferBenchEtcdRT::reduceSumDouble(double *local_value, double *global_value, 
         }
 
         return 0;
-    } catch (const std::exception& e) {
+    }
+    catch (const std::exception &e) {
         std::cerr << "Error in reduce operation: " << e.what() << std::endl;
         return -1;
     }
@@ -513,9 +529,8 @@ xferBenchEtcdRT::barrier(const std::string &barrier_id, const bool finishing) {
         throw std::runtime_error("wait");
     }
     catch (const std::exception &e) {
-        std::cerr << "Error in barrier " << e.what() << " " << barrier_key
-            << " rank " << my_rank << " completed "
-            << count << "/" << global_size << " ranks)" << std::endl;
+        std::cerr << "Error in barrier " << e.what() << " " << barrier_key << " rank " << my_rank
+                  << " completed " << count << "/" << global_size << " ranks)" << std::endl;
         // Clean up after failure, otherwise next runs may be affected
         client->rmdir(barrier_key, true);
     }
@@ -523,10 +538,11 @@ xferBenchEtcdRT::barrier(const std::string &barrier_id, const bool finishing) {
     return -1;
 }
 
-int xferBenchEtcdRT::broadcastInt(int* buffer, size_t count, int root_rank) {
+int
+xferBenchEtcdRT::broadcastInt(int *buffer, size_t count, int root_rank) {
     try {
         // Create a unique key for this broadcast operation
-        std::string bcast_key  = makeKey("bcast/int", root_rank);
+        std::string bcast_key = makeKey("bcast/int", root_rank);
         std::string barrier_id = "bcast_int_" + std::to_string(root_rank);
 
         // First phase: root process puts the value in etcd
@@ -555,12 +571,14 @@ int xferBenchEtcdRT::broadcastInt(int* buffer, size_t count, int root_rank) {
                             data_received = true;
                         } else {
                             std::cerr << "Received data size (" << value_str.size()
-                                      << ") is smaller than expected (" << count * sizeof(int) << ")" << std::endl;
+                                      << ") is smaller than expected (" << count * sizeof(int)
+                                      << ")" << std::endl;
                             retries++;
                         }
                     }
                     catch (const std::exception &e) {
-                        std::cerr << "Error deserializing broadcast data: " << e.what() << std::endl;
+                        std::cerr << "Error deserializing broadcast data: " << e.what()
+                                  << std::endl;
                         return -1;
                     }
                 } else {
@@ -570,8 +588,7 @@ int xferBenchEtcdRT::broadcastInt(int* buffer, size_t count, int root_rank) {
             }
 
             if (!data_received) {
-                std::cerr << "Failed to read broadcast data from rank "
-                          << root_rank << std::endl;
+                std::cerr << "Failed to read broadcast data from rank " << root_rank << std::endl;
                 return -1;
             }
         }
@@ -585,7 +602,8 @@ int xferBenchEtcdRT::broadcastInt(int* buffer, size_t count, int root_rank) {
         }
 
         return 0;
-    } catch (const std::exception& e) {
+    }
+    catch (const std::exception &e) {
         std::cerr << "Error in broadcast operation: " << e.what() << std::endl;
         return -1;
     }
