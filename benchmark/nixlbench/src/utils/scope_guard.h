@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -20,14 +20,14 @@
 
 #include <utility>
 
-template <typename F>
-class ScopeGuard {
+template<typename F> class ScopeGuard {
 public:
     explicit ScopeGuard(F func) : func_(std::move(func)) {}
 
-    ScopeGuard(const ScopeGuard&) = delete;
-    ScopeGuard(ScopeGuard&& other) = delete;
-    ScopeGuard& operator=(const ScopeGuard&) = delete;
+    ScopeGuard(const ScopeGuard &) = delete;
+    ScopeGuard(ScopeGuard &&other) = delete;
+    ScopeGuard &
+    operator=(const ScopeGuard &) = delete;
 
     ~ScopeGuard() {
         func_();
@@ -38,8 +38,9 @@ private:
 };
 
 // Factory function to simplify creation
-template <typename F>
-ScopeGuard<F> make_scope_guard(F func) {
+template<typename F>
+ScopeGuard<F>
+make_scope_guard(F func) {
     return ScopeGuard<F>(std::move(func));
 }
 

@@ -40,6 +40,7 @@
 #include "runtime/etcd/etcd_rt.h"
 #include "utils/neuron.h"
 #include "utils/utils.h"
+#include "utils/memos_key_pool.h"
 
 namespace {
 
@@ -147,7 +148,7 @@ NB_ARG_STRING(worker_type, XFERBENCH_WORKER_NIXL, "Type of worker [nixl, nvshmem
 NB_ARG_STRING(backend,
               XFERBENCH_BACKEND_UCX,
               "Name of NIXL backend [UCX, GDS, GDS_MT, AIS, POSIX, GPUNETIO, MOONCAKE, HF3FS, OBJ, "
-              "REDIS, GUSLI, AZURE_BLOB, DOCA_MEMOS, DAOS] (only used with nixl worker)");
+              "REDIS, WQS, GUSLI, AZURE_BLOB, DOCA_MEMOS, DAOS] (only used with nixl worker)");
 NB_ARG_STRING(initiator_seg_type,
               XFERBENCH_SEG_TYPE_DRAM,
               "Type of memory segment for initiator [DRAM, VRAM]. Note: the backend must support "
@@ -228,6 +229,19 @@ NB_ARG_STRING(device_list,
 NB_ARG_STRING(etcd_endpoints,
               "",
               "ETCD server endpoints for communication (optional for storage backends)");
+NB_ARG_INT32(etcd_barrier_poll_ms,
+             3000,
+             "Interval in ms at which the ETCD runtime polls a barrier. A rank leaves a barrier "
+             "at its first poll after the last rank arrives, so ranks leave up to one interval "
+             "apart. Smaller values (e.g. 10) narrow that spread but increase load on the etcd "
+             "server while ranks wait. At most 3000, so a termination signal is seen within 3 s. "
+             "The barrier timeout does not depend on it.");
+NB_ARG_INT32(etcd_msg_poll_ms,
+             3000,
+             "Interval in ms at which the ETCD runtime polls for a point-to-point message and "
+             "its acknowledgment, which setup exchanges several times. Smaller values shorten "
+             "setup but increase load on the etcd server while ranks wait. At most 3000, so a "
+             "termination signal is seen within 3 s. The message timeout does not depend on it.");
 
 NB_ARG_STRING(asio_address,
               "127.0.0.1",
@@ -259,6 +273,25 @@ validateAsioPort(const char *flagname, std::uint32_t value) {
 } // namespace
 
 DEFINE_validator(asio_port, &validateAsioPort);
+
+NB_ARG_UINT32(asio_recv_timeout_s,
+              15,
+              "Seconds to wait for each message from the other instance with ASIO runtime; "
+              "connecting to it has a separate, fixed limit");
+
+namespace {
+bool
+validateAsioRecvTimeout(const char *flagname, std::uint32_t value) {
+    if (value > 0) {
+        return true;
+    }
+    std::cerr << "Invalid value for --" << flagname << ": " << value << " (must be > 0)"
+              << std::endl;
+    return false;
+}
+} // namespace
+
+DEFINE_validator(asio_recv_timeout_s, &validateAsioRecvTimeout);
 
 // POSIX options - only used when backend is POSIX
 NB_ARG_STRING(
@@ -313,6 +346,13 @@ NB_ARG_STRING(obj_accelerated_type,
               "",
               "S3 Accelerated client vendor type to use. "
               "Only used when obj_accelerated_enable=true");
+
+NB_ARG_STRING(wqs_unix_path, "/var/run/wds/wqs", "Local wqsd Unix socket path");
+NB_ARG_UINT64(wqs_staging_pool_bytes, 1073741824, "WQS staging pool size in bytes");
+NB_ARG_UINT64(wqs_max_inflight, 64, "Maximum outstanding WQS transfers");
+NB_ARG_UINT64(wqs_max_batch_entries, 64, "Maximum objects per WQS data call");
+NB_ARG_UINT64(wqs_payload_bytes, 8192, "WQS request/response metadata limit in bytes");
+NB_ARG_STRING(wqs_key_prefix, "", "Prefix prepended to WQS benchmark object keys");
 
 // AZURE BLOB options - only used when backend is AZURE_BLOB
 NB_ARG_STRING(azure_blob_account_url, "", "Account URL for Azure Blob backend");
@@ -384,10 +424,17 @@ NB_ARG_UINT32(device_proxy_threads,
               0,
               "Number of CPU proxy threads draining the device channels, 0 for one per channel. "
               "Only used with --device_mode=proxy.");
+NB_ARG_BOOL(device_api_mixed,
+            false,
+            "While the device GET kernel runs, also post host READs with notifications through "
+            "the same backend, from a CPU thread and on their own buffers. Needs "
+            "--use_device_api and backend GPUNETIO.");
 // DOCA_MEMOS options - only used when backend is DOCA_MEMOS
 NB_ARG_STRING(doca_memos_device_name, "/dev/nvme0n1", "DOCA_MEMOS device name");
 NB_ARG_INT32(doca_memos_num_tasks, 8192, "DOCA_MEMOS number of tasks");
 NB_ARG_STRING(doca_memos_nguid, "", "DOCA_MEMOS namespace GUID (32 hex chars, optional)");
+NB_ARG_UINT64(memos_keys_per_thread, 0, "DOCA_MEMOS keys per thread (0 uses the batch size)");
+NB_ARG_BOOL(memos_reuse_local, false, "Reuse DOCA_MEMOS local buffers across key banks");
 
 #undef NB_ARG_INT32
 #undef NB_ARG_UINT32
@@ -425,8 +472,11 @@ int xferBenchConfig::use_localized = -1;
 bool xferBenchConfig::use_hugepages = false;
 std::string xferBenchConfig::device_list = "";
 std::string xferBenchConfig::etcd_endpoints = "";
+int xferBenchConfig::etcd_barrier_poll_ms = 3000;
+int xferBenchConfig::etcd_msg_poll_ms = 3000;
 std::string xferBenchConfig::asio_address = "127.0.0.1";
 std::uint16_t xferBenchConfig::asio_port = 12345;
+std::uint32_t xferBenchConfig::asio_recv_timeout_s = 15;
 std::string xferBenchConfig::randomize_location_mode = "none";
 uint64_t xferBenchConfig::randomize_location_mode_seed = 0;
 std::string xferBenchConfig::benchmark_group = "default";
@@ -453,6 +503,8 @@ bool xferBenchConfig::storage_enable_direct = false;
 bool xferBenchConfig::reregister_mem = false;
 bool xferBenchConfig::prepared_xfer = false;
 int xferBenchConfig::pipeline_depth = 1;
+size_t xferBenchConfig::memos_keys_per_thread = 0;
+bool xferBenchConfig::memos_reuse_local = false;
 long xferBenchConfig::page_size = sysconf(_SC_PAGESIZE);
 std::string xferBenchConfig::obj_access_key = "";
 std::string xferBenchConfig::obj_secret_key = "";
@@ -467,6 +519,12 @@ std::string xferBenchConfig::obj_ca_bundle = "";
 size_t xferBenchConfig::obj_crt_min_limit = 0;
 bool xferBenchConfig::obj_accelerated_enable = false;
 std::string xferBenchConfig::obj_accelerated_type = "";
+std::string xferBenchConfig::wqs_unix_path = "";
+uint64_t xferBenchConfig::wqs_staging_pool_bytes = 0;
+uint64_t xferBenchConfig::wqs_max_inflight = 0;
+uint64_t xferBenchConfig::wqs_max_batch_entries = 0;
+uint64_t xferBenchConfig::wqs_payload_bytes = 0;
+std::string xferBenchConfig::wqs_key_prefix = "";
 std::string xferBenchConfig::azure_blob_account_url = "";
 std::string xferBenchConfig::azure_blob_container_name = "";
 std::string xferBenchConfig::azure_blob_connection_string = "";
@@ -496,6 +554,7 @@ int xferBenchConfig::block_threads = 1;
 int xferBenchConfig::device_channel_num = 0;
 std::string xferBenchConfig::device_mode = XFERBENCH_DEVICE_MODE_DIRECT;
 uint32_t xferBenchConfig::device_proxy_threads = 0;
+bool xferBenchConfig::device_api_mixed = false;
 
 static bool
 validateDeviceAPIConfig() {
@@ -508,7 +567,7 @@ validateDeviceAPIConfig() {
     if (!proxy && xferBenchConfig::device_mode != XFERBENCH_DEVICE_MODE_DIRECT) {
         return reject("device_mode must be direct or proxy");
     }
-    // GPUNETIO runs device GET directly on its native QP pool, with no progress thread.
+    // GPUNETIO runs device GET directly on its device GET QPs, with no progress thread.
     const bool gpunetio = xferBenchConfig::backend == XFERBENCH_BACKEND_GPUNETIO;
 #ifndef HAVE_UCX_GPU_DEVICE_API
     if (!proxy && !gpunetio) {
@@ -536,6 +595,8 @@ validateDeviceAPIConfig() {
         return reject("backend must be UCX or GPUNETIO");
     } else if (xferBenchConfig::op_type != XFERBENCH_OP_WRITE) {
         return reject("op_type must be WRITE with backend UCX");
+    } else if (xferBenchConfig::device_api_mixed) {
+        return reject("device_api_mixed needs backend GPUNETIO");
     }
     if (xferBenchConfig::initiator_seg_type != XFERBENCH_SEG_TYPE_VRAM ||
         xferBenchConfig::target_seg_type != XFERBENCH_SEG_TYPE_VRAM) {
@@ -889,6 +950,15 @@ xferBenchConfig::loadParams(void) {
             }
         }
 
+        if (backend == XFERBENCH_BACKEND_WQS) {
+            wqs_unix_path = NB_ARG(wqs_unix_path);
+            wqs_staging_pool_bytes = NB_ARG(wqs_staging_pool_bytes);
+            wqs_max_inflight = NB_ARG(wqs_max_inflight);
+            wqs_max_batch_entries = NB_ARG(wqs_max_batch_entries);
+            wqs_payload_bytes = NB_ARG(wqs_payload_bytes);
+            wqs_key_prefix = NB_ARG(wqs_key_prefix);
+        }
+
         // Load AZURE_BLOB-specific configurations if backend is AZURE_BLOB
         if (backend == XFERBENCH_BACKEND_AZURE_BLOB) {
             azure_blob_account_url = NB_ARG(azure_blob_account_url);
@@ -982,6 +1052,10 @@ xferBenchConfig::loadParams(void) {
     large_blk_iter_ftr = NB_ARG(large_blk_iter_ftr);
     warmup_iter = NB_ARG(warmup_iter);
     num_threads = NB_ARG(num_threads);
+    if (num_threads < 1) {
+        std::cerr << "num_threads must be >= 1" << std::endl;
+        return -1;
+    }
     pipeline_depth = NB_ARG(pipeline_depth);
     if (pipeline_depth < 1) {
         std::cerr << "pipeline_depth must be >= 1" << std::endl;
@@ -997,12 +1071,33 @@ xferBenchConfig::loadParams(void) {
     device_channel_num = NB_ARG(device_channel_num);
     device_mode = NB_ARG(device_mode);
     device_proxy_threads = NB_ARG(device_proxy_threads);
+    device_api_mixed = NB_ARG(device_api_mixed);
+    if (device_api_mixed && !use_device_api) {
+        std::cerr << "--device_api_mixed needs --use_device_api" << std::endl;
+        return -1;
+    }
     if (use_device_api && (!validateDeviceAPIConfig() || !setupDeviceAPIConfig())) {
         return -1;
     }
     etcd_endpoints = NB_ARG(etcd_endpoints);
+    etcd_barrier_poll_ms = NB_ARG(etcd_barrier_poll_ms);
+    // barrier() sees a termination signal only at its next poll
+    if (etcd_barrier_poll_ms < 1 || etcd_barrier_poll_ms > 3000) {
+        std::cerr << "etcd_barrier_poll_ms must be between 1 and 3000" << std::endl;
+        return -1;
+    }
+    etcd_msg_poll_ms = NB_ARG(etcd_msg_poll_ms);
+    if (etcd_msg_poll_ms < 1 || etcd_msg_poll_ms > 3000) {
+        std::cerr << "etcd_msg_poll_ms must be between 1 and 3000" << std::endl;
+        return -1;
+    }
     asio_address = NB_ARG(asio_address);
     asio_port = NB_ARG(asio_port);
+    asio_recv_timeout_s = NB_ARG(asio_recv_timeout_s);
+    // The flag's validator does not see a value that comes from the config file.
+    if (!validateAsioRecvTimeout("asio_recv_timeout_s", asio_recv_timeout_s)) {
+        return -1;
+    }
     randomize_location_mode = NB_ARG(randomize_location_mode);
     randomize_location_mode_seed = NB_ARG(randomize_location_mode_seed);
     filepath = NB_ARG(filepath);
@@ -1042,6 +1137,13 @@ xferBenchConfig::loadParams(void) {
         std::cerr << "prepared_xfer is incompatible with reregister_mem: the prepared "
                      "descriptor list handles pin the registration."
                   << std::endl;
+        return -1;
+    }
+
+    if (backend == XFERBENCH_BACKEND_WQS &&
+        (initiator_seg_type != XFERBENCH_SEG_TYPE_DRAM ||
+         randomize_location_mode == XFERBENCH_RANDOMIZE_LOCATION_MODE_BYTE_ALIGNED)) {
+        std::cerr << "WQS requires DRAM initiator buffers and whole-object transfers" << std::endl;
         return -1;
     }
 
@@ -1096,6 +1198,50 @@ xferBenchConfig::loadParams(void) {
             std::cout << "Using address " << asio_address << " port " << asio_port
                       << " for ASIO runtime" << std::endl;
         }
+    }
+
+    try {
+        const auto keys_per_thread = NB_ARG(memos_keys_per_thread);
+        if (keys_per_thread > nixlbench::max_memos_keys_per_thread) {
+            throw std::invalid_argument("--memos_keys_per_thread must be in [0, 1000000]");
+        }
+        memos_keys_per_thread = static_cast<size_t>(keys_per_thread);
+        memos_reuse_local = NB_ARG(memos_reuse_local);
+        if (memos_reuse_local && memos_keys_per_thread == 0) {
+            throw std::invalid_argument("local buffer reuse requires a MEMOS key pool");
+        }
+        if (memos_keys_per_thread != 0) {
+            if (worker_type != XFERBENCH_WORKER_NIXL || backend != XFERBENCH_BACKEND_DOCA_MEMOS ||
+                (op_type != XFERBENCH_OP_READ && op_type != XFERBENCH_OP_WRITE) ||
+                initiator_seg_type != XFERBENCH_SEG_TYPE_DRAM || num_initiator_dev != 1 ||
+                num_target_dev != 1 || mode != XFERBENCH_MODE_SG ||
+                scheme != XFERBENCH_SCHEME_PAIRWISE || start_batch_size != max_batch_size ||
+                recreate_xfer || reregister_mem ||
+                randomize_location_mode != XFERBENCH_RANDOMIZE_LOCATION_MODE_NONE) {
+                throw std::invalid_argument(
+                    "requires NIXL/DOCA_MEMOS READ or WRITE, DRAM, one device per side, "
+                    "SG/pairwise, fixed batch size, no request recreation, "
+                    "memory reregistration or location randomization");
+            }
+            if (memos_reuse_local && start_block_size == 0) {
+                throw std::invalid_argument(
+                    "local buffer reuse requires a nonzero start block size");
+            }
+            nixlbench::validateMemosKeyPoolSize(memos_keys_per_thread,
+                                                max_batch_size,
+                                                max_block_size,
+                                                total_buffer_size,
+                                                num_threads > 0 ? num_threads : 0,
+                                                pipeline_depth,
+                                                memos_reuse_local);
+            std::cout << "DOCA_MEMOS: " << memos_keys_per_thread << " distinct keys per thread, "
+                      << max_batch_size << " keys per transfer, local buffer reuse "
+                      << (memos_reuse_local ? "enabled" : "disabled") << std::endl;
+        }
+    }
+    catch (const std::invalid_argument &error) {
+        std::cerr << "Invalid MEMOS key-pool configuration: " << error.what() << std::endl;
+        return -1;
     }
 
     // Validate backend-specific configurations
@@ -1216,18 +1362,31 @@ xferBenchConfig::printConfig() {
             printOption("ETCD Endpoint ", "disabled (storage backend)");
         } else {
             printOption("ETCD Endpoint ", etcd_endpoints);
+            printOption("ETCD barrier poll interval (--etcd_barrier_poll_ms=N)",
+                        std::to_string(etcd_barrier_poll_ms));
+            printOption("ETCD message poll interval (--etcd_msg_poll_ms=N)",
+                        std::to_string(etcd_msg_poll_ms));
         }
     } else if (runtime_type == XFERBENCH_RT_ASIO) {
         printOption("ASIO Address (--asio_address) ", asio_address);
         printOption("ASIO Port (--asio_port) ", std::to_string(asio_port));
+        printOption("ASIO Receive timeout (--asio_recv_timeout_s) ",
+                    std::to_string(asio_recv_timeout_s) + " s");
     }
     printOption("Worker type (--worker_type=[nixl,nvshmem])", worker_type);
     if (worker_type == XFERBENCH_WORKER_NIXL) {
         printOption(
             "Backend "
-            "(--backend=[UCX,GDS,GDS_MT,AIS,POSIX,MOONCAKE,HF3FS,OBJ,REDIS,GUSLI,AZURE_BLOB,"
+            "(--backend=[UCX,GDS,GDS_MT,AIS,POSIX,MOONCAKE,HF3FS,OBJ,REDIS,WQS,GUSLI,AZURE_BLOB,"
             "DOCA_MEMOS,DAOS])",
             backend);
+        if (backend == XFERBENCH_BACKEND_DOCA_MEMOS) {
+            printOption("Keys per thread (--memos_keys_per_thread)",
+                        std::to_string(memos_keys_per_thread == 0 ? max_batch_size :
+                                                                    memos_keys_per_thread));
+            printOption("Reuse local buffers (--memos_reuse_local)",
+                        memos_reuse_local ? "true" : "false");
+        }
         printOption("Enable pt (--enable_pt=[0,1])", std::to_string(enable_pt));
         printOption("Progress threads (--progress_threads=N)", std::to_string(progress_threads));
         printOption("Device list (--device_list=dev1,dev2,...)", device_list);
@@ -1393,6 +1552,8 @@ xferBenchConfig::printConfig() {
             printOption("Device API proxy threads (--device_proxy_threads=N)",
                         std::to_string(device_proxy_threads));
         }
+        printOption("Device API with host READs (--device_api_mixed=[0,1])",
+                    std::to_string(device_api_mixed));
     }
     printSeparator('-');
     std::cout << std::endl;
@@ -1436,6 +1597,18 @@ int
 xferBenchConfig::workerNum() {
     return xferBenchConfig::use_device_api ? xferBenchConfig::deviceGroupNum() :
                                              xferBenchConfig::num_threads;
+}
+
+xferBenchIterationPlan
+xferBenchConfig::iterationPlan(size_t block_size) {
+    const int workers = workerNum();
+    int warmup = warmup_iter / workers;
+    int iterations = num_iter / workers;
+    if (block_size > LARGE_BLOCK_SIZE) {
+        warmup /= large_blk_iter_ftr;
+        iterations /= large_blk_iter_ftr;
+    }
+    return {warmup, iterations, std::min(pipeline_depth, std::max(warmup, iterations))};
 }
 
 bool
@@ -2029,6 +2202,10 @@ xferBenchUtils::rmObj(const std::string &name) {
     if (xferBenchConfig::backend == XFERBENCH_BACKEND_REDIS) {
         return true;
     }
+    // WQS exposes no NIXL delete operation; benchmark keys remain for storage eviction.
+    if (xferBenchConfig::backend == XFERBENCH_BACKEND_WQS) {
+        return true;
+    }
     if (xferBenchConfig::backend == XFERBENCH_BACKEND_OBJ) {
         return rmObjS3(name);
     } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_AZURE_BLOB) {
@@ -2407,34 +2584,32 @@ xferMetricStats::avg() const {
     return std::accumulate(samples.begin(), samples.end(), 0.0) / samples.size();
 }
 
+// Nearest-rank percentile: the sorted sample at index ceil(pct * n / 100) - 1, in integer math so
+// that e.g. p90 of 10 samples is the 9th, not the max (same definition as kvbench).
 double
-xferMetricStats::p90() {
+xferMetricStats::nearestRank(size_t pct) {
     if (samples.empty()) {
         return 0;
     }
     std::sort(samples.begin(), samples.end());
-    size_t index = samples.size() * 0.9;
-    return samples[std::min(index, samples.size() - 1)];
+    const size_t n = samples.size();
+    const size_t rank = (pct * n + 99) / 100;
+    return samples[std::min(std::max<size_t>(rank, 1), n) - 1];
+}
+
+double
+xferMetricStats::p90() {
+    return nearestRank(90);
 }
 
 double
 xferMetricStats::p95() {
-    if (samples.empty()) {
-        return 0;
-    }
-    std::sort(samples.begin(), samples.end());
-    size_t index = samples.size() * 0.95;
-    return samples[std::min(index, samples.size() - 1)];
+    return nearestRank(95);
 }
 
 double
 xferMetricStats::p99() {
-    if (samples.empty()) {
-        return 0;
-    }
-    std::sort(samples.begin(), samples.end());
-    size_t index = samples.size() * 0.99;
-    return samples[std::min(index, samples.size() - 1)];
+    return nearestRank(99);
 }
 
 void

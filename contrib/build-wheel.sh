@@ -102,7 +102,7 @@ if [ "$CUDA_MAJOR" != "13" ]; then
     echo "ERROR: NIXL requires CUDA 13, found CUDA '${CUDA_MAJOR}'" >&2
     exit 1
 fi
-AUDITWHEEL_EXCLUDES="--exclude libcuda* --exclude libcufile* --exclude libcuobjclient* --exclude libssl* --exclude libcrypto* --exclude libefa* --exclude libhwloc* --exclude libfabric* --exclude libtorch* --exclude libc10* --exclude libdoca* --exclude libred_client* --exclude libred_async* --exclude liblz4*"
+AUDITWHEEL_EXCLUDES="--exclude libcuda* --exclude libcufile* --exclude libcuobjclient* --exclude libnvcomp* --exclude libssl* --exclude libcrypto* --exclude libefa* --exclude libhwloc* --exclude libfabric* --exclude libtorch* --exclude libc10* --exclude libdoca* --exclude libred_client* --exclude libred_async* --exclude liblz4* --exclude libwqs_store*"
 
 PKG_NAME="nixl-cu13"
 # torch wheel index, pinned in Dockerfile.manylinux.
@@ -121,13 +121,13 @@ TORCH_NIGHTLY_INDEX="https://download.pytorch.org/whl/nightly/${CU_TAG}"
 
 # Build deps for the per-iteration venv; torch is installed separately.
 BUILD_DEPS=(
-    "meson"
-    "meson-python"
-    "pybind11"
-    "patchelf"
-    "pyyaml"
-    "types-PyYAML"
-    "setuptools>=80.9.0"
+    "meson==1.12.1"
+    "meson-python==0.22.1"
+    "pybind11==3.1.0"
+    "patchelf==0.19.3.0"
+    "pyyaml==6.0.5"
+    "types-PyYAML==6.0.12.20261220"
+    "setuptools==84.2.1"
 )
 
 # Slugify a dotted version (e.g. "2.13" -> "213", "3.10" -> "310") so it can
@@ -279,6 +279,9 @@ build_wheel() {
     fi
     if [ "$BUILD_NIXL_EP_RUNTIME" = "true" ]; then
         BUILD_ARGS+=(-Csetup-args=-Dbuild_nixl_ep_runtime=true)
+    fi
+    if [ -n "${NVCOMP_HOME:-}" ]; then
+        BUILD_ARGS+=("-Csetup-args=-Dnvcomp_path=$NVCOMP_HOME")
     fi
     uv build "${BUILD_ARGS[@]}"
 

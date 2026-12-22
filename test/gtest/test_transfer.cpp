@@ -21,12 +21,14 @@
 #include "gtest/gtest.h"
 
 #include "nixl.h"
+#include "nixl_monitor.h"
 #include "nixl_types.h"
 #include "plugin_manager.h"
 #include "transfer_request.h"
 
 #include <absl/strings/str_format.h>
 #include <absl/time/clock.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <cstdlib>
 #include <filesystem>
@@ -38,6 +40,8 @@
 #include <vector>
 #include <thread>
 #include <mutex>
+#include <set>
+#include <poll.h>
 
 #include "gpu_utils.h"
 #include "mocks/gmock_engine.h"
@@ -377,12 +381,13 @@ protected:
                  size_t expected_count,
                  const std::string &expected_notif,
                  nixl_notifs_t notif_map = {},
-                 nixlAgent *sender = nullptr) {
+                 nixlAgent *sender = nullptr,
+                 int retries = retry_count) {
         // Without a progress thread nothing else advances the sender's worker,
         // so its queued notifications would never be flushed to the receiver.
         // When the sender is the receiver, polling it below already does that.
         nixl_notifs_t sender_notifs;
-        for (int i = 0; i < retry_count; i++) {
+        for (int i = 0; i < retries; i++) {
             if (sender != nullptr && sender != &agent && !isProgressThreadEnabled()) {
                 ASSERT_EQ(NIXL_SUCCESS, sender->getNotifs(sender_notifs));
             }
@@ -475,7 +480,7 @@ protected:
                                        &extra_params);
                 ASSERT_EQ(status, NIXL_SUCCESS);
                 EXPECT_NE(xfer_req, nullptr);
-                const auto trace_request_id = xfer_req->traceRequestId();
+                const auto trace_request_id = *xfer_req->traceable().requestIdentity().requestId;
                 if (expect_trace_context) {
                     EXPECT_NE(trace_request_id, 0u);
                 }
@@ -485,12 +490,13 @@ protected:
                 for (size_t i = 0; i < repeat; i++) {
                     status = from.postXferReq(xfer_req);
                     ASSERT_TRUE((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG));
-                    EXPECT_EQ(xfer_req->traceRequestId(), trace_request_id);
+                    EXPECT_EQ(*xfer_req->traceable().postIdentity().requestId, trace_request_id);
 
                     for (int i = 0; i < retry_count; i++) {
                         status = from.getXferStatus(xfer_req);
                         EXPECT_TRUE((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG));
-                        EXPECT_EQ(xfer_req->traceRequestId(), trace_request_id);
+                        EXPECT_EQ(*xfer_req->traceable().postIdentity().requestId,
+                                  trace_request_id);
                         if (status == NIXL_SUCCESS) {
                             break;
                         }
@@ -500,6 +506,9 @@ protected:
                         std::this_thread::sleep_for(retry_timeout);
                     }
                     EXPECT_TRUE(status == NIXL_SUCCESS);
+                    if (status != NIXL_SUCCESS) {
+                        break;
+                    }
                 }
 
                 auto total_time = absl::ToDoubleSeconds(absl::Now() - start_time);
@@ -538,7 +547,15 @@ protected:
             thread.join();
         }
 
-        verifyNotifs(to, from_name, repeat * num_threads, notif_msg, std::move(notif_map), &from);
+        // After a stalled transfer, waiting for its notifications would only burn another full
+        // retry period: poll once to report how many arrived.
+        verifyNotifs(to,
+                     from_name,
+                     repeat * num_threads,
+                     notif_msg,
+                     std::move(notif_map),
+                     &from,
+                     HasFailure() ? 1 : retry_count);
     }
 
     nixlAgent &getAgent(size_t idx)
@@ -551,12 +568,12 @@ protected:
         return absl::StrFormat("agent_%d", idx);
     }
 
+    static constexpr uint64_t DEV_ID = 0;
     bool m_gpu_device = false;
     gtest::ScopedEnv env;
     std::vector<nixlBackendH *> backend_handles;
 
 private:
-    static constexpr uint64_t DEV_ID = 0;
     static const std::string NOTIF_MSG;
     // TODO: with error handling enabled by default we get poor performance with UCX1.18.
     // Before we upgrade to UCX1.19, we need to temporarily increase the retry count,
@@ -626,7 +643,11 @@ TEST_P(TestTransfer, RandomSizes)
          {40, 2048, 2, 1}}};
     constexpr nixl_mem_t mem_type = DRAM_SEG;
 
+    // After a stalled transfer, every later one would wait out its full retry period too
     for (const auto &[size, count, repeat, num_threads] : test_cases) {
+        if (HasFailure()) {
+            break;
+        }
         std::vector<MemBuffer> src_buffers, dst_buffers;
 
         createRegisteredMem(getAgent(0), size, count, mem_type, src_buffers);
@@ -634,6 +655,9 @@ TEST_P(TestTransfer, RandomSizes)
 
         exchangeMD(0, 1);
         for (const auto op : {NIXL_WRITE, NIXL_READ}) {
+            if (HasFailure()) {
+                break;
+            }
             doTransfer(getAgent(0),
                        getAgentName(0),
                        getAgent(1),
@@ -652,6 +676,48 @@ TEST_P(TestTransfer, RandomSizes)
         deregisterMem(getAgent(0), src_buffers, mem_type);
         deregisterMem(getAgent(1), dst_buffers, mem_type);
     }
+}
+
+// A zero-length DRAM_SEG is kept by addDesc() and UCX packs a key for it. Importing
+// that metadata must still leave the nonempty buffer usable.
+TEST_P(TestTransfer, ZeroLengthDramSegKeepsNonemptyTransfer) {
+    if (getBackendName() != "UCX") {
+        GTEST_SKIP() << "Zero-length DRAM_SEG export is a UCX metadata case";
+    }
+
+    constexpr size_t size = 64;
+    std::vector<MemBuffer> src_buffers, dst_buffers;
+    createRegisteredMem(getAgent(0), size, 1, DRAM_SEG, src_buffers);
+    createRegisteredMem(getAgent(1), size, 1, DRAM_SEG, dst_buffers);
+
+    alignas(64) char zero_anchor = 0;
+    nixl_reg_dlist_t zero_length(DRAM_SEG);
+    {
+        // Registration and metadata exchange also copy the descriptor via addDesc().
+        const LogIgnoreGuard lig("addDesc: zero-length descriptor detected");
+        zero_length.addDesc(nixlBlobDesc(reinterpret_cast<uintptr_t>(&zero_anchor), 0, DEV_ID, ""));
+        ASSERT_EQ(getAgent(1).registerMem(zero_length), NIXL_SUCCESS);
+        exchangeMD(0, 1);
+    }
+
+    doTransfer(getAgent(0),
+               getAgentName(0),
+               getAgent(1),
+               getAgentName(1),
+               NIXL_WRITE,
+               size,
+               1,
+               1,
+               1,
+               DRAM_SEG,
+               src_buffers,
+               DRAM_SEG,
+               dst_buffers);
+
+    invalidateMD(0, 1);
+    deregisterMem(getAgent(0), src_buffers, DRAM_SEG);
+    deregisterMem(getAgent(1), dst_buffers, DRAM_SEG);
+    ASSERT_EQ(getAgent(1).deregisterMem(zero_length), NIXL_SUCCESS);
 }
 
 // Checks the bytes of every post of a transfer with more descriptors than a
@@ -835,6 +901,132 @@ TEST_P(TestTransfer, EmptyNotificationPayload) {
         getAgent(0), getAgentName(0), getAgent(1), getAgentName(1), repeat, num_threads, "");
 }
 
+// Waits on a completion monitor for notifying requests. The largest one is split
+// by a thread pool.
+TEST_P(TestTransfer, CompletionMonitorWaitAll) {
+    constexpr size_t size = 64;
+    constexpr uint32_t posts = 2;
+    constexpr nixl_mem_t mem_type = DRAM_SEG;
+    const std::string notif = "monitored";
+
+    struct transfer {
+        std::vector<MemBuffer> local, remote;
+        nixlXferReqH *req = nullptr;
+    };
+
+    std::vector<transfer> transfers(3);
+    size_t count = 1;
+    for (auto &xfer : transfers) {
+        createRegisteredMem(getAgent(0), size, count, mem_type, xfer.local);
+        createRegisteredMem(getAgent(1), size, count, mem_type, xfer.remote);
+        count *= 8;
+    }
+    exchangeMD(0, 1);
+
+    nixlCompletionMonitor monitor(getAgent(0));
+    nixl_opt_args_t opts;
+    opts.notif = notif;
+    opts.monitor = &monitor;
+    for (auto &xfer : transfers) {
+        ASSERT_EQ(NIXL_SUCCESS,
+                  getAgent(0).createXferReq(NIXL_WRITE,
+                                            makeDescList<nixlBasicDesc>(xfer.local, mem_type),
+                                            makeDescList<nixlBasicDesc>(xfer.remote, mem_type),
+                                            getAgentName(1),
+                                            xfer.req));
+    }
+
+    if (!isProgressThreadEnabled() || (getBackendName() != "UCX")) {
+        const LogIgnoreGuard lig("does not support completion monitors");
+        EXPECT_EQ(NIXL_ERR_NOT_SUPPORTED, getAgent(0).postXferReq(transfers[0].req, &opts));
+        EXPECT_EQ(0u, monitor.size());
+    } else {
+        std::vector<nixlXferCompletion> done;
+        for (uint32_t seed = 1; seed <= posts; ++seed) {
+            std::vector<nixlXferReqH *> posted, returned;
+            for (const auto &xfer : transfers) {
+                fillPayloads(xfer.local, seed);
+                const nixl_status_t status = getAgent(0).postXferReq(xfer.req, &opts);
+                ASSERT_TRUE((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG));
+                posted.push_back(xfer.req);
+            }
+            EXPECT_EQ(transfers.size(), monitor.size());
+            ASSERT_EQ(NIXL_SUCCESS, monitor.waitAll(done, std::chrono::seconds(30)));
+            for (const auto &completion : done) {
+                EXPECT_EQ(NIXL_SUCCESS, completion.status);
+                returned.push_back(completion.req);
+            }
+            EXPECT_THAT(returned, testing::UnorderedElementsAreArray(posted));
+            for (const auto &xfer : transfers) {
+                checkPayloads(xfer.remote, seed);
+            }
+        }
+        verifyNotifs(getAgent(1), getAgentName(0), posts * transfers.size(), notif);
+    }
+
+    for (const auto &xfer : transfers) {
+        EXPECT_EQ(NIXL_SUCCESS, getAgent(0).releaseXferReq(xfer.req));
+    }
+    invalidateMD(0, 1);
+    for (const auto &xfer : transfers) {
+        deregisterMem(getAgent(0), xfer.local, mem_type);
+        deregisterMem(getAgent(1), xfer.remote, mem_type);
+    }
+}
+
+// Collects completions like an event loop, which polls the monitor descriptor
+TEST_P(TestTransfer, CompletionMonitorDescriptor) {
+    if (!isProgressThreadEnabled() || (getBackendName() != "UCX")) {
+        GTEST_SKIP() << "Completion monitors need UCX with a progress thread";
+    }
+    constexpr size_t size = 64;
+    constexpr size_t count = 4;
+    constexpr nixl_mem_t mem_type = DRAM_SEG;
+
+    std::vector<MemBuffer> local, remote;
+    createRegisteredMem(getAgent(0), size, count, mem_type, local);
+    createRegisteredMem(getAgent(1), size, count, mem_type, remote);
+    exchangeMD(0, 1);
+
+    nixlCompletionMonitor monitor(getAgent(0));
+    nixl_opt_args_t opts;
+    opts.monitor = &monitor;
+    std::set<nixlXferReqH *> pending;
+    for (size_t i = 0; i < count; ++i) {
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(NIXL_SUCCESS,
+                  getAgent(0).createXferReq(NIXL_WRITE,
+                                            makeDescList<nixlBasicDesc>({local[i]}, mem_type),
+                                            makeDescList<nixlBasicDesc>({remote[i]}, mem_type),
+                                            getAgentName(1),
+                                            req));
+        const nixl_status_t status = getAgent(0).postXferReq(req, &opts);
+        ASSERT_TRUE((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG));
+        pending.insert(req);
+    }
+
+    std::vector<nixlXferCompletion> done;
+    while (!pending.empty()) {
+        pollfd pfd = {monitor.fd(), POLLIN, 0};
+        ASSERT_EQ(1, poll(&pfd, 1, 30000));
+        const nixl_status_t status = monitor.waitAny(done, std::chrono::milliseconds(0));
+        ASSERT_TRUE((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG));
+        for (const auto &completion : done) {
+            EXPECT_EQ(NIXL_SUCCESS, completion.status);
+            if (pending.erase(completion.req) == 1) {
+                EXPECT_EQ(NIXL_SUCCESS, getAgent(0).releaseXferReq(completion.req));
+            } else {
+                ADD_FAILURE() << "the monitor returned a request twice";
+            }
+        }
+    }
+    EXPECT_EQ(0u, monitor.size());
+
+    invalidateMD(0, 1);
+    deregisterMem(getAgent(0), local, mem_type);
+    deregisterMem(getAgent(1), remote, mem_type);
+}
+
 // TCP with small socket buffers: an agent that does not progress holds back a
 // large notification sent to it
 class TestTransferTcp : public TestTransfer {
@@ -1010,6 +1202,7 @@ NIXL_INSTANTIATE_TEST(ucx_telemetry_threadpool_no_pt,
                       4,
                       "");
 
+#if defined(NIXL_TRACE_ENABLED)
 // End-to-end test with real agents and the NVTX trace backend active. It passes
 // standalone (NVTX ranges are no-op stubs with no profiler attached) and is also
 // the binary profiled under nsys to capture the NVTX timeline as an artifact.
@@ -1032,6 +1225,7 @@ protected:
         }
         const std::string nvtx_plugin_dir = std::string(BUILD_DIR) + "/src/plugins/tracing/nvtx";
         if (std::filesystem::exists(nvtx_plugin_dir)) {
+            const LogIgnoreGuard registered("Plugin directory already registered");
             nixlPluginManager::getInstance().addPluginDirectory(nvtx_plugin_dir);
             added = true;
             nvtxPluginAvailable_ = true;
@@ -1050,6 +1244,9 @@ protected:
         // reads NIXL_TRACE_BACKENDS). Keep telemetry off.
         env.addVar("NIXL_TELEMETRY_ENABLE", "n");
         env.addVar("NIXL_TRACE_BACKENDS", "nvtx");
+        if (std::getenv("NVTX_INJECTION64_PATH") == nullptr) {
+            env.addVar("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1");
+        }
         for (size_t i = 0; i < 2; i++) {
             addAgent(i);
         }
@@ -1198,6 +1395,7 @@ protected:
         // no-op ranges when injection is absent.
         if (std::getenv("NVTX_INJECTION64_PATH") == nullptr) {
             env.addVar("NVTX_INJECTION64_PATH", "/nonexistent/libInjectionNvtx64.so");
+            env.addVar("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1");
         }
         for (size_t i = 0; i < 2; i++) {
             addAgent(i);
@@ -1240,9 +1438,10 @@ TEST_P(TestTransferTracingSampled, NotifyingWritePostedTwice) {
                                         xfer_req,
                                         &extra_params),
               NIXL_SUCCESS);
-    ASSERT_TRUE(xfer_req->traceContext().sampled());
-    ASSERT_NE(xfer_req->traceRequestId(), 0u);
-    RecordProperty("xfer_request_id", std::to_string(xfer_req->traceRequestId()));
+    ASSERT_TRUE(xfer_req->traceable().requestIdentity().context.sampled());
+    ASSERT_NE(*xfer_req->traceable().requestIdentity().requestId, 0u);
+    RecordProperty("xfer_request_id",
+                   std::to_string(*xfer_req->traceable().requestIdentity().requestId));
 
     for (size_t post = 0; post < posts; ++post) {
         nixl_status_t status = getAgent(0).postXferReq(xfer_req);
@@ -1263,6 +1462,7 @@ TEST_P(TestTransferTracingSampled, NotifyingWritePostedTwice) {
 }
 
 NIXL_INSTANTIATE_TEST(ucx_tracing_sampled, TestTransferTracingSampled, "UCX", true, 2, 0, "");
+#endif
 
 TEST(InvalidatedTransferMock, KeepsMetadataUntilRelease) {
     using testing::_;

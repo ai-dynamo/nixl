@@ -16,6 +16,7 @@ runs on-demand (`workflow_dispatch`, a PR comment, or a cron schedule).
 | [Copyright Checks](#copyright-checks-copyright-checksyml) | GitHub Actions | `pull_request` | Yes |
 | [PR Size Check](#pr-size-check-pr-size-checkyml) | GitHub Actions | `pull_request` | Yes |
 | [Python Checks](#python-checks-python-checksyml) | GitHub Actions | `pull_request` | Yes |
+| [NIXL Store Checks](#nixl-store-checks-store-checksyml) | GitHub Actions | `pull_request` / `push` to `main`, path-filtered | Only for changes to `runtime/store/**`, `src/bindings/rust/**`, or the workflow itself |
 | [Run Pre-Commit Hooks](#run-pre-commit-hooks-pre-commityml) | GitHub Actions | `push`, `pull_request` | Yes |
 | [Claude Code Review](#claude-code-review-claude-reviewyml) | GitHub Actions | `pull_request` (opened/synchronize/reopened) | Yes |
 | [External Contributor](#external-contributor-external_contributoryaml) | GitHub Actions | `pull_request_target` (opened, fork only) | Yes (fork PRs only) |
@@ -28,13 +29,14 @@ runs on-demand (`workflow_dispatch`, a PR comment, or a cron schedule).
 | `nixl-ci-build-llm-container` | Jenkins (standalone) | Manual only | No — never runs as part of PR CI |
 | `nixl-ci-test-llm-container` | Jenkins (standalone) | Manual, or chained from `build-llm-container` via `RUN_TEST` | No — never runs as part of PR CI |
 | `nixl-ci-cleanup-artifacts` | Jenkins (standalone) | Daily cron (6 AM) + manual | No — never runs as part of PR CI |
+| `nixl-ci-queue-monitor` | Jenkins (standalone) | Hourly cron + manual | No — never runs as part of PR CI |
 | `nixl-ci-nightly` | Jenkins (standalone) | Nightly cron (`H 0`) + manual | No — orchestrates the nightly UCX-`master` run of the 5 GPU jobs |
 
-> **Note on Jenkins jobs:** `proj-jjb.yaml` defines 19 Jenkins jobs: the
-> dispatcher, the 10 jobs it fans out to (the PR CI flow), and 8 standalone jobs
+> **Note on Jenkins jobs:** `proj-jjb.yaml` defines 20 Jenkins jobs: the
+> dispatcher, the 10 jobs it fans out to (the PR CI flow), and 9 standalone jobs
 > (`build-container`, `build-wheel`, `verification-launcher`,
 > `build-wheel-release-poller`, `build-llm-container`, `test-llm-container`,
-> `cleanup-artifacts`, `nightly`). The standalone ones run only on their own
+> `cleanup-artifacts`, `queue-monitor`, `nightly`). The standalone ones run only on their own
 > cron, when someone triggers them manually from the Jenkins UI, or when
 > chained from another standalone job, and are never invoked by the dispatcher
 > or by a PR event.
@@ -51,12 +53,12 @@ All files below live in `.github/workflows/`.
 ### AWS NIXL Validation (`aws_efa_validation.yml`)
 - **Trigger:** same as above — `push` to `main` / `pull-request/<n>`.
 - **What it does:** Runs the AWS EFA validation test suite (`run_aws_tests`) against AWS infrastructure.
-- **Automatic on every PR:** Yes.
+- **Automatic on every PR:** Only when the PR's components include `all`, so a docs-only PR skips it (see [GitHub Actions path filtering](#github-actions-workflows-1)). Every push to `main` runs it.
 
 ### Clang Format Check (`clang-format.yml`)
 - **Trigger:** `pull_request`.
 - **What it does:** Runs `clang-format-19` over the C/C++ lines changed in the PR (excluding `examples/device/ep` and `runtime/ep`) and fails on formatting violations.
-- **Automatic on every PR:** Yes.
+- **Automatic on every PR:** Only when the PR touches `all`, `ci` or `nixl_store`, so a docs-only PR skips it (see [GitHub Actions path filtering](#github-actions-workflows-1)).
 
 ### Copyright Checks (`copyright-checks.yml`)
 - **Trigger:** `pull_request`.
@@ -71,7 +73,14 @@ All files below live in `.github/workflows/`.
 ### Python Checks (`python-checks.yml`)
 - **Trigger:** `pull_request`.
 - **What it does:** Runs `.ci/scripts/check_prints.sh` against `./src`, `./test`, `./benchmark`, `./examples/python` to flag stray `print()` calls.
-- **Automatic on every PR:** Yes.
+- **Automatic on every PR:** Only when the PR touches `all`, `ci` or `nixl_store`, so a docs-only PR skips it (see [GitHub Actions path filtering](#github-actions-workflows-1)).
+
+### NIXL Store Checks (`store-checks.yml`)
+- **Trigger:** `pull_request` and `push` to `main`, only when `runtime/store/**`, `src/bindings/rust/**` (the Store builds `nixl-sys` from it) or the workflow file itself change.
+- **Rust workspace:** Checks formatting and runs locked Clippy, build and tests on GitHub-hosted Ubuntu 24.04. It builds the documentation with warnings as errors, checks dependency licenses and crate bans against `runtime/store/deny.toml`, and checks for unused dependencies. The toolchain comes from `runtime/store/rust-toolchain.toml`. With no native NIXL installation, `nixl-sys` builds its stub API and tests that require real NIXL skip themselves.
+- **Python bindings:** Builds a fresh CPython 3.12 wheel, installs it in a clean environment, runs `python/tests` against the test peer, and checks types with strict mypy. The job also runs Clippy and Rust tests with the binding's `python` feature enabled.
+- **Native coverage:** On `/build`, the non-GPU job builds Store against the checkout's NIXL and UCX install and tests an installed Python wheel on one node. A Manager and NSClient round-trip a payload, verify its bytes, clear the key and confirm that a subsequent read returns `MISSING_KEY`. Two-host native CI is planned separately.
+- To run the same smoke locally on Linux, use `runtime/store/scripts/test-native-smoke.sh <install-prefix>` with Rust 1.95, libclang and uv. The prefix must contain NIXL with the UCX plugin. Set `UCX_INSTALL_DIR` if UCX uses a separate prefix. uv selects CPython 3.12 for the wheel and test.
 
 ### Run Pre-Commit Hooks (`pre-commit.yml`)
 - **Trigger:** `push`, `pull_request`.
@@ -146,7 +155,7 @@ Step by step, matching the jobs in `blossom-ci.yml`:
 
 ## Jenkins jobs
 
-All 19 Jenkins jobs are defined in `.ci/jenkins/pipeline/proj-jjb.yaml`
+All 20 Jenkins jobs are defined in `.ci/jenkins/pipeline/proj-jjb.yaml`
 (Jenkins Job Builder config). The dispatcher runs its own pipeline,
 `.ci/jenkins/pipeline/Jenkinsfile.dispatcher`, checked out from the PR merge
 ref (`refs/pull/<n>/merge`) on webhook runs, or from any branch/commit passed
@@ -162,7 +171,7 @@ their own nightly/manual trigger. They split into two groups:
   `nixl-build-wheel`, `nixl-verification-launcher`,
   `nixl-build-wheel-release-poller`,
   `nixl-ci-build-llm-container`, `nixl-ci-test-llm-container`,
-  `nixl-ci-cleanup-artifacts`, `nixl-ci-nightly` — each has its own cron, manual
+  `nixl-ci-cleanup-artifacts`, `nixl-ci-queue-monitor`, `nixl-ci-nightly` — each has its own cron, manual
   trigger, and/or upstream standalone job, and is invoked independently of PRs
   and of the dispatcher.
 
@@ -180,8 +189,8 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
   - `nixl-ci-cmx` — `.ci/jenkins/lib/test-cmx-matrix.yaml` (DOCA_MEMOS smoke test against mocks, in the job container)
   - `nixl-ci-dl-gpu` — `.ci/jenkins/lib/test-dl-matrix.yaml` (dlcluster.nvidia.com; requests 2 GPUs (`--gres=gpu:2`) rather than a whole node)
   - `nixl-ci-dl-gpu-ep` — `.ci/jenkins/lib/test-dl-ep-matrix.yaml` (NIXL EP tests on dlcluster.nvidia.com)
-  - `nixl-ci-gpu-vr` — `.ci/jenkins/lib/test-vr-matrix.yaml` (same tests as `nixl-ci-dl-gpu`, on the Vera Rubin `vrnvl72` partition / `rubin` account; requests 2 GPUs (`--gres=gpu:2`) rather than a whole node, so it can run on a partly used node of the busy partition; nodes with a differing configuration are excluded via `SLURM_EXCLUDE`)
-  - `nixl-ci-gpu-vr-ep` — `.ci/jenkins/lib/test-vr-ep-matrix.yaml` (the Vera Rubin twin of `nixl-ci-dl-gpu-ep`: NIXL EP native and vLLM tests on the `vrnvl72` partition / `rubin` account, with Triton pointed at the image's CUDA ptxas (`TRITON_PTXAS_BLACKWELL_PATH`) since its bundled one cannot target Rubin (sm_107); requests 4 GPUs (`--gres=gpu:4`) for the four EP ranks and excludes nodes with a differing configuration via `SLURM_EXCLUDE`. Shares the EP base/build_helper images with `nixl-ci-dl-gpu-ep`)
+  - `nixl-ci-gpu-vr` — `.ci/jenkins/lib/test-vr-matrix.yaml` (same tests as `nixl-ci-dl-gpu`, on the Vera Rubin `vrnvl72` partition / `rubin` account; requests 2 GPUs (`--gres=gpu:2`) rather than a whole node, so it can run on a partly used node of the busy partition; only nodes with the `IMEX` Slurm feature are used (`SLURM_CONSTRAINT`), as a proxy for a working NVLink fabric, which the UCX GPU device API tests need)
+  - `nixl-ci-gpu-vr-ep` — `.ci/jenkins/lib/test-vr-ep-matrix.yaml` (the Vera Rubin twin of `nixl-ci-dl-gpu-ep`: NIXL EP native and vLLM tests on the `vrnvl72` partition / `rubin` account, with Triton pointed at the image's CUDA ptxas (`TRITON_PTXAS_BLACKWELL_PATH`) since its bundled one cannot target Rubin (sm_107); requests 4 GPUs (`--gres=gpu:4`) for the four EP ranks and, like `nixl-ci-gpu-vr`, only uses nodes with the `IMEX` Slurm feature (`SLURM_CONSTRAINT`). Shares the EP base/build_helper images with `nixl-ci-dl-gpu-ep`)
   - `nixl-ci-build-wheel` — `.ci/jenkins/lib/build-wheel-matrix.yaml`
   - `nixl-ci-test-sanitizers` — `.ci/jenkins/lib/test-sanitizer-matrix.yaml` (ASan/UBSan + TSan)
   - `nixl-ci-build-container-pr` — `.ci/jenkins/lib/build-container-pr-matrix.yaml`
@@ -200,17 +209,18 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
 
 - **Trigger:** Fan-out from `nixl-ci-dispatcher` (same as the other PR CI jobs).
 - **What it does:** Build-only verification (no push) of the `nixl` (EP + debug) and `nixlbench` container images — one matrix cell per target/arch (x86_64 and aarch64), all in parallel. It runs the same `contrib/build-container.sh` / `benchmark/nixlbench/contrib/build.sh` the standalone `nixl-ci-build-container` job runs, so container/packaging breakage (e.g. a missing `--torch-versions`, or an EP nvlink register-count failure) is caught on the PR instead of only by the nightly job. Like the other leaf jobs it runs whenever the dispatcher fans out. It passes no base-image flags, so each target builds on the base image pinned in its own Dockerfile (`nvcr.io/nvidia/cuda-dl-base`) — the gate therefore exercises the base the shipped images actually use. It previously pinned a DLFW PyTorch base, which skipped the torch and DOCA SDK installs that `cuda-dl-base` requires, so the build path under test diverged from the released one.
+- **Cached dependency stage:** `contrib/Dockerfile` is split like `Dockerfile.manylinux`: the `nixl_base` stage holds everything before the NIXL source is copied in (apt, DOCA, gRPC, aws-sdk-cpp, Azure SDK, 3FS, UCX, libfabric, torch), and the last stage compiles NIXL `FROM $nixl_base`. ci-demo builds `--target nixl_base` per arch and pushes it as `nixl-container-pr-base:${CI_IMAGE_TAG}` (same build args the `nixl` cell passes for those stages); the `nixl` cells pass it via `DOCKER_BUILD_EXTRA_ARGS="... --build-arg nixl_base=<image>"`, so they only compile NIXL and no longer clone or build the dependencies on every PR. `contrib/Dockerfile` is in `CI_FILES`, so a PR that changes it gets a new tag and a fresh `nixl_base`. `benchmark/nixlbench/contrib/Dockerfile` is split the same way: its `nixlbench_base` stage (apt, DOCA, gRPC, aws-sdk-cpp, Azure SDK, libfabric, torch) now comes before UCX, which is still built per run, so the `nixlbench` cells pass `--build-arg nixlbench_base=<image>` (`nixlbench-container-pr-base`; ci-demo builds it with `--build-context nixl=.` for `doca.env`). Builds without these build-args (the nightly `nixl-ci-build-container`, users) still build every stage from scratch.
 - **Automatic on every PR:** Yes — whenever the dispatcher runs (like the other dispatcher jobs).
 
 ### `nixl-ci-build-wheel` (dispatcher-triggered)
 - **Config:** `.ci/jenkins/lib/build-wheel-matrix.yaml`
-- **What it does:** Builds NIXL Python wheels for each Python version × architecture combination. Uses a two-stage `contrib/Dockerfile.manylinux` build: the `wheel_base` stage (all slow deps: UCX, gRPC, Rust, etc.) is pre-built and cached in Artifactory under `CI_IMAGE_TAG`; PR builds pull this pre-built image and run only the `wheel` stage (~16 steps). PR builds also pass `--torch-versions` (set via the `TORCH_VERSIONS` env in the matrix file) to limit the torch extension builds to the latest version. x86_64 wheels build in the `manylinux` (podman-in-container) runner.
-- **vLLM/SGLang NIXL sanity (aarch64):** the same job also gates a 1-prefill/1-decode NIXL KV-transfer sanity for vLLM and SGLang. The aarch64 branch (`build-wheel-sanity-helper`) builds the aarch64 wheels once (reusing the cached `wheel_base`), then splits per framework into parallel steps: layer the wheels onto the pinned framework base image (`.ci/dockerfiles/Dockerfile.{vllm,sglang}-base`, built as `category: tool` by ci-demo, via `.ci/scripts/build-sanity-image.sh`) while both SLURM allocations queue, then sync and run the sanity on the `gb200nvl72_ci` dlcluster SLURM partition over SSH (`.gitlab/test_vllm_sglang_sanity.sh`), each framework in its own 2-GPU allocation (`--gres=gpu:2`) rather than a whole node. SGLang additionally asserts a gsm8k accuracy floor on `Qwen/Qwen3-8B`. ci-demo runs consecutive `parallel: true` steps as one group that ends only at the next non-parallel step, so disabled (`enable: false`) `Barrier` steps separate the image/allocation, sync and run groups; a skipped step ends the group without drawing a stage. A failure in either framework fails its group, so the other framework's later steps do not run. The sanity model is prefetched through the internal HuggingFace mirror in `SANITY_HF_ENDPOINT` rather than `huggingface.co` (which rate-limits the shared CI egress IP); each sanity step passes it into the SLURM container as `HF_ENDPOINT`. Each sanity step also sets `CI_CONCURRENT_ID` to `2*BUILD_NUMBER` (vLLM) or `2*BUILD_NUMBER+1` (SGLang), so the two jobs of a build never draw the same `common.sh` port block on a shared node, and reruns the test up to 3 times when it fails with `address already in use` (a probed port is not held until the server binds it, which SGLang does only after loading weights). The base images replace every apt source of the upstream image (CUDA, devtools, PPAs) with the internal Ubuntu mirror alone, and bound each apt command with `timeout`, so their `apt-get update` never reaches a public host and a stalled mirror fails the build in minutes.
+- **What it does:** Builds NIXL Python wheels for each Python version × architecture combination. Uses a two-stage `contrib/Dockerfile.manylinux` build: the `wheel_base` stage (all slow deps: UCX, gRPC, Rust, etc.) is pre-built and cached in Artifactory under `CI_IMAGE_TAG`; PR builds pull this pre-built image and run only the `wheel` stage (~16 steps). PR builds also pass `--torch-versions` (set via the `TORCH_VERSIONS` env in the matrix file) to limit the torch extension builds to the latest version. aarch64 wheels build in the `manylinux` (podman-in-container) runner.
+- **vLLM/SGLang NIXL sanity (x86_64):** the same job also gates a 1-prefill/1-decode NIXL KV-transfer sanity for vLLM and SGLang. The x86_64 branch (`build-wheel-sanity-helper`) builds the x86_64 wheels once (reusing the cached `wheel_base`), then splits per framework into parallel steps: layer the wheels onto the pinned framework base image (`.ci/dockerfiles/Dockerfile.{vllm,sglang}-base`, built as `category: tool` by ci-demo, via `.ci/scripts/build-sanity-image.sh`), then allocate, sync and run the sanity on the `kaze` SLURM partition via `scctl`, like `nixl-ci-gpu` on `mizu` (`.gitlab/test_vllm_sglang_sanity.sh`), each framework in its own 2-GPU allocation (`--gres=gpu:2`) rather than a whole node. SGLang additionally asserts a gsm8k accuracy floor on `Qwen/Qwen3-8B`. The SLURM steps run on `slurm_helper`. ci-demo runs consecutive `parallel: true` steps as one group that ends only at the next non-parallel step, so disabled (`enable: false`) `Barrier` steps separate the allocation, sync and run groups; a skipped step ends the group without drawing a stage. A failure in either framework fails its group, so the other framework's later steps do not run. The sanity model is prefetched through the internal HuggingFace mirror in `SANITY_HF_ENDPOINT` rather than `huggingface.co` (which rate-limits the shared CI egress IP); each sanity step passes it into the SLURM container as `HF_ENDPOINT`. Each sanity step also sets `CI_CONCURRENT_ID` to `2*BUILD_NUMBER` (vLLM) or `2*BUILD_NUMBER+1` (SGLang), so the two jobs of a build never draw the same `common.sh` port block on a shared node, and reruns the test up to 3 times when it fails with `address already in use` (a probed port is not held until the server binds it, which SGLang does only after loading weights). The base images replace every apt source of the upstream image (CUDA, devtools, PPAs) with the internal Ubuntu mirror alone, and bound each apt command with `timeout`, so their `apt-get update` never reaches a public host and a stalled mirror fails the build in minutes.
 - **UCX spcx plugin compile check:** `pipeline_start` triggers `nixl-ci-compile-ucx-plugin` and fails the job if it fails, before any wheel is built. That job lives in the closed-source plugin repo (its definition, matrix and build scripts) but runs on this Jenkins instance so it can write to the shared PVC. It builds both arches against the same `wheel_base` image this job uses and stages the module under `SPCX_STAGING_ROOT/<build>/<arch>/`; the Build Wheel step passes that to `build-container.sh --ucx-spcx-plugin-install`, and `wheel_add_ucx_plugins.py` bundles it like any other UCX module. The plugin is never cloned or built here - this repo is public and everything in a PR's checkout is PR-editable, so the plugin's read credential and source stay on the trusted side; only the built module and a pass/fail crosses back. Both wheel jobs explicitly pass `UCX_SPCX_PLUGIN_REF` (`v0.4.x`) as the downstream job's `sha1` parameter, paired with UCX `v1.24.x` in `wheel_base`; update both refs together.
-- **`CI_IMAGE_TAG`:** Same convention as the other five matrix files (also tags `build_helper_*` and the sanity `*-nixl-base` images). `contrib/Dockerfile.manylinux` is part of the `CI_FILES` list in `cidemo-init.sh`, so changing it (or any other CI file) automatically derives a new `CI_IMAGE_TAG` and rebuilds the cached `wheel_base` image (see [CI_IMAGE_TAG management](#ci_image_tag-management)).
+- **`CI_IMAGE_TAG`:** Same convention as the other five matrix files (also tags `build_helper_*`, `slurm_helper` and the sanity `*-nixl-base` images). `contrib/Dockerfile.manylinux` is part of the `CI_FILES` list in `cidemo-init.sh`, so changing it (or any other CI file) automatically derives a new `CI_IMAGE_TAG` and rebuilds the cached `wheel_base` image (see [CI_IMAGE_TAG management](#ci_image_tag-management)).
 
 ### `nixl-ci-build-container` (standalone)
-- **Trigger:** Triggered by [`nixl-verification-launcher`](#nixl-verification-launcher-standalone) (builds `nixlbench` and `nixl` targets, on both the default CUDA base image and the PyTorch release image `nvcr.io/nvidia/pytorch:26.08-py3`, ~22:00), or manual run with parameters (`BUILD_TARGET`, `NIXL_VERSION`, `UCX_VERSION`, base image overrides, etc.).
+- **Trigger:** Triggered by [`nixl-verification-launcher`](#nixl-verification-launcher-standalone) (builds `nixlbench` and `nixl` targets, on both the default CUDA base image and the PyTorch release image `nvcr.io/nvidia/pytorch:26.11-py3`, ~22:00), or manual run with parameters (`BUILD_TARGET`, `NIXL_VERSION`, `UCX_VERSION`, base image overrides, etc.).
 - **What it does:** Builds and pushes x86_64/aarch64 NIXL/NIXLBench container images to Artifactory, then sets build metadata properties on each image via the Artifactory REST API. The Push step runs with `set -eo pipefail` so auth or API failures abort the build immediately. `BUILD_UCX_SPCX_PLUGIN` (default on, `nixl` target only) builds the internal UCX spcx plugin against the image's UCX and installs it into the UCX plugin dir; it needs the `svc-nixl-gitlab-token` + `ucx-plugin-gitlab-url` credentials, bound on the Build NIXL step. `BUILD_NIXL_EP` enables EP v1 by default. `BUILD_INFINIA` (default off, `nixl` target only) stages the DDN libs from the `static/infinia-libs` image in Artifactory and builds `libplugin_INFINIA.so` into the image; it is off by default because `build-container.sh` only consumes `--build-infinia` on the manylinux (wheel) path.
 - **Image tag:** `pipeline_start` resolves the NIXL and UCX commits once (`NIXL_SHA`, `UCX_SHA`) and exports `IMAGE_TAG_BASE`; both arches build from those exact commits and tag from that base, and `pipeline_stop` reuses it to name the images. Previously each arch re-resolved UCX independently, so a branch moving mid-build could ship two arches from different UCX commits under one tag.
 - **Completion mail:** When `MAIL_TO` is set, `pipeline_stop` mails the build result, listing the pushed image URLs (and the `-latest` tags when `UPDATE_LATEST`) so the verification team can pull them directly. The list is included only on `SUCCESS` — a failed run may not have pushed, and a link to a missing image is worse than no link.
@@ -229,13 +239,13 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
 
 ### `nixl-verification-launcher` (standalone)
 - **Trigger:** Two cron entries (`parameterized-timer`) or manual run: `H 0 * * * %LAUNCH_TARGET=wheels` and `H 22 * * * %LAUNCH_TARGET=containers`. The pipeline and matrix config (`.ci/jenkins/lib/verification-launcher-matrix.yaml`) run from `ci_refspec` (default `main`).
-- **What it does:** Single scheduler for the unattended verification builds — both build jobs it fires carry no cron of their own. `LAUNCH_TARGET=wheels` fires [`nixl-build-wheel`](#nixl-build-wheel-standalone) once with `NIXL_VERSION=main`. `ci_refspec` is forwarded so a pre-merge test run drives the whole chain from one PR ref; `PUBLISH_DIR` is not passed, so a test run publishes to `verification/` like a scheduled one — pass `PUBLISH_DIR=staging` on a direct `nixl-build-wheel` run instead when that matters. `LAUNCH_TARGET=containers` fires [`nixl-ci-build-container`](#nixl-ci-build-container-standalone) four times — `BUILD_TARGET=nixlbench` and `BUILD_TARGET=nixl`, each on the job's default base image and on the PyTorch release image (`nvcr.io/nvidia/pytorch:26.08-py3`), all with `UPDATE_LATEST=true` (a test run moves the shared `latest` tags too); `ci_refspec` is not forwarded (`build-container` has no such param — it checks out `NIXL_VERSION`). All triggers are fire-and-forget (`wait:false, propagate:false`) with a per-trigger guard, so one bad trigger marks the launcher `UNSTABLE` without dropping the rest; each triggered build reports its own result.
+- **What it does:** Single scheduler for the unattended verification builds — both build jobs it fires carry no cron of their own. `LAUNCH_TARGET=wheels` fires [`nixl-build-wheel`](#nixl-build-wheel-standalone) once with `NIXL_VERSION=main`. `ci_refspec` is forwarded so a pre-merge test run drives the whole chain from one PR ref; `PUBLISH_DIR` is not passed, so a test run publishes to `verification/` like a scheduled one — pass `PUBLISH_DIR=staging` on a direct `nixl-build-wheel` run instead when that matters. `LAUNCH_TARGET=containers` fires [`nixl-ci-build-container`](#nixl-ci-build-container-standalone) four times — `BUILD_TARGET=nixlbench` and `BUILD_TARGET=nixl`, each on the job's default base image and on the PyTorch release image (`nvcr.io/nvidia/pytorch:26.11-py3`), all with `UPDATE_LATEST=true` (a test run moves the shared `latest` tags too); `ci_refspec` is not forwarded (`build-container` has no such param — it checks out `NIXL_VERSION`). The launcher waits for all the builds it triggers (`wait:true, propagate:false`, in parallel, bounded by a 270-min timeout) and ends `FAILURE` when any of them is not green, sending one consolidated mail with a result table to `MAIL_TO` only on failure; a timeout or manual abort ends `ABORTED` and is reported the same way, with the unfinished builds marked `NO RESULT`. A wheels run is a single build, so the launcher forwards `MAIL_TO` to it and leaves the failure mail (with its reason) to `nixl-build-wheel`, reporting itself only when that build never started (trigger error, still queued at timeout or abort, launcher failure); container builds still send their own result mail. The job is `concurrent: true` so the midnight wheels run is not queued behind a containers run that is still waiting on its builds.
 - **Automatic on every PR:** No — cron + manual only.
 
 ### `nixl-build-wheel-release-poller` (standalone)
 
 - **Trigger:** 4-hourly cron (`H H/4 * * *`) or manual run. The pipeline and matrix config (`.ci/jenkins/lib/build-wheel-release-poller-matrix.yaml`) run from `ci_refspec` (default `main`). The builds it triggers get `ci_refspec` = the release commit they build, not the poller's own, so a release run is pinned end to end; a pre-merge test run of the poller exercises the poller only, and wheel-job changes are tested by running `nixl-build-wheel` manually.
-- **What it does:** Builds release wheels for every `release/*` branch with version >= 1.6.0 whose `contrib/build-container.sh` accepts `--build-options-file` and `--ucx-spcx-plugin-install` (`nixl-build-wheel` always passes both, and `build-container.sh` silently drops everything after an option it does not know) - new release branches are picked up automatically, with no CI config anywhere. `.ci/scripts/scan-missing-release-wheels.sh` takes the newest 10 first-parent commits past the merge-base with `main` per release and triggers [`nixl-build-wheel`](#nixl-build-wheel-standalone) once per missing commit, passing the commit sha and `PUBLISH_DIR=release/<ver>`. The job has no matrix axes. UCX and the bundled plugins are not passed either: each release builds against the `UCX_REF` and plugin versions pinned in its own `contrib/build-container.sh`.
+- **What it does:** Builds release wheels for every `release/*` branch with version >= 1.6.1 (release/1.6.0 wheel builds fail, so it is skipped) whose `contrib/build-container.sh` accepts `--build-options-file` and `--ucx-spcx-plugin-install` (`nixl-build-wheel` always passes both, and `build-container.sh` silently drops everything after an option it does not know) - new release branches are picked up automatically, with no CI config anywhere. `.ci/scripts/scan-missing-release-wheels.sh` takes the newest 10 first-parent commits past the merge-base with `main` per release and triggers [`nixl-build-wheel`](#nixl-build-wheel-standalone) once per missing commit, passing the commit sha and `PUBLISH_DIR=release/<ver>`. The job has no matrix axes. UCX and the bundled plugins are not passed either: each release builds against the `UCX_REF` and plugin versions pinned in its own `contrib/build-container.sh`.
 - **Published check:** One AQL query per release branch, not one HTTP GET per commit: it collects the `NIXL_SHA` folder property of every completed build folder under `release/<ver>/` and tests the candidate commits against that set locally. Only HTTP 200 is conclusive (an empty result set is a valid 200); anything else skips that release until the next cycle, so an Artifactory hiccup cannot fan out a build for every commit at once. Because the wheel job stamps that property only after a fully green build — and deletes its folder otherwise — a partial upload no longer reads as published, which the old "does `release/<ver>/<sha8>/` list a `nixl_cuNN` wheel" check could not tell apart. A failed build is retried on later cycles while its commit stays within the newest-10 window; to force a rebuild, delete the commit's folder in Artifactory (or just its `NIXL_SHA` property).
 - **In-flight reservations:** Because the marker only appears when a build *ends*, a build still running at the next poll would be triggered a second time — Jenkins does not deduplicate parameterized builds, and the old check was masked from this only because partial uploads used to look complete. Before triggering, the poller writes `release/<ver>/.inflight/<sha8>` and skips any commit whose reservation is newer than `RESERVE_TTL_MIN`. Ageing is done in the scan against the storage API's `lastModified` (AQL rejected the relative date operators this instance offers), so stale reservations need no cleanup and nothing has to release one: `RESERVE_TTL_MIN` is one poll interval, so a build that failed or vanished simply lets its reservation lapse and the commit is retried a cycle later. Keep `RESERVE_TTL_MIN` in step with the cron if either changes.
 - **Automatic on every PR:** No — standalone cron + manual only, never part of the PR CI path.
@@ -249,6 +259,15 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
 - **Trigger:** Daily cron at 6 AM, or manual run with optional `DRY_RUN=true` parameter.
 - **What it does:** Deletes stale Artifactory artifacts based on `.ci/cleanup-spec.json` — PR Docker images older than 1 day, CI base images not pulled in 2 weeks, verification Docker images and PyPI wheels older than 3 months, and staging PyPI wheels older than 2 days. The same spec runs against il.artifactory.nvidia.com (CI images) and artifactory.nvidia.com (verification images and wheels, until they move to IL too). Images under `static/` (e.g. `static/infinia-libs`) are never deleted: the script skips that folder regardless of what the spec matches.
 - **Matrix:** `.ci/jenkins/lib/cleanup-matrix.yaml`. Runs on an Ubuntu 24.04 container with `jf` and `jq` installed at runtime. `jf` is configured with `--basic-auth-only`: the IL credential is a reference token, and jf's default token auto-refresh (`api/security/token`) rejects reference tokens.
+- **Automatic on every PR:** No — standalone/scheduled + manual only.
+
+### `nixl-ci-queue-monitor` (standalone)
+- **Trigger:** Hourly (`H * * * *`), or manual run.
+- **What it does:** Reads the dlcluster queue (`squeue` over SSH as `svc-nixl`) and mails the Teams channel about CI builds whose allocation has been pending for 3 hours or more (`QUEUE_ALERT_AFTER`, in seconds). Only the oldest pending allocation per build is shown. The mail lists the pull request, the build, the partition, the wait, the pending reason and the queue position (place among the pending jobs of the partition, by Slurm priority).
+- **Build and pull request:** The build comes from the Slurm job name (see [Slurm job naming](#slurm-job-naming); the `<variant>` values are listed in `ALLOCATION_LABELS`). The pull request comes from the `githubData` parameter of that Jenkins build, so a non-PR build is listed without one.
+- **Once per build:** The last 1000 reported builds are kept in `/mnt/pvc/<job>/reported-builds.txt`. The file is updated only after the mail went out, so a failed mail is retried on the next run.
+- **Recipient:** The Jenkins secret text `nixl-queue-alert-mail-to` holds the Teams channel address; the channel's email settings must accept the `nvidia.com` domain, not only team members. `ALERT_MAIL_TO` replaces it for a test run, which records nothing. A failure of the monitor itself is mailed to `MAIL_TO`.
+- **Matrix:** `.ci/jenkins/lib/slurm-queue-monitor-matrix.yaml` renders the mail; the scan is `.ci/scripts/slurm-queue-monitor.py` (`--dry-run` prints the late builds only).
 - **Automatic on every PR:** No — standalone/scheduled + manual only.
 
 ### `nixl-ci-test-llm-container` (standalone)
@@ -303,19 +322,22 @@ always means "run every job".
 
 ### Components
 
-Step one defines a single filtered component, agreed with the developers so
-the skip path is proven on docs-only PRs before any product component is
-wired in. `nixl_ep` and, when it lands, `nixl_store` (which brings its own
-GitHub Actions workflow and should skip most or all Jenkins jobs) are each
-added later as a YAML block here plus a line in the dispatcher's job table.
-
 | Component | Covers | Why |
 |---|---|---|
-| `docs` | `docs/**`, `fern/**`, `.ci/docs/**` (this file), and `*.md` anywhere a more specific entry does not claim it, i.e. the root-level `ATTRIBUTIONS-*.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `SECURITY.md` | a docs-only PR runs no Jenkins job; Markdown inside `src/`, `examples/` etc. stays with `all` because those entries are more specific |
-| `all` | one entry per top-level directory and root file, plus `/README.md` | runs every job; the root README is pulled back out of `docs` because `pyproject.toml` embeds it in the wheel, so renaming or deleting it must build on main |
+| `docs` | `docs/**`, `fern/**`, `.ci/docs/**` (this file), `skills/**` and its `.agents/skills` and `.claude/skills` symlinks, the registered nested README paths, and `*.md` anywhere a more specific entry does not claim it | a docs-only PR runs no Jenkins job; the nested README entries override their enclosing code subtrees, while other Markdown inside code subtrees keeps its component |
+| `ci` | `.github/**`, `.ci/path-filters.yaml`, the pre-commit/GitHub-Actions-only scripts `check_path_filters.py` and `check_prints.sh`, the queue monitor's `slurm-queue-monitor-matrix.yaml` and `slurm-queue-monitor.py`, and the root repo, lint and review configs (`.clang-format`, `.clang-tidy`, `.coderabbit.yaml`, `.codespellrc`, `.gitignore`, `.pre-commit-config.yaml`, `CODEOWNERS`) | no Jenkins PR job reads these files, so a Jenkins run tests nothing they change; GitHub Actions run them, and only the standalone `nixl-ci-queue-monitor` reads its two files. The rest of `.ci/` stays in `all` (PR jobs use it), and so do files only nightly jobs read, and `.gitlab/**` (the build and test scripts the Jenkins matrices run) |
+| `nixl_store` | `runtime/store/**`, `.github/workflows/store-checks.yml`, `.gitlab/test_store_smoke.sh` | runs the non-GPU job, including its Store smoke step; the registered documentation READMEs select `docs`, while the benchmark and Python bindings packaging READMEs retain `nixl_store` |
+| `all` | one entry per top-level directory and root file, plus explicit root, nixl-meta and Rust example README entries | runs every job; packaging READMEs retain build coverage, including kvbench through `benchmark/**` |
 
 `CODEOWNERS` routes `.ci/path-filters.yaml` to `@ai-dynamo/nixl-devops` on
 purpose: maintainers author the entries and DevOps approve them.
+
+Before classifying Markdown as documentation-only, inspect packaging and build
+consumers, including manifest templates, generated or copied inputs, workspace
+inheritance, and implicit conventions such as Cargo's package README discovery.
+`AGENTS.md` records this rule and the packaging exceptions; `CLAUDE.md` imports
+that shared guidance. Check winning components with `components_for`, because
+the registration hook alone only proves a file matches some entry.
 
 ### Registering a path
 
@@ -338,12 +360,11 @@ duplicate component key, unsupported glob) with exit code 2 and the reason.
 
 The dispatcher's `leafJobs` map carries the components each job cares about.
 A job runs when the PR's component set contains `all` or any of the job's
-components; `[]` means a core job that runs only on `all`. In step one every
-job is core, so `docs` maps to nothing:
+components; `[]` means a core job that runs only on `all`. The `docs` and `ci` components select no leaf job.
 
 | Branch | Job | Components |
 |---|---|---|
-| `non-gpu` | `nixl-ci-non-gpu` | `[]` |
+| `non-gpu` | `nixl-ci-non-gpu` | `[nixl_store]` |
 | `gpu` | `nixl-ci-gpu` | `[]` |
 | `cmx` | `nixl-ci-cmx` | `[]` |
 | `dl-gpu` | `nixl-ci-dl-gpu` | `[]` |
@@ -375,10 +396,13 @@ run.
 
 | PR touches | Component set | Runs | Statuses |
 |---|---|---|---|
-| `docs/...` or `CONTRIBUTING.md` only | `docs` | nothing | 10 green "Skipped by path filter: PR touches docs", `blossom-ci` green `NIXL CI ended: ran 0/10 jobs (docs)` |
+| `docs/...`, `CONTRIBUTING.md` or a registered documentation README only | `docs` | nothing | 10 green "Skipped by path filter: PR touches docs", `blossom-ci` green `NIXL CI ended: ran 0/10 jobs (docs)` |
+| Store code or a Store packaging README only | `nixl_store` | non-GPU job, including Store smoke | other 9 jobs skipped |
+| `runtime/store/...` + core code | `nixl_store`, `all` | all 10, including Store smoke | as before |
 | root `README.md` only | `all` (`/README.md`) | all 10 | as before |
 | `docs/...` + `src/core/...` | `docs`, `all` | all 10 | as before |
-| `.ci/path-filters.yaml` only | `all` (`.ci/**`) | all 10 | as before |
+| `.github/...`, a lint config or `.ci/path-filters.yaml` only | `ci` | nothing | 10 green "Skipped by path filter: PR touches ci", `blossom-ci` green `NIXL CI ended: ran 0/10 jobs (ci)` |
+| any other file under `.ci/`, e.g. `.ci/scripts/common.sh` | `all` (`.ci/**`) | all 10 | as before |
 | adds `tools/new.sh` without registering it | `pre-commit` fails on the PR; if merged anyway, `all` (unmatched) | all 10 | as before |
 | any PR with label `ci:full` | `all` | all 10 | as before |
 | manual run, no PR | `all` | all 10 | as before |
@@ -415,27 +439,85 @@ the `run = ...; skip = []` line. The reason also reaches the PR: the final
 `| components: <components>[; <reason>]`, so a silent fallback is visible
 without opening the console.
 
+### GitHub Actions workflows
+
+The same map gates GitHub Actions jobs. The reusable workflow
+`.github/workflows/changes.yml` (`workflow_call`, output `components`, a JSON
+array) lists the PR's files through the GitHub API (`pulls/<n>/files`, old and
+new names of renames both counted), pipes them to
+`check_path_filters.py --components` and prints each decision in its log.
+`pull_request` events use the PR number from the event; a `push` to
+`pull-request/<n>` takes `<n>` from the branch name. A gated workflow calls it
+and puts an `if:` on its jobs, the Actions counterpart of the dispatcher's
+`leafJobs` table:
+
+```yaml
+jobs:
+  changes:
+    uses: ./.github/workflows/changes.yml
+  my-job:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' ||
+        contains(fromJSON(needs.changes.outputs.components), 'all') ||
+        contains(fromJSON(needs.changes.outputs.components), 'docs')) }}
+```
+
+| Workflow | Runs on components |
+|---|---|
+| `clang-format`, `python-checks` | `all`, `ci`, `nixl_store` |
+| `aws_efa_validation` | `all` |
+
+A job skipped by `if:` reports as skipped, which satisfies a required check.
+`pre-commit`, `copyright-checks` and `pr-size-check` always run, as they cover
+every file type. `fern-check`, `fern-preview` and `store-checks` keep their
+native `paths:` lists, and `build_validation`, `blossom-ci`,
+`external_contributor` and `request-nvskills-ci` are not filtered.
+
+`changes.yml` is built to fail open. Every step in it is `continue-on-error`
+and a final step turns an empty result into `["all"]`, because a failed
+`needs` job would make its dependents skip, and a skipped job satisfies a
+required check. The `needs.changes.result != 'success'` term in each caller's
+`if:` covers what a step cannot: a timeout, a cancelled run or a lost runner
+of `changes` itself still runs the job. The output is `["all"]` for the PR
+label `ci:full` (it counts from the next push or re-run, as the label alone
+triggers no workflow), a PR of 3000 or more changed files (the API's listing
+cap), a PR whose head is no longer the commit under test (a push landed
+mid-run, so the file list may not match), a push to `main` or to a branch
+that is not `pull-request/<n>`, any
+other event (manual, scheduled), an empty file list, and any error (GitHub
+API, checkout, Python, malformed YAML). Unlike the dispatcher it does not read
+the YAML at a pinned ref: it reads the copy in the checked-out commit, so a PR
+that edits `path-filters.yaml` is filtered by its own edit.
+
 ## Slurm job naming
 
-Jobs submitted via the `slurmCI` module are named `${JOB_BASE_NAME}-${BUILD_NUMBER}`; jobs that run multiple parallel allocations within a build insert a `<variant>` before the build number to disambiguate:
+Jobs submitted via the `slurmCI` module are named `${JOB_BASE_NAME}-${BUILD_NUMBER}`; jobs that run multiple parallel allocations within a build insert a `<variant>` before the build number to disambiguate. swx-jenkins-lib appends a random `-<hex>` suffix (8 hex digits) to every name, so a build aborted while its allocation is still pending can cancel it by name:
 
 | Pipeline | Slurm job name pattern |
 |---|---|
-| `nixl-ci-gpu` | `nixl-ci-gpu-<build>` |
-| `nixl-ci-dl-gpu` | `nixl-ci-dl-gpu-<build>` |
-| `nixl-ci-dl-gpu-ep` | `nixl-ci-dl-gpu-ep-<build>` |
-| `nixl-ci-gpu-vr` | `nixl-ci-gpu-vr-<build>` |
-| `nixl-ci-gpu-vr-ep` | `nixl-ci-gpu-vr-ep-<build>` |
-| `nixl-ci-build-wheel` | `nixl-ci-build-wheel-<fw>-<build>` (`fw`: `vllm` or `sglang`) |
-| `nixl-ci-test-llm-container` | `nixl-ci-test-llm-container-<build>` |
+| `nixl-ci-gpu` | `nixl-ci-gpu-<build>-<hex>` |
+| `nixl-ci-dl-gpu` | `nixl-ci-dl-gpu-<build>-<hex>` |
+| `nixl-ci-dl-gpu-ep` | `nixl-ci-dl-gpu-ep-<build>-<hex>` |
+| `nixl-ci-gpu-vr` | `nixl-ci-gpu-vr-<build>-<hex>` |
+| `nixl-ci-gpu-vr-ep` | `nixl-ci-gpu-vr-ep-<build>-<hex>` |
+| `nixl-ci-build-wheel` | `nixl-ci-build-wheel-<fw>-<build>-<hex>` (`fw`: `vllm` or `sglang`) |
+| `nixl-ci-test-llm-container` | `nixl-ci-test-llm-container-<build>-<hex>` |
 
-Use `squeue --name <pattern>` or `squeue -u <user>` to identify which pipeline owns a running job.
+`squeue --name` matches whole names only, so use `squeue -u <user>` and look for the pipeline prefix to identify which pipeline owns a running job.
 
 ## Slurm allocation wait
 
-Every Slurm pipeline's allocation step waits up to 4h for resources (`SLURM_IMMEDIATE_TIMEOUT: 14400`, passed to `salloc --immediate`) before failing, so a busy partition queues the build instead of failing the PR. The allocation step has no step timeout of its own, so each job's `timeout_minutes` is sized to cover the full 4h wait plus the job's build and test runtime, and `nixl-ci-nightly`'s fan-out timeout exceeds the longest leaf job's. `SLURM_JOB_TIMEOUT` (`salloc --time`) counts from when the allocation is granted, so the wait does not shorten it.
+Every Slurm pipeline's allocation step waits for resources (`SLURM_IMMEDIATE_TIMEOUT`, passed to `salloc --immediate`) before failing, so a busy partition queues the build instead of failing the PR. The allocation step has no step timeout of its own, so each job's `timeout_minutes` covers the full wait plus the job's build and test runtime. `SLURM_JOB_TIMEOUT` (`salloc --time`) counts from when the allocation is granted, so the wait does not shorten it.
 
-When changing `SLURM_IMMEDIATE_TIMEOUT`, change `timeout_minutes` (and the nightly fan-out timeout) by the same amount.
+The dlcluster jobs (`nixl-ci-dl-gpu`, `nixl-ci-dl-gpu-ep`, `nixl-ci-gpu-vr` and `nixl-ci-gpu-vr-ep`) wait up to 115h (114h for the EP jobs) with `timeout_minutes: 7080` (118h). Blossom kills a pod after 120h, and ci-demo sets each pod's `activeDeadlineSeconds` to `timeout_minutes` plus 10 minutes, so `timeout_minutes` must stay below 7190. A node maintenance can still kill a pod earlier. The scctl jobs (`nixl-ci-gpu`, `nixl-ci-test-llm-container` and the x86_64 sanity of `nixl-ci-build-wheel`) wait up to 4h (`14400`).
+
+While a dlcluster allocation waits, it reports to the PR every hour (`queueReportEvery: "3600"`, swx-jenkins-lib `slurm.allocation()`): one PR comment, posted as `svc-nixl-github-token` and updated in place, has a row per queued allocation with its pipeline link, queue position (its place among the partition's pending jobs that wait for a slot, in Slurm priority order, from `squeue`), time waited and Slurm pending reason. A row turns to "got a slot" or "ended without a slot" when the wait is over, and a newer build of a job replaces the rows of its older builds. Builds without a PR (nightly, manual runs) post nothing. The scctl jobs do not report: the library reads the queue over SSH only.
+
+`nixl-ci-nightly` does not wait that long: a leg still queued at its 540-min fan-out timeout is aborted, so nightly runs do not pile up across days.
+
+When changing `SLURM_IMMEDIATE_TIMEOUT`, change `timeout_minutes` by the same amount.
+
+[`nixl-ci-queue-monitor`](#nixl-ci-queue-monitor-standalone) reports dlcluster allocations pending for 3 hours or more.
 
 ## Slurm container image sync
 
@@ -444,6 +526,18 @@ Every Slurm pipeline has a `Sync Container Image` step right after its allocatio
 The sync step runs a cheap environment check (`hostname`, `nvidia-smi -L`, `df -h /`) with the same `dockerImage` and `containerName` the test steps use, under its own 30 min timeout. Later steps reuse the named container, so their timeouts only cover the tests, and a failed or slow import shows up as its own stage. The GPU check does not fail the step when no GPU is visible; it only prints `no-gpu-visible`.
 
 When adding a Slurm pipeline, add this step after the allocation and keep its `dockerImage`/`containerName` identical to the test steps'.
+
+## Slurm step pod size
+
+The `slurmCI` steps only submit work to the Slurm node and wait, so they run on a pod limited to 1 CPU / 2Gi.
+
+In the GPU test pipelines (`test-matrix.yaml`, `test-dl-matrix.yaml`, `test-dl-ep-matrix.yaml`, `test-vr-matrix.yaml`, `test-vr-ep-matrix.yaml`) and in `build-wheel-matrix.yaml`, only the build steps need the full pod (the image compile, or the wheel and sanity image builds). These pipelines add a `slurm_helper` image entry and split the steps with ci-demo's `stage` key: the build steps are in stage `build` on the full-size image, and the allocation, sync and test steps are in stage `test` on `slurm_helper`. ci-demo runs the stages one after the other and gives each stage its own pod, so the large pod is released when the build finishes. `pipeline_stop` also runs on `slurm_helper`.
+
+`slurm_helper` is built from `.ci/dockerfiles/Dockerfile.slurm_helper`, which holds only the SLURM clients (`scctl` on x86_64, `openssh-client` for the dlcluster head node), so its pods pull a small image. `Dockerfile.build_helper` holds the container tools and no SLURM client. A new stage starts from a clean workspace; nothing is passed between the two stages except the images in Artifactory and the Slurm job id files on the PVC. In `build-wheel-matrix.yaml` the sanity images are built in stage `build`, on the same helper pod as the x86_64 wheels, so the wheels never cross a stage. Steps on two different pods are ordered only at a stage boundary, so the allocations, which used to queue while the images built, now start after both images are pushed; stage `test` also waits for the aarch64 wheel build, so if that build fails, neither sanity runs in that build.
+
+`test-llm-container-matrix.yaml` has no build step, so it needs no stages: its only image is `slurm_helper`.
+
+When adding a step to one of these pipelines, set `stage` on it: a step without `stage` goes to a separate `default` stage.
 
 ## How to trigger CI manually
 
@@ -455,7 +549,7 @@ When adding a Slurm pipeline, add this step after the allocation and keep its `d
 
 `CI_IMAGE_TAG` is the Docker image tag used by all matrix jobs to identify the
 base images they build and pull. It appears as `CI_IMAGE_TAG: "CI_MANAGED"` in
-the six matrix YAML files — this placeholder is intentional and must not be
+the matrix YAML files listed in `cidemo-init.sh` — this placeholder is intentional and must not be
 replaced with a static value.
 
 At the start of every Jenkins run, `cidemo-init.sh` derives the real tag
@@ -467,8 +561,9 @@ NEW_TAG=$(git log -1 --format=%h -- "${CI_FILES[@]}")
 
 This returns the short git commit hash of the most recent commit that touched
 any of the CI source files (`Dockerfile.base`, `Dockerfile.gpu-test`,
-`Dockerfile.build_helper`, `build.sh`, `common.sh`, `Dockerfile.manylinux`). It
-then patches all six YAML files in the Jenkins workspace with `sed` before the
+`Dockerfile.build_helper`, `build.sh`, `common.sh`, `contrib/Dockerfile`,
+`Dockerfile.manylinux`, `doca.env`, `benchmark/nixlbench/contrib/Dockerfile`). It
+then patches those YAML files in the Jenkins workspace with `sed` before the
 matrix library reads them. No commit or push is made — the patch exists only in
 the workspace.
 
@@ -586,7 +681,7 @@ CI supplies it through `DOCKER_BUILD_EXTRA_ARGS`, a generic passthrough that
 - each build step sets
   `DOCKER_BUILD_EXTRA_ARGS="--secret id=ghconfig,src=/tmp/ghconfig"` before calling
   the build script;
-- the agent-side clones (`ucx-src`, the nightly's `nixl-src`) use the same file
+- the nightly's agent-side clones (`ucx-src`, `nixl-src`) use the same file
   additively via `git -c include.path=/tmp/ghconfig clone ...`, leaving any existing
   global git config (e.g. `safe.directory`) intact.
 
@@ -595,14 +690,16 @@ ref lookup in `build-container-matrix.yaml`'s Groovy pre-step, which runs before
 credential is bound.
 
 `build-wheel-matrix.yaml` passes `--wheel-base-image`, which skips the `wheel_base`
-stage that holds the manylinux clones; its `Build Wheel` step binds the token, writes
+stage that holds the manylinux clones (`build-container-pr-matrix.yaml` does the same
+for `contrib/Dockerfile`'s `nixl_base` and the nixlbench `nixlbench_base` with
+`--build-arg nixl_base=<image>` / `nixlbench_base=<image>`); its `Build Wheel` step binds the token, writes
 `/tmp/ghconfig` and passes the secret itself, for the `wheel` stage's `meson setup`. That base, and `Dockerfile.base`, are
 built by ci-demo; see the next section.
 
 ## Authenticated clones in ci-demo-built images
 
 ci-demo builds the images declared with `file:` in a matrix (`Dockerfile.base`,
-the manylinux `wheel_base`) outside any step. github.com intermittently answers
+the manylinux `wheel_base`, `nixl_base`, `nixlbench_base`) outside any step. github.com intermittently answers
 anonymous clones with an HTTP 401, which git reports as `could not read Username for
 'https://github.com'` — the missing terminal git tried to prompt on, not DNS.
 

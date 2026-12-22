@@ -14,15 +14,21 @@
 # limitations under the License.
 
 ARG BASE_IMAGE="nvcr.io/nvidia/cuda-dl-base"
-ARG BASE_IMAGE_TAG="26.08-cuda13.4-devel-ubuntu24.04"
+ARG BASE_IMAGE_TAG="26.11-cuda13.5-devel-ubuntu24.04"
 
 # libcuobjclient dev files: the cuda-dl-base devel images ship the runtime but
 # not libcuobjclient-dev, so the OBJ plugin silently loses cuObject RDMA
 # acceleration. Keep pinned to the same release as BASE_IMAGE_TAG.
-ARG CUOBJ_DEV_IMAGE="nvcr.io/nvidia/cuda-dl-base:26.08-cuda13.4-inference-devel-ubuntu24.04"
+ARG CUOBJ_DEV_IMAGE="nvcr.io/nvidia/cuda-dl-base:26.11-cuda13.5-inference-devel-ubuntu24.04"
 
 # UCX argument is either "upstream" (default installed in base image) or "custom" (build from source)
 ARG UCX="upstream"
+# UCX source for UCX=custom: cloned at UCX_REF unless build.sh --ucx passes a local tree.
+ARG UCX_REPO="https://github.com/openucx/ucx.git"
+ARG UCX_REF="v1.24.x"
+# When overridden to a registry image, the UCX stages start from that pre-built deps
+# image instead of building nixlbench_base here (CI caching). Default builds it here.
+ARG nixlbench_base=nixlbench_base
 ARG DEFAULT_PYTHON_VERSION="3.12"
 ARG WGET_RETRY_OPTS="--tries=10 --waitretry=15 --retry-connrefused --retry-on-http-error=429,500,502,503,504 --no-http-keep-alive --timeout=30 --read-timeout=60"
 
@@ -108,9 +114,12 @@ RUN apt-get update -y && \
 
 # Add DOCA repo + upgrade always so the RDMA reinstall below resolves MLNX/DOCA versions.
 # Skip only the DOCA SDK install when the base image already ships it.
-RUN ARCH_SUFFIX=$(if [ "${ARCH}" = "aarch64" ]; then echo "arm64"; else echo "amd64"; fi) && \
+# contrib/doca.env in the NIXL tree pins the DOCA release.
+COPY --from=nixl contrib/doca.env /tmp/doca.env
+RUN . /tmp/doca.env && \
+    ARCH_SUFFIX=$(if [ "${ARCH}" = "aarch64" ]; then echo "arm64"; else echo "amd64"; fi) && \
     MELLANOX_OS="$(. /etc/lsb-release; echo ${DISTRIB_ID}${DISTRIB_RELEASE} | tr A-Z a-z | tr -d .)" && \
-    wget ${WGET_RETRY_OPTS} --no-verbose https://www.mellanox.com/downloads/DOCA/DOCA_v3.5.0/host/doca-host_3.5.0-082000-26.07-${MELLANOX_OS}_${ARCH_SUFFIX}.deb -O doca-host.deb && \
+    wget ${WGET_RETRY_OPTS} --no-verbose https://www.mellanox.com/downloads/DOCA/DOCA_v${DOCA_RELEASE}/host/doca-host_${DOCA_RELEASE}-${DOCA_HOST_BUILD}-${MELLANOX_OS}_${ARCH_SUFFIX}.deb -O doca-host.deb && \
     dpkg -i doca-host.deb && \
     apt-get update && \
     apt-get upgrade -y && \
@@ -133,64 +142,21 @@ RUN curl -fL --retry 9 --retry-delay 5 --retry-connrefused --connect-timeout 30 
 # Install Azure CLI
 RUN curl -sL https://aka.ms/InstallAzureCLIDeb | bash
 
-# --- Stage 2a: Represents using UCX from the base image ---
-FROM os_setup_stage AS ucx_upstream_image
-RUN echo "INFO: Using UCX from base image (UCX=${UCX})."
-
-# --- Stage 2b: Represents building UCX from source ---
-FROM os_setup_stage AS ucx_custom_image
-ARG BUILD_TYPE="release"
-ARG NPROC
-RUN mkdir -p /workspace/ucx
-COPY --from=ucx . /workspace/ucx
-
-RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig echo "INFO: Starting custom UCX build..." && \
-    apt-get update -y && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        --reinstall autoconf automake libtool pkg-config make g++ \
-        libnuma-dev librdmacm-dev ibverbs-providers libibverbs-dev rdma-core \
-        ibverbs-utils libibumad-dev && \
-    echo "INFO: Removing pre-existing UCX installations..." && \
-    rm -rf /usr/lib/ucx /opt/hpcx/ucx && \
-    cd /workspace/ucx && \
-    ./autogen.sh && \
-    # autogen.sh only warns if the gpunetio submodule fetch fails; gda then fails in make
-    if [ -d external/gpunetio ] && [ -z "$(ls -A external/gpunetio)" ]; then \
-        echo "ERROR: UCX submodule external/gpunetio could not be fetched (needed by the gda module)" >&2; \
-        exit 1; \
-    fi && \
-    echo "INFO: Building UCX..." && \
-    ./contrib/configure-release --with-cuda=/usr/local/cuda \
-                                $(if [ "$BUILD_TYPE" = "debug" ]; then echo "--enable-debug"; fi) \
-                                --enable-mt \
-                                --without-gdrcopy \
-                                --without-go && \
-    make -j${NPROC:-$(nproc)} && \
-    make install && \
-    cd / && \
-    echo "INFO: Finished building and installing UCX."
-
-# --- Stage 3: UCX Image Selection ---
-# This stage selects the correct UCX image based on the UCX argument
-FROM ucx_${UCX}_image AS ucx_image
-
-# --- Stage 4: Final Image Assembly ---
-# Re-declare ARGs needed in this final stage
+# --- Stage 2: Dependencies (CI caches this stage as a pre-built image) ---
+FROM os_setup_stage AS nixlbench_base
+# Re-declare ARGs needed in this stage
 ARG ARCH="x86_64"
-# PyTorch publishes wheels for only some CUDA minors, and the base image's own
-# CUDA_VERSION (13.4) has no index. Deliberately not named CUDA_VERSION: the base
-# exports that as ENV, which wins over an ARG of the same name.
-ARG TORCH_CUDA_INDEX="cu130"
 ARG DEFAULT_PYTHON_VERSION
 ARG WHL_PYTHON_VERSIONS="3.12"
 ARG WHL_PLATFORM="manylinux_2_39_$ARCH"
-ARG BUILD_TYPE="release"
 ARG LIBFABRIC_VERSION="v1.21.0"
 ARG WGET_RETRY_OPTS
 ARG NPROC
 ARG ABSL_TAG="lts_2025_08_14"
 ARG GRPC_TAG="v1.73.0"
 ARG HIREDIS_VERSION="1.4.0"
+ARG WQS_MOCK_REF="9c7b464a8e2c0ba9f333846cb57b578cad9294b8"
+ARG WQS_SDK_DIR=""
 
 WORKDIR /workspace
 
@@ -285,6 +251,26 @@ RUN wget -q ${WGET_RETRY_OPTS} "https://github.com/redis/hiredis/archive/refs/ta
     PKG_CONFIG_PATH=/usr/local/lib/pkgconfig pkg-config --atleast-version=1.0.1 hiredis && \
     rm -rf "/tmp/hiredis-${HIREDIS_VERSION}" "/tmp/hiredis-${HIREDIS_VERSION}.tar.gz"
 
+# Fallback WQS SDK: build the WQS mock (in-process libwqs_store.so + shared_client.h) so the WQS plugin
+# builds and its tests run without a WQS cluster. Skipped when a real SDK is supplied via WQS_SDK_DIR,
+# which then takes priority. Installed to /usr/local, where meson finds it without extra options.
+RUN if [ -z "${WQS_SDK_DIR}" ]; then \
+        wget -q ${WGET_RETRY_OPTS} "https://github.com/expontech/wqs_mock/archive/${WQS_MOCK_REF}.tar.gz" \
+            -O "/tmp/wqs_mock-${WQS_MOCK_REF}.tar.gz" && \
+        tar -xzf "/tmp/wqs_mock-${WQS_MOCK_REF}.tar.gz" -C /tmp && \
+        cd "/tmp/wqs_mock-${WQS_MOCK_REF}" && \
+        cmake -S . -B build \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DWQS_MOCK_BUILD_LEGACY=OFF && \
+        cmake --build build -j"${NPROC:-$(nproc)}" && \
+        ctest --test-dir build --output-on-failure && \
+        cmake --install build && \
+        ldconfig && \
+        rm -rf "/tmp/wqs_mock-${WQS_MOCK_REF}" "/tmp/wqs_mock-${WQS_MOCK_REF}.tar.gz"; \
+    fi
+
 # Install AWS SDK C++ dependencies and build
 RUN apt-get update && apt-get install -y libcurl4-openssl-dev libssl-dev uuid-dev zlib1g-dev hwloc libhwloc-dev
 
@@ -331,26 +317,111 @@ ENV UV_PYTHON=python${DEFAULT_PYTHON_VERSION}
 # Build tools into system Python (no venv).
 RUN uv pip install --system --upgrade \
     meson meson-python pybind11 patchelf pyYAML click tabulate auditwheel tomlkit
-# Use system torch if present (>=2.7), else install it.
+# Use system torch if present (>=2.7), else install it from the cu134 index: torch
+# built with older CUDA makes the driver re-finalize its sm_100 kernels for sm_103
+# (GB300/B300) on first use in every process, costing seconds (pytorch/pytorch#202323).
+# cu134 has no Python 3.10 torch, so Python 3.10 uses cu130.
 RUN if TORCH_CHECK_ERR=$(/usr/bin/python${DEFAULT_PYTHON_VERSION} -c "import torch; v=torch.__version__.split('.')[:2]; assert (int(v[0]),int(v[1])) >= (2,7)" 2>&1); then \
         echo "Using PyTorch from system site-packages"; \
     else \
         echo "System torch check failed: ${TORCH_CHECK_ERR}" >&2; \
-        export UV_INDEX="https://download.pytorch.org/whl/${TORCH_CUDA_INDEX}" && \
+        if [ "${DEFAULT_PYTHON_VERSION}" = "3.10" ]; then \
+            torch_index=cu130; \
+        else \
+            torch_index=cu134; \
+        fi && \
+        export UV_INDEX="https://download.pytorch.org/whl/${torch_index}" && \
         uv pip install --system torch torchvision torchaudio; \
     fi
 # setuptools for PEP 639 license metadata
 RUN uv pip install --system --upgrade 'setuptools>=80.9.0'
+
+# --- UCX source: a "ucx" build context (build.sh --ucx) replaces this stage ---
+FROM $nixlbench_base AS ucx_clone
+ARG UCX_REPO
+ARG UCX_REF
+ARG GIT_TERMINAL_PROMPT=0
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone "$UCX_REPO" /ucx && \
+    git -C /ucx checkout "$UCX_REF"
+
+FROM scratch AS ucx
+COPY --from=ucx_clone /ucx /
+
+# --- Stage 3a: Represents using UCX from the base image ---
+FROM $nixlbench_base AS ucx_upstream_image
+RUN echo "INFO: Using UCX from base image (UCX=${UCX})."
+
+# --- Stage 3b: Represents building UCX from source ---
+FROM $nixlbench_base AS ucx_custom_image
+ARG BUILD_TYPE="release"
+ARG NPROC
+RUN mkdir -p /workspace/ucx
+COPY --from=ucx . /workspace/ucx
+
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig echo "INFO: Starting custom UCX build..." && \
+    apt-get update -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        --reinstall autoconf automake libtool pkg-config make g++ \
+        libnuma-dev librdmacm-dev ibverbs-providers libibverbs-dev rdma-core \
+        ibverbs-utils libibumad-dev && \
+    echo "INFO: Removing pre-existing UCX installations..." && \
+    rm -rf /usr/lib/ucx /opt/hpcx/ucx && \
+    cd /workspace/ucx && \
+    ./autogen.sh && \
+    # autogen.sh only warns if the gpunetio submodule fetch fails; gda then fails in make
+    if [ -d external/gpunetio ] && [ -z "$(ls -A external/gpunetio)" ]; then \
+        echo "ERROR: UCX submodule external/gpunetio could not be fetched (needed by the gda module)" >&2; \
+        exit 1; \
+    fi && \
+    echo "INFO: Building UCX..." && \
+    ./contrib/configure-release --with-cuda=/usr/local/cuda \
+                                $(if [ "$BUILD_TYPE" = "debug" ]; then echo "--enable-debug"; fi) \
+                                --enable-mt \
+                                --without-gdrcopy \
+                                --without-go && \
+    make -j${NPROC:-$(nproc)} && \
+    make install && \
+    ldconfig && \
+    cd / && \
+    echo "INFO: Finished building and installing UCX."
+
+# --- Stage 4: UCX Image Selection ---
+# This stage selects the correct UCX image based on the UCX argument
+FROM ucx_${UCX}_image AS ucx_image
+
+# --- Stage 5: NIXL + nixlbench ---
+# Re-declare ARGs needed in this final stage
+ARG ARCH="x86_64"
+ARG BUILD_TYPE="release"
+ARG NPROC
+ARG WQS_SDK_DIR=""
+ARG GIT_TERMINAL_PROMPT=0
 
 COPY --from=nixl . /workspace/nixl
 COPY --from=nixlbench . /workspace/nixlbench
 
 WORKDIR /workspace/nixl
 
+# Optional real WQS SDK staged in the NIXL source tree (--nixl), with include/ and lib/ subdirectories,
+# given relative to it via WQS_SDK_DIR (declared with the other ARGs above). When set, it is used instead of
+# the mock built above, which meson would otherwise auto-detect in /usr/local.
+RUN if [ -n "$WQS_SDK_DIR" ]; then \
+        test -f "$WQS_SDK_DIR/include/shared_client.h" && \
+        test -f "$WQS_SDK_DIR/lib/libwqs_store.so" && \
+        mkdir -p /opt/wqs && \
+        cp -a "$WQS_SDK_DIR/include" "$WQS_SDK_DIR/lib" /opt/wqs/ && \
+        printf '%s\n' /opt/wqs/lib > /etc/ld.so.conf.d/wqs.conf && \
+        ldconfig; \
+    fi
+
 # meson setup clones the taskflow and prometheus-cpp [wrap-git] subprojects from github.com.
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     mkdir build && \
-    meson setup build --prefix=/usr/local/nixl --buildtype=$BUILD_TYPE && \
+    WQS_FLAGS="" && \
+    if [ -n "$WQS_SDK_DIR" ]; then \
+        WQS_FLAGS="-Dwqs_inc_path=/opt/wqs/include -Dwqs_lib_path=/opt/wqs/lib"; \
+    fi && \
+    meson setup build --prefix=/usr/local/nixl --buildtype=$BUILD_TYPE $WQS_FLAGS && \
     cd build && \
     ninja -j${NPROC:-$(nproc)} && \
     ninja install
@@ -373,8 +444,14 @@ RUN echo "/usr/local/nixl/lib/$ARCH-linux-gnu" > /etc/ld.so.conf.d/nixl.conf && 
     echo "/usr/local/nixl/lib/$ARCH-linux-gnu/plugins" >> /etc/ld.so.conf.d/nixl.conf && \
     ldconfig
 
+# The python package is a separate meson build (own build dir), so give it the staged real SDK's paths too;
+# the mock in /usr/local needs no options.
 RUN ./contrib/tomlutil.py --wheel-name nixl-cu13 pyproject.toml && \
-    uv pip install --system . && \
+    WQS_SETUP_ARGS="" && \
+    if [ -n "$WQS_SDK_DIR" ]; then \
+        WQS_SETUP_ARGS="-Csetup-args=-Dwqs_inc_path=/opt/wqs/include -Csetup-args=-Dwqs_lib_path=/opt/wqs/lib"; \
+    fi && \
+    uv pip install --system $WQS_SETUP_ARGS . && \
     uv pip install --system \
         build/src/bindings/python/nixl-meta/nixl-*.whl
 

@@ -409,6 +409,46 @@ static const DmabufMappingInfo dmabuf_mapping_topologies[] = {
                            "rdmap191s0",
                            "rdmap192s0"}},
 
+    // p7-rubin.48xl: each GPU shares a PCIe switch with two EFA devices, which need the PCIe
+    // (BAR1) mapping. Two more EFA devices hang off the CPU, nearest to no GPU, and the
+    // default nics=rdma leaves them out. Captured on a live instance via
+    // `lstopo-no-graphics --whole-io --of xml`, then sanitized with topo/capture_topo.py.
+    {.enable = true,
+     .instance_type = "p7-rubin.48xl",
+     .topo_file = "p7-rubin.48xl-topo.xml",
+     .nic_count = 18,
+     .nic_line_speed = 400,
+     .expect_pcie_mapping = true,
+     .default_mapping_exceptions = {},
+     .expect_grouping_skipped = false,
+     .accel_efa_devices = {{"0000:14:00.0", {"rdmap18s0", "rdmap19s0"}},
+                           {"0000:1a:00.0", {"rdmap24s0", "rdmap25s0"}},
+                           {"0000:20:00.0", {"rdmap30s0", "rdmap31s0"}},
+                           {"0000:26:00.0", {"rdmap36s0", "rdmap37s0"}},
+                           {"0000:7d:00.0", {"rdmap123s0", "rdmap124s0"}},
+                           {"0000:83:00.0", {"rdmap129s0", "rdmap130s0"}},
+                           {"0000:89:00.0", {"rdmap135s0", "rdmap136s0"}},
+                           {"0000:8f:00.0", {"rdmap141s0", "rdmap142s0"}}},
+     .host_only_devices = {"rdmap12s0", "rdmap117s0"}},
+
+    // p7n-verarubin.88xl: no EFA device shares a PCIe switch with a GPU, so every device
+    // takes the default mapping. Each GPU takes the two EFA devices nearest to it; the two
+    // nearest to no GPU are left out by the default nics=rdma. Captured on a live instance via
+    // `lstopo-no-graphics --whole-io --of xml`, then sanitized with topo/capture_topo.py.
+    {.enable = true,
+     .instance_type = "p7n-verarubin.88xl",
+     .topo_file = "p7n-verarubin.88xl-topo.xml",
+     .nic_count = 10,
+     .nic_line_speed = 800,
+     .expect_pcie_mapping = false,
+     .default_mapping_exceptions = {},
+     .expect_grouping_skipped = false,
+     .accel_efa_devices = {{"0000:0f:00.0", {"rdmap17s0", "rdmap19s0"}},
+                           {"0000:15:00.0", {"rdmap23s0", "rdmap25s0"}},
+                           {"0000:48:00.0", {"rdmap74s0", "rdmap76s0"}},
+                           {"0000:4e:00.0", {"rdmap80s0", "rdmap82s0"}}},
+     .host_only_devices = {"rdmap8s0", "rdmap33s0"}},
+
     // end of list
 };
 static const size_t dmabuf_mapping_topology_count =
@@ -507,6 +547,11 @@ testDmabufMappingTopologies();
 static int
 testDmabufMappingTopology(const DmabufMappingInfo &mapping_info);
 
+// test that rails detect a provider copying CUDA memory through host bounce buffers from the
+// endpoint's FI_OPT_FI_HMEM_P2P answer
+static int
+testCudaHostCopyDetection();
+
 // test the "nics" setting, which keeps the RDMA or the converged EFA devices
 static int
 testNicsSetting();
@@ -570,6 +615,11 @@ main(int argc, char *argv[]) {
     }
 
     res = testDmabufMappingTopologies();
+    if (res != 0) {
+        return res;
+    }
+
+    res = testCudaHostCopyDetection();
     if (res != 0) {
         return res;
     }
@@ -1960,6 +2010,65 @@ testDmabufMappingTopologies() {
 
     NIXL_INFO << "=== Test completed successfully! ===";
     return 0;
+}
+
+int
+testCudaHostCopyDetection() {
+    NIXL_INFO << "=== Testing detection of rails that copy CUDA memory through host ===";
+    // g6 carries NVIDIA GPUs, so its rails take the CUDA path that queries the endpoint
+    const TopologyInfo *g6 = nullptr;
+    for (size_t i = 0; i < topology_count; ++i) {
+        if (strcmp(topologies[i].instance_type, "g6.48xl") == 0) {
+            g6 = &topologies[i];
+        }
+    }
+    if (g6 == nullptr) {
+        NIXL_ERROR << "No g6.48xl topology to test on";
+        return 1;
+    }
+
+    struct HostCopyCase {
+        const char *name;
+        std::optional<int> p2p_opt;
+        bool expected;
+    };
+
+    const HostCopyCase cases[] = {
+        {"FI_HMEM_P2P_DISABLED", FI_HMEM_P2P_DISABLED, true},
+        {"FI_HMEM_P2P_PREFERRED", FI_HMEM_P2P_PREFERRED, false},
+        {"option unsupported", std::nullopt, false},
+    };
+
+    int rc = 0;
+    curr_topology = g6;
+    setTesting();
+    setenv("HWLOC_XMLFILE", g6->topo_file, 1);
+    for (const auto &test_case : cases) {
+        mock_hmem_p2p_opt = test_case.p2p_opt;
+        nixlLibfabricRailManager rail_manager(0);
+        if (rail_manager.init(nixl_b_params_t()) != NIXL_SUCCESS ||
+            rail_manager.getNumRails() == 0) {
+            NIXL_ERROR << test_case.name << ": failed to create rails";
+            rc = 1;
+            continue;
+        }
+        for (size_t i = 0; i < rail_manager.getNumRails(); ++i) {
+            if (rail_manager.getRail(i).copiesCudaThroughHost() != test_case.expected) {
+                NIXL_ERROR << test_case.name << ": rail " << i << " should "
+                           << (test_case.expected ? "" : "not ") << "copy CUDA memory through host";
+                rc = 1;
+            }
+        }
+    }
+    mock_hmem_p2p_opt.reset();
+    clearTesting();
+    unsetenv("HWLOC_XMLFILE");
+
+    if (rc == 0) {
+        NIXL_INFO << "   SUCCESS: rails copy CUDA memory through host exactly when the endpoint "
+                     "reports FI_HMEM_P2P_DISABLED";
+    }
+    return rc;
 }
 
 int
