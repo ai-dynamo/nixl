@@ -4,8 +4,8 @@
 # release-branch commit whose wheels are still missing.
 #
 # How it works:
-# - One trigger per commit, not per CUDA variant: the wheel job builds every
-#   CUDA major in a single run. The scan is .ci/scripts/scan-missing-release-wheels.sh.
+# - One trigger per commit; the wheel job builds the complete set in a single
+#   run. The scan is .ci/scripts/scan-missing-release-wheels.sh.
 # - Which releases build: every release/* branch with version >= MIN_RELEASE
 #   whose build-container.sh accepts --build-options-file (build-wheel always
 #   passes it) - picked up automatically, new release branches need no change.
@@ -46,10 +46,9 @@ runs_on_dockers:
 
 env:
   # Releases older than this are not built. Anything newer is picked up
-  # automatically. 1.6.0 is the first branch carrying the install-path plugin
-  # build and the IL registries (#2231, #2342); release runs execute their own
-  # .ci/, so nothing older is buildable.
-  MIN_RELEASE: "1.6.0"
+  # automatically. release/1.6.0 is excluded because its wheel builds keep
+  # failing, and every poll would spawn another failing build.
+  MIN_RELEASE: "1.6.1"
   # Newest N commits to check per release branch.
   MAX_COMMITS: "10"
   NIXL_REPO_URL: "https://github.com/ai-dynamo/nixl.git"

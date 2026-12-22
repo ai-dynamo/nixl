@@ -72,6 +72,12 @@ limitations under the License.
   };
   ```
 
+### Encapsulation
+
+* Prefer private data members, including in test fixtures; avoid `protected` data members and new `friend` declarations
+* Plain data structs, such as parameter or descriptor structs, may have public members
+* Prefer plain members constructed in the constructor over `std::unique_ptr` members when nothing requires dynamic lifetime
+
 ## File Organization
 
 ### File Headers
@@ -101,6 +107,14 @@ limitations under the License.
 
   #endif  // NIXL_SRC_UTILS_UCX_BACKEND_H
   ```
+
+### Includes
+
+* Include what you use (for example, `<optional>` for `std::optional`) instead of relying on transitive includes
+* Put a type shared across files in its own header
+* Include a header only in the source file when only the implementation needs it, not in its own header
+* When a source file and its own header both need an include, put it only in the header
+* Remove unused includes
 
 ## Formatting
 
@@ -308,7 +322,39 @@ limitations under the License.
   auto state = connection_state_t::DISCONNECTED;
   ```
 
+### Python Docstrings
+
+* Document public Python modules, classes, methods, and functions according to [PEP 257](https://peps.python.org/pep-0257/) using [Google-style docstrings](https://google.github.io/styleguide/pyguide.html#38-comments-and-docstrings) for structured sections
+* Make the docstring the first statement in the documented object
+* Start with a concise summary and include `Args:`, `Returns:`, `Raises:`, `Examples:`, and `Notes:` sections when applicable
+* Keep types and defaults in the Python signature rather than duplicating them in parameter descriptions
+* Example:
+
+  ```python
+  def connect(host: str, timeout_s: float = 10.0) -> Connection:
+      """Connect to a remote agent.
+
+      Args:
+          host: Hostname or address of the remote agent.
+          timeout_s: Maximum time to wait for the connection.
+
+      Returns:
+          The established connection.
+
+      Raises:
+          ConnectionError: If the remote agent cannot be reached.
+      """
+  ```
+
 ## General Coding Practices
+
+* Follow the existing style of the file or module you modify
+* Use descriptive names for variables, functions, and classes
+* Comment complex logic, but do not add comments that only restate self-explanatory code
+* Comments describe intent, not how other code modifies a member, because such comments go stale
+* Declare a variable where it is first assigned, `const` when it is not reassigned; avoid early declarations and initial values (`= nullptr`, `{}`) that are overwritten before use
+* Parenthesize expressions that mix shift, bitwise, and ternary operators
+* Prefer clarity over cleverness
 
 ### Prefer Functions over Macros
 
@@ -340,6 +386,7 @@ limitations under the License.
 * In implementation files (.cpp), prefer anonymous namespaces over `static` for file-local classes and functions
 * Anonymous namespaces provide better type safety and clearer intent for internal linkage
 * Do not use anonymous namespaces in header files - use `inline` functions or named namespaces instead
+* Define file-local helpers before their first use instead of forward-declaring them
 * Example:
 
   ```cpp
@@ -394,3 +441,37 @@ limitations under the License.
       calculate(double x) const override; // Prevents typos in signature
   };
   ```
+
+## Language and Library Usage
+
+### C++20 Guidelines
+
+NIXL is a C++20 project and follows the [C++ Core Guidelines](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines) where appropriate:
+
+* Use modern C++ features such as `auto`, range-based loops, structured bindings, and `std::optional`
+* Manage resources with RAII through constructors and destructors
+* Use smart pointers (`std::unique_ptr`, `std::shared_ptr`) for ownership
+* Mark methods and variables `const` when appropriate
+
+### STL and Abseil Usage
+
+* **Prefer STL types** as the primary choice: standard containers (`std::vector`, `std::unordered_map`), modern utilities (`std::optional`, `std::variant`, `std::string_view`), and algorithms from `<algorithm>` and `<numeric>`
+* **Fall back to Abseil** when STL lacks required functionality: `absl::StrFormat`, `absl::flat_hash_map`, and Abseil logging utilities (integrated with NIXL logging)
+* **Never expose Abseil in public APIs:** keep Abseil types internal to implementation files, use only STL types in agent and plugin public APIs, and convert between Abseil and STL types at API boundaries
+
+## Error Handling
+
+* **Constructors and internal control-path helpers** may throw exceptions (`std::runtime_error`, `std::invalid_argument`, or custom exceptions)
+* **Public C++ API methods** (for example, `nixlAgent` methods) and **data-path code** return `nixl_status_t`; data-path code avoids exceptions
+* Error messages state the actual limit or value that caused the error
+
+## Logging
+
+Use the NIXL logging macros at the level that matches the event:
+
+* `NIXL_FATAL`: unrecoverable errors; logs the message and terminates the process
+* `NIXL_ERROR`: errors that fail the current operation without terminating the process (system failures, resource exhaustion, operations that cannot continue)
+* `NIXL_WARN`: warning conditions that do not prevent operation but indicate problems (deprecated API usage, performance degradation, recoverable errors, fallback behavior, suboptimal configurations)
+* `NIXL_INFO`: informational messages about normal operation (initialization complete, configuration loaded, major state changes, connections established/closed, module lifecycle events)
+* `NIXL_DEBUG`: detailed debugging information for development (function entry/exit, intermediate values, algorithm decisions, variable states, decision branches)
+* `NIXL_TRACE`: very detailed trace information for deep debugging (per-packet processing, memory allocations, lock acquisitions, low-level operations, fine-grained timing); stripped from release builds
