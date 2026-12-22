@@ -24,6 +24,7 @@
 #include <map>
 #include <string>
 #include <functional>
+#include <utility>
 #include <mutex>
 #include <shared_mutex>
 #include <atomic>
@@ -403,16 +404,18 @@ public:
     char ep_name[LF_EP_NAME_MAX_LEN]; ///< Endpoint name for connection setup
     struct fid_ep *endpoint; ///< Libfabric endpoint handle
 
-    /** Returns the EQ to bind this rail's endpoint to, or nullptr for none. The EQ is owned by
-     *  the caller and must outlive the rail. */
-    using GetEqFn = std::function<struct fid_eq *(const struct fi_info &)>;
+    /** Returns the fabric to open this rail's domain on, and the EQ to bind its endpoint to
+     *  (nullptr for none). Both are owned by the caller, shared by the rails on that fabric,
+     *  and must outlive the rail. Throws if there is no fabric. */
+    using GetFabricFn =
+        std::function<std::pair<struct fid_fabric *, struct fid_eq *>(const struct fi_info &)>;
 
     /** Initialize libfabric rail with all resources */
     nixlLibfabricRail(const std::string &device,
                       const std::string &provider,
                       uint16_t id,
                       enum fi_hmem_iface runtime,
-                      const GetEqFn &get_eq = {});
+                      const GetFabricFn &get_fabric);
 
     /** Destroy rail and cleanup all libfabric resources */
     ~nixlLibfabricRail();
@@ -643,7 +646,7 @@ public:
 private:
     // Core libfabric resources
     struct fi_info *info; // from rail_infos[rail_id]
-    struct fid_fabric *fabric; // from rail_fabrics[rail_id]
+    struct fid_fabric *fabric; // owned by the rail manager
     struct fid_domain *domain; // from rail_domains[rail_id]
     struct fid_cq *cq; // from rail_cqs[rail_id]
     struct fid_av *av; // from rail_avs[rail_id]

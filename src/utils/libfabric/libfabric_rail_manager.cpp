@@ -248,7 +248,7 @@ nixlLibfabricRailManager::~nixlLibfabricRailManager() {
         eq_poller_.join();
     }
     // Rails first: each closed endpoint releases its EQ binding, and fi_close(ep) can still
-    // write the EQ. Then each EQ is drained one last time and closed.
+    // write the EQ. Then each EQ is drained one last time and closed, then its fabric.
     rails_.clear();
     eqs_.clear();
 }
@@ -263,10 +263,8 @@ nixlLibfabricRailManager::FabricEq::FabricEq(const struct fi_info &info,
       abort_on_event(provider_name == "efa") {
     int ret = fi_fabric(info.fabric_attr, &fabric, NULL);
     if (ret) {
-        NIXL_WARN << "fi_fabric failed for the EQ of fabric " << fabric_name << ": "
-                  << fi_strerror(-ret) << "; running without an EQ";
-        fabric = nullptr;
-        return;
+        NIXL_ERROR << "fi_fabric failed for fabric " << fabric_name << ": " << fi_strerror(-ret);
+        throw std::runtime_error("fi_fabric failed for fabric " + fabric_name);
     }
     struct fi_eq_attr eq_attr = {};
     eq_attr.wait_obj = FI_WAIT_NONE;
@@ -296,7 +294,7 @@ nixlLibfabricRailManager::FabricEq::~FabricEq() {
     if (fabric) {
         int ret = fi_close(&fabric->fid);
         if (ret) {
-            NIXL_WARN << "fi_close fabric failed for the EQ of fabric " << fabric_name << ": "
+            NIXL_WARN << "fi_close fabric failed for fabric " << fabric_name << ": "
                       << fi_strerror(-ret);
         }
     }
@@ -349,17 +347,17 @@ nixlLibfabricRailManager::FabricEq::drain() {
     return eq_events;
 }
 
-struct fid_eq *
-nixlLibfabricRailManager::getEq(const struct fi_info &info, const std::string &provider_name) {
+std::pair<struct fid_fabric *, struct fid_eq *>
+nixlLibfabricRailManager::getFabric(const struct fi_info &info, const std::string &provider_name) {
     const std::string name = info.fabric_attr->name ? info.fabric_attr->name : "";
     for (auto &q : eqs_) {
         if (q->fabric_name == name) {
-            return q->eq;
+            return {q->fabric, q->eq};
         }
     }
     // First rail on this fabric. Kept even without an EQ, so each fabric name is tried once.
     eqs_.push_back(std::make_unique<FabricEq>(info, provider_name));
-    return eqs_.back()->eq;
+    return {eqs_.back()->fabric, eqs_.back()->eq};
 }
 
 size_t
@@ -522,9 +520,9 @@ nixlLibfabricRailManager::createRails(const std::vector<std::string> &efa_device
     efa_device_to_rail_map.reserve(num_rails_);
     clearActiveRails();
 
-    // Each rail binds its endpoint to the EQ of its fabric, which this manager owns
-    auto get_eq = [this, &provider_name](const fi_info &info) {
-        return getEq(info, provider_name);
+    // Rails on the same fabric share its fid_fabric and EQ, which this manager owns
+    auto get_fabric = [this, &provider_name](const fi_info &info) {
+        return getFabric(info, provider_name);
     };
 
     try {
@@ -534,7 +532,7 @@ nixlLibfabricRailManager::createRails(const std::vector<std::string> &efa_device
 
         for (size_t i = 0; i < num_rails_; ++i) {
             rails_.emplace_back(std::make_unique<nixlLibfabricRail>(
-                efa_devices[i], provider_name, static_cast<uint16_t>(i), runtime_, get_eq));
+                efa_devices[i], provider_name, static_cast<uint16_t>(i), runtime_, get_fabric));
 
             // Initialize EFA device mapping
             efa_device_to_rail_map[efa_devices[i]] = i;

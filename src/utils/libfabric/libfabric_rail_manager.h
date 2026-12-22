@@ -155,27 +155,26 @@ public:
     size_t
     drainEventQueues();
 
-    /** One EQ per fabric name, shared by every rail whose fi_info reports that name: one on
-     *  EFA, one per subnet on tcp. Each rail opens its own fabric, so the EQ is opened on a
-     *  fabric of its own: on a rail's fabric it would make that rail's fi_close(fabric) fail
-     *  with -FI_EBUSY. libfabric does not check that an endpoint and its EQ share a fabric. */
+    /** One fabric and EQ per fabric name, shared by every rail whose fi_info reports that
+     *  name: one on EFA, one per subnet on tcp. Each rail opens its domain on the fabric and
+     *  binds its endpoint to the EQ. */
     struct FabricEq {
         std::string fabric_name;
         std::string provider;
         // EFA writes the EQ only for errors it can't report on the CQ, so any entry is fatal.
         // Other providers' entries are logged only.
         bool abort_on_event = false;
-        struct fid_fabric *fabric = nullptr; // opened only to host the EQ
+        struct fid_fabric *fabric = nullptr;
         struct fid_eq *eq = nullptr; // nullptr if it couldn't be opened: rails run without one
 
-        /** Opens a fabric from info's fabric_attr and an EQ on it. On failure logs and
-         *  returns an entry without an EQ. */
+        /** Opens a fabric from info's fabric_attr and an EQ on it. Throws if the fabric can't
+         *  be opened; if only the EQ can't, logs and keeps the fabric without one. */
         FabricEq(const struct fi_info &info, const std::string &provider_name);
         FabricEq(const FabricEq &) = delete;
         FabricEq &
         operator=(const FabricEq &) = delete;
-        /** Final drain (aborts on EFA), then closes the EQ and its fabric. The rails bound to
-         *  the EQ must be destroyed first, or fi_close(eq) fails with -FI_EBUSY. */
+        /** Final drain (aborts on EFA), then closes the EQ and the fabric. The rails on the
+         *  fabric must be destroyed first, or fi_close fails with -FI_EBUSY. */
         ~FabricEq();
 
         /** Reads and logs up to NIXL_LIBFABRIC_EQ_BATCH_SIZE entries; returns how many were
@@ -474,9 +473,10 @@ private:
     // Rail allocation
     std::vector<std::unique_ptr<nixlLibfabricRail>> rails_;
 
-    // Returns the EQ for info's fabric name, opening it on first use. nullptr if none.
-    struct fid_eq *
-    getEq(const struct fi_info &info, const std::string &provider_name);
+    // Returns the fabric and EQ for info's fabric name, opening them on first use. The EQ is
+    // nullptr if it couldn't be opened.
+    std::pair<struct fid_fabric *, struct fid_eq *>
+    getFabric(const struct fi_info &info, const std::string &provider_name);
 
     // Reads every EQ every NIXL_LIBFABRIC_EQ_POLL_INTERVAL_MS, independently of CQ progress:
     // EFA can write the EQ from calls other than fi_cq_readfrom(). Started at the end of the
