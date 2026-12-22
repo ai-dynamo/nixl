@@ -33,6 +33,21 @@ namespace nixl::gpu::impl::ucx {
 
 inline constexpr bool available = false;
 
+inline constexpr bool xferCtxAvailable = false;
+
+struct xferCtx {};
+
+__device__ inline nixl_status_t
+prepareXferCtx(nixlMemViewH, unsigned, nixlMemViewH, unsigned, xferCtx &) {
+    return NIXL_ERR_NOT_SUPPORTED;
+}
+
+template<level_t level>
+__device__ nixl_status_t
+put(const xferCtx &, size_t, unsigned, size_t, size_t, uint64_t, xferStatusH *) {
+    return NIXL_ERR_NOT_SUPPORTED;
+}
+
 template<level_t level>
 __device__ nixl_status_t
 getXferStatus(xferStatusH &) {

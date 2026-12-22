@@ -29,6 +29,11 @@
 
 namespace nixl::gpu {
 
+struct xferCtx;
+
+/** @brief Non-owning handle to a prepared GPU transfer context. */
+using xferCtxH = const xferCtx *;
+
 /**
  * Which implementation executes a prepared memory view, chosen per view by
  * the backend that prepared it, not per build. Zero is deliberately not a
@@ -106,6 +111,7 @@ using nixl_gpu_level_t = nixl::gpu::level_t;
  * @see nixl::gpu::memViewElem
  */
 using nixlMemViewElem = nixl::gpu::memViewElem;
+using nixlXferCtxH = nixl::gpu::xferCtxH;
 using nixl_device_exec_mode_t = nixl::gpu::exec_mode_t;
 using nixlDeviceMemViewWrapper = nixl::gpu::memViewWrapper;
 constexpr size_t nixl_gpu_xfer_status_payload_size = nixl::gpu::xfer_status_payload_size;
