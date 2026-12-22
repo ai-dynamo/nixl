@@ -875,10 +875,34 @@ def _xfer_handle(backend_name, prepped=False, trace=None):
         agent.remove_remote_agent(target.name)
 
 
+# A backend can refuse release indefinitely. Keep the request and its dependencies
+# alive for the test process in that case.
+_unreleased_prepped_xfers: list = []
+
+
 def test_prepped_xfer_numpy_index_range(two_agents):
     agent, target = two_agents
     src = torch.ones(64, dtype=torch.uint8)
     dst = torch.zeros_like(src)
+
+    def release_request(handle):
+        try:
+            try:
+                handle.release()
+            except bindings.nixlRepostActiveError:
+                if agent.check_xfer_state(handle) == "PROC":
+                    agent.cancel_xfer_handle(handle)
+                    deadline = time.monotonic() + 5
+                    while agent.check_xfer_state(handle) == "PROC":
+                        if time.monotonic() >= deadline:
+                            raise
+                handle.release()
+        except BaseException:
+            _unreleased_prepped_xfers.append(
+                (handle, two_agents, src, dst, cleanup.pop_all())
+            )
+            raise
+
     with contextlib.ExitStack() as cleanup:
         for owner, buffer in ((agent, src), (target, dst)):
             reg = owner.register_memory(buffer)
@@ -903,7 +927,7 @@ def test_prepped_xfer_numpy_index_range(two_agents):
                     unexpected = agent.make_prepped_xfer(
                         "WRITE", local, left, remote, right
                     )
-                    cleanup.callback(unexpected.release)
+                    cleanup.callback(release_request, unexpected)
 
         handle = agent.make_prepped_xfer(
             "WRITE",
@@ -912,7 +936,7 @@ def test_prepped_xfer_numpy_index_range(two_agents):
             remote,
             np.zeros(1, np.uint64),
         )
-        cleanup.callback(handle.release)
+        cleanup.callback(release_request, handle)
         _post_to_done(agent, handle)
         assert torch.equal(dst, src)
 
