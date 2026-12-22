@@ -678,8 +678,9 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
             ep->write(
                 laddr, lmd->mem, raddr, rmd->getRkey(worker_id), lsize, req, &failure, callback);
 
-        if (int_handle->append(ret, req, failure) != NIXL_SUCCESS) {
-            return ret;
+        const nixl_status_t appended = int_handle->append(ret, req, failure);
+        if (appended != NIXL_SUCCESS) {
+            return appended;
         }
     }
 

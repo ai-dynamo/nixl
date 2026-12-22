@@ -252,11 +252,11 @@ nixlUcxChunkBackendReqH::status() {
     const bool last = sharedState_->pendingReqs.load() == 1;
     // First check if entire request was cancelled or failed
     const nixl_status_t status = sharedState_->status.load();
+    const nixl_status_t ret = nixlUcxBackendReqH::status();
     if (status != NIXL_SUCCESS) {
-        return status;
+        return (ret == NIXL_IN_PROG) ? NIXL_IN_PROG : status;
     }
 
-    const nixl_status_t ret = nixlUcxBackendReqH::status();
     if ((ret != NIXL_SUCCESS) || (this != &sharedState_->chunks.front()) ||
         sharedState_->notif.empty()) {
         return ret;
@@ -650,12 +650,12 @@ nixlUcxThreadPoolEngine::sendXferRange(const nixl_xfer_op_t &operation,
 #endif
             const nixl_status_t ret = nixlUcxEngine::sendXferRange(
                 operation, local, remote, remote_agent, chunk_handle, chunk_start, chunk_end);
-            if (ret != NIXL_SUCCESS) {
+            if (ret < 0) {
                 chunk_handle->complete(ret);
-            } else {
-                worker.getThread().addRequest(chunk_handle);
+                return ret;
             }
-            return ret;
+            worker.getThread().addRequest(chunk_handle);
+            return NIXL_SUCCESS;
         }
         catch (const std::exception &) {
             chunk_handle->complete(NIXL_ERR_BACKEND);
