@@ -54,6 +54,15 @@ inline constexpr std::string_view nixl_ucx_device_api_param_name = "device_api";
 namespace nixl::ucx {
 [[nodiscard]] bool
 validateBinding();
+
+/**
+ * @brief Whether UCX transfers every block of a strided local SGL element
+ *
+ * UCX accepts the counts and strides of a local SGL before it supports them, and then
+ * transfers only the first block of each element.
+ */
+[[nodiscard]] bool
+sglStridesSupported() noexcept;
 }
 
 // The API `ucp_context_query(ctx, &attr)` sets `UCS_MEMORY_TYPE_RDMA` in `attr.memory_types`

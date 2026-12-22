@@ -165,9 +165,11 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
       errHandlingMode_(errHandlingModeFromParams(init_params.customParams)),
       sharedWorkerIndex_(1),
       sglEnabled_(supportsCapability(nixl_backend_capability_t::PREP_RAW_DESCS)),
+      sglStrides_(sglEnabled_ && nixl::ucx::sglStridesSupported()),
       deviceApiEnabled_(deviceApiEnabledFromParams(init_params.customParams)),
       traceSink_(init_params.traceSink) {
     NIXL_DEBUG << "UCX error handling mode " << ucx_err_mode_to_string(errHandlingMode_);
+    NIXL_DEBUG << "UCX SGL strides " << (sglStrides_ ? "enabled" : "disabled");
     std::vector<std::string> devs; /* Empty vector */
     nixl_b_params_t *custom_params = init_params.customParams;
 
@@ -628,7 +630,7 @@ nixlUcxEngine::prepXfer(nixl_xfer_op_t operation,
     const size_t worker_id = getSharedWorkerId(opt_args);
     auto int_handle = std::make_unique<nixlUcxBackendReqH>(getSharedWorker(worker_id).get());
     auto &sgl = int_handle->getSgl().emplace(descs.maxCount());
-    const auto result = sgl.fill(descs, worker_id);
+    const auto result = sgl.fill(descs, worker_id, isSglStrided());
     if (result.status == NIXL_SUCCESS) {
         handle = int_handle.release();
     }

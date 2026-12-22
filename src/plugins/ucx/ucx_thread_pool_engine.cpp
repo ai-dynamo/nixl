@@ -524,13 +524,14 @@ nixlUcxThreadPoolEngine::prepXfer(nixl_xfer_op_t operation,
     // Merge across the entire request before deciding whether to dispatch workers.
     auto *worker = getSharedWorker(getSharedWorkerId(opt_args)).get();
     nixl::ucx::sglXfer sgl(descs.maxCount(), true);
-    const auto result = sgl.fill(descs, worker->getId());
+    const auto result = sgl.fill(descs, worker->getId(), isSglStrided());
     if (result.status != NIXL_SUCCESS) {
         return result;
     }
 
     std::unique_ptr<nixlUcxBackendReqH> request;
-    if (result.descCount < splitBatchSize_) {
+    // A request with strided entries has at least split_batch_size blocks
+    if (result.descCount < splitBatchSize_ && !sgl.hasStrides()) {
         request = std::make_unique<nixlUcxBackendReqH>(worker);
     } else {
         auto comp_handle =
@@ -573,14 +574,18 @@ nixlUcxThreadPoolEngine::sendXferRange(const nixl_xfer_op_t &operation,
         const size_t chunk_start = start_idx + i * batch_size / num_chunks;
         const size_t chunk_end = start_idx + (i + 1) * batch_size / num_chunks;
         try {
+            nixl_status_t ret = NIXL_SUCCESS;
+            // A strided request can have fewer entries than workers
+            if (chunk_start != chunk_end) {
 #ifdef HAVE_UCX_SGL_API
-            if (isSglEnabled()) {
-                chunk_handle->getSgl()->bindRkeys(
-                    worker.getId(), chunk_start, chunk_end - chunk_start);
-            }
+                if (isSglEnabled()) {
+                    chunk_handle->getSgl()->bindRkeys(
+                        worker.getId(), chunk_start, chunk_end - chunk_start);
+                }
 #endif
-            const nixl_status_t ret = nixlUcxEngine::sendXferRange(
-                operation, local, remote, remote_agent, chunk_handle, chunk_start, chunk_end);
+                ret = nixlUcxEngine::sendXferRange(
+                    operation, local, remote, remote_agent, chunk_handle, chunk_start, chunk_end);
+            }
             if (ret != NIXL_SUCCESS) {
                 chunk_handle->complete(ret);
             } else {

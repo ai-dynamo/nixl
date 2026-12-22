@@ -30,9 +30,11 @@
 #include <absl/time/clock.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <chrono>
@@ -45,6 +47,9 @@
 
 #include "gpu_utils.h"
 #include "mocks/gmock_engine.h"
+#ifdef HAVE_UCX_BACKEND
+#include "ucx_utils.h"
+#endif
 
 constexpr auto min_chrono_time = std::chrono::steady_clock::time_point::min();
 
@@ -546,6 +551,114 @@ protected:
         verifyNotifs(to, from_name, repeat * num_threads, notif_msg, std::move(notif_map), &from);
     }
 
+    // Whether UCX takes a sequence of strided local blocks as one SGL entry
+    [[nodiscard]] bool
+    hasSglStrides() const {
+#ifdef HAVE_UCX_BACKEND
+        return getBackendName() == "UCX" && isSglEnabled() && nixl::ucx::sglStridesSupported();
+#else
+        return false;
+#endif
+    }
+
+    // Moves the blocks that the indices select between agents 2 and 3, which capture telemetry,
+    // with one request posted twice with a fresh payload. Each side is one buffer of `block`-byte
+    // blocks in stride runs of the given sizes. Every selected block must arrive, no other block
+    // may change, and the request must have `entries` entries.
+    void
+    transferBlocks(nixl_xfer_op_t op,
+                   size_t block,
+                   const std::vector<size_t> &local_runs,
+                   const std::vector<size_t> &remote_runs,
+                   const std::vector<int> &local_idx,
+                   const std::vector<int> &remote_idx,
+                   size_t entries) {
+        SCOPED_TRACE(nixlEnumStrings::xferOpStr(op));
+        constexpr nixl_mem_t mem_type = DRAM_SEG;
+        nixlAgent &agent = getAgent(2);
+        nixlAgent &peer = getAgent(3);
+        const size_t local_blocks =
+            std::accumulate(local_runs.begin(), local_runs.end(), size_t{0});
+        const size_t remote_blocks =
+            std::accumulate(remote_runs.begin(), remote_runs.end(), size_t{0});
+
+        std::vector<MemBuffer> local_buffers, remote_buffers;
+        createRegisteredMem(agent, block * local_blocks, 1, mem_type, local_buffers);
+        createRegisteredMem(peer, block * remote_blocks, 1, mem_type, remote_buffers);
+        exchangeMD(2, 3);
+
+        const auto make_list = [&](uintptr_t addr, const std::vector<size_t> &runs) {
+            nixl_stride_dlist_t list(mem_type);
+            for (const size_t count : runs) {
+                list.emplace(addr, block, DEV_ID, block, count);
+                addr += block * count;
+            }
+            return list;
+        };
+        nixlDlistH *local_side = nullptr;
+        nixlDlistH *remote_side = nullptr;
+        ASSERT_EQ(agent.prepXferDlist(make_list(local_buffers[0], local_runs), local_side),
+                  NIXL_SUCCESS);
+        ASSERT_EQ(agent.prepXferDlist(
+                      getAgentName(3), make_list(remote_buffers[0], remote_runs), remote_side),
+                  NIXL_SUCCESS);
+
+        const bool write = op == NIXL_WRITE;
+        const auto src_base = reinterpret_cast<char *>(
+            static_cast<uintptr_t>(write ? local_buffers[0] : remote_buffers[0]));
+        const auto dst_base = reinterpret_cast<char *>(
+            static_cast<uintptr_t>(write ? remote_buffers[0] : local_buffers[0]));
+        const size_t src_blocks = write ? local_blocks : remote_blocks;
+        const size_t dst_blocks = write ? remote_blocks : local_blocks;
+        const auto &src_idx = write ? local_idx : remote_idx;
+        const auto &dst_idx = write ? remote_idx : local_idx;
+
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(agent.makeXferReq(op, *local_side, local_idx, *remote_side, remote_idx, req),
+                  NIXL_SUCCESS);
+        for (uint32_t seed = 1; seed <= 2; ++seed) {
+            for (size_t i = 0; i < src_blocks; ++i) {
+                fillPayload(src_base + i * block, block, i, seed);
+            }
+            std::fill_n(dst_base, block * dst_blocks, 0);
+
+            nixl_status_t status = agent.postXferReq(req);
+            ASSERT_TRUE((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG));
+            ASSERT_TRUE(wait_until_true([&]() {
+                status = agent.getXferStatus(req);
+                if (!isProgressThreadEnabled()) {
+                    nixl_notifs_t notifs;
+                    peer.getNotifs(notifs);
+                }
+                return status != NIXL_IN_PROG;
+            }));
+            ASSERT_EQ(NIXL_SUCCESS, status);
+
+            std::vector<bool> written(dst_blocks);
+            for (size_t i = 0; i < dst_idx.size(); ++i) {
+                EXPECT_TRUE(checkPayload(dst_base + dst_idx[i] * block, block, src_idx[i], seed))
+                    << "block " << dst_idx[i] << " does not hold block " << src_idx[i];
+                written[dst_idx[i]] = true;
+            }
+            for (size_t i = 0; i < dst_blocks; ++i) {
+                const auto zero = [](char byte) { return byte == 0; };
+                EXPECT_TRUE(written[i] ||
+                            std::all_of(dst_base + i * block, dst_base + (i + 1) * block, zero))
+                    << "block " << i << " was not selected but was written";
+            }
+        }
+
+        nixl_xfer_telem_t telemetry;
+        ASSERT_EQ(agent.getXferTelemetry(req, telemetry), NIXL_SUCCESS);
+        EXPECT_EQ(telemetry.descCount, entries);
+        EXPECT_EQ(agent.releaseXferReq(req), NIXL_SUCCESS);
+        EXPECT_EQ(agent.releasedDlistH(local_side), NIXL_SUCCESS);
+        EXPECT_EQ(agent.releasedDlistH(remote_side), NIXL_SUCCESS);
+        invalidateMD(2, 3);
+        deregisterMem(agent, local_buffers, mem_type);
+        deregisterMem(peer, remote_buffers, mem_type);
+    }
+
     nixlAgent &getAgent(size_t idx)
     {
         return *agents[idx];
@@ -750,6 +863,134 @@ TEST_P(TestTransfer, ManyDescriptorsPayload) {
     invalidateMD(0, 1);
     deregisterMem(getAgent(0), local_buffers, mem_type);
     deregisterMem(getAgent(1), remote_buffers, mem_type);
+}
+
+// Blocks selected with strided indices. A UCX that supports strides takes each sequence of
+// strided local blocks as one SGL entry, on WRITE and READ. The remote blocks of an entry are
+// contiguous, so strided remote blocks stay one entry each.
+TEST_P(TestTransfer, StridedBlocks) {
+    if (getBackendName() != "UCX") {
+        GTEST_SKIP() << "Strided SGL entries are a UCX case";
+    }
+
+    // The request reports its number of entries in its telemetry.
+    env.addVar("NIXL_TELEMETRY_ENABLE", "y");
+    addAgent(2, true);
+    addAgent(3, true);
+
+    // Long and short strided sequences, contiguous blocks, and blocks with backward steps
+    std::vector<int> strided, dense;
+    size_t sequences = 0;
+    const auto add = [&](int first, int count, int step) {
+        for (int i = 0; i < count; ++i) {
+            strided.push_back(first + i * step);
+            dense.push_back(static_cast<int>(dense.size()));
+        }
+        ++sequences;
+    };
+    add(1, 40, 2);
+    add(100, 10, 1);
+    for (int i = 0; i < 40; ++i) {
+        add(120 + 5 * i, 2, 3);
+    }
+    add(400, 12, 3);
+    for (const int first : {500, 490, 480}) {
+        add(first, 1, 1);
+    }
+    // Without strides, only the 10 contiguous blocks merge
+    const size_t unstrided_entries = strided.size() - 9;
+    const size_t strided_entries = hasSglStrides() ? sequences : unstrided_entries;
+
+    for (const auto op : {NIXL_WRITE, NIXL_READ}) {
+        transferBlocks(op, 256, {512}, {512}, strided, dense, strided_entries);
+        transferBlocks(op, 256, {512}, {512}, dense, strided, unstrided_entries);
+    }
+}
+
+// Asymmetric TP with 4 layers of K and V, each a stride run of 64 KV pages, and a request for
+// 3 groups of pages. When prefill has the smaller TP, each prefill page holds the heads of both
+// decode ranks as two halves, and decode rank 1 moves the second halves: its prefill blocks are
+// strided and its decode blocks contiguous. When prefill has the larger TP, it is the other way
+// around. The strided blocks are local when prefill pushes in the first case, and when decode
+// pulls in the second.
+TEST_P(TestTransfer, StridedBlocksAsymmetricTp) {
+    if (getBackendName() != "UCX") {
+        GTEST_SKIP() << "Strided SGL entries are a UCX case";
+    }
+
+    env.addVar("NIXL_TELEMETRY_ENABLE", "y");
+    addAgent(2, true);
+    addAgent(3, true);
+
+    constexpr size_t runs = 8;
+    constexpr int pages = 64;
+    std::vector<int> halves, whole;
+    for (int run = 0; run < static_cast<int>(runs); ++run) {
+        for (const auto &[first, count] :
+             {std::pair{0, 24}, std::pair{30, 16}, std::pair{50, 14}}) {
+            for (int page = first; page < first + count; ++page) {
+                halves.push_back(run * 2 * pages + 2 * page + 1);
+                whole.push_back(run * pages + page);
+            }
+        }
+    }
+    const std::vector<size_t> half_runs(runs, 2 * pages);
+    const std::vector<size_t> page_runs(runs, pages);
+    // A sequence ends with its group or its run, and without strides every block is an entry
+    const size_t strided_entries = hasSglStrides() ? runs * 3 : halves.size();
+
+    // Prefill with the smaller TP: prefill pushes strided blocks, or decode pulls them
+    transferBlocks(NIXL_WRITE, 256, half_runs, page_runs, halves, whole, strided_entries);
+    transferBlocks(NIXL_READ, 256, page_runs, half_runs, whole, halves, halves.size());
+    // Prefill with the larger TP: prefill pushes into strided blocks, or decode pulls into them
+    transferBlocks(NIXL_WRITE, 256, page_runs, half_runs, whole, halves, halves.size());
+    transferBlocks(NIXL_READ, 256, half_runs, page_runs, halves, whole, strided_entries);
+}
+
+// The thread pool engine splits a request with strided entries between its 4 workers by
+// entries, so a request with fewer entries than workers leaves some of them with nothing.
+TEST_P(TestTransfer, StridedBlocksFewerEntriesThanWorkers) {
+    if (getBackendName() != "UCX") {
+        GTEST_SKIP() << "Strided SGL entries are a UCX case";
+    }
+
+    env.addVar("NIXL_TELEMETRY_ENABLE", "y");
+    addAgent(2, true);
+    addAgent(3, true);
+
+    struct sequence {
+        int first;
+        int count;
+        int step;
+    };
+
+    // The sequences of a request, and its entries without strides
+    struct testCase {
+        std::vector<sequence> sequences;
+        size_t unstrided_entries;
+    };
+
+    const std::vector<testCase> cases = {
+        // One strided entry
+        {{{1, 40, 2}}, 40},
+        // A contiguous entry and a strided one
+        {{{300, 120, 1}, {100, 40, 2}}, 41},
+    };
+    for (size_t i = 0; i < cases.size(); ++i) {
+        SCOPED_TRACE(testing::Message() << "case " << i);
+        std::vector<int> strided, dense;
+        for (const sequence &s : cases[i].sequences) {
+            for (int k = 0; k < s.count; ++k) {
+                strided.push_back(s.first + k * s.step);
+                dense.push_back(static_cast<int>(dense.size()));
+            }
+        }
+        const size_t entries =
+            hasSglStrides() ? cases[i].sequences.size() : cases[i].unstrided_entries;
+        for (const auto op : {NIXL_WRITE, NIXL_READ}) {
+            transferBlocks(op, 256, {512}, {512}, strided, dense, entries);
+        }
+    }
 }
 
 TEST_P(TestTransfer, remoteMDFromSocket)
