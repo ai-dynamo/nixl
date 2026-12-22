@@ -520,8 +520,6 @@ public:
 
     xferBenchStatsWriter(xferBenchRT &rt, std::vector<Sink> sinks);
 
-    // Calculate the metrics and reduce the bandwidth. On a rank that prints rows, write the row to
-    // each sink. Return false if the reduction or a sink fails.
     [[nodiscard]] bool
     write(size_t block_size, size_t batch_size, xferBenchStats stats);
 
