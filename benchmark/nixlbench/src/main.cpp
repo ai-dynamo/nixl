@@ -272,9 +272,10 @@ runBenchmark() {
         xferBenchUtils::printStatsHeader();
     }
 
-    std::vector<xferBenchStatsWriter::Sink> sinks = {{std::cout, xferBenchStatsFormat::TABLE}};
+    std::vector<xferBenchStatsWriter::Sink> sinks = {
+        {std::cout, xferBenchStatsWriter::Format::TABLE}};
     if (results_file.is_open()) {
-        sinks.push_back({results_file, xferBenchStatsFormat::JSON_LINES});
+        sinks.push_back({results_file, xferBenchStatsWriter::Format::JSON_LINES});
     }
     xferBenchStatsWriter stats_writer{worker_ptr->getRT(), std::move(sinks)};
     for (size_t block_size = xferBenchConfig::start_block_size;
