@@ -26,6 +26,7 @@
 #include <vector>
 #include <optional>
 #include <memory>
+#include <span>
 #include <unistd.h>
 #include <functional>
 #include <nixl.h>
@@ -37,86 +38,89 @@
 
 // Use shared GusliDeviceConfig and parseGusliDeviceList declared in utils.h
 
-class xferBenchNixlWorker: public xferBenchWorker {
-    private:
-        nixlAgent* agent;
-        nixlBackendH* backend_engine;
-        nixl_mem_t seg_type;
-        std::vector<xferFileState> remote_fds;
-        std::vector<NixlMemRegion> remote_regs_;
-        std::vector<NixlMemRegion> local_regs_;
-        // DOCA_MEMOS uses raw IOV lists (not NixlMemRegion) because the OBJ_SEG
-        // cleanup path would call rmObj, which DOCA_MEMOS does not support.
-        std::vector<std::vector<xferBenchIOV>> remote_iovs;
-        std::vector<GusliDeviceConfig> gusli_devices;
-        std::string remote_agent_name;
-        std::optional<xferBenchIOV> completion_counter_iov;
-        std::string wqs_run_prefix_;
-        uint64_t next_wqs_object_ = 0;
+class xferBenchNixlWorker : public xferBenchWorker {
+private:
+    nixlAgent *agent;
+    nixlBackendH *backend_engine;
+    nixl_mem_t seg_type;
+    std::vector<xferFileState> remote_fds;
+    std::vector<NixlMemRegion> remote_regs_;
+    std::vector<NixlMemRegion> local_regs_;
+    // DOCA_MEMOS uses raw IOV lists (not NixlMemRegion) because the OBJ_SEG
+    // cleanup path would call rmObj, which DOCA_MEMOS does not support.
+    std::vector<std::vector<xferBenchIOV>> remote_iovs;
+    std::vector<GusliDeviceConfig> gusli_devices;
+    std::string remote_agent_name;
+    std::optional<xferBenchIOV> completion_counter_iov;
+    std::string wqs_run_prefix_;
+    uint64_t next_wqs_object_ = 0;
 
-    public:
-        explicit xferBenchNixlWorker(const std::vector<std::string> &devices);
-        ~xferBenchNixlWorker() override;
+public:
+    explicit xferBenchNixlWorker(const std::vector<std::string> &devices);
+    ~xferBenchNixlWorker() override;
 
-        // Memory management
-        std::vector<std::vector<xferBenchIOV>> allocateMemory(int num_threads) override;
-        void deallocateMemory(std::vector<std::vector<xferBenchIOV>> &iov_lists) override;
+    // Memory management
+    std::vector<std::vector<xferBenchIOV>>
+    allocateMemory(int num_threads) override;
+    void
+    deallocateMemory(std::vector<std::vector<xferBenchIOV>> &iov_lists) override;
 
-        // Communication and synchronization
-        int exchangeMetadata() override;
-        std::vector<std::vector<xferBenchIOV>>
-        exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &local_iov_lists,
-                    size_t block_size) override;
-        void
-        poll(size_t block_size) override;
-        int
-        synchronizeStart();
+    // Communication and synchronization
+    int
+    exchangeMetadata() override;
+    std::vector<std::vector<xferBenchIOV>>
+    exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &local_iov_lists,
+                size_t block_size) override;
+    void
+    poll(size_t block_size) override;
+    int
+    synchronizeStart();
 
-        // Data operations
-        std::variant<xferBenchStats, int>
-        transfer(size_t block_size,
-                 const std::vector<std::vector<xferBenchIOV>> &local_iov_lists,
-                 const std::vector<std::vector<xferBenchIOV>> &remote_iov_lists) override;
+    // Data operations
+    std::variant<xferBenchStats, int>
+    transfer(size_t block_size,
+             const std::vector<std::vector<xferBenchIOV>> &local_iov_lists,
+             const std::vector<std::vector<xferBenchIOV>> &remote_iov_lists) override;
 
-        bool
-        validateTransfer(bool is_initiator,
-                         std::vector<std::vector<xferBenchIOV>> &local_iov_lists,
-                         std::vector<std::vector<xferBenchIOV>> &remote_iov_lists) override;
+    bool
+    validateTransfer(bool is_initiator,
+                     std::vector<std::vector<xferBenchIOV>> &local_iov_lists,
+                     std::vector<std::vector<xferBenchIOV>> &remote_iov_lists) override;
 
-    private:
-        nixl_status_t
-        transferObjects(nixl_xfer_op_t operation,
-                        const std::vector<xferBenchIOV> &local,
-                        const std::vector<xferBenchIOV> &remote);
-        std::optional<xferBenchIOV>
-        initBasicDescDram(size_t buffer_size, int mem_dev_id);
-        std::optional<xferBenchIOV>
-        initBasicDescVram(size_t buffer_size, int mem_dev_id);
-        std::optional<xferBenchIOV>
-        initBasicDescFile(size_t buffer_size, xferFileState &fstate, int mem_dev_id);
-        std::optional<xferBenchIOV>
-        initBasicDescObj(size_t buffer_size, int mem_dev_id, std::string name);
-        std::optional<xferBenchIOV>
-        initBasicDescBlk(size_t buffer_size, int mem_dev_id, size_t dev_offset);
-        bool
-        ensureFileHasConsistencyData(const GusliDeviceConfig &device, size_t size);
-        uint64_t
-        getFileOffset(size_t current_offset, size_t max_offset_in_blocks, size_t block_size);
-        void
-        releaseMemView(nixlMemViewH &mvh);
-        nixlMemViewH
-        prepareGPULocalView(const std::vector<std::vector<xferBenchIOV>> &local_iov_lists);
-        nixlMemViewH
-        prepareGPURemoteView(const std::vector<std::vector<xferBenchIOV>> &remote_iov_lists);
-        std::optional<xferBenchIOV>
-        initCompletionCounterVram();
-        bool
-        waitForDeviceCompletionCounter(const xferBenchIOV &counter_iov,
-                                       uint64_t expected_value,
-                                       const char *phase,
-                                       const std::function<void()> &checkLiveness);
+private:
+    nixl_status_t
+    transferObjects(nixl_xfer_op_t operation,
+                    const std::vector<xferBenchIOV> &local,
+                    const std::vector<xferBenchIOV> &remote);
+    std::optional<xferBenchIOV>
+    initBasicDescDram(size_t buffer_size, int mem_dev_id);
+    std::optional<xferBenchIOV>
+    initBasicDescVram(size_t buffer_size, int mem_dev_id);
+    std::optional<xferBenchIOV>
+    initBasicDescFile(size_t buffer_size, xferFileState &fstate, int mem_dev_id);
+    std::optional<xferBenchIOV>
+    initBasicDescObj(size_t buffer_size, int mem_dev_id, std::string name);
+    std::optional<xferBenchIOV>
+    initBasicDescBlk(size_t buffer_size, int mem_dev_id, size_t dev_offset);
+    bool
+    ensureFileHasConsistencyData(const GusliDeviceConfig &device, size_t size);
+    uint64_t
+    getFileOffset(size_t current_offset, size_t max_offset_in_blocks, size_t block_size);
+    void
+    releaseMemView(nixlMemViewH &mvh);
+    nixlMemViewH
+    prepareGPULocalView(std::span<const std::vector<xferBenchIOV>> local_iov_lists);
+    nixlMemViewH
+    prepareGPURemoteView(std::span<const std::vector<xferBenchIOV>> remote_iov_lists);
+    std::optional<xferBenchIOV>
+    initCompletionCounterVram();
+    bool
+    waitForDeviceCompletionCounter(const xferBenchIOV &counter_iov,
+                                   uint64_t expected_value,
+                                   const char *phase,
+                                   const std::function<void()> &checkLiveness);
 
-        std::mt19937_64 default_rng_;
+    std::mt19937_64 default_rng_;
 };
 
 #endif // NIXL_BENCHMARK_NIXLBENCH_SRC_WORKER_NIXL_NIXL_WORKER_H

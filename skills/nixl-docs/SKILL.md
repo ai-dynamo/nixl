@@ -40,6 +40,7 @@ Architecture, backend plugin API, C++ style, Python API, telemetry, and tracing.
 - [NIXL Code Style](../../docs/CodeStyle.md): C++20, STL/Abseil, naming, class layout, formatting, error handling, logging, Doxygen, and Python docstrings.
 - [NIXL Doxygen Overview](../../docs/doxygen/nixl_doxygen.md): Doxygen architecture overview of agents, memory sections, backends, metadata exchange, etcd, and Redis.
 - [NIXL Architecture](../../docs/nixl.md): Architecture, agents, memory sections, backends, metadata exchange with etcd and Redis, and TOML configuration.
+- [NIXL Store Overview](../../docs/nixl_store.md): Distributed key-value storage over NIXL, including namespaces, placement, visibility and reclamation.
 - [NIXL Python API](../../docs/python_api.md): Python API features, installation, backend parameters and capabilities, QueryMem, UCX, and GDS.
 - [NIXL Telemetry System](../../docs/telemetry.md): Telemetry events, metrics, shared-memory buffer, Prometheus, prometheus_mp, DOCA exporters, and readers.
 - [NIXL Tracing System](../../docs/tracing.md): Span tracing with NVTX, Nsight Systems, sampling, backend plugins, and correlation.
@@ -57,6 +58,7 @@ Transfer backends, etcd metadata exchange, telemetry events and exporters, NIXLB
 - [UCX](../../fern/docs/pages/user-guide/backends/ucx.md): UCX transfer backend for high-performance VRAM and DRAM transfers via RDMA and TCP.
 - [Libfabric](../../fern/docs/pages/user-guide/backends/libfabric.md): Libfabric (OFI) network backend for VRAM-to-VRAM, VRAM-to-DRAM, and DRAM-to-DRAM transfers as an alternative to UCX.
 - [Mooncake](../../fern/docs/pages/user-guide/backends/mooncake.md): Mooncake Transfer Engine backend for VRAM and DRAM transfers in Mooncake-enabled deployments.
+- [NVCOMP](../../fern/docs/pages/user-guide/backends/nvcomp.md): Local lossless ANS compression and decompression for CUDA VRAM buffers.
 - [UCCL-P2P](../../fern/docs/pages/user-guide/backends/uccl.md): UCCL-P2P network backend for VRAM and DRAM transfers.
 - [DOCA GPUNetIO](../../fern/docs/pages/user-guide/backends/gpunetio.md): DOCA GPUNetIO backend for high-performance GPU-to-GPU transfers using GPUDirect Async.
 - [GPUDirect Storage](../../fern/docs/pages/user-guide/backends/gds.md): GPUDirect Storage backend for direct GPU-to-file transfers without CPU bounce buffers.
@@ -71,6 +73,9 @@ Transfer backends, etcd metadata exchange, telemetry events and exporters, NIXLB
 - [Metadata Exchange with etcd](../../fern/docs/pages/user-guide/etcd-metadata-exchange.md): Configure etcd-based distributed metadata exchange for NIXL agents -- key prefix scheme, watcher lifecycle, and Prometheus integration.
 - [Telemetry Guide](../../fern/docs/pages/user-guide/telemetry.md): Understanding NIXL's telemetry system -- event types, metrics, configuration, and monitoring with Prometheus.
 - [Logging Guide](../../fern/docs/pages/user-guide/logging.md): Configuring NIXL's logging -- verbosity, per-process log files, filename templates, size limits, and failure behavior.
+- [NIXL Store](../../fern/docs/pages/user-guide/nixl-store/index.md): NIXL Store is a distributed key-value store that uses NIXL to move data between applications.
+- [NIXL Store Architecture](../../fern/docs/pages/user-guide/nixl-store/architecture.md): How NIXL Store components coordinate placement, transfers and object lifetimes.
+- [NIXL Store Quick Start](../../fern/docs/pages/user-guide/nixl-store/quick-start.md): Start the services and store and read a value through the Python bindings.
 - [NIXLBench](../../fern/docs/pages/user-guide/benchmarking/nixlbench/index.md): A benchmarking tool for measuring NIXL data transfer performance across network and storage backends.
 - [Building NIXLBench](../../fern/docs/pages/user-guide/benchmarking/nixlbench/build.md): Build NIXLBench using Docker or natively from source with Meson.
 - [Using NIXLBench](../../fern/docs/pages/user-guide/benchmarking/nixlbench/usage.md): How to run NIXLBench benchmarks and troubleshoot common issues.
@@ -85,6 +90,7 @@ C++, Python, Rust, and Docker source builds, plus contribution guidance.
 - [NIXL C++ (Meson)](../../fern/docs/pages/user-guide/building-nixl/nixl-cpp.md): Build the NIXL C++ library from source using the Meson build system.
 - [Python Bindings](../../fern/docs/pages/user-guide/building-nixl/python-bindings.md): Build and install NIXL Python bindings from source.
 - [Rust Bindings](../../fern/docs/pages/user-guide/building-nixl/rust-bindings.md): Build NIXL Rust bindings from source using Meson or Cargo.
+- [NIXL Store Developer Guide](../../fern/docs/pages/development/nixl-store.md): Build, test and extend NIXL Store from source.
 - [Contribution Guide](../../fern/docs/pages/development/contribution-guide.md): How to contribute to the NIXL project -- development setup, code style guidelines, testing requirements, and the contribution process.
 
 ## Resources (Fern)
@@ -111,6 +117,9 @@ RDMA, GPU-initiated, and peer-to-peer transfer backends.
 - [Libfabric Plugin](../../src/plugins/libfabric/README.md): Libfabric OFI multi-rail RDMA backend with GPU Direct, EFA, Neuron, and NUMA-aware rails.
 - [Mooncake Backend Plugin](../../src/plugins/mooncake/README.md): Mooncake Transfer Engine backend for TCP, RDMA, CXL shared memory, and NVMe-oF transfers.
 - [UCCL Backend Plugin](../../src/plugins/uccl/README.md): UCCL P2P backend for RDMA, TCP, TCP-X, EFA, intranode transfers, and vLLM KV-cache disaggregation.
+
+## Local codec plugins
+- [NVCOMP Backend Plugin](../../src/plugins/nvcomp/README.md): Build options, transfer parameters, frame format, and a CUDA VRAM loopback example.
 
 ## Storage backend plugins
 File, block, object, and key-value storage backends.
@@ -178,6 +187,8 @@ CI jobs, crash debugging, GPU RDMA setup, tests, Conda builds, AWS testing, and 
 Public C++ headers and Python modules for agents, descriptors, backends, telemetry, and logging.
 - [nixlAgent (nixl.h)](../../src/api/cpp/nixl.h): Declares nixlAgent for backends, memory registration, transfers, memory views, notifications, and peer and etcd metadata.
 - [Descriptors (nixl_descriptors.h)](../../src/api/cpp/nixl_descriptors.h): Declares nixlBasicDesc, nixlStrideDesc, nixlBlobDesc, nixlRemoteDesc, nixlDescList, and descriptor-list aliases.
+- [Transfer completion monitor (nixl_monitor.h)](../../src/api/cpp/nixl_monitor.h) covers `waitAny()`, `waitAll()` and event loop integration.
+- [Notification callbacks (nixl_notif.h)](../../src/api/cpp/nixl_notif.h): Declares nixlNotifCallback, the interface that receives notifications routed by byte prefix.
 - [nixlAgentConfig (nixl_params.h)](../../src/api/cpp/nixl_params.h): Declares nixlAgentConfig for progress and listener threads, synchronization, telemetry, and etcd.
 - [Core types (nixl_types.h)](../../src/api/cpp/nixl_types.h): Declares nixl_mem_t, nixl_xfer_op_t, nixl_status_t, nixl_thread_sync_t, nixl_backend_capability_t, nixlAgentOptionalArgs, nixlMemViewH, and nixlXferTelemetry.
 - [Backend auxiliary types (backend_aux.h)](../../src/api/cpp/backend/backend_aux.h): Declares nixlBackendInitParams, nixlBackendOptionalArgs, nixlBackendReqH, nixlBackendMD, nixlMetaDesc, and nixlMetaStrideDescList.
@@ -185,6 +196,6 @@ Public C++ headers and Python modules for agents, descriptors, backends, telemet
 - [nixlBackendPlugin (backend_plugin.h)](../../src/api/cpp/backend/backend_plugin.h): Declares nixlBackendPlugin, creator template, plugin API, and dynamic loading entry points.
 - [nixlTelemetryExporter (telemetry_exporter.h)](../../src/api/cpp/telemetry/telemetry_exporter.h): Declares nixlTelemetryExporter, exporter initialization, batch hooks, and bind-failure handling.
 - [nixlTelemetryPlugin (telemetry_plugin.h)](../../src/api/cpp/telemetry/telemetry_plugin.h): Declares nixlTelemetryPlugin, exporter creator, plugin API, and dynamic loading entry points.
-- [Python package exports (__init__.py)](../../src/api/python/__init__.py): Re-exports nixl_agent, nixl_agent_config, nixl_backend_handle, nixl_prepped_dlist_handle, nixl_xfer_handle, nixl_thread_sync_t, and DEFAULT_COMM_PORT.
+- [Python package exports (__init__.py)](../../src/api/python/__init__.py): Re-exports nixl_agent, nixl_agent_config, nixl_backend_handle, nixl_completion_monitor, nixl_notification_monitor, nixl_prepped_dlist_handle, nixl_xfer_handle, nixl_thread_sync_t, and DEFAULT_COMM_PORT.
 - [Python nixl_agent API (_api.py)](../../src/api/python/_api.py): Implements nixl_agent, configuration, descriptor helpers, memory registration, transfers, notifications, and metadata.
 - [Python logging (logging.py)](../../src/api/python/logging.py): Configures Python logging, get_logger, NIXL_LOG_LEVEL, and NIXL_DEBUG_LOGGING.

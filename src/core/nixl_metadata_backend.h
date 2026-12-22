@@ -74,6 +74,7 @@ public:
      */
     [[nodiscard]] virtual bool
     usesThread() const {
+        // TODO: Remove this function once all metadata backends use the I/O thread.
         return false;
     }
 

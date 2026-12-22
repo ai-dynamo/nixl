@@ -21,6 +21,7 @@
 #include "ucx_thread_pool_engine.h"
 #include "ucx_backend_req.h"
 #include "ucx_sgl.h"
+#include "backend/backend_xfer_descs.h"
 #include "common/nixl_log.h"
 #include "serdes/serdes.h"
 #include "common/backend.h"
@@ -29,10 +30,12 @@
 #include "tracing/backend_trace.h"
 
 #include <array>
+#include <absl/cleanup/cleanup.h>
 #include <bit>
 #include <cstdint>
 #include <optional>
 #include <string.h>
+#include <utility>
 #include "absl/strings/str_split.h"
 
 #include "device/device_memview.h"
@@ -69,17 +72,40 @@ sglEnabledFromConfig([[maybe_unused]] ucp_err_handling_mode_t err_handling_mode)
 errHandlingModeFromParams(const nixl_b_params_t *custom_params) {
     const auto opt = nixl::getBackendParamOptional<std::string>(
         custom_params, std::string(nixl_ucx_err_handling_param_name));
-    return opt ? ucx_err_mode_from_string(*opt) : nixl_ucx_default_err_handling_mode;
+    return opt ? ucx_err_mode(ucx_err_mode_from_string(*opt)) : ucx_err_mode();
 }
 
+// The descriptors go straight to the SGL, so the capability follows the SGL offload
 [[nodiscard]] nixl_backend_capability_t
-stridedCapabilities([[maybe_unused]] const nixlBackendInitParams &init_params) {
-#ifdef HAVE_UCX_SGL_API
-    if (sglEnabledFromConfig(errHandlingModeFromParams(init_params.customParams))) {
-        return nixl_backend_capability_t::STRIDED_LOCAL_WRITE;
+rawDescsCapability(const nixl_b_params_t *custom_params,
+                   std::optional<ucs_memory_type_t> required_device_type) {
+    if (required_device_type) {
+        return nixl_backend_capability_t::NONE;
     }
-#endif
-    return nixl_backend_capability_t::NONE;
+    return sglEnabledFromConfig(errHandlingModeFromParams(custom_params)) ?
+        nixl_backend_capability_t::PREP_RAW_DESCS :
+        nixl_backend_capability_t::NONE;
+}
+
+/**
+ * @brief Device API from params, disabled by device_api=none
+ */
+[[nodiscard]] bool
+deviceApiEnabledFromParams(const nixl_b_params_t *custom_params) {
+    const auto opt = nixl::getBackendParamOptional<std::string>(
+        custom_params, std::string(nixl_ucx_device_api_param_name));
+    if (!opt) {
+        return true;
+    }
+
+    if (*opt != "none") {
+        nixl::throwRuntimeError("unsupported ",
+                                nixl_ucx_device_api_param_name,
+                                " value '",
+                                *opt,
+                                "'; only 'none' is supported");
+    }
+    return false;
 }
 } // namespace
 
@@ -88,7 +114,8 @@ stridedCapabilities([[maybe_unused]] const nixlBackendInitParams &init_params) {
  *****************************************/
 
 std::unique_ptr<nixlUcxEngine>
-nixlUcxEngine::create(const nixlBackendInitParams &init_params) {
+nixlUcxEngine::create(const nixlBackendInitParams &init_params,
+                      std::optional<ucs_memory_type_t> required_device_type) {
     nixlUcxEngine *engine;
     const size_t num_threads =
         nixl::getBackendParamDefaulted(init_params.customParams, "num_threads", 0u);
@@ -103,31 +130,49 @@ nixlUcxEngine::create(const nixlBackendInitParams &init_params) {
             nixl::throwRuntimeError(
                 "num_threads is not supported with device_proxy=true; use proxy_thread_count");
         }
+        if (required_device_type) {
+            nixl::throwRuntimeError(
+                "A required device memory type is not supported with device_proxy=true");
+        }
+        if (!deviceApiEnabledFromParams(init_params.customParams)) {
+            nixl::throwRuntimeError(nixl_ucx_device_api_param_name,
+                                    "=none is not supported with device_proxy=true");
+        }
         engine = new nixl::ucx::proxyEngine(init_params, proxy_config);
     } else if (num_threads > 0) {
-        engine = new nixlUcxThreadPoolEngine(init_params, num_threads);
+        engine = new nixlUcxThreadPoolEngine(init_params, num_threads, required_device_type);
     } else if (init_params.enableProgTh) {
-        engine = new nixlUcxThreadEngine(init_params);
+        engine = new nixlUcxThreadEngine(init_params, 0, required_device_type);
     } else {
-        engine = new nixlUcxEngine(init_params);
+        engine = new nixlUcxEngine(
+            init_params, 0, nixl_backend_capability_t::NONE, required_device_type);
     }
     return std::unique_ptr<nixlUcxEngine>(engine);
 }
 
-nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params, size_t num_dedicated_workers)
+nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
+                             size_t num_dedicated_workers,
+                             nixl_backend_capability_t extra_capabilities,
+                             std::optional<ucs_memory_type_t> required_device_type)
     : nixlBackendEngine(&init_params,
                         nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::LOCAL |
                             nixl_backend_capability_t::NOTIF |
                             nixl_backend_capability_t::TRACE_CONTEXT |
-                            stridedCapabilities(init_params)),
+                            nixl_backend_capability_t::NOTIF_CALLBACK |
+                            rawDescsCapability(init_params.customParams, required_device_type) |
+                            extra_capabilities),
+      requiredDeviceType_(required_device_type),
       errHandlingMode_(errHandlingModeFromParams(init_params.customParams)),
       sharedWorkerIndex_(1),
-      sglEnabled_(sglEnabledFromConfig(errHandlingMode_)),
+      sglEnabled_(supportsCapability(nixl_backend_capability_t::PREP_RAW_DESCS)),
+      deviceApiEnabled_(deviceApiEnabledFromParams(init_params.customParams)),
       traceSink_(init_params.traceSink) {
+    NIXL_DEBUG << "UCX error handling mode " << ucx_err_mode_to_string(errHandlingMode_);
     std::vector<std::string> devs; /* Empty vector */
     nixl_b_params_t *custom_params = init_params.customParams;
 
-    if (const auto opt = nixl::getBackendParamOptional<std::string>(custom_params, "device_list")) {
+    if (const auto opt = nixl::getBackendParamOptional<std::string>(custom_params, "device_list");
+        opt && !opt->empty()) {
         devs = absl::StrSplit(*opt, ", ");
     }
 
@@ -138,7 +183,12 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params, size_t nu
     numSharedWorkers_ = num_workers - num_dedicated_workers;
 
     const size_t num_device_channels =
-        nixl::getBackendParamDefaulted(custom_params, "ucx_num_device_channels", 4u);
+        nixl::getBackendParamDefaulted(custom_params,
+                                       std::string(nixl_ucx_num_device_channels_param_name),
+                                       nixl_ucx_default_num_device_channels);
+    if (num_device_channels == 0) {
+        nixl::throwRuntimeError(nixl_ucx_num_device_channels_param_name, " must be at least 1");
+    }
 
     nixl_ucx_vram_memtype_hint_t vram_memtype_hint_policy = nixl_ucx_vram_memtype_hint_t::AUTO;
     if (const auto opt = nixl::getBackendParamOptional<std::string>(
@@ -149,17 +199,28 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params, size_t nu
     const auto engine_config =
         nixl::getBackendParamDefaulted(custom_params, "engine_config", std::string());
 
+    // Dedicated threads progress their workers concurrently with the agent's calls into them
+    // (connect, rkey unpack, disconnect) under any agent lock mode.
+    // TODO: remove once access to dedicated workers is properly serialized.
+    const nixl_thread_sync_t sync_mode = (num_dedicated_workers > 0) ?
+        nixl_thread_sync_t::NIXL_THREAD_SYNC_RW :
+        init_params.syncMode;
+
     uc = std::make_unique<nixlUcxContext>(devs,
                                           init_params.enableProgTh,
                                           num_workers,
-                                          init_params.syncMode,
+                                          sync_mode,
                                           num_device_channels,
                                           engine_config,
                                           localAgent,
                                           vram_memtype_hint_policy,
-                                          errHandlingMode_);
+                                          errHandlingMode_,
+                                          deviceApiEnabled_,
+                                          requiredDeviceType_);
 
-    uc->warnAboutHardwareSupportMismatch();
+    if (!requiredDeviceType_) {
+        uc->warnAboutHardwareSupportMismatch();
+    }
 
     workers_.reserve(num_workers);
     for (size_t i = 0; i < numSharedWorkers_; i++) {
@@ -247,24 +308,35 @@ nixl_status_t nixlUcxEngine::loadRemoteConnInfo (const std::string &remote_agent
 /****************************************
  * Memory management
 *****************************************/
-nixl_status_t nixlUcxEngine::registerMem (const nixlBlobDesc &mem,
-                                          const nixl_mem_t &nixl_mem,
-                                          nixlBackendMD* &out)
-{
-    auto priv = std::make_unique<nixlUcxPrivateMetadata>();
-
-    // TODO: Add nixl_mem check?
-    const int ret = uc->memReg((void*) mem.addr, mem.len, priv->mem, nixl_mem);
-    if (ret) {
+nixl_status_t
+nixlUcxEngine::registerMem(const nixlBlobDesc &mem,
+                           const nixl_mem_t &nixl_mem,
+                           nixlBackendMD *&out) {
+    out = nullptr;
+    try {
+        if (requiredDeviceType_) {
+            const auto status = nixl::ucx::validateMemoryDescriptor(mem, nixl_mem);
+            if (status != NIXL_SUCCESS) {
+                return status;
+            }
+        }
+        auto priv = std::make_unique<nixlUcxPrivateMetadata>();
+        if (uc->memReg(reinterpret_cast<void *>(mem.addr), mem.len, priv->mem, nixl_mem) != 0) {
+            return NIXL_ERR_BACKEND;
+        }
+        auto rollback = absl::MakeCleanup([&]() noexcept { uc->memDereg(priv->mem); });
+        priv->rkeyStr = uc->packRkey(priv->mem);
+        if (priv->rkeyStr.empty()) {
+            return NIXL_ERR_BACKEND;
+        }
+        std::move(rollback).Cancel();
+        out = priv.release();
+        return NIXL_SUCCESS;
+    }
+    catch (const std::exception &error) {
+        NIXL_ERROR << "Memory registration failed: " << error.what();
         return NIXL_ERR_BACKEND;
     }
-    priv->rkeyStr = uc->packRkey(priv->mem);
-
-    if (priv->rkeyStr.empty()) {
-        return NIXL_ERR_BACKEND;
-    }
-    out = priv.release();
-    return NIXL_SUCCESS;
 }
 
 nixl_status_t nixlUcxEngine::deregisterMem (nixlBackendMD* meta)
@@ -307,6 +379,10 @@ nixl_status_t
 nixlUcxEngine::internalMDHelper (const nixl_blob_t &blob,
                                  const std::string &agent,
                                  nixlBackendMD* &output) {
+    output = nullptr;
+    if (blob.empty()) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
     try {
         const auto it = remoteConnMap.find(agent);
 
@@ -325,7 +401,7 @@ nixlUcxEngine::internalMDHelper (const nixl_blob_t &blob,
             it->second, makePublicMetadataRkeys(it->second, workers_.size(), blob.data()));
         return NIXL_SUCCESS;
     }
-    catch (const std::runtime_error &e) {
+    catch (const std::exception &e) {
         NIXL_ERROR << e.what();
         return NIXL_ERR_BACKEND;
     }
@@ -345,6 +421,17 @@ nixl_status_t nixlUcxEngine::loadRemoteMD (const nixlBlobDesc &input,
                                            const std::string &remote_agent,
                                            nixlBackendMD* &output)
 {
+    output = nullptr;
+    // Stock UCX registers a zero-length DRAM_SEG and packs a key for it. Rejecting
+    // that descriptor here fails the whole metadata import, including real buffers.
+    if (requiredDeviceType_) {
+        if (!nixl::ucx::validMemoryRange(input.addr, input.len)) {
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        if (nixl_mem != DRAM_SEG && nixl_mem != VRAM_SEG) {
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
+    }
     return internalMDHelper(input.metaInfo, remote_agent, output);
 }
 
@@ -480,22 +567,19 @@ nixl_status_t nixlUcxEngine::estimateXferCost (const nixl_xfer_op_t &operation,
     err_margin = std::chrono::microseconds(0);
 
     if (local.descCount() == 0) {
+#ifdef HAVE_UCX_SGL_API
+        if (sglEnabled_) {
+            // A request prepared from an index merge has its blocks only in the SGL
+            return int_handle->getSgl()->estimateCost(worker_id, duration, err_margin, method);
+        }
+#endif
         // Nothing to do, use a default value
         method = nixl_cost_t::ANALYTICAL_BACKEND;
         return NIXL_SUCCESS;
     }
 
-    const auto strides = local.strides();
-    auto next_stride = strides.begin();
     for (int i = 0; i < local.descCount(); i++) {
-        size_t lsize = local[i].len;
-        if (next_stride != strides.end() && next_stride->descIdx == static_cast<size_t>(i)) {
-            if (__builtin_mul_overflow(lsize, next_stride->count, &lsize)) {
-                NIXL_ERROR << "Strided descriptor " << i << " length overflows";
-                return NIXL_ERR_INVALID_PARAM;
-            }
-            ++next_stride;
-        }
+        const size_t lsize = local[i].len;
         const size_t rsize = remote[i].len;
 
         const auto lmd = static_cast<nixlUcxPrivateMetadata *>(local[i].metadataP);
@@ -531,23 +615,42 @@ nixlUcxEngine::prepXferSgl(const nixl_meta_dlist_t &local,
     NIXL_ASSERT(local.descCount() == remote.descCount());
 
     const auto int_handle = static_cast<nixlUcxBackendReqH *>(handle);
-    int_handle->sgl.emplace(local, remote, int_handle->getWorkerId(), 0, local.descCount());
+    int_handle->getSgl().emplace(local, remote, int_handle->getWorkerId());
     return NIXL_SUCCESS;
 }
 
-nixl_status_t
-nixlUcxEngine::sendXferSgl(nixl_xfer_op_t operation, nixlBackendReqH *handle) const {
-    const auto int_handle = static_cast<nixlUcxBackendReqH *>(handle);
-    NIXL_ASSERT(int_handle->sgl);
-    auto &sgl = *int_handle->sgl;
+nixlXferPrepResult
+nixlUcxEngine::prepXfer(nixl_xfer_op_t operation,
+                        const nixlXferDescs &descs,
+                        const std::string &remote_agent,
+                        nixlBackendReqH *&handle,
+                        const nixl_opt_b_args_t *opt_args) const {
+    const size_t worker_id = getSharedWorkerId(opt_args);
+    auto int_handle = std::make_unique<nixlUcxBackendReqH>(getSharedWorker(worker_id).get());
+    auto &sgl = int_handle->getSgl().emplace(descs.maxCount());
+    const auto result = sgl.fill(descs, worker_id);
+    if (result.status == NIXL_SUCCESS) {
+        handle = int_handle.release();
+    }
+    return result;
+}
 
-    const ucx_connection_ptr_t &conn = sgl.conn();
+nixl_status_t
+nixlUcxEngine::sendXferSgl(nixl_xfer_op_t operation,
+                           nixlBackendReqH *handle,
+                           size_t offset,
+                           size_t count) const {
+    const auto int_handle = static_cast<nixlUcxBackendReqH *>(handle);
+    const auto &sgl = int_handle->getSgl();
+    NIXL_ASSERT(sgl);
+
+    const ucx_connection_ptr_t &conn = sgl->conn();
 
     auto &ep = conn->getEp(int_handle->getWorkerId());
     int_handle->init(conn, *ep);
 
     nixlUcxReq req;
-    const nixl_status_t post_ret = sgl.post(operation, *ep, req);
+    const nixl_status_t post_ret = sgl->post(operation, *ep, req, offset, count);
     if (int_handle->append(post_ret, req) != NIXL_SUCCESS) {
         return post_ret;
     }
@@ -573,10 +676,7 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
 
 #ifdef HAVE_UCX_SGL_API
     if (sglEnabled_) {
-        if (!int_handle->sgl) {
-            int_handle->sgl.emplace(local, remote, worker_id, start_idx, end_idx);
-        }
-        return sendXferSgl(operation, handle);
+        return sendXferSgl(operation, handle, start_idx, end_idx - start_idx);
     }
 #endif
 
@@ -668,14 +768,25 @@ nixlUcxEngine::postXfer(const nixl_xfer_op_t &operation,
                            int_handle->traceExecution);
     }
     int_handle->setNotif(std::move(notif));
+    int_handle->setCallback(opt_args ? opt_args->callback : nullptr);
 
-    ret = sendXferRange(operation, local, remote, remote_agent, handle, 0, lcnt);
-    if (ret != NIXL_SUCCESS) {
-        return ret;
+    size_t count = lcnt;
+#ifdef HAVE_UCX_SGL_API
+    if (sglEnabled_) {
+        count = int_handle->getSgl()->size();
+    }
+#endif
+    ret = sendXferRange(operation, local, remote, remote_agent, handle, 0, count);
+    if (ret == NIXL_SUCCESS) {
+        recordPhase(traceSink_, nixl_trace_phase_t::WIRE_SUBMITTED, *int_handle);
+        ret = int_handle->hasPendingRequests() ? NIXL_IN_PROG : int_handle->status();
     }
 
-    recordPhase(traceSink_, nixl_trace_phase_t::WIRE_SUBMITTED, *int_handle);
-    return int_handle->hasPendingRequests() ? NIXL_IN_PROG : int_handle->status();
+    if (ret < 0) {
+        int_handle->setCallback(nullptr);
+    }
+
+    return ret;
 }
 
 nixl_status_t nixlUcxEngine::checkXfer (nixlBackendReqH* handle) const
@@ -840,7 +951,9 @@ nixlUcxEngine::notifAmCb(void *arg, const void *header,
                                         notif.traceExecution);
     }
 
-    engine->appendNotif(std::move(notif.agent), std::move(notif.msg));
+    if (!engine->deliverNotif(notif.agent, notif.msg)) {
+        engine->appendNotif(std::move(notif.agent), std::move(notif.msg));
+    }
     return UCS_OK;
 }
 
@@ -876,6 +989,9 @@ nixl_status_t
 nixlUcxEngine::prepMemView(const nixl_remote_meta_dlist_t &dlist,
                            nixlMemViewH &mvh,
                            const nixl_opt_b_args_t *opt_args) const {
+    if (requiredDeviceType_) {
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
     return prepMemViewImpl(dlist, mvh, opt_args, "remote");
 }
 
@@ -883,6 +999,9 @@ nixl_status_t
 nixlUcxEngine::prepMemView(const nixl_meta_dlist_t &dlist,
                            nixlMemViewH &mvh,
                            const nixl_opt_b_args_t *opt_args) const {
+    if (requiredDeviceType_) {
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
     return prepMemViewImpl(dlist, mvh, opt_args, "local");
 }
 
@@ -892,6 +1011,12 @@ nixlUcxEngine::prepMemViewImpl(const DlistT &dlist,
                                nixlMemViewH &mvh,
                                const nixl_opt_b_args_t *opt_args,
                                const char *kind) const {
+    if (!deviceApiEnabled_) {
+        NIXL_ERROR << "Cannot prepare " << kind
+                   << " memory view: UCX device API is disabled (device_api=none)";
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
+
     nixl::deviceOps *ops = nixl::getDeviceOps();
     if (ops == nullptr) {
         NIXL_ERROR << "No device operations implementation is loaded";
@@ -911,7 +1036,7 @@ nixlUcxEngine::prepMemViewImpl(const DlistT &dlist,
     // Device code takes the backend handle out of a tagged wrapper: the tag picks the
     // implementation at run time, or checks a mode a caller fixed at compile time.
     const nixl_status_t status =
-        nixl::deviceMemViewAllocate(*ops, nixl_device_exec_mode_t::UCX_DIRECT, backend_mvh, mvh);
+        nixl::deviceMemViewAllocate(*ops, nixl::gpu::exec_mode_t::UCX_DIRECT, backend_mvh, mvh);
     if (status != NIXL_SUCCESS) {
         nixl::ucx::releaseMemList(backend_mvh);
     }
