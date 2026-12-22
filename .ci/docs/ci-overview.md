@@ -53,12 +53,12 @@ All files below live in `.github/workflows/`.
 ### AWS NIXL Validation (`aws_efa_validation.yml`)
 - **Trigger:** same as above — `push` to `main` / `pull-request/<n>`.
 - **What it does:** Runs the AWS EFA validation test suite (`run_aws_tests`) against AWS infrastructure.
-- **Automatic on every PR:** Yes.
+- **Automatic on every PR:** Only when the PR's components include `all`, so a docs-only PR skips it (see [GitHub Actions path filtering](#github-actions-workflows-1)). Every push to `main` runs it.
 
 ### Clang Format Check (`clang-format.yml`)
 - **Trigger:** `pull_request`.
 - **What it does:** Runs `clang-format-19` over the C/C++ lines changed in the PR (excluding `examples/device/ep` and `runtime/ep`) and fails on formatting violations.
-- **Automatic on every PR:** Yes.
+- **Automatic on every PR:** Only when the PR touches `all`, `ci` or `nixl_store`, so a docs-only PR skips it (see [GitHub Actions path filtering](#github-actions-workflows-1)).
 
 ### Copyright Checks (`copyright-checks.yml`)
 - **Trigger:** `pull_request`.
@@ -73,7 +73,7 @@ All files below live in `.github/workflows/`.
 ### Python Checks (`python-checks.yml`)
 - **Trigger:** `pull_request`.
 - **What it does:** Runs `.ci/scripts/check_prints.sh` against `./src`, `./test`, `./benchmark`, `./examples/python` to flag stray `print()` calls.
-- **Automatic on every PR:** Yes.
+- **Automatic on every PR:** Only when the PR touches `all`, `ci` or `nixl_store`, so a docs-only PR skips it (see [GitHub Actions path filtering](#github-actions-workflows-1)).
 
 ### NIXL Store Checks (`store-checks.yml`)
 - **Trigger:** `pull_request` and `push` to `main`, only when `runtime/store/**`, `src/bindings/rust/**` (the Store builds `nixl-sys` from it) or the workflow file itself change.
@@ -189,8 +189,8 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
   - `nixl-ci-cmx` — `.ci/jenkins/lib/test-cmx-matrix.yaml` (DOCA_MEMOS smoke test against mocks, in the job container)
   - `nixl-ci-dl-gpu` — `.ci/jenkins/lib/test-dl-matrix.yaml` (dlcluster.nvidia.com; requests 2 GPUs (`--gres=gpu:2`) rather than a whole node)
   - `nixl-ci-dl-gpu-ep` — `.ci/jenkins/lib/test-dl-ep-matrix.yaml` (NIXL EP tests on dlcluster.nvidia.com)
-  - `nixl-ci-gpu-vr` — `.ci/jenkins/lib/test-vr-matrix.yaml` (same tests as `nixl-ci-dl-gpu`, on the Vera Rubin `vrnvl72` partition / `rubin` account; requests 2 GPUs (`--gres=gpu:2`) rather than a whole node, so it can run on a partly used node of the busy partition; nodes with a differing configuration are excluded via `SLURM_EXCLUDE`)
-  - `nixl-ci-gpu-vr-ep` — `.ci/jenkins/lib/test-vr-ep-matrix.yaml` (the Vera Rubin twin of `nixl-ci-dl-gpu-ep`: NIXL EP native and vLLM tests on the `vrnvl72` partition / `rubin` account, with Triton pointed at the image's CUDA ptxas (`TRITON_PTXAS_BLACKWELL_PATH`) since its bundled one cannot target Rubin (sm_107); requests 4 GPUs (`--gres=gpu:4`) for the four EP ranks and excludes nodes with a differing configuration via `SLURM_EXCLUDE`. Shares the EP base/build_helper images with `nixl-ci-dl-gpu-ep`)
+  - `nixl-ci-gpu-vr` — `.ci/jenkins/lib/test-vr-matrix.yaml` (same tests as `nixl-ci-dl-gpu`, on the Vera Rubin `vrnvl72` partition / `rubin` account; requests 2 GPUs (`--gres=gpu:2`) rather than a whole node, so it can run on a partly used node of the busy partition; only nodes with the `IMEX` Slurm feature are used (`SLURM_CONSTRAINT`), as a proxy for a working NVLink fabric, which the UCX GPU device API tests need)
+  - `nixl-ci-gpu-vr-ep` — `.ci/jenkins/lib/test-vr-ep-matrix.yaml` (the Vera Rubin twin of `nixl-ci-dl-gpu-ep`: NIXL EP native and vLLM tests on the `vrnvl72` partition / `rubin` account, with Triton pointed at the image's CUDA ptxas (`TRITON_PTXAS_BLACKWELL_PATH`) since its bundled one cannot target Rubin (sm_107); requests 4 GPUs (`--gres=gpu:4`) for the four EP ranks and, like `nixl-ci-gpu-vr`, only uses nodes with the `IMEX` Slurm feature (`SLURM_CONSTRAINT`). Shares the EP base/build_helper images with `nixl-ci-dl-gpu-ep`)
   - `nixl-ci-build-wheel` — `.ci/jenkins/lib/build-wheel-matrix.yaml`
   - `nixl-ci-test-sanitizers` — `.ci/jenkins/lib/test-sanitizer-matrix.yaml` (ASan/UBSan + TSan)
   - `nixl-ci-build-container-pr` — `.ci/jenkins/lib/build-container-pr-matrix.yaml`
@@ -324,13 +324,20 @@ always means "run every job".
 
 | Component | Covers | Why |
 |---|---|---|
-| `docs` | `docs/**`, `fern/**`, `.ci/docs/**` (this file), `skills/**` and its `.agents/skills` and `.claude/skills` symlinks, and `*.md` anywhere a more specific entry does not claim it, i.e. the root-level `ATTRIBUTIONS-*.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `SECURITY.md` | a docs-only PR runs no Jenkins job; Markdown inside `src/`, `examples/` etc. stays with `all` because those entries are more specific |
+| `docs` | `docs/**`, `fern/**`, `.ci/docs/**` (this file), `skills/**` and its `.agents/skills` and `.claude/skills` symlinks, the registered nested README paths, and `*.md` anywhere a more specific entry does not claim it | a docs-only PR runs no Jenkins job; the nested README entries override their enclosing code subtrees, while other Markdown inside code subtrees keeps its component |
 | `ci` | `.github/**`, `.ci/path-filters.yaml`, the pre-commit/GitHub-Actions-only scripts `check_path_filters.py` and `check_prints.sh`, the queue monitor's `slurm-queue-monitor-matrix.yaml` and `slurm-queue-monitor.py`, and the root repo, lint and review configs (`.clang-format`, `.clang-tidy`, `.coderabbit.yaml`, `.codespellrc`, `.gitignore`, `.pre-commit-config.yaml`, `CODEOWNERS`) | no Jenkins PR job reads these files, so a Jenkins run tests nothing they change; GitHub Actions run them, and only the standalone `nixl-ci-queue-monitor` reads its two files. The rest of `.ci/` stays in `all` (PR jobs use it), and so do files only nightly jobs read, and `.gitlab/**` (the build and test scripts the Jenkins matrices run) |
-| `nixl_store` | `runtime/store/**`, `.github/workflows/store-checks.yml`, `.gitlab/test_store_smoke.sh` | runs the non-GPU job, including its Store smoke step |
-| `all` | one entry per top-level directory and root file, plus `/README.md` | runs every job; the root README is pulled back out of `docs` because `pyproject.toml` embeds it in the wheel, so renaming or deleting it must build on main |
+| `nixl_store` | `runtime/store/**`, `.github/workflows/store-checks.yml`, `.gitlab/test_store_smoke.sh` | runs the non-GPU job, including its Store smoke step; the registered documentation READMEs select `docs`, while the benchmark and Python bindings packaging READMEs retain `nixl_store` |
+| `all` | one entry per top-level directory and root file, plus explicit root, nixl-meta and Rust example README entries | runs every job; packaging READMEs retain build coverage, including kvbench through `benchmark/**` |
 
 `CODEOWNERS` routes `.ci/path-filters.yaml` to `@ai-dynamo/nixl-devops` on
 purpose: maintainers author the entries and DevOps approve them.
+
+Before classifying Markdown as documentation-only, inspect packaging and build
+consumers, including manifest templates, generated or copied inputs, workspace
+inheritance, and implicit conventions such as Cargo's package README discovery.
+`AGENTS.md` records this rule and the packaging exceptions; `CLAUDE.md` imports
+that shared guidance. Check winning components with `components_for`, because
+the registration hook alone only proves a file matches some entry.
 
 ### Registering a path
 
@@ -389,8 +396,8 @@ run.
 
 | PR touches | Component set | Runs | Statuses |
 |---|---|---|---|
-| `docs/...` or `CONTRIBUTING.md` only | `docs` | nothing | 10 green "Skipped by path filter: PR touches docs", `blossom-ci` green `NIXL CI ended: ran 0/10 jobs (docs)` |
-| `runtime/store/...` only | `nixl_store` | non-GPU job, including Store smoke | other 9 jobs skipped |
+| `docs/...`, `CONTRIBUTING.md` or a registered documentation README only | `docs` | nothing | 10 green "Skipped by path filter: PR touches docs", `blossom-ci` green `NIXL CI ended: ran 0/10 jobs (docs)` |
+| Store code or a Store packaging README only | `nixl_store` | non-GPU job, including Store smoke | other 9 jobs skipped |
 | `runtime/store/...` + core code | `nixl_store`, `all` | all 10, including Store smoke | as before |
 | root `README.md` only | `all` (`/README.md`) | all 10 | as before |
 | `docs/...` + `src/core/...` | `docs`, `all` | all 10 | as before |
@@ -431,6 +438,56 @@ the `run = ...; skip = []` line. The reason also reaches the PR: the final
 (truncated to 140 characters) and the build description carries
 `| components: <components>[; <reason>]`, so a silent fallback is visible
 without opening the console.
+
+### GitHub Actions workflows
+
+The same map gates GitHub Actions jobs. The reusable workflow
+`.github/workflows/changes.yml` (`workflow_call`, output `components`, a JSON
+array) lists the PR's files through the GitHub API (`pulls/<n>/files`, old and
+new names of renames both counted), pipes them to
+`check_path_filters.py --components` and prints each decision in its log.
+`pull_request` events use the PR number from the event; a `push` to
+`pull-request/<n>` takes `<n>` from the branch name. A gated workflow calls it
+and puts an `if:` on its jobs, the Actions counterpart of the dispatcher's
+`leafJobs` table:
+
+```yaml
+jobs:
+  changes:
+    uses: ./.github/workflows/changes.yml
+  my-job:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' ||
+        contains(fromJSON(needs.changes.outputs.components), 'all') ||
+        contains(fromJSON(needs.changes.outputs.components), 'docs')) }}
+```
+
+| Workflow | Runs on components |
+|---|---|
+| `clang-format`, `python-checks` | `all`, `ci`, `nixl_store` |
+| `aws_efa_validation` | `all` |
+
+A job skipped by `if:` reports as skipped, which satisfies a required check.
+`pre-commit`, `copyright-checks` and `pr-size-check` always run, as they cover
+every file type. `fern-check`, `fern-preview` and `store-checks` keep their
+native `paths:` lists, and `build_validation`, `blossom-ci`,
+`external_contributor` and `request-nvskills-ci` are not filtered.
+
+`changes.yml` is built to fail open. Every step in it is `continue-on-error`
+and a final step turns an empty result into `["all"]`, because a failed
+`needs` job would make its dependents skip, and a skipped job satisfies a
+required check. The `needs.changes.result != 'success'` term in each caller's
+`if:` covers what a step cannot: a timeout, a cancelled run or a lost runner
+of `changes` itself still runs the job. The output is `["all"]` for the PR
+label `ci:full` (it counts from the next push or re-run, as the label alone
+triggers no workflow), a PR of 3000 or more changed files (the API's listing
+cap), a PR whose head is no longer the commit under test (a push landed
+mid-run, so the file list may not match), a push to `main` or to a branch
+that is not `pull-request/<n>`, any
+other event (manual, scheduled), an empty file list, and any error (GitHub
+API, checkout, Python, malformed YAML). Unlike the dispatcher it does not read
+the YAML at a pinned ref: it reads the copy in the checked-out commit, so a PR
+that edits `path-filters.yaml` is filtered by its own edit.
 
 ## Slurm job naming
 
