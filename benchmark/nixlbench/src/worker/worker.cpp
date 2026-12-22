@@ -189,6 +189,11 @@ xferBenchWorker::getName() const {
     return name;
 }
 
+xferBenchRT &
+xferBenchWorker::getRT() {
+    return *rt;
+}
+
 bool
 xferBenchWorker::isMasterRank() {
     return (0 == rt->getRank());
