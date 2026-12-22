@@ -36,6 +36,7 @@ if "runtime.etcd_rt" not in sys.modules:
     sys.modules["runtime.etcd_rt"] = _etcd_stub
 
 import test.custom_traffic_perftest as ctp  # noqa: E402
+import test.sequential_custom_traffic_perftest as sequential  # noqa: E402
 from test.traffic_pattern import TrafficPattern  # noqa: E402
 
 
@@ -149,26 +150,54 @@ def test_mark_recv_bufs_unwritten():
         )
 
 
-def test_mark_all_recv_bufs_unwritten_marks_before_the_barrier(monkeypatch):
-    # Receive descriptors are shared before marking, so every rank has to
-    # finish marking before any sender may write; otherwise the marker could
-    # overwrite delivered data.
-    bufs = [
-        [torch.zeros(16, dtype=torch.uint8), None],
-        [None, torch.zeros(16, dtype=torch.uint8)],
+def test_sequential_verifies_before_reusing_the_receive_buffer(monkeypatch):
+    # Rank 2 receives into the same bytes, first from 0, then from 1.
+    shared = torch.zeros(16, dtype=torch.uint8)
+    patterns = [
+        _pattern([[0, 0, 16], [0, 0, 0], [0, 0, 0]]),
+        _pattern([[0, 0, 0], [0, 0, 16], [0, 0, 0]]),
     ]
+    state = sequential.RunState(
+        tp_handles=[[], []],
+        storage_read_handles=[[], []],
+        storage_write_handles=[[], []],
+        tp_bufs=[([], [shared, None, None]), ([], [None, shared, None])],
+        results={"metadata": {"iters": [{}]}},
+    )
     seen = []
 
-    def barrier(*args, **kwargs):
-        seen.append([b.clone() for tp in bufs for b in tp if b is not None])
+    def barrier(ranks=None):
+        if ranks:
+            seen.append((sorted(ranks), shared.tolist()))
 
-    monkeypatch.setattr(
-        ctp, "dist_rt", types.SimpleNamespace(get_rank=lambda: 0, barrier=barrier)
-    )
-    _perftest(1)._mark_all_recv_bufs_unwritten(bufs)
-    assert len(seen) == 1
-    assert torch.all(seen[0][0] == ctp.recv_unwritten_byte(0))
-    assert torch.all(seen[0][1] == ctp.recv_unwritten_byte(1))
+    rt = types.SimpleNamespace(barrier=barrier, allgather_obj=lambda x: [x])
+    monkeypatch.setattr(ctp, "dist_rt", rt)
+    monkeypatch.setattr(sequential, "dist_rt", rt)
+    bench = sequential.SequentialCTPerftest.__new__(sequential.SequentialCTPerftest)
+    bench.my_rank = 2
+    bench.n_iters = 1
+    bench.traffic_patterns = patterns
+    bench._clear_stale_notifications = lambda: 0
+    verify = bench._verify_tp
+
+    def check(tp, bufs, verbose):
+        verify(tp, bufs, verbose)
+        seen.append(("checked", tp.senders_ranks()))
+
+    bench._verify_tp = check
+
+    def receive(tp, senders, tag):
+        shared.fill_(ctp.rank_fill_byte(senders[0]))
+        return {senders[0]: 1.0}
+
+    bench._wait_for_rdma_notifications = receive
+    bench._run_workload_phase(state, verify_buffers=True, print_recv_buffers=False)
+    assert seen == [
+        ([0, 2], [ctp.recv_unwritten_byte(0)] * 16),
+        ("checked", [0]),
+        ([1, 2], [ctp.recv_unwritten_byte(1)] * 16),
+        ("checked", [1]),
+    ]
 
 
 @pytest.mark.parametrize("verify", [True, False])

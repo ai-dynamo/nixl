@@ -8,10 +8,13 @@ CI_FILES=(
     ".ci/dockerfiles/Dockerfile.base"
     ".ci/dockerfiles/Dockerfile.gpu-test"
     ".ci/dockerfiles/Dockerfile.build_helper"
+    ".ci/dockerfiles/Dockerfile.slurm_helper"
     ".gitlab/build.sh"
     ".ci/scripts/common.sh"
+    "contrib/Dockerfile"
     "contrib/Dockerfile.manylinux"
     "contrib/doca.env"
+    "benchmark/nixlbench/contrib/Dockerfile"
 )
 
 # Matrix YAML files that contain the CI_MANAGED placeholder.
@@ -27,6 +30,7 @@ YAML_FILES=(
     ".ci/jenkins/lib/test-vr-ep-matrix.yaml"
     ".ci/jenkins/lib/test-sanitizer-matrix.yaml"
     ".ci/jenkins/lib/build-wheel-matrix.yaml"
+    ".ci/jenkins/lib/build-container-pr-matrix.yaml"
 )
 
 # Derive the tag from the most recent commit that touched any CI file.
