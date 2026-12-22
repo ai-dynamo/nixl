@@ -37,6 +37,7 @@ struct RawOptions {
     int pipeline_depth = 1;
     bool check_consistency = false;
     bool dry_run = false;
+    std::string results_dir;
 };
 
 struct FileOptions {

@@ -16,8 +16,11 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
@@ -141,6 +144,9 @@ NB_ARG_STRING(
     benchmark_group,
     "default",
     "Name of benchmark group. Use different names to run multiple benchmarks in parallel");
+NB_ARG_STRING(results_dir,
+              "",
+              "Existing directory for the result files (stats-<rank>.jsonl). Empty: no file");
 NB_ARG_STRING(runtime_type,
               XFERBENCH_RT_ETCD,
               "Runtime type to use for communication [ETCD, ASIO]");
@@ -474,6 +480,7 @@ std::uint32_t xferBenchConfig::asio_recv_timeout_s = 15;
 std::string xferBenchConfig::randomize_location_mode = "none";
 uint64_t xferBenchConfig::randomize_location_mode_seed = 0;
 std::string xferBenchConfig::benchmark_group = "default";
+std::string xferBenchConfig::results_dir = "";
 int xferBenchConfig::gds_batch_pool_size = 0;
 int xferBenchConfig::gds_batch_limit = 0;
 int xferBenchConfig::gds_mt_num_threads = 0;
@@ -796,6 +803,7 @@ xferBenchConfig::loadParams(void) {
     })
 
     benchmark_group = NB_ARG(benchmark_group);
+    results_dir = NB_ARG(results_dir);
     runtime_type = NB_ARG(runtime_type);
     worker_type = NB_ARG(worker_type);
 
@@ -1990,11 +1998,12 @@ xferBenchUtils::printStatsHeader() {
     xferBenchConfig::printSeparator('-');
 }
 
-void
-xferBenchUtils::printStats(bool is_target,
-                           size_t block_size,
-                           size_t batch_size,
-                           xferBenchStats stats) {
+xferBenchStatsWriter::xferBenchStatsWriter(xferBenchRT &rt, std::vector<Sink> sinks)
+    : rt_{rt},
+      sinks_{std::move(sinks)} {}
+
+bool
+xferBenchStatsWriter::write(size_t block_size, size_t batch_size, xferBenchStats stats) {
     size_t total_data_transferred = 0;
     double avg_latency = 0, throughput_gb = 0;
     double totalbw = 0;
@@ -2007,17 +2016,12 @@ xferBenchUtils::printStats(bool is_target,
         per_thread_iter /= xferBenchConfig::large_blk_iter_ftr;
     }
 
-    // Targets don't participate in reduction - they have no throughput to contribute
-    if (is_target && IS_PAIRWISE_AND_SG() && rt->getSize() > 2) {
-        return;
-    }
-
     double total_duration = stats.total_duration.avg();
 
     total_data_transferred = ((block_size * batch_size) * total_iter); // In Bytes
     avg_latency = (total_duration / (per_thread_iter * batch_size)); // In microsec
     if (IS_PAIRWISE_AND_MG() || IS_MANY_TO_ONE_AND_MG() ||
-        (IS_PAIRWISE_AND_SG() && xferBenchConfig::num_initiator_dev > 1 && rt->getSize() == 1)) {
+        (IS_PAIRWISE_AND_SG() && xferBenchConfig::num_initiator_dev > 1 && rt_.getSize() == 1)) {
         total_data_transferred *= xferBenchConfig::num_initiator_dev; // In Bytes
         avg_latency /= xferBenchConfig::num_initiator_dev; // In microsec
     }
@@ -2025,59 +2029,102 @@ xferBenchUtils::printStats(bool is_target,
     throughput_gb = (((double)total_data_transferred / (1000 * 1000 * 1000)) /
                      (total_duration / 1e6)); // In GB/Sec
 
-    if (IS_PAIRWISE_AND_SG() && rt->getSize() > 2) {
-        rt->reduceSumDouble(&throughput_gb, &totalbw, 0);
-    } else {
-        totalbw = throughput_gb;
+    const bool aggregate = IS_PAIRWISE_AND_SG() && rt_.getSize() > 2;
+    if (aggregate && rt_.reduceSumDouble(&throughput_gb, &totalbw, 0) != 0) {
+        return false;
     }
 
-    if (IS_PAIRWISE_AND_SG() && rt->getRank() != 0) {
+    if (IS_PAIRWISE_AND_SG() && rt_.getRank() != 0) {
+        return true;
+    }
+
+    if (block_size == last_row_.block_size && batch_size == last_row_.batch_size) {
+        ++last_row_.repeat;
+    } else {
+        last_row_ = {block_size, batch_size, 0};
+    }
+
+    const auto aggregate_bandwidth = aggregate ? std::optional{totalbw} : std::nullopt;
+    bool written = true;
+    for (const Sink &sink : sinks_) {
+        switch (sink.format) {
+        case xferBenchStatsFormat::TABLE:
+            writeTableRow(sink.out, avg_latency, throughput_gb, aggregate_bandwidth, stats);
+            break;
+        case xferBenchStatsFormat::JSON_LINES:
+            writeJsonLine(sink.out, avg_latency, throughput_gb, aggregate_bandwidth, stats);
+            break;
+        }
+        written = written && !sink.out.get().fail();
+    }
+    if (!written) {
+        std::cerr << "Failed to write a result row" << std::endl;
+    }
+    return written;
+}
+
+void
+xferBenchStatsWriter::writeTableRow(std::ostream &out,
+                                    double latency,
+                                    double bandwidth,
+                                    std::optional<double> aggregate_bandwidth,
+                                    xferBenchStats &stats) const {
+    // clang-format off
+    out << std::left << std::fixed << std::setprecision(6)
+        << std::setw(20) << last_row_.block_size
+        << std::setw(15) << last_row_.batch_size
+        << std::setw(15) << bandwidth;
+    if (aggregate_bandwidth) {
+        out << std::setw(25) << *aggregate_bandwidth
+            << std::setw(20) << (*aggregate_bandwidth / (rt_.getSize() / 2 * MAXBW)) * 100;
+    }
+    out << std::setprecision(1)
+        << std::setw(15) << latency
+        << std::setw(15) << stats.prepare_duration.avg()
+        << std::setw(15) << stats.prepare_duration.p99()
+        << std::setw(15) << stats.post_duration.avg()
+        << std::setw(15) << stats.post_duration.p99()
+        << std::setw(15) << stats.transfer_duration.avg()
+        << std::setw(15) << stats.transfer_duration.p99()
+        << std::endl;
+    // clang-format on
+}
+
+namespace {
+// JSON has no infinity and no NaN.
+void
+writeJsonField(std::ostream &out, const char *name, double value) {
+    out << ",\"" << name << "\":";
+    if (!std::isfinite(value)) {
+        out << "null";
         return;
     }
+    std::array<char, 32> text;
+    const auto end = std::to_chars(text.data(), text.data() + text.size(), value).ptr;
+    out.write(text.data(), end - text.data());
+}
+} // namespace
 
-    double prepare_duration = stats.prepare_duration.avg();
-    double prepare_p99_duration = stats.prepare_duration.p99();
-    double post_duration = stats.post_duration.avg();
-    double post_p99_duration = stats.post_duration.p99();
-    double transfer_duration = stats.transfer_duration.avg();
-    double transfer_p99_duration = stats.transfer_duration.p99();
-
-    // Tabulate print with fixed width for each string
-    if (IS_PAIRWISE_AND_SG() && rt->getSize() > 2) {
-        // clang-format off
-        std::cout << std::left << std::fixed << std::setprecision(6)
-                  << std::setw(20) << block_size
-                  << std::setw(15) << batch_size
-                  << std::setw(15) << throughput_gb
-                  << std::setw(25) << totalbw
-                  << std::setw(20) << (totalbw / (rt->getSize() / 2 * MAXBW)) * 100
-                  << std::setprecision(1)
-                  << std::setw(15) << avg_latency
-                  << std::setw(15) << prepare_duration
-                  << std::setw(15) << prepare_p99_duration
-                  << std::setw(15) << post_duration
-                  << std::setw(15) << post_p99_duration
-                  << std::setw(15) << transfer_duration
-                  << std::setw(15) << transfer_p99_duration
-                  << std::endl;
-        // clang-format on
-    } else {
-        // clang-format off
-        std::cout << std::left << std::fixed << std::setprecision(6)
-                  << std::setw(20) << block_size
-                  << std::setw(15) << batch_size
-                  << std::setw(15) << throughput_gb
-                  << std::setprecision(1)
-                  << std::setw(15) << avg_latency
-                  << std::setw(15) << prepare_duration
-                  << std::setw(15) << prepare_p99_duration
-                  << std::setw(15) << post_duration
-                  << std::setw(15) << post_p99_duration
-                  << std::setw(15) << transfer_duration
-                  << std::setw(15) << transfer_p99_duration
-                  << std::endl;
-        // clang-format on
+void
+xferBenchStatsWriter::writeJsonLine(std::ostream &out,
+                                    double latency,
+                                    double bandwidth,
+                                    std::optional<double> aggregate_bandwidth,
+                                    xferBenchStats &stats) const {
+    out << "{\"block_size_bytes\":" << last_row_.block_size
+        << ",\"batch_size\":" << last_row_.batch_size << ",\"repeat\":" << last_row_.repeat;
+    writeJsonField(out, "bandwidth_gb_s", bandwidth);
+    if (aggregate_bandwidth) {
+        writeJsonField(out, "aggregate_bandwidth_gb_s", *aggregate_bandwidth);
     }
+    writeJsonField(out, "avg_latency_us", latency);
+    writeJsonField(out, "avg_prepare_us", stats.prepare_duration.avg());
+    writeJsonField(out, "p99_prepare_us", stats.prepare_duration.p99());
+    writeJsonField(out, "avg_post_us", stats.post_duration.avg());
+    writeJsonField(out, "p99_post_us", stats.post_duration.p99());
+    writeJsonField(out, "avg_transfer_us", stats.transfer_duration.avg());
+    writeJsonField(out, "p99_transfer_us", stats.transfer_duration.p99());
+    out << "}\n" << std::flush;
 }
 
 bool

@@ -21,6 +21,7 @@
 #include "config.h"
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -214,6 +215,7 @@ public:
     static std::string randomize_location_mode;
     static uint64_t randomize_location_mode_seed;
     static std::string benchmark_group;
+    static std::string results_dir;
     static std::string filepath;
     static std::string filenames;
     static bool enable_vmm;
@@ -505,8 +507,46 @@ public:
                      std::vector<std::vector<xferBenchIOV>> &remote_lists);
     static void
     printStatsHeader();
-    static void
-    printStats(bool is_target, size_t block_size, size_t batch_size, xferBenchStats stats);
+};
+
+enum class xferBenchStatsFormat { TABLE, JSON_LINES };
+
+class xferBenchStatsWriter {
+public:
+    struct Sink {
+        std::reference_wrapper<std::ostream> out;
+        xferBenchStatsFormat format;
+    };
+
+    xferBenchStatsWriter(xferBenchRT &rt, std::vector<Sink> sinks);
+
+    // Calculate the metrics and reduce the bandwidth. On a rank that prints rows, write the row to
+    // each sink. Return false if the reduction or a sink fails.
+    [[nodiscard]] bool
+    write(size_t block_size, size_t batch_size, xferBenchStats stats);
+
+private:
+    void
+    writeTableRow(std::ostream &out,
+                  double latency,
+                  double bandwidth,
+                  std::optional<double> aggregate_bandwidth,
+                  xferBenchStats &stats) const;
+    void
+    writeJsonLine(std::ostream &out,
+                  double latency,
+                  double bandwidth,
+                  std::optional<double> aggregate_bandwidth,
+                  xferBenchStats &stats) const;
+
+    xferBenchRT &rt_;
+    std::vector<Sink> sinks_;
+
+    struct {
+        size_t block_size = 0;
+        size_t batch_size = 0;
+        size_t repeat = 0;
+    } last_row_;
 };
 
 #endif

@@ -357,5 +357,42 @@ namespace {
         EXPECT_EQ(regularFileCount(failure_directory.path()), 1U);
     }
 
+    TEST(PosixIntegrationTest, ResultsDirGetsOneJsonLineForEachRow) {
+        TemporaryDirectory directory;
+        ASSERT_FALSE(directory.path().empty());
+        const auto results = directory.path() / "results";
+        ASSERT_TRUE(std::filesystem::create_directory(results));
+        const auto log = directory.path() / "results.log";
+        ASSERT_EQ(runCommand(smallLegacyCommand(directory.path()) +
+                                 " --batch_repeat=2 --results_dir=" + shellQuote(results.string()),
+                             log),
+                  0)
+            << readFile(log);
+        EXPECT_EQ(regularFileCount(results), 1U);
+
+        const auto contents = readFile(results / "stats-0.jsonl");
+        EXPECT_EQ(std::count(contents.begin(), contents.end(), '\n'), 2) << contents;
+        EXPECT_EQ(contents.rfind("{\"block_size_bytes\":4096,\"batch_size\":1,\"repeat\":0,", 0),
+                  0U)
+            << contents;
+        EXPECT_NE(contents.find("\n{\"block_size_bytes\":4096,\"batch_size\":1,\"repeat\":1,"),
+                  std::string::npos)
+            << contents;
+        EXPECT_NE(readFile(log).find("Block Size (B)"), std::string::npos);
+    }
+
+    TEST(PosixIntegrationTest, ResultsDirThatCannotBeOpenedFailsBeforeTheTransfer) {
+        TemporaryDirectory directory;
+        ASSERT_FALSE(directory.path().empty());
+        const auto log = directory.path() / "missing-results.log";
+        const auto missing = directory.path() / "missing";
+        EXPECT_NE(runCommand(smallLegacyCommand(directory.path()) +
+                                 " --results_dir=" + shellQuote(missing.string()),
+                             log),
+                  0);
+        EXPECT_EQ(regularFileCount(directory.path()), 1U); // log only
+        EXPECT_NE(readFile(log).find("Failed to open the result file"), std::string::npos);
+    }
+
 } // namespace
 } // namespace nixlbench
