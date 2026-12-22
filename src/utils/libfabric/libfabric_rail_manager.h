@@ -26,6 +26,7 @@
 #include <mutex>
 #include <array>
 #include <atomic>
+#include <optional>
 #include "libfabric_rail.h"
 
 #ifdef HAVE_CUDA
@@ -256,8 +257,9 @@ public:
      *        the next write goes to another rail, or by flushWriteBatch(). submitted_count_out
      *        then counts the writes actually posted during this call.
      * @param peer_idx Index identifying us to the target, stamped into the immediate data of
-     *        each WRITE. Defaults to NIXL_IMM_PEER_IDX_UNKNOWN, which leaves the field zero
-     *        for a target that resolves senders from the completion's source address.
+     *        each WRITE as given, NIXL_IMM_PEER_IDX_UNKNOWN included. Empty (the default) on a
+     *        provider that does not stamp, which leaves the field zero for a target that
+     *        resolves senders from the completion's source address.
      * @return NIXL_SUCCESS on success, error code on failure
      */
     nixl_status_t
@@ -280,7 +282,7 @@ public:
                              int device_id = -1,
                              bool is_cuda_vram = false,
                              nixlLibfabricWriteBatch *write_batch = nullptr,
-                             uint8_t peer_idx = NIXL_IMM_PEER_IDX_UNKNOWN);
+                             std::optional<uint8_t> peer_idx = std::nullopt);
 
     /** Post every write held in @p batch and empty it.
      * @param posted_out Number of writes posted. On failure the unposted requests are released.
@@ -301,7 +303,7 @@ public:
                          bool is_cuda_vram,
                          size_t rail_id,
                          nixlLibfabricReq *req,
-                         uint8_t peer_idx = NIXL_IMM_PEER_IDX_UNKNOWN);
+                         std::optional<uint8_t> peer_idx = std::nullopt);
 
     /** Reserve a base offset for a transfer to ensure stable rail assignment
      *  across all descriptors in the transfer. Call once per postXfer. */

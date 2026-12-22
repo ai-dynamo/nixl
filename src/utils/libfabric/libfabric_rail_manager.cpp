@@ -37,10 +37,10 @@ static bool
 getMemNumaNode(void *buffer, size_t &numa_node_id);
 
 static inline uint64_t
-makeTransferImmData(uint16_t xfer_id, uint8_t peer_idx) {
-    return peer_idx == NIXL_IMM_PEER_IDX_UNKNOWN ?
-        NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id) :
-        NIXL_MAKE_IMM_DATA_WITH_PEER(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id, peer_idx);
+makeTransferImmData(uint16_t xfer_id, std::optional<uint8_t> peer_idx) {
+    return peer_idx ?
+        NIXL_MAKE_IMM_DATA_WITH_PEER(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id, *peer_idx) :
+        NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id);
 }
 
 // all-rail selection policy for DRAM_SEG memory registration
@@ -464,7 +464,7 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
     int device_id,
     bool is_cuda_vram,
     nixlLibfabricWriteBatch *write_batch,
-    uint8_t peer_idx) {
+    std::optional<uint8_t> peer_idx) {
     // Initialize output parameter
     submitted_count_out = 0;
 
@@ -735,7 +735,7 @@ nixlLibfabricRailManager::deferTransferRequest(nixlLibfabricReq::OpType op_type,
                                                bool is_cuda_vram,
                                                size_t rail_id,
                                                nixlLibfabricReq *req,
-                                               uint8_t peer_idx) {
+                                               std::optional<uint8_t> peer_idx) {
     uint64_t imm_data =
         (op_type == nixlLibfabricReq::WRITE) ? makeTransferImmData(xfer_id, peer_idx) : 0;
     nixlLibfabricPostRequest pr{};

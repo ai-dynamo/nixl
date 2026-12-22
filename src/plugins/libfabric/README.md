@@ -47,7 +47,7 @@ Two consequences are worth knowing:
   export FI_VERBS_IFACE=rdma   # matches rdma0, rdma1, ... and excludes eth0/eth1
   ```
 
-- **Peers per agent.** `ofi_rxm` reports no source address on a remote-write completion, since such a write is not associated with a posted operation on the target. Senders therefore identify themselves in the immediate data of each write instead. InfiniBand immediate data is 32 bits in total (`cq_data_size: 4`, confirmed with `fi_info -p verbs -v`), of which 8 bits are available, so **an agent can attribute transfers from at most 255 peers** on this provider. Exceeding that is not currently detected: the affected peer's transfers will not complete. Providers that do report a source address, such as `efa`, have no such limit.
+- **Peers per agent.** `ofi_rxm` reports no source address on a remote-write completion, since such a write is not associated with a posted operation on the target. Senders therefore identify themselves in the immediate data of each write instead. InfiniBand immediate data is 32 bits in total. The agent's own connection takes index 0, leaving **254 indices for remote peers**. Indices are never returned: every new connection to a peer, including a reconnect after a disconnect or a failed connection attempt, uses one for the lifetime of the agent. Once they run out, a newly connected peer's writes to this agent fail on that peer with `NIXL_ERR_NOT_SUPPORTED`. Providers that do report a source address, such as `efa`, have no such limit.
 
 ### AWS Neuron (Trainium) requirements
 

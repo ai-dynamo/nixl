@@ -1380,6 +1380,7 @@ nixlLibfabricEngine::postXferDescriptors(nixlLibfabricReq::OpType op_type,
 #else
     const bool is_cuda_vram = false;
 #endif
+    const bool stamp_sender = rail_manager_.stampsSenderIndex();
 
     // A FI_MORE post rings no doorbell; a rail's queued batch is only submitted by a later
     // non-FI_MORE post on the same rail. Rails are resolved per-buffer, so descriptors of one
@@ -1472,7 +1473,9 @@ nixlLibfabricEngine::postXferDescriptors(nixlLibfabricReq::OpType op_type,
             local[desc_idx].devId,
             is_cuda_vram,
             write_batch_ptr,
-            conn->my_index_at_peer_);
+            stamp_sender ?
+                std::optional<uint8_t>(conn->my_index_at_peer_.load(std::memory_order_relaxed)) :
+                std::nullopt);
 
         submitted_count += desc_submitted_count;
         if (status != NIXL_SUCCESS) {
@@ -1577,6 +1580,17 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
             NIXL_ERROR << "Connection mismatch for descriptor " << desc_idx;
             return NIXL_ERR_MISMATCH;
         }
+    }
+
+    // On a provider that stamps the sender index, the target can attribute our writes only by
+    // the index it gave us in its handshake. A peer that ran out of indices sends none: refuse
+    // the write rather than post one it would credit to whichever agent holds index 0.
+    if (op_type == nixlLibfabricReq::WRITE && rail_manager_.stampsSenderIndex() &&
+        conn->my_index_at_peer_.load(std::memory_order_relaxed) == NIXL_IMM_PEER_IDX_UNKNOWN) {
+        NIXL_ERROR << "Cannot write to '" << remote_agent
+                   << "': it assigned this agent no index of at most " << +NIXL_IMM_PEER_IDX_MAX
+                   << ", so it could not attribute the writes on this provider";
+        return NIXL_ERR_NOT_SUPPORTED;
     }
 
     // Reserve base_offset once per transfer so all descriptors see a stable rail assignment.

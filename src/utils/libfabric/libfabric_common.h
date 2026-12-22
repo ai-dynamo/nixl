@@ -109,7 +109,8 @@ constexpr const char *NIXL_HANDSHAKE_TAG_CONN = "conn";
 #define NIXL_GET_IMM_RESERVED(data) (((data) >> NIXL_IMM_RESERVED_SHIFT) & NIXL_IMM_RESERVED_MASK)
 #define NIXL_GET_XFER_ID_FROM_IMM(data) (((data) >> NIXL_XFER_ID_SHIFT) & NIXL_XFER_ID_MASK)
 
-// Value of the RESERVED field when the sender did not stamp its index, or is unused.
+// "No index assigned": sent in the handshake when the index does not fit, and stamped by a
+// sender that has none, so the target drops the write. Senders that do not stamp send zero.
 constexpr uint8_t NIXL_IMM_PEER_IDX_UNKNOWN = static_cast<uint8_t>(NIXL_IMM_RESERVED_MASK);
 
 // Highest peer index that fits in the RESERVED field, one below the sentinel.
