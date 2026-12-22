@@ -676,6 +676,9 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
     // provides without the need of strict order key.
     config.modify("RC_FENCE", "none");
 
+    // Disable ODP for all IB memory types to avoid mlx5 receive errors during wireup on GB200.
+    config.modify("IB_ODP_MEM_TYPES", "");
+
     if (!required_device_type && ucpVersion_ >= UCP_VERSION(1, 21)) {
         config.modify("RC_GDA_NUM_CHANNELS", std::to_string(num_device_channels));
         config.modify("MAX_HCA_PER_GPU", "auto");
