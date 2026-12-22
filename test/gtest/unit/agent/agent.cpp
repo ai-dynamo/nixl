@@ -1101,7 +1101,7 @@ namespace agent {
 
     TEST_F(unsampledRecorderTracingAgentFixture, SuppliedSampledContextIsRecorded) {
         nixlAgent *agent = agent_helper_->getAgent();
-        setup_.extraParams.traceContext = nixl::trace::formatTraceparent(applicationContext("01"));
+        setup_.extraParams.trace.context = nixl::trace::formatTraceparent(applicationContext("01"));
         nixlXferReqH *req = nullptr;
         ASSERT_EQ(agent_helper_->createSelfXferReq(setup_, req), NIXL_SUCCESS);
         ASSERT_TRUE(req->traceable().requestIdentity().context.sampled());
@@ -1124,7 +1124,7 @@ namespace agent {
         ASSERT_FALSE(req->traceable().requestIdentity().context.sampled());
         const auto application = applicationContext("01");
         nixl_opt_args_t with_context;
-        with_context.traceContext = nixl::trace::formatTraceparent(application);
+        with_context.trace.context = nixl::trace::formatTraceparent(application);
 
         EXPECT_EQ(agent->postXferReq(req, &with_context), NIXL_SUCCESS);
         const auto joined = req->traceable().postIdentity().context;
@@ -1383,10 +1383,28 @@ namespace agent {
         EXPECT_THAT(records("nixl::createXferReq"), testing::ElementsAre(carries(request)));
     }
 
+    TEST_F(sampledRecorderTracingAgentFixture, SuppliedBaggageIsRecordedOnTheRequestAndItsPosts) {
+        nixlAgent *agent = agent_helper_->getAgent();
+        setup_.extraParams.trace.baggage = "tenant=a";
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(agent_helper_->createSelfXferReq(setup_, req), NIXL_SUCCESS);
+        EXPECT_EQ(agent->postXferReq(req), NIXL_SUCCESS);
+        nixl_opt_args_t own;
+        own.trace.baggage = "step=2";
+        EXPECT_EQ(agent->postXferReq(req, &own), NIXL_SUCCESS);
+        EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
+
+        EXPECT_THAT(records("nixl::createXferReq"),
+                    testing::ElementsAre(testing::Contains("nixl.baggage=tenant=a")));
+        EXPECT_THAT(records("nixl::postXferReq.write"),
+                    testing::ElementsAre(testing::Contains("nixl.baggage=tenant=a"),
+                                         testing::Contains("nixl.baggage=step=2")));
+    }
+
     TEST_F(sampledRecorderTracingAgentFixture, SuppliedContextIsTheRequestsParent) {
         nixlAgent *agent = agent_helper_->getAgent();
         const auto application = applicationContext("01");
-        setup_.extraParams.traceContext = nixl::trace::formatTraceparent(application);
+        setup_.extraParams.trace.context = nixl::trace::formatTraceparent(application);
         nixlXferReqH *req = nullptr;
         ASSERT_EQ(agent_helper_->createSelfXferReq(setup_, req), NIXL_SUCCESS);
         const auto request = req->traceable().requestIdentity().context;
@@ -1418,7 +1436,7 @@ namespace agent {
         const auto request = req->traceable().requestIdentity().context;
         const auto application = applicationContext("01");
         nixl_opt_args_t with_context;
-        with_context.traceContext = nixl::trace::formatTraceparent(application);
+        with_context.trace.context = nixl::trace::formatTraceparent(application);
 
         EXPECT_EQ(agent->postXferReq(req, &with_context), NIXL_SUCCESS);
         const auto joined = req->traceable().postIdentity().context;
@@ -1445,7 +1463,7 @@ namespace agent {
         const auto &engine = agent_helper_->getGMockEngine();
         const auto application = applicationContext("01");
         nixl_opt_args_t with_context;
-        with_context.traceContext = nixl::trace::formatTraceparent(application);
+        with_context.trace.context = nixl::trace::formatTraceparent(application);
         const nixlBackendTraceSink *sink = traceSink();
         ASSERT_NE(sink, nullptr);
         std::optional<nixl::trace::TraceIdentity> sent;
@@ -1474,7 +1492,7 @@ namespace agent {
         nixlAgent *agent = agent_helper_->getAgent();
         const auto &engine = agent_helper_->getGMockEngine();
         nixl_opt_args_t with_context;
-        with_context.traceContext = nixl::trace::formatTraceparent(applicationContext("00"));
+        with_context.trace.context = nixl::trace::formatTraceparent(applicationContext("00"));
         const nixlBackendTraceSink *sink = traceSink();
         ASSERT_NE(sink, nullptr);
         bool sampled = true;
@@ -1513,7 +1531,7 @@ namespace agent {
 
     TEST_F(sampledRecorderTracingAgentFixture, SuppliedUnsampledContextRecordsNothing) {
         nixlAgent *agent = agent_helper_->getAgent();
-        setup_.extraParams.traceContext = nixl::trace::formatTraceparent(applicationContext("00"));
+        setup_.extraParams.trace.context = nixl::trace::formatTraceparent(applicationContext("00"));
         nixlXferReqH *req = nullptr;
         ASSERT_EQ(agent_helper_->createSelfXferReq(setup_, req), NIXL_SUCCESS);
         ASSERT_FALSE(req->traceable().requestIdentity().context.sampled());
@@ -1538,7 +1556,7 @@ namespace agent {
                   NIXL_SUCCESS);
         const auto application = applicationContext("01");
         nixl_opt_args_t params = setup_.extraParams;
-        params.traceContext = nixl::trace::formatTraceparent(application);
+        params.trace.context = nixl::trace::formatTraceparent(application);
 
         const std::vector<int> indices{0};
         nixlXferReqH *req = nullptr;
@@ -1559,7 +1577,7 @@ namespace agent {
     TEST_F(sampledRecorderTracingAgentFixture, UnparsableSuppliedContextIsIgnoredOnce) {
         const LogMessageCounter ignored("ignoring a supplied trace context");
         nixlAgent *agent = agent_helper_->getAgent();
-        setup_.extraParams.traceContext = "not a trace context";
+        setup_.extraParams.trace.context = "not a trace context";
         for (int i = 0; i < 2; ++i) {
             nixlXferReqH *req = nullptr;
             ASSERT_EQ(agent_helper_->createSelfXferReq(setup_, req), NIXL_SUCCESS);
@@ -1779,6 +1797,12 @@ namespace agent {
     }
 #endif
 
+    class ignoreNotifs final : public nixlNotifCallback {
+    public:
+        void
+        received(std::string_view, std::string_view) override {}
+    };
+
     class singleAgentSessionFixture : public testing::Test {
     protected:
         std::unique_ptr<agentHelper> agent_helper_;
@@ -1790,6 +1814,54 @@ namespace agent {
             agent_ = agent_helper_->getAgent();
         }
     };
+
+    TEST_F(singleAgentSessionFixture, NotifCallbacksWarnAboutUnsupportedBackends) {
+        const auto ignore = std::make_shared<ignoreNotifs>();
+        // Registration before any backend is loaded is silent.
+        ASSERT_EQ(agent_->registerNotifCallback("early:", ignore), NIXL_SUCCESS);
+        {
+            const gtest::LogMessageCounter warning("does not support notification callbacks");
+            nixl_b_params_t params;
+            nixlBackendH *backend = nullptr;
+            ASSERT_EQ(agent_helper_->createBackendWithGMock(params, backend), NIXL_SUCCESS);
+            EXPECT_EQ(warning.count(), 1u);
+        }
+
+        const gtest::LogMessageCounter warning("no loaded backend supports it");
+        ASSERT_EQ(agent_->registerNotifCallback("late:", ignore), NIXL_SUCCESS);
+        EXPECT_EQ(warning.count(), 1u);
+    }
+
+    TEST_F(singleAgentSessionFixture, NotifCallbacksDoNotWarnAboutSupportingBackend) {
+        ON_CALL(agent_helper_->getGMockEngine(), capabilities())
+            .WillByDefault(testing::Return(nixl_backend_capability_t::NOTIF |
+                                           nixl_backend_capability_t::NOTIF_CALLBACK));
+        nixl_b_params_t params;
+        nixlBackendH *backend = nullptr;
+        ASSERT_EQ(agent_helper_->createBackendWithGMock(params, backend), NIXL_SUCCESS);
+
+        const gtest::LogMessageCounter warning("no loaded backend supports it");
+        ASSERT_EQ(agent_->registerNotifCallback("prefix:", std::make_shared<ignoreNotifs>()),
+                  NIXL_SUCCESS);
+        EXPECT_EQ(warning.count(), 0u);
+    }
+
+    TEST_F(singleAgentSessionFixture, NotifCallbacksIgnoreBackendsWithoutNotifications) {
+        auto &engine = agent_helper_->getGMockEngine();
+        ON_CALL(engine, supportsRemote()).WillByDefault(testing::Return(false));
+        ON_CALL(engine, capabilities())
+            .WillByDefault(testing::Return(nixl_backend_capability_t::NONE));
+        nixl_b_params_t params;
+        nixlBackendH *backend = nullptr;
+        ASSERT_EQ(agent_helper_->createBackendWithGMock(params, backend), NIXL_SUCCESS);
+
+        // A storage-like backend cannot deliver notifications, so a callback backend
+        // may still be added later.
+        const gtest::LogMessageCounter warning("no loaded backend supports it");
+        ASSERT_EQ(agent_->registerNotifCallback("prefix:", std::make_shared<ignoreNotifs>()),
+                  NIXL_SUCCESS);
+        EXPECT_EQ(warning.count(), 0u);
+    }
 
     TEST_F(singleAgentSessionFixture, BackendCapabilitiesCombineFlagsAndSupportQueries) {
         // The mock reports REMOTE and LOCAL through its supportsRemote() and supportsLocal()
@@ -1834,6 +1906,9 @@ namespace agent {
         EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::NOTIF), "NOTIF");
         EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::TRACE_CONTEXT), "TRACE_CONTEXT");
         EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::XFER_CANCEL), "XFER_CANCEL");
+        EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::NOTIF_CALLBACK),
+                  "NOTIF_CALLBACK");
+        EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::COMPLETION), "COMPLETION");
         EXPECT_EQ(backendCapabilityStr(nixl_backend_capability_t::REMOTE |
                                        nixl_backend_capability_t::LOCAL),
                   "UNKNOWN");
@@ -2014,7 +2089,7 @@ namespace agent {
         const auto &engine = agent_helper_->getGMockEngine();
         std::vector<std::string> sent;
         EXPECT_CALL(engine, postXfer)
-            .Times(4)
+            .Times(5)
             .WillRepeatedly([&sent](const nixl_xfer_op_t &,
                                     const nixl_meta_dlist_t &,
                                     const nixl_meta_dlist_t &,
@@ -2029,15 +2104,19 @@ namespace agent {
         ASSERT_EQ(agent_helper_->createSelfXferReq(setup, req), NIXL_SUCCESS);
 
         nixl_opt_args_t context_only;
-        context_only.traceContext = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        context_only.trace.context = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
         EXPECT_EQ(agent_->postXferReq(req, &context_only), NIXL_SUCCESS);
+        nixl_opt_args_t baggage_only;
+        baggage_only.trace.baggage = "tenant=a";
+        EXPECT_EQ(agent_->postXferReq(req, &baggage_only), NIXL_SUCCESS);
         EXPECT_EQ(agent_->postXferReq(req), NIXL_SUCCESS);
         nixl_opt_args_t context_and_param = context_only;
         context_and_param.customParam = "param";
         EXPECT_EQ(agent_->postXferReq(req, &context_and_param), NIXL_SUCCESS);
         EXPECT_EQ(agent_->postXferReq(req), NIXL_SUCCESS);
 
-        EXPECT_THAT(sent, testing::ElementsAre("created", "created", "created", "created"));
+        EXPECT_THAT(sent,
+                    testing::ElementsAre("created", "created", "created", "created", "created"));
         EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
     }
 
@@ -2116,11 +2195,11 @@ namespace agent {
 
         const std::string context = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
         setup.extraParams.notif = "created";
-        setup.extraParams.traceContext = context;
+        setup.extraParams.trace.context = context;
         nixlXferReqH *req = nullptr;
         ASSERT_EQ(helper.createSelfXferReq(setup, req), NIXL_SUCCESS);
         nixl_opt_args_t context_only;
-        context_only.traceContext = context;
+        context_only.trace.context = context;
         EXPECT_EQ(agent->postXferReq(req, &context_only), NIXL_SUCCESS);
 
         EXPECT_THAT(sent, testing::ElementsAre("created"));
@@ -2745,6 +2824,107 @@ namespace agent {
 
         EXPECT_EQ(local_agent_->makeConnection(remote_agent_name_out), NIXL_SUCCESS);
         EXPECT_EQ(remote_agent_->makeConnection(local_agent_name_out), NIXL_SUCCESS);
+    }
+
+    class transformingBackendSelectionTest : public testing::Test {
+    protected:
+        void
+        SetUp() override {
+            auto &engine = helper_.getGMockEngine();
+            ON_CALL(engine, supportsRemote()).WillByDefault(testing::Return(false));
+            ON_CALL(engine, capabilities())
+                .WillByDefault(testing::Return(nixl_backend_capability_t::LOCAL |
+                                               nixl_backend_capability_t::TRANSFORM));
+            nixl_b_params_t params;
+            ASSERT_EQ(helper_.createBackendWithGMock(params, setup_.backend), NIXL_SUCCESS);
+            ASSERT_EQ(helper_.initAndRegisterMemory(
+                          setup_.localBlob, setup_.regDlist, setup_.extraParams, setup_.backend),
+                      NIXL_SUCCESS);
+            setup_.xferDlist.addDesc(setup_.localBlob.getDesc());
+        }
+
+        selfXferSetup setup_;
+        agentHelper helper_{local_agent_name};
+    };
+
+    TEST_F(transformingBackendSelectionTest, AdvertisesTransformCapability) {
+        const auto capabilities = helper_.getAgent()->getBackendCapabilities(setup_.backend);
+        EXPECT_EQ(capabilities & nixl_backend_capability_t::TRANSFORM,
+                  nixl_backend_capability_t::TRANSFORM);
+        EXPECT_EQ(nixlEnumStrings::backendCapabilityStr(nixl_backend_capability_t::TRANSFORM),
+                  "TRANSFORM");
+    }
+
+    TEST_F(transformingBackendSelectionTest, DirectRequestsRequireExplicitBackend) {
+        auto &agent = *helper_.getAgent();
+        const auto &descs = setup_.xferDlist;
+        nixlXferReqH *request = nullptr;
+        const LogIgnoreGuard no_backend(
+            std::string("no backend found to be able to do the transfer"));
+        EXPECT_CALL(helper_.getGMockEngine(), prepXfer).Times(1);
+        ASSERT_EQ(agent.createXferReq(NIXL_WRITE, descs, descs, local_agent_name, request),
+                  NIXL_ERR_NOT_FOUND);
+        EXPECT_EQ(request, nullptr);
+        ASSERT_EQ(agent.createXferReq(
+                      NIXL_WRITE, descs, descs, local_agent_name, request, &setup_.extraParams),
+                  NIXL_SUCCESS);
+        ASSERT_NE(request, nullptr);
+        EXPECT_EQ(agent.releaseXferReq(request), NIXL_SUCCESS);
+    }
+
+    TEST_F(transformingBackendSelectionTest, PreparedRequestsRequireExplicitBackend) {
+        auto &agent = *helper_.getAgent();
+        nixlDlistH *local = nullptr, *remote = nullptr;
+        const auto &descs = setup_.xferDlist;
+        ASSERT_EQ(agent.prepXferDlist(descs, local), NIXL_SUCCESS);
+        ASSERT_EQ(agent.prepXferDlist(local_agent_name, descs, remote), NIXL_SUCCESS);
+
+        const std::vector<int> indices{0};
+        nixlXferReqH *request = nullptr;
+        const LogIgnoreGuard no_backend(std::string("could not find a common backend"));
+        EXPECT_CALL(helper_.getGMockEngine(), prepXfer).Times(1);
+        ASSERT_EQ(agent.makeXferReq(NIXL_WRITE, *local, indices, *remote, indices, request),
+                  NIXL_ERR_INVALID_PARAM);
+        EXPECT_EQ(request, nullptr);
+        ASSERT_EQ(agent.makeXferReq(
+                      NIXL_WRITE, *local, indices, *remote, indices, request, &setup_.extraParams),
+                  NIXL_SUCCESS);
+        ASSERT_NE(request, nullptr);
+        EXPECT_EQ(agent.releaseXferReq(request), NIXL_SUCCESS);
+        EXPECT_EQ(agent.releasedDlistH(local), NIXL_SUCCESS);
+        EXPECT_EQ(agent.releasedDlistH(remote), NIXL_SUCCESS);
+    }
+
+    TEST_F(transformingBackendSelectionTest, MemoryViewsRequireExplicitBackend) {
+        using testing::_;
+        using testing::A;
+
+        auto &agent = *helper_.getAgent();
+        auto &engine = helper_.getGMockEngine();
+        nixl_remote_dlist_t remote_view(DRAM_SEG);
+        remote_view.addDesc(nixlRemoteDesc(setup_.localBlob.getDesc(), local_agent_name));
+
+        char token = 0;
+        const auto prepare = [&](const auto &, nixlMemViewH &view, const auto *) {
+            view = &token;
+            return NIXL_SUCCESS;
+        };
+        EXPECT_CALL(engine, prepMemView(A<const nixl_meta_dlist_t &>(), _, _)).WillOnce(prepare);
+        EXPECT_CALL(engine, prepMemView(A<const nixl_remote_meta_dlist_t &>(), _, _))
+            .WillOnce(prepare);
+        EXPECT_CALL(engine, releaseMemView(&token)).Times(2);
+
+        const LogIgnoreGuard no_backend(std::string("A backend capable of creating a list of"));
+        const auto check_view = [&](const auto &descs) {
+            nixlMemViewH view = nullptr;
+            ASSERT_EQ(agent.prepMemView(descs, view), NIXL_ERR_NOT_FOUND);
+            ASSERT_EQ(view, nullptr);
+            ASSERT_EQ(agent.prepMemView(descs, view, &setup_.extraParams), NIXL_SUCCESS);
+            ASSERT_EQ(view, &token);
+            agent.releaseMemView(view);
+        };
+        check_view(setup_.xferDlist);
+        check_view(remote_view);
     }
 
     TEST(agentMakeXferReq, MergeIndices) {

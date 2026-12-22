@@ -31,6 +31,7 @@ class nixlDlistH;
 class nixlBackendH;
 class nixlXferReqH;
 class nixlAgentData;
+class nixlCompletionMonitor;
 
 /*** NIXL memory type, operation and status enums ***/
 
@@ -92,6 +93,10 @@ enum class nixl_backend_capability_t : uint64_t {
     NOTIF = 1ULL << 2, ///< Transfer notifications, getNotifs() and genNotif()
     TRACE_CONTEXT = 1ULL << 3, ///< Carries the trace context to the peer, in-tree plugins only
     XFER_CANCEL = 1ULL << 4, ///< Implements cancelXfer()
+    TRANSFORM = 1ULL << 5, ///< Changes the data representation and requires explicit selection
+    NOTIF_CALLBACK = 1ULL << 6, ///< Passes received notifications to deliverNotif(), requires NOTIF
+    COMPLETION = 1ULL << 7, ///< Calls nixl_opt_b_args_t::callback when a posted request completes
+    PREP_RAW_DESCS = 1ULL << 8, ///< prepXfer() works on raw descriptors, see nixlXferDescs
 };
 
 /**
@@ -147,6 +152,14 @@ backendCapabilityStr(const nixl_backend_capability_t cap) noexcept {
         return "TRACE_CONTEXT";
     case nixl_backend_capability_t::XFER_CANCEL:
         return "XFER_CANCEL";
+    case nixl_backend_capability_t::TRANSFORM:
+        return "TRANSFORM";
+    case nixl_backend_capability_t::NOTIF_CALLBACK:
+        return "NOTIF_CALLBACK";
+    case nixl_backend_capability_t::COMPLETION:
+        return "COMPLETION";
+    case nixl_backend_capability_t::PREP_RAW_DESCS:
+        return "PREP_RAW_DESCS";
     }
     return "UNKNOWN";
 }
@@ -223,6 +236,51 @@ enum class nixl_cost_t {
 using nixl_query_resp_t = std::optional<nixl_b_params_t>;
 
 /**
+ * @struct nixlXferCompletion
+ * @brief A completed transfer request and its status
+ */
+struct nixlXferCompletion {
+    nixlXferReqH *req;
+    nixl_status_t status;
+};
+
+/**
+ * @class nixlXferCallback
+ * @brief Receiver of transfer completions. completed() is called when a posted transfer
+ *        request may have completed. The call can come from a backend thread: it must
+ *        not block and must not call the agent or the backend.
+ */
+class nixlXferCallback {
+public:
+    virtual ~nixlXferCallback() = default;
+
+    /**
+     * @param  completion    The request, and NIXL_SUCCESS or the error code that the backend
+     *                       saw. The status returned by getXferStatus remains the reference.
+     */
+    virtual void
+    completed(const nixlXferCompletion &completion) = 0;
+};
+
+/**
+ * @struct nixlTraceParams
+ * @brief The application's trace for a request, a post or a notification.
+ */
+struct nixlTraceParams {
+    /**
+     * @var context The trace context of the application's span, as a W3C
+     *      `traceparent` or NIXL's 26-byte trace context record.
+     */
+    nixl_blob_t context;
+
+    /**
+     * @var baggage The application's W3C `baggage`, up to 8192 bytes of printable
+     *      ASCII, recorded with its trace.
+     */
+    nixl_blob_t baggage;
+};
+
+/**
  * @struct nixlAgentOptionalArgs
  * @brief A structure for optional argument that can be provided to relevant agent methods.
  *        The ABI tag is part of the symbol name of every function that takes this structure.
@@ -257,8 +315,7 @@ struct [[gnu::abi_tag("v2")]] nixlAgentOptionalArgs {
     bool hasNotif = false;
 
     /**
-     * @var skipDescMerge Legacy flag to skip merging consecutive descriptors.
-     *      Deprecated. Kept for backward compatibility.
+     * @var skipDescMerge Skip merging consecutive descriptors in makeXferReq.
      */
     bool skipDescMerge = false;
 
@@ -305,10 +362,16 @@ struct [[gnu::abi_tag("v2")]] nixlAgentOptionalArgs {
     nixl_blob_t customParam;
 
     /**
-     * @var traceContext The trace context of the application's span, as a W3C
-     *      `traceparent` or NIXL's 26-byte trace context record.
+     * @var trace The application's trace context and baggage for this call.
      */
-    nixl_blob_t traceContext;
+    nixlTraceParams trace;
+
+    /**
+     * @var monitor Completion monitor to attach the transfer posted by postXferReq to.
+     *              It must be constructed with the posting agent and stay alive until
+     *              the transfer request is released.
+     */
+    nixlCompletionMonitor *monitor = nullptr;
 };
 
 /**

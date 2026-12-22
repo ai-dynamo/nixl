@@ -95,9 +95,13 @@ gtest_sources = [
     'metadata_exchange.cpp',
     'md_manager.cpp',
     'metadata_worker.cpp',
+    'notif_callbacks.cpp',
+    'completion_monitor.cpp',
     'common.cpp',
+    'unit/allocation_counter.cpp',
     'query_mem.cpp',
     'serdes_test.cpp',
+    'ep_jit_symbol_parser_test.cpp',
     'telemetry_test.cpp',
     'telemetry_mp_store_test.cpp',
     'telemetry_histogram_test.cpp',
@@ -138,6 +142,8 @@ if ucx_dep.found() and is_variable('ucx_backend_interface')
     gtest_sources += 'ucx_config_test.cpp'
     if nixl_trace_enabled
         gtest_sources += 'ucx_trace_context_test.cpp'
+    else
+        gtest_sources += 'ucx_trace_compiled_out_test.cpp'
     endif
     gtest_sources += 'ucx_request_release_test.cpp'
     gtest_sources += 'ucx_notif_test.cpp'
@@ -169,7 +175,14 @@ endif
 
 test_exe = executable('gtest',
     sources : gtest_sources,
-    include_directories: [nixl_inc_dirs, utils_inc_dirs, device_api_inc, include_directories('../metrics'), include_directories('../../src/plugins/telemetry/common')],
+    include_directories: [
+        nixl_inc_dirs,
+        utils_inc_dirs,
+        device_api_inc,
+        include_directories('../metrics'),
+        include_directories('../../src/plugins/telemetry/common'),
+        include_directories('../../runtime/ep/csrc/jit'),
+    ],
     cpp_args : cpp_flags,
     dependencies : [nixl_dep, nixl_common_dep, serdes_interface, gpu_dependencies, device_api_dep, gtest_dep, gmock_dep, absl_strings_dep, absl_time_dep, ucx_hw_warning_dep, file_utils_interface, nixl_telemetry_mp_store_dep, telemetry_mp_collector_dep, telemetry_mp_exporter_dep, gtest_trace_deps],
     link_with: [nixl_build_lib],
