@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <filesystem>
 #include <memory>
 #include <unordered_map>
 
@@ -16,14 +15,13 @@ class KernelRuntimeCache {
 public:
     KernelRuntimeCache() = default;
 
-    std::shared_ptr<KernelRuntime> get(const std::filesystem::path& dir_path) {
-        // Hit the runtime cache
-        if (const auto iterator = cache.find(dir_path); iterator != cache.end())
-            return iterator->second;
+    std::shared_ptr<KernelRuntime> get(const std::string& key) const {
+        const auto iterator = cache.find(key);
+        return iterator == cache.end() ? nullptr : iterator->second;
+    }
 
-        if (KernelRuntime::check_validity(dir_path))
-            return cache[dir_path] = std::make_shared<KernelRuntime>(dir_path);
-        return nullptr;
+    void put(std::string key, std::shared_ptr<KernelRuntime> runtime) {
+        cache.insert_or_assign(std::move(key), std::move(runtime));
     }
 
 private:

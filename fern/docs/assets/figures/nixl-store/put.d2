@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Phase 2: Put
+# Solid arrows: requests. Dashed arrows: results or observed completion.
+shape: sequence-diagram
+
+actor0: "Producer"
+actor1: "NSClient A"
+actor2: "Manager"
+actor3: "NSClient B"
+
+actor0 -> actor1: "Put key and value"
+actor1 -> actor2: "Reserve Global slot"
+actor2 -> actor1: "Reserved slot" {style.stroke-dash: 6}
+actor1 -> actor0: "Request copy into staging"
+actor1 -> actor2: "Fetch peer metadata if uncached"
+actor2 -> actor1: "Peer metadata (overlaps copy)" {style.stroke-dash: 6}
+actor0 -> actor1: "Copy complete" {style.stroke-dash: 6}
+actor1 -> actor3: "NIXL WRITE to reserved slot"
+actor3 -> actor1: "Transfer completion observed" {style.stroke-dash: 6}
+actor1 -> actor2: "Commit"
+actor2 -> actor1: "Binding visible" {style.stroke-dash: 6}
+actor1 -> actor0: "PutResult: COMPLETED" {style.stroke-dash: 6}

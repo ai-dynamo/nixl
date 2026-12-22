@@ -15,6 +15,8 @@
 
 option('ucx_path', type: 'string', value: '', description: 'Path to UCX install')
 option('libfabric_path', type: 'string', value: '', description: 'Path to LIBFABRIC install')
+option('wqs_inc_path', type: 'string', value: '', description: 'Directory containing WQS shared_client.h')
+option('wqs_lib_path', type: 'string', value: '', description: 'Directory containing libwqs_store.so')
 option('etcd_inc_path', type: 'string', value: '', description: 'Path to ETCD Headers')
 option('etcd_lib_path', type: 'string', value: '', description: 'Path to ETCD Libraries')
 option('disable_gds_backend', type : 'boolean', value : false, description : 'disable gds backend')
@@ -24,6 +26,7 @@ option('disable_infinia_backend', type : 'boolean', value : false, description :
 option('infinia_path', type: 'string', value: '/opt/ddn/red/', description: 'Path to Infinia client install')
 option('install_headers', type : 'boolean', value : true, description : 'install headers')
 option('gds_path', type: 'string', value: '/usr/local/cuda/', description: 'Path to GDS CuFile install')
+option('nvcomp_path', type: 'string', value: '', description: 'Path to nvCOMP install')
 option('cudapath_inc', type: 'string', value: '', description: 'Include path for CUDA')
 option('cudapath_lib', type: 'string', value: '', description: 'Library path for CUDA')
 option('cudapath_stub', type: 'string', value: '', description: 'Extra Stub path for CUDA')

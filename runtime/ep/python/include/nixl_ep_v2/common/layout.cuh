@@ -14,7 +14,7 @@
 namespace nixl::runtime::ep::elastic::layout {
 
 // The control region of the symmetric buffer: every word a peer may write is zero at rest (each kernel zeroes what it
-// used), except the combine readiness counters and monotonic per-peer barrier words
+// used), except combine readiness, monotonic per-peer barriers and dispatch eligibility flags
 struct WorkspaceLayout {
     void* workspace;
 
@@ -30,6 +30,8 @@ struct WorkspaceLayout {
     // Scale-up rank and expert send/recv counts: `kNumMaxRanksCap` rank words then `kNumMaxExperts` expert words, each way
     static constexpr int kNumScaleupCountWords = topology::kNumMaxRanksCap + kNumMaxExperts;
     static constexpr int64_t kNumScaleupCountBytes = 2 * static_cast<int64_t>(kNumScaleupCountWords) * sizeof(int64_t);
+    // CPU-synchronized dispatch mirrors only the count prefix in pinned memory.
+    static constexpr int64_t kNumHostBytes = kNumNotifyReductionBytes + kNumScaleupCountBytes;
     // Scale-up atomic sender counters: one word per rank
     static constexpr int64_t kNumScaleupAtomicCounterBytes = topology::kNumMaxRanksCap * sizeof(int);
     // Scale-out rank send/recv counts: a row of maximum positions per domain, each way
@@ -44,10 +46,21 @@ struct WorkspaceLayout {
     // Separate completion words: dispatch clears its counters; combine keeps watermarks for the reduction epilogue
     static constexpr int64_t kNumReadyAtomicBytes = static_cast<int64_t>(adaptive::kNumMaxChannels) * topology::kNumMaxScaleoutRanksCap * sizeof(int64_t);
 
+    // Direct work counters share a separate line: [0] dispatch tokens, [1] combine row chunks.
+    // Pad the profile header and direct grid counter; preserve every existing control offset.
+    static constexpr int64_t kNumTakeCounterBytes = 128;
+    static constexpr int64_t kNumProfileTailBytes = math::constexpr_align<int64_t>(sizeof(profile::Header) + sizeof(unsigned), kNumTakeCounterBytes);
+    // Dispatch publishes its eligibility flags before READY and clears zero-copy counts before ARRIVED.
+    static constexpr int64_t kNumDispatchFlagsBytes = topology::kNumMaxRanksCap * sizeof(int);
+    static constexpr int64_t kNumZeroCopyCountBytes = static_cast<int64_t>(topology::kNumMaxScaleupRanksCap) *
+                                                    topology::kNumMaxScaleupRanksCap * sizeof(int64_t);
+    static constexpr int64_t kNumZeroCopyBaseBytes = topology::kNumMaxScaleupRanksCap * sizeof(int64_t);
+
     static int64_t get_num_bytes() {
-        return kNumNotifyReductionBytes + kNumScaleupCountBytes + kNumScaleupAtomicCounterBytes +
+        return kNumHostBytes + kNumScaleupAtomicCounterBytes +
                kNumScaleoutRankCountBytes + kNumScaleoutExpertCountBytes + kNumChannelScaleupTailBytes +
-               kNumPeerBarrierBytes + 2 * kNumReadyAtomicBytes + sizeof(profile::Header);
+               kNumPeerBarrierBytes + 2 * kNumReadyAtomicBytes + kNumProfileTailBytes + kNumTakeCounterBytes +
+               kNumDispatchFlagsBytes + kNumZeroCopyCountBytes + kNumZeroCopyBaseBytes + kNumPeerBarrierRowBytes;
     }
 
     __forceinline__ __device__ __host__ int64_t* get_notify_reduction_workspace_ptr() const {
@@ -128,6 +141,82 @@ struct WorkspaceLayout {
         return math::advance_ptr<profile::Header>(get_combine_ready_atomic_buff(), kNumReadyAtomicBytes);
     }
 
+    // Local last-block arrival counter for direct mode; zero at rest, initialized with the whole workspace.
+    __forceinline__ __device__ __host__ unsigned* get_direct_grid_counter_ptr() const {
+        return math::advance_ptr<unsigned>(get_profile_header(), sizeof(profile::Header));
+    }
+
+    __forceinline__ __device__ __host__ unsigned* get_take_counter_ptr(int idx) const {
+        return math::advance_ptr<unsigned>(get_profile_header(), kNumProfileTailBytes) + idx;
+    }
+
+    __forceinline__ __device__ __host__ int* get_dispatch_flags_ptr(int world_rank) const {
+        return math::advance_ptr<int>(get_take_counter_ptr(0), kNumTakeCounterBytes) + world_rank;
+    }
+
+    __forceinline__ __device__ __host__ int64_t* get_zero_copy_count_ptr(int src_pos, int dst_pos) const {
+        return math::advance_ptr<int64_t>(get_dispatch_flags_ptr(0), kNumDispatchFlagsBytes) +
+               src_pos * topology::kNumMaxScaleupRanksCap + dst_pos;
+    }
+
+    __forceinline__ __device__ __host__ int64_t* get_zero_copy_base_ptr(int pos) const {
+        return math::advance_ptr<int64_t>(get_zero_copy_count_ptr(0, 0), kNumZeroCopyCountBytes) + pos;
+    }
+
+    // Local next epoch covered by this peer's last direct dispatch ARRIVED; zero before its first dispatch.
+    __forceinline__ __device__ __host__ int64_t* get_dispatch_arrived_epoch_ptr(int world_rank) const {
+        return math::advance_ptr<int64_t>(get_zero_copy_base_ptr(0), kNumZeroCopyBaseBytes) + world_rank;
+    }
+};
+
+// Compact output arrays live outside the communication arenas so combine cannot overwrite its own inputs.
+struct ZeroCopyLayout {
+    int64_t num_rows;
+    int num_hidden_bytes, num_sf_packs, num_topk;
+    void* base;
+
+    __forceinline__ __device__ __host__
+    ZeroCopyLayout(int64_t num_rows, int num_hidden_bytes, int num_sf_packs, int num_topk, void* base = nullptr):
+        num_rows(num_rows), num_hidden_bytes(num_hidden_bytes), num_sf_packs(num_sf_packs), num_topk(num_topk), base(base) {}
+
+    __forceinline__ __device__ __host__ int64_t aligned_bytes(int64_t row_bytes) const {
+        return math::align<int64_t>(num_rows * row_bytes, ptx::kNumTMAAlignBytes);
+    }
+    __forceinline__ __device__ __host__ int64_t sf_offset() const { return aligned_bytes(num_hidden_bytes); }
+    __forceinline__ __device__ __host__ int64_t topk_offset() const {
+        return sf_offset() + aligned_bytes(num_sf_packs * sizeof(sf_pack_t));
+    }
+    __forceinline__ __device__ __host__ int64_t weights_offset() const {
+        return topk_offset() + aligned_bytes(num_topk * sizeof(topk_idx_t));
+    }
+    __forceinline__ __device__ __host__ int64_t metadata_offset() const {
+        return weights_offset() + aligned_bytes(num_topk * sizeof(float));
+    }
+    __forceinline__ __device__ __host__ int64_t get_num_bytes() const {
+        return metadata_offset() + aligned_bytes((num_topk + 2) * sizeof(int));
+    }
+    __forceinline__ __device__ __host__ void* get_x() const { return base; }
+    __forceinline__ __device__ __host__ sf_pack_t* get_sf() const {
+        return math::advance_ptr<sf_pack_t>(base, sf_offset());
+    }
+    __forceinline__ __device__ __host__ topk_idx_t* get_topk_idx() const {
+        return math::advance_ptr<topk_idx_t>(base, topk_offset());
+    }
+    __forceinline__ __device__ __host__ float* get_topk_weights() const {
+        return math::advance_ptr<float>(base, weights_offset());
+    }
+    __forceinline__ __device__ __host__ int* get_src_metadata() const {
+        return math::advance_ptr<int>(base, metadata_offset());
+    }
+};
+
+struct ZeroCopyDispatch {
+    void* x = nullptr;
+    sf_pack_t* sf = nullptr;
+    topk_idx_t* topk_idx = nullptr;
+    float* topk_weights = nullptr;
+    int* src_metadata = nullptr;
+    int* enabled = nullptr;
 };
 
 // Notify shared memory: rank and expert counts, in whole strides of the notify threads.
@@ -265,6 +354,23 @@ struct BufferLayout {
         auto token_buffer = token_layout;
         token_buffer.set_base_ptr(static_cast<int8_t*>(base) + get_num_bytes_per_token() * token_idx);
         return token_buffer;
+    }
+};
+
+// The dispatch handle records one collective decision so every sender and the reducer use the same stride.
+struct CombineRecvBuffers {
+    void* shared;
+    void* separate;
+    const int* token_metadata_at_forward;
+    // On hybrid dispatch this word holds a source token index or the -1 end marker.
+    static constexpr int kAllSmall = -2;
+
+    __device__ __forceinline__ BufferLayout<false> scaleup(const TokenLayout& token_layout, int num_slots,
+                                                          int num_domains, int token_capacity, bool direct) const {
+        constexpr int limit = adaptive::kNumMaxSeparateCombineTokens;
+        if (direct and separate != nullptr and (token_capacity <= limit or *token_metadata_at_forward == kAllSmall))
+            return {token_layout, num_slots, token_capacity <= limit ? token_capacity : limit, separate};
+        return {token_layout, num_slots, num_domains * token_capacity, shared};
     }
 };
 
