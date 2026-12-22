@@ -21,12 +21,14 @@
 #include "gtest/gtest.h"
 
 #include "nixl.h"
+#include "nixl_monitor.h"
 #include "nixl_types.h"
 #include "plugin_manager.h"
 #include "transfer_request.h"
 
 #include <absl/strings/str_format.h>
 #include <absl/time/clock.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <cstdlib>
 #include <filesystem>
@@ -38,6 +40,8 @@
 #include <vector>
 #include <thread>
 #include <mutex>
+#include <set>
+#include <poll.h>
 
 #include "gpu_utils.h"
 #include "mocks/gmock_engine.h"
@@ -377,12 +381,13 @@ protected:
                  size_t expected_count,
                  const std::string &expected_notif,
                  nixl_notifs_t notif_map = {},
-                 nixlAgent *sender = nullptr) {
+                 nixlAgent *sender = nullptr,
+                 int retries = retry_count) {
         // Without a progress thread nothing else advances the sender's worker,
         // so its queued notifications would never be flushed to the receiver.
         // When the sender is the receiver, polling it below already does that.
         nixl_notifs_t sender_notifs;
-        for (int i = 0; i < retry_count; i++) {
+        for (int i = 0; i < retries; i++) {
             if (sender != nullptr && sender != &agent && !isProgressThreadEnabled()) {
                 ASSERT_EQ(NIXL_SUCCESS, sender->getNotifs(sender_notifs));
             }
@@ -501,6 +506,9 @@ protected:
                         std::this_thread::sleep_for(retry_timeout);
                     }
                     EXPECT_TRUE(status == NIXL_SUCCESS);
+                    if (status != NIXL_SUCCESS) {
+                        break;
+                    }
                 }
 
                 auto total_time = absl::ToDoubleSeconds(absl::Now() - start_time);
@@ -539,7 +547,15 @@ protected:
             thread.join();
         }
 
-        verifyNotifs(to, from_name, repeat * num_threads, notif_msg, std::move(notif_map), &from);
+        // After a stalled transfer, waiting for its notifications would only burn another full
+        // retry period: poll once to report how many arrived.
+        verifyNotifs(to,
+                     from_name,
+                     repeat * num_threads,
+                     notif_msg,
+                     std::move(notif_map),
+                     &from,
+                     HasFailure() ? 1 : retry_count);
     }
 
     nixlAgent &getAgent(size_t idx)
@@ -627,7 +643,11 @@ TEST_P(TestTransfer, RandomSizes)
          {40, 2048, 2, 1}}};
     constexpr nixl_mem_t mem_type = DRAM_SEG;
 
+    // After a stalled transfer, every later one would wait out its full retry period too
     for (const auto &[size, count, repeat, num_threads] : test_cases) {
+        if (HasFailure()) {
+            break;
+        }
         std::vector<MemBuffer> src_buffers, dst_buffers;
 
         createRegisteredMem(getAgent(0), size, count, mem_type, src_buffers);
@@ -635,6 +655,9 @@ TEST_P(TestTransfer, RandomSizes)
 
         exchangeMD(0, 1);
         for (const auto op : {NIXL_WRITE, NIXL_READ}) {
+            if (HasFailure()) {
+                break;
+            }
             doTransfer(getAgent(0),
                        getAgentName(0),
                        getAgent(1),
@@ -876,6 +899,132 @@ TEST_P(TestTransfer, EmptyNotificationPayload) {
     constexpr size_t num_threads = 2;
     doNotificationTest(
         getAgent(0), getAgentName(0), getAgent(1), getAgentName(1), repeat, num_threads, "");
+}
+
+// Waits on a completion monitor for notifying requests. The largest one is split
+// by a thread pool.
+TEST_P(TestTransfer, CompletionMonitorWaitAll) {
+    constexpr size_t size = 64;
+    constexpr uint32_t posts = 2;
+    constexpr nixl_mem_t mem_type = DRAM_SEG;
+    const std::string notif = "monitored";
+
+    struct transfer {
+        std::vector<MemBuffer> local, remote;
+        nixlXferReqH *req = nullptr;
+    };
+
+    std::vector<transfer> transfers(3);
+    size_t count = 1;
+    for (auto &xfer : transfers) {
+        createRegisteredMem(getAgent(0), size, count, mem_type, xfer.local);
+        createRegisteredMem(getAgent(1), size, count, mem_type, xfer.remote);
+        count *= 8;
+    }
+    exchangeMD(0, 1);
+
+    nixlCompletionMonitor monitor(getAgent(0));
+    nixl_opt_args_t opts;
+    opts.notif = notif;
+    opts.monitor = &monitor;
+    for (auto &xfer : transfers) {
+        ASSERT_EQ(NIXL_SUCCESS,
+                  getAgent(0).createXferReq(NIXL_WRITE,
+                                            makeDescList<nixlBasicDesc>(xfer.local, mem_type),
+                                            makeDescList<nixlBasicDesc>(xfer.remote, mem_type),
+                                            getAgentName(1),
+                                            xfer.req));
+    }
+
+    if (!isProgressThreadEnabled() || (getBackendName() != "UCX")) {
+        const LogIgnoreGuard lig("does not support completion monitors");
+        EXPECT_EQ(NIXL_ERR_NOT_SUPPORTED, getAgent(0).postXferReq(transfers[0].req, &opts));
+        EXPECT_EQ(0u, monitor.size());
+    } else {
+        std::vector<nixlXferCompletion> done;
+        for (uint32_t seed = 1; seed <= posts; ++seed) {
+            std::vector<nixlXferReqH *> posted, returned;
+            for (const auto &xfer : transfers) {
+                fillPayloads(xfer.local, seed);
+                const nixl_status_t status = getAgent(0).postXferReq(xfer.req, &opts);
+                ASSERT_TRUE((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG));
+                posted.push_back(xfer.req);
+            }
+            EXPECT_EQ(transfers.size(), monitor.size());
+            ASSERT_EQ(NIXL_SUCCESS, monitor.waitAll(done, std::chrono::seconds(30)));
+            for (const auto &completion : done) {
+                EXPECT_EQ(NIXL_SUCCESS, completion.status);
+                returned.push_back(completion.req);
+            }
+            EXPECT_THAT(returned, testing::UnorderedElementsAreArray(posted));
+            for (const auto &xfer : transfers) {
+                checkPayloads(xfer.remote, seed);
+            }
+        }
+        verifyNotifs(getAgent(1), getAgentName(0), posts * transfers.size(), notif);
+    }
+
+    for (const auto &xfer : transfers) {
+        EXPECT_EQ(NIXL_SUCCESS, getAgent(0).releaseXferReq(xfer.req));
+    }
+    invalidateMD(0, 1);
+    for (const auto &xfer : transfers) {
+        deregisterMem(getAgent(0), xfer.local, mem_type);
+        deregisterMem(getAgent(1), xfer.remote, mem_type);
+    }
+}
+
+// Collects completions like an event loop, which polls the monitor descriptor
+TEST_P(TestTransfer, CompletionMonitorDescriptor) {
+    if (!isProgressThreadEnabled() || (getBackendName() != "UCX")) {
+        GTEST_SKIP() << "Completion monitors need UCX with a progress thread";
+    }
+    constexpr size_t size = 64;
+    constexpr size_t count = 4;
+    constexpr nixl_mem_t mem_type = DRAM_SEG;
+
+    std::vector<MemBuffer> local, remote;
+    createRegisteredMem(getAgent(0), size, count, mem_type, local);
+    createRegisteredMem(getAgent(1), size, count, mem_type, remote);
+    exchangeMD(0, 1);
+
+    nixlCompletionMonitor monitor(getAgent(0));
+    nixl_opt_args_t opts;
+    opts.monitor = &monitor;
+    std::set<nixlXferReqH *> pending;
+    for (size_t i = 0; i < count; ++i) {
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(NIXL_SUCCESS,
+                  getAgent(0).createXferReq(NIXL_WRITE,
+                                            makeDescList<nixlBasicDesc>({local[i]}, mem_type),
+                                            makeDescList<nixlBasicDesc>({remote[i]}, mem_type),
+                                            getAgentName(1),
+                                            req));
+        const nixl_status_t status = getAgent(0).postXferReq(req, &opts);
+        ASSERT_TRUE((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG));
+        pending.insert(req);
+    }
+
+    std::vector<nixlXferCompletion> done;
+    while (!pending.empty()) {
+        pollfd pfd = {monitor.fd(), POLLIN, 0};
+        ASSERT_EQ(1, poll(&pfd, 1, 30000));
+        const nixl_status_t status = monitor.waitAny(done, std::chrono::milliseconds(0));
+        ASSERT_TRUE((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG));
+        for (const auto &completion : done) {
+            EXPECT_EQ(NIXL_SUCCESS, completion.status);
+            if (pending.erase(completion.req) == 1) {
+                EXPECT_EQ(NIXL_SUCCESS, getAgent(0).releaseXferReq(completion.req));
+            } else {
+                ADD_FAILURE() << "the monitor returned a request twice";
+            }
+        }
+    }
+    EXPECT_EQ(0u, monitor.size());
+
+    invalidateMD(0, 1);
+    deregisterMem(getAgent(0), local, mem_type);
+    deregisterMem(getAgent(1), remote, mem_type);
 }
 
 // TCP with small socket buffers: an agent that does not progress holds back a
