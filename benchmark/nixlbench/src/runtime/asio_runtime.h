@@ -142,7 +142,10 @@ public:
     int
     barrier(const std::string &barrier_id, const bool finishing) override {
         const std::string barrier_name = barrier_id + "/" + std::to_string(++barrier_);
-        postSend(asio_msg_type_t::BARRIER, barrier_name.data(), barrier_name.size(), finishing);
+        // A peer that reached this barrier and left has nothing more to receive; its
+        // barrier message, already received, still completes the barrier
+        (void)trySend(
+            asio_msg_type_t::BARRIER, barrier_name.data(), barrier_name.size(), finishing);
         recvWait(asio_msg_type_t::BARRIER,
                  [&](const std::string &data) { return data == barrier_name; });
         return 0;
@@ -221,6 +224,18 @@ private:
              const void *data,
              const std::size_t size,
              const bool finishing = false) {
+        if (!trySend(type, data, size, finishing)) {
+            throw std::runtime_error("ASIO peer closed the connection");
+        }
+    }
+
+    // Queues the message; false, with nothing queued, once the peer closed the connection:
+    // the event loop has then stopped, so a queued send would never run
+    [[nodiscard]] bool
+    trySend(const asio_msg_type_t type,
+            const void *data,
+            const std::size_t size,
+            const bool finishing = false) {
         if (size > sizeMask_) {
             throw std::runtime_error("Runtime message size " + std::to_string(size) +
                                      " exceeds 16MB-1 limit");
@@ -236,6 +251,9 @@ private:
             if (exception_) {
                 std::rethrow_exception(exception_);
             }
+            if (closed_) {
+                return false;
+            }
             finishing_ = finishing;
         }
         asio::post(context_, [this, buffer]() {
@@ -246,6 +264,7 @@ private:
                 sendImpl();
             }
         });
+        return true;
     }
 
     void
@@ -271,6 +290,14 @@ private:
         asio::async_read(*socket_,
                          asio::buffer(&head_, sizeof(head_)),
                          [this](const asio::error_code &ec, const std::size_t done) {
+                             // The peer exits once its final barrier completes, which can be
+                             // before this side stops reading.
+                             if ((ec == asio::error::eof) && (done == 0)) {
+                                 const std::unique_lock lock(mutex_);
+                                 closed_ = true;
+                                 cond_.notify_all();
+                                 return;
+                             }
                              if (ec.value()) {
                                  throw std::runtime_error("ASIO Read head failed: " + ec.message());
                              }
@@ -308,33 +335,34 @@ private:
     void
     recvWait(const asio_msg_type_t type, F &&f) {
         std::unique_lock lock(mutex_);
-        if (exception_) {
-            std::rethrow_exception(exception_);
-        }
+        bool received = false;
 
         // We don't care about scanning the whole list every time because
         // the list is expected to be very small and not checked frequently.
+        // A message that arrived before the connection ended still counts.
 
         if (!cond_.wait_for(lock, recvTimeout_, [&]() {
-                if (exception_) {
-                    return true;
-                }
                 for (auto it = incoming_.begin(); it != incoming_.end(); ++it) {
                     if ((it->type == type) && f(it->data)) {
                         incoming_.erase(it);
+                        received = true;
                         return true;
                     }
                 }
-                return false;
+                return exception_ || closed_;
             })) {
             throw std::runtime_error("ASIO Receive timeout after " +
                                      std::to_string(recvTimeout_.count()) +
                                      " s (--asio_recv_timeout_s)");
         }
 
+        if (received) {
+            return;
+        }
         if (exception_) {
             std::rethrow_exception(exception_);
         }
+        throw std::runtime_error("ASIO peer closed the connection");
     }
 
     const std::chrono::seconds recvTimeout_; // For each wait on the other instance
@@ -346,6 +374,7 @@ private:
     std::condition_variable cond_;
     std::list<xferBenchAsioIncoming> incoming_;
     std::exception_ptr exception_;
+    bool closed_ = false;
 
     bool finishing_ = false;
     std::uint32_t head_;
