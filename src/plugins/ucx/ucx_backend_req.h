@@ -168,7 +168,7 @@ public:
             } else {
                 NIXL_ERROR << "request handle " << this
                            << ": UCX completed the endpoint flush while the data request"
-                           << " failed with " << nixlEnumStrings::statusStr(ret);
+                           << " failed with status " << ret;
                 requests_[incomplete_reqs++] = req;
                 out_ret = checkConnection(ret);
             }

@@ -118,6 +118,52 @@ toNixlStatus(const ep_state_t t) noexcept {
     return NIXL_ERR_BACKEND;
 }
 
+// nixl_status_t is a plain (weakly typed) enum, so it cannot use the
+// enum-class helpers above.  The names intentionally mirror
+// nixlEnumStrings::statusStr() in the core library, which a plugin must not
+// call: libplugin_UCX.so is loaded with dlopen(2) and does not link against
+// libnixl.so, so referencing that symbol fails at link time.
+[[nodiscard]] constexpr std::string_view
+toStringView(const nixl_status_t status) noexcept {
+    switch (status) {
+    case NIXL_IN_PROG:
+        return "NIXL_IN_PROG";
+    case NIXL_SUCCESS:
+        return "NIXL_SUCCESS";
+    case NIXL_ERR_NOT_POSTED:
+        return "NIXL_ERR_NOT_POSTED";
+    case NIXL_ERR_INVALID_PARAM:
+        return "NIXL_ERR_INVALID_PARAM";
+    case NIXL_ERR_BACKEND:
+        return "NIXL_ERR_BACKEND";
+    case NIXL_ERR_NOT_FOUND:
+        return "NIXL_ERR_NOT_FOUND";
+    case NIXL_ERR_MISMATCH:
+        return "NIXL_ERR_MISMATCH";
+    case NIXL_ERR_NOT_ALLOWED:
+        return "NIXL_ERR_NOT_ALLOWED";
+    case NIXL_ERR_REPOST_ACTIVE:
+        return "NIXL_ERR_REPOST_ACTIVE";
+    case NIXL_ERR_UNKNOWN:
+        return "NIXL_ERR_UNKNOWN";
+    case NIXL_ERR_NOT_SUPPORTED:
+        return "NIXL_ERR_NOT_SUPPORTED";
+    case NIXL_ERR_REMOTE_DISCONNECT:
+        return "NIXL_ERR_REMOTE_DISCONNECT";
+    case NIXL_ERR_CANCELED:
+        return "NIXL_ERR_CANCELED";
+    case NIXL_ERR_NO_TELEMETRY:
+        return "NIXL_ERR_NO_TELEMETRY";
+    }
+    return nixl::ucx::invalid_string;
+}
+
+inline std::ostream &
+operator<<(std::ostream &os, const nixl_status_t status) {
+    toStream(os, status);
+    return os;
+}
+
 // Functions for weakly typed enums.
 
 // Prints warning for unexpected values.
