@@ -19,15 +19,29 @@ that file in the same change when needed.
 - Inspect consumers before treating a file as documentation-only. Markdown
   used by packaging, builds, generated code, or tests must retain the
   appropriate build/test component. Existing packaging inputs include
-  `/README.md`, `benchmark/kvbench/README.md`,
-  `src/bindings/python/nixl-meta/README.md`, and
+  `/README.md`, `benchmark/kvbench/README.md`, `examples/rust/README.md`,
+  `src/bindings/python/nixl-meta/README.md`,
+  `runtime/store/bench/README.md`, and
   `runtime/store/crates/python-bindings/README.md`.
+- Trace packaging inputs through manifest templates (for example,
+  `pyproject.toml.in`), inherited workspace metadata, generated manifests, and
+  build-system copies or targets. Check implicit conventions too: Cargo uses
+  a package's README by default even without a `readme` field. Searching only
+  final `pyproject.toml` files misses inputs such as the nixl-meta README copied
+  by Meson. Protect a build input with a more specific component entry when
+  a docs glob would claim it.
 - On moves and renames, update obsolete exact-path entries when appropriate
   and check both paths: the dispatcher considers the old and new names.
 - Verify the resulting component with `load_components` and `components_for`
   in `.ci/scripts/check_path_filters.py`. Its command-line registration check
   alone does not prove a documentation file selects `docs`. Confirm that
   accompanying code changes still select their existing build components.
+- When changing filter rules, compare the winning components for every
+  tracked file against the base branch and inspect each newly skipped path's
+  consumers. Exercise the Jenkins Groovy matcher and job selection as well
+  as the Python matcher, including mixed changes, renames, `ci:full`, manual
+  runs, and fallback-to-full behavior. Distinguish local simulations from
+  actual Jenkins execution when reporting validation.
 
 These filters control Jenkins jobs. GitHub Actions workflows have separate
 triggers; registering documentation here does not disable those workflows.
