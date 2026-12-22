@@ -33,16 +33,16 @@ jobs:
       CCACHE_MAXSIZE: 1G
       CCACHE_COMPRESS: "true"
       CCACHE_COMPILERCHECK: content
-      UCX_TLS: tcp,self
     steps:
       - name: Checkout code
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
 
-      # Note: libabsl-dev (20220623.1 on Ubuntu 24.04) lacks absl_log and triggers
-      # meson.build's version guard; Meson builds subprojects/abseil-cpp.wrap instead.
-      # libfabric-dev (1.17.0 on Ubuntu 24.04) is also omitted because NIXL requires >= 1.21.0.
+      # Note: Ubuntu 24.04's distro packages for libabsl-dev (20220623.1),
+      # libfabric-dev (1.17.0), and libucx-dev (1.16.0) are too old for NIXL
+      # (Meson falls back to subprojects/abseil-cpp.wrap, and cpu-fast excludes
+      # libfabric/UCX transport tests).
       - name: Install system dependencies
         run: |
           echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
@@ -54,7 +54,6 @@ jobs:
             libgmock-dev \
             libgtest-dev \
             libhiredis-dev \
-            libucx-dev \
             liburing-dev \
             meson \
             ninja-build \
@@ -76,6 +75,7 @@ jobs:
           meson setup build-cpu \
             --buildtype=debug \
             -Ddisable_cuda=true \
+            -Ddisable_plugins=UCX \
             -Dbuild_tests=true \
             -Dbuild_examples=false
 
