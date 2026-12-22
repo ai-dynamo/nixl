@@ -687,14 +687,8 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
         config.modify("MAX_HCA_PER_GPU", "auto");
     }
 
-    if (!required_device_type && ucpVersion_ >= UCP_VERSION(1, 24)) {
-        if (max_notif_per_channel) {
-            config.modifyAlways("RC_GDA_MAX_NOTIF_PER_CHANNEL",
-                                std::to_string(*max_notif_per_channel));
-        } else {
-            config.modify("RC_GDA_MAX_NOTIF_PER_CHANNEL",
-                          std::to_string(nixl_ucx_default_max_notif));
-        }
+    if (!required_device_type && ucpVersion_ >= UCP_VERSION(1, 24) && max_notif_per_channel) {
+        config.modifyAlways("RC_GDA_MAX_NOTIF_PER_CHANNEL", std::to_string(*max_notif_per_channel));
     }
 
     if (ucpVersion_ >= UCP_VERSION(1, 22)) {
