@@ -63,8 +63,8 @@ env:
   SLURM_GRES: gpu:2
   SLURM_MEM: 128G
   SLURM_MINCPUS: 24
-  # Nodes whose configuration differs from the rest of the partition
-  SLURM_EXCLUDE: 'vr-nvl72-ts3-l06-comp137,vr-nvl72-ts3-l06-comp139,vr-nvl72-ts3-l06-comp141,vr-nvl72-ts2b-l10-comp102'
+  # IMEX feature as a proxy for a working NVLink fabric, which the UCX device API tests need
+  SLURM_CONSTRAINT: 'IMEX'
   SLURM_JOB_TIMEOUT: '02:30:00'
   SLURM_IMMEDIATE_TIMEOUT: 414000
   SSH_CREDENTIALS_ID: 'svc-nixl-ssh_key'
@@ -184,7 +184,7 @@ steps:
         "--gres=${SLURM_GRES}",
         "--mem=${SLURM_MEM}",
         "--mincpus=${SLURM_MINCPUS}",
-        "--exclude=${SLURM_EXCLUDE}"
+        "--constraint=${SLURM_CONSTRAINT}"
       ]
 
   - name: Sync Container Image
@@ -219,7 +219,7 @@ steps:
     run: run
     args:
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_${BUILD_NUMBER}.txt"
-      testScript: ".gitlab/test_python.sh ${NIXL_INSTALL_DIR}"
+      testScript: "NIXL_CI_RESERVE_TCP_PORTS=1 .gitlab/test_python.sh ${NIXL_INSTALL_DIR}"
       headNode: "${SLURM_HEAD_NODE}"
       headUser: "${SLURM_HEAD_USER}"
       dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-vr-test:${BUILD_NUMBER}"
@@ -236,7 +236,7 @@ steps:
     run: run
     args:
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_${BUILD_NUMBER}.txt"
-      testScript: ".gitlab/test_rust.sh ${NIXL_INSTALL_DIR}"
+      testScript: "NIXL_CI_RESERVE_TCP_PORTS=1 .gitlab/test_rust.sh ${NIXL_INSTALL_DIR}"
       headNode: "${SLURM_HEAD_NODE}"
       headUser: "${SLURM_HEAD_USER}"
       dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-vr-test:${BUILD_NUMBER}"
@@ -253,7 +253,7 @@ steps:
     run: run
     args:
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_${BUILD_NUMBER}.txt"
-      testScript: ".gitlab/test_cpp.sh ${NIXL_INSTALL_DIR} run_uring"
+      testScript: "NIXL_CI_RESERVE_TCP_PORTS=1 .gitlab/test_cpp.sh ${NIXL_INSTALL_DIR} run_uring"
       headNode: "${SLURM_HEAD_NODE}"
       headUser: "${SLURM_HEAD_USER}"
       dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-vr-test:${BUILD_NUMBER}"
@@ -273,7 +273,7 @@ steps:
     run: run
     args:
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_${BUILD_NUMBER}.txt"
-      testScript: ".gitlab/test_nixlbench.sh ${NIXL_INSTALL_DIR}"
+      testScript: "NIXL_CI_RESERVE_TCP_PORTS=1 .gitlab/test_nixlbench.sh ${NIXL_INSTALL_DIR}"
       headNode: "${SLURM_HEAD_NODE}"
       headUser: "${SLURM_HEAD_USER}"
       dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-vr-test:${BUILD_NUMBER}"

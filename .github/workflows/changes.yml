@@ -1,0 +1,126 @@
+# Reusable workflow: reports which CI components a PR touches, using
+# .ci/path-filters.yaml (see .ci/docs/ci-overview.md, "Path filtering").
+# Output `components` is a JSON array; gate a job on it with
+#   needs: changes
+#   if: contains(fromJSON(needs.changes.outputs.components), 'all') || ...
+# Every doubt resolves to ["all"], and this workflow never fails: a failed
+# `needs` job would make dependent jobs skip, which looks green.
+name: Changes
+
+on:
+  workflow_call:
+    outputs:
+      components:
+        description: JSON array of components touched by the PR
+        value: ${{ jobs.detect.outputs.components }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  detect:
+    name: Detect changed components
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      components: ${{ steps.final.outputs.components }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .ci
+        continue-on-error: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+        continue-on-error: true
+
+      - name: Install PyYAML
+        run: pip install pyyaml==6.0.2
+        continue-on-error: true
+
+      - name: Detect
+        id: detect
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REF_NAME: ${{ github.ref_name }}
+          # The commit this run tests; for pull_request, github.sha is the
+          # merge commit, so take the PR head instead.
+          RUN_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          emit() { echo "components=$1" >> "$GITHUB_OUTPUT"; echo "components: $1"; }
+
+          case "$EVENT" in
+            pull_request) n="$PR_NUMBER" ;;
+            push)
+              if [[ "$REF_NAME" =~ ^pull-request/([0-9]+)$ ]]; then
+                n="${BASH_REMATCH[1]}"
+              else
+                echo "push to $REF_NAME: full run"
+                emit '["all"]'
+                exit 0
+              fi
+              ;;
+            *)
+              echo "event $EVENT: full run"
+              emit '["all"]'
+              exit 0
+              ;;
+          esac
+
+          # First line: changed file count; the rest: label names.
+          info=$(gh api "repos/$REPO/pulls/$n" --jq '.changed_files, (.labels[].name)')
+          if grep -qx 'ci:full' <<<"$info"; then
+            echo "label ci:full: full run"
+            emit '["all"]'
+            exit 0
+          fi
+          # The files API lists at most 3000 files, so a larger PR is cut short.
+          if [ "$(head -n1 <<<"$info")" -ge 3000 ]; then
+            echo "3000 or more changed files: full run"
+            emit '["all"]'
+            exit 0
+          fi
+
+          # previous_filename covers renames: both the old and new path count.
+          files=$(gh api --paginate "repos/$REPO/pulls/$n/files" \
+            --jq '.[] | .filename, (.previous_filename // empty)')
+          # The API lists the PR's current head, not this run's commit. Checked
+          # after the listing, so a push during it is caught too.
+          head=$(gh api "repos/$REPO/pulls/$n" --jq '.head.sha')
+          if [ "$head" != "$RUN_SHA" ]; then
+            echo "PR head $head is not this run's commit $RUN_SHA: full run"
+            emit '["all"]'
+            exit 0
+          fi
+          if [ -z "$files" ]; then
+            echo "no changed files: full run"
+            emit '["all"]'
+            exit 0
+          fi
+
+          echo "PR #$n changed paths:"
+          sed 's/^/  /' <<<"$files"
+          # A failed script or non-array output exits here (set -e), and the
+          # Fail open step turns the missing output into ["all"].
+          out=$(python .ci/scripts/check_path_filters.py --components <<<"$files")
+          jq -e 'type == "array"' <<<"$out" >/dev/null
+          emit "$out"
+
+      - name: Fail open
+        id: final
+        if: always()
+        env:
+          DETECTED: ${{ steps.detect.outputs.components }}
+        run: |
+          if [ -z "$DETECTED" ]; then
+            echo "detection failed: full run"
+            DETECTED='["all"]'
+          fi
+          echo "components=$DETECTED" >> "$GITHUB_OUTPUT"

@@ -53,12 +53,12 @@ All files below live in `.github/workflows/`.
 ### AWS NIXL Validation (`aws_efa_validation.yml`)
 - **Trigger:** same as above — `push` to `main` / `pull-request/<n>`.
 - **What it does:** Runs the AWS EFA validation test suite (`run_aws_tests`) against AWS infrastructure.
-- **Automatic on every PR:** Yes.
+- **Automatic on every PR:** Only when the PR's components include `all`, so a docs-only PR skips it (see [GitHub Actions path filtering](#github-actions-workflows-1)). Every push to `main` runs it.
 
 ### Clang Format Check (`clang-format.yml`)
 - **Trigger:** `pull_request`.
 - **What it does:** Runs `clang-format-19` over the C/C++ lines changed in the PR (excluding `examples/device/ep` and `runtime/ep`) and fails on formatting violations.
-- **Automatic on every PR:** Yes.
+- **Automatic on every PR:** Only when the PR touches `all`, `ci` or `nixl_store`, so a docs-only PR skips it (see [GitHub Actions path filtering](#github-actions-workflows-1)).
 
 ### Copyright Checks (`copyright-checks.yml`)
 - **Trigger:** `pull_request`.
@@ -73,7 +73,7 @@ All files below live in `.github/workflows/`.
 ### Python Checks (`python-checks.yml`)
 - **Trigger:** `pull_request`.
 - **What it does:** Runs `.ci/scripts/check_prints.sh` against `./src`, `./test`, `./benchmark`, `./examples/python` to flag stray `print()` calls.
-- **Automatic on every PR:** Yes.
+- **Automatic on every PR:** Only when the PR touches `all`, `ci` or `nixl_store`, so a docs-only PR skips it (see [GitHub Actions path filtering](#github-actions-workflows-1)).
 
 ### NIXL Store Checks (`store-checks.yml`)
 - **Trigger:** `pull_request` and `push` to `main`, only when `runtime/store/**`, `src/bindings/rust/**` (the Store builds `nixl-sys` from it) or the workflow file itself change.
@@ -189,8 +189,8 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
   - `nixl-ci-cmx` — `.ci/jenkins/lib/test-cmx-matrix.yaml` (DOCA_MEMOS smoke test against mocks, in the job container)
   - `nixl-ci-dl-gpu` — `.ci/jenkins/lib/test-dl-matrix.yaml` (dlcluster.nvidia.com; requests 2 GPUs (`--gres=gpu:2`) rather than a whole node)
   - `nixl-ci-dl-gpu-ep` — `.ci/jenkins/lib/test-dl-ep-matrix.yaml` (NIXL EP tests on dlcluster.nvidia.com)
-  - `nixl-ci-gpu-vr` — `.ci/jenkins/lib/test-vr-matrix.yaml` (same tests as `nixl-ci-dl-gpu`, on the Vera Rubin `vrnvl72` partition / `rubin` account; requests 2 GPUs (`--gres=gpu:2`) rather than a whole node, so it can run on a partly used node of the busy partition; nodes with a differing configuration are excluded via `SLURM_EXCLUDE`)
-  - `nixl-ci-gpu-vr-ep` — `.ci/jenkins/lib/test-vr-ep-matrix.yaml` (the Vera Rubin twin of `nixl-ci-dl-gpu-ep`: NIXL EP native and vLLM tests on the `vrnvl72` partition / `rubin` account, with Triton pointed at the image's CUDA ptxas (`TRITON_PTXAS_BLACKWELL_PATH`) since its bundled one cannot target Rubin (sm_107); requests 4 GPUs (`--gres=gpu:4`) for the four EP ranks and excludes nodes with a differing configuration via `SLURM_EXCLUDE`. Shares the EP base/build_helper images with `nixl-ci-dl-gpu-ep`)
+  - `nixl-ci-gpu-vr` — `.ci/jenkins/lib/test-vr-matrix.yaml` (same tests as `nixl-ci-dl-gpu`, on the Vera Rubin `vrnvl72` partition / `rubin` account; requests 2 GPUs (`--gres=gpu:2`) rather than a whole node, so it can run on a partly used node of the busy partition; only nodes with the `IMEX` Slurm feature are used (`SLURM_CONSTRAINT`), as a proxy for a working NVLink fabric, which the UCX GPU device API tests need)
+  - `nixl-ci-gpu-vr-ep` — `.ci/jenkins/lib/test-vr-ep-matrix.yaml` (the Vera Rubin twin of `nixl-ci-dl-gpu-ep`: NIXL EP native and vLLM tests on the `vrnvl72` partition / `rubin` account, with Triton pointed at the image's CUDA ptxas (`TRITON_PTXAS_BLACKWELL_PATH`) since its bundled one cannot target Rubin (sm_107); requests 4 GPUs (`--gres=gpu:4`) for the four EP ranks and, like `nixl-ci-gpu-vr`, only uses nodes with the `IMEX` Slurm feature (`SLURM_CONSTRAINT`). Shares the EP base/build_helper images with `nixl-ci-dl-gpu-ep`)
   - `nixl-ci-build-wheel` — `.ci/jenkins/lib/build-wheel-matrix.yaml`
   - `nixl-ci-test-sanitizers` — `.ci/jenkins/lib/test-sanitizer-matrix.yaml` (ASan/UBSan + TSan)
   - `nixl-ci-build-container-pr` — `.ci/jenkins/lib/build-container-pr-matrix.yaml`
@@ -209,6 +209,7 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
 
 - **Trigger:** Fan-out from `nixl-ci-dispatcher` (same as the other PR CI jobs).
 - **What it does:** Build-only verification (no push) of the `nixl` (EP + debug) and `nixlbench` container images — one matrix cell per target/arch (x86_64 and aarch64), all in parallel. It runs the same `contrib/build-container.sh` / `benchmark/nixlbench/contrib/build.sh` the standalone `nixl-ci-build-container` job runs, so container/packaging breakage (e.g. a missing `--torch-versions`, or an EP nvlink register-count failure) is caught on the PR instead of only by the nightly job. Like the other leaf jobs it runs whenever the dispatcher fans out. It passes no base-image flags, so each target builds on the base image pinned in its own Dockerfile (`nvcr.io/nvidia/cuda-dl-base`) — the gate therefore exercises the base the shipped images actually use. It previously pinned a DLFW PyTorch base, which skipped the torch and DOCA SDK installs that `cuda-dl-base` requires, so the build path under test diverged from the released one.
+- **Cached dependency stage:** `contrib/Dockerfile` is split like `Dockerfile.manylinux`: the `nixl_base` stage holds everything before the NIXL source is copied in (apt, DOCA, gRPC, aws-sdk-cpp, Azure SDK, 3FS, UCX, libfabric, torch), and the last stage compiles NIXL `FROM $nixl_base`. ci-demo builds `--target nixl_base` per arch and pushes it as `nixl-container-pr-base:${CI_IMAGE_TAG}` (same build args the `nixl` cell passes for those stages); the `nixl` cells pass it via `DOCKER_BUILD_EXTRA_ARGS="... --build-arg nixl_base=<image>"`, so they only compile NIXL and no longer clone or build the dependencies on every PR. `contrib/Dockerfile` is in `CI_FILES`, so a PR that changes it gets a new tag and a fresh `nixl_base`. `benchmark/nixlbench/contrib/Dockerfile` is split the same way: its `nixlbench_base` stage (apt, DOCA, gRPC, aws-sdk-cpp, Azure SDK, libfabric, torch) now comes before UCX, which is still built per run, so the `nixlbench` cells pass `--build-arg nixlbench_base=<image>` (`nixlbench-container-pr-base`; ci-demo builds it with `--build-context nixl=.` for `doca.env`). Builds without these build-args (the nightly `nixl-ci-build-container`, users) still build every stage from scratch.
 - **Automatic on every PR:** Yes — whenever the dispatcher runs (like the other dispatcher jobs).
 
 ### `nixl-ci-build-wheel` (dispatcher-triggered)
@@ -323,13 +324,20 @@ always means "run every job".
 
 | Component | Covers | Why |
 |---|---|---|
-| `docs` | `docs/**`, `fern/**`, `.ci/docs/**` (this file), `skills/**` and its `.agents/skills` and `.claude/skills` symlinks, and `*.md` anywhere a more specific entry does not claim it, i.e. the root-level `ATTRIBUTIONS-*.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `SECURITY.md` | a docs-only PR runs no Jenkins job; Markdown inside `src/`, `examples/` etc. stays with `all` because those entries are more specific |
+| `docs` | `docs/**`, `fern/**`, `.ci/docs/**` (this file), `skills/**` and its `.agents/skills` and `.claude/skills` symlinks, the registered nested README paths, and `*.md` anywhere a more specific entry does not claim it | a docs-only PR runs no Jenkins job; the nested README entries override their enclosing code subtrees, while other Markdown inside code subtrees keeps its component |
 | `ci` | `.github/**`, `.ci/path-filters.yaml`, the pre-commit/GitHub-Actions-only scripts `check_path_filters.py` and `check_prints.sh`, the queue monitor's `slurm-queue-monitor-matrix.yaml` and `slurm-queue-monitor.py`, and the root repo, lint and review configs (`.clang-format`, `.clang-tidy`, `.coderabbit.yaml`, `.codespellrc`, `.gitignore`, `.pre-commit-config.yaml`, `CODEOWNERS`) | no Jenkins PR job reads these files, so a Jenkins run tests nothing they change; GitHub Actions run them, and only the standalone `nixl-ci-queue-monitor` reads its two files. The rest of `.ci/` stays in `all` (PR jobs use it), and so do files only nightly jobs read, and `.gitlab/**` (the build and test scripts the Jenkins matrices run) |
-| `nixl_store` | `runtime/store/**`, `.github/workflows/store-checks.yml`, `.gitlab/test_store_smoke.sh` | runs the non-GPU job, including its Store smoke step |
-| `all` | one entry per top-level directory and root file, plus `/README.md` | runs every job; the root README is pulled back out of `docs` because `pyproject.toml` embeds it in the wheel, so renaming or deleting it must build on main |
+| `nixl_store` | `runtime/store/**`, `.github/workflows/store-checks.yml`, `.gitlab/test_store_smoke.sh` | runs the non-GPU job, including its Store smoke step; the registered documentation READMEs select `docs`, while the benchmark and Python bindings packaging READMEs retain `nixl_store` |
+| `all` | one entry per top-level directory and root file, plus explicit root, nixl-meta and Rust example README entries | runs every job; packaging READMEs retain build coverage, including kvbench through `benchmark/**` |
 
 `CODEOWNERS` routes `.ci/path-filters.yaml` to `@ai-dynamo/nixl-devops` on
 purpose: maintainers author the entries and DevOps approve them.
+
+Before classifying Markdown as documentation-only, inspect packaging and build
+consumers, including manifest templates, generated or copied inputs, workspace
+inheritance, and implicit conventions such as Cargo's package README discovery.
+`AGENTS.md` records this rule and the packaging exceptions; `CLAUDE.md` imports
+that shared guidance. Check winning components with `components_for`, because
+the registration hook alone only proves a file matches some entry.
 
 ### Registering a path
 
@@ -388,8 +396,8 @@ run.
 
 | PR touches | Component set | Runs | Statuses |
 |---|---|---|---|
-| `docs/...` or `CONTRIBUTING.md` only | `docs` | nothing | 10 green "Skipped by path filter: PR touches docs", `blossom-ci` green `NIXL CI ended: ran 0/10 jobs (docs)` |
-| `runtime/store/...` only | `nixl_store` | non-GPU job, including Store smoke | other 9 jobs skipped |
+| `docs/...`, `CONTRIBUTING.md` or a registered documentation README only | `docs` | nothing | 10 green "Skipped by path filter: PR touches docs", `blossom-ci` green `NIXL CI ended: ran 0/10 jobs (docs)` |
+| Store code or a Store packaging README only | `nixl_store` | non-GPU job, including Store smoke | other 9 jobs skipped |
 | `runtime/store/...` + core code | `nixl_store`, `all` | all 10, including Store smoke | as before |
 | root `README.md` only | `all` (`/README.md`) | all 10 | as before |
 | `docs/...` + `src/core/...` | `docs`, `all` | all 10 | as before |
@@ -430,6 +438,56 @@ the `run = ...; skip = []` line. The reason also reaches the PR: the final
 (truncated to 140 characters) and the build description carries
 `| components: <components>[; <reason>]`, so a silent fallback is visible
 without opening the console.
+
+### GitHub Actions workflows
+
+The same map gates GitHub Actions jobs. The reusable workflow
+`.github/workflows/changes.yml` (`workflow_call`, output `components`, a JSON
+array) lists the PR's files through the GitHub API (`pulls/<n>/files`, old and
+new names of renames both counted), pipes them to
+`check_path_filters.py --components` and prints each decision in its log.
+`pull_request` events use the PR number from the event; a `push` to
+`pull-request/<n>` takes `<n>` from the branch name. A gated workflow calls it
+and puts an `if:` on its jobs, the Actions counterpart of the dispatcher's
+`leafJobs` table:
+
+```yaml
+jobs:
+  changes:
+    uses: ./.github/workflows/changes.yml
+  my-job:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' ||
+        contains(fromJSON(needs.changes.outputs.components), 'all') ||
+        contains(fromJSON(needs.changes.outputs.components), 'docs')) }}
+```
+
+| Workflow | Runs on components |
+|---|---|
+| `clang-format`, `python-checks` | `all`, `ci`, `nixl_store` |
+| `aws_efa_validation` | `all` |
+
+A job skipped by `if:` reports as skipped, which satisfies a required check.
+`pre-commit`, `copyright-checks` and `pr-size-check` always run, as they cover
+every file type. `fern-check`, `fern-preview` and `store-checks` keep their
+native `paths:` lists, and `build_validation`, `blossom-ci`,
+`external_contributor` and `request-nvskills-ci` are not filtered.
+
+`changes.yml` is built to fail open. Every step in it is `continue-on-error`
+and a final step turns an empty result into `["all"]`, because a failed
+`needs` job would make its dependents skip, and a skipped job satisfies a
+required check. The `needs.changes.result != 'success'` term in each caller's
+`if:` covers what a step cannot: a timeout, a cancelled run or a lost runner
+of `changes` itself still runs the job. The output is `["all"]` for the PR
+label `ci:full` (it counts from the next push or re-run, as the label alone
+triggers no workflow), a PR of 3000 or more changed files (the API's listing
+cap), a PR whose head is no longer the commit under test (a push landed
+mid-run, so the file list may not match), a push to `main` or to a branch
+that is not `pull-request/<n>`, any
+other event (manual, scheduled), an empty file list, and any error (GitHub
+API, checkout, Python, malformed YAML). Unlike the dispatcher it does not read
+the YAML at a pinned ref: it reads the copy in the checked-out commit, so a PR
+that edits `path-filters.yaml` is filtered by its own edit.
 
 ## Slurm job naming
 
@@ -491,7 +549,7 @@ When adding a step to one of these pipelines, set `stage` on it: a step without 
 
 `CI_IMAGE_TAG` is the Docker image tag used by all matrix jobs to identify the
 base images they build and pull. It appears as `CI_IMAGE_TAG: "CI_MANAGED"` in
-the six matrix YAML files — this placeholder is intentional and must not be
+the matrix YAML files listed in `cidemo-init.sh` — this placeholder is intentional and must not be
 replaced with a static value.
 
 At the start of every Jenkins run, `cidemo-init.sh` derives the real tag
@@ -503,8 +561,9 @@ NEW_TAG=$(git log -1 --format=%h -- "${CI_FILES[@]}")
 
 This returns the short git commit hash of the most recent commit that touched
 any of the CI source files (`Dockerfile.base`, `Dockerfile.gpu-test`,
-`Dockerfile.build_helper`, `build.sh`, `common.sh`, `Dockerfile.manylinux`). It
-then patches all six YAML files in the Jenkins workspace with `sed` before the
+`Dockerfile.build_helper`, `build.sh`, `common.sh`, `contrib/Dockerfile`,
+`Dockerfile.manylinux`, `doca.env`, `benchmark/nixlbench/contrib/Dockerfile`). It
+then patches those YAML files in the Jenkins workspace with `sed` before the
 matrix library reads them. No commit or push is made — the patch exists only in
 the workspace.
 
@@ -622,7 +681,7 @@ CI supplies it through `DOCKER_BUILD_EXTRA_ARGS`, a generic passthrough that
 - each build step sets
   `DOCKER_BUILD_EXTRA_ARGS="--secret id=ghconfig,src=/tmp/ghconfig"` before calling
   the build script;
-- the agent-side clones (`ucx-src`, the nightly's `nixl-src`) use the same file
+- the nightly's agent-side clones (`ucx-src`, `nixl-src`) use the same file
   additively via `git -c include.path=/tmp/ghconfig clone ...`, leaving any existing
   global git config (e.g. `safe.directory`) intact.
 
@@ -631,14 +690,16 @@ ref lookup in `build-container-matrix.yaml`'s Groovy pre-step, which runs before
 credential is bound.
 
 `build-wheel-matrix.yaml` passes `--wheel-base-image`, which skips the `wheel_base`
-stage that holds the manylinux clones; its `Build Wheel` step binds the token, writes
+stage that holds the manylinux clones (`build-container-pr-matrix.yaml` does the same
+for `contrib/Dockerfile`'s `nixl_base` and the nixlbench `nixlbench_base` with
+`--build-arg nixl_base=<image>` / `nixlbench_base=<image>`); its `Build Wheel` step binds the token, writes
 `/tmp/ghconfig` and passes the secret itself, for the `wheel` stage's `meson setup`. That base, and `Dockerfile.base`, are
 built by ci-demo; see the next section.
 
 ## Authenticated clones in ci-demo-built images
 
 ci-demo builds the images declared with `file:` in a matrix (`Dockerfile.base`,
-the manylinux `wheel_base`) outside any step. github.com intermittently answers
+the manylinux `wheel_base`, `nixl_base`, `nixlbench_base`) outside any step. github.com intermittently answers
 anonymous clones with an HTTP 401, which git reports as `could not read Username for
 'https://github.com'` — the missing terminal git tried to prompt on, not DNS.
 
