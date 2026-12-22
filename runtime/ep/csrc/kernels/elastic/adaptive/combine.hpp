@@ -95,11 +95,8 @@ static void launch_combine(void* x,
     // Direct-only combine fills shared memory independently; hybrid keeps dispatch's two warps per channel.
     const auto token_layout = get_combine_token_layout(hidden);
     const int num_warps = direct_only ? std::min<int>(num_smem_bytes / token_layout.get_num_bytes<true>(), 32) : 2 * num_channels_per_sm;
-    EP_HOST_ASSERT(num_warps * token_layout.get_num_bytes<true>() <= num_smem_bytes and
+    EP_HOST_ASSERT(num_warps > 0 and num_warps * token_layout.get_num_bytes<true>() <= num_smem_bytes and
                    "The combine block's per-warp token buffers exceed the available shared memory");
-    EP_HOST_ASSERT(num_max_scaleup_ranks <= num_warps * 32 and
-                   "The combine block has fewer threads than the declared scale-up positions: "
-                   "use a smaller hidden dimension or declare fewer scale-up positions");
 
     // Generate, build and launch
     const auto num_threads = num_warps * 32;

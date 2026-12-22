@@ -100,9 +100,8 @@ __device__ __forceinline__ void advance_signal_cursors(const nixl::NIXLTransport
 
 enum class Leg { kScaleup, kScaleout };
 
-// One leg of the per-peer barrier, run by the calling block: thread `t` arrives on peer position `t` of the leg (a scale-up
-// position of our domain, or a domain at our position) by incrementing the peer's arrival word for us, then
-// waits until our word for the peer reaches the same count. Masked peers are skipped; nothing is reset on a mask change (a connect restarts a pair's words, host side).
+// Visit peer positions in ascending order so the first group can finish before higher positions need their replies.
+// Mask changes preserve each pair's counters. Reconnecting resets them on the host.
 template <int kNumThreads, int64_t kNumTimeoutCycles, int kTag, int kNumMaxScaleupRanks,
           bool kWaitForLocalCompletion = false>
 __device__ __forceinline__ void peer_barrier_leg_rt(const nixl::NIXLTransport& transport,
@@ -112,8 +111,7 @@ __device__ __forceinline__ void peer_barrier_leg_rt(const nixl::NIXLTransport& t
     const bool scaleout_leg = leg == Leg::kScaleout;
     const int my_world_rank = transport.ctx.world_rank;
     const int num_ranks = scaleout_leg ? topo.num_scaleout_ranks : topo.num_scaleup_ranks;
-    EP_STATIC_ASSERT(kNumMaxScaleupRanks <= kNumThreads and topology::kNumMaxScaleoutRanksCap <= kNumThreads, "Insufficient threads for one arrival per peer");
-    if (thread_idx < num_ranks) {
+    for (; thread_idx < num_ranks; thread_idx += kNumThreads) {
         const bool active = scaleout_leg ? topo.is_scaleout_active(thread_idx) : topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, thread_idx);
         const int world_rank = scaleout_leg ?
             topology::scaleout_peer<kNumMaxScaleupRanks>(topo, thread_idx) :
