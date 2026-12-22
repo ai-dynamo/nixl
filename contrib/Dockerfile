@@ -21,6 +21,9 @@ ARG APT_MIRROR=""
 ARG HF3FS_REF="22fca04564c7cc230fd8b9523b8b92864e1dad47"
 # libcuobjclient dev image used by the cuobj_dev stage below.
 ARG CUOBJ_DEV_IMAGE="nvcr.io/nvidia/cuda-dl-base:26.11-cuda13.5-inference-devel-ubuntu24.04"
+# When overridden to a registry image, the NIXL stage starts from that pre-built deps
+# image instead of building nixl_base here (CI caching). Default builds nixl_base here.
+ARG nixl_base=nixl_base
 
 # Builder stage: build the 3FS client library (libhf3fs_api_shared.so + hf3fs_usrbio.h)
 # from source. The artifacts are copied into the final stage so the HF3FS plugin
@@ -99,7 +102,7 @@ RUN set -e; \
     cp -a /usr/lib/pkgconfig/cuobjclient-*.pc /cuobj/pkgconfig/; \
     basename "$(ls "$T"/lib/libcuobjclient.so.1.*)" > /cuobj/soname
 
-FROM ${BASE_IMAGE}:${BASE_IMAGE_TAG}
+FROM ${BASE_IMAGE}:${BASE_IMAGE_TAG} AS nixl_base
 
 # Install them only when the base has a matching runtime and no dev files of
 # its own, so bases that are already correct or have no cuObject are untouched.
@@ -134,17 +137,11 @@ ARG UCX_REF="v1.24.x"
 ARG UCX_SONAME_SUFFIX=""
 ARG BUILD_NIXL_EP="true"
 ARG BUILD_NIXL_EP_RUNTIME="false"
-ARG RDMA_CORE_PREFIX="/usr"
 ARG UCX_PREFIX="/usr"
-ARG UCX_PLUGIN_DIR="$UCX_PREFIX/lib/ucx"
-ARG DOCA_PREFIX="/opt/mellanox/doca"
-ARG NIXL_PREFIX="/usr/local/nixl"
-ARG NIXL_PLUGIN_DIR="$NIXL_PREFIX/lib/$ARCH-linux-gnu/plugins"
 ARG NPROC
 ARG WHL_DEFAULT_PYTHON_VERSIONS="3.12"
 ARG LIBFABRIC_VERSION="v1.21.0"
 ARG LIBFABRIC_INSTALL_PATH="/usr/local"
-ARG BUILD_TYPE="release"
 ARG ABSL_TAG="lts_2025_08_14"
 ARG GRPC_TAG="v1.73.0"
 ARG HIREDIS_VERSION="1.4.0"
@@ -510,6 +507,24 @@ RUN if TORCH_CHECK_ERR=$(/usr/bin/python${DEFAULT_PYTHON_VERSION} -c "import tor
     fi
 # setuptools for PEP 639 license metadata
 RUN uv pip install --system --upgrade 'setuptools>=80.9.0'
+
+FROM $nixl_base
+
+# Re-declare args needed inside this stage (args do not carry across FROM).
+ARG ARCH="x86_64"
+ARG BUILD_NIXL_EP="true"
+ARG BUILD_NIXL_EP_RUNTIME="false"
+ARG RDMA_CORE_PREFIX="/usr"
+ARG UCX_PREFIX="/usr"
+ARG UCX_PLUGIN_DIR="$UCX_PREFIX/lib/ucx"
+ARG DOCA_PREFIX="/opt/mellanox/doca"
+ARG NIXL_PREFIX="/usr/local/nixl"
+ARG NIXL_PLUGIN_DIR="$NIXL_PREFIX/lib/$ARCH-linux-gnu/plugins"
+ARG NPROC
+ARG LIBFABRIC_INSTALL_PATH="/usr/local"
+ARG BUILD_TYPE="release"
+ARG WQS_SDK_DIR=""
+ARG GIT_TERMINAL_PROMPT=0
 
 WORKDIR /workspace/nixl
 COPY . /workspace/nixl
