@@ -105,7 +105,7 @@ private:
     }
 
     // Length of the strided sequence from `pair`, e.g. 1, 3, 5 with 8, 9, 10, within both stride
-    // runs, or 1 if their blocks do not allow one. Requires canStartStridedSequence().
+    // runs. Requires canStartStridedSequence(), and runs whose blocks allow a sequence.
     [[nodiscard, gnu::noinline]] static size_t
     countStridedSequence(const int *strided,
                          const int *other,
@@ -113,21 +113,22 @@ private:
                          size_t desc_count,
                          const nixlMetaStrideDesc &strided_run,
                          const nixlMetaStrideDesc &other_run) noexcept {
-        if (strided_run.stride < strided_run.len || other_run.stride != other_run.len) {
-            return 1;
-        }
-
         const size_t strided_idx = strided[pair];
         const size_t other_idx = other[pair];
         const size_t step = strided[pair + 1] - strided[pair];
-        const size_t strided_left = strided_run.start_idx + strided_run.count - strided_idx;
+        const size_t strided_end = strided_run.start_idx + strided_run.count;
         const size_t other_left = other_run.start_idx + other_run.count - other_idx;
-        const size_t cap = std::min({(strided_left - 1) / step + 1, other_left, desc_count - pair});
+        const size_t cap = std::min(other_left, desc_count - pair);
+        // canStartStridedSequence() checked the second pair, except against the other run
+        if (cap < 2) {
+            return 1;
+        }
 
-        size_t count = 1;
-        size_t next_strided = strided_idx + step;
-        size_t next_other = other_idx + 1;
-        while (count < cap && static_cast<size_t>(strided[pair + count]) == next_strided &&
+        size_t count = 2;
+        size_t next_strided = strided_idx + 2 * step;
+        size_t next_other = other_idx + 2;
+        while (count < cap && next_strided < strided_end &&
+               static_cast<size_t>(strided[pair + count]) == next_strided &&
                static_cast<size_t>(other[pair + count]) == next_other) {
             ++count;
             next_strided += step;
@@ -289,6 +290,7 @@ nixlIndexDescs::mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
     const nixlMetaStrideDesc *local_run = nullptr;
     const nixlMetaStrideDesc *remote_run = nullptr;
     bool dense = false;
+    bool stridable = false;
     nixlContinuationBitmap bitmap(local, remote, desc_count);
 
     nixlXferPrepResult result{NIXL_SUCCESS};
@@ -321,6 +323,15 @@ nixlIndexDescs::mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
             // Merge only dense strides
             dense = !skip_desc_merge && local_run->stride == local_run->len &&
                 local_run->stride == remote_run->stride;
+            if constexpr (side != nixl_strided_side_t::NONE) {
+                // A strided sequence needs strided blocks that do not overlap, and dense other ones
+                const nixlMetaStrideDesc &strided_run =
+                    side == nixl_strided_side_t::LOCAL ? *local_run : *remote_run;
+                const nixlMetaStrideDesc &other_run =
+                    side == nixl_strided_side_t::LOCAL ? *remote_run : *local_run;
+                stridable =
+                    strided_run.stride >= strided_run.len && other_run.stride == other_run.len;
+            }
         }
 
         seq_count = 1;
@@ -339,7 +350,7 @@ nixlIndexDescs::mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
             const int *other = local_strided ? remote_indices.data() : local_indices.data();
             const nixlMetaStrideDesc &strided_run = local_strided ? *local_run : *remote_run;
             const nixlMetaStrideDesc &other_run = local_strided ? *remote_run : *local_run;
-            if (seq_count == 1 &&
+            if (seq_count == 1 && stridable &&
                 canStartStridedSequence(strided, other, i, desc_count, strided_run)) [[unlikely]] {
                 seq_count =
                     countStridedSequence(strided, other, i, desc_count, strided_run, other_run);
