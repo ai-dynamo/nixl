@@ -349,9 +349,11 @@ private:
             return;
         }
         flush.owner->flushCompleted(status);
-        expected = nixl::ucx::flush_state_t::COMPLETING;
-        if (!flush.state.compare_exchange_strong(
-                expected, nixl::ucx::flush_state_t::IDLE, std::memory_order_acq_rel)) {
+        expected = flush.state.load(std::memory_order_acquire);
+        while ((expected != nixl::ucx::flush_state_t::DETACHED) &&
+               !flush.state.compare_exchange_weak(
+                   expected, nixl::ucx::flush_state_t::IDLE, std::memory_order_acq_rel)) {}
+        if (expected == nixl::ucx::flush_state_t::DETACHED) {
             flush.state.store(nixl::ucx::flush_state_t::DONE, std::memory_order_release);
         }
     }
@@ -422,8 +424,17 @@ private:
     waitForFlushCallback() const noexcept {
         while ((flushRequest_ != nullptr) &&
                (flushRequest_->state.load(std::memory_order_acquire) ==
-                nixl::ucx::flush_state_t::COMPLETING)) {
+                nixl::ucx::flush_state_t::SIGNALING)) {
             std::this_thread::yield();
+        }
+    }
+
+    void
+    markSignaling() noexcept {
+        if (flushRequest_ != nullptr) {
+            auto expected = nixl::ucx::flush_state_t::COMPLETING;
+            flushRequest_->state.compare_exchange_strong(
+                expected, nixl::ucx::flush_state_t::SIGNALING, std::memory_order_acq_rel);
         }
     }
 
@@ -456,6 +467,7 @@ private:
                 }
                 break;
             case nixl::ucx::flush_state_t::COMPLETING:
+            case nixl::ucx::flush_state_t::SIGNALING:
                 if (flushRequest_->state.compare_exchange_weak(
                         state, nixl::ucx::flush_state_t::DETACHED, std::memory_order_acq_rel)) {
                     while (flushRequest_->state.load(std::memory_order_acquire) !=
@@ -581,6 +593,7 @@ private:
             }
         }
         if (callback_ != nullptr) {
+            markSignaling();
             callback_->completed(result);
         }
         flushing_.store(false, std::memory_order_release);

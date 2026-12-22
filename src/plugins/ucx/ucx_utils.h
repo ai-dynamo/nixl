@@ -309,6 +309,7 @@ enum class flush_state_t : std::uint8_t {
     IDLE,
     IN_FLIGHT,
     COMPLETING,
+    SIGNALING,
     DONE,
     DETACHED,
     RETRYING,

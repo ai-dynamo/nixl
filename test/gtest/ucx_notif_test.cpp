@@ -1169,4 +1169,44 @@ TEST_F(ucxNotificationMt, TransferCompletedByAFlushRetryIsDoneOnceItsCallbackRet
                                     {"completed", NIXL_SUCCESS}}));
 }
 
+TEST_F(ucxNotificationMt, StatusCheckDoesNotWaitForTheTracingOfARetriedFlush) {
+    ASSERT_NO_FATAL_FAILURE(createTransferWithoutNotification(&callback_));
+    if (IsSkipped()) {
+        return;
+    }
+
+    std::atomic<bool> tracing = false;
+    std::atomic<bool> checked = false;
+    std::atomic<bool> done = false;
+    callback_.onPhase = [&](nixl_trace_phase_t phase) {
+        if (phase == nixl_trace_phase_t::WIRE_COMPLETED) {
+            tracing = true;
+            static_cast<void>(waitUntil([&] { return checked.load(); }));
+        }
+    };
+    callback_.onCompleted = [&] { done = true; };
+    refuseFlushForMemory();
+    ASSERT_NO_FATAL_FAILURE(flushTransfer());
+    std::atomic<bool> stop = false;
+    std::thread progress([&] {
+        while (!done && !stop) {
+            progressWorkers();
+        }
+    });
+    const bool traced = waitUntil([&] { return tracing.load(); });
+    const nixl_status_t during = traced ? transferStatus() : NIXL_SUCCESS;
+    checked = true;
+    const bool completed = waitUntil([&] { return done.load(); });
+    stop = true;
+    progress.join();
+    ASSERT_TRUE(traced);
+    EXPECT_EQ(NIXL_IN_PROG, during);
+    ASSERT_TRUE(completed);
+    EXPECT_EQ(NIXL_SUCCESS, transferStatus());
+    EXPECT_EQ(callback_.events,
+              (std::vector<event_t>{{"nixl::wire.submitted", NIXL_SUCCESS},
+                                    {"nixl::wire.completed", NIXL_SUCCESS},
+                                    {"completed", NIXL_SUCCESS}}));
+}
+
 } // namespace

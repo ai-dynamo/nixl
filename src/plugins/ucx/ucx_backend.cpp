@@ -711,6 +711,7 @@ nixlUcxEngine::postXfer(const nixl_xfer_op_t &operation,
     const auto int_handle = static_cast<nixlUcxBackendReqH *>(handle);
     nixl_status_t ret;
 
+    int_handle->backendStatus.reset();
     if (lcnt != rcnt) {
         NIXL_ERROR << "Local (" << lcnt << ") and remote (" << rcnt
                    << ") descriptor lists differ in size";
