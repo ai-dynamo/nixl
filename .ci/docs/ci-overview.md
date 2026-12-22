@@ -324,13 +324,20 @@ always means "run every job".
 
 | Component | Covers | Why |
 |---|---|---|
-| `docs` | `docs/**`, `fern/**`, `.ci/docs/**` (this file), `skills/**` and its `.agents/skills` and `.claude/skills` symlinks, and `*.md` anywhere a more specific entry does not claim it, i.e. the root-level `ATTRIBUTIONS-*.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `SECURITY.md` | a docs-only PR runs no Jenkins job; Markdown inside `src/`, `examples/` etc. stays with `all` because those entries are more specific |
+| `docs` | `docs/**`, `fern/**`, `.ci/docs/**` (this file), `skills/**` and its `.agents/skills` and `.claude/skills` symlinks, the registered nested README paths, and `*.md` anywhere a more specific entry does not claim it | a docs-only PR runs no Jenkins job; the nested README entries override their enclosing code subtrees, while other Markdown inside code subtrees keeps its component |
 | `ci` | `.github/**`, `.ci/path-filters.yaml`, the pre-commit/GitHub-Actions-only scripts `check_path_filters.py` and `check_prints.sh`, the queue monitor's `slurm-queue-monitor-matrix.yaml` and `slurm-queue-monitor.py`, and the root repo, lint and review configs (`.clang-format`, `.clang-tidy`, `.coderabbit.yaml`, `.codespellrc`, `.gitignore`, `.pre-commit-config.yaml`, `CODEOWNERS`) | no Jenkins PR job reads these files, so a Jenkins run tests nothing they change; GitHub Actions run them, and only the standalone `nixl-ci-queue-monitor` reads its two files. The rest of `.ci/` stays in `all` (PR jobs use it), and so do files only nightly jobs read, and `.gitlab/**` (the build and test scripts the Jenkins matrices run) |
-| `nixl_store` | `runtime/store/**`, `.github/workflows/store-checks.yml`, `.gitlab/test_store_smoke.sh` | runs the non-GPU job, including its Store smoke step |
-| `all` | one entry per top-level directory and root file, plus `/README.md` | runs every job; the root README is pulled back out of `docs` because `pyproject.toml` embeds it in the wheel, so renaming or deleting it must build on main |
+| `nixl_store` | `runtime/store/**`, `.github/workflows/store-checks.yml`, `.gitlab/test_store_smoke.sh` | runs the non-GPU job, including its Store smoke step; the registered documentation READMEs select `docs`, while the benchmark and Python bindings packaging READMEs retain `nixl_store` |
+| `all` | one entry per top-level directory and root file, plus explicit root, nixl-meta and Rust example README entries | runs every job; packaging READMEs retain build coverage, including kvbench through `benchmark/**` |
 
 `CODEOWNERS` routes `.ci/path-filters.yaml` to `@ai-dynamo/nixl-devops` on
 purpose: maintainers author the entries and DevOps approve them.
+
+Before classifying Markdown as documentation-only, inspect packaging and build
+consumers, including manifest templates, generated or copied inputs, workspace
+inheritance, and implicit conventions such as Cargo's package README discovery.
+`AGENTS.md` records this rule and the packaging exceptions; `CLAUDE.md` imports
+that shared guidance. Check winning components with `components_for`, because
+the registration hook alone only proves a file matches some entry.
 
 ### Registering a path
 
@@ -389,8 +396,8 @@ run.
 
 | PR touches | Component set | Runs | Statuses |
 |---|---|---|---|
-| `docs/...` or `CONTRIBUTING.md` only | `docs` | nothing | 10 green "Skipped by path filter: PR touches docs", `blossom-ci` green `NIXL CI ended: ran 0/10 jobs (docs)` |
-| `runtime/store/...` only | `nixl_store` | non-GPU job, including Store smoke | other 9 jobs skipped |
+| `docs/...`, `CONTRIBUTING.md` or a registered documentation README only | `docs` | nothing | 10 green "Skipped by path filter: PR touches docs", `blossom-ci` green `NIXL CI ended: ran 0/10 jobs (docs)` |
+| Store code or a Store packaging README only | `nixl_store` | non-GPU job, including Store smoke | other 9 jobs skipped |
 | `runtime/store/...` + core code | `nixl_store`, `all` | all 10, including Store smoke | as before |
 | root `README.md` only | `all` (`/README.md`) | all 10 | as before |
 | `docs/...` + `src/core/...` | `docs`, `all` | all 10 | as before |
