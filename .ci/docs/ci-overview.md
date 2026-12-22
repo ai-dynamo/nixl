@@ -53,12 +53,12 @@ All files below live in `.github/workflows/`.
 ### AWS NIXL Validation (`aws_efa_validation.yml`)
 - **Trigger:** same as above — `push` to `main` / `pull-request/<n>`.
 - **What it does:** Runs the AWS EFA validation test suite (`run_aws_tests`) against AWS infrastructure.
-- **Automatic on every PR:** Yes.
+- **Automatic on every PR:** Only when the PR's components include `all`, so a docs-only PR skips it (see [GitHub Actions path filtering](#github-actions-workflows-1)). Every push to `main` runs it.
 
 ### Clang Format Check (`clang-format.yml`)
 - **Trigger:** `pull_request`.
 - **What it does:** Runs `clang-format-19` over the C/C++ lines changed in the PR (excluding `examples/device/ep` and `runtime/ep`) and fails on formatting violations.
-- **Automatic on every PR:** Yes.
+- **Automatic on every PR:** Only when the PR touches `all`, `ci` or `nixl_store`, so a docs-only PR skips it (see [GitHub Actions path filtering](#github-actions-workflows-1)).
 
 ### Copyright Checks (`copyright-checks.yml`)
 - **Trigger:** `pull_request`.
@@ -73,7 +73,7 @@ All files below live in `.github/workflows/`.
 ### Python Checks (`python-checks.yml`)
 - **Trigger:** `pull_request`.
 - **What it does:** Runs `.ci/scripts/check_prints.sh` against `./src`, `./test`, `./benchmark`, `./examples/python` to flag stray `print()` calls.
-- **Automatic on every PR:** Yes.
+- **Automatic on every PR:** Only when the PR touches `all`, `ci` or `nixl_store`, so a docs-only PR skips it (see [GitHub Actions path filtering](#github-actions-workflows-1)).
 
 ### NIXL Store Checks (`store-checks.yml`)
 - **Trigger:** `pull_request` and `push` to `main`, only when `runtime/store/**`, `src/bindings/rust/**` (the Store builds `nixl-sys` from it) or the workflow file itself change.
@@ -431,6 +431,56 @@ the `run = ...; skip = []` line. The reason also reaches the PR: the final
 (truncated to 140 characters) and the build description carries
 `| components: <components>[; <reason>]`, so a silent fallback is visible
 without opening the console.
+
+### GitHub Actions workflows
+
+The same map gates GitHub Actions jobs. The reusable workflow
+`.github/workflows/changes.yml` (`workflow_call`, output `components`, a JSON
+array) lists the PR's files through the GitHub API (`pulls/<n>/files`, old and
+new names of renames both counted), pipes them to
+`check_path_filters.py --components` and prints each decision in its log.
+`pull_request` events use the PR number from the event; a `push` to
+`pull-request/<n>` takes `<n>` from the branch name. A gated workflow calls it
+and puts an `if:` on its jobs, the Actions counterpart of the dispatcher's
+`leafJobs` table:
+
+```yaml
+jobs:
+  changes:
+    uses: ./.github/workflows/changes.yml
+  my-job:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' ||
+        contains(fromJSON(needs.changes.outputs.components), 'all') ||
+        contains(fromJSON(needs.changes.outputs.components), 'docs')) }}
+```
+
+| Workflow | Runs on components |
+|---|---|
+| `clang-format`, `python-checks` | `all`, `ci`, `nixl_store` |
+| `aws_efa_validation` | `all` |
+
+A job skipped by `if:` reports as skipped, which satisfies a required check.
+`pre-commit`, `copyright-checks` and `pr-size-check` always run, as they cover
+every file type. `fern-check`, `fern-preview` and `store-checks` keep their
+native `paths:` lists, and `build_validation`, `blossom-ci`,
+`external_contributor` and `request-nvskills-ci` are not filtered.
+
+`changes.yml` is built to fail open. Every step in it is `continue-on-error`
+and a final step turns an empty result into `["all"]`, because a failed
+`needs` job would make its dependents skip, and a skipped job satisfies a
+required check. The `needs.changes.result != 'success'` term in each caller's
+`if:` covers what a step cannot: a timeout, a cancelled run or a lost runner
+of `changes` itself still runs the job. The output is `["all"]` for the PR
+label `ci:full` (it counts from the next push or re-run, as the label alone
+triggers no workflow), a PR of 3000 or more changed files (the API's listing
+cap), a PR whose head is no longer the commit under test (a push landed
+mid-run, so the file list may not match), a push to `main` or to a branch
+that is not `pull-request/<n>`, any
+other event (manual, scheduled), an empty file list, and any error (GitHub
+API, checkout, Python, malformed YAML). Unlike the dispatcher it does not read
+the YAML at a pinned ref: it reads the copy in the checked-out commit, so a PR
+that edits `path-filters.yaml` is filtered by its own edit.
 
 ## Slurm job naming
 
