@@ -243,6 +243,13 @@ protected:
     }
 
     void
+    sendSmallToReceiver() {
+        const nixl_status_t status =
+            ep_->sendAm(nixl::ucx::am_cb_op_t::NOTIF_STR, "x", UCP_AM_SEND_FLAG_EAGER);
+        ASSERT_TRUE((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG));
+    }
+
+    void
     receiveSentData() {
         ASSERT_TRUE(waitUntil([&] {
             sender_->progress();
@@ -709,6 +716,47 @@ TEST_F(ucxNotification, DataFailingAtOnceFailsTransferOnceEarlierDataCompletes) 
     EXPECT_EQ(NIXL_ERR_REMOTE_DISCONNECT, status);
     EXPECT_EQ(UCS_ERR_CONNECTION_RESET, transferFailure());
     EXPECT_EQ(callback_.events, (std::vector<event_t>{{"completed", NIXL_ERR_REMOTE_DISCONNECT}}));
+}
+
+TEST_F(ucxNotification, DataFailingAtOnceAfterASendFailsTransferOnceTheFlushCompletes) {
+    const std::string payload(large_payload_size, 'n');
+    ASSERT_NO_FATAL_FAILURE(createTransfer(payload, &callback_));
+    if (IsSkipped()) {
+        return;
+    }
+
+    ASSERT_NO_FATAL_FAILURE(sendSmallToReceiver());
+    EXPECT_EQ(NIXL_IN_PROG, appendFailedData(UCS_ERR_CONNECTION_RESET));
+    EXPECT_TRUE(transferPending());
+    EXPECT_EQ(NIXL_IN_PROG, transferStatus());
+    nixl_status_t status = NIXL_IN_PROG;
+    ASSERT_TRUE(waitUntil([&] {
+        progressReceiver();
+        return (status = transferStatus()) != NIXL_IN_PROG;
+    }));
+    EXPECT_EQ(NIXL_ERR_REMOTE_DISCONNECT, status);
+    EXPECT_EQ(UCS_ERR_CONNECTION_RESET, transferFailure());
+    EXPECT_EQ(callback_.events, (std::vector<event_t>{{"completed", NIXL_ERR_REMOTE_DISCONNECT}}));
+}
+
+TEST_F(ucxNotification, PolledTransferFailingAtOnceAfterASendEndsOnceTheFlushCompletes) {
+    ASSERT_NO_FATAL_FAILURE(createPolledTransfer());
+    if (IsSkipped()) {
+        return;
+    }
+
+    ASSERT_NO_FATAL_FAILURE(sendSmallToReceiver());
+    EXPECT_EQ(NIXL_IN_PROG, appendFailedData(UCS_ERR_CONNECTION_RESET));
+    EXPECT_TRUE(transferPending());
+    EXPECT_EQ(NIXL_IN_PROG, transferStatus());
+    nixl_status_t status = NIXL_IN_PROG;
+    ASSERT_TRUE(waitUntil([&] {
+        progressReceiver();
+        return (status = transferStatus()) != NIXL_IN_PROG;
+    }));
+    EXPECT_EQ(NIXL_ERR_REMOTE_DISCONNECT, status);
+    EXPECT_EQ(UCS_ERR_CONNECTION_RESET, transferFailure());
+    EXPECT_FALSE(transferPending());
 }
 
 TEST_F(ucxNotification, DataEndingAfterTheFlushCallbackCompletesWireThenNotifies) {

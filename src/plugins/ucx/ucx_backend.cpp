@@ -625,8 +625,9 @@ nixlUcxEngine::sendXferSgl(nixl_xfer_op_t operation,
     ucs_status_t failure = UCS_OK;
     const nixl_status_t post_ret =
         sgl->post(operation, *ep, req, offset, count, &failure, int_handle->dataCallback());
-    if (int_handle->append(post_ret, req, failure) != NIXL_SUCCESS) {
-        return post_ret;
+    const nixl_status_t appended = int_handle->append(post_ret, req, failure);
+    if (appended != NIXL_SUCCESS) {
+        return appended;
     }
 
     return int_handle->flush();
@@ -658,6 +659,7 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
         static_cast<nixlUcxPublicMetadata *>(remote[start_idx].metadataP)->conn;
     auto &ep = conn->getEp(worker_id);
     int_handle->init(conn, *ep);
+    int_handle->reserveRequests(end_idx - start_idx);
     const nixl::ucx::sendCallback callback = int_handle->dataCallback();
 
     for (size_t i = start_idx; i < end_idx; ++i) {

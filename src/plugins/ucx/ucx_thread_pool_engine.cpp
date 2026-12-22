@@ -155,6 +155,9 @@ public:
     }
 
 private:
+    void
+    publishFailure(nixl_status_t status, ucs_status_t failure);
+
     std::shared_ptr<nixlUcxBackendSharedState> sharedState_;
 };
 
@@ -222,14 +225,18 @@ nixlUcxChunkBackendReqH::getSgl() noexcept {
 #endif
 
 void
+nixlUcxChunkBackendReqH::publishFailure(nixl_status_t status, ucs_status_t failure) {
+    nixl_status_t expected = NIXL_SUCCESS;
+    if (sharedState_->status.compare_exchange_strong(expected, status)) {
+        sharedState_->failure.store(failure, std::memory_order_relaxed);
+    }
+}
+
+void
 nixlUcxChunkBackendReqH::complete(const nixl_status_t status) {
     NIXL_ASSERT(sharedState_.get() != nullptr);
     if (status != NIXL_SUCCESS) {
-        const ucs_status_t failure = takeFailure();
-        nixl_status_t expected = NIXL_SUCCESS;
-        if (sharedState_->status.compare_exchange_strong(expected, status)) {
-            sharedState_->failure.store(failure, std::memory_order_relaxed);
-        }
+        publishFailure(status, takeFailure());
         nixlUcxBackendReqH::release();
     }
     NIXL_TRACE << *this << " completed with status: " << status << ", " << *sharedState_;
@@ -255,6 +262,9 @@ nixlUcxChunkBackendReqH::status() {
     const nixl_status_t ret = nixlUcxBackendReqH::status();
     if (status != NIXL_SUCCESS) {
         return (ret == NIXL_IN_PROG) ? NIXL_IN_PROG : status;
+    }
+    if (failure() != UCS_OK) {
+        publishFailure(failedStatus(), failure());
     }
 
     if ((ret != NIXL_SUCCESS) || (this != &sharedState_->chunks.front()) ||
