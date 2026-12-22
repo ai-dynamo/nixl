@@ -419,7 +419,8 @@ protected:
                   holder_->regAmCallback(
                       nixl::ucx::am_cb_op_t::NOTIF_STR, countNotification, &notifications_));
         ASSERT_EQ(UCS_OK,
-                  dropper_->regAmCallback(nixl::ucx::am_cb_op_t::NOTIF_STR, ignore, nullptr));
+                  dropper_->regAmCallback(
+                      nixl::ucx::am_cb_op_t::NOTIF_STR, countNotification, &dropperNotifications_));
         auto holder_address = holder_->epAddr();
         holderEp_ = sender_->connect(holder_address.data());
         auto dropper_address = dropper_->epAddr();
@@ -508,6 +509,17 @@ protected:
             return ucp_request_check_status(read_) != UCS_INPROGRESS;
         }));
         EXPECT_EQ(UCS_OK, ucp_request_check_status(read_));
+    }
+
+    // The sender and one peer progress, while the other peer holds its read
+    void
+    progressWithoutHolder() {
+        progressFor(*dropper_);
+    }
+
+    void
+    progressWithoutDropper() {
+        progressFor(*holder_);
     }
 
     // Starts the transfer with a read that the named peer holds, bound to the other peer
@@ -611,6 +623,19 @@ protected:
         EXPECT_EQ(0u, notifications_);
     }
 
+    [[nodiscard]] size_t
+    dropperNotifications() const noexcept {
+        return dropperNotifications_;
+    }
+
+    void
+    waitForDropperNotification() {
+        ASSERT_TRUE(waitUntil([&] {
+            progressAll();
+            return dropperNotifications_ != 0;
+        }));
+    }
+
     // Releases the transfer as the engine does, with its requests in progress
     void
     releaseTransfer() {
@@ -645,11 +670,6 @@ private:
     };
 
     static constexpr std::string_view notification = "notification";
-
-    static ucs_status_t
-    ignore(void *, const void *, size_t, void *, size_t, const ucp_am_recv_param_t *) {
-        return UCS_OK;
-    }
 
     static ucs_status_t
     countNotification(void *count,
@@ -700,6 +720,15 @@ private:
     }
 
     void
+    progressFor(nixlUcxWorker &peer) {
+        const auto end = std::chrono::steady_clock::now() + hold_time;
+        while (std::chrono::steady_clock::now() < end) {
+            sender_->progress();
+            peer.progress();
+        }
+    }
+
+    void
     progressAll() {
         sender_->progress();
         holder_->progress();
@@ -743,6 +772,7 @@ private:
     std::unique_ptr<nixl::ucx::rkey> dropperRkey_;
     CompletionCounter callback_;
     size_t notifications_ = 0;
+    size_t dropperNotifications_ = 0;
     // The reads of the transfer, valid until the transfer completes or is released
     nixlUcxReq read_ = nullptr;
     nixlUcxReq earlierRead_ = nullptr;
@@ -790,6 +820,31 @@ TEST_P(UcxHeldRequest, EarlierReadDoesNotCompleteTransfer) {
     ASSERT_NO_FATAL_FAILURE(dropPeer());
     ASSERT_NO_FATAL_FAILURE(expectHeld());
     ASSERT_NO_FATAL_FAILURE(expectFailedOnceReadCompletes());
+}
+
+// The flush completes before the read, as it can before UCX 1.24: the worker's progress
+// sends the notification once the read completes, without a status() call
+TEST_P(UcxHeldRequest, NotificationAfterFlushWithoutStatus) {
+    ASSERT_NO_FATAL_FAILURE(startHolderRead());
+    ASSERT_EQ(NIXL_SUCCESS, transfer().flush());
+    ASSERT_NO_FATAL_FAILURE(progressWithoutHolder());
+    EXPECT_EQ(0u, dropperNotifications());
+    ASSERT_NO_FATAL_FAILURE(completeRead());
+    ASSERT_NO_FATAL_FAILURE(waitForDropperNotification());
+    ASSERT_NO_FATAL_FAILURE(expectSucceeded());
+    EXPECT_EQ(1u, dropperNotifications());
+}
+
+// The flush completes before a read that then fails: no notification, also without a
+// status() call
+TEST_P(UcxHeldRequest, ReadFailingAfterFlushSendsNoNotification) {
+    ASSERT_NO_FATAL_FAILURE(startDropperRead());
+    ASSERT_EQ(NIXL_SUCCESS, transfer().flush());
+    ASSERT_NO_FATAL_FAILURE(progressWithoutDropper());
+    ASSERT_NO_FATAL_FAILURE(dropPeer());
+    ASSERT_NO_FATAL_FAILURE(waitForFailedRead());
+    ASSERT_NO_FATAL_FAILURE(expectFailedOnceHolderProgresses());
+    ASSERT_NO_FATAL_FAILURE(expectNoNotification());
 }
 
 TEST_P(UcxHeldRequest, ReadCompletedBeforeFlushCompletesTransfer) {

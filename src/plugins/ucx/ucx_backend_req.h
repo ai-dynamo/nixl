@@ -40,10 +40,10 @@
  * and reports the error of any of them.
  *
  * The thread that posts and checks the request owns the requests and frees them.
- * The flush callback, with a notification or a callback, and the worker's pending
- * completion after a failed flush only read their status, send the notification
- * and call the callback once. With a callback, the owner frees the requests once
- * state_ is done, after the callback returned.
+ * With a notification or a callback, the flush callback and, if the flush ends
+ * before the data requests, the worker's pending completion only read their
+ * status, send the notification and call the callback once. The owner then frees
+ * the requests only once state_ is done, after they returned.
  */
 class nixlUcxBackendReqH : public nixlBackendReqH, private nixlUcxPendingCompletion {
 public:
@@ -104,13 +104,17 @@ public:
     [[nodiscard]] nixl_status_t
     flush() {
         NIXL_ASSERT(notif_.empty() == (notifStatus_ == nullptr));
+        const bool need_cb = (callback_ != nullptr) || !notif_.empty();
+        if (!need_cb) {
+            // Nothing to deliver: status() checks the requests
+            state_.store(state::done, std::memory_order_relaxed);
+        }
         const nixl_status_t error = error_.load(std::memory_order_relaxed);
         if ((error != NIXL_SUCCESS) && requests_.empty()) {
             return error;
         }
 
         nixlUcxReq req = nullptr;
-        const bool need_cb = (callback_ != nullptr) || !notif_.empty();
         const nixl_status_t status = ep_->flushEp(req, need_cb ? flushCb : nullptr, this);
         if (status == NIXL_IN_PROG) {
             flushReq_ = req;
@@ -157,7 +161,9 @@ public:
         if (flushReq_ != nullptr) {
             worker_->reqRelease(std::exchange(flushReq_, nullptr));
         }
-        worker_->removePending(*this);
+        if (state_.load(std::memory_order_acquire) == state::registered) {
+            worker_->removePending(*this);
+        }
         waitDelivered();
         size_t incomplete_reqs = 0;
         for (size_t i = head_.load(std::memory_order_relaxed); i < requests_.size(); ++i) {
@@ -172,14 +178,14 @@ public:
 
     [[nodiscard]] virtual nixl_status_t
     status() {
-        if (callback_ != nullptr) {
-            // The requests are freed only once the callback was called and returned
-            state current = state_.load(std::memory_order_acquire);
-            if (current == state::pending) {
+        // The requests are freed only once the notification or the callback was delivered
+        state current = state_.load(std::memory_order_acquire);
+        if (current != state::done) {
+            if (current != state::delivering) {
                 worker_->progressLoop();
                 current = state_.load(std::memory_order_acquire);
             }
-            if (current == state::pending) {
+            if ((current == state::pending) || (current == state::registered)) {
                 return NIXL_IN_PROG;
             }
             waitDelivered();
@@ -191,10 +197,6 @@ public:
         }
         if (!pollRequests()) {
             return NIXL_IN_PROG;
-        }
-        if ((error_.load(std::memory_order_acquire) == NIXL_SUCCESS) && !notif_.empty()) {
-            // A data request completed after the flush, so the flush callback did not send it
-            (void)sendNotif();
         }
         return terminalStatus();
     }
@@ -236,8 +238,9 @@ protected:
     }
 
 private:
-    // With a callback: delivering from the decision until the callback returned
-    enum class state : uint8_t { pending, delivering, done };
+    // With a notification or a callback: registered while the worker's pending completion
+    // waits for the data requests, delivering from the decision until it returned
+    enum class state : uint8_t { pending, registered, delivering, done };
 
     // SGL posts one data request; contiguous posts reserve a request per descriptor
     static constexpr size_t max_requests = 2;
@@ -291,24 +294,23 @@ private:
         static_cast<nixlUcxBackendReqH *>(user_data)->flushed(nixl::ucx::ucsToNixlStatus(status));
     }
 
-    // The flush ended. With a callback, completes the transfer once every data request has;
-    // polled with a notification, sends it if they all succeeded.
+    // The flush ended: completes the transfer, with its notification or callback, once
+    // every data request has
     void
     flushed(nixl_status_t status) {
         if (status != NIXL_SUCCESS) {
             setError(status);
         }
-        if (callback_ != nullptr) {
-            if (dataComplete()) {
-                finish();
-            } else {
-                // A failed flush does not wait for the data requests: progress() checks them
-                worker_->addPending(*this);
-            }
-        } else if ((status == NIXL_SUCCESS) && !notif_.empty() && dataComplete() &&
-                   (error_.load(std::memory_order_acquire) == NIXL_SUCCESS)) {
-            // Also without a status() call, since the progress thread runs the flush callback
-            (void)sendNotif();
+        if (state_.load(std::memory_order_relaxed) == state::done) {
+            return;
+        }
+        if (dataComplete()) {
+            finish();
+        } else {
+            // A failed flush ends before the data requests, as does a successful one before
+            // UCX 1.24 with pending RMA: progress() checks them, also without a status() call
+            state_.store(state::registered, std::memory_order_relaxed);
+            worker_->addPending(*this);
         }
     }
 
@@ -341,7 +343,8 @@ private:
         return complete;
     }
 
-    // Calls the callback once, after every data request completed
+    // Sends the notification if every request succeeded, and calls the callback, once
+    // every data request completed
     void
     finish() {
         state_.store(state::delivering, std::memory_order_seq_cst);
@@ -351,7 +354,7 @@ private:
         } else if (!notif_.empty()) {
             result = sendNotif();
         }
-        if (result != NIXL_IN_PROG) {
+        if ((callback_ != nullptr) && (result != NIXL_IN_PROG)) {
             // Otherwise the send callback calls it
             callback_->completed(result);
         }
