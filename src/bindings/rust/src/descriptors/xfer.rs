@@ -34,6 +34,10 @@ struct XferDescData {
     descriptors: Vec<XferDescriptor>,
 }
 
+impl crate::codec::DescriptorList for XferDescData {
+    const HAS_METADATA: bool = false;
+}
+
 impl BackendSyncable for XferDescData {
     type Backend = NonNull<bindings::nixl_capi_xfer_dlist_s>;
     type Error = NixlError;
@@ -284,5 +288,22 @@ impl Drop for XferDescList<'_> {
                 nixl_capi_destroy_xfer_dlist(backend.as_ptr());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_count_must_fit_the_remaining_input() {
+        let mut bytes = [0u8; 12 + 24];
+        bytes[4..12].copy_from_slice(&1u64.to_le_bytes());
+        let data: XferDescData = crate::codec::deserialize(&bytes).unwrap();
+        assert_eq!(data.descriptors.len(), 1);
+        assert_eq!(crate::codec::serialize(&data).unwrap(), bytes);
+        assert!(crate::codec::deserialize::<XferDescData>(&bytes[..35]).is_err());
+        bytes[4..12].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(crate::codec::deserialize::<XferDescData>(&bytes).is_err());
     }
 }

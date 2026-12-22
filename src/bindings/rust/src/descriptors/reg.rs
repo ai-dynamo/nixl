@@ -35,6 +35,10 @@ struct RegDescData {
     descriptors: Vec<RegDescriptor>,
 }
 
+impl crate::codec::DescriptorList for RegDescData {
+    const HAS_METADATA: bool = true;
+}
+
 impl BackendSyncable for RegDescData {
     type Backend = NonNull<bindings::nixl_capi_reg_dlist_s>;
     type Error = NixlError;
@@ -363,8 +367,8 @@ mod tests {
 
     /// A `u64::MAX` descriptor count (e.g. from a truncated or forged buffer) must
     /// be rejected as an error, never a `capacity overflow` panic. `RegDescriptor`
-    /// carries a `Vec<u8>` field, so its encoded size is dynamic and `wincode`
-    /// guards the count via the finite preallocation limit in [`crate::codec`].
+    /// carries a `Vec<u8>` field, so its encoded size is dynamic and the codec
+    /// validates the count against the input length in [`crate::codec`].
     #[test]
     fn oversized_descriptor_count_is_rejected() {
         // Start from a valid empty Dram list and flip the `descriptors` length
@@ -383,5 +387,42 @@ mod tests {
             result.is_err(),
             "u64::MAX descriptor count must be rejected, not panic"
         );
+    }
+
+    #[test]
+    fn legacy_metadata_above_256_mib_round_trips() {
+        // Construct the legacy buffer independently of the current encoder.
+        let len = 256 * 1024 * 1024 + 1;
+        let mut bytes = vec![0u8; 44 + len];
+        bytes[4..12].copy_from_slice(&1u64.to_le_bytes());
+        bytes[36..44].copy_from_slice(&(len as u64).to_le_bytes());
+        bytes[44] = 0xaa;
+        bytes[43 + len] = 0xbb;
+
+        let data: RegDescData = crate::codec::deserialize(&bytes).unwrap();
+        assert!(data.descriptors[0].metadata == bytes[44..]);
+        drop(bytes);
+        let encoded = crate::codec::serialize(&data).unwrap();
+        assert_eq!(encoded.len(), 44 + len);
+        assert_eq!(&encoded[36..44], &(len as u64).to_le_bytes());
+        assert!(encoded[44..] == data.descriptors[0].metadata);
+    }
+
+    #[test]
+    fn registration_lengths_must_fit_the_remaining_input() {
+        let mut bytes = vec![0u8; 12];
+        bytes[4..12].copy_from_slice(&2u64.to_le_bytes());
+        for metadata in [b"abc".as_slice(), b"de"] {
+            bytes.extend_from_slice(&[0; 24]);
+            bytes.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(metadata);
+        }
+        for end in 0..bytes.len() {
+            assert!(crate::codec::deserialize::<RegDescData>(&bytes[..end]).is_err());
+        }
+        let data: RegDescData = crate::codec::deserialize(&bytes).unwrap();
+        assert_eq!(data.descriptors[1].metadata, b"de");
+        bytes[36..44].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(crate::codec::deserialize::<RegDescData>(&bytes).is_err());
     }
 }

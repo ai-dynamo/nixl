@@ -23,46 +23,15 @@
 //! interoperating, while the unmaintained `bincode` dependency
 //! (`RUSTSEC-2025-0141`, no patched release) is removed.
 //!
-//! ## Preallocation limit
-//!
-//! `wincode`'s `DefaultConfig` caps container preallocation at 4 MiB. `bincode`
-//! had no such cap, and a registration/transfer descriptor list is not bounded by
-//! 4 MiB (legitimate lists can carry tens of MiB of descriptors and metadata).
-//! [`WireConfig`] therefore raises the limit well above the default via
-//! [`WIRE_PREALLOC_LIMIT`], while keeping every other wire parameter identical to
-//! `bincode` 1.x (little endian, `u64` length prefixes, `u32` enum tags, `usize`
-//! as `u64`).
-//!
-//! The limit stays **finite** on purpose: when decoding, `wincode` validates
-//! `len * size_of::<Element>()` against it and returns an error for an implausibly
-//! large length instead of panicking or attempting a huge allocation. This holds
-//! for both statically- and dynamically-sized elements (e.g. `RegDescriptor`, whose
-//! `metadata: Vec<u8>` makes its encoded size dynamic), so a `u64::MAX` descriptor
-//! count is rejected up front rather than triggering a `capacity overflow` panic.
-//! A finite cap is the only guard, because descriptor lists arrive from the network
-//! and are untrusted.
+//! Bound each sequence by its actual wire payload before wincode allocates.
+//! This preserves legacy lists larger than a fixed byte budget. The remaining
+//! allocation ceiling is Rust's maximum object size.
 
-use wincode::config::Configuration;
+use wincode::{config::Configuration, ReadError};
 
-/// Maximum bytes `wincode` may preallocate while decoding a sequence.
-///
-/// `len * size_of::<Element>()` is checked against this bound and an error is
-/// returned (never a panic or OOM) when a decoded length is implausibly large.
-/// 4 MiB (wincode's default) is too small for real NIXL descriptor lists, so we
-/// raise it to 256 MiB; it deliberately stays finite to stop untrusted input from
-/// driving a huge allocation.
-pub(crate) const WIRE_PREALLOC_LIMIT: usize = 256 * 1024 * 1024;
-
-/// Wire configuration shared by every `nixl-sys` (de)serialization.
-///
-/// `ZERO_COPY_ALIGN_CHECK` is enabled and the preallocation size limit is
-/// [`WIRE_PREALLOC_LIMIT`]; length encoding (`BincodeLen`), byte order
-/// (`LittleEndian`), integer encoding (`FixInt`) and tag encoding (`u32`) all match
-/// the `bincode` 1.x defaults.
-pub(crate) type WireConfig = Configuration<true, WIRE_PREALLOC_LIMIT>;
-
+type WireConfig = Configuration<true, { isize::MAX as usize }>;
 const WIRE_CONFIG: WireConfig =
-    Configuration::default().with_preallocation_size_limit::<WIRE_PREALLOC_LIMIT>();
+    Configuration::default().with_preallocation_size_limit::<{ isize::MAX as usize }>();
 
 /// Serialize `value` into the `nixl-sys` wire format.
 pub(crate) fn serialize<T>(value: &T) -> Result<Vec<u8>, wincode::WriteError>
@@ -72,11 +41,36 @@ where
     wincode::config::serialize(value, WIRE_CONFIG)
 }
 
-/// Deserialize a value from the `nixl-sys` wire format.
-pub(crate) fn deserialize<'de, T>(bytes: &'de [u8]) -> Result<T, wincode::ReadError>
+/// Bind the length checks to the decoded type so callers cannot accidentally
+/// apply transfer layout checks to a registration list.
+pub(crate) trait DescriptorList {
+    const HAS_METADATA: bool;
+}
+
+pub(crate) fn deserialize<'de, T>(bytes: &'de [u8]) -> Result<T, ReadError>
 where
-    T: wincode::SchemaRead<'de, WireConfig, Dst = T>,
+    T: DescriptorList + wincode::SchemaRead<'de, WireConfig, Dst = T>,
 {
+    // MemType tag, then the number of descriptors. Every entry has three
+    // fixed-width fields (addr, len, dev_id), even on 32-bit hosts.
+    let mut remaining = bytes;
+    let (_, count): (u32, u64) = wincode::deserialize_from(&mut remaining)?;
+    const INVALID: ReadError = ReadError::Custom("descriptor length exceeds remaining input");
+    const FIELDS: usize = 3 * size_of::<u64>();
+    let stride = FIELDS + if T::HAS_METADATA { size_of::<u64>() } else { 0 };
+    if count > (remaining.len() / stride) as u64 {
+        return Err(INVALID);
+    }
+    if T::HAS_METADATA {
+        for _ in 0..count {
+            // Skip the fixed fields and read only the metadata length. Advance
+            // over the payload without copying it or adding untrusted lengths.
+            remaining = remaining.get(FIELDS..).ok_or(INVALID)?;
+            let len: u64 = wincode::deserialize_from(&mut remaining)?;
+            let len = usize::try_from(len).map_err(|_| INVALID)?;
+            remaining = remaining.get(len..).ok_or(INVALID)?;
+        }
+    }
     wincode::config::deserialize(bytes, WIRE_CONFIG)
 }
 
@@ -105,34 +99,5 @@ mod tests {
                 3, 0, 0, 0, // 3
             ]
         );
-    }
-
-    #[test]
-    fn truncated_input_is_rejected() {
-        let bytes = serialize(&vec![1u32, 2, 3]).unwrap();
-        // Drop the final element's bytes; the remaining input is shorter than the
-        // declared length.
-        let truncated = &bytes[..bytes.len() - 2];
-        assert!(deserialize::<Vec<u32>>(truncated).is_err());
-    }
-
-    #[test]
-    fn oversized_length_prefix_is_rejected() {
-        // A u64::MAX length prefix with no payload following must be rejected
-        // without allocating.
-        let malicious = u64::MAX.to_le_bytes().to_vec();
-        assert!(deserialize::<Vec<u32>>(&malicious).is_err());
-    }
-
-    #[test]
-    fn oversized_dynamic_element_count_is_rejected() {
-        // `Vec<Vec<u8>>` has dynamically-sized elements, so `wincode` cannot
-        // validate the declared length against a static-size window; it relies on
-        // the preallocation limit instead. A `u64::MAX` count must be rejected as
-        // an error, not a `capacity overflow` panic (this mirrors the untrusted
-        // `RegDescData` decoding path, whose element type also has a `Vec<u8>`).
-        let mut bytes = serialize(&Vec::<Vec<u8>>::new()).unwrap();
-        bytes[0..8].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(deserialize::<Vec<Vec<u8>>>(&bytes).is_err());
     }
 }
