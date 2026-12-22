@@ -19,7 +19,8 @@ that file in the same change when needed.
 - Inspect consumers before treating a file as documentation-only. Markdown
   used by packaging, builds, generated code, or tests must retain the
   appropriate build/test component. Existing packaging inputs include
-  `/README.md`, `benchmark/kvbench/README.md`, and
+  `/README.md`, `benchmark/kvbench/README.md`,
+  `src/bindings/python/nixl-meta/README.md`, and
   `runtime/store/crates/python-bindings/README.md`.
 - On moves and renames, update obsolete exact-path entries when appropriate
   and check both paths: the dispatcher considers the old and new names.

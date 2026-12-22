@@ -14,8 +14,8 @@ components:
     - .claude/**   # skills symlink
     - "*.md"
     # More specific than the code subtrees below: README-only PRs need no
-    # Jenkins build/test jobs. Keep packaging inputs (root, kvbench and the
-    # Store Python bindings README) with their existing build components.
+    # Jenkins build/test jobs. Keep packaging inputs (root, kvbench, nixl-meta
+    # and the Store Python bindings README) with their build components.
     - benchmark/nixlbench/README.md
     - benchmark/nixlbench/src/runtime/etcd/README.md
     - contrib/README.md
@@ -66,6 +66,7 @@ components:
   # has to be classified here explicitly.
   all:
     - /README.md   # pyproject.toml embeds it in the wheel
+    - src/bindings/python/nixl-meta/README.md   # meson.build embeds it in the wheel
     - .ci/**
     - .gitlab/**
     - benchmark/**
