@@ -35,15 +35,10 @@
 #include "ucx_utils.h"
 
 /*
- * A post tracks every data request in flight until it completes, so that the
- * transfer reports a terminal status only once UCX no longer uses its buffers,
- * and reports the error of any of them.
- *
- * The thread that posts and checks the request owns the requests and frees them.
- * With a notification or a callback, the flush callback and, if the flush ends
- * before the data requests, the worker's pending completion only read their
- * status, send the notification and call the callback once. The owner then frees
- * the requests only once state_ is done, after they returned.
+ * Tracks every data request of a post until it completes, so that the transfer reports
+ * a terminal status, and the error of any request, only once UCX no longer uses its
+ * buffers. The owner frees the requests; with a notification or a callback, only once
+ * state_ is done, since the flush callback or the worker's pending completion read them.
  */
 class nixlUcxBackendReqH : public nixlBackendReqH, private nixlUcxPendingCompletion {
 public:
@@ -79,11 +74,8 @@ public:
         requests_.reserve(count);
     }
 
-    /**
-     * @brief Track the result of a data post
-     * @return False if the post failed: the transfer then fails with that error
-     *         once the data requests already in flight complete
-     */
+    // False if the post failed: the transfer then fails with that error once the data
+    // requests in flight complete
     [[nodiscard]] bool
     track(nixl_status_t status, nixlUcxReq req) {
         if (status == NIXL_IN_PROG) [[likely]] {
@@ -98,7 +90,7 @@ public:
     }
 
     /**
-     * @brief Flush the bound endpoint after the data posts
+     * @brief Flush the bound endpoint and track the flush request
      * @return The error of a failed post or flush when no data request is in flight
      */
     [[nodiscard]] nixl_status_t
@@ -245,11 +237,8 @@ private:
     // SGL posts one data request; contiguous posts reserve a request per descriptor
     static constexpr size_t max_requests = 2;
 
-    /*
-     * Frees the data requests that completed, in posting order while the flush is
-     * in progress, and the flush, and records their errors.
-     * Returns whether all of them completed.
-     */
+    // Frees the completed requests, in posting order while the flush is in progress,
+    // records their errors and returns whether all completed
     [[nodiscard]] bool
     pollRequests() {
         size_t head = head_.load(std::memory_order_relaxed);
@@ -294,8 +283,7 @@ private:
         static_cast<nixlUcxBackendReqH *>(user_data)->flushed(nixl::ucx::ucsToNixlStatus(status));
     }
 
-    // The flush ended: completes the transfer, with its notification or callback, once
-    // every data request has
+    // Completes the transfer, with its notification or callback, once every data request has
     void
     flushed(nixl_status_t status) {
         if (status != NIXL_SUCCESS) {
@@ -343,8 +331,7 @@ private:
         return complete;
     }
 
-    // Sends the notification if every request succeeded, and calls the callback, once
-    // every data request completed
+    // Sends the notification if every request succeeded and calls the callback, once
     void
     finish() {
         state_.store(state::delivering, std::memory_order_seq_cst);

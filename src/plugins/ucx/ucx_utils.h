@@ -262,11 +262,8 @@ operator<<(std::ostream &os, const nixlUcxContext &ctx);
 [[nodiscard]] bool
 nixlUcxMtLevelIsSupported(const nixl::ucx::mt_mode_t) noexcept;
 
-/**
- * @brief A completion that waits for requests in flight, which have no callback.
- *        nixlUcxWorker::progress() calls ready() after each progress, and complete()
- *        once ready() returned true.
- */
+// A completion that waits for requests without a callback: nixlUcxWorker::progress()
+// calls ready() after each progress, and complete() once ready() returned true
 class nixlUcxPendingCompletion {
 public:
     // Called with the list lock held: must not take the UCX worker lock
