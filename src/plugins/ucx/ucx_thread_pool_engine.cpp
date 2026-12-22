@@ -154,9 +154,15 @@ public:
         return os;
     }
 
+protected:
+    void
+    failureNoted() noexcept override {
+        publishFailure(failedStatus(), failure());
+    }
+
 private:
     void
-    publishFailure(nixl_status_t status, ucs_status_t failure);
+    publishFailure(nixl_status_t status, ucs_status_t failure) noexcept;
 
     std::shared_ptr<nixlUcxBackendSharedState> sharedState_;
 };
@@ -225,7 +231,7 @@ nixlUcxChunkBackendReqH::getSgl() noexcept {
 #endif
 
 void
-nixlUcxChunkBackendReqH::publishFailure(nixl_status_t status, ucs_status_t failure) {
+nixlUcxChunkBackendReqH::publishFailure(nixl_status_t status, ucs_status_t failure) noexcept {
     nixl_status_t expected = NIXL_SUCCESS;
     if (sharedState_->status.compare_exchange_strong(expected, status)) {
         sharedState_->failure.store(failure, std::memory_order_relaxed);
@@ -262,9 +268,6 @@ nixlUcxChunkBackendReqH::status() {
     const nixl_status_t ret = nixlUcxBackendReqH::status();
     if (status != NIXL_SUCCESS) {
         return (ret == NIXL_IN_PROG) ? NIXL_IN_PROG : status;
-    }
-    if (failure() != UCS_OK) {
-        publishFailure(failedStatus(), failure());
     }
 
     if ((ret != NIXL_SUCCESS) || (this != &sharedState_->chunks.front()) ||
@@ -429,6 +432,11 @@ public:
     void
     post(nixlUcxThreadTask *task) {
         queue_.push(task);
+    }
+
+    void
+    reserveRequest() {
+        requests_.reserve(requests_.size() + 1);
     }
 
     void
@@ -658,6 +666,7 @@ nixlUcxThreadPoolEngine::sendXferRange(const nixl_xfer_op_t &operation,
                     worker.getId(), chunk_start, chunk_end - chunk_start);
             }
 #endif
+            worker.getThread().reserveRequest();
             const nixl_status_t ret = nixlUcxEngine::sendXferRange(
                 operation, local, remote, remote_agent, chunk_handle, chunk_start, chunk_end);
             if (ret < 0) {
