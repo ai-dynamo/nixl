@@ -537,11 +537,12 @@ nixlUcxEp::estimateCost(size_t size,
 }
 
 nixl_status_t
-nixlUcxEp::flushEp(nixlUcxReq &req,
-                   ucp_send_nbx_callback_t cb,
-                   void *user_data,
-                   ucs_status_t *failure,
-                   void *request) const noexcept {
+nixlUcxEp::flushEp(nixlUcxReq &req, ucp_send_nbx_callback_t cb, void *user_data) const noexcept {
+    return completeRequest(flushNbx(cb, user_data, nullptr), req);
+}
+
+ucs_status_ptr_t
+nixlUcxEp::flushNbx(ucp_send_nbx_callback_t cb, void *user_data, void *request) const noexcept {
     ucp_request_param_t param;
 
     param.op_attr_mask = 0;
@@ -555,7 +556,7 @@ nixlUcxEp::flushEp(nixlUcxReq &req,
         param.request = request;
     }
 
-    return completeRequest(ucp_ep_flush_nbx(eph_, &param), req, failure);
+    return ucp_ep_flush_nbx(eph_, &param);
 }
 
 #ifdef HAVE_UCX_SGL_API
@@ -1145,7 +1146,29 @@ nixlUcxWorker::regAmCallback(nixl::ucx::am_cb_op_t msg_id, ucp_am_recv_callback_
 
 unsigned
 nixlUcxWorker::progress() {
-    return ucp_worker_progress(worker.get());
+    const unsigned events = ucp_worker_progress(worker.get());
+    if (flushRetryPending_.load(std::memory_order_acquire)) [[unlikely]] {
+        retryFlushes();
+    }
+    return events;
+}
+
+void
+nixlUcxWorker::retryFlushes() noexcept {
+    const std::unique_lock pass(flushRetryMutex_, std::try_to_lock);
+    if (!pass.owns_lock()) {
+        return;
+    }
+    flushRetryPending_.exchange(false, std::memory_order_acquire);
+    for (nixlUcxFlushRequest *request = flushRequestsHead_.load(std::memory_order_acquire);
+         request != nullptr;
+         request = request->nextInPool) {
+        const nixl::ucx::flush_state_t state = request->state.load(std::memory_order_acquire);
+        if ((state == nixl::ucx::flush_state_t::RETRYING) ||
+            (state == nixl::ucx::flush_state_t::ABANDONED)) {
+            request->retry(*request);
+        }
+    }
 }
 
 void
@@ -1174,7 +1197,10 @@ nixlUcxWorker::acquireFlushRequest(nixlUcxBackendReqH *owner) {
     if (freeFlushRequests_.empty()) {
         flushRequests_.push_back(std::make_unique<nixlUcxFlushRequest>(*this, requestSize_));
         freeFlushRequests_.reserve(flushRequests_.size());
-        freeFlushRequests_.push_back(flushRequests_.back().get());
+        nixlUcxFlushRequest *const created = flushRequests_.back().get();
+        created->nextInPool = flushRequestsHead_.load(std::memory_order_relaxed);
+        flushRequestsHead_.store(created, std::memory_order_release);
+        freeFlushRequests_.push_back(created);
     }
     nixlUcxFlushRequest *const request = freeFlushRequests_.back();
     freeFlushRequests_.pop_back();

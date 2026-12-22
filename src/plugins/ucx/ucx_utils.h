@@ -181,9 +181,10 @@ public:
     nixl_status_t
     flushEp(nixlUcxReq &req,
             ucp_send_nbx_callback_t cb = nullptr,
-            void *user_data = nullptr,
-            ucs_status_t *failure = nullptr,
-            void *request = nullptr) const noexcept;
+            void *user_data = nullptr) const noexcept;
+
+    [[nodiscard]] ucs_status_ptr_t
+    flushNbx(ucp_send_nbx_callback_t cb, void *user_data, void *request) const noexcept;
 
 #ifdef HAVE_UCX_SGL_API
     /* Scatter-gather list (SGL) operations */
@@ -303,6 +304,18 @@ nixlUcxMtLevelIsSupported(const nixl::ucx::mt_mode_t) noexcept;
 class nixlUcxBackendReqH;
 class nixlUcxWorker;
 
+namespace nixl::ucx {
+enum class flush_state_t : std::uint8_t {
+    IDLE,
+    IN_FLIGHT,
+    COMPLETING,
+    DONE,
+    DETACHED,
+    RETRYING,
+    ABANDONED,
+};
+} // namespace nixl::ucx
+
 struct nixlUcxFlushRequest {
     nixlUcxFlushRequest(nixlUcxWorker &owning_worker, std::size_t request_size)
         : worker(owning_worker),
@@ -315,8 +328,12 @@ struct nixlUcxFlushRequest {
     }
 
     nixlUcxWorker &worker;
+    nixlUcxFlushRequest *nextInPool = nullptr;
     nixlUcxBackendReqH *owner = nullptr;
-    std::atomic<std::uint8_t> state = 0;
+    const nixlUcxEp *ep = nullptr;
+    void (*retry)(nixlUcxFlushRequest &) noexcept = nullptr;
+    std::mutex posting;
+    std::atomic<nixl::ucx::flush_state_t> state = nixl::ucx::flush_state_t::IDLE;
     const std::unique_ptr<std::byte[]> memory;
     const std::size_t requestSize;
 };
@@ -367,6 +384,11 @@ public:
     void
     releaseFlushRequest(nixlUcxFlushRequest *request) noexcept;
 
+    void
+    deferFlush() noexcept {
+        flushRetryPending_.exchange(true, std::memory_order_release);
+    }
+
     [[nodiscard]] nixl_status_t
     arm() const noexcept;
 
@@ -396,10 +418,16 @@ private:
     [[nodiscard]] ucp_worker *
     createUcpWorker(const nixlUcxContext &) const;
 
+    void
+    retryFlushes() noexcept;
+
     const std::string name_;
     std::mutex flushRequestsMutex_;
     std::vector<std::unique_ptr<nixlUcxFlushRequest>> flushRequests_;
     std::vector<nixlUcxFlushRequest *> freeFlushRequests_;
+    std::atomic<nixlUcxFlushRequest *> flushRequestsHead_ = nullptr;
+    std::mutex flushRetryMutex_;
+    std::atomic<bool> flushRetryPending_ = false;
     const std::unique_ptr<ucp_worker, void (*)(ucp_worker *)> worker;
     const std::size_t requestSize_;
     const ucp_err_handling_mode_t err_handling_mode_;

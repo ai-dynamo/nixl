@@ -35,6 +35,8 @@ namespace {
 // 64 KiB buffers set below
 constexpr size_t large_payload_size = 16 * 1024 * 1024;
 
+constexpr size_t max_data_requests = 2;
+
 using event_t = std::pair<std::string, nixl_status_t>;
 
 class recordingCallback final : public nixlBackendReqCallback {
@@ -61,12 +63,36 @@ public:
     using nixlUcxBackendReqH::nixlUcxBackendReqH;
 
     bool noticed = false;
+    bool refuseFlush = false;
+    bool failFlush = false;
 
 protected:
     void
-    failureNoted() noexcept override {
+    failureRecorded(ucs_status_t) noexcept override {
         noticed = true;
     }
+
+    [[nodiscard]] ucs_status_ptr_t
+    flushEndpoint(ucp_send_nbx_callback_t callback, void *user_data, void *request) override {
+        if (std::exchange(refuseFlush, false)) {
+            return UCS_STATUS_PTR(UCS_ERR_NO_MEMORY);
+        }
+        if (std::exchange(failFlush, false)) {
+            flushCallback_ = callback;
+            return nixlUcxBackendReqH::flushEndpoint(outOfMemory, user_data, request);
+        }
+        return nixlUcxBackendReqH::flushEndpoint(callback, user_data, request);
+    }
+
+private:
+    static void
+    outOfMemory(void *request, ucs_status_t, void *user_data) {
+        const auto flush = static_cast<nixlUcxFlushRequest *>(user_data);
+        static_cast<noticingTransfer *>(flush->owner)
+            ->flushCallback_(request, UCS_ERR_NO_MEMORY, user_data);
+    }
+
+    ucp_send_nbx_callback_t flushCallback_ = nullptr;
 };
 
 // A sender and a receiver worker of one UCX context, and a transfer with no
@@ -194,7 +220,13 @@ protected:
         }
         noticing_ = new noticingTransfer(sender_.get());
         transfer_.reset(noticing_);
+        ASSERT_NO_FATAL_FAILURE(initTransfer());
+    }
+
+    void
+    initTransfer() {
         transfer_->init({}, *ep_);
+        ASSERT_EQ(NIXL_SUCCESS, transfer_->prepare(max_data_requests));
     }
 
     void
@@ -209,6 +241,16 @@ protected:
     [[nodiscard]] bool
     failureNoticed() const {
         return noticing_->noticed;
+    }
+
+    void
+    refuseFlushForMemory() {
+        noticing_->refuseFlush = true;
+    }
+
+    void
+    failFlushForMemory() {
+        noticing_->failFlush = true;
     }
 
     void
@@ -270,7 +312,7 @@ protected:
     repostTransfer(const std::string &payload) {
         transfer_->setCallback(&callback_);
         transfer_->setNotif(std::string(payload));
-        transfer_->init({}, *ep_);
+        ASSERT_NO_FATAL_FAILURE(initTransfer());
         ASSERT_NO_FATAL_FAILURE(flushTransfer());
     }
 
@@ -401,6 +443,12 @@ protected:
 
     void
     progressReceiver() {
+        receiver_->progress();
+    }
+
+    void
+    progressWorkers() {
+        sender_->progress();
         receiver_->progress();
     }
 
@@ -873,6 +921,71 @@ TEST_F(ucxNotification, ReleaseLeavesAFlushInFlightToUcx) {
     EXPECT_EQ(callback_.events, (std::vector<event_t>{{"nixl::wire.submitted", NIXL_SUCCESS}}));
 }
 
+TEST_F(ucxNotification, FlushRefusedForMemoryIsRetriedByWorkerProgress) {
+    const std::string payload(large_payload_size, 'n');
+    ASSERT_NO_FATAL_FAILURE(createTransfer(payload, &callback_));
+    if (IsSkipped()) {
+        return;
+    }
+
+    ASSERT_NO_FATAL_FAILURE(sendSmallToReceiver());
+    refuseFlushForMemory();
+    ASSERT_NO_FATAL_FAILURE(flushTransfer());
+    EXPECT_TRUE(transferPending());
+    EXPECT_EQ(callback_.events, (std::vector<event_t>{{"nixl::wire.submitted", NIXL_SUCCESS}}));
+    ASSERT_TRUE(waitUntil([&] {
+        progressWorkers();
+        return callback_.events.size() == 4;
+    }));
+    EXPECT_EQ(callback_.events,
+              (std::vector<event_t>{{"nixl::wire.submitted", NIXL_SUCCESS},
+                                    {"nixl::wire.completed", NIXL_SUCCESS},
+                                    {"nixl::notif.sent", NIXL_SUCCESS},
+                                    {"completed", NIXL_SUCCESS}}));
+    EXPECT_EQ(NIXL_SUCCESS, transferStatus());
+    ASSERT_NO_FATAL_FAILURE(progressUntilReceived("x" + payload));
+}
+
+TEST_F(ucxNotification, FlushFailingForMemoryIsRetriedByWorkerProgress) {
+    const std::string payload(large_payload_size, 'n');
+    ASSERT_NO_FATAL_FAILURE(createTransfer(payload, &callback_));
+    if (IsSkipped()) {
+        return;
+    }
+
+    ASSERT_NO_FATAL_FAILURE(sendSmallToReceiver());
+    failFlushForMemory();
+    ASSERT_NO_FATAL_FAILURE(flushTransfer());
+    EXPECT_TRUE(transferPending());
+    ASSERT_TRUE(waitUntil([&] {
+        progressWorkers();
+        return callback_.events.size() == 4;
+    }));
+    EXPECT_EQ(callback_.events,
+              (std::vector<event_t>{{"nixl::wire.submitted", NIXL_SUCCESS},
+                                    {"nixl::wire.completed", NIXL_SUCCESS},
+                                    {"nixl::notif.sent", NIXL_SUCCESS},
+                                    {"completed", NIXL_SUCCESS}}));
+    EXPECT_EQ(NIXL_SUCCESS, transferStatus());
+    ASSERT_NO_FATAL_FAILURE(progressUntilReceived("x" + payload));
+}
+
+TEST_F(ucxNotification, ReleaseLeavesAFlushWaitingForMemoryToTheWorker) {
+    const std::string payload(large_payload_size, 'n');
+    ASSERT_NO_FATAL_FAILURE(createTransfer(payload, &callback_));
+    if (IsSkipped()) {
+        return;
+    }
+
+    ASSERT_NO_FATAL_FAILURE(sendSmallToReceiver());
+    refuseFlushForMemory();
+    ASSERT_NO_FATAL_FAILURE(flushTransfer());
+    EXPECT_TRUE(transferPending());
+    releaseTransfer();
+    ASSERT_NO_FATAL_FAILURE(progressUntilReceived("x"));
+    EXPECT_EQ(callback_.events, (std::vector<event_t>{{"nixl::wire.submitted", NIXL_SUCCESS}}));
+}
+
 TEST_F(ucxNotification, DataRefusedFirstFailsTransferAtOnceWhileTheEndpointIsBusy) {
     const std::string payload(large_payload_size, 'n');
     ASSERT_NO_FATAL_FAILURE(createTransfer(payload, &callback_));
@@ -964,6 +1077,23 @@ TEST_F(ucxNotificationBcopy, FailedNotificationSendFailsTransfer) {
     nixl_status_t status = NIXL_IN_PROG;
     ASSERT_TRUE(waitUntil([&] { return (status = transferStatus()) != NIXL_IN_PROG; }));
     EXPECT_EQ(NIXL_ERR_REMOTE_DISCONNECT, status);
+}
+
+TEST_F(ucxNotificationBcopy, PolledTransferKeepsTheDataFailureWhenTheFlushFailsLater) {
+    ASSERT_NO_FATAL_FAILURE(createPolledTransfer());
+    if (IsSkipped()) {
+        return;
+    }
+
+    ASSERT_NO_FATAL_FAILURE(appendCanceledSend());
+    EXPECT_TRUE(failureNoticed());
+    ASSERT_NO_FATAL_FAILURE(sendToReceiver());
+    ASSERT_NO_FATAL_FAILURE(flushTransfer());
+    destroyReceiver();
+    nixl_status_t status = NIXL_IN_PROG;
+    ASSERT_TRUE(waitUntil([&] { return (status = transferStatus()) != NIXL_IN_PROG; }));
+    EXPECT_EQ(NIXL_ERR_REMOTE_DISCONNECT, status);
+    EXPECT_EQ(canceledFailure(), transferFailure());
 }
 
 TEST_F(ucxNotificationBcopy, FlushFailingAfterTheDataKeepsTheDataFailure) {

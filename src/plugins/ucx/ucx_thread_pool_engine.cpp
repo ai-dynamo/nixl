@@ -156,8 +156,8 @@ public:
 
 protected:
     void
-    failureNoted() noexcept override {
-        publishFailure(failedStatus(), failure());
+    failureRecorded(ucs_status_t failure) noexcept override {
+        publishFailure(failedStatus(failure), failure);
     }
 
 private:
