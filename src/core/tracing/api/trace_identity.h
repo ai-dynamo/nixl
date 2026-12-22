@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 
@@ -68,6 +69,10 @@ using SpanId = NamedType<std::array<std::uint8_t, 8>, struct SpanIdTag>;
 using RequestId = NamedType<std::uint64_t, struct RequestIdTag>;
 
 inline const nixl_blob_t noSuppliedContext{};
+
+inline const nixl_blob_t noSuppliedBaggage{};
+
+inline constexpr std::size_t maxBaggageSize = 8192;
 
 inline constexpr std::uint8_t sampledTraceFlag = 0x01;
 

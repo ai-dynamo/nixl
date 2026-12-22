@@ -209,14 +209,15 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
 
 - **Trigger:** Fan-out from `nixl-ci-dispatcher` (same as the other PR CI jobs).
 - **What it does:** Build-only verification (no push) of the `nixl` (EP + debug) and `nixlbench` container images — one matrix cell per target/arch (x86_64 and aarch64), all in parallel. It runs the same `contrib/build-container.sh` / `benchmark/nixlbench/contrib/build.sh` the standalone `nixl-ci-build-container` job runs, so container/packaging breakage (e.g. a missing `--torch-versions`, or an EP nvlink register-count failure) is caught on the PR instead of only by the nightly job. Like the other leaf jobs it runs whenever the dispatcher fans out. It passes no base-image flags, so each target builds on the base image pinned in its own Dockerfile (`nvcr.io/nvidia/cuda-dl-base`) — the gate therefore exercises the base the shipped images actually use. It previously pinned a DLFW PyTorch base, which skipped the torch and DOCA SDK installs that `cuda-dl-base` requires, so the build path under test diverged from the released one.
+- **Cached dependency stage:** `contrib/Dockerfile` is split like `Dockerfile.manylinux`: the `nixl_base` stage holds everything before the NIXL source is copied in (apt, DOCA, gRPC, aws-sdk-cpp, Azure SDK, 3FS, UCX, libfabric, torch), and the last stage compiles NIXL `FROM $nixl_base`. ci-demo builds `--target nixl_base` per arch and pushes it as `nixl-container-pr-base:${CI_IMAGE_TAG}` (same build args the `nixl` cell passes for those stages); the `nixl` cells pass it via `DOCKER_BUILD_EXTRA_ARGS="... --build-arg nixl_base=<image>"`, so they only compile NIXL and no longer clone or build the dependencies on every PR. `contrib/Dockerfile` is in `CI_FILES`, so a PR that changes it gets a new tag and a fresh `nixl_base`. `benchmark/nixlbench/contrib/Dockerfile` is split the same way: its `nixlbench_base` stage (apt, DOCA, gRPC, aws-sdk-cpp, Azure SDK, libfabric, torch) now comes before UCX, which is still built per run, so the `nixlbench` cells pass `--build-arg nixlbench_base=<image>` (`nixlbench-container-pr-base`; ci-demo builds it with `--build-context nixl=.` for `doca.env`). Builds without these build-args (the nightly `nixl-ci-build-container`, users) still build every stage from scratch.
 - **Automatic on every PR:** Yes — whenever the dispatcher runs (like the other dispatcher jobs).
 
 ### `nixl-ci-build-wheel` (dispatcher-triggered)
 - **Config:** `.ci/jenkins/lib/build-wheel-matrix.yaml`
 - **What it does:** Builds NIXL Python wheels for each Python version × architecture combination. Uses a two-stage `contrib/Dockerfile.manylinux` build: the `wheel_base` stage (all slow deps: UCX, gRPC, Rust, etc.) is pre-built and cached in Artifactory under `CI_IMAGE_TAG`; PR builds pull this pre-built image and run only the `wheel` stage (~16 steps). PR builds also pass `--torch-versions` (set via the `TORCH_VERSIONS` env in the matrix file) to limit the torch extension builds to the latest version. aarch64 wheels build in the `manylinux` (podman-in-container) runner.
-- **vLLM/SGLang NIXL sanity (x86_64):** the same job also gates a 1-prefill/1-decode NIXL KV-transfer sanity for vLLM and SGLang. The x86_64 branch (`build-wheel-sanity-helper`) builds the x86_64 wheels once (reusing the cached `wheel_base`), then splits per framework into parallel steps: layer the wheels onto the pinned framework base image (`.ci/dockerfiles/Dockerfile.{vllm,sglang}-base`, built as `category: tool` by ci-demo, via `.ci/scripts/build-sanity-image.sh`) while both SLURM allocations queue, then sync and run the sanity on the `kaze` SLURM partition via `scctl`, like `nixl-ci-gpu` on `mizu` (`.gitlab/test_vllm_sglang_sanity.sh`), each framework in its own 2-GPU allocation (`--gres=gpu:2`) rather than a whole node. SGLang additionally asserts a gsm8k accuracy floor on `Qwen/Qwen3-8B`. ci-demo runs consecutive `parallel: true` steps as one group that ends only at the next non-parallel step, so disabled (`enable: false`) `Barrier` steps separate the image/allocation, sync and run groups; a skipped step ends the group without drawing a stage. A failure in either framework fails its group, so the other framework's later steps do not run. The sanity model is prefetched through the internal HuggingFace mirror in `SANITY_HF_ENDPOINT` rather than `huggingface.co` (which rate-limits the shared CI egress IP); each sanity step passes it into the SLURM container as `HF_ENDPOINT`. Each sanity step also sets `CI_CONCURRENT_ID` to `2*BUILD_NUMBER` (vLLM) or `2*BUILD_NUMBER+1` (SGLang), so the two jobs of a build never draw the same `common.sh` port block on a shared node, and reruns the test up to 3 times when it fails with `address already in use` (a probed port is not held until the server binds it, which SGLang does only after loading weights). The base images replace every apt source of the upstream image (CUDA, devtools, PPAs) with the internal Ubuntu mirror alone, and bound each apt command with `timeout`, so their `apt-get update` never reaches a public host and a stalled mirror fails the build in minutes.
+- **vLLM/SGLang NIXL sanity (x86_64):** the same job also gates a 1-prefill/1-decode NIXL KV-transfer sanity for vLLM and SGLang. The x86_64 branch (`build-wheel-sanity-helper`) builds the x86_64 wheels once (reusing the cached `wheel_base`), then splits per framework into parallel steps: layer the wheels onto the pinned framework base image (`.ci/dockerfiles/Dockerfile.{vllm,sglang}-base`, built as `category: tool` by ci-demo, via `.ci/scripts/build-sanity-image.sh`), then allocate, sync and run the sanity on the `kaze` SLURM partition via `scctl`, like `nixl-ci-gpu` on `mizu` (`.gitlab/test_vllm_sglang_sanity.sh`), each framework in its own 2-GPU allocation (`--gres=gpu:2`) rather than a whole node. SGLang additionally asserts a gsm8k accuracy floor on `Qwen/Qwen3-8B`. The SLURM steps run on `slurm_helper`. ci-demo runs consecutive `parallel: true` steps as one group that ends only at the next non-parallel step, so disabled (`enable: false`) `Barrier` steps separate the allocation, sync and run groups; a skipped step ends the group without drawing a stage. A failure in either framework fails its group, so the other framework's later steps do not run. The sanity model is prefetched through the internal HuggingFace mirror in `SANITY_HF_ENDPOINT` rather than `huggingface.co` (which rate-limits the shared CI egress IP); each sanity step passes it into the SLURM container as `HF_ENDPOINT`. Each sanity step also sets `CI_CONCURRENT_ID` to `2*BUILD_NUMBER` (vLLM) or `2*BUILD_NUMBER+1` (SGLang), so the two jobs of a build never draw the same `common.sh` port block on a shared node, and reruns the test up to 3 times when it fails with `address already in use` (a probed port is not held until the server binds it, which SGLang does only after loading weights). The base images replace every apt source of the upstream image (CUDA, devtools, PPAs) with the internal Ubuntu mirror alone, and bound each apt command with `timeout`, so their `apt-get update` never reaches a public host and a stalled mirror fails the build in minutes.
 - **UCX spcx plugin compile check:** `pipeline_start` triggers `nixl-ci-compile-ucx-plugin` and fails the job if it fails, before any wheel is built. That job lives in the closed-source plugin repo (its definition, matrix and build scripts) but runs on this Jenkins instance so it can write to the shared PVC. It builds both arches against the same `wheel_base` image this job uses and stages the module under `SPCX_STAGING_ROOT/<build>/<arch>/`; the Build Wheel step passes that to `build-container.sh --ucx-spcx-plugin-install`, and `wheel_add_ucx_plugins.py` bundles it like any other UCX module. The plugin is never cloned or built here - this repo is public and everything in a PR's checkout is PR-editable, so the plugin's read credential and source stay on the trusted side; only the built module and a pass/fail crosses back. Both wheel jobs explicitly pass `UCX_SPCX_PLUGIN_REF` (`v0.4.x`) as the downstream job's `sha1` parameter, paired with UCX `v1.24.x` in `wheel_base`; update both refs together.
-- **`CI_IMAGE_TAG`:** Same convention as the other five matrix files (also tags `build_helper_*` and the sanity `*-nixl-base` images). `contrib/Dockerfile.manylinux` is part of the `CI_FILES` list in `cidemo-init.sh`, so changing it (or any other CI file) automatically derives a new `CI_IMAGE_TAG` and rebuilds the cached `wheel_base` image (see [CI_IMAGE_TAG management](#ci_image_tag-management)).
+- **`CI_IMAGE_TAG`:** Same convention as the other five matrix files (also tags `build_helper_*`, `slurm_helper` and the sanity `*-nixl-base` images). `contrib/Dockerfile.manylinux` is part of the `CI_FILES` list in `cidemo-init.sh`, so changing it (or any other CI file) automatically derives a new `CI_IMAGE_TAG` and rebuilds the cached `wheel_base` image (see [CI_IMAGE_TAG management](#ci_image_tag-management)).
 
 ### `nixl-ci-build-container` (standalone)
 - **Trigger:** Triggered by [`nixl-verification-launcher`](#nixl-verification-launcher-standalone) (builds `nixlbench` and `nixl` targets, on both the default CUDA base image and the PyTorch release image `nvcr.io/nvidia/pytorch:26.11-py3`, ~22:00), or manual run with parameters (`BUILD_TARGET`, `NIXL_VERSION`, `UCX_VERSION`, base image overrides, etc.).
@@ -469,6 +470,18 @@ The sync step runs a cheap environment check (`hostname`, `nvidia-smi -L`, `df -
 
 When adding a Slurm pipeline, add this step after the allocation and keep its `dockerImage`/`containerName` identical to the test steps'.
 
+## Slurm step pod size
+
+The `slurmCI` steps only submit work to the Slurm node and wait, so they run on a pod limited to 1 CPU / 2Gi.
+
+In the GPU test pipelines (`test-matrix.yaml`, `test-dl-matrix.yaml`, `test-dl-ep-matrix.yaml`, `test-vr-matrix.yaml`, `test-vr-ep-matrix.yaml`) and in `build-wheel-matrix.yaml`, only the build steps need the full pod (the image compile, or the wheel and sanity image builds). These pipelines add a `slurm_helper` image entry and split the steps with ci-demo's `stage` key: the build steps are in stage `build` on the full-size image, and the allocation, sync and test steps are in stage `test` on `slurm_helper`. ci-demo runs the stages one after the other and gives each stage its own pod, so the large pod is released when the build finishes. `pipeline_stop` also runs on `slurm_helper`.
+
+`slurm_helper` is built from `.ci/dockerfiles/Dockerfile.slurm_helper`, which holds only the SLURM clients (`scctl` on x86_64, `openssh-client` for the dlcluster head node), so its pods pull a small image. `Dockerfile.build_helper` holds the container tools and no SLURM client. A new stage starts from a clean workspace; nothing is passed between the two stages except the images in Artifactory and the Slurm job id files on the PVC. In `build-wheel-matrix.yaml` the sanity images are built in stage `build`, on the same helper pod as the x86_64 wheels, so the wheels never cross a stage. Steps on two different pods are ordered only at a stage boundary, so the allocations, which used to queue while the images built, now start after both images are pushed; stage `test` also waits for the aarch64 wheel build, so if that build fails, neither sanity runs in that build.
+
+`test-llm-container-matrix.yaml` has no build step, so it needs no stages: its only image is `slurm_helper`.
+
+When adding a step to one of these pipelines, set `stage` on it: a step without `stage` goes to a separate `default` stage.
+
 ## How to trigger CI manually
 
 - **Full Jenkins pipeline for a PR:** comment `/build` on the PR (requires authorization — see `Authorization` step in `blossom-ci.yml`).
@@ -479,7 +492,7 @@ When adding a Slurm pipeline, add this step after the allocation and keep its `d
 
 `CI_IMAGE_TAG` is the Docker image tag used by all matrix jobs to identify the
 base images they build and pull. It appears as `CI_IMAGE_TAG: "CI_MANAGED"` in
-the six matrix YAML files — this placeholder is intentional and must not be
+the matrix YAML files listed in `cidemo-init.sh` — this placeholder is intentional and must not be
 replaced with a static value.
 
 At the start of every Jenkins run, `cidemo-init.sh` derives the real tag
@@ -491,8 +504,9 @@ NEW_TAG=$(git log -1 --format=%h -- "${CI_FILES[@]}")
 
 This returns the short git commit hash of the most recent commit that touched
 any of the CI source files (`Dockerfile.base`, `Dockerfile.gpu-test`,
-`Dockerfile.build_helper`, `build.sh`, `common.sh`, `Dockerfile.manylinux`). It
-then patches all six YAML files in the Jenkins workspace with `sed` before the
+`Dockerfile.build_helper`, `build.sh`, `common.sh`, `contrib/Dockerfile`,
+`Dockerfile.manylinux`, `doca.env`, `benchmark/nixlbench/contrib/Dockerfile`). It
+then patches those YAML files in the Jenkins workspace with `sed` before the
 matrix library reads them. No commit or push is made — the patch exists only in
 the workspace.
 
@@ -610,7 +624,7 @@ CI supplies it through `DOCKER_BUILD_EXTRA_ARGS`, a generic passthrough that
 - each build step sets
   `DOCKER_BUILD_EXTRA_ARGS="--secret id=ghconfig,src=/tmp/ghconfig"` before calling
   the build script;
-- the agent-side clones (`ucx-src`, the nightly's `nixl-src`) use the same file
+- the nightly's agent-side clones (`ucx-src`, `nixl-src`) use the same file
   additively via `git -c include.path=/tmp/ghconfig clone ...`, leaving any existing
   global git config (e.g. `safe.directory`) intact.
 
@@ -619,14 +633,16 @@ ref lookup in `build-container-matrix.yaml`'s Groovy pre-step, which runs before
 credential is bound.
 
 `build-wheel-matrix.yaml` passes `--wheel-base-image`, which skips the `wheel_base`
-stage that holds the manylinux clones; its `Build Wheel` step binds the token, writes
+stage that holds the manylinux clones (`build-container-pr-matrix.yaml` does the same
+for `contrib/Dockerfile`'s `nixl_base` and the nixlbench `nixlbench_base` with
+`--build-arg nixl_base=<image>` / `nixlbench_base=<image>`); its `Build Wheel` step binds the token, writes
 `/tmp/ghconfig` and passes the secret itself, for the `wheel` stage's `meson setup`. That base, and `Dockerfile.base`, are
 built by ci-demo; see the next section.
 
 ## Authenticated clones in ci-demo-built images
 
 ci-demo builds the images declared with `file:` in a matrix (`Dockerfile.base`,
-the manylinux `wheel_base`) outside any step. github.com intermittently answers
+the manylinux `wheel_base`, `nixl_base`, `nixlbench_base`) outside any step. github.com intermittently answers
 anonymous clones with an HTTP 401, which git reports as `could not read Username for
 'https://github.com'` — the missing terminal git tried to prompt on, not DNS.
 
