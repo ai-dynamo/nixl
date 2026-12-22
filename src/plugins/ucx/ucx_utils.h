@@ -18,11 +18,14 @@
 #define NIXL_SRC_UTILS_UCX_UCX_UTILS_H
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
 extern "C" {
 #include <ucp/api/ucp.h>
@@ -179,7 +182,8 @@ public:
     flushEp(nixlUcxReq &req,
             ucp_send_nbx_callback_t cb = nullptr,
             void *user_data = nullptr,
-            ucs_status_t *failure = nullptr) const noexcept;
+            ucs_status_t *failure = nullptr,
+            void *request = nullptr) const noexcept;
 
 #ifdef HAVE_UCX_SGL_API
     /* Scatter-gather list (SGL) operations */
@@ -296,6 +300,27 @@ operator<<(std::ostream &os, const nixlUcxContext &ctx);
 [[nodiscard]] bool
 nixlUcxMtLevelIsSupported(const nixl::ucx::mt_mode_t) noexcept;
 
+class nixlUcxBackendReqH;
+class nixlUcxWorker;
+
+struct nixlUcxFlushRequest {
+    nixlUcxFlushRequest(nixlUcxWorker &owning_worker, std::size_t request_size)
+        : worker(owning_worker),
+          memory(std::make_unique<std::byte[]>(request_size)),
+          requestSize(request_size) {}
+
+    [[nodiscard]] void *
+    request() noexcept {
+        return memory.get() + requestSize;
+    }
+
+    nixlUcxWorker &worker;
+    nixlUcxBackendReqH *owner = nullptr;
+    std::atomic<std::uint8_t> state = 0;
+    const std::unique_ptr<std::byte[]> memory;
+    const std::size_t requestSize;
+};
+
 class nixlUcxWorker {
 public:
     explicit nixlUcxWorker(
@@ -337,6 +362,11 @@ public:
     void
     reqCancel(nixlUcxReq req);
 
+    [[nodiscard]] nixlUcxFlushRequest *
+    acquireFlushRequest(nixlUcxBackendReqH *owner);
+    void
+    releaseFlushRequest(nixlUcxFlushRequest *request) noexcept;
+
     [[nodiscard]] nixl_status_t
     arm() const noexcept;
 
@@ -367,7 +397,11 @@ private:
     createUcpWorker(const nixlUcxContext &) const;
 
     const std::string name_;
+    std::mutex flushRequestsMutex_;
+    std::vector<std::unique_ptr<nixlUcxFlushRequest>> flushRequests_;
+    std::vector<nixlUcxFlushRequest *> freeFlushRequests_;
     const std::unique_ptr<ucp_worker, void (*)(ucp_worker *)> worker;
+    const std::size_t requestSize_;
     const ucp_err_handling_mode_t err_handling_mode_;
     const size_t id_;
 };

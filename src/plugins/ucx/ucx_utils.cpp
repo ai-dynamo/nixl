@@ -540,7 +540,8 @@ nixl_status_t
 nixlUcxEp::flushEp(nixlUcxReq &req,
                    ucp_send_nbx_callback_t cb,
                    void *user_data,
-                   ucs_status_t *failure) const noexcept {
+                   ucs_status_t *failure,
+                   void *request) const noexcept {
     ucp_request_param_t param;
 
     param.op_attr_mask = 0;
@@ -548,6 +549,10 @@ nixlUcxEp::flushEp(nixlUcxReq &req,
         param.op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK | UCP_OP_ATTR_FIELD_USER_DATA;
         param.cb.send = cb;
         param.user_data = user_data;
+    }
+    if (request != nullptr) {
+        param.op_attr_mask |= UCP_OP_ATTR_FIELD_REQUEST;
+        param.request = request;
     }
 
     return completeRequest(ucp_ep_flush_nbx(eph_, &param), req, failure);
@@ -933,11 +938,26 @@ operator<<(std::ostream &os, const nixlUcxWorker &worker) {
     return os << "nixlUcxWorker " << worker.getName();
 }
 
+namespace {
+[[nodiscard]] std::size_t
+ucpRequestSize(const nixlUcxContext &ctx, ucp_context_h context) {
+    ucp_context_attr_t attr;
+    attr.field_mask = UCP_ATTR_FIELD_REQUEST_SIZE;
+    const ucs_status_t status = ucp_context_query(context, &attr);
+    if (status != UCS_OK) {
+        throw std::runtime_error("Failed to query the UCX request size of " + ctx.getName() + ": " +
+                                 ucs_status_string(status));
+    }
+    return attr.request_size;
+}
+} // namespace
+
 nixlUcxWorker::nixlUcxWorker(const nixlUcxContext &ctx,
                              ucp_err_handling_mode_t err_handling_mode,
                              size_t id)
     : name_(ctx.getName() + ":" + std::to_string(id)),
       worker(createUcpWorker(ctx), &ucp_worker_destroy),
+      requestSize_(ucpRequestSize(ctx, ctx.ctx.get())),
       err_handling_mode_(err_handling_mode),
       id_(id) {
     NIXL_DEBUG << *this << ": created ucp worker " << worker.get();
@@ -1146,6 +1166,28 @@ nixlUcxWorker::test(nixlUcxReq req) {
 void
 nixlUcxWorker::reqRelease(nixlUcxReq req) {
     ucp_request_free(req);
+}
+
+nixlUcxFlushRequest *
+nixlUcxWorker::acquireFlushRequest(nixlUcxBackendReqH *owner) {
+    const std::lock_guard lock(flushRequestsMutex_);
+    if (freeFlushRequests_.empty()) {
+        flushRequests_.push_back(std::make_unique<nixlUcxFlushRequest>(*this, requestSize_));
+        freeFlushRequests_.reserve(flushRequests_.size());
+        freeFlushRequests_.push_back(flushRequests_.back().get());
+    }
+    nixlUcxFlushRequest *const request = freeFlushRequests_.back();
+    freeFlushRequests_.pop_back();
+    request->owner = owner;
+    return request;
+}
+
+void
+nixlUcxWorker::releaseFlushRequest(nixlUcxFlushRequest *request) noexcept {
+    const std::lock_guard lock(flushRequestsMutex_);
+    NIXL_ASSERT(std::ranges::find(freeFlushRequests_, request) == freeFlushRequests_.end());
+    request->owner = nullptr;
+    freeFlushRequests_.push_back(request);
 }
 
 void
