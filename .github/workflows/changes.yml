@@ -49,6 +49,9 @@ jobs:
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REF_NAME: ${{ github.ref_name }}
+          # The commit this run tests; for pull_request, github.sha is the
+          # merge commit, so take the PR head instead.
+          RUN_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           emit() { echo "components=$1" >> "$GITHUB_OUTPUT"; echo "components: $1"; }
@@ -88,6 +91,14 @@ jobs:
           # previous_filename covers renames: both the old and new path count.
           files=$(gh api --paginate "repos/$REPO/pulls/$n/files" \
             --jq '.[] | .filename, (.previous_filename // empty)')
+          # The API lists the PR's current head, not this run's commit. Checked
+          # after the listing, so a push during it is caught too.
+          head=$(gh api "repos/$REPO/pulls/$n" --jq '.head.sha')
+          if [ "$head" != "$RUN_SHA" ]; then
+            echo "PR head $head is not this run's commit $RUN_SHA: full run"
+            emit '["all"]'
+            exit 0
+          fi
           if [ -z "$files" ]; then
             echo "no changed files: full run"
             emit '["all"]'

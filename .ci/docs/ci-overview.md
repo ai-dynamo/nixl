@@ -474,7 +474,9 @@ required check. The `needs.changes.result != 'success'` term in each caller's
 of `changes` itself still runs the job. The output is `["all"]` for the PR
 label `ci:full` (it counts from the next push or re-run, as the label alone
 triggers no workflow), a PR of 3000 or more changed files (the API's listing
-cap), a push to `main` or to a branch that is not `pull-request/<n>`, any
+cap), a PR whose head is no longer the commit under test (a push landed
+mid-run, so the file list may not match), a push to `main` or to a branch
+that is not `pull-request/<n>`, any
 other event (manual, scheduled), an empty file list, and any error (GitHub
 API, checkout, Python, malformed YAML). Unlike the dispatcher it does not read
 the YAML at a pinned ref: it reads the copy in the checked-out commit, so a PR
