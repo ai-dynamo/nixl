@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <algorithm>
+
 #include <nixl_ep_v2/common/compiled.cuh>
 #include <nixl_ep_v2/common/exception.cuh>
 #include <nixl_ep_v2/common/math.cuh>
@@ -209,7 +211,11 @@ struct ZeroCopyDispatch {
 // Notify shared memory holds rank, expert and optional per-channel domain counts.
 __forceinline__ __device__ __host__ constexpr int get_num_notify_smem_bytes(int num_max_ranks, int num_experts,
                                                                            int num_notify_threads, int channel_words = 0) {
-    return math::constexpr_align(num_max_ranks + num_experts + channel_words, num_notify_threads) * sizeof(int);
+    // Only the rank and expert counters are cleared in full groups of notify threads.
+    const int counts = num_max_ranks + num_experts;
+    const int cleared = math::constexpr_align(counts, num_notify_threads);
+    const int words = std::max(cleared, counts + channel_words);
+    return math::constexpr_align<int>(words * sizeof(int), ptx::kNumTMAAlignBytes);
 }
 
 struct TokenLayout {
