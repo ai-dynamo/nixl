@@ -64,9 +64,20 @@ test_thread(const unsigned id, const bool progress_thread) {
         nixl_exit_on_failure((ret == NIXL_SUCCESS), "Failed to connect", my_name);
     }
 
+    // Both endpoints must be connected before either engine goes away: UCX retries a
+    // connection to a destroyed engine until it aborts the process
+    nixl_exit_on_failure(
+        (ucx->genNotif(other, my_name) == NIXL_SUCCESS), "Failed to send notification", my_name);
+    notif_list_t notifs;
+    while (notifs.empty()) {
+        nixl_exit_on_failure(
+            (ucx->getNotifs(notifs) == NIXL_SUCCESS), "Failed to get notifications", my_name);
+    }
+
     done[id].store(true);
+    // Without a progress thread, the notification to the peer needs this side's progress
     while (!done[!id].load()) {
-        if (id && !progress_thread) {
+        if (!progress_thread) {
             ucx->progress();
         }
     }
