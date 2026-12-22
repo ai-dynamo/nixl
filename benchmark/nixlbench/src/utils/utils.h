@@ -509,13 +509,13 @@ public:
     printStatsHeader();
 };
 
-enum class xferBenchStatsFormat { TABLE, JSON_LINES };
-
 class xferBenchStatsWriter {
 public:
+    enum class Format { TABLE, JSON_LINES };
+
     struct Sink {
         std::reference_wrapper<std::ostream> out;
-        xferBenchStatsFormat format;
+        Format format;
     };
 
     xferBenchStatsWriter(xferBenchRT &rt, std::vector<Sink> sinks);

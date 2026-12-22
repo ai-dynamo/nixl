@@ -2048,10 +2048,10 @@ xferBenchStatsWriter::write(size_t block_size, size_t batch_size, xferBenchStats
     bool written = true;
     for (const Sink &sink : sinks_) {
         switch (sink.format) {
-        case xferBenchStatsFormat::TABLE:
+        case Format::TABLE:
             writeTableRow(sink.out, avg_latency, throughput_gb, aggregate_bandwidth, stats);
             break;
-        case xferBenchStatsFormat::JSON_LINES:
+        case Format::JSON_LINES:
             writeJsonLine(sink.out, avg_latency, throughput_gb, aggregate_bandwidth, stats);
             break;
         }

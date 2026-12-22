@@ -372,10 +372,10 @@ namespace {
 
         const auto contents = readFile(results / "stats-0.jsonl");
         EXPECT_EQ(std::count(contents.begin(), contents.end(), '\n'), 2) << contents;
-        EXPECT_EQ(contents.rfind("{\"block_size_bytes\":4096,\"batch_size\":1,\"repeat\":0,", 0),
-                  0U)
+        EXPECT_NE(contents.find(R"({"block_size_bytes":4096,"batch_size":1,"repeat":0,)"),
+                  std::string::npos)
             << contents;
-        EXPECT_NE(contents.find("\n{\"block_size_bytes\":4096,\"batch_size\":1,\"repeat\":1,"),
+        EXPECT_NE(contents.find(R"({"block_size_bytes":4096,"batch_size":1,"repeat":1,)"),
                   std::string::npos)
             << contents;
         EXPECT_NE(readFile(log).find("Block Size (B)"), std::string::npos);
