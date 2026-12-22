@@ -314,7 +314,7 @@ main() {
             check(ok == !stalled && stats.drain_timed_out == stalled);
             check(polls == 2 && stats.issued_batches == 1);
             check(stats.completed_batches == (stalled ? 0 : 1));
-            check(workspace.busy[0] == stalled);
+            check(workspace.pipeline.busy[0] == stalled);
         }
         nixlbench::MemosDurationStats aggregate;
         Simulation a(8, 2, true), b(8, 2, true);
@@ -346,10 +346,10 @@ main() {
         nixlbench::validateDurationSampleLimit(65536);
         nixlbench::MemosDurationWorkspace prepared(16, 2);
         Simulation ready(16, 2, true);
-        auto *active_storage = prepared.active.data();
+        auto *active_storage = prepared.pipeline.active.data();
         auto *timestamp_storage = prepared.posted_at.data();
         check(ready.run(40, 300, &prepared));
-        check(prepared.active.data() == active_storage &&
+        check(prepared.pipeline.active.data() == active_storage &&
               prepared.posted_at.data() == timestamp_storage);
         const int already_issued = ready.issued;
         check(!ready.run(40, 300, &prepared) && ready.issued == already_issued);

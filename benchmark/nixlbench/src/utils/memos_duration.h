@@ -19,13 +19,6 @@ namespace nixlbench {
 inline constexpr auto memos_duration_drain_timeout = std::chrono::seconds(10);
 
 inline uint64_t
-steadyTimeUs() {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                                     std::chrono::steady_clock::now().time_since_epoch())
-                                     .count());
-}
-
-inline uint64_t
 completedBytes(uint64_t batches, uint64_t batch, uint64_t block) {
     const auto limit = std::numeric_limits<uint64_t>::max();
     if (batch == 0 || block == 0 || batch > limit / block || batches > limit / (batch * block)) {
@@ -139,18 +132,16 @@ validateDurationSampleLimit(int limit) {
 // Allocate and initialize pipeline state before the process-wide timer starts.
 // One workspace belongs to one worker and one execution; reuse is rejected.
 struct MemosDurationWorkspace {
-    std::vector<size_t> active;
-    std::vector<bool> busy;
+    BankPipelineWorkspace pipeline;
     std::vector<uint64_t> posted_at;
     bool used = false;
 
     MemosDurationWorkspace(size_t banks, size_t depth)
-        : active(depth, banks),
-          busy(banks, false),
+        : pipeline(banks, depth),
           posted_at(banks, 0) {}
 };
 
-enum class MemosPostStatus { posted, skipped, error };
+using MemosPostStatus = PipelinePostStatus;
 
 struct MemosPostResult {
     MemosPostStatus status;
@@ -177,8 +168,7 @@ runMemosDurationPipeline(size_t banks,
                          MemosDurationStats &stats,
                          MemosDurationWorkspace *prepared = nullptr) {
     stats = {};
-    if (banks == 0 || pipeline_depth <= 0 || static_cast<size_t>(pipeline_depth) > banks ||
-        (reuse_local && banks % static_cast<size_t>(pipeline_depth) != 0) || duration_us == 0 ||
+    if (!validBankPipeline(banks, pipeline_depth, reuse_local) || duration_us == 0 ||
         warmup_us > std::numeric_limits<uint64_t>::max() - start_us ||
         duration_us > std::numeric_limits<uint64_t>::max() - start_us - warmup_us) {
         return false;
@@ -192,73 +182,37 @@ runMemosDurationPipeline(size_t banks,
         owned.emplace(banks, depth);
         prepared = &*owned;
     }
-    if (prepared->used || prepared->active.size() != depth || prepared->busy.size() != banks ||
-        prepared->posted_at.size() != banks) {
+    if (prepared->used || prepared->pipeline.active.size() != depth ||
+        prepared->pipeline.busy.size() != banks || prepared->posted_at.size() != banks) {
         return false;
     }
     prepared->used = true;
-    auto &active = prepared->active;
-    auto &busy = prepared->busy;
     auto &posted_at = prepared->posted_at;
-    size_t inflight = 0, next_bank = depth % banks;
-    auto issue = [&](size_t lane, size_t bank) {
-        if (cancelled()) {
-            return false;
-        }
-        const uint64_t t = now();
-        if (t >= stats.window_end_us) {
-            return true;
-        }
-        if (busy[bank]) {
-            return false;
-        }
-        // Dispatch may observe a later clock than the scheduler (preemption).
-        // A skipped dispatch owns no request and must not enter issue/drain counts.
-        const auto dispatched = post(bank);
-        if (dispatched.status == MemosPostStatus::skipped) {
-            return true;
-        }
-        if (dispatched.status != MemosPostStatus::posted) {
-            return false;
-        }
-        posted_at[bank] = dispatched.dispatch_us;
-        busy[bank] = true;
-        active[lane] = bank;
-        ++stats.issued_batches;
-        ++inflight;
-        stats.peak_batches = std::max(stats.peak_batches, static_cast<uint64_t>(inflight));
-        return true;
-    };
-    for (size_t lane = 0; lane < depth; ++lane) {
-        if (!issue(lane, lane)) {
-            return false;
-        }
-    }
     constexpr auto drain_timeout_us = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(memos_duration_drain_timeout)
             .count());
-    while (inflight != 0) {
-        if (cancelled()) {
-            return false;
-        }
-        const uint64_t poll_start_us = now();
-        if (poll_start_us >= stats.window_end_us &&
-            poll_start_us - stats.window_end_us >= drain_timeout_us) {
-            stats.drain_timed_out = true;
-            return false; // Leave outstanding requests for the caller's cleanup.
-        }
-        for (size_t lane = 0; lane < depth; ++lane) {
-            const size_t bank = active[lane];
-            if (bank == banks) {
-                continue;
+    const bool success = runBankPipeline(
+        prepared->pipeline,
+        depth,
+        reuse_local,
+        [&](size_t, size_t bank) {
+            if (stats.last_completion_us >= stats.window_end_us || now() >= stats.window_end_us) {
+                return PipelinePostStatus::skipped;
             }
-            const auto status = poll(bank);
-            if (status == MemosBatchStatus::pending) {
-                continue;
+            if (cancelled()) {
+                return PipelinePostStatus::error;
             }
-            if (status == MemosBatchStatus::error) {
-                return false;
+            const auto dispatched = post(bank);
+            if (dispatched.status == PipelinePostStatus::posted) {
+                posted_at[bank] = dispatched.dispatch_us;
+                ++stats.issued_batches;
+                stats.peak_batches =
+                    std::max(stats.peak_batches, stats.issued_batches - stats.completed_batches);
             }
+            return dispatched.status;
+        },
+        poll,
+        [&](size_t bank) {
             const uint64_t t = now();
             stats.last_completion_us = std::max(stats.last_completion_us, t);
             const bool measured = t >= stats.window_start_us && t < stats.window_end_us;
@@ -275,24 +229,20 @@ runMemosDurationPipeline(size_t banks,
             }
             complete(bank, latency_sample, t);
             ++stats.completed_batches;
-            busy[bank] = false;
-            active[lane] = banks;
-            --inflight;
-            if (t >= stats.window_end_us) {
-                continue;
-            }
-            if (reuse_local) {
-                next_bank = (bank + depth) % banks;
-            } else {
-                while (busy[next_bank]) {
-                    next_bank = (next_bank + 1) % banks;
-                }
-            }
-            if (!issue(lane, next_bank)) {
+        },
+        [&] {
+            if (cancelled()) {
                 return false;
             }
-            next_bank = (next_bank + 1) % banks;
-        }
+            const uint64_t t = now();
+            if (t >= stats.window_end_us && t - stats.window_end_us >= drain_timeout_us) {
+                stats.drain_timed_out = true;
+                return false;
+            }
+            return true;
+        });
+    if (!success) {
+        return false;
     }
     stats.workers_with_completions = stats.measured_batches != 0 ? 1 : 0;
     stats.workers_with_warmup = stats.warmup_batches != 0 ? 1 : 0;

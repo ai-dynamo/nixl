@@ -2260,7 +2260,7 @@ execMemosKeyPoolLoop(nixlAgent *agent,
         // peer can wait forever at the common-start barrier.
 #pragma omp barrier
 #pragma omp single
-        { duration->start_us = nixlbench::steadyTimeUs(); }
+        { duration->start_us = nixlTime::getUs(); }
         if (duration->preparation_failed.load()) {
             return -1;
         }
@@ -2277,7 +2277,7 @@ execMemosKeyPoolLoop(nixlAgent *agent,
             [&](size_t bank) {
                 // The cutoff applies to this dispatch check. Descheduling
                 // before postSlot can delay the post into the drain period.
-                const uint64_t dispatch = nixlbench::steadyTimeUs();
+                const uint64_t dispatch = nixlTime::getUs();
                 if (dispatch >= end) {
                     return nixlbench::MemosPostResult{nixlbench::MemosPostStatus::skipped,
                                                       dispatch};
@@ -2309,7 +2309,7 @@ execMemosKeyPoolLoop(nixlAgent *agent,
                 }
                 banks[bank].in_flight = false;
             },
-            [] { return nixlbench::steadyTimeUs(); },
+            nixlTime::getUs,
             cancelled,
             thread_stats.duration,
             &*workspace);
