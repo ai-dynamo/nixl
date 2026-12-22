@@ -85,6 +85,10 @@ if libtransfer_engine.found() and not disable_mooncake_backend and 'MOONCAKE' in
     nixl_lib_deps += [ mooncake_backend_interface ]
 endif
 
+if 'TCPXO' in static_plugins and is_variable('tcpxo_backend_interface')
+    nixl_lib_deps += [ tcpxo_backend_interface ]
+endif
+
 nixl_lib_sources = [
     'nixl_agent.cpp',
     'notif_dispatcher.cpp',

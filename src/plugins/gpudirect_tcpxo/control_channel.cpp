@@ -146,19 +146,29 @@ namespace {
         return std::make_pair(ip_addr, binary_ip_addr);
     }
 
-    std::vector<uint8_t>
+    absl::StatusOr<std::vector<uint8_t>>
     SerializeMsg(const Message &msg) {
-        const auto serialized_msg_size = static_cast<uint32_t>(msg.ByteSizeLong());
+        const size_t msg_size = msg.ByteSizeLong();
+        if (msg_size > kMaxSerializedProtobufSize) {
+            return absl::InvalidArgumentError(absl::StrFormat(
+                "Serialized message size %zu exceeds maximum allowed protobuf size: %zu",
+                msg_size,
+                kMaxSerializedProtobufSize));
+        }
+        const auto serialized_msg_size = static_cast<uint32_t>(msg_size);
         const uint32_t net_len = ::htonl(serialized_msg_size);
         std::vector<uint8_t> data(serialized_msg_size + kSerializedExpectedLenBytes);
 
         *reinterpret_cast<uint32_t *>(data.data()) = net_len;
-        msg.SerializeToArray(data.data() + kSerializedExpectedLenBytes, serialized_msg_size);
+        if (!msg.SerializeToArray(data.data() + kSerializedExpectedLenBytes,
+                                  static_cast<int>(serialized_msg_size))) {
+            return absl::InternalError("Failed to serialize protobuf message");
+        }
 
         return data;
     }
 
-    std::vector<uint8_t>
+    absl::StatusOr<std::vector<uint8_t>>
     CreateIdentityMessagePayload(const AgentAddress &service_addr,
                                  const std::string &agent_name,
                                  std::vector<DxsEndpointListenInfo> endpoint_listen_infos) {
@@ -641,8 +651,12 @@ ControlChannel::Connect(const AgentAddress &addr,
 
     auto peer = std::make_unique<Peer>(std::move(peer_fd), addr, addr);
     const PeerHandle handle = static_cast<PeerHandle>(*peer->fd());
-    auto id_payload =
+    auto id_payload_or_status =
         CreateIdentityMessagePayload(service_addr_, agent_name, std::move(endpoint_listen_infos));
+    if (!id_payload_or_status.ok()) {
+        return id_payload_or_status.status();
+    }
+    auto id_payload = std::move(*id_payload_or_status);
 
     absl::Notification done;
     absl::Status result = absl::OkStatus();
@@ -711,7 +725,11 @@ ControlChannel::Disconnect(PeerHandle handle) {
 absl::StatusOr<SendId>
 ControlChannel::ScheduleSend(PeerHandle handle, const Message &msg) {
     // Serialize on the caller's thread
-    auto data = SerializeMsg(msg);
+    auto data_or_status = SerializeMsg(msg);
+    if (!data_or_status.ok()) {
+        return data_or_status.status();
+    }
+    auto data = std::move(*data_or_status);
 
     absl::Notification done;
     absl::StatusOr<SendId> result;

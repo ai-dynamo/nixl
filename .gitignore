@@ -32,3 +32,18 @@ ucx-spcx-plugin-install/
 /fern/snippets/generated/*
 /fern/docs/assets/figures/generated/
 /.cache/fern-docs-tools/
+
+# Local dev overrides
+.env
+.devcontainer/devcontainer-lock.json
+
+# logging
+*.log
+logs/
+
+# perf/FlameGraph
+*.perf
+*.perf.svg
+*.folded
+
+*.pyc
