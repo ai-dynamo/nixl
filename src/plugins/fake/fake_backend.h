@@ -79,6 +79,7 @@ private:
 
     int device_ = 0;
     bool noop_ = false;
+    size_t ratio_ = 1;
     cudaStream_t stream_ = nullptr;
     mutable std::mutex requestsMutex_;
     mutable std::unordered_set<request *> requests_;

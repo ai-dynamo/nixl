@@ -268,13 +268,16 @@ struct chunkLayout {
 
 // Maps one chunk to its segments. Returns nullopt for a chunk that is invalid for this
 // geometry; the plugin reports that as NIXL_ERR_INVALID_PARAM.
+// For an independent stored block, the anchor is only for memory placement. Each plane
+// starts at codec position zero and uses the configured sinks regardless of its address.
 inline std::optional<chunkLayout>
 planChunk(const layoutGeometry &geometry,
           uintptr_t addr,
           size_t len,
           std::optional<uintptr_t> base_addr,
           uint32_t batch_seq_offset,
-          std::optional<size_t> base_len) {
+          std::optional<size_t> base_len,
+          bool independent_block = false) {
     const size_t group_rows = geometry.groupRows();
     const size_t row_bytes = geometry.rowBytes();
     const size_t group_bytes = group_rows * row_bytes;
@@ -299,6 +302,9 @@ planChunk(const layoutGeometry &geometry,
 
     const size_t plane_bytes = geometry.planeBytes();
     const size_t block_bytes = geometry.blockBytes();
+    if (independent_block && (len != block_bytes || (addr - base) % block_bytes != 0)) {
+        return std::nullopt;
+    }
     chunkLayout layout;
     layout.anchorOffset = addr - base;
     size_t offset = addr - base; // from the anchor
@@ -309,7 +315,8 @@ planChunk(const layoutGeometry &geometry,
         const size_t rows = std::min(geometry.blockRows - row, (len - done) / row_bytes);
         const bool key = geometry.planes == 2 && in_block < plane_bytes;
         // block * blockRows + row <= offset / row_bytes, so this cannot wrap in 64 bits.
-        const uint64_t first = uint64_t{batch_seq_offset} + block * geometry.blockRows + row;
+        const uint64_t first = independent_block ? 0 :
+            uint64_t{batch_seq_offset} + block * geometry.blockRows + row;
         if (first + rows - 1 > std::numeric_limits<uint32_t>::max()) {
             return std::nullopt;
         }

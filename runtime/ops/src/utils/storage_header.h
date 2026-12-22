@@ -34,6 +34,8 @@ inline constexpr size_t aligned_storage_header_bytes = 3 * storage_file_alignmen
 inline constexpr size_t storage_payload_alignment = 8;
 inline constexpr std::array<char, 4> storage_magic{'N', 'X', 'S', 'T'};
 inline constexpr uint16_t storage_header_version = 1;
+// Same aligned file layout, with one independently relocatable codec block per chunk.
+inline constexpr uint16_t whole_block_storage_header_version = 3;
 inline constexpr size_t storage_codec_name_bytes = 64;
 inline constexpr uint32_t storage_raw_flag = uint32_t{1} << 31;
 

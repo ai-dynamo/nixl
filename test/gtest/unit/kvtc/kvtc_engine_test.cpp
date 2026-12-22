@@ -29,6 +29,14 @@
 #include "kvtc_test_calibration.h"
 #include "../../common.h"
 
+#ifdef HAVE_KVTC_GDS_OPERATIONS_TEST
+#include "nixl_operations_agent.h"
+#include "storage_header.h"
+#include <endian.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -924,6 +932,7 @@ namespace {
             (planes_ == 2 ? blobBytes(true, block_rows) : 0) + blobBytes(false, block_rows);
         EXPECT_EQ(params.at("compressed_block_bytes"), std::to_string(compressed));
         EXPECT_EQ(params.at("supported_ops"), "compress_lossy,decompress_lossy");
+        EXPECT_EQ(params.at("decode_batch_size"), "8");
     }
 
     // Granularity is one row group, g * 2N, instead of one block.
@@ -1101,6 +1110,48 @@ namespace {
         ASSERT_NO_FATAL_FAILURE(expectPackedMatchesOracle(expected, 0, wire));
         ASSERT_NO_FATAL_FAILURE(decode(0, rows, params(0, addr(decoded_))));
         expectDecodedMatchesOracle(expected, 0, rows);
+    }
+
+    TEST_P(kvtcEngineTest, BatchDecodesFullBlocksIntoArbitraryDestinations) {
+        std::vector<span> blocks;
+        for (size_t block = 0; block < buffer_blocks; ++block) {
+            const size_t first = block * planes_ * block_rows;
+            blocks.push_back({first, planes_ * block_rows});
+            size_t wire = 0;
+            ASSERT_NO_FATAL_FAILURE(
+                encode(first, planes_ * block_rows, params(0, addr(plain_)), wire));
+        }
+        std::ranges::rotate(blocks, blocks.begin() + 2);
+        ASSERT_EQ(cudaMemset(decoded_, sentinel, regionBytes_), cudaSuccess);
+        nixlXferReqH *request = nullptr;
+        ASSERT_NO_FATAL_FAILURE(startDecode(blocks, params(0, addr(decoded_)), request));
+        ASSERT_NO_FATAL_FAILURE(finishDecode(request));
+
+        const auto decoded = readDevice<uint16_t>(decoded_, regionBytes_);
+        const auto expected = oracle(0, totalRows_, 0);
+        expectSameBytes(decoded, expected.decoded, "batched decode vs oracle");
+        expectClose(decoded, host_.data(), host_.size(), "batched decode vs original");
+    }
+
+    TEST_P(kvtcEngineTest, MultiDescriptorPartialChunksUseFallback) {
+        const size_t rows = config().groupRows;
+        const std::vector<span> chunks{
+            {rows, rows},
+            {planes_ * block_rows + rows, rows},
+        };
+        for (const auto &chunk : chunks) {
+            size_t wire = 0;
+            ASSERT_NO_FATAL_FAILURE(
+                encode(chunk.firstRow, chunk.rows, params(seq0, addr(plain_)), wire));
+        }
+        ASSERT_EQ(cudaMemset(decoded_, sentinel, regionBytes_), cudaSuccess);
+        nixlXferReqH *request = nullptr;
+        ASSERT_NO_FATAL_FAILURE(startDecode(chunks, params(seq0, addr(decoded_)), request));
+        ASSERT_NO_FATAL_FAILURE(finishDecode(request));
+        for (const auto &chunk : chunks) {
+            expectDecodedMatchesOracle(
+                oracle(chunk.firstRow, chunk.rows, seq0), chunk.firstRow, chunk.rows, true);
+        }
     }
 
     // ================================================================ streaming a buffer
@@ -1879,6 +1930,275 @@ namespace {
         }
         expectDecodedRowsMatchOracle(whole, first, planes_ * block_rows);
     }
+
+    TEST_P(kvtcLayerMajorTest, BatchDecodesFullBlocksAndScattersLayers) {
+        std::vector<span> blocks;
+        for (size_t block = 0; block < buffer_blocks; ++block) {
+            const size_t first = blockFirstRow(block);
+            blocks.push_back({first, planes_ * block_rows});
+            size_t wire = 0;
+            ASSERT_NO_FATAL_FAILURE(
+                encode(first, planes_ * block_rows, params(0, addr(plain_)), wire));
+        }
+        std::ranges::reverse(blocks);
+        ASSERT_EQ(cudaMemset(decoded_, sentinel, regionBytes_), cudaSuccess);
+        nixlXferReqH *request = nullptr;
+        ASSERT_NO_FATAL_FAILURE(startDecode(blocks, params(0, addr(decoded_)), request));
+        ASSERT_NO_FATAL_FAILURE(finishDecode(request));
+        expectSameBytes(readDevice<uint16_t>(decoded_, regionBytes_),
+                        toLayerMajor(oracle(0, totalRows_, 0).decoded),
+                        "batched layer-major decode vs oracle");
+    }
+
+    TEST_P(kvtcLayerMajorTest, DecodesFromTheDestinationItself) {
+        const auto block_bytes = planes_ * block_rows * row_bytes;
+        std::vector<size_t> wire_bytes(buffer_blocks);
+        std::vector<uint16_t> decoded_rows;
+        for (size_t block = 0; block < buffer_blocks; ++block) {
+            const auto first = blockFirstRow(block);
+            ASSERT_NO_FATAL_FAILURE(encode(first,
+                                           planes_ * block_rows,
+                                           params(17, addr(plain_)) + "storage_alignment=1",
+                                           wire_bytes[block]));
+            size_t expected_wire = 0;
+            for (size_t plane = 0; plane < planes_; ++plane) {
+                const bool key = planes_ == 2 && plane == 0;
+                const auto blob = oracleCompress(key, first + plane * block_rows, block_rows, 0);
+                expected_wire += blob.size();
+                const auto rows = oracleDecompress(key, blob, block_rows, 0);
+                decoded_rows.insert(decoded_rows.end(), rows.begin(), rows.end());
+            }
+            EXPECT_EQ(wire_bytes[block], expected_wire);
+        }
+
+        nixlXferReqH *request = nullptr;
+        const auto base = params(29, addr(decoded_));
+        EXPECT_EQ(createRequest(NIXL_READ,
+                                addr(decoded_),
+                                addr(decoded_),
+                                block_bytes,
+                                base + "in_place_wire_bytes=" + std::to_string(wire_bytes[0] + 1),
+                                request),
+                  NIXL_ERR_INVALID_PARAM);
+
+        std::vector<std::vector<size_t>> batches{{0}, {4, 1, 5, 0}, {}};
+        for (size_t block = buffer_blocks; block-- > 0;) {
+            batches.back().push_back(block);
+        }
+        const auto decoded = toLayerMajor(decoded_rows);
+        const size_t block_elements = block_bytes / sizeof(uint16_t);
+        for (const auto &batch : batches) {
+            ASSERT_EQ(cudaMemset(decoded_, sentinel, regionBytes_), cudaSuccess);
+            std::vector<uint16_t> expected(decoded.size(), 0xa5a5);
+            std::vector<std::pair<uintptr_t, uintptr_t>> pairs;
+            std::vector<size_t> lengths;
+            auto custom = base + "in_place_wire_bytes=";
+            for (const size_t block : batch) {
+                const auto offset = block * block_bytes;
+                const auto output = addr(decoded_) + offset;
+                ASSERT_EQ(cudaMemcpy(reinterpret_cast<void *>(output),
+                                     reinterpret_cast<void *>(addr(packed_) + offset),
+                                     wire_bytes[block],
+                                     cudaMemcpyDeviceToDevice),
+                          cudaSuccess);
+                pairs.emplace_back(output, output);
+                lengths.push_back(block_bytes);
+                custom += std::to_string(wire_bytes[block]) + ",";
+                const auto first = block * block_elements;
+                std::copy_n(decoded.begin() + first, block_elements, expected.begin() + first);
+            }
+            custom.pop_back();
+            ASSERT_EQ(createRequest(NIXL_READ, pairs, lengths, custom, request), NIXL_SUCCESS);
+            ASSERT_EQ(run(request), NIXL_SUCCESS);
+            ASSERT_NO_FATAL_FAILURE(release(request));
+            expectSameBytes(readDevice<uint16_t>(decoded_, regionBytes_),
+                            expected,
+                            "aliased layer-major decode leaves the gaps intact");
+        }
+
+        // Direct KVTC requests may be aligned for BF16 but not for blocked decoder scratch.
+        const auto unaligned = addr(decoded_) + sizeof(uint16_t);
+        auto *output = reinterpret_cast<std::byte *>(unaligned);
+        ASSERT_EQ(cudaMemcpy(output, packed_, wire_bytes[0], cudaMemcpyDeviceToDevice),
+                  cudaSuccess);
+        ASSERT_EQ(createRequest(NIXL_READ,
+                                unaligned,
+                                unaligned,
+                                block_bytes,
+                                "in_place_wire_bytes=" + std::to_string(wire_bytes[0]),
+                                request),
+                  NIXL_SUCCESS);
+        ASSERT_EQ(run(request), NIXL_SUCCESS);
+        ASSERT_NO_FATAL_FAILURE(release(request));
+        expectSameBytes(readDevice<uint16_t>(output, block_bytes),
+                        std::vector<uint16_t>(decoded.begin(), decoded.begin() + block_elements),
+                        "aliased decode uses ordinary workspace for an unaligned destination");
+    }
+
+#ifdef HAVE_KVTC_GDS_OPERATIONS_TEST
+    TEST_P(kvtcLayerMajorTest, WholeBlockStorageRoundTrip) {
+        const auto *directory = std::getenv("NIXL_GDS_TEST_DIR");
+        if (!directory) {
+            GTEST_SKIP() << "Set NIXL_GDS_TEST_DIR to exercise the KVTC GDS_MT path";
+        }
+        struct temporaryFile {
+            std::string path;
+            int fd = -1;
+            ~temporaryFile() {
+                if (fd >= 0) {
+                    close(fd);
+                    unlink(path.c_str());
+                }
+            }
+        } file{(std::filesystem::path(directory) / "nixl-kvtc-XXXXXX").string()};
+        file.fd = mkostemp(file.path.data(), O_DIRECT);
+        ASSERT_GE(file.fd, 0);
+
+        constexpr size_t block = 4096; // V-only and K+V calibrations both support this extent.
+        constexpr size_t bytes = 33 * block; // Multiple I/O groups and a partial decode tail.
+        constexpr size_t pool_bytes = bytes + block;
+        constexpr size_t stored_bytes = 4 * block + bytes;
+        ASSERT_EQ(ftruncate(file.fd, stored_bytes), 0);
+
+        void *allocation = nullptr;
+        ASSERT_EQ(cudaMalloc(&allocation, pool_bytes + block - 1), cudaSuccess);
+        const std::unique_ptr<void, decltype(&cudaFree)> memory(allocation, cudaFree);
+        const auto base = (reinterpret_cast<uintptr_t>(memory.get()) + block - 1) & ~(block - 1);
+        auto *source_pages = reinterpret_cast<std::byte *>(base + block);
+        std::vector<uint16_t> source(bytes / sizeof(uint16_t));
+        for (size_t i = 0; i < source.size(); ++i) {
+            source[i] = host_[i % host_.size()];
+        }
+        ASSERT_EQ(cudaMemcpy(source_pages, source.data(), bytes, cudaMemcpyHostToDevice),
+                  cudaSuccess);
+
+        nixlAgent agent("kvtc-gds-test", nixlAgentConfig{});
+        nixlBackendH *transport = nullptr;
+        const auto *type = std::getenv("NIXL_KVTC_GDS_BACKEND");
+        const std::string backend = type ? type : "GDS_MT";
+        const nixl_b_params_t transport_params =
+            backend == "GDS_MT" ? nixl_b_params_t{{"thread_count", "2"}} : nixl_b_params_t{};
+        ASSERT_EQ(agent.createBackend(backend, transport_params, transport), NIXL_SUCCESS);
+        nixlBackendH *codec = nullptr;
+        auto config = backendParams();
+        config["block_size"] = std::to_string(block / (planes_ * row_bytes));
+        config["decode_batch_size"] = "16";
+        ASSERT_EQ(agent.createBackend("KVTC", config, codec), NIXL_SUCCESS);
+        nixl_reg_dlist_t buffer(VRAM_SEG), disk(FILE_SEG);
+        buffer.addDesc(nixlBlobDesc{base, pool_bytes, 0});
+        disk.addDesc(nixlBlobDesc{0, stored_bytes, static_cast<uint64_t>(file.fd)});
+        ASSERT_EQ(agent.registerMem(buffer), NIXL_SUCCESS);
+        ASSERT_EQ(agent.registerMem(disk), NIXL_SUCCESS);
+        nixlOperationsAgent ops({.agent = &agent, .backends = {{"KVTC", codec}}});
+        nixl_xfer_dlist_t stored(FILE_SEG);
+        stored.addDesc(disk[0]);
+
+        auto transfer = [&](nixl_xfer_op_t operation, uintptr_t addr, nixl_status_t expected) {
+            using namespace nixl::ops;
+            nixl_xfer_dlist_t plain(VRAM_SEG);
+            plain.addDesc({addr, bytes, 0});
+            const op_xfer_t step{};
+            const backendSpecificCfg cfg{
+                codec,
+                {{"base_addr", std::to_string(base)}, {"base_len", std::to_string(pool_bytes)}}};
+            nixl_operations_opt_args_t options;
+            options.ops = operation == NIXL_WRITE ?
+                op_element_list_t{opElement{compression::op_compress_lossy_t{}, cfg}, step} :
+                op_element_list_t{step, opElement{compression::op_decompress_lossy_t{}, cfg}};
+            nixlOperationsXferReqH *request = nullptr;
+            ASSERT_EQ(ops.createXferReq(operation, plain, stored, "kvtc-gds-test", request, &options),
+                      NIXL_SUCCESS);
+            auto status = ops.postXferReq(request);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (status == NIXL_IN_PROG && std::chrono::steady_clock::now() < deadline) {
+                status = ops.getXferStatus(request);
+                std::this_thread::yield();
+            }
+            EXPECT_EQ(status, expected);
+            EXPECT_EQ(ops.releaseXferReq(request), NIXL_SUCCESS);
+        };
+        ASSERT_NO_FATAL_FAILURE(transfer(NIXL_WRITE, base + block, NIXL_SUCCESS));
+        expectSameBytes(readDevice<uint16_t>(source_pages, bytes),
+                        source,
+                        "WRITE preserves VRAM source");
+
+        nixlOperations::storageHeader header;
+        const int metadata_fd = open(file.path.c_str(), O_RDONLY);
+        ASSERT_GE(metadata_fd, 0);
+        const auto read_bytes = pread(metadata_fd, &header, sizeof(header), 0);
+        std::vector<std::byte> image(bytes);
+        bool valid_image = read_bytes == static_cast<ssize_t>(sizeof(header));
+        size_t offset = nixlOperations::aligned_storage_header_bytes;
+        for (size_t i = 0; i < bytes / block; ++i) {
+            const auto wire = le32toh(header.chunks[i].wireBytesAndRaw);
+            valid_image = valid_image && le32toh(header.chunks[i].plainBytes) == block &&
+                wire > 0 && wire < block &&
+                pread(metadata_fd, image.data() + i * block, wire, offset) ==
+                    static_cast<ssize_t>(wire);
+            offset += block;
+        }
+        close(metadata_fd);
+        ASSERT_TRUE(valid_image) << "Writer must emit one compressed chunk per block";
+        EXPECT_EQ(le16toh(header.version), nixlOperations::whole_block_storage_header_version);
+        EXPECT_EQ(le16toh(header.headerBytes), nixlOperations::aligned_storage_header_bytes);
+        EXPECT_EQ(header.chunks[bytes / block].plainBytes, 0);
+
+        // Decode the actual file frames through the native, non-aliased codec for reference.
+        void *native_buffer = nullptr;
+        ASSERT_EQ(cudaMalloc(&native_buffer, bytes), cudaSuccess);
+        const std::unique_ptr<void, decltype(&cudaFree)> native_memory(native_buffer, cudaFree);
+        const auto native_addr = reinterpret_cast<uintptr_t>(native_memory.get());
+        ASSERT_EQ(cudaMemcpy(native_buffer, image.data(), bytes, cudaMemcpyHostToDevice), cudaSuccess);
+        nixl_reg_dlist_t native_registration(VRAM_SEG);
+        native_registration.addDesc(nixlBlobDesc{native_addr, bytes, 0});
+        nixl_opt_args_t native_options;
+        native_options.backends = {codec};
+        ASSERT_EQ(agent.registerMem(native_registration, &native_options), NIXL_SUCCESS);
+        nixl_xfer_dlist_t targets(VRAM_SEG), inputs(VRAM_SEG);
+        for (size_t i = 0; i < bytes; i += block) {
+            targets.addDesc({base + block + i, block, 0});
+            inputs.addDesc({native_addr + i, block, 0});
+        }
+        // No base range: each full-block descriptor starts at logical position zero.
+        native_options.skipDescMerge = true;
+        nixlXferReqH *native_read = nullptr;
+        ASSERT_EQ(agent.createXferReq(NIXL_READ,
+                                      targets,
+                                      inputs,
+                                      "kvtc-gds-test",
+                                      native_read,
+                                      &native_options),
+                  NIXL_SUCCESS);
+        ASSERT_EQ(agent.postXferReq(native_read), NIXL_IN_PROG);
+        auto status = agent.getXferStatus(native_read);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (status == NIXL_IN_PROG && std::chrono::steady_clock::now() < deadline) {
+            status = agent.getXferStatus(native_read);
+        }
+        ASSERT_EQ(status, NIXL_SUCCESS);
+        ASSERT_EQ(agent.releaseXferReq(native_read), NIXL_SUCCESS);
+        ASSERT_EQ(agent.deregisterMem(native_registration, &native_options), NIXL_SUCCESS);
+        const auto reference = readDevice<uint16_t>(source_pages, bytes);
+        auto *output = reinterpret_cast<std::byte *>(base);
+        ASSERT_EQ(cudaMemset(output, sentinel, pool_bytes), cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        ASSERT_NO_FATAL_FAILURE(transfer(NIXL_READ, base, NIXL_SUCCESS));
+        expectSameBytes(readDevice<uint16_t>(output, bytes), reference, "relocated slot-free GDS read");
+        expectSameBytes(readDevice<uint16_t>(output + bytes, block),
+                        std::vector<uint16_t>(block / sizeof(uint16_t), 0xa5a5),
+                        "relocated read leaves the neighboring page untouched");
+
+        header.version = htole16(nixlOperations::storage_header_version);
+        const int old_header_fd = open(file.path.c_str(), O_WRONLY);
+        ASSERT_GE(old_header_fd, 0);
+        const auto written = pwrite(old_header_fd, &header, sizeof(header), 0);
+        close(old_header_fd);
+        ASSERT_EQ(written, static_cast<ssize_t>(sizeof(header)));
+        ASSERT_NO_FATAL_FAILURE(transfer(NIXL_READ, base, NIXL_ERR_INVALID_PARAM));
+        EXPECT_EQ(agent.deregisterMem(disk), NIXL_SUCCESS);
+        EXPECT_EQ(agent.deregisterMem(buffer), NIXL_SUCCESS);
+    }
+#endif
 
     std::string
     configName(const testing::TestParamInfo<engineConfig> &info) {

@@ -17,6 +17,8 @@
 
 #include "fake_backend.h"
 
+#include <cstring>
+#include <algorithm>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -30,6 +32,7 @@ namespace {
 constexpr char mode_key[] = "mode";
 constexpr char mode_copy[] = "copy";
 constexpr char mode_noop[] = "noop";
+constexpr char ratio_key[] = "ratio";
 
 struct deviceGuard {
     explicit deviceGuard(int device) {
@@ -56,8 +59,12 @@ struct copyPair {
 
 class nixlFakeEngine::request final : public nixlBackendReqH {
 public:
-    request(nixl_xfer_op_t op, nixl_xfer_track_flags_t track_flags, std::vector<copyPair> pairs)
+    request(nixl_xfer_op_t op,
+            nixl_mem_t mem,
+            nixl_xfer_track_flags_t track_flags,
+            std::vector<copyPair> pairs)
         : op_(op),
+          host_(mem == DRAM_SEG),
           trackFlags_(track_flags),
           pairs_(std::move(pairs)) {}
 
@@ -69,7 +76,7 @@ public:
 
     nixl_status_t
     init(bool noop) {
-        if (!noop && cudaEventCreateWithFlags(&event_, cudaEventDisableTiming) != cudaSuccess) {
+        if (!noop && !host_ && cudaEventCreateWithFlags(&event_, cudaEventDisableTiming) != cudaSuccess) {
             return NIXL_ERR_BACKEND;
         }
         return NIXL_SUCCESS;
@@ -82,6 +89,12 @@ public:
         }
         reported_ = false;
         if (noop) {
+            return status_ = NIXL_SUCCESS;
+        }
+        if (host_) {
+            for (const auto &pair : pairs_) {
+                std::memcpy(pair.destination, pair.source, pair.bytes);
+            }
             return status_ = NIXL_SUCCESS;
         }
         for (const auto &pair : pairs_) {
@@ -140,6 +153,7 @@ public:
 
 private:
     const nixl_xfer_op_t op_;
+    const bool host_;
     const nixl_xfer_track_flags_t trackFlags_;
     const std::vector<copyPair> pairs_;
     cudaEvent_t event_ = nullptr;
@@ -156,6 +170,12 @@ nixlFakeEngine::nixlFakeEngine(const nixlBackendInitParams *init_params)
         throw std::invalid_argument("FAKE mode must be 'copy' or 'noop'");
     }
     noop_ = mode == mode_noop;
+    std::string ratio = "1";
+    (void)getInitParam(ratio_key, ratio);
+    ratio_ = std::stoul(ratio);
+    if (ratio_ == 0) {
+        throw std::invalid_argument("FAKE ratio must be positive");
+    }
 
     for (const auto &[key, value] : getPluginParams()) {
         (void)setInitParam(key, value);
@@ -182,6 +202,7 @@ nixlFakeEngine::~nixlFakeEngine() {
 nixl_b_params_t
 nixlFakeEngine::getPluginParams() {
     return {{mode_key, mode_copy},
+            {ratio_key, "1"},
             {"supported_ops",
              "compress_lossless,decompress_lossless,compress_lossy,decompress_lossy"},
             {"alignment_bytes", "16"},
@@ -190,15 +211,15 @@ nixlFakeEngine::getPluginParams() {
 
 nixl_mem_list_t
 nixlFakeEngine::getSupportedMems() const {
-    return {VRAM_SEG};
+    return {DRAM_SEG, VRAM_SEG};
 }
 
 nixl_status_t
 nixlFakeEngine::registerMem(const nixlBlobDesc &mem, const nixl_mem_t &type, nixlBackendMD *&out) {
     out = nullptr;
-    if (type != VRAM_SEG || mem.addr == 0 || mem.len == 0 ||
+    if ((type != VRAM_SEG && type != DRAM_SEG) || mem.addr == 0 || mem.len == 0 ||
         mem.len > std::numeric_limits<uintptr_t>::max() - mem.addr ||
-        mem.devId != static_cast<uint64_t>(device_)) {
+        (type == VRAM_SEG && mem.devId != static_cast<uint64_t>(device_))) {
         return NIXL_ERR_INVALID_PARAM;
     }
     out = new (std::nothrow) nixlBackendMD(true);
@@ -243,7 +264,8 @@ nixlFakeEngine::prepXfer(const nixl_xfer_op_t &operation,
     if (remote_agent != localAgent || (operation != NIXL_READ && operation != NIXL_WRITE)) {
         return NIXL_ERR_NOT_SUPPORTED;
     }
-    if (local.getType() != VRAM_SEG || remote.getType() != VRAM_SEG || local.descCount() == 0 ||
+    if (local.getType() != remote.getType() ||
+        (local.getType() != VRAM_SEG && local.getType() != DRAM_SEG) || local.descCount() == 0 ||
         local.descCount() != remote.descCount()) {
         return NIXL_ERR_INVALID_PARAM;
     }
@@ -256,12 +278,15 @@ nixlFakeEngine::prepXfer(const nixl_xfer_op_t &operation,
         }
         const auto plain = reinterpret_cast<void *>(local[i].addr);
         const auto wire = reinterpret_cast<void *>(remote[i].addr);
-        pairs.push_back(operation == NIXL_WRITE ? copyPair{plain, wire, local[i].len} :
-                                                  copyPair{wire, plain, local[i].len});
+        // ratio > 1 emulates compression for timing only: just len/ratio bytes move.
+        const size_t bytes =
+            ratio_ == 1 ? local[i].len : std::max<size_t>(16, local[i].len / ratio_ / 16 * 16);
+        pairs.push_back(operation == NIXL_WRITE ? copyPair{plain, wire, bytes} :
+                                                  copyPair{wire, plain, bytes});
     }
 
     auto prepared = std::make_unique<request>(
-        operation, opt_args ? opt_args->trackFlags : 0, std::move(pairs));
+        operation, local.getType(), opt_args ? opt_args->trackFlags : 0, std::move(pairs));
     {
         const deviceGuard guard(device_);
         if (!guard.ok) {

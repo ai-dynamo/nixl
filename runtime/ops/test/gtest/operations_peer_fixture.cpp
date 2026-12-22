@@ -70,6 +70,7 @@ operationsPeerTest::createPeer(operationsPeer &peer,
                        {"granularity_bytes", std::to_string(granularity)},
                        {"alignment_bytes.UCHAR", "8"},
                        {"granularity_bytes.UCHAR", "4"},
+                       {"decode_batch_size", std::to_string(peer.decodeBatchSize)},
                        {"supported_ops", peer.supportedOps}},
                       peer.codec),
                   NIXL_SUCCESS);

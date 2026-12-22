@@ -40,14 +40,27 @@ namespace {
 constexpr char offset_key[] = "batch_seq_offset";
 constexpr char base_key[] = "base_addr";
 constexpr char base_len_key[] = "base_len";
+constexpr char wire_key[] = "in_place_wire_bytes";
+constexpr char storage_alignment_key[] = "storage_alignment";
 constexpr char compressor_key[] = "compressor";
 constexpr char supported_ops_key[] = "supported_ops";
 constexpr char supported_ops[] = "compress_lossy,decompress_lossy";
+
+void
+appendOptionKey(nixl_blob_t &params, std::string_view key) {
+    if (!params.empty() && params.back() != '\n') {
+        params += '\n';
+    }
+    params.append(key);
+    params += '=';
+}
 
 struct transferParams {
     uint32_t seqOffset = 0;
     std::optional<uintptr_t> baseAddr;
     std::optional<size_t> baseLen;
+    std::vector<size_t> wireBytes;
+    size_t storageAlignment = 0;
 };
 
 // Transfer-time parameters, "key=value" lines. base_addr and base_len are an optional pair.
@@ -58,6 +71,8 @@ parseTransferParams(std::string_view blob) {
     std::optional<uint32_t> offset;
     std::optional<uintptr_t> base;
     std::optional<size_t> base_len;
+    std::optional<size_t> storage_alignment;
+    std::vector<size_t> wire_bytes;
     while (!blob.empty()) {
         const auto line_end = blob.find('\n');
         const auto record = blob.substr(0, line_end);
@@ -74,6 +89,26 @@ parseTransferParams(std::string_view blob) {
                 base = nixl::config::configTraits<uintptr_t>::convert(raw);
             } else if (key == base_len_key && !base_len) {
                 base_len = nixl::config::configTraits<size_t>::convert(raw);
+            } else if (key == storage_alignment_key && !storage_alignment) {
+                storage_alignment = nixl::config::configTraits<size_t>::convert(raw);
+                if (*storage_alignment == 0) {
+                    return std::nullopt;
+                }
+            } else if (key == wire_key && wire_bytes.empty()) {
+                std::string_view values(raw);
+                for (;;) {
+                    const auto comma = values.find(',');
+                    const auto item = std::string(values.substr(0, comma));
+                    const auto length = nixl::config::configTraits<size_t>::convert(item);
+                    if (length == 0) {
+                        return std::nullopt;
+                    }
+                    wire_bytes.push_back(length);
+                    if (comma == std::string_view::npos) {
+                        break;
+                    }
+                    values.remove_prefix(comma + 1);
+                }
             } else {
                 return std::nullopt; // unknown or duplicated key
             }
@@ -86,7 +121,8 @@ parseTransferParams(std::string_view blob) {
     if (base.has_value() != base_len.has_value()) {
         return std::nullopt;
     }
-    return transferParams{offset.value_or(0), base, base_len};
+    return transferParams{
+        offset.value_or(0), base, base_len, std::move(wire_bytes), storage_alignment.value_or(0)};
 }
 
 } // namespace
@@ -180,6 +216,37 @@ nixlKvtcEngine::getSupportedMems() const {
     return {compressor_->memoryType()};
 }
 
+size_t
+nixlKvtcEngine::storageBlockBytes(nixl_mem_t memory) const noexcept {
+    return memory == VRAM_SEG && compressor_->memoryType() == memory ?
+        compressor_->geometry().blockBytes() : 0;
+}
+
+std::unique_ptr<nixl::detail::StorageWriteSession>
+nixlKvtcEngine::openStorageWrite(size_t io_alignment, nixl::detail::StorageRegistrar registrar) const {
+    const auto *gpu = dynamic_cast<const kvtcGpuCodec *>(compressor_.get());
+    return gpu ? gpu->openStorageWrite(io_alignment, std::move(registrar)) : nullptr;
+}
+
+void
+nixlKvtcEngine::setStorageWriteParams(size_t io_alignment, nixl_blob_t &params) const {
+    appendOptionKey(params, storage_alignment_key);
+    params += std::to_string(io_alignment);
+}
+
+void
+nixlKvtcEngine::setStorageReadParams(std::span<const size_t> wire_bytes, nixl_blob_t &params) const {
+    if (wire_bytes.empty()) {
+        return;
+    }
+    appendOptionKey(params, wire_key);
+    for (const auto size : wire_bytes) {
+        params += std::to_string(size);
+        params += ',';
+    }
+    params.back() = '\n';
+}
+
 nixl_status_t
 nixlKvtcEngine::registerMem(const nixlBlobDesc &mem, const nixl_mem_t &type, nixlBackendMD *&out) {
     out = nullptr;
@@ -240,10 +307,17 @@ nixlKvtcEngine::prepXfer(const nixl_xfer_op_t &operation,
     if (!params) {
         return NIXL_ERR_INVALID_PARAM;
     }
+    const bool alias = !params->wireBytes.empty();
+    if ((alias && (compress || local.getType() != VRAM_SEG ||
+                   params->wireBytes.size() != static_cast<size_t>(local.descCount()))) ||
+        (params->storageAlignment && (!compress || local.getType() != VRAM_SEG))) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
 
     // WRITE: local plain chunk -> remote packed slot. READ: remote packed slot -> local plain.
     // Core requires equal local and remote lengths, so a slot is as wide as its plain chunk and
     // holds the chunk's wire bytes at its start. base_addr/base_len locate the local plain range.
+    const bool storage_block = alias || params->storageAlignment != 0;
     const auto &geometry = codec->geometry();
     const auto &packed_codec = compress ? codec : compressor_;
     std::vector<kvtcChunk> chunks;
@@ -251,7 +325,7 @@ nixlKvtcEngine::prepXfer(const nixl_xfer_op_t &operation,
     for (int i = 0; i < local.descCount(); ++i) {
         const nixlBlobDesc local_blob{local[i].addr, local[i].len, local[i].devId};
         const nixlBlobDesc remote_blob{remote[i].addr, remote[i].len, remote[i].devId};
-        if (local[i].len != remote[i].len ||
+        if (local[i].len != remote[i].len || alias != (local[i].addr == remote[i].addr) ||
             !codec->validateTransferMemory(local_blob, local.getType()) ||
             !packed_codec->validateTransferMemory(remote_blob, remote.getType())) {
             return NIXL_ERR_INVALID_PARAM;
@@ -262,13 +336,39 @@ nixlKvtcEngine::prepXfer(const nixl_xfer_op_t &operation,
             local[i].len,
             params->baseAddr,
             params->seqOffset,
-            params->baseLen);
+            params->baseLen,
+            storage_block);
         if (!layout) {
             return NIXL_ERR_INVALID_PARAM;
         }
+        if (alias && params->wireBytes[i] != layout->wireBytes) {
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        size_t padding = 0;
+        if (params->storageAlignment) {
+            const auto alignment = params->storageAlignment;
+            padding = (alignment - layout->wireBytes % alignment) % alignment;
+            if (layout->wireBytes > remote[i].len || padding > remote[i].len - layout->wireBytes) {
+                return NIXL_ERR_INVALID_PARAM;
+            }
+        }
         chunks.push_back({reinterpret_cast<std::byte *>(local[i].addr),
                           reinterpret_cast<std::byte *>(remote[i].addr),
-                          std::move(*layout)});
+                          std::move(*layout),
+                          padding});
+    }
+    if (alias) {
+        std::vector<uintptr_t> addresses;
+        addresses.reserve(chunks.size());
+        for (const auto &chunk : chunks) {
+            addresses.push_back(reinterpret_cast<uintptr_t>(chunk.plain));
+        }
+        std::ranges::sort(addresses);
+        if (std::ranges::adjacent_find(addresses, [&](uintptr_t left, uintptr_t right) {
+                return right - left < geometry.blockBytes();
+            }) != addresses.end()) {
+            return NIXL_ERR_INVALID_PARAM;
+        }
     }
 
     try {

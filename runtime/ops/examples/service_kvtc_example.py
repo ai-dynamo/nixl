@@ -98,6 +98,8 @@ def parse_args():
     )
     parser.add_argument("--iterations", type=int, default=10)
     parser.add_argument("--warmups", type=int, default=2)
+    parser.add_argument("--decode-batch-size", type=int, choices=range(1, 17), default=8)
+    parser.add_argument("--gds-backend", choices=("GDS", "GDS_MT"), default="GDS_MT")
     parser.add_argument("--gds-threads", type=int, default=1)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument(
@@ -156,9 +158,10 @@ def make_runtime(args):
     )
     # The operations agent always owns a VRAM payload pool. GDS_MT registers that
     # pool in CPU mode; the actual file transfers below still use POSIX.
-    agent.create_backend("GDS_MT", {"thread_count": str(args.gds_threads)})
-    storage_backend = "GDS_MT" if args.compressor == "gpu" else "POSIX"
-    if storage_backend != "GDS_MT":
+    gds = args.gds_backend if args.compressor == "gpu" else "GDS_MT"
+    agent.create_backend(gds, {"thread_count": str(args.gds_threads)} if gds == "GDS_MT" else {})
+    storage_backend = gds if args.compressor == "gpu" else "POSIX"
+    if storage_backend != gds:
         agent.create_backend(storage_backend)
     codec_backends = ["KVTC"]
     if args.compare and args.compressor == "gpu":
@@ -173,6 +176,7 @@ def make_runtime(args):
             "cuda_device": str(args.device),
             "rank_id": args.rank_id,
             "block_size": str(args.block_size),
+            "decode_batch_size": str(args.decode_batch_size),
             "compressor": args.compressor,
             "kv_layout": args.kv_layout,
         },
@@ -208,7 +212,7 @@ def run_check(args, file_directory):
         )
     else:
         tensor = torch.empty(elements, dtype=torch.bfloat16, pin_memory=True)
-    # base_addr locates each chunk, so a block larger than a runtime slot works.
+    # base_addr locates the blocks within the descriptor.
     codec = backendSpecificCfg(
         agent.backends["KVTC"],
         params={
@@ -217,8 +221,9 @@ def run_check(args, file_directory):
             "base_len": str(decoded_bytes),
         },
     )
-    write = [opElement(opCompressLossy(), codec), opXfer()]
-    read = [opXfer(), opElement(opDecompressLossy(), codec)]
+    xfer = opXfer()
+    write = [opElement(opCompressLossy(), codec), xfer]
+    read = [xfer, opElement(opDecompressLossy(), codec)]
 
     with ExitStack() as cleanup:
         # Storage reads may target the plain buffer directly, so register it with
@@ -304,9 +309,10 @@ def transfer_steps(agent, args, direction, codec_name, base_addr, base_len):
                 "base_len": str(base_len),
             },
         )
+        xfer = opXfer()
         if direction == "WRITE":
-            return [opElement(opCompressLossy(), codec), opXfer()]
-        return [opXfer(), opElement(opDecompressLossy(), codec)]
+            return [opElement(opCompressLossy(), codec), xfer]
+        return [xfer, opElement(opDecompressLossy(), codec)]
     if codec_name == "nvcomp":
         codec = backendSpecificCfg(
             agent.backends["NVCOMP"],

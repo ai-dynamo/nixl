@@ -122,6 +122,29 @@ from a previous cell. Results are written under:
 /opt/results/pareto/context_<tokens>/pareto.png
 ```
 
+### Standalone storage overhead
+
+Use the same image and GDS mount with `bench-raw-storage` in place of
+`./run_benchmark.sh all`. No vLLM server, model, or KVTC calibration is needed:
+
+```bash
+docker run --rm \
+  --gpus '"device=0"' \
+  --ipc=host \
+  --cap-add SYS_ADMIN \
+  --device /dev/nvidia-fs \
+  -v /run/udev:/run/udev:ro \
+  -v /mnt/gds/lmcache:/opt/lmcache_storage \
+  nixl-storage-compression:dev \
+  bench-raw-storage --directory /opt/lmcache_storage \
+    --backend GDS_MT POSIX --with-fake --iterations 10
+```
+
+This compares core NIXL, Operations `opXfer`, and FAKE noop on 40 × 30 MiB,
+submitted as one 40-descriptor request or 40 separate requests posted
+back-to-back. FAKE noop exercises the Operations storage path without running
+codec copies or reconstructing data, so that arm is timing-only.
+
 ## Runtime overrides
 
 Important environment variables and defaults:

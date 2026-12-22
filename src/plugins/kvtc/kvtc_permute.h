@@ -5,11 +5,23 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 
 #include <cuda_runtime_api.h>
 
 namespace nixl::kvtc {
+
+inline constexpr size_t block_decode_batch_size = 16; // Maximum supported batch.
+
+// Enqueues a tiny kernel whose launch arguments carry the host values by copy. This avoids
+// retaining or synchronizing host memory while kvtc_decompress_blocks consumes the device array.
+cudaError_t
+uploadBlockSequenceOffsets(uint32_t *device,
+                           const std::array<uint32_t, block_decode_batch_size> &values,
+                           size_t count,
+                           cudaStream_t stream);
 
 // Copies `rows` consecutive tokens of one layer-major plane between `physical` and a
 // token-major buffer, on `stream`. `physical` points at layer 0 of the first token; layer l

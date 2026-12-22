@@ -132,15 +132,15 @@ RUN set -eux; \
 WORKDIR /workspace/nixl
 COPY . /workspace/nixl
 
-# Build the operations runtime and the storage/codec plugins used by all three
-# benchmark modes.
+# Build the operations runtime and the storage/codec plugins used by both
+# the LMCache benchmark and the standalone storage-overhead benchmark.
 RUN meson setup build-storage-compression \
       --prefix="${NIXL_PREFIX}" \
       --buildtype=release \
       -Dbuild_nixl_operations=true \
       -Dbuild_tests=false \
       -Dbuild_examples=false \
-      -Denable_plugins=POSIX,GDS,GDS_MT,NVCOMP,KVTC \
+      -Denable_plugins=POSIX,GDS,GDS_MT,NVCOMP,KVTC,FAKE \
       -Dnvcomp_path="${NVCOMP_PREFIX}" \
       -Dnixl_cuda_arch_list="${NIXL_CUDA_ARCH_LIST}" \
       -Dkvtc_opt_path="${KVTC_PREFIX}" \
@@ -165,9 +165,13 @@ RUN uv pip uninstall --system nixl nixl-cu12 nixl-cu13 \
 
 # requests and transformers are supplied by the vLLM base image. Verify them
 # rather than reinstalling and changing vLLM's resolved dependency set.
+# Run the standalone benchmark at container runtime with a mounted filesystem.
 RUN set -eux; \
     python3 -c "import vllm, lmcache, matplotlib, nixl, nixl._operations_api, requests, torch, transformers; print('CUDA:', torch.version.cuda, 'vLLM:', vllm.__version__)"; \
     python3 -m compileall -q /workspace/nixl/benchmark/storage_compression; \
+    install -m 0755 benchmark/storage_compression/bench_raw_storage.py /usr/local/bin/bench-raw-storage; \
+    bench-raw-storage --help >/dev/null; \
+    test -f "${NIXL_PLUGIN_DIR}/libplugin_FAKE.so"; \
     nvcomp_plugin="$(find "${NIXL_PREFIX}" -name libplugin_NVCOMP.so -print -quit)"; \
     kvtc_plugin="$(find "${NIXL_PREFIX}" -name libplugin_KVTC.so -print -quit)"; \
     test -n "${nvcomp_plugin}"; \

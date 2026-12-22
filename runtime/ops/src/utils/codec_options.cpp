@@ -25,6 +25,7 @@ namespace {
 
     constexpr char alignment_key[] = "alignment_bytes";
     constexpr char granularity_key[] = "granularity_bytes";
+    constexpr char decode_batch_size_key[] = "decode_batch_size";
     constexpr char dtype_key[] = "data_type";
     constexpr char algorithm_key[] = "compression_algorithm";
     constexpr char default_dtype[] = "FLOAT16";
@@ -124,13 +125,18 @@ namespace {
         out.args.customParam = std::move(blob);
         out.alignment = requirement(backend.params, alignment_key, dtype);
         out.granularity = requirement(backend.params, granularity_key, dtype);
+        if (const auto it = backend.params.find(decode_batch_size_key);
+            it != backend.params.end()) {
+            out.decodeBatchSize = parseBytes(it->second).value();
+        }
+        out.storage = backend.storage;
         return NIXL_SUCCESS;
     }
 
 } // namespace
 
 bool
-validCodecRequirements(const nixl_b_params_t &params) {
+validCodecRequirements(const nixl_b_params_t &params, bool whole_block_storage) {
     if (!params.contains(alignment_key) || !params.contains(granularity_key)) {
         return false;
     }
@@ -138,9 +144,11 @@ validCodecRequirements(const nixl_b_params_t &params) {
         const bool granularity = key == granularity_key || key.starts_with("granularity_bytes.");
         if (granularity || key == alignment_key || key.starts_with("alignment_bytes.")) {
             const auto bytes = parseBytes(value);
-            if (!bytes || (granularity && *bytes > payload_slot_bytes)) {
+            if (!bytes || (granularity && *bytes > payload_slot_bytes && !whole_block_storage)) {
                 return false;
             }
+        } else if (key == decode_batch_size_key && !parseBytes(value)) {
+            return false;
         }
     }
     return true;

@@ -18,11 +18,15 @@
 #ifndef NIXL_SRC_PLUGINS_KVTC_KVTC_GPU_CODEC_H
 #define NIXL_SRC_PLUGINS_KVTC_KVTC_GPU_CODEC_H
 
+#include "codec_storage.h"
 #include "kvtc_codec.h"
+#include "kvtc_permute.h"
 
 #include <array>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <type_traits>
 
 #include <cuda_runtime.h>
@@ -55,6 +59,9 @@ public:
 
     nixl_b_params_t
     runtimeParams() const override;
+
+    std::unique_ptr<nixl::detail::StorageWriteSession>
+    openStorageWrite(size_t io_alignment, nixl::detail::StorageRegistrar registrar) const;
 
     std::unique_ptr<kvtcCodecRequest>
     prepare(bool compress, nixl_mem_t memory_type, std::vector<kvtcChunk> chunks) const override;
@@ -97,6 +104,19 @@ private:
     int
     enqueue(bool compress, const kvtcChunk &chunk) const;
 
+    bool
+    batchEligible(const std::vector<kvtcChunk> &chunks) const noexcept;
+
+    int
+    enqueueBatch(const std::vector<kvtcChunk> &chunks, bool alias) const;
+
+    // No value means that this run does not fit; nothing has been submitted yet.
+    std::optional<int>
+    enqueueDecodeRun(std::span<const kvtcChunk *const> chunks, bool alias) const;
+
+    const kvtc_config_t *
+    segmentConfig(const nixl::kvtc::segment &segment) const noexcept;
+
     int
     enqueueHostDecompress(const kvtcChunk &chunk) const;
 
@@ -126,6 +146,14 @@ private:
     config_ptr valueNoSinkConfig_;
     std::unique_ptr<void, workspaceDeleter> workspace_; // bounce buffer for kvtc
     std::unique_ptr<void, workspaceDeleter> layerRows_; // token-major rows of a layer-major segment
+    size_t decodeBatchSize_ = 8;
+    std::unique_ptr<void, workspaceDeleter> batchPacked_;
+    mutable std::unique_ptr<void, workspaceDeleter> nonAliasBounce_;
+    std::unique_ptr<void, workspaceDeleter> batchPlain_;
+    std::unique_ptr<void, workspaceDeleter> batchOffsets_;
+    size_t batchPackedStride_ = 0;
+    size_t nonAliasBounceBytes_ = 0;
+    size_t batchPlainBytes_ = 0;
     // Host decompression: H2D copy, decode and D2H copy of consecutive chunks overlap by
     // rotating between two staging slots.
     struct hostSlot {

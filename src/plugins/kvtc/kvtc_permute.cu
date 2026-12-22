@@ -11,6 +11,17 @@
 namespace nixl::kvtc {
 namespace {
 
+struct blockOffsets {
+    uint32_t values[block_decode_batch_size];
+};
+
+__global__ void
+uploadBlockSequenceOffsetsKernel(uint32_t *device, blockOffsets offsets, uint32_t count) {
+    if (threadIdx.x < count) {
+        device[threadIdx.x] = offsets.values[threadIdx.x];
+    }
+}
+
 // grid.y is the layer. Within one layer the segment's rows are contiguous in the physical
 // buffer (rows x vectors_per_row) and land in runs of vectors_per_row in the token-major
 // buffer, so each thread moves one vector of type V with one 32-bit divide for its index.
@@ -43,6 +54,22 @@ permuteLayerRowsKernel(bool gather,
 }
 
 } // namespace
+
+cudaError_t
+uploadBlockSequenceOffsets(
+    uint32_t *device,
+    const std::array<uint32_t, block_decode_batch_size> &values,
+    size_t count,
+    cudaStream_t stream) {
+    if (!device || count == 0 || count > values.size()) {
+        return cudaErrorInvalidValue;
+    }
+    blockOffsets offsets{};
+    std::copy(values.begin(), values.end(), offsets.values);
+    uploadBlockSequenceOffsetsKernel<<<1, static_cast<unsigned>(count), 0, stream>>>(
+        device, offsets, static_cast<uint32_t>(count));
+    return cudaGetLastError();
+}
 
 cudaError_t
 permuteLayerRows(bool gather,

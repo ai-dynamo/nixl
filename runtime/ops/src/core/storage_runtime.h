@@ -21,10 +21,12 @@
 #include "storage_header.h"
 #include "transfer_helpers.h"
 
+#include <chrono>
 #include <list>
 #include <memory>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace nixlOperations {
@@ -91,7 +93,9 @@ struct storageDescriptor {
     std::unique_ptr<storageHeaderWork> header;
 };
 
-enum class storage_payload_stage { ENCODE, READY, TRANSFER, GROUP, DECODE_READY, COPY, DECODE };
+enum class storage_payload_stage {
+    ENCODE, READY, TRANSFER, GROUP, DECODE_READY, COPY, DECODE, DECODE_BATCH
+};
 
 class storagePermit {
 public:
@@ -118,6 +122,8 @@ struct storagePayload {
 
     storageDescriptor &descriptor;
     std::unique_ptr<storageSlot> slot;
+    // The child handle closes before the codec-owned buffer is returned.
+    std::shared_ptr<const nixlBasicDesc> packedWrite;
     std::optional<storagePermit> decode;
     copyRequest copy;
     storageIo io;
@@ -138,6 +144,15 @@ struct storageReadGroup {
     size_t count = 0;
 };
 
+struct storageDecodeBatch {
+    explicit storageDecodeBatch(nixlAgent &agent) : io(agent) {}
+
+    std::optional<storagePermit> permit;
+    storageIo io;
+    // Entries in the request's fixed-size payload array remain occupied until close.
+    std::vector<std::unique_ptr<storagePayload> *> members;
+};
+
 struct storageRequest {
     nixl_status_t
     appendEvents(nixl_status_t status, nixl_xfer_entry_events_t &out);
@@ -154,6 +169,8 @@ struct storageRequest {
     nixl_xfer_track_flags_t trackFlags = 0;
     std::vector<size_t> pairWireBytes;
     size_t nextEvent = 0;
+    bool wholeBlocks = false;
+    std::optional<std::chrono::steady_clock::time_point> decodeReadySince;
 
     int opened = 0;
     // In index order. A descriptor outlives the payloads that refer to it.
@@ -163,6 +180,7 @@ struct storageRequest {
     std::array<std::unique_ptr<storagePayload>, storage_file_read_depth> payloads;
     // Destroy a group child before releasing any of the staging slots it references.
     std::list<storageReadGroup> readGroups;
+    std::list<storageDecodeBatch> decodeBatches;
     bool singleFileReads = false;
 
     [[nodiscard]] bool
@@ -172,7 +190,8 @@ struct storageRequest {
 
     std::span<std::unique_ptr<storagePayload>>
     payloadEntries() noexcept {
-        const auto count = isFileRead() ? storage_file_read_depth : storage_request_depth;
+        const auto count = isFileRead() || wholeBlocks ? storage_file_read_depth :
+                                                        storage_request_depth;
         return std::span(payloads).first(count);
     }
 };
@@ -241,6 +260,12 @@ private:
     progressDecode(storageRequest &request, std::unique_ptr<storagePayload> &payload);
 
     void
+    progressDecodeBatches(storageRequest &request);
+
+    void
+    postDecodeBatches(storageRequest &request);
+
+    void
     postWritePayloads(storageRequest &request);
 
     [[nodiscard]] bool
@@ -258,6 +283,9 @@ private:
     nixl_status_t
     prepareCodec(const storageRequest &request, storagePayload &payload) const;
 
+    nixl_status_t
+    borrowPackedWrite(const storageRequest &request, storagePayload &payload);
+
     nixlAgent &agent_;
     const codec_map_t &codecs_;
     const std::string &name_;
@@ -265,6 +293,8 @@ private:
     const nixlBasicDesc headers_;
     std::array<std::array<bool, storage_payload_slots>, 2> payloadSlots_{};
     std::array<bool, storage_header_slots> headerSlots_{};
+    std::unordered_map<const nixl::detail::StorageCodec *,
+                       std::unique_ptr<nixl::detail::StorageWriteSession>> writeSessions_;
     size_t fileReads_ = 0;
     size_t decoding_ = 0;
     cudaStream_t copyStream_ = nullptr;

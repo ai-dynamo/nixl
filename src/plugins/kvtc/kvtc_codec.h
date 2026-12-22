@@ -39,6 +39,7 @@ inline constexpr char cudaDevice[] = "cuda_device";
 inline constexpr char cudaStream[] = "cuda_stream";
 inline constexpr char decodedBytes[] = "decoded_block_bytes";
 inline constexpr char compressedBytes[] = "compressed_block_bytes";
+inline constexpr char decodeBatchSize[] = "decode_batch_size";
 inline constexpr char alignment[] = "alignment_bytes";
 inline constexpr char granularity[] = "granularity_bytes";
 inline constexpr char kvLayout[] = "kv_layout";
@@ -77,6 +78,7 @@ struct kvtcChunk {
     std::byte *plain;
     std::byte *packed;
     nixl::kvtc::chunkLayout layout;
+    size_t storagePadding = 0; // Bytes after the frame that the file transport will write.
 };
 
 class kvtcCodecRequest : public nixlBackendReqH {

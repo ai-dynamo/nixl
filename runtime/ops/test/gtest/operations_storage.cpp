@@ -835,6 +835,81 @@ TEST_F(operationsFileHeaderTest, ReadsAheadWhileBothDecodePermitsAreHeld) {
     }
 }
 
+TEST_F(operationsFileHeaderTest, WholeBlockReadsAheadIntoDestinationsWithDecodeHeld) {
+    constexpr size_t count = 33;
+    constexpr size_t block = storage_file_alignment;
+    constexpr size_t bytes = count * block;
+    constexpr size_t guard = block;
+    extent = aligned_storage_header_bytes + bytes;
+    sender_.control.storageBlockBytes = block;
+    sender_.decodeBatchSize = 8;
+    ASSERT_NO_FATAL_FAILURE(createMockStoragePeers());
+
+    file_.resize(extent + block - 1);
+    const auto file_addr = (headerAddress(0) + block - 1) & ~(block - 1);
+    auto *file = reinterpret_cast<uint8_t *>(file_addr);
+    storageHeader header;
+    header.version = htole16(whole_block_storage_header_version);
+    header.headerBytes = htole16(aligned_storage_header_bytes);
+    header.plainBytes = htole64(bytes);
+    std::ranges::copy(std::string_view("MOCK_CODEC"), header.codec.begin());
+    for (size_t i = 0; i < count; ++i) {
+        header.chunks[i] = {htole32(block), htole32(2)};
+        auto *frame = file + aligned_storage_header_bytes + i * block;
+        frame[0] = 0xff;
+        frame[1] = static_cast<uint8_t>(i + 1);
+    }
+    std::memcpy(file, &header, sizeof(header));
+
+    largeSource_.reset(std::aligned_alloc(block, bytes + guard));
+    ASSERT_NE(largeSource_, nullptr);
+    auto *output = static_cast<uint8_t *>(largeSource_.get());
+    std::fill_n(output, bytes + guard, 0xa5);
+    const auto destination = reinterpret_cast<uintptr_t>(output);
+    ASSERT_NO_FATAL_FAILURE(registerBuffer(sender_, {destination, bytes + guard, 0}, DRAM_SEG));
+    ASSERT_NO_FATAL_FAILURE(registerBuffer(target_, {file_addr, extent, 0}, FILE_SEG));
+    ASSERT_NO_FATAL_FAILURE(exchange());
+    local_.addDesc({destination, bytes, 0});
+    stored_.addDesc({file_addr, extent, 0});
+
+    auto &codec = sender_.control;
+    auto &transport = senderTransport_;
+    const auto first_frame = file_addr + aligned_storage_header_bytes;
+    const auto last_frame = first_frame + (count - 1) * block;
+    codec.holdDecode = true;
+    transport.blocked[first_frame] = NIXL_IN_PROG;
+    nixlOperationsXferReqH *request = nullptr;
+    ASSERT_NO_FATAL_FAILURE(makeStorage(NIXL_READ, local_, stored_, request));
+    ASSERT_EQ(sender_.operations->postXferReq(request), NIXL_IN_PROG);
+    ASSERT_TRUE(progressStorageUntil(request, [&] {
+        const auto last = findTransfer(last_frame);
+        return codec.decodePosts == 2 && last != transport.transfers.end() && last->released;
+    }));
+    EXPECT_EQ(output[0], 0xa5);
+    EXPECT_EQ(output[bytes - block], 0xff);
+    EXPECT_EQ(output[bytes - block + 1], count);
+
+    transport.blocked.clear();
+    ASSERT_TRUE(progressStorageUntil(request, [&] { return output[0] == 0xff; }));
+    EXPECT_EQ(codec.decodePosts, 2u);
+    codec.holdDecode = false;
+    EXPECT_EQ(awaitStorage(request), NIXL_SUCCESS);
+    EXPECT_EQ(sender_.operations->releaseXferReq(request), NIXL_SUCCESS);
+    size_t decoded = 0;
+    for (const auto batch_size : codec.decodeBatchSizes) {
+        EXPECT_LE(batch_size, sender_.decodeBatchSize);
+        decoded += batch_size;
+    }
+    EXPECT_EQ(decoded, count);
+    EXPECT_LT(codec.decodePosts, count);
+    for (size_t i = 0; i < count; ++i) {
+        EXPECT_TRUE(std::ranges::all_of(std::span(output + i * block, block),
+                                        [i](uint8_t byte) { return byte == i + 1; }));
+    }
+    EXPECT_TRUE(std::ranges::all_of(std::span(output + bytes, guard),
+                                    [](uint8_t byte) { return byte == 0xa5; }));
+}
+
 TEST_F(operationsFileHeaderTest, LimitsFileGroupsAndRefillsWithOneFreeEntry) {
     constexpr auto depth = storage_file_read_depth;
     constexpr auto width = storage_file_read_group_size;

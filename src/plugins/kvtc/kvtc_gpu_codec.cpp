@@ -18,6 +18,7 @@
 #include "kvtc_gpu_codec.h"
 
 #include <algorithm>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -30,8 +31,103 @@
 namespace {
 
 constexpr size_t elem_bytes = sizeof(uint16_t); // BF16
-// The operations runtime never presents a codec payload larger than one slot.
+// The legacy Ops DRAM path presents at most one payload slot to host decompression.
 constexpr size_t operations_payload_bytes = 32 * 1024 * 1024;
+constexpr size_t storage_write_budget = 256 * 1024 * 1024;
+constexpr size_t decode_alignment = 16; // KVTC blocked decoder scratch alignment
+
+class storageDeviceScope {
+public:
+    explicit storageDeviceScope(int device) {
+        status = cudaGetDevice(&previous_);
+        if (status == cudaSuccess && previous_ != device) {
+            status = cudaSetDevice(device);
+            changed_ = status == cudaSuccess;
+        }
+    }
+
+    ~storageDeviceScope() {
+        if (changed_) {
+            cudaSetDevice(previous_);
+        }
+    }
+
+    cudaError_t status;
+
+private:
+    int previous_ = 0;
+    bool changed_ = false;
+};
+
+class storageWriteSession final : public nixl::detail::StorageWriteSession {
+public:
+    storageWriteSession(int device, size_t bytes, size_t alignment,
+                        nixl::detail::StorageRegistrar registrar)
+        : device_(device),
+          bytes_(bytes),
+          alignment_(alignment),
+          allocationBytes_(bytes + alignment - 1),
+          registrar_(std::move(registrar)) {}
+
+    nixl_status_t
+    borrow(uint64_t device, std::shared_ptr<const nixlBasicDesc> &loan) override {
+        if (device != static_cast<uint64_t>(device_)) {
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        for (const auto &buffer : buffers_) {
+            if (buffer.use_count() == 1) {
+                loan = {buffer, &buffer->desc};
+                return NIXL_SUCCESS;
+            }
+        }
+        if (buffers_.size() >= std::max(size_t{1}, storage_write_budget / allocationBytes_)) {
+            return NIXL_ERR_NOT_ALLOWED;
+        }
+        const storageDeviceScope scope(device_);
+        if (scope.status != cudaSuccess) {
+            return NIXL_ERR_BACKEND;
+        }
+        auto buffer = std::make_shared<allocation>(device_);
+        if (cudaMalloc(&buffer->base, allocationBytes_) != cudaSuccess) {
+            return NIXL_ERR_BACKEND;
+        }
+        const auto addr = reinterpret_cast<uintptr_t>(buffer->base);
+        const auto aligned = addr + (alignment_ - addr % alignment_) % alignment_;
+        buffer->desc = {aligned, bytes_, device};
+        const auto status = registrar_(VRAM_SEG, buffer->desc, buffer->registration);
+        if (status != NIXL_SUCCESS) {
+            return status;
+        }
+        buffers_.push_back(buffer);
+        loan = {buffer, &buffer->desc};
+        return NIXL_SUCCESS;
+    }
+
+private:
+    struct allocation {
+        explicit allocation(int device) : device(device) {}
+
+        ~allocation() {
+            const storageDeviceScope scope(device);
+            registration.reset();
+            if (base) {
+                cudaFree(base);
+            }
+        }
+
+        int device;
+        void *base = nullptr;
+        nixlBasicDesc desc{};
+        std::unique_ptr<nixl::detail::StorageRegistration> registration;
+    };
+
+    int device_;
+    size_t bytes_;
+    size_t alignment_;
+    size_t allocationBytes_;
+    nixl::detail::StorageRegistrar registrar_;
+    std::vector<std::shared_ptr<allocation>> buffers_;
+};
 
 size_t
 queryLayoutLayers(const kvtc_config_t *key, const kvtc_config_t *value) {
@@ -157,6 +253,11 @@ kvtcGpuCodec::kvtcGpuCodec(const nixl_b_params_t &params, decompressionMemory me
     device_ = nixl::getBackendParamDefaulted<int>(params, nixl::kvtc::param::cudaDevice, 0);
     const auto block_size =
         nixl::getBackendParamDefaulted<size_t>(params, nixl::kvtc::param::blockSize, 256);
+    decodeBatchSize_ = nixl::getBackendParamDefaulted<size_t>(
+        params, nixl::kvtc::param::decodeBatchSize, decodeBatchSize_);
+    if (decodeBatchSize_ == 0 || decodeBatchSize_ > nixl::kvtc::block_decode_batch_size) {
+        throw std::invalid_argument("KVTC: decode_batch_size must be between 1 and 16");
+    }
     const auto stream_param = params.find(nixl::kvtc::param::cudaStream);
     const bool borrowed = stream_param != params.end() && !stream_param->second.empty();
     const auto handle = borrowed ?
@@ -284,6 +385,44 @@ kvtcGpuCodec::kvtcGpuCodec(const nixl_b_params_t &params, decompressionMemory me
     void *workspace = nullptr;
     throwIfCuda(cudaMalloc(&workspace, workspace_bytes), "workspace allocation");
     workspace_.reset(workspace);
+
+    for (const auto *config : {keyConfig_.get(),
+                               valueConfig_.get(),
+                               keyNoSinkConfig_.get(),
+                               valueNoSinkConfig_.get()}) {
+        if (!config) {
+            continue;
+        }
+        batchPackedStride_ =
+            std::max(batchPackedStride_, kvtc_compressed_size_in_bytes(config, block_size));
+        nonAliasBounceBytes_ =
+            std::max(nonAliasBounceBytes_,
+                     kvtc_decompress_blocks_bounce_size_in_bytes(
+                         config, block_size, decodeBatchSize_));
+    }
+    if (batchPackedStride_ == 0 || nonAliasBounceBytes_ == 0) {
+        throw std::runtime_error("KVTC: invalid batch decompression geometry");
+    }
+    void *batch_packed = nullptr;
+    // The packed source for every partition must survive all writes to the caller's buffer.
+    // Allow each of the four partitions its own aligned start in the shared allocation.
+    throwIfCuda(cudaMalloc(&batch_packed,
+                           decodeBatchSize_ * batchPackedStride_ * geometry_.planes + 4 * 255),
+                "batch packed allocation");
+    batchPacked_.reset(batch_packed);
+    // A K/V run typically borrows about half of its whole blocks as scratch. Retain only
+    // the earlier plane outputs whose final destinations are in that borrowed span.
+    const size_t deferred = geometry_.planes == 2 ? (decodeBatchSize_ + 1) / 2 : 0;
+    batchPlainBytes_ = (decodeBatchSize_ + deferred) * geometry_.planeBytes() +
+        3 * (decode_alignment - 1);
+    void *batch_plain = nullptr;
+    throwIfCuda(cudaMalloc(&batch_plain, batchPlainBytes_), "batch output allocation");
+    batchPlain_.reset(batch_plain);
+    void *batch_offsets = nullptr;
+    throwIfCuda(cudaMalloc(&batch_offsets, decodeBatchSize_ * sizeof(uint32_t)),
+                "batch offsets allocation");
+    batchOffsets_.reset(batch_offsets);
+
     if (geometry_.layers) {
         void *rows = nullptr; // a segment never leaves its plane
         throwIfCuda(cudaMalloc(&rows, geometry_.planeBytes()), "layer-major rows allocation");
@@ -310,6 +449,7 @@ kvtcGpuCodec::pluginParams() {
             {nixl::kvtc::param::rankId, ""},
             {nixl::kvtc::param::cudaDevice, "0"},
             {nixl::kvtc::param::blockSize, "256"},
+            {nixl::kvtc::param::decodeBatchSize, "8"},
             {nixl::kvtc::param::cudaStream, ""},
             {nixl::kvtc::param::kvLayout, nixl::kvtc::param::layerMajor},
             {nixl::kvtc::param::alignment, std::to_string(elem_bytes)},
@@ -321,7 +461,18 @@ kvtcGpuCodec::runtimeParams() const {
     auto params = kvtcCodec::runtimeParams();
     params.emplace(nixl::kvtc::param::cudaStream,
                    std::to_string(reinterpret_cast<uintptr_t>(stream_)));
+    params.emplace(nixl::kvtc::param::decodeBatchSize, std::to_string(decodeBatchSize_));
     return params;
+}
+
+std::unique_ptr<nixl::detail::StorageWriteSession>
+kvtcGpuCodec::openStorageWrite(size_t io_alignment, nixl::detail::StorageRegistrar registrar) const {
+    if (io_alignment == 0 || io_alignment - 1 >
+            std::numeric_limits<size_t>::max() - geometry_.blockBytes()) {
+        return nullptr;
+    }
+    return std::make_unique<storageWriteSession>(
+        device_, geometry_.blockBytes(), io_alignment, std::move(registrar));
 }
 
 bool
@@ -355,14 +506,19 @@ kvtcGpuCodec::plainBytes(const kvtcChunk &chunk) const {
     return last.plainOffset + last.rows * geometry_.rowBytes();
 }
 
+const kvtc_config_t *
+kvtcGpuCodec::segmentConfig(const nixl::kvtc::segment &segment) const noexcept {
+    return segment.key ?
+        (segment.sinks || !keyNoSinkConfig_ ? keyConfig_.get() : keyNoSinkConfig_.get()) :
+        (segment.sinks || !valueNoSinkConfig_ ? valueConfig_.get() : valueNoSinkConfig_.get());
+}
+
 int
 kvtcGpuCodec::decodeSegment(bool compress,
                             const nixl::kvtc::segment &segment,
                             const std::byte *packed_base,
                             std::byte *plain) const {
-    const auto *config = segment.key ?
-        (segment.sinks || !keyNoSinkConfig_ ? keyConfig_.get() : keyNoSinkConfig_.get()) :
-        (segment.sinks || !valueNoSinkConfig_ ? valueConfig_.get() : valueNoSinkConfig_.get());
+    const auto *config = segmentConfig(segment);
     const auto *packed = packed_base + segment.packedOffset;
     if (compress) {
         return kvtc_compress(config,
@@ -420,6 +576,261 @@ kvtcGpuCodec::enqueue(bool compress, const kvtcChunk &chunk) const {
         }
         if (rc != 0) {
             return rc;
+        }
+    }
+    if (compress && chunk.storagePadding) {
+        return static_cast<int>(cudaMemsetAsync(
+            chunk.packed + chunk.layout.wireBytes, 0, chunk.storagePadding, stream_));
+    }
+    return 0;
+}
+
+bool
+kvtcGpuCodec::batchEligible(const std::vector<kvtcChunk> &chunks) const noexcept {
+    if (chunks.empty() || chunks.size() > decodeBatchSize_) {
+        return false;
+    }
+    const auto expected_segments = geometry_.planes;
+    for (const auto &chunk : chunks) {
+        if (chunk.layout.segments.size() != expected_segments ||
+            plainBytes(chunk) != geometry_.blockBytes() ||
+            chunk.layout.anchorOffset % geometry_.blockBytes() != 0 ||
+            chunk.layout.wireBytes == 0) {
+            return false;
+        }
+        for (size_t i = 0; i < expected_segments; ++i) {
+            const auto &segment = chunk.layout.segments[i];
+            if (segment.key != (geometry_.planes == 2 && i == 0) ||
+                segment.plainOffset != i * geometry_.planeBytes() ||
+                segment.rows != geometry_.blockRows) {
+                return false;
+            }
+            const auto *config = segmentConfig(segment);
+            if (!config ||
+                segment.packedBytes !=
+                    kvtc_compressed_size_in_bytes(config, geometry_.blockRows)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+int
+kvtcGpuCodec::enqueueBatch(const std::vector<kvtcChunk> &chunks, bool alias) const {
+    std::array<const kvtcChunk *, nixl::kvtc::block_decode_batch_size> ordered{};
+    std::ranges::transform(chunks, ordered.begin(), [](const auto &chunk) { return &chunk; });
+    auto ready = std::span<const kvtcChunk *const>(ordered).first(chunks.size());
+    if (!alias) {
+        return enqueueDecodeRun(ready, false).value_or(cudaErrorInvalidValue);
+    }
+
+    const auto address = [](const auto *chunk) { return reinterpret_cast<uintptr_t>(chunk->plain); };
+    std::ranges::sort(std::span(ordered).first(chunks.size()), {}, address);
+    while (!ready.empty()) {
+        size_t count = 1;
+        while (count < ready.size() &&
+               address(ready[count]) - address(ready[count - 1]) == geometry_.blockBytes()) {
+            ++count;
+        }
+        // No bytes from a gap belong to this decode (storage may still be writing them).
+        while (count > 0) {
+            const auto rc = enqueueDecodeRun(ready.first(count), true);
+            if (rc) {
+                if (*rc != 0) {
+                    return *rc;
+                }
+                ready = ready.subspan(count);
+                break;
+            }
+            --count;
+        }
+        if (count == 0) {
+            return cudaErrorInvalidValue;
+        }
+    }
+    return 0;
+}
+
+std::optional<int>
+kvtcGpuCodec::enqueueDecodeRun(std::span<const kvtcChunk *const> chunks, bool alias) const {
+    struct item {
+        const kvtcChunk *chunk;
+        const nixl::kvtc::segment *segment;
+    };
+    constexpr auto max_batch = nixl::kvtc::block_decode_batch_size;
+    struct partition {
+        std::array<item, max_batch> items;
+        size_t count = 0;
+        size_t held = 0;
+        size_t stride = 0;
+        const kvtc_config_t *config = nullptr;
+        std::byte *packed = nullptr;
+        std::byte *plain = nullptr;
+    };
+    std::array<partition, 4> partitions{};
+    for (const auto *chunk : chunks) {
+        for (const auto &segment : chunk->layout.segments) {
+            auto &part = partitions[(segment.key ? 2 : 0) + (segment.sinks ? 1 : 0)];
+            part.items[part.count++] = {chunk, &segment};
+        }
+    }
+
+    auto *borrowed = chunks.front()->plain;
+    const auto base = reinterpret_cast<uintptr_t>(borrowed);
+    const auto plane_bytes = geometry_.planeBytes();
+    size_t bounce_bytes = 0;
+    partition *last = nullptr;
+    for (auto &part : partitions) {
+        if (part.count != 0) {
+            last = &part;
+            part.config = segmentConfig(*part.items[0].segment);
+            part.stride = part.items[0].segment->packedBytes;
+            bounce_bytes = std::max(bounce_bytes,
+                                    kvtc_decompress_blocks_bounce_size_in_bytes(
+                                        part.config, geometry_.blockRows, part.count));
+        }
+    }
+    // A singleton with no eligible aligned span can use the existing ordinary decode workspace.
+    // This also preserves the looser alignment accepted by the direct KVTC API.
+    const bool ordinary = alias && (base % decode_alignment != 0 ||
+                                    bounce_bytes > chunks.size() * geometry_.blockBytes());
+    if (ordinary && chunks.size() != 1) {
+        return std::nullopt;
+    }
+
+    auto *plain = static_cast<std::byte *>(batchPlain_.get());
+    size_t retained = 0;
+    for (auto &part : partitions) {
+        if (part.count == 0) {
+            continue;
+        }
+        const auto start = (retained + decode_alignment - 1) & ~(decode_alignment - 1);
+        if (start + part.count * plane_bytes > batchPlainBytes_) {
+            return std::nullopt;
+        }
+        part.plain = plain + start;
+        if (alias && !ordinary && &part != last) {
+            // Sorted by address, so outputs within the borrowed prefix are also a prefix
+            // of this partition's decoder output. Leave them in place, without another copy.
+            while (part.held < part.count) {
+                const auto &[chunk, segment] = part.items[part.held];
+                const auto dest = reinterpret_cast<uintptr_t>(chunk->plain) + segment->plainOffset;
+                if (dest - base >= bounce_bytes) {
+                    break;
+                }
+                ++part.held;
+            }
+            if (part.held != 0) {
+                retained = start + part.held * plane_bytes;
+            }
+        }
+    }
+
+    void *bounce = borrowed;
+    if (!alias) {
+        if (bounce_bytes > nonAliasBounceBytes_) {
+            return cudaErrorInvalidValue;
+        }
+        if (!nonAliasBounce_) {
+            const auto status = cudaMalloc(&bounce, nonAliasBounceBytes_);
+            if (status != cudaSuccess) {
+                return status;
+            }
+            nonAliasBounce_.reset(bounce);
+        }
+        bounce = nonAliasBounce_.get();
+    }
+    auto *packed = static_cast<std::byte *>(batchPacked_.get());
+    auto *device_offsets = static_cast<uint32_t *>(batchOffsets_.get());
+    size_t packed_end = 0;
+    // A later partition's input can live in the output range of an earlier partition (notably
+    // both K and V blobs can land in the K plane). Gather them all before borrowing or scattering.
+    for (auto &part : partitions) {
+        if (part.count == 0) {
+            continue;
+        }
+        packed_end = (packed_end + 255) & ~size_t{255};
+        part.packed = packed + packed_end;
+        for (size_t i = 0; i < part.count; ++i) {
+            const auto &[chunk, segment] = part.items[i];
+            const auto status = cudaMemcpyAsync(part.packed + i * part.stride,
+                                                chunk->packed + segment->packedOffset,
+                                                segment->packedBytes,
+                                                cudaMemcpyDeviceToDevice,
+                                                stream_);
+            if (status != cudaSuccess) {
+                return static_cast<int>(status);
+            }
+        }
+        packed_end += part.count * part.stride;
+    }
+
+    const auto scatter = [&](const partition &part, size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+            const auto &[chunk, segment] = part.items[i];
+            auto *rows = part.plain + i * plane_bytes;
+            const auto status = geometry_.layers ?
+                copyLayers(false, *chunk, *segment, rows) :
+                cudaMemcpyAsync(chunk->plain + segment->plainOffset,
+                                rows,
+                                plane_bytes,
+                                cudaMemcpyDeviceToDevice,
+                                stream_);
+            if (status != cudaSuccess) {
+                return status;
+            }
+        }
+        return cudaSuccess;
+    };
+    for (const auto &part : partitions) {
+        if (part.count == 0) {
+            continue;
+        }
+        int rc;
+        if (ordinary) {
+            rc = kvtc_decompress(part.config,
+                                 part.packed,
+                                 workspace_.get(),
+                                 part.plain,
+                                 geometry_.blockRows,
+                                 part.items[0].segment->seqOffset,
+                                 stream_,
+                                 cublas_.get());
+        } else {
+            std::array<uint32_t, max_batch> offsets{};
+            for (size_t i = 0; i < part.count; ++i) {
+                offsets[i] = part.items[i].segment->seqOffset;
+            }
+            rc = static_cast<int>(nixl::kvtc::uploadBlockSequenceOffsets(
+                device_offsets, offsets, part.count, stream_));
+            if (rc == 0) {
+                rc = kvtc_decompress_blocks(part.config,
+                                            part.packed,
+                                            bounce,
+                                            bounce_bytes,
+                                            part.plain,
+                                            geometry_.blockRows,
+                                            part.count,
+                                            part.stride,
+                                            device_offsets,
+                                            stream_,
+                                            cublas_.get());
+            }
+        }
+        if (rc != 0) {
+            return rc;
+        }
+        const auto status = scatter(part, part.held, part.count);
+        if (status != cudaSuccess) {
+            return status;
+        }
+    }
+    // Stream order keeps the borrowed span untouched until the last decoder is done with it.
+    for (const auto &part : partitions) {
+        const auto status = scatter(part, 0, part.held);
+        if (status != cudaSuccess) {
+            return status;
         }
     }
     return 0;
@@ -516,10 +927,19 @@ kvtcGpuCodec::launch(bool compress,
         return NIXL_ERR_BACKEND;
     }
     int rc = 0;
-    for (const auto &chunk : chunks) {
-        rc = host_bounce ? enqueueHostDecompress(chunk) : enqueue(compress, chunk);
-        if (rc != 0) {
-            break;
+    const bool alias = !chunks.empty() && chunks.front().plain == chunks.front().packed;
+    const bool batch = !compress && !host_bounce && batchEligible(chunks);
+    if (alias && !batch) {
+        return NIXL_ERR_INVALID_PARAM; // Never fall back to decode directly from an aliased input.
+    }
+    if (batch && (alias || chunks.size() > 1)) {
+        rc = enqueueBatch(chunks, alias);
+    } else {
+        for (const auto &chunk : chunks) {
+            rc = host_bounce ? enqueueHostDecompress(chunk) : enqueue(compress, chunk);
+            if (rc != 0) {
+                break;
+            }
         }
     }
     if (rc == 0) {

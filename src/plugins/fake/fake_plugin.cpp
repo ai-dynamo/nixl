@@ -27,7 +27,7 @@ nixl_plugin_init() {
                                                                 "FAKE",
                                                                 "0.1.0",
                                                                 nixlFakeEngine::getPluginParams(),
-                                                                {VRAM_SEG});
+                                                                {DRAM_SEG, VRAM_SEG});
     }
     catch (const std::exception &error) {
         NIXL_ERROR << "FAKE: cannot query plugin parameters: " << error.what();

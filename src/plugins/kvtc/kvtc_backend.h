@@ -24,13 +24,14 @@
 #include <unordered_map>
 
 #include "backend/backend_engine.h"
+#include "codec_storage.h"
 #include "kvtc_codec.h"
 
 // Local-only KV-cache transform. WRITE uses the selected CPU or GPU compressor. READ uses GPU
 // decompression; CPU-compressed data is staged in DRAM and decoded into pinned DRAM. Without
 // base_addr each descriptor is exactly one KV block; with base_addr it is any whole number of
 // row groups of a KV buffer (kvtc_layout.h).
-class nixlKvtcEngine final : public nixlBackendEngine {
+class nixlKvtcEngine final : public nixlBackendEngine, public nixl::detail::StorageCodec {
 public:
     explicit nixlKvtcEngine(const nixlBackendInitParams *init_params);
     ~nixlKvtcEngine() override;
@@ -40,6 +41,15 @@ public:
 
     nixl_mem_list_t
     getSupportedMems() const override;
+
+    size_t
+    storageBlockBytes(nixl_mem_t memory) const noexcept override;
+    std::unique_ptr<nixl::detail::StorageWriteSession>
+    openStorageWrite(size_t io_alignment, nixl::detail::StorageRegistrar registrar) const override;
+    void
+    setStorageWriteParams(size_t io_alignment, nixl_blob_t &params) const override;
+    void
+    setStorageReadParams(std::span<const size_t> wire_bytes, nixl_blob_t &params) const override;
 
     nixl_status_t
     registerMem(const nixlBlobDesc &mem, const nixl_mem_t &type, nixlBackendMD *&out) override;

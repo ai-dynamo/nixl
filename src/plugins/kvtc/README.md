@@ -49,6 +49,7 @@ Pass these to `createBackend`:
 | `compressor` | compression implementation: `gpu` or `cpu` | `gpu` |
 | `cuda_device` | CUDA device | `0` |
 | `block_size` | token rows per block, `T` | `256` |
+| `decode_batch_size` | maximum number of whole VRAM blocks per batched decode, 1–16 | `8` |
 | `cuda_stream` | stream to borrow, as a decimal handle; `0` is the legacy default stream | owned stream |
 | `kv_layout` | block layout in memory: `layer_major` or `token_major` (see Data layout) | `layer_major` |
 
@@ -75,17 +76,23 @@ plugin gathers a segment's rows from every layer before encoding and scatters th
 decoding. A chunk then reads and writes memory outside its own byte range, inside the blocks it
 covers. Both GPU and CPU compression support this layout.
 
-Decoding must therefore read the compressed bytes from memory outside the destination block.
-One-sided storage through the operations runtime does: it decodes from a runtime slot. A
-transfer between two peers lands each chunk's compressed bytes in that chunk's range of the
-destination, so there `layer_major` is only correct when every chunk is a whole number of blocks.
+For split blocks, decoding must read the compressed bytes from outside the destination block.
+The GDS/GDS_MT VRAM storage path uses one complete block per stored chunk automatically:
+KVTC provides the write buffers. Each stored plane starts at codec position zero and uses
+the calibration's configured sink count. The pool address and `batch_seq_offset` do not affect
+stored blocks, so they can be read into different pages. On read, KVTC gathers compressed bytes
+before borrowing a contiguous run of destination blocks as decoder scratch. It scatters decoded
+planes back into the same blocks, delaying writes to the scratch span until decoding is done.
+Gaps between ready blocks aren't used or waited on. A transfer between two peers lands each
+chunk's compressed bytes in that chunk's range of the destination, so there `layer_major` is
+only correct when every chunk is a whole number of blocks.
 
 A row group is `g` rows, where `g` is the smallest divisor of `T` that is at least the number of
 sink tokens (at least 1). `granularity_bytes` is one row group, `g x 2N` bytes.
-Only a segment whose `batch_seq_offset` is zero uses the calibration's sink count. Every later
-segment uses a shared zero-sink view of the same calibration. Since segments begin on row-group
-boundaries and `g` is at least the sink count, a segment always contains either all sink rows or
-none of them.
+Outside whole-block file I/O, only a segment whose sequence position is zero uses the
+calibration's sink count. Every later segment uses a shared zero-sink view of the same
+calibration. Since segments begin on row-group boundaries and `g` is at least the sink count,
+a segment always contains either all sink rows or none of them.
 
 ## Transfer options
 

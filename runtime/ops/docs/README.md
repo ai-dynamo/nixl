@@ -129,6 +129,23 @@ DRAM and VRAM storage use compact layout and exact payload lengths.
 Destinations of distinct descriptor pairs must be disjoint within a
 transformed request. Read-only source ranges may overlap.
 
+For KVTC on GDS or GDS_MT with VRAM, Ops selects whole-block I/O automatically
+when the codec supports it. No transfer flag is required. WRITE borrows packed
+buffers from the codec, stores one chunk per KVTC block, and leaves the
+plaintext source unchanged. READ lands each compressed chunk at the start of
+its own destination block, without a payload slot. The destination ranges must
+be disjoint, and the file ranges, VRAM addresses, and decoded block size must
+be 4 KiB aligned. Register the VRAM
+destination with both KVTC and the storage backend. As with other compressed
+reads, do not consume the destination until the operation reports success or
+overlap it with another in-flight transfer.
+Whole-block files use header version 3: compressed blocks are independent of
+the original buffer location. Regenerate cached files written with older headers.
+
+KVTC's `decode_batch_size` backend parameter defaults to 8 and accepts 1–16.
+It limits the number of ready blocks per submission; a partial batch can run
+while other reads are still in flight.
+
 If the stored extent is too small, the request completes with
 `NIXL_ERR_INVALID_PARAM`. Discard a stored object after a failed WRITE
 because it may contain partial payloads. Use a reader and writer of the same
