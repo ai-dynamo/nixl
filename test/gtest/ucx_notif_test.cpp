@@ -88,6 +88,14 @@ protected:
     void
     TearDown() override {
         callback_.onPhase = nullptr;
+        if (unrelatedSend_ != nullptr) {
+            unrelatedEp_.reset();
+            static_cast<void>(waitUntil([&] {
+                sender_->progress();
+                return ucp_request_check_status(unrelatedSend_) != UCS_INPROGRESS;
+            }));
+            ucp_request_free(unrelatedSend_);
+        }
     }
 
     // UCX_ZCOPY_THRESH of the sends: the notification is sent zero-copy
@@ -174,6 +182,43 @@ protected:
     }
 
     void
+    holdUnrelatedSend() {
+        unrelated_ = std::make_unique<nixlUcxWorker>(*context_);
+        auto address = unrelated_->epAddr();
+        unrelatedEp_ = sender_->connect(address.data());
+        ASSERT_NE(nullptr, unrelatedEp_);
+        ucp_request_param_t param;
+        param.op_attr_mask = UCP_OP_ATTR_FIELD_FLAGS;
+        param.flags = UCP_AM_SEND_FLAG_EAGER;
+        unrelatedSend_ = ucp_am_send_nbx(unrelatedEp_->getEp(),
+                                         unsigned(nixl::ucx::am_cb_op_t::NOTIF_STR),
+                                         nullptr,
+                                         0,
+                                         idlePayload_.data(),
+                                         idlePayload_.size(),
+                                         &param);
+        ASSERT_TRUE(UCS_PTR_IS_PTR(unrelatedSend_));
+    }
+
+    [[nodiscard]] bool
+    unrelatedSendHeld() const {
+        return ucp_request_check_status(unrelatedSend_) == UCS_INPROGRESS;
+    }
+
+    [[nodiscard]] bool
+    transferPending() const {
+        return transfer_->hasPendingRequests();
+    }
+
+    void
+    repostTransfer(const std::string &payload) {
+        transfer_->setCallback(&callback_);
+        transfer_->setNotif(std::string(payload));
+        transfer_->init({}, *ep_);
+        ASSERT_NO_FATAL_FAILURE(flushTransfer());
+    }
+
+    void
     sendToReceiver() {
         nixlUcxReq request = nullptr;
         ASSERT_NO_FATAL_FAILURE(postData(*ep_, request));
@@ -207,9 +252,13 @@ protected:
 
     void
     postData(const nixlUcxEp &ep, nixlUcxReq &request) {
+        const nixl::ucx::sendCallback callback = transfer_->dataCallback();
         ucp_request_param_t param;
-        param.op_attr_mask = UCP_OP_ATTR_FIELD_FLAGS;
+        param.op_attr_mask =
+            UCP_OP_ATTR_FIELD_FLAGS | UCP_OP_ATTR_FIELD_CALLBACK | UCP_OP_ATTR_FIELD_USER_DATA;
         param.flags = UCP_AM_SEND_FLAG_EAGER;
+        param.cb.send = callback.function;
+        param.user_data = callback.data;
         request = ucp_am_send_nbx(ep.getEp(),
                                   unsigned(nixl::ucx::am_cb_op_t::NOTIF_STR),
                                   nullptr,
@@ -358,9 +407,12 @@ private:
     std::unique_ptr<nixlUcxWorker> receiver_;
     std::unique_ptr<nixlUcxWorker> sender_;
     std::unique_ptr<nixlUcxWorker> idle_;
+    std::unique_ptr<nixlUcxWorker> unrelated_;
     std::unique_ptr<nixlUcxEp> ep_;
     std::unique_ptr<nixlUcxEp> idleEp_;
+    std::unique_ptr<nixlUcxEp> unrelatedEp_;
     nixlUcxReq idleSend_ = nullptr;
+    nixlUcxReq unrelatedSend_ = nullptr;
     // Released before the endpoint and the worker go, also when a failed
     // assertion ends a test early: a flush in progress must not call back
     // into a destroyed transfer
@@ -499,12 +551,58 @@ TEST_F(ucxNotification, EarlierFailedDataRequestFailsWireCompletionWithoutNotifi
     ASSERT_NO_FATAL_FAILURE(appendCanceledSend());
     ASSERT_NO_FATAL_FAILURE(sendToIdleWorker());
     ASSERT_NO_FATAL_FAILURE(flushTransfer());
-    EXPECT_EQ(NIXL_ERR_REMOTE_DISCONNECT, transferStatus());
+    EXPECT_EQ(NIXL_IN_PROG, transferStatus());
+    EXPECT_EQ(callback_.events, (std::vector<event_t>{{"nixl::wire.submitted", NIXL_SUCCESS}}));
+    ASSERT_NO_FATAL_FAILURE(completeIdleSend());
+    nixl_status_t status = NIXL_IN_PROG;
+    ASSERT_TRUE(waitUntil([&] { return (status = transferStatus()) != NIXL_IN_PROG; }));
+    EXPECT_EQ(NIXL_ERR_REMOTE_DISCONNECT, status);
     EXPECT_EQ(callback_.events,
               (std::vector<event_t>{{"nixl::wire.submitted", NIXL_SUCCESS},
                                     {"nixl::wire.completed", NIXL_ERR_REMOTE_DISCONNECT},
                                     {"completed", NIXL_ERR_REMOTE_DISCONNECT}}));
+}
+
+TEST_F(ucxNotification, HeldSendToAnotherPeerDoesNotDelayTheTransfer) {
+    const std::string payload(large_payload_size, 'n');
+    ASSERT_NO_FATAL_FAILURE(createTransfer(payload, &callback_));
+    if (IsSkipped()) {
+        return;
+    }
+
+    ASSERT_NO_FATAL_FAILURE(holdUnrelatedSend());
+    ASSERT_NO_FATAL_FAILURE(sendToIdleWorker());
+    ASSERT_NO_FATAL_FAILURE(flushTransfer());
     ASSERT_NO_FATAL_FAILURE(completeIdleSend());
+    nixl_status_t status = NIXL_IN_PROG;
+    ASSERT_TRUE(waitUntil([&] {
+        progressReceiver();
+        return (status = transferStatus()) != NIXL_IN_PROG;
+    }));
+    EXPECT_EQ(NIXL_SUCCESS, status);
+    EXPECT_TRUE(unrelatedSendHeld());
+    ASSERT_NO_FATAL_FAILURE(progressUntilReceived(payload));
+}
+
+TEST_F(ucxNotification, TransferFailedOnItsDataPostsAgain) {
+    const std::string payload(large_payload_size, 'n');
+    ASSERT_NO_FATAL_FAILURE(createTransfer(payload, &callback_));
+    if (IsSkipped()) {
+        return;
+    }
+
+    ASSERT_NO_FATAL_FAILURE(appendCanceledSend());
+    ASSERT_NO_FATAL_FAILURE(flushTransfer());
+    EXPECT_EQ(NIXL_ERR_REMOTE_DISCONNECT, transferStatus());
+    EXPECT_FALSE(transferPending());
+    ASSERT_NO_FATAL_FAILURE(repostTransfer(payload));
+    nixl_status_t status = NIXL_IN_PROG;
+    ASSERT_TRUE(waitUntil([&] {
+        progressReceiver();
+        return (status = transferStatus()) != NIXL_IN_PROG;
+    }));
+    EXPECT_EQ(NIXL_SUCCESS, status);
+    ASSERT_NO_FATAL_FAILURE(progressUntilReceived(payload));
 }
 
 TEST_F(ucxNotification, DataEndingAfterTheFlushCallbackCompletesWireThenNotifies) {

@@ -532,13 +532,13 @@ UCX, before the flush behind them, `nixl::wire.completed` when that flush and ev
 or get of the post have completed, with the first failure among them, and
 `nixl::notif.sent` when the notification is posted. If handing a validated post to UCX
 fails at a put or a get, for example because the peer disconnected, only `nixl::submit`
-is recorded. UCX reports `nixl::wire.completed` from the flush's completion callback, or,
-when a put is still in flight then, as a failed rendezvous put is after its remote
-completion, from the callback of a worker flush that waits for it, on the thread that
-sees them complete: in `postXfer` if they complete at once, on the progress thread while
-it runs (`useProgThread`), and otherwise in the first call that progresses UCX after
-they complete, usually the application's status check, so without the progress thread
-its stamp includes that call's delay.
+is recorded. UCX reports `nixl::wire.completed` from the completion callback of the
+flush or of the post's last put or get to complete, as a failed rendezvous put does after
+its remote completion, on the thread that sees the last of them complete: in `postXfer`
+if all complete at once, on the progress thread while it runs (`useProgThread`), and
+otherwise in the first call that progresses UCX after they complete, usually the
+application's status check, so without the progress thread its stamp includes that
+call's delay.
 A post split across the thread-pool engine's dedicated workers (at least
 `split_batch_size` descriptors, and at least `num_threads`) reports each phase once:
 `nixl::wire.submitted` once every part is posted, and `nixl::wire.completed` once every
