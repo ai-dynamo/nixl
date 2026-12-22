@@ -903,10 +903,10 @@ public:
     }
 
     void
-    pushContext(const nixl::trace::TraceIdentity &) override {}
+    pushContext(const nixl::trace::TraceIdentity &) noexcept override {}
 
     void
-    popContext() override {}
+    popContext() noexcept override {}
 
     [[nodiscard]] std::string_view
     name() const noexcept override {

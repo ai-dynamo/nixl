@@ -23,6 +23,7 @@
 
 #include "absl/container/inlined_vector.h"
 #include "common/nixl_log.h"
+#include "tracing/core/trace_context.h"
 
 namespace nixl::trace {
 namespace {
@@ -137,6 +138,32 @@ TracerPhaseSink::recordSpan(nixl_trace_span_t span,
                                 end,
                                 span_attrs);
            });
+}
+
+void
+TracerPhaseSink::writeTraceTags(nixlSerDes &ser_des,
+                                const TraceIdentity &identity,
+                                std::string_view baggage) const {
+    encodeTraceTags(ser_des, identity, baggage);
+}
+
+std::size_t
+TracerPhaseSink::traceTagsSize(const TraceIdentity &identity,
+                               std::string_view baggage) const noexcept {
+    return encodedTraceTagsSize(identity, baggage);
+}
+
+void
+TracerPhaseSink::recordNotifReceived(nixlSerDes &ser_des, std::string_view remote_agent) noexcept {
+    const std::optional<TraceTags> tags = decodeTraceTags(ser_des);
+    if (!tags || !tags->identity.context.sampled()) {
+        return;
+    }
+    const std::array attrs{nixlBackendTraceAttr{AttributeKey::NixlRemoteAgent, remote_agent},
+                           nixlBackendTraceAttr{AttributeKey::NixlBaggage, tags->baggage}};
+    recordPhase(nixl_trace_phase_t::NOTIF_RECEIVED,
+                tags->identity,
+                std::span(attrs).first(tags->baggage.empty() ? 1 : attrs.size()));
 }
 
 } // namespace nixl::trace

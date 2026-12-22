@@ -16,6 +16,7 @@
  */
 
 #include "worker/nixl/nixl_worker.h"
+#include "worker/nixl/nixl_transfer_cleanup.h"
 #include <algorithm>
 #include <cassert>
 #include <cctype>
@@ -34,6 +35,7 @@
 #include <sstream>
 #include "utils/neuron.h"
 #include "utils/memos_key.h"
+#include "utils/memos_pipeline.h"
 #include "utils/scope_guard.h"
 #include "utils/utils.h"
 #include <unistd.h>
@@ -55,7 +57,9 @@ resolveVramSegment() {
 #if HAVE_CUDA || HAVE_ROCM
     return VRAM_SEG;
 #else
-    if (neuronCoreCount() > 0) return VRAM_SEG;
+    if (neuronCoreCount() > 0) {
+        return VRAM_SEG;
+    }
     std::cerr << "VRAM not supported without CUDA, ROCm or Neuron" << std::endl;
     std::exit(EXIT_FAILURE);
 #endif
@@ -137,7 +141,6 @@ initCudaContext() {
     CHECK_CUDA_ERROR(cudaFree(nullptr), "Failed to create CUDA context");
 }
 #endif
-
 xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices)
     : xferBenchWorker(),
       default_rng_(getRandomSeed()) {
@@ -1201,6 +1204,10 @@ xferBenchNixlWorker::ensureFileHasConsistencyData(const GusliDeviceConfig &devic
 /** Allocate and register memory descriptors for each thread. */
 std::vector<std::vector<xferBenchIOV>>
 xferBenchNixlWorker::allocateMemory(int num_threads) {
+    if (num_threads < 1) {
+        std::cerr << "Invalid worker count for buffer allocation" << std::endl;
+        return {};
+    }
     std::vector<std::vector<xferBenchIOV>> iov_lists;
     size_t i, buffer_size, num_devices = 0;
     nixl_opt_args_t opt_args;
@@ -1209,6 +1216,10 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
         num_devices = xferBenchConfig::num_initiator_dev;
     } else if (isTarget()) {
         num_devices = xferBenchConfig::num_target_dev;
+    }
+    if (num_devices == 0) {
+        std::cerr << "No devices available for buffer allocation" << std::endl;
+        return {};
     }
     buffer_size = xferBenchConfig::total_buffer_size / (num_devices * num_threads);
 
@@ -1261,14 +1272,16 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
         // even when all clients specify the same location-randomization seed.
         // Generate only at registration; prepopulation and reads reuse these IOVs.
         std::random_device key_entropy;
-        size_t max_batch = xferBenchConfig::max_batch_size;
+        const size_t keys_per_thread = xferBenchConfig::memos_keys_per_thread != 0 ?
+            xferBenchConfig::memos_keys_per_thread :
+            xferBenchConfig::max_batch_size;
         size_t total_keys = 0;
         for (int list_idx = 0; list_idx < num_threads; list_idx++) {
             std::vector<xferBenchIOV> iov_list;
             for (i = 0; i < num_devices; i++) {
-                for (size_t b = 0; b < max_batch; b++) {
-                    int dev_id =
-                        static_cast<int>(list_idx * num_devices * max_batch + i * max_batch + b);
+                for (size_t b = 0; b < keys_per_thread; b++) {
+                    int dev_id = static_cast<int>(list_idx * num_devices * keys_per_thread +
+                                                  i * keys_per_thread + b);
                     auto basic_desc =
                         initBasicDescObj(buffer_size, dev_id, nixlbench::makeMemosKey(key_entropy));
                     if (basic_desc) {
@@ -1282,8 +1295,8 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
             remote_iovs.push_back(iov_list);
         }
         std::cout << "DOCA_MEMOS: Registered " << total_keys << " keys across " << num_threads
-                  << " threads x " << num_devices << " devices x " << max_batch << " batch"
-                  << std::endl;
+                  << " threads x " << num_devices << " devices x " << keys_per_thread
+                  << " keys/device" << std::endl;
     } else if (xferBenchConfig::isObjStorageBackend()) {
         buffer_size = xferBenchConfig::max_block_size;
 
@@ -2108,25 +2121,29 @@ postSlot(nixlAgent *agent, xferBenchStats &thread_stats, slotState &slot) {
     return NIXL_SUCCESS;
 }
 
+// Reuse the same release deadline across all requests in a cleanup pass.
+static constexpr auto cleanup_drain_timeout = std::chrono::seconds(10);
+
+static void
+releaseSlotHandles(nixlAgent *agent,
+                   slotState &slot,
+                   std::chrono::steady_clock::time_point deadline) {
+    if (!nixlbench::releaseTransferHandles(
+            *agent, slot.req, slot.prep_local_dlist, slot.prep_remote_dlist, deadline)) {
+        // Returning would let the caller deregister or free buffers still owned by the backend.
+        std::cerr << "Could not release a transfer request or its descriptors; "
+                  << "exiting before buffer teardown" << std::endl;
+        std::_Exit(EXIT_FAILURE);
+    }
+    slot.in_flight = false;
+}
+
 // Tear down the request and (if --reregister_mem) the registration so the
 // next prepareSlot exercises the full lifecycle.
 static nixl_status_t
 recycleSlot(nixlAgent *agent, nixlBackendH *backend_engine, slotState &slot) {
-    if (slot.req) {
-        agent->releaseXferReq(slot.req);
-        slot.req = nullptr;
-    }
-    if (xferBenchConfig::prepared_xfer) {
-        if (slot.prep_local_dlist) {
-            agent->releasedDlistH(slot.prep_local_dlist);
-            slot.prep_local_dlist = nullptr;
-        }
-        if (slot.prep_remote_dlist) {
-            agent->releasedDlistH(slot.prep_remote_dlist);
-            slot.prep_remote_dlist = nullptr;
-        }
-        slot.indices.clear();
-    }
+    releaseSlotHandles(agent, slot, std::chrono::steady_clock::now() + cleanup_drain_timeout);
+    slot.indices.clear();
     if (xferBenchConfig::reregister_mem && slot.registered) {
         nixl_status_t rc =
             deregisterIterationMem(agent, slot.local_iov, slot.remote_iov, backend_engine);
@@ -2138,39 +2155,90 @@ recycleSlot(nixlAgent *agent, nixlBackendH *backend_engine, slotState &slot) {
     return NIXL_SUCCESS;
 }
 
-static constexpr nixlTime::us_t cleanup_drain_timeout_us = 10'000'000;
-
-// Teardown for early-exit / error paths. Waits a bounded time for in-flight
-// requests, and leaves a slot untouched if the agent refuses to release its
-// request, so nothing an active transfer still uses is freed.
 static void
 cleanupSlots(nixlAgent *agent, nixlBackendH *backend_engine, std::vector<slotState> &slots) {
-    const nixlTime::us_t deadline = nixlTime::getUs() + cleanup_drain_timeout_us;
+    const auto deadline = std::chrono::steady_clock::now() + cleanup_drain_timeout;
     for (auto &slot : slots) {
-        if (slot.req) {
-            while (slot.in_flight && agent->getXferStatus(slot.req) == NIXL_IN_PROG &&
-                   nixlTime::getUs() < deadline) {}
-            nixl_status_t rc = agent->releaseXferReq(slot.req);
-            if (rc != NIXL_SUCCESS) {
-                std::cerr << "Could not release a transfer request, leaving it and its memory: "
-                          << nixlEnumStrings::statusStr(rc) << std::endl;
-                continue;
-            }
-            slot.req = nullptr;
-            slot.in_flight = false;
-        }
-        if (slot.prep_local_dlist) {
-            agent->releasedDlistH(slot.prep_local_dlist);
-            slot.prep_local_dlist = nullptr;
-        }
-        if (slot.prep_remote_dlist) {
-            agent->releasedDlistH(slot.prep_remote_dlist);
-            slot.prep_remote_dlist = nullptr;
-        }
+        releaseSlotHandles(agent, slot, deadline);
         if (xferBenchConfig::reregister_mem && slot.registered) {
             deregisterIterationMem(agent, slot.local_iov, slot.remote_iov, backend_engine);
             slot.registered = false;
         }
+    }
+}
+
+// Cycle through the configured key banks with the usual transfer timing and stop flag.
+static int
+execMemosKeyPoolLoop(nixlAgent *agent,
+                     nixlBackendH *backend_engine,
+                     const nixl_xfer_op_t op,
+                     const std::string &target,
+                     nixl_opt_args_t &params,
+                     const int num_iter,
+                     const int descriptor_depth,
+                     xferBenchStats &thread_stats,
+                     const std::vector<xferBenchIOV> &local_iov,
+                     const std::vector<xferBenchIOV> &remote_iov,
+                     const std::atomic<int> *terminate_ptr) {
+    const size_t batch = xferBenchConfig::max_batch_size;
+    const size_t keys = xferBenchConfig::memos_keys_per_thread;
+    if (local_iov.size() != keys || remote_iov.size() != keys) {
+        std::cerr << "DOCA_MEMOS: key-pool descriptor count mismatch" << std::endl;
+        return -1;
+    }
+    const auto cancelled = [&] { return terminate_ptr && terminate_ptr->load(); };
+    if (cancelled()) {
+        return -1;
+    }
+
+    // Prepare one request per disjoint batch of keys. Working-set size and
+    // the number of batches in flight are configured independently.
+    std::vector<slotState> banks;
+    auto cleanup = make_scope_guard([&] { cleanupSlots(agent, backend_engine, banks); });
+    try {
+        banks.resize(keys / batch);
+        for (size_t bank = 0; bank < banks.size(); ++bank) {
+            if (cancelled()) {
+                return -1;
+            }
+            auto &slot = banks[bank];
+            const size_t offset = bank * batch;
+            slot.local_iov.assign(local_iov.begin() + offset, local_iov.begin() + offset + batch);
+            slot.remote_iov.assign(remote_iov.begin() + offset,
+                                   remote_iov.begin() + offset + batch);
+            if (prepareSlot(agent, backend_engine, op, target, params, thread_stats, slot) !=
+                NIXL_SUCCESS) {
+                return -1;
+            }
+        }
+        if (cancelled()) {
+            return -1;
+        }
+        const bool success = nixlbench::runMemosPipeline(
+            banks.size(),
+            xferBenchConfig::pipeline_depth,
+            num_iter,
+            [&](size_t bank) { return postSlot(agent, thread_stats, banks[bank]) == NIXL_SUCCESS; },
+            [&](size_t bank) {
+                auto &slot = banks[bank];
+                const auto rc = agent->getXferStatus(slot.req);
+                if (rc == NIXL_IN_PROG) {
+                    return nixlbench::MemosBatchStatus::pending;
+                }
+                if (rc != NIXL_SUCCESS) {
+                    return nixlbench::MemosBatchStatus::error;
+                }
+                thread_stats.transfer_duration.add(nixlTime::getUs() - slot.post_ts);
+                slot.in_flight = false;
+                return nixlbench::MemosBatchStatus::complete;
+            },
+            cancelled,
+            xferBenchConfig::memos_reuse_local);
+        return success ? 0 : -1;
+    }
+    catch (const std::exception &error) {
+        std::cerr << "MEMOS worker transfer failed: " << error.what() << std::endl;
+        return -1;
     }
 }
 
@@ -2319,36 +2387,60 @@ execTransfer(nixlAgent *agent,
              const int descriptor_depth,
              xferBenchStats &stats,
              std::atomic<int> *terminate_ptr = nullptr) {
+    if (xferBenchConfig::backend == XFERBENCH_BACKEND_DOCA_MEMOS &&
+        (num_threads <= 0 || local_iovs.size() != static_cast<size_t>(num_threads) ||
+         remote_iovs.size() != static_cast<size_t>(num_threads))) {
+        std::cerr << "MEMOS per-worker descriptor lists do not match the requested worker count"
+                  << std::endl;
+        return -1;
+    }
     int ret = 0;
     stats.clear();
-
     xferBenchTimer total_timer;
 #pragma omp parallel num_threads(num_threads)
     {
         xferBenchStats thread_stats;
-        thread_stats.reserve(num_iter);
         const int tid = omp_get_thread_num();
+        const bool team_matches = xferBenchConfig::backend != XFERBENCH_BACKEND_DOCA_MEMOS ||
+            omp_get_num_threads() == num_threads;
+        if (!team_matches && tid == 0) {
+            std::cerr << "MEMOS did not obtain the requested worker count" << std::endl;
+        }
         const auto &local_iov = local_iovs[tid];
         const auto &remote_iov = remote_iovs[tid];
 
         // Setup transfer parameters
         nixl_opt_args_t params;
-        std::string target = xferBenchConfig::isStorageBackend() ? "initiator" : "target";
-        if (!xferBenchConfig::isStorageBackend()) {
-            params.notif = "0xBEEF";
+        std::string target;
+        bool setup_ready = true;
+        try {
+            thread_stats.reserve(num_iter);
+            target = xferBenchConfig::isStorageBackend() ? "initiator" : "target";
+            if (!xferBenchConfig::isStorageBackend()) {
+                params.notif = "0xBEEF";
+            }
+        }
+        catch (const std::exception &error) {
+            std::cerr << "MEMOS worker setup failed: " << error.what() << std::endl;
+            setup_ready = false;
         }
 
-        int result = execTransferLoop(agent,
-                                      backend_engine,
-                                      op,
-                                      target,
-                                      params,
-                                      num_iter,
-                                      descriptor_depth,
-                                      thread_stats,
-                                      local_iov,
-                                      remote_iov,
-                                      terminate_ptr);
+        int result = -1;
+        if (team_matches && setup_ready) {
+            const auto loop = xferBenchConfig::memos_keys_per_thread != 0 ? execMemosKeyPoolLoop :
+                                                                            execTransferLoop;
+            result = loop(agent,
+                          backend_engine,
+                          op,
+                          target,
+                          params,
+                          num_iter,
+                          descriptor_depth,
+                          thread_stats,
+                          local_iov,
+                          remote_iov,
+                          terminate_ptr);
+        }
 
         // Stop the other threads instead of letting each report the same fault.
         if (result != 0 && terminate_ptr) [[unlikely]] {
@@ -2736,7 +2828,10 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            local_iovs,
                            remote_iovs,
                            NIXL_WRITE,
-                           plan.descriptor_depth,
+                           xferBenchConfig::memos_keys_per_thread != 0 ?
+                               static_cast<int>(xferBenchConfig::memos_keys_per_thread /
+                                                xferBenchConfig::max_batch_size) :
+                               plan.descriptor_depth,
                            xferBenchConfig::num_threads,
                            plan.descriptor_depth,
                            prepop_stats,
@@ -2756,7 +2851,10 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            local_iovs,
                            remote_iovs,
                            NIXL_READ,
-                           plan.descriptor_depth,
+                           xferBenchConfig::memos_keys_per_thread != 0 ?
+                               static_cast<int>(xferBenchConfig::memos_keys_per_thread /
+                                                xferBenchConfig::max_batch_size) :
+                               plan.descriptor_depth,
                            xferBenchConfig::num_threads,
                            plan.descriptor_depth,
                            verify_stats,
