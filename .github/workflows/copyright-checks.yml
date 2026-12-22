@@ -5,15 +5,26 @@ on:
 
 jobs:
   copyright-checks:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
+      runs-on: ubuntu-24.04
+      timeout-minutes: 10
+      container:
+        image: ghcr.io/ai-dynamo/dynamo/helm-tester:0.1.1
+        options: --tty
+        volumes:
+        - ${{ github.workspace }}:/workspace
+      permissions:
+        contents: read
+        packages: read
+      steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
-          persist-credentials: false
-      - name: Validate SPDX headers
-        run: bash .github/workflows/copyright-check.sh
+        # Allowlist both variants of the mounted source directory.
+      - run: git config --global --add safe.directory /__w/dynamo/dynamo
+      - run: git config --global --add safe.directory /workspace
+      - run: /workspace/.github/workflows/copyright-check.sh
+        shell: bash
+        env:
+          NVBUILD_VERBOSITY: DETAILED
         timeout-minutes: 2
+        working-directory: /workspace
