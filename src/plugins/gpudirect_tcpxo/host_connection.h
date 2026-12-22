@@ -157,6 +157,9 @@ public:
     nixl_status_t
     checkXfer(absl::Duration slowness_threshold, absl::Duration timeout_threshold);
 
+    void
+    Reset();
+
     inline void
     MarkStarted() {
         start_time_ = absl::Now();
@@ -247,10 +250,8 @@ public:
         completed_requests_++;
     }
 
-    inline void
-    MarkXferActive() {
-        post_active_ = true;
-    }
+    void
+    MarkXferActive();
 
     virtual void
     MarkXferInactive(nixl_status_t last_post_result) {

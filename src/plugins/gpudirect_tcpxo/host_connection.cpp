@@ -103,6 +103,15 @@ nixlTcpxoDxsOp::checkXfer(absl::Duration slowness_threshold, absl::Duration time
     return *completion_status_;
 }
 
+void
+nixlTcpxoDxsOp::Reset() {
+    dxs_op_.reset();
+    completion_status_ = std::nullopt;
+    start_time_ = absl::InfinitePast();
+    end_time_ = absl::InfinitePast();
+    current_slowness_threshold_ = absl::ZeroDuration();
+}
+
 nixlTcpxoBackendReqH::nixlTcpxoBackendReqH(const nixl_xfer_op_t op_type,
                                            HostConnection &connection,
                                            std::vector<nixlTcpxoDxsOp> ops,
@@ -133,6 +142,16 @@ nixlTcpxoTargetReqH::nixlTcpxoTargetReqH(const nixl_xfer_op_t op_type,
                                          std::optional<std::string> notification)
     : nixlTcpxoBackendReqH(op_type, connection, std::move(ops), std::move(notification)) {
     MarkXferActive();
+}
+
+void
+nixlTcpxoBackendReqH::MarkXferActive() {
+    if (last_post_result_ != NIXL_ERR_NOT_POSTED) {
+        for (auto &op : ops_) {
+            op.Reset();
+        }
+    }
+    post_active_ = true;
 }
 
 void

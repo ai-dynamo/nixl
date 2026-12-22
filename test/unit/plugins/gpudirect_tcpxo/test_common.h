@@ -46,7 +46,8 @@ namespace test {
         ConnectionCallback absl_nonnull conn_cb = [](...) {},
         DisconnectionCallback absl_nonnull disc_cb = [](...) {},
         NotificationCallback absl_nonnull notif_cb = [](...) {},
-        DxsAddressExchangeCallback absl_nonnull dxs_cb = [](...) {}) {
+        DxsAddressExchangeCallback absl_nonnull dxs_cb = [](...) {},
+        bool track_send_status = false) {
         return std::make_unique<ControlChannel>(
             "lo",
             kHeartbeatSendPeriod,
@@ -82,7 +83,8 @@ namespace test {
                         }
                     },
                     event);
-            });
+            },
+            track_send_status);
     }
 
     class MockListenSocket : public dxs::ListenSocketInterface {
