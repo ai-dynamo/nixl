@@ -183,25 +183,29 @@ get(const memViewElem &dst,
     size_t size,
     unsigned channel_id,
     uint64_t flags,
-    xferStatusH *status) {
+    xferStatusH *status_h) {
     if (!src.mvh || !dst.mvh) {
         return NIXL_ERR_INVALID_PARAM;
     }
     const auto *remote = detail::asDeviceMemView(src.mvh);
     const auto *local = detail::asDeviceMemView(dst.mvh);
-    const auto execution_mode = detail::executionMode<mode>(*remote);
-    if (execution_mode != exec_mode_t::GPUNETIO_DIRECT) {
-        return NIXL_ERR_NOT_SUPPORTED;
+    const memViewElem backend_dst{local->backend_memview, dst.index, dst.offset};
+    const memViewElem backend_src{remote->backend_memview, src.index, src.offset};
+
+    // The source decides: it is the view that names the peer.
+    const exec_mode_t execution_mode = detail::executionMode<mode>(*remote);
+    nixl_status_t status;
+    if (execution_mode != exec_mode_t::PROXY && execution_mode != exec_mode_t::GPUNETIO_DIRECT) {
+        status = NIXL_ERR_NOT_SUPPORTED;
+    } else if (local->execution_mode != execution_mode) {
+        status = NIXL_ERR_INVALID_PARAM;
+    } else if (execution_mode == exec_mode_t::PROXY) {
+        status = proxy::get<level>(backend_dst, backend_src, size, channel_id, flags, status_h);
+    } else {
+        status = gpunetio::get<level>(backend_dst, backend_src, size, channel_id, flags, status_h);
     }
-    if (local->execution_mode != execution_mode) {
-        return NIXL_ERR_INVALID_PARAM;
-    }
-    return gpunetio::get<level>({local->backend_memview, dst.index, dst.offset},
-                                {remote->backend_memview, src.index, src.offset},
-                                size,
-                                channel_id,
-                                flags,
-                                status);
+    detail::writeExecutionMode<level, mode>(status_h, status, execution_mode);
+    return status;
 }
 
 template<level_t level, exec_mode_t mode>
