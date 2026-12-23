@@ -253,6 +253,12 @@ protected:
         return sglEnabled_;
     }
 
+    // UCX takes strides for the local blocks of an SGL entry, not for the remote ones
+    [[nodiscard]] bool
+    isSglStrided() const noexcept {
+        return sglStrides_;
+    }
+
     virtual void
     appendNotif(std::string &&remote_name, std::string &&msg);
 
@@ -334,6 +340,7 @@ private:
     std::string workerAddr;
     mutable std::atomic<size_t> sharedWorkerIndex_;
     const bool sglEnabled_;
+    const bool sglStrides_;
     const bool deviceApiEnabled_;
     nixlBackendTraceSink *const traceSink_;
 
