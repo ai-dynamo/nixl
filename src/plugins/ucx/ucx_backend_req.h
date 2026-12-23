@@ -336,7 +336,8 @@ private:
     void
     flushCompleted(ucs_status_t status) {
         recordFailure(status);
-        if (wireState_.fetch_or(flush_done, std::memory_order_acq_rel) & data_done) {
+        if (needsCallbacks() &&
+            (wireState_.fetch_or(flush_done, std::memory_order_acq_rel) & data_done)) {
             completeWire();
         }
     }

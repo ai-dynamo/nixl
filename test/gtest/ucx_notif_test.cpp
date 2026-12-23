@@ -1043,11 +1043,7 @@ TEST_F(ucxNotification, ReleaseRacingTheFlushCallbackWaitsForIt) {
     proceed = true;
     callback.join();
     const bool finished = waitUntil([&] { return released.load(); });
-    if (finished) {
-        release.join();
-    } else {
-        release.detach();
-    }
+    release.join();
     ASSERT_TRUE(entered);
     EXPECT_FALSE(released_early);
     ASSERT_TRUE(finished);
