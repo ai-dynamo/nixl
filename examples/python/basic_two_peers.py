@@ -24,7 +24,7 @@ def parse_args():
         "NIXL_ETCD_ENDPOINTS is set, in which case metadata goes through etcd.",
     )
     parser.add_argument("--port", type=int, default=5555)
-    parser.add_argument("--use_cuda", type=bool, default=False)
+    parser.add_argument("--use_cuda", action="store_true")
     parser.add_argument(
         "--mode",
         type=str,
