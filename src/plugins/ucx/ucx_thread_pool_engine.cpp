@@ -215,13 +215,18 @@ nixl_status_t
 nixlUcxChunkBackendReqH::status() {
     // Read before the shared status: a failed chunk stores its status before it decrements
     const bool last = sharedState_->pendingReqs.load() == 1;
-    // First check if entire request was cancelled or failed
+    // The requests of this chunk may still use the buffers after another chunk
+    // failed or the request was released, so they must complete first
+    const nixl_status_t ret = nixlUcxBackendReqH::status();
+    if (ret == NIXL_IN_PROG) {
+        return NIXL_IN_PROG;
+    }
+
     const nixl_status_t status = sharedState_->status.load();
     if (status != NIXL_SUCCESS) {
         return status;
     }
 
-    const nixl_status_t ret = nixlUcxBackendReqH::status();
     if ((ret != NIXL_SUCCESS) || (this != &sharedState_->chunks.front()) ||
         sharedState_->notif.empty()) {
         return ret;
@@ -250,6 +255,15 @@ public:
     [[nodiscard]] size_t
     getNumChunks() const noexcept {
         return sharedState_ ? sharedState_->chunks.size() : 0;
+    }
+
+    // Room for the data requests of each chunk of count descriptors
+    void
+    reserveChunks(size_t count) {
+        const size_t num_chunks = getNumChunks();
+        for (nixlUcxChunkBackendReqH &chunk : sharedState_->chunks) {
+            chunk.reserve((count + num_chunks - 1) / num_chunks);
+        }
     }
 
     void
@@ -505,6 +519,9 @@ nixlUcxThreadPoolEngine::prepXfer(const nixl_xfer_op_t &operation,
         comp_handle->getSgl().emplace(local, remote, comp_handle->getWorkerId(), true);
     }
 #endif
+    if (!isSglEnabled()) {
+        comp_handle->reserveChunks(batch_size);
+    }
     NIXL_TRACE << "created " << *comp_handle;
     handle = comp_handle.release();
     return NIXL_SUCCESS;

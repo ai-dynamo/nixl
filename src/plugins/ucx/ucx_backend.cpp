@@ -533,7 +533,8 @@ nixl_status_t nixlUcxEngine::prepXfer (const nixl_xfer_op_t &operation,
 
     const size_t worker_id = getSharedWorkerId(opt_args);
     /* TODO: try to get from a pool first */
-    handle = new nixlUcxBackendReqH(getSharedWorker(worker_id).get());
+    const auto int_handle = new nixlUcxBackendReqH(getSharedWorker(worker_id).get());
+    handle = int_handle;
 
 #ifdef HAVE_UCX_SGL_API
     if (sglEnabled_) {
@@ -541,6 +542,7 @@ nixl_status_t nixlUcxEngine::prepXfer (const nixl_xfer_op_t &operation,
     }
 #endif
 
+    int_handle->reserve(local.descCount());
     return NIXL_SUCCESS;
 }
 
@@ -651,7 +653,7 @@ nixlUcxEngine::sendXferSgl(nixl_xfer_op_t operation,
 
     nixlUcxReq req;
     const nixl_status_t post_ret = sgl->post(operation, *ep, req, offset, count);
-    if (int_handle->append(post_ret, req) != NIXL_SUCCESS) {
+    if (!int_handle->track(post_ret, req)) {
         return post_ret;
     }
 
@@ -685,9 +687,6 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
     auto &ep = conn->getEp(worker_id);
     int_handle->init(conn, *ep);
 
-    nixl_status_t status = NIXL_SUCCESS;
-    nixlUcxReq pending_req = nullptr;
-
     for (size_t i = start_idx; i < end_idx; ++i) {
         void *laddr = (void *)local[i].addr;
         size_t lsize = local[i].len;
@@ -702,28 +701,9 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
         const nixl_status_t ret = operation == NIXL_READ ?
             ep->read(raddr, rmd->getRkey(worker_id), laddr, lmd->mem, lsize, req) :
             ep->write(laddr, lmd->mem, raddr, rmd->getRkey(worker_id), lsize, req);
-
-        if (ret == NIXL_IN_PROG) {
-            if (pending_req != nullptr) [[likely]] {
-                ucp_request_free(pending_req);
-            }
-            pending_req = req;
-        } else if (ret != NIXL_SUCCESS) {
-            status = ret;
-            if (pending_req != nullptr) {
-                ucp_request_free(pending_req);
-                pending_req = nullptr;
-            }
+        if (!int_handle->track(ret, req)) [[unlikely]] {
             break;
         }
-    }
-
-    if (status == NIXL_SUCCESS && pending_req) {
-        status = NIXL_IN_PROG;
-    }
-
-    if (int_handle->append(status, pending_req) != NIXL_SUCCESS) {
-        return status;
     }
 
     /*
