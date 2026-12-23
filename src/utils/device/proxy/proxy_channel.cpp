@@ -73,17 +73,18 @@ proxyChannel::submitRecord(proxyTransport &transport,
     }
 
     // An atomic add has no source, so its local descriptor is not set.
-    if (prepared_submission.opcode == nixl_proxy_opcode_t::PUT) {
-        NIXL_DEBUG << "proxyChannel::submitRecord: PUT op_idx=" << submission.op_idx
-                   << " channel=" << id_ << " peer=" << peer << " local_addr=" << std::hex
-                   << prepared_submission.local.addr
-                   << " remote_addr=" << prepared_submission.remote.addr << std::dec
-                   << " size=" << prepared_submission.size;
-    } else {
+    if (prepared_submission.opcode == nixl_proxy_opcode_t::ATOMIC_ADD) {
         NIXL_DEBUG << "proxyChannel::submitRecord: ATOMIC_ADD op_idx=" << submission.op_idx
                    << " channel=" << id_ << " peer=" << peer << " remote_addr=" << std::hex
                    << prepared_submission.remote.addr << std::dec
                    << " value=" << prepared_submission.value;
+    } else {
+        NIXL_DEBUG << "proxyChannel::submitRecord: "
+                   << (prepared_submission.opcode == nixl_proxy_opcode_t::GET ? "GET" : "PUT")
+                   << " op_idx=" << submission.op_idx << " channel=" << id_ << " peer=" << peer
+                   << " local_addr=" << std::hex << prepared_submission.local.addr
+                   << " remote_addr=" << prepared_submission.remote.addr << std::dec
+                   << " size=" << prepared_submission.size;
     }
 
     status = transport.submit(prepared_submission, inflight.backend_request);
