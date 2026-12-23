@@ -89,6 +89,9 @@ for dtype in bf16 fp8 nvfp4; do
         timeout 600 "${EP_PYTHON}" tests/elastic/test_zero_copy.py --dtype "$dtype"
 done
 
+# 6. Short direct BF16 expansion with caller-provided combine output
+run_runtime_ep_test --plan '[[0,1],[0,1,2,3]]' --dtype bf16 --with-out
+
 # TODO: once the test can split the node into 2 domains of 2 GPUs (2x2, hybrid mode), keep tests 1-2 and:
 #   3. Direct/hybrid topology coverage: 2x2, default plan
 #      [[0,1,2,3],[0,1],[0,1,2,3],[0,2],[0,1,2,3],[1,3],[0,1,2,3],[2,3],[0,1,2,3],[0],[0,1,2,3]]
