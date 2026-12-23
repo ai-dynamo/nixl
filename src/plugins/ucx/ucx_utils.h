@@ -18,8 +18,10 @@
 #define NIXL_SRC_UTILS_UCX_UCX_UTILS_H
 
 #include <atomic>
+#include <list>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <type_traits>
 
@@ -31,7 +33,7 @@ extern "C" {
 
 #include "rkey.h"
 #include "ucx_enums.h"
-#include "memory_policy.h"
+#include "ucx_mem.h"
 
 enum class nixl_ucx_vram_memtype_hint_t {
     AUTO,
@@ -68,7 +70,6 @@ using amSendStatus = std::atomic<nixl_status_t>;
 } // namespace nixl::ucx
 
 class nixlBackendReqCallback;
-class nixlUcxMem;
 
 class nixlUcxEp {
 private:
@@ -128,12 +129,12 @@ public:
     read(uint64_t raddr,
          const nixl::ucx::rkey &rkey,
          void *laddr,
-         nixlUcxMem &mem,
+         ucp_mem_h memh,
          size_t size,
          nixlUcxReq &req);
     [[nodiscard]] nixl_status_t
     write(void *laddr,
-          const nixlUcxMem &mem,
+          ucp_mem_h memh,
           uint64_t raddr,
           const nixl::ucx::rkey &rkey,
           size_t size,
@@ -170,37 +171,12 @@ public:
     }
 };
 
-class nixlUcxMem {
-private:
-    void *base = nullptr;
-    size_t size = 0;
-    ucp_mem_h memh = nullptr;
-
-public:
-    [[nodiscard]] ucp_mem_h
-    getMemh() const noexcept {
-        return memh;
-    }
-
-    [[nodiscard]] void *
-    getBase() const noexcept {
-        return base;
-    }
-
-    [[nodiscard]] size_t
-    getSize() const noexcept {
-        return size;
-    }
-
-    friend class nixlUcxWorker;
-    friend class nixlUcxContext;
-    friend class nixlUcxEp;
-};
-
 class nixlUcxContext {
 private:
     /* Local UCX stuff */
     std::unique_ptr<ucp_context, void (*)(ucp_context_h)> ctx{nullptr, &ucp_cleanup};
+    // Iterators stay valid until deregistration. Destroy all mappings before ucp_cleanup.
+    std::list<nixl::ucx::mem> registrations_;
     std::optional<ucs_memory_type_t> requiredDeviceMemoryType_;
     const nixl::ucx::mt_mode_t mtType_;
     const unsigned ucpVersion_;
@@ -242,12 +218,15 @@ public:
     }
 
     /* Memory management */
-    int
-    memReg(void *addr, size_t size, nixlUcxMem &mem, nixl_mem_t nixl_mem_type);
-    [[nodiscard]] std::string
-    packRkey(nixlUcxMem &mem);
+    using mem_handle_t = std::list<nixl::ucx::mem>::const_iterator;
+
+    // Serialize memReg() and memDereg() on the same context. The agent holds its
+    // write lock in STRICT and RW modes. Direct callers and applications using
+    // NIXL_THREAD_SYNC_NONE must provide their own synchronization.
+    [[nodiscard]] mem_handle_t
+    memReg(void *addr, size_t size, nixl_mem_t nixl_mem_type);
     void
-    memDereg(nixlUcxMem &mem);
+    memDereg(mem_handle_t mem);
 
     void
     warnAboutHardwareSupportMismatch() const;
@@ -310,7 +289,7 @@ public:
 
     /* GPU signal management */
     void
-    prepGpuSignal(const nixlUcxMem &mem, void *signal) const;
+    prepGpuSignal(const nixl::ucx::mem &mem, void *signal) const;
 
     [[nodiscard]] ucp_worker_h
     get() const noexcept {

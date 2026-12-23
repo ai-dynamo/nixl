@@ -30,7 +30,6 @@
 #include "tracing/backend_trace.h"
 
 #include <array>
-#include <absl/cleanup/cleanup.h>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -250,6 +249,11 @@ nixlUcxEngine::~nixlUcxEngine() {
     tlsSharedWorkerMap().erase(this);
 }
 
+void
+nixlUcxEngine::prepareShutdown() noexcept {
+    shuttingDown_ = true;
+}
+
 /****************************************
  * Connection management
 *****************************************/
@@ -320,17 +324,7 @@ nixlUcxEngine::registerMem(const nixlBlobDesc &mem,
                 return status;
             }
         }
-        auto priv = std::make_unique<nixlUcxPrivateMetadata>();
-        if (uc->memReg(reinterpret_cast<void *>(mem.addr), mem.len, priv->mem, nixl_mem) != 0) {
-            return NIXL_ERR_BACKEND;
-        }
-        auto rollback = absl::MakeCleanup([&]() noexcept { uc->memDereg(priv->mem); });
-        priv->rkeyStr = uc->packRkey(priv->mem);
-        if (priv->rkeyStr.empty()) {
-            return NIXL_ERR_BACKEND;
-        }
-        std::move(rollback).Cancel();
-        out = priv.release();
+        out = new nixlUcxPrivateMetadata(*uc, mem, nixl_mem);
         return NIXL_SUCCESS;
     }
     catch (const std::exception &error) {
@@ -339,10 +333,13 @@ nixlUcxEngine::registerMem(const nixlBlobDesc &mem,
     }
 }
 
-nixl_status_t nixlUcxEngine::deregisterMem (nixlBackendMD* meta)
-{
-    nixlUcxPrivateMetadata *priv = (nixlUcxPrivateMetadata*) meta;
-    uc->memDereg(priv->mem);
+nixl_status_t
+nixlUcxEngine::deregisterMem(nixlBackendMD *meta) {
+    auto *priv = static_cast<nixlUcxPrivateMetadata *>(meta);
+    // Worker cleanup can still use the mapping. The context outlives all workers.
+    if (!shuttingDown_) {
+        uc->memDereg(priv->registration_);
+    }
     delete priv;
     return NIXL_SUCCESS;
 }
@@ -412,7 +409,7 @@ nixlUcxEngine::loadLocalMD (nixlBackendMD* input,
                             nixlBackendMD* &output)
 {
     nixlUcxPrivateMetadata* input_md = (nixlUcxPrivateMetadata*) input;
-    return internalMDHelper(input_md->rkeyStr, localAgent, output);
+    return internalMDHelper(input_md->get(), localAgent, output);
 }
 
 // To be cleaned up
@@ -700,8 +697,8 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
 
         nixlUcxReq req;
         const nixl_status_t ret = operation == NIXL_READ ?
-            ep->read(raddr, rmd->getRkey(worker_id), laddr, lmd->mem, lsize, req) :
-            ep->write(laddr, lmd->mem, raddr, rmd->getRkey(worker_id), lsize, req);
+            ep->read(raddr, rmd->getRkey(worker_id), laddr, lmd->getMemh(), lsize, req) :
+            ep->write(laddr, lmd->getMemh(), raddr, rmd->getRkey(worker_id), lsize, req);
 
         if (ret == NIXL_IN_PROG) {
             if (pending_req != nullptr) [[likely]] {
