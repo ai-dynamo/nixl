@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Python callbacks through real Manager, NSClient and NIXL/UCX."""
 
+import ctypes
 import threading
 
 import nixl_store as ns
@@ -62,8 +63,6 @@ def test_explicit_callback_real_store(real_store, cpu_copy):
 
 
 def test_explicit_failure_real_store_keeps_session_usable(real_store):
-    import ctypes
-
     store = ns.Connector.connect(real_store, b"callback-failure")
 
     def partial(dst, src, size):
@@ -114,5 +113,75 @@ def test_async_callback_rejection_preserves_real_store(real_store, cpu_copy):
         store.register_copy_fn(cpu, cpu, None)
         assert store.get(b"key", buffer).status == ns.Status.COMPLETED
         assert called == ["previous"]
+    finally:
+        store.close()
+
+
+def test_write_batch_callback_failure_and_same_client_retry_real_store(
+    real_store, cpu_copy
+):
+    store = ns.Connector.connect(real_store, b"callback-batch-failure")
+
+    def copy(dst, src, size):
+        if ctypes.string_at(src.ptr, size) == b"middle":
+            ctypes.memmove(dst.ptr, src.ptr, 2)
+            raise ValueError("partial copy")
+        return cpu_copy(dst, src, size)
+
+    try:
+        # Sub-case 1: upsert_many over an existing key must abort cleanly on
+        # COPY_FAILED without leaking partial bytes or clobbering the old value.
+        assert store.put(b"b", b"original").status == ns.Status.COMPLETED
+        upsert_results = store.upsert_many(
+            [
+                ns.PutItem(b"a", b"left"),
+                ns.PutItem(b"b", b"middle"),
+                ns.PutItem(b"c", b"right"),
+            ],
+            copy=copy,
+        )
+        assert [v.status for v in upsert_results] == [
+            ns.Status.COMPLETED,
+            ns.Status.COPY_FAILED,
+            ns.Status.COMPLETED,
+        ]
+        targets = [bytearray(b"????????") for _ in range(3)]
+        readback = store.get_many(
+            [
+                ns.GetItem(key, target)
+                for key, target in zip([b"a", b"b", b"c"], targets, strict=True)
+            ]
+        )
+        assert [v.status for v in readback] == [ns.Status.COMPLETED] * 3
+        assert targets == [b"left????", b"original", b"right???"]
+
+        assert store.upsert(b"b", b"retried").status == ns.Status.COMPLETED
+        retried_target = bytearray(b"???????")
+        retried = store.get(b"b", retried_target)
+        assert retried.status == ns.Status.COMPLETED
+        assert retried_target == b"retried"
+
+        # Sub-case 2: put_many failure leaves the fresh key absent for a
+        # subsequent same-client put retry.
+        put_results = store.put_many(
+            [
+                ns.PutItem(b"fresh_ok", b"ok"),
+                ns.PutItem(b"fresh_fail", b"middle"),
+            ],
+            copy=copy,
+        )
+        assert [v.status for v in put_results] == [
+            ns.Status.COMPLETED,
+            ns.Status.COPY_FAILED,
+        ]
+        assert [
+            v.status for v in store.size_query_many([b"fresh_ok", b"fresh_fail"])
+        ] == [ns.Status.COMPLETED, ns.Status.MISSING_KEY]
+
+        assert store.put(b"fresh_fail", b"fixed").status == ns.Status.COMPLETED
+        fixed_target = bytearray(b"?????")
+        fixed = store.get(b"fresh_fail", fixed_target)
+        assert fixed.status == ns.Status.COMPLETED
+        assert fixed_target == b"fixed"
     finally:
         store.close()
