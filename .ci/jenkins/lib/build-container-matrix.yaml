@@ -44,9 +44,6 @@ credentials:
   - credentialsId: 'svc-nixl-new-artifactory-token'
     usernameVariable: 'ARTIFACTORY_USERNAME'
     passwordVariable: 'ARTIFACTORY_PASSWORD'
-  - credentialsId: 'nixl-gitlab-registry-token'
-    type: 'string'
-    variable: 'GITLAB_REGISTRY_TOKEN'
   - credentialsId: 'jenkins-git-ssh'
     type: 'sshUserPrivateKey'
     keyFileVariable: 'NIXL_GITLAB_SSH_KEY'
@@ -106,7 +103,6 @@ steps:
     containerSelector: "{name: 'podman'}"
     credentialsId:
       - 'svc-nixl-new-artifactory-token'
-      - 'nixl-gitlab-registry-token'
       - 'svc-nixl-github-read-only-token'
     run: |
       # Setup podman and dependencies
@@ -122,11 +118,6 @@ steps:
       # Login to Artifactory
       set +x -v
       echo "$ARTIFACTORY_PASSWORD" | .ci/scripts/registry-login.sh "${REGISTRY_HOST_NAME}" "$ARTIFACTORY_USERNAME"
-      # Login to the GitLab registry so DLFW base images hosted there can be pulled.
-      # GitLab accepts any username with a read_registry token, so the username is a placeholder.
-      if [ -n "${GITLAB_REGISTRY_TOKEN:-}" ]; then
-        echo "$GITLAB_REGISTRY_TOKEN" | .ci/scripts/registry-login.sh gitlab-master.nvidia.com:5005 nixl-ci
-      fi
       set +v -x
 
   - name: Build NIXLBench
