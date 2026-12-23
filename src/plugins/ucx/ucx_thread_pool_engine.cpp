@@ -165,6 +165,7 @@ private:
 struct nixlUcxBackendSharedState {
     std::atomic<nixl_status_t> status;
     std::atomic<size_t> pendingReqs;
+    nixlUcxWorker &notifWorker;
     std::string notif;
     std::mutex callbackMutex;
     nixlBackendReqCallback *callback = nullptr;
@@ -174,9 +175,10 @@ struct nixlUcxBackendSharedState {
 #endif
     std::vector<nixlUcxChunkBackendReqH> chunks;
 
-    explicit nixlUcxBackendSharedState(size_t num_chunks)
+    nixlUcxBackendSharedState(size_t num_chunks, nixlUcxWorker &worker)
         : status(NIXL_SUCCESS),
           pendingReqs(0),
+          notifWorker(worker),
           chunks(num_chunks) {}
 
     friend std::ostream &
@@ -231,7 +233,8 @@ nixlUcxChunkBackendReqH::status() {
 
     if (last) {
         setNotif(std::exchange(sharedState_->notif, {}));
-        sendNotif();
+        // Only the shared endpoint reliably targets the notification handler on worker zero.
+        sendNotifOn(sharedState_->notifWorker);
     }
 
     return NIXL_IN_PROG;
@@ -247,7 +250,7 @@ class nixlUcxCompositeBackendReqH : public nixlUcxBackendReqH {
 public:
     nixlUcxCompositeBackendReqH(nixlUcxWorker *worker, size_t num_chunks)
         : nixlUcxBackendReqH(worker),
-          sharedState_(std::make_shared<nixlUcxBackendSharedState>(num_chunks)) {}
+          sharedState_(std::make_shared<nixlUcxBackendSharedState>(num_chunks, *worker)) {}
 
     [[nodiscard]] size_t
     getNumChunks() const noexcept {

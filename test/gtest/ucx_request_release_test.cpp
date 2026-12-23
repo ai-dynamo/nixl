@@ -140,6 +140,7 @@ TEST(UcxDedicatedTarget, PassiveTcpWriteWithUnequalWorkerCounts) {
     ASSERT_EQ(target.registerMem(b), NIXL_SUCCESS);
     std::string metadata, name;
     ASSERT_EQ(target.getLocalMD(metadata), NIXL_SUCCESS);
+    ASSERT_NE(metadata.find("NIXL-UCX-TARGETS-1:"), std::string::npos);
     ASSERT_EQ(initiator.loadRemoteMD(metadata, name), NIXL_SUCCESS);
     nixl_xfer_dlist_t local(DRAM_SEG), remote(DRAM_SEG);
     for (size_t i = 0; i < 8; ++i) {
@@ -149,12 +150,20 @@ TEST(UcxDedicatedTarget, PassiveTcpWriteWithUnequalWorkerCounts) {
     }
     nixlXferReqH *request = nullptr;
     ASSERT_EQ(initiator.createXferReq(NIXL_WRITE, local, remote, name, request), NIXL_SUCCESS);
-    auto status = initiator.postXferReq(request);
+    nixl_opt_args_t opts;
+    opts.notif = "split-write-complete";
+    auto status = initiator.postXferReq(request, &opts);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (status == NIXL_IN_PROG && std::chrono::steady_clock::now() < deadline) {
         status = initiator.getXferStatus(request);
     }
     ASSERT_EQ(status, NIXL_SUCCESS);
+    nixl_notifs_t notifs;
+    while (notifs.empty() && std::chrono::steady_clock::now() < deadline) {
+        ASSERT_EQ(target.getNotifs(notifs), NIXL_SUCCESS);
+    }
+    ASSERT_EQ(notifs.count("active_sender"), 1u);
+    EXPECT_EQ(notifs.at("active_sender"), std::vector<nixl_blob_t>{"split-write-complete"});
     for (size_t i = 0; i < 8; ++i) {
         EXPECT_EQ(destination[i * chunk], 8 - i);
     }
