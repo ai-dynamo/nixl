@@ -439,7 +439,7 @@ show_help() {
     echo "  [--build-nixl-ep build NIXL EP v1 (default: enabled; set BUILD_NIXL_EP=false or pass --disable-device-apis to disable)]"
     echo "  [--build-nixl-ep-runtime build the NIXL EP v2 runtime (requires CUDA 13; default: disabled)]"
     echo "  [--disable-device-apis disable device API Python/EP builds (NIXL EP v1 and NIXL EP v2 runtime)]"
-    echo "  [--build-ucx-spcx-plugin build the UCX spcx external plugin (requires NIXL_GITLAB_TOKEN and NIXL_SPCX_PLUGIN_REPO_URL in the environment) (requires --dockerfile contrib/Dockerfile or contrib/Dockerfile.manylinux; bundled into the wheel only on the manylinux path)]"
+    echo "  [--build-ucx-spcx-plugin build the UCX spcx external plugin (requires NIXL_SPCX_PLUGIN_REPO_URL in the environment and git access to it) (requires --dockerfile contrib/Dockerfile or contrib/Dockerfile.manylinux; bundled into the wheel only on the manylinux path)]"
     echo "  [--ucx-spcx-plugin-ref git ref of ucx-spcx-plugin to build (default: ${UCX_SPCX_PLUGIN_REF})]"
     echo "  [--ucx-spcx-plugin-install directory holding a pre-built plugin module to install instead of building one (implies --build-ucx-spcx-plugin; no gitlab credentials needed)]"
     echo "  [--arch [x86_64|aarch64] to select target architecture]"
@@ -549,9 +549,6 @@ elif [ "$BUILD_UCX_SPCX_PLUGIN" = "true" ]; then
     if grep -q 'ucx-spcx-plugin-install' "$DOCKER_FILE"; then
         error "ERROR:" "$DOCKER_FILE installs a pre-built plugin module; use --ucx-spcx-plugin-install <dir> instead of --build-ucx-spcx-plugin"
     fi
-    if [ -z "${NIXL_GITLAB_TOKEN:-}" ]; then
-        error "ERROR:" "--build-ucx-spcx-plugin requires the NIXL_GITLAB_TOKEN environment variable"
-    fi
     if [ -z "${NIXL_SPCX_PLUGIN_REPO_URL:-}" ]; then
         error "ERROR:" "--build-ucx-spcx-plugin requires the NIXL_SPCX_PLUGIN_REPO_URL environment variable"
     fi
@@ -563,10 +560,7 @@ elif [ "$BUILD_UCX_SPCX_PLUGIN" = "true" ]; then
         cd "$SPCX_SRC_DIR"
         git init -q
         git remote add origin "$NIXL_SPCX_PLUGIN_REPO_URL"
-        # shellcheck disable=SC2016
-        GIT_TERMINAL_PROMPT=0 git -c credential.helper= \
-            -c credential.helper='!f() { echo "username=oauth2"; echo "password=${NIXL_GITLAB_TOKEN}"; }; f' \
-            fetch -q --depth 1 origin "$UCX_SPCX_PLUGIN_REF"
+        GIT_TERMINAL_PROMPT=0 git fetch -q --depth 1 origin "$UCX_SPCX_PLUGIN_REF"
         git checkout -q FETCH_HEAD
         echo "ucx-spcx-plugin ref ${UCX_SPCX_PLUGIN_REF} -> commit $(git rev-parse HEAD)"
         git rev-parse HEAD > "$SPCX_SHA_FILE"
