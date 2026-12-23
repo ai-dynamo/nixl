@@ -992,7 +992,7 @@ nixlLibfabricRailManager::registerMemory(void *buffer,
         const LibfabricUtils::CudaDmabufExport *dmabuf = nullptr;
         if (dmabuf_mapping_mode_ != DmabufMappingMode::Off &&
             rails_[rail_idx]->canRegisterWithDmabuf(mem_type, iface) &&
-            !auto_registers_cuda_by_va_[rail_idx] &&
+            !autoRegistersCudaByVa(rail_idx) &&
             LibfabricUtils::cudaDmabufExportSupported(device_id)) {
             bool want_pcie_mapping = false;
             switch (dmabuf_mapping_mode_) {
