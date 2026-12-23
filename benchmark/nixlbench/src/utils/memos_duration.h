@@ -10,6 +10,7 @@
 #include <optional>
 #include <chrono>
 #include <cstdint>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -166,7 +167,7 @@ runMemosDurationPipeline(size_t banks,
                          Clock now,
                          Cancelled cancelled,
                          MemosDurationStats &stats,
-                         MemosDurationWorkspace *prepared = nullptr) {
+                         MemosDurationWorkspace *prepared = nullptr) try {
     stats = {};
     if (!validBankPipeline(banks, pipeline_depth, reuse_local) || duration_us == 0 ||
         warmup_us > std::numeric_limits<uint64_t>::max() - start_us ||
@@ -247,6 +248,12 @@ runMemosDurationPipeline(size_t banks,
     stats.workers_with_completions = stats.measured_batches != 0 ? 1 : 0;
     stats.workers_with_warmup = stats.warmup_batches != 0 ? 1 : 0;
     return stats.issued_batches == stats.completed_batches;
+}
+
+catch (const std::exception &error) {
+    // Submission may already have happened. Leave requests with the caller.
+    std::cerr << "MEMOS worker transfer failed: " << error.what() << std::endl;
+    return false;
 }
 
 } // namespace nixlbench

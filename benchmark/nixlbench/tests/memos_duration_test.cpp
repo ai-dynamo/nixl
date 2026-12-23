@@ -316,6 +316,35 @@ main() {
             check(stats.completed_batches == (stalled ? 0 : 1));
             check(workspace.pipeline.busy[0] == stalled);
         }
+        // The backend can throw after accepting a request. Propagate failure
+        // without polling or accounting for the request as a successful post.
+        {
+            int submitted = 0;
+            int polled = 0;
+            uint64_t clock = 0;
+            nixlbench::MemosDurationStats stats;
+            check(!nixlbench::runMemosDurationPipeline(
+                1,
+                1,
+                true,
+                0,
+                0,
+                100,
+                [&](size_t) -> nixlbench::MemosPostResult {
+                    ++submitted;
+                    throw std::runtime_error("post failed after submission");
+                },
+                [&](size_t) {
+                    ++polled;
+                    return nixlbench::MemosBatchStatus::error;
+                },
+                [](size_t, bool, uint64_t) { check(false); },
+                [&] { return clock++; },
+                [] { return false; },
+                stats));
+            check(submitted == 1 && polled == 0 && stats.issued_batches == 0 &&
+                  stats.completed_batches == 0);
+        }
         nixlbench::MemosDurationStats aggregate;
         Simulation a(8, 2, true), b(8, 2, true);
         check(a.run() && b.run());
