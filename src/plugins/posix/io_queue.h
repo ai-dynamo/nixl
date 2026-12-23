@@ -25,7 +25,7 @@
 #include <functional>
 #include "backend_aux.h"
 
-using nixlPosixIOQueueDoneCb = std::function<void(void *ctx, uint32_t data_size, int error)>;
+using nixlPosixIOQueueDoneCb = std::function<void(void *ctx, size_t data_size, int error)>;
 using nixlPosixIOQueueCancelDoneCb = std::function<void(void *ctx)>;
 
 class nixlPosixIOQueue {

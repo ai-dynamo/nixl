@@ -238,7 +238,7 @@ nixlPosixIOQueueLinuxAIO::finishIO(nixlPosixLinuxAioIO *io, int64_t result, bool
 
     io->in_flight_ = false;
     if (io->clb_) {
-        io->clb_(io->ctx_, static_cast<uint32_t>(io->len_), 0);
+        io->clb_(io->ctx_, io->len_, 0);
     }
     free_ios_.push_back(io);
     return false;
