@@ -83,7 +83,8 @@ pub use bindings::{
     nixl_capi_status_t_NIXL_CAPI_IN_PROG as NIXL_CAPI_IN_PROG,
     nixl_capi_status_t_NIXL_CAPI_SUCCESS as NIXL_CAPI_SUCCESS,
     nixl_capi_status_t_NIXL_CAPI_ERROR_NO_TELEMETRY as NIXL_CAPI_ERROR_NO_TELEMETRY,
-    nixl_capi_status_t_NIXL_CAPI_ERROR_NOT_FOUND as NIXL_CAPI_ERROR_NOT_FOUND
+    nixl_capi_status_t_NIXL_CAPI_ERROR_NOT_FOUND as NIXL_CAPI_ERROR_NOT_FOUND,
+    nixl_capi_status_t_NIXL_CAPI_ERROR_REMOTE_DISCONNECT as NIXL_CAPI_ERROR_REMOTE_DISCONNECT
 };
 
 mod agent;
@@ -125,6 +126,11 @@ pub enum NixlError {
     NoTelemetry,
     #[error("Not found")]
     NotFound,
+    /// The connection to the remote agent failed. NIXL keeps the failed
+    /// connection until the caller invalidates the remote agent's metadata
+    /// (`invalidate_remote_md`) and loads it again.
+    #[error("Remote agent disconnected")]
+    RemoteDisconnect,
 }
 
 /// A safe wrapper around NIXL memory list

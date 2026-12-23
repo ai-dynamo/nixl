@@ -323,12 +323,13 @@ fn new_descriptors() -> Result<XferDescList<'static>, TransferError> {
 
 /// Maps a NIXL error to the transfer error the operations understand.
 ///
-/// "Not found" means NIXL no longer knows the remote agent or its memory. The
-/// other errors give no reason, so they are all a backend failure.
+/// "Not found" means NIXL no longer knows the remote agent or its memory, and
+/// "remote disconnect" means the connection to it failed. The other errors
+/// give no reason, so they are all a backend failure.
 fn map_error(action: &str, error: &NixlError) -> TransferError {
     warn!(action, ?error, "NIXL call failed");
     match error {
-        NixlError::NotFound => TransferError::RemoteDisconnected,
+        NixlError::NotFound | NixlError::RemoteDisconnect => TransferError::RemoteDisconnected,
         _ => TransferError::BackendFailure,
     }
 }
@@ -444,6 +445,10 @@ mod tests {
 
         assert_eq!(
             map_error("test", &NixlError::NotFound),
+            TransferError::RemoteDisconnected
+        );
+        assert_eq!(
+            map_error("test", &NixlError::RemoteDisconnect),
             TransferError::RemoteDisconnected
         );
         assert_eq!(
