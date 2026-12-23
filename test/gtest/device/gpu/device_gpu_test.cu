@@ -38,6 +38,9 @@ constexpr size_t half_size{size / 2};
 const std::string sender_agent_name{"sender"};
 const std::string receiver_agent_name{"receiver"};
 constexpr std::chrono::seconds data_arrival_timeout{5};
+constexpr const char *proxy_only_message = "Flush tests need the CPU proxy";
+constexpr const char *direct_put_message =
+    "The remote memory is mapped, so put() never enters the proxy ring";
 
 __device__ uint64_t
 globalTimerNs() {
@@ -317,6 +320,206 @@ getStressKernel(void *dst_mvh,
     }
 }
 
+// Post a flush on `channel_id` and wait for it. At WARP and BLOCK level every thread of the group
+// calls this, and the handle must be shared by the group.
+template<level_t level = level_t::THREAD>
+__device__ nixl_status_t
+flushAndWait(const nixlMemViewH &remote, unsigned channel_id, xferStatusH &flush_status) {
+    const nixl_status_t status = flush<level>(remote, channel_id, flush_status);
+    const nixl_status_t final_status = pollUntilDone<level>(status, flush_status);
+    __threadfence_system();
+    return final_status;
+}
+
+// One thread posts `count` deferred puts of `chunk` bytes, chunk i on channel i % channels, with a
+// flush of that channel after every `flush_every` puts (0: none), and then a flush of every
+// channel. Only the flushes complete the puts.
+__global__ void
+flushPostKernel(void *src_mvh,
+                void *dst_mvh,
+                size_t chunk,
+                unsigned count,
+                unsigned channels,
+                unsigned flush_every,
+                unsigned *failures,
+                int *direct) {
+    if (getPtr(dst_mvh, 0) != nullptr) {
+        *direct = 1;
+        return;
+    }
+    xferStatusH flush_status;
+    for (unsigned i = 0; i < count; ++i) {
+        const memViewElem src{src_mvh, 0, i * chunk};
+        const memViewElem dst{dst_mvh, 0, i * chunk};
+        if (put(src, dst, chunk, i % channels, flags::defer) != NIXL_IN_PROG) {
+            ++*failures;
+        }
+        if (flush_every != 0 && (i + 1) % flush_every == 0 &&
+            flushAndWait(dst_mvh, i % channels, flush_status) != NIXL_SUCCESS) {
+            ++*failures;
+        }
+    }
+    for (unsigned c = 0; c < channels; ++c) {
+        if (flushAndWait(dst_mvh, c, flush_status) != NIXL_SUCCESS) {
+            ++*failures;
+        }
+    }
+}
+
+// Flush with nothing posted: it must succeed at once.
+__global__ void
+flushEmptyKernel(void *dst_mvh, unsigned *failures, int *direct) {
+    if (getPtr(dst_mvh, 0) != nullptr) {
+        *direct = 1;
+        return;
+    }
+    xferStatusH flush_status;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (flushAndWait(dst_mvh, 0, flush_status) != NIXL_SUCCESS) {
+            ++*failures;
+        }
+    }
+}
+
+// One put to each of `buffers` remote buffers, then one flush.
+__global__ void
+flushBuffersKernel(void *src_mvh,
+                   void *dst_mvh,
+                   size_t bytes,
+                   unsigned buffers,
+                   unsigned *failures,
+                   int *direct) {
+    if (getPtr(dst_mvh, 0) != nullptr) {
+        *direct = 1;
+        return;
+    }
+    for (unsigned i = 0; i < buffers; ++i) {
+        const memViewElem src{src_mvh, i, 0};
+        const memViewElem dst{dst_mvh, i, 0};
+        if (put(src, dst, bytes, 0, flags::defer) != NIXL_IN_PROG) {
+            ++*failures;
+        }
+    }
+    xferStatusH flush_status;
+    if (flushAndWait(dst_mvh, 0, flush_status) != NIXL_SUCCESS) {
+        ++*failures;
+    }
+}
+
+// Puts on channels 0 and 1, but a flush of channel 1 only: what was put on channel 1 must have
+// arrived when the flush completes.
+__global__ void
+flushChannelKernel(void *src_mvh, void *dst_mvh, size_t bytes, unsigned *failures, int *direct) {
+    if (getPtr(dst_mvh, 0) != nullptr) {
+        *direct = 1;
+        return;
+    }
+    for (unsigned channel = 0; channel < 2; ++channel) {
+        const memViewElem src{src_mvh, channel, 0};
+        const memViewElem dst{dst_mvh, channel, 0};
+        if (put(src, dst, bytes, channel, flags::defer) != NIXL_IN_PROG) {
+            ++*failures;
+        }
+    }
+    xferStatusH flush_status;
+    if (flushAndWait(dst_mvh, 1, flush_status) != NIXL_SUCCESS) {
+        ++*failures;
+    }
+    // Complete the put on channel 0 too, so that nothing is left running at the end.
+    if (flushAndWait(dst_mvh, 0, flush_status) != NIXL_SUCCESS) {
+        ++*failures;
+    }
+}
+
+// Every thread of a block posts a put of one chunk, then the block flushes its channel together.
+// The flush itself waits for all the threads, so the puts need no barrier before it.
+__global__ void
+flushBlockKernel(void *src_mvh,
+                 void *dst_mvh,
+                 size_t chunk,
+                 unsigned channels,
+                 unsigned *failures,
+                 int *direct) {
+    if (getPtr(dst_mvh, 0) != nullptr) {
+        *direct = 1;
+        return;
+    }
+    __shared__ xferStatusH flush_status;
+    const size_t i = threadIdx.x + static_cast<size_t>(blockIdx.x) * blockDim.x;
+    const memViewElem src{src_mvh, 0, i * chunk};
+    const memViewElem dst{dst_mvh, 0, i * chunk};
+    const unsigned channel = blockIdx.x % channels;
+    if (put(src, dst, chunk, channel, flags::defer) != NIXL_IN_PROG) {
+        ::atomicAdd(failures, 1u);
+    }
+    if (flushAndWait<level_t::BLOCK>(dst_mvh, channel, flush_status) != NIXL_SUCCESS) {
+        ::atomicAdd(failures, 1u);
+    }
+}
+
+// The same for the whole grid, which has to be launched cooperatively. The handle is shared by
+// the grid, so it lives in global memory.
+__device__ xferStatusH grid_flush_status;
+
+__global__ void
+flushGridKernel(void *src_mvh,
+                void *dst_mvh,
+                size_t chunk,
+                unsigned channel_id,
+                unsigned *failures,
+                int *direct) {
+    if (getPtr(dst_mvh, 0) != nullptr) {
+        *direct = 1;
+        return;
+    }
+    const size_t i = threadIdx.x + static_cast<size_t>(blockIdx.x) * blockDim.x;
+    const memViewElem src{src_mvh, 0, i * chunk};
+    const memViewElem dst{dst_mvh, 0, i * chunk};
+    if (put(src, dst, chunk, channel_id, flags::defer) != NIXL_IN_PROG) {
+        ::atomicAdd(failures, 1u);
+    }
+    if (flushAndWait<level_t::GRID>(dst_mvh, channel_id, grid_flush_status) != NIXL_SUCCESS) {
+        ::atomicAdd(failures, 1u);
+    }
+}
+
+// A failed put on its own channel: flushes of other channels, and of marks before the failure,
+// still succeed, while a flush after it reports NIXL_ERR_INVALID_PARAM. results[]: 0 the flush
+// after a valid put, 1 the failed put's own status, 2 the flush after it, 3 a flush after a later
+// valid put on the same channel, 4 a flush of the good channel again.
+__global__ void
+flushFailedKernel(void *src_mvh,
+                  void *dst_mvh,
+                  size_t bytes,
+                  unsigned good_channel,
+                  unsigned bad_channel,
+                  int *results,
+                  int *direct) {
+    if (getPtr(dst_mvh, 0) != nullptr) {
+        *direct = 1;
+        return;
+    }
+    xferStatusH flush_status;
+    const memViewElem src0{src_mvh, 0, 0};
+    const memViewElem dst0{dst_mvh, 0, 0};
+    put(src0, dst0, bytes, good_channel, flags::defer);
+    results[0] = flushAndWait(dst_mvh, good_channel, flush_status);
+
+    // The destination offset is one past the end of the remote buffer.
+    const memViewElem bad_dst{dst_mvh, 0, bytes};
+    xferStatusH put_status;
+    nixl_status_t put_result = put(src0, bad_dst, bytes, bad_channel, 0, &put_status);
+    if (put_result == NIXL_IN_PROG) {
+        put_result = pollUntilDone(put_result, put_status);
+    }
+    results[1] = put_result;
+    results[2] = flushAndWait(dst_mvh, bad_channel, flush_status);
+
+    put(src0, dst0, bytes, bad_channel, flags::defer);
+    results[3] = flushAndWait(dst_mvh, bad_channel, flush_status);
+    results[4] = flushAndWait(dst_mvh, good_channel, flush_status);
+}
+
 void
 waitForData(const memBuffer &actual, const memBuffer &expected) {
     const auto deadline = std::chrono::steady_clock::now() + data_arrival_timeout;
@@ -442,6 +645,84 @@ protected:
         }
         EXPECT_EQ(*mismatches.get(), 0u);
         EXPECT_EQ(local_mbs[0], remote_mbs[0]);
+    }
+
+    // Check that the last kernel launched and has finished. Launch errors are reported only by
+    // cudaGetLastError(), not by cudaDeviceSynchronize().
+    [[nodiscard]] bool
+    kernelDone() {
+        const cudaError_t launch_status = cudaGetLastError();
+        EXPECT_EQ(launch_status, cudaSuccess) << cudaGetErrorString(launch_status);
+        return launch_status == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
+    }
+
+    // `count` deferred puts of 256 bytes, chunk i on channel i % channels, with a flush of that
+    // channel after every `flush_every` puts (0: none) and a final flush of every channel. Only
+    // the flushes complete the puts, and the data is compared at once. Call it last in a test: it
+    // may skip.
+    void
+    runFlushPostTest(unsigned channels, unsigned flush_every) {
+        constexpr size_t chunk = 256;
+        constexpr unsigned count = 64;
+        constexpr size_t bytes = count * chunk;
+        const std::vector<uint64_t> pattern(bytes / sizeof(test_value), test_value);
+        std::vector<memBuffer> src_mbs;
+        src_mbs.emplace_back(memBuffer{bytes, pattern.data()});
+        std::vector<memBuffer> dst_mbs;
+        dst_mbs.emplace_back(memBuffer{bytes});
+        void *src_mvh = prepLocalMemView(src_mbs);
+        void *dst_mvh = prepRemoteMemView(dst_mbs);
+
+        managedValue<unsigned> failures;
+        managedValue<int> direct;
+        flushPostKernel<<<1, 1>>>(
+            src_mvh, dst_mvh, chunk, count, channels, flush_every, failures.get(), direct.get());
+        ASSERT_TRUE(kernelDone());
+        if (*direct.get() != 0) {
+            GTEST_SKIP() << direct_put_message;
+        }
+        EXPECT_EQ(*failures.get(), 0u);
+        waitForData(dst_mbs[0], src_mbs[0]);
+        EXPECT_EQ(dst_mbs[0], src_mbs[0]);
+    }
+
+    // Every thread of every block posts a put of one chunk, then each block (or the whole grid)
+    // flushes. Call it last in a test: it may skip.
+    void
+    runFlushGroupTest(unsigned blocks, unsigned threads, unsigned channels, bool cooperative) {
+        constexpr size_t chunk = 256;
+        const size_t bytes = static_cast<size_t>(blocks) * threads * chunk;
+        const std::vector<uint64_t> pattern(bytes / sizeof(test_value), test_value);
+        std::vector<memBuffer> src_mbs;
+        src_mbs.emplace_back(memBuffer{bytes, pattern.data()});
+        std::vector<memBuffer> dst_mbs;
+        dst_mbs.emplace_back(memBuffer{bytes});
+        void *src_mvh = prepLocalMemView(src_mbs);
+        void *dst_mvh = prepRemoteMemView(dst_mbs);
+
+        managedValue<unsigned> failures;
+        managedValue<int> direct;
+        if (cooperative) {
+            unsigned channel_id = 0;
+            size_t chunk_arg = chunk;
+            unsigned *failures_ptr = failures.get();
+            int *direct_ptr = direct.get();
+            void *args[] = {
+                &src_mvh, &dst_mvh, &chunk_arg, &channel_id, &failures_ptr, &direct_ptr};
+            ASSERT_EQ(cudaLaunchCooperativeKernel(
+                          reinterpret_cast<void *>(flushGridKernel), blocks, threads, args),
+                      cudaSuccess);
+        } else {
+            flushBlockKernel<<<blocks, threads>>>(
+                src_mvh, dst_mvh, chunk, channels, failures.get(), direct.get());
+        }
+        ASSERT_TRUE(kernelDone());
+        if (*direct.get() != 0) {
+            GTEST_SKIP() << direct_put_message;
+        }
+        EXPECT_EQ(*failures.get(), 0u);
+        waitForData(dst_mbs[0], src_mbs[0]);
+        EXPECT_EQ(dst_mbs[0], src_mbs[0]);
     }
 
 private:
@@ -724,6 +1005,216 @@ TEST_P(test, getStress) {
         EXPECT_EQ(*failures.get(), 0u) << "round " << round;
         EXPECT_EQ(local_mbs[0], remote_mbs[0]) << "round " << round;
     }
+}
+
+// Flush tests, the same scenarios as the cross-node demo. A flush that reports success means the
+// host proxy has completed the puts, so the data is compared at once, with no waiting. Each test
+// skips when the remote memory is directly mapped, because then the puts never enter the proxy
+// rings and the flush has nothing to wait for.
+TEST_P(test, flushEmpty) {
+    if (!isProxy()) {
+        GTEST_SKIP() << proxy_only_message;
+    }
+    std::vector<memBuffer> dst_mbs;
+    dst_mbs.emplace_back(memBuffer{size});
+    void *dst_mvh = prepRemoteMemView(dst_mbs);
+
+    managedValue<unsigned> failures;
+    managedValue<int> direct;
+    flushEmptyKernel<<<1, 1>>>(dst_mvh, failures.get(), direct.get());
+    ASSERT_TRUE(kernelDone());
+    if (*direct.get() != 0) {
+        GTEST_SKIP() << direct_put_message;
+    }
+    EXPECT_EQ(*failures.get(), 0u);
+    // Nothing was written.
+    EXPECT_EQ(dst_mbs[0], memBuffer{size});
+}
+
+TEST_P(test, flushMany) {
+    if (!isProxy()) {
+        GTEST_SKIP() << proxy_only_message;
+    }
+    runFlushPostTest(1, 0);
+}
+
+TEST_P(test, flushChannels) {
+    if (!isProxy()) {
+        GTEST_SKIP() << proxy_only_message;
+    }
+    runFlushPostTest(4, 0);
+}
+
+TEST_P(test, flushMulti) {
+    if (!isProxy()) {
+        GTEST_SKIP() << proxy_only_message;
+    }
+    // Several flushes in one kernel, with puts in between.
+    runFlushPostTest(1, 8);
+}
+
+TEST_P(test, flushBlock) {
+    if (!isProxy()) {
+        GTEST_SKIP() << proxy_only_message;
+    }
+    runFlushGroupTest(1, 64, 1, false);
+}
+
+TEST_P(test, flushGrid) {
+    if (!isProxy()) {
+        GTEST_SKIP() << proxy_only_message;
+    }
+    int cooperative = 0;
+    cudaDeviceGetAttribute(&cooperative, cudaDevAttrCooperativeLaunch, 0);
+    if (cooperative == 0) {
+        GTEST_SKIP() << "Cooperative launch is unavailable";
+    }
+    runFlushGroupTest(2, 64, 1, true);
+}
+
+TEST_P(test, flushStress) {
+    if (!isProxy()) {
+        GTEST_SKIP() << proxy_only_message;
+    }
+    // Heavy traffic: many blocks, each flushing its own channel while the others still post.
+    runFlushGroupTest(16, 128, 4, false);
+}
+
+TEST_P(test, flushBuffers) {
+    if (!isProxy()) {
+        GTEST_SKIP() << proxy_only_message;
+    }
+    constexpr unsigned buffers = 4;
+    constexpr size_t bytes = 1024;
+    std::vector<memBuffer> src_mbs;
+    std::vector<memBuffer> dst_mbs;
+    for (unsigned i = 0; i < buffers; ++i) {
+        // A different pattern in each buffer, so a put to the wrong one is caught.
+        const std::vector<uint64_t> pattern(bytes / sizeof(test_value), test_value + i);
+        src_mbs.emplace_back(memBuffer{bytes, pattern.data()});
+        dst_mbs.emplace_back(memBuffer{bytes});
+    }
+    void *src_mvh = prepLocalMemView(src_mbs);
+    void *dst_mvh = prepRemoteMemView(dst_mbs);
+
+    managedValue<unsigned> failures;
+    managedValue<int> direct;
+    flushBuffersKernel<<<1, 1>>>(src_mvh, dst_mvh, bytes, buffers, failures.get(), direct.get());
+    ASSERT_TRUE(kernelDone());
+    if (*direct.get() != 0) {
+        GTEST_SKIP() << direct_put_message;
+    }
+    EXPECT_EQ(*failures.get(), 0u);
+    for (unsigned i = 0; i < buffers; ++i) {
+        waitForData(dst_mbs[i], src_mbs[i]);
+        EXPECT_EQ(dst_mbs[i], src_mbs[i]) << "buffer " << i;
+    }
+}
+
+TEST_P(test, flushChannel) {
+    if (!isProxy()) {
+        GTEST_SKIP() << proxy_only_message;
+    }
+    constexpr size_t bytes = 4 * 1024;
+    std::vector<memBuffer> src_mbs;
+    std::vector<memBuffer> dst_mbs;
+    for (unsigned i = 0; i < 2; ++i) {
+        const std::vector<uint64_t> pattern(bytes / sizeof(test_value), test_value + i);
+        src_mbs.emplace_back(memBuffer{bytes, pattern.data()});
+        dst_mbs.emplace_back(memBuffer{bytes});
+    }
+    void *src_mvh = prepLocalMemView(src_mbs);
+    void *dst_mvh = prepRemoteMemView(dst_mbs);
+
+    managedValue<unsigned> failures;
+    managedValue<int> direct;
+    flushChannelKernel<<<1, 1>>>(src_mvh, dst_mvh, bytes, failures.get(), direct.get());
+    ASSERT_TRUE(kernelDone());
+    if (*direct.get() != 0) {
+        GTEST_SKIP() << direct_put_message;
+    }
+    EXPECT_EQ(*failures.get(), 0u);
+    waitForData(dst_mbs[0], src_mbs[0]);
+    EXPECT_EQ(dst_mbs[0], src_mbs[0]);
+    waitForData(dst_mbs[1], src_mbs[1]);
+    EXPECT_EQ(dst_mbs[1], src_mbs[1]);
+}
+
+TEST_P(test, flushRounds) {
+    if (!isProxy()) {
+        GTEST_SKIP() << proxy_only_message;
+    }
+    constexpr size_t chunk = 256;
+    constexpr unsigned count = 16;
+    constexpr size_t bytes = count * chunk;
+    constexpr unsigned rounds = 4;
+    std::vector<memBuffer> src_mbs;
+    src_mbs.emplace_back(memBuffer{bytes});
+    std::vector<memBuffer> dst_mbs;
+    dst_mbs.emplace_back(memBuffer{bytes});
+    void *src_mvh = prepLocalMemView(src_mbs);
+    void *dst_mvh = prepRemoteMemView(dst_mbs);
+
+    for (unsigned round = 0; round < rounds; ++round) {
+        // New data over the old, in the same destination: a flush that returned early would leave
+        // the previous round's data there.
+        const std::vector<uint64_t> pattern(bytes / sizeof(test_value), test_value + round);
+        ASSERT_EQ(cudaMemcpy(reinterpret_cast<void *>(src_mbs[0].ptr()),
+                             pattern.data(),
+                             bytes,
+                             cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        managedValue<unsigned> failures;
+        managedValue<int> direct;
+        flushPostKernel<<<1, 1>>>(
+            src_mvh, dst_mvh, chunk, count, 2, 0, failures.get(), direct.get());
+        ASSERT_TRUE(kernelDone());
+        if (*direct.get() != 0) {
+            GTEST_SKIP() << direct_put_message;
+        }
+        EXPECT_EQ(*failures.get(), 0u) << "round " << round;
+        waitForData(dst_mbs[0], src_mbs[0]);
+        EXPECT_EQ(dst_mbs[0], src_mbs[0]) << "round " << round;
+    }
+}
+
+// The results of flushFailedKernel.
+struct failedResults {
+    int v[5];
+};
+
+TEST_P(test, flushFailedPut) {
+    if (!isProxy()) {
+        GTEST_SKIP() << proxy_only_message;
+    }
+    constexpr size_t bytes = 4 * 1024;
+    constexpr unsigned good_channel = 0;
+    // The failed put latches its channel, so it gets a channel of its own.
+    constexpr unsigned bad_channel = 3;
+    const std::vector<uint64_t> pattern(bytes / sizeof(test_value), test_value);
+    std::vector<memBuffer> src_mbs;
+    src_mbs.emplace_back(memBuffer{bytes, pattern.data()});
+    std::vector<memBuffer> dst_mbs;
+    dst_mbs.emplace_back(memBuffer{bytes});
+    void *src_mvh = prepLocalMemView(src_mbs);
+    void *dst_mvh = prepRemoteMemView(dst_mbs);
+
+    managedValue<failedResults> results;
+    managedValue<int> direct;
+    flushFailedKernel<<<1, 1>>>(
+        src_mvh, dst_mvh, bytes, good_channel, bad_channel, results.get()->v, direct.get());
+    ASSERT_TRUE(kernelDone());
+    if (*direct.get() != 0) {
+        GTEST_SKIP() << direct_put_message;
+    }
+    const auto &r = results.get()->v;
+    EXPECT_EQ(r[0], NIXL_SUCCESS) << "flush after a valid put";
+    EXPECT_EQ(r[1], NIXL_ERR_INVALID_PARAM) << "the failed put";
+    EXPECT_EQ(r[2], NIXL_ERR_INVALID_PARAM) << "flush after the failure";
+    EXPECT_EQ(r[3], NIXL_ERR_INVALID_PARAM) << "flush after a later put on the failed channel";
+    EXPECT_EQ(r[4], NIXL_SUCCESS) << "flush of the good channel";
+    waitForData(dst_mbs[0], src_mbs[0]);
+    EXPECT_EQ(dst_mbs[0], src_mbs[0]);
 }
 
 TEST_P(test, deferredPutFlush) {
