@@ -1296,21 +1296,21 @@ def phase_barrier(store, phase_idx, ranks, world_rank, timeout):
     return barrier
 
 
-def worker_location(local_rank):
+def worker_location():
     return dict(
         host_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-        gpu_uuid=str(torch.cuda.get_device_properties(local_rank).uuid),
+        gpu_uuid=str(torch.cuda.get_device_properties(0).uuid),
         pid=os.getpid(),
     )
 
 
 @torch.inference_mode()
-def run_worker(local_rank, world_rank, start_phase, plan, max_so, max_su, args):
-    init_test_environment(local_rank, world_rank, args.seed)
+def run_worker(world_rank, start_phase, plan, max_so, max_su, args):
+    init_test_environment(0, world_rank, args.seed)
     timeout = timedelta(seconds=args.store_timeout_secs)
     store = process_store(args)
     if args.max_scaleout_ranks:
-        location = worker_location(local_rank)
+        location = worker_location()
     buffer = make_buffer(args, world_rank, store, max_so, max_su)
     case = Case(buffer, args)
     graph = None
