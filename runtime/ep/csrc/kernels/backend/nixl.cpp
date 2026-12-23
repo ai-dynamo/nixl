@@ -152,7 +152,8 @@ static nixl_status_t invalidate_remote_md(nixlAgent& agent, const std::string& n
 }
 
 NIXLEPContext::NIXLEPContext(const std::string& agent_name, int world_rank, int num_world_ranks,
-                             int max_num_scaleup_ranks, int64_t num_region_bytes, int num_channels):
+                             int max_num_scaleup_ranks, int64_t num_region_bytes, int num_channels,
+                             int emulated_nvlink_domain):
     world_rank(world_rank), num_world_ranks(num_world_ranks), max_num_scaleup_ranks(max_num_scaleup_ranks),
     num_region_bytes(num_region_bytes), peers(num_world_ranks), connected(num_world_ranks, 0),
     world_to_slot(num_world_ranks, -1), endpoint_connected(num_world_ranks, 0),
@@ -225,6 +226,12 @@ NIXLEPContext::NIXLEPContext(const std::string& agent_name, int world_rank, int 
         ",UD_LINGER_TIMEOUT=1s";
     if (direct_only)
         set_direct_transport_default(init_params["engine_config"]);
+    if (emulated_nvlink_domain >= 0) {
+        init_params["engine_config"] += ",CUDA_IPC_NVLINK_DOMAIN=" + std::to_string(emulated_nvlink_domain);
+        NIXL_WARN << "NIXL runtime ep context (world rank " << world_rank << "): emulating NVLink domain "
+                  << emulated_nvlink_domain << " for testing; the physical NVLink topology is not used, "
+                  << "so performance may be lower";
+    }
     NIXL_CHECK(state->agent->createBackend("UCX", init_params, state->backend));
     state->extra_params.backends.push_back(state->backend);
 

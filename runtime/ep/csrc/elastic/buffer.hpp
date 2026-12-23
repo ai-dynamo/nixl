@@ -35,7 +35,7 @@ public:
            int num_nixl_channels, const std::string& agent_name_prefix,
            int num_experts_per_rank, int num_launch_sms,
            int num_max_tokens_per_rank, int hidden, int num_topk,
-           int num_zero_copy_slots);
+           int num_zero_copy_slots, int emulated_nvlink_domain);
 
     ~buffer() noexcept;
 
