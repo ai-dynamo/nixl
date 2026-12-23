@@ -373,6 +373,10 @@ protected:
         while (!token.stop_requested()) {
             nixlUcxThreadTask *task;
             if (!requests_.empty()) {
+                // Chunk zero may be waiting for peers or polling the shared notification worker.
+                if (workerFd_ >= 0 && !requests_.front()->hasPendingRequests()) {
+                    getWorkers().front()->progressLoop();
+                }
                 task = queue_.tryPop();
             } else if (workerFd_ >= 0) {
                 auto *worker = getWorkers().front();
