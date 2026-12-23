@@ -40,6 +40,7 @@
 #include "runtime/etcd/etcd_rt.h"
 #include "utils/neuron.h"
 #include "utils/utils.h"
+#include "utils/memos_key_pool.h"
 
 namespace {
 
@@ -229,6 +230,12 @@ NB_ARG_INT32(etcd_barrier_poll_ms,
              "apart. Smaller values (e.g. 10) narrow that spread but increase load on the etcd "
              "server while ranks wait. At most 3000, so a termination signal is seen within 3 s. "
              "The barrier timeout does not depend on it.");
+NB_ARG_INT32(etcd_msg_poll_ms,
+             3000,
+             "Interval in ms at which the ETCD runtime polls for a point-to-point message and "
+             "its acknowledgment, which setup exchanges several times. Smaller values shorten "
+             "setup but increase load on the etcd server while ranks wait. At most 3000, so a "
+             "termination signal is seen within 3 s. The message timeout does not depend on it.");
 
 NB_ARG_STRING(asio_address,
               "127.0.0.1",
@@ -420,6 +427,8 @@ NB_ARG_BOOL(device_api_mixed,
 NB_ARG_STRING(doca_memos_device_name, "/dev/nvme0n1", "DOCA_MEMOS device name");
 NB_ARG_INT32(doca_memos_num_tasks, 8192, "DOCA_MEMOS number of tasks");
 NB_ARG_STRING(doca_memos_nguid, "", "DOCA_MEMOS namespace GUID (32 hex chars, optional)");
+NB_ARG_UINT64(memos_keys_per_thread, 0, "DOCA_MEMOS keys per thread (0 uses the batch size)");
+NB_ARG_BOOL(memos_reuse_local, false, "Reuse DOCA_MEMOS local buffers across key banks");
 
 #undef NB_ARG_INT32
 #undef NB_ARG_UINT32
@@ -458,6 +467,7 @@ bool xferBenchConfig::use_hugepages = false;
 std::string xferBenchConfig::device_list = "";
 std::string xferBenchConfig::etcd_endpoints = "";
 int xferBenchConfig::etcd_barrier_poll_ms = 3000;
+int xferBenchConfig::etcd_msg_poll_ms = 3000;
 std::string xferBenchConfig::asio_address = "127.0.0.1";
 std::uint16_t xferBenchConfig::asio_port = 12345;
 std::uint32_t xferBenchConfig::asio_recv_timeout_s = 15;
@@ -485,6 +495,8 @@ bool xferBenchConfig::storage_enable_direct = false;
 bool xferBenchConfig::reregister_mem = false;
 bool xferBenchConfig::prepared_xfer = false;
 int xferBenchConfig::pipeline_depth = 1;
+size_t xferBenchConfig::memos_keys_per_thread = 0;
+bool xferBenchConfig::memos_reuse_local = false;
 long xferBenchConfig::page_size = sysconf(_SC_PAGESIZE);
 std::string xferBenchConfig::obj_access_key = "";
 std::string xferBenchConfig::obj_secret_key = "";
@@ -1062,6 +1074,11 @@ xferBenchConfig::loadParams(void) {
         std::cerr << "etcd_barrier_poll_ms must be between 1 and 3000" << std::endl;
         return -1;
     }
+    etcd_msg_poll_ms = NB_ARG(etcd_msg_poll_ms);
+    if (etcd_msg_poll_ms < 1 || etcd_msg_poll_ms > 3000) {
+        std::cerr << "etcd_msg_poll_ms must be between 1 and 3000" << std::endl;
+        return -1;
+    }
     asio_address = NB_ARG(asio_address);
     asio_port = NB_ARG(asio_port);
     asio_recv_timeout_s = NB_ARG(asio_recv_timeout_s);
@@ -1169,6 +1186,50 @@ xferBenchConfig::loadParams(void) {
             std::cout << "Using address " << asio_address << " port " << asio_port
                       << " for ASIO runtime" << std::endl;
         }
+    }
+
+    try {
+        const auto keys_per_thread = NB_ARG(memos_keys_per_thread);
+        if (keys_per_thread > nixlbench::max_memos_keys_per_thread) {
+            throw std::invalid_argument("--memos_keys_per_thread must be in [0, 1000000]");
+        }
+        memos_keys_per_thread = static_cast<size_t>(keys_per_thread);
+        memos_reuse_local = NB_ARG(memos_reuse_local);
+        if (memos_reuse_local && memos_keys_per_thread == 0) {
+            throw std::invalid_argument("local buffer reuse requires a MEMOS key pool");
+        }
+        if (memos_keys_per_thread != 0) {
+            if (worker_type != XFERBENCH_WORKER_NIXL || backend != XFERBENCH_BACKEND_DOCA_MEMOS ||
+                (op_type != XFERBENCH_OP_READ && op_type != XFERBENCH_OP_WRITE) ||
+                initiator_seg_type != XFERBENCH_SEG_TYPE_DRAM || num_initiator_dev != 1 ||
+                num_target_dev != 1 || mode != XFERBENCH_MODE_SG ||
+                scheme != XFERBENCH_SCHEME_PAIRWISE || start_batch_size != max_batch_size ||
+                recreate_xfer || reregister_mem ||
+                randomize_location_mode != XFERBENCH_RANDOMIZE_LOCATION_MODE_NONE) {
+                throw std::invalid_argument(
+                    "requires NIXL/DOCA_MEMOS READ or WRITE, DRAM, one device per side, "
+                    "SG/pairwise, fixed batch size, no request recreation, "
+                    "memory reregistration or location randomization");
+            }
+            if (memos_reuse_local && start_block_size == 0) {
+                throw std::invalid_argument(
+                    "local buffer reuse requires a nonzero start block size");
+            }
+            nixlbench::validateMemosKeyPoolSize(memos_keys_per_thread,
+                                                max_batch_size,
+                                                max_block_size,
+                                                total_buffer_size,
+                                                num_threads > 0 ? num_threads : 0,
+                                                pipeline_depth,
+                                                memos_reuse_local);
+            std::cout << "DOCA_MEMOS: " << memos_keys_per_thread << " distinct keys per thread, "
+                      << max_batch_size << " keys per transfer, local buffer reuse "
+                      << (memos_reuse_local ? "enabled" : "disabled") << std::endl;
+        }
+    }
+    catch (const std::invalid_argument &error) {
+        std::cerr << "Invalid MEMOS key-pool configuration: " << error.what() << std::endl;
+        return -1;
     }
 
     // Validate backend-specific configurations
@@ -1291,6 +1352,8 @@ xferBenchConfig::printConfig() {
             printOption("ETCD Endpoint ", etcd_endpoints);
             printOption("ETCD barrier poll interval (--etcd_barrier_poll_ms=N)",
                         std::to_string(etcd_barrier_poll_ms));
+            printOption("ETCD message poll interval (--etcd_msg_poll_ms=N)",
+                        std::to_string(etcd_msg_poll_ms));
         }
     } else if (runtime_type == XFERBENCH_RT_ASIO) {
         printOption("ASIO Address (--asio_address) ", asio_address);
@@ -1305,6 +1368,13 @@ xferBenchConfig::printConfig() {
             "(--backend=[UCX,GDS,GDS_MT,AIS,POSIX,MOONCAKE,HF3FS,OBJ,REDIS,WQS,GUSLI,AZURE_BLOB,"
             "DOCA_MEMOS,DAOS])",
             backend);
+        if (backend == XFERBENCH_BACKEND_DOCA_MEMOS) {
+            printOption("Keys per thread (--memos_keys_per_thread)",
+                        std::to_string(memos_keys_per_thread == 0 ? max_batch_size :
+                                                                    memos_keys_per_thread));
+            printOption("Reuse local buffers (--memos_reuse_local)",
+                        memos_reuse_local ? "true" : "false");
+        }
         printOption("Enable pt (--enable_pt=[0,1])", std::to_string(enable_pt));
         printOption("Progress threads (--progress_threads=N)", std::to_string(progress_threads));
         printOption("Device list (--device_list=dev1,dev2,...)", device_list);

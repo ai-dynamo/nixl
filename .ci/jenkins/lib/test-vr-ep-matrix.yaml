@@ -64,8 +64,8 @@ env:
   SLURM_GRES: gpu:4
   SLURM_MEM: 256G
   SLURM_MINCPUS: 48
-  # Nodes whose configuration differs from the rest of the partition
-  SLURM_EXCLUDE: 'vr-nvl72-ts3-l06-comp137,vr-nvl72-ts3-l06-comp139,vr-nvl72-ts3-l06-comp141,vr-nvl72-ts2b-l10-comp102'
+  # IMEX feature as a proxy for a working NVLink fabric, which the UCX device API tests need
+  SLURM_CONSTRAINT: 'IMEX'
   SLURM_JOB_TIMEOUT: '02:30:00'
   SLURM_IMMEDIATE_TIMEOUT: 410400
   SSH_CREDENTIALS_ID: 'svc-nixl-ssh_key'
@@ -113,6 +113,15 @@ runs_on_dockers:
      build_args: '--build-arg ARCH=${arch}'
     }
 
+  - {
+     file: '.ci/dockerfiles/Dockerfile.slurm_helper',
+     name: 'slurm_helper',
+     arch: "aarch64",
+     tag: "${CI_IMAGE_TAG}",
+     limits: "{memory: 2Gi, cpu: 1000m}",
+     requests: "{memory: 2Gi, cpu: 1000m}"
+    }
+
 matrix:
   axes:
     arch:
@@ -123,6 +132,7 @@ taskName: "${name}/${arch}/${axis_index}"
 steps:
   - name: Compiling NIXL EP Docker Image for VR
     containerSelector: "{name: 'build_helper_dl_ep'}"
+    stage: build
     credentialsId:
       - 'svc-nixl-il-artifactory-token'
       - 'svc-nixl-github-read-only-token'
@@ -158,7 +168,8 @@ steps:
       done
 
   - name: Allocate VR EP Environment
-    containerSelector: "{name: 'build_helper_dl_ep'}"
+    containerSelector: "{name: 'slurm_helper'}"
+    stage: test
     parallel: false
     shell: action
     module: slurmCI
@@ -170,6 +181,8 @@ steps:
       nodes: "${SLURM_NODES}"
       jobTimeout: "${SLURM_JOB_TIMEOUT}"
       immediateTimeout: "${SLURM_IMMEDIATE_TIMEOUT}"
+      queueReportEvery: "3600"
+      queueAlertGithubCredentialsId: "svc-nixl-github-token"
       jobName: "${JOB_BASE_NAME}-${BUILD_NUMBER}"
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_ep_${BUILD_NUMBER}.txt"
       credentialsId: "${SSH_CREDENTIALS_ID}"
@@ -178,13 +191,14 @@ steps:
         "--gres=${SLURM_GRES}",
         "--mem=${SLURM_MEM}",
         "--mincpus=${SLURM_MINCPUS}",
-        "--exclude=${SLURM_EXCLUDE}"
+        "--constraint=${SLURM_CONSTRAINT}"
       ]
 
   - name: Sync Container Image
     # Import the image onto the node before the timed test stages, so a slow
     # registry pull is not counted against (and does not time out) a test stage.
-    containerSelector: "{name: 'build_helper_dl_ep'}"
+    containerSelector: "{name: 'slurm_helper'}"
+    stage: test
     timeout: 30
     parallel: false
     shell: action
@@ -200,7 +214,8 @@ steps:
       containerName: "nixl-ci-vr-ep-${BUILD_NUMBER}"
 
   - name: Run VR NIXL EP tests
-    containerSelector: "{name: 'build_helper_dl_ep'}"
+    containerSelector: "{name: 'slurm_helper'}"
+    stage: test
     timeout: "${TEST_TIMEOUT}"
     parallel: false
     shell: action
@@ -219,7 +234,7 @@ steps:
       containerName: "nixl-ci-vr-ep-${BUILD_NUMBER}"
 
 pipeline_stop:
-  containerSelector: "{name: 'build_helper_dl_ep'}"
+  containerSelector: "{name: 'slurm_helper'}"
   parallel: false
   shell: action
   module: slurmCI

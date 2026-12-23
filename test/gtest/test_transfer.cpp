@@ -386,12 +386,13 @@ protected:
                  size_t expected_count,
                  const std::string &expected_notif,
                  nixl_notifs_t notif_map = {},
-                 nixlAgent *sender = nullptr) {
+                 nixlAgent *sender = nullptr,
+                 int retries = retry_count) {
         // Without a progress thread nothing else advances the sender's worker,
         // so its queued notifications would never be flushed to the receiver.
         // When the sender is the receiver, polling it below already does that.
         nixl_notifs_t sender_notifs;
-        for (int i = 0; i < retry_count; i++) {
+        for (int i = 0; i < retries; i++) {
             if (sender != nullptr && sender != &agent && !isProgressThreadEnabled()) {
                 ASSERT_EQ(NIXL_SUCCESS, sender->getNotifs(sender_notifs));
             }
@@ -510,6 +511,9 @@ protected:
                         std::this_thread::sleep_for(retry_timeout);
                     }
                     EXPECT_TRUE(status == NIXL_SUCCESS);
+                    if (status != NIXL_SUCCESS) {
+                        break;
+                    }
                 }
 
                 auto total_time = absl::ToDoubleSeconds(absl::Now() - start_time);
@@ -548,7 +552,15 @@ protected:
             thread.join();
         }
 
-        verifyNotifs(to, from_name, repeat * num_threads, notif_msg, std::move(notif_map), &from);
+        // After a stalled transfer, waiting for its notifications would only burn another full
+        // retry period: poll once to report how many arrived.
+        verifyNotifs(to,
+                     from_name,
+                     repeat * num_threads,
+                     notif_msg,
+                     std::move(notif_map),
+                     &from,
+                     HasFailure() ? 1 : retry_count);
     }
 
     // Whether UCX takes a sequence of strided local blocks as one SGL entry
@@ -744,7 +756,11 @@ TEST_P(TestTransfer, RandomSizes)
          {40, 2048, 2, 1}}};
     constexpr nixl_mem_t mem_type = DRAM_SEG;
 
+    // After a stalled transfer, every later one would wait out its full retry period too
     for (const auto &[size, count, repeat, num_threads] : test_cases) {
+        if (HasFailure()) {
+            break;
+        }
         std::vector<MemBuffer> src_buffers, dst_buffers;
 
         createRegisteredMem(getAgent(0), size, count, mem_type, src_buffers);
@@ -752,6 +768,9 @@ TEST_P(TestTransfer, RandomSizes)
 
         exchangeMD(0, 1);
         for (const auto op : {NIXL_WRITE, NIXL_READ}) {
+            if (HasFailure()) {
+                break;
+            }
             doTransfer(getAgent(0),
                        getAgentName(0),
                        getAgent(1),

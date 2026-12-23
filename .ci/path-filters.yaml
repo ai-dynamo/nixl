@@ -2,6 +2,7 @@
 # only the jobs mapped to the components a PR touches. The most specific
 # matching entry wins. Every file must match an entry: pre-commit rejects new
 # files that match nothing, and the dispatcher treats such a file as `all`.
+# GitHub Actions workflows read it too, through .github/workflows/changes.yml.
 # See .ci/docs/ci-overview.md, "Path filtering", for the rules and job mapping.
 components:
   docs:
@@ -13,13 +14,42 @@ components:
     - .agents/**   # skills symlink
     - .claude/**   # skills symlink
     - "*.md"
-  # Read by no Jenkins job: GitHub workflows, repo, lint and review config, and
-  # the path filter itself. Files only nightly jobs read stay in `all`.
+    # More specific than the code subtrees below: README-only PRs need no
+    # Jenkins build/test jobs. Keep packaging READMEs with their build
+    # components; see the exceptions below and the examples in AGENTS.md.
+    - benchmark/nixlbench/README.md
+    - benchmark/nixlbench/src/runtime/etcd/README.md
+    - contrib/README.md
+    - contrib/aws-efa/README.md
+    - examples/README.md
+    - examples/cpp/README.md
+    - examples/device/ep/README.md
+    - examples/device/ep/tests/elastic/README.md
+    - examples/python/README.md
+    - examples/python/remote_storage_example/README.md
+    - runtime/ep/README.md
+    - runtime/ssd_pooling/README.md
+    - runtime/store/README.md
+    - src/bindings/*/README.md
+    - src/bindings/python/*/README.md
+    - src/plugins/*/README.md
+    - src/plugins/*/*/README.md
+    - src/plugins/*/*/*/README.md
+    - src/utils/README.md
+    - src/utils/*/README.md
+    - src/utils/*/*/README.md
+    - test/README.md
+    - test/unit/plugins/*/README.md
+  # Read by no Jenkins PR job: GitHub workflows, repo, lint and review config,
+  # the path filter itself and the queue monitor job's files. Files only
+  # nightly jobs read stay in `all`.
   ci:
     - .github/**
+    - .ci/jenkins/lib/slurm-queue-monitor-matrix.yaml
     - .ci/path-filters.yaml
     - .ci/scripts/check_path_filters.py
     - .ci/scripts/check_prints.sh
+    - .ci/scripts/slurm-queue-monitor.py
     - /.clang-format
     - /.clang-tidy
     - /.coderabbit.yaml
@@ -28,6 +58,7 @@ components:
     - /.pre-commit-config.yaml
     - /CODEOWNERS
   nixl_store:
+    - runtime/store/bench/README.md   # Cargo discovers the package README implicitly
     - runtime/store/**
     - .github/workflows/store-checks.yml
     - .gitlab/test_store_smoke.sh
@@ -35,6 +66,8 @@ components:
   # has to be classified here explicitly.
   all:
     - /README.md   # pyproject.toml embeds it in the wheel
+    - examples/rust/README.md   # Cargo discovers the package README implicitly
+    - src/bindings/python/nixl-meta/README.md   # meson.build embeds it in the wheel
     - .ci/**
     - .gitlab/**
     - benchmark/**

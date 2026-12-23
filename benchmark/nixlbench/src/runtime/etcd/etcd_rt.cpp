@@ -34,6 +34,15 @@ constexpr int lease_ttl_s = 30;
 
 // Total wait before barrier() gives up, whatever its poll interval.
 constexpr auto barrier_timeout = std::chrono::seconds(180);
+
+// Total wait for a message or its acknowledgment, whatever the message poll interval.
+constexpr auto msg_timeout = std::chrono::seconds(180);
+
+// Total wait for the reduction contributions, whatever the message poll interval.
+constexpr auto reduce_timeout = std::chrono::seconds(90);
+
+// Total wait for a broadcast value, which the root writes before the barrier that precedes it.
+constexpr auto bcast_timeout = std::chrono::seconds(10);
 } // namespace
 
 // ETCD Runtime implementation
@@ -41,18 +50,16 @@ xferBenchEtcdRT::xferBenchEtcdRT(const std::string &benchmark_group,
                                  const std::string &etcd_endpoints,
                                  const int size,
                                  std::atomic<int> *terminate_input,
-                                 std::chrono::milliseconds barrier_poll_input) {
-    // Store parameters for later use in setup
-    stored_etcd_endpoints = etcd_endpoints.empty() ? ETCD_EP_DEFAULT : etcd_endpoints;
-    global_size = size;
-    terminate = terminate_input;
-    barrier_poll = barrier_poll_input;
-
-    // Initialize other members
-    namespace_prefix = "xferbench/" + benchmark_group + "/"; // Namespace for XFER benchmark
-    barrier_gen = 0;
-    my_rank = -1; // Will be set in setup()
-
+                                 std::chrono::milliseconds barrier_poll_input,
+                                 std::chrono::milliseconds msg_poll_input)
+    : stored_etcd_endpoints(etcd_endpoints.empty() ? ETCD_EP_DEFAULT : etcd_endpoints),
+      namespace_prefix("xferbench/" + benchmark_group + "/"), // Namespace for XFER benchmark
+      my_rank(-1), // Will be set in setup()
+      global_size(size),
+      barrier_gen(0),
+      barrier_poll(barrier_poll_input),
+      msg_poll(msg_poll_input),
+      terminate(terminate_input) {
     // Client will be initialized in setup()
 }
 
@@ -191,6 +198,16 @@ xferBenchEtcdRT::areAllPeersAlive() {
     return true;
 }
 
+bool
+xferBenchEtcdRT::waitMsgPoll(std::chrono::steady_clock::time_point deadline) const {
+    const auto now = std::chrono::steady_clock::now();
+    if (error() || now >= deadline) {
+        return false;
+    }
+    std::this_thread::sleep_until(std::min(now + msg_poll, deadline));
+    return true;
+}
+
 int
 xferBenchEtcdRT::getRank() const {
     return my_rank;
@@ -225,19 +242,17 @@ xferBenchEtcdRT::sendInt(int *buffer, int dest_rank) {
         std::string value_str = std::to_string(*buffer);
         client->put(msg_key, value_str);
 
-        int retries = 0;
+        const auto deadline = std::chrono::steady_clock::now() + msg_timeout;
         bool ack_received = false;
 
-        while (!ack_received && should_retry(retries)) {
+        while (!ack_received) {
             auto ack_response = client->get(ack_key);
             if (ack_response.error_code() == 0 && ack_response.value().as_string() == "received") {
                 ack_received = true;
                 // Clean up the acknowledgment
                 client->rm(ack_key);
-            } else {
-                // Wait and retry
-                std::this_thread::sleep_for(std::chrono::seconds(3));
-                retries++;
+            } else if (!waitMsgPoll(deadline)) {
+                break;
             }
         }
 
@@ -262,10 +277,10 @@ xferBenchEtcdRT::recvInt(int *buffer, int src_rank) {
     std::string ack_key = msg_key + "/ack";
 
     // Poll until the data is available (blocking)
-    int retries = 0;
+    const auto deadline = std::chrono::steady_clock::now() + msg_timeout;
     bool data_received = false;
 
-    while (!data_received && should_retry(retries)) {
+    while (!data_received) {
         auto response = client->get(msg_key);
         if (response.error_code() == 0) {
             // Get the value directly as a string
@@ -275,13 +290,10 @@ xferBenchEtcdRT::recvInt(int *buffer, int src_rank) {
                 // Convert string to integer
                 *buffer = std::stoi(value_str);
 
-                // Send acknowledgment
+                // The sender reuses the key for its next message once acknowledged
+                client->rm(msg_key);
                 client->put(ack_key, "received");
                 data_received = true;
-
-                // Delete the message after we've acknowledged it
-                std::this_thread::sleep_for(std::chrono::seconds(1)); // Brief delay
-                client->rm(msg_key);
 
                 return 0;
             }
@@ -289,10 +301,8 @@ xferBenchEtcdRT::recvInt(int *buffer, int src_rank) {
                 std::cerr << "Error converting value to integer: " << e.what() << std::endl;
                 return -1;
             }
-        } else {
-            // Wait and retry
-            std::this_thread::sleep_for(std::chrono::seconds(3));
-            retries++;
+        } else if (!waitMsgPoll(deadline)) {
+            break;
         }
     }
 
@@ -322,19 +332,17 @@ xferBenchEtcdRT::sendChar(char *buffer, size_t count, int dest_rank) {
             std::to_string(my_rank) + ":" + std::to_string(dest_rank) + ":" + std::to_string(count);
         client->put(msg_key, meta);
 
-        int retries = 0;
+        const auto deadline = std::chrono::steady_clock::now() + msg_timeout;
         bool ack_received = false;
 
-        while (!ack_received && should_retry(retries)) {
+        while (!ack_received) {
             auto ack_response = client->get(ack_key);
             if (ack_response.error_code() == 0 && ack_response.value().as_string() == "received") {
                 ack_received = true;
                 // Clean up the acknowledgment
                 client->rm(ack_key);
-            } else {
-                // Wait and retry
-                std::this_thread::sleep_for(std::chrono::seconds(3));
-                retries++;
+            } else if (!waitMsgPoll(deadline)) {
+                break;
             }
         }
 
@@ -360,10 +368,10 @@ xferBenchEtcdRT::recvChar(char *buffer, size_t count, int src_rank) {
     std::string ack_key = msg_key + "/ack";
 
     // Poll until the data is available (blocking)
-    int retries = 0;
+    const auto deadline = std::chrono::steady_clock::now() + msg_timeout;
     bool data_received = false;
 
-    while (!data_received && should_retry(retries)) {
+    while (!data_received) {
         // First check if metadata exists
         auto meta_response = client->get(msg_key);
         if (meta_response.error_code() == 0) {
@@ -377,22 +385,19 @@ xferBenchEtcdRT::recvChar(char *buffer, size_t count, int src_rank) {
                 size_t copy_size = std::min(data_str.size(), count);
                 std::copy(data_str.begin(), data_str.begin() + copy_size, buffer);
 
-                // Send acknowledgment
-                client->put(ack_key, "received");
-                data_received = true;
-
-                // Delete the message after we've acknowledged it
-                std::this_thread::sleep_for(std::chrono::seconds(1)); // Brief delay
+                // The sender reuses the keys for its next message once acknowledged
                 client->rm(data_key);
                 client->rm(msg_key);
+                client->put(ack_key, "received");
+                data_received = true;
 
                 return 0;
             }
         }
 
-        // Wait and retry
-        std::this_thread::sleep_for(std::chrono::seconds(3));
-        retries++;
+        if (!waitMsgPoll(deadline)) {
+            break;
+        }
     }
 
     if (!data_received) {
@@ -433,9 +438,9 @@ xferBenchEtcdRT::reduceSumDouble(double *local_value, double *global_value, int 
             } else {
                 expected = global_size - 1; // Fallback for simple 2-process case
             }
-            int retries = 0;
+            const auto deadline = std::chrono::steady_clock::now() + reduce_timeout;
 
-            while (received < expected && should_retry(retries, 30)) {
+            while (received < expected) {
                 auto response = client->ls(reduce_key);
                 if (response.error_code() == 0) {
                     for (const auto &kv : response.keys()) {
@@ -462,9 +467,8 @@ xferBenchEtcdRT::reduceSumDouble(double *local_value, double *global_value, int 
                     }
                 }
 
-                if (received < expected) {
-                    std::this_thread::sleep_for(std::chrono::seconds(3));
-                    retries++;
+                if (received < expected && !waitMsgPoll(deadline)) {
+                    break;
                 }
             }
 
@@ -557,10 +561,10 @@ xferBenchEtcdRT::broadcastInt(int *buffer, size_t count, int root_rank) {
 
         // Second phase: non-root processes read the value
         if (my_rank != root_rank) {
-            int retries = 0;
+            const auto deadline = std::chrono::steady_clock::now() + bcast_timeout;
             bool data_received = false;
 
-            while (!data_received && should_retry(retries, 10)) {
+            while (!data_received) {
                 auto response = client->get(bcast_key);
                 if (response.error_code() == 0) {
                     std::string value_str = response.value().as_string();
@@ -573,7 +577,6 @@ xferBenchEtcdRT::broadcastInt(int *buffer, size_t count, int root_rank) {
                             std::cerr << "Received data size (" << value_str.size()
                                       << ") is smaller than expected (" << count * sizeof(int)
                                       << ")" << std::endl;
-                            retries++;
                         }
                     }
                     catch (const std::exception &e) {
@@ -581,9 +584,9 @@ xferBenchEtcdRT::broadcastInt(int *buffer, size_t count, int root_rank) {
                                   << std::endl;
                         return -1;
                     }
-                } else {
-                    std::this_thread::sleep_for(std::chrono::seconds(1));
-                    retries++;
+                }
+                if (!data_received && !waitMsgPoll(deadline)) {
+                    break;
                 }
             }
 
