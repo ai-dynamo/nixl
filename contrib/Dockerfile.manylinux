@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -30,6 +31,8 @@ ARG BASE_IMAGE_TAG="13.5.1-devel-ubi8"
 # When overridden to an Artifactory URL, the wheel stage pulls the pre-built deps
 # image instead of building wheel_base locally (CI caching). Default builds wheel_base here.
 ARG wheel_base=wheel_base
+# "cuda" (default) or "rocm"; selects the wheel_base_<stack> stage.
+ARG GPU_STACK="cuda"
 
 # Defaults to scratch (SW-only); pass WEBRTC_IMAGE=<tag> when building with
 # GPUDirect-TCPXO hardware support (ENABLE_GPUDIRECT_TCPXO_HW=true).
@@ -47,11 +50,25 @@ RUN mkdir -p /opt/nixl-cuda-pkgconfig && \
 
 # Manylinux build base — official PyPA image (public on quay.io; ECR pull-through
 # available). AlmaLinux 8 / glibc 2.28 => manylinux_2_28 wheels.
-FROM ${MANYLINUX_IMAGE}_${ARCH}:${MANYLINUX_IMAGE_TAG} AS wheel_base
+FROM ${MANYLINUX_IMAGE}_${ARCH}:${MANYLINUX_IMAGE_TAG} AS manylinux_base
 
-# Re-declare args needed inside this stage (pre-FROM args are only visible to FROM lines).
-ARG ARCH="x86_64"
-ARG DEFAULT_PYTHON_VERSION="3.14"
+# Trusts the root CA of a TLS-intercepting proxy, passed as the "proxy_ca" build
+# secret (build-container.sh --proxy-ca-cert). A no-op without the secret.
+# Secrets are not part of the layer cache key; the checksum argument is.
+ARG PROXY_CA_SHA256=""
+RUN --mount=type=secret,id=proxy_ca,required=false \
+    if [ -s /run/secrets/proxy_ca ] && ! cmp -s /run/secrets/proxy_ca /etc/pki/ca-trust/source/anchors/proxy-ca.crt; then \
+        install -m 0644 /run/secrets/proxy_ca /etc/pki/ca-trust/source/anchors/proxy-ca.crt && \
+        update-ca-trust extract && \
+        ca_bundle=/etc/pki/tls/certs/ca-bundle.crt && \
+        if [ -f "${SSL_CERT_FILE:-}" ]; then { echo; cat /run/secrets/proxy_ca; } >> "$SSL_CERT_FILE"; fi && \
+        printf '[global]\ncert = %s\n' "$ca_bundle" > /etc/pip.conf && \
+        mkdir -p /etc/uv && printf 'system-certs = true\n' > /etc/uv/uv.toml && \
+        git config --system http.sslCAInfo "$ca_bundle" && \
+        mkdir -p /usr/local/cargo && printf '[http]\ncainfo = "%s"\n' "$ca_bundle" > /usr/local/cargo/config.toml; \
+    fi
+
+FROM manylinux_base AS wheel_base_cuda
 
 # torch wheel index. Decoupled from the toolkit version: PyTorch does not
 # publish wheels for every CUDA minor.
@@ -70,6 +87,85 @@ COPY --from=cuda /opt/nixl-cuda-pkgconfig/ /usr/lib64/pkgconfig/
 ENV CUDA_HOME=/usr/local/cuda \
     PATH=/usr/local/cuda/bin:${PATH} \
     LD_LIBRARY_PATH=/usr/local/cuda/lib64:/usr/local/cuda/lib64/stubs:${LD_LIBRARY_PATH:-}
+
+# ROCm build base (x86_64 only). ROCm is a build-time dependency here and a host
+# prerequisite at runtime; it is never bundled into the wheel.
+FROM manylinux_base AS wheel_base_rocm
+
+ARG ARCH="x86_64"
+ARG ROCM_VERSION="10.1.0"
+# Not configurable: the ROCm rpms install under /opt/rocm/core-<X.Y>.
+ENV ROCM_PATH=/opt/rocm
+
+# ROCm 10 and newer are on stable.repo.amd.com; 7.13 and 7.14 are on
+# repo.amd.com (packages-multi-arch). 7.14 is the oldest release accepted:
+# 7.13 has no amdrocm-hipfile packages, and the releases before it are
+# published elsewhere.
+#
+# The component rpms populate /opt/rocm/core-<X.Y> only. The unversioned
+# /opt/rocm/{bin,include,lib} that NIXL builds against is linked below instead
+# of installing the amdrocm-core metapackages that normally create it, which
+# would pull in the whole math and ML stack. amdrocm-runtime-devel (HIP and
+# HSA headers) is installed without dependencies: the only one not already there
+# is amdrocm-llvm-devel (2 GB, unused). Of amdrocm-llvm only the two libraries
+# libamd_comgr links are kept; the ldd check fails the build if that changes.
+RUN if [ "$ARCH" != "x86_64" ]; then \
+        echo "ERROR: GPU_STACK=rocm supports x86_64 only (ROCm publishes no $ARCH packages)" >&2; \
+        exit 1; \
+    fi && \
+    ROCM_MM="$(echo "$ROCM_VERSION" | cut -d. -f1,2)" && \
+    case "$ROCM_MM" in \
+        7.14) \
+            ROCM_REPO_URL="https://repo.amd.com/rocm/packages-multi-arch/rhel8/x86_64/"; \
+            ROCM_REPO_GPG="https://repo.amd.com/rocm/packages-multi-arch/gpg/rocm.gpg" ;; \
+        [1-9][0-9].*) \
+            ROCM_REPO_URL="https://stable.repo.amd.com/rocm/core/packages/rhel8/x86_64/"; \
+            ROCM_REPO_GPG="https://stable.repo.amd.com/rocm/gpg/packages.gpg" ;; \
+        *) \
+            echo "ERROR: ROCm $ROCM_VERSION is not supported: the wheel build needs ROCm 7.14, or 10.0 and newer" >&2; \
+            exit 1 ;; \
+    esac && \
+    printf '[amdrocm]\nname=AMD ROCm %s\nbaseurl=%s\nenabled=1\ngpgcheck=1\ngpgkey=%s\ntimeout=300\nretries=20\n' \
+        "$ROCM_VERSION" "$ROCM_REPO_URL" "$ROCM_REPO_GPG" > /etc/yum.repos.d/amdrocm.repo && \
+    ROCM_PKGS="" && \
+    for pkg in base sysdeps llvm runtime hipfile hipfile-devel hipify; do \
+        ROCM_PKGS="$ROCM_PKGS amdrocm-${pkg}${ROCM_MM}-${ROCM_VERSION}"; \
+    done && \
+    dnf install -y $ROCM_PKGS && \
+    dnf download --destdir /tmp/rocm-rpm "amdrocm-runtime-devel${ROCM_MM}-${ROCM_VERSION}" && \
+    rpm -K /tmp/rocm-rpm/*.rpm | grep 'signatures OK' && \
+    rpm -i --nodeps /tmp/rocm-rpm/*.rpm && \
+    rm -r /tmp/rocm-rpm && \
+    dnf clean all && \
+    ROCM_CORE="$ROCM_PATH/core-${ROCM_MM}" && \
+    find "$ROCM_CORE/lib/llvm" -mindepth 1 \( -type f -o -type l \) \
+        ! -name 'libLLVM.so*' ! -name 'libLLVM-*.so' ! -name 'libclang-cpp.so*' -delete && \
+    rm -f "$ROCM_CORE/bin/hipify-clang" && \
+    # No package installed here creates /opt/rocm/{bin,include,lib}: they are
+    # update-alternatives links made by the amdrocm-core metapackages. .info is
+    # linked too, so that the ROCm version can be read from $ROCM_PATH.
+    for entry in bin include lib .info; do \
+        [ -e "$ROCM_PATH/$entry" ] || ln -s "$ROCM_CORE/$entry" "$ROCM_PATH/$entry"; \
+    done && \
+    for f in lib/libamdhip64.so include/hip/hip_runtime.h bin/hipify-perl \
+             lib/libhsa-runtime64.so include/hsa/hsa.h \
+             lib/libhipfile.so include/hipfile.h .info/version; do \
+        test -e "$ROCM_PATH/$f" || { echo "ERROR: ROCm $ROCM_VERSION install is missing $ROCM_PATH/$f" >&2; exit 1; }; \
+    done && \
+    if ldd "$ROCM_PATH/lib/libamdhip64.so" "$ROCM_PATH/lib/libhipfile.so" | grep 'not found'; then \
+        echo "ERROR: the ROCm $ROCM_VERSION runtime has unresolved libraries" >&2; \
+        exit 1; \
+    fi
+
+ENV PATH=${ROCM_PATH}/bin:${PATH} \
+    LD_LIBRARY_PATH=${ROCM_PATH}/lib:${LD_LIBRARY_PATH:-}
+
+FROM wheel_base_${GPU_STACK} AS wheel_base
+
+# Re-declare args needed inside this stage (pre-FROM args are only visible to FROM lines).
+ARG ARCH="x86_64"
+ARG DEFAULT_PYTHON_VERSION="3.14"
+ARG GPU_STACK
 
 # CUDA needs gcc <= 14. The PyPA manylinux base + system "Development Tools" can
 # pull in a gcc that CUDA rejects, so pin gcc-toolset-14 on PATH ahead of the
@@ -135,11 +231,13 @@ RUN yum groupinstall -y 'Development Tools' &&  \
     pciutils-devel \
     wget \
     xz \
-    zlib
+    zlib && \
+    if [ "$GPU_STACK" = "rocm" ]; then dnf clean all; fi
 
 # CUDA 13 nvCOMP developer files, pinned to NVIDIA's redistrib manifest.
 ENV NVCOMP_HOME=/opt/nvcomp
 RUN set -eu; \
+    if [ "$GPU_STACK" != "rocm" ]; then \
     case "$ARCH" in \
         x86_64) nvcomp_arch=linux-x86_64; sha256=6ae05e27ccab303fdb29009605a6ddf5abfc64be7fd95ae43c5e615bf69d3376 ;; \
         aarch64|arm64) nvcomp_arch=linux-sbsa; sha256=ffb28bb76a1524f86de44bb2ed16b45841677d925326cd9199e3a017dacdd324 ;; \
@@ -151,7 +249,8 @@ RUN set -eu; \
     printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c -; \
     mkdir -p "$NVCOMP_HOME"; \
     tar -xJf "$archive" --strip-components=1 -C "$NVCOMP_HOME"; \
-    rm -f "$archive"
+    rm -f "$archive"; \
+    fi
 
 # Build latest hwloc from source to avoid older RHEL8 API limitations.
 RUN cd /tmp && \
@@ -168,7 +267,8 @@ RUN cd /tmp && \
 # Build OpenSSL
 ARG OPENSSL_VERSION="3.0.16"
 ARG OPENSSL_SHA256="57e03c50feab5d31b152af2b764f10379aecd8ee92f16c985983ce4a99f7ef86"
-RUN yum install -y perl-IPC-Cmd perl-Test-Simple perl-Data-Dumper perl-Time-Piece
+RUN yum install -y perl-IPC-Cmd perl-Test-Simple perl-Data-Dumper perl-Time-Piece && \
+    if [ "$GPU_STACK" = "rocm" ]; then dnf clean all; fi
 RUN cd /tmp && \
     wget -q ${WGET_RETRY_OPTS} "https://www.openssl.org/source/openssl-${OPENSSL_VERSION}.tar.gz" && \
     echo "${OPENSSL_SHA256}  openssl-${OPENSSL_VERSION}.tar.gz" | sha256sum -c - && \
@@ -238,6 +338,9 @@ RUN wget -q ${WGET_RETRY_OPTS} "https://github.com/expontech/wqs_mock/archive/${
     rm -rf "/tmp/wqs_mock-${WQS_MOCK_REF}" "/tmp/wqs_mock-${WQS_MOCK_REF}.tar.gz"
 
 # Build Abseil from source (required for absl/log).
+# The ROCm build removes each source tree in the RUN that built it, to keep the
+# layer small. These rm take no -f on purpose: if a path has moved (WORKDIR,
+# clone directory, version) the build must fail, not silently keep the tree.
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone https://github.com/abseil/abseil-cpp.git && \
     cd abseil-cpp && \
     git fetch --depth 1 origin ${ABSL_TAG} && \
@@ -252,7 +355,8 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone https://gi
         -DABSL_ENABLE_INSTALL=ON && \
     make -j${NPROC:-$(nproc)} && \
     make install && \
-    ldconfig
+    ldconfig && \
+    if [ "$GPU_STACK" = "rocm" ]; then rm -r /workspace/abseil-cpp; fi
 
 ARG GRPC_NPROC
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone --recurse-submodules -b ${GRPC_TAG} --depth 1 --shallow-submodules https://github.com/grpc/grpc && \
@@ -275,7 +379,8 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone --recurse-
     -DgRPC_ZLIB_PROVIDER=package ../.. && \
     make -j${GRPC_NPROC:-$(nproc)} && \
     make install && \
-    ldconfig
+    ldconfig && \
+    if [ "$GPU_STACK" = "rocm" ]; then rm -r /workspace/grpc; fi
 
 ENV LD_LIBRARY_PATH=/usr/local/lib:/usr/local/lib64:$LD_LIBRARY_PATH
 
@@ -292,10 +397,17 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig cd /workspace && \
 RUN wget ${WGET_RETRY_OPTS} https://curl.se/download/curl-8.19.0.tar.gz && \
     tar xzf curl-8.19.0.tar.gz && cd curl-8.19.0 && \
     ./configure --prefix=/usr/local --with-ssl=/usr/local/openssl --without-libpsl --enable-shared && \
-    make -j${NPROC:-$(nproc)} && make install
+    make -j${NPROC:-$(nproc)} && make install && \
+    if [ "$GPU_STACK" = "rocm" ]; then rm -r /workspace/curl-8.19.0 /workspace/curl-8.19.0.tar.gz; fi
 
-RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone --recurse-submodules --depth 1 --shallow-submodules https://github.com/aws/aws-sdk-cpp.git --branch 1.11.920
-RUN mkdir aws_sdk_build && cd aws_sdk_build && \
+# The ROCm build clones in the RUN that builds, so that the layer can drop the 2 GB tree.
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig if [ "$GPU_STACK" != "rocm" ]; then \
+    git clone --recurse-submodules --depth 1 --shallow-submodules https://github.com/aws/aws-sdk-cpp.git --branch 1.11.920; \
+    fi
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig if [ "$GPU_STACK" = "rocm" ]; then \
+    git clone --recurse-submodules --depth 1 --shallow-submodules https://github.com/aws/aws-sdk-cpp.git --branch 1.11.920; \
+    fi && \
+    mkdir aws_sdk_build && cd aws_sdk_build && \
     export LDFLAGS="-L/usr/local/openssl/lib64 -L/usr/local/openssl/lib" && \
     export CFLAGS="-I/usr/local/openssl/include" && \
     export CXXFLAGS="-I/usr/local/openssl/include" && \
@@ -305,7 +417,8 @@ RUN mkdir aws_sdk_build && cd aws_sdk_build && \
         -DCURL_LIBRARY=/usr/local/lib/libcurl.so \
         -DCURL_INCLUDE_DIR=/usr/local/include \
         -DOPENSSL_USE_STATIC_LIBS=OFF && \
-    make -j${NPROC:-$(nproc)} && make install
+    make -j${NPROC:-$(nproc)} && make install && \
+    if [ "$GPU_STACK" = "rocm" ]; then rm -r /workspace/aws-sdk-cpp /workspace/aws_sdk_build; fi
 
 ENV PKG_CONFIG_PATH=$PKG_CONFIG_PATH:/usr/local/lib64/pkgconfig:/usr/lib64/pkgconfig:/usr/lib/pkgconfig
 
@@ -319,7 +432,8 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone https://gi
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone --depth 1 https://github.com/GNOME/libxml2.git --branch 2.15 && \
     cd libxml2 && \
     ACLOCAL_PATH=/usr/share/aclocal ./autogen.sh && make -j${NPROC:-$(nproc)} && \
-    make install
+    make install && \
+    if [ "$GPU_STACK" = "rocm" ]; then rm -r /workspace/libxml2; fi
 
 # Fetch the upstream fix with its parent so git show can produce the patch.
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone --depth 1 https://github.com/Azure/azure-sdk-for-cpp.git --branch azure-storage-blobs_12.15.0 && \
@@ -340,7 +454,8 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone --depth 1 
     cmake --install sdk/core && \
     cmake --install sdk/storage/azure-storage-common && \
     cmake --install sdk/storage/azure-storage-blobs && \
-    cmake --install sdk/identity
+    cmake --install sdk/identity && \
+    if [ "$GPU_STACK" = "rocm" ]; then rm -r /workspace/azure-sdk-for-cpp; fi
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
@@ -350,7 +465,9 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     RUST_VERSION=1.95.0 \
     RUSTARCH=${ARCH}-unknown-linux-gnu
 
-RUN wget ${WGET_RETRY_OPTS} "https://static.rust-lang.org/rustup/archive/1.28.1/${RUSTARCH}/rustup-init" && \
+# The wheel build does not use Rust; the ROCm build skips the toolchain.
+RUN if [ "$GPU_STACK" != "rocm" ]; then \
+    wget ${WGET_RETRY_OPTS} "https://static.rust-lang.org/rustup/archive/1.28.1/${RUSTARCH}/rustup-init" && \
     chmod +x rustup-init && \
     ./rustup-init -y --no-modify-path --profile minimal --default-toolchain $RUST_VERSION --default-host ${RUSTARCH} && \
     case "$ARCH" in \
@@ -360,7 +477,8 @@ RUN wget ${WGET_RETRY_OPTS} "https://static.rust-lang.org/rustup/archive/1.28.1/
     esac && \
     echo "$RUSTUP_SHA256 *rustup-init" | sha256sum -c - && \
     rm rustup-init && \
-    chmod -R a+w $RUSTUP_HOME $CARGO_HOME
+    chmod -R a+w $RUSTUP_HOME $CARGO_HOME; \
+    fi
 
 # Build liburing from source (matching subprojects/liburing.wrap) so doca-kv.pc
 # (Requires.private: liburing >= 2.5) resolves without downgrading POSIX io_uring
@@ -392,14 +510,19 @@ RUN . /tmp/doca.env && \
         doca-sdk-rdma-devel-${DOCA_VER}.el8.${ARCH}.rpm \
         doca-sdk-verbs-${DOCA_VER}.el8.${ARCH}.rpm \
         doca-sdk-verbs-devel-${DOCA_VER}.el8.${ARCH}.rpm \
-        doca-sdk-gpunetio-${DOCA_VER}.el9.${ARCH}.rpm \
-        doca-sdk-gpunetio-devel-${DOCA_VER}.el9.${ARCH}.rpm \
         doca-sdk-telemetry-exporter-${DOCA_VER}.el8.${ARCH}.rpm \
         doca-sdk-telemetry-exporter-devel-${DOCA_VER}.el8.${ARCH}.rpm \
         collectx-clxapi-${DOCA_COLLECTX_VERSION}.${ARCH}.rpm \
         collectx-clxapidev-${DOCA_COLLECTX_VERSION}.${ARCH}.rpm; do \
         wget -q ${WGET_RETRY_OPTS} "${DOCA_BASE}/rhel8/${DOCA_ARCH}/Packages/${pkg}" || exit 1; \
     done && \
+    if [ "$GPU_STACK" != "rocm" ]; then \
+        for pkg in \
+            doca-sdk-gpunetio-${DOCA_VER}.el9.${ARCH}.rpm \
+            doca-sdk-gpunetio-devel-${DOCA_VER}.el9.${ARCH}.rpm; do \
+            wget -q ${WGET_RETRY_OPTS} "${DOCA_BASE}/rhel8/${DOCA_ARCH}/Packages/${pkg}" || exit 1; \
+        done; \
+    fi && \
     for pkg in \
         doca-sdk-kv-${DOCA_VER}.el9.${ARCH}.rpm \
         doca-sdk-kv-devel-${DOCA_VER}.el9.${ARCH}.rpm; do \
@@ -414,7 +537,7 @@ RUN . /tmp/doca.env && \
         dpacc-${DOCA_DPACC_VERSION}.el8.${ARCH}.rpm; do \
         wget -q ${WGET_RETRY_OPTS} -P /usr/share/doca-host-${DOCA_RELEASE}/repo/Packages "${DOCA_BASE}/rhel8/${DOCA_ARCH}/Packages/${pkg}" || exit 1; \
     done && \
-    pkg-config --cflags --libs doca-gpunetio && \
+    if [ "$GPU_STACK" != "rocm" ]; then pkg-config --cflags --libs doca-gpunetio; fi && \
     pkg-config --cflags --libs doca-telemetry-exporter && \
     pkg-config --cflags --libs doca-kv
 
@@ -427,7 +550,9 @@ WORKDIR /workspace
 RUN rm -rf /usr/lib/ucx
 RUN rm -rf /opt/hpcx/ucx
 
-RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig cd /workspace && \
+# gdrcopy is NVIDIA-only; it has no ROCm counterpart.
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig if [ "$GPU_STACK" != "rocm" ]; then \
+    cd /workspace && \
     git clone --depth 1 https://github.com/NVIDIA/gdrcopy.git && \
     cd gdrcopy && \
     git fetch --tags --depth=1 && \
@@ -437,13 +562,19 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig cd /workspace && \
     CUDA=/usr/local/cuda ./build-rpm-packages.sh && \
     rpm -Uvh gdrcopy-kmod-*.el8.noarch.rpm && \
     rpm -Uvh gdrcopy-*.el8.$ARCH.rpm && \
-    rpm -Uvh gdrcopy-devel-*.el8.noarch.rpm
+    rpm -Uvh gdrcopy-devel-*.el8.noarch.rpm; \
+    fi
 
 # Build libfabric from source
 RUN wget ${WGET_RETRY_OPTS} \
     "https://github.com/ofiwg/libfabric/releases/download/${LIBFABRIC_VERSION}/libfabric-${LIBFABRIC_VERSION#v}.tar.bz2" -O libfabric.tar.bz2 && \
     tar xjf libfabric.tar.bz2 && rm libfabric.tar.bz2 && \
     cd libfabric-* && \
+    if [ "$GPU_STACK" = "rocm" ]; then \
+        LIBFABRIC_GPU_PARAMS="--with-rocr=$ROCM_PATH --enable-rocr-dlopen"; \
+    else \
+        LIBFABRIC_GPU_PARAMS="--with-cuda=/usr/local/cuda --enable-cuda-dlopen --with-gdrcopy --enable-gdrcopy-dlopen"; \
+    fi && \
     ./autogen.sh && \
     ./configure --prefix=/usr/local \
                 --disable-verbs \
@@ -452,13 +583,11 @@ RUN wget ${WGET_RETRY_OPTS} \
                 --disable-usnic \
                 --disable-rstream \
                 --enable-efa \
-                --with-cuda=/usr/local/cuda \
-                --enable-cuda-dlopen \
-                --with-gdrcopy \
-                --enable-gdrcopy-dlopen && \
+                $LIBFABRIC_GPU_PARAMS && \
     make -j${NPROC:-$(nproc)} && \
     make install && \
-    ldconfig
+    ldconfig && \
+    if [ "$GPU_STACK" = "rocm" ]; then rm -r /workspace/libfabric-*; fi
 
 # By default, uv downloads python packages to $HOME/.cache/uv and hard links them
 # from the virtual environment. This means that the files reside in /root/.cache/uv,
@@ -476,10 +605,13 @@ ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 RUN uv pip install --upgrade meson meson-python pybind11 patchelf pyYAML click setuptools tabulate auditwheel tomlkit
 # Install the default PyTorch used by the outer NIXL build. Per-version NIXL EP
 # extensions are built later in isolated environments by build-wheel.sh.
-# NIXL EP needs torch >= 2.14.
+# NIXL EP needs torch >= 2.14. A ROCm build installs no torch: it is a build
+# dependency of NIXL EP only, which is CUDA-only.
 ARG DEFAULT_TORCH_VERSION="2.14"
-RUN export UV_INDEX="https://download.pytorch.org/whl/${TORCH_CUDA_INDEX}" && \
-    uv pip install "torch==${DEFAULT_TORCH_VERSION}.*"
+RUN if [ "$GPU_STACK" != "rocm" ]; then \
+    export UV_INDEX="https://download.pytorch.org/whl/${TORCH_CUDA_INDEX}" && \
+    uv pip install "torch==${DEFAULT_TORCH_VERSION}.*"; \
+    fi
 # Upgrade setuptools to latest version for compatibility with PEP 639 (license format)
 RUN uv pip install --upgrade 'setuptools>=80.9.0'
 
@@ -509,6 +641,11 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig cd /usr/local/src &&
          UCX_SONAME_PARAM=""; \
          UCX_MODULE_DEEPBIND_PARAM=""; \
      fi && \
+     if [ "$GPU_STACK" = "rocm" ]; then \
+         UCX_GPU_PARAM="--with-rocm=$ROCM_PATH"; \
+     else \
+         UCX_GPU_PARAM="--with-cuda=/usr/local/cuda"; \
+     fi && \
      ./contrib/configure-release-mt  \
          --enable-shared             \
          --disable-static            \
@@ -518,7 +655,7 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig cd /usr/local/src &&
          --without-avx               \
          --enable-cma                \
          --enable-devel-headers      \
-         --with-cuda=/usr/local/cuda \
+         $UCX_GPU_PARAM              \
          --with-verbs                \
          --with-dm                   \
          --without-gdrcopy           \
@@ -530,13 +667,21 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig cd /usr/local/src &&
          $UCX_MODULE_DEEPBIND_PARAM && \
      make -j &&                      \
      make -j install-strip &&        \
-     ldconfig
+     ldconfig &&                     \
+     if [ "$GPU_STACK" = "rocm" ]; then \
+         if ! ls /usr/lib64/ucx/*rocm*.so* >/dev/null 2>&1; then \
+             echo "ERROR: UCX was built without its ROCm module (no *rocm* under /usr/lib64/ucx)" >&2; \
+             exit 1; \
+         fi && \
+         rm -r /usr/local/src/ucx; \
+     fi
 
 # Define webrtc stage after wheel_base so `--target wheel_base` builds never resolve it.
 FROM ${WEBRTC_IMAGE} AS webrtc
 
 FROM $wheel_base AS wheel
 
+ARG GPU_STACK
 ARG ARCH="x86_64"
 ARG BUILD_TYPE="release"
 ARG BUILD_NIXL_EP="true"
@@ -652,12 +797,16 @@ RUN if [ "$BUILD_UCX_SPCX_PLUGIN" = "true" ]; then \
 # meson setup clones the taskflow and prometheus-cpp [wrap-git] subprojects from github.com.
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     mkdir build && \
+    if [ "$GPU_STACK" = "rocm" ]; then \
+        BUILD_NIXL_EP="false"; \
+        BUILD_NIXL_EP_RUNTIME="false"; \
+        GPU_STACK_FLAGS="-Drocm_path=$ROCM_PATH"; \
+    else \
+        GPU_STACK_FLAGS="-Dnvcomp_path=$NVCOMP_HOME -Dcudapath_lib=/usr/local/cuda/lib64 -Dcudapath_inc=/usr/local/cuda/include -Drelease_wheel=true"; \
+    fi && \
     meson setup build/ --prefix=/usr/local/nixl --buildtype=$BUILD_TYPE -Dbuild_nixl_ep="$BUILD_NIXL_EP" \
         -Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" -Ducx_path=/usr/local \
-    -Dnvcomp_path="$NVCOMP_HOME" \
-    -Dcudapath_lib="/usr/local/cuda/lib64" \
-    -Dcudapath_inc="/usr/local/cuda/include" \
-    -Drelease_wheel=true && \
+    $GPU_STACK_FLAGS && \
     cd build && \
     ninja -j"${NPROC}" && \
     ninja install
@@ -669,16 +818,20 @@ ENV NIXL_PLUGIN_DIR=/usr/local/nixl/lib64/plugins
 RUN echo "/usr/local/nixl/lib/$ARCH-linux-gnu" > /etc/ld.so.conf.d/nixl.conf && \
     echo "/usr/local/nixl/lib/$ARCH-linux-gnu/plugins" >> /etc/ld.so.conf.d/nixl.conf && \
     ldconfig && \
-    OBJ_PLUGIN="$(find /usr/local/nixl -name libplugin_OBJ.so -print -quit)" && \
-    test -n "$OBJ_PLUGIN" || { echo "ERROR: libplugin_OBJ.so not found" >&2; exit 1; } && \
-    readelf -d "$OBJ_PLUGIN" | grep 'libcuobjclient' && \
+    if [ "$GPU_STACK" != "rocm" ]; then \
+        OBJ_PLUGIN="$(find /usr/local/nixl -name libplugin_OBJ.so -print -quit)"; \
+        test -n "$OBJ_PLUGIN" || { echo "ERROR: libplugin_OBJ.so not found" >&2; exit 1; }; \
+        readelf -d "$OBJ_PLUGIN" | grep 'libcuobjclient'; \
+    fi && \
     { test -n "$(find /usr/local/nixl -name libplugin_DOCA_MEMOS.so -print -quit)" || { echo "ERROR: libplugin_DOCA_MEMOS.so not found" >&2; exit 1; }; }
 
 # Require the dynamically linked NVCOMP plugin in the native installation.
 RUN set -e; \
+    if [ "$GPU_STACK" != "rocm" ]; then \
     plugin="$(find /usr/local/nixl -name libplugin_NVCOMP.so -print -quit)"; \
     test -n "$plugin" || { echo "ERROR: libplugin_NVCOMP.so not found" >&2; exit 1; }; \
-    LC_ALL=C readelf -d "$plugin" | grep -F 'Shared library: [libnvcomp.so.6]'
+    LC_ALL=C readelf -d "$plugin" | grep -F 'Shared library: [libnvcomp.so.6]'; \
+    fi
 
 # Create the wheel
 # No need to specifically add path to libcuda.so here, meson finds the stubs and links them
@@ -688,6 +841,13 @@ ARG WHL_TORCH_VERSIONS="2.14,2.15,2.16"
 ARG WHL_PLATFORM="manylinux_2_28_$ARCH"
 RUN IFS=',' read -ra PYTHON_VERSIONS <<< "$WHL_PYTHON_VERSIONS" && \
     EP_BUILD_FLAGS=() && \
+    if [ "$GPU_STACK" = "rocm" ]; then \
+        BUILD_NIXL_EP="false"; \
+        BUILD_NIXL_EP_RUNTIME="false"; \
+        GPU_STACK_FLAGS=(--rocm-path "$ROCM_PATH"); \
+    else \
+        GPU_STACK_FLAGS=(); \
+    fi && \
     if [ "$BUILD_NIXL_EP" = "true" ]; then EP_BUILD_FLAGS+=(--build-nixl-ep); fi && \
     if [ "$BUILD_NIXL_EP_RUNTIME" = "true" ]; then EP_BUILD_FLAGS+=(--build-nixl-ep-runtime); fi && \
     if [ "${#EP_BUILD_FLAGS[@]}" -gt 0 ]; then EP_BUILD_FLAGS+=(--torch-versions "$WHL_TORCH_VERSIONS"); fi && \
@@ -700,8 +860,19 @@ RUN IFS=',' read -ra PYTHON_VERSIONS <<< "$WHL_PYTHON_VERSIONS" && \
             --ucx-plugins-dir /usr/lib64/ucx \
             --nixl-plugins-dir $NIXL_PLUGIN_DIR \
             --output-dir dist \
-            "${EP_BUILD_FLAGS[@]}"; \
+            "${EP_BUILD_FLAGS[@]}" "${GPU_STACK_FLAGS[@]}"; \
     done
 
-# Meta package wheel, pushed to PyPI alongside the backend wheel.
-RUN cp build/src/bindings/python/nixl-meta/nixl*.whl dist/
+# Meta package wheel, pushed to PyPI alongside the backend wheel. A ROCm build
+# has none: wheel_merge_rocm.py adds the dispatcher to the nixl-rocm wheel.
+RUN if [ "$GPU_STACK" != "rocm" ]; then \
+      cp build/src/bindings/python/nixl-meta/nixl*.whl dist/; \
+    fi
+
+# Just the wheels, for "--target wheel_dist --output type=local,dest=<dir>"
+# (build-container.sh --wheel-output-dir).
+FROM scratch AS wheel_dist
+COPY --from=wheel /workspace/nixl/dist /
+
+# Keeps the wheel image as the default target.
+FROM wheel
