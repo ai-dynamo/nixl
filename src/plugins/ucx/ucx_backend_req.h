@@ -302,6 +302,7 @@ protected:
             reportPhase(nixl_trace_phase_t::NOTIF_SENT);
         }
         if (status == NIXL_IN_PROG) {
+            markSignaling();
             if (notifStatus_->unfinished.fetch_sub(1, std::memory_order_acq_rel) != 1) {
                 return NIXL_IN_PROG;
             }

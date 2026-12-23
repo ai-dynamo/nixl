@@ -458,6 +458,11 @@ protected:
     }
 
     void
+    progressSender() {
+        sender_->progress();
+    }
+
+    void
     progressWorkers() {
         sender_->progress();
         receiver_->progress();
@@ -1207,6 +1212,54 @@ TEST_F(ucxNotificationMt, StatusCheckDoesNotWaitForTheTracingOfARetriedFlush) {
               (std::vector<event_t>{{"nixl::wire.submitted", NIXL_SUCCESS},
                                     {"nixl::wire.completed", NIXL_SUCCESS},
                                     {"completed", NIXL_SUCCESS}}));
+}
+
+TEST_F(ucxNotificationMt, NotificationOfARetriedFlushCompletesTheTransferFromAnotherThread) {
+    const std::string payload(large_payload_size, 'n');
+    ASSERT_NO_FATAL_FAILURE(createTransfer(payload, &callback_));
+    if (IsSkipped()) {
+        return;
+    }
+
+    std::atomic<bool> sent = false;
+    std::atomic<bool> done = false;
+    callback_.onPhase = [&](nixl_trace_phase_t phase) {
+        if (phase == nixl_trace_phase_t::NOTIF_SENT) {
+            sent = true;
+        }
+    };
+    callback_.onCompleted = [&] { done = true; };
+    refuseFlushForMemory();
+    ASSERT_NO_FATAL_FAILURE(flushTransfer());
+    std::atomic<bool> stop = false;
+    std::thread retry([&] {
+        while (!sent && !stop) {
+            progressSender();
+        }
+    });
+    const bool notified = waitUntil([&] { return sent.load(); });
+    stop = true;
+    retry.join();
+    ASSERT_TRUE(notified);
+    EXPECT_FALSE(done);
+    stop = false;
+    std::thread send([&] {
+        while (!done && !stop) {
+            progressWorkers();
+        }
+    });
+    const bool completed = waitUntil([&] { return done.load(); });
+    const nixl_status_t status = completed ? transferStatus() : NIXL_IN_PROG;
+    stop = true;
+    send.join();
+    ASSERT_TRUE(completed);
+    EXPECT_EQ(NIXL_SUCCESS, status);
+    EXPECT_EQ(callback_.events,
+              (std::vector<event_t>{{"nixl::wire.submitted", NIXL_SUCCESS},
+                                    {"nixl::wire.completed", NIXL_SUCCESS},
+                                    {"nixl::notif.sent", NIXL_SUCCESS},
+                                    {"completed", NIXL_SUCCESS}}));
+    ASSERT_NO_FATAL_FAILURE(progressUntilReceived(payload));
 }
 
 } // namespace
