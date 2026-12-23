@@ -56,7 +56,10 @@ def run_script(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     docker = bin_dir / "docker"
-    docker.write_text('#!/bin/sh\necho "DOCKER $*"\n')
+    # The second form keeps an argument with spaces in it apart from the next.
+    docker.write_text(
+        '#!/bin/sh\necho "DOCKER $*"\nfor arg in "$@"; do echo "DOCKER-ARG $arg"; done\n'
+    )
     docker.chmod(docker.stat().st_mode | stat.S_IXUSR)
 
     def run(*args, env=None):
@@ -168,6 +171,24 @@ def test_proxy_ca_cert_is_passed_as_a_secret(run_script, proxy_ca):
     assert f"id=proxy_ca,src={proxy_ca.resolve()}" in args
     digest = hashlib.sha256(proxy_ca.read_bytes()).hexdigest()
     assert f"PROXY_CA_SHA256={digest}" in args
+
+
+def test_paths_with_spaces_stay_one_argument(run_script, tmp_path_factory):
+    directory = tmp_path_factory.mktemp("with space")
+    proxy_ca = directory / "proxy ca.pem"
+    proxy_ca.write_text("not a real certificate\n")
+    wheels = directory / "wheel out"
+    result = run_script(
+        *ROCM, "--proxy-ca-cert", str(proxy_ca), "--wheel-output-dir", str(wheels)
+    )
+    assert result.returncode == 0, result.stderr
+    argv = [
+        line.removeprefix("DOCKER-ARG ")
+        for line in result.stdout.splitlines()
+        if line.startswith("DOCKER-ARG ")
+    ]
+    assert f"id=proxy_ca,src={proxy_ca.resolve()}" in argv
+    assert f"type=local,dest={wheels}" in argv
 
 
 def test_no_proxy_ca_cert_leaves_the_build_unchanged(run_script):

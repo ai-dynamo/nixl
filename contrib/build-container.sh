@@ -551,6 +551,10 @@ if [ -n "$ROCM_VERSION" ]; then
     fi
 fi
 
+# Options of docker build that hold a path of the caller's. An array, unlike
+# BUILD_ARGS, keeps a path with spaces in it one argument.
+DOCKER_PATH_ARGS=()
+
 if [ -n "$PROXY_CA_CERT" ]; then
     if [ ! -f "$PROXY_CA_CERT" ] || [ ! -r "$PROXY_CA_CERT" ]; then
         error "ERROR:" "--proxy-ca-cert file not found or not readable: $PROXY_CA_CERT"
@@ -558,7 +562,7 @@ if [ -n "$PROXY_CA_CERT" ]; then
     if ! grep -q 'id=proxy_ca' "$DOCKER_FILE"; then
         error "ERROR:" "--proxy-ca-cert requires a dockerfile that consumes the proxy_ca secret (contrib/Dockerfile.manylinux); $DOCKER_FILE does not"
     fi
-    BUILD_ARGS+=" --secret id=proxy_ca,src=$(readlink -f "$PROXY_CA_CERT")"
+    DOCKER_PATH_ARGS+=(--secret "id=proxy_ca,src=$(readlink -f "$PROXY_CA_CERT")")
     BUILD_ARGS+=" --build-arg PROXY_CA_SHA256=$(sha256sum < "$PROXY_CA_CERT" | cut -d' ' -f1)"
 fi
 
@@ -670,7 +674,8 @@ if [ -n "$WHEEL_OUTPUT_DIR" ]; then
     if ! grep -q '^FROM .* AS wheel_dist$' "$DOCKER_FILE"; then
         error "ERROR:" "--wheel-output-dir requires a dockerfile with a wheel_dist stage (contrib/Dockerfile.manylinux); $DOCKER_FILE has none"
     fi
-    DOCKER_BUILD_TARGET="--target wheel_dist --output type=local,dest=$WHEEL_OUTPUT_DIR"
+    DOCKER_BUILD_TARGET="--target wheel_dist"
+    DOCKER_PATH_ARGS+=(--output "type=local,dest=$WHEEL_OUTPUT_DIR")
 fi
 
 # Infinia DDN libs: pre-pulled from Artifactory on the host and placed flat into
@@ -723,4 +728,4 @@ fi
 # The Dockerfiles use RUN --mount, which the legacy builder rejects. Default to
 # BuildKit for Docker releases that do not already (pre-23); podman ignores this.
 export DOCKER_BUILDKIT=${DOCKER_BUILDKIT:-1}
-docker build --platform linux/$ARCH -f $DOCKER_FILE $BUILD_ARGS ${DOCKER_BUILD_EXTRA_ARGS:-} $TAG $NO_CACHE ${DOCKER_BUILD_TARGET:-} $BUILD_CONTEXT || exit $?
+docker build --platform linux/$ARCH -f $DOCKER_FILE $BUILD_ARGS ${DOCKER_BUILD_EXTRA_ARGS:-} "${DOCKER_PATH_ARGS[@]}" $TAG $NO_CACHE ${DOCKER_BUILD_TARGET:-} $BUILD_CONTEXT || exit $?
