@@ -42,6 +42,8 @@
 #define NIXL_LIBFABRIC_DEFAULT_STRIPING_THRESHOLD (128 * 1024) // 128KB
 #define LF_EP_NAME_MAX_LEN 56
 #define NIXL_LIBFABRC_DEFAULT_POST_QUEUE_SIZE (32 * 1024) // 32K MPSC entries
+// Default of the "stale_entry_timeout_ms" backend parameter, see stale_entry_timeout_
+#define NIXL_LIBFABRIC_DEFAULT_STALE_ENTRY_TIMEOUT_MS 30000
 
 // Number of consecutive WRITE descriptors batched onto one rail with FI_MORE before flushing.
 #define NIXL_LIBFABRIC_FI_MORE_BATCH_SIZE 16
@@ -68,29 +70,34 @@ constexpr const char *NIXL_HANDSHAKE_TAG_CONN = "conn";
 
 // Wire-protocol version of the libfabric plugin, exchanged in the handshake. Bump it on any
 // incompatible imm_data or control-message change. 1: 8-bit agent index in imm_data (sends
-// "idx", no "ver"). 2: senders are resolved from the completion's source address.
-#define NIXL_LIBFABRIC_PROTO_VERSION 2u
+// "idx", no "ver"). 2: senders are resolved from the completion's source address. 3: 28-bit
+// XFER_ID in imm_data and in the notification header; writes without a notification carry no
+// remote CQ data; genNotif draws its own XFER_ID instead of using 0; the transfer-error message
+// carries flags.
+#define NIXL_LIBFABRIC_PROTO_VERSION 3u
 
 // The immediate data associated with an RDMA operation is 32 bits and is divided as follows:
-// | 4-bit MSG TYPE flag | 8-bit RESERVED | 16-bit XFER_ID | 4-bit RESERVED |
-// The 8-bit RESERVED held the peer agent index in protocol version 1; it must now be zero.
-// The 4-bit RESERVED held a write sequence id that no receiver read; it must now be zero, and
-// receivers ignore it because earlier protocol version 2 senders still set it.
+// | 4-bit MSG TYPE flag | 28-bit XFER_ID |
+// The XFER_ID took over the bits protocol version 1 used for the peer agent index and the
+// 4 bits earlier version 2 senders used for an unread write sequence id. It is 28 bits so the
+// process-wide counter wraps every 2^28 ids, not 2^16: a pending entry the target never released
+// is then far less likely to be matched by a later transfer that reuses its id.
 
 // Optimized bit field constants (compile-time computed)
 #define NIXL_MSG_TYPE_BITS 4
-#define NIXL_IMM_RESERVED_BITS 8
-#define NIXL_XFER_ID_BITS 16
+#define NIXL_XFER_ID_BITS 28
 
 // Pre-computed shift amounts for better performance
 #define NIXL_MSG_TYPE_SHIFT 0
-#define NIXL_IMM_RESERVED_SHIFT 4
-#define NIXL_XFER_ID_SHIFT 12
+#define NIXL_XFER_ID_SHIFT 4
 
 // Pre-computed masks (compile-time constants)
 #define NIXL_MSG_TYPE_MASK 0xFU // 0x0000000F (4 bits)
-#define NIXL_IMM_RESERVED_MASK 0xFFU // 0x000000FF (8 bits)
-#define NIXL_XFER_ID_MASK 0xFFFFU // 0x0000FFFF (16 bits)
+#define NIXL_XFER_ID_MASK 0x0FFFFFFFU // 28 bits
+
+// XFER_ID 0 is never handed out by getNextXferId(). A write posted with it carries no remote CQ
+// data, so it leaves nothing on the target: WRITEs without a notification use it.
+#define NIXL_XFER_ID_NONE 0U
 
 // Message type constants
 #define NIXL_LIBFABRIC_MSG_XFER_ERROR 1
@@ -103,7 +110,6 @@ constexpr const char *NIXL_HANDSHAKE_TAG_CONN = "conn";
 
 // Single-operation immediate data extraction (no intermediate shifts)
 #define NIXL_GET_MSG_TYPE_FROM_IMM(data) ((data) & NIXL_MSG_TYPE_MASK)
-#define NIXL_GET_IMM_RESERVED(data) (((data) >> NIXL_IMM_RESERVED_SHIFT) & NIXL_IMM_RESERVED_MASK)
 #define NIXL_GET_XFER_ID_FROM_IMM(data) (((data) >> NIXL_XFER_ID_SHIFT) & NIXL_XFER_ID_MASK)
 
 // Single-operation immediate data creation (minimal bit operations)
@@ -117,20 +123,25 @@ constexpr const char *NIXL_HANDSHAKE_TAG_CONN = "conn";
 constexpr inline uint64_t NIXL_LIBFABRIC_GIGA = 1000ull * 1000ull * 1000ull;
 
 /**
- * @brief Notification header for all fragments (10 bytes)
+ * @brief Notification header for all fragments (12 bytes)
  *
  * This is present in every fragment and contains only the essential
  * fields needed for fragment identification and reassembly.
  */
 struct BinaryNotificationHeader {
-    uint16_t notif_xfer_id; // Transfer ID for matching notifications
+    uint32_t notif_xfer_id; // Transfer ID for matching notifications (NIXL_XFER_ID_BITS wide)
     uint16_t notif_seq_id; // Fragment index (0, 1, 2...)
     uint16_t notif_seq_len; // Total number of fragments
     uint32_t payload_length; // Message bytes of this fragment
 } __attribute__((packed));
 
+// XferErrorPayload::flags: the transfer's notification was not sent, or not all of it. The target
+// retires the transfer's pending entry once final_completions writes have arrived, and never
+// delivers the notification.
+#define NIXL_XFER_ERROR_FLAG_NO_NOTIF 0x1U
+
 /**
- * @brief Payload of a NIXL_LIBFABRIC_MSG_XFER_ERROR control message (4 bytes)
+ * @brief Payload of a NIXL_LIBFABRIC_MSG_XFER_ERROR control message (8 bytes)
  *
  * The transfer this refers to is identified by the xfer_id embedded in the immediate data, so the
  * payload only carries how many of the transfer's writes actually completed. The initiator's count
@@ -139,6 +150,7 @@ struct BinaryNotificationHeader {
  */
 struct XferErrorPayload {
     uint32_t final_completions; // Writes that completed on the initiator and will reach the target
+    uint32_t flags; // NIXL_XFER_ERROR_FLAG_*
 } __attribute__((packed));
 
 /**
@@ -159,8 +171,8 @@ struct BinaryNotificationMetadata {
  * The notification payload consists of agent_name + message, which is treated as a single
  * combined payload that can be fragmented across multiple network messages.
  *
- * Fragment 0 layout: [Header:10B] [Metadata:10B] [combined_payload_chunk:variable]
- * Fragment 1+ layout: [Header:10B] [combined_payload_chunk:variable]
+ * Fragment 0 layout: [Header:12B] [Metadata:10B] [combined_payload_chunk:variable]
+ * Fragment 1+ layout: [Header:12B] [combined_payload_chunk:variable]
  *
  * After reassembly, use metadata.agent_name_length to split the combined payload:
  *   - agent_name = combined_payload.substr(0, agent_name_length)
@@ -297,8 +309,8 @@ template<typename T, typename U = T> struct pair_hash {
 
 // Global XFER_ID management
 namespace LibfabricUtils {
-// Get next unique XFER_ID
-uint16_t
+// Next XFER_ID from the process-wide counter, in [1, NIXL_XFER_ID_MASK]; never NIXL_XFER_ID_NONE
+uint32_t
 getNextXferId();
 } // namespace LibfabricUtils
 

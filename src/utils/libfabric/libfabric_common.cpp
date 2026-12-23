@@ -171,27 +171,17 @@ getNumConfiguredNumaNodes(int &node_count) {
 }
 
 // Process-wide XFER_ID counter; must stay unique per (peer, xfer_id) while a transfer is pending.
-static std::atomic<uint16_t> g_xfer_id_counter{1}; // 16-bit XFER_ID counter, start from 1
+static std::atomic<uint32_t> g_xfer_id_counter{1};
 
-uint16_t
+uint32_t
 getNextXferId() {
-    uint16_t xfer_id = g_xfer_id_counter.fetch_add(1);
-
-    // Handle wraparound: 16-bit field can hold 0 to 65,535
-    if (xfer_id > NIXL_XFER_ID_MASK) {
-        // Reset counter atomically and get a fresh ID
-        uint16_t expected = xfer_id;
-        while (expected > NIXL_XFER_ID_MASK &&
-               !g_xfer_id_counter.compare_exchange_weak(expected, 1)) {
-            expected = g_xfer_id_counter.load();
-        }
-        xfer_id = g_xfer_id_counter.fetch_add(1);
-        // Ensure we don't exceed the mask after reset
-        if (xfer_id > NIXL_XFER_ID_MASK) {
-            xfer_id = 1;
-        }
-    }
-
+    // The counter wraps at 2^32, a multiple of 2^NIXL_XFER_ID_BITS, so masking gives ids that
+    // cycle through [0, NIXL_XFER_ID_MASK]. Skip NIXL_XFER_ID_NONE: it marks writes that carry
+    // no remote CQ data.
+    uint32_t xfer_id;
+    do {
+        xfer_id = g_xfer_id_counter.fetch_add(1, std::memory_order_relaxed) & NIXL_XFER_ID_MASK;
+    } while (xfer_id == NIXL_XFER_ID_NONE);
     return xfer_id;
 }
 

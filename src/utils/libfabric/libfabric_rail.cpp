@@ -882,7 +882,7 @@ nixlLibfabricRail::setXferIdCallback(std::function<void(uint64_t, uint32_t)> cal
 
 void
 nixlLibfabricRail::setXferErrorCallback(
-    std::function<void(uint16_t, uint32_t, uint32_t)> callback) {
+    std::function<void(uint32_t, uint32_t, uint32_t, uint32_t)> callback) {
     xferErrorCallback = callback;
 }
 
@@ -1177,8 +1177,9 @@ nixlLibfabricRail::processRecvCompletion(struct fi_cq_data_entry *comp, fi_addr_
             memcpy(&payload, req->buffer, sizeof(payload));
             NIXL_DEBUG << "Received transfer-error message on rail " << rail_id
                        << " XFER_ID=" << xfer_id << " agent_idx=" << agent_idx
-                       << " final_completions=" << payload.final_completions;
-            xferErrorCallback(static_cast<uint16_t>(xfer_id), agent_idx, payload.final_completions);
+                       << " final_completions=" << payload.final_completions
+                       << " flags=" << payload.flags;
+            xferErrorCallback(xfer_id, agent_idx, payload.final_completions, payload.flags);
         } else {
             NIXL_ERROR << "No transfer-error callback set on rail " << rail_id;
             result = NIXL_ERR_BACKEND;
@@ -1256,6 +1257,15 @@ nixlLibfabricRail::processRemoteWriteCompletion(struct fi_cq_data_entry *comp,
 }
 
 // Per-Rail Libfabric Operation Wrappers
+
+namespace {
+// A write with XFER_ID NIXL_XFER_ID_NONE belongs to a transfer without a notification: no target
+// waits for it, so it is posted without remote CQ data and leaves no pending entry there.
+uint64_t
+remoteCqDataFlag(uint64_t immediate_data) {
+    return NIXL_GET_XFER_ID_FROM_IMM(immediate_data) == NIXL_XFER_ID_NONE ? 0 : FI_REMOTE_CQ_DATA;
+}
+} // namespace
 
 nixl_status_t
 nixlLibfabricRail::postRecv(nixlLibfabricReq *req) const {
@@ -1488,7 +1498,8 @@ nixlLibfabricRail::drainPostQueue() {
                 msg.data = pr.immediate_data;
 
                 const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
-                ret = fi_writemsg(endpoint, &msg, pr.fi_flags | FI_REMOTE_CQ_DATA);
+                ret = fi_writemsg(
+                    endpoint, &msg, pr.fi_flags | remoteCqDataFlag(pr.immediate_data));
             } else {
                 struct iovec iov{};
                 iov.iov_base = pr.local_addr;
@@ -1589,7 +1600,7 @@ nixlLibfabricRail::postWrite(const void *local_buffer,
         // Libfabric fi_writemsg call (supports FI_MORE flag)
         {
             const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
-            ret = fi_writemsg(endpoint, &msg, fi_flags | FI_REMOTE_CQ_DATA);
+            ret = fi_writemsg(endpoint, &msg, fi_flags | remoteCqDataFlag(immediate_data));
         }
 
         if (ret == 0) {
@@ -1673,7 +1684,8 @@ nixlLibfabricRail::postWriteBatch(const nixlLibfabricPostRequest *writes,
         msg.context = &write.req->ctx;
         msg.data = write.immediate_data;
 
-        const int ret = fi_writemsg(endpoint, &msg, write.fi_flags | FI_REMOTE_CQ_DATA);
+        const int ret =
+            fi_writemsg(endpoint, &msg, write.fi_flags | remoteCqDataFlag(write.immediate_data));
         if (ret == 0) {
             NIXL_TRACE << "RDMA write " << posted_out << "/" << count << " posted on rail "
                        << rail_id

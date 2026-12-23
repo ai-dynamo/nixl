@@ -127,9 +127,13 @@ private:
     std::atomic<nixl_status_t> error_status_; // Error status from CQ failures
     std::atomic<size_t> successful_requests_; // Requests that completed without an error
     std::atomic<bool> xfer_error_sent_; // Target already told about the failure
+    // WRITE notification fragments posted whose send has not completed yet. is_completed() waits
+    // for them too: a send can still fail in its CQ, and the handle must outlive the callback.
+    std::atomic<size_t> notif_sends_pending_;
+    std::atomic<bool> notif_send_failed_; // A notification fragment failed in its send CQ
 
 public:
-    uint16_t post_xfer_id;
+    uint32_t post_xfer_id;
     const nixl_xfer_op_t operation_;
     const std::string remote_agent_;
     bool has_notif;
@@ -175,6 +179,18 @@ public:
     /** Get error status */
     nixl_status_t
     get_error_status() const;
+
+    /** A notification fragment of this transfer was posted; its send completion is pending */
+    void
+    begin_notif_send();
+
+    /** The send of a notification fragment completed with status (or failed to post) */
+    void
+    end_notif_send(nixl_status_t status);
+
+    /** A notification fragment failed in its send CQ: the target may never get all of it */
+    bool
+    notif_send_failed() const;
 
     /** Claim the right to send the transfer-error message to the target.
      * @return true for the first caller of each post only, so the message is sent at most once
@@ -244,7 +260,7 @@ private:
     struct PendingNotification {
         std::string remote_agent;
         std::vector<std::string> message_fragments; // Store each fragment separately
-        uint16_t notif_xfer_id;
+        uint32_t notif_xfer_id;
         uint32_t expected_completions; // Expected transfer requests for this notif_xfer_id
         uint32_t received_completions; // Actual remote transfer completions received for this
                                        // notif_xfer_id
@@ -253,8 +269,13 @@ private:
         uint32_t total_message_length; // Total length of complete message (all fragments)
         uint16_t agent_name_length; // Length of agent_name in combined payload
         bool xfer_failed; // Initiator reported the transfer failed; stop waiting for its writes
+        // Initiator reported that the notification was not (fully) sent: retire the entry once
+        // its writes are in, without delivering anything
+        bool notif_aborted;
+        // When the entry was created; see sweepStalePendingLocked()
+        std::chrono::steady_clock::time_point created_at;
 
-        PendingNotification(uint16_t xfer_id)
+        PendingNotification(uint32_t xfer_id)
             : notif_xfer_id(xfer_id),
               expected_completions(0),
               received_completions(0),
@@ -262,19 +283,34 @@ private:
               received_msg_fragments(0),
               total_message_length(0),
               agent_name_length(0),
-              xfer_failed(false) {}
+              xfer_failed(false),
+              notif_aborted(false),
+              created_at(std::chrono::steady_clock::now()) {}
     };
 
-    // O(1) lookup with composite key = (sender_peer_idx << 16) | notif_xfer_id.
+    // O(1) lookup with composite key = (sender_peer_idx << 32) | notif_xfer_id.
     // The peer_idx half of the key is the SENDER's index in OUR agent_names_ table,
     // resolved from the completion's source address.
     static inline uint64_t
-    makePendingKey(uint32_t sender_peer_idx, uint16_t notif_xfer_id) {
-        return (static_cast<uint64_t>(sender_peer_idx) << 16) | notif_xfer_id;
+    makePendingKey(uint32_t sender_peer_idx, uint32_t notif_xfer_id) {
+        return (static_cast<uint64_t>(sender_peer_idx) << 32) | notif_xfer_id;
     }
 
     using pending_map_t = std::unordered_map<uint64_t, PendingNotification>;
     pending_map_t pending_notifications_;
+
+    // Backstop for entries that can never complete. A transfer's notification and its writes
+    // arrive within network latency of each other, and a 28-bit XFER_ID takes minutes to come
+    // round even at a million posts per second. So an entry that has waited this long with its
+    // notification still incomplete (only writes, or some fragments), or one the initiator told
+    // us to drop, is stranded: it is dropped before a later transfer could reuse its key. An
+    // entry with its whole notification, waiting for writes, is never dropped: its data may just
+    // be slow. Backend parameter "stale_entry_timeout_ms".
+    std::chrono::milliseconds stale_entry_timeout_;
+    // Keys of transfers the initiator told us to drop, until when to ignore late traffic for
+    // them: a notification fragment, or a write, that arrives after the entry was retired.
+    std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> retired_keys_;
+    std::chrono::steady_clock::time_point last_stale_sweep_;
 
     // Agents whose handshake arrived before the local createAgentConnection had registered
     // them in connections_. Drained inside createAgentConnection.
@@ -292,24 +328,72 @@ private:
     createAgentConnection(const std::string &agent_name,
                           const std::vector<std::array<char, 56>> &data_rail_endpoints);
 
-    // Private notification implementation with unified binary notification system
+    // Private notification implementation with unified binary notification system.
+    // tracking_handle: the WRITE whose notification this is. Each fragment's send completion is
+    // then tracked in it, so a send that fails in its CQ is reported by checkXfer.
     nixl_status_t
     notifSendPriv(const std::string &remote_agent,
                   std::vector<BinaryNotification> &binary_notifications,
                   uint32_t total_message_length,
-                  uint16_t notif_xfer_id,
-                  uint32_t expected_completions) const;
+                  uint32_t notif_xfer_id,
+                  uint32_t expected_completions,
+                  nixlLibfabricBackendH *tracking_handle = nullptr) const;
 
     // Tell the target that notif_xfer_id failed on this side and that only final_completions of
-    // its writes will arrive, so it stops waiting for the rest.
+    // its writes will arrive, so it stops waiting for the rest. flags: NIXL_XFER_ERROR_FLAG_*.
     nixl_status_t
     notifXferErrorPriv(const std::string &remote_agent,
-                       uint16_t notif_xfer_id,
-                       uint32_t final_completions) const;
+                       uint32_t notif_xfer_id,
+                       uint32_t final_completions,
+                       uint32_t flags) const;
 
     // Receiver-side handler for NIXL_LIBFABRIC_MSG_XFER_ERROR
     void
-    handleXferError(uint16_t notif_xfer_id, uint32_t sender_peer_idx, uint32_t final_completions);
+    handleXferError(uint32_t notif_xfer_id,
+                    uint32_t sender_peer_idx,
+                    uint32_t final_completions,
+                    uint32_t flags);
+
+    // Block until every request the handle has submitted has completed locally, progressing the
+    // rails when there is no progress thread to do it.
+    void
+    waitForSubmittedRequests(nixlLibfabricBackendH *backend_handle) const;
+
+    // postXfer is about to fail a WRITE with a notification after submitted of its writes went
+    // out, and the notification was not sent, or not all of it. Wait for those writes, then tell
+    // the target to retire the transfer's pending entry without delivering it; otherwise the
+    // entry would sit there holding write counts until a later transfer reused its XFER_ID.
+    // notif_attempted: some notification fragments may have been sent.
+    void
+    abortPostedWrite(nixlLibfabricBackendH *backend_handle,
+                     size_t submitted,
+                     bool notif_attempted) const;
+
+    // Tell the target once to retire this WRITE's pending entry without delivering its
+    // notification. Call only once every request of the handle has completed.
+    void
+    notifXferAbort(nixlLibfabricBackendH *backend_handle, const char *reason) const;
+
+    // Drop every pending entry from the sender with index sender_peer_idx in agent_names_: the
+    // sender went away or rebuilt its side, so none of them can complete.
+    void
+    purgePendingNotifications(uint32_t sender_peer_idx);
+
+    // Drop stranded entries and expired retired keys (see stale_entry_timeout_). Runs at most once
+    // per sweep interval, so it can be called on every new entry.
+    // @pre receiver_tracking_mutex_ is held
+    void
+    sweepStalePendingLocked(std::chrono::steady_clock::time_point now);
+
+    // Late traffic for key must be ignored: the initiator told us to drop that transfer.
+    // @pre receiver_tracking_mutex_ is held
+    bool
+    isRetiredKeyLocked(uint64_t key, std::chrono::steady_clock::time_point now);
+
+    // Remember that the transfer with this key was dropped (see retired_keys_)
+    // @pre receiver_tracking_mutex_ is held
+    void
+    retireKeyLocked(uint64_t key, std::chrono::steady_clock::time_point now);
 
     // Tell the target once that this transfer failed, so it stops waiting for writes that never
     // went out. Called only from checkXfer: an asynchronous post failure must not turn postXfer
@@ -675,13 +759,18 @@ public:
      *
      * Thread-safe method to track received data transfers.
      *
-     * @param[in] xfer_id 16-bit transfer ID that was received
+     * @param[in] xfer_id Transfer ID that was received
      * @param[in] sender_peer_idx The SENDER's index in our agent_names_ table, resolved
      *            from the source address of the write completion. Combined with
      *            xfer_id to form the pending_notifications_ joint key.
      */
     void
-    addReceivedXferId(uint16_t xfer_id, uint32_t sender_peer_idx);
+    addReceivedXferId(uint32_t xfer_id, uint32_t sender_peer_idx);
+
+    /** Number of notifications waiting on this agent as a target: for their writes, their
+     *  fragments, or to be retired. For tests and diagnostics. */
+    size_t
+    getPendingNotificationCount();
 
     // Notification Queuing Helper Methods
     /**
