@@ -265,14 +265,13 @@ sendDataQps(int fd,
     if (device_only) {
         // v3 header: capabilities describe which host QPs the peer may use; a device_only
         // engine exchanges only its device GET QPNs.
-        const uint32_t header[]{
-            data_qp_protocol_magic,
-            data_qp_protocol_version_v3,
-            data_qp_cap_device_get,
-            0,
-            0,
-            native_count,
-            native_count};
+        const uint32_t header[]{data_qp_protocol_magic,
+                                data_qp_protocol_version_v3,
+                                data_qp_cap_device_get,
+                                0,
+                                0,
+                                native_count,
+                                native_count};
         return sendAll(fd, header, sizeof(header)) &&
             sendAll(fd, peer.qpn_native.data(), native_count * sizeof(uint32_t));
     }
@@ -332,11 +331,10 @@ recvDataQps(int fd,
             if (caps != data_qp_cap_device_get || peer_data != 0 || peer_write != 0 ||
                 peer_native != native_count || peer_qpns != native_count) {
                 NIXL_ERROR << "GPUNETIO progress_mode=device_only QP set differs from the "
-                              "peer's: local native_qp_count=" << native_count
-                           << ", peer capabilities=" << caps << " data_qp_count=" << peer_data
-                           << " write_qp_count=" << peer_write
-                           << " native_qp_count=" << peer_native
-                           << " qpn_count=" << peer_qpns;
+                              "peer's: local native_qp_count="
+                           << native_count << ", peer capabilities=" << caps
+                           << " data_qp_count=" << peer_data << " write_qp_count=" << peer_write
+                           << " native_qp_count=" << peer_native << " qpn_count=" << peer_qpns;
                 return NIXL_ERR_INVALID_PARAM;
             }
             write_qpns.clear();
@@ -737,7 +735,8 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
                                     DOCA_GPU_MEM_TYPE_CPU_GPU,
                                     (void **)&notif_progress_gpu,
                                     (void **)&notif_progress_cpu);
-        if (result != DOCA_SUCCESS || notif_progress_gpu == nullptr || notif_progress_cpu == nullptr) {
+        if (result != DOCA_SUCCESS || notif_progress_gpu == nullptr ||
+            notif_progress_cpu == nullptr) {
             NIXL_ERROR << "Function doca_gpu_mem_alloc return " << doca_error_get_descr(result);
         }
 
@@ -842,8 +841,8 @@ nixlDocaEngine::~nixlDocaEngine() {
     for (int i = 0; i < nstreams; i++) {
         if (post_stream[i] != nullptr) {
             NIXL_DEBUG << "Before cudaStreamSynchronize post_stream " << i;
-            nixlDocaEngineCheckCudaError(
-                cudaStreamSynchronize(post_stream[i]), "stream synchronize");
+            nixlDocaEngineCheckCudaError(cudaStreamSynchronize(post_stream[i]),
+                                         "stream synchronize");
             nixlDocaEngineCheckCudaError(cudaStreamDestroy(post_stream[i]), "stream destroy");
             post_stream[i] = nullptr;
         }
@@ -1317,8 +1316,9 @@ nixl_status_t
 nixlDocaEngine::rejectHostProgress(const char *entry) const {
     static std::atomic<bool> warned{false};
     if (!warned.exchange(true, std::memory_order_relaxed)) {
-        NIXL_WARN << entry
-                  << " is not supported with progress_mode=device_only (device-initiated transfers only)";
+        NIXL_WARN
+            << entry
+            << " is not supported with progress_mode=device_only (device-initiated transfers only)";
     }
     return NIXL_ERR_NOT_SUPPORTED;
 }
@@ -1513,16 +1513,14 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
 
     NIXL_DEBUG << "connectClientRdmaQp: Send to server data qp connection details";
     // Data QP
-    if (!sendDataQps(
-            oob_sock_client, *rdma_qp, dataQpCount_, nativeQpCount_, isDeviceOnly())) {
+    if (!sendDataQps(oob_sock_client, *rdma_qp, dataQpCount_, nativeQpCount_, isDeviceOnly())) {
         NIXL_ERROR << "Failed to send connection details";
         result = DOCA_ERROR_CONNECTION_ABORTED;
         return NIXL_ERR_BACKEND;
     }
 
     // Notif QP
-    if (!isDeviceOnly() &&
-        !sendAll(oob_sock_client, &rdma_qp->qpn_notif, sizeof(uint32_t))) {
+    if (!isDeviceOnly() && !sendAll(oob_sock_client, &rdma_qp->qpn_notif, sizeof(uint32_t))) {
         NIXL_ERROR << "Failed to send connection details";
         result = DOCA_ERROR_CONNECTION_ABORTED;
         return NIXL_ERR_BACKEND;
@@ -1557,8 +1555,7 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
 
     // Notif QP
     NIXL_INFO << "Receive remote notif qp connection details";
-    if (!isDeviceOnly() &&
-        !recvAll(oob_sock_client, &remote_qpn_notif, sizeof(uint32_t))) {
+    if (!isDeviceOnly() && !recvAll(oob_sock_client, &remote_qpn_notif, sizeof(uint32_t))) {
         NIXL_ERROR << "Failed to receive remote connection details";
         result = DOCA_ERROR_CONNECTION_ABORTED;
         return NIXL_ERR_BACKEND;
@@ -1772,10 +1769,8 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
             // Even a legacy raw-QPN host must return a complete header: the device-only
             // peer otherwise sees EOF while waiting for its four-word version header.
             if (!isDeviceOnly() && dataQpnCount(dataQpCount_, nativeQpCount_) == 1) {
-                const uint32_t header[]{data_qp_protocol_magic,
-                                        data_qp_protocol_version,
-                                        dataQpCount_,
-                                        1};
+                const uint32_t header[]{
+                    data_qp_protocol_magic, data_qp_protocol_version, dataQpCount_, 1};
                 sendAll(oob_sock_client, header, sizeof(header));
             } else {
                 sendDataQps(
@@ -1789,8 +1784,7 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
 
     // Notif QP
     NIXL_DEBUG << "Server Receive remote notif qp connection details";
-    if (!isDeviceOnly() &&
-        !recvAll(oob_sock_client, &remote_qpn_notif, sizeof(uint32_t))) {
+    if (!isDeviceOnly() && !recvAll(oob_sock_client, &remote_qpn_notif, sizeof(uint32_t))) {
         NIXL_ERROR << "Failed to receive remote connection details";
         result = DOCA_ERROR_CONNECTION_ABORTED;
         return NIXL_ERR_BACKEND;
@@ -1810,8 +1804,7 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
 
     // Data QP
     NIXL_DEBUG << "Server Send remote notif qp connection details";
-    if (!sendDataQps(
-            oob_sock_client, *rdma_qp, dataQpCount_, nativeQpCount_, isDeviceOnly())) {
+    if (!sendDataQps(oob_sock_client, *rdma_qp, dataQpCount_, nativeQpCount_, isDeviceOnly())) {
         NIXL_ERROR << "Failed to send connection details";
         result = DOCA_ERROR_CONNECTION_ABORTED;
         return NIXL_ERR_BACKEND;
@@ -1819,8 +1812,7 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
 
     // Notif QP
     NIXL_DEBUG << "Server Send remote notif qp connection details";
-    if (!isDeviceOnly() &&
-        !sendAll(oob_sock_client, &rdma_qp->qpn_notif, sizeof(uint32_t))) {
+    if (!isDeviceOnly() && !sendAll(oob_sock_client, &rdma_qp->qpn_notif, sizeof(uint32_t))) {
         NIXL_ERROR << "Failed to send connection details";
         result = DOCA_ERROR_CONNECTION_ABORTED;
         return NIXL_ERR_BACKEND;

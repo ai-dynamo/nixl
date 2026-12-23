@@ -160,10 +160,12 @@ private:
     // notifications; "device_only" serves only device-initiated transfers and never launches it.
     enum class ProgressMode : uint8_t { host, device_only };
     ProgressMode progressMode_ = ProgressMode::host;
+
     bool
     isDeviceOnly() const {
         return progressMode_ == ProgressMode::device_only;
     }
+
     nixl_status_t
     rejectHostProgress(const char *entry) const;
     // Device GET channels; null when nativeQpCount_ is 0.
