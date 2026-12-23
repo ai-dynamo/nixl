@@ -120,14 +120,16 @@ def worker_reply(rank, round_idx, rows, scales, ids, weights, count):
 def run(rank):
     size = len(ATTENTION) + len(FFN)
     cohort = make_cohort(rank, size)
-    role = ep.AFDRole.ATTENTION if rank in ATTENTION else ep.AFDRole.FFN
+    if rank in ATTENTION:
+        buffer_cls, limits = ep.AFDAttentionBuffer, dict(max_ffn_ranks=len(FFN))
+    else:
+        buffer_cls, limits = ep.AFDFFNBuffer, dict(max_attention_ranks=len(ATTENTION))
     options = {
         "world_rank": rank,
         "max_num_scaleout_ranks": 1,
         "max_num_scaleup_ranks": size,
         "store": cohort.store,
-        "role": role,
-        "use_fp8_dispatch": True,
+        "dispatch_format": "fp8",
         "hidden": HIDDEN,
         "num_topk": TOPK,
         "num_experts_per_rank": EXPERTS_PER_FFN,
@@ -135,9 +137,9 @@ def run(rank):
         "explicitly_destroy": True,
     }
     with TestCase().assertRaisesRegex(ValueError, "divisible by 256"):
-        ep.ElasticBuffer(**(options | {"hidden": HIDDEN + 16}))
+        buffer_cls(**limits, **(options | {"hidden": HIDDEN + 16}))
 
-    buf = ep.ElasticBuffer(**options)
+    buf = buffer_cls(**limits, **options)
     buf.connect_ranks(list(cohort.peers))
     cohort.barrier("connected")
     buf.set_active_ranks(list(cohort.world_ranks))
@@ -218,20 +220,27 @@ def packed_inputs(rank, wire, round_idx):
 def run_packed(rank, wire):
     attention, ffn = (0, 2), (1, 3)
     cohort = make_cohort(rank, len(attention) + len(ffn))
-    buf = ep.ElasticBuffer(
-        world_rank=rank,
-        store=cohort.store,
+    sizing = dict(
         max_num_scaleout_ranks=1,
         max_num_scaleup_ranks=len(cohort.world_ranks),
-        role=ep.AFDRole.ATTENTION if rank in attention else ep.AFDRole.FFN,
-        use_fp8_dispatch=True,
-        afd_dispatch_format=wire,
+        dispatch_format=wire,
         hidden=HIDDEN,
         num_topk=1,
-        num_experts_per_rank=1,
         num_max_tokens_per_rank=CAPACITY,
+    )
+    if rank in attention:
+        buffer_cls, limits = ep.AFDAttentionBuffer, dict(max_ffn_ranks=len(ffn))
+    else:
+        buffer_cls, limits = ep.AFDFFNBuffer, dict(max_attention_ranks=len(attention))
+    buf = buffer_cls(
+        **limits,
+        **sizing,
+        world_rank=rank,
+        store=cohort.store,
+        num_experts_per_rank=1,
         explicitly_destroy=True,
     )
+    assert buf.num_bytes == buffer_cls.get_buffer_size_hint(**limits, **sizing)
     buf.connect_ranks(list(cohort.peers))
     cohort.barrier("connected")
     buf.set_active_ranks(list(cohort.world_ranks))

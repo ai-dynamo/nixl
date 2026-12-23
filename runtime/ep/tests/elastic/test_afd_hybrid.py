@@ -146,20 +146,27 @@ def check_packed_hybrid(rank, world, width, store, group, device, wire):
     # Send each Attention rank's rows over a rail to the next domain.
     targets = {source: (source + width) % world + 1 for source in attention}
     sources = {target: source for source, target in targets.items()}
-    buf = ep.ElasticBuffer(
-        world_rank=rank,
-        store=store,
+    sizing = dict(
         max_num_scaleout_ranks=world // width,
         max_num_scaleup_ranks=width,
-        role=ep.AFDRole.ATTENTION if rank in attention else ep.AFDRole.FFN,
-        use_fp8_dispatch=True,
-        afd_dispatch_format=wire,
+        dispatch_format=wire,
         hidden=PACKED_HIDDEN,
         num_topk=1,
-        num_experts_per_rank=1,
         num_max_tokens_per_rank=8,
+    )
+    if rank in attention:
+        buffer_cls, limits = ep.AFDAttentionBuffer, dict(max_ffn_ranks=len(ffn))
+    else:
+        buffer_cls, limits = ep.AFDFFNBuffer, dict(max_attention_ranks=len(attention))
+    buf = buffer_cls(
+        **limits,
+        **sizing,
+        world_rank=rank,
+        store=store,
+        num_experts_per_rank=1,
         explicitly_destroy=True,
     )
+    assert buf.num_bytes == buffer_cls.get_buffer_size_hint(**limits, **sizing)
     buf.connect_ranks([peer for peer in range(world) if peer != rank])
     dist.barrier(group=group)
     buf.set_active_ranks(list(range(world)))
@@ -240,10 +247,13 @@ def main():
         num_experts_per_rank=EXPERTS_PER_FFN,
         explicitly_destroy=True,
     )
-    role = ep.AFDRole.ATTENTION if rank % width == 0 else ep.AFDRole.FFN
     # A buffer sized for several domains uses direct routing with a single active domain.
     local_ranks = tuple(range(rank // width * width, (rank // width + 1) * width))
-    buf = ep.ElasticBuffer(**config, role=role, deterministic=True)
+    buf = (
+        ep.AFDAttentionBuffer(max_ffn_ranks=width - 1, **config)
+        if rank % width == 0
+        else ep.AFDFFNBuffer(max_attention_ranks=1, **config, deterministic=True)
+    )
     buf.connect_ranks([peer for peer in local_ranks if peer != rank])
     dist.barrier(group=group)
     buf.set_active_ranks(local_ranks)
@@ -276,14 +286,21 @@ def main():
             max_num_scaleup_ranks=4,
             num_max_tokens_per_rank=2048,
             num_topk=1,
-            use_fp8_dispatch=fp8,
-            num_zero_copy_slots=0,
         )
-        size = ep.ElasticBuffer.get_buffer_size_hint
+        wire = "fp8" if fp8 else "bf16"
+        # Reserve one domain for FFNs and the remaining domains for Attention.
+        num_ffn = probe["max_num_scaleup_ranks"]
+        num_attention = (domains - 1) * num_ffn
         assert (
-            size(**probe, role=ep.AFDRole.ATTENTION)
-            < size(**probe, role=ep.AFDRole.FFN)
-            < size(**probe)
+            ep.AFDAttentionBuffer.get_buffer_size_hint(
+                max_ffn_ranks=num_ffn, **probe, dispatch_format=wire
+            )
+            < ep.AFDFFNBuffer.get_buffer_size_hint(
+                max_attention_ranks=num_attention, **probe, dispatch_format=wire
+            )
+            < ep.ElasticBuffer.get_buffer_size_hint(
+                **probe, use_fp8_dispatch=fp8, num_zero_copy_slots=0
+            )
         )
     placements = [("dedicated", tuple(range(width)))]
     if domains == 3:
@@ -302,11 +319,13 @@ def main():
     # Attention position zero in the second domain relays even when it sends no local tokens.
     for placement, attention in placements:
         ffn = tuple(peer for peer in range(world) if peer not in attention)
-        role = ep.AFDRole.ATTENTION if rank in attention else ep.AFDRole.FFN
-        buf = ep.ElasticBuffer(**config, role=role, deterministic=True)
-        assert buf.num_bytes == ep.ElasticBuffer.get_buffer_size_hint(
-            **sizing, role=role
-        )
+        if rank in attention:
+            limits = dict(max_ffn_ranks=len(ffn))
+            buf = ep.AFDAttentionBuffer(**limits, **config)
+        else:
+            limits = dict(max_attention_ranks=len(attention))
+            buf = ep.AFDFFNBuffer(**limits, **config, deterministic=True)
+        assert buf.num_bytes == type(buf).get_buffer_size_hint(**limits, **sizing)
         buf.connect_ranks([peer for peer in range(world) if peer != rank])
         dist.barrier(group=group)
         buf.set_active_ranks(list(range(world)))

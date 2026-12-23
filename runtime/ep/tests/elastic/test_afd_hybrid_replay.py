@@ -358,16 +358,19 @@ def main():
             == 1
         ), devices
 
-    role = ep.AFDRole.ATTENTION if rank in ATTENTION else ep.AFDRole.FFN
+    if rank in ATTENTION:
+        buffer_cls, limits = ep.AFDAttentionBuffer, dict(max_ffn_ranks=len(WORKERS))
+    else:
+        buffer_cls, limits = ep.AFDFFNBuffer, dict(max_attention_ranks=len(ATTENTION))
     for fp8 in (False, True):
         for multiple in (False, True):
-            buf = ep.ElasticBuffer(
+            buf = buffer_cls(
+                **limits,
                 world_rank=rank,
                 store=store,
                 max_num_scaleout_ranks=expected_topology[1],
                 max_num_scaleup_ranks=expected_topology[2],
-                role=role,
-                use_fp8_dispatch=fp8,
+                dispatch_format="fp8" if fp8 else "bf16",
                 allow_multiple_reduction=multiple,
                 num_max_tokens_per_rank=CAPACITY,
                 hidden=HIDDEN,

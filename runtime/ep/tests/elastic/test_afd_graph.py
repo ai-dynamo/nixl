@@ -150,14 +150,18 @@ def run(rank):
         rank=rank,
         world_size=size,
     )
+    if rank == 1:
+        buffer_cls, limits = ep.AFDAttentionBuffer, dict(max_ffn_ranks=2)
+    else:
+        buffer_cls, limits = ep.AFDFFNBuffer, dict(max_attention_ranks=1)
     for fp8 in (False, True):
-        buf = ep.ElasticBuffer(
+        buf = buffer_cls(
+            **limits,
             store=cohort.store,
             world_rank=rank,
             max_num_scaleout_ranks=1,
             max_num_scaleup_ranks=size,
-            role=ep.AFDRole.ATTENTION if rank == 1 else ep.AFDRole.FFN,
-            use_fp8_dispatch=fp8,
+            dispatch_format="fp8" if fp8 else "bf16",
             num_max_tokens_per_rank=CAPACITY,
             hidden=HIDDEN,
             num_topk=TOP_K,
@@ -195,17 +199,21 @@ def run_shared_bucket(rank):
     x = x.expand(-1, HIDDEN).contiguous()
     options = {"do_expand": True, "expert_alignment": 1}
 
+    if source:
+        buffer_cls, limits = ep.AFDAttentionBuffer, dict(max_ffn_ranks=1)
+    else:
+        buffer_cls, limits = ep.AFDFFNBuffer, dict(max_attention_ranks=2)
     for fp8 in (False, True):
         routes = torch.zeros((count, 1), dtype=ep.topk_idx_t)
         if rank == 2:
             routes[-1] = -1
-        buf = ep.ElasticBuffer(
+        buf = buffer_cls(
+            **limits,
             store=cohort.store,
             world_rank=rank,
             max_num_scaleout_ranks=1,
             max_num_scaleup_ranks=size,
-            role=ep.AFDRole.ATTENTION if source else ep.AFDRole.FFN,
-            use_fp8_dispatch=fp8,
+            dispatch_format="fp8" if fp8 else "bf16",
             num_max_tokens_per_rank=CAPACITY,
             hidden=HIDDEN,
             num_topk=1,

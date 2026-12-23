@@ -143,25 +143,30 @@ def run(rank, layout, fp8):
     cohort = make_cohort(rank, world)
     attention = [peer for peer, role in enumerate(layout) if role == "A"]
     ffn = [peer for peer, role in enumerate(layout) if role == "F"]
-    role = ep.AFDRole.ATTENTION if rank in attention else ep.AFDRole.FFN
+    if rank in attention:
+        buffer_cls = ep.AFDAttentionBuffer
+        bound, num_peers = "max_ffn_ranks", len(ffn)
+    else:
+        buffer_cls = ep.AFDFFNBuffer
+        bound, num_peers = "max_attention_ranks", len(attention)
     maxima = {"max_num_scaleout_ranks": 1, "max_num_scaleup_ranks": world}
     for multiple in (False, True):
         sizing = {
             **maxima,
             "allow_multiple_reduction": multiple,
-            "use_fp8_dispatch": fp8,
             "num_max_tokens_per_rank": CAPACITY,
             "hidden": HIDDEN,
             "num_topk": TOPK,
         }
-        union = ep.ElasticBuffer.get_buffer_size_hint(**sizing)
+        union = ep.ElasticBuffer.get_buffer_size_hint(
+            **sizing, use_fp8_dispatch=fp8, num_zero_copy_slots=0
+        )
         options = {
             **sizing,
-            "role": role,
-            "max_attention_ranks": len(attention),
-            "max_ffn_ranks": len(ffn),
+            "dispatch_format": "fp8" if fp8 else "bf16",
+            bound: num_peers,
         }
-        token_bytes = ep.ElasticBuffer.get_buffer_size_hint(**options)
+        token_bytes = buffer_cls.get_buffer_size_hint(**options)
         assert ARENA_ALIGNMENT < token_bytes < union
         construction = {
             **options,
@@ -170,7 +175,9 @@ def run(rank, layout, fp8):
             "store": cohort.store,
             "explicitly_destroy": True,
         }
-        buf = ep.ElasticBuffer(**construction, deterministic=multiple)
+        if rank in ffn:
+            construction["deterministic"] = multiple
+        buf = buffer_cls(**construction)
         buf.connect_ranks(list(cohort.peers))
         cohort.barrier("connected")
         buf.set_active_ranks(list(cohort.world_ranks))

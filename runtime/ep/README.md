@@ -1,8 +1,10 @@
 # NIXL EP
 
-NIXL EP provides BF16/FP8/NVFP4 dispatch and BF16 combine using a fixed
-launch grid. Direct and hybrid modes share one kernel family; kernels read
-the mode and membership from a device topology descriptor. The
+Use `ElasticBuffer` for wide expert parallelism. For attention–FFN disaggregation
+(AFD), use `AFDAttentionBuffer` on Attention ranks and `AFDFFNBuffer` on FFN ranks.
+All three support BF16/FP8/NVFP4 dispatch and BF16 combine using a fixed launch
+grid. Direct and hybrid modes share one
+kernel family. Kernels read the mode and membership from a device topology descriptor. The
 NIXL/UCX transport supports planned membership changes between
 completed dispatch/combine pairs, including replay of retained CUDA graphs.
 
@@ -58,7 +60,7 @@ replacement process to a stale wire-up endpoint, without changing the process
 environment. Explicit `NIXL_UCX_UD_LINGER_TIMEOUT` or `UCX_UD_LINGER_TIMEOUT`
 settings override this default; the NIXL-prefixed setting takes precedence.
 
-Set `num_channels` on `ElasticBuffer` to choose the GPU RDMA channels per peer.
+Set `num_channels` on any buffer to choose the GPU RDMA channels per peer.
 Use the same value on every rank, including replacement ranks. The constructor
 value (default 64) overrides both `NIXL_UCX_RC_GDA_NUM_CHANNELS` and
 `UCX_RC_GDA_NUM_CHANNELS`. Hybrid-capable buffers take 2–64 channels and
@@ -71,7 +73,7 @@ NVLink mappings and CPU connection setup, including CPU-managed RDMA, remain ava
 Explicit `NIXL_UCX_TLS` or `UCX_TLS` settings in `ucx.conf` or the environment
 take precedence. To retain the queue-memory saving, select transports that exclude `rc_gda`.
 
-### Dispatch and combine
+### Wide EP dispatch and combine
 
 BF16 combine requires `hidden` divisible by 256, including pairs that use
 FP8 or NVFP4 dispatch.
@@ -113,12 +115,36 @@ fallback, allowing retained graphs to switch modes.
 
 ## Attention–FFN exchange
 
-Direct AFD serves attention and FFN ranks within one NVLink domain. Construct
-each rank's `ElasticBuffer` with the same hidden size, top-k, expert slots per
-FFN, dispatch dtype, and maximum token capacity. Assign
-`role=ep.AFDRole.ATTENTION` or `role=ep.AFDRole.FFN`, then use `connect_ranks`
+Choose the buffer class for the local rank. Use the same class for construction
+and `get_buffer_size_hint()`.
+
+| Endpoint | Python class | Required rank limit | Operations |
+| --- | --- | --- | --- |
+| Attention | `ep.AFDAttentionBuffer` | `max_ffn_ranks` | `dispatch_send`, `combine_recv` |
+| FFN | `ep.AFDFFNBuffer` | `max_attention_ranks` | `dispatch_recv`, `combine_send` |
+
+When migrating from `ep.ElasticBuffer(..., role=...)`, select the class above
+and omit `role` and `num_zero_copy_slots`. Only FFNs accept `deterministic` to
+sort received tokens. Replace `use_fp8_dispatch=True` with `dispatch_format="fp8"`.
+If you already specify `afd_dispatch_format`, rename it to `dispatch_format`
+and remove `use_fp8_dispatch`.
+
+Direct AFD serves Attention and FFN ranks within one NVLink domain. All ranks
+must agree on the hidden size, top-k, expert slots per FFN, dispatch format,
+reduction setting and maximum token capacity. Call `connect_ranks`
 with every participating peer in the same round. `set_active_ranks` activates
 the connected role roster. Logical expert IDs number the FFNs in ascending world-rank order.
+
+Both the constructor and `get_buffer_size_hint()` require the maximum number
+of ranks of the opposite role. Pass this limit by name or positionally after
+`max_num_scaleup_ranks`. It must be an integer from 1 to the maximum world
+size minus one. Use the same limit, `dispatch_format` and
+`allow_multiple_reduction` for construction and sizing.
+
+For example, with one Attention rank and seven FFNs, use
+`ep.AFDAttentionBuffer(max_ffn_ranks=7, **config)` on Attention and
+`ep.AFDFFNBuffer(max_attention_ranks=1, **config)` on each FFN. Query the FFN
+allocation with `ep.AFDFFNBuffer.get_buffer_size_hint(max_attention_ranks=1, **sizing)`.
 
 Attention ranks call `dispatch_send` with tokens and routes and use its handle
 with `combine_recv`. FFN ranks call `dispatch_recv`, apply routing weights to
@@ -140,11 +166,11 @@ Use the same token bucket on every endpoint in a round. It controls the transpor
 row stride, source token IDs, and receive allocation, and defaults to the
 configured capacity.
 
-Set the same `afd_dispatch_format` on every endpoint. Supported values are
-`bf16`, `fp8` (FP32 block-128 scales), `fp8_ue8m0` (four packed scale bytes per
+Set the same `dispatch_format` on every endpoint. Supported values are
+`bf16` (default), `fp8` (FP32 block-128 scales), `fp8_ue8m0` (four packed scale bytes per
 int32), `fp8_unscaled`, and `nvfp4` (packed e2m1 codes with e4m3 block-16 scales).
-The default is `fp8` with `use_fp8_dispatch=True` and `bf16` otherwise. The
-activation format does not change the BF16 reply payload.
+Quantized formats automatically select the smaller dispatch capacity.
+Replies always use BF16.
 
 ### Hybrid Attention–FFN exchange
 
@@ -163,6 +189,9 @@ and the final combine inbox. Each role reuses its registration between dispatch
 and combine and sizes it for the larger phase.
 
 ## Topology and graph replay
+
+The membership changes described here apply to `ElasticBuffer`. Both AFD classes
+keep their roster fixed after activation, including during graph replay.
 
 Constructor `num_launch_sms` fixes the main dispatch/combine block count for
 this buffer (default 24; even, from 2 through 64, matching across peers).
@@ -255,8 +284,8 @@ it instead of attempting recovery.
 
 - Import `nixl.runtime.ep`. The component has no separate `__version__`;
   its release version is the installed NIXL distribution version.
-  Root exports are `ElasticBuffer`, `EPHandle`, `EventHandle`, `EventOverlap`,
-  and `topk_idx_t`; wildcard imports exclude initialization helpers.
+  Root exports are `ElasticBuffer`, `AFDAttentionBuffer`, `AFDFFNBuffer`, `EPHandle`,
+  `EventHandle`, `EventOverlap` and `topk_idx_t`. Wildcard imports exclude initialization helpers.
 
 - This fork exposes V2 dispatch/combine only. Legacy `Buffer`/`Config`,
   NVSHMEM, Engram, PP, AGRS and CPU-segment APIs are removed.
@@ -285,9 +314,10 @@ it instead of attempting recovery.
 - Dispatch and combine have no `num_sms` argument. Constructor `num_launch_sms`
   fixes the block count for the buffer's lifetime. There is no separate active
   SM count or automatic estimator. Communicator, QP and service-level arguments are removed.
-- Enabling constructor and size-hint `use_fp8_dispatch` reserves smaller FP8
-  dispatch capacity; peers must use matching capacity settings. These buffers
-  accept FP8/NVFP4 and reject BF16 dispatch. Default BF16-capacity buffers
+- For wide EP, enabling `use_fp8_dispatch` in the `ElasticBuffer` constructor
+  and size hint reserves smaller FP8 dispatch capacity. Peers must use matching
+  capacity settings. These buffers accept FP8/NVFP4 and reject BF16 dispatch.
+  Default BF16-capacity buffers
   accept all three wire formats, selected by dispatch input tensors.
 - Active and connected world-rank queries replace static domain
   attributes/accessors; topology helpers are internal. `get_physical_domain_size` and the
@@ -308,8 +338,8 @@ the codes unchanged and row-major float8_e4m3fn block scales. Combine remains
 BF16 and requires the logical hidden size divisible by 256; use this stricter
 alignment for a complete dispatch/combine pair.
 
-No new constructor flag is needed: either existing capacity setting fits
-NVFP4, and enabling `use_fp8_dispatch` reserves the smaller one. Dispatch does
+Both `ElasticBuffer` capacity settings fit NVFP4. Enabling `use_fp8_dispatch`
+reserves the smaller one. For both AFD classes, set `dispatch_format="nvfp4"`. Dispatch does
 not quantize, apply scales, or transmit a global scale. The caller must
 supply the consuming GEMM's global scale and any required scale swizzle;
 using one shared GEMM scale requires inputs quantized with that same scale.

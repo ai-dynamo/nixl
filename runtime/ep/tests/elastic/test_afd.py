@@ -8,6 +8,7 @@ python tests/elastic/test_afd.py --layouts AF,AFA
 """
 
 import argparse
+import inspect
 import os
 import time
 from unittest import TestCase
@@ -16,7 +17,7 @@ import torch
 import torch.distributed as dist
 
 from nixl.runtime import ep  # type: ignore[attr-defined]
-from nixl.runtime.ep.buffers.elastic import _validate_afd_records
+from nixl.runtime.ep.buffers.afd import _validate_afd_records
 from nixl.runtime.ep.utils.nixl_bootstrap import NixlBootstrap
 
 HIDDEN = 7168
@@ -156,15 +157,103 @@ def check_fused_parity(rank, cohort, attention, ffn, directional_result):
     fused.destroy()
 
 
+def check_buffer_api():
+    assert not hasattr(ep, "AFDBuffer")
+    assert not hasattr(ep, "AFDRole")
+    fused = {"dispatch", "combine"}
+    attention = {"dispatch_send", "combine_recv"}
+    ffn = {"dispatch_recv", "combine_send"}
+    for cls, methods in (
+        (ep.ElasticBuffer, fused),
+        (ep.AFDAttentionBuffer, attention),
+        (ep.AFDFFNBuffer, ffn),
+    ):
+        for name in fused | attention | ffn:
+            assert hasattr(cls, name) == (name in methods), (cls, name)
+
+    sizing = dict(
+        max_num_scaleout_ranks=1,
+        max_num_scaleup_ranks=2,
+        num_max_tokens_per_rank=2048,
+        hidden=HIDDEN,
+        num_topk=TOPK,
+    )
+    construction = dict(
+        sizing,
+        world_rank=0,
+        store=dist.HashStore(),
+        num_experts_per_rank=EXPERTS_PER_FFN,
+    )
+    for cls, bound, unused in (
+        (ep.ElasticBuffer, None, None),
+        (ep.AFDAttentionBuffer, "max_ffn_ranks", "max_attention_ranks"),
+        (ep.AFDFFNBuffer, "max_attention_ranks", "max_ffn_ranks"),
+    ):
+        for api, kwargs in ((cls, construction), (cls.get_buffer_size_hint, sizing)):
+            options = kwargs.copy()
+            if bound is not None:
+                with TestCase().assertRaisesRegex(TypeError, bound):
+                    api(**kwargs)
+                params = inspect.signature(api).parameters
+                assert params[bound].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+                names = list(params)
+                assert names.index(bound) == names.index("max_num_scaleup_ranks") + 1
+                options[bound] = 1
+            with TestCase().assertRaisesRegex(TypeError, "role"):
+                api(**options, role="ffn")
+            if cls is ep.ElasticBuffer:
+                for slots in (-1, 0.0, False):
+                    with TestCase().assertRaisesRegex(
+                        ValueError, "nonnegative integer"
+                    ):
+                        api(**options, num_zero_copy_slots=slots)
+                continue
+
+            for invalid_limit in (None, True, 1.0):
+                with TestCase().assertRaisesRegex(TypeError, "rank limit"):
+                    api(**kwargs, **{bound: invalid_limit})
+            for key, value in (
+                (unused, 1),
+                ("num_zero_copy_slots", 0),
+                ("use_fp8_dispatch", True),
+                ("afd_dispatch_format", "fp8"),
+            ):
+                with TestCase().assertRaisesRegex(TypeError, key):
+                    api(**options, **{key: value})
+            with TestCase().assertRaisesRegex(
+                ValueError, "Unsupported AFD dispatch format"
+            ):
+                api(**options, dispatch_format="unknown")
+            with TestCase().assertRaisesRegex(ValueError, "role bounds"):
+                api(**kwargs, **{bound: 0})
+
+    with TestCase().assertRaisesRegex(TypeError, "deterministic"):
+        ep.AFDAttentionBuffer(max_ffn_ranks=1, **construction, deterministic=True)
+    for cls, limit in (
+        (ep.AFDAttentionBuffer, dict(max_ffn_ranks=1)),
+        (ep.AFDFFNBuffer, dict(max_attention_ranks=1)),
+    ):
+        size = cls.get_buffer_size_hint
+        assert size(1, 2, 1, 2048, HIDDEN, TOPK) == size(
+            **sizing, **limit, dispatch_format="bf16"
+        )
+
+    # Direct FFN ranks reserve dispatch space for the chosen wire format.
+    size = ep.AFDFFNBuffer.get_buffer_size_hint
+    ffn = dict(sizing, max_attention_ranks=1)
+    fp8_bytes = size(**ffn, dispatch_format="fp8")
+    assert fp8_bytes < size(**ffn, dispatch_format="bf16")
+    for wire in ("fp8_ue8m0", "fp8_unscaled", "nvfp4"):
+        assert size(**ffn, dispatch_format=wire) == fp8_bytes
+
+
 def check_connection_records():
     mapping = {0: 0, 1: 1}
-    attention = (ep.AFDRole.ATTENTION.value, "bf16", 192, 24)
-    ffn = (ep.AFDRole.FFN.value, "bf16", 192, 24)
-    assert _validate_afd_records({0: (), 1: ()}, mapping, 1) == {}
-    for pair in ((attention, ()), ((), ffn)):
-        with TestCase().assertRaisesRegex(ValueError, "Cannot mix"):
-            _validate_afd_records(dict(enumerate(pair)), mapping, 1)
-    roles = {0: ep.AFDRole.ATTENTION, 1: ep.AFDRole.FFN}
+    attention = ("attention", "bf16", 192, 24)
+    ffn = ("ffn", "bf16", 192, 24)
+    with TestCase().assertRaisesRegex(ValueError, "both attention and FFN"):
+        _validate_afd_records({0: attention, 1: attention}, mapping, 1)
+    roles = {0: "attention", 1: "ffn"}
     assert _validate_afd_records({0: attention, 1: ffn}, mapping, 1) == roles
     for width in (1, 2):
         with TestCase().assertRaisesRegex(ValueError, "same dispatch format"):
@@ -178,27 +267,42 @@ def check_connection_records():
         assert _validate_afd_records(records, mapping, 2) == roles
 
 
-def wrong_role(fn, *args):
-    with TestCase().assertRaisesRegex(
-        (ValueError, RuntimeError, AssertionError), "(?i)role|attention|ffn"
-    ):
-        fn(*args)
-
-
-def make_buffer(rank, cohort, size, role=None, *, reconnect_before_activation=False):
-    buf = ep.ElasticBuffer(
-        world_rank=rank,
+def make_buffer(
+    rank,
+    cohort,
+    size,
+    buffer_cls=ep.ElasticBuffer,
+    *,
+    reconnect_before_activation=False,
+    **limits,
+):
+    sizing = dict(
         max_num_scaleout_ranks=1,
         max_num_scaleup_ranks=size,
-        store=cohort.store,
         num_max_tokens_per_rank=BUCKET,
         hidden=HIDDEN,
         num_topk=TOPK,
+    )
+    config = dict(
+        sizing,
+        world_rank=rank,
+        store=cohort.store,
         num_experts_per_rank=EXPERTS_PER_FFN,
         explicitly_destroy=True,
-        role=role,
     )
     peers = list(cohort.peers)
+    if reconnect_before_activation:
+        # Both endpoints must reject a mixed round before native connection.
+        mixed = (
+            ep.ElasticBuffer(**config) if rank == 0 else buffer_cls(**config, **limits)
+        )
+        with TestCase().assertRaisesRegex(ValueError, "Cannot mix"):
+            mixed.connect_ranks(peers)
+        assert not mixed.get_connected_ranks()
+        mixed.destroy()
+        cohort.barrier("mixed round rejected")
+    buf = buffer_cls(**config, **limits)
+    assert buf.num_bytes == buffer_cls.get_buffer_size_hint(**sizing, **limits)
     buf.connect_ranks(peers)
     cohort.barrier("connected")
     # Prepared peer slots must not replace the committed singleton until activation.
@@ -236,13 +340,17 @@ def run(rank, layout, weighted):
     cohort = make_cohort(rank, len(layout))
     attention = [r for r, role in enumerate(layout) if role == "A"]
     ffn = [r for r, role in enumerate(layout) if role == "F"]
-    role = ep.AFDRole.ATTENTION if rank in attention else ep.AFDRole.FFN
+    if rank in attention:
+        buffer_cls, limits = ep.AFDAttentionBuffer, dict(max_ffn_ranks=len(ffn))
+    else:
+        buffer_cls, limits = ep.AFDFFNBuffer, dict(max_attention_ranks=len(attention))
     buf = make_buffer(
         rank,
         cohort,
         len(layout),
-        role,
+        buffer_cls,
         reconnect_before_activation=layout == "AF" and weighted,
+        **limits,
     )
     cohort.barrier("roles configured")
     if layout == "AF" and weighted:
@@ -265,7 +373,6 @@ def run(rank, layout, weighted):
                 if r == 1 and rank == attention[0]:
                     time.sleep(0.1)
                 if r == 0:
-                    wrong_role(buf.dispatch_recv)
                     with TestCase().assertRaisesRegex(ValueError, "bucket"):
                         buf.dispatch_send(x, ids, num_max_tokens_per_rank=BUCKET + 1)
                     with TestCase().assertRaises(ValueError):
@@ -278,8 +385,6 @@ def run(rank, layout, weighted):
                     weights if weighted and r != 5 else None,
                     num_max_tokens_per_rank=bucket,
                 )
-                if r == 0:
-                    wrong_role(buf.combine_send, x, handle)
                 if r == 4 and rank == attention[-1]:
                     time.sleep(0.1)
                 assert handle.num_max_tokens_per_rank == bucket
@@ -310,7 +415,6 @@ def run(rank, layout, weighted):
                 if r == 2 and rank == ffn[-1]:
                     time.sleep(0.1)
                 if r == 0:
-                    wrong_role(buf.dispatch_send, *inputs(rank, r, attention, ffn))
                     with TestCase().assertRaisesRegex(ValueError, "bucket"):
                         buf.dispatch_recv(num_max_tokens_per_rank=BUCKET + 1)
                     with TestCase().assertRaises(ValueError):
@@ -329,8 +433,6 @@ def run(rank, layout, weighted):
                 assert handle._recv_count_is_exact == (not bounded)
                 if bounded:
                     assert not handle.num_recv_tokens_per_expert_list
-                if r == 0:
-                    wrong_role(buf.combine_recv, handle)
                 replies, count = check_worker(
                     rank,
                     r,
@@ -364,6 +466,7 @@ def run(rank, layout, weighted):
 
 
 if __name__ == "__main__":
+    check_buffer_api()
     check_connection_records()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--layouts", default="AF,FAF,AFA,FAFA")
