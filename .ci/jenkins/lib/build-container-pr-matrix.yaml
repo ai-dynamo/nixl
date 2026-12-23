@@ -78,11 +78,8 @@ env:
 
 taskName: "container-build/${target}/${arch}"
 
-# Read-only creds to pull the base images. Nothing is pushed.
+# Read-only creds. Nothing is pushed.
 credentials:
-  - credentialsId: 'nixl-gitlab-registry-token'
-    type: 'string'
-    variable: 'GITLAB_REGISTRY_TOKEN'
   - credentialsId: 'svc-nixl-github-read-only-token'
     usernameVariable: 'NIXL_GITHUB_USER'
     passwordVariable: 'NIXL_GITHUB_TOKEN'
@@ -91,20 +88,16 @@ steps:
   - name: Setup docker
     containerSelector: "{name: 'podman'}"
     credentialsId:
-      - 'nixl-gitlab-registry-token'
       - 'svc-nixl-github-read-only-token'
     run: |
       set -e
-      # Prepare podman and log in so the base images can be pulled.
+      # Prepare podman.
       rm -f /etc/containers/storage.conf /usr/share/containers/storage.conf
       podman system reset -f || true
       ln -sfT "$(type -p podman)" /usr/bin/docker
       # github.com credential, used as the "ghconfig" build secret.
       . .ci/scripts/common.sh
       write_github_gitconfig /tmp/ghconfig
-      if [ -n "${GITLAB_REGISTRY_TOKEN:-}" ]; then
-        echo "$GITLAB_REGISTRY_TOKEN" | .ci/scripts/registry-login.sh gitlab-master.nvidia.com:5005 nixl-ci
-      fi
 
   - name: Build image
     containerSelector: "{name: 'podman'}"

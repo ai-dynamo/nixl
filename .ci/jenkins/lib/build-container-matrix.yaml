@@ -44,16 +44,13 @@ credentials:
   - credentialsId: 'svc-nixl-new-artifactory-token'
     usernameVariable: 'ARTIFACTORY_USERNAME'
     passwordVariable: 'ARTIFACTORY_PASSWORD'
-  - credentialsId: 'nixl-gitlab-registry-token'
-    type: 'string'
-    variable: 'GITLAB_REGISTRY_TOKEN'
-  - credentialsId: 'svc-nixl-gitlab-token'
-    usernameVariable: 'NIXL_GITLAB_USER'
-    passwordVariable: 'NIXL_GITLAB_TOKEN'
+  - credentialsId: 'jenkins-git-ssh'
+    type: 'sshUserPrivateKey'
+    keyFileVariable: 'NIXL_GITLAB_SSH_KEY'
   - credentialsId: 'svc-nixl-github-read-only-token'
     usernameVariable: 'NIXL_GITHUB_USER'
     passwordVariable: 'NIXL_GITHUB_TOKEN'
-  # Paired with NIXL_GITLAB_TOKEN; only read on the spcx path.
+  # Paired with NIXL_GITLAB_SSH_KEY; only read on the spcx path.
   - credentialsId: 'ucx-plugin-gitlab-url'
     type: 'string'
     variable: 'NIXL_SPCX_PLUGIN_REPO_URL'
@@ -106,7 +103,6 @@ steps:
     containerSelector: "{name: 'podman'}"
     credentialsId:
       - 'svc-nixl-new-artifactory-token'
-      - 'nixl-gitlab-registry-token'
       - 'svc-nixl-github-read-only-token'
     run: |
       # Setup podman and dependencies
@@ -122,11 +118,6 @@ steps:
       # Login to Artifactory
       set +x -v
       echo "$ARTIFACTORY_PASSWORD" | .ci/scripts/registry-login.sh "${REGISTRY_HOST_NAME}" "$ARTIFACTORY_USERNAME"
-      # Login to the GitLab registry so DLFW base images hosted there can be pulled.
-      # GitLab accepts any username with a read_registry token, so the username is a placeholder.
-      if [ -n "${GITLAB_REGISTRY_TOKEN:-}" ]; then
-        echo "$GITLAB_REGISTRY_TOKEN" | .ci/scripts/registry-login.sh gitlab-master.nvidia.com:5005 nixl-ci
-      fi
       set +v -x
 
   - name: Build NIXLBench
@@ -153,10 +144,12 @@ steps:
     enable: ${ENABLE_NIXL_BUILD}
     containerSelector: "{name: 'podman'}"
     credentialsId:
-      - 'svc-nixl-gitlab-token'
+      - 'jenkins-git-ssh'
       - 'ucx-plugin-gitlab-url'
     run: |
       export DOCKER_BUILD_EXTRA_ARGS="--secret id=ghconfig,src=/tmp/ghconfig"
+      # The pod is fresh on every run, so there is no known host key to check.
+      export GIT_SSH_COMMAND="ssh -i '${NIXL_GITLAB_SSH_KEY}' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
       export UCX_REF="${UCX_SHA}"
 
       NIXL_EP_FLAG=""
@@ -263,7 +256,7 @@ steps:
         SPCX_FLAG=""
         if [[ "${BUILD_UCX_SPCX_PLUGIN}" == "true" ]]; then
             SPCX_FLAG="--build-ucx-spcx-plugin"
-            echo "# --build-ucx-spcx-plugin needs NIXL_GITLAB_TOKEN and NIXL_SPCX_PLUGIN_REPO_URL exported"
+            echo "# --build-ucx-spcx-plugin needs NIXL_SPCX_PLUGIN_REPO_URL exported and SSH access to it"
         fi
         INFINIA_FLAG=""
         if [[ "${BUILD_INFINIA}" == "true" ]]; then
