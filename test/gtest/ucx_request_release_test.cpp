@@ -116,10 +116,27 @@ TEST_P(UcxRequestRelease, ActiveReadRemainsPollableAfterRefusedRelease) {
     }
 }
 
+TEST(UcxDedicatedTarget, RejectsAdvertisementWithoutDedicatedWorkers) {
+    gtest::ScopedEnv env;
+    env.addVar("NIXL_PLUGIN_DIR", std::string(BUILD_DIR) + "/src/plugins/ucx");
+    nixlAgentConfig cfg;
+    cfg.useProgThread = true;
+    nixlAgent target("invalid_target", cfg);
+    nixlBackendH *backend = nullptr;
+    const nixl_b_params_t params{{"num_threads", "0"}, {"advertise_dedicated_workers", "1"}};
+    const gtest::LogIgnoreGuard invalid(
+        "Failed to create engine: advertise_dedicated_workers must be 0 or 1 and requires");
+    const gtest::LogIgnoreGuard failed("backend creation failed for 'UCX'");
+    EXPECT_EQ(target.createBackend("UCX", params, backend), NIXL_ERR_BACKEND);
+    EXPECT_EQ(invalid.getIgnoredCount(), 1u);
+}
+
 TEST(UcxDedicatedTarget, PassiveTcpWriteWithUnequalWorkerCounts) {
     gtest::ScopedEnv env;
     env.addVar("UCX_TLS", "tcp,cuda_copy");
     env.addVar("NIXL_PLUGIN_DIR", std::string(BUILD_DIR) + "/src/plugins/ucx");
+    const gtest::LogIgnoreGuard efa_warning(
+        "Amazon EFA\\(s\\) were detected, but the UCX backend was configured");
     constexpr size_t chunk = 65536;
     std::vector<char> source(8 * chunk, 0), destination(source.size(), 0);
     nixlAgentConfig cfg;

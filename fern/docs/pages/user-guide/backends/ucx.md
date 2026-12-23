@@ -56,6 +56,19 @@ See [Configuration](#configuration) for build options.
 UCX advertises `COMPLETION` when the progress thread is enabled
 (`enable_prog_thread=True` in Python, `useProgThread = true` in C++) and `device_proxy` is off.
 
+### Dedicated target workers
+
+By default, the UCX backend advertises only worker 0 (`advertise_dedicated_workers=0`).
+To distribute incoming split transfers across dedicated workers, set
+`advertise_dedicated_workers=1` on the receiver. This requires `num_threads > 0`
+and an enabled progress thread (`enable_prog_thread=True` in Python or
+`useProgThread = true` in C++). The sender needs dedicated workers to use the
+additional addresses. Notifications still go to worker 0.
+
+Upgrade all senders before enabling this option on a receiver. Older senders
+cannot decode the list of worker addresses. Upgraded senders also accept the
+original single address.
+
 ### Environment Variables
 
 <Markdown src="/snippets/env-vars-ucx.mdx" />
