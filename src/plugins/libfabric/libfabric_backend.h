@@ -192,8 +192,31 @@ private:
     // Store user's original progress thread preference
     bool progress_thread_enabled_;
 
-    // Progress thread delay in microseconds
+    // Progress thread delay in microseconds (pthrDelay)
     std::chrono::microseconds progress_thread_delay_;
+
+    // Opt-in adaptive pacing (progress_adaptive=1, only with pthrDelay 0): after the last
+    // activity the progress thread keeps polling for progress_spin_window_, then sleeps for up to
+    // progress_idle_sleep_ at a time. A zero idle sleep polls continuously.
+    bool progress_adaptive_;
+    std::chrono::microseconds progress_spin_window_;
+    std::chrono::microseconds progress_idle_sleep_;
+
+    // Wakes the progress thread when work is queued; declared before rail_manager_, whose rails
+    // point to it, so that it outlives them
+    mutable nixlLibfabricProgressWaker progress_waker_;
+
+    // Adaptive pacing: getNotifs()/checkXfer() wake a sleeping progress thread for one pass, at
+    // most once per progress_nudge_interval_ (progress_nudge_us); 0 disables
+    std::chrono::microseconds progress_nudge_interval_;
+
+    /** Nudge an idle adaptive progress thread on behalf of an application poll */
+    void
+    nudgeProgressThread() const {
+        if (progress_adaptive_ && progress_nudge_interval_.count() != 0) {
+            progress_waker_.nudge(progress_nudge_interval_);
+        }
+    }
 
     // Rail Manager - Stack allocated for better performance (mutable for const methods)
     mutable nixlLibfabricRailManager rail_manager_;
@@ -336,6 +359,10 @@ private:
     // Progress thread for rail CQs
     nixl_status_t
     progressThread();
+    nixl_status_t
+    progressThreadFixedDelay();
+    nixl_status_t
+    progressThreadAdaptive();
 
 
     // Engine message processing methods.
