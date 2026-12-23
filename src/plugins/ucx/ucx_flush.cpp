@@ -32,16 +32,10 @@ nixlUcxFlush::detach() noexcept {
     while (true) {
         switch (current) {
         case state_t::IN_FLIGHT:
+        case state_t::RETRYING:
             if (state_.compare_exchange_weak(
                     current, state_t::DETACHED, std::memory_order_acq_rel)) {
                 const std::lock_guard posting(posting_);
-                return false;
-            }
-            break;
-        case state_t::RETRYING:
-            if (state_.compare_exchange_weak(
-                    current, state_t::ABANDONED, std::memory_order_acq_rel)) {
-                pool_->defer();
                 return false;
             }
             break;
@@ -68,26 +62,21 @@ nixlUcxFlush::release() noexcept {
 
 void
 nixlUcxFlush::defer() noexcept {
-    state_.store(state_t::RETRYING, std::memory_order_release);
-    pool_->defer();
+    state_.store(state_t::RETRYING, std::memory_order_relaxed);
+    pool_->defer(this);
 }
 
 void
 nixlUcxFlush::complete(ucs_status_t status) noexcept {
+    const state_t next = (status == UCS_ERR_NO_MEMORY) ? state_t::RETRYING : state_t::COMPLETING;
     auto expected = state_t::IN_FLIGHT;
-    if (!state_.compare_exchange_strong(expected, state_t::COMPLETING, std::memory_order_acq_rel)) {
+    if (!state_.compare_exchange_strong(expected, next, std::memory_order_acq_rel)) {
         state_.store(state_t::IDLE, std::memory_order_relaxed);
         pool_->release(this);
         return;
     }
-    if (status == UCS_ERR_NO_MEMORY) {
-        expected = state_t::COMPLETING;
-        if (state_.compare_exchange_strong(
-                expected, state_t::RETRYING, std::memory_order_acq_rel)) {
-            pool_->defer();
-        } else {
-            state_.store(state_t::IDLE, std::memory_order_release);
-        }
+    if (next == state_t::RETRYING) {
+        pool_->defer(this);
         return;
     }
     owner_->flushCompleted(status);
@@ -99,29 +88,14 @@ nixlUcxFlush::retry() noexcept {
     const std::lock_guard posting(posting_);
     auto expected = state_t::RETRYING;
     if (!state_.compare_exchange_strong(expected, state_t::IN_FLIGHT, std::memory_order_acq_rel)) {
-        if ((expected == state_t::ABANDONED) &&
-            state_.compare_exchange_strong(expected, state_t::IDLE, std::memory_order_acq_rel)) {
-            pool_->release(this);
-        }
-        return;
-    }
-    const ucs_status_ptr_t posted = ep_->flushNbx(callback, this, request());
-    if (UCS_PTR_IS_PTR(posted)) {
-        return;
-    }
-    const ucs_status_t status = UCS_PTR_STATUS(posted);
-    if (status == UCS_ERR_NO_MEMORY) {
-        expected = state_t::IN_FLIGHT;
-        if (state_.compare_exchange_strong(
-                expected, state_t::RETRYING, std::memory_order_acq_rel)) {
-            pool_->defer();
-            return;
-        }
         state_.store(state_t::IDLE, std::memory_order_relaxed);
         pool_->release(this);
         return;
     }
-    complete(status);
+    const ucs_status_ptr_t posted = ep_->flushNbx(callback, this, request());
+    if (!UCS_PTR_IS_PTR(posted)) {
+        complete(UCS_PTR_STATUS(posted));
+    }
 }
 
 void
@@ -142,8 +116,6 @@ nixlUcxFlushPool::grow() {
         nixlUcxFlush &flush = added.flushes[i];
         flush.pool_ = this;
         flush.request_ = memory + i * stride + requestSize_;
-        flush.next_ = head_.load(std::memory_order_relaxed);
-        head_.store(&flush, std::memory_order_release);
         free_.push_back(&flush);
     }
     batches_.push_back(std::move(added));
@@ -171,19 +143,21 @@ nixlUcxFlushPool::release(nixlUcxFlush *flush) noexcept {
 }
 
 void
+nixlUcxFlushPool::defer(nixlUcxFlush *flush) noexcept {
+    nixlUcxFlush *head = deferred_.load(std::memory_order_relaxed);
+    do {
+        flush->next_ = head;
+    } while (!deferred_.compare_exchange_weak(
+        head, flush, std::memory_order_release, std::memory_order_relaxed));
+}
+
+void
 nixlUcxFlushPool::retryDeferred() noexcept {
-    const std::unique_lock pass(retryMutex_, std::try_to_lock);
-    if (!pass.owns_lock()) {
-        return;
-    }
-    retryPending_.exchange(false, std::memory_order_acquire);
-    for (nixlUcxFlush *flush = head_.load(std::memory_order_acquire); flush != nullptr;
-         flush = flush->next_) {
-        const nixlUcxFlush::state_t current = flush->state_.load(std::memory_order_acquire);
-        if ((current == nixlUcxFlush::state_t::RETRYING) ||
-            (current == nixlUcxFlush::state_t::ABANDONED)) {
-            flush->retry();
-        }
+    nixlUcxFlush *flush = deferred_.exchange(nullptr, std::memory_order_acquire);
+    while (flush != nullptr) {
+        nixlUcxFlush *const next = flush->next_;
+        flush->retry();
+        flush = next;
     }
 }
 

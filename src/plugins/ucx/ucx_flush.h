@@ -101,7 +101,6 @@ private:
         SIGNALING,
         DETACHED,
         RETRYING,
-        ABANDONED,
     };
 
     [[nodiscard]] void *
@@ -140,7 +139,7 @@ public:
 
     [[nodiscard]] bool
     deferred() const noexcept {
-        return retryPending_.load(std::memory_order_acquire);
+        return deferred_.load(std::memory_order_acquire) != nullptr;
     }
 
     void
@@ -167,17 +166,13 @@ private:
     release(nixlUcxFlush *flush) noexcept;
 
     void
-    defer() noexcept {
-        retryPending_.exchange(true, std::memory_order_release);
-    }
+    defer(nixlUcxFlush *flush) noexcept;
 
     mutable std::mutex mutex_;
     std::vector<batch> batches_;
     std::size_t size_ = 0;
     std::vector<nixlUcxFlush *> free_;
-    std::atomic<nixlUcxFlush *> head_ = nullptr;
-    std::mutex retryMutex_;
-    std::atomic<bool> retryPending_ = false;
+    std::atomic<nixlUcxFlush *> deferred_ = nullptr;
     const std::size_t requestSize_;
 };
 
