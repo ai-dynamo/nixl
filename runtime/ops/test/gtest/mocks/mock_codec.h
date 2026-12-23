@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 namespace mocks {
 
@@ -37,6 +38,8 @@ struct codecControl {
     std::atomic<size_t> decodePrepares{0};
     std::atomic<size_t> decodeRefusals{0};
     std::atomic<size_t> decodeFailures{0};
+    size_t storageBlockBytes = 0;
+    std::vector<size_t> decodeBatchSizes;
     size_t registrationCalls = 0;
     size_t deregistrationCalls = 0;
     bool registerVramOnly = false;

@@ -32,6 +32,48 @@ namespace {
     static_assert(0 < storage_payload_first_slot &&
                   storage_payload_first_slot < payload_slot_stride);
 
+    constexpr auto decode_batch_wait = std::chrono::microseconds(50);
+
+    class packedRegistration final : public nixl::detail::StorageRegistration {
+    public:
+        packedRegistration(nixlAgent &agent, nixl_mem_t memory, const nixlBasicDesc &buffer)
+            : agent_(agent),
+              registration_(memory) {
+            registration_.addDesc(nixlBlobDesc{buffer.addr, buffer.len, buffer.devId});
+        }
+
+        nixl_status_t
+        open() {
+            const auto status = agent_.registerMem(registration_);
+            registered_ = status == NIXL_SUCCESS;
+            return status;
+        }
+
+        ~packedRegistration() override {
+            if (registered_) {
+                agent_.deregisterMem(registration_);
+            }
+        }
+
+    private:
+        nixlAgent &agent_;
+        nixl_reg_dlist_t registration_;
+        bool registered_ = false;
+    };
+
+    bool
+    disjoint(const nixl_xfer_dlist_t &descs) {
+        std::vector<std::pair<uintptr_t, size_t>> ranges;
+        ranges.reserve(descs.descCount());
+        for (int i = 0; i < descs.descCount(); ++i) {
+            ranges.emplace_back(descs[i].addr, descs[i].len);
+        }
+        std::ranges::sort(ranges);
+        return std::ranges::adjacent_find(ranges, [](const auto &left, const auto &right) {
+                   return right.first - left.first < left.second;
+               }) == ranges.end();
+    }
+
     size_t
     paddingAfter(size_t end, size_t alignment) {
         return (alignment - end % alignment) % alignment;
@@ -74,9 +116,11 @@ namespace {
                   size_t &offset,
                   const storageChunk &chunk,
                   bool more,
-                  size_t extent) {
+                  size_t extent,
+                  bool whole_blocks) {
         const auto bytes = format.ioBytes(chunk);
-        if (!fits(offset, bytes, extent) || (!chunk.raw && bytes > payload_slot_bytes)) {
+        if (!fits(offset, bytes, extent) ||
+            (!chunk.raw && bytes > (whole_blocks ? chunk.plainBytes : payload_slot_bytes))) {
             return false;
         }
         const auto end = offset + bytes;
@@ -107,7 +151,8 @@ namespace {
     writeHeader(const storageRequest &request, const storageDescriptor &descriptor) {
         storageHeader header;
         const auto format = formatFor(request.stored.getType());
-        header.version = htole16(storage_header_version);
+        header.version = htole16(request.wholeBlocks ? whole_block_storage_header_version :
+                                                      storage_header_version);
         header.headerBytes = htole16(format.headerBytes);
         header.plainBytes = htole64(request.plaintext[descriptor.index].len);
         std::ranges::copy(request.codec.type, header.codec.begin());
@@ -129,7 +174,9 @@ namespace {
         const auto &plain = request.plaintext[descriptor.index];
         const auto &stored = request.stored[descriptor.index];
         const auto format = formatFor(request.stored.getType());
-        if (header.magic != storage_magic || le16toh(header.version) != storage_header_version ||
+        const auto version = request.wholeBlocks ? whole_block_storage_header_version :
+                                                   storage_header_version;
+        if (header.magic != storage_magic || le16toh(header.version) != version ||
             le16toh(header.headerBytes) != format.headerBytes ||
             le64toh(header.plainBytes) != plain.len) {
             return NIXL_ERR_INVALID_PARAM;
@@ -154,7 +201,9 @@ namespace {
             }
             const size_t wire = marked_wire & ~storage_raw_flag;
             const bool raw = (marked_wire & storage_raw_flag) != 0;
-            if (plain_bytes == 0 || plain_bytes > payload_slot_bytes ||
+            if (plain_bytes == 0 ||
+                (request.wholeBlocks ? plain_bytes != request.stride :
+                                       plain_bytes > payload_slot_bytes) ||
                 !fits(plain_offset, plain_bytes, plain.len) || wire == 0 || wire > plain_bytes ||
                 (raw && wire != plain_bytes)) {
                 return NIXL_ERR_INVALID_PARAM;
@@ -167,8 +216,12 @@ namespace {
             }
             const storageChunk chunk{plain_bytes, wire, raw};
             plain_offset += plain_bytes;
-            if (!locatePayload(
-                    format, payload_offset, chunk, plain_offset < plain.len, stored.len)) {
+            if (!locatePayload(format,
+                               payload_offset,
+                               chunk,
+                               plain_offset < plain.len,
+                               stored.len,
+                               request.wholeBlocks)) {
                 return NIXL_ERR_INVALID_PARAM;
             }
             descriptor.layout.push_back(chunk);
@@ -278,6 +331,37 @@ storageRuntime::~storageRuntime() {
 }
 
 nixl_status_t
+storageRuntime::borrowPackedWrite(const storageRequest &request, storagePayload &payload) {
+    auto &session = writeSessions_[request.codec.storage];
+    if (!session) {
+        session = request.codec.storage->openStorageWrite(
+            storage_file_alignment,
+            [&agent = agent_](nixl_mem_t memory,
+                             const nixlBasicDesc &buffer,
+                             std::unique_ptr<nixl::detail::StorageRegistration> &registration) {
+                auto registered = std::make_unique<packedRegistration>(agent, memory, buffer);
+                const auto status = registered->open();
+                if (status == NIXL_SUCCESS) {
+                    registration = std::move(registered);
+                }
+                return status;
+            });
+        if (!session) {
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
+    }
+    const auto device = request.plaintext[payload.descriptor.index].devId;
+    const auto status = session->borrow(device, payload.packedWrite);
+    const auto &loan = payload.packedWrite;
+    if (status == NIXL_SUCCESS &&
+        (!loan || !validRange(*loan) || loan->len < payload.chunk.plainBytes || loan->devId != device ||
+         loan->addr % storage_file_alignment != 0 || loan->addr % request.codec.alignment != 0)) {
+        return NIXL_ERR_BACKEND;
+    }
+    return status;
+}
+
+nixl_status_t
 storageRuntime::prepare(nixl_xfer_op_t operation,
                         const nixl_xfer_dlist_t &local,
                         const nixl_xfer_dlist_t &remote,
@@ -302,23 +386,38 @@ storageRuntime::prepare(nixl_xfer_op_t operation,
     if (request.codec.type.size() >= storage_codec_name_bytes) {
         return NIXL_ERR_INVALID_PARAM;
     }
-    request.stride = chunkStride(request.codec, request.codec);
+    const auto block = request.codec.storage && remote.getType() == FILE_SEG ?
+        request.codec.storage->storageBlockBytes(local.getType()) : 0;
+    request.wholeBlocks = block != 0;
+    if (request.wholeBlocks &&
+        (block >= storage_raw_flag || block % storage_file_alignment != 0 ||
+         block % request.codec.alignment != 0 || !disjoint(local))) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
+    request.stride = request.wholeBlocks ? block : chunkStride(request.codec, request.codec);
     const auto &pool = payloads_[memoryIndex(local.getType())];
-    if (pool.addr % request.codec.alignment != 0 ||
-        payload_slot_bytes % request.codec.alignment != 0) {
+    if (!request.wholeBlocks && (pool.addr % request.codec.alignment != 0 ||
+                                 payload_slot_bytes % request.codec.alignment != 0)) {
         return NIXL_ERR_INVALID_PARAM;
     }
     for (int i = 0; i < local.descCount(); ++i) {
         const auto &plain = local[i];
         const auto &stored = remote[i];
         if (!meetsGeometry(plain, request.codec) || plain.devId != pool.devId ||
-            (plain.len - 1) / payload_slot_bytes >= max_chunks_per_descriptor || stored.len == 0 ||
+            stored.len == 0 ||
             stored.len > std::numeric_limits<uintptr_t>::max() - stored.addr) {
             return NIXL_ERR_INVALID_PARAM;
         }
-        if (operation == NIXL_WRITE && plain.len > payload_slot_bytes &&
-            (request.stride == 0 ||
-             (plain.len - 1) / request.stride >= max_chunks_per_descriptor)) {
+        if (request.wholeBlocks) {
+            if (plain.addr % storage_file_alignment != 0 || plain.len % block != 0 ||
+                plain.len / block > max_chunks_per_descriptor ||
+                stored.addr % storage_file_alignment != 0) {
+                return NIXL_ERR_INVALID_PARAM;
+            }
+        } else if ((plain.len - 1) / payload_slot_bytes >= max_chunks_per_descriptor ||
+                   (operation == NIXL_WRITE && plain.len > payload_slot_bytes &&
+                    (request.stride == 0 ||
+                     (plain.len - 1) / request.stride >= max_chunks_per_descriptor))) {
             return NIXL_ERR_INVALID_PARAM;
         }
     }
@@ -380,7 +479,9 @@ storageRuntime::open(storageRequest &request) {
         auto descriptor = std::make_unique<storageDescriptor>(request.opened, format.headerBytes);
         if (request.operation == NIXL_WRITE) {
             const auto bytes = request.plaintext[descriptor->index].len;
-            const auto chunks = bytes <= payload_slot_bytes ? 1 : 1 + (bytes - 1) / request.stride;
+            const auto chunks = request.wholeBlocks ? bytes / request.stride :
+                bytes <= payload_slot_bytes       ? 1 :
+                                                     1 + (bytes - 1) / request.stride;
             descriptor->layout.reserve(chunks);
         }
         descriptor->header = std::make_unique<storageHeaderWork>(agent_);
@@ -523,14 +624,19 @@ nixl_status_t
 storageRuntime::prepareCodec(const storageRequest &request, storagePayload &payload) const {
     const auto type = request.plaintext.getType();
     const auto &plain = request.plaintext[payload.descriptor.index];
-    // Core requires equal extents. The decoder reads the frame in the padded slot.
+    auto opts = request.codec.args;
+    if (request.wholeBlocks) {
+        request.codec.storage->setStorageWriteParams(storage_file_alignment, opts.customParam);
+    }
+    const auto &packed = payload.packedWrite ? *payload.packedWrite : payload.slot->buffer;
+    // Core requires equal extents, even though only part of the packed buffer holds a frame.
     return payload.io.child.prepare(request.operation,
                                     type,
                                     subrange(plain, payload.plainOffset, payload.chunk.plainBytes),
                                     type,
-                                    subrange(payload.slot->buffer, 0, payload.chunk.plainBytes),
+                                    subrange(packed, 0, payload.chunk.plainBytes),
                                     name_,
-                                    request.codec.args);
+                                    opts);
 }
 
 void
@@ -541,8 +647,12 @@ storageRuntime::transferPayload(storageRequest &request, storagePayload &payload
     const auto &stored = request.stored[descriptor.index];
     const auto format = formatFor(request.stored.getType());
     auto next = descriptor.payloadOffset;
-    if (!locatePayload(
-            format, next, chunk, payload.plainOffset + chunk.plainBytes < plain.len, stored.len)) {
+    if (!locatePayload(format,
+                       next,
+                       chunk,
+                       payload.plainOffset + chunk.plainBytes < plain.len,
+                       stored.len,
+                       request.wholeBlocks)) {
         saveError(request, NIXL_ERR_INVALID_PARAM);
         return;
     }
@@ -550,7 +660,9 @@ storageRuntime::transferPayload(storageRequest &request, storagePayload &payload
     auto opts = request.transport;
     opts.notif.reset();
     const auto local = chunk.raw ? subrange(plain, payload.plainOffset, payload.transferredBytes) :
-                                   subrange(payload.slot->buffer, 0, payload.transferredBytes);
+        subrange(payload.packedWrite ? *payload.packedWrite : payload.slot->buffer,
+                 0,
+                 payload.transferredBytes);
     auto &io = payload.io;
     payload.stage = storage_payload_stage::TRANSFER;
     io.status =
@@ -668,7 +780,7 @@ storageRuntime::planFileReads(const storageRequest &request,
             const auto &chunk = descriptor.layout[index];
             const auto bytes = format.ioBytes(chunk);
             std::unique_ptr<storageSlot> slot;
-            if (!chunk.raw && bytes > chunk.plainBytes) {
+            if (!request.wholeBlocks && !chunk.raw && bytes > chunk.plainBytes) {
                 slot = acquire(payloadSlots_[mem],
                                payloads_[mem],
                                payload_slot_bytes,
@@ -680,8 +792,12 @@ storageRuntime::planFileReads(const storageRequest &request,
             }
 
             auto next = file_offset;
-            if (!locatePayload(
-                    format, next, chunk, index + 1 < descriptor.layout.size(), stored.len)) {
+            if (!locatePayload(format,
+                               next,
+                               chunk,
+                               index + 1 < descriptor.layout.size(),
+                               stored.len,
+                               request.wholeBlocks)) {
                 return NIXL_ERR_INVALID_PARAM;
             }
             local.addDesc(slot ? subrange(slot->buffer, 0, bytes) :
@@ -750,29 +866,36 @@ storageRuntime::admitPayloads(storageRequest &request) {
         storageChunk chunk{};
         if (write) {
             const auto remaining = plain_bytes - descriptor.plainOffset;
-            const auto length =
-                plain_bytes <= payload_slot_bytes ? remaining : std::min(remaining, request.stride);
+            const auto length = request.wholeBlocks ? request.stride :
+                plain_bytes <= payload_slot_bytes   ? remaining :
+                                                       std::min(remaining, request.stride);
             chunk = {length, 0, false};
         } else {
             chunk = descriptor.layout[descriptor.admitted];
         }
-        std::unique_ptr<storageSlot> slot;
-        if (!chunk.raw) {
+        auto payload = std::make_unique<storagePayload>(agent_, descriptor);
+        payload->chunk = chunk;
+        if (request.wholeBlocks) {
+            const auto status = borrowPackedWrite(request, *payload);
+            if (status != NIXL_SUCCESS) {
+                if (status != NIXL_ERR_NOT_ALLOWED) {
+                    saveError(request, status);
+                }
+                break;
+            }
+        } else if (!chunk.raw) {
             const auto mem = memoryIndex(request.plaintext.getType());
             // The symmetric path uses the even-numbered slots for this memory type.
-            slot = acquire(payloadSlots_[mem],
-                           payloads_[mem],
-                           payload_slot_bytes,
-                           payload_slot_stride,
-                           storage_payload_first_slot);
-            if (!slot) {
+            payload->slot = acquire(payloadSlots_[mem],
+                                    payloads_[mem],
+                                    payload_slot_bytes,
+                                    payload_slot_stride,
+                                    storage_payload_first_slot);
+            if (!payload->slot) {
                 break;
             }
         }
 
-        auto payload = std::make_unique<storagePayload>(agent_, descriptor);
-        payload->slot = std::move(slot);
-        payload->chunk = chunk;
         payload->index = descriptor.admitted++;
         ++descriptor.outstanding;
         payload->plainOffset = descriptor.plainOffset;
@@ -798,7 +921,13 @@ void
 storageRuntime::progressPayload(storageRequest &request, std::unique_ptr<storagePayload> &payload) {
     auto &io = payload->io;
     const auto stage = payload->stage;
-    if (stage == storage_payload_stage::GROUP) {
+    if (stage == storage_payload_stage::GROUP || stage == storage_payload_stage::DECODE_BATCH) {
+        return;
+    }
+    if (request.wholeBlocks && stage == storage_payload_stage::DECODE_READY) {
+        if (request.error != NIXL_SUCCESS) {
+            payload.reset();
+        }
         return;
     }
     if (stage == storage_payload_stage::DECODE_READY || stage == storage_payload_stage::COPY) {
@@ -852,12 +981,15 @@ storageRuntime::progressPayload(storageRequest &request, std::unique_ptr<storage
             chunk.raw = true;
             chunk.wireBytes = chunk.plainBytes;
             payload->slot.reset();
+            payload->packedWrite.reset();
         }
         payload->stage = storage_payload_stage::READY;
     } else if (stage == storage_payload_stage::TRANSFER && request.operation == NIXL_READ &&
                !payload->chunk.raw) {
         payload->stage = storage_payload_stage::DECODE_READY;
-        progressDecode(request, payload);
+        if (!request.wholeBlocks) {
+            progressDecode(request, payload);
+        }
     } else {
         payload.reset();
     }
@@ -920,6 +1052,106 @@ storageRuntime::progressDecode(storageRequest &request, std::unique_ptr<storageP
 }
 
 void
+storageRuntime::progressDecodeBatches(storageRequest &request) {
+    std::erase_if(request.decodeBatches, [this, &request](storageDecodeBatch &batch) {
+        auto &io = batch.io;
+        if (io.status == NIXL_ERR_NOT_ALLOWED && request.error == NIXL_SUCCESS) {
+            if (decoding_ == storage_decode_depth) {
+                return false;
+            }
+            io.status = io.child.post();
+            if (io.status == NIXL_ERR_NOT_ALLOWED) {
+                return false;
+            }
+            batch.permit.emplace(decoding_);
+        }
+        if (!io.ready()) {
+            return false;
+        }
+        saveError(request, io.status);
+        if (io.child.close() != NIXL_SUCCESS) {
+            return false;
+        }
+        for (auto *member : batch.members) {
+            --(*member)->descriptor.outstanding;
+            member->reset();
+        }
+        return true;
+    });
+}
+
+void
+storageRuntime::postDecodeBatches(storageRequest &request) {
+    const auto limit = std::clamp(request.codec.decodeBatchSize, size_t{1}, storage_file_read_depth);
+    while (request.error == NIXL_SUCCESS && decoding_ < storage_decode_depth &&
+           (request.decodeBatches.empty() ||
+            request.decodeBatches.back().io.status != NIXL_ERR_NOT_ALLOWED)) {
+        std::array<std::unique_ptr<storagePayload> *, storage_file_read_depth> ready;
+        size_t count = 0;
+        for (auto &entry : request.payloadEntries()) {
+            if (entry && entry->stage == storage_payload_stage::DECODE_READY) {
+                ready[count++] = &entry;
+                if (count == limit) {
+                    break;
+                }
+            }
+        }
+        if (count == 0) {
+            request.decodeReadySince.reset();
+            return;
+        }
+        const bool more = !request.readGroups.empty() ||
+            request.opened != request.stored.descCount() ||
+            std::ranges::any_of(request.descriptors, [&request](const auto &descriptor) {
+                return !fullyAdmitted(request, *descriptor);
+            });
+        if (count < limit && more) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!request.decodeReadySince) {
+                request.decodeReadySince = now;
+            }
+            if (now - *request.decodeReadySince < decode_batch_wait) {
+                return;
+            }
+        }
+        request.decodeReadySince.reset();
+
+        nixl_xfer_dlist_t ranges(request.plaintext.getType());
+        ranges.reserve(count);
+        std::array<size_t, storage_file_read_depth> wire_bytes;
+        const auto members = std::span(ready).first(count);
+        for (size_t i = 0; i < count; ++i) {
+            const auto &payload = **members[i];
+            ranges.addDesc(subrange(request.plaintext[payload.descriptor.index],
+                                    payload.plainOffset,
+                                    payload.chunk.plainBytes));
+            wire_bytes[i] = payload.chunk.wireBytes;
+        }
+        auto opts = request.codec.args;
+        opts.skipDescMerge = true;
+        request.codec.storage->setStorageReadParams(std::span(wire_bytes).first(count),
+                                                    opts.customParam);
+        auto &batch = request.decodeBatches.emplace_back(agent_);
+        batch.members.assign(members.begin(), members.end());
+        auto &io = batch.io;
+        io.status = io.child.prepare(NIXL_READ, ranges, ranges, name_, opts);
+        if (io.status != NIXL_SUCCESS) {
+            saveError(request, io.status);
+            request.decodeBatches.pop_back();
+            return;
+        }
+        for (auto *member : members) {
+            (*member)->stage = storage_payload_stage::DECODE_BATCH;
+        }
+        io.status = io.child.post();
+        if (io.status != NIXL_ERR_NOT_ALLOWED) {
+            batch.permit.emplace(decoding_);
+            saveError(request, io.status);
+        }
+    }
+}
+
+void
 storageRuntime::postWritePayloads(storageRequest &request) {
     // An encode may finish ahead of its predecessor. Only assign offsets in chunk order.
     const auto entries = request.payloadEntries();
@@ -966,6 +1198,9 @@ nixl_status_t
 storageRuntime::progress(storageRequest &request) {
     progressHeaders(request);
     progressReadGroups(request);
+    if (request.wholeBlocks && request.operation == NIXL_READ) {
+        progressDecodeBatches(request);
+    }
     for (auto &payload : request.payloadEntries()) {
         if (payload) {
             auto &descriptor = payload->descriptor;
@@ -978,6 +1213,8 @@ storageRuntime::progress(storageRequest &request) {
     if (request.error == NIXL_SUCCESS) {
         if (request.operation == NIXL_WRITE) {
             postWritePayloads(request);
+        } else if (request.wholeBlocks) {
+            postDecodeBatches(request);
         }
         for (auto it = request.descriptors.begin(); it != request.descriptors.end();) {
             if (request.error == NIXL_SUCCESS && completeDescriptor(request, **it)) {

@@ -53,6 +53,7 @@ struct operationsPeer {
     bool transportProgress = true;
     bool operationsProgress = false;
     std::string supportedOps = "compress_lossless,decompress_lossless";
+    size_t decodeBatchSize = 1;
 };
 
 template<typename Condition>

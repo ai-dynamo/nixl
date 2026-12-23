@@ -18,6 +18,7 @@
 
 #include "backend/backend_engine.h"
 #include "backend/backend_plugin.h"
+#include "codec_storage.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -42,6 +43,7 @@ namespace {
         nixl_xfer_op_t op;
         nixlMetaDesc local;
         nixlMetaDesc remote;
+        std::vector<nixlBasicDesc> aliased;
         size_t attempt = 0;
         size_t bytes = 0;
         nixl_xfer_track_flags_t trackFlags;
@@ -56,7 +58,7 @@ namespace {
         return it == params.end() ? nullptr : reinterpret_cast<T *>(std::stoull(it->second));
     }
 
-    class mockCodec : public nixlBackendEngine {
+    class mockCodec : public nixlBackendEngine, public nixl::detail::StorageCodec {
     public:
         explicit mockCodec(const nixlBackendInitParams *params)
             : nixlBackendEngine(params,
@@ -80,6 +82,26 @@ namespace {
                 return {};
             }
             return {control_.registerVramOnly ? VRAM_SEG : DRAM_SEG};
+        }
+
+        size_t
+        storageBlockBytes(nixl_mem_t memory) const noexcept override {
+            return memory == DRAM_SEG ? control_.storageBlockBytes : 0;
+        }
+
+        std::unique_ptr<nixl::detail::StorageWriteSession>
+        openStorageWrite(size_t, nixl::detail::StorageRegistrar) const override {
+            return nullptr;
+        }
+
+        void
+        setStorageWriteParams(size_t, nixl_blob_t &) const override {}
+
+        void
+        setStorageReadParams(std::span<const size_t> wire_bytes, nixl_blob_t &params) const override {
+            for (const auto size : wire_bytes) {
+                params += std::to_string(size) + ",";
+            }
         }
 
         nixl_status_t
@@ -133,6 +155,30 @@ namespace {
                  const std::string &,
                  nixlBackendReqH *&handle,
                  const nixl_opt_b_args_t *opts) const override {
+            if (control_.storageBlockBytes && op == NIXL_READ) {
+                if (!opts || local.isEmpty() || local.descCount() != remote.descCount() ||
+                    local.getType() != DRAM_SEG || remote.getType() != DRAM_SEG) {
+                    return NIXL_ERR_INVALID_PARAM;
+                }
+                std::string expected;
+                auto request =
+                    std::make_unique<codecRequest>(op, local[0], remote[0], opts->trackFlags);
+                for (int i = 0; i < local.descCount(); ++i) {
+                    if (local[i].addr != remote[i].addr ||
+                        local[i].len != control_.storageBlockBytes ||
+                        local[i].len != remote[i].len) {
+                        return NIXL_ERR_INVALID_PARAM;
+                    }
+                    request->aliased.emplace_back(local[i].addr, local[i].len, local[i].devId);
+                    expected += "2,";
+                }
+                if (opts->customParam != expected) {
+                    return NIXL_ERR_INVALID_PARAM;
+                }
+                ++control_.decodePrepares;
+                handle = request.release();
+                return NIXL_SUCCESS;
+            }
             if (local.getType() != DRAM_SEG || remote.getType() != DRAM_SEG ||
                 local.descCount() != 1 || remote.descCount() != 1 ||
                 local[0].len != remote[0].len || local[0].len < 2 || !opts) {
@@ -178,6 +224,9 @@ namespace {
                 }
                 request.attempt = ++control_.decodePosts;
                 ++activeDecodes_;
+                if (!request.aliased.empty()) {
+                    control_.decodeBatchSizes.push_back(request.aliased.size());
+                }
                 return request.status = NIXL_IN_PROG;
             }
             request.attempt = ++control_.encodePosts;
@@ -245,6 +294,16 @@ namespace {
                     ++control_.decodeFailures;
                     local[0] = 0xed;
                     return NIXL_ERR_BACKEND;
+                }
+                if (!request.aliased.empty()) {
+                    for (const auto &block : request.aliased) {
+                        auto *data = reinterpret_cast<uint8_t *>(block.addr);
+                        if (data[0] != 0xff) {
+                            return NIXL_ERR_BACKEND;
+                        }
+                        std::memset(data, data[1], block.len);
+                    }
+                    return NIXL_SUCCESS;
                 }
                 if (remote[0] == 0xff) {
                     std::memset(local, remote[1], request.local.len);

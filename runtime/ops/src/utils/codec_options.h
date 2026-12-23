@@ -17,6 +17,7 @@
 #ifndef NIXL_RUNTIME_OPS_SRC_UTILS_CODEC_OPTIONS_H
 #define NIXL_RUNTIME_OPS_SRC_UTILS_CODEC_OPTIONS_H
 
+#include "codec_storage.h"
 #include "nixl_operations_agent_types.h"
 
 #include <string_view>
@@ -37,6 +38,7 @@ struct codecBackend {
     nixlBackendH *handle;
     nixl_mem_list_t mems;
     nixl_b_params_t params;
+    const nixl::detail::StorageCodec *storage = nullptr;
 };
 
 using codec_map_t = std::unordered_map<nixl_backend_t, codecBackend>;
@@ -46,10 +48,12 @@ struct codecOptions {
     nixl_opt_args_t args;
     size_t alignment = 1;
     size_t granularity = 1;
+    size_t decodeBatchSize = 1;
+    const nixl::detail::StorageCodec *storage = nullptr;
 };
 
 [[nodiscard]] bool
-validCodecRequirements(const nixl_b_params_t &params);
+validCodecRequirements(const nixl_b_params_t &params, bool whole_block_storage);
 
 [[nodiscard]] size_t
 payloadAlignment(const codec_map_t &codecs, nixl_mem_t mem);

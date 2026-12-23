@@ -19,6 +19,8 @@
 #include "storage_runtime.h"
 #include "symmetric_runtime.h"
 
+#include "agent_data.h"
+#include "backend/backend_engine.h"
 #include "common/nixl_log.h"
 #include "serdes/serdes.h"
 
@@ -154,11 +156,13 @@ readCodecs(nixlAgent &agent, const nixlOperationsAgentConfig &cfg) {
         codecBackend codec{handle, {}, {}};
         checkStatus(agent.getBackendParams(handle, codec.mems, codec.params),
                     "Query operations codec " + type);
+        codec.storage = dynamic_cast<const nixl::detail::StorageCodec *>(handle->getEngine());
         if (std::ranges::find(codec.mems, DRAM_SEG) == codec.mems.end() &&
             std::ranges::find(codec.mems, VRAM_SEG) == codec.mems.end()) {
             throw std::runtime_error("Operations codec " + type + " supports no payload memory");
         }
-        if (!validCodecRequirements(codec.params)) {
+        if (!validCodecRequirements(
+                codec.params, codec.storage && codec.storage->storageBlockBytes(VRAM_SEG) != 0)) {
             throw std::runtime_error("Invalid operations codec requirements for " + type);
         }
         codecs.emplace(type, std::move(codec));
