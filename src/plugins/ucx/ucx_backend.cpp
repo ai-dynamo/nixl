@@ -31,11 +31,15 @@
 
 #include <array>
 #include <absl/cleanup/cleanup.h>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string.h>
+#include <string_view>
 #include <utility>
+#include <vector>
 #include "absl/strings/str_split.h"
 
 #include "device/device_memview.h"
@@ -43,6 +47,45 @@
 #include "device/proxy/proxy_config.h"
 
 namespace {
+
+// Worker zero comes first, followed by the dedicated target workers.
+constexpr std::string_view targetPrefix = "NIXL-UCX-TARGETS-1:";
+
+void
+appendTarget(std::string &out, const std::string &address) {
+    out += std::to_string(address.size());
+    out += ':';
+    out += address;
+}
+
+std::vector<std::string>
+targetAddresses(std::string_view data) {
+    if (!data.starts_with(targetPrefix)) {
+        return data.empty() ? std::vector<std::string>{} :
+                              std::vector<std::string>{std::string(data)};
+    }
+    data.remove_prefix(targetPrefix.size());
+    std::vector<std::string> addresses;
+    while (!data.empty()) {
+        size_t size = 0;
+        const auto end = data.data() + data.size();
+        const auto [ptr, ec] = std::from_chars(data.data(), end, size);
+        if (ec != std::errc{} || ptr == end || *ptr != ':' || size == 0) {
+            return {};
+        }
+        data.remove_prefix(ptr + 1 - data.data());
+        if (size > data.size()) {
+            return {};
+        }
+        addresses.emplace_back(data.substr(0, size));
+        data.remove_prefix(size);
+    }
+    if (addresses.size() < 2) {
+        return {};
+    }
+    return addresses;
+}
+
 /**
  * @brief SGL offload from config, disabled when the error-handling mode is failover
  */
@@ -119,6 +162,14 @@ nixlUcxEngine::create(const nixlBackendInitParams &init_params,
     nixlUcxEngine *engine;
     const size_t num_threads =
         nixl::getBackendParamDefaulted(init_params.customParams, "num_threads", 0u);
+
+    const auto advertise =
+        nixl::getBackendParamDefaulted(init_params.customParams, "advertise_dedicated_workers", 0u);
+    if (advertise > 1 || (advertise && (!num_threads || !init_params.enableProgTh))) {
+        nixl::throwRuntimeError(
+            "advertise_dedicated_workers must be 0 or 1 and requires num_threads > 0 "
+            "and progress enabled when set");
+    }
 
     nixl::proxyConfig proxy_config;
     if (nixl::parseProxyConfig(init_params, proxy_config) != NIXL_SUCCESS) {
@@ -254,6 +305,16 @@ nixlUcxEngine::~nixlUcxEngine() {
  * Connection management
 *****************************************/
 
+void
+nixlUcxEngine::advertiseDedicatedWorkers() {
+    std::string info(targetPrefix);
+    appendTarget(info, workerAddr);
+    for (const auto &worker : getDedicatedWorkers()) {
+        appendTarget(info, worker->epAddr());
+    }
+    workerAddr = std::move(info);
+}
+
 nixl_status_t nixlUcxEngine::getConnInfo(std::string &str) const {
     str = workerAddr;
     return NIXL_SUCCESS;
@@ -283,17 +344,19 @@ nixl_status_t nixlUcxEngine::disconnect(const std::string &remote_agent) {
 nixl_status_t nixlUcxEngine::loadRemoteConnInfo (const std::string &remote_agent,
                                                  const std::string &remote_conn_info)
 {
-    size_t size = remote_conn_info.size();
-    std::vector<char> addr(size);
+    auto addresses = targetAddresses(remote_conn_info);
+    if (addresses.empty()) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
 
     if(remoteConnMap.count(remote_agent)) {
         return NIXL_ERR_INVALID_PARAM;
     }
 
-    nixlSerDes::_stringToBytes(addr.data(), remote_conn_info, size);
     std::shared_ptr<nixlUcxConnection> conn = std::make_shared<nixlUcxConnection>();
     for (const auto &uw : workers_) {
-        std::unique_ptr<nixlUcxEp> ep = uw->connect(addr.data());
+        auto &target = nixl::ucx::selectTargetAddress(addresses, uw->getId(), numSharedWorkers_);
+        std::unique_ptr<nixlUcxEp> ep = uw->connect(target.data());
         if (!ep) {
             return NIXL_ERR_BACKEND;
         }

@@ -195,6 +195,14 @@ protected:
         worker_ = worker;
     }
 
+    void
+    sendNotifOn(nixlUcxWorker &worker) {
+        NIXL_ASSERT(!hasPendingRequests());
+        worker_ = &worker;
+        ep_ = conn_->getEp(worker.getId()).get();
+        sendNotif();
+    }
+
     nixl_status_t
     sendNotif() {
         NIXL_ASSERT(!notif_.empty());

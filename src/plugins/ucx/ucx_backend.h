@@ -213,6 +213,9 @@ public:
     void releaseMemView(nixlMemViewH) const override;
 
 protected:
+    void
+    advertiseDedicatedWorkers();
+
     using worker_span_t = std::span<const std::unique_ptr<nixlUcxWorker>>;
 
     template<typename workerType, typename... argTypes>

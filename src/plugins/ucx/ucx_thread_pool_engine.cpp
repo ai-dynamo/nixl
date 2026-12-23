@@ -34,6 +34,8 @@
 
 #include "absl/container/inlined_vector.h"
 
+#include <poll.h>
+
 #include "ucx_utils.h"
 
 namespace {
@@ -163,6 +165,7 @@ private:
 struct nixlUcxBackendSharedState {
     std::atomic<nixl_status_t> status;
     std::atomic<size_t> pendingReqs;
+    nixlUcxWorker &notifWorker;
     std::string notif;
     std::mutex callbackMutex;
     nixlBackendReqCallback *callback = nullptr;
@@ -172,9 +175,10 @@ struct nixlUcxBackendSharedState {
 #endif
     std::vector<nixlUcxChunkBackendReqH> chunks;
 
-    explicit nixlUcxBackendSharedState(size_t num_chunks)
+    nixlUcxBackendSharedState(size_t num_chunks, nixlUcxWorker &worker)
         : status(NIXL_SUCCESS),
           pendingReqs(0),
+          notifWorker(worker),
           chunks(num_chunks) {}
 
     friend std::ostream &
@@ -229,7 +233,8 @@ nixlUcxChunkBackendReqH::status() {
 
     if (last) {
         setNotif(std::exchange(sharedState_->notif, {}));
-        sendNotif();
+        // Only the shared endpoint reliably targets the notification handler on worker zero.
+        sendNotifOn(sharedState_->notifWorker);
     }
 
     return NIXL_IN_PROG;
@@ -245,7 +250,7 @@ class nixlUcxCompositeBackendReqH : public nixlUcxBackendReqH {
 public:
     nixlUcxCompositeBackendReqH(nixlUcxWorker *worker, size_t num_chunks)
         : nixlUcxBackendReqH(worker),
-          sharedState_(std::make_shared<nixlUcxBackendSharedState>(num_chunks)) {}
+          sharedState_(std::make_shared<nixlUcxBackendSharedState>(num_chunks, *worker)) {}
 
     [[nodiscard]] size_t
     getNumChunks() const noexcept {
@@ -336,7 +341,7 @@ private:
 
 class nixlUcxDedicatedThread final : public nixlUcxThread {
 public:
-    nixlUcxDedicatedThread(nixlUcxEngine *engine, nixlUcxDedicatedWorker &worker);
+    nixlUcxDedicatedThread(nixlUcxEngine *engine, nixlUcxDedicatedWorker &worker, bool target);
 
     static nixlUcxDedicatedThread *
     getDedicatedThread() {
@@ -350,6 +355,7 @@ public:
     void
     post(nixlUcxThreadTask *task) {
         queue_.push(task);
+        wake();
     }
 
     void
@@ -363,10 +369,26 @@ protected:
     run(std::stop_token token) override {
         NIXL_DEBUG << "dedicated " << *this << " running";
 
+        const std::stop_callback on_stop(token, [this] { wake(); });
         while (!token.stop_requested()) {
             nixlUcxThreadTask *task;
             if (!requests_.empty()) {
+                // Chunk zero may be waiting for peers or polling the shared notification worker.
+                if (workerFd_ >= 0 && !requests_.front()->hasPendingRequests()) {
+                    getWorkers().front()->progressLoop();
+                }
                 task = queue_.tryPop();
+            } else if (workerFd_ >= 0) {
+                auto *worker = getWorkers().front();
+                worker->progressLoop();
+                const auto status = worker->arm();
+                // Recheck after arming so a concurrent enqueue cannot lose its wake-up.
+                task = queue_.tryPop();
+                if (!task && status == NIXL_SUCCESS && !token.stop_requested()) {
+                    pollfd fd{workerFd_, POLLIN, 0};
+                    // Periodically retry even if UCX misses a wake-up.
+                    poll(&fd, 1, 10);
+                }
             } else {
                 NIXL_TRACE << "dedicated " << *this << " waiting for requests";
                 // We need to progress idle worker to terminate closed connections
@@ -405,7 +427,15 @@ protected:
     }
 
 private:
+    void
+    wake() const {
+        if (workerFd_ >= 0) {
+            ucp_worker_signal(getWorkers().front()->get());
+        }
+    }
+
     nixlUcxDedicatedWorker &worker_;
+    const int workerFd_;
     nixl::blockingQueue<nixlUcxThreadTask> queue_;
     std::vector<nixlUcxChunkBackendReqH *> requests_;
     std::jthread thread_;
@@ -419,9 +449,10 @@ public:
     nixlUcxDedicatedWorker(const nixlUcxContext &context,
                            ucp_err_handling_mode_t err_handling_mode,
                            size_t id,
-                           nixlUcxEngine *engine)
+                           nixlUcxEngine *engine,
+                           bool target)
         : nixlUcxWorker(context, err_handling_mode, id),
-          thread_(std::in_place, engine, *this) {}
+          thread_(std::in_place, engine, *this, target) {}
 
     void
     stopThread() {
@@ -438,9 +469,11 @@ private:
 };
 
 nixlUcxDedicatedThread::nixlUcxDedicatedThread(nixlUcxEngine *engine,
-                                               nixlUcxDedicatedWorker &worker)
+                                               nixlUcxDedicatedWorker &worker,
+                                               bool target)
     : nixlUcxThread(engine, {&worker}),
       worker_(worker),
+      workerFd_(target ? worker.getEfd() : -1),
       thread_(startThread()) {}
 
 } // namespace
@@ -456,8 +489,13 @@ nixlUcxThreadPoolEngine::nixlUcxThreadPoolEngine(
                                                           "split_batch_size",
                                                           isSglEnabled() ? 4096u : 1024u))) {
 
+    const bool advertise =
+        nixl::getBackendParamDefaulted(init_params.customParams, "advertise_dedicated_workers", 0u);
     for (size_t i = 0; i < num_threads; ++i) {
-        addWorker<nixlUcxDedicatedWorker>(this);
+        addWorker<nixlUcxDedicatedWorker>(this, advertise);
+    }
+    if (advertise) {
+        advertiseDedicatedWorkers();
     }
 }
 
