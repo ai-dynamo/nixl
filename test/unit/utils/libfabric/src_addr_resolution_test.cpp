@@ -304,12 +304,12 @@ testRemoteWriteCompletionAttribution(nixlLibfabricRailManager &mgr) {
     TEST_ASSERT(rail.insertAddress(eps_p[0].data(), 300, &addr_p) == NIXL_SUCCESS, "insert P");
     TEST_ASSERT(rail.insertAddress(eps_q[0].data(), 90000, &addr_q) == NIXL_SUCCESS, "insert Q");
 
-    std::vector<std::pair<uint16_t, uint32_t>> seen; // (xfer_id, agent_idx)
+    std::vector<std::pair<uint32_t, uint32_t>> seen; // (xfer_id, agent_idx)
     rail.setXferIdCallback([&seen](uint64_t imm_data, uint32_t agent_idx) {
-        seen.emplace_back(static_cast<uint16_t>(NIXL_GET_XFER_ID_FROM_IMM(imm_data)), agent_idx);
+        seen.emplace_back(NIXL_GET_XFER_ID_FROM_IMM(imm_data), agent_idx);
     });
 
-    auto make_write = [](uint16_t xfer_id, fi_addr_t src) {
+    auto make_write = [](uint32_t xfer_id, fi_addr_t src) {
         FakeCompletion fc{};
         fc.entry.flags = FI_REMOTE_WRITE | FI_REMOTE_CQ_DATA | FI_RMA;
         fc.entry.len = 4096;
@@ -320,7 +320,8 @@ testRemoteWriteCompletionAttribution(nixlLibfabricRailManager &mgr) {
 
     pending_completions.push_back(make_write(11, addr_p));
     pending_completions.push_back(make_write(22, addr_q));
-    pending_completions.push_back(make_write(33, addr_p));
+    // An id above 16 bits must survive the round trip now that XFER_ID is 28 bits wide
+    pending_completions.push_back(make_write(0x0ABCDEF, addr_p));
 
     nixl_status_t st = rail.progressCompletionQueue();
     TEST_ASSERT(st == NIXL_SUCCESS, "progressCompletionQueue processed the batch");
@@ -328,12 +329,11 @@ testRemoteWriteCompletionAttribution(nixlLibfabricRailManager &mgr) {
     TEST_ASSERT(seen[0].first == 11 && seen[0].second == 300u, "first credited to P");
     TEST_ASSERT(seen[1].first == 22 && seen[1].second == 90000u,
                 "second credited to Q, with an index far above the old 8-bit ceiling");
-    TEST_ASSERT(seen[2].first == 33 && seen[2].second == 300u, "third credited to P");
+    TEST_ASSERT(seen[2].first == 0x0ABCDEF && seen[2].second == 300u, "third credited to P");
 
-    // The reserved immediate-data field must go out as zero now that the agent index is
-    // gone from the wire.
-    TEST_ASSERT(NIXL_GET_IMM_RESERVED(pending_completions[0].entry.data) == 0,
-                "reserved imm_data field is zero");
+    // The message type and the 28-bit XFER_ID fill the 32-bit immediate data exactly
+    TEST_ASSERT(NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, NIXL_XFER_ID_MASK) == 0xFFFFFFF4u,
+                "XFER_ID occupies imm_data bits 4-31");
 
     // An unknown source address must not be attributed to anybody.
     queue_reset();
