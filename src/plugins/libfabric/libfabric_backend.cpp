@@ -30,6 +30,7 @@
 #include <deque>
 #include <functional>
 #include <iomanip>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -45,6 +46,13 @@ constexpr size_t NIXL_LIBFABRIC_DEFAULT_POST_SPLIT_BATCH_SIZE = 1024;
 constexpr const char *NIXL_LIBFABRIC_POST_THREADS_PARAM = "num_threads";
 constexpr const char *NIXL_LIBFABRIC_POST_SPLIT_BATCH_SIZE_PARAM = "split_batch_size";
 constexpr size_t NIXL_LIBFABRIC_POST_THREAD_HW_MULTIPLIER = 4;
+constexpr const char *NIXL_LIBFABRIC_PROGRESS_SPIN_PARAM = "progress_spin_us";
+constexpr const char *NIXL_LIBFABRIC_PROGRESS_FIXED_DELAY_PARAM = "progress_fixed_delay";
+// Covers the gaps within a burst (a 4 KiB write over EFA completes in about 20 us on trn2), and
+// is short next to an inference step (several ms)
+constexpr std::chrono::microseconds NIXL_LIBFABRIC_DEFAULT_PROGRESS_SPIN{50};
+// Longer than one large write takes (1 GiB at 24 GB/s on one EFA rail is about 45 ms)
+constexpr std::chrono::milliseconds NIXL_LIBFABRIC_PROGRESS_STALL_LIMIT{100};
 
 void
 storeFirstError(std::atomic<int> &status, nixl_status_t new_status) {
@@ -492,6 +500,8 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
                             nixl_backend_capability_t::NOTIF),
       progress_thread_enabled_(init_params->enableProgTh),
       progress_thread_delay_(std::chrono::microseconds(init_params->pthrDelay)),
+      progressThreadSleeps_(progress_thread_enabled_ && progress_thread_delay_.count() > 0),
+      progressThreadSpin_(std::min(progress_thread_delay_, NIXL_LIBFABRIC_DEFAULT_PROGRESS_SPIN)),
       rail_manager_(NIXL_LIBFABRIC_DEFAULT_STRIPING_THRESHOLD, getCustomParams()),
       post_thread_count_(NIXL_LIBFABRIC_DEFAULT_POST_THREADS),
       post_split_batch_size_(NIXL_LIBFABRIC_DEFAULT_POST_SPLIT_BATCH_SIZE),
@@ -589,8 +599,18 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
             LibfabricUtils::getCustomIntParam(
                 getCustomParams(), "post_queue_size", post_queue_size);
 
+            if (progressThreadSleeps_) {
+                size_t fixed_delay = 0;
+                LibfabricUtils::getCustomIntParam(
+                    getCustomParams(), NIXL_LIBFABRIC_PROGRESS_FIXED_DELAY_PARAM, fixed_delay);
+                progressThreadSleeps_ = fixed_delay == 0;
+            }
+
             for (size_t i = 0; i < rail_manager_.getNumRails(); ++i) {
                 rail_manager_.getRail(i).setProgressThreadEnabled(true);
+                if (progressThreadSleeps_) {
+                    rail_manager_.getRail(i).setProgressSignal(&progressSignal_);
+                }
                 if (!rail_manager_.getRail(i).initPostQueue(post_queue_size)) {
                     NIXL_ERROR << "Failed to initialize post-queue for rail " << i;
                     throw std::runtime_error("Failed to initialize the rail manager: unable to "
@@ -598,8 +618,20 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
                 }
             }
 
+            if (progressThreadSleeps_) {
+                size_t spin_us = static_cast<size_t>(progressThreadSpin_.count());
+                LibfabricUtils::getCustomIntParam(
+                    getCustomParams(), NIXL_LIBFABRIC_PROGRESS_SPIN_PARAM, spin_us);
+                progressThreadSpin_ = std::chrono::microseconds(
+                    static_cast<std::chrono::microseconds::rep>(std::min<size_t>(
+                        spin_us, std::numeric_limits<std::chrono::microseconds::rep>::max())));
+                NIXL_INFO << "Progress thread spin window: " << progressThreadSpin_.count()
+                          << " microseconds";
+            }
+
             NIXL_INFO << "Starting Progress thread for rails with delay: "
-                      << progress_thread_delay_.count() << " microseconds";
+                      << progress_thread_delay_.count() << " microseconds"
+                      << (progressThreadSleeps_ ? ", sleeping only when idle" : "");
             progress_thread_stop_ = false;
             progress_thread_ = std::thread(&nixlLibfabricEngine::progressThread, this);
 
@@ -660,6 +692,7 @@ nixlLibfabricEngine::~nixlLibfabricEngine() {
     post_thread_pool_.reset();
     if (progress_thread_enabled_) {
         progress_thread_stop_.store(true);
+        progressSignal_.wake();
     }
 
     if (progress_thread_enabled_ && progress_thread_.joinable()) {
@@ -2103,27 +2136,60 @@ nixlLibfabricEngine::getNotifs(notif_list_t &notif_list) {
  * Progress Thread Function (Data Rails Only)
  *****************************************/
 
+bool
+nixlLibfabricEngine::progressRails() {
+    // Target-side shm CUDA IPC copies run here and need the device of the targeted VRAM
+    const nixl_status_t status =
+        rail_manager_.progressActiveRails(nixlLibfabricRailManager::ProgressCudaDevice::Set);
+    if (status == NIXL_SUCCESS) {
+        NIXL_DEBUG << "PT: Processed completions on rails";
+    } else if (status != NIXL_IN_PROG) {
+        NIXL_ERROR << "PT: Failed to process completions on rails";
+        // Don't return error, continue for robustness
+    }
+    return status == NIXL_SUCCESS;
+}
+
 // Progress thread that continuously processes completions only on rails
 nixl_status_t
 nixlLibfabricEngine::progressThread() {
     NIXL_DEBUG << "PT: Thread started successfully for rails only";
-    // Main progress loop - continuously process completions only on rails
+    if (!progressThreadSleeps_) {
+        while (!progress_thread_stop_.load()) {
+            if (!progressRails()) {
+                std::this_thread::sleep_for(progress_thread_delay_);
+            }
+        }
+        NIXL_DEBUG << "PT: Thread exiting cleanly";
+        return NIXL_SUCCESS;
+    }
+
+    auto last_work = std::chrono::steady_clock::now();
+    uint64_t last_epoch = progressSignal_.wakeEpoch();
     while (!progress_thread_stop_.load()) {
-        // Process completions only on rails (non-blocking)
-        bool any_completions = false;
-        // Target-side shm CUDA IPC copies run here and need the device of the targeted VRAM
-        nixl_status_t status =
-            rail_manager_.progressActiveRails(nixlLibfabricRailManager::ProgressCudaDevice::Set);
-        if (status == NIXL_SUCCESS) {
-            any_completions = true;
-            NIXL_DEBUG << "PT: Processed completions on rails";
-        } else if (status != NIXL_IN_PROG && status != NIXL_SUCCESS) {
-            NIXL_ERROR << "PT: Failed to process completions on rails";
-            // Don't return error, continue for robustness
+        // Read before the pass, so that a post during the pass ends the wait below at once
+        const uint64_t epoch = progressSignal_.wakeEpoch();
+        const bool progressed = progressRails();
+        const auto now = std::chrono::steady_clock::now();
+        if (progressed || epoch != last_epoch) {
+            last_work = now;
+            last_epoch = epoch;
+            continue;
         }
-        if (!any_completions) {
-            std::this_thread::sleep_for(progress_thread_delay_);
+        const auto idle = std::chrono::duration_cast<std::chrono::microseconds>(now - last_work);
+        if (idle < progressThreadSpin_) {
+            continue;
         }
+        const uint64_t outstanding = progressSignal_.outstanding();
+        if (const uint32_t live = nixlLibfabricProgressSignal::liveOf(outstanding); live > 0) {
+            if (idle < NIXL_LIBFABRIC_PROGRESS_STALL_LIMIT ||
+                !progressSignal_.markStalled(outstanding)) {
+                continue;
+            }
+            NIXL_DEBUG << "PT: " << live << " outstanding requests or notifications made no"
+                       << " progress for " << idle.count() << " us, sleeping between polls";
+        }
+        progressSignal_.waitIdle(progress_thread_delay_, epoch);
     }
     NIXL_DEBUG << "PT: Thread exiting cleanly";
     return NIXL_SUCCESS;
@@ -2300,7 +2366,15 @@ nixlLibfabricEngine::completePendingIfReadyLocked(pending_map_t::iterator it) {
     // Ready only when BOTH the message (all fragments) and the data (all writes) are in
     if (pending.received_msg_fragments < pending.expected_msg_fragments ||
         pending.received_completions < pending.expected_completions) {
+        // Writes ahead of their message are not counted: a write without a notification leaves
+        // the same entry, and it never completes
+        if (progressThreadSleeps_ && !pending.awaited_tag && pending.received_msg_fragments > 0) {
+            pending.awaited_tag = progressSignal_.addOutstanding();
+        }
         return;
+    }
+    if (pending.awaited_tag) {
+        progressSignal_.removeOutstanding(*pending.awaited_tag);
     }
 
     NIXL_TRACE << "Notification complete: fragments=" << pending.received_msg_fragments << "/"
