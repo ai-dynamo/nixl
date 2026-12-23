@@ -9,7 +9,7 @@ The UCCL P2P backend supports internode communication over RDMA, TCP, TCP-X, and
 
 ## Installation Guide
 
-1. Install UCCL's P2P engine manually. You can refer to the [installation guide here](https://github.com/uccl-project/uccl/p2p).
+1. Install UCCL's P2P engine manually. You can refer to the [installation guide here](https://github.com/uccl-project/uccl/tree/main/p2p).
 
 ```cpp
     git clone https://github.com/uccl-project/uccl.git
@@ -59,7 +59,7 @@ Refer to [README](https://github.com/uccl-project/uccl/tree/main/collective/rdma
 
 The key part is `"backends": ["UCCL"]` — this tells NIXL to use the UCCL P2P engine instead of the default backend. UCCL will automatically select the best NIC for each GPU based on PCIe topology.
 
-Refer to the [vLLM NIXL connector](https://github.com/vllm-project/vllm/blob/main/vllm/distributed/kv_transfer/kv_connector/v1/nixl_connector.py).
+Refer to the [vLLM NIXL connector](https://github.com/vllm-project/vllm/blob/main/vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py).
 
 
 ## Features & Roadmap
