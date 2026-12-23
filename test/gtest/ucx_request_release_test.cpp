@@ -189,6 +189,110 @@ TEST(UcxDedicatedTarget, PassiveTcpWriteWithUnequalWorkerCounts) {
     EXPECT_EQ(target.deregisterMem(b), NIXL_SUCCESS);
 }
 
+TEST(UcxDedicatedTarget, IncomingWriteWhileSplitNotificationIsPending) {
+    gtest::ScopedEnv env;
+    env.addVar("NIXL_PLUGIN_DIR", std::string(BUILD_DIR) + "/src/plugins/ucx");
+    env.addVar("UCX_TLS", "tcp,cuda_copy");
+    env.addVar("UCX_TCP_SNDBUF", "65536");
+    env.addVar("UCX_TCP_RCVBUF", "65536");
+    const gtest::LogIgnoreGuard efa_warning(
+        "Amazon EFA\\(s\\) were detected, but the UCX backend was configured");
+    const gtest::LogIgnoreGuard ib_warning(
+        "IB device\\(s\\) were detected, but accelerated IB support was not found");
+
+    constexpr size_t size = 4096;
+    std::vector<char> source(size, 'a'), incoming(size, 0);
+    std::vector<char> outgoing(2 * size, 'b'), sink(2 * size, 0);
+    nixlAgentConfig cfg;
+    cfg.useProgThread = true;
+    nixlAgent a("writer", cfg);
+    nixlAgent b("busy_target", cfg);
+    cfg.useProgThread = false;
+    nixlAgent c("manual_target", cfg);
+    nixlBackendH *backend = nullptr;
+    const nixl_b_params_t sender{{"num_threads", "1"}, {"split_batch_size", "1"}};
+    const nixl_b_params_t target{
+        {"num_threads", "2"}, {"split_batch_size", "2"}, {"advertise_dedicated_workers", "1"}};
+    ASSERT_EQ(a.createBackend("UCX", sender, backend), NIXL_SUCCESS);
+    ASSERT_EQ(b.createBackend("UCX", target, backend), NIXL_SUCCESS);
+    ASSERT_EQ(c.createBackend("UCX", {}, backend), NIXL_SUCCESS);
+
+    const auto src = reinterpret_cast<uintptr_t>(source.data());
+    const auto dst = reinterpret_cast<uintptr_t>(incoming.data());
+    const auto out = reinterpret_cast<uintptr_t>(outgoing.data());
+    const auto end = reinterpret_cast<uintptr_t>(sink.data());
+    nixl_reg_dlist_t ra(DRAM_SEG), rb(DRAM_SEG), rc(DRAM_SEG);
+    ra.addDesc(nixlBlobDesc(src, size, 0));
+    rb.addDesc(nixlBlobDesc(dst, size, 0));
+    rb.addDesc(nixlBlobDesc(out, 2 * size, 0));
+    rc.addDesc(nixlBlobDesc(end, 2 * size, 0));
+    ASSERT_EQ(a.registerMem(ra), NIXL_SUCCESS);
+    ASSERT_EQ(b.registerMem(rb), NIXL_SUCCESS);
+    ASSERT_EQ(c.registerMem(rc), NIXL_SUCCESS);
+    std::string md, b_name, c_name;
+    ASSERT_EQ(b.getLocalMD(md), NIXL_SUCCESS);
+    ASSERT_NE(md.find("NIXL-UCX-TARGETS-1:"), std::string::npos);
+    ASSERT_EQ(a.loadRemoteMD(md, b_name), NIXL_SUCCESS);
+    ASSERT_EQ(c.getLocalMD(md), NIXL_SUCCESS);
+    ASSERT_EQ(b.loadRemoteMD(md, c_name), NIXL_SUCCESS);
+
+    nixl_xfer_dlist_t ab_src(DRAM_SEG), ab_dst(DRAM_SEG), bc_src(DRAM_SEG), bc_dst(DRAM_SEG);
+    ab_src.addDesc(nixlBasicDesc(src, size, 0));
+    ab_dst.addDesc(nixlBasicDesc(dst, size, 0));
+    for (size_t i = 0; i < 2; ++i) {
+        bc_src.addDesc(nixlBasicDesc(out + i * size, size, 0));
+        bc_dst.addDesc(nixlBasicDesc(end + (1 - i) * size, size, 0));
+    }
+    nixlXferReqH *ab = nullptr, *bc = nullptr;
+    ASSERT_EQ(a.createXferReq(NIXL_WRITE, ab_src, ab_dst, b_name, ab), NIXL_SUCCESS);
+    ASSERT_EQ(b.createXferReq(NIXL_WRITE, bc_src, bc_dst, c_name, bc), NIXL_SUCCESS);
+    nixl_opt_args_t opts;
+    opts.notif = std::string(16 * 1024 * 1024, 'n');
+    ASSERT_EQ(b.postXferReq(bc, &opts), NIXL_IN_PROG);
+
+    // Stop progressing C once both chunks arrive. B's notification exceeds the TCP buffers.
+    using Clock = std::chrono::steady_clock;
+    auto deadline = Clock::now() + std::chrono::seconds(10);
+    nixl_notifs_t notifs;
+    while (sink != outgoing && Clock::now() < deadline) {
+        ASSERT_EQ(c.getNotifs(notifs), NIXL_SUCCESS);
+    }
+    ASSERT_EQ(sink, outgoing);
+    ASSERT_EQ(b.getXferStatus(bc), NIXL_IN_PROG);
+
+    // A must reach B's first dedicated worker without any further progress on C.
+    auto status = a.postXferReq(ab);
+    deadline = Clock::now() + std::chrono::seconds(10);
+    while (status == NIXL_IN_PROG && Clock::now() < deadline) {
+        status = a.getXferStatus(ab);
+    }
+    EXPECT_EQ(status, NIXL_SUCCESS);
+    EXPECT_EQ(b.getXferStatus(bc), NIXL_IN_PROG);
+
+    deadline = Clock::now() + std::chrono::seconds(30);
+    auto busy = NIXL_IN_PROG;
+    while ((busy == NIXL_IN_PROG || notifs.empty() || status == NIXL_IN_PROG) &&
+           Clock::now() < deadline) {
+        ASSERT_EQ(c.getNotifs(notifs), NIXL_SUCCESS);
+        if (busy == NIXL_IN_PROG) {
+            busy = b.getXferStatus(bc);
+        }
+        if (status == NIXL_IN_PROG) {
+            status = a.getXferStatus(ab);
+        }
+    }
+    ASSERT_EQ(busy, NIXL_SUCCESS);
+    ASSERT_EQ(status, NIXL_SUCCESS);
+    EXPECT_EQ(incoming, source);
+    ASSERT_EQ(notifs[b_name].size(), 1u);
+    EXPECT_TRUE(notifs[b_name].front() == *opts.notif);
+    EXPECT_EQ(a.releaseXferReq(ab), NIXL_SUCCESS);
+    EXPECT_EQ(b.releaseXferReq(bc), NIXL_SUCCESS);
+    EXPECT_EQ(a.deregisterMem(ra), NIXL_SUCCESS);
+    EXPECT_EQ(b.deregisterMem(rb), NIXL_SUCCESS);
+    EXPECT_EQ(c.deregisterMem(rc), NIXL_SUCCESS);
+}
+
 INSTANTIATE_TEST_SUITE_P(SingleAndComposite, UcxRequestRelease, testing::Values(0, 2));
 
 } // namespace
