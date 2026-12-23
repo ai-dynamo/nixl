@@ -26,6 +26,7 @@ ucx_backend_sources = ['config.cpp',
                        'ucx_thread_pool_engine.cpp',
                        'ucx_sgl.cpp',
                        'ucx_enums.cpp',
+                       'ucx_flush.cpp',
                        'ucx_proxy_engine.cpp',
                        'ucx_utils.cpp']
 

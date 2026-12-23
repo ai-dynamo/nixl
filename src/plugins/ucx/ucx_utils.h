@@ -18,10 +18,8 @@
 #define NIXL_SRC_UTILS_UCX_UCX_UTILS_H
 
 #include <atomic>
-#include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string_view>
 #include <type_traits>
@@ -35,6 +33,7 @@ extern "C" {
 
 #include "rkey.h"
 #include "ucx_enums.h"
+#include "ucx_flush.h"
 #include "memory_policy.h"
 
 enum class nixl_ucx_vram_memtype_hint_t {
@@ -301,44 +300,6 @@ operator<<(std::ostream &os, const nixlUcxContext &ctx);
 [[nodiscard]] bool
 nixlUcxMtLevelIsSupported(const nixl::ucx::mt_mode_t) noexcept;
 
-class nixlUcxBackendReqH;
-class nixlUcxWorker;
-
-namespace nixl::ucx {
-enum class flush_state_t : std::uint8_t {
-    IDLE,
-    IN_FLIGHT,
-    COMPLETING,
-    SIGNALING,
-    DONE,
-    DETACHED,
-    RETRYING,
-    ABANDONED,
-};
-} // namespace nixl::ucx
-
-struct nixlUcxFlushRequest {
-    nixlUcxFlushRequest(nixlUcxWorker &owning_worker, std::size_t request_size)
-        : worker(owning_worker),
-          memory(std::make_unique<std::byte[]>(request_size)),
-          requestSize(request_size) {}
-
-    [[nodiscard]] void *
-    request() noexcept {
-        return memory.get() + requestSize;
-    }
-
-    nixlUcxWorker &worker;
-    nixlUcxFlushRequest *nextInPool = nullptr;
-    nixlUcxBackendReqH *owner = nullptr;
-    const nixlUcxEp *ep = nullptr;
-    void (*retry)(nixlUcxFlushRequest &) noexcept = nullptr;
-    std::mutex posting;
-    std::atomic<nixl::ucx::flush_state_t> state = nixl::ucx::flush_state_t::IDLE;
-    const std::unique_ptr<std::byte[]> memory;
-    const std::size_t requestSize;
-};
-
 class nixlUcxWorker {
 public:
     explicit nixlUcxWorker(
@@ -380,19 +341,9 @@ public:
     void
     reqCancel(nixlUcxReq req);
 
-    [[nodiscard]] nixlUcxFlushRequest *
-    acquireFlushRequest(nixlUcxBackendReqH *owner);
-    void
-    releaseFlushRequest(nixlUcxFlushRequest *request) noexcept;
-
-    void
-    deferFlush() noexcept {
-        flushRetryPending_.exchange(true, std::memory_order_release);
-    }
-
-    [[nodiscard]] bool
-    flushDeferred() const noexcept {
-        return flushRetryPending_.load(std::memory_order_acquire);
+    [[nodiscard]] nixlUcxFlushPool &
+    flushPool() noexcept {
+        return flushPool_;
     }
 
     [[nodiscard]] nixl_status_t
@@ -424,18 +375,9 @@ private:
     [[nodiscard]] ucp_worker *
     createUcpWorker(const nixlUcxContext &) const;
 
-    void
-    retryFlushes() noexcept;
-
     const std::string name_;
-    std::mutex flushRequestsMutex_;
-    std::vector<std::unique_ptr<nixlUcxFlushRequest>> flushRequests_;
-    std::vector<nixlUcxFlushRequest *> freeFlushRequests_;
-    std::atomic<nixlUcxFlushRequest *> flushRequestsHead_ = nullptr;
-    std::mutex flushRetryMutex_;
-    std::atomic<bool> flushRetryPending_ = false;
+    nixlUcxFlushPool flushPool_;
     const std::unique_ptr<ucp_worker, void (*)(ucp_worker *)> worker;
-    const std::size_t requestSize_;
     const ucp_err_handling_mode_t err_handling_mode_;
     const size_t id_;
 };

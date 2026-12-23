@@ -21,11 +21,9 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <new>
 #include <optional>
 #include <string>
-#include <thread>
 #include <utility>
 
 #include "absl/container/inlined_vector.h"
@@ -34,6 +32,7 @@
 #include "common/nixl_log.h"
 
 #include "ucx_backend.h"
+#include "ucx_flush.h"
 #include "ucx_sgl.h"
 #include "ucx_utils.h"
 
@@ -44,7 +43,9 @@ public:
     }
 
     ~nixlUcxBackendReqH() override {
-        returnFlushRequest();
+        if ((flush_ != nullptr) && flush_->detach()) {
+            flush_->release();
+        }
     }
 
     void
@@ -77,9 +78,8 @@ public:
     prepare(size_t data_requests) {
         try {
             requests_.reserve(data_requests);
-            if (flushRequest_ == nullptr) {
-                flushRequest_ = worker_->acquireFlushRequest(this);
-                flushRequest_->retry = retryFlush;
+            if (flush_ == nullptr) {
+                flush_ = worker_->flushPool().acquire(this);
             }
         }
         catch (const std::bad_alloc &) {
@@ -173,8 +173,8 @@ public:
         for (nixlUcxReq req : requests_) {
             incomplete_reqs += releaseRequest(req);
         }
-        if (flushRequest_ != nullptr) {
-            detachFlushRequest();
+        if ((flush_ != nullptr) && !flush_->detach()) {
+            flush_ = nullptr;
         }
         if (incomplete_reqs != 0) {
             NIXL_WARN << "request handle " << this << " released with " << incomplete_reqs
@@ -315,6 +315,8 @@ protected:
     }
 
 private:
+    friend class nixlUcxFlush;
+
     // A post keeps each put or get that UCX did not complete at once; this many fit
     // without allocating.
     static constexpr size_t inline_requests = 16;
@@ -324,72 +326,6 @@ private:
     static constexpr std::uint8_t posting_failed = 4;
 
     static constexpr std::size_t data_posting = std::numeric_limits<std::size_t>::max();
-
-    static void
-    flushRequestCb(void *, ucs_status_t status, void *user_data) {
-        completeFlush(*static_cast<nixlUcxFlushRequest *>(user_data), status);
-    }
-
-    static void
-    completeFlush(nixlUcxFlushRequest &flush, ucs_status_t status) noexcept {
-        auto expected = nixl::ucx::flush_state_t::IN_FLIGHT;
-        if (!flush.state.compare_exchange_strong(
-                expected, nixl::ucx::flush_state_t::COMPLETING, std::memory_order_acq_rel)) {
-            flush.state.store(nixl::ucx::flush_state_t::IDLE, std::memory_order_relaxed);
-            flush.worker.releaseFlushRequest(&flush);
-            return;
-        }
-        if (status == UCS_ERR_NO_MEMORY) {
-            expected = nixl::ucx::flush_state_t::COMPLETING;
-            if (flush.state.compare_exchange_strong(
-                    expected, nixl::ucx::flush_state_t::RETRYING, std::memory_order_acq_rel)) {
-                flush.worker.deferFlush();
-            } else {
-                flush.state.store(nixl::ucx::flush_state_t::DONE, std::memory_order_release);
-            }
-            return;
-        }
-        flush.owner->flushCompleted(status);
-        expected = flush.state.load(std::memory_order_acquire);
-        while ((expected != nixl::ucx::flush_state_t::DETACHED) &&
-               !flush.state.compare_exchange_weak(
-                   expected, nixl::ucx::flush_state_t::IDLE, std::memory_order_acq_rel)) {}
-        if (expected == nixl::ucx::flush_state_t::DETACHED) {
-            flush.state.store(nixl::ucx::flush_state_t::DONE, std::memory_order_release);
-        }
-    }
-
-    static void
-    retryFlush(nixlUcxFlushRequest &flush) noexcept {
-        const std::lock_guard posting(flush.posting);
-        auto expected = nixl::ucx::flush_state_t::RETRYING;
-        if (!flush.state.compare_exchange_strong(
-                expected, nixl::ucx::flush_state_t::IN_FLIGHT, std::memory_order_acq_rel)) {
-            if ((expected == nixl::ucx::flush_state_t::ABANDONED) &&
-                flush.state.compare_exchange_strong(
-                    expected, nixl::ucx::flush_state_t::IDLE, std::memory_order_acq_rel)) {
-                flush.worker.releaseFlushRequest(&flush);
-            }
-            return;
-        }
-        const ucs_status_ptr_t posted = flush.ep->flushNbx(flushRequestCb, &flush, flush.request());
-        if (UCS_PTR_IS_PTR(posted)) {
-            return;
-        }
-        const ucs_status_t status = UCS_PTR_STATUS(posted);
-        if (status == UCS_ERR_NO_MEMORY) {
-            expected = nixl::ucx::flush_state_t::IN_FLIGHT;
-            if (flush.state.compare_exchange_strong(
-                    expected, nixl::ucx::flush_state_t::RETRYING, std::memory_order_acq_rel)) {
-                flush.worker.deferFlush();
-                return;
-            }
-            flush.state.store(nixl::ucx::flush_state_t::IDLE, std::memory_order_relaxed);
-            flush.worker.releaseFlushRequest(&flush);
-            return;
-        }
-        completeFlush(flush, status);
-    }
 
     void
     flushCompleted(ucs_status_t status) {
@@ -401,101 +337,29 @@ private:
 
     [[nodiscard]] nixl_status_t
     postFlush(ucs_status_t *failure) {
-        flushRequest_->ep = ep_;
-        flushRequest_->state.store(nixl::ucx::flush_state_t::IN_FLIGHT, std::memory_order_relaxed);
-        const ucs_status_ptr_t posted =
-            flushEndpoint(flushRequestCb, flushRequest_, flushRequest_->request());
-        if (UCS_PTR_IS_PTR(posted)) {
-            NIXL_ASSERT(posted == flushRequest_->request());
-            return NIXL_IN_PROG;
-        }
-        const ucs_status_t status = UCS_PTR_STATUS(posted);
-        if (status == UCS_ERR_NO_MEMORY) {
-            flushRequest_->state.store(nixl::ucx::flush_state_t::RETRYING,
-                                       std::memory_order_release);
-            flushRequest_->worker.deferFlush();
-            return NIXL_IN_PROG;
-        }
-        flushRequest_->state.store(nixl::ucx::flush_state_t::IDLE, std::memory_order_relaxed);
-        *failure = status;
-        return nixl::ucx::ucsToNixlStatus(status);
+        return flush_->post(
+            *ep_, failure, [this](ucp_send_nbx_callback_t callback, void *data, void *request) {
+                return flushEndpoint(callback, data, request);
+            });
     }
 
     void
     waitForFlushCallback() const noexcept {
-        while ((flushRequest_ != nullptr) &&
-               (flushRequest_->state.load(std::memory_order_acquire) ==
-                nixl::ucx::flush_state_t::SIGNALING)) {
-            std::this_thread::yield();
+        if (flush_ != nullptr) {
+            flush_->waitForSignal();
         }
     }
 
     void
     markSignaling() noexcept {
-        if (flushRequest_ != nullptr) {
-            auto expected = nixl::ucx::flush_state_t::COMPLETING;
-            flushRequest_->state.compare_exchange_strong(
-                expected, nixl::ucx::flush_state_t::SIGNALING, std::memory_order_acq_rel);
+        if (flush_ != nullptr) {
+            flush_->markSignaling();
         }
     }
 
     [[nodiscard]] bool
     flushInFlight() const noexcept {
-        return (flushRequest_ != nullptr) &&
-            (flushRequest_->state.load(std::memory_order_acquire) !=
-             nixl::ucx::flush_state_t::IDLE);
-    }
-
-    void
-    detachFlushRequest() noexcept {
-        auto state = flushRequest_->state.load(std::memory_order_acquire);
-        while (true) {
-            switch (state) {
-            case nixl::ucx::flush_state_t::IN_FLIGHT:
-                if (flushRequest_->state.compare_exchange_weak(
-                        state, nixl::ucx::flush_state_t::DETACHED, std::memory_order_acq_rel)) {
-                    const std::lock_guard posting(flushRequest_->posting);
-                    flushRequest_ = nullptr;
-                    return;
-                }
-                break;
-            case nixl::ucx::flush_state_t::RETRYING:
-                if (flushRequest_->state.compare_exchange_weak(
-                        state, nixl::ucx::flush_state_t::ABANDONED, std::memory_order_acq_rel)) {
-                    flushRequest_->worker.deferFlush();
-                    flushRequest_ = nullptr;
-                    return;
-                }
-                break;
-            case nixl::ucx::flush_state_t::COMPLETING:
-            case nixl::ucx::flush_state_t::SIGNALING:
-                if (flushRequest_->state.compare_exchange_weak(
-                        state, nixl::ucx::flush_state_t::DETACHED, std::memory_order_acq_rel)) {
-                    while (flushRequest_->state.load(std::memory_order_acquire) !=
-                           nixl::ucx::flush_state_t::DONE) {
-                        std::this_thread::yield();
-                    }
-                    flushRequest_->state.store(nixl::ucx::flush_state_t::IDLE,
-                                               std::memory_order_relaxed);
-                    return;
-                }
-                break;
-            default:
-                return;
-            }
-        }
-    }
-
-    void
-    returnFlushRequest() noexcept {
-        if (flushRequest_ == nullptr) {
-            return;
-        }
-        detachFlushRequest();
-        if (flushRequest_ != nullptr) {
-            flushRequest_->worker.releaseFlushRequest(flushRequest_);
-            flushRequest_ = nullptr;
-        }
+        return (flush_ != nullptr) && flush_->inFlight();
     }
 
     static void
@@ -666,7 +530,7 @@ private:
     // Status of the notification send, shared with that send; null without a notification.
     std::shared_ptr<nixl::ucx::amSendStatus> notifStatus_;
     nixlBackendReqCallback *callback_ = nullptr;
-    nixlUcxFlushRequest *flushRequest_ = nullptr;
+    nixlUcxFlush *flush_ = nullptr;
     bool acceptedAtOnce_ = false;
     std::atomic<bool> flushing_ = false;
     std::atomic<std::size_t> dataUnfinished_ = 0;

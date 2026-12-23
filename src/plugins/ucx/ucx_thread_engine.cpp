@@ -83,7 +83,8 @@ protected:
         while (!token.stop_requested()) {
             for (size_t i = 0; i < pollFds_.size() - 1; i++) {
                 nixlUcxWorker *worker = getWorkers()[i];
-                if (!(pollFds_[i].revents & POLLIN) && !timeout && !worker->flushDeferred()) {
+                if (!(pollFds_[i].revents & POLLIN) && !timeout &&
+                    !worker->flushPool().deferred()) {
                     continue;
                 }
                 pollFds_[i].revents = 0;

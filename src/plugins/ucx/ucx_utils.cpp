@@ -957,8 +957,8 @@ nixlUcxWorker::nixlUcxWorker(const nixlUcxContext &ctx,
                              ucp_err_handling_mode_t err_handling_mode,
                              size_t id)
     : name_(ctx.getName() + ":" + std::to_string(id)),
+      flushPool_(ucpRequestSize(ctx, ctx.ctx.get())),
       worker(createUcpWorker(ctx), &ucp_worker_destroy),
-      requestSize_(ucpRequestSize(ctx, ctx.ctx.get())),
       err_handling_mode_(err_handling_mode),
       id_(id) {
     NIXL_DEBUG << *this << ": created ucp worker " << worker.get();
@@ -1147,28 +1147,10 @@ nixlUcxWorker::regAmCallback(nixl::ucx::am_cb_op_t msg_id, ucp_am_recv_callback_
 unsigned
 nixlUcxWorker::progress() {
     const unsigned events = ucp_worker_progress(worker.get());
-    if (flushDeferred()) [[unlikely]] {
-        retryFlushes();
+    if (flushPool_.deferred()) [[unlikely]] {
+        flushPool_.retryDeferred();
     }
     return events;
-}
-
-void
-nixlUcxWorker::retryFlushes() noexcept {
-    const std::unique_lock pass(flushRetryMutex_, std::try_to_lock);
-    if (!pass.owns_lock()) {
-        return;
-    }
-    flushRetryPending_.exchange(false, std::memory_order_acquire);
-    for (nixlUcxFlushRequest *request = flushRequestsHead_.load(std::memory_order_acquire);
-         request != nullptr;
-         request = request->nextInPool) {
-        const nixl::ucx::flush_state_t state = request->state.load(std::memory_order_acquire);
-        if ((state == nixl::ucx::flush_state_t::RETRYING) ||
-            (state == nixl::ucx::flush_state_t::ABANDONED)) {
-            request->retry(*request);
-        }
-    }
 }
 
 void
@@ -1189,31 +1171,6 @@ nixlUcxWorker::test(nixlUcxReq req) {
 void
 nixlUcxWorker::reqRelease(nixlUcxReq req) {
     ucp_request_free(req);
-}
-
-nixlUcxFlushRequest *
-nixlUcxWorker::acquireFlushRequest(nixlUcxBackendReqH *owner) {
-    const std::lock_guard lock(flushRequestsMutex_);
-    if (freeFlushRequests_.empty()) {
-        freeFlushRequests_.reserve(flushRequests_.size() + 1);
-        flushRequests_.push_back(std::make_unique<nixlUcxFlushRequest>(*this, requestSize_));
-        nixlUcxFlushRequest *const created = flushRequests_.back().get();
-        created->nextInPool = flushRequestsHead_.load(std::memory_order_relaxed);
-        flushRequestsHead_.store(created, std::memory_order_release);
-        freeFlushRequests_.push_back(created);
-    }
-    nixlUcxFlushRequest *const request = freeFlushRequests_.back();
-    freeFlushRequests_.pop_back();
-    request->owner = owner;
-    return request;
-}
-
-void
-nixlUcxWorker::releaseFlushRequest(nixlUcxFlushRequest *request) noexcept {
-    const std::lock_guard lock(flushRequestsMutex_);
-    NIXL_ASSERT(std::ranges::find(freeFlushRequests_, request) == freeFlushRequests_.end());
-    request->owner = nullptr;
-    freeFlushRequests_.push_back(request);
 }
 
 void

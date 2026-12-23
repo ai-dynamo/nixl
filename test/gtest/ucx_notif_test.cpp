@@ -63,13 +63,30 @@ public:
     std::vector<event_t> events;
 };
 
+struct heldFlush {
+    void
+    complete(ucs_status_t status) const {
+        callback(request, status, data);
+    }
+
+    ucp_send_nbx_callback_t callback = nullptr;
+    void *data = nullptr;
+    void *request = nullptr;
+};
+
 class noticingTransfer final : public nixlUcxBackendReqH {
 public:
     using nixlUcxBackendReqH::nixlUcxBackendReqH;
 
+    [[nodiscard]] heldFlush
+    held() const noexcept {
+        return held_;
+    }
+
     bool noticed = false;
     bool refuseFlush = false;
     bool failFlush = false;
+    bool holdFlush = false;
 
 protected:
     void
@@ -82,9 +99,13 @@ protected:
         if (std::exchange(refuseFlush, false)) {
             return UCS_STATUS_PTR(UCS_ERR_NO_MEMORY);
         }
+        if (std::exchange(holdFlush, false)) {
+            held_ = {callback, user_data, request};
+            return static_cast<ucs_status_ptr_t>(request);
+        }
         if (std::exchange(failFlush, false)) {
-            flushCallback_ = callback;
-            return nixlUcxBackendReqH::flushEndpoint(outOfMemory, user_data, request);
+            held_ = {callback, user_data, request};
+            return nixlUcxBackendReqH::flushEndpoint(outOfMemory, this, request);
         }
         return nixlUcxBackendReqH::flushEndpoint(callback, user_data, request);
     }
@@ -92,12 +113,11 @@ protected:
 private:
     static void
     outOfMemory(void *request, ucs_status_t, void *user_data) {
-        const auto flush = static_cast<nixlUcxFlushRequest *>(user_data);
-        static_cast<noticingTransfer *>(flush->owner)
-            ->flushCallback_(request, UCS_ERR_NO_MEMORY, user_data);
+        const heldFlush &held = static_cast<noticingTransfer *>(user_data)->held_;
+        held.callback(request, UCS_ERR_NO_MEMORY, held.data);
     }
 
-    ucp_send_nbx_callback_t flushCallback_ = nullptr;
+    heldFlush held_;
 };
 
 // A sender and a receiver worker of one UCX context, and a transfer with no
@@ -262,6 +282,21 @@ protected:
     void
     failFlushForMemory() {
         noticing_->failFlush = true;
+    }
+
+    void
+    holdFlush() {
+        noticing_->holdFlush = true;
+    }
+
+    [[nodiscard]] heldFlush
+    heldTransferFlush() const {
+        return noticing_->held();
+    }
+
+    [[nodiscard]] std::size_t
+    idleFlushes() const {
+        return sender_->flushPool().available();
     }
 
     void
@@ -900,6 +935,25 @@ TEST_F(ucxNotification, DataFailingAtOnceAfterASendFailsTransferOnceTheFlushComp
     EXPECT_EQ(callback_.events, (std::vector<event_t>{{"completed", NIXL_ERR_REMOTE_DISCONNECT}}));
 }
 
+TEST_F(ucxNotification, FailedTransferCompletedByProgressAloneReportsItsFailure) {
+    const std::string payload(large_payload_size, 'n');
+    ASSERT_NO_FATAL_FAILURE(createTransfer(payload, &callback_));
+    if (IsSkipped()) {
+        return;
+    }
+
+    ASSERT_NO_FATAL_FAILURE(sendSmallToReceiver());
+    EXPECT_EQ(NIXL_IN_PROG, appendFailedData(UCS_ERR_CONNECTION_RESET));
+    ASSERT_TRUE(waitUntil([&] {
+        progressWorkers();
+        return !callback_.events.empty();
+    }));
+    EXPECT_EQ(callback_.events, (std::vector<event_t>{{"completed", NIXL_ERR_REMOTE_DISCONNECT}}));
+    EXPECT_FALSE(transferPending());
+    EXPECT_EQ(NIXL_ERR_REMOTE_DISCONNECT, transferStatus());
+    EXPECT_EQ(UCS_ERR_CONNECTION_RESET, transferFailure());
+}
+
 TEST_F(ucxNotification, PolledTransferFailingAtOnceAfterASendEndsOnceTheFlushCompletes) {
     ASSERT_NO_FATAL_FAILURE(createPolledTransfer());
     if (IsSkipped()) {
@@ -928,13 +982,80 @@ TEST_F(ucxNotification, ReleaseLeavesAFlushInFlightToUcx) {
         return;
     }
 
+    const std::size_t idle = idleFlushes();
     ASSERT_NO_FATAL_FAILURE(holdSendToReceiver());
     ASSERT_NO_FATAL_FAILURE(flushTransfer());
     EXPECT_TRUE(transferPending());
     EXPECT_EQ(NIXL_IN_PROG, transferStatus());
     releaseTransfer();
+    EXPECT_EQ(idle, idleFlushes());
     ASSERT_NO_FATAL_FAILURE(completeHeldSend());
+    EXPECT_EQ(idle + 1, idleFlushes());
     EXPECT_EQ(callback_.events, (std::vector<event_t>{{"nixl::wire.submitted", NIXL_SUCCESS}}));
+}
+
+TEST_F(ucxNotification, FlushCompletingAfterItsTransferIsReleasedReturnsToThePool) {
+    const std::string payload(large_payload_size, 'n');
+    ASSERT_NO_FATAL_FAILURE(createTransfer(payload, &callback_));
+    if (IsSkipped()) {
+        return;
+    }
+
+    const std::size_t idle = idleFlushes();
+    holdFlush();
+    ASSERT_NO_FATAL_FAILURE(flushTransfer());
+    const heldFlush flush = heldTransferFlush();
+    EXPECT_TRUE(transferPending());
+    releaseTransfer();
+    EXPECT_EQ(idle, idleFlushes());
+    flush.complete(UCS_OK);
+    EXPECT_EQ(idle + 1, idleFlushes());
+    EXPECT_EQ(callback_.events, (std::vector<event_t>{{"nixl::wire.submitted", NIXL_SUCCESS}}));
+}
+
+TEST_F(ucxNotification, ReleaseRacingTheFlushCallbackWaitsForIt) {
+    ASSERT_NO_FATAL_FAILURE(createTransferWithoutNotification(&callback_));
+    if (IsSkipped()) {
+        return;
+    }
+
+    std::atomic<bool> completing = false;
+    std::atomic<bool> proceed = false;
+    callback_.onPhase = [&](nixl_trace_phase_t phase) {
+        if (phase == nixl_trace_phase_t::WIRE_COMPLETED) {
+            completing = true;
+            static_cast<void>(waitUntil([&] { return proceed.load(); }));
+        }
+    };
+    const std::size_t idle = idleFlushes();
+    holdFlush();
+    ASSERT_NO_FATAL_FAILURE(flushTransfer());
+    const heldFlush flush = heldTransferFlush();
+    std::thread callback([&] { flush.complete(UCS_OK); });
+    const bool entered = waitUntil([&] { return completing.load(); });
+    std::atomic<bool> released = false;
+    std::thread release([&] {
+        releaseTransfer();
+        released = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const bool released_early = released;
+    proceed = true;
+    callback.join();
+    const bool finished = waitUntil([&] { return released.load(); });
+    if (finished) {
+        release.join();
+    } else {
+        release.detach();
+    }
+    ASSERT_TRUE(entered);
+    EXPECT_FALSE(released_early);
+    ASSERT_TRUE(finished);
+    EXPECT_EQ(idle + 1, idleFlushes());
+    EXPECT_EQ(callback_.events,
+              (std::vector<event_t>{{"nixl::wire.submitted", NIXL_SUCCESS},
+                                    {"nixl::wire.completed", NIXL_SUCCESS},
+                                    {"completed", NIXL_SUCCESS}}));
 }
 
 TEST_F(ucxNotification, FlushRefusedForMemoryIsRetriedByWorkerProgress) {
@@ -993,12 +1114,15 @@ TEST_F(ucxNotification, ReleaseLeavesAFlushWaitingForMemoryToTheWorker) {
         return;
     }
 
+    const std::size_t idle = idleFlushes();
     ASSERT_NO_FATAL_FAILURE(sendSmallToReceiver());
     refuseFlushForMemory();
     ASSERT_NO_FATAL_FAILURE(flushTransfer());
     EXPECT_TRUE(transferPending());
     releaseTransfer();
+    EXPECT_EQ(idle, idleFlushes());
     ASSERT_NO_FATAL_FAILURE(progressUntilReceived("x"));
+    EXPECT_EQ(idle + 1, idleFlushes());
     EXPECT_EQ(callback_.events, (std::vector<event_t>{{"nixl::wire.submitted", NIXL_SUCCESS}}));
 }
 
