@@ -251,6 +251,17 @@ endif
 
 if nixlbench_rocm_enabled
     add_project_arguments('-DHAVE_ROCM', language: 'cpp')
+
+    # --posix_uring_dmabuf exports GPU memory as a dma-buf, which is the ROCm runtime's job.
+    hsa_runtime_lib = cpp.find_library('hsa-runtime64', dirs: [rocm_lib_path], required: false)
+    if hsa_runtime_lib.found() and cpp.has_header_symbol('hsa/hsa_ext_amd.h',
+                                                         'hsa_amd_portable_export_dmabuf',
+                                                         include_directories: rocm_inc)
+        add_project_arguments('-DHAVE_ROCM_DMABUF', language: 'cpp')
+        rocm_dep = declare_dependency(dependencies: [rocm_dep, hsa_runtime_lib])
+    else
+        warning('ROCm runtime (hsa-runtime64) not found, no --posix_uring_dmabuf in nixlbench')
+    endif
 endif
 
 if cuda_fabric_available

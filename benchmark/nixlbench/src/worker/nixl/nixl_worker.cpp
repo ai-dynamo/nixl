@@ -286,6 +286,16 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
             backend_params["ios_pool_size"] = std::to_string(xferBenchConfig::posix_ios_pool_size);
             backend_params["kernel_queue_size"] =
                 std::to_string(xferBenchConfig::posix_kernel_queue_size);
+            if (xferBenchConfig::posix_uring_dmabuf) {
+                backend_params["uring_dmabuf"] = "true";
+                // I/O to a dma-buf is direct I/O
+                if (!xferBenchConfig::storage_enable_direct) {
+                    std::cout << "POSIX backend: Automatically enabling storage_enable_direct "
+                                 "for I/O to dma-bufs"
+                              << std::endl;
+                    xferBenchConfig::storage_enable_direct = true;
+                }
+            }
         } else {
             std::cout << "POSIX backend with plugin parameters from raw CLI" << std::endl;
         }
@@ -852,6 +862,34 @@ cleanupVramCuda(xferBenchIOV &iov) {
 #endif /* HAVE_CUDA */
 
 #if HAVE_ROCM
+#if HAVE_ROCM_DMABUF
+static const char *
+hsaStatusString(hsa_status_t status) {
+    const char *str = nullptr;
+    if (hsa_status_string(status, &str) != HSA_STATUS_SUCCESS || !str) {
+        return "unknown HSA error";
+    }
+    return str;
+}
+
+// The POSIX backend takes GPU memory as a dma-buf that the application exports: say in
+// metaInfo which one it is and where the buffer is in it.
+static void
+exportVramRocm(xferBenchIOV &iov) {
+    int fd = -1;
+    uint64_t offset = 0;
+    const hsa_status_t status = hsa_amd_portable_export_dmabuf(
+        reinterpret_cast<const void *>(iov.addr), iov.len, &fd, &offset);
+    if (status != HSA_STATUS_SUCCESS) {
+        std::cerr << "Failed to export the ROCm buffer as a dma-buf: " << hsaStatusString(status)
+                  << std::endl;
+        exit(EXIT_FAILURE);
+    }
+    iov.dmabuf_fd = fd;
+    iov.metaInfo = "dmabuf:" + std::to_string(fd) + ":" + std::to_string(offset);
+}
+#endif /* HAVE_ROCM_DMABUF */
+
 static std::optional<xferBenchIOV>
 getVramDescRocm(int devid, size_t buffer_size, uint8_t memset_value) {
     void *addr;
@@ -860,12 +898,28 @@ getVramDescRocm(int devid, size_t buffer_size, uint8_t memset_value) {
     // hipMemset() of device memory is asynchronous with respect to the host: wait for it, so
     // that a NIC or a drive that accesses this buffer directly does not race with the fill.
     CHECK_HIP_ERROR(hipStreamSynchronize(nullptr), "Failed to synchronize the default stream");
-    return std::optional<xferBenchIOV>(std::in_place, (uintptr_t)addr, buffer_size, devid);
+    std::optional<xferBenchIOV> iov(std::in_place, (uintptr_t)addr, buffer_size, devid);
+#if HAVE_ROCM_DMABUF
+    if (xferBenchConfig::posix_uring_dmabuf) {
+        exportVramRocm(*iov);
+    }
+#endif
+    return iov;
 }
 
 static void
 cleanupVramRocm(xferBenchIOV &iov) {
     CHECK_HIP_ERROR(hipSetDevice(iov.devId), "Failed to set device");
+#if HAVE_ROCM_DMABUF
+    if (iov.dmabuf_fd >= 0) {
+        const hsa_status_t status = hsa_amd_portable_close_dmabuf(iov.dmabuf_fd);
+        if (status != HSA_STATUS_SUCCESS) {
+            std::cerr << "Failed to close the dma-buf of a ROCm buffer: " << hsaStatusString(status)
+                      << std::endl;
+        }
+        iov.dmabuf_fd = -1;
+    }
+#endif
     CHECK_HIP_ERROR(hipFree((void *)iov.addr), "Failed to deallocate ROCm buffer");
 }
 #endif /* HAVE_ROCM */
@@ -1466,8 +1520,10 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
             }
 
             if (basic_desc) {
+                // Not for memory whose metaInfo says which dma-buf it is.
                 if (!remote_regs_.empty() &&
-                    xferBenchConfig::backend != XFERBENCH_BACKEND_DOCA_MEMOS) {
+                    xferBenchConfig::backend != XFERBENCH_BACKEND_DOCA_MEMOS &&
+                    basic_desc.value().dmabuf_fd < 0) {
                     basic_desc.value().metaInfo = remote_regs_[list_idx].iovs()[i].metaInfo;
                 }
                 iov_list.push_back(basic_desc.value());

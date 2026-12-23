@@ -19,6 +19,7 @@
 #define NIXL_SRC_PLUGINS_POSIX_POSIX_BACKEND_H
 
 #include <exception>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -32,12 +33,76 @@
 // POSIX reuses the shared owned-fd base (path-mode devId stored for dereg).
 using nixlPosixFileMD = nixlFilePathMD;
 
+// Memory registered for I/O through a dma-buf that the application exported. The
+// registration starts @p offset bytes into the dma-buf. Owns @p fd, a duplicate of the
+// application's.
+class nixlPosixDmabufMD : public nixlBackendMD {
+public:
+    nixlPosixDmabufMD(uintptr_t addr, int fd, uint64_t offset)
+        : nixlBackendMD(true /*isPrivate*/),
+          addr_(addr),
+          fd_(fd),
+          offset_(offset) {}
+
+    ~nixlPosixDmabufMD() override;
+
+    nixlPosixDmabufMD(const nixlPosixDmabufMD &) = delete;
+    nixlPosixDmabufMD &
+    operator=(const nixlPosixDmabufMD &) = delete;
+
+    int
+    fd() const {
+        return fd_;
+    }
+
+    // Where @p addr, an address within the registration, is in the dma-buf.
+    uint64_t
+    dmabufOffset(uintptr_t addr) const {
+        return offset_ + (addr - addr_);
+    }
+
+private:
+    const uintptr_t addr_;
+    const int fd_;
+    const uint64_t offset_;
+};
+
+// A dma-buf mapped for I/O on one file. Requests share the mapping and keep it alive.
+class nixlPosixDmabufBinding {
+public:
+    nixlPosixDmabufBinding(nixlPosixIOQueue &io_queue, uint32_t buf_index)
+        : io_queue_(io_queue),
+          buf_index_(buf_index) {}
+
+    ~nixlPosixDmabufBinding() {
+        io_queue_.unregisterDmabuf(buf_index_);
+    }
+
+    nixlPosixDmabufBinding(const nixlPosixDmabufBinding &) = delete;
+    nixlPosixDmabufBinding &
+    operator=(const nixlPosixDmabufBinding &) = delete;
+
+    uint32_t
+    bufIndex() const {
+        return buf_index_;
+    }
+
+private:
+    nixlPosixIOQueue &io_queue_;
+    const uint32_t buf_index_;
+};
+
+using nixlPosixDmabufBindingPtr = std::shared_ptr<nixlPosixDmabufBinding>;
+
 class nixlPosixBackendReqH : public nixlBackendReqH {
 public:
+    // @p dmabuf_bindings has one entry per descriptor if the local memory is device memory,
+    // and is empty otherwise.
     nixlPosixBackendReqH(const nixl_xfer_op_t &operation,
                          const nixl_meta_dlist_t &local,
                          const nixl_meta_dlist_t &remote,
-                         std::unique_ptr<nixlPosixIOQueue> &io_queue);
+                         std::unique_ptr<nixlPosixIOQueue> &io_queue,
+                         std::vector<nixlPosixDmabufBindingPtr> dmabuf_bindings = {});
     ~nixlPosixBackendReqH() {};
 
     nixl_status_t
@@ -95,6 +160,7 @@ private:
     unsigned cancels_expected_ = 0; // Cancellations expected for this request
     unsigned cancels_seen_ = 0; // Cancellations completed for this request
     std::unique_ptr<nixlPosixIOQueue> &io_queue_; // Async I/O queue instance
+    const std::vector<nixlPosixDmabufBindingPtr> dmabuf_bindings_;
 };
 
 class nixlPosixEngine : public nixlBackendEngine {
@@ -103,16 +169,38 @@ private:
     mutable std::unique_ptr<nixlPosixIOQueue> io_queue_;
     mutable nixlLock io_queue_lock_;
     nixl::PathModeDevIdRegistry path_mode_devids_;
+    bool dmabuf_enabled_ = false;
+    // Keyed by the memory and the file registration. Declared after io_queue_, which the
+    // bindings refer to.
+    using dmabuf_binding_key_t = std::pair<const nixlBackendMD *, const nixlBackendMD *>;
+    mutable std::map<dmabuf_binding_key_t, nixlPosixDmabufBindingPtr> dmabuf_bindings_;
+
+    nixl_status_t
+    getDmabufBinding(const nixlPosixDmabufMD &mem_md,
+                     const nixlPosixFileMD &file_md,
+                     nixlPosixDmabufBindingPtr &binding) const;
+    bool
+    evictIdleDmabufBindings() const;
+    nixl_status_t
+    registerDmabuf(const nixlBlobDesc &mem, nixlBackendMD *&out) const;
 
 public:
     static nixl_b_params_t
     getPluginParams();
+
+    // What a backend can support. VRAM_SEG is there if the build has io_uring, a backend
+    // only takes it if created with uring_dmabuf.
+    static nixl_mem_list_t
+    getPluginMems();
 
     nixlPosixEngine(const nixlBackendInitParams *init_params);
     virtual ~nixlPosixEngine() = default;
 
     nixl_mem_list_t
     getSupportedMems() const override {
+        if (dmabuf_enabled_) {
+            return {FILE_SEG, DRAM_SEG, VRAM_SEG};
+        }
         return {FILE_SEG, DRAM_SEG};
     }
 
