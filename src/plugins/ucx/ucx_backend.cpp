@@ -355,12 +355,8 @@ nixl_status_t nixlUcxEngine::loadRemoteConnInfo (const std::string &remote_agent
 
     std::shared_ptr<nixlUcxConnection> conn = std::make_shared<nixlUcxConnection>();
     for (const auto &uw : workers_) {
-        // Shared endpoints carry notifications to the handler on remote worker zero.
-        size_t target = 0;
-        if (addresses.size() > 1 && uw->getId() >= numSharedWorkers_) {
-            target = 1 + (uw->getId() - numSharedWorkers_) % (addresses.size() - 1);
-        }
-        std::unique_ptr<nixlUcxEp> ep = uw->connect(addresses[target].data());
+        auto &target = nixl::ucx::selectTargetAddress(addresses, uw->getId(), numSharedWorkers_);
+        std::unique_ptr<nixlUcxEp> ep = uw->connect(target.data());
         if (!ep) {
             return NIXL_ERR_BACKEND;
         }

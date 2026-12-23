@@ -20,6 +20,8 @@
 #include <atomic>
 #include <memory>
 #include <optional>
+#include <span>
+#include <string>
 #include <string_view>
 #include <type_traits>
 
@@ -54,6 +56,15 @@ inline constexpr std::string_view nixl_ucx_device_api_param_name = "device_api";
 namespace nixl::ucx {
 [[nodiscard]] bool
 validateBinding();
+
+// The first address handles notifications and is the only address for legacy peers.
+[[nodiscard]] inline std::string &
+selectTargetAddress(std::span<std::string> addresses, size_t worker_id, size_t shared_workers) {
+    if (addresses.size() == 1 || worker_id < shared_workers) {
+        return addresses.front();
+    }
+    return addresses[1 + (worker_id - shared_workers) % (addresses.size() - 1)];
+}
 }
 
 // The API `ucp_context_query(ctx, &attr)` sets `UCS_MEMORY_TYPE_RDMA` in `attr.memory_types`

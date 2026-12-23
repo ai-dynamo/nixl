@@ -16,6 +16,7 @@
  */
 #include "common.h"
 #include "nixl.h"
+#include "ucx_utils.h"
 
 #include <gtest/gtest.h>
 
@@ -114,6 +115,20 @@ TEST_P(UcxRequestRelease, ActiveReadRemainsPollableAfterRefusedRelease) {
     if (!saw_refusal) {
         GTEST_SKIP() << "transfer completed before a pending release refusal was observable";
     }
+}
+
+TEST(UcxDedicatedTarget, SelectsRemoteAddressByWorkerRole) {
+    using nixl::ucx::selectTargetAddress;
+    constexpr size_t shared = 2;
+    std::vector<std::string> addresses{"shared", "first", "second"};
+    EXPECT_EQ(selectTargetAddress(addresses, 0, shared), "shared");
+    EXPECT_EQ(selectTargetAddress(addresses, 1, shared), "shared");
+    EXPECT_EQ(selectTargetAddress(addresses, 2, shared), "first");
+    EXPECT_EQ(selectTargetAddress(addresses, 3, shared), "second");
+    EXPECT_EQ(selectTargetAddress(addresses, 4, shared), "first");
+
+    std::vector<std::string> legacy{"only"};
+    EXPECT_EQ(selectTargetAddress(legacy, 2, shared), "only");
 }
 
 TEST(UcxDedicatedTarget, RejectsAdvertisementWithoutDedicatedWorkers) {
@@ -260,7 +275,7 @@ TEST(UcxDedicatedTarget, IncomingWriteWhileSplitNotificationIsPending) {
     ASSERT_EQ(sink, outgoing);
     ASSERT_EQ(b.getXferStatus(bc), NIXL_IN_PROG);
 
-    // A must reach B's first dedicated worker without any further progress on C.
+    // A's write must complete without any further progress on C.
     auto status = a.postXferReq(ab);
     deadline = Clock::now() + std::chrono::seconds(10);
     while (status == NIXL_IN_PROG && Clock::now() < deadline) {
