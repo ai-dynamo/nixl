@@ -26,6 +26,8 @@
 #include <mutex>
 #include <array>
 #include <atomic>
+#include <stop_token>
+#include <thread>
 #include "libfabric_rail.h"
 
 #ifdef HAVE_CUDA
@@ -153,6 +155,45 @@ public:
     getNumRails() const {
         return rails_.size();
     }
+
+    /** Number of EQs, one per fabric name among the rails */
+    size_t
+    getNumEqs() const {
+        return eqs_.size();
+    }
+
+    /** Read every EQ once, as one tick of the EQ poller does. Returns the entries read. */
+    size_t
+    drainEventQueues();
+
+    /** One fabric and EQ per fabric name, shared by every rail whose fi_info reports that
+     *  name: one on EFA, one per subnet on tcp. Each rail opens its domain on the fabric and
+     *  binds its endpoint to the EQ. */
+    struct FabricEq {
+        std::string fabric_name;
+        std::string provider;
+        // EFA writes the EQ only for errors it can't report on the CQ, so any entry is fatal.
+        // Other providers' entries are logged only.
+        bool abort_on_event = false;
+        struct fid_fabric *fabric = nullptr;
+        struct fid_eq *eq = nullptr; // nullptr if it couldn't be opened: rails run without one
+
+        /** Opens a fabric from info's fabric_attr and an EQ on it. Throws if the fabric can't
+         *  be opened; if only the EQ can't, logs and keeps the fabric without one. */
+        FabricEq(const struct fi_info &info, const std::string &provider_name);
+        FabricEq(const FabricEq &) = delete;
+        FabricEq &
+        operator=(const FabricEq &) = delete;
+        /** Final drain (aborts on EFA), then closes the EQ and the fabric. The rails on the
+         *  fabric must be destroyed first, or fi_close fails with -FI_EBUSY. */
+        ~FabricEq();
+
+        /** Reads and logs up to NIXL_LIBFABRIC_EQ_BATCH_SIZE entries; returns how many were
+         *  read (0 without an EQ). On EFA aborts when any was read. Takes no rail lock: the
+         *  EQ has its own, so this is safe while other threads use the endpoints and CQs. */
+        size_t
+        drain();
+    };
 
     /** Round-robin index of a descriptor into a selection array of `count` entries.
      * batch_write groups NIXL_LIBFABRIC_FI_MORE_BATCH_SIZE consecutive descriptors per entry.
@@ -462,8 +503,25 @@ private:
     // System runtime type (determined once at initialization)
     fi_hmem_iface runtime_;
 
+    // Declared before rails_, so the rails are destroyed first even when a constructor throws
+    std::vector<std::unique_ptr<FabricEq>> eqs_;
+
     // Rail allocation
     std::vector<std::unique_ptr<nixlLibfabricRail>> rails_;
+
+    // Returns the fabric and EQ for info's fabric name, opening them on first use. The EQ is
+    // nullptr if it couldn't be opened.
+    std::pair<struct fid_fabric *, struct fid_eq *>
+    getFabric(const struct fi_info &info, const std::string &provider_name);
+
+    // Reads every EQ every NIXL_LIBFABRIC_EQ_POLL_INTERVAL_MS, independently of CQ progress:
+    // EFA can write the EQ from calls other than fi_cq_readfrom(). Started at the end of the
+    // constructor, joined in the destructor before rails_ is destroyed. rails_ and eqs_ must
+    // not change while it runs.
+    std::jthread eq_poller_;
+
+    void
+    eqPollerLoop(std::stop_token stop);
 
     size_t num_rails_;
 

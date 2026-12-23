@@ -413,6 +413,13 @@ testRecvCompletionAttribution(nixlLibfabricRailManager &mgr) {
     return 0;
 }
 
+// The fabric a rail built outside the rail manager opens its domain on. It has no EQ.
+static std::pair<struct fid_fabric *, struct fid_eq *>
+testFabric(const struct fi_info &) {
+    static fid_fabric *fabric = mock_fabric_create();
+    return {fabric, nullptr};
+}
+
 static int
 testProviderWithoutFiSource() {
     NIXL_INFO << "  testProviderWithoutFiSource";
@@ -422,7 +429,7 @@ testProviderWithoutFiSource() {
     mock_reject_fi_source = true;
     std::string what;
     try {
-        nixlLibfabricRail rail("efa_0", "efa", 0, FI_HMEM_SYSTEM);
+        nixlLibfabricRail rail("efa_0", "efa", 0, FI_HMEM_SYSTEM, testFabric);
     }
     catch (const std::runtime_error &e) {
         what = e.what();
@@ -439,7 +446,7 @@ static std::vector<uint64_t>
 hintCapsOfRailInit() {
     recorded_hint_caps.clear();
     record_hint_caps = true;
-    nixlLibfabricRail rail("efa_0", "efa", 0, FI_HMEM_SYSTEM);
+    nixlLibfabricRail rail("efa_0", "efa", 0, FI_HMEM_SYSTEM, testFabric);
     record_hint_caps = false;
     return recorded_hint_caps;
 }

@@ -21,6 +21,7 @@
 #include "libfabric/libfabric_topology.h"
 #include "common/nixl_log.h"
 #include "serdes/serdes.h"
+#include <chrono>
 #include <sstream>
 #include <algorithm>
 #include <cctype>
@@ -225,10 +226,145 @@ nixlLibfabricRailManager::nixlLibfabricRailManager(size_t striping_threshold,
     }
 
     NIXL_INFO << "Created " << rails_.size() << " rails using provider=" << selected_provider_name;
+
+    // Last, so a throwing constructor never leaves a running thread behind
+    eq_poller_ = std::jthread([this](std::stop_token stop) { eqPollerLoop(stop); });
 }
 
 nixlLibfabricRailManager::~nixlLibfabricRailManager() {
     NIXL_DEBUG << "Destroying rail manager";
+    eq_poller_.request_stop();
+    if (eq_poller_.joinable()) {
+        eq_poller_.join();
+    }
+    // Rails first: each closed endpoint releases its EQ binding, and fi_close(ep) can still
+    // write the EQ. Then each EQ is drained one last time and closed, then its fabric.
+    rails_.clear();
+    eqs_.clear();
+}
+
+// Upper bound on the final drain, in case a provider keeps writing the EQ
+#define NIXL_LIBFABRIC_EQ_TEARDOWN_MAX_BATCHES 64
+
+nixlLibfabricRailManager::FabricEq::FabricEq(const struct fi_info &info,
+                                             const std::string &provider_name)
+    : fabric_name(info.fabric_attr->name ? info.fabric_attr->name : ""),
+      provider(provider_name),
+      abort_on_event(provider_name == "efa") {
+    int ret = fi_fabric(info.fabric_attr, &fabric, NULL);
+    if (ret) {
+        NIXL_ERROR << "fi_fabric failed for fabric " << fabric_name << ": " << fi_strerror(-ret);
+        throw std::runtime_error("fi_fabric failed for fabric " + fabric_name);
+    }
+    struct fi_eq_attr eq_attr = {};
+    eq_attr.wait_obj = FI_WAIT_NONE;
+    ret = fi_eq_open(fabric, &eq_attr, &eq, NULL);
+    if (ret) {
+        NIXL_WARN << "fi_eq_open failed for fabric " << fabric_name << ": " << fi_strerror(-ret)
+                  << "; running without an EQ";
+        eq = nullptr;
+        return;
+    }
+    NIXL_DEBUG << "Opened EQ for fabric " << fabric_name << " (" << provider << ")";
+}
+
+nixlLibfabricRailManager::FabricEq::~FabricEq() {
+    for (int i = 0; i < NIXL_LIBFABRIC_EQ_TEARDOWN_MAX_BATCHES; ++i) {
+        if (drain() < NIXL_LIBFABRIC_EQ_BATCH_SIZE) {
+            break;
+        }
+    }
+    if (eq) {
+        int ret = fi_close(&eq->fid);
+        if (ret) {
+            NIXL_WARN << "fi_close eq failed for fabric " << fabric_name << ": "
+                      << fi_strerror(-ret);
+        }
+    }
+    if (fabric) {
+        int ret = fi_close(&fabric->fid);
+        if (ret) {
+            NIXL_WARN << "fi_close fabric failed for fabric " << fabric_name << ": "
+                      << fi_strerror(-ret);
+        }
+    }
+}
+
+size_t
+nixlLibfabricRailManager::FabricEq::drain() {
+    if (!eq) {
+        return 0;
+    }
+    size_t eq_events = 0;
+    for (int i = 0; i < NIXL_LIBFABRIC_EQ_BATCH_SIZE; ++i) {
+        uint32_t event;
+        struct fi_eq_entry entry = {};
+        ssize_t rd = fi_eq_read(eq, &event, &entry, sizeof(entry), 0);
+        if (rd == -FI_EAGAIN) {
+            break; // EQ is empty
+        }
+        ++eq_events;
+        if (rd == -FI_EAVAIL) {
+            struct fi_eq_err_entry eq_err = {};
+            ssize_t er = fi_eq_readerr(eq, &eq_err, 0);
+            if (er < 0) {
+                if (abort_on_event) {
+                    NIXL_FATAL << "EQ on fabric " << fabric_name << " has an error, but "
+                               << "fi_eq_readerr failed: " << fi_strerror(-er) << ", aborting";
+                }
+                NIXL_ERROR << "EQ on fabric " << fabric_name
+                           << " has an error, but fi_eq_readerr failed: " << fi_strerror(-er);
+                break;
+            }
+            const char *prov_str =
+                fi_eq_strerror(eq, eq_err.prov_errno, eq_err.err_data, nullptr, 0);
+            NIXL_ERROR << "EQ error on fabric " << fabric_name << " (" << provider
+                       << "): " << (prov_str ? prov_str : "unknown") << " (err " << eq_err.err
+                       << ", prov_errno " << eq_err.prov_errno << ")";
+        } else if (rd >= 0) {
+            NIXL_ERROR << "EQ event " << event << " on fabric " << fabric_name << " (" << provider
+                       << ")";
+        } else {
+            // e.g. -FI_EOVERRUN; the EQ can't be read further
+            NIXL_ERROR << "fi_eq_read failed on fabric " << fabric_name << ": " << fi_strerror(-rd);
+            break;
+        }
+    }
+    if (eq_events > 0 && abort_on_event) {
+        NIXL_FATAL << "Unrecoverable libfabric event on fabric " << fabric_name << " (" << eq_events
+                   << " EQ event(s)), aborting";
+    }
+    return eq_events;
+}
+
+std::pair<struct fid_fabric *, struct fid_eq *>
+nixlLibfabricRailManager::getFabric(const struct fi_info &info, const std::string &provider_name) {
+    const std::string name = info.fabric_attr->name ? info.fabric_attr->name : "";
+    for (auto &q : eqs_) {
+        if (q->fabric_name == name) {
+            return {q->fabric, q->eq};
+        }
+    }
+    // First rail on this fabric. Kept even without an EQ, so each fabric name is tried once.
+    eqs_.push_back(std::make_unique<FabricEq>(info, provider_name));
+    return {eqs_.back()->fabric, eqs_.back()->eq};
+}
+
+size_t
+nixlLibfabricRailManager::drainEventQueues() {
+    size_t total = 0;
+    for (auto &q : eqs_) {
+        total += q->drain();
+    }
+    return total;
+}
+
+void
+nixlLibfabricRailManager::eqPollerLoop(std::stop_token stop) {
+    while (!stop.stop_requested()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(NIXL_LIBFABRIC_EQ_POLL_INTERVAL_MS));
+        drainEventQueues();
+    }
 }
 
 nixl_status_t
@@ -360,6 +496,10 @@ nixlLibfabricRailManager::init(const nixl_b_params_t &custom_params) {
 nixl_status_t
 nixlLibfabricRailManager::createRails(const std::vector<std::string> &efa_devices,
                                       const std::string &provider_name) {
+    if (eq_poller_.joinable()) {
+        NIXL_ERROR << "createRails called while the EQ poller is running";
+        return NIXL_ERR_NOT_ALLOWED;
+    }
     num_rails_ = efa_devices.size();
     if (num_rails_ == 0) {
         NIXL_ERROR << "No network devices discovered; cannot create rails";
@@ -373,13 +513,19 @@ nixlLibfabricRailManager::createRails(const std::vector<std::string> &efa_device
     efa_device_to_rail_map.reserve(num_rails_);
     clearActiveRails();
 
+    // Rails on the same fabric share its fid_fabric and EQ, which this manager owns
+    auto get_fabric = [this, &provider_name](const fi_info &info) {
+        return getFabric(info, provider_name);
+    };
+
     try {
         rails_.clear();
+        eqs_.clear();
         rails_.reserve(num_rails_);
 
         for (size_t i = 0; i < num_rails_; ++i) {
             rails_.emplace_back(std::make_unique<nixlLibfabricRail>(
-                efa_devices[i], provider_name, static_cast<uint16_t>(i), runtime_));
+                efa_devices[i], provider_name, static_cast<uint16_t>(i), runtime_, get_fabric));
 
             // Initialize EFA device mapping
             efa_device_to_rail_map[efa_devices[i]] = i;
@@ -390,6 +536,8 @@ nixlLibfabricRailManager::createRails(const std::vector<std::string> &efa_device
     }
     catch (const std::exception &e) {
         NIXL_ERROR << "Failed to create rails: " << e.what();
+        rails_.clear();
+        eqs_.clear();
         return NIXL_ERR_BACKEND;
     }
 
