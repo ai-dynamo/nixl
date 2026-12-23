@@ -538,6 +538,22 @@ protected:
         transfer_.reset();
     }
 
+    void
+    deferOtherFlushForMemory() {
+        auto *const other = new noticingTransfer(sender_.get());
+        otherTransfer_.reset(other);
+        other->init({}, *ep_);
+        ASSERT_EQ(NIXL_SUCCESS, other->prepare(max_data_requests));
+        other->refuseFlush = true;
+        ASSERT_EQ(NIXL_SUCCESS, other->flush());
+        EXPECT_TRUE(other->hasPendingRequests());
+    }
+
+    void
+    releaseOtherTransfer() {
+        otherTransfer_.reset();
+    }
+
 private:
     static ucs_status_t
     receive(void *arg,
@@ -646,6 +662,7 @@ private:
     // assertion ends a test early: a flush in progress must not call back
     // into a destroyed transfer
     std::unique_ptr<nixlUcxBackendReqH, transferDeleter> transfer_;
+    std::unique_ptr<nixlUcxBackendReqH, transferDeleter> otherTransfer_;
 };
 
 TEST_F(ucxNotification, TransferIsDoneOnceNotificationIsSent) {
@@ -1120,6 +1137,24 @@ TEST_F(ucxNotification, ReleaseLeavesAFlushWaitingForMemoryToTheWorker) {
     ASSERT_NO_FATAL_FAILURE(progressUntilReceived("x"));
     EXPECT_EQ(idle + 1, idleFlushes());
     EXPECT_EQ(callback_.events, (std::vector<event_t>{{"nixl::wire.submitted", NIXL_SUCCESS}}));
+}
+
+TEST_F(ucxNotification, FlushesWaitingForMemoryReturnToThePoolInOneRetryPass) {
+    ASSERT_NO_FATAL_FAILURE(createPolledTransfer());
+    if (IsSkipped()) {
+        return;
+    }
+
+    ASSERT_NO_FATAL_FAILURE(deferOtherFlushForMemory());
+    const std::size_t idle = idleFlushes();
+    refuseFlushForMemory();
+    ASSERT_NO_FATAL_FAILURE(flushTransfer());
+    EXPECT_TRUE(transferPending());
+    releaseTransfer();
+    releaseOtherTransfer();
+    EXPECT_EQ(idle, idleFlushes());
+    progressSender();
+    EXPECT_EQ(idle + 2, idleFlushes());
 }
 
 TEST_F(ucxNotification, DataRefusedFirstFailsTransferAtOnceWhileTheEndpointIsBusy) {
