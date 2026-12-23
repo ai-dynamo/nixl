@@ -981,6 +981,17 @@ For a containerized AMD GPU + NVMe directory + `ais-stats` workflow, see
 ./nixlbench --backend POSIX --filepath /mnt/storage/testdir --posix_api_type URING --storage_enable_direct
 ```
 
+For a raw block device, pass the device path directly with `--filenames`.
+Replace `/dev/nvmeXnY` with an **unmounted device dedicated to testing**.
+NIXLBench overwrites data during setup even with `--op_type=READ`.
+Ensure the device can accommodate `--total_buffer_size` (default 8 GiB).
+
+```bash
+device=/dev/nvmeXnY
+test -b "$device" && ./nixlbench --backend POSIX --filenames="$device" \
+    --posix_api_type AIO --storage_enable_direct
+```
+
 **GUSLI Backend (G3+ User Space Access Library):**
 
 GUSLI provides direct user-space access to block storage devices, supporting local files, kernel block devices, and networked GUSLI servers.
