@@ -23,9 +23,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <variant>
 
 #include "common/nixl_log.h"
 #include "backend_aux.h"
+#include "mem_section.h"
 
 // The side whose blocks forEach() may pass as one strided entry
 enum class nixl_strided_side_t { NONE, LOCAL, REMOTE };
@@ -159,7 +161,7 @@ public:
         const size_t end = pair + limit;
         size_t next = pair + 1;
         while (next < end) {
-            if (next >= chunkEnd_) {
+            if (next >= chunkEnd_) [[unlikely]] {
                 fillChunk(next);
             }
             const size_t bit = next - chunkFirst_;
@@ -230,22 +232,64 @@ private:
     size_t chunkEnd_ = 0;
 };
 
+// The pairs of two descriptor lists, looked up in the registrations of the backend
+class nixlListDescs {
+public:
+    nixlListDescs(const nixl_xfer_dlist_t &local_descs,
+                  const nixl_xfer_dlist_t &remote_descs,
+                  const nixlSecDescList &local_regs,
+                  const nixlSecDescList &remote_regs) noexcept
+        : localList_(local_descs),
+          remoteList_(remote_descs),
+          localRegs_(local_regs),
+          remoteRegs_(remote_regs) {}
+
+    [[nodiscard]] size_t
+    maxCount() const noexcept {
+        return localList_.descCount();
+    }
+
+    template<typename impl>
+    [[nodiscard]] nixlXferPrepResult
+    forEach(impl &desc_impl) const;
+
+private:
+    static void
+    setMetaDesc(nixlMetaStrideDesc &desc,
+                const nixlBasicDesc &basic,
+                nixlBackendMD *metadata) noexcept {
+        desc.addr = basic.addr;
+        desc.len = basic.len;
+        desc.devId = basic.devId;
+        desc.metadataP = metadata;
+        desc.stride = basic.len;
+        desc.count = 1;
+    }
+
+    const nixl_xfer_dlist_t &localList_;
+    const nixl_xfer_dlist_t &remoteList_;
+    const nixlSecDescList &localRegs_;
+    const nixlSecDescList &remoteRegs_;
+};
+
 // The descriptor pairs of a transfer request, produced one at a time instead of stored in lists
 class nixlXferDescs {
 public:
     explicit nixlXferDescs(nixlIndexDescs src) noexcept : source_(src) {}
 
+    explicit nixlXferDescs(nixlListDescs src) noexcept : source_(src) {}
+
     // Upper bound of the number of pairs
     [[nodiscard]] size_t
     maxCount() const noexcept {
-        return source_.maxCount();
+        return std::visit([](const auto &src) { return src.maxCount(); }, source_);
     }
 
     // The callback receives the output index, each run with its flat index, and the block count.
     template<typename impl>
     [[nodiscard]] nixlXferPrepResult
     forEach(impl &&desc_impl) const {
-        return source_.forEach(desc_impl);
+        return std::visit([&](const auto &src) { return src.forEach(desc_impl); }, source_);
     }
 
     // Like forEach(), but may pass blocks on `side` that are a constant stride apart as one entry.
@@ -259,10 +303,41 @@ public:
     }
 
 private:
-    const nixlIndexDescs source_;
+    const std::variant<nixlIndexDescs, nixlListDescs> source_;
 };
 
 template<nixl_strided_side_t side, typename impl>
+nixlXferPrepResult
+nixlListDescs::forEach(impl &desc_impl) const {
+    if (localList_.isEmpty() || localList_.descCount() != remoteList_.descCount()) {
+        return {NIXL_ERR_INVALID_PARAM};
+    }
+
+    nixlSecLookup local_lookup(localRegs_);
+    nixlSecLookup remote_lookup(remoteRegs_);
+
+    // Each list entry is a single-block run.
+    nixlMetaStrideDesc local_desc;
+    nixlMetaStrideDesc remote_desc;
+    const size_t count = maxCount();
+    size_t bytes = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const nixlSectionDesc *local_reg = local_lookup.find(localList_[i]);
+        const nixlSectionDesc *remote_reg = remote_lookup.find(remoteList_[i]);
+        if ((local_reg == nullptr) || (remote_reg == nullptr)) [[unlikely]] {
+            return {NIXL_ERR_NOT_FOUND};
+        }
+
+        setMetaDesc(local_desc, localList_[i], local_reg->metadataP);
+        setMetaDesc(remote_desc, remoteList_[i], remote_reg->metadataP);
+        desc_impl(i, local_desc, 0, remote_desc, 0, 1);
+        bytes += local_desc.len;
+    }
+
+    return {.status = NIXL_SUCCESS, .descCount = count, .totalBytes = bytes};
+}
+
+template<typename impl>
 nixlXferPrepResult
 nixlIndexDescs::mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
                              const nixl_meta_stride_dlist_t &remote_descs,
