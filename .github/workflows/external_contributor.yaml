@@ -19,45 +19,39 @@ on:
     types: [opened]
 jobs:
   pr_reminder:
-    if: ${{ github.event.pull_request.author_association != 'MEMBER' }}
     permissions:
-      actions: read
+      contents: read
       issues: write
       pull-requests: write
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Reminder to run full CI on PR
+      - name: Welcome and label external contributions
         uses: actions/github-script@v7
-        env:
-          REPOSITORY: ${{ github.repository }}
-          CONTRIBUTOR: ${{ github.actor }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           script: |
-            const { REPOSITORY, CONTRIBUTOR } = process.env
+            const author = context.payload.pull_request.user.login
+            const { owner, repo } = context.repo
 
-            github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
+            // Private org membership is not reflected in the event's
+            // author_association, so check repository permission instead.
+            const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+              owner, repo, username: author
+            })
+            if (['admin', 'maintain', 'write'].includes(data.permission)) {
+              core.info(`${author} has ${data.permission} access; skipping`)
+              return
+            }
+
+            await github.rest.issues.createComment({
+              owner, repo,
               issue_number: context.issue.number,
-              body: `👋 Hi ${CONTRIBUTOR}! Thank you for contributing to ${REPOSITORY}.\n\n` +
+              body: `👋 Hi ${author}! Thank you for contributing to ${owner}/${repo}.\n\n` +
                 'Your PR reviewers will review your contribution then trigger the CI to test your changes.\n\n' +
                 '🚀'
             })
-      - name: Adding Label to PR
-        uses: actions/github-script@v7
-        env:
-          REPOSITORY: ${{ github.repository }}
-          CONTRIBUTOR: ${{ github.actor }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          script: |
-            const { REPOSITORY, CONTRIBUTOR } = process.env
-
-            github.rest.issues.addLabels({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
+            await github.rest.issues.addLabels({
+              owner, repo,
               issue_number: context.issue.number,
-              labels: ["external-contribution"]
-            });
+              labels: ['external-contribution']
+            })
