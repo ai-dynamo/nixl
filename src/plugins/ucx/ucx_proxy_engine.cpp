@@ -181,7 +181,7 @@ private:
 
         auto &ep = rmd->conn->getEp(worker_id);
         return ep->write(reinterpret_cast<void *>(local.addr),
-                         lmd->getMem(),
+                         lmd->getMemh(),
                          static_cast<uint64_t>(remote.addr),
                          rmd->getRkey(worker_id),
                          submission.size,

@@ -149,6 +149,18 @@ if ucx_dep.found() and is_variable('ucx_backend_interface')
     gtest_sources += 'ucx_notif_test.cpp'
     cpp_flags += '-DHAVE_UCX_BACKEND'
     ucx_hw_warning_dep = [ucx_backend_interface, ucx_dep]
+
+    # Isolate UCX symbol interposition from the other test executables.
+    ucx_registration = executable('ucx_registration',
+        sources: ['main.cpp', 'common.cpp', 'ucx_registration_test.cpp'],
+        include_directories: [nixl_inc_dirs, utils_inc_dirs],
+        cpp_args: cpp_flags,
+        dependencies: [nixl_dep, nixl_common_dep, ucx_dep, ucx_backend_interface,
+                       gtest_dep, gmock_dep, meson.get_compiler('cpp').find_library('dl')],
+        link_with: [nixl_build_lib],
+    )
+    test('ucx_registration', ucx_registration, timeout: 180,
+         env: sanitizer_env, suite: 'sanitizer')
 else
     ucx_hw_warning_dep = []
 endif

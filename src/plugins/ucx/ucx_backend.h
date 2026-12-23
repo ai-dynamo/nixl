@@ -65,25 +65,34 @@ class nixlUcxConnection : public nixlBackendConnMD {
 
 using ucx_connection_ptr_t = std::shared_ptr<nixlUcxConnection>;
 
-// A private metadata has to implement get, and has all the metadata
 class nixlUcxPrivateMetadata : public nixlBackendMD {
-    private:
-        nixlUcxMem mem;
-        nixl_blob_t rkeyStr;
+public:
+    nixlUcxPrivateMetadata(nixlUcxContext &context, const nixlBlobDesc &mem, nixl_mem_t type)
+        : nixlBackendMD(true),
+          base_(reinterpret_cast<void *>(mem.addr)),
+          registration_(context.memReg(base_, mem.len, type)),
+          memh_(registration_->getMemh()) {}
 
-    public:
-        nixlUcxPrivateMetadata() : nixlBackendMD(true) {
-        }
+    [[nodiscard]] const std::string &
+    get() const noexcept {
+        return registration_->getPackedRkey();
+    }
 
-        [[nodiscard]] const std::string& get() const noexcept {
-            return rkeyStr;
-        }
+    [[nodiscard]] void *
+    getBase() const noexcept {
+        return base_;
+    }
 
-        [[nodiscard]] const nixlUcxMem &
-        getMem() const noexcept {
-            return mem;
-        }
+    [[nodiscard]] ucp_mem_h
+    getMemh() const noexcept {
+        return memh_;
+    }
 
+private:
+    void *const base_;
+    const nixlUcxContext::mem_handle_t registration_;
+    // Keep descriptor processing independent of the context's registration list.
+    const ucp_mem_h memh_;
     friend class nixlUcxEngine;
 };
 
