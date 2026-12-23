@@ -633,11 +633,13 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
         ucp_params.field_mask |= UCP_PARAM_FIELD_NAME;
         ucp_params.name = name_.c_str();
     }
+    bool device_api_enabled = false;
 #ifdef HAVE_UCX_GPU_DEVICE_API
     // UCP_FEATURE_DEVICE adds device lanes to every endpoint, so request it only when
     // the device API is enabled.
     if (device_api && !required_device_type) {
         ucp_params.features |= UCP_FEATURE_DEVICE;
+        device_api_enabled = true;
     }
 #endif
 
@@ -657,7 +659,17 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
         config.modifyAlways("NET_DEVICES", devs_str.c_str());
     }
 
-    config.modify("RNDV_THRESH", "inf");
+    /* Pre-1.22 UCX needs rndv disabled to create rma_bw lanes with error
+     * handling; failover mode and the device API still require it. */
+    if ((ucpVersion_ < UCP_VERSION(1, 22)) || device_api_enabled ||
+        isFailoverErrHandlingMode(err_handling_mode)) {
+        config.modify("RNDV_THRESH", "inf");
+    }
+    /* Let UCX create rndv lanes with error handling whenever it supports
+     * that, so user-set RNDV_THRESH values work on all configurations. */
+    if ((ucpVersion_ >= UCP_VERSION(1, 22)) && !isFailoverErrHandlingMode(err_handling_mode)) {
+        config.modify("RNDV_PIPELINE_ERROR_HANDLING", "y");
+    }
     config.modify("MAX_RMA_RAILS", (ucpVersion_ >= UCP_VERSION(1, 24)) ? "2,assigned:auto" : "2");
     config.modify("IB_PCI_RELAXED_ORDERING", "try");
     if (!required_device_type) {
@@ -679,10 +691,6 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
     if (!required_device_type && ucpVersion_ >= UCP_VERSION(1, 21)) {
         config.modify("RC_GDA_NUM_CHANNELS", std::to_string(num_device_channels));
         config.modify("MAX_HCA_PER_GPU", "auto");
-    }
-
-    if (ucpVersion_ >= UCP_VERSION(1, 22)) {
-        config.modify("RNDV_PIPELINE_ERROR_HANDLING", "y");
     }
 
     if (ucpVersion_ >= UCP_VERSION(1, 23)) {
