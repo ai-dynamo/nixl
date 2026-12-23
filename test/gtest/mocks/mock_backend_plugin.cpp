@@ -16,12 +16,38 @@
  */
 #include "mock_backend_engine.h"
 #include "common.h"
+#include "backend/backend_descriptor_policy.h"
 
 namespace mocks {
 namespace backend_plugin {
 
+    // Instantiate the optional interface only for mocks that explicitly provide it.
+    // Existing mock engines exercise the legacy backend ABI and merge behavior.
+    class descriptorPolicyBackend final : public MockBackendEngine,
+                                          public nixlBackendDescriptorPolicy {
+    public:
+        descriptorPolicyBackend(const nixlBackendInitParams *params,
+                                const nixlBackendDescriptorPolicy *policy)
+            : MockBackendEngine(params),
+              policy_(policy) {}
+
+        bool
+        preserveDescriptorBoundaries(nixl_xfer_op_t operation,
+                                     std::string_view custom_param) const noexcept override {
+            return policy_->preserveDescriptorBoundaries(operation, custom_param);
+        }
+
+    private:
+        const nixlBackendDescriptorPolicy *policy_;
+    };
+
     static nixlBackendEngine *
     create_engine(const nixlBackendInitParams *params) {
+        const auto *policy = dynamic_cast<const nixlBackendDescriptorPolicy *>(
+            GMockBackendEngine::GetFromParams(params->customParams));
+        if (policy) {
+            return new descriptorPolicyBackend(params, policy);
+        }
         return new MockBackendEngine(params);
     }
 

@@ -303,6 +303,10 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         backend_params["oob_interface"] = xferBenchConfig::gpunetio_oob_list;
         backend_params["gid_index"] = xferBenchConfig::gpunetio_gid_index;
         backend_params["data_qp_count"] = std::to_string(xferBenchConfig::gpunetio_data_qp_count);
+        backend_params["progress_owners"] =
+            std::to_string(xferBenchConfig::gpunetio_progress_owners);
+        backend_params["ordered_notifications"] =
+            xferBenchConfig::gpunetio_ordered_notifications ? "1" : "0";
         backend_params["write_stripe"] = xferBenchConfig::gpunetio_write_stripe;
         if (xferBenchConfig::gpunetio_write_stripe_min_bytes != 4194304) {
             backend_params["write_stripe_min_bytes"] =
@@ -3058,18 +3062,37 @@ xferBenchNixlWorker::poll(size_t block_size) {
         return;
     }
 
+    // A notification error or excess count must fail the benchmark before a barrier.
+    auto notificationsValid = [&](uint64_t expected, const char *phase) {
+        if (status != NIXL_SUCCESS || notifs["initiator"].size() > expected) {
+            std::cerr << "nixlbench: " << phase << " notification failure: status=" << status
+                      << " received=" << notifs["initiator"].size() << " expected=" << expected
+                      << std::endl;
+            terminate.store(1);
+        }
+        return !signaled();
+    };
+
     /* Ensure warmup is done*/
     do {
         status = agent->getNotifs(notifs);
         checkLiveness();
-    } while (!signaled() && status == NIXL_SUCCESS && warmup_iter != notifs["initiator"].size());
+    } while (notificationsValid(warmup_iter, "warmup") &&
+             warmup_iter != notifs["initiator"].size());
+    if (signaled()) {
+        return;
+    }
     synchronize();
 
     /* Polling for actual iterations*/
     do {
         status = agent->getNotifs(notifs);
         checkLiveness();
-    } while (!signaled() && status == NIXL_SUCCESS && total_iter != notifs["initiator"].size());
+    } while (notificationsValid(total_iter, "transfer") &&
+             total_iter != notifs["initiator"].size());
+    if (signaled()) {
+        return;
+    }
     synchronize();
 }
 

@@ -20,7 +20,6 @@
 #include "verbs.h"
 #include "gpunetio_backend_aux.h"
 
-#define VERBS_TEST_MAX_SEND_SEGS (2)
 #define VERBS_TEST_MAX_RECEIVE_SEGS (1)
 #define VERBS_TEST_DBR_SIZE (8)
 #define ROUND_UP(unaligned_mapping_size, align_val) \
@@ -46,15 +45,16 @@ get_page_size(void) {
 }
 
 static uint32_t
-calc_qp_external_umem_size(uint32_t rq_nwqes, uint32_t sq_nwqes) {
+calc_qp_external_umem_size(uint32_t rq_nwqes, uint32_t sq_bbs) {
     uint32_t rq_ring_size = 0;
     uint32_t sq_ring_size = 0;
 
     if (rq_nwqes != 0) {
         rq_ring_size = (uint32_t)(rq_nwqes * sizeof(struct mlx5_wqe_data_seg));
     }
-    if (sq_nwqes != 0) {
-        sq_ring_size = (uint32_t)(sq_nwqes * sizeof(doca_gpu_dev_verbs_wqe));
+    // SQ capacity is measured in 64-byte basic blocks, independently of sq_wr.
+    if (sq_bbs != 0) {
+        sq_ring_size = (uint32_t)(sq_bbs * sizeof(doca_gpu_dev_verbs_wqe));
     }
 
     return align_up_uint32(rq_ring_size + sq_ring_size, get_page_size());
@@ -335,13 +335,15 @@ qp::qp(doca_gpu *gpu_dev_,
        doca_verbs_pd *verbs_pd_,
        uint16_t sq_nwqe_,
        uint16_t rq_nwqe_,
-       doca_gpu_dev_verbs_nic_handler nic_handler_)
+       doca_gpu_dev_verbs_nic_handler nic_handler_,
+       uint32_t send_max_sges_)
     : gpu_dev(gpu_dev_),
       dev(dev_),
       verbs_ctx(verbs_ctx_),
       verbs_pd(verbs_pd_),
       sq_nwqe(sq_nwqe_),
       rq_nwqe(rq_nwqe_),
+      send_max_sges(send_max_sges_),
       nic_handler(nic_handler_) {
     doca_error_t status;
 
@@ -513,7 +515,14 @@ qp::createQp() {
         throw std::runtime_error("Failed to set doca verbs PD");
     }
 
-    status = doca_verbs_qp_init_attr_set_sq_wr(verbs_qp_init_attr.value, sq_nwqe);
+    // DOCA rounds the complete SQ byte size to a power of two. Keep the
+    // existing BB budget, including when a maximum-size WQE occupies three BBs.
+    const uint32_t wqe_bbs = nixl::gpunetio::sendWqeBbs(send_max_sges);
+    const uint32_t sq_wr = nixl::gpunetio::sendWrCapacity(sq_nwqe, send_max_sges);
+    if (send_max_sges == 0 || sq_wr == 0) {
+        throw std::runtime_error("Invalid QP SGE or SQ basic-block budget");
+    }
+    status = doca_verbs_qp_init_attr_set_sq_wr(verbs_qp_init_attr.value, sq_wr);
     if (status != DOCA_SUCCESS) {
         throw std::runtime_error("Failed to set SQ size");
     }
@@ -533,8 +542,7 @@ qp::createQp() {
         throw std::runtime_error("Failed to set doca verbs CQ");
     }
 
-    status = doca_verbs_qp_init_attr_set_send_max_sges(verbs_qp_init_attr.value,
-                                                       VERBS_TEST_MAX_SEND_SEGS);
+    status = doca_verbs_qp_init_attr_set_send_max_sges(verbs_qp_init_attr.value, send_max_sges);
     if (status != DOCA_SUCCESS) {
         throw std::runtime_error("Failed to set send_max_sges");
     }
@@ -552,14 +560,47 @@ qp::createQp() {
 
     status = doca_verbs_qp_create(verbs_ctx, verbs_qp_init_attr.value, &new_qp);
     if (status != DOCA_SUCCESS) {
-        throw std::runtime_error("Failed to create doca verbs QP");
+        throw qp_create_error(status, send_max_sges);
     }
+    // Publish ownership before any validation can throw, so rollback destroys the QP
+    // before freeing its external UMEM and CQs.
     qp_verbs = new_qp;
+    doca_verbs_qp_attr *actual = nullptr;
+    status = doca_verbs_qp_attr_create(&actual);
+    if (status != DOCA_SUCCESS) {
+        throw std::runtime_error("Failed to create QP query attributes");
+    }
+    int attr_mask = 0;
+    status = doca_verbs_qp_query(qp_verbs, actual, verbs_qp_init_attr.value, &attr_mask);
+    const doca_error_t attr_destroy_status = doca_verbs_qp_attr_destroy(actual);
+    if (status != DOCA_SUCCESS || attr_destroy_status != DOCA_SUCCESS) {
+        throw std::runtime_error("Failed to query created QP capabilities");
+    }
+    void *sq_buf = nullptr, *rq_buf = nullptr;
+    uint32_t sq_bbs = 0, rq_entries = 0, rq_stride = 0;
+    // DOCA 3.6.1007 declares get_wq as void. Validate its initialized outputs;
+    // this check covers queue capacities and backing bytes. GPU external-UMEM
+    // address interpretation remains with the GPUNETIO exporter.
+    doca_verbs_qp_get_wq(qp_verbs, &sq_buf, &sq_bbs, &rq_buf, &rq_entries, &rq_stride);
+    const uint64_t queue_bytes =
+        uint64_t(sq_bbs) * sizeof(doca_gpu_dev_verbs_wqe) + uint64_t(rq_entries) * rq_stride;
+    const uint32_t actual_sges =
+        doca_verbs_qp_init_attr_get_send_max_sges(verbs_qp_init_attr.value);
+    const uint32_t actual_sq_wr = doca_verbs_qp_init_attr_get_sq_wr(verbs_qp_init_attr.value);
+    if (actual_sges < send_max_sges || actual_sq_wr != sq_wr || sq_bbs != sq_nwqe ||
+        uint64_t(DOCA_XFER_REQ_SIZE - 1) * wqe_bbs + 2 > sq_bbs ||
+        queue_bytes > external_umem_size) {
+        throw std::runtime_error("Created QP exceeds the external SQ/CQ or UMEM budget");
+    }
 
     status = verbs_qp_init_attr.destroy();
     if (status != DOCA_SUCCESS) {
         throw std::runtime_error("Failed to destroy doca verbs QP attributes");
     }
+    NIXL_INFO << "GPUNETIO QP capacity requested_sges=" << send_max_sges
+              << " actual_sges=" << actual_sges << " requested_sq_wr=" << sq_wr
+              << " actual_sq_wr=" << actual_sq_wr << " sq_bbs=" << sq_bbs
+              << " umem_bytes=" << external_umem_size;
     return qp_verbs;
 }
 
