@@ -126,6 +126,7 @@ if cuda_dep.found() and ucx_dep.found() and is_variable('ucx_backend_interface')
     gtest_sources += [
         'device/gpu/device_gpu_agent.cpp',
         'device/gpu/device_gpu_test.cu',
+        'device/gpu/proxy_flush_rings_test.cu',
     ]
     device_api_inc = nixl_device_api_inc_dirs
     device_api_dep = [ucx_dep]
