@@ -26,6 +26,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -47,18 +48,52 @@ globalTimerNs() {
 } // namespace
 
 namespace nixl::gpu {
-__device__ void
-waitPosted(nixl_status_t status, xferStatusH &xfer_status) {
-    const uint64_t deadline = globalTimerNs() + wait_timeout_ns;
-    while ((status == NIXL_IN_PROG) && (globalTimerNs() < deadline)) {
-        status = getXferStatus(xfer_status);
+// Whether the deadline has passed, decided once for the whole group. The poll below is a group
+// operation, so no thread of a WARP or BLOCK may leave the loop while the others are still waiting
+// at a barrier or shuffle inside getXferStatus.
+template<level_t level>
+__device__ bool
+deadlinePassed(uint64_t deadline) {
+    const bool expired = globalTimerNs() >= deadline;
+    if constexpr (level == level_t::WARP) {
+        return __shfl_sync(0xffffffffu, expired, 0);
+    } else if constexpr (level == level_t::BLOCK) {
+        __shared__ bool block_expired;
+        __syncthreads(); // every thread has read the previous decision
+        if (threadIdx.x == 0) {
+            block_expired = expired;
+        }
+        __syncthreads();
+        return block_expired;
+    } else {
+        return expired;
     }
-    assert(status == NIXL_SUCCESS);
 }
 
+// Poll until the transfer finishes or times out, and return its final status. At WARP and BLOCK
+// level every thread of the group must call this, since the poll is a group operation.
+template<level_t level = level_t::THREAD>
+__device__ nixl_status_t
+pollUntilDone(nixl_status_t status, xferStatusH &xfer_status) {
+    const uint64_t deadline = globalTimerNs() + wait_timeout_ns;
+    while ((status == NIXL_IN_PROG) && !deadlinePassed<level>(deadline)) {
+        status = getXferStatus<level>(xfer_status);
+    }
+    return status;
+}
+
+template<level_t level = level_t::THREAD>
+__device__ void
+waitPosted(nixl_status_t status, xferStatusH &xfer_status) {
+    const nixl_status_t final_status = pollUntilDone<level>(status, xfer_status);
+    assert(final_status == NIXL_SUCCESS);
+    (void)final_status;
+}
+
+template<level_t level = level_t::THREAD>
 __device__ void
 waitPostedWithSystemFence(nixl_status_t status, xferStatusH &xfer_status) {
-    waitPosted(status, xfer_status);
+    waitPosted<level>(status, xfer_status);
     __threadfence_system();
 }
 
@@ -127,6 +162,161 @@ putFlushKernel(void *src_mvh,
     putAndComplete(src, dst, bytes, channel_id, put_flags);
 }
 
+// Byte `i` of a buffer filled with repeats of `value`.
+__device__ unsigned char
+expectedByte(uint64_t value, size_t i) {
+    return static_cast<unsigned char>(value >> (8 * (i % sizeof(value))));
+}
+
+// Pull the remote source into the local destination in chunk-sized pieces, then have every thread
+// of the group check a share of the destination. A WARP or BLOCK get must leave all of its threads
+// able to read the data once the call has completed, not just the leader that polled for it.
+template<level_t level>
+__global__ void
+getKernel(void *dst_mvh,
+          void *src_mvh,
+          size_t bytes,
+          size_t chunk,
+          unsigned channel_id,
+          unsigned channels,
+          uint64_t value,
+          const volatile unsigned char *local_data,
+          unsigned *mismatches,
+          int *direct) {
+    if (getPtr(src_mvh, 0) != nullptr) {
+        // Mapped remote memory: get() copies directly and never reaches the proxy.
+        *direct = 1;
+        return;
+    }
+    // At WARP and BLOCK level the group polls one handle: the leader tags it with the execution
+    // mode that every thread then reads, so it has to live in shared memory.
+    __shared__ xferStatusH xfer_status;
+    for (size_t off = 0; off < bytes; off += chunk) {
+        const memViewElem dst{dst_mvh, 0, off};
+        const memViewElem src{src_mvh, 0, off};
+        // Spread the chunks over `channels` consecutive channels, starting at channel_id.
+        const auto channel = channel_id + static_cast<unsigned>((off / chunk) % channels);
+        const nixl_status_t status = get<level>(dst, src, chunk, channel, 0, &xfer_status);
+        assert(status == NIXL_IN_PROG);
+        waitPostedWithSystemFence<level>(status, xfer_status);
+    }
+    for (size_t i = threadIdx.x; i < bytes; i += blockDim.x) {
+        if (local_data[i] != expectedByte(value, i)) {
+            ::atomicAdd(mismatches, 1u);
+        }
+    }
+}
+
+// A get whose source or destination range does not fit its descriptor must complete with
+// NIXL_ERR_INVALID_PARAM, not move data or hang. The error shows up when the transfer is polled.
+__global__ void
+getOutOfRangeKernel(void *dst_mvh,
+                    void *src_mvh,
+                    size_t bytes,
+                    size_t dst_offset,
+                    size_t src_offset,
+                    unsigned channel,
+                    int *final_status,
+                    int *direct) {
+    if (getPtr(src_mvh, 0) != nullptr) {
+        *direct = 1;
+        return;
+    }
+    const memViewElem dst{dst_mvh, 0, dst_offset};
+    const memViewElem src{src_mvh, 0, src_offset};
+    xferStatusH xfer_status;
+    const nixl_status_t status = get(dst, src, bytes, channel, 0, &xfer_status);
+    *final_status =
+        static_cast<int>((status == NIXL_IN_PROG) ? pollUntilDone(status, xfer_status) : status);
+}
+
+// Up to max_in_flight gets in flight at once, each with its own status, then wait for all.
+constexpr unsigned max_in_flight = 64;
+
+__global__ void
+getManyKernel(void *dst_mvh,
+              void *src_mvh,
+              size_t chunk,
+              unsigned count,
+              unsigned channels,
+              unsigned *failures,
+              int *direct) {
+    if (getPtr(src_mvh, 0) != nullptr) {
+        *direct = 1;
+        return;
+    }
+    xferStatusH xfer_status[max_in_flight];
+    for (unsigned i = 0; i < count; ++i) {
+        const memViewElem dst{dst_mvh, 0, i * chunk};
+        const memViewElem src{src_mvh, 0, i * chunk};
+        if (get(dst, src, chunk, i % channels, 0, &xfer_status[i]) != NIXL_IN_PROG) {
+            ++*failures;
+        }
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        if (pollUntilDone(NIXL_IN_PROG, xfer_status[i]) != NIXL_SUCCESS) {
+            ++*failures;
+        }
+    }
+    __threadfence_system();
+}
+
+// One get from each of `buffers` remote buffers into its own local buffer.
+__global__ void
+getBuffersKernel(void *dst_mvh,
+                 void *src_mvh,
+                 size_t bytes,
+                 unsigned buffers,
+                 unsigned *failures,
+                 int *direct) {
+    if (getPtr(src_mvh, 0) != nullptr) {
+        *direct = 1;
+        return;
+    }
+    for (unsigned i = 0; i < buffers; ++i) {
+        const memViewElem dst{dst_mvh, i, 0};
+        const memViewElem src{src_mvh, i, 0};
+        xferStatusH xfer_status;
+        const nixl_status_t status = get(dst, src, bytes, 0, 0, &xfer_status);
+        if (status != NIXL_IN_PROG || pollUntilDone(status, xfer_status) != NIXL_SUCCESS) {
+            ++*failures;
+        }
+    }
+    __threadfence_system();
+}
+
+// Heavy traffic: every thread of every block gets chunk after chunk, waiting for each, so many
+// gets are in flight at once on every channel.
+__global__ void
+getStressKernel(void *dst_mvh,
+                void *src_mvh,
+                size_t chunks,
+                size_t chunk,
+                unsigned channels,
+                unsigned *failures,
+                int *direct) {
+    if (getPtr(src_mvh, 0) != nullptr) {
+        *direct = 1;
+        return;
+    }
+    const size_t threads = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = threadIdx.x + static_cast<size_t>(blockIdx.x) * blockDim.x; i < chunks;
+         i += threads) {
+        const memViewElem dst{dst_mvh, 0, i * chunk};
+        const memViewElem src{src_mvh, 0, i * chunk};
+        xferStatusH xfer_status;
+        nixl_status_t status =
+            get(dst, src, chunk, static_cast<unsigned>(i % channels), 0, &xfer_status);
+        if (status == NIXL_IN_PROG) {
+            status = pollUntilDone(status, xfer_status);
+        }
+        if (status != NIXL_SUCCESS) {
+            ::atomicAdd(failures, 1u);
+        }
+        __threadfence_system();
+    }
+}
+
 void
 waitForData(const memBuffer &actual, const memBuffer &expected) {
     const auto deadline = std::chrono::steady_clock::now() + data_arrival_timeout;
@@ -134,6 +324,33 @@ waitForData(const memBuffer &actual, const memBuffer &expected) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 }
+
+// One value in managed memory, for a kernel to report back to the host.
+template<typename T> class managedValue {
+public:
+    explicit managedValue(T initial = T{}) {
+        if (cudaMallocManaged(&ptr_, sizeof(T)) != cudaSuccess) {
+            throw std::runtime_error("Failed to allocate managed memory");
+        }
+        *ptr_ = initial;
+    }
+
+    managedValue(const managedValue &) = delete;
+    managedValue &
+    operator=(const managedValue &) = delete;
+
+    ~managedValue() {
+        cudaFree(ptr_);
+    }
+
+    [[nodiscard]] T *
+    get() const noexcept {
+        return ptr_;
+    }
+
+private:
+    T *ptr_ = nullptr;
+};
 
 class test : public testing::TestWithParam<bool> {
 protected:
@@ -177,6 +394,54 @@ protected:
     [[nodiscard]] bool
     isProxy() const {
         return GetParam();
+    }
+
+    // Pull `bytes` from a remote buffer into a local one, `chunk` bytes per get, and check the data
+    // both in the kernel, by every thread of the group, and on the host. The sender pulls from the
+    // receiver's registered memory. A completed get means the data is already in the local buffer,
+    // so nothing waits before the check. Call it last in a test: it may skip.
+    template<level_t level>
+    void
+    runGetTest(size_t bytes,
+               size_t chunk,
+               unsigned channel_id,
+               unsigned threads,
+               unsigned channels = 1) {
+        if (!isProxy()) {
+            GTEST_SKIP() << "GET tests need the CPU proxy";
+        }
+        const std::vector<uint64_t> pattern(bytes / sizeof(test_value), test_value);
+        std::vector<memBuffer> remote_mbs;
+        remote_mbs.emplace_back(memBuffer{bytes, pattern.data()});
+        std::vector<memBuffer> local_mbs;
+        local_mbs.emplace_back(memBuffer{bytes});
+
+        void *dst_mvh = prepLocalMemView(local_mbs);
+        void *src_mvh = prepRemoteMemView(remote_mbs);
+
+        managedValue<unsigned> mismatches;
+        managedValue<int> direct;
+        getKernel<level>
+            <<<1, threads>>>(dst_mvh,
+                             src_mvh,
+                             bytes,
+                             chunk,
+                             channel_id,
+                             channels,
+                             test_value,
+                             reinterpret_cast<const unsigned char *>(local_mbs[0].ptr()),
+                             mismatches.get(),
+                             direct.get());
+        // Launch errors are reported only here, not by cudaDeviceSynchronize().
+        const cudaError_t launch_status = cudaGetLastError();
+        ASSERT_EQ(launch_status, cudaSuccess) << cudaGetErrorString(launch_status);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        if (*direct.get() != 0) {
+            GTEST_SKIP() << "The remote memory is mapped, so get() never enters the proxy ring";
+        }
+        EXPECT_EQ(*mismatches.get(), 0u);
+        EXPECT_EQ(local_mbs[0], remote_mbs[0]);
     }
 
 private:
@@ -241,6 +506,224 @@ TEST_P(test, putChannel) {
     waitForData(dst_mbs[1], src_mbs[0]);
     EXPECT_EQ(src_mbs[0], dst_mbs[0]);
     EXPECT_EQ(src_mbs[0], dst_mbs[1]);
+}
+
+TEST_P(test, getOffset) {
+    runGetTest<level_t::THREAD>(size, half_size, 0, 1);
+}
+
+TEST_P(test, getChannel) {
+    // Non-default channel, single 4 KiB get.
+    constexpr size_t bytes = 4 * 1024;
+    runGetTest<level_t::THREAD>(bytes, bytes, 1, 1);
+}
+
+TEST_P(test, getWarp) {
+    constexpr size_t bytes = 4 * 1024;
+    runGetTest<level_t::WARP>(bytes, bytes / 4, 0, 32);
+}
+
+TEST_P(test, getBlock) {
+    constexpr size_t bytes = 4 * 1024;
+    runGetTest<level_t::BLOCK>(bytes, bytes / 4, 1, 128);
+}
+
+TEST_P(test, getOutOfRange) {
+    if (!isProxy()) {
+        GTEST_SKIP() << "GET tests need the CPU proxy";
+    }
+    std::vector<memBuffer> remote_mbs;
+    remote_mbs.emplace_back(memBuffer{size, &test_value});
+    std::vector<memBuffer> local_mbs;
+    local_mbs.emplace_back(memBuffer{size});
+
+    void *dst_mvh = prepLocalMemView(local_mbs);
+    void *src_mvh = prepRemoteMemView(remote_mbs);
+
+    // One byte range that starts at the end of the descriptor, on the remote side and then on the
+    // local side. The first error latches its channel, so each case gets a channel of its own:
+    // otherwise the second would report the first one's error whatever its own check does.
+    const std::vector<std::pair<size_t, size_t>> offsets{{0, size}, {size, 0}};
+    unsigned channel = 0;
+    for (const auto &[dst_offset, src_offset] : offsets) {
+        managedValue<int> final_status{static_cast<int>(NIXL_IN_PROG)};
+        managedValue<int> direct;
+        getOutOfRangeKernel<<<1, 1>>>(dst_mvh,
+                                      src_mvh,
+                                      size,
+                                      dst_offset,
+                                      src_offset,
+                                      channel++,
+                                      final_status.get(),
+                                      direct.get());
+        const cudaError_t launch_status = cudaGetLastError();
+        ASSERT_EQ(launch_status, cudaSuccess) << cudaGetErrorString(launch_status);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        if (*direct.get() != 0) {
+            GTEST_SKIP() << "The remote memory is mapped, so get() never enters the proxy ring";
+        }
+        EXPECT_EQ(*final_status.get(), static_cast<int>(NIXL_ERR_INVALID_PARAM))
+            << "dst_offset=" << dst_offset << " src_offset=" << src_offset;
+    }
+    // Nothing was copied.
+    EXPECT_EQ(local_mbs[0], memBuffer{size});
+}
+
+// The same scenarios as the cross-node demo: many gets in flight, several buffers, several
+// channels, repeated rounds over new data, and heavy traffic.
+TEST_P(test, getMany) {
+    if (!isProxy()) {
+        GTEST_SKIP() << "GET tests need the CPU proxy";
+    }
+    constexpr size_t chunk = 256;
+    constexpr size_t bytes = max_in_flight * chunk;
+    const std::vector<uint64_t> pattern(bytes / sizeof(test_value), test_value);
+    std::vector<memBuffer> remote_mbs;
+    remote_mbs.emplace_back(memBuffer{bytes, pattern.data()});
+    std::vector<memBuffer> local_mbs;
+    local_mbs.emplace_back(memBuffer{bytes});
+
+    void *dst_mvh = prepLocalMemView(local_mbs);
+    void *src_mvh = prepRemoteMemView(remote_mbs);
+
+    managedValue<unsigned> failures;
+    managedValue<int> direct;
+    getManyKernel<<<1, 1>>>(
+        dst_mvh, src_mvh, chunk, max_in_flight, 2, failures.get(), direct.get());
+    const cudaError_t launch_status = cudaGetLastError();
+    ASSERT_EQ(launch_status, cudaSuccess) << cudaGetErrorString(launch_status);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    if (*direct.get() != 0) {
+        GTEST_SKIP() << "The remote memory is mapped, so get() never enters the proxy ring";
+    }
+    EXPECT_EQ(*failures.get(), 0u);
+    EXPECT_EQ(local_mbs[0], remote_mbs[0]);
+}
+
+TEST_P(test, getBuffers) {
+    if (!isProxy()) {
+        GTEST_SKIP() << "GET tests need the CPU proxy";
+    }
+    constexpr unsigned buffers = 4;
+    constexpr size_t bytes = 1024;
+    std::vector<memBuffer> remote_mbs;
+    std::vector<memBuffer> local_mbs;
+    for (unsigned i = 0; i < buffers; ++i) {
+        // A different pattern in each remote buffer, so a get from the wrong one is caught.
+        const std::vector<uint64_t> pattern(bytes / sizeof(test_value), test_value + i);
+        remote_mbs.emplace_back(memBuffer{bytes, pattern.data()});
+        local_mbs.emplace_back(memBuffer{bytes});
+    }
+
+    void *dst_mvh = prepLocalMemView(local_mbs);
+    void *src_mvh = prepRemoteMemView(remote_mbs);
+
+    managedValue<unsigned> failures;
+    managedValue<int> direct;
+    getBuffersKernel<<<1, 1>>>(dst_mvh, src_mvh, bytes, buffers, failures.get(), direct.get());
+    const cudaError_t launch_status = cudaGetLastError();
+    ASSERT_EQ(launch_status, cudaSuccess) << cudaGetErrorString(launch_status);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    if (*direct.get() != 0) {
+        GTEST_SKIP() << "The remote memory is mapped, so get() never enters the proxy ring";
+    }
+    EXPECT_EQ(*failures.get(), 0u);
+    for (unsigned i = 0; i < buffers; ++i) {
+        EXPECT_EQ(local_mbs[i], remote_mbs[i]) << "buffer " << i;
+    }
+}
+
+TEST_P(test, getChannels) {
+    // Chunks spread over four channels.
+    constexpr size_t bytes = 4 * 1024;
+    runGetTest<level_t::THREAD>(bytes, bytes / 16, 0, 1, 4);
+}
+
+TEST_P(test, getRounds) {
+    if (!isProxy()) {
+        GTEST_SKIP() << "GET tests need the CPU proxy";
+    }
+    constexpr size_t bytes = 4 * 1024;
+    constexpr unsigned rounds = 4;
+    std::vector<memBuffer> remote_mbs;
+    remote_mbs.emplace_back(memBuffer{bytes});
+    std::vector<memBuffer> local_mbs;
+    local_mbs.emplace_back(memBuffer{bytes});
+
+    void *dst_mvh = prepLocalMemView(local_mbs);
+    void *src_mvh = prepRemoteMemView(remote_mbs);
+
+    for (unsigned round = 0; round < rounds; ++round) {
+        // New data in the remote buffer and zeroed local memory: only a real get of the new data
+        // can pass, never a stale or cached copy.
+        const uint64_t value = test_value + round;
+        const std::vector<uint64_t> pattern(bytes / sizeof(value), value);
+        ASSERT_EQ(cudaMemcpy(reinterpret_cast<void *>(remote_mbs[0].ptr()),
+                             pattern.data(),
+                             bytes,
+                             cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemset(reinterpret_cast<void *>(local_mbs[0].ptr()), 0, bytes), cudaSuccess);
+
+        managedValue<unsigned> mismatches;
+        managedValue<int> direct;
+        getKernel<level_t::THREAD>
+            <<<1, 1>>>(dst_mvh,
+                       src_mvh,
+                       bytes,
+                       bytes / 4,
+                       0,
+                       1,
+                       value,
+                       reinterpret_cast<const unsigned char *>(local_mbs[0].ptr()),
+                       mismatches.get(),
+                       direct.get());
+        const cudaError_t launch_status = cudaGetLastError();
+        ASSERT_EQ(launch_status, cudaSuccess) << cudaGetErrorString(launch_status);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        if (*direct.get() != 0) {
+            GTEST_SKIP() << "The remote memory is mapped, so get() never enters the proxy ring";
+        }
+        EXPECT_EQ(*mismatches.get(), 0u) << "round " << round;
+        EXPECT_EQ(local_mbs[0], remote_mbs[0]) << "round " << round;
+    }
+}
+
+TEST_P(test, getStress) {
+    if (!isProxy()) {
+        GTEST_SKIP() << "GET tests need the CPU proxy";
+    }
+    constexpr size_t chunk = 4 * 1024;
+    constexpr size_t chunks = 256;
+    constexpr size_t bytes = chunks * chunk;
+    constexpr unsigned blocks = 4;
+    constexpr unsigned threads = 128;
+    constexpr unsigned rounds = 2;
+    const std::vector<uint64_t> pattern(bytes / sizeof(test_value), test_value);
+    std::vector<memBuffer> remote_mbs;
+    remote_mbs.emplace_back(memBuffer{bytes, pattern.data()});
+    std::vector<memBuffer> local_mbs;
+    local_mbs.emplace_back(memBuffer{bytes});
+
+    void *dst_mvh = prepLocalMemView(local_mbs);
+    void *src_mvh = prepRemoteMemView(remote_mbs);
+
+    for (unsigned round = 0; round < rounds; ++round) {
+        ASSERT_EQ(cudaMemset(reinterpret_cast<void *>(local_mbs[0].ptr()), 0, bytes), cudaSuccess);
+        managedValue<unsigned> failures;
+        managedValue<int> direct;
+        getStressKernel<<<blocks, threads>>>(
+            dst_mvh, src_mvh, chunks, chunk, 4, failures.get(), direct.get());
+        const cudaError_t launch_status = cudaGetLastError();
+        ASSERT_EQ(launch_status, cudaSuccess) << cudaGetErrorString(launch_status);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        if (*direct.get() != 0) {
+            GTEST_SKIP() << "The remote memory is mapped, so get() never enters the proxy ring";
+        }
+        EXPECT_EQ(*failures.get(), 0u) << "round " << round;
+        EXPECT_EQ(local_mbs[0], remote_mbs[0]) << "round " << round;
+    }
 }
 
 TEST_P(test, deferredPutFlush) {
