@@ -15,8 +15,32 @@
  * limitations under the License.
  */
 #include "obj_test_base.h"
+#include "object/s3/aws_sdk_init.h"
+#include <aws/core/utils/stream/ResponseStream.h>
 
 namespace gtest::obj {
+
+TEST(ObjS3, GetObjectRetryRewindsResponseBuffer) {
+    nixl_s3_utils::initAWSSDK();
+    std::string buffer(8, '\0');
+    auto factory = awsS3Client::makeGetObjectStreamFactory(
+        reinterpret_cast<uintptr_t>(buffer.data()), buffer.size());
+    {
+        // The SDK can write and then parse an error body before retrying.
+        Aws::Utils::Stream::ResponseStream first(*factory);
+        auto &stream = first.GetUnderlyingStream();
+        stream << "error";
+        ASSERT_EQ(stream.get(), 'e');
+    }
+
+    Aws::Utils::Stream::ResponseStream retry(*factory);
+    auto &stream = retry.GetUnderlyingStream();
+    stream << "abcdefgh";
+    EXPECT_TRUE(stream.good());
+    EXPECT_EQ(buffer, "abcdefgh");
+    EXPECT_EQ(stream.get(), 'a');
+}
+
 /**
  * Object Plugin Unit Tests
  *
@@ -24,7 +48,7 @@ namespace gtest::obj {
  * - ObjClientTests: Runs common tests for all client types (Standard S3, S3 CRT, S3 Accel)
  * - Specialized tests: Client-specific tests (e.g., CRT threshold testing)
  *
- * All tests use a mockS3Client to simulate S3 operations without requiring AWS credentials.
+ * The parameterized tests use mockS3Client to simulate S3 operations without AWS credentials.
  */
 
 // Test configurations
