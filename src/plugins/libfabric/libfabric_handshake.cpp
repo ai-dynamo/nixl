@@ -60,6 +60,18 @@ nixlLibfabricEngine::sendHandshakeTo(const nixlLibfabricConnection &conn) const 
     nixlSerDes sd;
     sd.addBuf(NIXL_HANDSHAKE_TAG_VER, &proto_ver, sizeof(proto_ver));
     sd.addStr(NIXL_HANDSHAKE_TAG_NAME, my_name);
+    if (rail_manager_.stampsSenderIndex()) {
+        const uint8_t peer_idx = conn.agent_index_ <= static_cast<size_t>(NIXL_IMM_PEER_IDX_MAX) ?
+            static_cast<uint8_t>(conn.agent_index_) :
+            NIXL_IMM_PEER_IDX_UNKNOWN;
+        if (peer_idx == NIXL_IMM_PEER_IDX_UNKNOWN) {
+            NIXL_WARN << "Agent index " << conn.agent_index_ << " of peer '" << conn.remoteAgent_
+                      << "' exceeds the " << NIXL_IMM_PEER_IDX_MAX
+                      << " this provider can carry in the immediate data of a remote write; "
+                         "transfers from that peer cannot be attributed";
+        }
+        sd.addBuf(NIXL_HANDSHAKE_TAG_PEER_IDX, &peer_idx, sizeof(peer_idx));
+    }
     uint8_t has_conn = piggybacked_conn_info.empty() ? 0 : 1;
     sd.addBuf(NIXL_HANDSHAKE_TAG_HAS_CONN, &has_conn, sizeof(has_conn));
     if (has_conn) {
@@ -160,6 +172,19 @@ nixlLibfabricEngine::handleHandshake(const std::string &raw_payload) {
         rejectHandshake(peer_agent_name, peer_proto_ver);
         return;
     }
+    // Read in the order sendHandshakeTo() wrote: nixlSerDes matches each tag at the current
+    // offset rather than looking it up, so the sender's provider decides whether this field
+    // is present and both ends of a connection always run the same provider.
+    uint8_t my_index_at_peer = NIXL_IMM_PEER_IDX_UNKNOWN;
+    if (rail_manager_.stampsSenderIndex() &&
+        sd.getBuf(NIXL_HANDSHAKE_TAG_PEER_IDX, &my_index_at_peer, sizeof(my_index_at_peer)) !=
+            NIXL_SUCCESS) {
+        NIXL_ERROR << "Handshake from '" << peer_agent_name << "' missing '"
+                   << NIXL_HANDSHAKE_TAG_PEER_IDX
+                   << "' field, which this provider needs to attribute the peer's remote "
+                      "writes; dropping it";
+        return;
+    }
     uint8_t has_conn = 0;
     if (sd.getBuf(NIXL_HANDSHAKE_TAG_HAS_CONN, &has_conn, sizeof(has_conn)) != NIXL_SUCCESS) {
         NIXL_ERROR << "Handshake missing 'has_conn' field";
@@ -193,7 +218,7 @@ nixlLibfabricEngine::handleHandshake(const std::string &raw_payload) {
     if (!conn) {
         {
             std::lock_guard<std::mutex> plk(pending_handshake_mutex_);
-            pending_inbound_handshakes_.insert(peer_agent_name);
+            pending_inbound_handshakes_[peer_agent_name] = my_index_at_peer;
             NIXL_DEBUG << "Buffered handshake from not-yet-known peer '" << peer_agent_name
                        << "'; will apply on createAgentConnection";
         }
@@ -219,6 +244,9 @@ nixlLibfabricEngine::handleHandshake(const std::string &raw_payload) {
     } else {
         {
             std::lock_guard<std::mutex> hlk(conn->handshake_mutex_);
+            // Set before handshake_received_, so a sender released by the flag below always
+            // sees the index it must stamp.
+            conn->my_index_at_peer_ = my_index_at_peer;
             conn->handshake_received_.store(true, std::memory_order_release);
         }
         conn->handshake_cv_.notify_all();

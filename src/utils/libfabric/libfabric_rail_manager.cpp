@@ -36,6 +36,13 @@ static const std::string NUM_RAILS_TAG{"num_rails"};
 static bool
 getMemNumaNode(void *buffer, size_t &numa_node_id);
 
+static inline uint64_t
+makeTransferImmData(uint16_t xfer_id, std::optional<uint8_t> peer_idx) {
+    return peer_idx ?
+        NIXL_MAKE_IMM_DATA_WITH_PEER(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id, *peer_idx) :
+        NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id);
+}
+
 // all-rail selection policy for DRAM_SEG memory registration
 class nixlLibfabricAllRailSelectionPolicy : public nixlLibfabricRailSelectionPolicy {
 public:
@@ -410,6 +417,24 @@ nixlLibfabricRailManager::createRails(const std::vector<std::string> &efa_device
                           "registers their CUDA memory by virtual address" :
                           "keeps the dmabuf choice the topology makes");
     }
+
+    // An address from a rail of a different format is rejected with -FI_EINVAL during connection
+    // setup.
+    const uint32_t first_addr_format = rails_[0]->getRailInfo()->addr_format;
+    for (size_t i = 1; i < rails_.size(); ++i) {
+        const uint32_t addr_format = rails_[i]->getRailInfo()->addr_format;
+        if (addr_format != first_addr_format) {
+            NIXL_ERROR << "Rail " << i << " (device=" << efa_devices[i] << ") has addr_format "
+                       << addr_format << " but rail 0 (device=" << efa_devices[0] << ") has "
+                       << first_addr_format
+                       << ". All rails must share one address format, because every rail holds "
+                          "the addresses of all the others. Give "
+                       << efa_devices[i]
+                       << " an address of the same family as the other devices, or exclude it.";
+            return NIXL_ERR_BACKEND;
+        }
+    }
+
     return NIXL_SUCCESS;
 }
 
@@ -438,7 +463,8 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
     bool apply_fi_more,
     int device_id,
     bool is_cuda_vram,
-    nixlLibfabricWriteBatch *write_batch) {
+    nixlLibfabricWriteBatch *write_batch,
+    std::optional<uint8_t> peer_idx) {
     // Initialize output parameter
     submitted_count_out = 0;
 
@@ -502,11 +528,12 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
                                  device_id,
                                  is_cuda_vram,
                                  rail_id,
-                                 req);
+                                 req,
+                                 peer_idx);
             status = NIXL_SUCCESS;
         } else if (op_type == nixlLibfabricReq::WRITE) {
             // Direct post (PT OFF path)
-            uint64_t imm_data = NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id);
+            uint64_t imm_data = makeTransferImmData(xfer_id, peer_idx);
             if (write_batch) {
                 // Batched post: everything above (request pool) runs now, and the
                 // fi_writemsg calls of the FI_MORE group follow back to back under one lock.
@@ -628,10 +655,11 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
                                      device_id,
                                      is_cuda_vram,
                                      rail_id,
-                                     req);
+                                     req,
+                                     peer_idx);
                 status = NIXL_SUCCESS;
             } else if (op_type == nixlLibfabricReq::WRITE) {
-                uint64_t imm_data = NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id);
+                uint64_t imm_data = makeTransferImmData(xfer_id, peer_idx);
                 status = rails_[rail_id]->postWrite(req->local_addr,
                                                     req->chunk_size,
                                                     fi_mr_desc(req->local_mr),
@@ -706,10 +734,10 @@ nixlLibfabricRailManager::deferTransferRequest(nixlLibfabricReq::OpType op_type,
                                                int device_id,
                                                bool is_cuda_vram,
                                                size_t rail_id,
-                                               nixlLibfabricReq *req) {
-    uint64_t imm_data = (op_type == nixlLibfabricReq::WRITE) ?
-        NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id) :
-        0;
+                                               nixlLibfabricReq *req,
+                                               std::optional<uint8_t> peer_idx) {
+    uint64_t imm_data =
+        (op_type == nixlLibfabricReq::WRITE) ? makeTransferImmData(xfer_id, peer_idx) : 0;
     nixlLibfabricPostRequest pr{};
     pr.type = (op_type == nixlLibfabricReq::WRITE) ? nixlLibfabricPostRequest::WRITE :
                                                      nixlLibfabricPostRequest::READ;
