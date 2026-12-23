@@ -91,6 +91,7 @@ struct State {
     long fail_write_index = -1;
     long writes_seen = 0;
     long writes_failed = 0;
+    long writes_without_cq_data = 0;
 
     // When set, fi_senddata returns -FI_EAGAIN for the next NOTIFICATION message until
     // hold_writes writes were posted (the progress thread may post them from its queue) and every
@@ -369,6 +370,8 @@ epWritemsg(struct fid_ep *ep, const struct fi_msg_rma *msg, uint64_t flags) {
     if (remote_cq_data) {
         fail = (s.writes_seen == s.fail_write_index);
         ++s.writes_seen;
+    } else {
+        ++s.writes_without_cq_data;
     }
 
     CqEntry local;
@@ -447,6 +450,7 @@ mock_loopback_arm(long fail_write_index, long hold_writes) {
     s.fail_write_index = fail_write_index;
     s.writes_seen = 0;
     s.writes_failed = 0;
+    s.writes_without_cq_data = 0;
     s.hold_notification = hold_writes > 0;
     s.hold_writes = hold_writes;
     s.notifications_held = 0;
