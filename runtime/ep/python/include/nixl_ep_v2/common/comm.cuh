@@ -9,6 +9,7 @@
 
 #include <nixl_ep_v2/common/ptx.cuh>
 #include <nixl_ep_v2/common/layout.cuh>
+#include <nixl_ep_v2/common/nixl_channels.cuh>
 #include <nixl_ep_v2/common/nixl_transport.cuh>
 #include <nixl_ep_v2/common/topology.cuh>
 
@@ -76,40 +77,31 @@ __device__ __forceinline__ void red_add_rel_and_wait(const nixl::NIXLTransport& 
         }, start_clock);
 }
 
-// Channel 0 for notify warps and mapped-only or one-channel contexts; otherwise stripe over the fixed launch grid.
-template <int kNumLaunchSMs, int kNumChannelsPerSM, bool kWithNotifyWarps = false>
-__device__ __forceinline__ int get_channel_idx(int sm_idx, int channel_in_sm_idx,
-                                               int num_channels, bool is_notify_warp = false) {
-    if (num_channels <= 1)
-        return 0;
-
-    // The notify warp always use 1 SM and 1 channel
-    if (is_notify_warp)
-        return 0;
-
-    // Data channels
-    constexpr int kChannelStartIdx = static_cast<int>(kWithNotifyWarps);
-    const int num_available_channels = num_channels - kChannelStartIdx;
-    if (kNumLaunchSMs <= num_available_channels) {
-        // A single SM uses an entire channel
-        // e.g., 3 SMs and 10 channels
-        // SM 0: 0 3 6 9
-        // SM 1: 1 4 7
-        // SM 2: 2 5 8
-        const int num_channels_in_sm = (num_available_channels / kNumLaunchSMs) + (sm_idx < (num_available_channels % kNumLaunchSMs));
-        return kChannelStartIdx + sm_idx + (channel_in_sm_idx % num_channels_in_sm) * kNumLaunchSMs;
-    } else {
-        // All SMs share all channels
-        const auto global_channel_idx = sm_idx * kNumChannelsPerSM + channel_in_sm_idx;
-        return kChannelStartIdx + (global_channel_idx % num_available_channels);
+// One warp per QP advances the polling indices before the dispatch or combine entry barrier.
+template <int kNumNotifyWarps, int kNumScaleoutWarps, int kNumMaxScaleupRanks>
+__device__ __forceinline__ void advance_signal_cursors(const nixl::NIXLTransport& transport,
+                                                       const topology::EPTopology& topo,
+                                                       const int sm_idx, const int warp_idx, const int lane_idx, const int num_active_sms) {
+    const auto& ctx = transport.ctx;
+    if (warp_idx >= kNumNotifyWarps + kNumScaleoutWarps) {
+        const int forward_warp_idx = warp_idx - kNumNotifyWarps - kNumScaleoutWarps;
+        if (owns_signal_cursor(sm_idx, forward_warp_idx, num_active_sms, ctx.num_channels - 1)) {
+            if (lane_idx != topo.scaleout_rank_idx and topo.is_scaleout_active(lane_idx)) {
+                const int peer_id = topology::scaleout_peer<kNumMaxScaleupRanks>(topo, lane_idx);
+                auto* state = &topo.completion_usage[peer_id * ctx.num_channels + transport.channel];
+                if (state->consumed != 0) {
+                    state->start_ci += state->consumed;
+                    state->consumed = 0;
+                }
+            }
+        }
     }
 }
 
 enum class Leg { kScaleup, kScaleout };
 
-// One leg of the per-peer barrier, run by the calling block: thread `t` arrives on peer position `t` of the leg (a scale-up
-// position of our domain, or a domain at our position) by incrementing the peer's arrival word for us, then
-// waits until our word for the peer reaches the same count. Masked peers are skipped; nothing is reset on a mask change (a connect restarts a pair's words, host side).
+// Visit peer positions in ascending order so the first group can finish before higher positions need their replies.
+// Mask changes preserve each pair's counters. Reconnecting resets them on the host.
 template <int kNumThreads, int64_t kNumTimeoutCycles, int kTag, int kNumMaxScaleupRanks,
           bool kWaitForLocalCompletion = false>
 __device__ __forceinline__ void peer_barrier_leg_rt(const nixl::NIXLTransport& transport,
@@ -119,8 +111,7 @@ __device__ __forceinline__ void peer_barrier_leg_rt(const nixl::NIXLTransport& t
     const bool scaleout_leg = leg == Leg::kScaleout;
     const int my_world_rank = transport.ctx.world_rank;
     const int num_ranks = scaleout_leg ? topo.num_scaleout_ranks : topo.num_scaleup_ranks;
-    EP_STATIC_ASSERT(kNumMaxScaleupRanks <= kNumThreads and topology::kNumMaxScaleoutRanksCap <= kNumThreads, "Insufficient threads for one arrival per peer");
-    if (thread_idx < num_ranks) {
+    for (; thread_idx < num_ranks; thread_idx += kNumThreads) {
         const bool active = scaleout_leg ? topo.is_scaleout_active(thread_idx) : topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, thread_idx);
         const int world_rank = scaleout_leg ?
             topology::scaleout_peer<kNumMaxScaleupRanks>(topo, thread_idx) :

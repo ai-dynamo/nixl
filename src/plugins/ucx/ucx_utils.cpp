@@ -81,8 +81,8 @@ get_ucx_backend_common_options() {
     params.emplace(nixl_ucx_err_handling_param_name, ucx_err_mode_to_string(ucx_err_mode()));
     params.emplace(nixl_ucx_vram_memtype_hint_param_name,
                    ucx_vram_memtype_hint_to_string(nixl_ucx_vram_memtype_hint_t::AUTO));
-    params.emplace(nixl_ucx_num_device_channels_param_name,
-                   std::to_string(nixl_ucx_default_num_device_channels));
+    params.emplace(nixl_ucx_num_device_channels_param_name, "");
+    params.emplace(nixl_ucx_max_notif_per_channel_param_name, "");
     return params;
 }
 
@@ -613,7 +613,8 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
                                bool prog_thread,
                                unsigned long num_workers,
                                nixl_thread_sync_t sync_mode,
-                               size_t num_device_channels,
+                               std::optional<size_t> num_device_channels,
+                               std::optional<uint32_t> max_notif_per_channel,
                                const std::string &engine_config,
                                const std::string &name,
                                nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy,
@@ -677,8 +678,17 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
     config.modify("RC_FENCE", "none");
 
     if (!required_device_type && ucpVersion_ >= UCP_VERSION(1, 21)) {
-        config.modify("RC_GDA_NUM_CHANNELS", std::to_string(num_device_channels));
+        if (num_device_channels) {
+            config.modifyAlways("RC_GDA_NUM_CHANNELS", std::to_string(*num_device_channels));
+        } else {
+            config.modify("RC_GDA_NUM_CHANNELS",
+                          std::to_string(nixl_ucx_default_num_device_channels));
+        }
         config.modify("MAX_HCA_PER_GPU", "auto");
+    }
+
+    if (!required_device_type && ucpVersion_ >= UCP_VERSION(1, 24) && max_notif_per_channel) {
+        config.modifyAlways("RC_GDA_MAX_NOTIF_PER_CHANNEL", std::to_string(*max_notif_per_channel));
     }
 
     if (ucpVersion_ >= UCP_VERSION(1, 22)) {

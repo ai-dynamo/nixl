@@ -39,7 +39,7 @@ buffer::buffer(bool allow_multiple_reduction,
                int num_experts_per_rank, int num_launch_sms,
                int num_max_tokens_per_rank, int hidden, int num_topk,
                int num_zero_copy_slots):
-    zero_copy_num_max_tokens(num_max_tokens_per_rank),
+    token_capacity_per_rank(num_max_tokens_per_rank),
     explicitly_destroy(explicitly_destroy),
     comm_stream(get_global_comm_stream()),
     allow_multiple_reduction(allow_multiple_reduction),
@@ -76,15 +76,24 @@ buffer::buffer(bool allow_multiple_reduction,
     EP_HOST_ASSERT(buffer_sizes.arena_bytes() > 0);
     NIXL_DEBUG << "Initializing NIXL runtime ep buffer with " << num_bytes << " bytes at world rank " << world_rank;
 
+    const auto required_notifs = max_num_scaleout_ranks > 1 ?
+        required_notif_per_channel(num_max_tokens_per_rank, num_launch_sms, num_nixl_channels) : 0;
+
     // One symmetric region includes the output slots so peers can address them over NVLink.
     this->nixl_context = std::make_shared<nixl::NIXLEPContext>(
         agent_name_prefix + "_" + std::to_string(world_rank), world_rank, max_num_ranks,
-        max_num_scaleup_ranks, num_workspace_bytes + num_bytes, num_nixl_channels);
+        max_num_scaleup_ranks, num_workspace_bytes + num_bytes, num_nixl_channels, required_notifs);
     workspace = this->nixl_context->region_base();
 
     // Topology descriptor (`EPTopology`); Python derives its mode from the active domains.
     topology_tensor = torch::empty({static_cast<int64_t>(sizeof(topology::EPTopology))},
                                    torch::TensorOptions().dtype(torch::kByte).device(torch::kCUDA));
+
+    if (max_num_scaleout_ranks > 1) {
+        completion_usage_tensor = torch::empty({max_num_ranks, num_nixl_channels, static_cast<int64_t>(sizeof(topology::CompletionUsageState))},
+                                               topology_tensor.options());
+        token_result_imm_completions = torch::empty({token_capacity_per_rank}, topology_tensor.options());
+    }
 
     // Fixed device addresses let captured kernels use a newly activated rank mapping.
     rank_mapping_tensor = torch::empty({2, max_num_ranks}, torch::TensorOptions().dtype(torch::kInt).device(torch::kCUDA));
@@ -149,6 +158,8 @@ void buffer::destroy() noexcept {
     warn_cuda_cleanup("free host workspace", cudaFreeHost(host_workspace));
     host_workspace = nullptr;
     profile_storage = torch::Tensor();
+    completion_usage_tensor = torch::Tensor();
+    token_result_imm_completions = torch::Tensor();
 
     // Cannot use anymore
     destroyed = true;
@@ -212,6 +223,8 @@ topology::EPTopology buffer::make_topology(int mode, uint32_t scaleout_mask, con
     next.scaleout_mask = scaleout_mask;
     next.scaleup_mask = scaleup_mask;
     next.transport = nixl_context->get_device_context_ptr();
+    next.completion_usage = completion_usage_tensor.defined() ?
+        static_cast<topology::CompletionUsageState*>(completion_usage_tensor.data_ptr()) : nullptr;
     EP_HOST_ASSERT((mode == topology::kModeHybrid or next.num_active_scaleout_ranks() == 1) and
                    "Direct mode needs exactly one active NVLink domain");
 
@@ -313,6 +326,11 @@ void buffer::connect_ranks(const std::vector<int>& world_ranks, const std::vecto
     for (const int wr: world_ranks) {
         if (nixl_context->is_connected(wr))
             EP_HOST_UNREACHABLE(absl::StrFormat("Rank %d: world rank %d is this rank or already connected", nixl_context->world_rank, wr));
+        // A fresh peer endpoint starts its completion queue at zero, including when a world rank is replaced.
+        if (completion_usage_tensor.defined()) {
+            const auto row_bytes = completion_usage_tensor.stride(0);
+            CUDA_RUNTIME_CHECK(cudaMemsetAsync(completion_usage_tensor.data_ptr<uint8_t>() + wr * row_bytes, 0, row_bytes, stream));
+        }
         CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_peer_barrier_signal_ptr(wr), 0, sizeof(int64_t), stream));
         CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_peer_barrier_expected_ptr(wr), 0, sizeof(int64_t), stream));
         CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_dispatch_arrived_epoch_ptr(wr), 0, sizeof(int64_t), stream));
@@ -598,6 +616,8 @@ buffer::dispatch(const torch::Tensor& x,
                    "An FP8-capacity buffer requires one-byte dispatch activations; construct with use_fp8_dispatch=False for BF16");
     EP_HOST_ASSERT((x.size(1) * x.element_size()) % sizeof(int4) == 0);
     EP_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
+    EP_HOST_ASSERT(num_max_tokens_per_rank <= token_capacity_per_rank and
+                   "Dispatch `num_max_tokens_per_rank` exceeds the constructor limit");
 
     // Check SF stuffs
     int num_sf_packs = 0;
@@ -666,8 +686,7 @@ buffer::dispatch(const torch::Tensor& x,
         zero_copy_rows, num_hidden_bytes, num_sf_packs, num_topk,
         zero_copy_base + zero_copy_slot * buffer_sizes.zero_copy_slot_bytes);
     const bool use_zero_copy_slot = allow_zero_copy and buffer_sizes.num_zero_copy_slots > 0 and
-        num_tokens > kNumZeroCopyThreshold and num_max_tokens_per_rank <= zero_copy_num_max_tokens and
-        not do_expand and expert_alignment == 1 and not use_tma_aligned_col_major_sf and
+        num_tokens > kNumZeroCopyThreshold and not do_expand and expert_alignment == 1 and not use_tma_aligned_col_major_sf and
         zero_copy_layout.get_num_bytes() <= buffer_sizes.zero_copy_slot_bytes;
     auto zero_copy_enabled = std::optional<torch::Tensor>();
     layout::ZeroCopyDispatch zero_copy;
@@ -697,7 +716,7 @@ buffer::dispatch(const torch::Tensor& x,
     const int num_smem_bytes = jit::device_runtime->get_num_smem_bytes();
     const int num_channels_per_sm = get_num_channels_per_sm(
         hidden, num_hidden_bytes, num_sf_packs, num_topk, max_num_ranks * num_experts_per_rank,
-        max_num_ranks, num_smem_bytes, prefer_overlap_with_compute);
+        max_num_ranks, num_smem_bytes, prefer_overlap_with_compute, max_num_scaleout_ranks, num_launch_sms);
     NIXL_DEBUG << "NIXL runtime ep buffer uses " << num_channels_per_sm << " channels per SM";
     const int num_channels = num_launch_sms * num_channels_per_sm;
 
@@ -708,7 +727,7 @@ buffer::dispatch(const torch::Tensor& x,
     const int64_t max_linked_list_len = needs_forwarding ? static_cast<int64_t>(num_channels) *
         (static_cast<int64_t>(max_num_scaleout_ranks) * num_max_tokens_per_channel + 1) : 0;
 
-    // Forwarded token [channel, token]: source rank/token (0), chunk-end flag (1),
+    // Forwarded token [channel, token]: source rank/token (0), reserved (1),
     // top-k scale-up peers (2:2+topk), then their destination slots (2+topk:).
     const auto num_max_forwarded_tokens = needs_forwarding ? topo.num_scaleout_ranks * num_max_tokens_per_channel + 1 : 0;
     const auto num_forward_metadata_dims = 2 + num_topk * 2;
@@ -985,7 +1004,7 @@ buffer::combine(const torch::Tensor& x,
     EP_HOST_ASSERT(num_psum_slots == max_num_scaleup_ranks + 1);
     EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank.is_cuda() and psum_num_recv_tokens_per_scaleup_rank.is_contiguous());
     EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank.scalar_type() == torch::kInt);
-    EP_HOST_ASSERT(num_combined_tokens <= num_max_tokens_per_rank);
+    EP_HOST_ASSERT(num_combined_tokens <= num_max_tokens_per_rank and num_max_tokens_per_rank <= token_capacity_per_rank);
 
     // Check metadata
     // For reduction mode, `num_reduced_tokens` means the number of unexpanded tokens
@@ -1084,6 +1103,7 @@ buffer::combine(const torch::Tensor& x,
     stream_control_before_epilogue(previous_event_before_epilogue);
     launch_combine_reduce_epilogue(combined_x.data_ptr(),
                                    combined_topk_idx.data_ptr<topk_idx_t>(),
+                                   token_result_imm_completions.defined() ? token_result_imm_completions.data_ptr<uint8_t>() : nullptr,
                                    num_combined_tokens, num_max_tokens_per_rank,
                                    hidden,
                                    num_experts_per_rank, num_topk,

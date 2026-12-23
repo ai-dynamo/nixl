@@ -182,12 +182,21 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
     }
     numSharedWorkers_ = num_workers - num_dedicated_workers;
 
-    const size_t num_device_channels =
-        nixl::getBackendParamDefaulted(custom_params,
-                                       std::string(nixl_ucx_num_device_channels_param_name),
-                                       nixl_ucx_default_num_device_channels);
-    if (num_device_channels == 0) {
-        nixl::throwRuntimeError(nixl_ucx_num_device_channels_param_name, " must be at least 1");
+    std::optional<size_t> num_device_channels;
+    if (const auto opt = nixl::getBackendParamOptional<std::string>(
+            custom_params, std::string(nixl_ucx_num_device_channels_param_name));
+        opt && !opt->empty()) {
+        num_device_channels = nixl::config::configTraits<size_t>::convert(*opt);
+        if (*num_device_channels == 0) {
+            nixl::throwRuntimeError(nixl_ucx_num_device_channels_param_name, " must be at least 1");
+        }
+    }
+
+    std::optional<uint32_t> max_notif_per_channel;
+    if (const auto opt = nixl::getBackendParamOptional<std::string>(
+            custom_params, std::string(nixl_ucx_max_notif_per_channel_param_name));
+        opt && !opt->empty()) {
+        max_notif_per_channel = nixl::config::configTraits<uint32_t>::convert(*opt);
     }
 
     nixl_ucx_vram_memtype_hint_t vram_memtype_hint_policy = nixl_ucx_vram_memtype_hint_t::AUTO;
@@ -211,6 +220,7 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
                                           num_workers,
                                           sync_mode,
                                           num_device_channels,
+                                          max_notif_per_channel,
                                           engine_config,
                                           localAgent,
                                           vram_memtype_hint_policy,
