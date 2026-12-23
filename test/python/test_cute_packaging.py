@@ -186,3 +186,44 @@ def test_libnvvm_keeps_pointer_alignment():
     )
     body = "  %v = load i32, ptr %p, align 16\n  ret ptr %p\n}\n"
     assert clean_ir(signature + " align 2 {\n" + body) == signature + " {\n" + body
+
+
+def test_libnvvm_removes_only_bare_llvm22_optimization_attribute():
+    clean_ir = runpy.run_path(str(ROOT / "src/bindings/cute/build.py"))["clean_ir"]
+    text = (
+        'attributes #8 = { nocreateundeforpoison nounwind "message"="keep nocreateundeforpoison text" }\n'
+        "attributes #9 = { nocreateundeforpoison_extra nounwind }\n"
+        "@nocreateundeforpoison = external global i8\n"
+    )
+    expected = (
+        'attributes #8 = {  nounwind "message"="keep nocreateundeforpoison text" }\n'
+        "attributes #9 = { nocreateundeforpoison_extra nounwind }\n"
+        "@nocreateundeforpoison = external global i8\n"
+    )
+    assert clean_ir(text) == expected
+
+
+@pytest.mark.parametrize("major", [21, 22])
+def test_cute_build_checks_selected_assembler(tmp_path, major):
+    assembler = tmp_path / "llvm-as"
+    assembler.write_text(f'#!/bin/sh\nprintf "LLVM version {major}.1.8\\n"\n')
+    assembler.chmod(0o755)
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "src/bindings/cute/build.py"),
+            "--ucx",
+            str(tmp_path),
+            "--arch",
+            "test",
+            "--llvm-as",
+            str(assembler),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    if major == 21:
+        assert "UCX device development headers are required" in result.stderr
+    else:
+        assert "--llvm-as requires LLVM 21" in result.stderr
