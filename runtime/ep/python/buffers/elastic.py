@@ -12,10 +12,10 @@ import torch
 import torch.distributed as dist
 
 from .. import _C
-from .._C import EventHandle
+from .._C import EventHandle, _BufferConfig
 from ..utils.envs import check_torch_deterministic
 from ..utils.event import EventOverlap
-from ._base import _BufferBase, _RuntimeArgs
+from ._base import _BufferBase
 from .handle import EPHandle
 
 
@@ -117,6 +117,8 @@ class ElasticBuffer(_BufferBase):
                 Hybrid-capable buffers accept 2–64 and reserve channel 0 for control traffic.
                 Must match across peers, including joiners. Overrides UCX channel settings.
         """
+        self._use_fp8_dispatch = use_fp8_dispatch
+        self._num_zero_copy_slots = num_zero_copy_slots
         super().__init__(
             world_rank,
             max_num_scaleout_ranks,
@@ -125,7 +127,6 @@ class ElasticBuffer(_BufferBase):
             hidden,
             num_experts_per_rank,
             num_topk,
-            use_fp8_dispatch=use_fp8_dispatch,
             deterministic=deterministic,
             allow_multiple_reduction=allow_multiple_reduction,
             prefer_overlap_with_compute=prefer_overlap_with_compute,
@@ -138,8 +139,10 @@ class ElasticBuffer(_BufferBase):
             num_channels=num_channels,
         )
 
-    def create_runtime(self, args: _RuntimeArgs):
-        return _C.ElasticBuffer(*args, _C.BufferRole.REGULAR, 0, 0)
+    def create_runtime(self, config: _BufferConfig):
+        return _C.ElasticBuffer(
+            config, self._use_fp8_dispatch, self._num_zero_copy_slots
+        )
 
     @staticmethod
     def get_buffer_size_hint(
@@ -169,16 +172,17 @@ class ElasticBuffer(_BufferBase):
         Returns:
             size: the total buffer size in bytes (2 MB-aligned, excluding workspace).
         """
-        return ElasticBuffer._get_buffer_size_hint(
+        ElasticBuffer._validate_buffer_size_options(num_topk, num_zero_copy_slots)
+        shape = _C._BufferShape(
             max_num_scaleout_ranks,
             max_num_scaleup_ranks,
             num_max_tokens_per_rank,
             hidden,
             num_topk,
-            use_fp8_dispatch=use_fp8_dispatch,
-            allow_multiple_reduction=allow_multiple_reduction,
-            num_zero_copy_slots=num_zero_copy_slots,
-            role_args=(_C.BufferRole.REGULAR, 0, 0),
+            allow_multiple_reduction,
+        )
+        return _C.ElasticBuffer.get_buffer_size_hint(
+            shape, use_fp8_dispatch, num_zero_copy_slots
         )
 
     def connect_ranks(
@@ -339,25 +343,34 @@ class ElasticBuffer(_BufferBase):
         if num_max_tokens_per_rank <= 0:
             raise ValueError("Token bucket must be positive")
 
-        return self._dispatch(
+        result = self.runtime.dispatch(
             x,
             sf,
             topk_idx,
             topk_weights,
-            num_max_tokens_per_rank=num_max_tokens_per_rank,
-            expert_alignment=expert_alignment,
-            do_expand=do_expand,
-            cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
-            previous_event=previous_event,
-            previous_event_before_epilogue=previous_event_before_epilogue,
-            async_with_compute_stream=async_with_compute_stream,
-            allocate_on_comm_stream=allocate_on_comm_stream,
-            do_handle_copy=do_handle_copy,
-            do_cpu_sync=do_cpu_sync,
-            do_zero_padding=do_zero_padding,
-            use_tma_aligned_col_major_sf=use_tma_aligned_col_major_sf,
-            allow_zero_copy=not self.deterministic,
-            zero_copy_slot=zero_copy_slot,
+            cumulative_local_expert_recv_stats,
+            num_max_tokens_per_rank,
+            expert_alignment,
+            _C._StreamOptions(
+                previous_event,
+                previous_event_before_epilogue,
+                async_with_compute_stream,
+                allocate_on_comm_stream,
+            ),
+            do_handle_copy,
+            do_cpu_sync,
+            do_expand,
+            do_zero_padding,
+            use_tma_aligned_col_major_sf,
+            not self.deterministic,
+            zero_copy_slot,
+        )
+        return self._finish_dispatch(
+            result,
+            do_expand,
+            expert_alignment,
+            num_max_tokens_per_rank,
+            async_with_compute_stream,
         )
 
     def combine(
@@ -401,14 +414,23 @@ class ElasticBuffer(_BufferBase):
             raise ValueError("Token bucket must be positive")
         check_torch_deterministic()
 
-        return self._combine(
+        output, event = self.runtime.combine(
             x,
-            handle,
-            bias,
-            previous_event=previous_event,
-            previous_event_before_epilogue=previous_event_before_epilogue,
-            async_with_compute_stream=async_with_compute_stream,
-            allocate_on_comm_stream=allocate_on_comm_stream,
-            recv_count_is_exact=handle._recv_count_is_exact,
-            out=out,
+            *self._unpack_bias(bias),
+            handle.recv_src_metadata,
+            handle.topk_idx,
+            handle.psum_num_recv_tokens_per_scaleup_rank,
+            handle.token_metadata_at_forward,
+            handle.channel_linked_list,
+            handle._recv_count_is_exact,
+            handle.num_max_tokens_per_rank,
+            _C._StreamOptions(
+                previous_event,
+                previous_event_before_epilogue,
+                async_with_compute_stream,
+                allocate_on_comm_stream,
+            ),
+            handle.do_expand,
+            out,
         )
+        return output, EventOverlap(event)

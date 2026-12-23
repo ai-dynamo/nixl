@@ -7,53 +7,22 @@
 # SPDX-License-Identifier: MIT AND Apache-2.0
 
 from enum import Enum
-from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.distributed as dist
 
 from .. import _C
-from .._C import EventHandle
+from .._C import EventHandle, _BufferConfig
 from ..utils.envs import check_torch_deterministic
 from ..utils.event import EventOverlap
-from ._base import _BufferBase, _RuntimeArgs
+from ._base import _BufferBase
 from .handle import EPHandle
 
 
 class _AFDRole(str, Enum):
     ATTENTION = "attention"
     FFN = "ffn"
-
-
-class _DispatchLayout(NamedTuple):
-    dtype: torch.dtype
-    cols: int
-    scale_dtype: Optional[torch.dtype] = None
-    scale_cols: int = 0
-
-    @property
-    def quantized(self) -> bool:
-        return self.dtype != torch.bfloat16
-
-
-def _resolve_dispatch_layout(hidden: int, dispatch_format: str) -> _DispatchLayout:
-    if hidden <= 0 or hidden % 256:
-        raise ValueError("AFD requires hidden divisible by 256")
-    if dispatch_format == "bf16":
-        return _DispatchLayout(torch.bfloat16, hidden)
-    if dispatch_format == "fp8":
-        return _DispatchLayout(
-            torch.float8_e4m3fn, hidden, torch.float32, hidden // 128
-        )
-    if dispatch_format == "fp8_ue8m0":
-        return _DispatchLayout(
-            torch.float8_e4m3fn, hidden, torch.int32, (hidden + 511) // 512
-        )
-    if dispatch_format == "fp8_unscaled":
-        return _DispatchLayout(torch.float8_e4m3fn, hidden)
-    if dispatch_format == "nvfp4":
-        return _DispatchLayout(torch.uint8, hidden // 2, torch.int32, hidden // 64)
-    raise ValueError(f"Unsupported AFD dispatch format: {dispatch_format!r}")
 
 
 def _validate_afd_records(peers, mapping, max_positions):
@@ -82,54 +51,25 @@ class _AFDBufferBase(_BufferBase):
     def __init__(self, *, dispatch_format: str, max_peer_ranks: int, **kwargs):
         self._dispatch_format = dispatch_format
         self._max_peer_ranks = max_peer_ranks
-        self._layout = _resolve_dispatch_layout(kwargs["hidden"], dispatch_format)
         self._afd_configured = False
         self._afd_roles: Dict[int, _AFDRole] = {}
-        super().__init__(
-            use_fp8_dispatch=self._layout.quantized, num_zero_copy_slots=0, **kwargs
-        )
+        super().__init__(num_zero_copy_slots=0, **kwargs)
 
     @classmethod
     def _role_args(cls, max_num_ranks: int, max_peer_ranks: int):
         limit = max_num_ranks - 1
         if type(max_peer_ranks) is not int:
             raise TypeError("AFD rank limit must be an integer")
-        if not 1 <= max_peer_ranks <= limit:
-            raise ValueError("AFD role bounds must leave space for each role")
         if cls._role == _AFDRole.ATTENTION:
-            return _C.BufferRole.ATTENTION, limit, max_peer_ranks
-        return _C.BufferRole.FFN, max_peer_ranks, limit
+            return _C.AFDRole.ATTENTION, limit, max_peer_ranks
+        return _C.AFDRole.FFN, max_peer_ranks, limit
 
-    def create_runtime(self, args: _RuntimeArgs):
-        role_args = self._role_args(
-            args.max_num_scaleout_ranks * args.max_num_scaleup_ranks,
+    def create_runtime(self, config: _BufferConfig):
+        role, attention, ffn = self._role_args(
+            self.max_num_scaleout_ranks * self.max_num_scaleup_ranks,
             self._max_peer_ranks,
         )
-        self._prepare_dispatch(args.hidden, args.num_topk)
-        return _C.ElasticBuffer(*args, *role_args)
-
-    def _prepare_dispatch(self, hidden: int, num_topk: int) -> None:
-        self._afd_empty_x = torch.empty(
-            (0, self._layout.cols if self._role == _AFDRole.FFN else hidden),
-            dtype=self._layout.dtype if self._role == _AFDRole.FFN else torch.bfloat16,
-            device="cuda",
-        )
-        if self._role == _AFDRole.FFN:
-            self._afd_empty_sf = (
-                torch.empty(
-                    (0, self._layout.scale_cols),
-                    dtype=self._layout.scale_dtype,
-                    device="cuda",
-                )
-                if self._layout.scale_dtype is not None
-                else None
-            )
-            self._afd_empty_ids = torch.empty(
-                (0, num_topk), dtype=_C.topk_idx_t, device="cuda"
-            )
-            self._afd_empty_weights = torch.empty(
-                (0, num_topk), dtype=torch.float32, device="cuda"
-            )
+        return _C.AFDBuffer(config, role, self._dispatch_format, attention, ffn)
 
     @classmethod
     def _get_afd_buffer_size_hint(
@@ -143,25 +83,24 @@ class _AFDBufferBase(_BufferBase):
         max_peer_ranks: int,
         allow_multiple_reduction: bool,
     ) -> int:
-        layout = _resolve_dispatch_layout(hidden, dispatch_format)
-        return cls._get_buffer_size_hint(
+        cls._validate_buffer_size_options(num_topk, num_zero_copy_slots=0)
+        shape = _C._BufferShape(
             max_num_scaleout_ranks,
             max_num_scaleup_ranks,
             num_max_tokens_per_rank,
             hidden,
             num_topk,
-            use_fp8_dispatch=layout.quantized,
-            allow_multiple_reduction=allow_multiple_reduction,
-            num_zero_copy_slots=0,
-            role_args=cls._role_args(
-                max_num_scaleout_ranks * max_num_scaleup_ranks, max_peer_ranks
-            ),
+            allow_multiple_reduction,
+        )
+        role, attention, ffn = cls._role_args(
+            max_num_scaleout_ranks * max_num_scaleup_ranks, max_peer_ranks
+        )
+        return _C.AFDBuffer.get_buffer_size_hint(
+            shape, role, dispatch_format, attention, ffn
         )
 
     def _afd_dispatch_channels(self):
-        return self.runtime.get_afd_dispatch_channels(
-            self._layout.cols * self._layout.dtype.itemsize, self._layout.scale_cols
-        )
+        return self.runtime.get_afd_dispatch_channels()
 
     def connect_ranks(
         self,
@@ -212,9 +151,7 @@ class _AFDBufferBase(_BufferBase):
         ffn = sorted(
             rank for rank, role in self._afd_roles.items() if role == _AFDRole.FFN
         )
-        self._update_topology(
-            active_ranks=active_ranks, attention_ranks=attention, ffn_ranks=ffn
-        )
+        self._update_topology(active_ranks=active_ranks, rosters=(attention, ffn))
         self._afd_configured = True
 
     def _require_activation(self) -> None:
@@ -368,56 +305,25 @@ class AFDAttentionBuffer(_AFDBufferBase):
         """
         self._require_activation()
         x, sf = x if isinstance(x, tuple) else (x, None)
-        if (
-            x.dtype != self._layout.dtype
-            or x.ndim != 2
-            or x.shape[1] != self._layout.cols
-        ):
-            raise ValueError(
-                "AFD activations must match the configured dispatch format"
-            )
-        if self._layout.scale_dtype is not None and sf is None:
-            raise ValueError(
-                "This AFD dispatch format requires a pair of activations and scales"
-            )
-        if sf is not None and self._dispatch_format == "nvfp4":
-            if (
-                sf.dtype not in (torch.float8_e4m3fn, torch.uint8)
-                or not sf.is_contiguous()
-                or sf.shape != (len(x), self._layout.scale_cols * 4)
-                or sf.storage_offset() % 4
-            ):
-                raise ValueError(
-                    "NVFP4 scales require aligned contiguous e4m3 or uint8 blocks of 16 channels"
-                )
-            sf = sf.view(torch.int32)
-        if sf is not None and (
-            sf.dtype != self._layout.scale_dtype
-            or sf.shape != (len(x), self._layout.scale_cols)
-            or sf.device != x.device
-            or not sf.is_contiguous()
-        ):
-            raise ValueError(
-                "AFD scales must match the configured dispatch format and device"
-            )
         bucket = self._resolve_dispatch_bucket(
-            num_max_tokens_per_rank, expert_alignment, len(x)
+            num_max_tokens_per_rank, expert_alignment, x.size(0) if x.ndim else 0
         )
-        _, _, _, handle, event = self._dispatch(
+        fields, event = self.runtime.dispatch_send(
             x,
             sf,
             topk_idx,
             topk_weights,
-            num_max_tokens_per_rank=bucket,
-            expert_alignment=expert_alignment,
-            do_expand=do_expand,
-            do_handle_copy=do_handle_copy,
-            sort_received=False,
-            previous_event=previous_event,
-            async_with_compute_stream=async_with_compute_stream,
-            allocate_on_comm_stream=allocate_on_comm_stream,
+            bucket,
+            expert_alignment,
+            do_expand,
+            do_handle_copy,
+            _C._StreamOptions(
+                previous_event, None, async_with_compute_stream, allocate_on_comm_stream
+            ),
         )
-        return handle, event
+        return EPHandle(do_expand, expert_alignment, bucket, *fields), EventOverlap(
+            event
+        )
 
     def combine_recv(
         self,
@@ -448,17 +354,22 @@ class AFDAttentionBuffer(_AFDBufferBase):
         """
         self._require_activation()
         self._validate_combine_handle(handle)
-        output, event = self._combine(
-            self._afd_empty_x,
-            handle,
-            bias,
-            recv_count_is_exact=True,
-            previous_event=previous_event,
-            previous_event_before_epilogue=previous_event_before_epilogue,
-            async_with_compute_stream=async_with_compute_stream,
-            allocate_on_comm_stream=allocate_on_comm_stream,
+        output, event = self.runtime.combine_recv(
+            handle.topk_idx,
+            handle.psum_num_recv_tokens_per_scaleup_rank,
+            handle.token_metadata_at_forward,
+            handle.channel_linked_list,
+            handle.num_max_tokens_per_rank,
+            handle.do_expand,
+            *self._unpack_bias(bias),
+            _C._StreamOptions(
+                previous_event,
+                previous_event_before_epilogue,
+                async_with_compute_stream,
+                allocate_on_comm_stream,
+            ),
         )
-        return output, None, event
+        return output, None, EventOverlap(event)
 
 
 class AFDFFNBuffer(_AFDBufferBase):
@@ -601,22 +512,24 @@ class AFDFFNBuffer(_AFDBufferBase):
         bucket = self._resolve_dispatch_bucket(
             num_max_tokens_per_rank, expert_alignment
         )
-        return self._dispatch(
-            self._afd_empty_x,
-            self._afd_empty_sf,
-            self._afd_empty_ids,
-            self._afd_empty_weights if with_weights else None,
-            num_max_tokens_per_rank=bucket,
-            expert_alignment=expert_alignment,
-            do_expand=do_expand,
-            do_cpu_sync=do_cpu_sync,
-            cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
-            do_zero_padding=do_zero_padding,
-            use_tma_aligned_col_major_sf=use_tma_aligned_col_major_sf,
-            previous_event=previous_event,
-            previous_event_before_epilogue=previous_event_before_epilogue,
-            async_with_compute_stream=async_with_compute_stream,
-            allocate_on_comm_stream=allocate_on_comm_stream,
+        result = self.runtime.dispatch_recv(
+            with_weights,
+            do_cpu_sync,
+            do_expand,
+            bucket,
+            expert_alignment,
+            cumulative_local_expert_recv_stats,
+            do_zero_padding,
+            use_tma_aligned_col_major_sf,
+            _C._StreamOptions(
+                previous_event,
+                previous_event_before_epilogue,
+                async_with_compute_stream,
+                allocate_on_comm_stream,
+            ),
+        )
+        return self._finish_dispatch(
+            result, do_expand, expert_alignment, bucket, async_with_compute_stream
         )
 
     def combine_send(
@@ -651,13 +564,17 @@ class AFDFFNBuffer(_AFDBufferBase):
                 "Apply routing weights to BF16 replies before combine_send"
             )
         self._validate_combine_handle(handle)
-        _, event = self._combine(
+        event = self.runtime.combine_send(
             x,
-            handle,
-            None,
-            recv_count_is_exact=handle._recv_count_is_exact,
-            previous_event=previous_event,
-            async_with_compute_stream=async_with_compute_stream,
-            allocate_on_comm_stream=allocate_on_comm_stream,
+            handle.recv_src_metadata,
+            handle.psum_num_recv_tokens_per_scaleup_rank,
+            handle.token_metadata_at_forward,
+            handle.channel_linked_list,
+            handle._recv_count_is_exact,
+            handle.num_max_tokens_per_rank,
+            _C._StreamOptions(
+                previous_event, None, async_with_compute_stream, allocate_on_comm_stream
+            ),
+            handle.do_expand,
         )
-        return event
+        return EventOverlap(event)

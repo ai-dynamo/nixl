@@ -171,7 +171,9 @@ py.extension_module(
     v2_ext_name,
     [
         'csrc/python_api.cpp',
-        'csrc/elastic/buffer.cpp',
+        'csrc/elastic/buffer_base.cpp',
+        'csrc/elastic/elastic_buffer.cpp',
+        'csrc/elastic/afd_buffer.cpp',
         'csrc/kernels/backend/nixl.cpp',
         'csrc/kernels/backend/nixl_device.cu',
     ],

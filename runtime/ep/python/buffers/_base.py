@@ -9,7 +9,7 @@
 import functools
 import uuid
 from abc import ABC, abstractmethod
-from typing import Dict, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -18,7 +18,7 @@ import torch.distributed as dist
 from .. import _C
 
 # noinspection PyUnresolvedReferences
-from .._C import EventHandle
+from .._C import EventHandle, _BufferConfig
 from ..utils.event import EventOverlap
 from ..utils.nixl_bootstrap import exchange_records
 from ..utils.nixl_fabric import inspect_fabric_device
@@ -30,28 +30,6 @@ from ..utils.nixl_topology import (
     mode_of,
 )
 from .handle import EPHandle
-
-
-class _RuntimeArgs(NamedTuple):
-    """Common positional arguments in native constructor order."""
-
-    allow_multiple_reduction: bool
-    use_fp8_dispatch: bool
-    prefer_overlap_with_compute: bool
-    num_cpu_timeout_secs: int
-    num_gpu_timeout_secs: int
-    explicitly_destroy: bool
-    max_num_scaleout_ranks: int
-    max_num_scaleup_ranks: int
-    world_rank: int
-    num_channels: int
-    agent_name_prefix: str
-    num_experts_per_rank: int
-    num_launch_sms: int
-    num_max_tokens_per_rank: int
-    hidden: int
-    num_topk: int
-    num_zero_copy_slots: int
 
 
 class _BufferBase(ABC):
@@ -67,7 +45,6 @@ class _BufferBase(ABC):
         num_experts_per_rank: int,
         num_topk: int,
         *,
-        use_fp8_dispatch: bool,
         deterministic: bool,
         allow_multiple_reduction: bool,
         prefer_overlap_with_compute: bool,
@@ -121,32 +98,33 @@ class _BufferBase(ABC):
         self.store = store
         self.num_max_tokens_per_rank = num_max_tokens_per_rank
         self.explicitly_destroy = explicitly_destroy
-        args = _RuntimeArgs(
-            allow_multiple_reduction,
-            use_fp8_dispatch,
-            prefer_overlap_with_compute,
-            num_cpu_timeout_secs,
-            num_gpu_timeout_secs,
-            self.explicitly_destroy,
+        shape = _C._BufferShape(
             max_num_scaleout_ranks,
             max_num_scaleup_ranks,
-            world_rank,
-            num_channels,
-            uuid.uuid4().hex,
-            num_experts_per_rank,
-            num_launch_sms,
             num_max_tokens_per_rank,
             hidden,
             num_topk,
-            num_zero_copy_slots,
+            allow_multiple_reduction,
         )
-        self.runtime = self.create_runtime(args)
+        config = _BufferConfig(
+            shape,
+            world_rank,
+            num_experts_per_rank,
+            num_launch_sms,
+            num_channels,
+            uuid.uuid4().hex,
+            prefer_overlap_with_compute,
+            explicitly_destroy,
+            num_cpu_timeout_secs,
+            num_gpu_timeout_secs,
+        )
+        self.runtime = self.create_runtime(config)
         self.num_bytes = self.runtime.num_bytes
         # Complete local initialization before callers use the buffer on another stream.
         torch.cuda.synchronize()
 
     @abstractmethod
-    def create_runtime(self, args: _RuntimeArgs):
+    def create_runtime(self, config: _BufferConfig):
         """Construct the native runtime with the additional arguments for this buffer."""
 
     @property
@@ -175,33 +153,6 @@ class _BufferBase(ABC):
             raise ValueError("num_topk must be an integer between 1 and 32")
         if type(num_zero_copy_slots) is not int or num_zero_copy_slots < 0:
             raise ValueError("num_zero_copy_slots must be a nonnegative integer")
-
-    @classmethod
-    def _get_buffer_size_hint(
-        cls,
-        max_num_scaleout_ranks: int,
-        max_num_scaleup_ranks: int,
-        num_max_tokens_per_rank: int,
-        hidden: int,
-        num_topk: int,
-        *,
-        use_fp8_dispatch: bool,
-        allow_multiple_reduction: bool,
-        num_zero_copy_slots: int,
-        role_args: Tuple,
-    ) -> int:
-        cls._validate_buffer_size_options(num_topk, num_zero_copy_slots)
-        return _C.calculate_elastic_buffer_size(
-            max_num_scaleout_ranks,
-            max_num_scaleup_ranks,
-            num_max_tokens_per_rank,
-            hidden,
-            num_topk,
-            use_fp8_dispatch,
-            allow_multiple_reduction,
-            num_zero_copy_slots,
-            *role_args,
-        )
 
     def read_profile(self) -> Dict[str, torch.Tensor]:
         """Read and clear diagnostic timestamps; requires NIXL_EP_ADAPTIVE_PROFILE=1 before library initialization.
@@ -377,8 +328,7 @@ class _BufferBase(ABC):
         *,
         active_ranks: Optional[Sequence[int]] = None,
         disconnect_ranks: Sequence[int] = (),
-        attention_ranks: Sequence[int] = (),
-        ffn_ranks: Sequence[int] = (),
+        rosters: Tuple = (),
     ) -> None:
         scaleout_mask, scaleup_mask = (
             self._masks_of(active_ranks)
@@ -395,8 +345,7 @@ class _BufferBase(ABC):
             scaleout_mask,
             words,
             disconnect_ranks,
-            attention_ranks,
-            ffn_ranks,
+            *rosters,
         )
 
     def _get_topology_masks(self) -> Tuple[int, int]:
@@ -412,28 +361,13 @@ class _BufferBase(ABC):
         """The committed communication mode."""
         return _MODE_NAMES[self.runtime.get_mode()]
 
-    def _dispatch(
+    def _finish_dispatch(
         self,
-        x: torch.Tensor,
-        sf: Optional[torch.Tensor],
-        topk_idx: torch.Tensor,
-        topk_weights: Optional[torch.Tensor],
-        *,
-        num_max_tokens_per_rank: int,
-        expert_alignment: int,
+        result,
         do_expand: bool,
-        cumulative_local_expert_recv_stats: Optional[torch.Tensor] = None,
-        previous_event: Optional[EventHandle] = None,
-        previous_event_before_epilogue: Optional[EventHandle] = None,
-        async_with_compute_stream: bool = False,
-        allocate_on_comm_stream: bool = False,
-        do_handle_copy: bool = False,
-        do_cpu_sync: bool = False,
-        do_zero_padding: bool = False,
-        use_tma_aligned_col_major_sf: bool = False,
-        allow_zero_copy: bool = False,
-        zero_copy_slot: int = 0,
-        sort_received: bool = True,
+        expert_alignment: int,
+        num_max_tokens_per_rank: int,
+        async_with_compute_stream: bool,
     ) -> Tuple[
         Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
         Optional[torch.Tensor],
@@ -441,60 +375,12 @@ class _BufferBase(ABC):
         EPHandle,
         EventOverlap,
     ]:
-        """Dispatch prepared tensors and build the handle for the matching combine."""
-        (
-            recv_x,
-            recv_sf,
-            recv_topk_idx,
-            recv_topk_weights,
-            cloned_topk_idx,
-            num_recv_tokens,
-            num_recv_tokens_per_expert_list,
-            psum_num_recv_tokens_per_scaleup_rank,
-            psum_num_recv_tokens_per_expert,
-            num_unaligned_recv_tokens_per_expert,
-            recv_src_metadata,
-            token_metadata_at_forward,
-            channel_linked_list,
-            event,
-        ) = self.runtime.dispatch(
-            x,
-            sf,
-            topk_idx,
-            topk_weights,
-            cumulative_local_expert_recv_stats,
-            num_max_tokens_per_rank,
-            expert_alignment,
-            previous_event,
-            previous_event_before_epilogue,
-            async_with_compute_stream,
-            allocate_on_comm_stream,
-            do_handle_copy,
-            do_cpu_sync,
-            do_expand,
-            do_zero_padding,
-            use_tma_aligned_col_major_sf,
-            allow_zero_copy,
-            zero_copy_slot,
-        )
-        handle = EPHandle(
-            do_expand,
-            expert_alignment,
-            num_max_tokens_per_rank,
-            cloned_topk_idx if cloned_topk_idx is not None else topk_idx,
-            num_recv_tokens,
-            num_recv_tokens_per_expert_list,
-            psum_num_recv_tokens_per_scaleup_rank,
-            psum_num_recv_tokens_per_expert,
-            num_unaligned_recv_tokens_per_expert,
-            recv_src_metadata,
-            token_metadata_at_forward,
-            channel_linked_list,
-        )
-
+        """Build the handle and apply receive-side postprocessing for both buffers."""
+        recv_x, recv_sf, recv_topk_idx, recv_topk_weights, fields, event = result
+        handle = EPHandle(do_expand, expert_alignment, num_max_tokens_per_rank, *fields)
         event_overlap = EventOverlap(event)
 
-        if self.deterministic and sort_received:
+        if self.deterministic:
             epilogue = functools.partial(
                 handle.deterministic_sort,
                 recv_x,
@@ -510,7 +396,7 @@ class _BufferBase(ABC):
             )
 
         # Packed NVFP4 codes use uint8, with four scale bytes per native int32.
-        if x.dtype == torch.uint8 and recv_sf is not None:
+        if recv_x.dtype == torch.uint8 and recv_sf is not None:
             recv_sf = recv_sf.view(torch.float8_e4m3fn)
         recv_x = (recv_x, recv_sf) if recv_sf is not None else recv_x
 
@@ -529,37 +415,3 @@ class _BufferBase(ABC):
         elif bias is not None:
             raise TypeError("bias must be a Tensor, a pair of Tensors, or None")
         return bias_0, bias_1
-
-    def _combine(
-        self,
-        x: torch.Tensor,
-        handle: EPHandle,
-        bias: Optional[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]],
-        *,
-        previous_event: Optional[EventHandle] = None,
-        previous_event_before_epilogue: Optional[EventHandle] = None,
-        async_with_compute_stream: bool = False,
-        allocate_on_comm_stream: bool = False,
-        recv_count_is_exact: bool,
-        out: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, EventOverlap]:
-        bias_0, bias_1 = self._unpack_bias(bias)
-        output, event = self.runtime.combine(
-            x,
-            bias_0,
-            bias_1,
-            handle.recv_src_metadata,
-            handle.topk_idx,
-            handle.psum_num_recv_tokens_per_scaleup_rank,
-            handle.token_metadata_at_forward,
-            handle.channel_linked_list,
-            recv_count_is_exact,
-            handle.num_max_tokens_per_rank,
-            previous_event,
-            previous_event_before_epilogue,
-            async_with_compute_stream,
-            allocate_on_comm_stream,
-            handle.do_expand,
-            out,
-        )
-        return output, EventOverlap(event)

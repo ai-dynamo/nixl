@@ -167,9 +167,16 @@ def check_buffer_api():
         (ep.ElasticBuffer, fused),
         (ep.AFDAttentionBuffer, attention),
         (ep.AFDFFNBuffer, ffn),
+        (ep._C.ElasticBuffer, fused),
+        (ep._C.AFDBuffer, attention | ffn),
     ):
         for name in fused | attention | ffn:
             assert hasattr(cls, name) == (name in methods), (cls, name)
+    assert issubclass(ep._C.ElasticBuffer, ep._C._BufferBase)
+    assert issubclass(ep._C.AFDBuffer, ep._C._BufferBase)
+    assert not hasattr(ep._C.ElasticBuffer, "get_afd_dispatch_channels")
+    with TestCase().assertRaises(TypeError):
+        ep._C._BufferBase()
 
     sizing = dict(
         max_num_scaleout_ranks=1,
@@ -224,8 +231,11 @@ def check_buffer_api():
                 ValueError, "Unsupported AFD dispatch format"
             ):
                 api(**options, dispatch_format="unknown")
-            with TestCase().assertRaisesRegex(ValueError, "role bounds"):
-                api(**kwargs, **{bound: 0})
+            with TestCase().assertRaisesRegex(ValueError, "hidden divisible by 256"):
+                api(**dict(options, hidden=128))
+            for invalid in (0, sizing["max_num_scaleup_ranks"]):
+                with TestCase().assertRaisesRegex(ValueError, "role bounds"):
+                    api(**kwargs, **{bound: invalid})
 
     with TestCase().assertRaisesRegex(TypeError, "deterministic"):
         ep.AFDAttentionBuffer(max_ffn_ranks=1, **construction, deterministic=True)
@@ -267,6 +277,14 @@ def check_connection_records():
         assert _validate_afd_records(records, mapping, 2) == roles
 
 
+def check_native_receive_rejected(buf):
+    streams = ep._C._StreamOptions(None, None, False, False)
+    with TestCase().assertRaisesRegex(ValueError, "initialized AFD ffn"):
+        buf.runtime.dispatch_recv(
+            False, True, False, BUCKET, 1, None, False, False, streams
+        )
+
+
 def make_buffer(
     rank,
     cohort,
@@ -303,6 +321,12 @@ def make_buffer(
         cohort.barrier("mixed round rejected")
     buf = buffer_cls(**config, **limits)
     assert buf.num_bytes == buffer_cls.get_buffer_size_hint(**sizing, **limits)
+    if buffer_cls is ep.ElasticBuffer:
+        assert isinstance(buf.runtime, ep._C.ElasticBuffer)
+    else:
+        assert isinstance(buf.runtime, ep._C.AFDBuffer)
+        # Native receives require activation even when the caller bypasses Python.
+        check_native_receive_rejected(buf)
     buf.connect_ranks(peers)
     cohort.barrier("connected")
     # Prepared peer slots must not replace the committed singleton until activation.
@@ -373,6 +397,7 @@ def run(rank, layout, weighted):
                 if r == 1 and rank == attention[0]:
                     time.sleep(0.1)
                 if r == 0:
+                    check_native_receive_rejected(buf)
                     with TestCase().assertRaisesRegex(ValueError, "bucket"):
                         buf.dispatch_send(x, ids, num_max_tokens_per_rank=BUCKET + 1)
                     with TestCase().assertRaises(ValueError):
@@ -428,6 +453,9 @@ def run(rank, layout, weighted):
                     num_max_tokens_per_rank=bucket,
                 )
                 assert handle.num_max_tokens_per_rank == bucket
+                assert handle.topk_idx.shape == (0, TOPK)
+                assert handle.topk_idx.dtype == ep.topk_idx_t
+                assert handle.topk_idx.device == received.device
                 if overlap:
                     event.current_stream_wait()
                 assert handle._recv_count_is_exact == (not bounded)
