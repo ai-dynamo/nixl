@@ -662,9 +662,12 @@ if absl_use_subproject
                        'numeric', 'profiling', 'status', 'strings', 'time']
     absl_static_libs += abseil_proj.get_variable('absl_' + component + '_lib')
   endforeach
+  nixl_absl_map = 'src/utils/common/libnixl_absl.map'
   nixl_absl_lib = shared_library('nixl_absl',
       link_whole: absl_static_libs,
       link_with: abseil_proj.get_variable('absl_synchronization_lib'),
+      link_args: ['-Wl,--version-script=' + meson.current_source_dir() / nixl_absl_map],
+      link_depends: nixl_absl_map,
       install: true)
   absl_dep = declare_dependency(
       include_directories: abseil_proj.get_variable('absl_include_dir'),
