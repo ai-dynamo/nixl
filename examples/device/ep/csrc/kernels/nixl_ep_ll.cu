@@ -1158,10 +1158,9 @@ __forceinline__ __device__ void barrier(nixl_ep::gpu_nixl_ctx nixl_ctx, int* mas
             EP_DEVICE_ASSERT(nixlPut<nixl_gpu_level_t::THREAD>(src_mdesc, dst_mdesc, sizeof(int), 0, 0, &xfer_status) == NIXL_IN_PROG);
 
             auto start_time = clock64();
-            // Wait for the peer's value first: once it has ours, its next barrier may overwrite it.
-            // Counters only decrease. expected_cnt - 1 means the peer has already passed this barrier
-            // and its next barrier's put overwrote the value we wait for. It cannot get further
-            // ahead, since its next barrier waits for our next put.
+            // The peer may enter its next barrier and overwrite expected_cnt
+            // before we read it. Don't wait for an exact match. The peer can
+            // be at most one barrier ahead since it needs our next put.
             int received_cnt;
             do {
                 received_cnt = ld_acquire_sys_global(nixl_ctx.sync_buffer_ptr + dst_rank);
