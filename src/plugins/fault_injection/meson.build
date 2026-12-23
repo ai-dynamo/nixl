@@ -28,3 +28,16 @@ nixl_fault_config_dep = declare_dependency(
     link_with: fault_config_lib,
     include_directories: [nixl_inc_dirs, include_directories('.')],
     dependencies: [tomlplusplus_dep, thread_dep, nixl_common_dep, absl_crc32c_dep])
+
+plugin_loader_lib = static_library('nixl_plugin_loader',
+    'plugin_loader.cpp',
+    include_directories: [nixl_inc_dirs, utils_inc_dirs],
+    dependencies: [nixl_infra, nixl_common_dep, dl_dep],
+    build_by_default: false,
+    gnu_symbol_visibility: 'hidden',
+    pic: true)
+
+nixl_plugin_loader_dep = declare_dependency(
+    link_with: plugin_loader_lib,
+    include_directories: [nixl_inc_dirs, utils_inc_dirs, include_directories('.')],
+    dependencies: [nixl_infra, nixl_common_dep, dl_dep])
