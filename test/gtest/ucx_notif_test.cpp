@@ -249,9 +249,15 @@ protected:
             GTEST_SKIP() << "the sockets take a send of " << large_payload_size
                          << " bytes without the receiver";
         }
+        ASSERT_NO_FATAL_FAILURE(newTransfer());
+    }
+
+    void
+    newTransfer(nixlBackendReqCallback *callback = nullptr) {
         noticing_ = new noticingTransfer(sender_.get());
         transfer_.reset(noticing_);
         ASSERT_NO_FATAL_FAILURE(initTransfer());
+        transfer_->setCallback(callback);
     }
 
     void
@@ -1012,11 +1018,7 @@ TEST_F(ucxNotification, ReleaseLeavesAFlushInFlightToUcx) {
 }
 
 TEST_F(ucxNotification, FlushCompletingAfterItsTransferIsReleasedReturnsToThePool) {
-    const std::string payload(large_payload_size, 'n');
-    ASSERT_NO_FATAL_FAILURE(createTransfer(payload, &callback_));
-    if (IsSkipped()) {
-        return;
-    }
+    ASSERT_NO_FATAL_FAILURE(newTransfer(&callback_));
 
     const std::size_t idle = idleFlushes();
     holdFlush();
@@ -1031,10 +1033,7 @@ TEST_F(ucxNotification, FlushCompletingAfterItsTransferIsReleasedReturnsToThePoo
 }
 
 TEST_F(ucxNotification, ReleaseRacingTheFlushCallbackWaitsForIt) {
-    ASSERT_NO_FATAL_FAILURE(createTransferWithoutNotification(&callback_));
-    if (IsSkipped()) {
-        return;
-    }
+    ASSERT_NO_FATAL_FAILURE(newTransfer(&callback_));
 
     std::atomic<bool> completing = false;
     std::atomic<bool> proceed = false;
@@ -1140,10 +1139,7 @@ TEST_F(ucxNotification, ReleaseLeavesAFlushWaitingForMemoryToTheWorker) {
 }
 
 TEST_F(ucxNotification, FlushesWaitingForMemoryReturnToThePoolInOneRetryPass) {
-    ASSERT_NO_FATAL_FAILURE(createPolledTransfer());
-    if (IsSkipped()) {
-        return;
-    }
+    ASSERT_NO_FATAL_FAILURE(newTransfer());
 
     ASSERT_NO_FATAL_FAILURE(deferOtherFlushForMemory());
     const std::size_t idle = idleFlushes();
@@ -1299,10 +1295,7 @@ protected:
 };
 
 TEST_F(ucxNotificationMt, TransferCompletedByAFlushRetryIsDoneOnceItsCallbackReturns) {
-    ASSERT_NO_FATAL_FAILURE(createTransferWithoutNotification(&callback_));
-    if (IsSkipped()) {
-        return;
-    }
+    ASSERT_NO_FATAL_FAILURE(newTransfer(&callback_));
 
     std::atomic<bool> completing = false;
     callback_.onCompleted = [&] {
@@ -1330,10 +1323,7 @@ TEST_F(ucxNotificationMt, TransferCompletedByAFlushRetryIsDoneOnceItsCallbackRet
 }
 
 TEST_F(ucxNotificationMt, StatusCheckDoesNotWaitForTheTracingOfARetriedFlush) {
-    ASSERT_NO_FATAL_FAILURE(createTransferWithoutNotification(&callback_));
-    if (IsSkipped()) {
-        return;
-    }
+    ASSERT_NO_FATAL_FAILURE(newTransfer(&callback_));
 
     std::atomic<bool> tracing = false;
     std::atomic<bool> checked = false;
