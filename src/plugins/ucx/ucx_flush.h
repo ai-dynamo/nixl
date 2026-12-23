@@ -36,12 +36,9 @@ class nixlUcxBackendReqH;
 class nixlUcxEp;
 class nixlUcxFlushPool;
 
-class nixlUcxFlush {
+class alignas(64) nixlUcxFlush {
 public:
-    nixlUcxFlush(nixlUcxFlushPool &pool, std::size_t request_size)
-        : pool_(pool),
-          memory_(std::make_unique<std::byte[]>(request_size)),
-          requestSize_(request_size) {}
+    nixlUcxFlush() = default;
 
     nixlUcxFlush(const nixlUcxFlush &) = delete;
     nixlUcxFlush &
@@ -109,7 +106,7 @@ private:
 
     [[nodiscard]] void *
     request() noexcept {
-        return memory_.get() + requestSize_;
+        return request_;
     }
 
     void
@@ -121,14 +118,13 @@ private:
     void
     retry() noexcept;
 
-    nixlUcxFlushPool &pool_;
+    nixlUcxFlushPool *pool_ = nullptr;
+    std::byte *request_ = nullptr;
     nixlUcxFlush *next_ = nullptr;
     nixlUcxBackendReqH *owner_ = nullptr;
     const nixlUcxEp *ep_ = nullptr;
     std::mutex posting_;
     std::atomic<state_t> state_ = state_t::IDLE;
-    const std::unique_ptr<std::byte[]> memory_;
-    const std::size_t requestSize_;
 };
 
 class nixlUcxFlushPool {
@@ -156,6 +152,17 @@ public:
 private:
     friend class nixlUcxFlush;
 
+    struct batch {
+        std::unique_ptr<nixlUcxFlush[]> flushes;
+        std::unique_ptr<std::byte[]> memory;
+    };
+
+    static constexpr std::size_t min_batch = 4;
+    static constexpr std::size_t request_alignment = 64;
+
+    void
+    grow();
+
     void
     release(nixlUcxFlush *flush) noexcept;
 
@@ -165,7 +172,8 @@ private:
     }
 
     mutable std::mutex mutex_;
-    std::vector<std::unique_ptr<nixlUcxFlush>> flushes_;
+    std::vector<batch> batches_;
+    std::size_t size_ = 0;
     std::vector<nixlUcxFlush *> free_;
     std::atomic<nixlUcxFlush *> head_ = nullptr;
     std::mutex retryMutex_;

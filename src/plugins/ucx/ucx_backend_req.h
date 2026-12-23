@@ -76,10 +76,15 @@ public:
 
     [[nodiscard]] nixl_status_t
     prepare(size_t data_requests) {
+        return prepare(*worker_, data_requests);
+    }
+
+    [[nodiscard]] nixl_status_t
+    prepare(nixlUcxWorker &worker, size_t data_requests) {
         try {
             requests_.reserve(data_requests);
             if (flush_ == nullptr) {
-                flush_ = worker_->flushPool().acquire(this);
+                flush_ = worker.flushPool().acquire(this);
             }
         }
         catch (const std::bad_alloc &) {
@@ -131,7 +136,7 @@ public:
 
     [[nodiscard]] nixl::ucx::sendCallback
     dataCallback() noexcept {
-        return {dataCb, this};
+        return {needsCallbacks() ? dataCb : failureCb, this};
     }
 
     virtual void
@@ -206,7 +211,8 @@ public:
 
         /* If last request is incomplete, return NIXL_IN_PROG early without
          * checking other requests */
-        if (!requests_.empty() && (ucp_request_check_status(requests_.back()) == UCS_INPROGRESS)) {
+        if ((requests_.size() > 1) &&
+            (ucp_request_check_status(requests_.back()) == UCS_INPROGRESS)) {
             return NIXL_IN_PROG;
         }
 
@@ -369,6 +375,13 @@ private:
         if ((handle->dataUnfinished_.fetch_sub(1, std::memory_order_acq_rel) == 1) &&
             (handle->wireState_.fetch_or(data_done, std::memory_order_acq_rel) & flush_done)) {
             handle->completeWire();
+        }
+    }
+
+    static void
+    failureCb(void *, ucs_status_t status, void *user_data) {
+        if (status != UCS_OK) [[unlikely]] {
+            static_cast<nixlUcxBackendReqH *>(user_data)->recordFailure(status);
         }
     }
 

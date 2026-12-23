@@ -392,6 +392,48 @@ allocationsPerRequests(
     return count;
 }
 
+[[nodiscard]] std::size_t
+allocationsPerPost(nixlAgent &agent,
+                   const std::string &name,
+                   const nixl_xfer_dlist_t &src,
+                   const nixl_xfer_dlist_t &dst,
+                   size_t warmup,
+                   size_t measured,
+                   bool reuse) {
+    nixlXferReqH *reused = nullptr;
+    if (reuse) {
+        EXPECT_EQ(agent.createXferReq(NIXL_WRITE, src, dst, name, reused), NIXL_SUCCESS);
+    }
+    std::size_t count = 0;
+    const auto run = [&](size_t posts, bool counting) {
+        for (size_t i = 0; i < posts; ++i) {
+            nixlXferReqH *req = reused;
+            if (!reuse) {
+                ASSERT_EQ(agent.createXferReq(NIXL_WRITE, src, dst, name, req), NIXL_SUCCESS);
+            }
+            {
+                const gtest::AllocationCounter allocations(
+                    gtest::AllocationCounter::scope::process);
+                ASSERT_EQ(
+                    awaitCompletion(agent, req, agent.postXferReq(req), completionPoll::spinning),
+                    NIXL_SUCCESS);
+                if (counting) {
+                    count += allocations.count();
+                }
+            }
+            if (!reuse) {
+                ASSERT_EQ(agent.releaseXferReq(req), NIXL_SUCCESS);
+            }
+        }
+    };
+    run(warmup, false);
+    run(measured, true);
+    if (reuse) {
+        EXPECT_EQ(agent.releaseXferReq(reused), NIXL_SUCCESS);
+    }
+    return count;
+}
+
 template<typename afterPostType>
 void
 writeToIdleTarget(const nixl_b_params_t &sender_params,
@@ -1699,6 +1741,55 @@ TEST_F(ucxTraceContextPropagation,
 
     EXPECT_GT(untraced, 0u);
     EXPECT_EQ(traced, untraced);
+    env.popVar();
+}
+
+TEST_F(ucxTraceContextPropagation, UntracedPostWithoutNotificationAllocatesNothing) {
+    constexpr size_t warmup = 10;
+    constexpr size_t measured = 20;
+    constexpr size_t desc_counts[] = {1, 8, 16, 17, 64, 1024};
+    constexpr size_t max_desc_count = 1024;
+
+    struct engineSetup {
+        const char *name;
+        nixlAgentConfig config;
+        nixl_b_params_t params;
+    };
+
+    const engineSetup engines[] = {
+        {"default", idleConfig(), {}},
+        {"progress thread", agentConfig(), {}},
+        {"thread pool", idleConfig(), threadPoolParams()},
+    };
+
+    env.addVar("NIXL_TRACE_BACKENDS", "");
+    const std::vector<char> src_buffer(max_desc_count * buffer_size, 'x');
+    const std::vector<char> dst_buffer(max_desc_count * buffer_size);
+    for (const engineSetup &engine : engines) {
+        const gtest::LogIgnoreGuard efa(efa_warning);
+        nixlAgent agent(untraced_name, engine.config);
+        nixlBackendH *backend = nullptr;
+        ASSERT_EQ(agent.createBackend("UCX", engine.params, backend), NIXL_SUCCESS);
+        nixl_reg_dlist_t regs(DRAM_SEG);
+        regs.addDesc(nixlBlobDesc(address(src_buffer), src_buffer.size(), 0));
+        regs.addDesc(nixlBlobDesc(address(dst_buffer), dst_buffer.size(), 0));
+        ASSERT_EQ(agent.registerMem(regs), NIXL_SUCCESS);
+        for (const size_t desc_count : desc_counts) {
+            nixl_xfer_dlist_t src(DRAM_SEG);
+            nixl_xfer_dlist_t dst(DRAM_SEG);
+            for (size_t i = 0; i < desc_count; ++i) {
+                src.addDesc(nixlBasicDesc(address(src_buffer) + i * buffer_size, buffer_size, 0));
+                dst.addDesc(nixlBasicDesc(address(dst_buffer) + i * buffer_size, buffer_size, 0));
+            }
+            for (const bool reuse : {true, false}) {
+                EXPECT_EQ(
+                    allocationsPerPost(agent, untraced_name, src, dst, warmup, measured, reuse), 0u)
+                    << engine.name << ", " << desc_count << " descriptors, "
+                    << (reuse ? "reused" : "fresh") << " request";
+            }
+        }
+        EXPECT_EQ(agent.deregisterMem(regs), NIXL_SUCCESS);
+    }
     env.popVar();
 }
 

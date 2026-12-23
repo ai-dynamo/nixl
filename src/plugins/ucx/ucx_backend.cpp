@@ -506,15 +506,24 @@ nixl_status_t nixlUcxEngine::prepXfer (const nixl_xfer_op_t &operation,
 
     const size_t worker_id = getSharedWorkerId(opt_args);
     /* TODO: try to get from a pool first */
-    handle = new nixlUcxBackendReqH(getSharedWorker(worker_id).get());
+    auto int_handle = std::make_unique<nixlUcxBackendReqH>(getSharedWorker(worker_id).get());
+    size_t data_requests = local.descCount();
 
 #ifdef HAVE_UCX_SGL_API
     if (sglEnabled_) {
-        return prepXferSgl(local, remote, handle);
+        const nixl_status_t status = prepXferSgl(local, remote, int_handle.get());
+        if (status != NIXL_SUCCESS) {
+            return status;
+        }
+        data_requests = 1;
     }
 #endif
 
-    return NIXL_SUCCESS;
+    const nixl_status_t status = int_handle->prepare(data_requests);
+    if (status == NIXL_SUCCESS) {
+        handle = int_handle.release();
+    }
+    return status;
 }
 
 nixl_status_t nixlUcxEngine::estimateXferCost (const nixl_xfer_op_t &operation,
@@ -601,7 +610,10 @@ nixlUcxEngine::prepXfer(nixl_xfer_op_t operation,
     const size_t worker_id = getSharedWorkerId(opt_args);
     auto int_handle = std::make_unique<nixlUcxBackendReqH>(getSharedWorker(worker_id).get());
     auto &sgl = int_handle->getSgl().emplace(descs.maxCount());
-    const auto result = sgl.fill(descs, worker_id);
+    auto result = sgl.fill(descs, worker_id);
+    if (result.status == NIXL_SUCCESS) {
+        result.status = int_handle->prepare(1);
+    }
     if (result.status == NIXL_SUCCESS) {
         handle = int_handle.release();
     }
