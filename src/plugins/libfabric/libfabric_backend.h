@@ -97,6 +97,13 @@ private:
 
 public:
     nixlLibfabricPrivateMetadata() : nixlBackendMD(true), device_id_(-1), mem_type_(DRAM_SEG) {}
+
+    /** Rails this registration was placed on (indices into the rail manager's rails) */
+    const std::vector<size_t> &
+    getSelectedRails() const {
+        return selected_rails_;
+    }
+
     friend class nixlLibfabricEngine;
 };
 
@@ -115,6 +122,13 @@ public:
 
     void
     derive_remote_selected_endpoints();
+
+    /** Rails of the target registration that transfers to it can use, in the order postXfer()
+     *  pairs them with the initiator's rails */
+    const std::vector<size_t> &
+    getRemoteSelectedEndpoints() const {
+        return remote_selected_endpoints_;
+    }
 
     friend class nixlLibfabricEngine;
 };
