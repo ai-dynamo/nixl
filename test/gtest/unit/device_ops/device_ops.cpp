@@ -64,6 +64,18 @@ namespace device_ops {
         EXPECT_EQ(empty.get(), nullptr);
     }
 
+    TEST(deviceOpsHost, FlushGpuDirectRdmaWritesSucceeds) {
+        auto *impl = getDeviceOps();
+        if (impl == nullptr) {
+            GTEST_SKIP() << "No device operations implementation is available.";
+        }
+        // A no-op where writes are already ordered, a real flush where they are not; either way
+        // it must succeed on the active device, and repeat.
+        EXPECT_EQ(impl->setActiveDevice(0), NIXL_SUCCESS);
+        EXPECT_EQ(impl->flushGpuDirectRdmaWrites(), NIXL_SUCCESS);
+        EXPECT_EQ(impl->flushGpuDirectRdmaWrites(), NIXL_SUCCESS);
+    }
+
     TEST(deviceOpsHost, ZeroSizeOperationsLeaveOutputsUnchanged) {
         auto *impl = getDeviceOps();
         if (impl == nullptr) {

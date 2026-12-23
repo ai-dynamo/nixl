@@ -33,6 +33,7 @@ namespace nixl {
 /** One in-flight record, retained until the completion frontier passes its ring slot. */
 struct proxyRequestState {
     uint64_t op_idx = 0;
+    nixl_proxy_opcode_t opcode = nixl_proxy_opcode_t::PUT;
     proxyBackendRequest backend_request{};
     nixl_status_t status = NIXL_IN_PROG;
 };
@@ -137,6 +138,12 @@ public:
     [[nodiscard]] bool
     allocated() const noexcept {
         return static_cast<bool>(work_ring_mem_);
+    }
+
+    /** Make data the NIC wrote to the ring's device visible to its kernels. Worker thread only. */
+    [[nodiscard]] nixl_status_t
+    flushRdmaWrites() const noexcept {
+        return ops_->flushGpuDirectRdmaWrites();
     }
 
     /** Make the device the ring was allocated on current for the calling thread. */

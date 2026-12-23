@@ -56,7 +56,10 @@ public:
         nixl_status_t status = NIXL_ERR_NOT_SUPPORTED;
         switch (submission.opcode) {
         case nixl_proxy_opcode_t::PUT:
-            status = postPut(submission, worker_id, req);
+            status = postRma<nixl_proxy_opcode_t::PUT>(submission, worker_id, req);
+            break;
+        case nixl_proxy_opcode_t::GET:
+            status = postRma<nixl_proxy_opcode_t::GET>(submission, worker_id, req);
             break;
         case nixl_proxy_opcode_t::ATOMIC_ADD:
             status = postAtomicAdd(submission, worker_id, req);
@@ -66,15 +69,24 @@ public:
         if (status == NIXL_IN_PROG) {
             request = proxyBackendRequest{tokenFrom(req)};
         }
-        if (submission.opcode == nixl_proxy_opcode_t::PUT) {
+        switch (submission.opcode) {
+        case nixl_proxy_opcode_t::PUT:
             NIXL_DEBUG << "device proxy submit: PUT src_addr=" << std::hex << submission.local.addr
                        << " dst_addr=" << submission.remote.addr << std::dec
                        << " size=" << submission.size << " token=" << request.token
                        << " status=" << status;
-        } else {
+            break;
+        case nixl_proxy_opcode_t::GET:
+            NIXL_DEBUG << "device proxy submit: GET src_addr=" << std::hex << submission.remote.addr
+                       << " dst_addr=" << submission.local.addr << std::dec
+                       << " size=" << submission.size << " token=" << request.token
+                       << " status=" << status;
+            break;
+        case nixl_proxy_opcode_t::ATOMIC_ADD:
             NIXL_DEBUG << "device proxy submit: ATOMIC_ADD dst_addr=" << std::hex
                        << submission.remote.addr << std::dec << " value=" << submission.value
                        << " token=" << request.token << " status=" << status;
+            break;
         }
         return status;
     }
@@ -158,9 +170,14 @@ private:
         return static_cast<size_t>(channel) * max_peers_ + peer;
     }
 
-    /** Post one put on the endpoint that reaches the submission's peer. */
+    /**
+     * Post one put or get on the endpoint that reaches the submission's peer. The checks are the
+     * same for both: only the direction of the copy depends on the opcode.
+     */
+    template<nixl_proxy_opcode_t op>
     nixl_status_t
-    postPut(const proxyBackendSubmission &submission, size_t worker_id, nixlUcxReq &req) const {
+    postRma(const proxyBackendSubmission &submission, size_t worker_id, nixlUcxReq &req) const {
+        static_assert(op == nixl_proxy_opcode_t::PUT || op == nixl_proxy_opcode_t::GET);
         req = nullptr;
         const nixlMetaDesc &local = submission.local;
         const nixlMetaDesc &remote = submission.remote;
@@ -179,13 +196,16 @@ private:
             return NIXL_ERR_INVALID_PARAM;
         }
 
-        auto &ep = rmd->conn->getEp(worker_id);
-        return ep->write(reinterpret_cast<void *>(local.addr),
-                         lmd->getMem(),
-                         static_cast<uint64_t>(remote.addr),
-                         rmd->getRkey(worker_id),
-                         submission.size,
-                         req);
+        nixlUcxEp &ep = *rmd->conn->getEp(worker_id);
+        void *const laddr = reinterpret_cast<void *>(local.addr);
+        const auto raddr = static_cast<uint64_t>(remote.addr);
+        if constexpr (op == nixl_proxy_opcode_t::GET) {
+            return ep.read(
+                raddr, rmd->getRkey(worker_id), laddr, lmd->getMem(), submission.size, req);
+        } else {
+            return ep.write(
+                laddr, lmd->getMem(), raddr, rmd->getRkey(worker_id), submission.size, req);
+        }
     }
 
     nixl_status_t
