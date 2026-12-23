@@ -163,6 +163,9 @@ getPtr(nixlMemViewH mvh, size_t index) {
 /**
  * @brief Post a flush of all outstanding operations through a channel.
  *
+ * The flush completes once the channel and the peers of @p remote have finished the operations
+ * posted before it. It does not guarantee that the data is already visible at the destination.
+ *
  * @tparam level    Level of cooperation of the flush operation.
  * @tparam mode     Execution mode; DYNAMIC reads it from the memory view,
  *                  a fixed mode must match the view.
