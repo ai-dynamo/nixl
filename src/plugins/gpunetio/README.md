@@ -57,6 +57,7 @@ DOCA GPUNetIO backend takes these input parameters:
 - write_stripe_min_bytes: minimum bytes per WRITE QP in `bytes` mode (default `4194304`); must be positive.
 - cuda_streams: how many CUDA streams the backend should create at setup time in the internal pool. Relevant only if the application wants to use the "stream pool" mode. It must be an integer in the inclusive range [1, 4]; if this parameter is not specified, default value is `DOCA_POST_STREAM_NUM` (4).
 - native_qp_count: device GET QPs per peer, one per device channel, in [0, 32]. Defaults to 1 when NIXL is built with `-Dgpunetio_device_api=enabled`, otherwise 0. See [GPU-initiated GET](#gpu-initiated-get).
+- progress_mode: `host` (default) or `device_only`. `device_only` serves GPU-initiated transfers only: the backend launches no resident progress kernel and allocates no host data/notification QPs, transfer ring, progress state or CUDA streams. It requires `native_qp_count > 0` and `data_qp_count = 1`; host transfer and notification APIs (`prepXfer`, `postXfer`, `checkXfer`, `releaseReqH`, `genNotif`, `getNotifs`) return `NIXL_ERR_NOT_SUPPORTED`. Both peers must use the same `progress_mode`; the connection exchange reports `NIXL_ERR_INVALID_PARAM` otherwise.
 
 ### GPU-initiated GET
 
