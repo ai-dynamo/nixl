@@ -16,6 +16,7 @@
  */
 #include "proxy_memview_manager.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -45,15 +46,28 @@ proxyMemViewManager::createView(const DlistT &dlist,
     host_view->remote = std::is_same_v<DlistT, nixl_remote_meta_dlist_t>;
     fillDescs(dlist, host_view->descs);
 
+    // The distinct peers of the usable descriptors, for device code that visits each peer once
+    // (flush). `peers` has one entry per descriptor, so entries repeat, and a hole is stored as
+    // peer 0 and must not count.
+    std::vector<uint32_t> unique_peers;
+    for (size_t i = 0; i < peers.size() && i < host_view->descs.size(); ++i) {
+        if (host_view->descs[i].usable &&
+            std::find(unique_peers.begin(), unique_peers.end(), peers[i]) == unique_peers.end()) {
+            unique_peers.push_back(peers[i]);
+        }
+    }
+
     const nixlProxyDeviceMemView memview_contents{
         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(host_view.get())),
         device_context_,
         static_cast<uint32_t>(direct_ptrs.size()),
-        static_cast<uint32_t>(peers.size())};
+        static_cast<uint32_t>(peers.size()),
+        static_cast<uint32_t>(unique_peers.size())};
 
     // GPU: allocate the device memview and copy the contents, direct pointers and peers into it.
     deviceMem device_memview_mem;
-    if (allocator_.allocDeviceMem(nixlProxyDeviceMemViewBytes(direct_ptrs.size(), peers.size()),
+    if (allocator_.allocDeviceMem(nixlProxyDeviceMemViewBytes(
+                                      direct_ptrs.size(), peers.size(), unique_peers.size()),
                                   device_memview_mem) != NIXL_SUCCESS) {
         NIXL_ERROR << "proxyMemViewManager: failed to allocate device memview";
         return NIXL_ERR_BACKEND;
@@ -75,6 +89,14 @@ proxyMemViewManager::createView(const DlistT &dlist,
                             peers.data(),
                             peers.size() * sizeof(peers[0]),
                             deviceOps::copyDirection::HostToDevice);
+    }
+    if (copy_status == NIXL_SUCCESS && !unique_peers.empty()) {
+        auto *peers_begin = reinterpret_cast<uint32_t *>(
+            nixlProxyDeviceMemViewDirectPtrs(device_memview) + direct_ptrs.size());
+        copy_status = allocator_.copy(peers_begin + peers.size(),
+                                      unique_peers.data(),
+                                      unique_peers.size() * sizeof(unique_peers[0]),
+                                      deviceOps::copyDirection::HostToDevice);
     }
     if (copy_status != NIXL_SUCCESS) {
         NIXL_ERROR << "proxyMemViewManager: failed to initialize device memview";
