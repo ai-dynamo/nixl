@@ -10,6 +10,7 @@
 #include <exception>
 #include <functional>
 #include <initializer_list>
+#include <limits>
 #include <numeric>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/util/ScopeExit.h>
@@ -38,8 +39,8 @@ buffer::buffer(bool allow_multiple_reduction,
                int num_nixl_channels, const std::string& agent_name_prefix,
                int num_experts_per_rank, int num_launch_sms,
                int num_max_tokens_per_rank, int hidden, int num_topk,
-               int num_zero_copy_slots):
-    zero_copy_num_max_tokens(num_max_tokens_per_rank),
+               int num_zero_copy_slots, BufferRole role, int max_attention_ranks, int max_ffn_ranks):
+    token_capacity_per_rank(num_max_tokens_per_rank),
     explicitly_destroy(explicitly_destroy),
     comm_stream(get_global_comm_stream()),
     allow_multiple_reduction(allow_multiple_reduction),
@@ -47,7 +48,9 @@ buffer::buffer(bool allow_multiple_reduction,
     prefer_overlap_with_compute(prefer_overlap_with_compute),
     max_num_scaleout_ranks(max_num_scaleout_ranks), max_num_scaleup_ranks(max_num_scaleup_ranks),
     num_experts_per_rank(num_experts_per_rank),
-    num_launch_sms(num_launch_sms) {
+    num_launch_sms(num_launch_sms),
+    configured_hidden(hidden), configured_topk(num_topk),
+    role(role), max_attention_ranks(max_attention_ranks), max_ffn_ranks(max_ffn_ranks) {
     EP_HOST_ASSERT(2 <= num_launch_sms and num_launch_sms <= topology::kNumMaxLaunchSMs and num_launch_sms % 2 == 0 and
                    "`num_launch_sms` must be even, between 2 and 64");
 
@@ -70,25 +73,36 @@ buffer::buffer(bool allow_multiple_reduction,
 
     buffer_sizes = calculate_buffer_sizes(max_num_scaleout_ranks, max_num_scaleup_ranks, num_max_tokens_per_rank,
                                           hidden, num_topk, use_fp8_dispatch, allow_multiple_reduction,
-                                          num_zero_copy_slots);
+                                          num_zero_copy_slots, role, max_attention_ranks, max_ffn_ranks);
     const auto num_bytes = get_num_bytes();
     EP_HOST_ASSERT(num_bytes > 0 and num_bytes % kNumAlignmentBytes == 0);
     EP_HOST_ASSERT(buffer_sizes.arena_bytes() > 0);
     NIXL_DEBUG << "Initializing NIXL runtime ep buffer with " << num_bytes << " bytes at world rank " << world_rank;
 
+    const auto required_notifs = max_num_scaleout_ranks > 1 ?
+        required_notif_per_channel(num_max_tokens_per_rank, num_launch_sms, num_nixl_channels) : 0;
+
     // One symmetric region includes the output slots so peers can address them over NVLink.
     this->nixl_context = std::make_shared<nixl::NIXLEPContext>(
         agent_name_prefix + "_" + std::to_string(world_rank), world_rank, max_num_ranks,
-        max_num_scaleup_ranks, num_workspace_bytes + num_bytes, num_nixl_channels);
+        max_num_scaleup_ranks, num_workspace_bytes + num_bytes, num_nixl_channels, required_notifs,
+        role != BufferRole::Regular ? num_workspace_bytes : 0);
     workspace = this->nixl_context->region_base();
 
     // Topology descriptor (`EPTopology`); Python derives its mode from the active domains.
     topology_tensor = torch::empty({static_cast<int64_t>(sizeof(topology::EPTopology))},
                                    torch::TensorOptions().dtype(torch::kByte).device(torch::kCUDA));
 
+    if (max_num_scaleout_ranks > 1) {
+        completion_usage_tensor = torch::empty({max_num_ranks, num_nixl_channels, static_cast<int64_t>(sizeof(topology::CompletionUsageState))},
+                                               topology_tensor.options());
+        token_result_imm_completions = torch::empty({token_capacity_per_rank}, topology_tensor.options());
+    }
+
     // Fixed device addresses let captured kernels use a newly activated rank mapping.
     rank_mapping_tensor = torch::empty({2, max_num_ranks}, torch::TensorOptions().dtype(torch::kInt).device(torch::kCUDA));
-    committed_rank_maps.resize(2 * max_num_ranks, -1);
+    prepared_rank_maps.resize(2 * max_num_ranks);
+    committed_rank_maps.resize(2 * max_num_ranks);
 
     // Timeout
     this->num_cpu_timeout_secs = num_cpu_timeout_secs;
@@ -149,6 +163,8 @@ void buffer::destroy() noexcept {
     warn_cuda_cleanup("free host workspace", cudaFreeHost(host_workspace));
     host_workspace = nullptr;
     profile_storage = torch::Tensor();
+    completion_usage_tensor = torch::Tensor();
+    token_result_imm_completions = torch::Tensor();
 
     // Cannot use anymore
     destroyed = true;
@@ -159,7 +175,9 @@ torch::Stream buffer::get_comm_stream() const {
 }
 
 void buffer::update_topology_masks(int mode, uint32_t scaleout_mask, const std::vector<uint64_t>& scaleup_mask_words,
-                                   const std::vector<int>& disconnect_ranks) {
+                                   const std::vector<int>& disconnect_ranks,
+                                   const std::vector<int>& attention_ranks,
+                                   const std::vector<int>& ffn_ranks) {
     EP_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None and
                    "Topology updates must run outside CUDA-graph capture, between launches");
     EP_HOST_ASSERT(scaleup_mask_words.size() <= static_cast<size_t>(topology::kNumScaleupMaskWords) and
@@ -168,7 +186,8 @@ void buffer::update_topology_masks(int mode, uint32_t scaleout_mask, const std::
     for (size_t i = 0; i < scaleup_mask_words.size(); ++ i)
         scaleup_mask.words[i] = scaleup_mask_words[i];
     const bool inactive_retirement = not disconnect_ranks.empty() and not topology_host.is_active();
-    const auto next = inactive_retirement ? topology_host : make_topology(mode, scaleout_mask, scaleup_mask);
+    const auto next = inactive_retirement ? topology_host :
+        make_topology(mode, scaleout_mask, scaleup_mask, attention_ranks, ffn_ranks);
     if (next.is_active())
         for (const int wr: disconnect_ranks) {
             const int slot = 0 <= wr and wr < max_num_ranks ? nixl_context->get_world_to_slot()[wr] : -1;
@@ -189,7 +208,9 @@ void buffer::update_topology_masks(int mode, uint32_t scaleout_mask, const std::
     nixl::mutate_transport_or_abort(nixl_context->world_rank, "topology update", [&] { publish_topology(next, stream); });
 }
 
-topology::EPTopology buffer::make_topology(int mode, uint32_t scaleout_mask, const topology::ScaleupMask& scaleup_mask) const {
+topology::EPTopology buffer::make_topology(int mode, uint32_t scaleout_mask, const topology::ScaleupMask& scaleup_mask,
+                                           const std::vector<int>& attention_ranks,
+                                           const std::vector<int>& ffn_ranks) {
     EP_HOST_ASSERT(mode == topology::kModeDirect or mode == topology::kModeHybrid);
     EP_HOST_ASSERT((max_num_scaleout_ranks > 1 or mode == topology::kModeDirect) and
                    "A buffer with max_num_scaleout_ranks=1 reserves no scale-out storage; use direct mode");
@@ -206,38 +227,74 @@ topology::EPTopology buffer::make_topology(int mode, uint32_t scaleout_mask, con
     const int self_slot = world_to_slot[nixl_context->world_rank];
     next.scaleout_rank_idx = self_slot / max_num_scaleup_ranks;
     next.scaleup_rank_idx = self_slot % max_num_scaleup_ranks;
-    next.num_world_ranks = max_num_ranks;
-    next.world_to_slot = rank_mapping_tensor.data_ptr<int>();
     next.slot_to_world = rank_mapping_tensor.data_ptr<int>() + max_num_ranks;
     next.scaleout_mask = scaleout_mask;
     next.scaleup_mask = scaleup_mask;
     next.transport = nixl_context->get_device_context_ptr();
+    next.completion_usage = completion_usage_tensor.defined() ?
+        static_cast<topology::CompletionUsageState*>(completion_usage_tensor.data_ptr()) : nullptr;
     EP_HOST_ASSERT((mode == topology::kModeHybrid or next.num_active_scaleout_ranks() == 1) and
                    "Direct mode needs exactly one active NVLink domain");
 
+    // Stage both rows before transport commit. Every role uses the same inverse map for peer access.
+    std::fill(prepared_rank_maps.begin(), prepared_rank_maps.end(), -1);
+    auto* routing = prepared_rank_maps.data();
+    auto* slot_to_world = routing + max_num_ranks;
+    for (int wr = 0; wr < max_num_ranks; ++ wr)
+        if (world_to_slot[wr] >= 0)
+            slot_to_world[world_to_slot[wr]] = wr;
+
     // An active rank requires every active peer in its logical membership; the transport chooses the endpoints.
     if (next.is_active()) {
-        std::vector<int> slot_to_world(max_num_ranks, -1);
-        for (int wr = 0; wr < max_num_ranks; ++ wr)
-            if (world_to_slot[wr] >= 0)
-                slot_to_world[world_to_slot[wr]] = wr;
         for (int d = 0; d < next.num_scaleout_ranks; ++ d) for (int k = 0; k < next.num_scaleup_ranks; ++ k) {
             const int wr = slot_to_world[d * max_num_scaleup_ranks + k];
             if (next.is_active(d, k) and (wr < 0 or not nixl_context->is_connected(wr)))
                 EP_HOST_UNREACHABLE(absl::StrFormat("Rank %d requests domain %d, position %d without a connected peer: call `connect_ranks` first", nixl_context->world_rank, d, k));
         }
     }
+    if (role == BufferRole::Regular) {
+        next.world_to_slot = rank_mapping_tensor.data_ptr<int>();
+        next.num_world_ranks = max_num_ranks;
+        std::copy(world_to_slot.begin(), world_to_slot.end(), routing);
+        return next;
+    }
+
+    EP_HOST_ASSERT(attention_ranks.size() <= static_cast<size_t>(max_attention_ranks) and
+                   ffn_ranks.size() <= static_cast<size_t>(max_ffn_ranks) and
+                   "AFD roster exceeds the configured capacity for a role");
+    next.peer_map = rank_mapping_tensor.data_ptr<int>();
+    next.num_ffn_ranks_ = static_cast<int>(ffn_ranks.size());
+    next.role_index = -1;
+    next.peer_mask = {};
+    const bool attention = role == BufferRole::Attention;
+    const bool direct = mode == topology::kModeDirect;
+    if (direct) {
+        // Bootstrap and retirement before activation have no role roster.
+        const auto& local = attention ? attention_ranks : ffn_ranks;
+        const auto self = std::find(local.begin(), local.end(), nixl_context->world_rank);
+        if (self != local.end())
+            next.role_index = static_cast<int>(self - local.begin());
+    }
+    const auto& peers = attention ? ffn_ranks : attention_ranks;
+    for (size_t i = 0; i < peers.size(); ++ i) {
+        const int slot = world_to_slot[peers[i]];
+        const int domain = slot / max_num_scaleup_ranks, pos = slot % max_num_scaleup_ranks;
+        if (slot < 0 or not next.is_active(domain, pos))
+            continue;
+        if (attention)
+            routing[i] = domain * next.num_scaleup_ranks + pos;
+        if (direct) {
+            next.peer_mask.words[pos / 64] |= uint64_t{1} << (pos % 64);
+            if (not attention)
+                routing[pos] = static_cast<int>(i);
+        }
+    }
     return next;
 }
 
 void buffer::publish_topology(const topology::EPTopology& next, const at::cuda::CUDAStream& stream) {
-    // The caller drained the old world; publish maps and descriptor on the same ordered stream.
-    const auto& prepared = nixl_context->get_world_to_slot();
-    std::copy(prepared.begin(), prepared.end(), committed_rank_maps.begin());
-    std::fill(committed_rank_maps.begin() + max_num_ranks, committed_rank_maps.end(), -1);
-    for (int wr = 0; wr < max_num_ranks; ++ wr)
-        if (prepared[wr] >= 0)
-            committed_rank_maps[max_num_ranks + prepared[wr]] = wr;
+    // The caller drained the old world; publish both rows and the descriptor on the same ordered stream.
+    committed_rank_maps.swap(prepared_rank_maps);
     CUDA_RUNTIME_CHECK(cudaMemcpyAsync(rank_mapping_tensor.data_ptr(), committed_rank_maps.data(),
                                        2 * max_num_ranks * sizeof(int), cudaMemcpyHostToDevice, stream));
     topology_host = next;
@@ -258,9 +315,10 @@ const topology::EPTopology* buffer::get_topology_ptr() const {
 }
 
 std::vector<int> buffer::get_active_ranks() const {
+    const auto world_to_slot = get_rank_mapping();
     std::vector<int> active;
     for (int wr = 0; wr < max_num_ranks; ++ wr) {
-        const int slot = committed_rank_maps[wr];
+        const int slot = world_to_slot[wr];
         if (slot >= 0 and topology_host.is_active(slot / max_num_scaleup_ranks, slot % max_num_scaleup_ranks))
             active.push_back(wr);
     }
@@ -268,7 +326,16 @@ std::vector<int> buffer::get_active_ranks() const {
 }
 
 std::vector<int> buffer::get_rank_mapping() const {
-    return {committed_rank_maps.begin(), committed_rank_maps.begin() + max_num_ranks};
+    if (role == BufferRole::Regular)
+        return {committed_rank_maps.begin(), committed_rank_maps.begin() + max_num_ranks};
+
+    // AFD reuses the forward row for routing. Only the committed inverse row describes public ranks.
+    std::vector<int> mapping(max_num_ranks, -1);
+    const auto* slot_to_world = committed_rank_maps.data() + max_num_ranks;
+    for (int slot = 0; slot < max_num_ranks; ++ slot)
+        if (slot_to_world[slot] >= 0)
+            mapping[slot_to_world[slot]] = slot;
+    return mapping;
 }
 
 std::tuple<uint32_t, std::vector<uint64_t>> buffer::get_topology_masks() const {
@@ -295,6 +362,14 @@ buffer::peer_info_t buffer::get_local_peer_info() const {
     return {info.region_base, info.device_id, info.world_rank, info.num_region_bytes};
 }
 
+int buffer::get_afd_dispatch_channels(int num_hidden_bytes, int num_sf_packs) const {
+    EP_HOST_ASSERT(role != BufferRole::Regular);
+    return num_launch_sms * get_num_channels_per_sm(
+        configured_hidden, num_hidden_bytes, num_sf_packs, configured_topk, max_num_ranks * num_experts_per_rank,
+        max_num_ranks, jit::device_runtime->get_num_smem_bytes(), prefer_overlap_with_compute,
+        max_num_scaleout_ranks, num_launch_sms);
+}
+
 void buffer::connect_ranks(const std::vector<int>& world_ranks, const std::vector<std::string>& remote_agent_names,
                            const std::vector<peer_info_t>& peer_infos, const std::vector<int>& world_to_slot,
                            const std::vector<std::string>& remote_metadata, const std::string& connection_id,
@@ -313,6 +388,11 @@ void buffer::connect_ranks(const std::vector<int>& world_ranks, const std::vecto
     for (const int wr: world_ranks) {
         if (nixl_context->is_connected(wr))
             EP_HOST_UNREACHABLE(absl::StrFormat("Rank %d: world rank %d is this rank or already connected", nixl_context->world_rank, wr));
+        // A fresh peer endpoint starts its completion queue at zero, including when a world rank is replaced.
+        if (completion_usage_tensor.defined()) {
+            const auto row_bytes = completion_usage_tensor.stride(0);
+            CUDA_RUNTIME_CHECK(cudaMemsetAsync(completion_usage_tensor.data_ptr<uint8_t>() + wr * row_bytes, 0, row_bytes, stream));
+        }
         CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_peer_barrier_signal_ptr(wr), 0, sizeof(int64_t), stream));
         CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_peer_barrier_expected_ptr(wr), 0, sizeof(int64_t), stream));
         CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_dispatch_arrived_epoch_ptr(wr), 0, sizeof(int64_t), stream));
@@ -422,7 +502,7 @@ std::optional<EventHandle> buffer::stream_control_epilogue(const std::vector<std
 
 std::tuple<int64_t, int64_t> buffer::get_dispatch_buffer_size(int num_max_tokens_per_rank,
                                                               int num_hidden_bytes, int num_sf_packs, int num_topk,
-                                                              int num_scaleout_ranks, int num_scaleup_ranks) {
+                                                              int num_scaleout_ranks, int num_scaleup_ranks, BufferRole role) {
     const auto token_layout = get_dispatch_token_layout(num_hidden_bytes, num_sf_packs, num_topk);
 
     const auto scaleup_recv_buffer = layout::BufferLayout<false>(
@@ -434,13 +514,13 @@ std::tuple<int64_t, int64_t> buffer::get_dispatch_buffer_size(int num_max_tokens
     const auto scaleout_recv_buffer = layout::BufferLayout<false>(
         token_layout, num_scaleout_ranks,
         /* num_channels * num_max_tokens_per_channel */ num_max_tokens_per_rank + adaptive::kNumMaxChannels);
-    return {scaleup_recv_buffer.get_num_bytes() + scaleout_recv_buffer.get_num_bytes(),
-            scaleout_send_buffer.get_num_bytes()};
+    return {scaleout_recv_buffer.get_num_bytes() + (role == BufferRole::Attention ? 0 : scaleup_recv_buffer.get_num_bytes()),
+            role == BufferRole::FFN ? 0 : scaleout_send_buffer.get_num_bytes()};
 }
 
 std::tuple<int64_t, int64_t> buffer::get_combine_buffer_size(int num_max_tokens_per_rank, int hidden, int num_topk,
                                                              int num_scaleout_ranks, int num_scaleup_ranks,
-                                                             bool allow_multiple_reduction) {
+                                                             bool allow_multiple_reduction, BufferRole role) {
     const auto token_layout = get_combine_token_layout(hidden);
 
     const int num_tokens_in_scaleup_layout = allow_multiple_reduction ? std::min(num_scaleup_ranks, num_topk) : num_topk;
@@ -455,7 +535,7 @@ std::tuple<int64_t, int64_t> buffer::get_combine_buffer_size(int num_max_tokens_
         token_layout, allow_multiple_reduction ? 1 : num_topk,
         /* num_channels * num_scaleout_ranks * num_max_tokens_per_channel */
         num_scaleout_ranks * (num_max_tokens_per_rank + adaptive::kNumMaxChannels));
-    return {scaleup_recv_buffer.get_num_bytes() + scaleout_recv_buffer.get_num_bytes(),
+    return {scaleup_recv_buffer.get_num_bytes() + (role == BufferRole::FFN ? 0 : scaleout_recv_buffer.get_num_bytes()),
             scaleout_send_buffer.get_num_bytes()};
 }
 
@@ -483,23 +563,36 @@ void* buffer::get_small_combine_buffer(int num_max_tokens_per_rank, int hidden, 
     return math::advance_ptr(buffer_ptr, buffer_sizes.shared_bytes);
 }
 
-std::tuple<int64_t, int64_t> buffer::get_buffer_arena_sizes(int num_max_tokens_per_rank, int hidden, int num_topk,
-                                                            bool allow_multiple_reduction, bool use_fp8_dispatch,
-                                                            int num_scaleout_ranks, int num_scaleup_ranks) {
+buffer::ArenaSizes buffer::get_buffer_arena_sizes(int num_max_tokens_per_rank, int hidden, int num_topk,
+                                                  bool allow_multiple_reduction, bool use_fp8_dispatch,
+                                                  int num_scaleout_ranks, int num_scaleup_ranks,
+                                                  BufferRole role, int max_attention_ranks, int max_ffn_ranks) {
+    const bool direct_afd = num_scaleout_ranks == 1 and role != BufferRole::Regular;
     const auto elem_size = use_fp8_dispatch ? sizeof(__nv_fp8_e4m3) : sizeof(nv_bfloat16);
-    const auto num_sf_packs = use_fp8_dispatch ? get_max_num_fp8_sf_packs(hidden) : 0;
-    const auto [num_dispatch_recv_bytes, num_dispatch_send_bytes] = get_dispatch_buffer_size(
-        num_max_tokens_per_rank, hidden * elem_size, num_sf_packs, num_topk, num_scaleout_ranks, num_scaleup_ranks);
-    const auto [num_combine_recv_bytes, num_combine_send_bytes] = get_combine_buffer_size(
-        num_max_tokens_per_rank, hidden, num_topk, num_scaleout_ranks, num_scaleup_ranks, allow_multiple_reduction);
-    return {std::max(num_dispatch_recv_bytes, num_combine_recv_bytes), std::max(num_dispatch_send_bytes, num_combine_send_bytes)};
+    const int num_sf_packs = use_fp8_dispatch ? (direct_afd ? hidden / 128 : get_max_num_fp8_sf_packs(hidden)) : 0;
+    const auto [dispatch_recv, dispatch_send] = get_dispatch_buffer_size(
+        num_max_tokens_per_rank, hidden * elem_size, num_sf_packs, num_topk, num_scaleout_ranks,
+        direct_afd ? max_attention_ranks : num_scaleup_ranks, role);
+    const auto [combine_recv, combine_send] = get_combine_buffer_size(
+        num_max_tokens_per_rank, hidden, num_topk, num_scaleout_ranks,
+        direct_afd ? max_ffn_ranks : num_scaleup_ranks, allow_multiple_reduction, role);
+    if (direct_afd)
+        return {role == BufferRole::Attention ? combine_recv : dispatch_recv, 0, 0};
+    if (role != BufferRole::Regular) {
+        // Hybrid AFD reuses the registration between phases. Each phase stages sends at its own tail.
+        return {std::max(dispatch_recv + dispatch_send, combine_recv + combine_send), dispatch_send, combine_send};
+    }
+    const auto send = std::max(dispatch_send, combine_send);
+    return {std::max(dispatch_recv, combine_recv) + send, send, send};
 }
 
-int64_t buffer::get_send_buffer_offset(int num_max_tokens_per_rank, int hidden, int num_topk) const {
-    const auto [num_recv_bytes, num_send_bytes] = get_buffer_arena_sizes(
-        num_max_tokens_per_rank, hidden, num_topk, allow_multiple_reduction, use_fp8_dispatch, max_num_scaleout_ranks, max_num_scaleup_ranks);
-    EP_HOST_ASSERT(num_recv_bytes + num_send_bytes <= buffer_sizes.shared_bytes);
-    return buffer_sizes.shared_bytes - num_send_bytes;
+int64_t buffer::get_send_buffer_offset(int num_max_tokens_per_rank, int hidden, int num_topk, bool dispatch) const {
+    const auto sizes = get_buffer_arena_sizes(
+        num_max_tokens_per_rank, hidden, num_topk, allow_multiple_reduction, use_fp8_dispatch,
+        max_num_scaleout_ranks, max_num_scaleup_ranks, role, max_attention_ranks, max_ffn_ranks);
+    EP_HOST_ASSERT(sizes.shared_bytes <= buffer_sizes.shared_bytes and
+                   "Exchange requires more than the reserved shared buffer capacity");
+    return buffer_sizes.shared_bytes - (dispatch ? sizes.dispatch_send_bytes : sizes.combine_send_bytes);
 }
 
 int64_t buffer::get_zero_copy_slot_bytes(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
@@ -518,7 +611,8 @@ int64_t buffer::get_zero_copy_slot_bytes(int max_num_scaleout_ranks, int max_num
 buffer::BufferSizes buffer::calculate_buffer_sizes(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                                                     int num_max_tokens_per_rank, int hidden, int num_topk,
                                                     bool use_fp8_dispatch, bool allow_multiple_reduction,
-                                                    int num_zero_copy_slots) {
+                                                    int num_zero_copy_slots, BufferRole role,
+                                                    int max_attention_ranks, int max_ffn_ranks) {
     EP_HOST_ASSERT(num_max_tokens_per_rank > 0 and hidden > 0);
     EP_HOST_ASSERT(num_zero_copy_slots >= 0);
 
@@ -526,14 +620,18 @@ buffer::BufferSizes buffer::calculate_buffer_sizes(int max_num_scaleout_ranks, i
     EP_HOST_ASSERT(get_max_num_fp8_sf_packs(hidden) * sizeof(sf_pack_t) <= hidden);
 
     // Separate receive and send arenas, shared by dispatch and combine, aligned to 2 MB
-    const auto [num_recv_bytes, num_send_bytes] = get_buffer_arena_sizes(
-        num_max_tokens_per_rank, hidden, num_topk, allow_multiple_reduction, use_fp8_dispatch, max_num_scaleout_ranks, max_num_scaleup_ranks);
+    const auto arenas = get_buffer_arena_sizes(
+        num_max_tokens_per_rank, hidden, num_topk, allow_multiple_reduction, use_fp8_dispatch,
+        max_num_scaleout_ranks, max_num_scaleup_ranks, role, max_attention_ranks, max_ffn_ranks);
+    const auto shared_bytes = math::align(arenas.shared_bytes, kNumAlignmentBytes);
+    if (role != BufferRole::Regular)
+        return {shared_bytes, 0, 0, 0};
+
     const auto slot_bytes = get_zero_copy_slot_bytes(max_num_scaleout_ranks, max_num_scaleup_ranks,
                                                     num_max_tokens_per_rank, hidden, num_topk, use_fp8_dispatch);
     const auto direct_bytes = get_direct_combine_bytes(num_max_tokens_per_rank, hidden, num_topk,
         max_num_scaleout_ranks, max_num_scaleup_ranks, allow_multiple_reduction);
-    return {math::align(num_recv_bytes + num_send_bytes, kNumAlignmentBytes),
-            math::align(direct_bytes, kNumAlignmentBytes), slot_bytes, num_zero_copy_slots};
+    return {shared_bytes, math::align(direct_bytes, kNumAlignmentBytes), slot_bytes, num_zero_copy_slots};
 }
 
 int64_t buffer::BufferSizes::zero_copy_bytes() const {
@@ -542,10 +640,11 @@ int64_t buffer::BufferSizes::zero_copy_bytes() const {
 
 int64_t buffer::calculate_buffer_size(int max_num_scaleout_ranks, int max_num_scaleup_ranks,
                                       int num_max_tokens_per_rank, int hidden, int num_topk,
-                                      bool use_fp8_dispatch, bool allow_multiple_reduction, int num_zero_copy_slots) {
+                                      bool use_fp8_dispatch, bool allow_multiple_reduction, int num_zero_copy_slots,
+                                      BufferRole role, int max_attention_ranks, int max_ffn_ranks) {
     return calculate_buffer_sizes(max_num_scaleout_ranks, max_num_scaleup_ranks, num_max_tokens_per_rank,
                                   hidden, num_topk, use_fp8_dispatch, allow_multiple_reduction,
-                                  num_zero_copy_slots).total_bytes();
+                                  num_zero_copy_slots, role, max_attention_ranks, max_ffn_ranks).total_bytes();
 }
 
 int64_t buffer::get_num_bytes() const {
@@ -584,6 +683,10 @@ buffer::dispatch(const torch::Tensor& x,
 
     const auto& topo = active_rank_topology();
 
+    const bool afd = role != BufferRole::Regular;
+    const auto direction = !afd ? kFused : (role == BufferRole::Attention ? kSend : kRecv);
+    const bool hybrid_afd = afd and topo.mode == topology::kModeHybrid;
+
     // Check data tensor
     const auto [num_tokens, num_cols] = get_shape<2>(x);
     const bool nvfp4 = x.scalar_type() == torch::kByte;
@@ -598,6 +701,8 @@ buffer::dispatch(const torch::Tensor& x,
                    "An FP8-capacity buffer requires one-byte dispatch activations; construct with use_fp8_dispatch=False for BF16");
     EP_HOST_ASSERT((x.size(1) * x.element_size()) % sizeof(int4) == 0);
     EP_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
+    EP_HOST_ASSERT(num_max_tokens_per_rank <= token_capacity_per_rank and
+                   "Dispatch `num_max_tokens_per_rank` exceeds the constructor limit");
 
     // Check SF stuffs
     int num_sf_packs = 0;
@@ -636,6 +741,11 @@ buffer::dispatch(const torch::Tensor& x,
         topk_weights_ptr = topk_weights->data_ptr<float>();
     }
 
+    if (afd) {
+        EP_HOST_ASSERT(num_topk == configured_topk and
+                       "AFD dispatch top-k must match the buffer configuration");
+    }
+
     // Expert receiving counter
     const bool is_capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() != c10::cuda::CaptureStatus::None;
     int* cumulative_local_expert_recv_stats_ptr = nullptr;
@@ -666,8 +776,7 @@ buffer::dispatch(const torch::Tensor& x,
         zero_copy_rows, num_hidden_bytes, num_sf_packs, num_topk,
         zero_copy_base + zero_copy_slot * buffer_sizes.zero_copy_slot_bytes);
     const bool use_zero_copy_slot = allow_zero_copy and buffer_sizes.num_zero_copy_slots > 0 and
-        num_tokens > kNumZeroCopyThreshold and num_max_tokens_per_rank <= zero_copy_num_max_tokens and
-        not do_expand and expert_alignment == 1 and not use_tma_aligned_col_major_sf and
+        num_tokens > kNumZeroCopyThreshold and not do_expand and expert_alignment == 1 and not use_tma_aligned_col_major_sf and
         zero_copy_layout.get_num_bytes() <= buffer_sizes.zero_copy_slot_bytes;
     auto zero_copy_enabled = std::optional<torch::Tensor>();
     layout::ZeroCopyDispatch zero_copy;
@@ -697,7 +806,7 @@ buffer::dispatch(const torch::Tensor& x,
     const int num_smem_bytes = jit::device_runtime->get_num_smem_bytes();
     const int num_channels_per_sm = get_num_channels_per_sm(
         hidden, num_hidden_bytes, num_sf_packs, num_topk, max_num_ranks * num_experts_per_rank,
-        max_num_ranks, num_smem_bytes, prefer_overlap_with_compute);
+        max_num_ranks, num_smem_bytes, prefer_overlap_with_compute, max_num_scaleout_ranks, num_launch_sms);
     NIXL_DEBUG << "NIXL runtime ep buffer uses " << num_channels_per_sm << " channels per SM";
     const int num_channels = num_launch_sms * num_channels_per_sm;
 
@@ -708,11 +817,12 @@ buffer::dispatch(const torch::Tensor& x,
     const int64_t max_linked_list_len = needs_forwarding ? static_cast<int64_t>(num_channels) *
         (static_cast<int64_t>(max_num_scaleout_ranks) * num_max_tokens_per_channel + 1) : 0;
 
-    // Forwarded token [channel, token]: source rank/token (0), chunk-end flag (1),
+    // Forwarded token [channel, token]: source rank/token (0), reserved (1),
     // top-k scale-up peers (2:2+topk), then their destination slots (2+topk:).
     const auto num_max_forwarded_tokens = needs_forwarding ? topo.num_scaleout_ranks * num_max_tokens_per_channel + 1 : 0;
     const auto num_forward_metadata_dims = 2 + num_topk * 2;
-    const bool needs_batch_vote = not needs_forwarding and num_max_tokens_per_rank > kNumMaxSeparateCombineTokens;
+    const bool needs_batch_vote =
+        not afd and not needs_forwarding and num_max_tokens_per_rank > kNumMaxSeparateCombineTokens;
     auto token_metadata_at_forward = needs_batch_vote ? torch::empty({1}, int_options) : alloc_flat(
         max_linked_list_len * num_forward_metadata_dims,
         {num_channels, num_max_forwarded_tokens, num_forward_metadata_dims});
@@ -734,7 +844,8 @@ buffer::dispatch(const torch::Tensor& x,
     }
 
     // Check buffer size
-    const auto send_buffer_offset = get_send_buffer_offset(num_max_tokens_per_rank, hidden, num_topk);
+    const auto send_buffer_offset =
+        afd and not hybrid_afd ? 0 : get_send_buffer_offset(num_max_tokens_per_rank, hidden, num_topk, true);
 
     // Ready and clean host workspace for this round
     const auto host_workspace_layout = layout::WorkspaceLayout(host_workspace);
@@ -780,7 +891,29 @@ buffer::dispatch(const torch::Tensor& x,
                     num_gpu_timeout_cycles,
                     do_cpu_sync,
                     zero_copy,
-                    comm_stream);
+                    comm_stream, direction);
+
+    if (direction == kSend and not hybrid_afd) {
+        const auto event = stream_control_epilogue(
+            {x, sf, topk_idx, topk_weights, copied_topk_idx, psum_num_recv_tokens_per_scaleup_rank,
+             psum_num_recv_tokens_per_expert, num_unaligned_recv_tokens_per_expert},
+            compute_stream, allocate_on_comm_stream, async_with_compute_stream);
+        auto empty_metadata = torch::empty({0, num_topk + 2}, int_options);
+        return {x,
+                {},
+                {},
+                {},
+                copied_topk_idx,
+                0,
+                {},
+                psum_num_recv_tokens_per_scaleup_rank,
+                psum_num_recv_tokens_per_expert,
+                num_unaligned_recv_tokens_per_expert,
+                empty_metadata,
+                token_metadata_at_forward,
+                channel_linked_list,
+                event};
+    }
 
     // Received token counters
     int num_recv_tokens = 0, num_expanded_tokens = 0;
@@ -836,12 +969,19 @@ buffer::dispatch(const torch::Tensor& x,
             if (std::chrono::duration_cast<std::chrono::seconds>(now - start_cpu_time).count() > num_cpu_timeout_secs)
                 throw EPExceptionWithLineInfo("Dispatch CPU wait", get_buffer_info());
         }
-    } else {
+    } else if (direction != kSend) {
         // Reserve every source token in each local slot it may select, plus fixed local alignment slack.
-        num_recv_tokens = num_max_tokens_per_rank * max_num_ranks;
-        num_expanded_tokens = num_recv_tokens * std::min(num_topk, num_local_experts);
-        num_expanded_tokens += (expert_alignment - 1) * num_local_experts;
-        num_expanded_tokens = math::align(num_expanded_tokens, expert_alignment);
+        const int sources = afd
+            ? topo.num_active_scaleout_ranks() * topo.num_active_scaleup_ranks() - topo.num_ffn_ranks()
+            : max_num_ranks;
+        num_recv_tokens = num_max_tokens_per_rank * sources;
+        const int64_t expanded =
+            math::align(int64_t{num_recv_tokens} * std::min(num_topk, num_local_experts) +
+                            int64_t{expert_alignment - 1} * num_local_experts,
+                        int64_t{expert_alignment});
+        EP_HOST_ASSERT(expanded <= std::numeric_limits<int>::max() and
+                       "Expanded dispatch receive capacity exceeds INT_MAX");
+        num_expanded_tokens = static_cast<int>(expanded);
     }
 
     // Allocate received tensors
@@ -910,7 +1050,8 @@ buffer::dispatch(const torch::Tensor& x,
                                   recv_src_metadata.data_ptr<int>(),
                                   channel_linked_list_ptr,
                                   num_unaligned_recv_tokens_per_expert_ptr,
-                                  do_cpu_sync ? num_recv_tokens : -1, max_num_scaleout_ranks == 1, max_num_scaleup_ranks, num_max_tokens_per_rank,
+                                  (do_cpu_sync or direction == kSend) ? num_recv_tokens : -1,
+                                  max_num_scaleout_ranks == 1, max_num_scaleup_ranks, num_max_tokens_per_rank,
                                   num_hidden_bytes,
                                   num_sf_packs, recv_sf_token_stride, recv_sf_hidden_stride,
                                   num_experts_per_rank, num_topk, expert_alignment,
@@ -920,7 +1061,7 @@ buffer::dispatch(const torch::Tensor& x,
                                   num_channels_per_sm,
                                   do_expand, do_zero_padding,
                                   zero_copy.enabled,
-                                  comm_stream);
+                                  comm_stream, afd);
 
     // Stream control
     const auto event = stream_control_epilogue(
@@ -970,6 +1111,10 @@ buffer::combine(const torch::Tensor& x,
                 bool use_expanded_layout) const {
     const auto& topo = active_rank_topology();
 
+    const bool afd = role != BufferRole::Regular;
+    const auto direction = !afd ? kFused : (role == BufferRole::Attention ? kRecv : kSend);
+    const bool hybrid_afd = afd and topo.mode == topology::kModeHybrid;
+
     // Check data
     const auto [num_tokens, hidden] = get_shape<2>(x);
     EP_HOST_ASSERT(x.is_cuda() and x.is_contiguous());
@@ -985,7 +1130,7 @@ buffer::combine(const torch::Tensor& x,
     EP_HOST_ASSERT(num_psum_slots == max_num_scaleup_ranks + 1);
     EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank.is_cuda() and psum_num_recv_tokens_per_scaleup_rank.is_contiguous());
     EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank.scalar_type() == torch::kInt);
-    EP_HOST_ASSERT(num_combined_tokens <= num_max_tokens_per_rank);
+    EP_HOST_ASSERT(num_combined_tokens <= num_max_tokens_per_rank and num_max_tokens_per_rank <= token_capacity_per_rank);
 
     // Check metadata
     // For reduction mode, `num_reduced_tokens` means the number of unexpanded tokens
@@ -994,6 +1139,11 @@ buffer::combine(const torch::Tensor& x,
     EP_HOST_ASSERT(num_topk_p2 == num_topk + 2);
     EP_HOST_ASSERT(src_metadata.is_cuda() and src_metadata.is_contiguous());
     EP_HOST_ASSERT(src_metadata.scalar_type() == torch::kInt);
+
+    if (afd) {
+        EP_HOST_ASSERT(hidden == configured_hidden and num_topk == configured_topk and
+                       "AFD hidden size and top-k must match the buffer configuration");
+    }
 
     // Check optional tensors
     const auto bias_opts = std::vector({bias_0, bias_1});
@@ -1014,7 +1164,8 @@ buffer::combine(const torch::Tensor& x,
     const auto compute_stream = stream_control_prologue(previous_event, allocate_on_comm_stream, stream_guard);
 
     // Check buffer size
-    const auto send_buffer_offset = get_send_buffer_offset(num_max_tokens_per_rank, hidden, num_topk);
+    const auto send_buffer_offset =
+        afd and not hybrid_afd ? 0 : get_send_buffer_offset(num_max_tokens_per_rank, hidden, num_topk, false);
 
     // The linked list retains the channel count in both modes.
     const auto [num_channels, list_len, list_width] = get_shape<3>(channel_linked_list);
@@ -1024,7 +1175,8 @@ buffer::combine(const torch::Tensor& x,
     const int num_channels_per_sm = num_channels / num_launch_sms;
     const auto num_max_tokens_per_channel = math::ceil_div(num_max_tokens_per_rank, num_channels);
     const auto num_max_forwarded_tokens = max_num_scaleout_ranks > 1 ? topo.num_scaleout_ranks * num_max_tokens_per_channel + 1 : 0;
-    const bool needs_batch_vote = max_num_scaleout_ranks == 1 and num_max_tokens_per_rank > kNumMaxSeparateCombineTokens;
+    const bool needs_batch_vote = not afd and max_num_scaleout_ranks == 1 and
+        num_max_tokens_per_rank > kNumMaxSeparateCombineTokens;
     if (needs_batch_vote) {
         EP_HOST_ASSERT(token_metadata_at_forward.dim() == 1 and token_metadata_at_forward.numel() == 1 and
                        "Direct combine requires the batch-size decision from its dispatch handle");
@@ -1057,7 +1209,8 @@ buffer::combine(const torch::Tensor& x,
     });
 
     const layout::CombineRecvBuffers recv_buffers{
-        buffer_ptr, get_small_combine_buffer(num_max_tokens_per_rank, hidden, num_topk),
+        buffer_ptr,
+        afd ? nullptr : get_small_combine_buffer(num_max_tokens_per_rank, hidden, num_topk),
         token_metadata_at_forward.data_ptr<int>()};
     // Push data into remote buffers
     launch_combine(
@@ -1075,28 +1228,31 @@ buffer::combine(const torch::Tensor& x,
         num_channels_per_sm,
         jit::device_runtime->get_num_smem_bytes(),
         use_expanded_layout, allow_multiple_reduction,
-        comm_stream);
+        comm_stream, direction);
 
     // Allocate output tensors
     combined_x = torch::empty({num_combined_tokens, hidden}, x.options());
 
     // Combine pushed data
     stream_control_before_epilogue(previous_event_before_epilogue);
-    launch_combine_reduce_epilogue(combined_x.data_ptr(),
-                                   combined_topk_idx.data_ptr<topk_idx_t>(),
-                                   num_combined_tokens, num_max_tokens_per_rank,
-                                   hidden,
-                                   num_experts_per_rank, num_topk,
-                                   num_gpu_timeout_cycles,
-                                   recv_buffers,
-                                   bias_ptrs[0], bias_ptrs[1],
-                                   get_topology_ptr(),
-                                   jit::device_runtime->get_num_sms(), num_launch_sms,
-                                   jit::device_runtime->get_num_smem_bytes(),
-                                   max_num_scaleout_ranks == 1, max_num_scaleup_ranks,
-                                   num_channels_per_sm,
-                                   use_expanded_layout, allow_multiple_reduction,
-                                   comm_stream);
+    if (direction != kSend) {
+        launch_combine_reduce_epilogue(combined_x.data_ptr(),
+                                       combined_topk_idx.data_ptr<topk_idx_t>(),
+                                       token_result_imm_completions.defined() ? token_result_imm_completions.data_ptr<uint8_t>() : nullptr,
+                                       num_combined_tokens, num_max_tokens_per_rank,
+                                       hidden,
+                                       num_experts_per_rank, num_topk,
+                                       num_gpu_timeout_cycles,
+                                       recv_buffers,
+                                       bias_ptrs[0], bias_ptrs[1],
+                                       get_topology_ptr(),
+                                       jit::device_runtime->get_num_sms(), num_launch_sms,
+                                       jit::device_runtime->get_num_smem_bytes(),
+                                       max_num_scaleout_ranks == 1, max_num_scaleup_ranks,
+                                       num_channels_per_sm,
+                                       use_expanded_layout, allow_multiple_reduction,
+                                       comm_stream, direction);
+    }
 
     // Stream control
     const auto event = stream_control_epilogue(
@@ -1119,8 +1275,13 @@ void register_apis(pybind11::module_& m) {
         .def(pybind11::init<>())
         .def("current_stream_wait", &EventHandle::current_stream_wait);
 
+    pybind11::enum_<BufferRole>(m, "BufferRole")
+        .value("REGULAR", BufferRole::Regular)
+        .value("ATTENTION", BufferRole::Attention)
+        .value("FFN", BufferRole::FFN);
+
     pybind11::class_<buffer>(m, "ElasticBuffer")
-        .def(pybind11::init<bool, bool, bool, int, int, bool, int, int, int, int, std::string, int, int, int, int, int, int>())
+        .def(pybind11::init<bool, bool, bool, int, int, bool, int, int, int, int, std::string, int, int, int, int, int, int, BufferRole, int, int>())
         .def_property_readonly("num_bytes", &buffer::get_num_bytes)
         .def("destroy", &buffer::destroy)
         .def("get_comm_stream", &buffer::get_comm_stream)
@@ -1132,6 +1293,7 @@ void register_apis(pybind11::module_& m) {
         .def("get_local_agent_name", &buffer::get_local_agent_name)
         .def("get_local_metadata", [](const buffer& self) { return pybind11::bytes(self.get_local_metadata()); })
         .def("get_local_peer_info", &buffer::get_local_peer_info)
+        .def("get_afd_dispatch_channels", &buffer::get_afd_dispatch_channels)
         .def("connect_ranks", &buffer::connect_ranks)
         .def("get_connected_ranks", &buffer::get_connected_ranks)
         .def("read_profile", &buffer::read_profile)

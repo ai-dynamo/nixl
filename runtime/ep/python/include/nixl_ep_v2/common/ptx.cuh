@@ -97,6 +97,10 @@ __forceinline__ __device__ void st_bulk(void* smem_ptr) {
     __syncwarp();
 }
 
+__forceinline__ __device__ void fence_proxy_async_global() {
+    asm volatile("fence.proxy.async.global;" ::: "memory");
+}
+
 __forceinline__ __device__ void tma_store_fence() {
     asm volatile("fence.proxy.async.shared::cta;");
 }
@@ -181,16 +185,18 @@ __forceinline__ __device__ bool cta_barrier_or(int idx, bool pred) {
 }
 
 /// LD/ST instructions
+template <bool kNonCoherent>
 __forceinline__ __device__ int4 ldg_with_gez_pred(const int4* ptr, int value, TMACacheHint cache_hint = TMACacheHint::kEvictFirst) {
+    static constexpr char kNC[] = ".nc", kDefault[] = "";
     int4 ret = make_int4(0, 0, 0, 0);
     asm volatile(
         "{\n\t"
         "  .reg .pred p;\n\t"
         "  setp.ge.s32 p, %5, 0;\n\t"
-        "  @p ld.L1::no_allocate.L2::cache_hint.global.nc.v4.s32 {%0, %1, %2, %3}, [%4], %6;\n\t"
+        "  @p ld.L1::no_allocate.L2::cache_hint.global%7.v4.s32 {%0, %1, %2, %3}, [%4], %6;\n\t"
         "}"
         : "+r"(ret.x), "+r"(ret.y), "+r"(ret.z), "+r"(ret.w)
-        : "l"(ptr), "r"(value), "l"(cache_hint)
+        : "l"(ptr), "r"(value), "l"(cache_hint), "C"(kNonCoherent ? kNC : kDefault)
         : "memory");
     return ret;
 }
@@ -280,6 +286,10 @@ __forceinline__ __device__ unsigned atom_add_acq_rel_gpu(unsigned* ptr, unsigned
     unsigned old;
     asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(ptr), "r"(value) : "memory");
     return old;
+}
+
+__forceinline__ __device__ void st_release_gpu(void* ptr, const int64_t value) {
+    asm volatile("st.release.gpu.global.u64 [%0], %1;" :: "l"(ptr), "l"(value) : "memory");
 }
 
 __forceinline__ __device__ void st_relaxed_gpu(unsigned* ptr, unsigned value) {

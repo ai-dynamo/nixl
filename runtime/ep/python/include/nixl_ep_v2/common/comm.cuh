@@ -9,6 +9,7 @@
 
 #include <nixl_ep_v2/common/ptx.cuh>
 #include <nixl_ep_v2/common/layout.cuh>
+#include <nixl_ep_v2/common/nixl_channels.cuh>
 #include <nixl_ep_v2/common/nixl_transport.cuh>
 #include <nixl_ep_v2/common/topology.cuh>
 
@@ -76,40 +77,31 @@ __device__ __forceinline__ void red_add_rel_and_wait(const nixl::NIXLTransport& 
         }, start_clock);
 }
 
-// Channel 0 for notify warps and mapped-only or one-channel contexts; otherwise stripe over the fixed launch grid.
-template <int kNumLaunchSMs, int kNumChannelsPerSM, bool kWithNotifyWarps = false>
-__device__ __forceinline__ int get_channel_idx(int sm_idx, int channel_in_sm_idx,
-                                               int num_channels, bool is_notify_warp = false) {
-    if (num_channels <= 1)
-        return 0;
-
-    // The notify warp always use 1 SM and 1 channel
-    if (is_notify_warp)
-        return 0;
-
-    // Data channels
-    constexpr int kChannelStartIdx = static_cast<int>(kWithNotifyWarps);
-    const int num_available_channels = num_channels - kChannelStartIdx;
-    if (kNumLaunchSMs <= num_available_channels) {
-        // A single SM uses an entire channel
-        // e.g., 3 SMs and 10 channels
-        // SM 0: 0 3 6 9
-        // SM 1: 1 4 7
-        // SM 2: 2 5 8
-        const int num_channels_in_sm = (num_available_channels / kNumLaunchSMs) + (sm_idx < (num_available_channels % kNumLaunchSMs));
-        return kChannelStartIdx + sm_idx + (channel_in_sm_idx % num_channels_in_sm) * kNumLaunchSMs;
-    } else {
-        // All SMs share all channels
-        const auto global_channel_idx = sm_idx * kNumChannelsPerSM + channel_in_sm_idx;
-        return kChannelStartIdx + (global_channel_idx % num_available_channels);
+// One warp per QP advances the polling indices before the dispatch or combine entry barrier.
+template <int kNumNotifyWarps, int kNumScaleoutWarps, int kNumMaxScaleupRanks>
+__device__ __forceinline__ void advance_signal_cursors(const nixl::NIXLTransport& transport,
+                                                       const topology::EPTopology& topo,
+                                                       const int sm_idx, const int warp_idx, const int lane_idx, const int num_active_sms) {
+    const auto& ctx = transport.ctx;
+    if (warp_idx >= kNumNotifyWarps + kNumScaleoutWarps) {
+        const int forward_warp_idx = warp_idx - kNumNotifyWarps - kNumScaleoutWarps;
+        if (owns_signal_cursor(sm_idx, forward_warp_idx, num_active_sms, ctx.num_channels - 1)) {
+            if (lane_idx != topo.scaleout_rank_idx and topo.is_scaleout_active(lane_idx)) {
+                const int peer_id = topology::scaleout_peer<kNumMaxScaleupRanks>(topo, lane_idx);
+                auto* state = &topo.completion_usage[peer_id * ctx.num_channels + transport.channel];
+                if (state->consumed != 0) {
+                    state->start_ci += state->consumed;
+                    state->consumed = 0;
+                }
+            }
+        }
     }
 }
 
 enum class Leg { kScaleup, kScaleout };
 
-// One leg of the per-peer barrier, run by the calling block: thread `t` arrives on peer position `t` of the leg (a scale-up
-// position of our domain, or a domain at our position) by incrementing the peer's arrival word for us, then
-// waits until our word for the peer reaches the same count. Masked peers are skipped; nothing is reset on a mask change (a connect restarts a pair's words, host side).
+// Visit peer positions in ascending order so the first group can finish before higher positions need their replies.
+// Mask changes preserve each pair's counters. Reconnecting resets them on the host.
 template <int kNumThreads, int64_t kNumTimeoutCycles, int kTag, int kNumMaxScaleupRanks,
           bool kWaitForLocalCompletion = false>
 __device__ __forceinline__ void peer_barrier_leg_rt(const nixl::NIXLTransport& transport,
@@ -119,8 +111,7 @@ __device__ __forceinline__ void peer_barrier_leg_rt(const nixl::NIXLTransport& t
     const bool scaleout_leg = leg == Leg::kScaleout;
     const int my_world_rank = transport.ctx.world_rank;
     const int num_ranks = scaleout_leg ? topo.num_scaleout_ranks : topo.num_scaleup_ranks;
-    EP_STATIC_ASSERT(kNumMaxScaleupRanks <= kNumThreads and topology::kNumMaxScaleoutRanksCap <= kNumThreads, "Insufficient threads for one arrival per peer");
-    if (thread_idx < num_ranks) {
+    for (; thread_idx < num_ranks; thread_idx += kNumThreads) {
         const bool active = scaleout_leg ? topo.is_scaleout_active(thread_idx) : topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, thread_idx);
         const int world_rank = scaleout_leg ?
             topology::scaleout_peer<kNumMaxScaleupRanks>(topo, thread_idx) :
@@ -156,7 +147,8 @@ __device__ __forceinline__ void peer_barrier_leg_rt(const nixl::NIXLTransport& t
 
 // Direct peers exchange READY (+1) at entry and ARRIVED (+1) after outgoing stores. A combine into separate rows
 // skips READY for a peer whose previous direct dispatch ARRIVED proves that its preceding reduction finished.
-// Hybrid barriers advance by one. Only reconnect resets the pair's signal, expectation and dispatch marker.
+// Hybrid barriers advance by one. Reconnect resets both counters and the dispatch marker.
+// Direct AFD combine also clears the FFN marker when it consumes the dispatch handshake.
 template <int64_t kNumTimeoutCycles, int kTag>
 __device__ __forceinline__ void peer_signal_wait_rt(const layout::WorkspaceLayout& workspace, const topology::EPTopology& topo,
                                                      int pos, int world_rank, int64_t threshold,
@@ -251,32 +243,52 @@ __device__ __forceinline__ bool direct_grid_arrive(unsigned* grid_counter, int n
 
 // The last block exchanges ARRIVED with every active peer, including those with no payload. When READY is
 // required, it acquires READY before signaling ARRIVED. All writers finish reading expectations before grid arrival.
-template <int64_t kNumTimeoutCycles, int kTag, int kNumMaxScaleupRanks, typename OnPeerReady = decltype(nullptr)>
+template <int64_t kNumTimeoutCycles, int kTag, int kNumMaxScaleupRanks, int kDirection = adaptive::kFused,
+          typename OnPeerReady = decltype(nullptr)>
 __device__ __forceinline__ void peer_arrived_exchange_rt(const nixl::NIXLTransport& transport,
                                                          const layout::WorkspaceLayout& workspace,
                                                          const topology::EPTopology& topo, int lane_idx, bool separate_buffer = false,
                                                          OnPeerReady on_peer_ready = nullptr) {
-    for (int pos = lane_idx; pos < topo.num_scaleup_ranks; pos += 32) {
-        if (pos == topo.scaleup_rank_idx or not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, pos))
-            continue;
-        const int world_rank = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, pos);
-        if (not skip_combine_ready(workspace, world_rank, separate_buffer))
-            peer_signal_wait_rt<kNumTimeoutCycles, kTag>(workspace, topo, pos, world_rank,
-                                                        *workspace.get_peer_barrier_expected_ptr(world_rank) + 1, false);
-        if constexpr (not std::is_same_v<OnPeerReady, decltype(nullptr)>)
-            on_peer_ready(world_rank);
-        transport.red_add_rel(workspace.get_peer_barrier_signal_ptr(transport.ctx.world_rank), int64_t{1}, world_rank);
+    constexpr bool isAfd = kDirection != adaptive::kFused;
+    const auto for_each_peer = [&](auto visit) {
+        for (int pos = lane_idx; pos < topo.num_scaleup_ranks; pos += 32) {
+            if ((not isAfd and pos == topo.scaleup_rank_idx) or not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, pos))
+                continue;
+            const int peer = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, pos);
+            const bool expect_ready = kDirection != adaptive::kRecv and not skip_combine_ready(workspace, peer, separate_buffer);
+            visit(pos, peer, *workspace.get_peer_barrier_expected_ptr(peer), expect_ready);
+        }
+    };
+
+    // Fused EP must publish ARRIVED to all peers before waiting for any ARRIVED.
+    if constexpr (kDirection != adaptive::kRecv) {
+        for_each_peer([&](int pos, int peer, int64_t& expected, bool expect_ready) {
+            const int64_t ready = expected + 1;
+            if (expect_ready)
+                peer_signal_wait_rt<kNumTimeoutCycles, kTag>(workspace, topo, pos, peer, ready, false);
+            if constexpr (not isAfd and not std::is_same_v<OnPeerReady, decltype(nullptr)>)
+                on_peer_ready(peer);
+            transport.red_add_rel(workspace.get_peer_barrier_signal_ptr(transport.ctx.world_rank), int64_t{1}, peer);
+            if constexpr (kDirection == adaptive::kSend) {
+                if (expect_ready)
+                    expected = ready;
+                if constexpr (kTag == kDirectDispatchTag)
+                    *workspace.get_dispatch_arrived_epoch_ptr(peer) = ready + 1;
+                else
+                    // Skipping READY leaves the FFN's incoming counter unchanged. Consume the
+                    // dispatch marker explicitly so a second combine waits for Attention.
+                    *workspace.get_dispatch_arrived_epoch_ptr(peer) = 0;
+            }
+        });
     }
-    for (int pos = lane_idx; pos < topo.num_scaleup_ranks; pos += 32) {
-        if (pos == topo.scaleup_rank_idx or not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, pos))
-            continue;
-        const int world_rank = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, pos);
-        const auto expected_ptr = workspace.get_peer_barrier_expected_ptr(world_rank);
-        const int64_t expected = *expected_ptr + (skip_combine_ready(workspace, world_rank, separate_buffer) ? 1 : 2);
-        peer_signal_wait_rt<kNumTimeoutCycles, kTag>(workspace, topo, pos, world_rank, expected, true);
-        if constexpr (kTag == kDirectDispatchTag)
-            *workspace.get_dispatch_arrived_epoch_ptr(world_rank) = expected + 1;
-        *expected_ptr = expected;
+    if constexpr (kDirection != adaptive::kSend) {
+        for_each_peer([&](int pos, int peer, int64_t& expected, bool expect_ready) {
+            const int64_t arrived = expected + (expect_ready ? 2 : 1);
+            peer_signal_wait_rt<kNumTimeoutCycles, kTag>(workspace, topo, pos, peer, arrived, true);
+            if constexpr (kTag == kDirectDispatchTag)
+                *workspace.get_dispatch_arrived_epoch_ptr(peer) = arrived + 1;
+            expected = arrived;
+        });
     }
     __syncwarp();
 }

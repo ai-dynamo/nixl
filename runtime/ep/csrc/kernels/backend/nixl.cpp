@@ -5,7 +5,6 @@
 // The NIXL transport of the adaptive EP kernels, host side (see `nixl.hpp`)
 #include <algorithm>
 #include <chrono>
-#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <thread>
@@ -152,15 +151,22 @@ static nixl_status_t invalidate_remote_md(nixlAgent& agent, const std::string& n
 }
 
 NIXLEPContext::NIXLEPContext(const std::string& agent_name, int world_rank, int num_world_ranks,
-                             int max_num_scaleup_ranks, int64_t num_region_bytes, int num_channels):
+                             int max_num_scaleup_ranks, int64_t num_region_bytes, int num_channels,
+                             int64_t required_notifs, int64_t min_peer_region_bytes):
     world_rank(world_rank), num_world_ranks(num_world_ranks), max_num_scaleup_ranks(max_num_scaleup_ranks),
-    num_region_bytes(num_region_bytes), peers(num_world_ranks), connected(num_world_ranks, 0),
+    num_region_bytes(num_region_bytes), min_peer_region_bytes(min_peer_region_bytes),
+    peers(num_world_ranks), connected(num_world_ranks, 0),
     world_to_slot(num_world_ranks, -1), endpoint_connected(num_world_ranks, 0),
     known_agent_names(num_world_ranks), p2p_ptrs_host(num_world_ranks, nullptr) {
     world_to_slot[world_rank] = 0;
-    if (num_channels < 1 or num_channels > kNumMaxUCXDeviceChannels)
-        throw EPException("NIXL", __FILE__, __LINE__, "UCX connects at most " + std::to_string(kNumMaxUCXDeviceChannels) + " device channels per peer, got " + std::to_string(num_channels) + ": set NIXL_EP_NIXL_NUM_CHANNELS between 1 and " + std::to_string(kNumMaxUCXDeviceChannels));
     const bool direct_only = num_world_ranks == max_num_scaleup_ranks;
+    if (not direct_only and (required_notifs < 2 or required_notifs > 16384))
+        throw EPException("NIXL", __FILE__, __LINE__, "Hybrid buffer requires " + std::to_string(required_notifs) +
+                          " notifications per channel, outside the supported range of 2 to 16384");
+    const int min_channels = direct_only ? 1 : 2;  // Hybrid reserves channel zero for metadata.
+    if (num_channels < min_channels or num_channels > kNumMaxUCXDeviceChannels)
+        throw EPException("NIXL", __FILE__, __LINE__, "num_channels must be between " + std::to_string(min_channels) +
+                          " and " + std::to_string(kNumMaxUCXDeviceChannels) + ", got " + std::to_string(num_channels));
     CUDA_RUNTIME_CHECK(cudaGetDevice(&device_id));
     CUdevice device;
     CUDA_DRIVER_CHECK(lazy_cuDeviceGet(&device, device_id));
@@ -220,11 +226,15 @@ NIXLEPContext::NIXLEPContext(const std::string& agent_name, int world_rank, int 
     init_params["ucx_num_device_channels"] = std::to_string(num_channels);
     init_params["ucx_error_handling_mode"] = "none";
     init_params["num_workers"] = "1";
-    init_params["engine_config"] =
-        "RC_GDA_NUM_PRE_ALLOC_EPS=" + std::to_string(std::max(1, num_world_ranks / max_num_scaleup_ranks - 1)) +
-        ",UD_LINGER_TIMEOUT=1s";
-    if (direct_only)
+    init_params["engine_config"] = "UD_LINGER_TIMEOUT=1s";
+    if (direct_only) {
+        init_params["engine_config"] += ",RC_GDA_NUM_PRE_ALLOC_EPS=1";
         set_direct_transport_default(init_params["engine_config"]);
+    } else {
+        init_params["ucx_max_notif_per_channel"] = std::to_string(required_notifs);
+        // Allow one slot for the self-connection alongside the remote rail peers.
+        init_params["engine_config"] += ",RC_GDA_NUM_PRE_ALLOC_EPS=" + std::to_string(num_world_ranks / max_num_scaleup_ranks);
+    }
     NIXL_CHECK(state->agent->createBackend("UCX", init_params, state->backend));
     state->extra_params.backends.push_back(state->backend);
 
@@ -334,7 +344,8 @@ void NIXLEPContext::connect_ranks(const std::vector<int>& world_ranks, const std
             refuse(world_rank, wr, "Topology mapping omits a requested peer");
         if (peer_infos[i].world_rank != wr or peer_infos[i].region_base == 0)
             refuse(world_rank, wr, "Peer info does not match the world rank");
-        if (peer_infos[i].num_region_bytes < static_cast<uint64_t>(num_region_bytes))
+        const auto required_bytes = min_peer_region_bytes > 0 ? min_peer_region_bytes : num_region_bytes;
+        if (peer_infos[i].num_region_bytes < static_cast<uint64_t>(required_bytes))
             refuse(world_rank, wr, "Peer region is too small");
         if (remote_agent_names[i].empty())
             refuse(world_rank, wr, "Peer agent name is empty");
@@ -489,7 +500,8 @@ void NIXLEPContext::stage_views() {
         const bool has_endpoint = connected[r] and endpoint_connected[r];
         any_endpoint |= has_endpoint;
         remote_descs.addDesc(has_endpoint ?
-            nixlRemoteDesc(static_cast<uintptr_t>(peers[r].region_base), static_cast<size_t>(num_region_bytes), static_cast<uint64_t>(peers[r].device_id), known_agent_names[r]) :
+            nixlRemoteDesc(static_cast<uintptr_t>(peers[r].region_base), static_cast<size_t>(peers[r].num_region_bytes),
+                           static_cast<uint64_t>(peers[r].device_id), known_agent_names[r]) :
             nixlRemoteDesc(0, static_cast<size_t>(num_region_bytes), 0, nixl_null_agent));
     }
     nixlMemViewH next_remote = nullptr;

@@ -9,7 +9,6 @@
 #include <nixl_ep_v2/common/ptx.cuh>
 #include <nixl_ep_v2/common/layout.cuh>
 #include <nixl_ep_v2/common/topology.cuh>
-#include <nixl_ep_v2/impls/adaptive/combine_policy.cuh>
 
 #include <nixl_ep_v2/impls/combine_utils.cuh>
 
@@ -23,18 +22,21 @@ template <bool kUseExpandedLayout, bool kAllowMultipleReduction, bool kDirectOnl
           int kHidden,
           int kNumExpertsPerRank, int kNumTopk,
           int64_t kNumTimeoutCycles,
+          int kDirection = kFused,
           int kNumThreads = kNumWarps * 32,
           int kNumHiddenBytes = kHidden * sizeof(nv_bfloat16)>
 __global__ void __launch_bounds__(kNumThreads, 1)
 combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
                              topk_idx_t* combined_topk_idx,
+                             uint8_t* token_result_imm_completions,
                              layout::CombineRecvBuffers buffer,
                              void* bias_0, void* bias_1,
                              const int num_combined_tokens,
                              const topology::EPTopology* topology_ptr,
                              const int num_max_tokens_per_rank) {
     // Topology
-    const auto topo = topology::load(topology_ptr);
+    const bool isAfd = kDirection != kFused;
+    const auto topo = topology::load<isAfd>(topology_ptr);
 #if defined(EP_ADAPTIVE_PROFILE) && EP_ADAPTIVE_PROFILE
     const auto profile_workspace = nixl::load_context(topo.transport).local_base;
 #endif
@@ -42,15 +44,16 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     const int num_scaleout_ranks = topo.num_scaleout_ranks, num_scaleup_ranks = topo.num_scaleup_ranks;
     constexpr int num_channels = kNumChannelsPerSM * kNumLaunchSMs;
     const int num_experts_per_rank = kNumExpertsPerRank;
-    const int num_tokens_in_scaleup_layout = get_num_tokens_in_layout(kAllowMultipleReduction, num_scaleup_ranks, kNumTopk);
+    const bool is_direct = kDirectOnly or topo.mode == topology::kModeDirect;
+    const int reply_ranks = is_direct and isAfd ? topo.num_ffn_ranks() : num_scaleup_ranks;
+    const int num_tokens_in_scaleup_layout =
+        get_num_tokens_in_layout(kAllowMultipleReduction, reply_ranks, kNumTopk);
 
     // Which rows hold the data to reduce:
     //   hybrid: the scale-out receive rows, indexed by the scale-out rank (domain) owning the expert
     //   direct: the scale-up rows (the direct receive buffer), indexed by the position of the rank owning the expert
     //           (see the direct-mode note in `dispatch.cuh`)
-    const bool is_direct = kDirectOnly or topo.mode == topology::kModeDirect;
-    const bool use_incremental_combine = not kDirectOnly and combine_policy::use_incremental(topo, num_combined_tokens);
-    const int num_reduce_ranks = is_direct ? num_scaleup_ranks : num_scaleout_ranks;
+    const int num_reduce_ranks = is_direct ? reply_ranks : num_scaleout_ranks;
     const bool use_rank_layout = elastic::use_rank_layout(kAllowMultipleReduction, num_reduce_ranks, kNumTopk);
     const int num_tokens_in_layout = get_num_tokens_in_layout(kAllowMultipleReduction, num_reduce_ranks, kNumTopk);
 
@@ -91,12 +94,21 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
         if (lane_idx < kNumTopk) {
             const int dst_expert_idx = static_cast<int>(combined_topk_idx[token_idx * kNumTopk + lane_idx]);
             owner = dst_expert_idx >= 0 ? dst_expert_idx / num_experts_per_rank : -1;
-            const int owner_slot = topology::rank_slot(topo, owner);
-            const int owner_domain = owner_slot / kNumMaxScaleupRanks, owner_position = owner_slot % kNumMaxScaleupRanks;
-            // A selection of a masked rank's expert was dropped at dispatch: no row to reduce, weight zero
-            if (owner >= 0 and (owner_slot < 0 or not topo.is_active(owner_domain, owner_position)))
-                owner = -1;
-            stored_dst_rank_idx = owner >= 0 ? (is_direct ? owner_position : owner_domain) : -1;
+            if constexpr (kDirection == kRecv) {
+                // Direct AFD replies use FFN roster order. Hybrid replies use the FFN's domain.
+                const int extent = topology::ffn_extent_rank(topo, owner);
+                if (extent < 0)
+                    owner = -1;
+                else
+                    stored_dst_rank_idx = is_direct ? owner : extent / num_scaleup_ranks;
+            } else {
+                const int owner_slot = topology::rank_slot(topo, owner);
+                const int owner_domain = owner_slot / kNumMaxScaleupRanks, owner_position = owner_slot % kNumMaxScaleupRanks;
+                // A selection of a masked rank's expert was dropped at dispatch: no row to reduce, weight zero
+                if (owner >= 0 and (owner_slot < 0 or not topo.is_active(owner_domain, owner_position)))
+                    owner = -1;
+                stored_dst_rank_idx = owner >= 0 ? (is_direct ? owner_position : owner_domain) : -1;
+            }
         }
         __syncwarp();
 
@@ -134,58 +146,18 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     // These indices are immutable inputs; receive payload and bias loads stay after the main-kernel wait.
     int cached_token_idx = -1;
     TokenIndices token_indices = {-1, 0u};
-    if (use_chunking and global_warp_idx < num_work_items) {
+    if ((use_chunking or not is_direct) and global_warp_idx < num_work_items) {
         cached_token_idx = global_warp_idx / num_items_per_token;
         token_indices = preprocess_token(cached_token_idx);
     }
 
-    // Main combine waits for final completion at larger batches; small hybrid batches poll their rows below.
     // NOTES: PDL is used, please do not use `__ldg`
     cudaGridDependencySynchronize();
     EP_PROFILE_STAMP(profile_workspace, CombineReduceReady);
 
-    int64_t* ready_atomic_buff = nullptr;
-    if (use_incremental_combine) {
-        const auto ctx = nixl::load_context(topo.transport);
-        ready_atomic_buff = layout::WorkspaceLayout(ctx.local_base).get_combine_ready_atomic_buff();
-    }
-
-    // Read from buffers and do reduction
-    for (int item_idx = global_warp_idx; item_idx < num_work_items; item_idx += kNumWarps * kNumSMs) {
-        const int token_idx = item_idx / num_items_per_token;
-        const int chunk_idx = item_idx % num_items_per_token;
-        if (token_idx != cached_token_idx) {
-            token_indices = preprocess_token(token_idx);
-            cached_token_idx = token_idx;
-        }
-        const int stored_dst_rank_idx = token_indices.stored_dst_rank_idx;
-        const auto reduce_valid_mask = token_indices.reduce_valid_mask;
-
-        // One lane per remote producing domain waits for this token's cumulative channel watermark
-        if (use_incremental_combine) {
-            const bool lane_polls = ptx::deduplicate(stored_dst_rank_idx, lane_idx) and
-                                    stored_dst_rank_idx >= 0 and stored_dst_rank_idx != topo.scaleout_rank_idx;
-            if (lane_polls) {
-                const int channel_idx = token_idx % num_channels;
-                const auto completion_ptr = ready_atomic_buff +
-                    channel_idx * topology::kNumMaxScaleoutRanksCap + stored_dst_rank_idx;
-                comm::timeout_while<kNumTimeoutCycles>([&](bool is_last_check) {
-                    const auto signal = ptx::ld_volatile<int64_t>(completion_ptr);
-                    if (signal > token_idx) {
-                        ptx::fence_acq_rel_sys();
-                        return true;
-                    }
-                    if (is_last_check) {
-                        printf("NIXL EP adaptive combine (reduce epilogue) timeout, scale-out: %d/%d, scale-up: %d/%d, "
-                               "channel: %d, source domain: %d, token: %d, signal: %lld\n",
-                               topo.scaleout_rank_idx, num_scaleout_ranks, topo.scaleup_rank_idx, num_scaleup_ranks,
-                               channel_idx, stored_dst_rank_idx, token_idx, static_cast<long long>(signal));
-                    }
-                    return false;
-                });
-            }
-            __syncwarp();
-        }
+    const auto finish_token = [&]<bool kHybridReceive = false>(const int token_idx, const int chunk_idx, const TokenIndices& indices) {
+        const int stored_dst_rank_idx = indices.stored_dst_rank_idx;
+        const auto reduce_valid_mask = indices.reduce_valid_mask;
 
         // Iterate over per-hidden-chunk stage
         // Specialize the gather slot count for the runtime layout.
@@ -198,7 +170,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
                 }
             );
             const auto reduce_chunk = [&]<int kChunkHiddenVec, int kChunkUnroll, bool kBatchRowLoads = false>(int vec_offset) {
-                combine_reduce<kChunkHiddenVec, kChunkUnroll, kNumTokensInLayout, kBatchRowLoads>(
+                combine_reduce<kChunkHiddenVec, kChunkUnroll, kNumTokensInLayout, kBatchRowLoads, not kHybridReceive>(
                     lane_idx, topk_slot_idx, static_cast<combine_vec_t*>(tma_buffer.get_base_ptr()) + vec_offset,
                     [=](int slot_idx) {
                         return static_cast<combine_vec_t*>(
@@ -238,7 +210,106 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
             ptx::tma_store_commit();
         }
         __syncwarp();
+    };
+
+    if (is_direct) {
+        for (int item_idx = global_warp_idx; item_idx < num_work_items; item_idx += kNumWarps * kNumSMs) {
+            const int token_idx = item_idx / num_items_per_token;
+            if (token_idx != cached_token_idx) {
+                token_indices = preprocess_token(token_idx);
+                cached_token_idx = token_idx;
+            }
+            finish_token(token_idx, item_idx % num_items_per_token, token_indices);
+        }
+        EP_PROFILE_STAMP(profile_workspace, CombineReduceSubmitted);
+        ptx::tma_store_wait();
+        return;
     }
+
+    // Split each logical forwarding channel's tokens among its epilogue warps.
+    // The first token remains global_warp_idx; subsequent tokens stay on the same NIXL channel.
+    const int fw_logical_channel = global_warp_idx % num_channels;
+    const int warps_per_fw_channel = 1 + (kNumWarps * kNumSMs - 1 - fw_logical_channel) / num_channels;
+    const int token_stride = warps_per_fw_channel * num_channels;
+    const auto ctx = nixl::load_context(topo.transport);
+    const int rx_nixl_channel = comm::get_nixl_channel_idx(
+        fw_logical_channel % kNumLaunchSMs, fw_logical_channel / kNumLaunchSMs,
+        kNumLaunchSMs, ctx.num_channels);
+    const nixl::NIXLTransport completion_transport(ctx, rx_nixl_channel);
+    const int peer_id = topo.is_scaleout_active(lane_idx) ? topology::scaleout_peer<kNumMaxScaleupRanks>(topo, lane_idx) : -1;
+
+    unsigned domains_to_poll = 0;
+    int pending_tokens = 0;
+
+    // Every token's state is initialized before this warp starts consuming CQEs.
+    for (int token_idx = global_warp_idx; token_idx < num_combined_tokens; token_idx += token_stride) {
+        const auto indices = token_idx == cached_token_idx ? token_indices : preprocess_token(token_idx);
+        const unsigned domains = ptx::reduce_or(indices.stored_dst_rank_idx >= 0 ?
+                                                1u << indices.stored_dst_rank_idx : 0u);
+        const unsigned remote_domains = domains & ~(1u << topo.scaleout_rank_idx);
+        domains_to_poll |= remote_domains;
+        const int remaining = __popc(remote_domains);
+        if (lane_idx == 0)
+            token_result_imm_completions[token_idx] = remaining;
+        if (remaining == 0)
+            finish_token.template operator()<true>(token_idx, 0, indices);
+        else
+            ++ pending_tokens;
+    }
+
+    // Lane d polls one CQ for domain d, with its own cursor and consumed-completion count.
+    const bool lane_has_remote_tokens = (domains_to_poll & (1u << lane_idx)) != 0;
+    uint64_t local_ci_per_peer = 0;
+    if (lane_has_remote_tokens)
+        local_ci_per_peer = topo.completion_usage[peer_id * ctx.num_channels + rx_nixl_channel].start_ci;
+    unsigned int completions_per_peer = 0;
+    while (pending_tokens > 0) {
+        int polled_token = -1;
+        unsigned ready = 0;
+        comm::timeout_while<kNumTimeoutCycles>([&](bool is_last_check) {
+            if (lane_has_remote_tokens) {
+                uint32_t immediate;
+                while (completion_transport.poll_signal(
+                           peer_id, local_ci_per_peer, immediate)) {
+                    EP_DEVICE_ASSERT(immediate < static_cast<uint32_t>(num_combined_tokens));
+                    const int received_token = static_cast<int>(immediate);
+                    if (received_token % token_stride == global_warp_idx) {
+                        polled_token = received_token;
+                        ++ completions_per_peer;
+                        break;
+                    }
+                }
+            }
+            ready = ptx::gather(polled_token >= 0);
+            if (is_last_check and not ready and lane_idx == 0)
+                printf("NIXL EP V2 shared combine CQ timeout, domain: %d, position: %d, warp: %d, pending tokens: %d\n",
+                       topo.scaleout_rank_idx, topo.scaleup_rank_idx, global_warp_idx, pending_tokens);
+            return !!ready;
+        });
+        // The poller's CQ acquire must precede every lane's payload reads.
+        __syncwarp();
+        while (ready != 0) {
+            const int domain = __ffs(ready) - 1;
+            const int token_idx = ptx::exchange(polled_token, domain);
+            int remaining = 0;
+            if (lane_idx == 0)
+                remaining = -- token_result_imm_completions[token_idx];
+            remaining = ptx::exchange(remaining, 0);
+            if (remaining == 0) {
+                const auto indices = token_idx == cached_token_idx ? token_indices : preprocess_token(token_idx);
+                finish_token.template operator()<true>(token_idx, 0, indices);
+                -- pending_tokens;
+            }
+            ready &= ready - 1;
+        }
+    }
+
+    // Record this warp's consumed completions with one relaxed GPU atomic per used
+    // peer/NIXL channel. CQEs belonging to other warps are not counted.
+    // The next dispatch or combine advances past these completions.
+    if (completions_per_peer != 0)
+        atomicAdd(&topo.completion_usage[peer_id * ctx.num_channels + rx_nixl_channel].consumed,
+                  static_cast<unsigned long long>(completions_per_peer));
     EP_PROFILE_STAMP(profile_workspace, CombineReduceSubmitted);
     ptx::tma_store_wait();
 }
