@@ -51,6 +51,7 @@ public:
         if (notif_.empty()) {
             notifStatus_.reset();
         }
+        error_ = NIXL_SUCCESS;
     }
 
     [[nodiscard]] const nixlUcxEp &
@@ -59,23 +60,24 @@ public:
         return *ep_;
     }
 
-    [[nodiscard]] nixl_status_t
+    void
     append(nixl_status_t status, nixlUcxReq req) {
         if (status == NIXL_IN_PROG) [[likely]] {
             requests_.push_back(req);
-        } else if (status != NIXL_SUCCESS) {
-            // Error. Release all previously initiated ops and exit:
-            release();
-            return status;
+        } else if (status != NIXL_SUCCESS && error_ == NIXL_SUCCESS) {
+            // UCX can't cancel RMA operations: keep the previously initiated
+            // ones, status() reports the error once they are done
+            error_ = status;
         }
-
-        return NIXL_SUCCESS;
     }
 
     /**
      * @brief Flush the bound endpoint and track the flush request
+     *
+     * The flush drains every operation posted on the endpoint before it,
+     * including the ones of a failed transfer.
      */
-    [[nodiscard]] nixl_status_t
+    void
     flush() {
         nixlUcxReq req = nullptr;
         const bool has_notif = !notif_.empty();
@@ -85,8 +87,7 @@ public:
         if (need_cb && (status == NIXL_SUCCESS)) {
             flushCb(nullptr, UCS_OK, this);
         }
-
-        return append(status, req);
+        append(status, req);
     }
 
     virtual void
@@ -132,6 +133,9 @@ public:
     status() {
         if (requests_.empty()) {
             /* No pending transmissions */
+            if (error_ != NIXL_SUCCESS) {
+                return fail();
+            }
             if (notifStatus_ && (notifStatus_->load(std::memory_order_relaxed) == NIXL_IN_PROG)) {
                 worker_->progressLoop();
             }
@@ -143,34 +147,35 @@ public:
         /* If last request is incomplete, return NIXL_IN_PROG early without
          * checking other requests */
         nixlUcxReq req = requests_.back();
-        const nixl_status_t ret = nixl::ucx::ucsToNixlStatus(ucp_request_check_status(req));
-        if (ret == NIXL_IN_PROG) {
+        if (ucp_request_check_status(req) == UCS_INPROGRESS) {
             return NIXL_IN_PROG;
-        } else if (ret != NIXL_SUCCESS) {
-            return checkConnection(ret);
         }
 
-        /* Last request completed successfully, all the others must be in the
-         * same state. TODO: remove extra checks? */
+        /* Report a failure only once all requests are completed or failed:
+         * UCX can't cancel RMA operations, incomplete ones may still access
+         * user buffers after the transfer is reported failed and released */
         size_t incomplete_reqs = 0;
         nixl_status_t out_ret = NIXL_SUCCESS;
         for (nixlUcxReq req : requests_) {
             const nixl_status_t ret = nixl::ucx::ucsToNixlStatus(ucp_request_check_status(req));
             if (ret == NIXL_SUCCESS) [[likely]] {
                 worker_->reqRelease(req);
-            } else if (ret == NIXL_IN_PROG) {
-                if (out_ret == NIXL_SUCCESS) {
-                    out_ret = NIXL_IN_PROG;
-                }
-                requests_[incomplete_reqs++] = req;
-            } else {
-                // Any other ret value is ERR and will be returned
-                out_ret = checkConnection(ret);
+                continue;
             }
+            // Keep failed requests until no request is in progress
+            if (ret == NIXL_IN_PROG) {
+                out_ret = NIXL_IN_PROG;
+            } else if (error_ == NIXL_SUCCESS) {
+                error_ = ret;
+            }
+            requests_[incomplete_reqs++] = req;
         }
 
         requests_.resize(incomplete_reqs);
-        return (out_ret == NIXL_SUCCESS) ? notifStatus() : out_ret;
+        if (out_ret == NIXL_IN_PROG) {
+            return NIXL_IN_PROG;
+        }
+        return (error_ == NIXL_SUCCESS) ? notifStatus() : fail();
     }
 
     [[nodiscard]] bool
@@ -218,7 +223,12 @@ private:
     flushCb(void *, ucs_status_t status, void *user_data) {
         const auto handle = static_cast<nixlUcxBackendReqH *>(user_data);
         nixl_status_t result = nixl::ucx::ucsToNixlStatus(status);
-        if ((status == UCS_OK) && !handle->notif_.empty()) {
+        if (handle->error_ != NIXL_SUCCESS) {
+            // The transfer failed: the flush drains its posted ops, so report
+            // the stored error now and don't notify the remote side of a
+            // failed transfer
+            result = handle->error_;
+        } else if ((status == UCS_OK) && !handle->notif_.empty()) {
             result = handle->sendNotif();
             if (result == NIXL_IN_PROG) {
                 // The send callback calls the request callback
@@ -227,6 +237,7 @@ private:
         }
         if (handle->callback_ != nullptr) {
             handle->callback_->completed(result);
+            handle->callback_ = nullptr;
         }
     }
 
@@ -242,6 +253,16 @@ private:
         }
 
         return checkConnection(status);
+    }
+
+    // All requests are done: report the stored error and release them
+    [[nodiscard]] nixl_status_t
+    fail() {
+        if (ep_ != nullptr) {
+            error_ = checkConnection(error_);
+            nixlUcxBackendReqH::release();
+        }
+        return error_;
     }
 
     [[nodiscard]] bool
@@ -283,6 +304,8 @@ private:
     // Resolved endpoint over which data and notifications are sent.
     const nixlUcxEp *ep_ = nullptr;
     absl::InlinedVector<nixlUcxReq, max_requests> requests_;
+    // First error of the transfer, reported by status() once its requests are done
+    nixl_status_t error_ = NIXL_SUCCESS;
     nixlUcxWorker *worker_ = nullptr;
     std::string notif_;
     // Status of the notification send, shared with that send; null without a notification.

@@ -651,11 +651,9 @@ nixlUcxEngine::sendXferSgl(nixl_xfer_op_t operation,
 
     nixlUcxReq req;
     const nixl_status_t post_ret = sgl->post(operation, *ep, req, offset, count);
-    if (int_handle->append(post_ret, req) != NIXL_SUCCESS) {
-        return post_ret;
-    }
-
-    return int_handle->flush();
+    int_handle->append(post_ret, req);
+    int_handle->flush();
+    return NIXL_SUCCESS;
 }
 #endif
 
@@ -710,27 +708,23 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
             pending_req = req;
         } else if (ret != NIXL_SUCCESS) {
             status = ret;
-            if (pending_req != nullptr) {
-                ucp_request_free(pending_req);
-                pending_req = nullptr;
-            }
+            // Keep the request already posted: its operation is still in
+            // flight and the flush below drains it
             break;
         }
     }
 
-    if (status == NIXL_SUCCESS && pending_req) {
-        status = NIXL_IN_PROG;
+    if (pending_req != nullptr) {
+        int_handle->append(NIXL_IN_PROG, pending_req);
     }
-
-    if (int_handle->append(status, pending_req) != NIXL_SUCCESS) {
-        return status;
-    }
+    int_handle->append(status, nullptr);
 
     /*
      * Flush keeps int_handle non-empty until the operation is actually
      * completed, which can happen after local requests completion.
      */
-    return int_handle->flush();
+    int_handle->flush();
+    return NIXL_SUCCESS;
 }
 
 nixl_status_t
