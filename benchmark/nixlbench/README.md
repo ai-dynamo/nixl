@@ -494,6 +494,8 @@ interprets and validates the resolved values during backend creation rather than
 through copied NIXLBench rules, so the `use_uring` example depends on that
 parameter being advertised by the installed POSIX plugin.
 
+`--results-dir DIR` is the same as `--results_dir` (see [Result Files](#result-files)).
+
 The existing flags-only interface remains available for all other commands.
 
 
@@ -590,6 +592,30 @@ to its iteration count while preserving each request's batch size.
 The POSIX integration tests cover short READ/WRITE phases, capped WRITE byte
 boundaries, large blocks with multiple workers, and phase warning behavior.
 
+### Result Files
+
+With `--results_dir=DIR`, each rank that prints result rows also writes them to
+`DIR/stats-<rank>.jsonl`. The directory must exist. Each line is one row:
+
+```json
+{"block_size_bytes":4096,"batch_size":16,"repeat":0,"bandwidth_gb_s":42.3,"aggregate_bandwidth_gb_s":84.1,"avg_latency_us":1.54,"avg_prepare_us":0.2,"p99_prepare_us":0.4,"avg_post_us":0.3,"p99_post_us":0.6,"avg_transfer_us":1.1,"p99_transfer_us":1.8}
+```
+
+| Table column | JSON field | Note |
+|---|---|---|
+| `Block Size (B)` | `block_size_bytes` | |
+| `Batch Size` | `batch_size` | |
+| – | `repeat` | Index of the `--batch_repeat` loop |
+| `B/W (GB/Sec)` | `bandwidth_gb_s` | 1 GB = 10⁹ bytes |
+| `Aggregate B/W (GB/Sec)` | `aggregate_bandwidth_gb_s` | Only SG pairwise with more than two ranks |
+| `Network Util (%)` | Not in the file | It uses a constant link rate of 50 GB/s |
+| `Avg Lat. (us)` | `avg_latency_us` | |
+| `Avg Prep (us)`, `P99 Prep (us)` | `avg_prepare_us`, `p99_prepare_us` | |
+| `Avg Post (us)`, `P99 Post (us)` | `avg_post_us`, `p99_post_us` | |
+| `Avg Tx (us)`, `P99 Tx (us)` | `avg_transfer_us`, `p99_transfer_us` | |
+
+A new metric adds a new field, so a reader must ignore unknown fields.
+
 ### Command Line Options
 
 #### Core Configuration
@@ -600,6 +626,7 @@ boundaries, large blocks with multiple workers, and phase warning behavior.
 --worker_type NAME         # Worker to use to transfer data [nixl, nvshmem] (default: nixl)
 --backend NAME             # Communication backend [UCX, GDS, GDS_MT, AIS, POSIX, GPUNETIO, MOONCAKE, HF3FS, OBJ, AZURE_BLOB, GUSLI, INFINIA, DAOS, WQS] (default: UCX)
 --benchmark_group NAME     # Name of benchmark group for parallel runs (default: default)
+--results_dir DIR          # Existing directory for the result files (default: no file). See Result Files
 ```
 
 #### Memory and Transfer Configuration
