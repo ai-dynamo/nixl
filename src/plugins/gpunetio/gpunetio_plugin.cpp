@@ -59,6 +59,7 @@ get_backend_options() {
     params["gpu_devices"] = "";
     params["cuda_streams"] = "";
     params["gid_index"] = "";
+    params["port_num"] = "";
     params["data_qp_count"] = "";
     params["write_stripe"] = "slots";
     params["write_stripe_min_bytes"] = "4194304";

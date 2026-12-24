@@ -27,6 +27,9 @@
 #include <chrono>
 #include <cstring>
 #include <cerrno>
+#include <filesystem>
+#include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -130,10 +133,13 @@ parseNotification(std::string_view slot,
     return true;
 }
 
-int
+std::optional<int>
 parseGidIndex(const std::string &value) {
     if (value.empty()) {
         return 0;
+    }
+    if (value == "auto") {
+        return std::nullopt;
     }
 
     size_t parsed_chars = 0;
@@ -142,14 +148,174 @@ parseGidIndex(const std::string &value) {
         parsed_value = std::stoi(value, &parsed_chars);
     }
     catch (const std::exception &) {
-        throw std::invalid_argument("gid_index must be an integer in the range [0, 255]");
+        throw std::invalid_argument(
+            "gid_index must be \"auto\" or an integer in the range [0, 255]");
     }
 
     if (parsed_chars != value.size() || parsed_value < 0 || parsed_value > 255) {
-        throw std::invalid_argument("gid_index must be an integer in the range [0, 255]");
+        throw std::invalid_argument(
+            "gid_index must be \"auto\" or an integer in the range [0, 255]");
     }
 
     return parsed_value;
+}
+
+uint8_t
+parsePortNum(const std::string &value) {
+    if (value.empty()) {
+        return 1;
+    }
+
+    size_t parsed_chars = 0;
+    int parsed_value = 0;
+    try {
+        parsed_value = std::stoi(value, &parsed_chars);
+    }
+    catch (const std::exception &) {
+        throw std::invalid_argument("port_num must be an integer in the range [1, 255]");
+    }
+
+    if (parsed_chars != value.size() || parsed_value < 1 || parsed_value > 255) {
+        throw std::invalid_argument("port_num must be an integer in the range [1, 255]");
+    }
+
+    return static_cast<uint8_t>(parsed_value);
+}
+
+std::string
+readTrimmedSysfsLine(const std::filesystem::path &path) {
+    std::ifstream ifs(path);
+    std::string line;
+    if (!std::getline(ifs, line)) {
+        return {};
+    }
+    while (
+        !line.empty() &&
+        (line.back() == '\n' || line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+        line.pop_back();
+    }
+    size_t start = 0;
+    while (start < line.size() && (line[start] == ' ' || line[start] == '\t')) {
+        ++start;
+    }
+    return line.substr(start);
+}
+
+bool
+isIpv4MappedGid(const uint8_t raw[16]) {
+    for (size_t i = 0; i < 10; ++i) {
+        if (raw[i] != 0) {
+            return false;
+        }
+    }
+    return raw[10] == 0xff && raw[11] == 0xff;
+}
+
+bool
+isLinkLocalOrZeroGid(const uint8_t raw[16]) {
+    bool all_zero = true;
+    for (size_t i = 0; i < 16; ++i) {
+        if (raw[i] != 0) {
+            all_zero = false;
+            break;
+        }
+    }
+    return all_zero || (raw[0] == 0xfe && (raw[1] & 0xc0) == 0x80);
+}
+
+enum doca_verbs_addr_type
+deriveDocaAddrType(uint8_t link_layer, const union ibv_gid &gid) {
+    if (link_layer == IBV_LINK_LAYER_INFINIBAND) {
+        return DOCA_VERBS_ADDR_TYPE_IB_NO_GRH;
+    }
+    return isIpv4MappedGid(gid.raw) ? DOCA_VERBS_ADDR_TYPE_IPv4 : DOCA_VERBS_ADDR_TYPE_IPv6;
+}
+
+int
+discoverRoceV2GidIndex(struct ibv_context *ctx,
+                       const std::string &dev_name,
+                       uint8_t port_num,
+                       int gid_tbl_len,
+                       const uint8_t local_ipv4[4],
+                       const std::string &expected_ndev) {
+    const std::filesystem::path attrs_dir = std::filesystem::path("/sys/class/infiniband") /
+        dev_name / "ports" / std::to_string(port_num) / "gid_attrs";
+    const std::filesystem::path type_dir = attrs_dir / "types";
+    const std::filesystem::path ndev_dir = attrs_dir / "ndevs";
+    std::optional<int> ipv4_match_idx;
+    std::string ipv4_match_ndev;
+    bool ambiguous_ipv4_ndev = false;
+    std::optional<int> ndev_v4_fallback;
+    std::optional<int> ndev_v6_fallback;
+    std::optional<int> unique_v6_fallback;
+    size_t unique_v6_count = 0;
+
+    for (int idx = 0; idx < gid_tbl_len; ++idx) {
+        if (readTrimmedSysfsLine(type_dir / std::to_string(idx)) != "RoCE v2") {
+            continue;
+        }
+        union ibv_gid candidate{};
+        if (ibv_query_gid(ctx, port_num, idx, &candidate) != 0 ||
+            isLinkLocalOrZeroGid(candidate.raw)) {
+            continue;
+        }
+        const std::string gid_ndev = readTrimmedSysfsLine(ndev_dir / std::to_string(idx));
+        const bool ndev_matches = !expected_ndev.empty() && gid_ndev == expected_ndev;
+
+        if (isIpv4MappedGid(candidate.raw)) {
+            if (memcmp(candidate.raw + 12, local_ipv4, 4) == 0 &&
+                (expected_ndev.empty() || gid_ndev.empty() || ndev_matches)) {
+                if (!ipv4_match_idx.has_value()) {
+                    ipv4_match_idx = idx;
+                    ipv4_match_ndev = gid_ndev;
+                } else if (expected_ndev.empty() && !gid_ndev.empty()) {
+                    if (ipv4_match_ndev.empty()) {
+                        ipv4_match_ndev = gid_ndev;
+                    } else if (gid_ndev != ipv4_match_ndev) {
+                        ambiguous_ipv4_ndev = true;
+                    }
+                }
+            }
+            if (ndev_matches && !ndev_v4_fallback.has_value()) {
+                ndev_v4_fallback = idx;
+            }
+        } else if (ndev_matches) {
+            if (!ndev_v6_fallback.has_value()) {
+                ndev_v6_fallback = idx;
+            }
+        } else if (expected_ndev.empty()) {
+            unique_v6_fallback = idx;
+            ++unique_v6_count;
+        }
+    }
+
+    if (ipv4_match_idx.has_value()) {
+        if (ambiguous_ipv4_ndev) {
+            throw std::invalid_argument(
+                "No unambiguous routable RoCE v2 GID found; set gid_index explicitly");
+        }
+        return *ipv4_match_idx;
+    }
+
+    if (ndev_v4_fallback.has_value()) {
+        NIXL_WARN << "No RoCE v2 GID matched local IPv4; falling back to GID index "
+                  << *ndev_v4_fallback << " matching netdev " << expected_ndev;
+        return *ndev_v4_fallback;
+    }
+    if (ndev_v6_fallback.has_value()) {
+        NIXL_WARN << "No IPv4-mapped RoCE v2 GID matched local IPv4; falling back to IPv6 GID "
+                     "index "
+                  << *ndev_v6_fallback << " matching netdev " << expected_ndev;
+        return *ndev_v6_fallback;
+    }
+    if (expected_ndev.empty() && unique_v6_count == 1) {
+        NIXL_WARN << "No IPv4-mapped RoCE v2 GID matched local IPv4; using unique routable "
+                     "IPv6 GID index "
+                  << *unique_v6_fallback;
+        return *unique_v6_fallback;
+    }
+    throw std::invalid_argument(
+        "No unambiguous routable RoCE v2 GID found; set gid_index explicitly");
 }
 
 uint32_t
@@ -433,6 +599,8 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
     NIXL_INFO << "CUDA streams used for pool mode: " << nstreams;
 
     local_port = parseGpunetioOobPort((*custom_params)["oob_port"]);
+    port_num = parsePortNum((*custom_params)["port_num"]);
+    const auto requested_gid = parseGidIndex((*custom_params)["gid_index"]);
     const auto stripe = custom_params->find("write_stripe");
     if (stripe != custom_params->end() && !stripe->second.empty()) {
         if (stripe->second != "slots" && stripe->second != "bytes") {
@@ -507,34 +675,47 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
         }
     }
 
-    ret = ibv_query_port(pd->context, 1, &port_attr);
+    ret = ibv_query_port(pd->context, port_num, &port_attr);
     if (ret) {
+        rollbackOobDevice(ddev, verbs_pd, verbs_context);
         throw std::invalid_argument("Failed to query ibv port attributes");
     }
 
-    gid_index = parseGidIndex((*custom_params)["gid_index"]);
+    if (requested_gid.has_value()) {
+        gid_index = *requested_gid;
+    } else if (port_attr.link_layer == IBV_LINK_LAYER_INFINIBAND) {
+        gid_index = 0;
+    } else {
+        try {
+            const std::string expected_ndev = explicit_oob ? oobdev[0] : std::string{};
+            gid_index = discoverRoceV2GidIndex(
+                pd->context, ndevs[0], port_num, port_attr.gid_tbl_len, ipv4_addr, expected_ndev);
+        }
+        catch (...) {
+            rollbackOobDevice(ddev, verbs_pd, verbs_context);
+            throw;
+        }
+    }
 
-    ret = ibv_query_gid(pd->context, 1, gid_index, &rgid);
+    ret = ibv_query_gid(pd->context, port_num, gid_index, &rgid);
     if (ret) {
         NIXL_ERROR << "Failed to query ibv gid attributes";
+        rollbackOobDevice(ddev, verbs_pd, verbs_context);
         throw std::invalid_argument("Failed to query ibv gid attributes");
     }
     memcpy(gid.raw, rgid.raw, DOCA_GID_BYTE_LENGTH);
 
+    const bool preserve_legacy_ipv4 = port_attr.link_layer != IBV_LINK_LAYER_INFINIBAND &&
+        requested_gid.has_value() && *requested_gid == 0;
+    const auto addr_type = preserve_legacy_ipv4 ? DOCA_VERBS_ADDR_TYPE_IPv4 :
+                                                  deriveDocaAddrType(port_attr.link_layer, rgid);
+    result = create_verbs_ah_attr(verbs_context, gid_index, addr_type, &verbs_ah_attr);
+    if (result != DOCA_SUCCESS) {
+        rollbackOobDevice(ddev, verbs_pd, verbs_context);
+        throw std::invalid_argument("Failed to create doca verbs ah attributes");
+    }
     if (port_attr.link_layer == IBV_LINK_LAYER_INFINIBAND) {
-        result = create_verbs_ah_attr(
-            verbs_context, gid_index, DOCA_VERBS_ADDR_TYPE_IB_NO_GRH, &verbs_ah_attr);
-        if (result != DOCA_SUCCESS) {
-            throw std::invalid_argument("Failed to create doca verbs ah attributes");
-        }
-
         lid = port_attr.lid;
-    } else {
-        result = create_verbs_ah_attr(
-            verbs_context, gid_index, DOCA_VERBS_ADDR_TYPE_IPv4, &verbs_ah_attr);
-        if (result != DOCA_SUCCESS) {
-            throw std::invalid_argument("Failed to create doca verbs ah attributes");
-        }
     }
 
     int cuda_id;
