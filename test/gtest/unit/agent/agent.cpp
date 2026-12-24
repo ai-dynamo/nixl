@@ -98,6 +98,7 @@ namespace agent {
                     const std::string &trace_backends = "",
                     const std::string &sample_ratio = "0")
             : name_(name) {
+            trace_env_.unsetExternalServiceVars();
             trace_env_.addVar("NIXL_TRACE_BACKENDS", trace_backends);
             trace_env_.addVar("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1");
             trace_env_.addVar("NIXL_TRACE_SAMPLE_RATIO", sample_ratio);
@@ -182,12 +183,15 @@ namespace agent {
             if (nvtxPluginAvailable_) {
                 return;
             }
-            const std::string dir = std::string(BUILD_DIR) + "/src/plugins/tracing/nvtx";
-            nvtxPluginAvailable_ = std::filesystem::exists(dir);
+            const std::filesystem::path nvtx_dir =
+                std::filesystem::path(BUILD_DIR) / "src/plugins/tracing/nvtx";
+            const std::filesystem::path core_dir =
+                std::filesystem::path(BUILD_DIR) / "src/plugins/tracing/core";
+            nvtxPluginAvailable_ = std::filesystem::exists(nvtx_dir / "libtrace_backend_nvtx.so") &&
+                std::filesystem::exists(core_dir / "libtrace_core.so");
             if (nvtxPluginAvailable_) {
-                nixlPluginManager::getInstance().addPluginDirectory(dir);
-                nixlPluginManager::getInstance().addPluginDirectory(std::string(BUILD_DIR) +
-                                                                    "/src/plugins/tracing/core");
+                nixlPluginManager::getInstance().addPluginDirectory(nvtx_dir.string());
+                nixlPluginManager::getInstance().addPluginDirectory(core_dir.string());
             }
         }
 
@@ -2215,6 +2219,7 @@ namespace agent {
     TEST(tracingCompiledOut, AgentWarnsOnlyWhenTracingIsRequested) {
         const auto warnings = [](const std::optional<std::string> &backends, bool under_nsys) {
             ScopedEnv env;
+            env.unsetExternalServiceVars();
             if (backends) {
                 env.addVar("NIXL_TRACE_BACKENDS", *backends);
             } else {

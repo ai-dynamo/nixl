@@ -99,7 +99,27 @@ unit_test_exe = executable('unit',
     install : true
 )
 
-test('unit', unit_test_exe)
-test('unit_tracing', unit_test_exe,
-     args: ['--gtest_filter=Tracing.*:TracePhaseSink.*:TraceContext.*:NvtxEvents.*:NvtxSpan.*:*TracingAgentFixture.*:tracingEnabledAgentFixture.*'],
-     env: sanitizer_env, suite: 'sanitizer')
+unit_depends = [mock_backend_plugin]
+if nixl_trace_enabled
+    unit_depends += [trace_recorder_plugin, trace_core_test_plugin]
+endif
+
+test('unit', unit_test_exe,
+     depends: unit_depends)
+
+# Pure-CPU subset of `unit`: runs every unit suite compiled into `unit_test_exe`
+# (including mocked Redis engine/config tests and optional mocked storage
+# plugins) except `redisPoolTest.*` (live redis-server) and GDS GPU/cuFile suites.
+test('unit_cpu_fast', unit_test_exe,
+     args: ['--gtest_filter=-redisPoolTest.*:Gds*.*:*/Gds*.*'],
+     env: sanitizer_env,
+     timeout: 180,
+     suite: ['cpu-fast', 'unit'],
+     depends: unit_depends)
+
+if nixl_trace_enabled
+    test('unit_tracing', unit_test_exe,
+         args: ['--gtest_filter=Tracing.*:TracePhaseSink.*:TraceContext.*:NvtxEvents.*:NvtxSpan.*:*TracingAgentFixture.*:tracingEnabledAgentFixture.*'],
+         env: sanitizer_env, suite: 'sanitizer',
+         depends: unit_depends)
+endif
