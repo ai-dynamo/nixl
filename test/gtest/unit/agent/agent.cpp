@@ -34,7 +34,9 @@
 #include <sstream>
 #include <thread>
 #include <type_traits>
+#include <utility>
 
+#include "absl/cleanup/cleanup.h"
 #include "common.h"
 #include "../allocation_counter.h"
 #include "nixl.h"
@@ -1844,6 +1846,24 @@ namespace agent {
             return agent_helper_->getGMockEngine();
         }
 
+        // A handle keeps itself alive until its send completes.
+        // A test that stopped early completes the rest here.
+        void
+        TearDown() override {
+            for (size_t i = 0; i < callbacks_.size(); ++i) {
+                complete(i, NIXL_ERR_CANCELED);
+            }
+            singleAgentSessionFixture::TearDown();
+        }
+
+        // Completes the send with this index once, and forgets its callback
+        void
+        complete(size_t index, nixl_status_t status) {
+            if (auto *callback = std::exchange(callbacks_.at(index), nullptr)) {
+                callback->completed(status);
+            }
+        }
+
         // Leaves each send in progress, and keeps its callback to complete it later
         void
         holdSends() {
@@ -1879,11 +1899,11 @@ namespace agent {
         EXPECT_EQ(monitor_->size(), 2u);
 
         // The second send completes first, and waits until the first one does
-        callbacks_[1]->completed(NIXL_SUCCESS);
+        complete(1, NIXL_SUCCESS);
         EXPECT_EQ(monitor_->waitAny(completions_, std::chrono::milliseconds::zero()), NIXL_IN_PROG);
         EXPECT_TRUE(completions_.empty());
 
-        callbacks_[0]->completed(NIXL_ERR_REMOTE_DISCONNECT);
+        complete(0, NIXL_ERR_REMOTE_DISCONNECT);
         EXPECT_EQ(monitor_->waitAll(completions_, std::chrono::seconds(10)), NIXL_SUCCESS);
         EXPECT_THAT(completions_,
                     testing::ElementsAre(notifCompletion(NIXL_ERR_REMOTE_DISCONNECT),
@@ -1896,7 +1916,7 @@ namespace agent {
         ASSERT_EQ(send("msg"), NIXL_SUCCESS);
         pollfd pfd = {monitor_->fd(), POLLIN, 0};
         EXPECT_EQ(poll(&pfd, 1, 0), 0);
-        callbacks_[0]->completed(NIXL_SUCCESS);
+        complete(0, NIXL_SUCCESS);
         EXPECT_EQ(poll(&pfd, 1, 0), 1);
         EXPECT_EQ(monitor_->waitAny(completions_), NIXL_SUCCESS);
         EXPECT_THAT(completions_, testing::ElementsAre(notifCompletion(NIXL_SUCCESS)));
@@ -1940,18 +1960,22 @@ namespace agent {
         ASSERT_EQ(send("msg"), NIXL_SUCCESS);
         monitor_.reset();
         // The backend still holds the callback, which must stay valid
-        callbacks_[0]->completed(NIXL_SUCCESS);
+        complete(0, NIXL_SUCCESS);
     }
 
     TEST_F(notifMonitorFixture, InterruptedWaitKeepsTheNotificationsAttached) {
         holdSends();
         ASSERT_EQ(send("first"), NIXL_SUCCESS);
         ASSERT_EQ(send("second"), NIXL_SUCCESS);
-        callbacks_[0]->completed(NIXL_SUCCESS);
+        complete(0, NIXL_SUCCESS);
 
         struct sigaction action = {}, previous = {};
         action.sa_handler = [](int) {};
         ASSERT_EQ(sigaction(SIGUSR1, &action, &previous), 0);
+        // Declared before the sender, so the sender has stopped when the handler goes back
+        const absl::Cleanup restore = [&previous] {
+            EXPECT_EQ(sigaction(SIGUSR1, &previous, nullptr), 0);
+        };
         std::jthread sender([waiter = pthread_self()](std::stop_token stop) {
             while (!stop.stop_requested()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1967,13 +1991,12 @@ namespace agent {
         }
         sender.request_stop();
         sender.join();
-        ASSERT_EQ(sigaction(SIGUSR1, &previous, nullptr), 0);
 
         // The send that completed before the signal is put back ahead of the later one
         EXPECT_TRUE(completions_.empty());
         EXPECT_EQ(monitor_->size(), 2u);
 
-        callbacks_[1]->completed(NIXL_ERR_REMOTE_DISCONNECT);
+        complete(1, NIXL_ERR_REMOTE_DISCONNECT);
         EXPECT_EQ(monitor_->waitAll(completions_, std::chrono::seconds(10)), NIXL_SUCCESS);
         EXPECT_THAT(completions_,
                     testing::ElementsAre(notifCompletion(NIXL_SUCCESS),
@@ -1991,6 +2014,13 @@ namespace agent {
 
         nixlBackendReqCallback *xfer_callback = nullptr;
         nixl_status_t xfer_status = NIXL_IN_PROG;
+        const absl::Cleanup release = [&] {
+            if (xfer_callback && xfer_status == NIXL_IN_PROG) {
+                xfer_status = NIXL_SUCCESS;
+                xfer_callback->completed(NIXL_SUCCESS);
+            }
+            EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
+        };
         EXPECT_CALL(engine(), postXfer)
             .WillOnce([&](const nixl_xfer_op_t &,
                           const nixl_meta_dlist_t &,
@@ -2019,12 +2049,11 @@ namespace agent {
                         testing::AllOf(testing::Field(&nixlXferCompletion::req, req),
                                        testing::Field(&nixlXferCompletion::status, NIXL_SUCCESS))));
 
-        callbacks_[0]->completed(NIXL_SUCCESS);
+        complete(0, NIXL_SUCCESS);
         EXPECT_EQ(poll(&pfd, 1, 0), 1);
         EXPECT_EQ(monitor_->waitAll(completions_, std::chrono::milliseconds::zero()), NIXL_SUCCESS);
         EXPECT_THAT(completions_, testing::ElementsAre(notifCompletion(NIXL_SUCCESS)));
         EXPECT_EQ(monitor_->size(), 0u);
-        EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
     }
 
     TEST_F(notifMonitorFixture, MonitorOfAnotherAgentIsRejected) {
