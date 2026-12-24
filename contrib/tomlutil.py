@@ -16,29 +16,38 @@
 # limitations under the License.
 
 import argparse
+from collections.abc import MutableMapping
 
 import tomlkit
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--wheel-name", type=str, help="Set the project name")
-parser.add_argument(
-    "--build-nixl-ep-runtime", choices=("true", "false"), default="false"
-)
+parser.add_argument("--build-nixl-ep-runtime", choices=("true", "false"))
 parser.add_argument("file", type=str, help="The toml file to modify")
 args = parser.parse_args()
 
-with open(args.file) as f:
-    doc = tomlkit.parse(f.read())
+if not args.wheel_name and args.build_nixl_ep_runtime is None:
+    parser.error("nothing to do: pass --wheel-name or --build-nixl-ep-runtime")
 
-project = doc["project"]
+try:
+    with open(args.file) as f:
+        doc = tomlkit.parse(f.read())
+except OSError as e:
+    parser.error(f"cannot read {args.file}: {e}")
+
+project = doc.get("project")
+if not isinstance(project, MutableMapping):
+    parser.error(f"{args.file}: no [project] table to update")
 if args.wheel_name:
     project["name"] = args.wheel_name
 
 nvml = "nvidia-ml-py>=13.580.65"
-dependencies = project["dependencies"]
-if project["name"] == "nixl-cu13" and args.build_nixl_ep_runtime == "true":
+dependencies = project.get("dependencies", [])
+if not isinstance(dependencies, list):
+    parser.error(f"{args.file}: project.dependencies must be an array")
+if project.get("name") == "nixl-cu13" and args.build_nixl_ep_runtime == "true":
     if nvml not in dependencies:
-        dependencies.append(nvml)
+        project.setdefault("dependencies", []).append(nvml)
 elif nvml in dependencies:
     dependencies.remove(nvml)
 
