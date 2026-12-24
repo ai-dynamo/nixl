@@ -47,13 +47,10 @@ getBackendMems() {
     return nixl_mem_list_t();
 }
 
-nixlBackendPlugin plugin = {NIXL_PLUGIN_API_VERSION - 1,
-                            createEngine,
-                            destroyEngine,
-                            getName,
-                            getVersion,
-                            getBackendOptions,
-                            getBackendMems};
+// Version 5 is the ABI before genNotifWithCallback moved the later virtual slots.
+// A literal stays stale after every later bump, and it loads if the bump is reverted.
+nixlBackendPlugin plugin =
+    {5, createEngine, destroyEngine, getName, getVersion, getBackendOptions, getBackendMems};
 
 } // namespace mocks::stale_plugin
 

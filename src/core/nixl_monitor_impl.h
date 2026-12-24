@@ -20,12 +20,17 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <deque>
+#include <memory>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 #include <sys/eventfd.h>
 
 #include "nixl_monitor.h"
 #include "common/scoped_fd.h"
+
+class nixlNotifReqH;
 
 class nixlCompletionMonitor::impl final : public nixlXferCallback {
 public:
@@ -56,7 +61,7 @@ public:
 
     [[nodiscard]] size_t
     size() const noexcept {
-        return handles_.size();
+        return handles_.size() + notifs_.size();
     }
 
     [[nodiscard]] bool
@@ -83,6 +88,16 @@ public:
     }
 
     void
+    attach(std::shared_ptr<nixlNotifReqH> notif) {
+        notifs_.push_back(std::move(notif));
+    }
+
+    void
+    detach(const nixlNotifReqH *notif) {
+        std::erase_if(notifs_, [notif](const auto &attached) { return attached.get() == notif; });
+    }
+
+    void
     completed(const nixlXferCompletion &) override {
         signal();
     }
@@ -94,6 +109,8 @@ private:
     const nixlAgent &agent_;
     const nixl::scopedFd fd_;
     std::vector<nixlXferReqH *> handles_;
+    // Kept in the order of their sends, which is the order the waits return them in
+    std::deque<std::shared_ptr<nixlNotifReqH>> notifs_;
 };
 
 #endif // NIXL_SRC_CORE_NIXL_MONITOR_IMPL_H

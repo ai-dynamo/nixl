@@ -17,6 +17,9 @@
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
+#include <poll.h>
+#include <pthread.h>
+#include <csignal>
 #include <unistd.h>
 #include <algorithm>
 #include <chrono>
@@ -24,13 +27,18 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <random>
 #include <sstream>
+#include <thread>
 #include <type_traits>
+#include <utility>
 
+#include "absl/cleanup/cleanup.h"
 #include "common.h"
+#include "../allocation_counter.h"
 #include "nixl.h"
 #include "plugin_manager.h"
 #include "transfer_request.h"
@@ -1814,6 +1822,268 @@ namespace agent {
             agent_ = agent_helper_->getAgent();
         }
     };
+
+    // A session whose backend reports completions, for notifications sent with a monitor
+    class notifMonitorFixture : public singleAgentSessionFixture {
+    protected:
+        void
+        SetUp() override {
+            singleAgentSessionFixture::SetUp();
+            createBackend(nixl_backend_capability_t::NOTIF | nixl_backend_capability_t::COMPLETION);
+        }
+
+        void
+        createBackend(nixl_backend_capability_t capabilities) {
+            ON_CALL(engine(), capabilities()).WillByDefault(testing::Return(capabilities));
+            nixl_b_params_t params;
+            ASSERT_EQ(agent_helper_->createBackendWithGMock(params, backend_), NIXL_SUCCESS);
+            monitor_ = std::make_unique<nixlCompletionMonitor>(*agent_);
+            monitored_.monitor = monitor_.get();
+        }
+
+        mocks::GMockBackendEngine &
+        engine() {
+            return agent_helper_->getGMockEngine();
+        }
+
+        // A handle keeps itself alive until its send completes.
+        // A test that stopped early completes the rest here.
+        void
+        TearDown() override {
+            for (size_t i = 0; i < callbacks_.size(); ++i) {
+                complete(i, NIXL_ERR_CANCELED);
+            }
+            singleAgentSessionFixture::TearDown();
+        }
+
+        // Completes the send with this index once, and forgets its callback
+        void
+        complete(size_t index, nixl_status_t status) {
+            if (auto *callback = std::exchange(callbacks_.at(index), nullptr)) {
+                callback->completed(status);
+            }
+        }
+
+        // Leaves each send in progress, and keeps its callback to complete it later
+        void
+        holdSends() {
+            ON_CALL(engine(), genNotifWithCallback)
+                .WillByDefault(
+                    [this](const std::string &, const std::string &, nixlBackendReqCallback &cb) {
+                        callbacks_.push_back(&cb);
+                        return NIXL_IN_PROG;
+                    });
+        }
+
+        [[nodiscard]] nixl_status_t
+        send(const std::string &msg) {
+            return agent_->genNotif(local_agent_name, msg, &monitored_);
+        }
+
+        nixlBackendH *backend_ = nullptr;
+        std::unique_ptr<nixlCompletionMonitor> monitor_;
+        nixl_opt_args_t monitored_;
+        std::vector<nixlBackendReqCallback *> callbacks_;
+        std::vector<nixlXferCompletion> completions_;
+    };
+
+    MATCHER_P(notifCompletion, status, "") {
+        return (arg.req == nullptr) && (arg.status == status);
+    }
+
+    TEST_F(notifMonitorFixture, NotificationsAreReportedInSendOrder) {
+        holdSends();
+        ASSERT_EQ(send("first"), NIXL_SUCCESS);
+        ASSERT_EQ(send("second"), NIXL_SUCCESS);
+        ASSERT_EQ(callbacks_.size(), 2u);
+        EXPECT_EQ(monitor_->size(), 2u);
+
+        // The second send completes first, and waits until the first one does
+        complete(1, NIXL_SUCCESS);
+        EXPECT_EQ(monitor_->waitAny(completions_, std::chrono::milliseconds::zero()), NIXL_IN_PROG);
+        EXPECT_TRUE(completions_.empty());
+
+        complete(0, NIXL_ERR_REMOTE_DISCONNECT);
+        EXPECT_EQ(monitor_->waitAll(completions_, std::chrono::seconds(10)), NIXL_SUCCESS);
+        EXPECT_THAT(completions_,
+                    testing::ElementsAre(notifCompletion(NIXL_ERR_REMOTE_DISCONNECT),
+                                         notifCompletion(NIXL_SUCCESS)));
+        EXPECT_EQ(monitor_->size(), 0u);
+    }
+
+    TEST_F(notifMonitorFixture, CompletionSignalsTheEventFd) {
+        holdSends();
+        ASSERT_EQ(send("msg"), NIXL_SUCCESS);
+        pollfd pfd = {monitor_->fd(), POLLIN, 0};
+        EXPECT_EQ(poll(&pfd, 1, 0), 0);
+        complete(0, NIXL_SUCCESS);
+        EXPECT_EQ(poll(&pfd, 1, 0), 1);
+        EXPECT_EQ(monitor_->waitAny(completions_), NIXL_SUCCESS);
+        EXPECT_THAT(completions_, testing::ElementsAre(notifCompletion(NIXL_SUCCESS)));
+    }
+
+    TEST_F(notifMonitorFixture, SendCompletedAtOnceIsReported) {
+        EXPECT_CALL(engine(), genNotifWithCallback).WillOnce(testing::Return(NIXL_SUCCESS));
+        ASSERT_EQ(send("msg"), NIXL_SUCCESS);
+        EXPECT_EQ(monitor_->waitAll(completions_, std::chrono::milliseconds::zero()), NIXL_SUCCESS);
+        EXPECT_THAT(completions_, testing::ElementsAre(notifCompletion(NIXL_SUCCESS)));
+    }
+
+    TEST_F(notifMonitorFixture, SendFailedAtOnceIsReturnedAndNotAttached) {
+        const gtest::LogIgnoreGuard failed("returned error status");
+        EXPECT_CALL(engine(), genNotifWithCallback)
+            .WillOnce(testing::Return(NIXL_ERR_REMOTE_DISCONNECT));
+        EXPECT_EQ(send("msg"), NIXL_ERR_REMOTE_DISCONNECT);
+        EXPECT_EQ(monitor_->size(), 0u);
+    }
+
+    TEST_F(notifMonitorFixture, SendThatThrowsDoesNotHoldBackLaterOnes) {
+        EXPECT_CALL(engine(), genNotifWithCallback)
+            .WillOnce(testing::Throw(std::bad_alloc()))
+            .WillOnce(testing::Return(NIXL_SUCCESS));
+        EXPECT_THROW((void)send("thrown"), std::bad_alloc);
+        EXPECT_EQ(monitor_->size(), 0u);
+        ASSERT_EQ(send("sent"), NIXL_SUCCESS);
+        EXPECT_EQ(monitor_->waitAll(completions_, std::chrono::milliseconds::zero()), NIXL_SUCCESS);
+        EXPECT_THAT(completions_, testing::ElementsAre(notifCompletion(NIXL_SUCCESS)));
+    }
+
+    TEST_F(notifMonitorFixture, SendWithoutMonitorKeepsThePlainPath) {
+        EXPECT_CALL(engine(), genNotifWithCallback).Times(0);
+        EXPECT_CALL(engine(), genNotif).WillOnce(testing::Return(NIXL_SUCCESS));
+        EXPECT_EQ(agent_->genNotif(local_agent_name, "msg"), NIXL_SUCCESS);
+        EXPECT_EQ(monitor_->size(), 0u);
+    }
+
+    TEST_F(notifMonitorFixture, SendOutlivesItsMonitor) {
+        holdSends();
+        ASSERT_EQ(send("msg"), NIXL_SUCCESS);
+        monitor_.reset();
+        // The backend still holds the callback, which must stay valid
+        complete(0, NIXL_SUCCESS);
+    }
+
+    TEST_F(notifMonitorFixture, InterruptedWaitKeepsTheNotificationsAttached) {
+        holdSends();
+        ASSERT_EQ(send("first"), NIXL_SUCCESS);
+        ASSERT_EQ(send("second"), NIXL_SUCCESS);
+        complete(0, NIXL_SUCCESS);
+
+        struct sigaction action = {}, previous = {};
+        action.sa_handler = [](int) {};
+        ASSERT_EQ(sigaction(SIGUSR1, &action, &previous), 0);
+        // Declared before the sender, so the sender has stopped when the handler goes back
+        const absl::Cleanup restore = [&previous] {
+            EXPECT_EQ(sigaction(SIGUSR1, &previous, nullptr), 0);
+        };
+        std::jthread sender([waiter = pthread_self()](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                pthread_kill(waiter, SIGUSR1);
+            }
+        });
+        // A failed wait must not allocate, since it could then throw instead of returning
+        completions_.reserve(2);
+        {
+            const gtest::AllocationCounter allocations;
+            EXPECT_EQ(monitor_->waitAll(completions_, std::chrono::seconds(10)), NIXL_ERR_CANCELED);
+            EXPECT_EQ(allocations.count(), 0u);
+        }
+        sender.request_stop();
+        sender.join();
+
+        // The send that completed before the signal is put back ahead of the later one
+        EXPECT_TRUE(completions_.empty());
+        EXPECT_EQ(monitor_->size(), 2u);
+
+        complete(1, NIXL_ERR_REMOTE_DISCONNECT);
+        EXPECT_EQ(monitor_->waitAll(completions_, std::chrono::seconds(10)), NIXL_SUCCESS);
+        EXPECT_THAT(completions_,
+                    testing::ElementsAre(notifCompletion(NIXL_SUCCESS),
+                                         notifCompletion(NIXL_ERR_REMOTE_DISCONNECT)));
+    }
+
+    TEST_F(notifMonitorFixture, TransferAndNotificationShareTheMonitor) {
+        selfXferSetup setup;
+        ASSERT_EQ(agent_helper_->initAndRegisterMemory(
+                      setup.localBlob, setup.regDlist, setup.extraParams, backend_),
+                  NIXL_SUCCESS);
+        setup.xferDlist.addDesc(setup.localBlob.getDesc());
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(agent_helper_->createSelfXferReq(setup, req), NIXL_SUCCESS);
+
+        nixlBackendReqCallback *xfer_callback = nullptr;
+        nixl_status_t xfer_status = NIXL_IN_PROG;
+        const absl::Cleanup release = [&] {
+            if (xfer_callback && xfer_status == NIXL_IN_PROG) {
+                xfer_status = NIXL_SUCCESS;
+                xfer_callback->completed(NIXL_SUCCESS);
+            }
+            EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
+        };
+        EXPECT_CALL(engine(), postXfer)
+            .WillOnce([&](const nixl_xfer_op_t &,
+                          const nixl_meta_dlist_t &,
+                          const nixl_meta_dlist_t &,
+                          const std::string &,
+                          nixlBackendReqH *&,
+                          const nixl_opt_b_args_t *args) {
+                xfer_callback = args->callback;
+                return NIXL_IN_PROG;
+            });
+        ON_CALL(engine(), checkXfer).WillByDefault([&](nixlBackendReqH *) { return xfer_status; });
+        ASSERT_EQ(agent_->postXferReq(req, &monitored_), NIXL_IN_PROG);
+        ASSERT_NE(xfer_callback, nullptr);
+        holdSends();
+        ASSERT_EQ(send("msg"), NIXL_SUCCESS);
+        EXPECT_EQ(monitor_->size(), 2u);
+
+        // Both kinds of request wake the monitor through their common base
+        pollfd pfd = {monitor_->fd(), POLLIN, 0};
+        xfer_status = NIXL_SUCCESS;
+        xfer_callback->completed(NIXL_SUCCESS);
+        EXPECT_EQ(poll(&pfd, 1, 0), 1);
+        EXPECT_EQ(monitor_->waitAny(completions_, std::chrono::milliseconds::zero()), NIXL_SUCCESS);
+        EXPECT_THAT(completions_,
+                    testing::ElementsAre(
+                        testing::AllOf(testing::Field(&nixlXferCompletion::req, req),
+                                       testing::Field(&nixlXferCompletion::status, NIXL_SUCCESS))));
+
+        complete(0, NIXL_SUCCESS);
+        EXPECT_EQ(poll(&pfd, 1, 0), 1);
+        EXPECT_EQ(monitor_->waitAll(completions_, std::chrono::milliseconds::zero()), NIXL_SUCCESS);
+        EXPECT_THAT(completions_, testing::ElementsAre(notifCompletion(NIXL_SUCCESS)));
+        EXPECT_EQ(monitor_->size(), 0u);
+    }
+
+    TEST_F(notifMonitorFixture, MonitorOfAnotherAgentIsRejected) {
+        agentHelper other("OtherAgent");
+        nixlCompletionMonitor foreign(*other.getAgent());
+        nixl_opt_args_t params;
+        params.monitor = &foreign;
+        const gtest::LogIgnoreGuard rejected("completion monitor belongs to a different agent");
+        EXPECT_CALL(engine(), genNotifWithCallback).Times(0);
+        EXPECT_EQ(agent_->genNotif(local_agent_name, "msg", &params), NIXL_ERR_INVALID_PARAM);
+        EXPECT_EQ(foreign.size(), 0u);
+    }
+
+    class notifMonitorWithoutCompletionFixture : public notifMonitorFixture {
+    protected:
+        void
+        SetUp() override {
+            singleAgentSessionFixture::SetUp();
+            createBackend(nixl_backend_capability_t::NOTIF);
+        }
+    };
+
+    TEST_F(notifMonitorWithoutCompletionFixture, BackendWithoutCompletionIsNotSupported) {
+        const gtest::LogIgnoreGuard unsupported("does not support completion monitors");
+        const gtest::LogIgnoreGuard failed("returned error status NIXL_ERR_NOT_SUPPORTED");
+        EXPECT_CALL(engine(), genNotifWithCallback).Times(0);
+        EXPECT_CALL(engine(), genNotif).Times(0);
+        EXPECT_EQ(send("msg"), NIXL_ERR_NOT_SUPPORTED);
+        EXPECT_EQ(monitor_->size(), 0u);
+    }
 
     TEST_F(singleAgentSessionFixture, NotifCallbacksWarnAboutUnsupportedBackends) {
         const auto ignore = std::make_shared<ignoreNotifs>();

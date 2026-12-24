@@ -24,6 +24,7 @@
 #include <sys/eventfd.h>
 
 #include "nixl.h"
+#include "monitored_request.h"
 #include "transfer_request.h"
 #include "common/nixl_log.h"
 
@@ -63,6 +64,17 @@ nixlCompletionMonitor::impl::~impl() {
     for (nixlXferReqH *req : handles_) {
         req->clearMonitor();
     }
+    for (const auto &notif : notifs_) {
+        notif->setMonitor(nullptr);
+    }
+}
+
+void
+nixlMonitoredReqH::completed(nixl_status_t status) {
+    const std::lock_guard lock(mutex_);
+    if (monitor_ != nullptr) {
+        monitor_->completed({nullptr, status});
+    }
 }
 
 void
@@ -84,6 +96,16 @@ nixlCompletionMonitor::impl::waitUntil(std::vector<nixlXferCompletion> &completi
                                        Deadline deadline,
                                        bool any) {
     std::chrono::milliseconds remaining = std::chrono::milliseconds::zero();
+    // Completed notifications stay at the front of notifs_ until the wait returns them.
+    // So a failed wait leaves them attached without allocating.
+    size_t taken = 0;
+    const auto take = [&] {
+        for (; taken > 0; --taken) {
+            // Waits for a completion that is still signaling, so the monitor can go away next.
+            notifs_.front()->setMonitor(nullptr);
+            notifs_.pop_front();
+        }
+    };
 
     completions.clear();
     do {
@@ -99,7 +121,9 @@ nixlCompletionMonitor::impl::waitUntil(std::vector<nixlXferCompletion> &completi
             // Keep partial waitAll results available to the next wait or event loop.
             if (!completions.empty()) {
                 for (const auto &completion : completions) {
-                    completion.req->setMonitor(this);
+                    if (completion.req != nullptr) {
+                        completion.req->setMonitor(this);
+                    }
                 }
                 completions.clear();
                 if (ret < 0) {
@@ -126,7 +150,18 @@ nixlCompletionMonitor::impl::waitUntil(std::vector<nixlXferCompletion> &completi
             return true;
         });
 
-        if (handles_.empty() || (any && !completions.empty())) {
+        // A notification still being sent holds back the ones sent after it
+        while (taken < notifs_.size()) {
+            const nixl_status_t status = notifs_[taken]->status();
+            if (status == NIXL_IN_PROG) {
+                break;
+            }
+            completions.push_back({nullptr, status});
+            ++taken;
+        }
+
+        if ((handles_.empty() && taken == notifs_.size()) || (any && !completions.empty())) {
+            take();
             return NIXL_SUCCESS;
         }
 
@@ -134,5 +169,6 @@ nixlCompletionMonitor::impl::waitUntil(std::vector<nixlXferCompletion> &completi
         remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
     } while (remaining > std::chrono::milliseconds::zero());
 
+    take();
     return NIXL_IN_PROG;
 }

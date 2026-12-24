@@ -28,6 +28,7 @@
 
 #include "nixl.h"
 #include "nixl_monitor_impl.h"
+#include "monitored_request.h"
 #include "serdes/serdes.h"
 #include "backend/backend_engine.h"
 #include "backend/backend_xfer_descs.h"
@@ -1456,12 +1457,63 @@ nixlAgent::genNotif(const std::string &remote_agent,
         return NIXL_ERR_BACKEND;
     }
 
+    nixlCompletionMonitor::impl *const monitor =
+        extra_params ? nixlCompletionMonitor::impl::get(extra_params->monitor) : nullptr;
+    if ((monitor != nullptr) && (&monitor->agent() != this)) {
+        NIXL_ERROR_FUNC << "completion monitor belongs to a different agent";
+        return NIXL_ERR_INVALID_PARAM;
+    }
+
+    // The monitor reports the final status of the send, unless the send fails at once.
+    const auto send_monitored = [&](const nixlBackendEngine &eng) {
+        auto notif = std::make_shared<nixlNotifReqH>();
+        notif->setMonitor(monitor);
+        // Attached before the send, since nothing may throw once the backend holds the callback.
+        monitor->attach(notif);
+        notif->keepUntilCompleted(notif);
+        nixl_status_t status;
+        try {
+            status = eng.genNotifWithCallback(remote_agent, msg, *notif);
+        }
+        catch (...) {
+            // A backend throws only before the send starts, so nothing will call back.
+            notif->keepUntilCompleted(nullptr);
+            monitor->detach(notif.get());
+            throw;
+        }
+
+        if (status < 0) {
+            // The caller gets the error from genNotif, so there is nothing to report.
+            notif->keepUntilCompleted(nullptr);
+            monitor->detach(notif.get());
+            return status;
+        }
+
+        if (status != NIXL_IN_PROG) {
+            // The backend does not call back after a final status.
+            notif->completed(status);
+        }
+        return NIXL_SUCCESS;
+    };
+
+    const auto send = [&](const nixlBackendEngine &eng) {
+        if (monitor == nullptr) {
+            return eng.genNotif(remote_agent, msg);
+        }
+        if (!eng.supportsCapability(nixl_backend_capability_t::COMPLETION)) {
+            NIXL_ERROR_FUNC << "the selected backend '" << eng.getType()
+                            << "' does not support completion monitors";
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
+        return send_monitored(eng);
+    };
+
     NIXL_SHARED_LOCK_GUARD(data->lock);
 
     if (data->name_ == remote_agent) {
         for (const auto &eng : *backend_list) {
             if (eng->supportsLocal()) {
-                ret = eng->genNotif(remote_agent, msg);
+                ret = send(*eng);
                 if (ret < 0) {
                     NIXL_ERROR_FUNC << "backend '" << eng->getType() << "' returned error status "
                                     << ret << " while sending intra-agent notifications";
@@ -1477,7 +1529,7 @@ nixlAgent::genNotif(const std::string &remote_agent,
     if (iter != data->remoteBackends_.end()) {
         for (const auto &eng : *backend_list) {
             if (iter->second.count(eng->getType()) != 0) {
-                ret = eng->genNotif(remote_agent, msg);
+                ret = send(*eng);
                 if (ret < 0) {
                     NIXL_ERROR_FUNC << "backend '" << eng->getType() << "' returned error status "
                                     << ret << " while sending notification to agent '"

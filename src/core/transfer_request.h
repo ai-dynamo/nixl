@@ -25,6 +25,7 @@
 #include <utility>
 
 #include "nixl_types.h"
+#include "monitored_request.h"
 #include "nixl_monitor_impl.h"
 #include "backend_engine.h"
 #include "telemetry.h"
@@ -45,7 +46,7 @@ using nixl_remote_section_weak_t = std::weak_ptr<nixlRemoteSection>;
 
 // Contains pointers to corresponding backend engine and its handler, and populated
 // and verified DescLists, and other state and metadata needed for a NIXL transfer
-class nixlXferReqH : private nixlBackendReqCallback {
+class nixlXferReqH : private nixlMonitoredReqH {
 public:
     nixlXferReqH(const std::string &remote_agent,
                  const nixl_xfer_op_t backend_op,
@@ -91,9 +92,10 @@ public:
         return *traceable_.requestIdentity().requestId;
     }
 
+    // Moves the request from its previous monitor, if any, to monitor, or to none with null.
     void
     setMonitor(nixlCompletionMonitor::impl *monitor) {
-        if (auto *const prev = monitor_.exchange(monitor)) {
+        if (auto *const prev = nixlMonitoredReqH::setMonitor(monitor)) {
             prev->detach(this);
         }
         if (monitor != nullptr) {
@@ -101,22 +103,15 @@ public:
         }
     }
 
+    // For the monitor itself, which already dropped the request from its list.
     void
-    clearMonitor() noexcept {
-        monitor_ = nullptr;
+    clearMonitor() {
+        (void)nixlMonitoredReqH::setMonitor(nullptr);
     }
 
     friend class nixlAgent;
 
 private:
-    void
-    completed(nixl_status_t status) override {
-        nixlCompletionMonitor::impl *const monitor = monitor_.load();
-        if (monitor != nullptr) {
-            monitor->completed({this, status});
-        }
-    }
-
     void
     setStatus(nixl_status_t new_status) {
         status = new_status;
@@ -142,7 +137,6 @@ private:
 
     const nixl_xfer_op_t backendOp;
     nixl_status_t status = NIXL_ERR_NOT_POSTED;
-    std::atomic<nixlCompletionMonitor::impl *> monitor_ = nullptr;
 
     nixl_xfer_telem_t telemetry;
     nixlTime::nixlDuration timer;

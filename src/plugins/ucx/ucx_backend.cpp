@@ -858,10 +858,18 @@ nixlUcxEngine::buildNotif(const std::string &msg, const nixlBackendPostTrace &tr
 nixl_status_t
 nixlUcxEngine::notifSendPriv(const std::string &remote_agent,
                              const std::string &msg,
-                             const nixlUcxEp &ep) const {
+                             nixlBackendReqCallback *callback) const {
+    const auto conn = getConnection(remote_agent);
+    if (!conn) {
+        return NIXL_ERR_NOT_FOUND;
+    }
+
+    const nixlUcxEp &ep = *conn->getEp(getSharedWorkerId());
     return ep.sendAm(nixl::ucx::am_cb_op_t::NOTIF_STR,
                      buildNotif(msg, nixlBackendPostTrace{traceSink_}),
-                     UCP_AM_SEND_FLAG_EAGER);
+                     UCP_AM_SEND_FLAG_EAGER,
+                     nullptr,
+                     callback);
 }
 
 ucx_connection_ptr_t
@@ -912,17 +920,19 @@ nixlUcxEngine::getNotifs(notif_list_t &notif_list) {
 
 nixl_status_t
 nixlUcxEngine::genNotif(const std::string &remote_agent, const std::string &msg) const {
-    const auto conn = getConnection(remote_agent);
-    if (!conn) {
-        return NIXL_ERR_NOT_FOUND;
-    }
-
-    const nixlUcxEp &ep = *conn->getEp(getSharedWorkerId());
-    const nixl_status_t ret = notifSendPriv(remote_agent, msg, ep);
+    const nixl_status_t ret = notifSendPriv(remote_agent, msg, nullptr);
     if (ret == NIXL_IN_PROG) {
         return NIXL_SUCCESS;
     }
     return ret;
+}
+
+nixl_status_t
+nixlUcxEngine::genNotifWithCallback(const std::string &remote_agent,
+                                    const std::string &msg,
+                                    nixlBackendReqCallback &callback) const {
+    // sendAm calls back only for a send it leaves in progress, which matches the contract
+    return notifSendPriv(remote_agent, msg, &callback);
 }
 
 nixl_status_t

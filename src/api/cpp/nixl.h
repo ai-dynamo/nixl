@@ -560,6 +560,10 @@ class nixlAgent {
          *         generated notification will be received alongside other notifications
          *         by getNotifs. Optionally, a backend can be specified for the notification
          *         through the extra_params.
+         *         With extra_params->monitor, the monitor reports the send (see
+         *         nixlCompletionMonitor).
+         *         A backend without the COMPLETION capability then returns
+         *         NIXL_ERR_NOT_SUPPORTED.
          *
          * @param  remote_agent  Remote agent name as string
          * @param  msg           Notification message to be sent
