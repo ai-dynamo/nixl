@@ -870,7 +870,7 @@
       - string:
           name: "NIXL_VERSION"
           default: "1.1.0"
-          description: "NIXL version (e.g. 1.1.0). Used in image tag and wheel path."
+          description: "Release version (e.g. 1.7.0). Used in image tag and wheel directory; wheel filenames come from build-manifest.json."
       - string:
           name: "RC"
           default: "rc0"
@@ -884,6 +884,8 @@
             That build's page links the folder directly; its <code>NIXL_SHA</code> property
             says which commit it was built from.<br/>
             Full wheel URL: <code>sw-nbu-swx-nixl-pypi-local/release/${{NIXL_VERSION}}/${{WHEEL_BUILD_ID}}/nixl*.whl</code>
+            The folder must contain <code>build-manifest.json</code>; its wheel filenames
+            may carry a different package version from <code>NIXL_VERSION</code>.
       - string:
           name: "PYTHON_TAG"
           default: "cp312"
