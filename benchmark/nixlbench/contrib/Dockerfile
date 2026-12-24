@@ -15,6 +15,9 @@
 
 ARG BASE_IMAGE="nvcr.io/nvidia/cuda-dl-base"
 ARG BASE_IMAGE_TAG="26.11-cuda13.5-devel-ubuntu24.04"
+# Defaults to scratch (SW-only); pass WEBRTC_IMAGE=<tag> when building with
+# GPUDirect-TCPXO hardware support (ENABLE_GPUDIRECT_TCPXO_HW=true).
+ARG WEBRTC_IMAGE="scratch"
 
 # libcuobjclient dev files: the cuda-dl-base devel images ship the runtime but
 # not libcuobjclient-dev, so the OBJ plugin silently loses cuObject RDMA
@@ -23,6 +26,12 @@ ARG CUOBJ_DEV_IMAGE="nvcr.io/nvidia/cuda-dl-base:26.11-cuda13.5-inference-devel-
 
 # UCX argument is either "upstream" (default installed in base image) or "custom" (build from source)
 ARG UCX="upstream"
+# UCX source for UCX=custom: cloned at UCX_REF unless build.sh --ucx passes a local tree.
+ARG UCX_REPO="https://github.com/openucx/ucx.git"
+ARG UCX_REF="v1.24.x"
+# When overridden to a registry image, the UCX stages start from that pre-built deps
+# image instead of building nixlbench_base here (CI caching). Default builds it here.
+ARG nixlbench_base=nixlbench_base
 ARG DEFAULT_PYTHON_VERSION="3.12"
 ARG WGET_RETRY_OPTS="--tries=10 --waitretry=15 --retry-connrefused --retry-on-http-error=429,500,502,503,504 --no-http-keep-alive --timeout=30 --read-timeout=60"
 
@@ -35,6 +44,8 @@ RUN set -e; \
     cp -a /usr/lib/pkgconfig/cuobjclient-*.pc /cuobj/pkgconfig/; \
     basename "$(ls "$T"/lib/libcuobjclient.so.1.*)" > /cuobj/soname
 
+# Define webrtc stage to allow copying pre-built WebRTC binaries
+FROM ${WEBRTC_IMAGE} AS webrtc
 # --- Stage 1: Common OS setup ---
 FROM ${BASE_IMAGE}:${BASE_IMAGE_TAG} AS os_setup_stage
 
@@ -88,9 +99,7 @@ RUN apt-get update -y && \
     libclang-dev \
     cmake \
     libgflags-dev \
-    libprotobuf-dev \
     libaio-dev \
-    protobuf-compiler-grpc \
     libcpprest-dev \
     etcd-server \
     etcd-client \
@@ -136,62 +145,25 @@ RUN curl -fL --retry 9 --retry-delay 5 --retry-connrefused --connect-timeout 30 
 # Install Azure CLI
 RUN curl -sL https://aka.ms/InstallAzureCLIDeb | bash
 
-# --- Stage 2a: Represents using UCX from the base image ---
-FROM os_setup_stage AS ucx_upstream_image
-RUN echo "INFO: Using UCX from base image (UCX=${UCX})."
-
-# --- Stage 2b: Represents building UCX from source ---
-FROM os_setup_stage AS ucx_custom_image
-ARG BUILD_TYPE="release"
-ARG NPROC
-RUN mkdir -p /workspace/ucx
-COPY --from=ucx . /workspace/ucx
-
-RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig echo "INFO: Starting custom UCX build..." && \
-    apt-get update -y && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        --reinstall autoconf automake libtool pkg-config make g++ \
-        libnuma-dev librdmacm-dev ibverbs-providers libibverbs-dev rdma-core \
-        ibverbs-utils libibumad-dev && \
-    echo "INFO: Removing pre-existing UCX installations..." && \
-    rm -rf /usr/lib/ucx /opt/hpcx/ucx && \
-    cd /workspace/ucx && \
-    ./autogen.sh && \
-    # autogen.sh only warns if the gpunetio submodule fetch fails; gda then fails in make
-    if [ -d external/gpunetio ] && [ -z "$(ls -A external/gpunetio)" ]; then \
-        echo "ERROR: UCX submodule external/gpunetio could not be fetched (needed by the gda module)" >&2; \
-        exit 1; \
-    fi && \
-    echo "INFO: Building UCX..." && \
-    ./contrib/configure-release --with-cuda=/usr/local/cuda \
-                                $(if [ "$BUILD_TYPE" = "debug" ]; then echo "--enable-debug"; fi) \
-                                --enable-mt \
-                                --without-gdrcopy \
-                                --without-go && \
-    make -j${NPROC:-$(nproc)} && \
-    make install && \
-    cd / && \
-    echo "INFO: Finished building and installing UCX."
-
-# --- Stage 3: UCX Image Selection ---
-# This stage selects the correct UCX image based on the UCX argument
-FROM ucx_${UCX}_image AS ucx_image
-
-# --- Stage 4: Final Image Assembly ---
-# Re-declare ARGs needed in this final stage
+# --- Stage 2: Dependencies (CI caches this stage as a pre-built image) ---
+FROM os_setup_stage AS nixlbench_base
+# Re-declare ARGs needed in this stage
 ARG ARCH="x86_64"
 ARG DEFAULT_PYTHON_VERSION
 ARG WHL_PYTHON_VERSIONS="3.12"
 ARG WHL_PLATFORM="manylinux_2_39_$ARCH"
-ARG BUILD_TYPE="release"
 ARG LIBFABRIC_VERSION="v1.21.0"
 ARG WGET_RETRY_OPTS
 ARG NPROC
-ARG ABSL_TAG="lts_2025_08_14"
-ARG GRPC_TAG="v1.73.0"
+ARG ABSL_TAG="20260526.0"
+ARG GRPC_TAG="v1.85.0"
 ARG HIREDIS_VERSION="1.4.0"
 ARG WQS_MOCK_REF="9c7b464a8e2c0ba9f333846cb57b578cad9294b8"
 ARG WQS_SDK_DIR=""
+ARG ENABLE_GPUDIRECT_TCPXO_HW="false"
+ARG RXDM_DXS_INSTALL_PATH="/usr/local/lib"
+ARG FASTRAK_RXDM_URI=""
+ARG DXS_CLIENT_URI=""
 
 WORKDIR /workspace
 
@@ -261,9 +233,35 @@ RUN wget ${WGET_RETRY_OPTS} \
     make install && \
     ldconfig
 
+ARG BAZELISK_VERSION="v1.28.1"
+ARG BAZELISK_SHA256="22e7d3a188699982f661cf4687137ee52d1f24fec1ec893d91a6c4d791a75de8"
+
+COPY --from=webrtc / /usr/local/webrtc/
+
+COPY --from=nixl contrib/gcp-rxdm-dxs/prepare_source.sh contrib/gcp-rxdm-dxs/build_rxdm.sh /workspace/contrib/gcp-rxdm-dxs/
+COPY --from=nixl contrib/gcp-rxdm-dxs/tcpxo_rxdm_module.bazel \
+     contrib/gcp-rxdm-dxs/rxdm.patch \
+     /tmp/gcp-rxdm-dxs/
+# Use POSIX positional parameters instead of bash arrays for /bin/sh (dash) compatibility.
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig if [ "$ENABLE_GPUDIRECT_TCPXO_HW" = "true" ]; then \
+        wget ${WGET_RETRY_OPTS} -O /usr/local/bin/bazel \
+            "https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}/bazelisk-linux-amd64" && \
+        echo "${BAZELISK_SHA256}  /usr/local/bin/bazel" | sha256sum -c - && \
+        chmod +x /usr/local/bin/bazel && \
+        set -- -o /workspace/gcp-rxdm-dxs -f /tmp/gcp-rxdm-dxs -s /workspace/contrib/gcp-rxdm-dxs -a "$ABSL_TAG" && \
+        if [ -n "$FASTRAK_RXDM_URI" ]; then set -- "$@" -r "$FASTRAK_RXDM_URI"; fi && \
+        if [ -n "$DXS_CLIENT_URI" ]; then set -- "$@" -d "$DXS_CLIENT_URI"; fi && \
+        /workspace/contrib/gcp-rxdm-dxs/prepare_source.sh "$@" && \
+        /workspace/gcp-rxdm-dxs/build_rxdm.sh -d "$RXDM_DXS_INSTALL_PATH" -j "${NPROC:-$(nproc)}"; \
+    fi && \
+    rm -rf /tmp/gcp-rxdm-dxs
+
+ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:$PKG_CONFIG_PATH
+
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone --depth 1 https://github.com/etcd-cpp-apiv3/etcd-cpp-apiv3.git && \
     cd etcd-cpp-apiv3 && \
     sed -i '/^find_dependency(cpprestsdk)$/d' etcd-cpp-api-config.in.cmake && \
+    sed -i 's/find_dependency(Protobuf)/find_dependency(Protobuf CONFIG)/' etcd-cpp-api-config.in.cmake && \
     mkdir build && cd build && \
     cmake .. -DBUILD_ETCD_CORE_ONLY=ON -DCMAKE_BUILD_TYPE=Release -DETCD_CMAKE_CXX_STANDARD=20 -DCMAKE_CXX_STANDARD=20 -DCMAKE_PREFIX_PATH=/usr/local && \
     make -j${NPROC:-$(nproc)} && make install
@@ -371,6 +369,67 @@ RUN if TORCH_CHECK_ERR=$(/usr/bin/python${DEFAULT_PYTHON_VERSION} -c "import tor
 # setuptools for PEP 639 license metadata
 RUN uv pip install --system --upgrade 'setuptools>=80.9.0'
 
+# --- UCX source: a "ucx" build context (build.sh --ucx) replaces this stage ---
+FROM $nixlbench_base AS ucx_clone
+ARG UCX_REPO
+ARG UCX_REF
+ARG GIT_TERMINAL_PROMPT=0
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone "$UCX_REPO" /ucx && \
+    git -C /ucx checkout "$UCX_REF"
+
+FROM scratch AS ucx
+COPY --from=ucx_clone /ucx /
+
+# --- Stage 3a: Represents using UCX from the base image ---
+FROM $nixlbench_base AS ucx_upstream_image
+RUN echo "INFO: Using UCX from base image (UCX=${UCX})."
+
+# --- Stage 3b: Represents building UCX from source ---
+FROM $nixlbench_base AS ucx_custom_image
+ARG BUILD_TYPE="release"
+ARG NPROC
+RUN mkdir -p /workspace/ucx
+COPY --from=ucx . /workspace/ucx
+
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig echo "INFO: Starting custom UCX build..." && \
+    apt-get update -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        --reinstall autoconf automake libtool pkg-config make g++ \
+        libnuma-dev librdmacm-dev ibverbs-providers libibverbs-dev rdma-core \
+        ibverbs-utils libibumad-dev && \
+    echo "INFO: Removing pre-existing UCX installations..." && \
+    rm -rf /usr/lib/ucx /opt/hpcx/ucx && \
+    cd /workspace/ucx && \
+    ./autogen.sh && \
+    # autogen.sh only warns if the gpunetio submodule fetch fails; gda then fails in make
+    if [ -d external/gpunetio ] && [ -z "$(ls -A external/gpunetio)" ]; then \
+        echo "ERROR: UCX submodule external/gpunetio could not be fetched (needed by the gda module)" >&2; \
+        exit 1; \
+    fi && \
+    echo "INFO: Building UCX..." && \
+    ./contrib/configure-release --with-cuda=/usr/local/cuda \
+                                $(if [ "$BUILD_TYPE" = "debug" ]; then echo "--enable-debug"; fi) \
+                                --enable-mt \
+                                --without-gdrcopy \
+                                --without-go && \
+    make -j${NPROC:-$(nproc)} && \
+    make install && \
+    ldconfig && \
+    cd / && \
+    echo "INFO: Finished building and installing UCX."
+
+# --- Stage 4: UCX Image Selection ---
+# This stage selects the correct UCX image based on the UCX argument
+FROM ucx_${UCX}_image AS ucx_image
+
+# --- Stage 5: NIXL + nixlbench ---
+# Re-declare ARGs needed in this final stage
+ARG ARCH="x86_64"
+ARG BUILD_TYPE="release"
+ARG NPROC
+ARG WQS_SDK_DIR=""
+ARG GIT_TERMINAL_PROMPT=0
+
 COPY --from=nixl . /workspace/nixl
 COPY --from=nixlbench . /workspace/nixlbench
 
@@ -398,7 +457,7 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     meson setup build --prefix=/usr/local/nixl --buildtype=$BUILD_TYPE $WQS_FLAGS && \
     cd build && \
     ninja -j${NPROC:-$(nproc)} && \
-    ninja install
+    ninja install || { cat /workspace/nixl/build/meson-logs/meson-log.txt || true; exit 1; }
 
 # Fail the build if cuObject acceleration did not make it into the plugin.
 RUN set -e; \
