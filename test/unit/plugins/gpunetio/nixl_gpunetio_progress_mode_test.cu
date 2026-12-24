@@ -187,7 +187,8 @@ main(int argc, char **argv) {
         std::printf("MIXED device_only->host=%d host->device_only=%d\n", (int)s1, (int)s2);
         check(s1 == NIXL_ERR_INVALID_PARAM, "device_only must reject host peer");
         check(s2 == NIXL_ERR_INVALID_PARAM, "host must reject device_only peer");
-        std::printf("mixed_destroy_ms d=%.1f h=%.1f\n", destroyMs(d), destroyMs(h));
+        const double dd = destroyMs(d), dh = destroyMs(h);
+        std::printf("mixed_destroy_ms d=%.1f h=%.1f\n", dd, dh);
     }
 
     // 2. Two device_only agents connect over v3; host APIs return NOT_SUPPORTED.
@@ -229,7 +230,7 @@ main(int argc, char **argv) {
         check(da < 5000 && db < 5000, "device_only destruction too slow");
     }
 
-    // 3. Host pair keeps v2 protocol, host READ works.
+    // 3. Host pair with native_qp_count=0 keeps the raw-QPN protocol, host READ works.
     {
         Agent a = makeAgent("H2", 33114, "", 0);
         Agent b = makeAgent("H3", 33115, "", 0);
@@ -276,7 +277,7 @@ main(int argc, char **argv) {
         const double da = destroyMs(a), db = destroyMs(b);
         std::printf("HOST pair destroy_ms a=%.1f b=%.1f\n", da, db);
     }
-    // Legacy raw-QPN host peers reject device-only engines in both directions.
+    // Raw-QPN host peers reject device-only engines in both directions.
     {
         Agent d = makeAgent("legacyD", 33110, "device_only");
         Agent h = makeAgent("legacyH", 33111, "", 0);

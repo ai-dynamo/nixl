@@ -227,6 +227,8 @@ rollbackOobDevice(doca_dev *device,
 
 constexpr uint32_t data_qp_protocol_magic = 0x4e585150;
 constexpr uint32_t data_qp_protocol_version = 2;
+// v3 header: {magic, 3, capabilities, data_qp_count, write_qp_count, native_qp_count, qpn_count}.
+// Capability bits: bit 0 host data QP, bit 1 host notification QP, bit 2 device GET QPs.
 constexpr uint32_t data_qp_protocol_version_v3 = 3;
 constexpr uint32_t data_qp_cap_device_get = 1U << 2;
 
@@ -1314,6 +1316,7 @@ nixlDocaEngine::resumeProgress() {
 
 nixl_status_t
 nixlDocaEngine::rejectHostProgress(const char *entry) const {
+    // Warn once per process to avoid flooding logs when callers poll a guarded API.
     static std::atomic<bool> warned{false};
     if (!warned.exchange(true, std::memory_order_relaxed)) {
         NIXL_WARN
@@ -1416,6 +1419,8 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
 
     if (rdma_qp->qp_data != nullptr) {
         rdma_qp->qpn_data = doca_verbs_qp_get_qpn(rdma_qp->qp_data->get_qp());
+    } else {
+        rdma_qp->qpn_data = 0;
     }
 
     /* NOTIF QP */

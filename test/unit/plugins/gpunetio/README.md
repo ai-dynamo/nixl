@@ -1,5 +1,12 @@
 # DOCA plugin unit test
 
+`nixl_gpunetio_progress_mode_test` checks `progress_mode=host|device_only` on one node
+(connection handshake, host API guards and a device-initiated GET); it is built with
+`-Dgpunetio_device_api=enabled`.
+```
+./nixl_gpunetio_progress_mode_test <NIC> <OOB_INTERFACE> <GID_INDEX> [GPU] [BASE_PORT]
+```
+
 Unit test application for the DOCA GPUNetIO backend plugin. It enables a GPU to GPU communications between initiator and target using the GPUDirect Async Kernel-Initiated (GDAKI) technology through the [DOCA GPUNetIO](https://docs.nvidia.com/doca/sdk/doca+gpunetio/index.html) library.
 
 Initiator and target communicate over the network using the DOCA GPUNetIO plugin, so both processes should run on a system with a GPU. Initiator and target exchange a sequence of metadata and notifications for the setup then initiator posts twice the same transfer request with 32 buffers, with a value for the first transfer and updated value for the second transfer.
