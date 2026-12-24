@@ -2528,6 +2528,65 @@ namespace agent {
         EXPECT_EQ(local_agent_->releaseXferReq(xfer_req), NIXL_SUCCESS);
     }
 
+    TEST_F(dualAgentBridgeFixture, PendingXferNotifiesAfterRemoteInvalidation) {
+        DualAgentSetup s(DRAM_SEG);
+        setupDualAgent(s);
+        nixl_xfer_dlist_t local(DRAM_SEG), remote(DRAM_SEG);
+        local.addDesc(s.local_blob.getDesc());
+        remote.addDesc(s.remote_blob.getDesc());
+
+        // Deliver only the notification supplied at post, and only on completion.
+        auto &engine = local_agent_helper_->getGMockEngine();
+        nixlBackendReqH request;
+        notif_list_t pending, ready;
+        bool allow_completion = false;
+        EXPECT_CALL(engine, postXfer)
+            .WillOnce([&](const auto &,
+                          const auto &,
+                          const auto &,
+                          const auto &peer,
+                          nixlBackendReqH *&handle,
+                          const nixl_opt_b_args_t *args) {
+                EXPECT_EQ(peer, s.remote_agent_name);
+                handle = &request;
+                if (args && args->hasNotif) {
+                    pending.emplace_back(local_agent_name, args->notifMsg);
+                }
+                return NIXL_IN_PROG;
+            });
+        EXPECT_CALL(engine, checkXfer(&request)).WillRepeatedly([&](auto *) {
+            if (!allow_completion) {
+                return NIXL_IN_PROG;
+            }
+            ready.swap(pending);
+            return NIXL_SUCCESS;
+        });
+        EXPECT_CALL(remote_agent_helper_->getGMockEngine(), getNotifs)
+            .WillRepeatedly([&](notif_list_t &out) {
+                out.swap(ready);
+                return NIXL_SUCCESS;
+            });
+
+        nixlXferReqH *req = nullptr;
+        s.local_extra_params.notif = "drain";
+        ASSERT_EQ(local_agent_->createXferReq(
+                      NIXL_WRITE, local, remote, s.remote_agent_name, req, &s.local_extra_params),
+                  NIXL_SUCCESS);
+        ASSERT_EQ(local_agent_->postXferReq(req), NIXL_IN_PROG);
+        ASSERT_EQ(local_agent_->invalidateRemoteMD(s.remote_agent_name), NIXL_SUCCESS);
+        ASSERT_EQ(local_agent_->getXferStatus(req), NIXL_IN_PROG);
+        ASSERT_EQ(local_agent_->releaseXferReq(req), NIXL_ERR_REPOST_ACTIVE);
+        nixl_notifs_t notifs;
+        ASSERT_EQ(remote_agent_->getNotifs(notifs), NIXL_SUCCESS);
+        EXPECT_TRUE(notifs.empty());
+
+        allow_completion = true;
+        ASSERT_EQ(local_agent_->getXferStatus(req), NIXL_SUCCESS);
+        ASSERT_EQ(remote_agent_->getNotifs(notifs), NIXL_SUCCESS);
+        EXPECT_THAT(notifs[local_agent_name], testing::ElementsAre("drain"));
+        EXPECT_EQ(local_agent_->releaseXferReq(req), NIXL_SUCCESS);
+    }
+
     TEST_F(dualAgentBridgeFixture, RefusedReleaseKeepsRequestAliveInEveryState) {
         DualAgentSetup s(DRAM_SEG);
         setupDualAgent(s);
