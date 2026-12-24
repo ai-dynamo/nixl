@@ -18,6 +18,7 @@
 #define NIXL_SRC_UTILS_UCX_UCX_UTILS_H
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -261,6 +262,26 @@ operator<<(std::ostream &os, const nixlUcxContext &ctx);
 [[nodiscard]] bool
 nixlUcxMtLevelIsSupported(const nixl::ucx::mt_mode_t) noexcept;
 
+/**
+ * @brief Call progress until it returns 0, but only for about 10 ms: peers that keep sending
+ *        would otherwise never let the caller go
+ * @return Whether progress returned 0, which means that there is nothing left to progress
+ */
+template<typename progressType>
+bool
+nixlUcxProgressUntilIdle(const progressType &progress) {
+    if (progress() == 0) {
+        return true;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+    while (progress() != 0) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+    }
+    return true;
+}
+
 class nixlUcxWorker {
 public:
     explicit nixlUcxWorker(
@@ -291,7 +312,8 @@ public:
     unsigned
     progress();
 
-    void
+    /** @see nixlUcxProgressUntilIdle */
+    bool
     progressLoop();
 
     [[nodiscard]] nixl_status_t

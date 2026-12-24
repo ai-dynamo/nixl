@@ -81,15 +81,23 @@ protected:
         // Set timeout event so that the main loop would progress all workers on first iteration
         bool timeout = true;
         while (!token.stop_requested()) {
+            bool idle = true;
             for (size_t i = 0; i < pollFds_.size() - 1; i++) {
                 if (!(pollFds_[i].revents & POLLIN) && !timeout) {
                     continue;
                 }
                 pollFds_[i].revents = 0;
                 nixlUcxWorker *worker = getWorkers()[i];
-                do {
-                    worker->progressLoop();
-                } while (worker->arm() == NIXL_IN_PROG);
+                if (!worker->progressLoop() || (worker->arm() == NIXL_IN_PROG)) {
+                    idle = false;
+                }
+            }
+
+            // Sleep only once all workers are idle and armed. Until then progress all of them,
+            // so that a busy worker holds back neither the others nor a stop request.
+            if (!idle) {
+                timeout = true;
+                continue;
             }
             timeout = false;
 

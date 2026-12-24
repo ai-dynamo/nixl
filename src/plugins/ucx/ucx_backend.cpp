@@ -815,8 +815,7 @@ nixlUcxEngine::progress() {
 
 void
 nixlUcxEngine::progressLoop() {
-    while (progress() != 0)
-        ;
+    nixlUcxProgressUntilIdle([this] { return progress(); });
 }
 
 /****************************************
