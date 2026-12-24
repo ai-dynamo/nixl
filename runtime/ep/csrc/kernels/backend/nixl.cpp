@@ -225,7 +225,7 @@ NIXLEPContext::NIXLEPContext(const std::string& agent_name, int world_rank, int 
         ",UD_LINGER_TIMEOUT=1s";
     if (direct_only)
         set_direct_transport_default(init_params["engine_config"]);
-    NIXL_CHECK(state->agent->createBackend("UCX", init_params, state->backend));
+    NIXL_CHECK(state->agent->createBackend("UCX", init_params, nixl_backend_capability_t::LOCAL, state->backend));
     state->extra_params.backends.push_back(state->backend);
 
     state->reg_descs.addDesc(nixlBlobDesc(static_cast<uintptr_t>(region.ptr), static_cast<size_t>(num_region_bytes),
