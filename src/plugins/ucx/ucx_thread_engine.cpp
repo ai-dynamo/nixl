@@ -130,10 +130,6 @@ nixlUcxThreadEngine::nixlUcxThreadEngine(const nixlBackendInitParams &init_param
         return;
     }
 
-    if (!nixlUcxMtLevelIsSupported(nixl::ucx::mt_mode_t::WORKER)) {
-        throw std::invalid_argument("UCX library does not support multi-threading");
-    }
-
     std::vector<nixlUcxWorker *> workers;
     workers.reserve(getSharedWorkers().size());
     for (const auto &worker : getSharedWorkers()) {
