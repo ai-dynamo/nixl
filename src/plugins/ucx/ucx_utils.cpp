@@ -657,9 +657,15 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
         config.modifyAlways("NET_DEVICES", devs_str.c_str());
     }
 
-    config.modify("RNDV_THRESH", "inf");
-    config.modify("MAX_RMA_RAILS", (ucpVersion_ >= UCP_VERSION(1, 24)) ? "2,assigned:auto" : "2");
-    config.modify("IB_PCI_RELAXED_ORDERING", "try");
+    const auto &hw_info_pre = nixl::hwInfo::instance();
+    if (hw_info_pre.numIbDevices == 0) {
+        config.modify("TLS", "tcp,sm,self");
+    } else {
+        config.modify("RNDV_THRESH", "inf");
+        config.modify("MAX_RMA_RAILS",
+                      (ucpVersion_ >= UCP_VERSION(1, 24)) ? "2,assigned:auto" : "2");
+        config.modify("IB_PCI_RELAXED_ORDERING", "try");
+    }
     if (!required_device_type) {
         config.modify("CUDA_IPC_ENABLE_GET_ZCOPY", "on");
     }
