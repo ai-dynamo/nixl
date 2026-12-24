@@ -43,7 +43,11 @@ protected:
         received_ = limit; // ends the notifications
         if (handle_ != nullptr) {
             // Also after a failure, the write must be over before its handle and memory go
-            ASSERT_TRUE(waitUntil([this] { return checkXfer() != NIXL_IN_PROG; }));
+            if (!waitUntil([this] { return checkXfer() != NIXL_IN_PROG; })) {
+                ADD_FAILURE() << "the write is stuck, so its handle and memory are leaked";
+                destroyEngine(); // its callbacks use the fixture
+                return;
+            }
             EXPECT_EQ(NIXL_SUCCESS, engine_->releaseReqH(handle_));
         }
         if (remoteMd_ != nullptr) {
