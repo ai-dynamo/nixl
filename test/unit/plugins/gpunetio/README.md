@@ -1,35 +1,11 @@
 # DOCA plugin unit test
 
-`nixl_gpunetio_progress_mode_test` checks `progress_mode=host|device_only` on one node
-(parameter validation, connection handshake, host API guards and device-initiated GETs);
-it is built with `-Dgpunetio_device_api=enabled`.
+`nixl_gpunetio_progress_mode_test` checks `progress_mode=host|device_only` (build with
+`-Dgpunetio_device_api=enabled`):
 ```
 ./nixl_gpunetio_progress_mode_test <NIC> <OOB_INTERFACE> <GID_INDEX> [GPU] [BASE_PORT]
 ```
-
-Coverage:
-- Invalid constructor arguments (unknown `progress_mode`, `device_only` with `native_qp_count=0`
-  or `data_qp_count=2`) fail at `createBackend` with `NIXL_ERR_BACKEND` and a null handle.
-- Mixed modes are rejected in both directions for a host with `native_qp_count=1` (v2 four-word
-  header) and for a raw-QPN host with `native_qp_count=0` against `device_only`.
-- `device_only` pairs connect with `native_qp_count=1` and `2`; mismatched native counts are
-  rejected; device GET runs on channel 0 with one native QP and channel 1 with two native QPs.
-- Host guards cover `createXferReq`/`prepXfer`, `genNotif` and `getNotifs`. `postXfer`,
-  `checkXfer` and `releaseReqH` require a request handle that `createXferReq` cannot produce
-  in `device_only` mode, so they are unreachable through the public agent API.
-- A host pair with `native_qp_count=0` keeps the raw-QPN protocol and completes a byte-checked
-  DRAM READ.
-
-The command needs an RDMA NIC name, a control-plane interface with an IPv4 address (an empty
-string selects the DOCA device address), and a GID index, for example `mlx5_0 bond0 3`.
-`CUDA_MODULE_LOADING=EAGER`, `NIXL_PLUGIN_DIR` and `LD_LIBRARY_PATH` (NIXL plus DOCA) must
-point at the build under test.
-
-CI note: `.gitlab/test_nixlbench.sh` currently runs GPUNETIO cases through nixlbench and the
-teardown test, which derive the control-plane address from the DOCA device when
-`--gpunetio_oob_list` is omitted. Wiring this test into CI needs maintainer confirmation of the
-NIC, OOB interface and GID index on CI hosts (or an explicit environment convention) before the
-call can be made reliable.
+CI wiring needs maintainer confirmation of NIC/OOB/GID on CI hosts.
 
 Unit test application for the DOCA GPUNetIO backend plugin. It enables a GPU to GPU communications between initiator and target using the GPUDirect Async Kernel-Initiated (GDAKI) technology through the [DOCA GPUNetIO](https://docs.nvidia.com/doca/sdk/doca+gpunetio/index.html) library.
 
