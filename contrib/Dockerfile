@@ -428,6 +428,10 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig cd /usr/local/src &&
          $UCX_MODULE_DEEPBIND_PARAM && \
      make -j${NPROC:-$(nproc)} &&                \
      make -j${NPROC:-$(nproc)} install-strip &&  \
+     if awk -F'[ .]+' 'BEGIN { ok = 0 } /^Version:/ { ok = ($2 > 1 || ($2 == 1 && $3 >= 24)) } END { exit !ok }' ucx.pc; then \
+         test -f "$UCX_PREFIX/etc/ucx/ucx.conf" && \
+         printf '\n[NIXL]\nUCX_MEM_EVENTS=n\nUCX_MEMTYPE_CACHE=y\n' >> "$UCX_PREFIX/etc/ucx/ucx.conf"; \
+     fi && \
      ldconfig
 
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig cd /tmp && \

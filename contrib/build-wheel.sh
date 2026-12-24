@@ -19,6 +19,7 @@ PYTHON_VERSION="3.12"
 ARCH=$(uname -m)
 WHL_PLATFORM="manylinux_2_39_$ARCH"
 UCX_PLUGINS_DIR="/usr/lib64/ucx"
+UCX_CONF=""
 NIXL_PLUGINS_DIR="/usr/local/nixl/lib/$ARCH-linux-gnu/plugins"
 OUTPUT_DIR="dist"
 BUILD_NIXL_EP="false"
@@ -47,17 +48,23 @@ while [[ $# -gt 0 ]]; do
             shift
             shift
             ;;
+        --ucx-conf)
+            UCX_CONF=$2
+            shift
+            shift
+            ;;
         --nixl-plugins-dir)
             NIXL_PLUGINS_DIR=$2
             shift
             shift
             ;;
         --help)
-            echo "Usage: $0 [--python-version <python-version>] [--platform <platform>] [--output-dir <output-dir>] [--ucx-plugins-dir <ucx-plugins-dir>] [--nixl-plugins-dir <nixl-plugins-dir>]"
+            echo "Usage: $0 [--python-version <python-version>] [--platform <platform>] [--output-dir <output-dir>] [--ucx-plugins-dir <ucx-plugins-dir>] [--ucx-conf <ucx-conf>] [--nixl-plugins-dir <nixl-plugins-dir>]"
             echo "  --python-version: Python version to build the wheel for (default: $PYTHON_VERSION)"
             echo "  --platform: Platform to build the wheel for (default: $WHL_PLATFORM)"
             echo "  --output-dir: Directory to output the wheel to (default: $OUTPUT_DIR)"
             echo "  --ucx-plugins-dir: Directory to find UCX plugins in (default: $UCX_PLUGINS_DIR)"
+            echo "  --ucx-conf: Path to ucx.conf to bundle in the wheel (default: <ucx-plugins-dir>/../../etc/ucx/ucx.conf if present)"
             echo "  --nixl-plugins-dir: Directory to find NIXL plugins in (default: $NIXL_PLUGINS_DIR)"
             echo "  --build-nixl-ep: Include the NIXL EP example (sm_90 or newer)"
             echo "  --build-nixl-ep-runtime: Include the experimental topology-aware EP runtime (CUDA 13, sm_90 or newer)"
@@ -293,7 +300,23 @@ repair_wheel() {
     local OUT_DIR=$2
     mkdir -p "$OUT_DIR"
     auditwheel repair $AUDITWHEEL_EXCLUDES "$IN_DIR"/nixl*.whl --plat "$WHL_PLATFORM" --wheel-dir "$OUT_DIR"
-    ./contrib/wheel_add_ucx_plugins.py --ucx-plugins-dir "$UCX_PLUGINS_DIR" --nixl-plugins-dir "$NIXL_PLUGINS_DIR" "$OUT_DIR"/*.whl
+    local ucx_conf="$UCX_CONF"
+    if [ -z "$ucx_conf" ]; then
+        local candidate
+        candidate="$(dirname "$UCX_PLUGINS_DIR")/../etc/ucx/ucx.conf"
+        if [ -f "$candidate" ]; then
+            ucx_conf="$candidate"
+        fi
+    fi
+    local ucx_conf_args=()
+    if [ -n "$ucx_conf" ]; then
+        ucx_conf_args=(--ucx-conf "$ucx_conf")
+    fi
+    ./contrib/wheel_add_ucx_plugins.py \
+        --ucx-plugins-dir "$UCX_PLUGINS_DIR" \
+        --nixl-plugins-dir "$NIXL_PLUGINS_DIR" \
+        "${ucx_conf_args[@]}" \
+        "$OUT_DIR"/*.whl
 }
 
 # Echo the path of the single .whl in $1, or exit if the count is not 1.
