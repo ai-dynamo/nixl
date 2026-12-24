@@ -370,8 +370,8 @@ protected:
             } else {
                 NIXL_TRACE << "dedicated " << *this << " waiting for requests";
                 // We need to progress idle worker to terminate closed connections
-                getWorkers().front()->progressLoop();
-                task = queue_.pop(token, std::chrono::seconds(1));
+                const bool idle = getWorkers().front()->progressLoop();
+                task = idle ? queue_.pop(token, std::chrono::seconds(1)) : queue_.tryPop();
             }
 
             if (task != nullptr) {

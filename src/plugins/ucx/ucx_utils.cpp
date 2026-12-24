@@ -1052,10 +1052,9 @@ nixlUcxWorker::progress() {
     return ucp_worker_progress(worker.get());
 }
 
-void
+bool
 nixlUcxWorker::progressLoop() {
-    while (progress() != 0)
-        ;
+    return nixlUcxProgressUntilIdle([this] { return progress(); });
 }
 
 nixl_status_t
