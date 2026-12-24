@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-// Verifies progress_mode=host|device_only handshake matching and host API guards on one node.
+// Verifies progress_mode=host|device_only constructor validation, handshake matching,
+// host API guards, device GET channels and mixed-mode rejection on one node.
 #include <nixl.h>
 #include <cuda_runtime.h>
 #include <gpu/nixl_device.cuh>
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -38,26 +40,53 @@ struct Agent {
     nixlBackendH *be = nullptr;
 };
 
-Agent
-makeAgent(const std::string &name, int port, const std::string &mode, int native = 1) {
-    Agent a;
-    a.agent = std::make_unique<nixlAgent>(name, nixlAgentConfig(false, false));
+nixl_b_params_t
+baseParams(nixlAgent &agent,
+           int port,
+           const std::string &mode,
+           int native,
+           const std::string &data = "1") {
     nixl_b_params_t params;
     nixl_mem_list_t mems;
-    check(a.agent->getPluginParams("GPUNETIO", mems, params) == NIXL_SUCCESS, "getPluginParams");
+    check(agent.getPluginParams("GPUNETIO", mems, params) == NIXL_SUCCESS, "getPluginParams");
     params["network_devices"] = nic;
     params["oob_interface"] = iface;
     params["gpu_devices"] = gpu;
     params["gid_index"] = gid;
-    params["oob_port"] = std::to_string(basePort + port - 33110);
+    params["oob_port"] = std::to_string(port);
     params["native_qp_count"] = std::to_string(native);
-    params["data_qp_count"] = "1";
+    params["data_qp_count"] = data;
     if (!mode.empty()) {
         params["progress_mode"] = mode;
     }
+    return params;
+}
+
+Agent
+makeAgent(const std::string &name, int port, const std::string &mode, int native = 1) {
+    Agent a;
+    a.agent = std::make_unique<nixlAgent>(name, nixlAgentConfig(false, false));
+    const auto params = baseParams(*a.agent, basePort + port - 33110, mode, native);
     check(a.agent->createBackend("GPUNETIO", params, a.be) == NIXL_SUCCESS,
           ("createBackend " + name).c_str());
     return a;
+}
+
+// Invalid constructor arguments make create_engine return nullptr, which nixlAgent
+// surfaces as NIXL_ERR_BACKEND with a null handle.
+void
+expectCreateBackendFailure(const char *tag,
+                           const std::string &mode,
+                           int native,
+                           const std::string &data = "1") {
+    nixlAgent agent((std::string("invalid_") + tag).c_str(), nixlAgentConfig(false, false));
+    const auto params = baseParams(agent, basePort, mode, native, data);
+    nixlBackendH *be = nullptr;
+    const auto status = agent.createBackend("GPUNETIO", params, be);
+    std::printf(
+        "INVALID %s createBackend=%d expected=%d\n", tag, (int)status, (int)NIXL_ERR_BACKEND);
+    check(status == NIXL_ERR_BACKEND, "invalid backend params must return NIXL_ERR_BACKEND");
+    check(be == nullptr, "failed createBackend must leave handle null");
 }
 
 void
@@ -77,10 +106,10 @@ destroyMs(Agent &a) {
 }
 
 __global__ void
-getOnce(nixlMemViewH local, nixlMemViewH remote, int *result) {
+getOnce(nixlMemViewH local, nixlMemViewH remote, int *result, unsigned channel) {
     nixl::gpu::xferStatusH status{};
     auto rc = nixl::gpu::get<nixl::gpu::level_t::THREAD>(
-        {local, 0, 0}, {remote, 0, 0}, kBuf, 0, 0, &status);
+        {local, 0, 0}, {remote, 0, 0}, kBuf, channel, 0, &status);
     const unsigned long long start = clock64();
     while (rc == NIXL_IN_PROG && clock64() - start < 10000000000ULL) {
         rc = nixl::gpu::getXferStatus<nixl::gpu::level_t::THREAD>(status);
@@ -89,9 +118,9 @@ getOnce(nixlMemViewH local, nixlMemViewH remote, int *result) {
 }
 
 void
-verifyDeviceGet(void *remoteBytes) {
-    Agent reader = makeAgent("gpuReader", 33116, "device_only");
-    Agent owner = makeAgent("gpuOwner", 33117, "device_only");
+verifyDeviceGet(void *remoteBytes, int native = 1, unsigned channel = 0) {
+    Agent reader = makeAgent("gpuReader", 33116, "device_only", native);
+    Agent owner = makeAgent("gpuOwner", 33117, "device_only", native);
     void *destination = nullptr;
     int *result = nullptr;
     check(cudaMalloc(&destination, kBuf) == cudaSuccess, "allocate GET destination");
@@ -118,7 +147,7 @@ verifyDeviceGet(void *remoteBytes) {
     check(reader.agent->prepMemView(local, lv, &rh) == NIXL_SUCCESS, "local GET view");
     check(reader.agent->prepMemView(remote, rv, &rh) == NIXL_SUCCESS, "remote GET view");
     *result = NIXL_IN_PROG;
-    getOnce<<<1, 1>>>(lv, rv, result);
+    getOnce<<<1, 1>>>(lv, rv, result, channel);
     check(cudaGetLastError() == cudaSuccess, "launch device GET");
     check(cudaDeviceSynchronize() == cudaSuccess, "synchronize device GET");
     check(*result == NIXL_SUCCESS, "device GET completion");
@@ -132,7 +161,8 @@ verifyDeviceGet(void *remoteBytes) {
     check(owner.agent->deregisterMem(ro, &oh) == NIXL_SUCCESS, "deregister GET source");
     check(cudaFree(result) == cudaSuccess, "free GET status");
     check(cudaFree(destination) == cudaSuccess, "free GET destination");
-    std::printf("DEVICE_ONLY_GET_BYTES_PASS bytes=%zu\n", kBuf);
+    std::printf(
+        "DEVICE_ONLY_GET_BYTES_PASS native_qps=%d channel=%u bytes=%zu\n", native, channel, kBuf);
 }
 
 } // namespace
@@ -153,6 +183,10 @@ main(int argc, char **argv) {
         basePort = std::stoi(argv[5]);
     }
     check(cudaSetDevice(std::stoi(gpu)) == cudaSuccess, "select allocated CUDA ordinal");
+    // Invalid constructor parameters fail cleanly at createBackend.
+    expectCreateBackendFailure("unknown_progress_mode", "invalid", 1);
+    expectCreateBackendFailure("device_only_native_qps_0", "device_only", 0);
+    expectCreateBackendFailure("device_only_data_qps_2", "device_only", 1, "2");
     // Alternating destruction orders exercise registry participation in a mixed process.
     for (int i = 0; i < 3; ++i) {
         Agent d = makeAgent("cycleD", 33110, "device_only");
@@ -174,7 +208,8 @@ main(int argc, char **argv) {
         bufs.push_back(p);
     }
 
-    // 1. Mixed modes must fail at connection with INVALID_PARAM.
+    // 1. Host with native_qp_count=1 uses the v2 four-word header and device_only uses v3;
+    //    mixed modes fail at connection with INVALID_PARAM in both directions.
     {
         Agent d = makeAgent("D1", 33110, "device_only");
         Agent h = makeAgent("H1", 33111, "host");
@@ -184,7 +219,10 @@ main(int argc, char **argv) {
         std::string name;
         const auto s1 = d.agent->loadRemoteMD(md_h, name);
         const auto s2 = h.agent->loadRemoteMD(md_d, name);
-        std::printf("MIXED device_only->host=%d host->device_only=%d\n", (int)s1, (int)s2);
+        std::printf("MIXED host_native_qps=1 device_only_native_qps=1 device_only->host=%d "
+                    "host->device_only=%d\n",
+                    (int)s1,
+                    (int)s2);
         check(s1 == NIXL_ERR_INVALID_PARAM, "device_only must reject host peer");
         check(s2 == NIXL_ERR_INVALID_PARAM, "host must reject device_only peer");
         const double dd = destroyMs(d), dh = destroyMs(h);
@@ -192,6 +230,9 @@ main(int argc, char **argv) {
     }
 
     // 2. Two device_only agents connect over v3; host APIs return NOT_SUPPORTED.
+    //    createXferReq covers the prepXfer guard. postXfer/checkXfer/releaseReqH have
+    //    the same guard in the backend, and the public API needs a request handle that
+    //    createXferReq cannot produce in device_only mode.
     {
         Agent a = makeAgent("D2", 33112, "device_only");
         Agent b = makeAgent("D3", 33113, "device_only");
@@ -228,6 +269,39 @@ main(int argc, char **argv) {
         const double da = destroyMs(a), db = destroyMs(b);
         std::printf("DO pair destroy_ms a=%.1f b=%.1f\n", da, db);
         check(da < 5000 && db < 5000, "device_only destruction too slow");
+    }
+
+    // 2a. device_only peers with native_qp_count=2 connect and expose both v3 QPs.
+    {
+        Agent a = makeAgent("D4", 33112, "device_only", 2);
+        Agent b = makeAgent("D5", 33113, "device_only", 2);
+        nixl_blob_t md_a, md_b;
+        check(a.agent->getLocalMD(md_a) == NIXL_SUCCESS, "getLocalMD d4");
+        check(b.agent->getLocalMD(md_b) == NIXL_SUCCESS, "getLocalMD d5");
+        std::string name;
+        const auto s1 = a.agent->loadRemoteMD(md_b, name);
+        check(s1 == NIXL_SUCCESS && name == "D5", "device_only native2 pair connect a->b");
+        const auto s2 = b.agent->loadRemoteMD(md_a, name);
+        check(s2 == NIXL_SUCCESS && name == "D4", "device_only native2 pair connect b->a");
+        std::printf("DO_NATIVE2_CONNECT native_qps=2 a->b=%d b->a=%d\n", (int)s1, (int)s2);
+        const double da = destroyMs(a), db = destroyMs(b);
+        std::printf("DO_NATIVE2 destroy_ms a=%.1f b=%.1f\n", da, db);
+        check(da < 5000 && db < 5000, "device_only native2 destruction too slow");
+    }
+
+    // 2b. device_only peers with different native_qp_count reject in both directions.
+    {
+        Agent a = makeAgent("D6", 33114, "device_only", 2);
+        Agent b = makeAgent("D7", 33115, "device_only", 1);
+        nixl_blob_t md_a, md_b;
+        check(a.agent->getLocalMD(md_a) == NIXL_SUCCESS, "getLocalMD d6");
+        check(b.agent->getLocalMD(md_b) == NIXL_SUCCESS, "getLocalMD d7");
+        std::string name;
+        const auto s1 = a.agent->loadRemoteMD(md_b, name);
+        const auto s2 = b.agent->loadRemoteMD(md_a, name);
+        std::printf("DO_NATIVE_MISMATCH local=2_vs_1 a->b=%d b->a=%d\n", (int)s1, (int)s2);
+        check(s1 == NIXL_ERR_INVALID_PARAM, "device_only native mismatch reject a->b");
+        check(s2 == NIXL_ERR_INVALID_PARAM, "device_only native mismatch reject b->a");
     }
 
     // 3. Host pair with native_qp_count=0 keeps the raw-QPN protocol, host READ works.
@@ -277,7 +351,7 @@ main(int argc, char **argv) {
         const double da = destroyMs(a), db = destroyMs(b);
         std::printf("HOST pair destroy_ms a=%.1f b=%.1f\n", da, db);
     }
-    // Raw-QPN host peers reject device-only engines in both directions.
+    // Raw-QPN host peers (native_qp_count=0) reject device-only engines in both directions.
     {
         Agent d = makeAgent("legacyD", 33110, "device_only");
         Agent h = makeAgent("legacyH", 33111, "", 0);
@@ -289,6 +363,7 @@ main(int argc, char **argv) {
         check(h.agent->loadRemoteMD(dm, name) == NIXL_ERR_INVALID_PARAM, "legacy device rejected");
     }
     verifyDeviceGet(bufs[4]);
+    verifyDeviceGet(bufs[5], 2, 1);
     for (void *p : bufs) {
         std::free(p);
     }
