@@ -40,7 +40,10 @@ class ucxBusyWorker : public ::testing::Test,
 protected:
     void
     TearDown() override {
+        received_ = limit; // ends the notifications
         if (handle_ != nullptr) {
+            // Also after a failure, the write must be over before its handle and memory go
+            ASSERT_TRUE(waitUntil([this] { return checkXfer() != NIXL_IN_PROG; }));
             EXPECT_EQ(NIXL_SUCCESS, engine_->releaseReqH(handle_));
         }
         if (remoteMd_ != nullptr) {
@@ -117,6 +120,8 @@ protected:
         opt_args.callback = this;
         ASSERT_EQ(NIXL_SUCCESS,
                   engine_->prepXfer(NIXL_WRITE, local, remote, agent_, handle_, &opt_args));
+        // TCP completes a write only once the peer has acknowledged it. If the write were already
+        // complete here, the tests would pass without testing anything.
         ASSERT_EQ(NIXL_IN_PROG,
                   engine_->postXfer(NIXL_WRITE, local, remote, agent_, handle_, &opt_args));
     }
