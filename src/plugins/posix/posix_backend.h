@@ -18,6 +18,7 @@
 #ifndef NIXL_SRC_PLUGINS_POSIX_POSIX_BACKEND_H
 #define NIXL_SRC_PLUGINS_POSIX_POSIX_BACKEND_H
 
+#include <atomic>
 #include <exception>
 #include <memory>
 #include <string>
@@ -32,13 +33,30 @@
 // POSIX reuses the shared owned-fd base (path-mode devId stored for dereg).
 using nixlPosixFileMD = nixlFilePathMD;
 
+// An I/O queue and the lock that serializes access to it. A request is bound to one shard for
+// its lifetime, and all of its state (including completion callbacks that another thread's poll
+// may run) is touched only under that shard's lock.
+struct nixlPosixIOQueueShard {
+    std::unique_ptr<nixlPosixIOQueue> queue;
+    nixlLock lock;
+
+    nixlPosixIOQueueShard(std::unique_ptr<nixlPosixIOQueue> q, nixl_thread_sync_t sync_mode)
+        : queue(std::move(q)),
+          lock(sync_mode) {}
+};
+
 class nixlPosixBackendReqH : public nixlBackendReqH {
 public:
     nixlPosixBackendReqH(const nixl_xfer_op_t &operation,
                          const nixl_meta_dlist_t &local,
                          const nixl_meta_dlist_t &remote,
-                         std::unique_ptr<nixlPosixIOQueue> &io_queue);
+                         nixlPosixIOQueueShard &shard);
     ~nixlPosixBackendReqH() {};
+
+    nixlLock &
+    queueLock() const {
+        return shard_.lock;
+    }
 
     nixl_status_t
     postXfer();
@@ -94,14 +112,14 @@ private:
     bool cancellation_requested_ = false; // Set when cancellation begins for this transfer
     unsigned cancels_expected_ = 0; // Cancellations expected for this request
     unsigned cancels_seen_ = 0; // Cancellations completed for this request
-    std::unique_ptr<nixlPosixIOQueue> &io_queue_; // Async I/O queue instance
+    nixlPosixIOQueueShard &shard_; // Queue shard this request is bound to
 };
 
 class nixlPosixEngine : public nixlBackendEngine {
 private:
     std::string_view io_queue_type_;
-    mutable std::unique_ptr<nixlPosixIOQueue> io_queue_;
-    mutable nixlLock io_queue_lock_;
+    std::vector<std::unique_ptr<nixlPosixIOQueueShard>> io_queues_;
+    mutable std::atomic<size_t> next_queue_{0}; // Round-robin shard for the next request
     nixl::PathModeDevIdRegistry path_mode_devids_;
 
 public:
