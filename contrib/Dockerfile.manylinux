@@ -530,6 +530,10 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig cd /usr/local/src &&
          $UCX_MODULE_DEEPBIND_PARAM && \
      make -j &&                      \
      make -j install-strip &&        \
+     if awk -F'[ .]+' 'BEGIN { ok = 0 } /^Version:/ { ok = ($2 > 1 || ($2 == 1 && $3 >= 24)) } END { exit !ok }' ucx.pc; then \
+         test -f /usr/etc/ucx/ucx.conf && \
+         printf '\n[NIXL]\nUCX_MEM_EVENTS=n\nUCX_MEMTYPE_CACHE=y\n' >> /usr/etc/ucx/ucx.conf; \
+     fi && \
      ldconfig
 
 # Define webrtc stage after wheel_base so `--target wheel_base` builds never resolve it.
@@ -698,6 +702,7 @@ RUN IFS=',' read -ra PYTHON_VERSIONS <<< "$WHL_PYTHON_VERSIONS" && \
             --python-version $PYTHON_VERSION \
             --platform $WHL_PLATFORM \
             --ucx-plugins-dir /usr/lib64/ucx \
+            --ucx-conf /usr/etc/ucx/ucx.conf \
             --nixl-plugins-dir $NIXL_PLUGIN_DIR \
             --output-dir dist \
             "${EP_BUILD_FLAGS[@]}"; \

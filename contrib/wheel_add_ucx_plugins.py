@@ -243,11 +243,12 @@ def copytree(src, dst):
     return copied_files, dedup_map
 
 
-def add_plugins(wheel_path, sys_plugins_dir, install_dirname):
+def add_plugins(wheel_path, sys_plugins_dir, install_dirname, ucx_conf=None):
     """
     Adds the plugins from @sys_dir to the wheel.
     The plugins are copied to a subdirectory @install_dir relative to the wheel's nixl.libs.
     The plugins are patched to load their dependencies from the wheel.
+    Optionally bundles @ucx_conf as etc/ucx/ucx.conf at the wheel root.
     The wheel file is then recreated.
     """
     temp_dir = extract_wheel(wheel_path)
@@ -358,6 +359,14 @@ def add_plugins(wheel_path, sys_plugins_dir, install_dirname):
                         f"Failed to replace {old_name} with {new_name} in {fname}"
                     )
 
+    if ucx_conf is not None:
+        if not os.path.isfile(ucx_conf):
+            raise FileNotFoundError(f"UCX config file not found: {ucx_conf}")
+        dst_conf = os.path.join(temp_dir, "etc", "ucx", "ucx.conf")
+        os.makedirs(os.path.dirname(dst_conf), exist_ok=True)
+        shutil.copy2(ucx_conf, dst_conf)
+        logger.info("Bundled UCX config %s as etc/ucx/ucx.conf", ucx_conf)
+
     create_wheel(wheel_path, temp_dir)
     shutil.rmtree(temp_dir)
     logger.info("Added plugins to wheel: %s", wheel_path)
@@ -370,6 +379,12 @@ def main():
         type=str,
         help="Path to the UCX plugins directory",
         default="/usr/lib64/ucx",
+    )
+    parser.add_argument(
+        "--ucx-conf",
+        type=str,
+        help="Path to ucx.conf to bundle as etc/ucx/ucx.conf in the wheel",
+        default=None,
     )
     parser.add_argument(
         "--nixl-plugins-dir",
@@ -391,7 +406,7 @@ def main():
         args.nixl_plugins_dir = args.nixl_plugins_dir.replace("$ARCH", arch)
 
     for wheel_path in args.wheel:
-        add_plugins(wheel_path, args.ucx_plugins_dir, "ucx")
+        add_plugins(wheel_path, args.ucx_plugins_dir, "ucx", ucx_conf=args.ucx_conf)
         if not args.skip_nixl_plugins:
             add_plugins(wheel_path, args.nixl_plugins_dir, "nixl")
 
