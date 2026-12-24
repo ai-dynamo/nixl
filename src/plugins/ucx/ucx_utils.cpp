@@ -528,23 +528,24 @@ nixlUcxMtLevelIsSupported(const nixl::ucx::mt_mode_t mt_type) noexcept {
     std::terminate();
 }
 
-namespace {
-
-[[nodiscard]] unsigned
-makeUcpVersion() noexcept {
-    unsigned major_version, minor_version, release_number;
-    ucp_get_version(&major_version, &minor_version, &release_number);
-    const unsigned version = UCP_VERSION(major_version, minor_version);
-
-    if (version < UCP_VERSION(1, 19)) {
-        NIXL_WARN << "UCX version is " << major_version << '.' << minor_version << '.'
-                  << release_number
-                  << " which is less than 1.19, CUDA support is limited, including"
-                  << " the lack of support for multi-GPU within a single process.";
-    }
-
+unsigned
+nixlUcxRuntimeVersion() noexcept {
+    static const unsigned version = [] {
+        unsigned major_version, minor_version, release_number;
+        ucp_get_version(&major_version, &minor_version, &release_number);
+        const unsigned packed = UCP_VERSION(major_version, minor_version);
+        if (packed < UCP_VERSION(1, 19)) {
+            NIXL_WARN << "UCX version is " << major_version << '.' << minor_version << '.'
+                      << release_number
+                      << " which is less than 1.19, CUDA support is limited, including"
+                      << " the lack of support for multi-GPU within a single process.";
+        }
+        return packed;
+    }();
     return version;
 }
+
+namespace {
 
 [[nodiscard]] nixl::ucx::mt_mode_t
 makeMtType(const bool prog_thread, const nixl_thread_sync_t sync_mode) noexcept {
@@ -621,7 +622,7 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
                                [[maybe_unused]] bool device_api,
                                std::optional<ucs_memory_type_t> required_device_type)
     : mtType_(makeMtType(prog_thread, sync_mode)),
-      ucpVersion_(makeUcpVersion()),
+      ucpVersion_(nixlUcxRuntimeVersion()),
       name_(name),
       vramMemTypeHintPolicy_(vram_mem_type_hint_policy) {
 

@@ -195,7 +195,7 @@ struct nixlTestParam {
     unsigned numWorkers;
     unsigned numThreads;
     std::string engineConfig;
-    bool sglEnabled = false;
+    std::optional<bool> sglEnabled = false;
     // Empty keeps the backend default ucx_error_handling_mode.
     std::string ucxErrHandlingMode;
 };

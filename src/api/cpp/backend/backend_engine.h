@@ -329,6 +329,7 @@ class nixlBackendEngine {
         }
 
         // postXfer() and estimateXferCost() receive empty lists and use the prepared handle.
+        // Return NIXL_ERR_NOT_SUPPORTED without setting handle to use list-based prep for this op.
         // Return NIXL_ERR_NOT_FOUND only for missing registrations.
         [[nodiscard]] virtual nixlXferPrepResult
         prepXfer(nixl_xfer_op_t operation,
