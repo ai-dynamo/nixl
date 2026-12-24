@@ -7,6 +7,7 @@ patch_filename = abseil-cpp_20250814.1-1_patch.zip
 patch_url = https://wrapdb.mesonbuild.com/v2/abseil-cpp_20250814.1-1/get_patch
 patch_hash = f44ad4d72ff2919a6a48cf0887f69aef34c338bfdd8931153596e3766d75f654
 source_fallback_url = https://github.com/mesonbuild/wrapdb/releases/download/abseil-cpp_20250814.1-1/abseil-cpp-20250814.1.tar.gz
+diff_files = abseil-tracing.patch
 wrapdb_version = 20250814.1-1
 
 [provide]

@@ -654,17 +654,13 @@ if absl_use_subproject
   # them would carry its own copy of Abseil's global state (e.g. the Mutex
   # deadlock detection graph), and the copies corrupt each other at runtime.
   # Bundle the archives into one shared library that all NIXL targets link.
-  # absl_synchronization is not linked whole: the wrap does not build
-  # absl/base/internal/tracing.cc, which absl::Notification and
-  # absl::BlockingCounter need, so only take what the other components use.
   absl_static_libs = []
   foreach component : ['base', 'container', 'crc', 'debugging', 'flags', 'hash', 'log',
-                       'numeric', 'profiling', 'status', 'strings', 'time']
+                       'numeric', 'profiling', 'status', 'strings', 'synchronization', 'time']
     absl_static_libs += abseil_proj.get_variable('absl_' + component + '_lib')
   endforeach
   nixl_absl_lib = shared_library('nixl_absl',
       link_whole: absl_static_libs,
-      link_with: abseil_proj.get_variable('absl_synchronization_lib'),
       install: true)
   absl_dep = declare_dependency(
       include_directories: abseil_proj.get_variable('absl_include_dir'),
