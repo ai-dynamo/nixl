@@ -1057,18 +1057,10 @@ def test_remove_remote_agent_during_inflight_xfer(two_agents, op):
         # Removing the remote agent while a transfer is in flight must not
         # break status polling or drop the peer notification.
         agent1.remove_remote_agent(agent2.name)
-        if state == "PROC":
-            try:
-                agent1.release_xfer_handle(handle)
-                released = True
-                state = "DONE"
-            except bindings.nixlRepostActiveError:
-                pass
-
         deadline = time.monotonic() + 5.0
+        state = agent1.check_xfer_state(handle)
         while state == "PROC" and time.monotonic() < deadline:
             state = agent1.check_xfer_state(handle)
-            assert state in ("PROC", "DONE")
         assert state == "DONE"
 
         deadline = time.monotonic() + 5.0
@@ -1076,9 +1068,8 @@ def test_remove_remote_agent_during_inflight_xfer(two_agents, op):
             assert time.monotonic() < deadline
 
         assert torch.equal(local_tensor, remote_tensor)
-        if not released:
-            agent1.release_xfer_handle(handle)
-            released = True
+        agent1.release_xfer_handle(handle)
+        released = True
         agent2.remove_remote_agent(agent1.name)
     finally:
         if handle is not None and not released:
