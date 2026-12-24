@@ -5,12 +5,12 @@ description: Standard POSIX I/O backend for DRAM-to-file transfers.
 
 ## Overview
 
-The POSIX backend provides asynchronous file I/O for DRAM-to-file transfers. Unless an I/O mechanism is selected explicitly, it uses the first implementation available at build time in this order: Linux AIO, io_uring, then POSIX AIO.
+The POSIX backend provides asynchronous file I/O for DRAM-to-file transfers. Unless an I/O mechanism is selected explicitly, it uses the first implementation available at build time in this order: Linux AIO, then io_uring.
 
 | Property | Value |
 |----------|-------|
 | **Transfer Type** | DRAM ↔ File |
-| **Protocol** | io_uring / linux_aio / posix_aio |
+| **Protocol** | io_uring / linux_aio |
 | **Best For** | CPU memory to local filesystem transfers |
 
 ## Installation
@@ -55,11 +55,10 @@ The POSIX backend has no backend-specific environment variables. Configure it wi
 |---|---|---|---|
 | `use_aio` | `true` or `false` | `false` | Select Linux AIO (`libaio`). |
 | `use_uring` | `true` or `false` | `false` | Select io_uring (`liburing`). |
-| `use_posix_aio` | `true` or `false` | `false` | Select POSIX AIO. |
 | `ios_pool_size` | Integer from 64 to 65,536 | `65536` | Number of reusable I/O entries allocated by the backend. |
 | `kernel_queue_size` | Integer from 16 to 1,024 | `256` | Maximum number of operations in the kernel submission queue. |
 
-Set only one of the three `use_*` parameters. If more than one is `true`, the backend selects `use_aio` first, then `use_uring`, then `use_posix_aio`. If none is set, it selects the first implementation compiled into NIXL using the same order.
+Set at most one of `use_aio` and `use_uring` to `true`; backend creation fails if both are. If neither is set, the backend selects the first implementation compiled into NIXL in the order above.
 
 <Warning>
 An explicit selection does not fall back to another implementation. Backend creation fails if the selected mechanism was not included in the NIXL build or cannot initialize in the current environment.

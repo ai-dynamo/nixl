@@ -288,10 +288,9 @@ validateAsioRecvTimeout(const char *flagname, std::uint32_t value) {
 DEFINE_validator(asio_recv_timeout_s, &validateAsioRecvTimeout);
 
 // POSIX options - only used when backend is POSIX
-NB_ARG_STRING(
-    posix_api_type,
-    XFERBENCH_POSIX_API_AIO,
-    "API type for POSIX operations [AIO, URING, POSIXAIO] (only used with POSIX backend)");
+NB_ARG_STRING(posix_api_type,
+              XFERBENCH_POSIX_API_AIO,
+              "API type for POSIX operations [AIO, URING] (only used with POSIX backend)");
 NB_ARG_INT32(posix_ios_pool_size, 65536, "IO pool size for POSIX operations (default: 65536)");
 NB_ARG_INT32(posix_kernel_queue_size, 256, "Kernel queue size for AIO and URING (default: 256)");
 
@@ -855,10 +854,9 @@ xferBenchConfig::loadParams(void) {
 
             // Validate POSIX API type
             if (posix_api_type != XFERBENCH_POSIX_API_AIO &&
-                posix_api_type != XFERBENCH_POSIX_API_URING &&
-                posix_api_type != XFERBENCH_POSIX_API_POSIXAIO) {
+                posix_api_type != XFERBENCH_POSIX_API_URING) {
                 std::cerr << "Invalid POSIX API type: " << posix_api_type
-                          << ". Must be one of [AIO, URING, POSIXAIO]" << std::endl;
+                          << ". Must be one of [AIO, URING]" << std::endl;
                 return -1;
             }
             posix_ios_pool_size = NB_ARG(posix_ios_pool_size);
@@ -1406,7 +1404,7 @@ xferBenchConfig::printConfig() {
 
         // Print POSIX options if backend is POSIX
         if (backend == XFERBENCH_BACKEND_POSIX) {
-            printOption("POSIX API type (--posix_api_type=[AIO,URING,POSIXAIO])", posix_api_type);
+            printOption("POSIX API type (--posix_api_type=[AIO,URING])", posix_api_type);
             printOption("POSIX IO pool size (--posix_ios_pool_size=N)",
                         std::to_string(posix_ios_pool_size));
             printOption("POSIX kernel queue size (--posix_kernel_queue_size=N)",

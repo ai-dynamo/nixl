@@ -76,7 +76,6 @@ cpp = meson.get_compiler('cpp')
 fs = import('fs')
 
 dl_dep = cpp.find_library('dl', required: true)
-rt_dep = cpp.find_library('rt', required: true)
 thread_dep = dependency('threads')
 
 # Forced to ignore this error due to:
@@ -148,11 +147,8 @@ if io_uring_dep.found()
   endif
 endif
 
-# Check for POSIX aio
-has_posix_aio = cpp.has_function('aio_cancel', prefix: '#include <aio.h>', dependencies: [rt_dep])
-
 # Check whether the POSIX plugin is enabled
-has_posix_plugin = has_linux_aio or has_io_uring or has_posix_aio
+has_posix_plugin = has_linux_aio or has_io_uring
 
 # Check for CUObject Client library. The pkg-config module is versioned as
 # cuobjclient-<major>.<minor>, so ask pkg-config what the build environment
