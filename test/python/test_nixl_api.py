@@ -875,6 +875,72 @@ def _xfer_handle(backend_name, prepped=False, trace=None):
         agent.remove_remote_agent(target.name)
 
 
+# A backend can refuse release indefinitely. Keep the request and its dependencies
+# alive for the test process in that case.
+_unreleased_prepped_xfers: list = []
+
+
+def test_prepped_xfer_numpy_index_range(two_agents):
+    agent, target = two_agents
+    src = torch.ones(64, dtype=torch.uint8)
+    dst = torch.zeros_like(src)
+
+    def release_request(handle):
+        try:
+            try:
+                handle.release()
+            except bindings.nixlRepostActiveError:
+                if agent.check_xfer_state(handle) == "PROC":
+                    agent.cancel_xfer_handle(handle)
+                    deadline = time.monotonic() + 5
+                    while agent.check_xfer_state(handle) == "PROC":
+                        if time.monotonic() >= deadline:
+                            raise
+                handle.release()
+        except BaseException:
+            _unreleased_prepped_xfers.append(
+                (handle, two_agents, src, dst, cleanup.pop_all())
+            )
+            raise
+
+    with contextlib.ExitStack() as cleanup:
+        for owner, buffer in ((agent, src), (target, dst)):
+            reg = owner.register_memory(buffer)
+            cleanup.callback(owner.deregister_memory, reg)
+        agent.add_remote_agent(target.get_agent_metadata())
+        cleanup.callback(agent.remove_remote_agent, target.name)
+        local = agent.prep_xfer_dlist("NIXL_INIT_AGENT", src)
+        cleanup.callback(local.release)
+        remote = agent.prep_xfer_dlist(target.name, dst)
+        cleanup.callback(remote.release)
+
+        # These would all select descriptor zero after an unchecked int32 cast.
+        for bad in (
+            np.array([2**32], dtype=np.int64),
+            np.array([-(2**32)], dtype=np.int64),
+            np.array([2**63], dtype=np.uint64),
+            np.array([0, 0, 2**32], dtype=">i8")[::2],
+        ):
+            valid = [0] * len(bad)
+            for left, right in [(bad, valid), (valid, bad)]:
+                with pytest.raises(ValueError, match="index"):
+                    unexpected = agent.make_prepped_xfer(
+                        "WRITE", local, left, remote, right
+                    )
+                    cleanup.callback(release_request, unexpected)
+
+        handle = agent.make_prepped_xfer(
+            "WRITE",
+            local,
+            np.array([0], dtype=np.int64),
+            remote,
+            np.zeros(1, np.uint64),
+        )
+        cleanup.callback(release_request, handle)
+        _post_to_done(agent, handle)
+        assert torch.equal(dst, src)
+
+
 def _post_to_done(agent, handle, monitor=None, trace=None):
     state = agent.transfer(handle, monitor=monitor, trace=trace)
     deadline = time.monotonic() + 5

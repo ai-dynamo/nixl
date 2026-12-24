@@ -21,6 +21,9 @@
 #include <pybind11/chrono.h>
 
 #include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <utility>
 #include <tuple>
 #include <iostream>
 #include <optional>
@@ -917,6 +920,35 @@ PYBIND11_MODULE(_bindings, m) {
                             return std::span<const int>(
                                 static_cast<const int *>(indices_array.data()),
                                 static_cast<size_t>(indices_array.size()));
+                        }
+
+                        // A narrowing forcecast can wrap an invalid index to a valid descriptor.
+                        const auto kind = indices_array.dtype().kind();
+                        const size_t width = indices_array.itemsize();
+                        auto checked_indices = [&]<typename T>() -> std::span<const int> {
+                            const auto values =
+                                indices.cast<py::array_t<T, py::array::forcecast>>();
+                            const auto size = values.size();
+                            const auto stride = values.strides(0);
+                            const auto *data = reinterpret_cast<const char *>(values.data());
+                            backing.reserve(size);
+                            for (py::ssize_t i = 0; i < size; ++i) {
+                                T value;
+                                // NumPy views can be strided and unaligned.
+                                std::memcpy(&value, data + i * stride, sizeof(value));
+                                if (!std::in_range<int>(value)) {
+                                    throw std::invalid_argument(
+                                        "descriptor index exceeds int range");
+                                }
+                                backing.push_back(static_cast<int>(value));
+                            }
+                            return backing;
+                        };
+                        if (kind == 'i' && width > sizeof(int)) {
+                            return checked_indices.operator()<int64_t>();
+                        }
+                        if (kind == 'u' && width >= sizeof(int)) {
+                            return checked_indices.operator()<uint64_t>();
                         }
 
                         // TODO: compatibility with previous version, to be removed
