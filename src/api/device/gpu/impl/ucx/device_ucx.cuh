@@ -92,6 +92,9 @@ static_assert(DOCA_GPUNETIO_MLX5_WQE_CTRL_SMALL_FENCE == 0x80);
 
 #include <cassert>
 #include <cstring>
+#include <type_traits>
+
+struct ucp_device_xfer_ctx;
 
 namespace nixl::gpu::impl::ucx {
 
@@ -156,6 +159,58 @@ localMemList(nixlMemViewH mvh) {
 __device__ inline ucp_device_remote_mem_list_h
 remoteMemList(nixlMemViewH mvh) {
     return static_cast<ucp_device_remote_mem_list_h>(mvh);
+}
+
+template<typename Context>
+inline constexpr bool supportsXferCtx =
+    requires(Context &ctx, ucp_device_local_mem_list_h local, ucp_device_remote_mem_list_h remote) {
+        ucp_device_prepare_xfer_ctx(local, 0, remote, 0, ctx);
+        ucp_device_put<UCS_DEVICE_LEVEL_THREAD>(ctx, 0, 0, 0, 0, 0, nullptr);
+    };
+
+inline constexpr bool xferCtxAvailable = supportsXferCtx<::ucp_device_xfer_ctx>;
+
+struct EmptyXferCtx {};
+
+using xferCtx = std::conditional_t<xferCtxAvailable, ::ucp_device_xfer_ctx, EmptyXferCtx>;
+
+template<typename Context>
+__device__ inline nixl_status_t
+prepareXferCtx(nixlMemViewH local,
+               unsigned local_index,
+               nixlMemViewH remote,
+               unsigned channel_id,
+               Context &ctx) {
+    if constexpr (supportsXferCtx<Context>) {
+        const auto status = ucp_device_prepare_xfer_ctx(
+            localMemList(local), local_index, remoteMemList(remote), channel_id, ctx);
+        return status == UCS_OK ? NIXL_SUCCESS : NIXL_ERR_INVALID_PARAM;
+    } else {
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
+}
+
+template<level_t level, typename Context>
+__device__ inline nixl_status_t
+put(const Context &ctx,
+    size_t local_offset,
+    unsigned remote_index,
+    size_t remote_offset,
+    size_t size,
+    uint64_t flags,
+    xferStatusH *xfer_status) {
+    if constexpr (supportsXferCtx<Context>) {
+        const auto status = ucp_device_put<ucsDeviceLevel<level>::value>(ctx,
+                                                                         local_offset,
+                                                                         remote_index,
+                                                                         remote_offset,
+                                                                         size,
+                                                                         toUcpFlags(flags),
+                                                                         requestPtr(xfer_status));
+        return convertSubmitStatus(status);
+    } else {
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
 }
 
 template<level_t level>

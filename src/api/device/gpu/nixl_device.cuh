@@ -81,6 +81,84 @@ put(const memViewElem &src,
     return impl::put<level, mode>(src, dst, size, channel_id, flags, xfer_status);
 }
 
+inline constexpr bool xferCtxAvailable = impl::ucx::xferCtxAvailable;
+
+/** @brief Prepared GPU transfer context for a pair of views and channel. */
+struct xferCtx {
+    impl::ucx::xferCtx ucx;
+};
+
+/**
+ * @brief Prepare a UCX_DIRECT transfer from a fixed local entry to varying peers.
+ *
+ * Both views must remain valid until submitted transfers complete.
+ * Returns NIXL_ERR_NOT_SUPPORTED for other execution modes or older UCX headers.
+ */
+template<exec_mode_t mode = exec_mode_t::DYNAMIC>
+__device__ inline nixl_status_t
+prepareXferCtx(nixlMemViewH local,
+               unsigned local_index,
+               nixlMemViewH remote,
+               unsigned channel_id,
+               xferCtx &ctx) {
+    if (local == nullptr || remote == nullptr) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
+
+    const auto *local_view = impl::detail::asDeviceMemView(local);
+    const auto *remote_view = impl::detail::asDeviceMemView(remote);
+    if ((mode != exec_mode_t::DYNAMIC && mode != exec_mode_t::UCX_DIRECT) ||
+        local_view->execution_mode != exec_mode_t::UCX_DIRECT ||
+        remote_view->execution_mode != exec_mode_t::UCX_DIRECT) {
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
+
+    return impl::ucx::prepareXferCtx(local_view->backend_memview,
+                                     local_index,
+                                     remote_view->backend_memview,
+                                     channel_id,
+                                     ctx.ucx);
+}
+
+/** @brief Prepare a transfer context for local entry zero. */
+template<exec_mode_t mode = exec_mode_t::DYNAMIC>
+__device__ inline nixl_status_t
+prepareXferCtx(nixlMemViewH local, nixlMemViewH remote, unsigned channel_id, xferCtx &ctx) {
+    return prepareXferCtx<mode>(local, 0, remote, channel_id, ctx);
+}
+
+/**
+ * @brief Submit a PUT to a remote entry using a prepared transfer context.
+ *
+ * The handle must point to device-accessible storage initialized by prepareXferCtx
+ * and remain valid for the duration of this call. The backing views must remain
+ * valid until all submitted transfers complete.
+ * Offsets and size must fit their entries. Poll a request using the same
+ * execution mode as the submission.
+ */
+template<level_t level = level_t::THREAD, exec_mode_t mode = exec_mode_t::DYNAMIC>
+__device__ inline nixl_status_t
+put(xferCtxH ctx,
+    size_t local_offset,
+    unsigned remote_index,
+    size_t remote_offset,
+    size_t size,
+    uint64_t flags = 0,
+    xferStatusH *xfer_status = nullptr) {
+    if (ctx == nullptr) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
+
+    if constexpr (mode != exec_mode_t::DYNAMIC && mode != exec_mode_t::UCX_DIRECT) {
+        return NIXL_ERR_NOT_SUPPORTED;
+    } else {
+        const auto status = impl::ucx::put<level>(
+            ctx->ucx, local_offset, remote_index, remote_offset, size, flags, xfer_status);
+        impl::detail::writeExecutionMode<level, mode>(xfer_status, status, exec_mode_t::UCX_DIRECT);
+        return status;
+    }
+}
+
 /**
  * @brief Post a single-region memory transfer from remote to local GPU.
  *
