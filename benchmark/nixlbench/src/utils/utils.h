@@ -227,6 +227,7 @@ public:
     static bool storage_enable_direct;
     static bool reregister_mem;
     static bool prepared_xfer;
+    static bool skip_desc_merge;
     static int pipeline_depth;
     static size_t memos_keys_per_thread;
     static bool memos_reuse_local;

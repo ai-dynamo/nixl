@@ -2084,6 +2084,7 @@ prepareSlot(nixlAgent *agent,
                 slot.indices.resize(ld.descCount());
                 std::iota(slot.indices.begin(), slot.indices.end(), 0);
             }
+            params.skipDescMerge = xferBenchConfig::skip_desc_merge;
             rc = agent->makeXferReq(op,
                                     *slot.prep_local_dlist,
                                     slot.indices,
