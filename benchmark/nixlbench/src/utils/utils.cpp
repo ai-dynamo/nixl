@@ -426,6 +426,7 @@ NB_ARG_BOOL(device_api_mixed,
 // DOCA_MEMOS options - only used when backend is DOCA_MEMOS
 NB_ARG_STRING(doca_memos_device_name, "/dev/nvme0n1", "DOCA_MEMOS device name");
 NB_ARG_INT32(doca_memos_num_tasks, 8192, "DOCA_MEMOS number of tasks");
+NB_ARG_UINT32(doca_memos_chunk_size, 0, "DOCA_MEMOS chunk size in bytes (0 = automatic)");
 NB_ARG_STRING(doca_memos_nguid, "", "DOCA_MEMOS namespace GUID (32 hex chars, optional)");
 NB_ARG_UINT64(memos_keys_per_thread, 0, "DOCA_MEMOS keys per thread (0 uses the batch size)");
 NB_ARG_BOOL(memos_reuse_local, false, "Reuse DOCA_MEMOS local buffers across key banks");
@@ -734,6 +735,7 @@ isValidStorageInitiatorSeg(const std::string &backend,
 
 std::string xferBenchConfig::doca_memos_device_name = "/dev/nvme0n1";
 int xferBenchConfig::doca_memos_num_tasks = 8192;
+uint32_t xferBenchConfig::doca_memos_chunk_size = 0;
 std::string xferBenchConfig::doca_memos_nguid = "";
 
 int
@@ -895,6 +897,7 @@ xferBenchConfig::loadParams(void) {
         if (backend == XFERBENCH_BACKEND_DOCA_MEMOS) {
             doca_memos_device_name = NB_ARG(doca_memos_device_name);
             doca_memos_num_tasks = NB_ARG(doca_memos_num_tasks);
+            doca_memos_chunk_size = NB_ARG(doca_memos_chunk_size);
             doca_memos_nguid = NB_ARG(doca_memos_nguid);
 
             // The generic consistency check reads written data back through the

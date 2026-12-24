@@ -301,6 +301,7 @@ public:
     workerNum();
     static std::string doca_memos_device_name;
     static int doca_memos_num_tasks;
+    static uint32_t doca_memos_chunk_size;
     static std::string doca_memos_nguid;
 
     /* Per-worker iterations and descriptor slots needed by either execution phase. */
