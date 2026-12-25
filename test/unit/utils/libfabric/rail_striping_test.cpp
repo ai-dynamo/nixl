@@ -340,6 +340,100 @@ struct ScopedUnsetEnv {
     operator=(const ScopedUnsetEnv &) = delete;
 };
 
+struct ScopedDeregisterMem {
+    nixlLibfabricEngine &engine;
+    nixlBackendMD *md = nullptr;
+
+    explicit ScopedDeregisterMem(nixlLibfabricEngine &eng) : engine(eng) {}
+
+    ~ScopedDeregisterMem() {
+        if (md != nullptr) {
+            EXPECT_EQ(engine.deregisterMem(md), NIXL_SUCCESS);
+        }
+    }
+
+    nixl_status_t
+    reset() {
+        if (md == nullptr) {
+            return NIXL_SUCCESS;
+        }
+        nixlBackendMD *tmp = md;
+        md = nullptr;
+        return engine.deregisterMem(tmp);
+    }
+
+    ScopedDeregisterMem(const ScopedDeregisterMem &) = delete;
+    ScopedDeregisterMem &
+    operator=(const ScopedDeregisterMem &) = delete;
+};
+
+struct ScopedUnloadMD {
+    nixlLibfabricEngine &engine;
+    nixlBackendMD *md = nullptr;
+
+    explicit ScopedUnloadMD(nixlLibfabricEngine &eng) : engine(eng) {}
+
+    ~ScopedUnloadMD() {
+        if (md != nullptr) {
+            EXPECT_EQ(engine.unloadMD(md), NIXL_SUCCESS);
+        }
+    }
+
+    nixl_status_t
+    reset() {
+        if (md == nullptr) {
+            return NIXL_SUCCESS;
+        }
+        nixlBackendMD *tmp = md;
+        md = nullptr;
+        return engine.unloadMD(tmp);
+    }
+
+    ScopedUnloadMD(const ScopedUnloadMD &) = delete;
+    ScopedUnloadMD &
+    operator=(const ScopedUnloadMD &) = delete;
+};
+
+struct ScopedReqH {
+    nixlLibfabricEngine &engine;
+    std::unique_ptr<nixlBackendReqH> &deferred_cleanup;
+    nixlBackendReqH *handle = nullptr;
+    bool in_flight = false;
+
+    ScopedReqH(nixlLibfabricEngine &eng, std::unique_ptr<nixlBackendReqH> &deferred)
+        : engine(eng),
+          deferred_cleanup(deferred) {}
+
+    ~ScopedReqH() {
+        if (handle == nullptr) {
+            return;
+        }
+        if (in_flight) {
+            // Defer deletion until after engine destructors join their progress threads so an
+            // in-flight completion callback cannot touch a freed request handle during unwind.
+            deferred_cleanup.reset(handle);
+            handle = nullptr;
+            return;
+        }
+        EXPECT_EQ(engine.releaseReqH(handle), NIXL_SUCCESS);
+    }
+
+    nixl_status_t
+    reset() {
+        if (handle == nullptr) {
+            return NIXL_SUCCESS;
+        }
+        nixlBackendReqH *tmp = handle;
+        handle = nullptr;
+        in_flight = false;
+        return engine.releaseReqH(tmp);
+    }
+
+    ScopedReqH(const ScopedReqH &) = delete;
+    ScopedReqH &
+    operator=(const ScopedReqH &) = delete;
+};
+
 } // namespace
 
 extern "C" int
@@ -1034,16 +1128,20 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
         resetRecorder();
         g_mock_mr_mode = FI_MR_VIRT_ADDR | FI_MR_PROV_KEY;
 
-        nixl_b_params_t params;
-        nixlBackendInitParams init_cfg;
-        init_cfg.localAgent = "InitEngineL1";
-        init_cfg.type = "LIBFABRIC";
-        init_cfg.customParams = &params;
-        init_cfg.enableProgTh = false;
-        g_mock_num_rails = 1;
-        nixlLibfabricEngine initiator(&init_cfg);
-        ASSERT_FALSE(initiator.getInitErr());
+        constexpr size_t kSmallLen = 4096;
+        constexpr size_t kStripedLen = 256 * 1024;
+        constexpr size_t kTotalLen = kSmallLen + kStripedLen;
+        std::vector<uint8_t> src_buf(kTotalLen);
+        for (size_t i = 0; i < kTotalLen; ++i) {
+            src_buf[i] = static_cast<uint8_t>((0x37 + i * 17u) & 0xFFu);
+        }
+        std::vector<uint8_t> dst_buf(kTotalLen, 0);
+        std::unique_ptr<nixlBackendReqH> deferred_req;
 
+        // Construct buffers and deferred request holder before target, and target before
+        // initiator, so reverse unwinding stops initiator first, then target, before freeing
+        // any deferred in-flight handle or transfer buffers.
+        nixl_b_params_t params;
         nixlBackendInitParams tgt_cfg;
         tgt_cfg.localAgent = "TgtEngineR4";
         tgt_cfg.type = "LIBFABRIC";
@@ -1052,6 +1150,19 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
         g_mock_num_rails = 4;
         nixlLibfabricEngine target(&tgt_cfg);
         ASSERT_FALSE(target.getInitErr());
+        ScopedDeregisterMem target_md_guard(target);
+
+        nixlBackendInitParams init_cfg;
+        init_cfg.localAgent = "InitEngineL1";
+        init_cfg.type = "LIBFABRIC";
+        init_cfg.customParams = &params;
+        init_cfg.enableProgTh = false;
+        g_mock_num_rails = 1;
+        nixlLibfabricEngine initiator(&init_cfg);
+        ASSERT_FALSE(initiator.getInitErr());
+        ScopedDeregisterMem local_md_guard(initiator);
+        ScopedUnloadMD remote_md_guard(initiator);
+        ScopedReqH req_guard(initiator, deferred_req);
 
         std::string init_conn;
         std::string tgt_conn;
@@ -1063,33 +1174,21 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
         target.getNotifs(drain_notifs);
         ASSERT_EQ(initiator.connect("TgtEngineR4"), NIXL_SUCCESS);
 
-        constexpr size_t kSmallLen = 4096;
-        constexpr size_t kStripedLen = 256 * 1024;
-        constexpr size_t kTotalLen = kSmallLen + kStripedLen;
-        std::vector<uint8_t> src_buf(kTotalLen);
-        for (size_t i = 0; i < kTotalLen; ++i) {
-            src_buf[i] = static_cast<uint8_t>((0x37 + i * 17u) & 0xFFu);
-        }
-        std::vector<uint8_t> dst_buf(kTotalLen, 0);
-
         nixlBlobDesc src_reg;
         src_reg.addr = reinterpret_cast<uintptr_t>(src_buf.data());
         src_reg.len = kTotalLen;
         src_reg.devId = 0;
-        nixlBackendMD *local_md = nullptr;
-        ASSERT_EQ(initiator.registerMem(src_reg, DRAM_SEG, local_md), NIXL_SUCCESS);
+        ASSERT_EQ(initiator.registerMem(src_reg, DRAM_SEG, local_md_guard.md), NIXL_SUCCESS);
 
         nixlBlobDesc dst_reg;
         dst_reg.addr = reinterpret_cast<uintptr_t>(dst_buf.data());
         dst_reg.len = kTotalLen;
         dst_reg.devId = 0;
-        nixlBackendMD *target_priv_md = nullptr;
-        ASSERT_EQ(target.registerMem(dst_reg, DRAM_SEG, target_priv_md), NIXL_SUCCESS);
+        ASSERT_EQ(target.registerMem(dst_reg, DRAM_SEG, target_md_guard.md), NIXL_SUCCESS);
 
         nixlBlobDesc remote_blob = dst_reg;
-        ASSERT_EQ(target.getPublicData(target_priv_md, remote_blob.metaInfo), NIXL_SUCCESS);
-        nixlBackendMD *remote_md = nullptr;
-        ASSERT_EQ(initiator.loadRemoteMD(remote_blob, DRAM_SEG, "TgtEngineR4", remote_md),
+        ASSERT_EQ(target.getPublicData(target_md_guard.md, remote_blob.metaInfo), NIXL_SUCCESS);
+        ASSERT_EQ(initiator.loadRemoteMD(remote_blob, DRAM_SEG, "TgtEngineR4", remote_md_guard.md),
                   NIXL_SUCCESS);
 
         nixl_meta_dlist_t local_descs(DRAM_SEG);
@@ -1101,14 +1200,14 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
             ld.addr = reinterpret_cast<uintptr_t>(src_buf.data() + off);
             ld.len = len;
             ld.devId = 0;
-            ld.metadataP = local_md;
+            ld.metadataP = local_md_guard.md;
             local_descs.addDesc(ld);
 
             nixlMetaDesc rd;
             rd.addr = reinterpret_cast<uintptr_t>(dst_buf.data() + off);
             rd.len = len;
             rd.devId = 0;
-            rd.metadataP = remote_md;
+            rd.metadataP = remote_md_guard.md;
             remote_descs.addDesc(rd);
             off += len;
         }
@@ -1116,19 +1215,22 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
         nixl_opt_b_args_t opt;
         opt.hasNotif = true;
         opt.notifMsg = "notif-l1-r4";
-        nixlBackendReqH *handle = nullptr;
-        ASSERT_EQ(
-            initiator.prepXfer(NIXL_WRITE, local_descs, remote_descs, "TgtEngineR4", handle, &opt),
-            NIXL_SUCCESS);
+        ASSERT_EQ(initiator.prepXfer(
+                      NIXL_WRITE, local_descs, remote_descs, "TgtEngineR4", req_guard.handle, &opt),
+                  NIXL_SUCCESS);
 
-        nixl_status_t xfer_st =
-            initiator.postXfer(NIXL_WRITE, local_descs, remote_descs, "TgtEngineR4", handle, &opt);
+        req_guard.in_flight = true;
+        nixl_status_t xfer_st = initiator.postXfer(
+            NIXL_WRITE, local_descs, remote_descs, "TgtEngineR4", req_guard.handle, &opt);
         const auto deadline = std::chrono::steady_clock::now() + kDeadline;
         while (xfer_st == NIXL_IN_PROG && std::chrono::steady_clock::now() < deadline) {
-            xfer_st = initiator.checkXfer(handle);
+            xfer_st = initiator.checkXfer(req_guard.handle);
+        }
+        if (xfer_st == NIXL_SUCCESS) {
+            req_guard.in_flight = false;
         }
         ASSERT_EQ(xfer_st, NIXL_SUCCESS);
-        ASSERT_EQ(initiator.releaseReqH(handle), NIXL_SUCCESS);
+        ASSERT_EQ(req_guard.reset(), NIXL_SUCCESS);
 
         notif_list_t notifs;
         while (notifs.empty() && std::chrono::steady_clock::now() < deadline) {
@@ -1156,9 +1258,9 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
         EXPECT_EQ(striped_remote_addrs.size(), 4u);
         EXPECT_EQ(std::memcmp(src_buf.data(), dst_buf.data(), kTotalLen), 0);
 
-        EXPECT_EQ(initiator.unloadMD(remote_md), NIXL_SUCCESS);
-        EXPECT_EQ(initiator.deregisterMem(local_md), NIXL_SUCCESS);
-        EXPECT_EQ(target.deregisterMem(target_priv_md), NIXL_SUCCESS);
+        EXPECT_EQ(remote_md_guard.reset(), NIXL_SUCCESS);
+        EXPECT_EQ(local_md_guard.reset(), NIXL_SUCCESS);
+        EXPECT_EQ(target_md_guard.reset(), NIXL_SUCCESS);
     }
 
     // 2. L=2 initiator -> R=4 target with progress thread ON: 16 striped descriptors post
@@ -1168,17 +1270,20 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
         resetRecorder();
         g_mock_mr_mode = FI_MR_VIRT_ADDR | FI_MR_PROV_KEY;
 
-        nixl_b_params_t params;
-        nixlBackendInitParams init_cfg;
-        init_cfg.localAgent = "InitEngineL2";
-        init_cfg.type = "LIBFABRIC";
-        init_cfg.customParams = &params;
-        init_cfg.enableProgTh = true;
-        init_cfg.pthrDelay = 10;
-        g_mock_num_rails = 2;
-        nixlLibfabricEngine initiator(&init_cfg);
-        ASSERT_FALSE(initiator.getInitErr());
+        constexpr size_t kDescs = 16;
+        constexpr size_t kDescLen = 256 * 1024;
+        constexpr size_t kTotalLen = kDescs * kDescLen;
+        std::vector<uint8_t> src_buf(kTotalLen);
+        for (size_t i = 0; i < kTotalLen; ++i) {
+            src_buf[i] = static_cast<uint8_t>((0x91 + i * 13u + (i >> 10)) & 0xFFu);
+        }
+        std::vector<uint8_t> dst_buf(kTotalLen, 0);
+        std::unique_ptr<nixlBackendReqH> deferred_req;
 
+        // Construct buffers and deferred request holder before target, and target before
+        // initiator, so reverse unwinding stops initiator's progress thread before target
+        // deregisters target_md_guard.md or stops, and before buffers are destroyed.
+        nixl_b_params_t params;
         nixlBackendInitParams tgt_cfg;
         tgt_cfg.localAgent = "TgtEngineR4Pt";
         tgt_cfg.type = "LIBFABRIC";
@@ -1188,6 +1293,20 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
         g_mock_num_rails = 4;
         nixlLibfabricEngine target(&tgt_cfg);
         ASSERT_FALSE(target.getInitErr());
+        ScopedDeregisterMem target_md_guard(target);
+
+        nixlBackendInitParams init_cfg;
+        init_cfg.localAgent = "InitEngineL2";
+        init_cfg.type = "LIBFABRIC";
+        init_cfg.customParams = &params;
+        init_cfg.enableProgTh = true;
+        init_cfg.pthrDelay = 10;
+        g_mock_num_rails = 2;
+        nixlLibfabricEngine initiator(&init_cfg);
+        ASSERT_FALSE(initiator.getInitErr());
+        ScopedDeregisterMem local_md_guard(initiator);
+        ScopedUnloadMD remote_md_guard(initiator);
+        ScopedReqH req_guard(initiator, deferred_req);
 
         std::string init_conn;
         std::string tgt_conn;
@@ -1197,34 +1316,23 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
         ASSERT_EQ(target.loadRemoteConnInfo("InitEngineL2", init_conn), NIXL_SUCCESS);
         ASSERT_EQ(initiator.connect("TgtEngineR4Pt"), NIXL_SUCCESS);
 
-        constexpr size_t kDescs = 16;
-        constexpr size_t kDescLen = 256 * 1024;
-        constexpr size_t kTotalLen = kDescs * kDescLen;
-        std::vector<uint8_t> src_buf(kTotalLen);
-        for (size_t i = 0; i < kTotalLen; ++i) {
-            src_buf[i] = static_cast<uint8_t>((0x91 + i * 13u + (i >> 10)) & 0xFFu);
-        }
-        std::vector<uint8_t> dst_buf(kTotalLen, 0);
-
         nixlBlobDesc src_reg;
         src_reg.addr = reinterpret_cast<uintptr_t>(src_buf.data());
         src_reg.len = kTotalLen;
         src_reg.devId = 0;
-        nixlBackendMD *local_md = nullptr;
-        ASSERT_EQ(initiator.registerMem(src_reg, DRAM_SEG, local_md), NIXL_SUCCESS);
+        ASSERT_EQ(initiator.registerMem(src_reg, DRAM_SEG, local_md_guard.md), NIXL_SUCCESS);
 
         nixlBlobDesc dst_reg;
         dst_reg.addr = reinterpret_cast<uintptr_t>(dst_buf.data());
         dst_reg.len = kTotalLen;
         dst_reg.devId = 0;
-        nixlBackendMD *target_priv_md = nullptr;
-        ASSERT_EQ(target.registerMem(dst_reg, DRAM_SEG, target_priv_md), NIXL_SUCCESS);
+        ASSERT_EQ(target.registerMem(dst_reg, DRAM_SEG, target_md_guard.md), NIXL_SUCCESS);
 
         nixlBlobDesc remote_blob = dst_reg;
-        ASSERT_EQ(target.getPublicData(target_priv_md, remote_blob.metaInfo), NIXL_SUCCESS);
-        nixlBackendMD *remote_md = nullptr;
-        ASSERT_EQ(initiator.loadRemoteMD(remote_blob, DRAM_SEG, "TgtEngineR4Pt", remote_md),
-                  NIXL_SUCCESS);
+        ASSERT_EQ(target.getPublicData(target_md_guard.md, remote_blob.metaInfo), NIXL_SUCCESS);
+        ASSERT_EQ(
+            initiator.loadRemoteMD(remote_blob, DRAM_SEG, "TgtEngineR4Pt", remote_md_guard.md),
+            NIXL_SUCCESS);
 
         nixl_meta_dlist_t local_descs(DRAM_SEG);
         nixl_meta_dlist_t remote_descs(DRAM_SEG);
@@ -1233,34 +1341,38 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
             ld.addr = reinterpret_cast<uintptr_t>(src_buf.data() + k * kDescLen);
             ld.len = kDescLen;
             ld.devId = 0;
-            ld.metadataP = local_md;
+            ld.metadataP = local_md_guard.md;
             local_descs.addDesc(ld);
 
             nixlMetaDesc rd;
             rd.addr = reinterpret_cast<uintptr_t>(dst_buf.data() + k * kDescLen);
             rd.len = kDescLen;
             rd.devId = 0;
-            rd.metadataP = remote_md;
+            rd.metadataP = remote_md_guard.md;
             remote_descs.addDesc(rd);
         }
 
         nixl_opt_b_args_t opt;
         opt.hasNotif = true;
         opt.notifMsg = "notif-l2-r4-pt";
-        nixlBackendReqH *handle = nullptr;
-        ASSERT_EQ(initiator.prepXfer(
-                      NIXL_WRITE, local_descs, remote_descs, "TgtEngineR4Pt", handle, &opt),
-                  NIXL_SUCCESS);
+        ASSERT_EQ(
+            initiator.prepXfer(
+                NIXL_WRITE, local_descs, remote_descs, "TgtEngineR4Pt", req_guard.handle, &opt),
+            NIXL_SUCCESS);
 
+        req_guard.in_flight = true;
         nixl_status_t xfer_st = initiator.postXfer(
-            NIXL_WRITE, local_descs, remote_descs, "TgtEngineR4Pt", handle, &opt);
+            NIXL_WRITE, local_descs, remote_descs, "TgtEngineR4Pt", req_guard.handle, &opt);
         const auto deadline = std::chrono::steady_clock::now() + kDeadline;
         while (xfer_st == NIXL_IN_PROG && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            xfer_st = initiator.checkXfer(handle);
+            xfer_st = initiator.checkXfer(req_guard.handle);
+        }
+        if (xfer_st == NIXL_SUCCESS) {
+            req_guard.in_flight = false;
         }
         ASSERT_EQ(xfer_st, NIXL_SUCCESS);
-        ASSERT_EQ(initiator.releaseReqH(handle), NIXL_SUCCESS);
+        ASSERT_EQ(req_guard.reset(), NIXL_SUCCESS);
         EXPECT_EQ(std::memcmp(src_buf.data(), dst_buf.data(), kTotalLen), 0);
 
         notif_list_t notifs;
@@ -1286,9 +1398,9 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
             EXPECT_EQ(count, kDescs);
         }
 
-        EXPECT_EQ(initiator.unloadMD(remote_md), NIXL_SUCCESS);
-        EXPECT_EQ(initiator.deregisterMem(local_md), NIXL_SUCCESS);
-        EXPECT_EQ(target.deregisterMem(target_priv_md), NIXL_SUCCESS);
+        EXPECT_EQ(remote_md_guard.reset(), NIXL_SUCCESS);
+        EXPECT_EQ(local_md_guard.reset(), NIXL_SUCCESS);
+        EXPECT_EQ(target_md_guard.reset(), NIXL_SUCCESS);
     }
 }
 
