@@ -1173,12 +1173,6 @@ nixlUcxWorker::reqRelease(nixlUcxReq req) {
     ucp_request_free(req);
 }
 
-void
-nixlUcxWorker::reqCancel(nixlUcxReq req) {
-    NIXL_DEBUG << *this << ": cancelling request " << req;
-    ucp_request_cancel(worker.get(), req);
-}
-
 nixl_status_t
 nixlUcxWorker::arm() const noexcept {
     return nixl::ucx::ucsToNixlStatus(ucp_worker_arm(worker.get()));

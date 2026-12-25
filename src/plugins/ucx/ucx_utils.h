@@ -338,8 +338,6 @@ public:
 
     void
     reqRelease(nixlUcxReq req);
-    void
-    reqCancel(nixlUcxReq req);
 
     [[nodiscard]] nixlUcxFlushPool &
     flushPool() noexcept {
