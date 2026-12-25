@@ -43,16 +43,18 @@ def cli_args(func):
     func = click.option("--access_pattern", type=str, help="Access pattern")(func)
     func = click.option(
         "--source",
-        default="file",
         type=str,
-        help="Source of the nixl descriptors [file, memory, gpu] (default: file)",
+        help=(
+            "Source of the nixl descriptors [file, memory, gpu]. "
+            "Defaults to the initiator segment for memory transfers and file for storage."
+        ),
     )(func)
     func = click.option(
         "--destination",
-        default="memory",
         type=str,
         help=(
-            "Destination of the nixl descriptors [file, memory, gpu] (default: memory). "
+            "Destination of the nixl descriptors [file, memory, gpu]. "
+            "Defaults to the target segment for memory transfers and memory for storage. "
             "GDS and GDS_MT reads use memory (DRAM) or gpu (VRAM)."
         ),
     )(func)
@@ -85,12 +87,12 @@ def nixl_bench_args(func):
     func = click.option(
         "--initiator_seg_type",
         type=str,
-        help="Memory segment type for initiator [DRAM, VRAM, FILE, OBJ] (default: DRAM)",
+        help="Memory segment type for initiator [DRAM, VRAM] (default: DRAM)",
     )(func)
     func = click.option(
         "--target_seg_type",
         type=str,
-        help="Memory segment type for target [DRAM, VRAM, FILE, OBJ] (default: DRAM)",
+        help="Memory segment type for target [DRAM, VRAM] (default: DRAM)",
     )(func)
     func = click.option(
         "--scheme",
