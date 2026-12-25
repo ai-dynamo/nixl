@@ -44,11 +44,16 @@ public:
     nixlUcxFlush &
     operator=(const nixlUcxFlush &) = delete;
 
+    void
+    start() noexcept {
+        unfinished_.store(submitting, std::memory_order_relaxed);
+        state_.store(state_t::IN_FLIGHT, std::memory_order_release);
+    }
+
     template<typename Post>
     [[nodiscard]] nixl_status_t
     post(const nixlUcxEp &ep, ucs_status_t *failure, Post &&post_flush) {
         ep_ = &ep;
-        state_.store(state_t::IN_FLIGHT, std::memory_order_relaxed);
         const ucs_status_ptr_t posted = post_flush(callback, this, request());
         if (UCS_PTR_IS_PTR(posted)) {
             NIXL_ASSERT(posted == request());
@@ -59,14 +64,27 @@ public:
             defer();
             return NIXL_IN_PROG;
         }
-        state_.store(state_t::IDLE, std::memory_order_relaxed);
         *failure = status;
         return nixl::ucx::ucsToNixlStatus(status);
+    }
+
+    void
+    arm(std::size_t data, bool flush) noexcept;
+
+    void
+    abandon() noexcept {
+        unfinished_.store(0, std::memory_order_relaxed);
+        state_.store(state_t::IDLE, std::memory_order_release);
     }
 
     [[nodiscard]] bool
     inFlight() const noexcept {
         return state_.load(std::memory_order_acquire) != state_t::IDLE;
+    }
+
+    [[nodiscard]] std::size_t
+    dataInFlight() const noexcept {
+        return inFlight() ? (unfinished_.load(std::memory_order_relaxed) & (flushing - 1)) : 0;
     }
 
     void
@@ -91,6 +109,9 @@ public:
     static void
     callback(void *, ucs_status_t status, void *user_data);
 
+    static void
+    dataCallback(void *request, ucs_status_t status, void *user_data);
+
 private:
     friend class nixlUcxFlushPool;
 
@@ -102,6 +123,9 @@ private:
         DETACHED,
         RETRYING,
     };
+
+    static constexpr std::uint64_t flushing = std::uint64_t{1} << 32;
+    static constexpr std::uint64_t submitting = std::uint64_t{1} << 62;
 
     [[nodiscard]] void *
     request() noexcept {
@@ -117,12 +141,23 @@ private:
     void
     retry() noexcept;
 
+    void
+    noticeFailure(ucs_status_t status) noexcept;
+
+    void
+    finishOne(std::uint64_t share) noexcept;
+
+    void
+    finish() noexcept;
+
     nixlUcxFlushPool *pool_ = nullptr;
     std::byte *request_ = nullptr;
     nixlUcxFlush *next_ = nullptr;
     nixlUcxBackendReqH *owner_ = nullptr;
     const nixlUcxEp *ep_ = nullptr;
     std::mutex posting_;
+    std::mutex noticing_;
+    std::atomic<std::uint64_t> unfinished_ = 0;
     std::atomic<state_t> state_ = state_t::IDLE;
 };
 

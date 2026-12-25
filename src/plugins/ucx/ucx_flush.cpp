@@ -26,6 +26,22 @@ nixlUcxFlush::callback(void *, ucs_status_t status, void *user_data) {
     static_cast<nixlUcxFlush *>(user_data)->complete(status);
 }
 
+void
+nixlUcxFlush::dataCallback(void *request, ucs_status_t status, void *user_data) {
+    ucp_request_free(request);
+    auto *const flush = static_cast<nixlUcxFlush *>(user_data);
+    if (status != UCS_OK) [[unlikely]] {
+        flush->noticeFailure(status);
+    }
+    flush->finishOne(1);
+}
+
+void
+nixlUcxFlush::arm(std::size_t data, bool flush) noexcept {
+    const std::uint64_t pending = data + (flush ? flushing : 0);
+    finishOne(submitting - pending);
+}
+
 bool
 nixlUcxFlush::detach() noexcept {
     auto current = state_.load(std::memory_order_acquire);
@@ -35,6 +51,9 @@ nixlUcxFlush::detach() noexcept {
         case state_t::RETRYING:
             if (state_.compare_exchange_weak(
                     current, state_t::DETACHED, std::memory_order_acq_rel)) {
+                {
+                    const std::lock_guard noticing(noticing_);
+                }
                 const std::lock_guard posting(posting_);
                 return false;
             }
@@ -68,19 +87,17 @@ nixlUcxFlush::defer() noexcept {
 
 void
 nixlUcxFlush::complete(ucs_status_t status) noexcept {
-    const state_t next = (status == UCS_ERR_NO_MEMORY) ? state_t::RETRYING : state_t::COMPLETING;
-    auto expected = state_t::IN_FLIGHT;
-    if (!state_.compare_exchange_strong(expected, next, std::memory_order_acq_rel)) {
-        state_.store(state_t::IDLE, std::memory_order_relaxed);
-        pool_->release(this);
-        return;
+    if (status == UCS_ERR_NO_MEMORY) [[unlikely]] {
+        auto expected = state_t::IN_FLIGHT;
+        if (state_.compare_exchange_strong(
+                expected, state_t::RETRYING, std::memory_order_acq_rel)) {
+            pool_->defer(this);
+            return;
+        }
+    } else if (status != UCS_OK) [[unlikely]] {
+        noticeFailure(status);
     }
-    if (next == state_t::RETRYING) {
-        pool_->defer(this);
-        return;
-    }
-    owner_->flushCompleted(status);
-    state_.store(state_t::IDLE, std::memory_order_release);
+    finishOne(flushing);
 }
 
 void
@@ -88,14 +105,40 @@ nixlUcxFlush::retry() noexcept {
     const std::lock_guard posting(posting_);
     auto expected = state_t::RETRYING;
     if (!state_.compare_exchange_strong(expected, state_t::IN_FLIGHT, std::memory_order_acq_rel)) {
-        state_.store(state_t::IDLE, std::memory_order_relaxed);
-        pool_->release(this);
+        finishOne(flushing);
         return;
     }
     const ucs_status_ptr_t posted = ep_->flushNbx(callback, this, request());
     if (!UCS_PTR_IS_PTR(posted)) {
         complete(UCS_PTR_STATUS(posted));
     }
+}
+
+void
+nixlUcxFlush::noticeFailure(ucs_status_t status) noexcept {
+    const std::lock_guard noticing(noticing_);
+    if (state_.load(std::memory_order_acquire) != state_t::DETACHED) {
+        owner_->recordFailure(status);
+    }
+}
+
+void
+nixlUcxFlush::finishOne(std::uint64_t share) noexcept {
+    if (unfinished_.fetch_sub(share, std::memory_order_acq_rel) == share) {
+        finish();
+    }
+}
+
+void
+nixlUcxFlush::finish() noexcept {
+    auto expected = state_t::IN_FLIGHT;
+    if (!state_.compare_exchange_strong(expected, state_t::COMPLETING, std::memory_order_acq_rel)) {
+        state_.store(state_t::IDLE, std::memory_order_relaxed);
+        pool_->release(this);
+        return;
+    }
+    owner_->postCompleted();
+    state_.store(state_t::IDLE, std::memory_order_release);
 }
 
 void

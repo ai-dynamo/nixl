@@ -339,13 +339,9 @@ public:
     }
 
     [[nodiscard]] nixl_status_t
-    prepareChunks(size_t data_requests, std::span<const std::unique_ptr<nixlUcxWorker>> workers) {
-        const size_t num_chunks = sharedState_->chunks.size();
-        for (size_t i = 0; i < num_chunks; ++i) {
-            const size_t chunk_requests =
-                (i + 1) * data_requests / num_chunks - i * data_requests / num_chunks;
-            const nixl_status_t status =
-                sharedState_->chunks[i].prepare(*workers[i], chunk_requests);
+    prepareChunks(std::span<const std::unique_ptr<nixlUcxWorker>> workers) {
+        for (size_t i = 0; i < sharedState_->chunks.size(); ++i) {
+            const nixl_status_t status = sharedState_->chunks[i].prepare(*workers[i]);
             if (status != NIXL_SUCCESS) {
                 return status;
             }
@@ -610,15 +606,13 @@ nixlUcxThreadPoolEngine::prepXfer(const nixl_xfer_op_t &operation,
     const ucx_connection_ptr_t &conn =
         static_cast<nixlUcxPublicMetadata *>(remote[0].metadataP)->conn;
     comp_handle->init(conn, *conn->getEp(comp_handle->getWorkerId()));
-    size_t data_requests = batch_size;
 #ifdef HAVE_UCX_SGL_API
     if (isSglEnabled()) {
         // TODO: remove the list path with SGL once createXferReq passes raw descriptors too.
         comp_handle->getSgl().emplace(local, remote, comp_handle->getWorkerId(), true);
-        data_requests = num_chunks;
     }
 #endif
-    const nixl_status_t status = comp_handle->prepareChunks(data_requests, getDedicatedWorkers());
+    const nixl_status_t status = comp_handle->prepareChunks(getDedicatedWorkers());
     if (status != NIXL_SUCCESS) {
         return status;
     }
@@ -649,7 +643,7 @@ nixlUcxThreadPoolEngine::prepXfer(nixl_xfer_op_t operation,
     std::unique_ptr<nixlUcxBackendReqH> request;
     if (result.descCount < splitBatchSize_) {
         request = std::make_unique<nixlUcxBackendReqH>(worker);
-        const nixl_status_t status = request->prepare(1);
+        const nixl_status_t status = request->prepare();
         if (status != NIXL_SUCCESS) {
             return {status};
         }
@@ -657,8 +651,7 @@ nixlUcxThreadPoolEngine::prepXfer(nixl_xfer_op_t operation,
         auto comp_handle =
             std::make_unique<nixlUcxCompositeBackendReqH>(worker, getDedicatedWorkers().size());
         comp_handle->init(sgl.conn(), *sgl.conn()->getEp(worker->getId()));
-        const nixl_status_t status =
-            comp_handle->prepareChunks(getDedicatedWorkers().size(), getDedicatedWorkers());
+        const nixl_status_t status = comp_handle->prepareChunks(getDedicatedWorkers());
         if (status != NIXL_SUCCESS) {
             return {status};
         }

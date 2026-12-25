@@ -507,7 +507,6 @@ nixl_status_t nixlUcxEngine::prepXfer (const nixl_xfer_op_t &operation,
     const size_t worker_id = getSharedWorkerId(opt_args);
     /* TODO: try to get from a pool first */
     auto int_handle = std::make_unique<nixlUcxBackendReqH>(getSharedWorker(worker_id).get());
-    size_t data_requests = local.descCount();
 
 #ifdef HAVE_UCX_SGL_API
     if (sglEnabled_) {
@@ -515,11 +514,10 @@ nixl_status_t nixlUcxEngine::prepXfer (const nixl_xfer_op_t &operation,
         if (status != NIXL_SUCCESS) {
             return status;
         }
-        data_requests = 1;
     }
 #endif
 
-    const nixl_status_t status = int_handle->prepare(data_requests);
+    const nixl_status_t status = int_handle->prepare();
     if (status == NIXL_SUCCESS) {
         handle = int_handle.release();
     }
@@ -612,7 +610,7 @@ nixlUcxEngine::prepXfer(nixl_xfer_op_t operation,
     auto &sgl = int_handle->getSgl().emplace(descs.maxCount());
     auto result = sgl.fill(descs, worker_id);
     if (result.status == NIXL_SUCCESS) {
-        result.status = int_handle->prepare(1);
+        result.status = int_handle->prepare();
     }
     if (result.status == NIXL_SUCCESS) {
         handle = int_handle.release();
@@ -633,7 +631,7 @@ nixlUcxEngine::sendXferSgl(nixl_xfer_op_t operation,
 
     auto &ep = conn->getEp(int_handle->getWorkerId());
     int_handle->init(conn, *ep);
-    if (int_handle->prepare(1) != NIXL_SUCCESS) {
+    if (int_handle->prepare() != NIXL_SUCCESS) {
         return NIXL_ERR_BACKEND;
     }
 
@@ -641,7 +639,7 @@ nixlUcxEngine::sendXferSgl(nixl_xfer_op_t operation,
     ucs_status_t failure = UCS_OK;
     const nixl_status_t post_ret =
         sgl->post(operation, *ep, req, offset, count, &failure, int_handle->dataCallback());
-    const nixl_status_t appended = int_handle->append(post_ret, req, failure);
+    const nixl_status_t appended = int_handle->append(post_ret, failure);
     if (appended != NIXL_SUCCESS) {
         return appended;
     }
@@ -675,7 +673,7 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
         static_cast<nixlUcxPublicMetadata *>(remote[start_idx].metadataP)->conn;
     auto &ep = conn->getEp(worker_id);
     int_handle->init(conn, *ep);
-    if (int_handle->prepare(end_idx - start_idx) != NIXL_SUCCESS) {
+    if (int_handle->prepare() != NIXL_SUCCESS) {
         return NIXL_ERR_BACKEND;
     }
     const nixl::ucx::sendCallback callback = int_handle->dataCallback();
@@ -698,7 +696,7 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
             ep->write(
                 laddr, lmd->mem, raddr, rmd->getRkey(worker_id), lsize, req, &failure, callback);
 
-        const nixl_status_t appended = int_handle->append(ret, req, failure);
+        const nixl_status_t appended = int_handle->append(ret, failure);
         if (appended != NIXL_SUCCESS) {
             return appended;
         }
