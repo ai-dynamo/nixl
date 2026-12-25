@@ -19,6 +19,7 @@
 #include "serdes/serdes.h"
 #include <arpa/inet.h>
 #include <stdexcept>
+#include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 #include "common/nixl_log.h"
@@ -406,6 +407,23 @@ destroy_verbs_qp_attr:
     return status;
 }
 
+namespace {
+// Drain unread bytes after FIN so close() does not reset the socket before the peer reads a
+// rejection header.
+void
+drainAndCloseOobSocket(int fd) {
+    shutdown(fd, SHUT_WR);
+    const timeval timeout{0, 100 * 1000};
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0) {
+        close(fd);
+        return;
+    }
+    char buf[256];
+    while (recv(fd, buf, sizeof(buf), 0) > 0) {}
+    close(fd);
+}
+} // namespace
+
 void *
 threadProgressFunc(void *arg) {
     using namespace nixlTime;
@@ -466,9 +484,12 @@ threadProgressFunc(void *arg) {
         }
         if (status != NIXL_SUCCESS) {
             NIXL_ERROR << "Failed to set up GPUNETIO connection for " << remote_agent;
+            eng->activeOobSocket.store(-1);
+            drainAndCloseOobSocket(oob_sock_client);
+        } else {
+            eng->activeOobSocket.store(-1);
+            close(oob_sock_client);
         }
-        eng->activeOobSocket.store(-1);
-        close(oob_sock_client);
 
         /* Wait for predefined number of */
         // auto start = nixlTime::getUs();
