@@ -97,4 +97,27 @@ if get_option('buildtype') != 'release'
 
     test('libfabric_dmabuf_test', libfabric_dmabuf_test_bin)
 
+    libfabric_gtest_dep = dependency('gtest', version : '>=1.11.0', required : false)
+    if libfabric_gtest_dep.found()
+        rail_striping_test_link_args = [
+            '-Wl,--wrap=fi_getinfo',
+            '-Wl,--wrap=numa_max_node',
+            '-Wl,--wrap=numa_num_configured_nodes',
+            '-Wl,--wrap=fi_fabric' ]
+
+        rail_striping_test_bin = executable('rail_striping_test',
+                   'rail_striping_test.cpp',
+                   libfabric_backend_src,
+                   '../../../../src/plugins/libfabric/libfabric_connection.cpp',
+                   '../../../../src/plugins/libfabric/libfabric_handshake.cpp',
+                   dependencies: libfabric_plugin_deps + [libfabric_gtest_dep],
+                   include_directories: [nixl_inc_dirs, utils_inc_dirs,
+                       include_directories('../../../../src/plugins/libfabric')],
+                   cpp_args: libfabric_compile_flags,
+                   link_args: rail_striping_test_link_args,
+                   install: true)
+
+        test('rail_striping_test', rail_striping_test_bin)
+    endif
+
 endif
