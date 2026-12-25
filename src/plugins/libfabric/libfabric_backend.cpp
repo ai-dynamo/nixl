@@ -1305,15 +1305,20 @@ nixlLibfabricEngine::estimateXferCost(const nixl_xfer_op_t &operation,
 
 int
 nixlLibfabricEngine::batchingRail(const nixl_meta_dlist_t &local,
+                                  const nixl_meta_dlist_t &remote,
                                   int desc_idx,
                                   size_t xfer_base_offset) const {
     auto *md = static_cast<nixlLibfabricPrivateMetadata *>(local[desc_idx].metadataP);
-    if (!md || md->selected_rails_.empty()) {
+    auto *remote_md = static_cast<nixlLibfabricPublicMetadata *>(remote[desc_idx].metadataP);
+    if (!md || md->selected_rails_.empty() || !remote_md ||
+        remote_md->remote_selected_endpoints_.empty()) {
         return -1;
     }
     // Striped descriptors are split across their rails and posted without FI_MORE, so they
     // are not part of the single-rail batching tracked here.
-    if (rail_manager_.usesStriping(local[desc_idx].len, md->selected_rails_.size())) {
+    const size_t num_stripes =
+        std::max(md->selected_rails_.size(), remote_md->remote_selected_endpoints_.size());
+    if (rail_manager_.usesStriping(local[desc_idx].len, num_stripes)) {
         return -1;
     }
     return (int)md->selected_rails_[nixlLibfabricRailManager::railSelectionIndex(
@@ -1387,7 +1392,7 @@ nixlLibfabricEngine::postXferDescriptors(nixlLibfabricReq::OpType op_type,
     std::vector<int> posts_since_flush(rail_manager_.getNumRails(), 0);
     if (batch_writes) {
         for (int i = start_idx; i < end_idx; ++i) {
-            const int rail_id = batchingRail(local, i, xfer_base_offset);
+            const int rail_id = batchingRail(local, remote, i, xfer_base_offset);
             if (rail_id >= 0) {
                 last_desc_idx_per_rail[rail_id] = i;
             }
@@ -1395,7 +1400,8 @@ nixlLibfabricEngine::postXferDescriptors(nixlLibfabricReq::OpType op_type,
     }
 
     for (int desc_idx = start_idx; desc_idx < end_idx; ++desc_idx) {
-        const int rail_id = batch_writes ? batchingRail(local, desc_idx, xfer_base_offset) : -1;
+        const int rail_id =
+            batch_writes ? batchingRail(local, remote, desc_idx, xfer_base_offset) : -1;
         const bool apply_fi_more =
             useFiMore(desc_idx, rail_id, last_desc_idx_per_rail, posts_since_flush);
 
@@ -1542,7 +1548,13 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
     op_type = (operation == NIXL_WRITE) ? nixlLibfabricReq::WRITE : nixlLibfabricReq::READ;
 
     // Set initial submit request count to maximum possible requests for this xfer.
-    size_t max_possible_requests = desc_count * rail_manager_.getNumRails();
+    // A striped descriptor posts max(L, R) requests, where R can exceed the local rail count.
+    const size_t remote_rail_count = conn->rail_remote_addr_list_.empty() ?
+        0 :
+        conn->rail_remote_addr_list_.begin()->second.size();
+    const size_t max_stripes_per_desc = std::max(rail_manager_.getNumRails(), remote_rail_count);
+    size_t max_possible_requests =
+        (desc_count > 0) ? static_cast<size_t>(desc_count) * max_stripes_per_desc : 0;
     backend_handle->init_request_tracking(max_possible_requests);
 
     size_t total_submitted = 0;

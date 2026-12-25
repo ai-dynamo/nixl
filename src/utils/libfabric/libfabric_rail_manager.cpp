@@ -442,13 +442,15 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
     // Initialize output parameter
     submitted_count_out = 0;
 
-    if (selected_rails.empty()) {
+    if (selected_rails.empty() || remote_selected_endpoints.empty()) {
         NIXL_ERROR << "No rails selected for transfer";
         return NIXL_ERR_INVALID_PARAM;
     }
 
-    // Determine striping strategy
-    bool use_striping = usesStriping(transfer_size, selected_rails.size());
+    // Determine striping strategy across both local and remote selections so asymmetric transfers
+    // with fewer local than remote rails (L < R) still spread across all R remote rails.
+    const size_t num_stripes = std::max(selected_rails.size(), remote_selected_endpoints.size());
+    bool use_striping = usesStriping(transfer_size, num_stripes);
     NIXL_DEBUG << "use_striping=" << use_striping;
     if (!use_striping) {
         // WRITE: group NIXL_LIBFABRIC_FI_MORE_BATCH_SIZE consecutive descriptors on one rail
@@ -576,15 +578,14 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
     } else {
         // Striping: distribute across multiple rails (no FI_MORE for striped transfers)
         uint64_t fi_flags = 0;
-        size_t num_rails = selected_rails.size();
-        size_t chunk_size = transfer_size / num_rails;
-        size_t remainder = transfer_size % num_rails;
-        for (size_t i = 0; i < num_rails; ++i) {
-            const size_t rail_id = selected_rails[i];
+        size_t chunk_size = transfer_size / num_stripes;
+        size_t remainder = transfer_size % num_stripes;
+        for (size_t i = 0; i < num_stripes; ++i) {
+            const size_t rail_id = selected_rails[i % selected_rails.size()];
             const size_t remote_ep_id =
                 remote_selected_endpoints[i % remote_selected_endpoints.size()];
             NIXL_DEBUG << "rail " << rail_id << ", remote_ep_id=" << remote_ep_id;
-            size_t current_chunk_size = chunk_size + (i == num_rails - 1 ? remainder : 0);
+            size_t current_chunk_size = chunk_size + (i == num_stripes - 1 ? remainder : 0);
             if (current_chunk_size == 0) {
                 break;
             }
