@@ -77,7 +77,7 @@ config::modify(std::string_view key, std::string_view value) const {
     if (const auto env_var = findUcxEnvVar(key)) {
         NIXL_DEBUG << "UCX env var already set: " << env_var->first << "=" << env_var->second;
     } else {
-        modifyAlways(key, value);
+        (void)modifyAlways(key, value);
     }
 }
 

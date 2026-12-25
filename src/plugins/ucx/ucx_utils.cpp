@@ -658,7 +658,7 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
             devs_str += dev + ":1,";
         }
         devs_str.pop_back(); // to remove odd comma after the last device
-        config.modifyAlways("NET_DEVICES", devs_str.c_str());
+        (void)config.modifyAlways("NET_DEVICES", devs_str.c_str());
     }
 
     config.modify("RNDV_THRESH", "inf");

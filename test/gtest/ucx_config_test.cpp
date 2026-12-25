@@ -159,18 +159,18 @@ TEST_F(UcxConfigTest, BackendTransportOptionsOverrideEnvironment) {
 TEST_F(UcxConfigTest, BackendRejectsUnavailableTransportOrDevice) {
     const gtest::LogIgnoreGuard backend_failure("backend creation failed for 'UCX'");
     const gtest::LogIgnoreGuard engine_failure(
-        "Failed to create engine: (Failed to create UCX context|Invalid ucx_tls=)");
-    const gtest::LogIgnoreGuard invalid_gpu_tls("Invalid ucx_tls=.*CUDA memory support");
+        "Failed to create engine: Failed to create UCX context");
 
-    for (const auto &params :
-         {nixl_b_params_t{{"ucx_tls", "nixl_nonexistent_transport"}},
-          nixl_b_params_t{{"ucx_tls", "tcp"}, {"ucx_net_devices", "nixl_nonexistent_device"}}}) {
-        // On GPU hosts, tcp alone is rejected by CUDA validation before UCX device selection.
+    // Include cuda_copy so both cases reach UCX resource selection on NVIDIA hosts.
+    for (const auto &params : {nixl_b_params_t{{"ucx_tls", "nixl_nonexistent_transport,cuda_copy"}},
+                               nixl_b_params_t{{"ucx_tls", "tcp,cuda_copy"},
+                                               {"ucx_net_devices", "nixl_nonexistent_device"}}}) {
         SCOPED_TRACE(params.at("ucx_tls"));
         nixlAgent agent("invalid_transport_config", nixlAgentConfig(true));
         nixlBackendH *backend = nullptr;
         EXPECT_EQ(agent.createBackend("UCX", params, backend), NIXL_ERR_BACKEND);
     }
+    EXPECT_EQ(engine_failure.getIgnoredCount(), 2);
     EXPECT_EQ(backend_failure.getIgnoredCount(), 2);
 }
 
