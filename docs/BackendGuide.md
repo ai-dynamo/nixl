@@ -215,8 +215,25 @@ overridden before passing it to `createBackend` in C++ or `create_backend` in Py
 | `ucx_vram_memtype_hint` | `auto` | Controls how NIXL hints the UCX memory type during VRAM registration. Supported values are exactly: `auto`, `none`, `cuda`, `cuda-managed`, `rocm`, `ze-device`. |
 | `ucx_num_device_channels` | `4` | Number of UCX device API (GDA) channels, passed to UCX as `RC_GDA_NUM_CHANNELS` with UCX 1.21 or newer. Must be at least 1. |
 | `device_api` | not set | `none` disables the device API for this backend: NIXL does not request `UCP_FEATURE_DEVICE`, so endpoints get no device lanes, and preparing a memory view fails with `NIXL_ERR_NOT_SUPPORTED`. It cannot be combined with `device_proxy=true`. No other value is supported yet. Not returned by `getPluginParams`. |
+| `ucx_tls` | empty | Transport selection for this backend's UCX context, for example `tcp,cuda_copy`. Nonempty values override `NIXL_UCX_TLS`, `UCX_TLS`, and `engine_config`. |
+| `ucx_net_devices` | empty | Network device selection for this backend's UCX context, for example `all` or `eth0,eth1`. Nonempty values override `NIXL_UCX_NET_DEVICES`, `UCX_NET_DEVICES`, `device_list`, and `engine_config`. |
 
 The options are independent; you do not need to set one to use another.
+
+Per-context transport and device selection lets agents in one process use different network
+fabrics or NIC sets for separate transfer groups.
+
+`ucx_tls` and `ucx_net_devices` accept UCX syntax verbatim, including comma-separated lists.
+Empty or omitted values leave the existing configuration behavior unchanged. The overrides
+apply only when creating this backend's context; they do not modify process environment
+variables or other agents. On NVIDIA GPU hosts, an explicit `ucx_tls` must enable CUDA memory
+support, such as `tcp,cuda_copy`, just like an environment setting. UCX configuration or context
+initialization errors fail backend creation.
+
+The existing `engine_config` remains a comma-separated sequence of `key=value` defaults, with
+environment variables taking precedence. Use the dedicated options above for transport/device
+lists containing commas and for explicit per-context overrides. Choosing peers or retrying a
+transfer with another agent remains the caller's responsibility.
 
 The config option `NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE` accepts the same values as
 `ucx_error_handling_mode` and takes precedence over it, including a value set explicitly in the

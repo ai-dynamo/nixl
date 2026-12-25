@@ -75,7 +75,8 @@ protected:
     void
     expectCudaTlsValidationFailure(const std::string &nixl_ucx_tls,
                                    const std::string &ucx_tls,
-                                   const std::string &reported_var) {
+                                   const std::string &reported_var,
+                                   const nixl_b_params_t &params = {}) {
         gtest::ScopedEnv env_helper;
         setTlsVars(env_helper, nixl_ucx_tls, ucx_tls);
 
@@ -86,19 +87,21 @@ protected:
 
         nixlAgent agent("TlsTestAgent", nixlAgentConfig(true));
         nixlBackendH *backend = nullptr;
-        EXPECT_EQ(agent.createBackend("UCX", {}, backend), NIXL_ERR_BACKEND);
+        EXPECT_EQ(agent.createBackend("UCX", params, backend), NIXL_ERR_BACKEND);
         EXPECT_GE(lig_tls.getIgnoredCount(), 1);
         EXPECT_EQ(lig_backend.getIgnoredCount(), 1);
     }
 
     void
-    expectCudaTlsValidationSuccess(const std::string &nixl_ucx_tls, const std::string &ucx_tls) {
+    expectCudaTlsValidationSuccess(const std::string &nixl_ucx_tls,
+                                   const std::string &ucx_tls,
+                                   const nixl_b_params_t &params = {}) {
         gtest::ScopedEnv env_helper;
         setTlsVars(env_helper, nixl_ucx_tls, ucx_tls);
 
         nixlAgent agent("TlsTestAgent", nixlAgentConfig(true));
         nixlBackendH *backend = nullptr;
-        EXPECT_EQ(agent.createBackend("UCX", {}, backend), NIXL_SUCCESS);
+        EXPECT_EQ(agent.createBackend("UCX", params, backend), NIXL_SUCCESS);
     }
 
 private:
@@ -225,6 +228,11 @@ TEST_F(UcxTlsValidationTest, PrefixedTlsOnlyIsValidated) {
 TEST_F(UcxTlsValidationTest, PrefixedTlsOverridesGlobalTls) {
     expectCudaTlsValidationFailure("tcp", "cuda_copy,tcp", "NIXL_UCX_TLS");
     expectCudaTlsValidationSuccess("cuda_copy,tcp", "tcp");
+}
+
+TEST_F(UcxTlsValidationTest, ExplicitTlsOverridesEnvironmentValidation) {
+    expectCudaTlsValidationFailure("all", "all", "ucx_tls", {{"ucx_tls", "tcp"}});
+    expectCudaTlsValidationSuccess("tcp", "tcp", {{"ucx_tls", "tcp,cuda_copy"}});
 }
 
 /**
