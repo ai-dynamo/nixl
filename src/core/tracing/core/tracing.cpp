@@ -25,7 +25,6 @@
 #include <utility>
 #include <vector>
 
-#include <absl/container/inlined_vector.h>
 #include <absl/strings/numbers.h>
 
 #include "tracing/api/tracing.h"
@@ -280,9 +279,8 @@ Traceable::emitEvent(Record record, const Attribute &attr) const {
 
 void
 Traceable::emitEvent(Record record, std::span<const Attribute> attrs) const {
-    absl::InlinedVector<Attribute, 5> event_attrs{
-        {AttributeKey::NixlXferRequestId, *postIdentity_.requestId},
-        {AttributeKey::NixlXferExecution, postIdentity_.execution}};
+    std::vector<Attribute> event_attrs{{AttributeKey::NixlXferRequestId, *postIdentity_.requestId},
+                                       {AttributeKey::NixlXferExecution, postIdentity_.execution}};
     event_attrs.insert(event_attrs.end(), attrs.begin(), attrs.end());
     tracer_->emitEvent(record, kindOf(record), postIdentity_, event_attrs);
 }

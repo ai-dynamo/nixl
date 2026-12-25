@@ -37,11 +37,13 @@
  */
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "common/nixl_time.h"
 #include "nixl_types.h"
@@ -118,6 +120,10 @@ public:
     void
     trace(Record record, std::span<const Attribute> attrs) const;
 
+    template<std::size_t N>
+    void
+    trace(Record record, const Attribute (&attrs)[N]) const;
+
 private:
     explicit Traceable(const detail::Call &call);
 
@@ -135,6 +141,10 @@ private:
 
     void
     emitEvent(Record record, std::span<const Attribute> attrs) const;
+
+    template<std::size_t N, std::size_t... I>
+    void
+    emitEvent(Record record, const Attribute (&attrs)[N], std::index_sequence<I...>) const;
 
     Tracer *const tracer_;
     const TraceContext requestContext_;
