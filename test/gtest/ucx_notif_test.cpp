@@ -238,9 +238,13 @@ protected:
         if (IsSkipped()) {
             return;
         }
+        nixl_status_t status = NIXL_IN_PROG;
         ASSERT_TRUE(waitUntil([&] {
-            return (transfer_->status() == NIXL_IN_PROG) && !transfer_->hasPendingRequests();
+            status = transfer_->status();
+            return (status != NIXL_IN_PROG) || !transfer_->hasPendingRequests();
         }));
+        ASSERT_EQ(NIXL_IN_PROG, status);
+        ASSERT_EQ(NIXL_IN_PROG, transfer_->status());
     }
 
     void
