@@ -1598,10 +1598,15 @@ TEST_F(ucxNotificationMt, StatusCheckedWhileAnotherThreadSendsTheNotificationSta
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         flush.complete(UCS_OK);
     });
-    const bool reported =
-        waitUntil([&] { return (transferStatus() == NIXL_IN_PROG) && sent.load(); });
+    nixl_status_t status = NIXL_IN_PROG;
+    const bool reported = waitUntil([&] {
+        status = transferStatus();
+        return (status != NIXL_IN_PROG) || sent.load();
+    });
     completing.join();
     ASSERT_TRUE(reported);
+    EXPECT_EQ(NIXL_IN_PROG, status);
+    EXPECT_EQ(NIXL_IN_PROG, transferStatus());
     ASSERT_NO_FATAL_FAILURE(progressUntilReceived(payload));
     EXPECT_EQ(NIXL_SUCCESS, transferStatus());
     EXPECT_EQ(callback_.events,
