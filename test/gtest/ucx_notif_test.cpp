@@ -1578,4 +1578,37 @@ TEST_F(ucxNotificationMt, NotificationOfARetriedFlushCompletesTheTransferFromAno
     ASSERT_NO_FATAL_FAILURE(progressUntilReceived(payload));
 }
 
+TEST_F(ucxNotificationMt, StatusCheckedWhileAnotherThreadSendsTheNotificationStaysInProgress) {
+    const std::string payload(large_payload_size, 'n');
+    ASSERT_NO_FATAL_FAILURE(createTransfer(payload, &callback_));
+    if (IsSkipped()) {
+        return;
+    }
+
+    std::atomic<bool> sent = false;
+    callback_.onPhase = [&](nixl_trace_phase_t phase) {
+        if (phase == nixl_trace_phase_t::NOTIF_SENT) {
+            sent = true;
+        }
+    };
+    holdFlush();
+    ASSERT_NO_FATAL_FAILURE(flushTransfer());
+    const heldFlush flush = heldTransferFlush();
+    std::thread completing([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        flush.complete(UCS_OK);
+    });
+    const bool reported =
+        waitUntil([&] { return (transferStatus() == NIXL_IN_PROG) && sent.load(); });
+    completing.join();
+    ASSERT_TRUE(reported);
+    ASSERT_NO_FATAL_FAILURE(progressUntilReceived(payload));
+    EXPECT_EQ(NIXL_SUCCESS, transferStatus());
+    EXPECT_EQ(callback_.events,
+              (std::vector<event_t>{{"nixl::wire.submitted", NIXL_SUCCESS},
+                                    {"nixl::wire.completed", NIXL_SUCCESS},
+                                    {"nixl::notif.sent", NIXL_SUCCESS},
+                                    {"completed", NIXL_SUCCESS}}));
+}
+
 } // namespace

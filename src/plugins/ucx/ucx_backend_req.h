@@ -186,7 +186,7 @@ public:
              (notifStatus_->status.load(std::memory_order_relaxed) == NIXL_IN_PROG))) {
             worker_->progressLoop();
             waitForFlushCallback();
-            if (callbacksPending() || flushInFlight()) {
+            if (flushInFlight() || callbacksPending()) {
                 return NIXL_IN_PROG;
             }
         }

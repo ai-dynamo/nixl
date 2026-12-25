@@ -40,7 +40,7 @@ race:absl::
 race:grpc_core::
 race:grpc_event_engine::
 race:google::protobuf::
-race:ucp_
-race:uct_
-race:ucs_
+race:^ucp_
+race:^uct_
+race:^ucs_
 race:mooncake::
