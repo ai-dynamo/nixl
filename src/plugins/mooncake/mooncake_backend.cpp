@@ -147,6 +147,16 @@ freeBatch(transfer_engine_t engine, uint64_t batch_id) {
 
 constexpr size_t kDefaultSplitBatchSize = 1024;
 
+// The Transfer Engine's notify_msg_t has two C strings and no lengths.
+[[nodiscard]] bool
+canSendNotif(const std::string &sender, const std::string &msg) {
+    if (sender.find('\0') != std::string::npos || msg.find('\0') != std::string::npos) {
+        NIXL_ERROR << "Mooncake notifications cannot carry NUL bytes in the sender or payload";
+        return false;
+    }
+    return true;
+}
+
 // A backend parameter takes precedence over its environment variable.
 [[nodiscard]] size_t
 getSizeParam(const nixl_b_params_t *params,
@@ -532,6 +542,13 @@ nixlMooncakeEngine::postXfer(const nixl_xfer_op_t &operation,
         return recycle_status;
     }
 
+    // Check the effective post-time notification before submitting any data.
+    // A split transfer would otherwise discover the error only after all writes.
+    const bool has_notif = opt_args && opt_args->hasNotif;
+    if (has_notif && !canSendNotif(local_agent_name_, opt_args->notifMsg)) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
+
     const size_t request_count = local.descCount();
     std::vector<transfer_request_t> request(request_count);
     for (size_t index = 0; index < request_count; ++index) {
@@ -543,7 +560,6 @@ nixlMooncakeEngine::postXfer(const nixl_xfer_op_t &operation,
         request[index].target_id = segment_id;
     }
 
-    const bool has_notif = opt_args && opt_args->hasNotif;
     size_t chunk_size = request_count;
     size_t num_chunks = 1;
     if (submit_pool_ && request_count >= split_batch_size_) {
@@ -680,6 +696,9 @@ nixlMooncakeEngine::genNotif(const std::string &remote_agent, const std::string 
         const auto agent = connected_agents_.find(remote_agent);
         if (agent == connected_agents_.end()) return NIXL_ERR_INVALID_PARAM;
         segment_id = agent->second.segment_id;
+    }
+    if (!canSendNotif(local_agent_name_, msg)) {
+        return NIXL_ERR_INVALID_PARAM;
     }
     notify_msg_t notify_msg;
     notify_msg.name = const_cast<char *>(local_agent_name_.c_str());

@@ -31,6 +31,7 @@ Mooncake transfer engine is a high-performance, zero-copy data transfer library.
 ## Known Issues
 1. The `ProgTh[read]` features are not supported.
 2. The current version of Mooncake Transfer Engine manages metadata exchange by itself, which is different from NIXL.
+3. The Transfer Engine C API uses NUL-terminated strings. If a notification contains a NUL byte in the sender name or payload, `genNotif` and `postXferReq` return `NIXL_ERR_INVALID_PARAM` before sending the notification or posting any data. Empty notification payloads remain valid.
 
 > [!IMPORTANT]
 > We are working for refactoring Mooncake Transfer Engine to make it more adaptful and useful.
