@@ -1430,7 +1430,7 @@ TEST_F(ucxTraceContextPropagation, FailedPostCarriesUcxsNativeStatus) {
                 ASSERT_EQ(sender.releaseXferReq(req), NIXL_SUCCESS);
             }))
             << engine;
-        EXPECT_LT(status, 0) << engine;
+        EXPECT_EQ(NIXL_ERR_REMOTE_DISCONNECT, status) << engine;
         const std::string request = "nixl.xfer_request_id=" + std::to_string(request_id);
         const auto errors = recordedSpans(traceFile, sender_name, "nixl::xfer.error");
         const auto error = std::ranges::find_if(errors, [&](const span_record_t &span) {
