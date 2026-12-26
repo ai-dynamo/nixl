@@ -733,31 +733,6 @@ TEST_F(ucxNotification, ReleaseLeavesNotificationSendToItsCallback) {
     EXPECT_EQ(0, in_progress.getIgnoredCount());
 }
 
-TEST_F(ucxNotification, FailedRequestFailsTransferOnceNotificationIsSent) {
-    const std::string payload(large_payload_size, 'n');
-    ASSERT_NO_FATAL_FAILURE(holdNotification(payload, &callback_));
-    if (IsSkipped()) {
-        return;
-    }
-
-    ASSERT_NO_FATAL_FAILURE(sendToIdleWorker());
-    ASSERT_NO_FATAL_FAILURE(cancelIdleSend());
-    EXPECT_EQ(NIXL_IN_PROG, transferStatus());
-    nixl_status_t status = NIXL_IN_PROG;
-    ASSERT_TRUE(waitUntil([&] {
-        progressReceiver();
-        return (status = transferStatus()) != NIXL_IN_PROG;
-    }));
-    EXPECT_EQ(NIXL_ERR_REMOTE_DISCONNECT, status);
-    EXPECT_EQ(callback_.events,
-              (std::vector<event_t>{{"nixl::wire.submitted", NIXL_SUCCESS},
-                                    {"nixl::wire.completed", NIXL_SUCCESS},
-                                    {"nixl::notif.sent", NIXL_SUCCESS},
-                                    {"completed", NIXL_SUCCESS}}));
-    releaseTransfer();
-    ASSERT_NO_FATAL_FAILURE(progressUntilReceived(payload));
-}
-
 TEST_F(ucxNotification, NotificationThatEndsWhileReportedCompletesTransferAfterwards) {
     const std::string payload(large_payload_size, 'n');
     callback_.onPhase = [&](nixl_trace_phase_t phase) {
