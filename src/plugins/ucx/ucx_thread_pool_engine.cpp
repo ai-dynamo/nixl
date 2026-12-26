@@ -267,16 +267,13 @@ nixlUcxChunkBackendReqH::status() {
     // First check if entire request was cancelled or failed
     const nixl_status_t status = sharedState_->status.load();
     const nixl_status_t ret = nixlUcxBackendReqH::status();
+    if (ret == NIXL_ERR_REMOTE_DISCONNECT) {
+        nixl_status_t published = NIXL_ERR_BACKEND;
+        sharedState_->status.compare_exchange_strong(published, ret);
+        return ret;
+    }
     if (status != NIXL_SUCCESS) {
-        if (ret == NIXL_IN_PROG) {
-            return NIXL_IN_PROG;
-        }
-        if ((status == NIXL_ERR_BACKEND) && (ret == NIXL_ERR_REMOTE_DISCONNECT)) {
-            nixl_status_t published = NIXL_ERR_BACKEND;
-            sharedState_->status.compare_exchange_strong(published, ret);
-            return ret;
-        }
-        return status;
+        return (ret == NIXL_IN_PROG) ? NIXL_IN_PROG : status;
     }
 
     if ((ret != NIXL_SUCCESS) || (this != &sharedState_->chunks.front()) ||
