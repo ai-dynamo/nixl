@@ -82,11 +82,12 @@ protected:
         bool timeout = true;
         while (!token.stop_requested()) {
             for (size_t i = 0; i < pollFds_.size() - 1; i++) {
-                if (!(pollFds_[i].revents & POLLIN) && !timeout) {
+                nixlUcxWorker *worker = getWorkers()[i];
+                if (!(pollFds_[i].revents & POLLIN) && !timeout &&
+                    !worker->flushPool().deferred()) {
                     continue;
                 }
                 pollFds_[i].revents = 0;
-                nixlUcxWorker *worker = getWorkers()[i];
                 do {
                     worker->progressLoop();
                 } while (worker->arm() == NIXL_IN_PROG);

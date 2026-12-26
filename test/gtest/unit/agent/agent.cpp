@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
+#include <poll.h>
 #include <unistd.h>
 #include <algorithm>
 #include <chrono>
@@ -32,6 +33,7 @@
 
 #include "common.h"
 #include "nixl.h"
+#include "nixl_monitor.h"
 #include "plugin_manager.h"
 #include "transfer_request.h"
 #include "tracing/api/backend_trace_sinks.h"
@@ -467,6 +469,21 @@ namespace agent {
         }
 
         [[nodiscard]] std::vector<std::string>
+        recordLines(std::string_view name) const {
+            std::vector<std::string> lines;
+            std::ifstream file(trace_file_);
+            for (std::string line; std::getline(file, line);) {
+                std::istringstream fields(line);
+                std::string agent;
+                std::string record;
+                if ((fields >> agent >> record) && (record == name)) {
+                    lines.push_back(std::move(line));
+                }
+            }
+            return lines;
+        }
+
+        [[nodiscard]] std::vector<std::string>
         recordNames() const {
             std::vector<std::string> names;
             std::ifstream file(trace_file_);
@@ -847,6 +864,39 @@ namespace agent {
         EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
     }
 
+    TEST_F(recorderTracingAgentFixture, FailureCarriesTheBackendsNativeStatus) {
+        nixlAgent *agent = agent_helper_->getAgent();
+        const auto &engine = agent_helper_->getGMockEngine();
+        nixlBackendReqH backend_request;
+        backend_request.backendStatus = nixlBackendStatus{-25, "Connection reset"};
+        EXPECT_CALL(engine, prepXfer)
+            .WillOnce([&](const auto &,
+                          const auto &,
+                          const auto &,
+                          const auto &,
+                          nixlBackendReqH *&request,
+                          const auto *) {
+                request = &backend_request;
+                return NIXL_SUCCESS;
+            });
+        EXPECT_CALL(engine, postXfer).WillOnce(testing::Return(NIXL_IN_PROG));
+        EXPECT_CALL(engine, checkXfer).WillOnce(testing::Return(NIXL_ERR_REMOTE_DISCONNECT));
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(agent_helper_->createSelfXferReq(setup_, req), NIXL_SUCCESS);
+
+        EXPECT_EQ(agent->postXferReq(req), NIXL_IN_PROG);
+        EXPECT_EQ(agent->getXferStatus(req), NIXL_ERR_REMOTE_DISCONNECT);
+        EXPECT_THAT(records("nixl::xfer.error"),
+                    testing::ElementsAre(
+                        testing::AllOf(postedAs(req, 1),
+                                       withStatus(NIXL_ERR_REMOTE_DISCONNECT),
+                                       testing::Contains("nixl.backend_status_code=-25"))));
+        EXPECT_THAT(recordLines("nixl::xfer.error"),
+                    testing::ElementsAre(testing::ContainsRegex(
+                        " nixl\\.backend_status_name=Connection reset( |$)")));
+        EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
+    }
+
     TEST_F(recorderTracingAgentFixture, FailureSeenByARepostIsTheEarlierPosts) {
         nixlAgent *agent = agent_helper_->getAgent();
         const auto &engine = agent_helper_->getGMockEngine();
@@ -1004,27 +1054,128 @@ namespace agent {
         EXPECT_EQ(agent->releasedDlistH(remote_side), NIXL_SUCCESS);
     }
 
-    struct backendTraceArgs {
-        std::optional<nixl::trace::TraceContext> context;
-        std::uint64_t requestId = 0;
-        std::uint64_t execution = 0;
+    [[nodiscard]] auto
+    reportsPhasesInPost(nixlBackendReqCallback *&callback, nixl_status_t status) {
+        return [&callback, status](const auto &,
+                                   const auto &,
+                                   const auto &,
+                                   const auto &,
+                                   nixlBackendReqH *&,
+                                   const nixl_opt_b_args_t *opt_args) {
+            callback = opt_args->callback;
+            if (callback != nullptr) {
+                callback->phaseChanged(nixl_trace_phase_t::SUBMIT, NIXL_SUCCESS);
+                callback->phaseChanged(nixl_trace_phase_t::WIRE_SUBMITTED, NIXL_SUCCESS);
+            }
+            return status;
+        };
+    }
+
+    [[nodiscard]] bool
+    readable(int fd) {
+        pollfd pfd = {fd, POLLIN, 0};
+        return poll(&pfd, 1, 0) == 1;
+    }
+
+    TEST_F(recorderTracingAgentFixture, BackendPhasesAreRecordedUnderEachPost) {
+        nixlAgent *agent = agent_helper_->getAgent();
+        const auto &engine = agent_helper_->getGMockEngine();
+        nixlBackendReqCallback *callback = nullptr;
+        EXPECT_CALL(engine, postXfer)
+            .Times(2)
+            .WillRepeatedly(reportsPhasesInPost(callback, NIXL_IN_PROG));
+        EXPECT_CALL(engine, checkXfer).Times(2).WillRepeatedly([&callback](nixlBackendReqH *) {
+            callback->phaseChanged(nixl_trace_phase_t::WIRE_COMPLETED, NIXL_SUCCESS);
+            callback->phaseChanged(nixl_trace_phase_t::NOTIF_SENT, NIXL_SUCCESS);
+            return NIXL_SUCCESS;
+        });
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(agent_helper_->createSelfXferReq(setup_, req), NIXL_SUCCESS);
+
+        for (int post = 0; post < 2; ++post) {
+            EXPECT_EQ(agent->postXferReq(req), NIXL_IN_PROG);
+            ASSERT_NE(callback, nullptr);
+            EXPECT_EQ(agent->getXferStatus(req), NIXL_SUCCESS);
+        }
+        const auto backend = testing::Contains(std::string("nixl.backend=") + GetMockBackendName());
+        for (const char *phase : {"nixl::submit",
+                                  "nixl::wire.submitted",
+                                  "nixl::wire.completed",
+                                  "nixl::notif.sent",
+                                  "nixl::wire.inflight.write"}) {
+            EXPECT_THAT(records(phase),
+                        testing::ElementsAre(testing::AllOf(postedAs(req, 1), backend),
+                                             testing::AllOf(postedAs(req, 2), backend)))
+                << phase;
+        }
+        EXPECT_THAT(
+            records("nixl::wire.completed"),
+            testing::Each(testing::Not(testing::Contains(testing::StartsWith("nixl.status=")))));
+        EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
+    }
+
+    TEST_F(recorderTracingAgentFixture, FailedWireCompletionRecordsItsStatus) {
+        nixlAgent *agent = agent_helper_->getAgent();
+        const auto &engine = agent_helper_->getGMockEngine();
+        nixlBackendReqCallback *callback = nullptr;
+        EXPECT_CALL(engine, postXfer).WillOnce(reportsPhasesInPost(callback, NIXL_IN_PROG));
+        EXPECT_CALL(engine, checkXfer).WillOnce([&callback](nixlBackendReqH *) {
+            callback->phaseChanged(nixl_trace_phase_t::WIRE_COMPLETED, NIXL_ERR_REMOTE_DISCONNECT);
+            return NIXL_ERR_REMOTE_DISCONNECT;
+        });
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(agent_helper_->createSelfXferReq(setup_, req), NIXL_SUCCESS);
+
+        EXPECT_EQ(agent->postXferReq(req), NIXL_IN_PROG);
+        ASSERT_NE(callback, nullptr);
+        EXPECT_EQ(agent->getXferStatus(req), NIXL_ERR_REMOTE_DISCONNECT);
+        const auto failure =
+            testing::AllOf(postedAs(req, 1), withStatus(NIXL_ERR_REMOTE_DISCONNECT));
+        EXPECT_THAT(records("nixl::wire.completed"), testing::ElementsAre(failure));
+        EXPECT_THAT(records("nixl::xfer.error"), testing::ElementsAre(failure));
+        EXPECT_THAT(records("nixl::wire.inflight.write"), testing::ElementsAre(postedAs(req, 1)));
+        EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
+    }
+
+    class completionRecorderTracingAgentFixture : public recorderTracingAgentFixture {
+    protected:
+        void
+        setupEngine(const mocks::GMockBackendEngine &engine) const override {
+            ON_CALL(engine, capabilities())
+                .WillByDefault(testing::Return(nixl_backend_capability_t::TRACE_CONTEXT |
+                                               nixl_backend_capability_t::NOTIF |
+                                               nixl_backend_capability_t::COMPLETION));
+        }
     };
 
-    [[nodiscard]] auto
-    recordsBackendTraceArgs(std::vector<backendTraceArgs> &args) {
-        return [&args](const auto &,
-                       const auto &,
-                       const auto &,
-                       const auto &,
-                       nixlBackendReqH *&,
-                       const nixl_opt_b_args_t *opt_args) {
-            args.push_back({(opt_args->traceContext != nullptr) ?
-                                std::make_optional(*opt_args->traceContext) :
-                                std::nullopt,
-                            opt_args->traceRequestId,
-                            opt_args->traceExecution});
-            return NIXL_SUCCESS;
-        };
+    TEST_F(completionRecorderTracingAgentFixture,
+           MonitoredPostRecordsItsPhasesAndReachesItsMonitor) {
+        nixlAgent *agent = agent_helper_->getAgent();
+        const auto &engine = agent_helper_->getGMockEngine();
+        nixlBackendReqCallback *callback = nullptr;
+        EXPECT_CALL(engine, postXfer).WillOnce(reportsPhasesInPost(callback, NIXL_IN_PROG));
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(agent_helper_->createSelfXferReq(setup_, req), NIXL_SUCCESS);
+        nixlCompletionMonitor monitor(*agent);
+        nixl_opt_args_t params;
+        params.monitor = &monitor;
+
+        EXPECT_EQ(agent->postXferReq(req, &params), NIXL_IN_PROG);
+        ASSERT_NE(callback, nullptr);
+        callback->phaseChanged(nixl_trace_phase_t::WIRE_COMPLETED, NIXL_SUCCESS);
+        EXPECT_FALSE(readable(monitor.fd()));
+        callback->completed(NIXL_SUCCESS);
+        EXPECT_TRUE(readable(monitor.fd()));
+        std::vector<nixlXferCompletion> completions;
+        EXPECT_EQ(monitor.waitAny(completions, std::chrono::milliseconds(0)), NIXL_SUCCESS);
+        EXPECT_THAT(completions, testing::ElementsAre(testing::FieldsAre(req, NIXL_SUCCESS)));
+        for (const char *phase : {"nixl::submit",
+                                  "nixl::wire.submitted",
+                                  "nixl::wire.completed",
+                                  "nixl::wire.inflight.write"}) {
+            EXPECT_THAT(records(phase), testing::ElementsAre(postedAs(req, 1))) << phase;
+        }
+        EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
     }
 
     class unsampledRecorderTracingAgentFixture : public recorderTracingAgentFixture {
@@ -1035,19 +1186,17 @@ namespace agent {
         }
     };
 
-    TEST_F(unsampledRecorderTracingAgentFixture, UnsampledRequestLeavesTheBackendTraceArgsEmpty) {
+    TEST_F(unsampledRecorderTracingAgentFixture, UnsampledPostHandsTheBackendNoCallback) {
         nixlAgent *agent = agent_helper_->getAgent();
         const auto &engine = agent_helper_->getGMockEngine();
-        std::vector<backendTraceArgs> args;
-        EXPECT_CALL(engine, prepXfer).WillOnce(recordsBackendTraceArgs(args));
-        EXPECT_CALL(engine, postXfer).WillOnce(recordsBackendTraceArgs(args));
+        nixlBackendReqCallback *callback = nullptr;
+        EXPECT_CALL(engine, postXfer).WillOnce(reportsPhasesInPost(callback, NIXL_SUCCESS));
         nixlXferReqH *req = nullptr;
         ASSERT_EQ(agent_helper_->createSelfXferReq(setup_, req), NIXL_SUCCESS);
 
         EXPECT_EQ(agent->postXferReq(req), NIXL_SUCCESS);
-        EXPECT_THAT(args,
-                    testing::ElementsAre(testing::FieldsAre(std::nullopt, 0u, 0u),
-                                         testing::FieldsAre(std::nullopt, 0u, 0u)));
+        EXPECT_EQ(callback, nullptr);
+        EXPECT_TRUE(records("nixl::submit").empty());
         EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
     }
 
@@ -1768,32 +1917,6 @@ namespace agent {
         EXPECT_EQ(agent->releaseXferReq(created), NIXL_SUCCESS);
         EXPECT_EQ(agent->releasedDlistH(local_side), NIXL_SUCCESS);
         EXPECT_EQ(agent->releasedDlistH(remote_side), NIXL_SUCCESS);
-    }
-
-    TEST_F(sampledRecorderTracingAgentFixture,
-           BackendTraceArgsCarryTheRequestsThenThePostsIdentity) {
-        nixlAgent *agent = agent_helper_->getAgent();
-        const auto &engine = agent_helper_->getGMockEngine();
-        std::vector<backendTraceArgs> args;
-        EXPECT_CALL(engine, prepXfer).WillOnce(recordsBackendTraceArgs(args));
-        EXPECT_CALL(engine, postXfer).Times(2).WillRepeatedly(recordsBackendTraceArgs(args));
-        nixlXferReqH *req = nullptr;
-        ASSERT_EQ(agent_helper_->createSelfXferReq(setup_, req), NIXL_SUCCESS);
-        const auto request = req->traceable().requestIdentity();
-        ASSERT_TRUE(request.context.sampled());
-
-        EXPECT_EQ(agent->postXferReq(req), NIXL_SUCCESS);
-        const auto first = req->traceable().postIdentity().context;
-        EXPECT_EQ(agent->postXferReq(req), NIXL_SUCCESS);
-        const auto second = req->traceable().postIdentity().context;
-        EXPECT_NE(first.spanId, second.spanId);
-        EXPECT_THAT(
-            args,
-            testing::ElementsAre(
-                testing::FieldsAre(testing::Optional(request.context), *request.requestId, 0u),
-                testing::FieldsAre(testing::Optional(first), *request.requestId, 1u),
-                testing::FieldsAre(testing::Optional(second), *request.requestId, 2u)));
-        EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
     }
 #endif
 

@@ -27,12 +27,13 @@
 #include "common/backend.h"
 #include "common/configuration.h"
 #include "common/nixl_log.h"
-#include "tracing/backend_trace.h"
+#include "tracing/api/phase_sink.h"
 
 #include <array>
 #include <absl/cleanup/cleanup.h>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <optional>
 #include <string.h>
 #include <utility>
@@ -491,34 +492,6 @@ nixlUcxEngine::getWorkerIdFromOptArgs(const nixl_opt_b_args_t &opt_args) const n
     }
 }
 
-namespace {
-
-[[nodiscard]] std::optional<nixl::trace::TraceContext>
-sampledTraceContext(const nixlBackendTraceSink *sink, const nixl_opt_b_args_t *opt_args) noexcept {
-    if ((sink == nullptr) || (opt_args == nullptr) || (opt_args->traceContext == nullptr) ||
-        !opt_args->traceContext->sampled()) {
-        return std::nullopt;
-    }
-    return *opt_args->traceContext;
-}
-
-void
-recordPhase(nixlBackendTraceSink *sink,
-            nixl_trace_phase_t phase,
-            const nixlUcxBackendReqH &handle) noexcept {
-    if ((sink != nullptr) && handle.traceContext) {
-        sink->recordPhase(phase,
-                          {},
-                          nixlTime::getUs(),
-                          {},
-                          &*handle.traceContext,
-                          handle.traceRequestId,
-                          handle.traceExecution);
-    }
-}
-
-} // namespace
-
 nixl_status_t nixlUcxEngine::prepXfer (const nixl_xfer_op_t &operation,
                                        const nixl_meta_dlist_t &local,
                                        const nixl_meta_dlist_t &remote,
@@ -533,15 +506,22 @@ nixl_status_t nixlUcxEngine::prepXfer (const nixl_xfer_op_t &operation,
 
     const size_t worker_id = getSharedWorkerId(opt_args);
     /* TODO: try to get from a pool first */
-    handle = new nixlUcxBackendReqH(getSharedWorker(worker_id).get());
+    auto int_handle = std::make_unique<nixlUcxBackendReqH>(getSharedWorker(worker_id).get());
 
 #ifdef HAVE_UCX_SGL_API
     if (sglEnabled_) {
-        return prepXferSgl(local, remote, handle);
+        const nixl_status_t status = prepXferSgl(local, remote, int_handle.get());
+        if (status != NIXL_SUCCESS) {
+            return status;
+        }
     }
 #endif
 
-    return NIXL_SUCCESS;
+    const nixl_status_t status = int_handle->prepare();
+    if (status == NIXL_SUCCESS) {
+        handle = int_handle.release();
+    }
+    return status;
 }
 
 nixl_status_t nixlUcxEngine::estimateXferCost (const nixl_xfer_op_t &operation,
@@ -628,7 +608,10 @@ nixlUcxEngine::prepXfer(nixl_xfer_op_t operation,
     const size_t worker_id = getSharedWorkerId(opt_args);
     auto int_handle = std::make_unique<nixlUcxBackendReqH>(getSharedWorker(worker_id).get());
     auto &sgl = int_handle->getSgl().emplace(descs.maxCount());
-    const auto result = sgl.fill(descs, worker_id);
+    auto result = sgl.fill(descs, worker_id);
+    if (result.status == NIXL_SUCCESS) {
+        result.status = int_handle->prepare();
+    }
     if (result.status == NIXL_SUCCESS) {
         handle = int_handle.release();
     }
@@ -648,11 +631,17 @@ nixlUcxEngine::sendXferSgl(nixl_xfer_op_t operation,
 
     auto &ep = conn->getEp(int_handle->getWorkerId());
     int_handle->init(conn, *ep);
+    if (int_handle->prepare() != NIXL_SUCCESS) {
+        return NIXL_ERR_BACKEND;
+    }
 
     nixlUcxReq req;
-    const nixl_status_t post_ret = sgl->post(operation, *ep, req, offset, count);
-    if (int_handle->append(post_ret, req) != NIXL_SUCCESS) {
-        return post_ret;
+    ucs_status_t failure = UCS_OK;
+    const nixl_status_t post_ret =
+        sgl->post(operation, *ep, req, offset, count, &failure, int_handle->dataCallback());
+    const nixl_status_t appended = int_handle->append(post_ret, failure);
+    if (appended != NIXL_SUCCESS) {
+        return appended;
     }
 
     return int_handle->flush();
@@ -684,9 +673,10 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
         static_cast<nixlUcxPublicMetadata *>(remote[start_idx].metadataP)->conn;
     auto &ep = conn->getEp(worker_id);
     int_handle->init(conn, *ep);
-
-    nixl_status_t status = NIXL_SUCCESS;
-    nixlUcxReq pending_req = nullptr;
+    if (int_handle->prepare() != NIXL_SUCCESS) {
+        return NIXL_ERR_BACKEND;
+    }
+    const nixl::ucx::sendCallback callback = int_handle->dataCallback();
 
     for (size_t i = start_idx; i < end_idx; ++i) {
         void *laddr = (void *)local[i].addr;
@@ -699,31 +689,17 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
         NIXL_ASSERT(rmd->conn->getEp(worker_id).get() == ep.get());
 
         nixlUcxReq req;
+        ucs_status_t failure = UCS_OK;
         const nixl_status_t ret = operation == NIXL_READ ?
-            ep->read(raddr, rmd->getRkey(worker_id), laddr, lmd->mem, lsize, req) :
-            ep->write(laddr, lmd->mem, raddr, rmd->getRkey(worker_id), lsize, req);
+            ep->read(
+                raddr, rmd->getRkey(worker_id), laddr, lmd->mem, lsize, req, &failure, callback) :
+            ep->write(
+                laddr, lmd->mem, raddr, rmd->getRkey(worker_id), lsize, req, &failure, callback);
 
-        if (ret == NIXL_IN_PROG) {
-            if (pending_req != nullptr) [[likely]] {
-                ucp_request_free(pending_req);
-            }
-            pending_req = req;
-        } else if (ret != NIXL_SUCCESS) {
-            status = ret;
-            if (pending_req != nullptr) {
-                ucp_request_free(pending_req);
-                pending_req = nullptr;
-            }
-            break;
+        const nixl_status_t appended = int_handle->append(ret, failure);
+        if (appended != NIXL_SUCCESS) {
+            return appended;
         }
-    }
-
-    if (status == NIXL_SUCCESS && pending_req) {
-        status = NIXL_IN_PROG;
-    }
-
-    if (int_handle->append(status, pending_req) != NIXL_SUCCESS) {
-        return status;
     }
 
     /*
@@ -745,27 +721,32 @@ nixlUcxEngine::postXfer(const nixl_xfer_op_t &operation,
     const auto int_handle = static_cast<nixlUcxBackendReqH *>(handle);
     nixl_status_t ret;
 
+    int_handle->backendStatus.reset();
     if (lcnt != rcnt) {
         NIXL_ERROR << "Local (" << lcnt << ") and remote (" << rcnt
                    << ") descriptor lists differ in size";
         return NIXL_ERR_INVALID_PARAM;
     }
 
-    int_handle->traceContext = sampledTraceContext(traceSink_, opt_args);
-    int_handle->traceRequestId = int_handle->traceContext ? opt_args->traceRequestId : 0;
-    int_handle->traceExecution = int_handle->traceContext ? opt_args->traceExecution : 0;
-    recordPhase(traceSink_, nixl_trace_phase_t::SUBMIT, *int_handle);
+    int_handle->setCallback(opt_args ? opt_args->callback : nullptr);
+    int_handle->reportPhase(nixl_trace_phase_t::SUBMIT);
 
     // TODO: assert that handle is empty/completed, as we can't post request before completion
 
     // TODO: build the notification lazily, after the data is posted (slightly faster).
     // Revisit with the serdes optimization and UCX memory pool for notifications.
-    std::string notif;
-    if (opt_args && opt_args->hasNotif) {
-        notif = buildNotif(opt_args->notifMsg, nixlBackendPostTrace{traceSink_});
+    try {
+        std::string notif;
+        if (opt_args && opt_args->hasNotif) {
+            notif = buildNotif(opt_args->notifMsg, nixlBackendPostTrace{traceSink_});
+        }
+        int_handle->setNotif(std::move(notif));
     }
-    int_handle->setNotif(std::move(notif));
-    int_handle->setCallback(opt_args ? opt_args->callback : nullptr);
+    catch (const std::bad_alloc &) {
+        NIXL_ERROR << "no memory to prepare the notification of a transfer";
+        int_handle->setCallback(nullptr);
+        return NIXL_ERR_BACKEND;
+    }
 
     size_t count = lcnt;
 #ifdef HAVE_UCX_SGL_API
@@ -775,7 +756,6 @@ nixlUcxEngine::postXfer(const nixl_xfer_op_t &operation,
 #endif
     ret = sendXferRange(operation, local, remote, remote_agent, handle, 0, count);
     if (ret == NIXL_SUCCESS) {
-        recordPhase(traceSink_, nixl_trace_phase_t::WIRE_SUBMITTED, *int_handle);
         ret = int_handle->hasPendingRequests() ? NIXL_IN_PROG : int_handle->status();
     }
 

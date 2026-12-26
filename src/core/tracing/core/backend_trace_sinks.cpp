@@ -53,6 +53,12 @@ BackendTraceSinks::adopt(const nixl_backend_t &type,
     sinks_.insert_or_assign(type, std::move(sink));
 }
 
+nixlBackendTraceSink *
+BackendTraceSinks::find(const nixlBackendEngine &backend) const noexcept {
+    const auto it = sinks_.find(backend.getType());
+    return (it != sinks_.end()) ? it->second.get() : nullptr;
+}
+
 void
 BackendTraceSinks::warnIfContextUnsupported(const nixlBackendEngine &backend,
                                             const Traceable &traceable) noexcept {

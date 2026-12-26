@@ -136,29 +136,8 @@ toStringView(nixl_trace_span_t span, nixl_xfer_op_t operation) noexcept {
  * @ref nixlBackendTraceSink::recordSpan call; the sink copies what it retains.
  */
 struct nixlBackendTraceAttr {
-    constexpr nixlBackendTraceAttr(nixl::trace::AttributeKey attr_key,
-                                   std::string_view attr_value) noexcept
-        : key(attr_key),
-          value(attr_value) {}
-
-    constexpr nixlBackendTraceAttr(std::string_view name, std::string_view attr_value) noexcept
-        : key(keyNamed(name)),
-          value(attr_value) {}
-
     nixl::trace::AttributeKey key;
     std::string_view value;
-
-private:
-    [[nodiscard]] static constexpr nixl::trace::AttributeKey
-    keyNamed(std::string_view name) noexcept {
-        for (std::size_t index = 0; index < nixl::trace::attributeKeyCount; ++index) {
-            const auto attr_key = static_cast<nixl::trace::AttributeKey>(index);
-            if (nixl::trace::toStringView(attr_key) == name) {
-                return attr_key;
-            }
-        }
-        return static_cast<nixl::trace::AttributeKey>(nixl::trace::attributeKeyCount);
-    }
 };
 
 /**
@@ -217,23 +196,6 @@ public:
         recordPhase(phase,
                     needsTimestamps() ? nixlTime::getUs() : nixlTime::us_t{0},
                     identity,
-                    attrs,
-                    label);
-    }
-
-    void
-    recordPhase(nixl_trace_phase_t phase,
-                std::string_view label,
-                nixlTime::us_t timestamp,
-                std::span<const nixlBackendTraceAttr> attrs = {},
-                const nixl::trace::TraceContext *context = nullptr,
-                std::uint64_t request_id = 0,
-                std::uint64_t execution = 0) noexcept {
-        recordPhase(phase,
-                    timestamp,
-                    {(context != nullptr) ? *context : nixl::trace::TraceContext{},
-                     nixl::trace::RequestId{request_id},
-                     execution},
                     attrs,
                     label);
     }
@@ -314,6 +276,14 @@ public:
      */
     virtual void
     recordNotifReceived(nixlSerDes &ser_des, std::string_view remote_agent) noexcept = 0;
+
+    /** @brief Record that @p phase failed with @p status, as recordPhase() records a phase,
+     *         with `nixl.status` added. */
+    virtual void
+    recordFailedPhase(nixl_trace_phase_t phase,
+                      nixlTime::us_t timestamp,
+                      const nixl::trace::TraceIdentity &identity,
+                      nixl_status_t status) noexcept = 0;
 
 protected:
     nixlBackendTraceSink() noexcept = default;

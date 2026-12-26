@@ -18,10 +18,12 @@
 #define NIXL_SRC_UTILS_UCX_UCX_UTILS_H
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
 extern "C" {
 #include <ucp/api/ucp.h>
@@ -31,6 +33,7 @@ extern "C" {
 
 #include "rkey.h"
 #include "ucx_enums.h"
+#include "ucx_flush.h"
 #include "memory_policy.h"
 
 enum class nixl_ucx_vram_memtype_hint_t {
@@ -64,7 +67,21 @@ using nixlUcxReq = void *;
 
 namespace nixl::ucx {
 // Final status of an AM send, in progress until the send completes
-using amSendStatus = std::atomic<nixl_status_t>;
+struct amSendStatus {
+    explicit amSendStatus(nixl_status_t initial) noexcept : status(initial) {}
+
+    std::atomic<nixl_status_t> status;
+    std::atomic<ucs_status_t> failure = UCS_OK;
+    std::atomic<std::uint8_t> unfinished = 2;
+};
+
+[[nodiscard]] nixl_status_t
+amSendResult(ucs_status_t status);
+
+struct sendCallback {
+    ucp_send_nbx_callback_t function = nullptr;
+    void *data = nullptr;
+};
 } // namespace nixl::ucx
 
 class nixlBackendReqCallback;
@@ -74,10 +91,14 @@ class nixlUcxEp {
 private:
     ucp_ep_h eph_{nullptr};
     std::atomic<nixl::ucx::ep_state_t> state_{nixl::ucx::ep_state_t::CONNECTED};
+    std::atomic<ucs_status_t> failure_{UCS_OK};
     const uint32_t closeFlags_;
 
     nixl_status_t
     disconnect();
+
+    [[nodiscard]] nixl_status_t
+    refused(nixl_status_t status, ucs_status_t *failure) const noexcept;
 
     static void
     sendAmCallback(void *request, ucs_status_t status, void *user_data);
@@ -89,7 +110,8 @@ private:
          uint64_t raddr,
          ucp_rkey_h rkey,
          const ucp_request_param_t &param,
-         nixlUcxReq &req);
+         nixlUcxReq &req,
+         ucs_status_t *failure);
 
 public:
     void
@@ -112,16 +134,22 @@ public:
      * @param send_status If not null, receives the final status of an in-progress send
      * @param callback If not null, called with the final status of an in-progress send.
      *                 It is not called if the send completes or fails at once.
+     * @param failure If not null, receives UCX's status when the send is refused or fails
+     *                at once.
      *
-     * Only the UCX callback of an in-progress send releases it: the request and the payload,
-     * and then it calls @p callback and sets @p send_status last.
+     * Only the UCX callback of an in-progress send releases it: the request and the payload.
+     * With @p send_status, the caller and that callback each decrement its `unfinished`: the
+     * caller once this returns NIXL_IN_PROG, the callback once the send completes. The callback,
+     * if last, calls @p callback and sets @p send_status last; the caller, if last, completes
+     * the send as one that completes at once.
      */
     nixl_status_t
     sendAm(nixl::ucx::am_cb_op_t msg_id,
            std::string &&payload,
            uint32_t flags,
            std::shared_ptr<nixl::ucx::amSendStatus> send_status = nullptr,
-           nixlBackendReqCallback *callback = nullptr) const;
+           nixlBackendReqCallback *callback = nullptr,
+           ucs_status_t *failure = nullptr) const;
 
     /* Data access */
     [[nodiscard]] nixl_status_t
@@ -130,14 +158,18 @@ public:
          void *laddr,
          nixlUcxMem &mem,
          size_t size,
-         nixlUcxReq &req);
+         nixlUcxReq &req,
+         ucs_status_t *failure = nullptr,
+         const nixl::ucx::sendCallback &callback = {});
     [[nodiscard]] nixl_status_t
     write(void *laddr,
           const nixlUcxMem &mem,
           uint64_t raddr,
           const nixl::ucx::rkey &rkey,
           size_t size,
-          nixlUcxReq &req);
+          nixlUcxReq &req,
+          ucs_status_t *failure = nullptr,
+          const nixl::ucx::sendCallback &callback = {});
     [[nodiscard]] nixl_status_t
     atomicAdd(uint64_t value, uint64_t raddr, const nixl::ucx::rkey &rkey, nixlUcxReq &req) const;
     nixl_status_t
@@ -150,18 +182,25 @@ public:
             ucp_send_nbx_callback_t cb = nullptr,
             void *user_data = nullptr) const noexcept;
 
+    [[nodiscard]] ucs_status_ptr_t
+    flushNbx(ucp_send_nbx_callback_t cb, void *user_data, void *request) const noexcept;
+
 #ifdef HAVE_UCX_SGL_API
     /* Scatter-gather list (SGL) operations */
     [[nodiscard]] nixl_status_t
     readSgl(const ucp_dt_local_sgl_t &local,
             const ucp_dt_remote_sgl_t &remote,
             size_t count,
-            nixlUcxReq &req);
+            nixlUcxReq &req,
+            ucs_status_t *failure = nullptr,
+            const nixl::ucx::sendCallback &callback = {});
     [[nodiscard]] nixl_status_t
     writeSgl(const ucp_dt_local_sgl_t &local,
              const ucp_dt_remote_sgl_t &remote,
              size_t count,
-             nixlUcxReq &req);
+             nixlUcxReq &req,
+             ucs_status_t *failure = nullptr,
+             const nixl::ucx::sendCallback &callback = {});
 #endif
 
     [[nodiscard]] ucp_ep_h
@@ -299,8 +338,11 @@ public:
 
     void
     reqRelease(nixlUcxReq req);
-    void
-    reqCancel(nixlUcxReq req);
+
+    [[nodiscard]] nixlUcxFlushPool &
+    flushPool() noexcept {
+        return flushPool_;
+    }
 
     [[nodiscard]] nixl_status_t
     arm() const noexcept;
@@ -332,6 +374,7 @@ private:
     createUcpWorker(const nixlUcxContext &) const;
 
     const std::string name_;
+    nixlUcxFlushPool flushPool_;
     const std::unique_ptr<ucp_worker, void (*)(ucp_worker *)> worker;
     const ucp_err_handling_mode_t err_handling_mode_;
     const size_t id_;
