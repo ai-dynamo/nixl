@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <atomic>
 #include <chrono>
 #include <poll.h>
@@ -54,6 +55,8 @@ deserializeNotif(const std::string &buffer, nixlBackendTraceSink *sink);
 class nixlUcxConnection : public nixlBackendConnMD {
     private:
         std::vector<std::unique_ptr<nixlUcxEp>> eps;
+        std::vector<std::unique_ptr<nixlUcxEp>> skippedEps;
+        uint64_t peerUid = 0;
 
     public:
         [[nodiscard]] const std::unique_ptr<nixlUcxEp>& getEp(size_t ep_id) const noexcept {
@@ -305,6 +308,29 @@ private:
     ucx_connection_ptr_t
     getConnection(const std::string &remote_agent) const;
 
+    struct reconnectMsg {
+        uint64_t workerUid;
+        uint64_t connNum;
+    };
+
+    // The connections between this engine and one remote worker
+    struct peerConns {
+        uint64_t num = 0; ///< Number of the last connection of this engine
+        uint64_t peerNum = 0; ///< Number of the last connection that the peer has announced
+        ucx_connection_ptr_t conn;
+    };
+
+    static ucs_status_t
+    reconnectAmCb(void *arg,
+                  const void *header,
+                  size_t header_length,
+                  void *data,
+                  size_t length,
+                  const ucp_am_recv_param_t *param);
+
+    static void
+    markIfStale(const peerConns &peer);
+
 #ifdef HAVE_UCX_SGL_API
     nixl_status_t
     prepXferSgl(const nixl_meta_dlist_t &local,
@@ -336,6 +362,12 @@ private:
     const bool sglEnabled_;
     const bool deviceApiEnabled_;
     nixlBackendTraceSink *const traceSink_;
+    uint64_t workerUid_;
+
+    // Protects peers_ against the AM callback, which runs without the agent lock.
+    // Never held while calling UCX.
+    std::mutex peersMutex_;
+    std::unordered_map<uint64_t, peerConns> peers_;
 
     // Map of agent name to saved nixlUcxConnection info
     std::unordered_map<std::string, ucx_connection_ptr_t> remoteConnMap;

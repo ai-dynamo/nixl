@@ -74,6 +74,7 @@ class nixlUcxEp {
 private:
     ucp_ep_h eph_{nullptr};
     std::atomic<nixl::ucx::ep_state_t> state_{nixl::ucx::ep_state_t::CONNECTED};
+    std::atomic<bool> stale_{false};
     const uint32_t closeFlags_;
 
     nixl_status_t
@@ -95,9 +96,16 @@ public:
     void
     err_cb(ucp_ep_h ucp_ep, ucs_status_t status);
 
+    // The peer has closed its end. Refuse new transfers and messages. A transfer that has
+    // started still ends through UCX, because an error here would not stop its operations.
+    void
+    markStale() noexcept {
+        stale_ = true;
+    }
+
     [[nodiscard]] nixl_status_t
     checkTxState() const noexcept {
-        return nixl::ucx::toNixlStatus(state_);
+        return stale_ ? NIXL_ERR_REMOTE_DISCONNECT : nixl::ucx::toNixlStatus(state_);
     }
 
     nixlUcxEp(ucp_worker_h worker, void *addr, ucp_err_handling_mode_t err_handling_mode);
@@ -112,6 +120,8 @@ public:
      * @param send_status If not null, receives the final status of an in-progress send
      * @param callback If not null, called with the final status of an in-progress send.
      *                 It is not called if the send completes or fails at once.
+     * @param sent_status Status of a send that succeeds. It is an error for the notification of a
+     *                    started transfer on a stale endpoint: only a small one can still arrive.
      *
      * Only the UCX callback of an in-progress send releases it: the request and the payload,
      * and then it calls @p callback and sets @p send_status last.
@@ -121,7 +131,8 @@ public:
            std::string &&payload,
            uint32_t flags,
            std::shared_ptr<nixl::ucx::amSendStatus> send_status = nullptr,
-           nixlBackendReqCallback *callback = nullptr) const;
+           nixlBackendReqCallback *callback = nullptr,
+           nixl_status_t sent_status = NIXL_SUCCESS) const;
 
     /* Data access */
     [[nodiscard]] nixl_status_t

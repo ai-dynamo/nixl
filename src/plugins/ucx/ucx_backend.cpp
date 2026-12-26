@@ -29,6 +29,7 @@
 #include "common/nixl_log.h"
 #include "tracing/backend_trace.h"
 
+#include <algorithm>
 #include <array>
 #include <absl/cleanup/cleanup.h>
 #include <cstddef>
@@ -106,6 +107,18 @@ deviceApiEnabledFromParams(const nixl_b_params_t *custom_params) {
                                 "'; only 'none' is supported");
     }
     return false;
+}
+
+// Each skipped endpoint keeps a socket open
+constexpr size_t max_skipped_eps = 64;
+
+[[nodiscard]] std::optional<uint64_t>
+workerUid(std::string addr) {
+    ucp_worker_address_attr_t attr = {.field_mask = UCP_WORKER_ADDRESS_ATTR_FIELD_UID};
+    if (ucp_worker_address_query(reinterpret_cast<ucp_address_t *>(addr.data()), &attr) != UCS_OK) {
+        return std::nullopt;
+    }
+    return attr.worker_uid;
 }
 } // namespace
 
@@ -229,7 +242,15 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
 
     auto &worker = workers_.front();
     workerAddr = worker->epAddr();
+    const auto uid = workerUid(workerAddr);
+    if (!uid) {
+        nixl::throwRuntimeError("failed to read the uid of the UCX worker");
+    }
+    workerUid_ = *uid;
     worker->regAmCallback(nixl::ucx::am_cb_op_t::NOTIF_STR, notifAmCb, this);
+    if (errHandlingMode_ != UCP_ERR_HANDLING_MODE_NONE) {
+        worker->regAmCallback(nixl::ucx::am_cb_op_t::RECONNECT, reconnectAmCb, this);
+    }
 }
 
 nixl_mem_list_t nixlUcxEngine::getSupportedMems () const {
@@ -276,7 +297,11 @@ nixl_status_t nixlUcxEngine::disconnect(const std::string &remote_agent) {
     }
 
     // thread safety?
+    const ucx_connection_ptr_t conn = std::move(it->second);
     remoteConnMap.erase(it);
+
+    const std::lock_guard lock(peersMutex_);
+    peers_[conn->peerUid].conn.reset();
     return NIXL_SUCCESS;
 }
 
@@ -291,7 +316,32 @@ nixl_status_t nixlUcxEngine::loadRemoteConnInfo (const std::string &remote_agent
     }
 
     nixlSerDes::_stringToBytes(addr.data(), remote_conn_info, size);
+    const auto peer_uid = workerUid(remote_conn_info);
+    if (!peer_uid) {
+        return NIXL_ERR_BACKEND;
+    }
+
     std::shared_ptr<nixlUcxConnection> conn = std::make_shared<nixlUcxConnection>();
+    conn->peerUid = *peer_uid;
+
+    uint64_t num;
+    while (true) {
+        {
+            const std::lock_guard lock(peersMutex_);
+            auto &peer = peers_[conn->peerUid];
+            num = ++peer.num; // UCX counts an endpoint even if creating it fails
+            if ((num >= peer.peerNum) || (conn->skippedEps.size() == max_skipped_eps)) {
+                break;
+            }
+        }
+        // The peer has closed the counterpart already. Keep this endpoint open, because closing
+        // it can break a newer TCP connection of the peer.
+        conn->skippedEps.push_back(workers_.front()->connect(addr.data()));
+        if (!conn->skippedEps.back()) {
+            return NIXL_ERR_BACKEND;
+        }
+    }
+
     for (const auto &uw : workers_) {
         std::unique_ptr<nixlUcxEp> ep = uw->connect(addr.data());
         if (!ep) {
@@ -300,9 +350,58 @@ nixl_status_t nixlUcxEngine::loadRemoteConnInfo (const std::string &remote_agent
         conn->eps.push_back(std::move(ep));
     }
 
+    if (errHandlingMode_ != UCP_ERR_HANDLING_MODE_NONE) {
+        if (num > 1) {
+            const reconnectMsg msg{workerUid_, num};
+            const nixl_status_t status =
+                conn->getEp(0)->sendAm(nixl::ucx::am_cb_op_t::RECONNECT,
+                                       nixlSerDes::_bytesToString(&msg, sizeof(msg)),
+                                       UCP_AM_SEND_FLAG_EAGER);
+            if ((status != NIXL_SUCCESS) && (status != NIXL_IN_PROG)) {
+                return status;
+            }
+        }
+
+        const std::lock_guard lock(peersMutex_);
+        auto &peer = peers_[conn->peerUid];
+        peer.conn = conn;
+        markIfStale(peer);
+    }
+
     remoteConnMap.insert({remote_agent, conn});
 
     return NIXL_SUCCESS;
+}
+
+/*
+ * UCX pairs the n-th endpoint to a worker with the n-th endpoint of that worker to us, but does
+ * not tell the peer when we close ours by force. So a reconnect announces the number of the new
+ * connection. A peer that still uses an older one marks it as stale.
+ */
+ucs_status_t
+nixlUcxEngine::reconnectAmCb(void *arg,
+                             const void *header,
+                             size_t header_length,
+                             void *data,
+                             size_t length,
+                             const ucp_am_recv_param_t *param) {
+    reconnectMsg msg;
+    NIXL_ASSERT(length == sizeof(msg)) << "length " << length;
+    std::memcpy(&msg, data, sizeof(msg));
+
+    auto &engine = *static_cast<nixlUcxEngine *>(arg);
+    const std::lock_guard lock(engine.peersMutex_);
+    auto &peer = engine.peers_[msg.workerUid];
+    peer.peerNum = std::max(peer.peerNum, msg.connNum);
+    markIfStale(peer);
+    return UCS_OK;
+}
+
+void
+nixlUcxEngine::markIfStale(const peerConns &peer) {
+    if (peer.conn && (peer.num < peer.peerNum)) {
+        peer.conn->getEp(0)->markStale();
+    }
 }
 
 /****************************************
@@ -649,8 +748,11 @@ nixlUcxEngine::sendXferSgl(nixl_xfer_op_t operation,
     auto &ep = conn->getEp(int_handle->getWorkerId());
     int_handle->init(conn, *ep);
 
-    nixlUcxReq req;
-    const nixl_status_t post_ret = sgl->post(operation, *ep, req, offset, count);
+    nixlUcxReq req = nullptr;
+    nixl_status_t post_ret = ep->checkTxState();
+    if (post_ret == NIXL_SUCCESS) {
+        post_ret = sgl->post(operation, *ep, req, offset, count);
+    }
     if (int_handle->append(post_ret, req) != NIXL_SUCCESS) {
         return post_ret;
     }
@@ -685,10 +787,10 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
     auto &ep = conn->getEp(worker_id);
     int_handle->init(conn, *ep);
 
-    nixl_status_t status = NIXL_SUCCESS;
+    nixl_status_t status = ep->checkTxState();
     nixlUcxReq pending_req = nullptr;
 
-    for (size_t i = start_idx; i < end_idx; ++i) {
+    for (size_t i = start_idx; (i < end_idx) && (status == NIXL_SUCCESS); ++i) {
         void *laddr = (void *)local[i].addr;
         size_t lsize = local[i].len;
         uint64_t raddr = static_cast<uint64_t>(remote[i].addr);
@@ -714,7 +816,6 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
                 ucp_request_free(pending_req);
                 pending_req = nullptr;
             }
-            break;
         }
     }
 
@@ -859,6 +960,10 @@ nixl_status_t
 nixlUcxEngine::notifSendPriv(const std::string &remote_agent,
                              const std::string &msg,
                              const nixlUcxEp &ep) const {
+    const nixl_status_t status = ep.checkTxState();
+    if (status != NIXL_SUCCESS) {
+        return status;
+    }
     return ep.sendAm(nixl::ucx::am_cb_op_t::NOTIF_STR,
                      buildNotif(msg, nixlBackendPostTrace{traceSink_}),
                      UCP_AM_SEND_FLAG_EAGER);

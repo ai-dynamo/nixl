@@ -20,17 +20,21 @@
 #include <gtest/gtest.h>
 #include <nixl_types.h>
 #include <poll.h>
+#include <thread>
 #include "common.h"
 #include "common/hw_info.h"
 #include "nixl.h"
 #include "nixl_monitor.h"
 #ifdef HAVE_UCX_BACKEND
+#include "ucx_backend_req.h"
 #include "ucx_utils.h"
 #endif
 
 namespace gtest {
 
 constexpr std::chrono::seconds wait_timeout{100};
+constexpr char stale_connection_log[] = "agent 'initiator'.*NIXL_ERR_REMOTE_DISCONNECT|"
+                                        "NIXL_ERR_REMOTE_DISCONNECT.*agent 'initiator'";
 
 namespace nixl {
     constexpr const char* ucx_err_handling_mode_key  = "ucx_error_handling_mode";
@@ -121,6 +125,8 @@ class TestErrorHandling : public nixl_test_t {
         void fillRegList(nixl_xfer_dlist_t& dlist, nixlBasicDesc& desc) const;
         std::string getLocalMD() const;
         void loadRemoteMD(const std::string& remote_name);
+        nixl_status_t
+        reloadRemoteMD(const std::string &metadata);
         nixl_status_t createXferReq(const nixl_xfer_op_t& op,
                                     nixl_xfer_dlist_t& sReq_descs,
                                     nixl_xfer_dlist_t& rReq_descs,
@@ -144,6 +150,8 @@ class TestErrorHandling : public nixl_test_t {
         waitForCompletion(nixlXferReqH *req_handle, Agent &peer, nixl_notifs_t &peer_notifs);
         nixl_status_t
         waitForNotif(const std::string &expectedNotif, nixl_notifs_t &notifs);
+        nixl_status_t
+        notify(Agent &peer);
         void fillData();
         bool dataCmp(const Agent& other) const;
 
@@ -155,6 +163,7 @@ class TestErrorHandling : public nixl_test_t {
         bool m_useMonitor = false;
         std::unique_ptr<nixlCompletionMonitor> m_monitor;
         std::string                m_MetaRemote;
+        size_t m_notifCount = 0;
         MemDesc                    m_mem;
     };
 
@@ -182,6 +191,12 @@ protected:
     void
     testMetadataReloadKeepsHandlesValid();
     void
+    testPeerReconnect(size_t num_reconnects);
+    void
+    testPeerReconnectXfer();
+    void
+    testBothReconnect();
+    void
     excludeEfaTransports();
 
     void
@@ -202,6 +217,12 @@ private:
     template<TestType test_type> size_t numIter();
     void
     exchangeMetaData();
+    void
+    connectWithoutKeepalive();
+    void
+    reconnectInitiator();
+    void
+    reconnectTarget();
     template<TestType test_type>
     std::variant<nixlXferReqH *, nixl_status_t>
     postXfer(enum nixl_xfer_op_t op, size_t iter);
@@ -266,6 +287,12 @@ std::string TestErrorHandling::Agent::getLocalMD() const {
 void TestErrorHandling::Agent::loadRemoteMD(const std::string& remote_name) {
     EXPECT_EQ(NIXL_SUCCESS, m_priv->loadRemoteMD(remote_name, m_MetaRemote))
         << "Agent " << m_name << " failed to load remote metadata";
+}
+
+nixl_status_t
+TestErrorHandling::Agent::reloadRemoteMD(const std::string &metadata) {
+    m_priv->invalidateRemoteMD(m_MetaRemote);
+    return m_priv->loadRemoteMD(metadata, m_MetaRemote);
 }
 
 nixl_status_t
@@ -349,6 +376,35 @@ TestErrorHandling::Agent::waitForNotif(const std::string &expectedNotif, nixl_no
     EXPECT_EQ(1u, notifs[m_MetaRemote].size());
     EXPECT_EQ(expectedNotif, notifs[m_MetaRemote].front());
     return NIXL_SUCCESS;
+}
+
+// Repeat a notification until it arrives or the connection fails
+nixl_status_t
+TestErrorHandling::Agent::notify(Agent &peer) {
+    // Takes several packets: UCX can deliver a single packet from a stale endpoint as well
+    const std::string msg = std::string(256 * 1024, 'n') + std::to_string(m_notifCount++);
+    const auto deadline = std::chrono::steady_clock::now() + wait_timeout;
+
+    while (std::chrono::steady_clock::now() < deadline) {
+        const nixl_status_t status = m_priv->genNotif(m_MetaRemote, msg);
+        if (status != NIXL_SUCCESS) {
+            return status;
+        }
+
+        const auto resend_time = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        while (std::chrono::steady_clock::now() < resend_time) {
+            nixl_notifs_t notifs, peer_notifs;
+            EXPECT_EQ(NIXL_SUCCESS, m_priv->getNotifs(notifs));
+            EXPECT_EQ(NIXL_SUCCESS, peer.m_priv->getNotifs(peer_notifs));
+            for (const auto &[agent, msgs] : peer_notifs) {
+                if (std::find(msgs.begin(), msgs.end(), msg) != msgs.end()) {
+                    return NIXL_SUCCESS;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    }
+    return NIXL_IN_PROG;
 }
 
 void TestErrorHandling::Agent::fillData() {
@@ -772,6 +828,144 @@ TestErrorHandling::testMetadataReloadKeepsHandlesValid() {
     m_Initiator.destroy();
 }
 
+// Only the peer itself can report that it has reconnected, not the UCX keepalive
+void
+TestErrorHandling::connectWithoutKeepalive() {
+    m_env.addVar("UCX_KEEPALIVE_INTERVAL", "inf");
+    m_Initiator.init(
+        "initiator", m_backend_name, progThread_, numWorkers_, numThreads_, errHandlingMode_);
+    m_Target.init(
+        "target", m_backend_name, progThread_, numWorkers_, numThreads_, errHandlingMode_);
+    exchangeMetaData();
+    ASSERT_EQ(NIXL_SUCCESS, m_Initiator.notify(m_Target));
+    ASSERT_EQ(NIXL_SUCCESS, m_Target.notify(m_Initiator));
+}
+
+void
+TestErrorHandling::reconnectInitiator() {
+    ASSERT_EQ(NIXL_SUCCESS, m_Initiator.reloadRemoteMD(m_Target.getLocalMD()));
+    ASSERT_EQ(NIXL_SUCCESS, m_Initiator.notify(m_Target));
+}
+
+// The target has to load the metadata again until it succeeds
+void
+TestErrorHandling::reconnectTarget() {
+    nixl_status_t status = NIXL_ERR_REMOTE_DISCONNECT;
+    for (size_t i = 0; (i < 10) && (status == NIXL_ERR_REMOTE_DISCONNECT); ++i) {
+        status = m_Target.reloadRemoteMD(m_Initiator.getLocalMD());
+        if (status == NIXL_SUCCESS) {
+            status = m_Target.notify(m_Initiator);
+        }
+    }
+    ASSERT_EQ(NIXL_SUCCESS, status);
+    ASSERT_EQ(NIXL_SUCCESS, m_Initiator.notify(m_Target));
+}
+
+void
+TestErrorHandling::testPeerReconnect(size_t num_reconnects) {
+    const LogIgnoreGuard lig(stale_connection_log);
+    ASSERT_NO_FATAL_FAILURE(connectWithoutKeepalive());
+
+    for (size_t i = 0; i < num_reconnects; ++i) {
+        ASSERT_NO_FATAL_FAILURE(reconnectInitiator());
+    }
+    EXPECT_EQ(NIXL_ERR_REMOTE_DISCONNECT, m_Target.notify(m_Initiator));
+    ASSERT_NO_FATAL_FAILURE(reconnectTarget());
+
+    // In this order, because UCX can hang if the target exits while it still connects
+    m_Initiator.destroy();
+    m_Target.destroy();
+}
+
+void
+TestErrorHandling::testPeerReconnectXfer() {
+    const LogIgnoreGuard lig(stale_connection_log);
+    const LogIgnoreGuard lig_post("agent 'initiator' was disconnected after transfer request");
+    ASSERT_NO_FATAL_FAILURE(connectWithoutKeepalive());
+
+    nixl_xfer_dlist_t l_descs(DRAM_SEG), r_descs(DRAM_SEG);
+    nixlBasicDesc l_desc, r_desc;
+    m_Target.fillRegList(l_descs, l_desc);
+    m_Initiator.fillRegList(r_descs, r_desc);
+    const auto write = [&](nixlXferReqH *req) {
+        const nixl_status_t status = m_Target.postXferReq(req);
+        if (status < 0) {
+            m_Target.releaseXferReq(req);
+            return status;
+        }
+        nixl_notifs_t notifs;
+        return m_Target.waitForCompletion(req, m_Initiator, notifs);
+    };
+
+    nixlXferReqH *req;
+    ASSERT_EQ(NIXL_SUCCESS, m_Target.createXferReq(NIXL_WRITE, l_descs, r_descs, req));
+    ASSERT_NO_FATAL_FAILURE(reconnectInitiator());
+    if (numThreads_ == 0) {
+        EXPECT_EQ(NIXL_ERR_REMOTE_DISCONNECT, write(req));
+    } else {
+        // The dedicated worker has an endpoint of its own, which the initiator has not closed
+        EXPECT_EQ(NIXL_SUCCESS, write(req));
+        EXPECT_TRUE(m_Initiator.dataCmp(m_Target));
+    }
+
+    ASSERT_NO_FATAL_FAILURE(reconnectTarget());
+    m_Target.fillData();
+    ASSERT_EQ(NIXL_SUCCESS, m_Target.createXferReq(NIXL_WRITE, l_descs, r_descs, req));
+    EXPECT_EQ(NIXL_SUCCESS, write(req));
+    EXPECT_TRUE(m_Initiator.dataCmp(m_Target));
+
+    m_Target.destroy();
+    m_Initiator.destroy();
+}
+
+// Both connections are new after both sides have reconnected: none of them may fail
+void
+TestErrorHandling::testBothReconnect() {
+    ASSERT_NO_FATAL_FAILURE(connectWithoutKeepalive());
+    const std::string initiator_md = m_Initiator.getLocalMD();
+    const std::string target_md = m_Target.getLocalMD();
+
+    for (size_t i = 0; i < 10; ++i) {
+        std::thread target_thread(
+            [&]() { EXPECT_EQ(NIXL_SUCCESS, m_Target.reloadRemoteMD(initiator_md)); });
+        EXPECT_EQ(NIXL_SUCCESS, m_Initiator.reloadRemoteMD(target_md));
+        target_thread.join();
+        for (size_t j = 0; j < 3; ++j) {
+            EXPECT_EQ(NIXL_SUCCESS, m_Initiator.notify(m_Target));
+            EXPECT_EQ(NIXL_SUCCESS, m_Target.notify(m_Initiator));
+        }
+    }
+
+    m_Target.destroy();
+    m_Initiator.destroy();
+}
+
+TEST_P(TestErrorHandling, PeerReconnect) {
+    excludeEfaTransports();
+    testPeerReconnect(1);
+}
+
+TEST_P(TestErrorHandling, PeerReconnectRepeated) {
+    excludeEfaTransports();
+    testPeerReconnect(4);
+}
+
+// The target has to skip more endpoints than it does at once
+TEST_P(TestErrorHandling, PeerReconnectManyTimes) {
+    excludeEfaTransports();
+    testPeerReconnect(100);
+}
+
+TEST_P(TestErrorHandling, PeerReconnectXfer) {
+    excludeEfaTransports();
+    testPeerReconnectXfer();
+}
+
+TEST_P(TestErrorHandling, BothReconnect) {
+    excludeEfaTransports();
+    testBothReconnect();
+}
+
 #ifdef HAVE_UCX_BACKEND
 TEST_P(TestErrorHandling, ErrorCallbackMarksEndpointFailedWithoutClosingIt) {
     std::vector<std::string> devices;
@@ -792,6 +986,77 @@ TEST_P(TestErrorHandling, ErrorCallbackMarksEndpointFailedWithoutClosingIt) {
 
     EXPECT_EQ(endpoint->checkTxState(), NIXL_ERR_REMOTE_DISCONNECT);
     EXPECT_EQ(endpoint->getEp(), native_endpoint);
+}
+
+// An error in the middle of a transfer would not stop the operations that are already posted
+TEST_P(TestErrorHandling, StaleEndpointFinishesStartedTransfer) {
+    excludeEfaTransports();
+    nixlUcxContext context({}, false, 1, nixl_thread_sync_t::NIXL_THREAD_SYNC_STRICT, 1);
+    nixlUcxWorker worker(context, UCP_ERR_HANDLING_MODE_PEER);
+    nixlUcxWorker peer(context, UCP_ERR_HANDLING_MODE_PEER);
+    std::string peer_address = peer.epAddr();
+    const auto endpoint = worker.connect(peer_address.data());
+    ASSERT_NE(endpoint, nullptr);
+
+    std::string src(1024 * 1024, 's'), dst(src.size(), 'd');
+    nixlUcxMem src_mem, dst_mem;
+    ASSERT_EQ(0, context.memReg(src.data(), src.size(), src_mem, DRAM_SEG));
+    ASSERT_EQ(0, context.memReg(dst.data(), dst.size(), dst_mem, DRAM_SEG));
+    const std::string packed_rkey = context.packRkey(dst_mem);
+    const ::nixl::ucx::rkey rkey(*endpoint, packed_rkey.data());
+
+    std::vector<size_t> received;
+    const auto receive =
+        [](void *arg, const void *, size_t, void *, size_t length, const ucp_am_recv_param_t *) {
+            static_cast<std::vector<size_t> *>(arg)->push_back(length);
+            return UCS_OK;
+        };
+    peer.regAmCallback(::nixl::ucx::am_cb_op_t::NOTIF_STR, receive, &received);
+
+    struct : nixlBackendReqCallback {
+        void
+        completed(nixl_status_t status) override {
+            statuses.push_back(status);
+        }
+
+        std::vector<nixl_status_t> statuses;
+    } callback;
+
+    endpoint->markStale();
+    EXPECT_EQ(NIXL_ERR_REMOTE_DISCONNECT, endpoint->checkTxState());
+
+    // The send of a small notification completes at once, that of a large one in its callback
+    for (const size_t notif_size : {16, 1024 * 1024}) {
+        std::fill(dst.begin(), dst.end(), 'd');
+        received.clear();
+        callback.statuses.clear();
+        nixlUcxBackendReqH transfer(&worker);
+        transfer.setNotif(std::string(notif_size, 'n'));
+        transfer.setCallback(&callback);
+        transfer.init({}, *endpoint);
+
+        nixlUcxReq req;
+        const auto dst_addr = reinterpret_cast<uint64_t>(dst.data());
+        nixl_status_t status =
+            endpoint->write(src.data(), src_mem, dst_addr, rkey, src.size(), req);
+        ASSERT_EQ(NIXL_SUCCESS, transfer.append(status, req));
+        ASSERT_EQ(NIXL_SUCCESS, transfer.flush());
+
+        const auto deadline = std::chrono::steady_clock::now() + wait_timeout;
+        do {
+            peer.progress();
+            status = transfer.status();
+        } while (((status == NIXL_IN_PROG) || received.empty()) &&
+                 (std::chrono::steady_clock::now() < deadline));
+        EXPECT_EQ(NIXL_ERR_REMOTE_DISCONNECT, status);
+        EXPECT_EQ(std::vector{NIXL_ERR_REMOTE_DISCONNECT}, callback.statuses);
+        EXPECT_EQ(std::vector{notif_size}, received);
+        EXPECT_TRUE(src == dst);
+        transfer.release();
+    }
+
+    context.memDereg(src_mem);
+    context.memDereg(dst_mem);
 }
 #endif
 

@@ -202,7 +202,8 @@ protected:
                                                     std::exchange(notif_, {}),
                                                     UCP_AM_SEND_FLAG_EAGER,
                                                     notifStatus_,
-                                                    callback_);
+                                                    callback_,
+                                                    checkConnection());
         if (status != NIXL_IN_PROG) {
             notifStatus_->store(status);
         }

@@ -243,6 +243,11 @@ can go undetected instead of surfacing as an error.
 eligibility in the transport over changing this option in deployments that need remote failure
 reporting.
 
+Invalidating the metadata of a peer and loading it again creates a new connection, so the old
+connection of that peer becomes stale. Unless the mode is `none`, new operations on the old
+connection then return `NIXL_ERR_REMOTE_DISCONNECT`. The peer has to invalidate the metadata and
+load it again. It has to repeat this if `loadRemoteMD` or the next operation returns the same error.
+
 `ucx_vram_memtype_hint` controls the memory type NIXL passes to `ucp_mem_map` when registering
 VRAM. `auto` is the recommended default: it hints `ze-device` when the UCX context supports
 `ze-device` and none of `cuda`, `cuda-managed` or `rocm`, and otherwise leaves detection to UCX.
