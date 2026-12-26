@@ -15,6 +15,9 @@
  * limitations under the License.
  */
 #include "obj_test_base.h"
+#include <atomic>
+#include <future>
+#include <thread>
 
 namespace gtest::obj {
 /**
@@ -878,5 +881,280 @@ TEST_F(objExceptionFixture, QueryMemExceptionOnFirstCall) {
     EXPECT_EQ(status, NIXL_ERR_BACKEND);
     EXPECT_EQ(resp.size(), 2);
 }
+
+// ---------------------------------------------------------------------------
+// In-flight completion before terminal error reporting tests (issue #3046)
+// ---------------------------------------------------------------------------
+
+// Mock S3 client that lets tests complete individual queued callbacks in any
+// order without sleeps.
+class controlledMockS3Client : public mockS3Client {
+public:
+    std::function<void()>
+    takeCallback(size_t index) {
+        auto &callbacks = getPendingCallbacks();
+        return std::move(callbacks.at(index));
+    }
+
+    void
+    completeOne(size_t index) {
+        auto cb = takeCallback(index);
+        ASSERT_TRUE(cb);
+        cb();
+    }
+
+    void
+    clearCallbacks() {
+        getPendingCallbacks().clear();
+    }
+};
+
+class objErrorWaitFixture : public objTestBase, public testing::TestWithParam<nixl_xfer_op_t> {
+protected:
+    static constexpr size_t kBufSize = 256;
+
+    std::shared_ptr<controlledMockS3Client> mockClient_;
+    std::vector<std::vector<char>> buffers_;
+    std::vector<nixlBackendMD *> localMetadata_;
+    std::vector<nixlBackendMD *> remoteMetadata_;
+    nixl_meta_dlist_t localDescs_{DRAM_SEG};
+    nixl_meta_dlist_t remoteDescs_{OBJ_SEG};
+
+    void
+    SetUp() override {
+        mockClient_ = std::make_shared<controlledMockS3Client>();
+        mockS3Client_ = mockClient_;
+        initParams_.localAgent = "test-error-wait-agent";
+        initParams_.type = "OBJ";
+        initParams_.customParams = &customParams_;
+        initParams_.enableProgTh = false;
+        initParams_.pthrDelay = 0;
+        initParams_.syncMode = nixl_thread_sync_t::NIXL_THREAD_SYNC_RW;
+        objEngine_ = std::make_unique<nixlObjEngine>(&initParams_, mockClient_);
+    }
+
+    void
+    TearDown() override {
+        for (nixlBackendMD *md : localMetadata_) {
+            EXPECT_EQ(objEngine_->deregisterMem(md), NIXL_SUCCESS);
+        }
+        for (nixlBackendMD *md : remoteMetadata_) {
+            EXPECT_EQ(objEngine_->deregisterMem(md), NIXL_SUCCESS);
+        }
+    }
+
+    void
+    addObjects(const std::vector<std::string> &keys) {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            buffers_.emplace_back(kBufSize, 'Z');
+            nixlBlobDesc local_desc(
+                reinterpret_cast<uintptr_t>(buffers_.back().data()), kBufSize, 1, "");
+            nixlBlobDesc remote_desc(0, kBufSize, i + 2, keys[i]);
+            nixlBackendMD *local_md = nullptr;
+            nixlBackendMD *remote_md = nullptr;
+            ASSERT_EQ(objEngine_->registerMem(local_desc, DRAM_SEG, local_md), NIXL_SUCCESS);
+            ASSERT_EQ(objEngine_->registerMem(remote_desc, OBJ_SEG, remote_md), NIXL_SUCCESS);
+            localMetadata_.push_back(local_md);
+            remoteMetadata_.push_back(remote_md);
+            localDescs_.addDesc(nixlMetaDesc(local_desc.addr, kBufSize, local_desc.devId));
+            remoteDescs_.addDesc(nixlMetaDesc(0, kBufSize, remote_desc.devId));
+        }
+    }
+};
+
+/** @brief Wait for all in-flight objects when the first object fails immediately. */
+TEST_P(objErrorWaitFixture, EarlyFailureWaitsForRemainingObjects) {
+    addObjects({"err-first-0", "err-first-1", "err-first-2"});
+    mockClient_->setKeyOutcome("err-first-0", false);
+    mockClient_->setKeyOutcome("err-first-1", true);
+    mockClient_->setKeyOutcome("err-first-2", true);
+
+    nixlBackendReqH *handle = nullptr;
+    ASSERT_EQ(objEngine_->prepXfer(
+                  GetParam(), localDescs_, remoteDescs_, initParams_.localAgent, handle, nullptr),
+              NIXL_SUCCESS);
+    ASSERT_EQ(objEngine_->postXfer(
+                  GetParam(), localDescs_, remoteDescs_, initParams_.localAgent, handle, nullptr),
+              NIXL_IN_PROG);
+    ASSERT_EQ(mockClient_->getPendingCount(), 3u);
+
+    mockClient_->completeOne(0);
+    EXPECT_EQ(objEngine_->checkXfer(handle), NIXL_IN_PROG);
+
+    mockClient_->completeOne(1);
+    EXPECT_EQ(objEngine_->checkXfer(handle), NIXL_IN_PROG);
+
+    mockClient_->completeOne(2);
+    EXPECT_EQ(objEngine_->checkXfer(handle), NIXL_ERR_BACKEND);
+    // Repeated polls continue reporting the terminal error.
+    EXPECT_EQ(objEngine_->checkXfer(handle), NIXL_ERR_BACKEND);
+
+    if (GetParam() == NIXL_READ) {
+        EXPECT_EQ(buffers_[0], std::vector<char>(kBufSize, 'Z'));
+        expectReadPattern(buffers_[1]);
+        expectReadPattern(buffers_[2]);
+    }
+
+    EXPECT_EQ(objEngine_->releaseReqH(handle), NIXL_SUCCESS);
+}
+
+/** @brief Retain the error across out-of-order completion and wait for the last object. */
+TEST_P(objErrorWaitFixture, OutOfOrderFailureWaitsForAllObjects) {
+    addObjects({"ooo-0", "ooo-1", "ooo-2"});
+    mockClient_->setKeyOutcome("ooo-0", true);
+    mockClient_->setKeyOutcome("ooo-1", false);
+    mockClient_->setKeyOutcome("ooo-2", false);
+
+    nixlBackendReqH *handle = nullptr;
+    ASSERT_EQ(objEngine_->prepXfer(
+                  GetParam(), localDescs_, remoteDescs_, initParams_.localAgent, handle, nullptr),
+              NIXL_SUCCESS);
+    ASSERT_EQ(objEngine_->postXfer(
+                  GetParam(), localDescs_, remoteDescs_, initParams_.localAgent, handle, nullptr),
+              NIXL_IN_PROG);
+    ASSERT_EQ(mockClient_->getPendingCount(), 3u);
+
+    mockClient_->completeOne(1);
+    EXPECT_EQ(objEngine_->checkXfer(handle), NIXL_IN_PROG);
+
+    mockClient_->completeOne(2);
+    EXPECT_EQ(objEngine_->checkXfer(handle), NIXL_IN_PROG);
+
+    mockClient_->completeOne(0);
+    EXPECT_EQ(objEngine_->checkXfer(handle), NIXL_ERR_BACKEND);
+
+    EXPECT_EQ(objEngine_->releaseReqH(handle), NIXL_SUCCESS);
+}
+
+/** @brief Complete out of order without errors and return NIXL_SUCCESS only when all finish. */
+TEST_P(objErrorWaitFixture, DelayedOutOfOrderSuccess) {
+    addObjects({"ok-0", "ok-1", "ok-2"});
+    mockClient_->setSimulateSuccess(true);
+
+    nixlBackendReqH *handle = nullptr;
+    ASSERT_EQ(objEngine_->prepXfer(
+                  GetParam(), localDescs_, remoteDescs_, initParams_.localAgent, handle, nullptr),
+              NIXL_SUCCESS);
+    ASSERT_EQ(objEngine_->postXfer(
+                  GetParam(), localDescs_, remoteDescs_, initParams_.localAgent, handle, nullptr),
+              NIXL_IN_PROG);
+    ASSERT_EQ(mockClient_->getPendingCount(), 3u);
+
+    mockClient_->completeOne(2);
+    EXPECT_EQ(objEngine_->checkXfer(handle), NIXL_IN_PROG);
+
+    mockClient_->completeOne(0);
+    EXPECT_EQ(objEngine_->checkXfer(handle), NIXL_IN_PROG);
+
+    mockClient_->completeOne(1);
+    EXPECT_EQ(objEngine_->checkXfer(handle), NIXL_SUCCESS);
+
+    if (GetParam() == NIXL_READ) {
+        for (const auto &buf : buffers_) {
+            expectReadPattern(buf);
+        }
+    }
+
+    EXPECT_EQ(objEngine_->releaseReqH(handle), NIXL_SUCCESS);
+}
+
+/** @brief Reposting a handle after a failed transfer resets the saved error state. */
+TEST_P(objErrorWaitFixture, RepostAfterFailureResetsError) {
+    addObjects({"repost-0", "repost-1"});
+    mockClient_->setKeyOutcome("repost-0", false);
+    mockClient_->setKeyOutcome("repost-1", true);
+
+    nixlBackendReqH *handle = nullptr;
+    ASSERT_EQ(objEngine_->prepXfer(
+                  GetParam(), localDescs_, remoteDescs_, initParams_.localAgent, handle, nullptr),
+              NIXL_SUCCESS);
+    ASSERT_EQ(objEngine_->postXfer(
+                  GetParam(), localDescs_, remoteDescs_, initParams_.localAgent, handle, nullptr),
+              NIXL_IN_PROG);
+
+    mockClient_->completeOne(0);
+    EXPECT_EQ(objEngine_->checkXfer(handle), NIXL_IN_PROG);
+    mockClient_->completeOne(1);
+    EXPECT_EQ(objEngine_->checkXfer(handle), NIXL_ERR_BACKEND);
+    mockClient_->clearCallbacks();
+
+    // Repost with all objects succeeding.
+    mockClient_->setKeyOutcome("repost-0", true);
+    mockClient_->setKeyOutcome("repost-1", true);
+    ASSERT_EQ(objEngine_->postXfer(
+                  GetParam(), localDescs_, remoteDescs_, initParams_.localAgent, handle, nullptr),
+              NIXL_IN_PROG);
+    EXPECT_EQ(objEngine_->checkXfer(handle), NIXL_IN_PROG);
+    mockClient_->completeOne(0);
+    EXPECT_EQ(objEngine_->checkXfer(handle), NIXL_IN_PROG);
+    mockClient_->completeOne(1);
+    EXPECT_EQ(objEngine_->checkXfer(handle), NIXL_SUCCESS);
+
+    EXPECT_EQ(objEngine_->releaseReqH(handle), NIXL_SUCCESS);
+}
+
+/** @brief Keep returning NIXL_IN_PROG while a delayed background callback still uses buffers. */
+TEST_P(objErrorWaitFixture, DelayedBackgroundCompletionDoesNotUseBufferAfterTerminalStatus) {
+    addObjects({"bg-fail", "bg-slow"});
+    mockClient_->setKeyOutcome("bg-fail", false);
+    mockClient_->setKeyOutcome("bg-slow", true);
+
+    nixlBackendReqH *handle = nullptr;
+    ASSERT_EQ(objEngine_->prepXfer(
+                  GetParam(), localDescs_, remoteDescs_, initParams_.localAgent, handle, nullptr),
+              NIXL_SUCCESS);
+    ASSERT_EQ(objEngine_->postXfer(
+                  GetParam(), localDescs_, remoteDescs_, initParams_.localAgent, handle, nullptr),
+              NIXL_IN_PROG);
+    ASSERT_EQ(mockClient_->getPendingCount(), 2u);
+
+    auto slow_cb = mockClient_->takeCallback(1);
+    ASSERT_TRUE(slow_cb);
+
+    std::promise<void> release_slow;
+    std::shared_future<void> release_future = release_slow.get_future().share();
+    std::promise<void> slow_started;
+    std::atomic<bool> slow_done{false};
+
+    std::thread slow_worker(
+        [slow_cb = std::move(slow_cb), release_future, &slow_started, &slow_done]() {
+            slow_started.set_value();
+            release_future.wait();
+            slow_cb();
+            slow_done.store(true, std::memory_order_release);
+        });
+
+    slow_started.get_future().wait();
+    // First object fails while the second callback is still blocked on slow_worker.
+    mockClient_->completeOne(0);
+    nixl_status_t status = objEngine_->checkXfer(handle);
+    EXPECT_EQ(status, NIXL_IN_PROG);
+
+    release_slow.set_value();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (status == NIXL_IN_PROG && std::chrono::steady_clock::now() < deadline) {
+        status = objEngine_->checkXfer(handle);
+        if (status == NIXL_IN_PROG) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    slow_worker.join();
+    EXPECT_TRUE(slow_done.load(std::memory_order_acquire));
+    EXPECT_EQ(status, NIXL_ERR_BACKEND);
+
+    if (GetParam() == NIXL_READ) {
+        expectReadPattern(buffers_[1]);
+    }
+
+    EXPECT_EQ(objEngine_->releaseReqH(handle), NIXL_SUCCESS);
+}
+
+INSTANTIATE_TEST_SUITE_P(ObjErrorWaitTests,
+                         objErrorWaitFixture,
+                         testing::Values(NIXL_READ, NIXL_WRITE),
+                         [](const testing::TestParamInfo<nixl_xfer_op_t> &info) {
+                             return info.param == NIXL_READ ? "Read" : "Write";
+                         });
 
 } // namespace gtest::obj

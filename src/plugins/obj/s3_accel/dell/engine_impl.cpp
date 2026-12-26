@@ -137,6 +137,8 @@ public:
     std::vector<obsObjTransferRequestH> reqs_;
     /// Futures for tracking completion status
     std::vector<std::future<nixl_status_t>> statusFutures_;
+    /// First error observed while waiting for all in-flight futures to finish
+    nixl_status_t firstError_ = NIXL_SUCCESS;
 
     /**
      * Default constructor.
@@ -150,32 +152,34 @@ public:
 
     /**
      * Get the overall status of all transfer requests.
-     * Checks completion of all futures and returns the first error encountered,
-     * or NIXL_SUCCESS if all complete successfully, or NIXL_IN_PROG if any are pending.
+     * Reaps ready futures, retains the first error encountered, and keeps
+     * returning NIXL_IN_PROG until every in-flight operation finishes so caller
+     * buffers are not reused or unmapped while transfers are still active.
      *
-     * @return Overall transfer status
+     * @return NIXL_IN_PROG if any are pending, first error seen if any failed,
+     *         or NIXL_SUCCESS if all complete successfully
      */
     nixl_status_t
     getOverallStatus() {
-        bool has_pending = false;
-        auto it = statusFutures_.begin();
-        while (it != statusFutures_.end()) {
+        auto write_it = statusFutures_.begin();
+        for (auto it = statusFutures_.begin(); it != statusFutures_.end(); ++it) {
             if (it->wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
                 auto current_status = it->get();
-                if (current_status != NIXL_SUCCESS) {
-                    statusFutures_.clear();
-                    return current_status;
+                if (current_status != NIXL_SUCCESS && firstError_ == NIXL_SUCCESS) {
+                    firstError_ = current_status;
                 }
-                it = statusFutures_.erase(it);
             } else {
-                ++it;
-                has_pending = true;
+                if (write_it != it) {
+                    *write_it = std::move(*it);
+                }
+                ++write_it;
             }
         }
-        if (has_pending) {
+        statusFutures_.erase(write_it, statusFutures_.end());
+        if (!statusFutures_.empty()) {
             return NIXL_IN_PROG;
         }
-        return NIXL_SUCCESS;
+        return firstError_;
     }
 };
 
@@ -552,6 +556,9 @@ S3DellObsObjEngineImpl::postXfer(const nixl_xfer_op_t &operation,
     }
 
     nixlObsObjBackendReqH *req_h = static_cast<nixlObsObjBackendReqH *>(handle);
+    if (req_h->statusFutures_.empty()) {
+        req_h->firstError_ = NIXL_SUCCESS;
+    }
 
     for (const auto &req : req_h->reqs_) {
 

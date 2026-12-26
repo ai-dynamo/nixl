@@ -61,26 +61,32 @@ public:
     ~nixlObjBackendReqH() = default;
 
     std::vector<std::future<nixl_status_t>> statusFutures_;
+    nixl_status_t firstError_ = NIXL_SUCCESS;
 
     nixl_status_t
     getOverallStatus() {
-        // Iterate front-to-back to detect failures in earlier futures even if
-        // later futures are not yet ready. This ensures we return errors as
-        // soon as they occur rather than waiting for all futures to complete.
-        auto it = statusFutures_.begin();
-        while (it != statusFutures_.end()) {
+        // Reap ready futures in one pass, retain the first error, and keep
+        // returning NIXL_IN_PROG until every in-flight operation finishes so
+        // caller buffers are not reused or unmapped while transfers are active.
+        auto write_it = statusFutures_.begin();
+        for (auto it = statusFutures_.begin(); it != statusFutures_.end(); ++it) {
             if (it->wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
                 auto current_status = it->get();
-                if (current_status != NIXL_SUCCESS) {
-                    statusFutures_.clear();
-                    return current_status;
+                if (current_status != NIXL_SUCCESS && firstError_ == NIXL_SUCCESS) {
+                    firstError_ = current_status;
                 }
-                it = statusFutures_.erase(it);
             } else {
-                return NIXL_IN_PROG;
+                if (write_it != it) {
+                    *write_it = std::move(*it);
+                }
+                ++write_it;
             }
         }
-        return NIXL_SUCCESS;
+        statusFutures_.erase(write_it, statusFutures_.end());
+        if (!statusFutures_.empty()) {
+            return NIXL_IN_PROG;
+        }
+        return firstError_;
     }
 };
 
@@ -297,6 +303,9 @@ DefaultObjEngineImpl::postXfer(const nixl_xfer_op_t &operation,
         return NIXL_ERR_INVALID_PARAM;
     }
     nixlObjBackendReqH *req_h = static_cast<nixlObjBackendReqH *>(handle);
+    if (req_h->statusFutures_.empty()) {
+        req_h->firstError_ = NIXL_SUCCESS;
+    }
 
     for (int i = 0; i < local.descCount(); ++i) {
         const auto &local_desc = local[i];
