@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from math import lcm
 from typing import Optional
 
 from models.model_config import ModelConfig
@@ -115,7 +116,7 @@ class NIXLBench:
             start_batch_size (int, optional): Starting batch size. Defaults to 1.
             start_block_size (int, optional): Starting block size. Defaults to 4096.
             target_seg_type (str, optional): Type of target segment. Defaults to "DRAM".
-            total_buffer_size (int, optional): Total buffer size. Defaults to 8589934592.
+            total_buffer_size (int, optional): Explicit process buffer size in bytes.
             warmup_iter (int, optional): Number of warmup iterations. Defaults to 100.
             worker_type (str, optional): Type of worker. Defaults to "nixl".
             gds_mt_num_threads (int, optional): Number of threads for GDS_MT plugin. Defaults to 1.
@@ -164,7 +165,12 @@ class NIXLBench:
         self.start_batch_size = start_batch_size
         self.start_block_size = start_block_size
         self.target_seg_type = target_seg_type
-        self.total_buffer_size = total_buffer_size
+        self._requested_buffer_size = total_buffer_size
+        self.total_buffer_size = (
+            self.defaults()["total_buffer_size"]
+            if total_buffer_size is None
+            else total_buffer_size
+        )
         self.warmup_iter = warmup_iter
         self.worker_type = worker_type
         self.gds_mt_num_threads = gds_mt_num_threads
@@ -183,7 +189,6 @@ class NIXLBench:
         self.obj_ca_bundle = obj_ca_bundle
         self.large_blk_iter_ftr = large_blk_iter_ftr
         self.recreate_xfer = recreate_xfer
-        self._override_defaults()
 
     def set_io_size(self, io_size: int):
         self.start_block_size = io_size
@@ -307,17 +312,44 @@ class NIXLBench:
         self.max_batch_size = batch_size
 
     def configure_buffer_size(self):
-        self.total_buffer_size = self.max_batch_size * self.max_block_size
-
-    def _override_defaults(self):
-        """
-        Set default values for parameters that were not explicitly provided.
-
-        This method is called during initialization to ensure all required
-        parameters have valid values before running benchmarks.
-        """
-        if self.total_buffer_size is None:
-            self.total_buffer_size = 8589934592
+        """Fit one batch in each device/thread partition on both sides."""
+        initiators, targets = self.num_initiator_dev, self.num_target_dev
+        if min(initiators, targets, self.num_threads) < 1:
+            raise ValueError("Device and thread counts must be positive")
+        storage = self.backend.upper() in {"GDS", "GDS_MT", "POSIX", "HF3FS", "OBJ"}
+        # Match nixlbench's single storage initiator in pairwise SG mode.
+        if (
+            self.scheme == "pairwise"
+            and self.mode == "SG"
+            and self.initiator_seg_type == "VRAM"
+            and storage
+            and self.device_list == "all"
+        ):
+            initiators = 1
+        batch_bytes = self.max_batch_size * self.max_block_size
+        partitions = max(initiators, targets)
+        # getStrideScheme divides the initiator partition once more on the
+        # receiving side of manytoone. Never allocate that quadratic size implicitly.
+        receiver_split = not storage and self.scheme == "manytoone" and initiators > 1
+        if receiver_split:
+            partitions = max(partitions, initiators * initiators)
+        minimum = batch_bytes * partitions * self.num_threads
+        alignment = lcm(initiators, targets) * self.num_threads
+        minimum = (minimum + alignment - 1) // alignment * alignment
+        size = self._requested_buffer_size
+        if size is None:
+            if receiver_split:
+                raise ValueError(
+                    "manytoone needs separate receiver regions. "
+                    f"Set --total_buffer_size to at least {minimum} bytes."
+                )
+            size = minimum
+        elif size < minimum or size % alignment:
+            raise ValueError(
+                f"--total_buffer_size={size} must be at least {minimum} bytes "
+                f"and divisible by {alignment}"
+            )
+        self.total_buffer_size = size
 
     def _params(self):
         """

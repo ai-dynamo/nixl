@@ -316,12 +316,11 @@ def plan_command(model, model_config, model_configs, format, **kwargs):
             batch_size = get_batch_size(model_arch, model_configuration, io_size)
             isl_nixl_bench.set_io_size(io_size)
             isl_nixl_bench.set_batch_size(batch_size)
-            isl_nixl_bench.configure_buffer_size()
-
             isl_nixl_bench.configure_scheme(direction="isl")
             isl_nixl_bench.configure_segment_type(
                 kwargs.get("backend"), kwargs.get("source"), kwargs.get("destination")
             )
+            isl_nixl_bench.configure_buffer_size()
 
             # Generate plan
             plan = isl_nixl_bench.plan(format=format)
@@ -419,12 +418,11 @@ def profile_command(model, model_config, **kwargs):
     batch_size = get_batch_size(model_arch, model_configuration, io_size)
     nixl_bench.set_io_size(io_size)
     nixl_bench.set_batch_size(batch_size)
-    nixl_bench.configure_buffer_size()
-
     nixl_bench.configure_scheme(direction="isl")
     nixl_bench.configure_segment_type(
         kwargs.get("backend"), kwargs.get("source"), kwargs.get("destination")
     )
+    nixl_bench.configure_buffer_size()
     separator = "=" * 80
 
     click.echo(f"Model Config: {model_config}")

@@ -350,7 +350,7 @@ These arguments are used by both `plan` and `profile` commands:
 | `--mode` | Process mode [SG (Single GPU per proc), MG (Multi GPU per proc)] (default: SG) |
 | `--op_type` | Operation type [READ, WRITE] (default: WRITE) |
 | `--check_consistency` | Enable consistency checking |
-| `--total_buffer_size` | Total buffer size in bytes (default: 8GiB) |
+| `--total_buffer_size` | Process buffer size in bytes. By default, fit one batch per device and thread on both sides. An explicit size must fit those batches and divide evenly across the device and thread partitions on both sides. For multi-initiator network `manytoone`, specify this size explicitly to account for the receiver stride. |
 | `--recreate_xfer` | Recreate xfer for every iteration (default: false for all backends, true for GUSLI) |
 | `--start_block_size` | Starting block size in bytes (default: 4KiB) |
 | `--max_block_size` | Maximum block size in bytes (default: 64MiB) |
