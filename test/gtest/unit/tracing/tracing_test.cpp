@@ -2161,6 +2161,28 @@ TEST(Tracing, TraceableRecordsAnEventWithSeveralAttributes) {
     }
 }
 
+TEST(Tracing, TraceableRecordsAnEventWithAttributesFromASpan) {
+    CallLog a, b;
+    const auto tracer = makeMockTracer(a, b, 1.0);
+    const nixl::trace::Traceable traced(tracer.get(),
+                                        {testContext(0x48), nixl::trace::RequestId{0x4848}});
+    const std::vector<nixl::trace::Attribute> attrs{
+        {nixl::trace::AttributeKey::NixlStatus, NIXL_ERR_REMOTE_DISCONNECT},
+        {nixl::trace::AttributeKey::NixlBackendStatusCode, std::int64_t{-25}}};
+
+    traced.trace(nixl::trace::Record::XferError, attrs);
+
+    for (const CallLog *log : {&a, &b}) {
+        ASSERT_EQ(log->emittedEvents.size(), 1u);
+        EXPECT_EQ(log->emittedEvents[0].name, "nixl::xfer.error");
+        EXPECT_EQ(log->emittedEvents[0].attrs,
+                  (attr_list_t{{"nixl.xfer_request_id", std::int64_t{0x4848}},
+                               {"nixl.xfer_execution", std::int64_t{0}},
+                               {"nixl.status", std::int64_t{NIXL_ERR_REMOTE_DISCONNECT}},
+                               {"nixl.backend_status_code", std::int64_t{-25}}}));
+    }
+}
+
 TEST(Tracing, TraceableRecordsOnlyWhenSampledWithATracer) {
     CallLog a, b;
     const auto tracer = makeMockTracer(a, b, 1.0);
