@@ -735,7 +735,7 @@ def test_no_backend_with_rocm_detected(env):
     set_rocm_install(env, "10.2.0")
     with pytest.raises(ImportError) as excinfo:
         selected_backend()
-    _assert_no_backend(excinfo, ["nixl_rocm", "nixl_cu13"])
+    _assert_no_backend(excinfo, ["nixl_rocm10_2", "nixl_rocm", "nixl_cu13"])
 
 
 def test_broken_backend_is_not_masked_by_fallback(env):
