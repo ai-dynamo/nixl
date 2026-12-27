@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string_view>
 #include <type_traits>
 
@@ -76,6 +77,9 @@ private:
     ucp_ep_h eph_{nullptr};
     std::atomic<nixl::ucx::ep_state_t> state_{nixl::ucx::ep_state_t::CONNECTED};
     const uint32_t closeFlags_;
+    // Keeps cancel() from closing the endpoint under a notification, which a progress
+    // thread can send without the agent lock
+    mutable std::shared_mutex cancelMutex_;
 
     nixl_status_t
     disconnect();
@@ -100,6 +104,21 @@ public:
     checkTxState() const noexcept {
         return nixl::ucx::toNixlStatus(state_);
     }
+
+    [[nodiscard]] bool
+    isCanceled() const noexcept {
+        return state_ == nixl::ucx::ep_state_t::CANCELED;
+    }
+
+    /**
+     * @brief Force close a connected endpoint, which cancels every request on it
+     *
+     * UCX completes each request only once it no longer uses the buffers of that request.
+     * It does not wait for that. The endpoint must not be in use by another thread, except
+     * for sendAm(), and accepts no request afterwards.
+     */
+    void
+    cancel();
 
     nixlUcxEp(ucp_worker_h worker, void *addr, ucp_err_handling_mode_t err_handling_mode);
     ~nixlUcxEp();

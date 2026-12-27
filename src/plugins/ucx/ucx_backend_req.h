@@ -56,6 +56,7 @@ public:
         conn_ = conn;
         ep_ = &ep;
         error_.store(NIXL_SUCCESS, std::memory_order_relaxed);
+        canceled_.store(false, std::memory_order_relaxed);
         state_.store(state::pending, std::memory_order_relaxed);
         if (notif_.empty()) {
             notifStatus_.reset();
@@ -168,6 +169,14 @@ public:
         reset();
     }
 
+    // Only starts the cancellation: status() stays in progress until every UCX request ended
+    virtual void
+    cancel() {
+        NIXL_ASSERT(ep_ != nullptr);
+        canceled_.store(true, std::memory_order_release);
+        conn_->getEp(getWorkerId())->cancel();
+    }
+
     [[nodiscard]] virtual nixl_status_t
     status() {
         // The requests are freed only once the notification or the callback was delivered
@@ -209,6 +218,11 @@ public:
     }
 
 protected:
+    [[nodiscard]] const ucx_connection_ptr_t &
+    getConn() const noexcept {
+        return conn_;
+    }
+
     void
     setWorker(nixlUcxWorker *worker) {
         NIXL_ASSERT(worker_ == nullptr || worker == nullptr);
@@ -408,6 +422,9 @@ private:
     [[nodiscard]] nixl_status_t
     checkConnection(const nixl_status_t status = NIXL_SUCCESS) const {
         NIXL_ASSERT(ep_ != nullptr);
+        if (canceled_.load(std::memory_order_acquire) && ep_->isCanceled()) {
+            return NIXL_ERR_CANCELED;
+        }
         const nixl_status_t conn_status = ep_->checkTxState();
         return (conn_status != NIXL_SUCCESS) ? conn_status : status;
     }
@@ -416,6 +433,8 @@ private:
     std::optional<nixl::ucx::sglXfer> sgl_;
 #endif
 
+    // Set by cancel(), read by the thread that completes the transfer
+    std::atomic<bool> canceled_{false};
     // Keeps the connection (which owns the endpoint) alive for the lifetime
     // of the request handle.
     ucx_connection_ptr_t conn_;

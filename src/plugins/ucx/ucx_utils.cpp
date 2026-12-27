@@ -206,7 +206,8 @@ nixlUcxEp::err_cb(ucp_ep_h ucp_ep, ucs_status_t status) {
                << ucs_status_string(status) << ")";
 
     NIXL_ASSERT(eph_ == ucp_ep);
-    state_ = nixl::ucx::ep_state_t::FAILED;
+    auto expected = nixl::ucx::ep_state_t::CONNECTED;
+    state_.compare_exchange_strong(expected, nixl::ucx::ep_state_t::FAILED);
 }
 
 namespace {
@@ -244,9 +245,33 @@ nixlUcxEp::disconnect() {
         ucp_request_free(request);
         return NIXL_SUCCESS;
     }
+    case nixl::ucx::ep_state_t::CANCELED:
+        // Already closed by cancel()
+        return NIXL_SUCCESS;
     }
     NIXL_FATAL << "Invalid endpoint state: " << current_state;
     std::terminate();
+}
+
+void
+nixlUcxEp::cancel() {
+    NIXL_ASSERT(closeFlags_ == UCP_EP_CLOSE_FLAG_FORCE);
+    {
+        const std::lock_guard lock(cancelMutex_);
+        auto expected = nixl::ucx::ep_state_t::CONNECTED;
+        if (!state_.compare_exchange_strong(expected, nixl::ucx::ep_state_t::CANCELED)) {
+            // UCX already cancels the requests of a failed endpoint
+            return;
+        }
+    }
+
+    NIXL_DEBUG << "ep " << eph_ << ": force closing to cancel its requests";
+    const ucs_status_ptr_t request = ucpEpClose(eph_, UCP_EP_CLOSE_FLAG_FORCE);
+    if (UCS_PTR_IS_PTR(request)) {
+        ucp_request_free(request);
+    } else if (UCS_PTR_IS_ERR(request)) {
+        NIXL_ERROR << "Failed to force close ep: " << ucs_status_string(UCS_PTR_STATUS(request));
+    }
 }
 
 nixlUcxEp::nixlUcxEp(ucp_worker_h worker, void *addr, ucp_err_handling_mode_t err_handling_mode)
@@ -317,6 +342,12 @@ nixlUcxEp::sendAm(nixl::ucx::am_cb_op_t msg_id,
                   uint32_t flags,
                   std::shared_ptr<nixl::ucx::amSendStatus> send_status,
                   nixlBackendReqCallback *callback) const {
+    // Do not wait: the caller can hold the UCX worker lock that cancel() needs
+    const std::shared_lock lock(cancelMutex_, std::try_to_lock);
+    if (!lock) {
+        return NIXL_ERR_REMOTE_DISCONNECT;
+    }
+
     const nixl_status_t status = checkTxState();
     if (status != NIXL_SUCCESS) {
         // The endpoint is already in a failed state (e.g. the peer disconnected),
@@ -454,6 +485,11 @@ nixlUcxEp::estimateCost(size_t size,
                         std::chrono::microseconds &duration,
                         std::chrono::microseconds &err_margin,
                         nixl_cost_t &method) {
+    const nixl_status_t state = checkTxState();
+    if (state != NIXL_SUCCESS) {
+        return state;
+    }
+
     ucp_ep_evaluate_perf_param_t params = {
         .field_mask = UCP_EP_PERF_PARAM_FIELD_MESSAGE_SIZE,
         .message_size = size,

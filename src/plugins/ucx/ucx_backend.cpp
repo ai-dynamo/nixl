@@ -87,6 +87,14 @@ rawDescsCapability(const nixl_b_params_t *custom_params,
         nixl_backend_capability_t::NONE;
 }
 
+// Canceling force closes the endpoint, which UCX only allows with error handling
+[[nodiscard]] nixl_backend_capability_t
+cancelCapability(const nixl_b_params_t *custom_params) {
+    return (errHandlingModeFromParams(custom_params) != UCP_ERR_HANDLING_MODE_NONE) ?
+        nixl_backend_capability_t::XFER_CANCEL :
+        nixl_backend_capability_t::NONE;
+}
+
 /**
  * @brief Device API from params, disabled by device_api=none
  */
@@ -160,7 +168,7 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
                             nixl_backend_capability_t::TRACE_CONTEXT |
                             nixl_backend_capability_t::NOTIF_CALLBACK |
                             rawDescsCapability(init_params.customParams, required_device_type) |
-                            extra_capabilities),
+                            cancelCapability(init_params.customParams) | extra_capabilities),
       requiredDeviceType_(required_device_type),
       errHandlingMode_(errHandlingModeFromParams(init_params.customParams)),
       sharedWorkerIndex_(1),
@@ -784,6 +792,11 @@ nixl_status_t nixlUcxEngine::releaseReqH(nixlBackendReqH* handle) const
     delete int_handle;
 
     return NIXL_SUCCESS;
+}
+
+void
+nixlUcxEngine::cancelXfer(nixlBackendReqH *handle) const {
+    static_cast<nixlUcxBackendReqH *>(handle)->cancel();
 }
 
 unsigned

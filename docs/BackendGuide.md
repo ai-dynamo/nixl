@@ -226,6 +226,14 @@ plugin is loaded. An invalid value is logged and ignored.
 Agents that connect to each other must use the same `ucx_error_handling_mode`. UCX rejects
 endpoints whose error handling modes differ, so set `failover` on all of them.
 
+The UCX backend reports `XFER_CANCEL` unless `ucx_error_handling_mode` is `none`. UCX cannot cancel
+a single READ or WRITE, so cancelXfer() force closes the endpoint of the transfer. Every other
+transfer and notification on that endpoint fails with `NIXL_ERR_REMOTE_DISCONNECT`, and the agent
+must invalidate and load the metadata of the peer again before the next transfer. The canceled
+transfer reports `NIXL_ERR_CANCELED` once UCX no longer uses its local buffers. For a WRITE, data
+that was already sent can still arrive at the peer after that. Release the remote memory views of
+the peer before canceling.
+
 `ucx_error_handling_mode` affects UCP transport lane selection, not only error reporting.
 NIXL creates endpoints with `err_mode` set from this option, and UCP only selects lanes whose
 transport advertises peer failure support. A transport that does not advertise it is therefore

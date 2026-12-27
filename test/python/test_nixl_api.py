@@ -1007,12 +1007,15 @@ def test_cancel_xfer_handle_returns_nothing(backend_name):
     with _xfer_handle(backend_name) as (agent, handle):
         state = agent.transfer(handle)
         if state == "PROC":
-            # No plugin cancels yet, so the transfer still completes.
+            # The transfer can still complete, or the backend cannot cancel.
             assert agent.cancel_xfer_handle(handle) is None
+            final_states = ("DONE", "ERR")
+        else:
+            final_states = ("DONE",)
         deadline = time.monotonic() + 5
         while state == "PROC" and time.monotonic() < deadline:
             state = agent.check_xfer_state(handle)
-        assert state == "DONE"
+        assert state in final_states
         agent.release_xfer_handle(handle)
         with pytest.raises(bindings.nixlInvalidParamError):
             agent.cancel_xfer_handle(handle)

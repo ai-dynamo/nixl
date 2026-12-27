@@ -163,6 +163,7 @@ private:
 struct nixlUcxBackendSharedState {
     std::atomic<nixl_status_t> status;
     std::atomic<size_t> pendingReqs;
+    std::atomic<bool> canceled{false};
     std::string notif;
     std::mutex callbackMutex;
     nixlBackendReqCallback *callback = nullptr;
@@ -192,8 +193,12 @@ nixlUcxChunkBackendReqH::getSgl() noexcept {
 #endif
 
 void
-nixlUcxChunkBackendReqH::complete(const nixl_status_t status) {
+nixlUcxChunkBackendReqH::complete(nixl_status_t status) {
     NIXL_ASSERT(sharedState_.get() != nullptr);
+    if ((status == NIXL_ERR_REMOTE_DISCONNECT) &&
+        sharedState_->canceled.load(std::memory_order_acquire)) {
+        status = NIXL_ERR_CANCELED;
+    }
     if (status != NIXL_SUCCESS) {
         nixl_status_t expected = NIXL_SUCCESS;
         sharedState_->status.compare_exchange_strong(expected, status);
@@ -273,6 +278,7 @@ public:
         NIXL_ASSERT(sharedState_->finalized);
         sharedState_->finalized = false;
         sharedState_->status.store(NIXL_SUCCESS);
+        sharedState_->canceled.store(false);
         sharedState_->pendingReqs.store(getNumChunks());
     }
 
@@ -305,6 +311,13 @@ public:
     setCallback(nixlBackendReqCallback *callback) override {
         const std::lock_guard lock(sharedState_->callbackMutex);
         sharedState_->callback = callback;
+    }
+
+    void
+    cancel() override {
+        // Each chunk runs on the endpoint of its dedicated worker
+        sharedState_->canceled.store(true, std::memory_order_release);
+        getConn()->cancel();
     }
 
     void

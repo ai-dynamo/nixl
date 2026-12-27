@@ -142,6 +142,7 @@ if ucx_dep.found() and is_variable('ucx_backend_interface')
     if nixl_trace_enabled
         gtest_sources += 'ucx_trace_context_test.cpp'
     endif
+    gtest_sources += 'ucx_request_cancel_test.cpp'
     gtest_sources += 'ucx_request_release_test.cpp'
     gtest_sources += 'ucx_request_drain_test.cpp'
     gtest_sources += 'ucx_notif_test.cpp'
