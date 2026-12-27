@@ -164,6 +164,14 @@ nixlTelemetry::~nixlTelemetry() {
         NIXL_DEBUG << "Failed to cancel telemetry write timer: " << e.what();
         // continue anyway since it's not critical
     }
+
+    // The export thread is gone; export what was staged since its last run.
+    try {
+        flushPendingEvents();
+    }
+    catch (const std::exception &e) {
+        NIXL_WARN << "Failed to export the remaining telemetry events: " << e.what();
+    }
 }
 
 namespace {

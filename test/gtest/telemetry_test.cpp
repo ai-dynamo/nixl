@@ -471,6 +471,30 @@ TEST_F(telemetryTest, TransferBytesTracking) {
     envHelper_.popVar();
 }
 
+// Events staged after the last periodic export must still reach the exporter when
+// the telemetry owner is destroyed.
+TEST_F(telemetryTest, DestructorExportsStagedEvents) {
+    // Longer than the test, so only the destructor can export.
+    envHelper_.addVar(TELEMETRY_RUN_INTERVAL_VAR, "3600000");
+    {
+        nixlTelemetry telemetry(testFile_, "BUFFER");
+        telemetry.updateTxBytes(1024);
+        telemetry.updateRxBytes(2048);
+    }
+    envHelper_.popVar();
+
+    const auto path = testDir_.string() + "/" + testFile_;
+    sharedRingBuffer<nixlTelemetryEvent> buffer(path, false, TELEMETRY_VERSION);
+    ASSERT_EQ(buffer.size(), 2);
+    nixlTelemetryEvent event;
+    ASSERT_TRUE(buffer.pop(event));
+    EXPECT_EQ(event.eventType_, nixl_telemetry_event_type_t::AGENT_TX_BYTES);
+    EXPECT_EQ(event.value_, 1024);
+    ASSERT_TRUE(buffer.pop(event));
+    EXPECT_EQ(event.eventType_, nixl_telemetry_event_type_t::AGENT_RX_BYTES);
+    EXPECT_EQ(event.value_, 2048);
+}
+
 // addXferStats RX branch (is_write == false): covers the AGENT_RX_BYTES /
 // AGENT_RX_REQUESTS_NUM mapping that TransferBytesTracking (write path) does not.
 TEST_F(telemetryTest, AddXferStatsRxBranch) {
