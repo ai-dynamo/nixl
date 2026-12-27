@@ -234,10 +234,13 @@ nixlUcxChunkBackendReqH::getSgl() noexcept {
 void
 nixlUcxChunkBackendReqH::publishFailure(nixl_status_t status, ucs_status_t failure) noexcept {
     nixl_status_t published = NIXL_SUCCESS;
-    if (sharedState_->status.compare_exchange_strong(published, status)) {
-        sharedState_->failure.store(failure, std::memory_order_relaxed);
-    } else if ((published == NIXL_ERR_BACKEND) && (status == NIXL_ERR_REMOTE_DISCONNECT)) {
+    if (!sharedState_->status.compare_exchange_strong(published, status) &&
+        (published == NIXL_ERR_BACKEND) && (status == NIXL_ERR_REMOTE_DISCONNECT)) {
         sharedState_->status.compare_exchange_strong(published, status);
+    }
+    if (failure != UCS_OK) {
+        ucs_status_t recorded = UCS_OK;
+        sharedState_->failure.compare_exchange_strong(recorded, failure, std::memory_order_relaxed);
     }
 }
 
@@ -270,7 +273,6 @@ nixlUcxChunkBackendReqH::status() {
     const nixl_status_t status = sharedState_->status.load();
     const nixl_status_t ret = nixlUcxBackendReqH::status();
     if (ret == NIXL_ERR_REMOTE_DISCONNECT) {
-        publishFailure(ret, failure());
         return ret;
     }
     if (status != NIXL_SUCCESS) {
