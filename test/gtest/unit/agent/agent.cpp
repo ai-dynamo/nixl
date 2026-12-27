@@ -1262,7 +1262,7 @@ namespace agent {
         }
     };
 
-    // A local backend without notifications: a remote backend must support them
+    // A local backend without notifications.
     class noNotifRecorderTracingAgentFixture : public sampledRecorderTracingAgentFixture {
     protected:
         void
@@ -1861,6 +1861,32 @@ namespace agent {
         ASSERT_EQ(agent_->registerNotifCallback("prefix:", std::make_shared<ignoreNotifs>()),
                   NIXL_SUCCESS);
         EXPECT_EQ(warning.count(), 0u);
+    }
+
+    TEST_F(singleAgentSessionFixture, RemoteBackendWithoutNotifications) {
+        auto &engine = agent_helper_->getGMockEngine();
+        ON_CALL(engine, supportsLocal()).WillByDefault(testing::Return(false));
+        ON_CALL(engine, capabilities())
+            .WillByDefault(testing::Return(nixl_backend_capability_t::NONE));
+        EXPECT_CALL(engine, getConnInfo).Times(1);
+        EXPECT_CALL(engine, getNotifs).Times(0);
+        EXPECT_CALL(engine, genNotif).Times(0);
+        nixl_b_params_t params;
+        nixlBackendH *backend = nullptr;
+        ASSERT_EQ(agent_helper_->createBackendWithGMock(params, backend), NIXL_SUCCESS);
+        EXPECT_EQ(agent_->getBackendCapabilities(backend), nixl_backend_capability_t::REMOTE);
+
+        nixl_notifs_t notifs;
+        EXPECT_EQ(agent_->getNotifs(notifs), NIXL_ERR_BACKEND);
+        EXPECT_EQ(agent_->genNotif(remote_agent_name, "msg"), NIXL_ERR_BACKEND);
+    }
+
+    TEST_F(singleAgentSessionFixture, NotifCallbackRequiresNotifications) {
+        ON_CALL(agent_helper_->getGMockEngine(), capabilities())
+            .WillByDefault(testing::Return(nixl_backend_capability_t::NOTIF_CALLBACK));
+        nixl_b_params_t params;
+        nixlBackendH *backend = nullptr;
+        EXPECT_EQ(agent_helper_->createBackendWithGMock(params, backend), NIXL_ERR_BACKEND);
     }
 
     TEST_F(singleAgentSessionFixture, BackendCapabilitiesCombineFlagsAndSupportQueries) {
@@ -2465,6 +2491,25 @@ namespace agent {
                   NIXL_SUCCESS);
 
         EXPECT_EQ(local_agent_->invalidateRemoteMD(remote_agent_name_out), NIXL_SUCCESS);
+    }
+
+    TEST_F(dualAgentBridgeFixture, TransferNotificationRequiresSelectedBackendSupport) {
+        auto &engine = local_agent_helper_->getGMockEngine();
+        ON_CALL(engine, capabilities())
+            .WillByDefault(testing::Return(nixl_backend_capability_t::NONE));
+        DualAgentSetup s(DRAM_SEG);
+        ASSERT_NO_FATAL_FAILURE(setupDualAgent(s));
+
+        nixl_xfer_dlist_t local(DRAM_SEG), remote(DRAM_SEG);
+        local.addDesc(s.local_blob.getDesc());
+        remote.addDesc(s.remote_blob.getDesc());
+        s.local_extra_params.notif = "msg";
+        nixlXferReqH *request = nullptr;
+        EXPECT_CALL(engine, prepXfer).Times(0);
+        EXPECT_EQ(
+            local_agent_->createXferReq(
+                NIXL_WRITE, local, remote, s.remote_agent_name, request, &s.local_extra_params),
+            NIXL_ERR_BACKEND);
     }
 
     TEST_F(dualAgentBridgeFixture, XferReqTest) {

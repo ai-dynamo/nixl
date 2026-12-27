@@ -391,14 +391,14 @@ nixlAgent::createBackend(const nixl_backend_t &type,
         return NIXL_ERR_BACKEND;
     }
 
+    if (backend->supportsCapability(nixl_backend_capability_t::NOTIF_CALLBACK) &&
+        !backend->supportsNotif()) {
+        NIXL_ERROR_FUNC << "backend '" << type << "' declares NOTIF_CALLBACK without NOTIF";
+        return NIXL_ERR_BACKEND;
+    }
+
     std::string conn_info;
-
     if (backend->supportsRemote()) {
-        if (!backend->supportsNotif()) {
-            NIXL_ERROR_FUNC << "backend '" << type << "' supportsRemote but not notifications";
-            return NIXL_ERR_BACKEND;
-        }
-
         const nixl_status_t ret = backend->getConnInfo(conn_info);
         if (ret != NIXL_SUCCESS) {
             NIXL_ERROR_FUNC << "failed to get connection info for '" << type << "' with status "
@@ -433,8 +433,10 @@ nixlAgent::createBackend(const nixl_backend_t &type,
     }
 
     if (backend->supportsRemote()) {
-        data->notifEngines.push_back(backend.get());
         data->connMd_[type] = conn_info;
+        if (backend->supportsNotif()) {
+            data->notifEngines.push_back(backend.get());
+        }
     }
 
     const auto [it, inserted] =

@@ -54,7 +54,11 @@ NIXL only selects these engines when the caller provides an explicit backend hin
 
 In-tree plugins that pass the request's [trace context](tracing.md#backend-phases) to the peer set `TRACE_CONTEXT`.
 
-Based on the `LOCAL`, `REMOTE` and `NOTIF` capabilities, the required methods to be implemented change. Note that a network backend must have the `REMOTE` and `NOTIF` capabilities, and preferably `LOCAL` as well, so another backend doesn't need to be involved for local transfers. For a storage backend, it should have `LOCAL`, and `NOTIF` is optional.
+A network backend declares `REMOTE` for transfers between agents. It can also declare
+`LOCAL` for transfers within one agent. A storage backend typically declares `LOCAL`.
+Declare `NOTIF` only when the backend supports notifications. The agent exchanges
+connection metadata for all remote backends and includes only those with `NOTIF`
+in the default notification list. `NOTIF_CALLBACK` requires `NOTIF`.
 
 ### Connection Management:
 
