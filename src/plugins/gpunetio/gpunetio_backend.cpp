@@ -1223,6 +1223,9 @@ nixlDocaEngine::progressThreadStop() {
     }
     shutdown(oob_sock_server, SHUT_RDWR);
     pthread_join(server_thread_id, nullptr);
+    if (active_socket >= 0) {
+        close(active_socket);
+    }
     serverThreadStarted = false;
     close(oob_sock_server);
     free((void *)pthrStop);
