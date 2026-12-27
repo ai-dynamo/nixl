@@ -60,6 +60,13 @@ class nixlUcxConnection : public nixlBackendConnMD {
             return eps[ep_id];
         }
 
+        void
+        cancel() const {
+            for (const auto &ep : eps) {
+                ep->cancel();
+            }
+        }
+
     friend class nixlUcxEngine;
 };
 
@@ -188,6 +195,8 @@ public:
     checkXfer(nixlBackendReqH *handle) const override;
     nixl_status_t
     releaseReqH(nixlBackendReqH *handle) const override;
+    void
+    cancelXfer(nixlBackendReqH *handle) const override;
 
     unsigned
     progress();

@@ -1257,7 +1257,8 @@ void
 nixlAgent::cancelXferReq(nixlXferReqH &req_hndl) const {
     NIXL_TRACE_REQUEST_SPAN(span, req_hndl.traceable(), Record::CancelXferReq);
 
-    NIXL_SHARED_LOCK_GUARD(data->lock);
+    // Exclusive: a backend can close the connection, which no other call may use meanwhile
+    NIXL_LOCK_GUARD(data->lock);
     if (req_hndl.status != NIXL_IN_PROG) {
         NIXL_WARN << __FUNCTION__ << ": only an in-flight transfer request can be canceled";
         return;

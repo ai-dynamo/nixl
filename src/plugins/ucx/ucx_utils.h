@@ -19,7 +19,9 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string_view>
 #include <type_traits>
 
@@ -75,6 +77,9 @@ private:
     ucp_ep_h eph_{nullptr};
     std::atomic<nixl::ucx::ep_state_t> state_{nixl::ucx::ep_state_t::CONNECTED};
     const uint32_t closeFlags_;
+    // Keeps cancel() from closing the endpoint under a notification, which a progress
+    // thread can send without the agent lock
+    mutable std::shared_mutex cancelMutex_;
 
     nixl_status_t
     disconnect();
@@ -99,6 +104,21 @@ public:
     checkTxState() const noexcept {
         return nixl::ucx::toNixlStatus(state_);
     }
+
+    [[nodiscard]] bool
+    isCanceled() const noexcept {
+        return state_ == nixl::ucx::ep_state_t::CANCELED;
+    }
+
+    /**
+     * @brief Force close a connected endpoint, which cancels every request on it
+     *
+     * UCX completes each request only once it no longer uses the buffers of that request.
+     * It does not wait for that. The endpoint must not be in use by another thread, except
+     * for sendAm(), and accepts no request afterwards.
+     */
+    void
+    cancel();
 
     nixlUcxEp(ucp_worker_h worker, void *addr, ucp_err_handling_mode_t err_handling_mode);
     ~nixlUcxEp();
@@ -261,6 +281,26 @@ operator<<(std::ostream &os, const nixlUcxContext &ctx);
 [[nodiscard]] bool
 nixlUcxMtLevelIsSupported(const nixl::ucx::mt_mode_t) noexcept;
 
+// A completion that waits for requests without a callback: nixlUcxWorker::progress()
+// calls ready() after each progress, and complete() once ready() returned true
+class nixlUcxPendingCompletion {
+public:
+    // Called with the list lock held: must not take the UCX worker lock
+    [[nodiscard]] virtual bool
+    ready() = 0;
+
+    // Called once, without any lock held
+    virtual void
+    complete() = 0;
+
+protected:
+    ~nixlUcxPendingCompletion() = default;
+
+private:
+    friend class nixlUcxWorker;
+    nixlUcxPendingCompletion *nextPending_ = nullptr;
+};
+
 class nixlUcxWorker {
 public:
     explicit nixlUcxWorker(
@@ -293,6 +333,13 @@ public:
 
     void
     progressLoop();
+
+    void
+    addPending(nixlUcxPendingCompletion &completion);
+
+    // Once this returns, progress() does not start completion.complete() anymore
+    void
+    removePending(nixlUcxPendingCompletion &completion);
 
     [[nodiscard]] nixl_status_t
     test(nixlUcxReq req);
@@ -331,10 +378,16 @@ private:
     [[nodiscard]] ucp_worker *
     createUcpWorker(const nixlUcxContext &) const;
 
+    void
+    completePending();
+
     const std::string name_;
     const std::unique_ptr<ucp_worker, void (*)(ucp_worker *)> worker;
     const ucp_err_handling_mode_t err_handling_mode_;
     const size_t id_;
+    std::mutex pendingMutex_;
+    nixlUcxPendingCompletion *pending_ = nullptr;
+    std::atomic<bool> hasPending_ = false;
 };
 
 std::ostream &

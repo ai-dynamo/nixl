@@ -102,7 +102,11 @@ memListElement::create(const nixlRemoteMetaDesc &desc, size_t worker_id) {
         UCP_DEVICE_MEM_LIST_ELEM_FIELD_REMOTE_ADDR | UCP_DEVICE_MEM_LIST_ELEM_FIELD_EP;
     element.rkey = md->getRkey(worker_id).get();
     element.remote_addr = static_cast<uint64_t>(desc.addr);
-    element.ep = md->conn->getEp(worker_id)->getEp();
+    const nixlUcxEp &ep = *md->conn->getEp(worker_id);
+    if (ep.checkTxState() != NIXL_SUCCESS) {
+        throw std::runtime_error("The connection of the remote descriptor is closed");
+    }
+    element.ep = ep.getEp();
     return element;
 }
 
