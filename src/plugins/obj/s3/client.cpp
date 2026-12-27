@@ -132,11 +132,13 @@ awsS3Client::getObjectAsync(std::string_view key,
     s3Client_->GetObjectAsync(
         request,
         // Report the READ result while retaining the stream factory.
-        [callback, stream_factory](const Aws::S3::S3Client *,
-                                   const Aws::S3::Model::GetObjectRequest &,
-                                   const Aws::S3::Model::GetObjectOutcome &outcome,
-                                   const std::shared_ptr<const Aws::Client::AsyncCallerContext> &) {
-            callback(outcome.IsSuccess());
+        [callback, stream_factory, data_len](
+            const Aws::S3::S3Client *,
+            const Aws::S3::Model::GetObjectRequest &,
+            const Aws::S3::Model::GetObjectOutcome &outcome,
+            const std::shared_ptr<const Aws::Client::AsyncCallerContext> &) {
+            callback(outcome.IsSuccess() &&
+                     nixl_s3_utils::isReadComplete(outcome.GetResult().GetBody(), data_len));
         },
         nullptr);
 }

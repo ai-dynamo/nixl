@@ -24,6 +24,7 @@
 #include <aws/core/http/Scheme.h>
 #include <aws/core/auth/AWSCredentials.h>
 #include <aws/core/client/ClientConfiguration.h>
+#include <aws/core/utils/memory/stl/AWSStreamFwd.h>
 #include "nixl_types.h"
 #include "common/backend.h"
 
@@ -49,6 +50,14 @@ getUseVirtualAddressing(const nixl_b_params_t *custom_params);
  */
 std::string
 getBucketName(const nixl_b_params_t *custom_params);
+
+/**
+ * Check that a successful GetObject wrote all @p expected_len bytes into its response
+ * stream. S3 answers a range that runs past the end of the object with a shorter body
+ * and a success status, which leaves the tail of the destination untouched.
+ */
+bool
+isReadComplete(Aws::IOStream &body, size_t expected_len);
 
 /**
  * Template function to configure common client settings.
