@@ -1233,8 +1233,11 @@ nixlLibfabricRailManager::postControlMessage(
     NIXL_DEBUG << "Sending control message type " << msg_type_value << " XFER_ID=" << xfer_id
                << " imm_data=" << imm_data << " dest_addr=" << dest_addr << " on rail " << rail_id;
 
+    const std::chrono::milliseconds retry_limit(
+        msg_type == ControlMessageType::XFER_ERROR ? NIXL_LIBFABRIC_XFER_ERROR_RETRY_MS : 0);
+
     // Use rail 0 for notifications
-    nixl_status_t status = rails_[rail_id]->postSend(imm_data, dest_addr, req);
+    nixl_status_t status = rails_[rail_id]->postSend(imm_data, dest_addr, req, retry_limit);
 
     if (status != NIXL_SUCCESS) {
         NIXL_ERROR << "Failed to send control message type " << static_cast<int>(msg_type)
