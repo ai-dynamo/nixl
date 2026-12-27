@@ -818,7 +818,7 @@ class nixl_agent:
             handle = self.agent.prepXferDlist(agent_name, descs, handle_list)
         return nixl_prepped_dlist_handle(self, handle)
 
-    def estimate_xfer_cost(self, req_handle: nixl_xfer_handle) -> tuple[int, int, int]:
+    def estimate_xfer_cost(self, req_handle: nixl_xfer_handle) -> tuple[int, int, str]:
         """Estimate the cost of a transfer operation.
         Times are in microseconds and the method indicates how the estimation was performed.
 
