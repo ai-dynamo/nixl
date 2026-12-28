@@ -64,4 +64,23 @@ if get_option('buildtype') != 'release'
             install: true)
 
     test('libfabric_cq_error_test', libfabric_cq_error_test, timeout: 120)
+
+    # Built the same way, with a short handshake timeout so the test does not wait a minute.
+    libfabric_handshake_test = executable('libfabric_handshake_test',
+            'libfabric_handshake_test.cpp',
+            libfabric_backend_src,
+            '../../../../src/plugins/libfabric/libfabric_connection.cpp',
+            '../../../../src/plugins/libfabric/libfabric_handshake.cpp',
+            dependencies: libfabric_plugin_deps + nixl_test_utils_dep,
+            include_directories: libfabric_test_include_directories +
+                [include_directories('../../../../src/plugins/libfabric')],
+            cpp_args: libfabric_compile_flags + ['-DNIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_S=2'],
+            link_args: [
+                '-Wl,--wrap=fi_getinfo',
+                '-Wl,--wrap=numa_max_node',
+                '-Wl,--wrap=numa_num_configured_nodes',
+                '-Wl,--wrap=fi_fabric' ],
+            install: true)
+
+    test('libfabric_handshake_test', libfabric_handshake_test, timeout: 120)
 endif

@@ -55,8 +55,11 @@
 // Retry configuration constants
 #define NIXL_LIBFABRIC_LOG_INTERVAL_ATTEMPTS 100 // Log every N attempts to avoid spam
 
-// Handshake timeout (seconds) for waiting on peer's inbound handshake
+// Handshake timeout (seconds) for waiting on peer's inbound handshake.
+// Tests that build the plugin sources define a shorter one.
+#ifndef NIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_S
 #define NIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_S 60
+#endif
 
 // Handshake SerDes tag names
 constexpr const char *NIXL_HANDSHAKE_TAG_VER = "ver";

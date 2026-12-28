@@ -19,8 +19,10 @@
 #define NIXL_SRC_PLUGINS_LIBFABRIC_LIBFABRIC_CONNECTION_H
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -55,6 +57,10 @@ struct nixlLibfabricConnection : public nixlBackendConnMD {
     uint16_t rejected_peer_proto_ver_ = 0;
     std::mutex handshake_mutex_;
     std::condition_variable handshake_cv_;
+    // Set under handshake_mutex_ by the first establishConnection() that has to wait.
+    // Later calls share it, so a peer that never answers costs one timeout, not one per call.
+    // A peer that is disconnected and loaded again gets a new connection and a new deadline.
+    std::optional<std::chrono::steady_clock::time_point> handshake_deadline_;
 };
 
 #endif // NIXL_SRC_PLUGINS_LIBFABRIC_LIBFABRIC_CONNECTION_H
