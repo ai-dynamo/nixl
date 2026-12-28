@@ -628,7 +628,7 @@ def test_tensor_descriptors(one_empty_agent, shape, as_list, method):
     assert descs[0][:3] == expected
 
 
-@pytest.mark.timeout(10)
+@pytest.mark.timeout(10, func_only=True)
 def test_scalar_tensor_transfer(two_agents):
     """The tensor API can register and transfer a scalar without reshaping it."""
     source, target = two_agents
