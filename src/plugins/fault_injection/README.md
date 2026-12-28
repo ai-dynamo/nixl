@@ -154,7 +154,6 @@ See [fault configuration](fault_config.md) for the rule schema and evaluator, an
 - The proxy copies the genuine engine's initialization error, type, parameters, and
   capabilities at construction. It does not expose telemetry events that the genuine
   engine adds.
-- The proxy's overhead has not been measured.
 
 ## Validation
 
