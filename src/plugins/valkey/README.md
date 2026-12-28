@@ -16,12 +16,14 @@ The plugin supports:
 Requirements:
 
 - A Valkey 8.0 or later server with the valkey-large-object module and a fabric the client can reach.
-- [Valkey GLIDE](https://github.com/valkey-io/valkey-glide) `v2.6.0-rc2` or later, built with RDMA, at build time (see [Building](#building)).
-- libfabric 2.4+ at runtime.
+- [Valkey GLIDE](https://github.com/valkey-io/valkey-glide) `v2.6.0` or later with RDMA support to [build the plugin](#building).
+- libfabric API 2.4 or later in the 2.x series on the [NIXL client at runtime](#client-runtime-setup).
 
 ## Building
 
 ### 1. Build GLIDE
+
+The GLIDE build below uses bundled libfabric headers and bindings and does not require a system libfabric installation.
 
 The plugin needs three artifacts from GLIDE: the `ffi` crate as a static library, its C header, and the connection request `.proto`. Collect them under a single directory and pass its absolute path to Meson as `-Dglide_path`. The examples below use `$HOME/glide-rdma`:
 
@@ -32,36 +34,49 @@ $HOME/glide-rdma/proto/connection_request.proto
 ```
 
 ```bash
-GLIDE_PATH=$HOME/glide-rdma
+GLIDE_PATH="$HOME/glide-rdma"
 
 git clone --branch v2.6.0 https://github.com/valkey-io/valkey-glide
 cd valkey-glide
 (cd ffi && cargo build --release --features rdma)
 cargo install --locked cbindgen@0.29.4
 
-mkdir -p $GLIDE_PATH/lib $GLIDE_PATH/include $GLIDE_PATH/proto
-cp ffi/target/release/libglide_ffi.a $GLIDE_PATH/lib/
+mkdir -p "$GLIDE_PATH/lib" "$GLIDE_PATH/include" "$GLIDE_PATH/proto"
+cp ffi/target/release/libglide_ffi.a "$GLIDE_PATH/lib/"
 (cd ffi && cbindgen --config cbindgen.toml --crate glide-ffi --lang c \
-    --output $GLIDE_PATH/include/glide_ffi.h)
-cp glide-core/src/protobuf/connection_request.proto $GLIDE_PATH/proto/
+    --output "$GLIDE_PATH/include/glide_ffi.h")
+cp glide-core/src/protobuf/connection_request.proto "$GLIDE_PATH/proto/"
 ```
 
 For the development TCP provider, build `ffi` with `--features rdma-tcp-dev` in place of `--features rdma`. In GLIDE v2.6.0, `rdma-tcp-dev` includes RDMA and enables TCP.
 
-`protoc` and libprotobuf must also be installed. GLIDE's symbols stay private to the plugin, so the plugin can coexist with another GLIDE in the same process (for example the Python client).
+GLIDE's symbols stay private to the plugin, so the plugin can coexist with another GLIDE in the same process (for example the Python client).
 
 ### 2. Build NIXL with the plugin
 
-Run these commands from the NIXL checkout.
+Install `protoc` and libprotobuf, then build and install NIXL with VALKEY from the NIXL checkout.
 
 ```bash
 meson setup build -Denable_plugins=VALKEY -Dglide_path="$HOME/glide-rdma"
-meson compile -C build VALKEY            # build/src/plugins/valkey/libplugin_VALKEY.so
+meson compile -C build
+meson install -C build
 ```
 
-For a static plugin, add `-Dstatic_plugins=VALKEY` when configuring and run `meson compile -C build nixl` to link VALKEY into `libnixl`.
+For a static plugin, add `-Dstatic_plugins=VALKEY` when configuring to link VALKEY into `libnixl`.
 
 If a default all-plugin build has no `glide_path`, Meson skips VALKEY with a warning. Explicitly enabling VALKEY or selecting it as a static plugin requires `glide_path`. When you supply a path, Meson reports an error if any required dependency is missing.
+
+## Client runtime setup
+
+VALKEY needs a libfabric library with API 2.4 or later in the 2.x series and support for your [provider](#server-requirements).
+
+**If you use Docker**, the Ubuntu, manylinux, and NIXLBench Dockerfiles default to libfabric `v1.21.0`, which is too old for VALKEY RDMA. If your container lacks a compatible version, install one in your application image or mount an existing installation into the container. The shared library and its dependencies must be loadable inside the container.
+
+GLIDE searches `/opt/amazon/efa` first. If its default search finds a compatible library, leave `GLIDE_LIBFABRIC_PATH` unset. To select a specific library, set the variable to the full path of the `.so` file before starting the application. In Docker, use the path inside the container:
+
+```bash
+export GLIDE_LIBFABRIC_PATH=/opt/libfabric/lib/libfabric.so.1
+```
 
 ## Server requirements
 
@@ -105,8 +120,6 @@ RDMA:
 | `rdma_interface` | empty | fabric domain to use when the host has several |
 | `transfer_timeout_ms` | `0` | cancel a transfer still running after this time; `0` never cancels (see [Limitations](#limitations)) |
 | `write_checksum` | `false` | `true` makes the server verify a CRC-32c of every write, at the cost of one CPU pass over the data; reads are always verified |
-
-At runtime GLIDE loads libfabric with `dlopen`, looking under `/opt/amazon/efa` first. Set `GLIDE_LIBFABRIC_PATH` to use a different libfabric.
 
 Objects and concurrency:
 
