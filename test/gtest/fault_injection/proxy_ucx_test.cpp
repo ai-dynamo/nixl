@@ -19,6 +19,7 @@
 #include "nixl.h"
 #include "../common.h"
 
+#include <absl/cleanup/cleanup.h>
 #include <gtest/gtest.h>
 
 #include <chrono>
@@ -101,6 +102,17 @@ TEST_P(proxyUcxTest, TransfersDramBetweenAgents) {
     remote.addDesc(nixlBasicDesc(destination_address, destination.size(), 0));
     nixlXferReqH *request = nullptr;
     ASSERT_EQ(sender.createXferReq(NIXL_WRITE, local, remote, peer, request), NIXL_SUCCESS);
+    absl::Cleanup release = [&] {
+        if (!request) {
+            return;
+        }
+        // Do not free memory while UCX can still access it.
+        // Meson's process timeout bounds this wait if the transfer stalls.
+        while (sender.getXferStatus(request) == NIXL_IN_PROG) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_EQ(sender.releaseXferReq(request), NIXL_SUCCESS);
+    };
     if (GetParam()) {
         ASSERT_EQ(sender.postXferReq(request), NIXL_ERR_BACKEND);
         EXPECT_EQ(destination, std::vector<char>(source.size(), 0));
@@ -114,10 +126,9 @@ TEST_P(proxyUcxTest, TransfersDramBetweenAgents) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         status = sender.getXferStatus(request);
     }
-    // Do not free memory while UCX can still access it.
     ASSERT_EQ(status, NIXL_SUCCESS);
     EXPECT_EQ(destination, source);
-    EXPECT_EQ(sender.releaseXferReq(request), NIXL_SUCCESS);
+    std::move(release).Invoke();
     EXPECT_EQ(sender.invalidateRemoteMD(peer), NIXL_SUCCESS);
     EXPECT_EQ(sender.deregisterMem(source_regs), NIXL_SUCCESS);
     EXPECT_EQ(receiver.deregisterMem(destination_regs), NIXL_SUCCESS);
