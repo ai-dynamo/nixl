@@ -1158,11 +1158,14 @@ __forceinline__ __device__ void barrier(nixl_ep::gpu_nixl_ctx nixl_ctx, int* mas
             EP_DEVICE_ASSERT(nixlPut<nixl_gpu_level_t::THREAD>(src_mdesc, dst_mdesc, sizeof(int), 0, 0, &xfer_status) == NIXL_IN_PROG);
 
             auto start_time = clock64();
-            // Wait for the peer's value first: once it has ours, its next barrier may overwrite it.
+            // The peer may enter its next barrier and overwrite expected_cnt
+            // before we read it. Don't wait for an exact match. The peer can
+            // be at most one barrier ahead since it needs our next put.
             int received_cnt;
             do {
                 received_cnt = ld_acquire_sys_global(nixl_ctx.sync_buffer_ptr + dst_rank);
-            } while ((received_cnt != expected_cnt) && (clock64() - start_time <= timeout_cycles));
+            } while ((received_cnt > expected_cnt) && (clock64() - start_time <= timeout_cycles));
+            const bool peer_arrived = (received_cnt == expected_cnt) || (received_cnt == expected_cnt - 1);
 
             // Wait for the put to complete before the next barrier can modify its source.
             nixl_status_t put_status;
@@ -1170,7 +1173,7 @@ __forceinline__ __device__ void barrier(nixl_ep::gpu_nixl_ctx nixl_ctx, int* mas
                 put_status = nixlGpuGetXferStatus<nixl_gpu_level_t::THREAD>(xfer_status);
             } while ((put_status == NIXL_IN_PROG) && (clock64() - start_time <= timeout_cycles));
 
-            if ((received_cnt != expected_cnt) || (put_status != NIXL_SUCCESS)) {
+            if (!peer_arrived || (put_status != NIXL_SUCCESS)) {
                 printf("Warning: NixlEP timeout for barrier, rank %d, thread %d, dst_rank %d, expected value %d, actual value %d, put status %d\n",
                        nixl_ctx.rank, thread_id, dst_rank, expected_cnt, received_cnt, put_status);
                 if (mask_buffer_ptr == nullptr)

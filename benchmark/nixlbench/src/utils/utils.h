@@ -207,6 +207,7 @@ public:
     static std::string device_list;
     static std::string etcd_endpoints;
     static int etcd_barrier_poll_ms;
+    static int etcd_msg_poll_ms;
     static std::string asio_address; // IPv4
     static uint16_t asio_port;
     static uint32_t asio_recv_timeout_s; // Seconds
