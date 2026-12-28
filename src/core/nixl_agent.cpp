@@ -120,13 +120,13 @@ nixlDlistH::nixlDlistH(const std::string &remote_agent,
 
 namespace {
 
-// A metadata backend thread shares agent data structures (remoteSections_,
+// Metadata backends' I/O thread shares agent data structures (remoteSections_,
 // remoteBackends_, …) with the caller. SYNC_NONE performs no locking at all, so
 // it is the one mode that would leave those accesses unprotected; RW and STRICT
 // are both real locking and need no upgrade.
 [[nodiscard]] nixl_thread_sync_t
-effectiveSyncMode(nixl_thread_sync_t requested, bool uses_thread) {
-    if (uses_thread && (requested == nixl_thread_sync_t::NIXL_THREAD_SYNC_NONE)) {
+upgradeIfNecessary(nixl_thread_sync_t requested) {
+    if (requested == nixl_thread_sync_t::NIXL_THREAD_SYNC_NONE) {
         NIXL_INFO << "syncMode upgraded from NONE to STRICT "
                      "because a metadata backend thread will be started";
         return nixl_thread_sync_t::NIXL_THREAD_SYNC_STRICT;
@@ -219,9 +219,9 @@ nixlAgentData::nixlAgentData(const std::string &name, const nixlAgentConfig &con
       // public methods can delegate without a fallback. It selects its backends
       // from the environment (P2P plus an optional name-addressed backend).
       md_(*this, makeMDConfig(config)),
-      // Each backend decides whether it runs a thread, and such a thread shares
-      // agent state - so they also decide the effective sync mode.
-      lock(effectiveSyncMode(config.syncMode, md_.usesThread())),
+      // Metadata backends share a dedicated I/O thread, which shares agent state.
+      // Upgrade the sync mode if necessary.
+      lock(upgradeIfNecessary(config.syncMode)),
       tracer_(nixl::trace::makeAgentTracer(name)) {
     if (name.empty()) {
         throw std::invalid_argument("Agent needs a non-empty name");

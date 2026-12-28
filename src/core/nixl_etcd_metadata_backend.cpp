@@ -80,9 +80,9 @@ public:
     // Builds the client object (no connection is established here; the gRPC
     // channel connects on first use). Throws only when the endpoint list itself
     // is unusable.
-    explicit etcdClient(nixlEtcdMetadataBackend &backend,
-                        std::string my_agent_name,
-                        std::chrono::microseconds timeout)
+    etcdClient(nixlEtcdMetadataBackend &backend,
+               std::string my_agent_name,
+               std::chrono::microseconds timeout)
         : backend_(backend),
           namespacePrefix_(nixl::config::getValueDefaulted<std::string>("NIXL_ETCD_NAMESPACE",
                                                                         default_namespace)),
@@ -334,7 +334,6 @@ nixlEtcdMetadataBackend::nixlEtcdMetadataBackend(nixlMetadataContext &ctx,
                                                  const nixlMDConfig &config,
                                                  asio::io_context &io_context)
     : ctx_(ctx),
-      workerDelay_(config.workerDelay),
       client_(std::make_unique<etcdClient>(*this, ctx.agentName(), config.etcdWatchTimeout)),
       ioContext_(io_context) {}
 

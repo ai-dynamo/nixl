@@ -42,9 +42,8 @@ class nixlAgentData final : public nixlMetadataContext {
         const nixlAgentConfig config_;
         // Agent-owned metadata manager; always built (single metadata path).
         // It owns the pluggable backends, which own their own transport state
-        // (sockets/listener for P2P, client for ETCD) and their own threads.
-        // Declared before `lock` because whether any backend runs a thread is
-        // what decides the effective sync mode.
+        // (sockets/listener for P2P, client for ETCD) and share a dedicated 
+        // I/O thread.
         nixlMDManager md_;
         nixlLock        lock;
         std::atomic<bool> efaWarningChecked = false;

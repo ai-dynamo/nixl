@@ -69,12 +69,6 @@ public:
     [[nodiscard]] nixl_status_t
     invalidateLocal(const nixl_opt_args_t *extra_params) override;
 
-    // The etcd I/O and the watch-invalidation drain both need a thread.
-    [[nodiscard]] bool
-    usesThread() const override {
-        return true;
-    }
-
     // Announces this agent to etcd on the I/O thread, so an unreachable store
     // is reported at bring-up without agent construction waiting for it.
     void
@@ -89,7 +83,6 @@ private:
     class etcdClient;
 
     nixlMetadataContext &ctx_;
-    const std::chrono::microseconds workerDelay_;
     const std::unique_ptr<etcdClient> client_;
     asio::io_context &ioContext_;
 };

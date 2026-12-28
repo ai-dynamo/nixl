@@ -162,11 +162,6 @@ nixlMDManager::backendName() const noexcept {
     return backend_ ? backend_->name() : p2pBackend_->name();
 }
 
-bool
-nixlMDManager::usesThread() const noexcept {
-    return true;
-}
-
 void
 nixlMDManager::start() {
     p2pBackend_->start();

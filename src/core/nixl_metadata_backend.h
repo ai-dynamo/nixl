@@ -68,17 +68,6 @@ public:
     invalidateLocal(const nixl_opt_args_t *extra_params) = 0;
 
     /**
-     * @brief Whether this backend runs a thread of its own. That thread shares
-     *        agent state, so this is what decides the agent's effective sync
-     *        mode. Default false (a backend that does everything synchronously).
-     */
-    [[nodiscard]] virtual bool
-    usesThread() const {
-        // TODO: Remove this function once all metadata backends use the I/O thread.
-        return false;
-    }
-
-    /**
      * @brief Begin background work. Called once by the agent after construction
      *        completes, so a backend thread never touches half-built agent
      *        state. Default no-op.
