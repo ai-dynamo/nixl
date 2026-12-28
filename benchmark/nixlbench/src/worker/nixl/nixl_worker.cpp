@@ -16,6 +16,7 @@
  */
 
 #include "worker/nixl/nixl_worker.h"
+#include "worker/nixl/nixl_transfer_cleanup.h"
 #include "worker/nixl/operations_request.h"
 #include <algorithm>
 #include <cassert>
@@ -2123,15 +2124,16 @@ struct nativeTransfers {
     }
 
     nixl_status_t
-    release(req_t *&request, bool cleanup, const std::atomic<int> *) const {
-        const auto status = executor->releaseXferReq(request);
-        if (status == NIXL_SUCCESS) {
-            request = nullptr;
-        } else if (cleanup) {
-            std::cerr << "Could not release a transfer request, leaving it and its memory: "
-                      << nixlEnumStrings::statusStr(status) << std::endl;
+    release(req_t *&request, bool, const std::atomic<int> *) const {
+        dlist_t *no_list = nullptr;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        if (!nixlbench::releaseTransferHandles(*executor, request, no_list, no_list, deadline)) {
+            // Returning would let the caller deregister or free buffers still owned by the backend.
+            std::cerr << "Could not release a transfer request; exiting before buffer teardown"
+                      << std::endl;
+            std::_Exit(EXIT_FAILURE);
         }
-        return status;
+        return NIXL_SUCCESS;
     }
 };
 
@@ -2286,11 +2288,7 @@ constexpr nixlTime::us_t cleanup_drain_timeout_us = 10'000'000;
 
 // Cycle through the configured key banks with the usual transfer timing and stop flag.
 static int
-execMemosKeyPoolLoop(nixlAgent *agent,
-                     nixlBackendH *backend_engine,
-                     const nixl_xfer_op_t op,
-                     const std::string &target,
-                     nixl_opt_args_t &params,
+execMemosKeyPoolLoop(const nativeTransfers &transfer,
                      const int num_iter,
                      const int descriptor_depth,
                      xferBenchStats &thread_stats,
@@ -2310,8 +2308,12 @@ execMemosKeyPoolLoop(nixlAgent *agent,
 
     // Prepare one request per disjoint batch of keys. Working-set size and
     // the number of batches in flight are configured independently.
-    std::vector<slotState> banks;
-    auto cleanup = make_scope_guard([&] { cleanupSlots(agent, backend_engine, banks); });
+    std::vector<slotState<nativeTransfers>> banks;
+    auto cleanup = make_scope_guard([&] {
+        for (auto &slot : banks) {
+            recycleSlot(transfer, slot, true, terminate_ptr);
+        }
+    });
     try {
         banks.resize(keys / batch);
         for (size_t bank = 0; bank < banks.size(); ++bank) {
@@ -2323,8 +2325,7 @@ execMemosKeyPoolLoop(nixlAgent *agent,
             slot.local_iov.assign(local_iov.begin() + offset, local_iov.begin() + offset + batch);
             slot.remote_iov.assign(remote_iov.begin() + offset,
                                    remote_iov.begin() + offset + batch);
-            if (prepareSlot(agent, backend_engine, op, target, params, thread_stats, slot) !=
-                NIXL_SUCCESS) {
+            if (prepareSlot(transfer, thread_stats, slot) != NIXL_SUCCESS) {
                 return -1;
             }
         }
@@ -2335,10 +2336,12 @@ execMemosKeyPoolLoop(nixlAgent *agent,
             banks.size(),
             xferBenchConfig::pipeline_depth,
             num_iter,
-            [&](size_t bank) { return postSlot(agent, thread_stats, banks[bank]) == NIXL_SUCCESS; },
+            [&](size_t bank) {
+                return postSlot(transfer, thread_stats, banks[bank]) == NIXL_SUCCESS;
+            },
             [&](size_t bank) {
                 auto &slot = banks[bank];
-                const auto rc = agent->getXferStatus(slot.req);
+                const auto rc = transfer.executor->getXferStatus(slot.req);
                 if (rc == NIXL_IN_PROG) {
                     return nixlbench::MemosBatchStatus::pending;
                 }
@@ -2375,6 +2378,17 @@ execTransferLoop(const Transfer &transfer,
                  const std::atomic<int> *terminate_ptr,
                  std::atomic<bool> &stop_issuing) {
     constexpr bool operations = Transfer::operations;
+    if constexpr (!operations) {
+        if (xferBenchConfig::memos_keys_per_thread != 0) {
+            return execMemosKeyPoolLoop(transfer,
+                                        num_iter,
+                                        descriptor_depth,
+                                        thread_stats,
+                                        local_iov,
+                                        remote_iov,
+                                        terminate_ptr);
+        }
+    }
     const int depth = std::min(descriptor_depth, num_iter);
     if (depth < descriptor_depth && num_iter > 1 && omp_get_thread_num() == 0) {
         std::cout << "Warning: capping descriptor_depth from " << descriptor_depth << " to "
@@ -2565,14 +2579,16 @@ execHostTransfer(const Transfer &transfer,
         const auto &local_iov = local_iovs[tid];
         const auto &remote_iov = remote_iovs[tid];
 
-        const int result = execTransferLoop(transfer,
-                                            num_iter,
-                                            descriptor_depth,
-                                            thread_stats,
-                                            local_iov,
-                                            remote_iov,
-                                            terminate_ptr,
-                                            stop_issuing);
+        thread_stats.reserve(num_iter);
+        const int result = !team_matches ? -1 :
+                                           execTransferLoop(transfer,
+                                                            num_iter,
+                                                            descriptor_depth,
+                                                            thread_stats,
+                                                            local_iov,
+                                                            remote_iov,
+                                                            terminate_ptr,
+                                                            stop_issuing);
 
         // Native workers share the termination flag with their caller. Operations
         // workers signal failure through stop_issuing so their peers can drain requests.
@@ -2605,7 +2621,15 @@ execTransfer(nixlAgent *agent,
              int descriptor_depth,
              xferBenchStats &stats,
              std::atomic<int> *terminate_ptr = nullptr) {
+    if (xferBenchConfig::backend == XFERBENCH_BACKEND_DOCA_MEMOS &&
+        (num_threads <= 0 || local_iovs.size() != static_cast<size_t>(num_threads) ||
+         remote_iovs.size() != static_cast<size_t>(num_threads))) {
+        std::cerr << "MEMOS per-worker descriptor lists do not match the requested worker count"
+                  << std::endl;
+        return -1;
+    }
     nixl_opt_args_t params;
+    params.skipDescMerge = xferBenchConfig::skip_desc_merge;
     const bool storage = xferBenchConfig::isStorageBackend();
     if (!storage) {
         params.notif = "0xBEEF";
@@ -3136,6 +3160,9 @@ xferBenchNixlWorker::transfer(size_t block_size,
                     nixl::ops::op_xfer_t{},
                     nixl::ops::opElement(nixl::ops::compression::op_decompress_lossless_t{},
                                          codec)};
+            } else {
+                options.ops = {
+                    nixl::ops::op_xfer_t{.skipDescMerge = xferBenchConfig::skip_desc_merge}};
             }
             const operationsTransfers transfer{operations_.get(),
                                                {agent,
