@@ -653,7 +653,10 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
                                 (void **)&notif_fill_cpu);
     if (result != DOCA_SUCCESS || notif_fill_gpu == nullptr || notif_fill_cpu == nullptr) {
         NIXL_ERROR << "Function doca_gpu_mem_alloc return " << doca_error_get_descr(result);
+        throw std::runtime_error("Failed to allocate GPUNETIO notification fill state");
     }
+
+    memset(notif_fill_cpu, 0, sizeof(struct docaNotif));
 
     result = doca_gpu_mem_alloc(gdevs[0].second,
                                 sizeof(struct docaNotif),
@@ -663,6 +666,7 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
                                 (void **)&notif_progress_cpu);
     if (result != DOCA_SUCCESS || notif_progress_gpu == nullptr || notif_progress_cpu == nullptr) {
         NIXL_ERROR << "Function doca_gpu_mem_alloc return " << doca_error_get_descr(result);
+        throw std::runtime_error("Failed to allocate GPUNETIO notification progress state");
     }
 
     memset(notif_progress_cpu, 0, sizeof(struct docaNotif));
@@ -675,6 +679,7 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
                                 (void **)&notif_send_cpu);
     if (result != DOCA_SUCCESS || notif_send_gpu == nullptr || notif_send_cpu == nullptr) {
         NIXL_ERROR << "Function doca_gpu_mem_alloc return " << doca_error_get_descr(result);
+        throw std::runtime_error("Failed to allocate GPUNETIO notification send state");
     }
 
     memset(notif_send_cpu, 0, sizeof(struct docaNotif));
