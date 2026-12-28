@@ -1115,6 +1115,11 @@ xferBenchConfig::loadParams(void) {
                   << std::endl;
         return -1;
     }
+    if (skip_desc_merge && !prepared_xfer) {
+        std::cerr << "skip_desc_merge requires prepared_xfer: only makeXferReq merges descriptors."
+                  << std::endl;
+        return -1;
+    }
 
     if (backend == XFERBENCH_BACKEND_WQS &&
         (initiator_seg_type != XFERBENCH_SEG_TYPE_DRAM ||
