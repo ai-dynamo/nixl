@@ -303,6 +303,8 @@ private:
                                           nixl_backend_capability_t::TRACE_CONTEXT,
                                           nixl_backend_capability_t::XFER_CANCEL,
                                           nixl_backend_capability_t::TRANSFORM,
+                                          nixl_backend_capability_t::NOTIF_CALLBACK,
+                                          nixl_backend_capability_t::COMPLETION,
                                           nixl_backend_capability_t::PREP_RAW_DESCS}) {
                 if (engine->supportsCapability(capability)) {
                     capabilities = capabilities | capability;

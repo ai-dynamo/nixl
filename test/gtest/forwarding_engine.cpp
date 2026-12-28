@@ -118,24 +118,30 @@ TEST_F(ForwardingEngineTest, ForwardsCapabilities) {
     EXPECT_FALSE(base.supportsRemote());
     EXPECT_TRUE(base.supportsLocal());
     EXPECT_FALSE(base.supportsNotif());
+    EXPECT_FALSE(base.supportsCapability(nixl_backend_capability_t::NOTIF));
+    EXPECT_FALSE(base.supportsCapability(nixl_backend_capability_t::NOTIF_CALLBACK));
+    EXPECT_FALSE(base.supportsCapability(nixl_backend_capability_t::COMPLETION));
     EXPECT_FALSE(base.supportsCapability(nixl_backend_capability_t::TRACE_CONTEXT));
     EXPECT_EQ(base.getSupportedMems(), (nixl_mem_list_t{DRAM_SEG, VRAM_SEG}));
 }
 
 TEST_F(ForwardingEngineTest, PreservesCapabilityFlagsThroughBasePointer) {
-    const auto capabilities = nixl_backend_capability_t::REMOTE |
+    const auto capabilities = nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::NOTIF |
         nixl_backend_capability_t::TRACE_CONTEXT | nixl_backend_capability_t::XFER_CANCEL |
-        nixl_backend_capability_t::TRANSFORM | nixl_backend_capability_t::PREP_RAW_DESCS;
+        nixl_backend_capability_t::TRANSFORM | nixl_backend_capability_t::NOTIF_CALLBACK |
+        nixl_backend_capability_t::COMPLETION | nixl_backend_capability_t::PREP_RAW_DESCS;
     engine_ptr_t engine(new Mock(&params, capabilities), engineDeleter::forOwnedEngine());
     forwardingEngine wrapper(&params, std::move(engine));
     const nixlBackendEngine &base = wrapper;
     EXPECT_TRUE(base.supportsCapability(nixl_backend_capability_t::REMOTE));
+    EXPECT_TRUE(base.supportsCapability(nixl_backend_capability_t::NOTIF));
     EXPECT_TRUE(base.supportsCapability(nixl_backend_capability_t::TRACE_CONTEXT));
     EXPECT_TRUE(base.supportsCapability(nixl_backend_capability_t::XFER_CANCEL));
     EXPECT_TRUE(base.supportsCapability(nixl_backend_capability_t::TRANSFORM));
+    EXPECT_TRUE(base.supportsCapability(nixl_backend_capability_t::NOTIF_CALLBACK));
+    EXPECT_TRUE(base.supportsCapability(nixl_backend_capability_t::COMPLETION));
     EXPECT_TRUE(base.supportsCapability(nixl_backend_capability_t::PREP_RAW_DESCS));
     EXPECT_FALSE(base.supportsCapability(nixl_backend_capability_t::LOCAL));
-    EXPECT_FALSE(base.supportsCapability(nixl_backend_capability_t::NOTIF));
 }
 
 TEST_F(ForwardingEngineTest, DestroysOwnedEngineExactlyOnce) {
