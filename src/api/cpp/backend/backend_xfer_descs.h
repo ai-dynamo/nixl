@@ -27,7 +27,7 @@
 
 #include "common/nixl_log.h"
 #include "backend_aux.h"
-#include "mem_section.h"
+#include "section_desc.h"
 
 // The side whose blocks forEach() may pass as one strided entry
 enum class nixl_strided_side_t { NONE, LOCAL, REMOTE };
