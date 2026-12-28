@@ -157,6 +157,12 @@ TEST_F(UcxConfigTest, BackendTransportOptionsOverrideEnvironment) {
 }
 
 TEST_F(UcxConfigTest, BackendRejectsUnavailableTransportOrDevice) {
+    unsigned major, minor, release;
+    ucp_get_version(&major, &minor, &release);
+    if (UCP_VERSION(major, minor) < UCP_VERSION(1, 22)) {
+        GTEST_SKIP() << "UCX before 1.22 accepts cuda_copy as the only usable transport";
+    }
+
     const gtest::LogIgnoreGuard backend_failure("backend creation failed for 'UCX'");
     const gtest::LogIgnoreGuard engine_failure(
         "Failed to create engine: Failed to create UCX context");
@@ -204,6 +210,8 @@ TEST_F(UcxConfigTest, TransportOptionsPreserveListsAndIsolateConfigs) {
 }
 
 TEST_F(UcxConfigTest, AgentsWithDifferentTransportOptionsCoexist) {
+    // Older UCX self transports do not support peer failure handling.
+    env_.addVar("NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE", "none");
     env_.addVar("NIXL_UCX_TLS", "self,cuda_copy");
     env_.addVar("NIXL_UCX_NET_DEVICES", "all");
 
