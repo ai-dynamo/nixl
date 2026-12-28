@@ -259,9 +259,6 @@ public:
 std::ostream &
 operator<<(std::ostream &os, const nixlUcxContext &ctx);
 
-[[nodiscard]] bool
-nixlUcxMtLevelIsSupported(const nixl::ucx::mt_mode_t) noexcept;
-
 // A completion that waits for requests without a callback: nixlUcxWorker::progress()
 // calls ready() after each progress, and complete() once ready() returned true
 class nixlUcxPendingCompletion {
@@ -358,6 +355,8 @@ public:
 private:
     [[nodiscard]] ucp_worker *
     createUcpWorker(const nixlUcxContext &) const;
+    void
+    checkThreadMode(const nixlUcxContext &) const;
 
     void
     completePending();
