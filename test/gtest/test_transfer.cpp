@@ -26,7 +26,6 @@
 #include "plugin_manager.h"
 #include "transfer_request.h"
 
-#include <absl/cleanup/cleanup.h>
 #include <absl/strings/str_format.h>
 #include <absl/time/clock.h>
 #include <gmock/gmock.h>
@@ -34,10 +33,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
-#include <numeric>
 #include <optional>
 #include <string>
-#include <utility>
 #include <chrono>
 #include <thread>
 #include <vector>
@@ -168,12 +165,7 @@ protected:
         // Disabling Telemetry until the corresponding test
         env.addVar("NIXL_TELEMETRY_ENABLE", "n");
 
-        env.unsetVar("NIXL_UCX_SGL_ENABLE");
-        if (const auto sgl = GetParam().sglEnabled) {
-            env.addVar("NIXL_PLUGIN_UCX_SGL_ENABLE", *sgl ? "y" : "n");
-        } else {
-            env.unsetVar("NIXL_PLUGIN_UCX_SGL_ENABLE");
-        }
+        env.addVar("NIXL_PLUGIN_UCX_SGL_ENABLE", isSglEnabled() ? "y" : "n");
 
         if (getBackendName() == "MOONCAKE") {
             // TCP loopback on host memory: CI hosts may expose RDMA devices the
@@ -186,9 +178,6 @@ protected:
         // MOONCAKE ignores num_threads, with a warning, on engines without
         // getBatchTransferStatus().
         const LogIgnoreGuard lig("ignoring num_threads=");
-#ifndef HAVE_UCX_SGL_API
-        const LogIgnoreGuard lig_sgl("NIXL was built without UCX SGL support");
-#endif
 
         // Create two agents
         for (size_t i = 0; i < 2; i++) {
@@ -219,6 +208,11 @@ protected:
     size_t
     getNumThreads() const {
         return GetParam().numThreads;
+    }
+
+    bool
+    isSglEnabled() const {
+        return GetParam().sglEnabled;
     }
 
     nixl_opt_args_t
@@ -372,9 +366,6 @@ protected:
             ADD_FAILURE() << "buffer " << i << " does not hold payload " << seed;
         }
     }
-
-    void
-    testManyDescriptorsPayload(bool prepared);
 
     void
     deregisterMem(nixlAgent &agent,
@@ -732,8 +723,7 @@ TEST_P(TestTransfer, ZeroLengthDramSegKeepsNonemptyTransfer) {
 // Checks the bytes of every post of a transfer with more descriptors than a
 // Mooncake batch used to hold (1024). Reposts the same request, without a
 // notification, with a fresh payload each time.
-void
-TestTransfer::testManyDescriptorsPayload(bool prepared) {
+TEST_P(TestTransfer, ManyDescriptorsPayload) {
     constexpr size_t size = 64;
     constexpr size_t count = 1025;
     constexpr size_t posts = 2;
@@ -744,41 +734,18 @@ TestTransfer::testManyDescriptorsPayload(bool prepared) {
     createRegisteredMem(getAgent(1), size, count, mem_type, remote_buffers);
     exchangeMD(0, 1);
 
-    auto &initiator = getAgent(0);
-    const auto local = makeDescList<nixlBasicDesc>(local_buffers, mem_type);
-    const auto remote = makeDescList<nixlBasicDesc>(remote_buffers, mem_type);
-    nixlDlistH *local_side = nullptr, *remote_side = nullptr;
-    absl::Cleanup release_lists = [&] {
-        if (remote_side) {
-            EXPECT_EQ(initiator.releasedDlistH(remote_side), NIXL_SUCCESS);
-        }
-        if (local_side) {
-            EXPECT_EQ(initiator.releasedDlistH(local_side), NIXL_SUCCESS);
-        }
-    };
-    std::vector<int> indices(count);
-    std::iota(indices.begin(), indices.end(), 0);
-    if (prepared) {
-        ASSERT_EQ(initiator.prepXferDlist(local, local_side), NIXL_SUCCESS);
-        ASSERT_EQ(initiator.prepXferDlist(getAgentName(1), remote, remote_side), NIXL_SUCCESS);
-    }
-
     uint32_t seed = 0;
     for (const auto op : {NIXL_WRITE, NIXL_READ}) {
         const auto &src = (op == NIXL_WRITE) ? local_buffers : remote_buffers;
         const auto &dst = (op == NIXL_WRITE) ? remote_buffers : local_buffers;
 
         nixlXferReqH *req = nullptr;
-        if (prepared) {
-            nixl_opt_args_t opts;
-            opts.skipDescMerge = true; // Keep the request above the thread pool split threshold.
-            ASSERT_EQ(
-                initiator.makeXferReq(op, *local_side, indices, *remote_side, indices, req, &opts),
-                NIXL_SUCCESS);
-        } else {
-            ASSERT_EQ(initiator.createXferReq(op, local, remote, getAgentName(1), req),
-                      NIXL_SUCCESS);
-        }
+        ASSERT_EQ(NIXL_SUCCESS,
+                  getAgent(0).createXferReq(op,
+                                            makeDescList<nixlBasicDesc>(local_buffers, mem_type),
+                                            makeDescList<nixlBasicDesc>(remote_buffers, mem_type),
+                                            getAgentName(1),
+                                            req));
         for (size_t post = 0; post < posts; ++post) {
             fillPayloads(src, ++seed);
             fillPayloads(dst, 0);
@@ -799,34 +766,10 @@ TestTransfer::testManyDescriptorsPayload(bool prepared) {
         EXPECT_EQ(NIXL_SUCCESS, getAgent(0).releaseXferReq(req));
     }
 
-    std::move(release_lists).Invoke();
     invalidateMD(0, 1);
     deregisterMem(getAgent(0), local_buffers, mem_type);
     deregisterMem(getAgent(1), remote_buffers, mem_type);
 }
-
-TEST_P(TestTransfer, ManyDescriptorsPayload) {
-    testManyDescriptorsPayload(false);
-}
-
-class TestUcxSglCompatibility : public TestTransfer {};
-
-TEST_P(TestUcxSglCompatibility, PreparedDescriptors) {
-    testManyDescriptorsPayload(true);
-}
-
-TEST_P(TestUcxSglCompatibility, DirectDescriptors) {
-    testManyDescriptorsPayload(false);
-}
-
-INSTANTIATE_TEST_SUITE_P(UcxSglModes,
-                         TestUcxSglCompatibility,
-                         testing::Values(nixlTestParam{"UCX", false, 2, 0, "", std::nullopt},
-                                         nixlTestParam{"UCX", false, 2, 0, "", true},
-                                         nixlTestParam{"UCX", false, 2, 0, "", false},
-                                         nixlTestParam{"UCX", false, 3, 2, "", std::nullopt},
-                                         nixlTestParam{"UCX", false, 3, 2, "", true},
-                                         nixlTestParam{"UCX", false, 3, 2, "", false}));
 
 TEST_P(TestTransfer, remoteMDFromSocket)
 {

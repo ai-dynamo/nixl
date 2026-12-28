@@ -45,6 +45,7 @@
 namespace {
 /**
  * @brief SGL offload from config, disabled when the error-handling mode is failover
+ *        or the loaded UCX is older than 1.24
  */
 [[nodiscard]] bool
 sglEnabledFromConfig([[maybe_unused]] ucp_err_handling_mode_t err_handling_mode) {
@@ -58,6 +59,12 @@ sglEnabledFromConfig([[maybe_unused]] ucp_err_handling_mode_t err_handling_mode)
                    << " disabling SGL offload";
         return false;
     }
+    // UCX headers declare the SGL API from 1.22, but SGL READ needs UCX 1.24.
+    if (enabled && nixlUcxRuntimeVersion() < UCP_VERSION(1, 24)) {
+        NIXL_DEBUG << "UCX SGL offload requires UCX 1.24 or later, disabling SGL offload";
+        return false;
+    }
+    NIXL_DEBUG << "UCX SGL offload " << (enabled ? "enabled" : "disabled");
     return enabled;
 #else
     if (configured.value_or(false)) {
@@ -72,6 +79,18 @@ errHandlingModeFromParams(const nixl_b_params_t *custom_params) {
     const auto opt = nixl::getBackendParamOptional<std::string>(
         custom_params, std::string(nixl_ucx_err_handling_param_name));
     return opt ? ucx_err_mode(ucx_err_mode_from_string(*opt)) : ucx_err_mode();
+}
+
+// The descriptors go straight to the SGL, so the capability follows the SGL offload
+[[nodiscard]] nixl_backend_capability_t
+rawDescsCapability(const nixl_b_params_t *custom_params,
+                   std::optional<ucs_memory_type_t> required_device_type) {
+    if (required_device_type) {
+        return nixl_backend_capability_t::NONE;
+    }
+    return sglEnabledFromConfig(errHandlingModeFromParams(custom_params)) ?
+        nixl_backend_capability_t::PREP_RAW_DESCS :
+        nixl_backend_capability_t::NONE;
 }
 
 /**
@@ -99,20 +118,6 @@ deviceApiEnabledFromParams(const nixl_b_params_t *custom_params) {
 /****************************************
  * Constructor/Destructor
  *****************************************/
-
-nixlUcxEngine::SglSupport
-nixlUcxEngine::getSglSupport(const nixl_b_params_t *custom_params,
-                             std::optional<ucs_memory_type_t> required_device_type) {
-    if (required_device_type || !sglEnabledFromConfig(errHandlingModeFromParams(custom_params))) {
-        return SglSupport::NONE;
-    }
-
-    const unsigned version = nixlUcxRuntimeVersion();
-    if (version >= UCP_VERSION(1, 24)) {
-        return SglSupport::READ_WRITE;
-    }
-    return version >= UCP_VERSION(1, 23) ? SglSupport::WRITE : SglSupport::NONE;
-}
 
 std::unique_ptr<nixlUcxEngine>
 nixlUcxEngine::create(const nixlBackendInitParams &init_params,
@@ -155,36 +160,20 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
                              size_t num_dedicated_workers,
                              nixl_backend_capability_t extra_capabilities,
                              std::optional<ucs_memory_type_t> required_device_type)
-    : nixlUcxEngine(init_params,
-                    num_dedicated_workers,
-                    extra_capabilities,
-                    required_device_type,
-                    getSglSupport(init_params.customParams, required_device_type)) {}
-
-nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
-                             size_t num_dedicated_workers,
-                             nixl_backend_capability_t extra_capabilities,
-                             std::optional<ucs_memory_type_t> required_device_type,
-                             SglSupport sgl_support)
-    : nixlBackendEngine(
-          &init_params,
-          nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::LOCAL |
-              nixl_backend_capability_t::NOTIF | nixl_backend_capability_t::TRACE_CONTEXT |
-              nixl_backend_capability_t::NOTIF_CALLBACK |
-              (sgl_support != SglSupport::NONE ? nixl_backend_capability_t::PREP_RAW_DESCS :
-                                                 nixl_backend_capability_t::NONE) |
-              extra_capabilities),
+    : nixlBackendEngine(&init_params,
+                        nixl_backend_capability_t::REMOTE | nixl_backend_capability_t::LOCAL |
+                            nixl_backend_capability_t::NOTIF |
+                            nixl_backend_capability_t::TRACE_CONTEXT |
+                            nixl_backend_capability_t::NOTIF_CALLBACK |
+                            rawDescsCapability(init_params.customParams, required_device_type) |
+                            extra_capabilities),
       requiredDeviceType_(required_device_type),
       errHandlingMode_(errHandlingModeFromParams(init_params.customParams)),
       sharedWorkerIndex_(1),
-      sglSupport_(sgl_support),
+      sglEnabled_(supportsCapability(nixl_backend_capability_t::PREP_RAW_DESCS)),
       deviceApiEnabled_(deviceApiEnabledFromParams(init_params.customParams)),
       traceSink_(init_params.traceSink) {
     NIXL_DEBUG << "UCX error handling mode " << ucx_err_mode_to_string(errHandlingMode_);
-#ifdef HAVE_UCX_SGL_API
-    NIXL_DEBUG << "UCX SGL offload: READ=" << isSglEnabled(NIXL_READ)
-               << ", WRITE=" << isSglEnabled(NIXL_WRITE);
-#endif
     std::vector<std::string> devs; /* Empty vector */
     nixl_b_params_t *custom_params = init_params.customParams;
 
@@ -553,7 +542,7 @@ nixl_status_t nixlUcxEngine::prepXfer (const nixl_xfer_op_t &operation,
     handle = new nixlUcxBackendReqH(getSharedWorker(worker_id).get());
 
 #ifdef HAVE_UCX_SGL_API
-    if (isSglEnabled(operation)) {
+    if (sglEnabled_) {
         return prepXferSgl(local, remote, handle);
     }
 #endif
@@ -585,7 +574,7 @@ nixl_status_t nixlUcxEngine::estimateXferCost (const nixl_xfer_op_t &operation,
 
     if (local.descCount() == 0) {
 #ifdef HAVE_UCX_SGL_API
-        if (isSglEnabled(operation)) {
+        if (sglEnabled_) {
             // A request prepared from an index merge has its blocks only in the SGL
             return int_handle->getSgl()->estimateCost(worker_id, duration, err_margin, method);
         }
@@ -642,10 +631,6 @@ nixlUcxEngine::prepXfer(nixl_xfer_op_t operation,
                         const std::string &remote_agent,
                         nixlBackendReqH *&handle,
                         const nixl_opt_b_args_t *opt_args) const {
-    if (!isSglEnabled(operation)) {
-        return {NIXL_ERR_NOT_SUPPORTED};
-    }
-
     const size_t worker_id = getSharedWorkerId(opt_args);
     auto int_handle = std::make_unique<nixlUcxBackendReqH>(getSharedWorker(worker_id).get());
     auto &sgl = int_handle->getSgl().emplace(descs.maxCount());
@@ -696,7 +681,7 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
     }
 
 #ifdef HAVE_UCX_SGL_API
-    if (isSglEnabled(operation)) {
+    if (sglEnabled_) {
         return sendXferSgl(operation, handle, start_idx, end_idx - start_idx);
     }
 #endif
@@ -790,7 +775,7 @@ nixlUcxEngine::postXfer(const nixl_xfer_op_t &operation,
 
     size_t count = lcnt;
 #ifdef HAVE_UCX_SGL_API
-    if (isSglEnabled(operation)) {
+    if (sglEnabled_) {
         count = int_handle->getSgl()->size();
     }
 #endif

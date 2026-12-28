@@ -61,10 +61,10 @@ UCX advertises `COMPLETION` when the progress thread is enabled
 <Markdown src="/snippets/env-vars-ucx.mdx" />
 
 With SGL-capable headers, NIXL enables scatter-gather list (SGL) offload by
-default for WRITE on UCX 1.23.x and for READ and WRITE on UCX 1.24 and later.
-UCX releases before 1.23 use ordinary transfers. Development snapshots can
-report a future UCX version before implementing its SGL operations; use a
-released version or set `NIXL_PLUGIN_UCX_SGL_ENABLE=n` to disable SGL.
+default on UCX 1.24 and later. Older UCX releases use ordinary transfers.
+Development snapshots can report a future UCX version before implementing its
+SGL operations; use a released version or set `NIXL_PLUGIN_UCX_SGL_ENABLE=n` to
+disable SGL.
 
 ### UCX Tuning
 

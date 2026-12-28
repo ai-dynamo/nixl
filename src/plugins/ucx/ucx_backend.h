@@ -249,10 +249,8 @@ protected:
     }
 
     [[nodiscard]] bool
-    isSglEnabled(nixl_xfer_op_t operation) const noexcept {
-        return operation == NIXL_WRITE ?
-            sglSupport_ != SglSupport::NONE :
-            operation == NIXL_READ && sglSupport_ == SglSupport::READ_WRITE;
+    isSglEnabled() const noexcept {
+        return sglEnabled_;
     }
 
     virtual void
@@ -275,18 +273,6 @@ protected:
     notif_list_t notifList_;
 
 private:
-    enum class SglSupport { NONE, WRITE, READ_WRITE };
-
-    [[nodiscard]] static SglSupport
-    getSglSupport(const nixl_b_params_t *custom_params,
-                  std::optional<ucs_memory_type_t> required_device_type);
-
-    nixlUcxEngine(const nixlBackendInitParams &init_params,
-                  size_t num_dedicated_workers,
-                  nixl_backend_capability_t extra_capabilities,
-                  std::optional<ucs_memory_type_t> required_device_type,
-                  SglSupport sgl_support);
-
     /** Shared by the local and remote prepMemView overloads; kind names which. */
     template<typename DlistT>
     nixl_status_t
@@ -347,7 +333,7 @@ private:
     const ucp_err_handling_mode_t errHandlingMode_;
     std::string workerAddr;
     mutable std::atomic<size_t> sharedWorkerIndex_;
-    const SglSupport sglSupport_;
+    const bool sglEnabled_;
     const bool deviceApiEnabled_;
     nixlBackendTraceSink *const traceSink_;
 
