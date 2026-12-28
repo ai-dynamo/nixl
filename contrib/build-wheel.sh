@@ -121,13 +121,13 @@ TORCH_NIGHTLY_INDEX="https://download.pytorch.org/whl/nightly/${CU_TAG}"
 
 # Build deps for the per-iteration venv; torch is installed separately.
 BUILD_DEPS=(
-    "meson"
-    "meson-python"
-    "pybind11"
-    "patchelf"
-    "pyyaml"
-    "types-PyYAML"
-    "setuptools>=80.9.0"
+    "meson==1.12.1"
+    "meson-python==0.22.1"
+    "pybind11==3.1.0"
+    "patchelf==0.19.3.0"
+    "pyyaml==6.0.5"
+    "types-PyYAML==6.0.12.20261220"
+    "setuptools==84.2.1"
 )
 
 # Slugify a dotted version (e.g. "2.13" -> "213", "3.10" -> "310") so it can

@@ -1245,7 +1245,7 @@
             conf_file=.ci/jenkins/lib/build-wheel-release-poller-matrix.yaml
     description: >
       <b>NIXL release wheel poller</b><br/>
-      • Runs every 4 hours and scans all <code>release/*</code> branches (version &gt;= 1.4.0),
+      • Runs every 4 hours and scans all <code>release/*</code> branches (version &gt;= 1.6.1),
       looking for commits with no
       published wheel set under <code>sw-nbu-swx-nixl-pypi-local/release/</code> in Artifactory<br/>
       • Triggers <code>nixl-build-wheel</code> once per missing commit
