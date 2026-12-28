@@ -15,9 +15,15 @@ namespace {
 
 class FakeRT : public xferBenchRT {
 public:
-    FakeRT(int size, int rank) {
-        setSize(size);
-        setRank(rank);
+    struct Config {
+        int size;
+        int rank;
+        int reduce_status = 0;
+    };
+
+    explicit FakeRT(Config config) : reduce_status_{config.reduce_status} {
+        setSize(config.size);
+        setRank(config.rank);
     }
 
     int
@@ -53,8 +59,11 @@ public:
     int
     reduceSumDouble(double *local, double *global, int) override {
         *global = *local;
-        return 0;
+        return reduce_status_;
     }
+
+private:
+    const int reduce_status_;
 };
 
 class ScopedConfig {
@@ -102,7 +111,7 @@ writeRow(xferBenchStatsWriter::Format format,
          int ranks,
          xferBenchStats stats = makeRunStats()) {
     ScopedConfig config{mode, scheme, devices};
-    FakeRT rt{ranks, 0};
+    FakeRT rt{{.size = ranks, .rank = 0}};
     std::ostringstream output;
     xferBenchStatsWriter writer{rt, {{output, format}}};
     EXPECT_TRUE(writer.write(1000000, 1, std::move(stats)));
@@ -191,7 +200,7 @@ TEST(PrintStatsTest, JsonNumberThatIsNotFiniteIsNull) {
 
 TEST(PrintStatsTest, RepeatCountsRowsWithTheSameSizes) {
     ScopedConfig config{"SG", "pairwise", 1};
-    FakeRT rt{2, 0};
+    FakeRT rt{{.size = 2, .rank = 0}};
     std::ostringstream output;
     xferBenchStatsWriter writer{rt, {{output, xferBenchStatsWriter::Format::JSON_LINES}}};
     ASSERT_TRUE(writer.write(4096, 1, makeRunStats()));
@@ -210,7 +219,7 @@ TEST(PrintStatsTest, RepeatCountsRowsWithTheSameSizes) {
 
 TEST(PrintStatsTest, FailedSinkDoesNotStopTheOtherSinks) {
     ScopedConfig config{"SG", "pairwise", 1};
-    FakeRT rt{2, 0};
+    FakeRT rt{{.size = 2, .rank = 0}};
     std::ostringstream failed;
     failed.setstate(std::ios::badbit);
     std::ostringstream table;
@@ -219,6 +228,19 @@ TEST(PrintStatsTest, FailedSinkDoesNotStopTheOtherSinks) {
                                  {table, xferBenchStatsWriter::Format::TABLE}}};
     EXPECT_FALSE(writer.write(1000000, 1, makeRunStats()));
     EXPECT_EQ(table.str(), table_row);
+}
+
+TEST(PrintStatsTest, FailedReductionWritesNoRow) {
+    ScopedConfig config{"SG", "pairwise", 2};
+    FakeRT rt{{.size = 4, .rank = 0, .reduce_status = -1}};
+    std::ostringstream table;
+    std::ostringstream json;
+    xferBenchStatsWriter writer{rt,
+                                {{table, xferBenchStatsWriter::Format::TABLE},
+                                 {json, xferBenchStatsWriter::Format::JSON_LINES}}};
+    EXPECT_FALSE(writer.write(1000000, 1, makeRunStats()));
+    EXPECT_EQ(table.str(), "");
+    EXPECT_EQ(json.str(), "");
 }
 
 xferMetricStats
