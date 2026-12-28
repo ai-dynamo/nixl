@@ -26,6 +26,7 @@ TEXT_CLEAR="\033[0m"
 
 # Parse commandline arguments with first argument being the install directory.
 INSTALL_DIR=$1
+WORKSPACE_DIR=$(pwd)
 PREVDIR=$(dirname "$(readlink -f "$0")")
 
 if [ -z "$INSTALL_DIR" ]; then
@@ -127,8 +128,34 @@ MC_FORCE_TCP=1 NIXL_MOONCAKE_IP_ADDR=127.0.0.1 ./bin/mooncake_backend_test --ski
 env -u UCX_NET_DEVICES gtest-parallel --workers=1 --serialize_test_cases ./bin/gtest -- --min-tcp-port="$min_gtest_port" --max-tcp-port="$max_gtest_port"
 ./bin/test_plugin
 
-# Redis unit tests
-./bin/unit --gtest_filter='redis*:redisPool*'
+# Redis and transforming backend selection unit tests
+./bin/unit --gtest_filter='redis*:redisPool*:transformingBackendSelectionTest*'
+
+# NVCOMP tests
+./bin/nvcomp_frame_test
+./bin/nvcomp_encode_test
+./bin/nvcomp_decode_test
+UCX_TLS=self,tcp,cuda_copy NIXL_PLUGIN_UCX_SGL_ENABLE=0 ./bin/nvcomp_agent_test
+./bin/nvcomp_engine_test --gtest_filter=-nvcompEngineTest.RepeatedConstructionReleasesDeviceMemory
+NIXL_NVCOMP_TEST_EXCLUSIVE_GPU=1 ./bin/nvcomp_engine_test --gtest_filter=nvcompEngineTest.RepeatedConstructionReleasesDeviceMemory
+
+# WQS plugin unit tests (injected client; need neither hugepages nor a WQS service). The test
+# binary is not installed, so run it from the build tree; libwqs_store.so (wqs_mock) is
+# resolved through ${INSTALL_DIR}/lib. Skipped when the WQS plugin was not built.
+nixl_build_dir="${NIXL_BUILD_DIR:-nixl_build}"
+case "${nixl_build_dir}" in
+    /*) ;;
+    *) nixl_build_dir="${WORKSPACE_DIR}/${nixl_build_dir}" ;;
+esac
+wqs_unit="${nixl_build_dir}/test/gtest/unit/plugins/wqs/wqs_unit"
+if [ -x "${wqs_unit}" ]; then
+    "${wqs_unit}"
+elif [ -f "${NIXL_PLUGIN_DIR}/libplugin_WQS.so" ]; then
+    echo "ERROR: WQS plugin is built but ${wqs_unit} is missing" >&2
+    exit 1
+else
+    echo "WQS plugin not built; skipping WQS unit tests"
+fi
 
 # DOCA telemetry exporter tests: present only when built with the DOCA SDK
 # (TELEMETRY_DOCA). Self-contained - each binds a free loopback port via

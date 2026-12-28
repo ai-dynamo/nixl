@@ -27,43 +27,63 @@
 #include <memory>
 
 class xferBenchWorker {
-    protected:
-        std::string name;
-        xferBenchRT *rt;
-        static std::atomic<int> terminate;
+protected:
+    std::string name;
+    xferBenchRT *rt;
+    static std::atomic<int> terminate;
 
-    public:
-        xferBenchWorker();
-        virtual ~xferBenchWorker();
+public:
+    xferBenchWorker();
+    virtual ~xferBenchWorker();
 
-        std::string getName() const;
-        bool isMasterRank();
-        bool isInitiator();
-        bool isTarget();
-        int
-        synchronize(bool finishing = false);
-        bool signaled() const { return terminate != 0; }
-        static void signalHandler(int signal);
+    std::string
+    getName() const;
+    bool
+    isMasterRank();
+    bool
+    isInitiator();
+    bool
+    isTarget();
+    int
+    synchronize(bool finishing = false);
 
-        // Memory management
-        virtual std::vector<std::vector<xferBenchIOV>> allocateMemory(int num_threads) = 0;
-        virtual void deallocateMemory(std::vector<std::vector<xferBenchIOV>> &iov_lists) = 0;
+    bool
+    signaled() const {
+        return terminate != 0;
+    }
 
-        // Communication and synchronization
-        virtual int exchangeMetadata() = 0;
-        virtual std::vector<std::vector<xferBenchIOV>>
-        exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &local_iov_lists,
-                    size_t block_size) = 0;
-        virtual void
-        poll(size_t block_size) = 0;
-        virtual int
-        synchronizeStart() = 0;
+    static void
+    signalHandler(int signal);
 
-        // Data operations
-        virtual std::variant<xferBenchStats, int>
-        transfer(size_t block_size,
-                 const std::vector<std::vector<xferBenchIOV>> &local_iov_lists,
-                 const std::vector<std::vector<xferBenchIOV>> &remote_iov_lists) = 0;
+    // Memory management
+    virtual std::vector<std::vector<xferBenchIOV>>
+    allocateMemory(int num_threads) = 0;
+    virtual void
+    deallocateMemory(std::vector<std::vector<xferBenchIOV>> &iov_lists) = 0;
+
+    // Communication and synchronization
+    virtual int
+    exchangeMetadata() = 0;
+    virtual std::vector<std::vector<xferBenchIOV>>
+    exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &local_iov_lists,
+                size_t block_size) = 0;
+    virtual void
+    poll(size_t block_size) = 0;
+    virtual int
+    synchronizeStart() = 0;
+
+    // Data operations
+    virtual std::variant<xferBenchStats, int>
+    transfer(size_t block_size,
+             const std::vector<std::vector<xferBenchIOV>> &local_iov_lists,
+             const std::vector<std::vector<xferBenchIOV>> &remote_iov_lists) = 0;
+
+    virtual bool
+    validateTransfer(bool is_initiator,
+                     std::vector<std::vector<xferBenchIOV>> &local_iov_lists,
+                     std::vector<std::vector<xferBenchIOV>> &remote_iov_lists) {
+        return xferBenchUtils::validateTransfer(is_initiator, local_iov_lists, remote_iov_lists);
+    }
 };
 
 #endif // NIXL_BENCHMARK_NIXLBENCH_SRC_WORKER_WORKER_H

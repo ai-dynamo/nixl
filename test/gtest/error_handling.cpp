@@ -19,9 +19,11 @@
 #include <chrono>
 #include <gtest/gtest.h>
 #include <nixl_types.h>
+#include <poll.h>
 #include "common.h"
 #include "common/hw_info.h"
 #include "nixl.h"
+#include "nixl_monitor.h"
 #ifdef HAVE_UCX_BACKEND
 #include "ucx_utils.h"
 #endif
@@ -33,12 +35,17 @@ constexpr std::chrono::seconds wait_timeout{100};
 namespace nixl {
     constexpr const char* ucx_err_handling_mode_key  = "ucx_error_handling_mode";
     constexpr const char* ucx_err_handling_mode_peer = "peer";
+    constexpr const char *ucx_err_handling_mode_failover = "failover";
 
+    /**
+     * @brief Create a UCX backend, optionally overriding the error-handling mode
+     */
     static nixlBackendH *
     createUcxBackend(nixlAgent &agent,
                      const std::string &backend_name,
                      size_t num_workers,
-                     size_t num_threads) {
+                     size_t num_threads,
+                     const std::string &err_handling_mode = "") {
         std::vector<nixl_backend_t> plugins;
         nixl_status_t status = agent.getAvailPlugins(plugins);
         EXPECT_EQ(status, NIXL_SUCCESS);
@@ -52,6 +59,9 @@ namespace nixl {
 
         nixlBackendH* backend_handle = nullptr;
         EXPECT_EQ(ucx_err_handling_mode_peer, params[ucx_err_handling_mode_key]);
+        if (!err_handling_mode.empty()) {
+            params[ucx_err_handling_mode_key] = err_handling_mode;
+        }
         params["num_workers"] = std::to_string(num_workers);
         params["num_threads"] = std::to_string(num_threads);
         // If threadpool is configured always force split
@@ -103,7 +113,8 @@ class TestErrorHandling : public nixl_test_t {
              const std::string &backend_name,
              bool use_prog_thread,
              size_t num_workers,
-             size_t num_threads);
+             size_t num_threads,
+             const std::string &err_handling_mode = "");
 
         void
         destroy();
@@ -124,6 +135,11 @@ class TestErrorHandling : public nixl_test_t {
             return m_priv.get();
         }
 
+        void
+        useMonitor() {
+            m_useMonitor = true;
+        }
+
         nixl_status_t
         waitForCompletion(nixlXferReqH *req_handle, Agent &peer, nixl_notifs_t &peer_notifs);
         nixl_status_t
@@ -136,6 +152,8 @@ class TestErrorHandling : public nixl_test_t {
         bool m_progThread = false;
         nixlBackendH*              m_backend = nullptr;
         std::unique_ptr<nixlAgent> m_priv    = nullptr;
+        bool m_useMonitor = false;
+        std::unique_ptr<nixlCompletionMonitor> m_monitor;
         std::string                m_MetaRemote;
         MemDesc                    m_mem;
     };
@@ -150,7 +168,11 @@ protected:
     };
 
     TestErrorHandling();
-    template<TestType test_type, enum nixl_xfer_op_t op> void testXfer();
+    void
+    SetUp() override;
+    template<TestType test_type, enum nixl_xfer_op_t op>
+    void
+    testXfer();
     void
     testNotifAfterFail();
     void
@@ -161,6 +183,11 @@ protected:
     testMetadataReloadKeepsHandlesValid();
     void
     excludeEfaTransports();
+
+    void
+    useMonitor() {
+        m_Initiator.useMonitor();
+    }
 
 private:
     template<TestType test_type>
@@ -186,6 +213,7 @@ private:
     const bool progThread_;
     size_t numWorkers_;
     size_t numThreads_;
+    std::string errHandlingMode_;
 };
 
 void
@@ -193,15 +221,18 @@ TestErrorHandling::Agent::init(const std::string &name,
                                const std::string &backend_name,
                                bool use_prog_thread,
                                size_t num_workers,
-                               size_t num_threads) {
+                               size_t num_threads,
+                               const std::string &err_handling_mode) {
     nixlAgentConfig cfg;
     m_progThread = use_prog_thread;
     cfg.useProgThread = use_prog_thread;
-    // TODO: remove once access to dedicated workers is properly serialized.
-    cfg.syncMode = nixl_thread_sync_t::NIXL_THREAD_SYNC_RW;
     m_priv = std::make_unique<nixlAgent>(name, cfg);
+    if (m_useMonitor) {
+        m_monitor = std::make_unique<nixlCompletionMonitor>(*m_priv);
+    }
     // At the moment, only UCX backend is tested for error handling support.
-    m_backend = nixl::createUcxBackend(*m_priv, backend_name, num_workers, num_threads);
+    m_backend =
+        nixl::createUcxBackend(*m_priv, backend_name, num_workers, num_threads, err_handling_mode);
     m_mem.init(m_backend);
     m_mem.fillData();
 
@@ -216,6 +247,7 @@ void
 TestErrorHandling::Agent::destroy() {
     m_priv->deregisterMem(m_mem.m_dlist, &m_mem.m_params);
     m_priv->invalidateRemoteMD(m_MetaRemote);
+    m_monitor.reset();
     m_priv.reset();
     m_backend = nullptr;
 }
@@ -249,6 +281,11 @@ TestErrorHandling::Agent::createXferReq(const nixl_xfer_op_t& op,
 
 nixl_status_t
 TestErrorHandling::Agent::postXferReq(nixlXferReqH *req_handle) const {
+    if (m_monitor) {
+        nixl_opt_args_t params;
+        params.monitor = m_monitor.get();
+        return m_priv->postXferReq(req_handle, &params);
+    }
     return m_priv->postXferReq(req_handle);
 }
 
@@ -261,6 +298,20 @@ nixl_status_t
 TestErrorHandling::Agent::waitForCompletion(nixlXferReqH *req_handle,
                                             Agent &peer,
                                             nixl_notifs_t &peer_notifs) {
+    if (m_monitor) {
+        // A peer failure must signal the monitor, because the wait scans also on a timeout
+        pollfd pfd = {m_monitor->fd(), POLLIN, 0};
+        EXPECT_EQ(1, poll(&pfd, 1, std::chrono::milliseconds(wait_timeout).count()));
+        std::vector<nixlXferCompletion> done;
+        EXPECT_EQ(NIXL_SUCCESS, m_monitor->waitAll(done, wait_timeout));
+        if (done.size() == 1) {
+            EXPECT_EQ(NIXL_SUCCESS, m_priv->releaseXferReq(req_handle));
+            return done.front().status;
+        }
+        // Poll below until the transfer finishes, so that the request can be released
+        ADD_FAILURE() << "the monitor returned " << done.size() << " requests";
+    }
+
     const auto deadline = std::chrono::steady_clock::now() + wait_timeout;
     nixl_status_t status;
 
@@ -312,11 +363,43 @@ TestErrorHandling::TestErrorHandling()
     : m_backend_name(GetParam().backendName),
       progThread_(GetParam().progressThreadEnabled),
       numWorkers_(GetParam().numWorkers),
-      numThreads_(GetParam().numThreads) {
+      numThreads_(GetParam().numThreads),
+      errHandlingMode_(GetParam().ucxErrHandlingMode) {
+    m_env.unsetVar("NIXL_PLUGIN_UCX_SGL_ENABLE");
+    m_env.unsetVar("NIXL_UCX_SGL_ENABLE");
     m_env.addVar("UCX_RC_TIMEOUT", "100us");
     m_env.addVar("UCX_RC_RETRY_COUNT", "4");
     m_env.addVar("UCX_UD_TIMEOUT", "3s");
+    // Default 20s keepalive cannot fail every AM lane inside the 100s wait.
+    m_env.addVar("UCX_KEEPALIVE_INTERVAL", "1s");
     m_env.addVar("NIXL_PLUGIN_DIR", std::string(BUILD_DIR) + "/src/plugins/ucx");
+}
+
+void
+TestErrorHandling::SetUp() {
+#ifdef HAVE_UCX_BACKEND
+    if (errHandlingMode_ != nixl::ucx_err_handling_mode_failover) {
+        return;
+    }
+
+    if (::nixl::hwInfo::instance().numEfaDevices > 0) {
+        GTEST_SKIP() << "UCX failover error handling does not support Amazon EFA";
+    }
+
+    unsigned major, minor, release;
+    ucp_get_version(&major, &minor, &release);
+    if (UCP_VERSION(major, minor) < UCP_VERSION(1, 24)) {
+        GTEST_SKIP() << "UCX failover error handling requires UCX 1.24 or newer";
+    }
+
+    // Failover cannot select protocols over shared memory and TCP alone.
+    if (::nixl::hwInfo::instance().numVerbsIbPorts == 0) {
+        GTEST_SKIP() << "UCX failover error handling requires an active RDMA port";
+    }
+
+    // Failover does not support SGL offload, so disable it before enabling failover.
+    m_env.addVar("NIXL_PLUGIN_UCX_SGL_ENABLE", "n");
+#endif
 }
 
 void
@@ -335,11 +418,14 @@ TestErrorHandling::excludeEfaTransports() {
 }
 
 template<TestErrorHandling::TestType test_type, enum nixl_xfer_op_t op>
-void TestErrorHandling::testXfer() {
+void
+TestErrorHandling::testXfer() {
     const std::string initiator_name = "initiator";
     const std::string target_name = "target";
-    m_Initiator.init(initiator_name, m_backend_name, progThread_, numWorkers_, numThreads_);
-    m_Target.init(target_name, m_backend_name, progThread_, numWorkers_, numThreads_);
+    m_Initiator.init(
+        initiator_name, m_backend_name, progThread_, numWorkers_, numThreads_, errHandlingMode_);
+    m_Target.init(
+        target_name, m_backend_name, progThread_, numWorkers_, numThreads_, errHandlingMode_);
 
     exchangeMetaData();
 
@@ -368,7 +454,12 @@ void TestErrorHandling::testXfer() {
                 // on disconnect: the consumer must do it explicitly before
                 // re-registering the failed agent.
                 EXPECT_EQ(m_Initiator.getAgent()->invalidateRemoteMD(target_name), NIXL_SUCCESS);
-                m_Target.init(target_name, m_backend_name, progThread_, numWorkers_, numThreads_);
+                m_Target.init(target_name,
+                              m_backend_name,
+                              progThread_,
+                              numWorkers_,
+                              numThreads_,
+                              errHandlingMode_);
                 exchangeMetaData();
             }
         } else {
@@ -522,6 +613,15 @@ TEST_P(TestErrorHandling, XferPostThenFail) {
     testXfer<TestType::FAIL_AFTER_POST, NIXL_READ>();
 }
 
+TEST_P(TestErrorHandling, XferPostThenFailWithMonitor) {
+    if (!GetParam().progressThreadEnabled) {
+        GTEST_SKIP() << "Completion monitors need a progress thread";
+    }
+    useMonitor();
+    testXfer<TestType::FAIL_AFTER_POST, NIXL_WRITE>();
+    testXfer<TestType::FAIL_AFTER_POST, NIXL_READ>();
+}
+
 TEST_P(TestErrorHandling, StalePreppedDlistRejectedAfterReregistration) {
     testStalePreppedDlist();
 }
@@ -541,8 +641,10 @@ void
 TestErrorHandling::testStalePreppedDlist() {
     const std::string initiator_name = "initiator";
     const std::string target_name = "target";
-    m_Initiator.init(initiator_name, m_backend_name, progThread_, numWorkers_, numThreads_);
-    m_Target.init(target_name, m_backend_name, progThread_, numWorkers_, numThreads_);
+    m_Initiator.init(
+        initiator_name, m_backend_name, progThread_, numWorkers_, numThreads_, errHandlingMode_);
+    m_Target.init(
+        target_name, m_backend_name, progThread_, numWorkers_, numThreads_, errHandlingMode_);
     exchangeMetaData();
 
     nixl_xfer_dlist_t l_descs(DRAM_SEG), r_descs(DRAM_SEG);
@@ -590,8 +692,10 @@ void
 TestErrorHandling::testStaleXferHandle() {
     const std::string initiator_name = "initiator";
     const std::string target_name = "target";
-    m_Initiator.init(initiator_name, m_backend_name, progThread_, numWorkers_, numThreads_);
-    m_Target.init(target_name, m_backend_name, progThread_, numWorkers_, numThreads_);
+    m_Initiator.init(
+        initiator_name, m_backend_name, progThread_, numWorkers_, numThreads_, errHandlingMode_);
+    m_Target.init(
+        target_name, m_backend_name, progThread_, numWorkers_, numThreads_, errHandlingMode_);
     exchangeMetaData();
 
     nixl_xfer_dlist_t l_descs(DRAM_SEG), r_descs(DRAM_SEG);
@@ -635,8 +739,10 @@ void
 TestErrorHandling::testMetadataReloadKeepsHandlesValid() {
     const std::string initiator_name = "initiator";
     const std::string target_name = "target";
-    m_Initiator.init(initiator_name, m_backend_name, progThread_, numWorkers_, numThreads_);
-    m_Target.init(target_name, m_backend_name, progThread_, numWorkers_, numThreads_);
+    m_Initiator.init(
+        initiator_name, m_backend_name, progThread_, numWorkers_, numThreads_, errHandlingMode_);
+    m_Target.init(
+        target_name, m_backend_name, progThread_, numWorkers_, numThreads_, errHandlingMode_);
     exchangeMetaData();
 
     nixl_xfer_dlist_t l_descs(DRAM_SEG), r_descs(DRAM_SEG);
@@ -693,5 +799,36 @@ NIXL_INSTANTIATE_TEST(ucx, TestErrorHandling, "UCX", true, 1, 0, "");
 NIXL_INSTANTIATE_TEST(ucx_no_pt, TestErrorHandling, "UCX", false, 1, 0, "");
 NIXL_INSTANTIATE_TEST(ucx_threadpool, TestErrorHandling, "UCX", true, 2, 1, "");
 NIXL_INSTANTIATE_TEST(ucx_threadpool_no_pt, TestErrorHandling, "UCX", false, 2, 1, "");
+
+#ifdef HAVE_UCX_ERR_HANDLING_FAILOVER
+NIXL_INSTANTIATE_TEST_UCX_ERR_MODE(ucx_failover,
+                                   TestErrorHandling,
+                                   "UCX",
+                                   true,
+                                   1,
+                                   0,
+                                   nixl::ucx_err_handling_mode_failover);
+NIXL_INSTANTIATE_TEST_UCX_ERR_MODE(ucx_failover_no_pt,
+                                   TestErrorHandling,
+                                   "UCX",
+                                   false,
+                                   1,
+                                   0,
+                                   nixl::ucx_err_handling_mode_failover);
+NIXL_INSTANTIATE_TEST_UCX_ERR_MODE(ucx_failover_threadpool,
+                                   TestErrorHandling,
+                                   "UCX",
+                                   true,
+                                   2,
+                                   1,
+                                   nixl::ucx_err_handling_mode_failover);
+NIXL_INSTANTIATE_TEST_UCX_ERR_MODE(ucx_failover_threadpool_no_pt,
+                                   TestErrorHandling,
+                                   "UCX",
+                                   false,
+                                   2,
+                                   1,
+                                   nixl::ucx_err_handling_mode_failover);
+#endif
 
 } // namespace gtest

@@ -19,6 +19,7 @@
 #define GPUNETIO_BACKEND_H
 
 #include "gpunetio_backend_aux.h"
+#include "gpunetio_device_memview.h"
 
 class nixlDocaEngine : public nixlBackendEngine {
 public:
@@ -53,6 +54,28 @@ public:
     volatile uint32_t *pthrStop;
     nixlDocaEngine(const nixlBackendInitParams *init_params);
     ~nixlDocaEngine();
+
+    /**
+     * Prepare a device GET view while the engine GPU is active on the calling thread.
+     * Requires native_qp_count > 0. Select the same native_channel for matching local and
+     * remote views; remote descriptors require a completed connection, and every remote
+     * view must name the same peer while device channels are bound to it.
+     * Keep registrations, buffers and views alive through kernels and NIC work.
+     */
+    nixl_status_t
+    prepMemView(const nixl_meta_dlist_t &,
+                nixlMemViewH &,
+                const nixl_opt_b_args_t *) const override;
+    nixl_status_t
+    prepMemView(const nixl_remote_meta_dlist_t &,
+                nixlMemViewH &,
+                const nixl_opt_b_args_t *) const override;
+    /**
+     * Release a view after its kernels and accepted NIC work finish.
+     * Active or failed lanes retain the view and MR pins; their buffers must
+     * remain allocated until safe teardown. Release does not cancel GPU work.
+     */
+    void releaseMemView(nixlMemViewH) const override;
 
     bool
     supportsProgTh() const {
@@ -131,6 +154,17 @@ public:
     recvRemoteAgentName(int oob_sock_client, std::string &remote_agent);
 
 private:
+    // Device GET QPs per peer, next to the host transfer and notification QPs.
+    uint32_t nativeQpCount_ = 0;
+    // Device GET channels; null when nativeQpCount_ is 0.
+    mutable std::unique_ptr<nixlGpunetioNativeState> nativeState_;
+    void
+    initializeNativeState();
+    nixl_status_t
+    prepareNativeView(const nixl_meta_dlist_t *,
+                      const nixl_remote_meta_dlist_t *,
+                      nixlMemViewH &,
+                      const nixl_opt_b_args_t *) const;
     struct doca_log_backend *sdk_log;
     std::string msg_tag_start = "DOCAS";
     std::string msg_tag_end = "DOCAE";
@@ -150,6 +184,11 @@ private:
     cudaStream_t wait_stream;
     mutable std::atomic<uint32_t> xferStream;
     mutable std::mutex postLock_;
+    // postXfer and genNotif hand work to the GPU under a shared lock; holdPosts() takes it
+    // exclusively, with a deadline.
+    mutable std::shared_timed_mutex postGate_;
+    // Ring slots with a launched post kernel; holdPosts() waits until each slot completes.
+    mutable std::atomic<uint32_t> launchedSlots_{0};
 
     struct docaSlotDesc *xferReqRingGpu;
     struct docaSlotDesc *xferReqRingCpu;
@@ -172,6 +211,7 @@ private:
     std::unordered_map<std::string, nixlDocaConnection> remoteConnMap;
     std::unordered_map<std::string, struct nixlDocaRdmaQp *> qpMap;
     std::unique_ptr<nixlDocaRdmaQp> retainedQp_;
+    bool qpRollbackFailed_ = false;
     std::unordered_map<std::string, int> connMap;
     std::unordered_map<std::string, struct nixlDocaNotif *> notifMap;
 
@@ -217,6 +257,23 @@ private:
     progressThreadStart();
     void
     progressThreadStop();
+
+    // Freeing CUDA memory or unregistering host memory waits for every kernel in the process, and
+    // a progress kernel runs until its engine is destroyed. Another engine's teardown calls
+    // holdPosts() on every engine, then pauseProgress(), and finally resumeProgress(). When
+    // holdPosts() misses the deadline or pauseProgress() fails, both return false and the
+    // teardown releases the engines it holds instead. launchProgress() returns false, and marks
+    // the engine failed, when the kernel does not start.
+    bool
+    launchProgress();
+    bool
+    holdPosts(std::chrono::steady_clock::time_point deadline);
+    void
+    releasePosts();
+    bool
+    pauseProgress();
+    void
+    resumeProgress();
 
 
     nixl_status_t

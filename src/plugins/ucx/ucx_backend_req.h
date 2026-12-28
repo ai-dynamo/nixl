@@ -39,10 +39,6 @@ public:
     std::uint64_t traceRequestId = 0;
     std::uint64_t traceExecution = 0;
 
-#ifdef HAVE_UCX_SGL_API
-    std::optional<nixl::ucx::sglXfer> sgl;
-#endif
-
     explicit nixlUcxBackendReqH(nixlUcxWorker *worker) {
         setWorker(worker);
     }
@@ -50,10 +46,11 @@ public:
     void
     init(const ucx_connection_ptr_t &conn, const nixlUcxEp &ep) {
         NIXL_ASSERT(requests_.empty());
-        NIXL_ASSERT(notifReq_ == nullptr);
         conn_ = conn;
         ep_ = &ep;
-        notifStatus_ = notif_.empty() ? NIXL_SUCCESS : NIXL_IN_PROG;
+        if (notif_.empty()) {
+            notifStatus_.reset();
+        }
     }
 
     [[nodiscard]] const nixlUcxEp &
@@ -82,10 +79,11 @@ public:
     flush() {
         nixlUcxReq req = nullptr;
         const bool has_notif = !notif_.empty();
-        NIXL_ASSERT(has_notif == (notifStatus_ == NIXL_IN_PROG));
-        const nixl_status_t status = ep_->flushEp(req, has_notif ? flushCb : nullptr, this);
-        if (has_notif && (status == NIXL_SUCCESS)) {
-            sendNotif();
+        NIXL_ASSERT(has_notif == (notifStatus_ != nullptr));
+        const bool need_cb = has_notif || (callback_ != nullptr);
+        const nixl_status_t status = ep_->flushEp(req, need_cb ? flushCb : nullptr, this);
+        if (need_cb && (status == NIXL_SUCCESS)) {
+            flushCb(nullptr, UCS_OK, this);
         }
 
         return append(status, req);
@@ -95,6 +93,14 @@ public:
     setNotif(std::string &&notif) {
         NIXL_ASSERT(!hasPendingRequests());
         notif_ = std::move(notif);
+        notifStatus_ =
+            notif_.empty() ? nullptr : std::make_shared<nixl::ucx::amSendStatus>(NIXL_IN_PROG);
+    }
+
+    // The callback is not owned and must stay valid until the request is released
+    virtual void
+    setCallback(nixlBackendReqCallback *callback) {
+        callback_ = callback;
     }
 
     [[nodiscard]] virtual bool
@@ -102,15 +108,18 @@ public:
         return false;
     }
 
+#ifdef HAVE_UCX_SGL_API
+    [[nodiscard]] virtual std::optional<nixl::ucx::sglXfer> &
+    getSgl() noexcept {
+        return sgl_;
+    }
+#endif
+
     virtual void
     release() {
         size_t incomplete_reqs = 0;
         for (nixlUcxReq req : requests_) {
             incomplete_reqs += releaseRequest(req);
-        }
-        const nixlUcxReq notif_req = notifReq_.exchange(nullptr);
-        if (notif_req != nullptr) {
-            incomplete_reqs += releaseRequest(notif_req);
         }
         if (incomplete_reqs != 0) {
             NIXL_WARN << "request handle " << this << " released with " << incomplete_reqs
@@ -123,7 +132,7 @@ public:
     status() {
         if (requests_.empty()) {
             /* No pending transmissions */
-            if (notifStatus_.load(std::memory_order_relaxed) == NIXL_IN_PROG) {
+            if (notifStatus_ && (notifStatus_->load(std::memory_order_relaxed) == NIXL_IN_PROG)) {
                 worker_->progressLoop();
             }
             return notifStatus();
@@ -186,17 +195,18 @@ protected:
         worker_ = worker;
     }
 
-    void
+    nixl_status_t
     sendNotif() {
         NIXL_ASSERT(!notif_.empty());
-        nixlUcxReq req = nullptr;
-        const nixl_status_t status = getEp().sendAm(
-            nixl::ucx::am_cb_op_t::NOTIF_STR, std::move(notif_), UCP_AM_SEND_FLAG_EAGER, &req);
-        notif_.clear();
-        if (status == NIXL_IN_PROG) {
-            notifReq_ = req;
+        const nixl_status_t status = getEp().sendAm(nixl::ucx::am_cb_op_t::NOTIF_STR,
+                                                    std::exchange(notif_, {}),
+                                                    UCP_AM_SEND_FLAG_EAGER,
+                                                    notifStatus_,
+                                                    callback_);
+        if (status != NIXL_IN_PROG) {
+            notifStatus_->store(status);
         }
-        notifStatus_ = status;
+        return status;
     }
 
 private:
@@ -206,26 +216,27 @@ private:
 
     static void
     flushCb(void *, ucs_status_t status, void *user_data) {
-        if (status == UCS_OK) {
-            static_cast<nixlUcxBackendReqH *>(user_data)->sendNotif();
+        const auto handle = static_cast<nixlUcxBackendReqH *>(user_data);
+        nixl_status_t result = nixl::ucx::ucsToNixlStatus(status);
+        if ((status == UCS_OK) && !handle->notif_.empty()) {
+            result = handle->sendNotif();
+            if (result == NIXL_IN_PROG) {
+                // The send callback calls the request callback
+                return;
+            }
+        }
+        if (handle->callback_ != nullptr) {
+            handle->callback_->completed(result);
         }
     }
 
     [[nodiscard]] nixl_status_t
     notifStatus() {
-        const nixlUcxReq req = notifReq_.load(std::memory_order_acquire);
-        if (req != nullptr) {
-            const nixl_status_t status = nixl::ucx::ucsToNixlStatus(ucp_request_check_status(req));
-            if (status == NIXL_IN_PROG) {
-                return status;
-            }
-
-            worker_->reqRelease(req);
-            notifReq_ = nullptr;
-            notifStatus_ = status;
+        if (!notifStatus_) {
+            return NIXL_SUCCESS;
         }
 
-        const nixl_status_t status = notifStatus_.load(std::memory_order_acquire);
+        const nixl_status_t status = notifStatus_->load(std::memory_order_acquire);
         if ((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG)) {
             return status;
         }
@@ -249,7 +260,7 @@ private:
     void
     reset() noexcept {
         requests_.clear();
-        notifReq_ = nullptr;
+        notifStatus_.reset();
         notif_.clear();
         conn_.reset();
         ep_ = nullptr;
@@ -262,6 +273,10 @@ private:
         return (conn_status != NIXL_SUCCESS) ? conn_status : status;
     }
 
+#ifdef HAVE_UCX_SGL_API
+    std::optional<nixl::ucx::sglXfer> sgl_;
+#endif
+
     // Keeps the connection (which owns the endpoint) alive for the lifetime
     // of the request handle.
     ucx_connection_ptr_t conn_;
@@ -270,8 +285,9 @@ private:
     absl::InlinedVector<nixlUcxReq, max_requests> requests_;
     nixlUcxWorker *worker_ = nullptr;
     std::string notif_;
-    std::atomic<nixlUcxReq> notifReq_{nullptr};
-    std::atomic<nixl_status_t> notifStatus_{NIXL_SUCCESS};
+    // Status of the notification send, shared with that send; null without a notification.
+    std::shared_ptr<nixl::ucx::amSendStatus> notifStatus_;
+    nixlBackendReqCallback *callback_ = nullptr;
 };
 
 #endif // NIXL_SRC_PLUGINS_UCX_UCX_BACKEND_REQ_H

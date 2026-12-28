@@ -95,17 +95,18 @@ put(const memViewElem &src,
  * @param xfer_status [in,out] Optional status handle
  *                            (use @ref nixl::gpu::getXferStatus)
  *
- * @return NIXL_ERR_NOT_SUPPORTED Get is not supported yet.
+ * @return NIXL_IN_PROG Transfer posted successfully.
+ * @return NIXL_ERR_NOT_SUPPORTED The backend does not support GET.
  */
 template<level_t level = level_t::THREAD, exec_mode_t mode = exec_mode_t::DYNAMIC>
 __device__ nixl_status_t
-get(const memViewElem &,
-    const memViewElem &,
-    size_t,
-    unsigned = 0,
-    uint64_t = 0,
-    xferStatusH * = nullptr) {
-    return NIXL_ERR_NOT_SUPPORTED;
+get(const memViewElem &dst,
+    const memViewElem &src,
+    size_t size,
+    unsigned channel_id = 0,
+    uint64_t flags = 0,
+    xferStatusH *xfer_status = nullptr) {
+    return impl::get<level, mode>(dst, src, size, channel_id, flags, xfer_status);
 }
 
 /**
@@ -197,7 +198,7 @@ flush(const nixlMemViewH &remote, unsigned channel_id = 0) {
  * @return NIXL_ERR_BACKEND An error occurred in the backend.
  */
 template<nixl_gpu_level_t level = nixl_gpu_level_t::THREAD,
-         nixl_device_exec_mode_t mode = nixl_device_exec_mode_t::DYNAMIC>
+         nixl::gpu::exec_mode_t mode = nixl::gpu::exec_mode_t::DYNAMIC>
 __device__ nixl_status_t
 nixlGpuGetXferStatus(nixlGpuXferStatusH &xfer_status) {
     return nixl::gpu::getXferStatus<level, mode>(xfer_status);
@@ -224,7 +225,7 @@ nixlGpuGetXferStatus(nixlGpuXferStatusH &xfer_status) {
  * @return NIXL_ERR_BACKEND An error occurred in the backend.
  */
 template<nixl_gpu_level_t level = nixl_gpu_level_t::THREAD,
-         nixl_device_exec_mode_t mode = nixl_device_exec_mode_t::DYNAMIC>
+         nixl::gpu::exec_mode_t mode = nixl::gpu::exec_mode_t::DYNAMIC>
 __device__ nixl_status_t
 nixlPut(const nixlMemViewElem &src,
         const nixlMemViewElem &dst,
@@ -255,7 +256,7 @@ nixlPut(const nixlMemViewElem &src,
  * @return NIXL_ERR_BACKEND An error occurred in the backend.
  */
 template<nixl_gpu_level_t level = nixl_gpu_level_t::THREAD,
-         nixl_device_exec_mode_t mode = nixl_device_exec_mode_t::DYNAMIC>
+         nixl::gpu::exec_mode_t mode = nixl::gpu::exec_mode_t::DYNAMIC>
 __device__ nixl_status_t
 nixlAtomicAdd(uint64_t value,
               const nixlMemViewElem &counter,
@@ -281,7 +282,7 @@ nixlAtomicAdd(uint64_t value,
  *
  * @return Pointer to the mapped memory, or nullptr if not available.
  */
-template<nixl_device_exec_mode_t mode = nixl_device_exec_mode_t::DYNAMIC>
+template<nixl::gpu::exec_mode_t mode = nixl::gpu::exec_mode_t::DYNAMIC>
 __device__ inline void *
 nixlGetPtr(nixlMemViewH mvh, size_t index) {
     return nixl::gpu::getPtr<mode>(mvh, index);

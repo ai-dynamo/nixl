@@ -46,11 +46,13 @@ public:
 
         bool remote_xfer = srcAgentName_ != dstAgentName_;
         if (remote_xfer) {
-            CHECK(src_engine->supportsRemote()) << "Local engine does not support remote transfers";
+            NIXL_ASSERT_ALWAYS(src_engine->supportsRemote())
+                << "Local engine does not support remote transfers";
             dstDevId_ = 1;
             verifyConnInfo();
         } else {
-            CHECK(src_engine->supportsLocal()) << "Local engine does not support local transfers";
+            NIXL_ASSERT_ALWAYS(src_engine->supportsLocal())
+                << "Local engine does not support local transfers";
             dstDevId_ = srcDevId_;
         }
 
@@ -61,7 +63,9 @@ public:
                 std::make_unique<memoryHandler<dstMemType>>(bufferSize_, dstDevId_ + i));
         }
 
-        if (dstBackendEngine_->supportsNotif()) setupNotifs("Test");
+        if (dstBackendEngine_->supportsCapability(nixl_backend_capability_t::NOTIF)) {
+            setupNotifs("Test");
+        }
 
         registerMems();
         prepMems(split_buf, remote_xfer);
@@ -210,7 +214,7 @@ private:
 
     void
     verifyTransfer(nixl_xfer_op_t op) {
-        if (srcBackendEngine_->supportsNotif()) {
+        if (srcBackendEngine_->supportsCapability(nixl_backend_capability_t::NOTIF)) {
             verifyNotifs(xferOptArgs_.notifMsg);
 
             xferOptArgs_.notifMsg = "";

@@ -3,7 +3,20 @@ name: Clang Format Check
 on: [pull_request]
 
 jobs:
+  changes:
+    uses: ./.github/workflows/changes.yml
+    permissions:
+      contents: read
+      pull-requests: read
+
   clang-format:
+    needs: changes
+    # A failed or cancelled `changes` job must run this job: success() is implicit
+    # otherwise and a skipped job satisfies required checks.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' ||
+        contains(fromJSON(needs.changes.outputs.components), 'all') ||
+        contains(fromJSON(needs.changes.outputs.components), 'ci') ||
+        contains(fromJSON(needs.changes.outputs.components), 'nixl_store')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -19,7 +32,7 @@ jobs:
         FILE_PATTERN='\.(cpp|h|cc|c|cxx|hpp|cu|cuh)$'
 
         echo "### Modified C/C++ files:"
-        FILES=$(git diff --name-only HEAD^1 HEAD -- . ':(exclude)examples/device/ep' | grep -E "$FILE_PATTERN") || true
+        FILES=$(git diff --name-only HEAD^1 HEAD -- . ':(exclude)examples/device/ep' ':(exclude)runtime/ep' | grep -E "$FILE_PATTERN") || true
         [ -z "$FILES" ] && echo "(none)" || echo "$FILES"
 
         echo "### clang format errors:"

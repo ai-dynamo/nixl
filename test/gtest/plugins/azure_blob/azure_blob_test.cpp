@@ -22,6 +22,7 @@
 #include <azure/storage/blobs.hpp>
 #include <azure/identity/default_azure_credential.hpp>
 
+#include "../../common.h"
 #include "../plugins_common.h"
 #include "../transfer_handler.h"
 #include "azure_blob/azure_blob_backend.h"
@@ -130,12 +131,35 @@ TEST_P(setupAzureBlobTestFixture, queryMemTest) {
     descs.addDesc(nixlBlobDesc(nixlBasicDesc(), "test-obj-key-1"));
     descs.addDesc(nixlBlobDesc(nixlBasicDesc(), "test-obj-key-nonexistent"));
     std::vector<nixl_query_resp_t> resp;
-    localBackendEngine_->queryMem(descs, resp);
+    EXPECT_EQ(localBackendEngine_->queryMem(descs, resp), NIXL_SUCCESS);
 
     EXPECT_EQ(resp.size(), 3);
     EXPECT_EQ(resp[0].has_value(), true);
     EXPECT_EQ(resp[1].has_value(), true);
     EXPECT_EQ(resp[2].has_value(), false);
+}
+
+// A container that does not exist is a configuration error, not a miss.
+// GetProperties returns 404 for both cases; only the error code
+// (ContainerNotFound vs BlobNotFound) tells them apart.
+TEST_P(setupAzureBlobTestFixture, queryMemMissingContainerIsError) {
+    nixl_b_params_t missing_container_params = azure_blob_params;
+    missing_container_params["container_name"] =
+        azure_blob_params["container_name"] + "-does-not-exist";
+    nixlBackendInitParams init_params = GetParam();
+    init_params.customParams = &missing_container_params;
+    nixlAzureBlobEngine engine(&init_params);
+    ASSERT_FALSE(engine.getInitErr());
+
+    nixl_reg_dlist_t descs(OBJ_SEG);
+    descs.addDesc(nixlBlobDesc(nixlBasicDesc(), "test-obj-key-0"));
+    std::vector<nixl_query_resp_t> resp;
+
+    const gtest::LogIgnoreGuard client_error("checkBlobExistsAsync container error");
+    const gtest::LogIgnoreGuard query_error("Failed to query memory");
+    EXPECT_EQ(engine.queryMem(descs, resp), NIXL_ERR_BACKEND);
+    EXPECT_EQ(client_error.getIgnoredCount(), 1);
+    EXPECT_EQ(query_error.getIgnoredCount(), 1);
 }
 
 INSTANTIATE_TEST_SUITE_P(AzureBlobTests,

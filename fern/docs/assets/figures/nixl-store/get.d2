@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Phase 3: Get
+# Solid arrows: requests. Dashed arrows: results or observed completion.
+shape: sequence-diagram
+
+actor0: "Consumer"
+actor1: "NSClient A"
+actor2: "Manager"
+actor3: "NSClient B"
+
+actor0 -> actor1: "Get key into destination"
+actor1 -> actor2: "Resolve and acquire reference"
+actor2 -> actor1: "Committed slot" {style.stroke-dash: 6}
+actor1 -> actor3: "NIXL READ"
+actor3 -> actor1: "Payload reaches staging" {style.stroke-dash: 6}
+actor1 -> actor2: "Queue reference release"
+actor1 -> actor0: "Request copy from staging"
+actor0 -> actor1: "Copy complete" {style.stroke-dash: 6}
+actor1 -> actor0: "GetResult: COMPLETE" {style.stroke-dash: 6}

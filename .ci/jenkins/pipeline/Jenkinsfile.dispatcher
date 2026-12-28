@@ -214,6 +214,12 @@ withCredentials([usernamePassword(credentialsId: 'svc-nixl-github-token', passwo
   githubHelper = GithubHelper.getInstance("${GIT_PASSWORD}", VARIABLE_FROM_POST)
 }
 
+def pipelineOverviewUrl = "${env.BUILD_URL}/pipeline-overview/"
+
+// Update GitHub commit status
+githubHelper.updateCommitStatus(pipelineOverviewUrl, "NIXL CI started", GitHubCommitState.PENDING)
+currentBuild.description = githubHelper.getBuildDescription()
+
 // Abort previous dispatcher runs for the same PR and their leaf jobs
 def currentPrNumber = githubHelper.getPRNumber()?.toString()
 if (currentPrNumber) {
@@ -234,10 +240,10 @@ if (currentPrNumber) {
       echo "PR #${currentPrNumber}: found ${staleBuilds.size()} stale dispatcher(s) to abort"
     }
 
-    // Targets to kill as [jobFullName, buildNumber] pairs - holding Run objects
+    // Targets to abort as [jobFullName, buildNumber] pairs - holding Run objects
     // across the sleep below breaks the pipeline state checkpoint (WorkflowRun is
     // not serializable). Leaf builds are collected from each stale dispatcher's
-    // console log and listed first, so they are killed before their dispatcher.
+    // console log and listed first, so they are stopped before their dispatcher.
     def targets = []
     staleBuilds.each { b ->
       b.getLog(1000).each { line ->
@@ -250,37 +256,79 @@ if (currentPrNumber) {
     targets.addAll(staleBuilds.collect { [env.JOB_NAME, it.number] })
     staleBuilds = null
 
-    for (int attempt = 1; attempt <= 3; attempt++) {
-      def alive = targets.findAll { t ->
-        Jenkins.instance.getItemByFullName(t[0])?.getBuildByNumber(t[1])?.isBuilding()
+    // doKill() skips the kubernetes plugin's pod cleanup, so agent pods outlive the
+    // build until activeDeadlineSeconds. Escalate stop -> term -> kill: doTerm() ends steps
+    // stuck after the stop (e.g. a Slurm srun) but still lets the build's cleanup run.
+    def runOf = { t -> Jenkins.instance.getItemByFullName(t[0])?.getBuildByNumber(t[1]) }
+    def isAlive = { t -> runOf(t)?.isBuilding() }
+    targets.findAll(isAlive).each { t ->
+      try {
+        runOf(t)?.addAction(new jenkins.model.InterruptedBuildAction([
+          new jenkins.model.CauseOfInterruption.UserInterruption("${env.JOB_NAME} #${env.BUILD_NUMBER} (superseded)".toString())
+        ]))
+      } catch (Exception e) {
+        if (e instanceof InterruptedException) throw e
+        echo "Could not mark ${t[0]} #${t[1]} as superseded: ${e.message}"
       }
+    }
+    for (String action in ['Stopping', 'Terminating']) {
+      targets.findAll(isAlive).each { t ->
+        echo "${action} ${t[0]} #${t[1]}"
+        try {
+          if (action == 'Stopping') {
+            runOf(t)?.doStop()
+          } else {
+            runOf(t)?.doTerm()
+          }
+        } catch (Exception e) {
+          if (e instanceof InterruptedException) throw e
+          echo "Could not ${action == 'Stopping' ? 'stop' : 'terminate'} ${t[0]} #${t[1]}: ${e.message}"
+        }
+      }
+      int grace = action == 'Stopping' ? 90 : 180
+      for (int waited = 0; waited < grace && targets.findAll(isAlive); waited += 30) {
+        sleep 30
+      }
+    }
+    for (int attempt = 1; attempt <= 3; attempt++) {
+      def alive = targets.findAll(isAlive)
       if (!alive) break
       alive.each { t ->
-        echo "${attempt > 1 ? 'Retry ' + attempt + ': ' : ''}Killing ${t[0]} #${t[1]}"
-        Jenkins.instance.getItemByFullName(t[0])?.getBuildByNumber(t[1])?.doKill()
+        echo "${attempt > 1 ? 'Retry ' + attempt + ': ' : ''}Killing ${t[0]} #${t[1]} (still running after terminate)"
+        try {
+          runOf(t)?.doKill()
+        } catch (Exception e) {
+          if (e instanceof InterruptedException) throw e
+          echo "Could not kill ${t[0]} #${t[1]}: ${e.message}"
+        }
       }
       if (attempt < 3) sleep 5
     }
   } catch(Exception e) {
+    if (e instanceof InterruptedException) {
+      try {
+        githubHelper.updateCommitStatus(pipelineOverviewUrl, "NIXL CI aborted", GitHubCommitState.FAILURE)
+      } finally {
+        throw e
+      }
+    }
     echo "Could not abort previous builds: ${e.message}"
   }
+  // A stale run may post its final status after ours; restore ours on top of it.
+  githubHelper.updateCommitStatus(pipelineOverviewUrl, "NIXL CI started", GitHubCommitState.PENDING)
 }
-
-def pipelineOverviewUrl = "${env.BUILD_URL}/pipeline-overview/"
-
-// Update GitHub commit status
-githubHelper.updateCommitStatus(pipelineOverviewUrl, "NIXL CI started", GitHubCommitState.PENDING)
-currentBuild.description = githubHelper.getBuildDescription()
 
 // Leaf jobs to dispatch, keyed by parallel-branch name. A job runs when the
 // PR's component set contains 'all' or any of the job's components; [] means
 // it runs only on 'all'.
 def leafJobs = [
-    'non-gpu':         [job: 'nixl-ci-non-gpu',            components: []],
+    'non-gpu':         [job: 'nixl-ci-non-gpu',            components: ['nixl_store']],
     'gpu':             [job: 'nixl-ci-gpu',                components: []],
+    'cmx':             [job: 'nixl-ci-cmx',                components: []],
     'dl-gpu':          [job: 'nixl-ci-dl-gpu',             components: []],
     'dl-gpu-ep':       [job: 'nixl-ci-dl-gpu-ep',          components: []],
     'gpu-vr':          [job: 'nixl-ci-gpu-vr',             components: []],
+    'gpu-vr-ep':       [job: 'nixl-ci-gpu-vr-ep',          components: []],
     'wheel':           [job: 'nixl-ci-build-wheel',        components: []],
     'sanitizers':      [job: 'nixl-ci-test-sanitizers',    components: []],
     'build-container': [job: 'nixl-ci-build-container-pr', components: []],
@@ -328,7 +376,7 @@ try {
     if (run) {
         parallel(run.collectEntries { branchName, leaf ->
             [(branchName): {
-                catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
+                catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE', catchInterruptions: false) {
                     build job: leaf.job, parameters: [
                         string(name: 'sha1', value: mergedSHA),
                         string(name: 'githubData', value: VARIABLE_FROM_POST)
@@ -341,6 +389,7 @@ try {
     githubHelper.updateCommitStatus(pipelineOverviewUrl, statusText("NIXL CI ended: ran ${run.size()}/${leafJobs.size()} jobs (${summary})"), GitHubCommitState.SUCCESS)
 } catch(Exception ex) {
     println ex
-    githubHelper.updateCommitStatus(pipelineOverviewUrl, "NIXL CI ended", GitHubCommitState.FAILURE)
+    boolean aborted = ex instanceof InterruptedException
+    githubHelper.updateCommitStatus(pipelineOverviewUrl, aborted ? "NIXL CI aborted" : "NIXL CI ended", GitHubCommitState.FAILURE)
     throw ex
 }

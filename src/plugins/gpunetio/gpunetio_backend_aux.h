@@ -21,10 +21,12 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -62,6 +64,44 @@
 #include "gpunetio_oob_endpoint.h"
 
 namespace nixl::gpunetio {
+
+inline constexpr uint32_t maxNativeQps = 32;
+
+#ifdef NIXL_GPUNETIO_DEVICE_API_HOST
+inline constexpr uint32_t defaultNativeQps = 1;
+#else
+inline constexpr uint32_t defaultNativeQps = 0;
+#endif
+
+/** Device GET QPs per peer; 0 creates none and disables device GET. */
+inline uint32_t
+parseNativeQps(std::string_view value) {
+    if (value.empty()) {
+        return defaultNativeQps;
+    }
+    uint32_t count = 0;
+    const auto result = std::from_chars(value.data(), value.data() + value.size(), count);
+    if (result.ec != std::errc{} || result.ptr != value.data() + value.size() ||
+        count > maxNativeQps) {
+        throw std::invalid_argument("native_qp_count must be an integer in [0, 32]");
+    }
+    return count;
+}
+
+inline bool
+parseNativeChannel(std::string_view value, uint32_t count, uint32_t &channel) {
+    channel = 0;
+    if (value.empty()) {
+        return count != 0;
+    }
+    constexpr std::string_view prefix = "native_channel=";
+    if (value.substr(0, prefix.size()) != prefix) {
+        return false;
+    }
+    value.remove_prefix(prefix.size());
+    const auto result = std::from_chars(value.data(), value.data() + value.size(), channel);
+    return result.ec == std::errc{} && result.ptr == value.data() + value.size() && channel < count;
+}
 
 struct readRange {
     uintptr_t localAddr;
@@ -186,6 +226,9 @@ struct docaGpuState {
     // Host requests EXIT at teardown; either side can latch ABORT on failure.
     uint32_t control;
     uint32_t inflight;
+    // Only the host writes it: nonzero makes the progress kernel return between iterations, and a
+    // relaunch resumes from the state kept in GPU memory.
+    uint32_t pause;
 };
 
 constexpr uint32_t DOCA_GPU_EXIT = 1U;
@@ -242,7 +285,8 @@ public:
 // A private metadata has to implement get, and has all the metadata
 class nixlDocaPrivateMetadata : public nixlBackendMD {
 private:
-    std::unique_ptr<nixl::doca::verbs::mr> mr;
+    std::shared_ptr<nixl::doca::verbs::mr> mr;
+    uint32_t devId = 0;
     bool peerGpu = false; // VRAM owned by a GPU other than the engine's
     nixl_blob_t remoteMrStr;
 
@@ -287,11 +331,20 @@ struct nixlDocaRdmaQp {
     std::vector<uint32_t> qpn_write;
     std::vector<uint32_t> rqpn_write;
     std::vector<bool> writeProgrammed;
+    // Device GET channels. Only device kernels post on them, never the host progress kernels:
+    // device completion checks every CQE of its QP in FIFO order.
+    std::vector<std::unique_ptr<nixl::doca::verbs::qp>> qp_native;
+    std::vector<uint32_t> qpn_native;
+    std::vector<uint32_t> rqpn_native;
+    std::vector<bool> nativeProgrammed;
 
     bool
     closeDataQps() {
         bool closed = qp_data == nullptr || qp_data->close();
         for (auto &qp : qp_write) {
+            closed = qp->close() && closed;
+        }
+        for (auto &qp : qp_native) {
             closed = qp->close() && closed;
         }
         return closed;

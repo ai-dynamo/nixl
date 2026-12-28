@@ -47,3 +47,33 @@ def test_every_nixlbench_option_is_carried_by_the_wrapper():
     missing = sorted(name for name in nixl_bench_option_names() if name not in defaults)
 
     assert missing == []
+
+
+def _llama_tp8_bench(scheme):
+    from commands.nixlbench import NIXLBench
+    from models.model_config import ModelConfig
+    from models.models import BaseModelArch
+
+    examples = p + "/../examples/"
+    model_arch = BaseModelArch.from_yaml(examples + "model_llama_3_1_70b.yaml", None)
+    model_config = ModelConfig.from_yaml(examples + "block-tp8-pp4.yaml")
+    model_arch.set_model_config(model_config)
+    return NIXLBench(model_arch, model_config, scheme=scheme)
+
+
+def test_configure_scheme_uses_the_scheme_passed_on_the_cli():
+    """main.py calls configure_scheme(direction=...) without a scheme, so the
+    --scheme the user gave has to be the one that decides the device split."""
+    bench = _llama_tp8_bench("tp")
+    bench.configure_scheme(direction="isl")
+    assert (bench.num_initiator_dev, bench.num_target_dev) == (1, 8)
+
+    bench = _llama_tp8_bench("tp")
+    bench.configure_scheme(direction="osl")
+    assert (bench.num_initiator_dev, bench.num_target_dev) == (8, 1)
+
+
+def test_configure_scheme_leaves_pairwise_device_counts_alone():
+    bench = _llama_tp8_bench("pairwise")
+    bench.configure_scheme(direction="isl")
+    assert (bench.num_initiator_dev, bench.num_target_dev) == (1, 1)

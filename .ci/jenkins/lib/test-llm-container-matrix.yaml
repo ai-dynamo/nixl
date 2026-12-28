@@ -1,12 +1,11 @@
 # NIXL LLM Container Test Configuration
 #
 # Smoke- / perf- / accuracy-tests a single published LLM inference container
-# (vllm-nixl, sglang-nixl, or sglang-cu13-nixl) on the mizu SLURM partition.
+# (vLLM or SGLang) on the mizu SLURM partition.
 # The job allocates ONE 2-GPU node and runs each enabled phase sequentially.
 #
 # Image selection: a single IMAGE_URL parameter. The framework (vllm vs sglang)
 # is auto-detected from the URL — "vllm" → test_vllm.sh, "sglang" → test_sglang.sh.
-# Supports vllm-cu12, vllm-cu13, sglang-cu12, sglang-cu13 image variants.
 # vllm has no built-in accuracy harness, so the accuracy phase no-ops for vllm.
 #
 # Test scripts live at .ci/scripts/llm-tests/{test_vllm.sh,test_sglang.sh}.
@@ -19,7 +18,7 @@ job: nixl-ci-test-llm-container
 failFast: false
 timeout_minutes: 420
 
-# Harbor is only used for the build_helper_llm container that drives SLURM —
+# Harbor is only used for the slurm_helper container that drives SLURM —
 # the LLM image under test is pulled directly by SLURM from artifactory.
 registry_host: nbu-harbor.gtm.nvidia.com
 registry_auth: nixl_harbor_credentials
@@ -51,7 +50,7 @@ env:
   IMAGE_REGISTRY_HOST: "nbu-harbor.gtm.nvidia.com"
   IMAGE_REGISTRY_PATH: "nixl/base"
   CONFIG_PATH: /labhome/svc-nixl/.config/enroot
-  CI_IMAGE_TAG: "20260518-1"
+  CI_IMAGE_TAG: "20261220-1"
 
 empty_volumes:
   - {mountPath: /root, memory: false}
@@ -62,13 +61,15 @@ pvc_volumes:
 
 runs_on_dockers:
   - {
-     file: '.ci/dockerfiles/Dockerfile.build_helper',
-     name: 'build_helper_llm',
-     tag: "${CI_IMAGE_TAG}"
+     file: '.ci/dockerfiles/Dockerfile.slurm_helper',
+     name: 'slurm_helper',
+     tag: "${CI_IMAGE_TAG}",
+     limits: "{memory: 2Gi, cpu: 1000m}",
+     requests: "{memory: 2Gi, cpu: 1000m}"
     }
 
 # Matrix kept to a single arch axis because the framework requires `arch` to
-# be defined when `runs_on_dockers` is set (it scopes the per-arch build_helper
+# be defined when `runs_on_dockers` is set (it scopes the per-arch slurm_helper
 # image build). Mizu SLURM nodes are x86_64-only.
 matrix:
   axes:
@@ -100,7 +101,7 @@ pipeline_start:
     env.DOCKER_IMAGE = dockerImage
 
     // Auto-detect framework from the image URL. The published images are named
-    // vllm-nixl / sglang-nixl / sglang-cu13-nixl, so a substring match suffices.
+    // vllm-*-nixl / sglang-*-nixl, so a substring match suffices.
     def lower = url.toLowerCase()
     def framework
     if (lower.contains('vllm')) {
@@ -134,7 +135,7 @@ pipeline_start:
 steps:
 
   - name: Allocate Environment
-    containerSelector: "{name: 'build_helper_llm'}"
+    containerSelector: "{name: 'slurm_helper'}"
     parallel: false
     shell: action
     module: slurmCI
@@ -158,7 +159,7 @@ steps:
   - name: Sync Container Image
     # Import the image onto the node before the timed test stages, so a slow
     # registry pull is not counted against (and does not time out) a test stage.
-    containerSelector: "{name: 'build_helper_llm'}"
+    containerSelector: "{name: 'slurm_helper'}"
     timeout: 30
     parallel: false
     shell: action
@@ -176,7 +177,7 @@ steps:
       ]
 
   - name: Copy Tests
-    containerSelector: "{name: 'build_helper_llm'}"
+    containerSelector: "{name: 'slurm_helper'}"
     timeout: 30
     parallel: false
     shell: action
@@ -194,7 +195,7 @@ steps:
       ]
 
   - name: Smoke
-    containerSelector: "{name: 'build_helper_llm'}"
+    containerSelector: "{name: 'slurm_helper'}"
     timeout: 30
     parallel: false
     shell: action
@@ -209,7 +210,7 @@ steps:
       containerName: "nixl-llm-${FRAMEWORK}-${BUILD_NUMBER}"
 
   - name: Perf
-    containerSelector: "{name: 'build_helper_llm'}"
+    containerSelector: "{name: 'slurm_helper'}"
     timeout: 40
     parallel: false
     shell: action
@@ -224,7 +225,7 @@ steps:
       containerName: "nixl-llm-${FRAMEWORK}-${BUILD_NUMBER}"
 
   - name: Accuracy
-    containerSelector: "{name: 'build_helper_llm'}"
+    containerSelector: "{name: 'slurm_helper'}"
     timeout: 50
     parallel: false
     shell: action
@@ -239,7 +240,7 @@ steps:
       containerName: "nixl-llm-${FRAMEWORK}-${BUILD_NUMBER}"
 
 pipeline_stop:
-  containerSelector: "{name: 'build_helper_llm'}"
+  containerSelector: "{name: 'slurm_helper'}"
   parallel: false
   shell: action
   module: slurmCI
