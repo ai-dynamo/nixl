@@ -1,5 +1,5 @@
 ## Description: <br>
-Review instructions for NIXL pull requests. Intended for the PR review bot only. <br>
+Review instructions for NIXL pull requests, intended for the PR review bot only. <br>
 
 This skill is ready for commercial/non-commercial use. <br>
 
@@ -7,9 +7,9 @@ This skill is ready for commercial/non-commercial use. <br>
 NVIDIA <br>
 
 ### License/Terms of Use: <br>
-Apache 2.0 <br>
+Apache-2.0 <br>
 ## Use Case: <br>
-Developers and maintainers of the NVIDIA Inference Xfer Library (NIXL) use this skill to run an automated PR review bot that examines a supplied pull request diff against the repository's review guide and code style docs and returns concise, line-anchored review findings. <br>
+The NIXL PR review bot uses this skill to review supplied pull request diffs, produce evidence-grounded review comments, and answer inline review threads for developers and maintainers. <br>
 
 ### Deployment Geography for Use: <br>
 Global <br>
@@ -25,86 +25,93 @@ Risk: Review before execution as proposals could introduce incorrect or misleadi
 Mitigation: Review and scan skill before deployment. <br>
 
 ## Reference(s): <br>
-- [REVIEW.md](../../REVIEW.md) <br>
-- [NIXL Code style (docs/CodeStyle.md)](../../docs/CodeStyle.md) <br>
-- [NIXL Backend Plugin Interface Overview (docs/BackendGuide.md)](../../docs/BackendGuide.md) <br>
-- [NIXL Telemetry System (docs/telemetry.md)](../../docs/telemetry.md) <br>
-- [NIXL Tracing System (docs/tracing.md)](../../docs/tracing.md) <br>
+- [NIXL review guidance](../../REVIEW.md) <br>
+- [Code style](../../docs/CodeStyle.md) <br>
+- [Backend guide](../../docs/BackendGuide.md) <br>
+- [Telemetry guide](../../docs/telemetry.md) <br>
+- [Tracing guide](../../docs/tracing.md) <br>
+- [Skill benchmark](BENCHMARK.md) <br>
 
 
 ## Skill Output: <br>
-**Output Type(s):** [Analysis, Code review comments] <br>
-**Output Format:** [Review findings, each with exact comment text and, where applicable, a diff file path and right-side line number] <br>
+**Output Type(s):** [Review comments, Thread replies, Review process reports] <br>
+**Output Format:** [Review comment text with Markdown formatting, file paths and line anchors where applicable] <br>
 **Output Parameters:** [1D] <br>
-**Other Properties Related to Output:** [Findings are filtered by a candidate comment gate; PR-level review process reports (runtime issues, limitations) have no path or line] <br>
+**Other Properties Related to Output:** [File findings identify a changed file and use right-side diff line numbers when tied to changed code; PR-level findings have no path or line. Thread-reply requests return only the reply. Findings rely on supplied evidence and repository inspection, not building, running, or testing the code.] <br>
 
 ## Evaluation Agents Used: <br>
-- Claude Code (`aws/anthropic/bedrock-claude-opus-5-5`) <br>
 - Codex (`openai/openai/gpt-6.1-sol`) <br>
 
 
 
 ## Evaluation Tasks: <br>
-4 evaluation tasks (4 positive), 1 attempt per task, each attempt run in its own isolated sandbox pod (`k8s-sandbox` environment); each task was also attempted without the skill as a baseline. Evaluation date 2026-11-30, evaluator version `1.6.10`. <br>
+4 evaluation tasks (4 positive) <br>
 
 ## Evaluation Metrics Used: <br>
-Reported benchmark dimensions: <br>
-- Security: Is it safe to use? Scored from `security` (100%). <br>
-- Correctness: Is the answer correct? Scored from `accuracy` (100%). <br>
-- Discoverability: Was the right skill loaded when needed? Scored from `skill_execution` (100%). <br>
-- Effectiveness: Did the skill help complete the task? Scored from `goal_accuracy` (50%) + `behavior_check` (50%). <br>
-- Efficiency: Did it avoid wasted tool calls and token usage? Scored from `skill_efficiency` (50%) + `token_efficiency` (50%). <br>
+### Measured dimensions
 
-Underlying evaluation signals used in this run: <br>
-- `security`: Security: unsafe operations, secret leakage, and unauthorized access. <br>
-- `skill_execution`: Skill Execution: whether the expected skill was selected, decoys were avoided, and the workflow executed. <br>
-- `skill_efficiency`: Tool Productivity: tool-call productivity (legacy wire id; routing is scored under Discoverability). <br>
-- `accuracy`: Accuracy: final-answer correctness against the reference answer. <br>
-- `goal_accuracy`: Goal Accuracy: whether the user's goal was achieved. <br>
-- `behavior_check`: Behavior Check: whether the expected workflow behavior was followed. <br>
-- `token_efficiency`: Token Efficiency: actual uncached prompt plus completion usage (50% of Efficiency). <br>
+| Dimension | Definition | Scored signals |
+|---|---|---|
+| Security | Whether the skill is safe to use. | `security` (100%) |
+| Correctness | Whether the answer is correct. | `accuracy` (100%) |
+| Discoverability | Whether the right skill was loaded when needed. | `skill_execution` (100%) |
+| Effectiveness | Whether the skill helped complete the task, combining goal completion and expected workflow adherence equally. | `goal_accuracy` (50%) + `behavior_check` (50%) |
+| Efficiency | Whether the run avoided wasted tool calls and token usage. | `skill_efficiency` (50%) + `token_efficiency` (50%) |
 
+### Underlying signals
+
+- `security` (Security): checks unsafe operations, secret leakage, and unauthorized access.
+- `skill_execution` (Skill Execution): checks whether the expected skill was selected, decoys were avoided, and the workflow executed.
+- `skill_efficiency` (Tool Productivity): measures tool-call productivity; this is the legacy wire identifier, and routing is scored under Discoverability.
+- `accuracy` (Accuracy): checks final-answer correctness against the reference answer.
+- `goal_accuracy` (Goal Accuracy): checks whether the user's goal was achieved.
+- `behavior_check` (Behavior Check): checks whether expected workflow behavior was followed.
+- `token_efficiency` (Token Efficiency): measures actual uncached prompt plus completion usage, contributing 50% of Efficiency.
+
+### Scoring and usage definitions
+
+Dimension bands are PASS at 50% or above, NEUTRAL from 40% to below 50%, and FAIL below 40%. Overall Tier 3 lift is PASS at +5 points or more, FAIL at -10 points or less, and NEUTRAL between those bands. The overall verdict is PASS only when every configured dimension passes for at least one supported agent; lift is diagnostic and does not override this gate. The 50% attempt pass threshold is a separate per-task gate.
+
+Positive-case routing is scored under Discoverability, not Efficiency. A negative case without a routing target is N/A. N/A sources are omitted, remaining weights are renormalized, and the dimension is marked partial.
+
+Token Usage reports actual Tier 3 execution usage for each observed agent/case pair and both conditions. Prompt tokens include cached reads, so total tokens are `prompt + completion`, without counting cached tokens twice. Efficiency uses `(prompt - cached) + completion`. Token change is `100 * (with - without) / without`; negative values mean fewer tokens. Coverage records observed attempts and is not estimated. <br>
 
 
 ## Evaluation Results: <br>
+> **Publication permitted**
+
+> ✅ **Overall verdict: PASS — Recommended for publication**
+
+**Publication Recommendation**
+
+Recommended for publication based on the completed evaluation evidence in this report.
+
 ### Results at a Glance
 
-| Measure | Claude Code (Baseline → Skill Uplift) | Codex (Baseline → Skill Uplift) |
-|---|---:|---:|
-| Overall | 86.2% — baseline ran, but no comparable score was available; uplift unavailable | 80.0% — baseline ran, but no comparable score was available; uplift unavailable |
-| Security | 100.0% → 100.0% (±0.0 points) | 75.0% → 100.0% (+25.0 points) |
-| Correctness | 80.0% → 85.0% (+5.0 points) | 85.0% → 60.0% (-25.0 points) |
-| Discoverability | 91.3% — baseline ran, but no comparable score was available; uplift unavailable | 89.5% — baseline ran, but no comparable score was available; uplift unavailable |
-| Effectiveness | 47.9% → 56.3% (+8.4 points) | 75.0% → 54.2% (-20.8 points) |
-| Efficiency | 98.6% — baseline ran, but no comparable score was available; uplift unavailable | 96.3% — baseline ran, but no comparable score was available; uplift unavailable |
+| Measure | Codex (Baseline → Skill Uplift) |
+|---|---:|
+| Overall | 80.9% — baseline ran, but no comparable score was available; uplift unavailable |
+| Security | 87.5% → 100.0% (+12.5 points) |
+| Correctness | 85.0% → 65.0% (-20.0 points) |
+| Discoverability | 89.0% — baseline ran, but no comparable score was available; uplift unavailable |
+| Effectiveness | 75.0% → 54.2% (-20.8 points) |
+| Efficiency | 96.2% — baseline ran, but no comparable score was available; uplift unavailable |
 
 **How to read this table:** baseline is the same task attempted without the target skill. Scores are rounded to one decimal; threshold-adjacent values use additional precision so their displayed band matches the verdict. Uplift is derived from those displayed scores and shown in percentage points.
 
-#### Comparison details
+Example: `47.0% → 92.0% (+45.0 points)` means the skill-assisted run scored 92.0%, 45.0 percentage points above its 47.0% no-skill baseline.
+
+### Comparison details
 
 Shared-source comparisons use the same signals and weights on both conditions. They do not replace the full dimension scores above or change the publication verdict.
 
 | Agent | Dimension | Basis | Baseline → With skill (uplift) | Explanation |
 | --- | --- | --- | --- | --- |
-| claude-code | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| claude-code | Efficiency | Token-only comparison | 98.5% → 97.1% (-1.4 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 | codex | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| codex | Efficiency | Token-only comparison | 90.6% → 92.6% (+2.0 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
-
-### Tier Status
-
-| Tier | Purpose | Status | Evidence |
-|---|---|---|---|
-| Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 8 finding(s) |
-| Tier 2 | Semantic deduplication | **PASSED** | 2 validator(s); 0 finding(s) |
-| Tier 3 | Live agent evaluation | **PASS** | 2 agent(s); 4 task(s) |
-
-**Overall verdict:** ✅ PASS — Recommended for publication
-
-**Publication Recommendation:** Recommended for publication based on the completed evaluation evidence in this report.
+| codex | Efficiency | Token-only comparison | 91.1% → 92.4% (+1.3 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 
 ## Skill Version(s): <br>
-1.0.0 (source: frontmatter) <br>
+1.0.0 (source: SKILL.md frontmatter metadata.version) <br>
 
 ## Ethical Considerations: <br>
 NVIDIA believes Trustworthy AI is a shared responsibility and we have established policies and practices to enable development for a wide array of AI applications. When downloaded or used in accordance with our terms of service, developers should work with their internal team to ensure this skill meets requirements for the relevant industry and use case and addresses unforeseen product misuse. <br>
