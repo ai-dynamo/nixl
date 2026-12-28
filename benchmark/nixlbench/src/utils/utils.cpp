@@ -808,6 +808,14 @@ xferBenchConfig::loadParams(void) {
 
     benchmark_group = NB_ARG(benchmark_group);
     results_dir = NB_ARG(results_dir);
+
+    // ensure results dir is fine before rank assignment to avoid blocking the peers
+    if (std::error_code ec;
+        !results_dir.empty() && !std::filesystem::is_directory(results_dir, ec)) {
+        std::cerr << "--results_dir does not exist: " << results_dir << std::endl;
+        return -1;
+    }
+
     runtime_type = NB_ARG(runtime_type);
     worker_type = NB_ARG(worker_type);
 

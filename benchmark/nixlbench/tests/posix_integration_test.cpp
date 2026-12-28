@@ -391,7 +391,7 @@ namespace {
                              log),
                   0);
         EXPECT_EQ(regularFileCount(directory.path()), 1U); // log only
-        EXPECT_NE(readFile(log).find("Failed to open the result file"), std::string::npos);
+        EXPECT_NE(readFile(log).find("--results_dir does not exist"), std::string::npos);
     }
 
 } // namespace
