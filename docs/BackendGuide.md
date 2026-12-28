@@ -214,9 +214,23 @@ overridden before passing it to `createBackend` in C++ or `create_backend` in Py
 | `ucx_error_handling_mode` | `peer` | UCX endpoint error handling policy. `peer` requests peer failure reporting; `failover` (UCX 1.24 or newer) retries on another channel; `none` disables reporting. `failover` is used only when set explicitly, by this option or by `NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE`. It does not support SGL offload, so setting it disables SGL offload. |
 | `ucx_vram_memtype_hint` | `auto` | Controls how NIXL hints the UCX memory type during VRAM registration. Supported values are exactly: `auto`, `none`, `cuda`, `cuda-managed`, `rocm`, `ze-device`. |
 | `ucx_num_device_channels` | `4` | Number of UCX device API (GDA) channels, passed to UCX as `RC_GDA_NUM_CHANNELS` with UCX 1.21 or newer. Must be at least 1. |
+| `ucx_progress_limit_ms` | `0` | Approximate time in milliseconds to spend in a busy progress loop. Zero keeps progressing until idle. |
 | `device_api` | not set | `none` disables the device API for this backend: NIXL does not request `UCP_FEATURE_DEVICE`, so endpoints get no device lanes, and preparing a memory view fails with `NIXL_ERR_NOT_SUPPORTED`. It cannot be combined with `device_proxy=true`. No other value is supported yet. Not returned by `getPluginParams`. |
 
 The options are independent; you do not need to set one to use another.
+
+With a progress thread, use [completion monitors](python_api.md#waiting-for-transfers)
+and [notification monitors](python_api.md#waiting-for-notifications) to wait for events
+without polling. Both rely on UCX making progress. A completion wait checks transfer
+status, and without a progress thread the application must drive notification delivery.
+
+If continuous traffic delays status checks, notification polling, or shutdown, set
+`ucx_progress_limit_ms` to a positive integer. A progress thread then revisits other
+workers and checks for shutdown between passes. It keeps working while a worker is busy.
+The limit applies per pass, after the first progress call, and cannot interrupt a UCX
+call. It does not cancel transfers. Shorter passes can reduce throughput when the
+application polls infrequently or transfers long scatter-gather lists over CUDA IPC.
+Measure with your workload before choosing an interval.
 
 The config option `NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE` accepts the same values as
 `ucx_error_handling_mode` and takes precedence over it, including a value set explicitly in the

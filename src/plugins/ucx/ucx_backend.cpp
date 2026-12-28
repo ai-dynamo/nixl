@@ -31,6 +31,7 @@
 
 #include <array>
 #include <absl/cleanup/cleanup.h>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -163,6 +164,9 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
                             extra_capabilities),
       requiredDeviceType_(required_device_type),
       errHandlingMode_(errHandlingModeFromParams(init_params.customParams)),
+      progressLimit_(nixl::getBackendParamDefaulted(init_params.customParams,
+                                                    std::string(nixl_ucx_progress_limit_param_name),
+                                                    0u)),
       sharedWorkerIndex_(1),
       sglEnabled_(supportsCapability(nixl_backend_capability_t::PREP_RAW_DESCS)),
       deviceApiEnabled_(deviceApiEnabledFromParams(init_params.customParams)),
@@ -803,6 +807,51 @@ nixl_status_t nixlUcxEngine::releaseReqH(nixlBackendReqH* handle) const
     return NIXL_SUCCESS;
 }
 
+namespace {
+
+// Limit a busy pass so callers can check a request, service other workers or stop.
+// Keep the clock out of the default loop and skip it when the first poll is idle.
+template<typename progressType>
+bool
+progressUntilIdle(std::chrono::milliseconds limit, const progressType &progress) {
+    if (limit == std::chrono::milliseconds::zero()) {
+        while (progress()) {}
+        return true;
+    }
+    if (!progress()) {
+        return true;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (progress()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+unsigned
+nixlUcxWorker::progress() {
+    return ucp_worker_progress(worker.get());
+}
+
+bool
+nixlUcxWorker::progressLoop() {
+    return progressUntilIdle(progressLimit_, [this] { return progress(); });
+}
+
+bool
+nixlUcxWorker::progressAndArm() {
+    // Work can arrive between the last progress call and arming. Count retries
+    // against the same limit so that a busy worker cannot stall the thread.
+    return progressUntilIdle(progressLimit_, [this] {
+        return (progress() != 0) ||
+            (nixl::ucx::ucsToNixlStatus(ucp_worker_arm(worker.get())) == NIXL_IN_PROG);
+    });
+}
+
 unsigned
 nixlUcxEngine::progress() {
     // TODO: add listen for connection handling if necessary
@@ -815,7 +864,7 @@ nixlUcxEngine::progress() {
 
 void
 nixlUcxEngine::progressLoop() {
-    nixlUcxProgressUntilIdle([this] { return progress(); });
+    progressUntilIdle(progressLimit_, [this] { return progress(); });
 }
 
 /****************************************

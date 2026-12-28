@@ -88,7 +88,7 @@ protected:
                 }
                 pollFds_[i].revents = 0;
                 nixlUcxWorker *worker = getWorkers()[i];
-                if (!worker->progressLoop() || (worker->arm() == NIXL_IN_PROG)) {
+                if (!worker->progressAndArm()) {
                     idle = false;
                 }
             }
