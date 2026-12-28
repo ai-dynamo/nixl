@@ -17,6 +17,7 @@
 #include "file_utils.h"
 
 #include <fcntl.h>
+#include <cerrno>
 #include <optional>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -32,7 +33,12 @@ queryFileInfo(const std::string &filename) {
 
     struct ::stat stat_buf;
     if (::stat(filename.c_str(), &stat_buf) != 0) {
-        return std::nullopt;
+        const int error = errno;
+        if (error == ENOENT) {
+            return std::nullopt;
+        }
+        // The file may exist. Tell the caller why it could not be inspected.
+        return nixl_b_params_t{{"error", std::to_string(error)}};
     }
 
     return nixl_b_params_t{{"size", std::to_string(stat_buf.st_size)},
