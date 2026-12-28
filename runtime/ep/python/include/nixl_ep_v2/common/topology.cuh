@@ -208,4 +208,7 @@ constexpr int kNumMaxChannelsPerSM = 8;
 constexpr int kNumMaxChannels = kNumMaxChannelsPerSM * topology::kNumMaxLaunchSMs;
 EP_STATIC_ASSERT(kNumMaxChannels <= ::nixl::runtime::ep::kNumMaxChannels, "The workspace channel arrays are sized by `nixl::runtime::ep::kNumMaxChannels`");
 
+// Maximum rows per slot in the small direct combine receive buffer.
+constexpr int kNumMaxSeparateCombineTokens = 256;
+
 }  // namespace nixl::runtime::ep::elastic::adaptive

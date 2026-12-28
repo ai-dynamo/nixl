@@ -20,6 +20,7 @@
 #include <nixl.h>
 #include <sys/time.h>
 #include "utils/utils.h"
+#include "utils/memos_buffer.h"
 #if HAVE_RAW_CLI
 #include "utils/raw_cli.h"
 #endif
@@ -32,7 +33,8 @@
 #include <memory>
 #include <csignal>
 
-static std::pair<size_t, size_t> getStrideScheme(xferBenchWorker &worker, int num_threads) {
+static std::pair<size_t, size_t>
+getStrideScheme(xferBenchWorker &worker, int num_threads) {
     int initiator_device, target_device;
     size_t buffer_size, count, stride;
 
@@ -75,23 +77,39 @@ static std::pair<size_t, size_t> getStrideScheme(xferBenchWorker &worker, int nu
     return std::make_pair(count, stride);
 }
 
-static std::vector<std::vector<xferBenchIOV>> createTransferDescLists(xferBenchWorker &worker,
-                                                                      std::vector<std::vector<xferBenchIOV>> &iov_lists,
-                                                                      size_t block_size,
-                                                                      size_t batch_size,
-                                                                      int num_threads) {
+static std::vector<std::vector<xferBenchIOV>>
+createTransferDescLists(xferBenchWorker &worker,
+                        std::vector<std::vector<xferBenchIOV>> &iov_lists,
+                        size_t block_size,
+                        size_t batch_size,
+                        int num_threads) {
     auto [count, stride] = getStrideScheme(worker, num_threads);
     std::vector<std::vector<xferBenchIOV>> xfer_lists;
 
-    for (const auto &iov_list: iov_lists) {
+    for (const auto &iov_list : iov_lists) {
         std::vector<xferBenchIOV> xfer_list;
 
         for (const auto &iov : iov_list) {
             for (size_t i = 0; i < count; i++) {
-                size_t dev_offset = ((i * stride) % iov.len);
+                size_t dev_offset =
+                    xferBenchConfig::memos_reuse_local ? 0 : ((i * stride) % iov.len);
 
                 for (size_t j = 0; j < batch_size; j++) {
-                    size_t block_offset = ((j * block_size) % iov.len);
+                    size_t block_offset;
+                    if (xferBenchConfig::memos_reuse_local) {
+                        // Reuse is validated as single-device SG/pairwise only.
+                        if (count != 1) {
+                            throw std::invalid_argument("MEMOS reuse requires one local region");
+                        }
+                        block_offset =
+                            nixlbench::memosLocalBufferOffset(j,
+                                                              block_size,
+                                                              xferBenchConfig::max_batch_size,
+                                                              xferBenchConfig::pipeline_depth,
+                                                              iov.len);
+                    } else {
+                        block_offset = ((j * block_size) % iov.len);
+                    }
                     if (block_offset + block_size > iov.len) {
                         // Prevent memory overflow when iov.len is not divisible by block_size
                         block_offset = 0;
@@ -110,14 +128,20 @@ static std::vector<std::vector<xferBenchIOV>> createTransferDescLists(xferBenchW
     return xfer_lists;
 }
 
-static int processBatchSizes(xferBenchWorker &worker,
-                             std::vector<std::vector<xferBenchIOV>> &iov_lists,
-                             size_t block_size, int num_threads) {
+static int
+processBatchSizes(xferBenchWorker &worker,
+                  std::vector<std::vector<xferBenchIOV>> &iov_lists,
+                  size_t block_size,
+                  int num_threads) {
     for (size_t batch_size = xferBenchConfig::start_batch_size;
-         !worker.signaled() &&
-             batch_size <= xferBenchConfig::max_batch_size;
+         !worker.signaled() && batch_size <= xferBenchConfig::max_batch_size;
          batch_size *= 2) {
-        size_t effective_batch = batch_size * xferBenchConfig::pipeline_depth;
+        const int descriptor_depth = xferBenchConfig::worker_type == XFERBENCH_WORKER_NIXL ?
+            xferBenchConfig::iterationPlan(block_size).descriptor_depth :
+            xferBenchConfig::pipeline_depth;
+        size_t effective_batch = xferBenchConfig::memos_keys_per_thread != 0 ?
+            xferBenchConfig::memos_keys_per_thread :
+            batch_size * descriptor_depth;
         auto local_trans_lists =
             createTransferDescLists(worker, iov_lists, block_size, effective_batch, num_threads);
 
@@ -132,8 +156,7 @@ static int processBatchSizes(xferBenchWorker &worker,
                 worker.exchangeIOV(local_trans_lists, block_size);
                 worker.poll(block_size);
 
-                if (!xferBenchUtils::validateTransfer(
-                        false, local_trans_lists, local_trans_lists)) {
+                if (!worker.validateTransfer(false, local_trans_lists, local_trans_lists)) {
                     return EXIT_FAILURE;
                 }
                 if (IS_PAIRWISE_AND_SG()) {
@@ -150,8 +173,7 @@ static int processBatchSizes(xferBenchWorker &worker,
                     return 1;
                 }
 
-                if (!xferBenchUtils::validateTransfer(
-                        true, local_trans_lists, remote_trans_lists)) {
+                if (!worker.validateTransfer(true, local_trans_lists, remote_trans_lists)) {
                     return EXIT_FAILURE;
                 }
 
@@ -210,9 +232,16 @@ runBenchmark() {
     }
 
     std::vector<std::vector<xferBenchIOV>> iov_lists = worker_ptr->allocateMemory(num_workers);
-    auto mem_guard = make_scope_guard ([&] {
-        worker_ptr->deallocateMemory(iov_lists);
-    });
+    // MEMOS assigns a key pool to each worker. Other modes can allocate
+    // additional lists, including the host READ list in mixed Device API mode.
+    if (iov_lists.empty() ||
+        (xferBenchConfig::backend == XFERBENCH_BACKEND_DOCA_MEMOS &&
+         iov_lists.size() != static_cast<size_t>(num_workers))) {
+        std::cerr << "Failed to initialize worker buffer partitions: got " << iov_lists.size()
+                  << " lists for " << num_workers << " workers" << std::endl;
+        return EXIT_FAILURE;
+    }
+    auto mem_guard = make_scope_guard([&] { worker_ptr->deallocateMemory(iov_lists); });
 
     ret = worker_ptr->exchangeMetadata();
     if (0 != ret) {
@@ -227,8 +256,7 @@ runBenchmark() {
     }
 
     for (size_t block_size = xferBenchConfig::start_block_size;
-         !worker_ptr->signaled() &&
-         block_size <= xferBenchConfig::max_block_size;
+         !worker_ptr->signaled() && block_size <= xferBenchConfig::max_block_size;
          block_size *= 2) {
         ret = processBatchSizes(*worker_ptr, iov_lists, block_size, num_workers);
         if (0 != ret) {

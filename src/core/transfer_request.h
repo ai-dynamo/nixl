@@ -25,10 +25,11 @@
 #include <utility>
 
 #include "nixl_types.h"
+#include "nixl_monitor_impl.h"
 #include "backend_engine.h"
 #include "telemetry.h"
 #include "common/nixl_duration.h"
-#include "tracing/trace_context.h"
+#include "tracing/api/tracing.h"
 
 enum nixl_telemetry_stat_status_t {
     NIXL_TELEMETRY_POST = 0,
@@ -44,16 +45,14 @@ using nixl_remote_section_weak_t = std::weak_ptr<nixlRemoteSection>;
 
 // Contains pointers to corresponding backend engine and its handler, and populated
 // and verified DescLists, and other state and metadata needed for a NIXL transfer
-class nixlXferReqH {
+class nixlXferReqH : private nixlBackendReqCallback {
 public:
     nixlXferReqH(const std::string &remote_agent,
                  const nixl_xfer_op_t backend_op,
                  const nixl_mem_t local_type,
                  const nixl_mem_t remote_type,
                  const size_t desc_count,
-                 std::shared_ptr<nixlRemoteSection> remote_section_ref,
-                 const nixl::trace::TraceContext &trace_context,
-                 const std::uint64_t trace_request_id);
+                 std::shared_ptr<nixlRemoteSection> remote_section_ref);
 
     nixlXferReqH(nixlXferReqH &&) = delete;
     nixlXferReqH(const nixlXferReqH &) = delete;
@@ -72,31 +71,63 @@ public:
     void
     updateRequestStats(nixlTelemetry *telemetry, nixl_telemetry_stat_status_t stat_status);
 
-    [[nodiscard]] const nixl::trace::TraceContext &
-    traceContext() const noexcept {
-        return traceContext_;
+    [[nodiscard]] const nixl::trace::Traceable &
+    traceable() const noexcept {
+        return traceable_;
     }
 
-    /** @brief Trace context of the latest post handed to the backend, which that
-     *         post's nixl::xfer.complete carries; traceContext() before any post. */
-    [[nodiscard]] const nixl::trace::TraceContext &
+    [[nodiscard]] nixl::trace::TraceContext
+    traceContext() const noexcept {
+        return traceable_.requestIdentity().context;
+    }
+
+    [[nodiscard]] nixl::trace::TraceContext
     tracePostContext() const noexcept {
-        return tracePostContext_;
+        return traceable_.postIdentity().context;
     }
 
     [[nodiscard]] std::uint64_t
     traceRequestId() const noexcept {
-        return traceRequestId_;
+        return *traceable_.requestIdentity().requestId;
     }
 
-    [[nodiscard]] std::uint64_t
-    traceExecution() const noexcept {
-        return traceExecution_.load(std::memory_order_relaxed);
+    void
+    setMonitor(nixlCompletionMonitor::impl *monitor) {
+        if (auto *const prev = monitor_.exchange(monitor)) {
+            prev->detach(this);
+        }
+        if (monitor != nullptr) {
+            monitor->attach(this);
+        }
+    }
+
+    void
+    clearMonitor() noexcept {
+        monitor_ = nullptr;
     }
 
     friend class nixlAgent;
 
 private:
+    void
+    completed(nixl_status_t status) override {
+        nixlCompletionMonitor::impl *const monitor = monitor_.load();
+        if (monitor != nullptr) {
+            monitor->completed({this, status});
+        }
+    }
+
+    void
+    setStatus(nixl_status_t new_status) {
+        status = new_status;
+        if (status == NIXL_SUCCESS) {
+            traceable_.trace(nixl::trace::Record::XferComplete);
+        } else if (status < 0) {
+            traceable_.trace(nixl::trace::Record::XferError,
+                             nixl::trace::Attribute{nixl::trace::AttributeKey::NixlStatus, status});
+        }
+    }
+
     nixlBackendEngine *engine = nullptr;
     nixlBackendReqH *backendHandle = nullptr;
 
@@ -105,16 +136,13 @@ private:
 
     const std::string remoteAgent;
     const std::shared_ptr<nixlRemoteSection> remoteSection;
-    const nixl::trace::TraceContext traceContext_;
-    nixl::trace::TraceContext tracePostContext_;
-    bool traceRequestSpanIdUsed_ = false;
-    const std::uint64_t traceRequestId_;
-    std::atomic<std::uint64_t> traceExecution_ = 0;
+    nixl::trace::Traceable traceable_;
     nixl_blob_t notifMsg;
     bool hasNotif = false;
 
     const nixl_xfer_op_t backendOp;
     nixl_status_t status = NIXL_ERR_NOT_POSTED;
+    std::atomic<nixlCompletionMonitor::impl *> monitor_ = nullptr;
 
     nixl_xfer_telem_t telemetry;
     nixlTime::nixlDuration timer;

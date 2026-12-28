@@ -69,6 +69,11 @@ public:
   nixl_status_t
   releaseReqH(nixlBackendReqH *handle) const override;
 
+  void
+  cancelXfer(nixlBackendReqH *handle) const override {
+      gmock_backend_engine->cancelXfer(handle);
+  }
+
   nixl_status_t
   prepMemView(const nixl_remote_meta_dlist_t &dlist,
               nixlMemViewH &mvh,

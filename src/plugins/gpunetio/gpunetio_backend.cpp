@@ -21,14 +21,17 @@
 #include "serdes/serdes.h"
 #include <algorithm>
 #include <arpa/inet.h>
+#include <bit>
 #include <cassert>
 #include <charconv>
+#include <chrono>
 #include <cstring>
 #include <cerrno>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
 #include <unistd.h>
+#include <utility>
 #include "common/nixl_log.h"
 #include <absl/strings/str_split.h>
 
@@ -239,31 +242,124 @@ parseDataQpCount(const std::string &value) {
     return count;
 }
 
+/**
+ * QPNs a peer sends for its data QP set: the shared READ/WRITE QP, the striped WRITE QPs
+ * (data_qp_count > 1 only) and the device GET QPs (native_qp_count).
+ */
+uint32_t
+dataQpnCount(uint32_t write_count, uint32_t native_count) {
+    return 1 + (write_count > 1 ? write_count : 0) + native_count;
+}
+
+// A set of one QP keeps the legacy format: the bare data QPN. A larger set sends the header
+// {magic, version, data_qp_count, QPN count} and then all its QPNs. The QPN count is
+// data_qp_count + 1 without device GET QPs, as peers that predate them send and check.
 bool
-sendDataQps(int fd, const nixlDocaRdmaQp &peer, uint32_t count) {
-    if (count > 1) {
-        const uint32_t header[]{data_qp_protocol_magic, data_qp_protocol_version, count, count + 1};
+sendDataQps(int fd, const nixlDocaRdmaQp &peer, uint32_t write_count, uint32_t native_count) {
+    const uint32_t qpn_count = dataQpnCount(write_count, native_count);
+    if (qpn_count > 1) {
+        const uint32_t header[]{
+            data_qp_protocol_magic, data_qp_protocol_version, write_count, qpn_count};
         if (!sendAll(fd, header, sizeof(header))) {
             return false;
         }
     }
     return sendAll(fd, &peer.qpn_data, sizeof(peer.qpn_data)) &&
-        (count == 1 || sendAll(fd, peer.qpn_write.data(), count * sizeof(uint32_t)));
+        (write_count == 1 || sendAll(fd, peer.qpn_write.data(), write_count * sizeof(uint32_t))) &&
+        (native_count == 0 || sendAll(fd, peer.qpn_native.data(), native_count * sizeof(uint32_t)));
 }
 
-bool
-recvDataQps(int fd, uint32_t &data_qpn, std::vector<uint32_t> &write_qpns, uint32_t count) {
-    if (count > 1) {
-        uint32_t header[4]{};
-        if (!recvAll(fd, header, sizeof(header)) || header[0] != data_qp_protocol_magic ||
-            header[1] != data_qp_protocol_version || header[2] != count || header[3] != count + 1) {
-            return false;
-        }
-        write_qpns.resize(count);
-    }
-    return recvAll(fd, &data_qpn, sizeof(data_qpn)) && data_qpn != data_qp_protocol_magic &&
-        (count == 1 || recvAll(fd, write_qpns.data(), count * sizeof(uint32_t)));
+void
+logDataQpMismatch(uint32_t write_count, uint32_t native_count, const std::string &peer) {
+    NIXL_ERROR << "GPUNETIO data QP set differs from the peer's: local data_qp_count="
+               << write_count << " native_qp_count=" << native_count << ", peer " << peer
+               << "; both peers must use the same data_qp_count and native_qp_count";
 }
+
+nixl_status_t
+recvDataQps(int fd,
+            uint32_t write_count,
+            uint32_t native_count,
+            uint32_t &data_qpn,
+            std::vector<uint32_t> &write_qpns,
+            std::vector<uint32_t> &native_qpns) {
+    const uint32_t qpn_count = dataQpnCount(write_count, native_count);
+    if (qpn_count > 1) {
+        uint32_t header[4]{};
+        if (!recvAll(fd, header, sizeof(header))) {
+            return NIXL_ERR_BACKEND;
+        }
+        if (header[0] != data_qp_protocol_magic) {
+            logDataQpMismatch(write_count, native_count, "data_qp_count=1 native_qp_count=0");
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        if (header[1] != data_qp_protocol_version) {
+            NIXL_ERROR << "GPUNETIO peer uses data QP protocol version " << header[1]
+                       << ", local version " << data_qp_protocol_version;
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        if (header[2] != write_count || header[3] != qpn_count) {
+            const uint32_t peer_write_qpns = header[2] > 1 ? header[2] : 0;
+            const std::string peer_native_qpns = header[3] > peer_write_qpns ?
+                std::to_string(header[3] - 1 - peer_write_qpns) :
+                "invalid";
+            logDataQpMismatch(write_count,
+                              native_count,
+                              "data_qp_count=" + std::to_string(header[2]) +
+                                  " native_qp_count=" + peer_native_qpns);
+            return NIXL_ERR_INVALID_PARAM;
+        }
+    }
+    write_qpns.resize(write_count > 1 ? write_count : 0);
+    native_qpns.resize(native_count);
+    if (!recvAll(fd, &data_qpn, sizeof(data_qpn))) {
+        return NIXL_ERR_BACKEND;
+    }
+    if (data_qpn == data_qp_protocol_magic) {
+        logDataQpMismatch(write_count, native_count, "data_qp_count > 1 or native_qp_count > 0");
+        return NIXL_ERR_INVALID_PARAM;
+    }
+    return recvAll(fd, write_qpns.data(), write_qpns.size() * sizeof(uint32_t)) &&
+            recvAll(fd, native_qpns.data(), native_qpns.size() * sizeof(uint32_t)) ?
+        NIXL_SUCCESS :
+        NIXL_ERR_BACKEND;
+}
+
+// Engines whose progress kernel runs in this process. The lock also orders kernel launches
+// against teardowns: a teardown pauses only the kernels registered here.
+struct progressRegistry {
+    std::mutex lock;
+    std::vector<nixlDocaEngine *> engines;
+};
+
+progressRegistry &
+registry() {
+    // Never destroyed: engines can be destroyed during static destruction.
+    static auto *instance = new progressRegistry;
+    return *instance;
+}
+
+// How long a teardown waits for the other engines' gates and launched transfers before it gives
+// up and keeps its resources.
+constexpr auto holdPostsTimeout = std::chrono::seconds(10);
+
+// Calls fn when the scope ends.
+template<typename Fn> class scopeExit {
+public:
+    explicit scopeExit(Fn fn) : fn_(std::move(fn)) {}
+
+    ~scopeExit() {
+        fn_();
+    }
+
+    scopeExit(const scopeExit &) = delete;
+    scopeExit &
+    operator=(const scopeExit &) = delete;
+
+private:
+    Fn fn_;
+};
+
 } // namespace
 
 /****************************************
@@ -337,7 +433,6 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
     NIXL_INFO << "CUDA streams used for pool mode: " << nstreams;
 
     local_port = parseGpunetioOobPort((*custom_params)["oob_port"]);
-    dataQpCount_ = parseDataQpCount((*custom_params)["data_qp_count"]);
     const auto stripe = custom_params->find("write_stripe");
     if (stripe != custom_params->end() && !stripe->second.empty()) {
         if (stripe->second != "slots" && stripe->second != "bytes") {
@@ -350,12 +445,21 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
         (!parseUnsigned(min_bytes->second, writeStripeMinBytes_) || writeStripeMinBytes_ == 0)) {
         throw std::invalid_argument("write_stripe_min_bytes must be a positive integer");
     }
+    dataQpCount_ = parseDataQpCount((*custom_params)["data_qp_count"]);
     if (dataQpCount_ > 1 &&
         (nstreams < static_cast<int>(dataQpCount_) ||
          nstreams > static_cast<int>(DOCA_POST_STREAM_NUM))) {
         throw std::invalid_argument("striped WRITE requires data_qp_count <= cuda_streams <= 4");
     }
+    nativeQpCount_ = nixl::gpunetio::parseNativeQps((*custom_params)["native_qp_count"]);
+#ifndef NIXL_GPUNETIO_DEVICE_API_HOST
+    if (nativeQpCount_ > 0) {
+        throw std::invalid_argument(
+            "native_qp_count > 0 needs NIXL built with -Dgpunetio_device_api=enabled");
+    }
+#endif
     NIXL_INFO << "WRITE data QPs per peer: " << dataQpCount_;
+    NIXL_INFO << "Device GET QPs per peer: " << nativeQpCount_;
     NIXL_INFO << "OOB listen port: " << local_port;
 
     // Reject an unusable explicit interface before acquiring RDMA/GPU resources.
@@ -450,6 +554,26 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
         result = doca_gpu_create(pciBusId, &item.second);
         if (result != DOCA_SUCCESS) {
             NIXL_ERROR << "Failed to create DOCA GPU device " << doca_error_get_descr(result);
+        }
+    }
+
+    // Set up device GET channels before the host transfer state: a failure here can still
+    // release what was acquired so far, while the resident progress kernel, once launched,
+    // only stops in the destructor.
+    if (nativeQpCount_ > 0) {
+        try {
+            initializeNativeState();
+        }
+        catch (...) {
+            nativeState_.reset();
+            if (gdevs[0].second && doca_gpu_destroy(gdevs[0].second) != DOCA_SUCCESS) {
+                throw;
+            }
+            if (verbs_ah_attr && doca_verbs_ah_attr_destroy(verbs_ah_attr) != DOCA_SUCCESS) {
+                throw;
+            }
+            rollbackOobDevice(ddev, verbs_pd, verbs_context);
+            throw;
         }
     }
 
@@ -572,19 +696,26 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
                          notif_send_gpu,
                          host_state_gpu_);
     nixlDocaEngineCheckCudaError(cudaStreamSynchronize(wait_stream), "stream synchronize");
-    doca_kernel_progress(wait_stream,
-                         xferReqRingGpu,
-                         gpu_state_gpu,
-                         notif_fill_gpu,
-                         notif_progress_gpu,
-                         notif_send_gpu,
-                         host_state_gpu_);
 
     xferRingPos = 0;
 
-    if (progressThreadStart() != NIXL_SUCCESS) {
-        throw std::runtime_error("Failed to start GPUNETIO connection thread");
+    // Launch and register together: another engine's teardown pauses only registered kernels.
+    // On failure, initErr makes the agent destroy this engine, which frees what it allocated.
+    std::lock_guard<std::mutex> registry_lock(registry().lock);
+    if (!launchProgress()) {
+        initErr = true;
+        return;
     }
+    if (progressThreadStart() != NIXL_SUCCESS) {
+        // Stop the kernel: left running unregistered, it would block every other teardown.
+        *reinterpret_cast<volatile uint32_t *>(&gpu_state_cpu->control) =
+            DOCA_GPU_EXIT | DOCA_GPU_ABORT;
+        cudaStreamSynchronize(wait_stream);
+        NIXL_ERROR << "Failed to start GPUNETIO connection thread";
+        initErr = true;
+        return;
+    }
+    registry().engines.push_back(this);
 }
 
 nixl_mem_list_t
@@ -598,12 +729,17 @@ nixlDocaEngine::~nixlDocaEngine() {
     NIXL_DEBUG << "Before progressThreadStop ";
     progressThreadStop();
 
+    // Held to the end: no other engine launches or pauses a progress kernel meanwhile.
+    std::lock_guard<std::mutex> registry_lock(registry().lock);
+    std::erase(registry().engines, this);
+
     *reinterpret_cast<volatile uint32_t *>(&gpu_state_cpu->control) =
         DOCA_GPU_EXIT | DOCA_GPU_ABORT;
     nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
     if (cuda_device.status() != cudaSuccess) {
         NIXL_ERROR << "Cannot select GPUNETIO engine device; retaining device resources";
         // Host progress is joined; do not destroy device-owned objects in another context.
+        nativeState_.release();
         retainedQp_.release();
         return;
     }
@@ -615,6 +751,64 @@ nixlDocaEngine::~nixlDocaEngine() {
         NIXL_DEBUG << "Before cudaStreamSynchronize post_stream " << i;
         nixlDocaEngineCheckCudaError(cudaStreamSynchronize(post_stream[i]), "stream synchronize");
         nixlDocaEngineCheckCudaError(cudaStreamDestroy(post_stream[i]), "stream destroy");
+    }
+
+    // Closing QPs and freeing memory below wait for every kernel in the process: pause the other
+    // engines' progress kernels until this destructor returns. Every engine finishes its posted
+    // work before any kernel pauses, since a transfer's notification can need the receiving
+    // engine's kernel to repost a receive buffer.
+    auto &engines = registry().engines;
+    const auto deadline = std::chrono::steady_clock::now() + holdPostsTimeout;
+    for (size_t held = 0; held < engines.size(); ++held) {
+        if (!engines[held]->holdPosts(deadline)) {
+            // A transfer or notification stuck elsewhere (for example on a peer that stopped
+            // consuming notifications) would hang this teardown: keep this engine's resources.
+            NIXL_ERROR << "Other GPUNETIO backends' transfers did not finish; retaining dependent "
+                          "resources";
+            for (size_t i = 0; i < held; ++i) {
+                engines[i]->releasePosts();
+            }
+            nativeState_.release();
+            retainedQp_.release();
+            return;
+        }
+    }
+    size_t paused = 0;
+    while (paused < engines.size() && engines[paused]->pauseProgress()) {
+        ++paused;
+    }
+    if (paused < engines.size()) {
+        // That kernel may still run and use what this teardown frees: keep this engine's
+        // resources, and do not relaunch that kernel next to one that may still run.
+        NIXL_ERROR << "A GPUNETIO progress kernel did not confirm its pause; retaining dependent "
+                      "resources";
+        for (size_t i = 0; i < engines.size(); ++i) {
+            if (i < paused) {
+                engines[i]->resumeProgress();
+            } else {
+                if (i == paused) {
+                    engines[i]->markFailed();
+                }
+                engines[i]->releasePosts();
+            }
+        }
+        nativeState_.release();
+        retainedQp_.release();
+        return;
+    }
+    const scopeExit resume_others([] {
+        for (auto *engine : registry().engines) {
+            engine->resumeProgress();
+        }
+    });
+
+    // Busy or failed device GET channels can still use their QPs, views and registrations.
+    if (nativeState_ && !nativeState_->lanesIdle()) {
+        NIXL_ERROR << "Device GET channels not idle or snapshot failed; retaining dependent "
+                      "resources";
+        nativeState_.release();
+        retainedQp_.release();
+        return;
     }
 
     bool qps_closed = true;
@@ -636,6 +830,7 @@ nixlDocaEngine::~nixlDocaEngine() {
         if (!retained_closed) {
             retainedQp_.release();
         }
+        nativeState_.release();
         return;
     }
 
@@ -651,6 +846,7 @@ nixlDocaEngine::~nixlDocaEngine() {
         nixlDocaDestroyNotif(gdevs[0].second, notif.second);
     }
     notifMap.clear();
+    nativeState_.reset();
 
     doca_gpu_mem_free(gdevs[0].second, xferReqRingGpu);
     doca_gpu_mem_free(gdevs[0].second, gpu_state_gpu);
@@ -917,6 +1113,85 @@ nixlDocaEngine::progressThreadStop() {
     pthrStop = nullptr;
 }
 
+bool
+nixlDocaEngine::launchProgress() {
+    nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
+    if (cuda_device.status() != cudaSuccess ||
+        doca_kernel_progress(wait_stream,
+                             xferReqRingGpu,
+                             gpu_state_gpu,
+                             notif_fill_gpu,
+                             notif_progress_gpu,
+                             notif_send_gpu,
+                             host_state_gpu_) != DOCA_SUCCESS) {
+        NIXL_ERROR << "Failed to launch the GPUNETIO progress kernel";
+        markFailed();
+        return false;
+    }
+    return true;
+}
+
+bool
+nixlDocaEngine::holdPosts(std::chrono::steady_clock::time_point deadline) {
+    // No new posts or notifications until releasePosts() or resumeProgress(). A genNotif() keeps
+    // the gate until its SEND completes, so taking it is bounded by the deadline too.
+    if (!postGate_.try_lock_until(deadline)) {
+        return false;
+    }
+    nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
+    // A post kernel can wait for this progress kernel to retire CQEs, so let every launched
+    // transfer finish first.
+    for (uint32_t pending = launchedSlots_.load(std::memory_order_acquire); pending != 0;
+         pending = launchedSlots_.load(std::memory_order_acquire)) {
+        for (uint32_t bits = pending; bits != 0; bits &= bits - 1) {
+            const auto pos = static_cast<uint32_t>(std::countr_zero(bits));
+            const uint32_t state = std::atomic_ref<uint32_t>(host_state_cpu_->slot[pos])
+                                       .load(std::memory_order_acquire);
+            if (state == DOCA_XFER_STATE_COMPLETE || state == DOCA_XFER_STATE_ERROR) {
+                launchedSlots_.fetch_and(~(1U << pos), std::memory_order_acq_rel);
+            }
+        }
+        // A progress kernel that already ended on a CUDA error retires nothing.
+        if (cudaStreamQuery(wait_stream) != cudaErrorNotReady) {
+            NIXL_ERROR << "GPUNETIO progress kernel is not running; not waiting for posted work";
+            return true;
+        }
+        if (std::chrono::steady_clock::now() > deadline) {
+            postGate_.unlock();
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+void
+nixlDocaEngine::releasePosts() {
+    postGate_.unlock();
+}
+
+bool
+nixlDocaEngine::pauseProgress() {
+    nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
+    *reinterpret_cast<volatile uint32_t *>(&gpu_state_cpu->pause) = 1;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const cudaError_t result = cudaStreamSynchronize(wait_stream);
+    if (result != cudaSuccess) {
+        NIXL_ERROR << "Failed to pause the GPUNETIO progress kernel: "
+                   << cudaGetErrorString(result);
+        return false;
+    }
+    return true;
+}
+
+void
+nixlDocaEngine::resumeProgress() {
+    *reinterpret_cast<volatile uint32_t *>(&gpu_state_cpu->pause) = 0;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    launchProgress();
+    postGate_.unlock();
+}
+
 uint32_t
 nixlDocaEngine::getGpuCudaId() {
     return gdevs[0].first;
@@ -978,6 +1253,19 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
             }
             rdma_qp->writeProgrammed.resize(dataQpCount_, false);
         }
+        for (uint32_t index = 0; index < nativeQpCount_; ++index) {
+            auto qp =
+                std::make_unique<nixl::doca::verbs::qp>(gdevs[0].second,
+                                                        ddev,
+                                                        verbs_context,
+                                                        verbs_pd,
+                                                        RDMA_SEND_QUEUE_SIZE,
+                                                        RDMA_RECV_QUEUE_SIZE,
+                                                        DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB);
+            rdma_qp->qpn_native.push_back(doca_verbs_qp_get_qpn(qp->get_qp()));
+            rdma_qp->qp_native.push_back(std::move(qp));
+        }
+        rdma_qp->nativeProgrammed.resize(nativeQpCount_, false);
     }
     catch (const nixl::doca::verbs::teardown_error &e) {
         NIXL_ERROR << e.what();
@@ -1073,6 +1361,7 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
     uint32_t lack = 0, rack = 1;
     uint32_t remote_qpn_data = 0, remote_qpn_notif = 0, remote_lid = 0;
     std::vector<uint32_t> remote_write_qpns;
+    std::vector<uint32_t> remote_native_qpns;
     doca_verbs_gid remote_gid{};
 
     {
@@ -1086,7 +1375,7 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
 
     NIXL_DEBUG << "connectClientRdmaQp: Send to server data qp connection details";
     // Data QP
-    if (!sendDataQps(oob_sock_client, *rdma_qp, dataQpCount_)) {
+    if (!sendDataQps(oob_sock_client, *rdma_qp, dataQpCount_, nativeQpCount_)) {
         NIXL_ERROR << "Failed to send connection details";
         result = DOCA_ERROR_CONNECTION_ABORTED;
         return NIXL_ERR_BACKEND;
@@ -1113,10 +1402,16 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
 
     // Data QP
     NIXL_DEBUG << "connectClientRdmaQp: Receive client remote data qp connection details";
-    if (!recvDataQps(oob_sock_client, remote_qpn_data, remote_write_qpns, dataQpCount_)) {
+    const auto data_qp_status = recvDataQps(oob_sock_client,
+                                            dataQpCount_,
+                                            nativeQpCount_,
+                                            remote_qpn_data,
+                                            remote_write_qpns,
+                                            remote_native_qpns);
+    if (data_qp_status != NIXL_SUCCESS) {
         NIXL_ERROR << "Failed to receive remote connection details";
         result = DOCA_ERROR_CONNECTION_ABORTED;
-        return NIXL_ERR_BACKEND;
+        return data_qp_status;
     }
 
     // Notif QP
@@ -1145,7 +1440,8 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
     std::unique_lock<std::mutex> lock(connectLock);
     if (rdma_qp->dataProgrammed || rdma_qp->notifProgrammed) {
         if (rdma_qp->rqpn_data != remote_qpn_data || rdma_qp->rqpn_write != remote_write_qpns ||
-            rdma_qp->rqpn_notif != remote_qpn_notif || rdma_qp->remote_lid != remote_lid ||
+            rdma_qp->rqpn_native != remote_native_qpns || rdma_qp->rqpn_notif != remote_qpn_notif ||
+            rdma_qp->remote_lid != remote_lid ||
             memcmp(rdma_qp->remote_gid.raw, remote_gid.raw, sizeof(remote_gid.raw)) != 0) {
             NIXL_ERROR << "Remote QP route changed during retry";
             return NIXL_ERR_BACKEND;
@@ -1153,6 +1449,7 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
     } else {
         rdma_qp->rqpn_data = remote_qpn_data;
         rdma_qp->rqpn_write = remote_write_qpns;
+        rdma_qp->rqpn_native = remote_native_qpns;
         rdma_qp->rqpn_notif = remote_qpn_notif;
         rdma_qp->remote_gid = remote_gid;
         rdma_qp->remote_lid = remote_lid;
@@ -1186,6 +1483,21 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
                 return NIXL_ERR_BACKEND;
             }
             rdma_qp->writeProgrammed[index] = true;
+        }
+    }
+
+    for (size_t index = 0; index < rdma_qp->qp_native.size(); ++index) {
+        if (!rdma_qp->nativeProgrammed[index]) {
+            result = connect_verbs_qp(this,
+                                      rdma_qp->qp_native[index]->get_qp(),
+                                      remote_native_qpns[index],
+                                      remote_gid,
+                                      remote_lid);
+            if (result != DOCA_SUCCESS) {
+                NIXL_ERROR << "Failed to connect device GET QP " << index;
+                return NIXL_ERR_BACKEND;
+            }
+            rdma_qp->nativeProgrammed[index] = true;
         }
     }
 
@@ -1287,6 +1599,7 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
     uint32_t lack = 0, rack = 1;
     uint32_t remote_qpn_data = 0, remote_qpn_notif = 0, remote_lid = 0;
     std::vector<uint32_t> remote_write_qpns;
+    std::vector<uint32_t> remote_native_qpns;
     doca_verbs_gid remote_gid{};
 
     {
@@ -1302,10 +1615,21 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
 
     // Data QP
     NIXL_DEBUG << "Server Receive client remote data qp connection details";
-    if (!recvDataQps(oob_sock_client, remote_qpn_data, remote_write_qpns, dataQpCount_)) {
+    const auto data_qp_status = recvDataQps(oob_sock_client,
+                                            dataQpCount_,
+                                            nativeQpCount_,
+                                            remote_qpn_data,
+                                            remote_write_qpns,
+                                            remote_native_qpns);
+    if (data_qp_status != NIXL_SUCCESS) {
+        if (data_qp_status == NIXL_ERR_INVALID_PARAM &&
+            dataQpnCount(dataQpCount_, nativeQpCount_) > 1) {
+            // Let the peer diagnose the QP set mismatch from our header, not EOF.
+            sendDataQps(oob_sock_client, *rdma_qp, dataQpCount_, nativeQpCount_);
+        }
         NIXL_ERROR << "Failed to receive remote connection details";
         result = DOCA_ERROR_CONNECTION_ABORTED;
-        return NIXL_ERR_BACKEND;
+        return data_qp_status;
     }
 
     // Notif QP
@@ -1330,7 +1654,7 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
 
     // Data QP
     NIXL_DEBUG << "Server Send remote notif qp connection details";
-    if (!sendDataQps(oob_sock_client, *rdma_qp, dataQpCount_)) {
+    if (!sendDataQps(oob_sock_client, *rdma_qp, dataQpCount_, nativeQpCount_)) {
         NIXL_ERROR << "Failed to send connection details";
         result = DOCA_ERROR_CONNECTION_ABORTED;
         return NIXL_ERR_BACKEND;
@@ -1363,7 +1687,8 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
     std::unique_lock<std::mutex> lock(connectLock);
     if (rdma_qp->dataProgrammed || rdma_qp->notifProgrammed) {
         if (rdma_qp->rqpn_data != remote_qpn_data || rdma_qp->rqpn_write != remote_write_qpns ||
-            rdma_qp->rqpn_notif != remote_qpn_notif || rdma_qp->remote_lid != remote_lid ||
+            rdma_qp->rqpn_native != remote_native_qpns || rdma_qp->rqpn_notif != remote_qpn_notif ||
+            rdma_qp->remote_lid != remote_lid ||
             memcmp(rdma_qp->remote_gid.raw, remote_gid.raw, sizeof(remote_gid.raw)) != 0) {
             NIXL_ERROR << "Remote QP route changed during retry";
             return NIXL_ERR_BACKEND;
@@ -1371,6 +1696,7 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
     } else {
         rdma_qp->rqpn_data = remote_qpn_data;
         rdma_qp->rqpn_write = remote_write_qpns;
+        rdma_qp->rqpn_native = remote_native_qpns;
         rdma_qp->rqpn_notif = remote_qpn_notif;
         rdma_qp->remote_gid = remote_gid;
         rdma_qp->remote_lid = remote_lid;
@@ -1404,6 +1730,21 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
                 return NIXL_ERR_BACKEND;
             }
             rdma_qp->writeProgrammed[index] = true;
+        }
+    }
+
+    for (size_t index = 0; index < rdma_qp->qp_native.size(); ++index) {
+        if (!rdma_qp->nativeProgrammed[index]) {
+            result = connect_verbs_qp(this,
+                                      rdma_qp->qp_native[index]->get_qp(),
+                                      remote_native_qpns[index],
+                                      remote_gid,
+                                      remote_lid);
+            if (result != DOCA_SUCCESS) {
+                NIXL_ERROR << "Failed to connect device GET QP " << index;
+                return NIXL_ERR_BACKEND;
+            }
+            rdma_qp->nativeProgrammed[index] = true;
         }
     }
 
@@ -1595,6 +1936,7 @@ nixlDocaEngine::registerMem(const nixlBlobDesc &mem,
         return NIXL_ERR_BACKEND;
     }
 
+    priv->devId = static_cast<uint32_t>(mem.devId);
     priv->peerGpu = nixl_mem == VRAM_SEG && it == gdevs.end();
     ss << (uint32_t)priv->mr->get_rkey() << info_delimiter << ((uintptr_t)priv->mr->get_addr())
        << info_delimiter << ((size_t)priv->mr->get_tot_size());
@@ -1629,14 +1971,14 @@ nixlDocaEngine::loadRemoteMD(const nixlBlobDesc &input,
     // TODO: connection setup should move to connect
     nixlDocaConnection conn;
     auto md = std::make_unique<nixlDocaPublicMetadata>();
-    auto search = remoteConnMap.find(remote_agent);
-
-    if (search == remoteConnMap.end()) {
-        NIXL_ERROR << "err: remote connection not found remote_agent " << remote_agent;
-        return NIXL_ERR_NOT_FOUND;
+    {
+        std::lock_guard<std::mutex> lock(remoteConnLock);
+        auto search = remoteConnMap.find(remote_agent);
+        if (search == remoteConnMap.end()) {
+            return NIXL_ERR_NOT_FOUND;
+        }
+        conn = search->second;
     }
-
-    conn = (nixlDocaConnection)search->second;
 
     // directly copy underlying conn struct
     md->conn = conn;
@@ -2000,10 +2342,17 @@ nixlDocaEngine::postXfer(const nixl_xfer_op_t &operation,
         return treq->postStatus;
     }
 
+    // Another engine's teardown pauses this engine only between posts, after their slots finish.
+    std::shared_lock<std::shared_timed_mutex> post_gate(postGate_);
+    uint32_t request_slots = 0;
     for (uint32_t idx : treq->positions) {
         std::atomic_ref<uint32_t>(host_state_cpu_->slot[idx])
             .store(DOCA_XFER_STATE_PREPARED, std::memory_order_release);
+        request_slots |= 1U << idx;
     }
+    // NIXL rejects reposting a request in progress, so earlier launches on these slots finished.
+    // Drop their bits: a launch that fails below must not leave a PREPARED slot marked launched.
+    launchedSlots_.fetch_and(~request_slots, std::memory_order_relaxed);
 
     treq->postedCount = 0;
     treq->postStatus = NIXL_SUCCESS;
@@ -2027,6 +2376,7 @@ nixlDocaEngine::postXfer(const nixl_xfer_op_t &operation,
             treq->postStatus = NIXL_ERR_BACKEND;
             break;
         }
+        launchedSlots_.fetch_or(1U << idx, std::memory_order_release);
         ++treq->postedCount;
     }
 
@@ -2090,6 +2440,9 @@ nixlDocaEngine::postStripedWrite(nixlDocaBckndReq *request, const std::string &r
     }
     // A successful launch owns every chunk, even if a later GPU failure aborts it.
     request->postedCount = request->positions.size();
+    for (uint32_t pos : request->positions) {
+        launchedSlots_.fetch_or(1U << pos, std::memory_order_release);
+    }
     return NIXL_IN_PROG;
 }
 
@@ -2321,7 +2674,10 @@ nixlDocaEngine::genNotif(const std::string &remote_agent, const std::string &msg
     NIXL_DEBUG << "genNotif to " << remote_agent << " msg size " << std::to_string((int)msg.size())
                << " msg " << newMsg << " at " << slot << " msg_buf " << msg_buf << "\n";
 
+    // Hand-off and SEND complete before another engine's teardown pauses the progress kernel.
+    std::shared_lock<std::shared_timed_mutex> post_gate(postGate_);
     std::lock_guard<std::mutex> lock(notifSendLock);
+    nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
     ((volatile struct docaNotif *)notif_send_cpu)->msg_buf = msg_buf;
     ((volatile struct docaNotif *)notif_send_cpu)->msg_lkey = notif->send_mr->get_lkey();
     ((volatile struct docaNotif *)notif_send_cpu)->msg_size = newMsg.size();
@@ -2333,6 +2689,12 @@ nixlDocaEngine::genNotif(const std::string &remote_agent, const std::string &msg
         if (wait_status != NIXL_SUCCESS) {
             // The SEND may still read the buffer, so it stays owned.
             return wait_status;
+        }
+        // A progress kernel ended by a CUDA error never completes the SEND; the buffer stays owned.
+        if (cudaStreamQuery(wait_stream) != cudaErrorNotReady) {
+            NIXL_ERROR << "GPUNETIO progress kernel is not running; notification not sent";
+            markFailed();
+            return NIXL_ERR_BACKEND;
         }
     }
     notif->releaseSendSlot(slot);

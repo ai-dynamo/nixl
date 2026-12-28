@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 #include <atomic>
+#include "absl/cleanup/cleanup.h"
 #include <map>
 #include <algorithm>
 #include <limits>
@@ -295,10 +296,7 @@ nixlLocalSection::addDescList(const nixl_reg_dlist_t &mem_elms,
     if (!backend) {
         return NIXL_ERR_INVALID_PARAM;
     }
-    // Find the MetaDesc list, or add it to the map
     const nixl_mem_t nixl_mem = mem_elms.getType();
-
-    nixlSecDescList &target = emplace(nixl_mem, backend);
 
     nixlSectionDesc local_sec, self_sec;
     nixlBasicDesc *lp = &local_sec;
@@ -350,7 +348,11 @@ nixlLocalSection::addDescList(const nixl_reg_dlist_t &mem_elms,
     }
 
     if (ret == NIXL_SUCCESS) {
-        target.addDescs(std::move(local_batch));
+        // Create the section only on success, so a failed registration leaves no
+        // empty section to serialize
+        if (!local_batch.empty()) {
+            emplace(nixl_mem, backend).addDescs(std::move(local_batch));
+        }
         if (backend->supportsLocal()) {
             remote_self.addDescs(std::move(self_batch));
         }
@@ -507,80 +509,114 @@ nixlLocalSection::~nixlLocalSection() {
 nixlRemoteSection::nixlRemoteSection(std::string agent_name) noexcept
     : agentName(std::move(agent_name)) {}
 
-nixl_status_t nixlRemoteSection::addDescList (
-                                 const nixl_reg_dlist_t& mem_elms,
-                                 nixlBackendEngine* backend) {
+void
+nixlRemoteSection::undo(const changes_t &changes) noexcept {
+    for (auto c = changes.rbegin(); c != changes.rend(); ++c) {
+        const auto [mem, backend] = c->section->first;
+        auto &list = c->section->second;
+        for (auto i = c->middle.rbegin(); i != c->middle.rend(); ++i) {
+            backend->unloadMD(list[*i].metadataP);
+            list.eraseDescAt(*i);
+        }
+        for (size_t i = list.size(); i > c->oldSize; --i) {
+            backend->unloadMD(list[i - 1].metadataP);
+        }
+        list.resize(c->oldSize);
+        if (c->created) {
+            memToBackend[mem].erase(backend);
+            sectionMap.erase(c->section);
+        }
+    }
+}
+
+nixl_status_t
+nixlRemoteSection::addDescList(const nixl_reg_dlist_t &descs,
+                               nixlBackendEngine *backend,
+                               changes_t &changes) {
     if (!backend->supportsRemote()) {
         return NIXL_ERR_UNKNOWN;
     }
 
-    // Fewer checks than LocalSection, as it's private and called by loadRemoteData
-    // In RemoteSection, if we support updates, value for a key gets overwritten
-    // Without it, it's corrupt data, we keep the last option without raising an error
-    const nixl_mem_t nixl_mem = mem_elms.getType();
+    const auto mem = descs.getType();
+    auto section = sectionMap.find({mem, backend});
+    const bool created = section == sectionMap.end();
+    if (created) {
+        // Reserve the undo entry before making the new section visible.
+        changes.reserve(changes.size() + 1);
+        section = sectionMap.try_emplace(section, {mem, backend}, mem);
+    }
+    auto &list = section->second;
+    auto &change = changes.emplace_back(Change{section, list.size(), created, {}});
+    if (created) {
+        memToBackend[mem].insert(backend);
+    }
 
-    nixlSecDescList &target = emplace(nixl_mem, backend);
-
-    // Add entries to the target list.
-    nixl_status_t ret;
-    for (int i = 0; i < mem_elms.descCount(); ++i) {
-        int idx = target.getIndex(mem_elms[i]);
-        if (idx < 0) {
-            if (target.overlapsAny(mem_elms[i])) {
-                NIXL_ERROR_FUNC << "remote descriptor overlaps existing descriptor for agent '"
-                                << agentName << "'";
+    for (const auto &desc : descs) {
+        const auto [index, slot] = list.findSlot(desc);
+        if (slot == nixlSecDescList::slot::EXACT) {
+            if (list[index].metaBlob != desc.metaInfo) {
                 return NIXL_ERR_NOT_ALLOWED;
             }
-            nixlSectionDesc out(mem_elms[i].addr, mem_elms[i].len, mem_elms[i].devId, nullptr);
-            out.metaBlob = mem_elms[i].metaInfo;
-            ret = backend->loadRemoteMD(mem_elms[i], nixl_mem, agentName, out.metadataP);
-            // In case of errors, no need to remove the previous entries
-            // Agent will delete the full object.
-            if (ret < 0) {
-                return ret;
-            }
-            target.addDesc(std::move(out));
-        } else {
-            const nixl_blob_t &prev_meta_info = target[idx].metaBlob;
-            // TODO: Support metadata updates
-            if (prev_meta_info != mem_elms[i].metaInfo)
-                return NIXL_ERR_NOT_ALLOWED;
+            continue;
         }
+        if (slot == nixlSecDescList::slot::OVERLAP) {
+            NIXL_ERROR_FUNC << "remote descriptor overlaps existing descriptor for agent '"
+                            << agentName << "'";
+            return NIXL_ERR_NOT_ALLOWED;
+        }
+
+        nixlSectionDesc out(desc.addr, desc.len, desc.devId, nullptr);
+        out.metaBlob = desc.metaInfo;
+        const auto ret = backend->loadRemoteMD(desc, mem, agentName, out.metadataP);
+        if (ret < 0) {
+            return ret;
+        }
+        absl::Cleanup release = [&] { backend->unloadMD(out.metadataP); };
+        const bool middle = index != list.size();
+        if (middle) {
+            change.middle.push_back(index);
+        }
+        absl::Cleanup undoIndex = [&] {
+            if (middle) {
+                change.middle.pop_back();
+            }
+        };
+        list.addDescAt(index, std::move(out));
+        std::move(undoIndex).Cancel();
+        std::move(release).Cancel();
     }
     return NIXL_SUCCESS;
 }
 
 nixl_status_t
 nixlRemoteSection::loadRemoteData(nixlSerDes *deserializer, backend_map_t &backendToEngineMap) {
-    nixl_status_t ret;
     size_t seg_count;
-
-    ret = deserializer->getBuf("nixlSecElms", &seg_count, sizeof(seg_count));
+    nixl_status_t ret = deserializer->getBuf("nixlSecElms", &seg_count, sizeof(seg_count));
     if (ret != NIXL_SUCCESS) {
         return ret;
     }
 
+    changes_t changes;
+    absl::Cleanup rollback = [&] { undo(changes); };
     for (size_t i = 0; i < seg_count; ++i) {
-        // In case of errors, no need to remove the previous entries
-        // Agent will delete the full object.
-        const nixl_backend_t nixl_backend = deserializer->getStr("bknd");
-        if (nixl_backend.empty()) {
+        const nixl_backend_t name = deserializer->getStr("bknd");
+        if (name.empty()) {
             return NIXL_ERR_INVALID_PARAM;
         }
-
-        nixl_reg_dlist_t s_desc(deserializer);
-        if (s_desc.isEmpty()) { // can be used for entry removal in future
+        nixl_reg_dlist_t descs(deserializer);
+        if (descs.isEmpty()) {
             return NIXL_ERR_NOT_FOUND;
         }
-
-        const auto it = backendToEngineMap.find(nixl_backend);
-        if (it != backendToEngineMap.end()) {
-            ret = addDescList(s_desc, it->second.get());
-            if (ret != NIXL_SUCCESS) {
-                return ret;
-            }
+        const auto it = backendToEngineMap.find(name);
+        if (it == backendToEngineMap.end()) {
+            continue;
+        }
+        ret = addDescList(descs, it->second.get(), changes);
+        if (ret != NIXL_SUCCESS) {
+            return ret;
         }
     }
+    std::move(rollback).Cancel();
     return NIXL_SUCCESS;
 }
 

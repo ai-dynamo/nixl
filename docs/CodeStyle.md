@@ -72,6 +72,12 @@ limitations under the License.
   };
   ```
 
+### Encapsulation
+
+* Prefer private data members, including in test fixtures; avoid `protected` data members and new `friend` declarations
+* Plain data structs, such as parameter or descriptor structs, may have public members
+* Prefer plain members constructed in the constructor over `std::unique_ptr` members when nothing requires dynamic lifetime
+
 ## File Organization
 
 ### File Headers
@@ -101,6 +107,14 @@ limitations under the License.
 
   #endif  // NIXL_SRC_UTILS_UCX_BACKEND_H
   ```
+
+### Includes
+
+* Include what you use (for example, `<optional>` for `std::optional`) instead of relying on transitive includes
+* Put a type shared across files in its own header
+* Include a header only in the source file when only the implementation needs it, not in its own header
+* When a source file and its own header both need an include, put it only in the header
+* Remove unused includes
 
 ## Formatting
 
@@ -337,6 +351,9 @@ limitations under the License.
 * Follow the existing style of the file or module you modify
 * Use descriptive names for variables, functions, and classes
 * Comment complex logic, but do not add comments that only restate self-explanatory code
+* Comments describe intent, not how other code modifies a member, because such comments go stale
+* Declare a variable where it is first assigned, `const` when it is not reassigned; avoid early declarations and initial values (`= nullptr`, `{}`) that are overwritten before use
+* Parenthesize expressions that mix shift, bitwise, and ternary operators
 * Prefer clarity over cleverness
 
 ### Prefer Functions over Macros
@@ -369,6 +386,7 @@ limitations under the License.
 * In implementation files (.cpp), prefer anonymous namespaces over `static` for file-local classes and functions
 * Anonymous namespaces provide better type safety and clearer intent for internal linkage
 * Do not use anonymous namespaces in header files - use `inline` functions or named namespaces instead
+* Define file-local helpers before their first use instead of forward-declaring them
 * Example:
 
   ```cpp
@@ -445,6 +463,7 @@ NIXL is a C++20 project and follows the [C++ Core Guidelines](https://isocpp.git
 
 * **Constructors and internal control-path helpers** may throw exceptions (`std::runtime_error`, `std::invalid_argument`, or custom exceptions)
 * **Public C++ API methods** (for example, `nixlAgent` methods) and **data-path code** return `nixl_status_t`; data-path code avoids exceptions
+* Error messages state the actual limit or value that caused the error
 
 ## Logging
 

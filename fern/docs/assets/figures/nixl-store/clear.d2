@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Phase 4: Clear
+# Solid arrows: requests. Dashed arrows: results or observed completion.
+shape: sequence-diagram
+
+actor0: "Application"
+actor1: "NSClient"
+actor2: "Manager"
+actor3: "Active reader"
+
+actor0 -> actor1: "Clear key"
+actor1 -> actor2: "Remove key binding"
+actor2 -> actor2: "Make key invisible"
+actor2 -> actor1: "Clear completed" {style.stroke-dash: 6}
+actor1 -> actor0: "Future resolves: COMPLETED" {style.stroke-dash: 6}
+actor3 -> actor2: "Release last acquired reference"
+actor2 -> actor2: "Reclaim slot"

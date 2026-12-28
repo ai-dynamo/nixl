@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -85,6 +85,12 @@ class DeepSeekR1(BaseModelArch):
             * token_count
         )
 
+    def get_kv_size_per_token_across_tp(self, token_count: int = 1) -> int:
+        """KV bytes per token over all TP ranks; each rank keeps the full latent."""
+        return self.get_kv_size_per_token(token_count) * max(
+            self.model_config.model.tp_size, 1
+        )
+
     def get_io_size(self, page_size: int = 1) -> int:
         """
         Calculates the size (bytes) of an IO request for the DeepSeek-R1 model.
@@ -100,7 +106,10 @@ class DeepSeekR1(BaseModelArch):
 
         # we need the size of kv per token per attention layer
         kv_size = int(kv_size / self.num_layers)
-        io_size = kv_size / self.model_config.model.tp_size
+        # MLA caches one latent vector per token and layer that all heads share,
+        # so it is not sharded by tensor parallelism: every TP rank keeps the
+        # full latent vector.
+        io_size = kv_size
         if self.model_config.system.access_pattern == "block":
             io_size = io_size * math.ceil(
                 self.num_layers / self.model_config.model.pp_size

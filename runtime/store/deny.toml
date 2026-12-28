@@ -1,0 +1,34 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# cargo-deny policy for the Store's dependency tree, based on ai-dynamo/dynamo's deny.toml.
+# Run: cargo-deny -L error --all-features check licenses bans
+# https://github.com/EmbarkStudios/cargo-deny/blob/main/deny.template.toml
+
+[graph]
+# The Store targets Linux; skip dependencies that only exist on other platforms.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+
+[licenses]
+confidence-threshold = 0.93
+# Only the licenses the dependency tree uses today (trimmed from ai-dynamo/dynamo's
+# list); a dependency under any other license needs an explicit decision here.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+]
+
+[bans]
+deny = [
+    # No OpenSSL dependency.
+    { name = "native-tls" },
+    { name = "openssl-sys" },
+]

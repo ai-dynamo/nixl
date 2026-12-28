@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cooperative_groups.h>
+#include <type_traits>
 
 #include <nixl_ep_v2/common/ptx.cuh>
 #include <nixl_ep_v2/common/layout.cuh>
@@ -17,11 +18,11 @@ static constexpr int64_t kNumOneSecCycles = 2000000000;  // An approximation of 
 
 // Some reserved tags
 static constexpr int kKernelBarrierTag = 1;
-static constexpr int kCombineTag0 = 4;
-static constexpr int kCombineTag1 = 5;
 static constexpr int kHybridDispatchTag0 = 6;
 static constexpr int kHybridDispatchTag1 = 7;
 static constexpr int kHybridCombineTag0 = 8;
+static constexpr int kDirectDispatchTag = 9;
+static constexpr int kDirectCombineTag = 10;
 
 template <int64_t kNumTimeoutCycles, typename func_t>
 __device__ __forceinline__ void timeout_while(const func_t& func, int64_t start_clock = 0) {
@@ -151,6 +152,133 @@ __device__ __forceinline__ void peer_barrier_leg_rt(const nixl::NIXLTransport& t
         }
     }
     __syncthreads();
+}
+
+// Direct peers exchange READY (+1) at entry and ARRIVED (+1) after outgoing stores. A combine into separate rows
+// skips READY for a peer whose previous direct dispatch ARRIVED proves that its preceding reduction finished.
+// Hybrid barriers advance by one. Only reconnect resets the pair's signal, expectation and dispatch marker.
+template <int64_t kNumTimeoutCycles, int kTag>
+__device__ __forceinline__ void peer_signal_wait_rt(const layout::WorkspaceLayout& workspace, const topology::EPTopology& topo,
+                                                     int pos, int world_rank, int64_t threshold,
+                                                     bool arrived) {
+    const auto signal_ptr = workspace.get_peer_barrier_signal_ptr(world_rank);
+    timeout_while<kNumTimeoutCycles>([=](bool is_last_check) {
+        const auto signal = ptx::ld_acquire_sys<int64_t>(signal_ptr);
+        if (signal >= threshold)
+            return true;
+        if (is_last_check)
+            printf("NIXL EP direct peer %s timeout, tag: %d, scale-out: %d/%d, scale-up: %d/%d, "
+                   "block: %d, warp: %d, peer position: %d (world rank %d), signal: %lld, expected: %lld\n",
+                   arrived ? "arrived" : "ready", kTag, topo.scaleout_rank_idx, topo.num_scaleout_ranks,
+                   topo.scaleup_rank_idx, topo.num_scaleup_ranks, static_cast<int>(blockIdx.x),
+                   static_cast<int>(threadIdx.x / 32), pos, world_rank,
+                   static_cast<long long>(signal), static_cast<long long>(threshold));
+        return false;
+    });
+}
+
+constexpr int kZeroCopyEligible = 1;
+constexpr int kSmallCombineEligible = 2;
+
+__device__ __forceinline__ bool skip_combine_ready(const layout::WorkspaceLayout& workspace, int peer, bool separate_buffer) {
+    return separate_buffer and *workspace.get_dispatch_arrived_epoch_ptr(peer) == *workspace.get_peer_barrier_expected_ptr(peer) + 1;
+}
+
+template <int kNumThreads, int kNumMaxScaleupRanks, typename PublishReady>
+__device__ __forceinline__ void peer_ready_publish_rt(const nixl::NIXLTransport& transport, const layout::WorkspaceLayout& workspace,
+                                                      const topology::EPTopology& topo, int sm_idx, int thread_idx,
+                                                      PublishReady publish_ready) {
+    if (sm_idx != 0)
+        return;
+    for (int pos = thread_idx; pos < topo.num_scaleup_ranks; pos += kNumThreads) {
+        if (pos == topo.scaleup_rank_idx or not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, pos))
+            continue;
+        const int peer = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, pos);
+        if (publish_ready(peer))
+            transport.red_add_rel(workspace.get_peer_barrier_signal_ptr(transport.ctx.world_rank), int64_t{1}, peer);
+    }
+}
+
+// Per-thread mask: every thread that issues a remote store acquires the destination itself, once per launch.
+template <int kNumMaxScaleupRanks>
+struct AcquiredReadyMask {
+    static constexpr int kNumWords = (kNumMaxScaleupRanks + 63) / 64;
+    uint64_t words[kNumWords] = {};
+
+    __device__ __forceinline__ bool set(int pos) {
+        const uint64_t bit = 1ull << (pos & 63);
+        bool was_clear = false;
+        #pragma unroll
+        for (int i = 0; i < kNumWords; ++ i) {
+            if ((pos >> 6) == i) {
+                was_clear = (words[i] & bit) == 0;
+                words[i] |= bit;
+            }
+        }
+        return was_clear;
+    }
+};
+
+template <int64_t kNumTimeoutCycles, int kTag, int kNumMaxScaleupRanks>
+__device__ __forceinline__ void peer_ready_acquire_rt(AcquiredReadyMask<kNumMaxScaleupRanks>& acquired,
+                                                      const layout::WorkspaceLayout& workspace,
+                                                      const topology::EPTopology& topo, int pos, bool separate_buffer = false) {
+    if (pos == topo.scaleup_rank_idx or not acquired.set(pos))
+        return;
+    const int world_rank = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, pos);
+    if (skip_combine_ready(workspace, world_rank, separate_buffer))
+        return;
+    peer_signal_wait_rt<kNumTimeoutCycles, kTag>(workspace, topo, pos, world_rank,
+                                               *workspace.get_peer_barrier_expected_ptr(world_rank) + 1, false);
+}
+
+// Complete every thread's TMA stores before arriving on the local grid counter. The last block observes all
+// completed stores; a reducing CTA barrier propagates that acquire to its signaling and counter-reset lanes.
+// No block polls the counter, so the last block resets it to zero for the next direct launch.
+template <int kNumThreads, int kBarrierIndex>
+__device__ __forceinline__ bool direct_grid_arrive(unsigned* grid_counter, int num_blocks) {
+    ptx::tma_store_commit();
+    ptx::tma_store_wait();
+    ptx::cta_barrier<kNumThreads>(kBarrierIndex);
+    bool arrived_last = false;
+    if (threadIdx.x == 0) {
+        arrived_last = ptx::atom_add_acq_rel_gpu(grid_counter, 1u) + 1 == static_cast<unsigned>(num_blocks);
+        if (arrived_last)
+            ptx::st_relaxed_gpu(grid_counter, 0u);
+    }
+    return ptx::cta_barrier_or<kNumThreads>(kBarrierIndex, arrived_last);
+}
+
+// The last block exchanges ARRIVED with every active peer, including those with no payload. When READY is
+// required, it acquires READY before signaling ARRIVED. All writers finish reading expectations before grid arrival.
+template <int64_t kNumTimeoutCycles, int kTag, int kNumMaxScaleupRanks, typename OnPeerReady = decltype(nullptr)>
+__device__ __forceinline__ void peer_arrived_exchange_rt(const nixl::NIXLTransport& transport,
+                                                         const layout::WorkspaceLayout& workspace,
+                                                         const topology::EPTopology& topo, int lane_idx, bool separate_buffer = false,
+                                                         OnPeerReady on_peer_ready = nullptr) {
+    for (int pos = lane_idx; pos < topo.num_scaleup_ranks; pos += 32) {
+        if (pos == topo.scaleup_rank_idx or not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, pos))
+            continue;
+        const int world_rank = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, pos);
+        if (not skip_combine_ready(workspace, world_rank, separate_buffer))
+            peer_signal_wait_rt<kNumTimeoutCycles, kTag>(workspace, topo, pos, world_rank,
+                                                        *workspace.get_peer_barrier_expected_ptr(world_rank) + 1, false);
+        if constexpr (not std::is_same_v<OnPeerReady, decltype(nullptr)>)
+            on_peer_ready(world_rank);
+        transport.red_add_rel(workspace.get_peer_barrier_signal_ptr(transport.ctx.world_rank), int64_t{1}, world_rank);
+    }
+    for (int pos = lane_idx; pos < topo.num_scaleup_ranks; pos += 32) {
+        if (pos == topo.scaleup_rank_idx or not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, pos))
+            continue;
+        const int world_rank = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, pos);
+        const auto expected_ptr = workspace.get_peer_barrier_expected_ptr(world_rank);
+        const int64_t expected = *expected_ptr + (skip_combine_ready(workspace, world_rank, separate_buffer) ? 1 : 2);
+        peer_signal_wait_rt<kNumTimeoutCycles, kTag>(workspace, topo, pos, world_rank, expected, true);
+        if constexpr (kTag == kDirectDispatchTag)
+            *workspace.get_dispatch_arrived_epoch_ptr(world_rank) = expected + 1;
+        *expected_ptr = expected;
+    }
+    __syncwarp();
 }
 
 // All launched blocks synchronize; SM 0 barriers over NVLink and SM 1 over rail peers when both legs are needed.

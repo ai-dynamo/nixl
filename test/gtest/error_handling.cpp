@@ -19,9 +19,11 @@
 #include <chrono>
 #include <gtest/gtest.h>
 #include <nixl_types.h>
+#include <poll.h>
 #include "common.h"
 #include "common/hw_info.h"
 #include "nixl.h"
+#include "nixl_monitor.h"
 #ifdef HAVE_UCX_BACKEND
 #include "ucx_utils.h"
 #endif
@@ -133,6 +135,11 @@ class TestErrorHandling : public nixl_test_t {
             return m_priv.get();
         }
 
+        void
+        useMonitor() {
+            m_useMonitor = true;
+        }
+
         nixl_status_t
         waitForCompletion(nixlXferReqH *req_handle, Agent &peer, nixl_notifs_t &peer_notifs);
         nixl_status_t
@@ -145,6 +152,8 @@ class TestErrorHandling : public nixl_test_t {
         bool m_progThread = false;
         nixlBackendH*              m_backend = nullptr;
         std::unique_ptr<nixlAgent> m_priv    = nullptr;
+        bool m_useMonitor = false;
+        std::unique_ptr<nixlCompletionMonitor> m_monitor;
         std::string                m_MetaRemote;
         MemDesc                    m_mem;
     };
@@ -174,6 +183,11 @@ protected:
     testMetadataReloadKeepsHandlesValid();
     void
     excludeEfaTransports();
+
+    void
+    useMonitor() {
+        m_Initiator.useMonitor();
+    }
 
 private:
     template<TestType test_type>
@@ -212,9 +226,10 @@ TestErrorHandling::Agent::init(const std::string &name,
     nixlAgentConfig cfg;
     m_progThread = use_prog_thread;
     cfg.useProgThread = use_prog_thread;
-    // TODO: remove once access to dedicated workers is properly serialized.
-    cfg.syncMode = nixl_thread_sync_t::NIXL_THREAD_SYNC_RW;
     m_priv = std::make_unique<nixlAgent>(name, cfg);
+    if (m_useMonitor) {
+        m_monitor = std::make_unique<nixlCompletionMonitor>(*m_priv);
+    }
     // At the moment, only UCX backend is tested for error handling support.
     m_backend =
         nixl::createUcxBackend(*m_priv, backend_name, num_workers, num_threads, err_handling_mode);
@@ -232,6 +247,7 @@ void
 TestErrorHandling::Agent::destroy() {
     m_priv->deregisterMem(m_mem.m_dlist, &m_mem.m_params);
     m_priv->invalidateRemoteMD(m_MetaRemote);
+    m_monitor.reset();
     m_priv.reset();
     m_backend = nullptr;
 }
@@ -265,6 +281,11 @@ TestErrorHandling::Agent::createXferReq(const nixl_xfer_op_t& op,
 
 nixl_status_t
 TestErrorHandling::Agent::postXferReq(nixlXferReqH *req_handle) const {
+    if (m_monitor) {
+        nixl_opt_args_t params;
+        params.monitor = m_monitor.get();
+        return m_priv->postXferReq(req_handle, &params);
+    }
     return m_priv->postXferReq(req_handle);
 }
 
@@ -277,6 +298,20 @@ nixl_status_t
 TestErrorHandling::Agent::waitForCompletion(nixlXferReqH *req_handle,
                                             Agent &peer,
                                             nixl_notifs_t &peer_notifs) {
+    if (m_monitor) {
+        // A peer failure must signal the monitor, because the wait scans also on a timeout
+        pollfd pfd = {m_monitor->fd(), POLLIN, 0};
+        EXPECT_EQ(1, poll(&pfd, 1, std::chrono::milliseconds(wait_timeout).count()));
+        std::vector<nixlXferCompletion> done;
+        EXPECT_EQ(NIXL_SUCCESS, m_monitor->waitAll(done, wait_timeout));
+        if (done.size() == 1) {
+            EXPECT_EQ(NIXL_SUCCESS, m_priv->releaseXferReq(req_handle));
+            return done.front().status;
+        }
+        // Poll below until the transfer finishes, so that the request can be released
+        ADD_FAILURE() << "the monitor returned " << done.size() << " requests";
+    }
+
     const auto deadline = std::chrono::steady_clock::now() + wait_timeout;
     nixl_status_t status;
 
@@ -574,6 +609,15 @@ TEST_P(TestErrorHandling, XferFailRestore) {
 }
 
 TEST_P(TestErrorHandling, XferPostThenFail) {
+    testXfer<TestType::FAIL_AFTER_POST, NIXL_WRITE>();
+    testXfer<TestType::FAIL_AFTER_POST, NIXL_READ>();
+}
+
+TEST_P(TestErrorHandling, XferPostThenFailWithMonitor) {
+    if (!GetParam().progressThreadEnabled) {
+        GTEST_SKIP() << "Completion monitors need a progress thread";
+    }
+    useMonitor();
     testXfer<TestType::FAIL_AFTER_POST, NIXL_WRITE>();
     testXfer<TestType::FAIL_AFTER_POST, NIXL_READ>();
 }
