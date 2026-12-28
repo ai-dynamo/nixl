@@ -595,7 +595,8 @@ boundaries, large blocks with multiple workers, and phase warning behavior.
 ### Result Files
 
 With `--results_dir=DIR`, each rank that prints result rows also writes them to
-`DIR/stats-<rank>.jsonl`. The directory must exist. Each line is one row:
+`DIR/stats-<rank>.jsonl`. The directory must exist on each host. Use a new directory
+for each run and each benchmark group. Each line is one row:
 
 ```json
 {"block_size_bytes":4096,"batch_size":16,"repeat":0,"bandwidth_gb_s":42.3,"aggregate_bandwidth_gb_s":84.1,"network_util_pct":84.1,"avg_latency_us":1.54,"avg_prepare_us":0.2,"p99_prepare_us":0.4,"avg_post_us":0.3,"p99_post_us":0.6,"avg_transfer_us":1.1,"p99_transfer_us":1.8}
