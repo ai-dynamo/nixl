@@ -2698,31 +2698,47 @@ namespace agent {
     }
 
     TEST_F(singleAgentSessionFixture, MissingRemoteRegistrationReleasesPartialRawRequest) {
+        using testing::_;
         auto &engine = agent_helper_->getGMockEngine();
-        ON_CALL(engine, capabilities())
-            .WillByDefault(testing::Return(nixl_backend_capability_t::NOTIF |
-                                           nixl_backend_capability_t::PREP_RAW_DESCS));
+        EXPECT_CALL(engine, capabilities())
+            .WillOnce(testing::Return(nixl_backend_capability_t::NOTIF |
+                                      nixl_backend_capability_t::PREP_RAW_DESCS))
+            .WillOnce(testing::DoDefault());
         selfXferSetup setup;
         agent_helper_->setupSelfXfer(setup);
-        const auto mem = setup.localBlob.getDesc();
+        blob missing;
         nixl_xfer_dlist_t remote = setup.xferDlist;
-        setup.xferDlist.emplace(mem.addr, mem.len, mem.devId);
-        remote.emplace(mem.addr + 1, mem.len, mem.devId);
+        setup.xferDlist.addDesc(setup.localBlob.getDesc());
+        remote.addDesc(missing.getDesc());
 
         nixlBackendReqH partial;
-        EXPECT_CALL(engine, prepXfer).Times(0);
         EXPECT_CALL(engine, prepRawXfer)
-            .WillOnce([&](auto, const auto &descs, const auto &, auto &handle, const auto *) {
+            .Times(2)
+            .WillRepeatedly([&](auto, const auto &descs, const auto &, auto &handle, const auto *) {
                 return descs.forEach([&](size_t i, const auto &...) {
                     EXPECT_EQ(i, 0u);
                     handle = &partial;
                 });
             });
-        EXPECT_CALL(engine, releaseReqH(&partial)).Times(1);
+        testing::InSequence sequence;
+        EXPECT_CALL(engine, releaseReqH(&partial)).Times(2);
+        EXPECT_CALL(engine, prepXfer(_, _, _, _, testing::IsNull(), _));
+
         nixlXferReqH *req = nullptr;
         EXPECT_EQ(agent_->createXferReq(NIXL_WRITE, setup.xferDlist, remote, local_agent_name, req),
                   NIXL_ERR_NOT_FOUND);
         EXPECT_EQ(req, nullptr);
+
+        nixl_b_params_t params;
+        engine.SetToParams(params);
+        nixlBackendH *fallback = nullptr;
+        ASSERT_EQ(agent_->createBackend("MOCK_FALLBACK", params, fallback), NIXL_SUCCESS);
+        setup.extraParams.backends = {fallback};
+        setup.regDlist.addDesc(missing.getDesc());
+        ASSERT_EQ(agent_->registerMem(setup.regDlist, &setup.extraParams), NIXL_SUCCESS);
+        ASSERT_EQ(agent_->createXferReq(NIXL_WRITE, setup.xferDlist, remote, local_agent_name, req),
+                  NIXL_SUCCESS);
+        EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
     }
 
     TEST_F(dualAgentBridgeFixture, PreparedTransfersPreserveBinaryBackendParameters) {
