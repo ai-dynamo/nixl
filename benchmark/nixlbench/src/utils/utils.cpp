@@ -2075,6 +2075,11 @@ xferBenchStatsWriter::write(size_t block_size, size_t batch_size, xferBenchStats
     return written;
 }
 
+double
+xferBenchStatsWriter::getNetworkUtil(double aggregate_bandwidth) const {
+    return (aggregate_bandwidth / (rt_.getSize() / 2 * MAXBW)) * 100;
+}
+
 void
 xferBenchStatsWriter::writeTableRow(std::ostream &out,
                                     double latency,
@@ -2088,7 +2093,7 @@ xferBenchStatsWriter::writeTableRow(std::ostream &out,
         << std::setw(15) << bandwidth;
     if (aggregate_bandwidth) {
         out << std::setw(25) << *aggregate_bandwidth
-            << std::setw(20) << (*aggregate_bandwidth / (rt_.getSize() / 2 * MAXBW)) * 100;
+            << std::setw(20) << getNetworkUtil(*aggregate_bandwidth);
     }
     out << std::setprecision(1)
         << std::setw(15) << latency
@@ -2128,6 +2133,7 @@ xferBenchStatsWriter::writeJsonLine(std::ostream &out,
     writeJsonField(out, "bandwidth_gb_s", bandwidth);
     if (aggregate_bandwidth) {
         writeJsonField(out, "aggregate_bandwidth_gb_s", *aggregate_bandwidth);
+        writeJsonField(out, "network_util_pct", getNetworkUtil(*aggregate_bandwidth));
     }
     writeJsonField(out, "avg_latency_us", latency);
     writeJsonField(out, "avg_prepare_us", stats.prepare_duration.avg());

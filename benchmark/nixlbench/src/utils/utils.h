@@ -526,6 +526,8 @@ public:
     write(size_t block_size, size_t batch_size, xferBenchStats stats);
 
 private:
+    [[nodiscard]] double
+    getNetworkUtil(double aggregate_bandwidth) const;
     void
     writeTableRow(std::ostream &out,
                   double latency,

@@ -598,7 +598,7 @@ With `--results_dir=DIR`, each rank that prints result rows also writes them to
 `DIR/stats-<rank>.jsonl`. The directory must exist. Each line is one row:
 
 ```json
-{"block_size_bytes":4096,"batch_size":16,"repeat":0,"bandwidth_gb_s":42.3,"aggregate_bandwidth_gb_s":84.1,"avg_latency_us":1.54,"avg_prepare_us":0.2,"p99_prepare_us":0.4,"avg_post_us":0.3,"p99_post_us":0.6,"avg_transfer_us":1.1,"p99_transfer_us":1.8}
+{"block_size_bytes":4096,"batch_size":16,"repeat":0,"bandwidth_gb_s":42.3,"aggregate_bandwidth_gb_s":84.1,"network_util_pct":84.1,"avg_latency_us":1.54,"avg_prepare_us":0.2,"p99_prepare_us":0.4,"avg_post_us":0.3,"p99_post_us":0.6,"avg_transfer_us":1.1,"p99_transfer_us":1.8}
 ```
 
 | Table column | JSON field | Note |
@@ -608,7 +608,7 @@ With `--results_dir=DIR`, each rank that prints result rows also writes them to
 | – | `repeat` | Index of the `--batch_repeat` loop |
 | `B/W (GB/Sec)` | `bandwidth_gb_s` | 1 GB = 10⁹ bytes |
 | `Aggregate B/W (GB/Sec)` | `aggregate_bandwidth_gb_s` | Only SG pairwise with more than two ranks |
-| `Network Util (%)` | Not in the file | It uses a constant link rate of 50 GB/s |
+| `Network Util (%)` | `network_util_pct` | Only with the aggregate bandwidth. It uses a constant link rate of 50 GB/s for each pair |
 | `Avg Lat. (us)` | `avg_latency_us` | |
 | `Avg Prep (us)`, `P99 Prep (us)` | `avg_prepare_us`, `p99_prepare_us` | |
 | `Avg Post (us)`, `P99 Post (us)` | `avg_post_us`, `p99_post_us` | |

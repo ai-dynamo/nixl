@@ -172,7 +172,7 @@ TEST(PrintStatsTest, MoreThanTwoSgPairwiseRanksAddTheAggregateBandwidth) {
         << table;
 
     const auto json = writeRow(xferBenchStatsWriter::Format::JSON_LINES, "SG", "pairwise", 2, 4);
-    EXPECT_NE(json.find(R"("bandwidth_gb_s":1,"aggregate_bandwidth_gb_s":1,"avg_latency_us":)"),
+    EXPECT_NE(json.find(R"("aggregate_bandwidth_gb_s":1,"network_util_pct":1,"avg_latency_us":)"),
               std::string::npos)
         << json;
 }
