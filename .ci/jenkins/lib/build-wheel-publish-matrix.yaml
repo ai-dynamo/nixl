@@ -57,7 +57,7 @@ runs_on_dockers:
       file: 'contrib/Dockerfile.manylinux',
       name: "${WHEEL_BASE_IMAGE_NAME}-cu13",
       tag: "${WHEEL_BASE_TAG}",
-      build_args: '--build-arg ARCH=${arch} --build-arg NPROC=${NPROC} --build-arg GRPC_NPROC=${GRPC_NPROC} --target wheel_base'
+      build_args: '--build-arg ARCH=${arch} --build-arg NPROC=${NPROC} --build-arg GRPC_NPROC=${GRPC_NPROC} --build-arg WEBRTC_IMAGE=webrtc_${arch} --build-arg APT_MIRROR=${APT_MIRROR} --target wheel_base'
     }
 
 matrix:
@@ -108,7 +108,8 @@ env:
   # Source repo cloned in Build Wheel.
   NIXL_REPO_URL: "https://github.com/ai-dynamo/nixl.git"
   MAIL_FROM: "jenkins@nvidia.com"
-  # Internal Ubuntu mirror for the WebRTC stage built when GPUDirect-TCPXO HW is enabled.
+  # Internal Ubuntu mirror for the WebRTC stage of wheel_base, and for source
+  # refs whose build-container.sh still builds WebRTC in each cell.
   APT_MIRROR: "https://artifactory.nvidia.com/artifactory/ubuntu-public"
 
 steps:

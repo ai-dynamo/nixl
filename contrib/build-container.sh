@@ -332,7 +332,8 @@ get_options() {
     if [ -z "$TAG" ]; then
         TAG="--tag nixl:${VERSION}"
     fi
-    if [ "$ENABLE_GPUDIRECT_TCPXO_HW" != "true" ]; then
+    # A pre-built wheel_base already contains WebRTC.
+    if [ "$ENABLE_GPUDIRECT_TCPXO_HW" != "true" ] || [ -n "$WHEEL_BASE_IMAGE" ]; then
         WEBRTC_IMAGE_REF="scratch"
     elif [ "${#WEBRTC_TAG[@]}" -eq 0 ]; then
         WEBRTC_IMAGE_REF="${WEBRTC_DEFAULT_IMAGE_REF}"
@@ -447,7 +448,7 @@ show_help() {
     echo "  [--torch-versions torch versions to build for, comma separated (default: uses Dockerfile ARG default)]"
     echo "  [--manylinux-image PyPA manylinux image prefix (default: ${MANYLINUX_IMAGE})]
   [--manylinux-image-tag pinned PyPA manylinux image tag (default: ${MANYLINUX_IMAGE_TAG})]"
-    echo "  [--wheel-base-image pre-built wheel base image URL; skips wheel_base stage and builds only the wheel stage]"
+    echo "  [--wheel-base-image pre-built wheel base image URL; skips wheel_base stage and builds only the wheel stage; must contain WebRTC for --enable-gpudirect-tcpxo-hw]"
     echo "  [--build-infinia build and bundle the Infinia DDN plugin (requires --dockerfile contrib/Dockerfile.manylinux; il.artifactory.nvidia.com must be reachable)]"
     echo "  [--infinia-image full image reference for infinia-libs (default: ${INFINIA_LIBS_IMAGE})]"
     echo "  [--apt-mirror base URL of an apt mirror to use instead of the public Ubuntu archive]"
