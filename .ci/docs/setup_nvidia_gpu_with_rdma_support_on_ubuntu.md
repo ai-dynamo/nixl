@@ -167,7 +167,7 @@ Unload conflicting modules (e.g., `nv_peer_mem` if using `nvidia-peermem`)[^1_1]
 This setup enables direct GPU-NIC communication, bypassing host memory for low-latency RDMA transfers. Cite NVIDIA documentation for version-specific nuances[^1_1][^1_4][^1_5].
 
 
-[^1_1]: https://docs.nvidia.com/networking/display/GPUDirectRDMAv18/Installing+GPUDirect+RDMA
+[^1_1]: https://docs.nvidia.com/networking/display/GPUDirectRDMAv18
 
 [^1_2]: https://github.com/gpudirect/nv_peer_memory
 
