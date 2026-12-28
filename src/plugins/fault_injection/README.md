@@ -15,278 +15,157 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-# Resiliency backend proxy
+# NIXL fault-injection proxy
 
 ## Overview
 
-The fault-injection proxy uses `pluginLoader` to load a genuine NIXL backend
-and `forwardingEngine` to forward calls to it.
-Use a TOML rule to return a chosen status on a specific call, such as the first
-write. With no rules, the proxy forwards every call. Applications keep using the
-genuine plugin's name, version, backend options, memory types, and engine
-initialization parameters.
+The fault-injection proxy is a testing tool that stands in for a real NIXL backend
+and returns a chosen status on a chosen call. Use it to test how an application
+recovers from backend failures, for example by failing the first UCX write and
+checking that the next transfer succeeds.
+
+NIXL loads the proxy under the genuine backend's name. The proxy loads the genuine
+plugin, forwards calls to it, and applies the rules in a TOML file. Applications keep
+using the same backend name, options, and memory types. With no rules, the proxy
+forwards every call.
 
 ## Dependencies
 
-Follow the [NIXL source build prerequisites](../../../README.md#prerequisites-for-source-build-linux).
-The proxy uses toml++ to parse rules, Abseil CRC32C to identify configurations,
-and the system thread and dynamic loading libraries. You also need the genuine
-backend as a shared library and its runtime dependencies. Install UCX if you
-plan to wrap the UCX backend, as in the example below.
+- The [NIXL source build prerequisites](../../../README.md#prerequisites-for-source-build-linux)
+- toml++, Abseil (including CRC32C), and the system thread and dynamic loading libraries
+- The genuine backend as a shared library, with its runtime dependencies (UCX in the
+  example below)
+- Google Test, Google Mock, and Python 3 to run the tests
 
 ## Build Instructions
 
-Run these commands from the repository root to build the proxy and the dynamic
-UCX plugin. If Meson cannot find UCX, add `-Ducx_path=/path/to/ucx` to
-`meson setup`.
+The proxy is off by default. Run these commands from the repository root to build it
+with the UCX plugin and an example application. If Meson cannot find UCX, add
+`-Ducx_path=/path/to/ucx` to `meson setup`.
 
 ```bash
 meson setup build --buildtype=debugoptimized --prefix="$PWD/build/install" --libdir=lib \
     -Denable_plugins=UCX -Dbuild_fault_injection=true -Dbuild_tests=false \
-    -Dbuild_examples=false -Dwith_trace=false
-meson compile -C build nixl_fault_proxy UCX
+    -Dbuild_examples=true -Dwith_trace=false
+meson compile -C build nixl_fault_proxy UCX nixl_example
 ```
 
-The [example](#example-usage) runs directly from the build tree. To install
-NIXL and both plugins under `build/install`, run the following command.
+Avoid `--buildtype=debug`. Debug builds can find the genuine plugin through a generated
+plugin list and bypass the proxy.
 
-```bash
-meson install -C build
-```
+To install NIXL and both plugins, run `meson install -C build`. The proxy goes to
+`<libdir>/plugins/fault_injection` and the genuine plugin to `<libdir>/plugins`.
 
-Meson installs the proxy in `<libdir>/plugins/fault_injection` and the genuine
-plugin in `<libdir>/plugins`. Omit `-Dbuild_fault_injection=true` to build
-without installing the proxy. When tests are enabled, focused tests can still
-build it.
+To build NIXL without the proxy, omit `-Dbuild_fault_injection=true`. Builds with tests
+enabled can still compile the proxy for its own tests, but do not install it.
 
 ## Example Usage
 
-Create a dedicated plugin directory and point its UCX entry at the proxy.
-The proxy reads the path to the genuine UCX library from the configuration file.
+Create a plugin directory whose UCX entry is the proxy, and a configuration that fails
+the first write. Then run the example application, which writes between two agents.
 
 ```bash
 NIXL_PLUGIN_DIR=$(mktemp -d "$PWD/build/proxy-plugins.XXXXXX")
 export NIXL_PLUGIN_DIR
 ln -s "$PWD/build/src/plugins/fault_injection/libnixl_fault_proxy.so" \
     "$NIXL_PLUGIN_DIR/libplugin_UCX.so"
-export NIXL_FAULT_CONFIG_FILE="$NIXL_PLUGIN_DIR/inert.toml"
+export NIXL_FAULT_CONFIG_FILE="$NIXL_PLUGIN_DIR/fault.toml"
 cat > "$NIXL_FAULT_CONFIG_FILE" <<EOF
 [fault_injection]
 schema_version = 1
-experiment_id = "inert-ucx"
+experiment_id = "first-write-ucx"
 real_plugin_path = "$PWD/build/src/plugins/ucx/libplugin_UCX.so"
-rules = []
-EOF
-```
 
-Start your NIXL application in this shell and select `UCX` as usual. With
-`NIXL_LOG_LEVEL=INFO`, look for `event=nixl_fault_config` and `rule_count=0`
-to confirm that the proxy loaded the configuration.
-
-Use `debugoptimized` because debug builds may prioritize their generated
-`pluginlist` over `NIXL_PLUGIN_DIR`. Statically built-in backends bypass
-dynamic discovery.
-
-Core caches loaded plugins. Start a fresh process after changing fault rules,
-`real_plugin_path` (including aliases), or `NIXL_PLUGIN_UCX_DEEPBIND`. Creating
-another agent does not reload configuration or reset injection counters.
-In-process proxy unload/reinitialization is unsupported for harness runs.
-
-Use one proxied backend per process. The loaded proxy has one backend identity
-and configuration. Multiple symlinks to that library do not provide independent
-proxy instances.
-
-`real_plugin_path` must point to the genuine library, never the proxy or its
-symlink. The configuration file is required even with no injection rules because
-the proxy cannot infer the genuine library's location. Missing or invalid
-configuration fails plugin initialization with a NIXL error log. The proxy uses
-`faultConfig::load` for the shared [TOML schema and validation](fault_config.md).
-To fail the first write submitted through `postXfer`, replace `rules = []` in
-`$NIXL_FAULT_CONFIG_FILE` with the following rule and restart the application.
-
-```toml
 [[fault_injection.rules]]
 id = "first-write"
 method = "postXfer"
 operation = "NIXL_WRITE"
 inject_on_occurrence = 1
 status = "NIXL_ERR_BACKEND"
+EOF
+NIXL_LOG_LEVEL=INFO ./build/examples/cpp/nixl_example
 ```
 
-The selected call returns the configured status without invoking the genuine
-backend. An injected `releaseReqH` error preserves the request for retry.
-An injected error on `deregisterMem`, `disconnect`, or `unloadMD` runs the genuine
-call first, so the resource is released while the caller still sees the
-failure. A non-error status on those suppresses the call as usual, which is
-how to inject cleanup that was claimed but never performed. The rule is then
-spent; later calls forward normally. Engines share one evaluator per
-initialized plugin lifetime, so creating another engine does not restart the
-counts. Injection leaves output arguments unchanged and fabricates no
-metadata, memory views, or request handles. Because it cannot write one, the
-parser rejects `NIXL_SUCCESS` and `NIXL_IN_PROG` for the methods that owe the
-caller an output argument; see [the status vocabulary](fault_config.md).
+The application exits with `Failed to post Xfer Req`, and the log contains an
+`event=nixl_fault_injection` record with `rule_id="first-write"`. To check the setup
+without a fault, replace the `[[fault_injection.rules]]` table with `rules = []` and run
+the application again. It prints `Test done`, and the log shows `rule_count=0`. If the
+host's loopback transport does not support scatter-gather PUT, also set
+`NIXL_PLUGIN_UCX_SGL_ENABLE=0`.
 
-Set `NIXL_LOG_LEVEL=INFO` before starting the process to capture configuration,
-rule, and injection records. `NIXL_LOG_FILE` can also mirror them to a file.
-Each record carries `experiment_id` and `config_digest`; injection records add
-`rule_id`, `method`, the actual `operation`, `occurrence`, and `status`. String
-values are quoted and escaped. The digest is an Abseil CRC32C checksum of the
-original TOML bytes for run correlation, not a cryptographic integrity check.
+To test your own application, start it from the same shell and select `UCX` as usual.
+To proxy another backend, name the symlink `libplugin_<backend>.so` and point
+`real_plugin_path` at that backend's library. The proxy does not need to be rebuilt.
 
-To switch backends without rebuilding the proxy, rename the discovery symlink
-to `libplugin_<backend>.so` and update `real_plugin_path`. Engine creation
-fails if the symlink name and the genuine backend name disagree.
+## Behavior
+
+### Configuration
+
+- `NIXL_FAULT_CONFIG_FILE` is required, even with no rules. If the file is missing or
+  invalid, plugin initialization fails with an error log.
+- `real_plugin_path` must be the absolute path of the genuine library, never the proxy or
+  a symlink to it.
+- `NIXL_PLUGIN_DIR` replaces the default plugin directory. Link any other dynamic
+  backends that the application needs into it. Statically built-in backends bypass the
+  proxy.
+- Use one proxied backend per process. More symlinks to the proxy do not create
+  independent instances.
+- Start a new process after changing the rules, `real_plugin_path`, or
+  `NIXL_PLUGIN_UCX_DEEPBIND`. Creating another agent does not reload the configuration
+  or reset the counters, and reinitializing the proxy in place is not supported.
+
+### Injection
+
+- Each rule fires once, on the configured occurrence. All engines in the process share
+  the same counters.
+- The selected call returns the configured status without calling the genuine backend,
+  except for cleanup errors.
+- An injected error on `deregisterMem`, `disconnect`, or `unloadMD` runs the genuine
+  cleanup first, so the resource is released while the caller sees a failure. A non-error
+  status skips the cleanup, which simulates a backend that reports cleanup it never did.
+- An injected `releaseReqH` error keeps the request, so the caller can retry the release.
+- Injection never writes output arguments. Methods that must return one accept only error
+  statuses. See the [rule schema](fault_config.md#schema).
+- With `NIXL_LOG_LEVEL=INFO`, the proxy logs its configuration, rules, and each injection.
+  Every record carries `experiment_id` and `config_digest` to identify the run.
 
 ## API Reference
 
-### Plugin lifecycle
+These classes are in the `nixl::fault` namespace. `proxy_plugin.cpp` implements the
+plugin entry points and shows how the classes fit together.
 
-The proxy reads configuration once per initialized lifetime. Matching calls to
-`nixl_plugin_init` and `nixl_plugin_fini` share that state. Genuine engines retain
-their plugin until their destruction, including after proxy finalization.
-Matching initialization/finalization calls own the callback state explicitly,
-avoiding C++ static-destructor ordering during late core shutdown. No plugin ABI
-entry point throws across the boundary: initialization, engine creation, and the
-option and memory accessors turn exceptions into a logged error and an empty
-result. After the last finalization the identity accessors report `unknown` and
-the option and memory lists are empty, as core reports for an accessor a plugin
-omits. One immutable name/version pair keeps returned pointers stable across
-finalization and reinitialization while the proxy library remains loaded.
-Reinitialization with a different name or version fails; start a new process to
-change backend identity. When `real_plugin_path` names `libplugin_UCX.so`, the
-proxy applies core's `NIXL_PLUGIN_UCX_DEEPBIND` policy to it. See
-[loader limitations](plugin_loader.md).
+| Name | Header | Purpose |
+| --- | --- | --- |
+| `faultConfig` | `fault_config.h` | Parses and validates the TOML file |
+| `ruleEvaluator` | `rule_evaluator.h` | Counts matching calls and selects the rule to inject |
+| `faultRuntime` | `fault_runtime.h` | Shares one configuration and evaluator across engines, and logs injections |
+| `pluginLoader` | `plugin_loader.h` | Loads the genuine plugin by path and creates its engines |
+| `engine_ptr_t` | `engine_ptr.h` | Owns a genuine engine and keeps its plugin loaded until the engine is destroyed |
+| `forwardingEngine` | `forwarding_engine.h` | Wraps a genuine engine, forwards its virtual methods, and applies the rules |
 
-The proxy mutex serializes its initialization and finalization callbacks, but
-does not protect cleanup triggered later by an engine's destruction. Direct
-plugin-ABI callers can encounter this teardown race when restarting the proxy
-within one process:
-
-1. An old engine keeps the genuine plugin alive after proxy finalization.
-2. The proxy reinitializes and creates new engines using the same genuine library.
-3. The old engine and its deleter are destroyed. Releasing the last owner of the
-   earlier loader calls the genuine plugin's finalizer outside the proxy mutex.
-4. That finalizer can tear down plugin state the new engines still need.
-
-An engine pointer's deleter retains plugin ownership even after the pointer is
-reset. Direct plugin-ABI callers must destroy all earlier engines and their
-deleters and complete teardown before reinitializing the same genuine library.
-
-### Forwarding helper
-
-`forwarding_engine.h` provides `nixl::fault::forwardingEngine`, a header-only
-helper for the fault-injection proxy. It forwards every current
-`nixlBackendEngine` virtual method, including optional methods and both
-memory-view overloads. Both `prepXfer` overloads use the same fault rules.
-The raw descriptor overload returns zero descriptors and bytes on an injected error.
-
-See [fault configuration](fault_config.md) for the parsed configuration and
-status-rule schema used by the proxy, and [plugin loading](plugin_loader.md)
-for loading a genuine backend by path.
-
-### Ownership and use
-
-The proxy plugin creates the genuine engine with the original initialization
-parameters, moves it into `forwardingEngine`, and returns the wrapper to NIXL.
-vLLM continues requesting UCX normally.
-
-The ownership example below shows an inert wrapper. Passing a shared
-`faultRuntime` as the third constructor argument enables rule evaluation; the
-wrapper retains it until engine destruction.
-
-The proxy's `create_engine` callback must catch construction failures and return
-`nullptr`, as core does not catch exceptions from this callback. Here `plugin`
-is the genuine plugin interface and `plugin_owner` retains its library:
-
-```cpp
-nixlBackendEngine *
-createEngine(const nixlBackendInitParams *params) {
-    try {
-        const nixl::fault::engineDeleter destroy(plugin->destroy_engine, plugin_owner);
-        nixl::fault::engine_ptr_t engine(plugin->create_engine(params), destroy);
-        return new nixl::fault::forwardingEngine(params, std::move(engine));
-    }
-    catch (const std::exception &error) {
-        NIXL_ERROR << "Failed to create forwarding engine: " << error.what();
-    }
-    catch (...) {
-        NIXL_ERROR << "Failed to create forwarding engine: unknown exception";
-    }
-    return nullptr;
-}
-```
-
-The loader and forwarder share `engine_ptr_t`, defined in `engine_ptr.h` as
-`std::unique_ptr<nixlBackendEngine, engineDeleter>`. Moving it into the constructor
-transfers exclusive engine ownership with its original deleter. Pass
-`loader.createEngine(&params)` directly, without releasing the raw pointer.
-
-`engine_ptr_t` owns the engine. Supply the genuine plugin's `destroy_engine` callback
-through `engineDeleter`, along with `plugin_owner`, a shared owner that finalizes
-and unloads the plugin. The deleter retains that owner until engine cleanup has
-finished. Directly allocated engines, including mocks, use the explicit
-`engineDeleter::forOwnedEngine()` factory, which calls `delete` and retains no
-plugin owner. Use the callback-and-owner constructor for plugin-created engines.
-Cleanup runs once, including when wrapper construction fails.
-
-Null initialization parameters, a null engine, missing plugin ownership or destroy
-callback, and conflicting backend types or parameter values throw
-`std::invalid_argument`. A null parameter map is valid. Engine-discovered keys are
-adopted; caller-only keys added during engine initialization are preserved.
-
-Calls preserve arguments, return values, and output references. Metadata, request
-handles, and memory views stay genuine-backend objects. Release them through the
-corresponding methods before destroying the engine.
+See [fault configuration](fault_config.md) for the rule schema and evaluator, and
+[plugin loading](plugin_loader.md) for ownership and teardown.
 
 ## Limitations
 
-Nonvirtual getters expose a construction-time snapshot of the genuine engine's
-initialization error, type, and parameters, including discovered parameters.
-
-Telemetry-enabled initialization is accepted. The nonvirtual telemetry getter
-reads the wrapper's own empty queue. No backend currently calls
-`addTelemetryEvent`, and core does not call `getTelemetryEvents`. If that changes,
-drain the genuine engine's public `getTelemetryEvents()` into the wrapper queue.
-
-Overhead measurement remains separate work.
-Functional tests do not prove the design's
-statistical non-perturbation requirement.
-
-That measurement has to separate an armed run from a spent one: while two rules can
-count the same calls, every such call takes a mutex, and an unlocked check skips it
-once those rules are spent. Rules that cannot count the same call, including a lone
-rule, never reach the lock.
+- An injected `checkXfer` status does not stop the genuine transfer, which can still be
+  running. Do not repost that request, because UCX can abort in builds with assertions
+  enabled. Release it and create a new one.
+- The proxy copies the genuine engine's initialization error, type, parameters, and
+  capabilities at construction. It does not expose telemetry events that the genuine
+  engine adds.
+- The proxy's overhead has not been measured.
 
 ## Validation
 
-Run these commands in a fresh shell from the repository root with Google Test
-and Google Mock installed. They use a separate build directory with tests enabled.
-For the UCX tests, replace `POSIX` with `UCX` in the setup command.
+Run the tests from the repository root in a fresh shell. The UCX tests need working UCX
+transports. To skip them, set `-Denable_plugins=POSIX` instead.
 
 ```bash
-meson setup build-tests --buildtype=debugoptimized -Denable_plugins=POSIX -Dbuild_examples=false -Dwith_trace=false
-meson compile -C build-tests forwarding_engine_test
-meson test -C build-tests --no-rebuild forwarding_engine --print-errorlogs
+meson setup build-tests --buildtype=debugoptimized -Denable_plugins=UCX \
+    -Dbuild_examples=false -Dwith_trace=false
+meson test -C build-tests --suite resiliency --print-errorlogs
 ```
 
-For focused component and proxy coverage:
-
-```bash
-meson test -C build-tests fault_config plugin_loader forwarding_interface forwarding_engine proxy_plugin proxy_discovery --print-errorlogs
-```
-
-With a dynamic UCX backend and a non-debug build,
-`meson test -C build-tests proxy_ucx proxy_ucx_injection --print-errorlogs` exercises a
-two-agent, same-host DRAM transfer through normal NIXL discovery, both inert and
-with an injected first-write failure followed by a successful transfer. Each mode
-runs in a fresh process because core caches loaded plugins. These tests disable
-scatter-gather offload because some loopback transports lack SGL PUT. UCX must be able to open
-its transport sockets; restricted sandboxes may prevent this test from running.
-This smoke test does not establish multi-node behavior or inert-proxy overhead.
-
-Forwarding-helper tests need no GPUs, network peers, or inference framework. They cover every
-current virtual method, argument identity, representative statuses, outputs,
-opaque handles, initialization, and cleanup. Extend the wrapper and tests when
-the interface grows. The `forwarding_interface` test compares virtual method names
-and overload counts in the two classes. C++ checks signatures and requires a transfer
-operation only for methods that accept one. Unit tests exercise the injection paths.
+When `nixlBackendEngine` gains a virtual method, add it to `forwardingEngine` and its
+tests. The `forwarding_interface` test fails if the method names or overload counts differ.
