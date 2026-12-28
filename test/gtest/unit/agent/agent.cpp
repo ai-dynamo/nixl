@@ -2684,6 +2684,19 @@ namespace agent {
         EXPECT_EQ(local_agent_->releasedDlistH(remote_side), NIXL_SUCCESS);
     }
 
+    TEST_F(singleAgentSessionFixture, CreateXferReqWithEmptyDescriptorLists) {
+        selfXferSetup setup;
+        agent_helper_->setupSelfXfer(setup);
+        const nixl_xfer_dlist_t empty(DRAM_SEG);
+        nixlXferReqH *req = nullptr;
+        EXPECT_EQ(agent_->createXferReq(NIXL_WRITE, empty, empty, local_agent_name, req),
+                  NIXL_ERR_NOT_FOUND);
+        EXPECT_EQ(req, nullptr);
+        EXPECT_EQ(agent_->createXferReq(NIXL_WRITE, empty, setup.xferDlist, local_agent_name, req),
+                  NIXL_ERR_INVALID_PARAM);
+        EXPECT_EQ(req, nullptr);
+    }
+
     TEST_F(singleAgentSessionFixture, MissingRemoteRegistrationReleasesPartialRawRequest) {
         auto &engine = agent_helper_->getGMockEngine();
         ON_CALL(engine, capabilities())

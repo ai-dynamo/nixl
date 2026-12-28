@@ -935,6 +935,11 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
                         << ", remote=" << remote_descs.descCount() << ")";
         return NIXL_ERR_INVALID_PARAM;
     }
+    if (local_descs.isEmpty()) {
+        NIXL_ERROR_FUNC << "empty descriptor lists";
+        data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
+        return NIXL_ERR_NOT_FOUND;
+    }
 
     for (int i = 0; i < local_descs.descCount(); ++i) {
         if (local_descs[i].len != remote_descs[i].len) [[unlikely]] {
