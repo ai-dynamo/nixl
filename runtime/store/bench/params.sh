@@ -9,6 +9,7 @@
 #   --value-size N    bytes of every value                 (default 4096)
 #   --keys N          keys in one iteration                (default 64)
 #   --threads N       concurrent operations, at most 64    (default 1)
+#   --batch-size N    max keys per timed call             (default: scalar)
 #   --warmup N        unmeasured iterations                (default 100)
 #   --iterations N    measured iterations                  (default 1000)
 #   --test NAME       put, upsert, get, clear or size-query (default: all)
@@ -23,6 +24,7 @@ PORT=50051
 VALUE_SIZE=4096
 KEYS=64
 THREADS=1
+BATCH_SIZE=
 WARMUP=100
 ITERATIONS=1000
 TEST=
@@ -32,6 +34,10 @@ TEST=
 parse_args() {
     while (( $# )); do
         case $1 in
+            --batch-size)
+                [[ ${2-} =~ ^[1-9][0-9]*$ ]] || { echo "$1 needs a positive integer" >&2; exit 1; }
+                BATCH_SIZE=$2
+                shift 2 ;;
             --target|--port|--value-size|--keys|--threads|--warmup|--iterations|--test)
                 (( $# >= 2 )) || { echo "$1 needs a value" >&2; exit 1; }
                 local name=${1#--}

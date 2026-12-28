@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 import os
 import signal
+import subprocess
+import sys
+from pathlib import Path
 
 import nixl_store as ns
 import pytest
@@ -73,7 +76,11 @@ def test_inherited_clear_observer_rejects_without_waiting(peer_factory, method):
     if child == 0:
         signal.alarm(3)
         try:
-            getattr(future, method)()
+            if method == "__await__":
+                # Awaiting starts observing; the first readiness check rejects.
+                future.__await__().send(None)
+            else:
+                getattr(future, method)()
         except RuntimeError:
             os._exit(0)
         os._exit(2)
@@ -84,41 +91,23 @@ def test_inherited_clear_observer_rejects_without_waiting(peer_factory, method):
     store.close()
 
 
-@pytest.mark.parametrize("raises", [False, True])
-def test_timeout_hook_fork_rejects_even_when_conversion_raises(peer_factory, raises):
-    peer = peer_factory("hold")
-    store = ns.Connector.connect(peer.socket, b"tenant")
-    future = store.clear(b"seed")
-    assert peer.event().startswith("REQUEST 1 ")
-    parent = os.getpid()
-    children = []
-
-    class Timeout:
-        def __float__(self):
-            child = os.fork()
-            if child == 0:
-                signal.alarm(3)
-            else:
-                children.append(child)
-            if raises:
-                raise ValueError("timeout conversion")
-            return 0.0
-
-    try:
-        future.wait(Timeout())
-    except RuntimeError:
-        if os.getpid() != parent:
-            os._exit(0)
-        raise
-    except ValueError:
-        if os.getpid() != parent:
-            os._exit(2)
-    else:
-        if os.getpid() != parent:
-            os._exit(3)
-    assert len(children) == 1
-    assert os.waitstatus_to_exitcode(os.waitpid(children[0], 0)[1]) == 0
-    peer.command("all")
-    assert peer.event() == "DONE 1"
-    assert future.wait() == ns.Status.COMPLETED
-    store.close()
+def test_child_drops_inherited_handles_and_parent_keeps_working(peer_factory):
+    # This scenario holds clears for explicit completion and serves real data copies.
+    peer = peer_factory("held-record-fault")
+    helper = Path(__file__).with_name("fork_drop_case.py")
+    with subprocess.Popen(
+        [sys.executable, str(helper), peer.socket],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        assert peer.event().startswith("REQUEST 1 ")
+        peer.command("complete")
+        assert peer.event() == "DONE 1"
+        assert peer.event().startswith("REQUEST 2 ")
+        proc.stdin.write("fork\n")
+        proc.stdin.flush()
+        assert proc.stdout.readline() == "child exited\n"
+        peer.command("complete")
+        assert peer.event() == "DONE 2"
+        assert proc.wait(timeout=8) == 0

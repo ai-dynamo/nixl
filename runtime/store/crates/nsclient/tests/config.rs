@@ -6,36 +6,11 @@ mod common;
 use nixl_store_allocator::SlotClassLayout;
 use nixl_store_nsclient::{
     AllocatorConfig, ClientSlotLayout, CoreError, NsClientConfig, RegionConfig, SegmentConfig,
-    SegmentSlotLayout, SlotGeometry, SlotIndexRange,
+    SegmentSlotLayout, SlotGeometry,
 };
 use nixl_store_types::internal::{
     AllocationAuthority, AllocationConstraints, RegionId, SegmentId, SizeClassId, SlotIndex,
 };
-
-#[test]
-fn client_layout_rejects_overlapping_assigned_ranges_even_with_disjoint_classes() {
-    let classes = |first| {
-        vec![(
-            (SizeClassId::new(1)),
-            SlotClassLayout::try_new(SlotIndex::new(first), 1, 64, 0, 64, 64).unwrap(),
-        )]
-    };
-    let a = SegmentSlotLayout::new(
-        segment_id(10, AllocationAuthority::NsClient),
-        SlotIndexRange::try_new(SlotIndex::new(local_index(10)), 8).unwrap(),
-        classes(local_index(10)),
-    );
-    let b = SegmentSlotLayout::new(
-        segment_id(20, AllocationAuthority::NsClient),
-        SlotIndexRange::try_new(SlotIndex::new(local_index(17)), 8).unwrap(),
-        classes(local_index(24)),
-    );
-
-    assert_eq!(
-        ClientSlotLayout::try_new(vec![a, b]).unwrap_err(),
-        CoreError::OverlappingSlotRanges
-    );
-}
 
 #[test]
 fn complete_mixed_authority_configuration_is_admitted() {
@@ -122,25 +97,12 @@ fn segment(
     .unwrap()
 }
 
-fn local_index(offset: u64) -> u64 {
-    SlotIndex::FIRST_LOCAL.get() + offset
-}
-
 fn segment_id(id: u64, authority: AllocationAuthority) -> SegmentId {
     SegmentId::try_new(id, authority).unwrap()
 }
 
-fn layout(
-    id: SegmentId,
-    first: u64,
-    count: u64,
-    classes: Vec<(SizeClassId, SlotClassLayout)>,
-) -> SegmentSlotLayout {
-    SegmentSlotLayout::new(
-        id,
-        SlotIndexRange::try_new(SlotIndex::new(first), count).unwrap(),
-        classes,
-    )
+fn layout(id: SegmentId, classes: Vec<(SizeClassId, SlotClassLayout)>) -> SegmentSlotLayout {
+    SegmentSlotLayout::new(id, classes)
 }
 
 #[test]
@@ -149,12 +111,7 @@ fn admission_rejects_total_memory_overflow() {
     let client_layout = || {
         ClientSlotLayout::try_new(vec![layout(
             segment_id(10, AllocationAuthority::NsClient),
-            local_index(10),
-            1,
-            vec![(
-                SizeClassId::new(1),
-                class(local_index(10), 1, 64, 0, 64, 64),
-            )],
+            vec![(SizeClassId::new(1), class(10, 1, 64, 0, 64, 64))],
         )])
         .unwrap()
     };
@@ -185,12 +142,7 @@ fn admission_rejects_layout_coverage_geometry_and_capacity_defects() {
     let data_segment = segment(10, data, AllocationAuthority::NsClient, 64);
     let valid = ClientSlotLayout::try_new(vec![layout(
         segment_id(10, AllocationAuthority::NsClient),
-        local_index(10),
-        1,
-        vec![(
-            SizeClassId::new(1),
-            class(local_index(10), 1, 64, 0, 64, 64),
-        )],
+        vec![(SizeClassId::new(1), class(10, 1, 64, 0, 64, 64))],
     )])
     .unwrap();
 
@@ -204,34 +156,9 @@ fn admission_rejects_layout_coverage_geometry_and_capacity_defects() {
         .unwrap_err(),
         CoreError::MissingSegmentLayout(segment_id(10, AllocationAuthority::NsClient))
     );
-    let escaping = ClientSlotLayout::try_new(vec![layout(
-        segment_id(10, AllocationAuthority::NsClient),
-        local_index(10),
-        1,
-        vec![(
-            SizeClassId::new(1),
-            class(local_index(11), 1, 64, 0, 64, 64),
-        )],
-    )])
-    .unwrap();
-    assert_eq!(
-        common::size_class_config(
-            staging,
-            staging_classes.clone(),
-            vec![data_segment],
-            escaping
-        )
-        .unwrap_err(),
-        CoreError::ClassOutsideAssignedRange(segment_id(10, AllocationAuthority::NsClient))
-    );
     let fake_region_geometry = ClientSlotLayout::try_new(vec![layout(
         segment_id(10, AllocationAuthority::NsClient),
-        local_index(10),
-        1,
-        vec![(
-            SizeClassId::new(1),
-            class(local_index(10), 1, 64, 64, 64, 128),
-        )],
+        vec![(SizeClassId::new(1), class(10, 1, 64, 64, 64, 128))],
     )])
     .unwrap();
     assert_eq!(
@@ -258,10 +185,7 @@ fn admission_rejects_layout_coverage_geometry_and_capacity_defects() {
 fn local_layout_does_not_match_a_global_segment_with_the_same_numeric_id() {
     let staging = RegionConfig::try_new(RegionId::new(1), 64).unwrap();
     let data = RegionConfig::try_new(RegionId::new(2), 64).unwrap();
-    let classes = vec![(
-        SizeClassId::new(1),
-        class(local_index(10), 1, 64, 0, 64, 64),
-    )];
+    let classes = vec![(SizeClassId::new(1), class(10, 1, 64, 0, 64, 64))];
     assert_eq!(
         common::size_class_config(
             staging,
@@ -269,9 +193,7 @@ fn local_layout_does_not_match_a_global_segment_with_the_same_numeric_id() {
             vec![segment(10, data, AllocationAuthority::Manager, 64)],
             ClientSlotLayout::try_new(vec![layout(
                 segment_id(10, AllocationAuthority::NsClient),
-                local_index(10),
-                1,
-                classes,
+                classes
             )])
             .unwrap(),
         )
@@ -312,12 +234,7 @@ fn capacity_must_hold_the_rounded_minimum_object_for_both_authorities() {
             let client_layout = if authority == AllocationAuthority::NsClient {
                 ClientSlotLayout::try_new(vec![layout(
                     segment_id(10, authority),
-                    local_index(10),
-                    1,
-                    vec![(
-                        SizeClassId::new(1),
-                        class(local_index(10), 1, 64, 0, 64, 128),
-                    )],
+                    vec![(SizeClassId::new(1), class(10, 1, 64, 0, 64, 128))],
                 )])
                 .unwrap()
             } else {
@@ -350,10 +267,9 @@ fn capacity_must_hold_the_rounded_maximum_object() {
     // Local segment; a Global one needs a 128-byte slot for the Manager.
     let constraints = AllocationConstraints::new(1, 100, 16);
     let id = segment_id(10, AllocationAuthority::NsClient);
-    let first = local_index(0);
+    let first = 0;
     let client_layout = ClientSlotLayout::try_new(vec![SegmentSlotLayout::new(
         id,
-        SlotIndexRange::try_new(SlotIndex::new(first), 1).unwrap(),
         vec![(SizeClassId::new(1), class(first, 1, 112, 0, 112, 128))],
     )])
     .unwrap();
@@ -396,8 +312,6 @@ fn constrained_config(
         vec![segment],
         ClientSlotLayout::try_new(vec![layout(
             segment_id(10, AllocationAuthority::NsClient),
-            local_index(10),
-            2,
             classes,
         )])
         .unwrap(),
@@ -414,18 +328,11 @@ fn constrained_classes(
     vec![
         (
             SizeClassId::new(1),
-            class(local_index(10), 1, small_capacity, 0, 16, 512),
+            class(10, 1, small_capacity, 0, 16, 512),
         ),
         (
             SizeClassId::new(2),
-            class(
-                local_index(11),
-                1,
-                large_capacity,
-                large_offset,
-                large_stride,
-                512,
-            ),
+            class(11, 1, large_capacity, large_offset, large_stride, 512),
         ),
     ]
 }
@@ -478,22 +385,20 @@ fn classes_with_the_same_slot_capacity_are_rejected() {
             vec![segment(10, data, AllocationAuthority::NsClient, 64)],
             ClientSlotLayout::try_new(vec![layout(
                 segment_id(10, AllocationAuthority::NsClient),
-                local_index(10),
-                2,
                 segment_classes,
             )])
             .unwrap(),
         )
     };
     assert_eq!(
-        config(same_capacity(0), distinct_capacity(local_index(10))).unwrap_err(),
+        config(same_capacity(0), distinct_capacity(10)).unwrap_err(),
         CoreError::DuplicateClassCapacity(RegionId::new(1)),
     );
     assert_eq!(
-        config(distinct_capacity(0), same_capacity(local_index(10))).unwrap_err(),
+        config(distinct_capacity(0), same_capacity(10)).unwrap_err(),
         CoreError::DuplicateClassCapacity(RegionId::new(2)),
     );
-    assert!(config(distinct_capacity(0), distinct_capacity(local_index(10))).is_ok());
+    assert!(config(distinct_capacity(0), distinct_capacity(10)).is_ok());
 }
 
 /// Slot count whose free list of `usize` entries exceeds `isize::MAX` bytes.
@@ -511,11 +416,9 @@ fn huge_class_config(
     let client_layout = if authority == AllocationAuthority::NsClient {
         ClientSlotLayout::try_new(vec![layout(
             segment_id(10, authority),
-            local_index(10),
-            segment_count,
             vec![(
                 SizeClassId::new(1),
-                class(local_index(10), segment_count, 1, 0, 1, region_length),
+                class(10, segment_count, 1, 0, 1, region_length),
             )],
         )])
         .unwrap()
@@ -552,15 +455,10 @@ fn local_classes_must_have_representable_allocator_bookkeeping() {
 
 #[test]
 fn client_layout_rejects_zero_and_duplicate_segment_ids() {
-    let range = SlotIndexRange::try_new(SlotIndex::FIRST_LOCAL, 1).unwrap();
-    let classes = vec![(
-        SizeClassId::new(1),
-        class(SlotIndex::FIRST_LOCAL.get(), 1, 1, 0, 1, 1),
-    )];
+    let classes = vec![(SizeClassId::new(1), class(0, 1, 1, 0, 1, 1))];
     assert_eq!(
         ClientSlotLayout::try_new(vec![SegmentSlotLayout::new(
             segment_id(0, AllocationAuthority::NsClient),
-            range,
             classes
         )])
         .unwrap_err(),
@@ -569,13 +467,11 @@ fn client_layout_rejects_zero_and_duplicate_segment_ids() {
     let duplicate = |first| {
         SegmentSlotLayout::new(
             segment_id(10, AllocationAuthority::NsClient),
-            SlotIndexRange::try_new(SlotIndex::new(first), 1).unwrap(),
             vec![(SizeClassId::new(1), class(first, 1, 1, 0, 1, 1))],
         )
     };
     assert_eq!(
-        ClientSlotLayout::try_new(vec![duplicate(local_index(1)), duplicate(local_index(2))])
-            .unwrap_err(),
+        ClientSlotLayout::try_new(vec![duplicate(1), duplicate(2)]).unwrap_err(),
         CoreError::DuplicateOrZeroSegmentLayout(segment_id(10, AllocationAuthority::NsClient)),
     );
 }
@@ -588,12 +484,7 @@ fn admission_rejects_segment_identity_and_layout_coverage_defects() {
     let valid_layout = || {
         ClientSlotLayout::try_new(vec![layout(
             segment_id(10, AllocationAuthority::NsClient),
-            local_index(10),
-            1,
-            vec![(
-                SizeClassId::new(1),
-                class(local_index(10), 1, 64, 0, 64, 64),
-            )],
+            vec![(SizeClassId::new(1), class(10, 1, 64, 0, 64, 64))],
         )])
         .unwrap()
     };
@@ -622,21 +513,11 @@ fn admission_rejects_segment_identity_and_layout_coverage_defects() {
     let shared_region_layouts = ClientSlotLayout::try_new(vec![
         layout(
             segment_id(10, AllocationAuthority::NsClient),
-            local_index(10),
-            1,
-            vec![(
-                SizeClassId::new(1),
-                class(local_index(10), 1, 64, 0, 64, 64),
-            )],
+            vec![(SizeClassId::new(1), class(10, 1, 64, 0, 64, 64))],
         ),
         layout(
             segment_id(11, AllocationAuthority::NsClient),
-            local_index(11),
-            1,
-            vec![(
-                SizeClassId::new(1),
-                class(local_index(11), 1, 64, 0, 64, 64),
-            )],
+            vec![(SizeClassId::new(1), class(11, 1, 64, 0, 64, 64))],
         ),
     ])
     .unwrap();
@@ -656,21 +537,11 @@ fn admission_rejects_segment_identity_and_layout_coverage_defects() {
     let unknown_layout = ClientSlotLayout::try_new(vec![
         layout(
             segment_id(10, AllocationAuthority::NsClient),
-            local_index(10),
-            1,
-            vec![(
-                SizeClassId::new(1),
-                class(local_index(10), 1, 64, 0, 64, 64),
-            )],
+            vec![(SizeClassId::new(1), class(10, 1, 64, 0, 64, 64))],
         ),
         layout(
             segment_id(99, AllocationAuthority::NsClient),
-            local_index(20),
-            1,
-            vec![(
-                SizeClassId::new(1),
-                class(local_index(20), 1, 64, 0, 64, 64),
-            )],
+            vec![(SizeClassId::new(1), class(20, 1, 64, 0, 64, 64))],
         ),
     ])
     .unwrap();
@@ -688,12 +559,7 @@ fn admission_rejects_invalid_local_class_sets_and_packed_capacity() {
     let staging_classes = vec![(SizeClassId::new(1), class(0, 1, 64, 0, 64, 64))];
     let packed = ClientSlotLayout::try_new(vec![layout(
         segment_id(10, AllocationAuthority::NsClient),
-        local_index(10),
-        2,
-        vec![(
-            SizeClassId::new(1),
-            class(local_index(10), 2, 64, 0, 64, 128),
-        )],
+        vec![(SizeClassId::new(1), class(10, 2, 64, 0, 64, 128))],
     )])
     .unwrap();
     assert_eq!(
@@ -708,17 +574,9 @@ fn admission_rejects_invalid_local_class_sets_and_packed_capacity() {
     );
     let duplicate_ids = ClientSlotLayout::try_new(vec![layout(
         segment_id(10, AllocationAuthority::NsClient),
-        local_index(10),
-        2,
         vec![
-            (
-                SizeClassId::new(1),
-                class(local_index(10), 1, 64, 0, 64, 128),
-            ),
-            (
-                SizeClassId::new(1),
-                class(local_index(11), 1, 64, 64, 64, 128),
-            ),
+            (SizeClassId::new(1), class(10, 1, 64, 0, 64, 128)),
+            (SizeClassId::new(1), class(11, 1, 64, 64, 64, 128)),
         ],
     )])
     .unwrap();
@@ -742,12 +600,7 @@ fn local_padding_requires_the_full_strided_extent() {
         let data = RegionConfig::try_new(RegionId::new(2), length).unwrap();
         let client_layout = ClientSlotLayout::try_new(vec![layout(
             segment_id(10, AllocationAuthority::NsClient),
-            local_index(10),
-            2,
-            vec![(
-                SizeClassId::new(1),
-                class(local_index(10), 2, 64, 0, 128, 192),
-            )],
+            vec![(SizeClassId::new(1), class(10, 2, 64, 0, 128, 192))],
         )])
         .unwrap();
         let config = common::size_class_config(
@@ -792,30 +645,17 @@ fn segment_ranges_with_staging_index_overlap_are_admitted() {
     let client_layout = ClientSlotLayout::try_new(vec![
         layout(
             segment_id(10, AllocationAuthority::NsClient),
-            local_index(10),
-            1,
-            vec![(
-                SizeClassId::new(1),
-                class(local_index(10), 1, 64, 0, 64, 64),
-            )],
+            vec![(SizeClassId::new(1), class(10, 1, 64, 0, 64, 64))],
         ),
         layout(
             segment_id(20, AllocationAuthority::NsClient),
-            local_index(11),
-            1,
-            vec![(
-                SizeClassId::new(1),
-                class(local_index(11), 1, 64, 0, 64, 64),
-            )],
+            vec![(SizeClassId::new(1), class(11, 1, 64, 0, 64, 64))],
         ),
     ])
     .unwrap();
     let config = common::size_class_config(
         staging,
-        vec![(
-            SizeClassId::new(1),
-            class(local_index(10), 1, 64, 0, 64, 64),
-        )],
+        vec![(SizeClassId::new(1), class(10, 1, 64, 0, 64, 64))],
         vec![
             segment(10, first, AllocationAuthority::NsClient, 64),
             segment(20, second, AllocationAuthority::NsClient, 64),
@@ -825,10 +665,7 @@ fn segment_ranges_with_staging_index_overlap_are_admitted() {
     .unwrap();
 
     assert_eq!(config.segments().count(), 2);
-    assert_eq!(
-        staging_classes(&config)[0].1.first_slot_index().get(),
-        local_index(10)
-    );
+    assert_eq!(staging_classes(&config)[0].1.first_slot_index().get(), 10);
 }
 
 #[test]
@@ -873,8 +710,6 @@ fn admission_rejects_overlapping_class_index_and_byte_extents() {
             vec![segment(10, data, AllocationAuthority::NsClient, 128)],
             ClientSlotLayout::try_new(vec![layout(
                 segment_id(10, AllocationAuthority::NsClient),
-                local_index(10),
-                2,
                 classes,
             )])
             .unwrap(),
@@ -884,72 +719,18 @@ fn admission_rejects_overlapping_class_index_and_byte_extents() {
 
     assert_eq!(
         invalid(vec![
-            (
-                SizeClassId::new(1),
-                class(local_index(10), 1, 64, 0, 64, 128)
-            ),
-            (
-                SizeClassId::new(2),
-                class(local_index(10), 1, 64, 64, 64, 128)
-            ),
+            (SizeClassId::new(1), class(10, 1, 64, 0, 64, 128)),
+            (SizeClassId::new(2), class(10, 1, 64, 64, 64, 128)),
         ]),
         CoreError::InvalidClassGeometry(RegionId::new(2)),
     );
     assert_eq!(
         invalid(vec![
-            (
-                SizeClassId::new(1),
-                class(local_index(10), 1, 64, 0, 64, 128)
-            ),
-            (
-                SizeClassId::new(2),
-                class(local_index(11), 1, 64, 32, 64, 128)
-            ),
+            (SizeClassId::new(1), class(10, 1, 64, 0, 64, 128)),
+            (SizeClassId::new(2), class(11, 1, 64, 32, 64, 128)),
         ]),
         CoreError::InvalidClassGeometry(RegionId::new(2)),
     );
-}
-
-#[test]
-fn local_layouts_cover_the_high_half_of_the_slot_index_space() {
-    let staging = RegionConfig::try_new(RegionId::new(1), 1).unwrap();
-    let data = RegionConfig::try_new(RegionId::new(2), 1).unwrap();
-    let id = segment_id(10, AllocationAuthority::NsClient);
-    let classes = |first| vec![(SizeClassId::new(1), class(first, 1, 1, 0, 1, 1))];
-    assert_eq!(
-        ClientSlotLayout::try_new(vec![layout(
-            id,
-            SlotIndex::FIRST_LOCAL.get() - 1,
-            1,
-            classes(SlotIndex::FIRST_LOCAL.get() - 1)
-        )])
-        .unwrap_err(),
-        CoreError::LocalSlotRangeTooLow(id),
-    );
-    // Even a range extending into the Local half cannot start in the Global half.
-    assert_eq!(
-        ClientSlotLayout::try_new(vec![layout(
-            id,
-            SlotIndex::FIRST_LOCAL.get() - 1,
-            2,
-            classes(SlotIndex::FIRST_LOCAL.get())
-        )])
-        .unwrap_err(),
-        CoreError::LocalSlotRangeTooLow(id),
-    );
-    for first in [SlotIndex::FIRST_LOCAL.get(), u64::MAX] {
-        let client_layout =
-            ClientSlotLayout::try_new(vec![layout(id, first, 1, classes(first))]).unwrap();
-        assert!(
-            common::size_class_config(
-                staging,
-                vec![(SizeClassId::new(1), class(0, 1, 1, 0, 1, 1))],
-                vec![segment(10, data, AllocationAuthority::NsClient, 1)],
-                client_layout
-            )
-            .is_ok()
-        );
-    }
 }
 
 #[test]
@@ -963,8 +744,6 @@ fn admission_rejects_empty_staging_and_local_class_sets() {
     );
     let client_layout = ClientSlotLayout::try_new(vec![layout(
         segment_id(10, AllocationAuthority::NsClient),
-        local_index(10),
-        1,
         vec![],
     )])
     .unwrap();
@@ -1009,12 +788,7 @@ fn client_layout_rejects_global_segment_layouts() {
     assert_eq!(
         ClientSlotLayout::try_new(vec![layout(
             id,
-            SlotIndex::FIRST_LOCAL.get(),
-            1,
-            vec![(
-                SizeClassId::new(1),
-                class(SlotIndex::FIRST_LOCAL.get(), 1, 64, 0, 64, 64)
-            )]
+            vec![(SizeClassId::new(1), class(0, 1, 64, 0, 64, 64))]
         )])
         .unwrap_err(),
         CoreError::GlobalSegmentLayout(id),
@@ -1024,7 +798,7 @@ fn client_layout_rejects_global_segment_layouts() {
 // Buddy allocator.
 
 #[test]
-fn local_segments_are_numbered_from_first_local_in_segment_id_order() {
+fn buddy_layouts_use_each_segment_capacity() {
     let staging = RegionConfig::try_new(RegionId::new(1), 64).unwrap();
     let first = RegionConfig::try_new(RegionId::new(2), 128).unwrap();
     let second = RegionConfig::try_new(RegionId::new(3), 192).unwrap();
@@ -1040,15 +814,14 @@ fn local_segments_are_numbered_from_first_local_in_segment_id_order() {
     )
     .unwrap();
 
-    let first_slot = |id| match config.local_layout(segment_id(id, AllocationAuthority::NsClient)) {
-        Some(SlotGeometry::Buddy {
-            first_slot_index, ..
-        }) => *first_slot_index,
-        geometry => panic!("not a buddy Local segment: {geometry:?}"),
+    let count = |id| {
+        config
+            .local_layout(segment_id(id, AllocationAuthority::NsClient))
+            .unwrap()
+            .slot_count()
     };
-    // Segment 10 has 128 one-byte blocks.
-    assert_eq!(first_slot(10), SlotIndex::FIRST_LOCAL);
-    assert_eq!(first_slot(20), SlotIndex::new(local_index(128)));
+    assert_eq!(count(10), 128);
+    assert_eq!(count(20), 192);
 }
 
 #[test]

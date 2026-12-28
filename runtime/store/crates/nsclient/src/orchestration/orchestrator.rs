@@ -323,6 +323,11 @@ impl Orchestrator {
         Arc::clone(&self.router)
     }
 
+    /// Returns the shared Local slot bookkeeping.
+    pub fn local_slots(&self) -> &Arc<crate::LocalSlots> {
+        &self.env.services.local_slots
+    }
+
     /// Stops new operations while existing work and cleanup are settled.
     pub fn close_admission(&self) {
         debug!("orchestration admission closed");
@@ -387,12 +392,6 @@ impl Orchestrator {
     #[cfg(test)]
     pub(crate) fn staging(&self) -> &super::StagingPool {
         &self.env.services.staging
-    }
-
-    /// The Local slot bookkeeping, for tests that check it is the one given.
-    #[cfg(test)]
-    pub(crate) fn local_slots(&self) -> &Arc<crate::LocalSlots> {
-        &self.env.services.local_slots
     }
 
     /// Whether `session` is open, for tests that wait for its closure.

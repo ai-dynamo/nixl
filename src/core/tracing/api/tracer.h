@@ -35,6 +35,14 @@
 
 namespace nixl::trace {
 
+class Tracer;
+
+struct CurrentScope {
+    const Tracer *owner = nullptr;
+    const TraceIdentity *identity = nullptr;
+    std::string_view baggage;
+};
+
 class Tracer {
 public:
     virtual ~Tracer() = default;
@@ -46,10 +54,10 @@ public:
     beginContextSpan(Name name, Kind kind, const TraceIdentity &identity) = 0;
 
     virtual void
-    pushContext(const TraceIdentity &identity) = 0;
+    pushContext(const TraceIdentity &identity) noexcept = 0;
 
     virtual void
-    popContext() = 0;
+    popContext() noexcept = 0;
 
     virtual void
     emitEvent(Name name,
@@ -77,14 +85,17 @@ public:
     [[nodiscard]] virtual std::optional<TraceContext>
     parseParentContext(const nixl_blob_t &value) const = 0;
 
+    [[nodiscard]] virtual std::string_view
+    parseBaggage(const nixl_blob_t &value) const = 0;
+
     [[nodiscard]] virtual std::string
     traceparent(const TraceContext &context) const = 0;
 
     [[nodiscard]] virtual std::unique_ptr<nixlBackendTraceSink>
     makeSink(std::string backend, std::function<void(std::uint64_t)> on_dropped) = 0;
 
-    virtual const TraceIdentity *
-    swapCurrentIdentity(const TraceIdentity *identity) noexcept = 0;
+    virtual CurrentScope
+    swapCurrentScope(const CurrentScope &scope) noexcept = 0;
 };
 
 using TracerPtr = std::unique_ptr<Tracer>;
@@ -120,6 +131,14 @@ parseParentContext(const Tracer *tracer, const nixl_blob_t &value) {
         return std::nullopt;
     }
     return tracer->parseParentContext(value);
+}
+
+[[nodiscard]] inline std::string_view
+parseBaggage(const Tracer *tracer, const nixl_blob_t &value) {
+    if ((tracer == nullptr) || value.empty()) {
+        return {};
+    }
+    return tracer->parseBaggage(value);
 }
 
 } // namespace nixl::trace

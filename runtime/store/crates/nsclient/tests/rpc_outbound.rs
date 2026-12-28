@@ -200,13 +200,11 @@ fn request_and_response_larger_than_socket_buffers_arrive_intact() {
 
     let response = reply(
         &expected_request,
-        wire::message::Payload::ClearResponse(wire::ClearResponse {
-            outcome: Some(wire::clear_response::Outcome::InvalidateLocally(
-                wire::InvalidateLocally {
-                    object_id: Some(object(&key)),
-                    slot_ref: Some(wire::SlotRef::default()),
-                },
-            )),
+        // A typed Clear answer has no variable-size field, so the large
+        // answer is a generic failure.
+        wire::message::Payload::GenericResponse(wire::GenericResponse {
+            code: wire::GenericResponseCode::Failure as i32,
+            reason: "x".repeat(key.len()),
         }),
     );
     assert!(response.encoded_len() > buffer_bytes);

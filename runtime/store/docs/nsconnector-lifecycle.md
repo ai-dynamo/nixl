@@ -299,7 +299,7 @@ A contradictory result is a protocol fault, not permission to release active acc
 ## Fixed-region attachment
 
 PoolEpoch identifies a region's registration incarnation. It is distinct from a
-slot generation and a completion-record operation tag. Local and Staging regions
+reservation serial and a completion-record operation tag. Local and Staging regions
 have independent metadata; a Staging epoch is not compared with an unrelated
 Global destination's epoch.
 

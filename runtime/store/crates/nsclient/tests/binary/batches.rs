@@ -12,7 +12,7 @@ use super::{
 use nixl_store_nsconnector::{
     BatchBuffer, BatchKind, BatchResult, CompletionMetadata, CompletionStatus, Connector,
     CopyDetail, CopyError, CopyFunction, CopyMode, GetDisposition, IdentifierLimits, ItemResult,
-    LocalFailure, Namespace, OperationHandle, Options, RefusalDetail,
+    LocalFailure, MemoryType, Namespace, OperationHandle, Options, RefusalDetail,
 };
 use std::{
     path::Path,
@@ -259,9 +259,12 @@ fn value_round_trips(socket: &Path, nsclient: &NsClientProcess) {
     let calls = Arc::new(AtomicUsize::new(0));
     let function: Arc<CopyFunction> = {
         let calls = calls.clone();
-        Arc::new(move |source, destination| {
+        Arc::new(move |source, mut destination| {
             calls.fetch_add(1, Ordering::Relaxed);
-            destination.copy_from_slice(source);
+            destination
+                .as_mut_slice()
+                .unwrap()
+                .copy_from_slice(source.as_slice().unwrap());
             Ok(())
         })
     };
@@ -398,7 +401,9 @@ fn value_round_trips(socket: &Path, nsclient: &NsClientProcess) {
     }
     assert_eq!(short, [0x55]);
     assert_eq!(absent, [0x66; 8]);
-    let partial: Arc<CopyFunction> = Arc::new(|source, destination| {
+    let partial: Arc<CopyFunction> = Arc::new(|source, mut destination| {
+        let source = source.as_slice().unwrap();
+        let destination = destination.as_mut_slice().unwrap();
         if source[0] == 0 {
             destination[0] = 0x99;
             return Err(CopyError::CallbackFailed);
@@ -438,6 +443,7 @@ fn owned_buffer(bytes: Arc<Vec<u8>>) -> BatchBuffer {
     BatchBuffer {
         address: bytes.as_ptr().cast_mut(),
         length: bytes.len(),
+        device: MemoryType::CpuDram,
         context: bytes,
     }
 }
@@ -458,18 +464,21 @@ fn registered_batch_snapshot(socket: &Path, nsclient: &NsClientProcess) {
     let old: Arc<CopyFunction> = {
         let gate = gate.clone();
         let selected = selected.clone();
-        Arc::new(move |source, destination| {
+        Arc::new(move |source, mut destination| {
+            let source = source.as_slice().unwrap();
             selected.lock().unwrap().push(source[0]);
             if source[0] == 1 {
                 entered.send(()).unwrap();
                 wait(&gate);
             }
-            destination.copy_from_slice(source);
+            destination.as_mut_slice().unwrap().copy_from_slice(source);
             Ok(())
         })
     };
     let retained_function = Arc::downgrade(&old);
-    connector.register_auto_copy(Some(old)).unwrap();
+    connector
+        .register_copy_fn(MemoryType::CpuDram, MemoryType::CpuDram, Some(old))
+        .unwrap();
     let sources: Vec<_> = (1..=4).map(|n| Arc::new(vec![n, 0, 255])).collect();
     let retained_source = Arc::downgrade(&sources[0]);
     let keys: &[&[u8]] = &[b"one", b"two", b"three", b"four"];
@@ -487,13 +496,18 @@ fn registered_batch_snapshot(socket: &Path, nsclient: &NsClientProcess) {
     let replacement_calls = Arc::new(AtomicUsize::new(0));
     let replacement: Arc<CopyFunction> = {
         let calls = replacement_calls.clone();
-        Arc::new(move |source, destination| {
+        Arc::new(move |source, mut destination| {
             calls.fetch_add(1, Ordering::Relaxed);
-            destination.copy_from_slice(source);
+            destination
+                .as_mut_slice()
+                .unwrap()
+                .copy_from_slice(source.as_slice().unwrap());
             Ok(())
         })
     };
-    connector.register_auto_copy(Some(replacement)).unwrap();
+    connector
+        .register_copy_fn(MemoryType::CpuDram, MemoryType::CpuDram, Some(replacement))
+        .unwrap();
     assert!(retained_source.upgrade().is_some());
     assert!(retained_function.upgrade().is_some());
     // SAFETY: its context owns the following call's source independently of this stack.
@@ -556,10 +570,13 @@ fn borrowed_get_shutdown(socket: &Path, nsclient: &NsClientProcess) {
     let (entered, starts) = mpsc::channel();
     let function: Arc<CopyFunction> = {
         let gate = gate.clone();
-        Arc::new(move |source, destination| {
+        Arc::new(move |source, mut destination| {
             entered.send(()).unwrap();
             wait(&gate);
-            destination.copy_from_slice(source);
+            destination
+                .as_mut_slice()
+                .unwrap()
+                .copy_from_slice(source.as_slice().unwrap());
             Ok(())
         })
     };

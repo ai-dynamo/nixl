@@ -167,12 +167,13 @@ struct LocalSegmentSlots {
 
 struct LocalSegmentState {
     allocator: LocalSegmentAllocator,
-    slots: HashMap<SlotIndex, SlotRecord>,
+    last_serial: AllocationSerial,
+    slots: HashMap<AllocationSerial, SlotRecord>,
 }
 
 struct SlotRecord {
-    state: SlotState, // FREE, PROPOSED, BOUND, ORPHANED or QUARANTINED
-    generation: SlotGeneration,
+    index: SlotIndex, // Allocator-private release token.
+    state: SlotState, // PROPOSED, BOUND, ORPHANED or QUARANTINED
 }
 
 struct NixlAgent {
@@ -202,7 +203,7 @@ The Manager-connection composition layer owns `RegisterResponse` handling and
 the `PeerId` and `RpcSessionId` minted by a successful registration. It binds
 those identities to the completed Core snapshot for subsequent RPC use; they
 are not `NsClientCore` state. Core never fabricates a peer identity. It admits
-and validates Local `SlotIndex` ranges before a peer exists, then hands off only
+and validates Local allocator geometry before a peer exists, then hands off
 the initial registration snapshot. Re-registration and its
 runtime state transitions remain outside Core's scope.
 
@@ -214,26 +215,22 @@ owns and registers that segment's physical region, and advertises its static
 placement information, including total capacity and allocation constraints, to
 the Manager.
 
-Slot identity is peer-wide: `SlotId` combines the Manager-minted `PeerId` with a
-`SlotIndex` and has no segment component. The Manager assigns Global slots below
-`SlotIndex::FIRST_LOCAL`; Core accepts Local ranges only at or above that boundary
-and checks that they are pairwise disjoint. Staging allocations are transient,
-have no peer slot identity, and may use indices on either side of the boundary.
-Core validates that each Local segment's class indices lie within its assigned
-range and its class byte extents lie within its actual region.
+A `SlotRef` names one allocation by segment, pool epoch, and serial. The
+segment combines the Manager-minted peer ID, the segment ID, and allocation
+authority. Each allocator uses private physical indices. Staging grants are
+transient and carry only their allocator's release token and buffer range.
+Core validates that Local class byte extents fit inside their regions.
 
 `RegisterRequest` does not carry slot layouts. The Manager builds Global slot
 classes from the advertised total capacity and allocation constraints, within
-the first `total_capacity_bytes` of the region, and assigns peer-wide indices
-across Global segments. Core accepts no caller-supplied Global layouts.
+the first `total_capacity_bytes` of the region. Core accepts no caller-supplied Global layouts.
 
 `NsClientConfig` is the typed runtime configuration contract accepted by Core,
 supplying behavior choices, staging geometry, and segment metadata. Its
 `AllocatorConfig` picks the allocator of staging and the Local segments: buddy
-blocks, with Local slots numbered from `SlotIndex::FIRST_LOCAL` in segment ID
-order, or size classes with an explicit layout. With size classes its
-`ClientSlotLayout` maps every configured Local segment to its assigned range and
-classes; a Global-only configuration uses `ClientSlotLayout::default()`. Segment
+blocks or size classes with an explicit layout. With size classes,
+`ClientSlotLayout` maps every configured Local segment to its classes.
+A Global-only configuration uses `ClientSlotLayout::default()`. Segment
 constraints, capacity, and region identity are validated for both authorities.
 The configuration contract is independent of its source. The binary's
 [settings layer](nsclient-core-readme.md#startup) constructs this Rust value
@@ -334,9 +331,8 @@ a bad segment is not eligible for per-region degradation because the Manager
 would reject the whole registration request.
 
 Core rejects a missing Local layout, a layout for an unconfigured segment, or a
-caller-supplied Global layout. Local ranges must start at or above
-`SlotIndex::FIRST_LOCAL` and must not overlap. It rejects a staging or Local
-layout that does not fit its actual region (see "Manager reporting"), or Local
+caller-supplied Global layout. It rejects a staging or Local layout that
+does not fit its actual region (see "Manager reporting"), or Local
 classes that do not match their segment's allocation constraints:
 every class's offset within its region and its stride must be multiples of
 `alignment_bytes`, every class's slot capacity must be at least
@@ -401,9 +397,8 @@ SegmentConfig
 
 Current implementation: Core creates, registers and allocates Local
 segments, but does not advertise them. The format of a Local capacity report
-is not defined, so `manager_registration()` leaves Local segments out of the
-request. Global segments register as described here. The Manager rejects Local
-registration independently.
+is not defined in Core yet, so `manager_registration()` leaves Local segments
+out of the request. Global segments register as described here.
 
 Each reported `SegmentInfo` contains the existing segment and region IDs,
 region epoch, the region's NIXL remote descriptor (base address, device, memory
@@ -513,46 +508,57 @@ For the planned Local runtime, capacity reporting keeps one writer. A control
 owner maintains each NSClient-authority segment's `CapacityReportSeq` and forms
 reports from allocator snapshots while allocation is concurrent.
 
-`LocalSlots` keeps per-slot state for NSClient-authority segments alongside
-each segment's allocator: a state (FREE, PROPOSED, BOUND, ORPHANED or
-QUARANTINED) and a slot generation. Both change under the segment's single lock. Freeing a
-slot advances its generation and returns its block under that lock, so
-a late duplicate release authorization cannot match a reallocated slot. A slot
-index always names the same block or slot, so a generation stays with its index.
-`LocalSlots` does not record the owning shard of a slot. Routing Manager messages that
-name a `SlotRef` rather than a key (`InstallReadFence`, `ResolveReadFence`,
-`ReleaseAuthorization`) remains part of the Local runtime work.
+`LocalSlots` keeps records keyed by allocation serial beside each segment's
+allocator and counter. One mutex protects all three. Freeing a reservation
+removes the record, and reuse of its range receives a fresh serial.
+`acquire_local` and `authorize_release` select the segment from the reference,
+validate its pool epoch, and lock only that segment. Key-addressed read fences
+(`InstallReadFence`, `ResolveReadFence`) belong to the orchestration shards.
 
-A PUT drives the Local slot states, as
-[PUT and upsert](nsclient-transfer-orchestration.md#put-and-upsert) describes:
+PUT, local reader pins, and Manager release authorizations drive the Local slot
+states (for the write path, see
+[PUT and upsert](nsclient-transfer-orchestration.md#put-and-upsert)):
 
 | State | Meaning |
 | --- | --- |
-| FREE | Not allocated |
 | PROPOSED | Allocated for a PUT whose outcome is not settled |
-| BOUND | Committed by the Manager; holds a value |
-| ORPHANED | Allocated, but the Manager's view of the slot is unknown |
+| BOUND | Committed by the Manager; holds a value, `local_ref_count`, and `release_authorized` |
+| ORPHANED | Allocated while the Manager’s view of the slot is unknown |
 | QUARANTINED | Allocated for good; was the source of a failed NIXL write that may still read it |
 
 The transitions are:
 
-- FREE to PROPOSED: `propose` allocates a slot for a PUT's value in the
-  first Local segment, in segment ID order, whose object-size limits admit
-  the value and that has a free block.
-- PROPOSED to FREE: `release_unpublished` releases the block and advances
-  the generation, once nothing can access the slot and the Manager can no
-  longer bind it. A slot whose generation cannot advance becomes ORPHANED
-  instead.
-- PROPOSED to BOUND: `bind`, after the Manager commits the slot.
-- PROPOSED to ORPHANED: `orphan`, when the Manager may still bind the slot.
+- Allocation creates a PROPOSED record in the first eligible Local segment
+  with a free block and an available serial.
+- `release_unpublished` frees the range and deletes the record once the copy
+  has stopped and the Manager can no longer bind the allocation.
+- PROPOSED to BOUND: `bind`, after the Manager commits the slot, recording
+  its peer, byte range, `local_ref_count = 0`, and
+  `release_authorized = false`.
+- PROPOSED to ORPHANED: `orphan`, when the Manager may still bind the slot,
+  recording its peer.
 - PROPOSED to QUARANTINED: `quarantine`, for the source of a failed NIXL
   write to a remote slot, when NSClient cannot tell whether NIXL has
   stopped reading the slot.
+- BOUND reader pins: `acquire_local` checks segment, peer, epoch, serial, and
+  `!release_authorized`; if the value exceeds the caller's destination
+  capacity it returns `BufferTooSmall` without pinning, and otherwise it
+  increments `local_ref_count` and returns a move-only `LocalPin` carrying
+  the value's `IpcBufferRef` (any mismatch returns `Miss`). `release_local`
+  consumes a `LocalPin` and decrements `local_ref_count`.
+- A BOUND allocation can be reclaimed once `authorize_release` records the
+  Manager's authorization for its exact reference and `local_ref_count` is
+  zero. The last of those events frees the range and removes its record.
+  New reader pins are denied after authorization.
+- An ORPHANED allocation has no local readers. Matching authorization frees
+  its range and removes its record immediately.
 
-A handle to a PROPOSED slot is move-only, and each transition consumes it.
-BOUND and ORPHANED slots wait for the Local read side (release authorization,
-local readers and fences); QUARANTINED slots remain allocated for the life of
-the process.
+Handles to a PROPOSED slot (`LocalSlot`) and to a pinned BOUND reader
+(`LocalPin`) are move-only without `Drop` cleanup: dropping `LocalSlot`
+leaves the slot PROPOSED, and dropping `LocalPin` leaves `local_ref_count`
+incremented so an aborted task never frees memory a connector may still
+read. Unmatched or duplicate `authorize_release` calls are ignored.
+QUARANTINED slots remain allocated for the life of the process.
 
 ## Contracts and invariants
 
@@ -586,12 +592,10 @@ The Core maintains these invariants:
     associated with that same region, not cached or unrelated state; a
     Manager-authority segment has no local capacity report or local allocator
     state.
-11. Local slot-index ranges start at or above `SlotIndex::FIRST_LOCAL` and are
-    pairwise disjoint. The Manager assigns Global slots below that boundary;
-    staging allocations have no peer slot identity.
-12. Staging and every Local segment with size classes have at most one slot
-    class per slot size. A Local slot index always names the same block or
-    slot.
+11. Each Local segment issues serials independently and never wraps the
+    counter. Staging grants use operation identity.
+12. Staging and every Local segment with size classes have at most one size
+    class per slot capacity. Each arena validates its private indices.
 13. Core serves allocation only from a region with a live registration,
     including staging. This gate is enforced by Core's public allocation API;
     callers cannot obtain its raw local allocator to bypass it. A failed region's local allocation state is destroyed.
@@ -628,7 +632,7 @@ records do not receive artificial tests merely for line coverage.
 
 Example-based tests cover each accepted boundary and each typed validation
 error, including duplicate IDs, segment use of the staging region ID,
-total-size overflow, out-of-bounds byte or peer-wide slot-index ranges, and
+total-size overflow, out-of-bounds byte ranges, and
 reporting without a registration. They cover both authority branches:
 registration leaves NSClient-authority segments out, while Manager segments are
 advertised without a capacity report and have no local allocator state. They
@@ -643,9 +647,8 @@ capacity below the rounded maximum object size, and accept each at its bound.
 They reject staging and Local classes whose allocator
 bookkeeping cannot be represented, and duplicate slot capacities. Global-only
 configurations need no client layout; mixed configurations require only Local
-layouts. Tests reject supplied Global layouts and Local ranges below
-`SlotIndex::FIRST_LOCAL`, accept the boundary, and allow staging indices on
-either side.
+layouts. Tests reject supplied Global layouts and allow private indices to
+repeat in different Local segments.
 For both authorities, construction rejects zero segment IDs and every invalid
 Manager-admission constraint case before invoking NIXL registration.
 When StartPut piggybacking is implemented, contract tests must prove that the
@@ -689,10 +692,8 @@ list of examples. Initial properties include:
 - each NSClient-authority segment's report sequence starts at 1 and is strictly
   monotonic independently of other segments; no generated sequence transition
   wraps at `u64::MAX`.
-- accepted client slot layouts contain only Local segments, whose assigned
-  ranges start at or above `SlotIndex::FIRST_LOCAL` and are pairwise disjoint.
-  Each local allocator stays within its assigned range; staging indices are
-  independent.
+- accepted client slot layouts contain only Local segments. Private indices
+  are validated independently for each segment and for staging.
 - every segment in any generated report has exactly one live registered
   region, staging never appears, and Manager-authority segments have no capacity
   report.

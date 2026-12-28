@@ -706,7 +706,7 @@
           description: "Base Docker image for the container build"
       - string:
           name: "BASE_IMAGE_TAG"
-          default: "26.08-cuda13.4-devel-ubuntu24.04"
+          default: "26.11-cuda13.5-devel-ubuntu24.04"
           description: "Tag for the base Docker image"
       - string:
           name: "TAG_SUFFIX"
@@ -720,7 +720,7 @@
           description: >
             Update the latest tag for this architecture.<br/>
             When enabled, also creates: <code>&lt;base-image-tag&gt;-&lt;arch&gt;-latest</code><br/>
-            Example: <code>26.08-cuda13.4-devel-ubuntu24.04-aarch64-latest</code><br/>
+            Example: <code>26.11-cuda13.5-devel-ubuntu24.04-aarch64-latest</code><br/>
       - bool:
           name: "BUILD_NIXL_EP"
           default: true
@@ -1245,7 +1245,7 @@
             conf_file=.ci/jenkins/lib/build-wheel-release-poller-matrix.yaml
     description: >
       <b>NIXL release wheel poller</b><br/>
-      • Runs every 4 hours and scans all <code>release/*</code> branches (version &gt;= 1.4.0),
+      • Runs every 4 hours and scans all <code>release/*</code> branches (version &gt;= 1.6.1),
       looking for commits with no
       published wheel set under <code>sw-nbu-swx-nixl-pypi-local/release/</code> in Artifactory<br/>
       • Triggers <code>nixl-build-wheel</code> once per missing commit
@@ -1345,6 +1345,59 @@
                     parent-credentials: true
         script-path: "{jjb_jenkinsfile}"  # Path to Jenkinsfile that defines the build steps
 
+# Slurm queue monitor: mail about CI builds waiting long for a dlcluster slot.
+- job-template:
+    name: "{jjb_proj}-queue-monitor"
+    folder: "Devops"
+    project-type: pipeline
+    properties:
+      - build-discarder:
+          days-to-keep: 14
+          num-to-keep: 336    # Hourly - two weeks of runs
+      - inject:
+          keep-system-variables: true
+          properties-content: |
+            jjb_proj={jjb_proj}-queue-monitor
+            conf_file=.ci/jenkins/lib/slurm-queue-monitor-matrix.yaml
+    description: >
+      <b>NIXL CI Slurm queue monitor</b><br/>
+      • Mails the Teams channel about CI builds waiting 3 hours or more for a dlcluster slot,
+      once per build<br/>
+      • <i>Do NOT edit this job through the Jenkins GUI &mdash; managed by Jenkins Job Builder.</i>
+    concurrent: false    # Overlapping runs would report the same build twice
+    sandbox: true
+    triggers:
+      - timed: "H * * * *"
+    parameters:
+      - string:
+          name: "QUEUE_ALERT_AFTER"
+          default: "10800"
+          description: "Seconds an allocation may stay pending before its build is reported"
+      - string:
+          name: "ALERT_MAIL_TO"
+          default: ""
+          description: "Alert recipient(s) for a test run, which records nothing. Empty = the Teams channel."
+      - string:
+          name: "MAIL_TO"
+          default: "nixl-ci-alerts@exchange.nvidia.com"
+          description: "Recipient(s) of the mail sent when the monitor itself fails"
+      - string:
+          name: "sha1"
+          default: "{jjb_branch}"
+          description: "Commit to be checked"
+    pipeline-scm:
+        scm:
+            - git:
+                url: "{jjb_git}"
+                credentials-id: "{jjb_git_credentials}"
+                branches: ['$sha1']
+                refspec: "{jjb_gh_refspec}"
+                browser: githubweb
+                browser-url: "{jjb_git}"
+                submodule:
+                    disable: true    # The monitor reads only .ci files
+        script-path: "{jjb_jenkinsfile}"
+
 # Nightly UCX-master validation orchestrator.
 # Single scheduled job that fans out to the three GPU test jobs against UCX
 # master and emails one consolidated report (the one place nightly results are
@@ -1433,4 +1486,5 @@
         - "nixl-verification-launcher"  # Create verification build launcher job (wheel + container crons)
         - "nixl-build-wheel-release-poller"  # Create release wheel poller job
         - "{jjb_proj}-cleanup-artifacts"  # Create Artifactory cleanup job
+        - "{jjb_proj}-queue-monitor"  # Create Slurm queue monitor job
         - "{jjb_proj}-nightly"  # Create nightly UCX-master validation orchestrator

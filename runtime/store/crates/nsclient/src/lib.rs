@@ -23,11 +23,11 @@ pub mod settings;
 
 pub use config::{AllocatorConfig, NsClientConfig, SlotGeometry};
 pub use core::{NsClientRuntime, SegmentRegistrationFailure};
-pub use domain::{RegionConfig, SegmentConfig, SegmentRegistrationFailurePolicy, SlotIndexRange};
+pub use domain::{RegionConfig, SegmentConfig, SegmentRegistrationFailurePolicy};
 pub use error::CoreError;
 pub use identity::new_instance_id;
 pub use layout::{ClientSlotLayout, SegmentSlotLayout};
-pub use local_slots::{LocalSlot, LocalSlots, SlotCounts};
+pub use local_slots::{LocalAcquire, LocalPin, LocalSlot, LocalSlots, SlotCounts};
 pub use memory::{PrivateMemory, SHARED_MEMORY_SEALS, SharedMemory};
 pub use metadata::{NixlAgentMetadata, NixlRegionMetadata};
 pub use nixl_store_ipc::PageSize;

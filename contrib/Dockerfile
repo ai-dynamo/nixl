@@ -14,13 +14,19 @@
 # limitations under the License.
 
 ARG BASE_IMAGE="nvcr.io/nvidia/cuda-dl-base"
-ARG BASE_IMAGE_TAG="26.08-cuda13.4-devel-ubuntu24.04"
+ARG BASE_IMAGE_TAG="26.11-cuda13.5-devel-ubuntu24.04"
+# Defaults to scratch (SW-only); pass WEBRTC_IMAGE=<tag> when building with
+# GPUDirect-TCPXO hardware support (ENABLE_GPUDIRECT_TCPXO_HW=true).
+ARG WEBRTC_IMAGE="scratch"
 ARG OS
 ARG APT_MIRROR=""
 # 3FS revision to build the client library from.
 ARG HF3FS_REF="22fca04564c7cc230fd8b9523b8b92864e1dad47"
 # libcuobjclient dev image used by the cuobj_dev stage below.
-ARG CUOBJ_DEV_IMAGE="nvcr.io/nvidia/cuda-dl-base:26.08-cuda13.4-inference-devel-ubuntu24.04"
+ARG CUOBJ_DEV_IMAGE="nvcr.io/nvidia/cuda-dl-base:26.11-cuda13.5-inference-devel-ubuntu24.04"
+# When overridden to a registry image, the NIXL stage starts from that pre-built deps
+# image instead of building nixl_base here (CI caching). Default builds nixl_base here.
+ARG nixl_base=nixl_base
 
 # Builder stage: build the 3FS client library (libhf3fs_api_shared.so + hf3fs_usrbio.h)
 # from source. The artifacts are copied into the final stage so the HF3FS plugin
@@ -99,7 +105,9 @@ RUN set -e; \
     cp -a /usr/lib/pkgconfig/cuobjclient-*.pc /cuobj/pkgconfig/; \
     basename "$(ls "$T"/lib/libcuobjclient.so.1.*)" > /cuobj/soname
 
-FROM ${BASE_IMAGE}:${BASE_IMAGE_TAG}
+# Define webrtc stage to allow copying pre-built WebRTC binaries
+FROM ${WEBRTC_IMAGE} AS webrtc
+FROM ${BASE_IMAGE}:${BASE_IMAGE_TAG} AS nixl_base
 
 # Install them only when the base has a matching runtime and no dev files of
 # its own, so bases that are already correct or have no cuObject are untouched.
@@ -134,24 +142,23 @@ ARG UCX_REF="v1.24.x"
 ARG UCX_SONAME_SUFFIX=""
 ARG BUILD_NIXL_EP="true"
 ARG BUILD_NIXL_EP_RUNTIME="false"
-ARG RDMA_CORE_PREFIX="/usr"
 ARG UCX_PREFIX="/usr"
-ARG UCX_PLUGIN_DIR="$UCX_PREFIX/lib/ucx"
-ARG DOCA_PREFIX="/opt/mellanox/doca"
-ARG NIXL_PREFIX="/usr/local/nixl"
-ARG NIXL_PLUGIN_DIR="$NIXL_PREFIX/lib/$ARCH-linux-gnu/plugins"
 ARG NPROC
 ARG WHL_DEFAULT_PYTHON_VERSIONS="3.12"
 ARG LIBFABRIC_VERSION="v1.21.0"
 ARG LIBFABRIC_INSTALL_PATH="/usr/local"
-ARG BUILD_TYPE="release"
-ARG ABSL_TAG="lts_2025_08_14"
-ARG GRPC_TAG="v1.73.0"
+ARG ABSL_TAG="20260526.0"
+ARG GRPC_TAG="v1.85.0"
 ARG HIREDIS_VERSION="1.4.0"
 ARG WQS_MOCK_REF="9c7b464a8e2c0ba9f333846cb57b578cad9294b8"
 ARG WQS_SDK_DIR=""
 ARG APT_MIRROR=""
 ARG WGET_RETRY_OPTS="--tries=10 --waitretry=15 --retry-connrefused --retry-on-http-error=429,500,502,503,504 --no-http-keep-alive --timeout=30 --read-timeout=60"
+
+ARG ENABLE_GPUDIRECT_TCPXO_HW="false"
+ARG RXDM_DXS_INSTALL_PATH="/usr/local/lib"
+ARG FASTRAK_RXDM_URI=""
+ARG DXS_CLIENT_URI=""
 
 # Optional apt mirror override, e.g. for CI environments with an internal
 # Ubuntu mirror. Empty (default) keeps the public archive/ports.ubuntu.com.
@@ -175,7 +182,6 @@ RUN apt-get update -y && \
     libclang-dev \
     cmake \
     libgflags-dev \
-    libprotobuf-dev \
     libaio-dev \
     libcpprest-dev \
     etcd-server \
@@ -198,11 +204,28 @@ RUN apt-get update -y && \
     libhwloc-dev \
     pkg-config \
     wget \
+    xz-utils \
     git \
     # aws-sdk-cpp dependencies
     libcurl4-openssl-dev libssl-dev uuid-dev zlib1g-dev \
     # azure-sdk-for-cpp dependencies
     libxml2-dev
+
+# CUDA 13 nvCOMP developer files, pinned to NVIDIA's redistrib manifest.
+ENV NVCOMP_HOME=/opt/nvcomp
+RUN set -eu; \
+    case "$ARCH" in \
+        x86_64) nvcomp_arch=linux-x86_64; sha256=6ae05e27ccab303fdb29009605a6ddf5abfc64be7fd95ae43c5e615bf69d3376 ;; \
+        aarch64|arm64) nvcomp_arch=linux-sbsa; sha256=ffb28bb76a1524f86de44bb2ed16b45841677d925326cd9199e3a017dacdd324 ;; \
+        *) echo "Unsupported nvCOMP architecture: $ARCH" >&2; exit 1 ;; \
+    esac; \
+    archive="$(mktemp)"; \
+    wget -q ${WGET_RETRY_OPTS} -O "$archive" \
+        "https://developer.download.nvidia.com/compute/nvcomp/redist/nvcomp/$nvcomp_arch/nvcomp-$nvcomp_arch-6.1.0.15_cuda13-archive.tar.xz"; \
+    printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c -; \
+    mkdir -p "$NVCOMP_HOME"; \
+    tar -xJf "$archive" --strip-components=1 -C "$NVCOMP_HOME"; \
+    rm -f "$archive"
 
 # Add DOCA repo + upgrade always so the RDMA reinstall below resolves MLNX/DOCA versions.
 # Skip only the DOCA SDK install when the base image already ships it.
@@ -273,6 +296,11 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone https://gi
     make install && \
     ldconfig
 
+# Copy pre-built WebRTC from webrtc stage.
+COPY --from=webrtc / /usr/local/webrtc/
+
+ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:$PKG_CONFIG_PATH
+
 # Build gRPC from source against system/install-prefix Abseil.
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone --recurse-submodules -b ${GRPC_TAG} --depth 1 --shallow-submodules https://github.com/grpc/grpc && \
     cd grpc && \
@@ -300,6 +328,7 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone --recurse-
 RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig git clone --depth 1 https://github.com/etcd-cpp-apiv3/etcd-cpp-apiv3.git && \
     cd etcd-cpp-apiv3 && \
     sed -i '/^find_dependency(cpprestsdk)$/d' etcd-cpp-api-config.in.cmake && \
+    sed -i 's/find_dependency(Protobuf)/find_dependency(Protobuf CONFIG)/' etcd-cpp-api-config.in.cmake && \
     mkdir build && cd build && \
     cmake .. -DBUILD_ETCD_CORE_ONLY=ON -DCMAKE_BUILD_TYPE=Release -DETCD_CMAKE_CXX_STANDARD=20 -DCMAKE_CXX_STANDARD=20 -DCMAKE_PREFIX_PATH=/usr/local && \
     make -j${NPROC:-$(nproc)} && make install
@@ -494,6 +523,45 @@ RUN if TORCH_CHECK_ERR=$(/usr/bin/python${DEFAULT_PYTHON_VERSION} -c "import tor
 # setuptools for PEP 639 license metadata
 RUN uv pip install --system --upgrade 'setuptools>=80.9.0'
 
+ARG BAZELISK_VERSION="v1.28.1"
+ARG BAZELISK_SHA256="22e7d3a188699982f661cf4687137ee52d1f24fec1ec893d91a6c4d791a75de8"
+
+COPY contrib/gcp-rxdm-dxs/prepare_source.sh contrib/gcp-rxdm-dxs/build_rxdm.sh /workspace/contrib/gcp-rxdm-dxs/
+COPY contrib/gcp-rxdm-dxs/tcpxo_rxdm_module.bazel \
+     contrib/gcp-rxdm-dxs/rxdm.patch \
+     /tmp/gcp-rxdm-dxs/
+# Use POSIX positional parameters instead of bash arrays for /bin/sh (dash) compatibility.
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig if [ "$ENABLE_GPUDIRECT_TCPXO_HW" = "true" ]; then \
+        wget ${WGET_RETRY_OPTS} -O /usr/local/bin/bazel \
+            "https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}/bazelisk-linux-amd64" && \
+        echo "${BAZELISK_SHA256}  /usr/local/bin/bazel" | sha256sum -c - && \
+        chmod +x /usr/local/bin/bazel && \
+        set -- -o /workspace/gcp-rxdm-dxs -f /tmp/gcp-rxdm-dxs -s /workspace/contrib/gcp-rxdm-dxs -a "$ABSL_TAG" && \
+        if [ -n "$FASTRAK_RXDM_URI" ]; then set -- "$@" -r "$FASTRAK_RXDM_URI"; fi && \
+        if [ -n "$DXS_CLIENT_URI" ]; then set -- "$@" -d "$DXS_CLIENT_URI"; fi && \
+        /workspace/contrib/gcp-rxdm-dxs/prepare_source.sh "$@" && \
+        /workspace/gcp-rxdm-dxs/build_rxdm.sh -d "$RXDM_DXS_INSTALL_PATH" -j "${NPROC:-$(nproc)}"; \
+    fi && \
+    rm -rf /tmp/gcp-rxdm-dxs
+
+FROM $nixl_base
+
+# Re-declare args needed inside this stage (args do not carry across FROM).
+ARG ARCH="x86_64"
+ARG BUILD_NIXL_EP="true"
+ARG BUILD_NIXL_EP_RUNTIME="false"
+ARG RDMA_CORE_PREFIX="/usr"
+ARG UCX_PREFIX="/usr"
+ARG UCX_PLUGIN_DIR="$UCX_PREFIX/lib/ucx"
+ARG DOCA_PREFIX="/opt/mellanox/doca"
+ARG NIXL_PREFIX="/usr/local/nixl"
+ARG NIXL_PLUGIN_DIR="$NIXL_PREFIX/lib/$ARCH-linux-gnu/plugins"
+ARG NPROC
+ARG LIBFABRIC_INSTALL_PATH="/usr/local"
+ARG BUILD_TYPE="release"
+ARG WQS_SDK_DIR=""
+ARG GIT_TERMINAL_PROMPT=0
+
 WORKDIR /workspace/nixl
 COPY . /workspace/nixl
 
@@ -577,11 +645,12 @@ RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig rm -rf build && \
     if [ -n "$WQS_SDK_DIR" ]; then \
         WQS_FLAGS="-Dwqs_inc_path=/opt/wqs/include -Dwqs_lib_path=/opt/wqs/lib"; \
     fi && \
-    meson setup -Ducx_path=$UCX_PREFIX -Dlibfabric_path=$LIBFABRIC_INSTALL_PATH -Dbuild_nixl_ep="$BUILD_NIXL_EP" \
+    meson setup -Ducx_path=$UCX_PREFIX -Dlibfabric_path=$LIBFABRIC_INSTALL_PATH -Dnvcomp_path="$NVCOMP_HOME" \
+        -Dbuild_nixl_ep="$BUILD_NIXL_EP" \
         -Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" $GPUNETIO_DEVICE_API_FLAG $WQS_FLAGS build/ --prefix=$NIXL_PREFIX --buildtype=$BUILD_TYPE && \
     cd build && \
     ninja -j${NPROC:-$(nproc)} && \
-    ninja install
+    ninja install || { cat /workspace/nixl/build/meson-logs/meson-log.txt || true; exit 1; }
 
 # Fail the build if cuObject acceleration did not make it into the plugin.
 RUN set -e; \
@@ -596,6 +665,12 @@ RUN set -e; \
             exit 1; }; \
         echo "cuObject: libplugin_OBJ.so links libcuobjclient"; \
     fi
+
+# Require the dynamically linked NVCOMP plugin in the native installation.
+RUN set -e; \
+    plugin="$(find "$NIXL_PREFIX" -name libplugin_NVCOMP.so -print -quit)"; \
+    test -n "$plugin" || { echo "ERROR: libplugin_NVCOMP.so not found" >&2; exit 1; }; \
+    LC_ALL=C readelf -d "$plugin" | grep -F 'Shared library: [libnvcomp.so.6]'
 
 RUN echo "$NIXL_PREFIX/lib/$ARCH-linux-gnu" > /etc/ld.so.conf.d/nixl.conf && \
     echo "$NIXL_PLUGIN_DIR" >> /etc/ld.so.conf.d/nixl.conf && \
@@ -618,5 +693,6 @@ RUN ./contrib/tomlutil.py --wheel-name nixl-cu13 --build-nixl-ep-runtime "$BUILD
         WQS_SETUP_ARGS="-Csetup-args=-Dwqs_inc_path=/opt/wqs/include -Csetup-args=-Dwqs_lib_path=/opt/wqs/lib"; \
     fi && \
     uv pip install --system --no-build-isolation -Csetup-args=-Dbuild_nixl_ep="$BUILD_NIXL_EP" \
-        -Csetup-args=-Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" $WQS_SETUP_ARGS . && \
+        -Csetup-args=-Dbuild_nixl_ep_runtime="$BUILD_NIXL_EP_RUNTIME" \
+        -Csetup-args=-Dnvcomp_path="$NVCOMP_HOME" $WQS_SETUP_ARGS . && \
     uv pip install --system build/src/bindings/python/nixl-meta/nixl-*.whl

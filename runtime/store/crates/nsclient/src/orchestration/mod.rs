@@ -54,8 +54,9 @@ pub use nixl_backend::{NixlRequest, NixlTransferBackend};
 pub use orchestrator::{Orchestrator, StartError, SubmitError};
 pub use peer_cache::{PeerMetadataCache, ResolvedPeer};
 pub use ports::{
-    ConnectorPort, ConnectorReply, EnqueueError, ManagerPort, ManagerRequest, ManagerReservation,
-    ManagerResponse, OutputChannels, PendingCompletion, RemoteTransfer, TransferPlan, TransferPort,
+    ConnectorPort, ConnectorReply, EnqueueError, InstallFenceResponder, ManagerPort,
+    ManagerRequest, ManagerReservation, ManagerResponse, OutputChannels, PendingCompletion,
+    RemoteTransfer, ResolveFenceResponder, TransferPlan, TransferPort, TransferResultRoute,
     manager_credits,
 };
 pub use put::PutOperation;

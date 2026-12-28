@@ -12,11 +12,11 @@ use nixl_store_ipc::completion::{
 use nixl_store_ipc::session::{CopyArgs, Request, RequestItem, Requests, WireCopy, WireDevice};
 use nixl_store_types::api::{IdentifierLimits, MemoryType, Namespace};
 use nixl_store_types::internal::{
-    AllocationAuthority, ClearRpcError, CompletionKind, CompletionMetadata, CompletionResult,
-    CompletionStatus, CopyDetail, CopyError, GetIpcRequest, IpcBufferRef, IpcOperationId,
-    IpcRegionInfo, IpcRegionKind, IpcSessionId, ObjectId, PeerId, PoolEpoch, PutIpcRequest,
-    PutRequestKind, RecordIndex, RefusalDetail, RegionId, SegmentId, SizeQueryRpcError,
-    SlotBufferRef, SlotGeneration, SlotId, SlotIndex, SlotRef, StartPutError,
+    AllocationAuthority, AllocationSerial, ClearRpcError, CompletionKind, CompletionMetadata,
+    CompletionResult, CompletionStatus, CopyDetail, CopyError, GetIpcRequest, IpcBufferRef,
+    IpcOperationId, IpcRegionInfo, IpcRegionKind, IpcSessionId, ObjectId, PeerId, PoolEpoch,
+    PutIpcRequest, PutRequestKind, RecordIndex, RefusalDetail, RegionId, SegmentId, SegmentRef,
+    SizeQueryRpcError, SlotBufferRef, SlotRef, StartPutError,
 };
 
 use super::*;
@@ -42,6 +42,7 @@ enum Call {
 #[derive(Default)]
 struct FakePort {
     calls: RefCell<Vec<Call>>,
+    devices: RefCell<Vec<MemoryType>>,
     results: RefCell<VecDeque<Result<(), SubmitError>>>,
 }
 
@@ -68,8 +69,9 @@ impl SessionPort for &FakePort {
         operation: IpcOperationId,
         _: PutIpcRequest,
         kind: PutRequestKind,
-        _: MemoryType,
+        device: MemoryType,
     ) -> Result<(), SubmitError> {
+        self.devices.borrow_mut().push(device);
         self.submit(Call::Put(operation, kind))
     }
 
@@ -77,8 +79,9 @@ impl SessionPort for &FakePort {
         &self,
         operation: IpcOperationId,
         _: GetIpcRequest,
-        _: MemoryType,
+        device: MemoryType,
     ) -> Result<(), SubmitError> {
+        self.devices.borrow_mut().push(device);
         self.submit(Call::Get(operation))
     }
 
@@ -192,11 +195,13 @@ fn region() -> IpcRegionInfo {
 fn slot() -> SlotBufferRef {
     SlotBufferRef::new(
         SlotRef::new(
-            SlotId::new(PeerId::new(9), SlotIndex::new(3)),
+            SegmentRef::new(
+                PeerId::new(9),
+                SegmentId::try_new(1, AllocationAuthority::Manager).unwrap(),
+            ),
             PoolEpoch::INITIAL,
-            SlotGeneration::INITIAL,
+            AllocationSerial::new(1),
         ),
-        SegmentId::try_new(1, AllocationAuthority::Manager).unwrap(),
         16,
         32,
     )
@@ -995,4 +1000,33 @@ fn records_are_closed_by_the_task_or_by_a_poll_fault() {
     assert!(!core.records_are_closed());
     core.drain_ready().unwrap_err();
     assert!(core.records_are_closed());
+}
+
+#[test]
+fn vram_requests_forward_memory_type_vram_to_the_port() {
+    let (mut c, p) = roles();
+    let port = FakePort::default();
+    let mut core = new_core(&port, p);
+    let vram_args = CopyArgs {
+        length: 32,
+        copy: WireCopy::Auto,
+        device: WireDevice::Vram,
+    };
+    let d_put = dispatch(&mut c, 0, (b"k1".to_vec(), Request::Put(vram_args)));
+    let d_upsert = dispatch(&mut c, 1, (b"k2".to_vec(), Request::Upsert(vram_args)));
+    let d_get = dispatch(&mut c, 2, (b"k3".to_vec(), Request::Get(vram_args)));
+    core.requests(requests(&[&d_put, &d_upsert, &d_get]))
+        .unwrap();
+    assert_eq!(
+        *port.devices.borrow(),
+        vec![MemoryType::Vram, MemoryType::Vram, MemoryType::Vram]
+    );
+    assert_eq!(
+        port.calls(),
+        vec![
+            Call::Put(d_put.operation(), PutRequestKind::Put),
+            Call::Put(d_upsert.operation(), PutRequestKind::Upsert),
+            Call::Get(d_get.operation()),
+        ]
+    );
 }

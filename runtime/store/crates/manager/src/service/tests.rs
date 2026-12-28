@@ -3,15 +3,17 @@
 
 use std::sync::{Arc, Barrier};
 
-use nixl_store_allocator::{GlobalSegmentAllocator, SlotArena, SlotClass, SlotClassLayout};
+use nixl_store_allocator::{
+    CapacitySnapshot, GlobalSegmentAllocator, SegmentAllocator, SlotAllocation, SlotArena,
+    SlotClass, SlotClassLayout,
+};
 use nixl_store_types::api::{IdentifierLimits, Key, Namespace};
 use nixl_store_types::internal::{
-    AcquireSeqNum, AllocationAuthority, AllocationConstraints, CapacityReport, CapacityReportSeq,
-    ClearResponse, CompletionRecord, LocalSlotProposal, MemoryType, NixlRemoteDescriptor,
-    PoolEpoch, ProtocolVersion, RegionId, RegisterRequest, RequestSeq, RpcSessionId,
-    SegmentCapacity, SegmentId, SegmentInfo, SegmentRef, SizeClassCapacity, SizeClassId,
-    SlotBufferRef, SlotGeneration, SlotIndex, StableSegmentMetadata, WriteFailed,
-    WriteFailureReason,
+    AcquireSeqNum, AllocationAuthority, AllocationConstraints, AllocationSerial, CapacityReport,
+    CapacityReportSeq, ClearResponse, CompletionRecord, LocalSlotProposal, MemoryType,
+    NixlRemoteDescriptor, PoolEpoch, ProtocolVersion, RegionId, RegisterRequest, RequestSeq,
+    RpcSessionId, SegmentCapacity, SegmentId, SegmentInfo, SegmentRef, SizeClassCapacity,
+    SizeClassId, SlotBufferRef, SlotIndex, StableSegmentMetadata, WriteFailed, WriteFailureReason,
 };
 use nixl_store_types::internal::{
     FenceOwner, FenceResolution, LocalPublish, ReadFenceKind, ReleaseAuthorization,
@@ -96,7 +98,7 @@ fn register(catalog: &ClientCatalog, infos: Vec<SegmentInfo>) -> PeerId {
     let segment_ids: Vec<_> = infos.iter().map(SegmentInfo::segment_id).collect();
     let peer_id = catalog
         .register(&RegisterRequest::new(
-            ProtocolVersion::new(1),
+            PROTOCOL_VERSION,
             infos,
             vec![1, 2, 3],
         ))
@@ -124,20 +126,40 @@ fn global_segment_id() -> SegmentId {
     SegmentId::try_new(GLOBAL_SEGMENT_ID, AllocationAuthority::Manager).unwrap()
 }
 
-fn global_allocator(segment_ref: SegmentRef) -> GlobalAllocator {
-    let arena = SlotArena::try_new(
+fn global_arena() -> SlotArena {
+    SlotArena::try_new(
         RegionId::new(REGION_ID_BASE + GLOBAL_SEGMENT_ID),
         vec![SlotClass::new(SizeClassId::new(1), global_layout())],
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn global_allocator(
+    segment_ref: SegmentRef,
+    arena: impl SegmentAllocator + 'static,
+) -> GlobalAllocator {
     let allocator = GlobalAllocator::new();
     allocator
-        .register_segment(segment_ref, GlobalSegmentAllocator::new(arena))
+        .register_segment(
+            segment_ref,
+            GlobalSegmentAllocator::new(arena, PoolEpoch::INITIAL),
+        )
         .unwrap();
     allocator
 }
 
 fn service() -> (
+    ManagerService<METADATA_CAPACITY>,
+    PeerId,
+    PeerId,
+    SegmentRef,
+) {
+    service_with_global_arena(global_arena())
+}
+
+fn service_with_global_arena(
+    arena: impl SegmentAllocator + 'static,
+) -> (
     ManagerService<METADATA_CAPACITY>,
     PeerId,
     PeerId,
@@ -163,7 +185,7 @@ fn service() -> (
         ManagerService::new(
             catalog,
             slot_table,
-            global_allocator(global_segment),
+            global_allocator(global_segment, arena),
             PlacementPolicy::LocalFirst,
             ManagerConfig::default().max_global_slots_per_peer,
             GlobalSlotLayout::SizeClasses,
@@ -305,11 +327,13 @@ fn start_put_ignores_a_local_proposal_and_places_globally() {
     let (service, writer, _, _) = service();
     let proposal = LocalSlotProposal::new(SlotBufferRef::new(
         SlotRef::new(
-            SlotId::new(writer, SlotIndex::FIRST_LOCAL),
+            SegmentRef::new(
+                writer,
+                SegmentId::try_new(9, AllocationAuthority::NsClient).unwrap(),
+            ),
             PoolEpoch::new(1),
-            SlotGeneration::INITIAL,
+            AllocationSerial::new(1),
         ),
-        SegmentId::try_new(9, AllocationAuthority::NsClient).unwrap(),
         0,
         SLOT_CAPACITY,
     ))
@@ -408,9 +432,9 @@ fn update_commit_with_wrong_base_is_rejected_without_hiding_old_value() {
     let (buffer, _) = start_update(&service, writer, 91, &object_id);
 
     let wrong_base = SlotRef::new(
-        old.slot_id(),
+        old.segment_ref(),
         old.pool_epoch(),
-        old.slot_generation().checked_next().unwrap(),
+        old.allocation_serial().checked_next().unwrap(),
     );
     assert_eq!(
         service.handle_commit(
@@ -905,17 +929,76 @@ fn global_clear_releases_immediately_or_after_the_final_reader() {
     );
 }
 
+/// Wraps a real arena so its first physical release fails.
+fn fail_first_global_release() -> impl SegmentAllocator {
+    #[derive(Debug)]
+    struct FailRelease {
+        arena: SlotArena,
+        fail: bool,
+    }
+
+    impl SegmentAllocator for FailRelease {
+        fn allocate(&mut self, size: u64) -> Result<SlotAllocation, AllocatorError> {
+            SegmentAllocator::allocate(&mut self.arena, size)
+        }
+
+        fn release(&mut self, index: SlotIndex) -> Result<(), AllocatorError> {
+            if std::mem::take(&mut self.fail) {
+                return Err(AllocatorError::InvalidSlot);
+            }
+            SegmentAllocator::release(&mut self.arena, index)
+        }
+
+        fn region_id(&self) -> RegionId {
+            self.arena.region_id()
+        }
+
+        fn is_allocated(&self, index: SlotIndex) -> Result<bool, AllocatorError> {
+            self.arena.is_allocated(index)
+        }
+
+        fn capacity_snapshot(&self) -> CapacitySnapshot {
+            self.arena.capacity_snapshot()
+        }
+    }
+
+    FailRelease {
+        arena: global_arena(),
+        fail: true,
+    }
+}
+
 #[test]
 fn global_clear_keeps_its_response_when_allocator_release_fails() {
-    let (service, writer, reader, segment_ref) = service();
+    let (service, writer, reader, segment_ref) =
+        service_with_global_arena(fail_first_global_release());
     let object_id = object(b"clear-release-failure");
-    put_global(&service, writer, 20, &object_id);
-    service.allocator.unregister_segment(segment_ref).unwrap();
+    let slot_ref = put_global(&service, writer, 20, &object_id);
 
     assert_eq!(
-        service.handle_clear(context(reader, 20), ClearRequest::new(object_id)),
+        service.handle_clear(context(reader, 20), ClearRequest::new(object_id.clone())),
         vec![answer_clear(reader, 20, ClearResponse::Completed)]
     );
+    assert_eq!(service.slot_table.retained_count(&object_id), None);
+    assert_eq!(
+        service.slot_table.slot_identity(slot_ref),
+        Err(SlotTableError::StaleReference)
+    );
+    assert_eq!(allocated_slots(&service, segment_ref), 1);
+    assert_eq!(
+        service.allocator.unregister_segment(segment_ref),
+        Err(AllocatorError::SegmentBusy)
+    );
+    let mut failed = std::mem::take(&mut *service.failed_global_releases.lock().unwrap());
+    assert_eq!(failed.reservations.len(), 1);
+    assert_eq!(failed.capacity_bytes, SLOT_CAPACITY);
+    let reservation = failed.reservations.pop().unwrap();
+    assert_eq!(
+        reservation.serial().get(),
+        slot_ref.allocation_serial().get()
+    );
+    service.allocator.release_reservation(reservation).unwrap();
+    assert_eq!(allocated_slots(&service, segment_ref), 0);
 }
 
 #[test]
@@ -1156,6 +1239,10 @@ fn abort_global_put_uses_original_mutation_and_releases_allocator_capacity() {
         AbortPutResponse::Aborted
     ));
     assert_eq!(allocated_slots(&service, segment_ref), 0);
+    assert_eq!(
+        service.release_writer_slot(buffer.slot_ref()),
+        Err(ManagerError::SlotTable(SlotTableError::StaleReference))
+    );
     assert!(matches!(
         service.handle_start_put(
             context(writer, 202),
@@ -1247,14 +1334,11 @@ fn failed_global_update_preserves_base_and_quarantines_only_the_hidden_writer() 
     ));
     assert_eq!(allocated_slots(&service, segment_ref), 2);
     let acquire_seq = AcquireSeqNum::new(310);
-    assert_eq!(
-        service
-            .slot_table
-            .acquire(&object_id, reader, acquire_seq, u64::MAX)
-            .unwrap()
-            .slot_ref(),
-        old
-    );
+    let original = service
+        .slot_table
+        .acquire(&object_id, reader, acquire_seq, u64::MAX)
+        .unwrap();
+    assert_eq!(original.slot_ref(), old);
     assert!(
         service
             .handle_completion(CompletionNotif::new(vec![CompletionRecord::new(
@@ -1269,7 +1353,14 @@ fn failed_global_update_preserves_base_and_quarantines_only_the_hidden_writer() 
     );
     assert_eq!(allocated_slots(&service, segment_ref), 1);
     let replacement = put_global(&service, writer, 315, &object_id);
-    assert_eq!(replacement.slot_id(), old.slot_id());
+    let replacement_buffer = service
+        .slot_table
+        .acquire(&object_id, reader, AcquireSeqNum::new(311), u64::MAX)
+        .unwrap();
+    assert_eq!(replacement_buffer.slot_ref(), replacement);
+    assert_eq!(replacement_buffer.offset(), original.offset());
+    assert_ne!(replacement_buffer.offset(), buffer.offset());
+    assert!(replacement.allocation_serial() > old.allocation_serial());
 }
 
 #[test]
@@ -1343,14 +1434,14 @@ fn rejected_write_failures_leave_the_current_writer_committable_and_releasable()
     };
     let slot_ref = buffer.slot_ref();
     let stale_epoch = SlotRef::new(
-        slot_ref.slot_id(),
+        slot_ref.segment_ref(),
         PoolEpoch::new(slot_ref.pool_epoch().get() + 1),
-        slot_ref.slot_generation(),
+        slot_ref.allocation_serial(),
     );
     let stale_generation = SlotRef::new(
-        slot_ref.slot_id(),
+        slot_ref.segment_ref(),
         slot_ref.pool_epoch(),
-        nixl_store_types::internal::SlotGeneration::new(slot_ref.slot_generation().get() + 1),
+        AllocationSerial::new(slot_ref.allocation_serial().get() + 1),
     );
     for (reporter, reference) in [
         (context(reader, 331), slot_ref),
@@ -1435,9 +1526,9 @@ fn abort_rejects_inexact_identity_without_disturbing_the_pending_writer() {
     };
     let slot_ref = buffer.slot_ref();
     let stale = SlotRef::new(
-        slot_ref.slot_id(),
+        slot_ref.segment_ref(),
         slot_ref.pool_epoch(),
-        nixl_store_types::internal::SlotGeneration::new(slot_ref.slot_generation().get() + 1),
+        AllocationSerial::new(slot_ref.allocation_serial().get() + 1),
     );
     let cases = [
         (context(reader, 221), object_id.clone(), Some(slot_ref), 220),
@@ -1637,7 +1728,7 @@ fn abort_after_commit_does_not_release_a_published_global_value() {
 
 #[test]
 fn abort_reports_internal_error_when_allocator_cleanup_fails() {
-    let (service, writer, _, segment_ref) = service();
+    let (service, writer, _, _) = service_with_global_arena(fail_first_global_release());
     let object_id = object(b"abort-release-failure");
     let StartPutResponse::Put {
         placement: Placement::Global { buffer },
@@ -1648,7 +1739,6 @@ fn abort_reports_internal_error_when_allocator_cleanup_fails() {
     else {
         panic!("Global placement must succeed");
     };
-    service.allocator.unregister_segment(segment_ref).unwrap();
     assert!(matches!(
         service.handle_abort_put(
             context(writer, 261),
@@ -1671,29 +1761,18 @@ fn writer_local_segment(writer: PeerId) -> SegmentRef {
     )
 }
 
-/// Returns slot `index` of the writer's Local segment at `generation`.
-fn local_slot_at(
-    writer: PeerId,
-    index: u64,
-    generation: nixl_store_types::internal::SlotGeneration,
-) -> ResolvedSlot {
+/// Returns the range at `index` in the writer's Local segment with `serial`.
+fn local_slot_at(writer: PeerId, index: u64, serial: AllocationSerial) -> ResolvedSlot {
     ResolvedSlot::new(
-        writer_local_segment(writer),
-        PoolEpoch::INITIAL,
-        SlotIndex::new(SlotIndex::FIRST_LOCAL.get() + index),
-        generation,
+        SlotRef::new(writer_local_segment(writer), PoolEpoch::INITIAL, serial),
         index * SLOT_CAPACITY,
         SLOT_CAPACITY,
     )
 }
 
-/// Returns slot `index` of the writer's Local segment at its first generation.
+/// Returns the initial allocation at `index` in the writer's Local segment.
 fn local_slot(writer: PeerId, index: u64) -> ResolvedSlot {
-    local_slot_at(
-        writer,
-        index,
-        nixl_store_types::internal::SlotGeneration::INITIAL,
-    )
+    local_slot_at(writer, index, AllocationSerial::new(index + 1))
 }
 
 /// Admits a Put into a slot the writer allocated in its own Local segment.
@@ -1716,18 +1795,14 @@ fn begin_local_put(
 }
 
 /// Asserts that the Manager freed its bookkeeping of a Local slot, by
-/// admitting the owner's reuse of it at the next generation.
+/// admitting the owner's reuse of it with a fresh serial.
 fn assert_local_slot_reusable(
     service: &ManagerService<METADATA_CAPACITY>,
     writer: PeerId,
     index: u64,
     request: u64,
 ) {
-    let next = local_slot(writer, index)
-        .slot_ref()
-        .slot_generation()
-        .checked_next()
-        .unwrap();
+    let next = AllocationSerial::new((1 << 32) + request);
     begin_local_put(
         service,
         writer,
@@ -1769,7 +1844,7 @@ fn update_into_a_local_slot_publishes_or_frees_it() {
             .unwrap();
         let new = service
             .slot_table
-            .install_writing_slot(&object_id, mutation, local_slot(writer, 0))
+            .install_local_writing_slot(&object_id, mutation, local_slot(writer, 0))
             .unwrap();
         let base = if wrong_base { new } else { old };
         let response = service.handle_commit(
@@ -1824,6 +1899,10 @@ fn cancelled_local_writes_free_bookkeeping_without_authorizing_release() {
         ),
         AbortPutResponse::Aborted
     ));
+    assert_eq!(
+        service.release_writer_slot(slot_ref),
+        Err(ManagerError::SlotTable(SlotTableError::StaleReference))
+    );
 
     let cleared = object(b"local-clear-then-commit");
     let slot_ref = begin_local_put(&service, writer, 292, &cleared, local_slot(writer, 1));
@@ -2402,8 +2481,7 @@ fn reader_completions_authorize_a_removed_local_slot_release_once() {
 fn proposal_at(writer: PeerId, index: u64, epoch: PoolEpoch, offset: u64) -> LocalSlotProposal {
     let slot = local_slot(writer, index).slot_ref();
     LocalSlotProposal::new(SlotBufferRef::new(
-        SlotRef::new(slot.slot_id(), epoch, slot.slot_generation()),
-        writer_local_segment(writer).segment_id(),
+        SlotRef::new(slot.segment_ref(), epoch, slot.allocation_serial()),
         offset,
         SLOT_CAPACITY,
     ))
@@ -2673,7 +2751,7 @@ fn aborted_registration_removes_the_peer_and_its_allocator() {
     assert_eq!(
         service
             .allocator
-            .allocate(SegmentRef::new(peer_id, global_segment_id()), VALUE_LENGTH)
+            .reserve(SegmentRef::new(peer_id, global_segment_id()), VALUE_LENGTH)
             .unwrap_err(),
         AllocatorError::InvalidSegment
     );
@@ -2725,28 +2803,60 @@ fn registration_rejects_a_global_segment_too_small_for_its_largest_slot() {
 }
 
 #[test]
-fn registration_rejects_local_segments() {
-    for segments in [
-        vec![segment(
-            WRITER_LOCAL_SEGMENT_ID,
-            AllocationAuthority::NsClient,
-        )],
-        vec![
-            segment(GLOBAL_SEGMENT_ID, AllocationAuthority::Manager),
-            segment(WRITER_LOCAL_SEGMENT_ID, AllocationAuthority::NsClient),
-        ],
+fn registration_accepts_local_and_mixed_segments() {
+    for (segments, has_global) in [
+        (
+            vec![segment(
+                WRITER_LOCAL_SEGMENT_ID,
+                AllocationAuthority::NsClient,
+            )],
+            false,
+        ),
+        (
+            vec![
+                segment(GLOBAL_SEGMENT_ID, AllocationAuthority::Manager),
+                segment(WRITER_LOCAL_SEGMENT_ID, AllocationAuthority::NsClient),
+            ],
+            true,
+        ),
     ] {
         let service = empty_service();
+        let RegisterResponse::Registered { peer_id, .. } =
+            service.handle_register(RpcSessionId::new(1), register_request(segments))
+        else {
+            panic!("Local and mixed registrations must succeed");
+        };
+        assert_eq!(service.activate_peer(peer_id), Ok(()));
+        let local_segment =
+            SegmentId::try_new(WRITER_LOCAL_SEGMENT_ID, AllocationAuthority::NsClient).unwrap();
         assert!(matches!(
-            service.handle_register(RpcSessionId::new(1), register_request(segments)),
-            RegisterResponse::Rejected {
-                error: RegisterError::RegistrationFailed
-            }
+            service.handle_stable_metadata_query(
+                context(peer_id, 1),
+                StableMetadataQueryRequest::new(SegmentRef::new(peer_id, local_segment)),
+            ),
+            StableMetadataQueryResponse::Metadata(_)
         ));
-        assert_eq!(
-            service.activate_peer(PeerId::new(1)),
-            Err(ActivationError::UnknownPeer)
+        // A peer with only Local segments has no Global allocator entries,
+        // while a mixed peer can also place Global puts.
+        let global_put = service.handle_start_put(
+            context(peer_id, 2),
+            StartPutRequest::new(object(b"mixed-global-put"), 16, None),
         );
+        if has_global {
+            assert!(matches!(
+                global_put,
+                StartPutResponse::Put {
+                    placement: Placement::Global { .. }
+                }
+            ));
+        } else {
+            assert_eq!(
+                global_put,
+                StartPutResponse::Rejected {
+                    error: StartPutError::NoEligibleSegment
+                }
+            );
+        }
     }
 }
 
@@ -2804,12 +2914,12 @@ fn class_layouts(arena: &SlotArena) -> Vec<(u64, u64, u64, u64)> {
 #[test]
 fn global_size_classes_are_powers_of_two_with_equal_shares() {
     // 1 KiB with objects of 100 to 200 bytes: classes of 128 and 256 bytes,
-    // 512 bytes each, numbered from 10.
+    // 512 bytes each. This peer already reserved space for ten slots.
     let segment = sized_global_segment(1, 1024, AllocationConstraints::new(100, 200, 64));
     let (arena, end) = global_slot_arena(&segment, 10, 16).unwrap();
     assert_eq!(
         class_layouts(&arena),
-        vec![(10, 4, 128, 0), (14, 2, 256, 512)]
+        vec![(0, 4, 128, 0), (4, 2, 256, 512)]
     );
     assert_eq!(end, 16);
 
@@ -2822,21 +2932,7 @@ fn global_size_classes_are_powers_of_two_with_equal_shares() {
 }
 
 #[test]
-fn global_slot_indices_stay_below_the_local_range() {
-    let segment = sized_global_segment(1, 1024, AllocationConstraints::new(256, 256, 64));
-    let last_fit = SlotIndex::FIRST_LOCAL.get() - 4;
-    assert_eq!(
-        global_slot_arena(&segment, last_fit, u64::MAX).unwrap().1,
-        SlotIndex::FIRST_LOCAL.get()
-    );
-    assert_eq!(
-        global_slot_arena(&segment, last_fit + 1, u64::MAX).unwrap_err(),
-        ManagerError::SlotIndicesExhausted
-    );
-}
-
-#[test]
-fn a_peer_with_two_global_segments_gets_disjoint_slot_indices() {
+fn a_peer_with_two_global_segments_issues_serials_per_segment() {
     let service = empty_service();
     let constraints = AllocationConstraints::new(1, SLOT_CAPACITY, 1);
     let RegisterResponse::Registered { peer_id, .. } = service.handle_register(
@@ -2848,21 +2944,20 @@ fn a_peer_with_two_global_segments_gets_disjoint_slot_indices() {
     ) else {
         panic!("registration must succeed");
     };
-    let slot_indices = |segment_id| {
+    let serials = |segment_id| {
         let segment_ref = SegmentRef::new(
             peer_id,
             SegmentId::try_new(segment_id, AllocationAuthority::Manager).unwrap(),
         );
-        let mut indices = Vec::new();
-        while let Ok(allocation) = service.allocator.allocate(segment_ref, 1) {
-            indices.push(allocation.slot_index().get());
+        let mut issued = Vec::new();
+        while let Ok(allocation) = service.allocator.reserve(segment_ref, 1) {
+            issued.push(allocation.serial().get());
         }
-        indices.sort_unstable();
-        indices
+        issued.sort_unstable();
+        issued
     };
-    // Segment 1 is numbered first even though it was advertised second.
-    assert_eq!(slot_indices(1), vec![0, 1, 2]);
-    assert_eq!(slot_indices(2), vec![3, 4, 5]);
+    assert_eq!(serials(1), vec![1, 2, 3]);
+    assert_eq!(serials(2), vec![1, 2, 3]);
 }
 
 #[test]
@@ -2883,7 +2978,7 @@ fn global_slot_limit_counts_every_size_class_without_changing_layout() {
 }
 
 #[test]
-fn huge_global_slot_counts_and_index_overflow_are_rejected_before_allocation() {
+fn huge_global_slot_counts_and_budget_overflow_are_rejected_before_allocation() {
     let limit = ManagerConfig::default().max_global_slots_per_peer;
     let segment = sized_global_segment(1, 1 << 40, AllocationConstraints::new(1, 1, 1));
     assert_eq!(
@@ -2892,7 +2987,7 @@ fn huge_global_slot_counts_and_index_overflow_are_rejected_before_allocation() {
     );
     assert_eq!(
         global_slot_arena(&segment, u64::MAX, u64::MAX).unwrap_err(),
-        ManagerError::SlotIndicesExhausted
+        ManagerError::TooManyGlobalSlots { limit: u64::MAX }
     );
 }
 
@@ -2921,7 +3016,7 @@ fn unrepresentable_global_free_lists_reject_registration_without_a_panic() {
         SegmentId::try_new(1, AllocationAuthority::Manager).unwrap(),
     );
     assert_eq!(
-        service.allocator.allocate(segment_ref, 1).unwrap_err(),
+        service.allocator.reserve(segment_ref, 1).unwrap_err(),
         AllocatorError::InvalidSegment
     );
     let peer_id = register_peer(&service, RpcSessionId::new(2));
@@ -2957,7 +3052,7 @@ fn exceeding_the_slot_limit_rolls_back_every_registration_component() {
                 SegmentId::try_new(id, AllocationAuthority::Manager).unwrap(),
             );
             assert_eq!(
-                service.allocator.allocate(segment_ref, 128).unwrap_err(),
+                service.allocator.reserve(segment_ref, 128).unwrap_err(),
                 AllocatorError::InvalidSegment
             );
         }
@@ -2992,12 +3087,12 @@ fn zero_slot_budget_allows_peers_without_global_segments() {
 #[test]
 fn global_buddy_slots_are_every_block_of_the_segment() {
     // 1 KiB with objects of 100 to 200 bytes: four 256-byte blocks, then
-    // their eight 128-byte halves, numbered from 10.
+    // their eight 128-byte halves. Ten slots were counted in another segment.
     let segment = sized_global_segment(1, 1024, AllocationConstraints::new(100, 200, 64));
     let (arena, end) = buddy_slot_arena(&segment, 10, 22).unwrap();
     assert_eq!(end, 22);
     assert_eq!(
-        (10..15)
+        (0..5)
             .map(|index| arena.offset_and_capacity(SlotIndex::new(index)).unwrap())
             .collect::<Vec<_>>(),
         vec![(0, 256), (256, 256), (512, 256), (768, 256), (0, 128)]
@@ -3009,8 +3104,8 @@ fn global_buddy_slots_are_every_block_of_the_segment() {
         );
     }
     assert_eq!(
-        buddy_slot_arena(&segment, SlotIndex::FIRST_LOCAL.get() - 11, u64::MAX).unwrap_err(),
-        ManagerError::SlotIndicesExhausted
+        buddy_slot_arena(&segment, u64::MAX - 11, u64::MAX).unwrap_err(),
+        ManagerError::TooManyGlobalSlots { limit: u64::MAX }
     );
     let segment = sized_global_segment(1, 200, AllocationConstraints::new(100, 200, 64));
     assert_eq!(
@@ -3049,18 +3144,25 @@ fn buddy_slots_support_put_clear_and_reuse_of_merged_blocks() {
             service.handle_commit(context(owner, request), commit),
             CommitResponse::Committed { publish: None }
         );
-        (slot.slot_id().slot_index().get(), buffer.offset())
+        buffer
     };
 
     // Four 256-byte blocks (indices 0 to 3), then their 128-byte halves (4 to
     // 11). A small value splits the first block.
-    assert_eq!(put(1, 100), (4, 0));
+    let old = put(1, 100);
+    assert_eq!(old.offset(), 0);
     assert_eq!(
         service.handle_clear(context(owner, 2), ClearRequest::new(object(b"buddy"))),
         vec![answer_clear(owner, 2, ClearResponse::Completed)]
     );
     // The halves merged back; a large value takes the whole block.
-    assert_eq!(put(3, 200), (0, 0));
+    let new = put(3, 200);
+    assert_eq!(new.offset(), old.offset());
+    assert_eq!(
+        service.finish_global_release(old.slot_ref()),
+        Err(ManagerError::SlotTable(SlotTableError::StaleReference))
+    );
+    assert!(service.slot_table.slot_identity(new.slot_ref()).is_ok());
 }
 
 #[test]
@@ -3130,19 +3232,19 @@ fn registered_global_classes_and_segments_support_put_get_clear_and_reuse() {
     let mut values = Vec::new();
     // Each segment has four 128-byte slots followed by two 256-byte slots.
     // Fill segment 1 before placing either class in segment 2.
-    for (index, (segment_id, slot_index, offset, length)) in [
-        (1, 0, 0, 100),
-        (1, 1, 128, 100),
-        (1, 2, 256, 100),
-        (1, 3, 384, 100),
-        (1, 4, 512, 200),
-        (1, 5, 768, 200),
-        (2, 6, 0, 100),
-        (2, 7, 128, 100),
-        (2, 8, 256, 100),
-        (2, 9, 384, 100),
-        (2, 10, 512, 200),
-        (2, 11, 768, 200),
+    for (index, (segment_id, offset, length)) in [
+        (1, 0, 100),
+        (1, 128, 100),
+        (1, 256, 100),
+        (1, 384, 100),
+        (1, 512, 200),
+        (1, 768, 200),
+        (2, 0, 100),
+        (2, 128, 100),
+        (2, 256, 100),
+        (2, 384, 100),
+        (2, 512, 200),
+        (2, 768, 200),
     ]
     .into_iter()
     .enumerate()
@@ -3153,8 +3255,12 @@ fn registered_global_classes_and_segments_support_put_get_clear_and_reuse() {
             length,
         );
         assert_eq!(value.1.segment_id().get(), segment_id);
-        assert_eq!(value.1.slot_ref().slot_id().slot_index().get(), slot_index);
         assert_eq!(value.1.offset(), offset);
+        // Each segment starts its own allocation serial at one.
+        assert_eq!(
+            value.1.slot_ref().allocation_serial().get(),
+            (index % 6 + 1) as u64
+        );
         values.push(value);
     }
     for segment_id in [1, 2] {
@@ -3177,10 +3283,420 @@ fn registered_global_classes_and_segments_support_put_get_clear_and_reuse() {
     for (sequence, length, old) in [(20, 100, values[3].1), (21, 200, values[5].1)] {
         let (object_id, buffer, acquisition) =
             put_get(sequence, format!("reused-{length}").as_bytes(), length);
-        assert_eq!(buffer.slot_ref().slot_id(), old.slot_ref().slot_id());
         assert_ne!(buffer.slot_ref(), old.slot_ref());
         assert_eq!(buffer.segment_id(), old.segment_id());
         assert_eq!(buffer.offset(), old.offset());
+        assert_eq!(
+            service.finish_global_release(old.slot_ref()),
+            Err(ManagerError::SlotTable(SlotTableError::StaleReference))
+        );
+        let current = buffer.slot_ref();
+        let stale_epoch = SlotRef::new(
+            current.segment_ref(),
+            PoolEpoch::new(2),
+            current.allocation_serial(),
+        );
+        assert_eq!(
+            service.slot_table.slot_identity(stale_epoch),
+            Err(SlotTableError::StaleReference)
+        );
+        assert!(service.slot_table.slot_identity(current).is_ok());
         complete_clear(sequence + 400, object_id, acquisition);
     }
+}
+
+#[test]
+fn rejected_global_installation_releases_an_unpublished_reservation() {
+    let (service, writer, _, segment) = service();
+    let key = object(b"rejected-global-install");
+    let owner = MutationId::new(writer, RpcSessionId::new(1), RequestSeq::new(1));
+    let candidate = service.catalog.eligible_global_segments(None, VALUE_LENGTH)[0];
+    service
+        .slot_table
+        .begin_put(
+            key.clone(),
+            owner,
+            writer_local_segment(writer),
+            VALUE_LENGTH,
+        )
+        .unwrap();
+
+    let mut rejected = None;
+    let result =
+        service.allocate_and_install(&key, owner, candidate, VALUE_LENGTH, |reservation| {
+            let handle = reservation
+                .as_ref()
+                .expect("the slot allocator reserved a range");
+            let reference =
+                SlotRef::new(handle.segment_ref(), handle.pool_epoch(), handle.serial());
+            assert_eq!(
+                service.slot_table.slot_identity(reference),
+                Err(SlotTableError::StaleReference)
+            );
+            assert_eq!(allocated_slots(&service, segment), 1);
+            rejected = Some(reference);
+            service.rollback_reservation(&key, owner, reservation)
+        });
+    assert_eq!(
+        result,
+        Err(ManagerError::SlotTable(SlotTableError::SegmentMismatch))
+    );
+    assert_eq!(allocated_slots(&service, segment), 0);
+
+    let rejected = rejected.unwrap();
+    let current = put_global(&service, writer, 2, &key);
+    assert_ne!(rejected.slot_id(), current.slot_id());
+    assert!(current.allocation_serial() > rejected.allocation_serial());
+    assert_eq!(
+        service.finish_global_release(rejected),
+        Err(ManagerError::SlotTable(SlotTableError::StaleReference))
+    );
+    assert_eq!(
+        service.slot_table.slot_identity(current),
+        Ok((segment, key))
+    );
+}
+
+/// Publishes a Local binding on slot 0, starts a Local Upsert on slot 1, and
+/// parks its Commit before `ReadFenceInstalled` arrives.
+fn park_local_update(
+    service: &ManagerService<METADATA_CAPACITY>,
+    writer: PeerId,
+    base_seq: u64,
+    object_id: &ObjectId,
+) -> (SlotRef, SlotRef, RequestContext, InstallReadFence) {
+    let old_slot = begin_local_put(service, writer, base_seq, object_id, local_slot(writer, 0));
+    assert!(matches!(
+        service.handle_commit(
+            context(writer, base_seq + 1),
+            CommitRequest::new_put(object_id.clone(), old_slot, RequestSeq::new(base_seq)),
+        ),
+        CommitResponse::Committed { publish: Some(_) }
+    ));
+    let update_ctx = context(writer, base_seq + 2);
+    let second = proposal(writer, 1);
+    let new_slot = second.buffer().slot_ref();
+    let mut actions = Vec::new();
+    assert!(matches!(
+        ClientMessageHandler::handle_start_put(
+            service,
+            update_ctx,
+            upsert_with_proposal(object_id, second),
+            &mut |a| actions.push(a),
+        ),
+        StartPutResponse::Update {
+            placement: Placement::LocalAccepted { .. },
+            base_version,
+        } if base_version == old_slot
+    ));
+    let fence = InstallReadFence::new(
+        update_ctx.into(),
+        object_id.clone(),
+        old_slot,
+        ReadFenceKind::Hold,
+    );
+    assert_eq!(
+        actions,
+        vec![ManagerOutbound::InstallReadFence(fence.clone())]
+    );
+    actions.clear();
+
+    let commit_ctx = context(writer, base_seq + 3);
+    ClientMessageHandler::handle_commit(
+        service,
+        commit_ctx,
+        CommitRequest::new_upsert(
+            object_id.clone(),
+            new_slot,
+            RequestSeq::new(base_seq + 2),
+            Some(old_slot),
+        ),
+        &mut |a| actions.push(a),
+    );
+    assert!(actions.is_empty());
+    (old_slot, new_slot, commit_ctx, fence)
+}
+
+#[test]
+fn clear_cancels_parked_local_update_commit_and_takes_over_fence() {
+    let (service, writer, reader, _) = service();
+    let object_id = object(b"service-clear-parked-commit");
+    let (old_slot, new_slot, commit_ctx, fence) =
+        park_local_update(&service, writer, 510, &object_id);
+
+    // Duplicate Commit (even with a wrong base) and AbortPut are rejected
+    // without disturbing the parked Commit.
+    let mut rejected = Vec::new();
+    ClientMessageHandler::handle_commit(
+        &service,
+        context(writer, 516),
+        CommitRequest::new_upsert(
+            object_id.clone(),
+            new_slot,
+            RequestSeq::new(512),
+            Some(new_slot),
+        ),
+        &mut |a| rejected.push(a),
+    );
+    assert_eq!(
+        rejected,
+        vec![ManagerOutbound::CommitResponse {
+            context: context(writer, 516),
+            response: CommitResponse::Rejected {
+                error: CommitError::Internal,
+            },
+        }]
+    );
+    assert!(matches!(
+        ClientMessageHandler::handle_abort_put(
+            &service,
+            context(writer, 517),
+            AbortPutRequest::Allocated {
+                object_id: object_id.clone(),
+                slot_ref: new_slot,
+                mutation_request_seq: RequestSeq::new(512),
+            },
+            &mut |_| panic!("rejected AbortPut must not emit outbound work"),
+        ),
+        AbortPutResponse::Rejected {
+            error: AbortPutError::Internal,
+        }
+    ));
+
+    assert_eq!(
+        service.handle_clear(context(reader, 514), ClearRequest::new(object_id.clone())),
+        vec![ManagerOutbound::CommitResponse {
+            context: commit_ctx,
+            response: CommitResponse::Cancelled,
+        }]
+    );
+    assert_local_slot_reusable(&service, writer, 1, 515);
+
+    let mut actions = Vec::new();
+    ClientMessageHandler::handle_read_fence_installed(
+        &service,
+        writer,
+        ReadFenceInstalled::new(fence.fence_owner(), object_id.clone(), old_slot),
+        &mut |a| actions.push(a),
+    );
+    assert_eq!(
+        actions,
+        vec![
+            ManagerOutbound::ResolveReadFence(ResolveReadFence::new(
+                fence.fence_owner(),
+                object_id.clone(),
+                old_slot,
+                FenceResolution::RemoveOld,
+            )),
+            ManagerOutbound::AuthorizeLocalRelease(ReleaseAuthorization::new(old_slot)),
+        ]
+    );
+    actions.clear();
+    ClientMessageHandler::handle_read_fence_resolved(
+        &service,
+        writer,
+        ReadFenceResolved::new(fence.fence_owner(), object_id),
+        &mut |a| actions.push(a),
+    );
+    assert_eq!(
+        actions,
+        vec![answer_clear(reader, 514, ClearResponse::Completed)]
+    );
+}
+
+#[test]
+fn live_update_fence_failure_rejects_parked_and_late_commits() {
+    let (service, writer, reader, _) = service();
+    let object_id = object(b"service-live-update-fence-fail");
+    let (old_slot, _, commit1_ctx, fence1) = park_local_update(&service, writer, 520, &object_id);
+
+    let mut actions = Vec::new();
+    ClientMessageHandler::handle_read_fence_install_failed(
+        &service,
+        writer,
+        &fence1,
+        ClearRpcError::Internal,
+        &mut |a| actions.push(a),
+    );
+    assert_eq!(
+        actions,
+        vec![ManagerOutbound::CommitResponse {
+            context: commit1_ctx,
+            response: CommitResponse::Rejected {
+                error: CommitError::Internal,
+            },
+        }]
+    );
+    assert_local_slot_reusable(&service, writer, 1, 524);
+
+    // Fence failure before Commit unblocks the key and rejects late Commit.
+    actions.clear();
+    let update2_ctx = context(reader, 525);
+    let StartPutResponse::Update {
+        placement: Placement::Global { buffer },
+        ..
+    } = ClientMessageHandler::handle_start_put(
+        &service,
+        update2_ctx,
+        StartPutRequest::new_upsert(object_id.clone(), VALUE_LENGTH, None),
+        &mut |a| actions.push(a),
+    )
+    else {
+        panic!("expected Global placement");
+    };
+    let fence2 = InstallReadFence::new(
+        update2_ctx.into(),
+        object_id.clone(),
+        old_slot,
+        ReadFenceKind::Hold,
+    );
+    assert_eq!(
+        actions,
+        vec![ManagerOutbound::InstallReadFence(fence2.clone())]
+    );
+    actions.clear();
+
+    ClientMessageHandler::handle_read_fence_install_failed(
+        &service,
+        writer,
+        &fence2,
+        ClearRpcError::Internal,
+        &mut |a| actions.push(a),
+    );
+    assert!(actions.is_empty());
+
+    let commit2_ctx = context(reader, 526);
+    ClientMessageHandler::handle_commit(
+        &service,
+        commit2_ctx,
+        CommitRequest::new_upsert(
+            object_id,
+            buffer.slot_ref(),
+            RequestSeq::new(525),
+            Some(old_slot),
+        ),
+        &mut |a| actions.push(a),
+    );
+    assert_eq!(
+        actions,
+        vec![ManagerOutbound::CommitResponse {
+            context: commit2_ctx,
+            response: CommitResponse::Rejected {
+                error: CommitError::Internal,
+            },
+        }]
+    );
+
+    // Every Global slot is free again, proving the late Commit released its
+    // Global reservation.
+    for i in 0..SLOT_COUNT {
+        let reuse_key = object(format!("reuse-global-{i}").as_bytes());
+        assert!(matches!(
+            service.handle_start_put(
+                context(reader, 527 + i),
+                StartPutRequest::new(reuse_key, VALUE_LENGTH, None),
+            ),
+            StartPutResponse::Put {
+                placement: Placement::Global { .. },
+            }
+        ));
+    }
+}
+
+#[test]
+fn rollback_upsert_start_ignores_replacement_mutation() {
+    let (service, writer, reader, _) = service();
+    let object_id = object(b"service-rollback-replacement-mutation");
+
+    // Admit a live mutation owned by `reader`.
+    let StartPutResponse::Put {
+        placement: Placement::Global { buffer },
+    } = service.handle_start_put(
+        context(reader, 530),
+        StartPutRequest::new_upsert(object_id.clone(), VALUE_LENGTH, None),
+    )
+    else {
+        panic!("expected Put placement");
+    };
+
+    // A stale slotless Upsert rollback from `writer` hits `MutationIdMismatch`
+    // and succeeds without touching the replacement mutation or emitting work.
+    let stale_id = mutation_id(writer, 529);
+    let mut actions = Vec::new();
+    assert!(
+        service
+            .rollback_upsert_start(&object_id, stale_id, &mut |a| actions.push(a))
+            .is_ok()
+    );
+    assert!(actions.is_empty());
+
+    assert_eq!(
+        service.handle_commit(
+            context(reader, 531),
+            CommitRequest::new_upsert(object_id, buffer.slot_ref(), RequestSeq::new(530), None),
+        ),
+        CommitResponse::Committed { publish: None }
+    );
+}
+
+#[test]
+fn clear_between_parked_take_and_commit_cancels_writer_and_reuses_slot() {
+    let (service, writer, reader, _) = service();
+    let object_id = object(b"service-clear-between-take-and-commit");
+    let (old_slot, _new_slot, commit_ctx, fence) =
+        park_local_update(&service, writer, 540, &object_id);
+    let mutation = mutation_id(writer, 542);
+
+    // Fence acknowledgement installs the Update fence and claims the parked Commit
+    // before resuming it.
+    assert_eq!(
+        service.slot_table.acknowledge_read_fence(
+            &object_id,
+            fence.fence_owner(),
+            old_slot,
+            |_| {}
+        ),
+        Ok(ReadFenceAck::Update {
+            mutation,
+            commit_parked: true,
+        })
+    );
+    let (taken_ctx, taken_req) = service
+        .parked_commits
+        .take(mutation)
+        .expect("parked commit must be present");
+    assert_eq!(taken_ctx, commit_ctx);
+
+    // Clear arrives between `parked_commits.take(mutation)` and `commit()`:
+    // it cancels the Update and takes over the installed fence without emitting
+    // a duplicate CommitResponse because the fence-ack handler already owns it.
+    let clear_actions =
+        service.handle_clear(context(reader, 544), ClearRequest::new(object_id.clone()));
+    assert_eq!(
+        clear_actions,
+        vec![
+            ManagerOutbound::ResolveReadFence(ResolveReadFence::new(
+                fence.fence_owner(),
+                object_id.clone(),
+                old_slot,
+                FenceResolution::RemoveOld,
+            )),
+            ManagerOutbound::AuthorizeLocalRelease(ReleaseAuthorization::new(old_slot)),
+        ]
+    );
+
+    // Resuming the already-claimed Commit sends exactly one Cancelled response
+    // and frees the replacement Local slot for reuse at its next generation.
+    let mut commit_actions = Vec::new();
+    service.commit(taken_ctx, taken_req, CommitSource::Parked, &mut |a| {
+        commit_actions.push(a);
+    });
+    assert_eq!(
+        commit_actions,
+        vec![ManagerOutbound::CommitResponse {
+            context: commit_ctx,
+            response: CommitResponse::Cancelled,
+        }]
+    );
+    assert_local_slot_reusable(&service, writer, 1, 545);
 }

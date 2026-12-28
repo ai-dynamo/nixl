@@ -3,16 +3,19 @@
 
 //! The GET state machine.
 //!
-//! A GET asks the Manager where the value is, reads it from the remote slot
-//! into local staging, and publishes the staging buffer to the connector for
-//! its copy. Each state owns exactly the resources valid in it, and a
-//! transition either passes a resource on or releases it.
+//! When the shard holds an unfenced Local binding whose slot can be pinned, a
+//! GET publishes the Local slot directly to the connector without contacting
+//! the Manager or taking staging. Otherwise it asks the Manager where the
+//! value is, reads it from the remote slot into local staging, and publishes
+//! the staging buffer to the connector for its copy. Each state owns exactly
+//! the resources valid in it, and a transition either passes a resource on or
+//! releases it.
 
 use std::mem;
 
 use nixl_store_types::internal::{
-    AcquireSeqNum, CompletionRecord, GetIpcRequest, SlotBufferRef, StartGetError, StartGetRequest,
-    StartGetResponse, TransferError,
+    AcquireSeqNum, CompletionRecord, GetIpcRequest, SlotBufferRef, SlotRef, StartGetError,
+    StartGetRequest, StartGetResponse, TransferError,
 };
 use tracing::{trace, warn};
 
@@ -21,6 +24,7 @@ use super::{
     OperationRef, Outcome, PendingCompletion, RemoteTransfer, ResolvedPeer, StagingBuffer,
     StepContext, TransferPlan,
 };
+use crate::{LocalAcquire, LocalPin};
 
 /// What a GET holds from the moment the Manager acquired the value: the
 /// acquisition to release by queueing it as a GET completion, and the slot to read.
@@ -52,6 +56,8 @@ enum GetState {
     },
     /// Waits for the connector to copy out of staging.
     CopyingStaging { staging: StagingBuffer },
+    /// Waits for the connector to copy out of a pinned Local slot.
+    CopyingLocal { pin: LocalPin },
     /// Owns nothing and expects nothing.
     Retired,
 }
@@ -65,6 +71,7 @@ impl GetState {
             Self::AwaitingStaging { .. } => "AwaitingStaging",
             Self::Reading { .. } => "Reading",
             Self::CopyingStaging { .. } => "CopyingStaging",
+            Self::CopyingLocal { .. } => "CopyingLocal",
             Self::Retired => "Retired",
         }
     }
@@ -83,18 +90,45 @@ pub struct GetOperation {
 }
 
 impl GetOperation {
-    /// Starts a GET by asking the Manager to acquire the value.
+    /// Starts a GET, serving a pinned Local slot directly when `local_slot`
+    /// hits in [`LocalSlots`](crate::LocalSlots) and otherwise asking the
+    /// Manager to acquire the value.
     ///
-    /// `permit` and `credit` come from admission. Returns `GetRejected` with
-    /// `Internal`, without contacting the Manager, once no acquisition number
-    /// is left.
+    /// `permit` and `credit` come from admission. A Local hit returns `credit`
+    /// at once without consuming an acquisition number or contacting the
+    /// Manager; a Local capacity mismatch returns `BufferTooSmall` without
+    /// pinning. On the Manager path, returns `GetRejected` with `Internal`,
+    /// without contacting the Manager, once no acquisition number is left.
     pub fn start(
         operation: OperationRef,
         request: &GetIpcRequest,
+        local_slot: Option<SlotRef>,
         permit: OperationPermit,
         credit: CompletionCredit,
         ctx: &mut StepContext,
     ) -> Result<Self, Outcome> {
+        if let Some(slot_ref) = local_slot {
+            match ctx
+                .local_slots()
+                .acquire_local(slot_ref, request.buffer_capacity())
+            {
+                LocalAcquire::Pinned(pin) => {
+                    drop(credit);
+                    ctx.reply(ConnectorReply::FromStore(pin.range()));
+                    return Ok(Self {
+                        operation,
+                        capacity: request.buffer_capacity(),
+                        completed: false,
+                        state: GetState::CopyingLocal { pin },
+                        _permit: permit,
+                    });
+                }
+                LocalAcquire::BufferTooSmall { required_length } => {
+                    return Err(Outcome::BufferTooSmall(required_length));
+                }
+                LocalAcquire::Miss => {}
+            }
+        }
         let acquire_seq = ctx
             .next_acquire_seq()
             .ok_or(Outcome::GetRejected(StartGetError::Internal))?;
@@ -211,6 +245,15 @@ impl GetOperation {
                 // Staging goes back before the connector hears the result.
                 let value_length = staging.range().length();
                 ctx.release_staging(staging);
+                self.finish(
+                    ctx,
+                    outcome.failure().unwrap_or(Outcome::Read(value_length)),
+                );
+                GetState::Retired
+            }
+            (GetState::CopyingLocal { pin }, Event::CopyDone(outcome)) => {
+                let value_length = pin.range().length();
+                ctx.local_slots().release_local(pin);
                 self.finish(
                     ctx,
                     outcome.failure().unwrap_or(Outcome::Read(value_length)),
@@ -383,13 +426,13 @@ impl GetOperation {
 #[cfg(test)]
 mod tests {
     use nixl_store_types::api::CopySpec;
-    use nixl_store_types::internal::{CopyError, StableMetadataQueryRpcError};
+    use nixl_store_types::internal::{CopyError, IpcBufferRef, StableMetadataQueryRpcError};
 
     use super::*;
     use crate::orchestration::test_support::{
-        LOCAL_PEER, Rig, SESSION, SLOT_CAPACITY, Services, assert_completed, block_staging,
-        completed, completion_count, copied, count, manager_event, metadata_event, object_id,
-        operation, refused_metadata_event, remote_slot, staging_is_free, transferred,
+        LOCAL_PEER, LOCAL_REGION, Rig, SESSION, SLOT_CAPACITY, Services, assert_completed,
+        block_staging, completed, completion_count, copied, count, manager_event, metadata_event,
+        object_id, operation, refused_metadata_event, remote_slot, staging_is_free, transferred,
     };
     use crate::orchestration::{CopyOutcome, Effect};
 
@@ -399,7 +442,7 @@ mod tests {
         let (permit, credit) = services.admission.admit_get(SESSION).unwrap();
         let request = GetIpcRequest::new(object_id(b"key"), capacity, CopySpec::Auto);
         Rig::new(operation(1), services, GetOperation::step, |ctx| {
-            let get = GetOperation::start(operation(1), &request, permit, credit, ctx)
+            let get = GetOperation::start(operation(1), &request, None, permit, credit, ctx)
                 .expect("an acquisition number is left");
             (get, false)
         })
@@ -696,5 +739,147 @@ mod tests {
         assert!(rig.step(Event::ManagerSessionLost).is_empty());
         assert!(!rig.retired);
         assert_completed(&rig.retired(copied()), Outcome::Read(10));
+    }
+
+    fn bind_local_slot(services: &Services, length: u64) -> (SlotRef, IpcBufferRef) {
+        let slot = services.local_slots.propose(LOCAL_PEER, length).unwrap();
+        let (slot_ref, range) = (slot.slot_ref(), slot.range());
+        services.local_slots.bind(slot);
+        (slot_ref, range)
+    }
+
+    fn local_rig(services: Services, slot_ref: SlotRef, capacity: u64) -> Rig<GetOperation> {
+        let (permit, credit) = services.admission.admit_get(SESSION).unwrap();
+        let request = GetIpcRequest::new(object_id(b"key"), capacity, CopySpec::Auto);
+        Rig::new(operation(1), services, GetOperation::step, |ctx| {
+            let get =
+                GetOperation::start(operation(1), &request, Some(slot_ref), permit, credit, ctx)
+                    .expect("local GET starts");
+            (get, false)
+        })
+    }
+
+    #[test]
+    fn copying_local_publishes_slot_without_manager_or_staging_and_releases_on_copy_done() {
+        let services = Services::with_local(1, true);
+        let (slot_ref, slot_range) = bind_local_slot(&services, 40);
+        assert_eq!(slot_range.region_id(), LOCAL_REGION);
+        assert_eq!(slot_range.length(), 40);
+
+        let mut rig = local_rig(services, slot_ref, 40);
+        assert!(!rig.retired);
+        assert!(matches!(
+            &rig.started[..],
+            [Effect::Reply(ConnectorReply::FromStore(range))] if *range == slot_range
+        ));
+        assert_eq!(rig.services.acquire_seq.next(), Some(AcquireSeqNum::new(1)));
+        assert_eq!(rig.services.admission.completion_credits_in_use(), 0);
+        assert!(staging_is_free(&rig.services.staging));
+        assert_eq!(rig.services.admission.active_operations(), 1);
+
+        rig.services.local_slots.authorize_release(slot_ref);
+        assert_eq!(rig.services.local_counts().allocated_bytes, 64);
+
+        let effects = rig.retired(Event::CopyDone(CopyOutcome::Success));
+        assert_completed(&effects, Outcome::Read(40));
+        assert_eq!(effects.len(), 1);
+        assert_eq!(rig.services.local_counts().allocated_bytes, 0);
+        let services = rig.services;
+        drop(rig.op);
+        assert_eq!(services.admission.active_operations(), 0);
+
+        for (copy, expected) in [
+            (
+                CopyOutcome::Failed(CopyError::CallbackFailed),
+                Outcome::CopyFailed(CopyError::CallbackFailed),
+            ),
+            (CopyOutcome::NotStarted, Outcome::CopyNotStarted),
+            (CopyOutcome::ConnectorExited, Outcome::Aborted),
+        ] {
+            let services = Services::with_local(1, true);
+            let (slot_ref, _) = bind_local_slot(&services, 40);
+            let mut rig = local_rig(services, slot_ref, 40);
+            rig.services.local_slots.authorize_release(slot_ref);
+            assert_eq!(rig.services.local_counts().allocated_bytes, 64);
+
+            let effects = rig.retired(Event::CopyDone(copy));
+            assert_completed(&effects, expected);
+            assert_eq!(effects.len(), 1);
+            assert_eq!(rig.services.local_counts().allocated_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn copying_local_buffer_too_small_returns_required_length_without_pinning() {
+        let services = Services::with_local(1, true);
+        let (slot_ref, _) = bind_local_slot(&services, 40);
+        let (permit, credit) = services.admission.admit_get(SESSION).unwrap();
+        let request = GetIpcRequest::new(object_id(b"key"), 39, CopySpec::Auto);
+
+        let (result, effects) = services.run(operation(1), |ctx| {
+            GetOperation::start(operation(1), &request, Some(slot_ref), permit, credit, ctx)
+        });
+        assert_eq!(result.unwrap_err(), Outcome::BufferTooSmall(40));
+        assert!(effects.is_empty());
+        assert_eq!(services.admission.active_operations(), 0);
+        assert_eq!(services.admission.completion_credits_in_use(), 0);
+        assert_eq!(services.acquire_seq.next(), Some(AcquireSeqNum::new(1)));
+
+        services.local_slots.authorize_release(slot_ref);
+        assert_eq!(services.local_counts().allocated_bytes, 0);
+    }
+
+    #[test]
+    fn copying_local_falls_back_to_start_get_on_miss() {
+        let services = Services::with_local(1, true);
+        let (released_ref, _) = bind_local_slot(&services, 40);
+        services.local_slots.authorize_release(released_ref);
+
+        let rig = local_rig(services, released_ref, 40);
+        assert!(matches!(
+            &rig.started[..],
+            [Effect::Manager(ManagerRequest::StartGet(request))]
+                if request.acquire_seq_num() == AcquireSeqNum::new(1)
+                    && request.destination_capacity() == 40
+        ));
+        assert_eq!(rig.services.admission.completion_credits_in_use(), 1);
+
+        let services = Services::with_local(1, true);
+        let (bound_ref, _) = bind_local_slot(&services, 40);
+        let wrong_generation = SlotRef::new(
+            bound_ref.segment_ref(),
+            bound_ref.pool_epoch(),
+            bound_ref.allocation_serial().checked_next().unwrap(),
+        );
+        let rig = local_rig(services, wrong_generation, 40);
+        assert!(matches!(
+            &rig.started[..],
+            [Effect::Manager(ManagerRequest::StartGet(_))]
+        ));
+    }
+
+    #[test]
+    fn copying_local_ignores_teardown_and_manager_loss_until_copy_done() {
+        let services = Services::with_local(1, true);
+        let (slot_ref, _) = bind_local_slot(&services, 40);
+        let mut rig = local_rig(services, slot_ref, 40);
+        rig.services.local_slots.authorize_release(slot_ref);
+
+        assert!(rig.active(Event::SessionTeardown).is_empty());
+        assert_eq!(rig.services.local_counts().allocated_bytes, 64);
+        let effects = rig.retired(Event::CopyDone(CopyOutcome::ConnectorExited));
+        assert_completed(&effects, Outcome::Aborted);
+        assert_eq!(rig.services.local_counts().allocated_bytes, 0);
+
+        let services = Services::with_local(1, true);
+        let (slot_ref, _) = bind_local_slot(&services, 40);
+        let mut rig = local_rig(services, slot_ref, 40);
+        rig.services.local_slots.authorize_release(slot_ref);
+
+        assert!(rig.active(Event::ManagerSessionLost).is_empty());
+        assert_eq!(rig.services.local_counts().allocated_bytes, 64);
+        let effects = rig.retired(Event::CopyDone(CopyOutcome::Success));
+        assert_completed(&effects, Outcome::Read(40));
+        assert_eq!(rig.services.local_counts().allocated_bytes, 0);
     }
 }

@@ -14,10 +14,10 @@ use std::sync::Arc;
 
 use nixl_store_types::internal::{
     AbortPutRequest, AbortPutResponse, ClearRequest, ClearResponse, CommitRequest, CommitResponse,
-    CompletionKind, CompletionRecord, IpcBufferRef, ObjectId, RequestSeq, RpcSessionId,
-    SizeQueryRequest, SizeQueryResponse, SlotBufferRef, StableMetadataQueryRequest,
-    StableMetadataQueryResponse, StartGetRequest, StartGetResponse, StartPutRequest,
-    StartPutResponse, WriteFailed,
+    CompletionKind, CompletionRecord, IpcBufferRef, ObjectId, ReadFenceInstalled,
+    ReadFenceResolved, RequestSeq, RpcSessionId, SizeQueryRequest, SizeQueryResponse,
+    SlotBufferRef, StableMetadataQueryRequest, StableMetadataQueryResponse, StartGetRequest,
+    StartGetResponse, StartPutRequest, StartPutResponse, WriteFailed,
 };
 use thiserror::Error;
 
@@ -197,20 +197,24 @@ pub trait ManagerPort: std::fmt::Debug + Send + Sync + 'static {
     ) -> Result<Arc<dyn ManagerReservation>, EnqueueError>;
 }
 
+/// Identifies the operation and shard that receive a transfer or fence result.
+#[derive(Clone, Copy, Debug)]
+pub struct TransferResultRoute {
+    /// The originating shard's mailbox index in the engine's router.
+    pub(super) shard: usize,
+    pub operation: OperationRef,
+}
+
 /// The transfer engine, as the shards see it.
 pub trait TransferPort: std::fmt::Debug + Send + Sync + 'static {
-    /// Hands `plan` to the engine.
-    ///
-    /// The result must come back through the router as an event for
-    /// `operation`.
-    fn submit(&self, operation: OperationRef, plan: TransferPlan);
+    /// Hands `plan` to the engine and sends its result to `route`.
+    fn submit(&self, route: TransferResultRoute, plan: TransferPlan);
 
     /// Stops new transfers to `peer`'s endpoint. A write already posted may
     /// still land.
     ///
-    /// The result must come back through the router as an `Event::FenceResult`
-    /// for `operation`.
-    fn fence(&self, operation: OperationRef, peer: ResolvedPeer);
+    /// Sends the result to `route` as an `Event::FenceResult`.
+    fn fence(&self, route: TransferResultRoute, peer: ResolvedPeer);
 }
 
 /// Everything a shard sends its steps' effects to.
@@ -222,4 +226,15 @@ pub struct OutputChannels {
     pub manager: Arc<dyn ManagerPort>,
     /// The transfer engine.
     pub transfers: Arc<dyn TransferPort>,
+}
+
+/// Replies to a Manager `InstallReadFence` request.
+pub trait InstallFenceResponder: std::fmt::Debug + Send {
+    fn respond(self: Box<Self>, response: ReadFenceInstalled);
+    fn reject(self: Box<Self>, reason: &str);
+}
+
+/// Replies to a Manager `ResolveReadFence` request.
+pub trait ResolveFenceResponder: std::fmt::Debug + Send {
+    fn respond(self: Box<Self>, response: ReadFenceResolved);
 }

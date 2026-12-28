@@ -6,14 +6,14 @@ mod common;
 use nixl_store_allocator::SlotClassLayout;
 use nixl_store_nsclient::{
     AllocatorConfig, ClientSlotLayout, CoreError, NsClientConfig, RegionConfig, SegmentConfig,
-    SegmentSlotLayout, SlotGeometry, SlotIndexRange,
+    SegmentSlotLayout, SlotGeometry,
 };
 use nixl_store_types::internal::{
     AllocationAuthority, AllocationConstraints, RegionId, SegmentId, SizeClassId, SlotIndex,
 };
 use proptest::prelude::*;
 
-const LOCAL_FIRST: u64 = SlotIndex::FIRST_LOCAL.get();
+const LOCAL_FIRST: u64 = 0;
 
 fn class(
     first: u64,
@@ -106,8 +106,6 @@ fn complete_config(
         ],
         ClientSlotLayout::try_new(vec![SegmentSlotLayout::new(
             segment_id(10, AllocationAuthority::NsClient),
-            SlotIndexRange::try_new(SlotIndex::new(LOCAL_FIRST), local_count * local_class_count)
-                .unwrap(),
             local_classes,
         )])
         .unwrap(),
@@ -163,31 +161,12 @@ proptest! {
     }
 
     #[test]
-    fn mutating_complete_assigned_ranges_to_overlap_is_rejected_even_with_disjoint_classes(
-        count in 1_u64..=16,
-        gap in 1_u64..=16,
-    ) {
-        let second_first = LOCAL_FIRST + 2 * count + gap;
-        let initial_local = SegmentSlotLayout::new(
-            segment_id(10, AllocationAuthority::NsClient), SlotIndexRange::try_new(SlotIndex::new(LOCAL_FIRST), count).unwrap(),
-            vec![(SizeClassId::new(1), class(LOCAL_FIRST, count, 1, 0, 1, count))],
+    fn separate_segments_can_use_the_same_private_indices(count in 1_u64..=16) {
+        let layout = |id| SegmentSlotLayout::new(
+            segment_id(id, AllocationAuthority::NsClient),
+            vec![(SizeClassId::new(1), class(0, count, 1, 0, 1, count))],
         );
-        let second = SegmentSlotLayout::new(
-            segment_id(20, AllocationAuthority::NsClient), SlotIndexRange::try_new(SlotIndex::new(second_first), count).unwrap(),
-            vec![(SizeClassId::new(1), class(second_first, count, 1, 0, 1, count))],
-        );
-        prop_assert!(!initial_local.range().overlaps(second.range()));
-        prop_assert!(ClientSlotLayout::try_new(vec![initial_local.clone(), second.clone()]).is_ok());
-        let first = SegmentSlotLayout::new(
-            initial_local.segment_id(),
-            SlotIndexRange::try_new(SlotIndex::new(LOCAL_FIRST), 2 * count + gap + count).unwrap(),
-            initial_local.classes().to_vec(),
-        );
-        prop_assert!(first.range().overlaps(second.range()));
-        prop_assert!(matches!(
-            ClientSlotLayout::try_new(vec![first, second]),
-            Err(CoreError::OverlappingSlotRanges)
-        ));
+        prop_assert!(ClientSlotLayout::try_new(vec![layout(10), layout(20)]).is_ok());
     }
 
     #[test]
@@ -201,10 +180,7 @@ proptest! {
             staging,
             vec![(SizeClassId::new(1), class(0, 1, 1, 0, 1, 1))],
             vec![segment(10, data, AllocationAuthority::NsClient, actual_length)],
-            ClientSlotLayout::try_new(vec![SegmentSlotLayout::new(
-                segment_id(10, AllocationAuthority::NsClient), SlotIndexRange::try_new(SlotIndex::new(LOCAL_FIRST), count).unwrap(),
-                vec![(SizeClassId::new(1), padded)],
-            )]).unwrap(),
+            ClientSlotLayout::try_new(vec![SegmentSlotLayout::new(segment_id(10, AllocationAuthority::NsClient), vec![(SizeClassId::new(1), padded)])]).unwrap(),
         );
         prop_assert!(matches!(
             config,
@@ -250,10 +226,7 @@ proptest! {
             vec![SegmentConfig::try_new(
                 segment_id(10, AllocationAuthority::NsClient), data,
                 AllocationConstraints::new(minimum, maximum, alignment), region_length).unwrap()],
-            ClientSlotLayout::try_new(vec![SegmentSlotLayout::new(
-                segment_id(10, AllocationAuthority::NsClient), SlotIndexRange::try_new(SlotIndex::new(LOCAL_FIRST), 4).unwrap(),
-                classes,
-            )]).unwrap(),
+            ClientSlotLayout::try_new(vec![SegmentSlotLayout::new(segment_id(10, AllocationAuthority::NsClient), classes)]).unwrap(),
         );
         let aligned = [small_offset, small_stride, large_offset, large_stride]
             .iter()

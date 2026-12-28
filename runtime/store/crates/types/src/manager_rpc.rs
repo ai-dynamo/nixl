@@ -11,10 +11,10 @@ use thiserror::Error;
 mod messages;
 pub use messages::*;
 
-pub const PROTOCOL_VERSION: internal::ProtocolVersion = internal::ProtocolVersion::new(1);
+pub const PROTOCOL_VERSION: internal::ProtocolVersion = internal::ProtocolVersion::new(2);
 
 pub mod wire {
-    include!(concat!(env!("OUT_DIR"), "/nixl.store.manager.v1.rs"));
+    include!(concat!(env!("OUT_DIR"), "/nixl.store.manager.v2.rs"));
 }
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -304,9 +304,12 @@ mod tests {
             None,
             Some(wire::SlotRef {
                 peer_id: 17,
-                slot_index: 0,
                 pool_epoch: 3,
-                slot_generation: u64::MAX,
+                segment_id: Some(wire::SegmentId {
+                    id: 5,
+                    allocation_authority: wire::AllocationAuthority::Manager as i32,
+                }),
+                allocation_serial: u64::MAX,
             }),
         ] {
             let allocated = slot_ref.is_some();
@@ -321,9 +324,8 @@ mod tests {
                 ));
                 let slot = request.slot_ref().unwrap();
                 assert_eq!(slot.slot_id().peer_id().get(), 17);
-                assert_eq!(slot.slot_id().slot_index().get(), 0);
                 assert_eq!(slot.pool_epoch().get(), 3);
-                assert_eq!(slot.slot_generation().get(), u64::MAX);
+                assert_eq!(slot.allocation_serial().get(), u64::MAX);
             } else {
                 assert!(matches!(
                     request,

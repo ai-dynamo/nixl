@@ -34,9 +34,12 @@ fn probe(own: &Connector) -> (Arc<Probe>, mpsc::Receiver<Observation>) {
     )
 }
 fn callback(probe: Arc<Probe>) -> CopyMode {
-    CopyMode::Callback(Arc::new(move |source, destination| {
+    CopyMode::Callback(Arc::new(move |source, mut destination| {
         let _keep = &probe;
-        destination.copy_from_slice(source);
+        destination
+            .as_mut_slice()
+            .unwrap()
+            .copy_from_slice(source.as_slice().unwrap());
         Ok(())
     }))
 }
@@ -51,6 +54,7 @@ fn buffer(context: Arc<dyn Send + Sync>) -> BatchBuffer {
     BatchBuffer {
         address: b"vv".as_ptr().cast_mut(),
         length: 1,
+        device: MemoryType::CpuDram,
         context,
     }
 }
@@ -128,9 +132,18 @@ fn rejected_contexts_and_unused_copy_captures_are_isolated() {
                 };
                 return Ok(vec![
                     // SAFETY: rejected ranges are never accessed; other bytes are static.
-                    unsafe { own.submit_put_with(key, address, length, context, mode) }
-                        .wait()
-                        .unwrap(),
+                    unsafe {
+                        own.submit_put_with(
+                            key,
+                            address,
+                            length,
+                            MemoryType::CpuDram,
+                            context,
+                            mode,
+                        )
+                    }
+                    .wait()
+                    .unwrap(),
                 ]);
             }
             let mut keys: Vec<&[u8]> = vec![b"bad", b"good"];
@@ -175,13 +188,16 @@ fn rejected_contexts_and_unused_copy_captures_are_isolated() {
                     struct Unregister(Connector);
                     impl Drop for Unregister {
                         fn drop(&mut self) {
-                            self.0.register_auto_copy(None).unwrap();
+                            self.0
+                                .register_copy_fn(MemoryType::CpuDram, MemoryType::CpuDram, None)
+                                .unwrap();
                         }
                     }
                     let CopyMode::Callback(function) = mode else {
                         unreachable!()
                     };
-                    own.register_auto_copy(Some(function)).unwrap();
+                    own.register_copy_fn(MemoryType::CpuDram, MemoryType::CpuDram, Some(function))
+                        .unwrap();
                     mode = CopyMode::Auto;
                     keys.pop();
                     buffers.pop();
@@ -260,9 +276,16 @@ pub(super) fn check_entry(own: &Connector) {
             unsafe {
                 match case {
                     "single-context" | "single-mode" => assert_eq!(
-                        own.submit_put_with(b"nested", b"v".as_ptr(), 1, context, mode)
-                            .wait()
-                            .unwrap(),
+                        own.submit_put_with(
+                            b"nested",
+                            b"v".as_ptr(),
+                            1,
+                            MemoryType::CpuDram,
+                            context,
+                            mode
+                        )
+                        .wait()
+                        .unwrap(),
                         ItemResult::Local(LocalFailure::Reentry)
                     ),
                     "batch-context" | "batch-mode" => assert_eq!(

@@ -2,13 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Adapter between TCP queues and ManagerService.
-//! Each incoming request queue has one worker. All outgoing client replies and
-//! Manager-initiated requests (`InstallReadFence`, `ResolveReadFence`,
-//! `ReleaseAuthorization`) flow through an unbounded business MPSC into the
-//! single outbound/response thread, which also consumes peer replies from
-//! `ResponseQueue` without a mutex on outbound state. Losing a registered
-//! connection stops the whole service until restarted; no peer memory is
-//! reclaimed.
+//! Each incoming request queue has one worker. `SizeQuery` and
+//! `StableMetadataQuery` replies go directly to TCP. The outbound actor receives
+//! other replies and Manager-initiated requests over an unbounded business MPSC.
+//! It also consumes peer replies from `ResponseQueue` and owns outbound business
+//! state. Losing a registered connection stops the whole service until restarted.
+//! Peer memory is left allocated.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -31,8 +30,7 @@ use crate::rpc::tcp::{
     RequestCredit, RequestId, Responder, ResponseQueue, Rpc, RpcClient, RpcConfig, RpcError,
 };
 use crate::rpc::{ClientMessageHandler, RequestContext};
-use crate::service::{ManagerError, ManagerService};
-use crate::slot_table::SlotTableError;
+use crate::service::ManagerService;
 
 pub use crate::placement::PlacementPolicy;
 pub use crate::service::{GlobalSlotLayout, ManagerConfig};
@@ -67,16 +65,12 @@ impl Manager {
         let rpc_client = rpc.client();
         let address = rpc.start().map_err(io::Error::other)?;
         let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
-        let (failure, _) = watch::channel(None);
-        let shared = Arc::new(Shared {
+        let shared = Arc::new(Shared::new(
             service,
-            identifier_limits: business_config.identifier_limits,
-            rpc: Mutex::new(rpc),
-            provisional: Mutex::new(HashMap::new()),
+            business_config.identifier_limits,
+            rpc,
             outbound_tx,
-            stopping: AtomicBool::new(false),
-            failure,
-        });
+        ));
         let mut manager = Self {
             shared,
             workers: Vec::new(),
@@ -158,6 +152,23 @@ impl Drop for Manager {
 }
 
 impl Shared {
+    fn new(
+        service: ManagerService<128>,
+        identifier_limits: IdentifierLimits,
+        rpc: Rpc,
+        outbound_tx: mpsc::UnboundedSender<OutboundEvent>,
+    ) -> Self {
+        Self {
+            service,
+            identifier_limits,
+            rpc: Mutex::new(rpc),
+            provisional: Mutex::new(HashMap::new()),
+            outbound_tx,
+            stopping: AtomicBool::new(false),
+            failure: watch::channel(None).0,
+        }
+    }
+
     /// Records the first fatal error, signals shutdown, and closes TCP.
     fn fail(&self, reason: String, request_id: Option<RequestId>) {
         if self.stopping.swap(true, Ordering::AcqRel) {
@@ -212,15 +223,16 @@ impl Shared {
         send_err.map(|()| value)
     }
 
-    /// Decodes a wire request, runs `handle`, encodes its response, and queues
-    /// the typed reply on `outbound_tx`.
+    /// Decodes the request, runs the handler, and passes the result to the reply path.
     fn dispatch<WireReq, WireResp, DomainReq, DomainResp, Err>(
-        &self,
         request: IncomingRequest<WireReq, WireResp>,
         decode: impl FnOnce(WireReq) -> Result<DomainReq, Err>,
         handle: impl FnOnce(RequestContext, DomainReq) -> DomainResp,
         encode: impl FnOnce(DomainResp) -> WireResp,
-        wrap: impl FnOnce(Responder<WireResp>, Result<WireResp, wire::GenericResponse>) -> PendingReply,
+        send: impl FnOnce(
+            Responder<WireResp>,
+            Result<WireResp, wire::GenericResponse>,
+        ) -> Result<(), String>,
     ) -> Result<(), String>
     where
         Err: std::fmt::Display,
@@ -229,7 +241,7 @@ impl Shared {
             Ok(domain) => Ok(encode(handle(request.request_id, domain))),
             Err(error) => Err(failure_response(error)),
         };
-        self.send_outbound(OutboundEvent::Reply(wrap(request.responder, reply)))
+        send(request.responder, reply)
     }
 
     /// Handles provisional peer registration on the TCP handshake path.
@@ -328,26 +340,30 @@ impl Shared {
             IncomingMessage::StartPut(request) => self.start_put(request),
             IncomingMessage::Commit(request) => self.commit(request),
             IncomingMessage::AbortPut(request) => self.abort_put(request),
-            IncomingMessage::StartGet(request) => self.dispatch(
+            IncomingMessage::StartGet(request) => Self::dispatch(
                 request,
                 |payload| convert::start_get_request_from_wire(payload, self.identifier_limits),
                 |ctx, domain| self.service.handle_start_get(ctx, domain),
                 convert::start_get_response_to_wire,
-                PendingReply::StartGet,
+                |responder, reply| {
+                    self.send_outbound(OutboundEvent::Reply(PendingReply::StartGet(
+                        responder, reply,
+                    )))
+                },
             ),
-            IncomingMessage::SizeQuery(request) => self.dispatch(
+            IncomingMessage::SizeQuery(request) => Self::dispatch(
                 request,
                 |payload| convert::size_query_request_from_wire(payload, self.identifier_limits),
                 |ctx, domain| self.service.handle_size_query(ctx, domain),
                 convert::size_query_response_to_wire,
-                PendingReply::SizeQuery,
+                finish_query_reply,
             ),
-            IncomingMessage::StableMetadataQuery(request) => self.dispatch(
+            IncomingMessage::StableMetadataQuery(request) => Self::dispatch(
                 request,
                 convert::stable_metadata_query_request_from_wire,
                 |ctx, domain| self.service.handle_stable_metadata_query(ctx, domain),
                 convert::stable_metadata_query_response_to_wire,
-                PendingReply::StableMetadataQuery,
+                finish_query_reply,
             ),
             IncomingMessage::Clear(request) => self.clear(request),
             IncomingMessage::Completion(request) => {
@@ -393,11 +409,6 @@ impl Shared {
                         request.responder,
                         Ok(success_response()),
                     ))),
-                    // The slot stays protected, but the allocator and slot
-                    // table disagree. Stop service rather than acknowledge.
-                    Err(error @ ManagerError::SlotTable(SlotTableError::QuarantineFailed)) => {
-                        Err(error.to_string())
-                    }
                     Err(error) => self.send_outbound(OutboundEvent::Reply(PendingReply::Generic(
                         request.responder,
                         Err(failure_response(error)),
@@ -653,6 +664,15 @@ fn finish_reply<T>(
     }
 }
 
+/// Sends a query reply that can overtake earlier outbound actions to the same
+/// peer because those actions cannot change how the peer uses the reply.
+fn finish_query_reply<T>(
+    responder: Responder<T>,
+    reply: Result<T, wire::GenericResponse>,
+) -> Result<(), String> {
+    finish_reply(responder, reply).map_err(|(reason, _)| reason)
+}
+
 /// Typed client reply sent through the outbound MPSC without heap allocation.
 enum PendingReply {
     StartPut(
@@ -670,14 +690,6 @@ enum PendingReply {
     StartGet(
         Responder<wire::StartGetResponse>,
         Result<wire::StartGetResponse, wire::GenericResponse>,
-    ),
-    SizeQuery(
-        Responder<wire::SizeQueryResponse>,
-        Result<wire::SizeQueryResponse, wire::GenericResponse>,
-    ),
-    StableMetadataQuery(
-        Responder<wire::StableMetadataQueryResponse>,
-        Result<wire::StableMetadataQueryResponse, wire::GenericResponse>,
     ),
     Clear(
         Responder<wire::ClearResponse>,
@@ -697,8 +709,6 @@ impl PendingReply {
             Self::Commit(r, reply) => finish_reply(r, reply),
             Self::AbortPut(r, reply) => finish_reply(r, reply),
             Self::StartGet(r, reply) => finish_reply(r, reply),
-            Self::SizeQuery(r, reply) => finish_reply(r, reply),
-            Self::StableMetadataQuery(r, reply) => finish_reply(r, reply),
             Self::Clear(r, reply) => finish_reply(r, reply),
             Self::Generic(r, reply) => finish_reply(r, reply),
         }
@@ -724,7 +734,7 @@ enum OutboundRequest {
     ReleaseAuthorization(ReleaseAuthorization),
 }
 
-/// Single-threaded owner of outbound client replies, parked responders,
+/// Single-threaded owner of actor-routed replies, parked responders,
 /// in-flight Manager-initiated request correlation, and wire-credit fallback
 /// queues. Fence lifecycle state lives in `SlotTable`, so this actor only
 /// enforces causal FIFO ordering and RPC wire credits.

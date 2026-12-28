@@ -5,7 +5,7 @@ mod common;
 use common::Peer;
 use nixl_store_nsconnector::{
     CompletionMetadata, CompletionStatus, Connector, GetDisposition, ItemResult, LocalFailure,
-    RefusalDetail,
+    MemoryType, RefusalDetail,
 };
 use std::{sync::Arc, time::Duration};
 #[test]
@@ -124,6 +124,7 @@ fn copies_progress_without_observation_and_ready_order_can_differ_from_request_o
             b"first",
             first_bytes.as_ptr(),
             first_bytes.len(),
+            MemoryType::CpuDram,
             first_bytes.clone(),
         )
     };
@@ -133,6 +134,7 @@ fn copies_progress_without_observation_and_ready_order_can_differ_from_request_o
             b"second",
             second_bytes.as_ptr(),
             second_bytes.len(),
+            MemoryType::CpuDram,
             second_bytes.clone(),
         )
     };
@@ -156,6 +158,7 @@ fn copies_progress_without_observation_and_ready_order_can_differ_from_request_o
             b"dropped",
             dropped_source.as_ptr(),
             dropped_source.len(),
+            MemoryType::CpuDram,
             dropped_source.clone(),
         )
     });
@@ -182,8 +185,15 @@ fn a_pinned_old_get_finishes_after_replace_and_clear() {
     let mut old = storage.lock().unwrap();
     // SAFETY: the context owns the destination even if this test unwinds.
     // Only the worker accesses its bytes until the handle proves readiness.
-    let read =
-        unsafe { connector.submit_get(b"pin", old.as_mut_ptr(), old.len(), storage.clone()) };
+    let read = unsafe {
+        connector.submit_get(
+            b"pin",
+            old.as_mut_ptr(),
+            old.len(),
+            MemoryType::CpuDram,
+            storage.clone(),
+        )
+    };
     while peer.event() != "PIN 2" {}
     assert_eq!(
         connector.upsert(b"pin", b"new").unwrap().status,
@@ -259,9 +269,25 @@ fn upsert_contention_and_commit_refusal_do_not_replace_a_valid_binding() {
     let one = Arc::new(b"one".to_vec());
     let two = Arc::new(b"two".to_vec());
     // SAFETY: both immutable source allocations remain owned until drain.
-    let first = unsafe { connector.submit_upsert(b"same", one.as_ptr(), one.len(), one.clone()) };
+    let first = unsafe {
+        connector.submit_upsert(
+            b"same",
+            one.as_ptr(),
+            one.len(),
+            MemoryType::CpuDram,
+            one.clone(),
+        )
+    };
     // SAFETY: `two` remains owned and immutable until the operations drain.
-    let second = unsafe { connector.submit_upsert(b"same", two.as_ptr(), two.len(), two.clone()) };
+    let second = unsafe {
+        connector.submit_upsert(
+            b"same",
+            two.as_ptr(),
+            two.len(),
+            MemoryType::CpuDram,
+            two.clone(),
+        )
+    };
     assert!(peer.event().starts_with("REQUEST 1 "));
     assert!(peer.event().starts_with("REQUEST 2 "));
     assert_eq!(
@@ -301,8 +327,15 @@ fn normal_drain_keeps_the_worker_for_a_late_grant() {
     let connector = Connector::connect(options).unwrap();
     let source = Arc::new(vec![0, 255, 9]);
     // SAFETY: source stays owned until the handle settles and drain completes.
-    let first =
-        unsafe { connector.submit_put(b"late", source.as_ptr(), source.len(), source.clone()) };
+    let first = unsafe {
+        connector.submit_put(
+            b"late",
+            source.as_ptr(),
+            source.len(),
+            MemoryType::CpuDram,
+            source.clone(),
+        )
+    };
     assert!(peer.event().starts_with("REQUEST 1 "));
     let undispatched = connector.clear(b"tail");
     let owner = connector.clone();
@@ -328,8 +361,15 @@ fn socket_failure_preserves_facts_before_grant_after_copy_and_after_terminal() {
     let connector = Connector::connect(peer.options()).unwrap();
     let source = Arc::new(vec![0, 255, 9]);
     // SAFETY: source remains owned through drain below.
-    let before =
-        unsafe { connector.submit_put(b"no-grant", source.as_ptr(), source.len(), source.clone()) };
+    let before = unsafe {
+        connector.submit_put(
+            b"no-grant",
+            source.as_ptr(),
+            source.len(),
+            MemoryType::CpuDram,
+            source.clone(),
+        )
+    };
     assert!(peer.event().starts_with("REQUEST 1 "));
     peer.command("break");
     assert_eq!(
@@ -351,6 +391,7 @@ fn socket_failure_preserves_facts_before_grant_after_copy_and_after_terminal() {
                 b"seed",
                 destination.as_mut_ptr(),
                 destination.len(),
+                MemoryType::CpuDram,
                 storage.clone(),
             )
         };

@@ -3,8 +3,9 @@
 
 use super::*;
 use nixl_store_types::internal::{
-    CapacityReport, CapacityReportSeq, ProtocolVersion, SegmentCapacity, SizeClassCapacity,
+    CapacityReport, CapacityReportSeq, SegmentCapacity, SizeClassCapacity,
 };
+use nixl_store_types::manager_rpc::PROTOCOL_VERSION;
 
 pub(super) const REMOTE_AGENT: &str = "nsclient-agent";
 
@@ -94,7 +95,7 @@ pub(super) fn segment_with_total(
 }
 
 pub(super) fn registration(segments: Vec<SegmentInfo>) -> RegisterRequest {
-    RegisterRequest::new(ProtocolVersion::new(1), segments, vec![9, 8, 7])
+    RegisterRequest::new(PROTOCOL_VERSION, segments, vec![9, 8, 7])
 }
 
 pub(super) fn local_registration() -> RegisterRequest {

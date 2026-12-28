@@ -19,7 +19,7 @@
 
 use crate::ids::{
     AcquireSeqNum, CapacityReportSeq, ObjectId, PeerId, PoolEpoch, RegionId, RequestSeq,
-    ResponseAckSeq, RpcSessionId, SegmentId, SegmentRef, SlotIndex, SlotRef,
+    ResponseAckSeq, RpcSessionId, SegmentId, SegmentRef, SlotRef,
 };
 use crate::ipc::TransferError;
 
@@ -179,7 +179,6 @@ pub struct SegmentInfo {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SlotBufferRef {
     slot_ref: SlotRef,
-    segment_id: SegmentId,
     offset: u64,
     length: u64,
 }
@@ -264,8 +263,6 @@ pub struct LocalSlotProposal {
 pub enum InvalidLocalProposal {
     /// The segment is not allocated by the NSClient.
     NotNsClientSegment,
-    /// The slot index lies in the Manager's half of the peer's index space.
-    BelowFirstLocal,
     /// `offset + length` does not fit in `u64`.
     RangeOverflow,
     /// The slot is shorter than the value.
@@ -381,13 +378,7 @@ pub struct ClearRequest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ClearResponse {
     Completed,
-    InvalidateLocally {
-        object_id: ObjectId,
-        slot_ref: SlotRef,
-    },
-    Rejected {
-        error: ClearRpcError,
-    },
+    Rejected { error: ClearRpcError },
 }
 
 /// Manager to slot owner: stop local reads of a published Local binding, so
@@ -716,17 +707,13 @@ impl StartPutRequest {
 }
 
 impl LocalSlotProposal {
-    /// Checks that `buffer` names a slot of an NSClient-allocated segment, in
-    /// the Local half of the index space, with a representable range.
+    /// Checks that the buffer names an NSClient segment and a representable range.
     pub const fn new(buffer: SlotBufferRef) -> Result<Self, InvalidLocalProposal> {
         if !matches!(
             buffer.segment_id().allocation_authority(),
             AllocationAuthority::NsClient
         ) {
             return Err(InvalidLocalProposal::NotNsClientSegment);
-        }
-        if buffer.slot_ref().slot_id().slot_index().get() < SlotIndex::FIRST_LOCAL.get() {
-            return Err(InvalidLocalProposal::BelowFirstLocal);
         }
         if buffer.offset().checked_add(buffer.length()).is_none() {
             return Err(InvalidLocalProposal::RangeOverflow);
@@ -1165,10 +1152,9 @@ impl RejoinRequest {
 }
 
 impl SlotBufferRef {
-    pub const fn new(slot_ref: SlotRef, segment_id: SegmentId, offset: u64, length: u64) -> Self {
+    pub const fn new(slot_ref: SlotRef, offset: u64, length: u64) -> Self {
         Self {
             slot_ref,
-            segment_id,
             offset,
             length,
         }
@@ -1179,12 +1165,12 @@ impl SlotBufferRef {
     }
 
     pub const fn segment_id(self) -> SegmentId {
-        self.segment_id
+        self.slot_ref.segment_ref().segment_id()
     }
 
     /// Returns the peer and segment that hold the buffer.
     pub const fn segment_ref(self) -> SegmentRef {
-        SegmentRef::new(self.slot_ref.slot_id().peer_id(), self.segment_id)
+        self.slot_ref.segment_ref()
     }
 
     /// Returns the pool epoch the buffer was placed under.

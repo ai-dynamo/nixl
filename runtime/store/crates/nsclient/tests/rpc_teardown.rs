@@ -24,11 +24,11 @@ use nixl_store_nsclient::orchestration::{
 use nixl_store_rpc::{FrameReader, OutgoingFrame, receive_frame, send_frame};
 use nixl_store_types::api::{CopySpec, IdentifierLimits, Key, MemoryType, Namespace};
 use nixl_store_types::internal::{
-    AbortPutResponse, AllocationAuthority, GetIpcRequest, IpcOperationId, IpcSessionId,
-    MemoryType as RpcMemoryType, NixlRemoteDescriptor, ObjectId, PeerId, Placement, PoolEpoch,
-    PutIpcRequest, PutRequestKind, RegionId, RpcSessionId, SegmentId, SizeClassId, SlotBufferRef,
-    SlotGeneration, SlotId, SlotIndex, SlotRef, StableMetadataQueryResponse, StableSegmentMetadata,
-    StartGetResponse, StartPutResponse, TransferError,
+    AbortPutResponse, AllocationAuthority, AllocationSerial, GetIpcRequest, IpcOperationId,
+    IpcSessionId, MemoryType as RpcMemoryType, NixlRemoteDescriptor, ObjectId, PeerId, Placement,
+    PoolEpoch, PutIpcRequest, PutRequestKind, RegionId, RpcSessionId, SegmentId, SegmentRef,
+    SizeClassId, SlotBufferRef, SlotIndex, SlotRef, StableMetadataQueryResponse,
+    StableSegmentMetadata, StartGetResponse, StartPutResponse, TransferError,
 };
 use nixl_store_types::manager_rpc::{self as convert, wire};
 use tokio::net::TcpStream;
@@ -97,14 +97,16 @@ fn object() -> ObjectId {
     )
 }
 
-fn buffer(index: u64) -> SlotBufferRef {
+fn buffer(serial: u64) -> SlotBufferRef {
     SlotBufferRef::new(
         SlotRef::new(
-            SlotId::new(PeerId::new(29), SlotIndex::new(index)),
+            SegmentRef::new(
+                PeerId::new(29),
+                SegmentId::try_new(1, AllocationAuthority::Manager).unwrap(),
+            ),
             PoolEpoch::INITIAL,
-            SlotGeneration::INITIAL,
+            AllocationSerial::new(serial),
         ),
-        SegmentId::try_new(1, AllocationAuthority::Manager).unwrap(),
         0,
         16,
     )
@@ -162,7 +164,12 @@ impl Harness {
             move || Ok(backend),
         )
         .unwrap();
-        connection.attach_router(orchestrator.router()).unwrap();
+        connection
+            .attach_router(
+                orchestrator.router(),
+                Arc::clone(orchestrator.local_slots()),
+            )
+            .unwrap();
         orchestrator
             .open_session(CONNECTOR_SESSION, object().namespace().clone(), LIMITS)
             .unwrap();
@@ -315,6 +322,15 @@ async fn assert_shutdown_waits(future: impl Future) {
     );
 }
 
+/// Shuts the connection down while the fake Manager's stream is still open, so
+/// the test never causes a disconnect. Shutdown stops the RPC worker without
+/// recording a failure, so any failure seen here happened during the test.
+fn shut_down_without_failure(connection: &mut ManagerConnection, stream: TcpStream) {
+    connection.shutdown().unwrap();
+    assert_eq!(*connection.failure().borrow(), None);
+    drop(stream);
+}
+
 fn assert_completion(request: &wire::Message, acquire_sequence: u64) {
     let Some(wire::message::Payload::Completion(completion)) = &request.payload else {
         panic!("expected Completion, got {request:?}");
@@ -327,7 +343,7 @@ fn assert_completion(request: &wire::Message, acquire_sequence: u64) {
 #[test]
 fn teardown_waits_for_get_acquisition_and_completion_acknowledgement() {
     let (peer, mut connection, stream) = connect();
-    peer.runtime.block_on(async {
+    let stream = peer.runtime.block_on(async {
         let mut test = Harness::new(&connection, stream);
         test.get();
         let request = test.next().await;
@@ -352,16 +368,16 @@ fn teardown_waits_for_get_acquisition_and_completion_acknowledgement() {
         tokio::time::timeout(TEST_TIMEOUT, shutdown).await.unwrap();
         drop(test.credits(2).await);
         test.assert_no_effects();
+        test.stream
     });
-    assert!(connection.failure().borrow().is_none());
-    connection.shutdown().unwrap();
+    shut_down_without_failure(&mut connection, stream);
 }
 
 #[test]
 fn teardown_during_metadata_keeps_exchange_and_completion_credits_independent() {
     for metadata_first in [true, false] {
         let (peer, mut connection, stream) = connect();
-        peer.runtime.block_on(async {
+        let stream = peer.runtime.block_on(async {
             let mut test = Harness::new(&connection, stream);
             test.get();
             let request = test.next().await;
@@ -407,9 +423,9 @@ fn teardown_during_metadata_keeps_exchange_and_completion_credits_independent() 
             }
             drop(test.credits(2).await);
             test.assert_no_effects();
+            test.stream
         });
-        assert!(connection.failure().borrow().is_none());
-        connection.shutdown().unwrap();
+        shut_down_without_failure(&mut connection, stream);
     }
 }
 
@@ -417,7 +433,7 @@ fn teardown_during_metadata_keeps_exchange_and_completion_credits_independent() 
 fn teardown_waits_for_put_or_update_placement_and_abort_response() {
     for kind in [PutRequestKind::Put, PutRequestKind::Upsert] {
         let (peer, mut connection, stream) = connect();
-        peer.runtime.block_on(async {
+        let stream = peer.runtime.block_on(async {
             let mut test = Harness::new(&connection, stream);
             test.put(kind);
             let request = test.next().await;
@@ -477,8 +493,8 @@ fn teardown_waits_for_put_or_update_placement_and_abort_response() {
             tokio::time::timeout(TEST_TIMEOUT, shutdown).await.unwrap();
             drop(test.credits(2).await);
             test.assert_no_effects();
+            test.stream
         });
-        assert!(connection.failure().borrow().is_none());
-        connection.shutdown().unwrap();
+        shut_down_without_failure(&mut connection, stream);
     }
 }

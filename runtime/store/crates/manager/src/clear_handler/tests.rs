@@ -5,8 +5,8 @@ use std::sync::{Arc, Barrier, OnceLock};
 
 use nixl_store_types::api::{IdentifierLimits, Key, Namespace};
 use nixl_store_types::internal::{
-    FenceOwner, FenceResolution, PeerId, PoolEpoch, ReadFenceKind, RequestSeq, ResolveReadFence,
-    RpcSessionId, SlotGeneration, SlotId, SlotIndex,
+    AllocationSerial, FenceOwner, FenceResolution, PeerId, PoolEpoch, ReadFenceKind, RequestSeq,
+    ResolveReadFence, RpcSessionId, SegmentId, SegmentRef,
 };
 
 use super::*;
@@ -25,9 +25,12 @@ fn object() -> ObjectId {
 
 fn slot(index: u64) -> SlotRef {
     SlotRef::new(
-        SlotId::new(OWNER, SlotIndex::new(index)),
+        SegmentRef::new(
+            OWNER,
+            SegmentId::try_new(1, AllocationAuthority::NsClient).unwrap(),
+        ),
         PoolEpoch::INITIAL,
-        SlotGeneration::INITIAL,
+        AllocationSerial::new(index + 1),
     )
 }
 

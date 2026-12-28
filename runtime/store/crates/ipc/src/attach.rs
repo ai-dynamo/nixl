@@ -31,7 +31,7 @@ use crate::liveness::{LivenessError, LivenessLock, PeerLiveness};
 use crate::{MemfdError, SealedMemfd, SharedMapping};
 
 /// Version of the IPC protocol. Every handshake message starts with it.
-pub const IPC_PROTOCOL_VERSION: u16 = 1;
+pub const IPC_PROTOCOL_VERSION: u16 = 2;
 
 /// Most regions that one Offer describes, so that its descriptors fit one
 /// `sendmsg`: one per region, the completion memfd and two eventfds.
@@ -737,13 +737,16 @@ mod tests {
 
     #[test]
     fn accept_rejects_another_protocol_version() {
-        let (error, reply) = accept_hello(&payload(IPC_PROTOCOL_VERSION + 1, &hello(4)), &[]);
-        assert!(matches!(error, HandshakeError::VersionMismatch { peer, .. }
-            if peer == IPC_PROTOCOL_VERSION + 1));
-        assert!(matches!(
-            reply,
-            Reply::Rejected(AttachRejection::ProtocolVersion)
-        ));
+        for version in [1, IPC_PROTOCOL_VERSION + 1] {
+            let (error, reply) = accept_hello(&payload(version, &hello(4)), &[]);
+            assert!(
+                matches!(error, HandshakeError::VersionMismatch { peer, .. } if peer == version)
+            );
+            assert!(matches!(
+                reply,
+                Reply::Rejected(AttachRejection::ProtocolVersion)
+            ));
+        }
     }
 
     #[test]

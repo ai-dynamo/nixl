@@ -4,6 +4,67 @@
 use super::*;
 
 #[test]
+fn queued_completions_split_at_record_and_frame_limits() {
+    let record = wire::CompletionRecord {
+        peer_id: 11,
+        acquire_seq_num: 1,
+    };
+    let session_id = RpcSessionId::new(17);
+    let exact = wire::Message {
+        session_id: session_id.get(),
+        sequence: 1,
+        payload: Some(wire::message::Payload::Completion(wire::CompletionNotif {
+            completions: vec![record; 2],
+        })),
+    }
+    .encoded_len();
+    for (maximum, expected_records) in [(exact, 2), (4096, MAX_COMPLETION_RECORDS)] {
+        let rpc = Rpc::new(RpcConfig::new("127.0.0.1:50333".parse().unwrap())).unwrap();
+        rpc.shared
+            .lock()
+            .install_session(Arc::new(Session { id: session_id }), maximum);
+        let client = rpc.client();
+        let mut previous = None;
+        for (index, credit) in client
+            .reserve_credits(session_id, expected_records + 1)
+            .unwrap()
+            .into_iter()
+            .enumerate()
+        {
+            let item = wire::CompletionRecord {
+                acquire_seq_num: index as u64 + 1,
+                ..record
+            };
+            let submitted = client
+                .queue_completion_record(credit, item, previous)
+                .unwrap();
+            if index == 0 || index == expected_records {
+                let CompletionSubmission::Queued(sequence) = submitted else {
+                    panic!("expected a new frame at record {index}");
+                };
+                previous = Some(sequence);
+            } else {
+                assert!(matches!(
+                    submitted,
+                    CompletionSubmission::Appended { sequence, .. } if Some(sequence) == previous
+                ));
+            }
+        }
+        let state = rpc.shared.lock();
+        assert_eq!(state.outgoing.len(), 2);
+        for (frame, length) in state.outgoing.iter().zip([expected_records, 1]) {
+            assert_eq!(frame.payload_bytes, frame.message.encoded_len());
+            assert!(frame.payload_bytes <= maximum);
+            let Some(wire::message::Payload::Completion(batch)) = frame.message.payload.as_ref()
+            else {
+                panic!("expected a completion request");
+            };
+            assert_eq!(batch.completions.len(), length);
+        }
+    }
+}
+
+#[test]
 fn an_unencodable_fallback_response_requests_disconnect() {
     // Such a small frame limit cannot fit registration's client_id. Exercise
     // the responder fallback directly, without starting a TCP connection.

@@ -1,6 +1,6 @@
 # NIXL Build Helper
 #
-# Jenkins CI helper container with SLURM client (scctl) and container tools.
+# Jenkins CI helper container with container tools.
 #
 # Usage:
 #   docker build -f .ci/dockerfiles/Dockerfile.build_helper -t nixl-build-helper .
@@ -37,21 +37,9 @@ RUN . /etc/os-release && \
     apt-get $NOTLS update && apt-get $NOTLS install -y --no-install-recommends ca-certificates
 
 RUN apt update && \
-    apt install -y sudo podman curl jq openssh-client git && \
+    apt install -y sudo podman curl jq git && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
-
-# Install scctl for slurm client management (x86_64 only, not available for ARM64)
-# Direct download: scctl's get-app.sh hardcodes urm.nvidia.com, which rejects anonymous reads.
-ARG SCCTL_VERSION=v0.14.1
-RUN if [ "$(uname -m)" = "x86_64" ]; then \
-        curl -fsSL --retry 5 -o /usr/local/bin/scctl \
-            "https://artifactory.nvidia.com/artifactory/sw-swx-lab-infra-generic-local/scctl/${SCCTL_VERSION}/scctl-linux-amd64" && \
-        chmod +x /usr/local/bin/scctl && \
-        scctl -v; \
-    else \
-        echo "INFO: Skipping scctl installation on $(uname -m) architecture (not available)"; \
-    fi
 
 # Create group and user in one RUN command to reduce layers
 RUN if ! getent group "${_GID}" > /dev/null 2>&1; then \

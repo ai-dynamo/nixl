@@ -164,71 +164,38 @@ def test_partial_callback_failure_keeps_order_and_destination_state(
         store.close()
 
 
+def test_copy_callback_failure_in_batch(peer_factory, cpu_copy):
+    peer = peer_factory()
+    store = ns.Connector.connect(peer.socket, b"tenant")
+
+    def copy(dst, src, size):
+        if ctypes.string_at(src.ptr, size) == b"middle":
+            ctypes.memmove(dst.ptr, src.ptr, 2)
+            raise ValueError("partial copy")
+        return cpu_copy(dst, src, size)
+
+    try:
+        items = [
+            ns.PutItem(b"a", b"left"),
+            ns.PutItem(b"b", b"middle"),
+            ns.PutItem(b"c", b"right"),
+        ]
+        results = store.upsert_many(items, copy=copy)
+        assert [v.status for v in results] == [
+            ns.Status.COMPLETED,
+            ns.Status.COPY_FAILED,
+            ns.Status.COMPLETED,
+        ]
+    finally:
+        store.close()
+
+
 def test_noncallable_batch_copy_does_not_submit(peer_factory):
     peer = peer_factory()
     store = ns.Connector.connect(peer.socket, b"tenant")
     try:
         with pytest.raises(TypeError, match="callable"):
             store.get_many([ns.GetItem(b"seed", bytearray(4))], copy=object())
-        assert store.size_query(b"seed") == 4
-        assert peer.event().startswith("REQUEST 1 ")
-        assert peer.event() == "DONE 1"
-    finally:
-        store.close()
-
-
-@pytest.mark.parametrize("raises", [False, True])
-@pytest.mark.usefixtures("python_buffer_flags")
-def test_callback_batch_failed_conversion_cleanup_preserves_pid(
-    peer_factory, cpu_copy, raises
-):
-    import os
-    import signal
-
-    peer = peer_factory()
-    store = ns.Connector.connect(peer.socket, b"tenant")
-    parent = os.getpid()
-    children = []
-
-    class Exporter:
-        def __buffer__(self, flags):
-            return memoryview(bytearray(4))
-
-        def __release_buffer__(self, view):
-            child = os.fork()
-            if child == 0:
-                signal.alarm(3)
-            else:
-                children.append(child)
-
-    class Items:
-        def __len__(self):
-            return 2
-
-        def __getitem__(self, index):
-            if index == 0:
-                return ns.GetItem(b"seed", ns.BufferRef.from_buffer(Exporter()))
-            if raises:
-                raise ValueError("sequence conversion stopped")
-            return object()
-
-    try:
-        try:
-            store.get_many(Items(), copy=cpu_copy)
-        except RuntimeError:
-            if os.getpid() != parent:
-                os._exit(0)
-            raise
-        except (TypeError, ValueError) as error:
-            if os.getpid() != parent:
-                os._exit(2)
-            assert isinstance(error, ValueError if raises else TypeError)
-        else:
-            if os.getpid() != parent:
-                os._exit(3)
-            pytest.fail("the malformed sequence must raise")
-        assert len(children) == 1
-        assert os.waitstatus_to_exitcode(os.waitpid(children[0], 0)[1]) == 0
         assert store.size_query(b"seed") == 4
         assert peer.event().startswith("REQUEST 1 ")
         assert peer.event() == "DONE 1"

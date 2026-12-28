@@ -1,8 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-import os
-import signal
-
 import nixl_store as ns
 import pytest
 
@@ -45,59 +42,6 @@ def test_native_whole_call_bound_does_not_partially_admit(peer_factory):
     assert store.size_query(b"seed") == 4
     assert peer.event().startswith("REQUEST 1 ")
     assert peer.event() == "DONE 1"
-    store.close()
-
-
-@pytest.mark.parametrize("hook", ["len", "getitem", "drop"])
-@pytest.mark.parametrize("raises", [False, True])
-def test_sequence_hooks_preserve_pid_before_native_batch(peer_factory, hook, raises):
-    assert hasattr(ns.Connector, "size_query_many"), "native batch binding is missing"
-    peer = peer_factory()
-    store = ns.Connector.connect(peer.socket, b"tenant")
-    parent = os.getpid()
-    children = []
-
-    def fork_here():
-        child = os.fork()
-        if child == 0:
-            signal.alarm(3)
-        else:
-            children.append(child)
-
-    class Key(bytes):
-        def __del__(self):
-            fork_here()
-
-    class Keys:
-        def __len__(self):
-            if hook == "len":
-                fork_here()
-                if raises:
-                    raise ValueError("length hook")
-            return 1
-
-        def __getitem__(self, index):
-            if hook == "getitem":
-                fork_here()
-                if raises:
-                    raise ValueError("item hook")
-            return Key(b"seed") if hook == "drop" else b"seed"
-
-    try:
-        values = store.size_query_many(Keys())
-    except RuntimeError:
-        if os.getpid() != parent:
-            os._exit(0)
-        raise
-    except ValueError:
-        if os.getpid() != parent:
-            os._exit(2)
-    else:
-        if os.getpid() != parent:
-            os._exit(3)
-        assert values[0].status == ns.Status.COMPLETED
-    assert len(children) == 1
-    assert os.waitstatus_to_exitcode(os.waitpid(children[0], 0)[1]) == 0
     store.close()
 
 

@@ -82,6 +82,13 @@ msrv_build_venv=$(realpath -m -- "${NIXL_STORE_BUILD_VENV:-$msrv_build_venv}")
 # Nested runner tests create their own build environments.
 unset NIXL_STORE_BUILD_VENV
 if ! "$msrv_build_venv/bin/python" -c 'import sys; sys.exit(sys.prefix == sys.base_prefix)' 2>/dev/null; then
+    # --clear deletes the directory's contents: only recreate an absent, empty or venv-like directory.
+    if [ -n "$(ls -A -- "$msrv_build_venv" 2>/dev/null)" ] \
+        && [ ! -e "$msrv_build_venv/pyvenv.cfg" ] \
+        && [ ! -e "$msrv_build_venv/bin/python" ] && [ ! -L "$msrv_build_venv/bin/python" ]; then
+        echo "Refusing to clear $msrv_build_venv: not a Python virtual environment" >&2
+        exit 1
+    fi
     "$msrv_python" -m venv --clear "$msrv_build_venv"
 fi
 export PIP_REQUIRE_VIRTUALENV=1

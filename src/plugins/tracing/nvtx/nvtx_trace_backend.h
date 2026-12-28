@@ -66,10 +66,10 @@ public:
               std::span<const Attribute> attrs) override;
 
     void
-    pushContext(const TraceIdentity &identity) override;
+    pushContext(const TraceIdentity &identity) noexcept override;
 
     void
-    popContext() override;
+    popContext() noexcept override;
 
     [[nodiscard]] std::string_view
     name() const noexcept override {

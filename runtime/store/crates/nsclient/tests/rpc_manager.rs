@@ -88,9 +88,12 @@ fn exchange_requests(
             object_id: clear.object_id.clone(),
             old_slot_ref: Some(wire::SlotRef {
                 peer_id: peer.peer_id.get(),
-                slot_index: 7,
+                allocation_serial: 7,
                 pool_epoch: 1,
-                slot_generation: 2,
+                segment_id: Some(wire::SegmentId {
+                    id: 1,
+                    allocation_authority: wire::AllocationAuthority::Nsclient as i32,
+                }),
             }),
             kind: wire::ReadFenceKind::Remove as i32,
         };
@@ -130,7 +133,7 @@ fn exchange_requests(
                 wire::ClearCompleted {},
             )),
         };
-        request.responder.respond(completed.clone()).unwrap();
+        request.responder.respond(completed).unwrap();
 
         let responses = manager.incoming_responses();
         let response = queue_result(|| responses.try_recv());

@@ -1,3 +1,4 @@
+use nixl_store_types::internal::AllocationSerial;
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
@@ -169,17 +170,26 @@ pub(super) fn encode_terminal(t: CompletionResult) -> Result<[u8; 64], Completio
     match (success, t.kind, t.metadata) {
         (true, CompletionKind::Put | CompletionKind::Upsert, CompletionMetadata::Placement(p)) => {
             let slot = p.slot_ref();
-            let id = slot.slot_id();
             let seg = p.segment_id();
             let authority =
                 u64::from(seg.allocation_authority() == AllocationAuthority::Manager) << 63;
+            if slot.segment_ref().peer_id().get() == 0
+                || slot.pool_epoch().get() == 0
+                || seg.get() == 0
+            {
+                return Err(CompletionError::Encoding);
+            }
+            let serial = slot.allocation_serial().get();
+            if serial == 0 {
+                return Err(CompletionError::Encoding);
+            }
             put64(
                 &mut bytes[8..],
                 &[
-                    id.peer_id().get(),
-                    id.slot_index().get(),
+                    slot.segment_ref().peer_id().get(),
+                    serial,
                     slot.pool_epoch().get(),
-                    slot.slot_generation().get(),
+                    0,
                     seg.get() | authority,
                     p.offset(),
                     p.length(),
@@ -245,13 +255,11 @@ pub(super) fn decode_terminal(bytes: [u8; 64]) -> Result<CompletionResult, Compl
                 };
                 let segment = SegmentId::try_new(segment & !(1 << 63), authority)
                     .map_err(|_| CompletionError::Encoding)?;
+                let segment_ref = SegmentRef::new(PeerId::new(get64(p, 0)), segment);
+                let epoch = PoolEpoch::new(get64(p, 2));
+                let slot_ref = SlotRef::new(segment_ref, epoch, AllocationSerial::new(get64(p, 1)));
                 CompletionMetadata::Placement(PlacementDescriptor::new(
-                    SlotRef::new(
-                        SlotId::new(PeerId::new(get64(p, 0)), SlotIndex::new(get64(p, 1))),
-                        PoolEpoch::new(get64(p, 2)),
-                        SlotGeneration::new(get64(p, 3)),
-                    ),
-                    segment,
+                    slot_ref,
                     get64(p, 5),
                     get64(p, 6),
                 ))
@@ -321,13 +329,12 @@ mod tests {
             assert_eq!(encode_copy(CopyOutcome::Failed(e)), expected);
             assert_eq!(decode_copy(expected).unwrap(), CopyOutcome::Failed(e));
         }
-        let placement = PlacementDescriptor::new(
-            SlotRef::new(
-                SlotId::new(PeerId::new(1), SlotIndex::new(2)),
-                PoolEpoch::new(3),
-                SlotGeneration::new(4),
-            ),
+        let segment = SegmentRef::new(
+            PeerId::new(1),
             SegmentId::try_new(5, AllocationAuthority::Manager).unwrap(),
+        );
+        let placement = PlacementDescriptor::new(
+            SlotRef::new(segment, PoolEpoch::new(3), AllocationSerial::new(2)),
             6,
             7,
         );
@@ -342,9 +349,42 @@ mod tests {
         for i in 0..7 {
             golden[8 + 8 * i] = i as u8 + 1;
         }
+        golden[32] = 0; // Reserved word.
         golden[47] = 128; // segment authority bit, preserved rather than get()'s masked ID
         assert_eq!(encode_terminal(result).unwrap(), golden);
         assert_eq!(decode_terminal(golden).unwrap(), result);
+
+        let mut v1_global = golden;
+        v1_global[32] = 4;
+        assert!(matches!(
+            decode_terminal(v1_global),
+            Err(CompletionError::Encoding)
+        ));
+
+        let local = SlotRef::new(
+            SegmentRef::new(
+                PeerId::new(1),
+                SegmentId::try_new(5, AllocationAuthority::NsClient).unwrap(),
+            ),
+            PoolEpoch::new(3),
+            AllocationSerial::new(4),
+        );
+        let local_result = CompletionResult {
+            metadata: CompletionMetadata::Placement(PlacementDescriptor::new(local, 6, 7)),
+            ..result
+        };
+        golden[16] = 4;
+        golden[47] = 0;
+        assert_eq!(encode_terminal(local_result).unwrap(), golden);
+        assert_eq!(decode_terminal(golden).unwrap(), local_result);
+
+        let mut v1_local = golden;
+        v1_local[16] = 2; // Physical index.
+        v1_local[32] = 4; // Per-slot generation.
+        assert!(matches!(
+            decode_terminal(v1_local),
+            Err(CompletionError::Encoding)
+        ));
     }
     #[test]
     fn buffer_decoding_rejects_empty_and_overflowing_ranges() {
