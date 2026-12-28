@@ -233,10 +233,10 @@ The watcher component provides automatic metadata invalidation across agents. Wh
 
 **How it works:**
 
-1. After a successful `fetchRemoteMD`, the etcd client calls `setupAgentWatcher(remote_agent, revision)` to create a persistent watcher on the remote agent's prefix key. The watcher starts at the revision right after the one the metadata was read at, so etcd replays a `DELETE` that happened between the read and the watcher's registration
-2. The watcher callback monitors for `DELETE` events, including several batched in one replayed response. When a delete is detected, the remote agent's name is added to an invalidation queue
-3. The agent's communication worker thread periodically processes the invalidation queue, calling `invalidateRemoteMD()` for each agent in the queue
-4. This removes the cached metadata and disconnects from that remote agent's backends
+1. After a successful `fetchRemoteMD`, the etcd client calls `setupAgentWatcher(remote_agent, revision)` to create a persistent watcher on the remote agent's prefix key. The watcher starts at the revision right after the one the metadata was read at, so etcd replays a `DELETE` that happened between the read and the watcher's registration.
+2. The watcher callback monitors for `DELETE` events, including several batched in one replayed response. When a delete is detected, the watcher callback posts an invalidation task to the shared metadata I/O thread.
+3. The invalidation task is processed by the shared metadata I/O thread by calling `invalidateRemoteMD()` for the agent specified in the task.
+4. This removes the cached metadata and disconnects from that remote agent's backends.
 
 **The result:** when a remote agent goes down (or explicitly invalidates its metadata), all agents that have fetched its metadata are automatically notified and discard the stale data. There is no need to poll for changes.
 

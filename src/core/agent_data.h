@@ -42,7 +42,7 @@ class nixlAgentData final : public nixlMetadataContext {
         const nixlAgentConfig config_;
         // Agent-owned metadata manager; always built (single metadata path).
         // It owns the pluggable backends, which own their own transport state
-        // (sockets/listener for P2P, client for ETCD) and share a dedicated 
+        // (sockets/listener for P2P, client for ETCD) and share a dedicated
         // I/O thread.
         nixlMDManager md_;
         nixlLock        lock;
