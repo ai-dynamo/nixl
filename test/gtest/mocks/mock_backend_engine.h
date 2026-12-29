@@ -75,6 +75,12 @@ public:
   }
 
   nixl_status_t
+  checkXferEvents(nixlBackendReqH *handle, nixl_xfer_entry_events_t &events) const override {
+      assert(sharedState > 0);
+      return gmock_backend_engine->checkXferEvents(handle, events);
+  }
+
+  nixl_status_t
   prepMemView(const nixl_remote_meta_dlist_t &dlist,
               nixlMemViewH &mvh,
               const nixl_opt_b_args_t *opt_args) const override {
