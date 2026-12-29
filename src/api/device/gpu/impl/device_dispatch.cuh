@@ -168,7 +168,10 @@ put(const memViewElem &src,
     } else if (execution_mode == exec_mode_t::PROXY) {
         status = proxy::put<level>(backend_src, backend_dst, size, channel_id, flags, xfer_status);
     } else if (execution_mode == exec_mode_t::GPUNETIO_DIRECT) {
-        return NIXL_ERR_NOT_SUPPORTED;
+        if (src_view->execution_mode != execution_mode) {
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        return gpunetio::put<level>(backend_src, backend_dst, size, channel_id, flags, xfer_status);
     } else {
         status = NIXL_ERR_INVALID_PARAM;
     }

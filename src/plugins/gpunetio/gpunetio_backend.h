@@ -154,6 +154,9 @@ public:
     recvRemoteAgentName(int oob_sock_client, std::string &remote_agent);
 
 private:
+    // Notification mechanism for native PUT QPs. BlueFlame is opt-in.
+    enum class doorbell_mode : uint8_t { sm_db, sm_bf };
+    doorbell_mode doorbellMode_ = doorbell_mode::sm_db;
     // Device GET QPs per peer, next to the host transfer and notification QPs.
     uint32_t nativeQpCount_ = 0;
     // Device GET channels; null when nativeQpCount_ is 0.

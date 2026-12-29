@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cstring>
 #include <cerrno>
+#include <doca_version.h>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -458,8 +459,43 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
             "native_qp_count > 0 needs NIXL built with -Dgpunetio_device_api=enabled");
     }
 #endif
+    const auto doorbell = custom_params->find("doorbell_mode");
+    if (doorbell != custom_params->end() && !doorbell->second.empty()) {
+        if (doorbell->second == "sm_db") {
+            doorbellMode_ = doorbell_mode::sm_db;
+        } else if (doorbell->second == "sm_bf") {
+            doorbellMode_ = doorbell_mode::sm_bf;
+        } else {
+            throw std::invalid_argument("doorbell_mode must be sm_db or sm_bf");
+        }
+    }
+    if (doorbellMode_ == doorbell_mode::sm_bf) {
+#ifndef NIXL_GPUNETIO_DEVICE_API_HOST
+        throw std::invalid_argument(
+            "doorbell_mode=sm_bf needs NIXL built with -Dgpunetio_device_api=enabled");
+#else
+        if (nativeQpCount_ != 1) {
+            throw std::invalid_argument("doorbell_mode=sm_bf requires native_qp_count=1");
+        }
+#if (DOCA_VERSION_MAJOR < 3) || (DOCA_VERSION_MAJOR == 3 && DOCA_VERSION_MINOR < 6)
+        throw std::invalid_argument("doorbell_mode=sm_bf requires DOCA 3.6 or newer");
+#endif
+        int compute_major = 0;
+        nixlDocaEngineCheckCudaError(
+            cudaDeviceGetAttribute(&compute_major,
+                                   cudaDevAttrComputeCapabilityMajor,
+                                   static_cast<int>(gdevs[0].first)),
+            "cudaDeviceGetAttribute compute capability");
+        if (compute_major < 9) {
+            throw std::invalid_argument(
+                "doorbell_mode=sm_bf requires compute capability 9.0 or newer");
+        }
+#endif
+    }
     NIXL_INFO << "WRITE data QPs per peer: " << dataQpCount_;
     NIXL_INFO << "Device GET QPs per peer: " << nativeQpCount_;
+    NIXL_INFO << "Native PUT doorbell: "
+              << (doorbellMode_ == doorbell_mode::sm_bf ? "sm_bf" : "sm_db");
     NIXL_INFO << "OOB listen port: " << local_port;
 
     // Reject an unusable explicit interface before acquiring RDMA/GPU resources.
@@ -1253,6 +1289,9 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
             }
             rdma_qp->writeProgrammed.resize(dataQpCount_, false);
         }
+        const auto native_handler = doorbellMode_ == doorbell_mode::sm_bf ?
+            DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_BF :
+            DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB;
         for (uint32_t index = 0; index < nativeQpCount_; ++index) {
             auto qp =
                 std::make_unique<nixl::doca::verbs::qp>(gdevs[0].second,
@@ -1261,7 +1300,7 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
                                                         verbs_pd,
                                                         RDMA_SEND_QUEUE_SIZE,
                                                         RDMA_RECV_QUEUE_SIZE,
-                                                        DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB);
+                                                        native_handler);
             rdma_qp->qpn_native.push_back(doca_verbs_qp_get_qpn(qp->get_qp()));
             rdma_qp->qp_native.push_back(std::move(qp));
         }

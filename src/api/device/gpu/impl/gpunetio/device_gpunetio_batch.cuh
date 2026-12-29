@@ -139,7 +139,7 @@ public:
             phase.store(gpunetio_lane_phase_failed, cuda::memory_order_release);
             return NIXL_ERR_BACKEND;
         }
-        if (compat::needsDump(qp_)) {
+        if (lane_->blue_flame || compat::needsDump(qp_)) {
             phase.store(gpunetio_lane_phase_idle, cuda::memory_order_release);
             return NIXL_ERR_NOT_SUPPORTED;
         }

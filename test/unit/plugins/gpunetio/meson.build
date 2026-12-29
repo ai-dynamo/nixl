@@ -28,6 +28,13 @@ if cuda_dep.found()
                                                 link_with: [serdes_lib],
                                                 install: true)
 
+        if get_option('gpunetio_device_api').enabled()
+                executable('nixl_gpunetio_device_put_test', 'nixl_gpunetio_device_put_test.cu',
+                           dependencies: [nixl_dep, nixl_infra, cuda_dep, doca_gpunetio_dep],
+                           include_directories: [nixl_inc_dirs, nixl_device_inc_dirs, utils_inc_dirs],
+                           cuda_args: ['-DNIXL_ENABLE_GPUNETIO_DEVICE_API=1'],
+                           install: false)
+        endif
         nixl_gpunetio_teardown_app = executable('nixl_gpunetio_teardown_test', 'nixl_gpunetio_teardown_test.cpp',
                                                 dependencies: [nixl_dep, nixl_infra] + cuda_dep,
                                                 include_directories: [nixl_inc_dirs, utils_inc_dirs],
