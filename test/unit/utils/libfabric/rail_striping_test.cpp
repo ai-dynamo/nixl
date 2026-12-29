@@ -24,6 +24,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -59,6 +60,7 @@ struct RecorderState {
     uint64_t offset_mode_remote_base = 0;
     long fail_sync_write_idx = -1;
     long sync_writes_seen = 0;
+    std::unordered_set<fid_mr *> live_mrs;
 };
 
 RecorderState &
@@ -84,6 +86,47 @@ snapshotOps() {
     return r.ops;
 }
 
+static_assert(offsetof(struct fid_mr, fid) == 0,
+              "trackingMrClose requires fid to be the first member of fid_mr");
+
+int
+trackingMrClose(struct fid *fid) {
+    if (fid != nullptr) {
+        RecorderState &r = recorder();
+        const std::lock_guard<std::mutex> lock(r.mutex);
+        r.live_mrs.erase(reinterpret_cast<fid_mr *>(fid));
+    }
+    return fi_mr_close_stub(fid);
+}
+
+fi_ops g_tracking_mr_ops = {
+    .close = trackingMrClose,
+};
+
+size_t
+trackedLiveMrCount() {
+    RecorderState &r = recorder();
+    const std::lock_guard<std::mutex> lock(r.mutex);
+    return r.live_mrs.size();
+}
+
+// Mock-stub-only cleanup for abnormal unwind when a transfer was still in flight:
+// normal paths call engine.deregisterMem() explicitly before engine teardown, whereas
+// calling deregisterMem() after ~nixlLibfabricEngine() would touch a destroyed rail_manager_.
+// Under libfabric_mock_stubs.h, fi_mr_close_stub() only frees the standalone fid_mr struct.
+void
+closeOrphanedLiveMrs() {
+    std::vector<fid_mr *> mrs;
+    {
+        RecorderState &r = recorder();
+        const std::lock_guard<std::mutex> lock(r.mutex);
+        mrs.assign(r.live_mrs.begin(), r.live_mrs.end());
+    }
+    for (fid_mr *mr : mrs) {
+        fi_close(&mr->fid);
+    }
+}
+
 int
 mrRegattrWithUniqueKey(struct fid *fid,
                        const struct fi_mr_attr *attr,
@@ -91,9 +134,11 @@ mrRegattrWithUniqueKey(struct fid *fid,
                        struct fid_mr **mr) {
     const int ret = fi_mr_regattr_stub(fid, attr, flags, mr);
     if (ret == 0 && *mr != nullptr) {
+        (*mr)->fid.ops = &g_tracking_mr_ops;
         RecorderState &r = recorder();
         const std::lock_guard<std::mutex> lock(r.mutex);
         (*mr)->key = g_next_mr_key++;
+        r.live_mrs.insert(*mr);
     }
     return ret;
 }
@@ -340,16 +385,62 @@ struct ScopedUnsetEnv {
     operator=(const ScopedUnsetEnv &) = delete;
 };
 
+struct DeferredTransferCleanup {
+    bool in_flight = false;
+    bool close_orphaned_mrs = false;
+    std::unique_ptr<nixlBackendReqH> req;
+    std::unique_ptr<nixlBackendMD> remote_md;
+    std::unique_ptr<nixlBackendMD> local_md;
+    std::unique_ptr<nixlBackendMD> target_md;
+
+    ~DeferredTransferCleanup() {
+        // Runs only after both initiator and target engine destructors have stopped CM,
+        // post-pool, and progress threads and torn down their rail managers.
+        req.reset();
+        remote_md.reset();
+        local_md.reset();
+        target_md.reset();
+        if (close_orphaned_mrs) {
+            closeOrphanedLiveMrs();
+        }
+    }
+
+    DeferredTransferCleanup() = default;
+    DeferredTransferCleanup(const DeferredTransferCleanup &) = delete;
+    DeferredTransferCleanup &
+    operator=(const DeferredTransferCleanup &) = delete;
+};
+
 struct ScopedDeregisterMem {
     nixlLibfabricEngine &engine;
+    const bool &in_flight;
+    std::unique_ptr<nixlBackendMD> &deferred_md;
+    bool &close_orphaned_mrs;
     nixlBackendMD *md = nullptr;
 
-    explicit ScopedDeregisterMem(nixlLibfabricEngine &eng) : engine(eng) {}
+    ScopedDeregisterMem(nixlLibfabricEngine &eng,
+                        const bool &transfer_in_flight,
+                        std::unique_ptr<nixlBackendMD> &deferred,
+                        bool &close_mrs)
+        : engine(eng),
+          in_flight(transfer_in_flight),
+          deferred_md(deferred),
+          close_orphaned_mrs(close_mrs) {}
 
     ~ScopedDeregisterMem() {
-        if (md != nullptr) {
-            EXPECT_EQ(engine.deregisterMem(md), NIXL_SUCCESS);
+        if (md == nullptr) {
+            return;
         }
+        if (in_flight) {
+            // Keep registered MR descriptors valid until engine destructors stop queued
+            // writes and progress threads; release metadata and mock fid_mr allocations
+            // afterwards via DeferredTransferCleanup without touching destroyed rails.
+            deferred_md.reset(md);
+            md = nullptr;
+            close_orphaned_mrs = true;
+            return;
+        }
+        EXPECT_EQ(engine.deregisterMem(md), NIXL_SUCCESS);
     }
 
     nixl_status_t
@@ -369,14 +460,28 @@ struct ScopedDeregisterMem {
 
 struct ScopedUnloadMD {
     nixlLibfabricEngine &engine;
+    const bool &in_flight;
+    std::unique_ptr<nixlBackendMD> &deferred_md;
     nixlBackendMD *md = nullptr;
 
-    explicit ScopedUnloadMD(nixlLibfabricEngine &eng) : engine(eng) {}
+    ScopedUnloadMD(nixlLibfabricEngine &eng,
+                   const bool &transfer_in_flight,
+                   std::unique_ptr<nixlBackendMD> &deferred)
+        : engine(eng),
+          in_flight(transfer_in_flight),
+          deferred_md(deferred) {}
 
     ~ScopedUnloadMD() {
-        if (md != nullptr) {
-            EXPECT_EQ(engine.unloadMD(md), NIXL_SUCCESS);
+        if (md == nullptr) {
+            return;
         }
+        if (in_flight) {
+            // Defer remote metadata deletion until after engine threads stop.
+            deferred_md.reset(md);
+            md = nullptr;
+            return;
+        }
+        EXPECT_EQ(engine.unloadMD(md), NIXL_SUCCESS);
     }
 
     nixl_status_t
@@ -396,12 +501,15 @@ struct ScopedUnloadMD {
 
 struct ScopedReqH {
     nixlLibfabricEngine &engine;
+    bool &in_flight;
     std::unique_ptr<nixlBackendReqH> &deferred_cleanup;
     nixlBackendReqH *handle = nullptr;
-    bool in_flight = false;
 
-    ScopedReqH(nixlLibfabricEngine &eng, std::unique_ptr<nixlBackendReqH> &deferred)
+    ScopedReqH(nixlLibfabricEngine &eng,
+               bool &transfer_in_flight,
+               std::unique_ptr<nixlBackendReqH> &deferred)
         : engine(eng),
+          in_flight(transfer_in_flight),
           deferred_cleanup(deferred) {}
 
     ~ScopedReqH() {
@@ -1136,11 +1244,11 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
             src_buf[i] = static_cast<uint8_t>((0x37 + i * 17u) & 0xFFu);
         }
         std::vector<uint8_t> dst_buf(kTotalLen, 0);
-        std::unique_ptr<nixlBackendReqH> deferred_req;
+        DeferredTransferCleanup deferred;
 
-        // Construct buffers and deferred request holder before target, and target before
-        // initiator, so reverse unwinding stops initiator first, then target, before freeing
-        // any deferred in-flight handle or transfer buffers.
+        // Construct buffers and deferred cleanup before target, and target before initiator, so
+        // reverse unwinding stops initiator first, then target, before releasing any in-flight
+        // request handle, metadata, mock MRs, or transfer buffers.
         nixl_b_params_t params;
         nixlBackendInitParams tgt_cfg;
         tgt_cfg.localAgent = "TgtEngineR4";
@@ -1150,7 +1258,8 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
         g_mock_num_rails = 4;
         nixlLibfabricEngine target(&tgt_cfg);
         ASSERT_FALSE(target.getInitErr());
-        ScopedDeregisterMem target_md_guard(target);
+        ScopedDeregisterMem target_md_guard(
+            target, deferred.in_flight, deferred.target_md, deferred.close_orphaned_mrs);
 
         nixlBackendInitParams init_cfg;
         init_cfg.localAgent = "InitEngineL1";
@@ -1160,9 +1269,10 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
         g_mock_num_rails = 1;
         nixlLibfabricEngine initiator(&init_cfg);
         ASSERT_FALSE(initiator.getInitErr());
-        ScopedDeregisterMem local_md_guard(initiator);
-        ScopedUnloadMD remote_md_guard(initiator);
-        ScopedReqH req_guard(initiator, deferred_req);
+        ScopedDeregisterMem local_md_guard(
+            initiator, deferred.in_flight, deferred.local_md, deferred.close_orphaned_mrs);
+        ScopedUnloadMD remote_md_guard(initiator, deferred.in_flight, deferred.remote_md);
+        ScopedReqH req_guard(initiator, deferred.in_flight, deferred.req);
 
         std::string init_conn;
         std::string tgt_conn;
@@ -1219,6 +1329,8 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
                       NIXL_WRITE, local_descs, remote_descs, "TgtEngineR4", req_guard.handle, &opt),
                   NIXL_SUCCESS);
 
+        // Mark in-flight before postXfer so even a partial-submission error or timeout leaves
+        // MR/metadata teardown deferred until after both engines stop their progress threads.
         req_guard.in_flight = true;
         nixl_status_t xfer_st = initiator.postXfer(
             NIXL_WRITE, local_descs, remote_descs, "TgtEngineR4", req_guard.handle, &opt);
@@ -1262,6 +1374,7 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
         EXPECT_EQ(local_md_guard.reset(), NIXL_SUCCESS);
         EXPECT_EQ(target_md_guard.reset(), NIXL_SUCCESS);
     }
+    EXPECT_EQ(trackedLiveMrCount(), 0u);
 
     // 2. L=2 initiator -> R=4 target with progress thread ON: 16 striped descriptors post
     //    64 writes (> 16 * L = 32), verifying max_possible_requests prevents premature completion
@@ -1278,11 +1391,11 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
             src_buf[i] = static_cast<uint8_t>((0x91 + i * 13u + (i >> 10)) & 0xFFu);
         }
         std::vector<uint8_t> dst_buf(kTotalLen, 0);
-        std::unique_ptr<nixlBackendReqH> deferred_req;
+        DeferredTransferCleanup deferred;
 
-        // Construct buffers and deferred request holder before target, and target before
-        // initiator, so reverse unwinding stops initiator's progress thread before target
-        // deregisters target_md_guard.md or stops, and before buffers are destroyed.
+        // Construct buffers and deferred cleanup before target, and target before initiator, so
+        // reverse unwinding stops initiator's and target's progress threads before releasing any
+        // in-flight request handle, metadata, mock MRs, or transfer buffers.
         nixl_b_params_t params;
         nixlBackendInitParams tgt_cfg;
         tgt_cfg.localAgent = "TgtEngineR4Pt";
@@ -1293,7 +1406,8 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
         g_mock_num_rails = 4;
         nixlLibfabricEngine target(&tgt_cfg);
         ASSERT_FALSE(target.getInitErr());
-        ScopedDeregisterMem target_md_guard(target);
+        ScopedDeregisterMem target_md_guard(
+            target, deferred.in_flight, deferred.target_md, deferred.close_orphaned_mrs);
 
         nixlBackendInitParams init_cfg;
         init_cfg.localAgent = "InitEngineL2";
@@ -1304,9 +1418,10 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
         g_mock_num_rails = 2;
         nixlLibfabricEngine initiator(&init_cfg);
         ASSERT_FALSE(initiator.getInitErr());
-        ScopedDeregisterMem local_md_guard(initiator);
-        ScopedUnloadMD remote_md_guard(initiator);
-        ScopedReqH req_guard(initiator, deferred_req);
+        ScopedDeregisterMem local_md_guard(
+            initiator, deferred.in_flight, deferred.local_md, deferred.close_orphaned_mrs);
+        ScopedUnloadMD remote_md_guard(initiator, deferred.in_flight, deferred.remote_md);
+        ScopedReqH req_guard(initiator, deferred.in_flight, deferred.req);
 
         std::string init_conn;
         std::string tgt_conn;
@@ -1360,6 +1475,8 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
                 NIXL_WRITE, local_descs, remote_descs, "TgtEngineR4Pt", req_guard.handle, &opt),
             NIXL_SUCCESS);
 
+        // Mark in-flight before postXfer so even a partial-submission error or timeout leaves
+        // MR/metadata teardown deferred until after both engines stop their progress threads.
         req_guard.in_flight = true;
         nixl_status_t xfer_st = initiator.postXfer(
             NIXL_WRITE, local_descs, remote_descs, "TgtEngineR4Pt", req_guard.handle, &opt);
@@ -1402,6 +1519,107 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
         EXPECT_EQ(local_md_guard.reset(), NIXL_SUCCESS);
         EXPECT_EQ(target_md_guard.reset(), NIXL_SUCCESS);
     }
+    EXPECT_EQ(trackedLiveMrCount(), 0u);
+}
+
+TEST(LibfabricRailStripingTest, EngineInFlightUnwindDefersDeregisterUntilEnginesStop) {
+    // Verify the early-assertion unwind path when a transfer is still marked in-flight:
+    // local/target MRs and loaded metadata stay live while engine threads shut down, then
+    // DeferredTransferCleanup frees the metadata objects and closes orphaned mock MRs.
+    const ScopedUnsetEnv unset_num_rails("NIXL_LIBFABRIC_NUM_RAILS");
+    const ScopedUnsetEnv unset_threshold("NIXL_LIBFABRIC_STRIPING_THRESHOLD");
+    const ScopedUnsetEnv unset_max_rails("NIXL_LIBFABRIC_MAX_RAILS");
+    const ScopedUnsetEnv unset_rail_ids("NIXL_LIBFABRIC_RAIL_IDS");
+    const ScopedUnsetEnv unset_disable_fi_more("NIXL_LIBFABRIC_DISABLE_FI_MORE");
+    resetRecorder();
+    g_mock_mr_mode = FI_MR_VIRT_ADDR | FI_MR_PROV_KEY;
+
+    constexpr size_t kLen = 64 * 1024;
+    std::vector<uint8_t> src_buf(kLen, 0x5A);
+    std::vector<uint8_t> dst_buf(kLen, 0);
+    size_t live_mrs_before_engine_teardown = 0;
+    size_t live_mrs_after_engines_stop = 0;
+
+    {
+        DeferredTransferCleanup deferred;
+        struct PostEngineTeardownProbe {
+            size_t &observed_live_mrs;
+            ~PostEngineTeardownProbe() { observed_live_mrs = trackedLiveMrCount(); }
+        } post_engine_probe{live_mrs_after_engines_stop};
+
+        nixl_b_params_t params;
+        nixlBackendInitParams tgt_cfg;
+        tgt_cfg.localAgent = "TgtUnwindR4";
+        tgt_cfg.type = "LIBFABRIC";
+        tgt_cfg.customParams = &params;
+        tgt_cfg.enableProgTh = true;
+        tgt_cfg.pthrDelay = 10;
+        g_mock_num_rails = 4;
+        nixlLibfabricEngine target(&tgt_cfg);
+        ASSERT_FALSE(target.getInitErr());
+        ScopedDeregisterMem target_md_guard(
+            target, deferred.in_flight, deferred.target_md, deferred.close_orphaned_mrs);
+
+        nixlBackendInitParams init_cfg;
+        init_cfg.localAgent = "InitUnwindL2";
+        init_cfg.type = "LIBFABRIC";
+        init_cfg.customParams = &params;
+        init_cfg.enableProgTh = true;
+        init_cfg.pthrDelay = 10;
+        g_mock_num_rails = 2;
+        nixlLibfabricEngine initiator(&init_cfg);
+        ASSERT_FALSE(initiator.getInitErr());
+        ScopedDeregisterMem local_md_guard(
+            initiator, deferred.in_flight, deferred.local_md, deferred.close_orphaned_mrs);
+        ScopedUnloadMD remote_md_guard(initiator, deferred.in_flight, deferred.remote_md);
+        ScopedReqH req_guard(initiator, deferred.in_flight, deferred.req);
+
+        std::string init_conn;
+        std::string tgt_conn;
+        ASSERT_EQ(initiator.getConnInfo(init_conn), NIXL_SUCCESS);
+        ASSERT_EQ(target.getConnInfo(tgt_conn), NIXL_SUCCESS);
+        ASSERT_EQ(initiator.loadRemoteConnInfo("TgtUnwindR4", tgt_conn), NIXL_SUCCESS);
+        ASSERT_EQ(target.loadRemoteConnInfo("InitUnwindL2", init_conn), NIXL_SUCCESS);
+        notif_list_t drain_notifs;
+        target.getNotifs(drain_notifs);
+        ASSERT_EQ(initiator.connect("TgtUnwindR4"), NIXL_SUCCESS);
+
+        nixlBlobDesc src_reg{reinterpret_cast<uintptr_t>(src_buf.data()), kLen, 0};
+        ASSERT_EQ(initiator.registerMem(src_reg, DRAM_SEG, local_md_guard.md), NIXL_SUCCESS);
+
+        nixlBlobDesc dst_reg{reinterpret_cast<uintptr_t>(dst_buf.data()), kLen, 0};
+        ASSERT_EQ(target.registerMem(dst_reg, DRAM_SEG, target_md_guard.md), NIXL_SUCCESS);
+
+        nixlBlobDesc remote_blob = dst_reg;
+        ASSERT_EQ(target.getPublicData(target_md_guard.md, remote_blob.metaInfo), NIXL_SUCCESS);
+        ASSERT_EQ(
+            initiator.loadRemoteMD(remote_blob, DRAM_SEG, "TgtUnwindR4", remote_md_guard.md),
+            NIXL_SUCCESS);
+
+        nixl_meta_dlist_t local_descs(DRAM_SEG);
+        nixl_meta_dlist_t remote_descs(DRAM_SEG);
+        nixlMetaDesc ld{reinterpret_cast<uintptr_t>(src_buf.data()), kLen, 0, local_md_guard.md};
+        nixlMetaDesc rd{reinterpret_cast<uintptr_t>(dst_buf.data()), kLen, 0, remote_md_guard.md};
+        local_descs.addDesc(ld);
+        remote_descs.addDesc(rd);
+
+        ASSERT_EQ(initiator.prepXfer(
+                      NIXL_WRITE, local_descs, remote_descs, "TgtUnwindR4", req_guard.handle),
+                  NIXL_SUCCESS);
+        req_guard.in_flight = true;
+        const nixl_status_t st = initiator.postXfer(
+            NIXL_WRITE, local_descs, remote_descs, "TgtUnwindR4", req_guard.handle);
+        ASSERT_TRUE(st == NIXL_SUCCESS || st == NIXL_IN_PROG);
+
+        // Observe tracked MRs right before simulating an early-ASSERT unwind with in_flight=true.
+        // Reverse stack destruction runs guards (which defer cleanup), then ~initiator and
+        // ~target (stopping progress threads while all 6 MRs remain valid), then ~deferred.
+        live_mrs_before_engine_teardown = trackedLiveMrCount();
+    }
+
+    EXPECT_EQ(live_mrs_before_engine_teardown, 6u);
+    EXPECT_EQ(live_mrs_after_engines_stop, 6u);
+    EXPECT_EQ(trackedLiveMrCount(), 0u);
 }
 
 int
