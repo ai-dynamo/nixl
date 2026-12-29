@@ -29,13 +29,69 @@ max_port_number=32500
 tcp_port_slots=$(((max_port_number - min_port_number) / tcp_port_range))
 nixl_concurrent_id=$(( ${CI_CONCURRENT_ID:-${EXECUTOR_NUMBER:-$RANDOM}} % tcp_port_slots ))
 
+# Scripts started by a script that holds a slot share its ports
+if [ -n "${NIXL_CI_PORT_FD:-}" ] && [ -e "/proc/self/fd/$NIXL_CI_PORT_FD" ]; then
+    port_fd=$NIXL_CI_PORT_FD
+    nixl_concurrent_id=$NIXL_CI_PORT_SLOT
+# If the job sets NIXL_CI_RESERVE_TCP_PORTS=1, reserve a slot from runs sharing
+# the node by listening on its first port. The helper then prints the slot and
+# its ports for get_next_tcp_port. It dies with this shell, leaving nothing behind.
+# The helper needs python3, and the script fails when every slot is taken.
+elif [ "${NIXL_CI_RESERVE_TCP_PORTS:-}" = 1 ]; then
+    exec {port_fd}< <(exec setpriv --pdeathsig KILL python3 -c '
+import socket, sys
+first, slots, base, size = map(int, sys.argv[1:])
+for i in range(slots):
+    slot = (first + i) % slots
+    port = base + slot * size
+    sock = socket.socket()
+    try:
+        sock.bind(("127.0.0.1", port))
+    except OSError:
+        print("TCP port slot %d is claimed by another run" % slot, file=sys.stderr)
+        continue
+    sock.listen()
+    print(slot, flush=True)
+    while True:
+        for next_port in range(port + 1, port + size // 2):
+            print(next_port, flush=True)
+' "$nixl_concurrent_id" "$tcp_port_slots" "$min_port_number" "$tcp_port_range")
+    if ! read -r -u "$port_fd" nixl_concurrent_id; then
+        echo "ERROR: could not claim a TCP port slot" >&2
+        exit 1
+    fi
+    export NIXL_CI_PORT_FD=$port_fd NIXL_CI_PORT_SLOT=$nixl_concurrent_id
+fi
+
 echo nixl_concurrent_id="$nixl_concurrent_id"
 
 # First half of the port range is used for shell script tests
 tcp_port_min=$((min_port_number + nixl_concurrent_id * tcp_port_range))
 tcp_port_max=$((tcp_port_min + tcp_port_range / 2))
 
+tcp_port_in_use() {
+    ss -Htuln | awk '{print $5}' | grep -qE "[:.]$1$"
+}
+
 get_next_tcp_port() {
+    local next_port
+
+    # Scripts that do not reserve a slot can still use its ports
+    if [ -n "${port_fd:-}" ]; then
+        # The helper cycles through the ports forever, so give up after one pass
+        local tries=$((tcp_port_range / 2 - 1))
+        while [ "$tries" -gt 0 ] && read -r -u "$port_fd" next_port; do
+            if ! tcp_port_in_use "$next_port"; then
+                echo "TCP port $next_port of slot $nixl_concurrent_id" >&2
+                echo "$next_port"
+                return
+            fi
+            tries=$((tries - 1))
+        done
+        echo "ERROR: no free TCP port in slot $nixl_concurrent_id" >&2
+        return 1
+    fi
+
     local port_file="/tmp/nixl_tcp_port_${nixl_concurrent_id}"
 
     if [ ! -f "$port_file" ]; then
@@ -44,10 +100,10 @@ get_next_tcp_port() {
 
     local current_port
     current_port=$(cat "$port_file")
-    local next_port=$((current_port + 1))
+    next_port=$((current_port + 1))
 
     # Check if the port is already in use
-    while ss -Htuln | awk '{print $5}' | grep -qE "[:.]${next_port}$"; do
+    while tcp_port_in_use "$next_port"; do
         next_port=$((next_port + 1))
     done
 
