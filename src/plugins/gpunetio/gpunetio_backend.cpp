@@ -481,11 +481,10 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
         throw std::invalid_argument("doorbell_mode=sm_bf requires DOCA 3.6 or newer");
 #endif
         int compute_major = 0;
-        nixlDocaEngineCheckCudaError(
-            cudaDeviceGetAttribute(&compute_major,
-                                   cudaDevAttrComputeCapabilityMajor,
-                                   static_cast<int>(gdevs[0].first)),
-            "cudaDeviceGetAttribute compute capability");
+        nixlDocaEngineCheckCudaError(cudaDeviceGetAttribute(&compute_major,
+                                                            cudaDevAttrComputeCapabilityMajor,
+                                                            static_cast<int>(gdevs[0].first)),
+                                     "cudaDeviceGetAttribute compute capability");
         if (compute_major < 9) {
             throw std::invalid_argument(
                 "doorbell_mode=sm_bf requires compute capability 9.0 or newer");
@@ -1293,14 +1292,13 @@ nixlDocaEngine::addRdmaQp(const std::string &remote_agent) {
             DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_BF :
             DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB;
         for (uint32_t index = 0; index < nativeQpCount_; ++index) {
-            auto qp =
-                std::make_unique<nixl::doca::verbs::qp>(gdevs[0].second,
-                                                        ddev,
-                                                        verbs_context,
-                                                        verbs_pd,
-                                                        RDMA_SEND_QUEUE_SIZE,
-                                                        RDMA_RECV_QUEUE_SIZE,
-                                                        native_handler);
+            auto qp = std::make_unique<nixl::doca::verbs::qp>(gdevs[0].second,
+                                                              ddev,
+                                                              verbs_context,
+                                                              verbs_pd,
+                                                              RDMA_SEND_QUEUE_SIZE,
+                                                              RDMA_RECV_QUEUE_SIZE,
+                                                              native_handler);
             rdma_qp->qpn_native.push_back(doca_verbs_qp_get_qpn(qp->get_qp()));
             rdma_qp->qp_native.push_back(std::move(qp));
         }

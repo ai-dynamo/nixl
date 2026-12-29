@@ -34,6 +34,12 @@ if cuda_dep.found()
                            include_directories: [nixl_inc_dirs, nixl_device_inc_dirs, utils_inc_dirs],
                            cuda_args: ['-DNIXL_ENABLE_GPUNETIO_DEVICE_API=1'],
                            install: false)
+                executable('nixl_gpunetio_device_scalar_batch_test',
+                           'nixl_gpunetio_device_scalar_batch_test.cu',
+                           dependencies: [nixl_dep, nixl_infra, cuda_dep, doca_gpunetio_dep],
+                           include_directories: [nixl_inc_dirs, nixl_device_inc_dirs, utils_inc_dirs],
+                           cuda_args: ['-DNIXL_ENABLE_GPUNETIO_DEVICE_API=1'],
+                           install: false)
         endif
         nixl_gpunetio_teardown_app = executable('nixl_gpunetio_teardown_test', 'nixl_gpunetio_teardown_test.cpp',
                                                 dependencies: [nixl_dep, nixl_infra] + cuda_dep,

@@ -180,8 +180,7 @@ bfRejections(nixlMemViewH local, nixlMemViewH remote, int *error) {
         atomicExch(error, 20);
         return;
     }
-    rc = put<level_t::THREAD>(
-        {local, 0, 0}, {remote, 0, 0}, bf_max_transfer + 64, 0, 0, nullptr);
+    rc = put<level_t::THREAD>({local, 0, 0}, {remote, 0, 0}, bf_max_transfer + 64, 0, 0, nullptr);
     if (rc != NIXL_ERR_NOT_SUPPORTED) {
         atomicExch(error, 21);
         return;
