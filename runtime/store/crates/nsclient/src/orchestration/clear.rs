@@ -6,7 +6,7 @@
 //! A clear moves no bytes: it asks the Manager to remove the key and ends with
 //! the answer. It holds nothing but its admission slot.
 
-use nixl_store_types::internal::{ClearRequest, ClearResponse, ClearRpcError};
+use nixl_store_types::internal::{ClearRequest, ClearResponse};
 use tracing::warn;
 
 use super::{
@@ -48,16 +48,6 @@ impl ClearOperation {
         let outcome = match event {
             Event::ManagerResponse(_, ManagerResponse::Clear(response)) => match response {
                 ClearResponse::Completed => Outcome::Cleared,
-                ClearResponse::InvalidateLocally { .. } => {
-                    // TODO: invalidate the local binding once this NSClient
-                    // hosts a local segment.
-                    warn!(
-                        ipc_session = self.operation.session_id().get(),
-                        operation = self.operation.operation_id().get(),
-                        "CLEAR of a Local binding; unsupported"
-                    );
-                    Outcome::ClearRejected(ClearRpcError::Internal)
-                }
                 ClearResponse::Rejected { error } => Outcome::ClearRejected(error),
             },
             // No answer will come.
@@ -80,10 +70,12 @@ impl ClearOperation {
 
 #[cfg(test)]
 mod tests {
+    use nixl_store_types::internal::ClearRpcError;
+
     use super::*;
     use crate::orchestration::Effect;
     use crate::orchestration::test_support::{
-        Rig, SESSION, Services, assert_completed, manager_event, object_id, operation, remote_slot,
+        Rig, SESSION, Services, assert_completed, manager_event, object_id, operation,
     };
 
     /// Starts a clear of a test key.
@@ -101,14 +93,9 @@ mod tests {
 
     #[test]
     fn a_clear_ends_with_the_managers_answer() {
-        let local = ClearResponse::InvalidateLocally {
-            object_id: object_id(b"key"),
-            slot_ref: remote_slot(10).slot_ref(),
-        };
         let missing = ClearRpcError::MissingKey;
         for (response, outcome) in [
             (ClearResponse::Completed, Outcome::Cleared),
-            (local, Outcome::ClearRejected(ClearRpcError::Internal)),
             (
                 ClearResponse::Rejected { error: missing },
                 Outcome::ClearRejected(missing),

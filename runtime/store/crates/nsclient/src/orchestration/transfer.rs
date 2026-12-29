@@ -5,9 +5,9 @@
 //!
 //! Only this thread touches the transfer backend. Shards submit plans through
 //! a non-blocking queue. The engine starts each transfer, polls the running
-//! ones at the configured interval, and reports every result to the owning
-//! operation through the router. A transfer still running after the transfer
-//! deadline is abandoned and reported as lost.
+//! ones at the configured interval, and sends results directly to the owning
+//! shard. The engine abandons transfers that reach their deadline and reports
+//! them as lost.
 
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
@@ -18,8 +18,8 @@ use nixl_store_types::internal::TransferError;
 use tracing::{debug, error, warn};
 
 use super::{
-    Event, OperationRef, OrchestrationConfig, ResolvedPeer, Router, StartError, TransferPlan,
-    TransferPort, TransferResult,
+    Event, OrchestrationConfig, ResolvedPeer, Router, StartError, TransferPlan, TransferPort,
+    TransferResult, TransferResultRoute,
 };
 
 /// The transport the engine drives, which only the engine thread calls.
@@ -59,11 +59,11 @@ const MAX_COMMANDS_PER_ROUND: usize = 64;
 /// A message to the engine thread.
 enum Command {
     Submit {
-        operation: OperationRef,
+        route: TransferResultRoute,
         plan: TransferPlan,
     },
     Fence {
-        operation: OperationRef,
+        route: TransferResultRoute,
         peer: ResolvedPeer,
     },
     Shutdown,
@@ -71,7 +71,7 @@ enum Command {
 
 /// A transfer the engine is waiting for.
 struct InFlight<R> {
-    operation: OperationRef,
+    route: TransferResultRoute,
     request: R,
     deadline: Instant,
 }
@@ -143,44 +143,38 @@ impl TransferEngine {
 }
 
 impl TransferPort for TransferEngine {
-    /// Hands `plan` to the engine, which reports its result to `operation`.
+    /// Hands `plan` to the engine, which reports its result to `route`.
     ///
     /// Never blocks. If the engine has stopped, the operation gets a failed
     /// transfer at once.
-    fn submit(&self, operation: OperationRef, plan: TransferPlan) {
-        if self
-            .commands
-            .send(Command::Submit { operation, plan })
-            .is_err()
-        {
+    fn submit(&self, route: TransferResultRoute, plan: TransferPlan) {
+        if self.commands.send(Command::Submit { route, plan }).is_err() {
+            let operation = route.operation;
             warn!(
                 ipc_session = operation.session_id().get(),
                 operation = operation.operation_id().get(),
                 "transfer engine stopped; failing the transfer"
             );
             let event = Event::TransferResult(Err(TransferError::BackendFailure));
-            let _ = self.router.send(operation, event);
+            report(&self.router, route, event);
         }
     }
 
     /// Hands a fence of `peer` to the engine, which reports its result to
-    /// `operation`.
+    /// `route`.
     ///
     /// Never blocks. If the engine has stopped, the operation gets a failed
     /// fence at once.
-    fn fence(&self, operation: OperationRef, peer: ResolvedPeer) {
-        if self
-            .commands
-            .send(Command::Fence { operation, peer })
-            .is_err()
-        {
+    fn fence(&self, route: TransferResultRoute, peer: ResolvedPeer) {
+        if self.commands.send(Command::Fence { route, peer }).is_err() {
+            let operation = route.operation;
             warn!(
                 ipc_session = operation.session_id().get(),
                 operation = operation.operation_id().get(),
                 "transfer engine stopped; failing the fence"
             );
             let event = Event::FenceResult(Err(TransferError::BackendFailure));
-            let _ = self.router.send(operation, event);
+            report(&self.router, route, event);
         }
     }
 }
@@ -242,19 +236,19 @@ fn run<B: TransferBackend>(
             progressed = true;
             match command {
                 Command::Shutdown => return,
-                Command::Submit { operation, plan } => {
+                Command::Submit { route, plan } => {
                     start_transfer(
                         &mut backend,
                         &mut in_flight,
                         router,
                         transfer_deadline,
-                        operation,
+                        route,
                         plan,
                     );
                 }
-                Command::Fence { operation, peer } => {
+                Command::Fence { route, peer } => {
                     let result = backend.fence(&peer);
-                    report(router, operation, Event::FenceResult(result));
+                    report(router, route, Event::FenceResult(result));
                 }
             }
         }
@@ -273,16 +267,16 @@ fn start_transfer<B: TransferBackend>(
     in_flight: &mut Vec<InFlight<B::Request>>,
     router: &Router,
     transfer_deadline: Duration,
-    operation: OperationRef,
+    route: TransferResultRoute,
     plan: TransferPlan,
 ) {
     match backend.submit(&plan) {
         Ok(request) => in_flight.push(InFlight {
-            operation,
+            route,
             request,
             deadline: Instant::now() + transfer_deadline,
         }),
-        Err(error) => report(router, operation, Event::TransferResult(Err(error))),
+        Err(error) => report(router, route, Event::TransferResult(Err(error))),
     }
 }
 
@@ -308,14 +302,14 @@ fn poll_running<B: TransferBackend>(
                 Err(TransferError::CompletionLost)
             }
         };
-        report(router, transfer.operation, Event::TransferResult(result));
+        report(router, transfer.route, Event::TransferResult(result));
     }
 }
 
 /// Sends a result to its operation.
-fn report(router: &Router, operation: OperationRef, event: Event) {
-    // The operation may have retired, for example after a session teardown.
-    let _ = router.send(operation, event);
+fn report(router: &Router, route: TransferResultRoute, event: Event) {
+    // The owning shard ignores results for retired operations.
+    let _ = router.send_to(route.shard, route.operation, event);
 }
 
 #[cfg(test)]
@@ -327,9 +321,7 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
-    use crate::orchestration::test_support::{
-        Services, operation, remote_slot, resolved_peer, start_put,
-    };
+    use crate::orchestration::test_support::{operation, remote_slot, resolved_peer};
     use crate::orchestration::{RemoteTransfer, ShardMessage};
     use nixl_store_types::internal::{IpcBufferRef, PoolEpoch, RegionId};
 
@@ -390,10 +382,8 @@ mod tests {
 
     struct Fixture {
         engine: TransferEngine,
-        router: Arc<Router>,
-        mailbox: UnboundedReceiver<ShardMessage>,
+        mailboxes: Vec<UnboundedReceiver<ShardMessage>>,
         log: Arc<Mutex<Log>>,
-        services: Services,
     }
 
     impl Fixture {
@@ -411,7 +401,7 @@ mod tests {
 
         fn with_config(script: Vec<Behavior>, config: OrchestrationConfig) -> Self {
             config.validate().unwrap();
-            let (router, mut mailboxes) = Router::new(NonZeroUsize::MIN);
+            let (router, mailboxes) = Router::new(NonZeroUsize::new(2).unwrap());
             let log = Arc::new(Mutex::new(Log::default()));
             let backend_log = Arc::clone(&log);
             let engine = TransferEngine::start(
@@ -421,60 +411,51 @@ mod tests {
                         log: backend_log,
                     })
                 },
-                Arc::clone(&router),
+                router,
                 &config,
             )
             .unwrap();
             Self {
                 engine,
-                router,
-                mailbox: mailboxes.remove(0),
+                mailboxes,
                 log,
-                services: Services::new(1),
             }
         }
 
-        /// Makes `id` a live operation, so its events can be routed.
-        fn register(&self, id: u64) {
-            start_put(
-                &self.router,
-                &self.services.admission,
-                operation(id),
-                b"k",
-                crate::orchestration::test_support::test_reservation(
-                    crate::orchestration::test_support::MANAGER_SESSION,
-                ),
-            )
-            .unwrap();
+        fn submit_read(&self, route: TransferResultRoute) {
+            self.engine.submit(route, read_plan());
         }
 
-        /// Registers an operation and submits its read plan.
-        fn submit_read(&self, id: u64) {
-            self.register(id);
-            self.engine.submit(operation(id), read_plan());
-        }
-
-        /// Waits for the next event the engine reports.
-        fn next_event(&mut self) -> (OperationRef, Event) {
+        /// Waits for a result in the expected shard's mailbox.
+        fn next_event(&mut self, route: TransferResultRoute) -> Event {
             let give_up = Instant::now() + Duration::from_secs(5);
             while Instant::now() < give_up {
-                match self.mailbox.try_recv() {
-                    Ok(ShardMessage::Event { operation, event }) => return (operation, event),
-                    Ok(_) => {}
+                match self.mailboxes[route.shard].try_recv() {
+                    Ok(ShardMessage::Event { operation, event }) => {
+                        assert_eq!(operation, route.operation);
+                        return event;
+                    }
+                    Ok(message) => panic!("expected a result event, got {message:?}"),
                     Err(_) => std::thread::sleep(Duration::from_millis(1)),
                 }
             }
-            panic!("the engine reported nothing");
+            panic!("the engine reported nothing for {route:?}");
         }
 
         /// Returns one operation's transfer result.
-        fn transfer_result(&mut self, id: u64) -> TransferResult {
-            let (reported, event) = self.next_event();
-            assert_eq!(reported, operation(id));
+        fn transfer_result(&mut self, route: TransferResultRoute) -> TransferResult {
+            let event = self.next_event(route);
             let Event::TransferResult(result) = event else {
                 panic!("expected a transfer result, got {event:?}");
             };
             result
+        }
+    }
+
+    fn route(shard: usize, id: u64) -> TransferResultRoute {
+        TransferResultRoute {
+            shard,
+            operation: operation(id),
         }
     }
 
@@ -498,9 +479,10 @@ mod tests {
                 ..OrchestrationConfig::default()
             },
         );
-        fixture.submit_read(1);
+        let read = route(0, 1);
+        fixture.submit_read(read);
 
-        assert_eq!(fixture.transfer_result(1), Ok(()));
+        assert_eq!(fixture.transfer_result(read), Ok(()));
     }
 
     #[test]
@@ -513,7 +495,7 @@ mod tests {
                 ..OrchestrationConfig::default()
             },
         );
-        fixture.submit_read(1);
+        fixture.submit_read(route(0, 1));
         // Wait for the engine to start the transfer, let the spin window pass,
         // then count the polls of a further 100 ms.
         let give_up = Instant::now() + Duration::from_secs(5);
@@ -547,14 +529,16 @@ mod tests {
             ],
             Duration::from_secs(5),
         );
-        fixture.submit_read(1);
+        let posted = route(0, 1);
+        fixture.submit_read(posted);
         assert_eq!(
-            fixture.transfer_result(1),
+            fixture.transfer_result(posted),
             Err(TransferError::RemoteDisconnected)
         );
-        fixture.submit_read(2);
+        let refused = route(1, 2);
+        fixture.submit_read(refused);
         assert_eq!(
-            fixture.transfer_result(2),
+            fixture.transfer_result(refused),
             Err(TransferError::BackendFailure)
         );
     }
@@ -562,9 +546,10 @@ mod tests {
     #[test]
     fn a_transfer_past_its_deadline_is_abandoned_and_reported_lost() {
         let mut fixture = Fixture::new(vec![Behavior::Never], Duration::from_millis(20));
-        fixture.submit_read(1);
+        let read = route(1, 1);
+        fixture.submit_read(read);
         assert_eq!(
-            fixture.transfer_result(1),
+            fixture.transfer_result(read),
             Err(TransferError::CompletionLost)
         );
         assert_eq!(fixture.log.lock().unwrap().abandoned, 1);
@@ -576,31 +561,21 @@ mod tests {
             vec![Behavior::Never, Behavior::DoneAfter(2)],
             Duration::from_secs(5),
         );
-        fixture.submit_read(1);
-        fixture.submit_read(2);
-        assert_eq!(fixture.transfer_result(2), Ok(()));
+        fixture.submit_read(route(0, 1));
+        let ready = route(1, 2);
+        fixture.submit_read(ready);
+        assert_eq!(fixture.transfer_result(ready), Ok(()));
     }
 
     #[test]
     fn running_transfers_are_polled_between_bursts_of_commands() {
         let (router, mut mailboxes) = Router::new(NonZeroUsize::MIN);
-        let services = Services::new(1);
         let (commands, inbox) = mpsc::channel();
         let burst = MAX_COMMANDS_PER_ROUND + 5;
         for id in 1..=burst as u64 {
-            start_put(
-                &router,
-                &services.admission,
-                operation(id),
-                b"k",
-                crate::orchestration::test_support::test_reservation(
-                    crate::orchestration::test_support::MANAGER_SESSION,
-                ),
-            )
-            .unwrap();
             commands
                 .send(Command::Submit {
-                    operation: operation(id),
+                    route: route(0, id),
                     plan: read_plan(),
                 })
                 .unwrap();
@@ -638,33 +613,38 @@ mod tests {
     }
 
     #[test]
-    fn a_fence_cuts_off_the_peer_and_reports_done() {
-        let mut fixture = Fixture::new(vec![], Duration::from_secs(5));
-        fixture.register(1);
-        fixture
-            .engine
-            .fence(operation(1), resolved_peer(remote_slot(10)));
-        let (_, event) = fixture.next_event();
-        assert!(matches!(event, Event::FenceResult(Ok(()))));
+    fn transfer_and_fence_results_go_to_their_own_shards() {
+        let mut fixture = Fixture::new(vec![Behavior::DoneAfter(1)], Duration::from_secs(5));
+        // The engine can deliver both results using the supplied routes alone.
+        let read = route(0, 1);
+        let fence = route(1, 2);
+        fixture.submit_read(read);
+        fixture.engine.fence(fence, resolved_peer(remote_slot(10)));
+        assert_eq!(fixture.transfer_result(read), Ok(()));
+        assert!(matches!(
+            fixture.next_event(fence),
+            Event::FenceResult(Ok(()))
+        ));
         assert_eq!(fixture.log.lock().unwrap().fenced, 1);
+    }
 
+    #[test]
+    fn a_stopped_engine_reports_submit_and_fence_failures() {
         let mut fixture = Fixture::new(vec![], Duration::from_secs(5));
-        fixture.register(1);
         fixture.engine.commands.send(Command::Shutdown).unwrap();
         let thread = fixture.engine.thread.take().unwrap();
         thread.join().unwrap();
 
-        fixture.engine.submit(operation(1), read_plan());
+        let read = route(1, 1);
+        fixture.submit_read(read);
         assert_eq!(
-            fixture.transfer_result(1),
+            fixture.transfer_result(read),
             Err(TransferError::BackendFailure)
         );
-        fixture
-            .engine
-            .fence(operation(1), resolved_peer(remote_slot(10)));
-        let (_, event) = fixture.next_event();
+        let fence = route(1, 2);
+        fixture.engine.fence(fence, resolved_peer(remote_slot(10)));
         assert!(matches!(
-            event,
+            fixture.next_event(fence),
             Event::FenceResult(Err(TransferError::BackendFailure))
         ));
     }

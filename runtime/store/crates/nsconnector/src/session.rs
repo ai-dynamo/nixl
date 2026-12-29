@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::{
     CompletionResult, ConnectError, GetDisposition, GetResult, ItemResult, LocalFailure,
-    OperationHandle, Options,
+    MemoryType, OperationHandle, Options,
     buffer::CallerMemory,
-    copy::{CopyData, CopyWorker, Event, Job, Report},
+    copy::{CopyAction, CopyData, CopyWorker, Event, Job, Report},
     operation::{ActiveOperation, PendingCopy, item_result},
     result,
     transport::Transport,
@@ -14,7 +14,7 @@ use nixl_store_ipc::{
         ConnectorPoll, ConnectorWaiting, CopyDone, Outstanding, PublicationError, Ready, Taken,
         Token,
     },
-    session::{ConnectorMessage, Received, Request, Requests},
+    session::{ConnectorMessage, Received, Request, Requests, WireCopy, WireDevice},
 };
 use nixl_store_types::internal::{Assignment, RecordIndex};
 use rustix::event::{PollFd, PollFlags};
@@ -64,11 +64,112 @@ impl TestHooks {
 }
 #[cfg(not(test))]
 fn before_wait_access() {}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CopyPair {
+    CpuToCpu = 0,
+    VramToCpu = 1,
+    CpuToVram = 2,
+}
+
+impl CopyPair {
+    /// Map a supported `(src_device, dst_device)` pair to its registry slot.
+    fn from_devices(src_device: MemoryType, dst_device: MemoryType) -> Option<Self> {
+        match (src_device, dst_device) {
+            (MemoryType::CpuDram, MemoryType::CpuDram) => Some(Self::CpuToCpu),
+            (MemoryType::Vram, MemoryType::CpuDram) => Some(Self::VramToCpu),
+            (MemoryType::CpuDram, MemoryType::Vram) => Some(Self::CpuToVram),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct CopyRegistry {
+    slots: [Option<Arc<crate::CopyFunction>>; 3],
+}
+
+impl CopyRegistry {
+    /// Resolve the `AUTO` action for `(src_device, dst_device)`, or `None` if no copy is available.
+    fn resolve(&self, src_device: MemoryType, dst_device: MemoryType) -> Option<CopyAction> {
+        let pair = CopyPair::from_devices(src_device, dst_device)?;
+        match &self.slots[pair as usize] {
+            Some(function) => Some(CopyAction::Function(Arc::clone(function))),
+            None if pair == CopyPair::CpuToCpu => Some(CopyAction::BuiltinCpu),
+            None => None,
+        }
+    }
+
+    /// Remove and return all registered overrides so callers drop them outside the lock.
+    fn clear(&mut self) -> [Option<Arc<crate::CopyFunction>>; 3] {
+        std::mem::take(&mut self.slots)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CopyRequestKind {
+    Put,
+    Upsert,
+    Get,
+}
+
+#[derive(Clone, Copy)]
+enum BatchRequest {
+    Copy(CopyRequestKind),
+    Metadata(Request),
+}
+
+impl From<crate::BatchKind> for BatchRequest {
+    fn from(kind: crate::BatchKind) -> Self {
+        match kind {
+            crate::BatchKind::Put => Self::Copy(CopyRequestKind::Put),
+            crate::BatchKind::Upsert => Self::Copy(CopyRequestKind::Upsert),
+            crate::BatchKind::Get => Self::Copy(CopyRequestKind::Get),
+            crate::BatchKind::SizeQuery => Self::Metadata(Request::SizeQuery),
+            crate::BatchKind::Clear => Self::Metadata(Request::Clear),
+        }
+    }
+}
+
+impl CopyRequestKind {
+    /// Return `(src_device, dst_device)` for a caller buffer on `device`.
+    fn devices(self, device: MemoryType) -> (MemoryType, MemoryType) {
+        match self {
+            Self::Get => (MemoryType::CpuDram, device),
+            Self::Put | Self::Upsert => (device, MemoryType::CpuDram),
+        }
+    }
+
+    /// Build a wire `Request` from copy arguments.
+    fn request(self, args: nixl_store_ipc::session::CopyArgs) -> Request {
+        match self {
+            Self::Put => Request::Put(args),
+            Self::Upsert => Request::Upsert(args),
+            Self::Get => Request::Get(args),
+        }
+    }
+}
+
+enum CopySnapshot {
+    Auto(CopyRegistry),
+    Callback(Arc<crate::CopyFunction>),
+}
+
+impl CopySnapshot {
+    /// Resolve one item's copy action without retaining unrelated registry pairs.
+    fn resolve(&self, src_device: MemoryType, dst_device: MemoryType) -> Option<CopyAction> {
+        match self {
+            Self::Callback(function) => Some(CopyAction::Function(Arc::clone(function))),
+            Self::Auto(registry) => registry.resolve(src_device, dst_device),
+        }
+    }
+}
+
 struct Shared {
     identity: Arc<()>,
     options: Options,
     capacity: usize,
-    functions: Mutex<Option<Arc<crate::CopyFunction>>>,
+    functions: Mutex<CopyRegistry>,
     pid: u32,
     clients: AtomicUsize,
     admission: Mutex<Admission>,
@@ -112,7 +213,7 @@ impl Connector {
             identity: Arc::new(()),
             options,
             capacity: transport.records.mapping().capacity() as usize,
-            functions: Mutex::new(None),
+            functions: Mutex::new(CopyRegistry::default()),
             pid: std::process::id(),
             clients: AtomicUsize::new(1),
             admission: Mutex::new(Admission {
@@ -163,12 +264,37 @@ impl Connector {
             Ok(())
         }
     }
-    /// Select the CPU AUTO function for later calls. None restores builtin copy.
-    /// Replaced function destruction happens after releasing the registry lock.
-    pub fn register_auto_copy(
+    /// Select the `AUTO` copy function for `(src_device, dst_device)` on later calls.
+    /// `None` clears the override and restores default `AUTO` behavior for that pair.
+    /// Returns [`LocalFailure::InvalidInput`] for unsupported pairs and [`LocalFailure::PostFork`]
+    /// in a forked child. Replaced or rejected functions are dropped after releasing the lock.
+    pub fn register_copy_fn(
         &self,
+        src_device: MemoryType,
+        dst_device: MemoryType,
         function: Option<Arc<crate::CopyFunction>>,
     ) -> Result<(), LocalFailure> {
+        if std::process::id() != self.shared.pid {
+            return Err(LocalFailure::PostFork);
+        }
+        let Some(pair) = CopyPair::from_devices(src_device, dst_device) else {
+            return Err(LocalFailure::InvalidInput);
+        };
+        let old = {
+            let mut current = self
+                .shared
+                .functions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut current.slots[pair as usize], function)
+        };
+        drop(old);
+        Ok(())
+    }
+    /// Clear all registered `AUTO` copy overrides, restoring default `AUTO` behavior.
+    /// Returns [`LocalFailure::PostFork`] in a forked child. Cleared functions are dropped
+    /// after releasing the registry lock.
+    pub fn clear_copy_fns(&self) -> Result<(), LocalFailure> {
         if std::process::id() != self.shared.pid {
             return Err(LocalFailure::PostFork);
         }
@@ -178,64 +304,77 @@ impl Connector {
                 .functions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            std::mem::replace(&mut *current, function)
+            current.clear()
         };
         drop(old);
         Ok(())
     }
+    /// Submit a raw source buffer with an explicit copy mode.
+    ///
     /// # Safety
-    /// Same caller-memory rules as submit_put; the function must support worker execution.
+    /// Same caller-memory rules as [`Connector::submit_put`]; the function must
+    /// support worker execution and handle `device`.
     pub unsafe fn submit_put_with(
         &self,
         key: &[u8],
         source: *const u8,
         length: usize,
+        device: MemoryType,
         context: Arc<dyn Send + Sync>,
         mode: crate::CopyMode,
     ) -> OperationHandle<ItemResult> {
         self.submit_memory(
             key,
-            Request::Put(copy_args(length)),
+            CopyRequestKind::Put,
             source.cast_mut(),
             length,
+            device,
             context,
             mode,
         )
     }
+    /// Submit a raw atomic upsert request with an explicit copy mode.
+    ///
     /// # Safety
-    /// Same caller-memory rules as submit_upsert.
+    /// Same caller-memory rules as [`Connector::submit_upsert`].
     pub unsafe fn submit_upsert_with(
         &self,
         key: &[u8],
         source: *const u8,
         length: usize,
+        device: MemoryType,
         context: Arc<dyn Send + Sync>,
         mode: crate::CopyMode,
     ) -> OperationHandle<ItemResult> {
         self.submit_memory(
             key,
-            Request::Upsert(copy_args(length)),
+            CopyRequestKind::Upsert,
             source.cast_mut(),
             length,
+            device,
             context,
             mode,
         )
     }
+    /// Submit a raw destination buffer with an explicit copy mode.
+    ///
     /// # Safety
-    /// Same caller-memory rules as submit_get; the destination stays exclusive.
+    /// Same caller-memory rules as [`Connector::submit_get`]; the destination stays exclusive.
     pub unsafe fn submit_get_with(
         &self,
         key: &[u8],
         destination: *mut u8,
         capacity: usize,
+        device: MemoryType,
         context: Arc<dyn Send + Sync>,
         mode: crate::CopyMode,
     ) -> OperationHandle<ItemResult> {
         self.submit_memory(
             key,
-            Request::Get(copy_args(capacity)),
+            CopyRequestKind::Get,
             destination,
             capacity,
+            device,
             context,
             mode,
         )
@@ -248,8 +387,16 @@ impl Connector {
     ) -> Result<CompletionResult, LocalFailure> {
         let mode = self.check_blocking_copy(mode)?;
         // SAFETY: the wrapper and unwind guard retain the caller's borrow.
-        let handle =
-            unsafe { self.submit_put_with(key, source.as_ptr(), source.len(), Arc::new(()), mode) };
+        let handle = unsafe {
+            self.submit_put_with(
+                key,
+                source.as_ptr(),
+                source.len(),
+                MemoryType::CpuDram,
+                Arc::new(()),
+                mode,
+            )
+        };
         wait_access(handle).into_result()
     }
     pub fn upsert_with(
@@ -261,7 +408,14 @@ impl Connector {
         let mode = self.check_blocking_copy(mode)?;
         // SAFETY: same bounded borrow as put_with, without replay.
         let handle = unsafe {
-            self.submit_upsert_with(key, source.as_ptr(), source.len(), Arc::new(()), mode)
+            self.submit_upsert_with(
+                key,
+                source.as_ptr(),
+                source.len(),
+                MemoryType::CpuDram,
+                Arc::new(()),
+                mode,
+            )
         };
         wait_access(handle).into_result()
     }
@@ -281,6 +435,7 @@ impl Connector {
                 key,
                 destination.as_mut_ptr(),
                 destination.len(),
+                MemoryType::CpuDram,
                 Arc::new(()),
                 mode,
             )
@@ -303,25 +458,29 @@ impl Connector {
     pub fn clear(&self, key: &[u8]) -> OperationHandle<ItemResult> {
         self.submit(key, Request::Clear, None)
     }
-    /// Submit a CPU source without taking ownership of its bytes.
+    /// Submit a raw source buffer without taking ownership of its bytes.
     ///
     /// # Safety
-    /// The source range must stay valid and immutable until this handle (or a
-    /// clone) is ready, or shutdown proves drain. Dropping a handle does not end
-    /// that promise. The range must not alias a granted mapping. The retained
-    /// context does not by itself extend a borrowed buffer's lifetime.
+    /// The source range must stay valid and immutable on `device` until this handle
+    /// (or a clone) is ready, or shutdown proves drain. When `device == MemoryType::CpuDram`,
+    /// the range must also be initialized so callbacks may safely form `&[u8]` via
+    /// [`crate::CopySource::as_slice`]. Dropping a handle does not end that promise.
+    /// The range must not alias a granted mapping. The retained context does not by
+    /// itself extend a borrowed buffer's lifetime.
     pub unsafe fn submit_put(
         &self,
         key: &[u8],
         source: *const u8,
         length: usize,
+        device: MemoryType,
         context: Arc<dyn Send + Sync>,
     ) -> OperationHandle<ItemResult> {
         self.submit_memory(
             key,
-            Request::Put(copy_args(length)),
+            CopyRequestKind::Put,
             source.cast_mut(),
             length,
+            device,
             context,
             crate::CopyMode::Auto,
         )
@@ -329,73 +488,84 @@ impl Connector {
     /// Submit one atomic upsert request.
     ///
     /// # Safety
-    /// The same source lifetime, immutability and disjointness rules as submit_put apply.
+    /// Same caller-memory rules as [`Connector::submit_put`].
     pub unsafe fn submit_upsert(
         &self,
         key: &[u8],
         source: *const u8,
         length: usize,
+        device: MemoryType,
         context: Arc<dyn Send + Sync>,
     ) -> OperationHandle<ItemResult> {
         self.submit_memory(
             key,
-            Request::Upsert(copy_args(length)),
+            CopyRequestKind::Upsert,
             source.cast_mut(),
             length,
+            device,
             context,
             crate::CopyMode::Auto,
         )
     }
-    /// Submit a CPU destination without taking ownership of its bytes.
+    /// Submit a raw destination buffer without taking ownership of its bytes.
     ///
     /// # Safety
-    /// The destination range must stay valid and exclusive to this operation
-    /// until true readiness or proven drain. It must not alias a granted mapping.
-    /// Dropping the observer does not release this memory promise.
+    /// The destination range must stay valid and exclusive on `device` to this operation
+    /// until true readiness or proven drain. When `device == MemoryType::CpuDram`,
+    /// the range must also be initialized so callbacks may safely form `&mut [u8]`
+    /// via [`crate::CopyDestination::as_mut_slice`]. It must not alias a granted
+    /// mapping. Dropping the observer does not release this memory promise.
     pub unsafe fn submit_get(
         &self,
         key: &[u8],
         destination: *mut u8,
         capacity: usize,
+        device: MemoryType,
         context: Arc<dyn Send + Sync>,
     ) -> OperationHandle<ItemResult> {
         self.submit_memory(
             key,
-            Request::Get(copy_args(capacity)),
+            CopyRequestKind::Get,
             destination,
             capacity,
+            device,
             context,
             crate::CopyMode::Auto,
         )
     }
+    #[allow(clippy::too_many_arguments)]
     fn submit_memory(
         &self,
         key: &[u8],
-        mut request: Request,
+        kind: CopyRequestKind,
         address: *mut u8,
         length: usize,
+        device: MemoryType,
         context: Arc<dyn Send + Sync>,
         mode: crate::CopyMode,
     ) -> OperationHandle<ItemResult> {
-        let refusal = self.entry().err().or_else(|| {
-            if length == 0 && !matches!(request, Request::Get(_)) {
-                Some(LocalFailure::InvalidValueSize)
-            } else if length > isize::MAX as usize || address.is_null() {
-                Some(LocalFailure::InvalidInput)
-            } else {
-                None
+        let wire_device = match self.entry().and_then(|()| {
+            validate_copy_buffer(
+                address,
+                length,
+                device,
+                matches!(kind, CopyRequestKind::Get),
+            )
+        }) {
+            Ok(wire_device) => wire_device,
+            Err(error) => {
+                self.discard_refused(error, context);
+                self.discard_refused(error, mode);
+                return local_result(
+                    kind.request(copy_args(length, WireCopy::Auto, WireDevice::CpuDram)),
+                    error,
+                );
             }
-        });
-        if let Some(error) = refusal {
-            self.discard_refused(error, context);
-            self.discard_refused(error, mode);
-            return local_result(request, error);
-        }
-        let (function, wire) = self.select_copy(mode);
-        if let Request::Put(args) | Request::Upsert(args) | Request::Get(args) = &mut request {
-            args.copy = wire;
-        }
-        let memory = CallerMemory::new(address, length, context, function)
+        };
+        let (src_device, dst_device) = kind.devices(device);
+        let (action, wire_copy) = self.select_copy_single(mode, src_device, dst_device);
+        let request = kind.request(copy_args(length, wire_copy, wire_device));
+        let memory = CallerMemory::new(address, length, device, context, action)
             .expect("validated non-null caller address");
         self.submit(key, request, Some(memory))
     }
@@ -459,7 +629,7 @@ impl Connector {
         handle
     }
 
-    /// Submit a bounded CPU batch. Whole-call refusal is Err; item outcomes keep input order.
+    /// Submit a bounded batch. Whole-call refusal is `Err`; item outcomes keep input order.
     /// # Safety
     /// Each buffer follows submit_put/upsert/get lifetime rules through whole-batch
     /// readiness or proven drain. GET destinations are exclusive and disjoint.
@@ -471,10 +641,8 @@ impl Connector {
         buffers: Vec<crate::BatchBuffer>,
         mode: crate::CopyMode,
     ) -> OperationHandle<crate::BatchResult> {
-        let copying = matches!(
-            kind,
-            crate::BatchKind::Put | crate::BatchKind::Upsert | crate::BatchKind::Get
-        );
+        let batch_kind = BatchRequest::from(kind);
+        let copying = matches!(batch_kind, BatchRequest::Copy(_));
         let refusal = self.entry().err().or_else(|| {
             (keys.len() > self.shared.options.maximum_batch_items
                 || (copying && keys.len() != buffers.len())
@@ -488,55 +656,67 @@ impl Connector {
             self.discard_refused(error, mode);
             return result::ready(Err(error));
         }
-        let (function, wire) = if copying {
-            self.select_copy(mode)
+        let (snapshot, wire) = if copying {
+            self.snapshot_copy(mode)
         } else {
             crate::copy::discard(self.shared.id(), mode);
-            (None, nixl_store_ipc::session::WireCopy::Auto)
+            (None, WireCopy::Auto)
         };
         let mut buffers = buffers.into_iter();
         let inputs = (0..keys.len())
-            .map(|_| {
-                let (length, memory, invalid) = if copying {
+            .map(|_| match batch_kind {
+                BatchRequest::Copy(copy_kind) => {
                     let buffer = buffers.next().unwrap();
-                    let invalid = if buffer.length > isize::MAX as usize || buffer.address.is_null()
-                    {
-                        Some(LocalFailure::InvalidInput)
-                    } else if buffer.length == 0 && !matches!(kind, crate::BatchKind::Get) {
-                        Some(LocalFailure::InvalidValueSize)
-                    } else {
-                        None
-                    };
                     let length = buffer.length;
-                    let memory = if invalid.is_none() {
-                        CallerMemory::new(buffer.address, length, buffer.context, function.clone())
-                    } else {
-                        crate::copy::discard(self.shared.id(), buffer.context);
-                        None
-                    };
-                    (length, memory, invalid)
-                } else {
-                    (0, None, None)
-                };
-                let mut args = copy_args(length);
-                args.copy = wire;
-                let request = match kind {
-                    crate::BatchKind::Put => Request::Put(args),
-                    crate::BatchKind::Upsert => Request::Upsert(args),
-                    crate::BatchKind::Get => Request::Get(args),
-                    crate::BatchKind::SizeQuery => Request::SizeQuery,
-                    crate::BatchKind::Clear => Request::Clear,
-                };
-                crate::batch::Input {
-                    request,
-                    memory,
-                    invalid,
+                    match validate_copy_buffer(
+                        buffer.address,
+                        length,
+                        buffer.device,
+                        matches!(copy_kind, CopyRequestKind::Get),
+                    ) {
+                        Ok(wire_device) => {
+                            let (src_device, dst_device) = copy_kind.devices(buffer.device);
+                            let action = snapshot
+                                .as_ref()
+                                .expect("copying batch took snapshot")
+                                .resolve(src_device, dst_device);
+                            let memory = CallerMemory::new(
+                                buffer.address,
+                                length,
+                                buffer.device,
+                                buffer.context,
+                                action,
+                            );
+                            crate::batch::Input {
+                                request: copy_kind.request(copy_args(length, wire, wire_device)),
+                                memory,
+                                invalid: None,
+                            }
+                        }
+                        Err(error) => {
+                            crate::copy::discard(self.shared.id(), buffer.context);
+                            crate::batch::Input {
+                                request: copy_kind.request(copy_args(
+                                    length,
+                                    wire,
+                                    WireDevice::CpuDram,
+                                )),
+                                memory: None,
+                                invalid: Some(error),
+                            }
+                        }
+                    }
                 }
+                BatchRequest::Metadata(request) => crate::batch::Input {
+                    request,
+                    memory: None,
+                    invalid: None,
+                },
             })
             .collect();
         // Release the submission snapshot before enqueue: a fast copy may finish
         // and registry replacement may otherwise leave this as its last owner.
-        crate::copy::discard(self.shared.id(), function);
+        crate::copy::discard(self.shared.id(), snapshot);
         let (handle, state) = result::pair(Some(self.shared.identity.clone()));
         let call = crate::batch::plan(
             keys,
@@ -549,24 +729,42 @@ impl Connector {
         self.enqueue(call);
         handle
     }
-    fn select_copy(
+    /// Resolve the copy action and wire mode for one single-item operation.
+    fn select_copy_single(
         &self,
         mode: crate::CopyMode,
-    ) -> (
-        Option<Arc<crate::CopyFunction>>,
-        nixl_store_ipc::session::WireCopy,
-    ) {
+        src_device: MemoryType,
+        dst_device: MemoryType,
+    ) -> (Option<CopyAction>, WireCopy) {
         match mode {
+            crate::CopyMode::Callback(function) => {
+                (Some(CopyAction::Function(function)), WireCopy::Callback)
+            }
             crate::CopyMode::Auto => (
                 self.shared
                     .functions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .clone(),
-                nixl_store_ipc::session::WireCopy::Auto,
+                    .resolve(src_device, dst_device),
+                WireCopy::Auto,
+            ),
+        }
+    }
+    /// Snapshot the registry or per-call callback once for a whole logical batch.
+    fn snapshot_copy(&self, mode: crate::CopyMode) -> (Option<CopySnapshot>, WireCopy) {
+        match mode {
+            crate::CopyMode::Auto => (
+                Some(CopySnapshot::Auto(
+                    self.shared
+                        .functions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone(),
+                )),
+                WireCopy::Auto,
             ),
             crate::CopyMode::Callback(function) => {
-                (Some(function), nixl_store_ipc::session::WireCopy::Callback)
+                (Some(CopySnapshot::Callback(function)), WireCopy::Callback)
             }
         }
     }
@@ -609,6 +807,7 @@ impl Connector {
             .map(|source| crate::BatchBuffer {
                 address: source.as_ptr().cast_mut(),
                 length: source.len(),
+                device: MemoryType::CpuDram,
                 context: Arc::new(()),
             })
             .collect();
@@ -653,6 +852,7 @@ impl Connector {
             .map(|destination| crate::BatchBuffer {
                 address: destination.as_mut_ptr(),
                 length: destination.len(),
+                device: MemoryType::CpuDram,
                 context: Arc::new(()),
             })
             .collect();
@@ -749,11 +949,32 @@ impl Drop for Connector {
     }
 }
 
-fn copy_args(length: usize) -> nixl_store_ipc::session::CopyArgs {
+/// Validate a raw copy buffer and convert its device for the wire.
+fn validate_copy_buffer(
+    address: *mut u8,
+    length: usize,
+    device: MemoryType,
+    is_get: bool,
+) -> Result<WireDevice, LocalFailure> {
+    let wire_device = WireDevice::try_from(device).map_err(|_| LocalFailure::InvalidInput)?;
+    if length > isize::MAX as usize || address.is_null() {
+        return Err(LocalFailure::InvalidInput);
+    }
+    if length == 0 && !is_get {
+        return Err(LocalFailure::InvalidValueSize);
+    }
+    Ok(wire_device)
+}
+
+fn copy_args(
+    length: usize,
+    copy: WireCopy,
+    device: WireDevice,
+) -> nixl_store_ipc::session::CopyArgs {
     nixl_store_ipc::session::CopyArgs {
         length: length as u64,
-        copy: nixl_store_ipc::session::WireCopy::Auto,
-        device: nixl_store_ipc::session::WireDevice::CpuDram,
+        copy,
+        device,
     }
 }
 fn local_result(request: Request, error: LocalFailure) -> OperationHandle<ItemResult> {
@@ -1193,8 +1414,21 @@ impl Session {
         {
             Ok((token, work)) => {
                 let operation = self.active[i].as_mut().unwrap();
+                let memory = match operation.memory.take().unwrap().into_executable() {
+                    Ok(memory) => memory,
+                    Err(memory) => {
+                        drop_memory(self.shared.id(), Some(memory));
+                        let started = work.try_start().expect("no copy has been queued");
+                        // SAFETY: no copy was started and caller memory was dropped.
+                        let report =
+                            unsafe { started.finish(Err(crate::CopyError::NoCopyFnRegistered)) };
+                        let result = self.transport.records.finish_copy(token, report);
+                        self.reported(index, result);
+                        return;
+                    }
+                };
                 let payload = Arc::new(Mutex::new(Some(CopyData {
-                    memory: operation.memory.take().unwrap(),
+                    memory,
                     mapping,
                     grant,
                     kind: operation.request.kind(),

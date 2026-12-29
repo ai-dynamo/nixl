@@ -15,16 +15,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use nixl_store_types::internal::{RequestSeq, RpcSessionId, WriteFailed};
+use nixl_store_types::internal::{
+    FenceOwner, FenceResolution, InstallReadFence, ObjectId, ReadFenceInstalled, ReadFenceKind,
+    ReadFenceResolved, RequestSeq, ResolveReadFence, RpcSessionId, SlotRef, WriteFailed,
+};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
 use tracing::{Span, debug, debug_span, error, trace, warn};
 
 use super::{
-    ClearOperation, ConnectorReply, Effect, EnqueueError, Event, GetOperation, ManagerReplyRoute,
-    ManagerRequest, ManagerReservation, ManagerResponse, OperationRef, OrchestrationConfig,
-    Outcome, OutputChannels, PutOperation, Router, ShardMessage, SharedServices,
-    SizeQueryOperation, StepContext,
+    ClearOperation, ConnectorReply, Effect, EnqueueError, Event, GetOperation,
+    InstallFenceResponder, ManagerReplyRoute, ManagerRequest, ManagerReservation, ManagerResponse,
+    OperationRef, OrchestrationConfig, Outcome, OutputChannels, PutOperation,
+    ResolveFenceResponder, Router, ShardMessage, SharedServices, SizeQueryOperation, StepContext,
+    TransferResultRoute,
 };
 
 /// Test-only interception of the otherwise process-fatal capacity violation.
@@ -159,12 +163,28 @@ struct OperationEntry {
     /// The Manager RPC session the operation started under. Every Manager
     /// message of the operation is sent under it.
     session: RpcSessionId,
-    reservation: Arc<dyn ManagerReservation>,
+    reservation: Option<Arc<dyn ManagerReservation>>,
     state: Operation,
     /// The Manager requests the operation has outstanding.
     pending_requests: Vec<RequestSeq>,
     /// The running staging-wait deadline, while the operation waits for staging.
     deadline: Option<JoinHandle<()>>,
+}
+
+/// A key binding published on one of this NSClient's Local segments.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LocalBinding {
+    session: RpcSessionId,
+    state: LocalBindingState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LocalBindingState {
+    Published(SlotRef),
+    Fenced {
+        slot_ref: SlotRef,
+        fence_owner: FenceOwner,
+    },
 }
 
 /// One key shard.
@@ -173,6 +193,8 @@ pub struct Shard {
     index: usize,
     /// Each live operation.
     operations: HashMap<OperationRef, OperationEntry>,
+    /// Local bindings for keys owned by this shard.
+    local_bindings: HashMap<ObjectId, LocalBinding>,
     /// Operation expected to receive each Manager response, by the RPC
     /// session and sequence of its request.
     manager_requests: HashMap<(RpcSessionId, RequestSeq), (OperationRef, ResponseCheck)>,
@@ -198,6 +220,7 @@ impl Shard {
         Self {
             index,
             operations: HashMap::new(),
+            local_bindings: HashMap::new(),
             manager_requests: HashMap::new(),
             manager_reply_route: router.manager_reply_route(index),
             effects: Vec::new(),
@@ -205,6 +228,19 @@ impl Shard {
             router,
             staging_wait_deadline: config.staging_wait_deadline,
             local_proposals: config.local_proposals,
+        }
+    }
+
+    /// Returns the unfenced Local slot published for `object_id` under the
+    /// current Manager session, if any.
+    pub(super) fn published_local_slot(&self, object_id: &ObjectId) -> Option<SlotRef> {
+        let binding = self.local_bindings.get(object_id)?;
+        if binding.session != self.env.manager_session() {
+            return None;
+        }
+        match binding.state {
+            LocalBindingState::Published(slot_ref) => Some(slot_ref),
+            LocalBindingState::Fenced { .. } => None,
         }
     }
 
@@ -237,9 +273,13 @@ impl Shard {
                 permit,
                 reservation,
                 credit,
-            } => self.start(operation, reservation, |ctx| {
-                GetOperation::start(operation, &request, permit, credit, ctx).map(Operation::Get)
-            }),
+            } => {
+                let local_slot = self.published_local_slot(request.object_id());
+                self.start(operation, reservation, |ctx| {
+                    GetOperation::start(operation, &request, local_slot, permit, credit, ctx)
+                        .map(Operation::Get)
+                });
+            }
             ShardMessage::StartClear {
                 operation,
                 request,
@@ -275,6 +315,8 @@ impl Shard {
                 }
             }
             ShardMessage::ManagerSessionChanged { old_session } => {
+                self.local_bindings
+                    .retain(|_, binding| binding.session != old_session);
                 // A delayed notification must not end operations that already
                 // started under a later session.
                 let lost: Vec<_> = self
@@ -288,6 +330,16 @@ impl Shard {
                 }
             }
             ShardMessage::Event { operation, event } => self.handle_event(operation, event),
+            ShardMessage::InstallReadFence {
+                session,
+                request,
+                responder,
+            } => self.handle_install_read_fence(session, request, responder),
+            ShardMessage::ResolveReadFence {
+                session,
+                request,
+                responder,
+            } => self.handle_resolve_read_fence(session, request, responder),
         }
     }
 
@@ -312,6 +364,11 @@ impl Shard {
         let _entered = span.clone().entered();
         let session = reservation.session_id();
         let mut effects = std::mem::take(&mut self.effects);
+        if session != self.env.manager_session() {
+            drop(start);
+            self.finish_obsolete_start(operation, session, reservation, effects);
+            return;
+        }
         let mut ctx = StepContext::new(
             operation,
             &self.env.services,
@@ -320,8 +377,30 @@ impl Shard {
         );
         match start(&mut ctx) {
             Ok(state) => {
+                if !matches!(effects.first(), Some(Effect::Manager(_))) {
+                    trace!(
+                        kind = state.kind(),
+                        shard = self.index,
+                        "operation started locally"
+                    );
+                    self.operations.insert(
+                        operation,
+                        OperationEntry {
+                            span,
+                            session,
+                            reservation: None,
+                            state,
+                            pending_requests: Vec::new(),
+                            deadline: None,
+                        },
+                    );
+                    drop(reservation);
+                    self.reply_only(operation, &mut effects);
+                    self.effects = effects;
+                    return;
+                }
                 let Effect::Manager(request) = effects.remove(0) else {
-                    unreachable!("every started operation begins with a Manager request");
+                    unreachable!("checked Manager request above");
                 };
                 let accepts = response_check(&request);
                 match reservation.request(request, &self.manager_reply_route) {
@@ -337,7 +416,7 @@ impl Shard {
                             OperationEntry {
                                 span,
                                 session,
-                                reservation: Arc::clone(&reservation),
+                                reservation: Some(Arc::clone(&reservation)),
                                 state,
                                 pending_requests: vec![request_seq],
                                 deadline: None,
@@ -353,19 +432,7 @@ impl Shard {
                             self.local_proposals,
                             &mut effects,
                         ));
-                        drop(reservation);
-                        self.router.forget(operation);
-                        warn!(
-                            ipc_session = operation.session_id().get(),
-                            operation = operation.operation_id().get(),
-                            rpc_session = session.get(),
-                            "the Manager RPC session is no longer current"
-                        );
-                        effects.push(Effect::Reply(ConnectorReply::Completed(
-                            Outcome::ManagerSessionLost,
-                        )));
-                        self.reply_only(operation, &mut effects);
-                        self.effects = effects;
+                        self.finish_obsolete_start(operation, session, reservation, effects);
                         return;
                     }
                     Err(error) => {
@@ -385,14 +452,36 @@ impl Shard {
                 return;
             }
         }
-        self.dispatch(operation, session, reservation.as_ref(), &mut effects);
+        self.dispatch(operation, session, Some(reservation.as_ref()), &mut effects);
+        self.effects = effects;
+    }
+
+    fn finish_obsolete_start(
+        &mut self,
+        operation: OperationRef,
+        session: RpcSessionId,
+        reservation: Arc<dyn ManagerReservation>,
+        mut effects: Vec<Effect>,
+    ) {
+        drop(reservation);
+        self.router.forget(operation);
+        warn!(
+            ipc_session = operation.session_id().get(),
+            operation = operation.operation_id().get(),
+            rpc_session = session.get(),
+            "the Manager RPC session is no longer current"
+        );
+        effects.push(Effect::Reply(ConnectorReply::Completed(
+            Outcome::ManagerSessionLost,
+        )));
+        self.reply_only(operation, &mut effects);
         self.effects = effects;
     }
 
     fn reply_only(&self, operation: OperationRef, effects: &mut Vec<Effect>) {
         for effect in effects.drain(..) {
             let Effect::Reply(reply) = effect else {
-                unreachable!("an unstarted operation emits only its terminal reply");
+                unreachable!("a local or unstarted operation emits only connector replies");
             };
             if let ConnectorReply::Completed(outcome) = &reply {
                 trace!(?outcome, "operation completed");
@@ -469,7 +558,7 @@ impl Shard {
         let _entered = entry.span.clone().entered();
         let session = entry.session;
         // Retain capacity through retirement and dispatch of the step's cleanup.
-        let reservation = Arc::clone(&entry.reservation);
+        let reservation = entry.reservation.clone();
         let mut effects = std::mem::take(&mut self.effects);
         let retired = entry.state.step(
             event,
@@ -483,7 +572,7 @@ impl Shard {
         if retired {
             self.retire(operation);
         }
-        self.dispatch(operation, session, reservation.as_ref(), &mut effects);
+        self.dispatch(operation, session, reservation.as_deref(), &mut effects);
         self.effects = effects;
     }
 
@@ -533,9 +622,13 @@ impl Shard {
         &mut self,
         operation: OperationRef,
         session: RpcSessionId,
-        reservation: &dyn ManagerReservation,
+        reservation: Option<&dyn ManagerReservation>,
         effects: &mut Vec<Effect>,
     ) {
+        let transfer_route = TransferResultRoute {
+            shard: self.index,
+            operation,
+        };
         for effect in effects.drain(..) {
             match effect {
                 Effect::Reply(reply) => {
@@ -545,22 +638,137 @@ impl Shard {
                     self.env.outputs.connector.reply(operation, reply)
                 }
                 Effect::Manager(request) => {
+                    let reservation = reservation.expect("Manager effect requires a reservation");
                     self.send_manager_request(session, operation, reservation, request)
                 }
                 Effect::WriteFailed(failure) => {
+                    let reservation = reservation.expect("Manager effect requires a reservation");
                     self.send_write_failed(session, operation, reservation, failure)
                 }
                 Effect::GetCompletion(completion) => {
+                    let reservation = reservation.expect("Manager effect requires a reservation");
                     if let Err(error) = reservation.completion(completion) {
                         self.handle_enqueue_error(session, operation, error);
                     }
                 }
-                Effect::Transfer(plan) => self.env.outputs.transfers.submit(operation, plan),
-                Effect::Fence(peer) => self.env.outputs.transfers.fence(operation, peer),
+                Effect::Transfer(plan) => self.env.outputs.transfers.submit(transfer_route, plan),
+                Effect::Fence(peer) => self.env.outputs.transfers.fence(transfer_route, peer),
                 Effect::WaitForStaging => self.start_deadline(operation),
                 Effect::Wake(next) => self.route_wake(next),
+                Effect::PublishLocal(publish) => {
+                    if session == self.env.manager_session() {
+                        self.local_bindings.insert(
+                            publish.object_id().clone(),
+                            LocalBinding {
+                                session,
+                                state: LocalBindingState::Published(publish.slot_ref()),
+                            },
+                        );
+                    }
+                }
             }
         }
+    }
+
+    fn handle_install_read_fence(
+        &mut self,
+        session: RpcSessionId,
+        request: InstallReadFence,
+        responder: Box<dyn InstallFenceResponder>,
+    ) {
+        if session != self.env.manager_session() {
+            responder.reject("obsolete Manager session");
+            return;
+        }
+        let Entry::Occupied(mut entry) = self.local_bindings.entry(request.object_id().clone())
+        else {
+            responder.reject("Local binding does not match InstallReadFence");
+            return;
+        };
+        let binding = entry.get();
+        if binding.session != session {
+            responder.reject("obsolete Manager session");
+            return;
+        }
+        match binding.state {
+            LocalBindingState::Published(current) => {
+                if current != request.slot_ref() {
+                    responder.reject("Local binding SlotRef does not match InstallReadFence");
+                    return;
+                }
+            }
+            LocalBindingState::Fenced {
+                slot_ref: current,
+                fence_owner,
+            } => {
+                if current != request.slot_ref() {
+                    responder.reject("Local binding SlotRef does not match InstallReadFence");
+                    return;
+                }
+                if fence_owner != request.fence_owner() {
+                    responder.reject("Local binding fence owner does not match InstallReadFence");
+                    return;
+                }
+            }
+        }
+        let object_id = match request.kind() {
+            ReadFenceKind::Hold => {
+                entry.get_mut().state = LocalBindingState::Fenced {
+                    slot_ref: request.slot_ref(),
+                    fence_owner: request.fence_owner(),
+                };
+                entry.key().clone()
+            }
+            ReadFenceKind::Remove => entry.remove_entry().0,
+        };
+        responder.respond(ReadFenceInstalled::new(
+            request.fence_owner(),
+            object_id,
+            request.slot_ref(),
+        ));
+    }
+
+    fn handle_resolve_read_fence(
+        &mut self,
+        session: RpcSessionId,
+        request: ResolveReadFence,
+        responder: Box<dyn ResolveFenceResponder>,
+    ) {
+        if session == self.env.manager_session()
+            && let Entry::Occupied(mut entry) =
+                self.local_bindings.entry(request.object_id().clone())
+            && entry.get().session == session
+            && let LocalBindingState::Fenced {
+                slot_ref,
+                fence_owner,
+            } = entry.get().state
+            && slot_ref == request.slot_ref()
+            && fence_owner == request.fence_owner()
+        {
+            match request.resolution() {
+                FenceResolution::RestoreOld => {
+                    entry.get_mut().state = LocalBindingState::Published(request.slot_ref());
+                }
+                FenceResolution::RemoveOld => {
+                    entry.remove();
+                }
+                FenceResolution::ReplaceWith(new_slot) => {
+                    // Validated LocalPublish commits establish replacements for a key;
+                    // if the old binding is still Fenced, clear it so local reads miss.
+                    warn!(
+                        rpc_session = session.get(),
+                        object_id = ?request.object_id(),
+                        ?new_slot,
+                        "ResolveReadFence(ReplaceWith) arrived without LocalPublish for key; clearing local binding"
+                    );
+                    entry.remove();
+                }
+            }
+        }
+        responder.respond(ReadFenceResolved::new(
+            request.fence_owner(),
+            request.object_id().clone(),
+        ));
     }
 
     /// Sends and records one response-correlated Manager request under `session`.
@@ -715,8 +923,8 @@ mod tests {
 
     use nixl_store_types::api::CopySpec;
     use nixl_store_types::internal::{
-        AbortPutRequest, AcquireSeqNum, CommitRequest, CommitResponse, GetIpcRequest,
-        PutIpcRequest, PutRequestKind, SegmentRef, StableMetadataQueryRequest,
+        AbortPutRequest, AcquireSeqNum, CommitRequest, CommitResponse, GetIpcRequest, LocalPublish,
+        PeerId, Placement, PutIpcRequest, PutRequestKind, SegmentRef, StableMetadataQueryRequest,
         StableMetadataQueryResponse, StableMetadataQueryRpcError, StartGetRequest,
         StartGetResponse, StartPutError, StartPutRequest, StartPutResponse, WriteFailureReason,
     };
@@ -1537,5 +1745,823 @@ mod tests {
 
         harness.reply(MANAGER_SESSION, SEQ, answer);
         assert!(published(&harness.pump()));
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    enum InstallReply {
+        Installed(ReadFenceInstalled),
+        Rejected(String),
+    }
+
+    #[derive(Debug)]
+    struct RecordingInstallResponder(Arc<Mutex<Option<InstallReply>>>);
+
+    impl RecordingInstallResponder {
+        fn pair() -> (Box<Self>, Arc<Mutex<Option<InstallReply>>>) {
+            let state = Arc::new(Mutex::new(None));
+            (Box::new(Self(Arc::clone(&state))), state)
+        }
+    }
+
+    impl InstallFenceResponder for RecordingInstallResponder {
+        fn respond(self: Box<Self>, response: ReadFenceInstalled) {
+            *lock(&self.0) = Some(InstallReply::Installed(response));
+        }
+
+        fn reject(self: Box<Self>, reason: &str) {
+            *lock(&self.0) = Some(InstallReply::Rejected(reason.to_owned()));
+        }
+    }
+
+    #[derive(Debug)]
+    struct RecordingResolveResponder(Arc<Mutex<Option<ReadFenceResolved>>>);
+
+    impl RecordingResolveResponder {
+        fn pair() -> (Box<Self>, Arc<Mutex<Option<ReadFenceResolved>>>) {
+            let state = Arc::new(Mutex::new(None));
+            (Box::new(Self(Arc::clone(&state))), state)
+        }
+    }
+
+    impl ResolveFenceResponder for RecordingResolveResponder {
+        fn respond(self: Box<Self>, response: ReadFenceResolved) {
+            *lock(&self.0) = Some(response);
+        }
+    }
+
+    impl Harness {
+        fn commit_local_put(&mut self, id: u64, key: &[u8], start_seq: u64) -> SlotRef {
+            self.put(id, key);
+            let sent = self.pump();
+            let [Sent::Manager(ManagerRequest::StartPut(start)), ..] = &sent[..] else {
+                panic!("expected StartPut, got {sent:?}");
+            };
+            let proposal = start.local_proposal().expect("Local proposal").buffer();
+            let session = self.env.manager_session();
+            self.reply(
+                session,
+                RequestSeq::new(start_seq),
+                ManagerResponse::StartPut(StartPutResponse::Put {
+                    placement: Placement::LocalAccepted { buffer: proposal },
+                }),
+            );
+            self.send(id, copied());
+            let sent = self.pump();
+            assert!(
+                matches!(&sent[..], [Sent::Manager(ManagerRequest::Commit(_))]),
+                "expected Commit, got {sent:?}"
+            );
+            let slot_ref = proposal.slot_ref();
+            self.reply(
+                session,
+                RequestSeq::new(start_seq + 1),
+                ManagerResponse::Commit(CommitResponse::Committed {
+                    publish: Some(LocalPublish::new(object_id(key), slot_ref, 10)),
+                }),
+            );
+            self.pump();
+            slot_ref
+        }
+
+        fn install_fence(
+            &mut self,
+            session: RpcSessionId,
+            request: InstallReadFence,
+        ) -> InstallReply {
+            let (responder, reply) = RecordingInstallResponder::pair();
+            self.router.install_read_fence(session, request, responder);
+            self.pump();
+            lock(&reply).clone().expect("InstallReadFence must reply")
+        }
+
+        fn resolve_fence(
+            &mut self,
+            session: RpcSessionId,
+            request: ResolveReadFence,
+        ) -> ReadFenceResolved {
+            let (responder, reply) = RecordingResolveResponder::pair();
+            self.router.resolve_read_fence(session, request, responder);
+            self.pump();
+            lock(&reply).clone().expect("ResolveReadFence must reply")
+        }
+    }
+
+    #[test]
+    fn local_publish_and_install_read_fence_hold_and_remove() {
+        let mut harness = Harness::with_local_proposals(1);
+        let key = object_id(b"k1");
+        let s1 = harness.commit_local_put(1, b"k1", 1);
+        assert_eq!(harness.shard.published_local_slot(&key), Some(s1));
+
+        let owner1 = FenceOwner::new(PeerId::new(1), MANAGER_SESSION, RequestSeq::new(10));
+        let owner2 = FenceOwner::new(PeerId::new(1), MANAGER_SESSION, RequestSeq::new(11));
+        let wrong_slot = remote_slot(10).slot_ref();
+
+        // Obsolete Manager session, unknown key, or wrong SlotRef before fencing: rejected.
+        let obsolete = RpcSessionId::new(MANAGER_SESSION.get() + 1);
+        assert!(matches!(
+            harness.install_fence(
+                obsolete,
+                InstallReadFence::new(owner1, key.clone(), s1, ReadFenceKind::Hold),
+            ),
+            InstallReply::Rejected(_)
+        ));
+        assert!(matches!(
+            harness.install_fence(
+                MANAGER_SESSION,
+                InstallReadFence::new(owner1, object_id(b"unknown"), s1, ReadFenceKind::Hold),
+            ),
+            InstallReply::Rejected(_)
+        ));
+        assert!(matches!(
+            harness.install_fence(
+                MANAGER_SESSION,
+                InstallReadFence::new(owner1, key.clone(), wrong_slot, ReadFenceKind::Hold),
+            ),
+            InstallReply::Rejected(_)
+        ));
+        assert_eq!(harness.shard.published_local_slot(&key), Some(s1));
+
+        // Hold hides the published slot and replies ReadFenceInstalled.
+        let expected = ReadFenceInstalled::new(owner1, key.clone(), s1);
+        assert_eq!(
+            harness.install_fence(
+                MANAGER_SESSION,
+                InstallReadFence::new(owner1, key.clone(), s1, ReadFenceKind::Hold),
+            ),
+            InstallReply::Installed(expected.clone()),
+        );
+        assert_eq!(harness.shard.published_local_slot(&key), None);
+
+        // Repeat Hold with (owner1, s1) is idempotent.
+        assert_eq!(
+            harness.install_fence(
+                MANAGER_SESSION,
+                InstallReadFence::new(owner1, key.clone(), s1, ReadFenceKind::Hold),
+            ),
+            InstallReply::Installed(expected.clone()),
+        );
+        assert_eq!(harness.shard.published_local_slot(&key), None);
+
+        // Different owner or wrong SlotRef while Fenced is rejected with distinct reasons.
+        assert_eq!(
+            harness.install_fence(
+                MANAGER_SESSION,
+                InstallReadFence::new(owner2, key.clone(), s1, ReadFenceKind::Hold),
+            ),
+            InstallReply::Rejected(
+                "Local binding fence owner does not match InstallReadFence".to_owned(),
+            )
+        );
+        assert_eq!(
+            harness.install_fence(
+                MANAGER_SESSION,
+                InstallReadFence::new(owner1, key.clone(), wrong_slot, ReadFenceKind::Hold),
+            ),
+            InstallReply::Rejected(
+                "Local binding SlotRef does not match InstallReadFence".to_owned(),
+            )
+        );
+
+        // Remove with (owner1, s1) removes the fenced entry and replies ReadFenceInstalled.
+        assert_eq!(
+            harness.install_fence(
+                MANAGER_SESSION,
+                InstallReadFence::new(owner1, key.clone(), s1, ReadFenceKind::Remove),
+            ),
+            InstallReply::Installed(expected),
+        );
+        assert_eq!(harness.shard.published_local_slot(&key), None);
+        assert!(matches!(
+            harness.install_fence(
+                MANAGER_SESSION,
+                InstallReadFence::new(owner1, key.clone(), s1, ReadFenceKind::Hold),
+            ),
+            InstallReply::Rejected(_)
+        ));
+
+        // Remove directly on an unfenced Published binding also removes it.
+        let key2 = object_id(b"k2");
+        let s2 = harness.commit_local_put(2, b"k2", 3);
+        assert_eq!(harness.shard.published_local_slot(&key2), Some(s2));
+        assert_eq!(
+            harness.install_fence(
+                MANAGER_SESSION,
+                InstallReadFence::new(owner2, key2.clone(), s2, ReadFenceKind::Remove),
+            ),
+            InstallReply::Installed(ReadFenceInstalled::new(owner2, key2.clone(), s2)),
+        );
+        assert_eq!(harness.shard.published_local_slot(&key2), None);
+    }
+
+    #[test]
+    fn resolve_read_fence_restores_replaces_and_removes() {
+        let mut harness = Harness::with_local_proposals(1);
+        let key = object_id(b"k");
+        let other = object_id(b"other");
+        let s1 = harness.commit_local_put(1, b"k", 1);
+        let s_other = harness.commit_local_put(2, b"other", 3);
+        assert_ne!(s1, s_other);
+        let owner1 = FenceOwner::new(PeerId::new(1), MANAGER_SESSION, RequestSeq::new(10));
+        let owner2 = FenceOwner::new(PeerId::new(1), MANAGER_SESSION, RequestSeq::new(11));
+        let owner3 = FenceOwner::new(PeerId::new(1), MANAGER_SESSION, RequestSeq::new(12));
+
+        // Hold -> RestoreOld -> Some(s1).
+        harness.install_fence(
+            MANAGER_SESSION,
+            InstallReadFence::new(owner1, key.clone(), s1, ReadFenceKind::Hold),
+        );
+        assert_eq!(harness.shard.published_local_slot(&key), None);
+        assert_eq!(
+            harness.resolve_fence(
+                MANAGER_SESSION,
+                ResolveReadFence::new(owner1, key.clone(), s1, FenceResolution::RestoreOld),
+            ),
+            ReadFenceResolved::new(owner1, key.clone()),
+        );
+        assert_eq!(harness.shard.published_local_slot(&key), Some(s1));
+
+        // Hold -> mismatched owner/slot/session leaves Fenced intact, still replies ReadFenceResolved.
+        harness.install_fence(
+            MANAGER_SESSION,
+            InstallReadFence::new(owner1, key.clone(), s1, ReadFenceKind::Hold),
+        );
+        assert_eq!(
+            harness.resolve_fence(
+                MANAGER_SESSION,
+                ResolveReadFence::new(owner2, key.clone(), s1, FenceResolution::RestoreOld),
+            ),
+            ReadFenceResolved::new(owner2, key.clone()),
+        );
+        assert_eq!(
+            harness.resolve_fence(
+                MANAGER_SESSION,
+                ResolveReadFence::new(owner1, key.clone(), s_other, FenceResolution::RestoreOld),
+            ),
+            ReadFenceResolved::new(owner1, key.clone()),
+        );
+        assert_eq!(
+            harness.resolve_fence(
+                RpcSessionId::new(MANAGER_SESSION.get() + 1),
+                ResolveReadFence::new(owner1, key.clone(), s1, FenceResolution::RestoreOld),
+            ),
+            ReadFenceResolved::new(owner1, key.clone()),
+        );
+        assert_eq!(
+            harness
+                .shard
+                .local_bindings
+                .get(&key)
+                .map(|b| (b.session, b.state)),
+            Some((
+                MANAGER_SESSION,
+                LocalBindingState::Fenced {
+                    slot_ref: s1,
+                    fence_owner: owner1,
+                },
+            )),
+        );
+
+        // Unconfirmed ReplaceWith(s_other) (committed for `other`, never LocalPublish-ed for `k`)
+        // must clear `k`'s fenced binding so local reads miss instead of reading `other`'s slot.
+        assert_eq!(
+            harness.resolve_fence(
+                MANAGER_SESSION,
+                ResolveReadFence::new(
+                    owner1,
+                    key.clone(),
+                    s1,
+                    FenceResolution::ReplaceWith(s_other),
+                ),
+            ),
+            ReadFenceResolved::new(owner1, key.clone()),
+        );
+        assert!(!harness.shard.local_bindings.contains_key(&key));
+        assert_eq!(harness.shard.published_local_slot(&key), None);
+        assert_eq!(harness.shard.published_local_slot(&other), Some(s_other));
+
+        // Same-owner update: re-publish s2 on `k`, fence `s2`, publish replacement `s3` via
+        // validated LocalPublish, and resolve with ReplaceWith(s3) -> preserves Some(s3).
+        harness.env.services.local_slots.authorize_release(s1);
+        let s2 = harness.commit_local_put(3, b"k", 5);
+        assert_eq!(harness.shard.published_local_slot(&key), Some(s2));
+        harness.install_fence(
+            MANAGER_SESSION,
+            InstallReadFence::new(owner2, key.clone(), s2, ReadFenceKind::Hold),
+        );
+        assert_eq!(harness.shard.published_local_slot(&key), None);
+        harness.env.services.local_slots.authorize_release(s_other);
+        let s3 = harness.commit_local_put(4, b"k", 7);
+        assert_eq!(harness.shard.published_local_slot(&key), Some(s3));
+        assert_eq!(
+            harness.resolve_fence(
+                MANAGER_SESSION,
+                ResolveReadFence::new(owner2, key.clone(), s2, FenceResolution::ReplaceWith(s3)),
+            ),
+            ReadFenceResolved::new(owner2, key.clone()),
+        );
+        assert_eq!(harness.shard.published_local_slot(&key), Some(s3));
+
+        // Hold(s3) -> RemoveOld -> None.
+        harness.install_fence(
+            MANAGER_SESSION,
+            InstallReadFence::new(owner3, key.clone(), s3, ReadFenceKind::Hold),
+        );
+        assert_eq!(
+            harness.resolve_fence(
+                MANAGER_SESSION,
+                ResolveReadFence::new(owner3, key.clone(), s3, FenceResolution::RemoveOld),
+            ),
+            ReadFenceResolved::new(owner3, key.clone()),
+        );
+        assert_eq!(harness.shard.published_local_slot(&key), None);
+    }
+
+    #[test]
+    fn resolve_read_fence_leaves_newer_published_binding_intact() {
+        let mut harness = Harness::with_local_proposals(1);
+        let key = object_id(b"k");
+        let owner1 = FenceOwner::new(PeerId::new(1), MANAGER_SESSION, RequestSeq::new(10));
+        let s1 = harness.commit_local_put(1, b"k", 1);
+        harness.install_fence(
+            MANAGER_SESSION,
+            InstallReadFence::new(owner1, key.clone(), s1, ReadFenceKind::Hold),
+        );
+        assert_eq!(harness.shard.published_local_slot(&key), None);
+
+        // A newer PUT commits LocalPublish(key, s2) before ResolveReadFence arrives.
+        let s2 = harness.commit_local_put(2, b"k", 3);
+        assert_ne!(s1, s2);
+        assert_eq!(harness.shard.published_local_slot(&key), Some(s2));
+
+        let s3 = SlotRef::new(
+            s1.segment_ref(),
+            s1.pool_epoch(),
+            nixl_store_types::internal::AllocationSerial::new(3),
+        );
+        for resolution in [
+            FenceResolution::RestoreOld,
+            FenceResolution::RemoveOld,
+            FenceResolution::ReplaceWith(s3),
+        ] {
+            assert_eq!(
+                harness.resolve_fence(
+                    MANAGER_SESSION,
+                    ResolveReadFence::new(owner1, key.clone(), s1, resolution),
+                ),
+                ReadFenceResolved::new(owner1, key.clone()),
+            );
+            assert_eq!(harness.shard.published_local_slot(&key), Some(s2));
+        }
+    }
+
+    #[test]
+    fn manager_session_change_clears_old_session_local_bindings() {
+        let mut harness = Harness::with_local_proposals(1);
+        let key = object_id(b"k");
+        let s1 = harness.commit_local_put(1, b"k", 1);
+        assert_eq!(harness.shard.published_local_slot(&key), Some(s1));
+
+        let next = RpcSessionId::new(MANAGER_SESSION.get() + 1);
+        let old = harness.env.set_manager_session(next);
+        assert_eq!(old, MANAGER_SESSION);
+        assert_eq!(harness.shard.published_local_slot(&key), None);
+
+        harness.router.manager_session_changed(MANAGER_SESSION);
+        harness.pump();
+        assert_eq!(harness.shard.published_local_slot(&key), None);
+        assert!(harness.shard.local_bindings.is_empty());
+    }
+
+    #[test]
+    fn obsolete_reservation_get_ends_as_lost_without_reading_new_session_value() {
+        let mut harness = Harness::with_local_proposals(1);
+        // Reserve two GETs under the initial Manager session before switching sessions.
+        let obsolete_fit = harness.reservation(MANAGER_SESSION);
+        let obsolete_small = harness.reservation(MANAGER_SESSION);
+
+        let next = RpcSessionId::new(MANAGER_SESSION.get() + 1);
+        assert_eq!(harness.env.set_manager_session(next), MANAGER_SESSION);
+        harness.recorder.restart_request_sequence();
+        harness.router.manager_session_changed(MANAGER_SESSION);
+        harness.pump();
+
+        // Publish a Local binding under the replacement Manager session.
+        let _s_new = harness.commit_local_put(1, b"local-key", 1);
+
+        // Neither GET admitted under the old session may read `next`'s value or
+        // observe `next`'s value length via BufferTooSmall.
+        for (id, capacity, reservation) in [(2, 100, obsolete_fit), (3, 4, obsolete_small)] {
+            let (permit, credit) = harness.admission.admit_get(SESSION).unwrap();
+            let request = GetIpcRequest::new(object_id(b"local-key"), capacity, CopySpec::Auto);
+            let shard = harness.router.shard_for(request.object_id());
+            harness
+                .router
+                .start(
+                    operation(id),
+                    shard,
+                    ShardMessage::StartGet {
+                        operation: operation(id),
+                        request,
+                        permit,
+                        reservation,
+                        credit,
+                    },
+                )
+                .unwrap();
+            let sent = harness.pump();
+            assert!(
+                matches!(
+                    &sent[..],
+                    [Sent::Reply(op, ConnectorReply::Completed(Outcome::ManagerSessionLost))]
+                        if *op == operation(id)
+                ),
+                "expected ManagerSessionLost for obsolete GET {id}, got {sent:?}"
+            );
+            assert!(!harness.shard.operations.contains_key(&operation(id)));
+        }
+
+        // A GET admitted under the current Manager session still hits CopyingLocal.
+        harness.get(4, b"local-key");
+        let sent = harness.pump();
+        assert!(
+            matches!(
+                &sent[..],
+                [Sent::Reply(op, ConnectorReply::FromStore(range))]
+                    if *op == operation(4)
+                        && range.region_id() == LOCAL_REGION
+                        && range.length() == 10
+            ),
+            "expected CopyingLocal for current-session GET, got {sent:?}"
+        );
+        harness.send(4, copied());
+        assert!(matches!(
+            &harness.pump()[..],
+            [Sent::Reply(op, ConnectorReply::Completed(Outcome::Read(10)))]
+                if *op == operation(4)
+        ));
+    }
+
+    #[test]
+    fn obsolete_reservation_releases_admission_before_completed_reply() {
+        type LostProbe = (
+            usize,
+            usize,
+            Result<(), crate::orchestration::AdmissionError>,
+        );
+
+        #[derive(Debug)]
+        struct ProbeOnLost {
+            recorder: Arc<Recorder>,
+            admission: Arc<Admission>,
+            on_lost: std::sync::Mutex<Option<LostProbe>>,
+        }
+
+        impl ConnectorPort for ProbeOnLost {
+            fn reply(&self, operation: OperationRef, reply: ConnectorReply) {
+                if matches!(
+                    reply,
+                    ConnectorReply::Completed(Outcome::ManagerSessionLost)
+                ) {
+                    let active = self.admission.active_operations();
+                    let credits_in_use = self.admission.completion_credits_in_use();
+                    let probe = self.admission.admit_get(SESSION).map(drop);
+                    *self.on_lost.lock().unwrap() = Some((active, credits_in_use, probe));
+                }
+                self.recorder.reply(operation, reply);
+            }
+        }
+
+        let config = OrchestrationConfig {
+            session_admission_limit: 1,
+            process_admission_limit: 1,
+            get_completion_credits: 2,
+            local_proposals: true,
+            ..OrchestrationConfig::default()
+        };
+        config.validate().unwrap();
+        let (router, mut mailboxes) = Router::new(std::num::NonZeroUsize::MIN);
+        let (recorder, _sent) = Recorder::new();
+        let admission = Arc::new(Admission::new(&config));
+        admission.open_session(SESSION).unwrap();
+        let probe = Arc::new(ProbeOnLost {
+            recorder: Arc::clone(&recorder),
+            admission: Arc::clone(&admission),
+            on_lost: std::sync::Mutex::new(None),
+        });
+        let env = Arc::new(ShardEnv::new(
+            SharedServices {
+                staging: staging_pool(1),
+                local_slots: Arc::new(local_slots()),
+                peers: PeerMetadataCache::new(16),
+                acquire_seq: AcquireSeqGenerator::new(),
+                peer_id: LOCAL_PEER,
+            },
+            OutputChannels {
+                connector: Arc::clone(&probe) as Arc<dyn ConnectorPort>,
+                manager: Arc::clone(&recorder) as Arc<dyn ManagerPort>,
+                transfers: Arc::clone(&recorder) as Arc<dyn TransferPort>,
+            },
+            MANAGER_SESSION,
+        ));
+        let mut shard = Shard::new(0, Arc::clone(&env), Arc::clone(&router), &config);
+
+        let reservation = recorder.reserve_credits(MANAGER_SESSION, 2).unwrap();
+        let (permit, credit) = admission.admit_get(SESSION).unwrap();
+        let request = GetIpcRequest::new(object_id(b"k"), 100, CopySpec::Auto);
+        let target = router.shard_for(request.object_id());
+        router
+            .start(
+                operation(1),
+                target,
+                ShardMessage::StartGet {
+                    operation: operation(1),
+                    request,
+                    permit,
+                    reservation,
+                    credit,
+                },
+            )
+            .unwrap();
+
+        let next = RpcSessionId::new(MANAGER_SESSION.get() + 1);
+        assert_eq!(env.set_manager_session(next), MANAGER_SESSION);
+
+        let message = mailboxes[0].try_recv().unwrap();
+        shard.handle(message);
+        assert_eq!(
+            *probe.on_lost.lock().unwrap(),
+            Some((0, 0, Ok(()))),
+            "operation permit and GET completion credit must already be returned when ManagerSessionLost is delivered"
+        );
+    }
+
+    #[test]
+    fn copying_local_returns_manager_credits_before_copy_done() {
+        #[derive(Debug)]
+        struct ProbeOnFromStore {
+            recorder: Arc<Recorder>,
+            on_from_store: std::sync::Mutex<Option<Result<(), EnqueueError>>>,
+        }
+
+        impl ConnectorPort for ProbeOnFromStore {
+            fn reply(&self, operation: OperationRef, reply: ConnectorReply) {
+                if matches!(reply, ConnectorReply::FromStore(_)) {
+                    let probe = self.recorder.reserve_credits(MANAGER_SESSION, 2).map(drop);
+                    *self.on_from_store.lock().unwrap() = Some(probe);
+                }
+                self.recorder.reply(operation, reply);
+            }
+        }
+
+        let config = OrchestrationConfig {
+            local_proposals: true,
+            ..OrchestrationConfig::default()
+        };
+        let (router, mut mailboxes) = Router::new(std::num::NonZeroUsize::MIN);
+        let (recorder, sent) = Recorder::new();
+        let probe = Arc::new(ProbeOnFromStore {
+            recorder: Arc::clone(&recorder),
+            on_from_store: std::sync::Mutex::new(None),
+        });
+        let env = Arc::new(ShardEnv::new(
+            SharedServices {
+                staging: staging_pool(1),
+                local_slots: Arc::new(local_slots()),
+                peers: PeerMetadataCache::new(16),
+                acquire_seq: AcquireSeqGenerator::new(),
+                peer_id: LOCAL_PEER,
+            },
+            OutputChannels {
+                connector: Arc::clone(&probe) as Arc<dyn ConnectorPort>,
+                manager: Arc::clone(&recorder) as Arc<dyn ManagerPort>,
+                transfers: Arc::clone(&recorder) as Arc<dyn TransferPort>,
+            },
+            MANAGER_SESSION,
+        ));
+        let admission = Admission::new(&config);
+        admission.open_session(SESSION).unwrap();
+        let mut harness = Harness {
+            shard: Shard::new(0, Arc::clone(&env), Arc::clone(&router), &config),
+            env,
+            recorder,
+            router,
+            mailbox: mailboxes.remove(0),
+            sent,
+            admission,
+        };
+        harness.recorder.set_reservation_capacity(2);
+        let _s1 = harness.commit_local_put(1, b"local-key", 1);
+        assert_eq!(harness.recorder.reserved_credits(), 0);
+
+        harness.get(2, b"local-key");
+        assert_eq!(harness.recorder.reserved_credits(), 2);
+        let sent = harness.pump();
+        assert!(
+            matches!(
+                &sent[..],
+                [Sent::Reply(op, ConnectorReply::FromStore(range))]
+                    if *op == operation(2)
+                        && range.region_id() == LOCAL_REGION
+                        && range.length() == 10
+            ),
+            "expected FromStore from Local slot, got {sent:?}"
+        );
+        assert_eq!(
+            *probe.on_from_store.lock().unwrap(),
+            Some(Ok(())),
+            "Manager credits must already be returned when FromStore is published"
+        );
+        assert_eq!(harness.recorder.reserved_credits(), 0);
+        assert!(harness.shard.operations.contains_key(&operation(2)));
+        assert!(harness.shard.manager_requests.is_empty());
+
+        // While GET 2's local copy is still in flight, GET 3 on an unknown key
+        // reserves all 2 Manager credits and sends StartGet.
+        harness.get(3, b"unknown-key");
+        let sent = harness.pump();
+        assert!(
+            matches!(
+                &sent[..],
+                [Sent::Manager(ManagerRequest::StartGet(request))]
+                    if request.object_id() == &object_id(b"unknown-key")
+            ),
+            "expected StartGet for unknown key, got {sent:?}"
+        );
+        assert_eq!(harness.recorder.reserved_credits(), 2);
+
+        harness.send(2, copied());
+        let sent = harness.pump();
+        assert!(matches!(
+            &sent[..],
+            [Sent::Reply(op, ConnectorReply::Completed(Outcome::Read(10)))]
+                if *op == operation(2)
+        ));
+        assert!(!harness.shard.operations.contains_key(&operation(2)));
+    }
+
+    #[test]
+    fn fences_switch_shard_gets_between_local_and_manager() {
+        use nixl_store_types::internal::StartGetError;
+
+        let mut harness = Harness::with_local_proposals(1);
+        let key = object_id(b"k");
+        let s1 = harness.commit_local_put(1, b"k", 1);
+        let s_other = harness.commit_local_put(2, b"other", 3);
+        let owner1 = FenceOwner::new(PeerId::new(1), MANAGER_SESSION, RequestSeq::new(10));
+        let owner2 = FenceOwner::new(PeerId::new(1), MANAGER_SESSION, RequestSeq::new(11));
+
+        // 1. Published s1: GET hits CopyingLocal (FromStore in Local region, no StartGet).
+        harness.get(3, b"k");
+        let sent = harness.pump();
+        assert!(
+            matches!(
+                &sent[..],
+                [Sent::Reply(op, ConnectorReply::FromStore(range))]
+                    if *op == operation(3)
+                        && range.region_id() == LOCAL_REGION
+                        && range.offset() == 0
+                        && range.length() == 10
+            ),
+            "expected CopyingLocal(s1), got {sent:?}"
+        );
+        harness.send(3, copied());
+        assert!(matches!(
+            &harness.pump()[..],
+            [Sent::Reply(op, ConnectorReply::Completed(Outcome::Read(10)))]
+                if *op == operation(3)
+        ));
+
+        // 2. InstallReadFence(Hold, owner1, s1): GET sends StartGet.
+        assert!(matches!(
+            harness.install_fence(
+                MANAGER_SESSION,
+                InstallReadFence::new(owner1, key.clone(), s1, ReadFenceKind::Hold),
+            ),
+            InstallReply::Installed(_)
+        ));
+        harness.get(4, b"k");
+        let sent = harness.pump();
+        assert!(
+            matches!(&sent[..], [Sent::Manager(ManagerRequest::StartGet(_))]),
+            "expected StartGet while fenced, got {sent:?}"
+        );
+        harness.reply(
+            MANAGER_SESSION,
+            RequestSeq::new(5),
+            ManagerResponse::StartGet(StartGetResponse::Rejected {
+                error: StartGetError::MissingKey,
+            }),
+        );
+        harness.pump();
+
+        // 3. ResolveReadFence(RestoreOld, owner1, s1): GET hits CopyingLocal(s1) again.
+        harness.resolve_fence(
+            MANAGER_SESSION,
+            ResolveReadFence::new(owner1, key.clone(), s1, FenceResolution::RestoreOld),
+        );
+        harness.get(5, b"k");
+        let sent = harness.pump();
+        assert!(
+            matches!(
+                &sent[..],
+                [Sent::Reply(op, ConnectorReply::FromStore(range))]
+                    if *op == operation(5)
+                        && range.region_id() == LOCAL_REGION
+                        && range.offset() == 0
+                        && range.length() == 10
+            ),
+            "expected CopyingLocal(s1) after RestoreOld, got {sent:?}"
+        );
+        harness.send(5, copied());
+        assert!(matches!(
+            &harness.pump()[..],
+            [Sent::Reply(op, ConnectorReply::Completed(Outcome::Read(10)))]
+                if *op == operation(5)
+        ));
+
+        // 4. Unconfirmed cross-key ReplaceWith(s_other) clears `k`'s binding so GET sends StartGet
+        // instead of reading `other`'s Local slot.
+        assert!(matches!(
+            harness.install_fence(
+                MANAGER_SESSION,
+                InstallReadFence::new(owner2, key.clone(), s1, ReadFenceKind::Hold),
+            ),
+            InstallReply::Installed(_)
+        ));
+        harness.resolve_fence(
+            MANAGER_SESSION,
+            ResolveReadFence::new(
+                owner2,
+                key.clone(),
+                s1,
+                FenceResolution::ReplaceWith(s_other),
+            ),
+        );
+        harness.get(6, b"k");
+        let sent = harness.pump();
+        assert!(
+            matches!(&sent[..], [Sent::Manager(ManagerRequest::StartGet(_))]),
+            "expected StartGet after unconfirmed cross-key ReplaceWith, got {sent:?}"
+        );
+        harness.reply(
+            MANAGER_SESSION,
+            RequestSeq::new(6),
+            ManagerResponse::StartGet(StartGetResponse::Rejected {
+                error: StartGetError::MissingKey,
+            }),
+        );
+        harness.pump();
+    }
+
+    #[test]
+    fn draining_slot_stays_allocated_until_copy_done() {
+        let mut harness = Harness::with_local_proposals(1);
+        let key = object_id(b"k");
+        let s1 = harness.commit_local_put(1, b"k", 1);
+        let owner = FenceOwner::new(PeerId::new(1), MANAGER_SESSION, RequestSeq::new(10));
+
+        // Start GET on s1 (CopyingLocal in flight).
+        harness.get(2, b"k");
+        let sent = harness.pump();
+        assert!(matches!(
+            &sent[..],
+            [Sent::Reply(op, ConnectorReply::FromStore(range))]
+                if *op == operation(2) && range.region_id() == LOCAL_REGION
+        ));
+
+        // Fence with Remove and authorize release while GET 2 is still copying.
+        assert!(matches!(
+            harness.install_fence(
+                MANAGER_SESSION,
+                InstallReadFence::new(owner, key, s1, ReadFenceKind::Remove),
+            ),
+            InstallReply::Installed(_)
+        ));
+        harness.env.services.local_slots.authorize_release(s1);
+
+        // New GET sends StartGet, while s1 stays allocated until GET 2's CopyDone.
+        harness.get(3, b"k");
+        let sent = harness.pump();
+        assert!(matches!(
+            &sent[..],
+            [Sent::Manager(ManagerRequest::StartGet(_))]
+        ));
+        let [(_, counts)] = harness.env.services.local_slots.counts()[..] else {
+            panic!("one Local segment");
+        };
+        assert!(counts.allocated_bytes > 0);
+
+        harness.send(2, copied());
+        let sent = harness.pump();
+        assert!(matches!(
+            &sent[..],
+            [Sent::Reply(op, ConnectorReply::Completed(Outcome::Read(10)))]
+                if *op == operation(2)
+        ));
+        let [(_, counts)] = harness.env.services.local_slots.counts()[..] else {
+            panic!("one Local segment");
+        };
+        assert_eq!(counts.allocated_bytes, 0);
     }
 }

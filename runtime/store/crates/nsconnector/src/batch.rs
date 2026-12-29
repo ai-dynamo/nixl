@@ -29,6 +29,7 @@ pub enum BatchKind {
 pub struct BatchBuffer {
     pub address: *mut u8,
     pub length: usize,
+    pub device: nixl_store_types::api::MemoryType,
     pub context: Arc<dyn Send + Sync>,
 }
 pub(crate) enum Reply {

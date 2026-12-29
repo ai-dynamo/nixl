@@ -6,17 +6,7 @@ import asyncio
 
 
 def await_future(future):
-    future._check_process()
-    observer = iterator = None
-    try:
-        observer = future._check_process(observe(future))
-        iterator = future._check_process(observer.__await__())
-        # Observer cleanup can execute Python, so guard the retained iterator next.
-        observer = None
-        return future._check_process(iterator)
-    except BaseException as error:
-        future._check_process((observer, iterator, error))
-        raise
+    return observe(future).__await__()
 
 
 async def observe(future):

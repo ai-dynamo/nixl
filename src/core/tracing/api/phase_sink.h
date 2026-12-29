@@ -39,6 +39,8 @@
 #include "tracing/api/record.h"
 #include "tracing/api/trace_identity.h"
 
+class nixlSerDes;
+
 /**
  * @brief Fixed set of backend phases.
  *
@@ -283,6 +285,36 @@ public:
     [[nodiscard]] virtual const nixl::trace::TraceIdentity *
     currentIdentity() const noexcept = 0;
 
+    /**
+     * @brief The baggage the application gave the agent's call into this backend,
+     * under the same rules as currentIdentity(); empty when it gave none.
+     */
+    [[nodiscard]] virtual std::string_view
+    currentBaggage() const noexcept = 0;
+
+    /**
+     * @brief Append the trace tags of @p identity to @p ser_des: `tctx`, then `treq` when
+     * it has a request id, and `tbag` when @p baggage is not empty. Appends nothing unless
+     * @p identity is sampled.
+     */
+    virtual void
+    writeTraceTags(nixlSerDes &ser_des,
+                   const nixl::trace::TraceIdentity &identity,
+                   std::string_view baggage) const = 0;
+
+    /** @brief The number of bytes writeTraceTags() appends for the same arguments. */
+    [[nodiscard]] virtual std::size_t
+    traceTagsSize(const nixl::trace::TraceIdentity &identity,
+                  std::string_view baggage) const noexcept = 0;
+
+    /**
+     * @brief Read the trace tags at the read position of @p ser_des and, when they hold a
+     * sampled context, record nixl::notif.received under it, naming @p remote_agent.
+     * Unreadable tags record nothing.
+     */
+    virtual void
+    recordNotifReceived(nixlSerDes &ser_des, std::string_view remote_agent) noexcept = 0;
+
 protected:
     nixlBackendTraceSink() noexcept = default;
 };
@@ -303,14 +335,16 @@ public:
             return;
         }
         if (const nixl::trace::TraceIdentity *identity = sink->currentIdentity()) {
-            *this = nixlBackendPostTrace(sink, *identity);
+            *this = nixlBackendPostTrace(sink, *identity, sink->currentBaggage());
         }
     }
 
     nixlBackendPostTrace(nixlBackendTraceSink *sink,
-                         const nixl::trace::TraceIdentity &identity) noexcept
+                         const nixl::trace::TraceIdentity &identity,
+                         std::string_view baggage = {}) noexcept
         : sink_(identity.context.sampled() ? sink : nullptr),
           identity_(identity),
+          baggage_((sink_ != nullptr) ? baggage : std::string_view{}),
           needsTimestamps_((sink_ != nullptr) && sink_->needsTimestamps()) {}
 
     [[nodiscard]] bool
@@ -326,6 +360,19 @@ public:
     [[nodiscard]] const nixl::trace::TraceIdentity &
     identity() const noexcept {
         return identity_;
+    }
+
+    /** @brief The post's baggage, a view: for a post, of the request's own copy, which
+     *         stays unchanged until the post completes or its request is released;
+     *         for a genNotif, of the call's options, for that call only. */
+    [[nodiscard]] std::string_view
+    baggage() const noexcept {
+        return baggage_;
+    }
+
+    [[nodiscard]] std::size_t
+    encodedSize() const noexcept {
+        return (sink_ != nullptr) ? sink_->traceTagsSize(identity_, baggage_) : 0;
     }
 
     [[nodiscard]] nixlTime::us_t
@@ -363,6 +410,7 @@ public:
 private:
     nixlBackendTraceSink *sink_ = nullptr;
     nixl::trace::TraceIdentity identity_;
+    std::string_view baggage_;
     bool needsTimestamps_ = false;
 };
 
@@ -374,7 +422,9 @@ public:
 
     explicit nixlBackendPostTrace(nixlBackendTraceSink *) noexcept {}
 
-    nixlBackendPostTrace(nixlBackendTraceSink *, const nixl::trace::TraceIdentity &) noexcept {}
+    nixlBackendPostTrace(nixlBackendTraceSink *,
+                         const nixl::trace::TraceIdentity &,
+                         std::string_view = {}) noexcept {}
 
     [[nodiscard]] constexpr bool
     active() const noexcept {
@@ -384,6 +434,16 @@ public:
     [[nodiscard]] nixl::trace::TraceIdentity
     identity() const noexcept {
         return {};
+    }
+
+    [[nodiscard]] constexpr std::string_view
+    baggage() const noexcept {
+        return {};
+    }
+
+    [[nodiscard]] constexpr std::size_t
+    encodedSize() const noexcept {
+        return 0;
     }
 
     [[nodiscard]] constexpr nixlTime::us_t
@@ -404,5 +464,37 @@ public:
 };
 
 #endif
+
+namespace nixl::trace {
+
+#if defined(NIXL_TRACE_ENABLED)
+
+inline void
+addTraceTags(nixlSerDes &ser_des, const nixlBackendPostTrace &trace) {
+    if (trace.active()) {
+        trace.sink()->writeTraceTags(ser_des, trace.identity(), trace.baggage());
+    }
+}
+
+inline void
+recordNotifReceived(nixlSerDes &ser_des,
+                    nixlBackendTraceSink *sink,
+                    std::string_view remote_agent) noexcept {
+    if (sink != nullptr) {
+        sink->recordNotifReceived(ser_des, remote_agent);
+    }
+}
+
+#else
+
+inline void
+addTraceTags(nixlSerDes &, const nixlBackendPostTrace &) noexcept {}
+
+inline void
+recordNotifReceived(nixlSerDes &, nixlBackendTraceSink *, std::string_view) noexcept {}
+
+#endif
+
+} // namespace nixl::trace
 
 #endif // NIXL_SRC_CORE_TRACING_API_PHASE_SINK_H

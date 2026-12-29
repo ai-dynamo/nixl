@@ -19,14 +19,14 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use nixl_store_allocator::GlobalReservation;
 use nixl_store_types::internal::{
     AcquireSeqNum, AllocationAuthority, FenceOwner, FenceResolution, InstallReadFence,
     LocalPublish, ObjectId, PeerId, PoolEpoch, ReadFenceKind, ReleaseAuthorization, RequestSeq,
-    ResolveReadFence, RpcSessionId, SegmentId, SegmentRef, SlotBufferRef, SlotGeneration, SlotId,
-    SlotIndex, SlotRef,
+    ResolveReadFence, RpcSessionId, SegmentRef, SlotBufferRef, SlotId, SlotRef,
 };
 use thiserror::Error;
-use tracing::{debug, trace};
+use tracing::{debug, error, trace};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct MutationId {
@@ -91,11 +91,23 @@ enum BindingFence {
     },
 }
 
+/// Why a slotted pending mutation was moved into `cancelled_writes`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CancelledReason {
+    /// Cancelled by an incoming Clear.
+    Clear,
+    /// Cancelled because the Update's old Local read fence failed to install.
+    FenceFailed,
+}
+
 /// Result of acknowledging `ReadFenceInstalled` in `SlotTable`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ReadFenceAck {
     /// Update's old Local fence is installed and ready for Commit.
-    Update(MutationId),
+    Update {
+        mutation: MutationId,
+        commit_parked: bool,
+    },
     /// Clear's fence is installed and the binding is removed; the slot drains,
     /// and `release_ready` reports that no reader holds it.
     Cleared { release_ready: bool },
@@ -149,8 +161,12 @@ pub(crate) enum FailedReadFence {
     Clear,
     /// An already-aborted or mismatched Update's fence failed; nothing left to do.
     AbortedUpdate,
-    /// A live Update's fence failed before Commit or Abort.
-    LiveUpdate(MutationId),
+    /// A live Update's fence failed; the pending mutation was cancelled and any
+    /// slotted write waits in `cancelled_writes` for Commit or AbortPut.
+    LiveUpdate {
+        mutation: MutationId,
+        commit_parked: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -161,6 +177,7 @@ pub(crate) struct PendingMutation {
     base_version: Option<SlotRef>,
     stage: PlacementStage,
     update_fence_required: bool,
+    commit_parked: bool,
     value_length: u64,
 }
 
@@ -174,7 +191,6 @@ struct UpdateSwap {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ManagerSlotState {
-    Free,
     Writing,
     Readable,
     Draining,
@@ -202,8 +218,8 @@ impl<const METADATA_CAPACITY: usize> ObjectBinding<METADATA_CAPACITY> {
 
 pub(crate) struct SlotEntry {
     object_id: Option<ObjectId>,
-    slot_generation: SlotGeneration,
-    segment_id: SegmentId,
+    backing: SlotBacking,
+    pool_epoch: PoolEpoch,
     offset: u64,
     capacity: u64,
     state: ManagerSlotState,
@@ -212,10 +228,33 @@ pub(crate) struct SlotEntry {
     last_access: u64,
 }
 
+enum SlotBacking {
+    Global(Box<GlobalReservation>),
+    Local,
+}
+
+impl SlotBacking {
+    const fn authority(&self) -> AllocationAuthority {
+        match self {
+            Self::Global(_) => AllocationAuthority::Manager,
+            Self::Local => AllocationAuthority::NsClient,
+        }
+    }
+}
+
+type SlotShard = HashMap<SlotId, SlotEntry>;
+
+struct CancelledWrite {
+    object_id: ObjectId,
+    mutation_id: MutationId,
+    reason: CancelledReason,
+    commit_parked: bool,
+}
+
 pub(crate) struct ObjectShard<const METADATA_CAPACITY: usize> {
     objects: HashMap<ObjectId, ObjectBinding<METADATA_CAPACITY>>,
     pending_mutations: HashMap<ObjectId, PendingMutation>,
-    cancelled_writes: HashMap<SlotRef, (ObjectId, MutationId)>,
+    cancelled_writes: HashMap<SlotRef, CancelledWrite>,
     retained_counts: HashMap<ObjectId, usize>,
 }
 
@@ -230,19 +269,27 @@ pub(crate) struct PeerIndexes {
 /// SSOT for every allocated slot, key hashing, and key-to-slot mapping.
 pub(crate) struct SlotTable<const METADATA_CAPACITY: usize> {
     object_shards: Vec<Mutex<ObjectShard<METADATA_CAPACITY>>>,
-    slot_shards: Vec<Mutex<HashMap<SlotId, SlotEntry>>>,
+    slot_shards: Vec<Mutex<SlotShard>>,
     peer_shards: Vec<Mutex<HashMap<PeerId, Arc<PeerIndexes>>>>,
     retained_generation_limit: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ResolvedSlot {
-    segment_ref: SegmentRef,
-    pool_epoch: PoolEpoch,
-    slot_index: SlotIndex,
-    slot_generation: SlotGeneration,
+    slot_ref: SlotRef,
     offset: u64,
     capacity: u64,
+}
+
+/// Whether a `commit_mutation` call came directly from a client or from
+/// resuming a parked Update `Commit` after its read fence resolved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CommitSource {
+    /// A `Commit` request received from the client.
+    Request,
+    /// A parked `Commit` resumed after its read fence installed, failed, or
+    /// was cancelled by `Clear`.
+    Parked,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -259,12 +306,17 @@ pub(crate) enum CommitOutcome {
     Cancelled {
         releasable_slot: SlotRef,
     },
+    /// The Update's old Local read fence failed before Commit; the hidden slot
+    /// is releasable and Commit should be rejected.
+    FenceFailed {
+        releasable_slot: SlotRef,
+    },
     BaseVersionMismatch {
         releasable_slot: SlotRef,
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CommitAction {
     LocalPublish(LocalPublish),
     UpdateVisibility {
@@ -275,6 +327,9 @@ pub(crate) enum CommitAction {
         old_release_ready: bool,
     },
     RestoreOldFence(ResolveReadFence),
+    /// The Update's old Local read fence is still installing; caller parks the
+    /// Commit under the object-shard lock before any fence ack or Clear runs.
+    FencePending,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -332,6 +387,8 @@ pub(crate) enum ClearOutcome {
     /// A pre-swap update was cancelled and its still-visible base binding was
     /// independently invalidated or fenced by the same clear.
     UpdateCancelled {
+        mutation: MutationId,
+        commit_parked: bool,
         slot_ref: Option<SlotRef>,
         binding: BindingClearOutcome,
     },
@@ -363,14 +420,8 @@ impl From<BindingClearOutcome> for ClearOutcome {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GlobalReleaseOutcome {
-    Released {
-        slot_ref: SlotRef,
-        segment_id: SegmentId,
-        next_generation: SlotGeneration,
-    },
-    Retired {
-        slot_ref: SlotRef,
-    },
+    Released { slot_ref: SlotRef },
+    Retired { slot_ref: SlotRef },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -457,8 +508,6 @@ pub(crate) enum SlotTableError {
     AcquireSequenceConflict,
     #[error("counter is exhausted")]
     CounterExhausted,
-    #[error("failed to quarantine the Global allocation")]
-    QuarantineFailed,
 }
 
 impl MutationId {
@@ -508,39 +557,43 @@ impl UpsertAdmission {
 }
 
 impl ResolvedSlot {
-    pub(crate) const fn new(
-        segment_ref: SegmentRef,
-        pool_epoch: PoolEpoch,
-        slot_index: SlotIndex,
-        slot_generation: SlotGeneration,
-        offset: u64,
-        capacity: u64,
-    ) -> Self {
+    const fn from_global_reservation(reservation: &GlobalReservation) -> Self {
+        Self::new(
+            SlotRef::new(
+                reservation.segment_ref(),
+                reservation.pool_epoch(),
+                reservation.serial(),
+            ),
+            reservation.offset(),
+            reservation.capacity(),
+        )
+    }
+
+    pub(crate) const fn new(slot_ref: SlotRef, offset: u64, capacity: u64) -> Self {
         Self {
-            segment_ref,
-            pool_epoch,
-            slot_index,
-            slot_generation,
+            slot_ref,
             offset,
             capacity,
         }
     }
 
     pub(crate) const fn slot_ref(self) -> SlotRef {
-        SlotRef::new(
-            SlotId::new(self.segment_ref.peer_id(), self.slot_index),
-            self.pool_epoch,
-            self.slot_generation,
-        )
+        self.slot_ref
+    }
+
+    pub(crate) const fn segment_ref(self) -> SegmentRef {
+        self.slot_ref.segment_ref()
     }
 
     pub(crate) const fn buffer_ref(self, value_length: u64) -> SlotBufferRef {
-        SlotBufferRef::new(
-            self.slot_ref(),
-            self.segment_ref.segment_id(),
-            self.offset,
-            value_length,
-        )
+        SlotBufferRef::new(self.slot_ref(), self.offset, value_length)
+    }
+
+    fn require_local(self) -> Result<(), SlotTableError> {
+        if self.segment_ref().segment_id().allocation_authority() != AllocationAuthority::NsClient {
+            return Err(SlotTableError::SlotUnavailable);
+        }
+        Ok(())
     }
 }
 
@@ -586,7 +639,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
                 })
                 .collect(),
             slot_shards: (0..slot_shards)
-                .map(|_| Mutex::new(HashMap::new()))
+                .map(|_| Mutex::new(SlotShard::default()))
                 .collect(),
             peer_shards: (0..peer_shards)
                 .map(|_| Mutex::new(HashMap::new()))
@@ -656,9 +709,16 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         slot: ResolvedSlot,
         value_length: u64,
     ) -> Result<SlotRef, SlotTableError> {
+        slot.require_local()?;
         self.validate_resolved_slot(slot)?;
-        self.admit_put(object_id, owner, slot.segment_ref, value_length, Some(slot))?
-            .ok_or(SlotTableError::SlotUnavailable)
+        self.admit_put(
+            object_id,
+            owner,
+            slot.segment_ref(),
+            value_length,
+            Some(slot),
+        )?
+        .ok_or(SlotTableError::SlotUnavailable)
     }
 
     /// Admits an upsert and fixes its Put-or-Update branch for this mutation
@@ -703,8 +763,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
                 {
                     return Err(SlotTableError::NotReadable);
                 }
-                let needs_fence =
-                    entry.segment_id.allocation_authority() == AllocationAuthority::NsClient;
+                let needs_fence = entry.backing.authority() == AllocationAuthority::NsClient;
                 (ResolvedMode::Update, Some(slot_ref), needs_fence)
             } else {
                 (ResolvedMode::Put, None, false)
@@ -718,6 +777,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             base_version,
             stage: PlacementStage::AwaitingPlacement,
             update_fence_required,
+            commit_parked: false,
             value_length,
         };
         objects.pending_mutations.insert(object_id.clone(), pending);
@@ -785,11 +845,21 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
                     return Ok(ReadFenceAck::Restored);
                 }
                 binding.fence = Some(BindingFence::InstalledUpdate { mutation });
-                Ok(ReadFenceAck::Update(mutation))
+                let commit_parked = objects
+                    .pending_mutations
+                    .get(object_id)
+                    .is_some_and(|pending| pending.id == mutation && pending.commit_parked);
+                Ok(ReadFenceAck::Update {
+                    mutation,
+                    commit_parked,
+                })
             }
             // A repeated acknowledgement of an installed Update fence changes nothing.
             Some(BindingFence::InstalledUpdate { mutation }) if mutation.fence_owner() == owner => {
-                Ok(ReadFenceAck::Update(mutation))
+                Ok(ReadFenceAck::Update {
+                    mutation,
+                    commit_parked: false,
+                })
             }
             Some(BindingFence::InstallingClear {
                 owner: active,
@@ -859,67 +929,119 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             }
             Some(BindingFence::InstallingUpdate {
                 mutation,
-                restore_on_install,
+                restore_on_install: true,
             }) if mutation.fence_owner() == owner => {
                 binding.fence = None;
-                if restore_on_install {
-                    Ok(FailedReadFence::AbortedUpdate)
-                } else {
-                    Ok(FailedReadFence::LiveUpdate(mutation))
+                Ok(FailedReadFence::AbortedUpdate)
+            }
+            Some(BindingFence::InstallingUpdate {
+                mutation: id,
+                restore_on_install: false,
+            }) if id.fence_owner() == owner => {
+                let pending = objects
+                    .pending_mutations
+                    .get(object_id)
+                    .copied()
+                    .filter(|pending| pending.id == id);
+                let result = match pending {
+                    Some(pending) => {
+                        let cancelled_slot =
+                            self.cancel_pending_mutation(&mut objects, object_id, pending)?;
+                        Self::retain_cancelled_write(
+                            &mut objects,
+                            object_id,
+                            pending,
+                            cancelled_slot,
+                            CancelledReason::FenceFailed,
+                        );
+                        FailedReadFence::LiveUpdate {
+                            mutation: id,
+                            commit_parked: pending.commit_parked,
+                        }
+                    }
+                    None => FailedReadFence::AbortedUpdate,
+                };
+                if let Some(binding) = objects.objects.get_mut(object_id) {
+                    binding.fence = None;
                 }
+                Ok(result)
             }
             _ => Err(SlotTableError::FenceNotHeld),
         }
     }
 
-    /// Associates resolved slot with an existing writing PUT. Shared by global
-    /// allocation and manager-authorized local fallback, so admission derives
-    /// the allocation authority from the selected segment.
-    pub(crate) fn install_writing_slot(
+    /// Installs the NSClient's slot for a manager-authorized Local fallback.
+    pub(crate) fn install_local_writing_slot(
         &self,
         object_id: &ObjectId,
         owner: MutationId,
         slot: ResolvedSlot,
     ) -> Result<SlotRef, SlotTableError> {
+        slot.require_local()?;
+        self.install_writing_slot_inner(object_id, owner, slot, &mut None)
+    }
+
+    /// Installs a Global reservation under its segment and allocation serial.
+    /// A rejected installation returns the untouched reservation to its caller.
+    pub(crate) fn install_global_reservation(
+        &self,
+        object_id: &ObjectId,
+        owner: MutationId,
+        reservation: GlobalReservation,
+    ) -> Result<ResolvedSlot, (SlotTableError, GlobalReservation)> {
+        let slot = ResolvedSlot::from_global_reservation(&reservation);
+        if slot.segment_ref().segment_id().allocation_authority() != AllocationAuthority::Manager {
+            return Err((SlotTableError::SlotUnavailable, reservation));
+        }
+        let mut reservation = Some(reservation);
+        self.install_writing_slot_inner(object_id, owner, slot, &mut reservation)
+            .map(|_| slot)
+            .map_err(|error| {
+                (
+                    error,
+                    reservation.expect("a rejected installation preserves its reservation"),
+                )
+            })
+    }
+
+    fn install_writing_slot_inner(
+        &self,
+        object_id: &ObjectId,
+        owner: MutationId,
+        slot: ResolvedSlot,
+        reservation: &mut Option<GlobalReservation>,
+    ) -> Result<SlotRef, SlotTableError> {
         self.validate_resolved_slot(slot)?;
-        let writer_indexes = self.peer_indexes(owner.peer_id)?;
-        let segment_indexes = self.peer_indexes(slot.segment_ref.peer_id())?;
+        let writer_indexes = self.peer_indexes(owner.peer_id())?;
+        let segment_indexes = self.peer_indexes(slot.segment_ref().peer_id())?;
         let mut objects = self.object_shards[self.object_shard_index(object_id)]
             .lock()
             .unwrap();
         Self::check_live(&writer_indexes)?;
         Self::check_live(&segment_indexes)?;
-        let reserved_segment = {
-            let pending = Self::pending_mutation(&objects, object_id, owner)?;
-            match pending.stage {
-                PlacementStage::AwaitingPlacement
-                    if pending.request_kind == RequestKind::Upsert =>
-                {
-                    slot.segment_ref
-                }
-                PlacementStage::AwaitingAllocation { segment_ref } => segment_ref,
-                PlacementStage::Writing { .. } => {
-                    return Err(SlotTableError::SlotAlreadyAssigned);
-                }
-                PlacementStage::AwaitingPlacement => {
-                    return Err(SlotTableError::SlotUnavailable);
-                }
+        let pending = Self::pending_mutation_mut(&mut objects, object_id, owner)?;
+        let reserved_segment = match pending.stage {
+            PlacementStage::AwaitingPlacement if pending.request_kind == RequestKind::Upsert => {
+                slot.segment_ref()
             }
+            PlacementStage::AwaitingAllocation { segment_ref } => segment_ref,
+            PlacementStage::Writing { .. } => return Err(SlotTableError::SlotAlreadyAssigned),
+            PlacementStage::AwaitingPlacement => return Err(SlotTableError::SlotUnavailable),
         };
-        if reserved_segment != slot.segment_ref {
+        if reserved_segment != slot.segment_ref() {
             return Err(SlotTableError::SegmentMismatch);
         }
 
-        let slot_ref = self.activate_resolved_slot(object_id, slot)?;
-        let pending = Self::pending_mutation_mut(&mut objects, object_id, owner)?;
+        let slot_ref = self.activate_resolved_slot(object_id, slot, reservation)?;
         pending.stage = PlacementStage::Writing {
-            segment_ref: slot.segment_ref,
+            segment_ref: reserved_segment,
             slot_ref,
         };
         Ok(slot_ref)
     }
 
     /// Commits the fixed Put-or-Update mode recorded at admission.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_mutation(
         &self,
         object_id: &ObjectId,
@@ -927,14 +1049,22 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         slot_ref: SlotRef,
         base_version: Option<SlotRef>,
         metadata: Option<&[u8]>,
+        source: CommitSource,
         action_callback: impl FnOnce(CommitAction),
     ) -> Result<CommitOutcome, SlotTableError> {
         let mut objects = self.object_shards[self.object_shard_index(object_id)]
             .lock()
             .unwrap();
-        if self.acknowledge_cancelled_write(&mut objects, object_id, id, slot_ref)? {
-            return Ok(CommitOutcome::Cancelled {
-                releasable_slot: slot_ref,
+        if let Some(reason) =
+            self.acknowledge_cancelled_write(&mut objects, object_id, id, slot_ref, source)?
+        {
+            return Ok(match reason {
+                CancelledReason::Clear => CommitOutcome::Cancelled {
+                    releasable_slot: slot_ref,
+                },
+                CancelledReason::FenceFailed => CommitOutcome::FenceFailed {
+                    releasable_slot: slot_ref,
+                },
             });
         }
         let resolved_mode = Self::pending_mutation(&objects, object_id, id)?.resolved_mode;
@@ -951,6 +1081,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
                 slot_ref,
                 base_version,
                 metadata,
+                source,
                 action_callback,
             ),
             _ => Err(SlotTableError::InvalidMutationMode),
@@ -975,11 +1106,11 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         }
         let writer_indexes = self.peer_indexes(owner.peer_id)?;
         let slot_owner_indexes = self.peer_indexes(slot_ref.slot_id().peer_id())?;
-        let reserved_segment_id = match pending.stage {
+        let reserved_segment = match pending.stage {
             PlacementStage::Writing {
                 segment_ref,
                 slot_ref: assigned,
-            } if assigned == slot_ref => segment_ref.segment_id(),
+            } if assigned == slot_ref => segment_ref,
             PlacementStage::Writing { .. } => return Err(SlotTableError::StaleReference),
             _ => return Err(SlotTableError::SlotUnavailable),
         };
@@ -995,7 +1126,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             let entry = Self::validated_entry_mut(&mut slots, slot_ref)?;
             if entry.state != ManagerSlotState::Writing
                 || entry.object_id.as_ref() != Some(object_id)
-                || entry.segment_id != reserved_segment_id
+                || slot_ref.segment_ref() != reserved_segment
                 || entry.global_ref_count != 1
             {
                 return Err(SlotTableError::SlotUnavailable);
@@ -1003,7 +1134,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             if value_length > entry.capacity {
                 return Err(SlotTableError::ValueTooLarge);
             }
-            let allocation_authority = entry.segment_id.allocation_authority();
+            let allocation_authority = entry.backing.authority();
 
             let mut bindings = slot_owner_indexes.bindings.lock().unwrap();
             Self::check_live(&slot_owner_indexes)?;
@@ -1043,24 +1174,40 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         new_slot_ref: SlotRef,
         base_version: SlotRef,
         metadata: Option<&[u8]>,
+        source: CommitSource,
         action_callback: impl FnOnce(CommitAction),
     ) -> Result<CommitOutcome, SlotTableError> {
-        let pending = Self::pending_mutation(objects, object_id, id)?;
+        let pending = objects
+            .pending_mutations
+            .get_mut(object_id)
+            .ok_or(SlotTableError::PutNotFound)?;
+        if pending.id != id {
+            return Err(SlotTableError::MutationIdMismatch);
+        }
         if pending.resolved_mode != ResolvedMode::Update {
             return Err(SlotTableError::InvalidMutationMode);
         }
-        let (reserved_segment, assigned_slot) = match pending.stage {
-            PlacementStage::Writing {
-                segment_ref,
-                slot_ref,
-            } => (segment_ref, slot_ref),
-            _ => return Err(SlotTableError::SlotUnavailable),
+        if pending.commit_parked && source == CommitSource::Request {
+            return Err(SlotTableError::MutationContention);
+        }
+        let PlacementStage::Writing {
+            segment_ref: reserved_segment,
+            slot_ref: assigned_slot,
+        } = pending.stage
+        else {
+            return Err(SlotTableError::SlotUnavailable);
         };
         if assigned_slot != new_slot_ref {
             return Err(SlotTableError::StaleReference);
         }
+        if source == CommitSource::Parked {
+            // Clear before running the swap so a swap failure (e.g. a
+            // quarantined slot) leaves the mutation abortable by the client.
+            pending.commit_parked = false;
+        }
 
         if pending.base_version != Some(base_version) {
+            let pending = *pending;
             return self.reject_update_base(
                 objects,
                 object_id,
@@ -1076,6 +1223,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             .get(object_id)
             .is_some_and(|binding| binding.slot_ref == base_version && !binding.is_clearing());
         if !binding_matches {
+            let pending = *pending;
             return self.reject_update_base(
                 objects,
                 object_id,
@@ -1084,12 +1232,17 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
                 action_callback,
             );
         }
+        let opaque_metadata = metadata.map(OpaqueMetadata::try_new).transpose()?;
         let old_fence_owner = if pending.update_fence_required {
             match objects.objects.get(object_id).and_then(|b| b.fence) {
                 Some(BindingFence::InstallingUpdate {
                     mutation,
                     restore_on_install: false,
-                }) if mutation == id => return Ok(CommitOutcome::FencePending),
+                }) if mutation == id => {
+                    pending.commit_parked = true;
+                    action_callback(CommitAction::FencePending);
+                    return Ok(CommitOutcome::FencePending);
+                }
                 Some(BindingFence::InstalledUpdate { mutation }) if mutation == id => {
                     Some(mutation.fence_owner())
                 }
@@ -1099,7 +1252,6 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             None
         };
 
-        let opaque_metadata = metadata.map(OpaqueMetadata::try_new).transpose()?;
         let writer_indexes = self.peer_indexes(id.peer_id)?;
         let old_owner_indexes = self.peer_indexes(base_version.slot_id().peer_id())?;
         let new_owner_indexes = self.peer_indexes(new_slot_ref.slot_id().peer_id())?;
@@ -1163,7 +1315,15 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         // A write cancelled by Clear has no fence left to resolve: Clear owns
         // the base binding's fence.
         if let Some(slot_ref) = slot_ref
-            && self.acknowledge_cancelled_write(&mut objects, object_id, owner, slot_ref)?
+            && self
+                .acknowledge_cancelled_write(
+                    &mut objects,
+                    object_id,
+                    owner,
+                    slot_ref,
+                    CommitSource::Request,
+                )?
+                .is_some()
         {
             return Ok(ClearOutcome::ReservationCancelled {
                 slot_ref: Some(slot_ref),
@@ -1171,6 +1331,9 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             });
         }
         let pending = Self::pending_mutation(&objects, object_id, owner)?;
+        if pending.commit_parked {
+            return Err(SlotTableError::SlotUnavailable);
+        }
         let assigned_slot = Self::writing_slot(pending);
         if assigned_slot != slot_ref {
             return Err(SlotTableError::StaleReference);
@@ -1226,13 +1389,12 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             .as_ref()
             .cloned()
             .ok_or(SlotTableError::SlotUnavailable)?;
-        let segment_ref = SegmentRef::new(slot_ref.slot_id().peer_id(), entry.segment_id);
-        Ok((segment_ref, object_id))
+        Ok((slot_ref.segment_ref(), object_id))
     }
 
     /// Quarantines an exact Global destination owned by the reporting writer.
-    /// The callback runs under the object and slot locks. The writer keeps its
-    /// guard until AbortPut or acknowledgement of a Clear cancellation.
+    /// The retained reservation keeps the bytes unavailable for reuse. The
+    /// writer keeps its guard until AbortPut or Clear cancellation is acknowledged.
     /// Returns true only when this report creates the quarantine.
     pub(crate) fn write_failed(
         &self,
@@ -1240,7 +1402,6 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         writer_peer: PeerId,
         writer_session: RpcSessionId,
         slot_ref: SlotRef,
-        quarantine: impl FnOnce(SegmentRef) -> Result<(), SlotTableError>,
     ) -> Result<bool, SlotTableError> {
         let objects = self.object_shards[self.object_shard_index(object_id)]
             .lock()
@@ -1248,8 +1409,8 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         let owner = objects
             .cancelled_writes
             .get(&slot_ref)
-            .filter(|(cancelled_object, _)| cancelled_object == object_id)
-            .map(|(_, owner)| *owner)
+            .filter(|entry| &entry.object_id == object_id)
+            .map(|entry| entry.mutation_id)
             .or_else(|| {
                 objects
                     .pending_mutations
@@ -1266,7 +1427,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             .unwrap();
         let entry = Self::validated_entry_mut(&mut slots, slot_ref)?;
         if entry.object_id.as_ref() != Some(object_id)
-            || entry.segment_id.allocation_authority() != AllocationAuthority::Manager
+            || entry.backing.authority() != AllocationAuthority::Manager
             || !matches!(
                 entry.state,
                 ManagerSlotState::Writing | ManagerSlotState::Draining
@@ -1278,14 +1439,8 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         if entry.quarantined {
             return Ok(false);
         }
-        // No cancellation can release this occupancy between validation
-        // and quarantine. Even a callback failure must prevent its reuse.
         entry.quarantined = true;
         entry.state = ManagerSlotState::Draining;
-        quarantine(SegmentRef::new(
-            slot_ref.slot_id().peer_id(),
-            entry.segment_id,
-        ))?;
         Ok(true)
     }
 
@@ -1336,7 +1491,6 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         }
         Ok(SlotBufferRef::new(
             binding.slot_ref,
-            entry.segment_id,
             entry.offset,
             binding.value_length,
         ))
@@ -1419,7 +1573,13 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             let cancelled_slot = self.cancel_pending_mutation(&mut objects, object_id, pending)?;
             return match pending.resolved_mode {
                 ResolvedMode::Put => {
-                    Self::retain_cancelled_write(&mut objects, object_id, pending, cancelled_slot);
+                    Self::retain_cancelled_write(
+                        &mut objects,
+                        object_id,
+                        pending,
+                        cancelled_slot,
+                        CancelledReason::Clear,
+                    );
                     debug!(
                         ?object_id,
                         mutation_id = ?pending.id,
@@ -1448,8 +1608,16 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
                             return Err(error);
                         }
                     };
-                    Self::retain_cancelled_write(&mut objects, object_id, pending, cancelled_slot);
+                    Self::retain_cancelled_write(
+                        &mut objects,
+                        object_id,
+                        pending,
+                        cancelled_slot,
+                        CancelledReason::Clear,
+                    );
                     Ok(ClearOutcome::UpdateCancelled {
+                        mutation: pending.id,
+                        commit_parked: pending.commit_parked,
                         slot_ref: cancelled_slot,
                         binding,
                     })
@@ -1479,7 +1647,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             if entry.state != ManagerSlotState::Readable {
                 return Err(SlotTableError::NotReadable);
             }
-            entry.segment_id.allocation_authority()
+            entry.backing.authority()
         };
         if allocation_authority == AllocationAuthority::Manager {
             // A Global segment carries no local key index anywhere, so no
@@ -1605,10 +1773,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             objects.objects.remove(object_id);
             bindings.remove(object_id);
             entry.state = ManagerSlotState::Draining;
-            (
-                entry.global_ref_count == 0,
-                entry.segment_id.allocation_authority(),
-            )
+            (entry.global_ref_count == 0, entry.backing.authority())
         };
         invalidation_callback(slot_ref, authority, resolve_fence_owner);
         let outcome = BindingClearOutcome::BindingInvalidated {
@@ -1625,54 +1790,58 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         Ok(outcome)
     }
 
-    /// Removes a Global occupancy after its references drain. Quarantined
-    /// memory stays allocated; reusable memory advances to its next generation.
-    /// The caller validates Manager allocation authority through the catalog.
-    pub(crate) fn finalize_global_release(
+    /// Invalidates a drained Global occupancy before freeing its bytes.
+    /// The object shard serializes the retention refund with physical release.
+    /// The release callback takes allocator locks with only the object shard
+    /// held. Allocation drops its allocator locks before entering the slot table.
+    pub(crate) fn finalize_global_release<E: From<SlotTableError>>(
         &self,
         slot_ref: SlotRef,
-    ) -> Result<GlobalReleaseOutcome, SlotTableError> {
-        trace!(?slot_ref, "finalizing Global slot release");
-        let object_id = self.slot_object_id(slot_ref)?;
+        release: impl FnOnce(GlobalReservation) -> Result<(), E>,
+    ) -> Result<GlobalReleaseOutcome, E> {
+        let (segment_ref, object_id) = self.slot_identity(slot_ref)?;
+        if segment_ref.segment_id().allocation_authority() != AllocationAuthority::Manager {
+            return Err(SlotTableError::SlotUnavailable.into());
+        }
         let mut objects = self.object_shards[self.object_shard_index(&object_id)]
             .lock()
             .unwrap();
-        let mut slots = self.slot_shards[self.slot_shard_index(slot_ref.slot_id())]
+        let slot_id = slot_ref.slot_id();
+        let mut slots = self.slot_shards[self.slot_shard_index(slot_id)]
             .lock()
             .unwrap();
-        let entry = Self::prepare_slot_release(&mut objects, &object_id, &mut slots, slot_ref)?;
-
-        let segment_id = entry.segment_id;
-        entry.object_id = None;
-        let outcome = match entry.slot_generation.checked_next() {
-            Some(next_generation) if !entry.quarantined => {
-                entry.slot_generation = next_generation;
-                entry.state = ManagerSlotState::Free;
-                GlobalReleaseOutcome::Released {
-                    slot_ref,
-                    segment_id,
-                    next_generation,
-                }
-            }
-            _ => {
-                // TODO: Reclaim quarantined memory only after proving native
-                // transfers can no longer access it.
-                entry.state = ManagerSlotState::Retired;
-                GlobalReleaseOutcome::Retired { slot_ref }
-            }
+        let Entry::Occupied(mut record) = slots.entry(slot_id) else {
+            return Err(SlotTableError::StaleReference.into());
         };
-        trace!(
-            ?object_id,
-            ?slot_ref,
-            ?outcome,
-            "finalized Global slot release"
-        );
-        Ok(outcome)
+        let entry = record.get_mut();
+        if !Self::matches_reference(entry, slot_ref) {
+            return Err(SlotTableError::StaleReference.into());
+        }
+        if !matches!(entry.backing, SlotBacking::Global(_)) {
+            error!(?slot_ref, "Global slot has Local backing");
+            return Err(SlotTableError::SlotUnavailable.into());
+        }
+        Self::check_ready_for_release(entry)?;
+        let count = Self::retention_for_release(&mut objects, object_id)?;
+        if entry.quarantined {
+            entry.object_id = None;
+            entry.state = ManagerSlotState::Retired;
+            Self::release_retained_entry(count)?;
+            return Ok(GlobalReleaseOutcome::Retired { slot_ref });
+        }
+
+        let SlotBacking::Global(reservation) = record.remove().backing else {
+            unreachable!("Global backing was checked under the slot shard lock");
+        };
+        drop(slots);
+        let result = release(*reservation);
+        Self::release_retained_entry(count)?;
+        result?;
+        Ok(GlobalReleaseOutcome::Released { slot_ref })
     }
 
     /// Frees Manager bookkeeping and authorizes the owner to free a local slot.
-    /// The caller validates NSClient allocation authority through the catalog;
-    /// NSClient advances generation only when physical release completes.
+    /// The owner returns the private allocation once its local readers drain.
     pub(crate) fn authorize_local_release(
         &self,
         slot_ref: SlotRef,
@@ -1685,29 +1854,22 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         let mut slots = self.slot_shards[self.slot_shard_index(slot_ref.slot_id())]
             .lock()
             .unwrap();
-        let entry = Self::prepare_slot_release(&mut objects, &object_id, &mut slots, slot_ref)?;
-
-        // Retained as Free at the pre-release generation so the admission
-        // gate can still reject a replay of this allocation.
-        entry.object_id = None;
-        entry.state = ManagerSlotState::Free;
-        debug!(?object_id, ?slot_ref, "authorized Local slot release");
-        Ok(ReleaseAuthorization::new(slot_ref))
-    }
-
-    /// Returns the generation for a catalog-validated Global Segment slot.
-    pub(crate) fn current_global_generation(
-        &self,
-        slot_id: SlotId,
-    ) -> Result<SlotGeneration, SlotTableError> {
-        let slots = self.slot_shards[self.slot_shard_index(slot_id)]
-            .lock()
-            .unwrap();
-        match slots.get(&slot_id) {
-            None => Ok(SlotGeneration::INITIAL),
-            Some(entry) if entry.state == ManagerSlotState::Free => Ok(entry.slot_generation),
-            Some(_) => Err(SlotTableError::SlotUnavailable),
+        let Entry::Occupied(record) = slots.entry(slot_ref.slot_id()) else {
+            return Err(SlotTableError::StaleReference);
+        };
+        let entry = record.get();
+        if !Self::matches_reference(entry, slot_ref) {
+            return Err(SlotTableError::StaleReference);
         }
+        Self::check_ready_for_release(entry)?;
+        if entry.backing.authority() != AllocationAuthority::NsClient {
+            return Err(SlotTableError::SlotUnavailable);
+        }
+        Self::release_retained_entry(Self::retention_for_release(&mut objects, object_id)?)?;
+
+        record.remove();
+        debug!(?slot_ref, "authorized Local slot release");
+        Ok(ReleaseAuthorization::new(slot_ref))
     }
 
     /// Fences a departed peer and reconciles its readers, bindings, and PUTs.
@@ -1739,7 +1901,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
 
         self.reserve_retained(&mut objects, &object_id)?;
         let (slot_ref, stage) = if let Some(slot) = slot {
-            match self.activate_resolved_slot(&object_id, slot) {
+            match self.activate_resolved_slot(&object_id, slot, &mut None) {
                 Ok(slot_ref) => (
                     Some(slot_ref),
                     PlacementStage::Writing {
@@ -1764,6 +1926,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
                 base_version: None,
                 stage,
                 update_fence_required: false,
+                commit_parked: false,
                 value_length,
             },
         );
@@ -1774,12 +1937,13 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         &self,
         object_id: &ObjectId,
         slot: ResolvedSlot,
+        reservation: &mut Option<GlobalReservation>,
     ) -> Result<SlotRef, SlotTableError> {
         let slot_ref = slot.slot_ref();
         let mut slots = self.slot_shards[self.slot_shard_index(slot_ref.slot_id())]
             .lock()
             .unwrap();
-        Self::activate_slot(&mut slots, object_id, slot)?;
+        Self::activate_slot(&mut slots, object_id, slot, reservation)?;
         Ok(slot_ref)
     }
 
@@ -1791,91 +1955,78 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
     }
 
     fn activate_slot(
-        slots: &mut HashMap<SlotId, SlotEntry>,
+        slots: &mut SlotShard,
         object_id: &ObjectId,
         slot: ResolvedSlot,
+        reservation: &mut Option<GlobalReservation>,
     ) -> Result<(), SlotTableError> {
         let slot_ref = slot.slot_ref();
-        match slots.get_mut(&slot_ref.slot_id()) {
-            None => {
-                slots.insert(
-                    slot_ref.slot_id(),
-                    SlotEntry {
-                        object_id: Some(object_id.clone()),
-                        slot_generation: slot.slot_generation,
-                        segment_id: slot.segment_ref.segment_id(),
-                        offset: slot.offset,
-                        capacity: slot.capacity,
-                        state: ManagerSlotState::Writing,
-                        quarantined: false,
-                        global_ref_count: 1,
-                        last_access: 0,
-                    },
-                );
-                Ok(())
-            }
-            Some(entry) if entry.state == ManagerSlotState::Free => {
-                // The Manager advances the generation on release; the
-                // NSClient only at physical free, so a local reuse arrives
-                // ahead of the retained value rather than equal to it.
-                let valid_generation = match slot.segment_ref.segment_id().allocation_authority() {
-                    AllocationAuthority::NsClient => slot.slot_generation > entry.slot_generation,
-                    AllocationAuthority::Manager => slot.slot_generation == entry.slot_generation,
-                };
-                if !valid_generation {
-                    return Err(SlotTableError::StaleReference);
-                }
-                if !Self::matches_slot_layout(entry, slot) {
-                    return Err(SlotTableError::InvalidSlotLayout);
-                }
-                entry.object_id = Some(object_id.clone());
-                entry.slot_generation = slot.slot_generation;
-                entry.state = ManagerSlotState::Writing;
-                entry.global_ref_count = 1;
-                Ok(())
-            }
-            Some(entry) if entry.slot_generation != slot.slot_generation => {
-                Err(SlotTableError::StaleReference)
-            }
-            Some(_) => Err(SlotTableError::SlotUnavailable),
-        }
+        let authority = slot.segment_ref().segment_id().allocation_authority();
+        let Entry::Vacant(entry) = slots.entry(slot_ref.slot_id()) else {
+            return Err(SlotTableError::SlotUnavailable);
+        };
+        // authorize_local_release removes drained Local records, including
+        // those released by AbortPut. Keeping no tombstones bounds the table
+        // by live records. A vacant (segment, serial) key passes this check
+        // even if a new request proposes a previously retired serial.
+        //
+        // The NSClient transport sends each request once per session, with
+        // no retransmission and a fresh session on reconnect. After a
+        // successful AbortPut, release_unpublished consumes the LocalSlot.
+        // New reservations get increasing serials within the segment epoch,
+        // so the shipped NSClient never re-proposes a retired serial.
+        //
+        // A buggy or hostile NSClient can re-propose a retired serial in a
+        // new request and alias a reused range. The Manager trusts the
+        // owner's allocator to keep live reservations disjoint. A follow-up
+        // could add a bounded stale-serial guard.
+        let backing = match authority {
+            AllocationAuthority::Manager => SlotBacking::Global(Box::new(
+                reservation.take().ok_or(SlotTableError::SlotUnavailable)?,
+            )),
+            AllocationAuthority::NsClient => SlotBacking::Local,
+        };
+        entry.insert(SlotEntry {
+            object_id: Some(object_id.clone()),
+            backing,
+            pool_epoch: slot_ref.pool_epoch(),
+            offset: slot.offset,
+            capacity: slot.capacity,
+            state: ManagerSlotState::Writing,
+            quarantined: false,
+            global_ref_count: 1,
+            last_access: 0,
+        });
+        Ok(())
+    }
+
+    fn matches_reference(entry: &SlotEntry, slot_ref: SlotRef) -> bool {
+        entry.pool_epoch == slot_ref.pool_epoch()
     }
 
     fn validated_entry_mut(
-        slots: &mut HashMap<SlotId, SlotEntry>,
+        slots: &mut SlotShard,
         slot_ref: SlotRef,
     ) -> Result<&mut SlotEntry, SlotTableError> {
-        let entry = slots
-            .get_mut(&slot_ref.slot_id())
-            .ok_or(SlotTableError::StaleReference)?;
-        if entry.slot_generation != slot_ref.slot_generation() {
-            return Err(SlotTableError::StaleReference);
-        }
-        Ok(entry)
+        Self::reference_checked(slots.get_mut(&slot_ref.slot_id()), slot_ref)
     }
 
-    /// Validates release and consumes one retained generation before freeing the slot.
-    fn prepare_slot_release<'a>(
-        objects: &mut ObjectShard<METADATA_CAPACITY>,
-        object_id: &ObjectId,
-        slots: &'a mut HashMap<SlotId, SlotEntry>,
-        slot_ref: SlotRef,
-    ) -> Result<&'a mut SlotEntry, SlotTableError> {
-        let entry = Self::validated_entry_mut(slots, slot_ref)?;
+    fn check_ready_for_release(entry: &SlotEntry) -> Result<(), SlotTableError> {
         if entry.state != ManagerSlotState::Draining || entry.global_ref_count != 0 {
             return Err(SlotTableError::SlotUnavailable);
         }
-        let Entry::Occupied(count) = objects.retained_counts.entry(object_id.clone()) else {
-            return Err(SlotTableError::StaleReference);
-        };
-        Self::release_retained_entry(count)?;
-        Ok(entry)
+        Ok(())
     }
 
-    fn matches_slot_layout(entry: &SlotEntry, slot: ResolvedSlot) -> bool {
-        entry.segment_id == slot.segment_ref.segment_id()
-            && entry.offset == slot.offset
-            && entry.capacity == slot.capacity
+    fn retention_for_release(
+        objects: &mut ObjectShard<METADATA_CAPACITY>,
+        object_id: ObjectId,
+    ) -> Result<OccupiedEntry<'_, ObjectId, usize>, SlotTableError> {
+        match objects.retained_counts.entry(object_id) {
+            Entry::Occupied(count) if *count.get() > 0 => Ok(count),
+            Entry::Occupied(_) => Err(SlotTableError::SlotUnavailable),
+            Entry::Vacant(_) => Err(SlotTableError::StaleReference),
+        }
     }
 
     fn slot_object_id(&self, slot_ref: SlotRef) -> Result<ObjectId, SlotTableError> {
@@ -1933,7 +2084,6 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         let entry = Self::validated_entry(&slots, slot_ref)?;
         Ok(Some(SlotBufferRef::new(
             slot_ref,
-            entry.segment_id,
             entry.offset,
             pending.value_length,
         )))
@@ -2004,19 +2154,25 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         object_id: &ObjectId,
         id: MutationId,
         slot_ref: SlotRef,
-    ) -> Result<bool, SlotTableError> {
-        let matches = objects.cancelled_writes.get(&slot_ref).is_some_and(
-            |(cancelled_object, cancelled_id)| cancelled_object == object_id && *cancelled_id == id,
-        );
-        if !matches {
-            return Ok(false);
+        source: CommitSource,
+    ) -> Result<Option<CancelledReason>, SlotTableError> {
+        let Some(entry) = objects
+            .cancelled_writes
+            .get(&slot_ref)
+            .filter(|entry| entry.object_id == *object_id && entry.mutation_id == id)
+        else {
+            return Ok(None);
+        };
+        if entry.commit_parked && source == CommitSource::Request {
+            return Err(SlotTableError::MutationContention);
         }
+        let reason = entry.reason;
         let mut slots = self.slot_shards[self.slot_shard_index(slot_ref.slot_id())]
             .lock()
             .unwrap();
         Self::cancel_writer(&mut slots, slot_ref)?;
         objects.cancelled_writes.remove(&slot_ref);
-        Ok(true)
+        Ok(Some(reason))
     }
 
     fn reject_update_base(
@@ -2062,11 +2218,18 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         object_id: &ObjectId,
         pending: PendingMutation,
         slot_ref: Option<SlotRef>,
+        reason: CancelledReason,
     ) {
         if let Some(slot_ref) = slot_ref {
-            objects
-                .cancelled_writes
-                .insert(slot_ref, (object_id.clone(), pending.id));
+            objects.cancelled_writes.insert(
+                slot_ref,
+                CancelledWrite {
+                    object_id: object_id.clone(),
+                    mutation_id: pending.id,
+                    reason,
+                    commit_parked: pending.commit_parked,
+                },
+            );
         }
         objects.pending_mutations.remove(object_id);
     }
@@ -2125,8 +2288,8 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             Self::validate_update_entries(object_id, swap, old_entry, new_entry)?;
 
         let old_release_ready = old_entry.global_ref_count == 0;
-        let old_authority = old_entry.segment_id.allocation_authority();
-        let new_authority = new_entry.segment_id.allocation_authority();
+        let old_authority = old_entry.backing.authority();
+        let new_authority = new_entry.backing.authority();
         self.with_peer_binding_swap(
             old_id.peer_id(),
             old_owner_indexes,
@@ -2152,16 +2315,16 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         old_entry: Option<&'a mut SlotEntry>,
         new_entry: Option<&'a mut SlotEntry>,
     ) -> Result<(&'a mut SlotEntry, &'a mut SlotEntry), SlotTableError> {
-        let old_entry = Self::generation_checked(old_entry, swap.old_slot_ref)?;
+        let old_entry = Self::reference_checked(old_entry, swap.old_slot_ref)?;
         if old_entry.state != ManagerSlotState::Readable
             || old_entry.object_id.as_ref() != Some(object_id)
         {
             return Err(SlotTableError::BaseVersionMismatch);
         }
-        let new_entry = Self::generation_checked(new_entry, swap.new_slot_ref)?;
+        let new_entry = Self::reference_checked(new_entry, swap.new_slot_ref)?;
         if new_entry.state != ManagerSlotState::Writing
             || new_entry.object_id.as_ref() != Some(object_id)
-            || new_entry.segment_id != swap.reserved_segment.segment_id()
+            || swap.new_slot_ref.segment_ref() != swap.reserved_segment
             || new_entry.global_ref_count != 1
         {
             return Err(SlotTableError::SlotUnavailable);
@@ -2172,12 +2335,12 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         Ok((old_entry, new_entry))
     }
 
-    fn generation_checked(
+    fn reference_checked(
         entry: Option<&mut SlotEntry>,
         slot_ref: SlotRef,
     ) -> Result<&mut SlotEntry, SlotTableError> {
         entry
-            .filter(|entry| entry.slot_generation == slot_ref.slot_generation())
+            .filter(|entry| Self::matches_reference(entry, slot_ref))
             .ok_or(SlotTableError::StaleReference)
     }
 
@@ -2223,7 +2386,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
     }
 
     fn mark_writer_draining(
-        slots: &mut HashMap<SlotId, SlotEntry>,
+        slots: &mut SlotShard,
         slot_ref: SlotRef,
     ) -> Result<(), SlotTableError> {
         let entry = Self::validated_entry_mut(slots, slot_ref)?;
@@ -2237,10 +2400,7 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         }
     }
 
-    fn cancel_writer(
-        slots: &mut HashMap<SlotId, SlotEntry>,
-        slot_ref: SlotRef,
-    ) -> Result<(), SlotTableError> {
+    fn cancel_writer(slots: &mut SlotShard, slot_ref: SlotRef) -> Result<(), SlotTableError> {
         let entry = Self::validated_entry_mut(slots, slot_ref)?;
         match (entry.state, entry.global_ref_count) {
             (ManagerSlotState::Writing | ManagerSlotState::Draining, 1) => {
@@ -2253,14 +2413,11 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
         }
     }
 
-    fn validated_entry(
-        slots: &HashMap<SlotId, SlotEntry>,
-        slot_ref: SlotRef,
-    ) -> Result<&SlotEntry, SlotTableError> {
+    fn validated_entry(slots: &SlotShard, slot_ref: SlotRef) -> Result<&SlotEntry, SlotTableError> {
         let entry = slots
             .get(&slot_ref.slot_id())
             .ok_or(SlotTableError::StaleReference)?;
-        if entry.slot_generation != slot_ref.slot_generation() {
+        if !Self::matches_reference(entry, slot_ref) {
             return Err(SlotTableError::StaleReference);
         }
         Ok(entry)
@@ -2321,6 +2478,16 @@ impl<const METADATA_CAPACITY: usize> SlotTable<METADATA_CAPACITY> {
             entry.remove();
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_count(&self, object_id: &ObjectId) -> Option<usize> {
+        self.object_shards[self.object_shard_index(object_id)]
+            .lock()
+            .unwrap()
+            .retained_counts
+            .get(object_id)
+            .copied()
     }
 
     fn object_shard_index(&self, object_id: &ObjectId) -> usize {

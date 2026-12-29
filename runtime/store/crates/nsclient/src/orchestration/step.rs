@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nixl_store_types::internal::{
-    AcquireSeqNum, PeerId, RequestSeq, SlotBufferRef, StableMetadataQueryRequest, TransferError,
-    WriteFailed,
+    AcquireSeqNum, LocalPublish, PeerId, RequestSeq, SlotBufferRef, StableMetadataQueryRequest,
+    TransferError, WriteFailed,
 };
 
 use super::{
@@ -76,6 +76,8 @@ pub enum Effect {
     WaitForStaging,
     /// Wake another operation waiting for staging through its shard.
     Wake(OperationRef),
+    /// Record a committed Local key binding in this shard's Local index.
+    PublishLocal(LocalPublish),
 }
 
 /// Peer-wide source of GET acquisition numbers.
@@ -199,6 +201,11 @@ impl<'a> StepContext<'a> {
     /// Queues a message for the operation's connector.
     pub fn reply(&mut self, reply: ConnectorReply) {
         self.effects.push(Effect::Reply(reply));
+    }
+
+    /// Queues recording `publish` in this shard's Local key index.
+    pub fn publish_local(&mut self, publish: LocalPublish) {
+        self.effects.push(Effect::PublishLocal(publish));
     }
 
     /// Queues a Manager request of the operation.

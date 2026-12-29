@@ -205,7 +205,12 @@ The MSRV command without the suite option runs both suites and retains its wheel
 tested identity under `$CARGO_TARGET_DIR/verification/python-msrv/run.*`.
 Compilation and dependency caches remain reusable.
 
-The two-node driver in `python/e2e/two_node.py` uses the same installed wheel and service binaries on both Slurm hosts. The writer completes a PUT before the reader registers its NSClient and verifies the bytes returned by GET.
+The cross-host tests in `python/cross_host/` use the same installed wheel and
+service binaries on two Slurm hosts. The writer completes a PUT before the reader
+registers its NSClient. The reader then checks the exact bytes returned by GET.
+The follow-up test checks that the reader sees the replacement from UPSERT and a
+missing key after CLEAR completes. The tests skip unless `NIXL_STORE_E2E_NODES`
+lists the two hostnames of the Slurm allocation.
 
 The standard real-service acceptance covers CPU, conventional CPython 3.12 and
 single-node services. The wheel matrix uses conventional interpreters and the

@@ -74,7 +74,7 @@ nixl_status_t nixlSerDes::addStr(const std::string &tag, const std::string &str)
 
     workingStr.reserve(workingStr.size() + tag.size() + sizeof(len) + len + 1);
     workingStr.append(tag);
-    workingStr.append(_bytesToString(&len, sizeof(size_t)));
+    workingStr.append(reinterpret_cast<const char *>(&len), sizeof(len));
     workingStr.append(str);
     workingStr.append("|");
 
@@ -105,12 +105,23 @@ nixlSerDes::peekBufLen(std::string_view tag) const noexcept {
     return parseFieldLength(workingStr, des_offset, tag, /*log_errors=*/false);
 }
 
+std::optional<std::string_view>
+nixlSerDes::getBufView(std::string_view tag) noexcept {
+    const std::optional<size_t> len = parseFieldLength(workingStr, des_offset, tag, false);
+    if (!len) {
+        return std::nullopt;
+    }
+    const size_t value_offset = des_offset + tag.size() + sizeof(size_t);
+    des_offset = value_offset + *len + 1;
+    return std::string_view(workingStr.data() + value_offset, *len);
+}
+
 // Byte buffers serialization
 nixl_status_t nixlSerDes::addBuf(const std::string &tag, const void* buf, ssize_t len){
 
     workingStr.append(tag);
-    workingStr.append(_bytesToString(&len, sizeof(ssize_t)));
-    workingStr.append(_bytesToString(buf, len));
+    workingStr.append(reinterpret_cast<const char *>(&len), sizeof(len));
+    workingStr.append(static_cast<const char *>(buf), len);
     workingStr.append("|");
 
     return NIXL_SUCCESS;
@@ -154,6 +165,11 @@ nixlSerDes::getBuf(const std::string &tag, void *buf, ssize_t len) {
 }
 
 // Buffer management serialization
+void
+nixlSerDes::reserve(size_t size) {
+    workingStr.reserve(size);
+}
+
 std::string nixlSerDes::exportStr() const {
     return workingStr;
 }

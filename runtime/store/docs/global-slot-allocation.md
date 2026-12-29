@@ -1,8 +1,8 @@
 # Slot allocation: proposal
 
-This note describes how segments and staging are divided into slots today, the
-problems this causes, and a proposal to divide them with a buddy allocator
-while keeping today's slot identity.
+This proposal records the introduction of buddy allocation under the original
+index-based slot identity. [Allocation identity](allocation-identity.md)
+describes the current wire identity and reservation lifecycle.
 
 ## Problems
 

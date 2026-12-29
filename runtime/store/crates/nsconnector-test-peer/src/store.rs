@@ -43,6 +43,7 @@ pub struct Store {
     pinned: bool,
     raw: Option<crate::faults::RawGrant>,
     terminals: VecDeque<(CopySucceeded, CopyItem)>,
+    held_failed: VecDeque<(CopyNotSucceeded, CopyItem)>,
 }
 impl Store {
     pub fn new(regions: &[(IpcRegionInfo, SealedMemfd)], capacity: u32, scenario: &str) -> Self {
@@ -61,6 +62,7 @@ impl Store {
             pinned: false,
             raw: None,
             terminals: VecDeque::new(),
+            held_failed: VecDeque::new(),
         };
         let seed = store.allocate(1, 4).unwrap();
         // SAFETY: private fresh occupancy, not exposed to any connector yet.
@@ -144,6 +146,17 @@ impl Store {
                 );
             }
             Request::Put(args) | Request::Upsert(args) => {
+                if self.scenario == "reject-vram"
+                    && args.device == nixl_store_ipc::session::WireDevice::Vram
+                {
+                    self.early(
+                        records,
+                        item,
+                        accepted,
+                        EarlyTerminal::ResolveRefusal(RefusalDetail::UnsupportedDevice),
+                    );
+                    return;
+                }
                 if self.mutations.contains_key(&item.key) {
                     self.early(records, item, accepted, EarlyTerminal::MutationContention);
                     return;
@@ -188,6 +201,17 @@ impl Store {
                 }
             }
             Request::Get(args) => {
+                if self.scenario == "reject-vram"
+                    && args.device == nixl_store_ipc::session::WireDevice::Vram
+                {
+                    self.early(
+                        records,
+                        item,
+                        accepted,
+                        EarlyTerminal::ResolveRefusal(RefusalDetail::UnsupportedDevice),
+                    );
+                    return;
+                }
                 let Some(occupancy) = self.values.get(&item.key).copied() else {
                     self.early(
                         records,
@@ -339,6 +363,7 @@ impl Store {
             || self.copies.iter().any(Option::is_some)
             || self.raw.is_some()
             || !self.terminals.is_empty()
+            || !self.held_failed.is_empty()
     }
     fn park(&mut self, records: &mut PeerRecords, token: WaitingCopy) {
         if let Some(token) = self.waiting.park(token).unwrap() {
@@ -382,12 +407,17 @@ impl Store {
             let occupancy = copy.occupancy;
             StoreTerminal::Success(CompletionMetadata::Placement(PlacementDescriptor::new(
                 SlotRef::new(
-                    SlotId::new(PeerId::new(1), SlotIndex::new(occupancy.serial)),
+                    SegmentRef::new(
+                        PeerId::new(1),
+                        SegmentId::try_new(
+                            occupancy.region as u64 + 1,
+                            AllocationAuthority::NsClient,
+                        )
+                        .unwrap(),
+                    ),
                     PoolEpoch::INITIAL,
-                    SlotGeneration::new(1),
+                    AllocationSerial::new(occupancy.serial),
                 ),
-                SegmentId::try_new(occupancy.region as u64 + 1, AllocationAuthority::NsClient)
-                    .unwrap(),
                 occupancy.offset,
                 occupancy.length,
             )))
@@ -418,8 +448,12 @@ impl Store {
                 if self.mutations.get(&copy.item.key) == Some(&operation) {
                     self.mutations.remove(&copy.item.key);
                 }
-                records.release(token).unwrap();
-                event(format_args!("DONE {operation}"));
+                if self.scenario == "hold-failed-copy" {
+                    self.held_failed.push_back((token, copy));
+                } else {
+                    records.release(token).unwrap();
+                    event(format_args!("DONE {operation}"));
+                }
             }
         }
     }

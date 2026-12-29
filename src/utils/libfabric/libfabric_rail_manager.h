@@ -448,6 +448,16 @@ private:
      * by virtual address. init() sets the mode from the dmabuf_mapping parameter. */
     enum class DmabufMappingMode { Auto, ForcePcie, ForceDefault, Off };
     DmabufMappingMode dmabuf_mapping_mode_ = DmabufMappingMode::Auto;
+    // Whether the loaded libfabric's EFA provider bounds GDRCopy copies out of device memory by
+    // message size (libfabric 2.8 and later)
+    bool efa_bounds_gdrcopy_from_hmem_ = false;
+    // Per rail: whether a CUDA registration registers by virtual address instead of exporting
+    // a dmabuf (cudaAutoRegistersByVirtualAddress). Its inputs are fixed once init() has set
+    // the mapping mode, so init() computes it once instead of every registration doing so.
+    std::vector<bool> auto_registers_cuda_by_va_;
+
+    void
+    updateAutoRegistersCudaByVa();
 
     // System runtime type (determined once at initialization)
     fi_hmem_iface runtime_;

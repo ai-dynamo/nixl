@@ -3,7 +3,7 @@
 use super::{Gate, Peer, ReleaseAndDrain, disposable, wait};
 use nixl_store_nsconnector::{
     BatchBuffer, BatchKind, BatchResult, CompletionStatus, CopyFunction, CopyMode, ItemResult,
-    LocalFailure, OperationHandle,
+    LocalFailure, MemoryType, OperationHandle,
 };
 use std::{
     future::Future,
@@ -82,7 +82,7 @@ fn check_existing_pending_handles(timed: bool) {
                 let batch_target = batch_target.clone();
                 let retained = retained.clone();
                 let other = other.clone();
-                Arc::new(move |source, destination| {
+                Arc::new(move |source, mut destination| {
                     entered.send(()).unwrap();
                     wait(&gate);
                     // A completed handle with the same owner is safe to read.
@@ -121,7 +121,10 @@ fn check_existing_pending_handles(timed: bool) {
                     if let Some(batch) = batch_target.lock().unwrap().take() {
                         reject_pending(batch, timed);
                     }
-                    destination.copy_from_slice(source);
+                    destination
+                        .as_mut_slice()
+                        .unwrap()
+                        .copy_from_slice(source.as_slice().unwrap());
                     Ok(())
                 })
             };
@@ -140,6 +143,7 @@ fn check_existing_pending_handles(timed: bool) {
                     b"first",
                     bytes.as_ptr(),
                     bytes.len(),
+                    MemoryType::CpuDram,
                     context,
                     CopyMode::Callback(function),
                 )
@@ -154,6 +158,7 @@ fn check_existing_pending_handles(timed: bool) {
                         vec![BatchBuffer {
                             address: bytes.as_ptr().cast_mut(),
                             length: bytes.len(),
+                            device: MemoryType::CpuDram,
                             context: bytes.clone(),
                         }],
                         CopyMode::Auto,
@@ -169,7 +174,13 @@ fn check_existing_pending_handles(timed: bool) {
             let pending = if queued {
                 // SAFETY: this operation also retains the same immutable source.
                 let second = unsafe {
-                    connector.submit_put(b"queued", bytes.as_ptr(), bytes.len(), bytes.clone())
+                    connector.submit_put(
+                        b"queued",
+                        bytes.as_ptr(),
+                        bytes.len(),
+                        MemoryType::CpuDram,
+                        bytes.clone(),
+                    )
                 };
                 // The second copy is admitted behind the active callback.
                 while !peer.event().starts_with("REQUEST 3 ") {}

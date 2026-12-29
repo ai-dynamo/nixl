@@ -3,9 +3,12 @@
 Global PUT/upsert, GET, clear, and size query are implemented through the IPC
 frontend and Manager adapter. Native tests cover the single-NSClient path;
 remote-transfer and failure-path integration coverage remain incomplete.
-With `local_proposals` on, a PUT proposes a Local slot of this NSClient. The
-Local read side is not implemented: local GET hits, publication of Local
-bindings and release of bound Local slots.
+With `local_proposals` on, a PUT proposes a Local slot of this NSClient. A
+commit publishes the Local binding to its key shard, and a GET reads an
+unfenced binding via `CopyingLocal`. The shard handles `InstallReadFence` and
+`ResolveReadFence`, and `LocalSlots` physically frees a slot once both
+`ReleaseAuthorization` and `local_ref_count == 0` hold. NSClient registration
+still leaves Local segments out of `RegisterRequest`.
 
 ## Purpose
 
@@ -66,12 +69,12 @@ components. They send events to the shards and receive the shards' effects.
 
 | Component | Owns | Runs on |
 | --- | --- | --- |
-| Key shard | The live operations of its keys, the local bindings of its keys, and its waiting operations | One Tokio task per shard |
-| Manager communication layer (RPC and `ManagerConnection`) | Manager session, request credits and pending request table | One dedicated OS thread (`nixl-store-rpc`) with a current-thread Tokio runtime. The adapter handles inbound messages inline and routes operation responses to shard mailboxes. |
+| Key shard | The live operations of its keys, the Local bindings of its keys (`Published` or `Fenced`), and its waiting operations | One Tokio task per shard |
+| Manager communication layer (RPC and `ManagerConnection`) | Manager session, request credits and pending request table | One dedicated OS thread (`nixl-store-rpc`) with a current-thread Tokio runtime. The adapter handles inbound messages inline: `ReleaseAuthorization` runs on `LocalSlots`, while `InstallReadFence`, `ResolveReadFence`, and operation responses route to shard mailboxes. |
 | Transfer engine | The NIXL agent, loaded peer metadata, in-flight transfer requests | One dedicated OS thread (the NIXL owner) |
 | NIXL progress thread | UCX progress for this agent's workers | A thread inside NIXL |
-| StorageHost | Region allocators, slot generations, the staging wait queue | Shared; one short mutex per region |
-| `LocalSlots` | Each Local segment's allocator, slot states and slot generations | Shared; one short mutex per segment |
+| StorageHost | Region allocators and the staging wait queue | Shared; one short mutex per region |
+| `LocalSlots` | Each Local segment's allocator, slot states (including `local_ref_count` reader pins and `release_authorized`), and allocation serials | Shared; one short mutex per segment |
 | Peer metadata cache | Validated remote segment metadata and in-flight metadata queries | Shared; one read-write lock |
 
 The shard count, the Tokio worker count and the NIXL poll interval are
@@ -140,6 +143,8 @@ shard goes through it, and it is the shard's only queue.
 | Staging-wait deadline | The shard's timer | The waiting operation's shard | Leaving `AwaitingStaging` |
 | Manager response | Manager layer | The originating shard's mailbox, supplied at submission | Leaving an admitting, proposed, acquiring, committing or aborting state |
 | Metadata answer | Manager layer | The querying shard's mailbox | Resolving the operation's peer metadata |
+| `InstallReadFence`, `ResolveReadFence` | Manager layer | Hash of the key | Fencing, restoring, replacing or removing the key's Local binding |
+| Manager session change | Manager layer | Every shard | Clearing Local bindings of the replaced session and ending its live operations |
 | Wake-up: staging available | The step that released staging | The waiter's shard | Leaving `AwaitingStaging` |
 | Wake-up: peer resolved | The step that handled the metadata answer | The waiter's shard | Leaving `ResolvingPeer`, or recording the peer during the copy |
 | Transfer result | Transfer engine | The shard carried with the transfer | Leaving `Reading` or `Writing` |
@@ -151,10 +156,25 @@ shard goes through it, and it is the shard's only queue.
 | `Publish(grant)` or `Completed(outcome)` | The connector, through the IPC frontend |
 | Manager request with an operation reply | The Manager layer, with this shard's reply route. Record the returned sequence before processing another message. |
 | `WriteFailed` | The Manager layer, which handles the acknowledgement |
-| Response to a Manager request about a local binding | The request's one-use RPC responder |
+| `PublishLocal` | This shard's `local_bindings` map (`Published(slot_ref)` under the current Manager session) |
+| `ReadFenceInstalled` (or `FAILURE`), `ReadFenceResolved` | The request's one-use RPC responder |
 | GET completion | The Manager layer, which may send completions in batches as requests acknowledged by `GenericResponse` |
 | Transfer plan or fence | The transfer engine |
 | Wake-up | Another operation's shard |
+
+Each shard tracks its keys' Local bindings as `Published(slot_ref)` or
+`Fenced { slot_ref, fence_owner }` for the current Manager session.
+`InstallReadFence` requires a current session and a matching `Published`
+binding or an identical `Fenced` binding. `Hold` marks the binding `Fenced`,
+`Remove` deletes it, and both reply `ReadFenceInstalled`; any mismatch rejects
+with `GenericResponse` `FAILURE`. `ResolveReadFence` updates a binding only
+when the session is current and `Fenced` matches `(slot_ref, fence_owner)`:
+`RestoreOld` restores `Published(slot_ref)`, while `RemoveOld` and
+`ReplaceWith` delete the fenced binding (a same-owner Update establishes its
+replacement through its validated `LocalPublish` commit, which an arriving
+`ResolveReadFence` preserves). Every call replies `ReadFenceResolved`. `ReleaseAuthorization` carries a `SlotRef`
+without a key; `ManagerConnection` applies it inline on `LocalSlots` and
+replies `GenericResponse` `SUCCESS`.
 
 ### Identities
 
@@ -267,7 +287,7 @@ quarantines staging or marks the Local slot QUARANTINED for good.
 | `ResolvingPeer` | The source, the placement | The peer answer | Resolved: submit the write, going to `Writing`. Failed: release the source, ending as `StalePlacement` or `PeerMetadataUnavailable`, going to `Aborting`. Session teardown: the copy has ended and no write was submitted, so release the source, ending as `Aborted`, going to `Aborting`. |
 | `Writing` | The source, the placement, the peer | The transfer result | Ok: release the source and send `Commit` if the connector session is open, or `AbortPut` if it closed. Manager-session loss suppresses both messages. `PeerFenced`: no write was posted, so release the source and cancel the placement, going to `Aborting`, without fencing again or sending `WriteFailed`. Other failures, lost completion, or transfer deadline: retain the source, end as `TransferFailed`, fence the endpoint, going to `Fencing`. The fence is a temporary remediation until OD-009 is resolved. |
 | `Fencing` | The source, the placement | The fence result | Quarantine the source regardless of the fence result: even a successful fence only blocks new transfers and does not prove the abandoned write stopped reading it. Send `WriteFailed`, then cancel the placement, going to `Aborting`. |
-| `Committing` | The placement, and the Local slot of an accepted proposal | The `Commit` answer | Committed: end as `Stored`, binding the accepted Local slot, if any. The `LocalPublish` that a commit of a Local slot returns is logged and not sent. Cancelled: free the accepted Local slot. Committed or cancelled: `Retired`. Rejected: the Manager may still hold the admission, so cancel the placement, going to `Aborting`, with the accepted Local slot still held. |
+| `Committing` | The placement, and the Local slot of an accepted proposal | The `Commit` answer | Committed: for a Local slot, `ManagerConnection` and the shard require `LocalPublish` matching the committed key, slot reference, and value length, then bind the slot in `LocalSlots`, publish the Local binding in this shard, and end as `Stored`; for a Global slot, `LocalPublish` must be absent and the put ends as `Stored`. Any contradictory `CommitResponse` fails the Manager connection (or, if delivered directly to the shard, orphans an accepted Local slot and ends as `ManagerSessionLost` without publishing). Cancelled: free the accepted Local slot. Committed or cancelled: `Retired`. Rejected: the Manager may still hold the admission, so cancel the placement, going to `Aborting`, with the accepted Local slot still held. |
 | `Aborting` | The Local slot of an accepted proposal, if any | The `AbortPut` answer | Classify the response as below, then retire local tracking. Retirement does not confirm physical reclamation. |
 
 `Proposed` settles an answer once `copy_done` has arrived. No terminal
@@ -298,9 +318,10 @@ regardless, the put cancels the placement and ends as `Internal`.
 - **Placement:** a Global placement goes through a source buffer and a NIXL
   write. An accepted proposal places the value in the Local slot that the
   connector copied it into, with no NIXL write.
-- **Local slot outcomes:** a freed slot's generation advances. A bound or
-  orphaned slot is not freed yet: release of Local slots comes with the
-  Local read side. A proposed slot ends in one of these ways:
+- **Local slot outcomes.** A bound slot is physically freed once the Manager
+  authorizes release and `local_ref_count == 0`. An orphaned PUT slot frees
+  immediately on matching authorization. Releasing the range removes the
+  serial record. A proposed slot ends in one of these ways:
   - bound on `Committed`;
   - freed on an unsent `StartPut`, a `Cancelled` commit, an `Aborted` or
     `NotFound` abort, a rejected `StartPut`, a slot-less grant, an `Update`
@@ -364,20 +385,21 @@ stateDiagram-v2
 
 | State | Owns | Waits for | Transitions |
 | --- | --- | --- | --- |
-| `CopyingLocal` | A local reference on the slot (`local_ref_count`) | `copy_done` | Release the local reference, ending with the copy's result, `Retired`. If it was the last local reference and the Manager has authorized release, the slot is freed now. Session teardown does not end this state: the local reference stays until `CopyDone`, `NotStarted` or proof that the connector exited. |
+| `CopyingLocal` | A local reader pin on the slot (`LocalPin`, `local_ref_count`) | `copy_done` | Release `LocalPin`, ending with the copy's result, `Retired`. If releasing `LocalPin` drops `local_ref_count` to zero after `ReleaseAuthorization`, `LocalSlots` removes the record and frees the slot. Session teardown does not end this state: `LocalPin` stays held until `CopyDone`, `NotStarted` or proof that the connector exited. |
 | `Acquiring` | Nothing | The `StartGet` answer | Rejected, including `BufferTooSmall`: end, with no reference taken. Value larger than the staging capacity: release the reference, ending as `ValueTooLarge`. Otherwise resolve the peer: known, take staging and submit the read (`Reading`) or wait (`AwaitingStaging`); pending, `ResolvingPeer`. If already aborted or the session closed: release the reference, `Retired`. |
 | `ResolvingPeer` | The Manager reference | The peer answer | Resolved: take staging and read, or wait. Failed: release the reference, ending as `StalePlacement` or `PeerMetadataUnavailable`. Abort or session teardown: cancel the wait, release the reference, `Retired`. |
 | `AwaitingStaging` | The Manager reference, the peer | A staging wake-up, or the staging-wait deadline | Staging freed: submit the read, going to `Reading`. Deadline: cancel the wait, release the reference, ending as `StagingExhausted`, `Retired`. Abort or session teardown: cancel the wait, release the reference, `Retired`. |
 | `Reading` | Staging, the Manager reference | The transfer result | Always release the reference first. Ok: publish staging, going to `CopyingStaging`, or, if already aborted or the session closed, release staging and retire. Failed: release staging only if the read was refused before it was posted (`PeerFenced`); otherwise quarantine it, because the read may still write it. Either way, end as `TransferFailed`. Quarantine is a temporary remediation until OD-009 is resolved. |
 | `CopyingStaging` | Staging | `copy_done` | Release staging, ending with the copy's result, `Retired`. Session teardown does not end this state: staging stays pinned until `CopyDone`, `NotStarted` or proof that the connector exited. |
 
-- **Local reads:** a GET reads locally only a binding that the Manager has
-  published and not yet fenced or drained, and whose pool epoch and slot
-  generation match. The same step checks the value length against the
-  caller's capacity and takes the local reference, so no invalidation can free
-  the slot in between. A value that does not fit ends as `BufferTooSmall`
-  without taking a local reference. A binding that fails the checks is a miss,
-  and the GET goes to the Manager.
+- **Local reads:** a GET reads locally only an unfenced `Published` binding of
+  its reserved Manager session (still current when the shard starts it) whose
+  segment, peer, pool epoch, serial, and `!release_authorized` state match in
+  `LocalSlots`. Under the segment lock, `LocalSlots::acquire_local` checks the
+  value length against the caller's capacity and increments `local_ref_count`
+  (`LocalPin`), preventing release while the reader copies. A value that does
+  not fit ends as `BufferTooSmall` without pinning the slot. A binding that
+  fails the checks is a miss, and the GET goes to the Manager.
 - **Size check:** `StartGet` carries the caller's capacity, a `u64`, and the
   Manager refuses a larger value with `BufferTooSmall` before taking a
   reference. The response carries the required value length. A zero capacity
@@ -402,9 +424,8 @@ Manager session loss work the same way.
   the Manager's answer, as a PUT does after `Commit`. A size query changes
   nothing, so it ends as `Aborted` at once, but waits for the answer before it
   retires.
-- **Local bindings:** an `InvalidateLocally` answer to a clear needs the
-  Local read side, which is not implemented. It ends as a clear refused with
-  `Internal`.
+- **Local bindings:** the Manager clears a Local binding by fencing the owner
+  with `InstallReadFence` (`Remove`) before answering `ClearResponse::Completed`.
 
 ## Admission and backpressure
 
@@ -414,12 +435,17 @@ progress.
 - **Sessions:** a connector attaches by opening a session. Opening one is
   refused when the maximum number of sessions is open.
 - **Manager reservation:** before admitting an operation, orchestration
-  reserves reusable RPC credits through ManagerPort: two for a PUT/upsert or GET,
-  and one for a clear or size query, which sends one request. Exhaustion returns Busy
-  without sending anything. Local admission or routing failure releases the
-  reservation. The operation captures its session and submits through an opaque
-  ManagerReservation; responses restore its credit before reaching the shard.
-  There is no queue watermark check. RPC continues reading during exhaustion.
+  reserves reusable RPC credits through `ManagerPort`: two for a PUT/upsert or
+  GET, and one for a clear or size query, which sends one request. Exhaustion
+  returns `Busy` without sending anything. Local admission or routing failure
+  releases the reservation. A `CopyingLocal` GET (or a GET that fails the local
+  capacity check with `BufferTooSmall`) sends no Manager request and drops its
+  reserved `ManagerReservation` and GET completion credit before publishing
+  `FromStore` (or `BufferTooSmall`).
+  Operations that contact the Manager capture its session and submit through an
+  opaque `ManagerReservation`; responses restore its credit before reaching the
+  shard. There is no queue watermark check. RPC continues reading during
+  exhaustion.
 - **Admission:** the core admits the new operation only if all of these have
   room, and otherwise answers `Busy` with no peer effect:
   - the session's configured limit;
@@ -463,8 +489,9 @@ progress.
   Session replacement and recovery are deferred. The full design allows a new
   session, whose layer tells the orchestrator, which
   atomically replaces the current session id and tells every shard which
-  session was replaced. Each shard sends one `ManagerSessionLost` event only
-  to live operations that started under that replaced session. A delayed
+  session was replaced. Each shard clears its Local bindings recorded under
+  that replaced session and sends one `ManagerSessionLost` event only to live
+  operations that started under that replaced session. A delayed
   notification cannot cancel operations using a later session, even after
   multiple changes; repeating the current session produces no invalidation.
   A message refused with `SessionMismatch` gives its operation the same event;
@@ -477,7 +504,8 @@ progress.
 - **GET completion credits:** a GET completion stays with the Manager layer
   after its GET retires, so the active-operation limit does not bound the
   completions the layer holds.
-  A GET takes one credit at admission, and the credit returns once the
+  A GET takes one credit at admission; a `CopyingLocal` hit or unacquired GET
+  returns its credit at once, and an acquired GET returns its credit once the
   completion's delivery is resolved: the Manager acknowledged it, or session
   cleanup settled it. The credit pool has its own limit, larger than the
   active-operation limit.

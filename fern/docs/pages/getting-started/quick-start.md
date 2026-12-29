@@ -321,7 +321,7 @@ let remote_name = agent.load_remote_md(&md)?;
 
 ## Creating and Executing Transfers
 
-Create a transfer request, post it (non-blocking), and poll for completion.
+Create a transfer request, post it, then poll or [wait for completion](#waiting-for-transfer-completion).
 
 <CodeBlocks>
 ```python title="Python"
@@ -435,6 +435,17 @@ Transfer status returns differ across languages. Python returns strings
 `Result<XferStatus, NixlError>` with variants `Success` and `InProgress`.
 Always use the language-appropriate status check.
 </Warning>
+
+### Waiting for Transfer Completion
+
+With the UCX progress thread enabled, you can attach a monitor when posting, and skip the polling loop.
+
+- **Python** — Import `nixl_completion_monitor` from `nixl`, create `monitor = nixl_completion_monitor(agent)`
+  and call `agent.transfer(xfer_handle, monitor=monitor)`. `monitor.wait_all()` returns `(handle, state)` pairs.
+- **C++** — Include `"nixl_monitor.h"` and create `nixlCompletionMonitor monitor(agent)`.
+  Set `extra_params.monitor = &monitor` and call `agent.postXferReq(xfer_req, &extra_params)`.
+  Pass a `std::vector<nixlXferCompletion>` to `monitor.waitAll()` and check each result's `status`.
+  Keep the monitor alive until you release the request.
 
 ## Teardown
 

@@ -1,10 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use nixl_store_nsclient::{CoreError, PageSize, RegionConfig, SegmentConfig, SlotIndexRange};
-use nixl_store_types::internal::{
-    AllocationAuthority, AllocationConstraints, RegionId, SegmentId, SlotIndex,
-};
+use nixl_store_nsclient::{CoreError, PageSize, RegionConfig, SegmentConfig};
+use nixl_store_types::internal::{AllocationAuthority, AllocationConstraints, RegionId, SegmentId};
 
 #[test]
 fn region_rejects_zero_length() {
@@ -126,20 +124,4 @@ fn standalone_segment_accepts_zero_capacity_for_both_authorities() {
             .is_ok()
         );
     }
-}
-
-#[test]
-fn slot_ranges_use_checked_inclusive_ends() {
-    assert!(SlotIndexRange::try_new(SlotIndex::new(0), 0).is_err());
-    assert!(SlotIndexRange::try_new(SlotIndex::new(u64::MAX), 2).is_err());
-
-    let last = SlotIndexRange::try_new(SlotIndex::new(u64::MAX), 1).unwrap();
-    assert!(last.contains(SlotIndex::new(u64::MAX)));
-    assert!(!last.contains(SlotIndex::new(u64::MAX - 1)));
-
-    let left = SlotIndexRange::try_new(SlotIndex::new(10), 2).unwrap();
-    let adjacent = SlotIndexRange::try_new(SlotIndex::new(12), 2).unwrap();
-    let overlap = SlotIndexRange::try_new(SlotIndex::new(11), 2).unwrap();
-    assert!(!left.overlaps(adjacent));
-    assert!(left.overlaps(overlap));
 }

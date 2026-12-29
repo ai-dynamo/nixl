@@ -19,10 +19,10 @@
 
 pub use crate::completion::*;
 pub use crate::ids::{
-    AcquireSeqNum, CapacityReportSeq, IdentifierLimits, IpcOperationId, IpcSessionId, LocalSlotRef,
-    ManagerClaimSeq, ObjectId, PeerId, PoolEpoch, RegionId, RequestSeq, ResponseAckSeq,
-    RpcSessionId, SegmentId, SegmentIdError, SegmentRef, SizeClassId, SlotGeneration, SlotId,
-    SlotIndex, SlotRef, StagingAllocationId,
+    AcquireSeqNum, AllocationSerial, CapacityReportSeq, IdentifierLimits, IpcOperationId,
+    IpcSessionId, ManagerClaimSeq, ObjectId, PeerId, PoolEpoch, RegionId, RequestSeq,
+    ResponseAckSeq, RpcSessionId, SegmentId, SegmentIdError, SegmentRef, SizeClassId, SlotId,
+    SlotIndex, SlotRef,
 };
 pub use crate::ipc::*;
 pub use crate::rpc::*;

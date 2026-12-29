@@ -560,8 +560,8 @@ fn key_of(error: &CoreError, global_count: u64) -> String {
         | CapacityBelowMinimumObject(id)
         | CapacityBelowMaximumObject(id)
         | MissingSegmentLayout(id)
-        | UnknownSegmentLayout(id) => segment(id),
-        LocalSlotIndicesExhausted => "local_segment".to_owned(),
+        | UnknownSegmentLayout(id)
+        | InvalidLocalBuddyLayout(id) => segment(id),
         _ => "memory".to_owned(),
     }
 }
@@ -631,7 +631,6 @@ mod tests {
         assert_eq!(
             config.staging_layout(),
             &SlotGeometry::Buddy {
-                first_slot_index: SlotIndex::new(0),
                 layout: BuddyLayout::try_new(MIB, 64 * KIB, 64 * KIB).unwrap()
             }
         );
@@ -748,7 +747,6 @@ mod tests {
         assert_eq!(
             config.staging_layout(),
             &SlotGeometry::Buddy {
-                first_slot_index: SlotIndex::new(0),
                 layout: BuddyLayout::try_new(4 * MIB, 4 * KIB, MIB).unwrap()
             }
         );
@@ -1016,21 +1014,11 @@ mod tests {
             8 * KIB
         );
         let buddy = |id| match config.local_layout(id) {
-            Some(SlotGeometry::Buddy {
-                first_slot_index,
-                layout,
-            }) => (*first_slot_index, layout.slot_count()),
+            Some(SlotGeometry::Buddy { layout }) => layout.slot_count(),
             geometry => panic!("not a buddy Local segment: {geometry:?}"),
         };
-        let n0 = blocks(4 * KIB);
-        assert_eq!(buddy(first), (SlotIndex::FIRST_LOCAL, n0));
-        assert_eq!(
-            buddy(second),
-            (
-                SlotIndex::new(SlotIndex::FIRST_LOCAL.get() + n0),
-                blocks(8 * KIB)
-            )
-        );
+        assert_eq!(buddy(first), blocks(4 * KIB));
+        assert_eq!(buddy(second), blocks(8 * KIB));
     }
 
     #[test]
@@ -1159,8 +1147,8 @@ mod tests {
             "local_segment[1]"
         );
         assert_eq!(
-            key_of(&CoreError::LocalSlotIndicesExhausted, 2),
-            "local_segment"
+            key_of(&CoreError::InvalidLocalBuddyLayout(local(2)), 2),
+            "local_segment[1]"
         );
         assert_eq!(
             key_of(&CoreError::DuplicateSegment(global(2)), 2),

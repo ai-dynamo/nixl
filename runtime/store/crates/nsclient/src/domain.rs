@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use nixl_store_ipc::PageSize;
-use nixl_store_types::internal::{
-    AllocationAuthority, AllocationConstraints, RegionId, SegmentId, SlotIndex,
-};
+use nixl_store_types::internal::{AllocationAuthority, AllocationConstraints, RegionId, SegmentId};
 
 use crate::CoreError;
 
@@ -125,50 +123,5 @@ impl SegmentConfig {
 
     pub const fn total_capacity_bytes(self) -> u64 {
         self.total_capacity_bytes
-    }
-}
-
-/// A nonempty inclusive interval of peer-local slot indexes.
-///
-/// This constructor validates the interval itself. `ClientSlotLayout`
-/// construction checks the ranges assigned to a peer's Local segments.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SlotIndexRange {
-    first: SlotIndex,
-    count: u64,
-}
-
-impl SlotIndexRange {
-    pub fn try_new(first: SlotIndex, count: u64) -> Result<Self, CoreError> {
-        if count == 0 || first.get().checked_add(count - 1).is_none() {
-            return Err(CoreError::InvalidSlotRange);
-        }
-
-        Ok(Self { first, count })
-    }
-
-    pub const fn first(self) -> SlotIndex {
-        self.first
-    }
-
-    pub const fn count(self) -> u64 {
-        self.count
-    }
-
-    pub fn last(self) -> SlotIndex {
-        SlotIndex::new(
-            self.first
-                .get()
-                .checked_add(self.count - 1)
-                .expect("SlotIndexRange is validated at construction"),
-        )
-    }
-
-    pub fn contains(self, slot_index: SlotIndex) -> bool {
-        self.first.get() <= slot_index.get() && slot_index.get() <= self.last().get()
-    }
-
-    pub fn overlaps(self, other: Self) -> bool {
-        self.first.get() <= other.last().get() && other.first.get() <= self.last().get()
     }
 }

@@ -18,7 +18,7 @@ from typing import Any, Dict, Optional
 import yaml  # type: ignore
 from models.model_config import ModelConfig
 from models.models import BaseModelArch
-from models.utils import get_precision_size
+from models.utils import get_precision_size, kv_heads_per_rank, kv_size_across_tp_ranks
 
 
 class GptOss(BaseModelArch):
@@ -84,6 +84,14 @@ class GptOss(BaseModelArch):
             * token_count
         )
 
+    def get_kv_size_per_token_across_tp(self, token_count: int = 1) -> int:
+        """KV bytes per token over all TP ranks, counting replicated heads."""
+        return kv_size_across_tp_ranks(
+            self.get_kv_size_per_token(token_count),
+            self.num_kv_heads,
+            self.model_config.model.tp_size,
+        )
+
     def get_io_size(self, page_size: int = 1) -> int:
         """
         Calculates the IO size for one token per GPU for the GPT-OSS model.
@@ -100,7 +108,12 @@ class GptOss(BaseModelArch):
         if kv_size <= 0:
             raise ValueError("Invalid KV Size: 0")
 
-        io_size = int(kv_size / self.model_config.model.tp_size)
+        # TP shards the KV cache by head; heads are replicated, not split,
+        # when tp_size is larger than the number of KV heads.
+        kv_size_per_head = kv_size // self.num_kv_heads
+        io_size = kv_size_per_head * kv_heads_per_rank(
+            self.num_kv_heads, self.model_config.model.tp_size
+        )
         if self.model_config.system.access_pattern == "block":
             io_size = int(io_size * (self.num_layers / self.model_config.model.pp_size))
 

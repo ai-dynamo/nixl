@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Python callable conversion only; Rust selects and executes the copy.
 use crate::{buffer::BufferRef, results::Status};
-use nixl_store_nsconnector::{CopyFunction, CopyMode};
+use nixl_store_nsconnector::{CopyDestination, CopyFunction, CopyMode, CopySource};
 use nixl_store_types::internal::CopyError;
 use pyo3::{exceptions::PyTypeError, ffi, prelude::*};
 use std::{
@@ -13,21 +13,15 @@ use std::{
     },
 };
 
-struct Callable {
-    pid: u32,
-    value: ManuallyDrop<Py<PyAny>>,
-}
+struct Callable(ManuallyDrop<Py<PyAny>>);
 impl Drop for Callable {
     fn drop(&mut self) {
-        if self.pid == std::process::id() {
-            let _ = Python::try_attach(|_| {
-                if self.pid == std::process::id() {
-                    // SAFETY: release once under the GIL, in the creating process.
-                    unsafe { ManuallyDrop::drop(&mut self.value) };
-                }
-            });
-        }
-        // Abandon inherited/finalizing references instead of deferred decref.
+        // Native handles retain their inherited state in the child, including callback Arcs.
+        // Release under the GIL; during interpreter finalization, leak instead of deferring.
+        let _ = Python::try_attach(|_| {
+            // SAFETY: released once, under the GIL.
+            unsafe { ManuallyDrop::drop(&mut self.0) };
+        });
     }
 }
 struct Scope(Arc<AtomicBool>);
@@ -42,14 +36,17 @@ impl Drop for Scope {
     }
 }
 impl Callable {
-    fn invoke(&self, source: &[u8], destination: &mut [u8]) -> Result<(), CopyError> {
-        if self.pid != std::process::id() {
-            return Err(CopyError::CallbackFailed);
+    fn invoke(
+        &self,
+        source: CopySource<'_>,
+        mut destination: CopyDestination<'_>,
+    ) -> Result<(), CopyError> {
+        if source.device() != nixl_store_types::api::MemoryType::CpuDram
+            || destination.device() != nixl_store_types::api::MemoryType::CpuDram
+        {
+            return Err(CopyError::UnsupportedDevice);
         }
         Python::try_attach(|py| {
-            if self.pid != std::process::id() {
-                return Err(CopyError::CallbackFailed);
-            }
             let scope = Scope(Arc::new(AtomicBool::new(true)));
             let size = source.len();
             let dst = BufferRef::borrowed(
@@ -59,7 +56,7 @@ impl Callable {
                 scope.0.clone(),
             );
             let src = BufferRef::borrowed(source.as_ptr() as usize, size, false, scope.0.clone());
-            let value = self.value.bind(py).call1((dst, src, size));
+            let value = self.0.bind(py).call1((dst, src, size));
             // Expire views before return conversion, error/frame destruction or close.
             scope.end();
             let value = value.map_err(|_| CopyError::CallbackFailed)?;
@@ -95,20 +92,14 @@ pub(crate) fn function(
             "{argument} must be callable or None"
         )));
     }
-    let pid = std::process::id();
-    let inspected = (|| {
-        PyModule::import(callback.py(), "nixl_store._callback")?
-            .getattr("is_async_copy")?
-            .call1((callback,))?
-            .extract::<bool>()
-    })();
-    if crate::process::after_hook(pid, inspected)? {
+    let is_async = PyModule::import(callback.py(), "nixl_store._callback")?
+        .getattr("is_async_copy")?
+        .call1((callback,))?
+        .extract::<bool>()?;
+    if is_async {
         return Err(PyTypeError::new_err("copy callback must be synchronous"));
     }
-    let owner = Callable {
-        pid,
-        value: ManuallyDrop::new(callback.clone().unbind()),
-    };
+    let owner = Callable(ManuallyDrop::new(callback.clone().unbind()));
     Ok(Some(Arc::new(move |source, destination| {
         owner.invoke(source, destination)
     })))

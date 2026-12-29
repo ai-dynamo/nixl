@@ -244,6 +244,72 @@ fn reconnect_announces_new_session_without_replaying_or_producing_local_results(
 }
 
 #[test]
+fn reconnect_does_not_replay_a_local_start_put() {
+    let manager = Manager::new();
+    let (mut rpc, mut stream) = manager.start(manager.config());
+    let client = rpc.client();
+    let submit = |session, allocation_serial| {
+        let credit = client
+            .reserve_credits(RpcSessionId::new(session), 1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        client
+            .start_put(
+                credit,
+                wire::StartPutRequest {
+                    object_id: clear(b"local-replay").object_id,
+                    request_kind: wire::PutRequestKind::Put as i32,
+                    value_length: 32,
+                    local_proposal: Some(Box::new(wire::SlotBufferRef {
+                        slot_ref: Some(wire::SlotRef {
+                            peer_id: 11,
+                            pool_epoch: 1,
+                            allocation_serial,
+                            segment_id: Some(wire::SegmentId {
+                                id: 1,
+                                allocation_authority: wire::AllocationAuthority::Nsclient as i32,
+                            }),
+                        }),
+                        offset: 0,
+                        length: 64,
+                    })),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    assert_eq!(submit(17, 41).get(), 1);
+    assert_eq!(submit(17, 42).get(), 2);
+    let receive_proposal = |stream: &mut std::net::TcpStream| {
+        let request = receive(stream);
+        let Some(wire::message::Payload::StartPutRequest(put)) = request.payload else {
+            panic!("expected a Local StartPut");
+        };
+        (
+            request.session_id,
+            request.sequence,
+            put.local_proposal
+                .unwrap()
+                .slot_ref
+                .unwrap()
+                .allocation_serial,
+        )
+    };
+    assert_eq!(receive_proposal(&mut stream), (17, 1, 41));
+    assert_eq!(receive_proposal(&mut stream), (17, 2, 42));
+
+    // Both admissions were sent but went unanswered. No old serial may be
+    // submitted to the replacement session ahead of the fresh request.
+    drop(stream);
+    let mut stream = manager.accept_registration();
+    manager.finish_registration(&rpc, &mut stream, 18);
+    assert_eq!(submit(18, 43).get(), 1);
+    assert_eq!(receive_proposal(&mut stream), (18, 1, 43));
+    rpc.shutdown().unwrap();
+}
+
+#[test]
 fn a_partial_request_is_discarded_instead_of_restarted_on_the_next_connection() {
     let manager = Manager::new();
     let config = RpcConfig {

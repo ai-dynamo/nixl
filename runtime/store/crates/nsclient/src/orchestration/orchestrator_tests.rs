@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use nixl_store_types::api::{CopySpec, IdentifierLimits, MemoryType, Namespace};
 use nixl_store_types::internal::{
-    AbortPutResponse, ClearResponse, CommitResponse, CompletionKind, ObjectId, PutRequestKind,
-    RequestSeq, SizeQueryResponse, SlotBufferRef, SlotGeneration, SlotId, SlotIndex, SlotRef,
-    StartGetResponse, StartPutResponse, TransferError,
+    AbortPutResponse, AllocationSerial, ClearResponse, CommitResponse, CompletionKind, ObjectId,
+    PutRequestKind, RequestSeq, SizeQueryResponse, SlotBufferRef, SlotRef, StartGetResponse,
+    StartPutResponse, TransferError,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -21,7 +21,7 @@ use crate::orchestration::test_support::{
 };
 use crate::orchestration::{
     AcquireSeqGenerator, ConnectorReply, ManagerRequest, ManagerResponse, Outcome,
-    PeerMetadataCache, ResolvedPeer, TransferPlan,
+    PeerMetadataCache, ResolvedPeer, StagingPool, TransferPlan,
 };
 
 /// A backend whose transfers finish on the first poll.
@@ -119,6 +119,17 @@ async fn next(receiver: &mut UnboundedReceiver<Sent>) -> Sent {
         .await
         .expect("the orchestration should send something")
         .expect("the ports are still alive")
+}
+
+/// Waits until a GET has queued after its placement and peer lookup finish.
+async fn wait_for_staging_waiter(staging: &StagingPool) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while staging.waiting() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("a GET must queue for staging");
 }
 
 fn get(orchestrator: &Orchestrator, id: u64) -> Result<(), SubmitError> {
@@ -393,11 +404,10 @@ async fn a_put_rejected_before_posting_releases_its_staging() {
         let base = remote_slot(10);
         let slot = SlotBufferRef::new(
             SlotRef::new(
-                SlotId::new(base.slot_ref().slot_id().peer_id(), SlotIndex::new(id)),
+                base.slot_ref().segment_ref(),
                 base.pool_epoch(),
-                SlotGeneration::INITIAL,
+                AllocationSerial::new(id),
             ),
-            base.segment_id(),
             id * 64,
             10,
         );
@@ -938,5 +948,67 @@ async fn duplicate_operation_routing_returns_only_the_failed_submissions_reserva
         Sent::Reply(_, ConnectorReply::Completed(Outcome::PutRejected(_)))
     ));
     assert_eq!(recorder.reserved_credits(), 0);
+    orchestrator.shutdown().await;
+}
+
+#[tokio::test]
+async fn late_copy_completion_preserves_the_waiters_reused_staging_grant() {
+    let (orchestrator, mut receiver, recorder) = start();
+    let staging = &orchestrator.env.services.staging;
+    let spare = staging.acquire(operation(99), 10).unwrap().unwrap();
+    let answer = |sequence| {
+        recorder.manager_response(
+            MANAGER_SESSION,
+            RequestSeq::new(sequence),
+            ManagerResponse::StartGet(StartGetResponse::Acquired {
+                buffer: remote_slot(10),
+            }),
+        );
+    };
+
+    get(&orchestrator, 1).unwrap();
+    assert!(matches!(
+        next(&mut receiver).await,
+        Sent::Manager(ManagerRequest::StartGet(_))
+    ));
+    answer(1);
+    let Sent::Reply(op, ConnectorReply::FromStore(first)) = next(&mut receiver).await else {
+        panic!("the first GET must hold the staging grant");
+    };
+    assert_eq!(op, operation(1));
+
+    get(&orchestrator, 2).unwrap();
+    assert!(matches!(
+        next(&mut receiver).await,
+        Sent::Manager(ManagerRequest::StartGet(_))
+    ));
+    answer(2);
+    wait_for_staging_waiter(staging).await;
+    assert_eq!(staging.waiting(), 1);
+
+    orchestrator.copy_done(operation(1), CopyOutcome::Success);
+    assert!(matches!(next(&mut receiver).await,
+        Sent::Reply(op, ConnectorReply::Completed(Outcome::Read(_))) if op == operation(1)));
+    assert!(matches!(next(&mut receiver).await,
+        Sent::Reply(op, ConnectorReply::FromStore(range)) if op == operation(2) && range == first));
+
+    // Both GETs route to the same shard, so the second GET's grant is
+    // published after the first GET's terminal step has finished.
+    assert!(
+        orchestrator
+            .router
+            .send(operation(1), Event::CopyDone(CopyOutcome::Success))
+            .is_err()
+    );
+    assert_eq!(staging.capacity().allocated_slots(), 2);
+    assert!(staging.acquire(operation(3), 10).unwrap().is_none());
+    assert!(staging.cancel(operation(3)).is_empty());
+
+    orchestrator.copy_done(operation(2), CopyOutcome::Success);
+    assert!(matches!(next(&mut receiver).await,
+        Sent::Reply(op, ConnectorReply::Completed(Outcome::Read(_))) if op == operation(2)));
+    assert!(staging.release(spare).is_empty());
+    assert_eq!(staging.capacity().allocated_slots(), 0);
+    assert_eq!(recorder.accept_completions(), 2);
     orchestrator.shutdown().await;
 }

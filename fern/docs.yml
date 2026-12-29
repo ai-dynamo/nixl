@@ -77,6 +77,9 @@ navigation:
             path: ./docs/pages/user-guide/backends/libfabric.md
           - page: Mooncake
             path: ./docs/pages/user-guide/backends/mooncake.md
+          - page: NVCOMP
+            slug: nvcomp
+            path: ./docs/pages/user-guide/backends/nvcomp.md
           - page: UCCL-P2P
             slug: uccl
             path: ./docs/pages/user-guide/backends/uccl.md

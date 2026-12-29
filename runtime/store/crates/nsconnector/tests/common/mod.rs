@@ -13,12 +13,14 @@ use std::{
     time::Duration,
 };
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+#[allow(dead_code)]
 pub struct Peer {
     child: Child,
     input: ChildStdin,
     events: Receiver<String>,
     pub directory: PathBuf,
 }
+#[allow(dead_code)]
 impl Peer {
     pub fn start(scenario: &str, capacity: u32) -> Self {
         let binary = std::env::var_os("NSCONNECTOR_TEST_PEER").expect(

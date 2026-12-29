@@ -18,8 +18,8 @@ mod session;
 mod transport;
 pub use batch::{BatchBuffer, BatchKind, BatchResult};
 pub use config::Options;
-pub use copy::{CopyFunction, CopyMode};
-pub use nixl_store_types::api::{IdentifierLimits, Namespace};
+pub use copy::{CopyDestination, CopyFunction, CopyMode, CopySource};
+pub use nixl_store_types::api::{IdentifierLimits, MemoryType, Namespace};
 pub use nixl_store_types::internal::{
     CommitDetail, CompletionMetadata, CompletionResult, CompletionStatus, CopyDetail, CopyError,
     RefusalDetail,

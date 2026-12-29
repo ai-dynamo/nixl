@@ -3,7 +3,7 @@
 
 syntax = "proto3";
 
-package nixl.store.manager.v1;
+package nixl.store.manager.v2;
 
 // One request or response. The TCP transport prefixes each
 // encoded Message with its byte length as a four-byte unsigned big-endian integer.
@@ -182,15 +182,18 @@ message SegmentId {
 
 message SlotRef {
   uint64 peer_id = 1;
-  uint64 slot_index = 2;
+  reserved 2, 4;
+  reserved "slot_index", "slot_generation";
   uint64 pool_epoch = 3;
-  uint64 slot_generation = 4;
+  SegmentId segment_id = 5;
+  uint64 allocation_serial = 6;
 }
 
 // Slot-backed buffer used as a NIXL transfer endpoint.
 message SlotBufferRef {
+  reserved 2;
+  reserved "segment_id";
   SlotRef slot_ref = 1;
-  SegmentId segment_id = 2;
   uint64 offset = 3;
   uint64 length = 4;
 }
@@ -365,18 +368,11 @@ message ClearRequest {
 message ClearResponse {
   oneof outcome {
     ClearCompleted completed = 1;
-    InvalidateLocally invalidate_locally = 2;
-    ClearRejected rejected = 3;
+    ClearRejected rejected = 2;
   }
 }
 
 message ClearCompleted {}
-
-// The requester owns the Local slot and must invalidate it itself.
-message InvalidateLocally {
-  ObjectId object_id = 1;
-  SlotRef slot_ref = 2;
-}
 
 message ClearRejected {
   ClearRejectionCode code = 1;

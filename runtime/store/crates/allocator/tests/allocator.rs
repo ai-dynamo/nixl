@@ -5,14 +5,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use nixl_store_allocator::{
-    AllocatorError, BuddyArena, BuddyLayout, CapacitySnapshot, GlobalAllocator,
+    AllocatorError, BuddyArena, BuddyLayout, CapacitySnapshot, GlobalAllocator, GlobalReservation,
     GlobalSegmentAllocator, LocalAllocator, LocalSegmentAllocator, SegmentAllocator,
-    SlotAllocation, SlotArena, SlotClass, SlotClassLayout, StagingHandle,
-    validate_slot_class_layouts,
+    SlotAllocation, SlotArena, SlotClass, SlotClassLayout, validate_slot_class_layouts,
 };
 use nixl_store_types::internal::{
-    AllocationAuthority, LocalSlotRef, PeerId, PoolEpoch, RegionId, SegmentId, SegmentRef,
-    SizeClassId, SlotGeneration, SlotId, SlotIndex, SlotRef, StagingAllocationId,
+    AllocationAuthority, AllocationSerial, PeerId, PoolEpoch, RegionId, SegmentId, SegmentRef,
+    SizeClassId, SlotIndex,
 };
 
 fn segment_id(id: u64) -> SegmentId {
@@ -44,14 +43,6 @@ fn local_segment(id: u64, slots: SlotArena) -> LocalSegmentAllocator {
 
 fn make_arena(region_id: u64, classes: Vec<SlotClass>) -> SlotArena {
     SlotArena::try_new(RegionId::new(region_id), classes).unwrap()
-}
-
-fn slot_ref(segment_ref: SegmentRef, index: SlotIndex, epoch: u64, generation: u64) -> SlotRef {
-    SlotRef::new(
-        SlotId::new(segment_ref.peer_id(), index),
-        PoolEpoch::new(epoch),
-        SlotGeneration::new(generation),
-    )
 }
 
 #[test]
@@ -128,21 +119,12 @@ fn arena_rejects_invalid_class_sets() {
 #[test]
 fn fencing_counters_never_wrap() {
     assert_eq!(PoolEpoch::new(u64::MAX).checked_next(), None);
-    assert_eq!(SlotGeneration::new(u64::MAX).checked_next(), None);
+    assert_eq!(AllocationSerial::new(u64::MAX).checked_next(), None);
     assert_eq!(PoolEpoch::INITIAL.checked_next(), Some(PoolEpoch::new(2)));
     assert_eq!(
-        SlotGeneration::INITIAL.checked_next(),
-        Some(SlotGeneration::new(2))
+        AllocationSerial::new(1).checked_next(),
+        Some(AllocationSerial::new(2))
     );
-
-    let local_ref = LocalSlotRef::new(
-        SlotIndex::new(4),
-        PoolEpoch::INITIAL,
-        SlotGeneration::INITIAL,
-    );
-    assert_eq!(local_ref.slot_index(), SlotIndex::new(4));
-    assert_eq!(local_ref.pool_epoch(), PoolEpoch::INITIAL);
-    assert_eq!(local_ref.slot_generation(), SlotGeneration::INITIAL);
 }
 
 #[test]
@@ -240,13 +222,6 @@ fn staging_capacity_counts_free_slots_per_class() {
 
     allocator.release_staging(held).unwrap();
     assert_eq!(allocator.staging_capacity_snapshot().free_slots(), 3);
-}
-
-#[test]
-fn staging_handle_exposes_only_its_allocation_id() {
-    let id = StagingAllocationId::new(7);
-    let handle = StagingHandle::new(id);
-    assert_eq!(handle.allocation_id(), id);
 }
 
 #[test]
@@ -460,47 +435,18 @@ fn global_release_reuses_physical_slot() {
     let arena = make_arena(2, vec![class(1, 0, 1, 64, 0, 64)]);
     let allocator = GlobalAllocator::new();
     allocator
-        .register_segment(segment_ref, GlobalSegmentAllocator::new(arena))
+        .register_segment(
+            segment_ref,
+            GlobalSegmentAllocator::new(arena, PoolEpoch::INITIAL),
+        )
         .unwrap();
 
-    let first = allocator.allocate(segment_ref, 32).unwrap();
-    allocator.release(segment_ref, first.slot_index()).unwrap();
+    let first = allocator.reserve(segment_ref, 32).unwrap();
+    let range = (first.offset(), first.capacity());
+    allocator.release_reservation(first).unwrap();
 
-    let second = allocator.allocate(segment_ref, 32).unwrap();
-    assert_eq!(second.slot_index(), first.slot_index());
-}
-
-#[test]
-fn quarantined_slots_are_not_reused_until_reconciled() {
-    let segment_ref = SegmentRef::new(PeerId::new(1), segment_id(1));
-    let arena = make_arena(1, vec![class(1, 0, 1, 64, 0, 64)]);
-    let allocator = GlobalAllocator::new();
-    allocator
-        .register_segment(segment_ref, GlobalSegmentAllocator::new(arena))
-        .unwrap();
-
-    let allocation = allocator.allocate(segment_ref, 8).unwrap();
-    let allocation_ref = slot_ref(segment_ref, allocation.slot_index(), 1, 1);
-    allocator.quarantine(segment_ref, allocation_ref).unwrap();
-    assert_eq!(
-        allocator.release(segment_ref, allocation.slot_index()),
-        Err(AllocatorError::Quarantined)
-    );
-    let wrong_epoch_ref = slot_ref(segment_ref, allocation.slot_index(), 2, 1);
-    assert_eq!(
-        allocator.reconcile_quarantined(segment_ref, wrong_epoch_ref),
-        Err(AllocatorError::InvalidSlot)
-    );
-    assert_eq!(
-        allocator.allocate(segment_ref, 8),
-        Err(AllocatorError::InsufficientCapacity)
-    );
-
-    allocator
-        .reconcile_quarantined(segment_ref, allocation_ref)
-        .unwrap();
-    let reused = allocator.allocate(segment_ref, 8).unwrap();
-    assert_eq!(reused.slot_index(), allocation.slot_index());
+    let second = allocator.reserve(segment_ref, 32).unwrap();
+    assert_eq!((second.offset(), second.capacity()), range);
 }
 
 #[test]
@@ -509,29 +455,34 @@ fn global_registry_rejects_duplicates_and_unknown_segments() {
     let allocator = GlobalAllocator::new();
     let arena = make_arena(1, vec![class(1, 0, 1, 64, 0, 64)]);
     allocator
-        .register_segment(segment_ref, GlobalSegmentAllocator::new(arena))
+        .register_segment(
+            segment_ref,
+            GlobalSegmentAllocator::new(arena, PoolEpoch::INITIAL),
+        )
         .unwrap();
 
     let duplicate_arena = make_arena(2, vec![class(1, 10, 1, 64, 0, 64)]);
     assert_eq!(
-        allocator.register_segment(segment_ref, GlobalSegmentAllocator::new(duplicate_arena),),
+        allocator.register_segment(
+            segment_ref,
+            GlobalSegmentAllocator::new(duplicate_arena, PoolEpoch::INITIAL),
+        ),
         Err(AllocatorError::InvalidSegment)
     );
-    assert_eq!(
-        allocator.allocate(segment_ref, 1).unwrap().region_id(),
-        RegionId::new(1)
-    );
-    assert_eq!(
-        allocator.allocate(SegmentRef::new(PeerId::new(1), segment_id(99)), 1),
+    let allocation = allocator.reserve(segment_ref, 1).unwrap();
+    assert_eq!(allocation.region_id(), RegionId::new(1));
+    assert!(matches!(
+        allocator.reserve(SegmentRef::new(PeerId::new(1), segment_id(99)), 1),
         Err(AllocatorError::InvalidSegment)
-    );
+    ));
     let snapshot = allocator.capacity_snapshot(segment_ref).unwrap();
     assert_eq!(snapshot.allocated_slots(), 1);
+    allocator.release_reservation(allocation).unwrap();
     allocator.unregister_segment(segment_ref).unwrap();
-    assert_eq!(
-        allocator.allocate(segment_ref, 1),
+    assert!(matches!(
+        allocator.reserve(segment_ref, 1),
         Err(AllocatorError::InvalidSegment)
-    );
+    ));
 }
 
 #[test]
@@ -540,13 +491,16 @@ fn concurrent_allocations_return_unique_slots() {
     let arena = make_arena(7, vec![class(1, 0, 16, 64, 0, 64)]);
     let allocator = Arc::new(GlobalAllocator::new());
     allocator
-        .register_segment(segment_ref, GlobalSegmentAllocator::new(arena))
+        .register_segment(
+            segment_ref,
+            GlobalSegmentAllocator::new(arena, PoolEpoch::INITIAL),
+        )
         .unwrap();
 
     let threads: Vec<_> = (0..16)
         .map(|_| {
             let allocator = Arc::clone(&allocator);
-            std::thread::spawn(move || allocator.allocate(segment_ref, 1).unwrap().slot_index())
+            std::thread::spawn(move || allocator.reserve(segment_ref, 1).unwrap().offset())
         })
         .collect();
     let allocated: HashSet<_> = threads
@@ -645,18 +599,19 @@ fn global_allocator_accepts_any_segment_allocator() {
     allocator
         .register_segment(
             segment_ref,
-            GlobalSegmentAllocator::new(CountingArena {
-                slots: make_arena(2, vec![class(1, 0, 1, 64, 0, 64)]),
-                allocations: Arc::clone(&allocations),
-            }),
+            GlobalSegmentAllocator::new(
+                CountingArena {
+                    slots: make_arena(2, vec![class(1, 0, 1, 64, 0, 64)]),
+                    allocations: Arc::clone(&allocations),
+                },
+                PoolEpoch::INITIAL,
+            ),
         )
         .unwrap();
 
-    let allocation = allocator.allocate(segment_ref, 32).unwrap();
+    let allocation = allocator.reserve(segment_ref, 32).unwrap();
     assert_eq!(allocations.load(std::sync::atomic::Ordering::Relaxed), 1);
-    allocator
-        .release(segment_ref, allocation.slot_index())
-        .unwrap();
+    allocator.release_reservation(allocation).unwrap();
     assert_eq!(
         allocator
             .capacity_snapshot(segment_ref)
@@ -695,22 +650,28 @@ fn global_allocator_mixes_segment_allocators() {
     allocator
         .register_segment(
             plain,
-            GlobalSegmentAllocator::new(make_arena(2, vec![class(1, 0, 1, 64, 0, 64)])),
+            GlobalSegmentAllocator::new(
+                make_arena(2, vec![class(1, 0, 1, 64, 0, 64)]),
+                PoolEpoch::INITIAL,
+            ),
         )
         .unwrap();
     allocator
         .register_segment(
             counted,
-            GlobalSegmentAllocator::new(CountingArena {
-                slots: make_arena(3, vec![class(1, 0, 1, 64, 0, 64)]),
-                allocations: Arc::clone(&allocations),
-            }),
+            GlobalSegmentAllocator::new(
+                CountingArena {
+                    slots: make_arena(3, vec![class(1, 0, 1, 64, 0, 64)]),
+                    allocations: Arc::clone(&allocations),
+                },
+                PoolEpoch::INITIAL,
+            ),
         )
         .unwrap();
 
-    let first = allocator.allocate(plain, 32).unwrap();
+    let first = allocator.reserve(plain, 32).unwrap();
     assert_eq!(allocations.load(std::sync::atomic::Ordering::Relaxed), 0);
-    let second = allocator.allocate(counted, 32).unwrap();
+    let second = allocator.reserve(counted, 32).unwrap();
     assert_eq!(allocations.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(first.region_id(), RegionId::new(2));
     assert_eq!(second.region_id(), RegionId::new(3));
@@ -753,7 +714,10 @@ fn buddy_arena(region_id: u64, first: u64, capacity: u64, min: u64, max: u64) ->
 fn buddy_allocator(segment_ref: SegmentRef, arena: BuddyArena) -> GlobalAllocator {
     let allocator = GlobalAllocator::new();
     allocator
-        .register_segment(segment_ref, GlobalSegmentAllocator::new(arena))
+        .register_segment(
+            segment_ref,
+            GlobalSegmentAllocator::new(arena, PoolEpoch::INITIAL),
+        )
         .unwrap();
     allocator
 }
@@ -812,37 +776,42 @@ fn buddy_layout_rejects_invalid_geometry() {
 
 #[test]
 fn buddy_allocation_splits_the_smallest_fitting_block_and_release_merges() {
-    let segment_ref = SegmentRef::new(PeerId::new(1), segment_id(1));
-    let allocator = buddy_allocator(segment_ref, buddy_arena(1, 100, 744, 64, 256));
-    let allocate = |size| {
-        allocator
-            .allocate(segment_ref, size)
+    let mut arena = buddy_arena(1, 100, 744, 64, 256);
+    let allocate = |arena: &mut BuddyArena, size| {
+        arena
+            .allocate(size)
             .map(|allocation| (allocation.slot_index().get(), allocation.offset()))
     };
 
     // The 64-byte root goes first, then the halves of the 128-byte root, and
     // only then a 256-byte root is split.
-    assert_eq!(allocate(60), Ok((117, 640)));
-    assert_eq!(allocate(60), Ok((115, 512)));
-    assert_eq!(allocate(60), Ok((116, 576)));
-    assert_eq!(allocate(60), Ok((107, 0)));
-    assert_eq!(allocate(200), Ok((101, 256)));
-    assert_eq!(allocate(200), Err(AllocatorError::InsufficientCapacity));
-    assert_eq!(allocate(257), Err(AllocatorError::ValueTooLarge));
-    assert_eq!(allocate(0), Err(AllocatorError::InvalidSize));
+    assert_eq!(allocate(&mut arena, 60), Ok((117, 640)));
+    assert_eq!(allocate(&mut arena, 60), Ok((115, 512)));
+    assert_eq!(allocate(&mut arena, 60), Ok((116, 576)));
+    assert_eq!(allocate(&mut arena, 60), Ok((107, 0)));
+    assert_eq!(allocate(&mut arena, 200), Ok((101, 256)));
+    assert_eq!(
+        allocate(&mut arena, 200),
+        Err(AllocatorError::InsufficientCapacity)
+    );
+    assert_eq!(
+        allocate(&mut arena, 257),
+        Err(AllocatorError::ValueTooLarge)
+    );
+    assert_eq!(allocate(&mut arena, 0), Err(AllocatorError::InvalidSize));
 
     // A split block is not allocated, so it cannot be released.
     assert_eq!(
-        allocator.release(segment_ref, SlotIndex::new(100)),
+        arena.release(SlotIndex::new(100)),
         Err(AllocatorError::InvalidSlot)
     );
     // Freeing slot 107 merges its whole root back, which has its own index.
-    allocator.release(segment_ref, SlotIndex::new(107)).unwrap();
+    arena.release(SlotIndex::new(107)).unwrap();
     assert_eq!(
-        allocator.release(segment_ref, SlotIndex::new(107)),
+        arena.release(SlotIndex::new(107)),
         Err(AllocatorError::InvalidSlot)
     );
-    assert_eq!(allocate(200), Ok((100, 0)));
+    assert_eq!(allocate(&mut arena, 200), Ok((100, 0)));
 }
 
 #[test]
@@ -851,16 +820,18 @@ fn releasing_every_small_block_restores_the_largest_blocks() {
     // 32-, 16- and 4-byte roots.
     let segment_ref = SegmentRef::new(PeerId::new(1), segment_id(1));
     let allocator = buddy_allocator(segment_ref, buddy_arena(1, 0, 500, 1, 64));
-    let small: Vec<_> = (0..500)
-        .map(|_| allocator.allocate(segment_ref, 1).unwrap().slot_index())
+    let mut small: Vec<_> = (0..500)
+        .map(|_| Some(allocator.reserve(segment_ref, 1).unwrap()))
         .collect();
-    assert_eq!(
-        allocator.allocate(segment_ref, 1),
+    assert!(matches!(
+        allocator.reserve(segment_ref, 1),
         Err(AllocatorError::InsufficientCapacity)
-    );
+    ));
     // Release in a scattered order.
     for i in 0..500 {
-        allocator.release(segment_ref, small[i * 7 % 500]).unwrap();
+        allocator
+            .release_reservation(small[i * 7 % 500].take().unwrap())
+            .unwrap();
     }
 
     let snapshot = allocator.capacity_snapshot(segment_ref).unwrap();
@@ -878,55 +849,36 @@ fn releasing_every_small_block_restores_the_largest_blocks() {
 #[test]
 fn allocation_takes_the_lowest_free_block_across_bitmap_words() {
     // 8,192 one-byte blocks span three bitmap layers.
-    let segment_ref = SegmentRef::new(PeerId::new(1), segment_id(1));
-    let allocator = buddy_allocator(segment_ref, buddy_arena(1, 0, 1 << 13, 1, 1));
+    let mut arena = buddy_arena(1, 0, 1 << 13, 1, 1);
     for _ in 0..1 << 13 {
-        allocator.allocate(segment_ref, 1).unwrap();
+        arena.allocate(1).unwrap();
     }
     for index in [8191, 4096, 4095, 64, 63, 0] {
-        allocator
-            .release(segment_ref, SlotIndex::new(index))
-            .unwrap();
+        arena.release(SlotIndex::new(index)).unwrap();
     }
 
     let allocated: Vec<_> = (0..6)
-        .map(|_| {
-            allocator
-                .allocate(segment_ref, 1)
-                .unwrap()
-                .slot_index()
-                .get()
-        })
+        .map(|_| arena.allocate(1).unwrap().slot_index().get())
         .collect();
     assert_eq!(allocated, vec![0, 63, 64, 4095, 4096, 8191]);
-    assert_eq!(
-        allocator.allocate(segment_ref, 1),
-        Err(AllocatorError::InsufficientCapacity)
-    );
+    assert_eq!(arena.allocate(1), Err(AllocatorError::InsufficientCapacity));
 }
 
 #[test]
-fn quarantined_block_keeps_its_parent_split_until_reconciled() {
+fn held_reservation_keeps_its_parent_split_until_released() {
     let segment_ref = SegmentRef::new(PeerId::new(1), segment_id(1));
     let allocator = buddy_allocator(segment_ref, buddy_arena(1, 0, 128, 64, 128));
 
-    let quarantined = allocator.allocate(segment_ref, 64).unwrap().slot_index();
-    let quarantined_ref = slot_ref(segment_ref, quarantined, 1, 1);
-    allocator.quarantine(segment_ref, quarantined_ref).unwrap();
-    let buddy = allocator.allocate(segment_ref, 64).unwrap().slot_index();
-    allocator.release(segment_ref, buddy).unwrap();
-    assert_eq!(
-        allocator.allocate(segment_ref, 128),
+    let held = allocator.reserve(segment_ref, 64).unwrap();
+    let buddy = allocator.reserve(segment_ref, 64).unwrap();
+    allocator.release_reservation(buddy).unwrap();
+    assert!(matches!(
+        allocator.reserve(segment_ref, 128),
         Err(AllocatorError::InsufficientCapacity)
-    );
+    ));
 
-    allocator
-        .reconcile_quarantined(segment_ref, quarantined_ref)
-        .unwrap();
-    assert_eq!(
-        allocator.allocate(segment_ref, 128).unwrap().slot_index(),
-        SlotIndex::new(0)
-    );
+    allocator.release_reservation(held).unwrap();
+    assert_eq!(allocator.reserve(segment_ref, 128).unwrap().offset(), 0);
 }
 
 #[test]
@@ -955,7 +907,7 @@ fn random_buddy_traffic_never_overlaps_and_merges_back() {
     let segment_ref = SegmentRef::new(PeerId::new(1), segment_id(1));
     let allocator = buddy_allocator(segment_ref, buddy_arena(1, 0, 1000, 8, 128));
     let initial = allocator.capacity_snapshot(segment_ref).unwrap();
-    let mut held: Vec<SlotAllocation> = Vec::new();
+    let mut held: Vec<GlobalReservation> = Vec::new();
     let mut state = 0x2545_f491_4f6c_dd1d_u64;
     for _ in 0..20_000 {
         state ^= state << 13;
@@ -964,10 +916,8 @@ fn random_buddy_traffic_never_overlaps_and_merges_back() {
         if !state.is_multiple_of(3) && !held.is_empty() {
             let index = (state >> 8) as usize % held.len();
             let allocation = held.swap_remove(index);
-            allocator
-                .release(segment_ref, allocation.slot_index())
-                .unwrap();
-        } else if let Ok(allocation) = allocator.allocate(segment_ref, 1 + (state >> 20) % 128) {
+            allocator.release_reservation(allocation).unwrap();
+        } else if let Ok(allocation) = allocator.reserve(segment_ref, 1 + (state >> 20) % 128) {
             let end = allocation.offset() + allocation.capacity();
             assert!(end <= 1000);
             assert!(held.iter().all(|other| end <= other.offset()
@@ -976,9 +926,7 @@ fn random_buddy_traffic_never_overlaps_and_merges_back() {
         }
     }
     for allocation in held {
-        allocator
-            .release(segment_ref, allocation.slot_index())
-            .unwrap();
+        allocator.release_reservation(allocation).unwrap();
     }
     assert_eq!(allocator.capacity_snapshot(segment_ref).unwrap(), initial);
 }
@@ -1013,4 +961,101 @@ fn largest_free_staging_extent_tracks_allocations_splits_and_merges() {
     assert_eq!(size_classes.largest_free_staging_extent(), Some(64));
     size_classes.release_staging(large).unwrap();
     assert_eq!(size_classes.largest_free_staging_extent(), Some(256));
+}
+
+#[test]
+fn global_reservations_consume_serials_even_when_abandoned() {
+    fn check(arena: impl SegmentAllocator + 'static) {
+        let allocator = GlobalAllocator::new();
+        let segment = SegmentRef::new(
+            PeerId::new(1),
+            SegmentId::try_new(1, AllocationAuthority::Manager).unwrap(),
+        );
+        let epoch = PoolEpoch::INITIAL;
+        let region = arena.region_id();
+        allocator
+            .register_segment(segment, GlobalSegmentAllocator::new(arena, epoch))
+            .unwrap();
+
+        let first = allocator.reserve(segment, 32).unwrap();
+        let offset = first.offset();
+        assert_eq!(first.serial().get(), 1);
+        assert_eq!(first.segment_ref(), segment);
+        assert_eq!(first.pool_epoch(), epoch);
+        assert_eq!(first.region_id(), region);
+        assert_eq!(first.capacity(), 64);
+        let second = allocator.reserve(segment, 32).unwrap();
+        assert!(offset.abs_diff(second.offset()) >= first.capacity());
+        assert!(matches!(
+            allocator.reserve(segment, 32),
+            Err(AllocatorError::InsufficientCapacity)
+        ));
+
+        // The first reservation can be abandoned without publishing. Its
+        // bytes are reused, and the serial has advanced.
+        allocator.release_reservation(first).unwrap();
+        let reused = allocator.reserve(segment, 32).unwrap();
+        assert_eq!(reused.offset(), offset);
+        assert_eq!(reused.serial().get(), 3);
+        allocator.release_reservation(reused).unwrap();
+        allocator.release_reservation(second).unwrap();
+        assert_eq!(
+            allocator
+                .capacity_snapshot(segment)
+                .unwrap()
+                .allocated_slots(),
+            0
+        );
+    }
+
+    check(make_arena(1, vec![class(1, 0, 2, 64, 0, 64)]));
+    check(buddy_arena(1, 0, 128, 64, 64));
+}
+
+#[test]
+fn segment_removal_requires_reservations_to_be_released() {
+    let allocator = GlobalAllocator::new();
+    let segment = SegmentRef::new(
+        PeerId::new(1),
+        SegmentId::try_new(1, AllocationAuthority::Manager).unwrap(),
+    );
+    let epoch = PoolEpoch::new(2);
+    let new_allocator = |epoch| {
+        let arena = make_arena(1, vec![class(1, 0, 1, 64, 0, 64)]);
+        GlobalSegmentAllocator::new(arena, epoch)
+    };
+    allocator
+        .register_segment(segment, new_allocator(epoch))
+        .unwrap();
+
+    let held = allocator.reserve(segment, 32).unwrap();
+    let offset = held.offset();
+    let serial = held.serial();
+    assert_eq!(
+        allocator.unregister_segment(segment),
+        Err(AllocatorError::SegmentBusy)
+    );
+    assert!(matches!(
+        allocator.reserve(segment, 32),
+        Err(AllocatorError::InsufficientCapacity)
+    ));
+    allocator.release_reservation(held).unwrap();
+    allocator.unregister_segment(segment).unwrap();
+
+    for stale_epoch in [PoolEpoch::INITIAL, epoch] {
+        assert_eq!(
+            allocator.register_segment(segment, new_allocator(stale_epoch)),
+            Err(AllocatorError::StaleReference)
+        );
+    }
+
+    let newer_epoch = epoch.checked_next().unwrap();
+    allocator
+        .register_segment(segment, new_allocator(newer_epoch))
+        .unwrap();
+    let replacement = allocator.reserve(segment, 32).unwrap();
+    assert_eq!(replacement.pool_epoch(), newer_epoch);
+    assert_eq!(replacement.offset(), offset);
+    assert_eq!(replacement.serial(), serial);
+    allocator.release_reservation(replacement).unwrap();
 }

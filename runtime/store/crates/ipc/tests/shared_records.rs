@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #![cfg(target_os = "linux")]
 
+use nixl_store_types::internal::AllocationSerial;
 use std::os::fd::{AsFd, OwnedFd};
 use std::time::{Duration, Instant};
 
@@ -251,11 +252,13 @@ fn early_completion_has_no_copy_phase() {
         } else {
             CompletionMetadata::Placement(nixl_store_types::api::PlacementDescriptor::new(
                 SlotRef::new(
-                    SlotId::new(PeerId::new(1), SlotIndex::new(2)),
+                    SegmentRef::new(
+                        PeerId::new(1),
+                        SegmentId::try_new(1, AllocationAuthority::NsClient).unwrap(),
+                    ),
                     PoolEpoch::new(8),
-                    SlotGeneration::new(1),
+                    AllocationSerial::new(1),
                 ),
-                SegmentId::try_new(1, AllocationAuthority::NsClient).unwrap(),
                 0,
                 17,
             ))

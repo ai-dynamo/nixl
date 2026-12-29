@@ -18,10 +18,11 @@
 pub use crate::ids::{IdentifierLimits, IdentifierTooLong, Key, Namespace};
 use crate::ids::{SegmentId, SlotRef};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 #[non_exhaustive]
 pub enum MemoryType {
     CpuDram,
+    Vram,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
@@ -35,16 +36,14 @@ pub enum CopySpec {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PlacementDescriptor {
     slot_ref: SlotRef,
-    segment_id: SegmentId,
     offset: u64,
     length: u64,
 }
 
 impl PlacementDescriptor {
-    pub const fn new(slot_ref: SlotRef, segment_id: SegmentId, offset: u64, length: u64) -> Self {
+    pub const fn new(slot_ref: SlotRef, offset: u64, length: u64) -> Self {
         Self {
             slot_ref,
-            segment_id,
             offset,
             length,
         }
@@ -55,7 +54,7 @@ impl PlacementDescriptor {
     }
 
     pub const fn segment_id(self) -> SegmentId {
-        self.segment_id
+        self.slot_ref.segment_ref().segment_id()
     }
 
     pub const fn offset(self) -> u64 {

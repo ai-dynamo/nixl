@@ -7,7 +7,6 @@ mod buffer;
 mod callback;
 mod connector;
 mod future;
-mod process;
 mod records;
 mod results;
 mod wait;

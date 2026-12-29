@@ -101,8 +101,7 @@ results are still checked during execution and invalid results map to COPY_FAILE
 
 Callbacks execute on Rust's copy worker. Callback BufferRefs expire on return;
 do not retain their raw addresses, modify source bytes or schedule background
-access. Forking inside a callback/finalizer and returning in the child is
-unsupported. Calls into the same attachment follow Rust's reentry restrictions.
+access. Calls into the same attachment follow Rust's reentry restrictions.
 
 Close drains native work and releases the registered callable. Explicitly close
 or unregister when a callable captures its connector: Python cyclic GC cannot
@@ -236,14 +235,29 @@ its own exception. A direct data buffer request that fails with `ValueError`
 raises `BufferError` with the exporter exception as its cause. In a data batch,
 a `BufferError` raised while fetching or converting an item reports its
 zero-based index and chains the original error.
-Connection failures raise OSError. Use connectors and BufferRefs only in the
-process that created them; inherited use after fork is rejected.
+Connection failures raise OSError.
 Data calls retain Python owners through native readiness, including when signal
 delivery is delayed. `close()` invokes native shutdown/drain.
 
 The [Python design](../../docs/python-bindings-design.md) describes the
 interface and its lifetime rules. Rust owns Store admission, limits, execution
 and lifecycle decisions.
+
+## Fork
+
+Forking between binding calls is supported. Connectors, futures and BufferRefs
+belong to the process that created them. In a forked child, an inherited one
+called with valid arguments raises RuntimeError before accessing native session
+state; argument conversion and validation may run first, so invalid arguments may raise their
+own error. Dropping an inherited object in the child leaves the parent's state
+and the exporter's buffer untouched. The child creates its own Connector and constructs fresh PutItem and
+GetItem records. Submitting an inherited record raises RuntimeError before its
+buffer is exported.
+
+If Python code invoked during a binding call forks, continuing that call in the
+child is unsupported. This covers copy callbacks, finalizers, argument
+conversion such as `__index__` and `__float__`, sequence access, buffer export
+and release hooks, and signal handlers.
 
 ## Service-free checks
 

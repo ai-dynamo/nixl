@@ -4,7 +4,7 @@
 #[path = "common/rpc.rs"]
 mod common;
 
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
@@ -14,17 +14,22 @@ use common::{
     Manager, TEST_TIMEOUT, expect_closed, queue_result, receive, registered,
     registered_with_limits, registration, send,
 };
+use nixl_store_allocator::{BuddyArena, BuddyLayout, LocalSegmentAllocator};
+use nixl_store_nsclient::LocalSlots;
 use nixl_store_nsclient::manager_connection::{ManagerConnection, ManagerConnectionError};
 use nixl_store_nsclient::orchestration::{
-    EnqueueError, ManagerPort, ManagerRequest, ManagerReservation, ManagerResponse, Router,
-    ShardMessage,
+    Admission, EnqueueError, ManagerPort, ManagerRequest, ManagerReservation, ManagerResponse,
+    OrchestrationConfig, PendingCompletion, Router, ShardMessage,
 };
 use nixl_store_types::api::{IdentifierLimits, Key, Namespace};
 use nixl_store_types::internal::{
-    AbortPutResponse, AcquireSeqNum, AllocationAuthority, CompletionKind, LocalSlotProposal,
-    ObjectId, PeerId, Placement, PoolEpoch, RequestSeq, RpcSessionId, SegmentId, SlotBufferRef,
-    SlotGeneration, SlotId, SlotIndex, SlotRef, StartGetRequest, StartGetResponse, StartPutError,
-    StartPutRequest, StartPutResponse, WriteFailed, WriteFailureReason,
+    AbortPutResponse, AcquireSeqNum, AllocationAuthority, AllocationConstraints, AllocationSerial,
+    CommitRequest, CommitResponse, CompletionKind, CompletionRecord, FenceOwner, FenceResolution,
+    InstallReadFence, IpcSessionId, LocalPublish, LocalSlotProposal, ObjectId, PeerId, Placement,
+    PoolEpoch, ReadFenceKind, RegionId, ReleaseAuthorization, RequestSeq, ResolveReadFence,
+    RpcSessionId, SegmentId, SegmentRef, SlotBufferRef, SlotIndex, SlotRef, StartGetRequest,
+    StartGetResponse, StartPutError, StartPutRequest, StartPutResponse, WriteFailed,
+    WriteFailureReason,
 };
 use nixl_store_types::manager_rpc::{self as convert, wire};
 use prost::Message as _;
@@ -38,6 +43,7 @@ struct Fixture {
     connection: ManagerConnection,
     stream: TcpStream,
     router: Arc<Router>,
+    local_slots: Arc<LocalSlots>,
     mailboxes: Vec<UnboundedReceiver<ShardMessage>>,
 }
 
@@ -46,12 +52,37 @@ impl Fixture {
         Self::with_shards(capacity, NonZeroUsize::MIN)
     }
 
+    fn with_local_slots(capacity: usize, local_slots: Arc<LocalSlots>) -> Self {
+        Self::with_options(
+            capacity,
+            LIMITS,
+            4 * 1024 * 1024,
+            NonZeroUsize::MIN,
+            local_slots,
+            256,
+        )
+    }
+
     fn with_frame_limit(capacity: usize, limits: IdentifierLimits, max_frame_bytes: u32) -> Self {
-        Self::with_options(capacity, limits, max_frame_bytes, NonZeroUsize::MIN)
+        Self::with_options(
+            capacity,
+            limits,
+            max_frame_bytes,
+            NonZeroUsize::MIN,
+            Arc::new(LocalSlots::default()),
+            256,
+        )
     }
 
     fn with_shards(capacity: usize, shard_count: NonZeroUsize) -> Self {
-        Self::with_options(capacity, LIMITS, 4 * 1024 * 1024, shard_count)
+        Self::with_options(
+            capacity,
+            LIMITS,
+            4 * 1024 * 1024,
+            shard_count,
+            Arc::new(LocalSlots::default()),
+            256,
+        )
     }
 
     fn with_options(
@@ -59,6 +90,8 @@ impl Fixture {
         limits: IdentifierLimits,
         max_frame_bytes: u32,
         shard_count: NonZeroUsize,
+        local_slots: Arc<LocalSlots>,
+        manager_request_capacity: u64,
     ) -> Self {
         let peer = Manager::new();
         let mut config = peer.config();
@@ -67,18 +100,21 @@ impl Fixture {
         let mut stream = peer.accept_registration();
         send(
             &mut stream,
-            &registered_with_limits(11, SESSION.get(), 256, max_frame_bytes),
+            &registered_with_limits(11, SESSION.get(), manager_request_capacity, max_frame_bytes),
         );
         let binding = connection.wait_registered().unwrap();
         assert_eq!(binding.peer_id, PeerId::new(11));
         assert_eq!(binding.session_id, SESSION);
         let (router, mailboxes) = Router::new(shard_count);
-        connection.attach_router(router.clone()).unwrap();
+        connection
+            .attach_router(router.clone(), Arc::clone(&local_slots))
+            .unwrap();
         Self {
             peer,
             connection,
             stream,
             router,
+            local_slots,
             mailboxes,
         }
     }
@@ -118,11 +154,13 @@ fn put() -> ManagerRequest {
 fn buffer() -> SlotBufferRef {
     SlotBufferRef::new(
         SlotRef::new(
-            SlotId::new(PeerId::new(11), SlotIndex::new(7)),
+            SegmentRef::new(
+                PeerId::new(11),
+                SegmentId::try_new(1, AllocationAuthority::Manager).unwrap(),
+            ),
             PoolEpoch::INITIAL,
-            SlotGeneration::INITIAL,
+            AllocationSerial::new(1),
         ),
-        SegmentId::try_new(1, AllocationAuthority::Manager).unwrap(),
         0,
         64,
     )
@@ -311,31 +349,44 @@ fn registration_waits_stop_after_shutdown_after_registration() {
 
 #[test]
 fn inline_manager_request_can_enqueue_its_rejection() {
-    let mut fixture = Fixture::new(1);
+    let peer = Manager::new();
+    let mut config = peer.config();
+    config.incoming_response_queue_capacity = 1;
+    let mut connection = ManagerConnection::start(config, registration(), LIMITS).unwrap();
+    let mut stream = peer.accept_registration();
+    send(&mut stream, &registered(11, SESSION.get()));
+    assert_eq!(connection.wait_registered().unwrap().session_id, SESSION);
+
+    let fence = InstallReadFence::new(
+        FenceOwner::new(PeerId::new(11), SESSION, RequestSeq::new(3)),
+        object(),
+        proposal().slot_ref(),
+        ReadFenceKind::Hold,
+    );
     let request = wire::Message {
         session_id: SESSION.get(),
         sequence: 27,
-        payload: Some(wire::message::Payload::ReleaseAuthorization(
-            wire::ReleaseAuthorization {
-                slot_ref: Some(wire::SlotRef {
-                    peer_id: 11,
-                    slot_index: 9,
-                    ..Default::default()
-                }),
-            },
+        payload: Some(wire::message::Payload::InstallReadFence(
+            convert::install_read_fence_to_wire(&fence),
         )),
     };
-    send(&mut fixture.stream, &request);
-    let response = receive(&mut fixture.stream);
+    send(&mut stream, &request);
+    let response = receive(&mut stream);
     assert_eq!(
         (response.session_id, response.sequence),
         (SESSION.get(), 27)
     );
-    assert!(
-        matches!(response.payload, Some(wire::message::Payload::GenericResponse(reply))
-        if reply.code == wire::GenericResponseCode::Failure as i32)
+    assert_eq!(
+        response.payload,
+        Some(wire::message::Payload::GenericResponse(
+            wire::GenericResponse {
+                code: wire::GenericResponseCode::Failure as i32,
+                reason: "NSClient orchestration is not attached".into(),
+            }
+        ))
     );
-    assert!(fixture.connection.failure().borrow().is_none());
+    assert!(connection.failure().borrow().is_none());
+    connection.shutdown().unwrap();
 }
 
 #[test]
@@ -514,6 +565,161 @@ fn late_acquisition_is_completed_and_holds_credit_until_acknowledged() {
     fixture.connection.shutdown().unwrap();
 }
 
+fn pending_completion(admission: &Admission, acquire_seq: u64) -> PendingCompletion {
+    let (_, credit) = admission.admit_get(IpcSessionId::new(1)).unwrap();
+    PendingCompletion {
+        record: CompletionRecord::new(PeerId::new(11), AcquireSeqNum::new(acquire_seq)),
+        credit,
+    }
+}
+
+fn assert_completion_records(message: &wire::Message, sequences: &[u64]) {
+    let Some(wire::message::Payload::Completion(completion)) = &message.payload else {
+        panic!("expected GET completion");
+    };
+    let expected = sequences
+        .iter()
+        .map(|&acquire_seq_num| wire::CompletionRecord {
+            peer_id: 11,
+            acquire_seq_num,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(completion.completions, expected);
+}
+
+#[test]
+fn queued_get_completions_share_one_ack_and_keep_their_credits() {
+    let mut fixture = Fixture::with_options(
+        3,
+        LIMITS,
+        4 * 1024 * 1024,
+        NonZeroUsize::MIN,
+        Arc::new(LocalSlots::default()),
+        1,
+    );
+    let port = fixture.connection.client();
+    let admission = Admission::new(&OrchestrationConfig::default());
+    admission.open_session(IpcSessionId::new(1)).unwrap();
+    let route = fixture.router.manager_reply_route(0);
+
+    // Keep the sole wire slot occupied until both completions are queued.
+    let blocker = port.reserve_credits(SESSION, 1).unwrap();
+    let sequence = blocker.request(put(), &route).unwrap();
+    let request = receive(&mut fixture.stream);
+    assert_eq!(request.sequence, sequence.get());
+
+    let retired = port.reserve_credits(SESSION, 1).unwrap();
+    let live = port.reserve_credits(SESSION, 1).unwrap();
+    retired
+        .completion(pending_completion(&admission, 77))
+        .unwrap();
+    live.completion(pending_completion(&admission, 78)).unwrap();
+    drop(retired);
+
+    send(
+        &mut fixture.stream,
+        &put_rejection(&request, StartPutError::Internal),
+    );
+    fixture.response(0, sequence);
+    let completion = receive(&mut fixture.stream);
+    assert_completion_records(&completion, &[77, 78]);
+    assert_eq!(admission.completion_credits_in_use(), 2);
+    assert_eq!(
+        port.reserve_credits(SESSION, 1).unwrap_err(),
+        EnqueueError::QueueFull
+    );
+
+    send(&mut fixture.stream, &success(&completion));
+    // The retired reservation's credit returns to the pool. The live
+    // reservation must get its own credit back for another submission.
+    let _returned = wait_credit(port.as_ref());
+    queue_result(|| {
+        if admission.completion_credits_in_use() == 0 {
+            Ok(())
+        } else {
+            Err(TryRecvError::Empty)
+        }
+    });
+    let sequence = live.request(put(), &route).unwrap();
+    let request = receive(&mut fixture.stream);
+    assert_eq!(request.sequence, sequence.get());
+    send(
+        &mut fixture.stream,
+        &put_rejection(&request, StartPutError::Internal),
+    );
+    fixture.response(0, sequence);
+    fixture.connection.shutdown().unwrap();
+    assert!(fixture.connection.failure().borrow().is_none());
+}
+
+#[test]
+fn disconnect_before_coalesced_completion_ack_releases_completion_credits() {
+    let mut fixture = Fixture::with_options(
+        3,
+        LIMITS,
+        4 * 1024 * 1024,
+        NonZeroUsize::MIN,
+        Arc::new(LocalSlots::default()),
+        1,
+    );
+    let port = fixture.connection.client();
+    let admission = Admission::new(&OrchestrationConfig::default());
+    admission.open_session(IpcSessionId::new(1)).unwrap();
+
+    // Hold the only in-flight slot so both completions join the same frame.
+    let blocker = port.reserve_credits(SESSION, 1).unwrap();
+    let sequence = blocker
+        .request(put(), &fixture.router.manager_reply_route(0))
+        .unwrap();
+    let request = receive(&mut fixture.stream);
+    assert_eq!(request.sequence, sequence.get());
+
+    let reservation = port.reserve_credits(SESSION, 2).unwrap();
+    for acquire_seq in [77, 78] {
+        reservation
+            .completion(pending_completion(&admission, acquire_seq))
+            .unwrap();
+    }
+    send(
+        &mut fixture.stream,
+        &put_rejection(&request, StartPutError::Internal),
+    );
+    fixture.response(0, sequence);
+
+    assert_completion_records(&receive(&mut fixture.stream), &[77, 78]);
+    assert_eq!(admission.completion_credits_in_use(), 2);
+
+    let mut failure = fixture.connection.failure();
+    fixture.stream.shutdown(Shutdown::Both).unwrap();
+    wait_failure(&fixture, &mut failure);
+    assert_eq!(admission.completion_credits_in_use(), 0);
+    assert_eq!(
+        port.reserve_credits(SESSION, 1).unwrap_err(),
+        EnqueueError::Unavailable
+    );
+    fixture.connection.shutdown().unwrap();
+}
+
+#[test]
+fn one_get_completion_is_sent_without_other_traffic() {
+    let mut fixture = Fixture::new(1);
+    let port = fixture.connection.client();
+    let admission = Admission::new(&OrchestrationConfig::default());
+    admission.open_session(IpcSessionId::new(1)).unwrap();
+    let reservation = port.reserve_credits(SESSION, 1).unwrap();
+
+    reservation
+        .completion(pending_completion(&admission, 77))
+        .unwrap();
+    drop(reservation);
+    let completion = receive(&mut fixture.stream);
+    assert_completion_records(&completion, &[77]);
+    assert_eq!(admission.completion_credits_in_use(), 1);
+    send(&mut fixture.stream, &success(&completion));
+    drop(wait_credit(port.as_ref()));
+    fixture.connection.shutdown().unwrap();
+}
+
 #[test]
 fn write_failed_acknowledgement_outlives_the_operation_reservation() {
     let mut fixture = Fixture::new(1);
@@ -588,17 +794,7 @@ fn initial_registration_rejection_can_retry_before_first_binding() {
 }
 
 fn local_accepted() -> wire::message::Payload {
-    let buffer = SlotBufferRef::new(
-        buffer().slot_ref(),
-        SegmentId::try_new(1, AllocationAuthority::NsClient).unwrap(),
-        0,
-        64,
-    );
-    wire::message::Payload::StartPutResponse(convert::start_put_response_to_wire(
-        StartPutResponse::Put {
-            placement: Placement::LocalAccepted { buffer },
-        },
-    ))
+    accepted(proposal())
 }
 
 fn wait_failure(fixture: &Fixture, failure: &mut tokio::sync::watch::Receiver<Option<String>>) {
@@ -636,14 +832,13 @@ fn unsolicited_local_accepted_is_a_protocol_fault() {
 fn proposal() -> SlotBufferRef {
     SlotBufferRef::new(
         SlotRef::new(
-            SlotId::new(
+            SegmentRef::new(
                 PeerId::new(11),
-                SlotIndex::new(SlotIndex::FIRST_LOCAL.get() + 3),
+                SegmentId::try_new(1, AllocationAuthority::NsClient).unwrap(),
             ),
             PoolEpoch::INITIAL,
-            SlotGeneration::INITIAL,
+            AllocationSerial::new(4),
         ),
-        SegmentId::try_new(1, AllocationAuthority::NsClient).unwrap(),
         128,
         64,
     )
@@ -708,12 +903,7 @@ fn mismatched_local_accepted_is_a_protocol_fault() {
     reservation.request(proposed_put(), &reply_to).unwrap();
     let request = receive(&mut fixture.stream);
     let sent = proposal();
-    let differing = SlotBufferRef::new(
-        sent.slot_ref(),
-        sent.segment_id(),
-        sent.offset() + 64,
-        sent.length(),
-    );
+    let differing = SlotBufferRef::new(sent.slot_ref(), sent.offset() + 64, sent.length());
     let mut failure = fixture.connection.failure();
     send(&mut fixture.stream, &reply(&request, accepted(differing)));
     wait_failure(&fixture, &mut failure);
@@ -790,13 +980,12 @@ fn full_width_proposal_request() -> usize {
                 local_proposal: Some(Box::new(wire::SlotBufferRef {
                     slot_ref: Some(wire::SlotRef {
                         peer_id: full,
-                        slot_index: full,
+                        allocation_serial: full,
                         pool_epoch: full,
-                        slot_generation: full,
-                    }),
-                    segment_id: Some(wire::SegmentId {
-                        id: full,
-                        allocation_authority: wire::AllocationAuthority::Nsclient as i32,
+                        segment_id: Some(wire::SegmentId {
+                            id: (1 << 63) - 1,
+                            allocation_authority: wire::AllocationAuthority::Nsclient as i32,
+                        }),
                     }),
                     offset: full,
                     length: full,
@@ -875,6 +1064,346 @@ fn generic_error_stops_the_adapter_without_claiming_no_business_effects() {
     assert_eq!(
         reservation.request(put(), &reply_to).unwrap_err(),
         EnqueueError::Unavailable
+    );
+    expect_closed(&mut fixture.stream);
+    fixture.connection.shutdown().unwrap();
+}
+
+fn local_slots_fixture() -> Arc<LocalSlots> {
+    let segment = SegmentId::try_new(10, AllocationAuthority::NsClient).unwrap();
+    let layout = BuddyLayout::try_new(128, 64, 128).unwrap();
+
+    let arena = BuddyArena::try_new(RegionId::new(3), SlotIndex::new(0), layout).unwrap();
+    Arc::new(LocalSlots::new(vec![(
+        LocalSegmentAllocator::new(segment, arena),
+        PoolEpoch::new(5),
+        AllocationConstraints::new(1, 128, 64),
+    )]))
+}
+
+#[test]
+fn release_authorization_reclaims_bound_slot_and_replies_success() {
+    let mut fixture = Fixture::with_local_slots(1, local_slots_fixture());
+    let slot = fixture.local_slots.propose(PeerId::new(11), 16).unwrap();
+    let slot_ref = slot.slot_ref();
+    fixture.local_slots.bind(slot);
+    assert_eq!(fixture.local_slots.counts()[0].1.bound, 1);
+    assert_eq!(fixture.local_slots.counts()[0].1.allocated_bytes, 64);
+
+    let request = wire::Message {
+        session_id: SESSION.get(),
+        sequence: 41,
+        payload: Some(wire::message::Payload::ReleaseAuthorization(
+            convert::release_authorization_to_wire(&ReleaseAuthorization::new(slot_ref)),
+        )),
+    };
+    send(&mut fixture.stream, &request);
+    let response = receive(&mut fixture.stream);
+    assert_eq!(
+        (response.session_id, response.sequence),
+        (SESSION.get(), 41)
+    );
+    assert_eq!(
+        response.payload,
+        Some(wire::message::Payload::GenericResponse(
+            wire::GenericResponse {
+                code: wire::GenericResponseCode::Success as i32,
+                reason: String::new(),
+            }
+        ))
+    );
+    assert_eq!(fixture.local_slots.counts()[0].1.bound, 0);
+    assert_eq!(fixture.local_slots.counts()[0].1.allocated_bytes, 0);
+    assert!(fixture.connection.failure().borrow().is_none());
+    fixture.connection.shutdown().unwrap();
+}
+
+#[test]
+fn stale_release_authorization_replies_success() {
+    let mut fixture = Fixture::with_local_slots(1, local_slots_fixture());
+    let slot = fixture.local_slots.propose(PeerId::new(11), 16).unwrap();
+    let freed_ref = slot.slot_ref();
+    fixture.local_slots.release_unpublished(slot);
+    let unknown_ref = proposal().slot_ref();
+
+    for (sequence, slot_ref) in [(51, freed_ref), (52, unknown_ref)] {
+        let request = wire::Message {
+            session_id: SESSION.get(),
+            sequence,
+            payload: Some(wire::message::Payload::ReleaseAuthorization(
+                convert::release_authorization_to_wire(&ReleaseAuthorization::new(slot_ref)),
+            )),
+        };
+        send(&mut fixture.stream, &request);
+        let response = receive(&mut fixture.stream);
+        assert_eq!(
+            (response.session_id, response.sequence),
+            (SESSION.get(), sequence)
+        );
+        assert_eq!(
+            response.payload,
+            Some(wire::message::Payload::GenericResponse(
+                wire::GenericResponse {
+                    code: wire::GenericResponseCode::Success as i32,
+                    reason: String::new(),
+                }
+            ))
+        );
+    }
+
+    let port = fixture.connection.client();
+    let reservation = port.reserve_credits(SESSION, 1).unwrap();
+    let sequence = reservation
+        .request(put(), &fixture.router.manager_reply_route(0))
+        .unwrap();
+    let outbound = receive(&mut fixture.stream);
+    send(
+        &mut fixture.stream,
+        &put_rejection(&outbound, StartPutError::Internal),
+    );
+    assert!(matches!(
+        fixture.response(0, sequence),
+        ManagerResponse::StartPut(StartPutResponse::Rejected {
+            error: StartPutError::Internal
+        })
+    ));
+    assert!(fixture.connection.failure().borrow().is_none());
+    drop(reservation);
+    fixture.connection.shutdown().unwrap();
+}
+
+#[test]
+fn malformed_incoming_manager_request_fails_connection() {
+    let mut bad_install = convert::install_read_fence_to_wire(&InstallReadFence::new(
+        FenceOwner::new(PeerId::new(11), SESSION, RequestSeq::new(3)),
+        object(),
+        proposal().slot_ref(),
+        ReadFenceKind::Hold,
+    ));
+    bad_install.object_id = None;
+
+    let bad_resolve = wire::ResolveReadFence {
+        fence_owner: bad_install.fence_owner,
+        object_id: None,
+        old_slot_ref: bad_install.old_slot_ref.map(Box::new),
+        resolution: Some(wire::resolve_read_fence::Resolution::RemoveOld(
+            wire::RemoveOldBinding {},
+        )),
+    };
+    let bad_release = wire::ReleaseAuthorization { slot_ref: None };
+
+    for (expected, payload) in [
+        (
+            "invalid InstallReadFence",
+            wire::message::Payload::InstallReadFence(bad_install),
+        ),
+        (
+            "invalid ResolveReadFence",
+            wire::message::Payload::ResolveReadFence(bad_resolve),
+        ),
+        (
+            "invalid ReleaseAuthorization",
+            wire::message::Payload::ReleaseAuthorization(bad_release),
+        ),
+    ] {
+        let mut fixture = Fixture::new(1);
+        let mut failure = fixture.connection.failure();
+        let request = wire::Message {
+            session_id: SESSION.get(),
+            sequence: 61,
+            payload: Some(payload),
+        };
+        send(&mut fixture.stream, &request);
+        wait_failure(&fixture, &mut failure);
+        assert!(
+            failure
+                .borrow()
+                .as_deref()
+                .is_some_and(|reason| reason.contains(expected)),
+            "expected {expected:?}, got {:?}",
+            *failure.borrow()
+        );
+        expect_closed(&mut fixture.stream);
+        fixture.connection.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn resolve_read_fence_replace_with_for_other_peer_is_a_protocol_fault() {
+    let foreign_old = SlotRef::new(
+        SegmentRef::new(PeerId::new(99), proposal().segment_id()),
+        PoolEpoch::new(5),
+        AllocationSerial::new(1),
+    );
+    let foreign_new = SlotRef::new(
+        SegmentRef::new(PeerId::new(99), proposal().segment_id()),
+        PoolEpoch::new(5),
+        AllocationSerial::new(2),
+    );
+    let resolve = ResolveReadFence::new(
+        FenceOwner::new(PeerId::new(31), RpcSessionId::new(5), RequestSeq::new(9)),
+        object(),
+        foreign_old,
+        FenceResolution::ReplaceWith(foreign_new),
+    );
+
+    let mut fixture = Fixture::new(1);
+    let mut failure = fixture.connection.failure();
+    let request = wire::Message {
+        session_id: SESSION.get(),
+        sequence: 62,
+        payload: Some(wire::message::Payload::ResolveReadFence(
+            convert::resolve_read_fence_to_wire(&resolve),
+        )),
+    };
+    send(&mut fixture.stream, &request);
+    wait_failure(&fixture, &mut failure);
+    assert!(
+        failure
+            .borrow()
+            .as_deref()
+            .is_some_and(|reason| reason.contains("ResolveReadFence")),
+        "unexpected failure reason: {:?}",
+        *failure.borrow()
+    );
+    assert!(matches!(
+        fixture.mailboxes[0].try_recv(),
+        Ok(ShardMessage::ManagerSessionChanged { .. })
+    ));
+    assert!(matches!(
+        fixture.mailboxes[0].try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    expect_closed(&mut fixture.stream);
+    fixture.connection.shutdown().unwrap();
+}
+
+#[test]
+fn contradictory_commit_response_is_a_protocol_fault() {
+    let other_object = ObjectId::new(
+        Namespace::try_new(b"tenant", LIMITS).unwrap(),
+        Key::try_new(b"other", LIMITS).unwrap(),
+    );
+    let other_local_slot = SlotRef::new(
+        SegmentRef::new(PeerId::new(11), proposal().segment_id()),
+        PoolEpoch::INITIAL,
+        AllocationSerial::new(5),
+    );
+
+    for bad_local_publish in [
+        None,
+        Some(LocalPublish::new(other_object, proposal().slot_ref(), 10)),
+        Some(LocalPublish::new(object(), other_local_slot, 10)),
+        Some(LocalPublish::new(object(), proposal().slot_ref(), 11)),
+    ] {
+        let mut fixture = Fixture::new(1);
+        let port = fixture.connection.client();
+        let reservation = port.reserve_credits(SESSION, 1).unwrap();
+        let reply_to = fixture.router.manager_reply_route(0);
+
+        let start_seq = reservation.request(proposed_put(), &reply_to).unwrap();
+        let start_msg = receive(&mut fixture.stream);
+        send(
+            &mut fixture.stream,
+            &reply(&start_msg, accepted(proposal())),
+        );
+        let _ = fixture.response(0, start_seq);
+
+        reservation
+            .request(
+                ManagerRequest::Commit(CommitRequest::new_put(
+                    object(),
+                    proposal().slot_ref(),
+                    start_seq,
+                )),
+                &reply_to,
+            )
+            .unwrap();
+        let commit_msg = receive(&mut fixture.stream);
+        let mut failure = fixture.connection.failure();
+        send(
+            &mut fixture.stream,
+            &reply(
+                &commit_msg,
+                wire::message::Payload::CommitResponse(convert::commit_response_to_wire(
+                    CommitResponse::Committed {
+                        publish: bad_local_publish,
+                    },
+                )),
+            ),
+        );
+        wait_failure(&fixture, &mut failure);
+        assert!(
+            failure
+                .borrow()
+                .as_deref()
+                .is_some_and(|reason| reason.contains("CommitResponse")),
+            "unexpected failure reason: {:?}",
+            *failure.borrow()
+        );
+        assert!(matches!(
+            fixture.mailboxes[0].try_recv(),
+            Ok(ShardMessage::ManagerSessionChanged { .. })
+        ));
+        assert!(matches!(
+            fixture.mailboxes[0].try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        expect_closed(&mut fixture.stream);
+        fixture.connection.shutdown().unwrap();
+    }
+
+    // Global commit carrying LocalPublish is also a protocol fault.
+    let mut fixture = Fixture::new(1);
+    let port = fixture.connection.client();
+    let reservation = port.reserve_credits(SESSION, 1).unwrap();
+    let reply_to = fixture.router.manager_reply_route(0);
+    let start_seq = reservation.request(put(), &reply_to).unwrap();
+    let start_msg = receive(&mut fixture.stream);
+    send(
+        &mut fixture.stream,
+        &reply(
+            &start_msg,
+            wire::message::Payload::StartPutResponse(convert::start_put_response_to_wire(
+                StartPutResponse::Put {
+                    placement: Placement::Global { buffer: buffer() },
+                },
+            )),
+        ),
+    );
+    let _ = fixture.response(0, start_seq);
+
+    reservation
+        .request(
+            ManagerRequest::Commit(CommitRequest::new_put(
+                object(),
+                buffer().slot_ref(),
+                start_seq,
+            )),
+            &reply_to,
+        )
+        .unwrap();
+    let commit_msg = receive(&mut fixture.stream);
+    let mut failure = fixture.connection.failure();
+    send(
+        &mut fixture.stream,
+        &reply(
+            &commit_msg,
+            wire::message::Payload::CommitResponse(convert::commit_response_to_wire(
+                CommitResponse::Committed {
+                    publish: Some(LocalPublish::new(object(), proposal().slot_ref(), 64)),
+                },
+            )),
+        ),
+    );
+    wait_failure(&fixture, &mut failure);
+    assert!(
+        failure
+            .borrow()
+            .as_deref()
+            .is_some_and(|reason| reason.contains("CommitResponse")),
+        "unexpected failure reason: {:?}",
+        *failure.borrow()
     );
     expect_closed(&mut fixture.stream);
     fixture.connection.shutdown().unwrap();

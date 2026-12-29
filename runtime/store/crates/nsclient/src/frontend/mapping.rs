@@ -218,12 +218,7 @@ pub(crate) fn copy_outcome(report: RecordCopyOutcome) -> CopyOutcome {
 
 /// The placement a stored slot names.
 pub(crate) const fn placement(slot: SlotBufferRef) -> PlacementDescriptor {
-    PlacementDescriptor::new(
-        slot.slot_ref(),
-        slot.segment_id(),
-        slot.offset(),
-        slot.length(),
-    )
+    PlacementDescriptor::new(slot.slot_ref(), slot.offset(), slot.length())
 }
 
 #[cfg(test)]
@@ -231,8 +226,8 @@ mod tests {
     use RefusalDetail as R;
     use nixl_store_types::api::CopySpec;
     use nixl_store_types::internal::{
-        AllocationAuthority, CompletionKind, CopyError, PeerId, PoolEpoch, SegmentId,
-        SlotGeneration, SlotId, SlotIndex, SlotRef,
+        AllocationAuthority, AllocationSerial, CompletionKind, CopyError, PeerId, PoolEpoch,
+        SegmentId, SegmentRef, SlotRef,
     };
 
     use nixl_store_ipc::session::{CopyArgs, WireCopy, WireDevice};
@@ -247,16 +242,14 @@ mod tests {
 
     fn slot() -> SlotBufferRef {
         let slot_ref = SlotRef::new(
-            SlotId::new(PeerId::new(9), SlotIndex::new(3)),
+            SegmentRef::new(
+                PeerId::new(9),
+                SegmentId::try_new(1, AllocationAuthority::Manager).unwrap(),
+            ),
             PoolEpoch::INITIAL,
-            SlotGeneration::INITIAL,
+            AllocationSerial::new(1),
         );
-        SlotBufferRef::new(
-            slot_ref,
-            SegmentId::try_new(1, AllocationAuthority::Manager).unwrap(),
-            16,
-            100,
-        )
+        SlotBufferRef::new(slot_ref, 16, 100)
     }
 
     fn put(upsert: bool) -> Request {
@@ -320,6 +313,35 @@ mod tests {
             panic!("expected a clear submission");
         };
         assert_eq!(object, object_id);
+
+        let vram_args = CopyArgs {
+            length: 48,
+            copy: WireCopy::Auto,
+            device: WireDevice::Vram,
+        };
+        for (req, expected) in [
+            (Request::Put(vram_args), PutRequestKind::Put),
+            (Request::Upsert(vram_args), PutRequestKind::Upsert),
+        ] {
+            let Submission::Put {
+                request,
+                kind,
+                device,
+            } = submission(&namespace(), LIMITS, b"key", req)
+            else {
+                panic!("expected a vram put submission");
+            };
+            assert_eq!(request.value_length(), 48);
+            assert_eq!(kind, expected);
+            assert_eq!(device, MemoryType::Vram);
+        }
+        let Submission::Get { request, device } =
+            submission(&namespace(), LIMITS, b"key", Request::Get(vram_args))
+        else {
+            panic!("expected a vram get submission");
+        };
+        assert_eq!(request.buffer_capacity(), 48);
+        assert_eq!(device, MemoryType::Vram);
     }
 
     #[test]

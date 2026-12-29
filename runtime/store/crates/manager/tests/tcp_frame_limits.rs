@@ -108,13 +108,11 @@ fn the_peer_receive_limit_does_not_shrink_our_reads_and_oversized_replies_fall_b
         panic!("expected the request within our configured receive limit");
     };
     assert_eq!(incoming.payload.object_id, Some(object.clone()));
-    let result = incoming.responder.respond(wire::ClearResponse {
-        outcome: Some(wire::clear_response::Outcome::InvalidateLocally(
-            wire::InvalidateLocally {
-                object_id: Some(object),
-                slot_ref: Some(wire::SlotRef::default()),
-            },
-        )),
+    // A typed Clear answer has no variable-size field, so the oversized
+    // answer is a generic failure.
+    let result = incoming.responder.reject(wire::GenericResponse {
+        code: wire::GenericResponseCode::Failure as i32,
+        reason: "x".repeat(object.key.len()),
     });
     assert!(matches!(result, Err(RpcError::MessageTooLarge { size, maximum: 128 }) if size > 128));
     let fallback = client.receive();

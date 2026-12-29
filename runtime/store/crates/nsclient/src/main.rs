@@ -289,7 +289,10 @@ fn listen(
     orchestrator: &Arc<Orchestrator>,
     replies: Arc<SessionReplies>,
 ) -> Result<IpcListener, Box<dyn Error>> {
-    connection.attach_router(orchestrator.router())?;
+    connection.attach_router(
+        orchestrator.router(),
+        Arc::clone(orchestrator.local_slots()),
+    )?;
     info!("orchestration started");
     let listener = IpcListener::bind(
         settings.socket_path()?,

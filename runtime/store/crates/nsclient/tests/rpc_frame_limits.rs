@@ -36,18 +36,25 @@ fn clear(key_bytes: usize) -> wire::ClearRequest {
     }
 }
 
-fn reply(request: &wire::Message, key_bytes: usize) -> wire::Message {
+/// Answers `request`. A typed Clear answer has no variable-size field, so a
+/// nonzero `reason_bytes` sends a generic failure of about that size instead.
+fn reply(request: &wire::Message, reason_bytes: usize) -> wire::Message {
+    let payload = if reason_bytes == 0 {
+        wire::message::Payload::ClearResponse(wire::ClearResponse {
+            outcome: Some(wire::clear_response::Outcome::Completed(
+                wire::ClearCompleted {},
+            )),
+        })
+    } else {
+        wire::message::Payload::GenericResponse(wire::GenericResponse {
+            code: wire::GenericResponseCode::Failure as i32,
+            reason: "x".repeat(reason_bytes),
+        })
+    };
     wire::Message {
         session_id: request.session_id,
         sequence: request.sequence,
-        payload: Some(wire::message::Payload::ClearResponse(wire::ClearResponse {
-            outcome: Some(wire::clear_response::Outcome::InvalidateLocally(
-                wire::InvalidateLocally {
-                    object_id: clear(key_bytes).object_id,
-                    slot_ref: None,
-                },
-            )),
-        })),
+        payload: Some(payload),
     }
 }
 
