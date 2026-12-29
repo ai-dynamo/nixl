@@ -138,12 +138,17 @@ if enabled_plugins.get('MOONCAKE')
     endif
 endif
 
-libuccl_p2p = cc.find_library('uccl_p2p', required: false)
 if enabled_plugins.get('UCCL')
-    if not libuccl_p2p.found() and is_explicit_enable
-        error('UCCL plugin requested but uccl_p2p library not found')
-    elif libuccl_p2p.found()
+    libuccl_p2p = cc.find_library('uccl_p2p', required: false)
+    if libuccl_p2p.found() and cc.links('''
+        #include <uccl_engine.h>
+        int main() { return uccl_engine_xfer_poll(nullptr, 0); }
+    ''', dependencies: libuccl_p2p, name: 'UCCL transfer polling')
         subdir('uccl')
+    elif is_explicit_enable or 'UCCL' in static_plugins
+        error('UCCL requires uccl_engine.h and libuccl_p2p with uccl_engine_xfer_poll')
+    elif libuccl_p2p.found()
+        message('Skipping UCCL: uccl_engine_xfer_poll is unavailable')
     endif
 endif
 

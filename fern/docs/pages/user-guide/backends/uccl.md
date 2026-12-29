@@ -15,7 +15,13 @@ The UCCL-P2P backend provides peer-to-peer network transport for VRAM and DRAM t
 
 ## Installation
 
-The UCCL-P2P backend requires the UCCL P2P engine to be installed before building NIXL.
+Before building NIXL, install matching UCCL P2P headers and a runtime library with
+`uccl_engine_xfer_poll` ([d58507bf](https://github.com/uccl-project/uccl/commit/d58507bf847a6c05da2a134da6c770f6ee3f838d) or later).
+If this API is missing, Meson skips UCCL during automatic discovery and reports a
+configuration error when UCCL is explicitly requested.
+
+A failed transfer returns `NIXL_ERR_BACKEND` from `getXferStatus`. Only successful
+transfers send the requested completion notification.
 
 ### Build from Source
 
