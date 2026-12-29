@@ -464,6 +464,15 @@ nixlLibfabricBackendH::adjust_total_submitted_requests(size_t actual_count) {
     NIXL_DEBUG << "Adjusted total requests to actual count: " << actual_count;
 }
 
+void
+nixlLibfabricBackendH::record_error(nixl_status_t status) {
+    if (status != NIXL_SUCCESS) {
+        nixl_status_t expected = NIXL_SUCCESS;
+        error_status_.compare_exchange_strong(
+            expected, status, std::memory_order_release, std::memory_order_relaxed);
+    }
+}
+
 nixl_status_t
 nixlLibfabricBackendH::get_error_status() const {
     return error_status_.load(std::memory_order_acquire);
@@ -1541,14 +1550,9 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
 
     op_type = (operation == NIXL_WRITE) ? nixlLibfabricReq::WRITE : nixlLibfabricReq::READ;
 
-    // Set initial submit request count to maximum possible requests for this xfer.
-    size_t max_possible_requests = desc_count * rail_manager_.getNumRails();
-    backend_handle->init_request_tracking(max_possible_requests);
-
-    size_t total_submitted = 0;
-
-    // Validate metadata before posting. The parallel path may post descriptors out of order, so
-    // simple input errors should be caught before any worker submits RDMA operations.
+    // Validate metadata before initializing tracking or submitting any work. The parallel path
+    // may post descriptors out of order, so simple input errors should be caught before any worker
+    // submits RDMA operations.
     for (int desc_idx = 0; desc_idx < desc_count; ++desc_idx) {
         auto *local_md = static_cast<nixlLibfabricPrivateMetadata *>(local[desc_idx].metadataP);
         auto *remote_md = static_cast<nixlLibfabricPublicMetadata *>(remote[desc_idx].metadataP);
@@ -1564,25 +1568,29 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
         }
     }
 
+    // Set initial submit request count to maximum possible requests for this xfer.
+    size_t max_possible_requests = desc_count * rail_manager_.getNumRails();
+    backend_handle->init_request_tracking(max_possible_requests);
+
+    size_t total_submitted = 0;
+    nixl_status_t submit_status = NIXL_SUCCESS;
+
     // Reserve base_offset once per transfer so all descriptors see a stable rail assignment.
     const size_t xfer_base_offset = rail_manager_.reserveBaseOffset();
     const bool use_post_pool = post_thread_pool_ && post_thread_count_ > 0 && desc_count > 0 &&
         static_cast<size_t>(desc_count) >= post_split_batch_size_;
 
     if (!use_post_pool) {
-        nixl_status_t status = postXferDescriptors(op_type,
-                                                   local,
-                                                   remote,
-                                                   conn,
-                                                   backend_handle,
-                                                   0,
-                                                   desc_count,
-                                                   xfer_base_offset,
-                                                   /*allow_fi_more=*/true,
-                                                   total_submitted);
-        if (status != NIXL_SUCCESS) {
-            return status;
-        }
+        submit_status = postXferDescriptors(op_type,
+                                            local,
+                                            remote,
+                                            conn,
+                                            backend_handle,
+                                            0,
+                                            desc_count,
+                                            xfer_base_offset,
+                                            /*allow_fi_more=*/true,
+                                            total_submitted);
     } else {
         const size_t num_chunks = std::min(post_thread_count_, static_cast<size_t>(desc_count));
         const size_t chunk_size = (desc_count + num_chunks - 1) / num_chunks;
@@ -1625,10 +1633,11 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
                         status = NIXL_ERR_BACKEND;
                     }
 
+                    // Always include already-accepted requests so backend_handle stays alive until
+                    // their completion or deferred-expiry callbacks finish.
+                    parallel_total_submitted.fetch_add(chunk_submitted);
                     if (status != NIXL_SUCCESS) {
                         storeFirstError(first_status, status);
-                    } else {
-                        parallel_total_submitted.fetch_add(chunk_submitted);
                     }
 
                     {
@@ -1638,30 +1647,42 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
                     done_cv.notify_one();
                 })) {
                 NIXL_ERROR << "Failed to submit libfabric descriptor post task";
+                storeFirstError(first_status, NIXL_ERR_BACKEND);
                 break;
             }
             submitted_chunks++;
         }
 
-        if (submitted_chunks != num_chunks) {
+        {
             std::unique_lock<std::mutex> lock(done_mutex);
             done_cv.wait(lock, [&remaining, num_chunks, submitted_chunks]() {
                 return remaining == num_chunks - submitted_chunks;
             });
-            return NIXL_ERR_BACKEND;
-        }
-
-        {
-            std::unique_lock<std::mutex> lock(done_mutex);
-            done_cv.wait(lock, [&remaining]() { return remaining == 0; });
-        }
-
-        nixl_status_t status = static_cast<nixl_status_t>(first_status.load());
-        if (status != NIXL_SUCCESS) {
-            return status;
         }
 
         total_submitted = parallel_total_submitted.load();
+        submit_status = static_cast<nixl_status_t>(first_status.load());
+    }
+
+    if (submit_status != NIXL_SUCCESS) {
+        if (total_submitted == 0) {
+            backend_handle->adjust_total_submitted_requests(0);
+            return submit_status;
+        }
+        // Keep backend_handle active until all accepted requests finish so completion/expiry
+        // callbacks cannot dereference a deleted handle. Notification was never sent on this
+        // partial-submit failure path, so suppress spurious XFER_ERROR messages.
+        backend_handle->claim_xfer_error_send();
+        backend_handle->record_error(submit_status);
+        backend_handle->adjust_total_submitted_requests(total_submitted);
+        if (!progress_thread_enabled_) {
+            (void)rail_manager_.progressActiveRails(
+                nixlLibfabricRailManager::ProgressCudaDevice::SetAndRestore);
+        }
+        if (backend_handle->is_completed()) {
+            return backend_handle->get_error_status();
+        }
+        return NIXL_IN_PROG;
     }
 
     NIXL_DEBUG << "Processing complete: submitted " << total_submitted << " requests from "
@@ -1768,7 +1789,16 @@ nixlLibfabricEngine::releaseReqH(nixlBackendReqH *handle) const {
         return NIXL_SUCCESS;
     }
 
-    delete static_cast<nixlLibfabricBackendH *>(handle);
+    auto *backend_handle = static_cast<nixlLibfabricBackendH *>(handle);
+    if (!backend_handle->is_completed()) {
+        NIXL_WARN << "Refusing to release libfabric handle with "
+                  << (backend_handle->get_submitted_requests_count() -
+                      backend_handle->get_completed_requests_count())
+                  << " in-flight requests";
+        return NIXL_ERR_REPOST_ACTIVE;
+    }
+
+    delete backend_handle;
     NIXL_DEBUG << "releaseReqH completed successfully";
     return NIXL_SUCCESS;
 }
@@ -2175,8 +2205,7 @@ nixlLibfabricEngine::processNotification(const std::string &serialized_notif,
         auto [it, inserted] = pending_notifications_.try_emplace(key, notif_xfer_id);
 
         if (inserted) {
-            NIXL_DEBUG << "Created pending notification"
-                       << " sender_peer_idx=" << sender_peer_idx
+            NIXL_DEBUG << "Created pending notification" << " sender_peer_idx=" << sender_peer_idx
                        << " notif_xfer_id=" << notif_xfer_id
                        << " expected_completions=" << expected_completions
                        << " expected_msg_fragments=" << notif_seq_len;

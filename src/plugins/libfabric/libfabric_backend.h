@@ -172,6 +172,10 @@ public:
     void
     adjust_total_submitted_requests(size_t actual_count);
 
+    /** Record a submission-time error (preserving the first error recorded) */
+    void
+    record_error(nixl_status_t status);
+
     /** Get error status */
     nixl_status_t
     get_error_status() const;

@@ -297,8 +297,10 @@ public:
             ring_ = nullptr;
             return false;
         }
+        // Use 2x sequence space (even = writable, odd = readable) so capacity == 1
+        // distinguishes a full slot (2*pos + 1) from the next turn (2*(pos + 1)).
         for (size_t i = 0; i < capacity; ++i) {
-            seq_[i].store(i, std::memory_order_relaxed);
+            seq_[i].store(2 * i, std::memory_order_relaxed);
         }
         head_.store(0, std::memory_order_relaxed);
         tail_.store(0, std::memory_order_relaxed);
@@ -339,11 +341,11 @@ public:
             size_t pos = head_.load(std::memory_order_relaxed);
             size_t idx = pos % capacity_;
             size_t seq = seq_[idx].load(std::memory_order_acquire);
-            intptr_t diff = static_cast<intptr_t>(seq - pos);
+            intptr_t diff = static_cast<intptr_t>(seq - (2 * pos));
             if (diff == 0) {
                 if (head_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
                     ring_[idx] = item;
-                    seq_[idx].store(pos + 1, std::memory_order_release);
+                    seq_[idx].store(2 * pos + 1, std::memory_order_release);
                     return true;
                 }
             } else if (diff < 0) {
@@ -372,13 +374,13 @@ public:
         size_t pos = tail_.load(std::memory_order_relaxed);
         size_t idx = pos % capacity_;
         size_t seq = seq_[idx].load(std::memory_order_acquire);
-        intptr_t diff = static_cast<intptr_t>(seq - (pos + 1));
+        intptr_t diff = static_cast<intptr_t>(seq - (2 * pos + 1));
         if (diff < 0) {
             // Empty or producer still writing this slot
             return false;
         }
         item = ring_[idx];
-        seq_[idx].store(pos + capacity_, std::memory_order_release);
+        seq_[idx].store(2 * (pos + capacity_), std::memory_order_release);
         tail_.store(pos + 1, std::memory_order_release);
         return true;
     }
@@ -587,7 +589,7 @@ public:
     /** Number of deferred posts waiting for -FI_EAGAIN retry on this rail (PT/test inspection). */
     size_t
     getDeferredPostCount() const {
-        return deferred_posts_.size();
+        return deferred_post_count_;
     }
 
     /** Drain pending posts (called by progress thread) */
@@ -737,7 +739,12 @@ private:
         std::chrono::steady_clock::time_point first_eagain;
         size_t retries = 0;
     };
-    std::deque<DeferredPostEntry> deferred_posts_;
+
+    // Round-robin peer list + per-peer FIFO deques: prevents congested prefix peers from starving
+    // recovered peers while strictly preserving per-peer FIFO submission order.
+    std::deque<fi_addr_t> deferred_peer_order_;
+    std::unordered_map<fi_addr_t, std::deque<DeferredPostEntry>> deferred_by_peer_;
+    size_t deferred_post_count_{0};
     std::atomic<int64_t> eagain_timeout_ms_{NIXL_LIBFABRIC_DEFAULT_EAGAIN_TIMEOUT_MS};
 
     // the post/poll interleave ratio constants
@@ -789,6 +796,9 @@ private:
 
     void
     failPostRequest(nixlLibfabricReq *req, nixl_status_t status);
+
+    void
+    enqueueDeferredPost(const DeferredPostEntry &entry);
 
     /** Record that fi_addr belongs to agent_idx. Called from insertAddress(). */
     void

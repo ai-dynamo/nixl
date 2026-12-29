@@ -231,9 +231,9 @@ ControlRequestPool::createBufferChunk(size_t chunk_size, BufferChunk &chunk) {
         return NIXL_ERR_BACKEND;
     }
 
-    NIXL_DEBUG << "CreateBufferChunk on Rail " << rail_id_ << " successfully created buffer chunk:"
-               << " buffer=" << chunk.buffer << " size=" << chunk.size << " mr=" << chunk.mr
-               << " mr_key=" << fi_mr_key(chunk.mr);
+    NIXL_DEBUG << "CreateBufferChunk on Rail " << rail_id_
+               << " successfully created buffer chunk:" << " buffer=" << chunk.buffer
+               << " size=" << chunk.size << " mr=" << chunk.mr << " mr_key=" << fi_mr_key(chunk.mr);
 
     return NIXL_SUCCESS;
 }
@@ -303,8 +303,8 @@ ControlRequestPool::expandPool() {
         size_t buffer_offset = local_idx * NIXL_LIBFABRIC_SEND_RECV_BUFFER_SIZE;
         if (buffer_offset + NIXL_LIBFABRIC_SEND_RECV_BUFFER_SIZE > new_chunk.size) {
             NIXL_ERROR << " Rail " << rail_id_ << " buffer assignment out of bounds for request["
-                       << i << "]:"
-                       << " local_idx=" << local_idx << " buffer_offset=" << buffer_offset
+                       << i << "]:" << " local_idx=" << local_idx
+                       << " buffer_offset=" << buffer_offset
                        << " buffer_size=" << NIXL_LIBFABRIC_SEND_RECV_BUFFER_SIZE
                        << " chunk_size=" << new_chunk.size;
             return NIXL_ERR_BACKEND;
@@ -658,6 +658,7 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
             throw std::runtime_error("fi_enable failed for rail " + std::to_string(rail_id));
         }
 
+
         // Get endpoint name for this rail
         size_t ep_name_len = sizeof(ep_name);
         ret = fi_getname(&endpoint->fid, ep_name, &ep_name_len);
@@ -760,13 +761,22 @@ nixlLibfabricRail::cleanup() {
 
     // Release any pending requests that were never posted before teardown.
     // Progress thread is already joined before rail destruction, so single-threaded access is safe.
-    while (!deferred_posts_.empty()) {
-        nixlLibfabricReq *req = deferred_posts_.front().pr.req;
-        deferred_posts_.pop_front();
-        if (req) {
-            releaseRequest(req);
+    for (fi_addr_t peer : deferred_peer_order_) {
+        auto it = deferred_by_peer_.find(peer);
+        if (it == deferred_by_peer_.end()) {
+            continue;
+        }
+        while (!it->second.empty()) {
+            nixlLibfabricReq *req = it->second.front().pr.req;
+            it->second.pop_front();
+            if (req) {
+                releaseRequest(req);
+            }
         }
     }
+    deferred_peer_order_.clear();
+    deferred_by_peer_.clear();
+    deferred_post_count_ = 0;
     nixlLibfabricPostRequest pending_pr;
     while (post_ring_.pop(pending_pr)) {
         if (pending_pr.req) {
@@ -1438,11 +1448,13 @@ nixlLibfabricRail::failPostRequest(nixlLibfabricReq *req, nixl_status_t status) 
 int
 nixlLibfabricRail::tryPostOneDeferred(const nixlLibfabricPostRequest &pr) {
     if (pr.type == nixlLibfabricPostRequest::WRITE) {
-        struct iovec iov{};
+        struct iovec iov {};
+
         iov.iov_base = pr.local_addr;
         iov.iov_len = pr.length;
 
-        struct fi_rma_iov rma_iov{};
+        struct fi_rma_iov rma_iov {};
+
         rma_iov.addr = pr.remote_addr;
         rma_iov.len = pr.length;
         rma_iov.key = pr.remote_key;
@@ -1462,11 +1474,13 @@ nixlLibfabricRail::tryPostOneDeferred(const nixlLibfabricPostRequest &pr) {
         return fi_writemsg(endpoint, &msg, pr.fi_flags | FI_REMOTE_CQ_DATA);
     }
 
-    struct iovec iov{};
+    struct iovec iov {};
+
     iov.iov_base = pr.local_addr;
     iov.iov_len = pr.length;
 
-    struct fi_rma_iov rma_iov{};
+    struct fi_rma_iov rma_iov {};
+
     rma_iov.addr = pr.remote_addr;
     rma_iov.len = pr.length;
     rma_iov.key = pr.remote_key;
@@ -1489,18 +1503,27 @@ nixl_status_t
 nixlLibfabricRail::enqueuePost(const nixlLibfabricPostRequest &req) {
     const auto timeout = getEagainTimeout();
     if (!post_ring_.tryPush(req, timeout)) {
-        NIXL_ERROR << "Post queue full on rail " << rail_id << " after waiting "
-                   << timeout.count() << " ms";
+        NIXL_ERROR << "Post queue full on rail " << rail_id << " after waiting " << timeout.count()
+                   << " ms";
         return NIXL_ERR_BACKEND;
     }
     return NIXL_SUCCESS;
+}
+
+void
+nixlLibfabricRail::enqueueDeferredPost(const DeferredPostEntry &entry) {
+    auto &peer_q = deferred_by_peer_[entry.pr.dest_addr];
+    if (peer_q.empty()) {
+        deferred_peer_order_.push_back(entry.pr.dest_addr);
+    }
+    peer_q.push_back(entry);
+    ++deferred_post_count_;
 }
 
 nixl_status_t
 nixlLibfabricRail::drainPostQueue() {
     int posted = 0;
     const auto eagain_timeout = getEagainTimeout();
-    std::unordered_set<fi_addr_t> congested_peers;
 #if HAVE_CUDA
     // Applying the engine's CUDA context takes the engine's context lock, so a CUDA post reuses
     // the context that an earlier CUDA post of this drain applied, as long as:
@@ -1558,73 +1581,97 @@ nixlLibfabricRail::drainPostQueue() {
     // healthy peers are never head-of-line blocked by a single degraded peer returning -FI_EAGAIN.
     size_t post_attempts = 0;
 
-    // Phase 1: Re-try previously deferred requests (preserving per-peer FIFO order).
-    std::deque<DeferredPostEntry> still_deferred;
-    const size_t initial_deferred = deferred_posts_.size();
-    for (size_t i = 0; i < initial_deferred && post_attempts < POST_MAX_BATCH_SIZE; ++i) {
-        DeferredPostEntry entry = deferred_posts_.front();
-        deferred_posts_.pop_front();
+    // Phase 1: Fairly retry deferred peers in round-robin order while preserving strict per-peer
+    // FIFO inside deferred_by_peer_[peer]. Reserve half of the per-tick attempt budget for Phase 2
+    // whenever fresh requests are waiting in post_ring_, so congested peers cannot starve fresh
+    // traffic and rotating peers to the back prevents a congested prefix from starving recovered
+    // deferred peers beyond phase1_budget.
+    const size_t phase1_budget =
+        post_ring_.empty() ? POST_MAX_BATCH_SIZE : (POST_MAX_BATCH_SIZE / 2);
+    const size_t initial_peers = deferred_peer_order_.size();
+    for (size_t p_idx = 0; p_idx < initial_peers && post_attempts < phase1_budget; ++p_idx) {
+        const fi_addr_t peer = deferred_peer_order_.front();
+        deferred_peer_order_.pop_front();
 
-        const auto now = std::chrono::steady_clock::now();
-        if (eagain_timeout.count() == 0 || (now - entry.first_eagain) >= eagain_timeout) {
-            const auto elapsed_ms =
-                std::chrono::duration_cast<std::chrono::milliseconds>(now - entry.first_eagain)
-                    .count();
-            NIXL_ERROR << "drainPostQueue: deferred post timed out on -FI_EAGAIN on rail "
-                       << rail_id << " dest_addr=" << entry.pr.dest_addr << " after "
-                       << elapsed_ms << " ms (" << entry.retries << " retries)";
-            failPostRequest(entry.pr.req, NIXL_ERR_BACKEND);
-            continue;
-        }
-
-        if (congested_peers.count(entry.pr.dest_addr) > 0) {
-            // Already saw -FI_EAGAIN for this peer in this tick; skip so healthy peers proceed.
-            still_deferred.push_back(entry);
-            continue;
-        }
-
-        if (!ensureCudaContext(entry.pr)) {
-            continue;
-        }
-
-        ++post_attempts;
-        // Deferred posts have FI_MORE stripped so they never leave a partial batch unflushed.
-        entry.pr.fi_flags &= ~static_cast<uint64_t>(FI_MORE);
-        const int ret = tryPostOneDeferred(entry.pr);
-        if (ret == 0) {
-            posted++;
-            if (posted % POST_POLL_INTERLEAVE_RATIO == 0) {
-                pollForCompletions();
+        auto peer_it = deferred_by_peer_.find(peer);
+        if (peer_it == deferred_by_peer_.end() || peer_it->second.empty()) {
+            if (peer_it != deferred_by_peer_.end()) {
+                deferred_by_peer_.erase(peer_it);
             }
-        } else if (ret == -FI_EAGAIN) {
-            entry.retries++;
-            congested_peers.insert(entry.pr.dest_addr);
-            still_deferred.push_back(entry);
-            pollForCompletions();
+            continue;
+        }
+
+        auto &peer_q = peer_it->second;
+        while (!peer_q.empty() && post_attempts < phase1_budget) {
+            DeferredPostEntry &entry = peer_q.front();
+            const auto now = std::chrono::steady_clock::now();
+            if (eagain_timeout.count() == 0 || (now - entry.first_eagain) >= eagain_timeout) {
+                const auto elapsed_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - entry.first_eagain)
+                        .count();
+                NIXL_ERROR << "drainPostQueue: deferred post timed out on -FI_EAGAIN on rail "
+                           << rail_id << " dest_addr=" << entry.pr.dest_addr << " after "
+                           << elapsed_ms << " ms (" << entry.retries << " retries)";
+                nixlLibfabricReq *req = entry.pr.req;
+                peer_q.pop_front();
+                --deferred_post_count_;
+                failPostRequest(req, NIXL_ERR_BACKEND);
+                continue;
+            }
+
+            if (!ensureCudaContext(entry.pr)) {
+                peer_q.pop_front();
+                --deferred_post_count_;
+                continue;
+            }
+
+            ++post_attempts;
+            // Deferred posts have FI_MORE stripped so they never leave a partial batch unflushed.
+            entry.pr.fi_flags &= ~static_cast<uint64_t>(FI_MORE);
+            const int ret = tryPostOneDeferred(entry.pr);
+            if (ret == 0) {
+                peer_q.pop_front();
+                --deferred_post_count_;
+                posted++;
+                if (posted % POST_POLL_INTERLEAVE_RATIO == 0) {
+                    pollForCompletions();
+                }
+            } else if (ret == -FI_EAGAIN) {
+                entry.retries++;
+                pollForCompletions();
+                break; // Stop retrying this peer on this tick; rotate it to the back below.
+            } else {
+                NIXL_ERROR << "drainPostQueue: deferred post failed ret=" << ret << " ("
+                           << fi_strerror(-ret) << ") on rail " << rail_id;
+                nixlLibfabricReq *req = entry.pr.req;
+                peer_q.pop_front();
+                --deferred_post_count_;
+                failPostRequest(req, NIXL_ERR_BACKEND);
+            }
+        }
+
+        if (peer_q.empty()) {
+            deferred_by_peer_.erase(peer_it);
         } else {
-            NIXL_ERROR << "drainPostQueue: deferred post failed ret=" << ret << " ("
-                       << fi_strerror(-ret) << ") on rail " << rail_id;
-            failPostRequest(entry.pr.req, NIXL_ERR_BACKEND);
+            deferred_peer_order_.push_back(peer);
         }
     }
-    // Splice re-deferred entries back to the front in original order to preserve per-peer FIFO.
-    for (auto it = still_deferred.rbegin(); it != still_deferred.rend(); ++it) {
-        deferred_posts_.push_front(*it);
-    }
 
-    // Phase 2: Drain fresh entries from the MPSC ring within the remaining tick budget.
-    // Cap ring pops at POST_MAX_BATCH_SIZE so a congested peer cannot force unbounded deferral
-    // work in a single tick.
+    // Phase 2: Pop fresh entries from the MPSC ring within the remaining tick budget.
+    // Always clear FI_MORE on the asynchronous drain path: any entry may independently defer on
+    // -FI_EAGAIN, fail with a provider/CUDA error, or be truncated by an enqueuePost() timeout,
+    // and portable libfabric providers do not guarantee a flush recovery op when a terminating
+    // write fails. Direct synchronous batching (postWriteBatch) remains unaffected.
     size_t ring_pops = 0;
     nixlLibfabricPostRequest pr;
     while (post_attempts < POST_MAX_BATCH_SIZE && ring_pops < POST_MAX_BATCH_SIZE &&
            post_ring_.pop(pr)) {
         ++ring_pops;
+        pr.fi_flags &= ~static_cast<uint64_t>(FI_MORE);
 
-        if (congested_peers.count(pr.dest_addr) > 0 && eagain_timeout.count() > 0) {
-            // Preserve per-peer FIFO and avoid burning provider calls on a peer already in EAGAIN.
-            pr.fi_flags &= ~static_cast<uint64_t>(FI_MORE);
-            deferred_posts_.push_back(DeferredPostEntry{pr, std::chrono::steady_clock::now(), 0});
+        if (deferred_by_peer_.count(pr.dest_addr) > 0 && eagain_timeout.count() > 0) {
+            // Preserve per-peer FIFO behind any older deferred entry for the same peer.
+            enqueueDeferredPost(DeferredPostEntry{pr, std::chrono::steady_clock::now(), 0});
             continue;
         }
 
@@ -1646,10 +1693,7 @@ nixlLibfabricRail::drainPostQueue() {
                            << " dest_addr=" << pr.dest_addr;
                 failPostRequest(pr.req, NIXL_ERR_BACKEND);
             } else {
-                congested_peers.insert(pr.dest_addr);
-                pr.fi_flags &= ~static_cast<uint64_t>(FI_MORE);
-                deferred_posts_.push_back(
-                    DeferredPostEntry{pr, std::chrono::steady_clock::now(), 1});
+                enqueueDeferredPost(DeferredPostEntry{pr, std::chrono::steady_clock::now(), 1});
                 pollForCompletions();
             }
         } else {
@@ -1687,11 +1731,13 @@ nixlLibfabricRail::postWrite(const void *local_buffer,
     const auto eagain_timeout = getEagainTimeout();
     std::optional<std::chrono::steady_clock::time_point> first_eagain;
 
-    struct iovec iov{};
+    struct iovec iov {};
+
     iov.iov_base = const_cast<void *>(local_buffer);
     iov.iov_len = length;
 
-    struct fi_rma_iov rma_iov{};
+    struct fi_rma_iov rma_iov {};
+
     rma_iov.addr = remote_addr;
     rma_iov.len = length;
     rma_iov.key = remote_key;
@@ -1785,11 +1831,13 @@ nixlLibfabricRail::postWriteBatch(const nixlLibfabricPostRequest *writes,
             return NIXL_ERR_INVALID_PARAM;
         }
 
-        struct iovec iov{};
+        struct iovec iov {};
+
         iov.iov_base = write.local_addr;
         iov.iov_len = write.length;
 
-        struct fi_rma_iov rma_iov{};
+        struct fi_rma_iov rma_iov {};
+
         rma_iov.addr = write.remote_addr;
         rma_iov.len = write.length;
         rma_iov.key = write.remote_key;
