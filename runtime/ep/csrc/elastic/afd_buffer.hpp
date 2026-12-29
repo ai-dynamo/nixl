@@ -16,6 +16,8 @@ public:
               int max_attention_ranks, int max_ffn_ranks);
     static int64_t get_buffer_size_hint(const BufferShape& shape, AFDRole role, const std::string& dispatch_format,
                                         int max_attention_ranks, int max_ffn_ranks);
+    // Only activation commits a nonempty FFN roster.
+    bool is_activated() const { return active_rank_topology().num_ffn_ranks() > 0; }
     int get_afd_dispatch_channels() const;
     void update_topology_masks(int mode, uint32_t scaleout_mask, const std::vector<uint64_t>& scaleup_mask_words,
                                const std::vector<int>& disconnect_ranks, const std::vector<int>& attention_ranks,
@@ -45,7 +47,6 @@ private:
         int64_t shared_bytes, dispatch_send_bytes, combine_send_bytes;
     };
     const Options options;
-    bool activated = false;
 
     AFDBuffer(const BufferConfig& config, Options options);
     static Options resolve_options(const BufferShape& shape, AFDRole role, const std::string& dispatch_format,

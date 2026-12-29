@@ -242,7 +242,7 @@ def run(rank, layout, fp8):
                 wait(event)
                 assert (receipt.topk_idx.data_ptr() == ids.data_ptr()) == overlap
                 assert torch.equal(receipt.topk_idx, ids)
-                result, _, event = buf.combine_recv(
+                result, event = buf.combine_recv(
                     receipt,
                     **stream_options(receive=True),
                 )

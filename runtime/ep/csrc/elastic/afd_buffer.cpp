@@ -125,21 +125,22 @@ void AFDBuffer::prepare_routing(topology::EPTopology& next, const std::vector<in
 void AFDBuffer::update_topology_masks(int mode, uint32_t scaleout_mask, const std::vector<uint64_t>& scaleup_mask_words,
                                       const std::vector<int>& disconnect_ranks, const std::vector<int>& attention_ranks,
                                       const std::vector<int>& ffn_ranks) {
-    EP_HOST_ASSERT(not activated and "AFD membership is fixed after activation");
+    EP_HOST_ASSERT(not is_activated() and "AFD membership is fixed after activation");
     auto next = prepare_topology(mode, scaleout_mask, scaleup_mask_words);
     if (disconnect_ranks.empty()) {
         const auto& local = options.role == AFDRole::Attention ? attention_ranks : ffn_ranks;
         EP_HOST_ASSERT(not attention_ranks.empty() and not ffn_ranks.empty() and
                        std::find(local.begin(), local.end(), config.world_rank) != local.end() and
                        "AFD requires both roles and a matching local role");
+    } else {
+        EP_HOST_ASSERT(attention_ranks.empty() and ffn_ranks.empty() and "Cannot activate AFD while retiring peers");
     }
     prepare_routing(next, attention_ranks, ffn_ranks);
     commit_topology(next, disconnect_ranks);
-    activated = disconnect_ranks.empty();
 }
 
 void AFDBuffer::require_role(AFDRole expected) const {
-    if (not activated or options.role != expected)
+    if (not is_activated() or options.role != expected)
         throw std::invalid_argument(expected == AFDRole::Attention ? "Operation requires an initialized AFD attention role"
                                                                    : "Operation requires an initialized AFD ffn role");
 }

@@ -146,9 +146,9 @@ For example, with one Attention rank and seven FFNs, use
 `ep.AFDFFNBuffer(max_attention_ranks=1, **config)` on each FFN. Query the FFN
 allocation with `ep.AFDFFNBuffer.get_buffer_size_hint(max_attention_ranks=1, **sizing)`.
 
-Attention ranks call `dispatch_send` with tokens and routes and use its handle
-with `combine_recv`. FFN ranks call `dispatch_recv`, apply routing weights to
-their expert outputs, and return BF16 replies with `combine_send`.
+Attention ranks call `dispatch_send` with tokens and routes, then use its handle
+in `output, event = buffer.combine_recv(handle)`. FFN ranks call `dispatch_recv`,
+apply routing weights to their expert outputs, and return BF16 replies with `combine_send`.
 
 In direct AFD, dispatch writes to FFNs and combine writes to Attention ranks.
 The first combine immediately following dispatch can skip READY at any batch
@@ -165,6 +165,15 @@ Reversing this order can stall the communication stream until timeout.
 Use the same token bucket on every endpoint in a round. It controls the transport
 row stride, source token IDs, and receive allocation, and defaults to the
 configured capacity.
+
+Use the same `do_expand` value in `dispatch_send` and `dispatch_recv` for each
+exchange. Each rank saves its own setting in the dispatch handle. For example,
+with `allow_multiple_reduction=False`, a token routed to two experts on one FFN
+rank gets one subtotal in compact mode or two separate replies in expanded mode.
+If the FFN sends two replies and Attention expects one, Attention skips the
+second contribution. In the reverse case, Attention can read an unwritten slot.
+The default `allow_multiple_reduction=True` can hide a mismatch by summing
+expert replies before they reach Attention.
 
 Set the same `dispatch_format` on every endpoint. Supported values are
 `bf16` (default), `fp8` (FP32 block-128 scales), `fp8_ue8m0` (four packed scale bytes per

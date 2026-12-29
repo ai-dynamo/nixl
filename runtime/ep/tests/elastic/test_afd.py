@@ -172,9 +172,13 @@ def check_buffer_api():
     ):
         for name in fused | attention | ffn:
             assert hasattr(cls, name) == (name in methods), (cls, name)
+    assert (
+        "topk_weights" not in inspect.signature(ep.AFDFFNBuffer.combine_send).parameters
+    )
     assert issubclass(ep._C.ElasticBuffer, ep._C._BufferBase)
     assert issubclass(ep._C.AFDBuffer, ep._C._BufferBase)
     assert not hasattr(ep._C.ElasticBuffer, "get_afd_dispatch_channels")
+    assert not hasattr(ep._C.ElasticBuffer, "is_activated")
     with TestCase().assertRaises(TypeError):
         ep._C._BufferBase()
 
@@ -208,6 +212,9 @@ def check_buffer_api():
                 options[bound] = 1
             with TestCase().assertRaisesRegex(TypeError, "role"):
                 api(**options, role="ffn")
+            for topk in (0, 33, True):
+                with TestCase().assertRaisesRegex(ValueError, "num_topk"):
+                    api(**dict(options, num_topk=topk))
             if cls is ep.ElasticBuffer:
                 for slots in (-1, 0.0, False):
                     with TestCase().assertRaisesRegex(
@@ -325,6 +332,9 @@ def make_buffer(
         assert isinstance(buf.runtime, ep._C.ElasticBuffer)
     else:
         assert isinstance(buf.runtime, ep._C.AFDBuffer)
+        assert not buf.runtime.is_activated
+        with TestCase().assertRaises(AttributeError):
+            buf.runtime.is_activated = True
         # Native receives require activation even when the caller bypasses Python.
         check_native_receive_rejected(buf)
     buf.connect_ranks(peers)
@@ -335,14 +345,25 @@ def make_buffer(
         0 if r == rank else -1 for r in range(size)
     ]
     if reconnect_before_activation:
+        # A connected peer does not activate either side of the exchange.
+        assert not buf.runtime.is_activated
+        with TestCase().assertRaisesRegex(ValueError, "initialized AFD"):
+            if buffer_cls is ep.AFDAttentionBuffer:
+                buf.dispatch_send(*inputs(rank, 1, [rank], peers))
+            else:
+                buf.dispatch_recv()
         buf.disconnect_ranks(peers)
         assert not buf.get_connected_ranks()
+        assert not buf.runtime.is_activated
         assert buf.get_active_ranks() == [rank]
+        check_native_receive_rejected(buf)
         cohort.barrier("retired before activation")
         buf.connect_ranks(peers)
         assert set(buf.get_connected_ranks()) == set(peers)
         cohort.barrier("reconnected before activation")
     buf.set_active_ranks(list(cohort.world_ranks))
+    if buffer_cls is not ep.ElasticBuffer:
+        assert buf.runtime.is_activated
     assert buf.get_active_ranks() == list(range(size))
     assert buf.runtime.get_rank_mapping() == list(range(size))
     return buf
@@ -418,9 +439,9 @@ def run(rank, layout, weighted):
                 if r == 6:
                     # FFNs must finish the first combine before Attention enters it.
                     cohort.barrier("replies sent")
-                result, _, _ = buf.combine_recv(handle)
+                result, _ = buf.combine_recv(handle)
                 if r == 6:
-                    repeated, _, _ = buf.combine_recv(handle)
+                    repeated, _ = buf.combine_recv(handle)
                     assert torch.equal(repeated, -result)
                 assert (
                     handle.num_recv_tokens == handle.num_recv_tokens_device.item() == 0

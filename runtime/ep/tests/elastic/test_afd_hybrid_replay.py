@@ -211,7 +211,7 @@ def run_case(buf, rank, fp8, device, group, empty_relay, expanded):
                 num_max_tokens_per_rank=BUCKET,
                 **options,
             )
-            result, _, done = buf.combine_recv(handle)
+            result, done = buf.combine_recv(handle)
             if done.event is not None:
                 done.current_stream_wait()
             return result, handle.num_recv_tokens_device

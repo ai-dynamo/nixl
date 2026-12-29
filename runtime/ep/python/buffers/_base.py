@@ -15,10 +15,7 @@ import torch
 import torch.distributed as dist
 
 # noinspection PyUnresolvedReferences
-from .. import _C
-
-# noinspection PyUnresolvedReferences
-from .._C import EventHandle, _BufferConfig
+from .._C import EventHandle, _BufferConfig, _BufferShape
 from ..utils.event import EventOverlap
 from ..utils.nixl_bootstrap import exchange_records
 from ..utils.nixl_fabric import inspect_fabric_device
@@ -83,7 +80,15 @@ class _BufferBase(ABC):
             raise ValueError(
                 f"num_channels must be an integer between {min_channels} and 64"
             )
-        self._validate_buffer_size_options(num_topk, num_zero_copy_slots)
+        shape = self._make_buffer_shape(
+            max_num_scaleout_ranks,
+            max_num_scaleup_ranks,
+            num_max_tokens_per_rank,
+            hidden,
+            num_topk,
+            allow_multiple_reduction,
+            num_zero_copy_slots,
+        )
         self._num_launch_sms = num_launch_sms
         self.num_experts_per_rank = num_experts_per_rank
         self.world_rank = world_rank
@@ -98,14 +103,6 @@ class _BufferBase(ABC):
         self.store = store
         self.num_max_tokens_per_rank = num_max_tokens_per_rank
         self.explicitly_destroy = explicitly_destroy
-        shape = _C._BufferShape(
-            max_num_scaleout_ranks,
-            max_num_scaleup_ranks,
-            num_max_tokens_per_rank,
-            hidden,
-            num_topk,
-            allow_multiple_reduction,
-        )
         config = _BufferConfig(
             shape,
             world_rank,
@@ -119,7 +116,6 @@ class _BufferBase(ABC):
             num_gpu_timeout_secs,
         )
         self.runtime = self.create_runtime(config)
-        self.num_bytes = self.runtime.num_bytes
         # Complete local initialization before callers use the buffer on another stream.
         torch.cuda.synchronize()
 
@@ -131,6 +127,11 @@ class _BufferBase(ABC):
     def num_launch_sms(self) -> int:
         """The fixed main dispatch/combine block count selected at construction."""
         return self._num_launch_sms
+
+    @property
+    def num_bytes(self) -> int:
+        """The total number of bytes allocated for this buffer."""
+        return self.runtime.num_bytes
 
     def destroy(self) -> None:
         """Release this rank's runtime locally; requires `explicitly_destroy=True` at construction.
@@ -144,6 +145,28 @@ class _BufferBase(ABC):
         if self.runtime is not None:
             self.runtime.destroy()
             self.runtime = None  # Cannot use anymore
+
+    @classmethod
+    def _make_buffer_shape(
+        cls,
+        max_num_scaleout_ranks: int,
+        max_num_scaleup_ranks: int,
+        num_max_tokens_per_rank: int,
+        hidden: int,
+        num_topk: int,
+        allow_multiple_reduction: bool,
+        num_zero_copy_slots: int,
+    ) -> _BufferShape:
+        """Validate sizing options and build the native shape for allocation or a size hint."""
+        cls._validate_buffer_size_options(num_topk, num_zero_copy_slots)
+        return _BufferShape(
+            max_num_scaleout_ranks,
+            max_num_scaleup_ranks,
+            num_max_tokens_per_rank,
+            hidden,
+            num_topk,
+            allow_multiple_reduction,
+        )
 
     @classmethod
     def _validate_buffer_size_options(

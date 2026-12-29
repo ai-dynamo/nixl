@@ -172,14 +172,14 @@ class ElasticBuffer(_BufferBase):
         Returns:
             size: the total buffer size in bytes (2 MB-aligned, excluding workspace).
         """
-        ElasticBuffer._validate_buffer_size_options(num_topk, num_zero_copy_slots)
-        shape = _C._BufferShape(
+        shape = ElasticBuffer._make_buffer_shape(
             max_num_scaleout_ranks,
             max_num_scaleup_ranks,
             num_max_tokens_per_rank,
             hidden,
             num_topk,
             allow_multiple_reduction,
+            num_zero_copy_slots,
         )
         return _C.ElasticBuffer.get_buffer_size_hint(
             shape, use_fp8_dispatch, num_zero_copy_slots

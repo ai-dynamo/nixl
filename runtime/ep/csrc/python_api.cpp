@@ -67,6 +67,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     py::class_<AFDBuffer, BufferBase>(m, "AFDBuffer")
         .def(py::init<const BufferConfig&, AFDRole, const std::string&, int, int>())
         .def_static("get_buffer_size_hint", &AFDBuffer::get_buffer_size_hint)
+        .def_property_readonly("is_activated", &AFDBuffer::is_activated)
         .def("get_afd_dispatch_channels", &AFDBuffer::get_afd_dispatch_channels)
         .def("update_topology_masks", &AFDBuffer::update_topology_masks,
              py::arg("mode"), py::arg("scaleout_mask"), py::arg("scaleup_mask_words"), py::arg("disconnect_ranks"),

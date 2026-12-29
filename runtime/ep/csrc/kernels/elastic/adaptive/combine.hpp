@@ -108,7 +108,9 @@ static void launch_combine(void* x,
         .use_expanded_layout = use_expanded_layout,
         .allow_multiple_reduction = allow_multiple_reduction,
         .direct_only = direct_only,
-        .cache_peer_bases = not direct_only and num_combined_tokens <= kPeerCacheThreshold,
+        // FFNs have no local output count. Attention ranks skip the send loop.
+        .cache_peer_bases = not direct_only and
+                            (direction == kSend or (direction == kFused and num_combined_tokens <= kPeerCacheThreshold)),
         .num_channels_per_sm = num_channels_per_sm,
         .num_max_scaleup_ranks = num_max_scaleup_ranks,
         .hidden = hidden,

@@ -110,7 +110,7 @@ def check_afd_modes(buf, rank, workers, hidden, experts, fp8):
                     ids.fill_(-1)
                 if mode.biases and not mode.before_epilogue:
                     biases[0].copy_(x)
-                result, _, event = buf.combine_recv(handle, bias=bias, **streams(True))
+                result, event = buf.combine_recv(handle, bias=bias, **streams(True))
                 wait(event)
                 if mode.copy:
                     ids.copy_(original_ids)

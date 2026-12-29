@@ -343,7 +343,7 @@ adaptive_combine_impl(nv_bfloat16* x,
         if (use_scaleup_rank_layout)
             scaleup_buffer = scaleup_buffer.get_rank_buffer(scaleup_rank_idx);
 
-        // Cache the committed peer bases in lane registers for small batches.
+        // Cache the committed peer bases in lane registers for FFN sends and small fused batches.
         unsigned long long scaleup_peer_bases[kNumScaleupRanksPerLane] = {};
         if constexpr (kCachePeerBases) {
             #pragma unroll

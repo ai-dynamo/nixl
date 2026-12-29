@@ -68,9 +68,7 @@ def check_exchange(buf, rank, attention, ffn, width, cpu_sync, device):
         if not cpu_sync:
             event.current_stream_wait()
         torch.testing.assert_close(handle.topk_idx, routes)
-        actual, _, event = buf.combine_recv(
-            handle, async_with_compute_stream=not cpu_sync
-        )
+        actual, event = buf.combine_recv(handle, async_with_compute_stream=not cpu_sync)
         if event.event is not None:
             event.current_stream_wait()
         # Each FFN rounds its subtotal before sending it back to Attention.
@@ -182,7 +180,7 @@ def check_packed_hybrid(rank, world, width, store, group, device, wire):
                     routes,
                     num_max_tokens_per_rank=4,
                 )
-                combined, _, _ = buf.combine_recv(handle)
+                combined, _ = buf.combine_recv(handle)
                 expected = codes.view(torch.uint8)[:, :1].bfloat16()
                 torch.testing.assert_close(
                     combined, expected.expand(len(codes), PACKED_HIDDEN), rtol=0, atol=0

@@ -51,7 +51,6 @@ class _AFDBufferBase(_BufferBase):
     def __init__(self, *, dispatch_format: str, max_peer_ranks: int, **kwargs):
         self._dispatch_format = dispatch_format
         self._max_peer_ranks = max_peer_ranks
-        self._afd_configured = False
         self._afd_roles: Dict[int, _AFDRole] = {}
         super().__init__(num_zero_copy_slots=0, **kwargs)
 
@@ -83,14 +82,14 @@ class _AFDBufferBase(_BufferBase):
         max_peer_ranks: int,
         allow_multiple_reduction: bool,
     ) -> int:
-        cls._validate_buffer_size_options(num_topk, num_zero_copy_slots=0)
-        shape = _C._BufferShape(
+        shape = cls._make_buffer_shape(
             max_num_scaleout_ranks,
             max_num_scaleup_ranks,
             num_max_tokens_per_rank,
             hidden,
             num_topk,
             allow_multiple_reduction,
+            num_zero_copy_slots=0,
         )
         role, attention, ffn = cls._role_args(
             max_num_scaleout_ranks * max_num_scaleup_ranks, max_peer_ranks
@@ -135,7 +134,7 @@ class _AFDBufferBase(_BufferBase):
 
     def disconnect_ranks(self, world_ranks: List[int]) -> None:
         """Retire connections before activation, for example to retry setup."""
-        if world_ranks and self._afd_configured:
+        if world_ranks and self.runtime.is_activated:
             raise ValueError("AFD membership is fixed after activation")
         super().disconnect_ranks(world_ranks)
 
@@ -143,7 +142,7 @@ class _AFDBufferBase(_BufferBase):
         """Activate the complete connected roster. Repeating the same activation is safe."""
         if sorted(active_ranks) != sorted(self._afd_roles):
             raise ValueError("AFD membership is fixed to the connected role roster")
-        if self._afd_configured:
+        if self.runtime.is_activated:
             return
         attention = sorted(
             rank for rank, role in self._afd_roles.items() if role == _AFDRole.ATTENTION
@@ -152,14 +151,6 @@ class _AFDBufferBase(_BufferBase):
             rank for rank, role in self._afd_roles.items() if role == _AFDRole.FFN
         )
         self._update_topology(active_ranks=active_ranks, rosters=(attention, ffn))
-        self._afd_configured = True
-
-    def _require_activation(self) -> None:
-        if not self._afd_configured:
-            raise ValueError(
-                f"Operation requires an initialized AFD {self._role.value} role"
-            )
-        check_torch_deterministic()
 
     def _resolve_dispatch_bucket(
         self, bucket: Optional[int], expert_alignment: int, num_tokens: int = 0
@@ -291,7 +282,9 @@ class AFDAttentionBuffer(_AFDBufferBase):
             num_max_tokens_per_rank: common per-rank capacity for this dispatch (defaults to the constructor value).
             expert_alignment: align each expert's received token count to this value.
                 In compact mode only the per-expert counts and prefix sums are aligned.
-            do_expand: whether to use one slot per expert per token.
+            do_expand: for each token, use one row per selected expert (`True`) or one
+                per destination FFN rank (`False`). Match `dispatch_recv` on all FFN ranks.
+                `combine_recv` uses this setting from the handle to decide which replies to sum.
             do_handle_copy: whether to clone `topk_idx` in the returned handle. Otherwise keep
                 the indices unchanged until combine completes.
             previous_event: the event to wait for before executing the kernel.
@@ -303,7 +296,7 @@ class AFDAttentionBuffer(_AFDBufferBase):
             handle: the communication handle for `combine_recv`.
             event: the event after executing the kernel (valid only if `async_with_compute_stream` is set).
         """
-        self._require_activation()
+        check_torch_deterministic()
         x, sf = x if isinstance(x, tuple) else (x, None)
         bucket = self._resolve_dispatch_bucket(
             num_max_tokens_per_rank, expert_alignment, x.size(0) if x.ndim else 0
@@ -334,7 +327,7 @@ class AFDAttentionBuffer(_AFDBufferBase):
         previous_event_before_epilogue: Optional[EventHandle] = None,
         async_with_compute_stream: bool = False,
         allocate_on_comm_stream: bool = False,
-    ) -> Tuple[torch.Tensor, None, EventOverlap]:
+    ) -> Tuple[torch.Tensor, EventOverlap]:
         """
         Reduce BF16 replies in the original attention token order.
 
@@ -349,10 +342,9 @@ class AFDAttentionBuffer(_AFDBufferBase):
 
         Returns:
             combined_x: the reduced token tensor with shape `[num_tokens, hidden]` and type `torch.bfloat16`.
-            combined_topk_weights: always `None`.
             event: the event after executing the kernel (valid only if `async_with_compute_stream` is set).
         """
-        self._require_activation()
+        check_torch_deterministic()
         self._validate_combine_handle(handle)
         output, event = self.runtime.combine_recv(
             handle.topk_idx,
@@ -369,7 +361,7 @@ class AFDAttentionBuffer(_AFDBufferBase):
                 allocate_on_comm_stream,
             ),
         )
-        return output, None, EventOverlap(event)
+        return output, EventOverlap(event)
 
 
 class AFDFFNBuffer(_AFDBufferBase):
@@ -485,7 +477,9 @@ class AFDFFNBuffer(_AFDBufferBase):
         Arguments:
             with_weights: whether to receive routing weights.
             do_cpu_sync: whether to synchronize with the CPU to get exact received token counts.
-            do_expand: whether to use one slot per expert per token.
+            do_expand: for each token, use one row per selected local expert (`True`) or
+                one row on this FFN rank (`False`). Match `dispatch_send` on all Attention
+                ranks so `combine_recv` reads the reply slots that `combine_send` writes.
             num_max_tokens_per_rank: common per-rank capacity for this dispatch (defaults to the constructor value).
             expert_alignment: align each expert's received token count to this value.
                 In compact mode only the per-expert counts and prefix sums are aligned.
@@ -508,7 +502,7 @@ class AFDFFNBuffer(_AFDBufferBase):
             handle: the communication handle for `combine_send`.
             event: the event after executing the kernel (valid only if `async_with_compute_stream` is set).
         """
-        self._require_activation()
+        check_torch_deterministic()
         bucket = self._resolve_dispatch_bucket(
             num_max_tokens_per_rank, expert_alignment
         )
@@ -536,20 +530,21 @@ class AFDFFNBuffer(_AFDBufferBase):
         self,
         x: torch.Tensor,
         handle: EPHandle,
-        topk_weights: Optional[torch.Tensor] = None,
         *,
         previous_event: Optional[EventHandle] = None,
         async_with_compute_stream: bool = False,
         allocate_on_comm_stream: bool = False,
     ) -> EventOverlap:
         """
-        Send preweighted BF16 replies to the originating attention ranks.
+        Send BF16 replies to the originating attention ranks.
+        Apply routing weights to the expert outputs before calling this method.
 
         Arguments:
-            x: `[num_recv_tokens, hidden]` with `torch.bfloat16`, in the compact or expanded
-                row layout returned by `dispatch_recv`.
+            x: A contiguous `torch.bfloat16` CUDA tensor of shape `[num_rows, hidden]`.
+                Match the row count and order of the activations returned by `dispatch_recv`,
+                including padding and unused capacity. Expanded mode can use multiple rows
+                per token. Use the full hidden width even for packed NVFP4 inputs.
             handle: the communication handle from `dispatch_recv`.
-            topk_weights: unsupported. Apply routing weights to `x` before calling `combine_send`.
             previous_event: the event to wait for before executing the kernel.
                 If set, `allocate_on_comm_stream` must also be `True`.
             async_with_compute_stream: the current stream will not wait for the communication kernels to finish if set.
@@ -558,11 +553,7 @@ class AFDFFNBuffer(_AFDBufferBase):
         Returns:
             event: the event after executing the kernel (valid only if `async_with_compute_stream` is set).
         """
-        self._require_activation()
-        if topk_weights is not None:
-            raise ValueError(
-                "Apply routing weights to BF16 replies before combine_send"
-            )
+        check_torch_deterministic()
         self._validate_combine_handle(handle)
         event = self.runtime.combine_send(
             x,
