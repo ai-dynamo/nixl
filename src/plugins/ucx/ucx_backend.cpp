@@ -331,7 +331,7 @@ nixlUcxEngine::registerMem(const nixlBlobDesc &mem,
 nixl_status_t
 nixlUcxEngine::deregisterMem(nixlBackendMD *meta) {
     auto *priv = static_cast<nixlUcxPrivateMetadata *>(meta);
-    uc->memDereg(priv->registration_);
+    uc->memDereg(priv->getRegistration());
     delete priv;
     return NIXL_SUCCESS;
 }

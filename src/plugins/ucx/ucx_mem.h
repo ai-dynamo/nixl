@@ -21,23 +21,17 @@
 
 #include <functional>
 #include <memory>
-#include <optional>
 #include <string>
 
 extern "C" {
 #include <ucp/api/ucp.h>
 }
 
-#include <nixl_types.h>
-
 namespace nixl::ucx {
 
 class mem {
 public:
-    mem(ucp_context_h context,
-        const ucp_mem_map_params_t &params,
-        nixl_mem_t type,
-        std::optional<ucs_memory_type_t> required_device_type);
+    mem(ucp_context_h context, const ucp_mem_map_params_t &params);
 
     [[nodiscard]] ucp_mem_h
     getMemh() const noexcept {

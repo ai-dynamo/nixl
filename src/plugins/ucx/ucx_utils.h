@@ -191,6 +191,9 @@ private:
     [[nodiscard]] bool
     supportsMemoryType(ucs_memory_type_t mem_type) const;
 
+    void
+    checkMemType(const nixl::ucx::mem &registration, nixl_mem_t type) const;
+
 public:
     nixlUcxContext(
         const std::vector<std::string> &devs,
@@ -220,9 +223,6 @@ public:
     /* Memory management */
     using mem_handle_t = std::list<nixl::ucx::mem>::const_iterator;
 
-    // Serialize memReg() and memDereg() on the same context. The agent holds its
-    // write lock in STRICT and RW modes. Direct callers and applications using
-    // NIXL_THREAD_SYNC_NONE must provide their own synchronization.
     [[nodiscard]] mem_handle_t
     memReg(void *addr, size_t size, nixl_mem_t nixl_mem_type);
     void

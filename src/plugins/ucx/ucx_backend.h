@@ -88,12 +88,16 @@ public:
         return memh_;
     }
 
+    [[nodiscard]] nixlUcxContext::mem_handle_t
+    getRegistration() const noexcept {
+        return registration_;
+    }
+
 private:
     void *const base_;
     const nixlUcxContext::mem_handle_t registration_;
     // Keep descriptor processing independent of the context's registration list.
     const ucp_mem_h memh_;
-    friend class nixlUcxEngine;
 };
 
 // A public metadata has to implement put, and only has the remote metadata
