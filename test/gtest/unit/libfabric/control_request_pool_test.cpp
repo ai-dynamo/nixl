@@ -77,6 +77,7 @@ refusingDomain(struct fi_ops_mr &mr_ops) {
 
 TEST(LibfabricControlRequestPool, RegistersEachChunkUnderItsOwnKey) {
     struct fi_ops_mr mr_ops = {};
+
     struct fid_domain domain = refusingDomain(mr_ops);
     {
         ControlRequestPool pool(POOL_SIZE, 0);
@@ -89,5 +90,6 @@ TEST(LibfabricControlRequestPool, RegistersEachChunkUnderItsOwnKey) {
         EXPECT_EQ(registrations, CHUNKS);
         EXPECT_EQ(live_keys.size(), CHUNKS);
     }
+
     EXPECT_TRUE(live_keys.empty()) << "a registration outlived the pool";
 }
