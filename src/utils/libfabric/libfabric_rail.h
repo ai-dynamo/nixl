@@ -30,7 +30,9 @@
 #include <thread>
 #include <ostream>
 #include <stack>
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 
 #include "nixl.h"
 #include "backend/backend_aux.h"
@@ -256,7 +258,7 @@ operator<<(std::ostream &os, const ConnectionState &state) {
  */
 template<typename T> class MpscRing {
 public:
-    MpscRing() : head_(0), tail_(0), capacity_(0), ring_(nullptr), committed_(nullptr) {}
+    MpscRing() : head_(0), tail_(0), capacity_(0), ring_(nullptr), seq_(nullptr) {}
 
     MpscRing(const MpscRing &) = delete;
     MpscRing(MpscRing &&) = delete;
@@ -278,7 +280,7 @@ public:
             NIXL_WARN << "Ring buffer already initialized, request to initialize ignored";
             return true;
         }
-        if (committed_ != nullptr) {
+        if (seq_ != nullptr) {
             // this should never happen
             NIXL_ERROR << "Ring buffer in invalid state";
             return false;
@@ -288,16 +290,18 @@ public:
             NIXL_ERROR << "Failed to allocate ring buffer of size " << capacity;
             return false;
         }
-        committed_ = new (std::nothrow) std::atomic<bool>[capacity];
-        if (committed_ == nullptr) {
-            NIXL_ERROR << "Failed to allocated ring buffer committed array of size " << capacity;
+        seq_ = new (std::nothrow) std::atomic<size_t>[capacity];
+        if (seq_ == nullptr) {
+            NIXL_ERROR << "Failed to allocate ring buffer sequence array of size " << capacity;
             delete[] ring_;
             ring_ = nullptr;
             return false;
         }
         for (size_t i = 0; i < capacity; ++i) {
-            committed_[i].store(false, std::memory_order_relaxed);
+            seq_[i].store(i, std::memory_order_relaxed);
         }
+        head_.store(0, std::memory_order_relaxed);
+        tail_.store(0, std::memory_order_relaxed);
         capacity_ = capacity;
         return true;
     }
@@ -308,71 +312,81 @@ public:
             delete[] ring_;
             ring_ = nullptr;
         }
-        if (committed_ != nullptr) {
-            delete[] committed_;
-            committed_ = nullptr;
+        if (seq_ != nullptr) {
+            delete[] seq_;
+            seq_ = nullptr;
         }
         capacity_ = 0;
-        head_ = 0;
-        tail_ = 0;
+        head_.store(0, std::memory_order_relaxed);
+        tail_.store(0, std::memory_order_relaxed);
     }
 
-    void
-    push(const T &item) {
-        // NOTE: although this is a blocking call, as long as there is enough room in the ring
-        // buffer, this is WAIT-FREE (as opposed to any other CAS-based solution)
-
-        // grab a unique slot among all concurrent writers
-        size_t absHead = head_.fetch_add(1, std::memory_order_relaxed);
-        size_t absTail = tail_.load(std::memory_order_acquire);
-
-        // wait until reader catches up
-        // NOTE: capacity should be matched with expected insert load and reader's capability to
-        // handle requests (should be large enough to handle the largest expected burst)
-        while (absHead - absTail >= capacity_) {
-            std::this_thread::yield();
-            absTail = tail_.load(std::memory_order_acquire);
-            // NOTE: we may add here some counters for reporting a full ring buffer
+    /**
+     * @brief Bounded multi-producer push using sequence-tagged CAS.
+     * Never claims a slot unless room is available, so timing out leaves zero holes
+     * in the ring and never blocks the single consumer.
+     * @return true if enqueued, false if the ring remained full past @p timeout.
+     */
+    bool
+    tryPush(const T &item, std::chrono::milliseconds timeout) {
+        if (capacity_ == 0 || ring_ == nullptr || seq_ == nullptr) {
+            return false;
         }
+        bool deadline_set = false;
+        std::chrono::steady_clock::time_point deadline{};
 
-        // head slot is now reserved for us
-        size_t head = absHead % capacity_;
-        ring_[head] = item;
-        // Signal that this slot is written (use a separate committed array)
-        committed_[head].store(true, std::memory_order_release);
+        while (true) {
+            size_t pos = head_.load(std::memory_order_relaxed);
+            size_t idx = pos % capacity_;
+            size_t seq = seq_[idx].load(std::memory_order_acquire);
+            intptr_t diff = static_cast<intptr_t>(seq - pos);
+            if (diff == 0) {
+                if (head_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
+                    ring_[idx] = item;
+                    seq_[idx].store(pos + 1, std::memory_order_release);
+                    return true;
+                }
+            } else if (diff < 0) {
+                // Ring is full: do not advance head_, bound spin by timeout.
+                if (timeout.count() <= 0) {
+                    return false;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (!deadline_set) {
+                    deadline = now + timeout;
+                    deadline_set = true;
+                } else if (now >= deadline) {
+                    return false;
+                }
+                std::this_thread::yield();
+            }
+            // diff > 0: another producer claimed pos before our seq load; retry immediately.
+        }
     }
 
     bool
     pop(T &item) {
-        size_t absTail = tail_.load(std::memory_order_relaxed);
-        size_t absHead = head_.load(std::memory_order_acquire);
-        if (absTail == absHead) {
+        if (capacity_ == 0 || ring_ == nullptr || seq_ == nullptr) {
             return false;
         }
-        size_t tail = absTail % capacity_;
-        // Wait for the slot to be committed (producer might still be writing)
-        // NOTE: we can actually peek entries ahead if head > tail + 1, but that would require
-        // skipping them later, so we need a third state for committed array, for now this
-        // optimization is not implemented, unless we see reader having difficulties
-        if (!committed_[tail].load(std::memory_order_acquire)) {
-            // item is not ready, so back-off
+        size_t pos = tail_.load(std::memory_order_relaxed);
+        size_t idx = pos % capacity_;
+        size_t seq = seq_[idx].load(std::memory_order_acquire);
+        intptr_t diff = static_cast<intptr_t>(seq - (pos + 1));
+        if (diff < 0) {
+            // Empty or producer still writing this slot
             return false;
         }
-        item = ring_[tail];
-        committed_[tail].store(false, std::memory_order_relaxed);
-        tail_.store((absTail + 1), std::memory_order_release);
+        item = ring_[idx];
+        seq_[idx].store(pos + capacity_, std::memory_order_release);
+        tail_.store(pos + 1, std::memory_order_release);
         return true;
     }
 
     bool
     empty() const {
-        // NOTE: we don't care about order here, as long as both head and tail are loaded by the
-        // time we compare them
-        size_t absTail = tail_.load(std::memory_order_relaxed);
-        size_t absHead = head_.load(std::memory_order_relaxed);
-
-        // NOTE: if reader is busy reading last committed entry and has not advanced yet the tail
-        // pointer, we still consider this as not-empty
+        size_t absTail = tail_.load(std::memory_order_acquire);
+        size_t absHead = head_.load(std::memory_order_acquire);
         return (absTail == absHead);
     }
 
@@ -381,7 +395,7 @@ private:
     alignas(64) std::atomic<size_t> tail_;
     size_t capacity_;
     T *ring_;
-    std::atomic<bool> *committed_;
+    std::atomic<size_t> *seq_;
 };
 
 /**
@@ -552,9 +566,29 @@ public:
     nixl_status_t
     progressCompletionQueue();
 
-    /** Enqueue a post request for the progress thread to execute */
-    void
+    /** Enqueue a post request for the progress thread to execute.
+     *  Returns NIXL_ERR_BACKEND if the post queue stays full past eagain_timeout_. */
+    [[nodiscard]] nixl_status_t
     enqueuePost(const nixlLibfabricPostRequest &req);
+
+    /** Set bounded retry duration for -FI_EAGAIN (0 = fail immediately on first -FI_EAGAIN). */
+    void
+    setEagainTimeout(std::chrono::milliseconds timeout) {
+        eagain_timeout_ms_.store(timeout.count() < 0 ? 0 : timeout.count(),
+                                 std::memory_order_relaxed);
+    }
+
+    /** Current bounded retry duration for -FI_EAGAIN. */
+    std::chrono::milliseconds
+    getEagainTimeout() const {
+        return std::chrono::milliseconds(eagain_timeout_ms_.load(std::memory_order_relaxed));
+    }
+
+    /** Number of deferred posts waiting for -FI_EAGAIN retry on this rail (PT/test inspection). */
+    size_t
+    getDeferredPostCount() const {
+        return deferred_posts_.size();
+    }
 
     /** Drain pending posts (called by progress thread) */
     nixl_status_t
@@ -695,6 +729,17 @@ private:
     using post_ring_t = MpscRing<nixlLibfabricPostRequest>;
     post_ring_t post_ring_;
 
+    // Per-rail deferred posts parked after -FI_EAGAIN so a congested peer never
+    // head-of-line blocks healthy peers on the progress thread. Owned exclusively
+    // by the progress thread (and drained in cleanup() after the progress thread stops).
+    struct DeferredPostEntry {
+        nixlLibfabricPostRequest pr;
+        std::chrono::steady_clock::time_point first_eagain;
+        size_t retries = 0;
+    };
+    std::deque<DeferredPostEntry> deferred_posts_;
+    std::atomic<int64_t> eagain_timeout_ms_{NIXL_LIBFABRIC_DEFAULT_EAGAIN_TIMEOUT_MS};
+
     // the post/poll interleave ratio constants
     static constexpr size_t POST_MAX_BATCH_SIZE = 256;
     static constexpr size_t POST_POLL_INTERLEAVE_RATIO = 32;
@@ -738,6 +783,12 @@ private:
 
     void
     pollForCompletions();
+
+    int
+    tryPostOneDeferred(const nixlLibfabricPostRequest &pr);
+
+    void
+    failPostRequest(nixlLibfabricReq *req, nixl_status_t status);
 
     /** Record that fi_addr belongs to agent_idx. Called from insertAddress(). */
     void

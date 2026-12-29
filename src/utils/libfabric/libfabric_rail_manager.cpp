@@ -266,6 +266,19 @@ nixlLibfabricRailManager::init(const nixl_b_params_t &custom_params) {
     LibfabricUtils::getCustomIntParam(custom_params, "striping_threshold", striping_threshold_);
     NIXL_INFO << "Striping threshold: " << striping_threshold_ << " bytes";
 
+    size_t eagain_timeout_ms = NIXL_LIBFABRIC_DEFAULT_EAGAIN_TIMEOUT_MS;
+    LibfabricUtils::getCustomIntParam(custom_params, "eagain_timeout_ms", eagain_timeout_ms);
+    constexpr size_t kMaxEagainTimeoutMs = 24ULL * 60ULL * 60ULL * 1000ULL; // 24 hours
+    if (eagain_timeout_ms > kMaxEagainTimeoutMs) {
+        NIXL_WARN << "Capping eagain_timeout_ms from " << eagain_timeout_ms << " ms to "
+                  << kMaxEagainTimeoutMs << " ms";
+        eagain_timeout_ms = kMaxEagainTimeoutMs;
+    }
+    NIXL_INFO << "Libfabric EAGAIN retry timeout: " << eagain_timeout_ms << " ms";
+    for (auto &rail : rails_) {
+        rail->setEagainTimeout(std::chrono::milliseconds(static_cast<int64_t>(eagain_timeout_ms)));
+    }
+
     // load from config or compute bandwidth limit per NUMA node
     // then from that deduce rail count limit
     // finally choose appropriate rail selection policy:
@@ -495,15 +508,14 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
         nixl_status_t status = NIXL_SUCCESS;
         if (rails_[rail_id]->isProgressThreadEnabled()) {
             // PT-owns-endpoint: enqueue for progress thread to post
-            deferTransferRequest(op_type,
-                                 xfer_id,
-                                 fi_flags,
-                                 dest_addrs.at(rail_id)[remote_ep_id],
-                                 device_id,
-                                 is_cuda_vram,
-                                 rail_id,
-                                 req);
-            status = NIXL_SUCCESS;
+            status = deferTransferRequest(op_type,
+                                          xfer_id,
+                                          fi_flags,
+                                          dest_addrs.at(rail_id)[remote_ep_id],
+                                          device_id,
+                                          is_cuda_vram,
+                                          rail_id,
+                                          req);
         } else if (op_type == nixlLibfabricReq::WRITE) {
             // Direct post (PT OFF path)
             uint64_t imm_data = NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id);
@@ -621,15 +633,14 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
             nixl_status_t status;
             if (rails_[rail_id]->isProgressThreadEnabled()) {
                 // PT-owns-endpoint: enqueue for progress thread to post
-                deferTransferRequest(op_type,
-                                     xfer_id,
-                                     fi_flags,
-                                     dest_addrs.at(rail_id)[remote_ep_id],
-                                     device_id,
-                                     is_cuda_vram,
-                                     rail_id,
-                                     req);
-                status = NIXL_SUCCESS;
+                status = deferTransferRequest(op_type,
+                                              xfer_id,
+                                              fi_flags,
+                                              dest_addrs.at(rail_id)[remote_ep_id],
+                                              device_id,
+                                              is_cuda_vram,
+                                              rail_id,
+                                              req);
             } else if (op_type == nixlLibfabricReq::WRITE) {
                 uint64_t imm_data = NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id);
                 status = rails_[rail_id]->postWrite(req->local_addr,
@@ -698,7 +709,7 @@ nixlLibfabricRailManager::discardWriteBatch(nixlLibfabricWriteBatch &batch) {
     batch.count = 0;
 }
 
-void
+nixl_status_t
 nixlLibfabricRailManager::deferTransferRequest(nixlLibfabricReq::OpType op_type,
                                                uint16_t xfer_id,
                                                uint64_t fi_flags,
@@ -724,7 +735,7 @@ nixlLibfabricRailManager::deferTransferRequest(nixlLibfabricReq::OpType op_type,
     pr.fi_flags = fi_flags;
     pr.device_id = device_id;
     pr.is_cuda_vram = is_cuda_vram;
-    rails_[rail_id]->enqueuePost(pr);
+    return rails_[rail_id]->enqueuePost(pr);
 }
 
 bool

@@ -54,6 +54,9 @@
 
 // Retry configuration constants
 #define NIXL_LIBFABRIC_LOG_INTERVAL_ATTEMPTS 100 // Log every N attempts to avoid spam
+// Maximum time (ms) a post operation retries -FI_EAGAIN before failing with NIXL_ERR_BACKEND.
+// Configurable via custom param "eagain_timeout_ms" or env NIXL_LIBFABRIC_EAGAIN_TIMEOUT_MS.
+#define NIXL_LIBFABRIC_DEFAULT_EAGAIN_TIMEOUT_MS 5000
 
 // Handshake timeout (seconds) for waiting on peer's inbound handshake
 #define NIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_S 60
