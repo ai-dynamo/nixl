@@ -781,13 +781,6 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
                        const nixl_opt_args_t *extra_params) const {
     req_hndl = nullptr;
 
-    opt_args.trackFlags = extra_params ? extra_params->trackFlags : 0;
-    if (opt_args.trackFlags & ~(NIXL_XFER_TRACK_ERRORS | NIXL_XFER_TRACK_SUCCESSES)) {
-        NIXL_ERROR_FUNC << "unknown transfer tracking flags: " << opt_args.trackFlags;
-        data->addErrorTelemetry(NIXL_ERR_INVALID_PARAM);
-        return NIXL_ERR_INVALID_PARAM;
-    }
-
     if ((!local_side.remoteAgent.empty()) || remote_side.remoteAgent.empty()) {
         NIXL_ERROR_FUNC << "invalid sides (local must be local, remote must be remote)";
         data->addErrorTelemetry(NIXL_ERR_INVALID_PARAM);
@@ -810,6 +803,12 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
     nixl_opt_b_args_t opt_args;
     if (extra_params) {
         opt_args.customParam = extra_params->customParam;
+    }
+    opt_args.trackFlags = extra_params ? extra_params->trackFlags : 0;
+    if (opt_args.trackFlags & ~(NIXL_XFER_TRACK_ERRORS | NIXL_XFER_TRACK_SUCCESSES)) {
+        NIXL_ERROR_FUNC << "unknown transfer tracking flags: " << opt_args.trackFlags;
+        data->addErrorTelemetry(NIXL_ERR_INVALID_PARAM);
+        return NIXL_ERR_INVALID_PARAM;
     }
 
     const nixl_status_t notif_status = setNotif(*backend, extra_params, opt_args);
@@ -853,11 +852,8 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
         (opt_args.trackFlags != 0 &&
          backend->supportsCapability(nixl_backend_capability_t::XFER_EVENTS)) ||
         (extra_params && extra_params->skipDescMerge);
-    const nixlXferDescs descs(nixlIndexDescs(local_descs,
-                                             remote_descs,
-                                             local_indices,
-                                             remote_indices,
-                                             skip_desc_merge));
+    const nixlXferDescs descs(
+        nixlIndexDescs(local_descs, remote_descs, local_indices, remote_indices, skip_desc_merge));
     handle->engine = backend;
     nixlXferPrepResult result{NIXL_SUCCESS};
     if (backend->supportsCapability(nixl_backend_capability_t::PREP_RAW_DESCS)) {
