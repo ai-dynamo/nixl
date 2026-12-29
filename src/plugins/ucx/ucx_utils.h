@@ -197,6 +197,9 @@ public:
     friend class nixlUcxEp;
 };
 
+[[nodiscard]] unsigned
+nixlUcxRuntimeVersion() noexcept;
+
 class nixlUcxContext {
 private:
     /* Local UCX stuff */
