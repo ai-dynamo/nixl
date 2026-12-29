@@ -119,21 +119,7 @@ while (rc == NIXL_IN_PROG) {
 // Check rc == NIXL_SUCCESS before consuming data or reusing buffers.
 ```
 
-On a `doorbell_mode=sm_bf` backend, thread (0, 0, 0) of each block also prepares
-its PUT work request in a shared 64 B staging buffer, and the SDK copies it to the
-channel's BlueFlame register. Other issuers use the regular doorbell on the same
-queue. This keeps staging private even when a block uses multiple engines. The SDK
-follows a BlueFlame write with a doorbell record update and a regular doorbell, so
-the NIC can always fetch the request from the queue, and PUTs keep the queue's full
-depth as in `sm_db` mode. Build the consumer with DOCA 3.6 or newer and a
-TMA-capable GPU target.
-GET, readSession acquisition, `flags::defer`,
-and PUTs larger than `DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE` return
-`NIXL_ERR_NOT_SUPPORTED` on a BlueFlame QP before a WQE is reserved. Multi-chunk
-PUTs, deferred batches, and any shape that would submit more than one 64 B
-WQEBB need the default `sm_db` mode. Host transfers, notifications, and the
-host data QPs are unchanged.
-
+BlueFlame staging and its `sm_db`-only shapes are in [README_DEVICE_PUT.md](README_DEVICE_PUT.md).
 GET, PUT and getXferStatus support THREAD, WARP and BLOCK
 cooperation with one-dimensional blocks. WARP calls require all 32 lanes of a
 full warp; BLOCK calls require every thread in the block. A collective call
@@ -180,15 +166,8 @@ local/remote views. Omitted/empty selects channel 0. This selector only affects
 readSession; standard operations use their explicit channel argument. Rebuild
 experimental scalar callers using `get(dst, src, bytes, channel, flags, status)`;
 the earlier extra-scratch scalar overload has been removed. This native
-context uses device-view ABI 5, distinct from the earlier ABI 4, 3 and 2 context layouts.
-ABI 4 adds the per-lane `blue_flame` flag; DOCA 3.6 exports a BlueFlame QP with the
-generic GPU doorbell tag, so the device cannot select the notification mechanism
-from `nic_handler` alone. ABI 5 copies the context's channel array and count into each
-view, so standard operations reach their lane without loading the context.
-Standard operations read only a view's first 48 bytes, the size of an ABI 3 or 4
-view, before checking its layout ID; later layouts add fields after them.
-Rebuild device consumers with the matching backend; layout IDs are checked for
-exact equality.
+context uses device-view ABI 5 (see [README_DEVICE_PUT.md](README_DEVICE_PUT.md)).
+Rebuild device consumers with the matching backend; layout IDs are checked for exact equality.
 
 Each pool channel has independent ownership, generations, SQ/CQ and FIFO
 submission/completion tracking. Independent GETs may be in flight concurrently,
@@ -198,16 +177,7 @@ data, wait for its status (or a later GET's status on the same channel) to retur
 `NIXL_SUCCESS`. Batch owners follow the readSession polling/retirement
 contract below.
 
-PUT publishes source stores from every participating thread before the leader
-posts the WRITE. It publishes them at GPU scope: the source, the send queue and
-its doorbell record are all in the memory of the backend's GPU. Source data
-written by other threads or CTAs must be visible at GPU scope to the calling
-thread before the PUT. Keep source buffers unchanged and registered until their PUT
-status, or a later request's status on the same channel, returns `NIXL_SUCCESS`.
-That completion permits local source reuse. A remote GPU consumer requires its
-own visibility protocol before reading the target; local PUT completion alone
-provides no remote-kernel synchronization.
-
+PUT source visibility and buffer-reuse rules are in [README_DEVICE_PUT.md](README_DEVICE_PUT.md).
 Device channels serve one peer per engine: the first remote view binds them to
 its peer's device GET/PUT QPs, and remote views of other peers return
 `NIXL_ERR_NOT_SUPPORTED`. Host transfers still reach every peer. Re-preparing a
@@ -238,9 +208,9 @@ CUDA consumers define `NIXL_ENABLE_GPUNETIO_DEVICE_API=1` and include
 `<gpu/nixl_device.cuh>` for standard `get` and `put`, or
 `<gpu/impl/gpunetio/device_gpunetio_batch.cuh>` for the backend-specific
 `nixl::gpu::gpunetio::experimental::readSession`. Builds require DOCA 3.5 or newer.
-The public PUT test has been run on H20 with DOCA 3.6.1, using registered VRAM
-sources and pinned Host or VRAM targets, THREAD/WARP/BLOCK cooperation, and
-CUDA Graph replay. An installed-header GET/status smoke check also passed.
+The public PUT test uses registered VRAM sources and pinned Host or VRAM
+targets, THREAD/WARP/BLOCK cooperation, and CUDA Graph replay, with DOCA 3.6.1
+on mlx5 / ConnectX-7 devices. An installed-header GET/status smoke check also passed.
 The opt-in parallel batch completion path uses an internal SDK helper; that path has no SDK compatibility guarantee. For batch reads, one CTA owns a session;
 the caller must synchronize WQE builders, poll every completion, retire in FIFO
 order, and keep the views, registrations and buffers alive until work retires.
@@ -252,7 +222,7 @@ buffer is needed; retain the destination until successful completion. The
 experimental `readSession` path still requires `need_mcst=false` and returns
 `NIXL_ERR_NOT_SUPPORTED` before posting otherwise. Hardware qualification of
 MCST ordering requires a QP that actually reports `need_mcst=true`; forcing the
-branch on an H20 only checks queue mechanics and buffer integrity.
+branch on a QP without `need_mcst` only checks queue mechanics and buffer integrity.
 An unsuccessful or abandoned operation must be failed and its resources kept
 until the engine is safely torn down. For a standard GET example, see
 `benchmark/nixlbench` with `--use_device_api --backend GPUNETIO --op_type READ`; add
