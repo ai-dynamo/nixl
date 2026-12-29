@@ -50,6 +50,8 @@ inline constexpr std::string_view nixl_ucx_num_device_channels_param_name =
     "ucx_num_device_channels";
 inline constexpr unsigned nixl_ucx_default_num_device_channels = 4;
 inline constexpr std::string_view nixl_ucx_device_api_param_name = "device_api";
+inline constexpr std::string_view nixl_ucx_tls_param_name = "ucx_tls";
+inline constexpr std::string_view nixl_ucx_net_devices_param_name = "ucx_net_devices";
 
 namespace nixl::ucx {
 [[nodiscard]] bool
@@ -227,7 +229,9 @@ public:
         nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy = nixl_ucx_vram_memtype_hint_t::AUTO,
         ucp_err_handling_mode_t err_handling_mode = UCP_ERR_HANDLING_MODE_PEER,
         bool device_api = true,
-        std::optional<ucs_memory_type_t> required_device_type = std::nullopt);
+        std::optional<ucs_memory_type_t> required_device_type = std::nullopt,
+        const std::string &tls = "",
+        const std::string &net_devices = "");
     nixlUcxContext(nixlUcxContext &&) = delete;
     nixlUcxContext(const nixlUcxContext &) = delete;
 

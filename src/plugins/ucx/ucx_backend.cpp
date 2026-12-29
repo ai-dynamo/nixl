@@ -198,6 +198,10 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
 
     const auto engine_config =
         nixl::getBackendParamDefaulted(custom_params, "engine_config", std::string());
+    const auto tls = nixl::getBackendParamDefaulted(
+        custom_params, std::string(nixl_ucx_tls_param_name), std::string());
+    const auto net_devices = nixl::getBackendParamDefaulted(
+        custom_params, std::string(nixl_ucx_net_devices_param_name), std::string());
 
     // Dedicated threads progress their workers concurrently with the agent's calls into them
     // (connect, rkey unpack, disconnect) under any agent lock mode.
@@ -216,7 +220,9 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
                                           vram_memtype_hint_policy,
                                           errHandlingMode_,
                                           deviceApiEnabled_,
-                                          requiredDeviceType_);
+                                          requiredDeviceType_,
+                                          tls,
+                                          net_devices);
 
     if (!requiredDeviceType_) {
         uc->warnAboutHardwareSupportMismatch();
