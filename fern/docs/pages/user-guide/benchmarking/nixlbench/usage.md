@@ -10,14 +10,14 @@ This page covers running NIXLBench benchmarks end-to-end, including worker coord
 For the common two-worker case, we recommend ASIO, which connects the workers directly over TCP without requiring etcd:
 
 ```bash
-# Run on the host that owns 192.0.2.10, then run the same command on its peer
+# Run first on the initiator host (owns 192.0.2.10, rank 0), then run the same command on the target host (rank 1)
 nixlbench --runtime_type ASIO \
   --asio_address 192.0.2.10 \
   --asio_port 12345 \
   --backend UCX
 ```
 
-Both workers must use the listener host's IP address and the same port. For two processes on one host, the default address and port are `127.0.0.1:12345`.
+Both workers must use the initiator (listener) host's IP address and the same port. The instance that binds `--asio_address` (started first) is assigned rank 0 (`initiator`), and the connecting peer is assigned rank 1 (`target`). For two processes on one host, the default address and port are `127.0.0.1:12345`.
 
 Use [etcd](/nixl/user-guide/metadata-exchange-with-etcd) when coordinating more than two workers, such as many-to-one, one-to-many, or larger pairwise and TP runs. Start an etcd server with Docker:
 
@@ -48,7 +48,7 @@ NIXLBench supports four communication patterns selected with the `--scheme` flag
 
 Pairwise is the default pattern. Data transfers between matched pairs of initiators and targets, making it ideal for point-to-point throughput measurement.
 
-On the host that owns `192.0.2.10`, start the listener:
+On the initiator host (the host that owns `192.0.2.10`), start the listener first (rank 0):
 
 ```bash
 nixlbench --runtime_type ASIO \
@@ -60,7 +60,7 @@ nixlbench --runtime_type ASIO \
   --mode SG
 ```
 
-`--mode SG` is the default and assigns one GPU to each process. Then run the same command on the peer host. It connects to the listener automatically.
+`--mode SG` is the default and assigns one GPU to each process. Then run the same command on the target host; it connects to the listener automatically as rank 1.
 
 To have the two processes each drive multiple GPUs, use `--mode MG` and set the device counts. For example, to use four GPUs in each process:
 
@@ -76,7 +76,7 @@ nixlbench --runtime_type ASIO \
   --num_target_dev 4
 ```
 
-Run the same MG command on the peer host.
+Run the same MG command on the target host.
 
 ### Many-to-One
 
@@ -163,7 +163,7 @@ For backend-specific options not listed on this page, see the corresponding back
 |------|-------------|---------|
 | `--config_file` | Configuration file in TOML format | None |
 | `--runtime_type` | Runtime coordination type (`ASIO` or `ETCD`) | `ETCD` |
-| `--asio_address` | Listener address for direct two-worker ASIO coordination | `127.0.0.1` |
+| `--asio_address` | Initiator (rank 0 listener) IP address for direct two-worker ASIO coordination | `127.0.0.1` |
 | `--asio_port` | Listener port for direct two-worker ASIO coordination | `12345` |
 | `--worker_type` | Worker transfer engine (`nixl`, `nvshmem`) | `nixl` |
 | `--backend` | Communication backend (UCX, GDS, GDS_MT, POSIX, GPUNETIO, MOONCAKE, HF3FS, OBJ, AZURE_BLOB, GUSLI, INFINIA) | `UCX` |

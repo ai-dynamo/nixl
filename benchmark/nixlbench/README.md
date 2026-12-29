@@ -101,14 +101,14 @@ cd nixl/benchmark/nixlbench/contrib
 ./build.sh
 
 # Run a basic two-node benchmark using ASIO (no ETCD required)
-# On target node (start first):
+# On initiator node (start first; binds --asio_address and gets rank 0):
 docker run -it --gpus all --network host nixlbench:latest \
-  bash -c "nixlbench --runtime_type ASIO --asio_address \$(hostname -i) --asio_port 23456 \
+  bash -c "nixlbench --runtime_type ASIO --asio_address <INITIATOR_IP> --asio_port 23456 \
            --backend UCX --initiator_seg_type VRAM --target_seg_type VRAM"
 
-# On initiator node (start after ~10 seconds):
+# On target node (start after ~10 seconds; gets rank 1):
 docker run -it --gpus all --network host nixlbench:latest \
-  bash -c "nixlbench --runtime_type ASIO --asio_address <TARGET_IP> --asio_port 23456 \
+  bash -c "nixlbench --runtime_type ASIO --asio_address <INITIATOR_IP> --asio_port 23456 \
            --backend UCX --initiator_seg_type VRAM --target_seg_type VRAM"
 ```
 
@@ -503,23 +503,23 @@ NIXLBench supports ASIO runtime using TCP sockets for metadata exchange. For two
 
 **Key Requirements for ASIO Runtime:**
 1. Use `--runtime_type ASIO`.
-2. Use an IP address for `--asio_address`; hostnames are not accepted by the ASIO runtime.
+2. Use the initiator node's IP address for `--asio_address`; hostnames are not accepted by the ASIO runtime.
 3. Use the same `--asio_address` and `--asio_port` on both instances.
 4. ASIO supports two NIXLBench instances. Use ETCD for larger multi-process coordination.
-5. When launching through Slurm/Pyxis, set rank environment variables explicitly in each task and start the target task before the initiator task.
+5. The ASIO runtime ignores rank environment variables such as `OMPI_COMM_WORLD_RANK`: the instance that binds `--asio_address` (started first) receives rank 0 (`initiator`), and the connecting peer receives rank 1 (`target`). Start the initiator instance before the target instance.
 
 **Two-node UCX VRAM example:**
 
 ```bash
-TARGET_IP=<target-node-ip>
+INITIATOR_IP=<initiator-node-ip>
 PORT=23456
 
-# Target node: start first, then wait about 10 seconds before launching the initiator.
-./nixlbench --runtime_type ASIO --asio_address "${TARGET_IP}" --asio_port "${PORT}" \
+# Initiator node (rank 0): start first, then wait about 10 seconds before launching the target.
+./nixlbench --runtime_type ASIO --asio_address "${INITIATOR_IP}" --asio_port "${PORT}" \
   --backend UCX --initiator_seg_type VRAM --target_seg_type VRAM
 
-# Initiator node.
-./nixlbench --runtime_type ASIO --asio_address "${TARGET_IP}" --asio_port "${PORT}" \
+# Target node (rank 1): start second.
+./nixlbench --runtime_type ASIO --asio_address "${INITIATOR_IP}" --asio_port "${PORT}" \
   --backend UCX --initiator_seg_type VRAM --target_seg_type VRAM
 ```
 
@@ -527,25 +527,25 @@ PORT=23456
 
 ```bash
 NODES=($(scontrol show hostnames "${SLURM_JOB_NODELIST}"))
-TARGET_NODE=${NODES[0]}
-INITIATOR_NODE=${NODES[1]}
-TARGET_IP=$(srun --nodes=1 --nodelist="${TARGET_NODE}" hostname -i | awk '{print $1}')
+INITIATOR_NODE=${NODES[0]}
+TARGET_NODE=${NODES[1]}
+INITIATOR_IP=$(srun --nodes=1 --nodelist="${INITIATOR_NODE}" hostname -i | awk '{print $1}')
 PORT=23456
 IMAGE=<container-image>
 
-srun --nodes=1 --nodelist="${TARGET_NODE}" --gpus=1 \
+# Start initiator (rank 0, listener) first
+srun --nodes=1 --nodelist="${INITIATOR_NODE}" --gpus=1 \
   --container-image="${IMAGE}" \
-  bash -c "export OMPI_COMM_WORLD_RANK=1; export OMPI_COMM_WORLD_SIZE=2; \
-           nixlbench --runtime_type ASIO --asio_address ${TARGET_IP} --asio_port ${PORT} \
-           --backend UCX --initiator_seg_type VRAM --target_seg_type VRAM" &
+  nixlbench --runtime_type ASIO --asio_address "${INITIATOR_IP}" --asio_port "${PORT}" \
+  --backend UCX --initiator_seg_type VRAM --target_seg_type VRAM &
 
 sleep 10
 
-srun --nodes=1 --nodelist="${INITIATOR_NODE}" --gpus=1 \
+# Start target (rank 1, connects to initiator)
+srun --nodes=1 --nodelist="${TARGET_NODE}" --gpus=1 \
   --container-image="${IMAGE}" \
-  bash -c "export OMPI_COMM_WORLD_RANK=0; export OMPI_COMM_WORLD_SIZE=2; \
-           nixlbench --runtime_type ASIO --asio_address ${TARGET_IP} --asio_port ${PORT} \
-           --backend UCX --initiator_seg_type VRAM --target_seg_type VRAM"
+  nixlbench --runtime_type ASIO --asio_address "${INITIATOR_IP}" --asio_port "${PORT}" \
+  --backend UCX --initiator_seg_type VRAM --target_seg_type VRAM
 
 wait
 ```
@@ -555,11 +555,11 @@ wait
 ```bash
 # Basic two-node UCX benchmark with VRAM transfers. Run on both nodes with the
 # same ASIO address and port as shown above.
-./nixlbench --runtime_type ASIO --asio_address <target-node-ip> --asio_port 23456 \
+./nixlbench --runtime_type ASIO --asio_address <initiator-node-ip> --asio_port 23456 \
   --backend UCX --initiator_seg_type VRAM --target_seg_type VRAM
 
 # UCX benchmark with VMM memory localized to locality domain 0 (use 1 for domain 1)
-./nixlbench --runtime_type ASIO --asio_address <target-node-ip> --asio_port 23456 \
+./nixlbench --runtime_type ASIO --asio_address <initiator-node-ip> --asio_port 23456 \
   --backend UCX --initiator_seg_type VRAM --target_seg_type VRAM --enable_vmm --use_localized=0
 
 # Single-instance POSIX storage benchmark
@@ -576,7 +576,7 @@ wait
 ./nixlbench --backend DAOS --daos_pool nixl_pool --daos_container nixl_cont --daos_mount_path /mnt/dfuse
 
 # Multi-threaded two-node UCX benchmark with progress threads
-./nixlbench --runtime_type ASIO --asio_address <target-node-ip> --asio_port 23456 \
+./nixlbench --runtime_type ASIO --asio_address <initiator-node-ip> --asio_port 23456 \
   --backend UCX --num_threads 4 --enable_pt --progress_threads 2
 ```
 
@@ -648,9 +648,9 @@ devices can differ between the initiator and target processes.
 #### Device and Network Configuration
 ```
 --device_list LIST         # Comma-separated device names, or all (default: all)
---asio_address IP          # ASIO TCP address used by both two-node instances (default: 127.0.0.1)
+--asio_address IP          # Initiator (rank 0 listener) ASIO TCP IP address used by both instances (default: 127.0.0.1)
 --asio_port PORT           # ASIO TCP port used by both two-node instances (default: 12345)
---asio_recv_timeout_s SEC  # Seconds an ASIO instance waits for each message from the other, once connected (default: 15)
+--asio_recv_timeout_s SEC  # Seconds an ASIO instance waits for each message from the other, including before the peer connects; the connection itself must complete within a fixed 25 s (default: 15)
 --etcd_endpoints URL       # ETCD server URL when using --runtime_type ETCD
 --etcd_barrier_poll_ms MS  # Interval at which the ETCD runtime polls a barrier, in ms, 1 to 3000 (default: 3000)
 --etcd_msg_poll_ms MS      # Interval at which the ETCD runtime polls for a message or its acknowledgment, in ms, 1 to 3000 (default: 3000)
@@ -888,12 +888,12 @@ The workers automatically coordinate ranks through ETCD as they connect. Note, t
 
 ```bash
 # Basic two-node UCX benchmark. Run on both nodes with the same ASIO address
-# and port; start the target before the initiator.
-./nixlbench --runtime_type ASIO --asio_address <target-node-ip> --asio_port 23456 \
+# and port; start the initiator before the target.
+./nixlbench --runtime_type ASIO --asio_address <initiator-node-ip> --asio_port 23456 \
   --backend UCX
 
 # UCX with one explicit device per rank.
-./nixlbench --runtime_type ASIO --asio_address <target-node-ip> --asio_port 23456 \
+./nixlbench --runtime_type ASIO --asio_address <initiator-node-ip> --asio_port 23456 \
   --backend UCX --device_list <ucx-device>
 ```
 
@@ -903,11 +903,11 @@ For pairwise UCX runs, `--device_list` must match the configured initiator and t
 
 ```bash
 # DOCA GPUNetIO with specific GPU devices
-./nixlbench --runtime_type ASIO --asio_address <target-node-ip> --asio_port 23456 \
+./nixlbench --runtime_type ASIO --asio_address <initiator-node-ip> --asio_port 23456 \
   --backend GPUNETIO --gpunetio_device_list 0,1
 
 # GET from a GPU kernel while host READs run through the same backend
-./nixlbench --runtime_type ASIO --asio_address <target-node-ip> --asio_port 23456 \
+./nixlbench --runtime_type ASIO --asio_address <initiator-node-ip> --asio_port 23456 \
   --backend GPUNETIO --op_type READ --initiator_seg_type VRAM --target_seg_type VRAM \
   --use_device_api --num_threads 64 --device_channel_num 2 --device_api_mixed
 ```
