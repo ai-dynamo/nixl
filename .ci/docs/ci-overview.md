@@ -21,7 +21,8 @@ runs on-demand (`workflow_dispatch`, a PR comment, or a cron schedule).
 | [Claude Code Review](#claude-code-review-claude-reviewyml) | GitHub Actions | `pull_request` (opened/synchronize/reopened) | Yes |
 | [External Contributor](#external-contributor-external_contributoryaml) | GitHub Actions | `pull_request_target` (opened, fork only) | Yes (fork PRs only) |
 | [Blossom-CI](#blossom-ci-blossom-ciyml) | GitHub Actions | `pull_request_target` (opened/synchronize/reopened), `/build` PR comment, or `workflow_dispatch` | Yes — subject to `Authorization` |
-| `nixl-ci-dispatcher` → `non-gpu`, `gpu`, `cmx`, `dl-gpu`, `dl-gpu-ep`, `gpu-vr`, `gpu-vr-ep`, `build-wheel`, `test-sanitizers`, `build-container-pr` | Jenkins (dispatcher-triggered) | Fan-out from Blossom-CI `Job-trigger` | Yes — whenever Blossom-CI's `Job-trigger` runs; these 10 are the *only* Jenkins jobs in the PR CI path |
+| `nixl-ci-dispatcher` → `non-gpu`, `gpu`, `cmx`, `dl-gpu`, `dl-gpu-ep`, `gpu-vr`, `gpu-vr-ep`, `build-wheel`, `test-sanitizers`, `build-container-pr` | Jenkins (dispatcher-triggered) | Fan-out from Blossom-CI `Job-trigger` | Yes — whenever Blossom-CI's `Job-trigger` runs; these 10 and `nixl-ci-prebuild` are the *only* Jenkins jobs in the PR CI path |
+| [`nixl-ci-prebuild`](#nixl-ci-prebuild-dispatcher-triggered) | Jenkins (dispatcher-triggered) | Started by `nixl-ci-dispatcher` before the 10 jobs above, or manual | Yes — whenever the dispatcher starts any of them |
 | `nixl-ci-build-container` | Jenkins (standalone) | Triggered by `verification-launcher` (nightly ~22:00) or manual | No — never runs as part of PR CI |
 | `nixl-build-wheel` | Jenkins (standalone) | Triggered by `verification-launcher` (nightly) or `build-wheel-release-poller`, or manual | No — never runs as part of PR CI |
 | `nixl-verification-launcher` | Jenkins (standalone) | Cron: midnight (wheels) + 10 PM (containers) | No — never runs as part of PR CI |
@@ -32,8 +33,8 @@ runs on-demand (`workflow_dispatch`, a PR comment, or a cron schedule).
 | `nixl-ci-queue-monitor` | Jenkins (standalone) | Hourly cron + manual | No — never runs as part of PR CI |
 | `nixl-ci-nightly` | Jenkins (standalone) | Nightly cron (`H 0`) + manual | No — orchestrates the nightly UCX-`master` run of the 5 GPU jobs |
 
-> **Note on Jenkins jobs:** `proj-jjb.yaml` defines 20 Jenkins jobs: the
-> dispatcher, the 10 jobs it fans out to (the PR CI flow), and 9 standalone jobs
+> **Note on Jenkins jobs:** `proj-jjb.yaml` defines 21 Jenkins jobs: the
+> dispatcher, `prebuild`, the 10 jobs it fans out to (the PR CI flow), and 9 standalone jobs
 > (`build-container`, `build-wheel`, `verification-launcher`,
 > `build-wheel-release-poller`, `build-llm-container`, `test-llm-container`,
 > `cleanup-artifacts`, `queue-monitor`, `nightly`). The standalone ones run only on their own
@@ -126,6 +127,7 @@ sequenceDiagram
         Scan->>Scan: checkout PR code, run Black Duck scan
         Scan->>Trigger: proceed to Job-trigger
         Trigger->>Jenkins: START-CI-JOB (trigger dispatcher)
+        Jenkins->>Jenkins: run nixl-ci-prebuild (shared images)
         Jenkins->>Children: fan out to the jobs selected by the path filter, wait for all
         Jenkins-->>GH: green "skipped" status for each job not selected
         Children-->>GH: each job posts its own check status
@@ -144,7 +146,8 @@ Step by step, matching the jobs in `blossom-ci.yml`:
    Duck-based vulnerability scan via the `NVIDIA/blossom-action`.
 5. **Job-trigger** calls `blossom-ci` with `OPERATION: START-CI-JOB`, which
    triggers the Jenkins `nixl-ci-dispatcher` job.
-6. `nixl-ci-dispatcher` fans out in parallel to the child jobs selected by the
+6. `nixl-ci-dispatcher` runs [`nixl-ci-prebuild`](#nixl-ci-prebuild-dispatcher-triggered),
+   then fans out in parallel to the child jobs selected by the
    path filter from its ten (`non-gpu`, `gpu`, `cmx`, `dl-gpu`, `dl-gpu-ep`,
    `gpu-vr`, `gpu-vr-ep`, `build-wheel`, `test-sanitizers`, `build-container-pr` — see
    [Jenkins jobs](#jenkins-jobs) below). Every job runs unless
@@ -155,7 +158,7 @@ Step by step, matching the jobs in `blossom-ci.yml`:
 
 ## Jenkins jobs
 
-All 20 Jenkins jobs are defined in `.ci/jenkins/pipeline/proj-jjb.yaml`
+All 21 Jenkins jobs are defined in `.ci/jenkins/pipeline/proj-jjb.yaml`
 (Jenkins Job Builder config). The dispatcher runs its own pipeline,
 `.ci/jenkins/pipeline/Jenkinsfile.dispatcher`, checked out from the PR merge
 ref (`refs/pull/<n>/merge`) on webhook runs, or from any branch/commit passed
@@ -164,8 +167,8 @@ entry point `.ci/jenkins/pipeline/Jenkinsfile`. None of them run directly off Gi
 events — they only start via the Jenkins webhook fired by Blossom-CI, or via
 their own nightly/manual trigger. They split into two groups:
 
-- **Dispatcher-triggered (part of the PR CI path):** `nixl-ci-dispatcher` and
-  the 10 jobs it fans out to. This is the *only* way any Jenkins job runs
+- **Dispatcher-triggered (part of the PR CI path):** `nixl-ci-dispatcher`,
+  `nixl-ci-prebuild` and the 10 jobs the dispatcher fans out to. This is the *only* way any Jenkins job runs
   against a PR, triggered by a PR push or a `/build` comment.
 - **Standalone (never run against a PR):** `nixl-ci-build-container`,
   `nixl-build-wheel`, `nixl-verification-launcher`,
@@ -183,7 +186,7 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
 ### `nixl-ci-dispatcher` (dispatcher-triggered)
 
 - **Trigger:** GitHub webhook payload forwarded by Blossom-CI's `Job-trigger` step (`OPERATION: START-CI-JOB`). Not a raw GitHub Actions event.
-- **What it does:** Fans out in parallel to ten downstream Jenkins jobs, waiting on all of them. On PR runs only the jobs selected by the [path filter](#path-filtering) for the PR's changed paths are started; the rest get a green "skipped" status under their own context. Manual runs (no PR number) always run all ten:
+- **What it does:** Runs `nixl-ci-prebuild` first (not when the path filter selects no job), then fans out in parallel to ten downstream Jenkins jobs, waiting on all of them. On PR runs only the jobs selected by the [path filter](#path-filtering) for the PR's changed paths are started; the rest get a green "skipped" status under their own context. Manual runs (no PR number) always run all ten:
   - `nixl-ci-non-gpu` — `.ci/jenkins/lib/build-matrix.yaml`
   - `nixl-ci-gpu` — `.ci/jenkins/lib/test-matrix.yaml`
   - `nixl-ci-cmx` — `.ci/jenkins/lib/test-cmx-matrix.yaml` (DOCA_MEMOS smoke test against mocks, in the job container)
@@ -196,6 +199,13 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
   - `nixl-ci-build-container-pr` — `.ci/jenkins/lib/build-container-pr-matrix.yaml`
 - **UCX version:** The five GPU test jobs (`nixl-ci-gpu`, `nixl-ci-dl-gpu`, `nixl-ci-dl-gpu-ep`, `nixl-ci-gpu-vr`, `nixl-ci-gpu-vr-ep`) build and test against a single UCX version per run - the `UCX_VER` parameter, which defaults to empty and falls back to the `Dockerfile` `ARG UCX_VERSION` default (`v1.24.x`). UCX `master` is validated nightly, not per PR: the standalone `nixl-ci-nightly` job (see below) fans out to all five with `UCX_VER=master` and emails one consolidated report, so UCX regressions surface outside the PR path instead of blocking PRs.
 - **Automatic on every PR:** Yes — runs whenever Blossom-CI triggers it (PR push or `/build` comment). The dispatcher also aborts any stale in-flight dispatcher run for the same PR, whichever of the two started it (and the leaf builds it started), before starting.
+
+### `nixl-ci-prebuild` (dispatcher-triggered)
+
+- **Trigger:** The dispatcher, before it starts the other jobs. Can also be run manually.
+- **What it does:** A cache step. `.ci/jenkins/lib/prebuild-matrix.yaml` lists the base and helper images of the ten PR jobs under `runs_on_dockers`, and ci-demo builds and pushes those the registry does not have, so an image several jobs use is built once per run. It has no steps yet; other shared artifacts can be added as steps.
+- **The jobs do not depend on it:** they keep their own image entries, and ci-demo builds any image that is missing. A manual run of a job works without it, and the dispatcher starts the jobs even if it failed.
+- **Keep the entries in sync:** an image is identified by its name and tag only. When you change an image entry in a job's matrix YAML (for example a `build_args` version), make the same change in `prebuild-matrix.yaml`, otherwise the job runs on the image built from the old entry.
 
 ### `nixl-ci-cmx` (dispatcher-triggered)
 

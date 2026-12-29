@@ -23,6 +23,7 @@ CI_FILES=(
 # These are patched in the Jenkins workspace before the matrix library
 # reads them — no commit or push is made.
 YAML_FILES=(
+    ".ci/jenkins/lib/prebuild-matrix.yaml"
     ".ci/jenkins/lib/build-matrix.yaml"
     ".ci/jenkins/lib/test-matrix.yaml"
     ".ci/jenkins/lib/test-cmx-matrix.yaml"
