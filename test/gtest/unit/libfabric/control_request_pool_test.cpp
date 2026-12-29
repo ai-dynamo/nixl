@@ -79,6 +79,7 @@ TEST(LibfabricControlRequestPool, RegistersEachChunkUnderItsOwnKey) {
     struct fi_ops_mr mr_ops = {};
 
     struct fid_domain domain = refusingDomain(mr_ops);
+    registrations = 0;
     {
         ControlRequestPool pool(POOL_SIZE, 0);
         ASSERT_EQ(pool.initialize(&domain), NIXL_SUCCESS);
