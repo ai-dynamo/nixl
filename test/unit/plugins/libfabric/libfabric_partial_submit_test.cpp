@@ -530,6 +530,35 @@ testCompletionRacesBeforeSubmissionFailure() {
     return 0;
 }
 
+struct PtPauseGuard {
+    bool active = false;
+    bool reset_on_exit = true;
+
+    void
+    releasePauseOnly() {
+        {
+            lock_guard<mutex> lk(g_hooks.mu);
+            g_hooks.pause_pt_in_cq = false;
+        }
+        g_hooks.cv.notify_all();
+        active = false;
+    }
+
+    void
+    disarmReset() {
+        reset_on_exit = false;
+    }
+
+    ~PtPauseGuard() {
+        if (active) {
+            releasePauseOnly();
+        }
+        if (reset_on_exit) {
+            g_hooks.reset();
+        }
+    }
+};
+
 static int
 testProgressThreadReleaseRejectedBeforeDeferredExpiry() {
     const char *name = "progress_thread_release_rejected_before_deferred_expiry";
@@ -548,6 +577,19 @@ testProgressThreadReleaseRejectedBeforeDeferredExpiry() {
     mock_loopback_arm(-1, 0);
     g_hooks.arm(/*fail_from=*/0, -FI_EAGAIN, /*hold_cq=*/false);
 
+    PtPauseGuard pause_guard;
+    {
+        unique_lock<mutex> lk(g_hooks.mu);
+        g_hooks.pt_pause_timed_out = false;
+        g_hooks.pause_pt_in_cq = true;
+        pause_guard.active = true;
+        const bool paused =
+            g_hooks.cv.wait_for(lk, seconds(5), [] { return g_hooks.pt_is_paused_in_cq; });
+        if (!paused) {
+            return failCase(name, "progress thread did not reach deterministic CQ pause point");
+        }
+    }
+
     const nixl_status_t post_st =
         fx.engine().postXfer(NIXL_WRITE, src, dst, kAgent, handle, nullptr);
     if (post_st != NIXL_IN_PROG) {
@@ -556,6 +598,17 @@ testProgressThreadReleaseRejectedBeforeDeferredExpiry() {
     if (fx.engine().releaseReqH(handle) != NIXL_ERR_REPOST_ACTIVE) {
         return failCase(name, "releaseReqH must reject release before deferred expiry");
     }
+
+    bool pause_expired = false;
+    {
+        lock_guard<mutex> lk(g_hooks.mu);
+        pause_expired = g_hooks.pt_pause_timed_out;
+    }
+    pause_guard.releasePauseOnly();
+    if (pause_expired) {
+        return failCase(name, "progress-thread CQ pause expired prematurely");
+    }
+    pause_guard.disarmReset();
 
     nixl_status_t st = fx.engine().checkXfer(handle);
     const auto deadline = steady_clock::now() + kDeadline;

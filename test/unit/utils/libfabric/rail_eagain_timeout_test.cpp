@@ -328,6 +328,11 @@ testPostWriteBatchPartialEagain(nixlLibfabricRail &rail) {
     nixl_status_t st = rail.postWriteBatch(batch, 4, posted_out);
     TEST_ASSERT(st == NIXL_ERR_BACKEND, "postWriteBatch returns NIXL_ERR_BACKEND on timeout");
     TEST_ASSERT(posted_out == 2, "posted_out reports exact 2 leading writes posted");
+    TEST_ASSERT(g_mock.posted_writes.size() == 2, "mock saw exact 2 accepted leading writes");
+    for (size_t i = 0; i < g_mock.posted_writes.size(); ++i) {
+        TEST_ASSERT((g_mock.posted_writes[i].second & FI_MORE) == 0,
+                    "direct postWriteBatch strips FI_MORE so accepted prefix cannot strand");
+    }
 
     for (size_t i = 0; i < 4; ++i) {
         rail.releaseRequest(batch[i].req);
@@ -1145,6 +1150,94 @@ runWithFreshRail(Fn &&fn, bool init_queue) {
     return fn(rail);
 }
 
+static int
+testDrainPostQueueExpiredRunRespectsBudget(nixlLibfabricRail &rail) {
+    NIXL_INFO << "  testDrainPostQueueExpiredRunRespectsBudget";
+    constexpr size_t kMaxBatchSize = 256;
+    constexpr size_t kPhase1Cap = kMaxBatchSize / 2;
+    constexpr size_t kExpiredCount = kMaxBatchSize + 16;
+    constexpr size_t kRingCap = kExpiredCount * 2;
+
+    rail.setProgressThreadEnabled(true);
+    TEST_ASSERT(rail.initPostQueue(kRingCap), "initPostQueue for expired run budget test");
+    rail.setEagainTimeout(std::chrono::milliseconds(5000));
+
+    // Step 1: Enqueue kExpiredCount entries for PEER_DEGRADED and park all of them in deferred_by_peer_.
+    g_mock.write_ret_by_peer[PEER_DEGRADED] = -FI_EAGAIN;
+    g_mock.write_ret_by_peer[PEER_HEALTHY] = 0;
+
+    char buf[64] = {};
+    std::atomic<size_t> expired_callbacks{0};
+    for (size_t i = 0; i < kExpiredCount; ++i) {
+        nixlLibfabricReq *req =
+            rail.allocateDataRequest(nixlLibfabricReq::WRITE, static_cast<uint16_t>(1000 + i));
+        TEST_ASSERT(req != nullptr, "alloc expired-run req");
+        req->completion_callback = [&expired_callbacks](nixl_status_t status) {
+            if (status == NIXL_ERR_BACKEND) {
+                expired_callbacks.fetch_add(1, std::memory_order_relaxed);
+            }
+        };
+        TEST_ASSERT(rail.enqueuePost({nixlLibfabricPostRequest::WRITE,
+                                      buf,
+                                      sizeof(buf),
+                                      nullptr,
+                                      static_cast<uint64_t>(i),
+                                      PEER_DEGRADED,
+                                      0x40000 + i * 64,
+                                      0x1,
+                                      req,
+                                      0,
+                                      0,
+                                      false}) == NIXL_SUCCESS,
+                    "enqueue degraded entry");
+    }
+
+    for (int tick = 0; tick < 8 && rail.getDeferredPostCount() < kExpiredCount; ++tick) {
+        TEST_ASSERT(rail.drainPostQueue() == NIXL_SUCCESS, "park degraded run");
+    }
+    TEST_ASSERT(rail.getDeferredPostCount() == kExpiredCount,
+                "all degraded entries parked in deferred queue");
+    TEST_ASSERT(expired_callbacks.load() == 0, "none expired while parking");
+
+    // Step 2: Enqueue 1 fresh healthy entry and deterministically expire the parked run via timeout=0.
+    nixlLibfabricReq *healthy_req = rail.allocateDataRequest(nixlLibfabricReq::WRITE, 9999);
+    TEST_ASSERT(healthy_req != nullptr, "alloc healthy req");
+    TEST_ASSERT(rail.enqueuePost({nixlLibfabricPostRequest::WRITE,
+                                  buf,
+                                  sizeof(buf),
+                                  nullptr,
+                                  9999,
+                                  PEER_HEALTHY,
+                                  0x90000,
+                                  0x1,
+                                  healthy_req,
+                                  0,
+                                  0,
+                                  false}) == NIXL_SUCCESS,
+                "enqueue fresh healthy entry behind expired run");
+    rail.setEagainTimeout(std::chrono::milliseconds(0));
+
+    // Step 3: Single tick must cap expired processing at phase1_budget (kPhase1Cap) and still post
+    // the fresh healthy entry in Phase 2 on that very same tick.
+    TEST_ASSERT(rail.drainPostQueue() == NIXL_SUCCESS, "single tick over expired run + healthy");
+    TEST_ASSERT(expired_callbacks.load() == kPhase1Cap,
+                "single tick charges expired entries against phase1_budget");
+    TEST_ASSERT(rail.getDeferredPostCount() == kExpiredCount - kPhase1Cap,
+                "remaining expired entries stay deferred for later ticks");
+    TEST_ASSERT(g_mock.posted_writes.size() == 1 && g_mock.posted_writes[0].first == PEER_HEALTHY,
+                "fresh healthy entry posted in Phase 2 on the same tick");
+
+    // Step 4: Drain remaining expired entries cleanly across subsequent ticks.
+    for (int tick = 0; tick < 8 && rail.getDeferredPostCount() > 0; ++tick) {
+        TEST_ASSERT(rail.drainPostQueue() == NIXL_SUCCESS, "drain remaining expired entries");
+    }
+    TEST_ASSERT(rail.getDeferredPostCount() == 0, "all expired entries drained");
+    TEST_ASSERT(expired_callbacks.load() == kExpiredCount, "all expired callbacks invoked");
+
+    rail.releaseRequest(healthy_req);
+    return 0;
+}
+
 int
 main() {
     NIXL_INFO << "Running rail_eagain_timeout_test";
@@ -1183,6 +1276,9 @@ main() {
         return 1;
     }
     if (testDrainPostQueueFairRotationPreventsRecoveredPeerStarvation() != 0) {
+        return 1;
+    }
+    if (runWithFreshRail(testDrainPostQueueExpiredRunRespectsBudget, false) != 0) {
         return 1;
     }
     if (testConfigParamAndDestructorDrain() != 0) {

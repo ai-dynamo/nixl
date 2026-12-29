@@ -1603,6 +1603,9 @@ nixlLibfabricRail::drainPostQueue() {
 
         auto &peer_q = peer_it->second;
         while (!peer_q.empty() && post_attempts < phase1_budget) {
+            // Charge every processed deferred entry (including expired and CUDA-failed entries)
+            // against phase1_budget so one peer cannot monopolize a tick or starve Phase 2.
+            ++post_attempts;
             DeferredPostEntry &entry = peer_q.front();
             const auto now = std::chrono::steady_clock::now();
             if (eagain_timeout.count() == 0 || (now - entry.first_eagain) >= eagain_timeout) {
@@ -1624,8 +1627,6 @@ nixlLibfabricRail::drainPostQueue() {
                 --deferred_post_count_;
                 continue;
             }
-
-            ++post_attempts;
             // Deferred posts have FI_MORE stripped so they never leave a partial batch unflushed.
             entry.pr.fi_flags &= ~static_cast<uint64_t>(FI_MORE);
             const int ret = tryPostOneDeferred(entry.pr);
@@ -1755,7 +1756,9 @@ nixlLibfabricRail::postWrite(const void *local_buffer,
     while (true) {
         {
             const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
-            ret = fi_writemsg(endpoint, &msg, fi_flags | FI_REMOTE_CQ_DATA);
+            const uint64_t effective_flags =
+                (fi_flags & ~static_cast<uint64_t>(FI_MORE)) | FI_REMOTE_CQ_DATA;
+            ret = fi_writemsg(endpoint, &msg, effective_flags);
         }
 
         if (ret == 0) {
@@ -1853,7 +1856,13 @@ nixlLibfabricRail::postWriteBatch(const nixlLibfabricPostRequest *writes,
         msg.context = &write.req->ctx;
         msg.data = write.immediate_data;
 
-        const int ret = fi_writemsg(endpoint, &msg, write.fi_flags | FI_REMOTE_CQ_DATA);
+        // Strip FI_MORE on direct batched writes: with bounded -FI_EAGAIN deadlines (or mid-batch
+        // errors), a failing entry can return early after an accepted prefix without a terminating
+        // write, and libfabric provides no portable flush op to submit buffered FI_MORE prefixes.
+        // Single-ep_mutex_ batching across the write group is still preserved.
+        const uint64_t effective_flags =
+            (write.fi_flags & ~static_cast<uint64_t>(FI_MORE)) | FI_REMOTE_CQ_DATA;
+        const int ret = fi_writemsg(endpoint, &msg, effective_flags);
         if (ret == 0) {
             NIXL_TRACE << "RDMA write " << posted_out << "/" << count << " posted on rail "
                        << rail_id

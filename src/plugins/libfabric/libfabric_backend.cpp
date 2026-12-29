@@ -1581,6 +1581,9 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
         static_cast<size_t>(desc_count) >= post_split_batch_size_;
 
     if (!use_post_pool) {
+        // allow_fi_more=true enables single-lock nixlLibfabricWriteBatch grouping on the serial
+        // path; postWriteBatch() and drainPostQueue() strip FI_MORE so bounded -FI_EAGAIN timeouts
+        // or mid-batch errors never leave an accepted prefix stranded in provider buffers.
         submit_status = postXferDescriptors(op_type,
                                             local,
                                             remote,
