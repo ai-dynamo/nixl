@@ -92,11 +92,12 @@ failLane(GpunetioDeviceLane *lane) {
 }
 
 __device__ inline void
-unlockLane(GpunetioDeviceLane *lane) {
+unlockLane(GpunetioDeviceLane *lane, bool tail_published = true) {
     const uint32_t phase = lane->failed ?
         gpunetio_lane_phase_failed :
         (lane->next_retire == lane->active_ticket ? gpunetio_lane_phase_idle :
-                                                    gpunetio_lane_phase_posted);
+         (tail_published ? gpunetio_lane_phase_posted :
+                           gpunetio_lane_phase_posted_unpublished));
     deviceAtomic(lane->phase).store(phase, cuda::memory_order_release);
 }
 
@@ -425,7 +426,8 @@ submit(const memViewElem &local,
         if (previous == gpunetio_lane_phase_posting) {
             return NIXL_ERR_NOT_ALLOWED; // A readSession owns the lane until finish().
         }
-        if ((previous == gpunetio_lane_phase_idle || previous == gpunetio_lane_phase_posted) &&
+        if ((previous == gpunetio_lane_phase_idle || previous == gpunetio_lane_phase_posted ||
+             previous == gpunetio_lane_phase_posted_unpublished) &&
             phase.compare_exchange_weak(previous,
                                         gpunetio_lane_phase_scalar,
                                         cuda::memory_order_acquire,
@@ -434,7 +436,10 @@ submit(const memViewElem &local,
             const auto result = blue_flame ?
                 submitLocked<op, true>(lane, qp, la, le.key, ra, re.key, bytes, flags, status) :
                 submitLocked<op, false>(lane, qp, la, le.key, ra, re.key, bytes, flags, status);
-            unlockLane(lane);
+            const bool published = blue_flame || !(flags & nixl::gpu::flags::defer);
+            unlockLane(lane,
+                       result == NIXL_IN_PROG ? published :
+                                                previous == gpunetio_lane_phase_posted);
             return result;
         }
     }
@@ -460,11 +465,9 @@ pollStatus(xferStatusH &status) {
     auto phase = deviceAtomic(lane->phase);
     // Only a POSTED lane has requests to retire: exchange it directly. A failed exchange
     // returns the phase, with the same acquire as a load.
-    uint32_t previous = gpunetio_lane_phase_posted;
-    if (!phase.compare_exchange_strong(previous,
-                                       gpunetio_lane_phase_scalar,
-                                       cuda::memory_order_acquire,
-                                       cuda::memory_order_acquire)) {
+    uint32_t previous = phase.load(cuda::memory_order_acquire);
+    bool need_publish = false;
+    for (;;) {
         if (previous == gpunetio_lane_phase_failed) {
             // Acquiring FAILED also acquires the successfully checked prefix before the error.
             const auto result =
@@ -474,16 +477,38 @@ pollStatus(xferStatusH &status) {
             payload->cached_status = result;
             return result;
         }
-        return NIXL_IN_PROG;
+        if (previous != gpunetio_lane_phase_posted &&
+            previous != gpunetio_lane_phase_posted_unpublished) {
+            return NIXL_IN_PROG;
+        }
+        need_publish = previous == gpunetio_lane_phase_posted_unpublished;
+        if (phase.compare_exchange_weak(previous,
+                                        gpunetio_lane_phase_scalar,
+                                        cuda::memory_order_acquire,
+                                        cuda::memory_order_acquire)) {
+            break;
+        }
     }
     // Retire every completed CQE, not only this request's, so other pollers resolve
     // on the lock-free fast path. A failure after this request keeps its success.
     if (blue_flame) {
         publish<true>(lane, qp);
-        progress<true>(lane, qp, lane->active_ticket);
-    } else {
+    } else if (need_publish) {
         publish<false>(lane, qp);
-        progress<false>(lane, qp, lane->active_ticket);
+    }
+    // Stay on the lane for a bounded spin so short waits do not pay a lane
+    // acquire/release per CQ poll, while other producers still get a turn.
+    constexpr int maxSpins = 64;
+#pragma unroll 1
+    for (int spin = 0; spin < maxSpins; ++spin) {
+        if (blue_flame) {
+            progress<true>(lane, qp, lane->active_ticket);
+        } else {
+            progress<false>(lane, qp, lane->active_ticket);
+        }
+        if (payload->ticket < lane->next_retire || lane->failed) {
+            break;
+        }
     }
     nixl_status_t result = NIXL_IN_PROG;
     if (payload->ticket < lane->next_retire) {
@@ -492,7 +517,7 @@ pollStatus(xferStatusH &status) {
         result = NIXL_ERR_BACKEND;
     }
     payload->cached_status = result;
-    unlockLane(lane);
+    unlockLane(lane, true);
     return result;
 }
 

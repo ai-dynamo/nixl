@@ -708,9 +708,14 @@ main(int argc, char **argv) {
         for (size_t i = 0; i < totalSize; ++i) {
             source_expected[i] = uint8_t((i * 37 + 11) & 0xff);
         }
+        check(cudaSetDevice(source_gpu), "select source GPU before source copy");
+        check(cudaDeviceSetLimit(cudaLimitStackSize, 32768),
+              "raise device stack size on source GPU");
         check(cudaMemcpy(host.source, source_expected.data(), totalSize, cudaMemcpyHostToDevice),
               "initialize source");
+        check(cudaSetDevice(target_gpu), "select target GPU before target poison");
         check(cudaMemset(host.target, poison, totalSize), "poison target");
+        check(cudaSetDevice(source_gpu), "select source GPU for writer kernels");
 
         auto launchScalar = [&]() {
             runKernel(scalarKernel, host.local_view, host.remote_view, host.remote_view2, error);

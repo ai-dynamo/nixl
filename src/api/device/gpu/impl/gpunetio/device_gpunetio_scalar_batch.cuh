@@ -12,7 +12,14 @@
 
 namespace nixl::gpu {
 
-/** Batch publication policy for putBatch(). */
+/**
+ * Batch publication policy for putBatch().
+ *
+ * A manual or auto batch that has unpublished puts holds the channel lane until a publish
+ * (auto threshold/queue pressure) or flushBatch() releases it. The batch owner must then
+ * flush before another producer uses that channel and before polling any status from the
+ * batch; publish from the same producer that posted the batch. A batch is single-producer.
+ */
 struct PutBatchState {
     // 0: publish every put, 1: publish only on flushBatch() or queue pressure,
     // 2: publish every threshold puts and on flushBatch() or queue pressure.
@@ -22,6 +29,30 @@ struct PutBatchState {
     uint64_t doorbells = 0;
     // Set internally on the first accepted put; a batch belongs to one channel lane.
     void *lane = nullptr;
+    // Resolved view/element cache for repeated puts from the same immutable views.
+    // Cleared automatically when a call names a different view handle or element.
+    const void *local_view = nullptr;
+    const void *remote_view = nullptr;
+    const void *local_elems = nullptr;
+    const void *remote_elems = nullptr;
+    uint64_t local_count = 0;
+    uint64_t remote_count = 0;
+    uint64_t context_cookie = 0;
+    uint32_t channel_count = 0;
+    void *channels = nullptr;
+    uint64_t local_index = ~uint64_t{0};
+    uint64_t local_base = 0;
+    uint64_t local_length = 0;
+    uint32_t local_key = 0;
+    uint64_t remote_index = ~uint64_t{0};
+    uint64_t remote_base = 0;
+    uint64_t remote_length = 0;
+    uint32_t remote_key = 0;
+    // Bound lane state, filled after the first accepted put on this batch.
+    void *qp = nullptr;
+    uint32_t capacity = 0;
+    uint32_t phase_hint = 0;
+    uint32_t lane_held = 0;
 };
 
 inline constexpr uint32_t put_batch_immediate = 0;
@@ -37,6 +68,10 @@ putScalar(T value,
           uint64_t flags = 0,
           xferStatusH *xfer_status = nullptr);
 
+/**
+ * Queue one RDMA WRITE into a lane-owned batch. Manual/auto pending puts keep the lane held
+ * until publish/flushBatch(); immediate publishes each put and releases the lane.
+ */
 template<exec_mode_t mode = exec_mode_t::DYNAMIC>
 __device__ nixl_status_t
 putBatch(const memViewElem &src,
@@ -47,6 +82,7 @@ putBatch(const memViewElem &src,
          uint64_t flags = 0,
          xferStatusH *xfer_status = nullptr);
 
+/** Publish pending puts and release a lane held by @p batch. */
 template<exec_mode_t mode = exec_mode_t::DYNAMIC>
 __device__ nixl_status_t
 flushBatch(const memViewElem &remote, unsigned channel_id, PutBatchState &batch);
@@ -149,23 +185,38 @@ namespace scalar_batch_detail {
     }
 
     __device__ inline nixl_status_t
-    acquireLane(GpunetioDeviceLane *lane, doca_gpu_dev_verbs_qp **qp_out, uint32_t *capacity_out) {
+    acquireLane(GpunetioDeviceLane *lane,
+                doca_gpu_dev_verbs_qp **qp_out,
+                uint32_t *capacity_out,
+                doca_gpu_dev_verbs_qp *cached_qp = nullptr,
+                uint32_t cached_capacity = 0,
+                uint32_t expected_hint = gpunetio_lane_phase_posted) {
         auto phase = deviceAtomic(lane->phase);
+        uint32_t previous = expected_hint;
         for (;;) {
-            uint32_t previous = phase.load(cuda::memory_order_acquire);
             if (previous == gpunetio_lane_phase_failed) {
                 return NIXL_ERR_BACKEND;
             }
             if (previous == gpunetio_lane_phase_posting) {
                 return NIXL_ERR_NOT_ALLOWED;
             }
-            if ((previous == gpunetio_lane_phase_idle || previous == gpunetio_lane_phase_posted) &&
+            if ((previous == gpunetio_lane_phase_idle ||
+                 previous == gpunetio_lane_phase_posted ||
+                 previous == gpunetio_lane_phase_posted_unpublished) &&
                 phase.compare_exchange_weak(previous,
                                             gpunetio_lane_phase_scalar,
                                             cuda::memory_order_acquire,
                                             cuda::memory_order_acquire)) {
                 break;
             }
+            if (previous == gpunetio_lane_phase_scalar) {
+                previous = phase.load(cuda::memory_order_acquire);
+            }
+        }
+        if (cached_qp) {
+            *qp_out = cached_qp;
+            *capacity_out = cached_capacity;
+            return NIXL_SUCCESS;
         }
         if (lane->failed) {
             unlockLane(lane);
@@ -471,10 +522,46 @@ namespace scalar_batch_detail {
                 publishLocked(lane_ptr, qp);
             }
             storeStatus(status, lane_ptr, base + num_wqes - 1);
-            unlockLane(lane_ptr);
+            unlockLane(lane_ptr, blue_flame || !(flags & nixl::gpu::flags::defer));
         }
         __syncwarp();
         return NIXL_IN_PROG;
+    }
+
+    template<exec_mode_t mode>
+    __device__ inline nixl_status_t
+    resolveBatchElem(const memViewElem &elem,
+                     uint32_t role,
+                     size_t bytes,
+                     uint64_t count,
+                     const GpunetioViewElem *elems,
+                     uint64_t *cached_index,
+                     uint64_t *cached_base,
+                     uint64_t *cached_length,
+                     uint32_t *cached_key,
+                     uint64_t *address,
+                     uint32_t *key) {
+        if (elem.index >= count) {
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        if (elem.index != *cached_index) {
+            const GpunetioViewElem el = elems[elem.index];
+            const uint32_t expected_slot = role == gpunetio_device_view_role_local ?
+                gpunetio_local_peer_slot :
+                gpunetio_remote_peer_slot;
+            if (!el.valid || el.peer_slot != expected_slot) {
+                return NIXL_ERR_INVALID_PARAM;
+            }
+            *cached_index = elem.index;
+            *cached_base = el.base;
+            *cached_length = el.length;
+            *cached_key = el.key;
+        }
+        if (!rangeIsValid(*cached_base, *cached_length, elem.offset, bytes, address)) {
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        *key = *cached_key;
+        return NIXL_SUCCESS;
     }
 
     template<exec_mode_t mode>
@@ -483,36 +570,76 @@ namespace scalar_batch_detail {
                  const memViewElem &dst,
                  size_t bytes,
                  unsigned channel_id,
+                 PutBatchState &batch,
                  uint64_t *laddr,
                  uint32_t *lkey,
                  uint64_t *raddr,
                  uint32_t *rkey,
                  GpunetioDeviceLane **lane_out) {
-        const auto *lview = static_cast<const GpunetioDeviceView *>(nullptr);
-        const auto *rview = static_cast<const GpunetioDeviceView *>(nullptr);
-        nixl_status_t rc = unwrapView<mode>(src, gpunetio_device_view_role_local, &lview);
-        if (rc != NIXL_SUCCESS) {
-            return rc;
+        const bool cache_hit = batch.local_view != nullptr &&
+            batch.local_view == src.mvh && batch.remote_view == dst.mvh;
+        if (!cache_hit) {
+            const auto *lview = static_cast<const GpunetioDeviceView *>(nullptr);
+            const auto *rview = static_cast<const GpunetioDeviceView *>(nullptr);
+            nixl_status_t rc = unwrapView<mode>(src, gpunetio_device_view_role_local, &lview);
+            if (rc != NIXL_SUCCESS) {
+                return rc;
+            }
+            rc = unwrapView<mode>(dst, gpunetio_device_view_role_remote, &rview);
+            if (rc != NIXL_SUCCESS) {
+                return rc;
+            }
+            const GpunetioDeviceView lv = standardView(*lview);
+            const GpunetioDeviceView rv = standardView(*rview);
+            if (lv.context_cookie != rv.context_cookie || lv.execution_gpu != rv.execution_gpu ||
+                lv.channels != rv.channels || channel_id >= rv.channel_count) {
+                return NIXL_ERR_INVALID_PARAM;
+            }
+            batch.local_view = src.mvh;
+            batch.remote_view = dst.mvh;
+            batch.local_elems = lv.elems;
+            batch.remote_elems = rv.elems;
+            batch.local_count = lv.count;
+            batch.remote_count = rv.count;
+            batch.context_cookie = lv.context_cookie;
+            batch.channel_count = rv.channel_count;
+            batch.channels = rv.channels;
+            batch.local_index = ~uint64_t{0};
+            batch.remote_index = ~uint64_t{0};
         }
-        rc = unwrapView<mode>(dst, gpunetio_device_view_role_remote, &rview);
-        if (rc != NIXL_SUCCESS) {
-            return rc;
-        }
-        const GpunetioDeviceView lv = standardView(*lview);
-        const GpunetioDeviceView rv = standardView(*rview);
-        if (lv.context_cookie != rv.context_cookie || lv.execution_gpu != rv.execution_gpu ||
-            lv.channels != rv.channels || channel_id >= rv.channel_count) {
+        if (channel_id >= batch.channel_count) {
             return NIXL_ERR_INVALID_PARAM;
         }
-        rc = resolveElem(lview, src, gpunetio_device_view_role_local, bytes, laddr, lkey);
+        nixl_status_t rc = resolveBatchElem<mode>(src,
+                                                  gpunetio_device_view_role_local,
+                                                  bytes,
+                                                  batch.local_count,
+                                                  static_cast<const GpunetioViewElem *>(
+                                                      batch.local_elems),
+                                                  &batch.local_index,
+                                                  &batch.local_base,
+                                                  &batch.local_length,
+                                                  &batch.local_key,
+                                                  laddr,
+                                                  lkey);
         if (rc != NIXL_SUCCESS) {
             return rc;
         }
-        rc = resolveElem(rview, dst, gpunetio_device_view_role_remote, bytes, raddr, rkey);
+        rc = resolveBatchElem<mode>(dst,
+                                    gpunetio_device_view_role_remote,
+                                    bytes,
+                                    batch.remote_count,
+                                    static_cast<const GpunetioViewElem *>(batch.remote_elems),
+                                    &batch.remote_index,
+                                    &batch.remote_base,
+                                    &batch.remote_length,
+                                    &batch.remote_key,
+                                    raddr,
+                                    rkey);
         if (rc != NIXL_SUCCESS) {
             return rc;
         }
-        *lane_out = rv.channels + channel_id;
+        *lane_out = static_cast<GpunetioDeviceLane *>(batch.channels) + channel_id;
         return NIXL_SUCCESS;
     }
 
@@ -538,28 +665,37 @@ namespace scalar_batch_detail {
         uint32_t lkey = 0;
         uint32_t rkey = 0;
         GpunetioDeviceLane *lane = nullptr;
-        rc = resolveViews<mode>(src, dst, bytes, channel_id, &laddr, &lkey, &raddr, &rkey, &lane);
+        rc = resolveViews<mode>(src, dst, bytes, channel_id, batch, &laddr, &lkey, &raddr, &rkey, &lane);
         if (rc != NIXL_SUCCESS) {
             return rc;
-        }
-        if (lane->blue_flame) {
-            return NIXL_ERR_NOT_SUPPORTED;
         }
         if (batch.lane && batch.lane != lane) {
             return NIXL_ERR_INVALID_PARAM;
         }
+        if (!batch.qp && lane->blue_flame) {
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
         doca_gpu_dev_verbs_qp *qp = nullptr;
         uint32_t capacity = 0;
-        rc = acquireLane(lane, &qp, &capacity);
-        if (rc != NIXL_SUCCESS) {
-            return rc;
-        }
-        if (lane->blue_flame) {
-            unlockLane(lane);
-            return NIXL_ERR_NOT_SUPPORTED;
+        if (!batch.lane_held) {
+            rc = acquireLane(lane,
+                             &qp,
+                             &capacity,
+                             static_cast<doca_gpu_dev_verbs_qp *>(batch.qp),
+                             batch.capacity,
+                             batch.phase_hint);
+            if (rc != NIXL_SUCCESS) {
+                return rc;
+            }
+            batch.qp = qp;
+            batch.capacity = capacity;
+        } else {
+            qp = static_cast<doca_gpu_dev_verbs_qp *>(batch.qp);
+            capacity = batch.capacity;
         }
         if (lane->generation == ~uint64_t{0} || lane->active_ticket == ~uint64_t{0}) {
             unlockLane(lane);
+            batch.lane_held = 0;
             return NIXL_ERR_BACKEND;
         }
         if (lane->active_ticket - lane->next_retire + 1 > uint64_t(capacity) - 1) {
@@ -570,6 +706,7 @@ namespace scalar_batch_detail {
             }
             if (rc != NIXL_SUCCESS) {
                 unlockLane(lane);
+                batch.lane_held = 0;
                 return rc;
             }
         }
@@ -597,22 +734,37 @@ namespace scalar_batch_detail {
         doca_gpu_dev_verbs_mark_wqes_ready<owned_qp_mode>(qp, ticket, ticket);
         lane->active_ticket = ticket + 1;
         ++lane->generation;
+        bool tail_published = false;
         if (batch.mode == put_batch_immediate) {
             publishLocked(lane, qp);
             ++batch.doorbells;
+            tail_published = true;
         } else {
             ++batch.pending;
             if (batch.mode == put_batch_auto && batch.pending >= batch.threshold) {
                 publishLocked(lane, qp);
                 ++batch.doorbells;
                 batch.pending = 0;
+                tail_published = true;
             }
         }
         if (!batch.lane) {
             batch.lane = lane;
         }
+        const bool keep_held = batch.mode != put_batch_immediate && !tail_published;
         storeStatus(status, lane, ticket);
-        unlockLane(lane);
+        if (keep_held) {
+            batch.lane_held = 1;
+            batch.phase_hint = gpunetio_lane_phase_scalar;
+        } else {
+            batch.lane_held = 0;
+            unlockLane(lane, tail_published);
+            batch.phase_hint = lane->failed ?
+                gpunetio_lane_phase_failed :
+                (lane->next_retire == lane->active_ticket ? gpunetio_lane_phase_idle :
+                 (tail_published ? gpunetio_lane_phase_posted :
+                                   gpunetio_lane_phase_posted_unpublished));
+        }
         return NIXL_IN_PROG;
     }
 
@@ -637,20 +789,32 @@ namespace scalar_batch_detail {
         }
         doca_gpu_dev_verbs_qp *qp = nullptr;
         uint32_t capacity = 0;
-        rc = acquireLane(lane, &qp, &capacity);
+        if (batch.lane_held) {
+            qp = static_cast<doca_gpu_dev_verbs_qp *>(batch.qp);
+            if (batch.pending) {
+                publishLocked(lane, qp);
+                ++batch.doorbells;
+                batch.pending = 0;
+            }
+            batch.lane_held = 0;
+            unlockLane(lane, true);
+            return NIXL_SUCCESS;
+        }
+        rc = acquireLane(lane,
+                         &qp,
+                         &capacity,
+                         static_cast<doca_gpu_dev_verbs_qp *>(batch.qp),
+                         batch.capacity,
+                         batch.phase_hint);
         if (rc != NIXL_SUCCESS) {
             return rc;
-        }
-        if (lane->blue_flame) {
-            unlockLane(lane);
-            return NIXL_ERR_NOT_SUPPORTED;
         }
         if (batch.pending) {
             publishLocked(lane, qp);
             ++batch.doorbells;
             batch.pending = 0;
         }
-        unlockLane(lane);
+        unlockLane(lane, true);
         return NIXL_SUCCESS;
     }
 

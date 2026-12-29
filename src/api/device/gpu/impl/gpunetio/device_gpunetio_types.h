@@ -31,6 +31,8 @@ constexpr uint32_t gpunetio_lane_phase_posting = 1;
 constexpr uint32_t gpunetio_lane_phase_posted = 2;
 constexpr uint32_t gpunetio_lane_phase_failed = 3;
 constexpr uint32_t gpunetio_lane_phase_scalar = 4;
+// Tail WQEs have been enqueued with flags::defer or a manual batch and still need a doorbell.
+constexpr uint32_t gpunetio_lane_phase_posted_unpublished = 5;
 
 struct alignas(16) GpunetioDeviceLane {
     doca_gpu_dev_verbs_qp *qp;

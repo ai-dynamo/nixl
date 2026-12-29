@@ -190,10 +190,15 @@ kernel_read(doca_gpu_dev_verbs_qp *qp,
         xferReqRing[pos].last_wqe = last_wqe_idx;
         nixl_gpunetio_dev_publish_data(gpu_state, pos);
         if (wait_for_completion) {
-            while (nixl_gpunetio_dev_load_host_state(gpu_state->control) == 0U &&
-                   doca_gpu_dev_verbs_atomic_read<uint64_t,
+            uint32_t polls = 0;
+            while (doca_gpu_dev_verbs_atomic_read<uint64_t,
                                                   DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(
-                       &cq->cqe_ci) <= completion_wqe) {}
+                       &cq->cqe_ci) <= completion_wqe) {
+                if (((polls++) & 1023U) == 0U &&
+                    nixl_gpunetio_dev_load_host_state(gpu_state->control) != 0U) {
+                    break;
+                }
+            }
             if (doca_gpu_dev_verbs_atomic_read<uint64_t,
                                                DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU>(
                     &cq->cqe_ci) > completion_wqe) {
@@ -217,7 +222,8 @@ nixl_gpunetio_dev_write_chunk(doca_gpu_dev_verbs_qp *qp,
                               struct docaSlotDesc *xferReqRing,
                               docaGpuState *gpu_state,
                               docaHostState *host_state,
-                              uint32_t pos) {
+                              uint32_t pos,
+                              bool publish_completion = true) {
     uint64_t wqe_idx = 0;
     doca_gpu_dev_verbs_wqe *wqe_ptr;
     enum doca_gpu_dev_verbs_wqe_ctrl_flags cflag = DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE;
@@ -292,7 +298,9 @@ nixl_gpunetio_dev_write_chunk(doca_gpu_dev_verbs_qp *qp,
         doca_gpu_dev_verbs_mark_wqes_ready(qp, base_wqe_idx, last_wqe_idx);
         doca_gpu_dev_verbs_submit(qp, last_wqe_idx + 1);
         xferReqRing[pos].last_wqe = last_wqe_idx;
-        nixl_gpunetio_dev_publish_data(gpu_state, pos);
+        if (publish_completion) {
+            nixl_gpunetio_dev_publish_data(gpu_state, pos);
+        }
     }
 
 #if ENABLE_DEBUG == 1
@@ -311,7 +319,41 @@ kernel_write(doca_gpu_dev_verbs_qp *qp,
              docaGpuState *gpu_state,
              docaHostState *host_state,
              uint32_t pos) {
-    nixl_gpunetio_dev_write_chunk(qp, xferReqRing, gpu_state, host_state, pos);
+    if (xferReqRing == nullptr) {
+        return;
+    }
+    const bool direct_complete = xferReqRing[pos].has_notif_msg_idx == DOCA_NOTIF_NULL;
+    if (!direct_complete) {
+        nixl_gpunetio_dev_write_chunk(qp, xferReqRing, gpu_state, host_state, pos, true);
+        return;
+    }
+    // Without a notification the launch itself waits for the completion and publishes
+    // the slot, so the resident progress kernel does not need to poll this request.
+    nixl_gpunetio_dev_write_chunk(qp, xferReqRing, gpu_state, host_state, pos, false);
+    if (threadIdx.x == 0) {
+        const uint64_t completion_wqe = xferReqRing[pos].last_wqe;
+        doca_gpu_dev_verbs_cq *const cq = doca_gpu_dev_verbs_qp_get_cq_sq(qp);
+        int poll_status = EBUSY;
+        uint32_t polls = 0;
+        for (;;) {
+            poll_status = nixl_gpunetio_dev_poll_one_cq_at<
+                DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
+                DOCA_GPUNETIO_VERBS_QP_SQ>(cq, completion_wqe);
+            if (poll_status != EBUSY) {
+                break;
+            }
+            if (((++polls) & 1023U) == 0U &&
+                nixl_gpunetio_dev_load_host_state(gpu_state->control) != 0U) {
+                break;
+            }
+        }
+        if (poll_status == 0) {
+            nixl_gpunetio_dev_finish_request(
+                gpu_state, host_state, pos, DOCA_XFER_STATE_COMPLETE);
+        } else {
+            nixl_gpunetio_dev_fail_request(gpu_state, host_state, pos);
+        }
+    }
 }
 
 __global__ void
@@ -372,7 +414,19 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
     if (blockIdx.x == 0) {
         static_assert(DOCA_XFER_REQ_MAX == 32, "One warp owns the data request slots");
         const uint32_t pos = threadIdx.x;
-        while (__all_sync(0xffffffffU, nixl_gpunetio_dev_keep_progressing(gpu_state))) {
+        uint32_t polls = 0;
+        for (;;) {
+            // Host-mapped control reads cross PCIe; poll them sparsely instead of every slot poll.
+            if ((polls++ & 1023U) == 0U) {
+                uint32_t keep = 1;
+                if (threadIdx.x == 0) {
+                    keep = nixl_gpunetio_dev_keep_progressing(gpu_state) ? 1U : 0U;
+                }
+                keep = __shfl_sync(0xffffffffU, keep, 0);
+                if (keep == 0U) {
+                    break;
+                }
+            }
             // Every polling lane acquires the descriptor's publication, including last_wqe.
             const uint32_t active =
                 cuda::atomic_ref<uint32_t, cuda::thread_scope_device>(gpu_state->inflight)
@@ -444,7 +498,8 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
 
     // Receive notif: fill recv in new queue and progress queue
     if (blockIdx.x == 1) {
-        while (nixl_gpunetio_dev_keep_progressing(gpu_state)) {
+        uint32_t polls = 0;
+        while ((polls++ & 1023U) != 0U || nixl_gpunetio_dev_keep_progressing(gpu_state)) {
             // Check received notifications
             if (DOCA_GPUNETIO_VOLATILE(notif_progress->qp_gpu) != nullptr) {
                 // Each peer's notification QP has its own RQ CQ: poll that CQ's next CQE.
@@ -521,7 +576,8 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
 
     // Send standalone notifications
     if (blockIdx.x == 2) {
-        while (nixl_gpunetio_dev_keep_progressing(gpu_state)) {
+        uint32_t polls = 0;
+        while ((polls++ & 1023U) != 0U || nixl_gpunetio_dev_keep_progressing(gpu_state)) {
             if (DOCA_GPUNETIO_VOLATILE(notif_send_gpu->qp_gpu) != nullptr) {
                 doca_gpu_dev_verbs_send(
                     notif_send_gpu->qp_gpu,
