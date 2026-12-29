@@ -11,8 +11,7 @@
 #
 # Key Components:
 # - Job Configuration: Defines timeout, failure behavior, and server resources
-# - Docker Images: Shared EP base + build_helper (nixl-ci-dl-gpu-ep-base and
-#                  build_helper_dl_ep)
+# - Docker Images: Shared EP base (nixl-ci-dl-gpu-ep-base) + build_helper
 # - Matrix Axes: aarch64 (UCX version from the UCX_VER job parameter)
 # - Run Steps: build PR image with BUILD_NIXL_EP=true, allocate Slurm, run
 #              .gitlab/test_ep.sh (nixl_ep native elastic.py and vLLM+nixl_ep tests on 4 GPUs)
@@ -107,7 +106,7 @@ runs_on_dockers:
 
   - {
      file: '.ci/dockerfiles/Dockerfile.build_helper',
-     name: 'build_helper_dl_ep',
+     name: 'build_helper',
      arch: "aarch64",
      tag: "${CI_IMAGE_TAG}",
      build_args: '--build-arg ARCH=${arch}'
@@ -131,7 +130,7 @@ taskName: "${name}/${arch}/${axis_index}"
 
 steps:
   - name: Compiling NIXL EP Docker Image for VR
-    containerSelector: "{name: 'build_helper_dl_ep'}"
+    containerSelector: "{name: 'build_helper'}"
     stage: build
     credentialsId:
       - 'svc-nixl-il-artifactory-token'

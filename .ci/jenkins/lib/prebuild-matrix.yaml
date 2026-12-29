@@ -51,7 +51,7 @@ pipeline_on_image_build:
     write_github_gitconfig /tmp/ghconfig
 
 runs_on_dockers:
-  # nixl-ci-non-gpu
+  # nixl-ci-non-gpu; nixl-ci-cmx uses nixl-ci-non-gpu-base
   - {
      file: '.ci/dockerfiles/Dockerfile.base', name: "nixl-ci-non-gpu-base-cuda13.5", tag: "${CI_IMAGE_TAG}",
      build_args: '--build-arg BASE_IMAGE=nvcr.io/nvidia/cuda-dl-base:26.11-cuda13.5-devel-ubuntu24.04 --build-arg NIXL_INSTALL_DIR=${NIXL_INSTALL_DIR} --build-arg ARCH=${arch} --pull --no-cache --build-arg PRE_INSTALLED_NIXL_ENV=true --secret id=ghconfig,src=/tmp/ghconfig',
@@ -74,14 +74,6 @@ runs_on_dockers:
      build_args: '--build-arg NIXL_INSTALL_DIR=${NIXL_INSTALL_DIR}  --build-arg PRE_INSTALLED_UCX_ENV=true --build-arg PRE_INSTALLED_NIXL_ENV=true --build-arg ARCH=${arch} --pull --no-cache --secret id=ghconfig,src=/tmp/ghconfig',
      credentialsId: 'svc-nixl-github-read-only-token'
     }
-  - { file: '.ci/dockerfiles/Dockerfile.build_helper', name: "build_helper", tag: "${CI_IMAGE_TAG}", arch: 'x86_64' }
-
-  # nixl-ci-cmx
-  - {
-     file: '.ci/dockerfiles/Dockerfile.base', name: "nixl-ci-cmx-base", tag: "${CI_IMAGE_TAG}", arch: 'x86_64',
-     build_args: '--build-arg NIXL_INSTALL_DIR=${NIXL_INSTALL_DIR} --build-arg ARCH=${arch} --pull --no-cache --build-arg PRE_INSTALLED_NIXL_ENV=true --secret id=ghconfig,src=/tmp/ghconfig',
-     credentialsId: 'svc-nixl-github-read-only-token'
-    }
 
   # nixl-ci-dl-gpu, nixl-ci-gpu-vr
   - {
@@ -89,7 +81,6 @@ runs_on_dockers:
      build_args: '--build-arg NIXL_INSTALL_DIR=${NIXL_INSTALL_DIR} --build-arg PRE_INSTALLED_UCX_ENV=true --build-arg PRE_INSTALLED_NIXL_ENV=true --build-arg ARCH=${arch} --pull --no-cache --secret id=ghconfig,src=/tmp/ghconfig',
      credentialsId: 'svc-nixl-github-read-only-token'
     }
-  - { file: '.ci/dockerfiles/Dockerfile.build_helper', name: "build_helper_dl", tag: "${CI_IMAGE_TAG}", arch: 'aarch64', build_args: '--build-arg ARCH=${arch}' }
 
   # nixl-ci-dl-gpu-ep, nixl-ci-gpu-vr-ep
   - {
@@ -97,9 +88,9 @@ runs_on_dockers:
      build_args: '--build-arg NIXL_INSTALL_DIR=${NIXL_INSTALL_DIR} --build-arg PRE_INSTALLED_UCX_ENV=true --build-arg PRE_INSTALLED_NIXL_ENV=true --build-arg BUILD_VLLM_ELASTIC_TEST=true --build-arg VLLM_REF=v0.33.0 --build-arg ARCH=${arch} --pull --no-cache --secret id=ghconfig,src=/tmp/ghconfig',
      credentialsId: 'svc-nixl-github-read-only-token'
     }
-  - { file: '.ci/dockerfiles/Dockerfile.build_helper', name: "build_helper_dl_ep", tag: "${CI_IMAGE_TAG}", arch: 'aarch64', build_args: '--build-arg ARCH=${arch}' }
 
-  # all Slurm jobs, nixl-ci-build-wheel
+  # Helpers of the Slurm jobs and nixl-ci-build-wheel
+  - { file: '.ci/dockerfiles/Dockerfile.build_helper', name: "build_helper", tag: "${CI_IMAGE_TAG}", build_args: '--build-arg ARCH=${arch}' }
   - { file: '.ci/dockerfiles/Dockerfile.slurm_helper', name: "slurm_helper", tag: "${CI_IMAGE_TAG}", limits: '{memory: 2Gi, cpu: 1000m}', requests: '{memory: 2Gi, cpu: 1000m}' }
 
   # nixl-ci-test-sanitizers
@@ -121,7 +112,6 @@ runs_on_dockers:
      credentialsId: 'svc-nixl-github-read-only-token',
      limits: '{memory: 24Gi, cpu: 16000m}', requests: '{memory: 24Gi, cpu: 16000m}'
     }
-  - { file: '.ci/dockerfiles/Dockerfile.build_helper', name: "build-wheel-sanity-helper", tag: "${CI_IMAGE_TAG}", arch: 'x86_64' }
   - {
      file: '.ci/dockerfiles/Dockerfile.vllm-base', name: "vllm-nixl-base", tag: "${CI_IMAGE_TAG}", arch: 'x86_64',
      build_args: '--build-arg MODEL_ID=Qwen/Qwen3-8B',

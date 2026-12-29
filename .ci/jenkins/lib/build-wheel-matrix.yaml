@@ -19,7 +19,7 @@
 # =============================================================================
 # vLLM/SGLang NIXL disaggregation sanity (x86_64 only)
 # =============================================================================
-# The x86_64 branch (build-wheel-sanity-helper) builds the wheels once (reusing the cached
+# The x86_64 branch (build_helper) builds the wheels once (reusing the cached
 # wheel_base), then splits per framework: layer them onto the pinned framework base image
 # (built by the ci-demo runs_on_dockers mechanic from .ci/dockerfiles/Dockerfile.{vllm,sglang}-base)
 # then request both SLURM allocations and run a 1-prefill/1-decode NIXL
@@ -132,7 +132,7 @@ runs_on_dockers:
     }
   - {
      file: '.ci/dockerfiles/Dockerfile.build_helper',
-     name: 'build-wheel-sanity-helper',
+     name: 'build_helper',
      tag: "${CI_IMAGE_TAG}",
      arch: 'x86_64'
     }
@@ -289,7 +289,7 @@ steps:
   # to the pod's host network.
   - name: Prepare
     stage: build
-    containerSelector: "{name: 'build-wheel-sanity-helper'}"
+    containerSelector: "{name: 'build_helper'}"
     credentialsId: 'svc-nixl-il-artifactory-token'
     parallel: false
     run: |
@@ -315,7 +315,7 @@ steps:
   # only the wheel stage compiles.
   - name: Build Wheel
     stage: build
-    containerSelector: "{name: 'manylinux|build-wheel-sanity-helper'}"
+    containerSelector: "{name: 'manylinux|build_helper'}"
     credentialsId: 'svc-nixl-github-read-only-token'
     parallel: false
     run: |
@@ -346,7 +346,7 @@ steps:
   #   test:  [vLLM alloc | SGLang alloc] -> [syncs] -> [runs]     (slurm_helper)
   - name: Extract wheels
     stage: build
-    containerSelector: "{name: 'build-wheel-sanity-helper'}"
+    containerSelector: "{name: 'build_helper'}"
     parallel: false
     run: |
       set -eux
@@ -365,14 +365,14 @@ steps:
 
   - name: Build vLLM sanity image
     stage: build
-    containerSelector: "{name: 'build-wheel-sanity-helper'}"
+    containerSelector: "{name: 'build_helper'}"
     credentialsId: 'svc-nixl-il-artifactory-token'
     parallel: true
     run: .ci/scripts/build-sanity-image.sh vllm "$(pwd)/pr-wheels-${arch}"
 
   - name: Build SGLang sanity image
     stage: build
-    containerSelector: "{name: 'build-wheel-sanity-helper'}"
+    containerSelector: "{name: 'build_helper'}"
     credentialsId: 'svc-nixl-il-artifactory-token'
     parallel: true
     run: .ci/scripts/build-sanity-image.sh sglang "$(pwd)/pr-wheels-${arch}"

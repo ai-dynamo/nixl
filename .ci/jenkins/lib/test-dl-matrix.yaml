@@ -92,7 +92,7 @@ runs_on_dockers:
 
   - {
      file: '.ci/dockerfiles/Dockerfile.build_helper',
-     name: 'build_helper_dl',
+     name: 'build_helper',
      arch: "aarch64",
      tag: "${CI_IMAGE_TAG}",
      build_args: '--build-arg ARCH=${arch}'
@@ -116,7 +116,7 @@ taskName: "${name}/${arch}/${axis_index}"
 
 steps:
   - name: Compiling NIXL Docker Image for DL
-    containerSelector: "{name: 'build_helper_dl'}"
+    containerSelector: "{name: 'build_helper'}"
     stage: build
     credentialsId:
       - 'svc-nixl-il-artifactory-token'
