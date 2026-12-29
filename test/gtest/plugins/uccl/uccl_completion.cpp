@@ -53,6 +53,13 @@ TEST(UcclCompletion, FailedTransferCanBeRepostedWithoutNotifyingThePeer) {
     gtest::ScopedEnv env;
     if (!std::getenv("UCCL_P2P_TRANSPORT")) {
         env.addVar("UCCL_P2P_TRANSPORT", "tcp");
+        // UCCL validates the transport at engine creation. RDMA-only builds
+        // reject the default for this test before allocating an endpoint.
+        auto *probe = uccl_engine_create(0, false);
+        if (!probe) {
+            GTEST_SKIP() << "UCCL TCP unavailable, select a supported UCCL_P2P_TRANSPORT";
+        }
+        uccl_engine_destroy(probe);
     }
     constexpr size_t size = 512;
     auto allocate = [] {
