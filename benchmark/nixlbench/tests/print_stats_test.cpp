@@ -15,15 +15,15 @@ namespace {
 
 class FakeRT : public xferBenchRT {
 public:
-    struct Config {
+    struct InitArgs {
         int size;
         int rank;
         int reduce_status = 0;
     };
 
-    explicit FakeRT(Config config) : reduce_status_{config.reduce_status} {
-        setSize(config.size);
-        setRank(config.rank);
+    explicit FakeRT(InitArgs args) : reduce_status_{args.reduce_status} {
+        setSize(args.size);
+        setRank(args.rank);
     }
 
     int
@@ -58,7 +58,7 @@ public:
 
     int
     reduceSumDouble(double *local, double *global, int) override {
-        *global = *local;
+        *global = *local * (getSize() / 2);
         return reduce_status_;
     }
 
@@ -175,13 +175,13 @@ TEST(PrintStatsTest, JsonLine) {
 }
 
 TEST(PrintStatsTest, MoreThanTwoSgPairwiseRanksAddTheAggregateBandwidth) {
-    const auto table = writeRow(xferBenchStatsWriter::Format::TABLE, "SG", "pairwise", 2, 4);
-    EXPECT_NE(table.find("1.000000       1.000000                 1.000000            1000.0"),
+    const auto table = writeRow(xferBenchStatsWriter::Format::TABLE, "SG", "pairwise", 2, 8);
+    EXPECT_NE(table.find("1.000000       4.000000                 2.000000            1000.0"),
               std::string::npos)
         << table;
 
-    const auto json = writeRow(xferBenchStatsWriter::Format::JSON_LINES, "SG", "pairwise", 2, 4);
-    EXPECT_NE(json.find(R"("aggregate_bandwidth_gb_s":1,"network_util_pct":1,"avg_latency_us":)"),
+    const auto json = writeRow(xferBenchStatsWriter::Format::JSON_LINES, "SG", "pairwise", 2, 8);
+    EXPECT_NE(json.find(R"("aggregate_bandwidth_gb_s":4,"network_util_pct":2,"avg_latency_us":)"),
               std::string::npos)
         << json;
 }
