@@ -219,15 +219,6 @@ class nixlBackendEngine {
         // Use a handle to progress backend engine and see if a transfer is completed or not
         virtual nixl_status_t checkXfer(nixlBackendReqH* handle) const = 0;
 
-        /**
-         * Optional: append new (index, status) events and return overall status.
-         * Default returns NIXL_ERR_NOT_SUPPORTED. Track mode is stored in handle from prep/post.
-         */
-        virtual nixl_status_t
-        checkXferEvents(nixlBackendReqH *, nixl_xfer_entry_events_t &) const {
-            return NIXL_ERR_NOT_SUPPORTED;
-        }
-
         // Release the request; a non-success result must preserve the handle.
         // Core refuses release while checkXfer reports NIXL_IN_PROG; release does not cancel.
         virtual nixl_status_t releaseReqH(nixlBackendReqH* handle) const = 0;
@@ -346,6 +337,15 @@ class nixlBackendEngine {
                  nixlBackendReqH *&handle,
                  const nixl_opt_b_args_t *opt_args = nullptr) const {
             return {notImplemented(nixl_backend_capability_t::PREP_RAW_DESCS, __func__)};
+        }
+
+        /**
+         * Optional: append new (index, status) events and return overall status.
+         * Default returns NIXL_ERR_NOT_SUPPORTED. Track mode is stored in handle from prep/post.
+         */
+        virtual nixl_status_t
+        checkXferEvents(nixlBackendReqH *, nixl_xfer_entry_events_t &) const {
+            return NIXL_ERR_NOT_SUPPORTED;
         }
 };
 #endif

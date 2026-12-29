@@ -103,7 +103,6 @@ void
 throw_nixl_exception(const nixl_status_t &status) {
     switch (status) {
     case NIXL_IN_PROG:
-    case NIXL_IN_PROG_WITH_ERR:
         return; // not an error (in progress)
     case NIXL_SUCCESS:
         return; // not an error
@@ -380,7 +379,6 @@ PYBIND11_MODULE(_bindings, m) {
         .value("NIXL_ERR_REMOTE_DISCONNECT", NIXL_ERR_REMOTE_DISCONNECT)
         .value("NIXL_ERR_CANCELED", NIXL_ERR_CANCELED)
         .value("NIXL_ERR_NO_TELEMETRY", NIXL_ERR_NO_TELEMETRY)
-        .value("NIXL_IN_PROG_WITH_ERR", NIXL_IN_PROG_WITH_ERR)
         .export_values();
 
     m.attr("NIXL_XFER_TRACK_ERRORS") = py::int_(static_cast<uint32_t>(NIXL_XFER_TRACK_ERRORS));
@@ -414,6 +412,7 @@ PYBIND11_MODULE(_bindings, m) {
         "Reusable container for per-entry transfer events. "
         "Create once, pass to getXferStatus each poll to avoid allocation.")
         .def(py::init<>())
+        .def("clear", &nixl_xfer_entry_events_t::clear)
         .def("__len__", &nixl_xfer_entry_events_t::size)
         .def("__getitem__",
              [](const nixl_xfer_entry_events_t &v, size_t i) {
@@ -1112,8 +1111,14 @@ PYBIND11_MODULE(_bindings, m) {
             [](nixlAgent &agent,
                uintptr_t reqh,
                nixl_xfer_entry_events_t &events) -> nixl_status_t {
-                // Hold the GIL while appending events that Python can read.
-                return agent.getXferStatus((nixlXferReqH *)reqh, events);
+                nixl_xfer_entry_events_t batch;
+                nixl_status_t ret;
+                {
+                    py::gil_scoped_release release;
+                    ret = agent.getXferStatus((nixlXferReqH *)reqh, batch);
+                }
+                events.insert(events.end(), batch.begin(), batch.end());
+                return ret;
             },
             py::arg("reqh"),
             py::arg("events"),
@@ -1122,8 +1127,7 @@ PYBIND11_MODULE(_bindings, m) {
                 a nixl_status_t so the caller can inspect per-entry (index, status) pairs
                 even when the overall status indicates partial failure.
                 NIXL_SUCCESS: complete, no errors.
-                NIXL_IN_PROG: still running, no errors observed yet; poll again.
-                NIXL_IN_PROG_WITH_ERR: still running, but at least one entry has errored; poll again.
+                NIXL_IN_PROG: still running; poll again.
                 Other negative values indicate a transfer or polling error.
                 Requires trackFlags != 0.
             )pbdoc")

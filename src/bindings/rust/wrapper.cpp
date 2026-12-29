@@ -1763,6 +1763,9 @@ nixl_capi_xfer_entry_events_get(nixl_capi_xfer_entry_events_t events,
     }
 }
 
+static nixl_capi_status_t
+nixl_capi_status_from_nixl_status(nixl_status_t status);
+
 nixl_capi_status_t
 nixl_capi_get_xfer_status_with_events(nixl_capi_agent_t agent,
                                       nixl_capi_xfer_req_t req_hndl,
@@ -1771,23 +1774,8 @@ nixl_capi_get_xfer_status_with_events(nixl_capi_agent_t agent,
         return NIXL_CAPI_ERROR_INVALID_PARAM;
     }
     try {
-        nixl_status_t ret = agent->inner->getXferStatus(req_hndl->req, events->events);
-        if (ret == NIXL_SUCCESS) {
-            return NIXL_CAPI_SUCCESS;
-        }
-        if (ret == NIXL_IN_PROG) {
-            return NIXL_CAPI_IN_PROG;
-        }
-        if (ret == NIXL_IN_PROG_WITH_ERR) {
-            return NIXL_CAPI_IN_PROG_WITH_ERR;
-        }
-        if (ret == NIXL_ERR_INVALID_PARAM) {
-            return NIXL_CAPI_ERROR_INVALID_PARAM;
-        }
-        if (ret == NIXL_ERR_NOT_SUPPORTED) {
-            return NIXL_CAPI_ERROR_NOT_SUPPORTED;
-        }
-        return NIXL_CAPI_ERROR_BACKEND;
+        return nixl_capi_status_from_nixl_status(
+            agent->inner->getXferStatus(req_hndl->req, events->events));
     }
     catch (...) {
         return NIXL_CAPI_ERROR_BACKEND;
@@ -2273,21 +2261,20 @@ nixl_capi_status_from_nixl_status(nixl_status_t status) {
         return NIXL_CAPI_SUCCESS;
     case NIXL_IN_PROG:
         return NIXL_CAPI_IN_PROG;
-    case NIXL_IN_PROG_WITH_ERR:
-        return NIXL_CAPI_IN_PROG_WITH_ERR;
     case NIXL_ERR_NO_TELEMETRY:
         return NIXL_CAPI_ERROR_NO_TELEMETRY;
     case NIXL_ERR_INVALID_PARAM:
         return NIXL_CAPI_ERROR_INVALID_PARAM;
     case NIXL_ERR_NOT_FOUND:
         return NIXL_CAPI_ERROR_NOT_FOUND;
+    case NIXL_ERR_NOT_SUPPORTED:
+        return NIXL_CAPI_ERROR_NOT_SUPPORTED;
     case NIXL_ERR_NOT_POSTED:
     case NIXL_ERR_BACKEND:
     case NIXL_ERR_MISMATCH:
     case NIXL_ERR_NOT_ALLOWED:
     case NIXL_ERR_REPOST_ACTIVE:
     case NIXL_ERR_UNKNOWN:
-    case NIXL_ERR_NOT_SUPPORTED:
     case NIXL_ERR_REMOTE_DISCONNECT:
     case NIXL_ERR_CANCELED:
         return NIXL_CAPI_ERROR_BACKEND;

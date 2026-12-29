@@ -164,11 +164,11 @@ From a user perspective talking to the NIXL agent, the type of backend transport
 
 The plugin manager maintains API versioning of these above APIs. The check is strict equality against `NIXL_PLUGIN_API_VERSION`: a plugin reporting any other version is refused at load rather than being run against an incompatible core. There is no backward- or forward-compatibility range, so a bump requires rebuilding out-of-tree plugins. Furthermore, there can be both static and dynamic plugins, meaning being auto-loaded and/or built-in into the NIXL library directly or being loaded from disk on-demand respectively. Static plugins can provide slightly better performance at the expense of a larger application size. The API for both options are the same.
 
-Plugin API version 5 adds the `checkXferEvents` virtual method and extends
+Plugin API version 6 adds the `checkXferEvents` virtual method and extends
 `nixlBackendOptionalArgs` with `trackFlags`. The agent creates these arguments
 and passes them to the backend for the duration of each call to `prepXfer` or
 `postXfer`. Rebuild out-of-tree backends against the matching NIXL headers before
-loading them with a version 5 core. C++ applications using `nixlAgentOptionalArgs`
+loading them with a version 6 core. C++ applications using `nixlAgentOptionalArgs`
 must also rebuild against the updated headers and relink against the matching library.
 
 ## Plugin Documentation

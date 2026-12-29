@@ -374,7 +374,7 @@ class nixlAgent {
 
         /**
          * @brief Poll a request with nonzero trackFlags and append new events to events_out.
-         * @return Overall status, including NIXL_IN_PROG_WITH_ERR if an entry failed while running.
+         * @return Overall status (NIXL_IN_PROG while active, NIXL_SUCCESS or error when terminal).
          */
         nixl_status_t
         getXferStatus(nixlXferReqH *req_hndl, nixl_xfer_entry_events_t &events_out) const;

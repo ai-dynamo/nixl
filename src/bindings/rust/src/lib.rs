@@ -89,7 +89,6 @@ pub use bindings::{
     nixl_capi_status_t_NIXL_CAPI_ERROR_BACKEND as NIXL_CAPI_ERROR_BACKEND,
     nixl_capi_status_t_NIXL_CAPI_ERROR_INVALID_PARAM as NIXL_CAPI_ERROR_INVALID_PARAM,
     nixl_capi_status_t_NIXL_CAPI_IN_PROG as NIXL_CAPI_IN_PROG,
-    nixl_capi_status_t_NIXL_CAPI_IN_PROG_WITH_ERR as NIXL_CAPI_IN_PROG_WITH_ERR,
     nixl_capi_status_t_NIXL_CAPI_SUCCESS as NIXL_CAPI_SUCCESS,
     nixl_capi_status_t_NIXL_CAPI_ERROR_NO_TELEMETRY as NIXL_CAPI_ERROR_NO_TELEMETRY,
     nixl_capi_status_t_NIXL_CAPI_ERROR_NOT_FOUND as NIXL_CAPI_ERROR_NOT_FOUND,

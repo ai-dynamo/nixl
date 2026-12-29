@@ -1010,9 +1010,7 @@ class nixl_agent:
         status = self.agent.getXferStatus(handle._handle)
         if status == nixlBind.NIXL_SUCCESS:
             return "DONE"
-        elif (
-            status == nixlBind.NIXL_IN_PROG or status == nixlBind.NIXL_IN_PROG_WITH_ERR
-        ):
+        elif status == nixlBind.NIXL_IN_PROG:
             return "PROC"
         else:
             return "ERR"
@@ -1032,7 +1030,7 @@ class nixl_agent:
                created with non-zero track_flags).
         @param events Container created once (e.g. ``nixlBind.nixlXferEntryEvents()``) and reused.
         @return Raw status code (nixl_status_t), e.g. NIXL_SUCCESS, NIXL_IN_PROG,
-                NIXL_IN_PROG_WITH_ERR, or an error code.
+                or an error code.
         """
         return self.agent.getXferStatus(handle._handle, events)
 

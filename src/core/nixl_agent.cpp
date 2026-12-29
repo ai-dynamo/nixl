@@ -850,7 +850,9 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
 
     // Preserve submitted descriptor positions for per-entry completion events.
     const bool skip_desc_merge =
-        opt_args.trackFlags != 0 || (extra_params && extra_params->skipDescMerge);
+        (opt_args.trackFlags != 0 &&
+         backend->supportsCapability(nixl_backend_capability_t::XFER_EVENTS)) ||
+        (extra_params && extra_params->skipDescMerge);
     const nixlXferDescs descs(nixlIndexDescs(local_descs,
                                              remote_descs,
                                              local_indices,
@@ -1248,37 +1250,26 @@ nixlAgent::getXferStatus(nixlXferReqH *req_hndl, nixl_xfer_entry_events_t &event
 
     std::shared_lock<nixlLock> read_lock(data->lock);
     const nixl_status_t previous_status = req_hndl->status;
-    if (previous_status < 0) {
-        return previous_status;
-    }
-    if (previous_status == NIXL_IN_PROG &&
-        (!req_hndl->remoteSection || !req_hndl->remoteSection->isValid())) {
-        NIXL_ERROR_FUNC << "remote agent '" << req_hndl->remoteAgent
-                        << "' was invalidated during transfer";
-        return NIXL_ERR_NOT_FOUND;
+    if (previous_status == NIXL_ERR_NOT_POSTED) {
+        return NIXL_ERR_NOT_POSTED;
     }
 
     const nixl_status_t status =
         req_hndl->engine->checkXferEvents(req_hndl->backendHandle, events_out);
-    switch (status) {
-    case NIXL_ERR_NOT_SUPPORTED:
+    if (status == NIXL_ERR_NOT_SUPPORTED) {
         return status;
-    case NIXL_IN_PROG_WITH_ERR:
-        req_hndl->setStatus(NIXL_IN_PROG);
-        return status;
-    case NIXL_IN_PROG:
-        req_hndl->setStatus(NIXL_IN_PROG);
-        for (const auto &event : events_out) {
-            if (event.status < 0) {
-                return NIXL_IN_PROG_WITH_ERR;
-            }
-        }
-        return status;
-    default:
-        break;
     }
-    if (status != previous_status) {
+
+    if (previous_status == NIXL_IN_PROG && status != NIXL_IN_PROG) {
         req_hndl->setStatus(status);
+        if (status < 0) {
+            if (status == NIXL_ERR_REMOTE_DISCONNECT) {
+                data->addErrorTelemetry(NIXL_ERR_REMOTE_DISCONNECT);
+                return NIXL_ERR_REMOTE_DISCONNECT;
+            }
+            NIXL_ERROR_FUNC << "backend '" << req_hndl->engine->getType()
+                            << "' returned error status " << status;
+        }
         if (data->telemetry_) {
             if (status == NIXL_SUCCESS) {
                 req_hndl->updateRequestStats(data->telemetry_.get(), NIXL_TELEMETRY_FINISH);
@@ -1287,7 +1278,8 @@ nixlAgent::getXferStatus(nixlXferReqH *req_hndl, nixl_xfer_entry_events_t &event
             }
         }
     }
-    return status;
+
+    return req_hndl->status;
 }
 
 nixl_status_t

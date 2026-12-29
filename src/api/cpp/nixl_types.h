@@ -22,7 +22,6 @@
 #include <string_view>
 #include <unordered_map>
 #include <optional>
-#include <variant>
 #include <chrono>
 #include <cstdint>
 
@@ -68,10 +67,7 @@ enum nixl_status_t {
     NIXL_ERR_NOT_SUPPORTED = -9,
     NIXL_ERR_REMOTE_DISCONNECT = -10,
     NIXL_ERR_CANCELED = -11,
-    NIXL_ERR_NO_TELEMETRY = -12,
-    /** In progress on the per-entry events path. Kept negative so (status < 0) implies need to
-       check. */
-    NIXL_IN_PROG_WITH_ERR = -13
+    NIXL_ERR_NO_TELEMETRY = -12
 };
 
 /** @brief Portable single-bit mask: NIXL_BIT(0) == 1, NIXL_BIT(1) == 2, … */
@@ -88,13 +84,6 @@ enum nixl_xfer_track_flag_t : uint32_t {
 
 using nixl_xfer_track_flags_t = uint32_t;
 
-/** Optional payload for successful compression events requested with NIXL_XFER_TRACK_SUCCESSES. */
-struct xferEntryEventDataCompression {
-    size_t compressedSize; /**< Number of output bytes produced for this descriptor. */
-};
-
-using nixl_xfer_entry_event_data_t = std::variant<std::monostate, xferEntryEventDataCompression>;
-
 /**
  * @struct nixl_xfer_entry_event_t
  * @brief One (index, status) event from checkXferEvents. Events are appended over time;
@@ -104,7 +93,7 @@ struct nixl_xfer_entry_event_t {
     size_t index; /**< Zero-based position of the descriptor in the submitted transfer. */
     nixl_status_t status; /**< NIXL_SUCCESS or an error code; never NIXL_IN_PROG (entries are only
                              appended once complete). */
-    nixl_xfer_entry_event_data_t data{}; /**< Optional result supplied by the backend. */
+    std::optional<size_t> bytes{}; /**< Optional output byte count produced for this descriptor. */
 };
 
 // Appending to the deque grows the list without relocating earlier entries.
@@ -138,6 +127,7 @@ enum class nixl_backend_capability_t : uint64_t {
     NOTIF_CALLBACK = 1ULL << 6, ///< Passes received notifications to deliverNotif(), requires NOTIF
     COMPLETION = 1ULL << 7, ///< Calls nixl_opt_b_args_t::callback when a posted request completes
     PREP_RAW_DESCS = 1ULL << 8, ///< prepXfer() works on raw descriptors, see nixlXferDescs
+    XFER_EVENTS = 1ULL << 9, ///< Implements checkXferEvents() for per-entry transfer events
 };
 
 /**
@@ -201,6 +191,8 @@ backendCapabilityStr(const nixl_backend_capability_t cap) noexcept {
         return "COMPLETION";
     case nixl_backend_capability_t::PREP_RAW_DESCS:
         return "PREP_RAW_DESCS";
+    case nixl_backend_capability_t::XFER_EVENTS:
+        return "XFER_EVENTS";
     }
     return "UNKNOWN";
 }

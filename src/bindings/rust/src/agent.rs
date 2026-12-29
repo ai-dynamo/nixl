@@ -40,8 +40,6 @@ pub struct Agent {
 pub enum XferStatus {
     Success,
     InProgress,
-    /// In progress, but at least one entry has already errored (mirrors `NIXL_IN_PROG_WITH_ERR`).
-    InProgressWithErr,
 }
 
 impl XferStatus {
@@ -1137,11 +1135,12 @@ impl Agent {
     pub fn get_xfer_status_with_events(
         &self,
         req: &XferRequest,
-        events: &XferEntryEvents,
+        events: &mut XferEntryEvents,
     ) -> Result<XferStatus, NixlError> {
+        let inner_guard = self.inner.write().unwrap();
         let status = unsafe {
             nixl_capi_get_xfer_status_with_events(
-                self.inner.write().unwrap().handle.as_ptr(),
+                inner_guard.handle.as_ptr(),
                 req.handle(),
                 events.as_ptr(),
             )
@@ -1150,8 +1149,8 @@ impl Agent {
         match status {
             NIXL_CAPI_SUCCESS => Ok(XferStatus::Success),
             NIXL_CAPI_IN_PROG => Ok(XferStatus::InProgress),
-            NIXL_CAPI_IN_PROG_WITH_ERR => Ok(XferStatus::InProgressWithErr),
             NIXL_CAPI_ERROR_INVALID_PARAM => Err(NixlError::InvalidParam),
+            NIXL_CAPI_ERROR_NOT_FOUND => Err(NixlError::NotFound),
             NIXL_CAPI_ERROR_NOT_SUPPORTED => Err(NixlError::NotSupported),
             _ => Err(NixlError::BackendError),
         }

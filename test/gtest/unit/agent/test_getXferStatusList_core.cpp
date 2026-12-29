@@ -93,15 +93,15 @@ namespace agent {
         }
     };
 
-    TEST(XferEntryEvents, CompressionPayloadIsOptionalPerDescriptor) {
+    TEST(XferEntryEvents, BytesPayloadIsOptionalPerDescriptor) {
         const nixl_xfer_entry_events_t events{
-            {0, NIXL_SUCCESS, xferEntryEventDataCompression{17}},
-            {1, NIXL_SUCCESS, xferEntryEventDataCompression{0}},
+            {0, NIXL_SUCCESS, size_t{17}},
+            {1, NIXL_SUCCESS, size_t{0}},
             {2, NIXL_SUCCESS},
         };
-        EXPECT_EQ(std::get<xferEntryEventDataCompression>(events[0].data).compressedSize, 17u);
-        EXPECT_EQ(std::get<xferEntryEventDataCompression>(events[1].data).compressedSize, 0u);
-        EXPECT_TRUE(std::holds_alternative<std::monostate>(events[2].data));
+        EXPECT_EQ(events[0].bytes, size_t{17});
+        EXPECT_EQ(events[1].bytes, size_t{0});
+        EXPECT_FALSE(events[2].bytes.has_value());
     }
 
     // Test that getXferStatus with entry_status returns NOT_SUPPORTED for backends without support
@@ -243,6 +243,104 @@ namespace agent {
         EXPECT_TRUE(status == NIXL_SUCCESS || status == NIXL_IN_PROG);
 
         // Cleanup
+        ASSERT_EQ(local_agent_->releaseXferReq(req_hndl), NIXL_SUCCESS);
+        ASSERT_EQ(local_agent_->deregisterMem(local_reg_dlist, &local_extra_params), NIXL_SUCCESS);
+        ASSERT_EQ(remote_agent_->deregisterMem(remote_reg_dlist, &remote_extra_params),
+                  NIXL_SUCCESS);
+    }
+
+    TEST_F(getXferStatusListTest, MockCheckXferEventsTransitionsAndPostFailureDrain) {
+        nixl_b_params_t local_params, remote_params;
+        nixlBackendH *local_backend = nullptr;
+        nixlBackendH *remote_backend = nullptr;
+
+        ASSERT_EQ(local_agent_helper_->createBackendWithGMock(local_params, local_backend),
+                  NIXL_SUCCESS);
+        ASSERT_EQ(remote_agent_helper_->createBackendWithGMock(remote_params, remote_backend),
+                  NIXL_SUCCESS);
+
+        std::vector<char> local_buf(bufLen);
+        std::vector<char> remote_buf(bufLen);
+        nixlBlobDesc local_desc(reinterpret_cast<uintptr_t>(local_buf.data()), bufLen, 0);
+        nixlBlobDesc remote_desc(reinterpret_cast<uintptr_t>(remote_buf.data()), bufLen, 0);
+
+        nixl_reg_dlist_t local_reg_dlist(DRAM_SEG);
+        local_reg_dlist.addDesc(local_desc);
+        nixl_reg_dlist_t remote_reg_dlist(DRAM_SEG);
+        remote_reg_dlist.addDesc(remote_desc);
+
+        nixl_opt_args_t local_extra_params, remote_extra_params;
+        local_extra_params.backends.push_back(local_backend);
+        remote_extra_params.backends.push_back(remote_backend);
+
+        ASSERT_EQ(local_agent_->registerMem(local_reg_dlist, &local_extra_params), NIXL_SUCCESS);
+        ASSERT_EQ(remote_agent_->registerMem(remote_reg_dlist, &remote_extra_params), NIXL_SUCCESS);
+
+        std::string remote_agent_name_out;
+        ASSERT_EQ(local_agent_helper_->getAndLoadRemoteMd(remote_agent_, remote_agent_name_out),
+                  NIXL_SUCCESS);
+
+        nixl_xfer_dlist_t local_xfer_dlist(DRAM_SEG);
+        local_xfer_dlist.addDesc(local_desc);
+        nixl_xfer_dlist_t remote_xfer_dlist(DRAM_SEG);
+        remote_xfer_dlist.addDesc(remote_desc);
+
+        nixl_opt_args_t xfer_params;
+        xfer_params.trackFlags = NIXL_XFER_TRACK_ERRORS | NIXL_XFER_TRACK_SUCCESSES;
+
+        nixlXferReqH *req_hndl = nullptr;
+        ASSERT_EQ(local_agent_->createXferReq(NIXL_WRITE,
+                                              local_xfer_dlist,
+                                              remote_xfer_dlist,
+                                              remote_agent_name_out,
+                                              req_hndl,
+                                              &xfer_params),
+                  NIXL_SUCCESS);
+        ASSERT_NE(req_hndl, nullptr);
+
+        // Unposted request returns NIXL_ERR_NOT_POSTED
+        nixl_xfer_entry_events_t events;
+        EXPECT_EQ(local_agent_->getXferStatus(req_hndl, events), NIXL_ERR_NOT_POSTED);
+
+        // Simulate async post -> NIXL_IN_PROG with partial event -> NIXL_SUCCESS with bytes payload
+        EXPECT_CALL(
+            local_agent_helper_->getGMockEngine(),
+            postXfer(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
+            .WillOnce(testing::Return(NIXL_IN_PROG));
+        EXPECT_CALL(local_agent_helper_->getGMockEngine(), checkXferEvents(testing::_, testing::_))
+            .WillOnce([](nixlBackendReqH *, nixl_xfer_entry_events_t &ev) {
+                ev.push_back({0, NIXL_SUCCESS, size_t{128}});
+                return NIXL_IN_PROG;
+            })
+            .WillOnce([](nixlBackendReqH *, nixl_xfer_entry_events_t &ev) {
+                ev.push_back({1, NIXL_ERR_BACKEND, std::nullopt});
+                return NIXL_ERR_BACKEND;
+            })
+            .WillOnce([](nixlBackendReqH *, nixl_xfer_entry_events_t &ev) {
+                ev.push_back({2, NIXL_ERR_BACKEND, std::nullopt});
+                return NIXL_ERR_BACKEND;
+            });
+
+        ASSERT_EQ(local_agent_->postXferReq(req_hndl), NIXL_IN_PROG);
+
+        EXPECT_EQ(local_agent_->getXferStatus(req_hndl, events), NIXL_IN_PROG);
+        ASSERT_EQ(events.size(), 1u);
+        EXPECT_EQ(events[0].index, 0u);
+        EXPECT_EQ(events[0].status, NIXL_SUCCESS);
+        EXPECT_EQ(events[0].bytes, size_t{128});
+
+        // Transition to terminal error
+        EXPECT_EQ(local_agent_->getXferStatus(req_hndl, events), NIXL_ERR_BACKEND);
+        ASSERT_EQ(events.size(), 2u);
+        EXPECT_EQ(events[1].index, 1u);
+        EXPECT_EQ(events[1].status, NIXL_ERR_BACKEND);
+        EXPECT_FALSE(events[1].bytes.has_value());
+
+        // Post-failure event inspection still drains events
+        EXPECT_EQ(local_agent_->getXferStatus(req_hndl, events), NIXL_ERR_BACKEND);
+        ASSERT_EQ(events.size(), 3u);
+        EXPECT_EQ(events[2].index, 2u);
+
         ASSERT_EQ(local_agent_->releaseXferReq(req_hndl), NIXL_SUCCESS);
         ASSERT_EQ(local_agent_->deregisterMem(local_reg_dlist, &local_extra_params), NIXL_SUCCESS);
         ASSERT_EQ(remote_agent_->deregisterMem(remote_reg_dlist, &remote_extra_params),
