@@ -207,6 +207,7 @@ public:
     static std::string device_list;
     static std::string etcd_endpoints;
     static int etcd_barrier_poll_ms;
+    static int etcd_msg_poll_ms;
     static std::string asio_address; // IPv4
     static uint16_t asio_port;
     static uint32_t asio_recv_timeout_s; // Seconds
@@ -226,7 +227,10 @@ public:
     static bool storage_enable_direct;
     static bool reregister_mem;
     static bool prepared_xfer;
+    static bool skip_desc_merge;
     static int pipeline_depth;
+    static size_t memos_keys_per_thread;
+    static bool memos_reuse_local;
     static int gds_batch_pool_size;
     static int gds_batch_limit;
     static int gds_mt_num_threads;
