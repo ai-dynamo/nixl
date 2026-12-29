@@ -95,9 +95,10 @@ __device__ inline void
 unlockLane(GpunetioDeviceLane *lane, bool tail_published = true) {
     const uint32_t phase = lane->failed ?
         gpunetio_lane_phase_failed :
-        (lane->next_retire == lane->active_ticket ? gpunetio_lane_phase_idle :
-         (tail_published ? gpunetio_lane_phase_posted :
-                           gpunetio_lane_phase_posted_unpublished));
+        (lane->next_retire == lane->active_ticket ?
+             gpunetio_lane_phase_idle :
+             (tail_published ? gpunetio_lane_phase_posted :
+                               gpunetio_lane_phase_posted_unpublished));
     deviceAtomic(lane->phase).store(phase, cuda::memory_order_release);
 }
 
@@ -438,8 +439,7 @@ submit(const memViewElem &local,
                 submitLocked<op, false>(lane, qp, la, le.key, ra, re.key, bytes, flags, status);
             const bool published = blue_flame || !(flags & nixl::gpu::flags::defer);
             unlockLane(lane,
-                       result == NIXL_IN_PROG ? published :
-                                                previous == gpunetio_lane_phase_posted);
+                       result == NIXL_IN_PROG ? published : previous == gpunetio_lane_phase_posted);
             return result;
         }
     }

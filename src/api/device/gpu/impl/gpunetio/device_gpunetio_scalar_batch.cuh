@@ -200,8 +200,7 @@ namespace scalar_batch_detail {
             if (previous == gpunetio_lane_phase_posting) {
                 return NIXL_ERR_NOT_ALLOWED;
             }
-            if ((previous == gpunetio_lane_phase_idle ||
-                 previous == gpunetio_lane_phase_posted ||
+            if ((previous == gpunetio_lane_phase_idle || previous == gpunetio_lane_phase_posted ||
                  previous == gpunetio_lane_phase_posted_unpublished) &&
                 phase.compare_exchange_weak(previous,
                                             gpunetio_lane_phase_scalar,
@@ -576,8 +575,8 @@ namespace scalar_batch_detail {
                  uint64_t *raddr,
                  uint32_t *rkey,
                  GpunetioDeviceLane **lane_out) {
-        const bool cache_hit = batch.local_view != nullptr &&
-            batch.local_view == src.mvh && batch.remote_view == dst.mvh;
+        const bool cache_hit = batch.local_view != nullptr && batch.local_view == src.mvh &&
+            batch.remote_view == dst.mvh;
         if (!cache_hit) {
             const auto *lview = static_cast<const GpunetioDeviceView *>(nullptr);
             const auto *rview = static_cast<const GpunetioDeviceView *>(nullptr);
@@ -610,18 +609,18 @@ namespace scalar_batch_detail {
         if (channel_id >= batch.channel_count) {
             return NIXL_ERR_INVALID_PARAM;
         }
-        nixl_status_t rc = resolveBatchElem<mode>(src,
-                                                  gpunetio_device_view_role_local,
-                                                  bytes,
-                                                  batch.local_count,
-                                                  static_cast<const GpunetioViewElem *>(
-                                                      batch.local_elems),
-                                                  &batch.local_index,
-                                                  &batch.local_base,
-                                                  &batch.local_length,
-                                                  &batch.local_key,
-                                                  laddr,
-                                                  lkey);
+        nixl_status_t rc =
+            resolveBatchElem<mode>(src,
+                                   gpunetio_device_view_role_local,
+                                   bytes,
+                                   batch.local_count,
+                                   static_cast<const GpunetioViewElem *>(batch.local_elems),
+                                   &batch.local_index,
+                                   &batch.local_base,
+                                   &batch.local_length,
+                                   &batch.local_key,
+                                   laddr,
+                                   lkey);
         if (rc != NIXL_SUCCESS) {
             return rc;
         }
@@ -665,7 +664,8 @@ namespace scalar_batch_detail {
         uint32_t lkey = 0;
         uint32_t rkey = 0;
         GpunetioDeviceLane *lane = nullptr;
-        rc = resolveViews<mode>(src, dst, bytes, channel_id, batch, &laddr, &lkey, &raddr, &rkey, &lane);
+        rc = resolveViews<mode>(
+            src, dst, bytes, channel_id, batch, &laddr, &lkey, &raddr, &rkey, &lane);
         if (rc != NIXL_SUCCESS) {
             return rc;
         }
@@ -761,9 +761,10 @@ namespace scalar_batch_detail {
             unlockLane(lane, tail_published);
             batch.phase_hint = lane->failed ?
                 gpunetio_lane_phase_failed :
-                (lane->next_retire == lane->active_ticket ? gpunetio_lane_phase_idle :
-                 (tail_published ? gpunetio_lane_phase_posted :
-                                   gpunetio_lane_phase_posted_unpublished));
+                (lane->next_retire == lane->active_ticket ?
+                     gpunetio_lane_phase_idle :
+                     (tail_published ? gpunetio_lane_phase_posted :
+                                       gpunetio_lane_phase_posted_unpublished));
         }
         return NIXL_IN_PROG;
     }
