@@ -19,21 +19,20 @@
 #define NIXL_BENCHMARK_NIXLBENCH_SRC_WORKER_NIXL_NIXL_MEM_REGION_H
 
 #include <cstdlib>
-#include <iostream>
 #include <utility>
 #include <vector>
 #include <unistd.h>
 #include <nixl.h>
+#include <utils/common/nixl_log.h>
 #include "utils/utils.h"
 
-#define CHECK_NIXL_ERROR(result, message)                                                     \
-    do {                                                                                      \
-        const nixl_status_t _r = (result);                                                    \
-        if (0 != _r) {                                                                        \
-            std::cerr << "NIXL: " << message << " (" << nixlEnumStrings::statusStr(_r) << ")" \
-                      << std::endl;                                                           \
-            exit(EXIT_FAILURE);                                                               \
-        }                                                                                     \
+#define CHECK_NIXL_ERROR(result, message)                                                       \
+    do {                                                                                        \
+        const nixl_status_t _r = (result);                                                      \
+        if (0 != _r) {                                                                          \
+            NIXL_ERROR << "NIXL: " << message << " (" << nixlEnumStrings::statusStr(_r) << ")"; \
+            exit(EXIT_FAILURE);                                                                 \
+        }                                                                                       \
     } while (0)
 
 // Convert a vector of xferBenchIOV into a nixl_reg_dlist_t of the given segment type.

@@ -24,6 +24,7 @@
 #include <etcd/SyncClient.hpp>
 #include <etcd/KeepAlive.hpp>
 #include <etcd/Response.hpp>
+#include <utils/common/nixl_log.h>
 #include "etcd_rt.h"
 
 #define ETCD_EP_DEFAULT "http://localhost:2379"
@@ -67,11 +68,11 @@ int
 xferBenchEtcdRT::setup() {
     // Connect to ETCD
     try {
-        std::cout << "Connecting to ETCD at " << stored_etcd_endpoints << std::endl;
+        NIXL_INFO << "Connecting to ETCD at " << stored_etcd_endpoints;
         client = std::make_unique<etcd::SyncClient>(stored_etcd_endpoints);
     }
     catch (const std::exception &e) {
-        std::cerr << "Failed to connect to ETCD: " << e.what() << std::endl;
+        NIXL_ERROR << "Failed to connect to ETCD: " << e.what();
         return -1;
     }
 
@@ -81,7 +82,7 @@ xferBenchEtcdRT::setup() {
     // Try to acquire a lock for registration
     auto lock_response = client->lock(lock_key);
     if (lock_response.error_code() != 0) {
-        std::cerr << "Failed to acquire lock: " << lock_response.error_message() << std::endl;
+        NIXL_ERROR << "Failed to acquire lock: " << lock_response.error_message();
         return -1;
     }
 
@@ -101,7 +102,7 @@ xferBenchEtcdRT::setup() {
     }
     catch (const std::exception &e) {
         client->unlock(lock_response.lock_key());
-        std::cerr << "Failed to start etcd keepalive: " << e.what() << std::endl;
+        NIXL_ERROR << "Failed to start etcd keepalive: " << e.what();
         return -1;
     }
 
@@ -110,7 +111,7 @@ xferBenchEtcdRT::setup() {
         client->unlock(lock_response.lock_key());
         keepalive->Cancel();
         keepalive.reset();
-        std::cerr << "Failed to register rank key: " << rank_response.error_message() << std::endl;
+        NIXL_ERROR << "Failed to register rank key: " << rank_response.error_message();
         return -1;
     }
 
@@ -126,8 +127,8 @@ xferBenchEtcdRT::setup() {
     setSize(global_size);
 
     if (my_rank >= global_size) {
-        std::cerr << "Rank " << my_rank << " is greater than or equal to global size "
-                  << global_size << std::endl;
+        NIXL_ERROR << "Rank " << my_rank << " is greater than or equal to global size "
+                   << global_size;
         client->rmdir(makeKey(""), true);
         return -1;
     }
@@ -171,8 +172,8 @@ xferBenchEtcdRT::checkKeepAlive() {
             keepalive->Check();
         }
         catch (const std::exception &e) {
-            std::cerr << "nixlbench: keepalive Check() returns a failure detected in the past: "
-                      << e.what() << std::endl;
+            NIXL_ERROR << "nixlbench: keepalive Check() returns a failure detected in the past: "
+                       << e.what();
             return false;
         }
     }
@@ -190,8 +191,8 @@ xferBenchEtcdRT::areAllPeersAlive() {
         // a missing key returns is_ok()=true with an empty value().key().
         // resp.value().key() is non-empty only when the key actually exists in etcd.
         if (!resp.is_ok() || resp.value().key().empty()) {
-            std::cerr << "nixlbench: peer rank " << r
-                      << " key missing (or etcd error) -- peer may have died" << std::endl;
+            NIXL_ERROR << "nixlbench: peer rank " << r
+                       << " key missing (or etcd error) -- peer may have died";
             return false;
         }
     }
@@ -257,15 +258,14 @@ xferBenchEtcdRT::sendInt(int *buffer, int dest_rank) {
         }
 
         if (!ack_received) {
-            std::cerr << "Timeout waiting for int data acknowledgment from rank " << dest_rank
-                      << std::endl;
+            NIXL_ERROR << "Timeout waiting for int data acknowledgment from rank " << dest_rank;
             return -1;
         }
 
         return 0;
     }
     catch (const std::exception &e) {
-        std::cerr << "Error sending int data: " << e.what() << std::endl;
+        NIXL_ERROR << "Error sending int data: " << e.what();
         return -1;
     }
 }
@@ -298,7 +298,7 @@ xferBenchEtcdRT::recvInt(int *buffer, int src_rank) {
                 return 0;
             }
             catch (const std::exception &e) {
-                std::cerr << "Error converting value to integer: " << e.what() << std::endl;
+                NIXL_ERROR << "Error converting value to integer: " << e.what();
                 return -1;
             }
         } else if (!waitMsgPoll(deadline)) {
@@ -307,7 +307,7 @@ xferBenchEtcdRT::recvInt(int *buffer, int src_rank) {
     }
 
     if (!data_received) {
-        std::cerr << "Timeout waiting for int data from rank " << src_rank << std::endl;
+        NIXL_ERROR << "Timeout waiting for int data from rank " << src_rank;
         return -1;
     }
 
@@ -347,15 +347,14 @@ xferBenchEtcdRT::sendChar(char *buffer, size_t count, int dest_rank) {
         }
 
         if (!ack_received) {
-            std::cerr << "Timeout waiting for char data acknowledgment from rank " << dest_rank
-                      << std::endl;
+            NIXL_ERROR << "Timeout waiting for char data acknowledgment from rank " << dest_rank;
             return -1;
         }
 
         return 0;
     }
     catch (const std::exception &e) {
-        std::cerr << "Error sending char data: " << e.what() << std::endl;
+        NIXL_ERROR << "Error sending char data: " << e.what();
         return -1;
     }
 }
@@ -401,7 +400,7 @@ xferBenchEtcdRT::recvChar(char *buffer, size_t count, int src_rank) {
     }
 
     if (!data_received) {
-        std::cerr << "Timeout waiting for char data from rank " << src_rank << std::endl;
+        NIXL_ERROR << "Timeout waiting for char data from rank " << src_rank;
         return -1;
     }
 
@@ -476,8 +475,8 @@ xferBenchEtcdRT::reduceSumDouble(double *local_value, double *global_value, int 
             client->rmdir(reduce_key, true);
 
             if (received < expected) {
-                std::cerr << "Timeout waiting for reduction contributions (got " << received << "/"
-                          << expected << " contributions)" << std::endl;
+                NIXL_ERROR << "Timeout waiting for reduction contributions (got " << received << "/"
+                           << expected << " contributions)";
                 return -1;
             }
         } else {
@@ -488,7 +487,7 @@ xferBenchEtcdRT::reduceSumDouble(double *local_value, double *global_value, int 
         return 0;
     }
     catch (const std::exception &e) {
-        std::cerr << "Error in reduce operation: " << e.what() << std::endl;
+        NIXL_ERROR << "Error in reduce operation: " << e.what();
         return -1;
     }
 }
@@ -533,8 +532,8 @@ xferBenchEtcdRT::barrier(const std::string &barrier_id, const bool finishing) {
         throw std::runtime_error("wait");
     }
     catch (const std::exception &e) {
-        std::cerr << "Error in barrier " << e.what() << " " << barrier_key << " rank " << my_rank
-                  << " completed " << count << "/" << global_size << " ranks)" << std::endl;
+        NIXL_ERROR << "Error in barrier " << e.what() << " " << barrier_key << " rank " << my_rank
+                   << " completed " << count << "/" << global_size << " ranks)";
         // Clean up after failure, otherwise next runs may be affected
         client->rmdir(barrier_key, true);
     }
@@ -574,14 +573,13 @@ xferBenchEtcdRT::broadcastInt(int *buffer, size_t count, int root_rank) {
                             std::memcpy(buffer, value_str.data(), count * sizeof(int));
                             data_received = true;
                         } else {
-                            std::cerr << "Received data size (" << value_str.size()
-                                      << ") is smaller than expected (" << count * sizeof(int)
-                                      << ")" << std::endl;
+                            NIXL_ERROR << "Received data size (" << value_str.size()
+                                       << ") is smaller than expected (" << count * sizeof(int)
+                                       << ")";
                         }
                     }
                     catch (const std::exception &e) {
-                        std::cerr << "Error deserializing broadcast data: " << e.what()
-                                  << std::endl;
+                        NIXL_ERROR << "Error deserializing broadcast data: " << e.what();
                         return -1;
                     }
                 }
@@ -591,7 +589,7 @@ xferBenchEtcdRT::broadcastInt(int *buffer, size_t count, int root_rank) {
             }
 
             if (!data_received) {
-                std::cerr << "Failed to read broadcast data from rank " << root_rank << std::endl;
+                NIXL_ERROR << "Failed to read broadcast data from rank " << root_rank;
                 return -1;
             }
         }
@@ -607,7 +605,7 @@ xferBenchEtcdRT::broadcastInt(int *buffer, size_t count, int root_rank) {
         return 0;
     }
     catch (const std::exception &e) {
-        std::cerr << "Error in broadcast operation: " << e.what() << std::endl;
+        NIXL_ERROR << "Error in broadcast operation: " << e.what();
         return -1;
     }
 }

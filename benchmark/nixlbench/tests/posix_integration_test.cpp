@@ -286,17 +286,17 @@ namespace {
                 " --warmup_iter=" + std::to_string(test_case.warmup);
             ASSERT_EQ(runCommand(command, log), 0) << readFile(log);
             const auto contents = readFile(log);
-            const auto warning = contents.find("Warning: capping descriptor_depth");
+            const auto warning = contents.find("capping descriptor_depth");
             if (test_case.warns) {
                 ASSERT_NE(warning, std::string::npos) << contents;
                 EXPECT_NE(contents.find("capping descriptor_depth from 3 to 2 (phase num_iter=2)"),
                           std::string::npos);
-                EXPECT_EQ(contents.find("Warning: capping descriptor_depth", warning + 1),
+                EXPECT_EQ(contents.find("capping descriptor_depth", warning + 1),
                           std::string::npos);
             } else {
                 EXPECT_EQ(warning, std::string::npos) << contents;
             }
-            EXPECT_EQ(contents.find("Warning: pipeline_depth"), std::string::npos);
+            EXPECT_EQ(contents.find("] pipeline_depth"), std::string::npos);
         }
     }
 

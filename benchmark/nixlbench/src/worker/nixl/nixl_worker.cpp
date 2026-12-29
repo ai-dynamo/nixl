@@ -44,6 +44,7 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <thread>
+#include <utils/common/nixl_log.h>
 #include <utils/serdes/serdes.h>
 #include <omp.h>
 
@@ -60,7 +61,7 @@ resolveVramSegment() {
     if (neuronCoreCount() > 0) {
         return VRAM_SEG;
     }
-    std::cerr << "VRAM not supported without CUDA, ROCm or Neuron" << std::endl;
+    NIXL_ERROR << "VRAM not supported without CUDA, ROCm or Neuron";
     std::exit(EXIT_FAILURE);
 #endif
 }
@@ -75,7 +76,7 @@ resolveVramSegment() {
         } else if (0 == _seg_type_str.compare("VRAM")) {                                    \
             _seg_type = resolveVramSegment();                                               \
         } else {                                                                            \
-            std::cerr << "Invalid segment type: " << _seg_type_str << std::endl;            \
+            NIXL_ERROR << "Invalid segment type: " << _seg_type_str;                        \
             exit(EXIT_FAILURE);                                                             \
         }                                                                                   \
         _seg_type;                                                                          \
@@ -105,7 +106,7 @@ generateGusliConfigFile(const std::vector<GusliDeviceConfig> &devices) {
                << dev.device_path << " " << dev.security_flags << "\n";
     }
 
-    std::cout << "GUSLI Device Config: " << config.str() << std::endl;
+    NIXL_INFO << "GUSLI Device Config: " << config.str();
 
     return config.str();
 }
@@ -176,8 +177,8 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
 
     backend_name = xferBenchConfig::backend;
     if (xferBenchConfig::backend_mems.empty()) {
-        std::cerr << "NIXLBench backend '" << backend_name
-                  << "' is not available or reports no supported memory types" << std::endl;
+        NIXL_ERROR << "NIXLBench backend '" << backend_name
+                   << "' is not available or reports no supported memory types";
         exit(EXIT_FAILURE);
     }
 
@@ -196,10 +197,9 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         }
     }
     if (xferBenchConfig::use_device_api) {
-        std::cout << "Device API mode: configuring " << xferBenchConfig::device_channel_num
+        NIXL_INFO << "Device API mode: configuring " << xferBenchConfig::device_channel_num
                   << (device_proxy ? " CPU proxy" : " " + xferBenchConfig::backend + " device")
-                  << " channels for " << xferBenchConfig::deviceGroupNum() << " execution groups"
-                  << std::endl;
+                  << " channels for " << xferBenchConfig::deviceGroupNum() << " execution groups";
     }
 
     if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_UCX)) {
@@ -228,7 +228,7 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         }
 
         if (gethostname(hostname, 256)) {
-            std::cerr << "Failed to get hostname" << std::endl;
+            NIXL_ERROR << "Failed to get hostname";
             exit(EXIT_FAILURE);
         }
 
@@ -243,7 +243,7 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         backend_params["num_threads"] = std::to_string(xferBenchConfig::progress_threads);
 
         if (gethostname(hostname, 256)) {
-            std::cerr << "Failed to get hostname" << std::endl;
+            NIXL_ERROR << "Failed to get hostname";
             exit(EXIT_FAILURE);
         }
 
@@ -258,19 +258,19 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
                   << xferBenchConfig::progress_threads << std::endl;
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_GDS)) {
         // Using default param values for GDS backend
-        std::cout << "GDS backend" << std::endl;
         backend_params["batch_pool_size"] = std::to_string(xferBenchConfig::gds_batch_pool_size);
         backend_params["batch_limit"] = std::to_string(xferBenchConfig::gds_batch_limit);
-        std::cout << "GDS batch pool size: " << xferBenchConfig::gds_batch_pool_size << std::endl;
-        std::cout << "GDS batch limit: " << xferBenchConfig::gds_batch_limit << std::endl;
+        NIXL_INFO << "GDS backend";
+        NIXL_INFO << "GDS batch pool size: " << xferBenchConfig::gds_batch_pool_size;
+        NIXL_INFO << "GDS batch limit: " << xferBenchConfig::gds_batch_limit;
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_GDS_MT)) {
-        std::cout << "GDS_MT backend" << std::endl;
         backend_params["thread_count"] = std::to_string(xferBenchConfig::gds_mt_num_threads);
-        std::cout << "GDS MT Num threads: " << xferBenchConfig::gds_mt_num_threads << std::endl;
+        NIXL_INFO << "GDS_MT backend";
+        NIXL_INFO << "GDS MT Num threads: " << xferBenchConfig::gds_mt_num_threads;
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_AIS)) {
-        std::cout << "AIS backend" << std::endl;
         backend_params["thread_count"] = std::to_string(xferBenchConfig::gds_mt_num_threads);
-        std::cout << "AIS thread_count: " << xferBenchConfig::gds_mt_num_threads << std::endl;
+        NIXL_INFO << "AIS backend";
+        NIXL_INFO << "AIS thread_count: " << xferBenchConfig::gds_mt_num_threads;
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_POSIX)) {
         if (!xferBenchConfig::plugin_parameters) {
             // Preserve the existing flags-only POSIX parameter assembly.
@@ -281,23 +281,21 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
             } else if (xferBenchConfig::posix_api_type == XFERBENCH_POSIX_API_POSIXAIO) {
                 backend_params["use_posix_aio"] = "true";
             }
-            std::cout << "POSIX backend with API type: " << xferBenchConfig::posix_api_type
-                      << std::endl;
+            NIXL_INFO << "POSIX backend with API type: " << xferBenchConfig::posix_api_type;
             backend_params["ios_pool_size"] = std::to_string(xferBenchConfig::posix_ios_pool_size);
             backend_params["kernel_queue_size"] =
                 std::to_string(xferBenchConfig::posix_kernel_queue_size);
         } else {
-            std::cout << "POSIX backend with plugin parameters from raw CLI" << std::endl;
+            NIXL_INFO << "POSIX backend with plugin parameters from raw CLI";
         }
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_GPUNETIO)) {
-        std::cout << "GPUNETIO backend, network device " << devices[0] << " GPU device "
+        NIXL_INFO << "GPUNETIO backend, network device " << devices[0] << " GPU device "
                   << xferBenchConfig::gpunetio_device_list << " OOB interface "
                   << xferBenchConfig::gpunetio_oob_list << " GID index "
                   << xferBenchConfig::gpunetio_gid_index << " OOB port "
                   << (xferBenchConfig::gpunetio_oob_port.empty() ?
                           "6544" :
-                          xferBenchConfig::gpunetio_oob_port)
-                  << std::endl;
+                          xferBenchConfig::gpunetio_oob_port);
         backend_params["network_devices"] = devices[0];
         backend_params["gpu_devices"] = xferBenchConfig::gpunetio_device_list;
         backend_params["oob_interface"] = xferBenchConfig::gpunetio_oob_list;
@@ -314,11 +312,10 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
             backend_params["native_qp_count"] = std::to_string(xferBenchConfig::device_channel_num);
         }
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_MOONCAKE)) {
-        std::cout << "Mooncake backend" << std::endl;
+        NIXL_INFO << "Mooncake backend";
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_HF3FS)) {
         // Using default param values for HF3FS backend
-        std::cout << "HF3FS backend iopool_size " << xferBenchConfig::hf3fs_iopool_size
-                  << std::endl;
+        NIXL_INFO << "HF3FS backend iopool_size " << xferBenchConfig::hf3fs_iopool_size;
         backend_params["iopool_size"] = std::to_string(xferBenchConfig::hf3fs_iopool_size);
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_OBJ)) {
         // Using default param values for OBJ backend
@@ -343,23 +340,22 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         if (xferBenchConfig::obj_crt_min_limit > 0) {
             // Warn if both CRT and accelerated options are set - CRT takes precedence
             if (xferBenchConfig::obj_accelerated_enable) {
-                std::cerr << "Warning: Both obj_crt_min_limit and obj_accelerated_enable are set. "
-                          << "CRT client will be used (takes precedence over accelerated)."
-                          << std::endl;
+                NIXL_WARN << "Both obj_crt_min_limit and obj_accelerated_enable are set. "
+                          << "CRT client will be used (takes precedence over accelerated).";
             }
             backend_params["crtMinLimit"] = std::to_string(xferBenchConfig::obj_crt_min_limit);
-            std::cout << "OBJ backend with S3 CRT client enabled for objects >= "
-                      << xferBenchConfig::obj_crt_min_limit << " bytes" << std::endl;
+            NIXL_INFO << "OBJ backend with S3 CRT client enabled for objects >= "
+                      << xferBenchConfig::obj_crt_min_limit << " bytes";
         } else if (xferBenchConfig::obj_accelerated_enable) {
             backend_params["accelerated"] = "true";
-            std::cout << "OBJ backend with S3 Accelerated client enabled";
+            std::string type;
             if (!xferBenchConfig::obj_accelerated_type.empty()) {
                 backend_params["type"] = xferBenchConfig::obj_accelerated_type;
-                std::cout << " (type: " << xferBenchConfig::obj_accelerated_type << ")";
+                type = " (type: " + xferBenchConfig::obj_accelerated_type + ")";
             }
-            std::cout << std::endl;
+            NIXL_INFO << "OBJ backend with S3 Accelerated client enabled" << type;
         } else {
-            std::cout << "OBJ backend with standard S3 enabled" << std::endl;
+            NIXL_INFO << "OBJ backend with standard S3 enabled";
         }
     } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_WQS) {
         backend_params["unix_path"] = xferBenchConfig::wqs_unix_path;
@@ -382,14 +378,12 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         for (const char *k : {"host", "port", "username", "password", "db", "pool_size"}) {
             backend_params.erase(k);
         }
-        std::cout << "REDIS backend configured (using REDIS_* environment variables or defaults)"
-                  << std::endl;
+        NIXL_INFO << "REDIS backend configured (using REDIS_* environment variables or defaults)";
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_GUSLI)) {
         // GUSLI backend requires direct I/O - enable it automatically
         if (!xferBenchConfig::storage_enable_direct) {
-            std::cout
-                << "GUSLI backend: Automatically enabling storage_enable_direct for direct I/O"
-                << std::endl;
+            NIXL_INFO
+                << "GUSLI backend: Automatically enabling storage_enable_direct for direct I/O";
             xferBenchConfig::storage_enable_direct = true;
         }
 
@@ -415,18 +409,18 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
 
         backend_params["try_use_uring"] = xferBenchConfig::gusli_try_use_uring ? "true" : "false";
 
-        std::cout << "GUSLI backend initialized:" << std::endl;
-        std::cout << "  Client name: " << xferBenchConfig::gusli_client_name << std::endl;
-        std::cout << "  Max simultaneous requests: "
-                  << xferBenchConfig::gusli_max_simultaneous_requests << std::endl;
-        std::cout << "  Try use uring: "
-                  << (xferBenchConfig::gusli_try_use_uring ? "true" : "false") << std::endl;
-        std::cout << "  Direct I/O: Enabled (required)" << std::endl;
-        std::cout << "  Configured devices: " << gusli_devices.size() << std::endl;
+        NIXL_INFO << "GUSLI backend initialized:";
+        NIXL_INFO << "  Client name: " << xferBenchConfig::gusli_client_name;
+        NIXL_INFO << "  Max simultaneous requests: "
+                  << xferBenchConfig::gusli_max_simultaneous_requests;
+        NIXL_INFO << "  Try use uring: "
+                  << (xferBenchConfig::gusli_try_use_uring ? "true" : "false");
+        NIXL_INFO << "  Direct I/O: Enabled (required)";
+        NIXL_INFO << "  Configured devices: " << gusli_devices.size();
         for (const auto &dev : gusli_devices) {
-            std::cout << "    Device " << dev.device_id << " [" << dev.device_type
+            NIXL_INFO << "    Device " << dev.device_id << " [" << dev.device_type
                       << "]: " << dev.device_path << " (" << dev.security_flags << ")"
-                      << ", offset = " << dev.dev_offset << std::endl;
+                      << ", offset = " << dev.dev_offset;
         }
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_DOCA_MEMOS)) {
         // Set DOCA_MEMOS backend parameters
@@ -436,26 +430,25 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
             backend_params["nguid"] = xferBenchConfig::doca_memos_nguid;
         }
 
-        std::cout << "DOCA_MEMOS backend initialized:" << std::endl;
-        std::cout << "  Device: " << xferBenchConfig::doca_memos_device_name << std::endl;
-        std::cout << "  Num tasks: " << xferBenchConfig::doca_memos_num_tasks << std::endl;
+        NIXL_INFO << "DOCA_MEMOS backend initialized:";
+        NIXL_INFO << "  Device: " << xferBenchConfig::doca_memos_device_name;
+        NIXL_INFO << "  Num tasks: " << xferBenchConfig::doca_memos_num_tasks;
         if (!xferBenchConfig::doca_memos_nguid.empty()) {
-            std::cout << "  Namespace GUID: " << xferBenchConfig::doca_memos_nguid << std::endl;
+            NIXL_INFO << "  Namespace GUID: " << xferBenchConfig::doca_memos_nguid;
         }
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_UCCL)) {
-        std::cout << "UCCL backend" << std::endl;
+        NIXL_INFO << "UCCL backend";
         backend_params["in_python"] = "0";
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_AZURE_BLOB)) {
         // Using default param values for AZURE_BLOB backend
         backend_params["account_url"] = xferBenchConfig::azure_blob_account_url;
         backend_params["container_name"] = xferBenchConfig::azure_blob_container_name;
         backend_params["connection_string"] = xferBenchConfig::azure_blob_connection_string;
-        std::cout << "AZURE_BLOB backend" << std::endl;
+        NIXL_INFO << "AZURE_BLOB backend";
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_INFINIA)) {
         // INFINIA backend - configuration via RED_* environment variables or NIXL_CONFIG_FILE
-        std::cout << "INFINIA backend (plugin will use RED_* environment variables, "
-                     "NIXL_CONFIG_FILE, or defaults)"
-                  << std::endl;
+        NIXL_INFO << "INFINIA backend (plugin will use RED_* environment variables, "
+                     "NIXL_CONFIG_FILE, or defaults)";
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_DAOS)) {
         backend_params["pool"] = xferBenchConfig::daos_pool;
         backend_params["container"] = xferBenchConfig::daos_container;
@@ -480,13 +473,13 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         if (!xferBenchConfig::daos_progress_cpu_affinity.empty()) {
             backend_params["progress_cpu_affinity"] = xferBenchConfig::daos_progress_cpu_affinity;
         }
-        std::cout << "DAOS backend: pool=" << xferBenchConfig::daos_pool
+        NIXL_INFO << "DAOS backend: pool=" << xferBenchConfig::daos_pool
                   << ", container=" << xferBenchConfig::daos_container
-                  << ", event queues=" << xferBenchConfig::daos_num_event_queues << std::endl;
+                  << ", event queues=" << xferBenchConfig::daos_num_event_queues;
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_TCPXO)) {
-        std::cout << "TCPXO backend" << std::endl;
+        NIXL_INFO << "TCPXO backend";
     } else {
-        std::cerr << "Unsupported NIXLBench backend: " << xferBenchConfig::backend << std::endl;
+        NIXL_ERROR << "Unsupported NIXLBench backend: " << xferBenchConfig::backend;
         exit(EXIT_FAILURE);
     }
 
@@ -629,8 +622,7 @@ public:
         }
         const size_t aligned = ROUND_UP(size_, HUGEPAGE_SIZE);
         if (munmap(addr_, aligned) != 0) {
-            std::cerr << "Warning: Failed to unmap hugepage memory: " << strerror(errno)
-                      << std::endl;
+            NIXL_WARN << "Failed to unmap hugepage memory: " << strerror(errno);
         }
     }
 };
@@ -645,18 +637,18 @@ makeHugepagesAlloc(size_t size) {
                       -1,
                       0);
     if (addr == MAP_FAILED) {
-        std::cerr << "Error: Hugepage allocation failed (" << strerror(errno) << ")" << std::endl;
-        std::cerr << "Hugepages may not be available. Check /proc/sys/vm/nr_hugepages and "
-                  << "ensure sufficient hugepages are configured, or run without "
-                  << "--use_hugepages" << std::endl;
+        NIXL_ERROR << "Hugepage allocation failed (" << strerror(errno) << ")\n"
+                   << "Hugepages may not be available. Check /proc/sys/vm/nr_hugepages and "
+                   << "ensure sufficient hugepages are configured, or run without "
+                   << "--use_hugepages";
         return nullptr;
     }
 
     assert(reinterpret_cast<uintptr_t>(addr) % HUGEPAGE_SIZE == 0);
 
-    std::cout << "Allocated hugepage buffer: addr=0x" << std::hex
+    NIXL_INFO << "Allocated hugepage buffer: addr=" << std::hex << std::showbase
               << reinterpret_cast<uintptr_t>(addr) << std::dec << ", requested_size=" << size
-              << ", allocated_size=" << aligned << std::endl;
+              << ", allocated_size=" << aligned;
 
     return std::make_unique<nixlHugepagesAlloc>(addr, size);
 }
@@ -666,8 +658,7 @@ makeHeapAlloc(size_t size) {
     void *addr = nullptr;
     int rc = posix_memalign(&addr, xferBenchConfig::page_size, size);
     if (rc != 0 || !addr) {
-        std::cerr << "Failed to allocate " << size << " bytes of page-aligned DRAM memory"
-                  << std::endl;
+        NIXL_ERROR << "Failed to allocate " << size << " bytes of page-aligned DRAM memory";
         return nullptr;
     }
     memset(addr, 0, size);
@@ -677,11 +668,11 @@ makeHeapAlloc(size_t size) {
 std::unique_ptr<nixlAlloc>
 nixlAlloc::make(size_t size) {
     if (size == 0) {
-        std::cerr << "Invalid buffer size" << std::endl;
+        NIXL_ERROR << "Invalid buffer size";
         return nullptr;
     }
     if (xferBenchConfig::page_size == 0) {
-        std::cerr << "Error: Invalid page size returned by sysconf" << std::endl;
+        NIXL_ERROR << "Invalid page size returned by sysconf";
         return nullptr;
     }
 
@@ -722,7 +713,7 @@ std::optional<xferBenchIOV>
 xferBenchNixlWorker::initBasicDescDram(size_t buffer_size, int mem_dev_id) {
     auto alloc = nixlAlloc::make(buffer_size);
     if (!alloc) {
-        std::cerr << "Failed to allocate " << buffer_size << " bytes of DRAM memory" << std::endl;
+        NIXL_ERROR << "Failed to allocate " << buffer_size << " bytes of DRAM memory";
         return std::nullopt;
     }
 
@@ -781,8 +772,8 @@ getVramDescCudaVmm(int devid, size_t buffer_size, uint8_t memset_value) {
         // exportable through CUDA fabric even though it is not GDR-capable.
         prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_FABRIC;
         prop.allocFlags.gpuDirectRDMACapable = 0;
-        std::cout << "VMM allocation: GPU " << devid << ", locality domain "
-                  << xferBenchConfig::use_localized << std::endl;
+        NIXL_INFO << "VMM allocation: GPU " << devid << ", locality domain "
+                  << xferBenchConfig::use_localized;
     } else
 #endif
     {
@@ -790,8 +781,8 @@ getVramDescCudaVmm(int devid, size_t buffer_size, uint8_t memset_value) {
         prop.allocFlags.gpuDirectRDMACapable = xferBenchConfig::vmm_gdr_capable ? 1 : 0;
         prop.location.id = devid;
         prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        std::cout << "VMM allocation: GPU " << devid << ", non-localized, gpuDirectRDMACapable="
-                  << static_cast<int>(prop.allocFlags.gpuDirectRDMACapable) << std::endl;
+        NIXL_INFO << "VMM allocation: GPU " << devid << ", non-localized, gpuDirectRDMACapable="
+                  << static_cast<int>(prop.allocFlags.gpuDirectRDMACapable);
     }
 
     // Get the allocation granularity
@@ -799,7 +790,7 @@ getVramDescCudaVmm(int devid, size_t buffer_size, uint8_t memset_value) {
     CHECK_CUDA_DRIVER_ERROR(
         cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
         "Failed to get allocation granularity");
-    std::cout << "Granularity: " << granularity << std::endl;
+    NIXL_INFO << "Granularity: " << granularity;
 
     size_t padded_size = ROUND_UP(buffer_size, granularity);
     CUmemGenericAllocationHandle handle;
@@ -813,8 +804,8 @@ getVramDescCudaVmm(int devid, size_t buffer_size, uint8_t memset_value) {
     // Map the memory
     CHECK_CUDA_DRIVER_ERROR(cuMemMap(addr, padded_size, 0, handle, 0), "Failed to map memory");
 
-    std::cout << "Address: " << std::hex << std::showbase << addr << " Buffer size: " << std::dec
-              << buffer_size << " Padded size: " << std::dec << padded_size << std::endl;
+    NIXL_INFO << "Address: " << std::hex << std::showbase << addr << " Buffer size: " << std::dec
+              << buffer_size << " Padded size: " << std::dec << padded_size;
 
     // Set the memory access rights
     access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
@@ -832,7 +823,7 @@ getVramDescCudaVmm(int devid, size_t buffer_size, uint8_t memset_value) {
         std::in_place, (uintptr_t)addr, buffer_size, devid, padded_size, handle);
 
 #else
-    std::cerr << "CUDA_FABRIC is not supported" << std::endl;
+    NIXL_ERROR << "CUDA_FABRIC is not supported";
     return std::nullopt;
 #endif /* HAVE_CUDA_FABRIC */
 }
@@ -892,7 +883,7 @@ getVramDesc(int devid, size_t buffer_size, bool isInit) {
     CHECK_HIP_ERROR(hipSetDevice(devid), "Failed to set device");
     return getVramDescRocm(devid, buffer_size, memset_value);
 #else
-    std::cerr << "VRAM not supported without CUDA, ROCm or Neuron" << std::endl;
+    NIXL_ERROR << "VRAM not supported without CUDA, ROCm or Neuron";
     return std::nullopt;
 #endif
 }
@@ -912,7 +903,7 @@ allocVramValueZero(int devid, size_t nbytes) {
 #else
     (void)devid;
     (void)nbytes;
-    std::cerr << "NIXL Device API support is not enabled in this build" << std::endl;
+    NIXL_ERROR << "NIXL Device API support is not enabled in this build";
     return std::nullopt;
 #endif
 }
@@ -947,17 +938,16 @@ openFileWithFlags(const std::string &file_name, int flags) {
     if (XFERBENCH_OP_READ == xferBenchConfig::op_type) {
         struct stat st;
         if (::stat(file_name.c_str(), &st) == 0) {
-            std::cout << "File " << file_name << " exists, size: " << st.st_size << std::endl;
+            NIXL_INFO << "File " << file_name << " exists, size: " << st.st_size;
             file_size = st.st_size;
         } else {
-            std::cout << "File " << file_name << " does not exist, will be created." << std::endl;
+            NIXL_INFO << "File " << file_name << " does not exist, will be created.";
         }
     }
 
     int fd = open(file_name.c_str(), flags, 0744);
     if (fd < 0) {
-        std::cerr << "Failed to open file: " << file_name << " with error: " << strerror(errno)
-                  << std::endl;
+        NIXL_ERROR << "Failed to open file: " << file_name << " with error: " << strerror(errno);
         return std::nullopt;
     }
 
@@ -971,7 +961,7 @@ createFileFds(std::string name, int num_files, const std::vector<std::string> &f
     int flags = O_RDWR | O_CREAT | O_LARGEFILE;
 
     if (!xferBenchConfig::isStorageBackend()) {
-        std::cerr << "Unknown storage backend: " << xferBenchConfig::backend << std::endl;
+        NIXL_ERROR << "Unknown storage backend: " << xferBenchConfig::backend;
         exit(EXIT_FAILURE);
     }
 
@@ -982,13 +972,13 @@ createFileFds(std::string name, int num_files, const std::vector<std::string> &f
     // Use provided filenames if available
     if (!filenames.empty()) {
         if (filenames.size() != static_cast<size_t>(num_files)) {
-            std::cerr << "Error: Number of filenames (" << filenames.size()
-                      << ") doesn't match num_files (" << num_files << ")" << std::endl;
+            NIXL_ERROR << "Number of filenames (" << filenames.size()
+                       << ") doesn't match num_files (" << num_files << ")";
             exit(EXIT_FAILURE);
         }
 
         for (const auto &file_name : filenames) {
-            std::cout << "Opening file: " << file_name << std::endl;
+            NIXL_INFO << "Opening file: " << file_name;
             auto fstate = openFileWithFlags(file_name, flags);
             if (!fstate) {
                 return {};
@@ -1008,7 +998,7 @@ createFileFds(std::string name, int num_files, const std::vector<std::string> &f
 
     for (int i = 0; i < num_files; i++) {
         std::string file_name = file_path + file_name_prefix + name + "_" + std::to_string(i);
-        std::cout << "Creating file: " << file_name << std::endl;
+        NIXL_INFO << "Creating file: " << file_name;
 
         auto fstate = openFileWithFlags(file_name, flags);
         if (!fstate) {
@@ -1036,7 +1026,7 @@ xferBenchNixlWorker::initBasicDescFile(size_t buffer_size, xferFileState &fstate
     // Fill up with data
     auto alloc = nixlAlloc::make(buffer_size);
     if (!alloc) {
-        std::cerr << "Failed to allocate " << buffer_size << " bytes of memory" << std::endl;
+        NIXL_ERROR << "Failed to allocate " << buffer_size << " bytes of memory";
         return std::nullopt;
     }
     void *buf = alloc->addr();
@@ -1050,8 +1040,7 @@ xferBenchNixlWorker::initBasicDescFile(size_t buffer_size, xferFileState &fstate
     while (remaining > 0) {
         ssize_t rc = pwrite(fd, write_ptr, remaining, offset);
         if (rc < 0) {
-            std::cerr << "Failed to write to file: " << fd << " with error: " << strerror(errno)
-                      << std::endl;
+            NIXL_ERROR << "Failed to write to file: " << fd << " with error: " << strerror(errno);
             return std::nullopt;
         }
 
@@ -1091,14 +1080,14 @@ cleanupBasicDescVram(xferBenchIOV &iov) {
 #elif HAVE_ROCM
     cleanupVramRocm(iov);
 #else
-    std::cerr << "VRAM not supported without CUDA, ROCm or Neuron" << std::endl;
+    NIXL_ERROR << "VRAM not supported without CUDA, ROCm or Neuron";
 #endif
 }
 
 static void
 cleanupBasicDescObj(xferBenchIOV &iov) {
     if (!xferBenchUtils::rmObj(iov.metaInfo)) {
-        std::cerr << "Failed to remove object: " << iov.metaInfo << std::endl;
+        NIXL_ERROR << "Failed to remove object: " << iov.metaInfo;
         exit(EXIT_FAILURE);
     }
 }
@@ -1141,8 +1130,8 @@ xferBenchNixlWorker::ensureFileHasConsistencyData(const GusliDeviceConfig &devic
 
     int fd = open(device.device_path.c_str(), flags, 0744);
     if (fd < 0) {
-        std::cerr << "Failed to open GUSLI file: " << device.device_path << ": " << strerror(errno)
-                  << std::endl;
+        NIXL_ERROR << "Failed to open GUSLI file: " << device.device_path << ": "
+                   << strerror(errno);
         return false;
     }
 
@@ -1164,10 +1153,9 @@ xferBenchNixlWorker::ensureFileHasConsistencyData(const GusliDeviceConfig &devic
     }
 
     if (needs_write) {
-        std::cout << "Warning: GUSLI file '" << device.device_path << "' at offset "
-                  << device.dev_offset << " does not contain expected pattern (0x" << std::hex
-                  << (int)XFERBENCH_TARGET_BUFFER_ELEMENT << std::dec << "). Overwriting."
-                  << std::endl;
+        NIXL_WARN << "GUSLI file '" << device.device_path << "' at offset " << device.dev_offset
+                  << " does not contain expected pattern (" << std::hex << std::showbase
+                  << (int)XFERBENCH_TARGET_BUFFER_ELEMENT << std::dec << "). Overwriting.";
 
         auto alloc = nixlAlloc::make(size);
         if (!alloc) {
@@ -1183,8 +1171,8 @@ xferBenchNixlWorker::ensureFileHasConsistencyData(const GusliDeviceConfig &devic
         while (remaining > 0) {
             ssize_t rc = pwrite(fd, write_ptr, remaining, offset);
             if (rc < 0) {
-                std::cerr << "Failed to write to " << device.device_path << " at offset " << offset
-                          << ": " << strerror(errno) << std::endl;
+                NIXL_ERROR << "Failed to write to " << device.device_path << " at offset " << offset
+                           << ": " << strerror(errno);
                 close(fd);
                 return false;
             }
@@ -1193,10 +1181,10 @@ xferBenchNixlWorker::ensureFileHasConsistencyData(const GusliDeviceConfig &devic
             write_ptr += rc;
         }
     } else {
-        std::cout << "GUSLI file '" << device.device_path << "' at offset " << device.dev_offset
-                  << " already contains expected pattern (0x" << std::hex
+        NIXL_INFO << "GUSLI file '" << device.device_path << "' at offset " << device.dev_offset
+                  << " already contains expected pattern (" << std::hex << std::showbase
                   << (int)XFERBENCH_TARGET_BUFFER_ELEMENT << std::dec
-                  << "). Skipping initialization." << std::endl;
+                  << "). Skipping initialization.";
     }
 
     close(fd);
@@ -1207,7 +1195,7 @@ xferBenchNixlWorker::ensureFileHasConsistencyData(const GusliDeviceConfig &devic
 std::vector<std::vector<xferBenchIOV>>
 xferBenchNixlWorker::allocateMemory(int num_threads) {
     if (num_threads < 1) {
-        std::cerr << "Invalid worker count for buffer allocation" << std::endl;
+        NIXL_ERROR << "Invalid worker count for buffer allocation";
         return {};
     }
     std::vector<std::vector<xferBenchIOV>> iov_lists;
@@ -1220,14 +1208,14 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
         num_devices = xferBenchConfig::num_target_dev;
     }
     if (num_devices == 0) {
-        std::cerr << "No devices available for buffer allocation" << std::endl;
+        NIXL_ERROR << "No devices available for buffer allocation";
         return {};
     }
     buffer_size = xferBenchConfig::total_buffer_size / (num_devices * num_threads);
 
     if (xferBenchConfig::storage_enable_direct) {
         if (xferBenchConfig::page_size == 0) {
-            std::cerr << "Error: Invalid page size returned by sysconf" << std::endl;
+            NIXL_ERROR << "Invalid page size returned by sysconf";
             exit(EXIT_FAILURE);
         }
         buffer_size =
@@ -1241,7 +1229,7 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
     // use OBJ_SEG addressing semantics. Handle it before isObjStorageBackend()
     // so REDIS does not enter the S3/Azure putObj registration path.
     if (xferBenchConfig::backend == XFERBENCH_BACKEND_WQS) {
-        std::cout << "WQS objects will be registered for each block size and batch" << std::endl;
+        NIXL_INFO << "WQS objects will be registered for each block size and batch";
     } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_REDIS) {
         struct timeval tv;
         gettimeofday(&tv, nullptr);
@@ -1256,13 +1244,13 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
                 if (xferBenchConfig::op_type == XFERBENCH_OP_READ) {
                     const size_t seed_size = xferBenchConfig::max_block_size;
                     if (!xferBenchUtils::putRedis(seed_size, unique_name)) {
-                        std::cerr << "Failed to seed Redis key: " << unique_name << std::endl;
+                        NIXL_ERROR << "Failed to seed Redis key: " << unique_name;
                         exit(EXIT_FAILURE);
                     }
                 }
 
                 xferBenchIOV redis_desc(0, buffer_size, i, unique_name);
-                std::cout << "Creating Redis key: " << unique_name << std::endl;
+                NIXL_INFO << "Creating Redis key: " << unique_name;
                 iov_list.push_back(redis_desc);
             }
             nixl_reg_dlist_t desc_list = iovListToNixlRegDlist(iov_list, OBJ_SEG);
@@ -1296,9 +1284,9 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
             total_keys += iov_list.size();
             remote_iovs.push_back(iov_list);
         }
-        std::cout << "DOCA_MEMOS: Registered " << total_keys << " keys across " << num_threads
+        NIXL_INFO << "DOCA_MEMOS: Registered " << total_keys << " keys across " << num_threads
                   << " threads x " << num_devices << " devices x " << keys_per_thread
-                  << " keys/device" << std::endl;
+                  << " keys/device";
     } else if (xferBenchConfig::isObjStorageBackend()) {
         buffer_size = xferBenchConfig::max_block_size;
 
@@ -1310,8 +1298,8 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
                 std::to_string(timestamp);
         };
 
-        std::cout << "Using " << num_threads * num_devices << " objects of " << buffer_size
-                  << " bytes" << std::endl;
+        NIXL_INFO << "Using " << num_threads * num_devices << " objects of " << buffer_size
+                  << " bytes";
 
         // A READ first needs its objects created. Each put is a network round
         // trip, so they are issued concurrently.
@@ -1326,7 +1314,7 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
                     obj_ok[n] = 1;
                 } else {
 #pragma omp critical
-                    std::cerr << "Failed to put object: " << name << std::endl;
+                    NIXL_ERROR << "Failed to put object: " << name;
                 }
             }
 
@@ -1336,7 +1324,7 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
                         xferBenchUtils::rmObj(obj_name(n / num_devices, n % num_devices));
                     }
                 }
-                std::cerr << "Failed to create the objects of the READ run" << std::endl;
+                NIXL_ERROR << "Failed to create the objects of the READ run";
                 exit(EXIT_FAILURE);
             }
         }
@@ -1348,9 +1336,7 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
                 std::string unique_name = obj_name(list_idx, i);
                 auto basic_desc = initBasicDescObj(buffer_size, obj_dev_id, unique_name);
                 if (basic_desc) {
-                    if (xferBenchUtils::debugEnabled()) {
-                        std::cout << "Creating obj: " << unique_name << std::endl;
-                    }
+                    NIXL_DEBUG << "Creating obj: " << unique_name;
                     iov_list.push_back(basic_desc.value());
                 }
             }
@@ -1361,7 +1347,7 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
     } else if (XFERBENCH_BACKEND_GUSLI == xferBenchConfig::backend) {
         // GUSLI backend uses block device descriptors
         if (gusli_devices.empty()) {
-            std::cerr << "No GUSLI devices configured" << std::endl;
+            NIXL_ERROR << "No GUSLI devices configured";
             exit(EXIT_FAILURE);
         }
 
@@ -1395,16 +1381,16 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
         int remainder_buffers = num_buffers % num_files;
 
         if (num_files > num_buffers) {
-            std::cerr << "Error: number of buffers (" << num_buffers
-                      << ") needs to be bigger or equal to the number of files (" << num_files
-                      << "). Try adjusting num_files." << std::endl;
+            NIXL_ERROR << "number of buffers (" << num_buffers
+                       << ") needs to be bigger or equal to the number of files (" << num_files
+                       << "). Try adjusting num_files.";
             exit(EXIT_FAILURE);
         }
 
         if (remainder_buffers != 0) {
-            std::cerr << "Error: number of buffers (" << num_buffers
-                      << ") needs to be divisible by the number of files (" << num_files
-                      << "). Try adjusting num_files." << std::endl;
+            NIXL_ERROR << "number of buffers (" << num_buffers
+                       << ") needs to be divisible by the number of files (" << num_files
+                       << "). Try adjusting num_files.";
             exit(EXIT_FAILURE);
         }
 
@@ -1418,7 +1404,7 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
         }
         remote_fds = createFileFds(getName(), num_files, filenames);
         if (remote_fds.empty()) {
-            std::cerr << "Failed to create " << xferBenchConfig::backend << " file" << std::endl;
+            NIXL_ERROR << "Failed to create " << xferBenchConfig::backend << " file";
             exit(EXIT_FAILURE);
         }
 
@@ -1463,7 +1449,7 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
                 basic_desc = initBasicDescVram(buffer_size, i);
                 break;
             default:
-                std::cerr << "Unsupported mem type: " << seg_type << std::endl;
+                NIXL_ERROR << "Unsupported mem type: " << seg_type;
                 exit(EXIT_FAILURE);
             }
 
@@ -1502,7 +1488,7 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
     if (xferBenchConfig::use_device_api && isTarget()) {
         completion_counter_iov = initCompletionCounterVram();
         if (!completion_counter_iov.has_value()) {
-            std::cerr << "NIXL: failed to allocate completion counter for Device API" << std::endl;
+            NIXL_ERROR << "NIXL: failed to allocate completion counter for Device API";
             std::exit(EXIT_FAILURE);
         }
         std::vector<xferBenchIOV> cc_list{completion_counter_iov.value()};
@@ -1522,10 +1508,10 @@ xferBenchNixlWorker::deallocateMemory(std::vector<std::vector<xferBenchIOV>> &io
             num_objs += region.iovs().size();
         }
         if (xferBenchConfig::backend == XFERBENCH_BACKEND_WQS) {
-            std::cout << "Releasing " << num_objs
-                      << " WQS registrations; objects remain for storage eviction" << std::endl;
+            NIXL_INFO << "Releasing " << num_objs
+                      << " WQS registrations; objects remain for storage eviction";
         } else {
-            std::cout << "Removing " << num_objs << " objects" << std::endl;
+            NIXL_INFO << "Removing " << num_objs << " objects";
         }
     }
     // Ordering: deregister remote regions before local ones
@@ -1606,21 +1592,20 @@ xferBenchNixlWorker::exchangeMetadata() {
 
         ret = rt->recvInt(&meta_sz, srcrank);
         if (ret < 0) {
-            std::cerr << "NIXL: failed to receive metadata size" << std::endl;
+            NIXL_ERROR << "NIXL: failed to receive metadata size";
             return ret;
         }
 
         std::string remote_metadata(meta_sz, '\0');
         ret = rt->recvChar(remote_metadata.data(), meta_sz, srcrank);
         if (ret < 0) {
-            std::cerr << "NIXL: failed to receive metadata" << std::endl;
+            NIXL_ERROR << "NIXL: failed to receive metadata";
             return ret;
         }
 
         nixl_status_t status = agent->loadRemoteMD(remote_metadata, remote_agent_name);
         if (status != NIXL_SUCCESS) {
-            std::cerr << "NIXL: loadRemoteMD failed: " << nixlEnumStrings::statusStr(status)
-                      << std::endl;
+            NIXL_ERROR << "NIXL: loadRemoteMD failed: " << nixlEnumStrings::statusStr(status);
             return -1;
         }
     }
@@ -1650,7 +1635,7 @@ xferBenchNixlWorker::exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &l
             objects.reserve(local.size());
             for (const auto &iov : local) {
                 if (next_wqs_object_ > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
-                    std::cerr << "WQS benchmark object IDs exhausted" << std::endl;
+                    NIXL_ERROR << "WQS benchmark object IDs exhausted";
                     std::exit(EXIT_FAILURE);
                 }
                 const int id = static_cast<int>(next_wqs_object_++);
@@ -1702,8 +1687,8 @@ xferBenchNixlWorker::exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &l
                 const size_t keys_per_dev = xferBenchConfig::max_batch_size;
                 const size_t num_devs = keys.size() / keys_per_dev;
                 if (num_devs == 0 || iov_list.size() % num_devs != 0) {
-                    std::cerr << "DOCA_MEMOS: local IOV count " << iov_list.size()
-                              << " does not split across " << num_devs << " devices" << std::endl;
+                    NIXL_ERROR << "DOCA_MEMOS: local IOV count " << iov_list.size()
+                               << " does not split across " << num_devs << " devices";
                     std::exit(EXIT_FAILURE);
                 }
                 const size_t local_per_dev = iov_list.size() / num_devs;
@@ -1798,14 +1783,14 @@ xferBenchNixlWorker::exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &l
                 }
 
                 if (rt->recvInt(&desc_str_sz, srcrank) != 0) {
-                    std::cerr << "NIXL: failed to receive metadata size" << std::endl;
+                    NIXL_ERROR << "NIXL: failed to receive metadata size";
                     std::exit(EXIT_FAILURE);
                 }
 
                 std::string desc_str;
                 desc_str.resize(desc_str_sz, '\0');
                 if (rt->recvChar(desc_str.data(), desc_str.size(), srcrank) != 0) {
-                    std::cerr << "NIXL: failed to receive metadata" << std::endl;
+                    NIXL_ERROR << "NIXL: failed to receive metadata";
                     std::exit(EXIT_FAILURE);
                 }
 
@@ -1848,30 +1833,29 @@ xferBenchNixlWorker::exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &l
             }
             completion_counter_iov.reset();
             if (rt->recvInt(&desc_str_sz, srcrank) != 0) {
-                std::cerr << "NIXL: failed to receive completion counter descriptor size"
-                          << std::endl;
+                NIXL_ERROR << "NIXL: failed to receive completion counter descriptor size";
                 std::exit(EXIT_FAILURE);
             }
             std::string cc_str;
             cc_str.resize(static_cast<size_t>(desc_str_sz), '\0');
             if (rt->recvChar(cc_str.data(), cc_str.size(), srcrank) != 0) {
-                std::cerr << "NIXL: failed to receive completion counter descriptor" << std::endl;
+                NIXL_ERROR << "NIXL: failed to receive completion counter descriptor";
                 std::exit(EXIT_FAILURE);
             }
             cc_ser.importStr(cc_str);
             nixl_xfer_dlist_t remote_cc(&cc_ser);
             std::vector<xferBenchIOV> cc_iovs = nixlXferDlistToIOVList(remote_cc);
             if (cc_iovs.size() != 1) {
-                std::cerr << "NIXL: expected 1 completion counter descriptor, got "
-                          << cc_iovs.size() << std::endl;
+                NIXL_ERROR << "NIXL: expected 1 completion counter descriptor, got "
+                           << cc_iovs.size();
                 std::exit(EXIT_FAILURE);
             }
             completion_counter_iov = cc_iovs[0];
             if (completion_counter_iov->len != deviceCounterBytes()) {
-                std::cerr << "NIXL: completion counter descriptor size mismatch: received "
-                          << completion_counter_iov->len << " bytes, expected "
-                          << deviceCounterBytes() << " bytes for "
-                          << xferBenchConfig::device_channel_num << " channels" << std::endl;
+                NIXL_ERROR << "NIXL: completion counter descriptor size mismatch: received "
+                           << completion_counter_iov->len << " bytes, expected "
+                           << deviceCounterBytes() << " bytes for "
+                           << xferBenchConfig::device_channel_num << " channels";
                 std::exit(EXIT_FAILURE);
             }
         }
@@ -1938,7 +1922,7 @@ xferBenchNixlWorker::validateTransfer(bool is_initiator,
             if (!std::all_of(bytes, bytes + iov.len, [](uint8_t value) {
                     return value == XFERBENCH_INITIATOR_BUFFER_ELEMENT;
                 })) {
-                std::cerr << "WQS write consistency check failed" << std::endl;
+                NIXL_ERROR << "WQS write consistency check failed";
                 return false;
             }
         }
@@ -2134,8 +2118,8 @@ releaseSlotHandles(nixlAgent *agent,
     if (!nixlbench::releaseTransferHandles(
             *agent, slot.req, slot.prep_local_dlist, slot.prep_remote_dlist, deadline)) {
         // Returning would let the caller deregister or free buffers still owned by the backend.
-        std::cerr << "Could not release a transfer request or its descriptors; "
-                  << "exiting before buffer teardown" << std::endl;
+        NIXL_ERROR << "Could not release a transfer request or its descriptors; "
+                   << "exiting before buffer teardown";
         std::_Exit(EXIT_FAILURE);
     }
     slot.in_flight = false;
@@ -2186,7 +2170,7 @@ execMemosKeyPoolLoop(nixlAgent *agent,
     const size_t batch = xferBenchConfig::max_batch_size;
     const size_t keys = xferBenchConfig::memos_keys_per_thread;
     if (local_iov.size() != keys || remote_iov.size() != keys) {
-        std::cerr << "DOCA_MEMOS: key-pool descriptor count mismatch" << std::endl;
+        NIXL_ERROR << "DOCA_MEMOS: key-pool descriptor count mismatch";
         return -1;
     }
     const auto cancelled = [&] { return terminate_ptr && terminate_ptr->load(); };
@@ -2240,7 +2224,7 @@ execMemosKeyPoolLoop(nixlAgent *agent,
         return success ? 0 : -1;
     }
     catch (const std::exception &error) {
-        std::cerr << "MEMOS worker transfer failed: " << error.what() << std::endl;
+        NIXL_ERROR << "MEMOS worker transfer failed: " << error.what();
         return -1;
     }
 }
@@ -2264,15 +2248,14 @@ execTransferLoop(nixlAgent *agent,
                  const std::atomic<int> *terminate_ptr = nullptr) {
     const int depth = std::min(descriptor_depth, num_iter);
     if (depth < descriptor_depth && num_iter > 1 && omp_get_thread_num() == 0) {
-        std::cout << "Warning: capping descriptor_depth from " << descriptor_depth << " to "
-                  << depth << " (phase num_iter=" << num_iter << ")" << std::endl;
+        NIXL_WARN << "capping descriptor_depth from " << descriptor_depth << " to " << depth
+                  << " (phase num_iter=" << num_iter << ")";
     }
     const bool recreate = xferBenchConfig::recreate_xfer;
 
     if (local_iov.size() % descriptor_depth != 0) {
-        std::cerr << "Error: descriptor count (" << local_iov.size()
-                  << ") is not evenly divisible by descriptor depth (" << descriptor_depth << ")"
-                  << std::endl;
+        NIXL_ERROR << "descriptor count (" << local_iov.size()
+                   << ") is not evenly divisible by descriptor depth (" << descriptor_depth << ")";
         return -1;
     }
     // Capping concurrency must preserve each request's original descriptor group.
@@ -2297,15 +2280,15 @@ execTransferLoop(nixlAgent *agent,
         nixl_status_t rc =
             prepareSlot(agent, backend_engine, op, target, params, thread_stats, slots[s]);
         if (rc != NIXL_SUCCESS) [[unlikely]] {
-            std::cerr << "prepareSlot failed for slot " << s << ": "
-                      << nixlEnumStrings::statusStr(rc) << std::endl;
+            NIXL_ERROR << "prepareSlot failed for slot " << s << ": "
+                       << nixlEnumStrings::statusStr(rc);
             cleanupSlots(agent, backend_engine, slots);
             return -1;
         }
         rc = postSlot(agent, thread_stats, slots[s]);
         if (rc != NIXL_SUCCESS) [[unlikely]] {
-            std::cerr << "postSlot failed for slot " << s << ": " << nixlEnumStrings::statusStr(rc)
-                      << std::endl;
+            NIXL_ERROR << "postSlot failed for slot " << s << ": "
+                       << nixlEnumStrings::statusStr(rc);
             cleanupSlots(agent, backend_engine, slots);
             return -1;
         }
@@ -2328,8 +2311,8 @@ execTransferLoop(nixlAgent *agent,
             }
 
             if (rc != NIXL_SUCCESS) [[unlikely]] {
-                std::cerr << "Transfer failed on slot " << s << ": "
-                          << nixlEnumStrings::statusStr(rc) << std::endl;
+                NIXL_ERROR << "Transfer failed on slot " << s << ": "
+                           << nixlEnumStrings::statusStr(rc);
                 cleanupSlots(agent, backend_engine, slots);
                 return -1;
             }
@@ -2350,15 +2333,15 @@ execTransferLoop(nixlAgent *agent,
             if (recreate) {
                 rc = recycleSlot(agent, backend_engine, slots[s]);
                 if (rc != NIXL_SUCCESS) [[unlikely]] {
-                    std::cerr << "recycleSlot failed for slot " << s << ": "
-                              << nixlEnumStrings::statusStr(rc) << std::endl;
+                    NIXL_ERROR << "recycleSlot failed for slot " << s << ": "
+                               << nixlEnumStrings::statusStr(rc);
                     cleanupSlots(agent, backend_engine, slots);
                     return -1;
                 }
                 rc = prepareSlot(agent, backend_engine, op, target, params, thread_stats, slots[s]);
                 if (rc != NIXL_SUCCESS) [[unlikely]] {
-                    std::cerr << "prepareSlot failed on resubmit for slot " << s << ": "
-                              << nixlEnumStrings::statusStr(rc) << std::endl;
+                    NIXL_ERROR << "prepareSlot failed on resubmit for slot " << s << ": "
+                               << nixlEnumStrings::statusStr(rc);
                     cleanupSlots(agent, backend_engine, slots);
                     return -1;
                 }
@@ -2366,8 +2349,8 @@ execTransferLoop(nixlAgent *agent,
 
             rc = postSlot(agent, thread_stats, slots[s]);
             if (rc != NIXL_SUCCESS) [[unlikely]] {
-                std::cerr << "postSlot failed on resubmit for slot " << s << ": "
-                          << nixlEnumStrings::statusStr(rc) << std::endl;
+                NIXL_ERROR << "postSlot failed on resubmit for slot " << s << ": "
+                           << nixlEnumStrings::statusStr(rc);
                 cleanupSlots(agent, backend_engine, slots);
                 return -1;
             }
@@ -2393,8 +2376,7 @@ execTransfer(nixlAgent *agent,
     if (xferBenchConfig::backend == XFERBENCH_BACKEND_DOCA_MEMOS &&
         (num_threads <= 0 || local_iovs.size() != static_cast<size_t>(num_threads) ||
          remote_iovs.size() != static_cast<size_t>(num_threads))) {
-        std::cerr << "MEMOS per-worker descriptor lists do not match the requested worker count"
-                  << std::endl;
+        NIXL_ERROR << "MEMOS per-worker descriptor lists do not match the requested worker count";
         return -1;
     }
     int ret = 0;
@@ -2407,7 +2389,7 @@ execTransfer(nixlAgent *agent,
         const bool team_matches = xferBenchConfig::backend != XFERBENCH_BACKEND_DOCA_MEMOS ||
             omp_get_num_threads() == num_threads;
         if (!team_matches && tid == 0) {
-            std::cerr << "MEMOS did not obtain the requested worker count" << std::endl;
+            NIXL_ERROR << "MEMOS did not obtain the requested worker count";
         }
         const auto &local_iov = local_iovs[tid];
         const auto &remote_iov = remote_iovs[tid];
@@ -2424,7 +2406,7 @@ execTransfer(nixlAgent *agent,
             }
         }
         catch (const std::exception &error) {
-            std::cerr << "MEMOS worker setup failed: " << error.what() << std::endl;
+            NIXL_ERROR << "MEMOS worker setup failed: " << error.what();
             setup_ready = false;
         }
 
@@ -2478,8 +2460,7 @@ execDeviceTransfer(nixlMemViewH local_mvh,
 #ifdef NIXLBENCH_DEVICE_API
     stats.clear();
     if (per_group_iter < 1) {
-        std::cerr << "NIXL Device API requires at least one transfer iteration per group"
-                  << std::endl;
+        NIXL_ERROR << "NIXL Device API requires at least one transfer iteration per group";
         return -1;
     }
     if (__builtin_expect(terminate_ptr && terminate_ptr->load(), 0)) {
@@ -2501,16 +2482,16 @@ execDeviceTransfer(nixlMemViewH local_mvh,
                 }
                 const cudaError_t error = cudaFreeAsync(buffer, 0);
                 if (error != cudaSuccess) {
-                    std::cerr << "Failed to free Device API duration buffer: "
-                              << cudaGetErrorString(error) << std::endl;
+                    NIXL_ERROR << "Failed to free Device API duration buffer: "
+                               << cudaGetErrorString(error);
                 }
             };
             free_buffer(device_post_duration_ns);
             free_buffer(device_xfer_duration_ns);
             const cudaError_t error = cudaStreamSynchronize(0);
             if (error != cudaSuccess) {
-                std::cerr << "Failed to free Device API duration buffers: "
-                          << cudaGetErrorString(error) << std::endl;
+                NIXL_ERROR << "Failed to free Device API duration buffers: "
+                           << cudaGetErrorString(error);
             }
         });
     // Stream-ordered on stream 0, which also runs the kernel: CUDA documents that cudaMalloc can
@@ -2544,8 +2525,7 @@ execDeviceTransfer(nixlMemViewH local_mvh,
     const nixlTime::us_t total_duration = total_timer.lap();
     stats.total_duration.add(total_duration);
     if (__builtin_expect(st != NIXL_SUCCESS, 0)) {
-        std::cerr << "nixlbenchLaunchDevicePut failed: " << nixlEnumStrings::statusStr(st)
-                  << std::endl;
+        NIXL_ERROR << "nixlbenchLaunchDevicePut failed: " << nixlEnumStrings::statusStr(st);
         return -1;
     }
     if (__builtin_expect(terminate_ptr && terminate_ptr->load(), 0)) {
@@ -2571,8 +2551,7 @@ execDeviceTransfer(nixlMemViewH local_mvh,
                 const size_t sample_idx = iter * num_groups + group_id;
                 if (post_duration_ns[sample_idx] == kUnwrittenDeviceDurationNs ||
                     xfer_duration_ns[sample_idx] == kUnwrittenDeviceDurationNs) {
-                    std::cerr << "NIXL Device API produced an incomplete duration sample"
-                              << std::endl;
+                    NIXL_ERROR << "NIXL Device API produced an incomplete duration sample";
                     return -1;
                 }
                 stats.post_duration.add(static_cast<double>(post_duration_ns[sample_idx]) / 1000.0);
@@ -2592,7 +2571,7 @@ execDeviceTransfer(nixlMemViewH local_mvh,
     (void)collect_iteration_stats;
     (void)stats;
     (void)terminate_ptr;
-    std::cerr << "NIXL Device API support is not enabled in this build" << std::endl;
+    NIXL_ERROR << "NIXL Device API support is not enabled in this build";
     return -1;
 #endif
 }
@@ -2620,9 +2599,9 @@ xferBenchNixlWorker::waitForDeviceCompletionCounter(const xferBenchIOV &counter_
         for (size_t channel = 0; channel < counters.size(); ++channel) {
             const auto &counter = counters[channel];
             if ((counter.error > 0) || (counter.done > expected_per_channel)) {
-                std::cerr << "NIXL Device API: " << phase << " failed on channel " << channel
-                          << ": done=" << counter.done << " expected=" << expected_per_channel
-                          << " error=" << counter.error << std::endl;
+                NIXL_ERROR << "NIXL Device API: " << phase << " failed on channel " << channel
+                           << ": done=" << counter.done << " expected=" << expected_per_channel
+                           << " error=" << counter.error;
                 terminate.store(1);
                 return false;
             }
@@ -2633,8 +2612,8 @@ xferBenchNixlWorker::waitForDeviceCompletionCounter(const xferBenchIOV &counter_
         }
         checkLiveness();
         if (signaled()) {
-            std::cerr << "NIXL Device API: " << phase
-                      << " wait interrupted by signal/liveness failure" << std::endl;
+            NIXL_ERROR << "NIXL Device API: " << phase
+                       << " wait interrupted by signal/liveness failure";
             return false;
         }
         std::this_thread::yield();
@@ -2645,7 +2624,7 @@ xferBenchNixlWorker::waitForDeviceCompletionCounter(const xferBenchIOV &counter_
     (void)expected_value;
     (void)phase;
     (void)checkLiveness;
-    std::cerr << "NIXL Device API support is not enabled in this build" << std::endl;
+    NIXL_ERROR << "NIXL Device API support is not enabled in this build";
     return false;
 #endif
 }
@@ -2660,7 +2639,7 @@ resetDeviceCounters(const xferBenchIOV &counter_iov) {
     CHECK_CUDA_ERROR(cudaStreamSynchronize(0), "Failed to synchronize completion counter reset");
 #else
     (void)counter_iov;
-    std::cerr << "NIXL Device API support is not enabled in this build" << std::endl;
+    NIXL_ERROR << "NIXL Device API support is not enabled in this build";
 #endif
 }
 
@@ -2723,7 +2702,7 @@ execQuery(nixlAgent *agent,
             thread_stats.transfer_duration.add(timer.lap());
 
             if (__builtin_expect(rc != NIXL_SUCCESS, 0)) {
-                std::cerr << "queryMem failed: " << nixlEnumStrings::statusStr(rc) << std::endl;
+                NIXL_ERROR << "queryMem failed: " << nixlEnumStrings::statusStr(rc);
 #pragma omp atomic write
                 ret = -1;
                 break;
@@ -2752,15 +2731,13 @@ xferBenchNixlWorker::transfer(size_t block_size,
     // QUERY op_type: benchmark queryMem instead of read/write transfers
     if (xferBenchConfig::op_type == XFERBENCH_OP_QUERY) {
         if (!xferBenchConfig::isStorageBackend()) {
-            std::cerr << "QUERY requires a storage backend, got " << xferBenchConfig::backend
-                      << std::endl;
+            NIXL_ERROR << "QUERY requires a storage backend, got " << xferBenchConfig::backend;
             return std::variant<xferBenchStats, int>(-1);
         }
 
         // Write every remote descriptor once in one slot so queryMem measures hits.
         xferBenchStats prepop_stats;
-        std::cout << "Pre-populating with " << block_size << " byte values before QUERY test..."
-                  << std::endl;
+        NIXL_INFO << "Pre-populating with " << block_size << " byte values before QUERY test...";
         ret = execTransfer(agent,
                            backend_engine,
                            local_iovs,
@@ -2772,8 +2749,7 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            prepop_stats,
                            &terminate);
         if (ret < 0) {
-            std::cerr << "Failed to pre-populate for QUERY (block_size=" << block_size << ")"
-                      << std::endl;
+            NIXL_ERROR << "Failed to pre-populate for QUERY (block_size=" << block_size << ")";
             return std::variant<xferBenchStats, int>(ret);
         }
 
@@ -2811,7 +2787,7 @@ xferBenchNixlWorker::transfer(size_t block_size,
     nixl_xfer_op_t xfer_op = XFERBENCH_OP_READ == xferBenchConfig::op_type ? NIXL_READ : NIXL_WRITE;
 
     if (!rt->checkKeepAlive()) { // also refreshes the lease internally.
-        std::cerr << "nixlbench: keepalive failed before transfer — aborting" << std::endl;
+        NIXL_ERROR << "nixlbench: keepalive failed before transfer — aborting";
         return std::variant<xferBenchStats, int>(-1);
     }
 
@@ -2823,8 +2799,8 @@ xferBenchNixlWorker::transfer(size_t block_size,
     if (xferBenchConfig::backend == XFERBENCH_BACKEND_DOCA_MEMOS &&
         xferBenchConfig::op_type == XFERBENCH_OP_READ) {
         xferBenchStats prepop_stats;
-        std::cout << "DOCA_MEMOS: Pre-populating keys with " << block_size
-                  << " byte values before READ test..." << std::endl;
+        NIXL_INFO << "DOCA_MEMOS: Pre-populating keys with " << block_size
+                  << " byte values before READ test...";
 
         ret = execTransfer(agent,
                            backend_engine,
@@ -2840,14 +2816,14 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            prepop_stats,
                            &terminate);
         if (ret < 0) {
-            std::cerr << "DOCA_MEMOS: Failed to pre-populate keys for READ (block_size="
-                      << block_size << ")" << std::endl;
+            NIXL_ERROR << "DOCA_MEMOS: Failed to pre-populate keys for READ (block_size="
+                       << block_size << ")";
             return std::variant<xferBenchStats, int>(ret);
         }
-        std::cout << "DOCA_MEMOS: Key pre-population complete" << std::endl;
+        NIXL_INFO << "DOCA_MEMOS: Key pre-population complete";
 
         // Verify pre-population by retrieving each object
-        std::cout << "DOCA_MEMOS: Verifying pre-populated keys..." << std::endl;
+        NIXL_INFO << "DOCA_MEMOS: Verifying pre-populated keys...";
         xferBenchStats verify_stats;
         ret = execTransfer(agent,
                            backend_engine,
@@ -2863,13 +2839,12 @@ xferBenchNixlWorker::transfer(size_t block_size,
                            verify_stats,
                            &terminate);
         if (ret < 0) {
-            std::cerr << "DOCA_MEMOS: Verification failed - retrieve operations failed after "
-                         "pre-population (block_size="
-                      << block_size << ")" << std::endl;
+            NIXL_ERROR << "DOCA_MEMOS: Verification failed - retrieve operations failed after "
+                          "pre-population (block_size="
+                       << block_size << ")";
             return std::variant<xferBenchStats, int>(ret);
         }
-        std::cout << "DOCA_MEMOS: Verification complete - all keys verified successfully"
-                  << std::endl;
+        NIXL_INFO << "DOCA_MEMOS: Verification complete - all keys verified successfully";
     }
 
     nixlMemViewH local_mvh = nullptr;
@@ -2887,17 +2862,17 @@ xferBenchNixlWorker::transfer(size_t block_size,
         const size_t num_groups = static_cast<size_t>(xferBenchConfig::deviceGroupNum());
         const size_t num_lists = num_groups + (xferBenchConfig::device_api_mixed ? 1 : 0);
         if (local_iovs.size() != num_lists || remote_iovs.size() != num_lists) {
-            std::cerr << "NIXL Device API requires one local and one remote IOV list per group "
-                      << (xferBenchConfig::device_api_mixed ? "plus one for the host READs " : "")
-                      << "(" << num_lists << "): local=" << local_iovs.size()
-                      << ", remote=" << remote_iovs.size() << std::endl;
+            NIXL_ERROR << "NIXL Device API requires one local and one remote IOV list per group "
+                       << (xferBenchConfig::device_api_mixed ? "plus one for the host READs " : "")
+                       << "(" << num_lists << "): local=" << local_iovs.size()
+                       << ", remote=" << remote_iovs.size();
             return std::variant<xferBenchStats, int>(-1);
         }
         const size_t local_regions = local_iovs.front().size();
         const size_t remote_regions = remote_iovs.front().size();
         if (__builtin_expect(local_regions != remote_regions, 0)) {
-            std::cerr << "NIXL Device API requires equal local/remote region counts: "
-                      << "local=" << local_regions << ", remote=" << remote_regions << std::endl;
+            NIXL_ERROR << "NIXL Device API requires equal local/remote region counts: "
+                       << "local=" << local_regions << ", remote=" << remote_regions;
             return std::variant<xferBenchStats, int>(-1);
         }
         num_regions = remote_regions;
@@ -2953,7 +2928,7 @@ xferBenchNixlWorker::transfer(size_t block_size,
             return device_ret;
         }
         if (host_ret < 0) {
-            std::cerr << "Host READs next to device GET failed" << std::endl;
+            NIXL_ERROR << "Host READs next to device GET failed";
             return host_ret;
         }
         if (collect_iteration_stats) {
@@ -3029,7 +3004,7 @@ xferBenchNixlWorker::poll(size_t block_size) {
         if (now - last_liveness_check >= liveness_check_interval) {
             last_liveness_check = now;
             if (rt && !rt->areAllPeersAlive()) {
-                std::cerr << "nixlbench: peer liveness check failed — aborting poll" << std::endl;
+                NIXL_ERROR << "nixlbench: peer liveness check failed — aborting poll";
                 terminate.store(1);
             }
         }
@@ -3079,21 +3054,21 @@ xferBenchNixlWorker::poll(size_t block_size) {
 int
 xferBenchNixlWorker::synchronizeStart() {
     if (IS_PAIRWISE_AND_SG()) {
-        std::cout << "Waiting for all processes to start... (expecting " << rt->getSize()
+        NIXL_INFO << "Waiting for all processes to start... (expecting " << rt->getSize()
                   << " total: " << xferBenchConfig::num_initiator_dev << " initiators and "
-                  << xferBenchConfig::num_target_dev << " targets)" << std::endl;
+                  << xferBenchConfig::num_target_dev << " targets)";
     } else {
-        std::cout << "Waiting for all processes to start... (expecting " << rt->getSize()
-                  << " total)" << std::endl;
+        NIXL_INFO << "Waiting for all processes to start... (expecting " << rt->getSize()
+                  << " total)";
     }
 
     if (rt) {
         int ret = rt->barrier("start_barrier");
         if (ret != 0) {
-            std::cerr << "Failed to synchronize at start barrier" << std::endl;
+            NIXL_ERROR << "Failed to synchronize at start barrier";
             return -1;
         }
-        std::cout << "All processes are ready to proceed" << std::endl;
+        NIXL_INFO << "All processes are ready to proceed";
         return 0;
     }
     return -1;
@@ -3118,8 +3093,8 @@ nixlMemViewH
 xferBenchNixlWorker::prepareGPURemoteView(
     std::span<const std::vector<xferBenchIOV>> remote_iov_lists) {
     if (remote_agent_name.empty()) {
-        std::cerr << "NIXL Device API: remote_agent_name is empty; "
-                  << "exchangeMetadata must be called before prepareGPURemoteView" << std::endl;
+        NIXL_ERROR << "NIXL Device API: remote_agent_name is empty; "
+                   << "exchangeMetadata must be called before prepareGPURemoteView";
         std::exit(EXIT_FAILURE);
     }
     nixl_remote_dlist_t remote_list(VRAM_SEG);

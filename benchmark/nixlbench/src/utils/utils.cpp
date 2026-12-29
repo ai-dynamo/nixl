@@ -36,6 +36,7 @@
 #include <filesystem>
 #include <gflags/gflags.h>
 #include <nixl.h>
+#include <utils/common/nixl_log.h>
 
 #include "runtime/etcd/etcd_rt.h"
 #include "utils/neuron.h"
@@ -80,10 +81,10 @@ buildRedisCliPrefix() {
 
 bool
 runRedisCli(const std::string &cmd, const std::string &operation) {
-    std::cout << operation << std::endl;
+    NIXL_INFO << operation;
     int result = system(cmd.c_str());
     if (result != 0) {
-        std::cerr << "Failed to " << operation << " (exit code: " << result << ")" << std::endl;
+        NIXL_ERROR << "Failed to " << operation << " (exit code: " << result << ")";
         return false;
     }
     return true;
@@ -92,7 +93,7 @@ runRedisCli(const std::string &cmd, const std::string &operation) {
 bool
 getRedisBench(size_t buffer_size, const std::string &key, void *buffer) {
     if (buffer_size > 0 && !buffer) {
-        std::cerr << "Invalid Redis GET output buffer for key: " << key << std::endl;
+        NIXL_ERROR << "Invalid Redis GET output buffer for key: " << key;
         return false;
     }
 
@@ -106,8 +107,8 @@ getRedisBench(size_t buffer_size, const std::string &key, void *buffer) {
 
     int fd = open(filename.c_str(), O_RDONLY);
     if (fd < 0) {
-        std::cerr << "Failed to open Redis GET output: " << filename
-                  << " with error: " << strerror(errno) << std::endl;
+        NIXL_ERROR << "Failed to open Redis GET output: " << filename
+                   << " with error: " << strerror(errno);
         unlink(filename.c_str());
         return false;
     }
@@ -116,8 +117,8 @@ getRedisBench(size_t buffer_size, const std::string &key, void *buffer) {
     close(fd);
     unlink(filename.c_str());
     if (rc < 0 || static_cast<size_t>(rc) != buffer_size) {
-        std::cerr << "Redis GET size mismatch for key " << key << ": expected " << buffer_size
-                  << " bytes, got " << (rc < 0 ? 0 : rc) << " bytes" << std::endl;
+        NIXL_ERROR << "Redis GET size mismatch for key " << key << ": expected " << buffer_size
+                   << " bytes, got " << (rc < 0 ? 0 : rc) << " bytes";
         return false;
     }
     return true;
@@ -263,8 +264,7 @@ validateAsioPort(const char *flagname, std::uint32_t value) {
     if (value <= 65535) {
         return true;
     }
-    std::cerr << "Invalid value for --" << flagname << ": " << value << " (must be <= 65535)"
-              << std::endl;
+    NIXL_ERROR << "Invalid value for --" << flagname << ": " << value << " (must be <= 65535)";
     return false;
 }
 } // namespace
@@ -282,8 +282,7 @@ validateAsioRecvTimeout(const char *flagname, std::uint32_t value) {
     if (value > 0) {
         return true;
     }
-    std::cerr << "Invalid value for --" << flagname << ": " << value << " (must be > 0)"
-              << std::endl;
+    NIXL_ERROR << "Invalid value for --" << flagname << ": " << value << " (must be > 0)";
     return false;
 }
 } // namespace
@@ -555,7 +554,7 @@ bool xferBenchConfig::device_api_mixed = false;
 static bool
 validateDeviceAPIConfig() {
     auto reject = [](const char *reason) {
-        std::cerr << "Invalid configuration for NIXL Device API: " << reason << std::endl;
+        NIXL_ERROR << "Invalid configuration for NIXL Device API: " << reason;
         return false;
     };
 #ifdef NIXLBENCH_DEVICE_API
@@ -603,8 +602,8 @@ validateDeviceAPIConfig() {
             return reject("--progress_threads is not supported with device_mode=proxy");
         }
         if (xferBenchConfig::enable_pt) {
-            std::cout << "WARNING: Disabling --enable_pt; device_mode=proxy runs its own "
-                      << "progress threads" << std::endl;
+            NIXL_WARN << "Disabling --enable_pt; device_mode=proxy runs its own "
+                      << "progress threads";
             xferBenchConfig::enable_pt = false;
         }
     } else if (!gpunetio && !xferBenchConfig::enable_pt) {
@@ -636,22 +635,20 @@ setupDeviceAPIConfig() {
     const int num_threads = xferBenchConfig::num_threads;
 
     if ((num_threads < 1) || (num_threads > 1024)) {
-        std::cerr << "Invalid value for --num_threads: " << num_threads
-                  << ". Device API requires a GPU kernel block thread count in [1, 1024]"
-                  << std::endl;
+        NIXL_ERROR << "Invalid value for --num_threads: " << num_threads
+                   << ". Device API requires a GPU kernel block thread count in [1, 1024]";
         return false;
     }
     if ((num_threads > XFERBENCH_DEVICE_WARP_SIZE) &&
         (num_threads % XFERBENCH_DEVICE_WARP_SIZE != 0)) {
-        std::cerr << "Invalid value for --num_threads: " << num_threads
-                  << ". Device API requires block_threads > 32 must be a multiple of 32"
-                  << std::endl;
+        NIXL_ERROR << "Invalid value for --num_threads: " << num_threads
+                   << ". Device API requires block_threads > 32 must be a multiple of 32";
         return false;
     }
     if (xferBenchConfig::device_channel_num < 0) {
-        std::cerr << "Invalid value for --device_channel_num: "
-                  << xferBenchConfig::device_channel_num
-                  << ". Device API channel number must be >= 0" << std::endl;
+        NIXL_ERROR << "Invalid value for --device_channel_num: "
+                   << xferBenchConfig::device_channel_num
+                   << ". Device API channel number must be >= 0";
         return false;
     }
 
@@ -661,30 +658,28 @@ setupDeviceAPIConfig() {
     if (xferBenchConfig::device_channel_num == 0) {
         xferBenchConfig::device_channel_num = group_num;
     } else if (xferBenchConfig::device_channel_num > group_num) {
-        std::cout << "WARNING: Adjusting --device_channel_num from "
-                  << xferBenchConfig::device_channel_num << " to Device API group number "
-                  << group_num << std::endl;
+        NIXL_WARN << "Adjusting --device_channel_num from " << xferBenchConfig::device_channel_num
+                  << " to Device API group number " << group_num;
         xferBenchConfig::device_channel_num = group_num;
     }
     if ((group_num % xferBenchConfig::device_channel_num) != 0) {
-        std::cerr << "Invalid value for --device_channel_num: "
-                  << xferBenchConfig::device_channel_num
-                  << ". nixlbench requires Device API group number " << group_num
-                  << " to be a multiple of the channel number" << std::endl;
+        NIXL_ERROR << "Invalid value for --device_channel_num: "
+                   << xferBenchConfig::device_channel_num
+                   << ". nixlbench requires Device API group number " << group_num
+                   << " to be a multiple of the channel number";
         return false;
     }
     if (xferBenchConfig::num_iter < group_num) {
-        std::cerr << "Invalid value for --num_iter: " << xferBenchConfig::num_iter
-                  << " , must not be smaller than Device API group number: " << group_num
-                  << std::endl;
+        NIXL_ERROR << "Invalid value for --num_iter: " << xferBenchConfig::num_iter
+                   << " , must not be smaller than Device API group number: " << group_num;
         return false;
     }
 
     xferBenchConfig::num_threads = 1;
-    std::cout << "Device API mode: kernel block_threads = " << xferBenchConfig::block_threads
+    NIXL_INFO << "Device API mode: kernel block_threads = " << xferBenchConfig::block_threads
               << ", group_num = " << group_num
               << ", channel_num = " << xferBenchConfig::device_channel_num
-              << ", num_threads forced to 1" << std::endl;
+              << ", num_threads forced to 1";
     return true;
 }
 
@@ -720,15 +715,12 @@ isValidStorageInitiatorSeg(const std::string &backend,
     } else if (seg_type_str.compare(XFERBENCH_SEG_TYPE_VRAM) == 0) {
         seg_type = VRAM_SEG;
     } else {
-        std::cerr << "Unknown --initiator_seg_type=" << seg_type_str << std::endl;
+        NIXL_ERROR << "Unknown --initiator_seg_type=" << seg_type_str;
         return false;
     }
     if (std::find(backend_mems.begin(), backend_mems.end(), seg_type) == backend_mems.end()) {
-        std::cerr << backend << " does not support --initiator_seg_type=" << seg_type_str;
-        if (backend == XFERBENCH_BACKEND_AIS) {
-            std::cerr << "; use --initiator_seg_type=VRAM";
-        }
-        std::cerr << std::endl;
+        NIXL_ERROR << backend << " does not support --initiator_seg_type=" << seg_type_str
+                   << (backend == XFERBENCH_BACKEND_AIS ? "; use --initiator_seg_type=VRAM" : "");
         return false;
     }
     return true;
@@ -753,8 +745,8 @@ xferBenchConfig::parseConfig(int argc, char *argv[]) {
         std::string_view arg(argv[i]);
         for (const auto &disabledFlag : disabledFlags) {
             if (arg.find(disabledFlag) != std::string_view::npos) {
-                std::cerr << "--" << disabledFlag
-                          << " is disabled for nixlbench. Use --config_file instead." << std::endl;
+                NIXL_ERROR << "--" << disabledFlag
+                           << " is disabled for nixlbench. Use --config_file instead.";
                 gflags::ShowUsageWithFlags(argv[0]);
                 return -1;
             }
@@ -775,8 +767,7 @@ xferBenchConfig::loadParams(void) {
             tbl = std::make_unique<toml::table>(toml::parse_file(FLAGS_config_file));
         }
         catch (const toml::parse_error &err) {
-            std::cerr << "Failed to load config file: " << FLAGS_config_file << ": " << err.what()
-                      << std::endl;
+            NIXL_ERROR << "Failed to load config file: " << FLAGS_config_file << ": " << err.what();
             return -1;
         }
     }
@@ -817,29 +808,28 @@ xferBenchConfig::loadParams(void) {
         use_localized = NB_ARG(use_localized);
 
         if (use_localized < -1 || use_localized > 1) {
-            std::cerr << "--use_localized must be -1, 0, or 1" << std::endl;
+            NIXL_ERROR << "--use_localized must be -1, 0, or 1";
             return -1;
         }
 
         if (use_localized >= 0 && !enable_vmm) {
-            std::cerr << "--use_localized requires --enable_vmm" << std::endl;
+            NIXL_ERROR << "--use_localized requires --enable_vmm";
             return -1;
         }
 
         if (use_localized >= 0) {
 #if !HAVE_CUDA_LOCALITY_DOMAIN
-            std::cerr << "Localized VMM allocation is not supported by this CUDA version"
-                      << std::endl;
+            NIXL_ERROR << "Localized VMM allocation is not supported by this CUDA version";
             return -1;
 #endif
         }
 
         if (enable_vmm) {
 #if HAVE_ROCM
-            std::cerr << "VMM is not supported with ROCm" << std::endl;
+            NIXL_ERROR << "VMM is not supported with ROCm";
             return -1;
 #elif HAVE_CUDA && !HAVE_CUDA_FABRIC
-            std::cerr << "VMM is not supported in CUDA version " << CUDA_VERSION << std::endl;
+            NIXL_ERROR << "VMM is not supported in CUDA version " << CUDA_VERSION;
             return -1;
 #endif
         }
@@ -861,8 +851,8 @@ xferBenchConfig::loadParams(void) {
             if (posix_api_type != XFERBENCH_POSIX_API_AIO &&
                 posix_api_type != XFERBENCH_POSIX_API_URING &&
                 posix_api_type != XFERBENCH_POSIX_API_POSIXAIO) {
-                std::cerr << "Invalid POSIX API type: " << posix_api_type
-                          << ". Must be one of [AIO, URING, POSIXAIO]" << std::endl;
+                NIXL_ERROR << "Invalid POSIX API type: " << posix_api_type
+                           << ". Must be one of [AIO, URING, POSIXAIO]";
                 return -1;
             }
             posix_ios_pool_size = NB_ARG(posix_ios_pool_size);
@@ -905,7 +895,7 @@ xferBenchConfig::loadParams(void) {
             // S3/Azure object helpers, which DOCA_MEMOS does not implement. The
             // plugin verifies retrieved data internally on READ instead.
             if (NB_ARG(check_consistency)) {
-                std::cerr << "DOCA_MEMOS backend does not support --check_consistency" << std::endl;
+                NIXL_ERROR << "DOCA_MEMOS backend does not support --check_consistency";
                 return -1;
             }
         }
@@ -929,15 +919,15 @@ xferBenchConfig::loadParams(void) {
             // Validate OBJ S3 scheme
             if (obj_scheme != XFERBENCH_OBJ_SCHEME_HTTP &&
                 obj_scheme != XFERBENCH_OBJ_SCHEME_HTTPS) {
-                std::cerr << "Invalid OBJ S3 scheme: " << obj_scheme
-                          << ". Must be one of [http, https]" << std::endl;
+                NIXL_ERROR << "Invalid OBJ S3 scheme: " << obj_scheme
+                           << ". Must be one of [http, https]";
                 return -1;
             }
             // Validate OBJ S3 required checksum
             if (obj_req_checksum != XFERBENCH_OBJ_REQ_CHECKSUM_SUPPORTED &&
                 obj_req_checksum != XFERBENCH_OBJ_REQ_CHECKSUM_REQUIRED) {
-                std::cerr << "Invalid OBJ S3 required checksum: " << obj_req_checksum
-                          << ". Must be one of [supported, required]" << std::endl;
+                NIXL_ERROR << "Invalid OBJ S3 required checksum: " << obj_req_checksum
+                           << ". Must be one of [supported, required]";
                 return -1;
             }
         }
@@ -973,7 +963,7 @@ xferBenchConfig::loadParams(void) {
             daos_completion_batch_size = NB_ARG(daos_completion_batch_size);
 
             if (daos_pool.empty() || daos_container.empty()) {
-                std::cerr << "DAOS requires --daos_pool and --daos_container" << std::endl;
+                NIXL_ERROR << "DAOS requires --daos_pool and --daos_container";
                 return -1;
             }
         }
@@ -988,7 +978,7 @@ xferBenchConfig::loadParams(void) {
     target_seg_type = NB_ARG(target_seg_type);
     if (use_localized >= 0 && initiator_seg_type != XFERBENCH_SEG_TYPE_VRAM &&
         target_seg_type != XFERBENCH_SEG_TYPE_VRAM) {
-        std::cerr << "--use_localized requires at least one VRAM segment" << std::endl;
+        NIXL_ERROR << "--use_localized requires at least one VRAM segment";
         return -1;
     }
     scheme = NB_ARG(scheme);
@@ -996,18 +986,17 @@ xferBenchConfig::loadParams(void) {
     op_type = NB_ARG(op_type);
     if (op_type != XFERBENCH_OP_READ && op_type != XFERBENCH_OP_WRITE &&
         op_type != XFERBENCH_OP_QUERY) {
-        std::cerr << "Invalid op type: " << op_type << ". Must be one of [READ, WRITE, QUERY]"
-                  << std::endl;
+        NIXL_ERROR << "Invalid op type: " << op_type << ". Must be one of [READ, WRITE, QUERY]";
         return -1;
     }
     if (op_type == XFERBENCH_OP_QUERY && worker_type != XFERBENCH_WORKER_NIXL) {
-        std::cerr << "QUERY requires --worker_type nixl" << std::endl;
+        NIXL_ERROR << "QUERY requires --worker_type nixl";
         return -1;
     }
     check_consistency = NB_ARG(check_consistency);
     if (backend == XFERBENCH_BACKEND_DAOS && daos_mount_path.empty() &&
         (op_type == XFERBENCH_OP_READ || check_consistency)) {
-        std::cerr << "DAOS READ and consistency checks require --daos_mount_path" << std::endl;
+        NIXL_ERROR << "DAOS READ and consistency checks require --daos_mount_path";
         return -1;
     }
     total_buffer_size = NB_ARG(total_buffer_size);
@@ -1018,13 +1007,13 @@ xferBenchConfig::loadParams(void) {
     if (IS_PAIRWISE_AND_SG() && isStorageBackend() &&
         initiator_seg_type == XFERBENCH_SEG_TYPE_VRAM && num_initiator_dev > 1) {
         if (device_list != "all") {
-            std::cerr << "Only one initiator device transfers in pairwise SG mode with a "
-                      << "storage backend. Use --num_initiator_dev=1 with a single-entry "
-                      << "--device_list." << std::endl;
+            NIXL_ERROR << "Only one initiator device transfers in pairwise SG mode with a "
+                       << "storage backend. Use --num_initiator_dev=1 with a single-entry "
+                       << "--device_list.";
             return -1;
         }
-        std::cout << "WARNING: Only one initiator device transfers in pairwise SG mode with a "
-                  << "storage backend. Setting num_initiator_dev to 1." << std::endl;
+        NIXL_WARN << "Only one initiator device transfers in pairwise SG mode with a "
+                  << "storage backend. Setting num_initiator_dev to 1.";
         num_initiator_dev = 1;
     }
     start_block_size = NB_ARG(start_block_size);
@@ -1033,30 +1022,30 @@ xferBenchConfig::loadParams(void) {
     max_batch_size = NB_ARG(max_batch_size);
     batch_repeat = NB_ARG(batch_repeat);
     if (batch_repeat < 1) {
-        std::cerr << "batch_repeat must be >= 1" << std::endl;
+        NIXL_ERROR << "batch_repeat must be >= 1";
         return -1;
     }
     num_iter = NB_ARG(num_iter);
     if (num_iter < 1) {
-        std::cerr << "num_iter must be >= 1" << std::endl;
+        NIXL_ERROR << "num_iter must be >= 1";
         return -1;
     }
     large_blk_iter_ftr = NB_ARG(large_blk_iter_ftr);
     warmup_iter = NB_ARG(warmup_iter);
     num_threads = NB_ARG(num_threads);
     if (num_threads < 1) {
-        std::cerr << "num_threads must be >= 1" << std::endl;
+        NIXL_ERROR << "num_threads must be >= 1";
         return -1;
     }
     pipeline_depth = NB_ARG(pipeline_depth);
     if (pipeline_depth < 1) {
-        std::cerr << "pipeline_depth must be >= 1" << std::endl;
+        NIXL_ERROR << "pipeline_depth must be >= 1";
         return -1;
     }
     // execQuery() issues the whole batch_size * pipeline_depth descriptor list
     // as one synchronous queryMem() call, while the stats count batch_size.
     if (op_type == XFERBENCH_OP_QUERY && pipeline_depth != 1) {
-        std::cerr << "QUERY requires pipeline_depth=1" << std::endl;
+        NIXL_ERROR << "QUERY requires pipeline_depth=1";
         return -1;
     }
     use_device_api = NB_ARG(use_device_api);
@@ -1065,7 +1054,7 @@ xferBenchConfig::loadParams(void) {
     device_proxy_threads = NB_ARG(device_proxy_threads);
     device_api_mixed = NB_ARG(device_api_mixed);
     if (device_api_mixed && !use_device_api) {
-        std::cerr << "--device_api_mixed needs --use_device_api" << std::endl;
+        NIXL_ERROR << "--device_api_mixed needs --use_device_api";
         return -1;
     }
     if (use_device_api && (!validateDeviceAPIConfig() || !setupDeviceAPIConfig())) {
@@ -1075,12 +1064,12 @@ xferBenchConfig::loadParams(void) {
     etcd_barrier_poll_ms = NB_ARG(etcd_barrier_poll_ms);
     // barrier() sees a termination signal only at its next poll
     if (etcd_barrier_poll_ms < 1 || etcd_barrier_poll_ms > 3000) {
-        std::cerr << "etcd_barrier_poll_ms must be between 1 and 3000" << std::endl;
+        NIXL_ERROR << "etcd_barrier_poll_ms must be between 1 and 3000";
         return -1;
     }
     etcd_msg_poll_ms = NB_ARG(etcd_msg_poll_ms);
     if (etcd_msg_poll_ms < 1 || etcd_msg_poll_ms > 3000) {
-        std::cerr << "etcd_msg_poll_ms must be between 1 and 3000" << std::endl;
+        NIXL_ERROR << "etcd_msg_poll_ms must be between 1 and 3000";
         return -1;
     }
     asio_address = NB_ARG(asio_address);
@@ -1096,8 +1085,7 @@ xferBenchConfig::loadParams(void) {
     if (!filepath.empty()) {
         std::error_code ec;
         if (!std::filesystem::is_directory(filepath, ec)) {
-            std::cerr << "Invalid filepath: " << filepath << " is not an existing directory"
-                      << std::endl;
+            NIXL_ERROR << "Invalid filepath: " << filepath << " is not an existing directory";
             return -1;
         }
     }
@@ -1112,36 +1100,35 @@ xferBenchConfig::loadParams(void) {
     use_hugepages = NB_ARG(use_hugepages);
     if (use_hugepages && (total_buffer_size % HUGEPAGE_SIZE) != 0) {
         size_t hugepage_aligned_size = ROUND_UP(total_buffer_size, HUGEPAGE_SIZE);
-        std::cout << "Rounding total_buffer_size from " << total_buffer_size << " to "
-                  << hugepage_aligned_size << " for 2MB hugepage alignment." << std::endl;
+        NIXL_INFO << "Rounding total_buffer_size from " << total_buffer_size << " to "
+                  << hugepage_aligned_size << " for 2MB hugepage alignment.";
         total_buffer_size = hugepage_aligned_size;
     }
     if (!recreate_xfer && XFERBENCH_BACKEND_GUSLI == backend) {
-        std::cout << "GUSLI backend requires per-iteration request creation due to library bug."
-                  << " Setting recreate_xfer to true." << std::endl;
+        NIXL_INFO << "GUSLI backend requires per-iteration request creation due to library bug."
+                  << " Setting recreate_xfer to true.";
         recreate_xfer = true;
     }
     if (!recreate_xfer && reregister_mem) {
-        std::cout << "reregister_mem requires per-iteration request creation."
-                  << " Setting recreate_xfer to true." << std::endl;
+        NIXL_INFO << "reregister_mem requires per-iteration request creation."
+                  << " Setting recreate_xfer to true.";
         recreate_xfer = true;
     }
     if (prepared_xfer && reregister_mem) {
-        std::cerr << "prepared_xfer is incompatible with reregister_mem: the prepared "
-                     "descriptor list handles pin the registration."
-                  << std::endl;
+        NIXL_ERROR << "prepared_xfer is incompatible with reregister_mem: the prepared "
+                      "descriptor list handles pin the registration.";
         return -1;
     }
     if (skip_desc_merge && !prepared_xfer) {
-        std::cerr << "skip_desc_merge requires prepared_xfer: only makeXferReq merges descriptors."
-                  << std::endl;
+        NIXL_ERROR
+            << "skip_desc_merge requires prepared_xfer: only makeXferReq merges descriptors.";
         return -1;
     }
 
     if (backend == XFERBENCH_BACKEND_WQS &&
         (initiator_seg_type != XFERBENCH_SEG_TYPE_DRAM ||
          randomize_location_mode == XFERBENCH_RANDOMIZE_LOCATION_MODE_BYTE_ALIGNED)) {
-        std::cerr << "WQS requires DRAM initiator buffers and whole-object transfers" << std::endl;
+        NIXL_ERROR << "WQS requires DRAM initiator buffers and whole-object transfers";
         return -1;
     }
 
@@ -1150,26 +1137,24 @@ xferBenchConfig::loadParams(void) {
         if (randomize_location_mode != XFERBENCH_RANDOMIZE_LOCATION_MODE_NONE &&
             randomize_location_mode != XFERBENCH_RANDOMIZE_LOCATION_MODE_BLOCK_ALIGNED &&
             randomize_location_mode != XFERBENCH_RANDOMIZE_LOCATION_MODE_BYTE_ALIGNED) {
-            std::cerr << "Invalid randomize_location_mode: " << randomize_location_mode
-                      << " valid modes are " << XFERBENCH_RANDOMIZE_LOCATION_MODE_NONE << ", "
-                      << XFERBENCH_RANDOMIZE_LOCATION_MODE_BLOCK_ALIGNED << ", "
-                      << XFERBENCH_RANDOMIZE_LOCATION_MODE_BYTE_ALIGNED << std::endl;
+            NIXL_ERROR << "Invalid randomize_location_mode: " << randomize_location_mode
+                       << " valid modes are " << XFERBENCH_RANDOMIZE_LOCATION_MODE_NONE << ", "
+                       << XFERBENCH_RANDOMIZE_LOCATION_MODE_BLOCK_ALIGNED << ", "
+                       << XFERBENCH_RANDOMIZE_LOCATION_MODE_BYTE_ALIGNED;
             return -1;
         }
         if (randomize_location_mode == XFERBENCH_RANDOMIZE_LOCATION_MODE_BYTE_ALIGNED) {
             bool should_exit = false;
             if (storage_enable_direct) {
                 should_exit = true;
-                std::cerr
+                NIXL_ERROR
                     << "Byte-aligned randomization violates direct storage access rules due to "
-                       "non-block-aligned copy offsets."
-                    << std::endl;
+                       "non-block-aligned copy offsets.";
             }
             if (check_consistency) {
                 should_exit = true;
-                std::cerr << "Byte-aligned randomization violates consistency check rules due to "
-                             "non-block-aligned copy offsets."
-                          << std::endl;
+                NIXL_ERROR << "Byte-aligned randomization violates consistency check rules due to "
+                              "non-block-aligned copy offsets.";
             }
             if (should_exit) {
                 return -1;
@@ -1177,9 +1162,8 @@ xferBenchConfig::loadParams(void) {
         }
     } else {
         if (randomize_location_mode != XFERBENCH_RANDOMIZE_LOCATION_MODE_NONE) {
-            std::cerr << "Randomization of read/write location is only supported for storage "
-                         "backends. Ignoring randomize_location_mode."
-                      << std::endl;
+            NIXL_WARN << "Randomization of read/write location is only supported for storage "
+                         "backends. Ignoring randomize_location_mode.";
         }
     }
 
@@ -1189,12 +1173,12 @@ xferBenchConfig::loadParams(void) {
             if (etcd_endpoints.empty()) {
                 // For non-storage backends, set default ETCD endpoint
                 etcd_endpoints = "http://localhost:2379";
-                std::cout << "Using default ETCD endpoint for non-storage backend: "
-                          << etcd_endpoints << std::endl;
+                NIXL_INFO << "Using default ETCD endpoint for non-storage backend: "
+                          << etcd_endpoints;
             }
         } else if (runtime_type == XFERBENCH_RT_ASIO) {
-            std::cout << "Using address " << asio_address << " port " << asio_port
-                      << " for ASIO runtime" << std::endl;
+            NIXL_INFO << "Using address " << asio_address << " port " << asio_port
+                      << " for ASIO runtime";
         }
     }
 
@@ -1232,26 +1216,24 @@ xferBenchConfig::loadParams(void) {
                                                 num_threads > 0 ? num_threads : 0,
                                                 pipeline_depth,
                                                 memos_reuse_local);
-            std::cout << "DOCA_MEMOS: " << memos_keys_per_thread << " distinct keys per thread, "
+            NIXL_INFO << "DOCA_MEMOS: " << memos_keys_per_thread << " distinct keys per thread, "
                       << max_batch_size << " keys per transfer, local buffer reuse "
-                      << (memos_reuse_local ? "enabled" : "disabled") << std::endl;
+                      << (memos_reuse_local ? "enabled" : "disabled");
         }
     }
     catch (const std::invalid_argument &error) {
-        std::cerr << "Invalid MEMOS key-pool configuration: " << error.what() << std::endl;
+        NIXL_ERROR << "Invalid MEMOS key-pool configuration: " << error.what();
         return -1;
     }
 
     // Validate backend-specific configurations
     if (backend == XFERBENCH_BACKEND_INFINIA && check_consistency) {
-        std::cerr << "Error: Consistency check is not supported for INFINIA backend" << std::endl;
-        std::cerr << "       The INFINIA backend uses native object storage operations that do not"
-                  << std::endl;
-        std::cerr
-            << "       support the file-based consistency verification used by other backends."
-            << std::endl;
-        std::cerr << "Hint: Remove --check_consistency flag when using --backend INFINIA"
-                  << std::endl;
+        NIXL_ERROR
+            << "Consistency check is not supported for INFINIA backend\n"
+               "       The INFINIA backend uses native object storage operations that do not\n"
+               "       support the file-based consistency verification used by other "
+               "backends.\n"
+               "Hint: Remove --check_consistency flag when using --backend INFINIA";
         return -1;
     }
 
@@ -1260,78 +1242,74 @@ xferBenchConfig::loadParams(void) {
               (XFERBENCH_SEG_TYPE_VRAM == target_seg_type) && (1 == num_threads) &&
               (1 == num_initiator_dev) && (1 == num_target_dev) &&
               (XFERBENCH_SCHEME_PAIRWISE == scheme))) {
-            std::cerr << "Unsupported configuration for NVSHMEM worker" << std::endl;
-            std::cerr << "Supported configuration: " << std::endl;
-            std::cerr << std::string(20, '*') << std::endl;
-            std::cerr << "initiator_seg_type = VRAM" << std::endl;
-            std::cerr << "target_seg_type = VRAM" << std::endl;
-            std::cerr << "num_threads = 1" << std::endl;
-            std::cerr << "num_initiator_dev = 1" << std::endl;
-            std::cerr << "num_target_dev = 1" << std::endl;
-            std::cerr << "scheme = pairwise" << std::endl;
-            std::cerr << std::string(20, '*') << std::endl;
+            NIXL_ERROR << "Unsupported configuration for NVSHMEM worker\n"
+                          "Supported configuration: \n"
+                          "********************\n"
+                          "initiator_seg_type = VRAM\n"
+                          "target_seg_type = VRAM\n"
+                          "num_threads = 1\n"
+                          "num_initiator_dev = 1\n"
+                          "num_target_dev = 1\n"
+                          "scheme = pairwise\n"
+                          "********************";
             return -1;
         }
     }
 
     if ((max_block_size * max_batch_size) > (total_buffer_size / num_initiator_dev)) {
-        std::cerr
+        NIXL_ERROR
             << "Incorrect buffer size configuration for Initiator"
-            << "(max_block_size * max_batch_size) is > (total_buffer_size / num_initiator_dev)"
-            << std::endl;
+            << "(max_block_size * max_batch_size) is > (total_buffer_size / num_initiator_dev)";
         return -1;
     }
     if ((max_block_size * max_batch_size) > (total_buffer_size / num_target_dev)) {
-        std::cerr
+        NIXL_ERROR
             << "Incorrect buffer size configuration for Target"
-            << "(max_block_size * max_batch_size) is > (total_buffer_size / num_initiator_dev)"
-            << std::endl;
+            << "(max_block_size * max_batch_size) is > (total_buffer_size / num_initiator_dev)";
         return -1;
     }
     const int workers = workerNum();
     const char *worker_kind = use_device_api ? "groups" : "threads";
 
     if ((max_block_size * max_batch_size) > (total_buffer_size / workers)) {
-        std::cerr << "Incorrect buffer size configuration "
-                  << "(max_block_size * max_batch_size) "
-                  << "(" << (max_block_size * max_batch_size) << ")"
-                  << " is > (total_buffer_size / " << workers << " " << worker_kind << ") ("
-                  << (total_buffer_size / workers) << ")" << std::endl;
+        NIXL_ERROR << "Incorrect buffer size configuration "
+                   << "(max_block_size * max_batch_size) "
+                   << "(" << (max_block_size * max_batch_size) << ")"
+                   << " is > (total_buffer_size / " << workers << " " << worker_kind << ") ("
+                   << (total_buffer_size / workers) << ")";
         return -1;
     }
 
     if (large_blk_iter_ftr <= 0) {
-        std::cerr << "iter_factor must be greater than 0" << std::endl;
+        NIXL_ERROR << "iter_factor must be greater than 0";
         return -1;
     }
 
     int partition = (workers * large_blk_iter_ftr);
     if (num_iter % partition) {
         num_iter += partition - (num_iter % partition);
-        std::cout << "WARNING: Adjusting num_iter to " << num_iter
-                  << " to allow equal distribution to " << workers << " " << worker_kind
-                  << std::endl;
+        NIXL_WARN << "Adjusting num_iter to " << num_iter << " to allow equal distribution to "
+                  << workers << " " << worker_kind;
     }
     if (warmup_iter % partition) {
         warmup_iter += partition - (warmup_iter % partition);
-        std::cout << "WARNING: Adjusting warmup_iter to " << warmup_iter
-                  << " to allow equal distribution to " << workers << " " << worker_kind
-                  << std::endl;
+        NIXL_WARN << "Adjusting warmup_iter to " << warmup_iter
+                  << " to allow equal distribution to " << workers << " " << worker_kind;
     }
     partition = (num_initiator_dev * workers);
     if (total_buffer_size % partition) {
-        std::cerr << "Total_buffer_size must be divisible by the product of " << workers << " "
-                  << worker_kind << " and num_initiator_dev"
-                  << ", next such value is "
-                  << total_buffer_size + partition - (total_buffer_size % partition) << std::endl;
+        NIXL_ERROR << "Total_buffer_size must be divisible by the product of " << workers << " "
+                   << worker_kind << " and num_initiator_dev"
+                   << ", next such value is "
+                   << total_buffer_size + partition - (total_buffer_size % partition);
         return -1;
     }
     partition = (num_target_dev * workers);
     if (total_buffer_size % partition) {
-        std::cerr << "Total_buffer_size must be divisible by the product of " << workers << " "
-                  << worker_kind << " and num_target_dev"
-                  << ", next such value is "
-                  << total_buffer_size + partition - (total_buffer_size % partition) << std::endl;
+        NIXL_ERROR << "Total_buffer_size must be divisible by the product of " << workers << " "
+                   << worker_kind << " and num_target_dev"
+                   << ", next such value is "
+                   << total_buffer_size + partition - (total_buffer_size % partition);
         return -1;
     }
 
@@ -1568,9 +1546,8 @@ xferBenchConfig::parseDeviceList() {
 
         if ((int)devices.size() != xferBenchConfig::num_initiator_dev ||
             (int)devices.size() != xferBenchConfig::num_target_dev) {
-            std::cerr << "Incorrect device list " << xferBenchConfig::device_list
-                      << " provided for pairwise scheme " << devices.size() << "# devices"
-                      << std::endl;
+            NIXL_ERROR << "Incorrect device list " << xferBenchConfig::device_list
+                       << " provided for pairwise scheme " << devices.size() << "# devices";
             return {};
         }
     } else {
@@ -1660,7 +1637,7 @@ copyVramToHost(void *host_addr, const void *device_addr, size_t len) {
     CHECK_HIP_ERROR(hipMemcpy(host_addr, (void *)device_addr, len, hipMemcpyDeviceToHost),
                     "hipMemcpy failed");
 #else
-    std::cerr << "VRAM not supported without CUDA, ROCm or Neuron" << std::endl;
+    NIXL_ERROR << "VRAM not supported without CUDA, ROCm or Neuron";
     exit(EXIT_FAILURE);
 #endif
 }
@@ -1686,11 +1663,12 @@ allBytesAre(const xferBenchIOV &iov, int list, int index, const void *data, uint
         return true;
     }
 
-    std::cerr << "Consistency check failed for iov " << list << ":" << index << std::endl;
-    std::cerr << "  iov addr 0x" << std::hex << iov.addr << std::dec << " len " << iov.len << ": "
-              << count << " bytes differ, first at offset " << first << " (expected 0x" << std::hex
-              << (int)value << ", got 0x" << (int)bytes[first] << std::dec << "), last at offset "
-              << last << std::endl;
+    // Abseil streams set std::showbase.
+    NIXL_ERROR << "Consistency check failed for iov " << list << ":" << index << "\n"
+               << std::noshowbase << "  iov addr 0x" << std::hex << iov.addr << std::dec << " len "
+               << iov.len << ": " << count << " bytes differ, first at offset " << first
+               << " (expected 0x" << std::hex << (int)value << ", got 0x" << (int)bytes[first]
+               << std::dec << "), last at offset " << last;
     return false;
 }
 
@@ -1723,16 +1701,13 @@ parseGusliDeviceList(const std::string &device_list,
 
     // For GUSLI, device_list cannot be "all" - must specify devices explicitly
     if (device_list.empty() || device_list == "all") {
-        std::cerr << "Error: GUSLI backend requires explicit device_list in format 'id:type:path'"
-                  << std::endl;
-        std::cerr << "Example: --device_list='11:F:./store0.bin,14:K:/dev/zero,20:N:t192.168.1.100'"
-                  << std::endl;
-        std::cerr << "  id: Device identifier (numeric)" << std::endl;
-        std::cerr << "  type: F (file), K (kernel block device), or N (networked server)"
-                  << std::endl;
-        std::cerr << "  path: Device path or server address (for N type, prefix with 't' for TCP "
-                     "or 'u' for UDP)"
-                  << std::endl;
+        NIXL_ERROR
+            << "GUSLI backend requires explicit device_list in format 'id:type:path'\n"
+               "Example: --device_list='11:F:./store0.bin,14:K:/dev/zero,20:N:t192.168.1.100'\n"
+               "  id: Device identifier (numeric)\n"
+               "  type: F (file), K (kernel block device), or N (networked server)\n"
+               "  path: Device path or server address (for N type, prefix with 't' for TCP "
+               "or 'u' for UDP)";
         exit(EXIT_FAILURE);
     }
 
@@ -1748,9 +1723,9 @@ parseGusliDeviceList(const std::string &device_list,
             int device_id = std::stoi(id_str);
             char device_type = type_str[0];
             if (device_type != 'F' && device_type != 'K' && device_type != 'N') {
-                std::cerr << "Invalid GUSLI device type: " << device_type
-                          << ". Must be 'F' (file), 'K' (kernel device), or 'N' (networked server)"
-                          << std::endl;
+                NIXL_ERROR
+                    << "Invalid GUSLI device type: " << device_type
+                    << ". Must be 'F' (file), 'K' (kernel device), or 'N' (networked server)";
                 exit(EXIT_FAILURE);
             }
             std::string sec_flag =
@@ -1760,27 +1735,27 @@ parseGusliDeviceList(const std::string &device_list,
             devices.push_back({device_id, device_type, path, sec_flag, offset});
             device_count++;
         } else {
-            std::cerr << "Invalid GUSLI device specification: " << device_spec
-                      << ". Expected format: 'id:type:path'" << std::endl;
+            NIXL_ERROR << "Invalid GUSLI device specification: " << device_spec
+                       << ". Expected format: 'id:type:path'";
             exit(EXIT_FAILURE);
         }
     }
 
     if (!security_flags.empty() && security_flags.size() != devices.size()) {
-        std::cerr << "Warning: Number of security flags (" << security_flags.size()
+        NIXL_WARN << "Number of security flags (" << security_flags.size()
                   << ") doesn't match number of devices (" << devices.size()
-                  << "). Using 'sec=0x3' for missing entries." << std::endl;
+                  << "). Using 'sec=0x3' for missing entries.";
     }
 
     if (!dev_offsets.empty() && dev_offsets.size() != devices.size()) {
-        std::cerr << "Warning: Number of device offsets (" << dev_offsets.size()
+        NIXL_WARN << "Number of device offsets (" << dev_offsets.size()
                   << ") doesn't match number of devices (" << devices.size()
-                  << "). Using 'offset=1048576' for missing entries." << std::endl;
+                  << "). Using 'offset=1048576' for missing entries.";
     }
 
     if (num_devices > 0 && devices.size() != static_cast<size_t>(num_devices)) {
-        std::cerr << "Error: Number of devices in device_list (" << devices.size()
-                  << ") must match num_devices (" << num_devices << ")" << std::endl;
+        NIXL_ERROR << "Number of devices in device_list (" << devices.size()
+                   << ") must match num_devices (" << num_devices << ")";
         exit(EXIT_FAILURE);
     }
 
@@ -1814,8 +1789,7 @@ xferBenchUtils::checkConsistency(std::vector<std::vector<xferBenchIOV>> &iov_lis
                 if (xferBenchConfig::op_type == XFERBENCH_OP_READ) {
                     if (xferBenchConfig::initiator_seg_type == XFERBENCH_SEG_TYPE_VRAM) {
                         if (posix_memalign(&addr, xferBenchConfig::page_size, len) != 0) {
-                            std::cerr << "Failed to allocate aligned buffer of size: " << len
-                                      << std::endl;
+                            NIXL_ERROR << "Failed to allocate aligned buffer of size: " << len;
                             exit(EXIT_FAILURE);
                         }
                         is_allocated = true;
@@ -1825,31 +1799,30 @@ xferBenchUtils::checkConsistency(std::vector<std::vector<xferBenchIOV>> &iov_lis
                     }
                 } else if (xferBenchConfig::op_type == XFERBENCH_OP_WRITE) {
                     if (posix_memalign(&addr, xferBenchConfig::page_size, len) != 0) {
-                        std::cerr << "Failed to allocate aligned buffer of size: " << len
-                                  << std::endl;
+                        NIXL_ERROR << "Failed to allocate aligned buffer of size: " << len;
                         exit(EXIT_FAILURE);
                     }
                     is_allocated = true;
                     if (xferBenchConfig::backend == XFERBENCH_BACKEND_REDIS) {
                         if (!getRedisBench(len, iov.metaInfo, addr)) {
-                            std::cerr << "Failed to get Redis key: " << iov.metaInfo << std::endl;
+                            NIXL_ERROR << "Failed to get Redis key: " << iov.metaInfo;
                             exit(EXIT_FAILURE);
                         }
                     } else if (xferBenchConfig::isObjStorageBackend()) {
                         if (!xferBenchUtils::getObj(iov.metaInfo)) {
-                            std::cerr << "Failed to get object: " << iov.metaInfo << std::endl;
+                            NIXL_ERROR << "Failed to get object: " << iov.metaInfo;
                             exit(EXIT_FAILURE);
                         }
                         int fd = open(iov.metaInfo.c_str(), O_RDONLY);
                         if (fd < 0) {
-                            std::cerr << "Failed to open downloaded file: " << iov.metaInfo
-                                      << " with error: " << strerror(errno) << std::endl;
+                            NIXL_ERROR << "Failed to open downloaded file: " << iov.metaInfo
+                                       << " with error: " << strerror(errno);
                             exit(EXIT_FAILURE);
                         }
                         ssize_t rc = pread(fd, addr, len, 0);
                         if (rc < 0) {
-                            std::cerr << "Failed to read from file: " << iov.metaInfo
-                                      << " with error: " << strerror(errno) << std::endl;
+                            NIXL_ERROR << "Failed to read from file: " << iov.metaInfo
+                                       << " with error: " << strerror(errno);
                         }
                         close(fd);
                         unlink(iov.metaInfo.c_str());
@@ -1861,13 +1834,13 @@ xferBenchUtils::checkConsistency(std::vector<std::vector<xferBenchIOV>> &iov_lis
                                 return m.device_id == iov.devId;
                             });
                         if (it == gusli_devs.end()) {
-                            std::cerr << "Failed to locate GUSLI device id " << iov.devId
-                                      << " in device_list. Cannot validate." << std::endl;
+                            NIXL_ERROR << "Failed to locate GUSLI device id " << iov.devId
+                                       << " in device_list. Cannot validate.";
                             exit(EXIT_FAILURE);
                         }
                         if (it->device_type != 'F' && it->device_type != 'K') {
-                            std::cerr << "GUSLI device type '" << it->device_type
-                                      << "' not supported for consistency validation" << std::endl;
+                            NIXL_ERROR << "GUSLI device type '" << it->device_type
+                                       << "' not supported for consistency validation";
                             exit(EXIT_FAILURE);
                         }
                         int oflags = O_RDONLY;
@@ -1876,14 +1849,14 @@ xferBenchUtils::checkConsistency(std::vector<std::vector<xferBenchIOV>> &iov_lis
                         }
                         int fd = open(it->device_path.c_str(), oflags);
                         if (fd < 0) {
-                            std::cerr << "Failed to open GUSLI device path: " << it->device_path
-                                      << " with error: " << strerror(errno) << std::endl;
+                            NIXL_ERROR << "Failed to open GUSLI device path: " << it->device_path
+                                       << " with error: " << strerror(errno);
                             exit(EXIT_FAILURE);
                         }
                         ssize_t rc = pread(fd, addr, len, iov.addr);
                         if (rc < 0) {
-                            std::cerr << "Failed to read from GUSLI device: " << it->device_path
-                                      << " with error: " << strerror(errno) << std::endl;
+                            NIXL_ERROR << "Failed to read from GUSLI device: " << it->device_path
+                                       << " with error: " << strerror(errno);
                             close(fd);
                             exit(EXIT_FAILURE);
                         }
@@ -1891,8 +1864,8 @@ xferBenchUtils::checkConsistency(std::vector<std::vector<xferBenchIOV>> &iov_lis
                     } else {
                         ssize_t rc = pread(iov.devId, addr, len, iov.addr);
                         if (rc < 0) {
-                            std::cerr << "Failed to read from device: " << iov.devId
-                                      << " with error: " << strerror(errno) << std::endl;
+                            NIXL_ERROR << "Failed to read from device: " << iov.devId
+                                       << " with error: " << strerror(errno);
                             exit(EXIT_FAILURE);
                         }
                     }
@@ -1933,7 +1906,7 @@ xferBenchUtils::checkConsistency(std::vector<std::vector<xferBenchIOV>> &iov_lis
         i++;
     }
     if (!pass_check_consistency) {
-        std::cerr << "Consistency check failed" << std::endl;
+        NIXL_ERROR << "Consistency check failed";
     }
     return pass_check_consistency;
 }
@@ -2092,22 +2065,6 @@ xferBenchUtils::printStats(bool is_target,
     }
 }
 
-bool
-xferBenchUtils::debugEnabled() {
-    static const bool enabled = [] {
-        const char *env = std::getenv("NIXLBENCH_LOG_LEVEL");
-        if (env == nullptr) {
-            return false;
-        }
-        std::string level(env);
-        std::transform(level.begin(), level.end(), level.begin(), [](unsigned char c) {
-            return static_cast<char>(std::toupper(c));
-        });
-        return level == "DEBUG" || level == "TRACE";
-    }();
-    return enabled;
-}
-
 std::string
 xferBenchUtils::buildAwsCredentials() {
     std::string env_setup = "";
@@ -2131,7 +2088,7 @@ xferBenchUtils::buildAwsCredentials() {
 bool
 xferBenchUtils::putRedis(size_t buffer_size, const std::string &key) {
     if (buffer_size == 0) {
-        std::cerr << "Invalid Redis seed size: 0" << std::endl;
+        NIXL_ERROR << "Invalid Redis seed size: 0";
         return false;
     }
 
@@ -2161,8 +2118,8 @@ xferBenchUtils::putObj(size_t buffer_size, const std::string &name) {
     } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_DAOS) {
         return putObjDaos(buffer_size, name);
     } else {
-        std::cerr << "Error: putObj called with unsupported object storage backend: "
-                  << xferBenchConfig::backend << std::endl;
+        NIXL_ERROR << "putObj called with unsupported object storage backend: "
+                   << xferBenchConfig::backend;
         return false;
     }
 }
@@ -2180,8 +2137,8 @@ xferBenchUtils::getObj(const std::string &name) {
     } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_DAOS) {
         return getObjDaos(name);
     } else {
-        std::cerr << "Error: getObj called with unsupported object storage backend: "
-                  << xferBenchConfig::backend << std::endl;
+        NIXL_ERROR << "getObj called with unsupported object storage backend: "
+                   << xferBenchConfig::backend;
         return false;
     }
 }
@@ -2207,8 +2164,8 @@ xferBenchUtils::rmObj(const std::string &name) {
     } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_DAOS) {
         return rmObjDaos(name);
     } else {
-        std::cerr << "Error: rmObj called with unsupported object storage backend: "
-                  << xferBenchConfig::backend << std::endl;
+        NIXL_ERROR << "rmObj called with unsupported object storage backend: "
+                   << xferBenchConfig::backend;
         return false;
     }
 }
@@ -2223,7 +2180,7 @@ xferBenchUtils::putObjS3(size_t buffer_size, const std::string &name) {
 
     std::string bucket_name = xferBenchConfig::obj_bucket_name;
     if (bucket_name.empty()) {
-        std::cerr << "Error: Invalid bucket name for S3 object put" << std::endl;
+        NIXL_ERROR << "Invalid bucket name for S3 object put";
         close(fd);
         unlink(filename.c_str());
         return false;
@@ -2234,19 +2191,17 @@ xferBenchUtils::putObjS3(size_t buffer_size, const std::string &name) {
             " --checksum-algorithm SHA256 --endpoint-url " + xferBenchConfig::obj_endpoint_override;
     }
 
-    if (!debugEnabled()) {
+    if (!nixl::isLogLevelEnabled(nixl::log_level_t::DEBUG)) {
         aws_cmd += " --only-show-errors";
     }
     std::string full_cmd = buildAwsCredentials() + aws_cmd;
-    if (debugEnabled()) {
-        std::cout << "Putting S3 object: " << name << " in bucket: " << bucket_name
-                  << " (size: " << buffer_size << " bytes)" << std::endl;
-    }
+    NIXL_DEBUG << "Putting S3 object: " << name << " in bucket: " << bucket_name
+               << " (size: " << buffer_size << " bytes)";
 
     int result = system(full_cmd.c_str());
     if (result != 0) {
-        std::cerr << "Failed to put S3 object " << name << " in bucket " << bucket_name
-                  << " (exit code: " << result << ")" << std::endl;
+        NIXL_ERROR << "Failed to put S3 object " << name << " in bucket " << bucket_name
+                   << " (exit code: " << result << ")";
         cleanupFile(fd, filename);
         return false;
     }
@@ -2259,7 +2214,7 @@ bool
 xferBenchUtils::getObjS3(const std::string &name) {
     std::string bucket_name = xferBenchConfig::obj_bucket_name;
     if (bucket_name.empty()) {
-        std::cerr << "Error: Invalid bucket name for S3 object get" << std::endl;
+        NIXL_ERROR << "Invalid bucket name for S3 object get";
         return false;
     }
     std::string aws_cmd = "aws s3 cp s3://" + bucket_name + "/" + name + " " + name;
@@ -2267,18 +2222,16 @@ xferBenchUtils::getObjS3(const std::string &name) {
         aws_cmd += " --endpoint-url " + xferBenchConfig::obj_endpoint_override;
     }
 
-    if (!debugEnabled()) {
+    if (!nixl::isLogLevelEnabled(nixl::log_level_t::DEBUG)) {
         aws_cmd += " --only-show-errors";
     }
     std::string full_cmd = buildAwsCredentials() + aws_cmd;
-    if (debugEnabled()) {
-        std::cout << "Getting S3 object: " << name << " from bucket: " << bucket_name << std::endl;
-    }
+    NIXL_DEBUG << "Getting S3 object: " << name << " from bucket: " << bucket_name;
 
     int result = system(full_cmd.c_str());
     if (result != 0) {
-        std::cerr << "Failed to get S3 object " << name << " from bucket " << bucket_name
-                  << " (exit code: " << result << ")" << std::endl;
+        NIXL_ERROR << "Failed to get S3 object " << name << " from bucket " << bucket_name
+                   << " (exit code: " << result << ")";
         return false;
     }
 
@@ -2289,7 +2242,7 @@ bool
 xferBenchUtils::rmObjS3(const std::string &name) {
     std::string bucket_name = xferBenchConfig::obj_bucket_name;
     if (bucket_name.empty()) {
-        std::cerr << "Error: Invalid bucket name for S3 object get" << std::endl;
+        NIXL_ERROR << "Invalid bucket name for S3 object get";
         return false;
     }
 
@@ -2298,18 +2251,16 @@ xferBenchUtils::rmObjS3(const std::string &name) {
         aws_cmd += " --endpoint-url " + xferBenchConfig::obj_endpoint_override;
     }
 
-    if (!debugEnabled()) {
+    if (!nixl::isLogLevelEnabled(nixl::log_level_t::DEBUG)) {
         aws_cmd += " --only-show-errors";
     }
     std::string full_cmd = buildAwsCredentials() + aws_cmd;
-    if (debugEnabled()) {
-        std::cout << "Removing S3 object: " << name << " from bucket: " << bucket_name << std::endl;
-    }
+    NIXL_DEBUG << "Removing S3 object: " << name << " from bucket: " << bucket_name;
 
     int result = system(full_cmd.c_str());
     if (result != 0) {
-        std::cerr << "Warning: Failed to remove S3 object " << name << " from bucket "
-                  << bucket_name << " (exit code: " << result << ")" << std::endl;
+        NIXL_WARN << "Failed to remove S3 object " << name << " from bucket " << bucket_name
+                  << " (exit code: " << result << ")";
         return false;
     }
     return true;
@@ -2318,13 +2269,13 @@ xferBenchUtils::rmObjS3(const std::string &name) {
 static bool
 getDaosObjectPath(const std::string &name, std::filesystem::path &path) {
     if (xferBenchConfig::daos_mount_path.empty()) {
-        std::cerr << "DAOS object setup requires --daos_mount_path" << std::endl;
+        NIXL_ERROR << "DAOS object setup requires --daos_mount_path";
         return false;
     }
 
     std::filesystem::path object_name(name);
     if (name.empty() || object_name.is_absolute() || object_name.has_parent_path()) {
-        std::cerr << "Invalid DAOS benchmark object name: " << name << std::endl;
+        NIXL_ERROR << "Invalid DAOS benchmark object name: " << name;
         return false;
     }
 
@@ -2356,13 +2307,12 @@ xferBenchUtils::getObjDaos(const std::string &name) {
 
     int source_fd = open(path.c_str(), O_RDONLY);
     if (source_fd < 0) {
-        std::cerr << "Failed to open DAOS object " << path << ": " << strerror(errno) << std::endl;
+        NIXL_ERROR << "Failed to open DAOS object " << path << ": " << strerror(errno);
         return false;
     }
     int destination_fd = open(name.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (destination_fd < 0) {
-        std::cerr << "Failed to create local validation file " << name << ": " << strerror(errno)
-                  << std::endl;
+        NIXL_ERROR << "Failed to create local validation file " << name << ": " << strerror(errno);
         close(source_fd);
         return false;
     }
@@ -2378,8 +2328,7 @@ xferBenchUtils::getObjDaos(const std::string &name) {
             if (errno == EINTR) {
                 continue;
             }
-            std::cerr << "Failed to read DAOS object " << path << ": " << strerror(errno)
-                      << std::endl;
+            NIXL_ERROR << "Failed to read DAOS object " << path << ": " << strerror(errno);
             success = false;
             break;
         }
@@ -2392,8 +2341,8 @@ xferBenchUtils::getObjDaos(const std::string &name) {
                 continue;
             }
             if (bytes_written <= 0) {
-                std::cerr << "Failed to write local validation file " << name << ": "
-                          << strerror(errno) << std::endl;
+                NIXL_ERROR << "Failed to write local validation file " << name << ": "
+                           << strerror(errno);
                 success = false;
                 break;
             }
@@ -2412,8 +2361,7 @@ xferBenchUtils::getObjDaos(const std::string &name) {
 bool
 xferBenchUtils::rmObjDaos(const std::string &name) {
     if (xferBenchConfig::daos_mount_path.empty()) {
-        std::cerr << "Warning: --daos_mount_path is not set; leaving DAOS object " << name
-                  << " in place" << std::endl;
+        NIXL_WARN << "--daos_mount_path is not set; leaving DAOS object " << name << " in place";
         return true;
     }
 
@@ -2422,8 +2370,7 @@ xferBenchUtils::rmObjDaos(const std::string &name) {
         return false;
     }
     if (unlink(path.c_str()) != 0 && errno != ENOENT) {
-        std::cerr << "Failed to remove DAOS object " << path << ": " << strerror(errno)
-                  << std::endl;
+        NIXL_ERROR << "Failed to remove DAOS object " << path << ": " << strerror(errno);
         return false;
     }
     return true;
@@ -2433,22 +2380,20 @@ int
 xferBenchUtils::createFile(size_t buffer_size, const std::string &filename) {
     int fd = open(filename.c_str(), O_RDWR | O_CREAT, 0744);
     if (fd < 0) {
-        std::cerr << "Failed to open file: " << filename << " with error: " << strerror(errno)
-                  << std::endl;
+        NIXL_ERROR << "Failed to open file: " << filename << " with error: " << strerror(errno);
         return -1;
     }
     // Create buffer filled with XFERBENCH_TARGET_BUFFER_ELEMENT
     void *buf = (void *)malloc(buffer_size);
     if (!buf) {
-        std::cerr << "Failed to allocate " << buffer_size << " bytes of memory" << std::endl;
+        NIXL_ERROR << "Failed to allocate " << buffer_size << " bytes of memory";
         close(fd);
         return -1;
     }
     memset(buf, XFERBENCH_TARGET_BUFFER_ELEMENT, buffer_size);
     int rc = pwrite(fd, buf, buffer_size, 0);
     if (rc < 0) {
-        std::cerr << "Failed to write to file: " << fd << " with error: " << strerror(errno)
-                  << std::endl;
+        NIXL_ERROR << "Failed to write to file: " << fd << " with error: " << strerror(errno);
         free(buf);
         close(fd);
         return -1;
@@ -2476,12 +2421,11 @@ xferBenchUtils::putObjAzure(size_t buffer_size, const std::string &name) {
         return false;
     }
     std::string full_cmd = "az storage blob upload " + az_cli_params + " -f " + filename;
-    std::cout << "Putting Azure blob: " << name << std::endl;
+    NIXL_INFO << "Putting Azure blob: " << name;
 
     int result = system(full_cmd.c_str());
     if (result != 0) {
-        std::cerr << "Warning: Failed to put Azure blob " << name << " (exit code: " << result
-                  << ")" << std::endl;
+        NIXL_WARN << "Failed to put Azure blob " << name << " (exit code: " << result << ")";
         cleanupFile(fd, filename);
         return false;
     }
@@ -2497,12 +2441,11 @@ xferBenchUtils::getObjAzure(const std::string &name) {
         return false;
     }
     std::string full_cmd = "az storage blob download " + az_cli_params + " -f " + name;
-    std::cout << "Getting Azure blob: " << name << std::endl;
+    NIXL_INFO << "Getting Azure blob: " << name;
 
     int result = system(full_cmd.c_str());
     if (result != 0) {
-        std::cerr << "Warning: Failed to get Azure blob " << name << " (exit code: " << result
-                  << ")" << std::endl;
+        NIXL_WARN << "Failed to get Azure blob " << name << " (exit code: " << result << ")";
         return false;
     }
     return true;
@@ -2515,12 +2458,11 @@ xferBenchUtils::rmObjAzure(const std::string &name) {
         return false;
     }
     std::string full_cmd = "az storage blob delete " + az_cli_params;
-    std::cout << "Removing Azure blob: " << name << std::endl;
+    NIXL_INFO << "Removing Azure blob: " << name;
 
     int result = system(full_cmd.c_str());
     if (result != 0) {
-        std::cerr << "Warning: Failed to remove Azure blob " << name << " (exit code: " << result
-                  << ")" << std::endl;
+        NIXL_WARN << "Failed to remove Azure blob " << name << " (exit code: " << result << ")";
         return false;
     }
     return true;
@@ -2533,7 +2475,7 @@ xferBenchUtils::buildCommonAzCliBlobParams(const std::string &blob_name) {
 
     std::string container_name = xferBenchConfig::azure_blob_container_name;
     if (container_name.empty()) {
-        std::cerr << "Error: Invalid Azure Storage container name" << std::endl;
+        NIXL_ERROR << "Invalid Azure Storage container name";
         return "";
     }
 
@@ -2544,8 +2486,7 @@ xferBenchUtils::buildCommonAzCliBlobParams(const std::string &blob_name) {
         return "--blob-url " + account_url + "/" + container_name + "/" + blob_name +
             " --auth-mode login  --output none";
     } else {
-        std::cerr << "Error: Either Azure Storage account URL or connection string must be provided"
-                  << std::endl;
+        NIXL_ERROR << "Either Azure Storage account URL or connection string must be provided";
         return "";
     }
 }

@@ -41,7 +41,7 @@ gtest_dep = dependency('gtest',
                        required: false)
 
 if gtest_dep.found()
-  test_sources = ['print_stats_test.cpp', 'wqs_integration_test.cpp', 'asio_runtime_test.cpp']
+  test_sources = ['print_stats_test.cpp', 'wqs_integration_test.cpp', 'asio_runtime_test.cpp', 'logging_test.cpp']
   if raw_cli_available
     test_sources += ['raw_cli_test.cpp', 'posix_integration_test.cpp']
   endif
@@ -57,6 +57,7 @@ if gtest_dep.found()
 
   nixlbench_test_env = environment()
   nixlbench_test_env.set('NIXLBENCH_BINARY', nixlbench_target.full_path())
+  nixlbench_test_env.set('NIXL_LOG_LEVEL', 'INFO')
   nixlbench_test_env.set('NIXL_PLUGIN_DIR', join_paths(nixl_lib_path, 'plugins'))
   test('nixlbench_tests', nixlbench_tests,
        env: nixlbench_test_env,
