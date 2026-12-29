@@ -400,6 +400,7 @@ nixlLibfabricBackendH::nixlLibfabricBackendH(nixl_xfer_op_t op, const std::strin
       xfer_error_sent_(false),
       notif_sends_pending_(0),
       notif_send_failed_(false),
+      abandoned_(false),
       operation_(op),
       remote_agent_(remote_agent),
       total_notif_msg_len(0) {
@@ -490,6 +491,23 @@ nixlLibfabricBackendH::end_notif_send(nixl_status_t status) {
 bool
 nixlLibfabricBackendH::notif_send_failed() const {
     return notif_send_failed_.load(std::memory_order_acquire);
+}
+
+void
+nixlLibfabricBackendH::mark_abandoned() {
+    abandoned_.store(true, std::memory_order_release);
+}
+
+bool
+nixlLibfabricBackendH::abandoned_in_flight() {
+    if (!abandoned_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (!is_completed()) {
+        return true;
+    }
+    abandoned_.store(false, std::memory_order_relaxed);
+    return false;
 }
 
 bool
@@ -1557,6 +1575,11 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
         NIXL_ERROR << "Failed to cast handle to nixlLibfabricBackendH";
         return NIXL_ERR_INVALID_PARAM;
     }
+    if (backend_handle->abandoned_in_flight()) {
+        NIXL_ERROR << "Cannot post XFER_ID=" << backend_handle->post_xfer_id
+                   << " again: requests of its failed post are still in flight";
+        return NIXL_ERR_BACKEND;
+    }
 
     // Update notification from opt_args on repost
     if (opt_args && opt_args->hasNotif) {
@@ -1744,9 +1767,13 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
             // if one of the writes in flight fails: wait for them here and report it now.
             if (backend_handle->has_notif &&
                 backend_handle->operation_ == nixl_xfer_op_t::NIXL_WRITE) {
-                waitForSubmittedRequests(backend_handle);
+                const bool drained = waitForSubmittedRequests(backend_handle);
                 const nixl_status_t err = backend_handle->get_error_status();
-                if (backend_handle->notif_send_failed()) {
+                if (!drained) {
+                    // Its writes may still fail: the notification cannot be trusted to mean the
+                    // data landed
+                    notifXferAbort(backend_handle, "its requests did not complete in time");
+                } else if (backend_handle->notif_send_failed()) {
                     notifXferAbort(backend_handle, "notification send failed in its CQ");
                 } else if (err != NIXL_SUCCESS) {
                     notifXferFailure(backend_handle, err);
@@ -1838,7 +1865,19 @@ nixlLibfabricEngine::releaseReqH(nixlBackendReqH *handle) const {
         return NIXL_SUCCESS;
     }
 
-    delete static_cast<nixlLibfabricBackendH *>(handle);
+    reapAbandonedHandles();
+    auto *backend_handle = static_cast<nixlLibfabricBackendH *>(handle);
+    if (backend_handle->abandoned_in_flight()) {
+        // Completions of the failed post still point at the handle: free it when they arrive
+        NIXL_WARN << "Releasing XFER_ID=" << backend_handle->post_xfer_id << " while "
+                  << (backend_handle->get_submitted_requests_count() -
+                      backend_handle->get_completed_requests_count())
+                  << " of its requests are still in flight; it is freed once they complete";
+        const std::lock_guard<std::mutex> lock(abandoned_handles_mutex_);
+        abandoned_handles_.emplace_back(backend_handle);
+        return NIXL_SUCCESS;
+    }
+    delete backend_handle;
     NIXL_DEBUG << "releaseReqH completed successfully";
     return NIXL_SUCCESS;
 }
@@ -2138,11 +2177,24 @@ nixlLibfabricEngine::notifXferFailure(nixlLibfabricBackendH *backend_handle,
     }
 }
 
-void
+bool
 nixlLibfabricEngine::waitForSubmittedRequests(nixlLibfabricBackendH *backend_handle) const {
-    // Every posted request ends in a completion, successful or not, so this terminates; it only
-    // runs on a postXfer failure path, where the requests in flight still point at the handle.
+    // Runs only on a postXfer failure path, where the requests in flight still point at the
+    // handle. Every posted request should end in a completion, successful or not, within network
+    // latency; the deadline keeps a lost completion from blocking postXfer for good.
+    const auto deadline = std::chrono::steady_clock::now() + stale_entry_timeout_;
     while (!backend_handle->is_completed()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            NIXL_ERROR << "Failed XFER_ID=" << backend_handle->post_xfer_id << " to "
+                       << backend_handle->remote_agent_ << ": "
+                       << backend_handle->get_completed_requests_count() << " of "
+                       << backend_handle->get_submitted_requests_count()
+                       << " requests completed after " << stale_entry_timeout_.count()
+                       << " ms; giving up on the rest. The handle cannot be posted again, and "
+                          "is freed after release once they complete";
+            backend_handle->mark_abandoned();
+            return false;
+        }
         if (progress_thread_enabled_) {
             std::this_thread::sleep_for(std::chrono::microseconds(50));
             continue;
@@ -2154,6 +2206,13 @@ nixlLibfabricEngine::waitForSubmittedRequests(nixlLibfabricBackendH *backend_han
                       << backend_handle->post_xfer_id << " returned " << status << "; retrying";
         }
     }
+    return true;
+}
+
+void
+nixlLibfabricEngine::reapAbandonedHandles() const {
+    const std::lock_guard<std::mutex> lock(abandoned_handles_mutex_);
+    std::erase_if(abandoned_handles_, [](const auto &h) { return !h->abandoned_in_flight(); });
 }
 
 void
@@ -2170,10 +2229,12 @@ nixlLibfabricEngine::abortPostedWrite(nixlLibfabricBackendH *backend_handle,
     }
 
     backend_handle->adjust_total_submitted_requests(submitted);
-    waitForSubmittedRequests(backend_handle);
-    notifXferAbort(backend_handle,
-                   notif_attempted ? "postXfer failed to send its notification" :
-                                     "postXfer failed before sending its notification");
+    const char *reason = notif_attempted ? "postXfer failed to send its notification" :
+                                           "postXfer failed before sending its notification";
+    if (!waitForSubmittedRequests(backend_handle)) {
+        reason = "postXfer failed, and its writes did not complete in time";
+    }
+    notifXferAbort(backend_handle, reason);
 }
 
 void
@@ -2329,6 +2390,14 @@ nixlLibfabricEngine::processNotification(const std::string &serialized_notif,
             NIXL_WARN << "Dropping late fragment " << notif_seq_id << " of dropped transfer"
                       << " sender_peer_idx=" << sender_peer_idx
                       << " notif_xfer_id=" << notif_xfer_id;
+            return;
+        }
+
+        // Nothing to wait for (a genNotif, or a READ's notification): deliver it as it arrives,
+        // unless an entry for the key exists, which then has to account for it
+        if (notif_seq_len == 1 && notif_seq_id == 0 && expected_completions == 0 &&
+            !pending_notifications_.contains(key)) {
+            deliverNotificationLocked(payload_chunk, agent_name_length);
             return;
         }
 
@@ -2531,9 +2600,16 @@ nixlLibfabricEngine::completePendingIfReadyLocked(pending_map_t::iterator it) {
     for (const auto &fragment : pending.message_fragments) {
         combined_payload.append(fragment);
     }
+    deliverNotificationLocked(combined_payload, pending.agent_name_length);
 
+    // Remove from pending list
+    pending_notifications_.erase(it);
+}
+
+void
+nixlLibfabricEngine::deliverNotificationLocked(const std::string &combined_payload,
+                                               uint16_t agent_name_len) {
     // Extract agent_name and message from combined payload
-    uint16_t agent_name_len = pending.agent_name_length;
     std::string remote_agent;
     std::string message;
 
@@ -2555,9 +2631,6 @@ nixlLibfabricEngine::completePendingIfReadyLocked(pending_map_t::iterator it) {
         std::lock_guard<std::mutex> notif_lock(notif_mutex_);
         notifMainList_.emplace_back(std::move(remote_agent), std::move(message));
     }
-
-    // Remove from pending list
-    pending_notifications_.erase(it);
 }
 
 void
@@ -2567,16 +2640,17 @@ nixlLibfabricEngine::purgePendingNotifications(uint32_t sender_peer_idx) {
         return static_cast<uint32_t>(kv.first >> 32) == sender_peer_idx;
     });
     if (purged > 0) {
-        NIXL_WARN << "Dropped " << purged << " pending notification(s) from sender_peer_idx="
-                  << sender_peer_idx << ": that sender disconnected or rebuilt its side, so "
+        NIXL_WARN << "Dropped " << purged
+                  << " pending notification(s) from sender_peer_idx=" << sender_peer_idx
+                  << ": that sender disconnected or rebuilt its side, so "
                   << "they can no longer complete and are not delivered";
     }
 }
 
 void
 nixlLibfabricEngine::sweepStalePendingLocked(std::chrono::steady_clock::time_point now) {
-    const auto interval = std::min<std::chrono::steady_clock::duration>(
-        std::chrono::seconds(1), stale_entry_timeout_ / 2);
+    const auto interval = std::min<std::chrono::steady_clock::duration>(std::chrono::seconds(1),
+                                                                        stale_entry_timeout_ / 2);
     if (now - last_stale_sweep_ < interval) {
         return;
     }
@@ -2590,14 +2664,14 @@ nixlLibfabricEngine::sweepStalePendingLocked(std::chrono::steady_clock::time_poi
         if (now - p.created_at < stale_entry_timeout_ || !(p.notif_aborted || notif_incomplete)) {
             return false;
         }
-        NIXL_WARN << "Dropping stranded pending notification sender_peer_idx=" << (kv.first >> 32)
-                  << " notif_xfer_id=" << p.notif_xfer_id << " after "
-                  << std::chrono::duration_cast<std::chrono::milliseconds>(now - p.created_at)
-                         .count()
-                  << " ms: fragments=" << p.received_msg_fragments << "/"
-                  << p.expected_msg_fragments << " writes=" << p.received_completions << "/"
-                  << p.expected_completions << (p.notif_aborted ? " (dropped by initiator)" : "")
-                  << "; nothing is delivered for it";
+        NIXL_WARN
+            << "Dropping stranded pending notification sender_peer_idx=" << (kv.first >> 32)
+            << " notif_xfer_id=" << p.notif_xfer_id << " after "
+            << std::chrono::duration_cast<std::chrono::milliseconds>(now - p.created_at).count()
+            << " ms: fragments=" << p.received_msg_fragments << "/" << p.expected_msg_fragments
+            << " writes=" << p.received_completions << "/" << p.expected_completions
+            << (p.notif_aborted ? " (dropped by initiator)" : "")
+            << "; nothing is delivered for it";
         return true;
     });
     if (dropped > 0) {

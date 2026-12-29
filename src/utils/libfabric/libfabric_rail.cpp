@@ -1498,8 +1498,8 @@ nixlLibfabricRail::drainPostQueue() {
                 msg.data = pr.immediate_data;
 
                 const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
-                ret = fi_writemsg(
-                    endpoint, &msg, pr.fi_flags | remoteCqDataFlag(pr.immediate_data));
+                ret =
+                    fi_writemsg(endpoint, &msg, pr.fi_flags | remoteCqDataFlag(pr.immediate_data));
             } else {
                 struct iovec iov{};
                 iov.iov_base = pr.local_addr;

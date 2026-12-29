@@ -22,6 +22,9 @@
 #include <iomanip>
 #include <sstream>
 #include <atomic>
+#include <chrono>
+#include <random>
+#include <unistd.h>
 #include <cstring>
 
 #include <rdma/fabric.h>
@@ -170,8 +173,24 @@ getNumConfiguredNumaNodes(int &node_count) {
     return true;
 }
 
+namespace {
+// A random start: a peer that restarts would otherwise draw the same XFER_IDs as before, while
+// the target may still hold entries or retired keys for them
+uint32_t
+initialXferIdCounter() {
+    try {
+        std::random_device rd;
+        return rd();
+    }
+    catch (const std::exception &) {
+        return static_cast<uint32_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count() ^ getpid());
+    }
+}
+} // namespace
+
 // Process-wide XFER_ID counter; must stay unique per (peer, xfer_id) while a transfer is pending.
-static std::atomic<uint32_t> g_xfer_id_counter{1};
+static std::atomic<uint32_t> g_xfer_id_counter{initialXferIdCounter()};
 
 uint32_t
 getNextXferId() {

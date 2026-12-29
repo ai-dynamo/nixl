@@ -131,6 +131,9 @@ private:
     // for them too: a send can still fail in its CQ, and the handle must outlive the callback.
     std::atomic<size_t> notif_sends_pending_;
     std::atomic<bool> notif_send_failed_; // A notification fragment failed in its send CQ
+    // A failed post gave up waiting for its writes (waitForSubmittedRequests timed out): their
+    // completions still point at this handle, so it must not be freed or reposted before then
+    std::atomic<bool> abandoned_;
 
 public:
     uint32_t post_xfer_id;
@@ -192,6 +195,15 @@ public:
     bool
     notif_send_failed() const;
 
+    /** A failed post stopped waiting for this handle's requests while some were in flight */
+    void
+    mark_abandoned();
+
+    /** mark_abandoned() was called and requests are still in flight. Clears the mark once they
+     *  have all completed. */
+    bool
+    abandoned_in_flight();
+
     /** Claim the right to send the transfer-error message to the target.
      * @return true for the first caller of each post only, so the message is sent at most once
      *         per post however many times checkXfer is polled. init_request_tracking() resets
@@ -203,6 +215,7 @@ public:
 
 class nixlLibfabricEngine : public nixlBackendEngine {
     friend class nixlLibfabricRail; // Allow nixlLibfabricRail to access private members
+    friend struct nixlLibfabricEngineTestAccess; // Unit tests: drive handleHandshake directly
 
 private:
     // Store user's original progress thread preference
@@ -210,6 +223,12 @@ private:
 
     // Progress thread delay in microseconds
     std::chrono::microseconds progress_thread_delay_;
+
+    // Handles released while requests of a failed post were still in flight (see
+    // waitForSubmittedRequests). They are freed once those complete. Declared before
+    // rail_manager_ so they outlive the rails, whose completions may still point at them.
+    mutable std::vector<std::unique_ptr<nixlLibfabricBackendH>> abandoned_handles_;
+    mutable std::mutex abandoned_handles_mutex_;
 
     // Rail Manager - Stack allocated for better performance (mutable for const methods)
     mutable nixlLibfabricRailManager rail_manager_;
@@ -354,10 +373,20 @@ private:
                     uint32_t final_completions,
                     uint32_t flags);
 
-    // Block until every request the handle has submitted has completed locally, progressing the
-    // rails when there is no progress thread to do it.
-    void
+    // Wait until every request the handle has submitted has completed locally, progressing the
+    // rails when there is no progress thread to do it. Gives up after stale_entry_timeout_, marks
+    // the handle abandoned (releaseReqH then parks it instead of freeing it) and returns false.
+    bool
     waitForSubmittedRequests(nixlLibfabricBackendH *backend_handle) const;
+
+    // Split a whole notification payload into the sender's agent name and the message, and
+    // queue it for getNotifs. @pre receiver_tracking_mutex_ is held
+    void
+    deliverNotificationLocked(const std::string &combined_payload, uint16_t agent_name_len);
+
+    // Free the abandoned handles whose requests have all completed
+    void
+    reapAbandonedHandles() const;
 
     // postXfer is about to fail a WRITE with a notification after submitted of its writes went
     // out, and the notification was not sent, or not all of it. Wait for those writes, then tell
@@ -370,7 +399,8 @@ private:
                      bool notif_attempted) const;
 
     // Tell the target once to retire this WRITE's pending entry without delivering its
-    // notification. Call only once every request of the handle has completed.
+    // notification. Call once every request of the handle has completed, or once
+    // waitForSubmittedRequests gave up: the target then ignores the writes still to come.
     void
     notifXferAbort(nixlLibfabricBackendH *backend_handle, const char *reason) const;
 

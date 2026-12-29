@@ -56,9 +56,19 @@
 //                  rebuilds its side (disconnect + connect): the target drops the sender's
 //                  entries. Writes of the old side that land afterwards expire. Then the same when
 //                  the target disconnects the sender.
+//  version_reject  Two engines. The target holds a WRITE's pending notification when the sender
+//                  comes back speaking another protocol version: the target rejects it and drops
+//                  its entries, which could otherwise never complete, and some never expire.
+//  wait_timeout    WRITE A fails in postXfer while the fabric holds the writes that went out, past
+//                  stale_entry_timeout_ms: postXfer gives up waiting instead of blocking for good,
+//                  refuses to post the handle again while they are in flight, and the released
+//                  handle is kept until they complete. With the progress thread the notification
+//                  send fails after all 8 writes (the progress thread posts writes, so a write post
+//                  error does not reach postXfer); without it the 7th write fails to post.
 //
 // Exit status: 0 if every case passes, 1 otherwise.
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -74,6 +84,7 @@
 #include "libfabric_backend.h"
 #include "libfabric/libfabric_common.h"
 #include "test_utils.h"
+#include "serdes/serdes.h"
 
 using namespace std;
 using namespace std::chrono;
@@ -118,6 +129,19 @@ __wrap_fi_fabric(struct fi_fabric_attr * /*attr*/, struct fid_fabric **fabric, v
     *fabric = mock_fabric_create();
     return 0;
 }
+
+// Friend of nixlLibfabricEngine: feeds it a handshake as if it came off the wire
+struct nixlLibfabricEngineTestAccess {
+    static void
+    handshake(nixlLibfabricEngine &e, uint16_t ver, const std::string &name) {
+        nixlSerDes sd;
+        sd.addBuf(NIXL_HANDSHAKE_TAG_VER, &ver, sizeof(ver));
+        sd.addStr(NIXL_HANDSHAKE_TAG_NAME, name);
+        const uint8_t has_conn = 0;
+        sd.addBuf(NIXL_HANDSHAKE_TAG_HAS_CONN, &has_conn, sizeof(has_conn));
+        e.handleHandshake(sd.exportStr());
+    }
+};
 
 namespace {
 
@@ -231,6 +255,13 @@ public:
         opt_.hasNotif = !notif.empty();
         opt_.notifMsg = notif;
         return engine_->postXfer(NIXL_WRITE, srcDescs(n), dstDescs(n), kAgent, h, &opt_);
+    }
+
+    // releaseReqH now instead of in the destructor
+    void
+    release(nixlBackendReqH *h) {
+        handles_.erase(std::find(handles_.begin(), handles_.end(), h));
+        engine_->releaseReqH(h);
     }
 
     nixl_status_t
@@ -472,7 +503,6 @@ runGenNotifId0() {
     return 0;
 }
 
-
 // WRITE A with a notification fails in postXfer after some of its writes went out: a write fails
 // to post (write_err_idx >= 0), or the notification send does. The target must drop A's entry
 // without delivering notif-A, so that a smaller WRITE B reusing A's id is not released by A's
@@ -521,6 +551,75 @@ runAbort(const char *name, bool progress_thread, long write_err_idx, bool fail_n
     return 0;
 }
 
+// WRITE A fails in postXfer, at its write_err_idx-th write or at its notification send, while the
+// writes that went out are held past the timeout
+int
+runWaitTimeout(const char *name, bool progress_thread, long write_err_idx, bool fail_notif) {
+    cout << "--- " << name << endl;
+    Fixture f(progress_thread, kShortTimeoutMs);
+
+    nixlBackendReqH *a = f.prep("notif-A");
+    memset(f.src(), kNew, Fixture::total());
+    memset(f.dst(), kOld, Fixture::total());
+    mock_loopback_defer_writes(true);
+    mock_loopback_arm_post_errors(write_err_idx, fail_notif ? 1 : 0);
+    const auto t0 = steady_clock::now();
+    const nixl_status_t post_a = f.post(a, "notif-A");
+    const auto waited = duration_cast<milliseconds>(steady_clock::now() - t0);
+    const long injected = mock_loopback_post_errors();
+    mock_loopback_arm_post_errors(-1, 0);
+    const size_t held = mock_loopback_deferred_writes();
+    const uint32_t x = xferIdOf(a);
+    cout << "WRITE A xfer_id=" << x << " postXfer=" << post_a << " after " << waited.count()
+         << " ms, writes held=" << held << endl;
+    const size_t want_held = write_err_idx >= 0 ? static_cast<size_t>(write_err_idx) : kDescs;
+    if (injected != 1 || held != want_held) {
+        return fail(name,
+                    "expected 1 injected post error and " + to_string(want_held) +
+                        " held writes, got " + to_string(injected) + " and " + to_string(held));
+    }
+    if (post_a >= 0) {
+        return fail(name, "postXfer A returned " + to_string(post_a) + ", expected an error");
+    }
+    if (waited < milliseconds(kShortTimeoutMs)) {
+        return fail(name, "postXfer A returned before the timeout, with its writes in flight");
+    }
+    if (waited >= kDeadline) {
+        return fail(name, "BUG: postXfer A blocked on writes that never complete");
+    }
+
+    // Reposting would reset the counts that the held writes' completions still update
+    const nixl_status_t repost = f.post(a, "notif-A");
+    if (repost != NIXL_ERR_BACKEND || mock_loopback_deferred_writes() != held) {
+        return fail(name,
+                    "repost of A returned " + to_string(repost) +
+                        " with its writes in flight, expected NIXL_ERR_BACKEND and no new writes");
+    }
+
+    // Released now, the handle must outlive the completions of the held writes
+    f.release(a);
+    mock_loopback_defer_writes(false);
+    mock_loopback_release_writes();
+    if (!f.waitSettled()) {
+        return fail(name, "CQs did not drain after A's writes were released");
+    }
+    if (contains(f.drainNotifs(), "notif-A")) {
+        return fail(name, "notification of failed WRITE A was delivered");
+    }
+    // The next release frees A
+    f.release(f.prep("notif-reap"));
+
+    this_thread::sleep_for(kPastTimeout);
+    const size_t pending = f.engine().getPendingNotificationCount();
+    if (pending > 1) {
+        return fail(name, "target holds " + to_string(pending) + " entries for A's id");
+    }
+    if (checkReuse(f, name, x, 4)) {
+        return 1;
+    }
+    cout << "PASS " << name << endl;
+    return 0;
+}
 
 // WRITE A's notification send fails in its CQ; delivered: the message reached the target anyway.
 // checkXfer must fail A, and the target must not keep A's entry around to meet a later WRITE B.
@@ -677,8 +776,7 @@ postHeldWrite(Peer &x, Peer &y, nixlBackendMD *remote_md, const string &notif) {
     opt.hasNotif = true;
     opt.notifMsg = notif;
     nixlBackendReqH *h = nullptr;
-    nixl_exit_on_failure(x.engine->prepXfer(NIXL_WRITE, src, dst, y.name, h, &opt) ==
-                             NIXL_SUCCESS,
+    nixl_exit_on_failure(x.engine->prepXfer(NIXL_WRITE, src, dst, y.name, h, &opt) == NIXL_SUCCESS,
                          "prepXfer failed",
                          x.name);
     mock_loopback_defer_writes(true);
@@ -810,6 +908,49 @@ runPeerPurge() {
     return 0;
 }
 
+int
+runVersionReject() {
+    const char *name = "version_reject";
+    cout << "--- " << name << endl;
+    Peer x("RejectSender", NIXL_LIBFABRIC_DEFAULT_STALE_ENTRY_TIMEOUT_MS);
+    Peer y("RejectTarget", NIXL_LIBFABRIC_DEFAULT_STALE_ENTRY_TIMEOUT_MS);
+    nixl_exit_on_failure(x.engine->loadRemoteConnInfo(y.name, y.conn_info) == NIXL_SUCCESS,
+                         "loadRemoteConnInfo(x, y) failed");
+    nixl_exit_on_failure(y.engine->loadRemoteConnInfo(x.name, x.conn_info) == NIXL_SUCCESS,
+                         "loadRemoteConnInfo(y, x) failed");
+    nixl_exit_on_failure(x.engine->connect(y.name) == NIXL_SUCCESS, "connect(x, y) failed");
+    nixl_exit_on_failure(y.engine->connect(x.name) == NIXL_SUCCESS, "connect(y, x) failed");
+    auto pending = [&y]() { return y.engine->getPendingNotificationCount(); };
+
+    // The default timeout: the entry, complete but for its writes, must go without expiring
+    nixlBackendMD *rmd = loadRemote(x, y);
+    nixlBackendReqH *h = postHeldWrite(x, y, rmd, "notif-1");
+    if (!waitFor([&] { return pending() == 1; })) {
+        return fail(name, "target did not get the notification of the held WRITE");
+    }
+    nixlLibfabricEngineTestAccess::handshake(
+        *y.engine, static_cast<uint16_t>(NIXL_LIBFABRIC_PROTO_VERSION - 1), x.name);
+    const size_t after_reject = pending();
+    cout << "version reject: pending before=1 after=" << after_reject << endl;
+
+    mock_loopback_defer_writes(false);
+    mock_loopback_release_writes();
+    waitFor([&] { return x.engine->checkXfer(h) != NIXL_IN_PROG; });
+    waitFor([] { return mock_loopback_settled(); });
+    x.engine->releaseReqH(h);
+    x.engine->unloadMD(rmd);
+    x.engine->disconnect(y.name);
+    x.engine->deregisterMem(x.md);
+    y.engine->deregisterMem(y.md);
+    y.engine.reset();
+    x.engine.reset();
+    if (after_reject != 0) {
+        return fail(name, "BUG: target kept the pending notification of a rejected peer");
+    }
+    cout << "PASS " << name << endl;
+    return 0;
+}
+
 } // namespace
 
 int
@@ -828,6 +969,9 @@ main() {
     failures += runNotifCqFail("notif_cq_fail_delivered", true, /*delivered=*/true);
     failures += runLateFragment();
     failures += runPeerPurge();
+    failures += runVersionReject();
+    failures += runWaitTimeout("wait_timeout", /*progress_thread=*/true, -1, /*fail_notif=*/true);
+    failures += runWaitTimeout("wait_timeout_nopt", /*progress_thread=*/false, 6, false);
     if (failures) {
         cerr << failures << " case(s) failed" << endl;
         return 1;

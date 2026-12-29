@@ -117,6 +117,12 @@ nixlLibfabricEngine::rejectHandshake(const std::string &peer_agent_name, uint16_
         return;
     }
 
+    // A peer we know now speaks another version: it restarted on a different build. Its pending
+    // entries belong to the old process and can never complete, and the reconnect purge in
+    // handleHandshake is never reached for it, so drop them here. Some would never expire either:
+    // the sweep keeps entries whose notification is complete and only data is missing.
+    purgePendingNotifications(static_cast<uint32_t>(conn->agent_index_));
+
     {
         std::lock_guard<std::mutex> hlk(conn->handshake_mutex_);
         conn->rejected_peer_proto_ver_ = peer_proto_ver;
