@@ -141,6 +141,25 @@ TracerPhaseSink::recordSpan(nixl_trace_span_t span,
 }
 
 void
+TracerPhaseSink::recordFailedPhase(nixl_trace_phase_t phase,
+                                   nixlTime::us_t timestamp,
+                                   const TraceIdentity &identity,
+                                   nixl_status_t status) noexcept {
+    const Attribute status_attr{AttributeKey::NixlStatus, status};
+    record(
+        AttributeKey::NixlPhaseLabel,
+        {},
+        (timestamp != 0) ? std::optional<nixlTime::us_t>{timestamp} : std::nullopt,
+        identity,
+        {},
+        {&status_attr, 1},
+        [&](std::span<const Attribute> event_attrs) {
+            tracer_.emitEvent(
+                Name(toRecord(phase)), kindOf(toRecord(phase)), identity, timestamp, event_attrs);
+        });
+}
+
+void
 TracerPhaseSink::writeTraceTags(nixlSerDes &ser_des,
                                 const TraceIdentity &identity,
                                 std::string_view baggage) const {

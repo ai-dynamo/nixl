@@ -57,6 +57,12 @@ public:
                std::span<const nixlBackendTraceAttr> attrs,
                std::string_view label) noexcept override;
 
+    void
+    recordFailedPhase(nixl_trace_phase_t phase,
+                      nixlTime::us_t timestamp,
+                      const TraceIdentity &identity,
+                      nixl_status_t status) noexcept override;
+
     [[nodiscard]] bool
     needsTimestamps() const noexcept override {
         return tracer_.needsTimestamps();

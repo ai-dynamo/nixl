@@ -37,6 +37,9 @@ public:
     void
     adopt(const nixl_backend_t &type, BackendTraceSinkPtr sink, const nixlBackendEngine &backend);
 
+    [[nodiscard]] nixlBackendTraceSink *
+    find(const nixlBackendEngine &backend) const noexcept;
+
     void
     warnIfContextUnsupported(const nixlBackendEngine &backend, const Traceable &traceable) noexcept;
 
@@ -56,6 +59,11 @@ public:
 
     void
     adopt(const nixl_backend_t &, BackendTraceSinkPtr, const nixlBackendEngine &) noexcept {}
+
+    [[nodiscard]] constexpr nixlBackendTraceSink *
+    find(const nixlBackendEngine &) const noexcept {
+        return nullptr;
+    }
 
     void
     warnIfContextUnsupported(const nixlBackendEngine &, const Traceable &) noexcept {}

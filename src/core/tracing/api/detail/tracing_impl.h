@@ -139,6 +139,23 @@ Traceable::trace(Record record, std::span<const Attribute> attrs) const {
     }
 }
 
+template<std::size_t N>
+inline void
+Traceable::trace(Record record, const Attribute (&attrs)[N]) const {
+    if (recording()) {
+        emitEvent(record, attrs, std::make_index_sequence<N>{});
+    }
+}
+
+template<std::size_t N, std::size_t... I>
+inline void
+Traceable::emitEvent(Record record, const Attribute (&attrs)[N], std::index_sequence<I...>) const {
+    const Attribute event_attrs[] = {{AttributeKey::NixlXferRequestId, *postIdentity_.requestId},
+                                     {AttributeKey::NixlXferExecution, postIdentity_.execution},
+                                     attrs[I]...};
+    tracer_->emitEvent(record, kindOf(record), postIdentity_, event_attrs);
+}
+
 inline nixlTime::us_t
 detail::requestStart(const Tracer *tracer, const TraceContext &context) noexcept {
     if ((tracer != nullptr) && context.sampled()) {

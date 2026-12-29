@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include "common/nixl_log.h"
@@ -27,6 +28,8 @@
 #include "common/nixl_time.h"
 
 class nixlBackendTraceSink;
+
+enum class nixl_trace_phase_t : std::uint8_t;
 
 // Receive-only interface to the agent's notification callback registry.
 class nixlBackendNotifSink {
@@ -38,10 +41,6 @@ public:
     dispatch(std::string_view remote_agent, std::string_view message) const noexcept = 0;
 };
 
-namespace nixl::trace {
-struct TraceContext;
-}
-
 // Might be removed to be decided by backend, or changed to high
 // level direction or so.
 typedef std::vector<std::pair<std::string, std::string>> notif_list_t;
@@ -49,7 +48,8 @@ typedef std::vector<std::pair<std::string, std::string>> notif_list_t;
 /**
  * @brief Callback of a request posted with nixl_opt_b_args_t::callback. The backend calls
  *        completed() from any thread when the request completes, and never after the
- *        request is released.
+ *        request is released. Before that it calls phaseChanged() as the post reaches each
+ *        phase, from any thread, with NIXL_SUCCESS or the phase's failure.
  */
 class nixlBackendReqCallback {
 public:
@@ -57,6 +57,9 @@ public:
 
     virtual void
     completed(nixl_status_t status) = 0;
+
+    virtual void
+    phaseChanged(nixl_trace_phase_t, nixl_status_t) noexcept {}
 };
 
 struct nixlBackendOptionalArgs {
@@ -65,16 +68,14 @@ struct nixlBackendOptionalArgs {
     bool        hasNotif = false;
     nixl_blob_t customParam;
     nixlBackendReqCallback *callback = nullptr;
-    // The request's trace context in prepXfer and the post's in postXfer: the trace
-    // id and flags are the request's, and each post of a sampled request has a span
-    // id of its own. Valid for the call only, so copy it at each post to keep it.
-    // Null when no request is involved (prepMemView).
-    const nixl::trace::TraceContext *traceContext = nullptr;
-    std::uint64_t traceRequestId = 0;
-    std::uint64_t traceExecution = 0;
 };
 
 using nixl_opt_b_args_t = nixlBackendOptionalArgs;
+
+struct nixlBackendStatus {
+    std::int64_t code = 0;
+    const char *name = nullptr;
+};
 
 
 // A base class to point to backend initialization data
@@ -101,6 +102,8 @@ class nixlBackendReqH {
 public:
     nixlBackendReqH() { }
     virtual ~nixlBackendReqH() { }
+
+    std::optional<nixlBackendStatus> backendStatus;
 };
 
 // Pure virtual class to have a common pointer type for different backendMD.

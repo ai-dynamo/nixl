@@ -57,8 +57,13 @@ public:
     }
 
     [[nodiscard]] nixl_status_t
-    post(nixl_xfer_op_t operation, nixlUcxEp &ep, nixlUcxReq &req, size_t offset, size_t count)
-        const;
+    post(nixl_xfer_op_t operation,
+         nixlUcxEp &ep,
+         nixlUcxReq &req,
+         size_t offset,
+         size_t count,
+         ucs_status_t *failure,
+         const sendCallback &callback = {}) const;
 
     // Adds the cost of every entry to `duration` and `err_margin`
     [[nodiscard]] nixl_status_t
