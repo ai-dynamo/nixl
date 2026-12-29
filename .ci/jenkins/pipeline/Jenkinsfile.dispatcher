@@ -376,12 +376,14 @@ try {
     // completion regardless of sibling failures.
     if (run) {
         // Build what the jobs share once, before they start. This is only a cache: if
-        // it fails, each job builds the images it is missing, so carry on.
-        catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE', catchInterruptions: false) {
-            build job: 'nixl-ci-prebuild', parameters: [
-                string(name: 'sha1', value: mergedSHA),
-                string(name: 'githubData', value: VARIABLE_FROM_POST)
-            ], wait: true, propagate: false
+        // it fails, the stage turns red and each job builds the images it is missing.
+        stage('Prebuild') {
+            catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE', catchInterruptions: false) {
+                build job: 'nixl-ci-prebuild', parameters: [
+                    string(name: 'sha1', value: mergedSHA),
+                    string(name: 'githubData', value: VARIABLE_FROM_POST)
+                ], wait: true
+            }
         }
         parallel(run.collectEntries { branchName, leaf ->
             [(branchName): {

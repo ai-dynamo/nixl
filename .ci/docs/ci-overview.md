@@ -186,7 +186,7 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
 ### `nixl-ci-dispatcher` (dispatcher-triggered)
 
 - **Trigger:** GitHub webhook payload forwarded by Blossom-CI's `Job-trigger` step (`OPERATION: START-CI-JOB`). Not a raw GitHub Actions event.
-- **What it does:** Runs `nixl-ci-prebuild` first (not when the path filter selects no job), then fans out in parallel to ten downstream Jenkins jobs, waiting on all of them. On PR runs only the jobs selected by the [path filter](#path-filtering) for the PR's changed paths are started; the rest get a green "skipped" status under their own context. Manual runs (no PR number) always run all ten:
+- **What it does:** Runs `nixl-ci-prebuild` first, in its own `Prebuild` stage (not when the path filter selects no job), then fans out in parallel to ten downstream Jenkins jobs, waiting on all of them. On PR runs only the jobs selected by the [path filter](#path-filtering) for the PR's changed paths are started; the rest get a green "skipped" status under their own context. Manual runs (no PR number) always run all ten:
   - `nixl-ci-non-gpu` — `.ci/jenkins/lib/build-matrix.yaml`
   - `nixl-ci-gpu` — `.ci/jenkins/lib/test-matrix.yaml`
   - `nixl-ci-cmx` — `.ci/jenkins/lib/test-cmx-matrix.yaml` (DOCA_MEMOS smoke test against mocks, in the job container)
@@ -204,7 +204,7 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
 
 - **Trigger:** The dispatcher, before it starts the other jobs. Can also be run manually.
 - **What it does:** A cache step. `.ci/jenkins/lib/prebuild-matrix.yaml` lists the base and helper images of the ten PR jobs under `runs_on_dockers`, and ci-demo builds and pushes those the registry does not have, so an image several jobs use is built once per run. It has no steps yet, `pipeline_start` only prints the image tags; other shared artifacts can be added as steps.
-- **The jobs do not depend on it:** they keep their own image entries, and ci-demo builds any image that is missing. A manual run of a job works without it, and the dispatcher starts the jobs even if it failed.
+- **The jobs do not depend on it:** they keep their own image entries, and ci-demo builds any image that is missing. A manual run of a job works without it, and the dispatcher starts the jobs even if it failed. A failure turns the dispatcher's `Prebuild` stage red and fails the `nixl-ci-prebuild` status on the PR.
 - **Keep the entries in sync:** an image is identified by its name and tag only. When you change an image entry in a job's matrix YAML (for example a `build_args` version), make the same change in `prebuild-matrix.yaml`, otherwise the job runs on the image built from the old entry.
 
 ### `nixl-ci-cmx` (dispatcher-triggered)
