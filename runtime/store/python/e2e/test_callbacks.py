@@ -117,20 +117,22 @@ def test_async_callback_rejection_preserves_real_store(real_store, cpu_copy):
         store.close()
 
 
-def test_write_batch_callback_failure_and_same_client_retry_real_store(
-    real_store, cpu_copy
-):
-    store = ns.Connector.connect(real_store, b"callback-batch-failure")
-
+@pytest.fixture
+def fail_middle_copy(cpu_copy):
     def copy(dst, src, size):
         if ctypes.string_at(src.ptr, size) == b"middle":
             ctypes.memmove(dst.ptr, src.ptr, 2)
             raise ValueError("partial copy")
         return cpu_copy(dst, src, size)
 
+    return copy
+
+
+def test_upsert_many_callback_failure_and_same_client_retry_real_store(
+    real_store, fail_middle_copy
+):
+    store = ns.Connector.connect(real_store, b"callback-upsert-many-failure")
     try:
-        # Sub-case 1: upsert_many over an existing key must abort cleanly on
-        # COPY_FAILED without leaking partial bytes or clobbering the old value.
         assert store.put(b"b", b"original").status == ns.Status.COMPLETED
         upsert_results = store.upsert_many(
             [
@@ -138,7 +140,7 @@ def test_write_batch_callback_failure_and_same_client_retry_real_store(
                 ns.PutItem(b"b", b"middle"),
                 ns.PutItem(b"c", b"right"),
             ],
-            copy=copy,
+            copy=fail_middle_copy,
         )
         assert [v.status for v in upsert_results] == [
             ns.Status.COMPLETED,
@@ -160,15 +162,21 @@ def test_write_batch_callback_failure_and_same_client_retry_real_store(
         retried = store.get(b"b", retried_target)
         assert retried.status == ns.Status.COMPLETED
         assert retried_target == b"retried"
+    finally:
+        store.close()
 
-        # Sub-case 2: put_many failure leaves the fresh key absent for a
-        # subsequent same-client put retry.
+
+def test_put_many_callback_failure_and_same_client_retry_real_store(
+    real_store, fail_middle_copy
+):
+    store = ns.Connector.connect(real_store, b"callback-put-many-failure")
+    try:
         put_results = store.put_many(
             [
                 ns.PutItem(b"fresh_ok", b"ok"),
                 ns.PutItem(b"fresh_fail", b"middle"),
             ],
-            copy=copy,
+            copy=fail_middle_copy,
         )
         assert [v.status for v in put_results] == [
             ns.Status.COMPLETED,
