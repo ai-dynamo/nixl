@@ -34,7 +34,9 @@ failures.
 
 Access to the target hosts or user-provided telemetry captures. Prefer a
 Prometheus text dump with NIXL telemetry enabled; do not guess rates from logs
-alone.
+alone. This skill assumes the deployed NIXL matches the repository revision
+that ships the skill (same commit or release); metric names, labels, and
+nixlbench flags are read against that matched tree.
 
 ## When to use
 
@@ -66,12 +68,14 @@ slowness, finish the install/path route first, then return here.
 - **post time**: `postXferReq` entry until the backend returns (CPU cost of posting).
 - **transfer time**: `postXferReq` until completion is seen.
 - **post_share** = post / transfer.
-- **in flight** ≈ requests/s × transfer time (nixlbench keeps 1 per thread).
+- **in flight** ≈ requests/s × transfer time (nixlbench defaults to 1 request
+  per thread, set by `--pipeline_depth`).
 - Byte counters are initiator-side for one-sided ops; READ counts as RX. Rates
   use TX+RX.
-- Post times under ~1 µs read ≈ 0 in telemetry (0.6 µs per nixlbench reads
-  0.004 µs). There, flat post time does not clear the sender; confirm with
-  nonvoluntary context switches.
+- Telemetry truncates transfer and post times to whole µs, so `avg_xfer_us`
+  underreports the actual duration by up to 1 µs and post times under 1 µs
+  report as ≈ 0. When post time is near 0, flat post time does not clear the
+  sender; confirm with nonvoluntary context switches.
 
 ## Instructions
 
@@ -103,12 +107,13 @@ the agent's `run_script` (or equivalent shell) from the skill root.
 Example:
 
 ```bash
-scripts/scrape.sh capture.prom 0.5 init=127.0.0.1:19090 tgt=<target-ip>:19091 &
+CAP=/tmp/nixl-<run>.prom   # new empty path per run; scrape.sh refuses a non-empty file
+scripts/scrape.sh "$CAP" 0.5 init=127.0.0.1:19090 tgt=<target-ip>:19091 &
 SCRAPE_PID=$!
 # ... run the workload ...
 kill "$SCRAPE_PID"
-python3 scripts/nixl_telemetry.py capture.prom    # every active agent, headed `## <label>/<agent_name>`
-python3 scripts/nixl_telemetry.py capture.prom --agent <initiator agent_name>   # nixlbench: initiator
+python3 scripts/nixl_telemetry.py "$CAP"    # every active agent, headed `## <label>/<agent_name>`
+python3 scripts/nixl_telemetry.py "$CAP" --agent <initiator agent_name>   # nixlbench: initiator
 ```
 
 If nothing is running, do the static checks first (`UCX_*`/`NIXL_*` env, UCX
@@ -147,7 +152,7 @@ times, and the confirming fact.
 
 | Script | Inputs and output |
 |---|---|
-| `scripts/scrape.sh` | Interval and `label=host:port` exporters; appends timestamped Prometheus scrapes to a capture file. |
+| `scripts/scrape.sh` | Interval and `label=host:port` exporters; writes timestamped Prometheus scrapes to a new/empty capture file (prefer `/tmp/nixl-<run>.prom`). |
 | `scripts/nixl_telemetry.py` | Capture file plus optional `--agent`, `--block`; prints initiator medians (GB/s, xfer/post times, drops, `zero_progress_windows`). Run without `--agent` to list agents, then `--agent <initiator agent_name>` (nixlbench names it `initiator`; match is exact). |
 
 ## Examples

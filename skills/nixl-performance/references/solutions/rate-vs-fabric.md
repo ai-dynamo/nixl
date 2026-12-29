@@ -20,7 +20,7 @@
 
 ## Checks
 
-1. Run `scripts/nixl_telemetry.py <capture.prom>` to list agents, then rerun with
+1. Run `scripts/nixl_telemetry.py /tmp/nixl-<run>.prom` to list agents, then rerun with
    `--agent <initiator agent_name>` (`initiator` in nixlbench).
 2. Compare medians to [measured-evidence](../shared/measured-evidence.md) for the
    same size/batch (100 Gb/s table unless the user supplies another fabric).

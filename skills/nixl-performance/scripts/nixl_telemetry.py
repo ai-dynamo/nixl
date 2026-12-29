@@ -12,20 +12,22 @@ Arguments:
 <capture>: text file of repeated Prometheus scrapes. Each scrape starts with a line
   '=== scrape [N] <ISO-8601 time> ===' and may contain sections
   '--- <label> [anything] ---' (one per host). scripts/scrape.sh writes this format.
---agent:  only this agent_name (default: every agent that registered memory or
-          moved bytes; 'nixlbench_discovery_*' agents are skipped).
+--agent:  only this agent_name (default: every agent that registered memory,
+          moved bytes, or recorded errors; 'nixlbench_discovery_*' agents are
+          skipped).
 --block:  descriptor size in bytes; adds descriptors per request and post time
           per descriptor.
 --series: also print every Nth per-interval row.
 --json:   print the summaries as JSON instead of text.
 
 Output: one block per agent ('## <label>/<agent_name>' then 'key = value' lines).
-Exit codes: 0 on success; 1 for usage errors, no scrapes, or no matching agent.
+Exit codes: 0 on success; 1 for no scrapes or no matching agent; 2 for usage errors.
 
 Rates and bytes_per_request count TX+RX bytes (one-sided READ is counted as RX on the
 initiator); bytes_per_request uses the same intervals as the medians. zero_progress_windows lists >= 2 consecutive
 intervals with no completions between active ones: idle or stall, not decided here.
 """
+import argparse
 import json
 import re
 import statistics
@@ -85,11 +87,16 @@ def parse(path):
             continue
         lab = dict(LABEL.findall(m.group(2) or ""))
         name = lab.get("agent_name", "?")
-        if section:
-            key = f"{section}/{name}"
-        else:
-            key = f'{lab.get("hostname", "?")}/{name}'
-        a = cur.setdefault(key, {"err": {}, "xh": {}, "ph": {}})
+        base = section or lab.get("hostname", "?")
+        qual = []
+        if "local_rank" in lab:
+            qual.append(f'rank={lab["local_rank"]}')
+        if "pid" in lab or "agent_instance" in lab:
+            qual.append(
+                f'pid={lab.get("pid", "?")},inst={lab.get("agent_instance", "?")}'
+            )
+        key = f"{base}/{name}" + (f'[{",".join(qual)}]' if qual else "")
+        a = cur.setdefault(key, {"agent_name": name, "err": {}, "xh": {}, "ph": {}})
         try:
             v = float(m.group(3))
         except ValueError:
@@ -287,42 +294,62 @@ def analyze(scrapes, key, block):
     return res, series
 
 
-def opt_arg(args, key, default=None):
-    if key in args:
-        return args[args.index(key) + 1]
-    return default
+def non_negative_int(s):
+    try:
+        v = int(s)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"must be an integer >= 0, got {s!r}"
+        ) from None
+    if v < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {v}")
+    return v
 
 
 def main():
-    args = sys.argv[1:]
-    if not args or args[0] in ("-h", "--help"):
-        sys.exit(__doc__)
-    scrapes = parse(args[0])
-    want = opt_arg(args, "--agent")
-    block = int(opt_arg(args, "--block", 0))
-    every = int(opt_arg(args, "--series", 0))
-    keys = sorted({k for _, s in scrapes for k in s})
+    p = argparse.ArgumentParser(
+        description=__doc__.splitlines()[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="\n".join(__doc__.splitlines()[2:]),
+    )
+    p.add_argument("capture")
+    p.add_argument("--agent")
+    p.add_argument("--block", type=non_negative_int, default=0)
+    p.add_argument("--series", type=non_negative_int, default=0)
+    p.add_argument("--json", action="store_true")
+    opts = p.parse_args()
+    scrapes = parse(opts.capture)
+    want = opts.agent
+    block = opts.block
+    every = opts.series
+    names = {k: a["agent_name"] for _, s in scrapes for k, a in s.items()}
+    keys = sorted(names)
+
+    def agent_active(k):
+        return any(
+            s.get(k, {}).get("reg", 0)
+            or s.get(k, {}).get("tx", 0)
+            or s.get(k, {}).get("rx", 0)
+            or any(s.get(k, {}).get("err", {}).values())
+            for _, s in scrapes
+        )
+
     if want:
-        keys = [k for k in keys if k.split("/", 1)[1] == want]
+        keys = [k for k in keys if names[k] == want]
     else:
-
-        def agent_active(k):
-            return any(
-                s.get(k, {}).get("reg", 0)
-                or s.get(k, {}).get("tx", 0)
-                or s.get(k, {}).get("rx", 0)
-                for _, s in scrapes
-            )
-
-        keys = [k for k in keys if "_discovery_" not in k and agent_active(k)]
+        keys = [
+            k
+            for k in keys
+            if not names[k].startswith("nixlbench_discovery_") and agent_active(k)
+        ]
     if not keys:
-        present = ", ".join(sorted({k for _, s in scrapes for k in s}))
+        present = ", ".join(sorted(names))
         sys.exit("no matching agents; agents present: " + present)
     results = []
     for key in keys:
         res, series = analyze(scrapes, key, block)
         results.append(res)
-        if "--json" in args:
+        if opts.json:
             continue
         print(f"## {key}")
         for k, v in res.items():
@@ -336,7 +363,7 @@ def main():
             for i, (t, r, q, ax, ap) in enumerate(series):
                 if i % every == 0:
                     print(f"  {t:7.1f} {r:7.3f} {q:9.0f} {ax:9.2f} {ap:8.3f}")
-    if "--json" in args:
+    if opts.json:
         print(json.dumps(results, indent=1))
 
 

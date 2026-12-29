@@ -23,11 +23,12 @@ export NIXL_TELEMETRY_BUFFER_SIZE=1048576        # default 4096 drops events at 
 Scrape both exporters every 0.5-1 s from one host, and keep scraping until both processes have exited:
 
 ```bash
-scripts/scrape.sh capture.prom 0.5 init=127.0.0.1:19090 tgt=<target-ip>:19091 &
+CAP=/tmp/nixl-<run>.prom   # new empty path per run; scrape.sh refuses a non-empty file
+scripts/scrape.sh "$CAP" 0.5 init=127.0.0.1:19090 tgt=<target-ip>:19091 &
 SCRAPE_PID=$!
 # ... run the workload ...
 kill "$SCRAPE_PID"   # stops only this scrape loop, not the NIXL processes
-python3 scripts/nixl_telemetry.py capture.prom --block <descriptor bytes>
+python3 scripts/nixl_telemetry.py "$CAP" --block <descriptor bytes>
 ```
 
 ## 2. Logs and settings
@@ -36,7 +37,9 @@ python3 scripts/nixl_telemetry.py capture.prom --block <descriptor bytes>
 - `UCX_PROTO_INFO=y` for one run: UCX prints the selected protocol per message range (zero-copy, copy-in, `sgl`, "software emulation").
 - UCX version: `ucx_info -v`; and which libucp the process actually loads (`LD_DEBUG=libs <cmd> 2>&1 | grep libucp`).
 - NIXL version or commit; whether the UCX plugin has SGL: `nm -D libplugin_UCX.so | grep -c writeSgl` (0 means no SGL path).
-- Application facts: descriptor size, descriptors per request, requests in flight, threads per agent, READ or WRITE, memory types.
+- Application facts: descriptor size, descriptors per request, requests in flight
+  (nixlbench: `--pipeline_depth`, default 1), threads per agent, READ or WRITE,
+  memory types.
 - Full stderr of both sides. Errors such as "cannot find remote protocol" appear only there.
 
 ## 3. Raw fabric reference (same NIC, GID, direction)
@@ -63,8 +66,9 @@ The [measured-evidence](measured-evidence.md) numbers come from this run. Change
 On both sides, before launching:
 
 - `ulimit -c 0`, since a crash otherwise writes a multi-GB core.
-- Unset every inherited `UCX_*` variable, then set this host's NIC and GID:
-  `UCX_NET_DEVICES=<dev>:1 UCX_IB_GID_INDEX=<gid> UCX_PROTO_INFO=y`.
+- Unset all inherited `UCX_*` and `NIXL_UCX_*` variables. Check all
+  `NIXL_PLUGIN_UCX_*` variables. Set this host's NIC and GID:
+  `NIXL_UCX_NET_DEVICES=<dev>:1 NIXL_UCX_IB_GID_INDEX=<gid> NIXL_UCX_PROTO_INFO=y`.
 - Enable telemetry as in §1, with port 19090 or 19091.
 
 Then run the identical command on both sides; `--asio_address` is the
@@ -86,7 +90,10 @@ keeping its output in `nixlbench.log`.
 | descriptor cost | 4096 | 16 | 1 | 5200000 |
 | thread scaling | 4096 | 1 | 4 | 28000000 |
 
-- Start `scripts/scrape.sh` before the processes and stop it a few seconds after BOTH have exited. A failed initiator leaves the target waiting until its timeout, and that hang is part of the evidence.
+- Start `scripts/scrape.sh` with a new `/tmp/nixl-<run>.prom` before the
+  processes and stop it a few seconds after BOTH have exited. A failed
+  initiator leaves the target waiting until its timeout, and that hang is part
+  of the evidence.
 - `--large_blk_iter_ftr=1` keeps nixlbench from cutting iterations for large blocks. Scale N to the link speed.
 - Default buffer is 8 GiB per side (`--total_buffer_size`). Startup costs ~0.5 s/GiB with 4 KiB pages, so expect seconds before the first transfer.
 - Sample `/proc/<pid>/numa_maps` and `/proc/<pid>/status` about 40 s in, while memory is touched and the run is steady.

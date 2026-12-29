@@ -30,10 +30,10 @@ Errors 0, dropped events 0, both sides register at start and deregister at exit.
 |---|---|---|---|
 | `ib_write_bw` (depth 128), DRAM to DRAM or to VRAM | 11.5 GB/s | 11.56 | 11.55 |
 | `ucx_perftest ucp_put_bw` (window 32), DRAM to DRAM | 11.51 | 11.56 | 11.55 |
-| `ib_write_bw --tx-depth=1` | 1.06 GB/s (3.86 µs per write) | | |
-| nixlbench, batch 1 | 0.83 (4.19 µs per request) | 10.6-10.95 | 11.53 |
+| `ib_write_bw --tx-depth=1` | 1.06 GB/s (3.86 µs/op) | | |
+| nixlbench, batch 1 | 0.83 GB/s (4.93 µs/op; telemetry 4.19 µs) | 10.6-10.95 | 11.53 |
 
-NIXL adds about 0.3 µs per request over raw verbs at the same depth. At 1 MiB the idle round trip between requests costs about 4%; at 64 MiB nothing.
+At depth 1, nixlbench reaches 0.83 vs 1.06 GB/s for raw verbs (~1 µs more per op via `4 KiB / GB/s`, including benchmark loop overhead; telemetry `avg_xfer_us` excludes the loop and truncates to whole µs). At 1 MiB the idle round trip between requests costs ~4%; at 64 MiB nothing.
 
 ## Fabric contention
 
