@@ -37,6 +37,7 @@
 #include "common/hw_info.h"
 #include "common/nixl_log.h"
 #include "config.h"
+#include "memory_policy.h"
 #include "serdes/serdes.h"
 
 namespace nixl::ucx {
@@ -899,6 +900,32 @@ nixlUcxWorker::connect(void *addr) {
  * Memory management
  * =========================================== */
 
+void
+nixlUcxContext::checkMemType(const nixl::ucx::mem &registration, nixl_mem_t type) const {
+    if (!requiredDeviceMemoryType_ && type != VRAM_SEG) {
+        return;
+    }
+
+    ucp_mem_attr_t attr{};
+    attr.field_mask = UCP_MEM_ATTR_FIELD_MEM_TYPE;
+    const auto status = ucp_mem_query(registration.getMemh(), &attr);
+    if (status != UCS_OK) {
+        throw std::runtime_error(std::string("failed to ucp_mem_query: ") +
+                                 ucs_status_string(status));
+    }
+    if (requiredDeviceMemoryType_ &&
+        !nixl::ucx::registeredMemoryTypeMatches(
+            type, attr.mem_type, UCS_MEMORY_TYPE_HOST, *requiredDeviceMemoryType_)) {
+        throw std::runtime_error("detected UCX memory type " + std::to_string(attr.mem_type) +
+                                 " does not match the registered memory contract");
+    }
+    if (!requiredDeviceMemoryType_ && attr.mem_type == UCS_MEMORY_TYPE_HOST) {
+        throw std::runtime_error("VRAM memory is detected as host by UCX. "
+                                 "UCX memory type detection/configuration is likely mismatched. "
+                                 "VRAM registration cannot proceed.");
+    }
+}
+
 nixlUcxContext::mem_handle_t
 nixlUcxContext::memReg(void *addr, size_t size, nixl_mem_t nixl_mem_type) {
     ucp_mem_map_params_t mem_params = {
@@ -916,8 +943,9 @@ nixlUcxContext::memReg(void *addr, size_t size, nixl_mem_t nixl_mem_type) {
                    << " for VRAM_SEG";
     }
 
-    return registrations_.emplace(
-        registrations_.end(), ctx.get(), mem_params, nixl_mem_type, requiredDeviceMemoryType_);
+    nixl::ucx::mem registration(ctx.get(), mem_params);
+    checkMemType(registration, nixl_mem_type);
+    return registrations_.insert(registrations_.end(), std::move(registration));
 }
 
 void

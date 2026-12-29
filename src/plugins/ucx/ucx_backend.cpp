@@ -338,7 +338,7 @@ nixlUcxEngine::deregisterMem(nixlBackendMD *meta) {
     auto *priv = static_cast<nixlUcxPrivateMetadata *>(meta);
     // Worker cleanup can still use the mapping. The context outlives all workers.
     if (!shuttingDown_) {
-        uc->memDereg(priv->registration_);
+        uc->memDereg(priv->getRegistration());
     }
     delete priv;
     return NIXL_SUCCESS;
