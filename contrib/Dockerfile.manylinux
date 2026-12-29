@@ -672,6 +672,7 @@ RUN echo "/usr/local/nixl/lib/$ARCH-linux-gnu" > /etc/ld.so.conf.d/nixl.conf && 
     OBJ_PLUGIN="$(find /usr/local/nixl -name libplugin_OBJ.so -print -quit)" && \
     test -n "$OBJ_PLUGIN" || { echo "ERROR: libplugin_OBJ.so not found" >&2; exit 1; } && \
     readelf -d "$OBJ_PLUGIN" | grep 'libcuobjclient' && \
+    { ! readelf -d "$OBJ_PLUGIN" | grep -E 'libcuda(rt)?\.so' || { echo "ERROR: libplugin_OBJ.so must not link CUDA directly" >&2; exit 1; }; } && \
     { test -n "$(find /usr/local/nixl -name libplugin_DOCA_MEMOS.so -print -quit)" || { echo "ERROR: libplugin_DOCA_MEMOS.so not found" >&2; exit 1; }; }
 
 # Require the dynamically linked NVCOMP plugin in the native installation.

@@ -16,6 +16,7 @@
  */
 #include "device/device_ops.h"
 
+#include <cuda.h>
 #include <cuda_runtime.h>
 
 #include <memory>
@@ -35,6 +36,19 @@ nixl_status_t
 cudaStatus(cudaError_t error, const char *operation) {
     if (error != cudaSuccess) {
         NIXL_ERROR << cudaFailureMsg(operation, error);
+        return NIXL_ERR_BACKEND;
+    }
+    return NIXL_SUCCESS;
+}
+
+nixl_status_t
+cudaStatus(CUresult result, const char *operation) {
+    if (result != CUDA_SUCCESS) {
+        const char *reason = nullptr;
+        if (cuGetErrorString(result, &reason) != CUDA_SUCCESS || reason == nullptr) {
+            reason = "unknown error";
+        }
+        NIXL_ERROR << operation << " failed: " << reason << " (" << static_cast<int>(result) << ")";
         return NIXL_ERR_BACKEND;
     }
     return NIXL_SUCCESS;
@@ -138,6 +152,22 @@ public:
     nixl_status_t
     setActiveDevice(int device_id) noexcept override {
         return cudaStatus(cudaSetDevice(device_id), "cudaSetDevice");
+    }
+
+    nixl_status_t
+    getThreadContext(nixl::thread_context_t &ctx) noexcept override {
+        CUcontext current;
+        const nixl_status_t status = cudaStatus(cuCtxGetCurrent(&current), "cuCtxGetCurrent");
+        if (status != NIXL_SUCCESS) {
+            return status;
+        }
+        ctx = current;
+        return NIXL_SUCCESS;
+    }
+
+    nixl_status_t
+    setThreadContext(nixl::thread_context_t ctx) noexcept override {
+        return cudaStatus(cuCtxSetCurrent(static_cast<CUcontext>(ctx)), "cuCtxSetCurrent");
     }
 
     nixl_status_t

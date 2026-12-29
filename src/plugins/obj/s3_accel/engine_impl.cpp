@@ -10,70 +10,18 @@
 #include <optional>
 #include <string>
 
-#ifdef HAVE_CUDA
-#include <cuda.h>
-#include <cuda_runtime.h>
-#endif
-
 #include "client.h"
 #include "object/engine_utils.h"
 #include "object/rdma/rdma.h"
 #include "obj_engine_registry.h"
 #include "common/nixl_log.h"
 
-namespace {
-
 #ifdef HAVE_CUDA
-/**
- * @brief Makes a buffer's CUDA device current for the lifetime of the object.
- *
- * cuObject registers device memory in the calling thread's current CUDA context.
- * A thread that never selected a device has none, so the buffer's device is
- * selected for the registration. The caller's context, or the absence of one, is
- * restored afterwards. If the caller's context cannot be read, the device is not
- * selected, so the caller's context is never lost.
- */
-class scopedCudaDevice {
-public:
-    explicit scopedCudaDevice(int device) {
-        const CUresult rc = cuCtxGetCurrent(&saved_);
-        if (rc != CUDA_SUCCESS) {
-            error_ = "cuCtxGetCurrent failed: " + std::to_string(rc);
-            return;
-        }
-        restore_ = true;
-        const cudaError_t err = cudaSetDevice(device);
-        if (err != cudaSuccess) {
-            error_ =
-                "cudaSetDevice(" + std::to_string(device) + ") failed: " + cudaGetErrorString(err);
-        }
-    }
-
-    ~scopedCudaDevice() {
-        if (restore_ && cuCtxSetCurrent(saved_) != CUDA_SUCCESS) {
-            NIXL_WARN << "Failed to restore the caller's CUDA context";
-        }
-    }
-
-    scopedCudaDevice(const scopedCudaDevice &) = delete;
-    scopedCudaDevice &
-    operator=(const scopedCudaDevice &) = delete;
-
-    /**
-     * @brief Why the device could not be selected.
-     * @return An empty string on success, otherwise the failure.
-     */
-    [[nodiscard]] const std::string &
-    error() const {
-        return error_;
-    }
-
-private:
-    CUcontext saved_ = nullptr;
-    bool restore_ = false;
-    std::string error_;
-};
+#include "device/device_ops.h"
+#include "device/scoped_active_device.h"
 #endif
+
+namespace {
 
 // Registered-memory metadata for the accel engine. It records what to clean up
 // on deregister: an OBJ_SEG key mapping, or a DRAM/VRAM buffer pinned for RDMA.
@@ -176,12 +124,20 @@ S3AccelObjEngineImpl::registerMem(const nixlBlobDesc &mem,
     // silent success that fails later at transfer time.
     if (rdmaEngReady()) {
 #ifdef HAVE_CUDA
-        std::optional<scopedCudaDevice> device;
+        // cuObject registers device memory in the calling thread's current context, so
+        // select the buffer's device until this function returns.
+        std::optional<nixl::scopedActiveDevice> device;
         if (nixl_mem == VRAM_SEG) {
-            device.emplace(static_cast<int>(mem.devId));
-            if (!device->error().empty()) {
-                NIXL_ERROR << "Cannot register VRAM on device " << mem.devId << ": "
-                           << device->error();
+            nixl::deviceOps *ops = nixl::getDeviceOps();
+            if (ops == nullptr) {
+                NIXL_ERROR << "Cannot register VRAM on device " << mem.devId
+                           << ": CUDA is unavailable: " << nixl::getDeviceOpsError();
+                return NIXL_ERR_BACKEND;
+            }
+            device.emplace(*ops, static_cast<int>(mem.devId));
+            if (device->status() != NIXL_SUCCESS) {
+                NIXL_ERROR << "Cannot register VRAM on device " << mem.devId
+                           << ": the device could not be selected";
                 return NIXL_ERR_BACKEND;
             }
         }

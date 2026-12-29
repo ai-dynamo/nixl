@@ -28,13 +28,33 @@ constexpr const char *kCudaDeviceOpsFactory = "nixlCreateCudaDeviceOps";
 
 using CudaDeviceOpsFactory = nixl::deviceOps *(*)() noexcept;
 
-nixl::deviceOps *
+struct loadResult {
+    nixl::deviceOps *ops = nullptr;
+    std::string error; ///< Empty if ops is set.
+};
+
+/** @brief Get the loader's last error, with a hint if a CUDA library was not found. */
+std::string
+loaderError() {
+    const char *text = dlerror();
+    std::string error = text != nullptr ? text : "unknown error";
+    // The loader's message starts with the bare name of a library it could not find.
+    if (error.starts_with("libcuda.so")) {
+        error += " (part of the NVIDIA driver)";
+    } else if (error.starts_with("libcudart.so")) {
+        error += " (part of the CUDA runtime)";
+    }
+    return error;
+}
+
+loadResult
 loadCudaDeviceOps() noexcept {
     Dl_info info;
     if (dladdr(reinterpret_cast<void *>(&nixl::getDeviceOps), &info) == 0 ||
         info.dli_fname == nullptr) {
-        NIXL_ERROR << "Failed to locate the device operations frontend library";
-        return nullptr;
+        const std::string error = "Failed to locate the device operations frontend library";
+        NIXL_ERROR << error;
+        return {nullptr, error};
     }
 
     // The frontend and optional CUDA implementation are installed side by side.
@@ -42,7 +62,7 @@ loadCudaDeviceOps() noexcept {
         std::filesystem::path(info.dli_fname).parent_path() / kCudaDeviceOpsLibrary;
     void *handle = dlopen(library_path.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
     if (handle == nullptr) {
-        const char *error = dlerror();
+        const std::string error = loaderError();
         std::error_code ec;
         if (std::filesystem::exists(library_path, ec) || ec) {
             NIXL_WARN << "Failed to load CUDA device operations from " << library_path << ": "
@@ -51,26 +71,35 @@ loadCudaDeviceOps() noexcept {
             NIXL_INFO << "CUDA device operations are unavailable at " << library_path << ": "
                       << error;
         }
-        return nullptr;
+        return {nullptr, error};
     }
 
     dlerror(); // Clear any error left by an earlier dynamic-loader call.
     auto factory = reinterpret_cast<CudaDeviceOpsFactory>(dlsym(handle, kCudaDeviceOpsFactory));
     if (factory == nullptr) {
+        const std::string error = loaderError();
         NIXL_WARN << "Failed to find " << kCudaDeviceOpsFactory << " in " << library_path << ": "
-                  << dlerror();
+                  << error;
         dlclose(handle);
-        return nullptr;
+        return {nullptr, error};
     }
 
     nixl::deviceOps *ops = factory();
     if (ops == nullptr) {
         dlclose(handle);
-    } else {
-        NIXL_INFO << "Loaded CUDA device operations from " << library_path;
+        return {nullptr,
+                "the NVIDIA driver and CUDA runtime are installed, but no usable GPU was found"};
     }
     // Keep the library loaded on success because the implementation and its vtable live in it.
-    return ops;
+    NIXL_INFO << "Loaded CUDA device operations from " << library_path;
+    return {ops, {}};
+}
+
+const loadResult &
+cudaLoadResult() noexcept {
+    // Never destroyed, so that it stays valid for callers running at process exit.
+    static const loadResult &result = *new loadResult(loadCudaDeviceOps());
+    return result;
 }
 
 } // namespace
@@ -110,8 +139,12 @@ deviceOps::allocMappedHostMem(size_t size, mappedHostMem &out) noexcept {
 
 deviceOps *
 getDeviceOps() noexcept {
-    static deviceOps *ops = loadCudaDeviceOps();
-    return ops;
+    return cudaLoadResult().ops;
+}
+
+const std::string &
+getDeviceOpsError() noexcept {
+    return cudaLoadResult().error;
 }
 
 } // namespace nixl
