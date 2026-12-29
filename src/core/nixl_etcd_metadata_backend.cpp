@@ -446,19 +446,25 @@ public:
                 NIXL_DEBUG << "Watcher received " << response.events().size()
                            << " events from etcd";
                 // A replay from the fetch revision can batch several events.
+                rev_t max_delete_rev = 0;
                 for (const auto &event : response.events()) {
                     if (event.event_type() == etcd::Event::EventType::DELETE_) {
                         const rev_t rev = event.kv().modified_index();
                         NIXL_DEBUG << "Watcher DELETE: " << event.kv().key() << " (rev " << rev
                                    << ")";
-
-                        submitTask(high_priority,
-                                   [this, agent_name, rev]() { invalidateAgent(agent_name, rev); });
-                        return;
+                        if (rev > max_delete_rev) {
+                            max_delete_rev = rev;
+                        }
+                    } else {
+                        NIXL_ERROR << "Watcher for " << event.kv().key()
+                                   << " received unexpected event from etcd: "
+                                   << static_cast<int>(event.event_type());
                     }
-                    NIXL_ERROR << "Watcher for " << event.kv().key()
-                               << " received unexpected event from etcd: "
-                               << static_cast<int>(event.event_type());
+                }
+                if (max_delete_rev > 0) {
+                    submitTask(high_priority, [this, agent_name, max_delete_rev]() {
+                        invalidateAgent(agent_name, max_delete_rev);
+                    });
                 }
             };
             const std::string agent_prefix = makeKey(agent_name, "");
@@ -479,7 +485,7 @@ public:
         try {
             auto itor = agentStates_.find(agent_name);
             if (itor == agentStates_.end()) {
-                NIXL_ERROR << "Agent not found for invalidation: " << agent_name;
+                NIXL_INFO << "Agent not found for invalidation: " << agent_name;
                 return;
             }
             auto &agent_state = itor->second;
