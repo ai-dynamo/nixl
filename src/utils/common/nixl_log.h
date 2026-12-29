@@ -21,6 +21,7 @@
 #include <system_error>
 #include "absl/log/absl_log.h"
 #include "absl/log/absl_check.h"
+#include "absl/log/globals.h"
 #include "absl/log/initialize.h"
 
 /*-----------------------------------------------------------------------------*
@@ -129,6 +130,38 @@ static inline std::string nixl_strerror(int err) {
 }
 
 namespace nixl {
+
+/**
+ * @enum  log_level_t
+ * @brief The levels of NIXL_LOG_LEVEL, most severe first
+ */
+enum class log_level_t { FATAL, ERROR, WARN, INFO, DEBUG, TRACE };
+
+/**
+ * @brief Whether the NIXL macro for @p level logs its records.
+ */
+[[nodiscard]] static inline bool
+isLogLevelEnabled(log_level_t level) {
+    switch (level) {
+    case log_level_t::FATAL:
+        return absl::MinLogLevel() <= absl::LogSeverityAtLeast::kFatal;
+    case log_level_t::ERROR:
+        return absl::MinLogLevel() <= absl::LogSeverityAtLeast::kError;
+    case log_level_t::WARN:
+        return absl::MinLogLevel() <= absl::LogSeverityAtLeast::kWarning;
+    case log_level_t::INFO:
+        return absl::MinLogLevel() <= absl::LogSeverityAtLeast::kInfo;
+    case log_level_t::DEBUG:
+        return ABSL_VLOG_IS_ON(1);
+    case log_level_t::TRACE:
+#ifdef NDEBUG
+        return false;
+#else
+        return ABSL_VLOG_IS_ON(2);
+#endif
+    }
+    return false;
+}
 
 /**
  * @brief Mirrors records into NIXL_LOG_FILE as well as stderr. Unset or empty
