@@ -13,6 +13,8 @@
 #   RESERVE_TTL_MIN - minutes an .inflight reservation counts as live
 #   NIXL_REPO_URL, AQL_API_URL, WHEEL_REPO_NAME, WHEEL_REPO_URL, WHEEL_REPO_API,
 #   ARTIFACTORY_USER, ARTIFACTORY_TOKEN
+#   OLD_AQL_API_URL, OLD_ARTIFACTORY_USER, OLD_ARTIFACTORY_TOKEN - the previous
+#     instance, where releases cut before the move to IL still publish
 
 # The Jenkins checkout is owned by a different uid; trust only it.
 git config --global --add safe.directory "${PWD}"
@@ -68,17 +70,24 @@ for ver in ${branches}; do
   # A failed curl leaves no body, or a partial one when the transfer dies after
   # a 200, so its exit code overrides the HTTP code; the stale file from the
   # previous release is removed so the dump below cannot show it.
-  rm -f published.json
-  http_code="$(curl -sS --connect-timeout 10 --max-time 30 -o published.json -w '%{http_code}' \
-    -u "${ARTIFACTORY_USER}:${ARTIFACTORY_TOKEN}" -H 'Content-Type: text/plain' \
-    --data-binary "${aql}" "${AQL_API_URL}")" || http_code="curl-exit-$?"
-  if [ "${http_code}" != "200" ]; then
-    echo "release/${ver}: published AQL returned ${http_code}, skipping this cycle"
-    if [ -f published.json ]; then head -c 500 published.json; echo; fi
-    continue
-  fi
-  published="$(grep -oE '"value"[[:space:]]*:[[:space:]]*"[0-9a-f]{8}"' published.json \
-    | grep -oE '[0-9a-f]{8}' || true)"
+  published=""
+  for aql_url in "${AQL_API_URL}" "${OLD_AQL_API_URL}"; do
+    auth="${ARTIFACTORY_USER}:${ARTIFACTORY_TOKEN}"
+    if [ "${aql_url}" = "${OLD_AQL_API_URL}" ]; then
+      auth="${OLD_ARTIFACTORY_USER}:${OLD_ARTIFACTORY_TOKEN}"
+    fi
+    rm -f published.json
+    http_code="$(curl -sS --connect-timeout 10 --max-time 30 -o published.json -w '%{http_code}' \
+      -u "${auth}" -H 'Content-Type: text/plain' \
+      --data-binary "${aql}" "${aql_url}")" || http_code="curl-exit-$?"
+    if [ "${http_code}" != "200" ]; then
+      echo "release/${ver}: published AQL on ${aql_url} returned ${http_code}, skipping this cycle"
+      if [ -f published.json ]; then head -c 500 published.json; echo; fi
+      continue 2
+    fi
+    published+="$(grep -oE '"value"[[:space:]]*:[[:space:]]*"[0-9a-f]{8}"' published.json \
+      | grep -oE '[0-9a-f]{8}' || true)"$'\n'
+  done
 
   # Reservations, aged here rather than in the query: AQL rejected both relative
   # date operators tried against this instance, and ?list already returns
