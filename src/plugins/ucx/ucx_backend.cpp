@@ -45,6 +45,7 @@
 namespace {
 /**
  * @brief SGL offload from config, disabled when the error-handling mode is failover
+ *        or the loaded UCX is older than 1.24
  */
 [[nodiscard]] bool
 sglEnabledFromConfig([[maybe_unused]] ucp_err_handling_mode_t err_handling_mode) {
@@ -56,6 +57,11 @@ sglEnabledFromConfig([[maybe_unused]] ucp_err_handling_mode_t err_handling_mode)
     if (enabled && isFailoverErrHandlingMode(err_handling_mode)) {
         NIXL_DEBUG << "UCX SGL offload is not supported with failover error handling,"
                    << " disabling SGL offload";
+        return false;
+    }
+    // UCX headers declare the SGL API from 1.22, but SGL READ needs UCX 1.24.
+    if (enabled && nixlUcxRuntimeVersion() < UCP_VERSION(1, 24)) {
+        NIXL_DEBUG << "UCX SGL offload requires UCX 1.24 or later, disabling SGL offload";
         return false;
     }
     NIXL_DEBUG << "UCX SGL offload " << (enabled ? "enabled" : "disabled");
