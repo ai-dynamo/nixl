@@ -55,18 +55,18 @@ namespace {
     }
 
     [[nodiscard]] ClientMetric
-    counterMetric(std::vector<ClientMetric::Label> labels, uint64_t value) {
+    counterMetric(std::vector<ClientMetric::Label> labels, double value) {
         ClientMetric m;
         m.label = std::move(labels);
-        m.counter.value = static_cast<double>(value);
+        m.counter.value = value;
         return m;
     }
 
     [[nodiscard]] ClientMetric
-    gaugeMetric(std::vector<ClientMetric::Label> labels, uint64_t value) {
+    gaugeMetric(std::vector<ClientMetric::Label> labels, double value) {
         ClientMetric m;
         m.label = std::move(labels);
-        m.gauge.value = static_cast<double>(value);
+        m.gauge.value = value;
         return m;
     }
 
@@ -76,7 +76,8 @@ namespace {
     [[nodiscard]] ClientMetric
     histogramMetric(std::vector<ClientMetric::Label> labels,
                     const storeSnapshot &s,
-                    std::size_t slot) {
+                    nixl_telemetry_event_type_t type) {
+        const auto slot = static_cast<std::size_t>(type);
         ClientMetric m;
         m.label = std::move(labels);
         m.histogram.bucket.reserve(s.bucketCount + 1);
@@ -90,7 +91,8 @@ namespace {
             m.histogram.bucket.push_back(bucket);
         }
         m.histogram.sample_count = cumulative;
-        m.histogram.sample_sum = static_cast<double>(s.histSums[slot]);
+        m.histogram.sample_sum =
+            nixlEnumStrings::telemetryEventToExportValue(type, s.histSums[slot]);
         return m;
     }
 
@@ -149,8 +151,9 @@ buildMetricFamilies(const std::vector<publishedStore> &stores) {
         family.type = MetricType::Counter;
         const auto slot = static_cast<std::size_t>(type);
         for (const auto &store : stores) {
-            family.metric.push_back(
-                counterMetric(baseLabels(store), store.snapshot.counters[slot]));
+            family.metric.push_back(counterMetric(
+                baseLabels(store),
+                nixlEnumStrings::telemetryEventToExportValue(type, store.snapshot.counters[slot])));
         }
         families.push_back(std::move(family));
     }
@@ -166,7 +169,9 @@ buildMetricFamilies(const std::vector<publishedStore> &stores) {
         family.type = MetricType::Gauge;
         const auto slot = static_cast<std::size_t>(type);
         for (const auto &store : stores) {
-            family.metric.push_back(gaugeMetric(baseLabels(store), store.snapshot.gauges[slot]));
+            family.metric.push_back(gaugeMetric(
+                baseLabels(store),
+                nixlEnumStrings::telemetryEventToExportValue(type, store.snapshot.gauges[slot])));
         }
         families.push_back(std::move(family));
     }
@@ -180,9 +185,8 @@ buildMetricFamilies(const std::vector<publishedStore> &stores) {
         family.name = descriptor.histogramName;
         family.help = descriptor.histogramHelp;
         family.type = MetricType::Histogram;
-        const auto slot = static_cast<std::size_t>(type);
         for (const auto &store : stores) {
-            family.metric.push_back(histogramMetric(baseLabels(store), store.snapshot, slot));
+            family.metric.push_back(histogramMetric(baseLabels(store), store.snapshot, type));
         }
         families.push_back(std::move(family));
     }
@@ -196,7 +200,8 @@ buildMetricFamilies(const std::vector<publishedStore> &stores) {
             auto labels = baseLabels(store);
             labels.push_back({"status", nixlEnumStrings::telemetryErrorStatusLabel(type)});
             errors.metric.push_back(counterMetric(
-                std::move(labels), store.snapshot.counters[static_cast<std::size_t>(type)]));
+                std::move(labels),
+                static_cast<double>(store.snapshot.counters[static_cast<std::size_t>(type)])));
         }
     }
     families.push_back(std::move(errors));

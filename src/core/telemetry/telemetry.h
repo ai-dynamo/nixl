@@ -91,16 +91,16 @@ public:
      * time, bytes, request count, post time) under one lock; deactivated metrics
      * are skipped before batching. The batch is all-or-none: if the buffer cannot
      * hold the filtered batch, none of its events are recorded.
-     * @param xfer_time Start-to-complete transfer duration.
+     * @param xfer_time Start-to-complete transfer duration (nanoseconds).
      * @param is_write True for TX events (agent_tx_*), false for RX (agent_rx_*).
      * @param bytes Bytes transferred by the request.
-     * @param post_time Start-to-post (backend submit) duration.
+     * @param post_time Start-to-post (backend submit) duration (nanoseconds).
      */
     void
-    addXferStats(std::chrono::microseconds xfer_time,
+    addXferStats(std::chrono::nanoseconds xfer_time,
                  bool is_write,
                  uint64_t bytes,
-                 std::chrono::microseconds post_time);
+                 std::chrono::nanoseconds post_time);
 
 private:
     // Load the named telemetry plugin and create its exporter. Throws on a

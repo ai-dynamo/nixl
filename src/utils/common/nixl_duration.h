@@ -61,18 +61,21 @@ namespace internal {
             duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
     }
 
-    [[nodiscard]] inline microseconds
-    elapsedSince(uint64_t base) {
+    [[nodiscard]] inline nanoseconds
+    elapsedSince(uint64_t base) noexcept {
         if (g_fastClockCal.useHwCounter) {
             const int64_t dticks = static_cast<int64_t>(readCpuCounter() - base);
+            if (dticks <= 0) {
+                return nanoseconds{0};
+            }
             const int64_t ns =
                 static_cast<int64_t>(static_cast<double>(dticks) * g_fastClockCal.nsPerTick);
-            return duration_cast<microseconds>(nanoseconds{ns});
+            return nanoseconds{ns};
         }
         const int64_t dns =
             duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count() -
             static_cast<int64_t>(base);
-        return duration_cast<microseconds>(nanoseconds{dns});
+        return dns > 0 ? nanoseconds{dns} : nanoseconds{0};
     }
 
 } // namespace internal
@@ -85,10 +88,10 @@ namespace internal {
  * is several times cheaper than steady_clock::now() (a VDSO
  * clock_gettime(CLOCK_MONOTONIC) call), falling back to steady_clock when no
  * invariant/kernel-trusted counter is available. It captures a base reading on
- * construction (and on restart()) and reports only the elapsed() interval; it
- * never exposes an absolute time point, so it is not comparable to
- * steady_clock/wall time and cannot drift against any epoch -- only the measured
- * interval is meaningful.
+ * construction (and on restart()) and reports only the elapsed() interval in
+ * nanoseconds; it never exposes an absolute time point, so it is not comparable
+ * to steady_clock/wall time and cannot drift against any epoch -- only the
+ * measured interval is meaningful.
  */
 class nixlDuration {
 public:
@@ -99,8 +102,8 @@ public:
         base_ = internal::baseReading();
     }
 
-    [[nodiscard]] microseconds
-    elapsed() const {
+    [[nodiscard]] nanoseconds
+    elapsed() const noexcept {
         return internal::elapsedSince(base_);
     }
 

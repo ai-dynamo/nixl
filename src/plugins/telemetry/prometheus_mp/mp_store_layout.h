@@ -21,7 +21,7 @@
  * @file mp_store_layout.h
  * @brief The bytes a multi-process telemetry store is made of.
  *
- * Private to the store implementation: everything else works with
+ * Private to the store implementation and its tests: everything else works with
  * storeWriter/storeSnapshot from mp_store.h and never sees this layout. Kept
  * apart so the on-disk format -- the one part two differently-built processes
  * have to agree on, and the one part that cannot be changed without a schema
@@ -64,7 +64,10 @@ struct storeLayout {
     char agentName[MP_MAX_AGENT_NAME];
     char hostname[MP_MAX_HOSTNAME];
     char localRank[MP_MAX_LOCAL_RANK];
-    double bucketBounds[MP_STORE_MAX_BUCKETS];
+    double bucketBounds[MP_STORE_MAX_BUCKETS]; // microsecond upper bounds
+    // Duration slots store raw uint64_t nanoseconds (schema v3; overflows after
+    // ~584.5 years of summed per-request durations, ~584.5 / C years of run time
+    // at C transfers in flight) and convert to fractional microseconds on scrape.
     uint64_t counters[MP_STORE_SLOT_COUNT];
     uint64_t gauges[MP_STORE_SLOT_COUNT];
     uint64_t histBuckets[MP_STORE_SLOT_COUNT][MP_STORE_MAX_BUCKETS + 1];

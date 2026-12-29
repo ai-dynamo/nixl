@@ -423,7 +423,7 @@ TEST(MpCollectorTest, HistogramFamilyIsCumulativeAndEndsAtInfinity) {
     auto a = makeSnap("agent-a", "0");
     // Per-bucket (non-cumulative) counts for bounds {10, 100, 1000} plus overflow.
     a.histBuckets[idx(XFER_TIME)] = {1, 2, 3, 4};
-    a.histSums[idx(XFER_TIME)] = 9999;
+    a.histSums[idx(XFER_TIME)] = 9999500;
 
     const auto fams = buildMetricFamilies({{a}});
     const auto *hist = findFamily(fams, "agent_xfer_time_us");
@@ -443,7 +443,7 @@ TEST(MpCollectorTest, HistogramFamilyIsCumulativeAndEndsAtInfinity) {
     EXPECT_EQ(buckets[3].cumulative_count, 10u);
 
     EXPECT_EQ(hist->metric[0].histogram.sample_count, 10u);
-    EXPECT_DOUBLE_EQ(hist->metric[0].histogram.sample_sum, 9999.0);
+    EXPECT_DOUBLE_EQ(hist->metric[0].histogram.sample_sum, 9999.5);
 }
 
 TEST(MpCollectorTest, HistogramsAreNotAggregatedAcrossProcesses) {

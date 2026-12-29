@@ -346,6 +346,35 @@ TEST_F(telemetryTest, IncompatibleBufferIsReplaced) {
     EXPECT_FALSE(consumer2.pop(out));
 }
 
+TEST_F(telemetryTest, VersionMismatchBufferIsReplacedAndRejectedByOldReader) {
+    const auto path = std::string(testDir_.string()) + "/" + testFile_;
+    auto producer = std::make_unique<sharedRingBuffer<nixlTelemetryEvent>>(
+        path, true, TELEMETRY_VERSION - 1, 8);
+    ASSERT_TRUE(producer->push({nixl_telemetry_event_type_t::AGENT_XFER_TIME, 42}));
+    struct stat old_st{}, new_st{};
+    ASSERT_EQ(stat(path.c_str(), &old_st), 0);
+    const nixl::scopedFd pin(open(path.c_str(), O_RDONLY));
+
+    // A restarted producer with the current TELEMETRY_VERSION and the same
+    // capacity replaces the stale-version file on a new inode instead of reusing it.
+    producer.reset();
+    producer =
+        std::make_unique<sharedRingBuffer<nixlTelemetryEvent>>(path, true, TELEMETRY_VERSION, 8);
+    ASSERT_EQ(stat(path.c_str(), &new_st), 0);
+    EXPECT_NE(old_st.st_ino, new_st.st_ino);
+    EXPECT_EQ(producer->version(), static_cast<uint32_t>(TELEMETRY_VERSION));
+    EXPECT_EQ(producer->size(), 0u);
+
+    const gtest::LogIgnoreGuard lig("Version mismatch");
+    EXPECT_THROW(
+        {
+            const sharedRingBuffer<nixlTelemetryEvent> stale_reader(
+                path, false, TELEMETRY_VERSION - 1);
+        },
+        std::runtime_error);
+    EXPECT_EQ(lig.getIgnoredCount(), 1);
+}
+
 TEST_F(telemetryTest, NonexistentExporterThrows) {
     // An explicitly requested exporter that cannot be loaded must surface the
     // failure rather than silently disabling telemetry.
@@ -423,7 +452,7 @@ TEST_F(telemetryTest, TransferBytesTracking) {
     EXPECT_NO_THROW(telemetry.updateMemoryRegistered(1024));
     EXPECT_NO_THROW(telemetry.updateMemoryDeregistered(1024));
     EXPECT_NO_THROW(telemetry.addXferStats(
-        std::chrono::microseconds(100), true, 2000, std::chrono::microseconds(10)));
+        std::chrono::nanoseconds(10500), true, 2000, std::chrono::nanoseconds(450)));
 
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     auto path = testDir_.string() + "/" + testFile_;
@@ -458,10 +487,10 @@ TEST_F(telemetryTest, TransferBytesTracking) {
     EXPECT_EQ(event.value_, 1024);
     buffer->pop(event);
     EXPECT_EQ(event.eventType_, nixl_telemetry_event_type_t::AGENT_XFER_POST_TIME);
-    EXPECT_EQ(event.value_, 10);
+    EXPECT_EQ(event.value_, 450);
     buffer->pop(event);
     EXPECT_EQ(event.eventType_, nixl_telemetry_event_type_t::AGENT_XFER_TIME);
-    EXPECT_EQ(event.value_, 100);
+    EXPECT_EQ(event.value_, 10500);
     buffer->pop(event);
     EXPECT_EQ(event.eventType_, nixl_telemetry_event_type_t::AGENT_TX_BYTES);
     EXPECT_EQ(event.value_, 2000);
@@ -478,7 +507,7 @@ TEST_F(telemetryTest, AddXferStatsRxBranch) {
     nixlTelemetry telemetry(testFile_, "BUFFER");
 
     EXPECT_NO_THROW(telemetry.addXferStats(
-        std::chrono::microseconds(50), false, 3000, std::chrono::microseconds(7)));
+        std::chrono::nanoseconds(50250), false, 3000, std::chrono::nanoseconds(750)));
 
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     auto path = testDir_.string() + "/" + testFile_;
@@ -488,10 +517,10 @@ TEST_F(telemetryTest, AddXferStatsRxBranch) {
     nixlTelemetryEvent event;
     buffer->pop(event);
     EXPECT_EQ(event.eventType_, nixl_telemetry_event_type_t::AGENT_XFER_POST_TIME);
-    EXPECT_EQ(event.value_, 7);
+    EXPECT_EQ(event.value_, 750);
     buffer->pop(event);
     EXPECT_EQ(event.eventType_, nixl_telemetry_event_type_t::AGENT_XFER_TIME);
-    EXPECT_EQ(event.value_, 50);
+    EXPECT_EQ(event.value_, 50250);
     buffer->pop(event);
     EXPECT_EQ(event.eventType_, nixl_telemetry_event_type_t::AGENT_RX_BYTES);
     EXPECT_EQ(event.value_, 3000);
@@ -504,7 +533,7 @@ TEST_F(telemetryTest, AddXferStatsRxBranch) {
 TEST_F(telemetryTest, TelemetryEventStructure) {
     nixlTelemetryEvent event1(nixl_telemetry_event_type_t::AGENT_TX_BYTES, 42);
 
-    EXPECT_EQ(TELEMETRY_VERSION, 6);
+    EXPECT_EQ(TELEMETRY_VERSION, 7);
     EXPECT_EQ(sizeof(nixlTelemetryEvent), 16);
     EXPECT_EQ(event1.value_, 42);
     EXPECT_EQ(event1.eventType_, nixl_telemetry_event_type_t::AGENT_TX_BYTES);
@@ -560,7 +589,19 @@ TEST(telemetryMetricContract, DescriptorIsUnifiedExporterSeriesContract) {
         const auto descriptor = nixlEnumStrings::telemetryMetricDescriptor(type);
         EXPECT_EQ(descriptor.counterName, nullptr);
         EXPECT_EQ(descriptor.gaugeName, nullptr);
+        EXPECT_FALSE(nixlEnumStrings::telemetryEventIsDurationNs(type));
     }
+
+    for (const auto type : telemetry_metric_event_types) {
+        const bool expected_duration =
+            type == et::AGENT_XFER_TIME || type == et::AGENT_XFER_POST_TIME;
+        EXPECT_EQ(nixlEnumStrings::telemetryEventIsDurationNs(type), expected_duration);
+    }
+    EXPECT_DOUBLE_EQ(nixlEnumStrings::telemetryEventToExportValue(et::AGENT_XFER_TIME, 1250), 1.25);
+    EXPECT_DOUBLE_EQ(nixlEnumStrings::telemetryEventToExportValue(et::AGENT_XFER_POST_TIME, 450),
+                     0.45);
+    EXPECT_DOUBLE_EQ(nixlEnumStrings::telemetryEventToExportValue(et::AGENT_TX_BYTES, 1250),
+                     1250.0);
 }
 
 // A subset allowlist exports only the listed event; deactivated metrics are
@@ -1265,4 +1306,56 @@ TEST_F(telemetryXferTest, FailedReleaseIsCountedAsRepostActive) {
     EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
 
     EXPECT_EQ(countOf(flushedEvents(), et::AGENT_ERR_REPOST_ACTIVE), 1);
+}
+
+TEST_F(telemetryXferTest, RingEventsPreserveNanosecondsAndApiRoundsToNearestUs) {
+    constexpr std::size_t num_requests = 16;
+    EXPECT_CALL(engine_, postXfer)
+        .Times(num_requests)
+        .WillRepeatedly(testing::Return(NIXL_IN_PROG));
+    EXPECT_CALL(engine_, checkXfer)
+        .Times(num_requests)
+        .WillRepeatedly(testing::Return(NIXL_SUCCESS));
+
+    std::vector<nixl_xfer_telem_t> api_telemetry(num_requests);
+    for (std::size_t i = 0; i < num_requests; ++i) {
+        nixlXferReqH *req = createLoopbackReq();
+        EXPECT_EQ(agent_->postXferReq(req), NIXL_IN_PROG);
+        std::this_thread::sleep_for(std::chrono::microseconds(20));
+        EXPECT_EQ(agent_->getXferStatus(req), NIXL_SUCCESS);
+        ASSERT_EQ(agent_->getXferTelemetry(req, api_telemetry[i]), NIXL_SUCCESS);
+        EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
+    }
+
+    const auto events = flushedEvents();
+    ASSERT_EQ(finishes(events), static_cast<std::ptrdiff_t>(num_requests));
+    std::vector<uint64_t> post_ns;
+    std::vector<uint64_t> xfer_ns;
+    for (const auto &event : events) {
+        if (event.eventType_ == et::AGENT_XFER_POST_TIME) {
+            post_ns.push_back(event.value_);
+        } else if (event.eventType_ == et::AGENT_XFER_TIME) {
+            xfer_ns.push_back(event.value_);
+        }
+    }
+    ASSERT_EQ(post_ns.size(), num_requests);
+    ASSERT_EQ(xfer_ns.size(), num_requests);
+    EXPECT_TRUE(std::any_of(xfer_ns.begin(), xfer_ns.end(), [](uint64_t ns) {
+        return (ns % 1000) != 0;
+    })) << "expected ring-buffer durations to preserve sub-microsecond precision";
+
+    for (std::size_t i = 0; i < num_requests; ++i) {
+        EXPECT_GE(xfer_ns[i], post_ns[i]);
+        EXPECT_GE(api_telemetry[i].xferDuration, api_telemetry[i].postDuration);
+        EXPECT_LE(std::abs(api_telemetry[i].postDuration.count() * 1000 -
+                           static_cast<int64_t>(post_ns[i])),
+                  500);
+        EXPECT_LE(std::abs(api_telemetry[i].xferDuration.count() * 1000 -
+                           static_cast<int64_t>(xfer_ns[i])),
+                  500);
+        if (xfer_ns[i] % 1000 > 500) {
+            EXPECT_EQ(api_telemetry[i].xferDuration.count(),
+                      static_cast<int64_t>(xfer_ns[i] / 1000 + 1));
+        }
+    }
 }

@@ -18,6 +18,7 @@
 #define NIXL_SRC_CORE_TRANSFER_REQUEST_H
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -109,6 +110,14 @@ public:
     friend class nixlAgent;
 
 private:
+    struct xferTelemetry {
+        chrono_point_t startTime{};
+        std::chrono::nanoseconds postDurationNs{0};
+        std::chrono::nanoseconds xferDurationNs{0};
+        size_t totalBytes = 0;
+        size_t descCount = 0;
+    };
+
     void
     completed(nixl_status_t status) override {
         nixlCompletionMonitor::impl *const monitor = monitor_.load();
@@ -144,7 +153,7 @@ private:
     nixl_status_t status = NIXL_ERR_NOT_POSTED;
     std::atomic<nixlCompletionMonitor::impl *> monitor_ = nullptr;
 
-    nixl_xfer_telem_t telemetry;
+    xferTelemetry telemetry_;
     nixlTime::nixlDuration timer;
 };
 

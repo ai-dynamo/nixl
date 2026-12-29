@@ -407,13 +407,15 @@ struct nixlXferTelemetry {
     chrono_point_t startTime;
 
     /**
-     * @var postDuration Time it took to do the post operation
+     * @var postDuration Time it took to do the post operation, rounded to the
+     *      nearest microsecond
      */
     chrono_period_us_t postDuration;
 
     /**
-     * @var xferDuration Time it took to complete the transfer
-     *      if checkXferReq is called late, that might impact this result
+     * @var xferDuration Time it took to complete the transfer, rounded to the
+     *      nearest microsecond; if checkXferReq is called late, that might
+     *      impact this result
      */
     chrono_period_us_t xferDuration;
 

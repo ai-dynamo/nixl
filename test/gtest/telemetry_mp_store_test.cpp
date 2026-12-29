@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 #include "mp_store.h"
+#include "mp_store_layout.h"
 #include "mp_telemetry_fixture.h"
 
 #include "common.h"
@@ -26,6 +27,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -134,13 +136,14 @@ TEST_F(MpStoreTest, EmptyRankIsEmpty) {
 TEST_F(MpStoreTest, HistogramBucketBoundsAreInclusive) {
     const auto path = storePath("agent-hist");
     storeWriter writer(path, "agent-hist", "host-1", "", 0, kBuckets);
-    // Bounds {10, 100, 1000}: a value equal to a bound belongs to that bucket,
-    // and anything above the last bound lands in the trailing overflow slot.
-    writer.observeHistogram(XFER_TIME, 1);
-    writer.observeHistogram(XFER_TIME, 10);
-    writer.observeHistogram(XFER_TIME, 11);
+    // Bounds {10, 100, 1000} us; observations are nanoseconds. A value equal to
+    // a bound belongs to that bucket, and anything above the last bound lands in
+    // the trailing overflow slot.
     writer.observeHistogram(XFER_TIME, 1000);
-    writer.observeHistogram(XFER_TIME, 1001);
+    writer.observeHistogram(XFER_TIME, 10000);
+    writer.observeHistogram(XFER_TIME, 11000);
+    writer.observeHistogram(XFER_TIME, 1000000);
+    writer.observeHistogram(XFER_TIME, 1001000);
 
     const auto snap = readStoreSnapshot(path).snapshot;
     ASSERT_TRUE(snap.has_value());
@@ -149,11 +152,32 @@ TEST_F(MpStoreTest, HistogramBucketBoundsAreInclusive) {
     EXPECT_DOUBLE_EQ(snap->bucketBounds[2], 1000.0);
 
     const auto &counts = snap->histBuckets[idx(XFER_TIME)];
-    EXPECT_EQ(counts[0], 2u); // 1, 10
-    EXPECT_EQ(counts[1], 1u); // 11
-    EXPECT_EQ(counts[2], 1u); // 1000
-    EXPECT_EQ(counts[3], 1u); // 1001 -> overflow
-    EXPECT_EQ(snap->histSums[idx(XFER_TIME)], 1u + 10u + 11u + 1000u + 1001u);
+    EXPECT_EQ(counts[0], 2u); // 1 us, 10 us
+    EXPECT_EQ(counts[1], 1u); // 11 us
+    EXPECT_EQ(counts[2], 1u); // 1000 us
+    EXPECT_EQ(counts[3], 1u); // 1001 us -> overflow
+    EXPECT_EQ(snap->histSums[idx(XFER_TIME)], 2023000u);
+}
+
+TEST_F(MpStoreTest, HistogramSubMicrosecondAndFractionalBounds) {
+    const std::vector<double> bounds = {0.25, 0.35, 1.0, 2.5};
+    const auto path = storePath("agent-hist-subus");
+    storeWriter writer(path, "agent-hist-subus", "host-1", "", 0, bounds);
+    // Include non-dyadic decimal 0.35 us (350 vs 351 ns) to verify single-rounding
+    // division by 1000.0 matches the decimal bound parsed from config.
+    for (const uint64_t ns : {200u, 250u, 251u, 350u, 351u, 1250u, 2500u, 2501u}) {
+        writer.observeHistogram(XFER_TIME, ns);
+    }
+
+    const auto snap = readStoreSnapshot(path).snapshot;
+    ASSERT_TRUE(snap.has_value());
+    const auto &counts = snap->histBuckets[idx(XFER_TIME)];
+    EXPECT_EQ(counts[0], 2u); // 200 ns, 250 ns (<= 0.25 us)
+    EXPECT_EQ(counts[1], 2u); // 251 ns, 350 ns (<= 0.35 us)
+    EXPECT_EQ(counts[2], 1u); // 351 ns (<= 1.0 us)
+    EXPECT_EQ(counts[3], 2u); // 1250 ns, 2500 ns (<= 2.5 us)
+    EXPECT_EQ(counts[4], 1u); // 2501 ns -> overflow
+    EXPECT_EQ(snap->histSums[idx(XFER_TIME)], 7653u);
 }
 
 TEST_F(MpStoreTest, HistogramUntouchedTypesStayEmpty) {
@@ -326,6 +350,29 @@ TEST_F(MpStoreTest, BadMagicWarnsAndReturnsNullopt) {
         f.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
     }
     const gtest::LogIgnoreGuard lig("bad magic");
+    const auto res = readStoreSnapshot(path);
+    EXPECT_FALSE(res.snapshot.has_value());
+    EXPECT_TRUE(res.contentInvalid);
+    EXPECT_EQ(lig.getIgnoredCount(), 1);
+}
+
+TEST_F(MpStoreTest, IncompatibleSchemaVersionWarnsAndReturnsNullopt) {
+    using nixl::telemetry::mp::MP_STORE_SCHEMA_VERSION;
+    using nixl::telemetry::mp::storeLayout;
+
+    EXPECT_EQ(MP_STORE_SCHEMA_VERSION, 3u);
+    const auto path = storePath("stale-schema");
+    { const storeWriter writer(path, "agent-stale", "host-1", "", 0, kBuckets); }
+    {
+        std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(f.is_open());
+        const uint32_t stale_version = MP_STORE_SCHEMA_VERSION - 1;
+        f.seekp(static_cast<std::streamoff>(offsetof(storeLayout, schemaVersion)));
+        f.write(reinterpret_cast<const char *>(&stale_version), sizeof(stale_version));
+        ASSERT_TRUE(f.good());
+    }
+
+    const gtest::LogIgnoreGuard lig("incompatible schema");
     const auto res = readStoreSnapshot(path);
     EXPECT_FALSE(res.snapshot.has_value());
     EXPECT_TRUE(res.contentInvalid);

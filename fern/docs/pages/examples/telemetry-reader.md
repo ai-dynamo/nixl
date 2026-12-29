@@ -15,34 +15,34 @@ NIXL writes telemetry events to a shared memory ring buffer. The telemetry reade
 <Markdown src="/snippets/generated/examples/telemetry-reader-cpp.mdx" />
 </CodeBlocks>
 
-**Representative Python output** (event values vary by workload):
+**Representative Python output** (event values vary by workload; transfer durations are in nanoseconds):
 
 ```text
 === NIXL Telemetry Event ===
 Event: agent_xfer_post_time
-Value: 42
+Value: 42000
 ===========================
 
 === NIXL Telemetry Event ===
 Event: agent_xfer_time
-Value: 128
+Value: 128000
 ===========================
 
 Total events read: 2
 Final buffer size: 0 events
 ```
 
-**Representative C++ output** (event values vary by workload):
+**Representative C++ output** (event values vary by workload; transfer durations are in nanoseconds):
 
 ```text
 === NIXL Telemetry Event ===
 Event name: agent_xfer_post_time
-Value: 42
+Value: 42000
 ===========================
 
 === NIXL Telemetry Event ===
 Event name: agent_xfer_time
-Value: 128
+Value: 128000
 ===========================
 
 Total events read: 2

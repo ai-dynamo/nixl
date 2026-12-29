@@ -156,8 +156,8 @@ TEST_F(MpExporterTest, XferTimeHistogramRecordsObservations) {
     const std::string agent_name = "mp_histogram_agent";
     const auto exporter = createExporter(agent_name);
     ASSERT_NE(exporter, nullptr);
-    for (const uint64_t us : {5, 30, 200, 700}) {
-        exporter->exportEvent({XFER_TIME, us});
+    for (const uint64_t ns : {5000u, 30000u, 200000u, 700000u}) {
+        exporter->exportEvent({XFER_TIME, ns});
     }
 
     const auto metrics = scrapeMetrics(port_);
@@ -171,6 +171,33 @@ TEST_F(MpExporterTest, XferTimeHistogramRecordsObservations) {
     EXPECT_EQ(bucket("100"), 2.0);
     EXPECT_EQ(bucket("250"), 3.0);
     EXPECT_EQ(bucket("1000"), 4.0);
+}
+
+TEST_F(MpExporterTest, SubMicrosecondDurationExportAndFractionalBuckets) {
+    env_.addVar(nixl::telemetry::histogramBucketsUsVar, "0.25,0.5,1,2.5,5");
+    const std::string agent_name = "mp_subus_agent";
+    const auto exporter = createExporter(agent_name);
+    ASSERT_NE(exporter, nullptr);
+    for (const uint64_t ns : {200u, 450u, 1250u, 4750u}) {
+        exporter->exportEvent({nixl_telemetry_event_type_t::AGENT_XFER_POST_TIME, ns});
+    }
+
+    const auto metrics = scrapeMetrics(port_);
+    const labelSet agent{{"agent_name", agent_name}};
+    const auto bucket = [&](const std::string &le) {
+        return metrics.latestValue("agent_xfer_post_time_us_bucket",
+                                   {{"agent_name", agent_name}, {"le", le}});
+    };
+    EXPECT_EQ(metrics.latestValue("agent_xfer_post_time_total", agent), 6.65);
+    EXPECT_EQ(metrics.latestValue("agent_xfer_post_time", agent), 4.75);
+    EXPECT_EQ(metrics.latestValue("agent_xfer_post_time_us_count", agent), 4.0);
+    EXPECT_EQ(metrics.latestValue("agent_xfer_post_time_us_sum", agent), 6.65);
+    EXPECT_EQ(bucket("0.25"), 1.0);
+    EXPECT_EQ(bucket("0.5"), 2.0);
+    EXPECT_EQ(bucket("1"), 2.0);
+    EXPECT_EQ(bucket("2.5"), 3.0);
+    EXPECT_EQ(bucket("5"), 4.0);
+    EXPECT_EQ(bucket("+Inf"), 4.0);
 }
 
 TEST_F(MpExporterTest, HistogramBucketsEnvOverride) {

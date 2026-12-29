@@ -244,7 +244,8 @@ storeWriter::observeHistogram(nixl_telemetry_event_type_t type, uint64_t value) 
     // lower_bound, not upper_bound: Prometheus buckets are `value <= le`, so the
     // observation belongs in the first bucket whose bound is not below it. Values
     // above every bound land in the trailing overflow slot.
-    const double *const bound = std::lower_bound(first, last, static_cast<double>(value));
+    const double *const bound =
+        std::lower_bound(first, last, nixlEnumStrings::telemetryEventToExportValue(type, value));
     __atomic_fetch_add(
         &layout->histBuckets[idx][static_cast<std::size_t>(bound - first)], 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&layout->histSums[idx], value, __ATOMIC_RELAXED);

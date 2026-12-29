@@ -24,7 +24,6 @@
 
 #include <doca_telemetry_exporter.h>
 #include <doca_error.h>
-#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -414,8 +413,25 @@ nixlTelemetryDocaExporter::appendCounterSample(const nixlTelemetryEvent &event,
     // Counter events carry a per-operation delta; increment so the exported
     // counter is a monotonic cumulative total (add_counter would instead push
     // each delta as an absolute value, yielding a non-monotonic series).
-    return doca_telemetry_exporter_metrics_add_counter_increment(
-        ctx_->source, timestamp, counter_name, event.value_, ctx_->label_set_id, label_values);
+    if (!nixlEnumStrings::telemetryEventIsDurationNs(event.eventType_)) {
+        return doca_telemetry_exporter_metrics_add_counter_increment(
+            ctx_->source, timestamp, counter_name, event.value_, ctx_->label_set_id, label_values);
+    }
+
+    // DOCA counter increments accept uint64_t only; carry the sub-microsecond
+    // nanosecond remainder across events so sub-us durations accumulate without
+    // long-term drift. Always emit (even when delta_us == 0) so the series is
+    // registered on the first event, and commit the remainder only on success.
+    uint64_t &remainder = durationRemainderNs_[static_cast<size_t>(event.eventType_)];
+    const uint64_t rem_sum = remainder + (event.value_ % 1000);
+    const uint64_t delta_us = (event.value_ / 1000) + (rem_sum / 1000);
+    const uint64_t next_remainder = rem_sum % 1000;
+    const doca_error_t result = doca_telemetry_exporter_metrics_add_counter_increment(
+        ctx_->source, timestamp, counter_name, delta_us, ctx_->label_set_id, label_values);
+    if (result == DOCA_SUCCESS) {
+        remainder = next_remainder;
+    }
+    return result;
 #pragma GCC diagnostic pop
 }
 
@@ -443,7 +459,12 @@ nixlTelemetryDocaExporter::appendGaugeSample(const nixlTelemetryEvent &event,
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
     return doca_telemetry_exporter_metrics_add_gauge(
-        ctx_->source, timestamp, metric_name, event.value_, ctx_->label_set_id, label_values);
+        ctx_->source,
+        timestamp,
+        metric_name,
+        nixlEnumStrings::telemetryEventToExportValue(event.eventType_, event.value_),
+        ctx_->label_set_id,
+        label_values);
 #pragma GCC diagnostic pop
 }
 
@@ -458,7 +479,11 @@ nixlTelemetryDocaExporter::appendHistogramSample(const nixlTelemetryEvent &event
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
     doca_telemetry_exporter_histogram_id_t histogram_id = 0;
     const doca_error_t result = doca_telemetry_exporter_metrics_base_histogram_observe(
-        ctx_->source, *base, label_values, static_cast<double>(event.value_), &histogram_id);
+        ctx_->source,
+        *base,
+        label_values,
+        nixlEnumStrings::telemetryEventToExportValue(event.eventType_, event.value_),
+        &histogram_id);
     // The same (base, label_values) pair always yields the same concrete id, so
     // the set de-dups: flush() then flushes each concrete histogram exactly once.
     if (result == DOCA_SUCCESS) {

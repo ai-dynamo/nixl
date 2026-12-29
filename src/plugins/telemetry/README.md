@@ -35,8 +35,8 @@ NIXL generates the following telemetry events:
 | `agent_rx_bytes` | Counter | Total bytes received |
 | `agent_tx_requests_num` | Counter | Number of transmit requests |
 | `agent_rx_requests_num` | Counter | Number of receive requests |
-| `agent_xfer_time` | Counter, Gauge, Histogram | Transfer time (start->completion) in microseconds; also a latency histogram `agent_xfer_time_us` |
-| `agent_xfer_post_time` | Counter, Gauge, Histogram | Post time (start->backend-post) in microseconds; also a latency histogram `agent_xfer_post_time_us` |
+| `agent_xfer_time` | Counter, Gauge, Histogram | Transfer time (start->completion) in nanoseconds (raw event; exported as microseconds, also a latency histogram `agent_xfer_time_us`) |
+| `agent_xfer_post_time` | Counter, Gauge, Histogram | Post time (start->backend-post) in nanoseconds (raw event; exported as microseconds, also a latency histogram `agent_xfer_post_time_us`) |
 | `agent_trace_phases_dropped` | Counter | Backend trace phases dropped because recording them failed |
 | `agent_telemetry_events_dropped` | Counter | Telemetry events dropped at the producer-side staging queue |
 

@@ -92,14 +92,16 @@ TEST_F(histogramExporterParityTest, XferDurationHistogramPayloadMatchesAcrossExp
     nixlTelemetryPrometheusMpExporter prometheus_exporter(params);
     nixlTelemetryDocaExporter doca_exporter(params);
 
-    constexpr std::array<uint64_t, 4> xfer_time_values{5, 30, 200, 700};
+    // Multiples of 125 ns give dyadic fractional microseconds so DOCA's double
+    // sum and prometheus_mp's uint64_t / 1000.0 sum match bit-for-bit.
+    constexpr std::array<uint64_t, 4> xfer_time_values{250, 5500, 30250, 700500};
     for (const uint64_t value : xfer_time_values) {
         const nixlTelemetryEvent event(nixl_telemetry_event_type_t::AGENT_XFER_TIME, value);
         ASSERT_EQ(prometheus_exporter.exportEvent(event), NIXL_SUCCESS);
         ASSERT_EQ(doca_exporter.exportEvent(event), NIXL_SUCCESS);
     }
 
-    constexpr std::array<uint64_t, 4> xfer_post_time_values{2, 15, 80, 300};
+    constexpr std::array<uint64_t, 4> xfer_post_time_values{375, 15250, 80500, 300750};
     for (const uint64_t value : xfer_post_time_values) {
         const nixlTelemetryEvent event(nixl_telemetry_event_type_t::AGENT_XFER_POST_TIME, value);
         ASSERT_EQ(prometheus_exporter.exportEvent(event), NIXL_SUCCESS);
