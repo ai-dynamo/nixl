@@ -203,7 +203,7 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
 ### `nixl-ci-prebuild` (dispatcher-triggered)
 
 - **Trigger:** The dispatcher, before it starts the other jobs. Can also be run manually.
-- **What it does:** A cache step. `.ci/jenkins/lib/prebuild-matrix.yaml` lists the base and helper images of the ten PR jobs under `runs_on_dockers`, and ci-demo builds and pushes those the registry does not have, so an image several jobs use is built once per run. It has no steps yet; other shared artifacts can be added as steps.
+- **What it does:** A cache step. `.ci/jenkins/lib/prebuild-matrix.yaml` lists the base and helper images of the ten PR jobs under `runs_on_dockers`, and ci-demo builds and pushes those the registry does not have, so an image several jobs use is built once per run. It has no steps yet, `pipeline_start` only prints the image tags; other shared artifacts can be added as steps.
 - **The jobs do not depend on it:** they keep their own image entries, and ci-demo builds any image that is missing. A manual run of a job works without it, and the dispatcher starts the jobs even if it failed.
 - **Keep the entries in sync:** an image is identified by its name and tag only. When you change an image entry in a job's matrix YAML (for example a `build_args` version), make the same change in `prebuild-matrix.yaml`, otherwise the job runs on the image built from the old entry.
 
@@ -219,15 +219,15 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
 
 - **Trigger:** Fan-out from `nixl-ci-dispatcher` (same as the other PR CI jobs).
 - **What it does:** Build-only verification (no push) of the `nixl` (EP + debug) and `nixlbench` container images — one matrix cell per target/arch (x86_64 and aarch64), all in parallel. It runs the same `contrib/build-container.sh` / `benchmark/nixlbench/contrib/build.sh` the standalone `nixl-ci-build-container` job runs, so container/packaging breakage (e.g. a missing `--torch-versions`, or an EP nvlink register-count failure) is caught on the PR instead of only by the nightly job. Like the other leaf jobs it runs whenever the dispatcher fans out. It passes no base-image flags, so each target builds on the base image pinned in its own Dockerfile (`nvcr.io/nvidia/cuda-dl-base`) — the gate therefore exercises the base the shipped images actually use. It previously pinned a DLFW PyTorch base, which skipped the torch and DOCA SDK installs that `cuda-dl-base` requires, so the build path under test diverged from the released one.
-- **Cached dependency stage:** `contrib/Dockerfile` is split like `Dockerfile.manylinux`: the `nixl_base` stage holds everything before the NIXL source is copied in (apt, DOCA, gRPC, aws-sdk-cpp, Azure SDK, 3FS, UCX, libfabric, torch), and the last stage compiles NIXL `FROM $nixl_base`. ci-demo builds `--target nixl_base` per arch and pushes it as `nixl-container-pr-base:${CI_IMAGE_TAG}` (same build args the `nixl` cell passes for those stages); the `nixl` cells pass it via `DOCKER_BUILD_EXTRA_ARGS="... --build-arg nixl_base=<image>"`, so they only compile NIXL and no longer clone or build the dependencies on every PR. `contrib/Dockerfile` is in `CI_FILES`, so a PR that changes it gets a new tag and a fresh `nixl_base`. `benchmark/nixlbench/contrib/Dockerfile` is split the same way: its `nixlbench_base` stage (apt, DOCA, gRPC, aws-sdk-cpp, Azure SDK, libfabric, torch) now comes before UCX, which is still built per run, so the `nixlbench` cells pass `--build-arg nixlbench_base=<image>` (`nixlbench-container-pr-base`; ci-demo builds it with `--build-context nixl=.` for `doca.env`). Builds without these build-args (the nightly `nixl-ci-build-container`, users) still build every stage from scratch.
+- **Cached dependency stage:** `contrib/Dockerfile` is split like `Dockerfile.manylinux`: the `nixl_base` stage holds everything before the NIXL source is copied in (apt, DOCA, gRPC, aws-sdk-cpp, Azure SDK, 3FS, UCX, libfabric, torch), and the last stage compiles NIXL `FROM $nixl_base`. ci-demo builds `--target nixl_base` per arch and pushes it as `nixl-container-pr-base:${CI_NIXL_BASE_TAG}` (same build args the `nixl` cell passes for those stages); the `nixl` cells pass it via `DOCKER_BUILD_EXTRA_ARGS="... --build-arg nixl_base=<image>"`, so they only compile NIXL and no longer clone or build the dependencies on every PR. A PR that changes `contrib/Dockerfile` gets a new tag and a fresh `nixl_base`. `benchmark/nixlbench/contrib/Dockerfile` is split the same way: its `nixlbench_base` stage (apt, DOCA, gRPC, aws-sdk-cpp, Azure SDK, libfabric, torch) now comes before UCX, which is still built per run, so the `nixlbench` cells pass `--build-arg nixlbench_base=<image>` (`nixlbench-container-pr-base`; ci-demo builds it with `--build-context nixl=.` for `doca.env`). Builds without these build-args (the nightly `nixl-ci-build-container`, users) still build every stage from scratch.
 - **Automatic on every PR:** Yes — whenever the dispatcher runs (like the other dispatcher jobs).
 
 ### `nixl-ci-build-wheel` (dispatcher-triggered)
 - **Config:** `.ci/jenkins/lib/build-wheel-matrix.yaml`
-- **What it does:** Builds NIXL Python wheels for each Python version × architecture combination. Uses a two-stage `contrib/Dockerfile.manylinux` build: the `wheel_base` stage (all slow deps: UCX, gRPC, Rust, WebRTC on `x86_64`, etc.) is pre-built and cached in Artifactory under `CI_IMAGE_TAG`; PR builds pull this pre-built image and run only the `wheel` stage (~16 steps). PR builds also pass `--torch-versions` (set via the `TORCH_VERSIONS` env in the matrix file) to limit the torch extension builds to the latest version, and pass `--enable-gpudirect-tcpxo-hw` to build GPUDirect-TCPXO hardware support on `x86_64` (`aarch64` warns and skips TCPXO). The WebRTC it links comes from `wheel_base`: the `runs_on_dockers` entry builds that image with `--build-arg WEBRTC_IMAGE=webrtc_${arch}`, which compiles WebRTC in an Ubuntu 22.04 stage on `x86_64` and is empty on `aarch64`. aarch64 wheels build in the `manylinux` (podman-in-container) runner.
+- **What it does:** Builds NIXL Python wheels for each Python version × architecture combination. Uses a two-stage `contrib/Dockerfile.manylinux` build: the `wheel_base` stage (all slow deps: UCX, gRPC, Rust, WebRTC on `x86_64`, etc.) is pre-built and cached in Artifactory under `CI_WHEEL_BASE_TAG`; PR builds pull this pre-built image and run only the `wheel` stage (~16 steps). PR builds also pass `--torch-versions` (set via the `TORCH_VERSIONS` env in the matrix file) to limit the torch extension builds to the latest version, and pass `--enable-gpudirect-tcpxo-hw` to build GPUDirect-TCPXO hardware support on `x86_64` (`aarch64` warns and skips TCPXO). The WebRTC it links comes from `wheel_base`: the `runs_on_dockers` entry builds that image with `--build-arg WEBRTC_IMAGE=webrtc_${arch}`, which compiles WebRTC in an Ubuntu 22.04 stage on `x86_64` and is empty on `aarch64`. aarch64 wheels build in the `manylinux` (podman-in-container) runner.
 - **vLLM/SGLang NIXL sanity (x86_64):** the same job also gates a 1-prefill/1-decode NIXL KV-transfer sanity for vLLM and SGLang. The x86_64 branch (`build_helper`) builds the x86_64 wheels once (reusing the cached `wheel_base`), then splits per framework into parallel steps: layer the wheels onto the pinned framework base image (`.ci/dockerfiles/Dockerfile.{vllm,sglang}-base`, built as `category: tool` by ci-demo, via `.ci/scripts/build-sanity-image.sh`), then allocate, sync and run the sanity on the `kaze` SLURM partition via `scctl`, like `nixl-ci-gpu` on `mizu` (`.gitlab/test_vllm_sglang_sanity.sh`), each framework in its own 2-GPU allocation (`--gres=gpu:2`) rather than a whole node. SGLang additionally asserts a gsm8k accuracy floor on `Qwen/Qwen3-8B`. The SLURM steps run on `slurm_helper`. ci-demo runs consecutive `parallel: true` steps as one group that ends only at the next non-parallel step, so disabled (`enable: false`) `Barrier` steps separate the allocation, sync and run groups; a skipped step ends the group without drawing a stage. A failure in either framework fails its group, so the other framework's later steps do not run. The sanity model is prefetched through the internal HuggingFace mirror in `SANITY_HF_ENDPOINT` rather than `huggingface.co` (which rate-limits the shared CI egress IP); each sanity step passes it into the SLURM container as `HF_ENDPOINT`. Each sanity step also sets `CI_CONCURRENT_ID` to `2*BUILD_NUMBER` (vLLM) or `2*BUILD_NUMBER+1` (SGLang), so the two jobs of a build never draw the same `common.sh` port block on a shared node, and reruns the test up to 3 times when it fails with `address already in use` (a probed port is not held until the server binds it, which SGLang does only after loading weights). The base images replace every apt source of the upstream image (CUDA, devtools, PPAs) with the internal Ubuntu mirror alone, and bound each apt command with `timeout`, so their `apt-get update` never reaches a public host and a stalled mirror fails the build in minutes.
 - **UCX spcx plugin compile check:** `pipeline_start` triggers `nixl-ci-compile-ucx-plugin` and fails the job if it fails, before any wheel is built. That job lives in the closed-source plugin repo (its definition, matrix and build scripts) but runs on this Jenkins instance so it can write to the shared PVC. It builds both arches against the same `wheel_base` image this job uses and stages the module under `SPCX_STAGING_ROOT/<build>/<arch>/`; the Build Wheel step passes that to `build-container.sh --ucx-spcx-plugin-install`, and `wheel_add_ucx_plugins.py` bundles it like any other UCX module. The plugin is never cloned or built here - this repo is public and everything in a PR's checkout is PR-editable, so the plugin's read credential and source stay on the trusted side; only the built module and a pass/fail crosses back. Both wheel jobs explicitly pass `UCX_SPCX_PLUGIN_REF` (`v0.4.x`) as the downstream job's `sha1` parameter, paired with UCX `v1.24.x` in `wheel_base`; update both refs together.
-- **`CI_IMAGE_TAG`:** Same convention as the other five matrix files (also tags `build_helper`, `slurm_helper` and the sanity `*-nixl-base` images). `contrib/Dockerfile.manylinux` is part of the `CI_FILES` list in `cidemo-init.sh`, so changing it (or any other CI file) automatically derives a new `CI_IMAGE_TAG` and rebuilds the cached `wheel_base` image (see [CI_IMAGE_TAG management](#ci_image_tag-management)).
+- **Image tags:** `wheel_base`, `build_helper`, `slurm_helper` and the sanity `*-nixl-base` images each have their own tag. Changing `contrib/Dockerfile.manylinux` or another input of `wheel_base` derives a new `CI_WHEEL_BASE_TAG` and rebuilds only that image (see [Image tag management](#image-tag-management)).
 
 ### `nixl-ci-build-container` (standalone)
 - **Trigger:** Triggered by [`nixl-verification-launcher`](#nixl-verification-launcher-standalone) (builds `nixlbench` and `nixl` targets, on both the default CUDA base image and the PyTorch release image `nvcr.io/nvidia/pytorch:26.11-py3`, ~22:00), or manual run with parameters (`BUILD_TARGET`, `NIXL_VERSION`, `UCX_VERSION`, base image overrides, etc.).
@@ -555,36 +555,39 @@ When adding a step to one of these pipelines, set `stage` on it: a step without 
 - **Re-run a single Jenkins job with different parameters:** use `workflow_dispatch` on `blossom-ci.yml`, or trigger the Jenkins job directly if you have Jenkins access.
 - **Container/wheel builds outside the launcher schedule:** run `nixl-ci-build-container` or `nixl-build-wheel` manually from the Jenkins UI with custom parameters.
 
-## CI_IMAGE_TAG management
+## Image tag management
 
-`CI_IMAGE_TAG` is the Docker image tag used by all matrix jobs to identify the
-base images they build and pull. It appears as `CI_IMAGE_TAG: "CI_MANAGED"` in
-the matrix YAML files listed in `cidemo-init.sh` — this placeholder is intentional and must not be
-replaced with a static value.
+The PR jobs cache their base and helper images in Artifactory. Each Dockerfile has
+its own tag, held in a variable that appears as `CI_BASE_TAG: "CI_MANAGED"` (or one of
+the others below) in the matrix YAML files listed in `cidemo-init.sh`. The placeholder
+is intentional and must not be replaced with a static value.
 
-At the start of every Jenkins run, `cidemo-init.sh` derives the real tag
-automatically:
+At the start of every Jenkins run, `cidemo-init.sh` sets each tag to the short hash of
+the last commit that touched any of the image's files (`IMAGE_TAGS` in the script):
 
-```bash
-NEW_TAG=$(git log -1 --format=%h -- "${CI_FILES[@]}")
-```
+| Variable | Files |
+|---|---|
+| `CI_BASE_TAG` | `Dockerfile.base`, `build.sh`, `common.sh`, `doca.env` |
+| `CI_BUILD_HELPER_TAG` | `Dockerfile.build_helper` |
+| `CI_SLURM_HELPER_TAG` | `Dockerfile.slurm_helper` |
+| `CI_VLLM_BASE_TAG` | `Dockerfile.vllm-base` |
+| `CI_SGLANG_BASE_TAG` | `Dockerfile.sglang-base` |
+| `CI_WHEEL_BASE_TAG` | `Dockerfile.manylinux`, `doca.env`, `build-webrtc.sh`, `webrtc.patch` |
+| `CI_NIXL_BASE_TAG` | `contrib/Dockerfile`, `doca.env`, `contrib/gcp-rxdm-dxs/` |
+| `CI_NIXLBENCH_BASE_TAG` | `benchmark/nixlbench/contrib/Dockerfile`, `doca.env`, `contrib/gcp-rxdm-dxs/` |
 
-This returns the short git commit hash of the most recent commit that touched
-any of the CI source files (`Dockerfile.base`, `Dockerfile.gpu-test`,
-`Dockerfile.build_helper`, `build.sh`, `common.sh`, `contrib/Dockerfile`,
-`Dockerfile.manylinux`, `build-webrtc.sh`, `webrtc.patch`, `doca.env`,
-`benchmark/nixlbench/contrib/Dockerfile`). It
-then patches those YAML files in the Jenkins workspace with `sed` before the
-matrix library reads them. No commit or push is made — the patch exists only in
-the workspace.
+It patches the YAML files in the Jenkins workspace with `sed` before the matrix library
+reads them. No commit or push is made. The script fails if a listed file does not exist
+or if a placeholder is left.
 
-**Caching behaviour:** the derived tag is stable as long as the CI source files
-are unchanged. Two PRs that both leave the CI files untouched get the same tag
-and share the cached Artifactory images. A PR that changes a Dockerfile gets a
-new tag and triggers a rebuild automatically.
+**Caching behaviour:** a tag is stable as long as its files are unchanged, so PRs that do
+not touch them share the cached images. A PR that changes one Dockerfile rebuilds only
+that Dockerfile's images.
 
-**You never need to manually update `CI_IMAGE_TAG`.** The `CI_MANAGED`
-placeholder signals this clearly.
+**You never need to update a tag by hand**, but keep `IMAGE_TAGS` complete: when a cached
+image starts to use another file from the repo, add the file to its line. `build_args` are
+in the matrix YAMLs and do not change the tag, so a new value there needs a change in the
+Dockerfile too (for example the `ARG` default), or the old image is reused.
 
 ## Registry push retries
 
@@ -767,7 +770,7 @@ fault-tolerance tests.
   `--retry-max-time 300` stops retrying after five minutes, so a stalled download
   fails the build in minutes instead of hanging.
 - A re-uploaded binary reaches CI only when the base images rebuild, i.e. when
-  `CI_IMAGE_TAG` changes (see [CI_IMAGE_TAG management](#ci_image_tag-management)).
+  `CI_BASE_TAG` changes (see [Image tag management](#image-tag-management)).
 
 ## Related docs
 

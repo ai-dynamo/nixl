@@ -15,7 +15,7 @@
 #    prebuilt, non-instrumented abseil, TSan misses the lock and every
 #    nixlLock-protected access shows up as a false race.
 #
-# Note: CI_IMAGE_TAG is auto-derived by cidemo-init.sh from the CI source files
+# Note: CI_BASE_TAG is auto-derived by cidemo-init.sh from the CI source files
 # and patched in at CI time — the "CI_MANAGED" placeholder must not be hand-edited.
 
 ---
@@ -42,7 +42,7 @@ env:
   TEST_TIMEOUT: 40
   UCX_TLS: "^shm"
   STORAGE_DRIVER: 'overlay'
-  CI_IMAGE_TAG: "CI_MANAGED"
+  CI_BASE_TAG: "CI_MANAGED"
 
 credentials:
   - credentialsId: 'svc-nixl-github-read-only-token'
@@ -62,13 +62,13 @@ runs_on_dockers:
   # TSan-instrumented dependency image for the tsan build (DEPS_SANITIZE=thread
   # so abseil's absl::Mutex annotations are visible to ThreadSanitizer).
   - {
-     file: '.ci/dockerfiles/Dockerfile.base', name: "nixl-ci-test-sanitizers-base-tsan", tag: "${CI_IMAGE_TAG}",
+     file: '.ci/dockerfiles/Dockerfile.base', name: "nixl-ci-test-sanitizers-base-tsan", tag: "${CI_BASE_TAG}",
      build_args: '--build-arg NIXL_INSTALL_DIR=${NIXL_INSTALL_DIR} --pull --no-cache --build-arg PRE_INSTALLED_NIXL_ENV=true --build-arg DEPS_SANITIZE=thread --secret id=ghconfig,src=/tmp/ghconfig',
      credentialsId: 'svc-nixl-github-read-only-token'
     }
   # ASan-instrumented dependency image for the asan_ubsan build.
   - {
-     file: '.ci/dockerfiles/Dockerfile.base', name: "nixl-ci-test-sanitizers-base-asan", tag: "${CI_IMAGE_TAG}",
+     file: '.ci/dockerfiles/Dockerfile.base', name: "nixl-ci-test-sanitizers-base-asan", tag: "${CI_BASE_TAG}",
      build_args: '--build-arg NIXL_INSTALL_DIR=${NIXL_INSTALL_DIR} --pull --no-cache --build-arg PRE_INSTALLED_NIXL_ENV=true --build-arg DEPS_SANITIZE=address --secret id=ghconfig,src=/tmp/ghconfig',
      credentialsId: 'svc-nixl-github-read-only-token'
     }

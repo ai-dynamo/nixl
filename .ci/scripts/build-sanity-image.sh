@@ -20,14 +20,15 @@
 # the sanity script and its helpers are present.
 #
 # Usage: build-sanity-image.sh <vllm|sglang> <wheels_dir>
-# Environment: arch, PR_REGISTRY, CI_IMAGE_TAG, BUILD_NUMBER
+# Environment: arch, PR_REGISTRY, CI_VLLM_BASE_TAG or CI_SGLANG_BASE_TAG, BUILD_NUMBER
 
 set -eux
 
 fw="$1"
 wheels_dir="$2"
 
-BASE="${PR_REGISTRY}/${arch}/${fw}-nixl-base:${CI_IMAGE_TAG}"
+base_tag="CI_${fw^^}_BASE_TAG"
+BASE="${PR_REGISTRY}/${arch}/${fw}-nixl-base:${!base_tag}"
 IMG="${PR_REGISTRY}/pr/${arch}/${fw}-nixl:${BUILD_NUMBER}"
 # 1. Layer the freshly built wheels onto the base (wheels-only context).
 docker build --platform "linux/${arch}" \
