@@ -87,6 +87,7 @@ protected:
             env_.unsetVar(std::string("UCX_") + key);
             env_.unsetVar(std::string("NIXL_UCX_") + key);
         }
+        env_.unsetVar("NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE");
     }
 };
 
@@ -210,8 +211,6 @@ TEST_F(UcxConfigTest, TransportOptionsPreserveListsAndIsolateConfigs) {
 }
 
 TEST_F(UcxConfigTest, AgentsWithDifferentTransportOptionsCoexist) {
-    // Older UCX self transports do not support peer failure handling.
-    env_.addVar("NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE", "none");
     env_.addVar("NIXL_UCX_TLS", "self,cuda_copy");
     env_.addVar("NIXL_UCX_NET_DEVICES", "all");
 
@@ -219,12 +218,18 @@ TEST_F(UcxConfigTest, AgentsWithDifferentTransportOptionsCoexist) {
     nixlAgent overridden("overridden_transport", nixlAgentConfig(true));
     nixlAgent later("later_transport", nixlAgentConfig(true));
     nixlBackendH *backend = nullptr;
-    ASSERT_EQ(original.createBackend("UCX", {}, backend), NIXL_SUCCESS);
-    ASSERT_EQ(overridden.createBackend(
-                  "UCX", {{"ucx_tls", "tcp,cuda_copy"}, {"ucx_net_devices", "all"}}, backend),
-              NIXL_SUCCESS);
-    ASSERT_EQ(later.createBackend("UCX", {{"ucx_tls", ""}, {"ucx_net_devices", ""}}, backend),
-              NIXL_SUCCESS);
+
+    // Older UCX self transports do not support peer failure handling.
+    nixl_b_params_t params{{"ucx_error_handling_mode", "none"}};
+    ASSERT_EQ(original.createBackend("UCX", params, backend), NIXL_SUCCESS);
+
+    params["ucx_tls"] = "tcp,cuda_copy";
+    params["ucx_net_devices"] = "all";
+    ASSERT_EQ(overridden.createBackend("UCX", params, backend), NIXL_SUCCESS);
+
+    params["ucx_tls"] = "";
+    params["ucx_net_devices"] = "";
+    ASSERT_EQ(later.createBackend("UCX", params, backend), NIXL_SUCCESS);
     EXPECT_STREQ(std::getenv("NIXL_UCX_TLS"), "self,cuda_copy");
     EXPECT_STREQ(std::getenv("NIXL_UCX_NET_DEVICES"), "all");
 }
