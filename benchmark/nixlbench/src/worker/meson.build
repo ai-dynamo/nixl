@@ -20,6 +20,7 @@ worker_sources = [
 
 worker_deps = [
   openmp_dep,
+  absl_log_dep,
   etcd_dep,
   tomlplusplus_dep
 ]
