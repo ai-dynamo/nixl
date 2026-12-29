@@ -26,7 +26,6 @@
 #include "nixl_md_config.h"
 #include "nixl_metadata_backend.h"
 
-#include <chrono>
 #include <memory>
 #include <string>
 #include <string_view>
