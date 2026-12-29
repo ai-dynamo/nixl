@@ -23,8 +23,11 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <utility>
+#include <limits>
+#include <memory>
 #include <tuple>
+#include <type_traits>
+#include <utility>
 #include <iostream>
 #include <optional>
 #include <span>
@@ -905,15 +908,21 @@ PYBIND11_MODULE(_bindings, m) {
                 extra_params.skipDescMerge = skip_desc_merge;
                 extra_params.trace.context = trace_context;
                 extra_params.trace.baggage = trace_baggage;
-                std::vector<int> local_indices_vec;
-                std::vector<int> remote_indices_vec;
+
+                struct IndexStorage {
+                    std::unique_ptr<int[]> wide;
+                    std::vector<int> legacy;
+                };
+                IndexStorage local_storage;
+                IndexStorage remote_storage;
 
                 auto indices_to_span = [](const py::object &indices,
-                                          std::vector<int> &backing) -> std::span<const int> {
+                                          IndexStorage &backing) -> std::span<const int> {
                     if (py::isinstance<py::array>(indices)) {
                         const auto indices_array = indices.cast<py::array>();
-                        if (indices_array.ndim() != 1)
+                        if (indices_array.ndim() != 1) {
                             throw std::invalid_argument("indices numpy array must be 1D");
+                        }
 
                         if (py::dtype::of<int>().equal(indices_array.dtype()) &&
                             (indices_array.flags() & py::array::c_style)) {
@@ -931,18 +940,26 @@ PYBIND11_MODULE(_bindings, m) {
                             const auto size = values.size();
                             const auto stride = values.strides(0);
                             const auto *data = reinterpret_cast<const char *>(values.data());
-                            backing.reserve(size);
+                            backing.wide = std::make_unique_for_overwrite<int[]>(size);
+                            auto *out = backing.wide.get();
+
+                            // Shift the signed range to [0, UINT_MAX] using unsigned arithmetic.
+                            // Both limits (UINT_MAX and INT_MAX) are low-bit masks, so a
+                            // single OR reduction detects overflow and allows vectorization.
+                            constexpr uint64_t max_index = std::numeric_limits<int>::max();
+                            constexpr uint64_t bias = std::is_signed_v<T> ? max_index + 1 : 0;
+                            uint64_t bits = 0;
                             for (py::ssize_t i = 0; i < size; ++i) {
                                 T value;
                                 // NumPy views can be strided and unaligned.
                                 std::memcpy(&value, data + i * stride, sizeof(value));
-                                if (!std::in_range<int>(value)) {
-                                    throw std::invalid_argument(
-                                        "descriptor index exceeds int range");
-                                }
-                                backing.push_back(static_cast<int>(value));
+                                bits |= static_cast<uint64_t>(value) + bias;
+                                out[i] = static_cast<int>(value);
                             }
-                            return backing;
+                            if (bits > max_index + bias) {
+                                throw std::invalid_argument("descriptor index exceeds int range");
+                            }
+                            return {out, static_cast<size_t>(size)};
                         };
                         if (kind == 'i' && width > sizeof(int)) {
                             return checked_indices.operator()<int64_t>();
@@ -955,15 +972,16 @@ PYBIND11_MODULE(_bindings, m) {
                         using int_array_t =
                             py::array_t<int, py::array::c_style | py::array::forcecast>;
                         const auto converted = indices.cast<int_array_t>();
-                        backing.assign(converted.data(), converted.data() + converted.size());
-                        return std::span<const int>(backing);
+                        backing.legacy.assign(converted.data(),
+                                              converted.data() + converted.size());
+                        return backing.legacy;
                     }
-                    backing = indices.cast<std::vector<int>>();
-                    return std::span<const int>(backing);
+                    backing.legacy = indices.cast<std::vector<int>>();
+                    return backing.legacy;
                 };
 
-                const auto local_span = indices_to_span(local_indices, local_indices_vec);
-                const auto remote_span = indices_to_span(remote_indices, remote_indices_vec);
+                const auto local_span = indices_to_span(local_indices, local_storage);
+                const auto remote_span = indices_to_span(remote_indices, remote_storage);
 
                 const auto local_dlist = reinterpret_cast<nixlDlistH *>(local_side);
                 const auto remote_dlist = reinterpret_cast<nixlDlistH *>(remote_side);

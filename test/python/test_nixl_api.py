@@ -920,6 +920,9 @@ def test_prepped_xfer_numpy_index_range(two_agents):
             np.array([-(2**32)], dtype=np.int64),
             np.array([2**63], dtype=np.uint64),
             np.array([0, 0, 2**32], dtype=">i8")[::2],
+            # Exercise an interior lane and the tail of an odd-length array.
+            np.array([0] * 7 + [2**32, 0], dtype=np.int64),
+            np.array([0] * 8 + [2**63], dtype=np.uint64),
         ):
             valid = [0] * len(bad)
             for left, right in [(bad, valid), (valid, bad)]:
