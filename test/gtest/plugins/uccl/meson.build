@@ -15,6 +15,19 @@
 
 cpp = meson.get_compiler('cpp')
 
+if is_variable('uccl_backend_lib') and 'UCCL' not in static_plugins
+    uccl_init = executable('uccl_init',
+        sources: ['uccl_init.cpp', '../../main.cpp', '../../common.cpp'],
+        include_directories: [nixl_inc_dirs, utils_inc_dirs, gtest_inc_dirs],
+        dependencies: [nixl_dep, nixl_infra, nixl_common_deps, thread_dep,
+                       libuccl_p2p, gtest_dep, absl_strings_dep, absl_time_dep],
+        link_with: [nixl_build_lib],
+        export_dynamic: true,
+        install: true)
+    test('uccl_init', uccl_init, depends: uccl_backend_lib,
+         env: ['NIXL_PLUGIN_DIR=' + meson.project_build_root() / 'src/plugins/uccl'])
+endif
+
 uccl_lib = cpp.find_library('uccl_p2p', dirs: ['/usr/local/lib'], required: false)
 uccl_rdma_lib = cpp.find_library('rdma_plugin', dirs: ['/usr/local/lib'], required: false)
 
