@@ -149,6 +149,7 @@ variables or as NIXL engine initialization parameters:
 | `FASTRAK_SOCKET_FAMILY` | `""` (empty) | String (`AF_INET`/`AF_INET6`) | Force socket address family selection to IPv4 (`AF_INET`) or IPv6 (`AF_INET6`). |
 | `FASTRAK_COMM_ID` | `""` (empty) | String (`<IP>:<PORT>`) | Fallback for `FASTRAK_SOCKET_IFNAME` and `FASTRAK_SOCKET_FAMILY`. If neither is provided, we will use NICs on the same subnet as this endpoint. |
 | `FASTRAK_MIN_PROGRESS_THREAD_DELAY_US` | `50` (50 us) | `[0, 1000000]` us | Minimum sleep delay between loops of the progress thread. 1000 us also showed good performance in our testing. |
+| `FASTRAK_TRACK_SEND_STATUS` | `false` | Boolean (`true`/`false`) | Track completion statuses of control channel sends. Disabled by default because callers do not reap send statuses. |
 
 ### Select Variable Descriptions
 
