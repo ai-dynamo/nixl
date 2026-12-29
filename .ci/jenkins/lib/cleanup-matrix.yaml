@@ -39,7 +39,7 @@ steps:
       .ci/scripts/artifactory-cleanup-by-time.sh ${DRY_RUN_FLAG} \
         --spec .ci/cleanup-spec.json
 
-  # Verification images and wheels are still published to artifactory.nvidia.com.
+  # Verification images and wheels published before the move to IL.
   - name: Cleanup artifactory.nvidia.com artifacts
     parallel: false
     credentialsId: 'svc-nixl-new-artifactory-token'

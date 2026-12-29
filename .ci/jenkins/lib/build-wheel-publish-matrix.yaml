@@ -22,8 +22,7 @@ registry_auth: svc-nixl-il-artifactory-token
 registry_path: /sw-nbu-swx-nixl-docker-local/ci
 
 credentials:
-  # artifactory.nvidia.com: wheel publishing.
-  - credentialsId: 'svc-nixl-new-artifactory-token'
+  - credentialsId: 'svc-nixl-il-artifactory-token'
     usernameVariable: 'ARTIFACTORY_USER'
     passwordVariable: 'ARTIFACTORY_TOKEN'
   - credentialsId: 'svc-nixl-github-read-only-token'
@@ -100,11 +99,11 @@ env:
   # PyPI release below the built version, or name one, e.g. "pypi:1.5.2".
   INSPECT_REFERENCE: "auto"
   # SWX team's NIXL pypi repo (publish target).
-  WHEEL_REPO_URL: "https://artifactory.nvidia.com/artifactory/sw-nbu-swx-nixl-pypi-local"
+  WHEEL_REPO_URL: "https://il.artifactory.nvidia.com/artifactory/sw-nbu-swx-nixl-pypi-local"
   # Properties API (same repo, different endpoint) for tagging published wheels.
-  WHEEL_REPO_API: "https://artifactory.nvidia.com/artifactory/api/storage/sw-nbu-swx-nixl-pypi-local"
+  WHEEL_REPO_API: "https://il.artifactory.nvidia.com/artifactory/api/storage/sw-nbu-swx-nixl-pypi-local"
   # Browsable tree view of the same repo, for the per-build link in the UI.
-  WHEEL_REPO_UI: "https://artifactory.nvidia.com/ui/repos/tree/General/sw-nbu-swx-nixl-pypi-local"
+  WHEEL_REPO_UI: "https://il.artifactory.nvidia.com/ui/repos/tree/General/sw-nbu-swx-nixl-pypi-local"
   # Source repo cloned in Build Wheel.
   NIXL_REPO_URL: "https://github.com/ai-dynamo/nixl.git"
   MAIL_FROM: "jenkins@nvidia.com"
@@ -170,7 +169,7 @@ steps:
 
   - name: Publish
     containerSelector: "{name: 'manylinux'}"
-    credentialsId: 'svc-nixl-new-artifactory-token'
+    credentialsId: 'svc-nixl-il-artifactory-token'
     parallel: false
     run: .ci/scripts/wheel-nightly/publish-wheel.sh
 
@@ -240,7 +239,7 @@ pipeline_stop:
     try {
         if (jobStatus == 'SUCCESS') {
             withCredentials([usernamePassword(
-                    credentialsId: 'svc-nixl-new-artifactory-token',
+                    credentialsId: 'svc-nixl-il-artifactory-token',
                     usernameVariable: 'ARTIFACTORY_USER',
                     passwordVariable: 'ARTIFACTORY_TOKEN')]) {
                 def rc = sh(returnStatus: true, script: '.ci/scripts/wheel-nightly/publish-manifest.sh')
@@ -263,7 +262,7 @@ pipeline_stop:
 
     if (isRelease) {
         withCredentials([usernamePassword(
-                credentialsId: 'svc-nixl-new-artifactory-token',
+                credentialsId: 'svc-nixl-il-artifactory-token',
                 usernameVariable: 'ARTIFACTORY_USER',
                 passwordVariable: 'ARTIFACTORY_TOKEN')]) {
             // Checks the status code, not curl's exit status: without -f curl
@@ -333,7 +332,7 @@ pipeline_stop:
     if (folderMarked) {
         try {
             withCredentials([usernamePassword(
-                    credentialsId: 'svc-nixl-new-artifactory-token',
+                    credentialsId: 'svc-nixl-il-artifactory-token',
                     usernameVariable: 'ARTIFACTORY_USER',
                     passwordVariable: 'ARTIFACTORY_TOKEN')]) {
                 def rc = sh(returnStatus: true, script: '.ci/scripts/wheel-nightly/inspect-wheels.sh')
