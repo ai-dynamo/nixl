@@ -356,7 +356,9 @@ protected:
             // Posting waits for all dedicated workers to submit their chunks.
             ASSERT_NE(last_read_ep.load(), nullptr) << "READ never reached UCX";
             EXPECT_EQ(multiple_read_eps.load(), threads > 1);
-            EXPECT_EQ(posted_sgl.load(), std::get<2>(GetParam()));
+            const bool expect_sgl =
+                std::get<2>(GetParam()) && nixlUcxRuntimeVersion() >= UCP_VERSION(1, 24);
+            EXPECT_EQ(posted_sgl.load(), expect_sgl);
             ASSERT_EQ(initiator->getXferStatus(request), NIXL_IN_PROG);
             ASSERT_EQ(initiator->releaseXferReq(request), NIXL_ERR_REPOST_ACTIVE);
 

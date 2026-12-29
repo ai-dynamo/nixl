@@ -171,6 +171,9 @@ public:
     }
 };
 
+[[nodiscard]] unsigned
+nixlUcxRuntimeVersion() noexcept;
+
 class nixlUcxContext {
 private:
     /* Local UCX stuff */
@@ -236,9 +239,6 @@ public:
 
 std::ostream &
 operator<<(std::ostream &os, const nixlUcxContext &ctx);
-
-[[nodiscard]] bool
-nixlUcxMtLevelIsSupported(const nixl::ucx::mt_mode_t) noexcept;
 
 class nixlUcxWorker {
 public:
@@ -309,6 +309,8 @@ public:
 private:
     [[nodiscard]] ucp_worker *
     createUcpWorker(const nixlUcxContext &) const;
+    void
+    checkThreadMode(const nixlUcxContext &) const;
 
     const std::string name_;
     const std::unique_ptr<ucp_worker, void (*)(ucp_worker *)> worker;
