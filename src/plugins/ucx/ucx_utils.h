@@ -19,7 +19,6 @@
 
 #include <atomic>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string_view>
 #include <type_traits>
@@ -259,26 +258,6 @@ public:
 std::ostream &
 operator<<(std::ostream &os, const nixlUcxContext &ctx);
 
-// A completion that waits for requests without a callback: nixlUcxWorker::progress()
-// calls ready() after each progress, and complete() once ready() returned true
-class nixlUcxPendingCompletion {
-public:
-    // Called with the list lock held: must not take the UCX worker lock
-    [[nodiscard]] virtual bool
-    ready() = 0;
-
-    // Called once, without any lock held
-    virtual void
-    complete() = 0;
-
-protected:
-    ~nixlUcxPendingCompletion() = default;
-
-private:
-    friend class nixlUcxWorker;
-    nixlUcxPendingCompletion *nextPending_ = nullptr;
-};
-
 class nixlUcxWorker {
 public:
     explicit nixlUcxWorker(
@@ -311,13 +290,6 @@ public:
 
     void
     progressLoop();
-
-    void
-    addPending(nixlUcxPendingCompletion &completion);
-
-    // Once this returns, progress() does not start completion.complete() anymore
-    void
-    removePending(nixlUcxPendingCompletion &completion);
 
     [[nodiscard]] nixl_status_t
     test(nixlUcxReq req);
@@ -358,16 +330,10 @@ private:
     void
     checkThreadMode(const nixlUcxContext &) const;
 
-    void
-    completePending();
-
     const std::string name_;
     const std::unique_ptr<ucp_worker, void (*)(ucp_worker *)> worker;
     const ucp_err_handling_mode_t err_handling_mode_;
     const size_t id_;
-    std::mutex pendingMutex_;
-    nixlUcxPendingCompletion *pending_ = nullptr;
-    std::atomic<bool> hasPending_ = false;
 };
 
 std::ostream &
