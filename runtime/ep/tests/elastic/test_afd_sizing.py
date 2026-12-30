@@ -241,7 +241,6 @@ def run(rank, layout, fp8):
                     ids,
                     weights,
                     do_expand=True,
-                    expert_alignment=ALIGNMENT,
                     do_handle_copy=not overlap,
                     **stream_options(),
                 )

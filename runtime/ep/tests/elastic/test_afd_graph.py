@@ -41,11 +41,7 @@ def run_case(buf, rank, fp8, expand, bucket):
     base_weights = weights.clone()
     source = rank == 1
     alignment = ALIGNMENT if expand else 1
-    options = {
-        "num_max_tokens_per_rank": bucket,
-        "do_expand": expand,
-        "expert_alignment": alignment,
-    }
+    options = {"num_max_tokens_per_rank": bucket, "do_expand": expand}
 
     def forward():
         if source:
@@ -53,7 +49,7 @@ def run_case(buf, rank, fp8, expand, bucket):
             handle, _ = buf.dispatch_send(payload, ids, weights, **options)
             return buf.combine_recv(handle)[0]
         payload, local_ids, w, handle, _ = buf.dispatch_recv(
-            with_weights=True, do_cpu_sync=False, **options
+            with_weights=True, do_cpu_sync=False, expert_alignment=alignment, **options
         )
         row_capacity = bucket
         if expand:
@@ -197,7 +193,6 @@ def run_shared_bucket(rank):
     bucket = 3
     x = (torch.arange(count, dtype=torch.bfloat16) + 4 * rank + 1)[:, None]
     x = x.expand(-1, HIDDEN).contiguous()
-    options = {"do_expand": True, "expert_alignment": 1}
 
     if source:
         buffer_cls, limits = ep.AFDAttentionBuffer, dict(max_ffn_ranks=1)
@@ -236,20 +231,20 @@ def run_shared_bucket(rank):
         if rank == 2:
             with TestCase().assertRaisesRegex(ValueError, "bucket"):
                 buf.dispatch_send(
-                    payload, routes, num_max_tokens_per_rank=bucket - 1, **options
+                    payload, routes, num_max_tokens_per_rank=bucket - 1, do_expand=True
                 )
 
         def forward():
             if source:
                 handle, _ = buf.dispatch_send(
-                    payload, routes, num_max_tokens_per_rank=bucket, **options
+                    payload, routes, num_max_tokens_per_rank=bucket, do_expand=True
                 )
                 assert (
                     handle.channel_linked_list.shape[0] == buf._afd_dispatch_channels()
                 )
                 return buf.combine_recv(handle)[0]
             rows, _, _, handle, _ = buf.dispatch_recv(
-                do_cpu_sync=False, num_max_tokens_per_rank=bucket, **options
+                do_cpu_sync=False, num_max_tokens_per_rank=bucket, do_expand=True
             )
             assert handle.num_recv_tokens == 2 * bucket
             assert handle.recv_src_metadata.shape == (2 * bucket, 3)

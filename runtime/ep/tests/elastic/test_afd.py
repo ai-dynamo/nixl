@@ -306,6 +306,10 @@ def check_buffer_api():
     assert (
         "topk_weights" not in inspect.signature(ep.AFDFFNBuffer.combine_send).parameters
     )
+    send = inspect.signature(ep.AFDAttentionBuffer.dispatch_send)
+    recv = inspect.signature(ep.AFDFFNBuffer.dispatch_recv)
+    assert "expert_alignment" not in send.parameters
+    assert "expert_alignment" in recv.parameters
     assert issubclass(ep._C.ElasticBuffer, ep._C._BufferBase)
     assert issubclass(ep._C.AFDBuffer, ep._C._BufferBase)
     assert not hasattr(ep._C.ElasticBuffer, "get_afd_dispatch_channels")
@@ -568,8 +572,6 @@ def run(rank, layout, weighted):
                     check_native_receive_rejected(buf)
                     with TestCase().assertRaisesRegex(ValueError, "bucket"):
                         buf.dispatch_send(x, ids, num_max_tokens_per_rank=BUCKET + 1)
-                    with TestCase().assertRaises(ValueError):
-                        buf.dispatch_send(x, ids, do_expand=True, expert_alignment=0)
                     with TestCase().assertRaises(ValueError):
                         buf.dispatch_send(x.float(), ids)
                 handle, _ = buf.dispatch_send(

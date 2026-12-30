@@ -158,8 +158,8 @@ void AFDBuffer::require_role(AFDRole expected) const {
 
 std::tuple<HandleFields, OptionalEvent>
 AFDBuffer::dispatch_send(const torch::Tensor& x, const OptionalTensor& sf, const torch::Tensor& topk_idx,
-                         const OptionalTensor& topk_weights, int bucket, int expert_alignment,
-                         bool do_expand, bool do_handle_copy, const StreamOptions& streams) const {
+                         const OptionalTensor& topk_weights, int bucket, bool do_expand, bool do_handle_copy,
+                         const StreamOptions& streams) const {
     require_role(AFDRole::Attention);
     const auto& layout = options.layout;
     if (x.scalar_type() != layout.dtype or x.dim() != 2 or x.size(1) != layout.cols)
@@ -179,7 +179,7 @@ AFDBuffer::dispatch_send(const torch::Tensor& x, const OptionalTensor& sf, const
         throw std::invalid_argument("AFD scales must match the configured dispatch format and device");
 
     auto result = run_dispatch({.direction = adaptive::kSend, .layout = layout, .num_topk = config.shape.num_topk,
-                                .num_max_tokens_per_rank = bucket, .expert_alignment = expert_alignment,
+                                .num_max_tokens_per_rank = bucket, .expert_alignment = 1,
                                 .receive_sources = 0, .send_offset = send_offset(bucket), .streams = streams,
                                 .x = x, .topk_idx = topk_idx, .sf = packs, .topk_weights = topk_weights,
                                 .do_handle_copy = do_handle_copy, .do_expand = do_expand});

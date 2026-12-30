@@ -40,7 +40,6 @@ TOPK = 3
 EXPERTS_PER_FFN = 4
 ALIGNMENT = 4
 SCALE_BLOCK = 128
-OPTIONS = {"do_expand": True, "expert_alignment": ALIGNMENT}
 
 
 def inputs(ordinal, phase, fp8, device, empty_relay):
@@ -199,7 +198,6 @@ def check_compact(output, sources, rank, fp8):
 
 
 def run_case(buf, rank, fp8, device, group, empty_relay, expanded):
-    options = OPTIONS if expanded else {"do_expand": False, "expert_alignment": 1}
     records = {}
     attention = rank in ATTENTION
     ordinal = ATTENTION.index(rank) if attention else None
@@ -214,7 +212,7 @@ def run_case(buf, rank, fp8, device, group, empty_relay, expanded):
                 routes,
                 weights,
                 num_max_tokens_per_rank=BUCKET,
-                **options,
+                do_expand=expanded,
             )
             result, done = buf.combine_recv(handle)
             if done.event is not None:
@@ -224,7 +222,8 @@ def run_case(buf, rank, fp8, device, group, empty_relay, expanded):
             with_weights=True,
             do_cpu_sync=False,
             num_max_tokens_per_rank=BUCKET,
-            **options,
+            do_expand=expanded,
+            expert_alignment=ALIGNMENT if expanded else 1,
         )
         rows, scales = payload if fp8 else (payload, None)
         values = decode(rows, scales)

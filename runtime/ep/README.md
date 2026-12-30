@@ -178,8 +178,10 @@ The first combine immediately following dispatch can skip READY at any batch
 size. Consecutive combines and intervening barriers restore the handshake.
 
 The directional calls support the same stream and event controls as regular EP.
-Use `previous_event_before_epilogue` on receive calls. FFNs can accumulate
-per-expert counts and zero expanded padding through `dispatch_recv`.
+Use `previous_event_before_epilogue` on receive calls. Only FFNs set
+`expert_alignment` in `dispatch_recv`. It aligns per-expert counts in both
+layouts and pads the received rows in expanded mode. FFNs can also accumulate
+per-expert counts and zero expanded padding.
 
 Keep one exchange outstanding per buffer in both direct and hybrid modes.
 Submit the current exchange's combine before the next dispatch on each rank.

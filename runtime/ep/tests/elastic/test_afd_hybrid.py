@@ -64,7 +64,6 @@ def check_exchange(buf, rank, attention, ffn, width, cpu_sync, device):
         handle, event = buf.dispatch_send(
             x,
             routes,
-            expert_alignment=alignment,
             async_with_compute_stream=not cpu_sync,
         )
         if not cpu_sync:

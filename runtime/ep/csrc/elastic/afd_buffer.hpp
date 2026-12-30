@@ -25,8 +25,8 @@ public:
 
     std::tuple<HandleFields, OptionalEvent>
     dispatch_send(const torch::Tensor& x, const OptionalTensor& sf, const torch::Tensor& topk_idx,
-                  const OptionalTensor& topk_weights, int bucket, int expert_alignment,
-                  bool do_expand, bool do_handle_copy, const StreamOptions& streams) const;
+                  const OptionalTensor& topk_weights, int bucket, bool do_expand, bool do_handle_copy,
+                  const StreamOptions& streams) const;
     DispatchOutput dispatch_recv(bool with_weights, bool do_cpu_sync, bool do_expand, int bucket,
                                  int expert_alignment, const OptionalTensor& cumulative_local_expert_recv_stats,
                                  bool do_zero_padding, bool use_tma_aligned_col_major_sf, const StreamOptions& streams) const;

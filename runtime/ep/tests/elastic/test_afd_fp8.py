@@ -160,7 +160,6 @@ def run(rank):
                 ids,
                 weights,
                 num_max_tokens_per_rank=bucket,
-                expert_alignment=alignment,
             )
             assert handle.channel_linked_list.shape[0] == buf._afd_dispatch_channels()
             combined, _ = buf.combine_recv(handle)

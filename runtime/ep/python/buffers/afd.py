@@ -165,11 +165,9 @@ class _AFDBufferBase(_BufferBase):
         self._update_topology(active_ranks=active_ranks, rosters=(attention, ffn))
 
     def _resolve_dispatch_bucket(
-        self, bucket: Optional[int], expert_alignment: int, num_tokens: int = 0
+        self, bucket: Optional[int], num_tokens: int = 0
     ) -> int:
         bucket = self.num_max_tokens_per_rank if bucket is None else bucket
-        if expert_alignment <= 0:
-            raise ValueError("expert_alignment must be positive")
         if not 0 < bucket <= self.num_max_tokens_per_rank or num_tokens > bucket:
             raise ValueError("AFD token bucket outside configured capacity")
         return bucket
@@ -277,7 +275,6 @@ class AFDAttentionBuffer(_AFDBufferBase):
         topk_weights=None,
         *,
         num_max_tokens_per_rank=None,
-        expert_alignment: int = 1,
         do_expand=False,
         do_handle_copy: bool = True,
         previous_event: Optional[EventHandle] = None,
@@ -294,8 +291,6 @@ class AFDAttentionBuffer(_AFDBufferBase):
                 follow ascending FFN world-rank order. Use `-1` for no selection.
             topk_weights: optional `[num_tokens, num_topk]` routing weights with `torch.float`.
             num_max_tokens_per_rank: common per-rank capacity for this dispatch (defaults to the constructor value).
-            expert_alignment: align each expert's received token count to this value.
-                In compact mode only the per-expert counts and prefix sums are aligned.
             do_expand: for each token, use one row per selected expert (`True`) or one
                 per destination FFN rank (`False`). Match `dispatch_recv` on all FFN ranks.
                 `combine_recv` uses this setting from the handle to decide which replies to sum.
@@ -313,7 +308,7 @@ class AFDAttentionBuffer(_AFDBufferBase):
         check_torch_deterministic()
         x, sf = x if isinstance(x, tuple) else (x, None)
         bucket = self._resolve_dispatch_bucket(
-            num_max_tokens_per_rank, expert_alignment, x.size(0) if x.ndim else 0
+            num_max_tokens_per_rank, x.size(0) if x.ndim else 0
         )
         fields, event = self.runtime.dispatch_send(
             x,
@@ -321,16 +316,13 @@ class AFDAttentionBuffer(_AFDBufferBase):
             topk_idx,
             topk_weights,
             bucket,
-            expert_alignment,
             do_expand,
             do_handle_copy,
             _C._StreamOptions(
                 previous_event, None, async_with_compute_stream, allocate_on_comm_stream
             ),
         )
-        return EPHandle(do_expand, expert_alignment, bucket, *fields), EventOverlap(
-            event
-        )
+        return EPHandle(do_expand, 1, bucket, *fields), EventOverlap(event)
 
     def combine_recv(
         self,
@@ -523,9 +515,9 @@ class AFDFFNBuffer(_AFDBufferBase):
             event: the event after executing the kernel (valid only if `async_with_compute_stream` is set).
         """
         check_torch_deterministic()
-        bucket = self._resolve_dispatch_bucket(
-            num_max_tokens_per_rank, expert_alignment
-        )
+        if expert_alignment <= 0:
+            raise ValueError("expert_alignment must be positive")
+        bucket = self._resolve_dispatch_bucket(num_max_tokens_per_rank)
         result = self.runtime.dispatch_recv(
             with_weights,
             do_cpu_sync,

@@ -65,7 +65,6 @@ def check_afd_modes(buf, rank, workers, hidden, experts, fp8):
         column_major = fp8 and (mode.asynchronous != mode.before_epilogue)
         padding = mode.expand and (mode.allocate != mode.copy)
         alignment = 4 if padding or mode.previous else 1
-        options = dict(do_expand=mode.expand, expert_alignment=alignment)
         bias = (None, biases[0], biases)[mode.biases]
 
         def streams(receive=False):
@@ -99,11 +98,12 @@ def check_afd_modes(buf, rank, workers, hidden, experts, fp8):
                     payload,
                     ids,
                     weights if weighted else None,
+                    do_expand=mode.expand,
                     do_handle_copy=mode.copy,
-                    **options,
                     **streams(),
                 )
                 wait(event)
+                assert handle.expert_alignment == 1
                 assert (handle.topk_idx.data_ptr() != ids.data_ptr()) == mode.copy
                 if mode.copy:
                     # Reuse the caller's routes before combine reads the saved copy.
@@ -122,13 +122,15 @@ def check_afd_modes(buf, rank, workers, hidden, experts, fp8):
             payload, local_ids, w, handle, event = buf.dispatch_recv(
                 with_weights=weighted,
                 do_cpu_sync=sync,
+                do_expand=mode.expand,
+                expert_alignment=alignment,
                 cumulative_local_expert_recv_stats=stats,
                 do_zero_padding=padding,
                 use_tma_aligned_col_major_sf=column_major,
-                **options,
                 **streams(True),
             )
             wait(event)
+            assert handle.expert_alignment == alignment
             assert (w is not None) == weighted
             rows, scales = payload if fp8 else (payload, None)
             values = rows.float()
