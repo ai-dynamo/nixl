@@ -36,8 +36,20 @@ public:
     sglXfer(const nixl_meta_dlist_t &local,
             const nixl_meta_dlist_t &remote,
             size_t worker_id,
-            size_t start_idx,
-            size_t end_idx);
+            bool save_remote_md = false);
+
+    explicit sglXfer(size_t capacity, bool save_remote_md = false);
+
+    [[nodiscard]] nixlXferPrepResult
+    fill(const nixlXferDescs &descs, size_t worker_id);
+
+    void
+    bindRkeys(size_t worker_id, size_t offset, size_t count);
+
+    [[nodiscard]] size_t
+    size() const noexcept {
+        return size_;
+    }
 
     [[nodiscard]] const ucx_connection_ptr_t &
     conn() const noexcept {
@@ -45,28 +57,36 @@ public:
     }
 
     [[nodiscard]] nixl_status_t
-    post(nixl_xfer_op_t operation, nixlUcxEp &ep, nixlUcxReq &req) const;
+    post(nixl_xfer_op_t operation, nixlUcxEp &ep, nixlUcxReq &req, size_t offset, size_t count)
+        const;
+
+    // Adds the cost of every entry to `duration` and `err_margin`
+    [[nodiscard]] nixl_status_t
+    estimateCost(size_t worker_id,
+                 std::chrono::microseconds &duration,
+                 std::chrono::microseconds &err_margin,
+                 nixl_cost_t &method) const;
 
 private:
     [[nodiscard]] ucp_dt_local_sgl_t
-    localView() const noexcept {
+    localView(size_t offset) const noexcept {
         return {
             .field_mask = UCP_DT_LOCAL_SGL_FIELD_BUFFERS | UCP_DT_LOCAL_SGL_FIELD_LENGTHS |
                 UCP_DT_LOCAL_SGL_FIELD_MEMHS,
-            .buffers = localAddrs_,
-            .lengths = lengths_,
-            .memhs = memhs_,
+            .buffers = localAddrs_ + offset,
+            .lengths = lengths_ + offset,
+            .memhs = memhs_ + offset,
         };
     }
 
     [[nodiscard]] ucp_dt_remote_sgl_t
-    remoteView() const noexcept {
+    remoteView(size_t offset) const noexcept {
         return {
             .field_mask = UCP_DT_REMOTE_SGL_FIELD_REMOTE_ADDRS | UCP_DT_REMOTE_SGL_FIELD_LENGTHS |
                 UCP_DT_REMOTE_SGL_FIELD_RKEYS,
-            .remote_addrs = remoteAddrs_,
-            .lengths = lengths_,
-            .rkeys = rkeys_,
+            .remote_addrs = remoteAddrs_ + offset,
+            .lengths = lengths_ + offset,
+            .rkeys = rkeys_ + offset,
         };
     }
 
@@ -78,6 +98,7 @@ private:
     size_t *lengths_;
     ucp_mem_h *memhs_;
     ucp_rkey_h *rkeys_;
+    nixlUcxPublicMetadata **remoteMds_ = nullptr;
     size_t size_ = 0;
     ucx_connection_ptr_t conn_;
 };

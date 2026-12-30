@@ -19,12 +19,13 @@ UCX is the default transfer backend and is included automatically with the `pip 
 
 ### Build from Source
 
-NIXL is tested with UCX version 1.22.x.
+For completion monitors, use UCX `v1.24.x` with the
+[endpoint flush fix](https://github.com/openucx/ucx/pull/12571).
 
 ```bash
 git clone https://github.com/openucx/ucx.git
 cd ucx
-git checkout v1.22.x
+git checkout v1.24.x
 ./autogen.sh
 ./contrib/configure-release-mt       \
     --enable-shared                    \
@@ -52,9 +53,18 @@ See [Configuration](#configuration) for build options.
 
 ## Configuration
 
+UCX advertises `COMPLETION` when the progress thread is enabled
+(`enable_prog_thread=True` in Python, `useProgThread = true` in C++) and `device_proxy` is off.
+
 ### Environment Variables
 
 <Markdown src="/snippets/env-vars-ucx.mdx" />
+
+With SGL-capable headers, NIXL enables scatter-gather list (SGL) offload by
+default on UCX 1.24 and later. Older UCX releases use ordinary transfers.
+Development snapshots can report a future UCX version before implementing its
+SGL operations; use a released version or set `NIXL_PLUGIN_UCX_SGL_ENABLE=n` to
+disable SGL.
 
 ### UCX Tuning
 

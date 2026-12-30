@@ -112,6 +112,8 @@ python main.py sequential-ct-perftest ./matrices/metadata.yaml --verify-buffers 
 srun <params> python main.py sequential-ct-perftest ./matrices/metadata.yaml --verify-buffers --json-output-path ./results.json
 ```
 
+With `--verify-buffers`, each pattern waits for receivers to mark their chunks before senders start. Receivers check the data before the next pattern can reuse the buffer. The extra synchronization can affect latency and overlap. Leave verification off for performance measurements.
+
 ### Next Steps
 - [ ] Support more memory types
 

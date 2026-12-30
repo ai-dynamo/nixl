@@ -128,8 +128,16 @@ MC_FORCE_TCP=1 NIXL_MOONCAKE_IP_ADDR=127.0.0.1 ./bin/mooncake_backend_test --ski
 env -u UCX_NET_DEVICES gtest-parallel --workers=1 --serialize_test_cases ./bin/gtest -- --min-tcp-port="$min_gtest_port" --max-tcp-port="$max_gtest_port"
 ./bin/test_plugin
 
-# Redis unit tests
-./bin/unit --gtest_filter='redis*:redisPool*'
+# Redis and transforming backend selection unit tests
+./bin/unit --gtest_filter='redis*:redisPool*:transformingBackendSelectionTest*'
+
+# NVCOMP tests
+./bin/nvcomp_frame_test
+./bin/nvcomp_encode_test
+./bin/nvcomp_decode_test
+UCX_TLS=self,tcp,cuda_copy NIXL_PLUGIN_UCX_SGL_ENABLE=0 ./bin/nvcomp_agent_test
+./bin/nvcomp_engine_test --gtest_filter=-nvcompEngineTest.RepeatedConstructionReleasesDeviceMemory
+NIXL_NVCOMP_TEST_EXCLUSIVE_GPU=1 ./bin/nvcomp_engine_test --gtest_filter=nvcompEngineTest.RepeatedConstructionReleasesDeviceMemory
 
 # WQS plugin unit tests (injected client; need neither hugepages nor a WQS service). The test
 # binary is not installed, so run it from the build tree; libwqs_store.so (wqs_mock) is

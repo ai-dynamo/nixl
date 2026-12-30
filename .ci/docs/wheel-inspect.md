@@ -19,7 +19,7 @@ python3 .ci/scripts/wheel_inspect release-run \
 # A folder nixl-build-wheel published, against the latest earlier PyPI release
 ARTIFACTORY_USER=... ARTIFACTORY_TOKEN=... \
 python3 .ci/scripts/wheel_inspect release-run \
-    --candidate artifactory:https://artifactory.nvidia.com/artifactory/sw-nbu-swx-nixl-pypi-local/release/<ver>/<build> \
+    --candidate artifactory:https://il.artifactory.nvidia.com/artifactory/sw-nbu-swx-nixl-pypi-local/release/<ver>/<build> \
     --reference auto --out-dir /tmp/inspect --no-publish
 
 # Two directories already on disk
@@ -77,7 +77,8 @@ the README, and the UCX release string in `libucp`).
 | 5 | NIXL plugins bundled | PASS when the set is identical across the wheels of a CUDA line; additions and removals since the reference are listed |
 | 6 | UCX plugins bundled | same rule for the UCX modules |
 | 7 | Compressed wheel size | REVIEW: per wheel and total, with the members that moved by 1 MB or more |
-| 8 | Files added / removed / changed | REVIEW lists per file with the combinations it applies to; PASS only when nothing differs. Last, because its lists are long |
+| 8 | Files added / removed / changed | REVIEW lists per file with the combinations it applies to; PASS only when nothing differs |
+| 9 | NVCOMP plugin bundling | PASS when every CUDA 13 binary wheel has `libplugin_NVCOMP.so` under `nixl_cu13.libs/nixl/` with a dependency on `libnvcomp.so.6` and bundles no vendor runtime; SKIPPED without a CUDA 13 binary wheel |
 
 `PASS` and `FAIL` appear only where code can judge, `REVIEW` marks a list for a person, and
 `SKIPPED` names the missing input. Check 8 applies the rules the 1.4.1 audit learned the hard

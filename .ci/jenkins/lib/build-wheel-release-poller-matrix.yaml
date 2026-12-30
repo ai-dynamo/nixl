@@ -15,6 +15,8 @@
 # - Published check: a build folder under release/<ver>/ carrying the commit as
 #   a NIXL_SHA property. The wheel job stamps it only on SUCCESS, so a partial
 #   upload never reads as published - it deletes its own folder on failure.
+#   Checked on both Artifactory instances: a build publishes where its commit's
+#   own CI config points, which is the old one for releases cut before the move.
 # - In flight: a release/<ver>/.inflight/<sha8> reservation written here before
 #   triggering. The marker only appears when a build ends, so without this a
 #   build still running at the next poll would be triggered again.
@@ -27,17 +29,19 @@ job: nixl-build-wheel-release-poller
 
 timeout_minutes: 30
 
-registry_host: artifactory.nvidia.com
+registry_host: il.artifactory.nvidia.com
 
 credentials:
-  - credentialsId: 'svc-nixl-new-artifactory-token'
+  - credentialsId: 'svc-nixl-il-artifactory-token'
     usernameVariable: 'ARTIFACTORY_USER'
     passwordVariable: 'ARTIFACTORY_TOKEN'
+  - credentialsId: 'svc-nixl-new-artifactory-token'
+    usernameVariable: 'OLD_ARTIFACTORY_USER'
+    passwordVariable: 'OLD_ARTIFACTORY_TOKEN'
 
 kubernetes:
   cloud: il-ipp-blossom-prod
   namespace: nbu-swx-nixl
-  imagePullSecrets: "['artifactory-pull-secret']"
   limits: '{memory: 2Gi, cpu: 2000m}'
   requests: '{memory: 2Gi, cpu: 2000m}'
 
@@ -46,19 +50,20 @@ runs_on_dockers:
 
 env:
   # Releases older than this are not built. Anything newer is picked up
-  # automatically. 1.6.0 is the first branch carrying the install-path plugin
-  # build and the IL registries (#2231, #2342); release runs execute their own
-  # .ci/, so nothing older is buildable.
-  MIN_RELEASE: "1.6.0"
+  # automatically. release/1.6.0 is excluded because its wheel builds keep
+  # failing, and every poll would spawn another failing build.
+  MIN_RELEASE: "1.6.1"
   # Newest N commits to check per release branch.
   MAX_COMMITS: "10"
   NIXL_REPO_URL: "https://github.com/ai-dynamo/nixl.git"
   # The published check is a property query, so AQL needs the repo by name; the
   # URL is for writing .inflight reservations.
-  AQL_API_URL: "https://artifactory.nvidia.com/artifactory/api/search/aql"
+  AQL_API_URL: "https://il.artifactory.nvidia.com/artifactory/api/search/aql"
+  # Drop with its credential once artifactory.nvidia.com is retired.
+  OLD_AQL_API_URL: "https://artifactory.nvidia.com/artifactory/api/search/aql"
   WHEEL_REPO_NAME: "sw-nbu-swx-nixl-pypi-local"
-  WHEEL_REPO_URL: "https://artifactory.nvidia.com/artifactory/sw-nbu-swx-nixl-pypi-local"
-  WHEEL_REPO_API: "https://artifactory.nvidia.com/artifactory/api/storage/sw-nbu-swx-nixl-pypi-local"
+  WHEEL_REPO_URL: "https://il.artifactory.nvidia.com/artifactory/sw-nbu-swx-nixl-pypi-local"
+  WHEEL_REPO_API: "https://il.artifactory.nvidia.com/artifactory/api/storage/sw-nbu-swx-nixl-pypi-local"
   # One poll interval, so a build that died without publishing is retried on the
   # next cycle rather than needing the wheel job to release its reservation.
   RESERVE_TTL_MIN: "240"
@@ -66,7 +71,9 @@ env:
 
 steps:
   - name: Discover Missing Wheels
-    credentialsId: 'svc-nixl-new-artifactory-token'
+    credentialsId:
+      - 'svc-nixl-il-artifactory-token'
+      - 'svc-nixl-new-artifactory-token'
     parallel: false
     run: |
       # Writes triggers.txt for the next step.

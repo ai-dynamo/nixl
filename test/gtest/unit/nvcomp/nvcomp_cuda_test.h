@@ -14,16 +14,20 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#ifndef NIXL_SRC_CORE_TRACING_TRACE_CONTEXT_H
-#define NIXL_SRC_CORE_TRACING_TRACE_CONTEXT_H
 
-#include "../../plugins/tracing/core/trace_context.h"
+#ifndef NIXL_TEST_GTEST_UNIT_NVCOMP_NVCOMP_CUDA_TEST_H
+#define NIXL_TEST_GTEST_UNIT_NVCOMP_NVCOMP_CUDA_TEST_H
 
-namespace nixl::trace {
+#include <cuda_runtime_api.h>
 
-[[nodiscard]] TraceContext
-generateTraceContext(double sample_ratio = 0.0);
+namespace nixl::nvcomp::test {
 
-} // namespace nixl::trace
+constexpr bool
+cudaDeviceUnavailable(cudaError_t status, int count) {
+    return status == cudaErrorInsufficientDriver || status == cudaErrorNoDevice ||
+        (status == cudaSuccess && count == 0);
+}
 
-#endif // NIXL_SRC_CORE_TRACING_TRACE_CONTEXT_H
+} // namespace nixl::nvcomp::test
+
+#endif

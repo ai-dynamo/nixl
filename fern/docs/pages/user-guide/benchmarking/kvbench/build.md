@@ -12,7 +12,7 @@ KVBench requires Python 3.12 or later. For GPU-accelerated benchmarks, PyTorch i
 
 KVBench is included in the NIXLBench Docker container. See [Building NIXLBench](/nixl/user-guide/benchmarking-nixl/nixl-bench/building-nixl-bench) for Docker build and setup instructions.
 
-After building the container, KVBench is available at `/workspace/benchmark/kvbench/` inside the container.
+After building the container, KVBench is available at `/workspace/nixl/benchmark/kvbench/` inside the container.
 
 </Tab>
 <Tab title="Python venv">
@@ -26,7 +26,10 @@ python3 -m venv venv
 source venv/bin/activate
 pip install uv
 uv sync --active
+export PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python
 ```
+
+The export matches the Docker image's configuration and allows the `etcd3` client used by `sequential-ct-perftest` to work with newer protobuf releases.
 
 Verify the installation:
 

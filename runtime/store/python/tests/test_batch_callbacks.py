@@ -164,6 +164,32 @@ def test_partial_callback_failure_keeps_order_and_destination_state(
         store.close()
 
 
+def test_copy_callback_failure_in_batch(peer_factory, cpu_copy):
+    peer = peer_factory()
+    store = ns.Connector.connect(peer.socket, b"tenant")
+
+    def copy(dst, src, size):
+        if ctypes.string_at(src.ptr, size) == b"middle":
+            ctypes.memmove(dst.ptr, src.ptr, 2)
+            raise ValueError("partial copy")
+        return cpu_copy(dst, src, size)
+
+    try:
+        items = [
+            ns.PutItem(b"a", b"left"),
+            ns.PutItem(b"b", b"middle"),
+            ns.PutItem(b"c", b"right"),
+        ]
+        results = store.upsert_many(items, copy=copy)
+        assert [v.status for v in results] == [
+            ns.Status.COMPLETED,
+            ns.Status.COPY_FAILED,
+            ns.Status.COMPLETED,
+        ]
+    finally:
+        store.close()
+
+
 def test_noncallable_batch_copy_does_not_submit(peer_factory):
     peer = peer_factory()
     store = ns.Connector.connect(peer.socket, b"tenant")
