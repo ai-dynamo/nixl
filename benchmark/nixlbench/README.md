@@ -650,7 +650,7 @@ devices can differ between the initiator and target processes.
 --device_list LIST         # Comma-separated device names, or all (default: all)
 --asio_address IP          # Initiator (rank 0 listener) ASIO TCP IP address used by both instances (default: 127.0.0.1)
 --asio_port PORT           # ASIO TCP port used by both two-node instances (default: 12345)
---asio_recv_timeout_s SEC  # Seconds an ASIO instance waits for each message from the other, including before the peer connects; the connection itself must complete within a fixed 25 s (default: 15)
+--asio_recv_timeout_s SEC  # Seconds an ASIO instance waits for each message from the other; connection setup has a separate fixed timeout (default: 15)
 --etcd_endpoints URL       # ETCD server URL when using --runtime_type ETCD
 --etcd_barrier_poll_ms MS  # Interval at which the ETCD runtime polls a barrier, in ms, 1 to 3000 (default: 3000)
 --etcd_msg_poll_ms MS      # Interval at which the ETCD runtime polls for a message or its acknowledgment, in ms, 1 to 3000 (default: 3000)

@@ -60,7 +60,7 @@ nixlbench --runtime_type ASIO \
   --mode SG
 ```
 
-`--mode SG` is the default and assigns one GPU to each process. Then run the same command on the target host; it connects to the listener automatically as rank 1.
+`--mode SG` is the default and assigns one GPU to each process. Once the initiator is listening, run the same command on the target host; it connects automatically as rank 1.
 
 To have the two processes each drive multiple GPUs, use `--mode MG` and set the device counts. For example, to use four GPUs in each process:
 
