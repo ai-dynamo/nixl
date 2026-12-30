@@ -170,9 +170,9 @@ Correct only the descriptor, synchronization, notification, overlap, or
 metadata handling identified by [Check 5](#check-5-was-the-data-correct).
 Change the backend or transport only when Check 5 attributes the fault there.
 
-If the real workload uses the intended path correctly but remains slow, hand
-off to the `nixl-performance` skill; this reference does not prescribe
-general performance tuning.
+If the real workload uses the intended path correctly but remains slow, this
+reference does not prescribe general performance tuning without bottleneck
+evidence.
 
 ## Verify if possible
 
