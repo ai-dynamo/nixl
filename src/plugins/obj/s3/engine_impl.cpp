@@ -128,7 +128,9 @@ DefaultObjEngineImpl::DefaultObjEngineImpl(const nixlBackendInitParams *init_par
 }
 
 DefaultObjEngineImpl::~DefaultObjEngineImpl() {
-    if (s3Client_) s3Client_->disableRequestProcessing();
+    if (s3Client_) {
+        s3Client_->disableRequestProcessing();
+    }
     executor_->WaitUntilStopped();
 }
 
