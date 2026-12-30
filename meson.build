@@ -650,6 +650,18 @@ endif
 if absl_use_subproject
   message('System Abseil missing required components or fallback forced; using subproject')
   abseil_proj = subproject('abseil-cpp')
+
+  absl_has_tracing = false
+  foreach absl_base_source : abseil_proj.get_variable('absl_base_sources')
+    absl_has_tracing = absl_has_tracing or fs.name(absl_base_source) == 'tracing.cc'
+  endforeach
+  if not absl_has_tracing
+    error('Bundled Abseil is missing tracing.cc. Run these from the repository root:\n' +
+          '  meson subprojects update --reset abseil-cpp\n' +
+          '  meson setup --reconfigure build\n' +
+          'Replace "build" with your existing Meson build directory.')
+  endif
+
   # The subproject only builds static archives. Each NIXL shared library linking
   # them would carry its own copy of Abseil's global state (e.g. the Mutex
   # deadlock detection graph), and the copies corrupt each other at runtime.
