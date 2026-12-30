@@ -29,7 +29,7 @@ runs on-demand (`workflow_dispatch`, a PR comment, or a cron schedule).
 | `nixl-ci-build-llm-container` | Jenkins (standalone) | Manual only | No — never runs as part of PR CI |
 | `nixl-ci-test-llm-container` | Jenkins (standalone) | Manual, or chained from `build-llm-container` via `RUN_TEST` | No — never runs as part of PR CI |
 | `nixl-ci-cleanup-artifacts` | Jenkins (standalone) | Daily cron (6 AM) + manual | No — never runs as part of PR CI |
-| `nixl-ci-queue-monitor` | Jenkins (standalone) | Hourly cron + manual | No — never runs as part of PR CI |
+| `nixl-ci-queue-monitor` | Jenkins (standalone) | Every 10 minutes + manual | No — never runs as part of PR CI |
 | `nixl-ci-nightly` | Jenkins (standalone) | Nightly cron (`H 0`) + manual | No — orchestrates the nightly UCX-`master` run of the 5 GPU jobs |
 
 > **Note on Jenkins jobs:** `proj-jjb.yaml` defines 20 Jenkins jobs: the
@@ -262,12 +262,13 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
 - **Automatic on every PR:** No — standalone/scheduled + manual only.
 
 ### `nixl-ci-queue-monitor` (standalone)
-- **Trigger:** Hourly (`H * * * *`), or manual run.
-- **What it does:** Reads the dlcluster queue (`squeue` over SSH as `svc-nixl`) and mails the Teams channel about CI builds whose allocation has been pending for 3 hours or more (`QUEUE_ALERT_AFTER`, in seconds). Only the oldest pending allocation per build is shown. The mail lists the pull request, the build, the partition, the wait, the pending reason and the queue position (place among the pending jobs of the partition, by Slurm priority).
+- **Trigger:** Every 10 minutes (`H/10 * * * *`), or manual run.
+- **Orphaned allocations:** A hard-killed build never runs its `pipeline_stop`, so its Slurm allocation would hold the nodes until `--time`. The monitor lists the `svc-nixl` allocations, pending and running, on dlcluster (SSH) and on the `mizu` and `kaze` partitions (`scctl`), and cancels the ones whose Jenkins build is over. A build counts as over only after its own cleanup, so the monitor never races it. An allocation is logged and left alone when its name is not a CI job name, Jenkins does not know the build, or it was not submitted while that build ran. Turn off `CANCEL_ORPHANS` to only list them.
+- **Queue alert:** Reads the dlcluster queue (`squeue` over SSH as `svc-nixl`) and mails the Teams channel about CI builds whose allocation has been pending for 3 hours or more (`QUEUE_ALERT_AFTER`, in seconds). Only the oldest pending allocation per build is shown. The mail lists the pull request, the build, the partition, the wait, the pending reason and the queue position (place among the pending jobs of the partition, by Slurm priority).
 - **Build and pull request:** The build comes from the Slurm job name (see [Slurm job naming](#slurm-job-naming); the `<variant>` values are listed in `ALLOCATION_LABELS`). The pull request comes from the `githubData` parameter of that Jenkins build, so a non-PR build is listed without one.
 - **Once per build:** The last 1000 reported builds are kept in `/mnt/pvc/<job>/reported-builds.txt`. The file is updated only after the mail went out, so a failed mail is retried on the next run.
-- **Recipient:** The Jenkins secret text `nixl-queue-alert-mail-to` holds the Teams channel address; the channel's email settings must accept the `nvidia.com` domain, not only team members. `ALERT_MAIL_TO` replaces it for a test run, which records nothing. A failure of the monitor itself is mailed to `MAIL_TO`.
-- **Matrix:** `.ci/jenkins/lib/slurm-queue-monitor-matrix.yaml` renders the mail; the scan is `.ci/scripts/slurm-queue-monitor.py` (`--dry-run` prints the late builds only).
+- **Recipient:** The Jenkins secret text `nixl-queue-alert-mail-to` holds the Teams channel address; the channel's email settings must accept the `nvidia.com` domain, not only team members. `ALERT_MAIL_TO` replaces it for a test run, which records nothing. A failure of the monitor itself is mailed to `MAIL_TO`, once until the next green run.
+- **Matrix:** `.ci/jenkins/lib/slurm-queue-monitor-matrix.yaml` cancels the orphans and renders the mail; the scan is `.ci/scripts/slurm-queue-monitor.py` (`--dry-run` prints the late builds only, `--scctl` lists the scctl allocations).
 - **Automatic on every PR:** No — standalone/scheduled + manual only.
 
 ### `nixl-ci-test-llm-container` (standalone)
@@ -517,7 +518,7 @@ While a dlcluster allocation waits, it reports to the PR every hour (`queueRepor
 
 When changing `SLURM_IMMEDIATE_TIMEOUT`, change `timeout_minutes` by the same amount.
 
-[`nixl-ci-queue-monitor`](#nixl-ci-queue-monitor-standalone) reports dlcluster allocations pending for 3 hours or more.
+[`nixl-ci-queue-monitor`](#nixl-ci-queue-monitor-standalone) reports dlcluster allocations pending for 3 hours or more, and cancels the allocations of builds that are over.
 
 ## Slurm container image sync
 

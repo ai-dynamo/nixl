@@ -1,6 +1,9 @@
-# Slurm queue monitor. Every hour, mails the Teams channel about CI builds
-# whose dlcluster allocation has been pending for QUEUE_ALERT_AFTER seconds or
-# more (a job parameter, 3 hours by default), once per build.
+# Slurm queue monitor. Every 10 minutes:
+# - cancels the Slurm allocations, on dlcluster and the scctl clusters, whose
+#   Jenkins build is over: a hard-killed build never runs its own cleanup
+# - mails the Teams channel about CI builds whose dlcluster allocation has been
+#   pending for QUEUE_ALERT_AFTER seconds or more (a job parameter, 3 hours by
+#   default), once per build
 ---
 job: nixl-ci-queue-monitor
 
@@ -17,6 +20,7 @@ runs_on_dockers:
 
 credentials:
   - {credentialsId: 'svc-nixl-ssh_key', type: 'sshUserPrivateKey', keyFileVariable: 'SSH_KEY_FILE'}
+  - {credentialsId: 'svc-nixl-scctl', usernameVariable: 'SCCTL_USER', passwordVariable: 'SCCTL_PASSWORD'}
 
 pvc_volumes:
   - {claimName: nbu-swx-nixl-pvc, mountPath: /mnt/pvc, readOnly: false}
@@ -29,12 +33,59 @@ env:
   # The builds already reported (the last 1000).
   STATE_FILE: "/mnt/pvc/${JOB_BASE_NAME}/reported-builds.txt"
   MAIL_FROM: "jenkins@nvidia.com"
+  # Keep in sync with Dockerfile.slurm_helper.
+  SCCTL_URL: "https://artifactory.nvidia.com/artifactory/sw-swx-lab-infra-generic-local/scctl/v0.14.1/scctl-linux-amd64"
 
 steps:
   - name: Scan the Slurm queue
     credentialsId: 'svc-nixl-ssh_key'
     run: |
       .ci/scripts/slurm-queue-monitor.py
+
+  # A failure here must not stop the dlcluster cleanup or the alert; the next step reports it.
+  - name: List the scctl allocations
+    credentialsId: 'svc-nixl-scctl'
+    run: |
+      { curl -fsSL -m 60 --retry 5 -o /usr/local/bin/scctl "${SCCTL_URL}" &&
+        chmod +x /usr/local/bin/scctl &&
+        timeout 120 .ci/scripts/slurm-queue-monitor.py --scctl > scctl.tsv &&
+        cat scctl.tsv >> allocations.tsv; } || touch scctl.failed
+
+  - name: Cancel orphaned allocations
+    shell: action
+    module: groovy
+    run: |
+      def clusters = [
+          dlcluster: [headNode: env.SLURM_HEAD_NODE, headUser: env.SLURM_HEAD_USER, credentialsId: 'svc-nixl-ssh_key'],
+          scctl: [headNode: 'scctl', credentialsId: 'svc-nixl-scctl']
+      ]
+      // 'running', 'orphan', or why the allocation is left alone.
+      def check = { job, number, submitted ->
+          def build = Jenkins.instance.getItemByFullName(job)?.getBuildByNumber(number as int)
+          if (!build) return 'unknown build'
+          if (build.isBuilding()) return 'running'
+          // A copy of the job elsewhere uses the same names: the submit time must fit this build.
+          long at = (submitted as long) * 1000
+          long slack = 300000
+          long start = build.getStartTimeInMillis()
+          return at >= start - slack && at <= start + build.getDuration() + slack ? 'orphan' : 'not from this build'
+      }
+      def failed = fileExists('scctl.failed')
+      if (failed) echo 'Could not list the scctl allocations.'
+      for (row in readFile('allocations.tsv').readLines()) {
+          def (cluster, jobId, state, submitted, job, number) = row.split('\t').toList()
+          def verdict = check(job, number, submitted)
+          echo "${cluster} job ${jobId} (${state}) of ${job} #${number}: ${verdict}"
+          if (verdict != 'orphan' || !params.CANCEL_ORPHANS) continue
+          try {
+              slurm.stop(clusters[cluster] + [jobId: jobId])
+          } catch (hudson.AbortException err) {
+              echo "Could not cancel ${cluster} job ${jobId}: ${err.message}"
+              failed = true
+          }
+      }
+      // Not error(): the alert below must still go out.
+      if (failed) currentBuild.result = 'FAILURE'
 
   - name: Send the alert
     shell: action
@@ -91,14 +142,14 @@ steps:
 
 taskName: '${name}'
 
-# Mail the unattended monitor only when it fails.
+# Mail the unattended monitor only when it starts to fail, not on every failed run.
 pipeline_stop:
   shell: action
   module: groovy
   containerSelector: "{name: 'monitor'}"
   run: |
     def jobStatus = currentBuild.result ?: 'SUCCESS'
-    if (jobStatus != 'SUCCESS' && params.MAIL_TO) {
+    if (jobStatus != 'SUCCESS' && jobStatus != currentBuild.previousBuild?.result && params.MAIL_TO) {
         mail(from: env.MAIL_FROM, to: params.MAIL_TO,
              subject: "Job '${env.JOB_NAME} [${env.BUILD_NUMBER}]' - ${jobStatus}",
              body: "${env.BUILD_URL}console")

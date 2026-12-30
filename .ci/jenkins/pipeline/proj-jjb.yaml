@@ -1345,7 +1345,8 @@
                     parent-credentials: true
         script-path: "{jjb_jenkinsfile}"  # Path to Jenkinsfile that defines the build steps
 
-# Slurm queue monitor: mail about CI builds waiting long for a dlcluster slot.
+# Slurm queue monitor: cancel the allocations of finished builds, and mail about
+# CI builds waiting long for a dlcluster slot.
 - job-template:
     name: "{jjb_proj}-queue-monitor"
     folder: "Devops"
@@ -1353,7 +1354,7 @@
     properties:
       - build-discarder:
           days-to-keep: 14
-          num-to-keep: 336    # Hourly - two weeks of runs
+          num-to-keep: 1008    # Every 10 minutes - a week of runs
       - inject:
           keep-system-variables: true
           properties-content: |
@@ -1361,14 +1362,19 @@
             conf_file=.ci/jenkins/lib/slurm-queue-monitor-matrix.yaml
     description: >
       <b>NIXL CI Slurm queue monitor</b><br/>
+      • Cancels Slurm allocations left behind by finished (hard-killed) CI builds<br/>
       • Mails the Teams channel about CI builds waiting 3 hours or more for a dlcluster slot,
       once per build<br/>
       • <i>Do NOT edit this job through the Jenkins GUI &mdash; managed by Jenkins Job Builder.</i>
     concurrent: false    # Overlapping runs would report the same build twice
     sandbox: true
     triggers:
-      - timed: "H * * * *"
+      - timed: "H/10 * * * *"
     parameters:
+      - bool:
+          name: "CANCEL_ORPHANS"
+          default: true
+          description: "Cancel the allocations of finished builds. Off = only list them in the log."
       - string:
           name: "QUEUE_ALERT_AFTER"
           default: "10800"
