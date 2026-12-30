@@ -103,6 +103,9 @@ unit_depends = [mock_backend_plugin]
 if nixl_trace_enabled
     unit_depends += [trace_recorder_plugin, trace_core_test_plugin]
 endif
+if nixl_trace_nvtx_enabled
+    unit_depends += [trace_nvtx_plugin, trace_core_plugin]
+endif
 
 test('unit', unit_test_exe,
      depends: unit_depends)

@@ -203,6 +203,9 @@ if nixl_trace_enabled
         mock_stale_trace_core_plugin,
     ]
 endif
+if nixl_trace_nvtx_enabled
+    gtest_depends += [trace_nvtx_plugin]
+endif
 if is_variable('prometheus_mp_exporter_plugin')
     gtest_depends += [prometheus_mp_exporter_plugin]
 endif

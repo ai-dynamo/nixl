@@ -183,15 +183,12 @@ namespace agent {
             if (nvtxPluginAvailable_) {
                 return;
             }
-            const std::filesystem::path nvtx_dir =
-                std::filesystem::path(BUILD_DIR) / "src/plugins/tracing/nvtx";
-            const std::filesystem::path core_dir =
-                std::filesystem::path(BUILD_DIR) / "src/plugins/tracing/core";
-            nvtxPluginAvailable_ = std::filesystem::exists(nvtx_dir / "libtrace_backend_nvtx.so") &&
-                std::filesystem::exists(core_dir / "libtrace_core.so");
+            const std::string dir = std::string(BUILD_DIR) + "/src/plugins/tracing/nvtx";
+            nvtxPluginAvailable_ = std::filesystem::exists(dir);
             if (nvtxPluginAvailable_) {
-                nixlPluginManager::getInstance().addPluginDirectory(nvtx_dir.string());
-                nixlPluginManager::getInstance().addPluginDirectory(core_dir.string());
+                nixlPluginManager::getInstance().addPluginDirectory(dir);
+                nixlPluginManager::getInstance().addPluginDirectory(std::string(BUILD_DIR) +
+                                                                    "/src/plugins/tracing/core");
             }
         }
 
