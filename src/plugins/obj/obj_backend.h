@@ -85,6 +85,10 @@ public:
      */
     virtual void
     checkObjectExistsAsync(std::string_view key, check_object_callback_t callback) = 0;
+
+    /** Stop retrying requests, so that a running one ends after its current attempt. */
+    virtual void
+    disableRequestProcessing() {}
 };
 
 /**

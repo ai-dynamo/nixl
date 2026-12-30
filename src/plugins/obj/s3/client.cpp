@@ -183,3 +183,8 @@ awsS3Client::checkObjectExistsAsync(std::string_view key, check_object_callback_
         },
         nullptr);
 }
+
+void
+awsS3Client::disableRequestProcessing() {
+    s3Client_->DisableRequestProcessing();
+}
