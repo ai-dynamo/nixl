@@ -690,7 +690,7 @@ TEST_F(operationsAgentTest, ActiveReleasePreservesSinglePostRequest) {
             ASSERT_EQ(events.size(), 1u);
             EXPECT_EQ(events.front().index, 0u);
             EXPECT_EQ(events.front().status, NIXL_SUCCESS);
-            EXPECT_TRUE(std::holds_alternative<std::monostate>(events.front().data));
+            EXPECT_FALSE(events.front().bytes);
         }
         EXPECT_EQ(operations.postXferReq(request), NIXL_ERR_NOT_ALLOWED);
         ASSERT_EQ(operations.releaseXferReq(request), NIXL_SUCCESS);
@@ -710,6 +710,7 @@ TEST_F(operationsAgentTest, PlainEventsWaitForTheWholeRequest) {
     nixl_status_t status = NIXL_ERR_NOT_POSTED;
     bool single_pair = false;
     size_t event_queries = 0;
+    ON_CALL(mock, capabilities()).WillByDefault(Return(nixl_backend_capability_t::XFER_EVENTS));
     ON_CALL(mock, supportsRemote()).WillByDefault(Return(false));
     ON_CALL(mock, registerMem(_, _, _)).WillByDefault([&](const auto &, auto, auto *&out) {
         out = &registration_md;
@@ -736,7 +737,7 @@ TEST_F(operationsAgentTest, PlainEventsWaitForTheWholeRequest) {
             events.push_back({1, NIXL_SUCCESS});
             return NIXL_SUCCESS;
         }
-        return NIXL_IN_PROG_WITH_ERR;
+        return NIXL_IN_PROG;
     });
     EXPECT_CALL(mock, releaseReqH(&request_md)).Times(5);
 
@@ -801,7 +802,7 @@ TEST_F(operationsAgentTest, PlainEventsWaitForTheWholeRequest) {
                 for (size_t i = 0; i < 2; ++i) {
                     EXPECT_EQ(events[i + 1].index, i);
                     EXPECT_EQ(events[i + 1].status, NIXL_SUCCESS);
-                    EXPECT_TRUE(std::holds_alternative<std::monostate>(events[i + 1].data));
+                    EXPECT_FALSE(events[i + 1].bytes);
                 }
             }
             ASSERT_EQ(operations.releaseXferReq(request), NIXL_SUCCESS);

@@ -54,9 +54,7 @@ void
 expectStorageBytes(const nixl_xfer_entry_event_t &event, size_t index, size_t bytes) {
     EXPECT_EQ(event.index, index);
     EXPECT_EQ(event.status, NIXL_SUCCESS);
-    const auto *size = std::get_if<xferEntryEventDataCompression>(&event.data);
-    ASSERT_NE(size, nullptr);
-    EXPECT_EQ(size->compressedSize, bytes);
+    EXPECT_EQ(event.bytes, bytes);
 }
 
 struct recordedStorageTransfer {
@@ -1876,7 +1874,7 @@ TEST_F(operationsStorageTest, RejectsMalformedHeadersBeforeReadingPayload) {
         ASSERT_EQ(events.size(), 1u);
         EXPECT_EQ(events.front().index, 0u);
         EXPECT_EQ(events.front().status, NIXL_ERR_INVALID_PARAM);
-        EXPECT_TRUE(std::holds_alternative<std::monostate>(events.front().data));
+        EXPECT_FALSE(events.front().bytes);
         EXPECT_EQ(sender_.operations->releaseXferReq(request), NIXL_SUCCESS);
         ASSERT_EQ(senderTransport_.transfers.size(), 1u);
         EXPECT_EQ(senderTransport_.transfers[0].bytes, storage_header_bytes);

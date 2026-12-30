@@ -106,8 +106,7 @@ public:
 
     nixl_status_t
     pollEncode(nixl_xfer_entry_events_t &events) {
-        const auto status = agent_.getXferStatus(handle_, events);
-        return status == NIXL_IN_PROG_WITH_ERR ? NIXL_IN_PROG : status;
+        return agent_.getXferStatus(handle_, events);
     }
 
     nixl_status_t

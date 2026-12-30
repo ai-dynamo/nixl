@@ -103,9 +103,7 @@ TEST_F(operationsWriteTest, WaitsForDecodeAndRetriesDecodeAfterMixedChunks) {
         const auto &event = events[i + 1];
         EXPECT_EQ(event.index, i);
         EXPECT_EQ(event.status, NIXL_SUCCESS);
-        const auto *size = std::get_if<xferEntryEventDataCompression>(&event.data);
-        ASSERT_NE(size, nullptr);
-        EXPECT_EQ(size->compressedSize, expected_sizes[i]);
+        EXPECT_EQ(event.bytes, expected_sizes[i]);
     }
     EXPECT_EQ(sender_.operations->getXferStatus(request, events), NIXL_SUCCESS);
     EXPECT_EQ(events.size(), expected_sizes.size() + 1);
@@ -705,9 +703,7 @@ TEST_F(operationsWriteTest, PreparedSelfWritePreservesAdjacentPairs) {
         for (size_t i = 0; i < events.size(); ++i) {
             EXPECT_EQ(events[i].index, i);
             EXPECT_EQ(events[i].status, NIXL_SUCCESS);
-            const auto *size = std::get_if<xferEntryEventDataCompression>(&events[i].data);
-            ASSERT_NE(size, nullptr);
-            EXPECT_EQ(size->compressedSize, selected[i] == 0 ? 2u : block_bytes);
+            EXPECT_EQ(events[i].bytes, selected[i] == 0 ? 2u : block_bytes);
         }
         EXPECT_EQ(sender_.operations->releaseXferReq(request), NIXL_SUCCESS);
 
@@ -1150,9 +1146,7 @@ TEST_F(operationsWriteTest, UcxNvcompWrite) {
     ASSERT_EQ(events.size(), 1u);
     EXPECT_EQ(events.front().index, 0u);
     EXPECT_EQ(events.front().status, NIXL_SUCCESS);
-    const auto *size = std::get_if<xferEntryEventDataCompression>(&events.front().data);
-    ASSERT_NE(size, nullptr);
-    EXPECT_EQ(size->compressedSize, telemetry.totalBytes);
+    EXPECT_EQ(events.front().bytes, telemetry.totalBytes);
     ASSERT_EQ(sender_.operations->releaseXferReq(request), NIXL_SUCCESS);
 
     std::vector<uint8_t> output(bytes);

@@ -240,8 +240,8 @@ encodedExtent(const nixl_xfer_entry_events_t &events, size_t capacity) {
     if (events.size() != 1 || events.front().index != 0 || events.front().status != NIXL_SUCCESS) {
         return 0;
     }
-    const auto *compression = std::get_if<xferEntryEventDataCompression>(&events.front().data);
-    return compression && compression->compressedSize <= capacity ? compression->compressedSize : 0;
+    const size_t bytes = events.front().bytes.value_or(0);
+    return bytes <= capacity ? bytes : 0;
 }
 
 } // namespace nixlOperations

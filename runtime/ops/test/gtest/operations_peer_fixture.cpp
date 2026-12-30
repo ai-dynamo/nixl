@@ -311,9 +311,7 @@ operationsPeerTest::checkMixedChunkDescriptors(nixl_xfer_op_t op) {
     for (size_t i = 0; i < events.size(); ++i) {
         EXPECT_EQ(events[i].index, i);
         EXPECT_EQ(events[i].status, NIXL_SUCCESS);
-        const auto *size = std::get_if<xferEntryEventDataCompression>(&events[i].data);
-        ASSERT_NE(size, nullptr);
-        EXPECT_EQ(size->compressedSize, expected_sizes[i]);
+        EXPECT_EQ(events[i].bytes, expected_sizes[i]);
     }
     EXPECT_EQ(sender_.operations->getXferStatus(request, events), NIXL_SUCCESS);
     EXPECT_EQ(events.size(), expected_sizes.size());
@@ -345,7 +343,7 @@ operationsPeerTest::checkMixedChunkDescriptors(nixl_xfer_op_t op) {
     ASSERT_EQ(events.size(), 1u);
     EXPECT_EQ(events.front().index, 0u);
     EXPECT_EQ(events.front().status, NIXL_ERR_BACKEND);
-    EXPECT_TRUE(std::holds_alternative<std::monostate>(events.front().data));
+    EXPECT_FALSE(events.front().bytes);
     EXPECT_EQ(sender_.operations->releaseXferReq(request), NIXL_SUCCESS);
 }
 

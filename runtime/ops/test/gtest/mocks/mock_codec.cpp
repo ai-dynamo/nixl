@@ -196,8 +196,7 @@ namespace {
                 if (request.trackFlags & flag) {
                     nixl_xfer_entry_event_t event{0, status};
                     if (status == NIXL_SUCCESS && request.op == NIXL_WRITE) {
-                        event.data = xferEntryEventDataCompression{
-                            control_.reportedEncodedBytes.value_or(request.bytes)};
+                        event.bytes = control_.reportedEncodedBytes.value_or(request.bytes);
                     }
                     events.push_back(event);
                 }

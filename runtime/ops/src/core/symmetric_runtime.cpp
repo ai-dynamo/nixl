@@ -123,9 +123,7 @@ symmetricRequest::appendEvents(nixl_status_t status, nixl_xfer_entry_events_t &e
 
     if (status == NIXL_SUCCESS) {
         while (nextEvent < pairResults.size()) {
-            events.push_back({nextEvent,
-                              NIXL_SUCCESS,
-                              xferEntryEventDataCompression{pairResults[nextEvent].wireBytes}});
+            events.push_back({nextEvent, NIXL_SUCCESS, pairResults[nextEvent].wireBytes});
             ++nextEvent;
         }
     } else if (status != NIXL_IN_PROG && status != NIXL_ERR_NOT_POSTED &&

@@ -43,7 +43,8 @@ Poll `getXferStatus` to completion before releasing a posted request. Plain
 requests use the core agent's telemetry setting.
 
 The default `nixl::ops::op_xfer_t{}` lets the core merge adjacent pairs in an untracked
-plain prepared transfer. Tracked requests preserve their original pairs.
+plain prepared transfer. Tracked requests preserve their original pairs if the
+transport backend reports indexed events (`XFER_EVENTS`).
 Use `nixl::ops::op_xfer_t{.skipDescMerge = true}` to preserve pairs without tracking.
 For a successful plain UCX transfer, scalar `getXferStatus` returns `NIXL_SUCCESS`.
 The tracked event overload returns `NIXL_ERR_NOT_SUPPORTED` because UCX does not

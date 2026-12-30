@@ -230,8 +230,7 @@ storageRequest::appendEvents(nixl_status_t status, nixl_xfer_entry_events_t &out
     }
     if (status == NIXL_SUCCESS) {
         while (nextEvent < pairWireBytes.size()) {
-            out.push_back(
-                {nextEvent, NIXL_SUCCESS, xferEntryEventDataCompression{pairWireBytes[nextEvent]}});
+            out.push_back({nextEvent, NIXL_SUCCESS, pairWireBytes[nextEvent]});
             ++nextEvent;
         }
     } else if (status != NIXL_IN_PROG && status != NIXL_ERR_NOT_POSTED &&
