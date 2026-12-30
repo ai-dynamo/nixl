@@ -337,13 +337,19 @@ public:
         SetAndRestore,
     };
 
+    /** No rail: progressActiveRails() progresses every active rail */
+    static constexpr size_t kNoRail = static_cast<size_t>(-1);
+
     /** Process completions on active rails only (optimized for CPU overhead)
      * @param cuda_device  see ProgressCudaDevice. Same-host RMA through the shm peer provider
      *                     runs CUDA IPC copies inside CQ progress, on the current CUDA device.
+     * @param skip_rail    a rail not to progress (kNoRail for none): the EAGAIN retry of a
+     *                     direct post progresses its own rail separately (see
+     *                     nixlLibfabricRail::progressForRetry()).
      * @return NIXL_SUCCESS if completions processed, NIXL_IN_PROG if none, error on failure
      */
     nixl_status_t
-    progressActiveRails(ProgressCudaDevice cuda_device);
+    progressActiveRails(ProgressCudaDevice cuda_device, size_t skip_rail = kNoRail);
 
     /** Validate that all rails are properly initialized
      * @return NIXL_SUCCESS if all rails initialized, error code otherwise

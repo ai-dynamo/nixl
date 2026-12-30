@@ -54,6 +54,8 @@
 
 // Retry configuration constants
 #define NIXL_LIBFABRIC_LOG_INTERVAL_ATTEMPTS 100 // Log every N attempts to avoid spam
+// Direct posts (no progress thread) progress all active rails on every Nth EAGAIN retry
+#define NIXL_LIBFABRIC_RETRY_ALL_RAILS_INTERVAL 8
 
 // Handshake timeout (seconds) for waiting on peer's inbound handshake
 #define NIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_S 60
