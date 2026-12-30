@@ -39,7 +39,9 @@ class EPHandle:
         token_metadata_at_forward: hybrid forwarding metadata. Single-domain buffers use one device integer
             for the collective batch-size decision when the per-rank token capacity exceeds 256, otherwise empty.
         channel_linked_list: per-channel hybrid linked list over scaleup peers; empty when `max_num_scaleout_ranks` is one.
-        num_recv_tokens: the actual receive count with CPU synchronization; otherwise the declared maximum world's capacity.
+        num_recv_tokens: compact token count with CPU sync. Otherwise, capacity is
+            `num_max_tokens_per_rank` times the maximum world size for wide EP or the number
+            of Attention ranks for an FFN. Always zero on AFD Attention ranks.
         num_recv_tokens_device: 0-d `torch.int` device view of the real count, valid without a CPU sync and in graphs.
     """
 

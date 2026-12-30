@@ -115,135 +115,61 @@ fallback, allowing retained graphs to switch modes.
 
 ## Attention–FFN exchange
 
-Choose the buffer class for the local rank. Use the same class for construction
-and `get_buffer_size_hint()`.
+Use the same class and rank limit for construction and `get_buffer_size_hint()`.
 
 | Endpoint | Python class | Required rank limit | Operations |
 | --- | --- | --- | --- |
 | Attention | `ep.AFDAttentionBuffer` | `max_ffn_ranks` | `dispatch_send`, `combine_recv` |
 | FFN | `ep.AFDFFNBuffer` | `max_attention_ranks` | `dispatch_recv`, `combine_send` |
 
-When migrating from `ep.ElasticBuffer(..., role=...)`, select the class above
-and omit `role` and `num_zero_copy_slots`. Only FFNs accept `deterministic` to
-sort received tokens. Replace `use_fp8_dispatch=True` with `dispatch_format="fp8"`.
-If you already specify `afd_dispatch_format`, rename it to `dispatch_format`
-and remove `use_fp8_dispatch`.
+Pass all other ranks to `connect_ranks` in one call, then pass the full roster
+including the local rank to `set_active_ranks`. Membership stays fixed.
+Queue combine before the next dispatch on each rank.
 
-Direct AFD serves Attention and FFN ranks within one NVLink domain. Call
-`connect_ranks` with every participating peer in the same round. In direct and
-hybrid AFD, it rejects mismatched `hidden`, `num_topk`, `num_experts_per_rank`,
-`dispatch_format`, `with_weights`, `allow_multiple_reduction` or constructor
-`num_max_tokens_per_rank` before native connection. `set_active_ranks` activates
-the connected role roster. For `E = num_experts_per_rank`, the AFD expert ID is
-`ffn_ordinal * E + local_expert_idx`, where FFNs are numbered in ascending
-world-rank order starting at zero. Map model experts to these slots before dispatch.
+### Routing and replies
 
-Activation checks that the FFN count times `E` fits the 2,048 outgoing expert
-counters. Direct AFD also needs one incoming row of `E` counters per Attention
-sender on each FFN, with a separate limit of 2,048. For example, 64 Attention
-ranks and 8 FFNs with 32 slots each use 256 outgoing and 2,048 incoming counters.
-Hybrid AFD aggregates counts through relays. Each domain's physical row must
-fit 2,048 expert counters, so its scale-up width times `E` also has to fit.
-That width includes Attention positions and any gaps in the active mask.
+Number FFNs from zero in ascending world-rank order. For `E = num_experts_per_rank`,
+map model experts to `ffn_ordinal * E + local_expert_idx`. Each token must have
+`num_topk` slots. Select each expert ID at most once and fill unused slots with `-1`.
 
-Both the constructor and `get_buffer_size_hint()` require the maximum number
-of ranks of the opposite role. Pass this limit by name or positionally after
-`max_num_scaleup_ranks`. It must be an integer from 1 to the maximum world
-size minus one. Use the same limit, `dispatch_format` and
-`allow_multiple_reduction` for construction and sizing.
+Match `num_max_tokens_per_rank` and `do_expand` across ranks for each exchange.
+Each handle saves its own layout, so mismatched layouts can drop replies.
 
-For example, with one Attention rank and seven FFNs, use
-`ep.AFDAttentionBuffer(max_ffn_ranks=7, **config)` on Attention and
-`ep.AFDFFNBuffer(max_attention_ranks=1, **config)` on each FFN. Query the FFN
-allocation with `ep.AFDFFNBuffer.get_buffer_size_hint(max_attention_ranks=1, **sizing)`.
+- **Compact** (default) — Sum local expert outputs into one BF16 row per
+  received token. Ignore slots with `recv_topk_idx == -1`, even if their weights are nonzero.
+- **Expanded** (`do_expand=True`) — Return one BF16 row per selected local
+  expert, preserving the padding from `expert_alignment`.
 
-For direct-only buffers (`max_num_scaleout_ranks=1`), each FFN reserves dispatch
-space for `max_attention_ranks` senders. In the example above, passing 1 instead
-of 7 reserves space for a single sender before alignment. Each Attention rank
-reserves `min(max_ffn_ranks, num_topk)`
-reply slots per token with multiple reduction enabled and `num_topk` otherwise.
-For hybrid-capable buffers, the rank limit constrains membership while allocation
-uses the declared topology, even when only one domain is active.
+Omit `topk_weights` by default. With `with_weights=True` on both roles, pass
+contiguous FP32 weights shaped `[num_tokens, num_topk]` on every send, including
+empty batches. FFNs apply weights before summing or returning expert outputs.
 
-Attention ranks call `dispatch_send` with tokens and routes, then use its handle
-in `output, event = buffer.combine_recv(handle)`. FFN ranks call `dispatch_recv`,
-apply routing weights to their expert outputs, and return BF16 replies with `combine_send`.
+For CUDA graph capture, disable deterministic sorting and call
+`dispatch_recv(do_cpu_sync=False)`. For async calls, run
+`event.current_stream_wait()` before using results.
 
-Set `with_weights` on both AFD constructors. The mode stays fixed for the
-buffer's lifetime. It does not affect `get_buffer_size_hint()`.
+### Configuration and limits
 
-- With `with_weights=True`, pass a contiguous FP32 `topk_weights` tensor of
-  shape `[num_tokens, num_topk]` to every `dispatch_send`. An idle sender passes
-  an empty `[0, num_topk]` tensor. Supply explicit ones for unit weights.
-  `dispatch_recv()` returns the routing weights as its third result.
-- With the default `with_weights=False`, omit `topk_weights` or pass `None`.
-  The third result of `dispatch_recv()` is `None`.
+`connect_ranks` checks that peers agree on `hidden` (a positive multiple of 256),
+`num_topk`, `num_experts_per_rank`, `num_max_tokens_per_rank`, `with_weights`,
+`allow_multiple_reduction` and `dispatch_format` (`bf16`, `fp8`, `fp8_ue8m0`,
+`fp8_unscaled` or `nvfp4`).
 
-Missing or unexpected weights raise `ValueError` on Attention before dispatch
-launches. If you previously set `with_weights` on `dispatch_recv`, move it to
-both constructors.
+Direct AFD uses one NVLink domain. Hybrid AFD requires the same active positions
+in each domain, matching `num_launch_sms` and equal dispatch channel counts.
+Roles may differ across domains.
 
-To reuse output storage, call `buffer.combine_recv(handle, out=destination)`.
-Supply a contiguous, 16-byte-aligned BF16 tensor on the same GPU as `handle.topk_idx`.
-Its shape is `[num_tokens, hidden]` in the original Attention token order, even for
-expanded dispatch. With asynchronous combine, wait on the event before reading or reusing it.
+| Activation check | Limit |
+| --- | --- |
+| All AFD | FFN ranks × E ≤ 2,048 |
+| Direct | Attention ranks × E ≤ 2,048 |
+| Hybrid | Scale-up width × E ≤ 2,048, including Attention positions and gaps |
 
-In direct AFD, dispatch writes to FFNs and combine writes to Attention ranks.
-The first combine immediately following dispatch can skip READY at any batch
-size. Consecutive combines and intervening barriers restore the handshake.
-
-The directional calls support the same stream and event controls as regular EP.
-Use `previous_event_before_epilogue` on receive calls. Only FFNs set
-`expert_alignment` in `dispatch_recv`. It aligns per-expert counts in both
-layouts and pads the received rows in expanded mode. FFNs can also accumulate
-per-expert counts and zero expanded padding.
-
-Keep one exchange outstanding per buffer in both direct and hybrid modes.
-Submit the current exchange's combine before the next dispatch on each rank.
-Reversing this order can stall the communication stream until timeout.
-
-Use the same token bucket on every endpoint in a round. It controls the transport
-row stride, source token IDs, and receive allocation, and defaults to the
-configured capacity.
-
-Choose `do_expand` per exchange to match the FFN layout. Use the same value in
-`dispatch_send` and `dispatch_recv` on all ranks. Each rank saves its own
-setting in the dispatch handle. For example,
-with `allow_multiple_reduction=False`, a token routed to two experts on one FFN
-rank gets one subtotal in compact mode or two separate replies in expanded mode.
-If the FFN sends two replies and Attention expects one, Attention skips the
-second contribution. In the reverse case, Attention can read an unwritten slot.
-The default `allow_multiple_reduction=True` can hide a mismatch by summing
-expert replies before they reach Attention.
-
-Set the same `dispatch_format` on every endpoint. Supported values are
-`bf16` (default), `fp8` (FP32 block-128 scales), `fp8_ue8m0` (four packed scale bytes per
-int32), `fp8_unscaled`, and `nvfp4` (packed e2m1 codes with e4m3 block-16 scales).
-Quantized formats automatically select the smaller dispatch capacity.
-Replies always use BF16.
-
-### Hybrid Attention–FFN exchange
-
-For hybrid AFD, size the buffer for all participating NVLink domains and
-connect and activate the complete role roster. AFD uses the same-position
-RDMA forwarding path from hybrid EP. All ranks use the same token bucket per
-exchange and share the dispatch format. The four directional calls use the same
-API as direct AFD. Before native connection, hybrid AFD checks that all ranks
-use the same launch SM count and derive the same dispatch channel count.
-Different GPUs can satisfy this requirement. The channel count depends on
-the wire format, available shared memory and compute overlap preference.
-
-Both hybrid roles reserve space for forwarding over RDMA and NVLink. FFNs also
-reserve the dispatch token inbox. Attention ranks reserve dispatch send staging
-and the final combine inbox. Each role uses one registration with separate receive
-and send regions. Each region fits the larger of its dispatch and combine needs.
-This lets NVLink peers deliver new tokens while the NIC is still reading the
-previous replies. The FFN allocation can equal the regular EP allocation.
+See the [AFD API](python/buffers/afd.py) and [direct test](tests/elastic/test_afd.py).
 
 ## Topology and graph replay
 
-The membership changes described here apply to `ElasticBuffer`. Both AFD classes
-keep their roster fixed after activation, including during graph replay.
+This section applies to `ElasticBuffer`. AFD keeps membership fixed after activation.
 
 Constructor `num_launch_sms` fixes the main dispatch/combine block count for
 this buffer (default 24; even, from 2 through 64, matching across peers).

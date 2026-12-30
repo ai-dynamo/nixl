@@ -325,7 +325,8 @@ class AFDAttentionBuffer(_AFDBufferBase):
             x: `[num_tokens, hidden]` activations or a pair of activations and scales in the
                 configured AFD format. NVFP4 codes have shape `[num_tokens, hidden // 2]`.
             topk_idx: `[num_tokens, num_topk]` with `nixl.runtime.ep.topk_idx_t`. Expert IDs
-                follow ascending FFN world-rank order. Use `-1` for no selection.
+                follow ascending FFN world-rank order. Select each expert ID at most once
+                per token. Use `-1` for unused slots.
             topk_weights: supply a `[num_tokens, num_topk]` tensor of `torch.float` routing
                 weights when the buffer uses `with_weights=True`, even for zero tokens.
                 Otherwise omit it or pass `None`.
@@ -527,8 +528,15 @@ class AFDFFNBuffer(_AFDBufferBase):
         """
         Receive compact or expert-major tokens on an FFN rank.
 
+        In compact mode, process rows below `handle.num_recv_tokens_device` and
+        only slots with `recv_topk_idx >= 0`. Other slots can have nonzero weights.
+        In expanded mode, expert `i` occupies rows `[end - count, end)`, where
+        `end = handle.psum_num_recv_tokens_per_expert[i]` and
+        `count = handle.num_unaligned_recv_tokens_per_expert[i]`.
+
         Arguments:
-            do_cpu_sync: whether to synchronize with the CPU to get exact received token counts.
+            do_cpu_sync: synchronize with the CPU for exact counts. For CUDA graph capture,
+                set `do_cpu_sync=False` and leave deterministic sorting disabled.
             do_expand: for each token, use one row per selected local expert (`True`) or
                 one row on this FFN rank (`False`). Match `dispatch_send` on all Attention
                 ranks so `combine_recv` reads the reply slots that `combine_send` writes.
