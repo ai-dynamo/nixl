@@ -263,6 +263,11 @@ tlsSharedWorkerMap() {
 
 // Through parent destructor the unregister will be called.
 nixlUcxEngine::~nixlUcxEngine() {
+    // Closing the endpoints cancels the monitored notifications.
+    // UCX finishes that only from progress, and can crash if the worker goes before.
+    remoteConnMap.clear();
+    while (!notifSends_.empty() && (progress() != 0)) {}
+
     tlsSharedWorkerMap().erase(this);
 }
 
@@ -865,6 +870,40 @@ nixl::ucx::deserializeNotif(const std::string &buffer, nixlBackendTraceSink *sin
     return notif;
 }
 
+nixl::ucx::notifSends::~notifSends() {
+    for (const entry &send : entries_) {
+        send.callback->completed(NIXL_ERR_CANCELED);
+    }
+}
+
+nixlBackendReqCallback *
+nixl::ucx::notifSends::add(nixlBackendReqCallback *callback) {
+    const std::lock_guard lock(mutex_);
+    entry &send = entries_.emplace_back(*this, callback);
+    send.self = std::prev(entries_.end());
+    return &send;
+}
+
+void
+nixl::ucx::notifSends::remove(nixlBackendReqCallback *send) {
+    const std::lock_guard lock(mutex_);
+    entries_.erase(static_cast<entry *>(send)->self);
+}
+
+bool
+nixl::ucx::notifSends::empty() {
+    const std::lock_guard lock(mutex_);
+    return entries_.empty();
+}
+
+void
+nixl::ucx::notifSends::entry::completed(nixl_status_t status) {
+    // Removing this entry destroys it
+    nixlBackendReqCallback *const user_callback = callback;
+    owner.remove(this);
+    user_callback->completed(status);
+}
+
 std::string
 nixlUcxEngine::buildNotif(const std::string &msg, const nixlBackendPostTrace &trace) const {
     // TODO: replace with mpool for performance
@@ -874,6 +913,7 @@ nixlUcxEngine::buildNotif(const std::string &msg, const nixlBackendPostTrace &tr
 nixl_status_t
 nixlUcxEngine::notifSendPriv(const std::string &remote_agent,
                              const std::string &msg,
+                             uint32_t flags,
                              nixlBackendReqCallback *callback) const {
     const auto conn = getConnection(remote_agent);
     if (!conn) {
@@ -883,7 +923,7 @@ nixlUcxEngine::notifSendPriv(const std::string &remote_agent,
     const nixlUcxEp &ep = *conn->getEp(getSharedWorkerId());
     return ep.sendAm(nixl::ucx::am_cb_op_t::NOTIF_STR,
                      buildNotif(msg, nixlBackendPostTrace{traceSink_}),
-                     UCP_AM_SEND_FLAG_EAGER,
+                     flags,
                      nullptr,
                      callback);
 }
@@ -906,19 +946,68 @@ nixlUcxEngine::notifAmCb(void *arg, const void *header,
                          size_t length,
                          const ucp_am_recv_param_t *param)
 {
-    std::string ser_str( (char*) data, length);
     nixlUcxEngine* engine = (nixlUcxEngine*) arg;
 
-    // send_am should be forcing EAGER protocol
-    NIXL_ASSERT(!(param->recv_attr & UCP_AM_RECV_ATTR_FLAG_RNDV));
-    NIXL_ASSERT(header_length == 0) << "header_length " << header_length;
-
-    nixl::ucx::notifMessage notif = nixl::ucx::deserializeNotif(ser_str, engine->traceSink_);
-
-    if (!engine->deliverNotif(notif.agent, notif.msg)) {
-        engine->appendNotif(std::move(notif.agent), std::move(notif.msg));
+    if (header_length != 0) {
+        // A small monitored notification is all in the header, and UCX drops its empty data
+        NIXL_ASSERT(length == 0) << "length " << length;
+        engine->handleNotif(std::string(static_cast<const char *>(header), header_length));
+        return UCS_OK;
     }
+
+    if (param->recv_attr & UCP_AM_RECV_ATTR_FLAG_RNDV) {
+        engine->startNotifRecv(data, length);
+        return UCS_INPROGRESS;
+    }
+
+    engine->handleNotif(std::string(static_cast<const char *>(data), length));
     return UCS_OK;
+}
+
+void
+nixlUcxEngine::handleNotif(const std::string &payload) {
+    nixl::ucx::notifMessage notif = nixl::ucx::deserializeNotif(payload, traceSink_);
+
+    if (!deliverNotif(notif.agent, notif.msg)) {
+        appendNotif(std::move(notif.agent), std::move(notif.msg));
+    }
+}
+
+void
+nixlUcxEngine::startNotifRecv(void *data_desc, size_t length) {
+    notifRecv &recv = notifRecvs_.emplace_back(notifRecv{this, std::string(length, '\0'), {}});
+    recv.self = std::prev(notifRecvs_.end());
+
+    ucp_request_param_t param;
+    param.op_attr_mask =
+        UCP_OP_ATTR_FIELD_MEMORY_TYPE | UCP_OP_ATTR_FIELD_CALLBACK | UCP_OP_ATTR_FIELD_USER_DATA;
+    param.memory_type = UCS_MEMORY_TYPE_HOST;
+    param.cb.recv_am = notifRecvCb;
+    param.user_data = &recv;
+
+    // Notifications arrive only on the first worker, the one with the AM callback
+    const ucs_status_ptr_t request = ucp_am_recv_data_nbx(
+        workers_.front()->get(), data_desc, recv.payload.data(), length, &param);
+    if (!UCS_PTR_IS_PTR(request)) {
+        recv.finish(UCS_PTR_STATUS(request));
+    }
+}
+
+void
+nixlUcxEngine::notifRecvCb(void *request, ucs_status_t status, size_t, void *user_data) {
+    ucp_request_free(request);
+    static_cast<notifRecv *>(user_data)->finish(status);
+}
+
+void
+nixlUcxEngine::notifRecv::finish(ucs_status_t status) {
+    if (status == UCS_OK) {
+        engine->handleNotif(payload);
+    } else {
+        NIXL_WARN << "Dropped a notification of " << payload.size()
+                  << " bytes, its receive failed with status " << ucs_status_string(status);
+    }
+    engine->notifRecvs_.erase(self);
 }
 
 nixl_status_t
@@ -936,17 +1025,27 @@ nixlUcxEngine::getNotifs(notif_list_t &notif_list) {
 
 nixl_status_t
 nixlUcxEngine::genNotif(const std::string &remote_agent, const std::string &msg) const {
-    return genNotif(remote_agent, msg, nixlBackendNotifParams{});
+    const nixl_status_t ret = notifSendPriv(remote_agent, msg, UCP_AM_SEND_FLAG_EAGER);
+    if (ret == NIXL_IN_PROG) {
+        return NIXL_SUCCESS;
+    }
+    return ret;
 }
 
 nixl_status_t
 nixlUcxEngine::genNotif(const std::string &remote_agent,
                         const std::string &msg,
-                        const nixlBackendNotifParams &params) const {
-    // sendAm calls back only for a send it leaves in progress, which matches the contract
-    const nixl_status_t ret = notifSendPriv(remote_agent, msg, params.callback);
-    if ((ret == NIXL_IN_PROG) && (params.callback == nullptr)) {
-        return NIXL_SUCCESS;
+                        const nixl_opt_b_args_t *opt_args) const {
+    if ((opt_args == nullptr) || (opt_args->callback == nullptr)) {
+        return genNotif(remote_agent, msg);
+    }
+
+    nixlBackendReqCallback *const send = notifSends_.add(opt_args->callback);
+    absl::Cleanup rejected = [&] { notifSends_.remove(send); };
+    // An eager send can complete before the receiver has it, which would hide a disconnect
+    const nixl_status_t ret = notifSendPriv(remote_agent, msg, UCP_AM_SEND_FLAG_RNDV, send);
+    if (ret == NIXL_IN_PROG) {
+        std::move(rejected).Cancel();
     }
     return ret;
 }

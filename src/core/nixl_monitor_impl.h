@@ -20,19 +20,16 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
-#include <deque>
-#include <memory>
+#include <mutex>
 #include <stdexcept>
-#include <utility>
 #include <vector>
 #include <sys/eventfd.h>
 
 #include "nixl_monitor.h"
+#include "backend/backend_aux.h"
 #include "common/scoped_fd.h"
 
-class nixlNotifReqH;
-
-class nixlCompletionMonitor::impl final : public nixlXferCallback {
+class nixlCompletionMonitor::impl final : public nixlXferCallback, public nixlBackendReqCallback {
 public:
     explicit impl(const nixlAgent &agent)
         : agent_(agent),
@@ -40,6 +37,7 @@ public:
         if (!fd_.valid()) {
             throw std::runtime_error("Failed to create monitor eventfd");
         }
+        readyNotifs_.reserve(16);
     }
 
     ~impl() override;
@@ -61,7 +59,7 @@ public:
 
     [[nodiscard]] size_t
     size() const noexcept {
-        return handles_.size() + notifs_.size();
+        return handles_.size() + attachedNotifs_;
     }
 
     [[nodiscard]] bool
@@ -88,17 +86,26 @@ public:
     }
 
     void
-    attach(std::shared_ptr<nixlNotifReqH> notif) {
-        notifs_.push_back(std::move(notif));
-    }
-
-    void
-    detach(const nixlNotifReqH *notif) {
-        std::erase_if(notifs_, [notif](const auto &attached) { return attached.get() == notif; });
-    }
-
-    void
     completed(const nixlXferCompletion &) override {
+        signal();
+    }
+
+    // Counts a notification that the backend accepted.
+    // The backend may already have called completed() for it.
+    void
+    attachNotif(nixl_status_t status) {
+        ++attachedNotifs_;
+        if (status != NIXL_IN_PROG) {
+            completed(status);
+        }
+    }
+
+    // Final status of a notification, from any thread.
+    // Signals under the lock, so that the monitor can be destroyed once a wait has the status.
+    void
+    completed(nixl_status_t status) override {
+        const std::lock_guard lock(notifMutex_);
+        readyNotifs_.push_back(status);
         signal();
     }
 
@@ -109,8 +116,10 @@ private:
     const nixlAgent &agent_;
     const nixl::scopedFd fd_;
     std::vector<nixlXferReqH *> handles_;
-    // Kept in the order of their sends, which is the order the waits return them in
-    std::deque<std::shared_ptr<nixlNotifReqH>> notifs_;
+    // Accepted notifications that no wait has returned, used only by the thread of the monitor
+    size_t attachedNotifs_ = 0;
+    std::mutex notifMutex_;
+    std::vector<nixl_status_t> readyNotifs_;
 };
 
 #endif // NIXL_SRC_CORE_NIXL_MONITOR_IMPL_H

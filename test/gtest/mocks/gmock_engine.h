@@ -165,7 +165,7 @@ public:
                 genNotif,
                 (const std::string &remote_agent,
                  const std::string &msg,
-                 const nixlBackendNotifParams &params),
+                 const nixl_opt_b_args_t *opt_args),
                 (const, override));
     MOCK_METHOD(nixl_status_t,
                 queryMem,

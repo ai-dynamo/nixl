@@ -230,6 +230,8 @@ nixlUcxEp::disconnect() {
         return NIXL_SUCCESS;
     }
     case nixl::ucx::ep_state_t::CONNECTED: {
+        // Before the close, which can already call back the sends it cancels
+        closedLocally_->store(true);
         ucs_status_ptr_t request = ucpEpClose(eph_, closeFlags_);
         if (request == nullptr) {
             return NIXL_SUCCESS;
@@ -267,6 +269,12 @@ nixlUcxEp::nixlUcxEp(ucp_worker_h worker, void *addr, ucp_err_handling_mode_t er
     if (status != NIXL_SUCCESS) {
         throw std::runtime_error("failed to create ep");
     }
+
+    ucp_worker_attr_t attr{};
+    attr.field_mask = UCP_WORKER_ATTR_FIELD_MAX_AM_HEADER;
+    if (ucp_worker_query(worker, &attr) == UCS_OK) {
+        maxAmHeader_ = attr.max_am_header;
+    }
 }
 
 nixlUcxEp::~nixlUcxEp() {
@@ -279,12 +287,13 @@ nixlUcxEp::~nixlUcxEp() {
  * =========================================== */
 
 namespace {
-// An AM send in flight: its payload, the status that a sender may wait for, and the
-// callback to call on completion
+// An AM send in flight: its payload, the status that a sender may wait for, the
+// callback to call on completion, and whether this side closed the endpoint
 struct amSendCtx {
     std::string payload;
     std::shared_ptr<nixl::ucx::amSendStatus> sendStatus;
     nixlBackendReqCallback *callback;
+    std::shared_ptr<const std::atomic<bool>> closedLocally;
 };
 } // namespace
 
@@ -297,11 +306,15 @@ nixlUcxEp::sendAmCallback(void *request, ucs_status_t status, void *user_data) {
     std::unique_ptr<amSendCtx> ctx(static_cast<amSendCtx *>(user_data));
     const std::shared_ptr<nixl::ucx::amSendStatus> send_status = std::move(ctx->sendStatus);
     nixlBackendReqCallback *const callback = ctx->callback;
+    // UCX cancels pending sends both when the peer fails and when this side closes the endpoint.
+    // Only the notification of a transfer has a send_status, and it keeps the mapping of transfers.
+    const bool canceled =
+        (status == UCS_ERR_CANCELED) && !send_status && ctx->closedLocally->load();
     // Report the send last: once a sender sees it complete, its request and
     // payload are already released and the callback has returned
     ucp_request_free(request);
     ctx.reset();
-    const nixl_status_t result = nixl::ucx::ucsToNixlStatus(status);
+    const nixl_status_t result = canceled ? NIXL_ERR_CANCELED : nixl::ucx::ucsToNixlStatus(status);
     const nixl_status_t final_status = (result == NIXL_IN_PROG) ? NIXL_ERR_BACKEND : result;
     if (callback != nullptr) {
         callback->completed(final_status);
@@ -325,7 +338,7 @@ nixlUcxEp::sendAm(nixl::ucx::am_cb_op_t msg_id,
     }
 
     auto ctx = std::make_unique<amSendCtx>(
-        amSendCtx{std::move(payload), std::move(send_status), callback});
+        amSendCtx{std::move(payload), std::move(send_status), callback, closedLocally_});
 
     ucp_request_param_t param;
     param.op_attr_mask = UCP_OP_ATTR_FIELD_FLAGS | UCP_OP_ATTR_FIELD_MEMORY_TYPE |
@@ -335,8 +348,13 @@ nixlUcxEp::sendAm(nixl::ucx::am_cb_op_t msg_id,
     param.cb.send = sendAmCallback;
     param.user_data = ctx.get();
 
+    std::string_view header, data = ctx->payload;
+    if ((flags & UCP_AM_SEND_FLAG_RNDV) && data.size() <= maxAmHeader_) {
+        header.swap(data);
+    }
+
     const ucs_status_ptr_t request = ucp_am_send_nbx(
-        eph_, unsigned(msg_id), nullptr, 0, ctx->payload.data(), ctx->payload.size(), &param);
+        eph_, unsigned(msg_id), header.data(), header.size(), data.data(), data.size(), &param);
     if (UCS_PTR_IS_PTR(request)) {
         // The callback releases the request and the context
         ctx.release();

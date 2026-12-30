@@ -16,6 +16,7 @@
  */
 #include "common.h"
 #include "common/hw_info.h"
+#include "ucx_backend.h"
 #include "ucx_backend_req.h"
 #include "ucx_utils.h"
 
@@ -54,7 +55,7 @@ protected:
             std::vector<std::string>{}, false, 2, nixl_thread_sync_t::NIXL_THREAD_SYNC_NONE, 0);
         receiver_ = std::make_unique<nixlUcxWorker>(*context_);
         ASSERT_EQ(UCS_OK,
-                  receiver_->regAmCallback(nixl::ucx::am_cb_op_t::NOTIF_STR, receive, &received_));
+                  receiver_->regAmCallback(nixl::ucx::am_cb_op_t::NOTIF_STR, receive, this));
         sender_ = std::make_unique<nixlUcxWorker>(*context_);
         auto address = receiver_->epAddr();
         ep_ = sender_->connect(address.data());
@@ -122,6 +123,40 @@ protected:
         receiver_.reset();
     }
 
+    // Marks the endpoint of the sender as failed, as UCX does when it loses the peer
+    void
+    failEndpoint() {
+        ep_->err_cb(ep_->getEp(), UCS_ERR_CONNECTION_RESET);
+    }
+
+    // Closes the endpoint of the sender, as the engine does when it drops a remote agent
+    void
+    closeEndpoint() {
+        ep_.reset();
+    }
+
+    [[nodiscard]] nixl_status_t
+    sendAm(std::string &&payload,
+           uint32_t flags,
+           std::shared_ptr<nixl::ucx::amSendStatus> send_status = nullptr,
+           nixlBackendReqCallback *callback = nullptr) {
+        return ep_->sendAm(nixl::ucx::am_cb_op_t::NOTIF_STR,
+                           std::move(payload),
+                           flags,
+                           std::move(send_status),
+                           callback);
+    }
+
+    [[nodiscard]] size_t
+    receivedHeaderSize() const {
+        return receivedHeaderSize_;
+    }
+
+    void
+    progressSender() {
+        sender_->progress();
+    }
+
     [[nodiscard]] nixl_status_t
     transferStatus() {
         return transfer_->status();
@@ -136,12 +171,17 @@ protected:
 private:
     static ucs_status_t
     receive(void *arg,
-            const void *,
-            size_t,
+            const void *header,
+            size_t header_length,
             void *data,
             size_t length,
             const ucp_am_recv_param_t *) {
-        static_cast<std::string *>(arg)->append(static_cast<const char *>(data), length);
+        auto *const test = static_cast<ucxNotification *>(arg);
+        test->receivedHeaderSize_ = header_length;
+        if (header_length != 0) {
+            test->received_.append(static_cast<const char *>(header), header_length);
+        }
+        test->received_.append(static_cast<const char *>(data), length);
         return UCS_OK;
     }
 
@@ -215,6 +255,7 @@ private:
 
     gtest::ScopedEnv env_;
     std::string received_;
+    size_t receivedHeaderSize_ = 0;
     // Whether the sockets hold back a large send while the receiver does not
     // progress
     bool heldBack_ = false;
@@ -286,6 +327,72 @@ TEST_F(ucxNotificationBcopy, FailedNotificationSendFailsTransfer) {
     nixl_status_t status = NIXL_IN_PROG;
     ASSERT_TRUE(waitUntil([&] { return (status = transferStatus()) != NIXL_IN_PROG; }));
     EXPECT_EQ(NIXL_ERR_REMOTE_DISCONNECT, status);
+}
+
+TEST_F(ucxNotificationBcopy, SmallRendezvousPayloadIsAllInTheHeader) {
+    const std::string payload = "small";
+    const auto status = std::make_shared<nixl::ucx::amSendStatus>(NIXL_IN_PROG);
+    ASSERT_EQ(NIXL_IN_PROG, sendAm(std::string(payload), UCP_AM_SEND_FLAG_RNDV, status));
+    ASSERT_NO_FATAL_FAILURE(progressUntilReceived(payload));
+    EXPECT_EQ(payload.size(), receivedHeaderSize());
+    ASSERT_TRUE(waitUntil([&] {
+        progressSender();
+        progressReceiver();
+        return status->load() != NIXL_IN_PROG;
+    }));
+    EXPECT_EQ(NIXL_SUCCESS, status->load());
+}
+
+struct recordStatus final : public nixlBackendReqCallback {
+    void
+    completed(nixl_status_t status) override {
+        statuses.push_back(status);
+    }
+
+    std::vector<nixl_status_t> statuses;
+};
+
+// UCX cancels the send in both cases, so the endpoint tells who ended the connection
+TEST_F(ucxNotificationBcopy, CloseAfterAPeerFailureIsNotALocalCancel) {
+    recordStatus callback;
+    ASSERT_EQ(NIXL_IN_PROG, sendAm("small", UCP_AM_SEND_FLAG_RNDV, nullptr, &callback));
+    const gtest::LogIgnoreGuard send_failed("UCX AM send failed with status .* .Request canceled");
+    failEndpoint();
+    closeEndpoint();
+    ASSERT_TRUE(waitUntil([&] {
+        progressSender();
+        return !callback.statuses.empty();
+    }));
+    EXPECT_EQ(std::vector<nixl_status_t>{NIXL_ERR_REMOTE_DISCONNECT}, callback.statuses);
+    EXPECT_EQ(1u, send_failed.getIgnoredCount());
+}
+
+TEST(ucxNotifSends, EachSendIsReportedOnce) {
+    recordStatus sent, rejected, dropped;
+    {
+        nixl::ucx::notifSends sends;
+        sends.add(&sent)->completed(NIXL_SUCCESS);
+        sends.remove(sends.add(&rejected));
+        EXPECT_TRUE(sends.empty());
+        (void)sends.add(&dropped);
+        EXPECT_FALSE(sends.empty());
+    }
+    EXPECT_EQ(std::vector<nixl_status_t>{NIXL_SUCCESS}, sent.statuses);
+    EXPECT_TRUE(rejected.statuses.empty());
+    EXPECT_EQ(std::vector<nixl_status_t>{NIXL_ERR_CANCELED}, dropped.statuses);
+}
+
+// Only a monitored notification reports a local close as canceled
+TEST_F(ucxNotificationBcopy, LocalCloseFailsTransferNotificationAsDisconnect) {
+    const auto status = std::make_shared<nixl::ucx::amSendStatus>(NIXL_IN_PROG);
+    ASSERT_EQ(NIXL_IN_PROG, sendAm("small", UCP_AM_SEND_FLAG_RNDV, status));
+    const gtest::LogIgnoreGuard send_failed("UCX AM send failed with status");
+    closeEndpoint();
+    ASSERT_TRUE(waitUntil([&] {
+        progressSender();
+        return status->load() != NIXL_IN_PROG;
+    }));
+    EXPECT_EQ(NIXL_ERR_REMOTE_DISCONNECT, status->load());
 }
 
 } // namespace

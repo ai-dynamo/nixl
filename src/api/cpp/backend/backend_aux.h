@@ -76,13 +76,6 @@ struct nixlBackendOptionalArgs {
 
 using nixl_opt_b_args_t = nixlBackendOptionalArgs;
 
-// Optional parameters of nixlBackendEngine::genNotif.
-struct nixlBackendNotifParams {
-    // Gets the final status of the send.
-    // It must stay valid until it is called.
-    nixlBackendReqCallback *callback = nullptr;
-};
-
 
 // A base class to point to backend initialization data
 // User doesn't know about fields such as local_agent but can access it

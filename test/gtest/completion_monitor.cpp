@@ -146,7 +146,7 @@ protected:
 
     [[nodiscard]] static auto
     completed(const request &req, nixl_status_t status = NIXL_SUCCESS) {
-        return testing::FieldsAre(req.handle, status);
+        return testing::FieldsAre(req.handle, status, 0u);
     }
 
     const std::string name_ = "monitor-agent";

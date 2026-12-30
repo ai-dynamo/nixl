@@ -21,7 +21,9 @@
 #include <span>
 #include <cstdint>
 #include <cstring>
+#include <list>
 #include <memory>
+#include <mutex>
 #include <atomic>
 #include <chrono>
 #include <poll.h>
@@ -103,6 +105,48 @@ public:
 private:
     const std::vector<nixl::ucx::rkey> rkeys_;
 };
+
+namespace nixl::ucx {
+// Callbacks of the monitored notifications in flight.
+// UCX can destroy a worker without calling back for its pending sends.
+// The destructor reports those, so it must run after the workers are gone.
+class notifSends {
+public:
+    notifSends() = default;
+    ~notifSends();
+
+    notifSends(const notifSends &) = delete;
+    notifSends &
+    operator=(const notifSends &) = delete;
+
+    // Returns the callback to pass to the send, which removes itself once called
+    [[nodiscard]] nixlBackendReqCallback *
+    add(nixlBackendReqCallback *callback);
+
+    void
+    remove(nixlBackendReqCallback *send);
+
+    [[nodiscard]] bool
+    empty();
+
+private:
+    struct entry final : public nixlBackendReqCallback {
+        entry(notifSends &owner, nixlBackendReqCallback *callback)
+            : owner(owner),
+              callback(callback) {}
+
+        void
+        completed(nixl_status_t status) override;
+
+        notifSends &owner;
+        nixlBackendReqCallback *const callback;
+        std::list<entry>::iterator self;
+    };
+
+    std::mutex mutex_;
+    std::list<entry> entries_;
+};
+} // namespace nixl::ucx
 
 class nixlUcxEngine : public nixlBackendEngine {
 public:
@@ -202,7 +246,7 @@ public:
     nixl_status_t
     genNotif(const std::string &remote_agent,
              const std::string &msg,
-             const nixlBackendNotifParams &params) const override;
+             const nixl_opt_b_args_t *opt_args) const override;
 
     nixl_status_t
     prepMemView(const nixl_remote_meta_dlist_t &,
@@ -298,13 +342,23 @@ private:
               size_t length,
               const ucp_am_recv_param_t *param);
 
+    static void
+    notifRecvCb(void *request, ucs_status_t status, size_t length, void *user_data);
+
+    void
+    startNotifRecv(void *data_desc, size_t length);
+
+    void
+    handleNotif(const std::string &payload);
+
     [[nodiscard]] std::string
     buildNotif(const std::string &msg, const nixlBackendPostTrace &trace = {}) const;
 
     nixl_status_t
     notifSendPriv(const std::string &remote_agent,
                   const std::string &msg,
-                  nixlBackendReqCallback *callback) const;
+                  uint32_t flags,
+                  nixlBackendReqCallback *callback = nullptr) const;
 
     ucx_connection_ptr_t
     getConnection(const std::string &remote_agent) const;
@@ -329,8 +383,22 @@ private:
     [[nodiscard]] std::optional<size_t>
     getWorkerIdFromOptArgs(const nixl_opt_b_args_t &opt_args) const noexcept;
 
+    // A notification whose data the receiver fetches
+    struct notifRecv {
+        nixlUcxEngine *engine;
+        std::string payload;
+        std::list<notifRecv>::iterator self;
+
+        void
+        finish(ucs_status_t status);
+    };
+
     /* UCX data */
     const std::optional<ucs_memory_type_t> requiredDeviceType_;
+    // Used only by callbacks of the first worker, which UCX serializes.
+    // Declared before the workers, since UCX may write into the payloads until they are destroyed.
+    std::list<notifRecv> notifRecvs_;
+    mutable nixl::ucx::notifSends notifSends_;
     std::unique_ptr<nixlUcxContext> uc;
     std::vector<std::unique_ptr<nixlUcxWorker>> workers_;
     size_t numSharedWorkers_;

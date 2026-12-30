@@ -77,6 +77,11 @@ private:
     ucp_ep_h eph_{nullptr};
     std::atomic<nixl::ucx::ep_state_t> state_{nixl::ucx::ep_state_t::CONNECTED};
     const uint32_t closeFlags_;
+    size_t maxAmHeader_ = 0;
+    // Set when this side closes a working endpoint.
+    // Shared with the sends in flight, since their callbacks can run after the endpoint is gone.
+    const std::shared_ptr<std::atomic<bool>> closedLocally_ =
+        std::make_shared<std::atomic<bool>>(false);
 
     nixl_status_t
     disconnect();
@@ -111,6 +116,8 @@ public:
     /**
      * @brief Send an active message that owns its payload
      * @param payload Data released once the send completes
+     * @param flags UCP_AM_SEND_FLAG_RNDV completes the send only after the receiver answers,
+     *              and puts a payload that fits into the AM header
      * @param send_status If not null, receives the final status of an in-progress send
      * @param callback If not null, called with the final status of an in-progress send.
      *                 It is not called if the send completes or fails at once.

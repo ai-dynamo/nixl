@@ -40,10 +40,9 @@ class nixlAgent;
  *        A monitor must not be used concurrently: one thread posts, waits for and releases
  *        its requests. It must outlive the requests posted with it until they are released.
  *
- *        genNotif with nixl_opt_args_t::monitor attaches the notification if it returns
- *        NIXL_SUCCESS, and waits return notifications in send order with a null req.
- *        Their status is that of the local send, which does not confirm remote delivery.
- *        A monitor may be destroyed while its notifications are still being sent.
+ *        Each accepted genNotif() with this monitor counts as a request.
+ *        Completions may arrive in any order.
+ *        Keep the monitor alive until a wait has returned each one.
  *
  *        A wait that returns an error, also when a signal interrupts it, leaves completions
  *        empty and all its requests attached.
@@ -65,7 +64,7 @@ public:
     fd() const noexcept;
 
     /**
-     * @brief  Number of attached requests and notifications, which no wait has returned yet
+     * @brief  Number of attached requests, which no wait has returned yet
      */
     [[nodiscard]] size_t
     size() const noexcept;

@@ -119,7 +119,7 @@ public:
   nixl_status_t
   genNotif(const std::string &remote_agent,
            const std::string &msg,
-           const nixlBackendNotifParams &params) const override;
+           const nixl_opt_b_args_t *opt_args) const override;
   nixl_status_t genNotif(const std::string &remote_agent,
                          const std::string &msg) const override;
 
