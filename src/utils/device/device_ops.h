@@ -19,6 +19,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
 #include <utility>
 
 #include <nixl_types.h>
@@ -48,6 +49,9 @@ struct deviceMemDeleter {
  * @note Preserve its deleter when rewrapping a released pointer.
  */
 using deviceMem = std::unique_ptr<void, deviceMemDeleter>;
+
+/** @brief Opaque handle to a thread's device context; null means the thread has none. */
+using thread_context_t = void *;
 
 #define NIXL_DEVICE_OPS_EXPORT __attribute__((visibility("default")))
 
@@ -121,6 +125,22 @@ public:
     /** @brief Set the calling thread's active device. */
     [[nodiscard]] virtual nixl_status_t
     setActiveDevice(int device_id) noexcept = 0;
+
+    /**
+     * @brief Get the calling thread's current device context.
+     * @param[out] ctx Current context, null if the thread has none; unchanged on failure.
+     * @note Unlike a device id, this tells apart a thread without a context and one using a
+     *       context the application created.
+     */
+    [[nodiscard]] virtual nixl_status_t
+    getThreadContext(thread_context_t &ctx) noexcept = 0;
+
+    /**
+     * @brief Make a context current on the calling thread.
+     * @param ctx Context from getThreadContext(); null leaves the thread without one.
+     */
+    [[nodiscard]] virtual nixl_status_t
+    setThreadContext(thread_context_t ctx) noexcept = 0;
 
 protected:
     /** @brief Allocate device storage, assigning ptr only on success. */
@@ -208,6 +228,14 @@ private:
  */
 [[nodiscard]] deviceOps *
 getDeviceOps() noexcept;
+
+/**
+ * @brief Get the reason why getDeviceOps() returns nullptr.
+ * @return Text for log messages, empty if the device operations are available.
+ * @note Loads the device operations if getDeviceOps() has not been called yet.
+ */
+[[nodiscard]] const std::string &
+getDeviceOpsError() noexcept;
 
 } // namespace nixl
 

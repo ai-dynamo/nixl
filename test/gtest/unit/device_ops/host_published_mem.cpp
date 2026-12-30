@@ -117,6 +117,17 @@ namespace host_published_mem {
         setActiveDevice(int) noexcept override {
             return NIXL_SUCCESS;
         }
+
+        nixl_status_t
+        getThreadContext(nixl::thread_context_t &ctx) noexcept override {
+            ctx = nullptr;
+            return NIXL_SUCCESS;
+        }
+
+        nixl_status_t
+        setThreadContext(nixl::thread_context_t) noexcept override {
+            return NIXL_SUCCESS;
+        }
     };
 
     TEST(hostPublishedMem, ZeroSizeLeavesOutputUnchanged) {

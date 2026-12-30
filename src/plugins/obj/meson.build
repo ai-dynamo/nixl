@@ -53,7 +53,9 @@ if cuobj_dep.found()
     ]
     obj_plugin_deps += [ cuobj_dep ]
     if cuda_dep.found()
-        obj_plugin_deps += [ cuda_dep ]
+        # Reach CUDA through device_utils, which loads it on demand. Linking
+        # cuda_dep would stop the plugin from loading without the NVIDIA driver.
+        obj_plugin_deps += [ device_utils_interface ]
         obj_compile_flags += [ '-DHAVE_CUDA' ]
     endif
 else
