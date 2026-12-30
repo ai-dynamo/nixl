@@ -7,6 +7,7 @@
 # SPDX-License-Identifier: MIT AND Apache-2.0
 
 import functools
+import os
 import uuid
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
