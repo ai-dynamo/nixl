@@ -201,6 +201,44 @@ def check_counter_exchange(buf, rank, layout, hidden):
         assert torch.equal(stats, totals)
 
 
+def check_partial_retirement(rank, cohort, config):
+    # FAFA. First retire both FFNs, then reconnect and retire just FFN 0.
+    peers = list(cohort.peers)
+    attention = [1, 3]
+    options = dict(config, max_num_scaleup_ranks=4, num_experts_per_rank=1024)
+    buf = (
+        ep.AFDAttentionBuffer(max_ffn_ranks=2, **options)
+        if rank in attention
+        else ep.AFDFFNBuffer(max_attention_ranks=2, **options)
+    )
+    buf.connect_ranks(peers)
+    cohort.barrier("connected before retirement")
+    buf.disconnect_ranks([0, 2] if rank in attention else peers)
+    if rank in attention:
+        with TestCase().assertRaisesRegex(ValueError, "both attention and FFN"):
+            buf.set_active_ranks(attention)
+        assert not buf.runtime.is_activated
+        buf.disconnect_ranks(buf.get_connected_ranks())
+    cohort.barrier("all peers retired")
+
+    buf.connect_ranks(peers)
+    cohort.barrier("reconnected before retirement")
+    with TestCase().assertRaisesRegex(RuntimeError, "Duplicate peer"):
+        buf.disconnect_ranks([peers[-1]] * 2)
+    assert set(buf.get_connected_ranks()) == set(peers)
+    buf.disconnect_ranks([0] if rank else peers)
+    cohort.barrier("first FFN retired")
+    if rank:
+        with TestCase().assertRaisesRegex(ValueError, "connected role roster"):
+            buf.set_active_ranks(cohort.world_ranks)
+        buf.set_active_ranks([1, 2, 3])
+        buf.disconnect_ranks([])
+        check_counter_exchange(buf, rank, "-AFA", config["hidden"])
+        buf.barrier(with_cpu_sync=True)
+    cohort.barrier("partial retirement done")
+    buf.destroy()
+
+
 def check_counter_capacity(rank, cohort):
     config = dict(
         world_rank=rank,
@@ -247,6 +285,7 @@ def check_counter_capacity(rank, cohort):
             buf.barrier(with_cpu_sync=True)
         cohort.barrier("counter checks done")
         buf.destroy()
+    check_partial_retirement(rank, cohort, config)
 
 
 def check_buffer_api():

@@ -25,12 +25,16 @@ class _AFDRole(str, Enum):
     FFN = "ffn"
 
 
+def _require_both_roles(roles):
+    if set(roles.values()) != set(_AFDRole):
+        raise ValueError("AFD requires both attention and FFN endpoints")
+
+
 def _validate_afd_records(peers, mapping, max_positions):
     if any(len(info) != 4 for info in peers.values()):
         raise ValueError("Invalid AFD connection record")
     roles = {rank: _AFDRole(info[0]) for rank, info in peers.items()}
-    if set(roles.values()) != set(_AFDRole):
-        raise ValueError("AFD requires both attention and FFN endpoints")
+    _require_both_roles(roles)
     if len({info[1] for info in peers.values()}) != 1:
         raise ValueError("AFD endpoints must use the same dispatch format")
     # Only hybrid dispatch indexes the remote relay inbox by channel.
@@ -133,10 +137,17 @@ class _AFDBufferBase(_BufferBase):
         )
 
     def disconnect_ranks(self, world_ranks: List[int]) -> None:
-        """Retire connections before activation, for example to retry setup."""
+        """Retire peers before activation.
+
+        The remaining roster can activate if it includes both roles and forms
+        a valid topology. Retire all peers before starting a new connection round.
+        """
+        world_ranks = list(world_ranks)
         if world_ranks and self.runtime.is_activated:
             raise ValueError("AFD membership is fixed after activation")
         super().disconnect_ranks(world_ranks)
+        for rank in world_ranks:
+            self._afd_roles.pop(rank, None)
 
     def set_active_ranks(self, active_ranks: Sequence[int]) -> None:
         """Activate the complete connected roster. Repeating the same activation is safe."""
@@ -144,6 +155,7 @@ class _AFDBufferBase(_BufferBase):
             raise ValueError("AFD membership is fixed to the connected role roster")
         if self.runtime.is_activated:
             return
+        _require_both_roles(self._afd_roles)
         attention = sorted(
             rank for rank, role in self._afd_roles.items() if role == _AFDRole.ATTENTION
         )
