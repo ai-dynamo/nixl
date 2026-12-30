@@ -48,9 +48,23 @@ public:
         NIXL_ASSERT(requests_.empty());
         conn_ = conn;
         ep_ = &ep;
+        postStatus_ = NIXL_SUCCESS;
         if (notif_.empty()) {
             notifStatus_.reset();
         }
+    }
+
+    /**
+     * @brief Fail the transfer after a part of it was posted
+     *
+     * The transfer reports @a status instead of its notification once the flush completes.
+     */
+    void
+    failPost(nixl_status_t status) {
+        NIXL_ASSERT(status < 0);
+        postStatus_ = status;
+        notif_.clear();
+        notifStatus_.reset();
     }
 
     [[nodiscard]] const nixlUcxEp &
@@ -272,7 +286,10 @@ private:
     checkConnection(const nixl_status_t status = NIXL_SUCCESS) const {
         NIXL_ASSERT(ep_ != nullptr);
         const nixl_status_t conn_status = ep_->checkTxState();
-        return (conn_status != NIXL_SUCCESS) ? conn_status : status;
+        if (conn_status != NIXL_SUCCESS) {
+            return conn_status;
+        }
+        return (postStatus_ != NIXL_SUCCESS) ? postStatus_ : status;
     }
 
 #ifdef HAVE_UCX_SGL_API
@@ -284,6 +301,8 @@ private:
     ucx_connection_ptr_t conn_;
     // Resolved endpoint over which data and notifications are sent.
     const nixlUcxEp *ep_ = nullptr;
+    // Error of a post that failed after a part of the transfer was posted
+    nixl_status_t postStatus_ = NIXL_SUCCESS;
     absl::InlinedVector<nixlUcxReq, max_requests> requests_;
     nixlUcxWorker *worker_ = nullptr;
     std::string notif_;
