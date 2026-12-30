@@ -383,10 +383,19 @@ public:
             }
             auto &agent_state = itor->second;
 
-            bool new_state = revision > agent_state.defaultLabelRev_;
+            // Intentionally allowing a fetch at the same revision to be loaded.
+            // This is an attempt to guard against the following scenario:
+            // 1. Fetch peer A at revision 100.
+            // 2. invalidateRemoteMD(A) is called by the application. This removes
+            //    A's metadata from the agent, but this client still holds A's
+            //    agent state which says that the latest revision is 100.
+            // 3. A new fetch of peer A at revision 100 is received. The current
+            //    code will allow the metadata to be loaded again.
+            // This scenario is considered as a bad practice, but it is allowed for now.
+            bool new_state = revision >= agent_state.defaultLabelRev_;
             if (new_state && metadata_label != default_metadata_label &&
                 agent_state.labelRevs_.contains(metadata_label)) {
-                new_state = revision > agent_state.labelRevs_.at(metadata_label);
+                new_state = revision >= agent_state.labelRevs_.at(metadata_label);
             }
 
             if (new_state) {
