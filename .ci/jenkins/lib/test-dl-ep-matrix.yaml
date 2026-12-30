@@ -3,16 +3,17 @@
 # DLCluster GPU EP Test Matrix Configuration for dlcluster.nvidia.com
 #
 # Runs NIXL EP tests on the DL cluster. This job is split out from
-# nixl-ci-dl-gpu so the EP-specific image build (BUILD_NIXL_EP=true) and EP
-# Slurm reservation do not affect the existing DL test flow.
+# nixl-ci-dl-gpu so the EP-specific image build (BUILD_NIXL_EP=true and
+# BUILD_NIXL_EP_RUNTIME=true) and EP Slurm reservation do not affect the
+# existing DL test flow.
 #
 # Key Components:
 # - Job Configuration: Defines timeout, failure behavior, and server resources
 # - Docker Images: Dedicated EP base + build_helper (nixl-ci-dl-gpu-ep-base and
 #                  build_helper_dl_ep)
 # - Matrix Axes: aarch64 (UCX version from the UCX_VER job parameter)
-# - Run Steps: build PR image with BUILD_NIXL_EP=true, allocate Slurm, run
-#              NIXL EP tests (on 4 GPUs)
+# - Run Steps: build PR image with BUILD_NIXL_EP=true and BUILD_NIXL_EP_RUNTIME=true,
+#              allocate Slurm, run NIXL EP tests (on 4 GPUs)
 #
 # When Modified:
 # - Adding/removing Docker images: Affects available test environments

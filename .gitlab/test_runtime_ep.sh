@@ -29,7 +29,7 @@ if [ -z "$INSTALL_DIR" ]; then
     exit 1
 fi
 
-# NIXL runtime/ep is built against the vLLM venv's Python (NIXL_PYTHON in test-dl-ep-matrix.yaml).
+# NIXL runtime/ep is built against the vLLM venv's Python (NIXL_PYTHON in the DL/VR EP matrices).
 EP_PYTHON="${VLLM_ELASTIC_TEST_DIR}/.venv/bin/python"
 
 if [ ! -x "${EP_PYTHON}" ]; then
