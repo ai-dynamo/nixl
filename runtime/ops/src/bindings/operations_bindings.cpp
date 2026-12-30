@@ -75,13 +75,7 @@ bindOperations(py::module_ &m) {
     py::class_<nixl_xfer_entry_event_t>(m, "nixlXferEntryEvent")
         .def_readonly("index", &nixl_xfer_entry_event_t::index)
         .def_readonly("status", &nixl_xfer_entry_event_t::status)
-        .def_property_readonly(
-            "compressed_size", [](const nixl_xfer_entry_event_t &event) -> std::optional<size_t> {
-                if (const auto *result = std::get_if<xferEntryEventDataCompression>(&event.data)) {
-                    return result->compressedSize;
-                }
-                return std::nullopt;
-            });
+        .def_readonly("compressed_size", &nixl_xfer_entry_event_t::bytes);
     py::class_<nixl::ops::op_xfer_t>(m, "opXfer")
         .def(py::init([](bool skip_desc_merge) {
                  return nixl::ops::op_xfer_t{.skipDescMerge = skip_desc_merge};
