@@ -287,17 +287,29 @@ def run_case(buf, rank, fp8, device, group, empty_relay, expanded):
     torch.cuda.synchronize()
     dist.barrier(group=group)
 
-    for step, phase in enumerate((0, 1, 2, 3, 4, 0)):
+    def load_phase(phase):
         sources = [
             inputs(i, phase, fp8, device, empty_relay) for i in range(len(ATTENTION))
         ]
         if attention:
             for dst, src in zip(source, sources[ordinal], strict=True):
                 dst.copy_(src)
-        eager = check(forward(), sources)
-        records[f"eager-{step}-phase-{phase}"] = eager
+        return sources
+
+    phases = (0, 1, 2, 3, 4, 0)
+    # Finish eager execution with phase 1, so stale replies cannot satisfy the
+    # first replay of phase 0. Both phases populate every FFN even with an empty relay.
+    eager_steps = list(enumerate(phases))
+    eager_steps.append(eager_steps.pop(1))
+    for step, phase in eager_steps:
+        sources = load_phase(phase)
+        records[f"eager-{step}-phase-{phase}"] = check(forward(), sources)
+
+    for step, phase in enumerate(phases):
+        sources = load_phase(phase)
         graph.replay()
         replayed = check(captured, sources)
+        eager = records[f"eager-{step}-phase-{phase}"]
         assert replayed == eager, (rank, step, phase, "eager/replay mismatch")
         records[f"replay-{step}-phase-{phase}"] = replayed
     torch.cuda.synchronize()
