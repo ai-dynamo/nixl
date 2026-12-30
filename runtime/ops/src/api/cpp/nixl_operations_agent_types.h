@@ -135,6 +135,12 @@ struct nixlOperationsOptArgs {
     nixl::ops::op_element_list_t ops = {nixl::ops::op_xfer_t{}};
     std::optional<nixl_blob_t> notif; ///< Application notification on whole-request completion
     nixl_blob_t customParam; ///< Opaque parameters for the local transport
+    /**
+     * @brief Select descriptor completion events. Zero requests scalar status only.
+     *        Requests with more than one selected descriptor pair return NIXL_ERR_NOT_SUPPORTED
+     *        at creation if NIXL_XFER_TRACK_ERRORS is set, alone or with success tracking.
+     */
+    nixl_xfer_track_flags_t trackFlags = 0;
 };
 
 /**

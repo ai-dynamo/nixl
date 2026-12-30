@@ -28,6 +28,7 @@ components:
     - examples/python/README.md
     - examples/python/remote_storage_example/README.md
     - runtime/ep/README.md
+    - runtime/ops/docs/README.md
     - runtime/ssd_pooling/README.md
     - runtime/store/README.md
     - src/bindings/*/README.md

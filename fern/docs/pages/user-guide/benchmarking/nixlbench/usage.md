@@ -155,6 +155,14 @@ nixlbench --backend INFINIA
 
 For backend-specific options not listed on this page, see the corresponding backend page in the [User Guide](/nixl/user-guide/backend-selection).
 
+## Operations Agent Transfers
+
+Enable operations when building NIXL to benchmark plain wrapper copies
+with `--operations=xfer` or symmetric compression with
+`--operations=compress,xfer,decompress`. See the
+[NIXLBench operations guide](https://github.com/ai-dynamo/nixl/blob/main/benchmark/nixlbench/README.md#operations-agent-transfers)
+for GPU, buffer, and progress settings.
+
 ## CLI Options
 
 ### Core Configuration
@@ -186,7 +194,9 @@ For backend-specific options not listed on this page, see the corresponding back
 | `--max_block_size` | Maximum block size | `64MiB` |
 | `--start_batch_size` | Starting batch size | `1` |
 | `--max_batch_size` | Maximum batch size | `1` |
-| `--recreate_xfer` | Recreate transfer handle per iteration | disabled |
+| `--recreate_xfer` | Rebuild the request and its prepared lists per iteration | disabled |
+| `--operations` | `xfer` for a plain wrapper transfer or `compress,xfer,decompress` for symmetric compression | Empty (native transfer) |
+| `--telemetry` | Report timed payload bytes, logical bytes, and compression ratio | Disabled, automatically enabled for compression |
 
 NIXLBench accepts a TOML configuration file via `--config_file` where CLI parameter names are used as keys in the global scope. For example, `backend="UCX"` in the config file is equivalent to `--backend UCX` on the command line. When a parameter appears in both the config file and on the command line, the command-line value takes precedence.
 

@@ -24,11 +24,10 @@ NixlMemRegion::NixlMemRegion(nixlAgent &agent,
                              nixl_mem_t seg_type,
                              std::vector<xferBenchIOV> iovs)
     : agent_(agent),
-      backend_(backend),
       seg_type_(seg_type),
       iovs_(std::move(iovs)) {
-    if (backend_) {
-        cached_opt_args_.backends.push_back(backend_);
+    if (backend) {
+        cached_opt_args_.backends.push_back(backend);
     }
 }
 
@@ -38,13 +37,24 @@ NixlMemRegion::~NixlMemRegion() {
 
 NixlMemRegion::NixlMemRegion(NixlMemRegion &&o) noexcept
     : agent_(o.agent_),
-      backend_(o.backend_),
       seg_type_(o.seg_type_),
       iovs_(std::move(o.iovs_)),
       cached_opt_args_(std::move(o.cached_opt_args_)) {
     // Empty iovs_ is the "nothing to release" sentinel; guarantee the
     // moved-from region won't deregister on destruction.
     o.iovs_.clear();
+}
+
+nixl_status_t
+NixlMemRegion::registerBackend(nixlBackendH *backend, const nixl_reg_dlist_t &descs) {
+    nixl_opt_args_t opts;
+    opts.backends = {backend};
+    cached_opt_args_.backends.push_back(backend);
+    const auto status = agent_.registerMem(descs, &opts);
+    if (status != NIXL_SUCCESS) {
+        cached_opt_args_.backends.pop_back();
+    }
+    return status;
 }
 
 void
