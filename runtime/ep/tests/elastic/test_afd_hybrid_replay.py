@@ -25,6 +25,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 from afd_modes import check_afd_modes
+from test_afd import check_attention_counters
 
 from nixl.runtime import ep  # type: ignore[attr-defined]
 
@@ -218,7 +219,7 @@ def run_case(buf, rank, fp8, device, group, empty_relay, expanded):
             result, done = buf.combine_recv(handle)
             if done.event is not None:
                 done.current_stream_wait()
-            return result, handle.num_recv_tokens_device
+            return result, handle
         payload, local_ids, weights, handle, _ = buf.dispatch_recv(
             with_weights=True,
             do_cpu_sync=False,
@@ -265,8 +266,8 @@ def run_case(buf, rank, fp8, device, group, empty_relay, expanded):
                 reply = (values + expert / 8) * w[:, slot, None]
                 # Each expert row crosses the reply wire as BF16.
                 expected += torch.where(expert >= 0, reply.bfloat16().float(), 0)
-            result, received_count = output
-            assert received_count.item() == 0
+            result, handle = output
+            check_attention_counters(buf, handle)
             assert_exact(result, expected.bfloat16())
             return {
                 "result": tensor_hash(result),

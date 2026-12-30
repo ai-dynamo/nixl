@@ -679,6 +679,11 @@ DispatchOutput BufferBase::run_dispatch(const DispatchRequest& request) const {
                     zero_copy,
                     comm_stream, direction);
 
+    // Expanded mode atomically advances exclusive prefixes; compact mode exposes inclusive prefixes.
+    const int prefix_start = do_expand ? 0 : 1;
+    psum_num_recv_tokens_per_expert = psum_num_recv_tokens_per_expert.slice(
+        0, prefix_start, prefix_start + num_local_experts);
+
     // The public handle retains [0, topk] routing on FFN ranks, even for expanded receives.
     const auto saved_topk = direction == kRecv ? torch::empty({0, num_topk}, index_options)
                                               : copied_topk_idx.value_or(topk_idx);
@@ -804,11 +809,6 @@ DispatchOutput BufferBase::run_dispatch(const DispatchRequest& request) const {
             output_tensor(zero_copy.topk_weights, {num_allocated_tokens, num_topk}, weight_options);
         recv_topk_weights_ptr = recv_topk_weights->data_ptr<float>();
     }
-
-    // Expanded mode atomically advances exclusive prefixes; compact mode exposes inclusive prefixes.
-    const int prefix_start = do_expand ? 0 : 1;
-    psum_num_recv_tokens_per_expert = psum_num_recv_tokens_per_expert.slice(
-        0, prefix_start, prefix_start + num_local_experts);
 
     // Launch copy kernels with full SMs
     stream_control_before_epilogue(previous_event_before_epilogue);

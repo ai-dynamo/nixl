@@ -13,7 +13,7 @@ from unittest import TestCase
 
 import torch
 import torch.distributed as dist
-from test_afd import check_counter_exchange
+from test_afd import check_attention_counters, check_counter_exchange
 from test_afd_fp8 import HIDDEN as PACKED_HIDDEN
 from test_afd_fp8 import packed_inputs
 
@@ -69,6 +69,7 @@ def check_exchange(buf, rank, attention, ffn, width, cpu_sync, device):
         )
         if not cpu_sync:
             event.current_stream_wait()
+        check_attention_counters(buf, handle)
         torch.testing.assert_close(handle.topk_idx, routes)
         actual, event = buf.combine_recv(handle, async_with_compute_stream=not cpu_sync)
         if event.event is not None:

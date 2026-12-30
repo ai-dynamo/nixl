@@ -157,6 +157,18 @@ def check_fused_parity(rank, cohort, attention, ffn, directional_result):
     fused.destroy()
 
 
+def check_attention_counters(buf, handle):
+    assert handle.num_recv_tokens_device.shape == ()
+    assert handle.num_recv_tokens == handle.num_recv_tokens_device.item() == 0
+    for counts, size in (
+        (handle.psum_num_recv_tokens_per_scaleup_rank, buf.max_num_scaleup_ranks + 1),
+        (handle.psum_num_recv_tokens_per_expert, buf.num_experts_per_rank),
+        (handle.num_unaligned_recv_tokens_per_expert, buf.num_experts_per_rank),
+    ):
+        assert counts.shape == (size,)
+        assert counts.count_nonzero().item() == 0
+
+
 def check_counter_exchange(buf, rank, layout, hidden):
     # Hit the last public expert, clear every route, then reuse the same counters.
     experts = buf.num_experts_per_rank
@@ -541,15 +553,7 @@ def run(rank, layout, weighted):
                 if r == 6:
                     repeated, _ = buf.combine_recv(handle)
                     assert torch.equal(repeated, -result)
-                assert (
-                    handle.num_recv_tokens == handle.num_recv_tokens_device.item() == 0
-                )
-                for counts in (
-                    handle.psum_num_recv_tokens_per_scaleup_rank,
-                    handle.psum_num_recv_tokens_per_expert,
-                    handle.num_unaligned_recv_tokens_per_expert,
-                ):
-                    assert counts.count_nonzero().item() == 0
+                check_attention_counters(buf, handle)
                 if r == 1 and layout == "FAFA":
                     directional_result = result
                 assert torch.equal(
