@@ -138,6 +138,7 @@ ARG OS=${OS:-ubuntu24}
 ARG ARCH="x86_64"
 ARG DEFAULT_PYTHON_VERSION="3.12"
 ARG UCX_REPO="https://github.com/openucx/ucx.git"
+# Moving branch: change the date to rebuild the cached CI image with its latest commit (2026-12-30)
 ARG UCX_REF="v1.24.x"
 ARG UCX_SONAME_SUFFIX=""
 ARG BUILD_NIXL_EP="true"

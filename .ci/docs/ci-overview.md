@@ -584,6 +584,11 @@ or if a placeholder is left.
 not touch them share the cached images. A PR that changes one Dockerfile rebuilds only
 that Dockerfile's images.
 
+**UCX in the cached images:** `v1.24.x` is a moving branch, and a tag does not change when
+the branch does. If NIXL needs a newer UCX commit than the cached images have, change the
+date in the comment above `UCX_VERSION` in `Dockerfile.base` and above `UCX_REF` in
+`contrib/Dockerfile`. That gives new tags, so the images are rebuilt.
+
 **You never need to update a tag by hand**, but keep `IMAGE_TAGS` complete: when a cached
 image starts to use another file from the repo, add the file to its line. `build_args` are
 in the matrix YAMLs and do not change the tag, so a new value there needs a change in the
