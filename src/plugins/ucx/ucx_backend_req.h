@@ -217,8 +217,8 @@ private:
     static void
     flushCb(void *, ucs_status_t status, void *user_data) {
         const auto handle = static_cast<nixlUcxBackendReqH *>(user_data);
-        nixl_status_t result = handle->checkConnection(nixl::ucx::ucsToNixlStatus(status));
-        if ((result == NIXL_SUCCESS) && !handle->notif_.empty()) {
+        nixl_status_t result = nixl::ucx::ucsToNixlStatus(status);
+        if ((status == UCS_OK) && !handle->notif_.empty()) {
             result = handle->sendNotif();
             if (result == NIXL_IN_PROG) {
                 // The send callback calls the request callback
@@ -226,7 +226,7 @@ private:
             }
         }
         if (handle->callback_ != nullptr) {
-            handle->callback_->completed(result);
+            handle->callback_->completed(handle->checkConnection(result));
         }
     }
 
