@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <limits>
+#include <locale>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -90,6 +91,27 @@ TEST(faultConfigTest, FingerprintsExactConfigurationBytes) {
     EXPECT_TRUE(digest.starts_with("crc32c:"));
     EXPECT_EQ(digest.size(), std::string_view("crc32c:").size() + 8);
     EXPECT_NE(digest, faultConfig::parse(std::string(config_text) + "\n").getDigest());
+}
+
+TEST(faultConfigTest, DigestIgnoresLocaleGrouping) {
+    struct GroupedDigits : std::numpunct<char> {
+        std::string
+        do_grouping() const override {
+            return "\3";
+        }
+    };
+
+    struct RestoreLocale {
+        std::locale original;
+
+        ~RestoreLocale() {
+            std::locale::global(original);
+        }
+    } restore;
+
+    const auto digest = faultConfig::parse(config_text).getDigest();
+    std::locale::global(std::locale(std::locale::classic(), new GroupedDigits));
+    EXPECT_EQ(faultConfig::parse(config_text).getDigest(), digest);
 }
 
 TEST(faultConfigTest, AcceptsOmittedAndEmptyRules) {

@@ -26,6 +26,7 @@
 #include <iomanip>
 #include <initializer_list>
 #include <iterator>
+#include <locale>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -306,6 +307,7 @@ faultConfig::parse(std::string_view text) {
     config.rules_ = parseRules(section);
     const auto digest = static_cast<uint32_t>(absl::ComputeCrc32c(text));
     std::ostringstream fingerprint;
+    fingerprint.imbue(std::locale::classic());
     fingerprint << "crc32c:" << std::hex << std::setfill('0') << std::setw(8) << digest;
     config.digest_ = fingerprint.str();
     return config;
