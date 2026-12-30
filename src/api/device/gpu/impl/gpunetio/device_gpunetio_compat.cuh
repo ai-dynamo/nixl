@@ -29,10 +29,6 @@
 #if DOCA_VERSION_MAJOR < 3 || (DOCA_VERSION_MAJOR == 3 && DOCA_VERSION_MINOR < 5)
 #error "GPUNETIO device API requires DOCA 3.5 or newer"
 #endif
-// Temp W/A to test CI.
-#ifndef DOCA_GPUNETIO_IB_MLX5_CQE_RESP_WR_IMM
-#define DOCA_GPUNETIO_IB_MLX5_CQE_RESP_WR_IMM 1
-#endif
 #else
 #define NIXL_GPUNETIO_DEVICE_API_HAS_SDK_PROFILE 0
 #endif
