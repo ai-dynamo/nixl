@@ -650,9 +650,10 @@ nixlRemoteSection::removeLocalData(const nixl_reg_dlist_t &mem_elms, nixlBackend
     indices.reserve(mem_elms.descCount());
     for (auto &elm : mem_elms) {
         const int index = target.getIndex(elm);
-        if (index >= 0) {
-            indices.push_back(static_cast<size_t>(index));
+        if (index < 0) {
+            return;
         }
+        indices.push_back(static_cast<size_t>(index));
     }
 
     for (size_t idx : indices) {
