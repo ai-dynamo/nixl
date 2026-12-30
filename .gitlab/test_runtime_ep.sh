@@ -79,8 +79,8 @@ run_runtime_ep_test --plan '[[0],[0,1,2],[0,1,2,3],[0,1,2],[0]]' --num-topk 16 -
 # 3. Short direct NVFP4 expansion
 run_runtime_ep_test --plan '[[0,1],[0,1,2,3]]' --dtype nvfp4
 
-# 4. Short direct FP8 expansion
-run_runtime_ep_test --plan '[[0,1],[0,1,2,3]]' --dtype fp8
+# 4. Short direct FP8 expansion with caller-provided Combine output
+run_runtime_ep_test --plan '[[0,1],[0,1,2,3]]' --dtype fp8 --with-out
 
 # 5. BF16 zero-copy cases and quantized zero-copy dispatch at 2048 tokens per rank
 for dtype in bf16 fp8 nvfp4; do
