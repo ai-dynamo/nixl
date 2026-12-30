@@ -12,17 +12,17 @@ Recommended for publication based on the completed evaluation evidence in this r
 
 - Skill: `nixl-performance`
 - Validation status: `passed`
-- Evaluation date: 2026-12-21
+- Evaluation date: 2026-12-30
 - Evaluator version: `1.6.18`
 - Agents: Codex (`openai/openai/gpt-6.1-sol`)
 - Tasks: 9 evaluation tasks (7 positive, 2 negative)
-- Dataset digest: `sha256:fc42ef3e9c483035343d4d93bf6cccbf2300cecaf2fa2f12262ee17d21fed640` (skill-evaluator-dataset-snapshot/1)
+- Dataset digest: `sha256:671dfc553bbf37eb1c9d28fd12ed4189d9ecfb3c55d5be02b98d6199fc32b8f8` (skill-evaluator-dataset-snapshot/1)
 - Attempts per task: 1
 - Environment: `k8s-sandbox`
 - Tier 2 evidence: required for publication
 - Tier 3 evidence: required for publication
-- Tier 3 run ID: `20261221_162733_349_032d48adf7a2`
-- Source digest: `sha256:0b546b2fa80f4dc7e5353587661e485bea4bbd2aab14b3f947cd24fbe6054cc3` (skill-evaluator-source-tree/2)
+- Tier 3 run ID: `20261230_132511_349_c18d091d08d4`
+- Source digest: `sha256:b8d35fc2087e213709f891111aaf5afbb2c953fbfaa0fac9eddeae287955b679` (skill-evaluator-source-tree/2)
 - To reproduce this CI attempt policy, pass `--n-attempts 1 --no-stop-on-pass` to override `evals/config.yml`.
 
 Each task attempt ran in its own isolated sandbox pod.
@@ -55,12 +55,12 @@ The three-tier evaluation checks whether the skill:
 
 | Measure | Codex (Baseline → Skill Uplift) |
 |---|---:|
-| Overall | 93.5% — baseline ran, but no comparable score was available; uplift unavailable |
-| Security | 94.4% → 94.4% (±0.0 points) |
-| Correctness | 82.2% → 93.3% (+11.1 points) |
+| Overall | 94.3% — baseline ran, but no comparable score was available; uplift unavailable |
+| Security | 100.0% → 94.4% (-5.6 points) |
+| Correctness | 71.1% → 97.8% (+26.7 points) |
 | Discoverability | 95.0% — baseline ran, but no comparable score was available; uplift unavailable |
-| Effectiveness | 64.4% → 89.6% (+25.2 points) |
-| Efficiency | 94.9% — baseline ran, but no comparable score was available; uplift unavailable |
+| Effectiveness | 51.1% → 89.6% (+38.5 points) |
+| Efficiency | 94.8% — baseline ran, but no comparable score was available; uplift unavailable |
 
 **How to read this table:** baseline is the same task attempted without the target skill. Scores are rounded to one decimal; threshold-adjacent values use additional precision so their displayed band matches the verdict. Uplift is derived from those displayed scores and shown in percentage points.
 
@@ -75,7 +75,7 @@ Shared-source comparisons use the same signals and weights on both conditions. T
 | Agent | Dimension | Basis | Baseline → With skill (uplift) | Explanation |
 | --- | --- | --- | --- | --- |
 | codex | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| codex | Efficiency | Token-only comparison | 92.0% → 89.7% (-2.3 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| codex | Efficiency | Token-only comparison | 91.7% → 89.5% (-2.2 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 
 ## Token Usage
 
@@ -83,17 +83,17 @@ Actual Tier 3 execution usage is reported for every observed agent/case pair and
 
 | Agent | Dataset case | With skill | Without skill | Delta | Change | Coverage |
 |---|---|---:|---:|---:|---:|---|
-| codex | All cases | 745,696 | 367,920 | +377,776 | +102.68% | skill 9/9; base 9/9 |
-| codex | nixl-performance-descriptor-loop-no-upgrade-gain | 89,950 | 14,110 | +75,840 | +537.49% | skill 1/1; base 1/1 |
-| codex | nixl-performance-initiator-only-data | 49,499 | 14,084 | +35,415 | +251.46% | skill 1/1; base 1/1 |
-| codex | nixl-performance-latency-bound | 49,265 | 13,864 | +35,401 | +255.34% | skill 1/1; base 1/1 |
-| codex | nixl-performance-leftover-setting | 49,243 | 13,865 | +35,378 | +255.16% | skill 1/1; base 1/1 |
-| codex | nixl-performance-negative-development | 336,785 | 256,405 | +80,380 | +31.35% | skill 1/1; base 1/1 |
-| codex | nixl-performance-negative-transfer-failure | 29,426 | 13,614 | +15,812 | +116.15% | skill 1/1; base 1/1 |
-| codex | nixl-performance-numa-plus-descriptor-loop | 49,155 | 14,060 | +35,095 | +249.61% | skill 1/1; base 1/1 |
-| codex | nixl-performance-receiver-starved | 46,357 | 13,886 | +32,471 | +233.84% | skill 1/1; base 1/1 |
-| codex | nixl-performance-thp-peer-wait | 46,016 | 14,032 | +31,984 | +227.94% | skill 1/1; base 1/1 |
-| ALL AGENTS | Dataset aggregate | 745,696 | 367,920 | +377,776 | +102.68% | skill 9/9; base 9/9 |
+| codex | All cases | 707,942 | 194,942 | +513,000 | +263.16% | skill 9/9; base 9/9 |
+| codex | nixl-performance-descriptor-loop-no-upgrade-gain | 49,477 | 14,133 | +35,344 | +250.08% | skill 1/1; base 1/1 |
+| codex | nixl-performance-initiator-only-data | 49,629 | 13,990 | +35,639 | +254.75% | skill 1/1; base 1/1 |
+| codex | nixl-performance-latency-bound | 49,584 | 13,912 | +35,672 | +256.41% | skill 1/1; base 1/1 |
+| codex | nixl-performance-leftover-setting | 49,441 | 13,974 | +35,467 | +253.81% | skill 1/1; base 1/1 |
+| codex | nixl-performance-negative-development | 279,644 | 82,996 | +196,648 | +236.94% | skill 1/1; base 1/1 |
+| codex | nixl-performance-negative-transfer-failure | 29,527 | 13,606 | +15,921 | +117.01% | skill 1/1; base 1/1 |
+| codex | nixl-performance-numa-plus-descriptor-loop | 69,571 | 13,994 | +55,577 | +397.15% | skill 1/1; base 1/1 |
+| codex | nixl-performance-receiver-starved | 49,528 | 13,903 | +35,625 | +256.24% | skill 1/1; base 1/1 |
+| codex | nixl-performance-thp-peer-wait | 81,541 | 14,434 | +67,107 | +464.92% | skill 1/1; base 1/1 |
+| ALL AGENTS | Dataset aggregate | 707,942 | 194,942 | +513,000 | +263.16% | skill 9/9; base 9/9 |
 
 Prompt tokens include cached reads, so total tokens are `prompt + completion` (cached is not added twice). The Efficiency score uses `(prompt - cached) + completion`. Change is `100 * (with - without) / without`; negative means fewer tokens. N/A comparisons include their reason in the coverage column; coverage is never estimated.
 
@@ -101,7 +101,7 @@ Prompt tokens include cached reads, so total tokens are `prompt + completion` (c
 
 | Tier | Purpose | Status | Evidence |
 |---|---|---|---|
-| Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 9 finding(s) |
+| Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 11 finding(s) |
 | Tier 2 | Semantic deduplication | **PASSED** | 2 validator(s); 0 finding(s) |
 | Tier 3 | Live agent evaluation | **PASS** | 1 agent(s); 9 task(s) |
 
@@ -110,12 +110,12 @@ Prompt tokens include cached reads, so total tokens are `prompt + completion` (c
 <details>
 <summary>Show detailed findings and successful checks</summary>
 
+- **MEDIUM** SECURITY/Autonomous Decision Making (EA2): Excessive Agency: without confirmation (`BENCHMARK.md:115`)
 - **MEDIUM** SECURITY/Skill declares no tool scope ('permissions' or 'allowed-tools') but code capabilities were detected: network, shell. (LP3): MCP Least Privilege: Skill declares no tool scope ('permissions' or 'allowed-tools') but code capabilities were detected: network, shell. (`SKILL.md:1`)
-- **MEDIUM** SECURITY/Instructions include running a background scrape script, killing a PID, and running python scripts, but the document lacks an explicit user warning that these commands will make repeated HTTP requests to exporters and write/append telemetry data to a local capture file. (SQP-2): Output Handling: Instructions include running a background scrape script, killing a PID, and running python scripts, but the document lacks an explicit user warning that these commands will make repeated HTTP requests to exporters and write/append telemetry data to a local capture file. (`SKILL.md:96`)
-- **MEDIUM** SECURITY/Autonomous Decision Making (EA2): Excessive Agency: without confirmation (`SKILL.md:137`)
-- **LOW** QUALITY/quality_discoverability: Description very long (517 chars, recommend 50-150) (`skills/nixl-performance/SKILL.md`)
-- **LOW** QUALITY/quality_reliability: Inputs are used but no dedicated Inputs section is documented (`skills/nixl-performance/SKILL.md`)
-- 4 additional finding(s) are available in the full evaluation artifacts.
+- **MEDIUM** SECURITY/Autonomous Decision Making (EA2): Excessive Agency: without confirmation (`SKILL.md:142`)
+- **MEDIUM** SECURITY/Activation condition is broad/ambiguous: 'Run this when inspect (SKILL spine step 1) shows missing or thin evidence' does not precisely define triggers or boundaries, which could lead to unintended invocation. (SQP-1): Trigger Abuse: Activation condition is broad/ambiguous: 'Run this when inspect (SKILL spine step 1) shows missing or thin evidence' does not precisely define triggers or boundaries, which could lead to unintended invocation. (`references/shared/collection.md:3`)
+- **MEDIUM** SECURITY/Instructions include potentially sensitive data collection (env dumps, stderr capture, /proc sampling) but lack a consistent, upfront user warning/confirmation step before performing these actions. (SQP-2): Output Handling: Instructions include potentially sensitive data collection (env dumps, stderr capture, /proc sampling) but lack a consistent, upfront user warning/confirmation step before performing these actions. (`references/shared/collection.md:34`)
+- 6 additional finding(s) are available in the full evaluation artifacts.
 
 </details>
 
